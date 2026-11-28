@@ -24,9 +24,9 @@
 anyOne/
 ├── .githooks/                  # Git Hooks（冲突标记拦截、Biome 暂存区校验、Conventional Commits 校验）
 ├── docs/                       # 项目产品、审查报告、权威架构规范与 ADR 决策库
-│   ├── 01-product-vision.md    # 产品构想梳理、交互心智与独立场景补全
-│   ├── 02-architecture-review.md # 路线对比、方案审查、本机四大 Agent 实测矩阵与进阶议题
-│   ├── 03-architecture-spec.md # 系统架构与协议权威规范（v0.3 实测深化版）
+│   ├── 01-product-vision.md    # 产品构想、四泳道主控编排蓝图与闭环机制
+│   ├── 02-architecture-review.md # 路线对比、方案审查、四大 Agent 实测与深水区定案
+│   ├── 03-architecture-spec.md # 系统架构与协议权威规范（v0.4 完整定案版）
 │   ├── 04-roadmap.md           # Phase 0 ~ Phase 4 研发路线图与验收标准
 │   └── adr/                    # 架构决策记录（Architecture Decision Records）
 ├── scripts/                    # 仓库级工程辅助脚本（提交规范校验等）
@@ -51,9 +51,9 @@ anyOne/
 
 | 文档 | 核心内容与用途 |
 | :--- | :--- |
-| [01-product-vision.md](docs/01-product-vision.md) | 原始产品构想脉络还原、目录树层级交互心智，以及针对 Worktree 合流、职责与引擎正交路由、上下文交接、人机控制权与权限模型的 **7 项独立产品补全** |
-| [02-architecture-review.md](docs/02-architecture-review.md) | 路线核查、原方案 **8 项架构缺陷修正**、`claude`/`codex`/`agy`/`pi` **实测接入与零配置污染方案**，以及**进阶设计议题** |
-| [03-architecture-spec.md](docs/03-architecture-spec.md) | 吸收实测结论后的 **v0.3 系统架构规范**（守护进程生命周期、升级版 SQLite Schema、Swift-Ready RPC 契约、零污染 MCP 总线与性能基线） |
+| [01-product-vision.md](docs/01-product-vision.md) | 端到端四泳道主控编排蓝图（双盲方案、派活单与自动上线流水线）、目录树交互心智与闭环机制 |
+| [02-architecture-review.md](docs/02-architecture-review.md) | 路线核查、原方案 **8 项缺陷修正**、`claude`/`codex`/`agy`/`pi` **实测接入矩阵**与 **4 大深水区定案** |
+| [03-architecture-spec.md](docs/03-architecture-spec.md) | **v0.4 系统架构权威规范**（控制流与文件数据流分离、Playbook 角色路由、两级 Worktree 合流与协议基线） |
 | [04-roadmap.md](docs/04-roadmap.md) | Phase 0 ~ Phase 4 分阶段实施计划、边界约束与真实验收标准 |
 | [0001-control-plane-over-pty.md](docs/adr/0001-control-plane-over-pty.md) | ADR-0001：选择直连底层 Agent Harness 控制面而非 PTY 终端仿真套壳 |
 | [0002-detachable-bun-daemon-and-swift-ready-rpc.md](docs/adr/0002-detachable-bun-daemon-and-swift-ready-rpc.md) | ADR-0002：独立常驻 Bun/TS Daemon + Tauri v2 首版外壳 + 原生 Swift 演进契约 |

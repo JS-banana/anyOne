@@ -38,19 +38,19 @@
 
 ---
 
-## Phase 2：父子编排总线、`agy` + `pi` 接入与 Worktree 全闭环（Core Differentiation）
+## Phase 2：主控编排流水线、`agy` + `pi` 接入与两级合流闭环（Core Differentiation）
 
 ### 目标
-接入本机 `agy`（承载 Carbon / Neon / Hydrogen 等模型）与 `pi`（`--mode rpc`），跑通最核心的跨引擎协同场景：**`claude` 主对话对齐需求 → 派生只读 `agy (Carbon/Neon)` 参谋评审方案 → 派生多个隔离 Worktree `codex`/`pi` 并行编码 → 人工随时切入接管 → Diff 审阅与代码合流**。
+接入本机 `agy`（承载 Carbon / Neon / Hydrogen 等模型）与 `pi`（`--mode rpc`），完整跑通四泳道核心研发闭环：**人类说需求 → `claude` 主控与 `agy (Neon)` 双盲独立出方案并归因合成 → `waiting_decision` 人类拍板 → 审交互文案 → 发派活单给隔离 Worktree `codex` 写后端 + 主控自主合流写前端跑测试 → 最多 2 轮独立审查流水线**。
 
 ### 核心交付物
-- `AgyRuntime`（`agy acp --process-per-session` / `stream-json`，支持动态拉取 `agy models` 与指定 `effort`）与 `PiRuntime`（`pi --mode rpc` + 零污染 `pi-bridge.mjs` Extension）。
-- `WorktreeManager`：隔离分支创建、`base_commit` 锚定、`.env*` Bootstrap 软链、Unified Diff 提取、Apply/Squash/Merge 合流与未合并防误删保护。
-- `Orchestrator MCP`（Streamable HTTP + `mcp-stdio` 双模零污染注入）：实现全套编排工具、有界 `wait_subagents` 心跳保活、Artifact 文件锚点以及深度/并发信号量护栏。
-- 人机控制权协调（`human_locked`）与三态插话（`steer` / `follow_up` / `interrupt`）。
+- `AgyRuntime`（`agy acp --process-per-session` / `stream-json`）与 `PiRuntime`（`pi --mode rpc` + 零污染 `pi-bridge.mjs`）。
+- 本地结构化产物交换目录（`~/.anyone/sessions/<root-id>/artifacts/`）与可配置 **Orchestration Playbook**（角色-模型映射与 `maxReviewRounds = 2` 硬护栏）。
+- 极简控制总线（MCP 与 `anyone` CLI 同构暴露 `dispatch_agent`、`wait_agents`、`followup_agent`、`integrate_worktree`、`request_human_decision`）。
+- 两级 `WorktreeManager`：特性工作区与子派活单 Worktree 创建、Bootstrap 软链、主控特性内自主合流、未合并防误删保护。
 
 ### 验收标准（DoD）
-- 端到端实测：`claude` 主对话拉起只读 `agy (Neon)` 完成方案交叉审查后，单轮并发派生 2 个 `codex` 在独立 Worktree 修改不同模块，中途人工切入子对话实时 `steer` 纠偏并审批命令，最终回传 `TaskReport` 并合流至目标分支，且全过程对用户全局配置文件零修改。
+- 端到端实测：用户仅在主控对话输入需求并拍板一次，主控自动完成与 `agy (Neon)` 的双盲方案合成、向 `codex` 下发后端文件派活单、自主吸收子 Worktree 改动联调测试，并走完受 2 轮上限保护的独立审查闭环；全过程长文本通过本地 `artifacts/` 交换且对全局配置零污染。
 
 ---
 
