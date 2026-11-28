@@ -11,7 +11,8 @@
 1. **架构与协议边界**：必读 [03-architecture-spec.md](docs/03-architecture-spec.md)
 2. **阶段目标与范围**：核对 [04-roadmap.md](docs/04-roadmap.md)，只实现当前阶段明确要求的能力
 3. **产品场景与取舍背景**：查阅 [01-product-vision.md](docs/01-product-vision.md) 与 [02-architecture-review.md](docs/02-architecture-review.md)
-4. **工程与提交规范**：遵守 [CONTRIBUTING.md](CONTRIBUTING.md)
+4. **决策台账与深度调研参考**：核对 [05-open-decisions.md](docs/05-open-decisions.md) 及 [orca-analysis.md](docs/research/orca-analysis.md)、[protocol-vs-pty-mux.md](docs/research/protocol-vs-pty-mux.md)
+5. **工程与提交规范**：遵守 [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ---
 

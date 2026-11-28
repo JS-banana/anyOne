@@ -62,8 +62,8 @@
 ### 核心交付物
 - `apps/desktop` Tauri v2 集成：`titleBarStyle: "Overlay"` 沉浸窗口、按需探测/拉起 Detachable Daemon、系统级审批/完成通知、全局唤起快捷键。
 - 左侧目录树总控视图：树状连接线、实时状态指示灯、向上冒泡的未决审批徽标、`Cmd+Shift+A` 秒跳下一个待审批节点。
-- 右侧高性能工作区：`16ms` rAF 流式缓冲、历史块虚拟列表 + 底部活跃块分离防抖、Web Worker 异步语法高亮与交互式 Diff 审阅面板、`Cmd+K` 命令面板与一键在外部终端/编辑器打开当前 Worktree。
-- Bun 单文件 Daemon 编译（含 `$bunfs` 兼容验证）与 `.app` 脱离终端冷启动全链路验证。
+- 右侧高性能工作区：`16ms` rAF 流式缓冲、历史块虚拟列表 + 底部活跃块分离防抖、Web Worker 异步语法高亮、**合成方案与代码 Diff 的行级多点批注打包回传（Batch Line Review）**、`Cmd+K` 命令面板与一键在外部终端/编辑器打开当前 Worktree。
+- 守护进程高并发打磨：空闲会话子进程自动休眠与透明唤醒（Idle Runtime Hibernation）、APFS `cp -c` Worktree 秒级克隆、Bun 单文件编译（含 `$bunfs` 兼容验证）与 `.app` 脱离终端冷启动全链路验证。
 
 ### 验收标准（DoD）
 - 直接双击打包后的 `.app`（不经终端启动）能正确识别本机所有 Agent CLI 与 Git；

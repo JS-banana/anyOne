@@ -1,6 +1,6 @@
-# 系统架构与协议权威规范（v0.4）
+# 系统架构与协议权威规范（v0.5）
 
-> 本文档是 `anyOne` 的**唯一权威技术架构规范**，完整融合 [01-product-vision.md](01-product-vision.md) 的四泳道主控编排范式、[02-architecture-review.md](02-architecture-review.md) 的深水区工程定案，以及本机四大主力服务（`claude`、`codex`、`agy`、`pi`）的实测协议设计。
+> 本文档是 `anyOne` 的**唯一权威技术架构规范**，完整融合 [01-product-vision.md](01-product-vision.md) 四泳道主控编排范式、[02-architecture-review.md](02-architecture-review.md) 深水区定案，以及 [orca-analysis.md](research/orca-analysis.md) 与 [protocol-vs-pty-mux.md](research/protocol-vs-pty-mux.md) 的架构研究成果。已锁定决策与待定项见 [05-open-decisions.md](05-open-decisions.md)。
 
 ---
 
@@ -271,7 +271,23 @@ CREATE INDEX idx_approvals_pending ON pending_approvals(status, session_id);
 
 ---
 
-## 6. 客户端协议与表现层性能基线
+## 6. Worktree 资源克隆、空闲进程休眠与退避治理
 
-- **Swift-Ready 协议（`@anyone/protocol`）**：延续双通道订阅隔离（全局轻量树状态通道 + 焦点会话 `afterSeq` 游标增量流），新增 `session.decision_requested` 与 `artifact.updated` 轻量事件，支持右侧直接对比查看 `proposals/` 与 `orders/` 产物。
+吸收行业头部多 Agent 工具实践，在 `apps/daemon` 内置三项高并发工程保障：
+
+1. **分级 Worktree Bootstrap（Symlink + APFS CoW 克隆）**：
+   - `sharedDirectories`（如 `node_modules`、语言级全局缓存）：采用符号链接共享，零重复安装耗时；
+   - `.worktreeinclude`（如 `.env*` 等需隔离但依赖初始状态的文件）：在 macOS APFS 分区优先使用 **`cp -c`（Copy-on-Write 写时复制克隆）**，瞬间完成、零双倍磁盘占用且单 Worktree 修改不污染主仓库；
+   - **清理防丢保护**：销毁 Worktree 前强校验 `base_commit..HEAD` 是否已合入目标分支，未合入分支强制保留并提示二次确认。
+2. **有状态进程池空闲休眠（Idle Runtime Hibernation）**：
+   - 处于 `idle` / `completed` / `integrated` 且无活跃子任务与未决审批的会话，闲置满默认阈值（如 `20min`）后自动 `dispose()` 回收底层 Agent 子进程及附属 MCP 进程（严格等待 OS PID 退出证明）；
+   - 当后续触发 `followup_agent` 或用户再次追问时，依据 SQLite 中的 `provider_session_id` 自动通过 `--resume` / `session/load` / `thread/resume` 透明热唤醒，兼顾长连接性能与极低常驻内存。
+3. **订阅限流（429）退避与严禁静默降档**：
+   - 遭遇短时速率限制时按 `retry-after` 指数退避排队；遭遇配额耗尽时显式标记告警并按 Playbook 同档位备选提示，严禁后台静默切换为低阶小模型。
+
+---
+
+## 7. 客户端协议与表现层性能基线
+
+- **Swift-Ready 协议（`@anyone/protocol`）**：延续双通道订阅隔离（全局轻量树状态通道 + 焦点会话 `afterSeq` 游标增量流），新增 `session.decision_requested`、`artifact.updated` 事件与能力描述位（`capabilities`），支持右侧直接渲染双盲方案对比卡片与行级多点批注打包回传。
 - **前端技术栈与性能指标**：Tauri v2 + React 19 + Vite + Tailwind CSS v4 + Zustand；窗口冷启动 `< 400ms`、目录树切换 `< 32ms`、`16ms` rAF 帧合并、冻结历史虚拟列表 + 底部独立活跃流容器 + Shiki Web Worker 异步高亮。

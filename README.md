@@ -23,11 +23,15 @@
 ```text
 anyOne/
 ├── .githooks/                  # Git Hooks（冲突标记拦截、Biome 暂存区校验、Conventional Commits 校验）
-├── docs/                       # 项目产品、审查报告、权威架构规范与 ADR 决策库
+├── docs/                       # 项目产品、审查报告、权威架构规范、专题研究与 ADR 库
 │   ├── 01-product-vision.md    # 产品构想、四泳道主控编排蓝图与闭环机制
 │   ├── 02-architecture-review.md # 路线对比、方案审查、四大 Agent 实测与深水区定案
-│   ├── 03-architecture-spec.md # 系统架构与协议权威规范（v0.4 完整定案版）
+│   ├── 03-architecture-spec.md # 系统架构与协议权威规范（v0.5 完整版）
 │   ├── 04-roadmap.md           # Phase 0 ~ Phase 4 研发路线图与验收标准
+│   ├── 05-open-decisions.md    # 决策台账：已锁定基线汇总与待确认事项清单
+│   ├── research/               # 竞品解剖与底层架构范式深度研究报告
+│   │   ├── orca-analysis.md    # Orca (stablyai/orca) 源码级拆解与取舍借鉴
+│   │   └── protocol-vs-pty-mux.md # ACP/JSON-RPC vs Herdr/Rex (PTY+OSC 7501) 深度对比
 │   └── adr/                    # 架构决策记录（Architecture Decision Records）
 ├── scripts/                    # 仓库级工程辅助脚本（提交规范校验等）
 ├── packages/                   # [Phase 0+] 跨端共享包
@@ -53,8 +57,11 @@ anyOne/
 | :--- | :--- |
 | [01-product-vision.md](docs/01-product-vision.md) | 端到端四泳道主控编排蓝图（双盲方案、派活单与自动上线流水线）、目录树交互心智与闭环机制 |
 | [02-architecture-review.md](docs/02-architecture-review.md) | 路线核查、原方案 **8 项缺陷修正**、`claude`/`codex`/`agy`/`pi` **实测接入矩阵**与 **4 大深水区定案** |
-| [03-architecture-spec.md](docs/03-architecture-spec.md) | **v0.4 系统架构权威规范**（控制流与文件数据流分离、Playbook 角色路由、两级 Worktree 合流与协议基线） |
+| [03-architecture-spec.md](docs/03-architecture-spec.md) | **v0.5 系统架构权威规范**（控制流与文件数据流分离、Playbook 路由、APFS CoW 克隆、空闲进程休眠与协议基线） |
 | [04-roadmap.md](docs/04-roadmap.md) | Phase 0 ~ Phase 4 分阶段实施计划、边界约束与真实验收标准 |
+| [05-open-decisions.md](docs/05-open-decisions.md) | **集中决策台账**：9 项已锁定基线归档 + 4 项待确认工程与交互细节 |
+| [orca-analysis.md](docs/research/orca-analysis.md) | 专题研究：`stablyai/orca` 源码级架构拆解、社区真实痛点与高 ROI 可借鉴机制 |
+| [protocol-vs-pty-mux.md](docs/research/protocol-vs-pty-mux.md) | 专题研究：协议化无头集成（ACP/JSON-RPC）vs 终端多路复用托管（Herdr/Rex/`OSC 7501`）深度对比与混合架构边界 |
 | [0001-control-plane-over-pty.md](docs/adr/0001-control-plane-over-pty.md) | ADR-0001：选择直连底层 Agent Harness 控制面而非 PTY 终端仿真套壳 |
 | [0002-detachable-bun-daemon-and-swift-ready-rpc.md](docs/adr/0002-detachable-bun-daemon-and-swift-ready-rpc.md) | ADR-0002：独立常驻 Bun/TS Daemon + Tauri v2 首版外壳 + 原生 Swift 演进契约 |
 | [AGENTS.md](AGENTS.md) | AI 编码代理开发本项目时必须遵守的硬性工程边界与验收纪律 |
