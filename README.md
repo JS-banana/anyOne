@@ -9,10 +9,10 @@
 
 **anyOne** 不是嵌套渲染 CLI 画面的传统 PTY 终端仿真器，而是面向多模型重度开发者的**本地多 Agent 控制平面（Control Plane）与极简桌面工作台**：
 
-- **复用本机原生 Agent 能力（BYOS）**：直连 Claude Code、Codex、Gemini CLI、Pi 等底层结构化协议（Agent SDK / `app-server` / ACP / RPC）及轻量参谋模型，直接复用既有订阅额度、工具链与鉴权态。
-- **目录树式父子会话总控**：左侧以 `Project → Main Session → Sub-Sessions` 的目录树结构实时呈现任务归属、运行态与冒泡审批计数，随时秒切围观或人工插话接管（Human Steer）。
-- **Worktree 隔离并行与合流闭环**：支持主对话自主派生参谋子会话（方案调研评审）与多个并行执行子会话（独立 `git worktree` 并发编码），并提供环境初始化、统一 Diff 审阅与代码合流机制。
-- **核心与视图彻底解耦（Swift-Ready）**：平台无关的核心状态机、SQLite 持久化、MCP 编排总线全部收敛于本地独立常驻 `apps/daemon`（Bun + TypeScript）；首版采用 **Tauri v2 + 极简终端风 Web UI** 快速闭环，协议层严格保证后续 **macOS 原生 Swift 客户端** 零后端改动直接接入。
+- **复用本机原生 Agent 能力（BYOS）**：直连本机 `claude`（Claude Code）、`codex`（Codex `app-server`）、`agy`（Antigravity CLI，原生承载 Carbon / Neon / Hydrogen 等模型）与 `pi`（Pi RPC）底层结构化协议，在各自原生 Agent 服务内调度对应模型，完整复用既有订阅配额、上下文压缩、工具链与鉴权态。
+- **目录树式父子会话总控**：左侧以 `Project → Main Session → Sub-Sessions` 的目录树结构实时呈现任务归属、运行态与冒泡审批计数，随时秒切围观或人工插话接管（Steer / Follow-up / Interrupt）。
+- **Worktree 隔离并行与合流闭环**：支持主对话自主派生参谋子会话（如拉起只读态 `agy` 调用 Carbon/Neon 独立评审方案）与多个并行执行子会话（如拉起多个 `codex` 在独立 `git worktree` 并发编码），并提供环境初始化、统一 Diff 审阅与代码合流机制。
+- **核心与视图彻底解耦（Swift-Ready）**：平台无关的核心状态机、SQLite 持久化、MCP 编排总线全部收敛于本地独立常驻 `apps/daemon`（Bun + TypeScript）；首版桌面端采用 **Tauri v2 + React 19 + Tailwind CSS v4 + Zustand** 快速闭环，协议层严格保证后续 **macOS 原生 Swift 客户端** 零后端改动直接接入。
 
 ---
 
@@ -25,8 +25,8 @@ anyOne/
 ├── .githooks/                  # Git Hooks（冲突标记拦截、Biome 暂存区校验、Conventional Commits 校验）
 ├── docs/                       # 项目产品、审查报告、权威架构规范与 ADR 决策库
 │   ├── 01-product-vision.md    # 产品构想梳理、交互心智与独立场景补全
-│   ├── 02-architecture-review.md # 技术路线对比、原方案深度审查与待确认决策清单
-│   ├── 03-architecture-spec.md # 系统架构与协议权威规范（v0.2 修订版）
+│   ├── 02-architecture-review.md # 路线对比、方案审查、本机四大 Agent 实测矩阵与进阶议题
+│   ├── 03-architecture-spec.md # 系统架构与协议权威规范（v0.3 实测深化版）
 │   ├── 04-roadmap.md           # Phase 0 ~ Phase 4 研发路线图与验收标准
 │   └── adr/                    # 架构决策记录（Architecture Decision Records）
 ├── scripts/                    # 仓库级工程辅助脚本（提交规范校验等）
@@ -51,9 +51,9 @@ anyOne/
 
 | 文档 | 核心内容与用途 |
 | :--- | :--- |
-| [01-product-vision.md](docs/01-product-vision.md) | 原始产品构想脉络还原、目录树层级交互心智，以及针对 Worktree 合流、双轨模型、上下文交接、人机控制权与权限模型的 **7 项独立产品补全** |
-| [02-architecture-review.md](docs/02-architecture-review.md) | Otty / Kaku / cmux / Forge / T3 Code 等路线核查，对原方案的 **8 项核心架构缺陷审查与修正研究**，以及**待对齐决策清单** |
-| [03-architecture-spec.md](docs/03-architecture-spec.md) | 吸收审查结论后的 **v0.2 系统架构规范**（守护进程生命周期、升级版 SQLite Schema、Swift-Ready RPC 契约、MCP 编排总线、有状态 Adapter 与性能硬约束） |
+| [01-product-vision.md](docs/01-product-vision.md) | 原始产品构想脉络还原、目录树层级交互心智，以及针对 Worktree 合流、职责与引擎正交路由、上下文交接、人机控制权与权限模型的 **7 项独立产品补全** |
+| [02-architecture-review.md](docs/02-architecture-review.md) | 路线核查、原方案 **8 项架构缺陷修正**、`claude`/`codex`/`agy`/`pi` **实测接入与零配置污染方案**，以及**进阶设计议题** |
+| [03-architecture-spec.md](docs/03-architecture-spec.md) | 吸收实测结论后的 **v0.3 系统架构规范**（守护进程生命周期、升级版 SQLite Schema、Swift-Ready RPC 契约、零污染 MCP 总线与性能基线） |
 | [04-roadmap.md](docs/04-roadmap.md) | Phase 0 ~ Phase 4 分阶段实施计划、边界约束与真实验收标准 |
 | [0001-control-plane-over-pty.md](docs/adr/0001-control-plane-over-pty.md) | ADR-0001：选择直连底层 Agent Harness 控制面而非 PTY 终端仿真套壳 |
 | [0002-detachable-bun-daemon-and-swift-ready-rpc.md](docs/adr/0002-detachable-bun-daemon-and-swift-ready-rpc.md) | ADR-0002：独立常驻 Bun/TS Daemon + Tauri v2 首版外壳 + 原生 Swift 演进契约 |

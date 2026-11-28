@@ -8,7 +8,7 @@
 
 ### 1. 痛点出发点
 
-日常研发同时重度使用多款 AI Agent CLI 与强推理模型（如 Claude Code、Codex、Gemini CLI、Pi，以及 Carbon / Neon 等模型）。现有工作方式的痛点在于：
+日常研发同时重度使用多款本地 AI Agent 服务与对应家的旗舰模型——核心包括 **`claude`（Claude Code）、`codex`（OpenAI Codex）、`agy`（Google Antigravity，承载 Carbon / Neon / Hydrogen 等模型）以及 `pi`（Pi Coding Agent）**。现有工作方式的痛点在于：
 
 - **多终端割裂**：多个 CLI 散落在不同终端窗口/分屏中，缺乏跨工具的层级归属视图，难以一眼看清“谁在干什么、谁卡在等确认、谁跑完了”。
 - **跨模型协作靠手工搬运**：用主模型聊完需求后，若想找另一个强推理模型参谋方案，或拆成多个并行模块交给 Codex 并发编码，全靠人工建 Worktree、复制粘贴上下文、手动汇总结果。
@@ -21,7 +21,7 @@
 1. **主控规划层（Main / Coordinator Session）**：
    - 如以 Claude 作为项目主对话，负责与用户对齐需求、澄清边界、拆解模块、汇总验收。
 2. **参谋分析层（Advisor Sub-Session）**：
-   - 主对话可按需拉起独立分析子对话（如调用 Carbon / Neon / Gemini 等高阶推理模型），围绕架构方案进行独立调研、交叉评审或提供备选思路，将精炼结论回传主对话综合决策。
+   - 主对话可按需拉起独立分析子对话（例如拉起 `agy` 会话并指定其旗下的 `Carbon` 或 `Neon` 模型，运行于只读模式），围绕架构方案进行独立调研、交叉评审或提供备选思路，将精炼结论回传主对话综合决策。
 3. **并行执行层（Worker Sub-Sessions）**：
    - 方案敲定后，主对话拆解出多个互不依赖的编码子任务，并发派生多个执行型 Agent（如多个 Codex 实例），各自在独立的 `git worktree` 中并行开发。
 4. **人类监督与随时接管（Human-in-the-Loop）**：
@@ -72,15 +72,18 @@ anyOne-workspace
      - **冲突协同解决（Conflict Reconcile）**：若多个并行子分支修改了同一文件产生冲突，自动检测并支持唤醒该子 Agent（或由主 Agent）在隔离区内完成 Rebase 与冲突消解，验证通过后再合入；
      - **安全清理保护**：`worktree.cleanup` 默认拒绝清理包含**未合入提交或未提交改动**的 Worktree（除非显式确认丢弃或保留分支仅删目录），杜绝误丢代码。
 
-### 补全 2：双轨执行器模型 —— 区分「全能 CLI Harness」与「轻量参谋模型」
+### 补全 2：职责角色（Role）与底层引擎（Provider）正交解耦 + 原生模型路由
 
-你设想的工作流中包含两类截然不同的子任务：
-- 让 **Codex / Claude / Gemini CLI / Pi** 去改代码、跑测试 —— 这类工具拥有完整的本地 Agent Harness 进程；
-- 让 **Carbon / Neon 或特定高阶模型** 协助分析方案、做架构评审 —— 这类模型往往通过 API / 网关访问，不一定有单独的本地官方 CLI，或者为其拉起整套重型编码 CLI 纯属浪费。
+明确「**所有模型均在其对应的原生 Agent 服务内运行，由各 Agent 调度自家模型**」后，产品架构获得极大简化与纯化——**无需在 Daemon 内重复造一套简陋的直连 API 工具循环**：
 
-**产品机制**：在 Provider 体系中原生支持双轨定位：
-1. **Full Harness Provider**（Claude / Codex / Gemini / Pi）：具备完整文件读写、Shell 执行、MCP 调用与原生会话恢复能力，可担任主控或编码执行者。
-2. **Lightweight Advisor Provider**（OpenAI / Anthropic / Gemini 兼容 API 模型）：由 Daemon 内置极简只读工具集（`read_file`、`grep_search`、`glob`、`git_diff`），零子进程冷启动开销、天然**绝对只读安全**，专门用于充当主对话的“智囊团/方案审查员”。
+- **职责与引擎正交组合**：
+  - **`role = main`（主控协调）**：通常选用 `claude`（Opus/Sonnet）或 `agy`（Carbon/Neon），挂载父子编排工具；
+  - **`role = advisor`（只读参谋）**：如由 `claude` 主对话派生 `agy`（指定 `gemini-4-carbon-high` 或 `gemini-4-neon-high`）进行方案评审，直接复用 `agy` 原生的代码库检索、技能与上下文引擎，同时由 Daemon 锁定在 `shared` 工作区 + `read_only` 权限态；
+  - **`role = worker`（隔离执行）**：如并发派生多个 `codex`、`agy`（Hydrogen）或 `pi` 实例，绑定独立 `git worktree` + `worktree_auto` 权限态。
+- **精细化模型与推理强度（Effort / Thinking）透传**：新建会话或 `spawn_subagent` 时，除选择 `provider`（`claude` / `codex` / `agy` / `pi`）外，统一支持指定各家 `model` 与 `effort`（`low` / `medium` / `high` / `xhigh` / `max`），让“重决策用高阶强推理、快执行用高吞吐模型”的模型分层策略原生落地。
+- **同引擎上下文分叉（Session Fork）与运行中三态插话**：
+  - 针对同一 Agent 内的多方案探索（`claude`、`codex`、`pi` 均原生支持 `fork`），支持从任意既有对话节点一键分叉（复用已有上下文与 Prompt Cache）；
+  - 针对正在运行（`running`）的会话，输入框精细区分三种人工干预语义：**实时纠偏（`Steer`，当前工具步结束后立即注入）**、**排队追问（`Follow-up`，本轮彻底结束后自动续跑）** 与 **打断重来（`Interrupt`，立即中止当前生成并转向新指令）**。
 
 ### 补全 3：结构化父子上下文交接契约（Context Handoff）
 

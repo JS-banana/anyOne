@@ -59,8 +59,8 @@
     - **Claude**：`@anthropic-ai/claude-agent-sdk` V2 Session / `stream-json` 或 `@agentclientprotocol/claude-agent-acp` 同样支持长连接多轮交互与中途打断。
   - 如果把接口设计成无状态单轮函数，每发一句话都要重新 `spawn` 子进程、重新初始化全部 MCP Server、重新加载上下文，每次平白增加 1.5~4 秒冷启动延迟，且难以优雅支持“运行中途插话（Steer）”与“双向实时审批”。
 - **修正方案**：
-  - 将适配层重构为两级抽象：**`AgentProvider`（能力探测、鉴权状态检查、创建/恢复会话连接）** 与 **`AgentSessionRuntime`（托管有状态子进程连接、发送 Turn、实时中途插话/中断、双向审批回调、空闲自动休眠回收与异常自动重连 `resume`）**。
-  - 针对 **Pi**，优先使用其原生 `pi --mode rpc`（或兼容 ACP），减少第三方桥接层损耗；针对 **Gemini CLI**，直接使用官方原生 `gemini --acp`。
+  - 将适配层重构为两级抽象：**`AgentProvider`（能力探测、模型列表拉取、鉴权状态检查、创建/恢复会话连接）** 与 **`AgentSessionRuntime`（托管有状态子进程连接、发送 Turn、实时中途插话 `steer` / 排队 `follow_up` / 中断 `abort`、双向审批回调、空闲休眠回收与异常自动重连 `resume`）**。
+  - 四大本机主力引擎均在其原生 Agent 服务内运行自家模型（无需在 Daemon 内重复造简陋的直连 API 循环），详见下文第四节实测矩阵。
 
 ### 缺陷 4：无约束注入编排 MCP 导致递归派生爆炸（Fork Bomb）与资源争用
 
@@ -104,18 +104,66 @@
 
 ---
 
-## 四、待与你沟通确认的关键决策项（Open Decisions）
+## 四、本机四大主力 Agent 实测协议矩阵与零污染接入研究
 
-为确保接下来进入 Phase 0 编码时方向 100% 契合你的预期，以下 **5 个关键决策点** 建议我们先对齐（每项均给出了基于上述研究的推荐默认选项）：
+基于本机已安装就绪的四个核心服务（`claude 2.1.330`、`codex 0.172.0`、`agy 1.5.18`、`pi 1.6.1`）实测核查，提炼出**接口级精确接入蓝图**：
 
-1. **项目标识与命令命名**：
-   - 当前仓库目录名为 `anyOne`。建议统一：Monorepo 包作用域采用 `@anyone/*`，未来配套命令行与守护进程标识用 `anyone`（运行时目录默认遵循系统规范或 `~/.anyone/`），产品展示名用 **anyOne**。是否确认？
-2. **首期优先打通的主力 Agent 顺序**：
-   - 你日常使用的有 **Claude、Codex、Gemini、Pi** 以及 **Carbon / Neon** 等模型。
-   - **推荐策略**：Phase 1 首通 **Claude Code**（作为默认主控规划器）+ **Codex (`codex app-server`)**（作为默认并行编码 Worker），Phase 2 紧接接入 **通用 ACP（覆盖 Gemini CLI）+ Pi（`pi --mode rpc`）+ 轻量只读 API 参谋 Adapter（覆盖 Carbon/Neon 等纯模型接口）**。这是否符合你平时最核心的使用频率？
-3. **Carbon / Neon 等分析模型的实际调用渠道**：
-   - 你平时使用这类参谋模型时，主要是通过 **OpenAI/Anthropic 兼容 API 网关** 调用，还是通过某个现成 CLI（如配置在 Pi / Claude / Gemini CLI 内部切换模型）调用？这决定了我们是优先做“复用 CLI 切模型参数”还是同步内置“轻量直连 API 参谋引擎”。
-4. **并行子任务的默认权限档位**：
-   - 当主对话派生并行 Codex 在**独立 Git Worktree** 中干活时，默认采用 **`worktree_auto`（隔离目录内读写与安全单测命令自动放行，越界路径/网络写入/高危命令拦截冒泡）**，还是更保守的步步审批？
-5. **Tauri v2 首版前端框架偏好**：
-   - 终端风桌面端 UI 层建议采用 **React 19 + Vite + Tailwind CSS v4 + Zustand**（生态最成熟，虚拟滚动、Diff 视图组件与日后复用最省心），你对 React 栈是否有其他偏好（如 Solid / Vue）？
+### 4.1 实测能力与协议选型矩阵
+
+| 工程维度 | `claude` (Claude Code) | `codex` (Codex CLI) | `agy` (Google Antigravity) | `pi` (Pi Coding Agent) |
+| :--- | :--- | :--- | :--- | :--- |
+| **本机安装路径** | `~/.local/bin/claude` | `~/.nvm/.../bin/codex` | `~/.local/bin/agy` | `~/.local/bin/pi` |
+| **首选常驻协议** | `@anthropic-ai/claude-agent-sdk`（显式绑定本机 `claude`）或 `claude -p --input-format stream-json --output-format stream-json --include-partial-messages` | `codex app-server --listen stdio://`（可由 `codex app-server generate-ts` 直接从本机二进制导出精确 TS 协议类型！） | **双原生通道**：<br>① `agy acp --stdio --process-per-session`<br>② `agy -p --input-format stream-json --output-format stream-json` | `pi --mode rpc`（常驻 JSONL over `stdio`，原生内建 `prompt` / `steer` / `follow_up` / `abort` 指令） |
+| **模型与思考强度** | `--model <opus\|sonnet\|...>` + `--effort <low..max>` | `-c model="..."` + `-c model_reasoning_effort="..."` | `agy models` 动态发现（含 `gemini-4-neon-*`、`gemini-4-carbon-*`、`gemini-4-argon-*`、`gemini-4-hydrogen-*` 等）+ `--effort <low..max>` | `--provider <p> --model <id>` + `--thinking <off..max>`（`pi --list-models` 动态枚举） |
+| **会话恢复与分叉** | `--resume <id>` + 原生 `--fork-session` | `thread/resume` + 原生 `thread/fork` | `--conversation <id>` / ACP `session/load` | `--session-id <id>` + 原生 `--fork <id>` |
+| **只读参谋态锁定** | `--restricted --tools Read,Grep,Glob` | `-c sandbox_mode="read-only"` | `--mode plan --sandbox` | `--tools read,grep,find,ls` |
+| **隔离区双向审批** | SDK `canUseTool` 或 `--permission-prompts host` | `app-server` 反向请求 `item/*/requestApproval` | `agy acp` 双向 `session/request_permission` | 通过 `-e` 挂载内置权限桥 Extension 走 RPC UI 回调 |
+
+> **环境变量铁证**：本机四大 CLI 全部位于 `~/.local/bin` 与 `~/.nvm/versions/node/.../bin`，无一在系统默认 `/usr/bin` 下——直接印证了前文「缺陷 2：macOS `.app` 启动必须执行 Login Shell `PATH` 水合」的必要性。
+
+### 4.2 核心工程设计：零全局配置污染（Zero Global Config Pollution）
+
+开发者日常仍会在普通终端独立运行 `claude`、`codex`、`agy`、`pi`。如果 `anyOne` 修改了用户的全局配置文件（如 `~/.claude.json`、`~/.codex/config.toml`、`~/.gemini/antigravity-cli/settings.json`）或在项目目录写入 `.pi/mcp.json`（污染 `git status`），一旦脱离 `anyOne` 运行就会报错或泄漏无效工具。
+
+经核查，四大引擎均可通过**纯会话级临时参数**挂载 `anyOne` 编排工具，实现 **100% 零文件污染**：
+
+1. **`claude`**：使用 `--mcp-config '{"mcpServers":{"anyone":{...}}}'` 传入单进程内联 JSON，不触碰全局与项目级配置。
+2. **`codex`**：启动 `app-server` 时通过 `-c 'mcp_servers.anyone={url="http://127.0.0.1:<port>/mcp", ...}'` 进行单进程内存级 TOML 覆盖，不改动 `~/.codex/config.toml`。
+3. **`agy`**：走 `agy acp` 时直接在 JSON-RPC `session/new` 的 `mcpServers` 字段按会话传入；走 `stream-json` 时使用 `--settings '<inline-json>'`（官方明确定义为 `for this session only, never saved`）。
+4. **`pi`（关键避坑）**：实测 `pi` 仅读取 `~/.pi/agent/mcp.json` 或仓库内 `.pi/mcp.json`，没有内联 `--mcp-config` 标志。最优解是利用 `pi -e ~/.anyone/runtime/pi-bridge.mjs` 动态加载轻量内置 Extension，在进程内直接调用 `pi.registerTool()` 注册编排工具并接管工具权限审批——既不改全局配置，也不在用户 Git 仓库留下任何脏文件。
+
+---
+
+## 五、已确认基线决策与进阶深水区讨论议题
+
+### 5.1 已对齐锁定的 5 项基线决策
+
+1. **命名与运行态规范**：产品名 **anyOne**，内部包作用域 `@anyone/*`，守护进程与 CLI 命令 `anyone`，本地运行态目录 `~/.anyone/`。
+2. **四大主力引擎直连**：直接对接本机 `claude`、`codex`、`agy`、`pi` 服务；Phase 1 首通 `claude` + `codex`，Phase 2 接入 `agy` + `pi`（并保留标准 ACP 扩展性）。
+3. **模型与引擎绑定原则**：所有模型（含 Carbon / Neon / Hydrogen 等）均在各自归属的原生 Agent 服务内运行，职责角色（`main` / `advisor` / `worker`）与底层 Agent 完全正交，不自造直连 API 循环。
+4. **隔离区默认权限**：隔离 Worktree 子会话默认采用 `worktree_auto`（Worktree 内安全读写与白名单测试自动放行，越界路径、网络写入与高危命令拦截冒泡）；参谋子会话默认采用 `read_only`。
+5. **桌面端前端技术栈**：采用先进且成熟的 **Tauri v2 + React 19 + Vite + Tailwind CSS v4 + Zustand**。
+
+### 5.2 值得深入碰撞的 5 个进阶设计议题
+
+在进入具体实施前，以下 5 个深水区机制直接决定多 Agent 协同的上限与顺手程度：
+
+1. **主控 Agent「原生内置子代理」与 `anyOne` 外层会话树的边界处理**：
+   - **背景**：`claude` 自带内置 `Agent` 工具、`agy` 自带 `invoke_subagent`。若不加约束，当你对主对话说“找个子对话分析再并行开发”时，它可能直接在自己内部悄悄跑同构黑盒子代理，而不会调用 `anyOne` 的跨模型编排工具在左侧树生成可见、可切换、带独立 Worktree 的子节点。
+   - **备选思路**：
+     - **方案 A（推荐默认：外层树接管为主）**：当会话作为 `anyOne` 主控节点启动时，通过提示词明确外层跨模型编排职责，并提供开关（默认开启）屏蔽其内置同构黑盒子代理工具（如 Claude `--disallowedTools Agent`），确保所有子任务均显性化呈现在左侧会话树中，可跨家调度 `agy`/`codex`/`pi` 且人工随时可接管；
+     - **方案 B（双层共存）**：保留各 Agent 内部微子代理做纯快速读文件检索（在对话流内渲染为折叠小卡片），仅在跨模型参谋或写代码任务时走 `anyOne` 外层会话树。
+2. **长篇参谋报告与跨 Agent 产物的传递方式（上下文消息 vs 共享 Artifact 文件）**：
+   - **背景**：当 `claude` 拉起 `agy (Neon)` 输出一份详尽的架构分析报告后，若把数千字全文直接作为 MCP 工具返回值塞进主对话上下文，会迅速消耗主对话上下文窗口，且后续派发给多个 `codex` 时又要重复拷贝。
+   - **建议机制**：采用 **「精炼摘要回传 + 本地 `.anyone/artifacts/<session-id>.md`（或内存虚拟挂载）文件锚点」** 双轨制——MCP 返回 300~500 字核心结论摘要 + 报告文件路径，主对话与后续并行 `codex` Worker 按需直接读取该文件全文，Token 消耗降低 70%+ 且信息零损。
+3. **并行 Worktree 完成后的代码合流（Integration）控制权**：
+   - **背景**：3 个 `codex` 在各自 `agent/*` 分支改完并通过单测后，谁来把代码合回主工作区？
+   - **备选思路**：
+     - **半自动审阅合流（推荐默认）**：主对话可调用 `inspect_subagent_diff` 替你做首轮代码审查并给出合入建议，但最终执行 `Squash / Merge / Apply` 到主分支的动作，需用户在 UI 审阅条按一下确认（或显式授权主对话自动合流）；
+     - **主控全自动合流**：允许主对话在验收通过后直接调用 `worktree_integrate` 合入主对话分支，仅在遇到 Git 冲突时唤醒人工或派生冲突解决轮次。
+4. **`agy` 适配器的主通道取舍（`agy acp --process-per-session` vs `agy -p --input-format stream-json`）**：
+   - **对比**：`agy acp --process-per-session` 是标准双向 JSON-RPC，天然具备工具审批回调（`request_permission`）且单前置进程可优雅管理多会话隔离 Worker；而 `stream-json` 命令行直传 `--model`、`--effort`、`--mode` 最直观。
+   - **建议策略**：设计时优先以 **`agy acp --process-per-session` 为主通道**（验证其 `session/new` 对完整模型 ID 如 `gemini-4-neon-high` 及 `effort` 的透传能力），若个别专属参数（如细粒度 `--effort xhigh`）在当前版本 ACP 尚未暴露，则无缝结合 `--settings` 或双模适配补齐。
+5. **会话运行中（Running）人类在输入框按 `Enter` 的默认语义**：
+   - 当某个主对话或子对话正在流式干活，你切进去打字按 `Enter` 时：
+     - 默认走 **`Steer`（实时插话纠偏：等当前单个工具调用一结束立即插入下一步上下文，不丢失已完成进度）**，并将 `Opt/Cmd+Enter` 设为 `Follow-up`（等整轮跑完再排队执行）、`Esc` 设为 `Interrupt`（硬打断）；这样的键位映射是否符合你的肌肉记忆？

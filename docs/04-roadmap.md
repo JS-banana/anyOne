@@ -21,36 +21,36 @@
 
 ---
 
-## Phase 1：单 Agent 全链路跑通与权限闭环（Vertical Slice）
+## Phase 1：主力双引擎（`claude` + `codex`）全链路闭环（Vertical Slice）
 
 ### 目标
-打通主力协调者（Claude）与主力执行者（Codex）的有状态 Runtime 接入，验证从发消息、流式事件、分级权限拦截审批到进程重启恢复的端到端体验。
+率先打通本机 `claude` 与 `codex`（`codex app-server`）有状态长连接 Runtime，验证从发消息、流式事件、`worktree_auto` 分级权限拦截审批到会话恢复的端到端闭环。
 
 ### 核心交付物
-- `ClaudeRuntime` 与 `CodexRuntime`（`codex app-server`）有状态会话池管理（含空闲休眠与 `provider_session_id` 恢复）。
+- `ClaudeRuntime`（绑定本机 `claude`）与 `CodexRuntime`（基于 `codex app-server generate-ts` 生成类型对接）有状态会话池管理。
 - 分级权限引擎（`read_only` / `worktree_auto` / `supervised`）与 `pending_approvals` 拦截回调。
-- 极简调试前端（随后无缝演进为 `apps/desktop` 视图层）：项目注册、会话创建、流式对话展示、内联 Y/N 审批交互。
+- `apps/desktop` Web 调试视图基座（React 19 + Tailwind CSS v4 + Zustand）：项目注册、会话创建、流式对话展示、内联 Y/N 审批交互。
 
 ### 验收标准（DoD）
-- 使用本机既有订阅登录态分别驱动 Claude 与 Codex 完成多轮真实编码对话；
-- 触发越界写文件或敏感命令时准确挂起并冒泡审批，批准/拒绝后底层 Harness 正常继续或中止；
-- 重启客户端甚至重启 Daemon 后，历史对话完整回放且续聊上下文不断裂。
+- 使用本机既有登录态分别驱动 `claude` 与 `codex` 完成多轮编码对话与运行中插话；
+- 触发越界写文件或敏感命令时准确挂起并冒泡审批，批准/拒绝后底层正常继续或中止；
+- 重启客户端与重启 Daemon 后，历史对话完整回放且续聊上下文不断裂。
 
 ---
 
-## Phase 2：父子编排总线、Worktree 全闭环与多模型扩展（Core Differentiation）
+## Phase 2：父子编排总线、`agy` + `pi` 接入与 Worktree 全闭环（Core Differentiation）
 
 ### 目标
-跑通产品最核心的差异化场景：**主对话对齐需求 → 拉起参谋子对话分析方案 → 拆解并派生多个隔离 Worktree 子对话并行编码 → 人工随时切入接管 → Diff 审阅与代码合流**。
+接入本机 `agy`（承载 Carbon / Neon / Hydrogen 等模型）与 `pi`（`--mode rpc`），跑通最核心的跨引擎协同场景：**`claude` 主对话对齐需求 → 派生只读 `agy (Carbon/Neon)` 参谋评审方案 → 派生多个隔离 Worktree `codex`/`pi` 并行编码 → 人工随时切入接管 → Diff 审阅与代码合流**。
 
 ### 核心交付物
+- `AgyRuntime`（`agy acp --process-per-session` / `stream-json`，支持动态拉取 `agy models` 与指定 `effort`）与 `PiRuntime`（`pi --mode rpc` + 零污染 `pi-bridge.mjs` Extension）。
 - `WorktreeManager`：隔离分支创建、`base_commit` 锚定、`.env*` Bootstrap 软链、Unified Diff 提取、Apply/Squash/Merge 合流与未合并防误删保护。
-- `Orchestrator MCP`（Streamable HTTP + `mcp-stdio` 双模桥）：实现 `list_available_agents`、`spawn_subagent`、有界 `wait_subagents`（含进度心跳）、`send_to_subagent`、`inspect_subagent_diff` 以及深度/并发信号量护栏。
-- 人机控制权协调（`human_locked`）：人工插话期间挂起自动回传，支持一键交回主对话。
-- 扩展 `AcpRuntime`（接入 Gemini CLI `--acp`）、`PiRuntime`（`pi --mode rpc`）与轻量只读 `ModelAdvisorRuntime`。
+- `Orchestrator MCP`（Streamable HTTP + `mcp-stdio` 双模零污染注入）：实现全套编排工具、有界 `wait_subagents` 心跳保活、Artifact 文件锚点以及深度/并发信号量护栏。
+- 人机控制权协调（`human_locked`）与三态插话（`steer` / `follow_up` / `interrupt`）。
 
 ### 验收标准（DoD）
-- 端到端实测：Claude 主对话调用参谋模型评审方案后，单轮并发派生 2 个 Codex 在独立 Worktree 中修改不同模块，中途人工切入其中一个子对话插话纠偏并审批命令，最终两个子对话向主对话回传干净 `TaskReport` 并成功合流至目标分支。
+- 端到端实测：`claude` 主对话拉起只读 `agy (Neon)` 完成方案交叉审查后，单轮并发派生 2 个 `codex` 在独立 Worktree 修改不同模块，中途人工切入子对话实时 `steer` 纠偏并审批命令，最终回传 `TaskReport` 并合流至目标分支，且全过程对用户全局配置文件零修改。
 
 ---
 
