@@ -1,0 +1,25 @@
+{
+  "name": "anyone",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Standalone terminal-aesthetic multi-agent orchestration control plane and workspace",
+  "license": "MIT",
+  "packageManager": "bun@1.4.4",
+  "workspaces": ["packages/*", "apps/*"],
+  "scripts": {
+    "prepare": "git config core.hooksPath .githooks || true",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "lint": "biome lint .",
+    "check": "biome check --write .",
+    "check:ci": "biome ci .",
+    "check:staged": "biome check --staged --no-errors-on-unmatched",
+    "typecheck": "bun run --filter '*' typecheck",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/bun": "^1.2.0",
+    "typescript": "^5.8.2"
+  }
+}

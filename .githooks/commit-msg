@@ -1,0 +1,8 @@
+#!/usr/bin/env sh
+set -eu
+
+if command -v bun >/dev/null 2>&1; then
+  bun ./scripts/verify-commit-msg.mjs "$1"
+else
+  node ./scripts/verify-commit-msg.mjs "$1"
+fi

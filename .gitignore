@@ -1,0 +1,44 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Dependencies & Package Managers
+node_modules/
+.bun/
+
+# Build Outputs & Caches
+dist/
+build/
+out/
+.turbo/
+*.tsbuildinfo
+
+# Tauri & Rust
+target/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/binaries/
+
+# Swift & Xcode (Phase 4)
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Local Runtime State & SQLite
+.anyone/
+*.db
+*.db-shm
+*.db-wal
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Test & Logs
+coverage/
+*.log
+.tmp/

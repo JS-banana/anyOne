@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+set -eu
+
+# 1. Prevent accidental commit of unresolved merge conflict markers
+staged_files=$(git diff --cached --name-only --diff-filter=ACMR)
+if [ -n "$staged_files" ]; then
+  if git diff --cached -U0 | grep -E '^\+(<<<<<<<|=======|>>>>>>>)(\s|$)' >/dev/null 2>&1; then
+    echo "✖ 检测到暂存区包含未解决的 Git 冲突标记 (<<<<<<< / ======= / >>>>>>>)，请先处理。" >&2
+    exit 1
+  fi
+fi
+
+# 2. Run Biome staged formatting & lint verification if dependencies are installed
+if [ -x "./node_modules/.bin/biome" ]; then
+  bun run check:staged
+fi
