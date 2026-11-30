@@ -51,10 +51,12 @@ fn main() {
     println!("cargo:rustc-link-lib=static=ghostty-vt");
 
     println!("cargo:rerun-if-changed=src/ffi.rs");
+    println!("cargo:rerun-if-changed=src/vt/render.rs");
     println!("cargo:rerun-if-changed=include/anyone_core.h");
     println!("cargo:rerun-if-changed=cbindgen.toml");
     let bindings = cbindgen::Builder::new()
         .with_src("src/ffi.rs")
+        .with_src("src/vt/render.rs")
         .with_config(cbindgen::Config::from_file("cbindgen.toml").expect("cbindgen config"))
         .generate()
         .expect("generate anyone_core.h");

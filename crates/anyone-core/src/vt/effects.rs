@@ -2,6 +2,7 @@
 use super::{Handle, SUCCESS, ghostty_terminal_get, ghostty_terminal_set};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Instant;
 use std::{mem, ptr, slice};
 
 const CLIPBOARD_LIMIT: usize = 4 * 1024 * 1024;
@@ -33,7 +34,7 @@ pub(crate) struct Effects {
     pub ignored_status: u64,
     pub dropped_clipboard: u64,
     pub callback_panicked: bool,
-    pub held: bool,
+    pub held_since: Option<Instant>,
     pub hold_ended: bool,
 }
 
@@ -41,6 +42,9 @@ pub(super) struct Receiver {
     pub size: Size,
     effects: Effects,
     held: bool,
+    held_since: Option<Instant>,
+    pub(super) hold_timed_out: bool,
+    pub(super) fallback_pending: bool,
     #[cfg(test)]
     pub trace: bool,
     #[cfg(test)]
@@ -55,6 +59,9 @@ impl Receiver {
             size,
             effects: Effects::default(),
             held: false,
+            held_since: None,
+            hold_timed_out: false,
+            fallback_pending: false,
             #[cfg(test)]
             trace: false,
             #[cfg(test)]
@@ -66,12 +73,26 @@ impl Receiver {
 
     pub fn drain(&mut self) -> Effects {
         let mut effects = mem::take(&mut self.effects);
-        effects.held = self.held;
+        if self.held {
+            effects.held_since = self.held_since;
+        } else {
+            self.held_since = None;
+            self.hold_timed_out = false;
+            self.fallback_pending = false;
+        }
         effects
+    }
+
+    pub(super) fn render_held(&self, now: Instant) -> bool {
+        self.held
+            && !self.fallback_pending
+            && self
+                .held_since
+                .is_some_and(|start| now - start < super::HOLD_LIMIT)
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub(super) struct Size {
     pub rows: u16,
@@ -290,6 +311,15 @@ extern "C" fn clipboard(_: Handle, data: *mut c_void, request: *const ClipboardR
 
 extern "C" fn render_hold(_: Handle, data: *mut c_void, held: bool) {
     callback(data, (), |r| {
+        if held && !r.held {
+            // Keep adjacent l/h on the same deadline until IO has actually
+            // scheduled its fallback wakeup; otherwise a feed crossing the
+            // deadline could postpone that wakeup indefinitely.
+            if r.held_since.is_none() || r.hold_timed_out {
+                r.held_since = Some(Instant::now());
+                r.hold_timed_out = false;
+            }
+        }
         r.held = held;
         r.effects.hold_ended |= !held;
     });

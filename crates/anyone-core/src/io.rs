@@ -10,7 +10,10 @@ mod tests;
 use crate::{
     env,
     pty::{CLOSE_GRACE, Closing, Exit, Pty, Size, SpawnCommand, SpawnError},
-    vt::{Effects, Notification, ProgramStatus, Terminal},
+    vt::{
+        AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, Atlas, Effects, HOLD_LIMIT,
+        Notification, ProgramStatus, Terminal,
+    },
 };
 use kqueue::{Queue, event};
 use std::collections::{HashMap, VecDeque};
@@ -26,7 +29,6 @@ const IO_BUDGET: usize = 64 * 1024;
 const WRITE_LIMIT: usize = 8 * 1024 * 1024;
 const DIRTY_DELAY: Duration = Duration::from_millis(4);
 const SUMMARY_INTERVAL: Duration = Duration::from_millis(250);
-const HOLD_LIMIT: Duration = Duration::from_secs(1);
 const REAP_RETRY: Duration = Duration::from_millis(1);
 
 // Darwin pthread/qos.h. libc does not declare this entry point.
@@ -89,12 +91,16 @@ struct Access {
 struct Shared {
     queue: Queue,
     inbox: Mutex<Inbox>,
+    atlas: Mutex<Atlas>,
 }
 
 #[derive(Default)]
 struct Inbox {
     commands: VecDeque<Command>,
     sessions: HashMap<u64, Access>,
+    // Failed transports can remove a session asynchronously. Pin screens
+    // with outstanding glyph borrows until the caller renders or closes it.
+    render_borrows: HashMap<u64, Screen>,
     stopping: bool,
 }
 
@@ -117,6 +123,7 @@ impl Runtime {
         let shared = Arc::new(Shared {
             queue: Queue::new()?,
             inbox: Mutex::default(),
+            atlas: Mutex::default(),
         });
         let worker = Arc::clone(&shared);
         let (ready, started) = mpsc::sync_channel(1);
@@ -216,25 +223,61 @@ impl Runtime {
 
     pub fn close(&self, id: u64) -> Result<(), Error> {
         self.submit(|inbox| {
+            inbox.render_borrows.remove(&id);
             inbox.sessions.remove(&id).ok_or(Error::Unknown)?;
             inbox.commands.push_back(Command::Close(id));
             Ok(())
         })
     }
 
+    fn screen(&self, id: u64) -> Result<Screen, Error> {
+        let inbox = self.shared.inbox.lock().unwrap();
+        Ok(Arc::clone(
+            &inbox.sessions.get(&id).ok_or(Error::Unknown)?.screen,
+        ))
+    }
+
     pub fn screen_text(&self, id: u64) -> Result<String, Error> {
-        let screen = Arc::clone(
-            &self
-                .shared
+        self.screen(id)?
+            .lock()
+            .unwrap()
+            .screen_text()
+            .ok_or(Error::System)
+    }
+
+    pub fn render_frame(
+        &self,
+        id: u64,
+        cells: &mut [MaybeUninit<AnyoneRenderCell>],
+        out: &mut AnyoneFrame,
+    ) -> AnyoneRenderResult {
+        let screen = {
+            let mut inbox = self.shared.inbox.lock().unwrap();
+            inbox.render_borrows.remove(&id);
+            let Some(access) = inbox.sessions.get(&id) else {
+                return AnyoneRenderResult::AnyoneRenderUnknownSession;
+            };
+            Arc::clone(&access.screen)
+        };
+        // No IO code takes the atlas lock. Never hold the mailbox lock while
+        // flattening the snapshot, nor wait for the atlas holding the VT lock.
+        let result = {
+            let mut atlas = self.shared.atlas.lock().unwrap();
+            screen.lock().unwrap().render_frame(&mut atlas, cells, out)
+        };
+        if out.missing_count != 0 {
+            self.shared
                 .inbox
                 .lock()
                 .unwrap()
-                .sessions
-                .get(&id)
-                .ok_or(Error::Unknown)?
-                .screen,
-        );
-        screen.lock().unwrap().screen_text().ok_or(Error::System)
+                .render_borrows
+                .insert(id, screen);
+        }
+        result
+    }
+
+    pub fn reset_glyphs(&self, cols: u16, rows: u16) -> u64 {
+        self.shared.atlas.lock().unwrap().reset(cols, rows)
     }
 
     fn submit(&self, f: impl FnOnce(&mut Inbox) -> Result<(), Error>) -> Result<(), Error> {
@@ -289,7 +332,7 @@ struct Session {
     close_due: Option<Instant>,
     visible: bool,
     dirty_due: Option<Instant>,
-    engine_held: bool,
+    engine_hold: Option<Instant>,
     hold_due: Option<Instant>,
     summary: Summary,
     last_summary: Option<Instant>,
@@ -320,7 +363,7 @@ impl Session {
             close_due: None,
             visible: false,
             dirty_due: None,
-            engine_held: false,
+            engine_hold: None,
             hold_due: None,
             summary: Summary::default(),
             last_summary: None,
@@ -340,17 +383,17 @@ impl Session {
     }
 
     fn effects(&mut self, effects: Effects, now: Instant, updated: bool) {
-        if effects.held && (!self.engine_held || effects.hold_ended) {
-            // Back-to-back frames can end and begin in the same read. Keep
-            // the deadline of the uninterrupted period without wakeups.
-            self.hold_due.get_or_insert(now + HOLD_LIMIT);
-            self.dirty_due = None;
-        } else if effects.hold_ended && self.hold_due.take().is_some() {
-            // A begin/end pair entirely inside one feed never suspended a
-            // render wakeup between feeds. Coalesce it as ordinary output.
-            self.dirty(now, true);
+        if effects.held_since != self.engine_hold {
+            if let Some(start) = effects.held_since {
+                // Match the frame's deadline, even if feeding the rest of
+                // this chunk took a while after the RENDER_HOLD callback.
+                self.hold_due = Some(start + HOLD_LIMIT);
+                self.dirty_due = None;
+            } else if effects.hold_ended && self.hold_due.take().is_some() {
+                self.dirty(now, true);
+            }
+            self.engine_hold = effects.held_since;
         }
-        self.engine_held = effects.held;
         if updated {
             self.dirty(now + DIRTY_DELAY, false);
         }
@@ -663,6 +706,7 @@ impl Session {
         }
         if self.hold_due.is_some_and(|due| now >= due) {
             self.hold_due = None;
+            self.screen.lock().unwrap().render_hold_elapsed();
             self.dirty(now, true);
         }
         if self.dirty_due.is_some_and(|due| now >= due) {

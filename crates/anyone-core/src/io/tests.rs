@@ -33,6 +33,7 @@ fn kevent_failure_is_session_local() {
     let shared = Arc::new(Shared {
         queue: Queue::new().unwrap(),
         inbox: Mutex::default(),
+        atlas: Mutex::default(),
     });
     let worker = Arc::clone(&shared);
     let (tx, rx) = mpsc::channel();
@@ -86,6 +87,7 @@ fn attach_rejects_failed_registration_and_reaps_child() {
     let shared = Shared {
         queue: Queue::new().unwrap(),
         inbox: Mutex::default(),
+        atlas: Mutex::default(),
     };
     let mut driver = Driver::new(
         &shared,
@@ -146,7 +148,7 @@ fn assert_child_reaped(pid: libc::pid_t) {
 fn continuous_hold_keeps_first_deadline() {
     let mut session = Session::new(shell("exec /bin/sleep 8"), Arc::new(Mutex::new(screen())));
     session.visible = true;
-    let start = Instant::now();
+    let mut start = None;
     for i in 0..10 {
         let effects = {
             let mut vt = session.screen.lock().unwrap();
@@ -156,9 +158,10 @@ fn continuous_hold_keeps_first_deadline() {
             vt.write(b"\x1b[?2026hhead");
             vt.drain()
         };
-        assert!(effects.held);
+        let first = *start.get_or_insert(effects.held_since.unwrap());
+        assert_eq!(effects.held_since, Some(first));
         assert_eq!(effects.hold_ended, i != 0);
-        session.effects(effects, start + Duration::from_millis(i * 100), true);
+        session.effects(effects, first + Duration::from_millis(i * 100), true);
     }
     let (tx, rx) = mpsc::channel();
     let callback: Callback = Box::new(move |_, event| {
@@ -166,7 +169,7 @@ fn continuous_hold_keeps_first_deadline() {
             tx.send(()).unwrap();
         }
     });
-    session.tick(1, &callback, start + HOLD_LIMIT);
+    session.tick(1, &callback, start.unwrap() + HOLD_LIMIT);
     assert_eq!(rx.try_recv(), Ok(()));
 }
 
@@ -176,6 +179,7 @@ fn exit_drain_stops_at_eagain_without_eof() {
     let shared = Shared {
         queue: Queue::new().unwrap(),
         inbox: Mutex::default(),
+        atlas: Mutex::default(),
     };
     let mut session = Session::new(pty, Arc::new(Mutex::new(screen())));
     // Simulate the observed leader exit while another writer retains the

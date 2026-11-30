@@ -1,7 +1,15 @@
 mod effects;
+mod render;
 
 pub(crate) use effects::{Effects, Notification, ProgramStatus};
 use effects::{Receiver, Size};
+pub use render::{
+    ANYONE_CELL_BOLD, ANYONE_CELL_FAINT, ANYONE_CELL_HIDDEN, ANYONE_CELL_ITALIC,
+    ANYONE_CELL_OVERLINE, ANYONE_CELL_SELECTED, ANYONE_CELL_SPACER, ANYONE_CELL_STRIKE,
+    ANYONE_CELL_UNDERLINE_MASK, ANYONE_CELL_UNDERLINE_SHIFT, ANYONE_CELL_WIDE, AnyoneFrame,
+    AnyoneMissingGlyph, AnyoneRenderCell, AnyoneRenderCursor, AnyoneRenderResult,
+};
+pub(crate) use render::{Atlas, HOLD_LIMIT};
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
 
@@ -66,6 +74,7 @@ pub(crate) struct Terminal {
     handle: NonNull<c_void>,
     receiver: NonNull<Receiver>,
     size: Size,
+    render: Option<render::Render>,
 }
 
 // SAFETY: Ghostty has no thread affinity; callbacks run synchronously and
@@ -96,6 +105,7 @@ impl Terminal {
             handle,
             receiver,
             size,
+            render: None,
         };
         // SAFETY: the terminal owns both allocations, freeing the engine first.
         unsafe { effects::install(handle.as_ptr(), receiver.as_ptr()) }.then_some(())?;
@@ -117,6 +127,14 @@ impl Terminal {
 
     pub(crate) fn drain(&mut self) -> Effects {
         self.receiver().drain()
+    }
+
+    pub(crate) fn render_hold_elapsed(&mut self) {
+        let receiver = self.receiver();
+        receiver.hold_timed_out = true;
+        // IO can feed another adjacent l/h before the async renderer wakes.
+        // Honor the already-scheduled fallback once, even if l/h rearmed it.
+        receiver.fallback_pending = true;
     }
 
     pub(crate) fn resize(&mut self, cols: u16, rows: u16, w: u32, h: u32) -> bool {
