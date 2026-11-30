@@ -7,6 +7,13 @@ use std::path::Path;
 use std::time::Duration;
 use std::{mem, ptr, slice};
 
+pub use crate::vt::{
+    ANYONE_CELL_BOLD, ANYONE_CELL_FAINT, ANYONE_CELL_HIDDEN, ANYONE_CELL_ITALIC,
+    ANYONE_CELL_OVERLINE, ANYONE_CELL_SELECTED, ANYONE_CELL_SPACER, ANYONE_CELL_STRIKE,
+    ANYONE_CELL_UNDERLINE_MASK, ANYONE_CELL_UNDERLINE_SHIFT, ANYONE_CELL_WIDE, AnyoneFrame,
+    AnyoneMissingGlyph, AnyoneRenderCell, AnyoneRenderCursor, AnyoneRenderResult,
+};
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AnyoneText {
@@ -514,6 +521,35 @@ pub unsafe extern "C" fn anyone_session_spawn(
     )
 }
 
+/// Creates an invisible, read-only session without a child process. Copies
+/// the bytes and waits for registration, not playback; call off the main
+/// thread. The IO worker feeds up to 64 KiB per round, drops protocol replies,
+/// and emits an exit-code-0 summary after the last byte. Returns 0 on failure.
+///
+/// # Safety
+/// Pass a live runtime or NULL and readable bytes for any nonzero len.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_replay(
+    rt: *const AnyoneRuntime,
+    bytes: *const u8,
+    len: usize,
+    cols: u16,
+    rows: u16,
+    cell_width_px: u16,
+    cell_height_px: u16,
+) -> u64 {
+    boundary(0, || {
+        let size = pty::Size {
+            cols,
+            rows,
+            cell_w: cell_width_px,
+            cell_h: cell_height_px,
+        };
+        // SAFETY: FFI caller owns the runtime and byte range for this call.
+        unsafe { runtime(rt).and_then(|rt| rt.replay(input(bytes, len)?, size)) }.unwrap_or(0)
+    })
+}
+
 /// Queues input (copies it before returning). The 8 MiB limit includes pending
 /// commands and protocol replies. Does not wait for the PTY to consume input.
 ///
@@ -641,6 +677,79 @@ pub unsafe extern "C" fn anyone_screen_text_free(result: AnyoneScreenText) {
             unsafe { drop(Box::from_raw(bytes)) };
         }
     });
+}
+
+/// Rebuild the runtime-wide glyph mapping. Returns the new generation, or 0
+/// on invalid dimensions/error. Call once before the first render.
+///
+/// # Safety
+/// Pass a live runtime or NULL. Serialize atlas resets, frame calls and glyph
+/// uploads on the renderer's queue so every reported glyph is uploaded once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_glyphs_reset(
+    rt: *const AnyoneRuntime,
+    slots_per_row: u16,
+    slot_rows: u16,
+) -> u64 {
+    boundary(0, || {
+        // SAFETY: caller keeps the runtime live.
+        unsafe { runtime(rt) }.map_or(0, |rt| rt.reset_glyphs(slots_per_row, slot_rows))
+    })
+}
+
+/// Call off the main thread. Only Drawn writes cells; BufferTooSmall supplies
+/// the required dimensions in out. Unchanged during a synchronized-output
+/// hold supplies dimensions only. AtlasFull requires an atlas reset and retry.
+/// Invalid pointers or an uninitialized atlas return AnyoneRenderError.
+///
+/// # Safety
+/// Pass a live runtime or NULL. out and cells are exclusive, aligned,
+/// nonoverlapping writable storage; NULL cells is valid with zero capacity.
+/// Consume borrowed glyphs on the render queue before the next frame, atlas
+/// reset, explicit session close, or runtime free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_render_frame(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    cells: *mut AnyoneRenderCell,
+    capacity_bytes: usize,
+    out: *mut AnyoneFrame,
+) -> AnyoneRenderResult {
+    use AnyoneRenderResult::AnyoneRenderError;
+    boundary(AnyoneRenderError, || {
+        if out.is_null() || !out.is_aligned() {
+            return AnyoneRenderError;
+        }
+        // SAFETY: caller provides exclusive, writable output (possibly uninitialized).
+        let out = unsafe {
+            out.write(AnyoneFrame::default());
+            &mut *out
+        };
+        let Ok(rt) = (unsafe { runtime(rt) }) else {
+            return AnyoneRenderError;
+        };
+        if !cells.is_aligned() {
+            return AnyoneRenderError;
+        }
+        let cells = if capacity_bytes == 0 {
+            &mut []
+        } else {
+            if cells.is_null()
+                || capacity_bytes > isize::MAX as usize
+                || cells.addr().checked_add(capacity_bytes).is_none()
+            {
+                return AnyoneRenderError;
+            }
+            // SAFETY: caller provides these exclusive bytes, not necessarily initialized.
+            unsafe {
+                slice::from_raw_parts_mut(
+                    cells.cast::<mem::MaybeUninit<AnyoneRenderCell>>(),
+                    capacity_bytes / mem::size_of::<AnyoneRenderCell>(),
+                )
+            }
+        };
+        rt.render_frame(id, cells, out)
+    })
 }
 
 #[cfg(test)]

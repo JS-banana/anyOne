@@ -139,6 +139,82 @@ fn bench_pty() {
     );
 }
 
+#[test]
+#[ignore = "60s release frame benchmark: 200×50, warm cache and atlas"]
+fn bench_render_frame() {
+    use AnyoneRenderResult::AnyoneDrawn;
+    let (tx, rx) = mpsc::channel();
+    let rt = Runtime::new(Box::new(move |_, ev| {
+        if let Event::Summary(s) = ev
+            && s.exit.is_some()
+        {
+            let _ = tx.send(());
+        }
+    }))
+    .unwrap();
+    let size = Size {
+        cols: 200,
+        rows: 50,
+        cell_w: 8,
+        cell_h: 16,
+    };
+    let id = rt.replay(b"", size).unwrap();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let screen = rt.screen(id).unwrap();
+    rt.reset_glyphs(128, 32);
+    let mut cells = vec![MaybeUninit::uninit(); usize::from(size.cols) * usize::from(size.rows)];
+    let full = b"AB".map(|ch| {
+        let mut bytes = b"\x1b[H".to_vec();
+        for row in 0..size.rows {
+            if row != 0 {
+                bytes.extend_from_slice(b"\r\n");
+            }
+            bytes.extend(std::iter::repeat_n(ch, usize::from(size.cols)));
+        }
+        bytes.extend_from_slice(b"\x1b[25;1H");
+        bytes
+    });
+    let partial = [b"\x1b[25;1HA", b"\x1b[25;1HB"];
+    let mut frame = |bytes: &[u8]| {
+        screen.lock().unwrap().write(bytes); // Not timed: this is VT input.
+        let mut info = AnyoneFrame::default();
+        let start = Instant::now();
+        let result = rt.render_frame(id, &mut cells, &mut info);
+        let elapsed = start.elapsed();
+        assert_eq!(result, AnyoneDrawn);
+        (elapsed, info.missing_count)
+    };
+    for bytes in &full {
+        frame(bytes);
+    }
+    for (case, data) in [
+        ("all rows", full.each_ref().map(Vec::as_slice)),
+        ("one row", partial.map(|s| s.as_slice())),
+    ] {
+        let mut rounds = 0;
+        let mut samples = Vec::new();
+        let end = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < end {
+            let (elapsed, missing) = frame(data[rounds % 2]);
+            assert_eq!(missing, 0);
+            // Sample 1/32 in small batches to measure both alternating frames
+            // while bounding the storage used by the faster case.
+            if rounds % 64 < 2 {
+                samples.push(elapsed);
+            }
+            rounds += 1;
+        }
+        samples.sort_unstable();
+        let us = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1].as_secs_f64() * 1e6;
+        println!(
+            "200×50 {case}: {rounds} frames, {} samples; P50={:.2}µs P95={:.2}µs",
+            samples.len(),
+            us(50),
+            us(95)
+        );
+    }
+}
+
 fn worker_cpu(thread: libc::mach_port_t) -> f64 {
     // SAFETY: thread_basic_info matches THREAD_BASIC_INFO and is initialized on success.
     unsafe {

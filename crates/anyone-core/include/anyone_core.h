@@ -9,6 +9,28 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#define ANYONE_CELL_BOLD (1 << 0)
+
+#define ANYONE_CELL_ITALIC (1 << 1)
+
+#define ANYONE_CELL_FAINT (1 << 2)
+
+#define ANYONE_CELL_HIDDEN (1 << 5)
+
+#define ANYONE_CELL_STRIKE (1 << 6)
+
+#define ANYONE_CELL_OVERLINE (1 << 7)
+
+#define ANYONE_CELL_UNDERLINE_SHIFT 8
+
+#define ANYONE_CELL_UNDERLINE_MASK (7 << ANYONE_CELL_UNDERLINE_SHIFT)
+
+#define ANYONE_CELL_WIDE (1 << 11)
+
+#define ANYONE_CELL_SPACER (1 << 12)
+
+#define ANYONE_CELL_SELECTED (1 << 13)
+
 enum AnyoneEventKind
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
@@ -57,6 +79,24 @@ enum AnyoneStatus
 typedef enum AnyoneStatus AnyoneStatus;
 #else
 typedef uint32_t AnyoneStatus;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyoneRenderResult
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneUnchanged = 0,
+  AnyoneDrawn = 1,
+  AnyoneBufferTooSmall = 2,
+  AnyoneAtlasFull = 3,
+  AnyoneRenderUnknownSession = 4,
+  AnyoneRenderError = 5,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneRenderResult AnyoneRenderResult;
+#else
+typedef uint32_t AnyoneRenderResult;
 #endif // __STDC_VERSION__ >= 202311L
 
 /**
@@ -177,6 +217,64 @@ typedef struct {
 } AnyoneScreenText;
 
 /**
+ * Dense row-major 16-byte cell. Colors are 0xAABBGGRR (RGBA bytes on macOS).
+ * A zero background alpha means use the frame's default background.
+ */
+typedef struct {
+  /**
+   * One-based atlas slot; zero means no glyph.
+   */
+  uint32_t slot;
+  uint32_t foreground;
+  uint32_t background;
+  /**
+   * ANYONE_CELL_* bits; underline values: 0 none, 1 single, 2 double,
+   * 3 curly, 4 dotted, 5 dashed. SELECTED is reserved and currently unset.
+   */
+  uint16_t flags;
+  uint16_t reserved;
+} AnyoneRenderCell;
+
+typedef struct {
+  uint16_t x;
+  uint16_t y;
+  bool visible;
+  bool blinking;
+  bool wide_tail;
+  /**
+   * 0 bar, 1 block, 2 underline, 3 hollow block.
+   */
+  uint8_t style;
+  uint32_t color;
+} AnyoneRenderCursor;
+
+typedef struct {
+  uint32_t slot;
+  /**
+   * BOLD, ITALIC and WIDE from ANYONE_CELL_*.
+   */
+  uint16_t flags;
+  AnyoneText text;
+} AnyoneMissingGlyph;
+
+typedef struct {
+  uint16_t cols;
+  uint16_t rows;
+  AnyoneRenderCursor cursor;
+  uint32_t foreground;
+  uint32_t background;
+  uint64_t generation;
+  /**
+   * Borrowed, along with each text, until the next render call for this
+   * ID, explicit session close, or runtime free, whichever occurs first.
+   * If the transport fails asynchronously, consume before rendering any
+   * other frame on this runtime.
+   */
+  const AnyoneMissingGlyph *missing;
+  size_t missing_count;
+} AnyoneFrame;
+
+/**
  * Statically borrowed UTF-8; do not free.
  */
 AnyoneText anyone_version(void);
@@ -240,6 +338,23 @@ AnyoneStatus anyone_runtime_free(AnyoneRuntime *rt);
 AnyoneSpawnResult anyone_session_spawn(const AnyoneRuntime *rt, const AnyoneSpawnSpec *spec);
 
 /**
+ * Creates an invisible, read-only session without a child process. Copies
+ * the bytes and waits for registration, not playback; call off the main
+ * thread. The IO worker feeds up to 64 KiB per round, drops protocol replies,
+ * and emits an exit-code-0 summary after the last byte. Returns 0 on failure.
+ *
+ * # Safety
+ * Pass a live runtime or NULL and readable bytes for any nonzero len.
+ */
+uint64_t anyone_session_replay(const AnyoneRuntime *rt,
+                               const uint8_t *bytes,
+                               size_t len,
+                               uint16_t cols,
+                               uint16_t rows,
+                               uint16_t cell_width_px,
+                               uint16_t cell_height_px);
+
+/**
  * Queues input (copies it before returning). The 8 MiB limit includes pending
  * commands and protocol replies. Does not wait for the PTY to consume input.
  *
@@ -297,5 +412,33 @@ AnyoneScreenText anyone_session_screen_text(const AnyoneRuntime *rt, uint64_t id
  * Pass the unmodified result of anyone_session_screen_text exactly once.
  */
 void anyone_screen_text_free(AnyoneScreenText result);
+
+/**
+ * Rebuild the runtime-wide glyph mapping. Returns the new generation, or 0
+ * on invalid dimensions/error. Call once before the first render.
+ *
+ * # Safety
+ * Pass a live runtime or NULL. Serialize atlas resets, frame calls and glyph
+ * uploads on the renderer's queue so every reported glyph is uploaded once.
+ */
+uint64_t anyone_glyphs_reset(const AnyoneRuntime *rt, uint16_t slots_per_row, uint16_t slot_rows);
+
+/**
+ * Call off the main thread. Only Drawn writes cells; BufferTooSmall supplies
+ * the required dimensions in out. Unchanged during a synchronized-output
+ * hold supplies dimensions only. AtlasFull requires an atlas reset and retry.
+ * Invalid pointers or an uninitialized atlas return AnyoneRenderError.
+ *
+ * # Safety
+ * Pass a live runtime or NULL. out and cells are exclusive, aligned,
+ * nonoverlapping writable storage; NULL cells is valid with zero capacity.
+ * Consume borrowed glyphs on the render queue before the next frame, atlas
+ * reset, explicit session close, or runtime free.
+ */
+AnyoneRenderResult anyone_render_frame(const AnyoneRuntime *rt,
+                                       uint64_t id,
+                                       AnyoneRenderCell *cells,
+                                       size_t capacity_bytes,
+                                       AnyoneFrame *out);
 
 #endif  /* ANYONE_CORE_H */

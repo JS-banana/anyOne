@@ -33,6 +33,7 @@ fn kevent_failure_is_session_local() {
     let shared = Arc::new(Shared {
         queue: Queue::new().unwrap(),
         inbox: Mutex::default(),
+        atlas: Mutex::default(),
     });
     let worker = Arc::clone(&shared);
     let (tx, rx) = mpsc::channel();
@@ -60,6 +61,24 @@ fn kevent_failure_is_session_local() {
         thread: Mutex::new(Some(thread)),
     };
     started.recv_timeout(Duration::from_secs(3)).unwrap();
+    let failed_screen = rt.screen(1).unwrap();
+    failed_screen.lock().unwrap().write(b"Z");
+    rt.reset_glyphs(32, 8);
+    let mut frame = AnyoneFrame::default();
+    let mut cells = vec![MaybeUninit::uninit(); usize::from(SIZE.cols) * usize::from(SIZE.rows)];
+    assert_eq!(
+        rt.render_frame(1, &mut cells, &mut frame),
+        AnyoneRenderResult::AnyoneDrawn
+    );
+    assert_eq!(frame.missing_count, 1);
+    assert!(
+        rt.shared
+            .inbox
+            .lock()
+            .unwrap()
+            .render_borrows
+            .contains_key(&1)
+    );
     rt.write(1, b"do not reach the PTY\n").unwrap();
     rt.write(2, b"ok\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -76,9 +95,57 @@ fn kevent_failure_is_session_local() {
         ]
     );
     assert_eq!(rt.screen_text(1), Err(Error::Unknown));
+    assert!(rt.shared.inbox.lock().unwrap().render_borrows.is_empty());
     assert!(rt.screen_text(2).unwrap().contains("still running"));
     assert_child_reaped(pid);
     rt.shutdown().unwrap();
+    assert_eq!(Arc::strong_count(&failed_screen), 1);
+    drop(failed_screen);
+    // SAFETY: although the VT is gone, the latest glyph payload is guarded
+    // by the atlas until the next frame or runtime free.
+    let text = unsafe { (*frame.missing).text };
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(text.ptr, text.len) },
+        b"Z"
+    );
+}
+
+#[test]
+fn concurrent_close_does_not_reinsert_render_borrow() {
+    let rt = Runtime::new(Box::new(|_, _| {})).unwrap();
+    let id = rt.replay(b"", SIZE).unwrap();
+    let screen = rt.screen(id).unwrap();
+    screen.lock().unwrap().write(b"Z");
+    rt.reset_glyphs(32, 8);
+    thread::scope(|scope| {
+        // Block flattening after the render thread acquires its Screen Arc.
+        let atlas = rt.shared.atlas.lock().unwrap();
+        let initial = Arc::strong_count(&screen);
+        let draw = scope.spawn(|| {
+            let mut frame = AnyoneFrame::default();
+            let mut cells =
+                vec![MaybeUninit::uninit(); usize::from(SIZE.cols) * usize::from(SIZE.rows)];
+            assert_eq!(
+                rt.render_frame(id, &mut cells, &mut frame),
+                AnyoneRenderResult::AnyoneDrawn
+            );
+            assert_eq!(frame.missing_count, 1);
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Arc::strong_count(&screen) == initial {
+            assert!(
+                Instant::now() < deadline,
+                "render failed to reach the atlas lock"
+            );
+            thread::yield_now();
+        }
+        rt.close(id).unwrap();
+        drop(atlas);
+        draw.join().unwrap();
+    });
+    assert!(rt.shared.inbox.lock().unwrap().render_borrows.is_empty());
+    rt.shutdown().unwrap();
+    assert_eq!(Arc::strong_count(&screen), 1);
 }
 
 #[test]
@@ -86,6 +153,7 @@ fn attach_rejects_failed_registration_and_reaps_child() {
     let shared = Shared {
         queue: Queue::new().unwrap(),
         inbox: Mutex::default(),
+        atlas: Mutex::default(),
     };
     let mut driver = Driver::new(
         &shared,
@@ -144,9 +212,12 @@ fn assert_child_reaped(pid: libc::pid_t) {
 
 #[test]
 fn continuous_hold_keeps_first_deadline() {
-    let mut session = Session::new(shell("exec /bin/sleep 8"), Arc::new(Mutex::new(screen())));
+    let mut session = Session::new(
+        Some(shell("exec /bin/sleep 8")),
+        Arc::new(Mutex::new(screen())),
+    );
     session.visible = true;
-    let start = Instant::now();
+    let mut start = None;
     for i in 0..10 {
         let effects = {
             let mut vt = session.screen.lock().unwrap();
@@ -156,9 +227,10 @@ fn continuous_hold_keeps_first_deadline() {
             vt.write(b"\x1b[?2026hhead");
             vt.drain()
         };
-        assert!(effects.held);
+        let first = *start.get_or_insert(effects.held_since.unwrap());
+        assert_eq!(effects.held_since, Some(first));
         assert_eq!(effects.hold_ended, i != 0);
-        session.effects(effects, start + Duration::from_millis(i * 100), true);
+        session.effects(effects, first + Duration::from_millis(i * 100), true);
     }
     let (tx, rx) = mpsc::channel();
     let callback: Callback = Box::new(move |_, event| {
@@ -166,7 +238,7 @@ fn continuous_hold_keeps_first_deadline() {
             tx.send(()).unwrap();
         }
     });
-    session.tick(1, &callback, start + HOLD_LIMIT);
+    session.tick(1, &callback, start.unwrap() + HOLD_LIMIT);
     assert_eq!(rx.try_recv(), Ok(()));
 }
 
@@ -176,8 +248,9 @@ fn exit_drain_stops_at_eagain_without_eof() {
     let shared = Shared {
         queue: Queue::new().unwrap(),
         inbox: Mutex::default(),
+        atlas: Mutex::default(),
     };
-    let mut session = Session::new(pty, Arc::new(Mutex::new(screen())));
+    let mut session = Session::new(Some(pty), Arc::new(Mutex::new(screen())));
     // Simulate the observed leader exit while another writer retains the
     // slave. Using a live slave guarantees this exercises EAGAIN, not EOF.
     session.root_exit = RootExit::Exited(Exit::Code(4));

@@ -11,10 +11,20 @@ if [ ! -f "$root/target/release/libanyone_core.a" ]; then
 fi
 swift build --package-path "$package" --configuration release
 bin=$(swift build --package-path "$package" --configuration release --show-bin-path)
+resources=$bin/anyOne_AnyOneApp.bundle
+if [ ! -f "$resources/Contents/Resources/default.metallib" ]; then
+  echo 'default.metallib was not built: SwiftPM compiles .metal resources only with Xcode 27+ and the Metal toolchain (xcodebuild -downloadComponent metaltoolchain)' >&2
+  exit 1
+fi
 
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$package/Info.plist" "$app/Contents/Info.plist"
+cp -R "$resources" "$app/Contents/Resources/"
+if [ ! -f "$app/Contents/Resources/anyOne_AnyOneApp.bundle/Contents/Resources/default.metallib" ]; then
+  echo 'default.metallib was not built: SwiftPM compiles .metal resources only with Xcode 27+ and the Metal toolchain (xcodebuild -downloadComponent metaltoolchain)' >&2
+  exit 1
+fi
 install -m 755 "$bin/anyOne" "$app/Contents/MacOS/anyOne"
 codesign --force --sign - "$app"
 printf 'Bundled %s\n' "$app"

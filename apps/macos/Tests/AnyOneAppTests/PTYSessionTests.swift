@@ -4,6 +4,8 @@ import Dispatch
 import Foundation
 import Testing
 
+@testable import AnyOneApp
+
 private final class ExitContext {
   let completed = DispatchSemaphore(value: 0)
   var result: (id: UInt64, code: Int32)?
@@ -27,6 +29,54 @@ private let onEvent:
 struct PTYSessionTests {
   @Test func swiftSpawnsPTYAndReadsFinalScreen() async throws {
     try await Task.detached { try Self.roundTrip() }.value
+  }
+
+  @Test @MainActor func atlasLimitShowsErrorAndClosesTheLiveProcess() async throws {
+    let home = try await Task.detached {
+      let path = URL(fileURLWithPath: "/tmp").appendingPathComponent("anyone-\(UUID().uuidString)")
+      try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+      return path
+    }.value
+    let oldHome = getenv("ANYONE_HOME").map { String(cString: $0) }
+    defer {
+      if let oldHome { setenv("ANYONE_HOME", oldHome, 1) } else { unsetenv("ANYONE_HOME") }
+      Task.detached { try? FileManager.default.removeItem(at: home) }
+    }
+    try #require(setenv("ANYONE_HOME", home.path, 1) == 0)
+    let marker = home.appendingPathComponent("pid")
+    let script = #"printf 'ABCDEFGHIJKL'; printf '%s\n' "$$" > "$1"; exec /bin/sleep 30"#
+    let view = TerminalView(
+      argv: ["/bin/sh", "-c", script, "sh", marker.path],
+      atlasLimits: .init(initial: 36, maximum: 36))
+    // Drive the same view/worker path without a window server refresh or drawable.
+    view.updateSurface(
+      TerminalSurfaceSize(width: 240, height: 100, scale: 1), attached: true, showing: true)
+    let deadline = ContinuousClock.now + .seconds(6)
+    var pid: pid_t?
+    var reaped = false
+    while ContinuousClock.now < deadline {
+      if pid == nil {
+        pid = await Task.detached {
+          guard let text = try? String(contentsOf: marker, encoding: .utf8) else {
+            return nil as pid_t?
+          }
+          return pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }.value
+      }
+      if let pid {
+        view.requestFrame { nil }
+        if view.failed && kill(pid, 0) == -1 && errno == ESRCH {
+          reaped = true
+          break
+        }
+      }
+      try? await Task.sleep(for: .milliseconds(20))
+    }
+    // Capture the outcome before the test's cleanup calls stop itself.
+    let failed = view.failed
+    await withCheckedContinuation { continuation in view.stop { continuation.resume() } }
+    #expect(pid != nil)
+    #expect(failed && reaped)
   }
 
   private static func roundTrip() throws {

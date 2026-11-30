@@ -7,7 +7,7 @@ on:
 
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: xcode-27
     env:
       ANYONE_DEPS_DIR: ${{ github.workspace }}/build/anyone-deps
     steps:
@@ -16,4 +16,11 @@ jobs:
         with:
           path: ${{ env.ANYONE_DEPS_DIR }}
           key: ${{ runner.os }}-${{ runner.arch }}-ghostty-vt-1.0.2
+      - run: xcodebuild -version
+      - name: Install Metal toolchain
+        run: |
+          if ! xcodebuild -showComponent metaltoolchain | grep -q 'Status: installed'; then
+            xcodebuild -downloadComponent metaltoolchain
+          fi
+          xcrun --find metal
       - run: scripts/check.sh

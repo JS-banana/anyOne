@@ -185,11 +185,11 @@ fn queries_sizes_and_sanitizes_effects() {
     );
     assert_eq!(effects.clipboard.as_deref(), Some("Hello"));
     assert_eq!(effects.bells, 2);
-    assert!(effects.held && !effects.hold_ended);
+    assert!(effects.held_since.is_some() && !effects.hold_ended);
     assert!(vt.drain().clipboard.is_none());
     vt.write(b"\x1b[?2026l\x1b]7501;state=clear\x07");
     let effects = vt.drain();
-    assert!(!effects.held && effects.hold_ended);
+    assert!(effects.held_since.is_none() && effects.hold_ended);
     assert_eq!(effects.status, Some(None));
 }
 
