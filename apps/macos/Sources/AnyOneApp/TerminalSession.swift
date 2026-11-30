@@ -49,9 +49,19 @@ private let onTerminalEvent:
     Unmanaged<TerminalEvents>.fromOpaque(ctx).takeUnretainedValue().receive(event.pointee)
   }
 
-// Owned and freed only off-main, either by the live render queue or a
-// synchronous fixture caller. The runtime joins before releasing the context.
+// The runtime joins before releasing the callback context.
 final class TerminalRuntime {
+  // Exclusive ownership transferred to the release closure at deinit.
+  private struct Release: @unchecked Sendable {
+    let raw: OpaquePointer
+    let events: TerminalEvents
+
+    func run() {
+      _ = anyone_runtime_free(raw)
+      withExtendedLifetime(events) {}
+    }
+  }
+
   let raw: OpaquePointer
   let events: TerminalEvents
 
@@ -63,8 +73,12 @@ final class TerminalRuntime {
   }
 
   deinit {
-    _ = anyone_runtime_free(raw)
-    withExtendedLifetime(events) {}
+    let release = Release(raw: raw, events: events)
+    if Thread.isMainThread {
+      DispatchQueue.global(qos: .utility).async { release.run() }
+    } else {
+      release.run()
+    }
   }
 
   func replay(_ bytes: Data, grid: TerminalGrid, metrics: CellMetrics) throws -> UInt64 {

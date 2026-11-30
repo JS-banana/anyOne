@@ -173,6 +173,41 @@ struct TerminalRenderTests {
     }.value
   }
 
+  @Test func atlasFullResetsThenGrowsWhenTheFrameNeedsIt() async throws {
+    try await Task.detached {
+      let runtime = try TerminalRuntime()
+      let fonts = TerminalFonts(scale: 1)
+      let grid = TerminalGrid(cols: 16, rows: 2)
+      let edge = 36
+      #expect((edge / fonts.metrics.width) * (edge / fonts.metrics.height) == 8)
+      func render(_ renderer: TerminalRenderer, _ text: String) throws {
+        let id = try runtime.replay(Data(text.utf8), grid: grid, metrics: fonts.metrics)
+        let image = try renderer.image(runtime: runtime.raw, id: id, grid: grid, fonts: fonts)
+        #expect(image.width == fonts.metrics.surfaceSize(grid).x)
+        #expect(anyone_session_close(runtime.raw, id) == UInt32(AnyoneOk.rawValue))
+      }
+      // First repack eight different glyphs without being allowed to grow.
+      let limits = TerminalRenderer.AtlasLimits(initial: edge, maximum: edge)
+      let fixed = try TerminalRenderer(atlasLimits: limits)
+      try render(fixed, "ABCDEFGH")
+      try render(fixed, "IJKLMNOP")
+      // Twelve distinct glyphs cannot fit even after resetting the first atlas.
+      let growable = try TerminalRenderer(atlasLimits: .init(initial: edge, maximum: 2 * edge))
+      try render(growable, "ABCDEFGHIJKL")
+    }.value
+  }
+
+  @Test func offscreenReplayPollsATrailingSynchronizedHold() async throws {
+    try await Task.detached {
+      let metrics = TerminalFonts(scale: 2).metrics
+      let bytes = Data("\u{1b}[?25l\u{1b}[?2026h█".utf8)
+      let image = try TerminalFixture.image(bytes, grid: TerminalGrid(cols: 2, rows: 1), scale: 2)
+      let data = try #require(image.dataProvider?.data) as Data
+      let i = metrics.inset.y * image.bytesPerRow + metrics.inset.x * 4
+      #expect(data[i..<(i + 4)] != data[0..<4])
+    }.value
+  }
+
   @Test func fallbackGlyphsLeaveTheirSlotEdgesClear() async throws {
     try await Task.detached {
       let device = try #require(MTLCreateSystemDefaultDevice())

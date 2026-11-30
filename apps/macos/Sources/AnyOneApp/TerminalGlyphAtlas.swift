@@ -204,14 +204,16 @@ struct GlyphSlots {
 // Queue confined. The renderer waits for previous reads to complete before
 // writing new regions or flags in the shared atlas.
 final class TerminalGlyphAtlas {
+  let edge: Int
   let slots: GlyphSlots
   let texture: any MTLTexture
   let colorFlags: any MTLBuffer
   private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
   private var bitmap: [UInt8]
 
-  init(device: any MTLDevice, metrics: CellMetrics) throws {
-    slots = GlyphSlots(columns: 2048 / metrics.width, rows: 2048 / metrics.height, metrics: metrics)
+  init(device: any MTLDevice, metrics: CellMetrics, edge: Int = 2048) throws {
+    self.edge = edge
+    slots = GlyphSlots(columns: edge / metrics.width, rows: edge / metrics.height, metrics: metrics)
     guard slots.columns >= 2, slots.rows >= 1 else { throw TerminalRenderError.resource }
     let descriptor = MTLTextureDescriptor.texture2DDescriptor(
       pixelFormat: .rgba8Unorm, width: slots.columns * metrics.width,

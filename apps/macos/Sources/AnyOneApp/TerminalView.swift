@@ -4,7 +4,7 @@ import Metal
 import QuartzCore
 import os
 
-private struct TerminalSurfaceSize: Equatable, Sendable {
+struct TerminalSurfaceSize: Equatable, Sendable {
   let width: Int
   let height: Int
   let scale: CGFloat
@@ -26,26 +26,35 @@ private struct DrawableSource: @unchecked Sendable {
 
 // State and all core/Metal work stay on queue.
 private final class LiveTerminal: @unchecked Sendable {
-  private struct State {
+  // While live, only the serial queue accesses State. At deinit its last
+  // owner is transferred to the queue solely to close and release it.
+  private struct State: @unchecked Sendable {
     let runtime: TerminalRuntime
     let renderer: TerminalRenderer
     let id: UInt64
     var fonts: TerminalFonts
     var grid: TerminalGrid
     var visible: Bool
+
+    func close() { _ = anyone_session_close(runtime.raw, id) }
   }
   private let queue = DispatchQueue(
     label: "anyone.render", qos: .utility, autoreleaseFrequency: .workItem)
   private var state: State?
 
+  deinit {
+    if let state { queue.async { state.close() } }
+  }
+
   func start(
     _ argv: [String], size: TerminalSurfaceSize, visible: Bool, events: TerminalEvents,
+    atlasLimits: TerminalRenderer.AtlasLimits,
     done: @escaping @MainActor @Sendable ((any MTLDevice)?) -> Void
   ) {
     queue.async {
       let device: (any MTLDevice)?
       do {
-        let renderer = try TerminalRenderer()
+        let renderer = try TerminalRenderer(atlasLimits: atlasLimits)
         let fonts = TerminalFonts(scale: size.scale)
         let grid = size.grid(fonts.metrics)
         let runtime = try TerminalRuntime(events: events)
@@ -85,7 +94,8 @@ private final class LiveTerminal: @unchecked Sendable {
   }
 
   func draw(
-    source: DrawableSource, focused: Bool, blinkPhase: Bool, force: Bool,
+    surface: @escaping @Sendable () -> TerminalRenderer.Surface?,
+    focused: Bool, blinkPhase: Bool, force: Bool,
     done: @escaping @MainActor @Sendable (TerminalRenderer.Outcome?) -> Void
   ) {
     queue.async {
@@ -95,10 +105,7 @@ private final class LiveTerminal: @unchecked Sendable {
           try s.renderer.configure(runtime: s.runtime.raw, fonts: s.fonts)
           result = try s.renderer.draw(
             runtime: s.runtime.raw, id: s.id, grid: s.grid, fonts: s.fonts,
-            focused: focused, blinkPhase: blinkPhase, force: force
-          ) {
-            source.acquire()
-          }
+            focused: focused, blinkPhase: blinkPhase, force: force, surface: surface)
         } catch {
           result = nil
         }
@@ -111,7 +118,7 @@ private final class LiveTerminal: @unchecked Sendable {
 
   func stop(done: @escaping @MainActor @Sendable () -> Void) {
     queue.async {
-      if let s = self.state { _ = anyone_session_close(s.runtime.raw, s.id) }
+      self.state?.close()
       self.state = nil  // Joins IO after closing the process group.
       DispatchQueue.main.async { done() }
     }
@@ -121,6 +128,7 @@ private final class LiveTerminal: @unchecked Sendable {
 @MainActor
 final class TerminalView: NSView {
   private let argv: [String]
+  private let atlasLimits: TerminalRenderer.AtlasLimits
   private var worker: LiveTerminal?
   private var link: CADisplayLink?
   private var timer: Timer?
@@ -131,14 +139,15 @@ final class TerminalView: NSView {
   private var wantsFrame = false
   private var forceFrame = false
   private var stopped = false
-  private var failed = false
+  private(set) var failed = false
   private var ticks = 0
   private let trace =
     getenv("ANYONE_TRACE_DISPLAY_LINK").map { String(cString: $0) == "1" } ?? false
   private let logger = Logger(subsystem: "anyOne", category: "TerminalDisplayLink")
 
-  init(argv: [String]) {
+  init(argv: [String], atlasLimits: TerminalRenderer.AtlasLimits = .standard) {
     self.argv = argv
+    self.atlasLimits = atlasLimits
     super.init(frame: .zero)
     wantsLayer = true
   }
@@ -173,6 +182,7 @@ final class TerminalView: NSView {
       self.link = link
     }
     refreshSurface()
+    if ready, visible, wantsFrame, !rendering { link?.isPaused = false }
   }
 
   override func layout() {
@@ -209,11 +219,16 @@ final class TerminalView: NSView {
     let attached = window != nil && size.width > 0 && size.height > 0
     let showing =
       attached && window?.occlusionState.contains(.visible) == true && !isHiddenOrHasHiddenAncestor
+    updateSurface(size, attached: attached, showing: showing)
+  }
+
+  func updateSurface(_ size: TerminalSurfaceSize, attached: Bool, showing: Bool) {
+    guard !stopped, !failed else { return }
     guard surface != size || visible != showing || (worker == nil && attached) else { return }
     surface = size
     visible = showing
     if size.width > 0, size.height > 0 {
-      metalLayer.contentsScale = scale
+      metalLayer.contentsScale = size.scale
       metalLayer.drawableSize = CGSize(width: size.width, height: size.height)
     }
     if let worker {
@@ -222,7 +237,8 @@ final class TerminalView: NSView {
       let worker = LiveTerminal()
       self.worker = worker
       worker.start(
-        argv, size: size, visible: showing, events: TerminalEvents { [weak self] in self?.wake() }
+        argv, size: size, visible: showing, events: TerminalEvents { [weak self] in self?.wake() },
+        atlasLimits: atlasLimits
       ) {
         [weak self] device in
         guard let self, !self.stopped else { return }
@@ -259,14 +275,19 @@ final class TerminalView: NSView {
     ticks += 1
     if trace { logger.notice("tick count=\(self.ticks)") }
     link.isPaused = true  // At most one render request in flight.
-    guard ready, visible, !rendering, let worker else { return }
+    requestFrame()
+  }
+
+  func requestFrame(surface: (@Sendable () -> TerminalRenderer.Surface?)? = nil) {
+    guard ready, visible, !rendering, !failed, !stopped, let worker else { return }
     rendering = true
     wantsFrame = false
     let force = forceFrame
     forceFrame = false
     let phase = Int(CACurrentMediaTime() / Self.blinkHalfPeriod)
+    let source = DrawableSource(layer: metalLayer)
     worker.draw(
-      source: DrawableSource(layer: metalLayer), focused: window?.isKeyWindow == true,
+      surface: surface ?? { source.acquire() }, focused: window?.isKeyWindow == true,
       blinkPhase: phase % 2 == 0, force: force
     ) {
       [weak self] result in
@@ -321,6 +342,7 @@ final class TerminalView: NSView {
   private func showError() {
     failed = true
     stopCallbacks()
+    worker?.stop {}
     let label = NSTextField(labelWithString: "无法启动或渲染终端")
     label.translatesAutoresizingMaskIntoConstraints = false
     addSubview(label)

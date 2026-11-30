@@ -9,7 +9,15 @@ import QuartzCore
 // slot semaphores from another thread. No AppKit view is touched here.
 final class TerminalRenderer {
   static let pixelFormat: MTLPixelFormat = .bgra8Unorm
+  // All supported Metal devices (Apple Silicon) allow at least 8192².
+  struct AtlasLimits: Sendable {
+    static let standard = Self(initial: 2048, maximum: 8192)
+    let initial: Int
+    let maximum: Int
+  }
+
   let device: any MTLDevice
+  private let atlasLimits: AtlasLimits
   private let commands: any MTLCommandQueue
   private let backgroundPipeline: any MTLRenderPipelineState
   private let glyphPipeline: any MTLRenderPipelineState
@@ -57,7 +65,8 @@ final class TerminalRenderer {
   private var atlasScale: CGFloat?
   private var generation: UInt64 = 0
 
-  init() throws {
+  init(atlasLimits: AtlasLimits = .standard) throws {
+    self.atlasLimits = atlasLimits
     guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
       throw TerminalRenderError.resource
     }
@@ -89,8 +98,16 @@ final class TerminalRenderer {
 
   func configure(runtime: OpaquePointer, fonts: TerminalFonts) throws {
     guard atlas?.slots.metrics != fonts.metrics || atlasScale != fonts.scale else { return }
-    atlas = try TerminalGlyphAtlas(device: device, metrics: fonts.metrics)
+    try replaceAtlas(runtime: runtime, metrics: fonts.metrics, edge: atlasLimits.initial)
     atlasScale = fonts.scale
+  }
+
+  private func replaceAtlas(runtime: OpaquePointer, metrics: CellMetrics, edge: Int) throws {
+    // Don't overlap potentially large old/new textures. Nothing on main waits.
+    lastCommand?.waitUntilCompleted()
+    lastCommand = nil
+    atlas = nil
+    atlas = try TerminalGlyphAtlas(device: device, metrics: metrics, edge: edge)
     try reset(runtime: runtime)
   }
 
@@ -107,7 +124,7 @@ final class TerminalRenderer {
     runtime: OpaquePointer, id: UInt64, grid: TerminalGrid, fonts: TerminalFonts,
     focused: Bool, blinkPhase: Bool, force: Bool = false, surface: () -> Surface?
   ) throws -> Outcome {
-    guard let atlas else { throw TerminalRenderError.resource }
+    guard atlas != nil else { throw TerminalRenderError.resource }
     let slot = ring[next]
     slot.available.wait()
     do {
@@ -129,9 +146,15 @@ final class TerminalRenderer {
           capacity = Self.cellBytes(info.cols, info.rows)
           continue
         case UInt32(AnyoneAtlasFull.rawValue):
-          guard !didReset else { throw TerminalRenderError.atlasFull }
-          try reset(runtime: runtime)
-          didReset = true
+          if didReset {
+            let edge = atlas!.edge
+            let nextEdge = min(edge * 2, atlasLimits.maximum)
+            guard nextEdge > edge else { throw TerminalRenderError.atlasFull }
+            try replaceAtlas(runtime: runtime, metrics: fonts.metrics, edge: nextEdge)
+          } else {
+            try reset(runtime: runtime)
+            didReset = true
+          }
           continue
         case UInt32(AnyoneDrawn.rawValue):
           guard info.generation == generation else { throw TerminalRenderError.frame }
@@ -140,7 +163,7 @@ final class TerminalRenderer {
             // Single command queue: completing the latest read covers all prior reads.
             lastCommand?.waitUntilCompleted()
             for glyph in UnsafeBufferPointer(start: info.missing, count: info.missing_count) {
-              try atlas.upload(glyph, fonts: fonts)
+              try atlas!.upload(glyph, fonts: fonts)
             }
           }
           info.missing = nil
@@ -164,7 +187,7 @@ final class TerminalRenderer {
     drawingSlot.available.wait()
     do {
       let command = try encode(
-        target, info: info, slot: drawingSlot, showCursor: showCursor, atlas: atlas)
+        target, info: info, slot: drawingSlot, showCursor: showCursor, atlas: atlas!)
       lastCommand = command
       pending = false
       paintedCursor = showCursor
@@ -256,10 +279,14 @@ final class TerminalRenderer {
         Surface(texture: texture)
       }
     }
+    let deadline = CACurrentMediaTime() + 1.2
     var result = try drawImage()
-    if case .idle = result {
-      // The recorded stream can end inside a synchronized-output hold.
-      Thread.sleep(forTimeInterval: 1)
+    while case .idle = result {
+      // The stream can end inside a hold. Probe until the core's timeout
+      // rather than depending on one sleep at exactly the hold boundary.
+      let remaining = deadline - CACurrentMediaTime()
+      guard remaining > 0 else { break }
+      Thread.sleep(forTimeInterval: min(0.02, remaining))
       result = try drawImage()
     }
     guard case .presented = result, let command = lastCommand else {
