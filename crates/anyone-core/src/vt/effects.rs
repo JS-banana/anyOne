@@ -1,0 +1,312 @@
+//! Synchronous Ghostty 1.0.2 effects (terminal.h, types.h, size_report.h).
+use super::{Handle, SUCCESS, ghostty_terminal_get, ghostty_terminal_set};
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{mem, ptr, slice};
+
+const CLIPBOARD_LIMIT: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProgramStatus {
+    pub state: u32,
+    pub kind: u32,
+    pub progress: i8,
+    pub app: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Notification {
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Default)]
+pub(crate) struct Effects {
+    pub replies: Vec<Vec<u8>>,
+    // Some(None) is a root clear; None means there was no root report.
+    pub status: Option<Option<ProgramStatus>>,
+    pub title: Option<String>,
+    pub bells: u32,
+    pub notification: Option<Notification>,
+    pub clipboard: Option<String>,
+    pub ignored_status: u64,
+    pub dropped_clipboard: u64,
+    pub callback_panicked: bool,
+    pub held: bool,
+    pub hold_ended: bool,
+}
+
+pub(super) struct Receiver {
+    pub size: Size,
+    effects: Effects,
+    held: bool,
+    #[cfg(test)]
+    pub reports: Vec<ProgramStatus>,
+    #[cfg(test)]
+    pub title_changes: usize,
+}
+
+impl Receiver {
+    pub fn new(size: Size) -> Self {
+        Self {
+            size,
+            effects: Effects::default(),
+            held: false,
+            #[cfg(test)]
+            reports: Vec::new(),
+            #[cfg(test)]
+            title_changes: 0,
+        }
+    }
+
+    pub fn drain(&mut self) -> Effects {
+        let mut effects = mem::take(&mut self.effects);
+        effects.held = self.held;
+        effects
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct Size {
+    pub rows: u16,
+    pub cols: u16,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Text {
+    ptr: *const u8,
+    len: usize,
+}
+
+impl Text {
+    const EMPTY: Self = Self::borrowed(b"");
+
+    const fn borrowed(bytes: &'static [u8]) -> Self {
+        Self {
+            ptr: bytes.as_ptr(),
+            len: bytes.len(),
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: instances originate from Ghostty with a callback-scoped
+        // borrow, or static data. Empty Ghostty strings may use NULL.
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    fn plain(&self) -> String {
+        String::from_utf8_lossy(self.bytes()).into_owned()
+    }
+
+    fn cleaned(&self) -> String {
+        let mut text = self.plain();
+        text.retain(|c| {
+            !c.is_control()
+                && !matches!(c,
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        });
+        text
+    }
+}
+
+#[repr(C)]
+struct StatusReport {
+    state: u32,
+    kind: u32,
+    progress: i8,
+    id: Text,
+    app: Text,
+    title: Text,
+    message: Text,
+}
+
+#[repr(C)]
+struct NotificationRequest {
+    title: Text,
+    body: Text,
+}
+
+#[repr(C)]
+struct ClipboardContent {
+    mime: Text,
+    data: Text,
+}
+
+#[repr(C)]
+struct ClipboardRequest {
+    location: u32,
+    contents: *const ClipboardContent,
+    contents_len: usize,
+    name: Text,
+    granted: bool,
+    can_remember: bool,
+    ctx: *const c_void,
+    reply: unsafe extern "C" fn(*const ClipboardRequest, *const c_void),
+}
+
+fn callback<T>(userdata: *mut c_void, fallback: T, f: impl FnOnce(&mut Receiver) -> T) -> T {
+    // SAFETY: only registered by Terminal; the receiver is fixed in its
+    // UnsafeCell and never borrowed by the caller during an engine call.
+    // TITLE is explicitly callback-safe and does not trigger another callback.
+    let receiver = unsafe { &mut *userdata.cast::<Receiver>() };
+    match catch_unwind(AssertUnwindSafe(|| f(receiver))) {
+        Ok(value) => value,
+        Err(payload) => {
+            mem::forget(payload);
+            receiver.effects.callback_panicked = true;
+            fallback
+        }
+    }
+}
+
+extern "C" fn write_pty(_: Handle, data: *mut c_void, ptr: *const u8, len: usize) {
+    callback(data, (), |r| {
+        if len != 0 {
+            // SAFETY: Ghostty supplies a nonempty borrowed slice for this call.
+            r.effects
+                .replies
+                .push(unsafe { slice::from_raw_parts(ptr, len) }.to_vec());
+        }
+    });
+}
+
+extern "C" fn program_status(_: Handle, data: *mut c_void, report: *const StatusReport) {
+    callback(data, (), |r| {
+        // SAFETY: Ghostty supplies a valid borrowed report for this call.
+        let report = unsafe { &*report };
+        if report.id.len != 0 {
+            r.effects.ignored_status = r.effects.ignored_status.saturating_add(1);
+            return;
+        }
+        let status = ProgramStatus {
+            state: report.state,
+            kind: report.kind,
+            progress: report.progress,
+            app: report.app.cleaned(),
+            message: report.message.cleaned(),
+        };
+        #[cfg(test)]
+        r.reports.push(status.clone());
+        r.effects.status = Some((status.state != 5).then_some(status));
+    });
+}
+
+extern "C" fn title_changed(terminal: Handle, data: *mut c_void) {
+    callback(data, (), |r| {
+        let mut title = Text::EMPTY;
+        // SAFETY: DATA_TITLE=12 writes a GhosttyString and is permitted here.
+        if unsafe { ghostty_terminal_get(terminal, 12, ptr::from_mut(&mut title).cast()) }
+            == SUCCESS
+        {
+            r.effects.title = Some(title.cleaned());
+            #[cfg(test)]
+            {
+                r.title_changes += 1;
+            }
+        }
+    });
+}
+
+extern "C" fn bell(_: Handle, data: *mut c_void) {
+    callback(data, (), |r| {
+        r.effects.bells = r.effects.bells.saturating_add(1)
+    });
+}
+
+extern "C" fn notification(_: Handle, data: *mut c_void, request: *const NotificationRequest) {
+    callback(data, (), |r| {
+        // SAFETY: Ghostty supplies a valid borrowed request for this call.
+        let request = unsafe { &*request };
+        r.effects.notification = Some(Notification {
+            title: request.title.cleaned(),
+            body: request.body.cleaned(),
+        });
+    });
+}
+
+extern "C" fn clipboard(_: Handle, data: *mut c_void, request: *const ClipboardRequest) {
+    callback(data, (), |r| {
+        // SAFETY: Ghostty supplies a valid borrowed request and contents.
+        let request = unsafe { &*request };
+        if request.contents_len == 0 {
+            r.effects.clipboard = Some(String::new());
+            return;
+        }
+        let contents = unsafe { slice::from_raw_parts(request.contents, request.contents_len) };
+        if let Some(content) = contents.iter().find(|c| {
+            c.mime
+                .bytes()
+                .split(|b| *b == b';')
+                .next()
+                .is_some_and(|mime| mime.eq_ignore_ascii_case(b"text/plain"))
+        }) {
+            if content.data.len <= CLIPBOARD_LIMIT {
+                r.effects.clipboard = Some(content.data.plain());
+            } else {
+                r.effects.dropped_clipboard = r.effects.dropped_clipboard.saturating_add(1);
+            }
+        }
+        // Do not acknowledge a host clipboard commit from inside the engine.
+        // OSC 52 has no acknowledgement; OSC 5522 will not receive success.
+    });
+}
+
+extern "C" fn render_hold(_: Handle, data: *mut c_void, held: bool) {
+    callback(data, (), |r| {
+        r.held = held;
+        r.effects.hold_ended |= !held;
+    });
+}
+
+extern "C" fn xtversion(_: Handle, data: *mut c_void) -> Text {
+    callback(data, Text::EMPTY, |_| {
+        Text::borrowed(concat!("anyOne ", env!("CARGO_PKG_VERSION")).as_bytes())
+    })
+}
+
+extern "C" fn size(_: Handle, data: *mut c_void, out: *mut Size) -> bool {
+    callback(data, false, |r| {
+        // SAFETY: Ghostty supplies writable storage for a GhosttySizeReportSize.
+        unsafe { out.write(r.size) };
+        true
+    })
+}
+
+pub(super) fn install(terminal: Handle, receiver: *mut Receiver) -> bool {
+    // SAFETY: caller owns the terminal and keeps userdata alive through free.
+    // Option numbers and pointer types match GhosttyTerminalOption; the
+    // engine copies scalar values and colors during set.
+    let colors: [(i32, [u8; 3]); 3] = [
+        (12, [0xcd, 0xd3, 0xde]),
+        (13, [0x1b, 0x1d, 0x2b]),
+        (14, [0xf2, 0xd5, 0xcf]),
+    ];
+    let options = [
+        (1, receiver.cast_const().cast()),
+        (2, write_pty as *const c_void),
+        (3, bell as *const c_void),
+        (5, xtversion as *const c_void),
+        (6, title_changed as *const c_void),
+        (7, size as *const c_void),
+        (16, ptr::from_ref(&0u64).cast()),
+        (27, clipboard as *const c_void),
+        (28, ptr::from_ref(&usize::MAX).cast()),
+        (29, ptr::from_ref(&10_000usize).cast()),
+        (30, notification as *const c_void),
+        (42, render_hold as *const c_void),
+        (47, program_status as *const c_void),
+    ];
+    options
+        .into_iter()
+        .chain(colors.iter().map(|(opt, rgb)| (*opt, rgb.as_ptr().cast())))
+        .all(|(opt, value)| unsafe { ghostty_terminal_set(terminal, opt, value) } == SUCCESS)
+}

@@ -1,12 +1,18 @@
+mod effects;
+
+pub(crate) use effects::{Effects, Notification, ProgramStatus};
+use effects::{Receiver, Size};
+use std::cell::UnsafeCell;
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
 
 // libghostty-vt 1.0.2: terminal.h, point.h, grid_ref.h and screen.h.
-// These ABI types never leave this module; the handle is neither Send nor Sync.
+// These ABI types never leave this module and its callback bindings.
 type Handle = *mut c_void;
 const SUCCESS: c_int = 0;
-const ACTIVE: c_int = 0;
-const CODEPOINT: c_int = 1;
+const VIEWPORT: c_int = 1;
+const WIDE: c_int = 3;
+const OUT_OF_SPACE: c_int = -3;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -42,13 +48,31 @@ unsafe extern "C" {
         rows: u16,
     ) -> c_int;
     fn ghostty_terminal_free(terminal: Handle);
+    fn ghostty_terminal_set(terminal: Handle, option: c_int, value: *const c_void) -> c_int;
+    fn ghostty_terminal_get(terminal: Handle, data: c_int, out: *mut c_void) -> c_int;
+    fn ghostty_terminal_resize(terminal: Handle, cols: u16, rows: u16, w: u32, h: u32) -> c_int;
     fn ghostty_terminal_vt_write(terminal: Handle, data: *const u8, len: usize);
     fn ghostty_terminal_grid_ref(terminal: Handle, point: Point, out: *mut GridRef) -> c_int;
     fn ghostty_grid_ref_cell(reference: *const GridRef, out: *mut u64) -> c_int;
+    fn ghostty_grid_ref_graphemes(
+        reference: *const GridRef,
+        buf: *mut u32,
+        len: usize,
+        written: *mut usize,
+    ) -> c_int;
     fn ghostty_cell_get(cell: u64, data: c_int, out: *mut c_void) -> c_int;
 }
 
-pub(super) struct Terminal(NonNull<c_void>);
+pub(crate) struct Terminal {
+    handle: NonNull<c_void>,
+    receiver: Box<UnsafeCell<Receiver>>,
+    size: Size,
+}
+
+// SAFETY: Ghostty has no thread affinity; callbacks run synchronously and
+// userdata stays at a fixed heap address. Shared session access always takes
+// its mutex, so the same handle is never accessed concurrently. Not Sync.
+unsafe impl Send for Terminal {}
 
 impl Terminal {
     pub(super) fn new(cols: u16, rows: u16) -> Option<Self> {
@@ -61,40 +85,144 @@ impl Terminal {
         if result != SUCCESS {
             return None;
         }
-        NonNull::new(handle).map(Self)
+        let size = Size {
+            rows,
+            cols,
+            w: 8,
+            h: 16,
+        };
+        let mut terminal = Self {
+            handle: NonNull::new(handle)?,
+            receiver: Box::new(UnsafeCell::new(Receiver::new(size))),
+            size,
+        };
+        effects::install(terminal.handle.as_ptr(), terminal.receiver.get()).then_some(())?;
+        terminal
+            .resize(cols, rows, size.w, size.h)
+            .then_some(terminal)
     }
 
     pub(super) fn write(&mut self, bytes: &[u8]) {
         // SAFETY: live exclusive handle; the input is borrowed only for this call.
-        unsafe { ghostty_terminal_vt_write(self.0.as_ptr(), bytes.as_ptr(), bytes.len()) }
+        unsafe { ghostty_terminal_vt_write(self.handle.as_ptr(), bytes.as_ptr(), bytes.len()) }
     }
 
-    pub(super) fn cell(&mut self, x: u16, y: u32) -> Option<char> {
+    pub(crate) fn drain(&mut self) -> Effects {
+        self.receiver.get_mut().drain()
+    }
+
+    pub(crate) fn resize(&mut self, cols: u16, rows: u16, w: u32, h: u32) -> bool {
+        if cols == 0 || rows == 0 || w == 0 || h == 0 {
+            return false;
+        }
+        let size = Size { rows, cols, w, h };
+        self.receiver.get_mut().size = size;
+        // SAFETY: exclusive access; callback receives the new size even if
+        // resize synchronously emits a size report.
+        if unsafe { ghostty_terminal_resize(self.handle.as_ptr(), cols, rows, w, h) } != SUCCESS {
+            self.receiver.get_mut().size = self.size;
+            return false;
+        }
+        self.size = size;
+        true
+    }
+
+    pub(crate) fn screen_text(&self) -> Option<String> {
+        let mut result = String::new();
+        let mut long = Vec::new();
+        for y in 0..u32::from(self.size.rows) {
+            if y != 0 {
+                result.push('\n');
+            }
+            let start = result.len();
+            for x in 0..self.size.cols {
+                let reference = self.grid_ref(x, y)?;
+                let (mut cell, mut wide, mut written) = (0, 0i32, 0);
+                let mut buf = [0u32; 8];
+                // SAFETY: the grid reference borrows this unmodified terminal;
+                // outputs have the header's exact types and capacities.
+                unsafe {
+                    if ghostty_grid_ref_cell(&reference, &mut cell) != SUCCESS
+                        || ghostty_cell_get(cell, WIDE, ptr::from_mut(&mut wide).cast()) != SUCCESS
+                    {
+                        return None;
+                    }
+                    if matches!(wide, 2 | 3) {
+                        continue;
+                    }
+                    let codepoints = match ghostty_grid_ref_graphemes(
+                        &reference,
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                        &mut written,
+                    ) {
+                        SUCCESS => &buf[..written],
+                        OUT_OF_SPACE => {
+                            long.resize(written, 0);
+                            if ghostty_grid_ref_graphemes(
+                                &reference,
+                                long.as_mut_ptr(),
+                                long.len(),
+                                &mut written,
+                            ) != SUCCESS
+                            {
+                                return None;
+                            }
+                            &long[..written]
+                        }
+                        _ => return None,
+                    };
+                    if codepoints.is_empty() {
+                        result.push(' ');
+                    } else {
+                        result.extend(
+                            codepoints
+                                .iter()
+                                .map(|c| char::from_u32(*c).unwrap_or('\u{fffd}')),
+                        );
+                    }
+                }
+            }
+            result.truncate(start + result[start..].trim_end().len());
+        }
+        Some(result)
+    }
+
+    pub(super) fn cell(&self, x: u16, y: u32) -> Option<char> {
+        let reference = self.grid_ref(x, y)?;
+        let mut cell = 0;
+        let mut codepoint = 0u32;
+        // SAFETY: the grid reference is live, and CODEPOINT (1) writes a u32.
+        let ok = unsafe {
+            ghostty_grid_ref_cell(&reference, &mut cell) == SUCCESS
+                && ghostty_cell_get(cell, 1, ptr::from_mut(&mut codepoint).cast()) == SUCCESS
+        };
+        if ok { char::from_u32(codepoint) } else { None }
+    }
+
+    fn grid_ref(&self, x: u16, y: u32) -> Option<GridRef> {
         let mut value = PointValue { padding: [0; 2] };
         value.coordinate = Coordinate { x, y };
-        let point = Point { tag: ACTIVE, value };
+        let point = Point {
+            tag: VIEWPORT,
+            value,
+        };
         let mut reference = GridRef {
             node: ptr::null_mut(),
             x: 0,
             y: 0,
         };
-        let mut cell = 0;
-        let mut codepoint = 0u32;
-        // SAFETY: the grid reference is local and used only before any terminal mutation.
-        // The output type for CODEPOINT is uint32_t.
-        let ok = unsafe {
-            ghostty_terminal_grid_ref(self.0.as_ptr(), point, &mut reference) == SUCCESS
-                && ghostty_grid_ref_cell(&reference, &mut cell) == SUCCESS
-                && ghostty_cell_get(cell, CODEPOINT, (&mut codepoint as *mut u32).cast()) == SUCCESS
-        };
-        if ok { char::from_u32(codepoint) } else { None }
+        // SAFETY: output points to local storage; caller uses it before mutating the terminal.
+        (unsafe { ghostty_terminal_grid_ref(self.handle.as_ptr(), point, &mut reference) }
+            == SUCCESS)
+            .then_some(reference)
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
         // SAFETY: this is the sole owner of the handle from ghostty_terminal_new.
-        unsafe { ghostty_terminal_free(self.0.as_ptr()) }
+        unsafe { ghostty_terminal_free(self.handle.as_ptr()) }
     }
 }
 
