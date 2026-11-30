@@ -143,6 +143,34 @@ fn assert_child_reaped(pid: libc::pid_t) {
 }
 
 #[test]
+fn continuous_hold_keeps_first_deadline() {
+    let mut session = Session::new(shell("exec /bin/sleep 8"), Arc::new(Mutex::new(screen())));
+    session.visible = true;
+    let start = Instant::now();
+    for i in 0..10 {
+        let effects = {
+            let mut vt = session.screen.lock().unwrap();
+            if i != 0 {
+                vt.write(b"tail\x1b[?2026l");
+            }
+            vt.write(b"\x1b[?2026hhead");
+            vt.drain()
+        };
+        assert!(effects.held);
+        assert_eq!(effects.hold_ended, i != 0);
+        session.effects(effects, start + Duration::from_millis(i * 100), true);
+    }
+    let (tx, rx) = mpsc::channel();
+    let callback: Callback = Box::new(move |_, event| {
+        if matches!(event, Event::Dirty) {
+            tx.send(()).unwrap();
+        }
+    });
+    session.tick(1, &callback, start + HOLD_LIMIT);
+    assert_eq!(rx.try_recv(), Ok(()));
+}
+
+#[test]
 fn exit_drain_stops_at_eagain_without_eof() {
     let pty = shell("exec /bin/sleep 8");
     let shared = Shared {

@@ -341,7 +341,9 @@ impl Session {
 
     fn effects(&mut self, effects: Effects, now: Instant, updated: bool) {
         if effects.held && (!self.engine_held || effects.hold_ended) {
-            self.hold_due = Some(now + HOLD_LIMIT);
+            // Back-to-back frames can end and begin in the same read. Keep
+            // the deadline of the uninterrupted period without wakeups.
+            self.hold_due.get_or_insert(now + HOLD_LIMIT);
             self.dirty_due = None;
         } else if effects.hold_ended && self.hold_due.take().is_some() {
             // A begin/end pair entirely inside one feed never suspended a

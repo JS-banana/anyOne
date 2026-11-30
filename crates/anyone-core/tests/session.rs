@@ -63,11 +63,15 @@ fn main() {
     deadline("dirty_and_summary_limits", dirty_and_summary_limits);
     deadline("synchronized_output", synchronized_output);
     deadline(
+        "continuous_sync_frames_keep_waking",
+        continuous_sync_frames_keep_waking,
+    );
+    deadline(
         "osc52_summary_accepts_only_standard_clipboard",
         osc52_summary_accepts_only_standard_clipboard,
     );
     deadline("fd_lifetime_and_shutdown", fd_lifetime_and_shutdown);
-    println!("session integration: 11 passed");
+    println!("session integration: 12 passed");
 }
 
 fn ffi_and_reentry() {
@@ -451,6 +455,85 @@ fn synchronized_output() {
     assert!(
         (Duration::from_millis(700)..Duration::from_millis(1500)).contains(&(dirty.at - second.at))
     );
+}
+
+fn continuous_sync_frames_keep_waking() {
+    const WINDOW: Duration = Duration::from_millis(1100);
+    let mut file = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+    // Keep the adjacent l/h away from regular block boundaries. Each pass
+    // ends inside a hold, so repeating cat does not release it between passes.
+    let mut frame = [b'x'; 4096];
+    let boundary = b"\x1b[?2026l\x1b[?2026h";
+    frame[512..512 + boundary.len()].copy_from_slice(boundary);
+    for _ in 0..2048 {
+        file.write_all(&frame).unwrap();
+    }
+
+    let rt = Runtime::new(false);
+    let result = rt.spawn(
+        &[
+            "/bin/sh",
+            "-c",
+            r#"
+        /bin/stty -echo
+        printf '\033]2;ready\007'
+        IFS= read -r go || exit 1
+        printf '\033[?2026h\033]2;streaming\007'
+        while /bin/cat "$1"; do :; done
+    "#,
+            "sh",
+            file.path().to_str().unwrap(),
+        ],
+        "/tmp",
+        120,
+        32,
+    );
+    assert_eq!(result.status, AnyoneStatus::AnyoneOk);
+    let id = result.id;
+    rt.until(|ev| ev.id == id && ev.title == "ready");
+    rt.visible(id);
+    rt.until(|ev| ev.id == id && ev.kind == AnyoneEventKind::AnyoneDirty);
+    assert_eq!(rt.write(id, b"go\n"), AnyoneStatus::AnyoneOk);
+    let started = rt.until(|ev| ev.id == id && ev.title == "streaming").at;
+    let end = started + Duration::from_millis(2250);
+    let mut last = started;
+    loop {
+        let deadline = end.min(last + WINDOW);
+        match rt
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(ev) if ev.id == id => {
+                assert_eq!(
+                    ev.exit,
+                    AnyoneExitKind::AnyoneNoExit,
+                    "stream ended before test stopped it"
+                );
+                if ev.kind != AnyoneEventKind::AnyoneDirty {
+                    continue;
+                }
+                assert!(
+                    ev.at.min(end) <= last + WINDOW,
+                    "Dirty gap: {:?}",
+                    ev.at - last
+                );
+                if ev.at >= end {
+                    break;
+                }
+                last = ev.at;
+            }
+            Ok(_) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                assert_eq!(
+                    deadline, end,
+                    "no Dirty for {WINDOW:?} during continuous holds"
+                );
+                break;
+            }
+            Err(error) => panic!("IO events disconnected: {error}"),
+        }
+    }
+    assert_eq!(rt.close(id), AnyoneStatus::AnyoneOk);
 }
 
 fn osc52_summary_accepts_only_standard_clipboard() {
