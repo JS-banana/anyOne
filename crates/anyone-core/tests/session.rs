@@ -55,11 +55,15 @@ fn main() {
     );
     deadline("input_resize_and_winch", input_resize_and_winch);
     deadline("drain_exit_before_reporting", drain_exit_before_reporting);
+    deadline(
+        "reports_exit_while_nohup_retains_slave",
+        reports_exit_while_nohup_retains_slave,
+    );
     deadline("backpressure_and_fairness", backpressure_and_fairness);
     deadline("dirty_and_summary_limits", dirty_and_summary_limits);
     deadline("synchronized_output", synchronized_output);
     deadline("fd_lifetime_and_shutdown", fd_lifetime_and_shutdown);
-    println!("session integration: 9 passed");
+    println!("session integration: 10 passed");
 }
 
 fn ffi_and_reentry() {
@@ -285,6 +289,50 @@ fn drain_exit_before_reporting() {
     for (i, line) in lines.iter().enumerate() {
         assert_eq!(*line, format!("{i:04} {:-<94}", "fixture"));
     }
+}
+
+fn reports_exit_while_nohup_retains_slave() {
+    let rt = Runtime::new(false);
+    let start = Instant::now();
+    let id = rt.shell(
+        r#"
+        trap '' HUP
+        exec 3<&0
+        /usr/bin/nohup /bin/sleep 30 <&3 >/dev/null 2>&1 &
+        printf '%s %s\ndone\n' "$$" "$!"
+        exit 4
+    "#,
+    );
+    let event = rt
+        .events
+        .recv_timeout(Duration::from_secs(1).saturating_sub(start.elapsed()))
+        .unwrap();
+    assert_eq!(
+        (event.id, event.exit, event.value),
+        (id, AnyoneExitKind::AnyoneExitCode, 4)
+    );
+    let text = rt.screen(id).unwrap();
+    let mut pids = text
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .map(|pid| pid.parse::<libc::pid_t>().unwrap());
+    let pgid = pids.next().unwrap();
+    let background = pids.next().unwrap();
+    assert!(text.lines().any(|line| line == "done"));
+    // SAFETY: both positive PIDs were reported by our shell; getpgid checks
+    // the background process survived leader exit in the original group.
+    assert_eq!(unsafe { libc::getpgid(background) }, pgid);
+    assert_reaped(pgid);
+    assert_eq!(rt.write(id, b""), AnyoneStatus::AnyoneNotRunning);
+    assert_eq!(rt.close(id), AnyoneStatus::AnyoneOk);
+    drop(rt);
+    assert_eq!(unsafe { libc::kill(-pgid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 fn backpressure_and_fairness() {

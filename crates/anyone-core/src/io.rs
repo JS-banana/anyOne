@@ -4,6 +4,8 @@ mod kqueue;
 
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod tests;
 
 use crate::{
     env,
@@ -67,6 +69,7 @@ pub(crate) struct Summary {
     pub ignored_status: u64,
     pub dropped_clipboard: u64,
     pub callback_panicked: bool,
+    pub io_error: bool,
 }
 
 pub(crate) enum Event<'a> {
@@ -276,6 +279,8 @@ struct Session {
     write_enabled: bool,
     write_closed: bool,
     eof: bool,
+    read_ready: bool,
+    read_drained: bool,
     root_exit: RootExit,
     closing: Option<Closing>,
     close_due: Option<Instant>,
@@ -291,7 +296,7 @@ struct Session {
 
 enum RootExit {
     Running,
-    ReapAfter(Instant),
+    ReapAfter { due: Instant, delay: Duration },
     Exited(Exit),
 }
 
@@ -305,6 +310,8 @@ impl Session {
             write_enabled: false,
             write_closed: false,
             eof: false,
+            read_ready: false,
+            read_drained: false,
             root_exit: RootExit::Running,
             closing: None,
             close_due: None,
@@ -405,39 +412,47 @@ impl Session {
     }
 
     fn read(&mut self, shared: &Shared, id: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.read_ready = false;
         let Some(fd) = self.pty.master().filter(|_| !self.eof) else {
             return Ok(());
         };
+        self.read_drained = false;
         let mut total = 0;
-        while total < buf.len() {
+        let outcome = loop {
+            if total == buf.len() {
+                break Ok(());
+            }
             let remaining = &mut buf[total..];
             // SAFETY: live nonblocking master; only the initialized prefix is fed to VT.
             let n = unsafe { libc::read(fd, remaining.as_mut_ptr().cast(), remaining.len()) };
             if n > 0 {
                 total += n as usize;
-            } else if n == 0 {
-                self.eof = true;
-                break;
-            } else {
+                continue;
+            }
+            if n < 0 {
                 let error = io::Error::last_os_error();
                 match error.kind() {
                     io::ErrorKind::Interrupted => continue,
-                    io::ErrorKind::WouldBlock => break,
-                    _ => {
-                        self.eof = true;
-                        break;
-                    } // includes PTY EIO on hangup
+                    io::ErrorKind::WouldBlock => {
+                        self.read_drained = true;
+                        break Ok(());
+                    }
+                    _ if error.raw_os_error() == Some(libc::EIO) => (), // PTY hangup
+                    _ => break Err(error),
                 }
             }
-        }
+            self.eof = true;
+            break Ok(());
+        };
         if total != 0 {
             let effects = {
                 let mut terminal = self.screen.lock().unwrap();
                 terminal.write(&buf[..total]);
                 terminal.drain()
             };
-            self.apply_effects(shared, id, effects, true)?;
+            self.apply_effects(shared, id, effects, true);
         }
+        outcome?;
         if self.eof {
             shared.queue.change(event(
                 fd as usize,
@@ -449,6 +464,7 @@ impl Session {
             ))?;
             self.end_writes(shared, id);
             self.watch_writes(&shared.queue, id)?;
+            self.pty.signal_group(0);
             if self.closing.is_some() {
                 self.close_due = Some(Instant::now());
             }
@@ -456,16 +472,9 @@ impl Session {
         Ok(())
     }
 
-    fn apply_effects(
-        &mut self,
-        shared: &Shared,
-        id: u64,
-        mut effects: Effects,
-        updated: bool,
-    ) -> io::Result<()> {
+    fn apply_effects(&mut self, shared: &Shared, id: u64, mut effects: Effects, updated: bool) {
         if !effects.replies.is_empty() {
             let mut inbox = shared.inbox.lock().unwrap();
-            let mut queued = false;
             for reply in effects.replies.drain(..) {
                 if let Some(access) = inbox.sessions.get_mut(&id)
                     && access.writable
@@ -473,18 +482,13 @@ impl Session {
                 {
                     access.pending += reply.len();
                     inbox.commands.push_back(Command::Write(id, reply));
-                    queued = true;
                 } else {
                     self.summary.dropped_replies = self.summary.dropped_replies.saturating_add(1);
                     self.summary_pending = true;
                 }
             }
-            if queued {
-                shared.queue.wake()?;
-            }
         }
         self.effects(effects, Instant::now(), updated);
-        Ok(())
     }
 
     fn flush(&mut self, shared: &Shared, id: u64) -> io::Result<()> {
@@ -501,10 +505,11 @@ impl Session {
                 match (n, error.kind()) {
                     (-1, io::ErrorKind::Interrupted) => continue,
                     (-1, io::ErrorKind::WouldBlock) | (0, _) => break,
-                    _ => {
+                    _ if error.raw_os_error() == Some(libc::EIO) => {
                         self.end_writes(shared, id);
                         break;
                     }
+                    _ => return Err(error),
                 }
             }
             let n = n as usize;
@@ -523,7 +528,27 @@ impl Session {
         self.watch_writes(&shared.queue, id)
     }
 
-    fn begin_close(&mut self, shared: &Shared, id: u64) -> io::Result<()> {
+    fn resize(&mut self, shared: &Shared, id: u64, size: Size) -> io::Result<()> {
+        let effects = {
+            let mut t = self.screen.lock().unwrap();
+            if !t.resize(size.cols, size.rows, size.cell_w.into(), size.cell_h.into()) {
+                return Err(io::Error::other("VT resize failed"));
+            }
+            t.drain()
+        };
+        // A slave can hang up between queuing resize and applying it. Keep
+        // the new VT size in that case; read will still drain the transport.
+        if !self.eof
+            && let Err(error) = self.pty.resize(size)
+            && !matches!(error.raw_os_error(), Some(libc::ENOTTY | libc::EIO))
+        {
+            return Err(error);
+        }
+        self.apply_effects(shared, id, effects, true);
+        Ok(())
+    }
+
+    fn start_close(&mut self, shared: &Shared, id: u64) {
         if self.closing.is_none() {
             let now = Instant::now();
             self.closing = Some(Closing::start(&mut self.pty, now, CLOSE_GRACE));
@@ -531,37 +556,68 @@ impl Session {
             self.dirty_due = None;
             self.hold_due = None;
             self.end_writes(shared, id);
-            self.watch_writes(&shared.queue, id)?;
         }
-        Ok(())
+    }
+
+    fn begin_close(&mut self, shared: &Shared, id: u64) {
+        self.start_close(shared, id);
+        if self.watch_writes(&shared.queue, id).is_err() {
+            self.fail(shared, id);
+        }
+    }
+
+    fn fail(&mut self, shared: &Shared, id: u64) {
+        if self.summary.io_error {
+            return;
+        }
+        self.summary.io_error = true;
+        // If a retained transport fails after natural exit, allow one last
+        // diagnostic summary, still obeying the summary rate limit.
+        self.final_sent = false;
+        self.summary_pending |= self.summary.exit.is_some();
+        shared.inbox.lock().unwrap().sessions.remove(&id);
+        self.start_close(shared, id);
+        // Do not depend on a failed fd/watch for cleanup. Dropping the master
+        // removes its filters; the PROC watch (or timed reap) stays active.
+        self.pty.close_master();
+        self.eof = true;
+        self.write_enabled = false;
     }
 
     fn try_reap(&mut self, now: Instant) {
-        // Registration may race with a very short command. Never block in
-        // waitpid, even if NOTE_EXIT/ESRCH precedes the waitable child state.
-        self.root_exit = self
-            .pty
-            .reap()
-            .map_or(RootExit::ReapAfter(now + REAP_RETRY), RootExit::Exited);
-        if self.closing.is_some() {
-            self.close_due = Some(now);
+        if matches!(self.root_exit, RootExit::Exited(_)) {
+            return;
+        }
+        if let Some(exit) = self.pty.reap() {
+            self.root_exit = RootExit::Exited(exit);
+            self.read_drained = false;
+            if self.closing.is_some() {
+                self.close_due = Some(now);
+            }
+        } else {
+            // NOTE_EXIT may precede the waitable state. A failed PROC watch
+            // also uses this fallback, with backoff while closing the group.
+            let delay = match self.root_exit {
+                RootExit::ReapAfter { delay, .. } => (delay * 2).min(Duration::from_millis(100)),
+                _ => REAP_RETRY,
+            };
+            self.root_exit = RootExit::ReapAfter {
+                due: now + delay,
+                delay,
+            };
         }
     }
 
-    fn tick(&mut self, id: u64, callback: &Callback, now: Instant) -> (bool, Option<Instant>) {
-        if matches!(self.root_exit, RootExit::ReapAfter(due) if now >= due) {
+    fn needs_drain(&self) -> bool {
+        !self.eof
+            && !self.read_drained
+            && matches!(self.root_exit, RootExit::Exited(_))
+            && (self.summary.exit.is_none() || (self.closing.is_some() && self.close_due.is_none()))
+    }
+
+    fn service(&mut self, shared: &Shared, id: u64, input: &mut [u8], now: Instant) {
+        if matches!(self.root_exit, RootExit::ReapAfter { due, .. } if now >= due) {
             self.try_reap(now);
-        }
-        let finished = self.eof && matches!(self.root_exit, RootExit::Exited(_));
-        if self.eof
-            && self.summary.exit.is_none()
-            && let RootExit::Exited(exit) = self.root_exit
-        {
-            // Cache ESRCH as soon as EOF proves no descendant still has the
-            // slave open, rather than waiting for an eventual UI close.
-            self.pty.signal_group(0);
-            self.summary.exit = Some(exit);
-            self.summary_pending = true;
         }
         if self.close_due.is_some_and(|due| now >= due) {
             self.close_due =
@@ -569,8 +625,34 @@ impl Session {
                     .as_mut()
                     .unwrap()
                     .advance(&mut self.pty, now, CLOSE_GRACE);
+            if self.close_due.is_none() {
+                self.read_drained = false;
+            }
         }
-        if finished && self.close_due.is_none() {
+        // READ + NOTE_EXIT in the same batch must share one 64 KiB budget.
+        // Even without a READ event, try once after exit to observe EAGAIN.
+        if (self.read_ready || self.needs_drain()) && self.read(shared, id, input).is_err() {
+            self.fail(shared, id);
+        }
+        if (self.eof || self.read_drained)
+            && self.summary.exit.is_none()
+            && let RootExit::Exited(exit) = self.root_exit
+        {
+            // Keep reading any inherited slave, but the root no longer
+            // accepts input. A transport failure is reported with its exit.
+            if !self.write_closed {
+                self.end_writes(shared, id);
+                if self.watch_writes(&shared.queue, id).is_err() {
+                    self.fail(shared, id);
+                }
+            }
+            self.summary.exit = Some(exit);
+            self.summary_pending = true;
+        }
+    }
+
+    fn tick(&mut self, id: u64, callback: &Callback, now: Instant) -> (bool, Option<Instant>) {
+        if self.eof && self.close_due.is_none() && matches!(self.root_exit, RootExit::Exited(_)) {
             self.pty.close_master();
         }
         if self.hold_due.is_some_and(|due| now >= due) {
@@ -593,13 +675,15 @@ impl Session {
                 self.summary.bells = 0;
                 self.summary.clipboard = None;
                 self.summary.notification = None;
-                self.final_sent = finished;
+                self.final_sent = self.summary.exit.is_some();
             } else {
                 summary_due = Some(due);
             }
         }
-        let remove =
-            self.closing.is_some() && self.close_due.is_none() && finished && self.final_sent;
+        let remove = self.closing.is_some()
+            && self.close_due.is_none()
+            && (self.eof || self.read_drained)
+            && self.final_sent;
         (
             remove,
             [
@@ -608,7 +692,7 @@ impl Session {
                 self.dirty_due,
                 summary_due,
                 match self.root_exit {
-                    RootExit::ReapAfter(due) => Some(due),
+                    RootExit::ReapAfter { due, .. } => Some(due),
                     _ => None,
                 },
             ]
@@ -650,21 +734,19 @@ impl<'a> Driver<'a> {
             SpawnError::Invalid => Error::Invalid,
             SpawnError::System => Error::System,
         })?;
+        self.attach(id, pty, screen);
+        Ok(Spawned { id, uuid })
+    }
+
+    fn attach(&mut self, id: u64, pty: Pty, terminal: Terminal) {
         let fd = pty.master().unwrap();
         let pid = pty.pid();
-        let screen = Arc::new(Mutex::new(screen));
+        let screen = Arc::new(Mutex::new(terminal));
         let mut session = Session::new(pty, Arc::clone(&screen));
         let queue = &self.shared.queue;
-        queue
-            .change(event(
-                fd as usize,
-                libc::EVFILT_READ,
-                libc::EV_ADD,
-                0,
-                0,
-                id,
-            ))
-            .map_err(|_| Error::System)?;
+        let mut failed = false;
+        // Watch the process first, so a failed READ registration can still
+        // use NOTE_EXIT during its normal signal and reap sequence.
         if let Err(error) = queue.change(event(
             pid as usize,
             libc::EVFILT_PROC,
@@ -673,22 +755,35 @@ impl<'a> Driver<'a> {
             0,
             id,
         )) {
-            // A command may have exited before kevent registered NOTE_EXIT.
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(Error::System);
-            }
+            // A short-lived command may have already exited. Other errors
+            // fail the session, but the timer will still reap its child.
             session.try_reap(Instant::now());
+            failed = error.raw_os_error() != Some(libc::ESRCH);
+        }
+        if failed
+            || queue
+                .change(event(
+                    fd as usize,
+                    libc::EVFILT_READ,
+                    libc::EV_ADD,
+                    0,
+                    0,
+                    id,
+                ))
+                .is_err()
+        {
+            session.fail(self.shared, id);
+        } else {
+            self.shared.inbox.lock().unwrap().sessions.insert(
+                id,
+                Access {
+                    screen,
+                    writable: true,
+                    pending: 0,
+                },
+            );
         }
         self.sessions.insert(id, session);
-        self.shared.inbox.lock().unwrap().sessions.insert(
-            id,
-            Access {
-                screen,
-                writable: true,
-                pending: 0,
-            },
-        );
-        Ok(Spawned { id, uuid })
     }
 
     fn run(&mut self) -> io::Result<()> {
@@ -701,17 +796,20 @@ impl<'a> Driver<'a> {
                 (mem::take(&mut inbox.commands), inbox.stopping)
             };
             for cmd in commands {
-                self.command(cmd, stopping)?;
+                self.command(cmd, stopping);
             }
             if stopping {
                 for (&id, s) in &mut self.sessions {
-                    s.begin_close(self.shared, id)?;
+                    s.begin_close(self.shared, id);
                 }
             }
             let mut next = None;
+            let mut drain_pending = false;
             self.sessions.retain(|&id, s| {
+                s.service(self.shared, id, &mut input, Instant::now());
                 let (remove, deadline) = s.tick(id, &self.callback, Instant::now());
                 next = next.into_iter().chain(deadline).min();
+                drain_pending |= !remove && s.needs_drain();
                 !remove
             });
             if stopping && self.sessions.is_empty() {
@@ -721,7 +819,12 @@ impl<'a> Driver<'a> {
                 self.shared.queue.timer(next)?;
                 armed = next;
             }
-            for ev in self.shared.queue.wait(&mut events)? {
+            // Worker-generated replies use the same mailbox without waking
+            // this thread. If it has local work, collect other readiness
+            // nonblocking before the next round; idle waits still block.
+            let has_local_work =
+                drain_pending || !self.shared.inbox.lock().unwrap().commands.is_empty();
+            for ev in self.shared.queue.wait(&mut events, has_local_work)? {
                 if ev.filter == libc::EVFILT_TIMER {
                     armed = None;
                     continue;
@@ -730,9 +833,20 @@ impl<'a> Driver<'a> {
                 let Some(s) = self.sessions.get_mut(&id) else {
                     continue;
                 };
+                if ev.flags & libc::EV_ERROR != 0 {
+                    if ev.filter == libc::EVFILT_PROC {
+                        s.try_reap(Instant::now());
+                    }
+                    s.fail(self.shared, id);
+                    continue;
+                }
                 match ev.filter {
-                    libc::EVFILT_READ => s.read(self.shared, id, &mut input)?,
-                    libc::EVFILT_WRITE => s.flush(self.shared, id)?,
+                    libc::EVFILT_READ => s.read_ready = true,
+                    libc::EVFILT_WRITE => {
+                        if s.flush(self.shared, id).is_err() {
+                            s.fail(self.shared, id);
+                        }
+                    }
                     libc::EVFILT_PROC => s.try_reap(Instant::now()),
                     _ => (),
                 }
@@ -740,7 +854,7 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn command(&mut self, cmd: Command, stopping: bool) -> io::Result<()> {
+    fn command(&mut self, cmd: Command, stopping: bool) {
         match cmd {
             Command::Spawn(spec, reply) => {
                 let _ = reply.send(if stopping {
@@ -752,20 +866,16 @@ impl<'a> Driver<'a> {
             Command::Write(id, bytes) => {
                 if let Some(s) = self.sessions.get_mut(&id).filter(|s| !s.write_closed) {
                     s.writes.push_back(bytes);
-                    s.watch_writes(&self.shared.queue, id)?;
+                    if s.watch_writes(&self.shared.queue, id).is_err() {
+                        s.fail(self.shared, id);
+                    }
                 }
             }
             Command::Resize(id, size) => {
-                if let Some(s) = self.sessions.get_mut(&id) {
-                    let effects = {
-                        let mut t = s.screen.lock().unwrap();
-                        if !t.resize(size.cols, size.rows, size.cell_w.into(), size.cell_h.into()) {
-                            return Ok(());
-                        }
-                        t.drain()
-                    };
-                    let _ = s.pty.resize(size);
-                    s.apply_effects(self.shared, id, effects, true)?;
+                if let Some(s) = self.sessions.get_mut(&id)
+                    && s.resize(self.shared, id, size).is_err()
+                {
+                    s.fail(self.shared, id);
                 }
             }
             Command::Visible(id, visible) => {
@@ -782,11 +892,10 @@ impl<'a> Driver<'a> {
             }
             Command::Close(id) => {
                 if let Some(s) = self.sessions.get_mut(&id) {
-                    s.begin_close(self.shared, id)?;
+                    s.begin_close(self.shared, id);
                 }
             }
         }
-        Ok(())
     }
 }
 

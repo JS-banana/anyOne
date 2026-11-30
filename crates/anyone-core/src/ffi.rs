@@ -288,6 +288,9 @@ pub struct AnyoneEvent {
     pub ignored_status: u64,
     pub dropped_clipboard: u64,
     pub vt_callback_panicked: bool,
+    /// The session's transport failed and the core closed it. Exit still
+    /// describes the reaped process, when available.
+    pub io_error: bool,
 }
 
 type EventCallback = unsafe extern "C" fn(ctx: *mut c_void, event: *const AnyoneEvent);
@@ -329,6 +332,7 @@ impl ForeignCallback {
             ignored_status: 0,
             dropped_clipboard: 0,
             vt_callback_panicked: false,
+            io_error: false,
         };
         if let io::Event::Summary(summary) = event {
             payload.kind = AnyoneEventKind::AnyoneSummary;
@@ -361,6 +365,7 @@ impl ForeignCallback {
             payload.ignored_status = summary.ignored_status;
             payload.dropped_clipboard = summary.dropped_clipboard;
             payload.vt_callback_panicked = summary.callback_panicked;
+            payload.io_error = summary.io_error;
         }
         // SAFETY: caller provided the callback/context and each event borrow
         // (including strings) lives for the duration of this synchronous call.

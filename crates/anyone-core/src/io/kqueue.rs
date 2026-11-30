@@ -7,7 +7,11 @@ use std::time::{Duration, Instant};
 const USER: usize = 1;
 const TIMER: usize = 1;
 
-pub(super) struct Queue(OwnedFd);
+pub(super) struct Queue {
+    fd: OwnedFd,
+    #[cfg(test)]
+    fail_write_add: std::sync::atomic::AtomicU64,
+}
 
 pub(super) fn event(
     ident: usize,
@@ -34,7 +38,11 @@ impl Queue {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let queue = Self(unsafe { OwnedFd::from_raw_fd(fd) });
+        let queue = Self {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            #[cfg(test)]
+            fail_write_add: Default::default(),
+        };
         // SAFETY: live fd and F_SETFD takes an integer flag.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
@@ -50,12 +58,30 @@ impl Queue {
         Ok(queue)
     }
 
+    #[cfg(test)]
+    pub fn fail_next_write_add(&self, id: u64) {
+        self.fail_write_add
+            .store(id, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn change(&self, event: libc::kevent) -> io::Result<()> {
+        #[cfg(test)]
+        if event.filter == libc::EVFILT_WRITE && event.flags & libc::EV_ADD != 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            let id = event.udata.addr() as u64;
+            if self
+                .fail_write_add
+                .compare_exchange(id, 0, Relaxed, Relaxed)
+                .is_ok()
+            {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+        }
         loop {
             // SAFETY: submit one initialized change without an event output buffer.
             let res = unsafe {
                 libc::kevent(
-                    self.0.as_raw_fd(),
+                    self.fd.as_raw_fd(),
                     &event,
                     1,
                     ptr::null_mut(),
@@ -107,18 +133,28 @@ impl Queue {
     pub fn wait<'a>(
         &self,
         buf: &'a mut [MaybeUninit<libc::kevent>],
+        has_local_work: bool,
     ) -> io::Result<&'a [libc::kevent]> {
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let timeout = if has_local_work {
+            &zero as *const _
+        } else {
+            ptr::null()
+        };
         loop {
-            // SAFETY: buf can hold the specified number of events; a NULL
-            // timeout blocks until the queue has work without any polling.
+            // SAFETY: buf can hold the events; timeout is either NULL for an
+            // idle wait or a live zero timespec while the driver has work.
             let res = unsafe {
                 libc::kevent(
-                    self.0.as_raw_fd(),
+                    self.fd.as_raw_fd(),
                     ptr::null(),
                     0,
                     buf.as_mut_ptr().cast(),
                     buf.len() as i32,
-                    ptr::null(),
+                    timeout,
                 )
             };
             if res >= 0 {

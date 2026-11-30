@@ -135,6 +135,11 @@ typedef struct {
   uint64_t ignored_status;
   uint64_t dropped_clipboard;
   bool vt_callback_panicked;
+  /**
+   * The session's transport failed and the core closed it. Exit still
+   * describes the reaped process, when available.
+   */
+  bool io_error;
 } AnyoneEvent;
 
 typedef struct {
