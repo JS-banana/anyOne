@@ -4,6 +4,7 @@ mod support;
 use anyone_core::ffi::*;
 use std::ffi::OsString;
 use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::ptr;
@@ -48,13 +49,17 @@ fn main() {
     deadline("terminal_environment_and_signals", || {
         terminal_environment_and_signals(home.path())
     });
+    deadline(
+        "spawn_does_not_inherit_host_fd",
+        spawn_does_not_inherit_host_fd,
+    );
     deadline("input_resize_and_winch", input_resize_and_winch);
     deadline("drain_exit_before_reporting", drain_exit_before_reporting);
     deadline("backpressure_and_fairness", backpressure_and_fairness);
     deadline("dirty_and_summary_limits", dirty_and_summary_limits);
     deadline("synchronized_output", synchronized_output);
     deadline("fd_lifetime_and_shutdown", fd_lifetime_and_shutdown);
-    println!("session integration: 8 passed");
+    println!("session integration: 9 passed");
 }
 
 fn ffi_and_reentry() {
@@ -139,18 +144,15 @@ fn ffi_and_reentry() {
 
 fn terminal_environment_and_signals(cwd: &Path) {
     let rt = Runtime::new(false);
-    // Deliberately open a non-CLOEXEC descriptor in the host.
-    let leaked = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
-    assert!(leaked > 2);
     let script = format!(
         r#"
         [ -t 0 ] && [ -t 1 ] && [ -t 2 ] || exit 91
-        [ ! -e /dev/fd/{leaked} ] || exit 92
         [ "$TERM/$COLORTERM/$TERM_PROGRAM/$TERM_PROGRAM_VERSION" = 'xterm-256color/truecolor/anyOne/{}' ] || exit 93
         [ "${{CLAUDECODE+x}}${{OTTY_X+x}}${{CLAUDE_CODE_X+x}}/${{CLAUDE_CONFIG_DIR}}/$LANG" = '/keep/en_US.UTF-8' ] || exit 94
         printf 'pid=%s\nuuid=%s\ncwd=%s\n' "$$" "$ANYONE_SESSION_ID" "$(pwd -P)"
         /usr/bin/tty
-        /bin/ps -o pid=,pgid=,sess=,sigmask= -p "$$"
+        /bin/stty size
+        /bin/ps -o pid=,pgid=,sess=,sigmask=,tpgid= -p "$$"
         printf '\033]2;ready\007'
         exec /bin/sleep 8
     "#,
@@ -158,7 +160,6 @@ fn terminal_environment_and_signals(cwd: &Path) {
     );
     let cwd = cwd.canonicalize().unwrap();
     let result = rt.shell_in(&script, cwd.to_str().unwrap(), 120, 32);
-    unsafe { libc::close(leaked) };
     let ev = rt.until(|ev| {
         ev.id == result.id && (ev.title == "ready" || ev.exit != AnyoneExitKind::AnyoneNoExit)
     });
@@ -193,13 +194,15 @@ fn terminal_environment_and_signals(cwd: &Path) {
         cwd.to_str().unwrap()
     );
     assert!(lines.next().unwrap().starts_with("/dev/tty"));
+    assert_eq!(lines.next(), Some("32 120")); // pre-spawn TIOCSWINSZ
     let fields: Vec<_> = lines.next().unwrap().split_whitespace().collect();
-    assert_eq!(fields.len(), 4);
+    assert_eq!(fields.len(), 5);
     assert_eq!(fields[0], pid.to_string());
     assert_eq!(fields[1], pid.to_string());
     // Darwin ps "sess" is a masked kernel address, not a SID.
     assert_eq!(unsafe { libc::getsid(pid) }, pid);
     assert_eq!(fields[3].trim_start_matches('0'), "");
+    assert_eq!(fields[4], pid.to_string()); // child's own foreground group
     // Darwin ps has no sigignore keyword: test inherited SIG_IGN reset by
     // observing a normally fatal SIGPIPE terminate this child after exec.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGPIPE) }, 0);
@@ -209,6 +212,26 @@ fn terminal_environment_and_signals(cwd: &Path) {
         (AnyoneExitKind::AnyoneExitSignal, libc::SIGPIPE)
     );
     assert_reaped(pid);
+}
+
+fn spawn_does_not_inherit_host_fd() {
+    let rt = Runtime::new(false);
+    // SAFETY: open returns a new fd; no O_CLOEXEC was requested.
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+    assert!(fd > 2);
+    let host_only = unsafe { OwnedFd::from_raw_fd(fd) };
+    assert_eq!(
+        unsafe { libc::fcntl(host_only.as_raw_fd(), libc::F_GETFD) },
+        0
+    );
+    let id = rt.shell(&format!(
+        "( : <&{fd} ) 2>/dev/null && exit 92; [ ! -e /dev/fd/{fd} ]"
+    ));
+    let result = rt.exited(id);
+    assert_eq!(
+        (result.exit, result.value),
+        (AnyoneExitKind::AnyoneExitCode, 0)
+    );
 }
 
 fn input_resize_and_winch() {

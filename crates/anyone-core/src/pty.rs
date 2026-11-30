@@ -1,17 +1,16 @@
 //! Darwin PTY ownership and process lifecycle. Independent of VT and kqueue.
-use std::ffi::{CString, OsString, c_int, c_ulong};
-use std::io::{self, Read};
+use std::ffi::{CStr, CString, OsString, c_int, c_ulong};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::ptr;
 use std::time::{Duration, Instant};
-use std::{mem, ptr};
 
-// Darwin SDK sys/ttycom.h: _IOC(IOC_OUT, 't', 83, 128), _IO('t', 97).
+// Darwin SDK sys/ttycom.h: _IOC(IOC_OUT, 't', 83, 128).
 const TIOCPTYGNAME: c_ulong = 0x4080_7453;
-const TIOCSCTTY: c_ulong = 0x2000_7461;
-// Darwin SDK sys/signal.h.
-const NSIG: c_int = 32;
+// Darwin SDK sys/spawn.h; libc 0.2 does not expose SETSID on macOS.
+const POSIX_SPAWN_SETSID: c_int = 0x0400;
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
@@ -62,14 +61,25 @@ fn cvt(value: c_int) -> io::Result<c_int> {
     }
 }
 
-// Move child sources above stdio even if the host started with fd 0/1/2 closed.
-fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
-    if fd.as_raw_fd() > 2 {
-        return Ok(fd);
+#[derive(Debug)]
+pub(crate) enum SpawnError {
+    Invalid,
+    System,
+}
+
+impl From<io::Error> for SpawnError {
+    fn from(_: io::Error) -> Self {
+        Self::System
     }
-    // SAFETY: valid owned fd, and F_DUPFD_CLOEXEC returns a new owned fd.
-    let new = cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) })?;
-    Ok(unsafe { OwnedFd::from_raw_fd(new) })
+}
+
+// The spawn APIs return errno directly rather than setting it.
+fn spawn_result(code: c_int) -> io::Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code))
+    }
 }
 
 fn apply_size(fd: RawFd, size: Size) -> io::Result<()> {
@@ -78,92 +88,88 @@ fn apply_size(fd: RawFd, size: Size) -> io::Result<()> {
     cvt(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size) }).map(|_| ())
 }
 
-// Darwin has no public closefrom(2). Use the kernel fd-table ceiling as
-// well as the soft limit (which may have been lowered since fds were opened).
-fn fd_ceiling() -> io::Result<c_int> {
-    let mut max: c_int = 0;
-    let mut len = mem::size_of_val(&max);
-    // SAFETY: sysctl writes at most len bytes; no write to the sysctl itself.
-    cvt(unsafe {
-        libc::sysctlbyname(
-            c"kern.maxfilesperproc".as_ptr(),
-            ptr::from_mut(&mut max).cast(),
-            &mut len,
-            ptr::null_mut(),
+struct SpawnAttrs(libc::posix_spawnattr_t);
+
+impl Drop for SpawnAttrs {
+    fn drop(&mut self) {
+        // SAFETY: constructed only after successful init; owned exactly once.
+        unsafe { libc::posix_spawnattr_destroy(&mut self.0) };
+    }
+}
+
+struct FileActions(libc::posix_spawn_file_actions_t);
+
+impl Drop for FileActions {
+    fn drop(&mut self) {
+        // SAFETY: constructed only after successful init; owned exactly once.
+        unsafe { libc::posix_spawn_file_actions_destroy(&mut self.0) };
+    }
+}
+
+fn spawn_child(
+    slave: &CStr,
+    cwd: &CStr,
+    argv: &[CString],
+    vars: &[CString],
+) -> io::Result<libc::pid_t> {
+    let pointers = |args: &[CString]| {
+        args.iter()
+            .map(|s| s.as_ptr().cast_mut())
+            .chain([ptr::null_mut()])
+            .collect::<Vec<_>>()
+    };
+    let argv_ptrs = pointers(argv);
+    let envp = pointers(vars);
+    let mut pid = 0;
+    // SAFETY: all handles are initialized before use; spawn borrows the live,
+    // NUL-terminated path/argument storage and writes pid only on success.
+    unsafe {
+        let mut raw = ptr::null_mut();
+        spawn_result(libc::posix_spawnattr_init(&mut raw))?;
+        let mut attrs = SpawnAttrs(raw);
+        let (mut all, mut empty) = (0, 0);
+        cvt(libc::sigfillset(&mut all))?;
+        cvt(libc::sigemptyset(&mut empty))?;
+        spawn_result(libc::posix_spawnattr_setsigdefault(&mut attrs.0, &all))?;
+        spawn_result(libc::posix_spawnattr_setsigmask(&mut attrs.0, &empty))?;
+        let flags = POSIX_SPAWN_SETSID
+            | libc::POSIX_SPAWN_CLOEXEC_DEFAULT
+            | libc::POSIX_SPAWN_SETSIGDEF
+            | libc::POSIX_SPAWN_SETSIGMASK;
+        spawn_result(libc::posix_spawnattr_setflags(
+            &mut attrs.0,
+            flags as libc::c_short,
+        ))?;
+
+        let mut raw = ptr::null_mut();
+        spawn_result(libc::posix_spawn_file_actions_init(&mut raw))?;
+        let mut actions = FileActions(raw);
+        // SETSID runs before addopen; without O_NOCTTY the child's open
+        // acquires its controlling terminal. Only stdio survives CLOEXEC_DEFAULT.
+        spawn_result(libc::posix_spawn_file_actions_addopen(
+            &mut actions.0,
             0,
-        )
-    })?;
-    // SAFETY: getdtablesize has no arguments or memory preconditions.
-    Ok(max.max(unsafe { libc::getdtablesize() }))
-}
-
-struct ChildSetup<'a> {
-    slave: RawFd,
-    error_fd: RawFd,
-    fd_ceiling: c_int,
-    argv: &'a [*const libc::c_char],
-    envp: &'a [*const libc::c_char],
-    cwd: &'a CString,
-    default_action: libc::sigaction,
-}
-
-impl ChildSetup<'_> {
-    // After fork: only precomputed data and async-signal-safe operations.
-    unsafe fn exec(&self) -> ! {
-        // SAFETY: we've forked and blocked catchable signals; all pointers
-        // and fds were prepared before fork. Darwin's TIOCSCTTY is a kernel
-        // ioctl, with no userspace setup. Never unwind or run destructors.
-        unsafe {
-            if libc::setsid() < 0
-                || libc::ioctl(self.slave, TIOCSCTTY, ptr::null::<libc::c_void>()) < 0
-            {
-                self.fail();
-            }
-            for fd in 0..=2 {
-                if libc::dup2(self.slave, fd) < 0 {
-                    self.fail();
-                }
-            }
-            for fd in 3..self.fd_ceiling {
-                if fd != self.error_fd {
-                    libc::close(fd);
-                }
-            }
-            if libc::chdir(self.cwd.as_ptr()) < 0 {
-                self.fail();
-            }
-            for sig in 1..NSIG {
-                if sig != libc::SIGKILL
-                    && sig != libc::SIGSTOP
-                    && libc::sigaction(sig, &self.default_action, ptr::null_mut()) < 0
-                {
-                    self.fail();
-                }
-            }
-            if libc::sigprocmask(
-                libc::SIG_SETMASK,
-                &self.default_action.sa_mask,
-                ptr::null_mut(),
-            ) < 0
-            {
-                self.fail();
-            }
-            libc::execve(*self.argv.as_ptr(), self.argv.as_ptr(), self.envp.as_ptr());
-            self.fail();
-        }
+            slave.as_ptr(),
+            libc::O_RDWR,
+            0,
+        ))?;
+        spawn_result(libc::posix_spawn_file_actions_adddup2(&mut actions.0, 0, 1))?;
+        spawn_result(libc::posix_spawn_file_actions_adddup2(&mut actions.0, 0, 2))?;
+        // _np is available since macOS 10.15, unlike the macOS 26 spelling.
+        spawn_result(libc::posix_spawn_file_actions_addchdir_np(
+            &mut actions.0,
+            cwd.as_ptr(),
+        ))?;
+        spawn_result(libc::posix_spawn(
+            &mut pid,
+            argv_ptrs[0],
+            &actions.0,
+            &attrs.0,
+            argv_ptrs.as_ptr(),
+            envp.as_ptr(),
+        ))?;
     }
-
-    unsafe fn fail(&self) -> ! {
-        // SAFETY: Darwin errno is thread-local; one small write to our
-        // preallocated pipe fits PIPE_BUF. _exit never runs parent code.
-        unsafe {
-            let errno = (*libc::__error()).to_ne_bytes();
-            while libc::write(self.error_fd, errno.as_ptr().cast(), errno.len()) < 0
-                && *libc::__error() == libc::EINTR
-            {}
-            libc::_exit(127);
-        }
-    }
+    Ok(pid)
 }
 
 impl Pty {
@@ -172,8 +178,8 @@ impl Pty {
         cwd: &Path,
         size: Size,
         vars: &[(OsString, OsString)],
-    ) -> io::Result<Self> {
-        let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    ) -> Result<Self, SpawnError> {
+        let invalid = || SpawnError::Invalid;
         let path = Path::new(argv.first().ok_or_else(invalid)?);
         if !path.is_absolute()
             || !path.is_file()
@@ -188,7 +194,7 @@ impl Pty {
             .map(|s| CString::new(s.as_bytes()))
             .collect::<Result<_, _>>()
             .map_err(|_| invalid())?;
-        // SAFETY: argv[0] is a C string and is checked before fork.
+        // SAFETY: argv[0] is a C string and is checked before spawning.
         if unsafe { libc::access(argv[0].as_ptr(), libc::X_OK) } != 0 {
             return Err(invalid());
         }
@@ -205,98 +211,46 @@ impl Pty {
                 entry.extend(value.as_bytes());
                 CString::new(entry).map_err(|_| invalid())
             })
-            .collect::<io::Result<_>>()?;
-        let argv_ptrs: Vec<_> = argv
-            .iter()
-            .map(|s| s.as_ptr())
-            .chain([ptr::null()])
-            .collect();
-        let env_ptrs: Vec<_> = env
-            .iter()
-            .map(|s| s.as_ptr())
-            .chain([ptr::null()])
-            .collect();
-        let fd_ceiling = fd_ceiling()?;
+            .collect::<Result<_, _>>()?;
+        let mut name = [0 as libc::c_char; 128];
         // SAFETY: calls use open flags or valid owned fds; TIOCPTYGNAME writes
         // a NUL-terminated pathname to a caller-owned 128-byte buffer.
-        let (master, slave) = unsafe {
+        let master = unsafe {
             let fd = cvt(libc::posix_openpt(
                 libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NONBLOCK,
             ))?;
             let master = OwnedFd::from_raw_fd(fd);
             cvt(libc::grantpt(fd))?;
             cvt(libc::unlockpt(fd))?;
-            let mut name = [0 as libc::c_char; 128];
             cvt(libc::ioctl(fd, TIOCPTYGNAME, name.as_mut_ptr()))?;
-            let slave = above_stdio(OwnedFd::from_raw_fd(cvt(libc::open(
-                name.as_ptr(),
-                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-            ))?))?;
             // Explicitly verify the master flags: Darwin posix_openpt only
             // promises O_RDWR / O_NOCTTY in its manual.
             cvt(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))?;
             let flags = cvt(libc::fcntl(fd, libc::F_GETFL))?;
             cvt(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK))?;
-            (master, slave)
+            master
+        };
+        // Darwin 27: TIOCSWINSZ on an unopened master returns ENOTTY, and
+        // reopening the last slave resets the size. Hold a non-inheritable
+        // seed fd until the child's independent open takes over.
+        // SAFETY: name is the live NUL-terminated path returned by TIOCPTYGNAME.
+        let (path, seed) = unsafe {
+            let path = CStr::from_ptr(name.as_ptr());
+            let seed = cvt(libc::open(
+                path.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            ))?;
+            (path, OwnedFd::from_raw_fd(seed))
         };
         apply_size(master.as_raw_fd(), size)?;
-        let (mut error_reader, error_writer) = io::pipe()?;
-        let error_writer = above_stdio(error_writer.into())?;
-        // SAFETY: zero initializes these C layouts; SIG_DFL is the default
-        // handler and sigemptyset initializes the action mask.
-        let (default_action, mut all, mut saved) = unsafe {
-            let mut action: libc::sigaction = mem::zeroed();
-            action.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&mut action.sa_mask);
-            (action, mem::zeroed(), mem::zeroed())
-        };
-        let setup = ChildSetup {
-            slave: slave.as_raw_fd(),
-            error_fd: error_writer.as_raw_fd(),
-            fd_ceiling,
-            argv: &argv_ptrs,
-            envp: &env_ptrs,
-            cwd: &cwd,
-            default_action,
-        };
-        // SAFETY: block signals around fork so no inherited handler can run
-        // before the child resets dispositions. Restore this thread's mask
-        // immediately in the parent; all child work is in ChildSetup::exec.
-        let pid = unsafe {
-            libc::sigfillset(&mut all);
-            let err = libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut saved);
-            if err != 0 {
-                return Err(io::Error::from_raw_os_error(err));
-            }
-            let pid = libc::fork();
-            if pid == 0 {
-                setup.exec();
-            }
-            let result = cvt(pid);
-            libc::pthread_sigmask(libc::SIG_SETMASK, &saved, ptr::null_mut());
-            result?
-        };
-        drop(slave);
-        drop(error_writer);
-        let mut pty = Self {
+        let pid = spawn_child(path, &cwd, &argv, &env)?;
+        drop(seed);
+        Ok(Self {
             master: Some(master),
             pid,
             exit: None,
             group_gone: false,
-        };
-        let mut errno = [0u8; mem::size_of::<c_int>()];
-        loop {
-            match error_reader.read(&mut errno[..1]) {
-                Ok(0) => return Ok(pty), // exec closed the CLOEXEC writer
-                Ok(_) => {
-                    error_reader.read_exact(&mut errno[1..])?;
-                    pty.wait(0);
-                    return Err(io::Error::from_raw_os_error(c_int::from_ne_bytes(errno)));
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
-        }
+        })
     }
 
     pub fn pid(&self) -> libc::pid_t {
@@ -415,9 +369,6 @@ impl Drop for Pty {
         // has already cleared the group and reaped the leader on the IO thread.
         self.signal_group(libc::SIGKILL);
         if self.exit.is_none() {
-            // The child may have failed before creating its process group.
-            // SAFETY: pid is a direct child which has not been reaped here.
-            unsafe { libc::kill(self.pid, libc::SIGKILL) };
             self.wait(0);
         }
     }

@@ -7,7 +7,7 @@ mod bench;
 
 use crate::{
     env,
-    pty::{CLOSE_GRACE, Closing, Exit, Pty, Size},
+    pty::{CLOSE_GRACE, Closing, Exit, Pty, Size, SpawnError},
     vt::{Effects, Notification, ProgramStatus, Terminal},
 };
 use kqueue::{Queue, event};
@@ -646,12 +646,9 @@ impl<'a> Driver<'a> {
         if !screen.resize(size.cols, size.rows, size.cell_w.into(), size.cell_h.into()) {
             return Err(Error::System);
         }
-        let pty = Pty::spawn(&spec.argv, &spec.cwd, size, &vars).map_err(|error| {
-            if error.kind() == io::ErrorKind::InvalidInput {
-                Error::Invalid
-            } else {
-                Error::System
-            }
+        let pty = Pty::spawn(&spec.argv, &spec.cwd, size, &vars).map_err(|error| match error {
+            SpawnError::Invalid => Error::Invalid,
+            SpawnError::System => Error::System,
         })?;
         let fd = pty.master().unwrap();
         let pid = pty.pid();

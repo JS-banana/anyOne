@@ -28,6 +28,30 @@ fn spawn(rt: &Runtime, argv: &[&str]) -> u64 {
     .id
 }
 
+#[test]
+#[ignore = "spawn latency benchmark; set ANYONE_HOME to an empty /tmp directory"]
+fn bench_spawn() {
+    isolated_home();
+    let rt = Runtime::new(Box::new(|_, _| {})).unwrap();
+    let mut samples: [Duration; 50] = std::array::from_fn(|_| {
+        let start = Instant::now();
+        let id = spawn(&rt, &["/usr/bin/true"]);
+        let elapsed = start.elapsed();
+        rt.close(id).unwrap();
+        elapsed
+    });
+    samples.sort_unstable();
+    let ms = |percentile: usize| {
+        samples[(samples.len() * percentile).div_ceil(100) - 1].as_secs_f64() * 1000.0
+    };
+    println!(
+        "7d: {} sequential /usr/bin/true spawns; P50={:.3}ms; P95={:.3}ms",
+        samples.len(),
+        ms(50),
+        ms(95)
+    );
+}
+
 fn seconds(time: libc::timeval) -> f64 {
     time.tv_sec as f64 + time.tv_usec as f64 / 1_000_000.0
 }
