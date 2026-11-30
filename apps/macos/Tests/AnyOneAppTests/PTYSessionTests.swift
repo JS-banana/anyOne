@@ -21,6 +21,9 @@ private let onEvent:
     state.completed.signal()
   }
 
+// Keep tests that touch the process-wide ANYONE_HOME in this suite.
+// WelcomeStateTests does not read or change the environment.
+@Suite(.serialized)
 struct PTYSessionTests {
   @Test func swiftSpawnsPTYAndReadsFinalScreen() async throws {
     try await Task.detached { try Self.roundTrip() }.value
