@@ -336,6 +336,23 @@ AnyoneStatus anyone_runtime_free(AnyoneRuntime *rt);
 AnyoneSpawnResult anyone_session_spawn(const AnyoneRuntime *rt, const AnyoneSpawnSpec *spec);
 
 /**
+ * Creates an invisible, read-only session without a child process. Copies
+ * the bytes and waits for registration, not playback; call off the main
+ * thread. The IO worker feeds up to 64 KiB per round, drops protocol replies,
+ * and emits an exit-code-0 summary after the last byte. Returns 0 on failure.
+ *
+ * # Safety
+ * Pass a live runtime or NULL and readable bytes for any nonzero len.
+ */
+uint64_t anyone_session_replay(const AnyoneRuntime *rt,
+                               const uint8_t *bytes,
+                               size_t len,
+                               uint16_t cols,
+                               uint16_t rows,
+                               uint16_t cell_width_px,
+                               uint16_t cell_height_px);
+
+/**
  * Queues input (copies it before returning). The 8 MiB limit includes pending
  * commands and protocol replies. Does not wait for the PTY to consume input.
  *

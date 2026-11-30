@@ -146,7 +146,10 @@ fn assert_child_reaped(pid: libc::pid_t) {
 
 #[test]
 fn continuous_hold_keeps_first_deadline() {
-    let mut session = Session::new(shell("exec /bin/sleep 8"), Arc::new(Mutex::new(screen())));
+    let mut session = Session::new(
+        Some(shell("exec /bin/sleep 8")),
+        Arc::new(Mutex::new(screen())),
+    );
     session.visible = true;
     let mut start = None;
     for i in 0..10 {
@@ -181,7 +184,7 @@ fn exit_drain_stops_at_eagain_without_eof() {
         inbox: Mutex::default(),
         atlas: Mutex::default(),
     };
-    let mut session = Session::new(pty, Arc::new(Mutex::new(screen())));
+    let mut session = Session::new(Some(pty), Arc::new(Mutex::new(screen())));
     // Simulate the observed leader exit while another writer retains the
     // slave. Using a live slave guarantees this exercises EAGAIN, not EOF.
     session.root_exit = RootExit::Exited(Exit::Code(4));

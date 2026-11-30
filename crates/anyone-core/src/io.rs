@@ -106,6 +106,7 @@ struct Inbox {
 
 enum Command {
     Spawn(SpawnCommand, Size, mpsc::SyncSender<Result<Spawned, Error>>),
+    Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
     Write(u64, Vec<u8>),
     Resize(u64, Size),
     Visible(u64, bool),
@@ -178,6 +179,22 @@ impl Runtime {
             inbox
                 .commands
                 .push_back(Command::Spawn(command, spec.size, send));
+            Ok(())
+        })?;
+        recv.recv().map_err(|_| Error::Stopped)?
+    }
+
+    pub fn replay(&self, bytes: &[u8], size: Size) -> Result<u64, Error> {
+        if self.on_worker() {
+            return Err(Error::WouldBlock);
+        }
+        if !size.valid() {
+            return Err(Error::Invalid);
+        }
+        let bytes = bytes.to_vec();
+        let (send, recv) = mpsc::sync_channel(1);
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::Replay(bytes, size, send));
             Ok(())
         })?;
         recv.recv().map_err(|_| Error::Stopped)?
@@ -317,8 +334,14 @@ impl Drop for Runtime {
     }
 }
 
+struct Replay {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
 struct Session {
-    pty: Pty,
+    pty: Option<Pty>,
+    replay: Option<Replay>,
     screen: Screen,
     writes: VecDeque<Vec<u8>>,
     write_offset: usize,
@@ -347,15 +370,17 @@ enum RootExit {
 }
 
 impl Session {
-    fn new(pty: Pty, screen: Screen) -> Self {
+    fn new(pty: Option<Pty>, screen: Screen) -> Self {
+        let eof = pty.is_none();
         Self {
             pty,
+            replay: None,
             screen,
             writes: VecDeque::new(),
             write_offset: 0,
             write_enabled: false,
-            write_closed: false,
-            eof: false,
+            write_closed: eof,
+            eof,
             read_in_batch: false,
             read_drained: false,
             root_exit: RootExit::Running,
@@ -440,7 +465,7 @@ impl Session {
     fn watch_writes(&mut self, queue: &Queue, id: u64) -> io::Result<()> {
         let enable = !self.writes.is_empty();
         if self.write_enabled != enable {
-            if let Some(fd) = self.pty.master() {
+            if let Some(fd) = self.pty.as_ref().and_then(Pty::master) {
                 queue.change(event(
                     fd as usize,
                     libc::EVFILT_WRITE,
@@ -460,7 +485,10 @@ impl Session {
     }
 
     fn read(&mut self, shared: &Shared, id: u64, buf: &mut [u8]) -> io::Result<()> {
-        let Some(fd) = self.pty.master().filter(|_| !self.eof) else {
+        let Some(pty) = self.pty.as_ref().filter(|_| !self.eof) else {
+            return Ok(());
+        };
+        let Some(fd) = pty.master() else {
             return Ok(());
         };
         self.read_drained = false;
@@ -511,7 +539,7 @@ impl Session {
             ))?;
             self.end_writes(shared, id);
             self.watch_writes(&shared.queue, id)?;
-            self.pty.signal_group(0);
+            self.pty.as_mut().unwrap().signal_group(0);
             if self.closing.is_some() {
                 self.close_due = Some(Instant::now());
             }
@@ -520,7 +548,14 @@ impl Session {
     }
 
     fn apply_effects(&mut self, shared: &Shared, id: u64, mut effects: Effects, updated: bool) {
-        if !effects.replies.is_empty() {
+        if self.pty.is_none() {
+            // Replay's WRITE_PTY replies are historical: never enqueue them.
+            self.summary.dropped_replies = self
+                .summary
+                .dropped_replies
+                .saturating_add(effects.replies.len() as u64);
+            self.summary_pending |= !effects.replies.is_empty();
+        } else if !effects.replies.is_empty() {
             let mut inbox = shared.inbox.lock().unwrap();
             for reply in effects.replies.drain(..) {
                 if let Some(access) = inbox.sessions.get_mut(&id)
@@ -539,7 +574,7 @@ impl Session {
     }
 
     fn flush(&mut self, shared: &Shared, id: u64) -> io::Result<()> {
-        let Some(fd) = self.pty.master() else {
+        let Some(fd) = self.pty.as_ref().and_then(Pty::master) else {
             return Ok(());
         };
         let mut budget = IO_BUDGET;
@@ -586,7 +621,8 @@ impl Session {
         // A slave can hang up between queuing resize and applying it. Keep
         // the new VT size in that case; read will still drain the transport.
         if !self.eof
-            && let Err(error) = self.pty.resize(size)
+            && let Some(pty) = self.pty.as_mut()
+            && let Err(error) = pty.resize(size)
             && !matches!(error.raw_os_error(), Some(libc::ENOTTY | libc::EIO))
         {
             return Err(error);
@@ -598,7 +634,10 @@ impl Session {
     fn start_close(&mut self, shared: &Shared, id: u64) {
         if self.closing.is_none() {
             let now = Instant::now();
-            self.closing = Some(Closing::start(&mut self.pty, now, CLOSE_GRACE));
+            let Some(pty) = self.pty.as_mut() else {
+                return;
+            };
+            self.closing = Some(Closing::start(pty, now, CLOSE_GRACE));
             self.close_due = Some(now);
             self.dirty_due = None;
             self.hold_due = None;
@@ -626,7 +665,9 @@ impl Session {
         self.start_close(shared, id);
         // Do not depend on a failed fd/watch for cleanup. Dropping the master
         // removes its filters; the PROC watch (or timed reap) stays active.
-        self.pty.close_master();
+        if let Some(pty) = &mut self.pty {
+            pty.close_master();
+        }
         self.eof = true;
         self.write_enabled = false;
     }
@@ -635,7 +676,10 @@ impl Session {
         if matches!(self.root_exit, RootExit::Exited(_)) {
             return;
         }
-        if let Some(exit) = self.pty.reap() {
+        let Some(pty) = &mut self.pty else {
+            return;
+        };
+        if let Some(exit) = pty.reap() {
             self.root_exit = RootExit::Exited(exit);
             self.read_drained = false;
             if self.closing.is_some() {
@@ -663,15 +707,33 @@ impl Session {
     }
 
     fn service(&mut self, shared: &Shared, id: u64, input: &mut [u8], now: Instant) {
+        if let Some(mut replay) = self.replay.take() {
+            let end = replay
+                .offset
+                .saturating_add(IO_BUDGET)
+                .min(replay.bytes.len());
+            let effects = {
+                let mut terminal = self.screen.lock().unwrap();
+                terminal.write(&replay.bytes[replay.offset..end]);
+                terminal.drain()
+            };
+            self.apply_effects(shared, id, effects, end != replay.offset);
+            if end == replay.bytes.len() {
+                self.root_exit = RootExit::Exited(Exit::Code(0));
+            } else {
+                replay.offset = end;
+                self.replay = Some(replay);
+            }
+        }
         if matches!(self.root_exit, RootExit::ReapAfter { due, .. } if now >= due) {
             self.try_reap(now);
         }
         if self.close_due.is_some_and(|due| now >= due) {
-            self.close_due =
-                self.closing
-                    .as_mut()
-                    .unwrap()
-                    .advance(&mut self.pty, now, CLOSE_GRACE);
+            self.close_due = self.closing.as_mut().unwrap().advance(
+                self.pty.as_mut().unwrap(),
+                now,
+                CLOSE_GRACE,
+            );
             if self.close_due.is_none() {
                 self.read_drained = false;
             }
@@ -701,8 +763,12 @@ impl Session {
     }
 
     fn tick(&mut self, id: u64, callback: &Callback, now: Instant) -> (bool, Option<Instant>) {
-        if self.eof && self.close_due.is_none() && matches!(self.root_exit, RootExit::Exited(_)) {
-            self.pty.close_master();
+        if self.eof
+            && self.close_due.is_none()
+            && matches!(self.root_exit, RootExit::Exited(_))
+            && let Some(pty) = &mut self.pty
+        {
+            pty.close_master();
         }
         if self.hold_due.is_some_and(|due| now >= due) {
             self.hold_due = None;
@@ -770,15 +836,25 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn spawn(&mut self, command: SpawnCommand, size: Size) -> Result<Spawned, Error> {
+    fn allocate_id(&mut self) -> Result<u64, Error> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(Error::System)?;
+        Ok(id)
+    }
+
+    fn terminal(size: Size) -> Result<Terminal, Error> {
+        let mut screen = Terminal::new(size.cols, size.rows).ok_or(Error::System)?;
+        screen
+            .resize(size.cols, size.rows, size.cell_w.into(), size.cell_h.into())
+            .then_some(screen)
+            .ok_or(Error::System)
+    }
+
+    fn spawn(&mut self, command: SpawnCommand, size: Size) -> Result<Spawned, Error> {
+        let id = self.allocate_id()?;
         let uuid = uuid()?;
         let vars = env::launch_environment(std::str::from_utf8(&uuid).unwrap());
-        let mut screen = Terminal::new(size.cols, size.rows).ok_or(Error::System)?;
-        if !screen.resize(size.cols, size.rows, size.cell_w.into(), size.cell_h.into()) {
-            return Err(Error::System);
-        }
+        let screen = Self::terminal(size)?;
         let pty = Pty::spawn(command, size, &vars).map_err(|error| match error {
             SpawnError::Invalid => Error::Invalid,
             SpawnError::System => Error::System,
@@ -791,7 +867,7 @@ impl<'a> Driver<'a> {
         let fd = pty.master().unwrap();
         let pid = pty.pid();
         let screen = Arc::new(Mutex::new(terminal));
-        let mut session = Session::new(pty, Arc::clone(&screen));
+        let mut session = Session::new(Some(pty), screen);
         let queue = &self.shared.queue;
         // Publish only after registration succeeds. On failure, Pty::drop
         // kills and reaps the child and closing the fd removes its READ watch.
@@ -819,16 +895,29 @@ impl<'a> Driver<'a> {
             // A short-lived command may have already exited.
             session.try_reap(Instant::now());
         }
+        self.register(id, session);
+        Ok(())
+    }
+
+    fn replay(&mut self, bytes: Vec<u8>, size: Size) -> Result<u64, Error> {
+        let id = self.allocate_id()?;
+        let screen = Arc::new(Mutex::new(Self::terminal(size)?));
+        let mut session = Session::new(None, screen);
+        session.replay = Some(Replay { bytes, offset: 0 });
+        self.register(id, session);
+        Ok(id)
+    }
+
+    fn register(&mut self, id: u64, session: Session) {
         self.shared.inbox.lock().unwrap().sessions.insert(
             id,
             Access {
-                screen,
-                writable: true,
+                screen: Arc::clone(&session.screen),
+                writable: !session.write_closed,
                 pending: 0,
             },
         );
         self.sessions.insert(id, session);
-        Ok(())
     }
 
     fn run(&mut self) -> io::Result<()> {
@@ -844,6 +933,7 @@ impl<'a> Driver<'a> {
                 self.command(cmd, stopping);
             }
             if stopping {
+                self.sessions.retain(|_, s| s.pty.is_some());
                 for (&id, s) in &mut self.sessions {
                     s.begin_close(self.shared, id);
                 }
@@ -851,10 +941,13 @@ impl<'a> Driver<'a> {
             let mut next = None;
             let mut drain_pending = false;
             self.sessions.retain(|&id, s| {
+                if s.pty.is_none() && s.summary.io_error {
+                    return false;
+                }
                 s.service(self.shared, id, &mut input, Instant::now());
                 let (remove, deadline) = s.tick(id, &self.callback, Instant::now());
                 next = next.into_iter().chain(deadline).min();
-                drain_pending |= !remove && s.needs_drain();
+                drain_pending |= !remove && (s.needs_drain() || s.replay.is_some());
                 !remove
             });
             if stopping && self.sessions.is_empty() {
@@ -913,6 +1006,13 @@ impl<'a> Driver<'a> {
                     self.spawn(command, size)
                 });
             }
+            Command::Replay(bytes, size, reply) => {
+                let _ = reply.send(if stopping {
+                    Err(Error::Stopped)
+                } else {
+                    self.replay(bytes, size)
+                });
+            }
             Command::Write(id, bytes) => {
                 if let Some(s) = self.sessions.get_mut(&id).filter(|s| !s.write_closed) {
                     s.writes.push_back(bytes);
@@ -942,7 +1042,11 @@ impl<'a> Driver<'a> {
             }
             Command::Close(id) => {
                 if let Some(s) = self.sessions.get_mut(&id) {
-                    s.begin_close(self.shared, id);
+                    if s.pty.is_some() {
+                        s.begin_close(self.shared, id);
+                    } else {
+                        self.sessions.remove(&id);
+                    }
                 }
             }
         }
