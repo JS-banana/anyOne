@@ -1,6 +1,6 @@
-import AppKit
 import CAnyoneCore
 import CoreText
+import Foundation
 import Metal
 
 struct TerminalGrid: Equatable, Sendable {
@@ -12,17 +12,41 @@ struct CellMetrics: Equatable, Sendable {
   let width: Int
   let height: Int
   let baseline: Int  // from the bottom, in pixels
+  let inset: SIMD2<Int>  // each side, in pixels
+  let stroke: Int
+  let underlineY: Int  // top-aligned, from the top of a cell
+  let strikeY: Int
 
-  init(advance: CGFloat, ascent: CGFloat, descent: CGFloat, leading: CGFloat, scale: CGFloat) {
+  init(
+    advance: CGFloat, pointSize: CGFloat, ascent: CGFloat, descent: CGFloat, leading: CGFloat,
+    underlinePosition: CGFloat, underlineThickness: CGFloat, xHeight: CGFloat, scale: CGFloat
+  ) {
     width = max(1, Int(ceil(advance * scale)))
-    height = max(1, Int(ceil((ascent + descent + leading) * scale)))
-    baseline = height - Int(ceil((ascent + leading / 2) * scale))
+    let naturalHeight = Int(ceil((ascent + descent + leading) * scale))
+    height = max(1, naturalHeight, Int((pointSize * 1.3 * scale).rounded()))
+    let baselineY = Int(ceil((ascent + leading / 2) * scale)) + (height - naturalHeight) / 2
+    baseline = height - baselineY
+    inset = SIMD2(Int((8 * scale).rounded()), Int((6 * scale).rounded()))
+    stroke = min(height, max(1, Int(ceil(max(1, underlineThickness) * scale))))
+    let fontLine = Int(
+      (CGFloat(baselineY) - underlinePosition * scale - CGFloat(stroke) / 2).rounded())
+    let descenders = baselineY + Int(ceil(descent * scale))
+    underlineY = min(height - stroke, max(fontLine, descenders))
+    strikeY = max(
+      0,
+      min(
+        height - stroke,
+        Int((CGFloat(baselineY) - (xHeight / 2) * scale - CGFloat(stroke) / 2).rounded())))
   }
 
   func grid(pixelWidth: Int, pixelHeight: Int) -> TerminalGrid {
     TerminalGrid(
-      cols: UInt16(clamping: max(1, min(pixelWidth, Int(UInt16.max)) / width)),
-      rows: UInt16(clamping: max(1, min(pixelHeight, Int(UInt16.max)) / height)))
+      cols: UInt16(clamping: max(1, min(pixelWidth - 2 * inset.x, Int(UInt16.max)) / width)),
+      rows: UInt16(clamping: max(1, min(pixelHeight - 2 * inset.y, Int(UInt16.max)) / height)))
+  }
+
+  func surfaceSize(_ grid: TerminalGrid) -> SIMD2<Int> {
+    SIMD2(Int(grid.cols) * width + 2 * inset.x, Int(grid.rows) * height + 2 * inset.y)
   }
 }
 
@@ -35,8 +59,16 @@ struct TerminalFonts {
 
   init(scale: CGFloat) {
     self.scale = scale
-    let regular = NSFont.monospacedSystemFont(ofSize: Self.pointSize, weight: .regular)
-    let bold = NSFont.monospacedSystemFont(ofSize: Self.pointSize, weight: .bold)
+    func monospaced(_ type: CTFontUIFontType, fallback: String) -> CTFont {
+      if let ui = CTFontCreateUIFontForLanguage(type, Self.pointSize, nil),
+        let mono = CTFontCreateCopyWithSymbolicTraits(ui, 0, nil, .traitMonoSpace, .traitMonoSpace)
+      {
+        return mono
+      }
+      return CTFontCreateWithName(fallback as CFString, Self.pointSize, nil)
+    }
+    let regular = monospaced(.system, fallback: "Menlo-Regular")
+    let bold = monospaced(.emphasizedSystem, fallback: "Menlo-Bold")
     func italic(_ font: CTFont) -> CTFont {
       CTFontCreateCopyWithSymbolicTraits(font, 0, nil, .italicTrait, .italicTrait) ?? font
     }
@@ -44,11 +76,21 @@ struct TerminalFonts {
     textFallbacks = [
       "Menlo", "STIX Two Math", "Apple Symbols", "Zapf Dingbats", "Hiragino Sans",
       "Arial Unicode MS",
-    ].compactMap { NSFont(name: $0, size: Self.pointSize) }
+    ].compactMap { name in
+      let font = CTFontCreateWithName(name as CFString, Self.pointSize, nil)
+      // CTFontCreateWithName substitutes a system font for missing names.
+      return CTFontCopyFamilyName(font) as String == name ? font : nil
+    }
+    var character: UniChar = 0x4d  // M
+    var glyph: CGGlyph = 0
+    _ = CTFontGetGlyphsForCharacters(regular, &character, &glyph, 1)
+    let advance = CTFontGetAdvancesForGlyphs(regular, .horizontal, &glyph, nil, 1)
     metrics = CellMetrics(
-      advance: regular.advancement(forGlyph: regular.glyph(withName: "M")).width,
+      advance: advance, pointSize: Self.pointSize,
       ascent: CTFontGetAscent(regular), descent: CTFontGetDescent(regular),
-      leading: CTFontGetLeading(regular), scale: scale)
+      leading: CTFontGetLeading(regular), underlinePosition: CTFontGetUnderlinePosition(regular),
+      underlineThickness: CTFontGetUnderlineThickness(regular), xHeight: CTFontGetXHeight(regular),
+      scale: scale)
   }
 
   func draw(_ text: String, flags: UInt16, in context: CGContext, pixelWidth: Int) -> Bool {
@@ -95,18 +137,35 @@ struct TerminalFonts {
     }
 
     let line = (emojiPresentation ? nil : textLine()) ?? shape(fallback)
+    let runs = CTLineGetGlyphRuns(line) as! [CTRun]
+    let usedFonts = runs.compactMap(Self.runFont)
+    let width = CGFloat(pixelWidth)
+    let height = CGFloat(metrics.height)
     let advance = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) * scale
-    // Use the same baseline for all fonts. Center the advance in its
-    // allotted cells and snap the baseline/origin to device pixels.
-    context.scaleBy(x: scale, y: scale)
+    // Snap ordinary glyphs to the shared baseline. Only move a fallback
+    // glyph if its ink would hit the slot boundary at that baseline.
+    var origin = CGPoint(x: ((width - advance) / 2).rounded(), y: CGFloat(metrics.baseline))
+    var drawScale = scale
+    if emojiPresentation || usedFonts.contains(where: { !CFEqual($0, font) }) {
+      let ink = CTLineGetImageBounds(line, context)
+      let available = CGRect(x: 1, y: 1, width: max(1, width - 2), height: max(1, height - 2))
+      let placed = CGRect(
+        x: origin.x + ink.minX * scale, y: origin.y + ink.minY * scale,
+        width: ink.width * scale, height: ink.height * scale)
+      if !ink.isEmpty && !available.contains(placed) {
+        drawScale = min(scale, available.width / ink.width, available.height / ink.height)
+        origin = CGPoint(
+          x: available.midX - ink.midX * drawScale, y: available.midY - ink.midY * drawScale)
+      }
+    }
+    context.scaleBy(x: drawScale, y: drawScale)
     context.setShouldSmoothFonts(false)
     context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-    let x = ((CGFloat(pixelWidth) - advance) / 2).rounded() / scale
-    context.textPosition = CGPoint(x: x, y: CGFloat(metrics.baseline) / scale)
+    context.textPosition = CGPoint(x: origin.x / drawScale, y: origin.y / drawScale)
     CTLineDraw(line, context)
     // If only a color font covers a text cluster, the shader uses its alpha
     // as a mask and takes the color from the cell's foreground.
-    return emojiPresentation && Self.hasColorRun(line)
+    return emojiPresentation && usedFonts.contains(where: Self.isColorFont)
   }
 
   private static func isColorFont(_ font: CTFont) -> Bool {
@@ -115,11 +174,13 @@ struct TerminalFonts {
 
   private static func hasColorRun(_ line: CTLine) -> Bool {
     let runs = CTLineGetGlyphRuns(line) as! [CTRun]
-    return runs.contains { run in
-      let attributes = CTRunGetAttributes(run) as NSDictionary
-      guard let value = attributes[kCTFontAttributeName] else { return false }
-      return isColorFont(value as! CTFont)
-    }
+    return runs.contains { run in runFont(run).map(isColorFont) ?? false }
+  }
+
+  private static func runFont(_ run: CTRun) -> CTFont? {
+    let attributes = CTRunGetAttributes(run) as NSDictionary
+    guard let value = attributes[kCTFontAttributeName] else { return nil }
+    return (value as! CTFont)
   }
 }
 

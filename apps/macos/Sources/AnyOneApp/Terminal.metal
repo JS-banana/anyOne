@@ -8,11 +8,13 @@ struct Cell {
 };
 static_assert(sizeof(Cell) == 16, "Rust/Metal frame cell ABI");
 struct Uniforms {
-    uint2 cellSize, targetSize;
+    uint2 cellSize, targetSize, origin;
     uint cols, slotsPerRow;
     uint2 cursor;
     uint cursorStyle, cursorVisible, cursorColor, background;
+    uint stroke, underlineY, strikeY, baselineY;
 };
+static_assert(sizeof(Uniforms) == 72, "Swift/Metal frame uniforms");
 constant ushort hidden = 1 << 5, faint = 1 << 2, strike = 1 << 6, overline = 1 << 7;
 constant ushort underlineMask = 7 << 8, wide = 1 << 11, spacer = 1 << 12;
 constant ushort decorations = strike | overline | underlineMask;
@@ -34,7 +36,7 @@ float4 rgba(uint c) {
 }
 
 float4 position(uint2 xy, uint index, constant Uniforms &u) {
-    float2 p = float2((xy + corners[index]) * u.cellSize) / float2(u.targetSize);
+    float2 p = float2(u.origin + (xy + corners[index]) * u.cellSize) / float2(u.targetSize);
     return float4(p.x * 2 - 1, 1 - p.y * 2, 0, 1);
 }
 
@@ -94,36 +96,46 @@ vertex Vertex terminalGlyph(uint v [[vertex_id]], uint i [[instance_id]],
 fragment float4 terminalInk(Vertex in [[stage_in]], constant Uniforms &u [[buffer(1)]],
                             texture2d<float, access::read> atlas [[texture(0)]],
                             const device uchar *colorFlags [[buffer(2)]]) {
-    uint2 absolute = uint2(in.position.xy);
+    uint2 absolute = uint2(in.position.xy) - u.origin;
     uint2 p = absolute % u.cellSize;
-    uint h = u.cellSize.y, t = max(1u, h / 18u);
+    uint h = u.cellSize.y, t = u.stroke;
     uint cx = p.x + in.cursorOffset;
     if ((in.cursorMode == 1 && cx < t) ||
         (in.cursorMode == 3 && p.y >= h - t) ||
-        (in.cursorMode == 4 && (cx < t || cx >= in.cursorWidth - t || p.y < t || p.y >= h - t)))
+        (in.cursorMode == 4 && (cx < t || cx + t >= in.cursorWidth || p.y < t || p.y >= h - t)))
         return rgba(u.cursorColor);
 
     float4 fg = rgba(in.color);
     float opacity = (in.flags & faint) ? 0.55 : 1.0;
     uint kind = (in.flags & underlineMask) >> 8;
-    uint base = h - min(h, 3 * t);
     bool decorated = ((in.flags & overline) && p.y < t) ||
-                     ((in.flags & strike) && p.y >= h / 2 && p.y < h / 2 + t);
+                     ((in.flags & strike) && p.y >= u.strikeY && p.y < u.strikeY + t);
+    bool underlined = false;
+    uint compactBase = max(u.baselineY, min(u.underlineY, h - min(h, 3 * t)));
     if (kind == 1 || kind == 2 || kind == 4 || kind == 5) {
+        uint base = kind == 2 ? compactBase : u.underlineY;
         uint period = (kind == 4 ? 3 : 6) * t;
         bool pattern = kind <= 2 || absolute.x % period < (kind == 4 ? t : 4 * t);
-        decorated |= pattern && p.y >= base && p.y < base + t;
-        decorated |= kind == 2 && p.y >= base + 2 * t && p.y < base + 3 * t;
+        underlined = pattern && p.y >= base && p.y < base + t;
+        underlined |= kind == 2 && p.y >= base + 2 * t && p.y < base + 3 * t;
     } else if (kind == 3) {
         float phase = float(absolute.x % (8 * t)) * (6.2831853 / float(8 * t));
-        float wave = float(base + t) + sin(phase) * float(t);
-        decorated |= abs(float(p.y) - wave) < float(t) * 0.6;
+        float wave = float(compactBase) + 1.5 * float(t) + sin(phase) * float(t);
+        underlined = abs(float(p.y) + 0.5 - wave) <= float(t) / 2;
     }
     if (decorated) return float4(fg.rgb * opacity, opacity);
-    if (!in.glyph) discard_fragment();
+    if (!in.glyph) {
+        if (underlined) return float4(fg.rgb * opacity, opacity);
+        discard_fragment();
+    }
     uint index = in.glyph - 1;
     uint2 origin = uint2(index % u.slotsPerRow, index / u.slotsPerRow) * u.cellSize;
-    float4 ink = atlas.read(origin + p + uint2(in.glyphOffset, 0));
+    uint2 sampleAt = origin + p + uint2(in.glyphOffset, 0);
+    float4 ink = atlas.read(sampleAt);
+    // The fixed row height may not fit two strokes and a deep descender.
+    // Skip ink (and the pixel immediately below it) rather than crossing it.
+    if (underlined && ink.a == 0 && (!p.y || atlas.read(sampleAt - uint2(0, 1)).a == 0))
+        return float4(fg.rgb * opacity, opacity);
     if (!colorFlags[in.glyph] || in.cursorMode == 2) ink.rgb = fg.rgb * ink.a;
     return ink * opacity;
 }

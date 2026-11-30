@@ -17,6 +17,7 @@ final class TerminalRenderer {
   private struct Uniforms {
     var cellSize: SIMD2<UInt32>
     var targetSize: SIMD2<UInt32>
+    var origin: SIMD2<UInt32>
     var cols: UInt32
     var slotsPerRow: UInt32
     var cursor: SIMD2<UInt32>
@@ -24,6 +25,10 @@ final class TerminalRenderer {
     var cursorVisible: UInt32
     var cursorColor: UInt32
     var background: UInt32
+    var stroke: UInt32
+    var underlineY: UInt32
+    var strikeY: UInt32
+    var baselineY: UInt32
   }
 
   private final class Slot {
@@ -194,21 +199,31 @@ final class TerminalRenderer {
     var params = Uniforms(
       cellSize: SIMD2(UInt32(metrics.width), UInt32(metrics.height)),
       targetSize: SIMD2(UInt32(target.texture.width), UInt32(target.texture.height)),
+      origin: SIMD2(UInt32(metrics.inset.x), UInt32(metrics.inset.y)),
       cols: UInt32(info.cols), slotsPerRow: UInt32(atlas.slots.columns),
       cursor: SIMD2(
         UInt32(cursor.wide_tail && cursor.x > 0 ? cursor.x - 1 : cursor.x), UInt32(cursor.y)),
       cursorStyle: UInt32(cursor.style), cursorVisible: showCursor ? 1 : 0,
-      cursorColor: cursor.color, background: info.background)
-    let count = Int(info.cols) * Int(info.rows)
-    encoder.setVertexBuffer(slot.cells, offset: 0, index: 0)
-    encoder.setVertexBytes(&params, length: MemoryLayout<Uniforms>.stride, index: 1)
-    encoder.setRenderPipelineState(backgroundPipeline)
-    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: count)
-    encoder.setRenderPipelineState(glyphPipeline)
-    encoder.setFragmentBytes(&params, length: MemoryLayout<Uniforms>.stride, index: 1)
-    encoder.setFragmentBuffer(atlas.colorFlags, offset: 0, index: 2)
-    encoder.setFragmentTexture(atlas.texture, index: 0)
-    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: count)
+      cursorColor: cursor.color, background: info.background,
+      stroke: UInt32(metrics.stroke), underlineY: UInt32(metrics.underlineY),
+      strikeY: UInt32(metrics.strikeY), baselineY: UInt32(metrics.height - metrics.baseline))
+    let width = target.texture.width - 2 * metrics.inset.x
+    let height = target.texture.height - 2 * metrics.inset.y
+    if width > 0, height > 0 {
+      // Keep padding clear even when the drawable resizes before the PTY.
+      encoder.setScissorRect(
+        MTLScissorRect(x: metrics.inset.x, y: metrics.inset.y, width: width, height: height))
+      let count = Int(info.cols) * Int(info.rows)
+      encoder.setVertexBuffer(slot.cells, offset: 0, index: 0)
+      encoder.setVertexBytes(&params, length: MemoryLayout<Uniforms>.stride, index: 1)
+      encoder.setRenderPipelineState(backgroundPipeline)
+      encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: count)
+      encoder.setRenderPipelineState(glyphPipeline)
+      encoder.setFragmentBytes(&params, length: MemoryLayout<Uniforms>.stride, index: 1)
+      encoder.setFragmentBuffer(atlas.colorFlags, offset: 0, index: 2)
+      encoder.setFragmentTexture(atlas.texture, index: 0)
+      encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: count)
+    }
     encoder.endEncoding()
     if let drawable = target.drawable { command.present(drawable) }
     let available = slot.available
@@ -222,8 +237,8 @@ final class TerminalRenderer {
   {
     let metrics = fonts.metrics
     try configure(runtime: runtime, fonts: fonts)
-    let width = Int(grid.cols) * metrics.width
-    let height = Int(grid.rows) * metrics.height
+    let size = metrics.surfaceSize(grid)
+    let (width, height) = (size.x, size.y)
     // Bound also the CPU readback, independent of the driver's texture limit.
     guard width <= 8192, height <= 8192 else { throw TerminalRenderError.resource }
     let descriptor = MTLTextureDescriptor.texture2DDescriptor(
