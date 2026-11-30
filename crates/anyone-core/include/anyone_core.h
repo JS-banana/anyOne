@@ -9,6 +9,61 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+enum AnyoneEventKind
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneDirty = 1,
+  AnyoneSummary = 2,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneEventKind AnyoneEventKind;
+#else
+typedef uint32_t AnyoneEventKind;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyoneExitKind
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneNoExit = 0,
+  AnyoneExitCode = 1,
+  AnyoneExitSignal = 2,
+  AnyoneExitUnknown = 3,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneExitKind AnyoneExitKind;
+#else
+typedef uint32_t AnyoneExitKind;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyoneStatus
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneOk = 0,
+  AnyoneInvalidArgument = 1,
+  AnyoneUnknownSession = 2,
+  AnyoneQueueFull = 3,
+  AnyoneNotRunning = 4,
+  AnyoneStopped = 5,
+  AnyoneWouldBlock = 6,
+  AnyoneSystemError = 7,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneStatus AnyoneStatus;
+#else
+typedef uint32_t AnyoneStatus;
+#endif // __STDC_VERSION__ >= 202311L
+
+/**
+ * Opaque runtime. Only use a live handle returned by anyone_runtime_new.
+ */
+typedef struct AnyoneRuntime AnyoneRuntime;
+
 typedef struct {
   const uint8_t *ptr;
   size_t len;
@@ -40,6 +95,82 @@ typedef struct {
   size_t count;
 } AnyoneDetection;
 
+typedef struct {
+  AnyoneEventKind kind;
+  uint64_t id;
+  /**
+   * Only Summary fields follow. All texts are borrowed for this callback.
+   */
+  bool has_program_status;
+  /**
+   * 0 idle, 1 working, 2 done, 3 blocked, 4 error (when status is present).
+   */
+  uint32_t program_state;
+  /**
+   * 0 none, 1 permission, 2 question, 3 auth.
+   */
+  uint32_t program_kind;
+  /**
+   * -1 if absent, otherwise percentage (0–100).
+   */
+  int8_t progress;
+  AnyoneText app;
+  AnyoneText message;
+  AnyoneText title;
+  uint32_t bells;
+  bool has_notification;
+  AnyoneText notification_title;
+  AnyoneText notification_body;
+  bool has_clipboard;
+  AnyoneText clipboard;
+  AnyoneExitKind exit_kind;
+  /**
+   * An exit code or signal number, according to exit_kind.
+   */
+  int32_t exit_value;
+  /**
+   * Cumulative diagnostic counters and flag.
+   */
+  uint64_t dropped_replies;
+  uint64_t ignored_status;
+  uint64_t dropped_clipboard;
+  bool vt_callback_panicked;
+} AnyoneEvent;
+
+typedef struct {
+  /**
+   * Zero on failure.
+   */
+  uint64_t id;
+  AnyoneStatus status;
+  /**
+   * Static ASCII error code, or empty on success. Do not free.
+   */
+  AnyoneText error;
+  /**
+   * Lowercase UUID v4 in ASCII, without a NUL terminator. Zeros on failure.
+   */
+  uint8_t uuid[36];
+} AnyoneSpawnResult;
+
+typedef struct {
+  const AnyoneText *argv;
+  size_t argc;
+  AnyoneText cwd;
+  uint16_t cols;
+  uint16_t rows;
+  uint16_t cell_width_px;
+  uint16_t cell_height_px;
+} AnyoneSpawnSpec;
+
+typedef struct {
+  AnyoneStatus status;
+  /**
+   * UTF-8 owned by Rust. Release this result with anyone_screen_text_free.
+   */
+  AnyoneText text;
+} AnyoneScreenText;
+
 /**
  * Statically borrowed UTF-8; do not free.
  */
@@ -70,5 +201,96 @@ const AnyoneDetection *anyone_refresh_detection(uint32_t budget_ms);
  * Pass NULL or a live pointer from anyone_cached_detection / anyone_refresh_detection exactly once.
  */
 void anyone_detection_free(const AnyoneDetection *detection);
+
+/**
+ * Creates a worker and returns an owned handle, or NULL on failure. A NULL
+ * callback is allowed. Callbacks run on the IO thread; copy all data before
+ * returning. A callback must not block waiting for that thread or unwind.
+ *
+ * # Safety
+ * The callback and its context must be valid on the IO thread until free returns.
+ */
+AnyoneRuntime *anyone_runtime_new(void (*callback)(void *ctx, const AnyoneEvent *event), void *ctx);
+
+/**
+ * Blocks while closing sessions and joining the IO thread. Do not call on
+ * the main thread. From a callback returns AnyoneWouldBlock without freeing.
+ * NULL is a no-op. Otherwise consumes the handle even on worker failure.
+ *
+ * # Safety
+ * Pass NULL or a live handle from anyone_runtime_new exactly once (except
+ * AnyoneWouldBlock). Exclude concurrent calls from outside the IO thread.
+ */
+AnyoneStatus anyone_runtime_free(AnyoneRuntime *rt);
+
+/**
+ * Blocking: call off the main thread. From a callback returns AnyoneWouldBlock.
+ * argv[0] must be an absolute executable path; cwd an absolute directory.
+ * Sessions start invisible. On failure id is zero and error is static.
+ *
+ * # Safety
+ * Pass a live runtime (or NULL). spec, argv and all nonempty UTF-8 ranges
+ * must be readable until the function returns. NULL spec is rejected.
+ */
+AnyoneSpawnResult anyone_session_spawn(const AnyoneRuntime *rt, const AnyoneSpawnSpec *spec);
+
+/**
+ * Queues input (copies it before returning). The 8 MiB limit includes pending
+ * commands and protocol replies. Does not wait for the PTY to consume input.
+ *
+ * # Safety
+ * Pass a live runtime (or NULL), and readable bytes for any nonzero len.
+ */
+AnyoneStatus anyone_session_write(const AnyoneRuntime *rt,
+                                  uint64_t id,
+                                  const uint8_t *bytes,
+                                  size_t len);
+
+/**
+ * Queues a size update. Grid and cell dimensions must be nonzero; total pixel
+ * width and height must each fit in uint16_t (Darwin winsize).
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+AnyoneStatus anyone_session_resize(const AnyoneRuntime *rt,
+                                   uint64_t id,
+                                   uint16_t cols,
+                                   uint16_t rows,
+                                   uint16_t cell_width_px,
+                                   uint16_t cell_height_px);
+
+/**
+ * Queues a visibility update. Only visible sessions emit Dirty events.
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+AnyoneStatus anyone_session_set_visible(const AnyoneRuntime *rt, uint64_t id, bool visible);
+
+/**
+ * Invalidates the ID and queues close. The IO thread may still emit an exit
+ * summary while it closes the group and drains its last output.
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+AnyoneStatus anyone_session_close(const AnyoneRuntime *rt, uint64_t id);
+
+/**
+ * Copies visible screen text under the session lock; no terminal I/O.
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+AnyoneScreenText anyone_session_screen_text(const AnyoneRuntime *rt, uint64_t id);
+
+/**
+ * Frees a screen-text result, including empty and error results.
+ *
+ * # Safety
+ * Pass the unmodified result of anyone_session_screen_text exactly once.
+ */
+void anyone_screen_text_free(AnyoneScreenText result);
 
 #endif  /* ANYONE_CORE_H */

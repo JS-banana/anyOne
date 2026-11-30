@@ -744,14 +744,14 @@ impl<'a> Driver<'a> {
                 }
             }
             Command::Visible(id, visible) => {
-                if let Some(s) = self.sessions.get_mut(&id) {
-                    if s.visible != visible {
-                        s.visible = visible;
-                        if visible {
-                            s.dirty(Instant::now(), true);
-                        } else {
-                            s.dirty_due = None;
-                        }
+                if let Some(s) = self.sessions.get_mut(&id)
+                    && s.visible != visible
+                {
+                    s.visible = visible;
+                    if visible {
+                        s.dirty(Instant::now(), true);
+                    } else {
+                        s.dirty_due = None;
                     }
                 }
             }
