@@ -27,18 +27,24 @@ struct CellMetrics: Equatable, Sendable {
 }
 
 struct TerminalFonts {
+  private static let pointSize: CGFloat = 14
   private let fonts: [CTFont]
+  private let textFallbacks: [CTFont]
   let scale: CGFloat
   let metrics: CellMetrics
 
   init(scale: CGFloat) {
     self.scale = scale
-    let regular = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
-    let bold = NSFont.monospacedSystemFont(ofSize: 14, weight: .bold)
+    let regular = NSFont.monospacedSystemFont(ofSize: Self.pointSize, weight: .regular)
+    let bold = NSFont.monospacedSystemFont(ofSize: Self.pointSize, weight: .bold)
     func italic(_ font: CTFont) -> CTFont {
       CTFontCreateCopyWithSymbolicTraits(font, 0, nil, .italicTrait, .italicTrait) ?? font
     }
     fonts = [regular, bold, italic(regular), italic(bold)]
+    textFallbacks = [
+      "Menlo", "STIX Two Math", "Apple Symbols", "Zapf Dingbats", "Hiragino Sans",
+      "Arial Unicode MS",
+    ].compactMap { NSFont(name: $0, size: Self.pointSize) }
     metrics = CellMetrics(
       advance: regular.advancement(forGlyph: regular.glyph(withName: "M")).width,
       ascent: CTFontGetAscent(regular), descent: CTFontGetDescent(regular),
@@ -48,25 +54,47 @@ struct TerminalFonts {
   func draw(_ text: String, flags: UInt16, in context: CGContext, pixelWidth: Int) -> Bool {
     let choice = Int(flags) & (Int(ANYONE_CELL_BOLD) | Int(ANYONE_CELL_ITALIC))
     let font = fonts[choice]
-    let length = text.utf16.count
-    // Let CoreText choose a fallback for the whole cluster, not one font
-    // per scalar. CTLine retains shaping (including ZWJ emoji).
+    let scalars = text.unicodeScalars
+    let emojiPresentation =
+      scalars.contains("\u{fe0f}")
+      || (scalars.first?.properties.isEmojiPresentation == true && !scalars.contains("\u{fe0e}"))
     let fallback = CTFontCreateForString(
-      font, text as CFString, CFRange(location: 0, length: length))
-    let line = CTLineCreateWithAttributedString(
-      NSAttributedString(
-        string: text,
-        attributes: [
-          NSAttributedString.Key(kCTFontAttributeName as String): fallback,
-          NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true,
-        ]))
-    let runs = CTLineGetGlyphRuns(line) as! [CTRun]
-    let colorful = runs.contains { run in
-      let attributes = CTRunGetAttributes(run) as NSDictionary
-      guard let value = attributes[kCTFontAttributeName] else { return false }
-      let font = value as! CTFont
-      return CTFontGetSymbolicTraits(font).contains(.traitColorGlyphs)
+      font, text as CFString, CFRange(location: 0, length: text.utf16.count))
+
+    // Preserve shaping of the entire cluster, including variation selectors and ZWJ.
+    func shape(_ font: CTFont) -> CTLine {
+      CTLineCreateWithAttributedString(
+        NSAttributedString(
+          string: text,
+          attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true,
+          ]))
     }
+
+    func monochromeLine(_ font: CTFont) -> CTLine? {
+      guard !Self.isColorFont(font) else { return nil }
+      let coverage = CTFontCopyCharacterSet(font)
+      guard
+        scalars.allSatisfy({
+          $0.properties.isDefaultIgnorableCodePoint
+            || CFCharacterSetIsLongCharacterMember(coverage, $0.value)
+        })
+      else { return nil }
+      let line = shape(font)
+      // CoreText can still substitute a different font during shaping.
+      return Self.hasColorRun(line) ? nil : line
+    }
+
+    func textLine() -> CTLine? {
+      if let line = monochromeLine(fallback) { return line }
+      for candidate in textFallbacks {
+        if let line = monochromeLine(candidate) { return line }
+      }
+      return nil
+    }
+
+    let line = (emojiPresentation ? nil : textLine()) ?? shape(fallback)
     let advance = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) * scale
     // Use the same baseline for all fonts. Center the advance in its
     // allotted cells and snap the baseline/origin to device pixels.
@@ -76,7 +104,22 @@ struct TerminalFonts {
     let x = ((CGFloat(pixelWidth) - advance) / 2).rounded() / scale
     context.textPosition = CGPoint(x: x, y: CGFloat(metrics.baseline) / scale)
     CTLineDraw(line, context)
-    return colorful
+    // If only a color font covers a text cluster, the shader uses its alpha
+    // as a mask and takes the color from the cell's foreground.
+    return emojiPresentation && Self.hasColorRun(line)
+  }
+
+  private static func isColorFont(_ font: CTFont) -> Bool {
+    CTFontGetSymbolicTraits(font).contains(.traitColorGlyphs)
+  }
+
+  private static func hasColorRun(_ line: CTLine) -> Bool {
+    let runs = CTLineGetGlyphRuns(line) as! [CTRun]
+    return runs.contains { run in
+      let attributes = CTRunGetAttributes(run) as NSDictionary
+      guard let value = attributes[kCTFontAttributeName] else { return false }
+      return isColorFont(value as! CTFont)
+    }
   }
 }
 

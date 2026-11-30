@@ -82,6 +82,48 @@ struct TerminalRenderTests {
     }.value
   }
 
+  @Test func glyphAtlasDistinguishesTextAndEmojiPresentation() async throws {
+    try await Task.detached {
+      let device = try #require(MTLCreateSystemDefaultDevice())
+      let fonts = TerminalFonts(scale: 2)
+      let atlas = try TerminalGlyphAtlas(device: device, metrics: fonts.metrics)
+      let flags = atlas.colorFlags.contents().assumingMemoryBound(to: UInt8.self)
+      let cases: [(String, UInt8)] = [("⏺", 0), ("✔", 0), ("⚠", 0), ("⚡︎", 0), ("⚡", 1), ("⚙️", 1)]
+      for (i, (text, expected)) in cases.enumerated() {
+        let slot = i * 2 + 1
+        try Array(text.utf8).withUnsafeBufferPointer { bytes in
+          try atlas.upload(
+            AnyoneMissingGlyph(
+              slot: UInt32(slot), flags: UInt16(ANYONE_CELL_WIDE),
+              text: AnyoneText(ptr: bytes.baseAddress, len: bytes.count)),
+            fonts: fonts)
+        }
+        #expect(flags[slot] == expected, "Unexpected color flag for \(text.debugDescription)")
+        #expect(flags[slot + 1] == expected)
+      }
+    }.value
+  }
+
+  @Test func recordSymbolUsesSGRGreen() async throws {
+    try await Task.detached {
+      let bytes = Data("\u{1b}]4;2;#12e26b\u{7}\u{1b}[?25l\u{1b}[32m⏺ ok".utf8)
+      let image = try TerminalFixture.image(bytes, grid: TerminalGrid(cols: 8, rows: 2), scale: 2)
+      let data = try #require(image.dataProvider?.data) as Data
+      var green = 0
+      var white = 0
+      for y in 0..<(image.height / 2) {
+        for x in 0..<(image.width / 8) {
+          let i = y * image.bytesPerRow + x * 4
+          let (b, g, r) = (data[i], data[i + 1], data[i + 2])
+          if (r, g, b) == (18, 226, 107) { green += 1 }
+          if min(r, g, b) > 200 { white += 1 }
+        }
+      }
+      #expect(green > 0)
+      #expect(white == 0)
+    }.value
+  }
+
   @Test func replayThroughCABIAndReadMetalForeground() async throws {
     try await Task.detached {
       let bytes = Data("\u{1b}[?25l\u{1b}[38;2;18;226;107m█M中\u{1b}[0m".utf8)
