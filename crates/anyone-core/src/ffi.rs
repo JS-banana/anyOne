@@ -1024,6 +1024,69 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "PTY echo latency; set ANYONE_HOME to an empty /tmp test directory"]
+    fn bench_key_to_dirty() {
+        let home = std::fs::canonicalize(std::env::var_os("ANYONE_HOME").unwrap()).unwrap();
+        assert!(home.starts_with("/private/tmp") && home != Path::new("/private/tmp"));
+        assert!(home.read_dir().unwrap().next().is_none());
+
+        let (send, recv) = std::sync::mpsc::channel();
+        let rt = AnyoneRuntime(
+            io::Runtime::new(Box::new(move |_, event| {
+                let ready = matches!(event, io::Event::Summary(s) if s.title == "echo-ready");
+                if ready || matches!(event, io::Event::Dirty) {
+                    let _ = send.send((ready, std::time::Instant::now()));
+                }
+            }))
+            .unwrap(),
+        );
+        let id = rt.0.spawn(io::Spawn {
+            argv: ["/bin/sh", "-c", r#"/bin/stty raw -echo || exit 2; printf '\033]2;echo-ready\007'; exec /bin/cat"#]
+                .map(Into::into).into(),
+            cwd: home,
+            size: pty::Size { cols: 220, rows: 2, cell_w: 8, cell_h: 16 },
+        }).unwrap().id;
+        let timeout = Duration::from_secs(3);
+        assert!(recv.recv_timeout(timeout).unwrap().0);
+        rt.0.visible(id, true).unwrap();
+        assert!(!recv.recv_timeout(timeout).unwrap().0); // discard initial visibility wake
+
+        let key = AnyoneKeyEvent {
+            action: ANYONE_KEY_PRESS,
+            key_code: 0,
+            modifiers: 0,
+            text: AnyoneText::borrowed("a"),
+            unmodified: AnyoneText::borrowed("a"),
+            composing: false,
+        };
+        let mut samples = Vec::with_capacity(200);
+        for count in 1..=200 {
+            let start = std::time::Instant::now();
+            assert_eq!(
+                unsafe { anyone_session_key(&rt, id, &key) },
+                AnyoneStatus::AnyoneOk
+            );
+            let (ready, dirty) = recv.recv_timeout(timeout).unwrap();
+            assert!(!ready);
+            samples.push(dirty.duration_since(start));
+            // Outside the timed interval: require each Dirty to include the
+            // matching echo, rather than counting unrelated initial wakes.
+            let screen = rt.0.screen_text(id).unwrap();
+            assert_eq!(screen.lines().next().unwrap(), "a".repeat(count));
+        }
+        samples.sort_unstable();
+        let ms = |percent: usize| {
+            samples[(samples.len() * percent).div_ceil(100) - 1].as_secs_f64() * 1e3
+        };
+        println!(
+            "key FFI → cat echo Dirty ({} samples): P50={:.3} ms, P95={:.3} ms",
+            samples.len(),
+            ms(50),
+            ms(95)
+        );
+    }
+
+    #[test]
     fn detection_allocation_round_trip() {
         let detection = env::Detection {
             mode: env::Mode::Login,

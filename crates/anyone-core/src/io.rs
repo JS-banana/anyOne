@@ -1033,6 +1033,7 @@ impl<'a> Driver<'a> {
                 }
             }
             let mut next = None;
+            let mut has_dirty_deadline = false;
             let mut drain_pending = false;
             self.sessions.retain(|&id, s| {
                 if s.pty.is_none() && s.summary.io_error {
@@ -1041,12 +1042,17 @@ impl<'a> Driver<'a> {
                 s.service(self.shared, id, &mut input, Instant::now());
                 let (remove, deadline) = s.tick(id, &self.callback, Instant::now());
                 next = next.into_iter().chain(deadline).min();
+                has_dirty_deadline |= !remove && s.dirty_due.is_some();
                 drain_pending |= !remove && (s.needs_drain() || s.replay.is_some());
                 !remove
             });
             if stopping && self.sessions.is_empty() {
                 return Ok(());
             }
+            // Darwin's normal utility-QoS timer coalescing can turn a 4 ms
+            // visible echo wake into tens of ms. Keep the existing coalescing
+            // for other work when no visible render deadline is pending.
+            let next = next.map(|due| (due, has_dirty_deadline));
             if armed != next {
                 self.shared.queue.timer(next)?;
                 armed = next;

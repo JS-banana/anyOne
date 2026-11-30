@@ -98,17 +98,18 @@ impl Queue {
         self.change(event(USER, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER, 0, 0))
     }
 
-    pub fn timer(&self, due: Option<Instant>) -> io::Result<()> {
+    pub fn timer(&self, due: Option<(Instant, bool)>) -> io::Result<()> {
         let change = match due {
-            Some(due) => {
+            Some((due, precise)) => {
                 let delay = due
                     .saturating_duration_since(Instant::now())
                     .max(Duration::from_nanos(1));
+                let flags = libc::NOTE_NSECONDS | if precise { libc::NOTE_CRITICAL } else { 0 };
                 event(
                     TIMER,
                     libc::EVFILT_TIMER,
                     libc::EV_ADD | libc::EV_ONESHOT,
-                    libc::NOTE_NSECONDS,
+                    flags,
                     delay.as_nanos() as isize,
                     0,
                 )
