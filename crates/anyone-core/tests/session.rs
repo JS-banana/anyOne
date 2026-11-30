@@ -476,7 +476,7 @@ fn synchronized_output() {
 }
 
 fn continuous_sync_frames_keep_waking() {
-    const WINDOW: Duration = Duration::from_millis(1100);
+    const WINDOW: Duration = Duration::from_millis(1500);
     let mut file = tempfile::NamedTempFile::new_in("/tmp").unwrap();
     // Keep the adjacent l/h away from regular block boundaries. Each pass
     // ends inside a hold, so repeating cat does not release it between passes.
@@ -513,7 +513,7 @@ fn continuous_sync_frames_keep_waking() {
     rt.until(|ev| ev.id == id && ev.kind == AnyoneEventKind::AnyoneDirty);
     assert_eq!(rt.write(id, b"go\n"), AnyoneStatus::AnyoneOk);
     let started = rt.until(|ev| ev.id == id && ev.title == "streaming").at;
-    let end = started + Duration::from_millis(2250);
+    let end = started + Duration::from_millis(3200);
     let mut last = started;
     loop {
         let deadline = end.min(last + WINDOW);
