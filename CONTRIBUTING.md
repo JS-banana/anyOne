@@ -1,108 +1,80 @@
-# CONTRIBUTING.md — 工程化与协作维护规范
+# CONTRIBUTING.md — 工程与协作规范
 
-为保证 `anyOne` 具备清晰的模块边界、稳定的高性能表现与可持续演进的代码质量，仓库在目录组织、代码格式化、静态检查与 Git 提交上执行统一标准。
+## 1. 目录结构
 
----
-
-## 1. 目录结构与文件管理准则
-
-### 1.1 Monorepo 职责分层
-
-- **`packages/protocol`**：跨语言、跨客户端的**唯一协议契约层**。只放数据模型、Zod Schema、JSON-RPC 协议类型与 JSON Schema 导出工具，**零平台/Node/DOM 依赖**。
-- **`apps/daemon`**：本地核心守护进程。内部按真实领域职责内聚拆分（`server/`、`db/`、`session/`、`mcp/`、`worktree/`、`adapters/`），**零 UI 依赖**。
-- **`apps/desktop`**：V1 桌面客户端（Tauri v2 `src-tauri/` + 前端 `src/`）。只做状态订阅、交互控制与高性能视图渲染。
-- **`apps/macos-swift`**（Phase 4）：macOS 原生 SwiftUI/AppKit 客户端，直接复用 `apps/daemon` 单文件产物与 `packages/protocol` 导出的协议模型。
-- **`docs/`**：产品与工程权威文档库。遵守**单一真相源（Single Source of Truth）**原则——入口文件只放摘要与链接，详细设计集中在对应专题文档，杜绝多处拷贝导致后续失步。
-
-### 1.2 反过度工程原则
-
-- **按阶段建目录**：仅在正式进入对应开发阶段时创建业务子包（如 `packages/protocol` 在 Phase 0 创建），不在仓库中保留长期闲置的空目录或示例占位文件。
-- **文件命名约定**：
-  - TypeScript 源码与脚本统一使用 `kebab-case.ts`（React 组件文件可使用 `PascalCase.tsx` 或按模块统一 `kebab-case.tsx`，同一子包内保持一致）；
-  - 测试文件就近放置（`*.test.ts`）或置于包内 `test/` 目录；
-  - 文档统一使用有序前缀或小写 `kebab-case.md`。
-
----
-
-## 2. 代码格式化与静态检查
-
-### 2.1 跨语言基础约定（`.editorconfig` & `.gitattributes`）
-
-- 全仓统一 `UTF-8` 编码与 `LF` 换行符（防止 Git Worktree 跨工具操作时产生 CRLF 脏 Diff）。
-- TypeScript / JSON / YAML / Markdown / Swift 使用 **2 空格**缩进；Rust（`*.rs`）使用 **4 空格**缩进。
-
-### 2.2 TypeScript / JSON 工具链（Biome + Strict TS）
-
-本项目使用 **Biome** 替代传统的 ESLint + Prettier 组合，实现毫秒级统一格式化、Import 排序与静态检查：
-
-- 行宽上限：`100` 字符；JS/TS 单引号、JSX 双引号、尾随逗号 `all`、必带分号。
-- **严格禁止 `any`（`noExplicitAny: "error"`）**、禁止未使用导入与变量、强制 `node:` 协议前缀导入内置模块（如 `import { readFileSync } from 'node:fs'`）、强制 `import type` 区分类型导入。
-- TypeScript 编译继承根级 [tsconfig.base.json](tsconfig.base.json)，默认启用 `strict`、`noUncheckedIndexedAccess`、`exactOptionalPropertyTypes` 与 `verbatimModuleSyntax`。
-
-常用命令：
-
-```bash
-bun run format        # 自动格式化全仓文件
-bun run lint          # 执行静态规则检查
-bun run check         # 自动修复格式 + Import 排序 + 安全 Lint 项
-bun run check:ci      # CI / 提交前零修改严格校验
-```
-
-### 2.3 Rust 与 Swift 规范（对应模块启用时生效）
-
-- **Rust (`apps/desktop/src-tauri`)**：提交前须通过 `cargo fmt --check` 与 `cargo clippy -- -D warnings`。
-- **Swift (`apps/macos-swift`)**：启用 Swift 6 Strict Concurrency，使用 `swift-format` 保持统一代码风格。
-
----
-
-## 3. Git 分支与提交规范
-
-### 3.1 分支约定
-
-- `main`：主干分支，始终保持可构建与校验通过状态。
-- 功能/修复分支：`<type>/<topic>`，例如 `feat/protocol-schema`、`feat/claude-adapter`、`fix/worktree-cleanup`、`docs/arch-v0.2`。
-- 产品运行期由 Daemon 自动创建的隔离分支统一使用 `agent/<session-short-id>` 命名空间，人工开发分支避免占用 `agent/*` 前缀。
-
-### 3.2 Conventional Commits 提交格式
-
-每次提交必须原子、聚焦，提交信息遵循 Conventional Commits 规范：
+> 代码目录在 M0 建立（见 [04](docs/04-roadmap.md)）。只在进入对应阶段时才创建目录，不留空壳。
 
 ```text
-<type>(<scope>): <subject>
-
-[可选正文：说明「为什么这样改」、关键权衡与兼容性影响]
-
-[可选页脚：BREAKING CHANGE 或关联 Issue/ADR]
+anyOne/
+├── crates/
+│   ├── anyone-core/     # Rust 核心：会话、VT、IO、状态、存储、FFI（lib + staticlib）
+│   └── anyoned/         # 薄 PTY 宿主守护进程（bin + 协议帧 lib），不依赖 anyone-core
+├── apps/macos/          # Swift 外壳（Xcode 工程）：窗口、输入、Metal 渲染
+├── scripts/             # 构建脚本、仓库脚本（提交信息校验等）
+├── docs/                # 权威文档（单一真相源）
+├── .githooks/           # Git hooks
+└── AGENTS.md            # AI Agent 工程约束
 ```
 
-- **允许的 `type`**：
-  - `feat`：新增产品或架构功能
-  - `fix`：缺陷修复
-  - `docs`：文档、注释或 ADR 变更
-  - `refactor`：不改变外部行为的代码重构
-  - `perf`：性能优化（流式吞吐、内存、SQLite、渲染帧率等）
-  - `test`：新增或修正测试
-  - `build`：构建系统、打包脚本、依赖变更
-  - `ci`：持续集成与自动化工作流变更
-  - `chore`：仓库基建、工具配置维护
-  - `style`：纯代码格式调整（不影响逻辑）
-  - `revert`：回滚历史提交
-- **推荐 `scope`**：`repo` | `docs` | `arch` | `protocol` | `daemon` | `adapter` | `mcp` | `worktree` | `desktop` | `swift`
-- **首行要求**：动词开头，简明扼要，不超过 72 个描述字符（中文或英文均可，同一系列提交保持自然清晰），末尾不加句号。
+- 文件命名：Rust 用 `snake_case.rs`，Swift 用 `PascalCase.swift`，文档用有序前缀或 `kebab-case.md`。
+- 测试：Rust 单元测试就近放在 `#[cfg(test)]` 里，集成测试放在 crate 的 `tests/` 下；Swift 测试放在 Xcode 的测试 target 里。真实 CLI 录下来的字节流夹具放在 `crates/anyone-core/tests/fixtures/`。
 
-### 3.3 自动化 Git Hooks
+## 2. 工具链与格式
 
-运行 `bun install` 时会通过 `prepare` 脚本自动将 `core.hooksPath` 指向 [.githooks](.githooks)：
+- **Rust**：stable 版本，由 M0 的 `rust-toolchain.toml` 锁定。提交前必须通过 `cargo fmt --all --check` 和 `cargo clippy --all-targets -- -D warnings`。
+- **Swift**：使用 Xcode 自带的工具链，开启 Swift 6 严格并发检查；格式化用 `swift-format`。
+- **Zig**：只有 S1 选定 `libghostty-vt` 时才需要，版本在 M0 锁定。
+- **通用**：UTF-8，LF 换行（见 `.editorconfig` 和 `.gitattributes`）；Rust 缩进 4 个空格，其余 2 个空格。
 
-1. **`pre-commit`**：拦截未解决的冲突标记（`<<<<<<<`），并对暂存区文件执行 `biome check --staged`。
-2. **`commit-msg`**：调用 [verify-commit-msg.mjs](scripts/verify-commit-msg.mjs) 校验提交信息首行格式。
+常用命令（M0 之后可用，以实际脚本为准）：
 
----
+```bash
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+xcodebuild -project apps/macos/anyOne.xcodeproj -scheme anyOne test
+```
 
-## 4. 架构决策记录（ADR）维护
+## 3. Git 分支与提交
 
-凡涉及以下变更，必须在 `docs/adr/` 下新增 `NNNN-title.md` 记录背景、备选方案、最终决策与代价：
+- `main` 始终保持可构建、校验通过。功能和修复分支命名为 `<type>/<topic>`，例如 `feat/pty-host`、`fix/ime-candidate`。
+- 提交信息遵循 Conventional Commits：
 
-- 跨进程通信协议、存储引擎或核心表结构破坏性变更；
-- 引入新的重型运行时依赖或改变桌面外壳技术路线；
-- 修改 Agent 编排模型、权限边界或 Worktree 合流机制。
+  ```text
+  <type>(<scope>): <subject>
+
+  [可选正文：为什么这样改、关键权衡]
+  ```
+
+  - `type`：`feat`、`fix`、`docs`、`refactor`、`perf`、`test`、`build`、`ci`、`chore`、`style`、`revert`
+  - 推荐 `scope`：`repo`、`docs`、`arch`、`core`、`vt`、`io`、`session`、`status`、`store`、`ffi`、`daemon`、`macos`、`render`、`input`
+  - 首行以动词开头，不超过 72 个字符，末尾不加句号
+- 严禁 `--no-verify`。
+
+### PR 流程
+
+仓库托管在 GitHub（公开，MIT 许可）。`main` 受仓库规则保护：只能通过 PR 合入，禁止强推和删除。
+
+1. 每张派活单一个分支 `wo/<wo>`，在独立的 worktree 里开发，开发 Agent 只做本地提交。
+2. 主控验收通过后，推送分支并开 PR。PR 正文写明目标、改动范围、验证命令的结果、审查结论和剩余风险。
+3. 用 merge commit 合并，保留原子提交；合并后删除分支，清理 worktree。
+4. 文档类改动也走 PR。
+
+### Git hooks
+
+clone 之后执行一次：
+
+```bash
+git config core.hooksPath .githooks
+```
+
+- `pre-commit`：拦截暂存区里未解决的冲突标记。
+- `commit-msg`：调用 [verify-commit-msg.mjs](scripts/verify-commit-msg.mjs) 校验提交信息首行，有 `bun` 就用 `bun`，否则用 `node`。
+
+## 4. 架构决策记录（ADR）
+
+以下变更必须在 `docs/adr/` 下新增 `NNNN-title.md`，写明背景、备选方案、决策和代价：
+
+- 进程模型、FFI 方式、守护进程协议、存储结构发生破坏性变化；
+- 更换 VT 引擎、渲染方式或外壳技术；
+- 改变产品边界，例如引入任何形式的编排、改写 CLI 配置。

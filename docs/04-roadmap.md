@@ -1,85 +1,114 @@
-# 分阶段研发路线图与验收标准
+# 研发路线图与验收标准（v1.0）
 
-为保证架构稳固、每一步均可独立验证并尽早投入日常自用，研发严格划分为 5 个递进阶段。每个阶段完成后均须通过真实验收标准再进入下一阶段。
+原则：**先把核心打通，再打磨体验**。每个阶段都要通过真实验收才进入下一阶段。架构细节以 [03](03-architecture-spec.md) 为准。
 
----
-
-## Phase 0：契约先行与守护进程地基（Foundation & Protocol）
-
-### 目标
-立住跨语言协议唯一真相源与本地独立守护进程骨架，跑通数据库、环境水合、安全握手与双通道订阅闭环。
-
-### 核心交付物
-- `packages/protocol`：完整定义 `JsonValue`、数据模型、JSON-RPC 2.0 协议、标准化事件流与 JSON Schema 自动导出脚本。
-- `apps/daemon` 基础底座：
-  - 单实例文件锁（`daemon.lock`）、随机 Token 握手（`daemon.json`）、macOS Login Shell `PATH` 水合；
-  - `bun:sqlite` WAL 初始化、Schema 迁移、250ms/块边界流式事件合并落库器；
-  - WebSocket JSON-RPC 服务端（全局轻量树订阅 + 焦点会话 `afterSeq` 游标增量订阅）。
-
-### 验收标准（DoD）
-- `bun test` 覆盖：断线后携带 `afterSeq` 重连零丢失补齐增量事件、多客户端并发订阅隔离、非法 Token/跨站 Origin 连接被拒绝、协议成功导出无 `any/unknown` 的标准 JSON Schema。
+> **当前进度（2026-11-30）**：方向和技术栈已定（[ADR-0005](adr/0005-native-terminal-host-and-cli-native-delegation.md)、[ADR-0006](adr/0006-swift-shell-rust-core-and-pty-host.md)）。旧方案（v0.6 协议控制面）的文档和 Phase 0 代码已清理，备份在 `.tmp/archive/control-plane-v0.6-20261130.tar.gz`。下面的执行计划**已于 2026-11-30 经用户确认**，从 S1（以及与它并行的 S2、S4）开始执行。
 
 ---
 
-## Phase 1：主力双引擎（`claude` + `codex`）全链路闭环（Vertical Slice）
+## 执行计划（2026-11-30 用户确认）
 
-### 目标
-率先打通本机 `claude` 与 `codex`（`codex app-server`）有状态长连接 Runtime，验证从发消息、流式事件、`worktree_auto` 分级权限拦截审批到会话恢复的端到端闭环。
+### 分工与派活单
 
-### 核心交付物
-- `ClaudeRuntime`（绑定本机 `claude`）与 `CodexRuntime`（基于 `codex app-server generate-ts` 生成类型对接）有状态会话池管理。
-- 分级权限引擎（`read_only` / `worktree_auto` / `supervised`）与 `pending_approvals` 拦截回调。
-- `apps/desktop` Web 调试视图基座（React 19 + Tailwind CSS v4 + Zustand）：项目注册、会话创建、流式对话展示、内联 Y/N 审批交互。
+开发统一走 pi（`openai-codex/*`），审查走 agy Neon，命令和约束见 [AGENTS.md §5](../AGENTS.md)。只有一个开发账号，所以派活单串行执行。主控自己做的实测可以和派活单并行。
 
-### 验收标准（DoD）
-- 使用本机既有登录态分别驱动 `claude` 与 `codex` 完成多轮编码对话与运行中插话；
-- 触发越界写文件或敏感命令时准确挂起并冒泡审批，批准/拒绝后底层正常继续或中止；
-- 重启客户端与重启 Daemon 后，历史对话完整回放且续聊上下文不断裂。
+| 序号 | 单号 | 内容 | 执行者 | 模型 · 档位 | 审查与验收 |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| 1 | **S1** | VT 引擎与构建链 spike | pi | sol · xhigh | 主控 |
+| 1′ | **S2** | 实测四家 CLI 的信号与身份（与 S1 并行） | 主控 | — | — |
+| 1″ | **S4** | 实测冷启动与环境水合（与 S1 并行） | 主控 | — | — |
+| 2 | **S3** | AppKit 输入与粘贴演示 | pi | sol · high | 主控；**用户试用约 5 分钟**（中文输入、截图粘贴） |
+| 3 | **M0** | 工程骨架 | pi | sol · high | 主控 |
+| 4 | **M1-a** | 核心：`vt`、`io`、`osc`、进程内 PTY、FFI | pi | sol · xhigh | 主控 + Neon 代码审查 |
+| 5 | **M1-b** | Metal 渲染器 + 离屏渲染入口 | pi | sol · xhigh | 主控看 PNG + Neon 对照原型图 |
+| 6 | **M1-c** | 输入：键盘、输入法、粘贴、拖拽、选择、滚动、鼠标 | pi | sol · high | 主控；**用户试用** |
+| 7 | **M2-a** | `anyoned` 守护进程 + 热重连 | pi | sol · xhigh | 主控 + Neon 代码审查 |
+| 8 | **M2-b** | 会话、项目、预设、存储、启动、身份、状态机、通知、防休眠 | pi | sol · high | 主控 |
+| 9 | **M2-c** | 左栏和顶栏界面 | pi | sol · high | 主控 + Neon 设计审查；**用户验收自举** |
+| — | M3 | M2 完成后再拆单 | — | — | — |
 
----
+- 机械的小改动（文档同步、改名、小修）改用 `gpt-6.1-terra` · `high`；派活单写得不清楚时，宁可拆小，也不靠调高思考档位来弥补。
+- 每张单的生命周期：
+  1. 主控写派活单并冒烟测试；
+  2. pi 在 `../anyOne-wt/<wo>` 里实现，并在本地提交；
+  3. 主控核查（验证命令、diff 范围、主检出是否干净、CLI 配置文件哈希）；
+  4. 需要时让 Neon 审查，最多 2 轮；
+  5. 主控推送 `wo/<wo>` 分支并开 PR，正文写明目标、验证结果和审查结论；确认无误后用 merge commit 合并，并删除远端分支；
+  6. 同步本地 `main`，清理 worktree。
+- spike（S1、S3）的代码不合入 `main`，结论由主控写回 03 和本文。分支保留到 M1 结束，作为参考。
+- S2 录下的字节流夹具先放在 `.tmp/fixtures/`（不入库），等 M0 建立后由 M1-a 引入测试。**夹具入库前要脱敏**，去掉账号、邮箱和本机路径。
 
-## Phase 2：主控编排流水线、`agy` + `pi` 接入与两级合流闭环（Core Differentiation）
+### 前置条件
 
-### 目标
-接入本机 `agy`（承载 Carbon / Neon / Hydrogen 等模型）与 `pi`（`--mode rpc`），完整跑通四泳道核心研发闭环：**人类说需求 → `claude` 主控与 `agy (Neon)` 双盲独立出方案并归因合成 → `waiting_decision` 人类拍板 → 审交互文案 → 发派活单给隔离 Worktree `codex` 写后端 + 主控自主合流写前端跑测试 → 最多 2 轮独立审查流水线**。
-
-### 核心交付物
-- `AgyRuntime`（`agy acp --process-per-session` / `stream-json`）与 `PiRuntime`（`pi --mode rpc` + 零污染 `pi-bridge.mjs`）。
-- 本地结构化产物交换目录（`~/.anyone/sessions/<root-id>/artifacts/`）与可配置 **Orchestration Playbook**（角色-模型映射与 `maxReviewRounds = 2` 硬护栏）。
-- 极简控制总线（MCP 与 `anyone` CLI 同构暴露 `dispatch_agent`、`wait_agents`、`followup_agent`、`integrate_worktree`、`request_human_decision`）。
-- 两级 `WorktreeManager`：特性工作区与子派活单 Worktree 创建、Bootstrap 软链、主控特性内自主合流、未合并防误删保护。
-
-### 验收标准（DoD）
-- 端到端实测：用户仅在主控对话输入需求并拍板一次，主控自动完成与 `agy (Neon)` 的双盲方案合成、向 `codex` 下发后端文件派活单、自主吸收子 Worktree 改动联调测试，并走完受 2 轮上限保护的独立审查闭环；全过程长文本通过本地 `artifacts/` 交换且对全局配置零污染。
-
----
-
-## Phase 3：Tauri v2 独立桌面壳与终端级性能打磨（Daily-Driver Polish）
-
-### 目标
-交付独立可安装、全键盘流、高帧率跟手的 macOS（及跨平台）极简桌面端，达到日常重度自用水准。
-
-### 核心交付物
-- `apps/desktop` Tauri v2 集成：`titleBarStyle: "Overlay"` 沉浸窗口、按需探测/拉起 Detachable Daemon、系统级审批/完成通知、全局唤起快捷键。
-- 左侧目录树总控视图：树状连接线、实时状态指示灯、向上冒泡的未决审批徽标、`Cmd+Shift+A` 秒跳下一个待审批节点。
-- 右侧高性能工作区：`16ms` rAF 流式缓冲、历史块虚拟列表 + 底部活跃块分离防抖、Web Worker 异步语法高亮、**合成方案与代码 Diff 的行级多点批注打包回传（Batch Line Review）**、`Cmd+K` 命令面板与一键在外部终端/编辑器打开当前 Worktree。
-- 守护进程高并发打磨：空闲会话子进程自动休眠与透明唤醒（Idle Runtime Hibernation）、APFS `cp -c` Worktree 秒级克隆、Bun 单文件编译（含 `$bunfs` 兼容验证）与 `.app` 脱离终端冷启动全链路验证。
-
-### 验收标准（DoD）
-- 直接双击打包后的 `.app`（不经终端启动）能正确识别本机所有 Agent CLI 与 Git；
-- 后台 4 个子 Agent 并发高频输出时，左侧树秒切焦点 `< 32ms`、输入框打字与滚动无卡顿；关闭窗口后台运行中任务不中断，重开窗口秒级恢复现场。
+- S1 需要 Zig：用户已同意执行 `brew install zig`，版本以 libghostty-vt 的要求为准。cbindgen 作为 Rust 的构建依赖引入，不需要全局安装。
+- 用户的 Codex 订阅已到期，S2 对 codex 的实测可能只能看到启动阶段的行为（探测、登录提示）；pi 一并实测。
 
 ---
 
-## Phase 4：macOS 原生 Swift 客户端演进（Native Evolution）
+## 开工前验证（spike，合计约 2 天）
 
-### 目标
-在不改动 `apps/daemon` 一行业务逻辑的前提下，基于 `packages/protocol` 导出的协议 Schema 构建纯原生 macOS 界面层，压榨极致原生内存与系统融合体验。
+验证代码放在临时目录，不进主干；结论和证据回写到 03 §9 或本文。
 
-### 核心交付物
-- `apps/macos-swift`：Swift 6（Strict Concurrency）+ SwiftUI 窗口骨架与原生侧边目录树 + AppKit 高性能流式文本/Diff 视图。
-- 基于 JSON Schema 的 Swift `Codable & Sendable` 协议模型自动化同步链路。
-- 内嵌同一 `anyone-daemon` 二进制与 `URLSessionWebSocketTask` 客户端复用。
+| 编号 | 验证内容 | 通过标准 |
+| :-- | :-- | :-- |
+| **S1** VT 引擎与构建链（≤ 1 天） | 在 Rust 里静态链接 `libghostty-vt` 1.0（Zig 构建或预编译库），跑通字节喂入、网格读取、CJK 宽字符、渲染状态脏区，以及键盘编码器对 `Shift+Enter`、`⌥+Enter`、`Esc`、`Ctrl+O`、方向键、bracketed paste 的输出 | `cargo test` 通过；100MB 真实 ANSI 流解析 < 250ms；编码结果与预期一致。**构建链受阻超过 4 小时，就改用 `alacritty_terminal` + 自写键盘编码器**，并记录原因 |
+| **S2** CLI 信号与身份（≤ 0.5 天） | 在临时目录分别运行交互式 `claude`、`codex`、`agy`、`pi`：① 应答 OSC 7501 探测后收到的完整状态帧，codex 是否先探测，各状态下的帧格式；② Agent 在 Bash 里发起的 `-p` / `exec` 调用会不会往父 TTY 发 7501；③ `claude --settings`、`agy --settings` 注入 statusLine 时，stdin JSON 的字段，以及与用户已有 statusLine 的合并行为；④ codex 默认模式与 `--no-daemon` 下的进程树归属，以及 `TERM_PROGRAM` 对通知方式的影响；⑤ 用 `proc_pidinfo` 反查 codex 和 agy 打开的转录文件；⑥ 各家的恢复命令能否跨进程重启接续 | 录下各家真实的 PTY 字节流和转录样本，作为后续测试夹具；实测前后对 `~/.claude`、`~/.codex`、`~/.gemini`、`~/.pi` 做目录哈希比对，**确认零改动**；结论写回 03 §5、§6、§9 |
+| **S3** AppKit 输入与粘贴（≤ 0.5 天） | 写一个最小的 `NSTextInputClient` + `CAMetalLayer` 视图，验证中文拼音输入的预编辑和候选窗位置；验证截图后在三家 CLI 里粘贴图片的方式 | 中文输入不吞字，候选框紧贴光标；三家都能识别出粘贴的图片 |
+| **S4** 冷启动与环境水合（≤ 0.25 天） | 在 launchd 空环境下启动：先读缓存秒开，再在后台用 `$SHELL -lc 'env -0'` 刷新 | 首屏 < 200ms；能解析出 nvm 下的 `codex` 和 `~/.local/bin` 下的 CLI；环境里没有 `OTTY_*` 或 `WEZTERM_VERSION` 残留 |
 
-### 验收标准（DoD）
-- Swift 客户端与 Tauri/Web 客户端可同时或交替连接同一个本地 Daemon 实例，会话树、实时流与审批状态 100% 同步一致。
+---
+
+## M0：工程骨架（约 2 天）
+
+- Cargo workspace（`crates/anyone-core`、`crates/anyoned`）+ macOS 外壳工程（`apps/macos`；用 Xcode 工程还是 SwiftPM 加打包脚本，由 M0 派活单定，原则是对 Agent 友好、不引入多余工具）；Xcode 构建阶段调用 `scripts/` 编译 Rust 静态库，并用 cbindgen 生成头文件。
+- 环境水合与缓存；SQLite 初始化（WAL、`foreign_keys=ON`）；`ANYONE_HOME` 测试隔离。
+- 离屏渲染入口 `anyOne --render-fixture … --out x.png` 的骨架。
+- GitHub Actions（macOS runner）：PR 上自动跑格式、lint、测试和构建。
+- 统一的验证命令（写入 AGENTS.md §4）：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`，以及 `xcodebuild … test`。
+- **验收**：一条脚本完成 Rust 加 Swift 的全量构建和测试；从 Finder 启动空壳 < 200ms，能识别本机的 CLI。
+
+## M1：单会话原生终端（约 4~5 天）
+
+- VT 引擎、`io` 事件循环、`osc` 预扫描（先做 7501 应答和标题）、FFI 渲染通路、Metal 双图集、方框和块字符的程序化绘制。
+- 键盘和输入法、bracketed paste、图片粘贴路由、拖拽路径转义、选择复制、回滚、鼠标上报、DECSET 2026 同步输出。
+- 本阶段 PTY 在进程内运行。
+- **验收**：
+  - 在一个窗口里流畅运行 `claude`、`codex`、`agy`，确认这些都正常：真彩色、中英文混排对齐、`Shift+Enter` 换行、`Esc` 取消、截图粘贴、中文输入；
+  - 静止时 GPU 为 0%；
+  - 用 S2 的夹具测延迟和吞吐，并校准 03 §8.2 的预算；
+  - 用离屏 PNG 对照原型图（[原型参考](assets/ui-prototype-reference.jpeg)），确认没有错位、发虚或缝隙。
+
+## M2：多会话 + 守护进程 + 恢复（约 4 天）——自举里程碑
+
+- **`anyoned`**：PTY 宿主、字节环、热重连（回放加尺寸变化触发重绘）、版本握手。
+- **左栏**：项目（按 git-common-dir 归并）→ 会话；启动预设；新建、切换、关闭会话；会话类型 `claude` / `codex` / `agy` / `pi` / `shell`。
+- **状态**：OSC 7501 加进程退出，并实现完整的状态机与未读标记；后台通知；防休眠断言。
+- **身份与恢复**：厂商会话 ID 绑定、按需 resume、零轮会话兜底；标题取第一条提问；顶栏显示 Agent、模型和档位（取自预设）。
+- **验收**：
+  - 3 个项目共 6 个会话同时运行，`kill -9` 掉 App 再打开，6 个会话不中断，画面正确；
+  - 杀掉 `anyoned` 模拟重启后，点开任意会话都能准确接续原对话；
+  - 状态灯与真实状态一致（运行中、等你处理、就绪、退出）；
+  - 全程 CLI 配置目录零改动。
+- **达成后，本仓库的日常开发改在 anyOne 里运行 Claude Code 和 Codex。**
+
+## M3：遥测、git 摘要与子调用观察（约 4 天）
+
+- **遥测**：`anyone tap`（串联用户原有的 statusLine）；claude 和 agy 的 5h/7d 配额与费用；codex 从 rollout 读配额，用 `notify` 作为兜底；转录增量读取 token；顶栏的配额、token、速度，以及系统 CPU 和内存。
+- **git**：项目行的 `Files & Diff +N −M [K]` 统计（遵守 03 §8 的 git 纪律）；点击后先用只读 diff 弹层，或者跳到外部编辑器。
+- **子调用观察**（03 §7）：摘要行、日志抽屉，以及 stdin 等待和额度报错的告警。
+- **验收**：6 个会话并发时满足 03 §8.2 的预算；人为制造一个没关 stdin 的 `codex exec` 和一个额度报错，都能准确告警；CLI 配置目录零改动。
+
+---
+
+## 推迟清单（以及何时再做）
+
+| 能力 | 推迟到 | 再做的条件 |
+| :-- | :-- | :-- |
+| Matrix 网格总览 | M3 之后 | 自举稳定运行 1 周以上，并且没有渲染崩溃；非聚焦格子限制在 10~15 FPS |
+| Dashboard 图表 | Matrix 之后 | 需要看历史趋势时再做；数据从各家转录文件回填 |
+| 内置 Diff 和文件查看器 | M4 | 只读弹层不够用时 |
+| 忙时排队消息、空闲时投递 | M4 | 真实自举中 `Ready` 与 `WaitingInput` 的区分零误判；codex 优先用 `codex queue` |
+| 冷启动的视口快照 | M4 | 按需 resume 的等待时间成为痛点时 |
+| kimi 适配 | 按需 | 在此之前用 `shell` 会话兜底 |
+| 分屏、主题、设置界面、`anyone` 用户命令和 socket API | 按需 | 有真实高频需求时 |
+| 远程主机、跨平台 | 不在当前范围 | — |
