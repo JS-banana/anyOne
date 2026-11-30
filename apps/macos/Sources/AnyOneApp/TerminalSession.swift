@@ -49,8 +49,9 @@ private let onTerminalEvent:
     Unmanaged<TerminalEvents>.fromOpaque(ctx).takeUnretainedValue().receive(event.pointee)
   }
 
-// The runtime joins before releasing the callback context.
-final class TerminalRuntime {
+// Rust synchronizes calls on the live handle. ARC keeps it alive through
+// concurrent calls, and its final release joins before dropping the callback.
+final class TerminalRuntime: @unchecked Sendable {
   // Exclusive ownership transferred to the release closure at deinit.
   private struct Release: @unchecked Sendable {
     let raw: OpaquePointer
@@ -112,6 +113,22 @@ final class TerminalRuntime {
     }
     guard result.id != 0 else { throw TerminalSessionError.spawn }
     return result.id
+  }
+}
+
+struct TerminalInputSession: Sendable {
+  let runtime: TerminalRuntime
+  let id: UInt64
+
+  func send(_ event: TerminalInputEvent) {
+    switch event {
+    case .key(let key):
+      _ = key.withEvent { anyone_session_key(runtime.raw, id, &$0) }
+    case .text(let text):
+      _ = withTerminalText(text) { anyone_session_text(runtime.raw, id, $0) }
+    case .focus(let focused):
+      _ = anyone_session_focus(runtime.raw, id, focused)
+    }
   }
 }
 

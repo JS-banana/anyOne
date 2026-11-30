@@ -4,6 +4,30 @@ import Foundation
 import Metal
 import QuartzCore
 
+struct TerminalCursorGeometry: Equatable, Sendable {
+  let cellFromTop: CGRect
+  let foreground: UInt32
+  let background: UInt32
+
+  init(frame: AnyoneFrame, metrics: CellMetrics, scale: CGFloat) {
+    let cursor = frame.cursor
+    let col = cursor.wide_tail && cursor.x > 0 ? cursor.x - 1 : cursor.x
+    cellFromTop = CGRect(
+      x: CGFloat(metrics.inset.x + Int(col) * metrics.width) / scale,
+      y: CGFloat(metrics.inset.y + Int(cursor.y) * metrics.height) / scale,
+      width: CGFloat(metrics.width) / scale, height: CGFloat(metrics.height) / scale)
+    foreground = frame.foreground
+    background = frame.background
+  }
+
+  func rect(in bounds: CGRect, flipped: Bool) -> CGRect {
+    let y = flipped ? bounds.minY + cellFromTop.minY : bounds.maxY - cellFromTop.maxY
+    return CGRect(
+      x: bounds.minX + cellFromTop.minX, y: y,
+      width: cellFromTop.width, height: cellFromTop.height)
+  }
+}
+
 // The renderer, its runtime's atlas, and all uploads are confined to one
 // serial queue (or one caller for a fixture). Only completion handlers touch
 // slot semaphores from another thread. No AppKit view is touched here.
@@ -51,7 +75,7 @@ final class TerminalRenderer {
 
   enum Outcome: Sendable {
     case idle(blinking: Bool)
-    case presented
+    case presented(TerminalCursorGeometry)
     case noSurface
   }
 
@@ -191,7 +215,8 @@ final class TerminalRenderer {
       lastCommand = command
       pending = false
       paintedCursor = showCursor
-      return .presented
+      return .presented(
+        TerminalCursorGeometry(frame: info, metrics: fonts.metrics, scale: fonts.scale))
     } catch {
       drawingSlot.available.signal()
       throw error

@@ -97,6 +97,7 @@ final class MainWindow {
     window.appearance = NSAppearance(named: .darkAqua)
     window.isReleasedWhenClosed = false
     window.contentViewController = content
+    if let terminal { window.initialFirstResponder = terminal }
     window.setContentSize(size)
     root.layoutSubtreeIfNeeded()
     split.splitView.setPosition(min(300, size.width * 0.45), ofDividerAt: 0)

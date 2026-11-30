@@ -26,7 +26,9 @@ private struct DrawableSource: @unchecked Sendable {
 
 // State and all core/Metal work stay on queue.
 private final class LiveTerminal: @unchecked Sendable {
-  // While live, only the serial queue accesses State. At deinit its last
+  // While live, only the serial queue accesses State. The main thread
+  // receives a separate immutable input handle (no renderer/VT access).
+  // At deinit the state's last
   // owner is transferred to the queue solely to close and release it.
   private struct State: @unchecked Sendable {
     let runtime: TerminalRuntime
@@ -52,10 +54,10 @@ private final class LiveTerminal: @unchecked Sendable {
   func start(
     _ argv: [String], size: TerminalSurfaceSize, visible: Bool, events: TerminalEvents,
     atlasLimits: TerminalRenderer.AtlasLimits,
-    done: @escaping @MainActor @Sendable ((any MTLDevice)?) -> Void
+    done: @escaping @MainActor @Sendable (((any MTLDevice), TerminalInputSession)?) -> Void
   ) {
     queue.async {
-      let device: (any MTLDevice)?
+      let ready: ((any MTLDevice), TerminalInputSession)?
       do {
         let renderer = try TerminalRenderer(atlasLimits: atlasLimits)
         let fonts = TerminalFonts(scale: size.scale)
@@ -65,11 +67,11 @@ private final class LiveTerminal: @unchecked Sendable {
         if visible { _ = anyone_session_set_visible(runtime.raw, id, true) }
         self.state = State(
           runtime: runtime, renderer: renderer, id: id, fonts: fonts, grid: grid, visible: visible)
-        device = renderer.device
+        ready = (renderer.device, TerminalInputSession(runtime: runtime, id: id))
       } catch {
-        device = nil
+        ready = nil
       }
-      DispatchQueue.main.async { done(device) }
+      DispatchQueue.main.async { done(ready) }
     }
   }
 
@@ -148,11 +150,29 @@ final class TerminalView: NSView {
     getenv("ANYONE_TRACE_DISPLAY_LINK").map { String(cString: $0) == "1" } ?? false
   private let logger = Logger(subsystem: "anyOne", category: "TerminalDisplayLink")
 
+  private struct KeyInterpretation {
+    var usedMarkedText: Bool
+    var commits: [String] = []
+  }
+  private var interpreting: KeyInterpretation?
+  private var pressedKeys: Set<UInt16> = []
+  private var marked = NSAttributedString(string: "")
+  private var markedSelection = NSRange(location: NSNotFound, length: 0)
+  private let preedit = PreeditLabel(labelWithString: "")
+  private var cursor: TerminalCursorGeometry?
+  private var inputFocused = false
+  var sendInput: (TerminalInputEvent) -> Void = { _ in }
+  var preeditVisible: Bool { !preedit.isHidden }
+
   init(argv: [String], atlasLimits: TerminalRenderer.AtlasLimits = .standard) {
     self.argv = argv
     self.atlasLimits = atlasLimits
     super.init(frame: .zero)
     wantsLayer = true
+    preedit.isHidden = true
+    preedit.drawsBackground = true
+    preedit.lineBreakMode = .byClipping
+    addSubview(preedit)
   }
 
   required init?(coder: NSCoder) { nil }
@@ -185,12 +205,14 @@ final class TerminalView: NSView {
       self.link = link
     }
     refreshSurface()
+    updateInputFocus()
     if ready, visible, wantsFrame, !rendering { link?.isPaused = false }
   }
 
   override func layout() {
     super.layout()
     refreshSurface()
+    if hasMarkedText() { updatePreedit() }
   }
 
   override func viewDidChangeBackingProperties() {
@@ -210,7 +232,7 @@ final class TerminalView: NSView {
 
   @objc private func windowChanged(_ notification: Notification) {
     refreshSurface()
-    if notification.name != NSWindow.didChangeOcclusionStateNotification { wake() }
+    if notification.name != NSWindow.didChangeOcclusionStateNotification { updateInputFocus() }
   }
 
   private func refreshSurface() {
@@ -243,13 +265,15 @@ final class TerminalView: NSView {
         argv, size: size, visible: showing, events: TerminalEvents { [weak self] in self?.wake() },
         atlasLimits: atlasLimits
       ) {
-        [weak self] device in
+        [weak self] started in
         guard let self, !self.stopped else { return }
-        guard let device else {
+        guard let (device, input) = started else {
           self.showError()
           return
         }
         self.metalLayer.device = device
+        self.sendInput = { input.send($0) }
+        if self.inputFocused { self.sendInput(.focus(true)) }
         self.ready = true
         self.wake(force: true)
       }
@@ -290,7 +314,7 @@ final class TerminalView: NSView {
     let phase = Int(CACurrentMediaTime() / Self.blinkHalfPeriod)
     let source = DrawableSource(layer: metalLayer)
     worker.draw(
-      surface: surface ?? { source.acquire() }, focused: window?.isKeyWindow == true,
+      surface: surface ?? { source.acquire() }, focused: inputFocused,
       blinkPhase: phase % 2 == 0, force: force
     ) {
       [weak self] result in
@@ -306,6 +330,7 @@ final class TerminalView: NSView {
       return
     }
     guard visible else { return }
+    if case .presented(let cursor) = result { updateInputGeometry(cursor) }
     if wantsFrame {
       wake()
       return
@@ -344,6 +369,8 @@ final class TerminalView: NSView {
 
   private func showError() {
     failed = true
+    sendInput = { _ in }
+    unmarkText()
     stopCallbacks()
     worker?.stop {}
     let label = NSTextField(labelWithString: "无法启动或渲染终端")
@@ -357,8 +384,186 @@ final class TerminalView: NSView {
 
   func stop(done: @escaping @MainActor @Sendable () -> Void) {
     stopped = true
+    sendInput = { _ in }
+    unmarkText()
     stopCallbacks()
     if let worker { worker.stop(done: done) } else { DispatchQueue.main.async { done() } }
     worker = nil
   }
+
+  override var acceptsFirstResponder: Bool { true }
+
+  override func becomeFirstResponder() -> Bool {
+    guard super.becomeFirstResponder() else { return false }
+    updateInputFocus(firstResponder: true)
+    return true
+  }
+
+  override func resignFirstResponder() -> Bool {
+    guard super.resignFirstResponder() else { return false }
+    updateInputFocus(firstResponder: false)
+    return true
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    window?.makeFirstResponder(self)
+  }
+
+  private func updateInputFocus(firstResponder: Bool? = nil) {
+    let focused =
+      window?.isKeyWindow == true && (firstResponder ?? (window?.firstResponder === self))
+    guard focused != inputFocused else { return }
+    inputFocused = focused
+    if !focused { pressedKeys.removeAll(keepingCapacity: true) }
+    sendInput(.focus(focused))
+    wake()
+  }
+
+  override func keyDown(with event: NSEvent) {
+    handleKeyDown(event) { interpretKeyEvents([$0]) }
+  }
+
+  func handleKeyDown(_ event: NSEvent, interpret: (NSEvent) -> Void) {
+    guard !event.modifierFlags.contains(.command) else { return }
+    let translated = TerminalKey.interpretingOptionAsAlt(event)
+    interpreting = KeyInterpretation(usedMarkedText: hasMarkedText())
+    interpret(translated)
+    guard let result = interpreting else { return }
+    interpreting = nil
+    let inserted = result.commits.joined()
+    if result.usedMarkedText
+      || (!inserted.isEmpty && TerminalKey.isPrintable(inserted)
+        && inserted != translated.characters)
+    {
+      if !inserted.isEmpty { sendInput(.text(inserted)) }
+      return
+    }
+    let action = event.isARepeat ? UInt32(ANYONE_KEY_REPEAT) : UInt32(ANYONE_KEY_PRESS)
+    let key = TerminalKey(event, action: action, insertedText: inserted.isEmpty ? nil : inserted)
+    pressedKeys.insert(event.keyCode)
+    sendInput(.key(key))
+  }
+
+  override func keyUp(with event: NSEvent) {
+    guard pressedKeys.remove(event.keyCode) != nil, !event.modifierFlags.contains(.command) else {
+      return
+    }
+    // The encoder sees the current Kitty event-reporting flag on the IO thread.
+    sendInput(.key(TerminalKey(event, action: UInt32(ANYONE_KEY_RELEASE))))
+  }
+
+  override func flagsChanged(with event: NSEvent) {
+    guard !event.modifierFlags.contains(.command), let action = TerminalKey.modifierAction(event)
+    else { return }
+    sendInput(.key(TerminalKey(event, action: action, composing: hasMarkedText())))
+  }
+}
+
+// AppKit calls its text input client on the UI thread; the ObjC protocol
+// itself is not annotated with @MainActor in the SDK.
+extension TerminalView: @preconcurrency NSTextInputClient {
+  func hasMarkedText() -> Bool { marked.length != 0 }
+  func markedRange() -> NSRange {
+    hasMarkedText()
+      ? NSRange(location: 0, length: marked.length)
+      : NSRange(location: NSNotFound, length: 0)
+  }
+  func selectedRange() -> NSRange { markedSelection }
+  func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+
+  func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+    guard let text = Self.inputString(string) else { return }
+    if text.isEmpty {
+      unmarkText()
+    } else {
+      interpreting?.usedMarkedText = true
+      marked = NSAttributedString(string: text)
+      markedSelection = selectedRange
+      updatePreedit()
+    }
+  }
+
+  func unmarkText() {
+    guard hasMarkedText() else { return }
+    marked = NSAttributedString(string: "")
+    markedSelection = NSRange(location: NSNotFound, length: 0)
+    preedit.isHidden = true
+  }
+
+  func insertText(_ string: Any, replacementRange: NSRange) {
+    guard let text = Self.inputString(string) else { return }
+    unmarkText()
+    guard !text.isEmpty else { return }
+    if interpreting != nil {
+      interpreting?.commits.append(text)
+    } else {
+      sendInput(.text(text))
+    }
+  }
+
+  override func doCommand(by selector: Selector) {
+    // AppKit must not execute text commands; without an IME commit the
+    // original physical key is sent and encoded under the current VT modes.
+  }
+
+  func attributedSubstring(
+    forProposedRange range: NSRange, actualRange: NSRangePointer?
+  ) -> NSAttributedString? {
+    let found = hasMarkedText() && range.location < marked.length
+    let accepted =
+      found
+      ? NSRange(location: range.location, length: min(range.length, marked.length - range.location))
+      : NSRange(location: NSNotFound, length: 0)
+    actualRange?.pointee = accepted
+    return found ? marked.attributedSubstring(from: accepted) : nil
+  }
+
+  func characterIndex(for point: NSPoint) -> Int { NSNotFound }
+
+  func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+    actualRange?.pointee = hasMarkedText() ? markedRange() : NSRange(location: 0, length: 0)
+    guard let cursor else { return .zero }
+    let rect = cursor.rect(in: bounds, flipped: isFlipped)
+    guard let window else { return rect }
+    return window.convertToScreen(convert(rect, to: nil))
+  }
+
+  func updateInputGeometry(_ cursor: TerminalCursorGeometry) {
+    guard self.cursor != cursor else { return }
+    self.cursor = cursor
+    if hasMarkedText() { updatePreedit() }
+  }
+
+  private func updatePreedit() {
+    guard let cursor else { return }
+    var rect = cursor.rect(in: bounds, flipped: isFlipped)
+    preedit.attributedStringValue = NSAttributedString(
+      string: marked.string,
+      attributes: [
+        .font: NSFont.monospacedSystemFont(ofSize: TerminalFonts.pointSize, weight: .regular),
+        .foregroundColor: Self.color(cursor.foreground),
+        .underlineStyle: NSUnderlineStyle.single.rawValue,
+      ])
+    preedit.backgroundColor = Self.color(cursor.background)
+    rect.size.width = min(
+      max(rect.width, ceil(preedit.attributedStringValue.size().width) + 4),
+      max(0, bounds.maxX - rect.minX))
+    preedit.frame = rect
+    preedit.isHidden = false
+    inputContext?.invalidateCharacterCoordinates()
+  }
+
+  private static func inputString(_ value: Any) -> String? {
+    (value as? NSAttributedString)?.string ?? value as? String
+  }
+
+  private static func color(_ rgba: UInt32) -> NSColor {
+    NSColor(
+      srgbRed: CGFloat(rgba & 255) / 255, green: CGFloat(rgba >> 8 & 255) / 255,
+      blue: CGFloat(rgba >> 16 & 255) / 255, alpha: 1)
+  }
+}
+
+private final class PreeditLabel: NSTextField {
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

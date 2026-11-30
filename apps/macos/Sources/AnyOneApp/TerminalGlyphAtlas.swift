@@ -51,7 +51,7 @@ struct CellMetrics: Equatable, Sendable {
 }
 
 struct TerminalFonts {
-  private static let pointSize: CGFloat = 14
+  static let pointSize: CGFloat = 14
   private let fonts: [CTFont]
   private let textFallbacks: [CTFont]
   let scale: CGFloat
