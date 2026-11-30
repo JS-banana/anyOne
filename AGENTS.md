@@ -67,9 +67,9 @@
   cargo fmt --all --check
   cargo clippy --all-targets -- -D warnings
   cargo test
-  xcodebuild -project apps/macos/anyOne.xcodeproj -scheme anyOne test   # 工程名以 M0 实际为准
+  scripts/check.sh   # M0 建立：以上三条 + swift format lint、swift build/test、打包 anyOne.app
   ```
-  涉及渲染或布局的改动，还要附上 `--render-fixture` 生成的 PNG，由主控看图验收。
+  涉及渲染或布局的改动，还要附上离屏 PNG（界面用 `--snapshot-ui`，终端内容用 M1-b 起的 `--render-fixture`），由主控看图验收。
 - **测试隔离**：
   - 测试不能读写真实的 `~/.anyone` 或任何 CLI 配置，运行态目录用 `ANYONE_HOME` 指向临时目录；
   - macOS 的 socket 路径上限是 104 字节，所以测试目录要短；

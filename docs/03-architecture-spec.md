@@ -40,14 +40,17 @@ anyoned ── 薄 PTY 宿主（Rust）
 
 ## 2. Rust 核心
 
-### 2.1 仓库布局（在 M0 建立）
+### 2.1 仓库布局（M0 建立，`anyoned` 在 M2 才建）
 
 ```text
 crates/
-├── anyone-core/   # lib + staticlib，cbindgen 生成 include/anyone_core.h
-└── anyoned/       # bin + 小型 lib（只放协议帧定义）。不依赖 anyone-core
-apps/macos/        # Xcode 工程：Swift 外壳。构建阶段调用 scripts/ 编译 Rust 并生成头文件
+├── anyone-core/   # lib + staticlib，cbindgen 生成 C 头文件
+└── anyoned/       # （M2）bin + 小型 lib（只放协议帧定义）。不依赖 anyone-core
+apps/macos/        # SwiftPM 包：Swift 外壳。由 scripts/ 先编译 Rust 静态库，再构建并打包成 anyOne.app
+scripts/           # check.sh（全量格式、lint、构建、测试）、bundle-app.sh、libghostty-vt 获取脚本
 ```
+
+外壳用 SwiftPM 加打包脚本，不用 Xcode 工程：工程清单全是文本，Agent 能直接改，diff 也看得懂，而且不需要 XcodeGen 之类的额外工具（D-15）。
 
 `anyone-core` 依赖 `anyoned` 的协议模块，依赖方向不能反过来。`anyone` 命令行工具（用于 statusLine 串联、hook 上报，以及以后的用户命令）在 M3 用到时再建。
 
