@@ -1,10 +1,11 @@
 //! C entry points used by the macOS shell. Environment values never cross the ABI.
 
-use crate::{env, vt::Terminal};
+use crate::{env, io, pty, vt::Terminal};
+use std::ffi::c_void;
 use std::panic::{UnwindSafe, catch_unwind};
 use std::path::Path;
-use std::ptr;
 use std::time::Duration;
+use std::{mem, ptr, slice};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -163,6 +164,481 @@ pub unsafe extern "C" fn anyone_detection_free(detection: *const AnyoneDetection
         if !detection.is_null() {
             // SAFETY: owned by Box::into_raw with the payload at offset zero.
             unsafe { drop(Box::from_raw(detection.cast_mut().cast::<OwnedDetection>())) };
+        }
+    });
+}
+
+/// Opaque runtime. Only use a live handle returned by anyone_runtime_new.
+pub struct AnyoneRuntime(io::Runtime);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AnyoneStatus {
+    AnyoneOk = 0,
+    AnyoneInvalidArgument = 1,
+    AnyoneUnknownSession = 2,
+    AnyoneQueueFull = 3,
+    AnyoneNotRunning = 4,
+    AnyoneStopped = 5,
+    AnyoneWouldBlock = 6,
+    AnyoneSystemError = 7,
+}
+
+impl From<io::Error> for AnyoneStatus {
+    fn from(error: io::Error) -> Self {
+        use io::Error::*;
+        match error {
+            Invalid => Self::AnyoneInvalidArgument,
+            Unknown => Self::AnyoneUnknownSession,
+            QueueFull => Self::AnyoneQueueFull,
+            NotRunning => Self::AnyoneNotRunning,
+            Stopped => Self::AnyoneStopped,
+            WouldBlock => Self::AnyoneWouldBlock,
+            System => Self::AnyoneSystemError,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct AnyoneSpawnSpec {
+    pub argv: *const AnyoneText,
+    pub argc: usize,
+    pub cwd: AnyoneText,
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_width_px: u16,
+    pub cell_height_px: u16,
+}
+
+#[repr(C)]
+pub struct AnyoneSpawnResult {
+    /// Zero on failure.
+    pub id: u64,
+    pub status: AnyoneStatus,
+    /// Static ASCII error code, or empty on success. Do not free.
+    pub error: AnyoneText,
+    /// Lowercase UUID v4 in ASCII, without a NUL terminator. Zeros on failure.
+    pub uuid: [u8; 36],
+}
+
+impl AnyoneSpawnResult {
+    fn failed(status: AnyoneStatus) -> Self {
+        use AnyoneStatus::*;
+        let code = match status {
+            AnyoneOk => "",
+            AnyoneInvalidArgument => "invalid_argument",
+            AnyoneUnknownSession => "unknown_session",
+            AnyoneQueueFull => "queue_full",
+            AnyoneNotRunning => "not_running",
+            AnyoneStopped => "runtime_stopped",
+            AnyoneWouldBlock => "would_block",
+            AnyoneSystemError => "system_error",
+        };
+        Self {
+            id: 0,
+            status,
+            error: AnyoneText::borrowed(code),
+            uuid: [0; 36],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AnyoneEventKind {
+    AnyoneDirty = 1,
+    AnyoneSummary = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AnyoneExitKind {
+    AnyoneNoExit = 0,
+    AnyoneExitCode = 1,
+    AnyoneExitSignal = 2,
+    AnyoneExitUnknown = 3,
+}
+
+#[repr(C)]
+pub struct AnyoneEvent {
+    pub kind: AnyoneEventKind,
+    pub id: u64,
+    /// Only Summary fields follow. All texts are borrowed for this callback.
+    pub has_program_status: bool,
+    /// 0 idle, 1 working, 2 done, 3 blocked, 4 error (when status is present).
+    pub program_state: u32,
+    /// 0 none, 1 permission, 2 question, 3 auth.
+    pub program_kind: u32,
+    /// -1 if absent, otherwise percentage (0–100).
+    pub progress: i8,
+    pub app: AnyoneText,
+    pub message: AnyoneText,
+    pub title: AnyoneText,
+    pub bells: u32,
+    pub has_notification: bool,
+    pub notification_title: AnyoneText,
+    pub notification_body: AnyoneText,
+    pub has_clipboard: bool,
+    pub clipboard: AnyoneText,
+    pub exit_kind: AnyoneExitKind,
+    /// An exit code or signal number, according to exit_kind.
+    pub exit_value: i32,
+    /// Cumulative diagnostic counters and flag.
+    pub dropped_replies: u64,
+    pub ignored_status: u64,
+    pub dropped_clipboard: u64,
+    pub vt_callback_panicked: bool,
+    /// The session's transport failed and the core closed it. Exit still
+    /// describes the reaped process, when available.
+    pub io_error: bool,
+}
+
+type EventCallback = unsafe extern "C" fn(ctx: *mut c_void, event: *const AnyoneEvent);
+
+struct ForeignCallback {
+    function: Option<EventCallback>,
+    ctx: *mut c_void,
+}
+
+// SAFETY: runtime_new requires ctx to remain valid for the worker thread
+// through runtime_free. No Rust code dereferences the pointer.
+unsafe impl Send for ForeignCallback {}
+
+impl ForeignCallback {
+    fn emit(&self, id: u64, event: io::Event<'_>) {
+        let Some(function) = self.function else {
+            return;
+        };
+        let empty = AnyoneText::borrowed("");
+        let mut payload = AnyoneEvent {
+            kind: AnyoneEventKind::AnyoneDirty,
+            id,
+            has_program_status: false,
+            program_state: 0,
+            program_kind: 0,
+            progress: -1,
+            app: empty,
+            message: empty,
+            title: empty,
+            bells: 0,
+            has_notification: false,
+            notification_title: empty,
+            notification_body: empty,
+            has_clipboard: false,
+            clipboard: empty,
+            exit_kind: AnyoneExitKind::AnyoneNoExit,
+            exit_value: 0,
+            dropped_replies: 0,
+            ignored_status: 0,
+            dropped_clipboard: 0,
+            vt_callback_panicked: false,
+            io_error: false,
+        };
+        if let io::Event::Summary(summary) = event {
+            payload.kind = AnyoneEventKind::AnyoneSummary;
+            if let Some(status) = &summary.status {
+                payload.has_program_status = true;
+                payload.program_state = status.state;
+                payload.program_kind = status.kind;
+                payload.progress = status.progress;
+                payload.app = AnyoneText::borrowed(&status.app);
+                payload.message = AnyoneText::borrowed(&status.message);
+            }
+            payload.title = AnyoneText::borrowed(&summary.title);
+            payload.bells = summary.bells;
+            if let Some(notification) = &summary.notification {
+                payload.has_notification = true;
+                payload.notification_title = AnyoneText::borrowed(&notification.title);
+                payload.notification_body = AnyoneText::borrowed(&notification.body);
+            }
+            if let Some(clipboard) = &summary.clipboard {
+                payload.has_clipboard = true;
+                payload.clipboard = AnyoneText::borrowed(clipboard);
+            }
+            (payload.exit_kind, payload.exit_value) = match summary.exit {
+                None => (AnyoneExitKind::AnyoneNoExit, 0),
+                Some(pty::Exit::Code(code)) => (AnyoneExitKind::AnyoneExitCode, code),
+                Some(pty::Exit::Signal(sig)) => (AnyoneExitKind::AnyoneExitSignal, sig),
+                Some(pty::Exit::Unknown) => (AnyoneExitKind::AnyoneExitUnknown, 0),
+            };
+            payload.dropped_replies = summary.dropped_replies;
+            payload.ignored_status = summary.ignored_status;
+            payload.dropped_clipboard = summary.dropped_clipboard;
+            payload.vt_callback_panicked = summary.callback_panicked;
+            payload.io_error = summary.io_error;
+        }
+        // SAFETY: caller provided the callback/context and each event borrow
+        // (including strings) lives for the duration of this synchronous call.
+        unsafe { function(self.ctx, &payload) };
+    }
+}
+
+/// Creates a worker and returns an owned handle, or NULL on failure. A NULL
+/// callback is allowed. Callbacks run on the IO thread; copy all data before
+/// returning. A callback must not block waiting for that thread or unwind.
+///
+/// # Safety
+/// The callback and its context must be valid on the IO thread until free returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_runtime_new(
+    callback: Option<unsafe extern "C" fn(ctx: *mut c_void, event: *const AnyoneEvent)>,
+    ctx: *mut c_void,
+) -> *mut AnyoneRuntime {
+    boundary(ptr::null_mut(), || {
+        let cb = ForeignCallback {
+            function: callback,
+            ctx,
+        };
+        io::Runtime::new(Box::new(move |id, event| cb.emit(id, event)))
+            .map_or(ptr::null_mut(), |runtime| {
+                Box::into_raw(Box::new(AnyoneRuntime(runtime)))
+            })
+    })
+}
+
+/// Blocks while closing sessions and joining the IO thread. Do not call on
+/// the main thread. From a callback returns AnyoneWouldBlock without freeing.
+/// NULL is a no-op. Otherwise consumes the handle even on worker failure.
+///
+/// # Safety
+/// Pass NULL or a live handle from anyone_runtime_new exactly once (except
+/// AnyoneWouldBlock). Exclude concurrent calls from outside the IO thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_runtime_free(rt: *mut AnyoneRuntime) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        if !rt.is_aligned() {
+            return AnyoneStatus::AnyoneInvalidArgument;
+        }
+        // SAFETY: borrow until the IO thread (including callbacks) has joined.
+        let Some(runtime) = (unsafe { rt.as_ref() }) else {
+            return AnyoneStatus::AnyoneOk;
+        };
+        let status = result_status(runtime.0.shutdown());
+        if status != AnyoneStatus::AnyoneWouldBlock {
+            // SAFETY: caller transferred the allocation and worker is joined.
+            unsafe { drop(Box::from_raw(rt)) };
+        }
+        status
+    })
+}
+
+fn result_status(result: Result<(), io::Error>) -> AnyoneStatus {
+    result.map_or_else(Into::into, |_| AnyoneStatus::AnyoneOk)
+}
+
+unsafe fn runtime<'a>(rt: *const AnyoneRuntime) -> Result<&'a io::Runtime, io::Error> {
+    if rt.is_null() || !rt.is_aligned() {
+        return Err(io::Error::Invalid);
+    }
+    // SAFETY: the FFI caller keeps the runtime live for the operation.
+    Ok(unsafe { &(*rt).0 })
+}
+
+unsafe fn input<'a, T>(ptr: *const T, len: usize) -> Result<&'a [T], io::Error> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    let bytes = len
+        .checked_mul(mem::size_of::<T>())
+        .filter(|&n| n <= isize::MAX as usize);
+    if ptr.is_null() || !ptr.is_aligned() || bytes.and_then(|n| ptr.addr().checked_add(n)).is_none()
+    {
+        return Err(io::Error::Invalid);
+    }
+    // SAFETY: caller provides initialized, readable storage for this borrow.
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+unsafe fn spawn(
+    rt: *const AnyoneRuntime,
+    spec: *const AnyoneSpawnSpec,
+) -> Result<io::Spawned, io::Error> {
+    if spec.is_null() || !spec.is_aligned() {
+        return Err(io::Error::Invalid);
+    }
+    // SAFETY: the caller keeps spec and each byte range live for the call.
+    unsafe {
+        let spec = &*spec;
+        let as_str = |text: AnyoneText| {
+            let bytes = input(text.ptr, text.len)?;
+            if bytes.contains(&0) {
+                return Err(io::Error::Invalid);
+            }
+            std::str::from_utf8(bytes).map_err(|_| io::Error::Invalid)
+        };
+        let rt = runtime(rt)?;
+        let argv = input(spec.argv, spec.argc)?
+            .iter()
+            .copied()
+            .map(|arg| as_str(arg).map(Into::into))
+            .collect::<Result<_, _>>()?;
+        rt.spawn(io::Spawn {
+            argv,
+            cwd: as_str(spec.cwd)?.into(),
+            size: pty::Size {
+                cols: spec.cols,
+                rows: spec.rows,
+                cell_w: spec.cell_width_px,
+                cell_h: spec.cell_height_px,
+            },
+        })
+    }
+}
+
+/// Blocking: call off the main thread. From a callback returns AnyoneWouldBlock.
+/// argv[0] must be an absolute executable path; cwd an absolute directory.
+/// Sessions start invisible. On failure id is zero and error is static.
+///
+/// # Safety
+/// Pass a live runtime (or NULL). spec, argv and all nonempty UTF-8 ranges
+/// must be readable until the function returns. NULL spec is rejected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_spawn(
+    rt: *const AnyoneRuntime,
+    spec: *const AnyoneSpawnSpec,
+) -> AnyoneSpawnResult {
+    boundary(
+        AnyoneSpawnResult::failed(AnyoneStatus::AnyoneSystemError),
+        || {
+            // SAFETY: FFI caller upholds the documented input lifetimes.
+            match unsafe { spawn(rt, spec) } {
+                Ok(result) => AnyoneSpawnResult {
+                    id: result.id,
+                    status: AnyoneStatus::AnyoneOk,
+                    error: AnyoneText::borrowed(""),
+                    uuid: result.uuid,
+                },
+                Err(error) => AnyoneSpawnResult::failed(error.into()),
+            }
+        },
+    )
+}
+
+/// Queues input (copies it before returning). The 8 MiB limit includes pending
+/// commands and protocol replies. Does not wait for the PTY to consume input.
+///
+/// # Safety
+/// Pass a live runtime (or NULL), and readable bytes for any nonzero len.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_write(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    bytes: *const u8,
+    len: usize,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: FFI caller owns the runtime and byte range for this call.
+        result_status(unsafe { runtime(rt).and_then(|rt| rt.write(id, input(bytes, len)?)) })
+    })
+}
+
+/// Queues a size update. Grid and cell dimensions must be nonzero; total pixel
+/// width and height must each fit in uint16_t (Darwin winsize).
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_resize(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    cols: u16,
+    rows: u16,
+    cell_width_px: u16,
+    cell_height_px: u16,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        let size = pty::Size {
+            cols,
+            rows,
+            cell_w: cell_width_px,
+            cell_h: cell_height_px,
+        };
+        // SAFETY: FFI caller keeps the runtime live for the call.
+        result_status(unsafe { runtime(rt).and_then(|rt| rt.resize(id, size)) })
+    })
+}
+
+/// Queues a visibility update. Only visible sessions emit Dirty events.
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_set_visible(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    visible: bool,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: FFI caller keeps the runtime live for the call.
+        result_status(unsafe { runtime(rt).and_then(|rt| rt.visible(id, visible)) })
+    })
+}
+
+/// Invalidates the ID and queues close. The IO thread may still emit an exit
+/// summary while it closes the group and drains its last output.
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_close(rt: *const AnyoneRuntime, id: u64) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: FFI caller keeps the runtime live for the call.
+        result_status(unsafe { runtime(rt).and_then(|rt| rt.close(id)) })
+    })
+}
+
+#[repr(C)]
+pub struct AnyoneScreenText {
+    pub status: AnyoneStatus,
+    /// UTF-8 owned by Rust. Release this result with anyone_screen_text_free.
+    pub text: AnyoneText,
+}
+
+/// Copies visible screen text under the session lock; no terminal I/O.
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_screen_text(
+    rt: *const AnyoneRuntime,
+    id: u64,
+) -> AnyoneScreenText {
+    let empty = |status| AnyoneScreenText {
+        status,
+        text: AnyoneText {
+            ptr: ptr::null(),
+            len: 0,
+        },
+    };
+    boundary(empty(AnyoneStatus::AnyoneSystemError), || {
+        // SAFETY: FFI caller keeps the runtime live for the call.
+        match unsafe { runtime(rt).and_then(|rt| rt.screen_text(id)) } {
+            Ok(text) if text.is_empty() => empty(AnyoneStatus::AnyoneOk),
+            Ok(text) => {
+                let bytes = text.into_bytes().into_boxed_slice();
+                let len = bytes.len();
+                let ptr = Box::into_raw(bytes).cast::<u8>();
+                AnyoneScreenText {
+                    status: AnyoneStatus::AnyoneOk,
+                    text: AnyoneText { ptr, len },
+                }
+            }
+            Err(error) => empty(error.into()),
+        }
+    })
+}
+
+/// Frees a screen-text result, including empty and error results.
+///
+/// # Safety
+/// Pass the unmodified result of anyone_session_screen_text exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_screen_text_free(result: AnyoneScreenText) {
+    boundary((), || {
+        if !result.text.ptr.is_null() {
+            let bytes = ptr::slice_from_raw_parts_mut(result.text.ptr.cast_mut(), result.text.len);
+            // SAFETY: this is the original pointer and length of a boxed slice.
+            unsafe { drop(Box::from_raw(bytes)) };
         }
     });
 }

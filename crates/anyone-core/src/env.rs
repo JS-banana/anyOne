@@ -358,6 +358,32 @@ fn write_cache(home: &Path, cache: &Cache) -> Result<(), Error> {
     .map_err(|_| Error::CacheWrite)
 }
 
+pub(super) fn launch_environment(session_uuid: &str) -> Variables {
+    let mut vars = clean(
+        home()
+            .ok()
+            .and_then(|dir| read_cache(&dir))
+            .map_or_else(|| env::vars_os().collect(), |cache| cache.variables),
+    );
+    let overrides = [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("TERM_PROGRAM", "anyOne"),
+        ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+        ("ANYONE_SESSION_ID", session_uuid),
+    ];
+    vars.retain(|(key, _)| !overrides.iter().any(|(name, _)| key == *name));
+    vars.extend(overrides.map(|(key, value)| (key.into(), value.into())));
+    if !vars.iter().any(|(key, _)| {
+        ["LC_ALL", "LC_CTYPE", "LANG"]
+            .iter()
+            .any(|name| key == *name)
+    }) {
+        vars.push(("LANG".into(), "en_US.UTF-8".into()));
+    }
+    vars
+}
+
 pub(super) fn cached_detection() -> Option<Detection> {
     read_cache(&home().ok()?).map(|cache| cache.detect())
 }

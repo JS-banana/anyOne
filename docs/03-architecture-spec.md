@@ -34,7 +34,7 @@ anyoned ── 薄 PTY 宿主（Rust）
 - **`anyoned` 不做这些**：VT 解析、状态判断、SQLite、git、遥测。这样它的协议很少需要改，App 可以随意重启。
 - **守护进程协议**：Unix socket 上的长度前缀二进制帧。请求有 `hello{version}`、`spawn{spec}`、`attach{id, from}`、`input`、`resize`、`signal`、`list`；事件有 `output{bytes}`、`exit{code}`。
 - **守护进程的生命周期**：App 发现 socket 不存在时，以脱离会话的方式拉起 `anyoned`。没有会话、也没有客户端满 10 分钟后，它自行退出。版本不一致时，如果没有存活会话就直接替换；如果有，就继续使用旧版本，直到会话结束。
-- **App 重连**：拉取每个存活会话的字节环，回放给 VT，再发一次窗口尺寸变化，让 TUI 整屏重绘。这样即使字节环已经覆盖掉早期的模式序列，屏幕也能恢复正确。【待验证，作为 M2 验收项】
+- **App 重连**：拉取每个存活会话的字节环，回放给 VT，再发一次窗口尺寸变化，让 TUI 整屏重绘。这样即使字节环已经覆盖掉早期的模式序列，屏幕也能恢复正确。回放期间引擎经 `WRITE_PTY` 产生的应答一律丢弃，不能写回 PTY（那些查询当初已经应答过）。【待验证，作为 M2 验收项】
 
 ---
 
@@ -58,9 +58,9 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 
 | 模块 | 职责 |
 | :-- | :-- |
-| `vt` | 唯一接触 VT 引擎的地方：`libghostty-vt` 1.0.2（S1 定案：解析、网格、渲染状态、键盘编码、粘贴编码；官方 xcframework 静态库，固定版本和 sha256；只手写用到的 C 声明）。引擎自己不建线程，同一个句柄不能并发访问，回调在调用方线程同步执行，所以句柄归 `io` 线程独占。终端查询（DA1、DSR、XTVERSION、`CSI ?u`、DECRQM、OSC 10/11）的应答经 `WRITE_PTY` 回调拷贝出来，由 `io` 写回 PTY，回调里不能重入引擎；OSC 10/11 要先设置前景色和背景色才会应答。不 fork，不对外暴露引擎类型 |
-| `io` | 单个 kqueue 事件循环线程：读写全部 PTY 流（M1 是本地 fd，M2 是守护进程 socket）；每个会话每轮最多读 64KB；渲染唤醒在 4ms 内合并，收到同步输出结束（`CSI ? 2026 l`）时立即唤醒 |
-| `osc` | 字节流进入 VT 之前做预扫描：应答并解析 OSC 7501（§5），应答使用与探测相同的终止符（BEL 或 ST）；同时识别 OSC 0/2 标题（codex 用标题刷转圈动画，约 10Hz，要节流）、OSC 9/777 通知、BEL 和 OSC 52 |
+| `vt` | 唯一接触 VT 引擎的地方：`libghostty-vt` 1.0.2（S1 定案：解析、网格、渲染状态、键盘编码、粘贴编码；官方 xcframework 静态库，固定版本和 sha256；只手写用到的 C 声明）。引擎自己不建线程，同一个句柄不能并发访问，回调在调用方线程同步执行：每个会话的句柄放在一把锁里，`io` 线程每次持锁喂一块（≤ 64KB），渲染和键盘编码只短暂持锁。不 fork，不对外暴露引擎类型。**终端效果全部走引擎回调**（M1-a 前主控实测，见下），回调里只拷贝数据、不重入引擎、不能 panic：<br>• 终端查询（DA1、DSR、XTVERSION、`CSI ?u`、DECRQM、OSC 4/10/11、`CSI 14t/16t`）的应答经 `WRITE_PTY` 拷贝出来，由 `io` 写回 PTY。OSC 10/11 要先设置前景色和背景色才会应答；`CSI 14t/16t` 要注册 `SIZE` 回调；XTVERSION 默认回 `libghostty`，要改成如实的 `anyOne <版本>`；<br>• **OSC 7501 由引擎内置处理**（`PROGRAM_STATUS`）：探测按相同终止符（BEL 或 ST）自动应答，上报帧解析成 state、kind、app、id、已解码的 msg。用 S2 四家 20 段真实录制回放，解析出的上报条数和字段与录制时间线逐条一致；<br>• OSC 0/2 标题（`TITLE_CHANGED`；codex 用标题刷转圈动画，约 10Hz，随摘要节流）、OSC 9/777 通知（`DESKTOP_NOTIFICATION`）、BEL、OSC 52 写剪贴板（`CLIPBOARD_WRITE`；不注册读回调，即拒绝读）、同步输出开始与结束（`RENDER_HOLD`）；<br>• Kitty 图形协议在渲染器支持之前关闭（存储上限设 0）：引擎默认会对 claude 的 `APC G` 查询回 `OK`，而 M1 不画图片 |
+| `pty` | M1 在 App 进程内持有 PTY：拉起子进程（§4.3）、调整窗口尺寸、按 §4.3 的顺序发信号关闭、回收退出码。M2 整体迁入 `anyoned` |
+| `io` | 单个 kqueue 事件循环线程：读写全部 PTY 流（M1 是本地 fd，M2 是守护进程 socket）；每个会话每轮最多读 64KB；渲染唤醒在 4ms 内合并，只发给可见的会话，同步输出期间不发、结束时立即发；状态、标题、通知等合并成会话摘要，≤ 4Hz。实测 macOS 27 的 kqueue 对 PTY master 的可读、`EV_EOF` 和 `NOTE_EXIT` 都可靠 |
 | `session` | 会话注册表、状态机（§5.1）、启动规格拼装（§4）、恢复（§6） |
 | `agents` | 每家 CLI 一张小表：可执行文件、参数拼装、恢复命令、转录定位与增量解析。事实见 §9 |
 | `env` | 登录 shell 的环境水合，带缓存和超时（§4.3） |
@@ -140,14 +140,16 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 - **argv**：预设参数加上会话身份参数（§6.1）。
 - **env**：
   - 以水合后的环境为基础，按前缀剥掉别家终端和外层 Agent 的标记：`OTTY_*`、`WEZTERM_*`、`KITTY_*`、`GHOSTTY_*`、`ITERM_*`、`WARP_*`、`ALACRITTY_*`、`VSCODE_*`、`TERM_PROGRAM*`、`TERM_SESSION_ID`、`LC_TERMINAL*`、`CLAUDECODE`、`CLAUDE_CODE_*`，以及 `PWD`、`OLDPWD`、`SHLVL`、`_`。从终端里直接启动 App 时，这些变量会经由登录 shell 原样传下去；漏剥 `CLAUDECODE` 会让 claude 误以为自己是嵌套会话（S4）；
-  - 设置 `TERM=xterm-256color`、`COLORTERM=truecolor`、`ANYONE_SESSION_ID=<id>`；
+  - 设置 `TERM=xterm-256color`、`COLORTERM=truecolor`、`ANYONE_SESSION_ID=<id>`；`LC_ALL`、`LC_CTYPE`、`LANG` 都没有时补 `LANG=en_US.UTF-8`（launchd 环境不带语言变量，水合也不一定补上，缺了会让 CLI 按 C 语言环境处理中文）；
   - `TERM_PROGRAM` 如实设为 `anyOne`，不冒充别家终端。codex 会按 `TERM_PROGRAM`、`GHOSTTY_RESOURCES_DIR` 等识别终端，据此在 `osc9`、`osc777`、`bel` 中选通知方式；它的完成态已经由 OSC 7501 覆盖，通知只作兜底（实际选到哪种方式待订阅恢复后验证）。
 - **环境水合**（S4 在 launchd 环境下实测：launchd 只给 `PATH=/usr/bin:/bin:/usr/sbin:/sbin` 等 15 个变量）：
   - 启动时先读缓存 `~/.anyone/env-cache.json`（约 4.5KB，读取加解析 < 1ms）；缓存里有用户 shell 导出的密钥（如 `*_API_KEY`），文件权限 0600、目录 0700，日志里只记变量名；
   - 后台执行 `$SHELL -lc` 刷新缓存，实测 1.6~2.4 秒。命令里先输出一个 NUL 分隔的标记再执行 `env -0`，只解析标记之后的内容，避免 rc 文件的杂项输出混进来；
   - 预设用到的 CLI（以及 codex 需要的 `node`）在水合后的 PATH 里找不到时，再用 `$SHELL -ilc` 补一次（实测 4.0~4.4 秒，超时设 8 秒），并把选用的方式记进缓存。原因：nvm 一般只在 `.zshrc` 里加载，`-lc` 读不到；只有 `.zprofile` 主动 source 了 `.zshrc` 时，`-lc` 才够用；
   - `codex` 是 Node 脚本，水合后的 PATH 里必须能找到 `node`。
-- **进程组**：子进程是 PTY 会话的首进程，自成一个进程组。关闭会话时先发 SIGHUP，宽限期后依次发 SIGTERM、SIGKILL。codex 的 `node_repl` 子进程会另建进程组，但实测向根进程组发 SIGHUP 后没有残留（S2）。
+- **进程组**：子进程是 PTY 会话的首进程，自成一个进程组。关闭会话时先发 SIGHUP，宽限期后依次发 SIGTERM、SIGKILL。codex 的 `node_repl` 子进程会另建进程组，但实测向根进程组发 SIGHUP 后没有残留（S2）。宽限期各 2 秒，以整个进程组清空为准，不只看根进程。
+- **拉起方式**（M1-a 实测）：用 `posix_spawn`，flags 为 `SETSID | CLOEXEC_DEFAULT | SETSIGDEF | SETSIGMASK`；子进程以不带 `O_NOCTTY` 的方式打开 slave 作为 fd 0，从而拿到控制终端。拉起延迟 P50 约 0.9ms。不要用 fork 后逐个关闭 fd 的做法：本机 fd 上限为 52 万，每次拉起约 70ms，并且会长时间持有父进程全部 fd 的副本。slave 从未被打开过时，`TIOCSWINSZ` 会失败，所以父进程要先打开一个不可继承的占位 fd 来保住初始尺寸，拉起后关掉。
+- **退出判定**：收到 `NOTE_EXIT` 后，把 master 里已有的输出读到 EAGAIN 就报告退出（根进程退出前写出的字节此时都已在缓冲区里），之后继续读到 EOF。不能等 EOF：`nohup` 起的后台进程可能一直持有 slave。
 
 ---
 
@@ -165,7 +167,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 
 | 层 | 来源 | 内容 | 阶段 |
 | :-- | :-- | :-- | :-- |
-| L1 | **OSC 7501**（四家内置，§9） | `osc` 模块收到探测 `ESC ] 7501 ; ? ST`，就按相同的终止符应答 `ESC ] 7501 ; ? : states=idle,working,done,blocked,error : kinds=permission,question,auth ST`。claude、agy、pi 先探测，**收不到应答就一帧都不发**；codex 不探测，直接上报。上报帧是冒号分隔的 `key=value`：`state=…:app=…[:kind=…][:msg=<base64 描述>]`，各家字段顺序不同，解析不能依赖顺序。映射：`working` → Running，`blocked` + kind → WaitingInput，`done`（一轮正常结束）→ Ready 并按 §5.1 置未读，`idle`（启动后或被中断后的空闲）→ Ready，`error` → Error，`clear`（只有 claude 退出时发）→ 清除。agy 启动时会先报约 0.3 秒的 `blocked:auth` 再报 `idle`，所以首个 `idle` 之前 1 秒内的 `blocked:auth` 不算 WaitingInput。支持层级 `id`（S2 未观察到） | M2 |
+| L1 | **OSC 7501**（四家内置，§9） | 收到探测 `ESC ] 7501 ; ? ST` 时，引擎（`PROGRAM_STATUS` 回调，§2.2）按相同的终止符应答 `ESC ] 7501 ; ? : states=idle,working,done,blocked,error : kinds=permission,question,auth ST`。claude、agy、pi 先探测，**收不到应答就一帧都不发**；codex 不探测，直接上报。上报帧是冒号分隔的 `key=value`：`state=…:app=…[:kind=…][:msg=<base64 描述>]`，各家字段顺序不同，解析不能依赖顺序。映射：`working` → Running，`blocked` + kind → WaitingInput，`done`（一轮正常结束）→ Ready 并按 §5.1 置未读，`idle`（启动后或被中断后的空闲）→ Ready，`error` → Error，`clear`（claude 和 pi 退出时发，pi 收到 SIGHUP 也发；codex 和 agy 不发）→ 清除。agy 启动时会先报约 0.3 秒的 `blocked:auth` 再报 `idle`，所以首个 `idle` 之前 1 秒内的 `blocked:auth` 不算 WaitingInput。支持层级 `id`（S2 未观察到） | M2 |
 | L2 | 进程 | 守护进程上报的退出码 → Exited 或 Error | M2 |
 | L3 | 转录文件（只读） | 标题（第一条真实用户消息）在 M2；模型、token 在 M3 | M2/M3 |
 | L4 | 单会话注入（不写配置） | claude 和 agy 通过 `--settings` 挂一个 statusLine，指向 `anyone tap`，拿 5h/7d 配额、费用和上下文占用。`anyone tap` **必须串联调用用户自己配置的 statusLine 命令**（S2：`--settings` 和用户设置按顶层键合并，但注入的 statusLine 会把用户原有的整个替换掉），只读读取用户设置来找到它，并原样输出它的结果，不能让用户自己的状态栏消失。codex 用 `-c notify=[…]` 作为一轮结束的兜底信号，配额从 rollout 读取 | M3 |
@@ -247,7 +249,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | 启动首帧（进程启动到第一个可见帧，经 `open` 即 LaunchServices 启动） | 比同一台机器上最小 AppKit 空窗口多出的部分 ≤ 30ms。M0 实测（M1 Pro，macOS 27.2）：最小空窗口 296~355ms，anyOne 311~335ms，绝对值低不到 250ms；安装或更新后的第一次启动要 1~1.5 秒（系统要校验新的二进制） |
 | 切换到已驻留会话的首帧 | P95 < 4ms |
 | 按键到回显上屏 | P95 < 8.3ms |
-| VT 解析吞吐（单会话，真实 CLI 字节流，200×50，回滚 10,000 行，64KB 分块） | ≥ 150 MB/s，即一个会话 20MB/s 刷屏时解析不超过单核的 13%。S1 实测：四家混合 242 MB/s，按家分别为 190~490 MB/s（agy 最慢）；纯 ASCII 约 1.1 GB/s；键盘编码 P99 0.04µs |
+| VT 解析吞吐（单会话，真实 CLI 字节流，200×50，回滚 10,000 行，64KB 分块） | ≥ 150 MB/s，即一个会话 20MB/s 刷屏时解析不超过单核的 13%。S1 实测：四家混合 242 MB/s，按家分别为 190~490 MB/s（agy 最慢）；纯 ASCII 约 1.1 GB/s；键盘编码 P99 0.04µs。M1-a 复测（全部回调开启，脱敏夹具）：混合 249~263 MB/s，按家 228~466 MB/s；经真实 PTY 和 IO 线程的端到端吞吐为 70~91 MB/s（同一提交随机器负载波动）；10 个空闲会话时 IO 线程 CPU 为 0 |
 
 **怎么测**：S2 录下四家真实的 PTY 字节流（`.tmp/fixtures/`，入库前要脱敏）作为回放夹具，由压测程序并发回放，并用按键回环探针测量延迟。改动渲染或 VT 时跑 60 秒基准；里程碑验收时跑 4 小时浸泡测试，记录 `phys_footprint`，稳态后增长率应 < 5%。
 
@@ -266,7 +268,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | 配额与费用 | statusLine 的输入含 `session_id`、`transcript_path`、`model`、`effort`、`cost.total_cost_usd`、`context_window.*`；**按 API 计费的登录方式下实测没有 `rate_limits`**，订阅登录下【待验证】 | rollout 和二进制中有 `rate_limits` primary（5h）/ secondary（7d）【待验证】 | statusLine 含 `session_id`、`quota.gemini-5h` / `quota.gemini-weekly` 的 `remaining_fraction` 与 `reset_time`、`context_window.*`，还有邮箱和账号档位；它给的 `transcript_path` 指向不存在的 `~/.gemini/antigravity/brain/…`，不能用；支持 `stack_with_default` |
 | 其他 | 一轮进行中收到 stdin EOF 时，会把这一轮跑完再退出；新目录首次运行有信任弹窗（会检查父目录），接受后会写 `~/.claude.json` | Node 包装脚本用 `execve` 替换成原生二进制；`--no-daemon`；`daemon_auto_start` 默认 true；按 `TERM_PROGRAM` 等识别终端，从 `osc9`、`osc777`、`bel` 中选通知方式，`notification_condition` 有 `unfocused`；有 `codex queue`。用户全局默认是 astra + danger-full-access + never，所以要显式传 `-m` | 信任弹窗按精确路径匹配（子目录也会弹），接受会写入 `settings.json` 的 `trustedWorkspaces`；`--mode plan` 只出计划、不直接作答；用户的 alias 自带 `--dangerously-skip-permissions` |
 
-- **pi 1.7.0**：会话文件是 `~/.pi/agent/sessions/--<cwd-slug>--/<ISO 时间>_<id>.jsonl`（slug 保留 `.`，而 claude 会把 `.` 换成 `-`）；`--session-id <id>` 在当前目录下有这个 ID 就接着用，没有就新建，所以启动时就能确定 ID，恢复也用同一个参数；**内置 OSC 7501**，先探测（ST 结尾），实测到 idle、working、done，默认没有审批弹窗，blocked 只由扩展对话框触发（CHANGELOG），本次未实测；收到 SIGHUP 后退出码为 0，不发 `clear`；启动时会跑一次 npm 检查；`-e <ext>` 按次加载扩展；`--no-extensions` 会关闭全局扩展（用户目录里有 Orca 装的 `orca-*.ts` 扩展）；没有系统沙盒。
+- **pi 1.7.0**：会话文件是 `~/.pi/agent/sessions/--<cwd-slug>--/<ISO 时间>_<id>.jsonl`（slug 保留 `.`，而 claude 会把 `.` 换成 `-`）；`--session-id <id>` 在当前目录下有这个 ID 就接着用，没有就新建，所以启动时就能确定 ID，恢复也用同一个参数；**内置 OSC 7501**，先探测（ST 结尾），实测到 idle、working、done，默认没有审批弹窗，blocked 只由扩展对话框触发（CHANGELOG），本次未实测；收到 SIGHUP 后退出码为 0，退出前发 `clear`（S2 的 pi1、pi2 录制）；启动时会跑一次 npm 检查；`-e <ext>` 按次加载扩展；`--no-extensions` 会关闭全局扩展（用户目录里有 Orca 装的 `orca-*.ts` 扩展）；没有系统沙盒。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。
