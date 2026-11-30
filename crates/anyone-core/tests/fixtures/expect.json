@@ -1,0 +1,288 @@
+{
+ "claude2": {
+  "bytes": 52248,
+  "probes": 1,
+  "reports": [
+   {
+    "state": "idle",
+    "kind": "",
+    "app": "claude-code",
+    "msg": ""
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "claude-code",
+    "msg": ""
+   },
+   {
+    "state": "done",
+    "kind": "",
+    "app": "claude-code",
+    "msg": ""
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "claude-code",
+    "msg": ""
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "claude-code",
+    "msg": "Creating empty perm-test.txt and confirm it exists"
+   },
+   {
+    "state": "blocked",
+    "kind": "permission",
+    "app": "claude-code",
+    "msg": "approve Bash: touch perm-test.txt && rtk ls -l perm-test.txt"
+   },
+   {
+    "state": "idle",
+    "kind": "",
+    "app": "claude-code",
+    "msg": ""
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "claude-code",
+    "msg": ""
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "claude-code",
+    "msg": "你更喜欢红色还是蓝色？"
+   },
+   {
+    "state": "blocked",
+    "kind": "question",
+    "app": "claude-code",
+    "msg": "answer: 你更喜欢红色还是蓝色？ (红色 · 蓝色)"
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "claude-code",
+    "msg": ""
+   },
+   {
+    "state": "done",
+    "kind": "",
+    "app": "claude-code",
+    "msg": ""
+   },
+   {
+    "state": "clear",
+    "kind": "",
+    "app": "",
+    "msg": ""
+   },
+   {
+    "state": "clear",
+    "kind": "",
+    "app": "",
+    "msg": ""
+   }
+  ],
+  "title_changes": 3,
+  "last_title": ""
+ },
+ "claude4": {
+  "bytes": 18087,
+  "probes": 1,
+  "reports": [
+   {
+    "state": "idle",
+    "kind": "",
+    "app": "claude-code",
+    "msg": ""
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "claude-code",
+    "msg": ""
+   },
+   {
+    "state": "error",
+    "kind": "",
+    "app": "claude-code",
+    "msg": "API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)"
+   },
+   {
+    "state": "clear",
+    "kind": "",
+    "app": "",
+    "msg": ""
+   },
+   {
+    "state": "clear",
+    "kind": "",
+    "app": "",
+    "msg": ""
+   }
+  ],
+  "title_changes": 3,
+  "last_title": ""
+ },
+ "codex2": {
+  "bytes": 24465,
+  "probes": 0,
+  "reports": [
+   {
+    "state": "idle",
+    "kind": "",
+    "app": "codex",
+    "msg": ""
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "codex",
+    "msg": ""
+   },
+   {
+    "state": "idle",
+    "kind": "",
+    "app": "codex",
+    "msg": ""
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "codex",
+    "msg": ""
+   },
+   {
+    "state": "error",
+    "kind": "",
+    "app": "codex",
+    "msg": ""
+   }
+  ],
+  "title_changes": 62,
+  "last_title": "Reply with ok | anyOne"
+ },
+ "agy2": {
+  "bytes": 40191,
+  "probes": 1,
+  "reports": [
+   {
+    "state": "blocked",
+    "kind": "auth",
+    "app": "antigravity",
+    "msg": "Sign in required"
+   },
+   {
+    "state": "idle",
+    "kind": "",
+    "app": "antigravity",
+    "msg": ""
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "antigravity",
+    "msg": ""
+   },
+   {
+    "state": "done",
+    "kind": "",
+    "app": "antigravity",
+    "msg": "ok"
+   },
+   {
+    "state": "idle",
+    "kind": "",
+    "app": "antigravity",
+    "msg": ""
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "antigravity",
+    "msg": ""
+   },
+   {
+    "state": "done",
+    "kind": "",
+    "app": "antigravity",
+    "msg": "`docs` 目录内容："
+   },
+   {
+    "state": "idle",
+    "kind": "",
+    "app": "antigravity",
+    "msg": ""
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "antigravity",
+    "msg": ""
+   },
+   {
+    "state": "blocked",
+    "kind": "permission",
+    "app": "antigravity",
+    "msg": "Approve Edit: Write: /Users/users/my-code/agent-app/anyOne/.tmp/s2/agy/perm-test.txt"
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "antigravity",
+    "msg": ""
+   },
+   {
+    "state": "idle",
+    "kind": "",
+    "app": "antigravity",
+    "msg": ""
+   },
+   {
+    "state": "idle",
+    "kind": "",
+    "app": "antigravity",
+    "msg": ""
+   }
+  ],
+  "title_changes": 0,
+  "last_title": ""
+ },
+ "pi1": {
+  "bytes": 15956,
+  "probes": 1,
+  "reports": [
+   {
+    "state": "idle",
+    "kind": "",
+    "app": "pi",
+    "msg": ""
+   },
+   {
+    "state": "working",
+    "kind": "",
+    "app": "pi",
+    "msg": ""
+   },
+   {
+    "state": "done",
+    "kind": "",
+    "app": "pi",
+    "msg": ""
+   },
+   {
+    "state": "clear",
+    "kind": "",
+    "app": "",
+    "msg": ""
+   }
+  ],
+  "title_changes": 2,
+  "last_title": "π - pi"
+ }
+}
