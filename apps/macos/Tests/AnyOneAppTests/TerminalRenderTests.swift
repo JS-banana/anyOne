@@ -59,6 +59,45 @@ struct TerminalRenderTests {
     #expect(block && pixels.allSatisfy { $0 == 255 })
   }
 
+  @Test func roundedBoxArmsMatchStraightLinesAndSlantsAreAntialiased() {
+    let w = 18
+    let h = 36
+    func alpha(_ c: UInt32) -> [UInt8] {
+      var pixels = [UInt8](repeating: 0, count: w * h * 4)
+      #expect(
+        pixels.withUnsafeMutableBufferPointer {
+          TerminalSymbols.draw(c, width: w, height: h, into: $0)
+        })
+      return (0..<(w * h)).map { pixels[$0 * 4 + 3] }
+    }
+    let rounded = alpha(0x256d)
+    let horizontal = alpha(0x2500)
+    let vertical = alpha(0x2502)
+    #expect((0..<h).map { rounded[$0 * w + w - 1] } == (0..<h).map { horizontal[$0 * w] })
+    #expect(Array(rounded.suffix(w)) == Array(vertical.prefix(w)))
+    for pixels in [
+      rounded, alpha(0x2571), alpha(0x2572), alpha(0x2573),
+      alpha(0xe0b0), alpha(0xe0b1), alpha(0xe0b2), alpha(0xe0b3),
+    ] {
+      #expect(pixels.contains { $0 != 0 && $0 != 255 })
+    }
+  }
+
+  @Test func doubleCrossLeavesClearPassagesAtTheJunction() {
+    let w = 18
+    let h = 36
+    var pixels = [UInt8](repeating: 0, count: w * h * 4)
+    #expect(
+      pixels.withUnsafeMutableBufferPointer {
+        TerminalSymbols.draw(0x256c, width: w, height: h, into: $0)
+      })
+    func ink(_ x: Int, _ y: Int) -> Bool { pixels[(y * w + x) * 4 + 3] == 255 }
+    #expect(ink(7, 16) && ink(10, 16) && ink(7, 19) && ink(10, 19))
+    #expect((0..<w).allSatisfy { !ink($0, 17) && !ink($0, 18) })
+    #expect((0..<h).allSatisfy { !ink(8, $0) && !ink(9, $0) })
+    #expect(ink(0, 16) && ink(w - 1, 19) && ink(7, 0) && ink(10, h - 1))
+  }
+
   @Test func unchangedGridOnlyPresentsForAChangedCursorPhase() async throws {
     try await Task.detached {
       let fonts = TerminalFonts(scale: 1)

@@ -1,4 +1,4 @@
-import Darwin
+import CoreGraphics
 
 // U+2500...U+257F: two bits per arm (up, right, down, left) in Unicode order.
 // 0 = absent, 1 = light/single, 2 = heavy, 3 = double. Dash, arc and diagonal
@@ -61,20 +61,8 @@ enum TerminalSymbols {
         let top = i < 2
         rect(left ? 0 : cx, top ? 0 : cy, left ? cx : w - cx, top ? cy : h - cy)
       }
-    case 0xe0b0...0xe0b3:
-      let mirrored = c >= 0xe0b2
-      let outline = c % 2 != 0
-      for y in 0..<h {
-        let edge = max(1, w - abs(2 * y - (h - 1)) * w / max(1, h - 1))
-        let x = mirrored ? w - edge : 0
-        rect(x + (!mirrored && outline ? max(0, edge - t) : 0), y, outline ? min(t, edge) : edge, 1)
-      }
-    case 0x2571...0x2573:
-      for y in 0..<h {
-        let x = y * (w - 1) / max(1, h - 1)
-        if c != 0x2571 { rect(x - t / 2, y, t, 1) }
-        if c != 0x2572 { rect(w - 1 - x - t / 2, y, t, 1) }
-      }
+    case 0xe0b0...0xe0b3, 0x2571...0x2573, 0x256d...0x2570:
+      return drawPath(c, width: w, height: h, stroke: t, into: pixels)
     case 0x2504...0x250b, 0x254c...0x254f:
       let vertical = c & 2 != 0
       let length = vertical ? h : w
@@ -88,25 +76,6 @@ enum TerminalSymbols {
           rect(cx - stroke / 2, start, stroke, dash)
         } else {
           rect(start, cy - stroke / 2, dash, stroke)
-        }
-      }
-    case 0x256d...0x2570:
-      let sx = (c == 0x256d || c == 0x2570) ? 1 : -1
-      let sy = (c == 0x256d || c == 0x256e) ? 1 : -1
-      let radius = max(1, min(w, h) / 3)
-      for y in 0..<h {
-        for x in 0..<w {
-          let u = (x - cx) * sx
-          let v = (y - cy) * sy
-          if u >= radius {
-            if (cy - t / 2..<cy - t / 2 + t).contains(y) { pixel(x, y) }
-          } else if v >= radius {
-            if (cx - t / 2..<cx - t / 2 + t).contains(x) { pixel(x, y) }
-          } else if abs(hypot(Double(u - radius), Double(v - radius)) - Double(radius))
-            <= Double(t) / 2
-          {
-            pixel(x, y)
-          }
         }
       }
     default:
@@ -135,10 +104,10 @@ enum TerminalSymbols {
             let near = side < 0 ? before : after
             let far = side < 0 ? after : before
             let stop: Int
-            if weight(d + 2) == 3 {
-              stop = 0
-            } else if near == 3 {
+            if near == 3 {
               stop = sign * t
+            } else if weight(d + 2) == 3 {
+              stop = 0
             } else if far == 3 {
               stop = -sign * t
             } else {
@@ -152,6 +121,73 @@ enum TerminalSymbols {
         }
       }
     }
+    return true
+  }
+
+  private static func drawPath(
+    _ c: Int, width: Int, height: Int, stroke: Int, into pixels: UnsafeMutableBufferPointer<UInt8>
+  ) -> Bool {
+    let bitmap = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    guard
+      let ctx = CGContext(
+        data: pixels.baseAddress, width: width, height: height,
+        bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: bitmap)
+    else { return false }
+    let w = CGFloat(width)
+    let h = CGFloat(height)
+    let t = CGFloat(stroke)
+    ctx.translateBy(x: 0, y: h)
+    ctx.scaleBy(x: 1, y: -1)
+    ctx.setAllowsAntialiasing(true)
+    ctx.setShouldAntialias(true)
+    ctx.setLineWidth(t)
+    ctx.setStrokeColor(gray: 1, alpha: 1)
+    ctx.setFillColor(gray: 1, alpha: 1)
+    switch c {
+    case 0x256d...0x2570:
+      let sx: CGFloat = (c == 0x256d || c == 0x2570) ? 1 : -1
+      let sy: CGFloat = (c == 0x256d || c == 0x256e) ? 1 : -1
+      // In edge coordinates a pixel center is n + 0.5. Match precisely
+      // the span rasterized by rect(..., center - stroke / 2, ..., stroke).
+      let x = CGFloat(width / 2 - stroke / 2) + t / 2
+      let y = CGFloat(height / 2 - stroke / 2) + t / 2
+      let r = min(CGFloat(max(1, min(width, height) / 3)), x, y, w - x, h - y)
+      let bend = r * (1 - 0.5522847498)  // control offset for a quarter circle
+      func point(_ dx: CGFloat, _ dy: CGFloat) -> CGPoint {
+        CGPoint(x: x + sx * dx, y: y + sy * dy)
+      }
+      ctx.move(to: CGPoint(x: sx > 0 ? w : 0, y: y))
+      ctx.addLine(to: point(r, 0))
+      ctx.addCurve(to: point(0, r), control1: point(bend, 0), control2: point(0, bend))
+      ctx.addLine(to: CGPoint(x: x, y: sy > 0 ? h : 0))
+      ctx.strokePath()
+    case 0x2571...0x2573:
+      ctx.setLineCap(.square)
+      if c != 0x2571 {
+        ctx.move(to: .zero)
+        ctx.addLine(to: CGPoint(x: w, y: h))
+      }
+      if c != 0x2572 {
+        ctx.move(to: CGPoint(x: w, y: 0))
+        ctx.addLine(to: CGPoint(x: 0, y: h))
+      }
+      ctx.strokePath()
+    default:  // Powerline separators
+      let base: CGFloat = c >= 0xe0b2 ? w : 0
+      let tip = w - base
+      ctx.move(to: CGPoint(x: base, y: 0))
+      ctx.addLine(to: CGPoint(x: tip, y: h / 2))
+      ctx.addLine(to: CGPoint(x: base, y: h))
+      if c % 2 == 0 {
+        ctx.closePath()
+        ctx.fillPath()
+      } else {
+        ctx.setLineCap(.square)
+        ctx.strokePath()
+      }
+    }
+    ctx.flush()
     return true
   }
 }
