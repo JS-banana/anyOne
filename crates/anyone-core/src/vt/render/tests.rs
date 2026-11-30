@@ -198,6 +198,48 @@ fn frame_respects_sync_hold_and_timeout() {
 }
 
 #[test]
+fn frame_error_rolls_back_pending_glyphs_and_slots() {
+    let mut atlas = Atlas::default();
+    atlas.reset(3, 2);
+    assert_eq!(atlas.slot(b"A", 0), Ok(1));
+    assert_eq!(atlas.slot(b"B", 0), Ok(2));
+    assert_eq!(atlas.slot(b"C", ANYONE_CELL_WIDE), Ok(4));
+    atlas.pending.clear(); // Previously published; slot 3 is a row-end hole.
+
+    let mut term = Terminal::new(2, 1).unwrap();
+    term.write(b"XY");
+    let mut cells = [MaybeUninit::uninit(); 3];
+    // Deliberately mismatch the host's width: two glyphs are allocated,
+    // then the third cell fails because the engine only has two columns.
+    term.size.cols = 3;
+    let mut info = AnyoneFrame::default();
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut info),
+        AnyoneRenderError
+    );
+    assert_eq!(info.missing_count, 0);
+    assert!(atlas.pending.is_empty());
+    assert_eq!(atlas.next, 5);
+    assert_eq!(atlas.row_end_holes, [2]);
+    assert!(!atlas.keys[0].contains_key(b"X".as_slice()));
+    assert!(!atlas.keys[0].contains_key(b"Y".as_slice()));
+
+    term.size.cols = 2;
+    term.write(b"\rZ ");
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut info),
+        AnyoneDrawn
+    );
+    assert_eq!(info.missing_count, 1);
+    let glyph = unsafe { &*info.missing };
+    assert_eq!(glyph.slot, 3);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(glyph.text.ptr, glyph.text.len) },
+        b"Z"
+    );
+}
+
+#[test]
 fn atlas_wide_slots_do_not_cross_a_row_and_full_frame_can_retry() {
     let mut atlas = Atlas::default();
     assert_eq!(atlas.reset(3, 2), 1);

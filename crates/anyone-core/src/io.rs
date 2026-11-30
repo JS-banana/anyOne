@@ -98,8 +98,8 @@ struct Shared {
 struct Inbox {
     commands: VecDeque<Command>,
     sessions: HashMap<u64, Access>,
-    // Failed transports can remove a session asynchronously. Pin screens
-    // with outstanding glyph borrows until the caller renders or closes it.
+    // Session-scoped glyph borrows pin active screens. The atlas separately
+    // guards only the latest glyph payload against asynchronous invalidation.
     render_borrows: HashMap<u64, Screen>,
     stopping: bool,
 }
@@ -283,12 +283,10 @@ impl Runtime {
             screen.lock().unwrap().render_frame(&mut atlas, cells, out)
         };
         if out.missing_count != 0 {
-            self.shared
-                .inbox
-                .lock()
-                .unwrap()
-                .render_borrows
-                .insert(id, screen);
+            let mut inbox = self.shared.inbox.lock().unwrap();
+            if !inbox.stopping && inbox.sessions.contains_key(&id) {
+                inbox.render_borrows.insert(id, screen);
+            }
         }
         result
     }
@@ -319,8 +317,9 @@ impl Runtime {
                 inbox.sessions.clear();
                 let _ = self.shared.queue.wake();
             }
-            thread
-                .join()
+            let joined = thread.join();
+            self.shared.inbox.lock().unwrap().render_borrows.clear();
+            joined
                 .map_err(|_| Error::System)?
                 .map_err(|_| Error::System)?;
         }
@@ -661,7 +660,11 @@ impl Session {
         // diagnostic summary, still obeying the summary rate limit.
         self.final_sent = false;
         self.summary_pending |= self.summary.exit.is_some();
-        shared.inbox.lock().unwrap().sessions.remove(&id);
+        {
+            let mut inbox = shared.inbox.lock().unwrap();
+            inbox.sessions.remove(&id);
+            inbox.render_borrows.remove(&id);
+        }
         self.start_close(shared, id);
         // Do not depend on a failed fd/watch for cleanup. Dropping the master
         // removes its filters; the PROC watch (or timed reap) stays active.

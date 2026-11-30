@@ -79,6 +79,8 @@ pub struct AnyoneFrame {
     pub generation: u64,
     /// Borrowed, along with each text, until the next render call for this
     /// ID, explicit session close, or runtime free, whichever occurs first.
+    /// If the transport fails asynchronously, consume before rendering any
+    /// other frame on this runtime.
     pub missing: *const AnyoneMissingGlyph,
     pub missing_count: usize,
 }
@@ -102,6 +104,17 @@ struct Glyph {
 }
 
 #[derive(Default)]
+struct FrameGlyphs {
+    missing: Vec<AnyoneMissingGlyph>,
+    payloads: Vec<Glyph>,
+}
+
+// SAFETY: missing pointers refer to the owned, immutable Arc byte slices
+// in payloads and are read-only while FrameGlyphs has multiple owners.
+unsafe impl Send for FrameGlyphs {}
+unsafe impl Sync for FrameGlyphs {}
+
+#[derive(Default)]
 pub(crate) struct Atlas {
     // Separate maps permit borrowed UTF-8 lookups with no heap key on hits.
     keys: [HashMap<Arc<[u8]>, u32>; 8],
@@ -111,6 +124,9 @@ pub(crate) struct Atlas {
     row_end_holes: Vec<u32>,
     generation: u64,
     pending: Vec<Glyph>,
+    // Protect the most recent consumer against an asynchronous transport
+    // failure, without pinning the entire terminal or its scrollback.
+    published: Option<Arc<FrameGlyphs>>,
 }
 
 impl Atlas {
@@ -130,11 +146,28 @@ impl Atlas {
         self.generation
     }
 
+    fn key(flags: u16) -> usize {
+        (flags & (ANYONE_CELL_BOLD | ANYONE_CELL_ITALIC)) as usize
+            + 4 * usize::from(flags & ANYONE_CELL_WIDE != 0)
+    }
+
+    fn rollback(&mut self, next: u32, pending: usize) {
+        // Undo LIFO hole consumption in reverse; holes created since the
+        // checkpoint are outside the restored frontier and can be dropped.
+        for glyph in self.pending.drain(pending..).rev() {
+            self.keys[Self::key(glyph.flags)].remove(glyph.text.as_ref());
+            let index = glyph.slot - 1;
+            if index < next {
+                self.row_end_holes.push(index);
+            }
+        }
+        self.row_end_holes.retain(|&index| index < next);
+        self.next = next;
+    }
+
     fn slot(&mut self, text: &[u8], flags: u16) -> Result<u32> {
         let wide = flags & ANYONE_CELL_WIDE != 0;
-        let key =
-            (flags & (ANYONE_CELL_BOLD | ANYONE_CELL_ITALIC)) as usize + 4 * usize::from(wide);
-        let map = &mut self.keys[key];
+        let map = &mut self.keys[Self::key(flags)];
         if let Some(&slot) = map.get(text) {
             return Ok(slot);
         }
@@ -238,8 +271,7 @@ pub(super) struct Render {
     cache: Vec<AnyoneRenderCell>,
     scratch: Vec<u8>,
     last: Option<FrameKey>,
-    missing: Vec<AnyoneMissingGlyph>,
-    payloads: Vec<Glyph>,
+    glyphs: Arc<FrameGlyphs>,
 }
 
 impl Render {
@@ -251,8 +283,7 @@ impl Render {
             cache: Vec::new(),
             scratch: Vec::new(),
             last: None,
-            missing: Vec::new(),
-            payloads: Vec::new(),
+            glyphs: Arc::default(),
         };
         #[cfg(not(test))]
         let allocator = ptr::null();
@@ -282,9 +313,6 @@ impl Render {
         cells: &mut [MaybeUninit<AnyoneRenderCell>],
         out: &mut AnyoneFrame,
     ) -> Result<AnyoneRenderResult> {
-        if atlas.generation == 0 {
-            return Err(AnyoneRenderError);
-        }
         let width = usize::from(size.cols);
         let count = width * usize::from(size.rows);
         if cells.len() < count {
@@ -392,11 +420,16 @@ impl Render {
             ptr::copy_nonoverlapping(self.cache.as_ptr(), cells.as_mut_ptr().cast(), count);
         }
         self.last = Some(key);
-        // Don't acknowledge new glyphs on a failed frame. Arc payloads keep
-        // these borrows alive even if the runtime's atlas is reset meanwhile.
-        self.payloads.append(&mut atlas.pending);
-        self.missing
-            .extend(self.payloads.iter().map(|g| AnyoneMissingGlyph {
+        // Publish only on success. The previous consumer has released its
+        // runtime-wide guard before this call, so the vectors can be reused.
+        if atlas.pending.is_empty() {
+            return Ok(AnyoneDrawn);
+        }
+        let glyphs = Arc::get_mut(&mut self.glyphs).unwrap();
+        glyphs.payloads.append(&mut atlas.pending);
+        glyphs
+            .missing
+            .extend(glyphs.payloads.iter().map(|g| AnyoneMissingGlyph {
                 slot: g.slot,
                 flags: g.flags,
                 text: AnyoneText {
@@ -404,10 +437,9 @@ impl Render {
                     len: g.text.len(),
                 },
             }));
-        if !self.missing.is_empty() {
-            out.missing = self.missing.as_ptr();
-            out.missing_count = self.missing.len();
-        }
+        out.missing = glyphs.missing.as_ptr();
+        out.missing_count = glyphs.missing.len();
+        atlas.published = Some(Arc::clone(&self.glyphs));
         Ok(AnyoneDrawn)
     }
 }
@@ -519,12 +551,17 @@ impl Terminal {
         cells: &mut [MaybeUninit<AnyoneRenderCell>],
         out: &mut AnyoneFrame,
     ) -> AnyoneRenderResult {
+        atlas.published = None;
         if let Some(render) = &mut self.render {
-            render.missing.clear();
-            render.payloads.clear();
+            let glyphs = Arc::get_mut(&mut render.glyphs).unwrap();
+            glyphs.missing.clear();
+            glyphs.payloads.clear();
         }
         out.cols = self.size.cols;
         out.rows = self.size.rows;
+        if atlas.generation == 0 {
+            return AnyoneRenderError;
+        }
         if self.receiver().render_held(Instant::now()) {
             return AnyoneUnchanged;
         }
@@ -534,12 +571,16 @@ impl Terminal {
             };
             self.render = Some(render);
         }
+        let checkpoint = (atlas.next, atlas.pending.len());
         let result = self
             .render
             .as_mut()
             .unwrap()
             .frame(self.handle.as_ptr(), self.size, atlas, cells, out)
             .unwrap_or_else(|result| result);
+        if result == AnyoneRenderError {
+            atlas.rollback(checkpoint.0, checkpoint.1);
+        }
         if matches!(result, AnyoneDrawn | AnyoneUnchanged) {
             self.receiver().fallback_pending = false;
         }

@@ -72,7 +72,11 @@ fn main() {
     );
     deadline("fd_lifetime_and_shutdown", fd_lifetime_and_shutdown);
     deadline("replay_through_abi", replay_through_abi);
-    println!("session integration: 13 passed");
+    deadline(
+        "render_rejects_invalid_abi_arguments",
+        render_rejects_invalid_abi_arguments,
+    );
+    println!("session integration: 14 passed");
 }
 
 fn ffi_and_reentry() {
@@ -624,6 +628,53 @@ fn replay_through_abi() {
         let empty = anyone_session_replay(rt.raw, ptr::null(), 0, 12, 2, 8, 16);
         assert_ne!(empty, 0);
         assert_eq!(rt.exited(empty).value, 0);
+    }
+}
+
+fn render_rejects_invalid_abi_arguments() {
+    use AnyoneRenderResult::*;
+    let rt = Runtime::new(false);
+    let id = unsafe { anyone_session_replay(rt.raw, ptr::null(), 0, 1, 1, 8, 16) };
+    assert_ne!(id, 0);
+    let mut frame = AnyoneFrame::default();
+    let mut cells = [AnyoneRenderCell::default(); 2];
+    let capacity = std::mem::size_of::<AnyoneRenderCell>();
+    let cells = cells.as_mut_ptr();
+    unsafe {
+        assert_eq!(
+            anyone_render_frame(rt.raw, id, cells, capacity, &mut frame),
+            AnyoneRenderError
+        );
+        assert_eq!(anyone_glyphs_reset(rt.raw, 16, 2), 1);
+        assert_eq!(
+            anyone_render_frame(ptr::null(), id, cells, capacity, &mut frame),
+            AnyoneRenderError
+        );
+        assert_eq!(
+            anyone_render_frame(rt.raw, id, cells, capacity, ptr::null_mut()),
+            AnyoneRenderError
+        );
+        assert_eq!(
+            anyone_render_frame(rt.raw, id, ptr::null_mut(), capacity, &mut frame),
+            AnyoneRenderError
+        );
+        let misaligned_out = ptr::from_mut(&mut frame).wrapping_byte_add(1);
+        assert_eq!(
+            anyone_render_frame(rt.raw, id, cells, capacity, misaligned_out),
+            AnyoneRenderError
+        );
+        assert_eq!(
+            anyone_render_frame(rt.raw, id, cells.wrapping_byte_add(1), capacity, &mut frame),
+            AnyoneRenderError
+        );
+        assert_eq!(
+            anyone_render_frame(rt.raw, id, ptr::null_mut(), 0, &mut frame),
+            AnyoneBufferTooSmall
+        );
+        assert_eq!(
+            anyone_render_frame(rt.raw, id, cells, capacity, &mut frame),
+            AnyoneDrawn
+        );
     }
 }
 

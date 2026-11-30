@@ -267,6 +267,8 @@ typedef struct {
   /**
    * Borrowed, along with each text, until the next render call for this
    * ID, explicit session close, or runtime free, whichever occurs first.
+   * If the transport fails asynchronously, consume before rendering any
+   * other frame on this runtime.
    */
   const AnyoneMissingGlyph *missing;
   size_t missing_count;
@@ -425,6 +427,7 @@ uint64_t anyone_glyphs_reset(const AnyoneRuntime *rt, uint16_t slots_per_row, ui
  * Call off the main thread. Only Drawn writes cells; BufferTooSmall supplies
  * the required dimensions in out. Unchanged during a synchronized-output
  * hold supplies dimensions only. AtlasFull requires an atlas reset and retry.
+ * Invalid pointers or an uninitialized atlas return AnyoneRenderError.
  *
  * # Safety
  * Pass a live runtime or NULL. out and cells are exclusive, aligned,

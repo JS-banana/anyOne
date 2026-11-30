@@ -700,6 +700,7 @@ pub unsafe extern "C" fn anyone_glyphs_reset(
 /// Call off the main thread. Only Drawn writes cells; BufferTooSmall supplies
 /// the required dimensions in out. Unchanged during a synchronized-output
 /// hold supplies dimensions only. AtlasFull requires an atlas reset and retry.
+/// Invalid pointers or an uninitialized atlas return AnyoneRenderError.
 ///
 /// # Safety
 /// Pass a live runtime or NULL. out and cells are exclusive, aligned,
@@ -727,11 +728,13 @@ pub unsafe extern "C" fn anyone_render_frame(
         let Ok(rt) = (unsafe { runtime(rt) }) else {
             return AnyoneRenderError;
         };
+        if !cells.is_aligned() {
+            return AnyoneRenderError;
+        }
         let cells = if capacity_bytes == 0 {
             &mut []
         } else {
             if cells.is_null()
-                || !cells.is_aligned()
                 || capacity_bytes > isize::MAX as usize
                 || cells.addr().checked_add(capacity_bytes).is_none()
             {

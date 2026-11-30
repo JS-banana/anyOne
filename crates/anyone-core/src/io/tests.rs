@@ -61,6 +61,24 @@ fn kevent_failure_is_session_local() {
         thread: Mutex::new(Some(thread)),
     };
     started.recv_timeout(Duration::from_secs(3)).unwrap();
+    let failed_screen = rt.screen(1).unwrap();
+    failed_screen.lock().unwrap().write(b"Z");
+    rt.reset_glyphs(32, 8);
+    let mut frame = AnyoneFrame::default();
+    let mut cells = vec![MaybeUninit::uninit(); usize::from(SIZE.cols) * usize::from(SIZE.rows)];
+    assert_eq!(
+        rt.render_frame(1, &mut cells, &mut frame),
+        AnyoneRenderResult::AnyoneDrawn
+    );
+    assert_eq!(frame.missing_count, 1);
+    assert!(
+        rt.shared
+            .inbox
+            .lock()
+            .unwrap()
+            .render_borrows
+            .contains_key(&1)
+    );
     rt.write(1, b"do not reach the PTY\n").unwrap();
     rt.write(2, b"ok\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -77,9 +95,57 @@ fn kevent_failure_is_session_local() {
         ]
     );
     assert_eq!(rt.screen_text(1), Err(Error::Unknown));
+    assert!(rt.shared.inbox.lock().unwrap().render_borrows.is_empty());
     assert!(rt.screen_text(2).unwrap().contains("still running"));
     assert_child_reaped(pid);
     rt.shutdown().unwrap();
+    assert_eq!(Arc::strong_count(&failed_screen), 1);
+    drop(failed_screen);
+    // SAFETY: although the VT is gone, the latest glyph payload is guarded
+    // by the atlas until the next frame or runtime free.
+    let text = unsafe { (*frame.missing).text };
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(text.ptr, text.len) },
+        b"Z"
+    );
+}
+
+#[test]
+fn concurrent_close_does_not_reinsert_render_borrow() {
+    let rt = Runtime::new(Box::new(|_, _| {})).unwrap();
+    let id = rt.replay(b"", SIZE).unwrap();
+    let screen = rt.screen(id).unwrap();
+    screen.lock().unwrap().write(b"Z");
+    rt.reset_glyphs(32, 8);
+    thread::scope(|scope| {
+        // Block flattening after the render thread acquires its Screen Arc.
+        let atlas = rt.shared.atlas.lock().unwrap();
+        let initial = Arc::strong_count(&screen);
+        let draw = scope.spawn(|| {
+            let mut frame = AnyoneFrame::default();
+            let mut cells =
+                vec![MaybeUninit::uninit(); usize::from(SIZE.cols) * usize::from(SIZE.rows)];
+            assert_eq!(
+                rt.render_frame(id, &mut cells, &mut frame),
+                AnyoneRenderResult::AnyoneDrawn
+            );
+            assert_eq!(frame.missing_count, 1);
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Arc::strong_count(&screen) == initial {
+            assert!(
+                Instant::now() < deadline,
+                "render failed to reach the atlas lock"
+            );
+            thread::yield_now();
+        }
+        rt.close(id).unwrap();
+        drop(atlas);
+        draw.join().unwrap();
+    });
+    assert!(rt.shared.inbox.lock().unwrap().render_borrows.is_empty());
+    rt.shutdown().unwrap();
+    assert_eq!(Arc::strong_count(&screen), 1);
 }
 
 #[test]

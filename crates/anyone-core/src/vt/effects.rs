@@ -88,7 +88,7 @@ impl Receiver {
             && !self.fallback_pending
             && self
                 .held_since
-                .is_some_and(|start| now - start < super::HOLD_LIMIT)
+                .is_some_and(|start| now.saturating_duration_since(start) < super::HOLD_LIMIT)
     }
 }
 
