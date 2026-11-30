@@ -2,7 +2,7 @@
 
 原则：**先把核心打通，再打磨体验**。每个阶段都要通过真实验收才进入下一阶段。架构细节以 [03](03-architecture-spec.md) 为准。
 
-> **当前进度（2026-11-30）**：方向和技术栈已定（[ADR-0005](adr/0005-native-terminal-host-and-cli-native-delegation.md)、[ADR-0006](adr/0006-swift-shell-rust-core-and-pty-host.md)）。旧方案（v0.6 协议控制面）的文档和 Phase 0 代码已清理，备份在 `.tmp/archive/control-plane-v0.6-20261130.tar.gz`。下面的执行计划**已于 2026-11-30 经用户确认**。S1、S2、S4 已于当天完成，结论写回了 03（摘要见下面的"开工前验证"）；下一步是 S3。
+> **当前进度（2026-11-30）**：方向和技术栈已定（[ADR-0005](adr/0005-native-terminal-host-and-cli-native-delegation.md)、[ADR-0006](adr/0006-swift-shell-rust-core-and-pty-host.md)）。旧方案（v0.6 协议控制面）的文档和 Phase 0 代码已清理，备份在 `.tmp/archive/control-plane-v0.6-20261130.tar.gz`。下面的执行计划**已于 2026-11-30 经用户确认**。S1、S2、S4 已于当天完成，结论写回了 03（摘要见下面的"开工前验证"）；随后用户确认调整顺序：**先做 M0 的壳**，S3 拆开处理（见 05 Q-09）。
 
 ---
 
@@ -17,8 +17,9 @@
 | 1 | **S1** ✅ | VT 引擎与构建链 spike | pi | sol · xhigh | 主控 |
 | 1′ | **S2** ✅ | 实测四家 CLI 的信号与身份（与 S1 并行） | 主控 | — | — |
 | 1″ | **S4** ✅ | 实测冷启动与环境水合（与 S1 并行） | 主控 | — | — |
-| 2 | **S3** | AppKit 输入与粘贴演示 | pi | sol · high | 主控；**用户试用约 5 分钟**（中文输入、截图粘贴） |
-| 3 | **M0** | 工程骨架 | pi | sol · high | 主控 |
+| 2 | **M0** | 工程骨架：能从 Finder 打开的空壳 | pi | sol · high | 主控（看界面截图） |
+| 2′ | **S3a** | 实测截图粘贴在各家 CLI 里的路由方式（与 M0 并行） | 主控 | — | — |
+| — | ~~S3~~ | 拆开：截图粘贴改为主控实测（S3a）；中文输入法并入 M1-c，在真实终端视图上验收 | — | — | — |
 | 4 | **M1-a** | 核心：`vt`、`io`、`osc`、进程内 PTY、FFI | pi | sol · xhigh | 主控 + Neon 代码审查 |
 | 5 | **M1-b** | Metal 渲染器 + 离屏渲染入口 | pi | sol · xhigh | 主控看 PNG + Neon 对照原型图 |
 | 6 | **M1-c** | 输入：键盘、输入法、粘贴、拖拽、选择、滚动、鼠标 | pi | sol · high | 主控；**用户试用** |
@@ -35,7 +36,7 @@
   4. 需要时让 Neon 审查，最多 2 轮；
   5. 主控推送 `wo/<wo>` 分支并开 PR，正文写明目标、验证结果和审查结论；确认无误后用 merge commit 合并，并删除远端分支；
   6. 同步本地 `main`，清理 worktree。
-- spike（S1、S3）的代码不合入 `main`，结论由主控写回 03 和本文。分支保留到 M1 结束，作为参考。
+- spike（S1）的代码不合入 `main`，结论由主控写回 03 和本文。分支保留到 M1 结束，作为参考。
 - S2 录下的字节流夹具先放在 `.tmp/fixtures/`（不入库），等 M0 建立后由 M1-a 引入测试。**夹具入库前要脱敏**，去掉账号、邮箱和本机路径。
 
 ### 前置条件
@@ -80,17 +81,18 @@
 ## M0：工程骨架（约 2 天）
 
 - libghostty-vt 获取脚本：沿用 S1 的 B 链（官方 xcframework 静态库，固定版本和 sha256），参考 `wo/s1-vt` 分支的 `spikes/s1-vt/scripts/fetch-ghostty-vt.sh`；CI 缓存这个产物。
-- Cargo workspace（`crates/anyone-core`、`crates/anyoned`）+ macOS 外壳工程（`apps/macos`；用 Xcode 工程还是 SwiftPM 加打包脚本，由 M0 派活单定，原则是对 Agent 友好、不引入多余工具）；Xcode 构建阶段调用 `scripts/` 编译 Rust 静态库，并用 cbindgen 生成头文件。
-- 环境水合与缓存；SQLite 初始化（WAL、`foreign_keys=ON`）；`ANYONE_HOME` 测试隔离。
-- 离屏渲染入口 `anyOne --render-fixture … --out x.png` 的骨架。
-- GitHub Actions（macOS runner）：PR 上自动跑格式、lint、测试和构建。
-- 统一的验证命令（写入 AGENTS.md §4）：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`，以及 `xcodebuild … test`。
-- **验收**：一条脚本完成 Rust 加 Swift 的全量构建和测试；从 Finder 启动空壳 < 200ms，能识别本机的 CLI。
+- Cargo workspace（M0 只建 `crates/anyone-core`，`anyoned` 在 M2 建）+ macOS 外壳（`apps/macos`，SwiftPM 包加 `scripts/bundle-app.sh` 打包，D-15）；由脚本先编译 Rust 静态库，用 cbindgen 生成头文件，再构建 Swift。
+- 核心链接 libghostty-vt，提供一个自检，证明 Zig 构建的 C 库、Rust 静态库和 Swift App 三者链接打通。
+- 环境水合与缓存（03 §4.3）、CLI 识别；`ANYONE_HOME` 测试隔离。SQLite 推迟到 M2-b 建表时再做。
+- 窗口骨架：左栏、主区、顶栏按原型图占位，主区显示识别到的 CLI。界面截图入口 `--snapshot-ui --out x.png` 供主控看图验收；`--render-fixture` 在 M1-b 随渲染器一起做。
+- GitHub Actions（macOS runner）：PR 上自动跑 `scripts/check.sh`。
+- 统一的验证命令：`scripts/check.sh`（写入 AGENTS.md §4）。
+- **验收**：`scripts/check.sh` 一条命令完成 Rust 加 Swift 的全量构建和测试；用 `open` 启动（与 Finder 相同的 LaunchServices 路径），首帧 < 200ms，能识别本机的 CLI。
 
 ## M1：单会话原生终端（约 4~5 天）
 
 - VT 引擎、`io` 事件循环、`osc` 预扫描（先做 7501 应答和标题）、FFI 渲染通路、Metal 双图集、方框和块字符的程序化绘制。
-- 键盘和输入法、bracketed paste、图片粘贴路由、拖拽路径转义、选择复制、回滚、鼠标上报、DECSET 2026 同步输出。
+- 键盘和输入法（含原 S3 的中文拼音预编辑、候选窗位置验证）、bracketed paste、图片粘贴路由（按 S3a 的实测结论）、拖拽路径转义、选择复制、回滚、鼠标上报、DECSET 2026 同步输出。
 - 本阶段 PTY 在进程内运行。
 - **验收**：
   - 在一个窗口里流畅运行 `claude`、`codex`、`agy`，确认这些都正常：真彩色、中英文混排对齐、`Shift+Enter` 换行、`Esc` 取消、截图粘贴、中文输入；

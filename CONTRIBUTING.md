@@ -8,8 +8,8 @@
 anyOne/
 ├── crates/
 │   ├── anyone-core/     # Rust 核心：会话、VT、IO、状态、存储、FFI（lib + staticlib）
-│   └── anyoned/         # 薄 PTY 宿主守护进程（bin + 协议帧 lib），不依赖 anyone-core
-├── apps/macos/          # Swift 外壳（Xcode 工程）：窗口、输入、Metal 渲染
+│   └── anyoned/         # （M2）薄 PTY 宿主守护进程（bin + 协议帧 lib），不依赖 anyone-core
+├── apps/macos/          # Swift 外壳（SwiftPM 包）：窗口、输入、Metal 渲染
 ├── scripts/             # 构建脚本、仓库脚本（提交信息校验等）
 ├── docs/                # 权威文档（单一真相源）
 ├── .githooks/           # Git hooks
@@ -17,7 +17,7 @@ anyOne/
 ```
 
 - 文件命名：Rust 用 `snake_case.rs`，Swift 用 `PascalCase.swift`，文档用有序前缀或 `kebab-case.md`。
-- 测试：Rust 单元测试就近放在 `#[cfg(test)]` 里，集成测试放在 crate 的 `tests/` 下；Swift 测试放在 Xcode 的测试 target 里。真实 CLI 录下来的字节流夹具放在 `crates/anyone-core/tests/fixtures/`。
+- 测试：Rust 单元测试就近放在 `#[cfg(test)]` 里，集成测试放在 crate 的 `tests/` 下；Swift 测试放在 SwiftPM 的测试 target 里。真实 CLI 录下来的字节流夹具放在 `crates/anyone-core/tests/fixtures/`。
 
 ## 2. 工具链与格式
 
@@ -32,7 +32,7 @@ anyOne/
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-xcodebuild -project apps/macos/anyOne.xcodeproj -scheme anyOne test
+scripts/check.sh   # M0 建立：以上三条 + swift format lint、swift build/test、打包 anyOne.app
 ```
 
 ## 3. Git 分支与提交
