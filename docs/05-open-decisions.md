@@ -41,6 +41,7 @@
 | **D-13** | 研发分工：Claude Code 主控（规划、写派活单、验收、实测，不写产品代码）；**pi（`openai-codex/gpt-6.2-sol`）开发**（2026-11-30 起，用户的 Codex 订阅到期）；agy Neon 做独立审查，Carbon 做方案咨询 | [AGENTS.md §5](../AGENTS.md) |
 | **D-14** | 代码托管：GitHub 公开仓库 `anyOne`，MIT 许可。`main` 只通过 PR 合入（仓库规则禁止直接推送）。推送、开 PR、合并都由主控执行，开发 Agent 不推送 | [AGENTS.md §5](../AGENTS.md)、[CONTRIBUTING §3](../CONTRIBUTING.md) |
 | **D-15** | macOS 外壳用 **SwiftPM 包 + 打包脚本**，不用 Xcode 工程；统一入口 `scripts/check.sh`。主控 2026-11-30 定（可回退） | [03 §2.1](03-architecture-spec.md) |
+| **D-16** | 终端效果（7501、查询应答、标题、通知、BEL、OSC 52、同步输出）**全部走 libghostty-vt 1.0.2 的回调**，不自写字节预扫描；03 原来的 `osc` 模块取消。Kitty 图形协议在渲染器支持前关闭。主控 2026-12-01 定（可回退：引擎回调不够用时再加预扫描） | [03 §2.2](03-architecture-spec.md)；实测：S2 四家 20 段录制回放与录制时间线逐条一致 |
 
 ---
 
