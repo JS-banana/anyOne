@@ -1,0 +1,3 @@
+import AnyOneApp
+
+AnyOneApplication.run()

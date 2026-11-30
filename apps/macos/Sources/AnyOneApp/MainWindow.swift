@@ -1,0 +1,171 @@
+import AppKit
+
+@MainActor
+final class MainWindow {
+  let window: NSWindow
+  private let rowLabels: [NSTextField]
+  private let status: NSTextField
+
+  init(size: NSSize, version: String) {
+    let content = NSViewController()
+    let root = Self.pane(color: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.14, alpha: 1))
+    content.view = root
+
+    let split = NSSplitViewController()
+    split.splitView.isVertical = true
+    split.splitView.dividerStyle = .thin
+    let sidebar = NSSplitViewItem(sidebarWithViewController: Self.sidebar(version: version))
+    sidebar.canCollapse = true
+    sidebar.minimumThickness = 220
+    sidebar.maximumThickness = 380
+    sidebar.preferredThicknessFraction = min(300 / size.width, 0.45)
+    split.addSplitViewItem(sidebar)
+
+    let welcome = NSViewController()
+    welcome.view = Self.pane(color: NSColor(srgbRed: 0.09, green: 0.10, blue: 0.13, alpha: 1))
+    status = Self.label("", size: 13, color: .secondaryLabelColor)
+    rowLabels = WelcomeState.kinds.map { _ in Self.label("", size: 14) }
+    let rows = zip(WelcomeState.kinds, rowLabels).map { kind, value in
+      let name = Self.label(kind, size: 14, weight: .semibold)
+      name.widthAnchor.constraint(equalToConstant: 72).isActive = true
+      value.lineBreakMode = .byTruncatingMiddle
+      value.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      let row = NSStackView(views: [name, value])
+      row.alignment = .firstBaseline
+      row.spacing = 12
+      return row
+    }
+    let heading = Self.label("欢迎使用 anyOne", size: 28, weight: .semibold)
+    let subheading = Self.label("Agent 命令行工具", size: 14, color: .secondaryLabelColor)
+    let panel = Self.stack([heading, subheading] + rows + [status], spacing: 12)
+    panel.setCustomSpacing(26, after: subheading)
+    if let last = rows.last {
+      panel.setCustomSpacing(24, after: last)
+    }
+    welcome.view.addSubview(panel)
+    NSLayoutConstraint.activate(
+      [
+        panel.topAnchor.constraint(equalTo: welcome.view.topAnchor, constant: 48),
+        panel.leadingAnchor.constraint(equalTo: welcome.view.leadingAnchor, constant: 36),
+        panel.trailingAnchor.constraint(equalTo: welcome.view.trailingAnchor, constant: -36),
+        // Let all rows use the available width so long paths truncate rather than disappear.
+      ] + rows.map { $0.widthAnchor.constraint(equalTo: panel.widthAnchor) })
+    split.addSplitViewItem(NSSplitViewItem(viewController: welcome))
+
+    let topBar = Self.pane(color: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1))
+    let appName = Self.label("anyOne", size: 13, weight: .semibold)
+    appName.translatesAutoresizingMaskIntoConstraints = false
+    let toggle = NSButton(
+      title: "侧栏", target: split, action: #selector(NSSplitViewController.toggleSidebar(_:)))
+    toggle.bezelStyle = .inline
+    toggle.translatesAutoresizingMaskIntoConstraints = false
+    topBar.addSubview(toggle)
+    topBar.addSubview(appName)
+    content.addChild(split)
+    root.addSubview(topBar)
+    root.addSubview(split.view)
+    topBar.translatesAutoresizingMaskIntoConstraints = false
+    split.view.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+      topBar.topAnchor.constraint(equalTo: root.topAnchor),
+      topBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+      topBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+      topBar.heightAnchor.constraint(equalToConstant: 46),
+      toggle.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 86),
+      toggle.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+      appName.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
+      appName.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+      split.view.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+      split.view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+      split.view.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+      split.view.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+    ])
+
+    window = NSWindow(
+      contentRect: NSRect(origin: .zero, size: size),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      backing: .buffered, defer: false)
+    window.title = "anyOne"
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
+    window.appearance = NSAppearance(named: .darkAqua)
+    window.isReleasedWhenClosed = false
+    window.contentViewController = content
+    window.setContentSize(size)
+    root.layoutSubtreeIfNeeded()
+    split.splitView.setPosition(min(300, size.width * 0.45), ofDividerAt: 0)
+    update(WelcomeState())
+  }
+
+  func update(_ state: WelcomeState) {
+    for (label, text) in zip(rowLabels, state.rows) {
+      label.stringValue = text
+    }
+    status.stringValue = state.phase.text
+  }
+
+  func snapshot() -> Data? {
+    guard let view = window.contentView else { return nil }
+    view.layoutSubtreeIfNeeded()
+    guard
+      let bitmap = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width),
+        pixelsHigh: Int(view.bounds.height),
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0, bitsPerPixel: 0
+      )
+    else { return nil }
+    bitmap.size = view.bounds.size
+    view.cacheDisplay(in: view.bounds, to: bitmap)
+    return bitmap.representation(using: .png, properties: [:])
+  }
+
+  private static func sidebar(version: String) -> NSViewController {
+    let controller = NSViewController()
+    let view = pane(color: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1))
+    controller.view = view
+    let name = label("anyOne", size: 21, weight: .semibold)
+    let versionLabel = label("版本 \(version)", size: 12, color: .secondaryLabelColor)
+    let projects = label("当前项目 0", size: 13, weight: .semibold)
+    let empty = label("还没有会话", size: 13, color: .secondaryLabelColor)
+    let labels = stack([name, versionLabel, projects, empty], spacing: 8)
+    labels.setCustomSpacing(26, after: versionLabel)
+    let footer = label("0 运行中", size: 12, color: .secondaryLabelColor)
+    footer.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(labels)
+    view.addSubview(footer)
+    NSLayoutConstraint.activate([
+      labels.topAnchor.constraint(equalTo: view.topAnchor, constant: 24),
+      labels.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+      footer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -18),
+      footer.leadingAnchor.constraint(equalTo: labels.leadingAnchor),
+    ])
+    return controller
+  }
+
+  private static func pane(color: NSColor) -> NSView {
+    let view = NSView()
+    view.wantsLayer = true
+    view.layer?.backgroundColor = color.cgColor
+    return view
+  }
+
+  private static func label(
+    _ text: String, size: CGFloat, weight: NSFont.Weight = .regular, color: NSColor = .labelColor
+  ) -> NSTextField {
+    let label = NSTextField(labelWithString: text)
+    label.font = .systemFont(ofSize: size, weight: weight)
+    label.textColor = color
+    return label
+  }
+
+  private static func stack(_ views: [NSView], spacing: CGFloat) -> NSStackView {
+    let stack = NSStackView(views: views)
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = spacing
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    return stack
+  }
+}
