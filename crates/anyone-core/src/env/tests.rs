@@ -230,10 +230,14 @@ fn node_bonus_selects_and_remembers_interactive_shell() {
 fn timeout_kills_the_whole_group_even_if_the_leader_exited() {
     let f = Fixture::new();
     f.script("/bin/sleep 60 &\nprintf '%s %s\\n' \"$$\" \"$!\" > \"$CALLS\"\nexit 0\n");
-    let result = run_shell(&f.shell, Mode::Login, &f.vars(), Duration::from_millis(500));
+    // The timeout includes shell startup; allow time to record the PIDs under load.
+    assert_eq!(
+        run_shell(&f.shell, Mode::Login, &f.vars(), Duration::from_secs(2)),
+        Err(Error::Timeout),
+    );
     let deadline = Instant::now() + Duration::from_secs(2);
     let pids: Vec<c_int> = fs::read_to_string(&f.calls)
-        .unwrap()
+        .expect("timed-out shell did not record its process IDs")
         .split_whitespace()
         .map(|s| s.parse().unwrap())
         .collect();
@@ -255,7 +259,6 @@ fn timeout_kills_the_whole_group_even_if_the_leader_exited() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    assert_eq!(result, Err(Error::Timeout));
 }
 
 #[test]
