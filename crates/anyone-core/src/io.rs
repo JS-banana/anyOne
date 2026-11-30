@@ -9,7 +9,7 @@ mod tests;
 
 use crate::{
     env,
-    pty::{CLOSE_GRACE, Closing, Exit, Pty, Size, SpawnError},
+    pty::{CLOSE_GRACE, Closing, Exit, Pty, Size, SpawnCommand, SpawnError},
     vt::{Effects, Notification, ProgramStatus, Terminal},
 };
 use kqueue::{Queue, event};
@@ -99,7 +99,7 @@ struct Inbox {
 }
 
 enum Command {
-    Spawn(Spawn, mpsc::SyncSender<Result<Spawned, Error>>),
+    Spawn(SpawnCommand, Size, mpsc::SyncSender<Result<Spawned, Error>>),
     Write(u64, Vec<u8>),
     Resize(u64, Size),
     Visible(u64, bool),
@@ -165,9 +165,12 @@ impl Runtime {
         if !spec.size.valid() {
             return Err(Error::Invalid);
         }
+        let command = SpawnCommand::prepare(&spec.argv, &spec.cwd).ok_or(Error::Invalid)?;
         let (send, recv) = mpsc::sync_channel(1);
         self.submit(|inbox| {
-            inbox.commands.push_back(Command::Spawn(spec, send));
+            inbox
+                .commands
+                .push_back(Command::Spawn(command, spec.size, send));
             Ok(())
         })?;
         recv.recv().map_err(|_| Error::Stopped)?
@@ -721,17 +724,16 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn spawn(&mut self, spec: Spawn) -> Result<Spawned, Error> {
+    fn spawn(&mut self, command: SpawnCommand, size: Size) -> Result<Spawned, Error> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(Error::System)?;
         let uuid = uuid()?;
         let vars = env::launch_environment(std::str::from_utf8(&uuid).unwrap());
-        let size = spec.size;
         let mut screen = Terminal::new(size.cols, size.rows).ok_or(Error::System)?;
         if !screen.resize(size.cols, size.rows, size.cell_w.into(), size.cell_h.into()) {
             return Err(Error::System);
         }
-        let pty = Pty::spawn(&spec.argv, &spec.cwd, size, &vars).map_err(|error| match error {
+        let pty = Pty::spawn(command, size, &vars).map_err(|error| match error {
             SpawnError::Invalid => Error::Invalid,
             SpawnError::System => Error::System,
         })?;
@@ -858,11 +860,11 @@ impl<'a> Driver<'a> {
 
     fn command(&mut self, cmd: Command, stopping: bool) {
         match cmd {
-            Command::Spawn(spec, reply) => {
+            Command::Spawn(command, size, reply) => {
                 let _ = reply.send(if stopping {
                     Err(Error::Stopped)
                 } else {
-                    self.spawn(spec)
+                    self.spawn(command, size)
                 });
             }
             Command::Write(id, bytes) => {

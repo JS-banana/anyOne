@@ -11,9 +11,13 @@ fn close_escalates_even_after_root_exits() {
         } else {
             "trap '' HUP TERM; /bin/sleep 8 & printf 'ready\\n'; exit 17"
         };
-        let mut pty = Pty::spawn(
+        let command = SpawnCommand::prepare(
             &["/bin/sh".into(), "-c".into(), script.into()],
             Path::new("/tmp"),
+        )
+        .unwrap();
+        let mut pty = Pty::spawn(
+            command,
             Size {
                 cols: 80,
                 rows: 24,

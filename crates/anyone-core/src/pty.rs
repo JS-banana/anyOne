@@ -73,6 +73,35 @@ impl From<io::Error> for SpawnError {
     }
 }
 
+/// Validate filesystem paths and prepare C strings on the calling thread,
+/// before work is handed to the IO thread.
+pub(crate) struct SpawnCommand {
+    argv: Vec<CString>,
+    cwd: CString,
+}
+
+impl SpawnCommand {
+    pub fn prepare(argv: &[OsString], cwd: &Path) -> Option<Self> {
+        let path = Path::new(argv.first()?);
+        if !path.is_absolute() || !path.is_file() || !cwd.is_absolute() || !cwd.is_dir() {
+            return None;
+        }
+        let argv: Vec<_> = argv
+            .iter()
+            .map(|s| CString::new(s.as_bytes()))
+            .collect::<Result<_, _>>()
+            .ok()?;
+        // SAFETY: argv is nonempty and argv[0] is a live C string.
+        if unsafe { libc::access(argv[0].as_ptr(), libc::X_OK) } != 0 {
+            return None;
+        }
+        Some(Self {
+            argv,
+            cwd: CString::new(cwd.as_os_str().as_bytes()).ok()?,
+        })
+    }
+}
+
 // The spawn APIs return errno directly rather than setting it.
 fn spawn_result(code: c_int) -> io::Result<()> {
     if code == 0 {
@@ -174,31 +203,11 @@ fn spawn_child(
 
 impl Pty {
     pub fn spawn(
-        argv: &[OsString],
-        cwd: &Path,
+        command: SpawnCommand,
         size: Size,
         vars: &[(OsString, OsString)],
     ) -> Result<Self, SpawnError> {
         let invalid = || SpawnError::Invalid;
-        let path = Path::new(argv.first().ok_or_else(invalid)?);
-        if !path.is_absolute()
-            || !path.is_file()
-            || !cwd.is_absolute()
-            || !cwd.is_dir()
-            || !size.valid()
-        {
-            return Err(invalid());
-        }
-        let argv: Vec<_> = argv
-            .iter()
-            .map(|s| CString::new(s.as_bytes()))
-            .collect::<Result<_, _>>()
-            .map_err(|_| invalid())?;
-        // SAFETY: argv[0] is a C string and is checked before spawning.
-        if unsafe { libc::access(argv[0].as_ptr(), libc::X_OK) } != 0 {
-            return Err(invalid());
-        }
-        let cwd = CString::new(cwd.as_os_str().as_bytes()).map_err(|_| invalid())?;
         let env: Vec<_> = vars
             .iter()
             .map(|(key, value)| {
@@ -243,7 +252,7 @@ impl Pty {
             (path, OwnedFd::from_raw_fd(seed))
         };
         apply_size(master.as_raw_fd(), size)?;
-        let pid = spawn_child(path, &cwd, &argv, &env)?;
+        let pid = spawn_child(path, &command.cwd, &command.argv, &env)?;
         drop(seed);
         Ok(Self {
             master: Some(master),

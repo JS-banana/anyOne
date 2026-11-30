@@ -12,13 +12,12 @@ const SIZE: Size = Size {
 fn shell(script: &str) -> Pty {
     // Supply an explicit environment: unit tests must not mutate the process
     // environment or read the real ANYONE_HOME concurrently with other tests.
-    Pty::spawn(
+    let command = SpawnCommand::prepare(
         &["/bin/sh".into(), "-c".into(), script.into()],
         Path::new("/tmp"),
-        SIZE,
-        &[],
     )
-    .unwrap()
+    .unwrap();
+    Pty::spawn(command, SIZE, &[]).unwrap()
 }
 
 fn screen() -> Terminal {
@@ -103,6 +102,32 @@ fn attach_rejects_failed_registration_and_reaps_child() {
     }
     shared.inbox.lock().unwrap().stopping = true;
     driver.run().unwrap();
+}
+
+#[test]
+fn invalid_spawn_is_rejected_before_dispatch() {
+    let rt = Runtime::new(Box::new(|_, _| {})).unwrap();
+    rt.shutdown().unwrap();
+    let run = |argv: &[&str], cwd: &str| {
+        rt.spawn(Spawn {
+            argv: argv.iter().map(OsString::from).collect(),
+            cwd: cwd.into(),
+            size: SIZE,
+        })
+        .err()
+    };
+    let not_executable = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+    for (argv, cwd) in [
+        (&[][..], "/tmp"),
+        (&["bin/sh"][..], "/tmp"),
+        (&["/dev/null"][..], "/tmp"),
+        (&[not_executable.path().to_str().unwrap()][..], "/tmp"),
+        (&["/bin/sh"][..], "relative"),
+        (&["/bin/sh"][..], "/dev/null"),
+    ] {
+        assert_eq!(run(argv, cwd), Some(Error::Invalid));
+    }
+    assert_eq!(run(&["/bin/sh"], "/tmp"), Some(Error::Stopped));
 }
 
 fn assert_child_reaped(pid: libc::pid_t) {
