@@ -279,7 +279,7 @@ struct Session {
     write_enabled: bool,
     write_closed: bool,
     eof: bool,
-    read_ready: bool,
+    read_in_batch: bool,
     read_drained: bool,
     root_exit: RootExit,
     closing: Option<Closing>,
@@ -310,7 +310,7 @@ impl Session {
             write_enabled: false,
             write_closed: false,
             eof: false,
-            read_ready: false,
+            read_in_batch: false,
             read_drained: false,
             root_exit: RootExit::Running,
             closing: None,
@@ -412,7 +412,6 @@ impl Session {
     }
 
     fn read(&mut self, shared: &Shared, id: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.read_ready = false;
         let Some(fd) = self.pty.master().filter(|_| !self.eof) else {
             return Ok(());
         };
@@ -629,9 +628,11 @@ impl Session {
                 self.read_drained = false;
             }
         }
-        // READ + NOTE_EXIT in the same batch must share one 64 KiB budget.
-        // Even without a READ event, try once after exit to observe EAGAIN.
-        if (self.read_ready || self.needs_drain()) && self.read(shared, id, input).is_err() {
+        // Each round starts with the previous kevent batch. READ and the
+        // forced exit drain share that round's 64 KiB budget. If READ ran
+        // before NOTE_EXIT, the following round takes a fresh drain probe.
+        let read_already = mem::take(&mut self.read_in_batch);
+        if !read_already && self.needs_drain() && self.read(shared, id, input).is_err() {
             self.fail(shared, id);
         }
         if (self.eof || self.read_drained)
@@ -841,7 +842,12 @@ impl<'a> Driver<'a> {
                     continue;
                 }
                 match ev.filter {
-                    libc::EVFILT_READ => s.read_ready = true,
+                    libc::EVFILT_READ if !s.read_in_batch => {
+                        s.read_in_batch = true;
+                        if s.read(self.shared, id, &mut input).is_err() {
+                            s.fail(self.shared, id);
+                        }
+                    }
                     libc::EVFILT_WRITE => {
                         if s.flush(self.shared, id).is_err() {
                             s.fail(self.shared, id);
