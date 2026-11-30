@@ -1,4 +1,5 @@
 import CAnyoneCore
+import CoreGraphics
 import Foundation
 import Metal
 import Testing
@@ -238,6 +239,38 @@ struct TerminalRenderTests {
         #expect(edge == 0, "Clipped glyph: \(text)")
       }
     }.value
+  }
+
+  @Test func unscaledFallbackKeepsItsBaselineNearTheSlotEdge() throws {
+    let fonts = TerminalFonts(scale: 2)
+    let height = fonts.metrics.height
+    func ink(_ width: Int) throws -> [(Int, Int, UInt8)] {
+      var pixels = [UInt8](repeating: 0, count: width * height * 4)
+      try pixels.withUnsafeMutableBytes { bytes in
+        let context = try #require(
+          CGContext(
+            data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              | CGBitmapInfo.byteOrder32Big.rawValue))
+        _ = fonts.draw("✖", flags: 0, in: context, pixelWidth: width)
+        context.flush()
+      }
+      return (0..<height).flatMap { y in
+        (0..<width).compactMap { x in
+          let alpha = pixels[(y * width + x) * 4 + 3]
+          return alpha == 0 ? nil : (x, y, alpha)
+        }
+      }
+    }
+    let reference = try ink(2 * fonts.metrics.width)
+    let edge = try ink(17)
+    let referenceLeft = try #require(reference.map(\.0).min())
+    let edgeLeft = try #require(edge.map(\.0).min())
+    #expect(edgeLeft <= 1)
+    let referenceShape = reference.map { "\($0.0 - referenceLeft),\($0.1),\($0.2)" }
+    let edgeShape = edge.map { "\($0.0 - edgeLeft),\($0.1),\($0.2)" }
+    #expect(edgeShape == referenceShape)
   }
 
   @Test func underlinesPreserveDescendersAndUseFontStroke() async throws {

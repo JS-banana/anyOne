@@ -43,7 +43,10 @@ private final class LiveTerminal: @unchecked Sendable {
   private var state: State?
 
   deinit {
-    if let state { queue.async { state.close() } }
+    if let state = self.state {
+      self.state = nil
+      queue.async { state.close() }
+    }
   }
 
   func start(

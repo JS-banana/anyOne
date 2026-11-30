@@ -154,8 +154,13 @@ struct TerminalFonts {
         width: ink.width * scale, height: ink.height * scale)
       if !ink.isEmpty && !available.contains(placed) {
         drawScale = min(scale, available.width / ink.width, available.height / ink.height)
-        origin = CGPoint(
-          x: available.midX - ink.midX * drawScale, y: available.midY - ink.midY * drawScale)
+        if drawScale < scale || emojiPresentation {
+          origin = CGPoint(
+            x: available.midX - ink.midX * drawScale, y: available.midY - ink.midY * drawScale)
+        } else {
+          origin.x += max(0, available.minX - placed.minX) + min(0, available.maxX - placed.maxX)
+          origin.y += max(0, available.minY - placed.minY) + min(0, available.maxY - placed.maxY)
+        }
       }
     }
     context.scaleBy(x: drawScale, y: drawScale)
