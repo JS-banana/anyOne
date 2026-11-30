@@ -6,7 +6,7 @@ final class MainWindow {
   private let rowLabels: [NSTextField]
   private let status: NSTextField
 
-  init(size: NSSize, version: String) {
+  init(size: NSSize, version: String, terminal: TerminalView? = nil) {
     let content = NSViewController()
     let root = Self.pane(color: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.14, alpha: 1))
     content.view = root
@@ -50,7 +50,13 @@ final class MainWindow {
         panel.trailingAnchor.constraint(equalTo: welcome.view.trailingAnchor, constant: -36),
         // Let all rows use the available width so long paths truncate rather than disappear.
       ] + rows.map { $0.widthAnchor.constraint(equalTo: panel.widthAnchor) })
-    split.addSplitViewItem(NSSplitViewItem(viewController: welcome))
+    if let terminal {
+      let controller = NSViewController()
+      controller.view = terminal
+      split.addSplitViewItem(NSSplitViewItem(viewController: controller))
+    } else {
+      split.addSplitViewItem(NSSplitViewItem(viewController: welcome))
+    }
 
     let topBar = Self.pane(color: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1))
     let appName = Self.label("anyOne", size: 13, weight: .semibold)

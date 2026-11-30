@@ -5,6 +5,8 @@ struct LaunchOptions {
     case window
     case report(URL)
     case snapshot(URL, NSSize)
+    case fixture(TerminalFixture)
+    case run([String])
   }
 
   let mode: Mode
@@ -30,6 +32,26 @@ struct LaunchOptions {
         size = NSSize(width: width, height: height)
       }
       mode = .snapshot(URL(filePath: args[2], directoryHint: .notDirectory), size)
+    case "--run":
+      guard args.count >= 2, args[1].hasPrefix("/") else { return nil }
+      mode = .run(Array(args.dropFirst()))
+    case "--render-fixture":
+      guard args.count == 8 || args.count == 10, !args[1].isEmpty, !args[7].isEmpty,
+        args[2] == "--cols", let cols = UInt16(args[3]), cols > 0,
+        args[4] == "--rows", let rows = UInt16(args[5]), rows > 0, args[6] == "--out"
+      else { return nil }
+      var scale = 2.0
+      if args.count == 10 {
+        guard args[8] == "--scale", let value = Double(args[9]), (1...4).contains(value) else {
+          return nil
+        }
+        scale = value
+      }
+      mode = .fixture(
+        TerminalFixture(
+          source: URL(filePath: args[1], directoryHint: .notDirectory),
+          output: URL(filePath: args[7], directoryHint: .notDirectory),
+          grid: TerminalGrid(cols: cols, rows: rows), scale: scale))
     default:
       return nil
     }

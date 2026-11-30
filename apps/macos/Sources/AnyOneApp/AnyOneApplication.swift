@@ -4,15 +4,19 @@ import QuartzCore
 @MainActor
 public enum AnyOneApplication {
   public static func run() {
-    let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-psn_") }
-    guard let options = LaunchOptions(args) else { exit(EX_USAGE) }
+    let args = CommandLine.arguments.dropFirst()
+    let launchArgs = args.drop(while: { $0.hasPrefix("-psn_") })
+    // Do not strip arguments belonging to the spawned program.
+    let options =
+      launchArgs.first == "--run"
+      ? LaunchOptions(Array(launchArgs)) : LaunchOptions(args.filter { !$0.hasPrefix("-psn_") })
+    guard let options else { exit(EX_USAGE) }
     let app = NSApplication.shared
     let delegate = ApplicationDelegate(mode: options.mode)
     app.delegate = delegate
-    if case .snapshot = options.mode {
-      app.setActivationPolicy(.prohibited)
-    } else {
-      app.setActivationPolicy(.regular)
+    switch options.mode {
+    case .snapshot, .fixture: app.setActivationPolicy(.prohibited)
+    default: app.setActivationPolicy(.regular)
     }
     withExtendedLifetime(delegate) { app.run() }
   }
@@ -22,6 +26,7 @@ public enum AnyOneApplication {
 private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private let mode: LaunchOptions.Mode
   private var mainWindow: MainWindow?
+  private var terminal: TerminalView?
   private var state = WelcomeState()
   private var displayLink: CADisplayLink?
   private var submittedAt: CFTimeInterval = 0
@@ -32,6 +37,8 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillFinishLaunching(_ notification: Notification) {
+    if case .fixture = mode { return }
+    if case .run(let argv) = mode { terminal = TerminalView(argv: argv) }
     // Submit the first window as early as AppKit allows; do not await the core.
     let size: NSSize
     if case .snapshot(_, let snapshotSize) = mode {
@@ -39,7 +46,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     } else {
       size = NSSize(width: 1080, height: 720)
     }
-    let main = MainWindow(size: size, version: Core.version())
+    let main = MainWindow(size: size, version: Core.version(), terminal: terminal)
     mainWindow = main
     if case .snapshot = mode { return }  // Never order the offscreen window.
     main.window.contentMinSize = NSSize(width: 720, height: 440)
@@ -57,15 +64,37 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     switch mode {
+    case .fixture(let fixture):
+      Task {
+        let success = await onUtility {
+          do {
+            try fixture.render()
+            return true
+          } catch {
+            FileHandle.standardError.write(
+              Data("anyOne: fixture rendering failed (\(error))\n".utf8))
+            return false
+          }
+        }
+        if success { NSApp.terminate(nil) } else { exit(EXIT_FAILURE) }
+      }
+      return
     case .snapshot: break
-    case .window, .report:
+    case .window, .report, .run:
       NSApp.activate()
       installMenu()
     }
+    if case .run = mode { return }
     Task { await loadEnvironment() }
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard let terminal else { return .terminateNow }
+    terminal.stop { NSApp.reply(toApplicationShouldTerminate: true) }
+    return .terminateLater
+  }
 
   @objc private func displayTick(_ link: CADisplayLink) {
     // CADisplayLink.timestamp is the previous refresh, not the upcoming target.
@@ -96,7 +125,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     mainWindow?.update(state)
 
     switch mode {
-    case .window: break
+    case .window, .run, .fixture: break
     case .snapshot(let url, _):
       await save(mainWindow?.snapshot(), to: url)
     case .report(let url):

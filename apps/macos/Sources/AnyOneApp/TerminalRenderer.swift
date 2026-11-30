@@ -36,7 +36,7 @@ final class TerminalRenderer {
     var drawable: (any CAMetalDrawable)?
   }
 
-  enum Outcome {
+  enum Outcome: Sendable {
     case idle(blinking: Bool)
     case presented
     case noSurface
@@ -49,6 +49,7 @@ final class TerminalRenderer {
   private var paintedCursor: Bool?
   private var lastCommand: (any MTLCommandBuffer)?
   private var atlas: TerminalGlyphAtlas?
+  private var atlasScale: CGFloat?
   private var generation: UInt64 = 0
 
   init() throws {
@@ -81,9 +82,10 @@ final class TerminalRenderer {
     glyphPipeline = try pipeline(vertex: "terminalGlyph", fragment: "terminalInk", blends: true)
   }
 
-  func configure(runtime: OpaquePointer, metrics: CellMetrics) throws {
-    guard atlas?.slots.metrics != metrics else { return }
-    atlas = try TerminalGlyphAtlas(device: device, metrics: metrics)
+  func configure(runtime: OpaquePointer, fonts: TerminalFonts) throws {
+    guard atlas?.slots.metrics != fonts.metrics || atlasScale != fonts.scale else { return }
+    atlas = try TerminalGlyphAtlas(device: device, metrics: fonts.metrics)
+    atlasScale = fonts.scale
     try reset(runtime: runtime)
   }
 
@@ -193,7 +195,8 @@ final class TerminalRenderer {
       cellSize: SIMD2(UInt32(metrics.width), UInt32(metrics.height)),
       targetSize: SIMD2(UInt32(target.texture.width), UInt32(target.texture.height)),
       cols: UInt32(info.cols), slotsPerRow: UInt32(atlas.slots.columns),
-      cursor: SIMD2(UInt32(cursor.wide_tail ? cursor.x &- 1 : cursor.x), UInt32(cursor.y)),
+      cursor: SIMD2(
+        UInt32(cursor.wide_tail && cursor.x > 0 ? cursor.x - 1 : cursor.x), UInt32(cursor.y)),
       cursorStyle: UInt32(cursor.style), cursorVisible: showCursor ? 1 : 0,
       cursorColor: cursor.color, background: info.background)
     let count = Int(info.cols) * Int(info.rows)
@@ -218,7 +221,7 @@ final class TerminalRenderer {
     -> CGImage
   {
     let metrics = fonts.metrics
-    try configure(runtime: runtime, metrics: metrics)
+    try configure(runtime: runtime, fonts: fonts)
     let width = Int(grid.cols) * metrics.width
     let height = Int(grid.rows) * metrics.height
     // Bound also the CPU readback, independent of the driver's texture limit.
