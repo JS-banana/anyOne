@@ -2,7 +2,7 @@
 
 原则：**先把核心打通，再打磨体验**。每个阶段都要通过真实验收才进入下一阶段。架构细节以 [03](03-architecture-spec.md) 为准。
 
-> **当前进度（2026-11-30）**：方向和技术栈已定（[ADR-0005](adr/0005-native-terminal-host-and-cli-native-delegation.md)、[ADR-0006](adr/0006-swift-shell-rust-core-and-pty-host.md)）。旧方案（v0.6 协议控制面）的文档和 Phase 0 代码已清理，备份在 `.tmp/archive/control-plane-v0.6-20261130.tar.gz`。下面的执行计划**已于 2026-11-30 经用户确认**。S1、S2、S4 已于当天完成，结论写回了 03（摘要见下面的"开工前验证"）；随后用户确认调整顺序：**先做 M0 的壳**，S3 拆开处理（见 05 Q-09）。
+> **当前进度（2026-11-30）**：方向和技术栈已定（[ADR-0005](adr/0005-native-terminal-host-and-cli-native-delegation.md)、[ADR-0006](adr/0006-swift-shell-rust-core-and-pty-host.md)）。旧方案（v0.6 协议控制面）的文档和 Phase 0 代码已清理，备份在 `.tmp/archive/control-plane-v0.6-20261130.tar.gz`。下面的执行计划**已于 2026-11-30 经用户确认**。S1、S2、S4 已于当天完成，结论写回了 03（摘要见下面的"开工前验证"）；随后用户确认调整顺序：**先做 M0 的壳**，S3 拆开处理（见 05 Q-09）。M0 已于 2026-12-01 合入（PR #5），下一步是 M1-a。
 
 ---
 
@@ -17,7 +17,7 @@
 | 1 | **S1** ✅ | VT 引擎与构建链 spike | pi | sol · xhigh | 主控 |
 | 1′ | **S2** ✅ | 实测四家 CLI 的信号与身份（与 S1 并行） | 主控 | — | — |
 | 1″ | **S4** ✅ | 实测冷启动与环境水合（与 S1 并行） | 主控 | — | — |
-| 2 | **M0** | 工程骨架：能从 Finder 打开的空壳 | pi | sol · high | 主控（看界面截图） |
+| 2 | **M0** ✅ | 工程骨架：能从 Finder 打开的空壳 | pi | sol · high | 主控（看界面截图） |
 | 2′ | **S3a** ✅ | 实测截图粘贴在各家 CLI 里的路由方式（与 M0 并行；结论见 03 §3.1） | 主控 | — | — |
 | — | ~~S3~~ | 拆开：截图粘贴改为主控实测（S3a）；中文输入法并入 M1-c，在真实终端视图上验收 | — | — | — |
 | 4 | **M1-a** | 核心：`vt`、`io`、`osc`、进程内 PTY、FFI | pi | sol · xhigh | 主控 + Neon 代码审查 |
@@ -87,7 +87,7 @@
 - 窗口骨架：左栏、主区、顶栏按原型图占位，主区显示识别到的 CLI。界面截图入口 `--snapshot-ui --out x.png` 供主控看图验收；`--render-fixture` 在 M1-b 随渲染器一起做。
 - GitHub Actions（macOS runner）：PR 上自动跑 `scripts/check.sh`。
 - 统一的验证命令：`scripts/check.sh`（写入 AGENTS.md §4）。
-- **验收**：`scripts/check.sh` 一条命令完成 Rust 加 Swift 的全量构建和测试；用 `open` 启动（与 Finder 相同的 LaunchServices 路径），首帧 < 200ms，能识别本机的 CLI。
+- **验收**：`scripts/check.sh` 一条命令完成 Rust 加 Swift 的全量构建和测试；用 `open` 启动（与 Finder 相同的 LaunchServices 路径），首帧比同机最小 AppKit 空窗口多出的部分 ≤ 30ms（原标准是 < 200ms；实测在这台机器上最小空窗口也要约 300ms，按 03 §8.2 校准），能识别本机的 CLI。
 
 ## M1：单会话原生终端（约 4~5 天）
 

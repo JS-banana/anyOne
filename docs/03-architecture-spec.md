@@ -244,7 +244,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | 15 个会话全部空闲，窗口静置 10 秒以上 | CPU < 0.3%，GPU 0，磁盘 0 |
 | 6 个会话流式输出，另有 1 个会话以 20MB/s 刷日志 | CPU < 25% |
 | 15 个活跃会话的总内存（phys_footprint） | < 150MB（M1 按回滚上限实测后校准） |
-| Finder 冷启动到可交互 | P95 < 250ms |
+| 启动首帧（进程启动到第一个可见帧，经 `open` 即 LaunchServices 启动） | 比同一台机器上最小 AppKit 空窗口多出的部分 ≤ 30ms。M0 实测（M1 Pro，macOS 27.2）：最小空窗口 296~355ms，anyOne 311~335ms，绝对值低不到 250ms；安装或更新后的第一次启动要 1~1.5 秒（系统要校验新的二进制） |
 | 切换到已驻留会话的首帧 | P95 < 4ms |
 | 按键到回显上屏 | P95 < 8.3ms |
 | VT 解析吞吐（单会话，真实 CLI 字节流，200×50，回滚 10,000 行，64KB 分块） | ≥ 150 MB/s，即一个会话 20MB/s 刷屏时解析不超过单核的 13%。S1 实测：四家混合 242 MB/s，按家分别为 190~490 MB/s（agy 最慢）；纯 ASCII 约 1.1 GB/s；键盘编码 P99 0.04µs |
