@@ -55,9 +55,9 @@ apps/macos/        # Xcode 工程：Swift 外壳。构建阶段调用 scripts/ �
 
 | 模块 | 职责 |
 | :-- | :-- |
-| `vt` | 唯一接触 VT 引擎的地方：首选 `libghostty-vt` 1.0（解析、网格、渲染状态、键盘和鼠标编码），S1 受阻时退回 `alacritty_terminal` 并自写键盘编码。不 fork，不对外暴露引擎类型 |
+| `vt` | 唯一接触 VT 引擎的地方：`libghostty-vt` 1.0.2（S1 定案：解析、网格、渲染状态、键盘编码、粘贴编码；官方 xcframework 静态库，固定版本和 sha256；只手写用到的 C 声明）。引擎自己不建线程，同一个句柄不能并发访问，回调在调用方线程同步执行，所以句柄归 `io` 线程独占。终端查询（DA1、DSR、XTVERSION、`CSI ?u`、DECRQM、OSC 10/11）的应答经 `WRITE_PTY` 回调拷贝出来，由 `io` 写回 PTY，回调里不能重入引擎；OSC 10/11 要先设置前景色和背景色才会应答。不 fork，不对外暴露引擎类型 |
 | `io` | 单个 kqueue 事件循环线程：读写全部 PTY 流（M1 是本地 fd，M2 是守护进程 socket）；每个会话每轮最多读 64KB；渲染唤醒在 4ms 内合并，收到同步输出结束（`CSI ? 2026 l`）时立即唤醒 |
-| `osc` | 字节流进入 VT 之前做预扫描：应答并解析 OSC 7501（§5），并识别 OSC 0/2 标题、OSC 9/777 通知、BEL 和 OSC 52 |
+| `osc` | 字节流进入 VT 之前做预扫描：应答并解析 OSC 7501（§5），应答使用与探测相同的终止符（BEL 或 ST）；同时识别 OSC 0/2 标题（codex 用标题刷转圈动画，约 10Hz，要节流）、OSC 9/777 通知、BEL 和 OSC 52 |
 | `session` | 会话注册表、状态机（§5.1）、启动规格拼装（§4）、恢复（§6） |
 | `agents` | 每家 CLI 一张小表：可执行文件、参数拼装、恢复命令、转录定位与增量解析。事实见 §9 |
 | `env` | 登录 shell 的环境水合，带缓存和超时（§4.3） |
@@ -82,10 +82,10 @@ apps/macos/        # Xcode 工程：Swift 外壳。构建阶段调用 scripts/ �
 - 使用 AppKit：`NSSplitViewController`（左栏 | 终端），加一条顶栏。SwiftUI 只用在侧栏、顶栏、设置这类不受帧率约束的视图里。
 - `TerminalView`：`NSView` + `CAMetalLayer`，实现 `NSTextInputClient`。
   - 中文输入法的预编辑文字绘制在光标处，候选窗跟随 `firstRect`；
-  - `performKeyEquivalent` 先截取应用级快捷键，其余按键交给核心的键盘编码器。编码器按终端当前模式（应用光标键、Kitty 键盘协议、modifyOtherKeys）编码后写入 PTY；
-  - 必须正确处理：`Shift+Enter`、`⌥+Enter`、`Esc`、`Ctrl+C/O`、方向键、触控板惯性滚动，以及 TUI 开启鼠标上报时的鼠标事件。
+  - `performKeyEquivalent` 先截取应用级快捷键，其余按键交给核心的键盘编码器。编码器每次先从终端同步当前模式（应用光标键、Kitty 键盘协议、modifyOtherKeys），再套用预设里的 Option-as-Alt（同步会把它清掉），编码后写入 PTY。实测四家都会开启增强键盘：claude 和 agy 同时开 kitty flags=5 与 modifyOtherKeys=2，pi 和 codex 开 kitty flags=7（S2）。引擎在 legacy 模式下的 `Shift+Enter` 是 `CSI 27;2;13~`，不是 `\r`（S1），M1 用真实 CLI 验收；
+  - 必须正确处理：`Shift+Enter`、`⌥+Enter`、`Esc`、`Ctrl+C/O`、方向键、触控板惯性滚动，以及 TUI 开启鼠标上报时的鼠标事件；claude 和 codex 开启了焦点上报（1004），窗口和会话切换时要发焦点进出事件。
 - **粘贴**：
-  - 文本按终端的 bracketed paste 模式包裹后发送；
+  - 文本走引擎的粘贴编码，它会按 bracketed paste 模式包裹。引擎判为不安全的粘贴（未开 2004 时含换行、内容里夹带 ESC）默认拒绝，由宿主弹出确认后再重试；确认后夹带的 ESC 会被替换成空格（S1）；
   - 剪贴板里只有图片时，按 CLI 自己的图片粘贴方式路由【待验证 S3】；
   - 拖入的文件路径做 POSIX 转义，再按 bracketed paste 发送。
 - **其他**：选择与复制、在回滚历史中滚动、窗口失焦时停止光标闪烁。
@@ -96,7 +96,7 @@ apps/macos/        # Xcode 工程：Swift 外壳。构建阶段调用 scripts/ �
 - **三缓冲**：3 块 `storageMode: .shared` 的 `MTLBuffer` 轮流使用，用信号量与 GPU 完成回调同步。
 - **每一帧**：
   1. Swift 把空闲缓冲的指针传给核心。
-  2. 没有脏区时，核心立即返回 `Unchanged`。
+  2. 网格没有脏行，**并且**光标、主题等合成状态也没变时，核心立即返回 `Unchanged`（只改光标可见性时网格不会变脏，S1）。同步输出（2026）期间不交帧，引擎不会替宿主拦住中间帧。
   3. 否则核心短暂持锁，把可见格子写成实例数据：坐标、字形或簇 ID、最终颜色、图集坐标、样式位。字形的图集坐标由核心分配，首次出现的字形放进 `missing_glyphs` 返回。
   4. Swift 用 CoreText 光栅化缺失的字形，补进两张图集（灰度文字图集、彩色 Emoji 图集）。
   5. 两次实例化绘制完成整帧：第一次画背景和选区，第二次画字形、光标和装饰线。
@@ -126,7 +126,7 @@ apps/macos/        # Xcode 工程：Swift 外壳。构建阶段调用 scripts/ �
 | Agent | 默认参数（用户可改） |
 | :-- | :-- |
 | claude | 无 |
-| codex | `-m gpt-6.2-sol -c model_reasoning_effort="high"`；是否加 `--no-daemon` 待 S2 决定 |
+| codex | `-m gpt-6.2-sol -c model_reasoning_effort="high" --no-daemon`（`--no-daemon` 暂定加上：S2 因订阅过期没能测出工具进程的归属，见 05 Q-02） |
 | agy | `--model gemini-4-neon-high --dangerously-skip-permissions` |
 | pi | `--model openai-codex/gpt-6.2-sol --thinking high` |
 
@@ -135,14 +135,15 @@ apps/macos/        # Xcode 工程：Swift 外壳。构建阶段调用 scripts/ �
 - **执行方式**：由 PTY 宿主直接 exec 可执行文件的绝对路径，**不先起交互式 shell 再敲命令**。这样会绕过用户 shell 里的 alias 和函数（例如 Otty 包的 `codex()`），参数完全由预设决定。
 - **argv**：预设参数加上会话身份参数（§6.1）。
 - **env**：
-  - 以水合后的环境为基础，去掉 `OTTY_*`、`WEZTERM_VERSION` 这类别家终端的标记；
+  - 以水合后的环境为基础，按前缀剥掉别家终端和外层 Agent 的标记：`OTTY_*`、`WEZTERM_*`、`KITTY_*`、`GHOSTTY_*`、`ITERM_*`、`WARP_*`、`ALACRITTY_*`、`VSCODE_*`、`TERM_PROGRAM*`、`TERM_SESSION_ID`、`LC_TERMINAL*`、`CLAUDECODE`、`CLAUDE_CODE_*`，以及 `PWD`、`OLDPWD`、`SHLVL`、`_`。从终端里直接启动 App 时，这些变量会经由登录 shell 原样传下去；漏剥 `CLAUDECODE` 会让 claude 误以为自己是嵌套会话（S4）；
   - 设置 `TERM=xterm-256color`、`COLORTERM=truecolor`、`ANYONE_SESSION_ID=<id>`；
-  - `TERM_PROGRAM` 设成什么值，取决于 codex 通知方式的实测结果【待验证 S2】。
-- **环境水合**：
-  - 启动时先读缓存 `~/.anyone/env-cache.json`；
-  - 后台执行 `$SHELL -lc 'env -0'` 刷新缓存，5 秒超时，不加 `-i`。实测 `-lc` 已经能解析出全部 CLI，`-i` 还会多花 1.6 秒；
+  - `TERM_PROGRAM` 如实设为 `anyOne`，不冒充别家终端。codex 会按 `TERM_PROGRAM`、`GHOSTTY_RESOURCES_DIR` 等识别终端，据此在 `osc9`、`osc777`、`bel` 中选通知方式；它的完成态已经由 OSC 7501 覆盖，通知只作兜底（实际选到哪种方式待订阅恢复后验证）。
+- **环境水合**（S4 在 launchd 环境下实测：launchd 只给 `PATH=/usr/bin:/bin:/usr/sbin:/sbin` 等 15 个变量）：
+  - 启动时先读缓存 `~/.anyone/env-cache.json`（约 4.5KB，读取加解析 < 1ms）；缓存里有用户 shell 导出的密钥（如 `*_API_KEY`），文件权限 0600、目录 0700，日志里只记变量名；
+  - 后台执行 `$SHELL -lc` 刷新缓存，实测 1.6~2.4 秒。命令里先输出一个 NUL 分隔的标记再执行 `env -0`，只解析标记之后的内容，避免 rc 文件的杂项输出混进来；
+  - 预设用到的 CLI（以及 codex 需要的 `node`）在水合后的 PATH 里找不到时，再用 `$SHELL -ilc` 补一次（实测 4.0~4.4 秒，超时设 8 秒），并把选用的方式记进缓存。原因：nvm 一般只在 `.zshrc` 里加载，`-lc` 读不到；只有 `.zprofile` 主动 source 了 `.zshrc` 时，`-lc` 才够用；
   - `codex` 是 Node 脚本，水合后的 PATH 里必须能找到 `node`。
-- **进程组**：子进程是 PTY 会话的首进程，自成一个进程组。关闭会话时先发 SIGHUP，宽限期后依次发 SIGTERM、SIGKILL。
+- **进程组**：子进程是 PTY 会话的首进程，自成一个进程组。关闭会话时先发 SIGHUP，宽限期后依次发 SIGTERM、SIGKILL。codex 的 `node_repl` 子进程会另建进程组，但实测向根进程组发 SIGHUP 后没有残留（S2）。
 
 ---
 
@@ -160,14 +161,14 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 
 | 层 | 来源 | 内容 | 阶段 |
 | :-- | :-- | :-- | :-- |
-| L1 | **OSC 7501**（三家内置，§9） | `osc` 模块收到探测 `ESC ] 7501 ; ? ST`，就按相同的终止符应答 `ESC ] 7501 ; ? : states=idle,working,done,blocked,error : kinds=permission,question,auth ST`；收到上报后映射：`working` → Running，`blocked` + kind → WaitingInput，`idle` 或 `done` → Ready，`error` → Error，`clear` → 清除。支持层级 `id` | M2 |
+| L1 | **OSC 7501**（四家内置，§9） | `osc` 模块收到探测 `ESC ] 7501 ; ? ST`，就按相同的终止符应答 `ESC ] 7501 ; ? : states=idle,working,done,blocked,error : kinds=permission,question,auth ST`。claude、agy、pi 先探测，**收不到应答就一帧都不发**；codex 不探测，直接上报。上报帧是冒号分隔的 `key=value`：`state=…:app=…[:kind=…][:msg=<base64 描述>]`，各家字段顺序不同，解析不能依赖顺序。映射：`working` → Running，`blocked` + kind → WaitingInput，`done`（一轮正常结束）→ Ready 并按 §5.1 置未读，`idle`（启动后或被中断后的空闲）→ Ready，`error` → Error，`clear`（只有 claude 退出时发）→ 清除。agy 启动时会先报约 0.3 秒的 `blocked:auth` 再报 `idle`，所以首个 `idle` 之前 1 秒内的 `blocked:auth` 不算 WaitingInput。支持层级 `id`（S2 未观察到） | M2 |
 | L2 | 进程 | 守护进程上报的退出码 → Exited 或 Error | M2 |
 | L3 | 转录文件（只读） | 标题（第一条真实用户消息）在 M2；模型、token 在 M3 | M2/M3 |
-| L4 | 单会话注入（不写配置） | claude 和 agy 通过 `--settings` 挂一个 statusLine，指向 `anyone tap`，拿 5h/7d 配额、费用和上下文占用。`anyone tap` **必须串联调用用户自己配置的 statusLine 命令**，只读读取用户设置来找到它，并原样输出它的结果，不能让用户自己的状态栏消失。codex 用 `-c notify=[…]` 作为一轮结束的兜底信号，配额从 rollout 读取 | M3 |
+| L4 | 单会话注入（不写配置） | claude 和 agy 通过 `--settings` 挂一个 statusLine，指向 `anyone tap`，拿 5h/7d 配额、费用和上下文占用。`anyone tap` **必须串联调用用户自己配置的 statusLine 命令**（S2：`--settings` 和用户设置按顶层键合并，但注入的 statusLine 会把用户原有的整个替换掉），只读读取用户设置来找到它，并原样输出它的结果，不能让用户自己的状态栏消失。codex 用 `-c notify=[…]` 作为一轮结束的兜底信号，配额从 rollout 读取 | M3 |
 
 - **禁止**：屏幕正则识别；写配置；为了"应答"Agent 的提示而合成按键。
-- **防串台**：状态只认会话自己 PTY 上的 OSC 7501。Agent 在 Bash 里发起的 `-p` / `exec` 调用一般拿不到这个 TTY【待验证 S2】；L4 事件要核对 `ANYONE_SESSION_ID` 和会话的根进程。
-- 某家 CLI 不应答探测时的兜底：agy 可以设置 `AGY_CLI_OSC7501=on`；codex 的行为【待验证 S2】。
+- **防串台**：状态只认会话自己 PTY 上的 OSC 7501。S2 已证实：claude 的 Bash 工具在没有控制终端的会话里运行，`/dev/tty` 打不开；四家的 `-p` / `exec` 即使在有控制终端的 shell 里运行，也不会往 TTY 写 7501。L4 事件要核对 `ANYONE_SESSION_ID` 和会话的根进程。
+- 某家 CLI 不应答探测时的兜底：agy 可以设置 `AGY_CLI_OSC7501=on`（跳过探测直接上报）；codex 本来就不需要探测。
 
 ---
 
@@ -178,16 +179,19 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 - **anyOne 主键**：`session_id`（UUID）。
 - **厂商会话 ID**：
   - **claude / pi**：启动时传 `--session-id <session_id>`，转录路径因此确定（pi 在 ID 不存在时会新建会话）。
-  - **codex / agy**：进程拉起后，按 200ms、500ms、1500ms 退避，用 `proc_pidinfo(PROC_PIDLISTFDS)` 加 `PROC_PIDFDVNODEPATHINFO` 反查进程以写模式打开的转录文件，从中拿到 ID（codex 要看 Node 包装脚本下面的子进程）【待验证 S2】。兜底办法是找"启动之后创建、cwd 一致"的转录文件，并且只在结果唯一时才认定。
+  - **codex / agy**：进程拉起后按 200ms、500ms、1500ms 退避，用 `proc_pidinfo(PROC_PIDLISTFDS)` 加 `PROC_PIDFDVNODEPATHINFO` 反查进程打开的文件。codex 的 Node 包装脚本会用 `execve` 把自己替换成原生二进制，所以会话根进程就是 codex 本身（S2）。
+    - codex：rollout 文件**在第一轮时才创建**，之后一直以追加方式打开，从 `sessions/…/rollout-<ts>-<id>.jsonl` 取 ID。零轮会话没有 rollout，按零轮会话处理（§6.2）。
+    - agy：转录文件不常开，但会话期间一直以读写方式打开 `~/.gemini/antigravity-cli/conversations/<id>.db`，从这里取 ID（S2 在第一轮之后验证过）。
+  - 兜底办法是找"启动之后创建、cwd 一致"的转录文件，并且只在结果唯一时才认定。M3 注入 statusLine 后，claude 和 agy 的 stdin JSON 里也直接带 `session_id`。
 
 ### 6.2 恢复
 
 - **App 重启，守护进程还在**：热重连（§1），Agent 不受影响。
 - **守护进程不在了**（重启机器或守护进程崩溃）：会话显示为"休眠"。**按需恢复**：用户聚焦某个会话时，才用"恢复命令 + 预设参数"拉起它，绝不一次性拉起全部。
-  - claude：`--resume <id>`
-  - codex：`resume <id>`
-  - agy：`--resume <id>`
-  - pi：`--session <id>`
+  - claude：`--resume <id>`（追加写回同一个转录文件）
+  - codex：`resume <id>`（重新以追加方式打开同一个 rollout）
+  - agy：`--conversation <id>`（`--resume` 是它的别名）
+  - pi：`--session-id <id>`，和启动时用同一个参数，要求 cwd 相同（S2 已验证四家都能跨进程接上；codex 只验证到能载入历史，因为订阅过期，没能跑出新回合）。
 - **零轮会话**：如果会话没有转录文件或厂商 ID，直接用原预设新开一个会话。
 
 ### 6.3 存储
@@ -222,7 +226,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 2. 不可见的会话只推进 VT 状态，不构建渲染帧；静止时 0 FPS。
 3. 所有 PTY 流由单个 IO 线程负责；每个会话每轮最多读 64KB；渲染唤醒在 4ms 内合并。
 4. 推给侧栏和顶栏的摘要合并到 ≤ 4Hz。
-5. 回滚历史默认 10,000 行，可以配置，超出部分环形淘汰。
+5. 回滚历史默认约 10,000 行，可以配置，超出部分环形淘汰。引擎按页淘汰，不是精确的行环：上限设为 10,000 行时实测保留 9,955 行（S1）。
 6. 转录文件按 `(inode, offset)` 增量读取，遇到超长行时跳过大字段。
 7. git 探测一律加 `--no-optional-locks`（否则会和 Agent 的提交争 `index.lock`）；FSEvents 按仓库去抖 800ms，冷却 3 秒，最多 2 个并发，2 秒超时，使用 utility QoS。
 8. 后台线程使用 utility QoS；整个 App 不用 WebView。
@@ -239,8 +243,9 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | Finder 冷启动到可交互 | P95 < 250ms |
 | 切换到已驻留会话的首帧 | P95 < 4ms |
 | 按键到回显上屏 | P95 < 8.3ms |
+| VT 解析吞吐（单会话，真实 CLI 字节流，200×50，回滚 10,000 行，64KB 分块） | ≥ 150 MB/s，即一个会话 20MB/s 刷屏时解析不超过单核的 13%。S1 实测：四家混合 242 MB/s，按家分别为 190~490 MB/s（agy 最慢）；纯 ASCII 约 1.1 GB/s；键盘编码 P99 0.04µs |
 
-**怎么测**：S2 录下三家真实的 PTY 字节流作为回放夹具，由压测程序并发回放，并用按键回环探针测量延迟。改动渲染或 VT 时跑 60 秒基准；里程碑验收时跑 4 小时浸泡测试，记录 `phys_footprint`，稳态后增长率应 < 5%。
+**怎么测**：S2 录下四家真实的 PTY 字节流（`.tmp/fixtures/`，入库前要脱敏）作为回放夹具，由压测程序并发回放，并用按键回环探针测量延迟。改动渲染或 VT 时跑 60 秒基准；里程碑验收时跑 4 小时浸泡测试，记录 `phys_footprint`，稳态后增长率应 < 5%。
 
 ---
 
@@ -252,15 +257,17 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | 启动时指定 ID | `--session-id <uuid>` | 无 | 无 |
 | 恢复 | `--resume <id>`（跨 cwd 也能命中）；`--continue` | `codex resume <id>`、`codex fork` | `--resume` / `--conversation <id>`；`--continue` |
 | 转录 | `~/.claude/projects/<cwd-slug>/<id>.jsonl`，实时追加 | `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl`；首行 `session_meta` 含 id 和 cwd；有 `task_started` / `task_complete` | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`；按步记录，含 model 和 token |
-| OSC 7501 | 内置；先探测（二进制中有 `probe: OSC 7501 reply`） | 二进制中有 `]7501;state=`；是否先探测【待验证】 | 内置，先探测；`AGY_CLI_OSC7501=on/off` |
-| 单会话设置 | `--settings <file-or-json>`；与用户设置如何合并【待验证】 | `-c key=value` 按次覆盖；`hooks` 功能为 stable（事件名与 Claude 同类，含 `PermissionRequest`） | `--settings`："for this session only, never saved" |
-| 配额与费用 | statusLine 的输入含 `rate_limits.five_hour/seven_day`、`cost.total_cost_usd` | rollout 和二进制中有 `rate_limits` primary（5h）/ secondary（7d）【待验证】 | statusLine 含 `used_percentage`、`reset_time`，支持 `stack_with_default` |
-| 其他 | 一轮进行中收到 stdin EOF 时，会把这一轮跑完再退出 | `--no-daemon`；`daemon_auto_start` 默认 true；通过 `WEZTERM_VERSION`、`TERM_PROGRAM` 等识别终端并选择 `notification_method`；有 `codex queue`。用户全局默认是 astra + danger-full-access + never，所以要显式传 `-m` | `--mode plan` 只出计划、不直接作答；用户的 alias 自带 `--dangerously-skip-permissions` |
+| OSC 7501 | 内置；先探测（BEL 结尾），收不到应答就不上报；状态有 idle、working、done、blocked（permission、question）、error，退出时发 `clear`；error 要等一轮内的重试结束才发（实测约 3 分钟） | **不探测，直接上报**（ST 结尾）；实测到 idle、working、error；启动时会有一次 idle → working → idle | 内置，先探测（BEL 结尾）；`AGY_CLI_OSC7501=on/off`；启动时先报约 0.3 秒的 `blocked:auth`；实测到 idle、working、done、blocked（auth、permission） |
+| 单会话设置 | `--settings <file-or-json>`：和用户设置按顶层键合并，传入的 statusLine 会整个替换用户原有的 | `-c key=value` 按次覆盖（`-c 'projects={…}'` 可以按次标记信任，不写 config.toml）；`hooks` 功能为 stable（事件名与 Claude 同类，含 `PermissionRequest`） | `--settings`："for this session only, never saved"，合并语义同 claude；`toolPermission` 可取 `always-proceed`、`request-review`、`strict` |
+| 配额与费用 | statusLine 的输入含 `session_id`、`transcript_path`、`model`、`effort`、`cost.total_cost_usd`、`context_window.*`；**按 API 计费的登录方式下实测没有 `rate_limits`**，订阅登录下【待验证】 | rollout 和二进制中有 `rate_limits` primary（5h）/ secondary（7d）【待验证】 | statusLine 含 `session_id`、`quota.gemini-5h` / `quota.gemini-weekly` 的 `remaining_fraction` 与 `reset_time`、`context_window.*`，还有邮箱和账号档位；它给的 `transcript_path` 指向不存在的 `~/.gemini/antigravity/brain/…`，不能用；支持 `stack_with_default` |
+| 其他 | 一轮进行中收到 stdin EOF 时，会把这一轮跑完再退出；新目录首次运行有信任弹窗（会检查父目录），接受后会写 `~/.claude.json` | Node 包装脚本用 `execve` 替换成原生二进制；`--no-daemon`；`daemon_auto_start` 默认 true；按 `TERM_PROGRAM` 等识别终端，从 `osc9`、`osc777`、`bel` 中选通知方式，`notification_condition` 有 `unfocused`；有 `codex queue`。用户全局默认是 astra + danger-full-access + never，所以要显式传 `-m` | 信任弹窗按精确路径匹配（子目录也会弹），接受会写入 `settings.json` 的 `trustedWorkspaces`；`--mode plan` 只出计划、不直接作答；用户的 alias 自带 `--dangerously-skip-permissions` |
 
-- **pi 1.7.0**：会话在 `~/.pi/agent/sessions/--<cwd-slug>--/`；`--session-id <id>` 在 ID 不存在时新建会话，所以启动时就能确定 ID；**内置 OSC 7501**（CHANGELOG 记录了 working、blocked 上报，对话框可以带 permission、question、auth 类型）；`-e <ext>` 按次加载扩展；`--no-extensions` 会关闭全局扩展（用户目录里有 Orca 装的 `orca-*.ts` 扩展）；没有系统沙盒。
+- **pi 1.7.0**：会话文件是 `~/.pi/agent/sessions/--<cwd-slug>--/<ISO 时间>_<id>.jsonl`（slug 保留 `.`，而 claude 会把 `.` 换成 `-`）；`--session-id <id>` 在当前目录下有这个 ID 就接着用，没有就新建，所以启动时就能确定 ID，恢复也用同一个参数；**内置 OSC 7501**，先探测（ST 结尾），实测到 idle、working、done，默认没有审批弹窗，blocked 只由扩展对话框触发（CHANGELOG），本次未实测；收到 SIGHUP 后退出码为 0，不发 `clear`；启动时会跑一次 npm 检查；`-e <ext>` 按次加载扩展；`--no-extensions` 会关闭全局扩展（用户目录里有 Orca 装的 `orca-*.ts` 扩展）；没有系统沙盒。
+- **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
+- **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。
 - **git**：同一个分支不能被两个 worktree 同时检出；codex 在 `workspace-write` 沙盒下，在 linked worktree 里执行 `git add` 会失败（写不了主仓库的 `.git`）。
-- **环境**：在 `env -i` 下，`zsh -lc` 耗时 2.49 秒，`zsh -ilc` 耗时 4.10 秒，两者都能解析出全部 CLI。
+- **环境**：在 `env -i` 和 launchd 环境下，`zsh -lc` 耗时 1.6~2.5 秒，`zsh -ilc` 耗时 4.0~4.4 秒；实测机器上两者都能解析出全部 CLI（S4，前提条件见 §4.3）。
 
 ---
 

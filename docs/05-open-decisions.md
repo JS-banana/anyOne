@@ -6,17 +6,18 @@
 
 ## 〇、2026-11-30 确认结果
 
-用户已确认执行计划（[04](04-roadmap.md)）。Q-01~Q-04 由用户授权主控按推荐默认值定案；Q-05~Q-07 由用户逐项同意。当前没有待确认的事项。新的问题出现时，在这里追加。
+用户已确认执行计划（[04](04-roadmap.md)）。Q-01~Q-04 由用户授权主控按推荐默认值定案；Q-05~Q-08 由用户逐项同意。当前没有待确认的事项；Q-02 等 codex 订阅恢复后复核。新的问题出现时，在这里追加。
 
 | 编号 | 问题 | 结论 | 影响阶段 |
 | :-- | :-- | :-- | :-- |
 | Q-01 | 首次运行预置的启动预设 | 按你的手册预置：codex 用 `-m gpt-6.2-sol` + `high`；agy 用 `gemini-4-neon-high` + `--dangerously-skip-permissions`；pi 用 `--model openai-codex/gpt-6.2-sol --thinking high`；claude 不加参数。都可以在 App 里修改 | M2 |
-| Q-02 | codex 预设是否默认加 `--no-daemon` | 由 S2 的实测决定：如果默认模式下工具进程不在会话的进程树里，就加 | M2 |
+| Q-02 | codex 预设是否默认加 `--no-daemon` | 由 S2 的实测决定：如果默认模式下工具进程不在会话的进程树里，就加。**S2 因 codex 订阅过期没能测出来**，暂定加上（预设参数，可回退）；订阅恢复后、M2 开工前复核 | M2 |
 | Q-03 | 订阅账号要不要显示"API 等价费用" | 先只显示 token 和配额；claude 原生给出 `total_cost_usd` 时直接显示。等价费用以后按需再加 | M3 |
-| Q-04 | 为拿配额而注入 statusLine | 采用串联方式，你自己的状态栏输出保持不变。如果 S2 证实做不到，就退回只读转录文件和 rollout | M3 |
+| Q-04 | 为拿配额而注入 statusLine | 采用串联方式，你自己的状态栏输出保持不变。如果 S2 证实做不到，就退回只读转录文件和 rollout。S2 证实注入会整体替换原有的 statusLine，所以串联是硬性要求；另外，claude 在按 API 计费的登录方式下，statusLine 输入里没有 `rate_limits` | M3 |
 | Q-05 | `pi` 是否提前到 M2 | **提前**，作为一等会话类型 | M2 |
 | Q-06 | 提交与合入方式 | 在 GitHub 建同名公开仓库，**通过 PR 维护和合入**（见 D-14） | 全程 |
-| Q-07 | 是否允许 `brew install zig` | 同意（S1 选定 libghostty-vt 时才安装） | S1 |
+| Q-07 | 是否允许 `brew install zig` | 同意（S1 选定 libghostty-vt 时才安装）。已安装 0.17.1 | S1 |
+| Q-08 | S1 吞吐没达到原标准（100MB < 250ms），VT 引擎怎么定 | **定案 libghostty-vt**（用户 2026-11-30 选择）。真实 CLI 流实测 242 MB/s，按 03 §8.2 换算，20MB/s 刷屏只占单核约 10.5%；标准改为 ≥ 150 MB/s，M1 做多会话压测时复核 | S1/M1 |
 
 ---
 
@@ -29,7 +30,7 @@
 | **D-03** | **Agent 之间的调用由各家 CLI 用命令行完成**（`codex exec`、`agy -p` 等）；产品只观察，不干预；不管各 Agent 自己的子代理 | [ADR-0005](adr/0005-native-terminal-host-and-cli-native-delegation.md)、[03 §7](03-architecture-spec.md) |
 | **D-04** | **不写任何 CLI 配置文件**，也不在用户仓库留下文件；接入只通过启动参数、环境变量、终端协议应答和只读读取。用户平时的用法（模型、档位、额外参数）存成 anyOne 自己的启动预设 | 沿用原 D-07 的精神；[03 §4.2、§10](03-architecture-spec.md) |
 | **D-05** | 技术栈：**Swift（AppKit）外壳 + Rust 核心 + 自写 Metal 渲染**，不用 Tauri 或 WebView；先只做 macOS（Apple Silicon） | [ADR-0006](adr/0006-swift-shell-rust-core-and-pty-host.md) |
-| **D-06** | VT 引擎**首选 `libghostty-vt` 1.0，备选 `alacritty_terminal`**，由 S1 定案；不 fork，VT 调用收在核心的 `vt` 模块里 | [ADR-0006](adr/0006-swift-shell-rust-core-and-pty-host.md) |
+| **D-06** | VT 引擎**定案 `libghostty-vt` 1.0.2**（S1，2026-11-30，见 Q-08）：M0 起使用官方 xcframework 静态库，固定版本和 sha256，源码构建作为复核手段；不 fork，VT 调用收在核心的 `vt` 模块里。`alacritty_terminal` 只在 M1 遇到阻断性问题时再评估 | [ADR-0006](adr/0006-swift-shell-rust-core-and-pty-host.md)、[03 §2.2](03-architecture-spec.md) |
 | **D-07** | FFI 只用 **cbindgen 生成的 C ABI**；渲染时由 Rust 直接写共享 `MTLBuffer` | [03 §2.3、§3.2](03-architecture-spec.md) |
 | **D-08** | **薄 PTY 守护进程 `anyoned`** 只持有 PTY 和字节环，App 重启时 Agent 不中断；M1 先在进程内运行，M2 迁入守护进程 | [03 §1](03-architecture-spec.md) |
 | **D-09** | 状态主通道是 **OSC 7501**（三家内置）加进程退出；转录文件和单会话注入只作补充；**不做屏幕正则** | [03 §5](03-architecture-spec.md) |

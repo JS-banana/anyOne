@@ -1,6 +1,6 @@
 # ADR-0006：Swift 原生外壳 + Rust 核心 + 薄 PTY 守护进程
 
-- **状态**：已采纳（Accepted）。VT 引擎在 spike S1 后最终确认。
+- **状态**：已采纳（Accepted）。VT 引擎已于 2026-11-30 经 spike S1 确认为 `libghostty-vt` 1.0.2（结论见 [03 §2.2](../03-architecture-spec.md)、[05 D-06](../05-open-decisions.md)）。
 - **日期**：2026-11-30
 - **取代**：ADR-0002（Bun/TS 常驻 Daemon + Tauri v2 首版外壳）。原文已删除，可从 git 历史查阅。
 - **依据**：[同类产品与终端技术栈调研](../research/terminal-landscape.md)、[2026-11-30 双盲咨询](../research/consults/2026-11-30-native-arch.md)
@@ -32,6 +32,6 @@
 
 ## 影响
 
-- **代价**：要维护两种语言、一层 C ABI 和一套 Xcode + Cargo 构建；要自己写 Metal 渲染器；选 libghostty-vt 还要引入 Zig 构建链。
+- **代价**：要维护两种语言、一层 C ABI 和一套 Xcode + Cargo 构建；要自己写 Metal 渲染器。S1 证实 libghostty-vt 可直接用官方预编译 xcframework，日常构建不需要 Zig。
 - **收益**：终端核心和业务核心都握在自己手里，界面层可以独立演进；整个 App 里没有 WebView，后台会话只解析、不绘制，多会话时的开销可控。
 - 我们由 AI Agent 开发，而 Agent 看不到画面，所以 M0 要提供离屏渲染出 PNG 的入口，供主控看图验收（见 [04](../04-roadmap.md)）。

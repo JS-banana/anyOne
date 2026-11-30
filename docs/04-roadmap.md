@@ -2,7 +2,7 @@
 
 原则：**先把核心打通，再打磨体验**。每个阶段都要通过真实验收才进入下一阶段。架构细节以 [03](03-architecture-spec.md) 为准。
 
-> **当前进度（2026-11-30）**：方向和技术栈已定（[ADR-0005](adr/0005-native-terminal-host-and-cli-native-delegation.md)、[ADR-0006](adr/0006-swift-shell-rust-core-and-pty-host.md)）。旧方案（v0.6 协议控制面）的文档和 Phase 0 代码已清理，备份在 `.tmp/archive/control-plane-v0.6-20261130.tar.gz`。下面的执行计划**已于 2026-11-30 经用户确认**，从 S1（以及与它并行的 S2、S4）开始执行。
+> **当前进度（2026-11-30）**：方向和技术栈已定（[ADR-0005](adr/0005-native-terminal-host-and-cli-native-delegation.md)、[ADR-0006](adr/0006-swift-shell-rust-core-and-pty-host.md)）。旧方案（v0.6 协议控制面）的文档和 Phase 0 代码已清理，备份在 `.tmp/archive/control-plane-v0.6-20261130.tar.gz`。下面的执行计划**已于 2026-11-30 经用户确认**。S1、S2、S4 已于当天完成，结论写回了 03（摘要见下面的"开工前验证"）；下一步是 S3。
 
 ---
 
@@ -14,9 +14,9 @@
 
 | 序号 | 单号 | 内容 | 执行者 | 模型 · 档位 | 审查与验收 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| 1 | **S1** | VT 引擎与构建链 spike | pi | sol · xhigh | 主控 |
-| 1′ | **S2** | 实测四家 CLI 的信号与身份（与 S1 并行） | 主控 | — | — |
-| 1″ | **S4** | 实测冷启动与环境水合（与 S1 并行） | 主控 | — | — |
+| 1 | **S1** ✅ | VT 引擎与构建链 spike | pi | sol · xhigh | 主控 |
+| 1′ | **S2** ✅ | 实测四家 CLI 的信号与身份（与 S1 并行） | 主控 | — | — |
+| 1″ | **S4** ✅ | 实测冷启动与环境水合（与 S1 并行） | 主控 | — | — |
 | 2 | **S3** | AppKit 输入与粘贴演示 | pi | sol · high | 主控；**用户试用约 5 分钟**（中文输入、截图粘贴） |
 | 3 | **M0** | 工程骨架 | pi | sol · high | 主控 |
 | 4 | **M1-a** | 核心：`vt`、`io`、`osc`、进程内 PTY、FFI | pi | sol · xhigh | 主控 + Neon 代码审查 |
@@ -40,7 +40,7 @@
 
 ### 前置条件
 
-- S1 需要 Zig：用户已同意执行 `brew install zig`，版本以 libghostty-vt 的要求为准。cbindgen 作为 Rust 的构建依赖引入，不需要全局安装。
+- S1 需要 Zig：已按用户同意执行 `brew install zig`（0.17.1，libghostty-vt 1.0.x 要求 0.17.x）。S1 证实官方 xcframework 可以直接用，M0 起日常构建不需要 Zig。cbindgen 作为 Rust 的构建依赖引入，不需要全局安装。
 - 用户的 Codex 订阅已到期，S2 对 codex 的实测可能只能看到启动阶段的行为（探测、登录提示）；pi 一并实测。
 
 ---
@@ -51,15 +51,35 @@
 
 | 编号 | 验证内容 | 通过标准 |
 | :-- | :-- | :-- |
-| **S1** VT 引擎与构建链（≤ 1 天） | 在 Rust 里静态链接 `libghostty-vt` 1.0（Zig 构建或预编译库），跑通字节喂入、网格读取、CJK 宽字符、渲染状态脏区，以及键盘编码器对 `Shift+Enter`、`⌥+Enter`、`Esc`、`Ctrl+O`、方向键、bracketed paste 的输出 | `cargo test` 通过；100MB 真实 ANSI 流解析 < 250ms；编码结果与预期一致。**构建链受阻超过 4 小时，就改用 `alacritty_terminal` + 自写键盘编码器**，并记录原因 |
+| **S1** VT 引擎与构建链（≤ 1 天） | 在 Rust 里静态链接 `libghostty-vt` 1.0（Zig 构建或预编译库），跑通字节喂入、网格读取、CJK 宽字符、渲染状态脏区，以及键盘编码器对 `Shift+Enter`、`⌥+Enter`、`Esc`、`Ctrl+O`、方向键、bracketed paste 的输出 | `cargo test` 通过；真实 CLI 流解析 ≥ 150 MB/s（原标准是 100MB < 250ms，实测没达到；2026-11-30 用户确认按 03 §8.2 的 CPU 预算重定，见 05 Q-08）；编码结果与预期一致。**构建链受阻超过 4 小时，就改用 `alacritty_terminal` + 自写键盘编码器**，并记录原因 |
 | **S2** CLI 信号与身份（≤ 0.5 天） | 在临时目录分别运行交互式 `claude`、`codex`、`agy`、`pi`：① 应答 OSC 7501 探测后收到的完整状态帧，codex 是否先探测，各状态下的帧格式；② Agent 在 Bash 里发起的 `-p` / `exec` 调用会不会往父 TTY 发 7501；③ `claude --settings`、`agy --settings` 注入 statusLine 时，stdin JSON 的字段，以及与用户已有 statusLine 的合并行为；④ codex 默认模式与 `--no-daemon` 下的进程树归属，以及 `TERM_PROGRAM` 对通知方式的影响；⑤ 用 `proc_pidinfo` 反查 codex 和 agy 打开的转录文件；⑥ 各家的恢复命令能否跨进程重启接续 | 录下各家真实的 PTY 字节流和转录样本，作为后续测试夹具；实测前后对 `~/.claude`、`~/.codex`、`~/.gemini`、`~/.pi` 做目录哈希比对，**确认零改动**；结论写回 03 §5、§6、§9 |
 | **S3** AppKit 输入与粘贴（≤ 0.5 天） | 写一个最小的 `NSTextInputClient` + `CAMetalLayer` 视图，验证中文拼音输入的预编辑和候选窗位置；验证截图后在三家 CLI 里粘贴图片的方式 | 中文输入不吞字，候选框紧贴光标；三家都能识别出粘贴的图片 |
 | **S4** 冷启动与环境水合（≤ 0.25 天） | 在 launchd 空环境下启动：先读缓存秒开，再在后台用 `$SHELL -lc 'env -0'` 刷新 | 首屏 < 200ms；能解析出 nvm 下的 `codex` 和 `~/.local/bin` 下的 CLI；环境里没有 `OTTY_*` 或 `WEZTERM_VERSION` 残留 |
+
+**结论（2026-11-30）**：
+
+- **S1**（分支 `wo/s1-vt`，代码不合入 `main`，保留到 M1 结束；报告在该分支的 `spikes/s1-vt/REPORT.md`）：定案 `libghostty-vt` 1.0.2。
+  - 构建：官方 xcframework 构建 2.4 秒、不需要 Zig；源码构建 128 秒，作为复核手段保留。Rust `staticlib` 能被 Xcode Clang 直接链接；
+  - 功能：18 项功能测试通过，键盘编码 P99 0.04µs；
+  - 吞吐：真实流 242 MB/s，没达到原标准，按预算重定。
+
+  细节写入 03 §2.2、§3.1、§3.2、§8。
+- **S2**：
+  - 四家都内置 OSC 7501，codex 不探测、直接上报；
+  - 防串台成立；
+  - `--settings` 注入的 statusLine 会整体替换用户原有的；
+  - codex 和 agy 能从打开的文件反查到 ID；
+  - 四家都能跨进程恢复；
+  - CLI 配置零改动。
+
+  细节写入 03 §5、§6、§9。codex 的工具进程归属、通知方式，以及回合级恢复，因订阅过期**未能实测**。夹具在 `.tmp/fixtures/s2-20261130/`，含个人信息，未脱敏。
+- **S4**：launchd 环境下 `-lc` 水合耗时 1.6~2.4 秒，读缓存不到 1ms。别家终端和外层 Agent 的标记会经由登录 shell 传下去，要剥离。nvm 在一般用户那里需要 `-ilc` 兜底。细节写入 03 §4.3。
 
 ---
 
 ## M0：工程骨架（约 2 天）
 
+- libghostty-vt 获取脚本：沿用 S1 的 B 链（官方 xcframework 静态库，固定版本和 sha256），参考 `wo/s1-vt` 分支的 `spikes/s1-vt/scripts/fetch-ghostty-vt.sh`；CI 缓存这个产物。
 - Cargo workspace（`crates/anyone-core`、`crates/anyoned`）+ macOS 外壳工程（`apps/macos`；用 Xcode 工程还是 SwiftPM 加打包脚本，由 M0 派活单定，原则是对 Agent 友好、不引入多余工具）；Xcode 构建阶段调用 `scripts/` 编译 Rust 静态库，并用 cbindgen 生成头文件。
 - 环境水合与缓存；SQLite 初始化（WAL、`foreign_keys=ON`）；`ANYONE_HOME` 测试隔离。
 - 离屏渲染入口 `anyOne --render-fixture … --out x.png` 的骨架。

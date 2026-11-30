@@ -23,7 +23,7 @@ anyOne/
 
 - **Rust**：stable 版本，由 M0 的 `rust-toolchain.toml` 锁定。提交前必须通过 `cargo fmt --all --check` 和 `cargo clippy --all-targets -- -D warnings`。
 - **Swift**：使用 Xcode 自带的工具链，开启 Swift 6 严格并发检查；格式化用 `swift-format`。
-- **Zig**：只有 S1 选定 `libghostty-vt` 时才需要，版本在 M0 锁定。
+- **libghostty-vt**：使用官方预编译 xcframework 里的静态库，版本和 sha256 在 M0 的获取脚本里锁定，日常构建不需要 Zig。只有要从源码复核时才用 Zig（1.0.x 要求 0.17.x）。
 - **通用**：UTF-8，LF 换行（见 `.editorconfig` 和 `.gitattributes`）；Rust 缩进 4 个空格，其余 2 个空格。
 
 常用命令（M0 之后可用，以实际脚本为准）：
