@@ -1,0 +1,295 @@
+use super::*;
+use std::os::unix::fs::{MetadataExt, symlink};
+
+#[test]
+fn parses_only_marked_nul_records() {
+    assert_eq!(parse(b"banner\0PATH=ignored\0"), Err(Error::NoMarker));
+    let output = b"banner\nPATH=ignored\0junk\0anyOne-env-v1\0VALUE=a\nb=c\0EMPTY=\0RAW=\xff\0";
+    assert_eq!(
+        parse(output).unwrap(),
+        vec![
+            ("VALUE".into(), "a\nb=c".into()),
+            ("EMPTY".into(), "".into()),
+            ("RAW".into(), OsString::from_vec(vec![0xff])),
+        ]
+    );
+    assert_eq!(
+        parse(b"\0anyOne-env-v1\0KEY=truncated"),
+        Err(Error::MalformedOutput)
+    );
+}
+
+#[test]
+fn strips_only_the_specified_names() {
+    for key in [
+        "OTTY_TOKEN",
+        "WEZTERM_PANE",
+        "KITTY_WINDOW_ID",
+        "GHOSTTY_RESOURCES_DIR",
+        "ITERM_PROFILE",
+        "WARP_TOKEN",
+        "ALACRITTY_SOCKET",
+        "VSCODE_PID",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "TERM_SESSION_ID",
+        "LC_TERMINAL",
+        "LC_TERMINAL_VERSION",
+        "CLAUDECODE",
+        "CLAUDE_CODE_TOKEN",
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "_",
+    ] {
+        assert!(is_foreign(key.as_bytes()), "did not strip {key}");
+    }
+    for key in [
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDECODE_EXTRA",
+        "TERM_SESSION_ID_EXTRA",
+        "PWD_EXTRA",
+        "PATH",
+        "USER_API_KEY",
+    ] {
+        assert!(!is_foreign(key.as_bytes()), "incorrectly stripped {key}");
+    }
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    home: PathBuf,
+    shell: PathBuf,
+    login: PathBuf,
+    interactive: PathBuf,
+    calls: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let home = temp.path().join("home");
+        let shell = temp.path().join("shell");
+        let login = temp.path().join("login");
+        let interactive = temp.path().join("interactive");
+        let calls = temp.path().join("calls");
+        for dir in [&login, &interactive] {
+            fs::create_dir(dir).unwrap();
+            symlink("/usr/bin/env", dir.join("env")).unwrap();
+        }
+        let fixture = Self {
+            _temp: temp,
+            home,
+            shell,
+            login,
+            interactive,
+            calls,
+        };
+        fixture.script(
+            r#"
+[ "${OTTY_TOKEN+x}${CLAUDECODE+x}" = "" ] || exit 1
+[ "$CLAUDE_CONFIG_DIR" = kept ] || exit 1
+printf '%s\n' "$1" >> "$CALLS"
+case "$1" in
+    -lc) export PATH="$LOGIN" ;;
+    -ilc) export PATH="$INTERACTIVE" ;;
+    *) exit 1 ;;
+esac
+export OTTY_TOKEN=output-must-be-stripped
+printf 'rc banner without newline'
+eval "$2"
+"#,
+        );
+        fixture
+    }
+
+    fn script(&self, text: &str) {
+        fs::write(&self.shell, format!("#!/bin/sh\n{text}")).unwrap();
+        fs::set_permissions(&self.shell, Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn vars(&self) -> Variables {
+        let mut vars: Variables = [
+            ("ANYONE_HOME", &self.home),
+            ("LOGIN", &self.login),
+            ("INTERACTIVE", &self.interactive),
+            ("CALLS", &self.calls),
+        ]
+        .map(|(key, value)| (key.into(), value.as_os_str().into()))
+        .into();
+        vars.extend(
+            [
+                ("OTTY_TOKEN", "parent-token"),
+                ("CLAUDECODE", "parent"),
+                ("CLAUDE_CONFIG_DIR", "kept"),
+            ]
+            .map(|(key, value)| (key.into(), value.into())),
+        );
+        vars
+    }
+
+    fn refresh(&self) -> Result<Detection, Error> {
+        refresh_from(&self.home, &self.shell, self.vars(), None)
+    }
+}
+
+fn tool(dir: &Path, kind: &str, executable: bool) {
+    let path = dir.join(kind);
+    // Detection must never execute these files.
+    fs::write(&path, b"not a real executable").unwrap();
+    fs::set_permissions(
+        path,
+        Permissions::from_mode(if executable { 0o700 } else { 0o600 }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn interactive_fallback_is_remembered_and_both_environments_are_cleaned() {
+    let f = Fixture::new();
+    for kind in AGENTS.into_iter().chain(["node"]) {
+        if kind != "pi" {
+            tool(&f.login, kind, true);
+        }
+        tool(&f.interactive, kind, true);
+    }
+    let result = f.refresh().unwrap();
+    assert!(result.complete());
+    assert_eq!(result.mode, Mode::Interactive);
+    let cache = read_cache(&f.home).unwrap();
+    assert!(
+        !cache
+            .variables
+            .iter()
+            .any(|(key, _)| is_foreign(key.as_bytes()))
+    );
+    assert!(
+        cache
+            .variables
+            .contains(&("CLAUDE_CONFIG_DIR".into(), "kept".into()))
+    );
+    assert_eq!(f.refresh().unwrap().mode, Mode::Interactive);
+    assert_eq!(fs::read_to_string(&f.calls).unwrap(), "-lc\n-ilc\n-ilc\n");
+}
+
+#[test]
+fn login_wins_equal_counts_even_when_interactive_was_cached() {
+    let f = Fixture::new();
+    write_cache(
+        &f.home,
+        &Cache {
+            mode: Mode::Interactive,
+            variables: Vec::new(),
+        },
+    )
+    .unwrap();
+    tool(&f.interactive, "agy", true);
+    tool(&f.login, "claude", true);
+    assert_eq!(f.refresh().unwrap().mode, Mode::Login);
+    assert_eq!(fs::read_to_string(&f.calls).unwrap(), "-ilc\n-lc\n");
+}
+
+#[test]
+fn missing_node_triggers_fallback_and_non_executable_files_do_not_count() {
+    let f = Fixture::new();
+    for kind in AGENTS {
+        tool(&f.login, kind, true);
+        tool(&f.interactive, kind, kind != "pi");
+    }
+    let result = f.refresh().unwrap();
+    assert_eq!(result.mode, Mode::Login);
+    assert!(result.agents[1].path.is_some());
+    assert!(!result.agents[1].node_ok);
+    assert_eq!(fs::read_to_string(&f.calls).unwrap(), "-lc\n-ilc\n");
+    let cache = Cache {
+        mode: Mode::Interactive,
+        variables: vec![("PATH".into(), f.interactive.as_os_str().into())],
+    };
+    assert!(cache.detect().agents[3].path.is_none());
+}
+
+#[test]
+fn missing_node_does_not_override_the_login_tie_break() {
+    let f = Fixture::new();
+    for kind in AGENTS {
+        tool(&f.login, kind, true);
+        tool(&f.interactive, kind, true);
+    }
+    tool(&f.interactive, "node", true);
+    let result = f.refresh().unwrap();
+    assert_eq!(result.mode, Mode::Login);
+    assert!(!result.agents[1].node_ok);
+    assert_eq!(fs::read_to_string(&f.calls).unwrap(), "-lc\n-ilc\n");
+}
+
+#[test]
+fn timeout_kills_the_whole_group_even_if_the_leader_exited() {
+    let f = Fixture::new();
+    f.script("/bin/sleep 60 &\nprintf '%s %s\\n' \"$$\" \"$!\" > \"$CALLS\"\nexit 0\n");
+    let result = run_shell(&f.shell, Mode::Login, &f.vars(), Duration::from_millis(500));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let pids: Vec<c_int> = fs::read_to_string(&f.calls)
+        .unwrap()
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 2);
+    for pid in pids {
+        loop {
+            // SAFETY: signal zero only checks for existence.
+            const ESRCH: i32 = 3;
+            if unsafe { kill(pid, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(ESRCH)
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                // SAFETY: clean up the test descendant if the group kill regresses.
+                unsafe { kill(pid, SIGKILL) };
+                panic!("process from timed-out group is still present");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(result, Err(Error::Timeout));
+}
+
+#[test]
+fn cache_is_private_and_replaced_atomically_and_invalid_json_recovers() {
+    let f = Fixture::new();
+    let path = f.home.join(CACHE_NAME);
+    let cache = Cache {
+        mode: Mode::Interactive,
+        variables: Vec::new(),
+    };
+    write_cache(&f.home, &cache).unwrap();
+    assert_eq!(fs::metadata(&f.home).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    let old_reader = fs::File::open(&path).unwrap();
+    fs::write(&path, b"broken json").unwrap();
+    assert!(read_cache(&f.home).is_none());
+    f.refresh().unwrap();
+    assert_eq!(read_cache(&f.home).unwrap().mode, Mode::Login);
+    assert_ne!(
+        old_reader.metadata().unwrap().ino(),
+        fs::metadata(&path).unwrap().ino()
+    );
+    let mut old_contents = String::new();
+    (&old_reader).read_to_string(&mut old_contents).unwrap();
+    assert_eq!(old_contents, "broken json");
+    assert_eq!(fs::read_dir(&f.home).unwrap().count(), 1);
+}
+
+#[test]
+fn refuses_to_write_in_a_non_private_existing_home() {
+    let f = Fixture::new();
+    fs::create_dir(&f.home).unwrap();
+    fs::set_permissions(&f.home, Permissions::from_mode(0o755)).unwrap();
+    let cache = Cache {
+        mode: Mode::Login,
+        variables: Vec::new(),
+    };
+    assert_eq!(write_cache(&f.home, &cache), Err(Error::CacheWrite));
+    assert_eq!(fs::metadata(&f.home).unwrap().mode() & 0o777, 0o755);
+    assert!(!f.home.join(CACHE_NAME).exists());
+}

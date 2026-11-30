@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/anyone-core"]
+resolver = "3"

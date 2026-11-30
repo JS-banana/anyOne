@@ -1,0 +1,390 @@
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::ffi::{CString, OsString, c_char, c_int};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const MARKER: &[u8] = b"\0anyOne-env-v1\0";
+const SHELL_COMMAND: &str = "printf '\\000anyOne-env-v1\\000'; command env -0";
+const CACHE_NAME: &str = "env-cache.json";
+const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+// Darwin SDK: sys/fcntl.h, sys/signal.h and sys/unistd.h.
+const F_SETFL: c_int = 4;
+const O_NONBLOCK: c_int = 4;
+const O_NOFOLLOW: c_int = 0x100;
+const SIGKILL: c_int = 9;
+const X_OK: c_int = 1;
+unsafe extern "C" {
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    fn kill(pid: c_int, signal: c_int) -> c_int;
+    fn access(path: *const c_char, mode: c_int) -> c_int;
+}
+
+// Preserve Unix environment bytes (not all values are necessarily UTF-8).
+type Variables = Vec<(OsString, OsString)>;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) enum Mode {
+    #[serde(rename = "-lc")]
+    Login,
+    #[serde(rename = "-ilc")]
+    Interactive,
+}
+
+impl Mode {
+    pub(super) fn arg(self) -> &'static str {
+        match self {
+            Self::Login => "-lc",
+            Self::Interactive => "-ilc",
+        }
+    }
+
+    fn timeout(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Login => 5,
+            Self::Interactive => 8,
+        })
+    }
+
+    fn alternate(self) -> Self {
+        match self {
+            Self::Login => Self::Interactive,
+            Self::Interactive => Self::Login,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Cache {
+    mode: Mode,
+    variables: Variables,
+}
+
+pub(super) const AGENT_COUNT: usize = 4;
+const AGENTS: [&str; AGENT_COUNT] = ["claude", "codex", "agy", "pi"];
+
+pub(super) struct Agent {
+    pub kind: &'static str,
+    pub path: Option<PathBuf>,
+    pub node_ok: bool,
+}
+
+pub(super) struct Detection {
+    pub mode: Mode,
+    pub agents: [Agent; AGENT_COUNT],
+}
+
+// Error variants intentionally do not carry paths, shell output or parser errors.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Error {
+    MissingHome,
+    MissingShell,
+    NoMarker,
+    MalformedOutput,
+    ShellIo,
+    ShellFailed,
+    Timeout,
+    CacheWrite,
+}
+
+fn is_foreign(name: &[u8]) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"OTTY_",
+        b"WEZTERM_",
+        b"KITTY_",
+        b"GHOSTTY_",
+        b"ITERM_",
+        b"WARP_",
+        b"ALACRITTY_",
+        b"VSCODE_",
+        b"TERM_PROGRAM",
+        b"LC_TERMINAL",
+        b"CLAUDE_CODE_",
+    ];
+    matches!(
+        name,
+        b"TERM_SESSION_ID" | b"CLAUDECODE" | b"PWD" | b"OLDPWD" | b"SHLVL" | b"_"
+    ) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+fn clean(variables: Variables) -> Variables {
+    variables
+        .into_iter()
+        .filter(|(key, _)| !is_foreign(key.as_bytes()))
+        .collect()
+}
+
+fn parse(bytes: &[u8]) -> Result<Variables, Error> {
+    let start = bytes
+        .windows(MARKER.len())
+        .position(|part| part == MARKER)
+        .ok_or(Error::NoMarker)?;
+    let payload = &bytes[start + MARKER.len()..];
+    if payload.is_empty() {
+        return Ok(Vec::new());
+    }
+    let payload = payload.strip_suffix(&[0]).ok_or(Error::MalformedOutput)?;
+    payload
+        .split(|byte| *byte == 0)
+        .map(|item| {
+            let eq = item
+                .iter()
+                .position(|b| *b == b'=')
+                .filter(|index| *index > 0)
+                .ok_or(Error::MalformedOutput)?;
+            Ok((
+                OsString::from_vec(item[..eq].to_vec()),
+                OsString::from_vec(item[eq + 1..].to_vec()),
+            ))
+        })
+        .collect()
+}
+
+fn run_shell(
+    shell: &Path,
+    mode: Mode,
+    inherited: &Variables,
+    timeout: Duration,
+) -> Result<Variables, Error> {
+    if timeout.is_zero() {
+        return Err(Error::Timeout);
+    }
+    let deadline = Instant::now() + timeout;
+    let (mut reader, writer) = io::pipe().map_err(|_| Error::ShellIo)?;
+    // SAFETY: the new pipe reader is live, and F_SETFL takes one int argument.
+    if unsafe { fcntl(reader.as_raw_fd(), F_SETFL, O_NONBLOCK) } < 0 {
+        return Err(Error::ShellIo);
+    }
+    // Drop the Command (and its parent copy of the pipe writer) after spawning.
+    let mut child = Command::new(shell)
+        .args([mode.arg(), SHELL_COMMAND])
+        .env_clear()
+        .envs(inherited.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|_| Error::ShellIo)?;
+    let mut output = Vec::new();
+    let mut buffer = [0; 16 * 1024];
+    let mut eof = false;
+    let error = loop {
+        if Instant::now() >= deadline {
+            break Error::Timeout;
+        }
+        if !eof {
+            match reader.read(&mut buffer) {
+                Ok(0) => eof = true,
+                Ok(n) if output.len() + n <= MAX_OUTPUT => {
+                    output.extend_from_slice(&buffer[..n]);
+                    continue;
+                }
+                Ok(_) => break Error::MalformedOutput,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(_) => break Error::ShellIo,
+            }
+        }
+        // Don't reap the group leader while descendants still hold stdout open.
+        // Keeping its pid reserved lets us signal the group safely on timeout.
+        if eof {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return parse(&output).map(clean),
+                Ok(Some(_)) => return Err(Error::ShellFailed),
+                Ok(None) => (),
+                Err(_) => break Error::ShellIo,
+            }
+        }
+        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+    };
+    // SAFETY: process_group(0) created a group with this unreaped child's pid.
+    unsafe { kill(-(child.id() as c_int), SIGKILL) };
+    let _ = child.wait();
+    Err(error)
+}
+
+fn find_executable(paths: &[PathBuf], name: &str) -> Option<PathBuf> {
+    paths.iter().find_map(|dir| {
+        let path = dir.join(name);
+        if !path.is_file() {
+            return None;
+        }
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: access only borrows the C string; no executable is launched.
+        (unsafe { access(c_path.as_ptr(), X_OK) } == 0).then_some(path)
+    })
+}
+
+impl Cache {
+    fn detect(&self) -> Detection {
+        let paths: Vec<_> = self
+            .variables
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| {
+                env::split_paths(value)
+                    .filter_map(|dir| {
+                        std::path::absolute(if dir.as_os_str().is_empty() {
+                            Path::new(".")
+                        } else {
+                            &dir
+                        })
+                        .ok()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Detection {
+            mode: self.mode,
+            agents: AGENTS.map(|kind| Agent {
+                kind,
+                path: find_executable(&paths, kind),
+                node_ok: kind == "codex" && find_executable(&paths, "node").is_some(),
+            }),
+        }
+    }
+}
+
+impl Detection {
+    fn count(&self) -> usize {
+        self.agents
+            .iter()
+            .filter(|agent| agent.path.is_some())
+            .count()
+    }
+
+    fn complete(&self) -> bool {
+        self.count() == AGENT_COUNT && self.agents.iter().any(|a| a.kind == "codex" && a.node_ok)
+    }
+}
+
+fn home() -> Result<PathBuf, Error> {
+    env::var_os("ANYONE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".anyone")))
+        .ok_or(Error::MissingHome)
+}
+
+fn is_private_dir(home: &Path) -> bool {
+    fs::symlink_metadata(home).is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o777 == 0o700)
+}
+
+fn read_cache(home: &Path) -> Option<Cache> {
+    if !is_private_dir(home) {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(home.join(CACHE_NAME))
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o777 != 0o600 {
+        return None;
+    }
+    // Serde's detailed errors can contain raw environment values; never expose them.
+    serde_json::from_reader(io::BufReader::new(file)).ok()
+}
+
+fn write_cache(home: &Path, cache: &Cache) -> Result<(), Error> {
+    (|| -> io::Result<()> {
+        DirBuilder::new().mode(0o700).recursive(true).create(home)?;
+        // Never change permissions on an existing directory supplied via ANYONE_HOME.
+        if !is_private_dir(home) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (temp, file) = loop {
+            let counter = NEXT.fetch_add(1, Ordering::Relaxed);
+            let temp = home.join(format!(".{CACHE_NAME}.{}.{counter}", std::process::id()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)
+            {
+                Ok(file) => break (temp, file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let result = (|| -> io::Result<()> {
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            serde_json::to_writer(&file, cache)?;
+            file.sync_all()?;
+            fs::rename(&temp, home.join(CACHE_NAME))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    })()
+    .map_err(|_| Error::CacheWrite)
+}
+
+pub(super) fn cached_detection() -> Option<Detection> {
+    read_cache(&home().ok()?).map(|cache| cache.detect())
+}
+
+pub(super) fn refresh(budget: Option<Duration>) -> Result<Detection, Error> {
+    let home = home()?;
+    let shell = env::var_os("SHELL")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or(Error::MissingShell)?;
+    refresh_from(&home, &shell, env::vars_os().collect(), budget)
+}
+
+fn refresh_from(
+    home: &Path,
+    shell: &Path,
+    inherited: Variables,
+    budget: Option<Duration>,
+) -> Result<Detection, Error> {
+    let start = Instant::now();
+    let inherited = clean(inherited);
+    let preferred = read_cache(home).map_or(Mode::Login, |cache| cache.mode);
+    let attempt = |mode: Mode| {
+        let timeout = budget.map_or(mode.timeout(), |total| {
+            total.saturating_sub(start.elapsed()).min(mode.timeout())
+        });
+        let variables = run_shell(shell, mode, &inherited, timeout)?;
+        let cache = Cache { mode, variables };
+        let detection = cache.detect();
+        Ok((cache, detection))
+    };
+    let first = attempt(preferred);
+    let (cache, detection) = match first {
+        Ok(result) if result.1.complete() => result,
+        first => match (first, attempt(preferred.alternate())) {
+            (Ok(first), Ok(second)) => {
+                let rank = |item: &(Cache, Detection)| (item.1.count(), item.0.mode == Mode::Login);
+                if rank(&second) > rank(&first) {
+                    second
+                } else {
+                    first
+                }
+            }
+            (Ok(result), Err(_)) | (Err(_), Ok(result)) => result,
+            (Err(first), Err(_)) => return Err(first),
+        },
+    };
+    write_cache(home, &cache)?;
+    Ok(detection)
+}
+
+#[cfg(test)]
+mod tests;
