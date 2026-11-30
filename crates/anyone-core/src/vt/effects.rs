@@ -42,6 +42,8 @@ pub(super) struct Receiver {
     effects: Effects,
     held: bool,
     #[cfg(test)]
+    pub trace: bool,
+    #[cfg(test)]
     pub reports: Vec<ProgramStatus>,
     #[cfg(test)]
     pub title_changes: usize,
@@ -53,6 +55,8 @@ impl Receiver {
             size,
             effects: Effects::default(),
             held: false,
+            #[cfg(test)]
+            trace: false,
             #[cfg(test)]
             reports: Vec::new(),
             #[cfg(test)]
@@ -155,7 +159,7 @@ struct ClipboardRequest {
 
 fn callback<T>(userdata: *mut c_void, fallback: T, f: impl FnOnce(&mut Receiver) -> T) -> T {
     // SAFETY: only registered by Terminal; the receiver is fixed in its
-    // UnsafeCell and never borrowed by the caller during an engine call.
+    // heap allocation and never borrowed by the caller during an engine call.
     // TITLE is explicitly callback-safe and does not trigger another callback.
     let receiver = unsafe { &mut *userdata.cast::<Receiver>() };
     match catch_unwind(AssertUnwindSafe(|| f(receiver))) {
@@ -195,7 +199,9 @@ extern "C" fn program_status(_: Handle, data: *mut c_void, report: *const Status
             message: report.message.cleaned(),
         };
         #[cfg(test)]
-        r.reports.push(status.clone());
+        if r.trace {
+            r.reports.push(status.clone());
+        }
         r.effects.status = Some((status.state != 5).then_some(status));
     });
 }
@@ -250,7 +256,9 @@ extern "C" fn clipboard(_: Handle, data: *mut c_void, request: *const ClipboardR
                 .is_some_and(|mime| mime.eq_ignore_ascii_case(b"text/plain"))
         }) {
             if content.data.len <= CLIPBOARD_LIMIT {
-                r.effects.clipboard = Some(content.data.plain());
+                if let Ok(text) = std::str::from_utf8(content.data.bytes()) {
+                    r.effects.clipboard = Some(text.to_owned());
+                }
             } else {
                 r.effects.dropped_clipboard = r.effects.dropped_clipboard.saturating_add(1);
             }
@@ -281,7 +289,7 @@ extern "C" fn size(_: Handle, data: *mut c_void, out: *mut Size) -> bool {
     })
 }
 
-pub(super) fn install(terminal: Handle, receiver: *mut Receiver) -> bool {
+pub(super) unsafe fn install(terminal: Handle, receiver: *mut Receiver) -> bool {
     // SAFETY: caller owns the terminal and keeps userdata alive through free.
     // Option numbers and pointer types match GhosttyTerminalOption; the
     // engine copies scalar values and colors during set.
@@ -309,4 +317,42 @@ pub(super) fn install(terminal: Handle, receiver: *mut Receiver) -> bool {
         .into_iter()
         .chain(colors.iter().map(|(opt, rgb)| (*opt, rgb.as_ptr().cast())))
         .all(|(opt, value)| unsafe { ghostty_terminal_set(terminal, opt, value) } == SUCCESS)
+}
+
+#[cfg(test)]
+#[test]
+fn clipboard_limits_decoded_representation() {
+    unsafe extern "C" fn unused_reply(_: *const ClipboardRequest, _: *const c_void) {}
+    let mut receiver = Receiver::new(Size {
+        rows: 1,
+        cols: 1,
+        w: 1,
+        h: 1,
+    });
+    let data = vec![b'a'; CLIPBOARD_LIMIT + 1];
+    let content = ClipboardContent {
+        mime: Text::borrowed(b"text/plain;charset=utf-8"),
+        data: Text {
+            ptr: data.as_ptr(),
+            len: data.len(),
+        },
+    };
+    let request = ClipboardRequest {
+        location: 0,
+        contents: &content,
+        contents_len: 1,
+        name: Text::EMPTY,
+        granted: false,
+        can_remember: false,
+        ctx: ptr::null(),
+        reply: unused_reply,
+    };
+    clipboard(
+        ptr::null_mut(),
+        ptr::from_mut(&mut receiver).cast(),
+        &request,
+    );
+    let effects = receiver.drain();
+    assert!(effects.clipboard.is_none());
+    assert_eq!(effects.dropped_clipboard, 1);
 }

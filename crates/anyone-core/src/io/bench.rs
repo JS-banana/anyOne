@@ -1,0 +1,173 @@
+use super::*;
+use std::io::Write;
+use std::path::Path;
+
+fn isolated_home() {
+    let path =
+        std::env::var_os("ANYONE_HOME").expect("set ANYONE_HOME to an empty /tmp test directory");
+    let path = PathBuf::from(path).canonicalize().unwrap();
+    assert!(path.starts_with("/private/tmp") && path != Path::new("/private/tmp"));
+    assert!(
+        path.read_dir().unwrap().next().is_none(),
+        "benchmark needs its own empty home"
+    );
+}
+
+fn spawn(rt: &Runtime, argv: &[&str]) -> u64 {
+    rt.spawn(Spawn {
+        argv: argv.iter().map(OsString::from).collect(),
+        cwd: "/tmp".into(),
+        size: Size {
+            cols: 200,
+            rows: 50,
+            cell_w: 8,
+            cell_h: 16,
+        },
+    })
+    .unwrap()
+    .id
+}
+
+fn seconds(time: libc::timeval) -> f64 {
+    time.tv_sec as f64 + time.tv_usec as f64 / 1_000_000.0
+}
+
+fn cpu() -> f64 {
+    // SAFETY: getrusage fully initializes the local C output on success.
+    unsafe {
+        let mut value = MaybeUninit::<libc::rusage>::uninit();
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, value.as_mut_ptr()), 0);
+        let value = value.assume_init();
+        seconds(value.ru_utime) + seconds(value.ru_stime)
+    }
+}
+
+#[test]
+#[ignore = "release throughput benchmark; set ANYONE_HOME to an empty /tmp directory"]
+fn bench_pty() {
+    isolated_home();
+    let fixtures: [&[u8]; 5] = [
+        include_bytes!("../../tests/fixtures/claude2.pty.bin"),
+        include_bytes!("../../tests/fixtures/claude4.pty.bin"),
+        include_bytes!("../../tests/fixtures/codex2.pty.bin"),
+        include_bytes!("../../tests/fixtures/agy2.pty.bin"),
+        include_bytes!("../../tests/fixtures/pi1.pty.bin"),
+    ];
+    let mixed = fixtures.concat();
+    let repeat = 100_000_000usize.div_ceil(mixed.len());
+    let bytes = mixed.len() * repeat;
+    let mut file = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+    for _ in 0..repeat {
+        file.write_all(&mixed).unwrap();
+    }
+    let (tx, rx) = mpsc::channel();
+    let rt = Runtime::new(Box::new(move |_, event| {
+        let item = match event {
+            Event::Dirty => (true, None),
+            Event::Summary(s) => (false, s.exit.map(|exit| (exit, s.dropped_replies))),
+        };
+        let _ = tx.send(item);
+    }))
+    .unwrap();
+    let id = spawn(
+        &rt,
+        &[
+            "/bin/sh",
+            "-c",
+            r#"
+        IFS= read -r go || exit 2
+        /bin/stty raw -echo || exit 3
+        exec 3<&0
+        /bin/cat <&3 >/dev/null &
+        reader=$!
+        /bin/cat "$1"
+        status=$?
+        kill "$reader" 2>/dev/null
+        wait "$reader" 2>/dev/null
+        exit "$status"
+    "#,
+            "sh",
+            file.path().to_str().unwrap(),
+        ],
+    );
+    rt.visible(id, true).unwrap();
+    let mut dirty = 0;
+    let before = cpu();
+    let start = Instant::now();
+    rt.write(id, b"go\n").unwrap();
+    let end = start + Duration::from_secs(8);
+    let (exit, dropped) = loop {
+        let remaining = end.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out draining benchmark PTY");
+        let item = rx.recv_timeout(remaining).unwrap();
+        dirty += usize::from(item.0);
+        if let Some(finished) = item.1 {
+            break finished;
+        }
+    };
+    let wall = start.elapsed().as_secs_f64();
+    let used = cpu() - before;
+    assert_eq!(exit, Exit::Code(0));
+    println!(
+        "7b: {bytes} bytes; wall={wall:.3}s; {:.2} MB/s; CPU={used:.3}s (CPU/wall={:.3}); Dirty={dirty}; dropped replies={dropped}",
+        bytes as f64 / 1_000_000.0 / wall,
+        used / wall
+    );
+}
+
+fn worker_cpu(thread: libc::mach_port_t) -> f64 {
+    // SAFETY: thread_basic_info matches THREAD_BASIC_INFO and is initialized on success.
+    unsafe {
+        let mut info = MaybeUninit::<libc::thread_basic_info>::uninit();
+        let mut count = libc::THREAD_BASIC_INFO_COUNT;
+        assert_eq!(
+            libc::thread_info(
+                thread,
+                libc::THREAD_BASIC_INFO as u32,
+                info.as_mut_ptr().cast(),
+                &mut count
+            ),
+            0
+        );
+        let info = info.assume_init();
+        f64::from(info.user_time.seconds + info.system_time.seconds)
+            + f64::from(info.user_time.microseconds + info.system_time.microseconds) / 1_000_000.0
+    }
+}
+
+#[test]
+#[ignore = "idle benchmark; set ANYONE_HOME to an empty /tmp directory"]
+fn bench_idle() {
+    isolated_home();
+    let (tx, rx) = mpsc::channel();
+    let rt = Runtime::new(Box::new(move |_, event| {
+        if let Event::Summary(s) = event
+            && s.title == "probe"
+            && s.exit.is_none()
+        {
+            // SAFETY: this is the live IO pthread, which stays alive during measurement.
+            let _ = tx.send(unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) });
+        }
+    }))
+    .unwrap();
+    spawn(
+        &rt,
+        &[
+            "/bin/sh",
+            "-c",
+            "printf '\\033]2;probe\\007'; exec /bin/sleep 30",
+        ],
+    );
+    let thread = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    for _ in 0..9 {
+        spawn(&rt, &["/bin/sleep", "30"]);
+    }
+    let start = Instant::now();
+    let before = worker_cpu(thread);
+    std::thread::sleep(Duration::from_secs(5));
+    let used = worker_cpu(thread) - before;
+    println!(
+        "7c: 10 sleeping PTYs; wall={:.3}s; IO thread CPU={used:.6}s",
+        start.elapsed().as_secs_f64()
+    );
+}

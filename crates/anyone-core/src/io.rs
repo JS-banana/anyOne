@@ -2,6 +2,9 @@
 //! before accepting commands, including bytes not yet transferred to the PTY.
 mod kqueue;
 
+#[cfg(test)]
+mod bench;
+
 use crate::{
     env,
     pty::{CLOSE_GRACE, Closing, Exit, Pty, Size},
@@ -22,6 +25,7 @@ const WRITE_LIMIT: usize = 8 * 1024 * 1024;
 const DIRTY_DELAY: Duration = Duration::from_millis(4);
 const SUMMARY_INTERVAL: Duration = Duration::from_millis(250);
 const HOLD_LIMIT: Duration = Duration::from_secs(1);
+const REAP_RETRY: Duration = Duration::from_millis(1);
 
 // Darwin pthread/qos.h. libc does not declare this entry point.
 const QOS_CLASS_UTILITY: u32 = 0x11;
@@ -102,15 +106,11 @@ enum Command {
 pub(crate) struct Runtime {
     shared: Arc<Shared>,
     id: ThreadId,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
 }
 
 impl Runtime {
     pub fn new(callback: Callback) -> io::Result<Self> {
-        Self::start(callback, CLOSE_GRACE)
-    }
-
-    fn start(callback: Callback, grace: Duration) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             queue: Queue::new()?,
             inbox: Mutex::default(),
@@ -123,14 +123,17 @@ impl Runtime {
                 // SAFETY: set QoS for this thread only, with a valid priority.
                 let code = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
                 let _ = ready.send(code);
-                if code == 0 {
-                    let _ = Driver::new(&worker, callback, grace).run();
-                }
+                let result = if code == 0 {
+                    Driver::new(&worker, callback).run()
+                } else {
+                    Err(io::Error::from_raw_os_error(code))
+                };
                 // Also disconnect any pending spawn if the kqueue loop failed.
                 let mut inbox = worker.inbox.lock().unwrap();
                 inbox.stopping = true;
                 inbox.commands.clear();
                 inbox.sessions.clear();
+                result
             })?;
         match started.recv() {
             Ok(0) => Ok(Self {
@@ -242,14 +245,18 @@ impl Runtime {
         if self.on_worker() {
             return Err(Error::WouldBlock);
         }
-        if let Some(thread) = self.thread.lock().unwrap().take() {
+        let thread = self.thread.lock().unwrap().take();
+        if let Some(thread) = thread {
             {
                 let mut inbox = self.shared.inbox.lock().unwrap();
                 inbox.stopping = true;
                 inbox.sessions.clear();
                 let _ = self.shared.queue.wake();
             }
-            thread.join().map_err(|_| Error::System)?;
+            thread
+                .join()
+                .map_err(|_| Error::System)?
+                .map_err(|_| Error::System)?;
         }
         Ok(())
     }
@@ -269,7 +276,7 @@ struct Session {
     write_enabled: bool,
     write_closed: bool,
     eof: bool,
-    root_exit: Option<Exit>,
+    root_exit: RootExit,
     closing: Option<Closing>,
     close_due: Option<Instant>,
     visible: bool,
@@ -282,6 +289,12 @@ struct Session {
     final_sent: bool,
 }
 
+enum RootExit {
+    Running,
+    ReapAfter(Instant),
+    Exited(Exit),
+}
+
 impl Session {
     fn new(pty: Pty, screen: Screen) -> Self {
         Self {
@@ -292,7 +305,7 @@ impl Session {
             write_enabled: false,
             write_closed: false,
             eof: false,
-            root_exit: None,
+            root_exit: RootExit::Running,
             closing: None,
             close_due: None,
             visible: false,
@@ -320,8 +333,9 @@ impl Session {
         if effects.held && (!self.engine_held || effects.hold_ended) {
             self.hold_due = Some(now + HOLD_LIMIT);
             self.dirty_due = None;
-        } else if effects.hold_ended {
-            self.hold_due = None;
+        } else if effects.hold_ended && self.hold_due.take().is_some() {
+            // A begin/end pair entirely inside one feed never suspended a
+            // render wakeup between feeds. Coalesce it as ordinary output.
             self.dirty(now, true);
         }
         self.engine_held = effects.held;
@@ -509,10 +523,10 @@ impl Session {
         self.watch_writes(&shared.queue, id)
     }
 
-    fn begin_close(&mut self, shared: &Shared, id: u64, grace: Duration) -> io::Result<()> {
+    fn begin_close(&mut self, shared: &Shared, id: u64) -> io::Result<()> {
         if self.closing.is_none() {
             let now = Instant::now();
-            self.closing = Some(Closing::start(&mut self.pty, now, grace));
+            self.closing = Some(Closing::start(&mut self.pty, now, CLOSE_GRACE));
             self.close_due = Some(now);
             self.dirty_due = None;
             self.hold_due = None;
@@ -522,27 +536,42 @@ impl Session {
         Ok(())
     }
 
-    fn tick(
-        &mut self,
-        id: u64,
-        callback: &Callback,
-        grace: Duration,
-        now: Instant,
-    ) -> (bool, Option<Instant>) {
-        let finished = self.eof && self.root_exit.is_some();
-        if finished {
-            self.pty.close_master();
-            if self.summary.exit.is_none() {
-                self.summary.exit = self.root_exit;
-                self.summary_pending = true;
-            }
+    fn try_reap(&mut self, now: Instant) {
+        // Registration may race with a very short command. Never block in
+        // waitpid, even if NOTE_EXIT/ESRCH precedes the waitable child state.
+        self.root_exit = self
+            .pty
+            .reap()
+            .map_or(RootExit::ReapAfter(now + REAP_RETRY), RootExit::Exited);
+        if self.closing.is_some() {
+            self.close_due = Some(now);
+        }
+    }
+
+    fn tick(&mut self, id: u64, callback: &Callback, now: Instant) -> (bool, Option<Instant>) {
+        if matches!(self.root_exit, RootExit::ReapAfter(due) if now >= due) {
+            self.try_reap(now);
+        }
+        let finished = self.eof && matches!(self.root_exit, RootExit::Exited(_));
+        if self.eof
+            && self.summary.exit.is_none()
+            && let RootExit::Exited(exit) = self.root_exit
+        {
+            // Cache ESRCH as soon as EOF proves no descendant still has the
+            // slave open, rather than waiting for an eventual UI close.
+            self.pty.signal_group(0);
+            self.summary.exit = Some(exit);
+            self.summary_pending = true;
         }
         if self.close_due.is_some_and(|due| now >= due) {
-            self.close_due = self
-                .closing
-                .as_mut()
-                .unwrap()
-                .advance(&mut self.pty, now, grace);
+            self.close_due =
+                self.closing
+                    .as_mut()
+                    .unwrap()
+                    .advance(&mut self.pty, now, CLOSE_GRACE);
+        }
+        if finished && self.close_due.is_none() {
+            self.pty.close_master();
         }
         if self.hold_due.is_some_and(|due| now >= due) {
             self.hold_due = None;
@@ -573,10 +602,19 @@ impl Session {
             self.closing.is_some() && self.close_due.is_none() && finished && self.final_sent;
         (
             remove,
-            [self.close_due, self.hold_due, self.dirty_due, summary_due]
-                .into_iter()
-                .flatten()
-                .min(),
+            [
+                self.close_due,
+                self.hold_due,
+                self.dirty_due,
+                summary_due,
+                match self.root_exit {
+                    RootExit::ReapAfter(due) => Some(due),
+                    _ => None,
+                },
+            ]
+            .into_iter()
+            .flatten()
+            .min(),
         )
     }
 }
@@ -584,17 +622,15 @@ impl Session {
 struct Driver<'a> {
     shared: &'a Shared,
     callback: Callback,
-    grace: Duration,
     sessions: HashMap<u64, Session>,
     next_id: u64,
 }
 
 impl<'a> Driver<'a> {
-    fn new(shared: &'a Shared, callback: Callback, grace: Duration) -> Self {
+    fn new(shared: &'a Shared, callback: Callback) -> Self {
         Self {
             shared,
             callback,
-            grace,
             sessions: HashMap::new(),
             next_id: 1,
         }
@@ -644,10 +680,7 @@ impl<'a> Driver<'a> {
             if error.raw_os_error() != Some(libc::ESRCH) {
                 return Err(Error::System);
             }
-            session.root_exit = session.pty.reap();
-            if session.root_exit.is_none() {
-                return Err(Error::System);
-            }
+            session.try_reap(Instant::now());
         }
         self.sessions.insert(id, session);
         self.shared.inbox.lock().unwrap().sessions.insert(
@@ -675,12 +708,12 @@ impl<'a> Driver<'a> {
             }
             if stopping {
                 for (&id, s) in &mut self.sessions {
-                    s.begin_close(self.shared, id, self.grace)?;
+                    s.begin_close(self.shared, id)?;
                 }
             }
             let mut next = None;
             self.sessions.retain(|&id, s| {
-                let (remove, deadline) = s.tick(id, &self.callback, self.grace, Instant::now());
+                let (remove, deadline) = s.tick(id, &self.callback, Instant::now());
                 next = next.into_iter().chain(deadline).min();
                 !remove
             });
@@ -703,12 +736,7 @@ impl<'a> Driver<'a> {
                 match ev.filter {
                     libc::EVFILT_READ => s.read(self.shared, id, &mut input)?,
                     libc::EVFILT_WRITE => s.flush(self.shared, id)?,
-                    libc::EVFILT_PROC => {
-                        s.root_exit = s.pty.reap();
-                        if s.closing.is_some() {
-                            s.close_due = Some(Instant::now());
-                        }
-                    }
+                    libc::EVFILT_PROC => s.try_reap(Instant::now()),
                     _ => (),
                 }
             }
@@ -757,7 +785,7 @@ impl<'a> Driver<'a> {
             }
             Command::Close(id) => {
                 if let Some(s) = self.sessions.get_mut(&id) {
-                    s.begin_close(self.shared, id, self.grace)?;
+                    s.begin_close(self.shared, id)?;
                 }
             }
         }

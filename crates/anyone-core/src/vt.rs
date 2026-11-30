@@ -2,7 +2,6 @@ mod effects;
 
 pub(crate) use effects::{Effects, Notification, ProgramStatus};
 use effects::{Receiver, Size};
-use std::cell::UnsafeCell;
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
 
@@ -65,7 +64,7 @@ unsafe extern "C" {
 
 pub(crate) struct Terminal {
     handle: NonNull<c_void>,
-    receiver: Box<UnsafeCell<Receiver>>,
+    receiver: NonNull<Receiver>,
     size: Size,
 }
 
@@ -91,12 +90,15 @@ impl Terminal {
             w: 8,
             h: 16,
         };
+        let handle = NonNull::new(handle)?;
+        let receiver = NonNull::from(Box::leak(Box::new(Receiver::new(size))));
         let mut terminal = Self {
-            handle: NonNull::new(handle)?,
-            receiver: Box::new(UnsafeCell::new(Receiver::new(size))),
+            handle,
+            receiver,
             size,
         };
-        effects::install(terminal.handle.as_ptr(), terminal.receiver.get()).then_some(())?;
+        // SAFETY: the terminal owns both allocations, freeing the engine first.
+        unsafe { effects::install(handle.as_ptr(), receiver.as_ptr()) }.then_some(())?;
         terminal
             .resize(cols, rows, size.w, size.h)
             .then_some(terminal)
@@ -107,8 +109,14 @@ impl Terminal {
         unsafe { ghostty_terminal_vt_write(self.handle.as_ptr(), bytes.as_ptr(), bytes.len()) }
     }
 
+    fn receiver(&mut self) -> &mut Receiver {
+        // SAFETY: sole owner; the mutable borrow ends before any engine call
+        // that could synchronously access the same allocation via userdata.
+        unsafe { self.receiver.as_mut() }
+    }
+
     pub(crate) fn drain(&mut self) -> Effects {
-        self.receiver.get_mut().drain()
+        self.receiver().drain()
     }
 
     pub(crate) fn resize(&mut self, cols: u16, rows: u16, w: u32, h: u32) -> bool {
@@ -116,11 +124,11 @@ impl Terminal {
             return false;
         }
         let size = Size { rows, cols, w, h };
-        self.receiver.get_mut().size = size;
+        self.receiver().size = size;
         // SAFETY: exclusive access; callback receives the new size even if
         // resize synchronously emits a size report.
         if unsafe { ghostty_terminal_resize(self.handle.as_ptr(), cols, rows, w, h) } != SUCCESS {
-            self.receiver.get_mut().size = self.size;
+            self.receiver().size = self.size;
             return false;
         }
         self.size = size;
@@ -221,22 +229,14 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        // SAFETY: this is the sole owner of the handle from ghostty_terminal_new.
-        unsafe { ghostty_terminal_free(self.handle.as_ptr()) }
+        // SAFETY: sole owner of the handle and stable callback allocation.
+        // Destruction of the engine precedes reclaiming its userdata.
+        unsafe {
+            ghostty_terminal_free(self.handle.as_ptr());
+            drop(Box::from_raw(self.receiver.as_ptr()));
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn feeds_and_reads_a_cell() {
-        assert!(Terminal::new(0, 1).is_none());
-        let mut terminal = Terminal::new(10, 2).unwrap();
-        terminal.write("中x".as_bytes());
-        assert_eq!(terminal.cell(0, 0), Some('中'));
-        assert_eq!(terminal.cell(2, 0), Some('x'));
-        assert_eq!(terminal.cell(10, 0), None);
-    }
-}
+mod tests;

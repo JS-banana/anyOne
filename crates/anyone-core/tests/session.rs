@@ -1,0 +1,433 @@
+//! Custom harness: isolate the environment before starting any test threads.
+mod support;
+
+use anyone_core::ffi::*;
+use std::ffi::OsString;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::ptr;
+use std::time::{Duration, Instant};
+use support::{Runtime, deadline};
+
+fn main() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cache = home.path().join("env-cache.json");
+    let vars = [
+        ("PATH", "/usr/bin:/bin"),
+        ("TERM", "old"),
+        ("TERM_PROGRAM_VERSION", "old"),
+        ("CLAUDECODE", "strip"),
+        ("OTTY_X", "strip"),
+        ("CLAUDE_CODE_X", "strip"),
+        ("CLAUDE_CONFIG_DIR", "keep"),
+        ("ANYONE_SESSION_ID", "old"),
+    ]
+    .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+    std::fs::write(
+        &cache,
+        serde_json::to_vec(&serde_json::json!({"mode":"-lc", "variables": vars})).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(cache, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // SAFETY: this custom test main has not created any threads. Rust ignores
+    // SIGPIPE in some hosts; set it explicitly so the reset test is meaningful.
+    unsafe {
+        std::env::set_var("ANYONE_HOME", home.path());
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let mut mask = 0;
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGUSR1);
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_BLOCK, &mask, ptr::null_mut()),
+            0
+        );
+    }
+    deadline("ffi_and_reentry", ffi_and_reentry);
+    deadline("terminal_environment_and_signals", || {
+        terminal_environment_and_signals(home.path())
+    });
+    deadline("input_resize_and_winch", input_resize_and_winch);
+    deadline("drain_exit_before_reporting", drain_exit_before_reporting);
+    deadline("backpressure_and_fairness", backpressure_and_fairness);
+    deadline("dirty_and_summary_limits", dirty_and_summary_limits);
+    deadline("synchronized_output", synchronized_output);
+    deadline("fd_lifetime_and_shutdown", fd_lifetime_and_shutdown);
+    println!("session integration: 8 passed");
+}
+
+fn ffi_and_reentry() {
+    use AnyoneStatus::*;
+    let rt = Runtime::new(true);
+    let id = rt.shell(r#"printf 'anyOne-online\n\033]2;reenter\007'; IFS= read -r got; [ "$got" = go ] || exit 90; printf 'anyOne-ok\n'; exit 3"#);
+    let event = rt.until(|ev| ev.id == id && ev.title == "reenter");
+    let (write, screen, free) = event.reentry.unwrap();
+    assert_eq!(write, AnyoneOk);
+    assert!(screen.contains("anyOne-online"));
+    assert_eq!(free, AnyoneWouldBlock);
+    let exit = rt.exited(id);
+    assert_eq!((exit.exit, exit.value), (AnyoneExitKind::AnyoneExitCode, 3));
+    assert!(rt.screen(id).unwrap().contains("anyOne-ok"));
+    assert_eq!(rt.write(id, b""), AnyoneNotRunning);
+    assert_eq!(rt.close(id), AnyoneOk);
+    assert_eq!(rt.screen(id), Err(AnyoneUnknownSession));
+    assert_eq!(rt.close(id), AnyoneUnknownSession);
+    assert_eq!(rt.write(id, b"x"), AnyoneUnknownSession);
+
+    let id = rt.shell("printf '\\033]2;close-reentrantly\\007'; exec /bin/sleep 8");
+    assert_eq!(
+        rt.until(|ev| ev.id == id && ev.title == "close-reentrantly")
+            .reentry
+            .unwrap()
+            .0,
+        AnyoneOk
+    );
+    assert_eq!(rt.screen(id), Err(AnyoneUnknownSession));
+
+    assert_eq!(
+        rt.spawn(&["sh"], "/tmp", 80, 24).status,
+        AnyoneInvalidArgument
+    );
+    assert_eq!(
+        rt.spawn(&["/tmp/nonexistent-anyone-session-test"], "/tmp", 80, 24)
+            .status,
+        AnyoneInvalidArgument
+    );
+    assert_eq!(
+        rt.spawn(&["/bin/sh"], "relative", 80, 24).status,
+        AnyoneInvalidArgument
+    );
+    assert_eq!(
+        rt.spawn(&["/bin/sh", "x\0y"], "/tmp", 80, 24).status,
+        AnyoneInvalidArgument
+    );
+    assert_eq!(rt.spawn(&[], "/tmp", 80, 24).status, AnyoneInvalidArgument);
+    // SAFETY: null and invalid lengths specifically allowed/rejected by the ABI.
+    unsafe {
+        assert_eq!(anyone_session_spawn(ptr::null(), ptr::null()).id, 0);
+        assert_eq!(
+            anyone_session_spawn(rt.raw, ptr::null()).status,
+            AnyoneInvalidArgument
+        );
+        assert_eq!(
+            anyone_session_write(rt.raw, id, ptr::null(), 1),
+            AnyoneInvalidArgument
+        );
+        assert_eq!(
+            anyone_session_write(rt.raw, id, b"x".as_ptr(), usize::MAX),
+            AnyoneInvalidArgument
+        );
+        assert_eq!(
+            anyone_session_resize(rt.raw, id, 0, 24, 8, 16),
+            AnyoneInvalidArgument
+        );
+        assert_eq!(
+            anyone_session_set_visible(rt.raw, id, true),
+            AnyoneUnknownSession
+        );
+        assert_eq!(
+            anyone_session_screen_text(ptr::null(), id).status,
+            AnyoneInvalidArgument
+        );
+        assert_eq!(anyone_runtime_free(ptr::null_mut()), AnyoneOk);
+        let without_callback = anyone_runtime_new(None, ptr::null_mut());
+        assert!(!without_callback.is_null());
+        assert_eq!(anyone_runtime_free(without_callback), AnyoneOk);
+    }
+}
+
+fn terminal_environment_and_signals(cwd: &Path) {
+    let rt = Runtime::new(false);
+    // Deliberately open a non-CLOEXEC descriptor in the host.
+    let leaked = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+    assert!(leaked > 2);
+    let script = format!(
+        r#"
+        [ -t 0 ] && [ -t 1 ] && [ -t 2 ] || exit 91
+        [ ! -e /dev/fd/{leaked} ] || exit 92
+        [ "$TERM/$COLORTERM/$TERM_PROGRAM/$TERM_PROGRAM_VERSION" = 'xterm-256color/truecolor/anyOne/{}' ] || exit 93
+        [ "${{CLAUDECODE+x}}${{OTTY_X+x}}${{CLAUDE_CODE_X+x}}/${{CLAUDE_CONFIG_DIR}}/$LANG" = '/keep/en_US.UTF-8' ] || exit 94
+        printf 'pid=%s\nuuid=%s\ncwd=%s\n' "$$" "$ANYONE_SESSION_ID" "$(pwd -P)"
+        /usr/bin/tty
+        /bin/ps -o pid=,pgid=,sess=,sigmask= -p "$$"
+        printf '\033]2;ready\007'
+        exec /bin/sleep 8
+    "#,
+        env!("CARGO_PKG_VERSION")
+    );
+    let cwd = cwd.canonicalize().unwrap();
+    let result = rt.shell_in(&script, cwd.to_str().unwrap(), 120, 32);
+    unsafe { libc::close(leaked) };
+    let ev = rt.until(|ev| {
+        ev.id == result.id && (ev.title == "ready" || ev.exit != AnyoneExitKind::AnyoneNoExit)
+    });
+    assert_eq!(
+        ev.exit,
+        AnyoneExitKind::AnyoneNoExit,
+        "early exit {}",
+        ev.value
+    );
+    let text = rt.screen(result.id).unwrap();
+    let mut lines = text.lines();
+    let pid: libc::pid_t = lines
+        .next()
+        .unwrap()
+        .strip_prefix("pid=")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let uuid = lines.next().unwrap().strip_prefix("uuid=").unwrap();
+    assert_eq!(uuid.as_bytes(), result.uuid);
+    assert_eq!(uuid.len(), 36);
+    for (i, b) in uuid.bytes().enumerate() {
+        match i {
+            8 | 13 | 18 | 23 => assert_eq!(b, b'-'),
+            14 => assert_eq!(b, b'4'),
+            19 => assert!(b"89ab".contains(&b)),
+            _ => assert!(b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        }
+    }
+    assert_eq!(
+        lines.next().unwrap().strip_prefix("cwd=").unwrap(),
+        cwd.to_str().unwrap()
+    );
+    assert!(lines.next().unwrap().starts_with("/dev/tty"));
+    let fields: Vec<_> = lines.next().unwrap().split_whitespace().collect();
+    assert_eq!(fields.len(), 4);
+    assert_eq!(fields[0], pid.to_string());
+    assert_eq!(fields[1], pid.to_string());
+    // Darwin ps "sess" is a masked kernel address, not a SID.
+    assert_eq!(unsafe { libc::getsid(pid) }, pid);
+    assert_eq!(fields[3].trim_start_matches('0'), "");
+    // Darwin ps has no sigignore keyword: test inherited SIG_IGN reset by
+    // observing a normally fatal SIGPIPE terminate this child after exec.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGPIPE) }, 0);
+    let exit = rt.exited(result.id);
+    assert_eq!(
+        (exit.exit, exit.value),
+        (AnyoneExitKind::AnyoneExitSignal, libc::SIGPIPE)
+    );
+    assert_reaped(pid);
+}
+
+fn input_resize_and_winch() {
+    use AnyoneStatus::*;
+    let rt = Runtime::new(false);
+    let id = rt.shell(
+        r#"
+        /bin/stty -echo
+        trap '/bin/stty size; printf "\033]2;winch\007"' WINCH
+        printf '\033]2;ready\007'
+        while ! read -r start; do :; done
+        exec /bin/cat
+    "#,
+    );
+    rt.until(|ev| ev.id == id && ev.title == "ready");
+    assert_eq!(
+        unsafe { anyone_session_resize(rt.raw, id, 100, 41, 9, 17) },
+        AnyoneOk
+    );
+    rt.until(|ev| ev.id == id && ev.title == "winch");
+    let text = rt.screen(id).unwrap();
+    assert!(text.contains("41 100"), "{text:?}");
+    assert_eq!(rt.write(id, b"start\nonly-cat\n"), AnyoneOk);
+    rt.visible(id);
+    rt.until(|ev| {
+        ev.id == id
+            && ev.kind == AnyoneEventKind::AnyoneDirty
+            && rt.screen(id).unwrap().contains("only-cat")
+    });
+    assert_eq!(rt.close(id), AnyoneOk);
+}
+
+fn drain_exit_before_reporting() {
+    let rt = Runtime::new(false);
+    let mut data = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+    for i in 0..2048 {
+        writeln!(data, "{i:04} {:-<94}", "fixture").unwrap();
+    }
+    assert_eq!(data.as_file().metadata().unwrap().len(), 204_800);
+    let result = rt.shell_in(
+        &format!("/bin/cat '{}'; exit 7", data.path().display()),
+        "/tmp",
+        100,
+        2070,
+    );
+    let ev = rt.exited(result.id);
+    assert_eq!((ev.exit, ev.value), (AnyoneExitKind::AnyoneExitCode, 7));
+    let screen = rt.screen(result.id).unwrap();
+    let lines: Vec<_> = screen.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines.len(), 2048);
+    for (i, line) in lines.iter().enumerate() {
+        assert_eq!(*line, format!("{i:04} {:-<94}", "fixture"));
+    }
+}
+
+fn backpressure_and_fairness() {
+    use AnyoneStatus::*;
+    let rt = Runtime::new(false);
+    let stuck = rt.shell("/bin/stty -echo -icanon; printf '\\033]2;stuck\\007'; exec /bin/sleep 8");
+    rt.until(|ev| ev.id == stuck && ev.title == "stuck");
+    let small = rt.shell("read a; printf '\\033]2;small\\007'");
+    let flood = rt.shell("read a; exec /usr/bin/yes flood");
+    let full = vec![b'x'; 8 * 1024 * 1024];
+    assert_eq!(rt.write(stuck, &full), AnyoneOk);
+    assert_eq!(rt.write(stuck, &full), AnyoneQueueFull);
+    assert_eq!(rt.write(flood, b"go\n"), AnyoneOk);
+    std::thread::sleep(Duration::from_millis(30));
+    let start = Instant::now();
+    assert_eq!(rt.write(small, b"go\n"), AnyoneOk);
+    let ev = rt.until(|ev| ev.id == small && ev.title == "small");
+    assert!(
+        ev.at - start < Duration::from_millis(200),
+        "other session took {:?}",
+        ev.at - start
+    );
+    assert_eq!(rt.close(flood), AnyoneOk);
+}
+
+fn dirty_and_summary_limits() {
+    let rt = Runtime::new(false);
+    let visible = rt.shell("exec /usr/bin/yes visible");
+    let hidden = rt.shell("exec /usr/bin/yes hidden");
+    rt.visible(visible);
+    let mut count = 0;
+    let end = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < end
+        && let Ok(ev) = rt
+            .events
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+    {
+        if ev.kind == AnyoneEventKind::AnyoneDirty {
+            assert_ne!(ev.id, hidden);
+            assert_eq!(ev.id, visible);
+            count += 1;
+        }
+    }
+    assert!((1..=260).contains(&count), "dirty={count}");
+    assert_eq!(rt.close(visible), AnyoneStatus::AnyoneOk);
+    assert_eq!(rt.close(hidden), AnyoneStatus::AnyoneOk);
+
+    let id = rt.shell(
+        r#"
+        /bin/stty -echo
+        printf '\033]2;ready\007'
+        while IFS= read -r title; do
+            printf '\033]2;%s\007' "$title"
+            [ "$title" != 99 ] || exit 0
+        done
+    "#,
+    );
+    rt.until(|ev| ev.id == id && ev.title == "ready");
+    let start = Instant::now();
+    for i in 0..100 {
+        std::thread::sleep(
+            (start + Duration::from_millis(i * 10)).saturating_duration_since(Instant::now()),
+        );
+        assert_eq!(
+            rt.write(id, format!("{i}\n").as_bytes()),
+            AnyoneStatus::AnyoneOk
+        );
+    }
+    let mut summaries = Vec::new();
+    loop {
+        let ev = rt.until(|ev| ev.id == id && ev.kind == AnyoneEventKind::AnyoneSummary);
+        let done = ev.exit != AnyoneExitKind::AnyoneNoExit;
+        summaries.push(ev);
+        if done {
+            break;
+        }
+    }
+    assert!(summaries.len() <= 6, "summaries={}", summaries.len());
+    assert_eq!(summaries.last().unwrap().title, "99");
+    for pair in summaries.windows(2) {
+        assert!(pair[1].at - pair[0].at >= Duration::from_millis(249));
+    }
+}
+
+fn synchronized_output() {
+    let rt = Runtime::new(false);
+    let id = rt.shell(
+        r#"
+        /bin/stty -echo
+        IFS= read -r a
+        printf '\033[?2026hheld\033]2;held\007'
+        IFS= read -r a
+        printf '\033[?2026lreleased\033]2;released\007'
+        IFS= read -r a
+        printf '\033[?2026hsecond\033]2;second\007'
+        IFS= read -r a
+    "#,
+    );
+    rt.visible(id);
+    rt.until(|ev| ev.id == id && ev.kind == AnyoneEventKind::AnyoneDirty);
+    rt.write(id, b"go\n");
+    rt.until(|ev| ev.id == id && ev.title == "held");
+    assert!(rt.events.recv_timeout(Duration::from_millis(300)).is_err());
+    rt.write(id, b"release\n");
+    let dirty = rt.until(|ev| ev.id == id && ev.kind == AnyoneEventKind::AnyoneDirty);
+    let released = rt.until(|ev| ev.id == id && ev.title == "released");
+    assert!(released.at - dirty.at < Duration::from_millis(4));
+    assert!(rt.screen(id).unwrap().contains("heldreleased"));
+    rt.write(id, b"again\n");
+    let second = rt.until(|ev| ev.id == id && ev.title == "second");
+    let dirty = rt.until(|ev| ev.id == id && ev.kind == AnyoneEventKind::AnyoneDirty);
+    assert!(
+        (Duration::from_millis(700)..Duration::from_millis(1500)).contains(&(dirty.at - second.at))
+    );
+}
+
+fn assert_reaped(pid: libc::pid_t) {
+    assert_eq!(
+        unsafe { libc::waitpid(pid, ptr::null_mut(), libc::WNOHANG) },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+}
+
+fn fd_count() -> usize {
+    std::fs::read_dir("/dev/fd").unwrap().count()
+}
+
+fn fd_lifetime_and_shutdown() {
+    let baseline = fd_count();
+    let rt = Runtime::new(false);
+    for _ in 0..20 {
+        let id = rt.shell("exit 0");
+        assert_eq!(rt.exited(id).value, 0);
+        assert_eq!(rt.close(id), AnyoneStatus::AnyoneOk);
+    }
+    assert_eq!(fd_count(), baseline + 1, "only kqueue should remain open");
+    let mut not_executable = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+    not_executable
+        .write_all(b"not an executable format")
+        .unwrap();
+    std::fs::set_permissions(
+        not_executable.path(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    assert_eq!(
+        rt.spawn(&[not_executable.path().to_str().unwrap()], "/tmp", 80, 24)
+            .status,
+        AnyoneStatus::AnyoneSystemError
+    );
+    drop(not_executable);
+    let mut pids = Vec::new();
+    for _ in 0..3 {
+        let id = rt.shell("printf '\\033]2;%s\\007' $$; exec /bin/sleep 8");
+        let event = rt.until(|ev| ev.id == id && !ev.title.is_empty());
+        pids.push(event.title.parse().unwrap());
+        assert_eq!(event.dropped_replies, 0);
+        assert_ne!(event.thread, 0);
+    }
+    drop(rt);
+    for pid in pids {
+        assert_reaped(pid);
+    }
+    assert_eq!(fd_count(), baseline);
+}

@@ -111,9 +111,12 @@ impl ChildSetup<'_> {
     // After fork: only precomputed data and async-signal-safe operations.
     unsafe fn exec(&self) -> ! {
         // SAFETY: we've forked and blocked catchable signals; all pointers
-        // and fds were prepared before fork. Never unwind or run destructors.
+        // and fds were prepared before fork. Darwin's TIOCSCTTY is a kernel
+        // ioctl, with no userspace setup. Never unwind or run destructors.
         unsafe {
-            if libc::setsid() < 0 || libc::ioctl(self.slave, TIOCSCTTY) < 0 {
+            if libc::setsid() < 0
+                || libc::ioctl(self.slave, TIOCSCTTY, ptr::null::<libc::c_void>()) < 0
+            {
                 self.fail();
             }
             for fd in 0..=2 {
@@ -346,8 +349,8 @@ impl Pty {
     /// another signal to an ID once it is known to be reusable.
     pub fn signal_group(&mut self, signal: c_int) -> bool {
         if !self.group_gone {
-            // SAFETY: this positive pid was obtained from fork; the negative
-            // value targets only the session leader's process group.
+            // SAFETY: pid is a positive child ID, never 0 or 1; negation
+            // addresses a process group, not all processes.
             self.group_gone = unsafe { libc::kill(-self.pid, signal) } == -1
                 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         }
@@ -380,12 +383,16 @@ impl Closing {
         if now >= self.deadline {
             match self.next_signal {
                 libc::SIGTERM => {
-                    pty.signal_group(libc::SIGTERM);
+                    if !pty.signal_group(libc::SIGTERM) {
+                        return None;
+                    }
                     self.next_signal = libc::SIGKILL;
                     self.deadline = now + grace;
                 }
                 libc::SIGKILL => {
-                    pty.signal_group(libc::SIGKILL);
+                    if !pty.signal_group(libc::SIGKILL) {
+                        return None;
+                    }
                     self.next_signal = 0;
                     self.deadline = now + self.retry;
                 }
@@ -398,6 +405,9 @@ impl Closing {
         Some(self.deadline)
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 impl Drop for Pty {
     fn drop(&mut self) {
