@@ -261,7 +261,7 @@ extern "C" fn clipboard(_: Handle, data: *mut c_void, request: *const ClipboardR
                 .bytes()
                 .split(|b| *b == b';')
                 .next()
-                .is_some_and(|mime| mime.eq_ignore_ascii_case(b"text/plain"))
+                .is_some_and(|mime| mime.trim_ascii().eq_ignore_ascii_case(b"text/plain"))
         }) else {
             return false;
         };
@@ -330,6 +330,9 @@ pub(super) unsafe fn install(terminal: Handle, receiver: *mut Receiver) -> bool 
         (28, ptr::from_ref(&usize::MAX).cast()),
         (29, ptr::from_ref(&10_000usize).cast()),
         (30, notification as *const c_void),
+        // CLIPBOARD_WRITE_MAX_BYTES: allow one excess byte through the
+        // OSC 5522 engine buffer so the host can count the boundary reject.
+        (40, ptr::from_ref(&(CLIPBOARD_LIMIT + 1)).cast()),
         (42, render_hold as *const c_void),
         (47, program_status as *const c_void),
     ];
@@ -360,6 +363,7 @@ fn clipboard_replies_only_to_accepted_standard_text() {
     });
     for (location, mime, accepted) in [
         (0, b"text/plain".as_slice(), true),
+        (0, b"text/plain ; charset=utf-8".as_slice(), true),
         (1, b"text/plain".as_slice(), false),
         (2, b"text/plain".as_slice(), false),
         (0, b"image/png".as_slice(), false),
@@ -396,37 +400,49 @@ fn clipboard_replies_only_to_accepted_standard_text() {
 #[cfg(test)]
 #[test]
 fn clipboard_limits_decoded_representation() {
-    unsafe extern "C" fn unused_reply(_: *const ClipboardRequest, _: *const ClipboardReply) {}
-    let mut receiver = Receiver::new(Size {
-        rows: 1,
-        cols: 1,
-        w: 1,
-        h: 1,
-    });
-    let data = vec![b'a'; CLIPBOARD_LIMIT + 1];
-    let content = ClipboardContent {
-        mime: Text::borrowed(b"text/plain;charset=utf-8"),
-        data: Text {
-            ptr: data.as_ptr(),
-            len: data.len(),
-        },
+    // https://sw.kovidgoyal.net/kitty/clipboard/#writing-to-the-clipboard
+    // Base64 encodings of repeated 'a' and of `text/plain ; charset=utf-8`.
+    fn data_packet(size: usize) -> Vec<u8> {
+        let mut bytes = b"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbiA7IGNoYXJzZXQ9dXRmLTg=;".to_vec();
+        bytes.extend(b"YWFh".repeat(size / 3));
+        bytes.extend_from_slice([b"".as_slice(), b"YQ==", b"YWE="][size % 3]);
+        bytes.extend_from_slice(b"\x1b\\");
+        bytes
+    }
+
+    const CHUNK: usize = 1536;
+    let packet = data_packet(CHUNK);
+    let mut terminal = super::Terminal::new(80, 24).unwrap();
+    let mut write = |size: usize| {
+        terminal.write(b"\x1b]5522;type=write\x1b\\");
+        for _ in 0..size / CHUNK {
+            terminal.write(&packet);
+        }
+        terminal.write(&data_packet(size % CHUNK));
+        terminal.write(b"\x1b]5522;type=wdata\x1b\\");
+        terminal.drain()
     };
-    let request = ClipboardRequest {
-        location: 0,
-        contents: &content,
-        contents_len: 1,
-        name: Text::EMPTY,
-        granted: false,
-        can_remember: false,
-        ctx: ptr::null(),
-        reply: unused_reply,
-    };
-    clipboard(
-        ptr::null_mut(),
-        ptr::from_mut(&mut receiver).cast(),
-        &request,
+
+    let accepted = write(1);
+    assert_eq!(accepted.clipboard.as_deref(), Some("a"));
+    assert!(
+        accepted
+            .replies
+            .iter()
+            .any(|r| r.starts_with(b"\x1b]5522;type=write:status=DONE"))
     );
-    let effects = receiver.drain();
-    assert!(effects.clipboard.is_none());
-    assert_eq!(effects.dropped_clipboard, 1);
+
+    let boundary = write(CLIPBOARD_LIMIT + 1);
+    assert!(boundary.clipboard.is_none());
+    assert_eq!(boundary.dropped_clipboard, 1);
+
+    let beyond_engine_cap = write(CLIPBOARD_LIMIT + 2);
+    assert!(beyond_engine_cap.clipboard.is_none());
+    assert_eq!(beyond_engine_cap.dropped_clipboard, 0);
+    assert!(
+        beyond_engine_cap
+            .replies
+            .iter()
+            .any(|r| r.starts_with(b"\x1b]5522;type=write:status=EFBIG"))
+    );
 }
