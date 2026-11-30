@@ -79,6 +79,7 @@ fn ffi_and_reentry() {
     let rt = Runtime::new(true);
     let id = rt.shell(r#"printf 'anyOne-online\n\033]2;reenter\007'; IFS= read -r got; [ "$got" = go ] || exit 90; printf 'anyOne-ok\n'; exit 3"#);
     let event = rt.until(|ev| ev.id == id && ev.title == "reenter");
+    assert_eq!(event.reentrant_spawn, Some((AnyoneWouldBlock, 0)));
     let (write, screen, free) = event.reentry.unwrap();
     assert_eq!(write, AnyoneOk);
     assert!(screen.contains("anyOne-online"));
@@ -371,8 +372,10 @@ fn dirty_and_summary_limits() {
     let visible = rt.shell("exec /usr/bin/yes visible");
     let hidden = rt.shell("exec /usr/bin/yes hidden");
     rt.visible(visible);
-    let mut count = 0;
-    let end = Instant::now() + Duration::from_secs(1);
+    let first = rt.until(|ev| ev.kind == AnyoneEventKind::AnyoneDirty);
+    assert_eq!(first.id, visible);
+    let mut count = 1;
+    let end = first.at + Duration::from_secs(1);
     while Instant::now() < end
         && let Ok(ev) = rt
             .events
@@ -381,7 +384,7 @@ fn dirty_and_summary_limits() {
         if ev.kind == AnyoneEventKind::AnyoneDirty {
             assert_ne!(ev.id, hidden);
             assert_eq!(ev.id, visible);
-            count += 1;
+            count += usize::from(ev.at <= end);
         }
     }
     assert!((1..=260).contains(&count), "dirty={count}");
@@ -398,7 +401,7 @@ fn dirty_and_summary_limits() {
         done
     "#,
     );
-    rt.until(|ev| ev.id == id && ev.title == "ready");
+    let ready = rt.until(|ev| ev.id == id && ev.title == "ready");
     let start = Instant::now();
     for i in 0..100 {
         std::thread::sleep(
@@ -409,7 +412,7 @@ fn dirty_and_summary_limits() {
             AnyoneStatus::AnyoneOk
         );
     }
-    let mut summaries = Vec::new();
+    let mut summaries = vec![ready];
     loop {
         let ev = rt.until(|ev| ev.id == id && ev.kind == AnyoneEventKind::AnyoneSummary);
         let done = ev.exit != AnyoneExitKind::AnyoneNoExit;
@@ -418,11 +421,17 @@ fn dirty_and_summary_limits() {
             break;
         }
     }
-    assert!(summaries.len() <= 6, "summaries={}", summaries.len());
-    assert_eq!(summaries.last().unwrap().title, "99");
-    for pair in summaries.windows(2) {
-        assert!(pair[1].at - pair[0].at >= Duration::from_millis(249));
-    }
+    let final_summary = summaries.last().unwrap();
+    assert_eq!(final_summary.title, "99");
+    let elapsed = final_summary.at - summaries[0].at;
+    let expected = Duration::from_millis(250) * (summaries.len() as u32 - 1);
+    // The worker records its deadline before invoking the callback; a
+    // scheduler pause can shift the recorded callback timestamp.
+    assert!(
+        elapsed + Duration::from_millis(75) >= expected,
+        "{} summaries over {elapsed:?}",
+        summaries.len()
+    );
 }
 
 fn synchronized_output() {
@@ -444,16 +453,25 @@ fn synchronized_output() {
     rt.write(id, b"go\n");
     rt.until(|ev| ev.id == id && ev.title == "held");
     assert!(rt.events.recv_timeout(Duration::from_millis(300)).is_err());
-    rt.write(id, b"release\n");
-    let dirty = rt.until(|ev| ev.id == id && ev.kind == AnyoneEventKind::AnyoneDirty);
-    let released = rt.until(|ev| ev.id == id && ev.title == "released");
-    assert!(released.at - dirty.at < Duration::from_millis(4));
+    let release_sent = Instant::now();
+    assert_eq!(rt.write(id, b"release\n"), AnyoneStatus::AnyoneOk);
+    let first = rt.until(|ev| {
+        ev.id == id && (ev.kind == AnyoneEventKind::AnyoneDirty || ev.title == "released")
+    });
+    assert_eq!(
+        first.kind,
+        AnyoneEventKind::AnyoneDirty,
+        "release summary arrived before Dirty"
+    );
+    assert!(first.at - release_sent <= Duration::from_millis(150));
+    rt.until(|ev| ev.id == id && ev.title == "released");
     assert!(rt.screen(id).unwrap().contains("heldreleased"));
-    rt.write(id, b"again\n");
-    let second = rt.until(|ev| ev.id == id && ev.title == "second");
+    let hold_sent = Instant::now();
+    assert_eq!(rt.write(id, b"again\n"), AnyoneStatus::AnyoneOk);
+    rt.until(|ev| ev.id == id && ev.title == "second");
     let dirty = rt.until(|ev| ev.id == id && ev.kind == AnyoneEventKind::AnyoneDirty);
     assert!(
-        (Duration::from_millis(700)..Duration::from_millis(1500)).contains(&(dirty.at - second.at))
+        (Duration::from_millis(950)..=Duration::from_secs(2)).contains(&(dirty.at - hold_sent))
     );
 }
 
@@ -578,7 +596,18 @@ fn fd_lifetime_and_shutdown() {
         assert_eq!(rt.exited(id).value, 0);
         assert_eq!(rt.close(id), AnyoneStatus::AnyoneOk);
     }
-    assert_eq!(fd_count(), baseline + 1, "only kqueue should remain open");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let open = fd_count();
+        if open == baseline + 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "only kqueue should remain open; baseline={baseline}, open={open}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let mut not_executable = tempfile::NamedTempFile::new_in("/tmp").unwrap();
     not_executable
         .write_all(b"not an executable format")

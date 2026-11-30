@@ -35,6 +35,7 @@ pub struct Event {
     pub dropped_replies: u64,
     pub thread: u32,
     pub reentry: Option<(AnyoneStatus, String, AnyoneStatus)>,
+    pub reentrant_spawn: Option<(AnyoneStatus, u64)>,
 }
 
 struct Context {
@@ -48,9 +49,12 @@ unsafe extern "C" fn callback(ctx: *mut c_void, ev: *const AnyoneEvent) {
     let (ctx, ev) = unsafe { (&*ctx.cast::<Context>(), &*ev) };
     let at = Instant::now();
     let title = unsafe { string(ev.title) };
+    let mut reentrant_spawn = None;
     let reentry = if ctx.reenter && title == "reenter" {
         let rt = ctx.rt.load(Ordering::Acquire);
         // SAFETY: active callback pins the runtime; the input is static.
+        let spawned = unsafe { spawn_session(rt, &["/usr/bin/true"], "/tmp", 80, 24) };
+        reentrant_spawn = Some((spawned.status, spawned.id));
         Some(unsafe {
             (
                 anyone_session_write(rt, ev.id, b"go\n".as_ptr(), 3),
@@ -82,6 +86,7 @@ unsafe extern "C" fn callback(ctx: *mut c_void, ev: *const AnyoneEvent) {
         dropped_replies: ev.dropped_replies,
         thread,
         reentry,
+        reentrant_spawn,
     });
 }
 
@@ -94,6 +99,27 @@ unsafe fn read_screen(rt: *const AnyoneRuntime, id: u64) -> Result<String, Anyon
     };
     unsafe { anyone_screen_text_free(screen) };
     result
+}
+
+unsafe fn spawn_session(
+    rt: *const AnyoneRuntime,
+    argv: &[&str],
+    cwd: &str,
+    cols: u16,
+    rows: u16,
+) -> AnyoneSpawnResult {
+    let argv: Vec<_> = argv.iter().map(|arg| borrowed(arg)).collect();
+    let spec = AnyoneSpawnSpec {
+        argv: argv.as_ptr(),
+        argc: argv.len(),
+        cwd: borrowed(cwd),
+        cols,
+        rows,
+        cell_width_px: 8,
+        cell_height_px: 16,
+    };
+    // SAFETY: argv/cwd are live for the call; caller keeps rt live.
+    unsafe { anyone_session_spawn(rt, &spec) }
 }
 
 pub struct Runtime {
@@ -123,18 +149,8 @@ impl Runtime {
     }
 
     pub fn spawn(&self, argv: &[&str], cwd: &str, cols: u16, rows: u16) -> AnyoneSpawnResult {
-        let argv: Vec<_> = argv.iter().map(|arg| borrowed(arg)).collect();
-        let spec = AnyoneSpawnSpec {
-            argv: argv.as_ptr(),
-            argc: argv.len(),
-            cwd: borrowed(cwd),
-            cols,
-            rows,
-            cell_width_px: 8,
-            cell_height_px: 16,
-        };
-        // SAFETY: argv/cwd and runtime live throughout the call.
-        unsafe { anyone_session_spawn(self.raw, &spec) }
+        // SAFETY: this helper owns the runtime for the duration of the call.
+        unsafe { spawn_session(self.raw, argv, cwd, cols, rows) }
     }
 
     pub fn shell(&self, script: &str) -> u64 {
