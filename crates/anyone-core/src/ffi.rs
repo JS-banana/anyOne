@@ -40,6 +40,9 @@ pub const ANYONE_KEY_RELEASE: u32 = 0;
 pub const ANYONE_KEY_PRESS: u32 = 1;
 pub const ANYONE_KEY_REPEAT: u32 = 2;
 
+/// Maximum size of an IME commit that may be copied on the main thread.
+pub const ANYONE_IME_MAIN_LIMIT: usize = 4096;
+
 pub const ANYONE_MOD_SHIFT: u16 = 1 << 0;
 pub const ANYONE_MOD_CONTROL: u16 = 1 << 1;
 pub const ANYONE_MOD_OPTION: u16 = 1 << 2;
@@ -637,15 +640,8 @@ pub unsafe extern "C" fn anyone_session_key(
             {
                 return Err(io::Error::Invalid);
             }
-            let string = |text: AnyoneText| {
-                std::str::from_utf8(unsafe { input(text.ptr, text.len)? })
-                    .map_err(|_| io::Error::Invalid)
-            };
-            let text = string(key.text)?;
-            let unshifted = string(key.unmodified)?
-                .chars()
-                .next()
-                .filter(|&c| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(&c));
+            // SAFETY: the documented key text ranges outlive this call.
+            let (text, unmodified) = unsafe { (utf8(key.text)?, utf8(key.unmodified)?) };
             rt.key(
                 id,
                 KeyEvent {
@@ -653,7 +649,7 @@ pub unsafe extern "C" fn anyone_session_key(
                     key_code: key.key_code,
                     modifiers: key.modifiers,
                     text: text.to_owned(),
-                    unshifted: unshifted.map_or(0, u32::from),
+                    unmodified: unmodified.to_owned(),
                     composing: key.composing,
                 },
             )
@@ -666,7 +662,9 @@ unsafe fn utf8<'a>(text: AnyoneText) -> Result<&'a str, io::Error> {
     std::str::from_utf8(unsafe { input(text.ptr, text.len)? }).map_err(|_| io::Error::Invalid)
 }
 
-/// Queues IME-committed UTF-8, without a physical key. Copies up to 4096 bytes.
+/// Queues IME-committed UTF-8, without a physical key. Copies before returning.
+/// On the main thread, commits larger than ANYONE_IME_MAIN_LIMIT return
+/// AnyoneWouldBlock. From other threads they share the 8 MiB write limit.
 ///
 /// # Safety
 /// Pass a live runtime or NULL and a readable range for nonempty text.
@@ -677,8 +675,12 @@ pub unsafe extern "C" fn anyone_session_text(
     text: AnyoneText,
 ) -> AnyoneStatus {
     boundary(AnyoneStatus::AnyoneSystemError, || {
-        if text.len > 4096 {
-            return AnyoneStatus::AnyoneInvalidArgument;
+        if text.len > io::WRITE_LIMIT {
+            return AnyoneStatus::AnyoneQueueFull;
+        }
+        // SAFETY: pthread_main_np only queries the calling thread.
+        if text.len > ANYONE_IME_MAIN_LIMIT && unsafe { libc::pthread_main_np() } != 0 {
+            return AnyoneStatus::AnyoneWouldBlock;
         }
         // SAFETY: caller owns the handle and byte range for this call.
         result_status(unsafe { runtime(rt).and_then(|rt| rt.text(id, utf8(text)?.to_owned())) })
@@ -703,8 +705,9 @@ pub unsafe extern "C" fn anyone_session_focus(
 
 /// Blocking: do not call on the main thread. From an IO callback returns
 /// AnyoneWouldBlock. Waits for encoding and queueing, not PTY consumption.
-/// Uses the terminal's bracketed paste mode. AnyoneUnsafe means nothing was
-/// queued; set allow_unsafe only to retry the same payload after confirmation.
+/// Uses the terminal's bracketed paste mode and requires confirmation for ESC.
+/// AnyoneUnsafe means nothing was queued; set allow_unsafe only to retry the
+/// same payload after confirmation.
 /// The write limit is 8 MiB including framing and already pending writes.
 ///
 /// # Safety

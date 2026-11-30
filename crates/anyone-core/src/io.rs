@@ -27,7 +27,7 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 const IO_BUDGET: usize = 64 * 1024;
-const WRITE_LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) const WRITE_LIMIT: usize = 8 * 1024 * 1024;
 pub(crate) const PASTE_TEXT_LIMIT: usize = WRITE_LIMIT - PASTE_FRAMING;
 const DIRTY_DELAY: Duration = Duration::from_millis(4);
 const SUMMARY_INTERVAL: Duration = Duration::from_millis(250);

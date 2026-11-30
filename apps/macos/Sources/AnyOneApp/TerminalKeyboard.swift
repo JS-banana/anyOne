@@ -117,6 +117,11 @@ enum TerminalInputEvent: Equatable, Sendable {
   case key(TerminalKey)
   case text(String)
   case focus(Bool)
+
+  var needsBackground: Bool {
+    guard case .text(let text) = self else { return false }
+    return text.utf8.count > Int(ANYONE_IME_MAIN_LIMIT)
+  }
 }
 
 func withTerminalText<T>(_ string: String, _ use: (AnyoneText) -> T) -> T {

@@ -48,7 +48,7 @@ pub(crate) struct KeyEvent {
     pub key_code: u16,
     pub modifiers: u16,
     pub text: String,
-    pub unshifted: u32,
+    pub unmodified: String,
     pub composing: bool,
 }
 
@@ -126,6 +126,11 @@ impl Terminal {
     }
 
     pub(crate) fn paste(&mut self, text: &[u8], allow_unsafe: bool) -> Result<Vec<u8>, PasteError> {
+        // Ghostty rejects a bracketed-paste terminator, but normally strips
+        // other ESC bytes silently. The host requires confirmation for any ESC.
+        if !allow_unsafe && text.contains(&0x1b) {
+            return Err(PasteError::Unsafe);
+        }
         const REJECTED: c_int = -7;
         let mime = (&b"text/plain"[..]).into();
         let mut bytes = Bytes::from(text);
@@ -187,13 +192,18 @@ impl KeyEncoder {
     }
 
     pub fn key(&mut self, terminal: &Terminal, key: &KeyEvent) -> Option<Vec<u8>> {
+        let unshifted = key
+            .unmodified
+            .chars()
+            .next()
+            .filter(|&c| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(&c));
         self.encode(
             terminal,
             key.action,
             physical_key(key.key_code),
             key.modifiers,
             key.text.as_bytes(),
-            key.unshifted,
+            unshifted.map_or(0, u32::from),
             key.composing,
         )
     }
@@ -370,7 +380,7 @@ fn physical_key(code: u16) -> c_int {
         0x5B => 88,                                   // Keypad 8
         0x5C => 89,                                   // Keypad 9
         0x45 => 90,                                   // Keypad Add
-        0x47 => 92,                                   // Keypad Clear
+        0x47 => 79,                                   // Keypad Clear / Num Lock
         0x5F => 94,                                   // JIS Keypad Comma
         0x41 => 95,                                   // Keypad Decimal
         0x4B => 96,                                   // Keypad Divide

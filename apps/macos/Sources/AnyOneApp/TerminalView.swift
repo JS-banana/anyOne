@@ -284,7 +284,7 @@ final class TerminalView: NSView {
         self.inputSession = input
         self.sendInput = { [weak self] event in
           guard let self else { return }
-          if self.pendingInput == 0 {
+          if self.pendingInput == 0, !event.needsBackground {
             input.send(event)
           } else {
             self.enqueueInput { input.send(event) }

@@ -15,6 +15,11 @@
 
 #define ANYONE_KEY_REPEAT 2
 
+/**
+ * Maximum size of an IME commit that may be copied on the main thread.
+ */
+#define ANYONE_IME_MAIN_LIMIT 4096
+
 #define ANYONE_MOD_SHIFT (1 << 0)
 
 #define ANYONE_MOD_CONTROL (1 << 1)
@@ -424,7 +429,9 @@ AnyoneStatus anyone_session_write(const AnyoneRuntime *rt,
 AnyoneStatus anyone_session_key(const AnyoneRuntime *rt, uint64_t id, const AnyoneKeyEvent *key);
 
 /**
- * Queues IME-committed UTF-8, without a physical key. Copies up to 4096 bytes.
+ * Queues IME-committed UTF-8, without a physical key. Copies before returning.
+ * On the main thread, commits larger than ANYONE_IME_MAIN_LIMIT return
+ * AnyoneWouldBlock. From other threads they share the 8 MiB write limit.
  *
  * # Safety
  * Pass a live runtime or NULL and a readable range for nonempty text.
@@ -442,8 +449,9 @@ AnyoneStatus anyone_session_focus(const AnyoneRuntime *rt, uint64_t id, bool foc
 /**
  * Blocking: do not call on the main thread. From an IO callback returns
  * AnyoneWouldBlock. Waits for encoding and queueing, not PTY consumption.
- * Uses the terminal's bracketed paste mode. AnyoneUnsafe means nothing was
- * queued; set allow_unsafe only to retry the same payload after confirmation.
+ * Uses the terminal's bracketed paste mode and requires confirmation for ESC.
+ * AnyoneUnsafe means nothing was queued; set allow_unsafe only to retry the
+ * same payload after confirmation.
  * The write limit is 8 MiB including framing and already pending writes.
  *
  * # Safety
