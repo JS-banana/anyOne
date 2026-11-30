@@ -12,6 +12,7 @@ let package = Package(
     .target(
       name: "AnyOneApp",
       dependencies: ["CAnyoneCore"],
+      resources: [.process("Terminal.metal")],
       linkerSettings: [.unsafeFlags([coreArchive])]
     ),
     .executableTarget(name: "anyOne", dependencies: ["AnyOneApp"]),
