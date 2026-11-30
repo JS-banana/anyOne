@@ -1,0 +1,228 @@
+import AppKit
+import CAnyoneCore
+import Testing
+
+@testable import AnyOneApp
+
+@MainActor
+struct TerminalInputTests {
+  private let notFound = NSRange(location: NSNotFound, length: 0)
+
+  private func key(
+    _ code: UInt16, _ characters: String, ignoring: String? = nil,
+    modifiers: NSEvent.ModifierFlags = [], type: NSEvent.EventType = .keyDown,
+    repeatKey: Bool = false
+  ) throws -> NSEvent {
+    try #require(
+      NSEvent.keyEvent(
+        with: type, location: .zero, modifierFlags: modifiers, timestamp: 1,
+        windowNumber: 0, context: nil, characters: characters,
+        charactersIgnoringModifiers: ignoring ?? characters, isARepeat: repeatKey, keyCode: code))
+  }
+
+  private func string(_ text: AnyoneText) -> String {
+    String(decoding: UnsafeBufferPointer(start: text.ptr, count: text.len), as: UTF8.self)
+  }
+
+  @Test func translatesRawNSEventsToFFIFields() throws {
+    let right = NSEvent.ModifierFlags(rawValue: 0x40)
+    let events: [(NSEvent, UInt16, UInt16, String, String)] = [
+      (try key(0, "a"), 0, 0, "a", "a"),
+      (try key(0, "A", modifiers: .shift), 0, UInt16(ANYONE_MOD_SHIFT), "A", "a"),
+      (try key(18, "!", modifiers: .shift), 18, UInt16(ANYONE_MOD_SHIFT), "!", "1"),
+      (
+        try key(8, "\u{3}", ignoring: "c", modifiers: .control), 8, UInt16(ANYONE_MOD_CONTROL), "c",
+        "c"
+      ),
+      (try key(5, "©", ignoring: "g", modifiers: .option), 5, UInt16(ANYONE_MOD_OPTION), "g", "g"),
+      (
+        try key(36, "\r", modifiers: [.option, right]), 36,
+        UInt16(ANYONE_MOD_OPTION | ANYONE_MOD_RIGHT_OPTION), "", ""
+      ),
+      (try key(126, "\u{f700}"), 126, 0, "", ""),
+      (try key(53, "\u{1b}"), 53, 0, "", ""),
+      (try key(36, "\r"), 36, 0, "", ""),
+      (
+        try key(0, "A", modifiers: [.command, .capsLock]), 0,
+        UInt16(ANYONE_MOD_COMMAND | ANYONE_MOD_CAPS_LOCK), "A", "a"
+      ),
+    ]
+    for (event, code, modifiers, text, unmodified) in events {
+      TerminalKey(event, action: UInt32(ANYONE_KEY_PRESS)).withEvent { ffi in
+        #expect(ffi.action == UInt32(ANYONE_KEY_PRESS))
+        #expect(ffi.key_code == code)
+        #expect(ffi.modifiers == modifiers)
+        #expect(!ffi.composing)
+        #expect(string(ffi.text) == text)
+        #expect(string(ffi.unmodified) == unmodified)
+      }
+    }
+    let optionShift = try key(5, "˝", ignoring: "G", modifiers: [.shift, .option, right])
+    let translated = TerminalKey.interpretingOptionAsAlt(optionShift)
+    #expect(translated.modifierFlags == .shift)
+    #expect(translated.keyCode == 5)
+    #expect(translated.characters == "G")
+    #expect(optionShift.modifierFlags.contains(.option))
+  }
+
+  @Test func interpretsKeyDownAndForwardsOnlyMatchingReleases() throws {
+    let view = TerminalView(argv: [])
+    var events: [TerminalInputEvent] = []
+    view.sendInput = { events.append($0) }
+    let leftOption = try key(5, "©", ignoring: "g", modifiers: .option, repeatKey: true)
+    view.handleKeyDown(leftOption) { translated in
+      #expect(!translated.modifierFlags.contains(.option))
+      view.insertText(translated.characters ?? "", replacementRange: notFound)
+    }
+    view.keyUp(with: try key(5, "g", type: .keyUp))
+    #expect(
+      events == [
+        .key(
+          .init(
+            action: UInt32(ANYONE_KEY_REPEAT), keyCode: 5, modifiers: UInt16(ANYONE_MOD_OPTION),
+            text: "g", unmodified: "g", composing: false)),
+        .key(
+          .init(
+            action: UInt32(ANYONE_KEY_RELEASE), keyCode: 5, modifiers: 0,
+            text: "g", unmodified: "g", composing: false)),
+      ])
+    events.removeAll()
+    let ctrlA = try key(0, "\u{1}", ignoring: "a", modifiers: .control)
+    view.handleKeyDown(ctrlA) { _ in
+      view.doCommand(by: NSSelectorFromString("moveToBeginningOfLine:"))
+    }
+    #expect(events == [.key(.init(ctrlA, action: UInt32(ANYONE_KEY_PRESS)))])
+    view.handleKeyDown(try key(0, "a", modifiers: .command)) { _ in
+      Issue.record("App shortcuts must not enter the text system")
+    }
+    view.keyUp(with: try key(126, "\u{f700}", type: .keyUp))
+    #expect(events.count == 1)
+  }
+
+  private func geometry() -> TerminalCursorGeometry {
+    let metrics = CellMetrics(
+      advance: 8.1, pointSize: 14, ascent: 10.5, descent: 2.2, leading: 1,
+      underlinePosition: -1.5, underlineThickness: 0.7, xHeight: 7, scale: 2)
+    var frame = AnyoneFrame()
+    frame.cursor.x = 2
+    frame.cursor.y = 3
+    frame.foreground = 0x00ff_ffff
+    frame.background = 0x0022_1b18
+    return TerminalCursorGeometry(frame: frame, metrics: metrics, scale: 2)
+  }
+
+  @Test func inputClientShowsMarkAndCommitsExactlyOnce() throws {
+    let view = TerminalView(argv: [])
+    view.frame = NSRect(x: 0, y: 0, width: 300, height: 200)
+    view.updateInputGeometry(geometry())
+    let client: any NSTextInputClient = view
+    var events: [TerminalInputEvent] = []
+    view.sendInput = { events.append($0) }
+    let selection = NSRange(location: 2, length: 0)
+    view.handleKeyDown(try key(45, "n")) { _ in
+      client.setMarkedText("zhong", selectedRange: selection, replacementRange: notFound)
+    }
+    #expect(events.isEmpty)
+    #expect(client.hasMarkedText() && view.preeditVisible)
+    #expect(client.markedRange() == NSRange(location: 0, length: 5))
+    #expect(client.selectedRange() == selection)
+    var actual = notFound
+    let proposed = NSRange(location: 2, length: 100)
+    #expect(
+      client.attributedSubstring(forProposedRange: proposed, actualRange: &actual)?.string == "ong")
+    #expect(actual == NSRange(location: 2, length: 3))
+    view.handleKeyDown(try key(36, "\r")) { _ in
+      client.unmarkText()
+      client.insertText(NSAttributedString(string: "中文"), replacementRange: notFound)
+    }
+    view.keyUp(with: try key(36, "\r", type: .keyUp))
+    #expect(events == [.text("中文")])
+    #expect(!client.hasMarkedText() && !view.preeditVisible)
+    #expect(client.markedRange() == notFound)
+    client.setMarkedText("ni", selectedRange: selection, replacementRange: notFound)
+    view.handleKeyDown(try key(53, "\u{1b}")) { _ in client.unmarkText() }
+    #expect(!client.hasMarkedText() && !view.preeditVisible)
+    #expect(events == [.text("中文")])
+  }
+
+  @Test func candidateAnchorIncludesInsetAndBackingScale() {
+    let view = TerminalView(argv: [])
+    view.frame = NSRect(x: 0, y: 0, width: 300, height: 200)
+    let cursor = geometry()
+    view.updateInputGeometry(cursor)
+    var actual = notFound
+    let rect = view.firstRect(
+      forCharacterRange: NSRange(location: 0, length: 0), actualRange: &actual)
+    #expect(rect == NSRect(x: 25, y: 122, width: 8.5, height: 18))
+    #expect(actual == NSRange(location: 0, length: 0))
+    #expect(
+      cursor.rect(in: view.bounds, flipped: true) == NSRect(x: 25, y: 60, width: 8.5, height: 18))
+  }
+
+  @Test func pasteRoutingUsesOnlyTheNamedTestPasteboard() throws {
+    let board = NSPasteboard(name: .init("anyone-input-\(UUID().uuidString)"))
+    defer { board.releaseGlobally() }
+    let first = NSPasteboardItem()
+    try #require(first.setData(Data([0]), forType: .png))
+    board.clearContents()
+    try #require(board.writeObjects([first]))
+    #expect(TerminalPaste.read(board) == .image)
+    #expect(TerminalPaste.read(board, acceptsImage: false) == nil)
+    TerminalKey.imagePaste.withEvent { event in
+      #expect(event.key_code == 9 && event.modifiers == UInt16(ANYONE_MOD_CONTROL))
+      #expect(event.action == UInt32(ANYONE_KEY_PRESS) && string(event.text) == "v")
+    }
+
+    let mixed = NSPasteboardItem()
+    try #require(mixed.setData(Data([0]), forType: .tiff))
+    try #require(mixed.setString("paste this", forType: .string))
+    board.clearContents()
+    try #require(board.writeObjects([mixed]))
+    #expect(TerminalPaste.read(board) == .text("paste this"))
+
+    let path1 = "/tmp/anyone 中文.png"
+    let path2 = "/tmp/anyone 'other'"
+    let withFile = NSPasteboardItem()
+    try #require(withFile.setString("fallback", forType: .string))
+    try #require(withFile.setString(URL(fileURLWithPath: path1).absoluteString, forType: .fileURL))
+    let other = URL(fileURLWithPath: path2) as NSURL
+    board.clearContents()
+    try #require(board.writeObjects([withFile, other]))
+    #expect(TerminalPaste.read(board) == .paths([path1, path2]))
+    #expect(TerminalPaste.read(board, acceptsImage: false) == .paths([path1, path2]))
+  }
+
+  @Test func unsafePasteRetriesOnlyOnConfirmation() {
+    var asked = 0
+    var retries = 0
+    func run(_ status: UInt32, confirmed: Bool) {
+      TerminalPaste.confirmUnsafe(
+        status,
+        ask: { reply in
+          asked += 1
+          reply(confirmed)
+        }, retry: { retries += 1 })
+    }
+    run(UInt32(AnyoneOk.rawValue), confirmed: true)
+    run(UInt32(AnyoneQueueFull.rawValue), confirmed: true)
+    run(UInt32(AnyoneUnsafe.rawValue), confirmed: false)
+    #expect(asked == 1 && retries == 0)
+    run(UInt32(AnyoneUnsafe.rawValue), confirmed: true)
+    #expect(asked == 2 && retries == 1)
+  }
+
+  @Test func runCwdOptionDoesNotConsumeChildArguments() throws {
+    let args = ["/bin/sh", "-c", "pwd", "--cwd", "child-argument"]
+    let options = try #require(LaunchOptions(["--run", "--cwd", "/tmp/a repo"] + args))
+    guard case .run(let argv, let cwd) = options.mode else {
+      Issue.record("Expected run")
+      return
+    }
+    #expect(cwd == "/tmp/a repo" && argv == args)
+    let inferred = try #require(LaunchOptions(["--run"] + args))
+    guard case .run(let inferredArgs, let defaultCwd) = inferred.mode else { return }
+    #expect(defaultCwd == nil && inferredArgs == args)
+    #expect(LaunchOptions(["--run", "--cwd", "relative", "/bin/sh"]) == nil)
+    #expect(LaunchOptions(["--run", "--cwd", "/tmp"]) == nil)
+  }
+}

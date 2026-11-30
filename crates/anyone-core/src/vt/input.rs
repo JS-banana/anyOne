@@ -401,3 +401,69 @@ fn physical_key(code: u16) -> c_int {
         _ => 0,                                       // Unidentified
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_commit_encodes_without_raw_fallback() {
+        let mut terminal = Terminal::new(8, 2).unwrap();
+        let mut encoder = KeyEncoder::new().unwrap();
+        // Force retry past the stack buffer as well as checking non-ASCII.
+        let text = "中文 e\u{301} 🧑🏽‍🚀".repeat(30);
+        for flag in 0..=31 {
+            terminal.write(format!("\x1b[={flag}u").as_bytes());
+            assert_eq!(
+                encoder.text(&terminal, text.as_bytes()).unwrap(),
+                text.as_bytes(),
+                "flags={flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn maps_mac_virtual_keys_to_ghostty_physical_keys() {
+        // Assert ordered groups independently of the match arms, using the
+        // enum bases from key/event.h and Apple's kVK_* codes in Events.h.
+        let groups: &[(c_int, &[u16])] = &[
+            (
+                20,
+                &[
+                    0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9,
+                    13, 7, 16, 6,
+                ],
+            ),
+            (6, &[29, 18, 19, 20, 21, 23, 22, 26, 28, 25]),
+            (1, &[50, 42, 33, 30, 43]),
+            (16, &[24, 10, 94, 93]),
+            (46, &[27, 47, 39, 41, 44]),
+            (
+                121,
+                &[
+                    122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64,
+                    79, 80, 90,
+                ],
+            ),
+            (75, &[125, 123, 124, 126]),
+            (80, &[82, 83, 84, 85, 86, 87, 88, 89, 91, 92, 69]),
+            (94, &[95, 65, 75, 76, 81]),
+            (51, &[58, 61, 51, 57]),
+            (56, &[59, 62, 36, 55, 54, 56, 60, 49, 48]),
+            (68, &[117, 119]),
+            (71, &[115, 114, 121, 116]),
+            (79, &[71]),
+            (104, &[67]),
+            (107, &[78]),
+            (120, &[53]),
+            (146, &[63]),
+        ];
+        for (base, codes) in groups {
+            for (i, &code) in codes.iter().enumerate() {
+                assert_eq!(physical_key(code), base + i as c_int, "keycode {code:#x}");
+            }
+        }
+        assert_eq!(physical_key(u16::MAX), 0);
+        assert_eq!(physical_key(0x34), 0);
+    }
+}
