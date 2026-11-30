@@ -20,7 +20,7 @@ step '7/11 Swift formatting' swift format lint --strict --recursive apps/macos
 step '8/11 Swift build' swift build --package-path apps/macos
 bin=$(swift build --package-path apps/macos --show-bin-path)
 if [ ! -f "$bin/anyOne_AnyOneApp.bundle/Contents/Resources/default.metallib" ]; then
-  echo 'Metal toolchain missing: run xcodebuild -downloadComponent metaltoolchain' >&2
+  echo 'default.metallib was not built: SwiftPM compiles .metal resources only with Xcode 27+ and the Metal toolchain (xcodebuild -downloadComponent metaltoolchain)' >&2
   exit 1
 fi
 step '9/11 Swift tests' swift test --package-path apps/macos
