@@ -147,7 +147,9 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
   - 后台执行 `$SHELL -lc` 刷新缓存，实测 1.6~2.4 秒。命令里先输出一个 NUL 分隔的标记再执行 `env -0`，只解析标记之后的内容，避免 rc 文件的杂项输出混进来；
   - 预设用到的 CLI（以及 codex 需要的 `node`）在水合后的 PATH 里找不到时，再用 `$SHELL -ilc` 补一次（实测 4.0~4.4 秒，超时设 8 秒），并把选用的方式记进缓存。原因：nvm 一般只在 `.zshrc` 里加载，`-lc` 读不到；只有 `.zprofile` 主动 source 了 `.zshrc` 时，`-lc` 才够用；
   - `codex` 是 Node 脚本，水合后的 PATH 里必须能找到 `node`。
-- **进程组**：子进程是 PTY 会话的首进程，自成一个进程组。关闭会话时先发 SIGHUP，宽限期后依次发 SIGTERM、SIGKILL。codex 的 `node_repl` 子进程会另建进程组，但实测向根进程组发 SIGHUP 后没有残留（S2）。
+- **进程组**：子进程是 PTY 会话的首进程，自成一个进程组。关闭会话时先发 SIGHUP，宽限期后依次发 SIGTERM、SIGKILL。codex 的 `node_repl` 子进程会另建进程组，但实测向根进程组发 SIGHUP 后没有残留（S2）。宽限期各 2 秒，以整个进程组清空为准，不只看根进程。
+- **拉起方式**（M1-a 实测）：用 `posix_spawn`，flags 为 `SETSID | CLOEXEC_DEFAULT | SETSIGDEF | SETSIGMASK`；子进程以不带 `O_NOCTTY` 的方式打开 slave 作为 fd 0，从而拿到控制终端。拉起延迟 P50 约 0.9ms。不要用 fork 后逐个关闭 fd 的做法：本机 fd 上限为 52 万，每次拉起约 70ms，并且会长时间持有父进程全部 fd 的副本。slave 从未被打开过时，`TIOCSWINSZ` 会失败，所以父进程要先打开一个不可继承的占位 fd 来保住初始尺寸，拉起后关掉。
+- **退出判定**：收到 `NOTE_EXIT` 后，把 master 里已有的输出读到 EAGAIN 就报告退出（根进程退出前写出的字节此时都已在缓冲区里），之后继续读到 EOF。不能等 EOF：`nohup` 起的后台进程可能一直持有 slave。
 
 ---
 
@@ -247,7 +249,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | 启动首帧（进程启动到第一个可见帧，经 `open` 即 LaunchServices 启动） | 比同一台机器上最小 AppKit 空窗口多出的部分 ≤ 30ms。M0 实测（M1 Pro，macOS 27.2）：最小空窗口 296~355ms，anyOne 311~335ms，绝对值低不到 250ms；安装或更新后的第一次启动要 1~1.5 秒（系统要校验新的二进制） |
 | 切换到已驻留会话的首帧 | P95 < 4ms |
 | 按键到回显上屏 | P95 < 8.3ms |
-| VT 解析吞吐（单会话，真实 CLI 字节流，200×50，回滚 10,000 行，64KB 分块） | ≥ 150 MB/s，即一个会话 20MB/s 刷屏时解析不超过单核的 13%。S1 实测：四家混合 242 MB/s，按家分别为 190~490 MB/s（agy 最慢）；纯 ASCII 约 1.1 GB/s；键盘编码 P99 0.04µs |
+| VT 解析吞吐（单会话，真实 CLI 字节流，200×50，回滚 10,000 行，64KB 分块） | ≥ 150 MB/s，即一个会话 20MB/s 刷屏时解析不超过单核的 13%。S1 实测：四家混合 242 MB/s，按家分别为 190~490 MB/s（agy 最慢）；纯 ASCII 约 1.1 GB/s；键盘编码 P99 0.04µs。M1-a 复测（全部回调开启，脱敏夹具）：混合 249~263 MB/s，按家 228~466 MB/s；经真实 PTY 和 IO 线程的端到端吞吐为 70~91 MB/s（同一提交随机器负载波动）；10 个空闲会话时 IO 线程 CPU 为 0 |
 
 **怎么测**：S2 录下四家真实的 PTY 字节流（`.tmp/fixtures/`，入库前要脱敏）作为回放夹具，由压测程序并发回放，并用按键回环探针测量延迟。改动渲染或 VT 时跑 60 秒基准；里程碑验收时跑 4 小时浸泡测试，记录 `phys_footprint`，稳态后增长率应 < 5%。
 
