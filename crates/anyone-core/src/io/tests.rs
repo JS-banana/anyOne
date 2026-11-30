@@ -49,9 +49,9 @@ fn kevent_failure_is_session_local() {
                 }
             }),
         );
-        driver.attach(1, faulty, screen());
-        driver.attach(2, healthy, screen());
-        worker.queue.fail_next_write_add(1);
+        driver.attach(1, faulty, screen()).unwrap();
+        driver.attach(2, healthy, screen()).unwrap();
+        worker.queue.fail_next_add(1, libc::EVFILT_WRITE);
         ready.send(()).unwrap();
         driver.run()
     });
@@ -78,6 +78,34 @@ fn kevent_failure_is_session_local() {
     );
     assert_eq!(rt.screen_text(1), Err(Error::Unknown));
     assert!(rt.screen_text(2).unwrap().contains("still running"));
+    assert_child_reaped(pid);
+    rt.shutdown().unwrap();
+}
+
+#[test]
+fn attach_rejects_failed_registration_and_reaps_child() {
+    let shared = Shared {
+        queue: Queue::new().unwrap(),
+        inbox: Mutex::default(),
+    };
+    let mut driver = Driver::new(
+        &shared,
+        Box::new(|_, _| panic!("rejected spawn published an event")),
+    );
+    for (id, filter) in [(1, libc::EVFILT_READ), (2, libc::EVFILT_PROC)] {
+        let child = shell("exec /bin/sleep 8");
+        let pid = child.pid();
+        shared.queue.fail_next_add(id, filter);
+        assert_eq!(driver.attach(id, child, screen()), Err(Error::System));
+        assert!(driver.sessions.is_empty());
+        assert!(shared.inbox.lock().unwrap().sessions.is_empty());
+        assert_child_reaped(pid);
+    }
+    shared.inbox.lock().unwrap().stopping = true;
+    driver.run().unwrap();
+}
+
+fn assert_child_reaped(pid: libc::pid_t) {
     // SAFETY: no status buffer is needed to observe ECHILD after reaping.
     assert_eq!(
         unsafe { libc::waitpid(pid, ptr::null_mut(), libc::WNOHANG) },
@@ -87,7 +115,6 @@ fn kevent_failure_is_session_local() {
         io::Error::last_os_error().raw_os_error(),
         Some(libc::ECHILD)
     );
-    rt.shutdown().unwrap();
 }
 
 #[test]

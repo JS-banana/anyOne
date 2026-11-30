@@ -10,7 +10,7 @@ const TIMER: usize = 1;
 pub(super) struct Queue {
     fd: OwnedFd,
     #[cfg(test)]
-    fail_write_add: std::sync::atomic::AtomicU64,
+    fail_add: std::sync::Mutex<Option<(u64, i16)>>,
 }
 
 pub(super) fn event(
@@ -41,7 +41,7 @@ impl Queue {
         let queue = Self {
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             #[cfg(test)]
-            fail_write_add: Default::default(),
+            fail_add: Default::default(),
         };
         // SAFETY: live fd and F_SETFD takes an integer flag.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
@@ -59,21 +59,16 @@ impl Queue {
     }
 
     #[cfg(test)]
-    pub fn fail_next_write_add(&self, id: u64) {
-        self.fail_write_add
-            .store(id, std::sync::atomic::Ordering::Relaxed);
+    pub fn fail_next_add(&self, id: u64, filter: i16) {
+        *self.fail_add.lock().unwrap() = Some((id, filter));
     }
 
     pub fn change(&self, event: libc::kevent) -> io::Result<()> {
         #[cfg(test)]
-        if event.filter == libc::EVFILT_WRITE && event.flags & libc::EV_ADD != 0 {
-            use std::sync::atomic::Ordering::Relaxed;
-            let id = event.udata.addr() as u64;
-            if self
-                .fail_write_add
-                .compare_exchange(id, 0, Relaxed, Relaxed)
-                .is_ok()
-            {
+        if event.flags & libc::EV_ADD != 0 {
+            let mut target = self.fail_add.lock().unwrap();
+            if *target == Some((event.udata.addr() as u64, event.filter)) {
+                *target = None;
                 return Err(io::Error::from_raw_os_error(libc::EIO));
             }
         }

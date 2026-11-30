@@ -735,19 +735,28 @@ impl<'a> Driver<'a> {
             SpawnError::Invalid => Error::Invalid,
             SpawnError::System => Error::System,
         })?;
-        self.attach(id, pty, screen);
+        self.attach(id, pty, screen)?;
         Ok(Spawned { id, uuid })
     }
 
-    fn attach(&mut self, id: u64, pty: Pty, terminal: Terminal) {
+    fn attach(&mut self, id: u64, pty: Pty, terminal: Terminal) -> Result<(), Error> {
         let fd = pty.master().unwrap();
         let pid = pty.pid();
         let screen = Arc::new(Mutex::new(terminal));
         let mut session = Session::new(pty, Arc::clone(&screen));
         let queue = &self.shared.queue;
-        let mut failed = false;
-        // Watch the process first, so a failed READ registration can still
-        // use NOTE_EXIT during its normal signal and reap sequence.
+        // Publish only after registration succeeds. On failure, Pty::drop
+        // kills and reaps the child and closing the fd removes its READ watch.
+        queue
+            .change(event(
+                fd as usize,
+                libc::EVFILT_READ,
+                libc::EV_ADD,
+                0,
+                0,
+                id,
+            ))
+            .map_err(|_| Error::System)?;
         if let Err(error) = queue.change(event(
             pid as usize,
             libc::EVFILT_PROC,
@@ -756,35 +765,22 @@ impl<'a> Driver<'a> {
             0,
             id,
         )) {
-            // A short-lived command may have already exited. Other errors
-            // fail the session, but the timer will still reap its child.
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(Error::System);
+            }
+            // A short-lived command may have already exited.
             session.try_reap(Instant::now());
-            failed = error.raw_os_error() != Some(libc::ESRCH);
         }
-        if failed
-            || queue
-                .change(event(
-                    fd as usize,
-                    libc::EVFILT_READ,
-                    libc::EV_ADD,
-                    0,
-                    0,
-                    id,
-                ))
-                .is_err()
-        {
-            session.fail(self.shared, id);
-        } else {
-            self.shared.inbox.lock().unwrap().sessions.insert(
-                id,
-                Access {
-                    screen,
-                    writable: true,
-                    pending: 0,
-                },
-            );
-        }
+        self.shared.inbox.lock().unwrap().sessions.insert(
+            id,
+            Access {
+                screen,
+                writable: true,
+                pending: 0,
+            },
+        );
         self.sessions.insert(id, session);
+        Ok(())
     }
 
     fn run(&mut self) -> io::Result<()> {
