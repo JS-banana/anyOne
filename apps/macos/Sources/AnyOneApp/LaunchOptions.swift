@@ -6,7 +6,7 @@ struct LaunchOptions {
     case report(URL)
     case snapshot(URL, NSSize)
     case fixture(TerminalFixture)
-    case run([String])
+    case run([String], cwd: String?)
   }
 
   let mode: Mode
@@ -33,8 +33,16 @@ struct LaunchOptions {
       }
       mode = .snapshot(URL(filePath: args[2], directoryHint: .notDirectory), size)
     case "--run":
-      guard args.count >= 2, args[1].hasPrefix("/") else { return nil }
-      mode = .run(Array(args.dropFirst()))
+      var argv = args.dropFirst()
+      var cwd: String?
+      if argv.first == "--cwd" {
+        argv = argv.dropFirst()
+        guard let path = argv.first, path.hasPrefix("/") else { return nil }
+        cwd = path
+        argv = argv.dropFirst()
+      }
+      guard argv.first?.hasPrefix("/") == true else { return nil }
+      mode = .run(Array(argv), cwd: cwd)
     case "--render-fixture":
       guard args.count == 8 || args.count == 10, !args[1].isEmpty, !args[7].isEmpty,
         args[2] == "--cols", let cols = UInt16(args[3]), cols > 0,

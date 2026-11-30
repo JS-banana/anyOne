@@ -52,7 +52,8 @@ private final class LiveTerminal: @unchecked Sendable {
   }
 
   func start(
-    _ argv: [String], size: TerminalSurfaceSize, visible: Bool, events: TerminalEvents,
+    _ argv: [String], cwd: String?, size: TerminalSurfaceSize, visible: Bool,
+    events: TerminalEvents,
     atlasLimits: TerminalRenderer.AtlasLimits,
     done: @escaping @MainActor @Sendable (((any MTLDevice), TerminalInputSession)?) -> Void
   ) {
@@ -63,7 +64,7 @@ private final class LiveTerminal: @unchecked Sendable {
         let fonts = TerminalFonts(scale: size.scale)
         let grid = size.grid(fonts.metrics)
         let runtime = try TerminalRuntime(events: events)
-        let id = try runtime.spawn(argv, grid: grid, metrics: fonts.metrics)
+        let id = try runtime.spawn(argv, cwd: cwd, grid: grid, metrics: fonts.metrics)
         if visible { _ = anyone_session_set_visible(runtime.raw, id, true) }
         self.state = State(
           runtime: runtime, renderer: renderer, id: id, fonts: fonts, grid: grid, visible: visible)
@@ -133,6 +134,7 @@ private final class LiveTerminal: @unchecked Sendable {
 @MainActor
 final class TerminalView: NSView {
   private let argv: [String]
+  private let cwd: String?
   private let atlasLimits: TerminalRenderer.AtlasLimits
   private var worker: LiveTerminal?
   private var link: CADisplayLink?
@@ -161,14 +163,20 @@ final class TerminalView: NSView {
   private let preedit = PreeditLabel(labelWithString: "")
   private var cursor: TerminalCursorGeometry?
   private var inputFocused = false
+  private var inputSession: TerminalInputSession?
+  private let pasteQueue = DispatchQueue(
+    label: "anyone.paste", qos: .utility, autoreleaseFrequency: .workItem)
+  private var pendingInput = 0
   var sendInput: (TerminalInputEvent) -> Void = { _ in }
   var preeditVisible: Bool { !preedit.isHidden }
 
-  init(argv: [String], atlasLimits: TerminalRenderer.AtlasLimits = .standard) {
+  init(argv: [String], cwd: String? = nil, atlasLimits: TerminalRenderer.AtlasLimits = .standard) {
     self.argv = argv
+    self.cwd = cwd
     self.atlasLimits = atlasLimits
     super.init(frame: .zero)
     wantsLayer = true
+    registerForDraggedTypes(TerminalPaste.dragTypes)
     preedit.isHidden = true
     preedit.drawsBackground = true
     preedit.lineBreakMode = .byClipping
@@ -262,7 +270,8 @@ final class TerminalView: NSView {
       let worker = LiveTerminal()
       self.worker = worker
       worker.start(
-        argv, size: size, visible: showing, events: TerminalEvents { [weak self] in self?.wake() },
+        argv, cwd: cwd, size: size, visible: showing,
+        events: TerminalEvents { [weak self] in self?.wake() },
         atlasLimits: atlasLimits
       ) {
         [weak self] started in
@@ -272,7 +281,15 @@ final class TerminalView: NSView {
           return
         }
         self.metalLayer.device = device
-        self.sendInput = { input.send($0) }
+        self.inputSession = input
+        self.sendInput = { [weak self] event in
+          guard let self else { return }
+          if self.pendingInput == 0 {
+            input.send(event)
+          } else {
+            self.enqueueInput { input.send(event) }
+          }
+        }
         if self.inputFocused { self.sendInput(.focus(true)) }
         self.ready = true
         self.wake(force: true)
@@ -369,10 +386,9 @@ final class TerminalView: NSView {
 
   private func showError() {
     failed = true
-    sendInput = { _ in }
-    unmarkText()
+    stopInput()
     stopCallbacks()
-    worker?.stop {}
+    if let worker { pasteQueue.async { worker.stop {} } }
     let label = NSTextField(labelWithString: "无法启动或渲染终端")
     label.translatesAutoresizingMaskIntoConstraints = false
     addSubview(label)
@@ -384,11 +400,109 @@ final class TerminalView: NSView {
 
   func stop(done: @escaping @MainActor @Sendable () -> Void) {
     stopped = true
+    stopInput()
+    stopCallbacks()
+    // No more sends; let any in-flight input release its handle before the
+    // render worker closes the session and joins IO.
+    if let worker {
+      pasteQueue.async { worker.stop(done: done) }
+    } else {
+      DispatchQueue.main.async { done() }
+    }
+    worker = nil
+  }
+
+  private func stopInput() {
+    inputSession = nil
     sendInput = { _ in }
     unmarkText()
-    stopCallbacks()
-    if let worker { worker.stop(done: done) } else { DispatchQueue.main.async { done() } }
-    worker = nil
+  }
+
+  private func enqueueInput(_ work: @escaping @Sendable () -> Void) {
+    pendingInput += 1
+    pasteQueue.async { [weak self] in
+      work()
+      DispatchQueue.main.async { self?.pendingInput -= 1 }
+    }
+  }
+
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    if event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
+      == .command,
+      event.charactersIgnoringModifiers?.lowercased() == "v", window?.firstResponder === self
+    {
+      paste(nil)
+      return true
+    }
+    return super.performKeyEquivalent(with: event)
+  }
+
+  @objc func paste(_ sender: Any?) {
+    guard inputSession != nil else { return }
+    let board = NSPasteboard.general
+    let name = board.name.rawValue
+    let changeCount = board.changeCount
+    submitPaste {
+      let board = NSPasteboard(name: .init(name))
+      // Do not paste a replacement clipboard if it changed behind the queue.
+      guard board.changeCount == changeCount else { return nil }
+      let payload = TerminalPaste.read(board)
+      return board.changeCount == changeCount ? payload : nil
+    }
+  }
+
+  override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+    guard inputSession != nil, sender.draggingSourceOperationMask.contains(.copy),
+      sender.draggingPasteboard.availableType(from: TerminalPaste.dragTypes) != nil
+    else { return [] }
+    return .copy
+  }
+
+  override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+    // A drag pasteboard is only valid during the drag, so capture its path
+    // strings/text before returning. File contents are never read here.
+    guard inputSession != nil, sender.draggingSourceOperationMask.contains(.copy),
+      let payload = TerminalPaste.read(sender.draggingPasteboard, acceptsImage: false)
+    else { return false }
+    submitPaste { payload }
+    return true
+  }
+
+  private func submitPaste(
+    allowUnsafe: Bool = false, payload read: @escaping @Sendable () -> TerminalPaste?
+  ) {
+    guard let input = inputSession else { return }
+    enqueueInput { [weak self] in
+      guard let payload = read() else { return }
+      let status = input.paste(payload, allowUnsafe: allowUnsafe)
+      DispatchQueue.main.async {
+        self?.pasteFinished(status, payload: payload, allowUnsafe: allowUnsafe)
+      }
+    }
+  }
+
+  private func pasteFinished(_ status: UInt32, payload: TerminalPaste, allowUnsafe: Bool) {
+    guard inputSession != nil else { return }
+    if status == UInt32(AnyoneUnsafe.rawValue), !allowUnsafe {
+      TerminalPaste.confirmUnsafe(status, ask: presentPasteWarning) { [weak self] in
+        self?.submitPaste(allowUnsafe: true) { payload }
+      }
+    } else if status != UInt32(AnyoneOk.rawValue) {
+      logger.error("paste failed (status=\(status))")
+    }
+  }
+
+  private func presentPasteWarning(reply: @escaping @MainActor (Bool) -> Void) {
+    guard let window else {
+      reply(false)
+      return
+    }
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = "粘贴内容包含换行或控制字符，确认粘贴到终端？"
+    alert.addButton(withTitle: "取消")
+    alert.addButton(withTitle: "粘贴")
+    alert.beginSheetModal(for: window) { response in reply(response == .alertSecondButtonReturn) }
   }
 
   override var acceptsFirstResponder: Bool { true }

@@ -92,11 +92,13 @@ final class TerminalRuntime: @unchecked Sendable {
     return id
   }
 
-  func spawn(_ argv: [String], grid: TerminalGrid, metrics: CellMetrics) throws -> UInt64 {
-    guard let home = ProcessInfo.processInfo.environment["HOME"], home.hasPrefix("/") else {
-      throw TerminalSessionError.spawn
-    }
-    let args = (argv + [home]).map { Array($0.utf8) }
+  func spawn(_ argv: [String], cwd: String?, grid: TerminalGrid, metrics: CellMetrics) throws
+    -> UInt64
+  {
+    guard let directory = cwd ?? ProcessInfo.processInfo.environment["HOME"],
+      directory.hasPrefix("/")
+    else { throw TerminalSessionError.spawn }
+    let args = (argv + [directory]).map { Array($0.utf8) }
     let result = args.flatMap { $0 }.withUnsafeBufferPointer { bytes in
       var offset = 0
       let args = args.map { arg in
@@ -117,10 +119,14 @@ final class TerminalRuntime: @unchecked Sendable {
 }
 
 struct TerminalInputSession: Sendable {
-  let runtime: TerminalRuntime
+  // The render worker owns the runtime. Input borrows it only for the call,
+  // so a readiness callback on main cannot delay joining IO at shutdown.
+  private(set) weak var runtime: TerminalRuntime?
   let id: UInt64
 
   func send(_ event: TerminalInputEvent) {
+    guard let runtime else { return }
+    defer { withExtendedLifetime(runtime) {} }
     switch event {
     case .key(let key):
       _ = key.withEvent { anyone_session_key(runtime.raw, id, &$0) }

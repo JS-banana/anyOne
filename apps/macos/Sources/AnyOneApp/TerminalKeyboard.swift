@@ -9,6 +9,13 @@ struct TerminalKey: Equatable, Sendable {
   let unmodified: String
   let composing: Bool
 
+  // A user's paste shortcut translated for the CLI's own image paste.
+  static let imagePaste = Self(
+    action: UInt32(ANYONE_KEY_PRESS), keyCode: 9, modifiers: UInt16(ANYONE_MOD_CONTROL),
+    text: "v", unmodified: "v", composing: false)
+}
+
+extension TerminalKey {
   // Device modifier flags from IOKit/hidsystem/IOLLEvent.h, not key codes.
   private static let leftOption = NSEvent.ModifierFlags(rawValue: 0x20)
   private static let rightOption = NSEvent.ModifierFlags(rawValue: 0x40)
@@ -38,7 +45,11 @@ struct TerminalKey: Equatable, Sendable {
     } else {
       let ignored = event.charactersIgnoringModifiers ?? ""
       let layout = event.characters(byApplyingModifiers: flags.intersection([.shift, .capsLock]))
-      text = Self.printable(insertedText ?? layout ?? ignored)
+      if let insertedText, Self.isPrintable(insertedText) {
+        text = insertedText
+      } else {
+        text = Self.printable(layout ?? ignored)
+      }
       unmodified = Self.printable(event.characters(byApplyingModifiers: []) ?? ignored.lowercased())
     }
   }
