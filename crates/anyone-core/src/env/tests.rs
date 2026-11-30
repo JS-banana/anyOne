@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::symlink;
 
 #[test]
 fn parses_only_marked_nul_records() {
@@ -196,6 +196,8 @@ fn missing_node_triggers_fallback_and_non_executable_files_do_not_count() {
         tool(&f.login, kind, true);
         tool(&f.interactive, kind, kind != "pi");
     }
+    // Three Agents plus node tie with four Agents and no node.
+    tool(&f.interactive, "node", true);
     let result = f.refresh().unwrap();
     assert_eq!(result.mode, Mode::Login);
     assert!(result.agents[1].path.is_some());
@@ -209,7 +211,7 @@ fn missing_node_triggers_fallback_and_non_executable_files_do_not_count() {
 }
 
 #[test]
-fn missing_node_does_not_override_the_login_tie_break() {
+fn node_bonus_selects_and_remembers_interactive_shell() {
     let f = Fixture::new();
     for kind in AGENTS {
         tool(&f.login, kind, true);
@@ -217,9 +219,11 @@ fn missing_node_does_not_override_the_login_tie_break() {
     }
     tool(&f.interactive, "node", true);
     let result = f.refresh().unwrap();
-    assert_eq!(result.mode, Mode::Login);
-    assert!(!result.agents[1].node_ok);
-    assert_eq!(fs::read_to_string(&f.calls).unwrap(), "-lc\n-ilc\n");
+    assert_eq!(result.mode, Mode::Interactive);
+    assert!(result.agents[1].path.is_some() && result.agents[1].node_ok);
+    assert_eq!(read_cache(&f.home).unwrap().mode, Mode::Interactive);
+    assert_eq!(f.refresh().unwrap().mode, Mode::Interactive);
+    assert_eq!(fs::read_to_string(&f.calls).unwrap(), "-lc\n-ilc\n-ilc\n");
 }
 
 #[test]
@@ -281,15 +285,39 @@ fn cache_is_private_and_replaced_atomically_and_invalid_json_recovers() {
 }
 
 #[test]
-fn refuses_to_write_in_a_non_private_existing_home() {
+fn repairs_permissions_on_owned_cache_directory() {
     let f = Fixture::new();
-    fs::create_dir(&f.home).unwrap();
-    fs::set_permissions(&f.home, Permissions::from_mode(0o755)).unwrap();
     let cache = Cache {
         mode: Mode::Login,
         variables: Vec::new(),
     };
-    assert_eq!(write_cache(&f.home, &cache), Err(Error::CacheWrite));
-    assert_eq!(fs::metadata(&f.home).unwrap().mode() & 0o777, 0o755);
-    assert!(!f.home.join(CACHE_NAME).exists());
+    write_cache(&f.home, &cache).unwrap();
+    fs::set_permissions(&f.home, Permissions::from_mode(0o755)).unwrap();
+    assert!(read_cache(&f.home).is_none());
+    write_cache(&f.home, &cache).unwrap();
+    assert_eq!(fs::metadata(&f.home).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(f.home.join(CACHE_NAME)).unwrap().mode() & 0o777,
+        0o600
+    );
+    assert!(read_cache(&f.home).is_some());
+}
+
+#[test]
+fn rejects_symlink_cache_directory_without_changing_target() {
+    let f = Fixture::new();
+    let target = f._temp.path().join("target");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, Permissions::from_mode(0o755)).unwrap();
+    symlink(&target, &f.home).unwrap();
+    let cache = Cache {
+        mode: Mode::Login,
+        variables: Vec::new(),
+    };
+    for home in [&f.home, &f.home.join(".")] {
+        assert_eq!(write_cache(home, &cache), Err(Error::CacheWrite));
+    }
+    assert_eq!(fs::read_link(&f.home).unwrap(), target);
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o755);
+    assert!(!target.join(CACHE_NAME).exists());
 }

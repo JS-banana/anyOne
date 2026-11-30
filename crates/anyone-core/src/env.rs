@@ -5,7 +5,7 @@ use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,7 +18,7 @@ const CACHE_NAME: &str = "env-cache.json";
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-// Darwin SDK: sys/fcntl.h, sys/signal.h and sys/unistd.h.
+// Darwin SDK: sys/fcntl.h, sys/signal.h, sys/stat.h and unistd.h.
 const F_SETFL: c_int = 4;
 const O_NONBLOCK: c_int = 4;
 const O_NOFOLLOW: c_int = 0x100;
@@ -28,6 +28,8 @@ unsafe extern "C" {
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn kill(pid: c_int, signal: c_int) -> c_int;
     fn access(path: *const c_char, mode: c_int) -> c_int;
+    fn geteuid() -> u32;
+    fn lchmod(path: *const c_char, mode: u16) -> c_int;
 }
 
 // Preserve Unix environment bytes (not all values are necessarily UTF-8).
@@ -258,15 +260,18 @@ impl Cache {
 }
 
 impl Detection {
-    fn count(&self) -> usize {
-        self.agents
+    fn score(&self) -> usize {
+        let found = self
+            .agents
             .iter()
             .filter(|agent| agent.path.is_some())
-            .count()
+            .count();
+        let node_ok = self.agents.iter().any(|a| a.kind == "codex" && a.node_ok);
+        found + usize::from(node_ok)
     }
 
     fn complete(&self) -> bool {
-        self.count() == AGENT_COUNT && self.agents.iter().any(|a| a.kind == "codex" && a.node_ok)
+        self.score() == AGENT_COUNT + 1
     }
 }
 
@@ -301,10 +306,28 @@ fn read_cache(home: &Path) -> Option<Cache> {
 
 fn write_cache(home: &Path, cache: &Cache) -> Result<(), Error> {
     (|| -> io::Result<()> {
-        DirBuilder::new().mode(0o700).recursive(true).create(home)?;
-        // Never change permissions on an existing directory supplied via ANYONE_HOME.
-        if !is_private_dir(home) {
+        // Remove trailing separators and `/.` so lstat checks the final entry itself.
+        let home: PathBuf = home.components().collect();
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&home)?;
+        let metadata = fs::symlink_metadata(&home)?;
+        // SAFETY: geteuid has no arguments and no memory preconditions.
+        let uid = unsafe { geteuid() };
+        if !metadata.is_dir() || metadata.uid() != uid {
             return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if metadata.mode() & 0o7777 != 0o700 {
+            let path = CString::new(home.as_os_str().as_bytes())?;
+            // SAFETY: path is a live C string; lchmod never follows a final symlink.
+            if unsafe { lchmod(path.as_ptr(), 0o700) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let repaired = fs::symlink_metadata(&home)?;
+            if !repaired.is_dir() || repaired.uid() != uid || repaired.mode() & 0o7777 != 0o700 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
         }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let (temp, file) = loop {
@@ -371,8 +394,9 @@ fn refresh_from(
         Ok(result) if result.1.complete() => result,
         first => match (first, attempt(preferred.alternate())) {
             (Ok(first), Ok(second)) => {
-                let rank = |item: &(Cache, Detection)| (item.1.count(), item.0.mode == Mode::Login);
-                if rank(&second) > rank(&first) {
+                let rank =
+                    |detection: &Detection| (detection.score(), detection.mode == Mode::Login);
+                if rank(&second.1) > rank(&first.1) {
                     second
                 } else {
                     first
