@@ -62,8 +62,12 @@ fn main() {
     deadline("backpressure_and_fairness", backpressure_and_fairness);
     deadline("dirty_and_summary_limits", dirty_and_summary_limits);
     deadline("synchronized_output", synchronized_output);
+    deadline(
+        "osc52_summary_accepts_only_standard_clipboard",
+        osc52_summary_accepts_only_standard_clipboard,
+    );
     deadline("fd_lifetime_and_shutdown", fd_lifetime_and_shutdown);
-    println!("session integration: 10 passed");
+    println!("session integration: 11 passed");
 }
 
 fn ffi_and_reentry() {
@@ -447,6 +451,25 @@ fn synchronized_output() {
     assert!(
         (Duration::from_millis(700)..Duration::from_millis(1500)).contains(&(dirty.at - second.at))
     );
+}
+
+fn osc52_summary_accepts_only_standard_clipboard() {
+    let rt = Runtime::new(false);
+    let id = rt.shell(
+        r#"
+        printf '\033]52;p;ZGVuaWVk\007\033]2;primary\007'
+        IFS= read -r go || exit 1
+        printf '\033]52;c;YWNjZXB0ZWQ=\007\033]2;standard\007'
+        IFS= read -r go
+    "#,
+    );
+    let primary = rt.until(|ev| ev.id == id && ev.kind == AnyoneEventKind::AnyoneSummary);
+    assert_eq!(primary.title, "primary");
+    assert!(primary.clipboard.is_none());
+    assert_eq!(rt.write(id, b"go\n"), AnyoneStatus::AnyoneOk);
+    let standard = rt.until(|ev| ev.id == id && ev.title == "standard");
+    assert_eq!(standard.clipboard.as_deref(), Some("accepted"));
+    assert_eq!(rt.close(id), AnyoneStatus::AnyoneOk);
 }
 
 fn assert_reaped(pid: libc::pid_t) {

@@ -154,7 +154,14 @@ struct ClipboardRequest {
     granted: bool,
     can_remember: bool,
     ctx: *const c_void,
-    reply: unsafe extern "C" fn(*const ClipboardRequest, *const c_void),
+    reply: unsafe extern "C" fn(*const ClipboardRequest, *const ClipboardReply),
+}
+
+#[repr(C)]
+struct ClipboardReply {
+    size: usize,
+    result: u32,
+    remember: bool,
 }
 
 fn callback<T>(userdata: *mut c_void, fallback: T, f: impl FnOnce(&mut Receiver) -> T) -> T {
@@ -240,32 +247,45 @@ extern "C" fn notification(_: Handle, data: *mut c_void, request: *const Notific
 }
 
 extern "C" fn clipboard(_: Handle, data: *mut c_void, request: *const ClipboardRequest) {
-    callback(data, (), |r| {
+    let accepted = callback(data, false, |r| {
         // SAFETY: Ghostty supplies a valid borrowed request and contents.
         let request = unsafe { &*request };
-        if request.contents_len == 0 {
-            r.effects.clipboard = Some(String::new());
-            return;
+        // Only the standard system clipboard (location 0). A request
+        // without any text/plain representation is also denied.
+        if request.location != 0 || request.contents_len == 0 {
+            return false;
         }
         let contents = unsafe { slice::from_raw_parts(request.contents, request.contents_len) };
-        if let Some(content) = contents.iter().find(|c| {
+        let Some(content) = contents.iter().find(|c| {
             c.mime
                 .bytes()
                 .split(|b| *b == b';')
                 .next()
                 .is_some_and(|mime| mime.eq_ignore_ascii_case(b"text/plain"))
-        }) {
-            if content.data.len <= CLIPBOARD_LIMIT {
-                if let Ok(text) = std::str::from_utf8(content.data.bytes()) {
-                    r.effects.clipboard = Some(text.to_owned());
-                }
-            } else {
-                r.effects.dropped_clipboard = r.effects.dropped_clipboard.saturating_add(1);
-            }
+        }) else {
+            return false;
+        };
+        if content.data.len > CLIPBOARD_LIMIT {
+            r.effects.dropped_clipboard = r.effects.dropped_clipboard.saturating_add(1);
+            return false;
         }
-        // Do not acknowledge a host clipboard commit from inside the engine.
-        // OSC 52 has no acknowledgement; OSC 5522 will not receive success.
+        let Ok(text) = std::str::from_utf8(content.data.bytes()) else {
+            return false;
+        };
+        r.effects.clipboard = Some(text.to_owned());
+        true
     });
+    if accepted {
+        let reply = ClipboardReply {
+            size: mem::size_of::<ClipboardReply>(),
+            result: 0, // GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
+            remember: false,
+        };
+        // SAFETY: the header permits this synchronous reply while request
+        // is live. The Receiver borrow has ended: an acknowledgement can
+        // call WRITE_PTY and borrow it again.
+        unsafe { ((*request).reply)(request, &reply) };
+    }
 }
 
 extern "C" fn render_hold(_: Handle, data: *mut c_void, held: bool) {
@@ -321,8 +341,62 @@ pub(super) unsafe fn install(terminal: Handle, receiver: *mut Receiver) -> bool 
 
 #[cfg(test)]
 #[test]
+fn clipboard_replies_only_to_accepted_standard_text() {
+    unsafe extern "C" fn record(request: *const ClipboardRequest, reply: *const ClipboardReply) {
+        // SAFETY: the test request borrows this cell throughout the callback.
+        let record = unsafe {
+            &*(*request)
+                .ctx
+                .cast::<std::cell::Cell<Option<(usize, u32, bool)>>>()
+        };
+        let reply = unsafe { &*reply };
+        record.set(Some((reply.size, reply.result, reply.remember)));
+    }
+    let mut receiver = Receiver::new(Size {
+        rows: 1,
+        cols: 1,
+        w: 1,
+        h: 1,
+    });
+    for (location, mime, accepted) in [
+        (0, b"text/plain".as_slice(), true),
+        (1, b"text/plain".as_slice(), false),
+        (2, b"text/plain".as_slice(), false),
+        (0, b"image/png".as_slice(), false),
+    ] {
+        let reply = std::cell::Cell::new(None);
+        let content = ClipboardContent {
+            mime: Text::borrowed(mime),
+            data: Text::borrowed(b"value"),
+        };
+        let request = ClipboardRequest {
+            location,
+            contents: &content,
+            contents_len: 1,
+            name: Text::EMPTY,
+            granted: false,
+            can_remember: true,
+            ctx: ptr::from_ref(&reply).cast(),
+            reply: record,
+        };
+        clipboard(
+            ptr::null_mut(),
+            ptr::from_mut(&mut receiver).cast(),
+            &request,
+        );
+        let effects = receiver.drain();
+        assert_eq!(effects.clipboard.as_deref(), accepted.then_some("value"));
+        assert_eq!(
+            reply.get(),
+            accepted.then_some((mem::size_of::<ClipboardReply>(), 0u32, false))
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn clipboard_limits_decoded_representation() {
-    unsafe extern "C" fn unused_reply(_: *const ClipboardRequest, _: *const c_void) {}
+    unsafe extern "C" fn unused_reply(_: *const ClipboardRequest, _: *const ClipboardReply) {}
     let mut receiver = Receiver::new(Size {
         rows: 1,
         cols: 1,
