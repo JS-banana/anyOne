@@ -15,12 +15,10 @@ out/
 .turbo/
 *.tsbuildinfo
 
-# Tauri & Rust
+# Rust
 target/
-apps/desktop/src-tauri/gen/
-apps/desktop/src-tauri/binaries/
 
-# Swift & Xcode (Phase 4)
+# Swift & Xcode
 .build/
 .swiftpm/
 DerivedData/

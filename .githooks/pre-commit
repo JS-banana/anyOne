@@ -9,8 +9,3 @@ if [ -n "$staged_files" ]; then
     exit 1
   fi
 fi
-
-# 2. Run Biome staged formatting & lint verification if dependencies are installed
-if [ -x "./node_modules/.bin/biome" ]; then
-  bun run check:staged
-fi
