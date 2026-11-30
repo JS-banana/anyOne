@@ -71,7 +71,8 @@ fn main() {
         osc52_summary_accepts_only_standard_clipboard,
     );
     deadline("fd_lifetime_and_shutdown", fd_lifetime_and_shutdown);
-    println!("session integration: 12 passed");
+    deadline("replay_through_abi", replay_through_abi);
+    println!("session integration: 13 passed");
 }
 
 fn ffi_and_reentry() {
@@ -571,6 +572,59 @@ fn osc52_summary_accepts_only_standard_clipboard() {
     let standard = rt.until(|ev| ev.id == id && ev.title == "standard");
     assert_eq!(standard.clipboard.as_deref(), Some("accepted"));
     assert_eq!(rt.close(id), AnyoneStatus::AnyoneOk);
+}
+
+fn replay_through_abi() {
+    use AnyoneRenderResult::*;
+    use AnyoneStatus::*;
+    let rt = Runtime::new(false);
+    let mut bytes = vec![0; 64 * 1024 - 1];
+    // A query begins in one IO chunk and finishes in the next.
+    bytes.extend_from_slice(b"\x1b[6n\x1b[c\x1b]10;?\x07head");
+    bytes.resize(128 * 1024 + 1, 0);
+    bytes.extend_from_slice(b"\r\ntail");
+    let id = unsafe { anyone_session_replay(rt.raw, bytes.as_ptr(), bytes.len(), 12, 2, 8, 16) };
+    assert_ne!(id, 0);
+    bytes.fill(b'!'); // Replay owns its copy by now.
+    assert_eq!(rt.write(id, b"input"), AnyoneNotRunning);
+    let exit = rt.exited(id);
+    assert_eq!((exit.exit, exit.value), (AnyoneExitKind::AnyoneExitCode, 0));
+    assert_eq!(exit.dropped_replies, 3);
+    assert_eq!(rt.screen(id).unwrap(), "head\ntail");
+
+    let mut frame = AnyoneFrame::default();
+    let mut cells = [std::mem::MaybeUninit::<AnyoneRenderCell>::uninit(); 24];
+    let capacity = std::mem::size_of_val(&cells);
+    let cells = cells.as_mut_ptr().cast::<AnyoneRenderCell>();
+    unsafe {
+        assert_eq!(anyone_glyphs_reset(rt.raw, 16, 2), 1);
+        assert_eq!(
+            anyone_render_frame(rt.raw, id, ptr::null_mut(), 0, &mut frame),
+            AnyoneBufferTooSmall
+        );
+        assert_eq!(
+            anyone_render_frame(rt.raw, id, cells, capacity, &mut frame),
+            AnyoneDrawn
+        );
+        assert_eq!(frame.missing_count, 7);
+        assert_eq!(
+            anyone_render_frame(rt.raw, id, cells, capacity, &mut frame),
+            AnyoneUnchanged
+        );
+        assert_eq!(frame.missing_count, 0);
+        assert_eq!(rt.close(id), AnyoneOk);
+        assert_eq!(
+            anyone_render_frame(rt.raw, id, cells, capacity, &mut frame),
+            AnyoneRenderUnknownSession
+        );
+        assert_eq!(
+            anyone_session_replay(rt.raw, ptr::null(), 1, 12, 2, 8, 16),
+            0
+        );
+        let empty = anyone_session_replay(rt.raw, ptr::null(), 0, 12, 2, 8, 16);
+        assert_ne!(empty, 0);
+        assert_eq!(rt.exited(empty).value, 0);
+    }
 }
 
 fn assert_reaped(pid: libc::pid_t) {

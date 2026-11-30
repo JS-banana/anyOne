@@ -207,6 +207,8 @@ struct Buffer {
 }
 
 mod sys;
+#[cfg(test)]
+mod tests;
 use sys::*;
 
 type Result<T> = std::result::Result<T, AnyoneRenderResult>;
@@ -252,15 +254,20 @@ impl Render {
             missing: Vec::new(),
             payloads: Vec::new(),
         };
-        // SAFETY: all outputs are exclusive; NULL requests the default allocator.
+        #[cfg(not(test))]
+        let allocator = ptr::null();
+        #[cfg(test)]
+        let allocator = tests::allocator();
+        // SAFETY: outputs are exclusive; the allocator is NULL (default)
+        // or an immutable static vtable for allocation-counting tests.
         unsafe {
-            check(ghostty_render_state_new(ptr::null(), &mut render.state))?;
+            check(ghostty_render_state_new(allocator, &mut render.state))?;
             check(ghostty_render_state_row_iterator_new(
-                ptr::null(),
+                allocator,
                 &mut render.rows,
             ))?;
             check(ghostty_render_state_row_cells_new(
-                ptr::null(),
+                allocator,
                 &mut render.cells,
             ))?;
         }
