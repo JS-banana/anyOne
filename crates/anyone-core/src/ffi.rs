@@ -1,6 +1,12 @@
 //! C entry points used by the macOS shell. Environment values never cross the ABI.
 
-use crate::{env, io, pty, vt::Terminal};
+use crate::{
+    env, io, pty,
+    vt::{
+        Terminal,
+        input::{KEY_TEXT_LIMIT, KeyEvent},
+    },
+};
 use std::ffi::c_void;
 use std::panic::{UnwindSafe, catch_unwind};
 use std::path::Path;
@@ -28,6 +34,39 @@ impl AnyoneText {
             len: text.len(),
         }
     }
+}
+
+pub const ANYONE_KEY_RELEASE: u32 = 0;
+pub const ANYONE_KEY_PRESS: u32 = 1;
+pub const ANYONE_KEY_REPEAT: u32 = 2;
+
+pub const ANYONE_MOD_SHIFT: u16 = 1 << 0;
+pub const ANYONE_MOD_CONTROL: u16 = 1 << 1;
+pub const ANYONE_MOD_OPTION: u16 = 1 << 2;
+pub const ANYONE_MOD_COMMAND: u16 = 1 << 3;
+pub const ANYONE_MOD_CAPS_LOCK: u16 = 1 << 4;
+/// Active Option side: right if set, left if clear. Ignored without Option.
+pub const ANYONE_MOD_RIGHT_OPTION: u16 = 1 << 8;
+const KEY_MODS: u16 = ANYONE_MOD_SHIFT
+    | ANYONE_MOD_CONTROL
+    | ANYONE_MOD_OPTION
+    | ANYONE_MOD_COMMAND
+    | ANYONE_MOD_CAPS_LOCK
+    | ANYONE_MOD_RIGHT_OPTION;
+
+#[repr(C)]
+pub struct AnyoneKeyEvent {
+    /// One of ANYONE_KEY_PRESS, ANYONE_KEY_REPEAT, ANYONE_KEY_RELEASE.
+    pub action: u32,
+    /// macOS virtual key code, independent of the keyboard layout.
+    pub key_code: u16,
+    /// Combination of ANYONE_MOD_* bits.
+    pub modifiers: u16,
+    /// Printable layout text before Ctrl/Option/Command transforms; empty for function keys.
+    pub text: AnyoneText,
+    /// Layout text without any modifiers, used for the unshifted Unicode code point.
+    pub unmodified: AnyoneText,
+    pub composing: bool,
 }
 
 #[repr(C)]
@@ -565,6 +604,57 @@ pub unsafe extern "C" fn anyone_session_write(
     boundary(AnyoneStatus::AnyoneSystemError, || {
         // SAFETY: FFI caller owns the runtime and byte range for this call.
         result_status(unsafe { runtime(rt).and_then(|rt| rt.write(id, input(bytes, len)?)) })
+    })
+}
+
+/// Queues a key for encoding on the IO thread using its current VT modes.
+/// Copies input before returning. Each text range is limited to 64 bytes.
+/// Success means queued; a key can produce no bytes (e.g. legacy release).
+///
+/// # Safety
+/// Pass a live runtime or NULL. key and both nonempty text ranges must be
+/// readable for the call. NULL key is rejected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_key(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    key: *const AnyoneKeyEvent,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        result_status((|| {
+            if key.is_null() || !key.is_aligned() {
+                return Err(io::Error::Invalid);
+            }
+            // SAFETY: the FFI caller owns the runtime, key and byte ranges for this call.
+            let (rt, key) = unsafe { (runtime(rt)?, &*key) };
+            if key.action > ANYONE_KEY_REPEAT
+                || key.modifiers & !KEY_MODS != 0
+                || key.text.len > KEY_TEXT_LIMIT
+                || key.unmodified.len > KEY_TEXT_LIMIT
+            {
+                return Err(io::Error::Invalid);
+            }
+            let string = |text: AnyoneText| {
+                std::str::from_utf8(unsafe { input(text.ptr, text.len)? })
+                    .map_err(|_| io::Error::Invalid)
+            };
+            let text = string(key.text)?;
+            let unshifted = string(key.unmodified)?
+                .chars()
+                .next()
+                .filter(|&c| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(&c));
+            rt.key(
+                id,
+                KeyEvent {
+                    action: key.action,
+                    key_code: key.key_code,
+                    modifiers: key.modifiers,
+                    text: text.to_owned(),
+                    unshifted: unshifted.map_or(0, u32::from),
+                    composing: key.composing,
+                },
+            )
+        })())
     })
 }
 

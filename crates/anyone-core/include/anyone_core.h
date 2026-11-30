@@ -9,6 +9,27 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#define ANYONE_KEY_RELEASE 0
+
+#define ANYONE_KEY_PRESS 1
+
+#define ANYONE_KEY_REPEAT 2
+
+#define ANYONE_MOD_SHIFT (1 << 0)
+
+#define ANYONE_MOD_CONTROL (1 << 1)
+
+#define ANYONE_MOD_OPTION (1 << 2)
+
+#define ANYONE_MOD_COMMAND (1 << 3)
+
+#define ANYONE_MOD_CAPS_LOCK (1 << 4)
+
+/**
+ * Active Option side: right if set, left if clear. Ignored without Option.
+ */
+#define ANYONE_MOD_RIGHT_OPTION (1 << 8)
+
 #define ANYONE_CELL_BOLD (1 << 0)
 
 #define ANYONE_CELL_ITALIC (1 << 1)
@@ -209,6 +230,30 @@ typedef struct {
 } AnyoneSpawnSpec;
 
 typedef struct {
+  /**
+   * One of ANYONE_KEY_PRESS, ANYONE_KEY_REPEAT, ANYONE_KEY_RELEASE.
+   */
+  uint32_t action;
+  /**
+   * macOS virtual key code, independent of the keyboard layout.
+   */
+  uint16_t key_code;
+  /**
+   * Combination of ANYONE_MOD_* bits.
+   */
+  uint16_t modifiers;
+  /**
+   * Printable layout text before Ctrl/Option/Command transforms; empty for function keys.
+   */
+  AnyoneText text;
+  /**
+   * Layout text without any modifiers, used for the unshifted Unicode code point.
+   */
+  AnyoneText unmodified;
+  bool composing;
+} AnyoneKeyEvent;
+
+typedef struct {
   AnyoneStatus status;
   /**
    * UTF-8 owned by Rust. Release this result with anyone_screen_text_free.
@@ -365,6 +410,17 @@ AnyoneStatus anyone_session_write(const AnyoneRuntime *rt,
                                   uint64_t id,
                                   const uint8_t *bytes,
                                   size_t len);
+
+/**
+ * Queues a key for encoding on the IO thread using its current VT modes.
+ * Copies input before returning. Each text range is limited to 64 bytes.
+ * Success means queued; a key can produce no bytes (e.g. legacy release).
+ *
+ * # Safety
+ * Pass a live runtime or NULL. key and both nonempty text ranges must be
+ * readable for the call. NULL key is rejected.
+ */
+AnyoneStatus anyone_session_key(const AnyoneRuntime *rt, uint64_t id, const AnyoneKeyEvent *key);
 
 /**
  * Queues a size update. Grid and cell dimensions must be nonzero; total pixel

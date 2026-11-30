@@ -13,6 +13,7 @@ use crate::{
     vt::{
         AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, Atlas, Effects, HOLD_LIMIT,
         Notification, ProgramStatus, Terminal,
+        input::{KEY_RESERVATION, KeyEncoder, KeyEvent},
     },
 };
 use kqueue::{Queue, event};
@@ -108,6 +109,7 @@ enum Command {
     Spawn(SpawnCommand, Size, mpsc::SyncSender<Result<Spawned, Error>>),
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
     Write(u64, Vec<u8>),
+    Key(u64, KeyEvent),
     Resize(u64, Size),
     Visible(u64, bool),
     Close(u64),
@@ -201,17 +203,30 @@ impl Runtime {
     }
 
     pub fn write(&self, id: u64, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() > WRITE_LIMIT {
+            return Err(Error::QueueFull);
+        }
+        // Do not copy large writes under the mailbox lock shared by key input.
+        let bytes = bytes.to_vec();
+        self.submit_write(id, bytes.len(), Command::Write(id, bytes))
+    }
+
+    pub fn key(&self, id: u64, key: KeyEvent) -> Result<(), Error> {
+        self.submit_write(id, KEY_RESERVATION, Command::Key(id, key))
+    }
+
+    fn submit_write(&self, id: u64, reserve: usize, cmd: Command) -> Result<(), Error> {
         self.submit(|inbox| {
             let access = inbox.sessions.get_mut(&id).ok_or(Error::Unknown)?;
             if !access.writable {
                 return Err(Error::NotRunning);
             }
-            if bytes.len() > WRITE_LIMIT - access.pending {
+            if reserve > WRITE_LIMIT - access.pending {
                 return Err(Error::QueueFull);
             }
-            if !bytes.is_empty() {
-                access.pending += bytes.len();
-                inbox.commands.push_back(Command::Write(id, bytes.to_vec()));
+            if reserve != 0 {
+                access.pending += reserve;
+                inbox.commands.push_back(cmd);
             }
             Ok(())
         })
@@ -459,6 +474,32 @@ impl Session {
             access.writable = false;
             access.pending = 0;
         }
+    }
+
+    // Replace the command's reservation with the bytes actually queued.
+    fn encoded_write(
+        &mut self,
+        shared: &Shared,
+        id: u64,
+        reserved: usize,
+        bytes: Result<Vec<u8>, Error>,
+    ) -> Result<(), Error> {
+        let len = bytes.as_ref().map_or(0, Vec::len);
+        if let Some(access) = shared.inbox.lock().unwrap().sessions.get_mut(&id) {
+            access.pending -= reserved - len;
+        }
+        self.queue_write(shared, id, bytes?)
+    }
+
+    fn queue_write(&mut self, shared: &Shared, id: u64, bytes: Vec<u8>) -> Result<(), Error> {
+        if !bytes.is_empty() {
+            self.writes.push_back(bytes);
+            if self.watch_writes(&shared.queue, id).is_err() {
+                self.fail(shared, id);
+                return Err(Error::System);
+            }
+        }
+        Ok(())
     }
 
     fn watch_writes(&mut self, queue: &Queue, id: u64) -> io::Result<()> {
@@ -827,6 +868,7 @@ struct Driver<'a> {
     callback: Callback,
     sessions: HashMap<u64, Session>,
     next_id: u64,
+    keys: Option<KeyEncoder>,
 }
 
 impl<'a> Driver<'a> {
@@ -836,6 +878,7 @@ impl<'a> Driver<'a> {
             callback,
             sessions: HashMap::new(),
             next_id: 1,
+            keys: KeyEncoder::new(),
         }
     }
 
@@ -1018,10 +1061,21 @@ impl<'a> Driver<'a> {
             }
             Command::Write(id, bytes) => {
                 if let Some(s) = self.sessions.get_mut(&id).filter(|s| !s.write_closed) {
-                    s.writes.push_back(bytes);
-                    if s.watch_writes(&self.shared.queue, id).is_err() {
-                        s.fail(self.shared, id);
-                    }
+                    let _ = s.queue_write(self.shared, id, bytes);
+                }
+            }
+            Command::Key(id, key) => {
+                if let Some(s) = self.sessions.get_mut(&id).filter(|s| !s.write_closed) {
+                    let bytes = self
+                        .keys
+                        .as_mut()
+                        .and_then(|encoder| encoder.key(&s.screen.lock().unwrap(), &key));
+                    let _ = s.encoded_write(
+                        self.shared,
+                        id,
+                        KEY_RESERVATION,
+                        bytes.ok_or(Error::System),
+                    );
                 }
             }
             Command::Resize(id, size) => {

@@ -1,4 +1,5 @@
 mod effects;
+pub(crate) mod input;
 mod render;
 
 pub(crate) use effects::{Effects, Notification, ProgramStatus};
