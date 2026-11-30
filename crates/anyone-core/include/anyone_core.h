@@ -95,6 +95,7 @@ enum AnyoneStatus
   AnyoneStopped = 5,
   AnyoneWouldBlock = 6,
   AnyoneSystemError = 7,
+  AnyoneUnsafe = 8,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;
@@ -421,6 +422,65 @@ AnyoneStatus anyone_session_write(const AnyoneRuntime *rt,
  * readable for the call. NULL key is rejected.
  */
 AnyoneStatus anyone_session_key(const AnyoneRuntime *rt, uint64_t id, const AnyoneKeyEvent *key);
+
+/**
+ * Queues IME-committed UTF-8, without a physical key. Copies up to 4096 bytes.
+ *
+ * # Safety
+ * Pass a live runtime or NULL and a readable range for nonempty text.
+ */
+AnyoneStatus anyone_session_text(const AnyoneRuntime *rt, uint64_t id, AnyoneText text);
+
+/**
+ * Queues a focus change. The IO thread only reports it in DEC mode 1004.
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+AnyoneStatus anyone_session_focus(const AnyoneRuntime *rt, uint64_t id, bool focused);
+
+/**
+ * Blocking: do not call on the main thread. From an IO callback returns
+ * AnyoneWouldBlock. Waits for encoding and queueing, not PTY consumption.
+ * Uses the terminal's bracketed paste mode. AnyoneUnsafe means nothing was
+ * queued; set allow_unsafe only to retry the same payload after confirmation.
+ * The write limit is 8 MiB including framing and already pending writes.
+ *
+ * # Safety
+ * Pass a live runtime or NULL and a readable range for nonempty UTF-8 text.
+ */
+AnyoneStatus anyone_session_paste(const AnyoneRuntime *rt,
+                                  uint64_t id,
+                                  AnyoneText text,
+                                  bool allow_unsafe);
+
+/**
+ * Blocking: do not call on the main thread. Like anyone_session_paste with
+ * allow_unsafe=false, but first joins POSIX shell arguments with single spaces.
+ * Paths starting with '-' are prefixed with './'. ASCII letters, digits and
+ * '_./-' can go unquoted; otherwise single-quote and escape embedded quotes.
+ * Rejects empty paths and NUL. Does not open or resolve paths.
+ *
+ * # Safety
+ * Pass a live runtime or NULL, a readable array of count AnyoneText entries
+ * and readable UTF-8 byte ranges for each nonempty entry.
+ */
+AnyoneStatus anyone_session_paste_paths(const AnyoneRuntime *rt,
+                                        uint64_t id,
+                                        const AnyoneText *paths,
+                                        size_t count);
+
+/**
+ * Blocking: do not call on the main thread. Same as anyone_session_paste_paths,
+ * but only for retrying the same paths after AnyoneUnsafe and user confirmation.
+ *
+ * # Safety
+ * Same as anyone_session_paste_paths.
+ */
+AnyoneStatus anyone_session_paste_paths_confirmed(const AnyoneRuntime *rt,
+                                                  uint64_t id,
+                                                  const AnyoneText *paths,
+                                                  size_t count);
 
 /**
  * Queues a size update. Grid and cell dimensions must be nonzero; total pixel

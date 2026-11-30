@@ -228,6 +228,7 @@ pub enum AnyoneStatus {
     AnyoneStopped = 5,
     AnyoneWouldBlock = 6,
     AnyoneSystemError = 7,
+    AnyoneUnsafe = 8,
 }
 
 impl From<io::Error> for AnyoneStatus {
@@ -241,6 +242,7 @@ impl From<io::Error> for AnyoneStatus {
             Stopped => Self::AnyoneStopped,
             WouldBlock => Self::AnyoneWouldBlock,
             System => Self::AnyoneSystemError,
+            Unsafe => Self::AnyoneUnsafe,
         }
     }
 }
@@ -279,6 +281,7 @@ impl AnyoneSpawnResult {
             AnyoneStopped => "runtime_stopped",
             AnyoneWouldBlock => "would_block",
             AnyoneSystemError => "system_error",
+            AnyoneUnsafe => "unsafe_paste",
         };
         Self {
             id: 0,
@@ -656,6 +659,169 @@ pub unsafe extern "C" fn anyone_session_key(
             )
         })())
     })
+}
+
+unsafe fn utf8<'a>(text: AnyoneText) -> Result<&'a str, io::Error> {
+    // SAFETY: caller guarantees the byte range is readable for the borrow.
+    std::str::from_utf8(unsafe { input(text.ptr, text.len)? }).map_err(|_| io::Error::Invalid)
+}
+
+/// Queues IME-committed UTF-8, without a physical key. Copies up to 4096 bytes.
+///
+/// # Safety
+/// Pass a live runtime or NULL and a readable range for nonempty text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_text(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    text: AnyoneText,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        if text.len > 4096 {
+            return AnyoneStatus::AnyoneInvalidArgument;
+        }
+        // SAFETY: caller owns the handle and byte range for this call.
+        result_status(unsafe { runtime(rt).and_then(|rt| rt.text(id, utf8(text)?.to_owned())) })
+    })
+}
+
+/// Queues a focus change. The IO thread only reports it in DEC mode 1004.
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_focus(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    focused: bool,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: caller keeps the runtime live for this call.
+        result_status(unsafe { runtime(rt).and_then(|rt| rt.focus(id, focused)) })
+    })
+}
+
+/// Blocking: do not call on the main thread. From an IO callback returns
+/// AnyoneWouldBlock. Waits for encoding and queueing, not PTY consumption.
+/// Uses the terminal's bracketed paste mode. AnyoneUnsafe means nothing was
+/// queued; set allow_unsafe only to retry the same payload after confirmation.
+/// The write limit is 8 MiB including framing and already pending writes.
+///
+/// # Safety
+/// Pass a live runtime or NULL and a readable range for nonempty UTF-8 text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_paste(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    text: AnyoneText,
+    allow_unsafe: bool,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        if text.len > io::PASTE_TEXT_LIMIT {
+            return AnyoneStatus::AnyoneQueueFull;
+        }
+        // SAFETY: caller owns the handle and byte range for this call.
+        result_status(unsafe {
+            runtime(rt).and_then(|rt| rt.paste(id, utf8(text)?.to_owned(), allow_unsafe))
+        })
+    })
+}
+
+unsafe fn paste_paths(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    paths: *const AnyoneText,
+    count: usize,
+    allow_unsafe: bool,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        result_status((|| {
+            // SAFETY: caller owns the handle, array and byte ranges for this call.
+            let (rt, paths) = unsafe { (runtime(rt)?, input(paths, count)?) };
+            let mut quoted = String::new();
+            for &path in paths {
+                if path.len > io::PASTE_TEXT_LIMIT - quoted.len() {
+                    return Err(io::Error::QueueFull);
+                }
+                let path = unsafe { utf8(path)? };
+                if path.is_empty() || path.contains('\0') {
+                    return Err(io::Error::Invalid);
+                }
+                let bare = path
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_./-".contains(&c));
+                let dot_slash = path.starts_with('-');
+                let size = path.len()
+                    + if bare {
+                        0
+                    } else {
+                        2 + 3 * path.matches('\'').count()
+                    }
+                    + 2 * usize::from(dot_slash)
+                    + usize::from(!quoted.is_empty());
+                if size > io::PASTE_TEXT_LIMIT - quoted.len() {
+                    return Err(io::Error::QueueFull);
+                }
+                if !quoted.is_empty() {
+                    quoted.push(' ');
+                }
+                if !bare {
+                    quoted.push('\'');
+                }
+                if dot_slash {
+                    quoted.push_str("./");
+                }
+                if bare {
+                    quoted.push_str(path);
+                } else {
+                    let mut segments = path.split('\'');
+                    quoted.push_str(segments.next().unwrap());
+                    for segment in segments {
+                        quoted.push_str("'\\''");
+                        quoted.push_str(segment);
+                    }
+                    quoted.push('\'');
+                }
+            }
+            rt.paste(id, quoted, allow_unsafe)
+        })())
+    })
+}
+
+/// Blocking: do not call on the main thread. Like anyone_session_paste with
+/// allow_unsafe=false, but first joins POSIX shell arguments with single spaces.
+/// Paths starting with '-' are prefixed with './'. ASCII letters, digits and
+/// '_./-' can go unquoted; otherwise single-quote and escape embedded quotes.
+/// Rejects empty paths and NUL. Does not open or resolve paths.
+///
+/// # Safety
+/// Pass a live runtime or NULL, a readable array of count AnyoneText entries
+/// and readable UTF-8 byte ranges for each nonempty entry.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_paste_paths(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    paths: *const AnyoneText,
+    count: usize,
+) -> AnyoneStatus {
+    // SAFETY: same caller contract as the shared implementation.
+    unsafe { paste_paths(rt, id, paths, count, false) }
+}
+
+/// Blocking: do not call on the main thread. Same as anyone_session_paste_paths,
+/// but only for retrying the same paths after AnyoneUnsafe and user confirmation.
+///
+/// # Safety
+/// Same as anyone_session_paste_paths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_paste_paths_confirmed(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    paths: *const AnyoneText,
+    count: usize,
+) -> AnyoneStatus {
+    // SAFETY: same caller contract as the shared implementation.
+    unsafe { paste_paths(rt, id, paths, count, true) }
 }
 
 /// Queues a size update. Grid and cell dimensions must be nonzero; total pixel

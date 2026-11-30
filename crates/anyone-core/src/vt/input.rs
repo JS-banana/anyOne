@@ -1,5 +1,5 @@
 //! libghostty-vt 1.0.2 keyboard ABI (key/event.h, key/encoder.h).
-use super::{Handle, OUT_OF_SPACE, SUCCESS, Terminal};
+use super::{Handle, OUT_OF_SPACE, SUCCESS, Terminal, ghostty_terminal_get};
 use std::ffi::{c_int, c_void};
 use std::ptr;
 
@@ -7,6 +7,41 @@ pub(crate) const KEY_TEXT_LIMIT: usize = 64;
 // Associated text can expand to decimal code points in a Kitty sequence.
 // Four bytes of output per input byte plus the key and modifier fields fit.
 pub(crate) const KEY_RESERVATION: usize = 512;
+pub(crate) const PASTE_FRAMING: usize = 12; // CSI 200~ and CSI 201~
+
+pub(crate) enum PasteError {
+    Unsafe,
+    Engine,
+}
+
+#[repr(C)]
+struct ModeConfig {
+    mode: u16,
+    value: bool,
+}
+
+#[repr(C)]
+struct Writer {
+    write: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool,
+    userdata: *mut c_void,
+}
+
+#[repr(C)]
+struct MimeReader {
+    read: unsafe extern "C" fn(*mut c_void, Bytes, Writer) -> bool,
+    userdata: *mut c_void,
+}
+
+#[repr(C)]
+struct Paste {
+    size: usize,
+    location: c_int,
+    source: c_int,
+    mimes: *const Bytes,
+    mimes_len: usize,
+    reader: MimeReader,
+    allow_unsafe: bool,
+}
 
 pub(crate) struct KeyEvent {
     pub action: u32,
@@ -52,6 +87,79 @@ unsafe extern "C" {
     fn ghostty_key_event_set_composing(event: Handle, composing: bool) -> c_int;
     fn ghostty_key_event_set_utf8(event: Handle, text: Bytes) -> c_int;
     fn ghostty_key_event_set_unshifted_codepoint(event: Handle, codepoint: u32) -> c_int;
+    fn ghostty_focus_encode(focus: c_int, buf: *mut u8, len: usize, written: *mut usize) -> c_int;
+    fn ghostty_terminal_paste(terminal: Handle, paste: *const Paste, pasted: *mut bool) -> c_int;
+}
+
+impl Terminal {
+    pub(crate) fn focus(&self, focused: bool) -> Option<Vec<u8>> {
+        const DATA_MODE: c_int = 37;
+        const FOCUS_EVENT: u16 = 1004; // DEC private mode (ANSI bit clear)
+        let mut mode = ModeConfig {
+            mode: FOCUS_EVENT,
+            value: false,
+        };
+        let mut buf = [0; 3];
+        let mut written = 0;
+        // SAFETY: live terminal and outputs of the exact ABI types/capacity.
+        unsafe {
+            if ghostty_terminal_get(
+                self.handle.as_ptr(),
+                DATA_MODE,
+                ptr::from_mut(&mut mode).cast(),
+            ) != SUCCESS
+            {
+                return None;
+            }
+            if !mode.value {
+                return Some(Vec::new());
+            }
+            // GAINED=0, LOST=1 (focus.h).
+            (ghostty_focus_encode(
+                c_int::from(!focused),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+            ) == SUCCESS)
+                .then(|| buf[..written].to_vec())
+        }
+    }
+
+    pub(crate) fn paste(&mut self, text: &[u8], allow_unsafe: bool) -> Result<Vec<u8>, PasteError> {
+        const REJECTED: c_int = -7;
+        let mime = (&b"text/plain"[..]).into();
+        let mut bytes = Bytes::from(text);
+        let paste = Paste {
+            size: size_of::<Paste>(),
+            location: 0, // standard clipboard
+            source: 0,   // clipboard paste (no clipboard_read callback installed)
+            mimes: &mime,
+            mimes_len: 1,
+            reader: MimeReader {
+                read: read_paste,
+                userdata: ptr::from_mut(&mut bytes).cast(),
+            },
+            allow_unsafe,
+        };
+        self.receiver().paste_output = Some(Vec::new());
+        // SAFETY: all request data outlives this synchronous call. The two callbacks
+        // only copy data; neither calls back into the terminal.
+        let result =
+            unsafe { ghostty_terminal_paste(self.handle.as_ptr(), &paste, ptr::null_mut()) };
+        let output = self.receiver().paste_output.take().unwrap();
+        match result {
+            SUCCESS => Ok(output),
+            REJECTED => Err(PasteError::Unsafe),
+            _ => Err(PasteError::Engine),
+        }
+    }
+}
+
+unsafe extern "C" fn read_paste(userdata: *mut c_void, _: Bytes, writer: Writer) -> bool {
+    // SAFETY: Terminal::paste lends this Bytes and its slice for the full call;
+    // the Ghostty writer borrows the range synchronously.
+    let bytes = unsafe { &*userdata.cast::<Bytes>() };
+    bytes.len == 0 || unsafe { (writer.write)(writer.userdata, bytes.ptr, bytes.len) }
 }
 
 // Owned and reused by the IO driver, never accessed by rendering or the caller.
@@ -88,6 +196,12 @@ impl KeyEncoder {
             key.unshifted,
             key.composing,
         )
+    }
+
+    pub fn text(&mut self, terminal: &Terminal, text: &[u8]) -> Option<Vec<u8>> {
+        // PRESS, UNIDENTIFIED, no modifiers or unshifted code point: the
+        // encoder sees the whole IME commit, not a physical keystroke.
+        self.encode(terminal, 1, 0, 0, text, 0, false)
     }
 
     #[allow(clippy::too_many_arguments)]

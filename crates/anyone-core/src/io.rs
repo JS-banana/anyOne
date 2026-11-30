@@ -13,7 +13,7 @@ use crate::{
     vt::{
         AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, Atlas, Effects, HOLD_LIMIT,
         Notification, ProgramStatus, Terminal,
-        input::{KEY_RESERVATION, KeyEncoder, KeyEvent},
+        input::{KEY_RESERVATION, KeyEncoder, KeyEvent, PASTE_FRAMING, PasteError},
     },
 };
 use kqueue::{Queue, event};
@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 const IO_BUDGET: usize = 64 * 1024;
 const WRITE_LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) const PASTE_TEXT_LIMIT: usize = WRITE_LIMIT - PASTE_FRAMING;
 const DIRTY_DELAY: Duration = Duration::from_millis(4);
 const SUMMARY_INTERVAL: Duration = Duration::from_millis(250);
 const REAP_RETRY: Duration = Duration::from_millis(1);
@@ -47,6 +48,7 @@ pub(crate) enum Error {
     Stopped,
     WouldBlock,
     System,
+    Unsafe,
 }
 
 pub(crate) struct Spawn {
@@ -109,10 +111,28 @@ enum Command {
     Spawn(SpawnCommand, Size, mpsc::SyncSender<Result<Spawned, Error>>),
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
     Write(u64, Vec<u8>),
-    Key(u64, KeyEvent),
+    Input(u64, Input),
     Resize(u64, Size),
     Visible(u64, bool),
     Close(u64),
+}
+
+enum Input {
+    Key(KeyEvent),
+    Text(String),
+    Focus(bool),
+    Paste(String, bool, mpsc::SyncSender<Result<(), Error>>),
+}
+
+impl Input {
+    fn reserved(&self) -> usize {
+        match self {
+            Self::Key(_) => KEY_RESERVATION,
+            Self::Text(text) => text.len(),
+            Self::Focus(_) => 3,
+            Self::Paste(text, ..) => text.len() + PASTE_FRAMING,
+        }
+    }
 }
 
 pub(crate) struct Runtime {
@@ -212,7 +232,28 @@ impl Runtime {
     }
 
     pub fn key(&self, id: u64, key: KeyEvent) -> Result<(), Error> {
-        self.submit_write(id, KEY_RESERVATION, Command::Key(id, key))
+        self.submit_input(id, Input::Key(key))
+    }
+
+    pub fn text(&self, id: u64, text: String) -> Result<(), Error> {
+        self.submit_input(id, Input::Text(text))
+    }
+
+    pub fn focus(&self, id: u64, focused: bool) -> Result<(), Error> {
+        self.submit_input(id, Input::Focus(focused))
+    }
+
+    pub fn paste(&self, id: u64, text: String, allow_unsafe: bool) -> Result<(), Error> {
+        if self.on_worker() {
+            return Err(Error::WouldBlock);
+        }
+        let (send, recv) = mpsc::sync_channel(1);
+        self.submit_input(id, Input::Paste(text, allow_unsafe, send))?;
+        recv.recv().map_err(|_| Error::Stopped)?
+    }
+
+    fn submit_input(&self, id: u64, input: Input) -> Result<(), Error> {
+        self.submit_write(id, input.reserved(), Command::Input(id, input))
     }
 
     fn submit_write(&self, id: u64, reserve: usize, cmd: Command) -> Result<(), Error> {
@@ -484,6 +525,13 @@ impl Session {
         reserved: usize,
         bytes: Result<Vec<u8>, Error>,
     ) -> Result<(), Error> {
+        let bytes = bytes.and_then(|bytes| {
+            // The pinned encoder never exceeds the kind's reservation. Do
+            // not queue a partial input if that changes in a future upgrade.
+            (bytes.len() <= reserved)
+                .then_some(bytes)
+                .ok_or(Error::System)
+        });
         let len = bytes.as_ref().map_or(0, Vec::len);
         if let Some(access) = shared.inbox.lock().unwrap().sessions.get_mut(&id) {
             access.pending -= reserved - len;
@@ -1043,6 +1091,59 @@ impl<'a> Driver<'a> {
         }
     }
 
+    fn input(&mut self, id: u64, input: Input, stopping: bool) {
+        let reserved = input.reserved();
+        let session = if stopping {
+            Err(Error::Stopped)
+        } else {
+            self.sessions
+                .get_mut(&id)
+                .ok_or(Error::Unknown)
+                .and_then(|s| {
+                    if s.write_closed {
+                        Err(Error::NotRunning)
+                    } else {
+                        Ok(s)
+                    }
+                })
+        };
+        if let Input::Paste(text, allow_unsafe, reply) = input {
+            let result = session.and_then(|s| {
+                let bytes = s
+                    .screen
+                    .lock()
+                    .unwrap()
+                    .paste(text.as_bytes(), allow_unsafe)
+                    .map_err(|err| match err {
+                        PasteError::Unsafe => Error::Unsafe,
+                        PasteError::Engine => Error::System,
+                    });
+                s.encoded_write(self.shared, id, reserved, bytes)
+            });
+            let _ = reply.send(result);
+        } else if let Ok(s) = session {
+            let bytes = {
+                let terminal = s.screen.lock().unwrap();
+                match input {
+                    Input::Key(key) => self
+                        .keys
+                        .as_mut()
+                        .and_then(|encoder| encoder.key(&terminal, &key)),
+                    Input::Text(text) => Some(
+                        self.keys
+                            .as_mut()
+                            .and_then(|encoder| encoder.text(&terminal, text.as_bytes()))
+                            .filter(|bytes| !bytes.is_empty())
+                            .unwrap_or_else(|| text.into_bytes()),
+                    ),
+                    Input::Focus(focused) => terminal.focus(focused),
+                    Input::Paste(..) => unreachable!(),
+                }
+            };
+            let _ = s.encoded_write(self.shared, id, reserved, bytes.ok_or(Error::System));
+        }
+    }
+
     fn command(&mut self, cmd: Command, stopping: bool) {
         match cmd {
             Command::Spawn(command, size, reply) => {
@@ -1064,20 +1165,7 @@ impl<'a> Driver<'a> {
                     let _ = s.queue_write(self.shared, id, bytes);
                 }
             }
-            Command::Key(id, key) => {
-                if let Some(s) = self.sessions.get_mut(&id).filter(|s| !s.write_closed) {
-                    let bytes = self
-                        .keys
-                        .as_mut()
-                        .and_then(|encoder| encoder.key(&s.screen.lock().unwrap(), &key));
-                    let _ = s.encoded_write(
-                        self.shared,
-                        id,
-                        KEY_RESERVATION,
-                        bytes.ok_or(Error::System),
-                    );
-                }
-            }
+            Command::Input(id, input) => self.input(id, input, stopping),
             Command::Resize(id, size) => {
                 if let Some(s) = self.sessions.get_mut(&id)
                     && s.resize(self.shared, id, size).is_err()
