@@ -1,6 +1,6 @@
 use super::{AnyoneStatus, AnyoneText, boundary, input, result_status, runtime};
 use crate::io;
-use anyoned::protocol::Exit;
+use anyoned::protocol::{self, Exit};
 use std::{ffi::c_void, ptr};
 
 /// Opaque runtime. Only use a live handle returned by anyone_runtime_new.
@@ -14,6 +14,7 @@ pub enum AnyoneEventKind {
     AnyoneRuntimeFailed = 3,
     AnyoneMouseMode = 4,
     AnyoneDaemonVersionMismatch = 5,
+    AnyoneSessions = 6,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,9 +27,49 @@ pub enum AnyoneExitKind {
 }
 
 #[repr(C)]
+pub struct AnyoneSessionInfo {
+    /// Lowercase ASCII UUID; not NUL terminated.
+    pub uuid: [u8; 36],
+    pub pid: i32,
+    pub cols: u16,
+    pub rows: u16,
+    pub head: u64,
+    pub tail: u64,
+    pub exit_kind: AnyoneExitKind,
+    pub exit_value: i32,
+    pub group_alive: bool,
+}
+
+fn exit_fields(exit: Option<Exit>) -> (AnyoneExitKind, i32) {
+    match exit {
+        None => (AnyoneExitKind::AnyoneNoExit, 0),
+        Some(Exit::Code(code)) => (AnyoneExitKind::AnyoneExitCode, code),
+        Some(Exit::Signal(sig)) => (AnyoneExitKind::AnyoneExitSignal, sig),
+        Some(Exit::Unknown) => (AnyoneExitKind::AnyoneExitUnknown, 0),
+    }
+}
+
+impl From<&protocol::Session> for AnyoneSessionInfo {
+    fn from(session: &protocol::Session) -> Self {
+        let (exit_kind, exit_value) = exit_fields(session.exit);
+        Self {
+            uuid: *session.uuid.as_bytes(),
+            pid: session.pid,
+            cols: session.size.cols,
+            rows: session.size.rows,
+            head: session.head,
+            tail: session.tail,
+            exit_kind,
+            exit_value,
+            group_alive: session.group_alive,
+        }
+    }
+}
+
+#[repr(C)]
 pub struct AnyoneEvent {
     pub kind: AnyoneEventKind,
-    /// Zero for a runtime-wide failure; otherwise the session ID.
+    /// Zero for a runtime-wide event; otherwise the session ID.
     pub id: u64,
     /// Summary fields (through io_error). Texts are borrowed for this callback.
     pub has_program_status: bool,
@@ -61,6 +102,10 @@ pub struct AnyoneEvent {
     pub mouse_reporting: bool,
     /// Only for AnyoneMouseMode: also track motion without a pressed button.
     pub mouse_motion: bool,
+    /// Only for AnyoneSessions: status and array borrowed during the callback.
+    pub sessions_status: AnyoneStatus,
+    pub sessions: *const AnyoneSessionInfo,
+    pub sessions_count: usize,
 }
 
 type EventCallback = unsafe extern "C" fn(ctx: *mut c_void, event: *const AnyoneEvent);
@@ -87,6 +132,7 @@ impl ForeignCallback {
                 io::Event::Summary(_) => AnyoneEventKind::AnyoneSummary,
                 io::Event::RuntimeFailed => AnyoneEventKind::AnyoneRuntimeFailed,
                 io::Event::DaemonIncompatible => AnyoneEventKind::AnyoneDaemonVersionMismatch,
+                io::Event::Sessions(_) => AnyoneEventKind::AnyoneSessions,
             },
             id,
             has_program_status: false,
@@ -111,7 +157,25 @@ impl ForeignCallback {
             io_error: false,
             mouse_reporting: false,
             mouse_motion: false,
+            sessions_status: AnyoneStatus::AnyoneOk,
+            sessions: ptr::null(),
+            sessions_count: 0,
         };
+        let sessions;
+        if let io::Event::Sessions(result) = event {
+            match result {
+                Ok(items) if !items.is_empty() => {
+                    sessions = items
+                        .iter()
+                        .map(AnyoneSessionInfo::from)
+                        .collect::<Vec<_>>();
+                    payload.sessions = sessions.as_ptr();
+                    payload.sessions_count = sessions.len();
+                }
+                Ok(_) => (),
+                Err(error) => payload.sessions_status = error.into(),
+            }
+        }
         if let io::Event::Summary(summary) = event {
             if let Some(status) = &summary.status {
                 payload.has_program_status = true;
@@ -132,12 +196,7 @@ impl ForeignCallback {
                 payload.has_clipboard = true;
                 payload.clipboard = AnyoneText::borrowed(clipboard);
             }
-            (payload.exit_kind, payload.exit_value) = match summary.exit {
-                None => (AnyoneExitKind::AnyoneNoExit, 0),
-                Some(Exit::Code(code)) => (AnyoneExitKind::AnyoneExitCode, code),
-                Some(Exit::Signal(sig)) => (AnyoneExitKind::AnyoneExitSignal, sig),
-                Some(Exit::Unknown) => (AnyoneExitKind::AnyoneExitUnknown, 0),
-            };
+            (payload.exit_kind, payload.exit_value) = exit_fields(summary.exit);
             payload.dropped_replies = summary.dropped_replies;
             payload.ignored_status = summary.ignored_status;
             payload.dropped_clipboard = summary.dropped_clipboard;
@@ -194,6 +253,19 @@ pub unsafe extern "C" fn anyone_runtime_new(
             .map_or(ptr::null_mut(), |runtime| {
                 Box::into_raw(Box::new(AnyoneRuntime(runtime)))
             })
+    })
+}
+
+/// Queues a list request. Results arrive in AnyoneSessions on the IO thread.
+/// Does not start a daemon; an absent daemon yields a successful empty list.
+///
+/// # Safety
+/// Pass a live runtime or NULL and exclude concurrent anyone_runtime_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_runtime_list_sessions(rt: *const AnyoneRuntime) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: the caller keeps the runtime live while queuing the request.
+        result_status(unsafe { runtime(rt) }.and_then(io::Runtime::list_sessions))
     })
 }
 

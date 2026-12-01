@@ -28,7 +28,7 @@ use session::{Replay, Session};
 #[cfg(test)]
 use std::time::Duration;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     mem::{self, MaybeUninit},
     path::{Path, PathBuf},
@@ -56,6 +56,7 @@ struct Driver<'a> {
     sessions: HashMap<u64, Session>,
     remote: HashMap<Uuid, u64>,
     spawning: HashMap<u32, PendingSpawn>,
+    listing: HashSet<u32>,
     socket: Option<Socket>,
     home: Option<PathBuf>,
     executable: Option<PathBuf>,
@@ -71,6 +72,7 @@ impl<'a> Driver<'a> {
             sessions: HashMap::new(),
             remote: HashMap::new(),
             spawning: HashMap::new(),
+            listing: HashSet::new(),
             socket: None,
             home,
             executable,
@@ -118,31 +120,66 @@ impl<'a> Driver<'a> {
         .encode()
         .map_err(|_| Error::Invalid)?;
         let screen = Arc::new(Mutex::new(Self::terminal(spec.size)?));
-        self.connect(&home)?;
+        self.connect(&home, true)?;
         Ok((id, uuid, screen, frame))
     }
 
-    fn connect(&mut self, home: &Path) -> Result<(), Error> {
+    fn connect(&mut self, home: &Path, launch: bool) -> Result<bool, Error> {
         if self.socket.is_none() {
             let stopping = || self.shared.inbox.lock().unwrap().stopping;
-            let handshake =
-                daemon::connect(home, self.executable.as_deref(), stopping).map_err(|_| {
-                    if stopping() {
-                        Error::Stopped
-                    } else {
-                        Error::System
-                    }
-                })?;
+            let handshake = if launch {
+                daemon::connect(home, self.executable.as_deref(), stopping)
+            } else {
+                daemon::connect_existing(home, stopping)
+            }
+            .map_err(|_| {
+                if stopping() {
+                    Error::Stopped
+                } else {
+                    Error::System
+                }
+            })?;
             match handshake {
                 Handshake::Ready(stream) => {
                     self.socket =
                         Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
                 }
+                Handshake::Absent => return Ok(false),
                 Handshake::Incompatible => return Err(Error::DaemonIncompatible),
                 Handshake::Replace(_) => return Err(Error::System),
             }
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn connect_existing(&mut self, callback: &Callback) -> Result<bool, Error> {
+        let home = self
+            .home
+            .clone()
+            .map_or_else(env::home, Ok)
+            .map_err(|_| Error::System)?;
+        let result = self.connect(&home, false);
+        if result == Err(Error::DaemonIncompatible) {
+            callback(0, Event::DaemonIncompatible);
+        }
+        result
+    }
+
+    fn list_sessions(&mut self, callback: &Callback) {
+        match self.connect_existing(callback) {
+            Ok(true) => match self
+                .allocate_id()
+                .and_then(|id| u32::try_from(id).map_err(|_| Error::System))
+            {
+                Ok(request_id) => {
+                    self.listing.insert(request_id);
+                    self.control(Request::List { request_id });
+                }
+                Err(error) => callback(0, Event::Sessions(Err(error))),
+            },
+            Ok(false) => callback(0, Event::Sessions(Ok(&[]))),
+            Err(error) => callback(0, Event::Sessions(Err(error))),
+        }
     }
 
     fn spawn(&mut self, spec: Spawn, reply: SpawnReply, callback: &Callback) {
@@ -175,7 +212,7 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn message(&mut self, message: Message) {
+    fn message(&mut self, message: Message, callback: &Callback) {
         match message {
             Message::Spawned {
                 request_id,
@@ -196,9 +233,26 @@ impl<'a> Driver<'a> {
                     }
                 }
             }
+            Message::Sessions {
+                request_id,
+                sessions,
+            } => {
+                if self.listing.remove(&request_id) {
+                    callback(0, Event::Sessions(Ok(&sessions)));
+                }
+            }
             Message::Error {
                 request_id, code, ..
             } => {
+                if self.listing.remove(&request_id) {
+                    let error = if code == ErrorCode::ProtocolMismatch {
+                        callback(0, Event::DaemonIncompatible);
+                        Error::DaemonIncompatible
+                    } else {
+                        spawn_error(code)
+                    };
+                    callback(0, Event::Sessions(Err(error)));
+                }
                 if let Some(pending) = self.spawning.remove(&request_id) {
                     let _ = pending.reply.send(Err(spawn_error(code)));
                 }
@@ -238,8 +292,11 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn disconnect(&mut self) {
+    fn disconnect(&mut self, callback: &Callback) {
         self.socket = None;
+        for _ in self.listing.drain() {
+            callback(0, Event::Sessions(Err(Error::System)));
+        }
         for (_, pending) in self.spawning.drain() {
             let _ = pending.reply.send(Err(Error::System));
         }
@@ -296,23 +353,28 @@ impl<'a> Driver<'a> {
             if stopping {
                 // Only deliver closes explicitly requested before shutdown.
                 for cmd in commands.drain(..) {
-                    if matches!(cmd, Command::Close(_)) {
-                        self.command(cmd, callback);
+                    match cmd {
+                        Command::Close(_) => self.command(cmd, callback),
+                        Command::ListSessions => callback(0, Event::Sessions(Err(Error::Stopped))),
+                        _ => (),
                     }
+                }
+                for _ in self.listing.drain() {
+                    callback(0, Event::Sessions(Err(Error::Stopped)));
                 }
                 if let Some(mut socket) = self.socket.take() {
                     socket.finish_closes(&self.shared.queue);
                 }
                 return Ok(());
             }
-            self.read_socket(read);
+            self.read_socket(read, callback);
             for cmd in commands.drain(..) {
                 self.command(cmd, callback);
             }
             if let Some(socket) = &mut self.socket
                 && socket.send_round(&self.shared.queue, write).is_err()
             {
-                self.disconnect();
+                self.disconnect(callback);
             }
             let mut next = None;
             let mut has_dirty_deadline = false;
@@ -350,17 +412,17 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn read_socket(&mut self, read: bool) {
+    fn read_socket(&mut self, read: bool, callback: &Callback) {
         if let Some(socket) = &mut self.socket
             && (read || socket.has_buffered())
         {
             match socket.read(read) {
                 Ok(messages) => {
                     for message in messages {
-                        self.message(message);
+                        self.message(message, callback);
                     }
                 }
-                Err(_) => self.disconnect(),
+                Err(_) => self.disconnect(callback),
             }
         }
     }
@@ -461,6 +523,7 @@ impl<'a> Driver<'a> {
     fn command(&mut self, cmd: Command, callback: &Callback) {
         match cmd {
             Command::Spawn(spec, reply) => self.spawn(spec, reply, callback),
+            Command::ListSessions => self.list_sessions(callback),
             Command::Replay(bytes, size, reply) => {
                 let _ = reply.send(self.replay(bytes, size));
             }

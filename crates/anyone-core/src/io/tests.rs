@@ -137,7 +137,7 @@ fn panicking_callback_reports_failure_once_and_runtime_drops() {
                 Event::Summary(_) | Event::MouseMode(_) => return,
                 Event::Dirty => (),
                 Event::RuntimeFailed => failed.send(id).unwrap(),
-                Event::DaemonIncompatible => return,
+                Event::DaemonIncompatible | Event::Sessions(_) => return,
             }
             panic!("injected callback panic");
         }),
@@ -436,11 +436,14 @@ fn lagged_detached_and_failed_resize_isolate_only_the_affected_session() {
             let uuid = Uuid::new(uuid().unwrap()).unwrap();
             driver.register(id, Session::new(Some(uuid), Arc::new(Mutex::new(screen()))));
             driver.remote.insert(uuid, id);
-            driver.message(Message::Output {
-                uuid,
-                offset: 0,
-                bytes: b"retained".to_vec(),
-            });
+            driver.message(
+                Message::Output {
+                    uuid,
+                    offset: 0,
+                    bytes: b"retained".to_vec(),
+                },
+                &|_, _| {},
+            );
             uuid
         });
         shared
@@ -457,8 +460,8 @@ fn lagged_detached_and_failed_resize_isolate_only_the_affected_session() {
             .unwrap()
             .input(slow, b"test".to_vec());
         match cause {
-            0 => driver.message(Message::Lagged { uuid: slow, at: 8 }),
-            1 => driver.message(Message::Detached { uuid: slow }),
+            0 => driver.message(Message::Lagged { uuid: slow, at: 8 }, &|_, _| {}),
+            1 => driver.message(Message::Detached { uuid: slow }, &|_, _| {}),
             _ => driver.command(Command::Resize(1, Size { cols: 0, ..SIZE }), &|_, _| {}),
         }
         assert!(driver.socket.is_some() && !driver.remote.contains_key(&slow));

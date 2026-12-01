@@ -95,7 +95,7 @@ fn hello_selects_compatible_replace_or_incompatible() {
             deadline: Instant::now() + Duration::from_secs(2),
             stopping: &|| false,
         };
-        let result = handshake(client, &attempt).unwrap();
+        let result = handshake(client, &attempt, true).unwrap();
         match (version == protocol::VERSION, alive, busy, result) {
             (true, _, _, Handshake::Ready(socket)) => assert_eq!(
                 (&socket).read(&mut [0]).unwrap_err().kind(),

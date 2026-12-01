@@ -16,8 +16,29 @@ const RETRY_SLICE: Duration = Duration::from_millis(20);
 #[derive(Debug)]
 pub(super) enum Handshake {
     Ready(UnixStream),
+    Absent,
     Replace(libc::pid_t),
     Incompatible,
+}
+
+pub(super) fn connect_existing(home: &Path, stopping: impl Fn() -> bool) -> io::Result<Handshake> {
+    let attempt = Attempt {
+        deadline: Instant::now() + Duration::from_secs(2),
+        stopping: &stopping,
+    };
+    attempt.check_stopping()?;
+    match UnixStream::connect(home.join("run/anyoned.sock")) {
+        Ok(socket) => handshake(socket, &attempt, false),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(Handshake::Absent)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn connect(
@@ -33,7 +54,8 @@ pub(super) fn connect(
     let mut child: Option<launch::Child> = None;
     loop {
         attempt.slice()?;
-        let binary = match UnixStream::connect(&path).and_then(|socket| handshake(socket, &attempt))
+        let binary = match UnixStream::connect(&path)
+            .and_then(|socket| handshake(socket, &attempt, executable.is_some()))
         {
             Ok(Handshake::Replace(pid)) if child.is_none() => {
                 let binary = executable.ok_or_else(invalid_handshake)?;
@@ -100,7 +122,11 @@ fn retry_start(error: &io::Error) -> bool {
 
 /// The hello and shutdown layouts are frozen even when the versions differ.
 /// No session requests go on the socket until this completes.
-fn handshake(mut stream: UnixStream, attempt: &Attempt<'_>) -> io::Result<Handshake> {
+fn handshake(
+    mut stream: UnixStream,
+    attempt: &Attempt<'_>,
+    replace: bool,
+) -> io::Result<Handshake> {
     prepare(&stream)?;
     // Install once while the connection is live. In particular, keep reading
     // a buffered shutdown reply even if the peer has already closed its end.
@@ -131,7 +157,7 @@ fn handshake(mut stream: UnixStream, attempt: &Attempt<'_>) -> io::Result<Handsh
             alive_sessions: 0,
             pid,
             ..
-        } => {
+        } if replace => {
             if pid <= 1 {
                 return Err(invalid_handshake());
             }

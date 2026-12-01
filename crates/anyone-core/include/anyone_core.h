@@ -124,6 +124,7 @@ enum AnyoneEventKind
   AnyoneRuntimeFailed = 3,
   AnyoneMouseMode = 4,
   AnyoneDaemonVersionMismatch = 5,
+  AnyoneSessions = 6,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneEventKind AnyoneEventKind;
@@ -289,9 +290,24 @@ typedef struct {
 } AnyoneFrame;
 
 typedef struct {
+  /**
+   * Lowercase ASCII UUID; not NUL terminated.
+   */
+  uint8_t uuid[36];
+  int32_t pid;
+  uint16_t cols;
+  uint16_t rows;
+  uint64_t head;
+  uint64_t tail;
+  AnyoneExitKind exit_kind;
+  int32_t exit_value;
+  bool group_alive;
+} AnyoneSessionInfo;
+
+typedef struct {
   AnyoneEventKind kind;
   /**
-   * Zero for a runtime-wide failure; otherwise the session ID.
+   * Zero for a runtime-wide event; otherwise the session ID.
    */
   uint64_t id;
   /**
@@ -343,6 +359,12 @@ typedef struct {
    * Only for AnyoneMouseMode: also track motion without a pressed button.
    */
   bool mouse_motion;
+  /**
+   * Only for AnyoneSessions: status and array borrowed during the callback.
+   */
+  AnyoneStatus sessions_status;
+  const AnyoneSessionInfo *sessions;
+  size_t sessions_count;
 } AnyoneEvent;
 
 typedef struct {
@@ -564,6 +586,15 @@ AnyoneRuntime *anyone_runtime_new(void (*callback)(void *ctx, const AnyoneEvent 
                                   void *ctx,
                                   const uint8_t *daemon_path,
                                   size_t daemon_path_len);
+
+/**
+ * Queues a list request. Results arrive in AnyoneSessions on the IO thread.
+ * Does not start a daemon; an absent daemon yields a successful empty list.
+ *
+ * # Safety
+ * Pass a live runtime or NULL and exclude concurrent anyone_runtime_free.
+ */
+AnyoneStatus anyone_runtime_list_sessions(const AnyoneRuntime *rt);
 
 /**
  * Request IO shutdown without joining, closing sessions, or freeing the handle.
