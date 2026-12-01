@@ -396,11 +396,14 @@ fn reports_exit_while_nohup_retains_slave() {
     loop {
         // SAFETY: pgid is the test shell's group; signal 0 only probes it.
         if unsafe { libc::kill(-pgid, 0) } == -1 {
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::ESRCH)
-            );
-            break;
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::ESRCH) => break,
+                // Darwin can briefly return EPERM during orphan teardown.
+                // Like the daemon, keep waiting for actual group disappearance.
+                Some(libc::EPERM) => (),
+                _ => panic!("group existence probe failed: {error}"),
+            }
         }
         assert!(
             Instant::now() < deadline,
