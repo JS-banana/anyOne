@@ -8,7 +8,7 @@
 anyOne/
 ├── crates/
 │   ├── anyone-core/     # Rust 核心：会话、VT、IO、状态、存储、FFI（lib + staticlib）
-│   └── anyoned/         # （M2）薄 PTY 宿主守护进程（bin + 协议帧 lib），不依赖 anyone-core
+│   └── anyoned/         # （M2）薄 PTY 宿主守护进程（bin + lib，lib 含协议、pty、服务循环，见 03 §2.1），不依赖 anyone-core
 ├── apps/macos/          # Swift 外壳（SwiftPM 包）：窗口、输入、Metal 渲染
 ├── scripts/             # 构建脚本、仓库脚本（提交信息校验等）
 ├── docs/                # 权威文档（单一真相源）

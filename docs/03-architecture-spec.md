@@ -30,7 +30,7 @@ anyoned ── 薄 PTY 宿主（Rust）
 ```
 
 - **M1** 先由核心在 App 进程内持有 PTY，把终端质量做好；**M2** 再把 PTY 迁到 `anyoned`，然后开始在 anyOne 里开发 anyOne（自举）。
-- **`anyoned` 只做这些**：fork PTY 并 exec 指定程序；持有 master fd 和子进程；为每个会话维护原始输出字节环（默认 4MB）；转发输入、窗口尺寸、信号；用 kqueue `NOTE_EXIT` 上报退出码；列出存活的会话。
+- **`anyoned` 只做这些**：fork PTY 并 exec 指定程序；持有 master fd 和子进程；为每个会话维护原始输出字节环（上限 4MB，按需增长，空闲会话不预先占满）；转发输入、窗口尺寸、信号；用 kqueue `NOTE_EXIT` 上报退出码；列出存活的会话。
 - **`anyoned` 不做这些**：VT 解析、状态判断、SQLite、git、遥测。这样它的协议很少需要改，App 可以随意重启。
 - **守护进程协议**：Unix socket 上的长度前缀二进制帧。请求有 `hello{version}`、`spawn{spec}`、`attach{id, from}`、`input`、`resize`、`signal`、`list`、`restore{id, at, bytes}`；事件有 `output{bytes}`、`exit{code}`。字节环里的位置用会话内的累计字节偏移（u64）表示；`attach` 从 `from` 开始回放，`from` 已经被覆盖时从环头开始，并告诉客户端发生了截断。
 - **守护进程的生命周期**：App 发现 socket 不存在时，以脱离会话的方式拉起 `anyoned`。没有会话、也没有客户端满 10 分钟后，它自行退出。版本不一致时，如果没有存活会话就直接替换；如果有，就继续使用旧版本，直到会话结束。
@@ -52,14 +52,14 @@ anyoned ── 薄 PTY 宿主（Rust）
 ```text
 crates/
 ├── anyone-core/   # lib + staticlib，cbindgen 生成 C 头文件
-└── anyoned/       # （M2）bin + 小型 lib（只放协议帧定义）。不依赖 anyone-core
+└── anyoned/       # （M2）bin + lib（protocol 帧定义、pty、server 服务循环）。不依赖 anyone-core
 apps/macos/        # SwiftPM 包：Swift 外壳。由 scripts/ 先编译 Rust 静态库，再构建并打包成 anyOne.app
 scripts/           # check.sh（全量格式、lint、构建、测试）、bundle-app.sh、libghostty-vt 获取脚本
 ```
 
 外壳用 SwiftPM 加打包脚本，不用 Xcode 工程：工程清单全是文本，Agent 能直接改，diff 也看得懂，而且不需要 XcodeGen 之类的额外工具（D-15）。
 
-`anyone-core` 依赖 `anyoned` 的协议模块，依赖方向不能反过来。`anyone` 命令行工具（用于 statusLine 串联、hook 上报，以及以后的用户命令）在 M3 用到时再建。
+`anyone-core` 依赖 `anyoned` 的 lib：正常构建只用 `protocol`（M1 期间进程内 PTY 也用它的 `pty`），测试里可以内嵌 `server`；依赖方向不能反过来。`anyone` 命令行工具（用于 statusLine 串联、hook 上报，以及以后的用户命令）在 M3 用到时再建。
 
 ### 2.2 核心模块（都在 `anyone-core` 里，按职责分模块，不预先拆 crate）
 
@@ -67,7 +67,7 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 | :-- | :-- |
 | `vt` | 唯一接触 VT 引擎的地方：`libghostty-vt` 1.0.2（S1 定案：解析、网格、渲染状态、键盘编码、粘贴编码；官方 xcframework 静态库，固定版本和 sha256；只手写用到的 C 声明）。引擎自己不建线程，同一个句柄不能并发访问，回调在调用方线程同步执行：每个会话的句柄放在一把锁里，`io` 线程每次持锁喂一块（≤ 64KB），渲染和键盘编码只短暂持锁。不 fork，不对外暴露引擎类型。**终端效果全部走引擎回调**（M1-a 前主控实测，见下），回调里只拷贝数据、不重入引擎、不能 panic：<br>• 终端查询（DA1、DSR、XTVERSION、`CSI ?u`、DECRQM、OSC 4/10/11、`CSI 14t/16t`）的应答经 `WRITE_PTY` 拷贝出来，由 `io` 写回 PTY。OSC 10/11 要先设置前景色和背景色才会应答；`CSI 14t/16t` 要注册 `SIZE` 回调；XTVERSION 默认回 `libghostty`，要改成如实的 `anyOne <版本>`；<br>• **OSC 7501 由引擎内置处理**（`PROGRAM_STATUS`）：探测按相同终止符（BEL 或 ST）自动应答，上报帧解析成 state、kind、app、id、已解码的 msg。用 S2 四家 20 段真实录制回放，解析出的上报条数和字段与录制时间线逐条一致；<br>• OSC 0/2 标题（`TITLE_CHANGED`；codex 用标题刷转圈动画，约 10Hz，随摘要节流）、OSC 9/777 通知（`DESKTOP_NOTIFICATION`）、BEL、OSC 52 写剪贴板（`CLIPBOARD_WRITE`；不注册读回调，即拒绝读）、同步输出开始与结束（`RENDER_HOLD`）；<br>• Kitty 图形协议在渲染器支持之前关闭（存储上限设 0）：引擎默认会对 claude 的 `APC G` 查询回 `OK`，而 M1 不画图片 |
 | `pty` | M1 在 App 进程内持有 PTY：拉起子进程（§4.3）、调整窗口尺寸、按 §4.3 的顺序发信号关闭、回收退出码。M2 整体迁入 `anyoned` |
-| `io` | 单个 kqueue 事件循环线程：读写全部 PTY 流（M1 是本地 fd，M2 是守护进程 socket）；每个会话每轮最多读 64KB；渲染唤醒在 4ms 内合并，只发给可见的会话，同步输出期间不发、结束时立即发；状态、标题、通知等合并成会话摘要，≤ 4Hz。实测 macOS 27 的 kqueue 对 PTY master 的可读、`EV_EOF` 和 `NOTE_EXIT` 都可靠 |
+| `io` | 单个 kqueue 事件循环线程：读写全部 PTY 流（M1 是本地 fd，M2 是守护进程 socket）；每个会话每轮最多读 64KB；渲染唤醒只发给可见的会话：距上次实际唤醒已满 4ms（空闲之后的第一次输出，典型的就是按键回显）立即发，否则排到上次唤醒后 4ms，频率上限约 250Hz；同步输出期间不发、结束时立即发；状态、标题、通知等合并成会话摘要，≤ 4Hz。实测 macOS 27 的 kqueue 对 PTY master 的可读、`EV_EOF` 和 `NOTE_EXIT` 都可靠 |
 | `session` | 会话注册表、状态机（§5.1）、启动规格拼装（§4）、恢复（§6） |
 | `agents` | 每家 CLI 一张小表：可执行文件、参数拼装、恢复命令、转录定位与增量解析。事实见 §9 |
 | `env` | 登录 shell 的环境水合，带缓存和超时（§4.3） |
@@ -119,6 +119,7 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
     - 终端区四周留白，左右 8pt、上下 6pt；
     - 回退字体的字形和 emoji 超出槽位时，等比缩小后居中放入，主字体的字形共用一条基线。
   - **图集**：起始 2048²，装不下时先重置；还装不下就翻倍，最大到 8192²；仍然装不下时报错并关闭会话。
+  - **字体只解析一次**：主字体、粗体、斜体和回退字体在整个进程里按名字只解析一次，所有终端共享；缺字时的级联回退查询（`CTFontCreateForString`）按字形簇缓存，并串行执行。原因：M1-c1 验收时，10 个渲染线程同时首次按名字查字体，进程与 fontd 的同步 XPC 连接卡死，再也不回复，而且系统调用没有超时。M2 同时恢复多个会话时也会触发这个问题。
 - **方框与块字符**（U+2500–U+259F，以及 Powerline 的 U+E0B0–U+E0B3）不依赖字体，按格子像素程序化绘制，保证 TUI 边框和像素画没有缝隙。直线和块对齐到整数像素；圆角、斜线和 Powerline 箭头用路径抗锯齿绘制。实测（M1-b，200×50，M1 Pro）：核心生成一帧，整屏都脏时 P50 约 0.29ms，只有一行变化时约 9µs。
 - **着色器**放在 SwiftPM 资源里，用 `.process("*.metal")`，由命令行 `swift build` 预编译成 `default.metallib`（实测加载 1.4ms；运行时从源码编译冷启动要 577ms），打包时随资源包放进 `anyOne.app`。
 - **离屏渲染**：`anyOne --render-fixture <bytes> --cols N --rows M --out x.png` 走同一条 Metal 管线，输出 PNG。这是主控看图验收渲染效果的手段（在 M1-b 建立）。字节经一个没有进程的回放会话喂给 VT，这时引擎产生的应答一律丢弃；M2 热重连回放字节环时复用同一条路径。
@@ -245,7 +246,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 
 1. 主线程不做文件 I/O、git、SQLite，也不拉起进程；调用一次键盘编码不超过 100µs。
 2. 不可见的会话只推进 VT 状态，不构建渲染帧；静止时 0 FPS。
-3. 所有 PTY 流由单个 IO 线程负责；每个会话每轮最多读 64KB；渲染唤醒在 4ms 内合并。
+3. 所有 PTY 流由单个 IO 线程负责；每个会话每轮最多读 64KB；渲染唤醒按前沿加 4ms 合并（空闲后立即唤醒，持续输出每 4ms 最多一次）。
 4. 推给侧栏和顶栏的摘要合并到 ≤ 4Hz。
 5. 回滚历史默认约 10,000 行，可以配置，超出部分环形淘汰。引擎按页淘汰，不是精确的行环：上限设为 10,000 行时实测保留 9,955 行（S1）。
 6. 转录文件按 `(inode, offset)` 增量读取，遇到超长行时跳过大字段。
@@ -263,7 +264,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | 15 个活跃会话的总内存（phys_footprint） | < 150MB（M1 按回滚上限实测后校准） |
 | 启动首帧（进程启动到第一个可见帧，经 `open` 即 LaunchServices 启动） | 比同一台机器上最小 AppKit 空窗口多出的部分 ≤ 30ms。M0 实测（M1 Pro，macOS 27.2）：最小空窗口 296~355ms，anyOne 311~335ms，绝对值低不到 250ms；安装或更新后的第一次启动要 1~1.5 秒（系统要校验新的二进制） |
 | 切换到已驻留会话的首帧 | P95 < 4ms |
-| 按键到回显上屏 | P95 < 8.3ms |
+| 按键到回显上屏 | P95 < 8.3ms。M1-c1 实测核心侧一段（release，`cat` 回显，从按键 FFI 调用到收到 Dirty，每键前空闲 10ms）：P50 0.05~0.21ms、P95 0.08~1.6ms（三次测量，随机器负载波动）；加上 M1-b 的帧生成 P95 约 0.3ms，剩下的主要是显示器刷新（60Hz 下最多 16.7ms，ProMotion 120Hz 下最多 8.3ms），真实上屏延迟待用回环探针在前台实测 |
 | VT 解析吞吐（单会话，真实 CLI 字节流，200×50，回滚 10,000 行，64KB 分块） | ≥ 150 MB/s，即一个会话 20MB/s 刷屏时解析不超过单核的 13%。S1 实测：四家混合 242 MB/s，按家分别为 190~490 MB/s（agy 最慢）；纯 ASCII 约 1.1 GB/s；键盘编码 P99 0.04µs。M1-a 复测（全部回调开启，脱敏夹具）：混合 249~263 MB/s，按家 228~466 MB/s；经真实 PTY 和 IO 线程的端到端吞吐为 70~91 MB/s（同一提交随机器负载波动）；10 个空闲会话时 IO 线程 CPU 为 0 |
 
 **怎么测**：S2 录下四家真实的 PTY 字节流（`.tmp/fixtures/`，入库前要脱敏）作为回放夹具，由压测程序并发回放，并用按键回环探针测量延迟。改动渲染或 VT 时跑 60 秒基准；里程碑验收时跑 4 小时浸泡测试，记录 `phys_footprint`，稳态后增长率应 < 5%。
