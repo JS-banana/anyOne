@@ -217,14 +217,14 @@ fn selection_marks_cells_and_invalidates_the_frame_without_output() {
 fn selection_at_a_wide_boundary_colors_both_halves() {
     use crate::ffi::*;
     let mut t = Terminal::new(8, 2).unwrap();
-    t.write("a中b".as_bytes());
+    t.write("abc中z".as_bytes());
     assert!(t.select_all());
     assert!(
         t.mouse(
             AnyoneMouseEvent {
                 action: ANYONE_MOUSE_PRESS,
                 button: ANYONE_MOUSE_LEFT,
-                x_px: 9.0,
+                x_px: 25.0,
                 y_px: 5.0,
                 modifiers: ANYONE_MOD_SHIFT,
                 click_count: 1,
@@ -233,7 +233,7 @@ fn selection_at_a_wide_boundary_colors_both_halves() {
         )
         .1
     );
-    assert_eq!(t.selection_text().unwrap(), "a中");
+    assert_eq!(t.selection_text().unwrap(), "abc中");
     let mut cells = [MaybeUninit::uninit(); 16];
     assert_eq!(
         t.render_frame(&mut atlas(), &mut cells, &mut AnyoneFrame::default()),
@@ -241,11 +241,11 @@ fn selection_at_a_wide_boundary_colors_both_halves() {
     );
     let cells = initialized(&cells);
     assert!(
-        cells[..3]
+        cells[..5]
             .iter()
             .all(|c| c.flags & ANYONE_CELL_SELECTED != 0)
     );
-    assert_eq!(cells[3].flags & ANYONE_CELL_SELECTED, 0);
+    assert_eq!(cells[5].flags & ANYONE_CELL_SELECTED, 0);
 }
 
 #[test]

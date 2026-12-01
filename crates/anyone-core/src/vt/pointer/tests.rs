@@ -197,6 +197,29 @@ fn click_drag_and_shift_extend_copy_wide_and_cross_line_text() {
 }
 
 #[test]
+fn shift_single_click_anchors_farther_endpoint_in_both_directions() {
+    let mut t = Terminal::new(16, 2).unwrap();
+    t.write(b"say hello now");
+    let click = |t: &mut Terminal, x, mods, clicks| {
+        let press = event(ANYONE_MOUSE_PRESS, ANYONE_MOUSE_LEFT, x, 8.0, mods, clicks);
+        t.mouse(press, true);
+        t.mouse(
+            AnyoneMouseEvent {
+                action: ANYONE_MOUSE_RELEASE,
+                ..press
+            },
+            true,
+        );
+        t.selection_text().unwrap()
+    };
+    assert_eq!(click(&mut t, 38.0, 0, 2), "hello");
+    assert_eq!(click(&mut t, 1.0, ANYONE_MOD_SHIFT, 1), "say hello");
+    assert_eq!(click(&mut t, 38.0, ANYONE_MOD_SHIFT, 2), "hello");
+    assert_eq!(click(&mut t, 102.0, ANYONE_MOD_SHIFT, 1), "hello now");
+    assert_eq!(click(&mut t, 42.0, ANYONE_MOD_SHIFT, 1), "ello now");
+}
+
+#[test]
 fn shift_in_reporting_mode_restarts_and_clears_selection() {
     let mut t = Terminal::new(20, 3).unwrap();
     t.write(b"alpha beta\r\ngamma delta\x1b[?1003;1006h");

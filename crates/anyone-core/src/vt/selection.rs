@@ -1,7 +1,8 @@
 //! Selection snapshots and gesture state (libghostty-vt 1.0.2 selection.h).
 mod text;
 use super::{
-    GridRef, Handle, NO_VALUE, SUCCESS, Terminal, ghostty_terminal_get, ghostty_terminal_set,
+    Coordinate, GridRef, Handle, NO_VALUE, SUCCESS, Terminal, ghostty_terminal_get,
+    ghostty_terminal_set,
 };
 use crate::ffi::{ANYONE_MOUSE_MOTION, ANYONE_MOUSE_PRESS, ANYONE_MOUSE_RELEASE, AnyoneMouseEvent};
 use std::ffi::{c_int, c_void};
@@ -58,6 +59,18 @@ unsafe extern "C" {
         out: *mut Selection,
     ) -> c_int;
     fn ghostty_terminal_select_all(terminal: Handle, out: *mut Selection) -> c_int;
+    fn ghostty_terminal_selection_ordered(
+        terminal: Handle,
+        selection: *const Selection,
+        order: c_int,
+        out: *mut Selection,
+    ) -> c_int;
+    fn ghostty_terminal_point_from_grid_ref(
+        terminal: Handle,
+        reference: *const GridRef,
+        tag: c_int,
+        out: *mut Coordinate,
+    ) -> c_int;
     fn ghostty_terminal_selection_equal(
         terminal: Handle,
         a: *const Selection,
@@ -137,6 +150,14 @@ impl Gesture {
         }
         if self.extending {
             if let Ok(Some(mut selection)) = terminal.selection() {
+                if mouse.action == ANYONE_MOUSE_PRESS {
+                    let Some(anchor) = terminal.farther_endpoint(&selection, &reference) else {
+                        self.extending = false;
+                        self.dragging = false;
+                        return false;
+                    };
+                    selection.start = anchor;
+                }
                 selection.end = reference;
                 return terminal.update_selection(Some(selection));
             }
@@ -215,6 +236,34 @@ impl Drop for Gesture {
 }
 
 impl Terminal {
+    fn farther_endpoint(&self, selection: &Selection, click: &GridRef) -> Option<GridRef> {
+        let terminal = self.handle.as_ptr();
+        let index = |reference: &GridRef| {
+            let mut p = Coordinate { x: 0, y: 0 };
+            // SAFETY: ref is a live snapshot on the active screen. SCREEN (2)
+            // includes scrollback, so off-viewport endpoints are representable.
+            let status =
+                unsafe { ghostty_terminal_point_from_grid_ref(terminal, reference, 2, &mut p) };
+            (status == SUCCESS).then(|| u64::from(p.y) * u64::from(self.size.cols) + u64::from(p.x))
+        };
+        let mut ordered = MaybeUninit::uninit();
+        // SAFETY: selection belongs to this screen with no intervening mutation;
+        // FORWARD (0) writes a fresh snapshot to correctly sized storage.
+        let ordered = unsafe {
+            (ghostty_terminal_selection_ordered(terminal, selection, 0, ordered.as_mut_ptr())
+                == SUCCESS)
+                .then(|| ordered.assume_init())?
+        };
+        let click = index(click)?;
+        let left = click.abs_diff(index(&ordered.start)?);
+        let right = click.abs_diff(index(&ordered.end)?);
+        Some(if left >= right {
+            ordered.start
+        } else {
+            ordered.end
+        })
+    }
+
     pub(super) fn selection(&self) -> Result<Option<Selection>, ()> {
         let mut selection = MaybeUninit::<Selection>::uninit();
         // SAFETY: live exclusive terminal and output of the DATA_SELECTION type.
