@@ -15,9 +15,17 @@ pub(super) struct Replay {
     pub(super) offset: usize,
 }
 
+pub(super) struct Catchup {
+    pub end: u64,
+    pub size: Size,
+    pub target: Size,
+}
+
 pub(super) struct Session {
     pub(super) remote: Option<Uuid>,
     pub(super) replay: Option<Replay>,
+    pub(super) catchup: Option<Catchup>,
+    pub(super) stream_offset: u64,
     pub(super) screen: Screen,
     pub(super) write_closed: bool,
     pub(super) visible: bool,
@@ -38,6 +46,8 @@ impl Session {
         Self {
             remote,
             replay: None,
+            catchup: None,
+            stream_offset: 0,
             screen,
             write_closed: remote.is_none(),
             visible: false,
@@ -56,6 +66,7 @@ impl Session {
 
     pub(super) fn dirty(&mut self, due: Instant, immediate: bool) {
         if self.visible
+            && self.catchup.is_none()
             && self.hold_due.is_none()
             && (immediate || self.dirty_due.is_none_or(|pending| due < pending))
         {
@@ -77,6 +88,40 @@ impl Session {
         terminal.write(bytes);
         self.mouse_mode = terminal.mouse_mode();
         terminal.drain()
+    }
+
+    pub(super) fn feed_replay(&mut self, bytes: &[u8]) {
+        let effects = {
+            let mut terminal = self.screen.lock().unwrap();
+            terminal.write_replay(bytes);
+            self.mouse_mode = terminal.mouse_mode();
+            terminal.drain()
+        };
+        self.effects(effects, Instant::now(), false);
+    }
+
+    pub(super) fn publish_replay_end(&mut self, id: u64, callback: &Callback) {
+        {
+            let mut terminal = self.screen.lock().unwrap();
+            self.summary.title = terminal.title().unwrap_or_default();
+            terminal.render_paused = false;
+            if self.write_closed && self.hold_due.take().is_some() {
+                terminal.render_hold_elapsed();
+            }
+        }
+        self.last_dirty = Some(Instant::now());
+        callback(id, Event::Dirty);
+        self.published_mouse_mode = self.effective_mouse_mode();
+        callback(id, Event::MouseMode(self.published_mouse_mode));
+        self.publish_summary(id, callback);
+    }
+
+    fn effective_mouse_mode(&self) -> MouseMode {
+        if self.write_closed {
+            MouseMode::default()
+        } else {
+            self.mouse_mode
+        }
     }
 
     pub(super) fn effects(&mut self, effects: Effects, now: Instant, output: bool) {
@@ -227,23 +272,36 @@ impl Session {
     }
 
     pub(super) fn disconnect(&mut self, shared: &Shared, id: u64) {
+        if self.catchup.take().is_some() {
+            self.screen.lock().unwrap().render_paused = false;
+            self.dirty(Instant::now(), true);
+        }
         if self.summary.exit.is_none() {
             self.summary.io_error = true;
             self.exited(shared, id, Exit::Unknown);
         }
     }
 
+    fn publish_summary(&mut self, id: u64, callback: &Callback) {
+        self.last_summary = Some(Instant::now());
+        callback(id, Event::Summary(&self.summary));
+        self.summary_pending = false;
+        self.summary.bells = 0;
+        self.summary.clipboard = None;
+        self.summary.notification = None;
+        self.final_sent = self.summary.exit.is_some();
+    }
+
     pub(super) fn tick(&mut self, id: u64, callback: &Callback, now: Instant) -> Option<Instant> {
+        if self.catchup.is_some() {
+            return None;
+        }
         if self.hold_due.is_some_and(|due| now >= due) {
             self.hold_due = None;
             self.screen.lock().unwrap().render_hold_elapsed();
             self.dirty(now, true);
         }
-        let mouse_mode = if self.write_closed {
-            MouseMode::default()
-        } else {
-            self.mouse_mode
-        };
+        let mouse_mode = self.effective_mouse_mode();
         if mouse_mode != self.published_mouse_mode {
             self.published_mouse_mode = mouse_mode;
             callback(id, Event::MouseMode(mouse_mode));
@@ -259,13 +317,7 @@ impl Session {
                 .last_summary
                 .map_or(now, |last| last + SUMMARY_INTERVAL);
             if now >= due {
-                self.last_summary = Some(Instant::now());
-                callback(id, Event::Summary(&self.summary));
-                self.summary_pending = false;
-                self.summary.bells = 0;
-                self.summary.clipboard = None;
-                self.summary.notification = None;
-                self.final_sent = self.summary.exit.is_some();
+                self.publish_summary(id, callback);
             } else {
                 summary_due = Some(due);
             }

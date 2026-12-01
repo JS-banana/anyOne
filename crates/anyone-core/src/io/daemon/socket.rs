@@ -303,13 +303,20 @@ impl Receive {
             .take()
             .map_or_else(|| self.next(), |f| Ok(Some(f)))?
         {
-            if let Message::Output { bytes, .. } = &frame {
-                if bytes.len() > budget {
-                    self.deferred = Some(frame);
-                    break;
-                }
-                budget -= bytes.len();
+            let len = match &frame {
+                Message::Output { bytes, .. } => bytes.len(),
+                Message::Attached {
+                    truncated: true,
+                    restore,
+                    ..
+                } => restore.len(),
+                _ => 0,
+            };
+            if len > budget {
+                self.deferred = Some(frame);
+                break;
             }
+            budget -= len;
             frames.push(frame);
         }
         Ok(frames)

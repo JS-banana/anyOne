@@ -9,7 +9,7 @@ use crate::{
         pointer::{MOUSE_RESERVATION, MouseMode, Scroll},
     },
 };
-use anyoned::protocol::{self, Exit, Size};
+use anyoned::protocol::{self, Exit, Size, Uuid};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsString, c_int};
 use std::io;
@@ -107,6 +107,7 @@ pub(super) struct Inbox {
 pub(super) enum Command {
     Spawn(Spawn, SpawnReply),
     ListSessions,
+    Attach(Uuid, Size, AttachReply),
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
     Write(u64, Vec<u8>),
     Input(u64, Input),
@@ -119,6 +120,7 @@ pub(super) enum Command {
     PanicForTest(mpsc::SyncSender<()>, mpsc::Receiver<()>),
 }
 
+pub(super) type AttachReply = mpsc::SyncSender<Result<u64, Error>>;
 pub(super) type SpawnReply = mpsc::SyncSender<Result<Spawned, Error>>;
 
 pub(super) enum Pointer {
@@ -262,6 +264,22 @@ impl Runtime {
             inbox.commands.push_back(Command::ListSessions);
             Ok(())
         })
+    }
+
+    pub fn attach(&self, uuid: Uuid, size: Size) -> Result<u64, Error> {
+        // SAFETY: pthread_main_np just inspects the calling thread on Darwin.
+        if self.on_worker() || unsafe { libc::pthread_main_np() } != 0 {
+            return Err(Error::WouldBlock);
+        }
+        if !size.valid() {
+            return Err(Error::Invalid);
+        }
+        let (send, recv) = mpsc::sync_channel(1);
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::Attach(uuid, size, send));
+            Ok(())
+        })?;
+        recv.recv().map_err(|_| Error::Stopped)?
     }
 
     pub fn replay(&self, bytes: &[u8], size: Size) -> Result<u64, Error> {

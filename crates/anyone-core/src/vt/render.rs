@@ -638,7 +638,7 @@ impl Terminal {
         if atlas.generation == 0 {
             return AnyoneRenderError;
         }
-        if self.receiver().render_held(Instant::now()) {
+        if self.render_paused || self.receiver().render_held(Instant::now()) {
             return AnyoneUnchanged;
         }
         if self.render.is_none() {

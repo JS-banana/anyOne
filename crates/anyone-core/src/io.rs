@@ -21,10 +21,11 @@ use crate::{
 use anyoned::protocol::{ErrorCode, Message, Request, Size, Uuid};
 use daemon::{Handshake, Socket};
 use runtime::{
-    Access, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, Screen, Shared, SpawnReply,
+    Access, AttachReply, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, Screen, Shared,
+    SpawnReply,
 };
 pub(crate) use runtime::{Error, Event, PASTE_TEXT_LIMIT, Runtime, Spawn, Spawned, WRITE_LIMIT};
-use session::{Replay, Session};
+use session::{Catchup, Replay, Session};
 #[cfg(test)]
 use std::time::Duration;
 use std::{
@@ -44,6 +45,23 @@ struct PendingSpawn {
     reply: SpawnReply,
 }
 
+struct PendingAttach {
+    uuid: Uuid,
+    target: Size,
+    reply: AttachReply,
+}
+
+fn request_error(code: ErrorCode) -> Error {
+    match code {
+        ErrorCode::InvalidArgument | ErrorCode::TooLarge => Error::Invalid,
+        ErrorCode::UnknownSession => Error::Unknown,
+        ErrorCode::NotRunning => Error::NotRunning,
+        ErrorCode::QueueFull => Error::QueueFull,
+        ErrorCode::ProtocolMismatch => Error::DaemonIncompatible,
+        _ => Error::System,
+    }
+}
+
 fn spawn_error(code: ErrorCode) -> Error {
     match code {
         ErrorCode::InvalidArgument | ErrorCode::TooLarge => Error::Invalid,
@@ -57,6 +75,7 @@ struct Driver<'a> {
     remote: HashMap<Uuid, u64>,
     spawning: HashMap<u32, PendingSpawn>,
     listing: HashSet<u32>,
+    attaching: HashMap<u32, PendingAttach>,
     socket: Option<Socket>,
     home: Option<PathBuf>,
     executable: Option<PathBuf>,
@@ -73,6 +92,7 @@ impl<'a> Driver<'a> {
             remote: HashMap::new(),
             spawning: HashMap::new(),
             listing: HashSet::new(),
+            attaching: HashMap::new(),
             socket: None,
             home,
             executable,
@@ -212,6 +232,153 @@ impl<'a> Driver<'a> {
         }
     }
 
+    fn attach(&mut self, uuid: Uuid, target: Size, reply: AttachReply, callback: &Callback) {
+        let result = (|| {
+            // The daemon does not send Detached when this same socket attaches
+            // again. Keep one local handle per attachment.
+            if self.remote.contains_key(&uuid) || self.attaching.values().any(|p| p.uuid == uuid) {
+                return Err(Error::Invalid);
+            }
+            if !self.connect_existing(callback)? {
+                return Err(Error::Unknown);
+            }
+            u32::try_from(self.allocate_id()?).map_err(|_| Error::System)
+        })();
+        match result {
+            Ok(request_id) => {
+                self.attaching.insert(
+                    request_id,
+                    PendingAttach {
+                        uuid,
+                        target,
+                        reply,
+                    },
+                );
+                self.control(Request::Attach {
+                    request_id,
+                    uuid,
+                    from: 0,
+                });
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+
+    fn attached(&mut self, message: Message, callback: &Callback) {
+        let Message::Attached {
+            request_id,
+            uuid,
+            pid,
+            size,
+            start,
+            end,
+            truncated,
+            restore,
+            exit,
+        } = message
+        else {
+            unreachable!("attached handles only Attached frames");
+        };
+        let Some(pending) = self.attaching.remove(&request_id) else {
+            return;
+        };
+        let result = (|| {
+            if uuid != pending.uuid || pid <= 1 || !size.valid() || start > end {
+                return Err(Error::System);
+            }
+            let mut terminal = Self::terminal(size)?;
+            terminal.render_paused = true;
+            let id = u64::from(request_id);
+            let mut session = Session::new(Some(uuid), Arc::new(Mutex::new(terminal)));
+            session.write_closed = exit.is_some();
+            session.stream_offset = start;
+            session.catchup = Some(Catchup {
+                end,
+                size,
+                target: pending.target,
+            });
+            if truncated && !restore.is_empty() {
+                session.feed_replay(&restore);
+            }
+            self.register(id, session);
+            self.remote.insert(uuid, id);
+            Ok(id)
+        })();
+        match result {
+            Ok(id) => {
+                let _ = pending.reply.send(Ok(id));
+                if start == end {
+                    self.finish_replay(id, callback);
+                }
+            }
+            Err(error) => {
+                if uuid == pending.uuid {
+                    self.control(Request::Detach {
+                        request_id: 0,
+                        uuid,
+                    });
+                }
+                let _ = pending.reply.send(Err(error));
+            }
+        }
+    }
+
+    fn finish_replay(&mut self, id: u64, callback: &Callback) {
+        let s = self.sessions.get_mut(&id).expect("replaying session");
+        let catchup = s.catchup.take().expect("replay boundary reached");
+        s.publish_replay_end(id, callback);
+        if catchup.size != catchup.target {
+            self.resize(id, catchup.target);
+        }
+    }
+
+    fn output(&mut self, uuid: Uuid, offset: u64, bytes: &[u8], callback: &Callback) {
+        let Some(&id) = self.remote.get(&uuid) else {
+            return;
+        };
+        let s = self
+            .sessions
+            .get_mut(&id)
+            .expect("remote session registered");
+        let Some(next) = offset
+            .checked_add(bytes.len() as u64)
+            .filter(|_| offset == s.stream_offset)
+        else {
+            self.control(Request::Detach {
+                request_id: 0,
+                uuid,
+            });
+            self.disconnect_session(id);
+            return;
+        };
+        let mut live = bytes;
+        if let Some(catchup) = &s.catchup {
+            let end = catchup.end;
+            let split = (end - offset).min(bytes.len() as u64) as usize;
+            let (history, rest) = bytes.split_at(split);
+            s.feed_replay(history);
+            s.stream_offset += split as u64;
+            if s.stream_offset != end {
+                return;
+            }
+            self.finish_replay(id, callback);
+            live = rest;
+        }
+        if self.remote.contains_key(&uuid) {
+            let s = self
+                .sessions
+                .get_mut(&id)
+                .expect("remote session registered");
+            s.stream_offset = next;
+            if !live.is_empty() {
+                let effects = s.feed(live);
+                s.apply_effects(self.shared, id, effects, true);
+            }
+        }
+    }
+
     fn message(&mut self, message: Message, callback: &Callback) {
         match message {
             Message::Spawned {
@@ -245,26 +412,29 @@ impl<'a> Driver<'a> {
                 request_id, code, ..
             } => {
                 if self.listing.remove(&request_id) {
-                    let error = if code == ErrorCode::ProtocolMismatch {
+                    let error = request_error(code);
+                    if error == Error::DaemonIncompatible {
                         callback(0, Event::DaemonIncompatible);
-                        Error::DaemonIncompatible
-                    } else {
-                        spawn_error(code)
-                    };
+                    }
                     callback(0, Event::Sessions(Err(error)));
                 }
                 if let Some(pending) = self.spawning.remove(&request_id) {
                     let _ = pending.reply.send(Err(spawn_error(code)));
                 }
-            }
-            Message::Output { uuid, bytes, .. } => {
-                if let Some(&id) = self.remote.get(&uuid)
-                    && let Some(session) = self.sessions.get_mut(&id)
-                {
-                    let effects = session.feed(&bytes);
-                    session.apply_effects(self.shared, id, effects, !bytes.is_empty());
+                if let Some(pending) = self.attaching.remove(&request_id) {
+                    let error = request_error(code);
+                    if error == Error::DaemonIncompatible {
+                        callback(0, Event::DaemonIncompatible);
+                    }
+                    let _ = pending.reply.send(Err(error));
                 }
             }
+            message @ Message::Attached { .. } => self.attached(message, callback),
+            Message::Output {
+                uuid,
+                offset,
+                bytes,
+            } => self.output(uuid, offset, &bytes, callback),
             Message::InputFlushed { uuid, bytes } => {
                 if let Some(&id) = self.remote.get(&uuid)
                     && let Some(access) = self.shared.inbox.lock().unwrap().sessions.get_mut(&id)
@@ -298,6 +468,9 @@ impl<'a> Driver<'a> {
             callback(0, Event::Sessions(Err(Error::System)));
         }
         for (_, pending) in self.spawning.drain() {
+            let _ = pending.reply.send(Err(Error::System));
+        }
+        for (_, pending) in self.attaching.drain() {
             let _ = pending.reply.send(Err(Error::System));
         }
         for id in mem::take(&mut self.remote).into_values() {
@@ -520,10 +693,29 @@ impl<'a> Driver<'a> {
         }
     }
 
+    fn resize(&mut self, id: u64, size: Size) {
+        if let Some(s) = self.sessions.get_mut(&id) {
+            if let Some(catchup) = &mut s.catchup {
+                catchup.target = size;
+            } else if s.resize(self.shared, id, size).is_err() {
+                self.disconnect_session(id);
+            } else if !s.write_closed
+                && let Some(uuid) = s.remote
+            {
+                self.control(Request::Resize {
+                    request_id: 0,
+                    uuid,
+                    size,
+                });
+            }
+        }
+    }
+
     fn command(&mut self, cmd: Command, callback: &Callback) {
         match cmd {
             Command::Spawn(spec, reply) => self.spawn(spec, reply, callback),
             Command::ListSessions => self.list_sessions(callback),
+            Command::Attach(uuid, size, reply) => self.attach(uuid, size, reply, callback),
             Command::Replay(bytes, size, reply) => {
                 let _ = reply.send(self.replay(bytes, size));
             }
@@ -537,21 +729,7 @@ impl<'a> Driver<'a> {
             Command::SelectionBarrier(ready) => {
                 let _ = ready.send(());
             }
-            Command::Resize(id, size) => {
-                if let Some(s) = self.sessions.get_mut(&id) {
-                    if s.resize(self.shared, id, size).is_err() {
-                        self.disconnect_session(id);
-                    } else if !s.write_closed
-                        && let Some(uuid) = s.remote
-                    {
-                        self.control(Request::Resize {
-                            request_id: 0,
-                            uuid,
-                            size,
-                        });
-                    }
-                }
-            }
+            Command::Resize(id, size) => self.resize(id, size),
             Command::Visible(id, visible) => {
                 if let Some(s) = self.sessions.get_mut(&id)
                     && s.visible != visible

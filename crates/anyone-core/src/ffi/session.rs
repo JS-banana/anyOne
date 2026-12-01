@@ -1,6 +1,6 @@
 use super::{AnyoneRuntime, AnyoneStatus, AnyoneText, boundary, input, result_status, runtime};
 use crate::io;
-use anyoned::protocol::Size;
+use anyoned::protocol::{Size, Uuid};
 use std::ptr;
 
 #[repr(C)]
@@ -113,6 +113,52 @@ pub unsafe extern "C" fn anyone_session_spawn(
             }
         },
     )
+}
+
+/// Attaches an existing daemon session without launching a daemon. Returns
+/// after registration, not playback. The new session starts invisible.
+/// On the main thread or from a callback returns AnyoneWouldBlock.
+///
+/// # Safety
+/// Pass a live runtime or NULL, a readable UUID (36 ASCII bytes), and an
+/// aligned, writable out_id (only written on success).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_attach(
+    rt: *const AnyoneRuntime,
+    uuid: AnyoneText,
+    cols: u16,
+    rows: u16,
+    cell_width_px: u16,
+    cell_height_px: u16,
+    out_id: *mut u64,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        if out_id.is_null() || !out_id.is_aligned() {
+            return AnyoneStatus::AnyoneInvalidArgument;
+        }
+        // SAFETY: the caller lends the runtime and UUID for this call.
+        let result = unsafe { runtime(rt) }.and_then(|rt| {
+            // SAFETY: FFI caller lends the UUID byte range.
+            let uuid = unsafe { input(uuid.ptr, uuid.len) }?
+                .try_into()
+                .ok()
+                .and_then(Uuid::new)
+                .ok_or(io::Error::Invalid)?;
+            rt.attach(
+                uuid,
+                Size {
+                    cols,
+                    rows,
+                    cell_w: cell_width_px,
+                    cell_h: cell_height_px,
+                },
+            )
+        });
+        result_status(result.map(|id| {
+            // SAFETY: the caller provides exclusive writable out_id storage.
+            unsafe { out_id.write(id) };
+        }))
+    })
 }
 
 /// Creates an invisible, read-only session without a child process. Copies

@@ -628,6 +628,23 @@ AnyoneStatus anyone_runtime_free(AnyoneRuntime *rt);
 AnyoneSpawnResult anyone_session_spawn(const AnyoneRuntime *rt, const AnyoneSpawnSpec *spec);
 
 /**
+ * Attaches an existing daemon session without launching a daemon. Returns
+ * after registration, not playback. The new session starts invisible.
+ * On the main thread or from a callback returns AnyoneWouldBlock.
+ *
+ * # Safety
+ * Pass a live runtime or NULL, a readable UUID (36 ASCII bytes), and an
+ * aligned, writable out_id (only written on success).
+ */
+AnyoneStatus anyone_session_attach(const AnyoneRuntime *rt,
+                                   AnyoneText uuid,
+                                   uint16_t cols,
+                                   uint16_t rows,
+                                   uint16_t cell_width_px,
+                                   uint16_t cell_height_px,
+                                   uint64_t *out_id);
+
+/**
  * Creates an invisible, read-only session without a child process. Copies
  * the bytes and waits for registration, not playback; call off the main
  * thread. The IO worker feeds up to 64 KiB per round, drops protocol replies,
