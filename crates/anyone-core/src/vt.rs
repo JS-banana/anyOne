@@ -292,4 +292,6 @@ impl Drop for Terminal {
 }
 
 #[cfg(test)]
+mod memory;
+#[cfg(test)]
 mod tests;

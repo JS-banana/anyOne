@@ -194,6 +194,38 @@ fn queries_sizes_and_sanitizes_effects() {
 }
 
 #[test]
+fn scrollback_respects_byte_and_line_limits() {
+    fn fill(cols: u16) -> Terminal {
+        let mut terminal = Terminal::new(cols, 50).unwrap();
+        let mut line = vec![b'x'; usize::from(cols) - 1];
+        line.extend_from_slice(b"\r\n");
+        let chunk = line.repeat(256);
+        for _ in 0..512 {
+            terminal.write(&chunk);
+        }
+        terminal
+    }
+
+    // Pruning operates on whole pages (about 400 KB per terminal.h).
+    let wide = fill(200); // 26 MB of input, not counting retained grid metadata.
+    let resident = wide.memory_usage().primary.resident_bytes;
+    assert!(
+        (9_600_000..=10_400_000).contains(&resident),
+        "{resident} bytes"
+    );
+    assert!(wide.history_rows() < 9_500, "the byte limit should win");
+
+    let narrow = fill(80);
+    let rows = narrow.history_rows();
+    assert!((9_500..=10_000).contains(&rows), "{rows} lines");
+    let resident = narrow.memory_usage().primary.resident_bytes;
+    assert!(
+        resident < 9_600_000,
+        "the line limit should win: {resident} bytes"
+    );
+}
+
+#[test]
 #[ignore = "release throughput benchmark"]
 fn bench_vt() {
     fn measure(bytes: &[u8]) -> f64 {

@@ -53,6 +53,12 @@ impl Terminal {
         bar
     }
 
+    #[cfg(test)]
+    pub(crate) fn history_rows(&self) -> u64 {
+        let bar = self.scrollbar();
+        bar.total.saturating_sub(bar.len)
+    }
+
     fn scroll_viewport(&mut self, tag: c_int, delta: isize) -> bool {
         let mut value = ScrollValue { padding: [0; 2] };
         value.delta = delta;
