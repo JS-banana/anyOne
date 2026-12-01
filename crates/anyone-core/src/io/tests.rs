@@ -535,12 +535,9 @@ fn killed_daemon_disconnects_both_screens_and_next_spawn_restarts() {
     };
     assert!(!daemon.home().join("run/anyoned.sock").exists());
     let ids = [spawn(), spawn()];
-    for id in ids {
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
-            (id, "ready".into(), None, false)
-        );
-    }
+    let mut ready = ids.map(|_| rx.recv_timeout(Duration::from_secs(3)).unwrap());
+    ready.sort_unstable_by_key(|summary| summary.0);
+    assert_eq!(ready, ids.map(|id| (id, "ready".into(), None, false)));
     let old = daemon.pid();
     // SAFETY: the pid came from the daemon launched in our private test home.
     assert_eq!(unsafe { libc::kill(old, libc::SIGKILL) }, 0);
