@@ -91,10 +91,7 @@ impl Endpoint {
                 | libc::NOTE_ATTRIB,
         )?;
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_socket() && meta.uid() == uid => {
-                fs::remove_file(&path)?
-            }
-            Ok(_) => return Err(denied("not an owned socket at the anyoned socket path")),
+            Ok(meta) => remove_owned_socket(&path, &meta, uid)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
@@ -147,29 +144,41 @@ impl Endpoint {
         )?;
         match fs::symlink_metadata(&self.path) {
             Ok(meta) => {
-                let socket = self
-                    .socket
-                    .as_ref()
-                    .ok_or_else(|| denied("runtime socket was replaced"))?;
-                verify_identity(&socket.metadata, &meta)?;
-                self.set_accepting(queue, accepting)
+                if let Some(socket) = &self.socket {
+                    verify_identity(&socket.metadata, &meta)?;
+                    return self.set_accepting(queue, accepting);
+                }
+                // No listener remains, but an earlier unlink may have failed.
+                // The runtime directory and held lock were verified above.
+                remove_owned_socket(&self.path, &meta, self.uid)?;
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 if let Some(mut old) = self.socket.take() {
                     old.unlink_on_drop = false;
                 }
-                self.socket = Some(BoundSocket::bind(
-                    self.path.clone(),
-                    queue,
-                    self.uid,
-                    accepting,
-                )?);
-                self.log.record("rebound missing socket");
-                Ok(())
             }
-            Err(err) => Err(err),
+            Err(err) => return Err(err),
         }
+        self.socket = Some(BoundSocket::bind(
+            self.path.clone(),
+            queue,
+            self.uid,
+            accepting,
+        )?);
+        self.log.record("rebound missing socket");
+        Ok(())
     }
+}
+
+fn is_owned_socket(meta: &Metadata, uid: libc::uid_t) -> bool {
+    meta.file_type().is_socket() && meta.uid() == uid
+}
+
+fn remove_owned_socket(path: &Path, meta: &Metadata, uid: libc::uid_t) -> io::Result<()> {
+    if !is_owned_socket(meta, uid) {
+        return Err(denied("not an owned socket at the anyoned socket path"));
+    }
+    fs::remove_file(path)
 }
 
 struct BoundSocket {
@@ -182,8 +191,15 @@ struct BoundSocket {
 impl BoundSocket {
     fn bind(path: PathBuf, queue: &Queue, uid: libc::uid_t, accepting: bool) -> io::Result<Self> {
         let listener = UnixListener::bind(&path)?;
-        let metadata = fs::symlink_metadata(&path)?;
-        if !metadata.file_type().is_socket() || metadata.uid() != uid {
+        let metadata = fs::symlink_metadata(&path).inspect_err(|_| {
+            // BoundSocket's inode-aware Drop guard is not installed yet.
+            // Clean up only if we can still verify a same-UID socket; a
+            // persistent filesystem error leaves cleanup to the next refresh.
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                let _ = remove_owned_socket(&path, &meta, uid);
+            }
+        })?;
+        if !is_owned_socket(&metadata, uid) {
             return Err(denied("unexpected socket identity after bind"));
         }
         let socket = Self {
@@ -389,6 +405,67 @@ impl Log {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn refresh_rebinds_an_owned_stale_socket_without_a_listener() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let queue = Queue::new().unwrap();
+        let mut endpoint = Endpoint::open(home.path(), &queue).unwrap();
+        let mut old = endpoint.socket.take().unwrap();
+        old.unlink_on_drop = false; // Model a failed unlink on the previous listener.
+        drop(old);
+        assert!(
+            fs::symlink_metadata(&endpoint.path)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        assert_eq!(
+            endpoint.accept().unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+
+        endpoint.refresh(&queue, true).unwrap();
+        let mut peer = UnixStream::connect(&endpoint.path).unwrap();
+        let mut accepted = endpoint.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        accepted.write_all(b"ok").unwrap();
+        let mut bytes = [0; 2];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ok");
+    }
+
+    #[test]
+    fn refresh_preserves_regular_files_and_symlinks_without_a_listener() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let queue = Queue::new().unwrap();
+        let mut endpoint = Endpoint::open(home.path(), &queue).unwrap();
+        endpoint.socket = None;
+
+        fs::write(&endpoint.path, b"keep this file").unwrap();
+        assert_eq!(
+            endpoint.refresh(&queue, true).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(&endpoint.path).unwrap(), b"keep this file");
+        fs::remove_file(&endpoint.path).unwrap();
+
+        let target = home.path().join("target.sock");
+        let _target = UnixListener::bind(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &endpoint.path).unwrap();
+        assert_eq!(
+            endpoint.refresh(&queue, true).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read_link(&endpoint.path).unwrap(), target);
+        assert!(
+            fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+    }
 
     #[test]
     fn rejected_peer_is_closed_and_logged_using_real_socket_credentials() {
