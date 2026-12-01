@@ -89,6 +89,12 @@ impl Receiver {
         effects
     }
 
+    pub(super) fn release_render_hold(&mut self) {
+        self.held_since = None;
+        self.hold_timed_out = false;
+        self.fallback_pending = false;
+    }
+
     pub(super) fn render_held(&self, now: Instant) -> bool {
         self.held
             && !self.fallback_pending

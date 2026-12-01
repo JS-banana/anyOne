@@ -141,8 +141,10 @@ impl Session {
             let mut terminal = self.screen.lock().unwrap();
             self.summary.title = terminal.title().unwrap_or_default();
             terminal.render_paused = false;
-            if self.write_closed && self.hold_due.take().is_some() {
-                terminal.render_hold_elapsed();
+            if self.write_closed {
+                self.hold_due = None;
+                self.engine_hold = None;
+                terminal.release_render_hold();
             }
         }
         self.last_dirty = Some(Instant::now());
@@ -330,10 +332,10 @@ impl Session {
         {
             let mut terminal = self.screen.lock().unwrap();
             terminal.render_paused = false;
-            if self.hold_due.take().is_some() {
-                terminal.render_hold_elapsed();
-            }
+            terminal.release_render_hold();
         }
+        self.hold_due = None;
+        self.engine_hold = None;
         self.dirty(Instant::now(), true);
     }
 

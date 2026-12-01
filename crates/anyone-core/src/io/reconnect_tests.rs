@@ -388,49 +388,60 @@ fn exited_multi_round_history_publishes_only_latest_state_then_real_exit() {
             .is_some_and(|s| s.exit == Some(Exit::Code(7)) && s.tail > 128 * 1024)
     });
 
-    let (callback, rx) = events();
-    let rt = daemon.runtime(callback);
-    let target = Size {
-        cols: 48,
-        rows: 12,
-        ..SIZE
-    };
-    let id = rt.attach(uuid, target).unwrap();
-    assert_eq!(rt.write(id, b"must not run"), Err(Error::NotRunning));
-    assert_eq!(
-        rt.paste(id, "not running".into(), false),
-        Err(Error::NotRunning)
-    );
-    let next = || {
-        observe(&rx, |ev| match ev {
-            Seen::Summary(session, summary) if session == id => Some(summary),
-            _ => None,
-        })
-    };
-    let replayed = next();
-    assert_eq!(replayed.status.unwrap().state, 0);
-    assert_eq!(replayed.exit, None);
-    assert_eq!(
-        replayed.title, "",
-        "RIS clears the actual VT title without an effect"
-    );
-    assert!(rt.screen_text(id).unwrap().starts_with("complete screen\n"));
-    let exited = next();
-    assert_eq!(exited.exit, Some(Exit::Code(7)));
-    rt.reset_glyphs(64, 64);
-    let mut frame = AnyoneFrame::default();
-    let mut cells = [MaybeUninit::<AnyoneRenderCell>::uninit(); 48 * 12];
-    assert_eq!(
-        rt.render_frame(id, &mut cells, &mut frame),
-        AnyoneRenderResult::AnyoneDrawn
-    );
-    assert_eq!((frame.cols, frame.rows), (48, 12));
-    assert_eq!(
-        snapshot(&mut peer, uuid).unwrap().size,
+    for target in [
         SIZE,
-        "exited PTY was not resized"
-    );
-    rt.close(id).unwrap();
+        Size {
+            cols: 48,
+            rows: 12,
+            ..SIZE
+        },
+    ] {
+        let (callback, rx) = events();
+        let rt = daemon.runtime(callback);
+        let id = rt.attach(uuid, target).unwrap();
+        assert_eq!(rt.write(id, b"must not run"), Err(Error::NotRunning));
+        assert_eq!(
+            rt.paste(id, "not running".into(), false),
+            Err(Error::NotRunning)
+        );
+        let next = || {
+            observe(&rx, |ev| match ev {
+                Seen::Summary(session, summary) if session == id => Some(summary),
+                _ => None,
+            })
+        };
+        let replayed = next();
+        assert_eq!(replayed.status.unwrap().state, 0);
+        assert_eq!(replayed.exit, None);
+        assert_eq!(
+            replayed.title, "",
+            "RIS clears the actual VT title without an effect"
+        );
+        assert!(rt.screen_text(id).unwrap().starts_with("complete screen\n"));
+        let exited = next();
+        assert_eq!(exited.exit, Some(Exit::Code(7)));
+        rt.reset_glyphs(64, 64);
+        let mut frame = AnyoneFrame::default();
+        let mut cells = [MaybeUninit::<AnyoneRenderCell>::uninit(); 80 * 24];
+        assert_eq!(
+            rt.render_frame(id, &mut cells, &mut frame),
+            AnyoneRenderResult::AnyoneDrawn
+        );
+        assert_eq!((frame.cols, frame.rows), (target.cols, target.rows));
+        // Rendering the first frame must not re-arm the historical hold. A
+        // subsequent local selection needs to be visible without another byte.
+        rt.select_all(id).unwrap();
+        assert!(rt.selection_text(id).unwrap().contains("complete screen"));
+        assert_eq!(
+            rt.render_frame(id, &mut cells, &mut AnyoneFrame::default()),
+            AnyoneRenderResult::AnyoneDrawn
+        );
+        assert_eq!(
+            snapshot(&mut peer, uuid).unwrap().size,
+            SIZE,
+            "exited PTY was not resized"
+        );
+    }
 }
 
 #[test]

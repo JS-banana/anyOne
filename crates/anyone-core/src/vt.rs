@@ -175,6 +175,10 @@ impl Terminal {
         receiver.fallback_pending = true;
     }
 
+    pub(crate) fn release_render_hold(&mut self) {
+        self.receiver().release_render_hold();
+    }
+
     pub(crate) fn resize(&mut self, cols: u16, rows: u16, w: u32, h: u32) -> bool {
         if cols == 0 || rows == 0 || w == 0 || h == 0 {
             return false;
