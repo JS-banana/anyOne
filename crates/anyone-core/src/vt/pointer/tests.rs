@@ -148,6 +148,32 @@ fn click_drag_and_shift_extend_copy_wide_and_cross_line_text() {
 }
 
 #[test]
+fn shift_in_reporting_mode_restarts_and_clears_selection() {
+    let mut t = Terminal::new(20, 3).unwrap();
+    t.write(b"alpha beta\r\ngamma delta\x1b[?1003;1006h");
+    let mut click = |action, x, y, count| {
+        assert!(
+            t.mouse(
+                event(action, ANYONE_MOUSE_LEFT, x, y, ANYONE_MOD_SHIFT, count),
+                true
+            )
+            .0
+            .is_empty()
+        );
+        t.selection_text().unwrap()
+    };
+    assert_eq!(click(ANYONE_MOUSE_PRESS, 3.0, 8.0, 2), "alpha");
+    click(ANYONE_MOUSE_RELEASE, 3.0, 8.0, 0);
+    assert_eq!(click(ANYONE_MOUSE_PRESS, 3.0, 24.0, 3), "gamma delta");
+    click(ANYONE_MOUSE_RELEASE, 3.0, 24.0, 0);
+    assert_eq!(click(ANYONE_MOUSE_PRESS, 48.1, 8.0, 1), "");
+    assert_eq!(click(ANYONE_MOUSE_MOTION, 79.9, 8.0, 0), "beta");
+    click(ANYONE_MOUSE_RELEASE, 79.9, 8.0, 0);
+    assert_eq!(click(ANYONE_MOUSE_PRESS, 0.1, 8.0, 1), "");
+    assert_eq!(click(ANYONE_MOUSE_RELEASE, 0.1, 8.0, 0), "");
+}
+
+#[test]
 fn formatter_joins_soft_wrap_and_copies_history_and_live_content() {
     let mut t = Terminal::new(6, 2).unwrap();
     t.write("ab中文xyz\r\nnext\r\nlast".as_bytes());

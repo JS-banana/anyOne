@@ -3,10 +3,7 @@ mod text;
 use super::{
     GridRef, Handle, NO_VALUE, SUCCESS, Terminal, ghostty_terminal_get, ghostty_terminal_set,
 };
-use crate::ffi::{
-    ANYONE_MOD_SHIFT, ANYONE_MOUSE_MOTION, ANYONE_MOUSE_PRESS, ANYONE_MOUSE_RELEASE,
-    AnyoneMouseEvent,
-};
+use crate::ffi::{ANYONE_MOUSE_MOTION, ANYONE_MOUSE_PRESS, ANYONE_MOUSE_RELEASE, AnyoneMouseEvent};
 use std::ffi::{c_int, c_void};
 use std::mem::MaybeUninit;
 use std::ptr;
@@ -108,8 +105,14 @@ impl Gesture {
         unsafe { ghostty_selection_gesture_reset(self.handle, self.terminal) }
     }
 
-    fn event(&mut self, terminal: &Terminal, mouse: AnyoneMouseEvent) -> bool {
+    fn event(&mut self, terminal: &Terminal, mouse: AnyoneMouseEvent, extend: bool) -> bool {
         if mouse.action != ANYONE_MOUSE_PRESS && !self.dragging {
+            return false;
+        }
+        if self.extending && mouse.action == ANYONE_MOUSE_RELEASE {
+            // An extending press bypassed the engine gesture entirely.
+            self.dragging = false;
+            self.extending = false;
             return false;
         }
         let size = terminal.size;
@@ -130,12 +133,15 @@ impl Gesture {
         };
         if mouse.action == ANYONE_MOUSE_PRESS {
             self.dragging = true;
-            self.extending = mouse.modifiers & ANYONE_MOD_SHIFT != 0;
+            self.extending = extend;
         }
-        if self.extending && mouse.action != ANYONE_MOUSE_RELEASE {
+        if self.extending {
             if let Ok(Some(mut selection)) = terminal.selection() {
                 selection.end = reference;
                 return terminal.update_selection(Some(selection));
+            }
+            if mouse.action != ANYONE_MOUSE_PRESS {
+                return false;
             }
             // Shift-click without an existing selection starts a normal gesture.
             self.extending = false;
@@ -273,7 +279,7 @@ impl Terminal {
         }
     }
 
-    pub(super) fn select_mouse(&mut self, mouse: AnyoneMouseEvent) -> bool {
+    pub(super) fn select_mouse(&mut self, mouse: AnyoneMouseEvent, extend: bool) -> bool {
         let Some(mut gesture) = self.gesture.take().or_else(|| {
             (mouse.action == ANYONE_MOUSE_PRESS)
                 .then(|| Gesture::new(self.handle.as_ptr()))
@@ -281,7 +287,7 @@ impl Terminal {
         }) else {
             return false;
         };
-        let changed = gesture.event(self, mouse);
+        let changed = gesture.event(self, mouse, extend);
         self.gesture = Some(gesture);
         changed
     }

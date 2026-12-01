@@ -4,7 +4,8 @@ mod scroll;
 mod tests;
 use super::{Handle, SUCCESS, Size, Terminal};
 use crate::ffi::{
-    ANYONE_MOD_SHIFT, ANYONE_MOUSE_LEFT, ANYONE_MOUSE_NONE, ANYONE_MOUSE_RELEASE, AnyoneMouseEvent,
+    ANYONE_MOD_SHIFT, ANYONE_MOUSE_LEFT, ANYONE_MOUSE_NONE, ANYONE_MOUSE_PRESS,
+    ANYONE_MOUSE_RELEASE, AnyoneMouseEvent,
 };
 pub(crate) use scroll::{MAX_SCROLL_LINES, Scroll};
 use std::ffi::{c_int, c_void};
@@ -197,10 +198,9 @@ impl Terminal {
     }
 
     pub(crate) fn mouse(&mut self, mouse: AnyoneMouseEvent, writable: bool) -> (Vec<u8>, bool) {
-        if writable
-            && mouse.modifiers & ANYONE_MOD_SHIFT == 0
-            && let Some(tracking) = self.mouse_tracking()
-        {
+        let tracking = writable.then(|| self.mouse_tracking()).flatten();
+        let shift = mouse.modifiers & ANYONE_MOD_SHIFT != 0;
+        if !shift && let Some(tracking) = tracking {
             // The encoder filters motion according to the actual tracking
             // mode and deduplicates reports within the same cell (except 1016).
             if mouse.action == ANYONE_MOUSE_RELEASE
@@ -213,9 +213,14 @@ impl Terminal {
             let len = self.encode_mouse(mouse, tracking, &mut buf);
             (buf[..len].to_vec(), false)
         } else {
+            // With reporting enabled, Shift only requests a fresh local gesture.
+            let extend = tracking.is_none()
+                && shift
+                && mouse.action == ANYONE_MOUSE_PRESS
+                && mouse.click_count == 1;
             (
                 Vec::new(),
-                mouse.button == ANYONE_MOUSE_LEFT && self.select_mouse(mouse),
+                mouse.button == ANYONE_MOUSE_LEFT && self.select_mouse(mouse, extend),
             )
         }
     }
