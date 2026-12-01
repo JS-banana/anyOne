@@ -112,6 +112,8 @@ struct FrameGlyphs {
 // SAFETY: missing pointers refer to the owned, immutable Arc byte slices
 // in payloads and are read-only while FrameGlyphs has multiple owners.
 unsafe impl Send for FrameGlyphs {}
+// SAFETY: the pointers in missing are used only to read Arc-owned immutable
+// bytes; modifying either vector requires exclusive ownership of FrameGlyphs.
 unsafe impl Sync for FrameGlyphs {}
 
 #[derive(Default)]
@@ -528,6 +530,9 @@ unsafe fn read_cell(
                     scratch.resize(data.len, 0);
                     data.ptr = scratch.as_mut_ptr();
                     data.cap = scratch.len();
+                    // SAFETY: still on the same live cell. The exclusive
+                    // scratch buffer has the required capacity reported by
+                    // GRAPHEMES_UTF8 and remains live for this retry.
                     check(unsafe {
                         ghostty_render_state_row_cells_get(cells, 9, output(&mut data))
                     })?;

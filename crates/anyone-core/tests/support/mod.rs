@@ -48,6 +48,7 @@ unsafe extern "C" fn callback(ctx: *mut c_void, ev: *const AnyoneEvent) {
     // SAFETY: Context is owned by the test helper, and the event is borrowed.
     let (ctx, ev) = unsafe { (&*ctx.cast::<Context>(), &*ev) };
     let at = Instant::now();
+    // SAFETY: the ABI lends the event's title bytes for this callback.
     let title = unsafe { string(ev.title) };
     let mut reentrant_spawn = None;
     let reentry = if ctx.reenter && title == "reenter" {
@@ -55,6 +56,9 @@ unsafe extern "C" fn callback(ctx: *mut c_void, ev: *const AnyoneEvent) {
         // SAFETY: active callback pins the runtime; the input is static.
         let spawned = unsafe { spawn_session(rt, &["/usr/bin/true"], "/tmp", 80, 24) };
         reentrant_spawn = Some((spawned.status, spawned.id));
+        // SAFETY: the active callback keeps rt live until it returns;
+        // the write uses a three-byte literal and reentrant free does not
+        // consume the handle or wait for the worker.
         Some(unsafe {
             (
                 anyone_session_write(rt, ev.id, b"go\n".as_ptr(), 3),
@@ -81,7 +85,11 @@ unsafe extern "C" fn callback(ctx: *mut c_void, ev: *const AnyoneEvent) {
         exit: ev.exit_kind,
         value: ev.exit_value,
         title,
-        clipboard: ev.has_clipboard.then(|| unsafe { string(ev.clipboard) }),
+        clipboard: ev.has_clipboard.then(|| {
+            // SAFETY: a present clipboard range is borrowed from the
+            // event and copied before this callback returns.
+            unsafe { string(ev.clipboard) }
+        }),
         at,
         dropped_replies: ev.dropped_replies,
         thread,
@@ -91,12 +99,15 @@ unsafe extern "C" fn callback(ctx: *mut c_void, ev: *const AnyoneEvent) {
 }
 
 unsafe fn read_screen(rt: *const AnyoneRuntime, id: u64) -> Result<String, AnyoneStatus> {
+    // SAFETY: the caller keeps the runtime live for this call.
     let screen = unsafe { anyone_session_screen_text(rt, id) };
     let result = if screen.status == AnyoneStatus::AnyoneOk {
+        // SAFETY: the owned screen result still holds any nonempty byte range.
         Ok(unsafe { string(screen.text) })
     } else {
         Err(screen.status)
     };
+    // SAFETY: the unmodified result is freed once, after copying its text.
     unsafe { anyone_screen_text_free(screen) };
     result
 }
@@ -165,21 +176,26 @@ impl Runtime {
     }
 
     pub fn write(&self, id: u64, bytes: &[u8]) -> AnyoneStatus {
+        // SAFETY: self owns the live runtime and bytes stays readable until
+        // the call copies it.
         unsafe { anyone_session_write(self.raw, id, bytes.as_ptr(), bytes.len()) }
     }
 
     pub fn visible(&self, id: u64) {
         assert_eq!(
+            // SAFETY: self owns the live runtime for this call.
             unsafe { anyone_session_set_visible(self.raw, id, true) },
             AnyoneStatus::AnyoneOk
         );
     }
 
     pub fn close(&self, id: u64) -> AnyoneStatus {
+        // SAFETY: self owns the live runtime; close takes a session ID, not the handle.
         unsafe { anyone_session_close(self.raw, id) }
     }
 
     pub fn screen(&self, id: u64) -> Result<String, AnyoneStatus> {
+        // SAFETY: self owns the live runtime until after read_screen returns.
         unsafe { read_screen(self.raw, id) }
     }
 

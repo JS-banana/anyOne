@@ -21,8 +21,9 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsString, c_int};
 use std::io;
 use std::mem::{self, MaybeUninit};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -80,9 +81,10 @@ pub(crate) struct Summary {
 pub(crate) enum Event<'a> {
     Dirty,
     Summary(&'a Summary),
+    RuntimeFailed,
 }
 
-type Callback = Box<dyn Fn(u64, Event<'_>) + Send>;
+type Callback = dyn Fn(u64, Event<'_>) + Send;
 type Screen = Arc<Mutex<Terminal>>;
 
 struct Access {
@@ -115,6 +117,8 @@ enum Command {
     Resize(u64, Size),
     Visible(u64, bool),
     Close(u64),
+    #[cfg(test)]
+    PanicForTest(Pty, Terminal, mpsc::SyncSender<u64>, mpsc::Receiver<()>),
 }
 
 enum Input {
@@ -142,7 +146,7 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    pub fn new(callback: Callback) -> io::Result<Self> {
+    pub fn new(callback: Box<Callback>) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             queue: Queue::new()?,
             inbox: Mutex::default(),
@@ -157,15 +161,35 @@ impl Runtime {
                 let code = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
                 let _ = ready.send(code);
                 let result = if code == 0 {
-                    Driver::new(&worker, callback).run()
+                    match catch_unwind(AssertUnwindSafe(|| Driver::new(&worker).run(&*callback))) {
+                        Ok(result) => result,
+                        Err(payload) => {
+                            // Dropping a custom panic payload could panic again.
+                            mem::forget(payload);
+                            Err(io::Error::other("IO worker panicked"))
+                        }
+                    }
                 } else {
                     Err(io::Error::from_raw_os_error(code))
                 };
-                // Also disconnect any pending spawn if the kqueue loop failed.
-                let mut inbox = worker.inbox.lock().unwrap();
-                inbox.stopping = true;
-                inbox.commands.clear();
-                inbox.sessions.clear();
+                {
+                    // Stop accepting work and disconnect synchronous callers,
+                    // even if the worker panicked while holding the inbox lock.
+                    let mut inbox = worker.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+                    inbox.stopping = true;
+                    inbox.commands.clear();
+                    inbox.sessions.clear();
+                    worker.inbox.clear_poison();
+                }
+                // On startup failure no runtime was created. Otherwise report
+                // the failure once, without retrying if the callback panics.
+                if code == 0
+                    && result.is_err()
+                    && let Err(payload) =
+                        catch_unwind(AssertUnwindSafe(|| callback(0, Event::RuntimeFailed)))
+                {
+                    mem::forget(payload);
+                }
                 result
             })?;
         match started.recv() {
@@ -352,7 +376,7 @@ impl Runtime {
     }
 
     fn submit(&self, f: impl FnOnce(&mut Inbox) -> Result<(), Error>) -> Result<(), Error> {
-        let mut inbox = self.shared.inbox.lock().unwrap();
+        let mut inbox = self.shared.inbox.lock().map_err(|_| Error::Stopped)?;
         if inbox.stopping {
             return Err(Error::Stopped);
         }
@@ -368,7 +392,11 @@ impl Runtime {
         let thread = self.thread.lock().unwrap().take();
         if let Some(thread) = thread {
             {
-                let mut inbox = self.shared.inbox.lock().unwrap();
+                let mut inbox = self
+                    .shared
+                    .inbox
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 inbox.stopping = true;
                 inbox.sessions.clear();
                 let _ = self.shared.queue.wake();
@@ -924,17 +952,15 @@ impl Session {
 
 struct Driver<'a> {
     shared: &'a Shared,
-    callback: Callback,
     sessions: HashMap<u64, Session>,
     next_id: u64,
     keys: Option<KeyEncoder>,
 }
 
 impl<'a> Driver<'a> {
-    fn new(shared: &'a Shared, callback: Callback) -> Self {
+    fn new(shared: &'a Shared) -> Self {
         Self {
             shared,
-            callback,
             sessions: HashMap::new(),
             next_id: 1,
             keys: KeyEncoder::new(),
@@ -1025,7 +1051,7 @@ impl<'a> Driver<'a> {
         self.sessions.insert(id, session);
     }
 
-    fn run(&mut self) -> io::Result<()> {
+    fn run(&mut self, callback: &Callback) -> io::Result<()> {
         let mut input = [0; IO_BUDGET];
         let mut events = [MaybeUninit::uninit(); 64];
         let mut armed = None;
@@ -1051,7 +1077,7 @@ impl<'a> Driver<'a> {
                     return false;
                 }
                 s.service(self.shared, id, &mut input, Instant::now());
-                let (remove, deadline) = s.tick(id, &self.callback, Instant::now());
+                let (remove, deadline) = s.tick(id, callback, Instant::now());
                 next = next.into_iter().chain(deadline).min();
                 has_dirty_deadline |= !remove && s.dirty_due.is_some();
                 drain_pending |= !remove && (s.needs_drain() || s.replay.is_some());
@@ -1201,6 +1227,15 @@ impl<'a> Driver<'a> {
                         s.dirty_due = None;
                     }
                 }
+            }
+            #[cfg(test)]
+            Command::PanicForTest(child, terminal, attached, resume) => {
+                let id = self.allocate_id().unwrap();
+                self.attach(id, child, terminal).unwrap();
+                attached.send(id).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                let _inbox = self.shared.inbox.lock().unwrap();
+                panic!("injected IO worker panic");
             }
             Command::Close(id) => {
                 if let Some(s) = self.sessions.get_mut(&id) {

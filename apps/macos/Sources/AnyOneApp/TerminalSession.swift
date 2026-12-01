@@ -2,8 +2,8 @@ import CAnyoneCore
 import Foundation
 import os
 
-// Called on Rust's IO thread. Copy only the exit data, or coalesce a wakeup
-// onto the main queue; do not call the renderer or retain a borrowed event.
+// Called on Rust's IO thread. Copy exit data or dispatch to the main queue;
+// do not call the renderer or retain a borrowed event.
 final class TerminalEvents: Sendable {
   private struct State {
     var wakeScheduled = false
@@ -12,13 +12,20 @@ final class TerminalEvents: Sendable {
   private let state = OSAllocatedUnfairLock(initialState: State())
   private let exited = DispatchSemaphore(value: 0)
   private let dirty: (@MainActor @Sendable () -> Void)?
+  private let runtimeFailed: (@MainActor @Sendable () -> Void)?
 
-  init(dirty: (@MainActor @Sendable () -> Void)? = nil) {
+  init(
+    dirty: (@MainActor @Sendable () -> Void)? = nil,
+    runtimeFailed: (@MainActor @Sendable () -> Void)? = nil
+  ) {
     self.dirty = dirty
+    self.runtimeFailed = runtimeFailed
   }
 
   fileprivate func receive(_ event: AnyoneEvent) {
-    if event.kind == UInt32(AnyoneDirty.rawValue), let dirty {
+    if event.kind == UInt32(AnyoneRuntimeFailed.rawValue), let runtimeFailed {
+      DispatchQueue.main.async { runtimeFailed() }
+    } else if event.kind == UInt32(AnyoneDirty.rawValue), let dirty {
       let schedule = state.withLock {
         guard !$0.wakeScheduled else { return false }
         $0.wakeScheduled = true

@@ -162,9 +162,11 @@ impl Terminal {
 }
 
 unsafe extern "C" fn read_paste(userdata: *mut c_void, _: Bytes, writer: Writer) -> bool {
-    // SAFETY: Terminal::paste lends this Bytes and its slice for the full call;
-    // the Ghostty writer borrows the range synchronously.
+    // SAFETY: Terminal::paste lends its initialized Bytes as userdata
+    // for the full synchronous call.
     let bytes = unsafe { &*userdata.cast::<Bytes>() };
+    // SAFETY: Ghostty supplies a live writer and context for this callback;
+    // the nonempty borrowed slice in Bytes is live for the write.
     bytes.len == 0 || unsafe { (writer.write)(writer.userdata, bytes.ptr, bytes.len) }
 }
 

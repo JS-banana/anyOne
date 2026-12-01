@@ -1,0 +1,131 @@
+import CAnyoneCore
+import Metal
+import QuartzCore
+
+struct TerminalSurfaceSize: Equatable, Sendable {
+  let width: Int
+  let height: Int
+  let scale: CGFloat
+
+  func grid(_ metrics: CellMetrics) -> TerminalGrid {
+    metrics.grid(pixelWidth: width, pixelHeight: height)
+  }
+}
+
+// Only nextDrawable crosses threads; AppKit owns the layer's configuration.
+struct DrawableSource: @unchecked Sendable {
+  let layer: CAMetalLayer
+
+  func acquire() -> TerminalRenderer.Surface? {
+    guard let drawable = layer.nextDrawable() else { return nil }
+    return TerminalRenderer.Surface(texture: drawable.texture, drawable: drawable)
+  }
+}
+
+// State and all core/Metal work stay on queue.
+final class LiveTerminal: @unchecked Sendable {
+  // While live, only the serial queue accesses State. The main thread
+  // receives a separate immutable input handle (no renderer/VT access).
+  // At deinit the state's last
+  // owner is transferred to the queue solely to close and release it.
+  private struct State: @unchecked Sendable {
+    let runtime: TerminalRuntime
+    let renderer: TerminalRenderer
+    let id: UInt64
+    var fonts: TerminalFonts
+    var grid: TerminalGrid
+    var visible: Bool
+
+    func close() { _ = anyone_session_close(runtime.raw, id) }
+  }
+  private let queue = DispatchQueue(
+    label: "anyone.render", qos: .utility, autoreleaseFrequency: .workItem)
+  private var state: State?
+
+  deinit {
+    if let state = self.state {
+      self.state = nil
+      queue.async { state.close() }
+    }
+  }
+
+  func start(
+    _ argv: [String], cwd: String?, size: TerminalSurfaceSize, visible: Bool,
+    events: TerminalEvents,
+    atlasLimits: TerminalRenderer.AtlasLimits,
+    done: @escaping @MainActor @Sendable (((any MTLDevice), TerminalInputSession)?) -> Void
+  ) {
+    queue.async {
+      let ready: ((any MTLDevice), TerminalInputSession)?
+      do {
+        let renderer = try TerminalRenderer(atlasLimits: atlasLimits)
+        let fonts = TerminalFonts(scale: size.scale)
+        let grid = size.grid(fonts.metrics)
+        let runtime = try TerminalRuntime(events: events)
+        let id = try runtime.spawn(argv, cwd: cwd, grid: grid, metrics: fonts.metrics)
+        if visible { _ = anyone_session_set_visible(runtime.raw, id, true) }
+        self.state = State(
+          runtime: runtime, renderer: renderer, id: id, fonts: fonts, grid: grid, visible: visible)
+        ready = (renderer.device, TerminalInputSession(runtime: runtime, id: id))
+      } catch {
+        ready = nil
+      }
+      DispatchQueue.main.async { done(ready) }
+    }
+  }
+
+  func update(_ size: TerminalSurfaceSize, visible: Bool) {
+    queue.async {
+      guard var state = self.state else { return }
+      if size.width > 0, size.height > 0 {
+        let metrics = state.fonts.metrics
+        if state.fonts.scale != size.scale { state.fonts = TerminalFonts(scale: size.scale) }
+        let newMetrics = state.fonts.metrics
+        let grid = size.grid(newMetrics)
+        if grid != state.grid || newMetrics != metrics {
+          _ = anyone_session_resize(
+            state.runtime.raw, state.id, grid.cols, grid.rows, UInt16(newMetrics.width),
+            UInt16(newMetrics.height))
+          state.grid = grid
+        }
+      }
+      if state.visible != visible {
+        _ = anyone_session_set_visible(state.runtime.raw, state.id, visible)
+        state.visible = visible
+      }
+      self.state = state
+    }
+  }
+
+  func draw(
+    surface: @escaping @Sendable () -> TerminalRenderer.Surface?,
+    focused: Bool, blinkPhase: Bool, suppressCursor: Bool, force: Bool,
+    done: @escaping @MainActor @Sendable (TerminalRenderer.Outcome?) -> Void
+  ) {
+    queue.async {
+      let result: TerminalRenderer.Outcome?
+      if let s = self.state, s.visible {
+        do {
+          try s.renderer.configure(runtime: s.runtime.raw, fonts: s.fonts)
+          result = try s.renderer.draw(
+            runtime: s.runtime.raw, id: s.id, grid: s.grid, fonts: s.fonts,
+            focused: focused, blinkPhase: blinkPhase, suppressCursor: suppressCursor,
+            force: force, surface: surface)
+        } catch {
+          result = nil
+        }
+      } else {
+        result = .idle(blinking: false)
+      }
+      DispatchQueue.main.async { done(result) }
+    }
+  }
+
+  func stop(done: @escaping @MainActor @Sendable () -> Void) {
+    queue.async {
+      self.state?.close()
+      self.state = nil  // Joins IO after closing the process group.
+      DispatchQueue.main.async { done() }
+    }
+  }
+}

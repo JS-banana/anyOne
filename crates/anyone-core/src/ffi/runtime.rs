@@ -1,0 +1,190 @@
+use super::{AnyoneStatus, AnyoneText, boundary, result_status};
+use crate::{io, pty};
+use std::{ffi::c_void, ptr};
+
+/// Opaque runtime. Only use a live handle returned by anyone_runtime_new.
+pub struct AnyoneRuntime(pub(super) io::Runtime);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AnyoneEventKind {
+    AnyoneDirty = 1,
+    AnyoneSummary = 2,
+    AnyoneRuntimeFailed = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AnyoneExitKind {
+    AnyoneNoExit = 0,
+    AnyoneExitCode = 1,
+    AnyoneExitSignal = 2,
+    AnyoneExitUnknown = 3,
+}
+
+#[repr(C)]
+pub struct AnyoneEvent {
+    pub kind: AnyoneEventKind,
+    /// Zero for a runtime-wide failure; otherwise the session ID.
+    pub id: u64,
+    /// Only Summary fields follow. All texts are borrowed for this callback.
+    pub has_program_status: bool,
+    /// 0 idle, 1 working, 2 done, 3 blocked, 4 error (when status is present).
+    pub program_state: u32,
+    /// 0 none, 1 permission, 2 question, 3 auth.
+    pub program_kind: u32,
+    /// -1 if absent, otherwise percentage (0–100).
+    pub progress: i8,
+    pub app: AnyoneText,
+    pub message: AnyoneText,
+    pub title: AnyoneText,
+    pub bells: u32,
+    pub has_notification: bool,
+    pub notification_title: AnyoneText,
+    pub notification_body: AnyoneText,
+    pub has_clipboard: bool,
+    pub clipboard: AnyoneText,
+    pub exit_kind: AnyoneExitKind,
+    /// An exit code or signal number, according to exit_kind.
+    pub exit_value: i32,
+    /// Cumulative diagnostic counters and flag.
+    pub dropped_replies: u64,
+    pub ignored_status: u64,
+    pub dropped_clipboard: u64,
+    pub vt_callback_panicked: bool,
+    /// The session's transport failed and the core closed it. Exit still
+    /// describes the reaped process, when available.
+    pub io_error: bool,
+}
+
+type EventCallback = unsafe extern "C" fn(ctx: *mut c_void, event: *const AnyoneEvent);
+
+struct ForeignCallback {
+    function: Option<EventCallback>,
+    ctx: *mut c_void,
+}
+
+// SAFETY: runtime_new requires ctx to remain valid for the worker thread
+// through runtime_free. No Rust code dereferences the pointer.
+unsafe impl Send for ForeignCallback {}
+
+impl ForeignCallback {
+    fn emit(&self, id: u64, event: io::Event<'_>) {
+        let Some(function) = self.function else {
+            return;
+        };
+        let empty = AnyoneText::borrowed("");
+        let mut payload = AnyoneEvent {
+            kind: match event {
+                io::Event::Dirty => AnyoneEventKind::AnyoneDirty,
+                io::Event::Summary(_) => AnyoneEventKind::AnyoneSummary,
+                io::Event::RuntimeFailed => AnyoneEventKind::AnyoneRuntimeFailed,
+            },
+            id,
+            has_program_status: false,
+            program_state: 0,
+            program_kind: 0,
+            progress: -1,
+            app: empty,
+            message: empty,
+            title: empty,
+            bells: 0,
+            has_notification: false,
+            notification_title: empty,
+            notification_body: empty,
+            has_clipboard: false,
+            clipboard: empty,
+            exit_kind: AnyoneExitKind::AnyoneNoExit,
+            exit_value: 0,
+            dropped_replies: 0,
+            ignored_status: 0,
+            dropped_clipboard: 0,
+            vt_callback_panicked: false,
+            io_error: false,
+        };
+        if let io::Event::Summary(summary) = event {
+            if let Some(status) = &summary.status {
+                payload.has_program_status = true;
+                payload.program_state = status.state;
+                payload.program_kind = status.kind;
+                payload.progress = status.progress;
+                payload.app = AnyoneText::borrowed(&status.app);
+                payload.message = AnyoneText::borrowed(&status.message);
+            }
+            payload.title = AnyoneText::borrowed(&summary.title);
+            payload.bells = summary.bells;
+            if let Some(notification) = &summary.notification {
+                payload.has_notification = true;
+                payload.notification_title = AnyoneText::borrowed(&notification.title);
+                payload.notification_body = AnyoneText::borrowed(&notification.body);
+            }
+            if let Some(clipboard) = &summary.clipboard {
+                payload.has_clipboard = true;
+                payload.clipboard = AnyoneText::borrowed(clipboard);
+            }
+            (payload.exit_kind, payload.exit_value) = match summary.exit {
+                None => (AnyoneExitKind::AnyoneNoExit, 0),
+                Some(pty::Exit::Code(code)) => (AnyoneExitKind::AnyoneExitCode, code),
+                Some(pty::Exit::Signal(sig)) => (AnyoneExitKind::AnyoneExitSignal, sig),
+                Some(pty::Exit::Unknown) => (AnyoneExitKind::AnyoneExitUnknown, 0),
+            };
+            payload.dropped_replies = summary.dropped_replies;
+            payload.ignored_status = summary.ignored_status;
+            payload.dropped_clipboard = summary.dropped_clipboard;
+            payload.vt_callback_panicked = summary.callback_panicked;
+            payload.io_error = summary.io_error;
+        }
+        // SAFETY: caller provided the callback/context and each event borrow
+        // (including strings) lives for the duration of this synchronous call.
+        unsafe { function(self.ctx, &payload) };
+    }
+}
+
+/// Creates a worker and returns an owned handle, or NULL on failure. A NULL
+/// callback is allowed. Callbacks run on the IO thread; copy all data before
+/// returning. A callback must not block waiting for that thread or unwind.
+///
+/// # Safety
+/// The callback and its context must be valid on the IO thread until free returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_runtime_new(
+    callback: Option<unsafe extern "C" fn(ctx: *mut c_void, event: *const AnyoneEvent)>,
+    ctx: *mut c_void,
+) -> *mut AnyoneRuntime {
+    boundary(ptr::null_mut(), || {
+        let cb = ForeignCallback {
+            function: callback,
+            ctx,
+        };
+        io::Runtime::new(Box::new(move |id, event| cb.emit(id, event)))
+            .map_or(ptr::null_mut(), |runtime| {
+                Box::into_raw(Box::new(AnyoneRuntime(runtime)))
+            })
+    })
+}
+
+/// Blocks while closing sessions and joining the IO thread. Do not call on
+/// the main thread. From a callback returns AnyoneWouldBlock without freeing.
+/// NULL is a no-op. Otherwise consumes the handle even on worker failure.
+///
+/// # Safety
+/// Pass NULL or a live handle from anyone_runtime_new exactly once (except
+/// AnyoneWouldBlock). Exclude concurrent calls from outside the IO thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_runtime_free(rt: *mut AnyoneRuntime) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        if !rt.is_aligned() {
+            return AnyoneStatus::AnyoneInvalidArgument;
+        }
+        // SAFETY: borrow until the IO thread (including callbacks) has joined.
+        let Some(runtime) = (unsafe { rt.as_ref() }) else {
+            return AnyoneStatus::AnyoneOk;
+        };
+        let status = result_status(runtime.0.shutdown());
+        if status != AnyoneStatus::AnyoneWouldBlock {
+            // SAFETY: caller transferred the allocation and worker is joined.
+            unsafe { drop(Box::from_raw(rt)) };
+        }
+        status
+    })
+}

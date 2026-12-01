@@ -244,8 +244,9 @@ fn timeout_kills_the_whole_group_even_if_the_leader_exited() {
     assert_eq!(pids.len(), 2);
     for pid in pids {
         loop {
-            // SAFETY: signal zero only checks for existence.
             const ESRCH: i32 = 3;
+            // SAFETY: pid is from the test shell; signal zero queries
+            // existence without delivering a signal.
             if unsafe { kill(pid, 0) } != 0
                 && io::Error::last_os_error().raw_os_error() == Some(ESRCH)
             {

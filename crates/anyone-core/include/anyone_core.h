@@ -57,36 +57,6 @@
 
 #define ANYONE_CELL_SELECTED (1 << 13)
 
-enum AnyoneEventKind
-#if __STDC_VERSION__ >= 202311L
-  : uint32_t
-#endif // __STDC_VERSION__ >= 202311L
- {
-  AnyoneDirty = 1,
-  AnyoneSummary = 2,
-};
-#if __STDC_VERSION__ >= 202311L
-typedef enum AnyoneEventKind AnyoneEventKind;
-#else
-typedef uint32_t AnyoneEventKind;
-#endif // __STDC_VERSION__ >= 202311L
-
-enum AnyoneExitKind
-#if __STDC_VERSION__ >= 202311L
-  : uint32_t
-#endif // __STDC_VERSION__ >= 202311L
- {
-  AnyoneNoExit = 0,
-  AnyoneExitCode = 1,
-  AnyoneExitSignal = 2,
-  AnyoneExitUnknown = 3,
-};
-#if __STDC_VERSION__ >= 202311L
-typedef enum AnyoneExitKind AnyoneExitKind;
-#else
-typedef uint32_t AnyoneExitKind;
-#endif // __STDC_VERSION__ >= 202311L
-
 enum AnyoneStatus
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
@@ -126,6 +96,37 @@ typedef enum AnyoneRenderResult AnyoneRenderResult;
 typedef uint32_t AnyoneRenderResult;
 #endif // __STDC_VERSION__ >= 202311L
 
+enum AnyoneEventKind
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneDirty = 1,
+  AnyoneSummary = 2,
+  AnyoneRuntimeFailed = 3,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneEventKind AnyoneEventKind;
+#else
+typedef uint32_t AnyoneEventKind;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyoneExitKind
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneNoExit = 0,
+  AnyoneExitCode = 1,
+  AnyoneExitSignal = 2,
+  AnyoneExitUnknown = 3,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneExitKind AnyoneExitKind;
+#else
+typedef uint32_t AnyoneExitKind;
+#endif // __STDC_VERSION__ >= 202311L
+
 /**
  * Opaque runtime. Only use a live handle returned by anyone_runtime_new.
  */
@@ -163,7 +164,92 @@ typedef struct {
 } AnyoneDetection;
 
 typedef struct {
+  /**
+   * One of ANYONE_KEY_PRESS, ANYONE_KEY_REPEAT, ANYONE_KEY_RELEASE.
+   */
+  uint32_t action;
+  /**
+   * macOS virtual key code, independent of the keyboard layout.
+   */
+  uint16_t key_code;
+  /**
+   * Combination of ANYONE_MOD_* bits.
+   */
+  uint16_t modifiers;
+  /**
+   * Printable layout text before Ctrl/Option/Command transforms; empty for function keys.
+   */
+  AnyoneText text;
+  /**
+   * Layout text without any modifiers, used for the unshifted Unicode code point.
+   */
+  AnyoneText unmodified;
+  bool composing;
+} AnyoneKeyEvent;
+
+/**
+ * Dense row-major 16-byte cell. Colors are 0xAABBGGRR (RGBA bytes on macOS).
+ * A zero background alpha means use the frame's default background.
+ */
+typedef struct {
+  /**
+   * One-based atlas slot; zero means no glyph.
+   */
+  uint32_t slot;
+  uint32_t foreground;
+  uint32_t background;
+  /**
+   * ANYONE_CELL_* bits; underline values: 0 none, 1 single, 2 double,
+   * 3 curly, 4 dotted, 5 dashed. SELECTED is reserved and currently unset.
+   */
+  uint16_t flags;
+  uint16_t reserved;
+} AnyoneRenderCell;
+
+typedef struct {
+  uint16_t x;
+  uint16_t y;
+  bool visible;
+  bool blinking;
+  bool wide_tail;
+  /**
+   * 0 bar, 1 block, 2 underline, 3 hollow block.
+   */
+  uint8_t style;
+  uint32_t color;
+} AnyoneRenderCursor;
+
+typedef struct {
+  uint32_t slot;
+  /**
+   * BOLD, ITALIC and WIDE from ANYONE_CELL_*.
+   */
+  uint16_t flags;
+  AnyoneText text;
+} AnyoneMissingGlyph;
+
+typedef struct {
+  uint16_t cols;
+  uint16_t rows;
+  AnyoneRenderCursor cursor;
+  uint32_t foreground;
+  uint32_t background;
+  uint64_t generation;
+  /**
+   * Borrowed, along with each text, until the next render call for this
+   * ID, explicit session close, or runtime free, whichever occurs first.
+   * If the transport fails asynchronously, consume before rendering any
+   * other frame on this runtime.
+   */
+  const AnyoneMissingGlyph *missing;
+  size_t missing_count;
+} AnyoneFrame;
+
+typedef struct {
   AnyoneEventKind kind;
+  /**
+   * Zero for a runtime-wide failure; otherwise the session ID.
+   */
   uint64_t id;
   /**
    * Only Summary fields follow. All texts are borrowed for this callback.
@@ -236,94 +322,12 @@ typedef struct {
 } AnyoneSpawnSpec;
 
 typedef struct {
-  /**
-   * One of ANYONE_KEY_PRESS, ANYONE_KEY_REPEAT, ANYONE_KEY_RELEASE.
-   */
-  uint32_t action;
-  /**
-   * macOS virtual key code, independent of the keyboard layout.
-   */
-  uint16_t key_code;
-  /**
-   * Combination of ANYONE_MOD_* bits.
-   */
-  uint16_t modifiers;
-  /**
-   * Printable layout text before Ctrl/Option/Command transforms; empty for function keys.
-   */
-  AnyoneText text;
-  /**
-   * Layout text without any modifiers, used for the unshifted Unicode code point.
-   */
-  AnyoneText unmodified;
-  bool composing;
-} AnyoneKeyEvent;
-
-typedef struct {
   AnyoneStatus status;
   /**
    * UTF-8 owned by Rust. Release this result with anyone_screen_text_free.
    */
   AnyoneText text;
 } AnyoneScreenText;
-
-/**
- * Dense row-major 16-byte cell. Colors are 0xAABBGGRR (RGBA bytes on macOS).
- * A zero background alpha means use the frame's default background.
- */
-typedef struct {
-  /**
-   * One-based atlas slot; zero means no glyph.
-   */
-  uint32_t slot;
-  uint32_t foreground;
-  uint32_t background;
-  /**
-   * ANYONE_CELL_* bits; underline values: 0 none, 1 single, 2 double,
-   * 3 curly, 4 dotted, 5 dashed. SELECTED is reserved and currently unset.
-   */
-  uint16_t flags;
-  uint16_t reserved;
-} AnyoneRenderCell;
-
-typedef struct {
-  uint16_t x;
-  uint16_t y;
-  bool visible;
-  bool blinking;
-  bool wide_tail;
-  /**
-   * 0 bar, 1 block, 2 underline, 3 hollow block.
-   */
-  uint8_t style;
-  uint32_t color;
-} AnyoneRenderCursor;
-
-typedef struct {
-  uint32_t slot;
-  /**
-   * BOLD, ITALIC and WIDE from ANYONE_CELL_*.
-   */
-  uint16_t flags;
-  AnyoneText text;
-} AnyoneMissingGlyph;
-
-typedef struct {
-  uint16_t cols;
-  uint16_t rows;
-  AnyoneRenderCursor cursor;
-  uint32_t foreground;
-  uint32_t background;
-  uint64_t generation;
-  /**
-   * Borrowed, along with each text, until the next render call for this
-   * ID, explicit session close, or runtime free, whichever occurs first.
-   * If the transport fails asynchronously, consume before rendering any
-   * other frame on this runtime.
-   */
-  const AnyoneMissingGlyph *missing;
-  size_t missing_count;
-} AnyoneFrame;
 
 /**
  * Statically borrowed UTF-8; do not free.
@@ -355,67 +359,6 @@ const AnyoneDetection *anyone_refresh_detection(uint32_t budget_ms);
  * Pass NULL or a live pointer from anyone_cached_detection / anyone_refresh_detection exactly once.
  */
 void anyone_detection_free(const AnyoneDetection *detection);
-
-/**
- * Creates a worker and returns an owned handle, or NULL on failure. A NULL
- * callback is allowed. Callbacks run on the IO thread; copy all data before
- * returning. A callback must not block waiting for that thread or unwind.
- *
- * # Safety
- * The callback and its context must be valid on the IO thread until free returns.
- */
-AnyoneRuntime *anyone_runtime_new(void (*callback)(void *ctx, const AnyoneEvent *event), void *ctx);
-
-/**
- * Blocks while closing sessions and joining the IO thread. Do not call on
- * the main thread. From a callback returns AnyoneWouldBlock without freeing.
- * NULL is a no-op. Otherwise consumes the handle even on worker failure.
- *
- * # Safety
- * Pass NULL or a live handle from anyone_runtime_new exactly once (except
- * AnyoneWouldBlock). Exclude concurrent calls from outside the IO thread.
- */
-AnyoneStatus anyone_runtime_free(AnyoneRuntime *rt);
-
-/**
- * Blocking: call off the main thread. From a callback returns AnyoneWouldBlock.
- * argv[0] must be an absolute executable path; cwd an absolute directory.
- * Sessions start invisible. On failure id is zero and error is static.
- *
- * # Safety
- * Pass a live runtime (or NULL). spec, argv and all nonempty UTF-8 ranges
- * must be readable until the function returns. NULL spec is rejected.
- */
-AnyoneSpawnResult anyone_session_spawn(const AnyoneRuntime *rt, const AnyoneSpawnSpec *spec);
-
-/**
- * Creates an invisible, read-only session without a child process. Copies
- * the bytes and waits for registration, not playback; call off the main
- * thread. The IO worker feeds up to 64 KiB per round, drops protocol replies,
- * and emits an exit-code-0 summary after the last byte. Returns 0 on failure.
- *
- * # Safety
- * Pass a live runtime or NULL and readable bytes for any nonzero len.
- */
-uint64_t anyone_session_replay(const AnyoneRuntime *rt,
-                               const uint8_t *bytes,
-                               size_t len,
-                               uint16_t cols,
-                               uint16_t rows,
-                               uint16_t cell_width_px,
-                               uint16_t cell_height_px);
-
-/**
- * Queues input (copies it before returning). The 8 MiB limit includes pending
- * commands and protocol replies. Does not wait for the PTY to consume input.
- *
- * # Safety
- * Pass a live runtime (or NULL), and readable bytes for any nonzero len.
- */
-AnyoneStatus anyone_session_write(const AnyoneRuntime *rt,
-                                  uint64_t id,
-                                  const uint8_t *bytes,
-                                  size_t len);
 
 /**
  * Queues a key for encoding on the IO thread using its current VT modes.
@@ -491,6 +434,95 @@ AnyoneStatus anyone_session_paste_paths_confirmed(const AnyoneRuntime *rt,
                                                   size_t count);
 
 /**
+ * Rebuild the runtime-wide glyph mapping. Returns the new generation, or 0
+ * on invalid dimensions/error. Call once before the first render.
+ *
+ * # Safety
+ * Pass a live runtime or NULL. Serialize atlas resets, frame calls and glyph
+ * uploads on the renderer's queue so every reported glyph is uploaded once.
+ */
+uint64_t anyone_glyphs_reset(const AnyoneRuntime *rt, uint16_t slots_per_row, uint16_t slot_rows);
+
+/**
+ * Call off the main thread. Only Drawn writes cells; BufferTooSmall supplies
+ * the required dimensions in out. Unchanged during a synchronized-output
+ * hold supplies dimensions only. AtlasFull requires an atlas reset and retry.
+ * Invalid pointers or an uninitialized atlas return AnyoneRenderError.
+ *
+ * # Safety
+ * Pass a live runtime or NULL. out and cells are exclusive, aligned,
+ * nonoverlapping writable storage; NULL cells is valid with zero capacity.
+ * Consume borrowed glyphs on the render queue before the next frame, atlas
+ * reset, explicit session close, or runtime free.
+ */
+AnyoneRenderResult anyone_render_frame(const AnyoneRuntime *rt,
+                                       uint64_t id,
+                                       AnyoneRenderCell *cells,
+                                       size_t capacity_bytes,
+                                       AnyoneFrame *out);
+
+/**
+ * Creates a worker and returns an owned handle, or NULL on failure. A NULL
+ * callback is allowed. Callbacks run on the IO thread; copy all data before
+ * returning. A callback must not block waiting for that thread or unwind.
+ *
+ * # Safety
+ * The callback and its context must be valid on the IO thread until free returns.
+ */
+AnyoneRuntime *anyone_runtime_new(void (*callback)(void *ctx, const AnyoneEvent *event), void *ctx);
+
+/**
+ * Blocks while closing sessions and joining the IO thread. Do not call on
+ * the main thread. From a callback returns AnyoneWouldBlock without freeing.
+ * NULL is a no-op. Otherwise consumes the handle even on worker failure.
+ *
+ * # Safety
+ * Pass NULL or a live handle from anyone_runtime_new exactly once (except
+ * AnyoneWouldBlock). Exclude concurrent calls from outside the IO thread.
+ */
+AnyoneStatus anyone_runtime_free(AnyoneRuntime *rt);
+
+/**
+ * Blocking: call off the main thread. From a callback returns AnyoneWouldBlock.
+ * argv[0] must be an absolute executable path; cwd an absolute directory.
+ * Sessions start invisible. On failure id is zero and error is static.
+ *
+ * # Safety
+ * Pass a live runtime (or NULL). spec, argv and all nonempty UTF-8 ranges
+ * must be readable until the function returns. NULL spec is rejected.
+ */
+AnyoneSpawnResult anyone_session_spawn(const AnyoneRuntime *rt, const AnyoneSpawnSpec *spec);
+
+/**
+ * Creates an invisible, read-only session without a child process. Copies
+ * the bytes and waits for registration, not playback; call off the main
+ * thread. The IO worker feeds up to 64 KiB per round, drops protocol replies,
+ * and emits an exit-code-0 summary after the last byte. Returns 0 on failure.
+ *
+ * # Safety
+ * Pass a live runtime or NULL and readable bytes for any nonzero len.
+ */
+uint64_t anyone_session_replay(const AnyoneRuntime *rt,
+                               const uint8_t *bytes,
+                               size_t len,
+                               uint16_t cols,
+                               uint16_t rows,
+                               uint16_t cell_width_px,
+                               uint16_t cell_height_px);
+
+/**
+ * Queues input (copies it before returning). The 8 MiB limit includes pending
+ * commands and protocol replies. Does not wait for the PTY to consume input.
+ *
+ * # Safety
+ * Pass a live runtime (or NULL), and readable bytes for any nonzero len.
+ */
+AnyoneStatus anyone_session_write(const AnyoneRuntime *rt,
+                                  uint64_t id,
+                                  const uint8_t *bytes,
+                                  size_t len);
+
+/**
  * Queues a size update. Grid and cell dimensions must be nonzero; total pixel
  * width and height must each fit in uint16_t (Darwin winsize).
  *
@@ -536,33 +568,5 @@ AnyoneScreenText anyone_session_screen_text(const AnyoneRuntime *rt, uint64_t id
  * Pass the unmodified result of anyone_session_screen_text exactly once.
  */
 void anyone_screen_text_free(AnyoneScreenText result);
-
-/**
- * Rebuild the runtime-wide glyph mapping. Returns the new generation, or 0
- * on invalid dimensions/error. Call once before the first render.
- *
- * # Safety
- * Pass a live runtime or NULL. Serialize atlas resets, frame calls and glyph
- * uploads on the renderer's queue so every reported glyph is uploaded once.
- */
-uint64_t anyone_glyphs_reset(const AnyoneRuntime *rt, uint16_t slots_per_row, uint16_t slot_rows);
-
-/**
- * Call off the main thread. Only Drawn writes cells; BufferTooSmall supplies
- * the required dimensions in out. Unchanged during a synchronized-output
- * hold supplies dimensions only. AtlasFull requires an atlas reset and retry.
- * Invalid pointers or an uninitialized atlas return AnyoneRenderError.
- *
- * # Safety
- * Pass a live runtime or NULL. out and cells are exclusive, aligned,
- * nonoverlapping writable storage; NULL cells is valid with zero capacity.
- * Consume borrowed glyphs on the render queue before the next frame, atlas
- * reset, explicit session close, or runtime free.
- */
-AnyoneRenderResult anyone_render_frame(const AnyoneRuntime *rt,
-                                       uint64_t id,
-                                       AnyoneRenderCell *cells,
-                                       size_t capacity_bytes,
-                                       AnyoneFrame *out);
 
 #endif  /* ANYONE_CORE_H */
