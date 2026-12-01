@@ -106,7 +106,7 @@ fn read_then_transport_error_still_lags_only_the_affected_client() {
         &mut server,
         home.path(),
         uuid(1),
-        "printf x; exec /bin/sleep 30",
+        "trap '' HUP; printf x; : >armed; exec /bin/sleep 30",
     );
     let (_, mut healthy) = add_session(
         &mut server,
@@ -114,8 +114,15 @@ fn read_then_transport_error_still_lags_only_the_affected_client() {
         uuid(2),
         "/bin/stty -echo; printf ready; IFS= read -r line; printf '%s' \"$line\"",
     );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !home.path().join("armed").exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
     let s = server.sessions.get_mut(&uuid(1)).unwrap();
     s.ring.push(&vec![0; CAPACITY]).unwrap();
+    // Only a forced drain (here, close) can now overwrite a full attachment.
+    s.start_close(Instant::now());
     s.fail_after_read = true;
     // Keep this attachment's cursor at the head until a real PTY read
     // advances it: fill the kernel socket buffer before starting the loop.
@@ -147,12 +154,13 @@ fn read_then_transport_error_still_lags_only_the_affected_client() {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             send(&mut healthy, Request::List { request_id: 2 });
-            if matches!(recv(&mut healthy), Message::Sessions { sessions, .. }
+            let response = recv(&mut healthy);
+            if matches!(&response, Message::Sessions { sessions, .. }
                 if sessions.len() == 1 && sessions[0].uuid == uuid(2) && sessions[0].group_alive)
             {
                 break;
             }
-            assert!(Instant::now() < deadline);
+            assert!(Instant::now() < deadline, "{response:?}");
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
