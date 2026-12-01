@@ -41,7 +41,7 @@ if (!pattern.test(header)) {
       '✖ Git 提交信息不符合 Conventional Commits 规范:',
       `  当前首行: "${header}"`,
       '',
-      '  要求格式: <type>(<optional-scope>): <subject> (首行不超过 88 字符，描述简洁明确)',
+      '  要求格式: <type>(<optional-scope>): <subject>（冒号后的描述不超过 72 个字符，以动词开头）',
       `  允许 type: ${ALLOWED_TYPES.join(' | ')}`,
       '  推荐 scope: repo | docs | arch | core | vt | io | session | status | store | ffi | daemon | macos | render | input',
       '',

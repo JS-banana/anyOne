@@ -48,7 +48,7 @@ scripts/check.sh   # M0 建立：以上三条 + swift format lint、swift build/
 
   - `type`：`feat`、`fix`、`docs`、`refactor`、`perf`、`test`、`build`、`ci`、`chore`、`style`、`revert`
   - 推荐 `scope`：`repo`、`docs`、`arch`、`core`、`vt`、`io`、`session`、`status`、`store`、`ffi`、`daemon`、`macos`、`render`、`input`
-  - 首行以动词开头，不超过 72 个字符，末尾不加句号
+  - 冒号后的描述以动词开头，不超过 72 个字符，末尾不加句号
 - 严禁 `--no-verify`。
 
 ### PR 流程
@@ -57,7 +57,7 @@ scripts/check.sh   # M0 建立：以上三条 + swift format lint、swift build/
 
 1. 每张派活单一个分支 `wo/<wo>`，在独立的 worktree 里开发，开发 Agent 只做本地提交。
 2. 主控验收通过后，推送分支并开 PR。PR 正文写明目标、改动范围、验证命令的结果、审查结论和剩余风险。
-3. 用 merge commit 合并，保留原子提交；合并后删除分支，清理 worktree。
+3. CI 的 `check` 是仓库规则要求的必需检查，不通过不能合并。用 merge commit 合并，保留原子提交；合并后删除分支，清理 worktree。
 4. 文档类改动也走 PR。
 
 ### Git hooks
@@ -69,7 +69,7 @@ git config core.hooksPath .githooks
 ```
 
 - `pre-commit`：拦截暂存区里未解决的冲突标记。
-- `commit-msg`：调用 [verify-commit-msg.mjs](scripts/verify-commit-msg.mjs) 校验提交信息首行，有 `bun` 就用 `bun`，否则用 `node`。
+- `commit-msg`：调用 [verify-commit-msg.mjs](scripts/verify-commit-msg.mjs) 校验提交信息首行，有 `bun` 就用 `bun`，否则用 `node`。CI 的 `commits` 任务对 PR 带来的每个提交跑同一个脚本，所以绕过本地 hook 的提交也会被拦下。
 
 ## 4. 架构决策记录（ADR）
 
