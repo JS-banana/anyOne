@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 const TIOCPTYGNAME: c_ulong = 0x4080_7453;
 // Darwin SDK sys/spawn.h; libc 0.2 does not expose SETSID on macOS.
 const POSIX_SPAWN_SETSID: c_int = 0x0400;
-pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(2);
+pub const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
-pub(crate) struct Size {
+pub struct Size {
     pub cols: u16,
     pub rows: u16,
     pub cell_w: u16,
@@ -40,13 +40,13 @@ impl Size {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Exit {
+pub enum Exit {
     Code(i32),
     Signal(i32),
     Unknown,
 }
 
-pub(crate) struct Pty {
+pub struct Pty {
     master: Option<OwnedFd>,
     pid: libc::pid_t,
     exit: Option<Exit>,
@@ -62,7 +62,7 @@ fn cvt(value: c_int) -> io::Result<c_int> {
 }
 
 #[derive(Debug)]
-pub(crate) enum SpawnError {
+pub enum SpawnError {
     Invalid,
     System,
 }
@@ -75,7 +75,7 @@ impl From<io::Error> for SpawnError {
 
 /// Validate filesystem paths and prepare C strings on the calling thread,
 /// before work is handed to the IO thread.
-pub(crate) struct SpawnCommand {
+pub struct SpawnCommand {
     argv: Vec<CString>,
     cwd: CString,
 }
@@ -91,8 +91,9 @@ impl SpawnCommand {
             .map(|s| CString::new(s.as_bytes()))
             .collect::<Result<_, _>>()
             .ok()?;
-        // SAFETY: argv is nonempty and argv[0] is a live C string.
-        if unsafe { libc::access(argv[0].as_ptr(), libc::X_OK) } != 0 {
+        let executable = argv.first()?;
+        // SAFETY: executable is a live NUL-terminated CString.
+        if unsafe { libc::access(executable.as_ptr(), libc::X_OK) } != 0 {
             return None;
         }
         Some(Self {
@@ -141,6 +142,7 @@ fn spawn_child(
     argv: &[CString],
     vars: &[CString],
 ) -> io::Result<libc::pid_t> {
+    let executable = argv.first().ok_or(io::ErrorKind::InvalidInput)?;
     let pointers = |args: &[CString]| {
         args.iter()
             .map(|s| s.as_ptr().cast_mut())
@@ -191,7 +193,7 @@ fn spawn_child(
         ))?;
         spawn_result(libc::posix_spawn(
             &mut pid,
-            argv_ptrs[0],
+            executable.as_ptr(),
             &actions.0,
             &attrs.0,
             argv_ptrs.as_ptr(),
@@ -323,7 +325,7 @@ impl Pty {
 
 /// Driven by process/EOF events and a one-shot timer, not a blocking wait.
 /// When only orphaned group members remain there is no NOTE_EXIT for them.
-pub(crate) struct Closing {
+pub struct Closing {
     deadline: Instant,
     next_signal: c_int,
     retry: Duration,

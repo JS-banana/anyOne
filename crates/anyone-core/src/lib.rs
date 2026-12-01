@@ -1,5 +1,5 @@
 mod env;
 pub mod ffi;
 mod io;
-mod pty;
+use anyoned::pty;
 mod vt;
