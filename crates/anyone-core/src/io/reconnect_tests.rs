@@ -1,3 +1,4 @@
+mod bench;
 mod frames;
 mod redraw;
 
