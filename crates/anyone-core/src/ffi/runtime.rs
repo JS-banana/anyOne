@@ -1,5 +1,6 @@
-use super::{AnyoneStatus, AnyoneText, boundary, result_status};
-use crate::{io, pty};
+use super::{AnyoneStatus, AnyoneText, boundary, input, result_status, runtime};
+use crate::io;
+use anyoned::protocol::Exit;
 use std::{ffi::c_void, ptr};
 
 /// Opaque runtime. Only use a live handle returned by anyone_runtime_new.
@@ -12,6 +13,7 @@ pub enum AnyoneEventKind {
     AnyoneSummary = 2,
     AnyoneRuntimeFailed = 3,
     AnyoneMouseMode = 4,
+    AnyoneDaemonVersionMismatch = 5,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,8 +55,7 @@ pub struct AnyoneEvent {
     pub ignored_status: u64,
     pub dropped_clipboard: u64,
     pub vt_callback_panicked: bool,
-    /// The session's transport failed and the core closed it. Exit still
-    /// describes the reaped process, when available.
+    /// The session's transport failed; its last screen remains available.
     pub io_error: bool,
     /// Only for AnyoneMouseMode: button reporting is active.
     pub mouse_reporting: bool,
@@ -85,6 +86,7 @@ impl ForeignCallback {
                 io::Event::MouseMode(_) => AnyoneEventKind::AnyoneMouseMode,
                 io::Event::Summary(_) => AnyoneEventKind::AnyoneSummary,
                 io::Event::RuntimeFailed => AnyoneEventKind::AnyoneRuntimeFailed,
+                io::Event::DaemonIncompatible => AnyoneEventKind::AnyoneDaemonVersionMismatch,
             },
             id,
             has_program_status: false,
@@ -132,9 +134,9 @@ impl ForeignCallback {
             }
             (payload.exit_kind, payload.exit_value) = match summary.exit {
                 None => (AnyoneExitKind::AnyoneNoExit, 0),
-                Some(pty::Exit::Code(code)) => (AnyoneExitKind::AnyoneExitCode, code),
-                Some(pty::Exit::Signal(sig)) => (AnyoneExitKind::AnyoneExitSignal, sig),
-                Some(pty::Exit::Unknown) => (AnyoneExitKind::AnyoneExitUnknown, 0),
+                Some(Exit::Code(code)) => (AnyoneExitKind::AnyoneExitCode, code),
+                Some(Exit::Signal(sig)) => (AnyoneExitKind::AnyoneExitSignal, sig),
+                Some(Exit::Unknown) => (AnyoneExitKind::AnyoneExitUnknown, 0),
             };
             payload.dropped_replies = summary.dropped_replies;
             payload.ignored_status = summary.ignored_status;
@@ -155,27 +157,60 @@ impl ForeignCallback {
 /// Creates a worker and returns an owned handle, or NULL on failure. A NULL
 /// callback is allowed. Callbacks run on the IO thread; copy all data before
 /// returning. A callback must not block waiting for that thread or unwind.
+/// A nonempty daemon path is absolute UTF-8; an empty path permits replay
+/// and connecting to an existing daemon, but disables launching one.
 ///
 /// # Safety
 /// The callback and its context must be valid on the IO thread until free returns.
+/// When daemon_path_len is nonzero, daemon_path must be readable for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn anyone_runtime_new(
     callback: Option<unsafe extern "C" fn(ctx: *mut c_void, event: *const AnyoneEvent)>,
     ctx: *mut c_void,
+    daemon_path: *const u8,
+    daemon_path_len: usize,
 ) -> *mut AnyoneRuntime {
     boundary(ptr::null_mut(), || {
+        // SAFETY: caller lends the UTF-8 range for this invocation only.
+        let Ok(bytes) = (unsafe { input(daemon_path, daemon_path_len) }) else {
+            return ptr::null_mut();
+        };
+        let executable = if bytes.is_empty() {
+            None
+        } else {
+            let Ok(path) = std::str::from_utf8(bytes) else {
+                return ptr::null_mut();
+            };
+            if !path.starts_with('/') || bytes.contains(&0) {
+                return ptr::null_mut();
+            }
+            Some(path.into())
+        };
         let cb = ForeignCallback {
             function: callback,
             ctx,
         };
-        io::Runtime::new(Box::new(move |id, event| cb.emit(id, event)))
+        io::Runtime::new(Box::new(move |id, event| cb.emit(id, event)), executable)
             .map_or(ptr::null_mut(), |runtime| {
                 Box::into_raw(Box::new(AnyoneRuntime(runtime)))
             })
     })
 }
 
-/// Blocks while closing sessions and joining the IO thread. Do not call on
+/// Request IO shutdown without joining, closing sessions, or freeing the handle.
+/// Can cancel an in-flight spawn from another thread. Still call anyone_runtime_free.
+///
+/// # Safety
+/// Pass a live runtime or NULL and exclude concurrent anyone_runtime_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_runtime_request_stop(rt: *const AnyoneRuntime) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: the caller keeps the runtime live while signaling its worker.
+        result_status(unsafe { runtime(rt) }.map(io::Runtime::request_stop))
+    })
+}
+
+/// Disconnects from the daemon without closing sessions, and joins the IO thread. Do not call on
 /// the main thread. From a callback returns AnyoneWouldBlock without freeing.
 /// NULL is a no-op. Otherwise consumes the handle even on worker failure.
 ///
@@ -199,4 +234,23 @@ pub unsafe extern "C" fn anyone_runtime_free(rt: *mut AnyoneRuntime) -> AnyoneSt
         }
         status
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_new_rejects_invalid_daemon_paths() {
+        let invalid: [&[u8]; 3] = [b"relative/anyoned", b"/tmp/any\0oned", b"/tmp/\xff"];
+        for (path, len) in invalid
+            .map(|path| (path.as_ptr(), path.len()))
+            .into_iter()
+            .chain([(ptr::null(), 1)])
+        {
+            // SAFETY: all nonnull ranges are initialized; the null argument
+            // is explicitly checked before borrowing. No callback is installed.
+            assert!(unsafe { anyone_runtime_new(None, ptr::null_mut(), path, len) }.is_null());
+        }
+    }
 }

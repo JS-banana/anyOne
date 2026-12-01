@@ -9,6 +9,7 @@ if [ ! -f "$root/target/release/libanyone_core.a" ]; then
   echo 'Build the Rust release archive first (or run scripts/check.sh).' >&2
   exit 1
 fi
+cargo build --locked --release --manifest-path "$root/Cargo.toml" --target-dir "$root/target" -p anyoned
 swift build --package-path "$package" --configuration release
 bin=$(swift build --package-path "$package" --configuration release --show-bin-path)
 resources=$bin/anyOne_AnyOneApp.bundle
@@ -26,5 +27,7 @@ if [ ! -f "$app/Contents/Resources/anyOne_AnyOneApp.bundle/Contents/Resources/de
   exit 1
 fi
 install -m 755 "$bin/anyOne" "$app/Contents/MacOS/anyOne"
+install -m 755 "$root/target/release/anyoned" "$app/Contents/MacOS/anyoned"
+codesign --force --sign - "$app/Contents/MacOS/anyoned"
 codesign --force --sign - "$app"
 printf 'Bundled %s\n' "$app"

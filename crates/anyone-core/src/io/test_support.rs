@@ -1,0 +1,277 @@
+//! Isolated homes, embedded servers for tests, and the real binary for lifecycle/benchmarks.
+use super::{Callback, Runtime};
+use anyoned::{
+    protocol::{self, Message, Request},
+    server::{Config, Server, Stop},
+};
+use std::{
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+pub(super) struct Embedded {
+    pub home: TempDir,
+    stop: Arc<Stop>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Embedded {
+    pub fn new() -> Self {
+        let home = temp();
+        let server = Server::open(Config::new(home.path())).unwrap();
+        let stop = Arc::new(Stop::default());
+        let signal = Arc::clone(&stop);
+        let thread = thread::spawn(move || server.serve(Some(&signal)).unwrap());
+        Self {
+            home,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn runtime(&self, callback: Box<Callback>) -> Runtime {
+        Runtime::start(callback, None, Some(self.home.path().into())).unwrap()
+    }
+}
+
+impl Drop for Embedded {
+    fn drop(&mut self) {
+        self.stop.request().unwrap();
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+pub(super) fn temp() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("at.")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+pub(crate) struct Binary {
+    pub path: PathBuf,
+    _build: Option<TempDir>,
+}
+
+impl Binary {
+    pub fn new() -> Self {
+        // Cargo provides the variable to the binary's package, but not to
+        // dependency consumers. Workspace tests also build the sibling bin.
+        let profile = Path::new(env!("OUT_DIR")).ancestors().nth(3).unwrap();
+        if let Some(path) = std::env::var_os("CARGO_BIN_EXE_anyoned")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let path = profile.join("anyoned");
+                path.is_file().then_some(path)
+            })
+        {
+            return Self { path, _build: None };
+        }
+        // A standalone `cargo test -p anyone-core` may not have built it.
+        // An independent build dir avoids contention with the outer Cargo.
+        let build = temp();
+        let mut command = Command::new(env!("CARGO"));
+        command
+            .args(["build", "--locked", "-q", "-p", "anyoned", "--target-dir"])
+            .arg(build.path())
+            .current_dir(env!("CARGO_MANIFEST_DIR"));
+        let profile_name = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            command.arg("--release");
+            "release"
+        };
+        assert!(command.status().unwrap().success());
+        let path = build.path().join(profile_name).join("anyoned");
+        assert!(path.is_file());
+        Self {
+            path,
+            _build: Some(build),
+        }
+    }
+}
+
+pub(crate) struct RealDaemon {
+    home: TempDir,
+    binary: Binary,
+}
+
+impl RealDaemon {
+    pub fn new() -> Self {
+        Self {
+            home: temp(),
+            binary: Binary::new(),
+        }
+    }
+
+    pub fn home(&self) -> &Path {
+        self.home.path()
+    }
+
+    pub fn runtime(&self, callback: Box<Callback>) -> Runtime {
+        Runtime::start(
+            callback,
+            Some(self.binary.path.clone()),
+            Some(self.home().into()),
+        )
+        .unwrap()
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.peer().unwrap().1
+    }
+
+    fn peer(&self) -> Option<(UnixStream, i32)> {
+        let mut socket = UnixStream::connect(self.home().join("run/anyoned.sock")).ok()?;
+        let timeout = Some(Duration::from_millis(250));
+        socket.set_read_timeout(timeout).ok()?;
+        socket.set_write_timeout(timeout).ok()?;
+        send(
+            &mut socket,
+            Request::Hello {
+                request_id: 1,
+                protocol: protocol::VERSION,
+                client_version: "core lifecycle test".into(),
+            },
+        )
+        .ok()?;
+        let Message::Hello {
+            request_id: 1,
+            pid,
+            protocol: protocol::VERSION,
+            ..
+        } = recv(&mut socket).ok()?
+        else {
+            return None;
+        };
+        (pid > 1 && pid != std::process::id() as i32).then_some((socket, pid))
+    }
+}
+
+impl Drop for RealDaemon {
+    fn drop(&mut self) {
+        if let Some((_, pid)) = self.peer() {
+            // SAFETY: this is the real daemon started in our exclusive temp home.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            let socket = self.home().join("run/anyoned.sock");
+            eventually(|| !socket.exists());
+        }
+    }
+}
+
+#[track_caller]
+pub(super) fn eventually(mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !done() {
+        assert!(Instant::now() < deadline, "condition did not become true");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn send(socket: &mut UnixStream, request: Request) -> std::io::Result<()> {
+    socket.write_all(&request.encode()?)
+}
+
+pub(super) fn recv(socket: &mut UnixStream) -> std::io::Result<Message> {
+    let mut prefix = [0; 4];
+    socket.read_exact(&mut prefix)?;
+    let mut frame = vec![0; 4 + protocol::frame_len(prefix)?];
+    frame[..4].copy_from_slice(&prefix);
+    socket.read_exact(&mut frame[4..])?;
+    Message::decode(&frame)
+}
+
+#[test]
+fn concurrent_cold_spawns_share_the_daemon_that_wins_the_lock() {
+    use super::Spawn;
+    use anyoned::protocol::{Size, Uuid};
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+        sync::Barrier,
+    };
+
+    let daemon = RealDaemon::new();
+    let home = daemon.home();
+    symlink(&daemon.binary.path, home.join("real-anyoned")).unwrap();
+    // Ensure both runtimes actually launch. Start the second binary only
+    // after the first binds, so the loser exits with a reachable winner.
+    let [first, second] = [
+        ("first", ":", r#"[ -f "$ANYONE_HOME/second-attempt" ]"#),
+        (
+            "second",
+            r#": > "$ANYONE_HOME/second-attempt""#,
+            r#"[ -S "$ANYONE_HOME/run/anyoned.sock" ]"#,
+        ),
+    ]
+    .map(|(name, announce, ready)| {
+        let path = home.join(name);
+        fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+{announce}
+i=0
+while ! {ready}; do
+    i=$((i + 1))
+    [ "$i" -lt 200 ] || exit 2
+    /bin/sleep .01
+done
+exec "$ANYONE_HOME/real-anyoned"
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        Runtime::start(Box::new(|_, _| {}), Some(path), Some(home.into())).unwrap()
+    });
+    assert!(!home.join("run/anyoned.sock").exists());
+    let ready = Barrier::new(3);
+    let spawn = |runtime: &Runtime| {
+        ready.wait();
+        runtime
+            .spawn(Spawn {
+                argv: vec!["/usr/bin/true".into()],
+                cwd: home.into(),
+                size: Size {
+                    cols: 80,
+                    rows: 24,
+                    cell_w: 8,
+                    cell_h: 16,
+                },
+            })
+            .unwrap()
+            .uuid
+    };
+    let uuids = thread::scope(|scope| {
+        let a = scope.spawn(|| spawn(&first));
+        let b = scope.spawn(|| spawn(&second));
+        ready.wait();
+        [a.join().unwrap(), b.join().unwrap()].map(|uuid| Uuid::new(uuid).unwrap())
+    });
+    let log = home.join("run/anyoned.start.log");
+    eventually(|| {
+        fs::read_to_string(&log).is_ok_and(|log| log.contains("anyoned lock is already held"))
+    });
+    let (mut socket, _) = daemon.peer().unwrap();
+    send(&mut socket, Request::List { request_id: 2 }).unwrap();
+    let Message::Sessions {
+        request_id: 2,
+        sessions,
+    } = recv(&mut socket).unwrap()
+    else {
+        panic!("expected both sessions from the same daemon");
+    };
+    assert_eq!(sessions.len(), uuids.len());
+    assert!(
+        uuids
+            .iter()
+            .all(|uuid| sessions.iter().any(|session| session.uuid == *uuid))
+    );
+}

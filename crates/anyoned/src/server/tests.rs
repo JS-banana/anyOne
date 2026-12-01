@@ -32,7 +32,7 @@ fn uuid(n: u8) -> Uuid {
     Uuid::new(bytes).unwrap()
 }
 
-fn add_session(server: &mut Server, home: &Path, uuid: Uuid, script: &str) -> (usize, UnixStream) {
+fn client_pair(server: &mut Server) -> (usize, Client, UnixStream) {
     let (socket, peer) = UnixStream::pair().unwrap();
     socket.set_nonblocking(true).unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(10)))
@@ -52,6 +52,11 @@ fn add_session(server: &mut Server, home: &Path, uuid: Uuid, script: &str) -> (u
         .unwrap();
     let mut client = Client::new(socket);
     client.handshake = Handshake::Compatible;
+    (id, client, peer)
+}
+
+fn add_session(server: &mut Server, home: &Path, uuid: Uuid, script: &str) -> (usize, UnixStream) {
+    let (id, mut client, peer) = client_pair(server);
     server.request(
         id,
         &mut client,
@@ -72,6 +77,24 @@ fn add_session(server: &mut Server, home: &Path, uuid: Uuid, script: &str) -> (u
     assert!(server.sessions.contains_key(&uuid));
     server.clients.insert(id, client);
     (id, peer)
+}
+
+fn fill_socket(socket: &mut UnixStream) -> u64 {
+    let mut filled = 0;
+    let zeros = [0; 4096];
+    for data in [&zeros[..], &zeros[..1]] {
+        loop {
+            match socket.write(data) {
+                Ok(n) => {
+                    assert!(n > 0);
+                    filled += n as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("fill socket: {error}"),
+            }
+        }
+    }
+    filled
 }
 
 fn send(socket: &mut UnixStream, request: Request) {
@@ -106,7 +129,7 @@ fn read_then_transport_error_still_lags_only_the_affected_client() {
         &mut server,
         home.path(),
         uuid(1),
-        "printf x; exec /bin/sleep 30",
+        "trap '' HUP; printf x; : >armed; exec /bin/sleep 30",
     );
     let (_, mut healthy) = add_session(
         &mut server,
@@ -114,26 +137,19 @@ fn read_then_transport_error_still_lags_only_the_affected_client() {
         uuid(2),
         "/bin/stty -echo; printf ready; IFS= read -r line; printf '%s' \"$line\"",
     );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !home.path().join("armed").exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
     let s = server.sessions.get_mut(&uuid(1)).unwrap();
     s.ring.push(&vec![0; CAPACITY]).unwrap();
+    // Only a forced drain (here, close) can now overwrite a full attachment.
+    s.start_close(Instant::now());
     s.fail_after_read = true;
     // Keep this attachment's cursor at the head until a real PTY read
     // advances it: fill the kernel socket buffer before starting the loop.
-    let mut remaining = 0;
-    let socket = &mut server.clients.get_mut(&slow_id).unwrap().socket;
-    let zeros = [0; 4096];
-    for data in [&zeros[..], &zeros[..1]] {
-        loop {
-            match socket.write(data) {
-                Ok(n) => {
-                    assert!(n > 0);
-                    remaining += n as u64;
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => panic!("fill socket: {error}"),
-            }
-        }
-    }
+    let remaining = fill_socket(&mut server.clients.get_mut(&slow_id).unwrap().socket);
     let stop = Stop::default();
     thread::scope(|scope| {
         let worker = scope.spawn(|| server.serve(Some(&stop)).unwrap());
@@ -147,12 +163,13 @@ fn read_then_transport_error_still_lags_only_the_affected_client() {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             send(&mut healthy, Request::List { request_id: 2 });
-            if matches!(recv(&mut healthy), Message::Sessions { sessions, .. }
+            let response = recv(&mut healthy);
+            if matches!(&response, Message::Sessions { sessions, .. }
                 if sessions.len() == 1 && sessions[0].uuid == uuid(2) && sessions[0].group_alive)
             {
                 break;
             }
-            assert!(Instant::now() < deadline);
+            assert!(Instant::now() < deadline, "{response:?}");
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
@@ -190,6 +207,138 @@ fn read_then_transport_error_still_lags_only_the_affected_client() {
                 exit: Exit::Code(0)
             }
         );
+        stop.request().unwrap();
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn backpressure_root_exit_while_paused_delivers_the_tail_before_exit() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let config = Config::new(home.path());
+    let socket_path = config.socket_path().unwrap();
+    let mut server = Server::open(config).unwrap();
+    let uuid = uuid(1);
+    let paused = session::PAUSE_READ_AT;
+    let end = paused + 4;
+    let script = format!(
+        r#"
+        /bin/stty -opost
+        (
+            trap '' HUP
+            : >holder
+            while [ ! -f release ]; do /bin/sleep .02; done
+        ) &
+        while [ ! -f holder ]; do /bin/sleep .02; done
+        /bin/dd if=/dev/zero bs={paused} count=1 2>/dev/null || exit 2
+        while [ ! -f finish ]; do /bin/sleep .02; done
+        printf tail
+        exit 7
+    "#
+    );
+    // Darwin can wait for pending controlling-terminal output before it
+    // delivers NOTE_EXIT for a session leader. Give this fixture its own
+    // process group without making it a session leader, so the real
+    // NOTE_EXIT arrives with the footer still pending in the PTY.
+    let size = Size {
+        cols: 80,
+        rows: 24,
+        cell_w: 8,
+        cell_h: 16,
+    };
+    let argv = vec!["/bin/sh".into(), "-c".into(), script.into()];
+    let command = SpawnCommand::prepare(&argv, home.path())
+        .unwrap()
+        .without_session_leadership();
+    let pty = Pty::spawn(command, pty_size(size), &[]).unwrap();
+    let id = server.allocate_id().unwrap();
+    let mut session = Session::new(id, pty, size, &server.queue, server.close_grace).unwrap();
+    let (owner, mut client, mut peer) = client_pair(&mut server);
+    let filled = fill_socket(&mut client.socket);
+    client.attach(uuid, 0);
+    session.owner = Some(owner);
+    server.clients.insert(owner, client);
+    server.session_ids.insert(id, uuid);
+    server.sessions.insert(uuid, session);
+    // Fill and pause the read window before permitting the child to write
+    // its four-byte footer and exit. The owner still isn't reading.
+    let mut buf = [0; MAX_DATA];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.sessions[&uuid].ring.tail() < paused {
+        server.session(uuid).unwrap().read_ready = true;
+        server.service_sessions(&mut buf, Instant::now());
+        assert!(
+            Instant::now() < deadline,
+            "PTY did not fill the read window"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(server.sessions[&uuid].read_can_resume(|| None));
+    let mut observer = UnixStream::connect(socket_path).unwrap();
+    observer
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| server.serve(Some(&stop)).unwrap());
+        let _stop_on_failure = StopOnDrop(&stop);
+        send(
+            &mut observer,
+            Request::Hello {
+                request_id: 1,
+                protocol: protocol::VERSION,
+                client_version: "test".into(),
+            },
+        );
+        assert!(matches!(recv(&mut observer), Message::Hello { .. }));
+        std::fs::write(home.path().join("finish"), []).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            send(&mut observer, Request::List { request_id: 2 });
+            let reply = recv(&mut observer);
+            if let Message::Sessions { sessions, .. } = &reply
+                && sessions.len() == 1
+                && sessions[0].exit == Some(Exit::Code(7))
+            {
+                assert!(sessions[0].group_alive, "holder must keep the slave open");
+                assert_eq!((sessions[0].head, sessions[0].tail), (0, end));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "root exit not recorded while paused: {reply:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            io::copy(&mut Read::by_ref(&mut peer).take(filled), &mut io::sink()).unwrap(),
+            filled
+        );
+        let mut output = Vec::new();
+        loop {
+            match recv(&mut peer) {
+                Message::Output {
+                    uuid: actual,
+                    offset,
+                    bytes,
+                } => {
+                    assert_eq!((actual, offset), (uuid, output.len() as u64));
+                    output.extend(bytes);
+                }
+                Message::Exit {
+                    uuid: actual,
+                    exit: Exit::Code(7),
+                } => {
+                    assert_eq!(actual, uuid);
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(output.len(), end as usize);
+        assert!(output[..output.len() - 4].iter().all(|&b| b == 0));
+        assert!(output.ends_with(b"tail"));
+        std::fs::write(home.path().join("release"), []).unwrap();
         stop.request().unwrap();
         worker.join().unwrap();
     });

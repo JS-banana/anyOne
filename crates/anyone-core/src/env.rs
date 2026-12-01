@@ -358,13 +358,9 @@ fn write_cache(home: &Path, cache: &Cache) -> Result<(), Error> {
     .map_err(|_| Error::CacheWrite)
 }
 
-pub(super) fn launch_environment(session_uuid: &str) -> Variables {
-    let mut vars = clean(
-        home()
-            .ok()
-            .and_then(|dir| read_cache(&dir))
-            .map_or_else(|| env::vars_os().collect(), |cache| cache.variables),
-    );
+pub(super) fn launch_environment(home: &Path, session_uuid: &str) -> Variables {
+    let mut vars =
+        clean(read_cache(home).map_or_else(|| env::vars_os().collect(), |cache| cache.variables));
     let overrides = [
         ("TERM", "xterm-256color"),
         ("COLORTERM", "truecolor"),

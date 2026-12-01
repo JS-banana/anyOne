@@ -6,6 +6,7 @@ mod pointer;
 mod support;
 
 use anyone_core::ffi::*;
+use anyoned::protocol::{Message, Request};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -13,7 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::ptr;
 use std::time::{Duration, Instant};
-use support::{Runtime, deadline};
+use support::{Runtime, deadline, peer};
 
 fn main() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -49,6 +50,12 @@ fn main() {
             0
         );
     }
+    let server = anyoned::server::Server::open(anyoned::server::Config::new(home.path())).unwrap();
+    let stop = std::sync::Arc::new(anyoned::server::Stop::default());
+    let worker = std::thread::spawn({
+        let stop = stop.clone();
+        move || server.serve(Some(&stop)).unwrap()
+    });
     deadline("ffi_and_reentry", ffi_and_reentry);
     deadline("terminal_environment_and_signals", || {
         terminal_environment_and_signals(home.path())
@@ -74,7 +81,9 @@ fn main() {
         "osc52_summary_accepts_only_standard_clipboard",
         osc52_summary_accepts_only_standard_clipboard,
     );
-    deadline("fd_lifetime_and_shutdown", fd_lifetime_and_shutdown);
+    deadline("fd_lifetime_and_shutdown", || {
+        fd_lifetime_and_shutdown(home.path());
+    });
     deadline("replay_through_abi", replay_through_abi);
     deadline(
         "render_rejects_invalid_abi_arguments",
@@ -104,6 +113,8 @@ fn main() {
         "rejects_invalid_pointer_input",
         pointer::rejects_invalid_pointer_input,
     );
+    stop.request().unwrap();
+    worker.join().unwrap();
     println!("session integration: 23 passed");
 }
 
@@ -182,7 +193,7 @@ fn ffi_and_reentry() {
             AnyoneInvalidArgument
         );
         assert_eq!(anyone_runtime_free(ptr::null_mut()), AnyoneOk);
-        let without_callback = anyone_runtime_new(None, ptr::null_mut());
+        let without_callback = anyone_runtime_new(None, ptr::null_mut(), ptr::null(), 0);
         assert!(!without_callback.is_null());
         assert_eq!(anyone_runtime_free(without_callback), AnyoneOk);
     }
@@ -379,13 +390,27 @@ fn reports_exit_while_nohup_retains_slave() {
     assert_eq!(rt.write(id, b""), AnyoneStatus::AnyoneNotRunning);
     assert_eq!(rt.close(id), AnyoneStatus::AnyoneOk);
     drop(rt);
-    // SAFETY: pgid is the positive leader PID from the test shell. Signal
-    // zero checks whether the group still exists without sending a signal.
-    assert_eq!(unsafe { libc::kill(-pgid, 0) }, -1);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
+    // Free only disconnects. The explicitly requested close is executed
+    // asynchronously by the daemon, including escalation for nohup children.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // SAFETY: pgid is the test shell's group; signal 0 only probes it.
+        if unsafe { libc::kill(-pgid, 0) } == -1 {
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::ESRCH) => break,
+                // Darwin can briefly return EPERM during orphan teardown.
+                // Like the daemon, keep waiting for actual group disappearance.
+                Some(libc::EPERM) => (),
+                _ => panic!("group existence probe failed: {error}"),
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "explicit close did not clear the group"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn backpressure_and_fairness() {
@@ -744,25 +769,14 @@ fn fd_count() -> usize {
     std::fs::read_dir("/dev/fd").unwrap().count()
 }
 
-fn fd_lifetime_and_shutdown() {
+fn fd_lifetime_and_shutdown(home: &Path) {
+    let mut observer = peer::Peer::connect(home);
     let baseline = fd_count();
     let rt = Runtime::new(false);
     for _ in 0..20 {
         let id = rt.shell("exit 0");
         assert_eq!(rt.exited(id).value, 0);
         assert_eq!(rt.close(id), AnyoneStatus::AnyoneOk);
-    }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let open = fd_count();
-        if open == baseline + 1 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "only kqueue should remain open; baseline={baseline}, open={open}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
     }
     let mut not_executable = tempfile::NamedTempFile::new_in("/tmp").unwrap();
     not_executable
@@ -788,8 +802,30 @@ fn fd_lifetime_and_shutdown() {
         assert_ne!(event.thread, 0);
     }
     drop(rt);
+    let sessions = observer.list();
+    for &pid in &pids {
+        let session = sessions.iter().find(|session| session.pid == pid).unwrap();
+        assert!(session.group_alive && session.exit.is_none());
+        observer.send(Request::Close {
+            request_id: 3,
+            uuid: session.uuid,
+        });
+        assert_eq!(observer.recv(), Message::Ok { request_id: 3 });
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let sessions = observer.list();
+        if sessions.iter().all(|s| !pids.contains(&s.pid)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "close did not retire test sessions"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     for pid in pids {
         assert_reaped(pid);
     }
-    assert_eq!(fd_count(), baseline);
+    assert!(fd_count() <= baseline);
 }

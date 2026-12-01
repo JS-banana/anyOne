@@ -41,6 +41,14 @@ pub struct Size {
     pub cell_h: u16,
 }
 
+impl Size {
+    /// A nonempty grid and cell size whose pixel dimensions fit Darwin winsize.
+    pub fn valid(self) -> bool {
+        self.cols.checked_mul(self.cell_w).is_some_and(|w| w > 0)
+            && self.rows.checked_mul(self.cell_h).is_some_and(|h| h > 0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
     Code(i32),

@@ -1,6 +1,7 @@
 import CAnyoneCore
 import Metal
 import QuartzCore
+import os
 
 struct TerminalSurfaceSize: Equatable, Sendable {
   let width: Int
@@ -26,8 +27,7 @@ struct DrawableSource: @unchecked Sendable {
 final class LiveTerminal: @unchecked Sendable {
   // While live, only the serial queue accesses State. The main thread
   // receives a separate immutable input handle (no renderer/VT access).
-  // At deinit the state's last
-  // owner is transferred to the queue solely to close and release it.
+  // At deinit the state's last owner is transferred to the queue for release.
   private struct State: @unchecked Sendable {
     let runtime: TerminalRuntime
     let renderer: TerminalRenderer
@@ -42,16 +42,24 @@ final class LiveTerminal: @unchecked Sendable {
     label: "anyone.render", qos: .utility, autoreleaseFrequency: .workItem)
   private var state: State?
 
+  // The render queue may be blocked in spawn. Expose only that runtime so
+  // stop can request cancellation without racing its ARC-owned handle.
+  private struct Startup: Sendable {
+    var stopping = false
+    var runtime: TerminalRuntime?
+  }
+  private let startup = OSAllocatedUnfairLock(initialState: Startup())
+
   deinit {
     if let state = self.state {
       self.state = nil
-      queue.async { state.close() }
+      queue.async { withExtendedLifetime(state) {} }
     }
   }
 
   func start(
     _ argv: [String], cwd: String?, size: TerminalSurfaceSize, visible: Bool,
-    events: TerminalEvents,
+    events: TerminalEvents, daemonURL: URL?,
     atlasLimits: TerminalRenderer.AtlasLimits,
     done: @escaping @MainActor @Sendable (((any MTLDevice), TerminalInputSession)?) -> Void
   ) {
@@ -61,7 +69,14 @@ final class LiveTerminal: @unchecked Sendable {
         let renderer = try TerminalRenderer(atlasLimits: atlasLimits)
         let fonts = TerminalFonts(scale: size.scale)
         let grid = size.grid(fonts.metrics)
-        let runtime = try TerminalRuntime(events: events)
+        let runtime = try TerminalRuntime(events: events, daemonURL: daemonURL)
+        let mayStart = self.startup.withLock {
+          guard !$0.stopping else { return false }
+          $0.runtime = runtime
+          return true
+        }
+        guard mayStart else { throw TerminalSessionError.runtime }
+        defer { self.startup.withLock { $0.runtime = nil } }
         let id = try runtime.spawn(argv, cwd: cwd, grid: grid, metrics: fonts.metrics)
         if visible { _ = anyone_session_set_visible(runtime.raw, id, true) }
         self.state = State(
@@ -121,10 +136,29 @@ final class LiveTerminal: @unchecked Sendable {
     }
   }
 
-  func stop(done: @escaping @MainActor @Sendable () -> Void) {
+  func stop(closeSession: Bool = false, done: @escaping @MainActor @Sendable () -> Void) {
+    let startupStop = DispatchGroup()
+    if !closeSession {
+      let starting = startup.withLock {
+        $0.stopping = true
+        return $0.runtime != nil
+      }
+      if starting {
+        startupStop.enter()
+        DispatchQueue.global(qos: .utility).async {
+          var runtime = self.startup.withLock { $0.runtime }
+          runtime?.requestStop()
+          // The background reference may be the last owner. Release it
+          // (including Rust's IO join) before unblocking the render queue.
+          runtime = nil
+          startupStop.leave()
+        }
+      }
+    }
     queue.async {
-      self.state?.close()
-      self.state = nil  // Joins IO after closing the process group.
+      startupStop.wait()
+      if closeSession { self.state?.close() }
+      self.state = nil  // Joins IO and disconnects; normal App exit keeps the session.
       DispatchQueue.main.async { done() }
     }
   }

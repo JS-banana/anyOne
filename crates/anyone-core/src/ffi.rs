@@ -45,6 +45,7 @@ pub enum AnyoneStatus {
     AnyoneSystemError = 7,
     AnyoneUnsafe = 8,
     AnyoneSelectionTooLarge = 9,
+    AnyoneDaemonIncompatible = 10,
 }
 
 impl From<io::Error> for AnyoneStatus {
@@ -60,6 +61,7 @@ impl From<io::Error> for AnyoneStatus {
             System => Self::AnyoneSystemError,
             Unsafe => Self::AnyoneUnsafe,
             SelectionTooLarge => Self::AnyoneSelectionTooLarge,
+            DaemonIncompatible => Self::AnyoneDaemonIncompatible,
         }
     }
 }

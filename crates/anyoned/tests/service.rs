@@ -1,3 +1,5 @@
+#[path = "service/backpressure.rs"]
+mod backpressure;
 #[path = "service/bench.rs"]
 mod bench;
 #[path = "service/lifecycle.rs"]
@@ -469,60 +471,6 @@ fn fills_ring_without_any_client_and_replays_truncated_history() {
             exit: Exit::Code(7)
         }
     );
-}
-
-#[test]
-fn slow_client_gets_lagged_at_first_missing_offset() {
-    let daemon = Daemon::new();
-    let id = uuid(7);
-    let mut slow = daemon.client();
-    slow.spawn(daemon.home(), id, FLOOD);
-    assert_eq!(slow.output(id, 0, 4), b"boot");
-    fs::write(daemon.home().join("go"), []).unwrap();
-    let mut fast = daemon.client();
-    let distinct = uuid(8);
-    fast.spawn(daemon.home(), distinct, "printf fast");
-    assert_eq!(fast.output(distinct, 0, 4), b"fast");
-    assert_eq!(
-        fast.recv(),
-        Message::Exit {
-            uuid: distinct,
-            exit: Exit::Code(0)
-        }
-    );
-    eventually(|| daemon.home().join("done").is_file());
-    eventually(|| fast.list().iter().any(|s| s.uuid == id && s.exit.is_some()));
-    let mut next = 4;
-    loop {
-        match slow.recv() {
-            Message::Output {
-                uuid,
-                offset,
-                bytes,
-            } => {
-                assert_eq!((uuid, offset), (id, next));
-                next += bytes.len() as u64;
-            }
-            Message::Lagged { uuid, at } => {
-                assert_eq!((uuid, at), (id, next));
-                break;
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-    slow.send(Request::Attach {
-        request_id: 7,
-        uuid: id,
-        from: next,
-    });
-    assert!(matches!(
-        slow.recv(),
-        Message::Attached {
-            request_id: 7,
-            truncated: true,
-            ..
-        }
-    ));
 }
 
 fn hup_writer(blocks: usize) -> String {

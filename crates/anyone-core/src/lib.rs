@@ -2,7 +2,6 @@ mod env;
 pub mod ffi;
 pub mod git;
 mod io;
-use anyoned::pty;
 pub mod store;
 mod vt;
 

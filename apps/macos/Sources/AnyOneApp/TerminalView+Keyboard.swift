@@ -95,7 +95,7 @@ extension TerminalView {
       pressedKeys.removeAll(keepingCapacity: true)
       discardComposition()
     }
-    sendInput(.focus(focused))
+    if acceptsWrites { sendInput(.focus(focused)) }
     wake()
   }
 
@@ -104,7 +104,7 @@ extension TerminalView {
   }
 
   func handleKeyDown(_ event: NSEvent, interpret: (NSEvent) -> Void) {
-    guard !event.modifierFlags.contains(.command) else { return }
+    guard acceptsWrites, !event.modifierFlags.contains(.command) else { return }
     let hasPreedit = hasMarkedText()
     // With no composition to protect, an Alt shortcut must not become a
     // plain letter or punctuation event in the current input method.
@@ -147,7 +147,7 @@ extension TerminalView {
 
   override func flagsChanged(with event: NSEvent) {
     setPointerShift(event.modifierFlags.contains(.shift))
-    guard let action = TerminalKey.modifierAction(event) else { return }
+    guard acceptsWrites, let action = TerminalKey.modifierAction(event) else { return }
     if action == UInt32(ANYONE_KEY_RELEASE) {
       releaseKey(with: event)
     } else if !event.modifierFlags.contains(.command), pressedKeys[event.keyCode] == nil {
@@ -171,7 +171,7 @@ extension TerminalView: @preconcurrency NSTextInputClient {
   func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
 
   func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-    guard let text = Self.inputString(string) else { return }
+    guard acceptsWrites, let text = Self.inputString(string) else { return }
     if text.isEmpty {
       clearMarkedText()
     } else {
@@ -198,7 +198,7 @@ extension TerminalView: @preconcurrency NSTextInputClient {
   }
 
   func insertText(_ string: Any, replacementRange: NSRange) {
-    guard let text = Self.inputString(string) else { return }
+    guard acceptsWrites, let text = Self.inputString(string) else { return }
     clearMarkedText()
     guard !text.isEmpty else { return }
     if interpreting != nil {
