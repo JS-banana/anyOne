@@ -173,6 +173,8 @@ unsafe fn paste_paths(
                 if path.len > io::PASTE_TEXT_LIMIT - quoted.len() {
                     return Err(io::Error::QueueFull);
                 }
+                // SAFETY: the caller keeps each entry's nonempty byte range
+                // initialized and readable for this call, without mutation.
                 let path = unsafe { utf8(path)? };
                 if path.is_empty() || path.contains('\0') {
                     return Err(io::Error::Invalid);
@@ -310,6 +312,8 @@ mod tests {
             }
             let start = std::time::Instant::now();
             assert_eq!(
+                // SAFETY: rt owns the live worker; key is on the stack and
+                // both of its byte ranges borrow static strings.
                 unsafe { anyone_session_key(&rt, id, &key) },
                 AnyoneStatus::AnyoneOk
             );

@@ -102,6 +102,8 @@ fn kevent_failure_is_session_local() {
     // by the atlas until the next frame or runtime free.
     let text = unsafe { (*frame.missing).text };
     assert_eq!(
+        // SAFETY: the atlas also owns the immutable bytes named by text;
+        // no other frame has been rendered and rt still owns the atlas.
         unsafe { std::slice::from_raw_parts(text.ptr, text.len) },
         b"Z"
     );
@@ -303,8 +305,9 @@ fn invalid_spawn_is_rejected_before_dispatch() {
 }
 
 fn assert_child_reaped(pid: libc::pid_t) {
-    // SAFETY: no status buffer is needed to observe ECHILD after reaping.
     assert_eq!(
+        // SAFETY: this is the spawned child's PID. waitpid accepts NULL
+        // status when we only need to check for ECHILD after reaping.
         unsafe { libc::waitpid(pid, ptr::null_mut(), libc::WNOHANG) },
         -1
     );

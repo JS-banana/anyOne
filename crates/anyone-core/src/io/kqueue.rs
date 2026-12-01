@@ -39,6 +39,7 @@ impl Queue {
             return Err(io::Error::last_os_error());
         }
         let queue = Self {
+            // SAFETY: kqueue succeeded; fd is fresh and this is its sole owner.
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             #[cfg(test)]
             fail_add: Default::default(),

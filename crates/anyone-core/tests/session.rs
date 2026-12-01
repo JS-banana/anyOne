@@ -232,11 +232,14 @@ fn terminal_environment_and_signals(cwd: &Path) {
     assert_eq!(fields[0], pid.to_string());
     assert_eq!(fields[1], pid.to_string());
     // Darwin ps "sess" is a masked kernel address, not a SID.
+    // SAFETY: pid is the positive PID reported by the running test child.
     assert_eq!(unsafe { libc::getsid(pid) }, pid);
     assert_eq!(fields[3].trim_start_matches('0'), "");
     assert_eq!(fields[4], pid.to_string()); // child's own foreground group
     // Darwin ps has no sigignore keyword: test inherited SIG_IGN reset by
     // observing a normally fatal SIGPIPE terminate this child after exec.
+    // SAFETY: the ready event identifies our live test child; its positive
+    // PID addresses only that child, not a group or the whole system.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGPIPE) }, 0);
     let exit = rt.exited(result.id);
     assert_eq!(
@@ -251,8 +254,10 @@ fn spawn_does_not_inherit_host_fd() {
     // SAFETY: open returns a new fd; no O_CLOEXEC was requested.
     let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
     assert!(fd > 2);
+    // SAFETY: open succeeded and no other owner has taken this descriptor.
     let host_only = unsafe { OwnedFd::from_raw_fd(fd) };
     assert_eq!(
+        // SAFETY: host_only keeps the descriptor open; F_GETFD has no third argument.
         unsafe { libc::fcntl(host_only.as_raw_fd(), libc::F_GETFD) },
         0
     );
@@ -280,6 +285,7 @@ fn input_resize_and_winch() {
     );
     rt.until(|ev| ev.id == id && ev.title == "ready");
     assert_eq!(
+        // SAFETY: rt keeps its live handle for the call; the dimensions are values.
         unsafe { anyone_session_resize(rt.raw, id, 100, 41, 9, 17) },
         AnyoneOk
     );
@@ -356,6 +362,8 @@ fn reports_exit_while_nohup_retains_slave() {
     assert_eq!(rt.write(id, b""), AnyoneStatus::AnyoneNotRunning);
     assert_eq!(rt.close(id), AnyoneStatus::AnyoneOk);
     drop(rt);
+    // SAFETY: pgid is the positive leader PID from the test shell. Signal
+    // zero checks whether the group still exists without sending a signal.
     assert_eq!(unsafe { libc::kill(-pgid, 0) }, -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
@@ -601,6 +609,8 @@ fn replay_through_abi() {
     bytes.extend_from_slice(b"\x1b[6n\x1b[c\x1b]10;?\x07head");
     bytes.resize(128 * 1024 + 1, 0);
     bytes.extend_from_slice(b"\r\ntail");
+    // SAFETY: rt and bytes are live; replay copies the initialized byte
+    // range before the test modifies it.
     let id = unsafe { anyone_session_replay(rt.raw, bytes.as_ptr(), bytes.len(), 12, 2, 8, 16) };
     assert_ne!(id, 0);
     bytes.fill(b'!'); // Replay owns its copy by now.
@@ -614,6 +624,10 @@ fn replay_through_abi() {
     let mut cells = [std::mem::MaybeUninit::<AnyoneRenderCell>::uninit(); 24];
     let capacity = std::mem::size_of_val(&cells);
     let cells = cells.as_mut_ptr().cast::<AnyoneRenderCell>();
+    // SAFETY: rt owns the handle and this thread serializes rendering and
+    // resets. cells and frame are separate, exclusive stack allocations;
+    // capacity is the array's byte size. NULL cells with zero capacity and
+    // NULL replay bytes are handled before any dereference.
     unsafe {
         assert_eq!(anyone_glyphs_reset(rt.raw, 16, 2), 1);
         assert_eq!(
@@ -648,12 +662,16 @@ fn replay_through_abi() {
 fn render_rejects_invalid_abi_arguments() {
     use AnyoneRenderResult::*;
     let rt = Runtime::new(false);
+    // SAFETY: rt is live and replay accepts NULL bytes with length zero.
     let id = unsafe { anyone_session_replay(rt.raw, ptr::null(), 0, 1, 1, 8, 16) };
     assert_ne!(id, 0);
     let mut frame = AnyoneFrame::default();
     let mut cells = [AnyoneRenderCell::default(); 2];
     let capacity = std::mem::size_of::<AnyoneRenderCell>();
     let cells = cells.as_mut_ptr();
+    // SAFETY: the live handle and writable stack outputs are used on this
+    // thread only. The deliberately NULL or misaligned arguments are
+    // rejected by the ABI checks before they can be dereferenced.
     unsafe {
         assert_eq!(
             anyone_render_frame(rt.raw, id, cells, capacity, &mut frame),
@@ -694,6 +712,8 @@ fn render_rejects_invalid_abi_arguments() {
 
 fn assert_reaped(pid: libc::pid_t) {
     assert_eq!(
+        // SAFETY: pid names the test child; waitpid allows NULL status
+        // when we only need to observe ECHILD after reaping.
         unsafe { libc::waitpid(pid, ptr::null_mut(), libc::WNOHANG) },
         -1
     );

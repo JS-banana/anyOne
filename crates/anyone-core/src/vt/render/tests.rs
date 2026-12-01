@@ -24,13 +24,18 @@ fn count() {
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count();
+        // SAFETY: GlobalAlloc's caller provides a valid nonzero layout.
         unsafe { System.alloc(layout) }
     }
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, len: usize) -> *mut u8 {
         count();
+        // SAFETY: p came from System via this wrapper. The caller supplies
+        // its original layout, exclusive access and a valid new size.
         unsafe { System.realloc(p, layout, len) }
     }
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        // SAFETY: p came from System via this wrapper and the caller
+        // relinquishes the live block with its original layout.
         unsafe { System.dealloc(p, layout) }
     }
 }
@@ -146,6 +151,8 @@ fn frame_protocol_tracks_cursor_size_theme_and_dirty_cells() {
     let glyph = unsafe { &*info.missing };
     assert_eq!(glyph.slot, updated[0].slot);
     assert_eq!(
+        // SAFETY: this glyph's pointer and length refer to the atlas's
+        // immutable bytes, before the next render invalidates the borrow.
         unsafe { std::slice::from_raw_parts(glyph.text.ptr, glyph.text.len) },
         b"X"
     );
@@ -231,9 +238,13 @@ fn frame_error_rolls_back_pending_glyphs_and_slots() {
         AnyoneDrawn
     );
     assert_eq!(info.missing_count, 1);
+    // SAFETY: Drawn exposed one initialized entry; no new frame or reset
+    // has invalidated the glyph list, and the terminal and atlas are live.
     let glyph = unsafe { &*info.missing };
     assert_eq!(glyph.slot, 3);
     assert_eq!(
+        // SAFETY: this live entry borrows the bytes from the atlas's glyph
+        // storage, which is immutable for the lifetime of this frame.
         unsafe { std::slice::from_raw_parts(glyph.text.ptr, glyph.text.len) },
         b"Z"
     );

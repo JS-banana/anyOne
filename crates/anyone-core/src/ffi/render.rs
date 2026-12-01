@@ -54,6 +54,7 @@ pub unsafe extern "C" fn anyone_render_frame(
             out.write(AnyoneFrame::default());
             &mut *out
         };
+        // SAFETY: the ABI caller keeps a non-NULL runtime live for the call.
         let Ok(rt) = (unsafe { runtime(rt) }) else {
             return AnyoneRenderError;
         };

@@ -123,11 +123,11 @@ impl Text {
     }
 
     fn bytes(&self) -> &[u8] {
-        // SAFETY: instances originate from Ghostty with a callback-scoped
-        // borrow, or static data. Empty Ghostty strings may use NULL.
         if self.len == 0 {
             &[]
         } else {
+            // SAFETY: for nonempty text Ghostty lends initialized bytes
+            // for the callback, or the pointer and length are from a static slice.
             unsafe { slice::from_raw_parts(self.ptr, self.len) }
         }
     }
@@ -283,6 +283,8 @@ extern "C" fn clipboard(_: Handle, data: *mut c_void, request: *const ClipboardR
         if request.location != 0 || request.contents_len == 0 {
             return false;
         }
+        // SAFETY: the nonempty contents array has contents_len initialized
+        // entries and Ghostty lends it immutably for the callback.
         let contents = unsafe { slice::from_raw_parts(request.contents, request.contents_len) };
         let Some(content) = contents.iter().find(|c| {
             c.mime
@@ -347,9 +349,6 @@ extern "C" fn size(_: Handle, data: *mut c_void, out: *mut Size) -> bool {
 }
 
 pub(super) unsafe fn install(terminal: Handle, receiver: *mut Receiver) -> bool {
-    // SAFETY: caller owns the terminal and keeps userdata alive through free.
-    // Option numbers and pointer types match GhosttyTerminalOption; the
-    // engine copies scalar values and colors during set.
     let colors: [(i32, [u8; 3]); 3] = [
         (12, [0xcd, 0xd3, 0xde]),
         (13, [0x1b, 0x1d, 0x2b]),
@@ -376,7 +375,13 @@ pub(super) unsafe fn install(terminal: Handle, receiver: *mut Receiver) -> bool 
     options
         .into_iter()
         .chain(colors.iter().map(|(opt, rgb)| (*opt, rgb.as_ptr().cast())))
-        .all(|(opt, value)| unsafe { ghostty_terminal_set(terminal, opt, value) } == SUCCESS)
+        .all(|(opt, value)| {
+            // SAFETY: caller has exclusive access to the live terminal and
+            // keeps userdata alive through free. The option numbers and
+            // callback signatures match GhosttyTerminalOption; live scalar
+            // and RGB storage is copied synchronously by set.
+            unsafe { ghostty_terminal_set(terminal, opt, value) == SUCCESS }
+        })
 }
 
 #[cfg(test)]
@@ -389,6 +394,8 @@ fn clipboard_replies_only_to_accepted_standard_text() {
                 .ctx
                 .cast::<std::cell::Cell<Option<(usize, u32, bool)>>>()
         };
+        // SAFETY: clipboard passes its initialized stack reply and keeps
+        // it live for this synchronous call.
         let reply = unsafe { &*reply };
         record.set(Some((reply.size, reply.result, reply.remember)));
     }

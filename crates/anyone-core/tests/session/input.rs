@@ -49,6 +49,8 @@ impl<'a> Capture<'a> {
         composing: bool,
     ) {
         assert_eq!(
+            // SAFETY: self borrows the live runtime, and the temporary
+            // event and both borrowed strings live until the call returns.
             unsafe {
                 anyone_session_key(
                     self.rt.raw,
@@ -72,6 +74,7 @@ impl<'a> Capture<'a> {
     }
 
     fn paste(&self, text: &str, allow_unsafe: bool) -> AnyoneStatus {
+        // SAFETY: self borrows the live runtime and text remains readable for the call.
         unsafe { anyone_session_paste(self.rt.raw, self.id, borrowed(text), allow_unsafe) }
     }
 
@@ -236,6 +239,7 @@ pub fn committed_text_and_focus() {
             format!("\x1b[>{flag}u{}", if focus { "\x1b[?1004h" } else { "" })
         };
         let capture = Capture::new(&rt, &modes);
+        // SAFETY: rt is live and borrowed(text) points to static UTF-8.
         unsafe {
             assert_eq!(anyone_session_focus(rt.raw, capture.id, true), AnyoneOk);
             assert_eq!(
@@ -254,6 +258,7 @@ pub fn committed_text_and_focus() {
     let capture = Capture::new(&rt, "\x1b[>31u");
     let text = "中".repeat(2000);
     assert_eq!(
+        // SAFETY: rt and the initialized string are live throughout the call.
         unsafe { anyone_session_text(rt.raw, capture.id, borrowed(&text)) },
         AnyoneWouldBlock
     );
@@ -263,6 +268,8 @@ pub fn committed_text_and_focus() {
         scope
             .spawn(|| {
                 assert_eq!(
+                    // SAFETY: the scoped thread joins before rt or text is
+                    // dropped, and text is only shared immutably.
                     unsafe {
                         anyone_session_text(raw.load(Ordering::Relaxed), id, borrowed(&text))
                     },
@@ -306,6 +313,8 @@ pub fn paste_and_paths() {
     ];
     let paths = paths.map(borrowed);
     assert_eq!(
+        // SAFETY: the initialized array, its static strings and the live
+        // runtime outlast the call; paths.len() counts entries.
         unsafe { anyone_session_paste_paths(rt.raw, capture.id, paths.as_ptr(), paths.len()) },
         AnyoneOk
     );
@@ -317,6 +326,8 @@ pub fn paste_and_paths() {
 
     let capture = Capture::new(&rt, "");
     let paths = [borrowed("a\nb")];
+    // SAFETY: paths is a live array of one entry borrowing a static string,
+    // and rt remains live through both calls.
     unsafe {
         assert_eq!(
             anyone_session_paste_paths(rt.raw, capture.id, paths.as_ptr(), 1),
@@ -350,6 +361,8 @@ pub fn mixed_writes_from_two_threads() {
                     unmodified: borrowed("a"),
                     composing: false,
                 };
+                // SAFETY: the scoped thread joins before the runtime owner
+                // drops; this event is local and its text refers to literals.
                 assert_eq!(unsafe { anyone_session_key(rt, id, &event) }, AnyoneOk);
                 pressed.send(()).unwrap();
                 wait_for_write.recv().unwrap();
@@ -360,6 +373,8 @@ pub fn mixed_writes_from_two_threads() {
             for _ in 0..64 {
                 wait_for_press.recv().unwrap();
                 assert_eq!(
+                    // SAFETY: the scoped thread joins before the runtime
+                    // owner drops, and the literal has one readable byte.
                     unsafe { anyone_session_write(rt, id, b"b".as_ptr(), 1) },
                     AnyoneOk
                 );
@@ -387,6 +402,9 @@ pub fn rejects_invalid_input() {
         len: 1,
     };
     let long = "a".repeat(65);
+    // SAFETY: rt is live, non-NULL events and text ranges are initialized
+    // and readable through each call, and a NULL event is rejected before
+    // borrowing it. Invalid UTF-8 is still a valid byte buffer.
     unsafe {
         assert_eq!(
             anyone_session_key(rt.raw, id, std::ptr::null()),

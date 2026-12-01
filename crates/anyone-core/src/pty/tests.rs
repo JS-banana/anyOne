@@ -70,9 +70,13 @@ fn close_escalates_even_after_root_exits() {
                 Exit::Code(17)
             })
         );
+        // SAFETY: pgid is the spawned leader's positive PID; zero only
+        // checks whether the associated process group still exists.
         assert_eq!(unsafe { libc::kill(-pgid, 0) }, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
         assert_eq!(
+            // SAFETY: query only the spawned leader; waitpid allows NULL
+            // status when checking that the child has already been reaped.
             unsafe { libc::waitpid(pgid, ptr::null_mut(), libc::WNOHANG) },
             -1
         );

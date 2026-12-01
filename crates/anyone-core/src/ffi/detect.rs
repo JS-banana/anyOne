@@ -144,8 +144,9 @@ mod tests {
     fn selfcheck_through_abi() {
         let result = anyone_selfcheck();
         assert!(result.vt_created && result.vt_written && result.vt_readback_ok);
-        // SAFETY: version is static UTF-8.
         assert_eq!(
+            // SAFETY: anyone_selfcheck returns the pointer and byte length
+            // of the static, immutable version string.
             unsafe { std::slice::from_raw_parts(result.version.ptr, result.version.len) },
             env!("CARGO_PKG_VERSION").as_bytes()
         );
