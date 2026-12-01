@@ -9,6 +9,20 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#define ANYONE_MOUSE_PRESS 0
+
+#define ANYONE_MOUSE_RELEASE 1
+
+#define ANYONE_MOUSE_MOTION 2
+
+#define ANYONE_MOUSE_NONE 0
+
+#define ANYONE_MOUSE_LEFT 1
+
+#define ANYONE_MOUSE_RIGHT 2
+
+#define ANYONE_MOUSE_MIDDLE 3
+
 #define ANYONE_KEY_RELEASE 0
 
 #define ANYONE_KEY_PRESS 1
@@ -104,6 +118,7 @@ enum AnyoneEventKind
   AnyoneDirty = 1,
   AnyoneSummary = 2,
   AnyoneRuntimeFailed = 3,
+  AnyoneMouseMode = 4,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneEventKind AnyoneEventKind;
@@ -162,6 +177,27 @@ typedef struct {
   const AnyoneAgent *agents;
   size_t count;
 } AnyoneDetection;
+
+typedef struct {
+  /**
+   * ANYONE_MOUSE_PRESS, ANYONE_MOUSE_RELEASE or ANYONE_MOUSE_MOTION.
+   */
+  uint32_t action;
+  /**
+   * For motion, the held button or ANYONE_MOUSE_NONE (hover).
+   */
+  uint32_t button;
+  /**
+   * Pixels relative to the top-left of the grid, excluding padding.
+   */
+  double x_px;
+  double y_px;
+  uint16_t modifiers;
+  /**
+   * 1–3 for press, 0–3 otherwise. No repeat-click decisions on the IO thread.
+   */
+  uint8_t click_count;
+} AnyoneMouseEvent;
 
 typedef struct {
   /**
@@ -252,7 +288,7 @@ typedef struct {
    */
   uint64_t id;
   /**
-   * Only Summary fields follow. All texts are borrowed for this callback.
+   * Summary fields (through io_error). Texts are borrowed for this callback.
    */
   bool has_program_status;
   /**
@@ -293,6 +329,14 @@ typedef struct {
    * describes the reaped process, when available.
    */
   bool io_error;
+  /**
+   * Only for AnyoneMouseMode: button reporting is active.
+   */
+  bool mouse_reporting;
+  /**
+   * Only for AnyoneMouseMode: also track motion without a pressed button.
+   */
+  bool mouse_motion;
 } AnyoneEvent;
 
 typedef struct {
@@ -359,6 +403,25 @@ const AnyoneDetection *anyone_refresh_detection(uint32_t budget_ms);
  * Pass NULL or a live pointer from anyone_cached_detection / anyone_refresh_detection exactly once.
  */
 void anyone_detection_free(const AnyoneDetection *detection);
+
+/**
+ * Queues a pointer event without taking the session's terminal lock.
+ * Pointer input is also accepted on read-only replay sessions.
+ *
+ * # Safety
+ * Pass a live runtime or NULL and a readable event for the call.
+ */
+AnyoneStatus anyone_session_mouse(const AnyoneRuntime *rt,
+                                  uint64_t id,
+                                  const AnyoneMouseEvent *event);
+
+/**
+ * Queues selection of all content, including retained scrollback.
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+AnyoneStatus anyone_session_select_all(const AnyoneRuntime *rt, uint64_t id);
 
 /**
  * Queues a key for encoding on the IO thread using its current VT modes.

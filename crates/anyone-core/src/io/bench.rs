@@ -89,7 +89,7 @@ fn bench_pty() {
         let item = match event {
             Event::Dirty => (true, None),
             Event::Summary(s) => (false, s.exit.map(|exit| (exit, s.dropped_replies))),
-            Event::RuntimeFailed => return,
+            Event::RuntimeFailed | Event::MouseMode(_) => return,
         };
         let _ = tx.send(item);
     }))

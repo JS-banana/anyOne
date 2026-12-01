@@ -4,6 +4,75 @@ use crate::{
     vt::input::{KEY_TEXT_LIMIT, KeyEvent},
 };
 
+pub const ANYONE_MOUSE_PRESS: u32 = 0;
+pub const ANYONE_MOUSE_RELEASE: u32 = 1;
+pub const ANYONE_MOUSE_MOTION: u32 = 2;
+pub const ANYONE_MOUSE_NONE: u32 = 0;
+pub const ANYONE_MOUSE_LEFT: u32 = 1;
+pub const ANYONE_MOUSE_RIGHT: u32 = 2;
+pub const ANYONE_MOUSE_MIDDLE: u32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AnyoneMouseEvent {
+    /// ANYONE_MOUSE_PRESS, ANYONE_MOUSE_RELEASE or ANYONE_MOUSE_MOTION.
+    pub action: u32,
+    /// For motion, the held button or ANYONE_MOUSE_NONE (hover).
+    pub button: u32,
+    /// Pixels relative to the top-left of the grid, excluding padding.
+    pub x_px: f64,
+    pub y_px: f64,
+    pub modifiers: u16,
+    /// 1–3 for press, 0–3 otherwise. No repeat-click decisions on the IO thread.
+    pub click_count: u8,
+}
+
+/// Queues a pointer event without taking the session's terminal lock.
+/// Pointer input is also accepted on read-only replay sessions.
+///
+/// # Safety
+/// Pass a live runtime or NULL and a readable event for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_mouse(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    event: *const AnyoneMouseEvent,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        result_status((|| {
+            // SAFETY: the caller keeps the event and runtime live for the call.
+            let (rt, event) = unsafe { (runtime(rt)?, input(event, 1)?[0]) };
+            if event.action > ANYONE_MOUSE_MOTION
+                || event.button > ANYONE_MOUSE_MIDDLE
+                || (event.action != ANYONE_MOUSE_MOTION && event.button == ANYONE_MOUSE_NONE)
+                || (event.action == ANYONE_MOUSE_PRESS && event.click_count == 0)
+                || event.click_count > 3
+                || !event.x_px.is_finite()
+                || !event.y_px.is_finite()
+                || event.modifiers & !KEY_MODS != 0
+            {
+                return Err(io::Error::Invalid);
+            }
+            rt.mouse(id, event)
+        })())
+    })
+}
+
+/// Queues selection of all content, including retained scrollback.
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_select_all(
+    rt: *const AnyoneRuntime,
+    id: u64,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: the caller keeps the runtime live for the call.
+        result_status(unsafe { runtime(rt).and_then(|rt| rt.select_all(id)) })
+    })
+}
+
 pub const ANYONE_KEY_RELEASE: u32 = 0;
 pub const ANYONE_KEY_PRESS: u32 = 1;
 pub const ANYONE_KEY_REPEAT: u32 = 2;

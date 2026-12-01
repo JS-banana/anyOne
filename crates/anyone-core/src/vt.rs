@@ -1,6 +1,8 @@
 mod effects;
 pub(crate) mod input;
+pub(crate) mod pointer;
 mod render;
+mod selection;
 
 pub(crate) use effects::{Effects, Notification, ProgramStatus};
 use effects::{Receiver, Size};
@@ -21,6 +23,7 @@ const SUCCESS: c_int = 0;
 const VIEWPORT: c_int = 1;
 const WIDE: c_int = 3;
 const OUT_OF_SPACE: c_int = -3;
+const NO_VALUE: c_int = -4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -76,6 +79,8 @@ pub(crate) struct Terminal {
     receiver: NonNull<Receiver>,
     size: Size,
     render: Option<render::Render>,
+    gesture: Option<selection::Gesture>,
+    mouse_encoder: Option<pointer::MouseEncoder>,
 }
 
 // SAFETY: Ghostty has no thread affinity; callbacks run synchronously and
@@ -107,6 +112,8 @@ impl Terminal {
             receiver,
             size,
             render: None,
+            gesture: None,
+            mouse_encoder: None,
         };
         // SAFETY: the terminal owns both allocations, freeing the engine first.
         unsafe { effects::install(handle.as_ptr(), receiver.as_ptr()) }.then_some(())?;
@@ -248,6 +255,7 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        drop(self.gesture.take()); // Releases tracked refs while the terminal is live.
         // SAFETY: sole owner of the handle and stable callback allocation.
         // Destruction of the engine precedes reclaiming its userdata.
         unsafe {

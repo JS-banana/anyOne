@@ -187,9 +187,12 @@ fn worker_panic_disconnects_waiters_and_reaps_child() {
     let (attached, session) = mpsc::sync_channel(1);
     let (resume, paused) = mpsc::sync_channel(1);
     rt.submit(|inbox| {
-        inbox
-            .commands
-            .push_back(Command::PanicForTest(child, screen(), attached, paused));
+        inbox.commands.push_back(Command::PanicForTest(
+            child,
+            Box::new(screen()),
+            attached,
+            paused,
+        ));
         Ok(())
     })
     .unwrap();
@@ -241,7 +244,7 @@ fn panicking_callback_reports_failure_once_and_runtime_drops() {
     let (failed, failure) = mpsc::channel();
     let rt = Runtime::new(Box::new(move |id, event| {
         match event {
-            Event::Summary(_) => return,
+            Event::Summary(_) | Event::MouseMode(_) => return,
             Event::Dirty => (),
             Event::RuntimeFailed => failed.send(id).unwrap(),
         }

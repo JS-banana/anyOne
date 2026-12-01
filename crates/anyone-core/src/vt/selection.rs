@@ -1,0 +1,287 @@
+//! Selection snapshots and gesture state (libghostty-vt 1.0.2 selection.h).
+use super::{
+    GridRef, Handle, NO_VALUE, SUCCESS, Terminal, ghostty_terminal_get, ghostty_terminal_set,
+};
+use crate::ffi::{
+    ANYONE_MOD_SHIFT, ANYONE_MOUSE_MOTION, ANYONE_MOUSE_PRESS, ANYONE_MOUSE_RELEASE,
+    AnyoneMouseEvent,
+};
+use std::ffi::{c_int, c_void};
+use std::mem::MaybeUninit;
+use std::ptr;
+
+#[repr(C)]
+pub(super) struct Selection {
+    start: GridRef,
+    end: GridRef,
+    rectangle: bool,
+}
+
+#[repr(C)]
+struct Position {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+struct Geometry {
+    columns: u32,
+    cell_width: u32,
+    padding_left: u32,
+    screen_height: u32,
+}
+
+#[repr(C)]
+struct Behaviors {
+    single: c_int,
+    double: c_int,
+    triple: c_int,
+}
+
+unsafe extern "C" {
+    fn ghostty_selection_gesture_new(allocator: *const c_void, out: *mut Handle) -> c_int;
+    fn ghostty_selection_gesture_free(gesture: Handle, terminal: Handle);
+    fn ghostty_selection_gesture_reset(gesture: Handle, terminal: Handle);
+    fn ghostty_selection_gesture_event_new(
+        allocator: *const c_void,
+        out: *mut Handle,
+        kind: c_int,
+    ) -> c_int;
+    fn ghostty_selection_gesture_event_free(event: Handle);
+    fn ghostty_selection_gesture_event_set(
+        event: Handle,
+        option: c_int,
+        value: *const c_void,
+    ) -> c_int;
+    fn ghostty_selection_gesture_event(
+        gesture: Handle,
+        terminal: Handle,
+        event: Handle,
+        out: *mut Selection,
+    ) -> c_int;
+    fn ghostty_terminal_select_all(terminal: Handle, out: *mut Selection) -> c_int;
+    fn ghostty_terminal_selection_equal(
+        terminal: Handle,
+        a: *const Selection,
+        b: *const Selection,
+        equal: *mut bool,
+    ) -> c_int;
+}
+
+pub(super) struct Gesture {
+    terminal: Handle,
+    handle: Handle,
+    events: [Handle; 3], // PRESS, RELEASE, DRAG
+    dragging: bool,
+    extending: bool,
+}
+
+impl Gesture {
+    fn new(terminal: Handle) -> Option<Self> {
+        let mut gesture = Self {
+            terminal,
+            handle: ptr::null_mut(),
+            events: [ptr::null_mut(); 3],
+            dragging: false,
+            extending: false,
+        };
+        // SAFETY: writable outs, NULL chooses the default allocator. Drop
+        // accepts any partial initialization and runs before terminal free.
+        unsafe {
+            if ghostty_selection_gesture_new(ptr::null(), &mut gesture.handle) != SUCCESS {
+                return None;
+            }
+            for (kind, out) in gesture.events.iter_mut().enumerate() {
+                if ghostty_selection_gesture_event_new(ptr::null(), out, kind as c_int) != SUCCESS {
+                    return None;
+                }
+            }
+        }
+        Some(gesture)
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.dragging = false;
+        self.extending = false;
+        // SAFETY: both handles are live and exclusive under the terminal lock.
+        unsafe { ghostty_selection_gesture_reset(self.handle, self.terminal) }
+    }
+
+    fn event(&mut self, terminal: &Terminal, mouse: AnyoneMouseEvent) -> bool {
+        if mouse.action != ANYONE_MOUSE_PRESS && !self.dragging {
+            return false;
+        }
+        let size = terminal.size;
+        let height = u32::from(size.rows) * size.h;
+        let width = u32::from(size.cols) * size.w;
+        let pos = Position {
+            x: mouse.x_px.clamp(0.0, f64::from(width) - 0.01),
+            y: mouse.y_px.clamp(0.0, f64::from(height) - 0.01),
+        };
+        let Some(reference) = terminal.grid_ref(
+            (pos.x / f64::from(size.w)) as u16,
+            (pos.y / f64::from(size.h)) as u32,
+        ) else {
+            if mouse.action == ANYONE_MOUSE_RELEASE {
+                self.cancel();
+            }
+            return false;
+        };
+        if mouse.action == ANYONE_MOUSE_PRESS {
+            self.dragging = true;
+            self.extending = mouse.modifiers & ANYONE_MOD_SHIFT != 0;
+        }
+        if self.extending && mouse.action != ANYONE_MOUSE_RELEASE {
+            if let Ok(Some(mut selection)) = terminal.selection() {
+                selection.end = reference;
+                return terminal.update_selection(Some(selection));
+            }
+            // Shift-click without an existing selection starts a normal gesture.
+            self.extending = false;
+        }
+
+        let event = self.events[mouse.action as usize];
+        let set = |option, value| {
+            // SAFETY: this is the event matching the action. The caller passes
+            // the exact option type; the setter copies it synchronously.
+            unsafe { ghostty_selection_gesture_event_set(event, option, value) == SUCCESS }
+        };
+        if !set(1, ptr::from_ref(&reference).cast()) {
+            return false;
+        }
+        match mouse.action {
+            ANYONE_MOUSE_PRESS => {
+                // AppKit already resolves repeat timing and distance. Select
+                // the corresponding behavior for an untimed engine press.
+                let behaviors = Behaviors {
+                    single: c_int::from(mouse.click_count.saturating_sub(1)),
+                    double: 1,
+                    triple: 2,
+                };
+                if !set(7, ptr::from_ref(&behaviors).cast()) || !set(2, ptr::from_ref(&pos).cast())
+                {
+                    return false;
+                }
+            }
+            ANYONE_MOUSE_MOTION => {
+                let geometry = Geometry {
+                    columns: size.cols.into(),
+                    cell_width: size.w,
+                    padding_left: 0,
+                    screen_height: height,
+                };
+                if !set(9, ptr::from_ref(&geometry).cast()) || !set(2, ptr::from_ref(&pos).cast()) {
+                    return false;
+                }
+            }
+            _ => self.dragging = false,
+        }
+        let mut selection = MaybeUninit::uninit();
+        // SAFETY: the refs belong to this active screen and are used before
+        // the next terminal mutation; all required event options are set.
+        unsafe {
+            match ghostty_selection_gesture_event(
+                self.handle,
+                self.terminal,
+                event,
+                selection.as_mut_ptr(),
+            ) {
+                SUCCESS => terminal.update_selection(Some(selection.assume_init())),
+                NO_VALUE if mouse.action == ANYONE_MOUSE_PRESS => terminal.update_selection(None),
+                _ => false,
+            }
+        }
+    }
+}
+
+impl Drop for Gesture {
+    fn drop(&mut self) {
+        // SAFETY: these are our handles (possibly NULL on partial init), and
+        // Terminal drops the gesture before freeing its terminal handle.
+        unsafe {
+            for event in self.events {
+                ghostty_selection_gesture_event_free(event);
+            }
+            ghostty_selection_gesture_free(self.handle, self.terminal);
+        }
+    }
+}
+
+impl Terminal {
+    pub(super) fn selection(&self) -> Result<Option<Selection>, ()> {
+        let mut selection = MaybeUninit::<Selection>::uninit();
+        // SAFETY: live exclusive terminal and output of the DATA_SELECTION type.
+        unsafe {
+            match ghostty_terminal_get(self.handle.as_ptr(), 31, selection.as_mut_ptr().cast()) {
+                SUCCESS => Ok(Some(selection.assume_init())),
+                NO_VALUE => Ok(None),
+                _ => Err(()),
+            }
+        }
+    }
+
+    fn update_selection(&self, selection: Option<Selection>) -> bool {
+        let Ok(old) = self.selection() else {
+            return false;
+        };
+        let terminal = self.handle.as_ptr();
+        // SAFETY: both selection snapshots (if present) came from this active
+        // screen and no terminal mutation intervened. OPT_SELECTION copies
+        // into terminal-owned tracked refs, or clears on NULL.
+        unsafe {
+            match (&old, &selection) {
+                (None, None) => return false,
+                (Some(a), Some(b)) => {
+                    let mut equal = false;
+                    if ghostty_terminal_selection_equal(terminal, a, b, &mut equal) != SUCCESS
+                        || equal
+                    {
+                        return false;
+                    }
+                }
+                _ => (),
+            }
+            ghostty_terminal_set(
+                terminal,
+                22,
+                selection.as_ref().map_or(ptr::null(), ptr::from_ref).cast(),
+            ) == SUCCESS
+        }
+    }
+
+    pub(crate) fn clear_selection(&mut self) -> bool {
+        if let Some(gesture) = &mut self.gesture {
+            gesture.cancel();
+        }
+        self.update_selection(None)
+    }
+
+    pub(crate) fn select_all(&mut self) -> bool {
+        if let Some(gesture) = &mut self.gesture {
+            gesture.cancel();
+        }
+        let mut selection = MaybeUninit::uninit();
+        // SAFETY: live exclusive terminal and writable Selection; consume the
+        // resulting snapshot immediately, only initialized on success.
+        unsafe {
+            match ghostty_terminal_select_all(self.handle.as_ptr(), selection.as_mut_ptr()) {
+                SUCCESS => self.update_selection(Some(selection.assume_init())),
+                NO_VALUE => self.update_selection(None),
+                _ => false,
+            }
+        }
+    }
+
+    pub(super) fn select_mouse(&mut self, mouse: AnyoneMouseEvent) -> bool {
+        let Some(mut gesture) = self.gesture.take().or_else(|| {
+            (mouse.action == ANYONE_MOUSE_PRESS)
+                .then(|| Gesture::new(self.handle.as_ptr()))
+                .flatten()
+        }) else {
+            return false;
+        };
+        let changed = gesture.event(self, mouse);
+        self.gesture = Some(gesture);
+        changed
+    }
+}

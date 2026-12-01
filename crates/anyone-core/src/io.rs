@@ -9,11 +9,13 @@ mod tests;
 
 use crate::{
     env,
+    ffi::AnyoneMouseEvent,
     pty::{CLOSE_GRACE, Closing, Exit, Pty, Size, SpawnCommand, SpawnError},
     vt::{
         AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, Atlas, Effects, HOLD_LIMIT,
         Notification, ProgramStatus, Terminal,
         input::{KEY_RESERVATION, KeyEncoder, KeyEvent, PASTE_FRAMING, PasteError},
+        pointer::{MOUSE_RESERVATION, MouseMode},
     },
 };
 use kqueue::{Queue, event};
@@ -28,6 +30,8 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 const IO_BUDGET: usize = 64 * 1024;
+// Preallocate both mailbox batches; pointer input alone cannot grow either.
+const POINTER_QUEUE_LIMIT: usize = 256;
 pub(crate) const WRITE_LIMIT: usize = 8 * 1024 * 1024;
 pub(crate) const PASTE_TEXT_LIMIT: usize = WRITE_LIMIT - PASTE_FRAMING;
 const DIRTY_INTERVAL: Duration = Duration::from_millis(4);
@@ -80,6 +84,7 @@ pub(crate) struct Summary {
 
 pub(crate) enum Event<'a> {
     Dirty,
+    MouseMode(MouseMode),
     Summary(&'a Summary),
     RuntimeFailed,
 }
@@ -114,11 +119,22 @@ enum Command {
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
     Write(u64, Vec<u8>),
     Input(u64, Input),
+    Pointer(u64, Pointer, usize),
     Resize(u64, Size),
     Visible(u64, bool),
     Close(u64),
     #[cfg(test)]
-    PanicForTest(Pty, Terminal, mpsc::SyncSender<u64>, mpsc::Receiver<()>),
+    PanicForTest(
+        Pty,
+        Box<Terminal>,
+        mpsc::SyncSender<u64>,
+        mpsc::Receiver<()>,
+    ),
+}
+
+enum Pointer {
+    Mouse(AnyoneMouseEvent),
+    SelectAll,
 }
 
 enum Input {
@@ -149,7 +165,10 @@ impl Runtime {
     pub fn new(callback: Box<Callback>) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             queue: Queue::new()?,
-            inbox: Mutex::default(),
+            inbox: Mutex::new(Inbox {
+                commands: VecDeque::with_capacity(POINTER_QUEUE_LIMIT),
+                ..Inbox::default()
+            }),
             atlas: Mutex::default(),
         });
         let worker = Arc::clone(&shared);
@@ -265,6 +284,30 @@ impl Runtime {
 
     pub fn focus(&self, id: u64, focused: bool) -> Result<(), Error> {
         self.submit_input(id, Input::Focus(focused))
+    }
+
+    pub fn mouse(&self, id: u64, mouse: AnyoneMouseEvent) -> Result<(), Error> {
+        self.submit_pointer(id, Pointer::Mouse(mouse), MOUSE_RESERVATION)
+    }
+
+    pub fn select_all(&self, id: u64) -> Result<(), Error> {
+        self.submit_pointer(id, Pointer::SelectAll, 0)
+    }
+
+    fn submit_pointer(&self, id: u64, pointer: Pointer, reserve: usize) -> Result<(), Error> {
+        self.submit(|inbox| {
+            let access = inbox.sessions.get_mut(&id).ok_or(Error::Unknown)?;
+            let reserve = if access.writable { reserve } else { 0 };
+            if inbox.commands.len() >= POINTER_QUEUE_LIMIT || reserve > WRITE_LIMIT - access.pending
+            {
+                return Err(Error::QueueFull);
+            }
+            access.pending += reserve;
+            inbox
+                .commands
+                .push_back(Command::Pointer(id, pointer, reserve));
+            Ok(())
+        })
     }
 
     pub fn paste(&self, id: u64, text: String, allow_unsafe: bool) -> Result<(), Error> {
@@ -437,6 +480,8 @@ struct Session {
     closing: Option<Closing>,
     close_due: Option<Instant>,
     visible: bool,
+    mouse_mode: MouseMode,
+    published_mouse_mode: MouseMode,
     dirty_due: Option<Instant>,
     last_dirty: Option<Instant>,
     engine_hold: Option<Instant>,
@@ -471,6 +516,8 @@ impl Session {
             closing: None,
             close_due: None,
             visible: false,
+            mouse_mode: MouseMode::default(),
+            published_mouse_mode: MouseMode::default(),
             dirty_due: None,
             last_dirty: None,
             engine_hold: None,
@@ -492,6 +539,22 @@ impl Session {
         }
     }
 
+    fn visual_change(&mut self, now: Instant) {
+        // Wake on the leading edge after idle; coalesce the rest of a
+        // burst against the last callback, not the arrival of each input/read.
+        let due = self
+            .last_dirty
+            .map_or(now, |last| now.max(last + DIRTY_INTERVAL));
+        self.dirty(due, false);
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> Effects {
+        let mut terminal = self.screen.lock().unwrap();
+        terminal.write(bytes);
+        self.mouse_mode = terminal.mouse_mode();
+        terminal.drain()
+    }
+
     fn effects(&mut self, effects: Effects, now: Instant, output: bool) {
         if effects.held_since != self.engine_hold {
             if let Some(start) = effects.held_since {
@@ -505,12 +568,7 @@ impl Session {
             self.engine_hold = effects.held_since;
         }
         if output {
-            // Wake on the leading edge after idle; coalesce the rest of a
-            // burst against the last callback, not the arrival of each read.
-            let due = self
-                .last_dirty
-                .map_or(now, |last| now.max(last + DIRTY_INTERVAL));
-            self.dirty(due, false);
+            self.visual_change(now);
         }
         let s = &mut self.summary;
         let changed = effects.status.is_some()
@@ -643,11 +701,7 @@ impl Session {
             break Ok(());
         };
         if total != 0 {
-            let effects = {
-                let mut terminal = self.screen.lock().unwrap();
-                terminal.write(&buf[..total]);
-                terminal.drain()
-            };
+            let effects = self.feed(&buf[..total]);
             self.apply_effects(shared, id, effects, true);
         }
         outcome?;
@@ -842,11 +896,7 @@ impl Session {
                 .offset
                 .saturating_add(IO_BUDGET)
                 .min(replay.bytes.len());
-            let effects = {
-                let mut terminal = self.screen.lock().unwrap();
-                terminal.write(&replay.bytes[replay.offset..end]);
-                terminal.drain()
-            };
+            let effects = self.feed(&replay.bytes[replay.offset..end]);
             self.apply_effects(shared, id, effects, end != replay.offset);
             if end == replay.bytes.len() {
                 self.root_exit = RootExit::Exited(Exit::Code(0));
@@ -904,6 +954,15 @@ impl Session {
             self.hold_due = None;
             self.screen.lock().unwrap().render_hold_elapsed();
             self.dirty(now, true);
+        }
+        let mouse_mode = if self.write_closed {
+            MouseMode::default()
+        } else {
+            self.mouse_mode
+        };
+        if mouse_mode != self.published_mouse_mode {
+            self.published_mouse_mode = mouse_mode;
+            callback(id, Event::MouseMode(mouse_mode));
         }
         if self.dirty_due.is_some_and(|due| now >= due) {
             self.dirty_due = None;
@@ -1055,12 +1114,14 @@ impl<'a> Driver<'a> {
         let mut input = [0; IO_BUDGET];
         let mut events = [MaybeUninit::uninit(); 64];
         let mut armed = None;
+        let mut commands = VecDeque::with_capacity(POINTER_QUEUE_LIMIT);
         loop {
-            let (commands, stopping) = {
+            let stopping = {
                 let mut inbox = self.shared.inbox.lock().unwrap();
-                (mem::take(&mut inbox.commands), inbox.stopping)
+                mem::swap(&mut inbox.commands, &mut commands);
+                inbox.stopping
             };
-            for cmd in commands {
+            for cmd in commands.drain(..) {
                 self.command(cmd, stopping);
             }
             if stopping {
@@ -1152,22 +1213,31 @@ impl<'a> Driver<'a> {
         };
         if let Input::Paste(text, allow_unsafe, reply) = input {
             let result = session.and_then(|s| {
-                let bytes = s
-                    .screen
-                    .lock()
-                    .unwrap()
-                    .paste(text.as_bytes(), allow_unsafe)
-                    .map_err(|err| match err {
-                        PasteError::Unsafe => Error::Unsafe,
-                        PasteError::Engine => Error::System,
-                    });
+                let (bytes, changed) = {
+                    let mut terminal = s.screen.lock().unwrap();
+                    let bytes = terminal
+                        .paste(text.as_bytes(), allow_unsafe)
+                        .map_err(|err| match err {
+                            PasteError::Unsafe => Error::Unsafe,
+                            PasteError::Engine => Error::System,
+                        });
+                    let changed = bytes.as_ref().is_ok_and(|bytes| !bytes.is_empty())
+                        && terminal.clear_selection();
+                    (bytes, changed)
+                };
+                if changed {
+                    s.visual_change(Instant::now());
+                }
                 s.encoded_write(self.shared, id, reserved, bytes)
             });
             let _ = reply.send(result);
         } else if let Ok(s) = session {
-            let bytes = {
-                let terminal = s.screen.lock().unwrap();
-                match input {
+            let (bytes, changed) = {
+                let mut terminal = s.screen.lock().unwrap();
+                let changed = matches!(&input, Input::Text(_))
+                    || matches!(&input, Input::Key(key) if key.resets_view());
+                let changed = changed && terminal.clear_selection();
+                let bytes = match input {
                     Input::Key(key) => self
                         .keys
                         .as_mut()
@@ -1181,9 +1251,38 @@ impl<'a> Driver<'a> {
                     ),
                     Input::Focus(focused) => terminal.focus(focused),
                     Input::Paste(..) => unreachable!(),
-                }
+                };
+                (bytes, changed)
             };
+            if changed {
+                s.visual_change(Instant::now());
+            }
             let _ = s.encoded_write(self.shared, id, reserved, bytes.ok_or(Error::System));
+        }
+    }
+
+    fn pointer(&mut self, id: u64, pointer: Pointer, reserved: usize) {
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if s.closing.is_some() {
+            return;
+        }
+        let writable = !s.write_closed;
+        let (bytes, changed) = {
+            let mut terminal = s.screen.lock().unwrap();
+            match pointer {
+                Pointer::Mouse(mouse) => terminal.mouse(mouse, writable),
+                Pointer::SelectAll => (Vec::new(), terminal.select_all()),
+            }
+        };
+        if changed {
+            s.visual_change(Instant::now());
+        }
+        // EOF resets pending reservations. Local selection still works on
+        // replay and retained screens after the child exits.
+        if writable {
+            let _ = s.encoded_write(self.shared, id, reserved, Ok(bytes));
         }
     }
 
@@ -1209,6 +1308,11 @@ impl<'a> Driver<'a> {
                 }
             }
             Command::Input(id, input) => self.input(id, input, stopping),
+            Command::Pointer(id, pointer, reserved) => {
+                if !stopping {
+                    self.pointer(id, pointer, reserved);
+                }
+            }
             Command::Resize(id, size) => {
                 if let Some(s) = self.sessions.get_mut(&id)
                     && s.resize(self.shared, id, size).is_err()
@@ -1231,7 +1335,7 @@ impl<'a> Driver<'a> {
             #[cfg(test)]
             Command::PanicForTest(child, terminal, attached, resume) => {
                 let id = self.allocate_id().unwrap();
-                self.attach(id, child, terminal).unwrap();
+                self.attach(id, child, *terminal).unwrap();
                 attached.send(id).unwrap();
                 resume.recv_timeout(Duration::from_secs(5)).unwrap();
                 let _inbox = self.shared.inbox.lock().unwrap();
