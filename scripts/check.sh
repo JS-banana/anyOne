@@ -10,24 +10,26 @@ step() {
   "$@"
 }
 
-step '1/11 Fetch libghostty-vt' scripts/fetch-ghostty-vt.sh
-step '2/11 Rust formatting' cargo fmt --all --check
-step '3/11 Rust lint' cargo clippy --locked --all-targets -- -D warnings
-step '4/11 Rust tests' cargo test --locked
-step '5/11 Rust release archive' cargo build --locked --release --target-dir "$root/target" -p anyone-core
-step '6/11 Generated C header' env ANYONE_HEADER=check cargo build --locked --release --target-dir "$root/target" -p anyone-core
-step '7/11 Swift formatting' swift format lint --strict --recursive apps/macos
-step '8/11 Swift build' swift build --package-path apps/macos
+step '1/12 Fetch libghostty-vt' scripts/fetch-ghostty-vt.sh
+step '2/12 Rust formatting' cargo fmt --all --check
+step '3/12 Rust lint' cargo clippy --locked --all-targets -- -D warnings
+step '4/12 Rust tests' cargo test --locked
+step '5/12 Rust release archive' cargo build --locked --release --target-dir "$root/target" -p anyone-core
+step '6/12 Generated C header' env ANYONE_HEADER=check cargo build --locked --release --target-dir "$root/target" -p anyone-core
+step '7/12 Swift formatting' swift format lint --strict --recursive apps/macos
+step '8/12 Swift build' swift build --package-path apps/macos
 bin=$(swift build --package-path apps/macos --show-bin-path)
 if [ ! -f "$bin/anyOne_AnyOneApp.bundle/Contents/Resources/default.metallib" ]; then
   echo 'default.metallib was not built: SwiftPM compiles .metal resources only with Xcode 27+ and the Metal toolchain (xcodebuild -downloadComponent metaltoolchain)' >&2
   exit 1
 fi
-step '9/11 Swift tests' swift test --package-path apps/macos
-step '10/11 Bundle anyOne.app' scripts/bundle-app.sh
+step '9/12 Swift tests' swift test --package-path apps/macos
+step '10/12 Bundle anyOne.app' scripts/bundle-app.sh
 
 app=build/anyOne.app
-step '11/11 Verify signature and static VT linkage' codesign --verify --strict "$app"
+step '11/12 Verify bundled anyoned is executable' test -x "$app/Contents/MacOS/anyoned"
+codesign --verify --strict "$app/Contents/MacOS/anyoned"
+step '12/12 Verify App signature and static VT linkage' codesign --verify --strict "$app"
 linked=$(otool -L "$app/Contents/MacOS/anyOne")
 printf '%s\n' "$linked"
 if printf '%s\n' "$linked" | grep -qi 'ghostty.*\.dylib'; then
