@@ -29,7 +29,8 @@
 | 6⁗ | **M1-z2** ✅ | 回滚加 10MB 字节上限（05 D-18）；实测引擎的空闲压缩（只测量） | pi | sol · high | 主控 |
 | 7 | **M2-a1** ✅ | `anyoned` 守护进程本体（协议 v1，03 §1） | pi | sol · xhigh | 主控 + Neon 代码审查 |
 | 7′ | **M2-a2** | App 改走守护进程：拆分 `io`、守护进程客户端与握手、拉起守护进程、退出 App 只断开不杀会话、打包 `anyoned` | pi | sol · xhigh | 主控 + Neon 代码审查 |
-| 7″ | **M2-a3** | 热重连：列出、挂接、回放与副作用抑制、整屏重绘、模式恢复字节、`lagged`/`detached`、调试参数 `--sessions`/`--attach` | pi | sol · xhigh | 主控（用真实 CLI 做 `kill -9` 重连）+ Neon 代码审查 |
+| 7″ | **M2-a3a** | 热重连（一）：列出、挂接、回放与副作用抑制、暂存输入、整屏重绘、`lagged`/`detached`、调试参数 `--sessions`/`--attach`（派活单经 Carbon 预审，见[评审记录](research/consults/2026-12-02-m2a3-order-review.md)） | pi | sol · xhigh | 主控（用真实 CLI 做 `kill -9` 重连）+ Neon 代码审查 |
+| 7‴ | **M2-a3b** | 热重连（二）：模式恢复字节的生成与发送；守护进程的环缩到 1MiB（05 D-19） | pi | sol · xhigh | 主控 + Neon 代码审查 |
 | 8 | **M2-b1** | 存储（SQLite）、项目归并、启动预设（纯模块） | pi | sol · high | 主控 |
 | 8′ | **M2-b2** | 启动与恢复命令的拼装、进程观察、厂商 ID 反查与标题提取（纯模块） | pi | sol · high | 主控 |
 | 8″ | **M2-b3** | `state` 线程：状态机、未读、对账、按需恢复、单实例 | pi | sol · xhigh | 主控 + Neon 代码审查 |
