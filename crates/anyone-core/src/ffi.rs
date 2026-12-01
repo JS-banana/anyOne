@@ -300,6 +300,7 @@ impl AnyoneSpawnResult {
 pub enum AnyoneEventKind {
     AnyoneDirty = 1,
     AnyoneSummary = 2,
+    AnyoneRuntimeFailed = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,6 +315,7 @@ pub enum AnyoneExitKind {
 #[repr(C)]
 pub struct AnyoneEvent {
     pub kind: AnyoneEventKind,
+    /// Zero for a runtime-wide failure; otherwise the session ID.
     pub id: u64,
     /// Only Summary fields follow. All texts are borrowed for this callback.
     pub has_program_status: bool,
@@ -363,7 +365,11 @@ impl ForeignCallback {
         };
         let empty = AnyoneText::borrowed("");
         let mut payload = AnyoneEvent {
-            kind: AnyoneEventKind::AnyoneDirty,
+            kind: match event {
+                io::Event::Dirty => AnyoneEventKind::AnyoneDirty,
+                io::Event::Summary(_) => AnyoneEventKind::AnyoneSummary,
+                io::Event::RuntimeFailed => AnyoneEventKind::AnyoneRuntimeFailed,
+            },
             id,
             has_program_status: false,
             program_state: 0,
@@ -387,7 +393,6 @@ impl ForeignCallback {
             io_error: false,
         };
         if let io::Event::Summary(summary) = event {
-            payload.kind = AnyoneEventKind::AnyoneSummary;
             if let Some(status) = &summary.status {
                 payload.has_program_status = true;
                 payload.program_state = status.state;

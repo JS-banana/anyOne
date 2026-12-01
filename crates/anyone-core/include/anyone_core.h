@@ -64,6 +64,7 @@ enum AnyoneEventKind
  {
   AnyoneDirty = 1,
   AnyoneSummary = 2,
+  AnyoneRuntimeFailed = 3,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneEventKind AnyoneEventKind;
@@ -164,6 +165,9 @@ typedef struct {
 
 typedef struct {
   AnyoneEventKind kind;
+  /**
+   * Zero for a runtime-wide failure; otherwise the session ID.
+   */
   uint64_t id;
   /**
    * Only Summary fields follow. All texts are borrowed for this callback.

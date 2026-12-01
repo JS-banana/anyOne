@@ -148,6 +148,7 @@ final class TerminalView: NSView {
   private var forceFrame = false
   private var stopped = false
   private(set) var failed = false
+  private var errorLabel: NSTextField?
   private var ticks = 0
   private let trace =
     getenv("ANYONE_TRACE_DISPLAY_LINK").map { String(cString: $0) == "1" } ?? false
@@ -271,11 +272,15 @@ final class TerminalView: NSView {
       self.worker = worker
       worker.start(
         argv, cwd: cwd, size: size, visible: showing,
-        events: TerminalEvents { [weak self] in self?.wake() },
+        events: TerminalEvents(
+          dirty: { [weak self] in self?.wake() },
+          runtimeFailed: { [weak self] in
+            self?.showError("终端引擎出错，请关闭后重新打开会话")
+          }),
         atlasLimits: atlasLimits
       ) {
         [weak self] started in
-        guard let self, !self.stopped else { return }
+        guard let self, !self.stopped, !self.failed else { return }
         guard let (device, input) = started else {
           self.showError()
           return
@@ -384,7 +389,13 @@ final class TerminalView: NSView {
     NotificationCenter.default.removeObserver(self)
   }
 
-  private func showError() {
+  private func showError(_ message: String = "无法启动或渲染终端") {
+    guard !stopped else { return }
+    if let errorLabel {
+      // Startup or rendering may have reported a generic error first.
+      errorLabel.stringValue = message
+      return
+    }
     failed = true
     stopInput()
     stopCallbacks()
@@ -393,7 +404,8 @@ final class TerminalView: NSView {
         worker.stop { self?.worker = nil }
       }
     }
-    let label = NSTextField(labelWithString: "无法启动或渲染终端")
+    let label = NSTextField(labelWithString: message)
+    errorLabel = label
     label.translatesAutoresizingMaskIntoConstraints = false
     addSubview(label)
     NSLayoutConstraint.activate([
