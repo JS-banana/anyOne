@@ -1,0 +1,684 @@
+//! SQLite persistence. Open and use the store on the state thread, not on the
+//! main or PTY I/O thread. The caller owns the in-memory model and schedules writes.
+
+use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Params, Row, TransactionBehavior, params,
+};
+use std::ffi::CString;
+use std::fmt;
+use std::fs::{self, DirBuilder, Metadata, OpenOptions};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const DB: &str = "anyone.db";
+const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("store/migrations/001.sql"))];
+const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
+
+// Don't retain raw SQLite diagnostics: a trigger or conversion error can include
+// stored data, including secrets in extra_env_json, in its message or Debug fields.
+#[derive(Debug)]
+pub enum Error {
+    MissingHome,
+    UnsafeDirectory,
+    UnsafeDatabaseFile,
+    Io(io::ErrorKind),
+    Sqlite(ErrorCode, i32),
+    InvalidData,
+    NewerSchema { found: i64, supported: i64 },
+    WalUnavailable,
+    ForeignKeyViolation,
+    BackupExists,
+    InvalidClock,
+    NotFound,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingHome => write!(f, "ANYONE_HOME and the home directory are unavailable"),
+            Self::UnsafeDirectory => write!(
+                f,
+                "ANYONE_HOME must be a directory owned by the current uid with mode 0700, not a symlink"
+            ),
+            Self::UnsafeDatabaseFile => write!(
+                f,
+                "database files must be regular files owned by the current uid with mode 0600, not symlinks"
+            ),
+            Self::Io(kind) => write!(f, "database filesystem operation failed: {kind}"),
+            Self::Sqlite(code, extended) => write!(f, "SQLite error: {code:?} ({extended})"),
+            Self::InvalidData => write!(f, "invalid database data or statement"),
+            Self::NewerSchema { found, supported } => write!(
+                f,
+                "database schema version {found} is newer than supported version {supported}; refusing to write"
+            ),
+            Self::WalUnavailable => write!(f, "SQLite did not enable WAL mode"),
+            Self::ForeignKeyViolation => write!(f, "database foreign key check failed"),
+            Self::BackupExists => write!(
+                f,
+                "a corruption backup already exists for this second; refusing to overwrite it"
+            ),
+            Self::InvalidClock => write!(f, "system time is before the Unix epoch"),
+            Self::NotFound => write!(f, "database record not found"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error.kind())
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        match error {
+            rusqlite::Error::QueryReturnedNoRows => Self::NotFound,
+            error => error.sqlite_error().map_or(Self::InvalidData, |error| {
+                Self::Sqlite(error.code, error.extended_code)
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenStatus {
+    Ready,
+    Rebuilt,
+}
+
+#[derive(Clone)]
+pub struct ProjectFields {
+    pub key: String,
+    pub name: String,
+    pub root_path: String,
+    pub git_common_dir: Option<String>,
+    pub sort_order: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone)]
+pub struct Project {
+    pub id: i64,
+    pub fields: ProjectFields,
+}
+
+// These structs deliberately don't implement Debug: launch data may contain secrets.
+#[derive(Clone, Eq, PartialEq)]
+pub struct LaunchOptions {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub extra_args_json: String,
+    pub extra_env_json: String,
+    pub option_as_alt: String,
+}
+
+#[derive(Clone)]
+pub struct ProfileFields {
+    pub agent_kind: String,
+    pub name: String,
+    pub launch: LaunchOptions,
+    pub is_default: bool,
+    pub sort_order: i64,
+}
+
+#[derive(Clone)]
+pub struct LaunchProfile {
+    pub id: i64,
+    pub fields: ProfileFields,
+}
+
+#[derive(Clone)]
+pub struct Session {
+    pub id: String,
+    pub project_id: i64,
+    pub cwd: String,
+    pub agent_kind: String,
+    pub profile_id: Option<i64>,
+    pub launch: LaunchOptions,
+    pub vendor_session_id: Option<String>,
+    pub transcript_path: Option<String>,
+    pub title: Option<String>,
+    pub title_is_manual: bool,
+    pub state: String,
+    pub unread: bool,
+    pub closing: bool,
+    pub pid: Option<u32>,
+    pub pid_started_at: Option<i64>,
+    pub last_exit_code: Option<i32>,
+    pub last_exit_signal: Option<i32>,
+    pub created_at: i64,
+    pub last_active_at: i64,
+    pub archived_at: Option<i64>,
+}
+
+pub enum SessionLaunch<'a> {
+    /// Copy the selected profile's agent kind and launch options at insertion time.
+    Profile(i64),
+    WithoutProfile {
+        agent_kind: &'a str,
+        launch: &'a LaunchOptions,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub struct SessionStatus<'a> {
+    pub state: &'a str,
+    pub unread: bool,
+    pub last_active_at: i64,
+}
+
+pub struct NewSession<'a> {
+    pub id: &'a str,
+    pub project_id: i64,
+    pub cwd: &'a str,
+    pub launch: SessionLaunch<'a>,
+    pub status: SessionStatus<'a>,
+    pub created_at: i64,
+}
+
+pub struct Workspace {
+    pub projects: Vec<Project>,
+    pub profiles: Vec<LaunchProfile>,
+    pub sessions: Vec<Session>,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    pub fn open() -> Result<(Self, OpenStatus), Error> {
+        let home = crate::env::home().map_err(|_| Error::MissingHome)?;
+        Self::open_at(&home)
+    }
+
+    /// Open using an explicit ANYONE_HOME directory, without reading the environment.
+    pub fn open_at(home: &Path) -> Result<(Self, OpenStatus), Error> {
+        // SAFETY: geteuid takes no arguments and has no memory preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let home = prepare_home(home, uid)?;
+        match open_database(&home, uid) {
+            Ok(conn) => Ok((Self { conn }, OpenStatus::Ready)),
+            Err(Error::Sqlite(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase, _)) => {
+                back_up_corrupt_database(&home, uid)?;
+                let conn = open_database(&home, uid)?;
+                Ok((Self { conn }, OpenStatus::Rebuilt))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Load one consistent snapshot, including all projects and profiles, but only
+    /// unarchived sessions. The state thread keeps the authoritative live model.
+    pub fn load(&mut self) -> Result<Workspace, Error> {
+        let tx = self.conn.transaction()?;
+        let projects = tx
+            .prepare(
+                "SELECT id, key, name, root_path, git_common_dir, sort_order, created_at
+             FROM projects ORDER BY sort_order, id",
+            )?
+            .query_map([], read_project)?
+            .collect::<rusqlite::Result<_>>()?;
+        let profiles = tx
+            .prepare(&format!("{SELECT_PROFILE} ORDER BY sort_order, id"))?
+            .query_map([], read_profile)?
+            .collect::<rusqlite::Result<_>>()?;
+        let sessions = tx
+            .prepare(&format!(
+                "{SELECT_SESSION} WHERE archived_at IS NULL ORDER BY created_at, id"
+            ))?
+            .query_map([], read_session)?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.commit()?;
+        Ok(Workspace {
+            projects,
+            profiles,
+            sessions,
+        })
+    }
+
+    pub fn insert_project(&mut self, project: &ProjectFields) -> Result<i64, Error> {
+        self.insert(
+            "INSERT INTO projects (key, name, root_path, git_common_dir, sort_order, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                project.key,
+                project.name,
+                project.root_path,
+                project.git_common_dir,
+                project.sort_order,
+                project.created_at
+            ],
+        )
+    }
+
+    pub fn rename_project(&mut self, id: i64, name: &str) -> Result<(), Error> {
+        self.change(
+            "UPDATE projects SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        )
+    }
+
+    pub fn set_project_sort_order(&mut self, id: i64, sort_order: i64) -> Result<(), Error> {
+        self.change(
+            "UPDATE projects SET sort_order = ?2 WHERE id = ?1",
+            params![id, sort_order],
+        )
+    }
+
+    pub fn delete_project(&mut self, id: i64) -> Result<(), Error> {
+        self.change("DELETE FROM projects WHERE id = ?1", [id])
+    }
+
+    pub fn insert_profile(&mut self, profile: &ProfileFields) -> Result<i64, Error> {
+        self.insert(
+            "INSERT INTO launch_profiles (agent_kind, name, model, effort, extra_args_json,
+                extra_env_json, option_as_alt, is_default, sort_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                profile.agent_kind,
+                profile.name,
+                profile.launch.model,
+                profile.launch.effort,
+                profile.launch.extra_args_json,
+                profile.launch.extra_env_json,
+                profile.launch.option_as_alt,
+                profile.is_default,
+                profile.sort_order
+            ],
+        )
+    }
+
+    pub fn update_profile(&mut self, id: i64, profile: &ProfileFields) -> Result<(), Error> {
+        self.change(
+            "UPDATE launch_profiles SET agent_kind = ?2, name = ?3, model = ?4, effort = ?5,
+                extra_args_json = ?6, extra_env_json = ?7, option_as_alt = ?8, is_default = ?9,
+                sort_order = ?10 WHERE id = ?1",
+            params![
+                id,
+                profile.agent_kind,
+                profile.name,
+                profile.launch.model,
+                profile.launch.effort,
+                profile.launch.extra_args_json,
+                profile.launch.extra_env_json,
+                profile.launch.option_as_alt,
+                profile.is_default,
+                profile.sort_order
+            ],
+        )
+    }
+
+    pub fn delete_profile(&mut self, id: i64) -> Result<(), Error> {
+        self.change("DELETE FROM launch_profiles WHERE id = ?1", [id])
+    }
+
+    pub fn set_default_profile(&mut self, id: i64) -> Result<(), Error> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE launch_profiles SET is_default = 0 WHERE is_default = 1 AND id != ?1
+               AND agent_kind = (SELECT agent_kind FROM launch_profiles WHERE id = ?1)",
+            [id],
+        )?;
+        require_record(tx.execute(
+            "UPDATE launch_profiles SET is_default = 1 WHERE id = ?1",
+            [id],
+        )?)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn insert_session(&mut self, session: &NewSession<'_>) -> Result<Session, Error> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let profile;
+        let (profile_id, agent_kind, launch) = match session.launch {
+            SessionLaunch::Profile(id) => {
+                profile = tx.query_row(
+                    &format!("{SELECT_PROFILE} WHERE id = ?1"),
+                    [id],
+                    read_profile,
+                )?;
+                (
+                    Some(id),
+                    profile.fields.agent_kind.as_str(),
+                    &profile.fields.launch,
+                )
+            }
+            SessionLaunch::WithoutProfile { agent_kind, launch } => (None, agent_kind, launch),
+        };
+        tx.execute(
+            "INSERT INTO sessions (id, project_id, cwd, agent_kind, profile_id, model, effort,
+                extra_args_json, extra_env_json, option_as_alt, state, unread, created_at, last_active_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![session.id, session.project_id, session.cwd, agent_kind, profile_id,
+                launch.model, launch.effort, launch.extra_args_json, launch.extra_env_json,
+                launch.option_as_alt, session.status.state, session.status.unread, session.created_at,
+                session.status.last_active_at],
+        )?;
+        let row = tx.query_row(
+            &format!("{SELECT_SESSION} WHERE id = ?1"),
+            [session.id],
+            read_session,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn update_session_status(
+        &mut self,
+        id: &str,
+        status: SessionStatus<'_>,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET state = ?2, unread = ?3, last_active_at = ?4 WHERE id = ?1",
+            params![id, status.state, status.unread, status.last_active_at],
+        )
+    }
+
+    pub fn update_process_fingerprint(
+        &mut self,
+        id: &str,
+        pid: Option<u32>,
+        started_at: Option<i64>,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET pid = ?2, pid_started_at = ?3 WHERE id = ?1",
+            params![id, pid, started_at],
+        )
+    }
+
+    pub fn bind_vendor_session(
+        &mut self,
+        id: &str,
+        vendor_session_id: Option<&str>,
+        transcript_path: Option<&str>,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET vendor_session_id = ?2, transcript_path = ?3 WHERE id = ?1",
+            params![id, vendor_session_id, transcript_path],
+        )
+    }
+
+    pub fn set_session_title(
+        &mut self,
+        id: &str,
+        title: Option<&str>,
+        is_manual: bool,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET title = ?2, title_is_manual = ?3 WHERE id = ?1",
+            params![id, title, is_manual],
+        )
+    }
+
+    pub fn set_session_closing(&mut self, id: &str, closing: bool) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET closing = ?2 WHERE id = ?1",
+            params![id, closing],
+        )
+    }
+
+    /// Record the exit with the caller's status, leaving close intent intact for reconciliation.
+    pub fn record_exit(
+        &mut self,
+        id: &str,
+        status: SessionStatus<'_>,
+        code: Option<i32>,
+        signal: Option<i32>,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET state = ?2, unread = ?3, last_active_at = ?4,
+                last_exit_code = ?5, last_exit_signal = ?6, pid = NULL, pid_started_at = NULL WHERE id = ?1",
+            params![id, status.state, status.unread, status.last_active_at, code, signal],
+        )
+    }
+
+    pub fn archive_session(&mut self, id: &str, archived_at: i64) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET archived_at = ?2 WHERE id = ?1",
+            params![id, archived_at],
+        )
+    }
+
+    fn insert(&mut self, sql: &str, params: impl Params) -> Result<i64, Error> {
+        let tx = self.conn.transaction()?;
+        require_record(tx.execute(sql, params)?)?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn change(&mut self, sql: &str, params: impl Params) -> Result<(), Error> {
+        let tx = self.conn.transaction()?;
+        require_record(tx.execute(sql, params)?)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn require_record(changed: usize) -> Result<(), Error> {
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(Error::NotFound)
+    }
+}
+
+const SELECT_PROFILE: &str = "SELECT id, agent_kind, name, model, effort, extra_args_json,
+    extra_env_json, option_as_alt, is_default, sort_order FROM launch_profiles";
+const SELECT_SESSION: &str = "SELECT id, project_id, cwd, agent_kind, profile_id, model, effort,
+    extra_args_json, extra_env_json, option_as_alt, vendor_session_id, transcript_path, title,
+    title_is_manual, state, unread, closing, pid, pid_started_at, last_exit_code, last_exit_signal,
+    created_at, last_active_at, archived_at FROM sessions";
+
+fn read_project(row: &Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: row.get(0)?,
+        fields: ProjectFields {
+            key: row.get(1)?,
+            name: row.get(2)?,
+            root_path: row.get(3)?,
+            git_common_dir: row.get(4)?,
+            sort_order: row.get(5)?,
+            created_at: row.get(6)?,
+        },
+    })
+}
+
+fn read_launch(row: &Row<'_>, from: usize) -> rusqlite::Result<LaunchOptions> {
+    Ok(LaunchOptions {
+        model: row.get(from)?,
+        effort: row.get(from + 1)?,
+        extra_args_json: row.get(from + 2)?,
+        extra_env_json: row.get(from + 3)?,
+        option_as_alt: row.get(from + 4)?,
+    })
+}
+
+fn read_profile(row: &Row<'_>) -> rusqlite::Result<LaunchProfile> {
+    Ok(LaunchProfile {
+        id: row.get(0)?,
+        fields: ProfileFields {
+            agent_kind: row.get(1)?,
+            name: row.get(2)?,
+            launch: read_launch(row, 3)?,
+            is_default: row.get(8)?,
+            sort_order: row.get(9)?,
+        },
+    })
+}
+
+fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        cwd: row.get(2)?,
+        agent_kind: row.get(3)?,
+        profile_id: row.get(4)?,
+        launch: read_launch(row, 5)?,
+        vendor_session_id: row.get(10)?,
+        transcript_path: row.get(11)?,
+        title: row.get(12)?,
+        title_is_manual: row.get(13)?,
+        state: row.get(14)?,
+        unread: row.get(15)?,
+        closing: row.get(16)?,
+        pid: row.get(17)?,
+        pid_started_at: row.get(18)?,
+        last_exit_code: row.get(19)?,
+        last_exit_signal: row.get(20)?,
+        created_at: row.get(21)?,
+        last_active_at: row.get(22)?,
+        archived_at: row.get(23)?,
+    })
+}
+
+fn private_mode(metadata: &Metadata, uid: u32, mode: u32) -> bool {
+    metadata.uid() == uid && metadata.mode() & 0o7777 == mode
+}
+
+fn prepare_home(home: &Path, uid: u32) -> Result<PathBuf, Error> {
+    // Strip trailing separators and `/.` so lstat checks the directory entry itself.
+    let home: PathBuf = home.components().collect();
+    if !entry_exists(&home)? {
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&home)?;
+    }
+    let metadata = fs::symlink_metadata(&home)?;
+    if !metadata.is_dir() || !private_mode(&metadata, uid, 0o700) {
+        return Err(Error::UnsafeDirectory);
+    }
+    // Resolve allowed ancestor aliases (e.g. /tmp) before SQLite's NOFOLLOW open.
+    Ok(home.canonicalize()?)
+}
+
+fn entry_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn checked_file(path: &Path, uid: u32) -> Result<bool, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && private_mode(&metadata, uid, 0o600) => Ok(true),
+        Ok(_) => Err(Error::UnsafeDatabaseFile),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn open_database(home: &Path, uid: u32) -> Result<Connection, Error> {
+    for suffix in SIDECARS {
+        checked_file(&home.join(format!("{DB}{suffix}")), uid)?;
+    }
+    let path = home.join(DB);
+    if !checked_file(&path, uid)? {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        // Set exact mode on our new file only, even with a restrictive umask.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    // On a failed open/migration leave sidecars available for the corruption backup.
+    conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    conn.busy_timeout(Duration::from_millis(5000))?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(Error::NewerSchema {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(Error::WalUnavailable);
+    }
+    conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+    migrate(&mut conn, version, MIGRATIONS)?;
+    if conn
+        .query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
+        .optional()?
+        .is_some()
+    {
+        return Err(Error::ForeignKeyViolation);
+    }
+    conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+    Ok(conn)
+}
+
+fn migrate(conn: &mut Connection, version: i64, migrations: &[(i64, &str)]) -> Result<(), Error> {
+    for &(next, sql) in migrations.iter().filter(|(next, _)| *next > version) {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", next)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn back_up_corrupt_database(home: &Path, uid: u32) -> Result<(), Error> {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::InvalidClock)?
+        .as_secs();
+    let mut files = Vec::new();
+    for suffix in SIDECARS.into_iter().chain([""]) {
+        let source = home.join(format!("{DB}{suffix}"));
+        let backup = home.join(format!("{DB}.corrupt.{seconds}{suffix}"));
+        if entry_exists(&backup)? {
+            return Err(Error::BackupExists);
+        }
+        if checked_file(&source, uid)? {
+            files.push((source, backup));
+        }
+    }
+    // Rename sidecars first. Do not create a new DB before all old entries are moved.
+    for (i, (source, backup)) in files.iter().enumerate() {
+        if let Err(error) = rename_exclusive(source, backup) {
+            for (source, backup) in files[..i].iter().rev() {
+                let _ = rename_exclusive(backup, source);
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn rename_exclusive(source: &Path, backup: &Path) -> Result<(), Error> {
+    let source = CString::new(source.as_os_str().as_bytes()).map_err(|_| Error::InvalidData)?;
+    let backup = CString::new(backup.as_os_str().as_bytes()).map_err(|_| Error::InvalidData)?;
+    // SAFETY: both path strings are NUL-terminated and live through the call.
+    if unsafe { libc::renamex_np(source.as_ptr(), backup.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        Err(Error::BackupExists)
+    } else {
+        Err(error.into())
+    }
+}

@@ -275,7 +275,7 @@ impl Detection {
     }
 }
 
-fn home() -> Result<PathBuf, Error> {
+pub(super) fn home() -> Result<PathBuf, Error> {
     env::var_os("ANYONE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
