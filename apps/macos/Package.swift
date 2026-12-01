@@ -13,7 +13,7 @@ let package = Package(
       name: "AnyOneApp",
       dependencies: ["CAnyoneCore"],
       resources: [.process("Terminal.metal")],
-      linkerSettings: [.unsafeFlags([coreArchive])]
+      linkerSettings: [.unsafeFlags([coreArchive]), .linkedLibrary("sqlite3")]
     ),
     .executableTarget(name: "anyOne", dependencies: ["AnyOneApp"]),
     .testTarget(name: "AnyOneAppTests", dependencies: ["AnyOneApp", "CAnyoneCore"]),
