@@ -1,10 +1,12 @@
 //! Single-threaded kqueue service. No terminal interpretation or global process setup.
 mod client;
+mod endpoint;
 mod poll;
 mod session;
 
 use self::{
     client::{Client, Handshake},
+    endpoint::{Endpoint, no_sigpipe},
     poll::Queue,
     session::{Session, pty_size},
 };
@@ -17,7 +19,6 @@ use std::ffi::OsString;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -31,6 +32,8 @@ pub const SOCKET_NAME: &str = "anyoned.sock";
 pub struct Config<'a> {
     pub home: &'a Path,
     pub idle_timeout: Duration,
+    /// Enable only when the host has blocked SIGTERM (the daemon binary).
+    pub watch_sigterm: bool,
 }
 
 impl<'a> Config<'a> {
@@ -38,7 +41,13 @@ impl<'a> Config<'a> {
         Self {
             home,
             idle_timeout: DEFAULT_IDLE,
+            watch_sigterm: false,
         }
+    }
+
+    pub fn socket_path(&self) -> io::Result<PathBuf> {
+        let home: PathBuf = self.home.components().collect();
+        endpoint::socket_path(&home)
     }
 }
 
@@ -73,8 +82,17 @@ pub fn run(config: Config<'_>, stop: Option<&Stop>) -> io::Result<()> {
             queue.wake()?;
         }
     }
+    if config.watch_sigterm {
+        queue.watch(
+            libc::SIGTERM as usize,
+            0,
+            libc::EVFILT_SIGNAL,
+            libc::EV_ADD | libc::EV_CLEAR,
+            0,
+        )?;
+    }
     let endpoint = Endpoint::open(config.home, &queue)?;
-    Server {
+    let mut server = Server {
         queue: &queue,
         endpoint,
         clients: HashMap::new(),
@@ -84,43 +102,18 @@ pub fn run(config: Config<'_>, stop: Option<&Stop>) -> io::Result<()> {
         stopping: false,
         stop_started: false,
         shutdown_reply: None,
-    }
-    .run(config.idle_timeout)
-}
-
-struct Endpoint {
-    path: PathBuf,
-    listener: UnixListener,
-}
-
-impl Endpoint {
-    fn open(home: &Path, queue: &Queue) -> io::Result<Self> {
-        let dir = home.join("run");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(SOCKET_NAME);
-        let listener = UnixListener::bind(&path)?;
-        let endpoint = Self { path, listener };
-        endpoint.listener.set_nonblocking(true)?;
-        queue.watch(
-            endpoint.listener.as_raw_fd() as usize,
-            0,
-            libc::EVFILT_READ,
-            libc::EV_ADD,
-            0,
-        )?;
-        Ok(endpoint)
-    }
-}
-
-impl Drop for Endpoint {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+    };
+    let result = server.run(config.idle_timeout);
+    server.endpoint.log.record(if result.is_ok() {
+        "daemon stopped"
+    } else {
+        "daemon stopped after service error"
+    });
+    result
 }
 
 struct Server<'a> {
     queue: &'a Queue,
-    endpoint: Endpoint,
     clients: HashMap<usize, Client>,
     sessions: BTreeMap<Uuid, Session>,
     session_ids: HashMap<usize, Uuid>,
@@ -128,6 +121,7 @@ struct Server<'a> {
     stopping: bool,
     stop_started: bool,
     shutdown_reply: Option<(usize, Instant)>,
+    endpoint: Endpoint, // Keep the lock through session teardown on errors, too.
 }
 
 impl Server<'_> {
@@ -146,14 +140,17 @@ impl Server<'_> {
         let mut orphan_alive = false;
         let mut reads = Vec::new();
         let mut writes = Vec::new();
+        let mut endpoint_error = None;
         loop {
             let mut accept = false;
+            let mut refresh = false;
             for ev in self.queue.wait(&mut events, deadline)? {
                 let id = ev.udata.addr();
                 if id == 0 {
                     match ev.filter {
-                        libc::EVFILT_USER => self.stopping = true,
+                        libc::EVFILT_USER | libc::EVFILT_SIGNAL => self.stopping = true,
                         libc::EVFILT_READ => accept = true,
+                        libc::EVFILT_VNODE => refresh = true,
                         _ => (),
                     }
                 } else if self.clients.contains_key(&id) {
@@ -172,8 +169,18 @@ impl Server<'_> {
                     }
                 }
             }
-            if accept && !self.stopping {
-                self.accept()?;
+            if !self.stopping {
+                let result = if refresh {
+                    self.endpoint.refresh(self.queue)
+                } else {
+                    Ok(())
+                };
+                if let Err(error) =
+                    result.and_then(|()| if accept { self.accept() } else { Ok(()) })
+                {
+                    self.stopping = true;
+                    endpoint_error = Some(error);
+                }
             }
             for id in reads.drain(..) {
                 if self.stopping {
@@ -197,7 +204,7 @@ impl Server<'_> {
             self.service_clients();
             if self.stopping {
                 if self.sessions.is_empty() && self.clients.is_empty() {
-                    return Ok(());
+                    return endpoint_error.map_or(Ok(()), Err);
                 }
                 deadline = earlier(deadline, self.shutdown_reply.map(|(_, due)| due));
             } else if self.clients.is_empty() {
@@ -207,7 +214,7 @@ impl Server<'_> {
                 if orphan_poll.is_none_or(|due| now >= due) {
                     orphan_alive = false;
                     for s in self.sessions.values_mut() {
-                        if s.exit.is_none() {
+                        if !s.root_reaped() {
                             root_alive = true;
                         } else {
                             orphan_alive |= s.alive();
@@ -215,7 +222,7 @@ impl Server<'_> {
                     }
                     orphan_poll = orphan_alive.then(|| now + ORPHAN_POLL);
                 } else {
-                    root_alive = self.sessions.values().any(|s| s.exit.is_none());
+                    root_alive = self.sessions.values().any(|s| !s.root_reaped());
                 }
                 deadline = earlier(deadline, orphan_poll);
                 if root_alive || orphan_alive {
@@ -236,12 +243,24 @@ impl Server<'_> {
 
     fn accept(&mut self) -> io::Result<()> {
         for _ in 0..ACCEPT_BUDGET {
-            let socket = match poll::retry(|| self.endpoint.listener.accept()) {
+            let socket = match poll::retry(|| self.endpoint.listener().accept()) {
                 Ok((socket, _)) => socket,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => continue,
                 Err(error) => return Err(error),
             };
-            socket.set_nonblocking(true)?;
+            let Some(socket) = self.endpoint.check_peer(socket) else {
+                continue;
+            };
+            if no_sigpipe(socket.as_raw_fd())
+                .and_then(|()| socket.set_nonblocking(true))
+                .is_err()
+            {
+                self.endpoint
+                    .log
+                    .record("rejected socket peer: socket setup failed");
+                continue;
+            }
             let id = self.allocate_id();
             self.queue.watch(
                 socket.as_raw_fd() as usize,
@@ -374,7 +393,7 @@ impl Server<'_> {
         }
         self.stop_started = true;
         self.queue.watch(
-            self.endpoint.listener.as_raw_fd() as usize,
+            self.endpoint.listener().as_raw_fd() as usize,
             0,
             libc::EVFILT_READ,
             libc::EV_DELETE,

@@ -1,0 +1,86 @@
+use anyoned::server::{self, Config};
+use std::fs::OpenOptions;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+// Darwin pthread/qos.h; libc does not expose this entry point.
+const QOS_CLASS_UTILITY: u32 = 0x11;
+unsafe extern "C" {
+    fn pthread_set_qos_class_self_np(class: u32, relative_priority: libc::c_int) -> libc::c_int;
+}
+
+fn setup() -> io::Result<()> {
+    // SAFETY: this is the binary's main thread, before starting the server.
+    // The local signal set is initialized before use, and no old mask is requested.
+    let result = unsafe {
+        let mut mask = 0;
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut())
+    };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result));
+    }
+    // SAFETY: restore the default disposition after Rust runtime startup;
+    // each server socket suppresses SIGPIPE locally.
+    if unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: changes QoS of this thread only; relative priority 0 is valid.
+    let result = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result));
+    }
+    let null = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")?;
+    let null: OwnedFd = if null.as_raw_fd() <= 2 {
+        // SAFETY: null is live; allocate outside stdio so its owner cannot
+        // close one of the descriptors just redirected by dup2 below.
+        let fd = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fcntl returned a fresh descriptor.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    } else {
+        null.into()
+    };
+    for stdio in 0..=2 {
+        // SAFETY: null is live, and replacing stdio is intentional in this bin.
+        if unsafe { libc::dup2(null.as_raw_fd(), stdio) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn run() -> io::Result<()> {
+    let home = std::env::var_os("ANYONE_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|p| !p.is_empty())
+                .map(|home| PathBuf::from(home).join(".anyone"))
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ANYONE_HOME and HOME are unset"))?;
+    let mut config = Config::new(&home);
+    config.socket_path()?; // Report path length before redirecting stderr.
+    config.watch_sigterm = true;
+    setup()?;
+    server::run(config, None)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("anyoned: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

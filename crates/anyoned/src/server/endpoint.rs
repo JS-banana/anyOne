@@ -1,0 +1,328 @@
+use super::{
+    SOCKET_NAME,
+    poll::{Queue, cvt, retry},
+};
+use std::ffi::CString;
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    net::{UnixListener, UnixStream},
+};
+use std::path::{Path, PathBuf};
+
+const LOCK_NAME: &str = "anyoned.lock";
+const LOG_NAME: &str = "anyoned.log";
+const LOG_LIMIT: u64 = 1024 * 1024;
+const UNIX_PATH_BYTES: usize = 104; // Darwin sockaddr_un.sun_path, including the NUL.
+
+pub(super) fn socket_path(home: &Path) -> io::Result<PathBuf> {
+    let path = home.join("run").join(SOCKET_NAME);
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= UNIX_PATH_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "anyoned socket path is {} bytes ({} including NUL); maximum is {UNIX_PATH_BYTES} including NUL",
+                bytes.len(),
+                bytes.len() + 1
+            ),
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "anyoned socket path contains NUL",
+        ));
+    }
+    Ok(path)
+}
+
+pub(super) struct Endpoint {
+    socket: BoundSocket, // Drop/unlink before releasing the lock below.
+    directory: File,
+    pub log: Log,
+    uid: libc::uid_t,
+    lock: File,
+}
+
+impl Endpoint {
+    pub fn open(home: &Path, queue: &Queue) -> io::Result<Self> {
+        let home: PathBuf = home.components().collect();
+        let path = socket_path(&home)?;
+        let dir = path.parent().unwrap();
+        // SAFETY: no arguments, reads the effective UID of this process.
+        let uid = unsafe { libc::geteuid() };
+        private_directory(&home, uid)?;
+        private_directory(dir, uid)?;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_EVTONLY)
+            .open(dir)?;
+        let dir_metadata = directory.metadata()?;
+        verify_directory(&dir_metadata, uid)?;
+        verify_identity(&dir_metadata, &fs::symlink_metadata(dir)?)?;
+        let lock_path = dir.join(LOCK_NAME);
+        let lock = private_file(&lock_path, uid, false)?;
+        // SAFETY: live fd, LOCK_NB avoids blocking the daemon on another owner.
+        retry(|| cvt(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }))
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    io::Error::new(io::ErrorKind::AddrInUse, "anyoned lock is already held")
+                } else {
+                    err
+                }
+            })?;
+        verify_identity(&lock.metadata()?, &fs::symlink_metadata(&lock_path)?)?;
+        let mut log = Log::open(dir, uid)?;
+        queue.watch(
+            directory.as_raw_fd() as usize,
+            0,
+            libc::EVFILT_VNODE,
+            libc::EV_ADD | libc::EV_CLEAR,
+            libc::NOTE_WRITE
+                | libc::NOTE_DELETE
+                | libc::NOTE_RENAME
+                | libc::NOTE_REVOKE
+                | libc::NOTE_ATTRIB,
+        )?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_socket() && meta.uid() == uid => {
+                fs::remove_file(&path)?
+            }
+            Ok(_) => return Err(denied("not an owned socket at the anyoned socket path")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let socket = BoundSocket::bind(path, queue, uid)?;
+        log.record("daemon started");
+        Ok(Self {
+            socket,
+            directory,
+            log,
+            uid,
+            lock,
+        })
+    }
+
+    pub fn listener(&self) -> &UnixListener {
+        &self.socket.listener
+    }
+
+    pub fn check_peer(&mut self, socket: UnixStream) -> Option<UnixStream> {
+        accept_peer(socket, self.uid, &mut self.log)
+    }
+
+    pub fn refresh(&mut self, queue: &Queue) -> io::Result<()> {
+        let dir = self.socket.path.parent().unwrap();
+        let meta = fs::symlink_metadata(dir)?;
+        verify_directory(&meta, self.uid)?;
+        verify_identity(&self.directory.metadata()?, &meta)?;
+        verify_identity(
+            &self.lock.metadata()?,
+            &fs::symlink_metadata(dir.join(LOCK_NAME))?,
+        )?;
+        match fs::symlink_metadata(&self.socket.path) {
+            Ok(meta) => verify_identity(&self.socket.metadata, &meta),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.socket.unlink_on_drop = false;
+                self.socket = BoundSocket::bind(self.socket.path.clone(), queue, self.uid)?;
+                self.log.record("rebound missing socket");
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+struct BoundSocket {
+    path: PathBuf,
+    listener: UnixListener,
+    metadata: Metadata,
+    unlink_on_drop: bool,
+}
+
+impl BoundSocket {
+    fn bind(path: PathBuf, queue: &Queue, uid: libc::uid_t) -> io::Result<Self> {
+        let listener = UnixListener::bind(&path)?;
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.file_type().is_socket() || metadata.uid() != uid {
+            return Err(denied("unexpected socket identity after bind"));
+        }
+        let socket = Self {
+            path,
+            listener,
+            metadata,
+            unlink_on_drop: true,
+        };
+        chmod_no_follow(&socket.path, 0o600)?;
+        let meta = fs::symlink_metadata(&socket.path)?;
+        verify_identity(&socket.metadata, &meta)?;
+        if meta.mode() & 0o7777 != 0o600 {
+            return Err(denied("anyoned socket must have mode 0600"));
+        }
+        no_sigpipe(socket.listener.as_raw_fd())?;
+        socket.listener.set_nonblocking(true)?;
+        queue.watch(
+            socket.listener.as_raw_fd() as usize,
+            0,
+            libc::EVFILT_READ,
+            libc::EV_ADD,
+            0,
+        )?;
+        Ok(socket)
+    }
+}
+
+impl Drop for BoundSocket {
+    fn drop(&mut self) {
+        // Do not unlink a replacement path that we did not bind.
+        if self.unlink_on_drop
+            && fs::symlink_metadata(&self.path)
+                .is_ok_and(|meta| verify_identity(&self.metadata, &meta).is_ok())
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(super) fn no_sigpipe(fd: RawFd) -> io::Result<()> {
+    let enabled: libc::c_int = 1;
+    // SAFETY: caller keeps the socket open; the option reads a single int.
+    cvt(unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            std::ptr::from_ref(&enabled).cast(),
+            size_of_val(&enabled) as libc::socklen_t,
+        )
+    })?;
+    Ok(())
+}
+
+fn accept_peer(socket: UnixStream, uid: libc::uid_t, log: &mut Log) -> Option<UnixStream> {
+    if check_peer(socket.as_raw_fd(), uid).is_ok() {
+        Some(socket)
+    } else {
+        log.record("rejected socket peer: UID check failed");
+        None
+    }
+}
+
+fn check_peer(fd: RawFd, uid: libc::uid_t) -> io::Result<()> {
+    let (mut peer, mut group) = (0, 0);
+    // SAFETY: fd is a live connected Unix socket; both outputs are writable.
+    cvt(unsafe { libc::getpeereid(fd, &mut peer, &mut group) })?;
+    if peer != uid {
+        return Err(denied("anyoned peer UID mismatch"));
+    }
+    Ok(())
+}
+
+fn private_directory(path: &Path, uid: libc::uid_t) -> io::Result<()> {
+    DirBuilder::new().mode(0o700).recursive(true).create(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.uid() != uid {
+        return Err(denied("anyoned directory is not an owned real directory"));
+    }
+    if meta.mode() & 0o7777 != 0o700 {
+        chmod_no_follow(path, 0o700)?;
+        let updated = fs::symlink_metadata(path)?;
+        verify_identity(&meta, &updated)?;
+        verify_directory(&updated, uid)?;
+    }
+    Ok(())
+}
+
+fn verify_directory(meta: &Metadata, uid: libc::uid_t) -> io::Result<()> {
+    if meta.is_dir() && meta.uid() == uid && meta.mode() & 0o7777 == 0o700 {
+        Ok(())
+    } else {
+        Err(denied(
+            "anyoned directory must be owned, real, and mode 0700",
+        ))
+    }
+}
+
+fn verify_identity(first: &Metadata, second: &Metadata) -> io::Result<()> {
+    if first.dev() == second.dev() && first.ino() == second.ino() {
+        Ok(())
+    } else {
+        Err(denied("anyoned runtime path was replaced"))
+    }
+}
+
+fn chmod_no_follow(path: &Path, mode: libc::mode_t) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: live NUL-terminated pathname; lchmod does not follow a final symlink.
+    cvt(unsafe { libc::lchmod(path.as_ptr(), mode) })?;
+    Ok(())
+}
+
+fn private_file(path: &Path, uid: libc::uid_t, append: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(!append)
+        .append(append)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 {
+        return Err(denied("anyoned lock/log is not an owned regular file"));
+    }
+    if meta.mode() & 0o7777 != 0o600 {
+        file.set_permissions(Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+fn denied(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+pub(super) struct Log {
+    path: PathBuf,
+    file: File,
+    uid: libc::uid_t,
+    len: u64,
+}
+
+impl Log {
+    fn open(dir: &Path, uid: libc::uid_t) -> io::Result<Self> {
+        let path = dir.join(LOG_NAME);
+        let file = private_file(&path, uid, true)?;
+        let len = file.metadata()?.len();
+        Ok(Self {
+            path,
+            file,
+            uid,
+            len,
+        })
+    }
+
+    pub fn record(&mut self, message: &'static str) {
+        // Only fixed diagnostic strings reach the log, never request values.
+        let _ = self.append(message.as_bytes());
+    }
+
+    fn append(&mut self, message: &[u8]) -> io::Result<()> {
+        let bytes = message.len() as u64 + 1;
+        if self.len + bytes > LOG_LIMIT {
+            verify_identity(&self.file.metadata()?, &fs::symlink_metadata(&self.path)?)?;
+            if self.len > LOG_LIMIT {
+                self.file.set_len(LOG_LIMIT)?;
+            }
+            fs::rename(&self.path, self.path.with_file_name("anyoned.log.1"))?;
+            self.file = private_file(&self.path, self.uid, true)?;
+            self.len = 0;
+        }
+        self.file.write_all(message)?;
+        self.file.write_all(b"\n")?;
+        self.len += bytes;
+        Ok(())
+    }
+}

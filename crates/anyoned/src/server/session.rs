@@ -87,8 +87,12 @@ impl Session {
         Ok(s)
     }
 
+    pub fn root_reaped(&self) -> bool {
+        self.root_exit.is_some()
+    }
+
     pub fn alive(&mut self) -> bool {
-        self.root_exit.is_none() || self.pty.signal_group(0)
+        !self.root_reaped() || self.pty.signal_group(0)
     }
 
     pub fn start_close(&mut self, now: Instant) {
