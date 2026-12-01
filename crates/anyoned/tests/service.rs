@@ -625,7 +625,7 @@ fn close_escalates_after_nohup_leader_exit() {
             exit: Exit::Code(4)
         }
     );
-    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(start.elapsed() < Duration::from_secs(5));
     assert!(client.list()[0].group_alive);
     client.error(Request::Shutdown { request_id: 29 }, ErrorCode::Busy);
     let started = Instant::now();

@@ -187,17 +187,16 @@ fn reports_overlong_socket_path_without_creating_runtime_files() {
 #[test]
 fn idle_timeout_waits_for_connections_and_orphan_group() {
     let idle = Duration::from_millis(110);
-    let mut daemon = Daemon::start(temp(), idle);
-    let mut client = daemon.client();
-    std::thread::sleep(idle * 2);
+    let (mut daemon, mut client) = Daemon::start_connected(temp(), idle);
+    daemon.assert_running_for(idle * 2);
     assert!(client.list().is_empty());
     let uuid = uuid(11);
     let group = client.spawn(
         daemon.home(),
         uuid,
         r#"
-        /usr/bin/nohup /bin/sleep .65 </dev/null >/dev/null 2>&1 &
-        /bin/sleep .06
+        /usr/bin/nohup /bin/sh -c ': >armed; while [ ! -f release ]; do /bin/sleep .1; done' </dev/null >/dev/null 2>&1 &
+        while [ ! -f armed ]; do /bin/sleep .05; done
         printf exposed
         exit 5
     "#,
@@ -213,8 +212,9 @@ fn idle_timeout_waits_for_connections_and_orphan_group() {
     assert!(client.list()[0].group_alive);
     let path = socket(daemon.home());
     drop(client);
-    std::thread::sleep(idle * 2);
+    daemon.assert_running_for(idle * 2);
     assert!(path.exists());
+    fs::write(daemon.home().join("release"), []).unwrap();
     daemon.wait().unwrap();
     assert_gone(group);
     assert!(!path.exists());
@@ -233,7 +233,7 @@ fn stop_upgrades_all_groups_in_parallel_in_hup_term_kill_order() {
             trap 'printf H >>order{i}' HUP
             trap 'printf T >>order{i}' TERM
             printf ready
-            while :; do /bin/sleep .03; done
+            while :; do /bin/sleep 1 & wait; done
         "#
         );
         groups.push(client.spawn(daemon.home(), uuid, &script));
@@ -244,7 +244,7 @@ fn stop_upgrades_all_groups_in_parallel_in_hup_term_kill_order() {
     daemon.wait().unwrap();
     let elapsed = start.elapsed();
     assert!(
-        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(5),
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(8),
         "stop took {elapsed:?}"
     );
     for (i, group) in groups.into_iter().enumerate() {

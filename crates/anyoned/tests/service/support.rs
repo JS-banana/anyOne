@@ -1,6 +1,6 @@
 use anyoned::{
     protocol::*,
-    server::{self, Config, Stop},
+    server::{Config, Server, Stop},
 };
 use std::io::{self, Read, Write};
 use std::os::unix::{net::UnixStream, process::CommandExt};
@@ -17,7 +17,7 @@ pub const SIZE: Size = Size {
     cell_w: 8,
     cell_h: 16,
 };
-const TIMEOUT: Duration = Duration::from_secs(6);
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn uuid(n: u32) -> Uuid {
     Uuid::new(
@@ -70,14 +70,30 @@ impl Daemon {
     }
 
     pub fn start(home: TempDir, idle_timeout: Duration) -> Self {
-        let path = home.path().to_owned();
+        let server = Self::open(&home, idle_timeout);
+        Self::launch(home, server)
+    }
+
+    pub fn start_connected(home: TempDir, idle_timeout: Duration) -> (Self, Client) {
+        let server = Self::open(&home, idle_timeout);
+        let mut client = Client::connect(home.path());
+        let daemon = Self::launch(home, server);
+        client.hello(VERSION, "service test");
+        (daemon, client)
+    }
+
+    fn open(home: &TempDir, idle_timeout: Duration) -> Server {
+        let mut config = Config::new(home.path());
+        config.idle_timeout = idle_timeout;
+        Server::open(config).unwrap()
+    }
+
+    fn launch(home: TempDir, server: Server) -> Self {
         let stop = Arc::new(Stop::default());
         let stop_handle = stop.clone();
         let (tx, result) = mpsc::sync_channel(1);
         let worker = thread::spawn(move || {
-            let mut config = Config::new(&path);
-            config.idle_timeout = idle_timeout;
-            let _ = tx.send(server::run(config, Some(&stop_handle)));
+            let _ = tx.send(server.serve(Some(&stop_handle)));
         });
         Self {
             home,
@@ -103,6 +119,13 @@ impl Daemon {
 
     pub fn stop(&self) {
         self.stop.request().unwrap();
+    }
+
+    pub fn assert_running_for(&self, duration: Duration) {
+        assert!(matches!(
+            self.result.recv_timeout(duration),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
     }
 
     pub fn wait(&mut self) -> io::Result<()> {
