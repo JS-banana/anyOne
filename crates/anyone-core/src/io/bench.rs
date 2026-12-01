@@ -101,16 +101,6 @@ fn process_cpu(pid: i32) -> f64 {
 #[test]
 #[ignore = "release unpaced M1 fixture throughput through anyoned"]
 fn bench_pty() {
-    measure_pty(0);
-}
-
-#[test]
-#[ignore = "release throughput of the same fixture at 60 MB/s offered load"]
-fn bench_paced_throughput() {
-    measure_pty(60_000_000);
-}
-
-fn measure_pty(bytes_per_second: u64) {
     let daemon = RealDaemon::new();
     let fixtures: [&[u8]; 5] = [
         include_bytes!("../../tests/fixtures/claude2.pty.bin"),
@@ -146,20 +136,7 @@ fn measure_pty(bytes_per_second: u64) {
         exec 3<&0
         /bin/cat <&3 >/dev/null &
         reader=$!
-        if [ "$2" = 0 ]; then
-            /bin/cat "$1"
-        else
-            /usr/bin/perl -MTime::HiRes=time,sleep -e '
-                open my $f, "<", $ARGV[0] or die "open: $!";
-                my $start = time; my $bytes = 0;
-                while (my $n = read($f, my $chunk, 262144)) {
-                    print $chunk or die "write: $!";
-                    $bytes += $n;
-                    my $delay = $start + $bytes / $ARGV[1] - time;
-                    sleep $delay if $delay > 0;
-                }
-            ' "$1" "$2"
-        fi
+        /bin/cat "$1"
         status=$?
         kill "$reader" 2>/dev/null
         wait "$reader" 2>/dev/null
@@ -167,7 +144,6 @@ fn measure_pty(bytes_per_second: u64) {
     "#,
             "sh",
             file.path().to_str().unwrap(),
-            &bytes_per_second.to_string(),
         ],
     );
     rt.visible(id, true).unwrap();
@@ -192,7 +168,12 @@ fn measure_pty(bytes_per_second: u64) {
     let wall = start.elapsed().as_secs_f64();
     let used = cpu() - before;
     let daemon_used = process_cpu(pid) - daemon_before;
-    assert_eq!(exit, Exit::Code(0));
+    // Lagged is now surfaced as an unknown exit by the core.
+    assert_eq!(
+        exit,
+        Exit::Code(0),
+        "the live attachment must survive unpaced output"
+    );
     println!(
         "{bytes} bytes; wall={wall:.3}s; {:.2} MB/s; core CPU={used:.3}s; daemon CPU={daemon_used:.3}s; Dirty={dirty}; dropped replies={dropped}",
         bytes as f64 / 1_000_000.0 / wall,
