@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 const WRITE_LIMIT: usize = 8 * 1024 * 1024;
 const REAP_RETRY: Duration = Duration::from_millis(1);
 const CLOSE_LINGER: Duration = Duration::from_secs(1);
-const PAUSE_READ_AT: u64 = if CAPACITY / 2 < 512 * 1024 {
+pub(super) const PAUSE_READ_AT: u64 = if CAPACITY / 2 < 512 * 1024 {
     (CAPACITY / 2) as u64
 } else {
     512 * 1024
