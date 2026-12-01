@@ -5,4 +5,5 @@ pub mod git;
 mod io;
 pub mod observe;
 pub mod store;
+mod text;
 mod vt;

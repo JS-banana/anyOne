@@ -2,7 +2,9 @@
 //! This module never spawns processes or writes vendor data.
 
 mod identity;
+mod title;
 pub use identity::{VendorSession, probe_vendor_session, scan_vendor_session};
+pub use title::TitleScan;
 
 use crate::{env, store::Session};
 use std::collections::BTreeMap;
