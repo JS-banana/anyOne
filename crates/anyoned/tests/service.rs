@@ -239,7 +239,8 @@ fn blocked_pty_rejects_whole_input_frames_without_blocking_other_clients() {
         "/bin/stty raw -echo; printf ready; exec /bin/sleep 15",
     );
     assert_eq!(blocked.output(id, 0, 5), b"ready");
-    for request_id in 10..142 {
+    let inputs = 10..170;
+    for request_id in inputs.clone() {
         blocked.send(Request::Input {
             request_id,
             uuid: id,
@@ -250,23 +251,43 @@ fn blocked_pty_rejects_whole_input_frames_without_blocking_other_clients() {
     let distinct = uuid(4);
     other.spawn(daemon.home(), distinct, "printf fast");
     assert_eq!(other.output(distinct, 0, 4), b"fast");
-    blocked.send(Request::List { request_id: 142 });
+    let barrier = inputs.end;
+    blocked.send(Request::List {
+        request_id: barrier,
+    });
     let mut rejected = Vec::new();
+    let mut flushed = 0;
     loop {
         match blocked.recv() {
-            Message::InputFlushed { uuid, bytes } => assert!(uuid == id && bytes > 0),
+            Message::InputFlushed { uuid, bytes } => {
+                assert!(uuid == id && bytes > 0);
+                flushed += bytes as usize;
+            }
             Message::Error {
                 request_id,
                 code: ErrorCode::QueueFull,
                 ..
-            } => rejected.push(request_id),
-            Message::Sessions {
-                request_id: 142, ..
-            } => break,
+            } => {
+                assert!(inputs.contains(&request_id));
+                assert!(
+                    rejected
+                        .last()
+                        .is_none_or(|previous| *previous < request_id)
+                );
+                rejected.push(request_id);
+            }
+            Message::Sessions { request_id, .. } if request_id == barrier => break,
             other => panic!("unexpected {other:?}"),
         }
     }
-    assert_eq!(rejected, [138, 139, 140, 141]);
+    const LIMIT: usize = 8 * 1024 * 1024;
+    assert_eq!(rejected.last(), Some(&(inputs.end - 1)));
+    let accepted = (inputs.len() - rejected.len()) * MAX_DATA;
+    assert!(
+        (LIMIT..=LIMIT + flushed).contains(&accepted),
+        "accepted {accepted} bytes, flushed {flushed} bytes, rejected {} whole frames",
+        rejected.len()
+    );
 }
 
 #[test]
