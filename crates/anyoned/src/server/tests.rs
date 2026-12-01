@@ -278,6 +278,138 @@ fn accept_reset_and_fd_exhaustion_preserve_sessions_without_spinning() {
 }
 
 #[test]
+fn closing_session_rejects_attach_and_preserves_the_final_stream() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let mut server = Server::open(Config::new(home.path())).unwrap();
+    let uuid = uuid(5);
+    let (owner, mut peer) = add_session(
+        &mut server,
+        home.path(),
+        uuid,
+        r#"
+        trap 'printf tail; while [ ! -f finish ]; do /bin/sleep .02; done; exit 7' HUP
+        printf ready
+        while :; do /bin/sleep 1 & wait; done
+        "#,
+    );
+    let mut buf = [0; MAX_DATA];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.sessions[&uuid].ring.tail() < 5 {
+        server.session(uuid).unwrap().read_ready = true;
+        server.service_sessions(&mut buf, Instant::now());
+        assert!(Instant::now() < deadline, "PTY did not become ready");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut attached = server.clients.remove(&owner).unwrap();
+    attached.send(owner, &mut server.sessions).unwrap();
+    assert!(matches!(recv(&mut peer), Message::Spawned { .. }));
+    assert_eq!(
+        recv(&mut peer),
+        Message::Output {
+            uuid,
+            offset: 0,
+            bytes: b"ready".to_vec()
+        }
+    );
+    server.request(
+        owner,
+        &mut attached,
+        Request::Close {
+            request_id: 2,
+            uuid,
+        },
+    );
+    server.clients.insert(owner, attached);
+
+    let (socket, mut observer) = UnixStream::pair().unwrap();
+    observer
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let other = server.allocate_id().unwrap();
+    let mut client = Client::new(socket);
+    client.handshake = Handshake::Compatible;
+    let attach = |request_id| Request::Attach {
+        request_id,
+        uuid,
+        from: 5,
+    };
+    assert!(server.sessions[&uuid].retire_at.is_none());
+    assert_eq!(
+        server.dispatch(other, &mut client, attach(3)).unwrap_err(),
+        ErrorCode::NotRunning
+    );
+
+    // Read the tail into the ring without delivering it, then let the child
+    // exit. Step the remaining phases without racing the linger wall clock.
+    while server.sessions[&uuid].ring.tail() < 9 {
+        server.session(uuid).unwrap().read_ready = true;
+        server.service_sessions(&mut buf, Instant::now());
+        assert!(Instant::now() < deadline, "PTY did not write its tail");
+        thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::write(home.path().join("finish"), []).unwrap();
+    let now = loop {
+        let now = Instant::now();
+        server.session(uuid).unwrap().note_exit(now);
+        server.service_sessions(&mut buf, now);
+        if server.sessions[&uuid].retire_at.is_some() {
+            break now;
+        }
+        assert!(now < deadline, "PTY did not finish closing");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(server.retire_closed(now).is_some());
+    server.request(other, &mut client, attach(4));
+    server.request(other, &mut client, Request::List { request_id: 5 });
+    client.send(other, &mut server.sessions).unwrap();
+    assert!(matches!(
+        recv(&mut observer),
+        Message::Error {
+            request_id: 4,
+            code: ErrorCode::NotRunning,
+            ..
+        }
+    ));
+    assert!(
+        matches!(recv(&mut observer), Message::Sessions { request_id: 5, sessions }
+        if sessions.len() == 1 && sessions[0].uuid == uuid && !sessions[0].group_alive)
+    );
+    assert_eq!(server.sessions[&uuid].owner, Some(owner));
+
+    server
+        .clients
+        .get_mut(&owner)
+        .unwrap()
+        .send(owner, &mut server.sessions)
+        .unwrap();
+    assert!(server.retire_closed(now).is_none());
+    assert!(!server.sessions.contains_key(&uuid));
+    server
+        .clients
+        .get_mut(&owner)
+        .unwrap()
+        .send(owner, &mut server.sessions)
+        .unwrap();
+    assert_eq!(recv(&mut peer), Message::Ok { request_id: 2 });
+    assert_eq!(
+        recv(&mut peer),
+        Message::Output {
+            uuid,
+            offset: 5,
+            bytes: b"tail".to_vec()
+        }
+    );
+    assert_eq!(
+        recv(&mut peer),
+        Message::Exit {
+            uuid,
+            exit: Exit::Code(7)
+        }
+    );
+    assert_eq!(recv(&mut peer), Message::Detached { uuid });
+}
+
+#[test]
 fn exhausting_kqueue_tokens_does_not_reuse_an_id() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let mut server = Server::open(Config::new(home.path())).unwrap();

@@ -104,8 +104,13 @@ impl Session {
         }
     }
 
+    pub fn is_closing(&self) -> bool {
+        // The close state remains set through the final output's retention window.
+        self.closing.is_some()
+    }
+
     pub fn running(&self) -> bool {
-        self.closing.is_none() && self.root_exit.is_none() && !self.eof
+        !self.is_closing() && self.root_exit.is_none() && !self.eof
     }
 
     pub fn snapshot(&mut self, uuid: Uuid) -> crate::protocol::Session {

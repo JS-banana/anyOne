@@ -265,7 +265,7 @@ impl Server {
                     deadline = earlier(deadline, orphan_poll);
                 } else {
                     let since = *idle_since.get_or_insert(now);
-                    if now - since >= idle_timeout {
+                    if now.saturating_duration_since(since) >= idle_timeout {
                         return;
                     }
                     deadline = earlier(deadline, since.checked_add(idle_timeout));
@@ -653,6 +653,9 @@ impl Server {
                     .sessions
                     .get_mut(&uuid)
                     .ok_or(ErrorCode::UnknownSession)?;
+                if s.is_closing() {
+                    return Err(ErrorCode::NotRunning);
+                }
                 let end = s.ring.tail();
                 if from > end {
                     return Err(ErrorCode::InvalidArgument);
