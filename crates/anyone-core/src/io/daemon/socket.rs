@@ -143,7 +143,16 @@ impl Socket {
         self.writers.retain(|&writer| writer != uuid);
     }
 
-    pub fn watch_write(&mut self, queue: &Queue) -> io::Result<()> {
+    pub fn send_round(&mut self, queue: &Queue, writable: bool) -> io::Result<()> {
+        // On the leading edge try the nonblocking write directly. Wait on
+        // kqueue only while bytes actually remain after the optimistic send.
+        if writable || !self.watching_write {
+            self.flush()?;
+        }
+        self.watch_write(queue)
+    }
+
+    fn watch_write(&mut self, queue: &Queue) -> io::Result<()> {
         let watch = !self.sending.is_empty()
             || !self.control.is_empty()
             || self.pending_close()
@@ -162,7 +171,7 @@ impl Socket {
         Ok(())
     }
 
-    pub fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         let mut budget = IO_BUDGET;
         while budget > 0 {
             if self.sending.is_empty() && !self.stage()? {

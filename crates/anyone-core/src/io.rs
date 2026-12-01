@@ -287,8 +287,7 @@ impl<'a> Driver<'a> {
                 self.command(cmd, callback);
             }
             if let Some(socket) = &mut self.socket
-                && ((write && socket.flush().is_err())
-                    || socket.watch_write(&self.shared.queue).is_err())
+                && socket.send_round(&self.shared.queue, write).is_err()
             {
                 self.disconnect();
             }

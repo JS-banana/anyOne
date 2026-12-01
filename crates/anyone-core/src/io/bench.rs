@@ -1,29 +1,12 @@
 mod compression;
 mod concurrent;
 
-use super::*;
+use super::{test_support::RealDaemon, *};
 use crate::vt::{AnyoneFrame, AnyoneRenderResult};
 use anyoned::protocol::Exit;
-use std::{
-    ffi::OsString,
-    io::Write,
-    path::{Path, PathBuf},
-    sync::mpsc,
-    time::Duration,
-};
+use std::{ffi::OsString, io::Write, sync::mpsc, time::Duration};
 
 const PI: &[u8] = include_bytes!("../../tests/fixtures/pi1.pty.bin");
-
-fn isolated_home() {
-    let path =
-        std::env::var_os("ANYONE_HOME").expect("set ANYONE_HOME to an empty /tmp test directory");
-    let path = PathBuf::from(path).canonicalize().unwrap();
-    assert!(path.starts_with("/private/tmp") && path != Path::new("/private/tmp"));
-    assert!(
-        path.read_dir().unwrap().next().is_none(),
-        "benchmark needs its own empty home"
-    );
-}
 
 fn spawn(rt: &Runtime, argv: &[&str]) -> u64 {
     rt.spawn(Spawn {
@@ -41,10 +24,10 @@ fn spawn(rt: &Runtime, argv: &[&str]) -> u64 {
 }
 
 #[test]
-#[ignore = "spawn latency benchmark; set ANYONE_HOME to an empty /tmp directory"]
+#[ignore = "spawn latency benchmark through anyoned"]
 fn bench_spawn() {
-    isolated_home();
-    let rt = Runtime::new(Box::new(|_, _| {}), None).unwrap();
+    let daemon = RealDaemon::new();
+    let rt = daemon.runtime(Box::new(|_, _| {}));
     let mut samples: [Duration; 50] = std::array::from_fn(|_| {
         let start = Instant::now();
         let id = spawn(&rt, &["/usr/bin/true"]);
@@ -78,30 +61,57 @@ fn cpu() -> f64 {
     }
 }
 
-fn footprint() -> f64 {
+fn process_usage(pid: i32) -> libc::rusage_info_v4 {
     // SAFETY: RUSAGE_INFO_V4 selects the matching writable struct, initialized
     // on success. Despite the signature's typedef, buffer points to the struct.
     unsafe {
         let mut usage = MaybeUninit::<libc::rusage_info_v4>::uninit();
-        let status = libc::proc_pid_rusage(
-            libc::getpid(),
-            libc::RUSAGE_INFO_V4,
-            usage.as_mut_ptr().cast(),
-        );
+        let status = libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast());
         assert_eq!(
             status,
             0,
             "proc_pid_rusage: {}",
             std::io::Error::last_os_error()
         );
-        usage.assume_init().ri_phys_footprint as f64 / 1_000_000.0
+        usage.assume_init()
     }
 }
 
+fn footprint() -> f64 {
+    footprint_of(std::process::id() as i32)
+}
+
+fn footprint_of(pid: i32) -> f64 {
+    process_usage(pid).ri_phys_footprint as f64 / 1e6
+}
+
+// proc_pid_rusage's CPU counters are Mach ticks, unlike getrusage's timevals.
+#[allow(deprecated)]
+fn process_cpu(pid: i32) -> f64 {
+    let usage = process_usage(pid);
+    let mut base = libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
+    // SAFETY: base is writable storage for Darwin's timebase output.
+    let result = unsafe { libc::mach_timebase_info(&mut base) };
+    assert_eq!(result, libc::KERN_SUCCESS);
+    (usage.ri_user_time + usage.ri_system_time) as f64 * f64::from(base.numer)
+        / f64::from(base.denom)
+        / 1e9
+}
+
 #[test]
-#[ignore = "release throughput benchmark; set ANYONE_HOME to an empty /tmp directory"]
+#[ignore = "release unpaced M1 fixture throughput through anyoned"]
 fn bench_pty() {
-    isolated_home();
+    measure_pty(0);
+}
+
+#[test]
+#[ignore = "release throughput of the same fixture at 60 MB/s offered load"]
+fn bench_paced_throughput() {
+    measure_pty(60_000_000);
+}
+
+fn measure_pty(bytes_per_second: u64) {
+    let daemon = RealDaemon::new();
     let fixtures: [&[u8]; 5] = [
         include_bytes!("../../tests/fixtures/claude2.pty.bin"),
         include_bytes!("../../tests/fixtures/claude4.pty.bin"),
@@ -117,18 +127,14 @@ fn bench_pty() {
         file.write_all(&mixed).unwrap();
     }
     let (tx, rx) = mpsc::channel();
-    let rt = Runtime::new(
-        Box::new(move |_, event| {
-            let item = match event {
-                Event::Dirty => (true, None),
-                Event::Summary(s) => (false, s.exit.map(|exit| (exit, s.dropped_replies))),
-                Event::RuntimeFailed | Event::MouseMode(_) | Event::DaemonIncompatible => return,
-            };
-            let _ = tx.send(item);
-        }),
-        None,
-    )
-    .unwrap();
+    let rt = daemon.runtime(Box::new(move |_, event| {
+        let item = match event {
+            Event::Dirty => (true, None),
+            Event::Summary(s) => (false, s.exit.map(|exit| (exit, s.dropped_replies))),
+            Event::RuntimeFailed | Event::MouseMode(_) | Event::DaemonIncompatible => return,
+        };
+        let _ = tx.send(item);
+    }));
     let id = spawn(
         &rt,
         &[
@@ -140,7 +146,20 @@ fn bench_pty() {
         exec 3<&0
         /bin/cat <&3 >/dev/null &
         reader=$!
-        /bin/cat "$1"
+        if [ "$2" = 0 ]; then
+            /bin/cat "$1"
+        else
+            /usr/bin/perl -MTime::HiRes=time,sleep -e '
+                open my $f, "<", $ARGV[0] or die "open: $!";
+                my $start = time; my $bytes = 0;
+                while (my $n = read($f, my $chunk, 262144)) {
+                    print $chunk or die "write: $!";
+                    $bytes += $n;
+                    my $delay = $start + $bytes / $ARGV[1] - time;
+                    sleep $delay if $delay > 0;
+                }
+            ' "$1" "$2"
+        fi
         status=$?
         kill "$reader" 2>/dev/null
         wait "$reader" 2>/dev/null
@@ -148,10 +167,13 @@ fn bench_pty() {
     "#,
             "sh",
             file.path().to_str().unwrap(),
+            &bytes_per_second.to_string(),
         ],
     );
     rt.visible(id, true).unwrap();
     let mut dirty = 0;
+    let pid = daemon.pid();
+    let daemon_before = process_cpu(pid);
     let before = cpu();
     let start = Instant::now();
     rt.write(id, b"go\n").unwrap();
@@ -159,7 +181,9 @@ fn bench_pty() {
     let (exit, dropped) = loop {
         let remaining = end.saturating_duration_since(Instant::now());
         assert!(!remaining.is_zero(), "timed out draining benchmark PTY");
-        let item = rx.recv_timeout(remaining).unwrap();
+        let item = rx
+            .recv_timeout(remaining)
+            .expect("no final daemon exit delivered");
         dirty += usize::from(item.0);
         if let Some(finished) = item.1 {
             break finished;
@@ -167,11 +191,11 @@ fn bench_pty() {
     };
     let wall = start.elapsed().as_secs_f64();
     let used = cpu() - before;
+    let daemon_used = process_cpu(pid) - daemon_before;
     assert_eq!(exit, Exit::Code(0));
     println!(
-        "7b: {bytes} bytes; wall={wall:.3}s; {:.2} MB/s; CPU={used:.3}s (CPU/wall={:.3}); Dirty={dirty}; dropped replies={dropped}",
+        "{bytes} bytes; wall={wall:.3}s; {:.2} MB/s; core CPU={used:.3}s; daemon CPU={daemon_used:.3}s; Dirty={dirty}; dropped replies={dropped}",
         bytes as f64 / 1_000_000.0 / wall,
-        used / wall
     );
 }
 
@@ -292,23 +316,19 @@ fn worker_cpu(thread: libc::mach_port_t) -> f64 {
 }
 
 #[test]
-#[ignore = "idle benchmark; set ANYONE_HOME to an empty /tmp directory"]
+#[ignore = "idle benchmark through anyoned"]
 fn bench_idle() {
-    isolated_home();
+    let daemon = RealDaemon::new();
     let (tx, rx) = mpsc::channel();
-    let rt = Runtime::new(
-        Box::new(move |_, event| {
-            if let Event::Summary(s) = event
-                && s.title == "probe"
-                && s.exit.is_none()
-            {
-                // SAFETY: this is the live IO pthread, which stays alive during measurement.
-                let _ = tx.send(unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) });
-            }
-        }),
-        None,
-    )
-    .unwrap();
+    let rt = daemon.runtime(Box::new(move |_, event| {
+        if let Event::Summary(s) = event
+            && s.title == "probe"
+            && s.exit.is_none()
+        {
+            // SAFETY: this is the live IO pthread, which stays alive during measurement.
+            let _ = tx.send(unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) });
+        }
+    }));
     spawn(
         &rt,
         &[
