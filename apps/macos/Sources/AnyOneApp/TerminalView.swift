@@ -34,6 +34,8 @@ final class TerminalView: NSView {
   var markedSelection = NSRange(location: 0, length: 0)
   let preedit = TerminalPreedit(frame: .zero)
   var cursor: TerminalCursorGeometry?
+  var mouseMode = TerminalMouseMode()
+  var motionTracking: NSTrackingArea?
   var inputFocused = false
   var inputSession: TerminalInputSession?
   private let pasteQueue = DispatchQueue(
@@ -144,6 +146,10 @@ final class TerminalView: NSView {
         argv, cwd: cwd, size: size, visible: showing,
         events: TerminalEvents(
           dirty: { [weak self] in self?.wake() },
+          mouseMode: { [weak self] mode in
+            guard let self, !self.stopped, !self.failed else { return }
+            self.setMouseMode(mode)
+          },
           runtimeFailed: { [weak self] in
             self?.showError("终端引擎出错，请关闭后重新打开会话")
           }),
@@ -300,6 +306,7 @@ final class TerminalView: NSView {
 
   private func stopInput() {
     inputSession = nil
+    setMouseMode(TerminalMouseMode())
     sendInput = { _ in }
     discardComposition()
   }

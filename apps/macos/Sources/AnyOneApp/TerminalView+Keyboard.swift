@@ -13,11 +13,19 @@ extension TerminalView {
       return super.performKeyEquivalent(with: event)
     }
     let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-    if flags.subtracting(.capsLock) == .command,
-      event.charactersIgnoringModifiers?.lowercased() == "v"
-    {
-      paste(nil)
-      return true
+    if flags.subtracting(.capsLock) == .command {
+      switch event.charactersIgnoringModifiers?.lowercased() {
+      case "v":
+        paste(nil)
+        return true
+      case "c":
+        copySelection()
+        return true
+      case "a":
+        sendInput(.selectAll)
+        return true
+      default: break
+      }
     }
     // AppKit may otherwise use Ctrl+Tab for focus navigation or window tabs.
     if flags.contains(.control), !flags.contains(.command) {
@@ -41,8 +49,19 @@ extension TerminalView {
     return true
   }
 
-  override func mouseDown(with event: NSEvent) {
-    window?.makeFirstResponder(self)
+  func copySelection(
+    to pasteboard: @escaping @MainActor @Sendable () -> NSPasteboard = { .general }
+  ) {
+    guard let input = inputSession else { return }
+    enqueueInput { [weak self] in
+      guard let text = input.selectionText() else { return }
+      DispatchQueue.main.async {
+        guard self?.inputSession != nil else { return }
+        let board = pasteboard()
+        board.clearContents()
+        board.setString(text, forType: .string)
+      }
+    }
   }
 
   func updateInputFocus(firstResponder: Bool? = nil) {

@@ -12,19 +12,25 @@ final class TerminalEvents: Sendable {
   private let state = OSAllocatedUnfairLock(initialState: State())
   private let exited = DispatchSemaphore(value: 0)
   private let dirty: (@MainActor @Sendable () -> Void)?
+  private let mouseMode: (@MainActor @Sendable (TerminalMouseMode) -> Void)?
   private let runtimeFailed: (@MainActor @Sendable () -> Void)?
 
   init(
     dirty: (@MainActor @Sendable () -> Void)? = nil,
+    mouseMode: (@MainActor @Sendable (TerminalMouseMode) -> Void)? = nil,
     runtimeFailed: (@MainActor @Sendable () -> Void)? = nil
   ) {
     self.dirty = dirty
+    self.mouseMode = mouseMode
     self.runtimeFailed = runtimeFailed
   }
 
   fileprivate func receive(_ event: AnyoneEvent) {
     if event.kind == UInt32(AnyoneRuntimeFailed.rawValue), let runtimeFailed {
       DispatchQueue.main.async { runtimeFailed() }
+    } else if event.kind == UInt32(AnyoneMouseMode.rawValue), let mouseMode {
+      let mode = TerminalMouseMode(reporting: event.mouse_reporting, motion: event.mouse_motion)
+      DispatchQueue.main.async { mouseMode(mode) }
     } else if event.kind == UInt32(AnyoneDirty.rawValue), let dirty {
       let schedule = state.withLock {
         guard !$0.wakeScheduled else { return false }
@@ -141,7 +147,39 @@ struct TerminalInputSession: Sendable {
       _ = withTerminalText(text) { anyone_session_text(runtime.raw, id, $0) }
     case .focus(let focused):
       _ = anyone_session_focus(runtime.raw, id, focused)
+    case .selectAll:
+      _ = anyone_session_select_all(runtime.raw, id)
     }
+  }
+
+  func mouse(_ event: AnyoneMouseEvent) {
+    guard let runtime else { return }
+    var event = event
+    _ = anyone_session_mouse(runtime.raw, id, &event)
+    withExtendedLifetime(runtime) {}
+  }
+
+  func scroll(_ wheel: TerminalWheel) {
+    guard let runtime else { return }
+    _ = anyone_session_scroll(runtime.raw, id, wheel.lines, wheel.x, wheel.y, wheel.modifiers)
+    withExtendedLifetime(runtime) {}
+  }
+
+  // The formatter can traverse the full scrollback. Call on the paste queue.
+  func selectionText() -> String? {
+    guard let runtime else { return nil }
+    let result = anyone_session_selection_text(runtime.raw, id)
+    defer {
+      anyone_screen_text_free(result)
+      withExtendedLifetime(runtime) {}
+    }
+    guard result.status == UInt32(AnyoneOk.rawValue), let bytes = result.text.ptr,
+      result.text.len != 0
+    else {
+      return nil
+    }
+    return String(
+      decoding: UnsafeBufferPointer(start: bytes, count: result.text.len), as: UTF8.self)
   }
 }
 
