@@ -81,6 +81,7 @@ pub(crate) struct Terminal {
     render: Option<render::Render>,
     gesture: Option<selection::Gesture>,
     mouse_encoder: Option<pointer::MouseEncoder>,
+    scroll_remainder: f64,
 }
 
 // SAFETY: Ghostty has no thread affinity; callbacks run synchronously and
@@ -114,6 +115,7 @@ impl Terminal {
             render: None,
             gesture: None,
             mouse_encoder: None,
+            scroll_remainder: 0.0,
         };
         // SAFETY: the terminal owns both allocations, freeing the engine first.
         unsafe { effects::install(handle.as_ptr(), receiver.as_ptr()) }.then_some(())?;

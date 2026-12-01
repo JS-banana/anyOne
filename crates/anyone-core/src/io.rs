@@ -15,7 +15,7 @@ use crate::{
         AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, Atlas, Effects, HOLD_LIMIT,
         Notification, ProgramStatus, Terminal,
         input::{KEY_RESERVATION, KeyEncoder, KeyEvent, PASTE_FRAMING, PasteError},
-        pointer::{MOUSE_RESERVATION, MouseMode},
+        pointer::{MOUSE_RESERVATION, MouseMode, Scroll},
     },
 };
 use kqueue::{Queue, event};
@@ -135,6 +135,7 @@ enum Command {
 
 enum Pointer {
     Mouse(AnyoneMouseEvent),
+    Scroll(Scroll),
     SelectAll,
 }
 
@@ -289,6 +290,11 @@ impl Runtime {
 
     pub fn mouse(&self, id: u64, mouse: AnyoneMouseEvent) -> Result<(), Error> {
         self.submit_pointer(id, Pointer::Mouse(mouse), MOUSE_RESERVATION)
+    }
+
+    pub fn scroll(&self, id: u64, scroll: Scroll) -> Result<(), Error> {
+        let reserve = scroll.reserved();
+        self.submit_pointer(id, Pointer::Scroll(scroll), reserve)
     }
 
     pub fn select_all(&self, id: u64) -> Result<(), Error> {
@@ -1244,7 +1250,7 @@ impl<'a> Driver<'a> {
                             PasteError::Engine => Error::System,
                         });
                     let changed = bytes.as_ref().is_ok_and(|bytes| !bytes.is_empty())
-                        && terminal.clear_selection();
+                        && terminal.reset_input_view();
                     (bytes, changed)
                 };
                 if changed {
@@ -1258,7 +1264,7 @@ impl<'a> Driver<'a> {
                 let mut terminal = s.screen.lock().unwrap();
                 let changed = matches!(&input, Input::Text(_))
                     || matches!(&input, Input::Key(key) if key.resets_view());
-                let changed = changed && terminal.clear_selection();
+                let changed = changed && terminal.reset_input_view();
                 let bytes = match input {
                     Input::Key(key) => self
                         .keys
@@ -1295,6 +1301,7 @@ impl<'a> Driver<'a> {
             let mut terminal = s.screen.lock().unwrap();
             match pointer {
                 Pointer::Mouse(mouse) => terminal.mouse(mouse, writable),
+                Pointer::Scroll(scroll) => terminal.scroll(scroll, writable, self.keys.as_mut()),
                 Pointer::SelectAll => (Vec::new(), terminal.select_all()),
             }
         };

@@ -417,6 +417,21 @@ AnyoneStatus anyone_session_mouse(const AnyoneRuntime *rt,
                                   const AnyoneMouseEvent *event);
 
 /**
+ * Queues wheel input (up is positive), accumulating partial lines on the IO
+ * thread. Accepts finite deltas within ±256 lines and finite pixel positions.
+ * Positions have the same origin and units as AnyoneMouseEvent.
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+AnyoneStatus anyone_session_scroll(const AnyoneRuntime *rt,
+                                   uint64_t id,
+                                   double delta_lines,
+                                   double x_px,
+                                   double y_px,
+                                   uint16_t mods);
+
+/**
  * Queues selection of all content, including retained scrollback.
  *
  * # Safety

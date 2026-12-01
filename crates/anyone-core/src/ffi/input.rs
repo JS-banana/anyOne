@@ -1,7 +1,10 @@
 use super::{AnyoneRuntime, AnyoneStatus, AnyoneText, boundary, input, result_status, runtime};
 use crate::{
     io,
-    vt::input::{KEY_TEXT_LIMIT, KeyEvent},
+    vt::{
+        input::{KEY_TEXT_LIMIT, KeyEvent},
+        pointer::{MAX_SCROLL_LINES, Scroll},
+    },
 };
 
 pub const ANYONE_MOUSE_PRESS: u32 = 0;
@@ -55,6 +58,40 @@ pub unsafe extern "C" fn anyone_session_mouse(
             }
             rt.mouse(id, event)
         })())
+    })
+}
+
+/// Queues wheel input (up is positive), accumulating partial lines on the IO
+/// thread. Accepts finite deltas within ±256 lines and finite pixel positions.
+/// Positions have the same origin and units as AnyoneMouseEvent.
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_scroll(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    delta_lines: f64,
+    x_px: f64,
+    y_px: f64,
+    mods: u16,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        if !(-MAX_SCROLL_LINES..=MAX_SCROLL_LINES).contains(&delta_lines)
+            || !x_px.is_finite()
+            || !y_px.is_finite()
+            || mods & !KEY_MODS != 0
+        {
+            return AnyoneStatus::AnyoneInvalidArgument;
+        }
+        let scroll = Scroll {
+            lines: delta_lines,
+            x_px,
+            y_px,
+            modifiers: mods,
+        };
+        // SAFETY: caller keeps the runtime live for the call.
+        result_status(unsafe { runtime(rt).and_then(|rt| rt.scroll(id, scroll)) })
     })
 }
 

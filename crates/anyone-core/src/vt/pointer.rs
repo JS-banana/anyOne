@@ -1,8 +1,10 @@
 //! Mouse reporting using the pinned libghostty-vt mouse/event.h and encoder.h.
+mod scroll;
 use super::{Handle, SUCCESS, Size, Terminal};
 use crate::ffi::{
     ANYONE_MOD_SHIFT, ANYONE_MOUSE_LEFT, ANYONE_MOUSE_NONE, ANYONE_MOUSE_RELEASE, AnyoneMouseEvent,
 };
+pub(crate) use scroll::{MAX_SCROLL_LINES, Scroll};
 use std::ffi::{c_int, c_void};
 use std::ptr;
 
@@ -12,6 +14,15 @@ pub(crate) const MOUSE_RESERVATION: usize = 128;
 pub(crate) struct MouseMode {
     pub reporting: bool,
     pub motion: bool,
+}
+
+// GhosttyMouseTrackingMode values; DECSET bits may coexist.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+enum Tracking {
+    Normal = 2,
+    Button = 3,
+    Any = 4,
 }
 
 #[repr(C)]
@@ -81,6 +92,7 @@ impl MouseEncoder {
         terminal: Handle,
         size: Size,
         mouse: AnyoneMouseEvent,
+        tracking: Tracking,
         buf: &mut [u8; MOUSE_RESERVATION],
     ) -> Option<usize> {
         let geom = Geometry {
@@ -100,11 +112,15 @@ impl MouseEncoder {
         let held = mouse.button != ANYONE_MOUSE_NONE;
         let (encoder, event) = (self.encoder, self.event);
         let mut written = 0;
-        // SAFETY: all handles are live and exclusive. Options 3 and 4 copy
-        // Geometry and bool. The validated event uses Ghostty's enum values;
+        // SAFETY: all handles are live and exclusive. The options copy
+        // the C tracking enum, Geometry and bool. The event uses Ghostty's enum values;
         // the stack buffer and written out parameter last through encoding.
         unsafe {
+            // Keep the engine's coordinate format. Override only tracking:
+            // e.g. DECRST 1003 can leave 1002 set while the engine uses NONE.
             if ghostty_mouse_encoder_set_from_terminal(encoder, terminal) != SUCCESS
+                || ghostty_mouse_encoder_set(encoder, 1, ptr::from_ref(&(tracking as c_int)).cast())
+                    != SUCCESS
                 || ghostty_mouse_encoder_set(encoder, 3, ptr::from_ref(&geom).cast()) != SUCCESS
                 || ghostty_mouse_encoder_set(encoder, 4, ptr::from_ref(&held).cast()) != SUCCESS
                 || ghostty_mouse_event_set_action(event, mouse.action as c_int) != SUCCESS
@@ -142,16 +158,29 @@ impl Drop for MouseEncoder {
 
 impl Terminal {
     pub(crate) fn mouse_mode(&self) -> MouseMode {
-        let motion = self.mode(1003);
+        let tracking = self.mouse_tracking();
         MouseMode {
-            reporting: motion || self.mode(1002) || self.mode(1000),
-            motion,
+            reporting: tracking.is_some(),
+            motion: tracking == Some(Tracking::Any),
+        }
+    }
+
+    fn mouse_tracking(&self) -> Option<Tracking> {
+        if self.mode(1003) {
+            Some(Tracking::Any)
+        } else if self.mode(1002) {
+            Some(Tracking::Button)
+        } else if self.mode(1000) {
+            Some(Tracking::Normal)
+        } else {
+            None
         }
     }
 
     fn encode_mouse(
         &mut self,
         mouse: AnyoneMouseEvent,
+        tracking: Tracking,
         buf: &mut [u8; MOUSE_RESERVATION],
     ) -> usize {
         if self.mouse_encoder.is_none() {
@@ -159,12 +188,17 @@ impl Terminal {
         }
         self.mouse_encoder
             .as_mut()
-            .and_then(|encoder| encoder.encode(self.handle.as_ptr(), self.size, mouse, buf))
+            .and_then(|encoder| {
+                encoder.encode(self.handle.as_ptr(), self.size, mouse, tracking, buf)
+            })
             .unwrap_or(0)
     }
 
     pub(crate) fn mouse(&mut self, mouse: AnyoneMouseEvent, writable: bool) -> (Vec<u8>, bool) {
-        if writable && mouse.modifiers & ANYONE_MOD_SHIFT == 0 && self.mouse_mode().reporting {
+        if writable
+            && mouse.modifiers & ANYONE_MOD_SHIFT == 0
+            && let Some(tracking) = self.mouse_tracking()
+        {
             // The encoder filters motion according to the actual tracking
             // mode and deduplicates reports within the same cell (except 1016).
             if mouse.action == ANYONE_MOUSE_RELEASE
@@ -174,7 +208,7 @@ impl Terminal {
                 gesture.cancel();
             }
             let mut buf = [0; MOUSE_RESERVATION];
-            let len = self.encode_mouse(mouse, &mut buf);
+            let len = self.encode_mouse(mouse, tracking, &mut buf);
             (buf[..len].to_vec(), false)
         } else {
             (
