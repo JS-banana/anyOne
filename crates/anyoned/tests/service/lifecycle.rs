@@ -96,6 +96,30 @@ fn rejects_symlinks_and_does_not_remove_non_socket_or_lock() {
 }
 
 #[test]
+fn binary_reports_endpoint_startup_errors_on_stderr() {
+    let home = temp();
+    let daemon = Daemon::start(home, Duration::from_secs(600));
+    let _client = daemon.client();
+    let second = binary_command(daemon.home()).output().unwrap();
+    assert!(!second.status.success());
+    assert!(
+        String::from_utf8(second.stderr)
+            .unwrap()
+            .contains("lock is already held")
+    );
+
+    let home = temp();
+    symlink(daemon.home(), home.path().join("run")).unwrap();
+    let invalid = binary_command(home.path()).output().unwrap();
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8(invalid.stderr)
+            .unwrap()
+            .contains("not an owned real directory")
+    );
+}
+
+#[test]
 fn reports_overlong_socket_path_without_creating_runtime_files() {
     let short = temp();
     let home = short.path().join("x".repeat(100));

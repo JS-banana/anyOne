@@ -1,6 +1,6 @@
-use anyoned::server::{self, Config};
+use anyoned::server::{Config, Server};
 use std::fs::OpenOptions;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,7 +11,7 @@ unsafe extern "C" {
     fn pthread_set_qos_class_self_np(class: u32, relative_priority: libc::c_int) -> libc::c_int;
 }
 
-fn setup() -> io::Result<()> {
+fn setup_signals_and_qos() -> io::Result<()> {
     // SAFETY: this is the binary's main thread, before starting the server.
     // The local signal set is initialized before use, and no old mask is requested.
     let result = unsafe {
@@ -33,6 +33,10 @@ fn setup() -> io::Result<()> {
     if result != 0 {
         return Err(io::Error::from_raw_os_error(result));
     }
+    Ok(())
+}
+
+fn redirect_stdio() -> io::Result<()> {
     let null = OpenOptions::new()
         .read(true)
         .write(true)
@@ -69,17 +73,18 @@ fn run() -> io::Result<()> {
         })
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ANYONE_HOME and HOME are unset"))?;
     let mut config = Config::new(&home);
-    config.socket_path()?; // Report path length before redirecting stderr.
     config.watch_sigterm = true;
-    setup()?;
-    server::run(config, None)
+    setup_signals_and_qos()?;
+    let server = Server::open(config)?;
+    redirect_stdio()?;
+    server.serve(None)
 }
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("anyoned: {error}");
+            let _ = writeln!(io::stderr().lock(), "anyoned: {error}");
             ExitCode::FAILURE
         }
     }

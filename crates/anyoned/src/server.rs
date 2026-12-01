@@ -68,52 +68,13 @@ impl Stop {
 }
 
 pub fn run(config: Config<'_>, stop: Option<&Stop>) -> io::Result<()> {
-    let queue = Arc::new(Queue::new()?);
-    if let Some(stop) = stop {
-        let mut state = stop.0.lock().unwrap();
-        if state.1.upgrade().is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "stop handle already in use",
-            ));
-        }
-        state.1 = Arc::downgrade(&queue);
-        if state.0 {
-            queue.wake()?;
-        }
-    }
-    if config.watch_sigterm {
-        queue.watch(
-            libc::SIGTERM as usize,
-            0,
-            libc::EVFILT_SIGNAL,
-            libc::EV_ADD | libc::EV_CLEAR,
-            0,
-        )?;
-    }
-    let endpoint = Endpoint::open(config.home, &queue)?;
-    let mut server = Server {
-        queue: &queue,
-        endpoint,
-        clients: HashMap::new(),
-        sessions: BTreeMap::new(),
-        session_ids: HashMap::new(),
-        next_id: 1,
-        stopping: false,
-        stop_started: false,
-        shutdown_reply: None,
-    };
-    let result = server.run(config.idle_timeout);
-    server.endpoint.log.record(if result.is_ok() {
-        "daemon stopped"
-    } else {
-        "daemon stopped after service error"
-    });
-    result
+    Server::open(config)?.serve(stop)
 }
 
-struct Server<'a> {
-    queue: &'a Queue,
+/// A bound endpoint that has not yet started serving clients.
+pub struct Server {
+    queue: Arc<Queue>,
+    idle_timeout: Duration,
     clients: HashMap<usize, Client>,
     sessions: BTreeMap<Uuid, Session>,
     session_ids: HashMap<usize, Uuid>,
@@ -124,7 +85,57 @@ struct Server<'a> {
     endpoint: Endpoint, // Keep the lock through session teardown on errors, too.
 }
 
-impl Server<'_> {
+impl Server {
+    pub fn open(config: Config<'_>) -> io::Result<Self> {
+        let queue = Arc::new(Queue::new()?);
+        if config.watch_sigterm {
+            queue.watch(
+                libc::SIGTERM as usize,
+                0,
+                libc::EVFILT_SIGNAL,
+                libc::EV_ADD | libc::EV_CLEAR,
+                0,
+            )?;
+        }
+        let endpoint = Endpoint::open(config.home, &queue)?;
+        Ok(Self {
+            queue,
+            endpoint,
+            idle_timeout: config.idle_timeout,
+            clients: HashMap::new(),
+            sessions: BTreeMap::new(),
+            session_ids: HashMap::new(),
+            next_id: 1,
+            stopping: false,
+            stop_started: false,
+            shutdown_reply: None,
+        })
+    }
+
+    pub fn serve(mut self, stop: Option<&Stop>) -> io::Result<()> {
+        let queue = &self.queue;
+        if let Some(stop) = stop {
+            let mut state = stop.0.lock().unwrap();
+            if state.1.upgrade().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "stop handle already in use",
+                ));
+            }
+            state.1 = Arc::downgrade(queue);
+            if state.0 {
+                queue.wake()?;
+            }
+        }
+        let result = self.run(self.idle_timeout);
+        self.endpoint.log.record(if result.is_ok() {
+            "daemon stopped"
+        } else {
+            "daemon stopped after service error"
+        });
+        result
+    }
+
     fn allocate_id(&mut self) -> usize {
         let id = self.next_id;
         self.next_id = id.checked_add(1).expect("kqueue token overflow");
@@ -171,7 +182,7 @@ impl Server<'_> {
             }
             if !self.stopping {
                 let result = if refresh {
-                    self.endpoint.refresh(self.queue)
+                    self.endpoint.refresh(&self.queue)
                 } else {
                     Ok(())
                 };
@@ -309,7 +320,7 @@ impl Server<'_> {
     fn service_sessions(&mut self, buf: &mut [u8], now: Instant) -> Option<Instant> {
         let mut deadline = None;
         self.sessions.retain(|&uuid, s| {
-            let progress = match s.service(self.queue, buf, now) {
+            let progress = match s.service(&self.queue, buf, now) {
                 Ok(progress) => progress,
                 Err(_) => {
                     s.fail_transport(now);
@@ -518,7 +529,7 @@ impl Server<'_> {
                     })?;
                 let pid = pty.pid();
                 let session_id = self.allocate_id();
-                let mut s = Session::new(session_id, pty, size, self.queue)
+                let mut s = Session::new(session_id, pty, size, &self.queue)
                     .map_err(|_| ErrorCode::System)?;
                 s.owner = Some(id);
                 self.session_ids.insert(session_id, uuid);
