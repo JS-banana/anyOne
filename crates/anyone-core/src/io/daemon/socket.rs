@@ -1,4 +1,7 @@
 //! Nonblocking framing and fair input scheduling on one shared socket.
+#[cfg(test)]
+mod tests;
+
 use super::{Message, Request, protocol};
 use crate::io::kqueue::{Queue, event};
 use protocol::{MAX_DATA, Uuid};

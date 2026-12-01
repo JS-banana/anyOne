@@ -235,3 +235,22 @@ pub unsafe extern "C" fn anyone_runtime_free(rt: *mut AnyoneRuntime) -> AnyoneSt
         status
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_new_rejects_invalid_daemon_paths() {
+        let invalid: [&[u8]; 3] = [b"relative/anyoned", b"/tmp/any\0oned", b"/tmp/\xff"];
+        for (path, len) in invalid
+            .map(|path| (path.as_ptr(), path.len()))
+            .into_iter()
+            .chain([(ptr::null(), 1)])
+        {
+            // SAFETY: all nonnull ranges are initialized; the null argument
+            // is explicitly checked before borrowing. No callback is installed.
+            assert!(unsafe { anyone_runtime_new(None, ptr::null_mut(), path, len) }.is_null());
+        }
+    }
+}
