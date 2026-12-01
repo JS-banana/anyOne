@@ -39,7 +39,7 @@ fn add_session(server: &mut Server, home: &Path, uuid: Uuid, script: &str) -> (u
         .unwrap();
     peer.set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let id = server.allocate_id();
+    let id = server.allocate_id().unwrap();
     server
         .queue
         .watch(
@@ -115,25 +115,23 @@ fn read_then_transport_error_still_lags_only_the_affected_client() {
         "/bin/stty -echo; printf ready; IFS= read -r line; printf '%s' \"$line\"",
     );
     let s = server.sessions.get_mut(&uuid(1)).unwrap();
-    s.ring.push(&vec![0; CAPACITY]);
+    s.ring.push(&vec![0; CAPACITY]).unwrap();
     s.fail_after_read = true;
     // Keep this attachment's cursor at the head until a real PTY read
     // advances it: fill the kernel socket buffer before starting the loop.
     let mut remaining = 0;
-    loop {
-        match server
-            .clients
-            .get_mut(&slow_id)
-            .unwrap()
-            .socket
-            .write(&[0; 4096])
-        {
-            Ok(n) => {
-                assert!(n > 0);
-                remaining += n as u64;
+    let socket = &mut server.clients.get_mut(&slow_id).unwrap().socket;
+    let zeros = [0; 4096];
+    for data in [&zeros[..], &zeros[..1]] {
+        loop {
+            match socket.write(data) {
+                Ok(n) => {
+                    assert!(n > 0);
+                    remaining += n as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("fill socket: {error}"),
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Err(error) => panic!("fill socket: {error}"),
         }
     }
     let stop = Stop::default();
@@ -280,6 +278,16 @@ fn accept_reset_and_fd_exhaustion_preserve_sessions_without_spinning() {
 }
 
 #[test]
+fn exhausting_kqueue_tokens_does_not_reuse_an_id() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let mut server = Server::open(Config::new(home.path())).unwrap();
+    server.next_id = usize::MAX - 1;
+    assert_eq!(server.allocate_id().unwrap(), usize::MAX - 1);
+    assert!(server.allocate_id().is_err());
+    assert!(server.allocate_id().is_err());
+}
+
+#[test]
 fn sender_can_detach_an_overwritten_cursor_without_the_driver_check() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let mut server = Server::open(Config::new(home.path())).unwrap();
@@ -289,7 +297,8 @@ fn sender_can_detach_an_overwritten_cursor_without_the_driver_check() {
         .get_mut(&uuid(3))
         .unwrap()
         .ring
-        .push(&vec![0; CAPACITY + 1]);
+        .push(&vec![0; CAPACITY + 1])
+        .unwrap();
     let client = server.clients.get_mut(&id).unwrap();
     client.send(id, &mut server.sessions).unwrap();
     assert!(matches!(recv(&mut peer), Message::Spawned { .. }));

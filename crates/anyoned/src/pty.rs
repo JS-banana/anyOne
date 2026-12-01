@@ -91,8 +91,9 @@ impl SpawnCommand {
             .map(|s| CString::new(s.as_bytes()))
             .collect::<Result<_, _>>()
             .ok()?;
-        // SAFETY: argv is nonempty and argv[0] is a live C string.
-        if unsafe { libc::access(argv[0].as_ptr(), libc::X_OK) } != 0 {
+        let executable = argv.first()?;
+        // SAFETY: executable is a live NUL-terminated CString.
+        if unsafe { libc::access(executable.as_ptr(), libc::X_OK) } != 0 {
             return None;
         }
         Some(Self {
@@ -141,6 +142,7 @@ fn spawn_child(
     argv: &[CString],
     vars: &[CString],
 ) -> io::Result<libc::pid_t> {
+    let executable = argv.first().ok_or(io::ErrorKind::InvalidInput)?;
     let pointers = |args: &[CString]| {
         args.iter()
             .map(|s| s.as_ptr().cast_mut())
@@ -191,7 +193,7 @@ fn spawn_child(
         ))?;
         spawn_result(libc::posix_spawn(
             &mut pid,
-            argv_ptrs[0],
+            executable.as_ptr(),
             &actions.0,
             &attrs.0,
             argv_ptrs.as_ptr(),

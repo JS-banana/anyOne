@@ -68,7 +68,10 @@ pub struct Stop(Mutex<(bool, Weak<Queue>)>);
 
 impl Stop {
     pub fn request(&self) -> io::Result<()> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.0 = true;
         if let Some(queue) = state.1.upgrade() {
             queue.wake()?;
@@ -135,7 +138,10 @@ impl Server {
     pub fn serve(mut self, stop: Option<&Stop>) -> io::Result<()> {
         let queue = &self.queue;
         if let Some(stop) = stop {
-            let mut state = stop.0.lock().unwrap();
+            let mut state = stop
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.1.upgrade().is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -152,10 +158,13 @@ impl Server {
         Ok(())
     }
 
-    fn allocate_id(&mut self) -> usize {
+    fn allocate_id(&mut self) -> io::Result<usize> {
         let id = self.next_id;
-        self.next_id = id.checked_add(1).expect("kqueue token overflow");
-        id
+        // Never recycle a token that may identify a stale kqueue event.
+        self.next_id = id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("kqueue token space exhausted"))?;
+        Ok(id)
     }
 
     fn run(&mut self, idle_timeout: Duration) {
@@ -193,8 +202,11 @@ impl Server {
                         libc::EVFILT_WRITE => writes.push(id),
                         _ => (),
                     }
-                } else if let Some(uuid) = self.session_ids.get(&id) {
-                    let s = self.sessions.get_mut(uuid).unwrap();
+                } else if let Some(s) = self
+                    .session_ids
+                    .get(&id)
+                    .and_then(|uuid| self.sessions.get_mut(uuid))
+                {
                     match ev.filter {
                         libc::EVFILT_READ => s.read_ready = true,
                         libc::EVFILT_WRITE => s.write_ready = true,
@@ -226,7 +238,10 @@ impl Server {
                 }
             }
             deadline = earlier(deadline, self.retire_closed(Instant::now()));
-            self.service_clients();
+            if self.service_clients() {
+                // A late disconnect may have released a closing session.
+                deadline = earlier(deadline, Some(Instant::now()));
+            }
             if self.stopping {
                 if self.sessions.is_empty() && self.clients.is_empty() {
                     return;
@@ -347,7 +362,7 @@ impl Server {
                     .record("rejected socket peer: socket setup failed");
                 continue;
             }
-            let id = self.allocate_id();
+            let id = self.allocate_id()?;
             self.queue.watch(
                 socket.as_raw_fd() as usize,
                 id,
@@ -367,6 +382,7 @@ impl Server {
         match client.read(buf) {
             Ok(0) => client.broken = true,
             Ok(n) => {
+                // UnixStream::read only reports bytes within this buffer.
                 let mut remaining = &buf[..n];
                 while !remaining.is_empty() && !client.broken && !self.stopping {
                     match client.receiver.next(&mut remaining) {
@@ -380,15 +396,19 @@ impl Server {
             Err(_) => client.broken = true,
         }
         if client.broken {
-            self.release(client);
+            self.release(id, client);
         } else {
             self.clients.insert(id, client);
         }
     }
 
-    fn release(&mut self, client: Client) {
+    fn release(&mut self, id: usize, client: Client) {
         for cursor in client.cursors {
-            self.sessions.get_mut(&cursor.uuid).unwrap().owner = None;
+            if let Some(s) = self.sessions.get_mut(&cursor.uuid)
+                && s.owner == Some(id)
+            {
+                s.owner = None;
+            }
         }
     }
 
@@ -459,7 +479,7 @@ impl Server {
         deadline
     }
 
-    fn service_clients(&mut self) {
+    fn service_clients(&mut self) -> bool {
         let mut disconnect = Vec::new();
         for (&id, client) in &mut self.clients {
             if client.broken
@@ -490,10 +510,13 @@ impl Server {
                 client.watching_write = watch;
             }
         }
+        let disconnected = !disconnect.is_empty();
         for id in disconnect {
-            let client = self.clients.remove(&id).unwrap();
-            self.release(client);
+            if let Some(client) = self.clients.remove(&id) {
+                self.release(id, client);
+            }
         }
+        disconnected
     }
 
     fn begin_stop(&mut self, now: Instant) {
@@ -522,7 +545,7 @@ impl Server {
                     }
                     self.clients.insert(id, client);
                 } else {
-                    self.release(client);
+                    self.release(id, client);
                 }
             }
         }
@@ -606,13 +629,13 @@ impl Server {
                 let vars: Vec<_> = env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
                 let command = SpawnCommand::prepare(&argv, Path::new(&cwd))
                     .ok_or(ErrorCode::InvalidArgument)?;
+                let session_id = self.allocate_id().map_err(|_| ErrorCode::System)?;
                 let pty =
                     Pty::spawn(command, pty_size(size), &vars).map_err(|error| match error {
                         SpawnError::Invalid => ErrorCode::InvalidArgument,
                         SpawnError::System => ErrorCode::System,
                     })?;
                 let pid = pty.pid();
-                let session_id = self.allocate_id();
                 let mut s = Session::new(session_id, pty, size, &self.queue)
                     .map_err(|_| ErrorCode::System)?;
                 s.owner = Some(id);
@@ -644,8 +667,9 @@ impl Server {
                 } else {
                     Vec::new()
                 };
-                if let Some(old) = s.owner.replace(id).filter(|&old| old != id) {
-                    let old = self.clients.get_mut(&old).unwrap();
+                if let Some(old) = s.owner.replace(id).filter(|&old| old != id)
+                    && let Some(old) = self.clients.get_mut(&old)
+                {
                     old.detach(uuid);
                     old.enqueue(Message::Detached { uuid });
                 }
@@ -721,8 +745,9 @@ impl Server {
                 client.enqueue_encoded(bytes);
                 return Ok(None);
             }
-            Request::Hello { .. } => return Err(ErrorCode::InvalidArgument),
-            Request::Shutdown { .. } => unreachable!("handled before dispatch"),
+            Request::Hello { .. } | Request::Shutdown { .. } => {
+                return Err(ErrorCode::InvalidArgument);
+            }
         }
         Ok(Some(Message::Ok { request_id }))
     }

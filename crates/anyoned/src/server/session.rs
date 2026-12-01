@@ -46,13 +46,8 @@ pub(super) struct Progress {
 
 impl Session {
     pub fn new(id: usize, pty: Pty, size: Size, queue: &Queue) -> io::Result<Self> {
-        queue.watch(
-            pty.master().unwrap() as usize,
-            id,
-            libc::EVFILT_READ,
-            libc::EV_ADD,
-            0,
-        )?;
+        let master = pty.master().ok_or(io::ErrorKind::NotConnected)?;
+        queue.watch(master as usize, id, libc::EVFILT_READ, libc::EV_ADD, 0)?;
         let mut s = Self {
             id,
             pty,
@@ -203,7 +198,8 @@ impl Session {
         if let Some(master) = self.pty.master() {
             if !self.eof && (read_ready || finishing_exit || finished_close) {
                 let (n, drained, eof) = read(master, buf)?;
-                self.ring.push(&buf[..n]);
+                // read() only accumulates bytes within the writable buffer.
+                self.ring.push(&buf[..n])?;
                 #[cfg(test)]
                 if n != 0 && std::mem::take(&mut self.fail_after_read) {
                     return Err(io::Error::from_raw_os_error(libc::EBADF));
@@ -289,7 +285,9 @@ impl Session {
     fn flush(&mut self, master: RawFd, flushed: &mut HashMap<usize, u32>) -> io::Result<()> {
         let mut budget = MAX_DATA;
         while let Some((client, bytes)) = self.writes.front().filter(|_| budget > 0) {
-            let bytes = &bytes[self.written..];
+            let bytes = bytes
+                .get(self.written..)
+                .ok_or(io::ErrorKind::InvalidData)?;
             // SAFETY: live nonblocking master and initialized bytes.
             let n = unsafe { libc::write(master, bytes.as_ptr().cast(), bytes.len().min(budget)) };
             if n == 0 {
@@ -323,6 +321,7 @@ impl Session {
 fn read(master: RawFd, buf: &mut [u8]) -> io::Result<(usize, bool, bool)> {
     let mut total = 0;
     while total < buf.len() {
+        // total < buf.len(), and read can advance by at most remaining.len().
         let remaining = &mut buf[total..];
         // SAFETY: live nonblocking master and writable memory up to remaining.len().
         let n = unsafe { libc::read(master, remaining.as_mut_ptr().cast(), remaining.len()) };

@@ -95,11 +95,11 @@ macro_rules! frames {
 
             /// Decode exactly one complete frame, including its length prefix.
             pub fn decode(frame: &[u8]) -> io::Result<Self> {
-                let prefix = frame.get(..4).ok_or_else(invalid)?;
-                if frame.len() != 4 + frame_len(prefix.try_into().unwrap())? {
+                let (prefix, body) = frame.split_first_chunk::<4>().ok_or_else(invalid)?;
+                if body.len() != frame_len(*prefix)? {
                     return Err(invalid());
                 }
-                let mut r = Reader(&frame[4..]);
+                let mut r = Reader(body);
                 let tag = r.byte()?;
                 let result = match tag {
                     $($tag => Self::$kind { $($field: Wire::read(&mut r)?),+ }),+,
@@ -295,9 +295,17 @@ impl fmt::Debug for Message {
 pub(crate) const OUTPUT_HEADER: usize = 4 + 1 + 36 + 8 + 4;
 
 /// Serialize directly from the ring's slices into the sole in-flight buffer.
-pub(crate) fn output_into(buf: &mut Vec<u8>, uuid: Uuid, offset: u64, a: &[u8], b: &[u8]) {
-    let len = a.len() + b.len();
-    debug_assert!(len <= MAX_DATA);
+pub(crate) fn output_into(
+    buf: &mut Vec<u8>,
+    uuid: Uuid,
+    offset: u64,
+    a: &[u8],
+    b: &[u8],
+) -> io::Result<()> {
+    let len = a.len().saturating_add(b.len());
+    if len > MAX_DATA {
+        return Err(invalid());
+    }
     buf.clear();
     buf.reserve(OUTPUT_HEADER + len);
     buf.extend_from_slice(&((OUTPUT_HEADER - 4 + len) as u32).to_le_bytes());
@@ -307,6 +315,7 @@ pub(crate) fn output_into(buf: &mut Vec<u8>, uuid: Uuid, offset: u64, a: &[u8], 
     buf.extend_from_slice(&(len as u32).to_le_bytes());
     buf.extend_from_slice(a);
     buf.extend_from_slice(b);
+    Ok(())
 }
 
 fn invalid() -> io::Error {
@@ -329,8 +338,12 @@ impl<'a> Reader<'a> {
         self.0 = rest;
         Ok(value)
     }
+    fn array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        self.take(N)?.try_into().map_err(|_| invalid())
+    }
     fn byte(&mut self) -> io::Result<u8> {
-        Ok(self.take(1)?[0])
+        let [byte] = self.array()?;
+        Ok(byte)
     }
     fn bytes(&mut self) -> io::Result<&'a [u8]> {
         let len = u32::read(self)?;
@@ -356,6 +369,8 @@ impl Writer {
     }
     fn finish(mut self) -> Vec<u8> {
         let len = (self.0.len() - 4) as u32;
+        // The sole Writer constructor reserves this four-byte prefix;
+        // serialization only ever appends to it.
         self.0[..4].copy_from_slice(&len.to_le_bytes());
         self.0
     }
@@ -371,7 +386,7 @@ macro_rules! ints {
     ($($ty:ty),+) => {$(impl Wire for $ty {
         const MIN: usize = size_of::<Self>();
         fn read(r: &mut Reader<'_>) -> io::Result<Self> {
-            Ok(Self::from_le_bytes(r.take(<Self as Wire>::MIN)?.try_into().unwrap()))
+            Ok(Self::from_le_bytes(r.array()?))
         }
         fn write(&self, w: &mut Writer) -> io::Result<()> { w.put(&self.to_le_bytes()) }
     })+};
@@ -410,7 +425,7 @@ impl Wire for bool {
 impl Wire for Uuid {
     const MIN: usize = 36;
     fn read(r: &mut Reader<'_>) -> io::Result<Self> {
-        Self::new(r.take(Self::MIN)?.try_into().unwrap()).ok_or_else(invalid)
+        Self::new(r.array()?).ok_or_else(invalid)
     }
     fn write(&self, w: &mut Writer) -> io::Result<()> {
         w.put(&self.0)

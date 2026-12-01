@@ -54,7 +54,7 @@ impl Endpoint {
     pub fn open(home: &Path, queue: &Queue) -> io::Result<Self> {
         let home: PathBuf = home.components().collect();
         let path = socket_path(&home)?;
-        let dir = path.parent().unwrap();
+        let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         // SAFETY: no arguments, reads the effective UID of this process.
         let uid = unsafe { libc::geteuid() };
         private_directory(&home, uid)?;

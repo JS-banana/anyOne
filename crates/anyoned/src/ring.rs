@@ -1,5 +1,6 @@
 //! A bounded byte history addressed by absolute offsets, not buffer indices.
 use crate::protocol::MAX_DATA;
+use std::io;
 
 pub const CAPACITY: usize = 4 * 1024 * 1024;
 const BLOCK: usize = MAX_DATA;
@@ -31,16 +32,18 @@ impl Ring {
         self.tail
     }
 
-    pub fn push(&mut self, bytes: &[u8]) {
+    pub fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.tail = self
             .tail
             .checked_add(bytes.len() as u64)
-            .expect("PTY offset overflow");
+            .ok_or_else(|| io::Error::other("PTY offset space exhausted"))?;
         let keep = bytes.len().min(CAPACITY);
-        let mut bytes = &bytes[bytes.len() - keep..];
+        let mut bytes = &bytes[bytes.len() - keep..]; // keep <= input length.
         let mut at = self.tail - keep as u64;
         while !bytes.is_empty() {
             let (slot, offset) = location(at);
+            // location's modulo bounds slot and offset. Clamp the write to
+            // both the remaining source and the fixed-size destination block.
             let block = self.blocks[slot].get_or_insert_with(|| vec![0; BLOCK].into_boxed_slice());
             let n = bytes.len().min(BLOCK - offset);
             let (chunk, rest) = bytes.split_at(n);
@@ -48,6 +51,7 @@ impl Ring {
             bytes = rest;
             at += n as u64;
         }
+        Ok(())
     }
 
     /// Up to `min(max, MAX_DATA)` bytes in order, possibly crossing a block
@@ -62,13 +66,16 @@ impl Ring {
         }
         let (slot, offset) = location(from);
         let first = len.min(BLOCK - offset);
-        let block = self.blocks[slot].as_ref().unwrap();
+        let block = self.blocks.get(slot)?.as_deref()?;
         let rest = if first == len {
-            &[][..]
+            &[]
         } else {
-            &self.blocks[(slot + 1) % SLOTS].as_ref().unwrap()[..len - first]
+            self.blocks
+                .get((slot + 1) % SLOTS)?
+                .as_deref()?
+                .get(..len - first)?
         };
-        Some((&block[offset..offset + first], rest))
+        Some((block.get(offset..offset + first)?, rest))
     }
 }
 
@@ -82,22 +89,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overflowing_ring_offset_is_an_error() {
+        let mut ring = Ring {
+            tail: u64::MAX,
+            ..Ring::default()
+        };
+        assert!(ring.push(b"x").is_err());
+        assert_eq!(ring.tail(), u64::MAX);
+    }
+
+    #[test]
     fn grows_lazily_and_retains_only_the_last_capacity_bytes() {
         let mut ring = Ring::default();
         let allocated = |r: &Ring| r.blocks.iter().flatten().count();
         assert_eq!(allocated(&ring), 0);
-        ring.push(b"abc");
+        ring.push(b"abc").unwrap();
         assert_eq!(allocated(&ring), 1);
-        ring.push(&vec![b'd'; BLOCK]);
+        ring.push(&vec![b'd'; BLOCK]).unwrap();
         assert_eq!(allocated(&ring), 2);
         assert_eq!(ring.slices(0, 4), Some((&b"abcd"[..], &b""[..])));
-        ring.push(&vec![b'e'; CAPACITY]);
+        ring.push(&vec![b'e'; CAPACITY]).unwrap();
         assert_eq!(allocated(&ring), SLOTS);
         assert_eq!(ring.head(), BLOCK as u64 + 3);
         assert_eq!(ring.tail(), (BLOCK + 3 + CAPACITY) as u64);
         assert!(ring.slices(ring.head() - 1, 1).is_none());
         assert!(ring.slices(ring.tail() + 1, 1).is_none());
-        ring.push(b"xyz");
+        ring.push(b"xyz").unwrap();
         let (a, b) = ring.slices(CAPACITY as u64 - 2, 4).unwrap();
         assert_eq!((a, b), (&b"ee"[..], &b"ee"[..]));
         let (a, b) = ring.slices(ring.tail() - 4, 4).unwrap();

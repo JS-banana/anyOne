@@ -24,10 +24,10 @@ impl Receiver {
     pub fn next(&mut self, input: &mut &[u8]) -> io::Result<Option<Request>> {
         if self.end == 0 {
             self.copy(input, 4);
-            if self.bytes.len() != 4 {
+            let Ok(prefix) = self.bytes.as_slice().try_into() else {
                 return Ok(None);
-            }
-            self.end = 4 + protocol::frame_len(self.bytes[..4].try_into().unwrap())?;
+            };
+            self.end = 4 + protocol::frame_len(prefix)?;
         }
         self.copy(input, self.end);
         if self.bytes.len() != self.end {
@@ -40,6 +40,8 @@ impl Receiver {
     }
 
     fn copy(&mut self, input: &mut &[u8], end: usize) {
+        // Each call appends at most the remaining header/body length, and
+        // packet completion clears bytes before starting the next header.
         let n = (end - self.bytes.len()).min(input.len());
         let (bytes, rest) = input.split_at(n);
         self.bytes.extend_from_slice(bytes);
@@ -197,7 +199,14 @@ impl Client {
                     });
                     return true;
                 };
-                protocol::output_into(&mut self.output, cursor.uuid, cursor.next, a, b);
+                if protocol::output_into(&mut self.output, cursor.uuid, cursor.next, a, b).is_err()
+                {
+                    // Ring::slices bounds this frame, but never panic or send
+                    // a bad frame if the codec rejects it.
+                    self.cursors.push_back(cursor);
+                    self.broken = true;
+                    return false;
+                }
                 cursor.next += (a.len() + b.len()) as u64;
                 self.in_flight = Some((cursor.uuid, false));
                 true
@@ -207,6 +216,7 @@ impl Client {
                     exit,
                 };
                 let Ok(bytes) = frame.encode() else {
+                    self.cursors.push_back(cursor);
                     self.broken = true;
                     return false;
                 };
@@ -232,7 +242,8 @@ fn write(
     budget: &mut usize,
 ) -> io::Result<bool> {
     while *pos < bytes.len() && *budget > 0 {
-        let end = bytes.len().min(*pos + *budget);
+        // The loop starts with pos < len, and clamps end to the same frame.
+        let end = bytes.len().min(pos.saturating_add(*budget));
         match retry(|| socket.write(&bytes[*pos..end])) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => {
