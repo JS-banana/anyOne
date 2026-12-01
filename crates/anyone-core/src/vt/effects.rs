@@ -363,7 +363,8 @@ pub(super) unsafe fn install(terminal: Handle, receiver: *mut Receiver) -> bool 
         (7, size as *const c_void),
         (16, ptr::from_ref(&0u64).cast()),
         (27, clipboard as *const c_void),
-        (28, ptr::from_ref(&usize::MAX).cast()),
+        // Ghostty app v1.3 default `scrollback-limit` (bytes); see 05 D-18.
+        (28, ptr::from_ref(&10_000_000usize).cast()),
         (29, ptr::from_ref(&10_000usize).cast()),
         (30, notification as *const c_void),
         // CLIPBOARD_WRITE_MAX_BYTES: allow one excess byte through the

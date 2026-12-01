@@ -1,5 +1,5 @@
 use super::{cpu, isolated_home, spawn, worker_cpu};
-use crate::io::{AnyoneFrame, AnyoneRenderResult, Command, Event, Exit, Runtime, Scroll};
+use crate::io::{AnyoneFrame, AnyoneRenderResult, Command, Event, Exit, Runtime};
 use std::io::Write;
 use std::mem::MaybeUninit;
 use std::sync::mpsc;
@@ -169,35 +169,18 @@ fn footprint() -> f64 {
     }
 }
 
-fn history_rows(rt: &Runtime, id: u64) -> usize {
-    // The wheel path clamps at the top using Ghostty's scrollbar. From the
-    // bottom, find the smallest integer offset for which another up-step is
-    // a no-op. Restore the viewport; this needs neither a frame nor text copy.
+fn filled_history(rt: &Runtime, id: u64) -> (u64, u64) {
     let screen = rt.screen(id).unwrap();
-    let mut term = screen.lock().unwrap();
-    let scroll = |lines| Scroll {
-        lines,
-        x_px: 0.0,
-        y_px: 0.0,
-        modifiers: 0,
-    };
-    let mut at_top = |rows: usize| {
-        term.reset_input_view();
-        term.scroll(scroll(rows as f64), false);
-        !term.scroll(scroll(1.0), false).1
-    };
-    let (mut low, mut high) = (0, 20_000);
-    assert!(at_top(high), "history exceeds the probe range");
-    while low < high {
-        let mid = (low + high) / 2;
-        if at_top(mid) {
-            high = mid;
-        } else {
-            low = mid + 1;
-        }
-    }
-    term.reset_input_view();
-    low
+    let term = screen.lock().unwrap();
+    let rows = term.history_rows();
+    let resident = term.memory_usage().primary.resident_bytes;
+    // The byte cap binds first at 200×50. Allow a page of drift as history
+    // churns; the exact row count depends on styles and graphemes.
+    assert!(
+        (1..10_000).contains(&rows) && (9_600_000..=10_400_000).contains(&resident),
+        "session {id}: expected history near the byte cap, got {rows} lines and {resident} bytes"
+    );
+    (rows, resident)
 }
 
 #[test]
@@ -207,9 +190,6 @@ fn bench_memory() {
     const SESSIONS: usize = 15;
     const FILL_REPEATS: usize = 2048;
     const STEADY: u64 = 30;
-    // Allow a partial Ghostty page at 200×50; the 10,000-line cap is not
-    // an exact ring. Use both the finished fill and post-churn row counts.
-    const FULL_HISTORY: std::ops::RangeInclusive<usize> = 9_500..=10_000;
     let file = fixture(PI);
     let (rt, rx) = runtime();
     // Runtime::new waits for QoS setup, not for Driver initialization.
@@ -227,14 +207,10 @@ fn bench_memory() {
     let ids: [u64; SESSIONS] = std::array::from_fn(|i| {
         let id = replay(&rt, &file, FILL_REPEATS, PI.len(), 32, STEADY);
         ready(&rx, id); // The ordered OSC title fences all previous VT writes.
-        let rows = history_rows(&rt, id);
-        assert!(
-            FULL_HISTORY.contains(&rows),
-            "session {id}: expected history near the default cap, got {rows} lines"
-        );
+        let (rows, resident) = filled_history(&rt, id);
         let current = footprint();
         println!(
-            "session {:02}: history={rows}; footprint={current:.3} MB; delta={:+.3} MB",
+            "session {:02}: history={rows}; primary_resident={resident} B; footprint={current:.3} MB; delta={:+.3} MB",
             i + 1,
             current - previous
         );
@@ -251,11 +227,7 @@ fn bench_memory() {
     sleep_until(start + Duration::from_secs(STEADY));
     let after = footprint();
     let bytes = delivered(&rx, &ids).iter().sum::<u64>();
-    let rows = ids.map(|id| history_rows(&rt, id));
-    assert!(
-        rows.iter().all(|row| FULL_HISTORY.contains(row)),
-        "post-fill history out of range: {rows:?}"
-    );
+    let rows = ids.map(|id| filled_history(&rt, id).0);
     println!(
         "{STEADY}s post-fill: {:.3} MB/s aggregate; history={rows:?}; footprint={before:.3} -> {after:.3} MB; growth={:+.3}% vs <5% (short run)",
         bytes as f64 / STEADY as f64 / 1e6,
