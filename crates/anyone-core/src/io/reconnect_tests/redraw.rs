@@ -1,0 +1,205 @@
+use super::{
+    frames::{driver, flush, inject_attach},
+    *,
+};
+
+// WINCH and stdin are deliberately separate fixtures. In particular, a sh
+// `read` builtin interrupted by a WINCH trap can lose bytes.
+const WINCH: &str = r#"
+    use strict;
+    use warnings;
+    use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
+    my ($tioc, $alt, $continuous) = @ARGV;
+    open my $log, '>', 'winch' or die $!;
+    $SIG{WINCH} = sub {
+        my $size = pack('S4', 0, 0, 0, 0);
+        ioctl(STDIN, $tioc, $size) or die $!;
+        my ($rows, $cols) = unpack('S2', $size);
+        syswrite $log, sprintf("%.9f %d %d\n", clock_gettime(CLOCK_MONOTONIC), $cols, $rows);
+    };
+    $| = 1;
+    print(($alt ? "\e[?1049h" : ''), 'ready');
+    while (1) {
+        print "\0" x 1024 if $continuous;
+        sleep .002;
+    }
+"#;
+
+fn records(path: &Path) -> Vec<(f64, u16, u16)> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .split_terminator('\n')
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some((
+                fields.next()?.parse().ok()?,
+                fields.next()?.parse().ok()?,
+                fields.next()?.parse().ok()?,
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn live_winch_redraw_is_visible_alternate_only_and_keeps_the_interval_under_output() {
+    for (alt, continuous, new_cols, new_rows, expected) in [
+        (true, false, 80, 24, &[(79, 24), (80, 24)][..]),
+        (true, true, 80, 24, &[(79, 24), (80, 24)]),
+        (true, false, 72, 20, &[(72, 20)]),
+        (false, false, 80, 24, &[]),
+        (false, false, 80, 20, &[(80, 20)]),
+    ] {
+        let daemon = Embedded::new();
+        let home = daemon.home.path();
+        let rt = daemon.runtime(Box::new(|_, _| {}));
+        let log = home.join("winch");
+        let (id, uuid) = spawn(
+            &rt,
+            home,
+            &[
+                // Darwin 27's /usr/bin/perl launcher does not reliably
+                // retain the controlling tty when spawned directly.
+                "/bin/sh",
+                "-c",
+                "exec /usr/bin/perl \"$@\"",
+                "sh",
+                "-e",
+                WINCH,
+                &libc::TIOCGWINSZ.to_string(),
+                if alt { "1" } else { "0" },
+                if continuous { "1" } else { "0" },
+            ],
+        );
+        screen_has(&rt, id, "ready");
+        drop(rt);
+
+        let mut peer = observer(home);
+        let (callback, rx) = events();
+        let rt = daemon.runtime(callback);
+        let id = rt
+            .attach(
+                uuid,
+                Size {
+                    cols: new_cols,
+                    rows: new_rows,
+                    cell_w: if alt { 9 } else { SIZE.cell_w },
+                    ..SIZE
+                },
+            )
+            .unwrap();
+        observe(&rx, |ev| {
+            matches!(ev, Seen::Summary(session, _) if session == id).then_some(())
+        });
+        if alt {
+            // No resize, even a single different-grid update, while hidden.
+            thread::sleep(Duration::from_millis(65));
+            assert!(records(&log).is_empty());
+        }
+        rt.visible(id, true).unwrap();
+        if !expected.is_empty() {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let seen = records(&log);
+                if seen.len() >= expected.len() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "WINCH: alt={alt}, continuous={continuous}, seen={seen:?}, expected={expected:?}, screen={:?}",
+                    (
+                        rt.screen_text(id),
+                        snapshot(&mut peer, uuid),
+                        fs::read_to_string(&log)
+                    )
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        thread::sleep(Duration::from_millis(65));
+        let observed = records(&log);
+        assert_eq!(
+            observed.iter().map(|&(_, c, r)| (c, r)).collect::<Vec<_>>(),
+            expected
+        );
+        if let [first, second] = &observed[..] {
+            assert!(second.0 - first.0 >= 0.020, "WINCH records: {observed:?}");
+        }
+        rt.close(id).unwrap();
+    }
+}
+
+#[test]
+fn resize_during_redraw_sends_new_target_and_cancels_the_old_deadline() {
+    let uuid = test_uuid();
+    let home = temp();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (mut driver, mut peer) = driver(&shared, home.path());
+    let (callback, rx) = events();
+    let history = b"\x1b[?1049hready";
+    let id = inject_attach(
+        &mut driver,
+        &mut peer,
+        SIZE,
+        history.len() as u64,
+        &*callback,
+    );
+    driver.command(Command::Visible(id, true), &*callback);
+    driver.message(
+        Message::Output {
+            uuid,
+            offset: 0,
+            bytes: history.to_vec(),
+        },
+        &*callback,
+    );
+    flush(&mut driver);
+    let Request::Resize {
+        request_id, size, ..
+    } = request(&mut peer)
+    else {
+        panic!("expected temporary resize")
+    };
+    assert_eq!(size, Size { cols: 79, ..SIZE });
+    while rx.try_recv().is_ok() {}
+    driver.message(
+        Message::Output {
+            uuid,
+            offset: history.len() as u64,
+            bytes: b"live".to_vec(),
+        },
+        &*callback,
+    );
+    let s = driver.sessions.get_mut(&id).unwrap();
+    assert!(matches!(s.redraw, Some(Redraw::Waiting(waiting)) if waiting == request_id));
+    assert!(s.screen.lock().unwrap().render_paused);
+    s.tick(id, &*callback, Instant::now());
+    assert!(rx.try_recv().is_err(), "narrow output must not wake render");
+    driver.message(Message::Ok { request_id }, &*callback);
+    assert!(matches!(
+        driver.sessions[&id].redraw,
+        Some(Redraw::RestoreAt(_))
+    ));
+
+    let new_size = Size {
+        cols: 103,
+        rows: 29,
+        ..SIZE
+    };
+    driver.command(Command::Resize(id, new_size), &*callback);
+    assert!(driver.sessions[&id].redraw.is_none());
+    assert!(!driver.sessions[&id].screen.lock().unwrap().render_paused);
+    assert_eq!(driver.sessions[&id].target, new_size);
+    flush(&mut driver);
+    assert_eq!(
+        request(&mut peer),
+        Request::Resize {
+            request_id: 0,
+            uuid,
+            size: new_size
+        }
+    );
+}

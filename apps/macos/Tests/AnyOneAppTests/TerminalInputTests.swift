@@ -435,4 +435,32 @@ struct TerminalInputTests {
       try LaunchOptions(["--run", "--cwd", "/tmp"])
     }
   }
+
+  @Test func sessionsAndAttachParseStrictlyWithUsageDiagnostics() throws {
+    let sessions = try LaunchOptions(["--sessions"])
+    if case .sessions = sessions.mode {} else { Issue.record("Expected list mode") }
+    let uuid = "00000000-0000-4000-8000-0000000000AF"
+    let options = try LaunchOptions(["--attach", uuid])
+    guard case .attach(let attached) = options.mode else {
+      Issue.record("Expected attach mode")
+      return
+    }
+    #expect(attached == uuid.lowercased())
+    for (args, reason) in [
+      (["--sessions", uuid], "--sessions 不接受参数"),
+      (["--attach"], "--attach 需要一个 UUID"),
+      (["--attach", "not-uuid"], "UUID 格式无效：not-uuid"),
+      (["--attach", uuid, "extra"], "--attach 需要一个 UUID"),
+      (["--run", "relative"], "程序必须是绝对路径，收到的是：relative"),
+    ] {
+      do {
+        _ = try LaunchOptions(args)
+        Issue.record("Unexpected valid arguments: \(args)")
+      } catch {
+        #expect(error.diagnostic.contains(reason))
+        #expect(error.diagnostic.contains("用法："))
+        #expect(error.diagnostic.contains(#""$(whence -p claude)""#))
+      }
+    }
+  }
 }

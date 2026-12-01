@@ -56,6 +56,7 @@ pub(crate) struct Spawned {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug))]
 pub(crate) struct Summary {
     pub status: Option<ProgramStatus>,
     pub title: String,
