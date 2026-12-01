@@ -310,6 +310,7 @@ struct TerminalInputTests {
     defer { board.releaseGlobally() }
     let first = NSPasteboardItem()
     try #require(first.setData(Data([0]), forType: .png))
+    try #require(first.setString("", forType: .string))
     board.clearContents()
     try #require(board.writeObjects([first]))
     #expect(TerminalPaste.read(board)?.fallback == .image)

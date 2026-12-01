@@ -28,7 +28,7 @@ enum TerminalPaste: Equatable, Sendable {
   static func read(_ board: NSPasteboard, acceptsImage: Bool = true) -> Snapshot? {
     let urls = board.pasteboardItems?.compactMap { $0.string(forType: .fileURL) } ?? []
     let fallback: TerminalPaste?
-    if let text = board.string(forType: .string) {
+    if let text = board.string(forType: .string), !text.isEmpty {
       fallback = .text(text)
     } else if acceptsImage,
       board.types?.contains(where: { UTType($0.rawValue)?.conforms(to: .image) == true }) == true
