@@ -1,0 +1,329 @@
+use super::poll::Queue;
+use crate::{
+    protocol::{ErrorCode, Exit, MAX_DATA, Size, Uuid},
+    pty::{self, CLOSE_GRACE, Closing, Pty},
+    ring::Ring,
+};
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::os::fd::RawFd;
+use std::time::{Duration, Instant};
+
+const WRITE_LIMIT: usize = 8 * 1024 * 1024;
+const REAP_RETRY: Duration = Duration::from_millis(1);
+
+pub(super) struct Session {
+    pub id: usize,
+    pub pty: Pty,
+    pub size: Size,
+    pub ring: Ring,
+    pub restore: Option<(u64, Vec<u8>)>,
+    pub owner: Option<usize>,
+    pub exit: Option<Exit>,
+    pub read_ready: bool,
+    pub write_ready: bool,
+    eof: bool,
+    root_exit: Option<Exit>,
+    reap_due: Option<Instant>,
+    reap_retry: Duration,
+    closing: Option<Closing>,
+    close_due: Option<Instant>,
+    writes: VecDeque<(usize, Vec<u8>)>,
+    written: usize,
+    pending: usize,
+    watching_write: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Progress {
+    pub deadline: Option<Instant>,
+    pub remove: bool,
+    pub flushed: HashMap<usize, u32>,
+}
+
+impl Session {
+    pub fn new(id: usize, pty: Pty, size: Size, queue: &Queue) -> io::Result<Self> {
+        queue.watch(
+            pty.master().unwrap() as usize,
+            id,
+            libc::EVFILT_READ,
+            libc::EV_ADD,
+            0,
+        )?;
+        let mut s = Self {
+            id,
+            pty,
+            size,
+            ring: Ring::default(),
+            restore: None,
+            owner: None,
+            exit: None,
+            read_ready: false,
+            write_ready: false,
+            eof: false,
+            root_exit: None,
+            reap_due: None,
+            reap_retry: REAP_RETRY,
+            closing: None,
+            close_due: None,
+            writes: VecDeque::new(),
+            written: 0,
+            pending: 0,
+            watching_write: false,
+        };
+        if let Err(error) = queue.watch(
+            s.pty.pid() as usize,
+            id,
+            libc::EVFILT_PROC,
+            libc::EV_ADD | libc::EV_ONESHOT,
+            libc::NOTE_EXIT,
+        ) {
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+            // Short-lived commands may have exited before registration.
+            s.note_exit(Instant::now());
+        }
+        Ok(s)
+    }
+
+    pub fn alive(&mut self) -> bool {
+        self.root_exit.is_none() || self.pty.signal_group(0)
+    }
+
+    pub fn start_close(&mut self, now: Instant) {
+        if self.closing.is_none() {
+            self.closing = Some(Closing::start(&mut self.pty, now, CLOSE_GRACE));
+            self.close_due = Some(now);
+            self.clear_writes();
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.closing.is_none() && self.root_exit.is_none() && !self.eof
+    }
+
+    pub fn snapshot(&mut self, uuid: Uuid) -> crate::protocol::Session {
+        crate::protocol::Session {
+            uuid,
+            pid: self.pty.pid(),
+            size: self.size,
+            head: self.ring.head(),
+            tail: self.ring.tail(),
+            exit: self.exit,
+            group_alive: self.alive(),
+        }
+    }
+
+    pub fn queue_input(&mut self, client: usize, bytes: Vec<u8>) -> Result<(), ErrorCode> {
+        if !self.running() {
+            return Err(ErrorCode::NotRunning);
+        }
+        if self.owner != Some(client) {
+            return Err(ErrorCode::Busy);
+        }
+        if bytes.len() > WRITE_LIMIT - self.pending {
+            return Err(ErrorCode::QueueFull);
+        }
+        if !bytes.is_empty() {
+            self.pending += bytes.len();
+            // Merge small requests from the same sender without turning every
+            // keystroke into an allocation for as long as the PTY is blocked.
+            if let Some((_, last)) = self
+                .writes
+                .back_mut()
+                .filter(|(sender, last)| *sender == client && last.len() + bytes.len() <= MAX_DATA)
+            {
+                last.extend(bytes);
+            } else {
+                self.writes.push_back((client, bytes));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn note_exit(&mut self, now: Instant) {
+        if self.root_exit.is_none() {
+            self.reap_due = Some(now);
+        }
+    }
+
+    fn reap(&mut self, now: Instant) {
+        self.root_exit = self.pty.reap().map(|exit| match exit {
+            pty::Exit::Code(code) => Exit::Code(code),
+            pty::Exit::Signal(signal) => Exit::Signal(signal),
+            pty::Exit::Unknown => Exit::Unknown,
+        });
+        if self.root_exit.is_none() {
+            // NOTE_EXIT can precede the waitable state.
+            self.reap_due = Some(now + self.reap_retry);
+            self.reap_retry = (self.reap_retry * 2).min(Duration::from_millis(100));
+        } else {
+            self.reap_due = None;
+            self.clear_writes();
+            if self.close_due.is_some() {
+                self.close_due = Some(now);
+            }
+        }
+    }
+
+    pub fn service(&mut self, queue: &Queue, buf: &mut [u8], now: Instant) -> io::Result<Progress> {
+        if self.reap_due.is_some_and(|due| now >= due) {
+            self.reap(now);
+        }
+        if let Some(closing) = &mut self.closing
+            && self
+                .close_due
+                .is_some_and(|due| now >= due || self.read_ready)
+        {
+            self.close_due = closing.advance(&mut self.pty, now, CLOSE_GRACE);
+            if self.close_due.is_none() && self.root_exit.is_none() && self.reap_due.is_none() {
+                self.reap_due = Some(now);
+            }
+        }
+        let finished_close =
+            self.closing.is_some() && self.close_due.is_none() && self.root_exit.is_some();
+        let finishing_exit = self.root_exit.is_some() && self.exit.is_none();
+        let mut progress = Progress::default();
+        let read_ready = std::mem::take(&mut self.read_ready);
+        let write_ready = std::mem::take(&mut self.write_ready);
+        if let Some(master) = self.pty.master() {
+            if !self.eof && (read_ready || finishing_exit || finished_close) {
+                let (n, drained, eof) = read(master, buf)?;
+                self.ring.push(&buf[..n]);
+                if eof {
+                    self.eof = true;
+                    self.clear_writes();
+                    queue.watch(
+                        master as usize,
+                        self.id,
+                        libc::EVFILT_READ,
+                        libc::EV_DELETE,
+                        0,
+                    )?;
+                    if self.close_due.is_some() {
+                        self.close_due = Some(now);
+                    }
+                }
+                if drained && finishing_exit {
+                    self.exit = self.root_exit;
+                } else if !drained && finishing_exit && !finished_close {
+                    // Exactly one read budget this round; probe again even if
+                    // the slave is still open and kqueue has no more bytes.
+                    progress.deadline = Some(now);
+                }
+            }
+            if self.eof && self.root_exit.is_some() {
+                self.pty.close_master();
+                self.watching_write = false;
+            } else {
+                if write_ready {
+                    self.flush(master, &mut progress.flushed)?;
+                }
+                self.watch_write(queue, master)?;
+            }
+        }
+        if self.eof && finishing_exit {
+            self.exit = self.root_exit;
+        }
+        progress.remove = finished_close;
+        progress.deadline = [progress.deadline, self.reap_due, self.close_due]
+            .into_iter()
+            .flatten()
+            .min();
+        Ok(progress)
+    }
+
+    fn watch_write(&mut self, queue: &Queue, fd: RawFd) -> io::Result<()> {
+        let watch = self.pending > 0;
+        if self.watching_write != watch {
+            queue.watch(
+                fd as usize,
+                self.id,
+                libc::EVFILT_WRITE,
+                if watch { libc::EV_ADD } else { libc::EV_DELETE },
+                0,
+            )?;
+            self.watching_write = watch;
+        }
+        Ok(())
+    }
+
+    pub fn fail_transport(&mut self, now: Instant) {
+        self.start_close(now);
+        self.pty.close_master();
+        self.eof = true;
+        self.watching_write = false;
+    }
+
+    fn clear_writes(&mut self) {
+        self.writes.clear();
+        self.pending = 0;
+        self.written = 0;
+    }
+
+    fn flush(&mut self, master: RawFd, flushed: &mut HashMap<usize, u32>) -> io::Result<()> {
+        let mut budget = MAX_DATA;
+        while let Some((client, bytes)) = self.writes.front().filter(|_| budget > 0) {
+            let bytes = &bytes[self.written..];
+            // SAFETY: live nonblocking master and initialized bytes.
+            let n = unsafe { libc::write(master, bytes.as_ptr().cast(), bytes.len().min(budget)) };
+            if n == 0 {
+                break;
+            } else if n < 0 {
+                let error = io::Error::last_os_error();
+                match error.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => break,
+                    _ if error.raw_os_error() == Some(libc::EIO) => {
+                        self.clear_writes();
+                        break;
+                    }
+                    _ => return Err(error),
+                }
+            }
+            let n = n as usize;
+            *flushed.entry(*client).or_default() += n as u32;
+            budget -= n;
+            self.pending -= n;
+            self.written += n;
+            if n == bytes.len() {
+                self.writes.pop_front();
+                self.written = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read(master: RawFd, buf: &mut [u8]) -> io::Result<(usize, bool, bool)> {
+    let mut total = 0;
+    while total < buf.len() {
+        let remaining = &mut buf[total..];
+        // SAFETY: live nonblocking master and writable memory up to remaining.len().
+        let n = unsafe { libc::read(master, remaining.as_mut_ptr().cast(), remaining.len()) };
+        if n > 0 {
+            total += n as usize;
+        } else if n == 0 {
+            return Ok((total, true, true));
+        } else {
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok((total, true, false)),
+                _ if error.raw_os_error() == Some(libc::EIO) => return Ok((total, true, true)),
+                _ => return Err(error),
+            }
+        }
+    }
+    Ok((total, false, false))
+}
+
+pub(super) fn pty_size(size: Size) -> pty::Size {
+    pty::Size {
+        cols: size.cols,
+        rows: size.rows,
+        cell_w: size.cell_w,
+        cell_h: size.cell_h,
+    }
+}

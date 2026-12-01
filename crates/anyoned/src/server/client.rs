@@ -1,0 +1,209 @@
+use super::poll::retry;
+use super::session::Session;
+use crate::protocol::{self, MAX_DATA, MAX_FRAME, Message, OUTPUT_HEADER, Request, Uuid};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+
+pub(super) const CONTROL_LIMIT: usize = MAX_FRAME + 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Handshake {
+    Pending,
+    Compatible,
+    Incompatible,
+}
+
+#[derive(Default)]
+pub(super) struct Receiver {
+    bytes: Vec<u8>,
+    end: usize,
+}
+
+impl Receiver {
+    pub fn next(&mut self, input: &mut &[u8]) -> io::Result<Option<Request>> {
+        if self.end == 0 {
+            self.copy(input, 4);
+            if self.bytes.len() != 4 {
+                return Ok(None);
+            }
+            self.end = 4 + protocol::frame_len(self.bytes[..4].try_into().unwrap())?;
+        }
+        self.copy(input, self.end);
+        if self.bytes.len() != self.end {
+            return Ok(None);
+        }
+        let request = Request::decode(&self.bytes);
+        self.bytes.clear();
+        self.end = 0;
+        Ok(Some(request?))
+    }
+
+    fn copy(&mut self, input: &mut &[u8], end: usize) {
+        let n = (end - self.bytes.len()).min(input.len());
+        let (bytes, rest) = input.split_at(n);
+        self.bytes.extend_from_slice(bytes);
+        *input = rest;
+    }
+}
+
+pub(super) struct Cursor {
+    pub uuid: Uuid,
+    pub next: u64,
+    exit_sent: bool,
+}
+
+pub(super) struct Client {
+    pub socket: UnixStream,
+    pub receiver: Receiver,
+    pub handshake: Handshake,
+    pub cursors: VecDeque<Cursor>,
+    pub watching_write: bool,
+    pub broken: bool,
+    control: VecDeque<Vec<u8>>,
+    control_bytes: usize,
+    control_pos: usize,
+    output: Vec<u8>,
+    output_pos: usize,
+}
+
+impl Client {
+    pub fn new(socket: UnixStream) -> Self {
+        Self {
+            socket,
+            receiver: Receiver::default(),
+            handshake: Handshake::Pending,
+            cursors: VecDeque::new(),
+            watching_write: false,
+            broken: false,
+            control: VecDeque::new(),
+            control_bytes: 0,
+            control_pos: 0,
+            output: Vec::new(),
+            output_pos: 0,
+        }
+    }
+
+    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        retry(|| self.socket.read(buf))
+    }
+
+    pub fn attach(&mut self, uuid: Uuid, next: u64) {
+        self.detach(uuid);
+        self.cursors.push_back(Cursor {
+            uuid,
+            next,
+            exit_sent: false,
+        });
+    }
+
+    pub fn detach(&mut self, uuid: Uuid) {
+        self.cursors.retain(|cursor| cursor.uuid != uuid);
+    }
+
+    pub fn enqueue(&mut self, message: Message) {
+        match message.encode() {
+            Ok(bytes) => self.enqueue_encoded(bytes),
+            Err(_) => self.broken = true,
+        }
+    }
+
+    pub fn enqueue_encoded(&mut self, bytes: Vec<u8>) {
+        if bytes.len() > CONTROL_LIMIT - self.control_bytes {
+            self.broken = true;
+        } else if !self.broken {
+            self.control_bytes += bytes.len();
+            self.control.push_back(bytes);
+        }
+    }
+
+    pub fn has_control(&self) -> bool {
+        !self.control.is_empty()
+    }
+
+    pub fn has_send_work(&self, sessions: &BTreeMap<Uuid, Session>) -> bool {
+        !self.control.is_empty()
+            || !self.output.is_empty()
+            || self.cursors.iter().any(|c| {
+                let s = &sessions[&c.uuid];
+                c.next < s.ring.tail() || (!c.exit_sent && s.exit.is_some())
+            })
+    }
+
+    pub fn send(&mut self, sessions: &BTreeMap<Uuid, Session>) -> io::Result<()> {
+        let mut budget = MAX_DATA + OUTPUT_HEADER;
+        while budget > 0 {
+            if !self.output.is_empty() {
+                if !write(
+                    &mut self.socket,
+                    &self.output,
+                    &mut self.output_pos,
+                    &mut budget,
+                )? {
+                    break;
+                }
+                self.output.clear();
+                self.output_pos = 0;
+            } else if let Some(bytes) = self.control.front() {
+                if !write(&mut self.socket, bytes, &mut self.control_pos, &mut budget)? {
+                    break;
+                }
+                self.control_bytes -= bytes.len();
+                self.control.pop_front();
+                self.control_pos = 0;
+            } else if !self.stage_next(sessions) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_next(&mut self, sessions: &BTreeMap<Uuid, Session>) -> bool {
+        for _ in 0..self.cursors.len() {
+            let mut cursor = self.cursors.pop_front().unwrap();
+            let s = &sessions[&cursor.uuid];
+            let ready = if cursor.next < s.ring.tail() {
+                // The driver checks for overwritten cursors before enabling sends.
+                let (a, b) = s.ring.slices(cursor.next, MAX_DATA).unwrap();
+                protocol::output_into(&mut self.output, cursor.uuid, cursor.next, a, b);
+                cursor.next += (a.len() + b.len()) as u64;
+                true
+            } else if let Some(exit) = s.exit.filter(|_| !cursor.exit_sent) {
+                cursor.exit_sent = true;
+                self.enqueue(Message::Exit {
+                    uuid: cursor.uuid,
+                    exit,
+                });
+                true
+            } else {
+                false
+            };
+            self.cursors.push_back(cursor);
+            if ready {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn write(
+    socket: &mut UnixStream,
+    bytes: &[u8],
+    pos: &mut usize,
+    budget: &mut usize,
+) -> io::Result<bool> {
+    while *pos < bytes.len() && *budget > 0 {
+        let end = bytes.len().min(*pos + *budget);
+        match retry(|| socket.write(&bytes[*pos..end])) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                *pos += n;
+                *budget -= n;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(*pos == bytes.len())
+}

@@ -289,6 +289,23 @@ impl fmt::Debug for Message {
     }
 }
 
+pub(crate) const OUTPUT_HEADER: usize = 4 + 1 + 36 + 8 + 4;
+
+/// Serialize directly from the ring's slices into the sole in-flight buffer.
+pub(crate) fn output_into(buf: &mut Vec<u8>, uuid: Uuid, offset: u64, a: &[u8], b: &[u8]) {
+    let len = a.len() + b.len();
+    debug_assert!(len <= MAX_DATA);
+    buf.clear();
+    buf.reserve_exact(OUTPUT_HEADER + len);
+    buf.extend_from_slice(&((OUTPUT_HEADER - 4 + len) as u32).to_le_bytes());
+    buf.push(OUTPUT);
+    buf.extend_from_slice(uuid.as_bytes());
+    buf.extend_from_slice(&offset.to_le_bytes());
+    buf.extend_from_slice(&(len as u32).to_le_bytes());
+    buf.extend_from_slice(a);
+    buf.extend_from_slice(b);
+}
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid anyoned frame")
 }
