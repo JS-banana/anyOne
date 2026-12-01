@@ -210,6 +210,19 @@ impl<'a> Driver<'a> {
                     access.pending = access.pending.saturating_sub(bytes as usize);
                 }
             }
+            Message::Lagged { uuid, .. } => {
+                // The daemon has detached this attachment. Until reattach
+                // is available, keep its final VT and stop accepting input.
+                if let Some(id) = self.remote.remove(&uuid) {
+                    if let Some(session) = self.sessions.get_mut(&id) {
+                        session.remote = None;
+                        session.disconnect(self.shared, id);
+                    }
+                    if let Some(socket) = &mut self.socket {
+                        socket.discard_input(uuid);
+                    }
+                }
+            }
             Message::Exit { uuid, exit } => {
                 if let Some(&id) = self.remote.get(&uuid)
                     && let Some(session) = self.sessions.get_mut(&id)

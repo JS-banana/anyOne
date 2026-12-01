@@ -421,6 +421,74 @@ fn framed_input_preserves_order_and_returns_all_credit() {
 }
 
 #[test]
+fn lagged_retains_the_screen_and_only_disconnects_its_own_attachment() {
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let mut driver = Driver::new(&shared, None, None);
+    let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    driver.socket = Some(Socket::new(stream, &shared.queue).unwrap());
+    let [slow, fast] = [1, 2].map(|id| {
+        let uuid = Uuid::new(uuid().unwrap()).unwrap();
+        driver.register(id, Session::new(Some(uuid), Arc::new(Mutex::new(screen()))));
+        driver.remote.insert(uuid, id);
+        driver.message(Message::Output {
+            uuid,
+            offset: 0,
+            bytes: b"retained".to_vec(),
+        });
+        uuid
+    });
+    shared
+        .inbox
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut(&1)
+        .unwrap()
+        .pending = 4;
+    driver
+        .socket
+        .as_mut()
+        .unwrap()
+        .input(slow, b"test".to_vec());
+    driver.message(Message::Lagged { uuid: slow, at: 8 });
+    assert!(driver.socket.is_some() && !driver.remote.contains_key(&slow));
+    assert_eq!(driver.remote[&fast], 2);
+    let inbox = shared.inbox.lock().unwrap();
+    let access = &inbox.sessions[&1];
+    assert!(!access.writable);
+    assert_eq!(access.pending, 0);
+    assert!(inbox.sessions[&2].writable);
+    drop(inbox);
+
+    let (tx, rx) = mpsc::channel();
+    let session = driver.sessions.get_mut(&1).unwrap();
+    assert_eq!(
+        session
+            .screen
+            .lock()
+            .unwrap()
+            .screen_text()
+            .unwrap()
+            .trim_end(),
+        "retained"
+    );
+    session.tick(
+        1,
+        &move |id, event| {
+            if let Event::Summary(s) = event {
+                tx.send((id, s.exit, s.io_error)).unwrap();
+            }
+        },
+        Instant::now(),
+    );
+    assert_eq!(rx.try_recv(), Ok((1, Some(Exit::Unknown), true)));
+}
+
+#[test]
 fn killed_daemon_disconnects_both_screens_and_next_spawn_restarts() {
     let daemon = RealDaemon::new();
     let (tx, rx) = mpsc::channel();
