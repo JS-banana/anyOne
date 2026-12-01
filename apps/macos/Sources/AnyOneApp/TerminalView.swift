@@ -167,6 +167,7 @@ final class TerminalView: NSView {
   private let pasteQueue = DispatchQueue(
     label: "anyone.paste", qos: .utility, autoreleaseFrequency: .workItem)
   private var pendingInput = 0
+  private var confirmingPaste = false
   var sendInput: (TerminalInputEvent) -> Void = { _ in }
   var preeditVisible: Bool { !preedit.isHidden }
 
@@ -452,7 +453,7 @@ final class TerminalView: NSView {
   }
 
   @objc func paste(_ sender: Any?) {
-    guard inputSession != nil else { return }
+    guard inputSession != nil, !confirmingPaste else { return }
     discardComposition()
     let board = NSPasteboard.general
     let name = board.name.rawValue
@@ -467,7 +468,7 @@ final class TerminalView: NSView {
   }
 
   override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-    guard inputSession != nil, sender.draggingSourceOperationMask.contains(.copy),
+    guard inputSession != nil, !confirmingPaste, sender.draggingSourceOperationMask.contains(.copy),
       sender.draggingPasteboard.availableType(from: TerminalPaste.dragTypes) != nil
     else { return [] }
     return .copy
@@ -476,7 +477,7 @@ final class TerminalView: NSView {
   override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
     // The drag board expires after the drop. Capture strings now but resolve
     // file references on the paste queue, never on AppKit's drag callback.
-    guard inputSession != nil, sender.draggingSourceOperationMask.contains(.copy),
+    guard inputSession != nil, !confirmingPaste, sender.draggingSourceOperationMask.contains(.copy),
       let snapshot = TerminalPaste.read(sender.draggingPasteboard, acceptsImage: false)
     else { return false }
     discardComposition()
@@ -509,16 +510,23 @@ final class TerminalView: NSView {
   }
 
   private func presentPasteWarning(reply: @escaping @MainActor (Bool) -> Void) {
-    guard let window else {
+    // Ignore a second request (including queued unsafe results) while the
+    // first confirmation is on screen.
+    guard let window, !confirmingPaste else {
       reply(false)
       return
     }
+    confirmingPaste = true
     let alert = NSAlert()
     alert.alertStyle = .warning
     alert.messageText = "粘贴内容包含换行或控制字符，确认粘贴到终端？"
-    alert.addButton(withTitle: "取消")
+    alert.informativeText = "确认后，其中的控制字符会被替换为空格。"
+    alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
     alert.addButton(withTitle: "粘贴")
-    alert.beginSheetModal(for: window) { response in reply(response == .alertSecondButtonReturn) }
+    alert.beginSheetModal(for: window) { [weak self] response in
+      self?.confirmingPaste = false
+      reply(response == .alertSecondButtonReturn)
+    }
   }
 
   override var acceptsFirstResponder: Bool { true }
