@@ -1,7 +1,7 @@
 //! Terminal state, effects, and the deadlines for publishing changes.
 use super::{
     IO_BUDGET,
-    runtime::{Callback, Command, Error, Event, Screen, Shared, Summary, WRITE_LIMIT},
+    runtime::{Callback, Command, Error, Event, Input, Screen, Shared, Summary, WRITE_LIMIT},
 };
 use crate::vt::{Effects, HOLD_LIMIT, pointer::MouseMode};
 use anyoned::protocol::{Exit, Size, Uuid};
@@ -19,6 +19,20 @@ pub(super) struct Catchup {
     pub end: u64,
     pub size: Size,
     pub target: Size,
+    pub inputs: Vec<DeferredInput>,
+}
+
+pub(super) enum DeferredInput {
+    Write(Vec<u8>),
+    Encode(Input),
+}
+
+impl DeferredInput {
+    pub fn reject(self) {
+        if let Self::Encode(Input::Paste(_, _, reply)) = self {
+            let _ = reply.send(Err(Error::NotRunning));
+        }
+    }
 }
 
 pub(super) struct Session {
@@ -271,11 +285,16 @@ impl Session {
         }
     }
 
-    pub(super) fn disconnect(&mut self, shared: &Shared, id: u64) {
-        if self.catchup.take().is_some() {
+    pub(super) fn cancel_replay(&mut self) {
+        if let Some(catchup) = self.catchup.take() {
+            catchup.inputs.into_iter().for_each(DeferredInput::reject);
             self.screen.lock().unwrap().render_paused = false;
             self.dirty(Instant::now(), true);
         }
+    }
+
+    pub(super) fn disconnect(&mut self, shared: &Shared, id: u64) {
+        self.cancel_replay();
         if self.summary.exit.is_none() {
             self.summary.io_error = true;
             self.exited(shared, id, Exit::Unknown);

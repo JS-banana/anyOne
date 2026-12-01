@@ -25,7 +25,7 @@ use runtime::{
     SpawnReply,
 };
 pub(crate) use runtime::{Error, Event, PASTE_TEXT_LIMIT, Runtime, Spawn, Spawned, WRITE_LIMIT};
-use session::{Catchup, Replay, Session};
+use session::{Catchup, DeferredInput, Replay, Session};
 #[cfg(test)]
 use std::time::Duration;
 use std::{
@@ -298,6 +298,7 @@ impl<'a> Driver<'a> {
                 end,
                 size,
                 target: pending.target,
+                inputs: Vec::new(),
             });
             if truncated && !restore.is_empty() {
                 session.feed_replay(&restore);
@@ -329,6 +330,12 @@ impl<'a> Driver<'a> {
         let s = self.sessions.get_mut(&id).expect("replaying session");
         let catchup = s.catchup.take().expect("replay boundary reached");
         s.publish_replay_end(id, callback);
+        for input in catchup.inputs {
+            match input {
+                DeferredInput::Write(bytes) => self.write(id, bytes),
+                DeferredInput::Encode(input) => self.input(id, input),
+            }
+        }
         if catchup.size != catchup.target {
             self.resize(id, catchup.target);
         }
@@ -452,6 +459,16 @@ impl<'a> Driver<'a> {
                 if let Some(&id) = self.remote.get(&uuid)
                     && let Some(session) = self.sessions.get_mut(&id)
                 {
+                    if session.catchup.is_some() {
+                        // The daemon sends Exit only after the replay and all
+                        // subsequent output. Avoid stranding deferred input.
+                        self.control(Request::Detach {
+                            request_id: 0,
+                            uuid,
+                        });
+                        self.disconnect_session(id);
+                        return;
+                    }
                     session.exited(self.shared, id, exit);
                     if let Some(socket) = &mut self.socket {
                         socket.discard_input(uuid);
@@ -600,7 +617,24 @@ impl<'a> Driver<'a> {
         }
     }
 
+    fn write(&mut self, id: u64, bytes: Vec<u8>) {
+        if let Some(s) = self.sessions.get_mut(&id).filter(|s| !s.write_closed) {
+            if let Some(catchup) = &mut s.catchup {
+                catchup.inputs.push(DeferredInput::Write(bytes));
+            } else {
+                queue_input(&mut self.socket, s, bytes);
+            }
+        }
+    }
+
     fn input(&mut self, id: u64, input: Input) {
+        if let Some(s) = self.sessions.get_mut(&id)
+            && !s.write_closed
+            && let Some(catchup) = &mut s.catchup
+        {
+            catchup.inputs.push(DeferredInput::Encode(input));
+            return;
+        }
         let reserved = input.reserved();
         let session = self
             .sessions
@@ -674,7 +708,9 @@ impl<'a> Driver<'a> {
         let Some(s) = self.sessions.get_mut(&id) else {
             return;
         };
-        let writable = !s.write_closed;
+        // Selection and local scrolling are still usable, but don't report
+        // pointer events using partly restored modes.
+        let writable = !s.write_closed && s.catchup.is_none();
         let (bytes, changed) = {
             let mut terminal = s.screen.lock().unwrap();
             match pointer {
@@ -688,7 +724,9 @@ impl<'a> Driver<'a> {
         }
         // EOF resets pending reservations. Local selection still works on
         // replay and retained screens after the child exits.
-        if writable && let Ok(bytes) = s.encoded_write(self.shared, id, reserved, Ok(bytes)) {
+        if !s.write_closed
+            && let Ok(bytes) = s.encoded_write(self.shared, id, reserved, Ok(bytes))
+        {
             queue_input(&mut self.socket, s, bytes);
         }
     }
@@ -719,11 +757,7 @@ impl<'a> Driver<'a> {
             Command::Replay(bytes, size, reply) => {
                 let _ = reply.send(self.replay(bytes, size));
             }
-            Command::Write(id, bytes) => {
-                if let Some(s) = self.sessions.get(&id).filter(|s| !s.write_closed) {
-                    queue_input(&mut self.socket, s, bytes);
-                }
-            }
+            Command::Write(id, bytes) => self.write(id, bytes),
             Command::Input(id, input) => self.input(id, input),
             Command::Pointer(id, pointer, reserved) => self.pointer(id, pointer, reserved),
             Command::SelectionBarrier(ready) => {
@@ -750,12 +784,13 @@ impl<'a> Driver<'a> {
                 panic!("injected IO worker panic");
             }
             Command::Close(id) => {
-                if let Some(s) = self.sessions.remove(&id)
-                    && let Some(uuid) = s.remote
-                {
-                    self.remote.remove(&uuid);
-                    if let Some(socket) = &mut self.socket {
-                        socket.close(uuid);
+                if let Some(mut s) = self.sessions.remove(&id) {
+                    s.cancel_replay();
+                    if let Some(uuid) = s.remote {
+                        self.remote.remove(&uuid);
+                        if let Some(socket) = &mut self.socket {
+                            socket.close(uuid);
+                        }
                     }
                 }
             }
