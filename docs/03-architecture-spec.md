@@ -39,6 +39,7 @@ anyoned ── 薄 PTY 宿主（Rust）
   - **事件**：`attached{pid, size, start, end, truncated, restore, exit}`、`output{uuid, offset, bytes}`、`input_flushed{uuid, bytes}`（写进 PTY 后按轮合并，供核心维持 8MiB 输入背压）、`lagged{uuid, at}`、`detached{uuid}`、`exit{uuid, Code|Signal|Unknown}`、`sessions{…}`（包括根进程已退出、但还没被 `close` 的会话）。
   - **回放**：环里的位置用会话内单调递增的 u64 偏移表示（`head` 是最早仍在环里的字节，`tail` 是下一个写入位置）。`attach{from}`：`from` 仍在环里时从 `from` 原样回放，不发恢复字节；`from < head`（已被覆盖）时先给出恢复字节，再从 `head` 回放，并标记 `truncated`，客户端要用新的 VT 来接。`attached.end` 是挂接时的 `tail`，客户端到达它之前都处于"历史回放"状态。
   - **发送**：不为每个客户端复制输出。每个已挂接会话只有一个读游标，socket 可写时直接从环里切片发送，回放和实时输出共用这个游标，天然连续；慢客户端的游标被环覆盖时发 `lagged{at}` 并解除挂接，由它从 `at` 重新挂接。`exit` 在这个客户端收完末尾输出之后才发。
+  - **背压**（M2-a2 验收时定，2026-12-02）：**有挂接方时，按挂接方的消费速度读 PTY**：挂接方落后（`tail` 减去它的游标）达到 `min(512KiB, 环容量 / 2)` 时暂停读这个会话的 PTY（`EV_DISABLE`），子进程写满内核缓冲后自然阻塞，与普通终端一致；落后降到一半以下时恢复并立即读一次。**没有挂接方时照常读空**，App 不在时子进程永远不会被阻塞。根进程退出后读到 EAGAIN 的排尾、以及关闭中的会话不受限。原因：否则 App 解析稍慢（一条 `cat 大文件` 就够），游标就会被环覆盖，画面要重建、中间的历史丢失。实测原速回放 100MB：没有背压时收到 `lagged`；有背压后经守护进程 109MB/s（M1 进程内 70~91MB/s），正常挂接下不再出现 `lagged`。
   - **独占挂接**：同一会话同时只能有一个客户端挂接；新的挂接会解除旧的，并向旧客户端发 `detached`。否则每个客户端的 VT 都会应答终端查询，重复的应答会变成乱码打进 Agent 的输入框。
   - **存活**：根进程未回收，或者它的进程组还没清空。`close` 对根进程已退出、但进程组里还有 `nohup` 子进程的会话照样按 §4.3 升级，直到进程组清空。
   - **关闭**：`close` 之后，进程组清空时，如果挂接方没有落后，先把剩余输出和 `exit` 发给它，再发 `detached` 并删除会话；为此最多保留 1 秒，超时或挂接方落后就直接删除。关闭中的会话拒绝新的挂接（`NotRunning`），但 `list` 仍列出它。
@@ -314,7 +315,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | 场景 | 预算 |
 | :-- | :-- |
 | 15 个会话全部空闲，窗口静置 10 秒以上 | CPU < 0.3%，GPU 0，磁盘 0 |
-| 6 个会话流式输出，另有 1 个会话以 20MB/s 刷日志 | CPU < 40%（单核，App 与守护进程合计；原定 25%，M1 实测后校准）。M1-z 实测（PTY 还在 App 进程内）：24%~39%，随机器负载波动；IO 线程干活的时间里约 70% 是内核从 PTY 拷贝数据（`read`），VT 解析约 20%。M2 把 PTY 读取移到守护进程后，按两个进程合计复测 |
+| 6 个会话流式输出，另有 1 个会话以 20MB/s 刷日志 | CPU < 40%（单核，App 与守护进程合计；原定 25%，M1 实测后校准）。M1-z 实测（PTY 还在 App 进程内）：24%~39%，随机器负载波动；IO 线程干活的时间里约 70% 是内核从 PTY 拷贝数据（`read`），VT 解析约 20%。M2-a2 经守护进程实测（2026-12-02）：机器较空闲时 38%（App 15% + 守护进程 23%），机器负载 3~4 时 47%~62%（App 18%~21%、守护进程 29%~33%），**超出预算**。每个字节比 M1 多过两次内核拷贝（PTY → 守护进程 → socket → App），每一小块输出都要唤醒两个进程。由 M2-z 优化后在安静的机器上复测（04） |
 | 15 个活跃会话的总内存（phys_footprint） | < 160MB，指 15 个 200 列会话回滚全部写满的最坏情况。M1-z2 实测 150.4MB（每会话约 9.9MB，含运行时基线 1.6MB）；不设字节上限时是 267MB。写满后持续输出 30 秒，增长 +0.08%。引擎的空闲压缩实测可再省 91%~94%（压满一个会话约 1ms CPU，单步 ≤ 0.2ms），暂不接入（04 推迟清单） |
 | 启动首帧（进程启动到第一个可见帧，经 `open` 即 LaunchServices 启动） | 比同一台机器上最小 AppKit 空窗口多出的部分 ≤ 30ms。M0 实测（M1 Pro，macOS 27.2）：最小空窗口 296~355ms，anyOne 311~335ms，绝对值低不到 250ms；安装或更新后的第一次启动要 1~1.5 秒（系统要校验新的二进制） |
 | 切换到已驻留会话的首帧 | P95 < 4ms |
@@ -339,6 +340,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | 其他 | 一轮进行中收到 stdin EOF 时，会把这一轮跑完再退出；新目录首次运行有信任弹窗（会检查父目录），接受后会写 `~/.claude.json` | Node 包装脚本用 `execve` 替换成原生二进制；`--no-daemon`；`daemon_auto_start` 默认 true；按 `TERM_PROGRAM` 等识别终端，从 `osc9`、`osc777`、`bel` 中选通知方式，`notification_condition` 有 `unfocused`；有 `codex queue`。用户全局默认是 astra + danger-full-access + never，所以要显式传 `-m` | 信任弹窗按精确路径匹配（子目录也会弹），接受会写入 `settings.json` 的 `trustedWorkspaces`；`--mode plan` 只出计划、不直接作答；用户的 alias 自带 `--dangerously-skip-permissions` |
 
 - **pi 1.7.0**：会话文件是 `~/.pi/agent/sessions/--<cwd-slug>--/<ISO 时间>_<id>.jsonl`（slug 保留 `.`，而 claude 会把 `.` 换成 `-`）；`--session-id <id>` 在当前目录下有这个 ID 就接着用，没有就新建，所以启动时就能确定 ID，恢复也用同一个参数；**内置 OSC 7501**，先探测（ST 结尾），实测到 idle、working、done，默认没有审批弹窗，blocked 只由扩展对话框触发（CHANGELOG），本次未实测；收到 SIGHUP 后退出码为 0，退出前发 `clear`（S2 的 pi1、pi2 录制）；启动时会跑一次 npm 检查；`-e <ext>` 按次加载扩展；`--no-extensions` 会关闭全局扩展（用户目录里有 Orca 装的 `orca-*.ts` 扩展）；没有系统沙盒。
+- **2026-12-02 复核**（主控用 `--help` 实测，前后配置哈希不变）：claude 2.1.333、agy 1.5.21、pi 1.7.0、codex 0.172.0。模型与档位的参数：claude `--model`、`--effort low|medium|high|xhigh|max`；codex `-m`、`-c model_reasoning_effort="…"`；agy `--model`、`--effort`（同 claude 的五档，1.5.21 新增），`agy models` 列出的模型 ID 自带档位后缀（如 `gemini-4-neon-high`、`-xhigh`）；pi `--model <pattern[:thinking]>`、`--thinking off|minimal|low|medium|high|xhigh|max`。codex 的恢复子命令 `codex resume [选项] <id>` 自己接受 `-m`、`-c`、`--no-daemon` 等选项，所以恢复命令拼成 `codex resume <预设参数> <id>`。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。
