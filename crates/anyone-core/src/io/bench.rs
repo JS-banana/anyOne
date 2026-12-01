@@ -124,7 +124,8 @@ fn bench_pty() {
             Event::RuntimeFailed
             | Event::MouseMode(_)
             | Event::DaemonIncompatible
-            | Event::Sessions(_) => return,
+            | Event::Sessions(_)
+            | Event::Detached => return,
         };
         let _ = tx.send(item);
     }));

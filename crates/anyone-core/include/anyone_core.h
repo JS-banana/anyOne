@@ -125,6 +125,7 @@ enum AnyoneEventKind
   AnyoneMouseMode = 4,
   AnyoneDaemonVersionMismatch = 5,
   AnyoneSessions = 6,
+  AnyoneDetached = 7,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneEventKind AnyoneEventKind;

@@ -50,6 +50,7 @@ pub(super) struct Session {
     pub(super) remote: Option<Uuid>,
     pub(super) replay: Option<Replay>,
     pub(super) catchup: Option<Catchup>,
+    pub(super) recovering: bool,
     pub(super) stream_offset: u64,
     pub(super) target: Size,
     pub(super) redraw: Option<Redraw>,
@@ -74,6 +75,7 @@ impl Session {
             remote,
             replay: None,
             catchup: None,
+            recovering: false,
             stream_offset: 0,
             target,
             redraw: None,
@@ -95,13 +97,17 @@ impl Session {
 
     pub(super) fn dirty(&mut self, due: Instant, immediate: bool) {
         if self.visible
-            && self.catchup.is_none()
+            && !self.replaying()
             && !self.redraw.as_ref().is_some_and(Redraw::active)
             && self.hold_due.is_none()
             && (immediate || self.dirty_due.is_none_or(|pending| due < pending))
         {
             self.dirty_due = Some(due);
         }
+    }
+
+    pub(super) fn replaying(&self) -> bool {
+        self.recovering || self.catchup.is_some()
     }
 
     pub(super) fn visual_change(&mut self, now: Instant) {
@@ -317,9 +323,36 @@ impl Session {
         }
     }
 
-    pub(super) fn disconnect(&mut self, shared: &Shared, id: u64) {
+    pub(super) fn disconnected_screen(&mut self) {
         self.cancel_replay();
         self.cancel_redraw();
+        self.recovering = false;
+        {
+            let mut terminal = self.screen.lock().unwrap();
+            terminal.render_paused = false;
+            if self.hold_due.take().is_some() {
+                terminal.render_hold_elapsed();
+            }
+        }
+        self.dirty(Instant::now(), true);
+    }
+
+    pub(super) fn reset_for_attach(&mut self, screen: Screen) {
+        if let Some(catchup) = self.catchup.take() {
+            catchup.inputs.into_iter().for_each(DeferredInput::reject);
+        }
+        let mut fresh = Self::new(None, screen, self.target);
+        fresh.visible = self.visible;
+        fresh.recovering = true;
+        fresh.summary.dropped_replies = self.summary.dropped_replies;
+        fresh.summary.ignored_status = self.summary.ignored_status;
+        fresh.summary.dropped_clipboard = self.summary.dropped_clipboard;
+        fresh.summary.callback_panicked = self.summary.callback_panicked;
+        *self = fresh;
+    }
+
+    pub(super) fn disconnect(&mut self, shared: &Shared, id: u64) {
+        self.disconnected_screen();
         if self.summary.exit.is_none() {
             self.summary.io_error = true;
             self.exited(shared, id, Exit::Unknown);
@@ -337,7 +370,7 @@ impl Session {
     }
 
     pub(super) fn tick(&mut self, id: u64, callback: &Callback, now: Instant) -> Option<Instant> {
-        if self.catchup.is_some() {
+        if self.replaying() {
             return None;
         }
         if self.hold_due.is_some_and(|due| now >= due) {

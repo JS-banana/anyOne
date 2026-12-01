@@ -15,6 +15,7 @@ pub enum AnyoneEventKind {
     AnyoneMouseMode = 4,
     AnyoneDaemonVersionMismatch = 5,
     AnyoneSessions = 6,
+    AnyoneDetached = 7,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +134,7 @@ impl ForeignCallback {
                 io::Event::RuntimeFailed => AnyoneEventKind::AnyoneRuntimeFailed,
                 io::Event::DaemonIncompatible => AnyoneEventKind::AnyoneDaemonVersionMismatch,
                 io::Event::Sessions(_) => AnyoneEventKind::AnyoneSessions,
+                io::Event::Detached => AnyoneEventKind::AnyoneDetached,
             },
             id,
             has_program_status: false,

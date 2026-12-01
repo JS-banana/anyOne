@@ -76,6 +76,7 @@ pub(crate) enum Event<'a> {
     Summary(&'a Summary),
     RuntimeFailed,
     DaemonIncompatible,
+    Detached,
     Sessions(Result<&'a [protocol::Session], Error>),
 }
 
@@ -118,6 +119,22 @@ pub(super) enum Command {
     Close(u64),
     #[cfg(test)]
     PanicForTest(mpsc::SyncSender<()>, mpsc::Receiver<()>),
+}
+
+impl Command {
+    pub(super) fn discard_lagged_input(&self, id: u64) -> bool {
+        match self {
+            Self::Input(session, input) if *session == id => {
+                if let Input::Paste(_, _, reply) = input {
+                    let _ = reply.send(Err(Error::NotRunning));
+                }
+                true
+            }
+            Self::Write(session, _) => *session == id,
+            Self::Pointer(session, _, reserved) => *session == id && *reserved != 0,
+            _ => false,
+        }
+    }
 }
 
 pub(super) type AttachReply = mpsc::SyncSender<Result<u64, Error>>;

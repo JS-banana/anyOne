@@ -47,8 +47,12 @@ struct PendingSpawn {
 
 struct PendingAttach {
     uuid: Uuid,
-    target: Size,
-    reply: AttachReply,
+    kind: AttachKind,
+}
+
+enum AttachKind {
+    New { target: Size, reply: AttachReply },
+    Recover(u64),
 }
 
 fn request_error(code: ErrorCode) -> Error {
@@ -253,8 +257,7 @@ impl<'a> Driver<'a> {
                     request_id,
                     PendingAttach {
                         uuid,
-                        target,
-                        reply,
+                        kind: AttachKind::New { target, reply },
                     },
                 );
                 self.control(Request::Attach {
@@ -291,11 +294,32 @@ impl<'a> Driver<'a> {
             if uuid != pending.uuid || pid <= 1 || !size.valid() || start > end {
                 return Err(Error::System);
             }
-            let mut terminal = Self::terminal(size)?;
-            terminal.render_paused = true;
-            let id = u64::from(request_id);
-            let mut session =
-                Session::new(Some(uuid), Arc::new(Mutex::new(terminal)), pending.target);
+            let (id, mut new) = match &pending.kind {
+                AttachKind::New { target, .. } => {
+                    let mut terminal = Self::terminal(size)?;
+                    terminal.render_paused = true;
+                    let session = Session::new(Some(uuid), Arc::new(Mutex::new(terminal)), *target);
+                    (u64::from(request_id), Some(session))
+                }
+                AttachKind::Recover(id) => {
+                    // Lagged already installed a fresh (and still empty) VT.
+                    let session = self.sessions.get(id).ok_or(Error::Unknown)?;
+                    if !session.screen.lock().unwrap().resize(
+                        size.cols,
+                        size.rows,
+                        size.cell_w.into(),
+                        size.cell_h.into(),
+                    ) {
+                        return Err(Error::System);
+                    }
+                    (*id, None)
+                }
+            };
+            let session = new
+                .as_mut()
+                .unwrap_or_else(|| self.sessions.get_mut(&id).expect("recovering session"));
+            session.remote = Some(uuid);
+            session.recovering = false;
             session.write_closed = exit.is_some();
             session.stream_offset = start;
             session.catchup = Some(Catchup {
@@ -306,13 +330,19 @@ impl<'a> Driver<'a> {
             if truncated && !restore.is_empty() {
                 session.feed_replay(&restore);
             }
-            self.register(id, session);
+            if let Some(session) = new {
+                self.register(id, session);
+            } else if let Some(access) = self.shared.inbox.lock().unwrap().sessions.get_mut(&id) {
+                access.writable = exit.is_none();
+            }
             self.remote.insert(uuid, id);
             Ok(id)
         })();
         match result {
             Ok(id) => {
-                let _ = pending.reply.send(Ok(id));
+                if let AttachKind::New { reply, .. } = pending.kind {
+                    let _ = reply.send(Ok(id));
+                }
                 if start == end {
                     self.finish_replay(id, callback);
                 }
@@ -324,8 +354,79 @@ impl<'a> Driver<'a> {
                         uuid,
                     });
                 }
-                let _ = pending.reply.send(Err(error));
+                self.attach_failed(pending.kind, error);
             }
+        }
+    }
+
+    fn attach_failed(&mut self, kind: AttachKind, error: Error) {
+        match kind {
+            AttachKind::New { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            AttachKind::Recover(id) => self.disconnect_session(id),
+        }
+    }
+
+    fn lagged(&mut self, uuid: Uuid, at: u64) {
+        let Some(&id) = self.remote.get(&uuid) else {
+            return;
+        };
+        self.unlink_remote(id);
+        let request = self.request_id().and_then(|request_id| {
+            let s = self
+                .sessions
+                .get_mut(&id)
+                .expect("remote session registered");
+            let mut terminal = Self::terminal(s.target)?;
+            terminal.render_paused = true;
+            let screen = Arc::new(Mutex::new(terminal));
+            s.reset_for_attach(Arc::clone(&screen));
+            let mut inbox = self.shared.inbox.lock().unwrap();
+            if let Some(access) = inbox.sessions.get_mut(&id) {
+                access.writable = false;
+                access.pending = 0;
+                // Do not touch render_borrows: an asynchronous renderer may
+                // still be consuming the glyph slices from the previous VT.
+                access.screen = screen;
+                inbox.commands.retain(|cmd| !cmd.discard_lagged_input(id));
+                Ok(request_id)
+            } else {
+                Err(Error::Unknown)
+            }
+        });
+        match request {
+            Ok(request_id) => {
+                self.attaching.insert(
+                    request_id,
+                    PendingAttach {
+                        uuid,
+                        kind: AttachKind::Recover(id),
+                    },
+                );
+                self.control(Request::Attach {
+                    request_id,
+                    uuid,
+                    from: at,
+                });
+            }
+            Err(_) => self.disconnect_session(id),
+        }
+    }
+
+    fn detached(&mut self, uuid: Uuid, callback: &Callback) {
+        let Some(&id) = self.remote.get(&uuid) else {
+            return;
+        };
+        self.unlink_remote(id);
+        let s = self
+            .sessions
+            .get_mut(&id)
+            .expect("remote session registered");
+        if s.summary.exit.is_none() {
+            s.end_writes(self.shared, id);
+            s.disconnected_screen();
+            callback(id, Event::Detached);
         }
     }
 
@@ -504,7 +605,7 @@ impl<'a> Driver<'a> {
                     if error == Error::DaemonIncompatible {
                         callback(0, Event::DaemonIncompatible);
                     }
-                    let _ = pending.reply.send(Err(error));
+                    self.attach_failed(pending.kind, error);
                 }
             }
             message @ Message::Attached { .. } => self.attached(message, callback),
@@ -521,11 +622,8 @@ impl<'a> Driver<'a> {
                     access.pending = access.pending.saturating_sub(bytes as usize);
                 }
             }
-            Message::Lagged { uuid, .. } | Message::Detached { uuid } => {
-                if let Some(&id) = self.remote.get(&uuid) {
-                    self.disconnect_session(id);
-                }
-            }
+            Message::Lagged { uuid, at } => self.lagged(uuid, at),
+            Message::Detached { uuid } => self.detached(uuid, callback),
             Message::Exit { uuid, exit } => {
                 if let Some(&id) = self.remote.get(&uuid)
                     && let Some(session) = self.sessions.get_mut(&id)
@@ -558,22 +656,26 @@ impl<'a> Driver<'a> {
         for (_, pending) in self.spawning.drain() {
             let _ = pending.reply.send(Err(Error::System));
         }
-        for (_, pending) in self.attaching.drain() {
-            let _ = pending.reply.send(Err(Error::System));
+        for pending in mem::take(&mut self.attaching).into_values() {
+            self.attach_failed(pending.kind, Error::System);
         }
         for id in mem::take(&mut self.remote).into_values() {
             self.disconnect_session(id);
         }
     }
 
-    fn disconnect_session(&mut self, id: u64) {
-        if let Some(session) = self.sessions.get_mut(&id) {
-            if let Some(uuid) = session.remote.take() {
-                self.remote.remove(&uuid);
-                if let Some(socket) = &mut self.socket {
-                    socket.discard_input(uuid);
-                }
+    fn unlink_remote(&mut self, id: u64) {
+        if let Some(uuid) = self.sessions.get_mut(&id).and_then(|s| s.remote.take()) {
+            self.remote.remove(&uuid);
+            if let Some(socket) = &mut self.socket {
+                socket.discard_input(uuid);
             }
+        }
+    }
+
+    fn disconnect_session(&mut self, id: u64) {
+        self.unlink_remote(id);
+        if let Some(session) = self.sessions.get_mut(&id) {
             session.disconnect(self.shared, id);
         }
     }
@@ -826,7 +928,7 @@ impl<'a> Driver<'a> {
     fn resize(&mut self, id: u64, size: Size) {
         if let Some(s) = self.sessions.get_mut(&id) {
             s.target = size;
-            if s.catchup.is_some() || matches!(s.redraw, Some(Redraw::WhenVisible(_))) {
+            if s.replaying() || matches!(s.redraw, Some(Redraw::WhenVisible(_))) {
                 return;
             }
             s.cancel_redraw();
