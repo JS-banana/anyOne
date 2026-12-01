@@ -251,6 +251,13 @@ fn list_and_attach_never_start_a_daemon_even_with_a_stale_socket() {
         let home = temp();
         if stale {
             drop(bind(home.path()));
+            // Exercise an actual refused connect, not a shutdown racing the
+            // hello (which is intentionally reported as a transport failure).
+            let socket = home.path().join("run/anyoned.sock");
+            eventually(|| {
+                UnixStream::connect(&socket)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
+            });
         }
         let (callback, rx) = events();
         let rt = Runtime::start(
