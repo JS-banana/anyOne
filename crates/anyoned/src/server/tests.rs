@@ -280,16 +280,24 @@ fn accept_reset_and_fd_exhaustion_preserve_sessions_without_spinning() {
 #[test]
 fn closing_session_rejects_attach_and_preserves_the_final_stream() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
-    let mut server = Server::open(Config::new(home.path())).unwrap();
+    let mut config = Config::new(home.path());
+    // The child must write its tail and wait for the test's sentinel, not
+    // race the production escalation deadline.
+    config.close_grace = Duration::from_secs(10);
+    let mut server = Server::open(config).unwrap();
     let uuid = uuid(5);
     let (owner, mut peer) = add_session(
         &mut server,
         home.path(),
         uuid,
         r#"
-        trap 'printf tail; while [ ! -f finish ]; do /bin/sleep .02; done; exit 7' HUP
+        hup=0
+        trap 'hup=1' HUP
         printf ready
-        while :; do /bin/sleep 1 & wait; done
+        while [ "$hup" = 0 ]; do /bin/sleep .05; done 2>/dev/null
+        printf tail
+        while [ ! -f finish ]; do /bin/sleep .02; done
+        exit 7
         "#,
     );
     let mut buf = [0; MAX_DATA];

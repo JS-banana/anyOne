@@ -526,19 +526,25 @@ fn slow_client_gets_lagged_at_first_missing_offset() {
 }
 
 fn hup_writer(blocks: usize) -> String {
+    // Don't launch the writer from inside a trap that interrupted a shell wait.
     format!(
         r#"
         /bin/stty -echo -opost
-        trap '/bin/dd if=/dev/zero bs=65536 count={blocks} 2>/dev/null; printf tail; : >final-written; exit 7' HUP
+        hup=0
+        trap 'hup=1' HUP
         printf ready
-        while :; do /bin/sleep 1 & wait; done
+        while [ "$hup" = 0 ]; do /bin/sleep .05; done 2>/dev/null
+        /bin/dd if=/dev/zero bs=65536 count={blocks} 2>/dev/null
+        printf tail
+        : >final-written
+        exit 7
     "#
     )
 }
 
 #[test]
 fn close_delivers_final_output_then_exit_then_detached() {
-    let daemon = Daemon::new();
+    let daemon = Daemon::for_close_delivery();
     let mut client = daemon.client();
     let uuid = uuid(28);
     client.spawn(daemon.home(), uuid, &hup_writer(3));
@@ -563,7 +569,7 @@ fn close_delivers_final_output_then_exit_then_detached() {
 
 #[test]
 fn close_lags_an_attachment_overwritten_by_final_output() {
-    let daemon = Daemon::new();
+    let daemon = Daemon::for_close_delivery();
     let mut slow = daemon.client();
     let uuid = uuid(29);
     slow.spawn(daemon.home(), uuid, &hup_writer(128));
@@ -597,7 +603,7 @@ fn close_lags_an_attachment_overwritten_by_final_output() {
 
 #[test]
 fn close_retires_a_blocked_attachment_after_bounded_linger() {
-    let daemon = Daemon::new();
+    let daemon = Daemon::for_close_delivery();
     let mut slow = daemon.client();
     let uuid = uuid(30);
     let bytes = 48 * MAX_DATA + 4; // Fits the ring, but not the unread socket.

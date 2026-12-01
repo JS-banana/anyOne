@@ -69,6 +69,16 @@ impl Daemon {
         Self::start(temp(), Duration::from_secs(600))
     }
 
+    pub fn for_close_delivery() -> Self {
+        let home = temp();
+        let mut config = Config::new(home.path());
+        // These tests measure delivery, not whether the HUP handler can
+        // produce all its output before the production escalation deadline.
+        config.close_grace = Duration::from_secs(10);
+        let server = Server::open(config).unwrap();
+        Self::launch(home, server)
+    }
+
     pub fn start(home: TempDir, idle_timeout: Duration) -> Self {
         let server = Self::open(&home, idle_timeout);
         Self::launch(home, server)

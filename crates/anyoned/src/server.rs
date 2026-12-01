@@ -20,7 +20,7 @@ use self::{
 };
 use crate::{
     protocol::{self, ErrorCode, MAX_DATA, MAX_RESTORE, Message, Request, Uuid},
-    pty::{Pty, SpawnCommand, SpawnError},
+    pty::{CLOSE_GRACE, Pty, SpawnCommand, SpawnError},
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -42,6 +42,8 @@ pub const SOCKET_NAME: &str = "anyoned.sock";
 pub struct Config<'a> {
     pub home: &'a Path,
     pub idle_timeout: Duration,
+    /// Time between each escalation signal (SIGHUP, SIGTERM, SIGKILL).
+    pub close_grace: Duration,
     /// Enable only when the host has blocked SIGTERM (the daemon binary).
     pub watch_sigterm: bool,
 }
@@ -51,6 +53,7 @@ impl<'a> Config<'a> {
         Self {
             home,
             idle_timeout: DEFAULT_IDLE,
+            close_grace: CLOSE_GRACE,
             watch_sigterm: false,
         }
     }
@@ -88,6 +91,7 @@ pub fn run(config: Config<'_>, stop: Option<&Stop>) -> io::Result<()> {
 pub struct Server {
     queue: Arc<Queue>,
     idle_timeout: Duration,
+    close_grace: Duration,
     clients: HashMap<usize, Client>,
     sessions: BTreeMap<Uuid, Session>,
     session_ids: HashMap<usize, Uuid>,
@@ -123,6 +127,7 @@ impl Server {
             queue,
             endpoint,
             idle_timeout: config.idle_timeout,
+            close_grace: config.close_grace,
             clients: HashMap::new(),
             sessions: BTreeMap::new(),
             session_ids: HashMap::new(),
@@ -636,7 +641,7 @@ impl Server {
                         SpawnError::System => ErrorCode::System,
                     })?;
                 let pid = pty.pid();
-                let mut s = Session::new(session_id, pty, size, &self.queue)
+                let mut s = Session::new(session_id, pty, size, &self.queue, self.close_grace)
                     .map_err(|_| ErrorCode::System)?;
                 s.owner = Some(id);
                 self.session_ids.insert(session_id, uuid);

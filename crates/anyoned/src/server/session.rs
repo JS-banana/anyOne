@@ -1,7 +1,7 @@
 use super::poll::Queue;
 use crate::{
     protocol::{ErrorCode, Exit, MAX_DATA, Size, Uuid},
-    pty::{self, CLOSE_GRACE, Closing, Pty},
+    pty::{self, Closing, Pty},
     ring::Ring,
 };
 use std::collections::{HashMap, VecDeque};
@@ -30,6 +30,7 @@ pub(super) struct Session {
     root_exit: Option<Exit>,
     reap_due: Option<Instant>,
     reap_retry: Duration,
+    close_grace: Duration,
     closing: Option<Closing>,
     close_due: Option<Instant>,
     writes: VecDeque<(usize, Vec<u8>)>,
@@ -45,7 +46,13 @@ pub(super) struct Progress {
 }
 
 impl Session {
-    pub fn new(id: usize, pty: Pty, size: Size, queue: &Queue) -> io::Result<Self> {
+    pub fn new(
+        id: usize,
+        pty: Pty,
+        size: Size,
+        queue: &Queue,
+        close_grace: Duration,
+    ) -> io::Result<Self> {
         let master = pty.master().ok_or(io::ErrorKind::NotConnected)?;
         queue.watch(master as usize, id, libc::EVFILT_READ, libc::EV_ADD, 0)?;
         let mut s = Self {
@@ -65,6 +72,7 @@ impl Session {
             root_exit: None,
             reap_due: None,
             reap_retry: REAP_RETRY,
+            close_grace,
             closing: None,
             close_due: None,
             writes: VecDeque::new(),
@@ -98,7 +106,7 @@ impl Session {
 
     pub fn start_close(&mut self, now: Instant) {
         if self.closing.is_none() {
-            self.closing = Some(Closing::start(&mut self.pty, now, CLOSE_GRACE));
+            self.closing = Some(Closing::start(&mut self.pty, now, self.close_grace));
             self.close_due = Some(now);
             self.clear_writes();
         }
@@ -186,7 +194,7 @@ impl Session {
                 .close_due
                 .is_some_and(|due| now >= due || self.read_ready)
         {
-            self.close_due = closing.advance(&mut self.pty, now, CLOSE_GRACE);
+            self.close_due = closing.advance(&mut self.pty, now, self.close_grace);
             if self.close_due.is_none() && self.root_exit.is_none() && self.reap_due.is_none() {
                 self.reap_due = Some(now);
             }
