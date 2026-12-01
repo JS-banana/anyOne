@@ -198,6 +198,31 @@ pub fn key_protocols() {
     assert_eq!(capture.finish(), b"\x1b[13;3u\x1b[118;5uA");
 }
 
+pub fn caps_lock_preserves_layout_text() {
+    const CAPS: u16 = ANYONE_MOD_CAPS_LOCK;
+    const SHIFT: u16 = ANYONE_MOD_SHIFT;
+    let rt = Runtime::new(false);
+    for setup in ["", "\x1b[>1u", "\x1b[>5u", "\x1b[>7u", "\x1b[>8u"] {
+        let capture = Capture::new(&rt, setup);
+        capture.key(ANYONE_KEY_PRESS, 0x00, CAPS | SHIFT, "a", "a", false);
+        capture.write(b"|");
+        capture.key(ANYONE_KEY_PRESS, 0x00, CAPS, "A", "a", false);
+        capture.write(b"|");
+        capture.key(ANYONE_KEY_PRESS, 0x13, CAPS | SHIFT, "@", "2", false);
+        capture.write(b"|");
+        capture.key(ANYONE_KEY_PRESS, 0x31, CAPS | SHIFT, " ", " ", false);
+        let expected: &[u8] = if setup == "\x1b[>8u" {
+            // Report-all still carries the physical key and original modifiers.
+            b"\x1b[97;66u|\x1b[97;65u|\x1b[50;66u|\x1b[32;66u"
+        } else if setup.is_empty() {
+            b"a|A|@| "
+        } else {
+            b"a|A|@|\x1b[32;66u"
+        };
+        assert_eq!(capture.finish(), expected, "Caps Lock, setup {setup:?}");
+    }
+}
+
 pub fn committed_text_and_focus() {
     let rt = Runtime::new(false);
     let text = "中文 e\u{301} 🧑🏽‍🚀";

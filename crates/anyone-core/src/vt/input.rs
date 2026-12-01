@@ -198,11 +198,18 @@ impl KeyEncoder {
             .chars()
             .next()
             .filter(|&c| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(&c));
-        // Only consume Shift when the translated text differs from the base
-        // layout (e.g. "A", not Shift+Space). Control/Command are shortcuts,
-        // and Option is always Alt in M1, so none of those produced the text.
+        // Shift can change layout text or cancel Caps Lock's capitalization,
+        // leaving a lowercase key equal to its unmodified text. This exception
+        // applies only to letters with an uppercase form, not Shift+Space.
+        // Control, Command and Option-as-Alt are never consumed.
         const SHIFT: u16 = 1 << 0; // GHOSTTY_MODS_SHIFT
-        let consumed = if unshifted.is_some() && !key.text.is_empty() && key.text != key.unmodified
+        const CAPS_LOCK: u16 = 1 << 4; // GHOSTTY_MODS_CAPS_LOCK
+        let cancels_caps = key.modifiers & CAPS_LOCK != 0
+            && unshifted
+                .is_some_and(|c| c.is_lowercase() && c.to_uppercase().any(|upper| upper != c));
+        let consumed = if unshifted.is_some()
+            && !key.text.is_empty()
+            && (key.text != key.unmodified || cancels_caps)
         {
             key.modifiers & SHIFT
         } else {
