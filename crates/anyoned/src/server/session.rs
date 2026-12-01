@@ -2,7 +2,7 @@ use super::poll::Queue;
 use crate::{
     protocol::{ErrorCode, Exit, MAX_DATA, Size, Uuid},
     pty::{self, Closing, Pty},
-    ring::Ring,
+    ring::{CAPACITY, Ring},
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -12,6 +12,12 @@ use std::time::{Duration, Instant};
 const WRITE_LIMIT: usize = 8 * 1024 * 1024;
 const REAP_RETRY: Duration = Duration::from_millis(1);
 const CLOSE_LINGER: Duration = Duration::from_secs(1);
+pub(super) const PAUSE_READ_AT: u64 = if CAPACITY / 2 < 512 * 1024 {
+    (CAPACITY / 2) as u64
+} else {
+    512 * 1024
+};
+const RESUME_READ_BELOW: u64 = PAUSE_READ_AT / 2;
 
 pub(super) struct Session {
     pub id: usize,
@@ -27,6 +33,7 @@ pub(super) struct Session {
     #[cfg(test)]
     pub fail_after_read: bool,
     eof: bool,
+    read_paused: bool,
     root_exit: Option<Exit>,
     reap_due: Option<Instant>,
     reap_retry: Duration,
@@ -69,6 +76,7 @@ impl Session {
             #[cfg(test)]
             fail_after_read: false,
             eof: false,
+            read_paused: false,
             root_exit: None,
             reap_due: None,
             reap_retry: REAP_RETRY,
@@ -185,7 +193,32 @@ impl Session {
         }
     }
 
-    pub fn service(&mut self, queue: &Queue, buf: &mut [u8], now: Instant) -> io::Result<Progress> {
+    pub fn read_can_resume(&self, next: impl FnOnce() -> Option<u64>) -> bool {
+        self.read_paused
+            && self
+                .throttled_backlog(next())
+                .is_none_or(|backlog| backlog < RESUME_READ_BELOW)
+    }
+
+    fn throttled_backlog(&self, next: Option<u64>) -> Option<u64> {
+        // NOTE_EXIT/reap and the final drain must work even if nobody is
+        // reading the socket. After that, an inherited slave is throttled again.
+        if self.is_closing()
+            || (self.exit.is_none() && (self.root_reaped() || self.reap_due.is_some()))
+        {
+            None
+        } else {
+            next.map(|next| self.ring.tail().saturating_sub(next))
+        }
+    }
+
+    pub fn service(
+        &mut self,
+        queue: &Queue,
+        buf: &mut [u8],
+        now: Instant,
+        next: Option<u64>,
+    ) -> io::Result<Progress> {
         if self.reap_due.is_some_and(|due| now >= due) {
             self.reap(now);
         }
@@ -209,42 +242,58 @@ impl Session {
         let read_ready = std::mem::take(&mut self.read_ready);
         let write_ready = std::mem::take(&mut self.write_ready);
         if let Some(master) = self.pty.master() {
-            if !self.eof && (read_ready || finishing_exit || finished_close) {
-                let (n, drained, eof) = read(master, buf)?;
-                // read() only accumulates bytes within the writable buffer.
-                self.ring.push(&buf[..n])?;
-                #[cfg(test)]
-                if n != 0 && std::mem::take(&mut self.fail_after_read) {
-                    return Err(io::Error::from_raw_os_error(libc::EBADF));
-                }
-                if eof {
-                    self.eof = true;
-                    self.clear_writes();
-                    queue.watch(
-                        master as usize,
-                        self.id,
-                        libc::EVFILT_READ,
-                        libc::EV_DELETE,
-                        0,
-                    )?;
-                    if self.close_due.is_some() {
-                        self.close_due = Some(now);
+            if !self.eof {
+                let backlog = self.throttled_backlog(next);
+                let threshold = if self.read_paused {
+                    RESUME_READ_BELOW
+                } else {
+                    PAUSE_READ_AT
+                };
+                let pause = backlog.is_some_and(|backlog| backlog >= threshold);
+                let resumed = self.read_paused && !pause;
+                self.pause_read(queue, master, pause)?;
+                if !pause && (resumed || read_ready || finishing_exit || finished_close) {
+                    let limit = backlog.map_or(buf.len(), |backlog| {
+                        buf.len().min((PAUSE_READ_AT - backlog) as usize)
+                    });
+                    let (n, drained, eof) = read(master, &mut buf[..limit])?;
+                    self.ring.push(&buf[..n])?;
+                    if !eof && backlog.is_some_and(|backlog| backlog + n as u64 >= PAUSE_READ_AT) {
+                        self.pause_read(queue, master, true)?;
                     }
-                }
-                if drained {
-                    if finishing_exit {
-                        self.exit = self.root_exit;
+                    #[cfg(test)]
+                    if n != 0 && std::mem::take(&mut self.fail_after_read) {
+                        return Err(io::Error::from_raw_os_error(libc::EBADF));
                     }
-                    if finished_close {
-                        // The group has gone and all available output is in
-                        // the ring. Do not keep reading a slave retained by a
-                        // process outside the original group.
+                    if eof {
                         self.eof = true;
+                        self.clear_writes();
+                        queue.watch(
+                            master as usize,
+                            self.id,
+                            libc::EVFILT_READ,
+                            libc::EV_DELETE,
+                            0,
+                        )?;
+                        if self.close_due.is_some() {
+                            self.close_due = Some(now);
+                        }
                     }
-                } else if finishing_exit || finished_close {
-                    // Exactly one read budget this round; probe again even if
-                    // the slave is still open and kqueue has no more bytes.
-                    progress.deadline = Some(now);
+                    if drained {
+                        if finishing_exit {
+                            self.exit = self.root_exit;
+                        }
+                        if finished_close {
+                            // The group has gone and all available output is in
+                            // the ring. Do not keep reading a slave retained by a
+                            // process outside the original group.
+                            self.eof = true;
+                        }
+                    } else if finishing_exit || finished_close {
+                        // Exactly one read budget this round; probe again even if
+                        // the slave is still open and kqueue has no more bytes.
+                        progress.deadline = Some(now);
+                    }
                 }
             }
             if self.eof && self.root_exit.is_some() {
@@ -267,6 +316,24 @@ impl Session {
         Ok(progress)
     }
 
+    fn pause_read(&mut self, queue: &Queue, fd: RawFd, pause: bool) -> io::Result<()> {
+        if self.read_paused != pause {
+            queue.watch(
+                fd as usize,
+                self.id,
+                libc::EVFILT_READ,
+                if pause {
+                    libc::EV_DISABLE
+                } else {
+                    libc::EV_ENABLE
+                },
+                0,
+            )?;
+            self.read_paused = pause;
+        }
+        Ok(())
+    }
+
     fn watch_write(&mut self, queue: &Queue, fd: RawFd) -> io::Result<()> {
         let watch = self.pending > 0;
         if self.watching_write != watch {
@@ -286,6 +353,7 @@ impl Session {
         self.start_close(now);
         self.pty.close_master();
         self.eof = true;
+        self.read_paused = false;
         self.watching_write = false;
     }
 

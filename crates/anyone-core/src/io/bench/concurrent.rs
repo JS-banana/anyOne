@@ -1,5 +1,9 @@
-use super::{PI, cpu, footprint, isolated_home, spawn, worker_cpu};
-use crate::io::{AnyoneFrame, AnyoneRenderResult, Command, Event, Exit, Runtime};
+use super::{PI, RealDaemon, cpu, footprint, footprint_of, process_cpu, spawn, worker_cpu};
+use crate::{
+    io::{Command, Event, Runtime},
+    vt::{AnyoneFrame, AnyoneRenderResult},
+};
+use anyoned::protocol::Exit;
 use std::io::Write;
 use std::mem::MaybeUninit;
 use std::sync::mpsc;
@@ -47,9 +51,9 @@ enum Notice {
     Failed,
 }
 
-fn runtime() -> (Runtime, mpsc::Receiver<(u64, Notice)>) {
+fn runtime(daemon: &RealDaemon) -> (Runtime, mpsc::Receiver<(u64, Notice)>) {
     let (tx, rx) = mpsc::channel();
-    let rt = Runtime::new(Box::new(move |id, event| {
+    let rt = daemon.runtime(Box::new(move |id, event| {
         let notice = match event {
             Event::RuntimeFailed => Notice::Failed,
             Event::Summary(s) if s.io_error || s.callback_panicked || s.dropped_replies != 0 => {
@@ -83,8 +87,7 @@ fn runtime() -> (Runtime, mpsc::Receiver<(u64, Notice)>) {
             _ => return,
         };
         let _ = tx.send((id, notice));
-    }))
-    .unwrap();
+    }));
     (rt, rx)
 }
 
@@ -163,14 +166,14 @@ fn filled_history(rt: &Runtime, id: u64) -> (u64, u64) {
 }
 
 #[test]
-#[ignore = "release multi-PTY footprint benchmark; set ANYONE_HOME to an empty /tmp directory"]
+#[ignore = "release multi-PTY footprint benchmark through anyoned"]
 fn bench_memory() {
-    isolated_home();
+    let daemon = RealDaemon::new();
     const SESSIONS: usize = 15;
     const FILL_REPEATS: usize = 2048;
     const STEADY: u64 = 30;
     let file = fixture(PI);
-    let (rt, rx) = runtime();
+    let (rt, rx) = runtime(&daemon);
     // Runtime::new waits for QoS setup, not for Driver initialization.
     let (tx, initialized) = mpsc::sync_channel(1);
     rt.submit(|inbox| {
@@ -196,15 +199,17 @@ fn bench_memory() {
         previous = current;
         id
     });
+    let daemon_pid = daemon.pid();
+    let host = footprint_of(daemon_pid);
     println!(
-        "15 filled: footprint={previous:.3} MB vs <150 MB; increase={:+.3} MB",
-        previous - baseline
+        "15 filled: core={previous:.3} MB, daemon={host:.3} MB, combined={:.3} MB vs <160 MB",
+        previous + host
     );
 
     let start = schedule(&rt, &ids);
-    let before = footprint();
+    let before = footprint() + footprint_of(daemon_pid);
     sleep_until(start + Duration::from_secs(STEADY));
-    let after = footprint();
+    let after = footprint() + footprint_of(daemon_pid);
     let bytes = delivered(&rx, &ids).iter().sum::<u64>();
     let rows = ids.map(|id| filled_history(&rt, id).0);
     println!(
@@ -216,10 +221,10 @@ fn bench_memory() {
 }
 
 #[test]
-#[ignore = "release concurrent PTY CPU benchmark; set ANYONE_HOME to an empty /tmp directory"]
+#[ignore = "release concurrent PTY CPU benchmark through anyoned"]
 fn bench_streaming_cpu() {
     use AnyoneRenderResult::{AnyoneDrawn, AnyoneUnchanged};
-    isolated_home();
+    let daemon = RealDaemon::new();
     const WINDOW: u64 = 10;
     const FRAME_HZ: u32 = 60;
     const LOG_CHUNK: usize = 40_000;
@@ -234,7 +239,7 @@ fn bench_streaming_cpu() {
     let streams = fixtures.map(fixture);
     let log_line: &[u8; 100] = b"2026-12-01T12:00:00Z INFO worker completed request method=GET path=/health status=200 duration=1ms\r\n";
     let log = fixture(&log_line.repeat(LOG_CHUNK / log_line.len()));
-    let (rt, rx) = runtime();
+    let (rt, rx) = runtime(&daemon);
     let mut worker = None;
     let ids: [u64; 7] = std::array::from_fn(|i| {
         let id = match streams.get(i) {
@@ -250,11 +255,13 @@ fn bench_streaming_cpu() {
     rt.visible(visible, true).unwrap();
     rt.reset_glyphs(128, 32);
     let mut cells = vec![MaybeUninit::uninit(); 200 * 50];
+    let daemon_pid = daemon.pid();
     let start = schedule(&rt, &ids);
     let end = start + Duration::from_secs(WINDOW);
     sleep_until(start);
     let wall_start = monotonic();
     let before = cpu();
+    let daemon_before = process_cpu(daemon_pid);
     let worker_before = worker_cpu(worker);
     let (mut drawn, mut unchanged) = (0, 0);
     for frame in 0..WINDOW as u32 * FRAME_HZ {
@@ -273,6 +280,7 @@ fn bench_streaming_cpu() {
     sleep_until(end);
     let worker_used = worker_cpu(worker) - worker_before;
     let used = cpu() - before;
+    let daemon_used = process_cpu(daemon_pid) - daemon_before;
     let wall = (monotonic() - wall_start).as_secs_f64();
     assert!(drawn > 0);
     let bytes = delivered(&rx, &ids);
@@ -285,8 +293,10 @@ fn bench_streaming_cpu() {
         "{WINDOW}s replay: streams={stream_rates:.4?} MB/s (≤1024 B/16ms each); log={log_rate:.3} MB/s (target 20); frames={drawn} drawn/{unchanged} unchanged"
     );
     println!(
-        "wall={wall:.4}s; RUSAGE_SELF={used:.4}s ({:.3}% of one core); IO thread={worker_used:.4}s ({:.3}% of one core)",
+        "wall={wall:.4}s; core={used:.4}s ({:.3}%); daemon={daemon_used:.4}s ({:.3}%); combined={:.3}% of one core; App IO thread={worker_used:.4}s ({:.3}%)",
         100.0 * used / wall,
+        100.0 * daemon_used / wall,
+        100.0 * (used + daemon_used) / wall,
         100.0 * worker_used / wall
     );
     rt.shutdown().unwrap();

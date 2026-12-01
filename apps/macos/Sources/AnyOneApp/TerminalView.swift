@@ -6,6 +6,7 @@ import os
 final class TerminalView: NSView {
   private let argv: [String]
   private let cwd: String?
+  private let daemonURL: URL?
   private let atlasLimits: TerminalRenderer.AtlasLimits
   private var worker: LiveTerminal?
   private var link: CADisplayLink?
@@ -17,6 +18,7 @@ final class TerminalView: NSView {
   private var wantsFrame = false
   private var forceFrame = false
   private var stopped = false
+  private var disconnected = false
   private(set) var failed = false
   private var errorLabel: NSTextField?
   private var ticks = 0
@@ -40,6 +42,7 @@ final class TerminalView: NSView {
   var queuedMousePresses: [UInt32: QueuedMousePress] = [:]
   var inputFocused = false
   var inputSession: TerminalInputSession?
+  var acceptsWrites: Bool { !disconnected && !stopped && !failed }
   private let pasteQueue = DispatchQueue(
     label: "anyone.paste", qos: .utility, autoreleaseFrequency: .workItem)
   private var pendingInput = 0
@@ -48,9 +51,13 @@ final class TerminalView: NSView {
   var sendInput: (TerminalInputEvent) -> Void = { _ in }
   var preeditVisible: Bool { !preedit.isHidden }
 
-  init(argv: [String], cwd: String? = nil, atlasLimits: TerminalRenderer.AtlasLimits = .standard) {
+  init(
+    argv: [String], cwd: String? = nil, daemonURL: URL? = nil,
+    atlasLimits: TerminalRenderer.AtlasLimits = .standard
+  ) {
     self.argv = argv
     self.cwd = cwd
+    self.daemonURL = daemonURL
     self.atlasLimits = atlasLimits
     super.init(frame: .zero)
     wantsLayer = true
@@ -150,13 +157,11 @@ final class TerminalView: NSView {
         events: TerminalEvents(
           dirty: { [weak self] in self?.wake() },
           mouseMode: { [weak self] mode in
-            guard let self, !self.stopped, !self.failed else { return }
+            guard let self, !self.stopped, !self.failed, !self.disconnected else { return }
             self.setMouseMode(mode)
           },
-          runtimeFailed: { [weak self] in
-            self?.showError("终端引擎出错，请关闭后重新打开会话")
-          }),
-        atlasLimits: atlasLimits
+          notice: { [weak self] in self?.showNotice($0) }),
+        daemonURL: daemonURL, atlasLimits: atlasLimits
       ) {
         [weak self] started in
         guard let self, !self.stopped, !self.failed else { return }
@@ -165,16 +170,7 @@ final class TerminalView: NSView {
           return
         }
         self.metalLayer.device = device
-        self.inputSession = input
-        self.sendInput = { [weak self] event in
-          guard let self else { return }
-          if self.pendingInput == 0, !event.needsBackground {
-            input.send(event)
-          } else {
-            self.enqueueInput { input.send(event) }
-          }
-        }
-        if self.inputFocused { self.sendInput(.focus(true)) }
+        self.bindInput(input)
         self.ready = true
         self.wake(force: true)
       }
@@ -268,20 +264,36 @@ final class TerminalView: NSView {
     NotificationCenter.default.removeObserver(self)
   }
 
+  func showNotice(_ notice: TerminalNotice) {
+    guard !stopped else { return }
+    if notice == .disconnected {
+      guard !failed else { return }
+      disconnected = true
+      resetInputState()
+      setNoticeLabel(notice.rawValue)
+    } else {
+      showError(notice.rawValue)
+    }
+  }
+
   private func showError(_ message: String = "无法启动或渲染终端") {
     guard !stopped else { return }
-    if let errorLabel {
-      // Startup or rendering may have reported a generic error first.
-      errorLabel.stringValue = message
-      return
-    }
+    setNoticeLabel(message)
+    guard !failed else { return }
     failed = true
     stopInput()
     stopCallbacks()
     if let worker {
       pasteQueue.async { [weak self] in
-        worker.stop { self?.worker = nil }
+        worker.stop(closeSession: true) { self?.worker = nil }
       }
+    }
+  }
+
+  private func setNoticeLabel(_ message: String) {
+    if let errorLabel {
+      errorLabel.stringValue = message
+      return
     }
     let label = NSTextField(labelWithString: message)
     errorLabel = label
@@ -298,7 +310,7 @@ final class TerminalView: NSView {
     stopInput()
     stopCallbacks()
     // No more sends; let any in-flight input release its handle before the
-    // render worker closes the session and joins IO.
+    // render worker disconnects the runtime and joins IO.
     if let worker {
       pasteQueue.async { worker.stop(done: done) }
     } else {
@@ -307,11 +319,30 @@ final class TerminalView: NSView {
     worker = nil
   }
 
+  func bindInput(_ input: TerminalInputSession) {
+    inputSession = input
+    sendInput = { [weak self] event in
+      guard let self, self.acceptsWrites || event == .selectAll else { return }
+      if self.pendingInput == 0, !event.needsBackground {
+        input.send(event)
+      } else {
+        self.enqueueInput { input.send(event) }
+      }
+    }
+    if inputFocused, acceptsWrites { sendInput(.focus(true)) }
+  }
+
   private func stopInput() {
     inputSession = nil
+    sendInput = { _ in }
+    resetInputState()
+  }
+
+  private func resetInputState() {
+    pressedKeys.removeAll(keepingCapacity: true)
+    interpreting = nil
     queuedMousePresses.removeAll()
     setMouseMode(TerminalMouseMode())
-    sendInput = { _ in }
     discardComposition()
   }
 

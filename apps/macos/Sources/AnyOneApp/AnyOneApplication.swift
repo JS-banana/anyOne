@@ -92,6 +92,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     guard let terminal else { return .terminateNow }
+    // Stop rendering and disconnect, including in --run; anyoned keeps the session.
     terminal.stop { NSApp.reply(toApplicationShouldTerminate: true) }
     return .terminateLater
   }

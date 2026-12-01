@@ -243,8 +243,14 @@ impl Server {
                 }
             }
             deadline = earlier(deadline, self.retire_closed(Instant::now()));
-            if self.service_clients() {
-                // A late disconnect may have released a closing session.
+            if self.service_clients()
+                || self.sessions.iter().any(|(&uuid, session)| {
+                    session.read_can_resume(|| attached_next(&self.clients, session.owner, uuid))
+                })
+            {
+                // Sending can cross the resume threshold in the last writable
+                // round. Don't sleep with both the write and PTY read watches off.
+                // A late disconnect can also release a closing/paused session.
                 deadline = earlier(deadline, Some(Instant::now()));
             }
             if self.stopping {
@@ -420,7 +426,8 @@ impl Server {
     fn service_sessions(&mut self, buf: &mut [u8], now: Instant) -> Option<Instant> {
         let mut deadline = None;
         for (&uuid, s) in &mut self.sessions {
-            let progress = match s.service(&self.queue, buf, now) {
+            let next = attached_next(&self.clients, s.owner, uuid);
+            let progress = match s.service(&self.queue, buf, now, next) {
                 Ok(progress) => progress,
                 Err(_) => {
                     s.fail_transport(now);
@@ -438,15 +445,13 @@ impl Server {
                 }
             }
             if let Some(owner) = s.owner {
-                let attached = self.clients.get_mut(&owner).and_then(|client| {
-                    let next = client.cursors.iter().find(|c| c.uuid == uuid)?.next;
-                    Some((client, next))
-                });
-                match attached {
-                    Some((client, at)) if at < s.ring.head() => {
-                        client.detach(uuid);
+                match next {
+                    Some(at) if at < s.ring.head() => {
+                        if let Some(client) = self.clients.get_mut(&owner) {
+                            client.detach(uuid);
+                            client.enqueue(Message::Lagged { uuid, at });
+                        }
                         s.owner = None;
-                        client.enqueue(Message::Lagged { uuid, at });
                     }
                     None => s.owner = None,
                     _ => (),
@@ -765,6 +770,19 @@ impl Server {
             .get_mut(&uuid)
             .ok_or(ErrorCode::UnknownSession)
     }
+}
+
+fn attached_next(
+    clients: &HashMap<usize, Client>,
+    owner: Option<usize>,
+    uuid: Uuid,
+) -> Option<u64> {
+    let client = clients.get(&owner?).filter(|client| !client.broken)?;
+    client
+        .cursors
+        .iter()
+        .find(|cursor| cursor.uuid == uuid)
+        .map(|cursor| cursor.next)
 }
 
 fn earlier(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {

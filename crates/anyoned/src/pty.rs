@@ -78,6 +78,8 @@ impl From<io::Error> for SpawnError {
 pub struct SpawnCommand {
     argv: Vec<CString>,
     cwd: CString,
+    #[cfg(test)]
+    process_group_only: bool,
 }
 
 impl SpawnCommand {
@@ -99,7 +101,15 @@ impl SpawnCommand {
         Some(Self {
             argv,
             cwd: CString::new(cwd.as_os_str().as_bytes()).ok()?,
+            #[cfg(test)]
+            process_group_only: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_session_leadership(mut self) -> Self {
+        self.process_group_only = true;
+        self
     }
 }
 
@@ -136,20 +146,15 @@ impl Drop for FileActions {
     }
 }
 
-fn spawn_child(
-    slave: &CStr,
-    cwd: &CStr,
-    argv: &[CString],
-    vars: &[CString],
-) -> io::Result<libc::pid_t> {
-    let executable = argv.first().ok_or(io::ErrorKind::InvalidInput)?;
+fn spawn_child(slave: &CStr, command: &SpawnCommand, vars: &[CString]) -> io::Result<libc::pid_t> {
+    let executable = command.argv.first().ok_or(io::ErrorKind::InvalidInput)?;
     let pointers = |args: &[CString]| {
         args.iter()
             .map(|s| s.as_ptr().cast_mut())
             .chain([ptr::null_mut()])
             .collect::<Vec<_>>()
     };
-    let argv_ptrs = pointers(argv);
+    let argv_ptrs = pointers(&command.argv);
     let envp = pointers(vars);
     let mut pid = 0;
     // SAFETY: all handles are initialized before use; spawn borrows the live,
@@ -163,7 +168,15 @@ fn spawn_child(
         cvt(libc::sigemptyset(&mut empty))?;
         spawn_result(libc::posix_spawnattr_setsigdefault(&mut attrs.0, &all))?;
         spawn_result(libc::posix_spawnattr_setsigmask(&mut attrs.0, &empty))?;
-        let flags = POSIX_SPAWN_SETSID
+        let session_flag = POSIX_SPAWN_SETSID;
+        #[cfg(test)]
+        let session_flag = if command.process_group_only {
+            spawn_result(libc::posix_spawnattr_setpgroup(&mut attrs.0, 0))?;
+            libc::POSIX_SPAWN_SETPGROUP
+        } else {
+            session_flag
+        };
+        let flags = session_flag
             | libc::POSIX_SPAWN_CLOEXEC_DEFAULT
             | libc::POSIX_SPAWN_SETSIGDEF
             | libc::POSIX_SPAWN_SETSIGMASK;
@@ -189,7 +202,7 @@ fn spawn_child(
         // _np is available since macOS 10.15, unlike the macOS 26 spelling.
         spawn_result(libc::posix_spawn_file_actions_addchdir_np(
             &mut actions.0,
-            cwd.as_ptr(),
+            command.cwd.as_ptr(),
         ))?;
         spawn_result(libc::posix_spawn(
             &mut pid,
@@ -254,7 +267,7 @@ impl Pty {
             (path, OwnedFd::from_raw_fd(seed))
         };
         apply_size(master.as_raw_fd(), size)?;
-        let pid = spawn_child(path, &command.cwd, &command.argv, &env)?;
+        let pid = spawn_child(path, &command, &env)?;
         drop(seed);
         Ok(Self {
             master: Some(master),
