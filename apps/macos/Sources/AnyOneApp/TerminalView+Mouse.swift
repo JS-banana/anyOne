@@ -1,5 +1,6 @@
 import AppKit
 import CAnyoneCore
+import os
 
 struct TerminalMouseMode: Equatable, Sendable {
   var reporting = false
@@ -44,8 +45,10 @@ struct TerminalPointerGeometry {
   ) -> TerminalWheel {
     let p = position(point)
     let lines = precise ? deltaY * scale / CGFloat(metrics.height) : deltaY
+    let limit = Double(ANYONE_SCROLL_LINE_LIMIT)
     return TerminalWheel(
-      lines: Double(lines), x: p.x, y: p.y, modifiers: TerminalKey.encodeModifiers(flags))
+      lines: min(limit, max(-limit, Double(lines))), x: p.x, y: p.y,
+      modifiers: TerminalKey.encodeModifiers(flags))
   }
 }
 
@@ -54,6 +57,32 @@ struct TerminalWheel {
   let x: Double
   let y: Double
   let modifiers: UInt16
+}
+
+// Only allocated if a button press must wait behind copy/paste. Keep the
+// latest dependent drag in place instead of queuing high-frequency closures.
+final class QueuedMousePress: Sendable {
+  private struct State {
+    var waiting = true
+    var drag: AnyoneMouseEvent?
+  }
+  private let state = OSAllocatedUnfairLock(initialState: State())
+
+  func bufferDrag(_ event: AnyoneMouseEvent) -> Bool {
+    state.withLock {
+      guard $0.waiting else { return false }
+      $0.drag = event
+      return true
+    }
+  }
+
+  func submit(_ press: AnyoneMouseEvent, to input: TerminalInputSession) {
+    state.withLock {
+      input.mouse(press)
+      if let drag = $0.drag { input.mouse(drag) }
+      $0 = State(waiting: false)
+    }
+  }
 }
 
 extension TerminalView {
@@ -96,12 +125,41 @@ extension TerminalView {
 
   private func reportMouse(_ event: NSEvent, action: UInt32, button: UInt32) {
     if action == UInt32(ANYONE_MOUSE_PRESS) { window?.makeFirstResponder(self) }
-    guard let geometry = pointerGeometry, let inputSession else { return }
+    guard let geometry = pointerGeometry else { return }
     let point = convert(event.locationInWindow, from: nil)
     let mouse = geometry.mouse(
       at: point, action: action, button: button, flags: event.modifierFlags,
       clickCount: action == UInt32(ANYONE_MOUSE_PRESS) ? event.clickCount : 0)
-    inputSession.mouse(mouse)
+    sendMouse(mouse)
+  }
+
+  func sendMouse(_ mouse: AnyoneMouseEvent) {
+    guard let input = inputSession else { return }
+    if mouse.action == UInt32(ANYONE_MOUSE_MOTION) {
+      if queuedMousePresses[mouse.button]?.bufferDrag(mouse) != true { input.mouse(mouse) }
+      return
+    }
+    if mouse.action == UInt32(ANYONE_MOUSE_RELEASE) {
+      queuedMousePresses[mouse.button] = nil
+    }
+    guard hasPendingInput else {
+      input.mouse(mouse)
+      return
+    }
+    if mouse.action == UInt32(ANYONE_MOUSE_PRESS) {
+      let press = QueuedMousePress()
+      queuedMousePresses[mouse.button] = press
+      enqueueInput { [weak self] in
+        press.submit(mouse, to: input)
+        DispatchQueue.main.async {
+          if self?.queuedMousePresses[mouse.button] === press {
+            self?.queuedMousePresses[mouse.button] = nil
+          }
+        }
+      }
+    } else {
+      enqueueInput { input.mouse(mouse) }
+    }
   }
 
   override func mouseDown(with event: NSEvent) {

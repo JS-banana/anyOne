@@ -7,7 +7,7 @@ use crate::ffi::{
     ANYONE_MOD_SHIFT, ANYONE_MOUSE_LEFT, ANYONE_MOUSE_MOTION, ANYONE_MOUSE_NONE,
     ANYONE_MOUSE_PRESS, ANYONE_MOUSE_RELEASE, AnyoneMouseEvent,
 };
-pub(crate) use scroll::{MAX_SCROLL_LINES, Scroll};
+pub(crate) use scroll::Scroll;
 use std::ffi::{c_int, c_void};
 use std::ptr;
 

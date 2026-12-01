@@ -36,11 +36,13 @@ final class TerminalView: NSView {
   var cursor: TerminalCursorGeometry?
   var mouseMode = TerminalMouseMode()
   var motionTracking: NSTrackingArea?
+  var queuedMousePresses: [UInt32: QueuedMousePress] = [:]
   var inputFocused = false
   var inputSession: TerminalInputSession?
   private let pasteQueue = DispatchQueue(
     label: "anyone.paste", qos: .utility, autoreleaseFrequency: .workItem)
   private var pendingInput = 0
+  var hasPendingInput: Bool { pendingInput != 0 }
   var confirmingPaste = false
   var sendInput: (TerminalInputEvent) -> Void = { _ in }
   var preeditVisible: Bool { !preedit.isHidden }
@@ -306,6 +308,7 @@ final class TerminalView: NSView {
 
   private func stopInput() {
     inputSession = nil
+    queuedMousePresses.removeAll()
     setMouseMode(TerminalMouseMode())
     sendInput = { _ in }
     discardComposition()

@@ -35,6 +35,8 @@ struct TerminalPointerTests {
     #expect(precise.lines == -1.0 / 6.0 && precise.modifiers == UInt16(ANYONE_MOD_OPTION))
     let wheel = geometry.wheel(at: point, deltaY: 3, precise: false, flags: [])
     #expect(wheel.lines == 3 && wheel.x == 17 && wheel.y == 18)
+    #expect(geometry.wheel(at: point, deltaY: 999, precise: false, flags: []).lines == 256)
+    #expect(geometry.wheel(at: point, deltaY: -9999, precise: true, flags: []).lines == -256)
   }
 
   @Test func pointerStyleFollowsMouseReporting() {
@@ -71,6 +73,46 @@ struct TerminalPointerTests {
     input.send(.selectAll)
     await copy()  // Deliberately do not wait for the IO thread to process ⌘A first.
     #expect(board.string(forType: .string) == "one 中文\ntwo")
+    withExtendedLifetime(runtime) {}
+  }
+
+  @MainActor @Test func queuedCopyPrecedesClickAndPreservesTheFollowingDrag() async throws {
+    let (runtime, id, width) = try await Task.detached {
+      let metrics = TerminalFonts(scale: 1).metrics
+      let runtime = try TerminalRuntime()
+      let id = try runtime.replay(
+        Data("alpha beta".utf8), grid: TerminalGrid(cols: 20, rows: 2), metrics: metrics)
+      return (runtime, id, Double(metrics.width))
+    }.value
+    let view = TerminalView(argv: [])
+    let input = TerminalInputSession(runtime: runtime, id: id)
+    view.inputSession = input
+    input.send(.selectAll)
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let name = board.name.rawValue
+    let gate = DispatchSemaphore(value: 0)
+    view.enqueueInput { _ = gate.wait(timeout: .now() + 3) }
+    view.copySelection(to: { NSPasteboard(name: .init(name)) })
+    var mouse = AnyoneMouseEvent(
+      action: UInt32(ANYONE_MOUSE_PRESS), button: UInt32(ANYONE_MOUSE_LEFT),
+      x_px: 6 * width + 0.1, y_px: 1, modifiers: 0, click_count: 1)
+    view.sendMouse(mouse)
+    mouse.action = UInt32(ANYONE_MOUSE_MOTION)
+    mouse.click_count = 0
+    mouse.x_px = 8 * width - 0.1
+    view.sendMouse(mouse)
+    mouse.x_px = 10 * width - 0.1
+    view.sendMouse(mouse)
+    mouse.action = UInt32(ANYONE_MOUSE_RELEASE)
+    view.sendMouse(mouse)
+    gate.signal()
+    await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+      view.enqueueInput { DispatchQueue.main.async { done.resume() } }
+    }
+    #expect(board.string(forType: .string) == "alpha beta")
+    let current = try await Task.detached { try input.selectionSnapshot().get() }.value
+    #expect(current == "beta")
     withExtendedLifetime(runtime) {}
   }
 

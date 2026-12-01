@@ -3,7 +3,7 @@ use crate::{
     io,
     vt::{
         input::{KEY_TEXT_LIMIT, KeyEvent},
-        pointer::{MAX_SCROLL_LINES, Scroll},
+        pointer::Scroll,
     },
 };
 
@@ -14,6 +14,7 @@ pub const ANYONE_MOUSE_NONE: u32 = 0;
 pub const ANYONE_MOUSE_LEFT: u32 = 1;
 pub const ANYONE_MOUSE_RIGHT: u32 = 2;
 pub const ANYONE_MOUSE_MIDDLE: u32 = 3;
+pub const ANYONE_SCROLL_LINE_LIMIT: u32 = 256;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -77,7 +78,8 @@ pub unsafe extern "C" fn anyone_session_scroll(
     mods: u16,
 ) -> AnyoneStatus {
     boundary(AnyoneStatus::AnyoneSystemError, || {
-        if !(-MAX_SCROLL_LINES..=MAX_SCROLL_LINES).contains(&delta_lines)
+        let limit = f64::from(ANYONE_SCROLL_LINE_LIMIT);
+        if !(-limit..=limit).contains(&delta_lines)
             || !x_px.is_finite()
             || !y_px.is_finite()
             || mods & !KEY_MODS != 0

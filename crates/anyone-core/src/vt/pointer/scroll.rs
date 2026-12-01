@@ -6,8 +6,6 @@ use crate::{
 };
 use std::ptr;
 
-pub(crate) const MAX_SCROLL_LINES: f64 = 256.0;
-
 pub(crate) struct Scroll {
     pub lines: f64,
     pub x_px: f64,
