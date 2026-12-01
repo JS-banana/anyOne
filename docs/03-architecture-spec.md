@@ -50,10 +50,13 @@ anyoned ── 薄 PTY 宿主（Rust）
   - 服务循环是 lib 里的普通函数，不碰 stdio、信号掩码，也不调用 `exit`；这些只在 bin 的 `main` 里做（SIGTERM 经 kqueue `EVFILT_SIGNAL` 接收）。停止时所有会话并发升级关闭，最坏约 4 秒。
 - **App 重连**：列出会话，对每个要显示的会话 `attach`，把回放的字节喂给 VT；到达 `attached.end` 之前，引擎经 `WRITE_PTY` 产生的应答，以及通知、BEL、OSC 52 等副作用一律丢弃（那些当初已经处理过）。然后让 TUI 整屏重绘。
   - **整屏重绘（S5 实测，2026-12-01）**：先把列数减 1，再恢复原值，四家 CLI 都会整屏重绘。只用重绘之后的字节，就能还原 100% 的可见行（claude 2.1.330 在铺满一屏对话后也一样；codex 0.172.0、agy 1.5.20、pi 1.7.0 测的是启动界面）。尺寸不变时，`TIOCSWINSZ` 不会让内核发 SIGWINCH，所以必须真的改一次尺寸。**两次改尺寸之间要有间隔**：等到第一次改尺寸之后的首块输出，或者 20~30ms 之后，再恢复原值。SIGWINCH 不排队，Node 系的 CLI 只在读到的尺寸与缓存不同时才重绘；两次背靠背改尺寸，CLI 读到的会是恢复后的原值，于是不重绘。
+    - 只改 PTY 的尺寸，本地 VT 一直保持目标尺寸，主屏内容不会因为临时缩一列而重排。
+    - **只对可见的会话做**；后台会话挂接后，推迟到它第一次变为可见时再做，避免 App 启动时所有会话同时重绘（2026-12-02 评审）。
   - **模式恢复**：字节环会覆盖掉启动时的模式设置。S5 里 claude 运行在备用屏 1049，开着 kitty 键盘 flags=5、1004、鼠标 1000/1002/1003/1006、2004；这些被覆盖以后，回放出来的 VT 会缺模式，按键会被编错。做法如下：
     - App 核心在模式变化时（≤ 4Hz）根据引擎的当前状态，生成一段"模式恢复字节"，其中也带上当前的 OSC 7501 状态（各家只在状态变化时上报一次，被覆盖后状态灯会丢）；
     - 用 `restore{uuid, at, bytes}` 交给 `anyoned` 保存，它只保存、不解析；
     - 只有环被覆盖（`truncated`）时才用到它：先喂恢复字节，再从环头回放。因为恢复字节每次模式变化都会重新生成，最新的那份代表当前模式，回放到最后模式就是正确的。
+    - **生成方式**（2026-12-02 主控实测 libghostty-vt 1.0.2）：用引擎的 formatter 输出 VT，extras 取 `MODES | KEYBOARD | KITTY_KEYBOARD | CHARSETS | SCROLLING_REGION`，并把选区设为只含一个单元格，这样输出几乎不含屏幕内容（实测 85 字节；先 `?1049h` 切屏再设 kitty flags，modifyOtherKeys 也在，这是逐项查询模式做不到的）。不开调色板、制表位和光标位置（全开约 5.7KB，大部分是调色板）。formatter 不给的由核心追加：光标形状（DECSCUSR）、标题（OSC 2）、OSC 7501 状态（`msg` 要重新做 base64 编码，引擎回调里拿到的是解码后的明文）。只在 VT 处于 ground 状态时生成；主屏自己的 kitty flags 不恢复（formatter 只给当前屏的）；
     - **已知限制**：从环头回放可能切在转义序列中间，历史最顶上会出现一行乱码（只影响历史外观）；如果 App 不在的期间既有模式变化、又输出了超过 4MB，恢复字节已经过期，模式可能不对，这时以 TUI 下一次切换模式为准。
   - 重连后的屏幕与模式是否正确，作为 M2 验收项。
 
@@ -82,7 +85,7 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 | `vt` | 唯一接触 VT 引擎的地方：`libghostty-vt` 1.0.2（S1 定案：解析、网格、渲染状态、键盘编码、粘贴编码；官方 xcframework 静态库，固定版本和 sha256；只手写用到的 C 声明）。引擎自己不建线程，同一个句柄不能并发访问，回调在调用方线程同步执行：每个会话的句柄放在一把锁里，`io` 线程每次持锁喂一块（≤ 64KB），渲染和键盘编码只短暂持锁。不 fork，不对外暴露引擎类型。**终端效果全部走引擎回调**（M1-a 前主控实测，见下），回调里只拷贝数据、不重入引擎、不能 panic：<br>• 终端查询（DA1、DSR、XTVERSION、`CSI ?u`、DECRQM、OSC 4/10/11、`CSI 14t/16t`）的应答经 `WRITE_PTY` 拷贝出来，由 `io` 写回 PTY。OSC 10/11 要先设置前景色和背景色才会应答；`CSI 14t/16t` 要注册 `SIZE` 回调；XTVERSION 默认回 `libghostty`，要改成如实的 `anyOne <版本>`；<br>• **OSC 7501 由引擎内置处理**（`PROGRAM_STATUS`）：探测按相同终止符（BEL 或 ST）自动应答，上报帧解析成 state、kind、app、id、已解码的 msg。用 S2 四家 20 段真实录制回放，解析出的上报条数和字段与录制时间线逐条一致；<br>• OSC 0/2 标题（`TITLE_CHANGED`；codex 用标题刷转圈动画，约 10Hz，随摘要节流）、OSC 9/777 通知（`DESKTOP_NOTIFICATION`）、BEL、OSC 52 写剪贴板（`CLIPBOARD_WRITE`；不注册读回调，即拒绝读）、同步输出开始与结束（`RENDER_HOLD`）；<br>• Kitty 图形协议在渲染器支持之前关闭（存储上限设 0）：引擎默认会对 claude 的 `APC G` 查询回 `OK`，而 M1 不画图片 |
 | `pty` | M1 在 App 进程内持有 PTY：拉起子进程（§4.3）、调整窗口尺寸、按 §4.3 的顺序发信号关闭、回收退出码。M2 整体迁入 `anyoned` |
 | `io` | 单个 kqueue 事件循环线程：读写全部 PTY 流（M1 是本地 fd，M2 是守护进程 socket）；每个会话每轮最多读 64KB；渲染唤醒只发给可见的会话：距上次实际唤醒已满 4ms（空闲之后的第一次输出，典型的就是按键回显）立即发，否则排到上次唤醒后 4ms，频率上限约 250Hz；同步输出期间不发、结束时立即发；状态、标题、通知等合并成会话摘要，≤ 4Hz。实测 macOS 27 的 kqueue 对 PTY master 的可读、`EV_EOF` 和 `NOTE_EXIT` 都可靠 |
-| `session` | 会话注册表、状态机（§5.1）、启动规格拼装（§4）、恢复（§6） |
+| `session` | 会话注册表、状态机（§5.1）、启动规格拼装（§4）、恢复与对账（§6）。**运行在单独的 `state` 线程上**（M2-b，2026-12-02 评审）：独占 SQLite 连接，消费 `io` 送来的摘要和守护进程事件、Swift 送来的命令，驱动状态机，并向 Swift 推送工作区快照。SQLite、libproc、转录读取和 git 都不能放在 `io` 线程上，一次 WAL 落盘就会拖慢按键回显；耗时几秒的环境水合和 git 探测在短命的后台线程执行，结果再交回 `state` 线程 |
 | `agents` | 每家 CLI 一张小表：可执行文件、参数拼装、恢复命令、转录定位与增量解析。事实见 §9 |
 | `env` | 登录 shell 的环境水合，带缓存和超时（§4.3） |
 | `store` | `rusqlite`：WAL 模式，`foreign_keys=ON`（§6.3） |
@@ -94,6 +97,8 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 
 - **控制面**：创建、列出、关闭会话；切换焦点会话；输入（按键事件、文字、粘贴）；改变尺寸。参数和返回值用 `#[repr(C)]` 扁平结构，字符串一律是 UTF-8 的指针加长度。
 - **事件**：Swift 注册一个回调函数指针和上下文。核心在后台线程调用这个回调，传入合并后的会话摘要快照（≤ 4Hz）；Swift 自己切回主线程。
+  - **工作区快照**（M2-b）：项目、预设、会话列表等界面数据是一块自包含的 `#[repr(C)]` 快照，Swift 在回调里一次性拷成自己的值类型、当场结束借用，再交给主线程，主线程绘制左栏和顶栏时不调用 FFI、不加锁。用户自己的操作（新建、切换、改名、关闭）立即推送；后台变化合并到 ≤ 4Hz。
+  - 控制动作（新建会话、添加项目、恢复、改预设）一律是非阻塞的命令入队，结果经事件返回，主线程不等待。
 - **渲染**：`anyone_render_frame(session, buf, capacity, missing_glyphs, meta) -> Unchanged | Drawn | Error`（名称以实现为准），见 §3.2。
 - **内存所有权**：`MTLBuffer` 归 Swift 所有，Rust 不在调用之外保留任何指针；Rust 分配的对象必须提供配对的释放函数。
 
@@ -150,6 +155,7 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 
 - 后台会话变为"等你处理"，或者从"运行中"变为"就绪"时，发 `UNUserNotificationCenter` 通知。
 - 只要有会话在运行，就持有 `IOPMAssertion`（`PreventUserIdleSystemSleep`），防止系统空闲休眠打断长任务；全部空闲后立即释放。
+- **分层**（M2-b，2026-12-02 评审）：是否通知、通知的内容、是否需要防休眠，全部由核心判断（Swift 只把 App 是否在前台告诉核心）；Swift 只做投递和持有系统断言，不做判断。防休眠时同时用 `ProcessInfo.beginActivity` 避免 App Nap 推迟后台事件。`anyoned` 不参与：它不解析 VT，分不清 Agent 在运行还是空闲，也没有 App 身份去发通知。只有作为 `.app` 运行时才访问 `UNUserNotificationCenter`（`swift test` 和离屏模式下没有 bundle，访问会崩溃）。
 
 ---
 
@@ -201,6 +207,16 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 
 另有一个**未读**标记：会话在没有聚焦时进入了 `Ready` 或 `WaitingInput`。左栏显示状态与未读标记，底部显示运行中的会话数。
 
+**补充规则**（2026-12-02 评审后定，见[评审记录](research/consults/2026-12-02-m2b-design-review.md)）：
+
+- **`Dormant`（休眠）**：守护进程里已经没有这个会话（机器重启、守护进程崩溃或被杀），等用户聚焦时再按需恢复（§6.2）。休眠不产生通知。
+- **退出**：退出码 0 → `Exited`；非 0、或被信号结束（用户关闭引起的除外）→ `Error`，原因写退出码或信号。OSC 7501 的 `error` 也进 `Error`，之后再报 `working` 就回到 `Running`。
+- **`shell` 会话**不发 OSC 7501：拉起后直接是 `Ready`，只靠进程退出变化。
+- **`clear`**（claude、pi 退出时发）：不改状态、不产生未读和通知，等随后的进程退出。
+- **一轮结束**：从 `Running` 进入 `Ready`，不论报的是 `done` 还是 `idle`（codex 一轮结束只报 `idle`）。
+- **启动噪声**：会话收到用户第一次输入之前的状态变化，只更新状态，不产生未读和通知（codex 启动时会自报一次 `idle → working → idle`；agy 启动时约 0.3 秒的 `blocked:auth` 另按 §5.2 处理）。挂接已有会话时，以回放结束时的状态为起点，之后的变化照常产生未读和通知。
+- **通知的条件**：会话不在历史回放中；会话在后台（App 不在前台，或者不是聚焦的会话）；发生 `Running → Ready`，或者从别的状态进入 `WaitingInput`。同一次跳变只通知一次；TUI 自己发的 OSC 9/777 通知在有 OSC 7501 状态的会话里不再单独弹出。
+
 ### 5.2 信号来源（按优先级）
 
 | 层 | 来源 | 内容 | 阶段 |
@@ -227,6 +243,8 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
     - codex：rollout 文件**在第一轮时才创建**，之后一直以追加方式打开，从 `sessions/…/rollout-<ts>-<id>.jsonl` 取 ID。零轮会话没有 rollout，按零轮会话处理（§6.2）。
     - agy：转录文件不常开，但会话期间一直以读写方式打开 `~/.gemini/antigravity-cli/conversations/<id>.db`，从这里取 ID（S2 在第一轮之后验证过）。
   - 兜底办法是找"启动之后创建、cwd 一致"的转录文件，并且只在结果唯一时才认定。M3 注入 statusLine 后，claude 和 agy 的 stdin JSON 里也直接带 `session_id`。
+  - **反查时机**（2026-12-02 评审修订）：拉起后的那一轮退避对 codex 基本会落空，因为用户通常在 1.5 秒之后才发第一句话。所以只要还没拿到厂商 ID，在这三个时机各做一轮 200ms、500ms、1500ms、4000ms 的退避：拉起之后；每次进入 `Running`；挂接已有会话之后。拿到就落库，并停止这个会话的反查。进程很快退出、没来得及反查时，在退出时用上面的兜底办法补一次。
+- **进程指纹**：收到 `spawned{pid}` 后，记下 `pid` 和进程启动时间（`proc_pidinfo` 的 `PROC_PIDTBSDINFO`），供恢复前确认旧进程已退出（§6.2）。
 
 ### 6.2 恢复
 
@@ -236,7 +254,19 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - codex：`resume <id>`（重新以追加方式打开同一个 rollout）
   - agy：`--conversation <id>`（`--resume` 是它的别名）
   - pi：`--session-id <id>`，和启动时用同一个参数，要求 cwd 相同（S2 已验证四家都能跨进程接上；codex 只验证到能载入历史，因为订阅过期，没能跑出新回合）。
-- **零轮会话**：如果会话没有转录文件或厂商 ID，直接用原预设新开一个会话。
+- **零轮会话**：没有厂商 ID，**或者转录文件不存在、为空**，都按零轮处理：保留这条会话记录，用原预设的新建命令拉起。claude 新建时就带了 `--session-id`，零轮的 claude 会话也有厂商 ID，这时对它 `--resume` 会直接报错，所以必须看转录文件。
+- **恢复的步骤**（2026-12-02 评审）：
+  1. **确认旧进程已退出**：守护进程被 `kill -9` 后，旧 Agent 可能还在收尾、写转录。用记下的 `pid` 和启动时间查：进程不存在，或者同一个 `pid` 的启动时间不同（`pid` 已被复用，**不能对它发任何信号**），都算已退出；启动时间相同就是旧进程还在，等最多 3 秒，仍未退出就提示用户稍后再试，不暗中杀掉它；
+  2. 会话原来的 cwd 必须还在（pi 的恢复要求 cwd 相同；worktree 被删时明确报错，不在别的目录拉起）；
+  3. 按零轮规则选恢复命令或新建命令，用**原来的会话 `uuid`** 经守护进程拉起；
+  4. 更新进程指纹（§6.1）。
+- **App 启动时的对账**（守护进程 `list` × 库）：
+  - 两边都有、进程还在：可以挂接（§1）。库里标着"正在关闭"的，补发 `close`；
+  - 两边都有、根进程已退出：挂接回放出最后的画面，记下退出码；**不自动 `close`**，留着让用户看报错现场，用户关闭或归档时再 `close`；
+  - 库里说活着、守护进程里没有：一律转为 `Dormant`，不拉起任何进程，不通知；
+  - 守护进程里有、库里没有（例如库被删或损坏后重建）：进程已退出的直接 `close`；还活着的**收编**——用 `proc_pidinfo` 读它的 cwd 和可执行文件名，归到对应项目、补一条会话记录，然后照常挂接。不能直接关掉，那可能是用户正在跑的长任务。
+- **写入顺序**：先在库里写好会话记录（状态 `Starting`，`uuid` 已定），再发 `spawn`；收到 `spawned` 后补写进程指纹。关闭时先写"正在关闭"，再发 `close`。这样 App 在任何一步崩溃，下次启动都能按 `uuid` 对上账：没发出 `spawn` 的转为休眠，已经拉起的在 `list` 里能找到。
+- **单实例**：同一个 `ANYONE_HOME` 只允许一个 App 实例，启动时对 `run/app.lock` 加非阻塞的 `flock`（0600，任何路径都不删除这个文件），拿不到就激活已有的实例并退出（离屏渲染等不开库的调试模式除外）。另外，收到不是自己发起的 `detached` 时，不自动重新挂接，只提示"已在别处打开"，避免两个客户端互相顶掉。
 
 ### 6.3 存储
 
@@ -245,6 +275,8 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - `projects`（id、name、root_path、git_common_dir、sort_order）
   - `launch_profiles`（id、agent_kind、name、model、effort、extra_args_json、extra_env_json、is_default）
   - `sessions`（id、project_id、cwd、agent_kind、profile_id、vendor_session_id、transcript_path、title、title_is_manual、state、last_exit_code、created_at、last_active_at、archived_at）
+  - 2026-12-02 评审补充：`launch_profiles` 加 `option_as_alt`（05 D-17）；`sessions` 加 `unread`、`closing`（"正在关闭"的意图）、`pid` 与 `pid_started_at`（进程指纹），以及创建时的 `model`、`effort`、启动参数快照——改动或删除预设不影响已有会话的显示和恢复，`profile_id` 用 `ON DELETE SET NULL`。
+- **连接**：只在 `state` 线程上用一个连接；WAL、`synchronous=NORMAL`、`foreign_keys=ON`、`busy_timeout`。链接系统自带的 SQLite（不编译进来）。版本用 `PRAGMA user_version`，每一版的迁移在一个事务里完成；库的版本比 App 新时拒绝写入。默认预设只预置一次（在库里记下已预置），用户删改后不会被重新灌入。只有结构性的变化（新建、关闭、绑定厂商 ID、改名、退出）立即提交；状态变化合并后提交，不为持续输出反复写盘。库损坏时把原文件改名保留，重建空库，再按上面的对账规则从守护进程收编。
 - M3 增加：转录读取位置（`transcript_inode`、`transcript_offset`）、token 列和配额表。
 - 对话正文以各家的转录文件为准，anyOne 只存索引。
 
