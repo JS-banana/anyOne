@@ -189,7 +189,11 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     let edit = NSMenuItem()
     edit.submenu = NSMenu(title: "编辑")
     edit.submenu?.addItem(
+      withTitle: "拷贝", action: #selector(TerminalView.copy(_:)), keyEquivalent: "c")
+    edit.submenu?.addItem(
       withTitle: "粘贴", action: #selector(TerminalView.paste(_:)), keyEquivalent: "v")
+    edit.submenu?.addItem(
+      withTitle: "全选", action: #selector(TerminalView.selectAll(_:)), keyEquivalent: "a")
     menu.addItem(edit)
     NSApp.mainMenu = menu
   }

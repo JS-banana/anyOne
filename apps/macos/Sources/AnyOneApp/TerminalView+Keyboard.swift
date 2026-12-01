@@ -1,6 +1,20 @@
 import AppKit
 import CAnyoneCore
 
+@MainActor func writeTerminalSelection(
+  _ result: Result<String?, TerminalCopyError>, to pasteboard: () -> NSPasteboard,
+  beep: () -> Void = { NSSound.beep() }
+) {
+  switch result {
+  case .success(let text?):
+    let board = pasteboard()
+    board.clearContents()
+    board.setString(text, forType: .string)
+  case .success(nil): break
+  case .failure(.tooLarge): beep()
+  }
+}
+
 extension TerminalView {
   func discardComposition() {
     guard hasMarkedText() else { return }
@@ -13,11 +27,19 @@ extension TerminalView {
       return super.performKeyEquivalent(with: event)
     }
     let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-    if flags.subtracting(.capsLock) == .command,
-      event.charactersIgnoringModifiers?.lowercased() == "v"
-    {
-      paste(nil)
-      return true
+    if flags.subtracting(.capsLock) == .command {
+      switch event.charactersIgnoringModifiers?.lowercased() {
+      case "v":
+        paste(nil)
+        return true
+      case "c":
+        copy(nil)
+        return true
+      case "a":
+        selectAll(nil)
+        return true
+      default: break
+      }
     }
     // AppKit may otherwise use Ctrl+Tab for focus navigation or window tabs.
     if flags.contains(.control), !flags.contains(.command) {
@@ -41,8 +63,22 @@ extension TerminalView {
     return true
   }
 
-  override func mouseDown(with event: NSEvent) {
-    window?.makeFirstResponder(self)
+  @objc func copy(_ sender: Any?) { copySelection() }
+
+  @objc override func selectAll(_ sender: Any?) { sendInput(.selectAll) }
+
+  func copySelection(
+    to pasteboard: @escaping @MainActor @Sendable () -> NSPasteboard = { .general }
+  ) {
+    guard let input = inputSession else { return }
+    enqueueInput { [weak self] in
+      let result = input.selectionSnapshot()
+      if case .success(nil) = result { return }
+      DispatchQueue.main.async {
+        guard self?.inputSession != nil else { return }
+        writeTerminalSelection(result, to: pasteboard)
+      }
+    }
   }
 
   func updateInputFocus(firstResponder: Bool? = nil) {
@@ -53,6 +89,7 @@ extension TerminalView {
   func setInputFocused(_ focused: Bool) {
     guard focused != inputFocused else { return }
     inputFocused = focused
+    setPointerShift(focused && window != nil && NSEvent.modifierFlags.contains(.shift))
     if !focused {
       for key in pressedKeys.values { sendInput(.key(key.released())) }
       pressedKeys.removeAll(keepingCapacity: true)
@@ -109,6 +146,7 @@ extension TerminalView {
   }
 
   override func flagsChanged(with event: NSEvent) {
+    setPointerShift(event.modifierFlags.contains(.shift))
     guard let action = TerminalKey.modifierAction(event) else { return }
     if action == UInt32(ANYONE_KEY_RELEASE) {
       releaseKey(with: event)

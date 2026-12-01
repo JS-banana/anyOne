@@ -37,6 +37,7 @@ impl AnyoneSpawnResult {
             AnyoneWouldBlock => "would_block",
             AnyoneSystemError => "system_error",
             AnyoneUnsafe => "unsafe_paste",
+            AnyoneSelectionTooLarge => "selection_too_large",
         };
         Self {
             id: 0,
@@ -219,6 +220,8 @@ pub struct AnyoneScreenText {
     pub status: AnyoneStatus,
     /// UTF-8 owned by Rust. Release this result with anyone_screen_text_free.
     pub text: AnyoneText,
+    /// Rust allocation metadata. Preserve it unchanged for the release call.
+    pub capacity: usize,
 }
 
 /// Copies visible screen text under the session lock; no terminal I/O.
@@ -230,42 +233,70 @@ pub unsafe extern "C" fn anyone_session_screen_text(
     rt: *const AnyoneRuntime,
     id: u64,
 ) -> AnyoneScreenText {
+    // SAFETY: FFI caller keeps the runtime live for the call.
+    owned_text(|| unsafe { runtime(rt).and_then(|rt| rt.screen_text(id)) })
+}
+
+/// Copies the current selection, or returns empty UTF-8 when nothing is
+/// selected. Call off the main thread: waits for earlier mailbox commands,
+/// then formats on the caller under the session lock. From an IO callback
+/// only the current selection is read, without waiting on the mailbox.
+/// Returns AnyoneSelectionTooLarge with empty text above 32 MiB.
+/// Release this result with anyone_screen_text_free.
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_selection_text(
+    rt: *const AnyoneRuntime,
+    id: u64,
+) -> AnyoneScreenText {
+    // SAFETY: FFI caller keeps the runtime live for the call.
+    owned_text(|| unsafe { runtime(rt).and_then(|rt| rt.selection_text(id)) })
+}
+
+fn owned_text(
+    f: impl FnOnce() -> Result<String, io::Error> + std::panic::UnwindSafe,
+) -> AnyoneScreenText {
     let empty = |status| AnyoneScreenText {
         status,
         text: AnyoneText {
             ptr: ptr::null(),
             len: 0,
         },
+        capacity: 0,
     };
-    boundary(empty(AnyoneStatus::AnyoneSystemError), || {
-        // SAFETY: FFI caller keeps the runtime live for the call.
-        match unsafe { runtime(rt).and_then(|rt| rt.screen_text(id)) } {
-            Ok(text) if text.is_empty() => empty(AnyoneStatus::AnyoneOk),
-            Ok(text) => {
-                let bytes = text.into_bytes().into_boxed_slice();
-                let len = bytes.len();
-                let ptr = Box::into_raw(bytes).cast::<u8>();
-                AnyoneScreenText {
-                    status: AnyoneStatus::AnyoneOk,
-                    text: AnyoneText { ptr, len },
-                }
+    boundary(empty(AnyoneStatus::AnyoneSystemError), || match f() {
+        Ok(text) if text.is_empty() => empty(AnyoneStatus::AnyoneOk),
+        Ok(text) => {
+            let (ptr, len, capacity) = text.into_bytes().into_raw_parts();
+            AnyoneScreenText {
+                status: AnyoneStatus::AnyoneOk,
+                text: AnyoneText { ptr, len },
+                capacity,
             }
-            Err(error) => empty(error.into()),
         }
+        Err(error) => empty(error.into()),
     })
 }
 
-/// Frees a screen-text result, including empty and error results.
+/// Frees a screen- or selection-text result, including empty and error results.
 ///
 /// # Safety
-/// Pass the unmodified result of anyone_session_screen_text exactly once.
+/// Pass an unmodified result of either text API exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn anyone_screen_text_free(result: AnyoneScreenText) {
     boundary((), || {
         if !result.text.ptr.is_null() {
-            let bytes = ptr::slice_from_raw_parts_mut(result.text.ptr.cast_mut(), result.text.len);
-            // SAFETY: this is the original pointer and length of a boxed slice.
-            unsafe { drop(Box::from_raw(bytes)) };
+            // SAFETY: these are the unchanged pointer, length and capacity
+            // transferred by Vec::into_raw_parts; this result is freed once.
+            unsafe {
+                drop(Vec::from_raw_parts(
+                    result.text.ptr.cast_mut(),
+                    result.text.len,
+                    result.capacity,
+                ))
+            };
         }
     });
 }

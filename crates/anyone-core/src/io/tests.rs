@@ -187,9 +187,12 @@ fn worker_panic_disconnects_waiters_and_reaps_child() {
     let (attached, session) = mpsc::sync_channel(1);
     let (resume, paused) = mpsc::sync_channel(1);
     rt.submit(|inbox| {
-        inbox
-            .commands
-            .push_back(Command::PanicForTest(child, screen(), attached, paused));
+        inbox.commands.push_back(Command::PanicForTest(
+            child,
+            Box::new(screen()),
+            attached,
+            paused,
+        ));
         Ok(())
     })
     .unwrap();
@@ -241,7 +244,7 @@ fn panicking_callback_reports_failure_once_and_runtime_drops() {
     let (failed, failure) = mpsc::channel();
     let rt = Runtime::new(Box::new(move |id, event| {
         match event {
-            Event::Summary(_) => return,
+            Event::Summary(_) | Event::MouseMode(_) => return,
             Event::Dirty => (),
             Event::RuntimeFailed => failed.send(id).unwrap(),
         }
@@ -276,6 +279,93 @@ fn loop_error_reports_runtime_failure_without_panicking() {
     assert_eq!(failure.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
     assert_eq!(rt.shutdown(), Err(Error::System));
     assert_eq!(failure.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
+#[test]
+fn saturated_motion_mailbox_still_delivers_mouse_release() {
+    use crate::ffi::{ANYONE_MOUSE_LEFT, ANYONE_MOUSE_PRESS, ANYONE_MOUSE_RELEASE};
+    let timeout = Duration::from_secs(3);
+    let (entered, waiting) = mpsc::sync_channel(1);
+    let (resume, paused) = mpsc::sync_channel(1);
+    let paused = Mutex::new(Some(paused));
+    let rt = Runtime::new(Box::new(move |_, event| {
+        if matches!(event, Event::Dirty)
+            && let Some(paused) = paused.lock().unwrap().take()
+        {
+            entered.send(()).unwrap();
+            paused.recv_timeout(timeout).unwrap();
+        }
+    }))
+    .unwrap();
+    let id = rt.replay(b"alpha beta", SIZE).unwrap();
+    let another = rt.replay(b"another", SIZE).unwrap();
+    let press = AnyoneMouseEvent {
+        action: ANYONE_MOUSE_PRESS,
+        button: ANYONE_MOUSE_LEFT,
+        x_px: 0.1,
+        y_px: 8.0,
+        modifiers: 0,
+        click_count: 1,
+    };
+    let drag = AnyoneMouseEvent {
+        action: ANYONE_MOUSE_MOTION,
+        x_px: 39.9,
+        click_count: 0,
+        ..press
+    };
+    rt.mouse(id, press).unwrap();
+    rt.visible(id, true).unwrap();
+    waiting.recv_timeout(timeout).unwrap();
+    for _ in 0..MOTION_QUEUE_LIMIT {
+        rt.mouse(id, drag).unwrap();
+    }
+    assert_eq!(rt.mouse(id, drag), Err(Error::QueueFull));
+    rt.mouse(
+        id,
+        AnyoneMouseEvent {
+            action: ANYONE_MOUSE_RELEASE,
+            ..drag
+        },
+    )
+    .unwrap();
+    rt.mouse(another, press).unwrap();
+    rt.scroll(
+        another,
+        Scroll {
+            lines: 1.0,
+            x_px: 0.0,
+            y_px: 0.0,
+            modifiers: 0,
+        },
+    )
+    .unwrap();
+    rt.select_all(another).unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(rt.selection_text(another).unwrap(), "another");
+    rt.mouse(id, AnyoneMouseEvent { x_px: 79.9, ..drag })
+        .unwrap();
+    assert_eq!(rt.selection_text(id).unwrap(), "alpha"); // no drag after the queued release
+}
+
+#[test]
+fn normal_shutdown_and_drop_do_not_report_runtime_failure() {
+    for explicit in [true, false] {
+        let (failed, failure) = mpsc::channel();
+        let rt = Runtime::new(Box::new(move |id, event| {
+            if matches!(event, Event::RuntimeFailed) {
+                failed.send(id).unwrap();
+            }
+        }))
+        .unwrap();
+        let id = rt.replay(b"normal shutdown", SIZE).unwrap();
+        rt.visible(id, true).unwrap();
+        if explicit {
+            rt.shutdown().unwrap();
+            assert_eq!(failure.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        }
+        drop(rt);
+        assert_eq!(failure.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
 }
 
 #[test]

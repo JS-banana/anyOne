@@ -12,19 +12,25 @@ final class TerminalEvents: Sendable {
   private let state = OSAllocatedUnfairLock(initialState: State())
   private let exited = DispatchSemaphore(value: 0)
   private let dirty: (@MainActor @Sendable () -> Void)?
+  private let mouseMode: (@MainActor @Sendable (TerminalMouseMode) -> Void)?
   private let runtimeFailed: (@MainActor @Sendable () -> Void)?
 
   init(
     dirty: (@MainActor @Sendable () -> Void)? = nil,
+    mouseMode: (@MainActor @Sendable (TerminalMouseMode) -> Void)? = nil,
     runtimeFailed: (@MainActor @Sendable () -> Void)? = nil
   ) {
     self.dirty = dirty
+    self.mouseMode = mouseMode
     self.runtimeFailed = runtimeFailed
   }
 
   fileprivate func receive(_ event: AnyoneEvent) {
     if event.kind == UInt32(AnyoneRuntimeFailed.rawValue), let runtimeFailed {
       DispatchQueue.main.async { runtimeFailed() }
+    } else if event.kind == UInt32(AnyoneMouseMode.rawValue), let mouseMode {
+      let mode = TerminalMouseMode(reporting: event.mouse_reporting, motion: event.mouse_motion)
+      DispatchQueue.main.async { mouseMode(mode) }
     } else if event.kind == UInt32(AnyoneDirty.rawValue), let dirty {
       let schedule = state.withLock {
         guard !$0.wakeScheduled else { return false }
@@ -126,6 +132,7 @@ final class TerminalRuntime: @unchecked Sendable {
 }
 
 struct TerminalInputSession: Sendable {
+  private static let log = Logger(subsystem: "anyOne", category: "TerminalInput")
   // The render worker owns the runtime. Input borrows it only for the call,
   // so a readiness callback on main cannot delay joining IO at shutdown.
   private(set) weak var runtime: TerminalRuntime?
@@ -141,8 +148,55 @@ struct TerminalInputSession: Sendable {
       _ = withTerminalText(text) { anyone_session_text(runtime.raw, id, $0) }
     case .focus(let focused):
       _ = anyone_session_focus(runtime.raw, id, focused)
+    case .selectAll:
+      Self.logRejection(anyone_session_select_all(runtime.raw, id), input: "select all")
     }
   }
+
+  func mouse(_ event: AnyoneMouseEvent) {
+    guard let runtime else { return }
+    var event = event
+    let status = anyone_session_mouse(runtime.raw, id, &event)
+    if event.action != UInt32(ANYONE_MOUSE_MOTION) { Self.logRejection(status, input: "button") }
+    withExtendedLifetime(runtime) {}
+  }
+
+  func scroll(_ wheel: TerminalWheel) {
+    guard let runtime else { return }
+    let status = anyone_session_scroll(
+      runtime.raw, id, wheel.lines, wheel.x, wheel.y, wheel.modifiers)
+    Self.logRejection(status, input: "wheel")
+    withExtendedLifetime(runtime) {}
+  }
+
+  private static func logRejection(_ status: UInt32, input: String) {
+    if status != UInt32(AnyoneOk.rawValue) {
+      log.error("\(input) rejected (status=\(status))")
+    }
+  }
+
+  // The formatter can traverse the full scrollback. Call on the paste queue.
+  func selectionSnapshot() -> Result<String?, TerminalCopyError> {
+    guard let runtime else { return .success(nil) }
+    let result = anyone_session_selection_text(runtime.raw, id)
+    defer {
+      anyone_screen_text_free(result)
+      withExtendedLifetime(runtime) {}
+    }
+    if result.status == UInt32(AnyoneSelectionTooLarge.rawValue) { return .failure(.tooLarge) }
+    guard result.status == UInt32(AnyoneOk.rawValue), let bytes = result.text.ptr,
+      result.text.len != 0
+    else {
+      return .success(nil)
+    }
+    return .success(
+      String(
+        decoding: UnsafeBufferPointer(start: bytes, count: result.text.len), as: UTF8.self))
+  }
+}
+
+enum TerminalCopyError: Error {
+  case tooLarge
 }
 
 enum TerminalSessionError: Error {

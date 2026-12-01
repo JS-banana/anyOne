@@ -201,6 +201,75 @@ pub fn key_protocols() {
     assert_eq!(capture.finish(), b"\x1b[13;3u\x1b[118;5uA");
 }
 
+pub fn pointer_reports_at_the_pty() {
+    let rt = Runtime::new(false);
+    // 1002 sends held motion but no hover; reported wheels take precedence over 1007.
+    let capture = Capture::new(&rt, "\x1b[?1049;1007;1002;1006h");
+    let mouse = |action, button, x_px, modifiers, click_count| {
+        let event = AnyoneMouseEvent {
+            action,
+            button,
+            x_px,
+            modifiers,
+            click_count,
+            y_px: 17.0,
+        };
+        assert_eq!(
+            // SAFETY: the capture borrows the live runtime, and event outlives this call.
+            unsafe { anyone_session_mouse(rt.raw, capture.id, &event) },
+            AnyoneOk
+        );
+    };
+    mouse(ANYONE_MOUSE_PRESS, ANYONE_MOUSE_LEFT, 9.0, 0, 1);
+    mouse(ANYONE_MOUSE_MOTION, ANYONE_MOUSE_LEFT, 17.0, 0, 0);
+    mouse(ANYONE_MOUSE_RELEASE, ANYONE_MOUSE_LEFT, 17.0, 0, 0);
+    mouse(ANYONE_MOUSE_MOTION, ANYONE_MOUSE_NONE, 1.0, 0, 0);
+    mouse(
+        ANYONE_MOUSE_PRESS,
+        ANYONE_MOUSE_LEFT,
+        9.0,
+        ANYONE_MOD_SHIFT,
+        1,
+    );
+    mouse(
+        ANYONE_MOUSE_MOTION,
+        ANYONE_MOUSE_LEFT,
+        17.0,
+        ANYONE_MOD_SHIFT,
+        0,
+    );
+    mouse(
+        ANYONE_MOUSE_RELEASE,
+        ANYONE_MOUSE_LEFT,
+        17.0,
+        ANYONE_MOD_SHIFT,
+        0,
+    );
+    // SAFETY: rt owns the runtime through both scalar-only calls.
+    unsafe {
+        assert_eq!(
+            anyone_session_scroll(rt.raw, capture.id, 0.5, 9.0, 17.0, 0),
+            AnyoneOk
+        );
+        assert_eq!(
+            anyone_session_scroll(rt.raw, capture.id, 0.5, 9.0, 17.0, ANYONE_MOD_SHIFT),
+            AnyoneOk
+        );
+    }
+    assert_eq!(
+        capture.finish(),
+        b"\x1b[<0;2;2M\x1b[<32;3;2M\x1b[<0;3;2m\x1b[<68;2;2M"
+    );
+
+    let capture = Capture::new(&rt, "\x1b[?1049;1007;1h\x1b[>7u");
+    assert_eq!(
+        // SAFETY: rt still owns the runtime through the scalar-only call.
+        unsafe { anyone_session_scroll(rt.raw, capture.id, -2.0, 9.0, 17.0, 0) },
+        AnyoneOk
+    );
+    assert_eq!(capture.finish(), b"\x1bOB\x1bOB");
+}
+
 pub fn caps_lock_preserves_layout_text() {
     const CAPS: u16 = ANYONE_MOD_CAPS_LOCK;
     const SHIFT: u16 = ANYONE_MOD_SHIFT;

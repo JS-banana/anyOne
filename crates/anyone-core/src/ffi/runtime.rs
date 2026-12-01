@@ -11,6 +11,7 @@ pub enum AnyoneEventKind {
     AnyoneDirty = 1,
     AnyoneSummary = 2,
     AnyoneRuntimeFailed = 3,
+    AnyoneMouseMode = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +28,7 @@ pub struct AnyoneEvent {
     pub kind: AnyoneEventKind,
     /// Zero for a runtime-wide failure; otherwise the session ID.
     pub id: u64,
-    /// Only Summary fields follow. All texts are borrowed for this callback.
+    /// Summary fields (through io_error). Texts are borrowed for this callback.
     pub has_program_status: bool,
     /// 0 idle, 1 working, 2 done, 3 blocked, 4 error (when status is present).
     pub program_state: u32,
@@ -55,6 +56,10 @@ pub struct AnyoneEvent {
     /// The session's transport failed and the core closed it. Exit still
     /// describes the reaped process, when available.
     pub io_error: bool,
+    /// Only for AnyoneMouseMode: button reporting is active.
+    pub mouse_reporting: bool,
+    /// Only for AnyoneMouseMode: also track motion without a pressed button.
+    pub mouse_motion: bool,
 }
 
 type EventCallback = unsafe extern "C" fn(ctx: *mut c_void, event: *const AnyoneEvent);
@@ -77,6 +82,7 @@ impl ForeignCallback {
         let mut payload = AnyoneEvent {
             kind: match event {
                 io::Event::Dirty => AnyoneEventKind::AnyoneDirty,
+                io::Event::MouseMode(_) => AnyoneEventKind::AnyoneMouseMode,
                 io::Event::Summary(_) => AnyoneEventKind::AnyoneSummary,
                 io::Event::RuntimeFailed => AnyoneEventKind::AnyoneRuntimeFailed,
             },
@@ -101,6 +107,8 @@ impl ForeignCallback {
             dropped_clipboard: 0,
             vt_callback_panicked: false,
             io_error: false,
+            mouse_reporting: false,
+            mouse_motion: false,
         };
         if let io::Event::Summary(summary) = event {
             if let Some(status) = &summary.status {
@@ -133,6 +141,10 @@ impl ForeignCallback {
             payload.dropped_clipboard = summary.dropped_clipboard;
             payload.vt_callback_panicked = summary.callback_panicked;
             payload.io_error = summary.io_error;
+        }
+        if let io::Event::MouseMode(mode) = event {
+            payload.mouse_reporting = mode.reporting;
+            payload.mouse_motion = mode.motion;
         }
         // SAFETY: caller provided the callback/context and each event borrow
         // (including strings) lives for the duration of this synchronous call.

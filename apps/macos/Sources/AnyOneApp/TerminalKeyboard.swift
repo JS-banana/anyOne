@@ -43,7 +43,7 @@ extension TerminalKey {
     }
   }
 
-  private static func encodeModifiers(_ flags: NSEvent.ModifierFlags) -> UInt16 {
+  static func encodeModifiers(_ flags: NSEvent.ModifierFlags) -> UInt16 {
     var mods: UInt16 = 0
     if flags.contains(.shift) { mods |= UInt16(ANYONE_MOD_SHIFT) }
     if flags.contains(.control) { mods |= UInt16(ANYONE_MOD_CONTROL) }
@@ -130,6 +130,7 @@ enum TerminalInputEvent: Equatable, Sendable {
   case key(TerminalKey)
   case text(String)
   case focus(Bool)
+  case selectAll
 
   var needsBackground: Bool {
     guard case .text(let text) = self else { return false }

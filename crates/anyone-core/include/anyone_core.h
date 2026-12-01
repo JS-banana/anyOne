@@ -9,6 +9,22 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#define ANYONE_MOUSE_PRESS 0
+
+#define ANYONE_MOUSE_RELEASE 1
+
+#define ANYONE_MOUSE_MOTION 2
+
+#define ANYONE_MOUSE_NONE 0
+
+#define ANYONE_MOUSE_LEFT 1
+
+#define ANYONE_MOUSE_RIGHT 2
+
+#define ANYONE_MOUSE_MIDDLE 3
+
+#define ANYONE_SCROLL_LINE_LIMIT 256
+
 #define ANYONE_KEY_RELEASE 0
 
 #define ANYONE_KEY_PRESS 1
@@ -71,6 +87,7 @@ enum AnyoneStatus
   AnyoneWouldBlock = 6,
   AnyoneSystemError = 7,
   AnyoneUnsafe = 8,
+  AnyoneSelectionTooLarge = 9,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;
@@ -104,6 +121,7 @@ enum AnyoneEventKind
   AnyoneDirty = 1,
   AnyoneSummary = 2,
   AnyoneRuntimeFailed = 3,
+  AnyoneMouseMode = 4,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneEventKind AnyoneEventKind;
@@ -165,6 +183,27 @@ typedef struct {
 
 typedef struct {
   /**
+   * ANYONE_MOUSE_PRESS, ANYONE_MOUSE_RELEASE or ANYONE_MOUSE_MOTION.
+   */
+  uint32_t action;
+  /**
+   * For motion, the held button or ANYONE_MOUSE_NONE (hover).
+   */
+  uint32_t button;
+  /**
+   * Pixels relative to the top-left of the grid, excluding padding.
+   */
+  double x_px;
+  double y_px;
+  uint16_t modifiers;
+  /**
+   * 1–3 for press, 0–3 otherwise. No repeat-click decisions on the IO thread.
+   */
+  uint8_t click_count;
+} AnyoneMouseEvent;
+
+typedef struct {
+  /**
    * One of ANYONE_KEY_PRESS, ANYONE_KEY_REPEAT, ANYONE_KEY_RELEASE.
    */
   uint32_t action;
@@ -200,7 +239,8 @@ typedef struct {
   uint32_t background;
   /**
    * ANYONE_CELL_* bits; underline values: 0 none, 1 single, 2 double,
-   * 3 curly, 4 dotted, 5 dashed. SELECTED is reserved and currently unset.
+   * 3 curly, 4 dotted, 5 dashed. SELECTED uses the frame selection
+   * background; the foreground is already corrected for low contrast.
    */
   uint16_t flags;
   uint16_t reserved;
@@ -234,6 +274,7 @@ typedef struct {
   AnyoneRenderCursor cursor;
   uint32_t foreground;
   uint32_t background;
+  uint32_t selection_background;
   uint64_t generation;
   /**
    * Borrowed, along with each text, until the next render call for this
@@ -252,7 +293,7 @@ typedef struct {
    */
   uint64_t id;
   /**
-   * Only Summary fields follow. All texts are borrowed for this callback.
+   * Summary fields (through io_error). Texts are borrowed for this callback.
    */
   bool has_program_status;
   /**
@@ -293,6 +334,14 @@ typedef struct {
    * describes the reaped process, when available.
    */
   bool io_error;
+  /**
+   * Only for AnyoneMouseMode: button reporting is active.
+   */
+  bool mouse_reporting;
+  /**
+   * Only for AnyoneMouseMode: also track motion without a pressed button.
+   */
+  bool mouse_motion;
 } AnyoneEvent;
 
 typedef struct {
@@ -327,6 +376,10 @@ typedef struct {
    * UTF-8 owned by Rust. Release this result with anyone_screen_text_free.
    */
   AnyoneText text;
+  /**
+   * Rust allocation metadata. Preserve it unchanged for the release call.
+   */
+  size_t capacity;
 } AnyoneScreenText;
 
 /**
@@ -359,6 +412,40 @@ const AnyoneDetection *anyone_refresh_detection(uint32_t budget_ms);
  * Pass NULL or a live pointer from anyone_cached_detection / anyone_refresh_detection exactly once.
  */
 void anyone_detection_free(const AnyoneDetection *detection);
+
+/**
+ * Queues a pointer event without taking the session's terminal lock.
+ * Pointer input is also accepted on read-only replay sessions.
+ *
+ * # Safety
+ * Pass a live runtime or NULL and a readable event for the call.
+ */
+AnyoneStatus anyone_session_mouse(const AnyoneRuntime *rt,
+                                  uint64_t id,
+                                  const AnyoneMouseEvent *event);
+
+/**
+ * Queues wheel input (up is positive), accumulating partial lines on the IO
+ * thread. Accepts finite deltas within ±256 lines and finite pixel positions.
+ * Positions have the same origin and units as AnyoneMouseEvent.
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+AnyoneStatus anyone_session_scroll(const AnyoneRuntime *rt,
+                                   uint64_t id,
+                                   double delta_lines,
+                                   double x_px,
+                                   double y_px,
+                                   uint16_t mods);
+
+/**
+ * Queues selection of all content, including retained scrollback.
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+AnyoneStatus anyone_session_select_all(const AnyoneRuntime *rt, uint64_t id);
 
 /**
  * Queues a key for encoding on the IO thread using its current VT modes.
@@ -562,10 +649,23 @@ AnyoneStatus anyone_session_close(const AnyoneRuntime *rt, uint64_t id);
 AnyoneScreenText anyone_session_screen_text(const AnyoneRuntime *rt, uint64_t id);
 
 /**
- * Frees a screen-text result, including empty and error results.
+ * Copies the current selection, or returns empty UTF-8 when nothing is
+ * selected. Call off the main thread: waits for earlier mailbox commands,
+ * then formats on the caller under the session lock. From an IO callback
+ * only the current selection is read, without waiting on the mailbox.
+ * Returns AnyoneSelectionTooLarge with empty text above 32 MiB.
+ * Release this result with anyone_screen_text_free.
  *
  * # Safety
- * Pass the unmodified result of anyone_session_screen_text exactly once.
+ * Pass a live runtime or NULL.
+ */
+AnyoneScreenText anyone_session_selection_text(const AnyoneRuntime *rt, uint64_t id);
+
+/**
+ * Frees a screen- or selection-text result, including empty and error results.
+ *
+ * # Safety
+ * Pass an unmodified result of either text API exactly once.
  */
 void anyone_screen_text_free(AnyoneScreenText result);
 

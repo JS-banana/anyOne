@@ -1,5 +1,5 @@
 //! libghostty-vt 1.0.2 keyboard ABI (key/event.h, key/encoder.h).
-use super::{Handle, OUT_OF_SPACE, SUCCESS, Terminal, ghostty_terminal_get};
+use super::{Handle, OUT_OF_SPACE, SUCCESS, Terminal, Writer, ghostty_terminal_get};
 use std::ffi::{c_int, c_void};
 use std::ptr;
 
@@ -18,12 +18,6 @@ pub(crate) enum PasteError {
 struct ModeConfig {
     mode: u16,
     value: bool,
-}
-
-#[repr(C)]
-struct Writer {
-    write: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool,
-    userdata: *mut c_void,
 }
 
 #[repr(C)]
@@ -50,6 +44,14 @@ pub(crate) struct KeyEvent {
     pub text: String,
     pub unmodified: String,
     pub composing: bool,
+}
+
+impl KeyEvent {
+    pub fn resets_view(&self) -> bool {
+        // HIToolbox modifier keys (including Caps Lock and Fn); releases
+        // may be synthesized by the view on focus loss.
+        self.action != 0 && !matches!(self.key_code, 0x36..=0x3f)
+    }
 }
 
 #[repr(C)]
@@ -93,28 +95,23 @@ unsafe extern "C" {
 }
 
 impl Terminal {
-    pub(crate) fn focus(&self, focused: bool) -> Option<Vec<u8>> {
-        const DATA_MODE: c_int = 37;
-        const FOCUS_EVENT: u16 = 1004; // DEC private mode (ANSI bit clear)
-        let mut mode = ModeConfig {
-            mode: FOCUS_EVENT,
-            value: false,
+    pub(super) fn mode(&self, mode: u16) -> bool {
+        let mut config = ModeConfig { mode, value: false };
+        // SAFETY: live terminal and exact in/out type for DATA_MODE (37).
+        let status = unsafe {
+            ghostty_terminal_get(self.handle.as_ptr(), 37, ptr::from_mut(&mut config).cast())
         };
+        status == SUCCESS && config.value
+    }
+
+    pub(crate) fn focus(&self, focused: bool) -> Option<Vec<u8>> {
+        if !self.mode(1004) {
+            return Some(Vec::new());
+        }
         let mut buf = [0; 3];
         let mut written = 0;
-        // SAFETY: live terminal and outputs of the exact ABI types/capacity.
+        // SAFETY: the output buffer and out parameter are writable for encoding.
         unsafe {
-            if ghostty_terminal_get(
-                self.handle.as_ptr(),
-                DATA_MODE,
-                ptr::from_mut(&mut mode).cast(),
-            ) != SUCCESS
-            {
-                return None;
-            }
-            if !mode.value {
-                return Some(Vec::new());
-            }
             // GAINED=0, LOST=1 (focus.h).
             (ghostty_focus_encode(
                 c_int::from(!focused),

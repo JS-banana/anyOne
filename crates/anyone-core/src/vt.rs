@@ -1,6 +1,8 @@
 mod effects;
 pub(crate) mod input;
+pub(crate) mod pointer;
 mod render;
+mod selection;
 
 pub(crate) use effects::{Effects, Notification, ProgramStatus};
 use effects::{Receiver, Size};
@@ -11,6 +13,7 @@ pub use render::{
     AnyoneMissingGlyph, AnyoneRenderCell, AnyoneRenderCursor, AnyoneRenderResult,
 };
 pub(crate) use render::{Atlas, HOLD_LIMIT};
+pub(crate) use selection::SelectionError;
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
 
@@ -21,6 +24,14 @@ const SUCCESS: c_int = 0;
 const VIEWPORT: c_int = 1;
 const WIDE: c_int = 3;
 const OUT_OF_SPACE: c_int = -3;
+const NO_VALUE: c_int = -4;
+
+// libghostty-vt io.h: synchronous writer shared by paste and formatter.
+#[repr(C)]
+struct Writer {
+    write: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool,
+    userdata: *mut c_void,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -76,6 +87,12 @@ pub(crate) struct Terminal {
     receiver: NonNull<Receiver>,
     size: Size,
     render: Option<render::Render>,
+    gesture: Option<selection::Gesture>,
+    selection_screens: u8, // A selection may exist on the primary/alternate screen (bits 0 and 1).
+    mouse_encoder: Option<pointer::MouseEncoder>,
+    mouse_mode: pointer::MouseMode,
+    mouse_buttons: [Option<pointer::Owner>; 3],
+    scroll_remainder: f64,
 }
 
 // SAFETY: Ghostty has no thread affinity; callbacks run synchronously and
@@ -107,6 +124,12 @@ impl Terminal {
             receiver,
             size,
             render: None,
+            gesture: None,
+            selection_screens: 0,
+            mouse_encoder: None,
+            mouse_mode: pointer::MouseMode::default(),
+            mouse_buttons: [None; 3],
+            scroll_remainder: 0.0,
         };
         // SAFETY: the terminal owns both allocations, freeing the engine first.
         unsafe { effects::install(handle.as_ptr(), receiver.as_ptr()) }.then_some(())?;
@@ -118,6 +141,7 @@ impl Terminal {
     pub(super) fn write(&mut self, bytes: &[u8]) {
         // SAFETY: live exclusive handle; the input is borrowed only for this call.
         unsafe { ghostty_terminal_vt_write(self.handle.as_ptr(), bytes.as_ptr(), bytes.len()) }
+        self.refresh_mouse_mode();
     }
 
     fn receiver(&mut self) -> &mut Receiver {
@@ -152,6 +176,15 @@ impl Terminal {
         }
         self.size = size;
         true
+    }
+
+    fn alternate_screen(&self) -> bool {
+        let mut screen = 0i32;
+        // SAFETY: DATA_ACTIVE_SCREEN (6) writes its C enum to writable storage.
+        let status = unsafe {
+            ghostty_terminal_get(self.handle.as_ptr(), 6, ptr::from_mut(&mut screen).cast())
+        };
+        status == SUCCESS && screen == 1
     }
 
     pub(crate) fn screen_text(&self) -> Option<String> {
@@ -248,6 +281,7 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        drop(self.gesture.take()); // Releases tracked refs while the terminal is live.
         // SAFETY: sole owner of the handle and stable callback allocation.
         // Destruction of the engine precedes reclaiming its userdata.
         unsafe {

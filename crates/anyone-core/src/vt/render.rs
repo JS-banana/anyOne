@@ -1,15 +1,14 @@
 //! libghostty-vt 1.0.2 render.h/style.h bindings and dense host-side frame cache.
-use super::{Handle, OUT_OF_SPACE, SUCCESS, Size, Terminal, ghostty_cell_get};
+use super::{Handle, NO_VALUE, OUT_OF_SPACE, SUCCESS, Size, Terminal, ghostty_cell_get};
 use crate::ffi::AnyoneText;
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 pub(crate) const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
-const NO_VALUE: c_int = -4;
 const FULL: c_int = 2;
 const INVERSE: u16 = 1 << 4; // Ghostty style flag, resolved before export.
 pub const ANYONE_CELL_BOLD: u16 = 1 << 0;
@@ -22,7 +21,7 @@ pub const ANYONE_CELL_UNDERLINE_SHIFT: u16 = 8;
 pub const ANYONE_CELL_UNDERLINE_MASK: u16 = 7 << ANYONE_CELL_UNDERLINE_SHIFT;
 pub const ANYONE_CELL_WIDE: u16 = 1 << 11;
 pub const ANYONE_CELL_SPACER: u16 = 1 << 12;
-pub const ANYONE_CELL_SELECTED: u16 = 1 << 13; // Reserved for M1-c.
+pub const ANYONE_CELL_SELECTED: u16 = 1 << 13;
 const STYLE_MASK: u16 = ANYONE_CELL_BOLD
     | ANYONE_CELL_ITALIC
     | ANYONE_CELL_FAINT
@@ -41,7 +40,8 @@ pub struct AnyoneRenderCell {
     pub foreground: u32,
     pub background: u32,
     /// ANYONE_CELL_* bits; underline values: 0 none, 1 single, 2 double,
-    /// 3 curly, 4 dotted, 5 dashed. SELECTED is reserved and currently unset.
+    /// 3 curly, 4 dotted, 5 dashed. SELECTED uses the frame selection
+    /// background; the foreground is already corrected for low contrast.
     pub flags: u16,
     pub reserved: u16,
 }
@@ -76,6 +76,7 @@ pub struct AnyoneFrame {
     pub cursor: AnyoneRenderCursor,
     pub foreground: u32,
     pub background: u32,
+    pub selection_background: u32,
     pub generation: u64,
     /// Borrowed, along with each text, until the next render call for this
     /// ID, explicit session close, or runtime free, whichever occurs first.
@@ -204,6 +205,13 @@ impl Atlas {
 }
 
 #[repr(C)]
+struct RowSelection {
+    size: usize,
+    start_x: u16,
+    end_x: u16,
+}
+
+#[repr(C)]
 struct Cursor {
     size: usize,
     in_viewport: bool,
@@ -215,6 +223,9 @@ struct Cursor {
     password: bool,
     style: c_int,
 }
+
+// Host theme accent, alongside the foreground/background resolved by the VT.
+const SELECTION_BACKGROUND: u32 = u32::from_le_bytes([46, 67, 110, 255]);
 
 #[repr(C)]
 struct Colors {
@@ -255,6 +266,22 @@ fn output<T>(value: &mut T) -> *mut c_void {
 }
 fn rgba([r, g, b]: [u8; 3]) -> u32 {
     u32::from_le_bytes([r, g, b, 255])
+}
+
+fn luminance(color: u32) -> f32 {
+    // Linearize sRGB once, without heap storage or powf in the cell loop.
+    static LINEAR: LazyLock<[f32; 256]> = LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let x = i as f32 / 255.0;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    let [r, g, b, _] = color.to_le_bytes();
+    0.2126 * LINEAR[r as usize] + 0.7152 * LINEAR[g as usize] + 0.0722 * LINEAR[b as usize]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -311,6 +338,7 @@ impl Render {
         &mut self,
         terminal: Handle,
         size: Size,
+        has_selection: bool,
         atlas: &mut Atlas,
         cells: &mut [MaybeUninit<AnyoneRenderCell>],
         out: &mut AnyoneFrame,
@@ -375,6 +403,7 @@ impl Render {
         out.cursor = key.cursor;
         out.foreground = key.fg;
         out.background = key.bg;
+        out.selection_background = SELECTION_BACKGROUND;
         out.generation = key.generation;
         if dirty == 0 && last == Some(key) {
             self.last = last;
@@ -402,12 +431,54 @@ impl Render {
                 } {
                     let mut row_cells = self.cells;
                     check(ghostty_render_state_row_get(row, 3, output(&mut row_cells)))?;
+                    let mut selection = RowSelection {
+                        size: size_of::<RowSelection>(),
+                        start_x: 0,
+                        end_x: 0,
+                    };
+                    let mut selected = if has_selection {
+                        match ghostty_render_state_row_get(row, 4, output(&mut selection)) {
+                            SUCCESS => {
+                                usize::from(selection.start_x).min(width)
+                                    ..(usize::from(selection.end_x) + 1).min(width)
+                            }
+                            NO_VALUE => 0..0,
+                            _ => return Err(AnyoneRenderError),
+                        }
+                    } else {
+                        0..0
+                    };
                     let start = usize::from(y) * width;
-                    for target in &mut self.cache[start..start + width] {
+                    let cached = &mut self.cache[start..start + width];
+                    for target in &mut *cached {
                         if !ghostty_render_state_row_cells_next(row_cells) {
                             return Err(AnyoneRenderError);
                         }
                         *target = read_cell(row_cells, key, atlas, &mut self.scratch)?;
+                    }
+                    if !selected.is_empty() {
+                        // Engine ranges are cell-based but a wide glyph is
+                        // drawn in two cells. Do not highlight half a glyph.
+                        let is_wide_tail = |col: usize| {
+                            col > 0
+                                && col < width
+                                && cached[col].flags & ANYONE_CELL_SPACER != 0
+                                && cached[col - 1].flags & ANYONE_CELL_WIDE != 0
+                        };
+                        selected.start -= usize::from(is_wide_tail(selected.start));
+                        selected.end += usize::from(is_wide_tail(selected.end));
+                        let bg = luminance(SELECTION_BACKGROUND);
+                        for cell in &mut cached[selected] {
+                            cell.flags |= ANYONE_CELL_SELECTED;
+                            if cell.foreground != key.fg {
+                                let fg = luminance(cell.foreground);
+                                // A 2.25:1 floor catches dark/SGR 7 ink on the
+                                // selection blue without erasing bright ANSI red.
+                                if fg.max(bg) + 0.05 < 2.25 * (fg.min(bg) + 0.05) {
+                                    cell.foreground = key.fg;
+                                }
+                            }
+                        }
                     }
                     if rebuild {
                         y += 1;
@@ -577,11 +648,19 @@ impl Terminal {
             self.render = Some(render);
         }
         let checkpoint = (atlas.next, atlas.pending.len());
+        let has_selection = self.has_render_selection();
         let result = self
             .render
             .as_mut()
             .unwrap()
-            .frame(self.handle.as_ptr(), self.size, atlas, cells, out)
+            .frame(
+                self.handle.as_ptr(),
+                self.size,
+                has_selection,
+                atlas,
+                cells,
+                out,
+            )
             .unwrap_or_else(|result| result);
         if result == AnyoneRenderError {
             atlas.rollback(checkpoint.0, checkpoint.1);

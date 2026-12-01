@@ -174,6 +174,144 @@ fn frame_protocol_tracks_cursor_size_theme_and_dirty_cells() {
 }
 
 #[test]
+fn selection_marks_cells_and_invalidates_the_frame_without_output() {
+    let mut term = Terminal::new(8, 2).unwrap();
+    term.write("a中文 b".as_bytes());
+    let mut atlas = atlas();
+    let mut cells = [MaybeUninit::uninit(); 16];
+    let frame = AnyoneFrame::default;
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut frame()),
+        AnyoneDrawn
+    );
+    let original = initialized(&cells);
+    assert!(term.select_all());
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut frame()),
+        AnyoneDrawn
+    );
+    for (x, (current, old)) in initialized(&cells).into_iter().zip(&original).enumerate() {
+        let selected = if x < 7 { ANYONE_CELL_SELECTED } else { 0 };
+        assert_eq!(
+            current,
+            AnyoneRenderCell {
+                flags: old.flags | selected,
+                ..*old
+            },
+            "cell {x}"
+        );
+    }
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut frame()),
+        AnyoneUnchanged
+    );
+    assert!(term.clear_selection());
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut frame()),
+        AnyoneDrawn
+    );
+    assert_eq!(initialized(&cells), original);
+}
+
+#[test]
+fn selection_hint_tracks_active_screen_and_engine_reset() {
+    let mut t = Terminal::new(12, 2).unwrap();
+    t.write(b"primary");
+    assert!(t.select_all());
+    assert!(t.has_render_selection());
+    t.write(b"\x1b[?1049halternate");
+    assert!(!t.has_render_selection());
+    assert!(t.select_all());
+    assert!(t.clear_selection());
+    t.write(b"\x1b[?1049l");
+    // 1049 restores the screen contents but this engine drops the selection.
+    assert!(!t.has_render_selection());
+    assert_eq!(t.selection_screens, 0);
+    assert!(t.select_all());
+    assert_eq!(t.selection_text().unwrap(), "primary");
+    t.write(b"\x1bc");
+    assert!(!t.has_render_selection());
+    assert_eq!(t.selection_screens, 0);
+}
+
+#[test]
+fn selection_at_a_wide_boundary_colors_both_halves() {
+    use crate::ffi::*;
+    let mut t = Terminal::new(8, 2).unwrap();
+    t.write("abc中z".as_bytes());
+    assert!(t.select_all());
+    assert!(
+        t.mouse(
+            AnyoneMouseEvent {
+                action: ANYONE_MOUSE_PRESS,
+                button: ANYONE_MOUSE_LEFT,
+                x_px: 25.0,
+                y_px: 5.0,
+                modifiers: ANYONE_MOD_SHIFT,
+                click_count: 1,
+            },
+            true
+        )
+        .1
+    );
+    assert_eq!(t.selection_text().unwrap(), "abc中");
+    let mut cells = [MaybeUninit::uninit(); 16];
+    assert_eq!(
+        t.render_frame(&mut atlas(), &mut cells, &mut AnyoneFrame::default()),
+        AnyoneDrawn
+    );
+    let cells = initialized(&cells);
+    assert!(
+        cells[..5]
+            .iter()
+            .all(|c| c.flags & ANYONE_CELL_SELECTED != 0)
+    );
+    assert_eq!(cells[5].flags & ANYONE_CELL_SELECTED, 0);
+}
+
+#[test]
+fn new_output_does_not_move_a_scrolled_viewport_or_show_its_cursor() {
+    use crate::vt::pointer::Scroll;
+    let mut t = Terminal::new(10, 2).unwrap();
+    let mut atlas = atlas();
+    let mut cells = [MaybeUninit::uninit(); 20];
+    let mut frame = AnyoneFrame::default();
+    t.write(b"A\r\nB\r\nC\r\nD\r\nE");
+    assert_eq!(
+        t.render_frame(&mut atlas, &mut cells, &mut frame),
+        AnyoneDrawn
+    );
+    assert!(frame.cursor.visible);
+    let request = Scroll {
+        lines: 2.0,
+        x_px: 0.0,
+        y_px: 0.0,
+        modifiers: 0,
+    };
+    assert_eq!(t.scroll(request, true), (vec![], true));
+    assert_eq!(
+        t.render_frame(&mut atlas, &mut cells, &mut frame),
+        AnyoneDrawn
+    );
+    assert_eq!(t.screen_text().unwrap(), "B\nC");
+    assert!(!frame.cursor.visible);
+    let before = initialized(&cells);
+    t.write(b"\r\nF");
+    assert_eq!(t.screen_text().unwrap(), "B\nC");
+    let result = t.render_frame(&mut atlas, &mut cells, &mut frame);
+    assert!(matches!(result, AnyoneDrawn | AnyoneUnchanged));
+    assert!(!frame.cursor.visible);
+    assert_eq!(initialized(&cells), before);
+    assert!(t.reset_input_view());
+    assert_eq!(
+        t.render_frame(&mut atlas, &mut cells, &mut frame),
+        AnyoneDrawn
+    );
+    assert_eq!(t.screen_text().unwrap(), "E\nF");
+    assert!(frame.cursor.visible);
+}
+
+#[test]
 fn frame_respects_sync_hold_and_timeout() {
     let mut term = Terminal::new(4, 2).unwrap();
     let mut atlas = atlas();
@@ -338,11 +476,19 @@ fn no_frame_allocations_with_warm_grid_and_atlas() {
     let text = "\x1b[H\x1b[1;3;38;5;22mA中A\x1b[0m";
     term.write(text.as_bytes());
     assert_eq!(draw(&mut term), (AnyoneDrawn, 2));
-    for (bytes, expected) in [
-        (b"".as_slice(), AnyoneUnchanged),
-        (text.as_bytes(), AnyoneDrawn),
-        (b"\x1b[?25l", AnyoneDrawn),
+    let selected = |term: &mut Terminal| {
+        assert!(term.select_all());
+    };
+    for (bytes, change_selection, expected) in [
+        (b"".as_slice(), false, AnyoneUnchanged),
+        (text.as_bytes(), false, AnyoneDrawn),
+        (b"\x1b[?25l", false, AnyoneDrawn),
+        (b"", true, AnyoneDrawn),
+        (text.as_bytes(), false, AnyoneDrawn),
     ] {
+        if change_selection {
+            selected(&mut term);
+        }
         term.write(bytes);
         ALLOCS.set(Some(0));
         let actual = draw(&mut term);
