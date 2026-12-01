@@ -1,11 +1,27 @@
-//! Launch and recovery specifications only. This module never spawns processes.
+//! Agent launch/recovery specifications and read-only session metadata.
+//! This module never spawns processes or writes vendor data.
+
+mod identity;
+pub use identity::{VendorSession, probe_vendor_session, scan_vendor_session};
 
 use crate::{env, store::Session};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+const MAX_TRANSCRIPT_LINE: usize = 1024 * 1024;
+
+fn open_transcript(path: &Path) -> Option<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentKind {
