@@ -50,7 +50,7 @@ impl Receiver {
 pub(super) struct Cursor {
     pub uuid: Uuid,
     pub next: u64,
-    exit_sent: bool,
+    pub exit_sent: bool,
 }
 
 pub(super) struct Client {

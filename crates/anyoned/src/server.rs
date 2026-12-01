@@ -326,10 +326,21 @@ impl Server<'_> {
                 let client = self.clients.get_mut(&owner).unwrap();
                 // There may still be an in-flight frame; finish it before the
                 // control event so the next frame starts at a valid boundary.
-                let next = client.cursors.iter().find(|c| c.uuid == uuid).unwrap().next;
-                let message = if next < s.ring.head() {
-                    Some(Message::Lagged { uuid, at: next })
+                let cursor = client.cursors.iter().find(|c| c.uuid == uuid).unwrap();
+                let message = if cursor.next < s.ring.head() {
+                    Some(Message::Lagged {
+                        uuid,
+                        at: cursor.next,
+                    })
                 } else if progress.remove {
+                    // Explicit close cannot keep the ring alive for a stalled
+                    // client. Report exit if all its output has been staged.
+                    if cursor.next == s.ring.tail()
+                        && !cursor.exit_sent
+                        && let Some(exit) = s.exit
+                    {
+                        client.enqueue(Message::Exit { uuid, exit });
+                    }
                     Some(Message::Detached { uuid })
                 } else {
                     None
