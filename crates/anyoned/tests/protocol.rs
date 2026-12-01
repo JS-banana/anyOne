@@ -203,6 +203,10 @@ fn frozen_layouts_and_malformed_inputs() {
         response.encode().unwrap(),
         b"\x16\0\0\0\x81\x01\x02\x03\x04\x01\0\0\0\x01\0\0\0d\x1f\0\0\0\x02\0\0\0"
     );
+    let mut extended_response = response.encode().unwrap();
+    extended_response[0] += 2;
+    extended_response.extend_from_slice(&[0xff, 0x00]);
+    assert_eq!(Message::decode(&extended_response).unwrap(), response);
     let shutdown = Request::Shutdown { request_id: ID }.encode().unwrap();
     assert_eq!(&shutdown, b"\x05\0\0\0\x0a\x01\x02\x03\x04");
     for invalid in [

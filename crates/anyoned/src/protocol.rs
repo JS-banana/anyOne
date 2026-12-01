@@ -129,7 +129,7 @@ frames! { Request, |tag| tag == 0x01;
     0x0a => Shutdown { request_id: u32 } = 0x0a,
 }
 
-frames! { Message, |_| false;
+frames! { Message, |tag| tag == 0x81;
     0x81 => Hello { request_id: u32, protocol: u32, daemon_version: String,
                     pid: i32, alive_sessions: u32 } = 0x81,
     0x82 => Ok { request_id: u32 } = 0x82,
