@@ -49,8 +49,9 @@ private let onTerminalEvent:
     Unmanaged<TerminalEvents>.fromOpaque(ctx).takeUnretainedValue().receive(event.pointee)
   }
 
-// The runtime joins before releasing the callback context.
-final class TerminalRuntime {
+// Rust synchronizes calls on the live handle. ARC keeps it alive through
+// concurrent calls, and its final release joins before dropping the callback.
+final class TerminalRuntime: @unchecked Sendable {
   // Exclusive ownership transferred to the release closure at deinit.
   private struct Release: @unchecked Sendable {
     let raw: OpaquePointer
@@ -91,11 +92,13 @@ final class TerminalRuntime {
     return id
   }
 
-  func spawn(_ argv: [String], grid: TerminalGrid, metrics: CellMetrics) throws -> UInt64 {
-    guard let home = ProcessInfo.processInfo.environment["HOME"], home.hasPrefix("/") else {
-      throw TerminalSessionError.spawn
-    }
-    let args = (argv + [home]).map { Array($0.utf8) }
+  func spawn(_ argv: [String], cwd: String?, grid: TerminalGrid, metrics: CellMetrics) throws
+    -> UInt64
+  {
+    guard let directory = cwd ?? ProcessInfo.processInfo.environment["HOME"],
+      directory.hasPrefix("/")
+    else { throw TerminalSessionError.spawn }
+    let args = (argv + [directory]).map { Array($0.utf8) }
     let result = args.flatMap { $0 }.withUnsafeBufferPointer { bytes in
       var offset = 0
       let args = args.map { arg in
@@ -112,6 +115,26 @@ final class TerminalRuntime {
     }
     guard result.id != 0 else { throw TerminalSessionError.spawn }
     return result.id
+  }
+}
+
+struct TerminalInputSession: Sendable {
+  // The render worker owns the runtime. Input borrows it only for the call,
+  // so a readiness callback on main cannot delay joining IO at shutdown.
+  private(set) weak var runtime: TerminalRuntime?
+  let id: UInt64
+
+  func send(_ event: TerminalInputEvent) {
+    guard let runtime else { return }
+    defer { withExtendedLifetime(runtime) {} }
+    switch event {
+    case .key(let key):
+      _ = key.withEvent { anyone_session_key(runtime.raw, id, &$0) }
+    case .text(let text):
+      _ = withTerminalText(text) { anyone_session_text(runtime.raw, id, $0) }
+    case .focus(let focused):
+      _ = anyone_session_focus(runtime.raw, id, focused)
+    }
   }
 }
 

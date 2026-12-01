@@ -9,6 +9,32 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#define ANYONE_KEY_RELEASE 0
+
+#define ANYONE_KEY_PRESS 1
+
+#define ANYONE_KEY_REPEAT 2
+
+/**
+ * Maximum size of an IME commit that may be copied on the main thread.
+ */
+#define ANYONE_IME_MAIN_LIMIT 4096
+
+#define ANYONE_MOD_SHIFT (1 << 0)
+
+#define ANYONE_MOD_CONTROL (1 << 1)
+
+#define ANYONE_MOD_OPTION (1 << 2)
+
+#define ANYONE_MOD_COMMAND (1 << 3)
+
+#define ANYONE_MOD_CAPS_LOCK (1 << 4)
+
+/**
+ * Active Option side: right if set, left if clear. Ignored without Option.
+ */
+#define ANYONE_MOD_RIGHT_OPTION (1 << 8)
+
 #define ANYONE_CELL_BOLD (1 << 0)
 
 #define ANYONE_CELL_ITALIC (1 << 1)
@@ -74,6 +100,7 @@ enum AnyoneStatus
   AnyoneStopped = 5,
   AnyoneWouldBlock = 6,
   AnyoneSystemError = 7,
+  AnyoneUnsafe = 8,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;
@@ -207,6 +234,30 @@ typedef struct {
   uint16_t cell_width_px;
   uint16_t cell_height_px;
 } AnyoneSpawnSpec;
+
+typedef struct {
+  /**
+   * One of ANYONE_KEY_PRESS, ANYONE_KEY_REPEAT, ANYONE_KEY_RELEASE.
+   */
+  uint32_t action;
+  /**
+   * macOS virtual key code, independent of the keyboard layout.
+   */
+  uint16_t key_code;
+  /**
+   * Combination of ANYONE_MOD_* bits.
+   */
+  uint16_t modifiers;
+  /**
+   * Printable layout text before Ctrl/Option/Command transforms; empty for function keys.
+   */
+  AnyoneText text;
+  /**
+   * Layout text without any modifiers, used for the unshifted Unicode code point.
+   */
+  AnyoneText unmodified;
+  bool composing;
+} AnyoneKeyEvent;
 
 typedef struct {
   AnyoneStatus status;
@@ -365,6 +416,79 @@ AnyoneStatus anyone_session_write(const AnyoneRuntime *rt,
                                   uint64_t id,
                                   const uint8_t *bytes,
                                   size_t len);
+
+/**
+ * Queues a key for encoding on the IO thread using its current VT modes.
+ * Copies input before returning. Each text range is limited to 64 bytes.
+ * Success means queued; a key can produce no bytes (e.g. legacy release).
+ *
+ * # Safety
+ * Pass a live runtime or NULL. key and both nonempty text ranges must be
+ * readable for the call. NULL key is rejected.
+ */
+AnyoneStatus anyone_session_key(const AnyoneRuntime *rt, uint64_t id, const AnyoneKeyEvent *key);
+
+/**
+ * Queues IME-committed UTF-8, without a physical key. Copies before returning.
+ * On the main thread, commits larger than ANYONE_IME_MAIN_LIMIT return
+ * AnyoneWouldBlock. From other threads they share the 8 MiB write limit.
+ *
+ * # Safety
+ * Pass a live runtime or NULL and a readable range for nonempty text.
+ */
+AnyoneStatus anyone_session_text(const AnyoneRuntime *rt, uint64_t id, AnyoneText text);
+
+/**
+ * Queues a focus change. The IO thread only reports it in DEC mode 1004.
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+AnyoneStatus anyone_session_focus(const AnyoneRuntime *rt, uint64_t id, bool focused);
+
+/**
+ * Blocking: do not call on the main thread. From an IO callback returns
+ * AnyoneWouldBlock. Waits for encoding and queueing, not PTY consumption.
+ * Uses the terminal's bracketed paste mode and requires confirmation for ESC.
+ * AnyoneUnsafe means nothing was queued; set allow_unsafe only to retry the
+ * same payload after confirmation.
+ * The write limit is 8 MiB including framing and already pending writes.
+ *
+ * # Safety
+ * Pass a live runtime or NULL and a readable range for nonempty UTF-8 text.
+ */
+AnyoneStatus anyone_session_paste(const AnyoneRuntime *rt,
+                                  uint64_t id,
+                                  AnyoneText text,
+                                  bool allow_unsafe);
+
+/**
+ * Blocking: do not call on the main thread. Like anyone_session_paste with
+ * allow_unsafe=false, but first joins POSIX shell arguments with single spaces.
+ * Paths starting with '-' are prefixed with './'. ASCII letters, digits and
+ * '_./-' can go unquoted; otherwise single-quote and escape embedded quotes.
+ * Rejects empty paths and NUL. Does not open or resolve paths.
+ *
+ * # Safety
+ * Pass a live runtime or NULL, a readable array of count AnyoneText entries
+ * and readable UTF-8 byte ranges for each nonempty entry.
+ */
+AnyoneStatus anyone_session_paste_paths(const AnyoneRuntime *rt,
+                                        uint64_t id,
+                                        const AnyoneText *paths,
+                                        size_t count);
+
+/**
+ * Blocking: do not call on the main thread. Same as anyone_session_paste_paths,
+ * but only for retrying the same paths after AnyoneUnsafe and user confirmation.
+ *
+ * # Safety
+ * Same as anyone_session_paste_paths.
+ */
+AnyoneStatus anyone_session_paste_paths_confirmed(const AnyoneRuntime *rt,
+                                                  uint64_t id,
+                                                  const AnyoneText *paths,
+                                                  size_t count);
 
 /**
  * Queues a size update. Grid and cell dimensions must be nonzero; total pixel

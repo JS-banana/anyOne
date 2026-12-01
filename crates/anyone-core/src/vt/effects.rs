@@ -41,6 +41,9 @@ pub(crate) struct Effects {
 pub(super) struct Receiver {
     pub size: Size,
     effects: Effects,
+    // While terminal_paste runs, WRITE_PTY belongs to that mailbox command,
+    // not to VT-generated replies that enter at the end of the mailbox.
+    pub(super) paste_output: Option<Vec<u8>>,
     held: bool,
     held_since: Option<Instant>,
     pub(super) hold_timed_out: bool,
@@ -58,6 +61,7 @@ impl Receiver {
         Self {
             size,
             effects: Effects::default(),
+            paste_output: None,
             held: false,
             held_since: None,
             hold_timed_out: false,
@@ -204,9 +208,12 @@ extern "C" fn write_pty(_: Handle, data: *mut c_void, ptr: *const u8, len: usize
     callback(data, (), |r| {
         if len != 0 {
             // SAFETY: Ghostty supplies a nonempty borrowed slice for this call.
-            r.effects
-                .replies
-                .push(unsafe { slice::from_raw_parts(ptr, len) }.to_vec());
+            let bytes = unsafe { slice::from_raw_parts(ptr, len) };
+            if let Some(paste) = &mut r.paste_output {
+                paste.extend_from_slice(bytes);
+            } else {
+                r.effects.replies.push(bytes.to_vec());
+            }
         }
     });
 }

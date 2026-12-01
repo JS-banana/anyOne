@@ -92,7 +92,7 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 - 使用 AppKit：`NSSplitViewController`（左栏 | 终端），加一条顶栏。SwiftUI 只用在侧栏、顶栏、设置这类不受帧率约束的视图里。
 - `TerminalView`：`NSView` + `CAMetalLayer`，实现 `NSTextInputClient`。
   - 中文输入法的预编辑文字绘制在光标处，候选窗跟随 `firstRect`；
-  - `performKeyEquivalent` 先截取应用级快捷键，其余按键交给核心的键盘编码器。编码器每次先从终端同步当前模式（应用光标键、Kitty 键盘协议、modifyOtherKeys），再套用预设里的 Option-as-Alt（同步会把它清掉），编码后写入 PTY。实测四家都会开启增强键盘：claude 和 agy 同时开 kitty flags=5 与 modifyOtherKeys=2，pi 和 codex 开 kitty flags=7（S2）。引擎在 legacy 模式下的 `Shift+Enter` 是 `CSI 27;2;13~`，不是 `\r`（S1），M1 用真实 CLI 验收；
+  - `performKeyEquivalent` 先截取应用级快捷键，其余按键交给核心的键盘编码器。编码器每次先从终端同步当前模式（应用光标键、Kitty 键盘协议、modifyOtherKeys），再套用预设里的 Option-as-Alt（同步会把它清掉；默认值为 true，见 05 D-17），编码后写入 PTY。实测四家都会开启增强键盘：claude 和 agy 同时开 kitty flags=5 与 modifyOtherKeys=2，pi 和 codex 开 kitty flags=7（S2）。引擎在 legacy 模式下的 `Shift+Enter` 是 `CSI 27;2;13~`，不是 `\r`（S1），M1 用真实 CLI 验收；
   - 必须正确处理：`Shift+Enter`、`⌥+Enter`、`Esc`、`Ctrl+C/O`、方向键、触控板惯性滚动，以及 TUI 开启鼠标上报时的鼠标事件；claude 和 codex 开启了焦点上报（1004），窗口和会话切换时要发焦点进出事件。
 - **粘贴**：
   - 文本走引擎的粘贴编码，它会按 bracketed paste 模式包裹。引擎判为不安全的粘贴（未开 2004 时含换行、内容里夹带 ESC）默认拒绝，由宿主弹出确认后再重试；确认后夹带的 ESC 会被替换成空格（S1）；

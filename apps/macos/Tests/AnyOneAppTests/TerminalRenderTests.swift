@@ -7,6 +7,40 @@ import Testing
 @testable import AnyOneApp
 
 struct TerminalRenderTests {
+  @Test func sixteenConcurrentFontInitializationsFinishWithinTenSeconds() async {
+    let workers = 16
+    let finished = await withCheckedContinuation { continuation in
+      DispatchQueue.global(qos: .utility).async {
+        let deadline = DispatchTime.now() + .seconds(10)
+        let ready = DispatchSemaphore(value: 0)
+        let start = DispatchGroup()
+        let done = DispatchGroup()
+        start.enter()
+        for i in 0..<workers {
+          done.enter()
+          Thread.detachNewThread {
+            ready.signal()
+            start.wait()
+            _ = TerminalFonts(scale: i.isMultiple(of: 2) ? 1 : 2)
+            done.leave()
+          }
+        }
+        var allReady = true
+        for _ in 0..<workers {
+          if ready.wait(timeout: deadline) == .timedOut {
+            allReady = false
+            break
+          }
+        }
+        start.leave()
+        continuation.resume(returning: allReady && done.wait(timeout: deadline) == .success)
+      }
+    }
+    // A synchronous fontd call cannot be cancelled. If it hangs, other tests
+    // can also be waiting for the same cache, so fail the test host promptly.
+    guard finished else { fatalError("16 concurrent font initializations exceeded 10 seconds") }
+  }
+
   @Test func convertsPointMetricsAndGridToWholePixels() {
     let metrics = CellMetrics(
       advance: 8.1, pointSize: 14, ascent: 10.5, descent: 2.2, leading: 1,
@@ -126,6 +160,58 @@ struct TerminalRenderTests {
         case .idle(blinking: false) = try frame(false, false)
       else {
         Issue.record("Expected idle frames between cursor composition changes")
+        return
+      }
+    }.value
+  }
+
+  @Test func preeditSuppressesTheBlockCursorAndUsesItsCellBackground() async throws {
+    try await Task.detached {
+      let fonts = TerminalFonts(scale: 2)
+      let grid = TerminalGrid(cols: 4, rows: 2)
+      let runtime = try TerminalRuntime()
+      let bytes = Data("\u{1b}[2;1H\u{1b}[48;2;34;50;68m  \u{1b}[0m\u{1b}[2;2H\u{1b}[2 q".utf8)
+      let id = try runtime.replay(bytes, grid: grid, metrics: fonts.metrics)
+      let renderer = try TerminalRenderer()
+      let normal = try renderer.image(runtime: runtime.raw, id: id, grid: grid, fonts: fonts)
+      let hidden = try renderer.image(
+        runtime: runtime.raw, id: id, grid: grid, fonts: fonts, suppressCursor: true)
+      let m = fonts.metrics
+      let x = m.inset.x + m.width
+      let y = m.inset.y + m.height
+      let a = try #require(normal.dataProvider?.data) as Data
+      let b = try #require(hidden.dataProvider?.data) as Data
+      for row in y..<(y + m.height) {
+        for col in x..<(x + m.width) {
+          let i = row * normal.bytesPerRow + col * 4
+          #expect(Array(b[i..<(i + 4)]) == [68, 50, 34, 255])
+          #expect(a[i..<(i + 4)] != b[i..<(i + 4)])
+        }
+      }
+
+      let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: TerminalRenderer.pixelFormat, width: normal.width, height: normal.height,
+        mipmapped: false)
+      descriptor.usage = .renderTarget
+      let texture = try #require(renderer.device.makeTexture(descriptor: descriptor))
+      let result = try renderer.draw(
+        runtime: runtime.raw, id: id, grid: grid, fonts: fonts,
+        focused: true, blinkPhase: false, suppressCursor: true, force: true
+      ) {
+        TerminalRenderer.Surface(texture: texture)
+      }
+      guard case .presented(let cursor) = result else {
+        Issue.record("Missing cursor geometry on the composed frame")
+        return
+      }
+      #expect(cursor.background == 0xff44_3222)
+      guard
+        case .idle(blinking: false) = try renderer.draw(
+          runtime: runtime.raw, id: id,
+          grid: grid, fonts: fonts, focused: true, blinkPhase: true, suppressCursor: true,
+          surface: { nil })
+      else {
+        Issue.record("The cursor must not blink during composition")
         return
       }
     }.value

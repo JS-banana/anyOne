@@ -13,6 +13,7 @@ use crate::{
     vt::{
         AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, Atlas, Effects, HOLD_LIMIT,
         Notification, ProgramStatus, Terminal,
+        input::{KEY_RESERVATION, KeyEncoder, KeyEvent, PASTE_FRAMING, PasteError},
     },
 };
 use kqueue::{Queue, event};
@@ -26,8 +27,9 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 const IO_BUDGET: usize = 64 * 1024;
-const WRITE_LIMIT: usize = 8 * 1024 * 1024;
-const DIRTY_DELAY: Duration = Duration::from_millis(4);
+pub(crate) const WRITE_LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) const PASTE_TEXT_LIMIT: usize = WRITE_LIMIT - PASTE_FRAMING;
+const DIRTY_INTERVAL: Duration = Duration::from_millis(4);
 const SUMMARY_INTERVAL: Duration = Duration::from_millis(250);
 const REAP_RETRY: Duration = Duration::from_millis(1);
 
@@ -46,6 +48,7 @@ pub(crate) enum Error {
     Stopped,
     WouldBlock,
     System,
+    Unsafe,
 }
 
 pub(crate) struct Spawn {
@@ -108,9 +111,28 @@ enum Command {
     Spawn(SpawnCommand, Size, mpsc::SyncSender<Result<Spawned, Error>>),
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
     Write(u64, Vec<u8>),
+    Input(u64, Input),
     Resize(u64, Size),
     Visible(u64, bool),
     Close(u64),
+}
+
+enum Input {
+    Key(KeyEvent),
+    Text(String),
+    Focus(bool),
+    Paste(String, bool, mpsc::SyncSender<Result<(), Error>>),
+}
+
+impl Input {
+    fn reserved(&self) -> usize {
+        match self {
+            Self::Key(_) => KEY_RESERVATION,
+            Self::Text(text) => text.len(),
+            Self::Focus(_) => 3,
+            Self::Paste(text, ..) => text.len() + PASTE_FRAMING,
+        }
+    }
 }
 
 pub(crate) struct Runtime {
@@ -201,17 +223,51 @@ impl Runtime {
     }
 
     pub fn write(&self, id: u64, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() > WRITE_LIMIT {
+            return Err(Error::QueueFull);
+        }
+        // Do not copy large writes under the mailbox lock shared by key input.
+        let bytes = bytes.to_vec();
+        self.submit_write(id, bytes.len(), Command::Write(id, bytes))
+    }
+
+    pub fn key(&self, id: u64, key: KeyEvent) -> Result<(), Error> {
+        self.submit_input(id, Input::Key(key))
+    }
+
+    pub fn text(&self, id: u64, text: String) -> Result<(), Error> {
+        self.submit_input(id, Input::Text(text))
+    }
+
+    pub fn focus(&self, id: u64, focused: bool) -> Result<(), Error> {
+        self.submit_input(id, Input::Focus(focused))
+    }
+
+    pub fn paste(&self, id: u64, text: String, allow_unsafe: bool) -> Result<(), Error> {
+        if self.on_worker() {
+            return Err(Error::WouldBlock);
+        }
+        let (send, recv) = mpsc::sync_channel(1);
+        self.submit_input(id, Input::Paste(text, allow_unsafe, send))?;
+        recv.recv().map_err(|_| Error::Stopped)?
+    }
+
+    fn submit_input(&self, id: u64, input: Input) -> Result<(), Error> {
+        self.submit_write(id, input.reserved(), Command::Input(id, input))
+    }
+
+    fn submit_write(&self, id: u64, reserve: usize, cmd: Command) -> Result<(), Error> {
         self.submit(|inbox| {
             let access = inbox.sessions.get_mut(&id).ok_or(Error::Unknown)?;
             if !access.writable {
                 return Err(Error::NotRunning);
             }
-            if bytes.len() > WRITE_LIMIT - access.pending {
+            if reserve > WRITE_LIMIT - access.pending {
                 return Err(Error::QueueFull);
             }
-            if !bytes.is_empty() {
-                access.pending += bytes.len();
-                inbox.commands.push_back(Command::Write(id, bytes.to_vec()));
+            if reserve != 0 {
+                access.pending += reserve;
+                inbox.commands.push_back(cmd);
             }
             Ok(())
         })
@@ -354,6 +410,7 @@ struct Session {
     close_due: Option<Instant>,
     visible: bool,
     dirty_due: Option<Instant>,
+    last_dirty: Option<Instant>,
     engine_hold: Option<Instant>,
     hold_due: Option<Instant>,
     summary: Summary,
@@ -387,6 +444,7 @@ impl Session {
             close_due: None,
             visible: false,
             dirty_due: None,
+            last_dirty: None,
             engine_hold: None,
             hold_due: None,
             summary: Summary::default(),
@@ -400,13 +458,13 @@ impl Session {
         if self.visible
             && self.hold_due.is_none()
             && self.closing.is_none()
-            && (immediate || self.dirty_due.is_none())
+            && (immediate || self.dirty_due.is_none_or(|pending| due < pending))
         {
             self.dirty_due = Some(due);
         }
     }
 
-    fn effects(&mut self, effects: Effects, now: Instant, updated: bool) {
+    fn effects(&mut self, effects: Effects, now: Instant, output: bool) {
         if effects.held_since != self.engine_hold {
             if let Some(start) = effects.held_since {
                 // Match the frame's deadline, even if feeding the rest of
@@ -418,8 +476,13 @@ impl Session {
             }
             self.engine_hold = effects.held_since;
         }
-        if updated {
-            self.dirty(now + DIRTY_DELAY, false);
+        if output {
+            // Wake on the leading edge after idle; coalesce the rest of a
+            // burst against the last callback, not the arrival of each read.
+            let due = self
+                .last_dirty
+                .map_or(now, |last| now.max(last + DIRTY_INTERVAL));
+            self.dirty(due, false);
         }
         let s = &mut self.summary;
         let changed = effects.status.is_some()
@@ -459,6 +522,39 @@ impl Session {
             access.writable = false;
             access.pending = 0;
         }
+    }
+
+    // Replace the command's reservation with the bytes actually queued.
+    fn encoded_write(
+        &mut self,
+        shared: &Shared,
+        id: u64,
+        reserved: usize,
+        bytes: Result<Vec<u8>, Error>,
+    ) -> Result<(), Error> {
+        let bytes = bytes.and_then(|bytes| {
+            // The pinned encoder never exceeds the kind's reservation. Do
+            // not queue a partial input if that changes in a future upgrade.
+            (bytes.len() <= reserved)
+                .then_some(bytes)
+                .ok_or(Error::System)
+        });
+        let len = bytes.as_ref().map_or(0, Vec::len);
+        if let Some(access) = shared.inbox.lock().unwrap().sessions.get_mut(&id) {
+            access.pending -= reserved - len;
+        }
+        self.queue_write(shared, id, bytes?)
+    }
+
+    fn queue_write(&mut self, shared: &Shared, id: u64, bytes: Vec<u8>) -> Result<(), Error> {
+        if !bytes.is_empty() {
+            self.writes.push_back(bytes);
+            if self.watch_writes(&shared.queue, id).is_err() {
+                self.fail(shared, id);
+                return Err(Error::System);
+            }
+        }
+        Ok(())
     }
 
     fn watch_writes(&mut self, queue: &Queue, id: u64) -> io::Result<()> {
@@ -546,7 +642,7 @@ impl Session {
         Ok(())
     }
 
-    fn apply_effects(&mut self, shared: &Shared, id: u64, mut effects: Effects, updated: bool) {
+    fn apply_effects(&mut self, shared: &Shared, id: u64, mut effects: Effects, output: bool) {
         if self.pty.is_none() {
             // Replay's WRITE_PTY replies are historical: never enqueue them.
             self.summary.dropped_replies = self
@@ -569,7 +665,7 @@ impl Session {
                 }
             }
         }
-        self.effects(effects, Instant::now(), updated);
+        self.effects(effects, Instant::now(), output);
     }
 
     fn flush(&mut self, shared: &Shared, id: u64) -> io::Result<()> {
@@ -626,7 +722,10 @@ impl Session {
         {
             return Err(error);
         }
-        self.apply_effects(shared, id, effects, true);
+        self.apply_effects(shared, id, effects, false);
+        // Keep the existing deferred resize wake. Actual output can still
+        // advance it without postponing an already scheduled wake.
+        self.dirty(Instant::now() + DIRTY_INTERVAL, false);
         Ok(())
     }
 
@@ -780,6 +879,7 @@ impl Session {
         }
         if self.dirty_due.is_some_and(|due| now >= due) {
             self.dirty_due = None;
+            self.last_dirty = Some(Instant::now());
             callback(id, Event::Dirty);
         }
         let mut summary_due = None;
@@ -827,6 +927,7 @@ struct Driver<'a> {
     callback: Callback,
     sessions: HashMap<u64, Session>,
     next_id: u64,
+    keys: Option<KeyEncoder>,
 }
 
 impl<'a> Driver<'a> {
@@ -836,6 +937,7 @@ impl<'a> Driver<'a> {
             callback,
             sessions: HashMap::new(),
             next_id: 1,
+            keys: KeyEncoder::new(),
         }
     }
 
@@ -942,6 +1044,7 @@ impl<'a> Driver<'a> {
                 }
             }
             let mut next = None;
+            let mut has_dirty_deadline = false;
             let mut drain_pending = false;
             self.sessions.retain(|&id, s| {
                 if s.pty.is_none() && s.summary.io_error {
@@ -950,12 +1053,17 @@ impl<'a> Driver<'a> {
                 s.service(self.shared, id, &mut input, Instant::now());
                 let (remove, deadline) = s.tick(id, &self.callback, Instant::now());
                 next = next.into_iter().chain(deadline).min();
+                has_dirty_deadline |= !remove && s.dirty_due.is_some();
                 drain_pending |= !remove && (s.needs_drain() || s.replay.is_some());
                 !remove
             });
             if stopping && self.sessions.is_empty() {
                 return Ok(());
             }
+            // Darwin's normal utility-QoS timer coalescing can turn a 4 ms
+            // visible echo wake into tens of ms. Keep the existing coalescing
+            // for other work when no visible render deadline is pending.
+            let next = next.map(|due| (due, has_dirty_deadline));
             if armed != next {
                 self.shared.queue.timer(next)?;
                 armed = next;
@@ -1000,6 +1108,59 @@ impl<'a> Driver<'a> {
         }
     }
 
+    fn input(&mut self, id: u64, input: Input, stopping: bool) {
+        let reserved = input.reserved();
+        let session = if stopping {
+            Err(Error::Stopped)
+        } else {
+            self.sessions
+                .get_mut(&id)
+                .ok_or(Error::Unknown)
+                .and_then(|s| {
+                    if s.write_closed {
+                        Err(Error::NotRunning)
+                    } else {
+                        Ok(s)
+                    }
+                })
+        };
+        if let Input::Paste(text, allow_unsafe, reply) = input {
+            let result = session.and_then(|s| {
+                let bytes = s
+                    .screen
+                    .lock()
+                    .unwrap()
+                    .paste(text.as_bytes(), allow_unsafe)
+                    .map_err(|err| match err {
+                        PasteError::Unsafe => Error::Unsafe,
+                        PasteError::Engine => Error::System,
+                    });
+                s.encoded_write(self.shared, id, reserved, bytes)
+            });
+            let _ = reply.send(result);
+        } else if let Ok(s) = session {
+            let bytes = {
+                let terminal = s.screen.lock().unwrap();
+                match input {
+                    Input::Key(key) => self
+                        .keys
+                        .as_mut()
+                        .and_then(|encoder| encoder.key(&terminal, &key)),
+                    Input::Text(text) => Some(
+                        self.keys
+                            .as_mut()
+                            .and_then(|encoder| encoder.text(&terminal, text.as_bytes()))
+                            .filter(|bytes| !bytes.is_empty())
+                            .unwrap_or_else(|| text.into_bytes()),
+                    ),
+                    Input::Focus(focused) => terminal.focus(focused),
+                    Input::Paste(..) => unreachable!(),
+                }
+            };
+            let _ = s.encoded_write(self.shared, id, reserved, bytes.ok_or(Error::System));
+        }
+    }
+
     fn command(&mut self, cmd: Command, stopping: bool) {
         match cmd {
             Command::Spawn(command, size, reply) => {
@@ -1018,12 +1179,10 @@ impl<'a> Driver<'a> {
             }
             Command::Write(id, bytes) => {
                 if let Some(s) = self.sessions.get_mut(&id).filter(|s| !s.write_closed) {
-                    s.writes.push_back(bytes);
-                    if s.watch_writes(&self.shared.queue, id).is_err() {
-                        s.fail(self.shared, id);
-                    }
+                    let _ = s.queue_write(self.shared, id, bytes);
                 }
             }
+            Command::Input(id, input) => self.input(id, input, stopping),
             Command::Resize(id, size) => {
                 if let Some(s) = self.sessions.get_mut(&id)
                     && s.resize(self.shared, id, size).is_err()

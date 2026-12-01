@@ -38,7 +38,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     if case .fixture = mode { return }
-    if case .run(let argv) = mode { terminal = TerminalView(argv: argv) }
+    if case .run(let argv, let cwd) = mode { terminal = TerminalView(argv: argv, cwd: cwd) }
     // Submit the first window as early as AppKit allows; do not await the core.
     let size: NSSize
     if case .snapshot(_, let snapshotSize) = mode {
@@ -181,6 +181,16 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     appItem.submenu?.addItem(
       withTitle: "退出 anyOne", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     menu.addItem(appItem)
+    let file = NSMenuItem()
+    file.submenu = NSMenu(title: "文件")
+    file.submenu?.addItem(
+      withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    menu.addItem(file)
+    let edit = NSMenuItem()
+    edit.submenu = NSMenu(title: "编辑")
+    edit.submenu?.addItem(
+      withTitle: "粘贴", action: #selector(TerminalView.paste(_:)), keyEquivalent: "v")
+    menu.addItem(edit)
     NSApp.mainMenu = menu
   }
 }

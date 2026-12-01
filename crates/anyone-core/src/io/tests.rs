@@ -211,6 +211,43 @@ fn assert_child_reaped(pid: libc::pid_t) {
 }
 
 #[test]
+fn output_dirty_wakes_after_idle_and_coalesces_bursts() {
+    let mut session = Session::new(None, Arc::new(Mutex::new(screen())));
+    session.visible = true;
+    let (tx, rx) = mpsc::channel();
+    let callback: Callback = Box::new(move |_, event| {
+        if matches!(event, Event::Dirty) {
+            tx.send(()).unwrap();
+        }
+    });
+
+    // Use core-side logical timestamps, not wall-clock sleeps or PTY thread
+    // scheduling, to check the 1 ms idle wake deadline deterministically.
+    let first_output = Instant::now() - Duration::from_millis(100);
+    session.effects(Effects::default(), first_output, true);
+    assert_eq!(session.dirty_due, Some(first_output));
+    session.tick(1, &callback, Instant::now()); // deliberately later than the due time
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    let last = session.last_dirty.unwrap();
+    assert!(last >= first_output + Duration::from_millis(100));
+    for ms in [1, 2] {
+        session.effects(Effects::default(), last + Duration::from_millis(ms), true);
+        assert_eq!(session.dirty_due, Some(last + DIRTY_INTERVAL));
+    }
+    session.tick(1, &callback, last + Duration::from_millis(3));
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    session.tick(1, &callback, last + DIRTY_INTERVAL);
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    let idle_output = session.last_dirty.unwrap() + Duration::from_millis(100);
+    session.effects(Effects::default(), idle_output, true);
+    assert_eq!(session.dirty_due, Some(idle_output));
+    session.tick(1, &callback, idle_output + Duration::from_millis(1));
+    assert_eq!(rx.try_recv(), Ok(()));
+}
+
+#[test]
 fn continuous_hold_keeps_first_deadline() {
     let mut session = Session::new(
         Some(shell("exec /bin/sleep 8")),

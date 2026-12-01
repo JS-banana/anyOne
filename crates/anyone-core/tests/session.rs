@@ -1,4 +1,6 @@
 //! Custom harness: isolate the environment before starting any test threads.
+#[path = "session/input.rs"]
+mod input;
 mod support;
 
 use anyone_core::ffi::*;
@@ -76,7 +78,19 @@ fn main() {
         "render_rejects_invalid_abi_arguments",
         render_rejects_invalid_abi_arguments,
     );
-    println!("session integration: 14 passed");
+    deadline("key_protocols", input::key_protocols);
+    deadline(
+        "caps_lock_preserves_layout_text",
+        input::caps_lock_preserves_layout_text,
+    );
+    deadline("committed_text_and_focus", input::committed_text_and_focus);
+    deadline("paste_and_paths", input::paste_and_paths);
+    deadline(
+        "mixed_writes_from_two_threads",
+        input::mixed_writes_from_two_threads,
+    );
+    deadline("rejects_invalid_input", input::rejects_invalid_input);
+    println!("session integration: 20 passed");
 }
 
 fn ffi_and_reentry() {
