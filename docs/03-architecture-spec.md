@@ -30,17 +30,29 @@ anyoned ── 薄 PTY 宿主（Rust）
 ```
 
 - **M1** 先由核心在 App 进程内持有 PTY，把终端质量做好；**M2** 再把 PTY 迁到 `anyoned`，然后开始在 anyOne 里开发 anyOne（自举）。
-- **`anyoned` 只做这些**：fork PTY 并 exec 指定程序；持有 master fd 和子进程；为每个会话维护原始输出字节环（上限 4MB，按需增长，空闲会话不预先占满）；转发输入、窗口尺寸、信号；用 kqueue `NOTE_EXIT` 上报退出码；列出存活的会话。
+- **`anyoned` 只做这些**：用 `posix_spawn` 拉起 PTY 子进程；持有 master fd 和子进程；为每个会话维护原始输出字节环（上限 4MB，按需增长，空闲会话不预先占满）；转发输入、窗口尺寸；按 §4.3 关闭会话；用 kqueue `NOTE_EXIT` 上报退出码；列出会话。
 - **`anyoned` 不做这些**：VT 解析、状态判断、SQLite、git、遥测。这样它的协议很少需要改，App 可以随意重启。
-- **守护进程协议**：Unix socket 上的长度前缀二进制帧。请求有 `hello{version}`、`spawn{spec}`、`attach{id, from}`、`input`、`resize`、`signal`、`list`、`restore{id, at, bytes}`；事件有 `output{bytes}`、`exit{code}`。字节环里的位置用会话内的累计字节偏移（u64）表示；`attach` 从 `from` 开始回放，`from` 已经被覆盖时从环头开始，并告诉客户端发生了截断。
-- **守护进程的生命周期**：App 发现 socket 不存在时，以脱离会话的方式拉起 `anyoned`。没有会话、也没有客户端满 10 分钟后，它自行退出。版本不一致时，如果没有存活会话就直接替换；如果有，就继续使用旧版本，直到会话结束。
-- **App 重连**：拉取每个存活会话的字节环，回放给 VT，再发一次窗口尺寸变化，让 TUI 整屏重绘。回放期间引擎经 `WRITE_PTY` 产生的应答一律丢弃，不能写回 PTY（那些查询当初已经应答过）。
-  - **整屏重绘（S5 实测，2026-12-01）**：先把列数减 1，再恢复原值，四家 CLI 都会整屏重绘。只用重绘之后的字节，就能还原 100% 的可见行（claude 2.1.330 在铺满一屏对话后也一样；codex 0.172.0、agy 1.5.20、pi 1.7.0 测的是启动界面）。尺寸不变时，`TIOCSWINSZ` 不会让内核发 SIGWINCH，所以必须真的改一次尺寸。
+- **守护进程协议 v1**（2026-12-01 经实现前设计评审定稿，见[评审记录](research/consults/2026-12-01-anyoned-design-review.md)）：
+  - **帧**：Unix socket 上的 u32 小端长度 + u8 类型 + 载荷；字符串和字节串是 u32 长度加内容，`uuid` 是定长 36 字节。单帧上限 1MiB，`output` 和 `input` 的数据每帧不超过 64KiB。帧不合法时只断开这个客户端。每个请求带 `request_id`，回复原样带回。
+  - **握手**：`hello{protocol, client_version}` → `hello{protocol, daemon_version, pid, alive_sessions}`。只按协议号判断兼容；协议号不一致时照常回 `hello`，这条连接之后只接受 `shutdown`。`hello` 与 `shutdown` 的帧布局永久冻结。
+  - **请求**：`spawn{uuid, argv, cwd, env, size}`（自动以独占方式挂接发起方，回 `spawned{uuid, pid}`）、`attach{uuid, from}`、`detach`、`input{uuid, bytes}`、`resize`、`restore{uuid, at, bytes}`（≤ 32KiB，只保存不解析）、`close`、`list`、`shutdown`（只在没有存活会话时执行）。成功统一回 `ok`（另有专门回复的除外；`input` 成功不回复），失败回 `error{code}`，`code` 是固定枚举。M2 不需要 `signal` 请求，以后有调用方再加。
+  - **事件**：`attached{pid, size, start, end, truncated, restore, exit}`、`output{uuid, offset, bytes}`、`input_flushed{uuid, bytes}`（写进 PTY 后按轮合并，供核心维持 8MiB 输入背压）、`lagged{uuid, at}`、`detached{uuid}`、`exit{uuid, Code|Signal|Unknown}`、`sessions{…}`（包括根进程已退出、但还没被 `close` 的会话）。
+  - **回放**：环里的位置用会话内单调递增的 u64 偏移表示（`head` 是最早仍在环里的字节，`tail` 是下一个写入位置）。`attach{from}`：`from` 仍在环里时从 `from` 原样回放，不发恢复字节；`from < head`（已被覆盖）时先给出恢复字节，再从 `head` 回放，并标记 `truncated`，客户端要用新的 VT 来接。`attached.end` 是挂接时的 `tail`，客户端到达它之前都处于"历史回放"状态。
+  - **发送**：不为每个客户端复制输出。每个已挂接会话只有一个读游标，socket 可写时直接从环里切片发送，回放和实时输出共用这个游标，天然连续；慢客户端的游标被环覆盖时发 `lagged{at}` 并解除挂接，由它从 `at` 重新挂接。`exit` 在这个客户端收完末尾输出之后才发。
+  - **独占挂接**：同一会话同时只能有一个客户端挂接；新的挂接会解除旧的，并向旧客户端发 `detached`。否则每个客户端的 VT 都会应答终端查询，重复的应答会变成乱码打进 Agent 的输入框。
+  - **存活**：根进程未回收，或者它的进程组还没清空。`close` 对根进程已退出、但进程组里还有 `nohup` 子进程的会话照样按 §4.3 升级，直到进程组清空。
+- **守护进程的生命周期与安全**：
+  - App 连不上时，以脱离会话的方式拉起 `anyoned`。没有存活会话、也没有客户端满 10 分钟后，它自行退出。协议号不一致时：没有存活会话就 `shutdown` 后换新版本；有就报告不兼容，继续使用旧版本，直到会话结束。
+  - `run/anyoned.lock` 全程用 `flock` 持有，任何退出路径都不删除它（删了会让新实例在新 inode 上拿到锁，出现两个守护进程）；运行中 socket 文件被删时，用 kqueue 监视 `run/` 目录发现后重新 bind。
+  - **不修改 `umask`**：它会被 `posix_spawn` 出来的子进程继承，让用户 Agent 新建的文件都变成 0600。权限靠 0700 的 `run/` 目录加上 bind 后把 socket 改成 0600 来保证。
+  - 服务循环是 lib 里的普通函数，不碰 stdio、信号掩码，也不调用 `exit`；这些只在 bin 的 `main` 里做（SIGTERM 经 kqueue `EVFILT_SIGNAL` 接收）。停止时所有会话并发升级关闭，最坏约 4 秒。
+- **App 重连**：列出会话，对每个要显示的会话 `attach`，把回放的字节喂给 VT；到达 `attached.end` 之前，引擎经 `WRITE_PTY` 产生的应答，以及通知、BEL、OSC 52 等副作用一律丢弃（那些当初已经处理过）。然后让 TUI 整屏重绘。
+  - **整屏重绘（S5 实测，2026-12-01）**：先把列数减 1，再恢复原值，四家 CLI 都会整屏重绘。只用重绘之后的字节，就能还原 100% 的可见行（claude 2.1.330 在铺满一屏对话后也一样；codex 0.172.0、agy 1.5.20、pi 1.7.0 测的是启动界面）。尺寸不变时，`TIOCSWINSZ` 不会让内核发 SIGWINCH，所以必须真的改一次尺寸。**两次改尺寸之间要有间隔**：等到第一次改尺寸之后的首块输出，或者 20~30ms 之后，再恢复原值。SIGWINCH 不排队，Node 系的 CLI 只在读到的尺寸与缓存不同时才重绘；两次背靠背改尺寸，CLI 读到的会是恢复后的原值，于是不重绘。
   - **模式恢复**：字节环会覆盖掉启动时的模式设置。S5 里 claude 运行在备用屏 1049，开着 kitty 键盘 flags=5、1004、鼠标 1000/1002/1003/1006、2004；这些被覆盖以后，回放出来的 VT 会缺模式，按键会被编错。做法如下：
-    - App 核心在模式变化时（≤ 4Hz）根据引擎的当前状态，生成一段"模式恢复字节"；
-    - 用 `restore{id, at, bytes}` 把它连同对应的字节环偏移交给 `anyoned` 保存；
-    - 重连时的回放顺序是：先回放恢复字节，再回放字节环中 `max(环头, at)` 之后的部分。这样无论 `at` 是否已被覆盖，回放结束时的模式都正确。
-    - `anyoned` 只保存这段字节、不解析，仍然不做 VT 解析。
+    - App 核心在模式变化时（≤ 4Hz）根据引擎的当前状态，生成一段"模式恢复字节"，其中也带上当前的 OSC 7501 状态（各家只在状态变化时上报一次，被覆盖后状态灯会丢）；
+    - 用 `restore{uuid, at, bytes}` 交给 `anyoned` 保存，它只保存、不解析；
+    - 只有环被覆盖（`truncated`）时才用到它：先喂恢复字节，再从环头回放。因为恢复字节每次模式变化都会重新生成，最新的那份代表当前模式，回放到最后模式就是正确的。
+    - **已知限制**：从环头回放可能切在转义序列中间，历史最顶上会出现一行乱码（只影响历史外观）；如果 App 不在的期间既有模式变化、又输出了超过 4MB，恢复字节已经过期，模式可能不对，这时以 TUI 下一次切换模式为准。
   - 重连后的屏幕与模式是否正确，作为 M2 验收项。
 
 ---
@@ -296,7 +308,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 ## 10. 安全与边界
 
 - 不写 `~/.claude`、`~/.codex`、`~/.gemini`、`~/.pi` 和用户仓库。读取是允许的，例如为了串联 statusLine 而读取用户设置。
-- 守护进程的 socket 权限为 0600，并用 `getpeereid` 校验连接方与自己是同一个 uid。
+- 守护进程的 socket 权限为 0600（`run/` 目录 0700，不靠修改 `umask`），并用 `getpeereid` 校验连接方与自己是同一个 uid；日志和错误信息里不出现环境变量的值和输入内容。
 - 任何令牌和密钥都不放进子进程的 argv。
 - 不为了应答 Agent 的提示而合成按键。以后做"空闲时排队消息"时，只在 OSC 7501 报告 Ready 时，用 bracketed paste 投递。
 - OSC 52：允许程序写剪贴板，拒绝读剪贴板。
