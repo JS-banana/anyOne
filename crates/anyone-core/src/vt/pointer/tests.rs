@@ -309,6 +309,39 @@ fn formatter_joins_soft_wrap_and_copies_history_and_live_content() {
 }
 
 #[test]
+fn scroll_discards_fractions_on_reversal_and_at_both_viewport_edges() {
+    let mut t = Terminal::new(8, 2).unwrap();
+    t.write(b"A\r\nB\r\nC\r\nD\r\nE\r\nF");
+    let scroll = |t: &mut Terminal, lines| {
+        t.scroll(
+            Scroll {
+                lines,
+                x_px: 0.0,
+                y_px: 0.0,
+                modifiers: 0,
+            },
+            true,
+        )
+        .1
+    };
+    assert!(scroll(&mut t, 2.0));
+    assert!(!scroll(&mut t, 0.75));
+    assert!(!scroll(&mut t, -0.75));
+    assert!(scroll(&mut t, -0.25));
+    assert_eq!(t.screen_text().unwrap(), "D\nE");
+    assert!(scroll(&mut t, 3.75));
+    assert_eq!(t.screen_text().unwrap(), "A\nB");
+    assert_eq!(t.scroll_remainder, 0.0);
+    assert!(!scroll(&mut t, 0.875));
+    assert_eq!(t.scroll_remainder, 0.0);
+    assert!(scroll(&mut t, -4.75));
+    assert_eq!(t.screen_text().unwrap(), "E\nF");
+    assert_eq!(t.scroll_remainder, 0.0);
+    assert!(!scroll(&mut t, -0.875));
+    assert_eq!(t.scroll_remainder, 0.0);
+}
+
+#[test]
 fn scroll_reports_wheels_before_alternate_scroll_and_keeps_fractional_lines() {
     let mut t = Terminal::new(10, 2).unwrap();
     let scroll = |t: &mut Terminal, lines, modifiers| {

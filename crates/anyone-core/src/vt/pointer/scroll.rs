@@ -36,7 +36,7 @@ struct ScrollBehavior {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Scrollbar {
     total: u64,
     offset: u64,
@@ -79,14 +79,34 @@ impl Terminal {
     }
 
     pub(crate) fn scroll(&mut self, scroll: Scroll, writable: bool) -> (Vec<u8>, bool) {
+        if scroll.lines == 0.0 {
+            return (Vec::new(), false);
+        }
+        let up = scroll.lines > 0.0;
+        if self.scroll_remainder.is_sign_positive() != up {
+            self.scroll_remainder = 0.0;
+        }
+        let report = writable && self.mouse_mode().reporting;
+        let alternate = writable && !report && self.mode(1007) && self.alternate_screen();
+        let viewport = (!report && !alternate).then(|| self.scrollbar());
+        let at_edge = |bar: Scrollbar| {
+            if up {
+                bar.offset == 0
+            } else {
+                bar.offset >= bar.total.saturating_sub(bar.len)
+            }
+        };
+        if viewport.is_some_and(at_edge) {
+            self.scroll_remainder = 0.0;
+            return (Vec::new(), false);
+        }
         let sum = self.scroll_remainder + scroll.lines;
         let lines = sum.trunc() as isize;
         self.scroll_remainder = sum.fract();
         if lines == 0 {
             return (Vec::new(), false);
         }
-        let up = lines > 0;
-        if writable && self.mouse_mode().reporting {
+        if report {
             let mut buf = [0; MOUSE_RESERVATION];
             let len = self.encode_mouse(
                 AnyoneMouseEvent {
@@ -103,7 +123,7 @@ impl Terminal {
             // motion-only deduplication does not apply to buttons.
             return (buf[..len].repeat(lines.unsigned_abs()), false);
         }
-        if writable && self.mode(1007) && self.alternate_screen() {
+        if alternate {
             // Alternate scroll generates cursor sequences, not physical key
             // events. Only DECCKM applies, even if Kitty reports key releases.
             let arrow = match (self.mode(1), up) {
@@ -114,8 +134,14 @@ impl Terminal {
             };
             return (arrow.repeat(lines.unsigned_abs()), false);
         }
-        let old = self.scrollbar().offset;
-        let moved = self.scroll_viewport(2, -lines) && self.scrollbar().offset != old;
-        (Vec::new(), moved)
+        let old = viewport.unwrap().offset;
+        if !self.scroll_viewport(2, -lines) {
+            return (Vec::new(), false);
+        }
+        let here = self.scrollbar();
+        if at_edge(here) {
+            self.scroll_remainder = 0.0;
+        }
+        (Vec::new(), here.offset != old)
     }
 }
