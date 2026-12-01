@@ -55,8 +55,42 @@ struct CellMetrics: Equatable, Sendable {
 
 struct TerminalFonts {
   private static let pointSize: CGFloat = 14
-  private let fonts: [CTFont]
-  private let textFallbacks: [CTFont]
+  // Core Text font objects are immutable and can be shared across threads.
+  // Only the cascade cache is mutable, and all its accesses hold queryLock.
+  private final class FontFaces: @unchecked Sendable {
+    let styled: [CTFont]
+    let textFallbacks: [CTFont]
+    private let queryLock = NSLock()
+    private var cascades: [CascadeKey: CTFont] = [:]
+
+    private struct CascadeKey: Hashable {
+      let style: Int
+      let utf8: Data  // Core Text gets the exact sequence, not Swift String equality.
+    }
+
+    init(styled: [CTFont], textFallbacks: [CTFont]) {
+      self.styled = styled
+      self.textFallbacks = textFallbacks
+    }
+
+    func withFallback<T>(for text: String, style: Int, _ shape: (CTFont) -> T) -> T {
+      // Only atlas misses take this lock. Serialize both explicit cascade
+      // lookup and shaping (CTLine can select another fallback itself).
+      queryLock.withLock {
+        let key = text.utf8.count <= 128 ? CascadeKey(style: style, utf8: Data(text.utf8)) : nil
+        if let key, let cached = cascades[key] { return shape(cached) }
+        let font = CTFontCreateForString(
+          styled[style], text as CFString, CFRange(location: 0, length: text.utf16.count))
+        if let key {
+          // Untrusted PTY text must not grow a process-wide cache indefinitely.
+          if cascades.count == 4096 { cascades.removeAll(keepingCapacity: true) }
+          cascades[key] = font
+        }
+        return shape(font)
+      }
+    }
+  }
+
   let scale: CGFloat
   let metrics: CellMetrics
 
@@ -69,17 +103,15 @@ struct TerminalFonts {
     return CTFontCreateWithName(fallback as CFString, pointSize, nil)
   }
 
-  static func regularFont() -> CTFont { monospaced(.system, fallback: "Menlo-Regular") }
-
-  init(scale: CGFloat) {
-    self.scale = scale
-    let regular = Self.regularFont()
-    let bold = Self.monospaced(.emphasizedSystem, fallback: "Menlo-Bold")
+  // A single lazy initializer keeps concurrent renderer starts from issuing
+  // simultaneous synchronous fontd requests. Font faces are independent of scale.
+  private static let faces: FontFaces = {
+    let regular = monospaced(.system, fallback: "Menlo-Regular")
+    let bold = monospaced(.emphasizedSystem, fallback: "Menlo-Bold")
     func italic(_ font: CTFont) -> CTFont {
       CTFontCreateCopyWithSymbolicTraits(font, 0, nil, .italicTrait, .italicTrait) ?? font
     }
-    fonts = [regular, bold, italic(regular), italic(bold)]
-    textFallbacks = [
+    let textFallbacks = [
       "Menlo", "STIX Two Math", "Apple Symbols", "Zapf Dingbats", "Hiragino Sans",
       "Arial Unicode MS",
     ].compactMap { name in
@@ -87,6 +119,15 @@ struct TerminalFonts {
       // CTFontCreateWithName substitutes a system font for missing names.
       return CTFontCopyFamilyName(font) as String == name ? font : nil
     }
+    return FontFaces(
+      styled: [regular, bold, italic(regular), italic(bold)], textFallbacks: textFallbacks)
+  }()
+
+  static func regularFont() -> CTFont { faces.styled[0] }
+
+  init(scale: CGFloat) {
+    self.scale = scale
+    let regular = Self.regularFont()
     var character: UniChar = 0x4d  // M
     var glyph: CGGlyph = 0
     _ = CTFontGetGlyphsForCharacters(regular, &character, &glyph, 1)
@@ -101,13 +142,12 @@ struct TerminalFonts {
 
   func draw(_ text: String, flags: UInt16, in context: CGContext, pixelWidth: Int) -> Bool {
     let choice = Int(flags) & (Int(ANYONE_CELL_BOLD) | Int(ANYONE_CELL_ITALIC))
-    let font = fonts[choice]
+    let faces = Self.faces
+    let font = faces.styled[choice]
     let scalars = text.unicodeScalars
     let emojiPresentation =
       scalars.contains("\u{fe0f}")
       || (scalars.first?.properties.isEmojiPresentation == true && !scalars.contains("\u{fe0e}"))
-    let fallback = CTFontCreateForString(
-      font, text as CFString, CFRange(location: 0, length: text.utf16.count))
 
     // Preserve shaping of the entire cluster, including variation selectors and ZWJ.
     func shape(_ font: CTFont) -> CTLine {
@@ -134,15 +174,16 @@ struct TerminalFonts {
       return Self.hasColorRun(line) ? nil : line
     }
 
-    func textLine() -> CTLine? {
-      if let line = monochromeLine(fallback) { return line }
-      for candidate in textFallbacks {
-        if let line = monochromeLine(candidate) { return line }
+    let line = faces.withFallback(for: text, style: choice) { fallback in
+      if !emojiPresentation {
+        if let line = monochromeLine(fallback) { return line }
+        for candidate in faces.textFallbacks {
+          if let line = monochromeLine(candidate) { return line }
+        }
       }
-      return nil
+      return shape(fallback)
     }
-
-    let line = (emojiPresentation ? nil : textLine()) ?? shape(fallback)
+    // CTLine stays on its creating worker; metrics and drawing need no lock.
     let runs = CTLineGetGlyphRuns(line) as! [CTRun]
     let usedFonts = runs.compactMap(Self.runFont)
     let width = CGFloat(pixelWidth)

@@ -7,6 +7,40 @@ import Testing
 @testable import AnyOneApp
 
 struct TerminalRenderTests {
+  @Test func sixteenConcurrentFontInitializationsFinishWithinTenSeconds() async {
+    let workers = 16
+    let finished = await withCheckedContinuation { continuation in
+      DispatchQueue.global(qos: .utility).async {
+        let deadline = DispatchTime.now() + .seconds(10)
+        let ready = DispatchSemaphore(value: 0)
+        let start = DispatchGroup()
+        let done = DispatchGroup()
+        start.enter()
+        for i in 0..<workers {
+          done.enter()
+          Thread.detachNewThread {
+            ready.signal()
+            start.wait()
+            _ = TerminalFonts(scale: i.isMultiple(of: 2) ? 1 : 2)
+            done.leave()
+          }
+        }
+        var allReady = true
+        for _ in 0..<workers {
+          if ready.wait(timeout: deadline) == .timedOut {
+            allReady = false
+            break
+          }
+        }
+        start.leave()
+        continuation.resume(returning: allReady && done.wait(timeout: deadline) == .success)
+      }
+    }
+    // A synchronous fontd call cannot be cancelled. If it hangs, other tests
+    // can also be waiting for the same cache, so fail the test host promptly.
+    guard finished else { fatalError("16 concurrent font initializations exceeded 10 seconds") }
+  }
+
   @Test func convertsPointMetricsAndGridToWholePixels() {
     let metrics = CellMetrics(
       advance: 8.1, pointSize: 14, ascent: 10.5, descent: 2.2, leading: 1,
