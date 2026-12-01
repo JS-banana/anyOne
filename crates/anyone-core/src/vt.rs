@@ -80,6 +80,7 @@ pub(crate) struct Terminal {
     size: Size,
     render: Option<render::Render>,
     gesture: Option<selection::Gesture>,
+    selection_screens: u8, // A selection may exist on the primary/alternate screen (bits 0 and 1).
     mouse_encoder: Option<pointer::MouseEncoder>,
     mouse_mode: pointer::MouseMode,
     mouse_buttons: [Option<pointer::Owner>; 3],
@@ -116,6 +117,7 @@ impl Terminal {
             size,
             render: None,
             gesture: None,
+            selection_screens: 0,
             mouse_encoder: None,
             mouse_mode: pointer::MouseMode::default(),
             mouse_buttons: [None; 3],
@@ -166,6 +168,15 @@ impl Terminal {
         }
         self.size = size;
         true
+    }
+
+    fn alternate_screen(&self) -> bool {
+        let mut screen = 0i32;
+        // SAFETY: DATA_ACTIVE_SCREEN (6) writes its C enum to writable storage.
+        let status = unsafe {
+            ghostty_terminal_get(self.handle.as_ptr(), 6, ptr::from_mut(&mut screen).cast())
+        };
+        status == SUCCESS && screen == 1
     }
 
     pub(crate) fn screen_text(&self) -> Option<String> {

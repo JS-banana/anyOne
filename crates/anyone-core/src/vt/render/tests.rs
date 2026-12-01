@@ -214,6 +214,27 @@ fn selection_marks_cells_and_invalidates_the_frame_without_output() {
 }
 
 #[test]
+fn selection_hint_tracks_active_screen_and_engine_reset() {
+    let mut t = Terminal::new(12, 2).unwrap();
+    t.write(b"primary");
+    assert!(t.select_all());
+    assert!(t.has_render_selection());
+    t.write(b"\x1b[?1049halternate");
+    assert!(!t.has_render_selection());
+    assert!(t.select_all());
+    assert!(t.clear_selection());
+    t.write(b"\x1b[?1049l");
+    // 1049 restores the screen contents but this engine drops the selection.
+    assert!(!t.has_render_selection());
+    assert_eq!(t.selection_screens, 0);
+    assert!(t.select_all());
+    assert_eq!(t.selection_text().unwrap(), "primary");
+    t.write(b"\x1bc");
+    assert!(!t.has_render_selection());
+    assert_eq!(t.selection_screens, 0);
+}
+
+#[test]
 fn selection_at_a_wide_boundary_colors_both_halves() {
     use crate::ffi::*;
     let mut t = Terminal::new(8, 2).unwrap();

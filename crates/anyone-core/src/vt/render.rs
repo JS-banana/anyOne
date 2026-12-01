@@ -338,6 +338,7 @@ impl Render {
         &mut self,
         terminal: Handle,
         size: Size,
+        has_selection: bool,
         atlas: &mut Atlas,
         cells: &mut [MaybeUninit<AnyoneRenderCell>],
         out: &mut AnyoneFrame,
@@ -435,14 +436,18 @@ impl Render {
                         start_x: 0,
                         end_x: 0,
                     };
-                    let mut selected =
+                    let mut selected = if has_selection {
                         match ghostty_render_state_row_get(row, 4, output(&mut selection)) {
                             SUCCESS => {
-                                usize::from(selection.start_x)..usize::from(selection.end_x) + 1
+                                usize::from(selection.start_x).min(width)
+                                    ..(usize::from(selection.end_x) + 1).min(width)
                             }
                             NO_VALUE => 0..0,
                             _ => return Err(AnyoneRenderError),
-                        };
+                        }
+                    } else {
+                        0..0
+                    };
                     let start = usize::from(y) * width;
                     let cached = &mut self.cache[start..start + width];
                     for target in &mut *cached {
@@ -643,11 +648,19 @@ impl Terminal {
             self.render = Some(render);
         }
         let checkpoint = (atlas.next, atlas.pending.len());
+        let has_selection = self.has_render_selection();
         let result = self
             .render
             .as_mut()
             .unwrap()
-            .frame(self.handle.as_ptr(), self.size, atlas, cells, out)
+            .frame(
+                self.handle.as_ptr(),
+                self.size,
+                has_selection,
+                atlas,
+                cells,
+                out,
+            )
             .unwrap_or_else(|result| result);
         if result == AnyoneRenderError {
             atlas.rollback(checkpoint.0, checkpoint.1);

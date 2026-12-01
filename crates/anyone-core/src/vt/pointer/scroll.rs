@@ -48,15 +48,6 @@ unsafe extern "C" {
 }
 
 impl Terminal {
-    fn alternate_screen(&self) -> bool {
-        let mut screen = 0i32;
-        // SAFETY: DATA_ACTIVE_SCREEN (6) writes its C enum to writable storage.
-        let status = unsafe {
-            ghostty_terminal_get(self.handle.as_ptr(), 6, ptr::from_mut(&mut screen).cast())
-        };
-        status == SUCCESS && screen == 1
-    }
-
     fn scrollbar(&self) -> Scrollbar {
         let mut bar = Scrollbar::default();
         // SAFETY: DATA_SCROLLBAR (9) writes GhosttyTerminalScrollbar to bar.
@@ -78,8 +69,12 @@ impl Terminal {
     pub(crate) fn reset_input_view(&mut self) -> bool {
         self.scroll_remainder = 0.0;
         let cleared = self.clear_selection();
-        let bar = self.scrollbar();
-        let moved = bar.offset < bar.total.saturating_sub(bar.len) && self.scroll_viewport(1, 0);
+        let mut active = true;
+        // SAFETY: DATA_VIEWPORT_ACTIVE (32) writes a C bool to active.
+        let status = unsafe {
+            ghostty_terminal_get(self.handle.as_ptr(), 32, ptr::from_mut(&mut active).cast())
+        };
+        let moved = status == SUCCESS && !active && self.scroll_viewport(1, 0);
         cleared || moved
     }
 

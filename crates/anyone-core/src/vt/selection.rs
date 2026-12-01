@@ -112,13 +112,14 @@ impl Gesture {
     }
 
     pub(super) fn cancel(&mut self) {
-        self.dragging = false;
+        if std::mem::take(&mut self.dragging) && !self.extending {
+            // SAFETY: both handles are live and exclusive under the terminal lock.
+            unsafe { ghostty_selection_gesture_reset(self.handle, self.terminal) }
+        }
         self.extending = false;
-        // SAFETY: both handles are live and exclusive under the terminal lock.
-        unsafe { ghostty_selection_gesture_reset(self.handle, self.terminal) }
     }
 
-    fn event(&mut self, terminal: &Terminal, mouse: AnyoneMouseEvent, extend: bool) -> bool {
+    fn event(&mut self, terminal: &mut Terminal, mouse: AnyoneMouseEvent, extend: bool) -> bool {
         if mouse.action != ANYONE_MOUSE_PRESS && !self.dragging {
             return false;
         }
@@ -264,7 +265,36 @@ impl Terminal {
         })
     }
 
+    fn selection_bit(&self) -> u8 {
+        1 << u8::from(self.alternate_screen())
+    }
+
     pub(super) fn selection(&self) -> Result<Option<Selection>, ()> {
+        if self.selection_screens == 0 {
+            return Ok(None);
+        }
+        self.selection_on(self.selection_bit())
+    }
+
+    pub(super) fn has_render_selection(&mut self) -> bool {
+        if self.selection_screens == 0 {
+            return false;
+        }
+        let bit = self.selection_bit();
+        if matches!(self.selection_on(bit), Ok(None)) {
+            // VT output may have cleared/evicted the selection. Do not drop
+            // the other screen's hint; it can become active again later.
+            self.selection_screens &= !bit;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn selection_on(&self, bit: u8) -> Result<Option<Selection>, ()> {
+        if self.selection_screens & bit == 0 {
+            return Ok(None);
+        }
         let mut selection = MaybeUninit::<Selection>::uninit();
         // SAFETY: live exclusive terminal and output of the DATA_SELECTION type.
         unsafe {
@@ -276,17 +306,24 @@ impl Terminal {
         }
     }
 
-    fn update_selection(&self, selection: Option<Selection>) -> bool {
-        let Ok(old) = self.selection() else {
+    fn update_selection(&mut self, selection: Option<Selection>) -> bool {
+        if self.selection_screens == 0 && selection.is_none() {
+            return false;
+        }
+        let bit = self.selection_bit();
+        let Ok(old) = self.selection_on(bit) else {
             return false;
         };
         let terminal = self.handle.as_ptr();
         // SAFETY: both selection snapshots (if present) came from this active
         // screen and no terminal mutation intervened. OPT_SELECTION copies
         // into terminal-owned tracked refs, or clears on NULL.
-        unsafe {
+        let changed = unsafe {
             match (&old, &selection) {
-                (None, None) => return false,
+                (None, None) => {
+                    self.selection_screens &= !bit;
+                    return false;
+                }
                 (Some(a), Some(b)) => {
                     let mut equal = false;
                     if ghostty_terminal_selection_equal(terminal, a, b, &mut equal) != SUCCESS
@@ -302,7 +339,15 @@ impl Terminal {
                 22,
                 selection.as_ref().map_or(ptr::null(), ptr::from_ref).cast(),
             ) == SUCCESS
+        };
+        if changed {
+            if selection.is_some() {
+                self.selection_screens |= bit;
+            } else {
+                self.selection_screens &= !bit;
+            }
         }
+        changed
     }
 
     pub(crate) fn clear_selection(&mut self) -> bool {
