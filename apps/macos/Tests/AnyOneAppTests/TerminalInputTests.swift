@@ -1,9 +1,20 @@
 import AppKit
 import CAnyoneCore
+import Carbon
 import CoreFoundation
 import Testing
 
 @testable import AnyOneApp
+
+// NSEvent's characters(byApplyingModifiers:) recomputes the text with
+// the current layout, even for synthetic events with explicit characters.
+private func usesUSKeyLayout() -> Bool {
+  guard let layout = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+    let value = TISGetInputSourceProperty(layout, kTISPropertyInputSourceID)
+  else { return false }
+  let id = Unmanaged<CFString>.fromOpaque(value).takeUnretainedValue() as String
+  return id == "com.apple.keylayout.US" || id == "com.apple.keylayout.ABC"
+}
 
 @MainActor
 struct TerminalInputTests {
@@ -25,7 +36,8 @@ struct TerminalInputTests {
     String(decoding: UnsafeBufferPointer(start: text.ptr, count: text.len), as: UTF8.self)
   }
 
-  @Test func translatesRawNSEventsToFFIFields() throws {
+  @Test(.enabled(if: usesUSKeyLayout(), "固定键码的字符期望只适用于美式/ABC 布局"))
+  func translatesRawNSEventsToFFIFields() throws {
     let right = NSEvent.ModifierFlags(rawValue: 0x40)
     let events: [(NSEvent, UInt16, UInt16, String, String)] = [
       (try key(0, "a"), 0, 0, "a", "a"),
@@ -70,22 +82,16 @@ struct TerminalInputTests {
     let view = TerminalView(argv: [])
     var events: [TerminalInputEvent] = []
     view.sendInput = { events.append($0) }
-    let leftOption = try key(5, "©", ignoring: "g", modifiers: .option, repeatKey: true)
-    view.handleKeyDown(leftOption) { translated in
-      #expect(!translated.modifierFlags.contains(.option))
+    let down = try key(5, "g")
+    let up = try key(5, "g", type: .keyUp)
+    view.handleKeyDown(down) { translated in
       view.insertText(translated.characters ?? "", replacementRange: notFound)
     }
-    view.keyUp(with: try key(5, "g", type: .keyUp))
+    view.keyUp(with: up)
     #expect(
       events == [
-        .key(
-          .init(
-            action: UInt32(ANYONE_KEY_REPEAT), keyCode: 5, modifiers: UInt16(ANYONE_MOD_OPTION),
-            text: "g", unmodified: "g", composing: false)),
-        .key(
-          .init(
-            action: UInt32(ANYONE_KEY_RELEASE), keyCode: 5, modifiers: 0,
-            text: "g", unmodified: "g", composing: false)),
+        .key(.init(down, action: UInt32(ANYONE_KEY_PRESS), insertedText: "g")),
+        .key(.init(up, action: UInt32(ANYONE_KEY_RELEASE))),
       ])
     events.removeAll()
     let ctrlA = try key(0, "\u{1}", ignoring: "a", modifiers: .control)
@@ -98,6 +104,28 @@ struct TerminalInputTests {
     }
     view.keyUp(with: try key(126, "\u{f700}", type: .keyUp))
     #expect(events.count == 1)
+  }
+
+  @Test func optionAsAltBypassesIMEUntilMarkedTextExists() throws {
+    let view = TerminalView(argv: [])
+    var events: [TerminalInputEvent] = []
+    view.sendInput = { events.append($0) }
+    let letter = try key(11, "∫", ignoring: "b", modifiers: .option)
+    let comma = try key(43, "≤", ignoring: ",", modifiers: .option)
+    for event in [letter, comma] {
+      view.handleKeyDown(event) { _ in Issue.record("Alt must not start a composition") }
+      #expect(events.last == .key(.init(event, action: UInt32(ANYONE_KEY_PRESS))))
+      #expect(!view.hasMarkedText())
+    }
+    events.removeAll()
+    view.setMarkedText(
+      "zhong", selectedRange: NSRange(location: 0, length: 0), replacementRange: notFound)
+    view.handleKeyDown(letter) { translated in
+      #expect(!translated.modifierFlags.contains(.option))
+      view.insertText("中", replacementRange: notFound)
+    }
+    #expect(events == [.text("中")])
+    #expect(!view.hasMarkedText())
   }
 
   private func geometry() -> TerminalCursorGeometry {

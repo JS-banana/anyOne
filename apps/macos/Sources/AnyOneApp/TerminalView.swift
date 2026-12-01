@@ -539,8 +539,15 @@ final class TerminalView: NSView {
 
   func handleKeyDown(_ event: NSEvent, interpret: (NSEvent) -> Void) {
     guard !event.modifierFlags.contains(.command) else { return }
+    let hasPreedit = hasMarkedText()
+    // With no composition to protect, an Alt shortcut must not become a
+    // plain letter or punctuation event in the current input method.
+    if event.modifierFlags.contains(.option), !hasPreedit {
+      forwardKeyDown(event)
+      return
+    }
     let translated = TerminalKey.interpretingOptionAsAlt(event)
-    interpreting = KeyInterpretation(usedMarkedText: hasMarkedText())
+    interpreting = KeyInterpretation(usedMarkedText: hasPreedit)
     interpret(translated)
     guard let result = interpreting else { return }
     interpreting = nil
@@ -552,8 +559,12 @@ final class TerminalView: NSView {
       if !inserted.isEmpty { sendInput(.text(inserted)) }
       return
     }
+    forwardKeyDown(event, insertedText: inserted.isEmpty ? nil : inserted)
+  }
+
+  private func forwardKeyDown(_ event: NSEvent, insertedText: String? = nil) {
     let action = event.isARepeat ? UInt32(ANYONE_KEY_REPEAT) : UInt32(ANYONE_KEY_PRESS)
-    let key = TerminalKey(event, action: action, insertedText: inserted.isEmpty ? nil : inserted)
+    let key = TerminalKey(event, action: action, insertedText: insertedText)
     pressedKeys.insert(event.keyCode)
     sendInput(.key(key))
   }
