@@ -1,17 +1,30 @@
 //! A bounded byte history addressed by absolute offsets, not buffer indices.
-pub const CAPACITY: usize = 4 * 1024 * 1024;
-const INITIAL: usize = 64 * 1024;
+use crate::protocol::MAX_DATA;
 
-#[derive(Default)]
+pub const CAPACITY: usize = 4 * 1024 * 1024;
+const BLOCK: usize = MAX_DATA;
+const SLOTS: usize = CAPACITY / BLOCK;
+
 pub struct Ring {
-    buf: Vec<u8>,
-    head: u64,
+    // Grow by allocating only the blocks touched by output. Unlike resizing a
+    // contiguous Vec, this neither copies history nor leaves old large malloc
+    // allocations behind while a session grows to fill the ring.
+    blocks: [Option<Box<[u8]>>; SLOTS],
     tail: u64,
+}
+
+impl Default for Ring {
+    fn default() -> Self {
+        Self {
+            blocks: [const { None }; SLOTS],
+            tail: 0,
+        }
+    }
 }
 
 impl Ring {
     pub fn head(&self) -> u64 {
-        self.head
+        self.tail.saturating_sub(CAPACITY as u64)
     }
 
     pub fn tail(&self) -> u64 {
@@ -19,51 +32,49 @@ impl Ring {
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        let tail = self
+        self.tail = self
             .tail
             .checked_add(bytes.len() as u64)
             .expect("PTY offset overflow");
-        let len = ((tail - self.head).min(CAPACITY as u64)) as usize;
-        if len > self.buf.len() {
-            let mut buf = vec![0; len.next_power_of_two().max(INITIAL)];
-            let (a, b) = self.slices(self.head, CAPACITY).unwrap();
-            copy_at(&mut buf, self.head, a);
-            copy_at(&mut buf, self.head + a.len() as u64, b);
-            self.buf = buf;
-        }
         let keep = bytes.len().min(CAPACITY);
-        copy_at(
-            &mut self.buf,
-            tail - keep as u64,
-            &bytes[bytes.len() - keep..],
-        );
-        self.head = tail - len as u64;
-        self.tail = tail;
+        let mut bytes = &bytes[bytes.len() - keep..];
+        let mut at = self.tail - keep as u64;
+        while !bytes.is_empty() {
+            let (slot, offset) = location(at);
+            let block = self.blocks[slot].get_or_insert_with(|| vec![0; BLOCK].into_boxed_slice());
+            let n = bytes.len().min(BLOCK - offset);
+            let (chunk, rest) = bytes.split_at(n);
+            block[offset..offset + n].copy_from_slice(chunk);
+            bytes = rest;
+            at += n as u64;
+        }
     }
 
-    /// At most `max` bytes, in order, in up to two slices across the wrap.
+    /// Up to `min(max, MAX_DATA)` bytes in order, possibly crossing a block
+    /// boundary (including the last block wrapping around to the first).
     pub fn slices(&self, from: u64, max: usize) -> Option<(&[u8], &[u8])> {
-        if !(self.head..=self.tail).contains(&from) {
+        if !(self.head()..=self.tail).contains(&from) {
             return None;
         }
-        let len = (self.tail - from).min(max as u64) as usize;
+        let len = (self.tail - from).min(max.min(MAX_DATA) as u64) as usize;
         if len == 0 {
             return Some((&[], &[]));
         }
-        let start = (from % self.buf.len() as u64) as usize;
-        let first = len.min(self.buf.len() - start);
-        Some((&self.buf[start..start + first], &self.buf[..len - first]))
+        let (slot, offset) = location(from);
+        let first = len.min(BLOCK - offset);
+        let block = self.blocks[slot].as_ref().unwrap();
+        let rest = if first == len {
+            &[][..]
+        } else {
+            &self.blocks[(slot + 1) % SLOTS].as_ref().unwrap()[..len - first]
+        };
+        Some((&block[offset..offset + first], rest))
     }
 }
 
-fn copy_at(buf: &mut [u8], at: u64, bytes: &[u8]) {
-    let start = (at % buf.len() as u64) as usize;
-    let first = bytes.len().min(buf.len() - start);
-    buf[start..start + first].copy_from_slice(&bytes[..first]);
-    buf[..bytes.len() - first].copy_from_slice(&bytes[first..]);
+fn location(at: u64) -> (usize, usize) {
+    let index = (at % CAPACITY as u64) as usize;
+    (index / BLOCK, index % BLOCK)
 }
 
 #[cfg(test)]
@@ -73,22 +84,24 @@ mod tests {
     #[test]
     fn grows_lazily_and_retains_only_the_last_capacity_bytes() {
         let mut ring = Ring::default();
-        assert_eq!(ring.buf.capacity(), 0);
+        let allocated = |r: &Ring| r.blocks.iter().flatten().count();
+        assert_eq!(allocated(&ring), 0);
         ring.push(b"abc");
-        assert_eq!(ring.buf.len(), INITIAL);
-        ring.push(&vec![b'd'; INITIAL]);
-        assert_eq!(ring.buf.len(), INITIAL * 2);
+        assert_eq!(allocated(&ring), 1);
+        ring.push(&vec![b'd'; BLOCK]);
+        assert_eq!(allocated(&ring), 2);
         assert_eq!(ring.slices(0, 4), Some((&b"abcd"[..], &b""[..])));
         ring.push(&vec![b'e'; CAPACITY]);
-        assert_eq!(ring.head(), INITIAL as u64 + 3);
-        assert_eq!(ring.tail(), (INITIAL + 3 + CAPACITY) as u64);
+        assert_eq!(allocated(&ring), SLOTS);
+        assert_eq!(ring.head(), BLOCK as u64 + 3);
+        assert_eq!(ring.tail(), (BLOCK + 3 + CAPACITY) as u64);
         assert!(ring.slices(ring.head() - 1, 1).is_none());
         assert!(ring.slices(ring.tail() + 1, 1).is_none());
         ring.push(b"xyz");
-        let (a, b) = ring.slices(CAPACITY as u64 - 2, CAPACITY).unwrap();
-        assert_eq!(a, b"ee");
-        assert!(b[..b.len() - 3].iter().all(|&byte| byte == b'e'));
-        assert_eq!(&b[b.len() - 3..], b"xyz");
+        let (a, b) = ring.slices(CAPACITY as u64 - 2, 4).unwrap();
+        assert_eq!((a, b), (&b"ee"[..], &b"ee"[..]));
+        let (a, b) = ring.slices(ring.tail() - 4, 4).unwrap();
+        assert_eq!((a, b), (&b"exyz"[..], &b""[..]));
         assert_eq!(ring.slices(ring.tail(), 1), Some((&b""[..], &b""[..])));
     }
 }
