@@ -1,4 +1,4 @@
-use super::{cpu, isolated_home, spawn, worker_cpu};
+use super::{PI, cpu, footprint, isolated_home, spawn, worker_cpu};
 use crate::io::{AnyoneFrame, AnyoneRenderResult, Command, Event, Exit, Runtime};
 use std::io::Write;
 use std::mem::MaybeUninit;
@@ -7,7 +7,6 @@ use std::thread;
 use std::time::Duration;
 
 const REPLAY: &str = include_str!("replay.pl");
-const PI: &[u8] = include_bytes!("../../../tests/fixtures/pi1.pty.bin");
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 fn fixture(bytes: &[u8]) -> tempfile::NamedTempFile {
@@ -147,26 +146,6 @@ fn schedule(rt: &Runtime, ids: &[u64]) -> Duration {
     }
     assert!(monotonic() < start);
     start
-}
-
-fn footprint() -> f64 {
-    // SAFETY: RUSAGE_INFO_V4 selects the matching writable struct, initialized
-    // on success. Despite the signature's typedef, buffer points to the struct.
-    unsafe {
-        let mut usage = MaybeUninit::<libc::rusage_info_v4>::uninit();
-        let status = libc::proc_pid_rusage(
-            libc::getpid(),
-            libc::RUSAGE_INFO_V4,
-            usage.as_mut_ptr().cast(),
-        );
-        assert_eq!(
-            status,
-            0,
-            "proc_pid_rusage: {}",
-            std::io::Error::last_os_error()
-        );
-        usage.assume_init().ri_phys_footprint as f64 / 1_000_000.0
-    }
 }
 
 fn filled_history(rt: &Runtime, id: u64) -> (u64, u64) {

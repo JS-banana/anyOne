@@ -1,8 +1,11 @@
+mod compression;
 mod concurrent;
 
 use super::*;
 use std::io::Write;
 use std::path::Path;
+
+const PI: &[u8] = include_bytes!("../../tests/fixtures/pi1.pty.bin");
 
 fn isolated_home() {
     let path =
@@ -68,6 +71,26 @@ fn cpu() -> f64 {
     }
 }
 
+fn footprint() -> f64 {
+    // SAFETY: RUSAGE_INFO_V4 selects the matching writable struct, initialized
+    // on success. Despite the signature's typedef, buffer points to the struct.
+    unsafe {
+        let mut usage = MaybeUninit::<libc::rusage_info_v4>::uninit();
+        let status = libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V4,
+            usage.as_mut_ptr().cast(),
+        );
+        assert_eq!(
+            status,
+            0,
+            "proc_pid_rusage: {}",
+            std::io::Error::last_os_error()
+        );
+        usage.assume_init().ri_phys_footprint as f64 / 1_000_000.0
+    }
+}
+
 #[test]
 #[ignore = "release throughput benchmark; set ANYONE_HOME to an empty /tmp directory"]
 fn bench_pty() {
@@ -77,7 +100,7 @@ fn bench_pty() {
         include_bytes!("../../tests/fixtures/claude4.pty.bin"),
         include_bytes!("../../tests/fixtures/codex2.pty.bin"),
         include_bytes!("../../tests/fixtures/agy2.pty.bin"),
-        include_bytes!("../../tests/fixtures/pi1.pty.bin"),
+        PI,
     ];
     let mixed = fixtures.concat();
     let repeat = 100_000_000usize.div_ceil(mixed.len());
