@@ -230,6 +230,30 @@ pub unsafe extern "C" fn anyone_session_screen_text(
     rt: *const AnyoneRuntime,
     id: u64,
 ) -> AnyoneScreenText {
+    // SAFETY: FFI caller keeps the runtime live for the call.
+    owned_text(|| unsafe { runtime(rt).and_then(|rt| rt.screen_text(id)) })
+}
+
+/// Copies the current selection, or returns empty UTF-8 when nothing is
+/// selected. Call off the main thread: waits for earlier mailbox commands,
+/// then formats on the caller under the session lock. From an IO callback
+/// only the current selection is read, without waiting on the mailbox.
+/// Release this result with anyone_screen_text_free.
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_selection_text(
+    rt: *const AnyoneRuntime,
+    id: u64,
+) -> AnyoneScreenText {
+    // SAFETY: FFI caller keeps the runtime live for the call.
+    owned_text(|| unsafe { runtime(rt).and_then(|rt| rt.selection_text(id)) })
+}
+
+fn owned_text(
+    f: impl FnOnce() -> Result<String, io::Error> + std::panic::UnwindSafe,
+) -> AnyoneScreenText {
     let empty = |status| AnyoneScreenText {
         status,
         text: AnyoneText {
@@ -237,28 +261,25 @@ pub unsafe extern "C" fn anyone_session_screen_text(
             len: 0,
         },
     };
-    boundary(empty(AnyoneStatus::AnyoneSystemError), || {
-        // SAFETY: FFI caller keeps the runtime live for the call.
-        match unsafe { runtime(rt).and_then(|rt| rt.screen_text(id)) } {
-            Ok(text) if text.is_empty() => empty(AnyoneStatus::AnyoneOk),
-            Ok(text) => {
-                let bytes = text.into_bytes().into_boxed_slice();
-                let len = bytes.len();
-                let ptr = Box::into_raw(bytes).cast::<u8>();
-                AnyoneScreenText {
-                    status: AnyoneStatus::AnyoneOk,
-                    text: AnyoneText { ptr, len },
-                }
+    boundary(empty(AnyoneStatus::AnyoneSystemError), || match f() {
+        Ok(text) if text.is_empty() => empty(AnyoneStatus::AnyoneOk),
+        Ok(text) => {
+            let bytes = text.into_bytes().into_boxed_slice();
+            let len = bytes.len();
+            let ptr = Box::into_raw(bytes).cast::<u8>();
+            AnyoneScreenText {
+                status: AnyoneStatus::AnyoneOk,
+                text: AnyoneText { ptr, len },
             }
-            Err(error) => empty(error.into()),
         }
+        Err(error) => empty(error.into()),
     })
 }
 
-/// Frees a screen-text result, including empty and error results.
+/// Frees a screen- or selection-text result, including empty and error results.
 ///
 /// # Safety
-/// Pass the unmodified result of anyone_session_screen_text exactly once.
+/// Pass an unmodified result of either text API exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn anyone_screen_text_free(result: AnyoneScreenText) {
     boundary((), || {

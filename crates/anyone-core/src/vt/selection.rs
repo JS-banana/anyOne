@@ -1,4 +1,5 @@
 //! Selection snapshots and gesture state (libghostty-vt 1.0.2 selection.h).
+mod text;
 use super::{
     GridRef, Handle, NO_VALUE, SUCCESS, Terminal, ghostty_terminal_get, ghostty_terminal_set,
 };

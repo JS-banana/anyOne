@@ -174,6 +174,46 @@ fn frame_protocol_tracks_cursor_size_theme_and_dirty_cells() {
 }
 
 #[test]
+fn selection_marks_cells_and_invalidates_the_frame_without_output() {
+    let mut term = Terminal::new(8, 2).unwrap();
+    term.write("a中文 b".as_bytes());
+    let mut atlas = atlas();
+    let mut cells = [MaybeUninit::uninit(); 16];
+    let frame = AnyoneFrame::default;
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut frame()),
+        AnyoneDrawn
+    );
+    let original = initialized(&cells);
+    assert!(term.select_all());
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut frame()),
+        AnyoneDrawn
+    );
+    for (x, (current, old)) in initialized(&cells).into_iter().zip(&original).enumerate() {
+        let selected = if x < 7 { ANYONE_CELL_SELECTED } else { 0 };
+        assert_eq!(
+            current,
+            AnyoneRenderCell {
+                flags: old.flags | selected,
+                ..*old
+            },
+            "cell {x}"
+        );
+    }
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut frame()),
+        AnyoneUnchanged
+    );
+    assert!(term.clear_selection());
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut frame()),
+        AnyoneDrawn
+    );
+    assert_eq!(initialized(&cells), original);
+}
+
+#[test]
 fn frame_respects_sync_hold_and_timeout() {
     let mut term = Terminal::new(4, 2).unwrap();
     let mut atlas = atlas();

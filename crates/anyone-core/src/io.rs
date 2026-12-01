@@ -120,6 +120,7 @@ enum Command {
     Write(u64, Vec<u8>),
     Input(u64, Input),
     Pointer(u64, Pointer, usize),
+    SelectionBarrier(mpsc::SyncSender<()>),
     Resize(u64, Size),
     Visible(u64, bool),
     Close(u64),
@@ -382,6 +383,27 @@ impl Runtime {
             .lock()
             .unwrap()
             .screen_text()
+            .ok_or(Error::System)
+    }
+
+    pub fn selection_text(&self, id: u64) -> Result<String, Error> {
+        if !self.on_worker() {
+            // A copy immediately after ⌘A or a drag must see the earlier
+            // mailbox commands. Only fence here; format on the caller, not IO.
+            let (ready, applied) = mpsc::sync_channel(1);
+            self.submit(|inbox| {
+                if !inbox.sessions.contains_key(&id) {
+                    return Err(Error::Unknown);
+                }
+                inbox.commands.push_back(Command::SelectionBarrier(ready));
+                Ok(())
+            })?;
+            applied.recv().map_err(|_| Error::Stopped)?;
+        }
+        self.screen(id)?
+            .lock()
+            .unwrap()
+            .selection_text()
             .ok_or(Error::System)
     }
 
@@ -1311,6 +1333,11 @@ impl<'a> Driver<'a> {
             Command::Pointer(id, pointer, reserved) => {
                 if !stopping {
                     self.pointer(id, pointer, reserved);
+                }
+            }
+            Command::SelectionBarrier(ready) => {
+                if !stopping {
+                    let _ = ready.send(());
                 }
             }
             Command::Resize(id, size) => {

@@ -1,5 +1,5 @@
 //! libghostty-vt 1.0.2 render.h/style.h bindings and dense host-side frame cache.
-use super::{Handle, OUT_OF_SPACE, SUCCESS, Size, Terminal, ghostty_cell_get};
+use super::{Handle, NO_VALUE, OUT_OF_SPACE, SUCCESS, Size, Terminal, ghostty_cell_get};
 use crate::ffi::AnyoneText;
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
-const NO_VALUE: c_int = -4;
 const FULL: c_int = 2;
 const INVERSE: u16 = 1 << 4; // Ghostty style flag, resolved before export.
 pub const ANYONE_CELL_BOLD: u16 = 1 << 0;
@@ -22,7 +21,7 @@ pub const ANYONE_CELL_UNDERLINE_SHIFT: u16 = 8;
 pub const ANYONE_CELL_UNDERLINE_MASK: u16 = 7 << ANYONE_CELL_UNDERLINE_SHIFT;
 pub const ANYONE_CELL_WIDE: u16 = 1 << 11;
 pub const ANYONE_CELL_SPACER: u16 = 1 << 12;
-pub const ANYONE_CELL_SELECTED: u16 = 1 << 13; // Reserved for M1-c.
+pub const ANYONE_CELL_SELECTED: u16 = 1 << 13;
 const STYLE_MASK: u16 = ANYONE_CELL_BOLD
     | ANYONE_CELL_ITALIC
     | ANYONE_CELL_FAINT
@@ -41,7 +40,8 @@ pub struct AnyoneRenderCell {
     pub foreground: u32,
     pub background: u32,
     /// ANYONE_CELL_* bits; underline values: 0 none, 1 single, 2 double,
-    /// 3 curly, 4 dotted, 5 dashed. SELECTED is reserved and currently unset.
+    /// 3 curly, 4 dotted, 5 dashed. SELECTED uses the theme foreground as
+    /// background and theme background as foreground.
     pub flags: u16,
     pub reserved: u16,
 }
@@ -201,6 +201,13 @@ impl Atlas {
         });
         Ok(slot)
     }
+}
+
+#[repr(C)]
+struct RowSelection {
+    size: usize,
+    start_x: u16,
+    end_x: u16,
 }
 
 #[repr(C)]
@@ -402,12 +409,41 @@ impl Render {
                 } {
                     let mut row_cells = self.cells;
                     check(ghostty_render_state_row_get(row, 3, output(&mut row_cells)))?;
+                    let mut selection = RowSelection {
+                        size: size_of::<RowSelection>(),
+                        start_x: 0,
+                        end_x: 0,
+                    };
+                    let mut selected =
+                        match ghostty_render_state_row_get(row, 4, output(&mut selection)) {
+                            SUCCESS => {
+                                usize::from(selection.start_x)..usize::from(selection.end_x) + 1
+                            }
+                            NO_VALUE => 0..0,
+                            _ => return Err(AnyoneRenderError),
+                        };
                     let start = usize::from(y) * width;
-                    for target in &mut self.cache[start..start + width] {
+                    let cached = &mut self.cache[start..start + width];
+                    for target in &mut *cached {
                         if !ghostty_render_state_row_cells_next(row_cells) {
                             return Err(AnyoneRenderError);
                         }
                         *target = read_cell(row_cells, key, atlas, &mut self.scratch)?;
+                    }
+                    if !selected.is_empty() {
+                        // Engine ranges are cell-based but a wide glyph is
+                        // drawn in two cells. Do not invert half a glyph.
+                        let is_wide_tail = |col: usize| {
+                            col > 0
+                                && col < width
+                                && cached[col].flags & ANYONE_CELL_SPACER != 0
+                                && cached[col - 1].flags & ANYONE_CELL_WIDE != 0
+                        };
+                        selected.start -= usize::from(is_wide_tail(selected.start));
+                        selected.end += usize::from(is_wide_tail(selected.end));
+                        for cell in &mut cached[selected] {
+                            cell.flags |= ANYONE_CELL_SELECTED;
+                        }
                     }
                     if rebuild {
                         y += 1;

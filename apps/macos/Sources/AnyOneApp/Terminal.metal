@@ -11,12 +11,12 @@ struct Uniforms {
     uint2 cellSize, targetSize, origin;
     uint cols, slotsPerRow;
     uint2 cursor;
-    uint cursorStyle, cursorVisible, cursorColor, background;
+    uint cursorStyle, cursorVisible, cursorColor, foreground, background;
     uint stroke, underlineY, strikeY, baselineY;
 };
-static_assert(sizeof(Uniforms) == 72, "Swift/Metal frame uniforms");
+static_assert(sizeof(Uniforms) == 80, "Swift/Metal frame uniforms");
 constant ushort hidden = 1 << 5, faint = 1 << 2, strike = 1 << 6, overline = 1 << 7;
-constant ushort underlineMask = 7 << 8, wide = 1 << 11, spacer = 1 << 12;
+constant ushort underlineMask = 7 << 8, wide = 1 << 11, spacer = 1 << 12, selected = 1 << 13;
 constant ushort decorations = strike | overline | underlineMask;
 constant uint2 corners[6] = {{0,0}, {1,0}, {0,1}, {1,0}, {1,1}, {0,1}};
 
@@ -52,7 +52,9 @@ vertex Vertex terminalBackground(uint v [[vertex_id]], uint i [[instance_id]],
                                  constant Uniforms &u [[buffer(1)]]) {
     uint2 xy = uint2(i % u.cols, i / u.cols);
     Vertex out = {};
-    out.color = u.cursorStyle == 1 && cursorWidth(xy, u, cells) ? u.cursorColor : cells[i].background;
+    Cell c = cells[i];
+    uint bg = (c.flags & selected) ? u.foreground : c.background;
+    out.color = u.cursorStyle == 1 && cursorWidth(xy, u, cells) ? u.cursorColor : bg;
     // A degenerate quad incurs no fragment work for default backgrounds.
     out.position = (out.color >> 24) ? position(xy, v, u) : float4(2, 2, 0, 1);
     return out;
@@ -76,13 +78,15 @@ vertex Vertex terminalGlyph(uint v [[vertex_id]], uint i [[instance_id]],
         out.color = head.foreground;
         out.flags = head.flags;
     }
+    bool isSelected = c.flags & selected;
+    if (isSelected) out.color = u.background;
     uint span = cursorWidth(xy, u, cells);
     if (span) {
         out.cursorMode = u.cursorStyle + 1; // zero means no cursor
         out.cursorOffset = (xy.x - u.cursor.x) * u.cellSize.x;
         out.cursorWidth = span * u.cellSize.x;
         if (u.cursorStyle == 1)
-            out.color = c.background >> 24 ? c.background : u.background;
+            out.color = isSelected ? u.foreground : (c.background >> 24 ? c.background : u.background);
     }
     if (out.flags & hidden) {
         out.glyph = 0;

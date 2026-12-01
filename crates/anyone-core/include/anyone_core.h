@@ -236,7 +236,8 @@ typedef struct {
   uint32_t background;
   /**
    * ANYONE_CELL_* bits; underline values: 0 none, 1 single, 2 double,
-   * 3 curly, 4 dotted, 5 dashed. SELECTED is reserved and currently unset.
+   * 3 curly, 4 dotted, 5 dashed. SELECTED uses the theme foreground as
+   * background and theme background as foreground.
    */
   uint16_t flags;
   uint16_t reserved;
@@ -625,10 +626,22 @@ AnyoneStatus anyone_session_close(const AnyoneRuntime *rt, uint64_t id);
 AnyoneScreenText anyone_session_screen_text(const AnyoneRuntime *rt, uint64_t id);
 
 /**
- * Frees a screen-text result, including empty and error results.
+ * Copies the current selection, or returns empty UTF-8 when nothing is
+ * selected. Call off the main thread: waits for earlier mailbox commands,
+ * then formats on the caller under the session lock. From an IO callback
+ * only the current selection is read, without waiting on the mailbox.
+ * Release this result with anyone_screen_text_free.
  *
  * # Safety
- * Pass the unmodified result of anyone_session_screen_text exactly once.
+ * Pass a live runtime or NULL.
+ */
+AnyoneScreenText anyone_session_selection_text(const AnyoneRuntime *rt, uint64_t id);
+
+/**
+ * Frees a screen- or selection-text result, including empty and error results.
+ *
+ * # Safety
+ * Pass an unmodified result of either text API exactly once.
  */
 void anyone_screen_text_free(AnyoneScreenText result);
 
