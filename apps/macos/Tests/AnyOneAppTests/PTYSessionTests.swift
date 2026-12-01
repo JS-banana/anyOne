@@ -67,7 +67,7 @@ struct PTYSessionTests {
     }
   }
 
-  @Test @MainActor func stoppingTheViewCancelsAnInFlightDaemonStart() async throws {
+  @Test @MainActor func stopCancelsStartupAndReleasesRuntimeBeforeCompletion() async throws {
     try await withDaemonHome { home in
       let executable = try await Task.detached {
         try Self.makeExecutable(
@@ -77,9 +77,17 @@ struct PTYSessionTests {
           exec /bin/sleep 30
           """, in: home)
       }.value
-      let view = TerminalView(argv: ["/usr/bin/true"], daemonURL: executable)
-      view.updateSurface(
-        TerminalSurfaceSize(width: 240, height: 100, scale: 1), attached: true, showing: true)
+      let terminal = LiveTerminal()
+      var events: TerminalEvents? = TerminalEvents()
+      let checkReleased: @MainActor @Sendable () -> Void = { [weak events] in
+        #expect(events == nil)
+      }
+      terminal.start(
+        ["/usr/bin/true"], cwd: home.path,
+        size: TerminalSurfaceSize(width: 240, height: 100, scale: 1), visible: true,
+        events: try #require(events), daemonURL: executable, atlasLimits: .standard
+      ) { _ in }
+      events = nil
       let marker = home.appendingPathComponent("daemon.pid")
       let deadline = ContinuousClock.now + .seconds(4)
       var launched = false
@@ -91,7 +99,12 @@ struct PTYSessionTests {
         try? await Task.sleep(for: .milliseconds(10))
       }
       let start = ContinuousClock.now
-      await withCheckedContinuation { done in view.stop { done.resume() } }
+      await withCheckedContinuation { done in
+        terminal.stop {
+          checkReleased()
+          done.resume()
+        }
+      }
       #expect(launched)
       #expect(start.duration(to: .now) < .seconds(1))
     }

@@ -137,16 +137,26 @@ final class LiveTerminal: @unchecked Sendable {
   }
 
   func stop(closeSession: Bool = false, done: @escaping @MainActor @Sendable () -> Void) {
+    let startupStop = DispatchGroup()
     if !closeSession {
       let starting = startup.withLock {
         $0.stopping = true
-        return $0.runtime
+        return $0.runtime != nil
       }
-      if let starting {
-        DispatchQueue.global(qos: .utility).async { starting.requestStop() }
+      if starting {
+        startupStop.enter()
+        DispatchQueue.global(qos: .utility).async {
+          var runtime = self.startup.withLock { $0.runtime }
+          runtime?.requestStop()
+          // The background reference may be the last owner. Release it
+          // (including Rust's IO join) before unblocking the render queue.
+          runtime = nil
+          startupStop.leave()
+        }
       }
     }
     queue.async {
+      startupStop.wait()
       if closeSession { self.state?.close() }
       self.state = nil  // Joins IO and disconnects; normal App exit keeps the session.
       DispatchQueue.main.async { done() }
