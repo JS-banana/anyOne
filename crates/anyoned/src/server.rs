@@ -3,12 +3,14 @@ mod client;
 mod endpoint;
 mod poll;
 mod session;
+#[cfg(test)]
+mod tests;
 
 use self::{
     client::{Client, Handshake},
     endpoint::{Endpoint, no_sigpipe},
     poll::Queue,
-    session::{Session, pty_size},
+    session::{Progress, Session, pty_size},
 };
 use crate::{
     protocol::{self, ErrorCode, MAX_DATA, MAX_RESTORE, Message, Request, Uuid},
@@ -207,7 +209,7 @@ impl Server {
             for id in writes.drain(..) {
                 if let Some(client) = self.clients.get_mut(&id)
                     && !client.broken
-                    && client.send(&self.sessions).is_err()
+                    && client.send(id, &mut self.sessions).is_err()
                 {
                     client.broken = true;
                 }
@@ -324,8 +326,12 @@ impl Server {
                 Ok(progress) => progress,
                 Err(_) => {
                     s.fail_transport(now);
-                    deadline = Some(now);
-                    return true;
+                    // A read may already have advanced the ring before the
+                    // transport failed; still check the attachment below.
+                    Progress {
+                        deadline: Some(now),
+                        ..Progress::default()
+                    }
                 }
             };
             for (id, bytes) in progress.flushed {

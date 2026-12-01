@@ -22,6 +22,8 @@ pub(super) struct Session {
     pub exit: Option<Exit>,
     pub read_ready: bool,
     pub write_ready: bool,
+    #[cfg(test)]
+    pub fail_after_read: bool,
     eof: bool,
     root_exit: Option<Exit>,
     reap_due: Option<Instant>,
@@ -60,6 +62,8 @@ impl Session {
             exit: None,
             read_ready: false,
             write_ready: false,
+            #[cfg(test)]
+            fail_after_read: false,
             eof: false,
             root_exit: None,
             reap_due: None,
@@ -195,6 +199,10 @@ impl Session {
             if !self.eof && (read_ready || finishing_exit || finished_close) {
                 let (n, drained, eof) = read(master, buf)?;
                 self.ring.push(&buf[..n]);
+                #[cfg(test)]
+                if n != 0 && std::mem::take(&mut self.fail_after_read) {
+                    return Err(io::Error::from_raw_os_error(libc::EBADF));
+                }
                 if eof {
                     self.eof = true;
                     self.clear_writes();

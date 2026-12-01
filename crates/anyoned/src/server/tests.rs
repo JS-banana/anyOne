@@ -1,0 +1,212 @@
+use super::*;
+use crate::{
+    protocol::{Exit, Size},
+    ring::CAPACITY,
+};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::thread;
+
+struct StopOnDrop<'a>(&'a Stop);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.request();
+    }
+}
+
+fn uuid(n: u8) -> Uuid {
+    let mut bytes = *b"a1000000-0000-4000-8000-000000000000";
+    bytes[35] = b'0' + n;
+    Uuid::new(bytes).unwrap()
+}
+
+fn add_session(server: &mut Server, home: &Path, uuid: Uuid, script: &str) -> (usize, UnixStream) {
+    let (socket, peer) = UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    peer.set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let id = server.allocate_id();
+    server
+        .queue
+        .watch(
+            socket.as_raw_fd() as usize,
+            id,
+            libc::EVFILT_READ,
+            libc::EV_ADD,
+            0,
+        )
+        .unwrap();
+    let mut client = Client::new(socket);
+    client.handshake = Handshake::Compatible;
+    server.request(
+        id,
+        &mut client,
+        Request::Spawn {
+            request_id: 1,
+            uuid,
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            cwd: home.to_str().unwrap().into(),
+            env: vec![],
+            size: Size {
+                cols: 80,
+                rows: 24,
+                cell_w: 8,
+                cell_h: 16,
+            },
+        },
+    );
+    assert!(server.sessions.contains_key(&uuid));
+    server.clients.insert(id, client);
+    (id, peer)
+}
+
+fn send(socket: &mut UnixStream, request: Request) {
+    socket.write_all(&request.encode().unwrap()).unwrap();
+}
+
+fn recv(socket: &mut UnixStream) -> Message {
+    let mut prefix = [0; 4];
+    socket.read_exact(&mut prefix).unwrap();
+    let mut frame = prefix.to_vec();
+    frame.resize(4 + protocol::frame_len(prefix).unwrap(), 0);
+    socket.read_exact(&mut frame[4..]).unwrap();
+    Message::decode(&frame).unwrap()
+}
+
+fn until(socket: &mut UnixStream, predicate: impl Fn(&Message) -> bool) -> Message {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let message = recv(socket);
+        if predicate(&message) {
+            return message;
+        }
+        assert!(Instant::now() < deadline, "last frame: {message:?}");
+    }
+}
+
+#[test]
+fn read_then_transport_error_still_lags_only_the_affected_client() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let mut server = Server::open(Config::new(home.path())).unwrap();
+    let (slow_id, mut slow) = add_session(
+        &mut server,
+        home.path(),
+        uuid(1),
+        "printf x; exec /bin/sleep 30",
+    );
+    let (_, mut healthy) = add_session(
+        &mut server,
+        home.path(),
+        uuid(2),
+        "/bin/stty -echo; printf ready; IFS= read -r line; printf '%s' \"$line\"",
+    );
+    let s = server.sessions.get_mut(&uuid(1)).unwrap();
+    s.ring.push(&vec![0; CAPACITY]);
+    s.fail_after_read = true;
+    // Keep this attachment's cursor at the head until a real PTY read
+    // advances it: fill the kernel socket buffer before starting the loop.
+    let mut remaining = 0;
+    loop {
+        match server
+            .clients
+            .get_mut(&slow_id)
+            .unwrap()
+            .socket
+            .write(&[0; 4096])
+        {
+            Ok(n) => {
+                assert!(n > 0);
+                remaining += n as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("fill socket: {error}"),
+        }
+    }
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| server.serve(Some(&stop)).unwrap());
+        let _stop_on_failure = StopOnDrop(&stop);
+        until(
+            &mut healthy,
+            |m| matches!(m, Message::Output { bytes, .. } if bytes.ends_with(b"ready")),
+        );
+        // Don't release the slow socket until the failed session is detached
+        // and removed. A fresh list is a barrier through the real server loop.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            send(&mut healthy, Request::List { request_id: 2 });
+            if matches!(recv(&mut healthy), Message::Sessions { sessions, .. }
+                if sessions.len() == 1 && sessions[0].uuid == uuid(2) && sessions[0].group_alive)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            io::copy(
+                &mut Read::by_ref(&mut slow).take(remaining),
+                &mut io::sink()
+            )
+            .unwrap(),
+            remaining
+        );
+        assert!(matches!(recv(&mut slow), Message::Spawned { .. }));
+        assert_eq!(
+            recv(&mut slow),
+            Message::Lagged {
+                uuid: uuid(1),
+                at: 0
+            }
+        );
+        send(
+            &mut healthy,
+            Request::Input {
+                request_id: 3,
+                uuid: uuid(2),
+                bytes: b"survives\n".to_vec(),
+            },
+        );
+        until(
+            &mut healthy,
+            |m| matches!(m, Message::Output { bytes, .. } if bytes.ends_with(b"survives")),
+        );
+        assert_eq!(
+            recv(&mut healthy),
+            Message::Exit {
+                uuid: uuid(2),
+                exit: Exit::Code(0)
+            }
+        );
+        stop.request().unwrap();
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn sender_can_detach_an_overwritten_cursor_without_the_driver_check() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let mut server = Server::open(Config::new(home.path())).unwrap();
+    let (id, mut peer) = add_session(&mut server, home.path(), uuid(3), "exec /bin/sleep 30");
+    server
+        .sessions
+        .get_mut(&uuid(3))
+        .unwrap()
+        .ring
+        .push(&vec![0; CAPACITY + 1]);
+    let client = server.clients.get_mut(&id).unwrap();
+    client.send(id, &mut server.sessions).unwrap();
+    assert!(matches!(recv(&mut peer), Message::Spawned { .. }));
+    assert_eq!(
+        recv(&mut peer),
+        Message::Lagged {
+            uuid: uuid(3),
+            at: 0
+        }
+    );
+    assert!(client.cursors.is_empty());
+    assert!(server.sessions.get(&uuid(3)).unwrap().owner.is_none());
+}

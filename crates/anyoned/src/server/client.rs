@@ -125,12 +125,13 @@ impl Client {
         !self.control.is_empty()
             || !self.output.is_empty()
             || self.cursors.iter().any(|c| {
-                let s = &sessions[&c.uuid];
-                c.next < s.ring.tail() || (!c.exit_sent && s.exit.is_some())
+                sessions
+                    .get(&c.uuid)
+                    .is_none_or(|s| c.next != s.ring.tail() || (!c.exit_sent && s.exit.is_some()))
             })
     }
 
-    pub fn send(&mut self, sessions: &BTreeMap<Uuid, Session>) -> io::Result<()> {
+    pub fn send(&mut self, id: usize, sessions: &mut BTreeMap<Uuid, Session>) -> io::Result<()> {
         let mut budget = MAX_DATA + OUTPUT_HEADER;
         while budget > 0 {
             if !self.output.is_empty() {
@@ -151,20 +152,35 @@ impl Client {
                 self.control_bytes -= bytes.len();
                 self.control.pop_front();
                 self.control_pos = 0;
-            } else if !self.stage_next(sessions) {
+            } else if !self.stage_next(id, sessions) {
                 break;
             }
         }
         Ok(())
     }
 
-    fn stage_next(&mut self, sessions: &BTreeMap<Uuid, Session>) -> bool {
+    fn stage_next(&mut self, id: usize, sessions: &mut BTreeMap<Uuid, Session>) -> bool {
         for _ in 0..self.cursors.len() {
-            let mut cursor = self.cursors.pop_front().unwrap();
-            let s = &sessions[&cursor.uuid];
-            let ready = if cursor.next < s.ring.tail() {
-                // The driver checks for overwritten cursors before enabling sends.
-                let (a, b) = s.ring.slices(cursor.next, MAX_DATA).unwrap();
+            let Some(mut cursor) = self.cursors.pop_front() else {
+                break;
+            };
+            let Some(s) = sessions.get_mut(&cursor.uuid) else {
+                self.enqueue(Message::Detached { uuid: cursor.uuid });
+                return true;
+            };
+            let ready = if cursor.next != s.ring.tail() {
+                // Defend the wire cursor even if the service-side lag check
+                // did not run for this attachment.
+                let Some((a, b)) = s.ring.slices(cursor.next, MAX_DATA) else {
+                    if s.owner == Some(id) {
+                        s.owner = None;
+                    }
+                    self.enqueue(Message::Lagged {
+                        uuid: cursor.uuid,
+                        at: cursor.next,
+                    });
+                    return true;
+                };
                 protocol::output_into(&mut self.output, cursor.uuid, cursor.next, a, b);
                 cursor.next += (a.len() + b.len()) as u64;
                 true
