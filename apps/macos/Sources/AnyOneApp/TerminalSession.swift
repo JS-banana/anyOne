@@ -2,6 +2,12 @@ import CAnyoneCore
 import Foundation
 import os
 
+enum TerminalNotice: String, Sendable {
+  case runtimeFailed = "终端引擎出错，请关闭后重新打开会话"
+  case daemonIncompatible = "后台有旧版本的会话在运行，结束它们后才能新建会话"
+  case disconnected = "会话已断开"
+}
+
 // Called on Rust's IO thread. Copy exit data or dispatch to the main queue;
 // do not call the renderer or retain a borrowed event.
 final class TerminalEvents: Sendable {
@@ -13,21 +19,27 @@ final class TerminalEvents: Sendable {
   private let exited = DispatchSemaphore(value: 0)
   private let dirty: (@MainActor @Sendable () -> Void)?
   private let mouseMode: (@MainActor @Sendable (TerminalMouseMode) -> Void)?
-  private let runtimeFailed: (@MainActor @Sendable () -> Void)?
+  private let notice: (@MainActor @Sendable (TerminalNotice) -> Void)?
 
   init(
     dirty: (@MainActor @Sendable () -> Void)? = nil,
     mouseMode: (@MainActor @Sendable (TerminalMouseMode) -> Void)? = nil,
-    runtimeFailed: (@MainActor @Sendable () -> Void)? = nil
+    notice: (@MainActor @Sendable (TerminalNotice) -> Void)? = nil
   ) {
     self.dirty = dirty
     self.mouseMode = mouseMode
-    self.runtimeFailed = runtimeFailed
+    self.notice = notice
   }
 
-  fileprivate func receive(_ event: AnyoneEvent) {
-    if event.kind == UInt32(AnyoneRuntimeFailed.rawValue), let runtimeFailed {
-      DispatchQueue.main.async { runtimeFailed() }
+  func receive(_ event: AnyoneEvent) {
+    if event.kind == UInt32(AnyoneRuntimeFailed.rawValue), let notice {
+      DispatchQueue.main.async { notice(.runtimeFailed) }
+    } else if event.kind == UInt32(AnyoneDaemonVersionMismatch.rawValue), let notice {
+      DispatchQueue.main.async { notice(.daemonIncompatible) }
+    } else if event.kind == UInt32(AnyoneSummary.rawValue),
+      event.exit_kind == UInt32(AnyoneExitUnknown.rawValue), let notice
+    {
+      DispatchQueue.main.async { notice(.disconnected) }
     } else if event.kind == UInt32(AnyoneMouseMode.rawValue), let mouseMode {
       let mode = TerminalMouseMode(reporting: event.mouse_reporting, motion: event.mouse_motion)
       DispatchQueue.main.async { mouseMode(mode) }
@@ -79,10 +91,14 @@ final class TerminalRuntime: @unchecked Sendable {
   let raw: OpaquePointer
   let events: TerminalEvents
 
-  init(events: TerminalEvents = TerminalEvents()) throws {
+  init(events: TerminalEvents = TerminalEvents(), daemonURL: URL? = nil) throws {
     self.events = events
-    guard let raw = anyone_runtime_new(onTerminalEvent, Unmanaged.passUnretained(events).toOpaque())
-    else { throw TerminalSessionError.runtime }
+    let executable = daemonURL ?? Bundle.main.url(forAuxiliaryExecutable: "anyoned")
+    let handle = withTerminalText(executable?.path ?? "") { path in
+      anyone_runtime_new(
+        onTerminalEvent, Unmanaged.passUnretained(events).toOpaque(), path.ptr, path.len)
+    }
+    guard let raw = handle else { throw TerminalSessionError.runtime }
     self.raw = raw
   }
 

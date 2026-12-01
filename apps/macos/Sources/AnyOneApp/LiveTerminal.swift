@@ -26,8 +26,7 @@ struct DrawableSource: @unchecked Sendable {
 final class LiveTerminal: @unchecked Sendable {
   // While live, only the serial queue accesses State. The main thread
   // receives a separate immutable input handle (no renderer/VT access).
-  // At deinit the state's last
-  // owner is transferred to the queue solely to close and release it.
+  // At deinit the state's last owner is transferred to the queue for release.
   private struct State: @unchecked Sendable {
     let runtime: TerminalRuntime
     let renderer: TerminalRenderer
@@ -45,13 +44,13 @@ final class LiveTerminal: @unchecked Sendable {
   deinit {
     if let state = self.state {
       self.state = nil
-      queue.async { state.close() }
+      queue.async { withExtendedLifetime(state) {} }
     }
   }
 
   func start(
     _ argv: [String], cwd: String?, size: TerminalSurfaceSize, visible: Bool,
-    events: TerminalEvents,
+    events: TerminalEvents, daemonURL: URL?,
     atlasLimits: TerminalRenderer.AtlasLimits,
     done: @escaping @MainActor @Sendable (((any MTLDevice), TerminalInputSession)?) -> Void
   ) {
@@ -61,7 +60,7 @@ final class LiveTerminal: @unchecked Sendable {
         let renderer = try TerminalRenderer(atlasLimits: atlasLimits)
         let fonts = TerminalFonts(scale: size.scale)
         let grid = size.grid(fonts.metrics)
-        let runtime = try TerminalRuntime(events: events)
+        let runtime = try TerminalRuntime(events: events, daemonURL: daemonURL)
         let id = try runtime.spawn(argv, cwd: cwd, grid: grid, metrics: fonts.metrics)
         if visible { _ = anyone_session_set_visible(runtime.raw, id, true) }
         self.state = State(
@@ -121,10 +120,10 @@ final class LiveTerminal: @unchecked Sendable {
     }
   }
 
-  func stop(done: @escaping @MainActor @Sendable () -> Void) {
+  func stop(closeSession: Bool = false, done: @escaping @MainActor @Sendable () -> Void) {
     queue.async {
-      self.state?.close()
-      self.state = nil  // Joins IO after closing the process group.
+      if closeSession { self.state?.close() }
+      self.state = nil  // Joins IO and disconnects; normal App exit keeps the session.
       DispatchQueue.main.async { done() }
     }
   }
