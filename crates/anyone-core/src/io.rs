@@ -6,6 +6,8 @@ mod session;
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
+mod daemon;
+#[cfg(test)]
 mod tests;
 
 use crate::{
