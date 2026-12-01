@@ -124,13 +124,22 @@ impl<'a> Driver<'a> {
 
     fn connect(&mut self, home: &Path) -> Result<(), Error> {
         if self.socket.is_none() {
-            match daemon::connect(home, self.executable.as_deref()).map_err(|_| Error::System)? {
+            let stopping = || self.shared.inbox.lock().unwrap().stopping;
+            let handshake =
+                daemon::connect(home, self.executable.as_deref(), stopping).map_err(|_| {
+                    if stopping() {
+                        Error::Stopped
+                    } else {
+                        Error::System
+                    }
+                })?;
+            match handshake {
                 Handshake::Ready(stream) => {
                     self.socket =
                         Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
                 }
                 Handshake::Incompatible => return Err(Error::DaemonIncompatible),
-                Handshake::Replace => return Err(Error::System),
+                Handshake::Replace(_) => return Err(Error::System),
             }
         }
         Ok(())

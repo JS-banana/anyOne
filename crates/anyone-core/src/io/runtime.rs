@@ -469,22 +469,24 @@ impl Runtime {
         self.shared.queue.wake().map_err(|_| Error::System)
     }
 
+    pub fn request_stop(&self) {
+        let mut inbox = self
+            .shared
+            .inbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        inbox.stopping = true;
+        inbox.sessions.clear();
+        let _ = self.shared.queue.wake();
+    }
+
     pub fn shutdown(&self) -> Result<(), Error> {
         if self.on_worker() {
             return Err(Error::WouldBlock);
         }
         let thread = self.thread.lock().unwrap().take();
         if let Some(thread) = thread {
-            {
-                let mut inbox = self
-                    .shared
-                    .inbox
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                inbox.stopping = true;
-                inbox.sessions.clear();
-                let _ = self.shared.queue.wake();
-            }
+            self.request_stop();
             let joined = thread.join();
             self.shared.inbox.lock().unwrap().render_borrows.clear();
             joined

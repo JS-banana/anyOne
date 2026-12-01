@@ -6,8 +6,12 @@ use crate::io::{
 use anyoned::protocol::Size;
 use std::{
     fs,
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        net::UnixListener,
+    },
     path::Path,
+    process::{Command, Stdio},
     sync::mpsc,
     thread,
 };
@@ -59,7 +63,7 @@ fn hello_selects_compatible_replace_or_incompatible() {
                 request_id,
                 protocol: version,
                 daemon_version: "different build".into(),
-                pid: 1,
+                pid: 42,
                 alive_sessions: alive,
             }
             .encode()
@@ -87,13 +91,17 @@ fn hello_selects_compatible_replace_or_incompatible() {
             peer.read_to_end(&mut rest).unwrap();
             assert!(rest.is_empty());
         });
-        let result = handshake(client, Instant::now() + Duration::from_secs(2)).unwrap();
+        let attempt = Attempt {
+            deadline: Instant::now() + Duration::from_secs(2),
+            stopping: &|| false,
+        };
+        let result = handshake(client, &attempt).unwrap();
         match (version == protocol::VERSION, alive, busy, result) {
             (true, _, _, Handshake::Ready(socket)) => assert_eq!(
                 (&socket).read(&mut [0]).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             ),
-            (false, 0, false, Handshake::Replace) => (),
+            (false, 0, false, Handshake::Replace(42)) => (),
             (false, _, _, Handshake::Incompatible) => (),
             other => panic!("unexpected handshake result: {other:?}"),
         }
@@ -101,51 +109,96 @@ fn hello_selects_compatible_replace_or_incompatible() {
     }
 }
 
-#[test]
-fn idle_exit_during_hello_and_protocol_replacement_launch_the_real_daemon() {
-    for idle_race in [true, false] {
-        let daemon = RealDaemon::new();
-        let run = daemon.home().join("run");
-        fs::create_dir(&run).unwrap();
-        let path = run.join("anyoned.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        let old = thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            assert!(matches!(
-                receive(&mut socket),
-                Request::Hello { request_id: 1, .. }
-            ));
-            if !idle_race {
-                socket
-                    .write_all(
-                        &Message::Hello {
-                            request_id: 1,
-                            protocol: protocol::VERSION + 1,
-                            daemon_version: "old".into(),
-                            pid: 1,
-                            alive_sessions: 0,
-                        }
-                        .encode()
-                        .unwrap(),
-                    )
-                    .unwrap();
-                assert_eq!(receive(&mut socket), Request::Shutdown { request_id: 2 });
-                socket
-                    .write_all(&Message::Ok { request_id: 2 }.encode().unwrap())
-                    .unwrap();
+fn listener(home: &Path) -> UnixListener {
+    let run = home.join("run");
+    fs::create_dir(&run).unwrap();
+    UnixListener::bind(run.join("anyoned.sock")).unwrap()
+}
+
+fn acknowledge_shutdown(socket: &mut UnixStream, pid: i32) {
+    socket
+        .write_all(
+            &Message::Hello {
+                request_id: 1,
+                protocol: protocol::VERSION + 1,
+                daemon_version: "old".into(),
+                pid,
+                alive_sessions: 0,
             }
-            drop(listener);
-            fs::remove_file(&path).unwrap();
-            drop(socket);
-        });
-        let rt = daemon.runtime(Box::new(|_, _| {}));
-        rt.spawn(spec(daemon.home())).unwrap();
-        assert!(daemon.pid() > 1);
-        old.join().unwrap();
-    }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(receive(socket), Request::Shutdown { request_id: 2 });
+    socket
+        .write_all(&Message::Ok { request_id: 2 }.encode().unwrap())
+        .unwrap();
+}
+
+#[test]
+fn idle_exit_during_hello_launches_the_real_daemon() {
+    let daemon = RealDaemon::new();
+    let listener = listener(daemon.home());
+    let path = daemon.home().join("run/anyoned.sock");
+    let old = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert!(matches!(
+            receive(&mut socket),
+            Request::Hello { request_id: 1, .. }
+        ));
+        drop(listener);
+        fs::remove_file(&path).unwrap();
+        drop(socket);
+    });
+    let rt = daemon.runtime(Box::new(|_, _| {}));
+    rt.spawn(spec(daemon.home())).unwrap();
+    assert!(daemon.pid() > 1);
+    old.join().unwrap();
+}
+
+#[test]
+fn replacement_waits_for_old_pid_even_after_its_socket_disappears() {
+    let daemon = RealDaemon::new();
+    let listener = listener(daemon.home());
+    let run = daemon.home().join("run");
+    let old = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert!(matches!(
+            receive(&mut socket),
+            Request::Hello { request_id: 1, .. }
+        ));
+        // This real PID remains alive until the old listener's cleanup is over.
+        let mut process = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        acknowledge_shutdown(&mut socket, process.id() as i32);
+        drop(socket);
+        thread::sleep(Duration::from_millis(120));
+        listener.set_nonblocking(true).unwrap();
+        let reconnected = listener.accept().is_ok();
+        drop(listener);
+        fs::remove_file(run.join("anyoned.sock")).unwrap();
+        thread::sleep(Duration::from_millis(120));
+        let started_early = run.join("anyoned.start.log").exists();
+        drop(process.stdin.take());
+        assert!(process.wait().unwrap().success());
+        assert!(
+            !reconnected && !started_early,
+            "reconnected={reconnected}, early={started_early}"
+        );
+    });
+    let rt = daemon.runtime(Box::new(|_, _| {}));
+    rt.spawn(spec(daemon.home())).unwrap();
+    old.join().unwrap();
+    assert!(daemon.pid() > 1);
 }
 
 #[test]
@@ -199,6 +252,75 @@ fn incompatible_live_sessions_report_once_and_reject_future_spawns() {
     assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
     assert!(!run.join("anyoned.start.log").exists());
     old.join().unwrap();
+}
+
+#[test]
+fn startup_process_that_exits_is_launched_only_once() {
+    let home = temp();
+    let binary = home.path().join("fail");
+    fs::write(&binary, "#!/bin/sh\necho deliberate-failure >&2\nexit 19\n").unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = connect(home.path(), Some(&binary), || false).unwrap_err();
+    assert!(error.to_string().contains("exited during startup"));
+    assert_eq!(
+        fs::read_to_string(home.path().join("run/anyoned.start.log")).unwrap(),
+        "deliberate-failure\n"
+    );
+}
+
+#[test]
+fn stop_cancels_both_a_partial_hello_and_waiting_for_an_old_pid() {
+    for replace in [false, true] {
+        let home = temp();
+        let listener = listener(home.path());
+        let rt = crate::io::Runtime::start(
+            Box::new(|_, _| {}),
+            Some("/usr/bin/true".into()),
+            Some(home.path().into()),
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            let pending = scope.spawn(|| rt.spawn(spec(home.path())));
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            assert!(matches!(
+                receive(&mut socket),
+                Request::Hello { request_id: 1, .. }
+            ));
+            if replace {
+                acknowledge_shutdown(&mut socket, std::process::id() as i32);
+                // The client has finished reading the shutdown reply. The
+                // advertised PID (this test process) will not exit.
+                assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            } else {
+                socket.write_all(&[0x15, 0]).unwrap();
+            }
+            let start = Instant::now();
+            rt.shutdown().unwrap();
+            assert_eq!(pending.join().unwrap().err(), Some(Error::Stopped));
+            assert!(start.elapsed() < Duration::from_secs(1));
+        });
+        assert!(!home.path().join("run/anyoned.start.log").exists());
+    }
+}
+
+#[test]
+fn launch_log_rejects_a_symlink_home_with_a_trailing_slash() {
+    let home = temp();
+    let target = home.path().join("target");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    let alias = home.path().join("alias");
+    symlink(&target, &alias).unwrap();
+    let with_slash = format!("{}/", alias.display());
+    assert!(launch::launch(Path::new("/usr/bin/true"), Path::new(&with_slash)).is_err());
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(!target.join("run").exists());
 }
 
 #[test]

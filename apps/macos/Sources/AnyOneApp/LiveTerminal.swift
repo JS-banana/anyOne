@@ -1,6 +1,7 @@
 import CAnyoneCore
 import Metal
 import QuartzCore
+import os
 
 struct TerminalSurfaceSize: Equatable, Sendable {
   let width: Int
@@ -41,6 +42,14 @@ final class LiveTerminal: @unchecked Sendable {
     label: "anyone.render", qos: .utility, autoreleaseFrequency: .workItem)
   private var state: State?
 
+  // The render queue may be blocked in spawn. Expose only that runtime so
+  // stop can request cancellation without racing its ARC-owned handle.
+  private struct Startup: Sendable {
+    var stopping = false
+    var runtime: TerminalRuntime?
+  }
+  private let startup = OSAllocatedUnfairLock(initialState: Startup())
+
   deinit {
     if let state = self.state {
       self.state = nil
@@ -61,6 +70,13 @@ final class LiveTerminal: @unchecked Sendable {
         let fonts = TerminalFonts(scale: size.scale)
         let grid = size.grid(fonts.metrics)
         let runtime = try TerminalRuntime(events: events, daemonURL: daemonURL)
+        let mayStart = self.startup.withLock {
+          guard !$0.stopping else { return false }
+          $0.runtime = runtime
+          return true
+        }
+        guard mayStart else { throw TerminalSessionError.runtime }
+        defer { self.startup.withLock { $0.runtime = nil } }
         let id = try runtime.spawn(argv, cwd: cwd, grid: grid, metrics: fonts.metrics)
         if visible { _ = anyone_session_set_visible(runtime.raw, id, true) }
         self.state = State(
@@ -121,6 +137,15 @@ final class LiveTerminal: @unchecked Sendable {
   }
 
   func stop(closeSession: Bool = false, done: @escaping @MainActor @Sendable () -> Void) {
+    if !closeSession {
+      let starting = startup.withLock {
+        $0.stopping = true
+        return $0.runtime
+      }
+      if let starting {
+        DispatchQueue.global(qos: .utility).async { starting.requestStop() }
+      }
+    }
     queue.async {
       if closeSession { self.state?.close() }
       self.state = nil  // Joins IO and disconnects; normal App exit keeps the session.

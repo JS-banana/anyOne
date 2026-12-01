@@ -11,39 +11,75 @@ use std::{
     time::{Duration, Instant},
 };
 
+const RETRY_SLICE: Duration = Duration::from_millis(20);
+
 #[derive(Debug)]
 pub(super) enum Handshake {
     Ready(UnixStream),
-    Replace,
+    Replace(libc::pid_t),
     Incompatible,
 }
 
-pub(super) fn connect(home: &Path, executable: Option<&Path>) -> io::Result<Handshake> {
+pub(super) fn connect(
+    home: &Path,
+    executable: Option<&Path>,
+    stopping: impl Fn() -> bool,
+) -> io::Result<Handshake> {
     let path = home.join("run/anyoned.sock");
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let attempt = Attempt {
+        deadline: Instant::now() + Duration::from_secs(2),
+        stopping: &stopping,
+    };
     let mut child: Option<launch::Child> = None;
-    let mut replaced = false;
     loop {
-        remaining(deadline)?;
-        match UnixStream::connect(&path).and_then(|socket| handshake(socket, deadline)) {
-            Ok(Handshake::Replace) if !replaced => {
-                // Shutdown was acknowledged. Let the old endpoint disappear;
-                // the lock still serializes startups if it hasn't deregistered yet.
-                replaced = true;
+        attempt.slice()?;
+        if child.as_mut().is_some_and(|child| !child.running()) {
+            return Err(io::Error::other(
+                "anyoned exited during startup; see anyoned.start.log",
+            ));
+        }
+        let binary = match UnixStream::connect(&path).and_then(|socket| handshake(socket, &attempt))
+        {
+            Ok(Handshake::Replace(pid)) if child.is_none() => {
+                let binary = executable.ok_or_else(invalid_handshake)?;
+                wait_for_exit(pid, &attempt)?;
+                Some(binary)
             }
-            Ok(Handshake::Replace) => return Err(invalid_handshake()),
-            Ok(state) => return Ok(state),
+            Ok(Handshake::Replace(_)) => return Err(invalid_handshake()),
+            Ok(state) => {
+                attempt.slice()?;
+                return Ok(state);
+            }
             Err(error) if retry_start(&error) => {
                 let Some(binary) = executable else {
                     return Err(error);
                 };
-                if !child.as_mut().is_some_and(launch::Child::running) {
-                    child = Some(launch::launch(binary, home)?);
-                }
+                child.is_none().then_some(binary)
             }
             Err(error) => return Err(error),
+        };
+        if let Some(binary) = binary {
+            attempt.slice()?;
+            child = Some(launch::launch(binary, home)?);
         }
-        std::thread::sleep(remaining(deadline)?.min(Duration::from_millis(20)));
+        std::thread::sleep(attempt.slice()?);
+    }
+}
+
+fn wait_for_exit(pid: libc::pid_t, attempt: &Attempt<'_>) -> io::Result<()> {
+    loop {
+        let delay = attempt.slice()?;
+        // SAFETY: hello supplied a validated positive PID. Signal zero only
+        // probes its existence; it cannot stop the daemon or its sessions.
+        if unsafe { libc::kill(pid, 0) } < 0 {
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::ESRCH) => return Ok(()),
+                Some(libc::EPERM | libc::EINTR) => (),
+                _ => return Err(error),
+            }
+        }
+        std::thread::sleep(delay);
     }
 }
 
@@ -60,8 +96,12 @@ fn retry_start(error: &io::Error) -> bool {
 
 /// The hello and shutdown layouts are frozen even when the versions differ.
 /// No session requests go on the socket until this completes.
-pub(super) fn handshake(mut stream: UnixStream, deadline: Instant) -> io::Result<Handshake> {
+fn handshake(mut stream: UnixStream, attempt: &Attempt<'_>) -> io::Result<Handshake> {
     prepare(&stream)?;
+    // Install once while the connection is live. In particular, keep reading
+    // a buffered shutdown reply even if the peer has already closed its end.
+    stream.set_read_timeout(Some(RETRY_SLICE))?;
+    stream.set_write_timeout(Some(RETRY_SLICE))?;
     let reply = round_trip(
         &mut stream,
         Request::Hello {
@@ -69,7 +109,7 @@ pub(super) fn handshake(mut stream: UnixStream, deadline: Instant) -> io::Result
             protocol: protocol::VERSION,
             client_version: env!("CARGO_PKG_VERSION").into(),
         },
-        deadline,
+        attempt,
     )?;
     match reply {
         Message::Hello {
@@ -85,17 +125,23 @@ pub(super) fn handshake(mut stream: UnixStream, deadline: Instant) -> io::Result
         Message::Hello {
             request_id: 1,
             alive_sessions: 0,
+            pid,
             ..
-        } => match round_trip(&mut stream, Request::Shutdown { request_id: 2 }, deadline)? {
-            Message::Ok { request_id: 2 } => Ok(Handshake::Replace),
-            // A compatible old client may have started a session since hello.
-            Message::Error {
-                request_id: 2,
-                code: ErrorCode::Busy,
-                ..
-            } => Ok(Handshake::Incompatible),
-            _ => Err(invalid_handshake()),
-        },
+        } => {
+            if pid <= 1 {
+                return Err(invalid_handshake());
+            }
+            match round_trip(&mut stream, Request::Shutdown { request_id: 2 }, attempt)? {
+                Message::Ok { request_id: 2 } => Ok(Handshake::Replace(pid)),
+                // A compatible old client may have started a session since hello.
+                Message::Error {
+                    request_id: 2,
+                    code: ErrorCode::Busy,
+                    ..
+                } => Ok(Handshake::Incompatible),
+                _ => Err(invalid_handshake()),
+            }
+        }
         Message::Hello { request_id: 1, .. } => Ok(Handshake::Incompatible),
         _ => Err(invalid_handshake()),
     }
@@ -135,43 +181,71 @@ fn prepare(stream: &UnixStream) -> io::Result<()> {
     Ok(())
 }
 
-fn remaining(deadline: Instant) -> io::Result<Duration> {
-    let time = deadline.saturating_duration_since(Instant::now());
-    if time.is_zero() {
-        Err(io::ErrorKind::TimedOut.into())
-    } else {
-        Ok(time)
+struct Attempt<'a> {
+    deadline: Instant,
+    stopping: &'a dyn Fn() -> bool,
+}
+
+impl Attempt<'_> {
+    fn slice(&self) -> io::Result<Duration> {
+        if (self.stopping)() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "runtime stopping",
+            ));
+        }
+        let time = self.deadline.saturating_duration_since(Instant::now());
+        if time.is_zero() {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(time.min(RETRY_SLICE))
+        }
     }
 }
 
-fn round_trip(stream: &mut UnixStream, request: Request, deadline: Instant) -> io::Result<Message> {
+fn retry_io(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+fn round_trip(
+    stream: &mut UnixStream,
+    request: Request,
+    attempt: &Attempt<'_>,
+) -> io::Result<Message> {
     let frame = request.encode()?;
     // Hello and shutdown are small. Still preserve the deadline across partial writes.
     let mut bytes = frame.as_slice();
     while !bytes.is_empty() {
-        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        attempt.slice()?;
         match stream.write(bytes) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => bytes = &bytes[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) if retry_io(&e) => (),
             Err(e) => return Err(e),
         }
     }
     let mut prefix = [0; 4];
-    read_exact(stream, &mut prefix, deadline)?;
+    read_exact(stream, &mut prefix, attempt)?;
     let mut frame = vec![0; 4 + protocol::frame_len(prefix)?];
     frame[..4].copy_from_slice(&prefix);
-    read_exact(stream, &mut frame[4..], deadline)?;
+    read_exact(stream, &mut frame[4..], attempt)?;
     Message::decode(&frame)
 }
 
-fn read_exact(stream: &mut UnixStream, mut out: &mut [u8], deadline: Instant) -> io::Result<()> {
+fn read_exact(
+    stream: &mut UnixStream,
+    mut out: &mut [u8],
+    attempt: &Attempt<'_>,
+) -> io::Result<()> {
     while !out.is_empty() {
-        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        attempt.slice()?;
         match stream.read(out) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => out = &mut out[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) if retry_io(&e) => (),
             Err(e) => return Err(e),
         }
     }

@@ -1,4 +1,4 @@
-use super::{AnyoneStatus, AnyoneText, boundary, input, result_status};
+use super::{AnyoneStatus, AnyoneText, boundary, input, result_status, runtime};
 use crate::io;
 use anyoned::protocol::Exit;
 use std::{ffi::c_void, ptr};
@@ -194,6 +194,19 @@ pub unsafe extern "C" fn anyone_runtime_new(
             .map_or(ptr::null_mut(), |runtime| {
                 Box::into_raw(Box::new(AnyoneRuntime(runtime)))
             })
+    })
+}
+
+/// Request IO shutdown without joining, closing sessions, or freeing the handle.
+/// Can cancel an in-flight spawn from another thread. Still call anyone_runtime_free.
+///
+/// # Safety
+/// Pass a live runtime or NULL and exclude concurrent anyone_runtime_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_runtime_request_stop(rt: *const AnyoneRuntime) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: the caller keeps the runtime live while signaling its worker.
+        result_status(unsafe { runtime(rt) }.map(io::Runtime::request_stop))
     })
 }
 

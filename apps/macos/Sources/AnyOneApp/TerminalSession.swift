@@ -111,6 +111,8 @@ final class TerminalRuntime: @unchecked Sendable {
     }
   }
 
+  func requestStop() { _ = anyone_runtime_request_stop(raw) }
+
   func replay(_ bytes: Data, grid: TerminalGrid, metrics: CellMetrics) throws -> UInt64 {
     let id = bytes.withUnsafeBytes { bytes in
       anyone_session_replay(

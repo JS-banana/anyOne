@@ -566,6 +566,15 @@ AnyoneRuntime *anyone_runtime_new(void (*callback)(void *ctx, const AnyoneEvent 
                                   size_t daemon_path_len);
 
 /**
+ * Request IO shutdown without joining, closing sessions, or freeing the handle.
+ * Can cancel an in-flight spawn from another thread. Still call anyone_runtime_free.
+ *
+ * # Safety
+ * Pass a live runtime or NULL and exclude concurrent anyone_runtime_free.
+ */
+AnyoneStatus anyone_runtime_request_stop(const AnyoneRuntime *rt);
+
+/**
  * Disconnects from the daemon without closing sessions, and joins the IO thread. Do not call on
  * the main thread. From a callback returns AnyoneWouldBlock without freeing.
  * NULL is a no-op. Otherwise consumes the handle even on worker failure.

@@ -10,7 +10,7 @@ use std::{
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
     ptr,
 };
 
@@ -45,9 +45,10 @@ fn private_directory(path: &Path, uid: libc::uid_t) -> io::Result<()> {
 }
 
 fn open_log(home: &Path) -> io::Result<File> {
+    let home: PathBuf = home.components().collect();
     // SAFETY: queries the current effective UID, no arguments.
     let uid = unsafe { libc::geteuid() };
-    private_directory(home, uid)?;
+    private_directory(&home, uid)?;
     let run = home.join("run");
     private_directory(&run, uid)?;
     let log = OpenOptions::new()
