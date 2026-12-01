@@ -359,6 +359,22 @@ fn continuous_hold_keeps_first_deadline() {
 }
 
 #[test]
+fn socket_watch_failure_rejects_spawn_before_publishing_a_session() {
+    let daemon = Embedded::new();
+    let rt = daemon.runtime(Box::new(|_, _| {}));
+    let spec = || Spawn {
+        argv: vec!["/usr/bin/true".into()],
+        cwd: daemon.home.path().into(),
+        size: SIZE,
+    };
+    rt.shared.queue.fail_next_add(0, libc::EVFILT_READ);
+    assert_eq!(rt.spawn(spec()).err(), Some(Error::System));
+    assert!(rt.shared.inbox.lock().unwrap().sessions.is_empty());
+    let spawned = rt.spawn(spec()).unwrap();
+    rt.close(spawned.id).unwrap();
+}
+
+#[test]
 fn framed_input_preserves_order_and_returns_all_credit() {
     let daemon = Embedded::new();
     let capture = tempfile::NamedTempFile::new_in(daemon.home.path()).unwrap();
