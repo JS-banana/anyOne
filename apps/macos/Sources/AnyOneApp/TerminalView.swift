@@ -42,6 +42,7 @@ final class TerminalView: NSView {
   var queuedMousePresses: [UInt32: QueuedMousePress] = [:]
   var inputFocused = false
   var inputSession: TerminalInputSession?
+  var acceptsWrites: Bool { !disconnected && !stopped && !failed }
   private let pasteQueue = DispatchQueue(
     label: "anyone.paste", qos: .utility, autoreleaseFrequency: .workItem)
   private var pendingInput = 0
@@ -169,18 +170,7 @@ final class TerminalView: NSView {
           return
         }
         self.metalLayer.device = device
-        if !self.disconnected {
-          self.inputSession = input
-          self.sendInput = { [weak self] event in
-            guard let self else { return }
-            if self.pendingInput == 0, !event.needsBackground {
-              input.send(event)
-            } else {
-              self.enqueueInput { input.send(event) }
-            }
-          }
-          if self.inputFocused { self.sendInput(.focus(true)) }
-        }
+        self.bindInput(input)
         self.ready = true
         self.wake(force: true)
       }
@@ -279,7 +269,7 @@ final class TerminalView: NSView {
     if notice == .disconnected {
       guard !failed else { return }
       disconnected = true
-      stopInput()
+      resetInputState()
       setNoticeLabel(notice.rawValue)
     } else {
       showError(notice.rawValue)
@@ -329,11 +319,30 @@ final class TerminalView: NSView {
     worker = nil
   }
 
+  func bindInput(_ input: TerminalInputSession) {
+    inputSession = input
+    sendInput = { [weak self] event in
+      guard let self, self.acceptsWrites || event == .selectAll else { return }
+      if self.pendingInput == 0, !event.needsBackground {
+        input.send(event)
+      } else {
+        self.enqueueInput { input.send(event) }
+      }
+    }
+    if inputFocused, acceptsWrites { sendInput(.focus(true)) }
+  }
+
   private func stopInput() {
     inputSession = nil
+    sendInput = { _ in }
+    resetInputState()
+  }
+
+  private func resetInputState() {
+    pressedKeys.removeAll(keepingCapacity: true)
+    interpreting = nil
     queuedMousePresses.removeAll()
     setMouseMode(TerminalMouseMode())
-    sendInput = { _ in }
     discardComposition()
   }
 

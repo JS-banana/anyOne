@@ -155,6 +155,8 @@ extension TerminalView {
   }
 
   func sendMouse(_ mouse: AnyoneMouseEvent) {
+    // Keep the local selection path on retained screens. The core disables
+    // terminal reports before notifying the view of the disconnection.
     guard let input = inputSession else { return }
     if mouse.action == UInt32(ANYONE_MOUSE_MOTION) {
       if queuedMousePresses[mouse.button]?.bufferDrag(mouse) != true { input.mouse(mouse) }

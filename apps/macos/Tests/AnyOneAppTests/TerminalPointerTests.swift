@@ -106,6 +106,62 @@ struct TerminalPointerTests {
     withExtendedLifetime(runtime) {}
   }
 
+  @MainActor @Test func disconnectedScreenStillScrollsSelectsAndCopies() async throws {
+    let (runtime, id, metrics) = try await Task.detached {
+      let metrics = TerminalFonts(scale: 1).metrics
+      let runtime = try TerminalRuntime()
+      let id = try runtime.replay(
+        Data("one\r\ntwo\r\nthree\r\nfour\r\nfive".utf8),
+        grid: TerminalGrid(cols: 16, rows: 2), metrics: metrics)
+      return (runtime, id, metrics)
+    }.value
+    let view = TerminalView(argv: [])
+    view.bindInput(TerminalInputSession(runtime: runtime, id: id))
+    view.updateInputGeometry(
+      TerminalCursorGeometry(frame: AnyoneFrame(), metrics: metrics, scale: 1))
+    let key = try #require(
+      NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+        context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false,
+        keyCode: 0))
+    view.handleKeyDown(key) { _ in }
+    view.setMarkedText(
+      "preedit", selectedRange: .init(location: 0, length: 0), replacementRange: .init())
+    view.setMouseMode(TerminalMouseMode(reporting: true, motion: true))
+    #expect(!view.pressedKeys.isEmpty && view.hasMarkedText())
+
+    view.showNotice(.disconnected)
+    #expect(!view.acceptsWrites && view.pressedKeys.isEmpty && !view.hasMarkedText())
+    #expect(view.mouseMode == TerminalMouseMode())
+    view.handleKeyDown(key) { _ in Issue.record("must not interpret keys after disconnect") }
+    view.setMarkedText("ignored", selectedRange: .init(), replacementRange: .init())
+    #expect(!view.hasMarkedText())
+
+    let wheel = try #require(
+      CGEvent(
+        scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 100, wheel2: 0, wheel3: 0
+      ))
+    view.scrollWheel(with: try #require(NSEvent(cgEvent: wheel)))
+    view.sendMouse(
+      AnyoneMouseEvent(
+        action: UInt32(ANYONE_MOUSE_PRESS), button: UInt32(ANYONE_MOUSE_LEFT),
+        x_px: 0.1, y_px: 1, modifiers: 0, click_count: 3))
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let name = board.name.rawValue
+    func copy() async -> String? {
+      view.copySelection(to: { NSPasteboard(name: .init(name)) })
+      await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+        view.enqueueInput { DispatchQueue.main.async { done.resume() } }
+      }
+      return board.string(forType: .string)
+    }
+    #expect(await copy() == "one")  // The first row of the scrolled viewport.
+    view.selectAll(nil)
+    #expect(await copy() == "one\ntwo\nthree\nfour\nfive")
+    withExtendedLifetime(runtime) {}
+  }
+
   @MainActor @Test func queuedCopyPrecedesClickAndPreservesTheFollowingDrag() async throws {
     let (runtime, id, width) = try await Task.detached {
       let metrics = TerminalFonts(scale: 1).metrics

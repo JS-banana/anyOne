@@ -3,7 +3,7 @@ import CAnyoneCore
 
 extension TerminalView {
   @objc func paste(_ sender: Any?) {
-    guard inputSession != nil, !confirmingPaste else { return }
+    guard acceptsWrites, inputSession != nil, !confirmingPaste else { return }
     discardComposition()
     let board = NSPasteboard.general
     let name = board.name.rawValue
@@ -18,7 +18,8 @@ extension TerminalView {
   }
 
   override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-    guard inputSession != nil, !confirmingPaste, sender.draggingSourceOperationMask.contains(.copy),
+    guard acceptsWrites, inputSession != nil, !confirmingPaste,
+      sender.draggingSourceOperationMask.contains(.copy),
       sender.draggingPasteboard.availableType(from: TerminalPaste.dragTypes) != nil
     else { return [] }
     return .copy
@@ -27,7 +28,8 @@ extension TerminalView {
   override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
     // The drag board expires after the drop. Capture strings now but resolve
     // file references on the paste queue, never on AppKit's drag callback.
-    guard inputSession != nil, !confirmingPaste, sender.draggingSourceOperationMask.contains(.copy),
+    guard acceptsWrites, inputSession != nil, !confirmingPaste,
+      sender.draggingSourceOperationMask.contains(.copy),
       let snapshot = TerminalPaste.read(sender.draggingPasteboard, acceptsImage: false)
     else { return false }
     discardComposition()
@@ -38,7 +40,7 @@ extension TerminalView {
   private func submitPaste(
     allowUnsafe: Bool = false, payload read: @escaping @Sendable () -> TerminalPaste?
   ) {
-    guard let input = inputSession else { return }
+    guard acceptsWrites, let input = inputSession else { return }
     enqueueInput { [weak self] in
       guard let payload = read() else { return }
       let status = input.paste(payload, allowUnsafe: allowUnsafe)
@@ -49,7 +51,7 @@ extension TerminalView {
   }
 
   private func pasteFinished(_ status: UInt32, payload: TerminalPaste, allowUnsafe: Bool) {
-    guard inputSession != nil else { return }
+    guard acceptsWrites, inputSession != nil else { return }
     if status == UInt32(AnyoneUnsafe.rawValue), !allowUnsafe {
       TerminalPaste.confirmUnsafe(status, ask: presentPasteWarning) { [weak self] in
         self?.submitPaste(allowUnsafe: true) { payload }
