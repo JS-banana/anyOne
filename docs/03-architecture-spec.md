@@ -39,6 +39,7 @@ anyoned ── 薄 PTY 宿主（Rust）
   - **事件**：`attached{pid, size, start, end, truncated, restore, exit}`、`output{uuid, offset, bytes}`、`input_flushed{uuid, bytes}`（写进 PTY 后按轮合并，供核心维持 8MiB 输入背压）、`lagged{uuid, at}`、`detached{uuid}`、`exit{uuid, Code|Signal|Unknown}`、`sessions{…}`（包括根进程已退出、但还没被 `close` 的会话）。
   - **回放**：环里的位置用会话内单调递增的 u64 偏移表示（`head` 是最早仍在环里的字节，`tail` 是下一个写入位置）。`attach{from}`：`from` 仍在环里时从 `from` 原样回放，不发恢复字节；`from < head`（已被覆盖）时先给出恢复字节，再从 `head` 回放，并标记 `truncated`，客户端要用新的 VT 来接。`attached.end` 是挂接时的 `tail`，客户端到达它之前都处于"历史回放"状态。
   - **发送**：不为每个客户端复制输出。每个已挂接会话只有一个读游标，socket 可写时直接从环里切片发送，回放和实时输出共用这个游标，天然连续；慢客户端的游标被环覆盖时发 `lagged{at}` 并解除挂接，由它从 `at` 重新挂接。`exit` 在这个客户端收完末尾输出之后才发。
+  - **背压**（M2-a2 验收时定，2026-12-02）：**有挂接方时，按挂接方的消费速度读 PTY**：挂接方落后（`tail` 减去它的游标）达到 `min(512KiB, 环容量 / 2)` 时暂停读这个会话的 PTY（`EV_DISABLE`），子进程写满内核缓冲后自然阻塞，与普通终端一致；落后降到一半以下时恢复并立即读一次。**没有挂接方时照常读空**，App 不在时子进程永远不会被阻塞。根进程退出后读到 EAGAIN 的排尾、以及关闭中的会话不受限。原因：否则 App 解析稍慢（一条 `cat 大文件` 就够），游标就会被环覆盖，画面要重建、中间的历史丢失。实测原速回放 100MB：没有背压时收到 `lagged`；有背压后经守护进程 109MB/s（M1 进程内 70~91MB/s），正常挂接下不再出现 `lagged`。
   - **独占挂接**：同一会话同时只能有一个客户端挂接；新的挂接会解除旧的，并向旧客户端发 `detached`。否则每个客户端的 VT 都会应答终端查询，重复的应答会变成乱码打进 Agent 的输入框。
   - **存活**：根进程未回收，或者它的进程组还没清空。`close` 对根进程已退出、但进程组里还有 `nohup` 子进程的会话照样按 §4.3 升级，直到进程组清空。
   - **关闭**：`close` 之后，进程组清空时，如果挂接方没有落后，先把剩余输出和 `exit` 发给它，再发 `detached` 并删除会话；为此最多保留 1 秒，超时或挂接方落后就直接删除。关闭中的会话拒绝新的挂接（`NotRunning`），但 `list` 仍列出它。
@@ -49,14 +50,21 @@ anyoned ── 薄 PTY 宿主（Rust）
   - **不修改 `umask`**：它会被 `posix_spawn` 出来的子进程继承，让用户 Agent 新建的文件都变成 0600。权限靠 0700 的 `run/` 目录加上 bind 后把 socket 改成 0600 来保证。
   - 服务循环是 lib 里的普通函数，不碰 stdio、信号掩码，也不调用 `exit`；这些只在 bin 的 `main` 里做（SIGTERM 经 kqueue `EVFILT_SIGNAL` 接收）。停止时所有会话并发升级关闭，最坏约 4 秒。
 - **App 重连**：列出会话，对每个要显示的会话 `attach`，把回放的字节喂给 VT；到达 `attached.end` 之前，引擎经 `WRITE_PTY` 产生的应答，以及通知、BEL、OSC 52 等副作用一律丢弃（那些当初已经处理过）。然后让 TUI 整屏重绘。
-  - **整屏重绘（S5 实测，2026-12-01）**：先把列数减 1，再恢复原值，四家 CLI 都会整屏重绘。只用重绘之后的字节，就能还原 100% 的可见行（claude 2.1.330 在铺满一屏对话后也一样；codex 0.172.0、agy 1.5.20、pi 1.7.0 测的是启动界面）。尺寸不变时，`TIOCSWINSZ` 不会让内核发 SIGWINCH，所以必须真的改一次尺寸。**两次改尺寸之间要有间隔**：等到第一次改尺寸之后的首块输出，或者 20~30ms 之后，再恢复原值。SIGWINCH 不排队，Node 系的 CLI 只在读到的尺寸与缓存不同时才重绘；两次背靠背改尺寸，CLI 读到的会是恢复后的原值，于是不重绘。
-    - 只改 PTY 的尺寸，本地 VT 一直保持目标尺寸，主屏内容不会因为临时缩一列而重排。
+  - **挂接的细节**（2026-12-02，M2-a3 派活前经 Carbon 预审，见[评审记录](research/consults/2026-12-02-m2a3-order-review.md)）：
+    - 列出和挂接**不拉起**守护进程，只有新建会话才拉起；守护进程不存在时列出为空、挂接报"会话不存在"。
+    - 本地 VT 先按 `attached.size` 建立来接回放。一个 `output` 帧可能横跨 `attached.end`，要按字节偏移切开：前半段按回放处理，后半段按实时处理。零字节回放（`start == end`）在收到 `attached` 时当场结束。
+    - 回放期间标题、OSC 7501 状态、模式照常更新，但不对外发渲染唤醒和摘要；到达 `attached.end` 时发一次最新的摘要。会话已退出时，退出事件等守护进程随后的 `exit` 再报，不在 `attached` 时报。
+    - 到达 `attached.end` 之前的输入（按键、焦点、粘贴）先暂存，到达后按恢复出来的真实模式编码，否则 `Shift+Enter` 会按初始模式编错。
+    - 被另一个客户端顶掉（`detached`）时只提示"已在别处打开"、停止写入、保留画面，不当作退出，也不能顺手关闭会话（守护进程的 `close` 不检查挂接方）。
+  - **整屏重绘（S5 实测，2026-12-01）**：先把列数减 1，再恢复原值，四家 CLI 都会整屏重绘。只用重绘之后的字节，就能还原 100% 的可见行（claude 2.1.330 在铺满一屏对话后也一样；codex 0.172.0、agy 1.5.20、pi 1.7.0 测的是启动界面）。尺寸不变时，`TIOCSWINSZ` 不会让内核发 SIGWINCH，所以必须真的改一次尺寸。**两次改尺寸之间要有间隔**：固定等 25ms 再恢复原值（不用"首块输出"提前触发：缓冲里本来就有改尺寸之前的输出，会退化成背靠背改尺寸）。SIGWINCH 不排队，Node 系的 CLI 只在读到的尺寸与缓存不同时才重绘；两次背靠背改尺寸，CLI 读到的会是恢复后的原值，于是不重绘。
+    - 只改 PTY 的尺寸，本地 VT 一直保持目标尺寸；这 25ms 里不发渲染唤醒。比较尺寸只看行列数（只改像素时 Node 系 CLI 不重绘）；行列数不同时，本地 VT 和 PTY 一起直接改到目标尺寸。
+    - **只对回放结束时处于备用屏的会话做**：主屏的回放已经还原了内容，临时缩一列反而会让 shell 按错误的列数折行，相对光标移动踩进上面的历史。
     - **只对可见的会话做**；后台会话挂接后，推迟到它第一次变为可见时再做，避免 App 启动时所有会话同时重绘（2026-12-02 评审）。
   - **模式恢复**：字节环会覆盖掉启动时的模式设置。S5 里 claude 运行在备用屏 1049，开着 kitty 键盘 flags=5、1004、鼠标 1000/1002/1003/1006、2004；这些被覆盖以后，回放出来的 VT 会缺模式，按键会被编错。做法如下：
     - App 核心在模式变化时（≤ 4Hz）根据引擎的当前状态，生成一段"模式恢复字节"，其中也带上当前的 OSC 7501 状态（各家只在状态变化时上报一次，被覆盖后状态灯会丢）；
     - 用 `restore{uuid, at, bytes}` 交给 `anyoned` 保存，它只保存、不解析；
     - 只有环被覆盖（`truncated`）时才用到它：先喂恢复字节，再从环头回放。因为恢复字节每次模式变化都会重新生成，最新的那份代表当前模式，回放到最后模式就是正确的。
-    - **生成方式**（2026-12-02 主控实测 libghostty-vt 1.0.2）：用引擎的 formatter 输出 VT，extras 取 `MODES | KEYBOARD | KITTY_KEYBOARD | CHARSETS | SCROLLING_REGION`，并把选区设为只含一个单元格，这样输出几乎不含屏幕内容（实测 85 字节；先 `?1049h` 切屏再设 kitty flags，modifyOtherKeys 也在，这是逐项查询模式做不到的）。不开调色板、制表位和光标位置（全开约 5.7KB，大部分是调色板）。formatter 不给的由核心追加：光标形状（DECSCUSR）、标题（OSC 2）、OSC 7501 状态（`msg` 要重新做 base64 编码，引擎回调里拿到的是解码后的明文）。只在 VT 处于 ground 状态时生成；主屏自己的 kitty flags 不恢复（formatter 只给当前屏的）；
+    - **生成方式**（2026-12-02 主控实测 libghostty-vt 1.0.2）：用引擎的 formatter 输出 VT，extras 取 `MODES | KEYBOARD | KITTY_KEYBOARD | CHARSETS`（不要 `SCROLLING_REGION`：恢复字节喂在环头之前，主屏程序最后设的局部滚动区会把前面的历史困在区域里），并把选区设为只含活动区 `(0, 0)` 一个单元格（选区引用不跟踪终端变化，每次生成前重设），这样输出几乎不含屏幕内容（实测 85 字节；先 `?1049h` 切屏再设 kitty flags，modifyOtherKeys 也在，这是逐项查询模式做不到的）。不开调色板、制表位和光标位置（全开约 5.7KB，大部分是调色板）。选中的单元格非空时会混进一个字符，后面追加 `SGR 0`、`CR`、`EL 2` 擦掉。formatter 不给的由核心追加：光标形状（DECSCUSR，按样式与闪烁一起选码；从会话已有的 render state 读，不能另建，否则会消费掉终端的脏行，可见会话漏画）、标题（OSC 2，去掉控制字符）、OSC 7501 状态（`msg` 要重新做 base64 编码，引擎回调里拿到的是解码后的明文；空字段不带）。只在 VT 处于 ground 状态、并且不在同步输出当中时生成；距上次检查不满 250ms 时挂尾沿定时器，否则突发输出后静默的会话会一直停在旧状态；主屏自己的 kitty flags 不恢复（formatter 只给当前屏的）；
     - **已知限制**：从环头回放可能切在转义序列中间，历史最顶上会出现一行乱码（只影响历史外观）；如果 App 不在的期间既有模式变化、又输出了超过 4MB，恢复字节已经过期，模式可能不对，这时以 TUI 下一次切换模式为准。
   - 重连后的屏幕与模式是否正确，作为 M2 验收项。
 
@@ -314,7 +322,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | 场景 | 预算 |
 | :-- | :-- |
 | 15 个会话全部空闲，窗口静置 10 秒以上 | CPU < 0.3%，GPU 0，磁盘 0 |
-| 6 个会话流式输出，另有 1 个会话以 20MB/s 刷日志 | CPU < 40%（单核，App 与守护进程合计；原定 25%，M1 实测后校准）。M1-z 实测（PTY 还在 App 进程内）：24%~39%，随机器负载波动；IO 线程干活的时间里约 70% 是内核从 PTY 拷贝数据（`read`），VT 解析约 20%。M2 把 PTY 读取移到守护进程后，按两个进程合计复测 |
+| 6 个会话流式输出，另有 1 个会话以 20MB/s 刷日志 | CPU < 40%（单核，App 与守护进程合计；原定 25%，M1 实测后校准）。M1-z 实测（PTY 还在 App 进程内）：24%~39%，随机器负载波动；IO 线程干活的时间里约 70% 是内核从 PTY 拷贝数据（`read`），VT 解析约 20%。M2-a2 经守护进程实测（2026-12-02）：机器较空闲时 38%（App 15% + 守护进程 23%），机器负载 3~4 时 47%~62%（App 18%~21%、守护进程 29%~33%），**超出预算**。每个字节比 M1 多过两次内核拷贝（PTY → 守护进程 → socket → App），每一小块输出都要唤醒两个进程。由 M2-z 优化后在安静的机器上复测（04） |
 | 15 个活跃会话的总内存（phys_footprint） | < 160MB，指 15 个 200 列会话回滚全部写满的最坏情况。M1-z2 实测 150.4MB（每会话约 9.9MB，含运行时基线 1.6MB）；不设字节上限时是 267MB。写满后持续输出 30 秒，增长 +0.08%。引擎的空闲压缩实测可再省 91%~94%（压满一个会话约 1ms CPU，单步 ≤ 0.2ms），暂不接入（04 推迟清单） |
 | 启动首帧（进程启动到第一个可见帧，经 `open` 即 LaunchServices 启动） | 比同一台机器上最小 AppKit 空窗口多出的部分 ≤ 30ms。M0 实测（M1 Pro，macOS 27.2）：最小空窗口 296~355ms，anyOne 311~335ms，绝对值低不到 250ms；安装或更新后的第一次启动要 1~1.5 秒（系统要校验新的二进制） |
 | 切换到已驻留会话的首帧 | P95 < 4ms |
@@ -339,6 +347,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | 其他 | 一轮进行中收到 stdin EOF 时，会把这一轮跑完再退出；新目录首次运行有信任弹窗（会检查父目录），接受后会写 `~/.claude.json` | Node 包装脚本用 `execve` 替换成原生二进制；`--no-daemon`；`daemon_auto_start` 默认 true；按 `TERM_PROGRAM` 等识别终端，从 `osc9`、`osc777`、`bel` 中选通知方式，`notification_condition` 有 `unfocused`；有 `codex queue`。用户全局默认是 astra + danger-full-access + never，所以要显式传 `-m` | 信任弹窗按精确路径匹配（子目录也会弹），接受会写入 `settings.json` 的 `trustedWorkspaces`；`--mode plan` 只出计划、不直接作答；用户的 alias 自带 `--dangerously-skip-permissions` |
 
 - **pi 1.7.0**：会话文件是 `~/.pi/agent/sessions/--<cwd-slug>--/<ISO 时间>_<id>.jsonl`（slug 保留 `.`，而 claude 会把 `.` 换成 `-`）；`--session-id <id>` 在当前目录下有这个 ID 就接着用，没有就新建，所以启动时就能确定 ID，恢复也用同一个参数；**内置 OSC 7501**，先探测（ST 结尾），实测到 idle、working、done，默认没有审批弹窗，blocked 只由扩展对话框触发（CHANGELOG），本次未实测；收到 SIGHUP 后退出码为 0，退出前发 `clear`（S2 的 pi1、pi2 录制）；启动时会跑一次 npm 检查；`-e <ext>` 按次加载扩展；`--no-extensions` 会关闭全局扩展（用户目录里有 Orca 装的 `orca-*.ts` 扩展）；没有系统沙盒。
+- **2026-12-02 复核**（主控用 `--help` 实测，前后配置哈希不变）：claude 2.1.333、agy 1.5.21、pi 1.7.0、codex 0.172.0。模型与档位的参数：claude `--model`、`--effort low|medium|high|xhigh|max`；codex `-m`、`-c model_reasoning_effort="…"`；agy `--model`、`--effort`（同 claude 的五档，1.5.21 新增），`agy models` 列出的模型 ID 自带档位后缀（如 `gemini-4-neon-high`、`-xhigh`）；pi `--model <pattern[:thinking]>`、`--thinking off|minimal|low|medium|high|xhigh|max`。codex 的恢复子命令 `codex resume [选项] <id>` 自己接受 `-m`、`-c`、`--no-daemon` 等选项，所以恢复命令拼成 `codex resume <预设参数> <id>`。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。
