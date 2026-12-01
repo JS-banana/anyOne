@@ -2,6 +2,8 @@
 //! This module never spawns processes or writes vendor data.
 
 mod identity;
+#[cfg(test)]
+mod tests;
 mod title;
 pub use identity::{VendorSession, probe_vendor_session, scan_vendor_session};
 pub use title::TitleScan;

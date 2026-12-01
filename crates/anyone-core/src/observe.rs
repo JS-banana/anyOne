@@ -22,6 +22,9 @@ struct VnodeFdInfoWithPath {
 
 const MAX_FDS: usize = 16 * 1024;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OldProcess {
     Gone,

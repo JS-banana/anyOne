@@ -1,0 +1,326 @@
+mod identity;
+mod title;
+
+use super::*;
+use crate::store::LaunchOptions;
+use serde_json::json;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use tempfile::TempDir;
+
+const UUID: &str = "1dbece80-0000-4000-8000-000000000001";
+const VENDOR: &str = "01a22d07-4f43-7e31-93b6-0c6a15ec1590";
+
+fn temp() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("ag")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+fn dirs(root: &Path) -> DataDirectories {
+    DataDirectories {
+        claude: root.join("cl"),
+        codex: root.join("cx"),
+        agy: root.join("ag"),
+        pi: root.join("pi"),
+    }
+}
+
+fn session(kind: AgentKind, cwd: &Path) -> Session {
+    Session {
+        id: UUID.into(),
+        project_id: 1,
+        cwd: cwd.to_str().unwrap().into(),
+        agent_kind: kind.as_str().into(),
+        profile_id: None,
+        launch: LaunchOptions {
+            model: Some("model".into()),
+            effort: Some("high".into()),
+            extra_args_json: r#"["--flag","literal single argument"]"#.into(),
+            extra_env_json: "{}".into(),
+            option_as_alt: "off".into(),
+        },
+        vendor_session_id: None,
+        transcript_path: None,
+        title: None,
+        title_is_manual: false,
+        state: "Dormant".into(),
+        unread: false,
+        closing: false,
+        pid: None,
+        pid_started_at: None,
+        last_exit_code: None,
+        last_exit_signal: None,
+        created_at: 0,
+        last_active_at: 0,
+        archived_at: None,
+    }
+}
+
+fn fixture(path: &Path, contents: impl AsRef<[u8]>) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
+fn cache(home: &Path, shell: &str) {
+    if !home.exists() {
+        fs::DirBuilder::new().mode(0o700).create(home).unwrap();
+    }
+    let path = home.join("env-cache.json");
+    let vars = [
+        ("SHELL", shell),
+        ("TERM", "outer"),
+        ("OTTY_MARKER", "outer"),
+        ("KEY", "base"),
+    ]
+    .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+    fixture(&path, json!({"mode":"-lc", "variables":vars}).to_string());
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn detected() -> env::Detection {
+    env::Detection {
+        mode: env::Mode::Login,
+        agents: ["claude", "codex", "agy", "pi"].map(|kind| env::Agent {
+            kind,
+            path: Some(Path::new("/fixture/bin").join(kind)),
+            node_ok: kind == "codex",
+        }),
+    }
+}
+
+#[test]
+fn launch_argv_uses_snapshot_and_absolute_executables() {
+    let temp = temp();
+    let home = temp.path().join("h");
+    cache(&home, "/fixture/bin/fish");
+    let detection = detected();
+    let cases: [(AgentKind, &[&str], &[&str]); 5] = [
+        (
+            AgentKind::Claude,
+            &[
+                "/fixture/bin/claude",
+                "--model",
+                "model",
+                "--effort",
+                "high",
+                "--flag",
+                "literal single argument",
+                "--session-id",
+                UUID,
+            ],
+            &["/fixture/bin/claude", "--session-id", UUID],
+        ),
+        (
+            AgentKind::Codex,
+            &[
+                "/fixture/bin/codex",
+                "-m",
+                "model",
+                "-c",
+                r#"model_reasoning_effort="high""#,
+                "--flag",
+                "literal single argument",
+            ],
+            &["/fixture/bin/codex"],
+        ),
+        (
+            AgentKind::Agy,
+            &[
+                "/fixture/bin/agy",
+                "--model",
+                "model",
+                "--effort",
+                "high",
+                "--flag",
+                "literal single argument",
+            ],
+            &["/fixture/bin/agy"],
+        ),
+        (
+            AgentKind::Pi,
+            &[
+                "/fixture/bin/pi",
+                "--model",
+                "model",
+                "--thinking",
+                "high",
+                "--flag",
+                "literal single argument",
+                "--session-id",
+                UUID,
+            ],
+            &["/fixture/bin/pi", "--session-id", UUID],
+        ),
+        (
+            AgentKind::Shell,
+            &["/fixture/bin/fish", "-l"],
+            &["/fixture/bin/fish", "-l"],
+        ),
+    ];
+    for (kind, full, minimal) in cases {
+        let mut record = session(kind, temp.path());
+        let spec = launch(&record, &detection, &home).unwrap();
+        assert_eq!(&spec.argv, full);
+        assert_eq!(spec.cwd, temp.path());
+        record.launch.model = Some(String::new());
+        record.launch.effort = None;
+        record.launch.extra_args_json = "[]".into();
+        assert_eq!(&launch(&record, &detection, &home).unwrap().argv, minimal);
+    }
+}
+
+#[test]
+fn reserved_env_is_not_overridden_and_bad_snapshots_do_not_leak() {
+    let temp = temp();
+    let home = temp.path().join("h");
+    cache(&home, "relative-shell");
+    let mut record = session(AgentKind::Shell, temp.path());
+    record.launch.extra_env_json = r#"{"TERM":"x","TERM_PROGRAM":"x","COLORTERM":"x","ANYONE_SESSION_ID":"x","KEY":"profile","API_KEY":"fixture-secret"}"#.into();
+    let spec = launch(&record, &detected(), &home).unwrap();
+    assert_eq!(spec.argv, ["/bin/zsh", "-l"]);
+    assert_eq!(
+        spec.ignored_env,
+        ["ANYONE_SESSION_ID", "COLORTERM", "TERM", "TERM_PROGRAM"]
+    );
+    let get = |key| {
+        spec.env
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.to_str().unwrap())
+    };
+    assert_eq!(get("TERM"), Some("xterm-256color"));
+    assert_eq!(get("COLORTERM"), Some("truecolor"));
+    assert_eq!(get("TERM_PROGRAM"), Some("anyOne"));
+    assert_eq!(get("ANYONE_SESSION_ID"), Some(UUID));
+    assert_eq!(get("OTTY_MARKER"), None);
+    assert_eq!(get("KEY"), Some("profile"));
+    assert_eq!(get("API_KEY"), Some("fixture-secret"));
+    record.launch.extra_env_json = r#"{"API_KEY": ["bad fixture-secret"]}"#.into();
+    let error = launch(&record, &detected(), &home).err().unwrap();
+    assert_eq!(error, LaunchError::InvalidSnapshot);
+    assert!(!error.to_string().contains("fixture-secret"));
+}
+
+#[test]
+fn missing_cli_node_and_invalid_extra_args() {
+    let temp = temp();
+    let home = temp.path().join("h");
+    cache(&home, "/bin/zsh");
+    let mut detection = detected();
+    detection.agents[0].path = None;
+    detection.agents[1].node_ok = false;
+    assert_eq!(
+        launch(&session(AgentKind::Claude, temp.path()), &detection, &home)
+            .err()
+            .unwrap()
+            .to_string(),
+        "找不到 claude"
+    );
+    assert_eq!(
+        launch(&session(AgentKind::Codex, temp.path()), &detection, &home).err(),
+        Some(LaunchError::MissingNode)
+    );
+    let mut record = session(AgentKind::Pi, temp.path());
+    record.launch.extra_args_json = "{}".into();
+    assert_eq!(
+        launch(&record, &detection, &home).err(),
+        Some(LaunchError::InvalidSnapshot)
+    );
+}
+
+#[test]
+fn recovery_selects_vendor_args_only_for_nonempty_transcripts() {
+    let temp = temp();
+    let home = temp.path().join("h");
+    cache(&home, "/bin/zsh");
+    let dirs = dirs(temp.path());
+    let detection = detected();
+    for kind in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
+        let mut record = session(kind, temp.path());
+        record.transcript_path = Some(temp.path().join("recorded.jsonl").to_str().unwrap().into());
+        let new = launch(&record, &detection, &home).unwrap().argv;
+        let check = |record: &Session, reason| {
+            let result = recover(record, &detection, &home, &dirs).unwrap();
+            assert_eq!(result.mode, RecoveryMode::New(reason));
+            assert_eq!(result.launch.argv, new);
+        };
+        check(&record, NewReason::MissingVendorId);
+        record.vendor_session_id = Some(VENDOR.into());
+        check(&record, NewReason::TranscriptUnavailable);
+        let transcript = if kind == AgentKind::Agy {
+            dirs.agy_transcript(VENDOR).unwrap()
+        } else {
+            PathBuf::from(record.transcript_path.as_ref().unwrap())
+        };
+        fixture(&transcript, "");
+        check(&record, NewReason::TranscriptEmpty);
+        fixture(&transcript, "some bytes");
+        let result = recover(&record, &detection, &home, &dirs).unwrap();
+        assert_eq!(result.mode, RecoveryMode::Resume);
+        let expected = match kind {
+            AgentKind::Claude => vec![
+                "/fixture/bin/claude",
+                "--model",
+                "model",
+                "--effort",
+                "high",
+                "--flag",
+                "literal single argument",
+                "--resume",
+                VENDOR,
+            ],
+            AgentKind::Codex => vec![
+                "/fixture/bin/codex",
+                "resume",
+                "-m",
+                "model",
+                "-c",
+                r#"model_reasoning_effort="high""#,
+                "--flag",
+                "literal single argument",
+                VENDOR,
+            ],
+            AgentKind::Agy => vec![
+                "/fixture/bin/agy",
+                "--model",
+                "model",
+                "--effort",
+                "high",
+                "--flag",
+                "literal single argument",
+                "--conversation",
+                VENDOR,
+            ],
+            _ => unreachable!(),
+        };
+        assert_eq!(result.launch.argv, expected);
+        fs::remove_file(transcript).unwrap();
+    }
+}
+
+#[test]
+fn pi_delegates_resume_to_cli_and_shell_always_starts_new() {
+    let temp = temp();
+    let home = temp.path().join("h");
+    cache(&home, "/bin/zsh");
+    let dirs = dirs(temp.path());
+    let detection = detected();
+    for (kind, mode) in [
+        (AgentKind::Pi, RecoveryMode::Resume),
+        (AgentKind::Shell, RecoveryMode::New(NewReason::Shell)),
+    ] {
+        let mut record = session(kind, temp.path());
+        let plan = recover(&record, &detection, &home, &dirs).unwrap();
+        assert_eq!(plan.mode, mode);
+        assert_eq!(
+            plan.launch.argv,
+            launch(&record, &detection, &home).unwrap().argv
+        );
+        record.cwd = temp.path().join("absent").to_str().unwrap().into();
+        assert_eq!(
+            recover(&record, &detection, &home, &dirs).err(),
+            Some(LaunchError::CwdUnavailable)
+        );
+    }
+}
