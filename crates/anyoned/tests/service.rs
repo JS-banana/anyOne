@@ -116,14 +116,19 @@ fn input_flushing_resize_exclusive_attachment_and_exit_order() {
     let daemon = Daemon::new();
     let mut first = daemon.client();
     let uuid = uuid(2);
+    // sh's read builtin can lose the last input byte when interrupted by a
+    // WINCH trap (M2-a1 rework 3). Signal first, then read with head.
     let pid = first.spawn(
         daemon.home(),
         uuid,
         r#"
         /bin/stty -echo -opost
-        trap '/bin/stty size' WINCH
+        resized=0
+        trap '/bin/stty size; resized=1' WINCH
         printf ready
-        while ! IFS= read -r line; do :; done
+        while [ "$resized" = 0 ]; do /bin/sleep .01; done
+        trap - WINCH
+        line=$(/usr/bin/head -n 1) || exit 8
         printf 'seen:%s' "$line"
         exit 7
     "#,

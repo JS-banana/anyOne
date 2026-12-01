@@ -288,12 +288,15 @@ fn spawn_does_not_inherit_host_fd() {
 fn input_resize_and_winch() {
     use AnyoneStatus::*;
     let rt = Runtime::new(false);
+    // sh's read builtin can lose the last input byte when interrupted by a
+    // WINCH trap (M2-a1 rework 3). Let cat read after the signal handler returns.
     let id = rt.shell(
         r#"
         /bin/stty -echo
-        trap '/bin/stty size; printf "\033]2;winch\007"' WINCH
+        resized=0
+        trap '/bin/stty size; printf "\033]2;winch\007"; resized=1' WINCH
         printf '\033]2;ready\007'
-        while ! read -r start; do :; done
+        while [ "$resized" = 0 ]; do /bin/sleep .01; done
         exec /bin/cat
     "#,
     );
@@ -306,7 +309,7 @@ fn input_resize_and_winch() {
     rt.until(|ev| ev.id == id && ev.title == "winch");
     let text = rt.screen(id).unwrap();
     assert!(text.contains("41 100"), "{text:?}");
-    assert_eq!(rt.write(id, b"start\nonly-cat\n"), AnyoneOk);
+    assert_eq!(rt.write(id, b"only-cat\n"), AnyoneOk);
     rt.visible(id);
     rt.until(|ev| {
         ev.id == id
