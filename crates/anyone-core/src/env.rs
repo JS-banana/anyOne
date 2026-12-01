@@ -75,14 +75,14 @@ struct Cache {
 pub(super) const AGENT_COUNT: usize = 4;
 const AGENTS: [&str; AGENT_COUNT] = ["claude", "codex", "agy", "pi"];
 
-pub(super) struct Agent {
+pub struct Agent {
     pub kind: &'static str,
     pub path: Option<PathBuf>,
     pub node_ok: bool,
 }
 
-pub(super) struct Detection {
-    pub mode: Mode,
+pub struct Detection {
+    pub(super) mode: Mode,
     pub agents: [Agent; AGENT_COUNT],
 }
 
@@ -358,7 +358,9 @@ fn write_cache(home: &Path, cache: &Cache) -> Result<(), Error> {
     .map_err(|_| Error::CacheWrite)
 }
 
-pub(super) fn launch_environment(home: &Path, session_uuid: &str) -> Variables {
+/// Read the cached login environment, or use the inherited environment if unavailable.
+/// Call on a background thread; `home` is ANYONE_HOME, not the user's home.
+pub fn launch_environment(home: &Path, session_uuid: &str) -> Variables {
     let mut vars =
         clean(read_cache(home).map_or_else(|| env::vars_os().collect(), |cache| cache.variables));
     let overrides = [
@@ -380,7 +382,8 @@ pub(super) fn launch_environment(home: &Path, session_uuid: &str) -> Variables {
     vars
 }
 
-pub(super) fn cached_detection() -> Option<Detection> {
+/// Detect executables from the cached environment on a background thread.
+pub fn cached_detection() -> Option<Detection> {
     read_cache(&home().ok()?).map(|cache| cache.detect())
 }
 

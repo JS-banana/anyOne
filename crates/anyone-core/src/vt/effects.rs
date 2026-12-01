@@ -138,11 +138,7 @@ impl Text {
 
     fn cleaned(&self) -> String {
         let mut text = self.plain();
-        text.retain(|c| {
-            !c.is_control()
-                && !matches!(c,
-            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        });
+        text.retain(crate::text::is_display_char);
         text
     }
 }

@@ -1,0 +1,7 @@
+{
+  "claude.jsonl": "Reply with exactly: ok",
+  "claude-noise.jsonl": "这里的上下键能不能 换个箭头",
+  "codex.rollout.jsonl": "Reply with exactly: ok",
+  "pi.jsonl": "Reply with exactly: ok",
+  "agy.transcript.jsonl": "Reply with exactly: ok"
+}
