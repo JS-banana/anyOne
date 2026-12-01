@@ -1033,6 +1033,13 @@ mod tests {
         assert!(home.starts_with("/private/tmp") && home != Path::new("/private/tmp"));
         assert!(home.read_dir().unwrap().next().is_none());
 
+        // Keep the original back-to-back measurement and also measure keys
+        // spaced far enough apart for the 4 ms Dirty interval to have elapsed.
+        measure_key_to_dirty(&home, Duration::ZERO);
+        measure_key_to_dirty(&home, Duration::from_millis(10));
+    }
+
+    fn measure_key_to_dirty(home: &Path, idle: Duration) {
         let (send, recv) = std::sync::mpsc::channel();
         let rt = AnyoneRuntime(
             io::Runtime::new(Box::new(move |_, event| {
@@ -1046,7 +1053,7 @@ mod tests {
         let id = rt.0.spawn(io::Spawn {
             argv: ["/bin/sh", "-c", r#"/bin/stty raw -echo || exit 2; printf '\033]2;echo-ready\007'; exec /bin/cat"#]
                 .map(Into::into).into(),
-            cwd: home,
+            cwd: home.to_owned(),
             size: pty::Size { cols: 220, rows: 2, cell_w: 8, cell_h: 16 },
         }).unwrap().id;
         let timeout = Duration::from_secs(3);
@@ -1064,6 +1071,9 @@ mod tests {
         };
         let mut samples = Vec::with_capacity(200);
         for count in 1..=200 {
+            if !idle.is_zero() {
+                std::thread::sleep(idle);
+            }
             let start = std::time::Instant::now();
             assert_eq!(
                 unsafe { anyone_session_key(&rt, id, &key) },
@@ -1082,8 +1092,9 @@ mod tests {
             samples[(samples.len() * percent).div_ceil(100) - 1].as_secs_f64() * 1e3
         };
         println!(
-            "key FFI → cat echo Dirty ({} samples): P50={:.3} ms, P95={:.3} ms",
+            "key FFI → cat echo Dirty ({} samples, idle={} ms): P50={:.3} ms, P95={:.3} ms",
             samples.len(),
+            idle.as_millis(),
             ms(50),
             ms(95)
         );

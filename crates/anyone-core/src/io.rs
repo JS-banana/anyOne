@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 const IO_BUDGET: usize = 64 * 1024;
 pub(crate) const WRITE_LIMIT: usize = 8 * 1024 * 1024;
 pub(crate) const PASTE_TEXT_LIMIT: usize = WRITE_LIMIT - PASTE_FRAMING;
-const DIRTY_DELAY: Duration = Duration::from_millis(4);
+const DIRTY_INTERVAL: Duration = Duration::from_millis(4);
 const SUMMARY_INTERVAL: Duration = Duration::from_millis(250);
 const REAP_RETRY: Duration = Duration::from_millis(1);
 
@@ -410,6 +410,7 @@ struct Session {
     close_due: Option<Instant>,
     visible: bool,
     dirty_due: Option<Instant>,
+    last_dirty: Option<Instant>,
     engine_hold: Option<Instant>,
     hold_due: Option<Instant>,
     summary: Summary,
@@ -443,6 +444,7 @@ impl Session {
             close_due: None,
             visible: false,
             dirty_due: None,
+            last_dirty: None,
             engine_hold: None,
             hold_due: None,
             summary: Summary::default(),
@@ -456,13 +458,13 @@ impl Session {
         if self.visible
             && self.hold_due.is_none()
             && self.closing.is_none()
-            && (immediate || self.dirty_due.is_none())
+            && (immediate || self.dirty_due.is_none_or(|pending| due < pending))
         {
             self.dirty_due = Some(due);
         }
     }
 
-    fn effects(&mut self, effects: Effects, now: Instant, updated: bool) {
+    fn effects(&mut self, effects: Effects, now: Instant, output: bool) {
         if effects.held_since != self.engine_hold {
             if let Some(start) = effects.held_since {
                 // Match the frame's deadline, even if feeding the rest of
@@ -474,8 +476,13 @@ impl Session {
             }
             self.engine_hold = effects.held_since;
         }
-        if updated {
-            self.dirty(now + DIRTY_DELAY, false);
+        if output {
+            // Wake on the leading edge after idle; coalesce the rest of a
+            // burst against the last callback, not the arrival of each read.
+            let due = self
+                .last_dirty
+                .map_or(now, |last| now.max(last + DIRTY_INTERVAL));
+            self.dirty(due, false);
         }
         let s = &mut self.summary;
         let changed = effects.status.is_some()
@@ -635,7 +642,7 @@ impl Session {
         Ok(())
     }
 
-    fn apply_effects(&mut self, shared: &Shared, id: u64, mut effects: Effects, updated: bool) {
+    fn apply_effects(&mut self, shared: &Shared, id: u64, mut effects: Effects, output: bool) {
         if self.pty.is_none() {
             // Replay's WRITE_PTY replies are historical: never enqueue them.
             self.summary.dropped_replies = self
@@ -658,7 +665,7 @@ impl Session {
                 }
             }
         }
-        self.effects(effects, Instant::now(), updated);
+        self.effects(effects, Instant::now(), output);
     }
 
     fn flush(&mut self, shared: &Shared, id: u64) -> io::Result<()> {
@@ -715,7 +722,10 @@ impl Session {
         {
             return Err(error);
         }
-        self.apply_effects(shared, id, effects, true);
+        self.apply_effects(shared, id, effects, false);
+        // Keep the existing deferred resize wake. Actual output can still
+        // advance it without postponing an already scheduled wake.
+        self.dirty(Instant::now() + DIRTY_INTERVAL, false);
         Ok(())
     }
 
@@ -869,6 +879,7 @@ impl Session {
         }
         if self.dirty_due.is_some_and(|due| now >= due) {
             self.dirty_due = None;
+            self.last_dirty = Some(Instant::now());
             callback(id, Event::Dirty);
         }
         let mut summary_due = None;
