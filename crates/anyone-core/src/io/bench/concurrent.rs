@@ -53,41 +53,46 @@ enum Notice {
 
 fn runtime() -> (Runtime, mpsc::Receiver<(u64, Notice)>) {
     let (tx, rx) = mpsc::channel();
-    let rt = Runtime::new(Box::new(move |id, event| {
-        let notice = match event {
-            Event::RuntimeFailed => Notice::Failed,
-            Event::Summary(s) if s.io_error || s.callback_panicked || s.dropped_replies != 0 => {
-                eprintln!(
-                    "PTY {id}: io_error={}, callback_panicked={}, dropped_replies={}",
-                    s.io_error, s.callback_panicked, s.dropped_replies
-                );
-                Notice::Failed
-            }
-            Event::Summary(s) if let Some(exit) = s.exit => {
-                match (
-                    exit,
-                    s.title
-                        .strip_prefix("bench-bytes:")
-                        .and_then(|n| n.parse().ok()),
-                ) {
-                    (Exit::Code(0), Some(bytes)) => Notice::Done(bytes),
-                    _ => {
-                        eprintln!(
-                            "PTY {id}: unexpected exit {exit:?} with marker {}",
-                            s.title.starts_with("bench-bytes:")
-                        );
-                        Notice::Failed
+    let rt = Runtime::new(
+        Box::new(move |id, event| {
+            let notice = match event {
+                Event::RuntimeFailed => Notice::Failed,
+                Event::Summary(s)
+                    if s.io_error || s.callback_panicked || s.dropped_replies != 0 =>
+                {
+                    eprintln!(
+                        "PTY {id}: io_error={}, callback_panicked={}, dropped_replies={}",
+                        s.io_error, s.callback_panicked, s.dropped_replies
+                    );
+                    Notice::Failed
+                }
+                Event::Summary(s) if let Some(exit) = s.exit => {
+                    match (
+                        exit,
+                        s.title
+                            .strip_prefix("bench-bytes:")
+                            .and_then(|n| n.parse().ok()),
+                    ) {
+                        (Exit::Code(0), Some(bytes)) => Notice::Done(bytes),
+                        _ => {
+                            eprintln!(
+                                "PTY {id}: unexpected exit {exit:?} with marker {}",
+                                s.title.starts_with("bench-bytes:")
+                            );
+                            Notice::Failed
+                        }
                     }
                 }
-            }
-            Event::Summary(s) if s.title == "bench-ready" => {
-                // SAFETY: this is the runtime's IO pthread, live through both CPU samples.
-                Notice::Ready(unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) })
-            }
-            _ => return,
-        };
-        let _ = tx.send((id, notice));
-    }))
+                Event::Summary(s) if s.title == "bench-ready" => {
+                    // SAFETY: this is the runtime's IO pthread, live through both CPU samples.
+                    Notice::Ready(unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) })
+                }
+                _ => return,
+            };
+            let _ = tx.send((id, notice));
+        }),
+        None,
+    )
     .unwrap();
     (rt, rx)
 }

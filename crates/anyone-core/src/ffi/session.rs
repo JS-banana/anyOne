@@ -39,6 +39,7 @@ impl AnyoneSpawnResult {
             AnyoneSystemError => "system_error",
             AnyoneUnsafe => "unsafe_paste",
             AnyoneSelectionTooLarge => "selection_too_large",
+            AnyoneDaemonIncompatible => "daemon_incompatible",
         };
         Self {
             id: 0,

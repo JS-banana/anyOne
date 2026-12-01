@@ -41,6 +41,7 @@ pub(crate) enum Error {
     System,
     Unsafe,
     SelectionTooLarge,
+    DaemonIncompatible,
 }
 
 pub(crate) struct Spawn {
@@ -74,6 +75,7 @@ pub(crate) enum Event<'a> {
     MouseMode(MouseMode),
     Summary(&'a Summary),
     RuntimeFailed,
+    DaemonIncompatible,
 }
 
 pub(super) type Callback = dyn Fn(u64, Event<'_>) + Send;
@@ -148,7 +150,15 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    pub fn new(callback: Box<Callback>) -> io::Result<Self> {
+    pub fn new(callback: Box<Callback>, executable: Option<PathBuf>) -> io::Result<Self> {
+        Self::start(callback, executable, None)
+    }
+
+    pub(super) fn start(
+        callback: Box<Callback>,
+        executable: Option<PathBuf>,
+        home: Option<PathBuf>,
+    ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             queue: Queue::new()?,
             inbox: Mutex::new(Inbox {
@@ -166,7 +176,9 @@ impl Runtime {
                 let code = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
                 let _ = ready.send(code);
                 let result = if code == 0 {
-                    match catch_unwind(AssertUnwindSafe(|| Driver::new(&worker).run(&*callback))) {
+                    match catch_unwind(AssertUnwindSafe(|| {
+                        Driver::new(&worker, executable, home).run(&*callback)
+                    })) {
                         Ok(result) => result,
                         Err(payload) => {
                             // Dropping a custom panic payload could panic again.

@@ -150,8 +150,14 @@ impl Runtime {
             reenter,
         });
         // SAFETY: the heap context is retained until after runtime_free.
-        let raw =
-            unsafe { anyone_runtime_new(Some(callback), Arc::as_ptr(&ctx).cast_mut().cast()) };
+        let raw = unsafe {
+            anyone_runtime_new(
+                Some(callback),
+                Arc::as_ptr(&ctx).cast_mut().cast(),
+                ptr::null(),
+                0,
+            )
+        };
         assert!(!raw.is_null(), "runtime_new failed");
         ctx.rt.store(raw, Ordering::Release);
         Self {

@@ -1,4 +1,5 @@
 //! Client side of the anyoned v1 socket protocol.
+mod launch;
 mod socket;
 pub(super) use socket::Socket;
 
@@ -6,7 +7,8 @@ use anyoned::protocol::{self, ErrorCode, Message, Request};
 use std::{
     io::{self, Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
-    time::Instant,
+    path::Path,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug)]
@@ -14,6 +16,46 @@ pub(super) enum Handshake {
     Ready(UnixStream),
     Replace,
     Incompatible,
+}
+
+pub(super) fn connect(home: &Path, executable: Option<&Path>) -> io::Result<Handshake> {
+    let path = home.join("run/anyoned.sock");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut child: Option<launch::Child> = None;
+    let mut replaced = false;
+    loop {
+        remaining(deadline)?;
+        match UnixStream::connect(&path).and_then(|socket| handshake(socket, deadline)) {
+            Ok(Handshake::Replace) if !replaced => {
+                // Shutdown was acknowledged. Let the old endpoint disappear;
+                // the lock still serializes startups if it hasn't deregistered yet.
+                replaced = true;
+            }
+            Ok(Handshake::Replace) => return Err(invalid_handshake()),
+            Ok(state) => return Ok(state),
+            Err(error) if retry_start(&error) => {
+                let Some(binary) = executable else {
+                    return Err(error);
+                };
+                if !child.as_mut().is_some_and(launch::Child::running) {
+                    child = Some(launch::launch(binary, home)?);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        std::thread::sleep(remaining(deadline)?.min(Duration::from_millis(20)));
+    }
+}
+
+fn retry_start(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+    )
 }
 
 /// The hello and shutdown layouts are frozen even when the versions differ.
@@ -93,7 +135,7 @@ fn prepare(stream: &UnixStream) -> io::Result<()> {
     Ok(())
 }
 
-fn remaining(deadline: Instant) -> io::Result<std::time::Duration> {
+fn remaining(deadline: Instant) -> io::Result<Duration> {
     let time = deadline.saturating_duration_since(Instant::now());
     if time.is_zero() {
         Err(io::ErrorKind::TimedOut.into())

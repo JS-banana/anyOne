@@ -88,6 +88,7 @@ enum AnyoneStatus
   AnyoneSystemError = 7,
   AnyoneUnsafe = 8,
   AnyoneSelectionTooLarge = 9,
+  AnyoneDaemonIncompatible = 10,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;
@@ -122,6 +123,7 @@ enum AnyoneEventKind
   AnyoneSummary = 2,
   AnyoneRuntimeFailed = 3,
   AnyoneMouseMode = 4,
+  AnyoneDaemonVersionMismatch = 5,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneEventKind AnyoneEventKind;
@@ -330,8 +332,7 @@ typedef struct {
   uint64_t dropped_clipboard;
   bool vt_callback_panicked;
   /**
-   * The session's transport failed and the core closed it. Exit still
-   * describes the reaped process, when available.
+   * The session's transport failed; its last screen remains available.
    */
   bool io_error;
   /**
@@ -552,14 +553,20 @@ AnyoneRenderResult anyone_render_frame(const AnyoneRuntime *rt,
  * Creates a worker and returns an owned handle, or NULL on failure. A NULL
  * callback is allowed. Callbacks run on the IO thread; copy all data before
  * returning. A callback must not block waiting for that thread or unwind.
+ * A nonempty daemon path is absolute UTF-8; an empty path permits replay
+ * and connecting to an existing daemon, but disables launching one.
  *
  * # Safety
  * The callback and its context must be valid on the IO thread until free returns.
+ * When daemon_path_len is nonzero, daemon_path must be readable for this call.
  */
-AnyoneRuntime *anyone_runtime_new(void (*callback)(void *ctx, const AnyoneEvent *event), void *ctx);
+AnyoneRuntime *anyone_runtime_new(void (*callback)(void *ctx, const AnyoneEvent *event),
+                                  void *ctx,
+                                  const uint8_t *daemon_path,
+                                  size_t daemon_path_len);
 
 /**
- * Blocks while closing sessions and joining the IO thread. Do not call on
+ * Disconnects from the daemon without closing sessions, and joins the IO thread. Do not call on
  * the main thread. From a callback returns AnyoneWouldBlock without freeing.
  * NULL is a no-op. Otherwise consumes the handle even on worker failure.
  *

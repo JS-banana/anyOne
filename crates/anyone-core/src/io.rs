@@ -7,6 +7,8 @@ mod session;
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 mod tests;
 
 use crate::{
@@ -23,14 +25,15 @@ use runtime::{
 };
 pub(crate) use runtime::{Error, Event, PASTE_TEXT_LIMIT, Runtime, Spawn, Spawned, WRITE_LIMIT};
 use session::{Replay, Session};
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     collections::{HashMap, VecDeque},
     io,
     mem::{self, MaybeUninit},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const IO_BUDGET: usize = 64 * 1024;
@@ -55,19 +58,23 @@ struct Driver<'a> {
     spawning: HashMap<u32, PendingSpawn>,
     socket: Option<Socket>,
     home: Option<PathBuf>,
+    executable: Option<PathBuf>,
+    incompatible: bool,
     next_id: u64,
     keys: Option<KeyEncoder>,
 }
 
 impl<'a> Driver<'a> {
-    fn new(shared: &'a Shared) -> Self {
+    fn new(shared: &'a Shared, executable: Option<PathBuf>, home: Option<PathBuf>) -> Self {
         Self {
             shared,
             sessions: HashMap::new(),
             remote: HashMap::new(),
             spawning: HashMap::new(),
             socket: None,
-            home: None,
+            home,
+            executable,
+            incompatible: false,
             next_id: 3,
             keys: KeyEncoder::new(),
         }
@@ -117,20 +124,23 @@ impl<'a> Driver<'a> {
 
     fn connect(&mut self, home: &Path) -> Result<(), Error> {
         if self.socket.is_none() {
-            let stream =
-                UnixStream::connect(home.join("run/anyoned.sock")).map_err(|_| Error::System)?;
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let Handshake::Ready(stream) =
-                daemon::handshake(stream, deadline).map_err(|_| Error::System)?
-            else {
-                return Err(Error::System);
-            };
-            self.socket = Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
+            match daemon::connect(home, self.executable.as_deref()).map_err(|_| Error::System)? {
+                Handshake::Ready(stream) => {
+                    self.socket =
+                        Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
+                }
+                Handshake::Incompatible => return Err(Error::DaemonIncompatible),
+                Handshake::Replace => return Err(Error::System),
+            }
         }
         Ok(())
     }
 
-    fn spawn(&mut self, spec: Spawn, reply: SpawnReply) {
+    fn spawn(&mut self, spec: Spawn, reply: SpawnReply, callback: &Callback) {
+        if self.incompatible {
+            let _ = reply.send(Err(Error::DaemonIncompatible));
+            return;
+        }
         match self.prepare_spawn(spec) {
             Ok((id, uuid, screen, frame)) => {
                 self.spawning.insert(
@@ -147,6 +157,10 @@ impl<'a> Driver<'a> {
                     .control(frame);
             }
             Err(error) => {
+                if error == Error::DaemonIncompatible {
+                    self.incompatible = true;
+                    callback(0, Event::DaemonIncompatible);
+                }
                 let _ = reply.send(Err(error));
             }
         }
@@ -260,7 +274,7 @@ impl<'a> Driver<'a> {
                 // Only deliver closes explicitly requested before shutdown.
                 for cmd in commands.drain(..) {
                     if matches!(cmd, Command::Close(_)) {
-                        self.command(cmd);
+                        self.command(cmd, callback);
                     }
                 }
                 if let Some(mut socket) = self.socket.take() {
@@ -268,10 +282,16 @@ impl<'a> Driver<'a> {
                 }
                 return Ok(());
             }
+            self.read_socket(read);
             for cmd in commands.drain(..) {
-                self.command(cmd);
+                self.command(cmd, callback);
             }
-            self.service_socket(read, write);
+            if let Some(socket) = &mut self.socket
+                && ((write && socket.flush().is_err())
+                    || socket.watch_write(&self.shared.queue).is_err())
+            {
+                self.disconnect();
+            }
             let mut next = None;
             let mut has_dirty_deadline = false;
             let mut replay_pending = false;
@@ -308,26 +328,17 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn service_socket(&mut self, read: bool, write: bool) {
-        if let Some(socket) = &mut self.socket {
-            if read || socket.has_buffered() {
-                match socket.read(read) {
-                    Ok(messages) => {
-                        for message in messages {
-                            self.message(message);
-                        }
-                    }
-                    Err(_) => {
-                        self.disconnect();
-                        return;
+    fn read_socket(&mut self, read: bool) {
+        if let Some(socket) = &mut self.socket
+            && (read || socket.has_buffered())
+        {
+            match socket.read(read) {
+                Ok(messages) => {
+                    for message in messages {
+                        self.message(message);
                     }
                 }
-            }
-            if let Some(socket) = &mut self.socket
-                && ((write && socket.flush().is_err())
-                    || socket.watch_write(&self.shared.queue).is_err())
-            {
-                self.disconnect();
+                Err(_) => self.disconnect(),
             }
         }
     }
@@ -425,9 +436,9 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn command(&mut self, cmd: Command) {
+    fn command(&mut self, cmd: Command, callback: &Callback) {
         match cmd {
-            Command::Spawn(spec, reply) => self.spawn(spec, reply),
+            Command::Spawn(spec, reply) => self.spawn(spec, reply, callback),
             Command::Replay(bytes, size, reply) => {
                 let _ = reply.send(self.replay(bytes, size));
             }

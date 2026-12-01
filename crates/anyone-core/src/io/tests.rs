@@ -1,8 +1,13 @@
-use super::{session::DIRTY_INTERVAL, *};
+use super::{
+    session::DIRTY_INTERVAL,
+    test_support::{Embedded, RealDaemon, eventually},
+    *,
+};
 use crate::{
     ffi::{ANYONE_MOUSE_MOTION, AnyoneMouseEvent},
     vt::{AnyoneFrame, AnyoneRenderResult, Effects, HOLD_LIMIT, pointer::Scroll},
 };
+use anyoned::protocol::{Exit, MAX_DATA};
 use std::{ffi::OsString, sync::mpsc, thread, time::Duration};
 
 const SIZE: Size = Size {
@@ -18,7 +23,7 @@ fn screen() -> Terminal {
 
 #[test]
 fn concurrent_close_does_not_reinsert_render_borrow() {
-    let rt = Runtime::new(Box::new(|_, _| {})).unwrap();
+    let rt = Runtime::new(Box::new(|_, _| {}), None).unwrap();
     let id = rt.replay(b"", SIZE).unwrap();
     let screen = rt.screen(id).unwrap();
     screen.lock().unwrap().write(b"Z");
@@ -59,11 +64,14 @@ fn worker_panic_disconnects_waiters() {
     let timeout = Duration::from_secs(3);
     let (failed, failure) = mpsc::channel();
     let rt = Arc::new(
-        Runtime::new(Box::new(move |id, event| {
-            if matches!(event, Event::RuntimeFailed) {
-                failed.send(id).unwrap();
-            }
-        }))
+        Runtime::new(
+            Box::new(move |id, event| {
+                if matches!(event, Event::RuntimeFailed) {
+                    failed.send(id).unwrap();
+                }
+            }),
+            None,
+        )
         .unwrap(),
     );
     let id = rt.replay(b"", SIZE).unwrap();
@@ -123,14 +131,18 @@ fn worker_panic_disconnects_waiters() {
 fn panicking_callback_reports_failure_once_and_runtime_drops() {
     let timeout = Duration::from_secs(3);
     let (failed, failure) = mpsc::channel();
-    let rt = Runtime::new(Box::new(move |id, event| {
-        match event {
-            Event::Summary(_) | Event::MouseMode(_) => return,
-            Event::Dirty => (),
-            Event::RuntimeFailed => failed.send(id).unwrap(),
-        }
-        panic!("injected callback panic");
-    }))
+    let rt = Runtime::new(
+        Box::new(move |id, event| {
+            match event {
+                Event::Summary(_) | Event::MouseMode(_) => return,
+                Event::Dirty => (),
+                Event::RuntimeFailed => failed.send(id).unwrap(),
+                Event::DaemonIncompatible => return,
+            }
+            panic!("injected callback panic");
+        }),
+        None,
+    )
     .unwrap();
     let id = rt.replay(b"", SIZE).unwrap();
     rt.visible(id, true).unwrap();
@@ -148,11 +160,14 @@ fn panicking_callback_reports_failure_once_and_runtime_drops() {
 #[test]
 fn loop_error_reports_runtime_failure_without_panicking() {
     let (failed, failure) = mpsc::channel();
-    let rt = Runtime::new(Box::new(move |id, event| {
-        if matches!(event, Event::RuntimeFailed) {
-            failed.send(id).unwrap();
-        }
-    }))
+    let rt = Runtime::new(
+        Box::new(move |id, event| {
+            if matches!(event, Event::RuntimeFailed) {
+                failed.send(id).unwrap();
+            }
+        }),
+        None,
+    )
     .unwrap();
     rt.shared.queue.fail_next_add(0, libc::EVFILT_TIMER);
     // A trailing synchronized-output hold asks the loop to arm a timer.
@@ -169,14 +184,17 @@ fn saturated_motion_mailbox_still_delivers_mouse_release() {
     let (entered, waiting) = mpsc::sync_channel(1);
     let (resume, paused) = mpsc::sync_channel(1);
     let paused = Mutex::new(Some(paused));
-    let rt = Runtime::new(Box::new(move |_, event| {
-        if matches!(event, Event::Dirty)
-            && let Some(paused) = paused.lock().unwrap().take()
-        {
-            entered.send(()).unwrap();
-            paused.recv_timeout(timeout).unwrap();
-        }
-    }))
+    let rt = Runtime::new(
+        Box::new(move |_, event| {
+            if matches!(event, Event::Dirty)
+                && let Some(paused) = paused.lock().unwrap().take()
+            {
+                entered.send(()).unwrap();
+                paused.recv_timeout(timeout).unwrap();
+            }
+        }),
+        None,
+    )
     .unwrap();
     let id = rt.replay(b"alpha beta", SIZE).unwrap();
     let another = rt.replay(b"another", SIZE).unwrap();
@@ -232,11 +250,14 @@ fn saturated_motion_mailbox_still_delivers_mouse_release() {
 fn normal_shutdown_and_drop_do_not_report_runtime_failure() {
     for explicit in [true, false] {
         let (failed, failure) = mpsc::channel();
-        let rt = Runtime::new(Box::new(move |id, event| {
-            if matches!(event, Event::RuntimeFailed) {
-                failed.send(id).unwrap();
-            }
-        }))
+        let rt = Runtime::new(
+            Box::new(move |id, event| {
+                if matches!(event, Event::RuntimeFailed) {
+                    failed.send(id).unwrap();
+                }
+            }),
+            None,
+        )
         .unwrap();
         let id = rt.replay(b"normal shutdown", SIZE).unwrap();
         rt.visible(id, true).unwrap();
@@ -251,7 +272,7 @@ fn normal_shutdown_and_drop_do_not_report_runtime_failure() {
 
 #[test]
 fn invalid_spawn_is_rejected_before_dispatch() {
-    let rt = Runtime::new(Box::new(|_, _| {})).unwrap();
+    let rt = Runtime::new(Box::new(|_, _| {}), None).unwrap();
     rt.shutdown().unwrap();
     let run = |argv: &[&str], cwd: &str| {
         rt.spawn(Spawn {
@@ -335,4 +356,102 @@ fn continuous_hold_keeps_first_deadline() {
     };
     session.tick(1, &callback, start.unwrap() + HOLD_LIMIT);
     assert_eq!(rx.try_recv(), Ok(()));
+}
+
+#[test]
+fn framed_input_preserves_order_and_returns_all_credit() {
+    let daemon = Embedded::new();
+    let capture = tempfile::NamedTempFile::new_in(daemon.home.path()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let rt = daemon.runtime(Box::new(move |id, event| {
+        if matches!(event, Event::Summary(s) if s.title == "ready" && s.exit.is_none()) {
+            tx.send(id).unwrap();
+        }
+    }));
+    let argv = [
+        "/bin/sh",
+        "-c",
+        r#"/bin/stty raw -echo; printf '\033]2;ready\007'; exec /bin/cat > "$1""#,
+        "sh",
+        capture.path().to_str().unwrap(),
+    ];
+    let id = rt
+        .spawn(Spawn {
+            argv: argv.map(Into::into).into(),
+            cwd: daemon.home.path().into(),
+            size: SIZE,
+        })
+        .unwrap()
+        .id;
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), id);
+    let data: Vec<_> = (0..(3 * MAX_DATA + 17)).map(|n| (n % 251) as u8).collect();
+    rt.write(id, &data).unwrap();
+    rt.write(id, b"tail").unwrap();
+    eventually(|| std::fs::metadata(capture.path()).unwrap().len() == (data.len() + 4) as u64);
+    let actual = std::fs::read(capture.path()).unwrap();
+    assert_eq!(&actual[..data.len()], data);
+    assert_eq!(&actual[data.len()..], b"tail");
+    eventually(|| rt.shared.inbox.lock().unwrap().sessions[&id].pending == 0);
+    // An illegal wire-sized spawn does not affect the already open connection.
+    let oversized = Spawn {
+        argv: vec!["/bin/sh".into(), "x".repeat(1024 * 1024).into()],
+        cwd: daemon.home.path().into(),
+        size: SIZE,
+    };
+    assert_eq!(rt.spawn(oversized).err(), Some(Error::Invalid));
+    rt.write(id, b"still connected").unwrap();
+    eventually(|| std::fs::metadata(capture.path()).unwrap().len() == (data.len() + 19) as u64);
+    rt.close(id).unwrap();
+}
+
+#[test]
+fn killed_daemon_disconnects_both_screens_and_next_spawn_restarts() {
+    let daemon = RealDaemon::new();
+    let (tx, rx) = mpsc::channel();
+    let rt = daemon.runtime(Box::new(move |id, event| {
+        if let Event::Summary(s) = event {
+            tx.send((id, s.title.clone(), s.exit, s.io_error)).unwrap();
+        }
+    }));
+    let spawn = || {
+        rt.spawn(Spawn {
+            argv: [
+                "/bin/sh",
+                "-c",
+                r#"printf 'screen\033]2;ready\007'; exec /bin/sleep 30"#,
+            ]
+            .map(Into::into)
+            .into(),
+            cwd: daemon.home().into(),
+            size: SIZE,
+        })
+        .unwrap()
+        .id
+    };
+    assert!(!daemon.home().join("run/anyoned.sock").exists());
+    let ids = [spawn(), spawn()];
+    for id in ids {
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (id, "ready".into(), None, false)
+        );
+    }
+    let old = daemon.pid();
+    // SAFETY: the pid came from the daemon launched in our private test home.
+    assert_eq!(unsafe { libc::kill(old, libc::SIGKILL) }, 0);
+    let mut exits = [0; 2];
+    for id in &mut exits {
+        let (actual, _, exit, failed) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(failed);
+        assert_eq!(exit, Some(Exit::Unknown));
+        assert_eq!(rt.write(actual, b"no"), Err(Error::NotRunning));
+        assert_eq!(rt.screen_text(actual).unwrap().trim_end(), "screen");
+        *id = actual;
+    }
+    exits.sort_unstable();
+    assert_eq!(exits, ids);
+    let new = spawn();
+    assert_ne!(daemon.pid(), old);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap().0, new);
+    rt.close(new).unwrap();
 }

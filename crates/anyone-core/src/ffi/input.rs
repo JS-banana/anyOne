@@ -386,12 +386,15 @@ mod tests {
     fn measure_key_to_dirty(home: &Path, idle: Duration) {
         let (send, recv) = std::sync::mpsc::channel();
         let rt = AnyoneRuntime(
-            io::Runtime::new(Box::new(move |_, event| {
-                let ready = matches!(event, io::Event::Summary(s) if s.title == "echo-ready");
-                if ready || matches!(event, io::Event::Dirty) {
-                    let _ = send.send((ready, std::time::Instant::now()));
-                }
-            }))
+            io::Runtime::new(
+                Box::new(move |_, event| {
+                    let ready = matches!(event, io::Event::Summary(s) if s.title == "echo-ready");
+                    if ready || matches!(event, io::Event::Dirty) {
+                        let _ = send.send((ready, std::time::Instant::now()));
+                    }
+                }),
+                None,
+            )
             .unwrap(),
         );
         let id = rt.0.spawn(io::Spawn {

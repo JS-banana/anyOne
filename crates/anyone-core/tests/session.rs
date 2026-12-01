@@ -193,7 +193,7 @@ fn ffi_and_reentry() {
             AnyoneInvalidArgument
         );
         assert_eq!(anyone_runtime_free(ptr::null_mut()), AnyoneOk);
-        let without_callback = anyone_runtime_new(None, ptr::null_mut());
+        let without_callback = anyone_runtime_new(None, ptr::null_mut(), ptr::null(), 0);
         assert!(!without_callback.is_null());
         assert_eq!(anyone_runtime_free(without_callback), AnyoneOk);
     }

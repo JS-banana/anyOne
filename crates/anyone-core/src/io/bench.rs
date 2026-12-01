@@ -44,7 +44,7 @@ fn spawn(rt: &Runtime, argv: &[&str]) -> u64 {
 #[ignore = "spawn latency benchmark; set ANYONE_HOME to an empty /tmp directory"]
 fn bench_spawn() {
     isolated_home();
-    let rt = Runtime::new(Box::new(|_, _| {})).unwrap();
+    let rt = Runtime::new(Box::new(|_, _| {}), None).unwrap();
     let mut samples: [Duration; 50] = std::array::from_fn(|_| {
         let start = Instant::now();
         let id = spawn(&rt, &["/usr/bin/true"]);
@@ -117,14 +117,17 @@ fn bench_pty() {
         file.write_all(&mixed).unwrap();
     }
     let (tx, rx) = mpsc::channel();
-    let rt = Runtime::new(Box::new(move |_, event| {
-        let item = match event {
-            Event::Dirty => (true, None),
-            Event::Summary(s) => (false, s.exit.map(|exit| (exit, s.dropped_replies))),
-            Event::RuntimeFailed | Event::MouseMode(_) => return,
-        };
-        let _ = tx.send(item);
-    }))
+    let rt = Runtime::new(
+        Box::new(move |_, event| {
+            let item = match event {
+                Event::Dirty => (true, None),
+                Event::Summary(s) => (false, s.exit.map(|exit| (exit, s.dropped_replies))),
+                Event::RuntimeFailed | Event::MouseMode(_) | Event::DaemonIncompatible => return,
+            };
+            let _ = tx.send(item);
+        }),
+        None,
+    )
     .unwrap();
     let id = spawn(
         &rt,
@@ -177,13 +180,16 @@ fn bench_pty() {
 fn bench_render_frame() {
     use AnyoneRenderResult::AnyoneDrawn;
     let (tx, rx) = mpsc::channel();
-    let rt = Runtime::new(Box::new(move |_, ev| {
-        if let Event::Summary(s) = ev
-            && s.exit.is_some()
-        {
-            let _ = tx.send(());
-        }
-    }))
+    let rt = Runtime::new(
+        Box::new(move |_, ev| {
+            if let Event::Summary(s) = ev
+                && s.exit.is_some()
+            {
+                let _ = tx.send(());
+            }
+        }),
+        None,
+    )
     .unwrap();
     let size = Size {
         cols: 200,
@@ -290,15 +296,18 @@ fn worker_cpu(thread: libc::mach_port_t) -> f64 {
 fn bench_idle() {
     isolated_home();
     let (tx, rx) = mpsc::channel();
-    let rt = Runtime::new(Box::new(move |_, event| {
-        if let Event::Summary(s) = event
-            && s.title == "probe"
-            && s.exit.is_none()
-        {
-            // SAFETY: this is the live IO pthread, which stays alive during measurement.
-            let _ = tx.send(unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) });
-        }
-    }))
+    let rt = Runtime::new(
+        Box::new(move |_, event| {
+            if let Event::Summary(s) = event
+                && s.title == "probe"
+                && s.exit.is_none()
+            {
+                // SAFETY: this is the live IO pthread, which stays alive during measurement.
+                let _ = tx.send(unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) });
+            }
+        }),
+        None,
+    )
     .unwrap();
     spawn(
         &rt,
