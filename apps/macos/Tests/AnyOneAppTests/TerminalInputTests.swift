@@ -134,6 +134,28 @@ struct TerminalInputTests {
     #expect(events.count == 4)
   }
 
+  @Test func ctrlTabKeyEquivalentsGoToTheTerminalFirstResponder() throws {
+    _ = NSApplication.shared
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 160, height: 90), styleMask: [.titled],
+      backing: .buffered, defer: true)
+    // Zero-sized view: no renderer or subprocess. The window is never ordered front.
+    let view = TerminalView(argv: [])
+    window.contentView?.addSubview(view)
+    defer { view.removeFromSuperview() }
+    try #require(window.makeFirstResponder(view))
+    var events: [TerminalInputEvent] = []
+    view.sendInput = { events.append($0) }
+    for flags: NSEvent.ModifierFlags in [.control, [.control, .shift]] {
+      let event = try key(48, "\t", modifiers: flags)
+      #expect(view.performKeyEquivalent(with: event))
+      #expect(events.last == .key(.init(event, action: UInt32(ANYONE_KEY_PRESS))))
+    }
+    try #require(window.makeFirstResponder(window.contentView))
+    _ = view.performKeyEquivalent(with: try key(48, "\t", modifiers: .control))
+    #expect(events.count == 2)
+  }
+
   @Test func focusLossReleasesHeldKeysBeforeReportingFocusOut() throws {
     let view = TerminalView(argv: [])
     var events: [TerminalInputEvent] = []

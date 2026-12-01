@@ -433,11 +433,19 @@ final class TerminalView: NSView {
   }
 
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
-    if event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
-      == .command,
-      event.charactersIgnoringModifiers?.lowercased() == "v", window?.firstResponder === self
+    guard window?.firstResponder === self, event.type == .keyDown else {
+      return super.performKeyEquivalent(with: event)
+    }
+    let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    if flags.subtracting(.capsLock) == .command,
+      event.charactersIgnoringModifiers?.lowercased() == "v"
     {
       paste(nil)
+      return true
+    }
+    // AppKit may otherwise use Ctrl+Tab for focus navigation or window tabs.
+    if flags.contains(.control), !flags.contains(.command) {
+      keyDown(with: event)
       return true
     }
     return super.performKeyEquivalent(with: event)
