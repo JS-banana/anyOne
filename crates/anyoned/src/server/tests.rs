@@ -32,7 +32,7 @@ fn uuid(n: u8) -> Uuid {
     Uuid::new(bytes).unwrap()
 }
 
-fn add_session(server: &mut Server, home: &Path, uuid: Uuid, script: &str) -> (usize, UnixStream) {
+fn client_pair(server: &mut Server) -> (usize, Client, UnixStream) {
     let (socket, peer) = UnixStream::pair().unwrap();
     socket.set_nonblocking(true).unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(10)))
@@ -52,6 +52,11 @@ fn add_session(server: &mut Server, home: &Path, uuid: Uuid, script: &str) -> (u
         .unwrap();
     let mut client = Client::new(socket);
     client.handshake = Handshake::Compatible;
+    (id, client, peer)
+}
+
+fn add_session(server: &mut Server, home: &Path, uuid: Uuid, script: &str) -> (usize, UnixStream) {
+    let (id, mut client, peer) = client_pair(server);
     server.request(
         id,
         &mut client,
@@ -214,7 +219,8 @@ fn backpressure_root_exit_while_paused_delivers_the_tail_before_exit() {
     let socket_path = config.socket_path().unwrap();
     let mut server = Server::open(config).unwrap();
     let uuid = uuid(1);
-    let end = session::PAUSE_READ_AT;
+    let paused = session::PAUSE_READ_AT;
+    let end = paused + 4;
     let script = format!(
         r#"
         /bin/stty -opost
@@ -224,21 +230,41 @@ fn backpressure_root_exit_while_paused_delivers_the_tail_before_exit() {
             while [ ! -f release ]; do /bin/sleep .02; done
         ) &
         while [ ! -f holder ]; do /bin/sleep .02; done
-        /bin/dd if=/dev/zero bs={} count=1 2>/dev/null || exit 2
-        printf tail
+        /bin/dd if=/dev/zero bs={paused} count=1 2>/dev/null || exit 2
         while [ ! -f finish ]; do /bin/sleep .02; done
+        printf tail
         exit 7
-    "#,
-        end - 4
+    "#
     );
-    let (owner, mut peer) = add_session(&mut server, home.path(), uuid, &script);
-    let filled = fill_socket(&mut server.clients.get_mut(&owner).unwrap().socket);
-    // Put exactly one paused window of real PTY output in the ring. Don't
-    // leave more in the kernel: Darwin can wait for tty output during exit,
-    // before NOTE_EXIT, which would test a blocked writer rather than reaping.
+    // Darwin can wait for pending controlling-terminal output before it
+    // delivers NOTE_EXIT for a session leader. Give this fixture its own
+    // process group without making it a session leader, so the real
+    // NOTE_EXIT arrives with the footer still pending in the PTY.
+    let size = Size {
+        cols: 80,
+        rows: 24,
+        cell_w: 8,
+        cell_h: 16,
+    };
+    let argv = vec!["/bin/sh".into(), "-c".into(), script.into()];
+    let command = SpawnCommand::prepare(&argv, home.path())
+        .unwrap()
+        .without_session_leadership();
+    let pty = Pty::spawn(command, pty_size(size), &[]).unwrap();
+    let id = server.allocate_id().unwrap();
+    let mut session = Session::new(id, pty, size, &server.queue, server.close_grace).unwrap();
+    let (owner, mut client, mut peer) = client_pair(&mut server);
+    let filled = fill_socket(&mut client.socket);
+    client.attach(uuid, 0);
+    session.owner = Some(owner);
+    server.clients.insert(owner, client);
+    server.session_ids.insert(id, uuid);
+    server.sessions.insert(uuid, session);
+    // Fill and pause the read window before permitting the child to write
+    // its four-byte footer and exit. The owner still isn't reading.
     let mut buf = [0; MAX_DATA];
     let deadline = Instant::now() + Duration::from_secs(10);
-    while server.sessions[&uuid].ring.tail() < end {
+    while server.sessions[&uuid].ring.tail() < paused {
         server.session(uuid).unwrap().read_ready = true;
         server.service_sessions(&mut buf, Instant::now());
         assert!(
@@ -288,7 +314,6 @@ fn backpressure_root_exit_while_paused_delivers_the_tail_before_exit() {
             io::copy(&mut Read::by_ref(&mut peer).take(filled), &mut io::sink()).unwrap(),
             filled
         );
-        assert!(matches!(recv(&mut peer), Message::Spawned { .. }));
         let mut output = Vec::new();
         loop {
             match recv(&mut peer) {
