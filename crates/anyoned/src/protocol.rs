@@ -202,7 +202,10 @@ impl fmt::Debug for Request {
                 uuid, argv, env, ..
             } => d.field("uuid", uuid).field("argc", &argv.len()).field(
                 "env_names",
-                &env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                &env.iter()
+                    .map(|(name, _)| name)
+                    .filter(|name| !name.is_empty() && !name.contains(['=', '\0']))
+                    .collect::<Vec<_>>(),
             ),
             Self::Input { uuid, bytes, .. } | Self::Restore { uuid, bytes, .. } => {
                 d.field("uuid", uuid).field("bytes_len", &bytes.len())

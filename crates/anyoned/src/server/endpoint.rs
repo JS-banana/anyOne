@@ -326,3 +326,47 @@ impl Log {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn rejected_peer_is_closed_and_logged_using_real_socket_credentials() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let queue = Queue::new().unwrap();
+        let mut endpoint = Endpoint::open(home.path(), &queue).unwrap();
+        let (remote, mut client) = UnixStream::pair().unwrap();
+        let simulated_uid = endpoint.uid.wrapping_add(1);
+        assert!(accept_peer(remote, simulated_uid, &mut endpoint.log).is_none());
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        assert!(
+            fs::read_to_string(endpoint.log.path.clone())
+                .unwrap()
+                .contains("UID check failed")
+        );
+    }
+
+    #[test]
+    fn log_rolls_over_to_a_single_private_backup() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let queue = Queue::new().unwrap();
+        let mut endpoint = Endpoint::open(home.path(), &queue).unwrap();
+        let log = &mut endpoint.log;
+        let backup = log.path.with_file_name("anyoned.log.1");
+        log.file.set_len(LOG_LIMIT).unwrap();
+        log.len = LOG_LIMIT;
+        log.record("new log");
+        assert_eq!(fs::read(&log.path).unwrap(), b"new log\n");
+        assert_eq!(fs::metadata(&backup).unwrap().len(), LOG_LIMIT);
+        assert_eq!(fs::metadata(&backup).unwrap().mode() & 0o7777, 0o600);
+        log.file.set_len(LOG_LIMIT).unwrap();
+        log.len = LOG_LIMIT;
+        log.record("third log");
+        assert_eq!(fs::read(&log.path).unwrap(), b"third log\n");
+        let rolled = fs::read(backup).unwrap();
+        assert!(rolled.starts_with(b"new log\n"));
+        assert_eq!(rolled.len() as u64, LOG_LIMIT);
+    }
+}
