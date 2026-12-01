@@ -40,9 +40,28 @@ struct TerminalPointerTests {
   }
 
   @Test func pointerStyleFollowsMouseReporting() {
-    #expect(TerminalMouseMode().cursorStyle == .iBeam)
-    #expect(TerminalMouseMode(reporting: true, motion: false).cursorStyle == .arrow)
-    #expect(TerminalMouseMode(reporting: true, motion: true).cursorStyle == .arrow)
+    let reporting = TerminalMouseMode(reporting: true, motion: true)
+    #expect(TerminalMouseMode().cursorStyle(shiftHeld: false) == .iBeam)
+    #expect(TerminalMouseMode().cursorStyle(shiftHeld: true) == .iBeam)
+    #expect(reporting.cursorStyle(shiftHeld: false) == .arrow)
+    #expect(reporting.cursorStyle(shiftHeld: true) == .iBeam)
+  }
+
+  @MainActor @Test func shiftFlagsTemporarilyChangeReportingPointer() throws {
+    let view = TerminalView(argv: [])
+    view.setMouseMode(TerminalMouseMode(reporting: true, motion: false))
+    func shift(_ flags: NSEvent.ModifierFlags) throws -> NSEvent {
+      try #require(
+        NSEvent.keyEvent(
+          with: .flagsChanged, location: .zero, modifierFlags: flags, timestamp: 0,
+          windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+          isARepeat: false, keyCode: 0x38))
+    }
+    #expect(view.pointerStyle == .arrow)
+    view.flagsChanged(with: try shift(.shift))
+    #expect(view.pointerStyle == .iBeam)
+    view.flagsChanged(with: try shift([]))
+    #expect(view.pointerStyle == .arrow)
   }
 
   @MainActor @Test func terminalEditActionsUseStandardResponderSelectors() {

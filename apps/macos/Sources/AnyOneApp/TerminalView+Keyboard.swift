@@ -89,6 +89,7 @@ extension TerminalView {
   func setInputFocused(_ focused: Bool) {
     guard focused != inputFocused else { return }
     inputFocused = focused
+    setPointerShift(focused && window != nil && NSEvent.modifierFlags.contains(.shift))
     if !focused {
       for key in pressedKeys.values { sendInput(.key(key.released())) }
       pressedKeys.removeAll(keepingCapacity: true)
@@ -145,6 +146,7 @@ extension TerminalView {
   }
 
   override func flagsChanged(with event: NSEvent) {
+    setPointerShift(event.modifierFlags.contains(.shift))
     guard let action = TerminalKey.modifierAction(event) else { return }
     if action == UInt32(ANYONE_KEY_RELEASE) {
       releaseKey(with: event)

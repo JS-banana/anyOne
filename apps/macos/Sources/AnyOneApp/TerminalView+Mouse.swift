@@ -6,7 +6,9 @@ struct TerminalMouseMode: Equatable, Sendable {
   var reporting = false
   var motion = false
 
-  var cursorStyle: TerminalPointerStyle { reporting ? .arrow : .iBeam }
+  func cursorStyle(shiftHeld: Bool) -> TerminalPointerStyle {
+    reporting && !shiftHeld ? .arrow : .iBeam
+  }
 }
 
 enum TerminalPointerStyle {
@@ -92,11 +94,30 @@ extension TerminalView {
       bounds: bounds, flipped: isFlipped, metrics: cursor.metrics, scale: cursor.scale)
   }
 
+  var pointerStyle: TerminalPointerStyle { mouseMode.cursorStyle(shiftHeld: mouseShiftHeld) }
+
   func setMouseMode(_ mode: TerminalMouseMode) {
     guard mouseMode != mode else { return }
+    let previous = pointerStyle
     mouseMode = mode
     refreshMotionTracking()
-    window?.invalidateCursorRects(for: self)
+    if previous != pointerStyle { refreshPointerCursor() }
+  }
+
+  func setPointerShift(_ held: Bool) {
+    let previous = pointerStyle
+    mouseShiftHeld = held
+    if previous != pointerStyle { refreshPointerCursor() }
+  }
+
+  private func refreshPointerCursor() {
+    guard let window else { return }
+    window.invalidateCursorRects(for: self)
+    // Give feedback even if the pointer does not move after flagsChanged.
+    let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+    if window.isKeyWindow && !isHiddenOrHasHiddenAncestor && visibleRect.contains(point) {
+      pointerStyle.cursor.set()
+    }
   }
 
   private func refreshMotionTracking() {
@@ -120,7 +141,7 @@ extension TerminalView {
 
   override func resetCursorRects() {
     super.resetCursorRects()
-    addCursorRect(visibleRect, cursor: mouseMode.cursorStyle.cursor)
+    addCursorRect(visibleRect, cursor: pointerStyle.cursor)
   }
 
   private func reportMouse(_ event: NSEvent, action: UInt32, button: UInt32) {

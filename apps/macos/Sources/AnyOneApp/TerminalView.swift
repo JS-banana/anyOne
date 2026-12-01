@@ -35,6 +35,7 @@ final class TerminalView: NSView {
   let preedit = TerminalPreedit(frame: .zero)
   var cursor: TerminalCursorGeometry?
   var mouseMode = TerminalMouseMode()
+  var mouseShiftHeld = false
   var motionTracking: NSTrackingArea?
   var queuedMousePresses: [UInt32: QueuedMousePress] = [:]
   var inputFocused = false
