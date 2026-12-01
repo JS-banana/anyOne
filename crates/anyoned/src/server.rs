@@ -214,6 +214,7 @@ impl Server {
                     client.broken = true;
                 }
             }
+            deadline = earlier(deadline, self.retire_closed(Instant::now()));
             self.service_clients();
             if self.stopping {
                 if self.sessions.is_empty() && self.clients.is_empty() {
@@ -321,7 +322,7 @@ impl Server {
 
     fn service_sessions(&mut self, buf: &mut [u8], now: Instant) -> Option<Instant> {
         let mut deadline = None;
-        self.sessions.retain(|&uuid, s| {
+        for (&uuid, s) in &mut self.sessions {
             let progress = match s.service(&self.queue, buf, now) {
                 Ok(progress) => progress,
                 Err(_) => {
@@ -340,40 +341,48 @@ impl Server {
                 }
             }
             if let Some(owner) = s.owner {
-                let client = self.clients.get_mut(&owner).unwrap();
-                // There may still be an in-flight frame; finish it before the
-                // control event so the next frame starts at a valid boundary.
-                let cursor = client.cursors.iter().find(|c| c.uuid == uuid).unwrap();
-                let message = if cursor.next < s.ring.head() {
-                    Some(Message::Lagged {
-                        uuid,
-                        at: cursor.next,
-                    })
-                } else if progress.remove {
-                    // Explicit close cannot keep the ring alive for a stalled
-                    // client. Report exit if all its output has been staged.
-                    if cursor.next == s.ring.tail()
-                        && !cursor.exit_sent
-                        && let Some(exit) = s.exit
-                    {
-                        client.enqueue(Message::Exit { uuid, exit });
+                let attached = self.clients.get_mut(&owner).and_then(|client| {
+                    let next = client.cursors.iter().find(|c| c.uuid == uuid)?.next;
+                    Some((client, next))
+                });
+                match attached {
+                    Some((client, at)) if at < s.ring.head() => {
+                        client.detach(uuid);
+                        s.owner = None;
+                        client.enqueue(Message::Lagged { uuid, at });
                     }
-                    Some(Message::Detached { uuid })
-                } else {
-                    None
-                };
-                if let Some(message) = message {
-                    client.detach(uuid);
-                    s.owner = None;
-                    client.enqueue(message);
+                    None => s.owner = None,
+                    _ => (),
                 }
             }
-            if progress.remove {
-                self.session_ids.remove(&s.id);
-            } else {
-                deadline = earlier(deadline, progress.deadline);
+            deadline = earlier(deadline, progress.deadline);
+        }
+        deadline
+    }
+
+    fn retire_closed(&mut self, now: Instant) -> Option<Instant> {
+        let mut deadline = None;
+        self.sessions.retain(|&uuid, s| {
+            let Some(due) = s.retire_at else {
+                return true;
+            };
+            if let Some(client) = s.owner.and_then(|owner| self.clients.get_mut(&owner))
+                && !client.broken
+                && let Some(cursor) = client.cursors.iter().find(|c| c.uuid == uuid)
+            {
+                let sent = s.pty.master().is_none()
+                    && cursor.next == s.ring.tail()
+                    && cursor.exit_sent
+                    && !client.transmitting(uuid);
+                if !sent && now < due {
+                    deadline = earlier(deadline, Some(due));
+                    return true;
+                }
+                client.detach(uuid);
+                client.enqueue(Message::Detached { uuid });
             }
-            !progress.remove
+            self.session_ids.remove(&s.id);
+            false
         });
         deadline
     }

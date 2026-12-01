@@ -499,6 +499,107 @@ fn slow_client_gets_lagged_at_first_missing_offset() {
     ));
 }
 
+fn hup_writer(blocks: usize) -> String {
+    format!(
+        r#"
+        /bin/stty -echo -opost
+        trap '/bin/dd if=/dev/zero bs=65536 count={blocks} 2>/dev/null; printf tail; : >final-written; exit 7' HUP
+        printf ready
+        while :; do /bin/sleep 1 & wait; done
+    "#
+    )
+}
+
+#[test]
+fn close_delivers_final_output_then_exit_then_detached() {
+    let daemon = Daemon::new();
+    let mut client = daemon.client();
+    let uuid = uuid(28);
+    client.spawn(daemon.home(), uuid, &hup_writer(3));
+    assert_eq!(client.output(uuid, 0, 5), b"ready");
+    client.ok(Request::Close {
+        request_id: 3,
+        uuid,
+    });
+    let final_bytes = client.output(uuid, 5, 3 * MAX_DATA + 4);
+    assert!(final_bytes[..3 * MAX_DATA].iter().all(|b| *b == 0));
+    assert_eq!(&final_bytes[3 * MAX_DATA..], b"tail");
+    assert_eq!(
+        client.recv(),
+        Message::Exit {
+            uuid,
+            exit: Exit::Code(7)
+        }
+    );
+    assert_eq!(client.recv(), Message::Detached { uuid });
+    assert!(client.list().is_empty());
+}
+
+#[test]
+fn close_lags_an_attachment_overwritten_by_final_output() {
+    let daemon = Daemon::new();
+    let mut slow = daemon.client();
+    let uuid = uuid(29);
+    slow.spawn(daemon.home(), uuid, &hup_writer(128));
+    assert_eq!(slow.output(uuid, 0, 5), b"ready");
+    slow.ok(Request::Close {
+        request_id: 3,
+        uuid,
+    });
+    eventually(|| daemon.home().join("final-written").exists());
+    let mut observer = daemon.client();
+    eventually(|| observer.list().is_empty());
+    let mut next = 5;
+    loop {
+        match slow.recv() {
+            Message::Output {
+                uuid: actual,
+                offset,
+                bytes,
+            } => {
+                assert_eq!((actual, offset), (uuid, next));
+                next += bytes.len() as u64;
+            }
+            Message::Lagged { uuid: actual, at } => {
+                assert_eq!((actual, at), (uuid, next));
+                break;
+            }
+            other => panic!("expected lagged, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn close_retires_a_blocked_attachment_after_bounded_linger() {
+    let daemon = Daemon::new();
+    let mut slow = daemon.client();
+    let uuid = uuid(30);
+    let bytes = 48 * MAX_DATA + 4; // Fits the ring, but not the unread socket.
+    slow.spawn(daemon.home(), uuid, &hup_writer(48));
+    assert_eq!(slow.output(uuid, 0, 5), b"ready");
+    slow.ok(Request::Close {
+        request_id: 3,
+        uuid,
+    });
+    let mut observer = daemon.client();
+    eventually(|| daemon.home().join("final-written").exists());
+    let written = Instant::now();
+    eventually(|| observer.list().is_empty());
+    assert!(written.elapsed() < Duration::from_secs(3)); // 1 s linger plus scheduling margin.
+    let mut received = 0;
+    loop {
+        match slow.recv() {
+            Message::Output { bytes, .. } => received += bytes.len(),
+            Message::Detached { uuid: actual } => {
+                assert_eq!(actual, uuid);
+                break;
+            }
+            other => panic!("expected detached after timeout, got {other:?}"),
+        }
+    }
+    assert!(received < bytes);
+}
+
 #[test]
 fn close_escalates_after_nohup_leader_exit() {
     let daemon = Daemon::new();

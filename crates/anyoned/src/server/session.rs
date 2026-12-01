@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const WRITE_LIMIT: usize = 8 * 1024 * 1024;
 const REAP_RETRY: Duration = Duration::from_millis(1);
+const CLOSE_LINGER: Duration = Duration::from_secs(1);
 
 pub(super) struct Session {
     pub id: usize,
@@ -20,6 +21,7 @@ pub(super) struct Session {
     pub restore: Option<(u64, Vec<u8>)>,
     pub owner: Option<usize>,
     pub exit: Option<Exit>,
+    pub retire_at: Option<Instant>,
     pub read_ready: bool,
     pub write_ready: bool,
     #[cfg(test)]
@@ -39,7 +41,6 @@ pub(super) struct Session {
 #[derive(Default)]
 pub(super) struct Progress {
     pub deadline: Option<Instant>,
-    pub remove: bool,
     pub flushed: HashMap<usize, u32>,
 }
 
@@ -60,6 +61,7 @@ impl Session {
             restore: None,
             owner: None,
             exit: None,
+            retire_at: None,
             read_ready: false,
             write_ready: false,
             #[cfg(test)]
@@ -191,6 +193,9 @@ impl Session {
         }
         let finished_close =
             self.closing.is_some() && self.close_due.is_none() && self.root_exit.is_some();
+        if finished_close {
+            self.retire_at.get_or_insert(now + CLOSE_LINGER);
+        }
         let finishing_exit = self.root_exit.is_some() && self.exit.is_none();
         let mut progress = Progress::default();
         let read_ready = std::mem::take(&mut self.read_ready);
@@ -217,9 +222,17 @@ impl Session {
                         self.close_due = Some(now);
                     }
                 }
-                if drained && finishing_exit {
-                    self.exit = self.root_exit;
-                } else if !drained && finishing_exit && !finished_close {
+                if drained {
+                    if finishing_exit {
+                        self.exit = self.root_exit;
+                    }
+                    if finished_close {
+                        // The group has gone and all available output is in
+                        // the ring. Do not keep reading a slave retained by a
+                        // process outside the original group.
+                        self.eof = true;
+                    }
+                } else if finishing_exit || finished_close {
                     // Exactly one read budget this round; probe again even if
                     // the slave is still open and kqueue has no more bytes.
                     progress.deadline = Some(now);
@@ -238,7 +251,6 @@ impl Session {
         if self.eof && finishing_exit {
             self.exit = self.root_exit;
         }
-        progress.remove = finished_close;
         progress.deadline = [progress.deadline, self.reap_due, self.close_due]
             .into_iter()
             .flatten()

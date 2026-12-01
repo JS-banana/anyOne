@@ -65,6 +65,7 @@ pub(super) struct Client {
     control_pos: usize,
     output: Vec<u8>,
     output_pos: usize,
+    in_flight: Option<(Uuid, bool)>, // Session and whether this is its Exit frame.
 }
 
 impl Client {
@@ -81,6 +82,7 @@ impl Client {
             control_pos: 0,
             output: Vec::new(),
             output_pos: 0,
+            in_flight: None,
         }
     }
 
@@ -99,6 +101,15 @@ impl Client {
 
     pub fn detach(&mut self, uuid: Uuid) {
         self.cursors.retain(|cursor| cursor.uuid != uuid);
+        if self.transmitting(uuid) {
+            // Finish the actual frame before sending any control frames, but
+            // never credit it to a new attachment of the same UUID.
+            self.in_flight = None;
+        }
+    }
+
+    pub fn transmitting(&self, uuid: Uuid) -> bool {
+        self.in_flight.is_some_and(|(current, _)| current == uuid)
     }
 
     pub fn enqueue(&mut self, message: Message) {
@@ -145,6 +156,11 @@ impl Client {
                 }
                 self.output.clear();
                 self.output_pos = 0;
+                if let Some((uuid, true)) = self.in_flight.take()
+                    && let Some(cursor) = self.cursors.iter_mut().find(|c| c.uuid == uuid)
+                {
+                    cursor.exit_sent = true;
+                }
             } else if let Some(bytes) = self.control.front() {
                 if !write(&mut self.socket, bytes, &mut self.control_pos, &mut budget)? {
                     break;
@@ -183,13 +199,19 @@ impl Client {
                 };
                 protocol::output_into(&mut self.output, cursor.uuid, cursor.next, a, b);
                 cursor.next += (a.len() + b.len()) as u64;
+                self.in_flight = Some((cursor.uuid, false));
                 true
             } else if let Some(exit) = s.exit.filter(|_| !cursor.exit_sent) {
-                cursor.exit_sent = true;
-                self.enqueue(Message::Exit {
+                let frame = Message::Exit {
                     uuid: cursor.uuid,
                     exit,
-                });
+                };
+                let Ok(bytes) = frame.encode() else {
+                    self.broken = true;
+                    return false;
+                };
+                self.output.extend_from_slice(&bytes);
+                self.in_flight = Some((cursor.uuid, true));
                 true
             } else {
                 false
