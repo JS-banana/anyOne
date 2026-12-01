@@ -322,11 +322,18 @@ struct TerminalInputTests {
     let anchor = view.firstRect(forCharacterRange: notFound, actualRange: nil)
     #expect(overlay.frame.width == width)
     #expect(overlay.frame.minX < anchor.minX && overlay.frame.contains(anchor))
-    #expect(overlay.frame.maxX == view.bounds.maxX)
-    view.setMarkedText(
-      String(repeating: text, count: 10), selectedRange: notFound, replacementRange: notFound)
-    #expect(overlay.frame.minX == view.bounds.minX && overlay.frame.width == view.bounds.width)
+    let inset = CGFloat(fonts.metrics.inset.x) / fonts.scale
+    #expect(overlay.frame.maxX == view.bounds.maxX - inset)
+    let long = String(repeating: text, count: 10)
+    view.setMarkedText(long, selectedRange: notFound, replacementRange: notFound)
+    #expect(overlay.frame.minX == view.bounds.minX + inset)
+    #expect(overlay.frame.width == view.bounds.width - 2 * inset)
     #expect(view.firstRect(forCharacterRange: notFound, actualRange: nil) == anchor)
+
+    view.frame.size.width = inset + 1
+    view.setMarkedText(long, selectedRange: notFound, replacementRange: notFound)
+    #expect(overlay.frame.minX == view.bounds.minX)
+    #expect(overlay.frame.width == view.bounds.width)
   }
 
   @Test func pasteRoutingUsesOnlyTheNamedTestPasteboard() async throws {

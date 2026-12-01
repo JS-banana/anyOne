@@ -22,8 +22,12 @@ final class TerminalPreedit: NSView {
         ]))
     let scale = cursor.scale
     var rect = cursor.rect(in: outer, flipped: flipped)
-    let left = ceil(outer.minX * scale) / scale
-    let right = floor(outer.maxX * scale) / scale
+    let inset = CGFloat(cursor.metrics.inset.x) / scale
+    // Very narrow views may have no content area after insets; keep the
+    // preview usable by falling back to their full width.
+    let padding = outer.width > 2 * inset ? inset : 0
+    let left = ceil((outer.minX + padding) * scale) / scale
+    let right = floor((outer.maxX - padding) * scale) / scale
     let textWidth = ceil(CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) * scale) / scale
     rect.size.width = min(max(rect.width, textWidth), max(0, right - left))
     rect.origin.x = max(left, min(rect.minX, right - rect.width))
