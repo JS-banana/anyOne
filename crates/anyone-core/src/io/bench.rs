@@ -141,7 +141,7 @@ fn bench_pty() {
 }
 
 #[test]
-#[ignore = "60s release frame benchmark: 200×50, warm cache and atlas"]
+#[ignore = "60s release frame benchmark plus selected cells: 200×50, warm cache and atlas"]
 fn bench_render_frame() {
     use AnyoneRenderResult::AnyoneDrawn;
     let (tx, rx) = mpsc::channel();
@@ -183,21 +183,38 @@ fn bench_render_frame() {
         let result = rt.render_frame(id, &mut cells, &mut info);
         let elapsed = start.elapsed();
         assert_eq!(result, AnyoneDrawn);
-        (elapsed, info.missing_count)
+        // SAFETY: Drawn initialized the full buffer just above.
+        let endpoints = unsafe { (cells[0].assume_init(), cells.last().unwrap().assume_init()) };
+        (
+            elapsed,
+            info.missing_count,
+            endpoints.0.flags & crate::vt::ANYONE_CELL_SELECTED != 0
+                && endpoints.1.flags & crate::vt::ANYONE_CELL_SELECTED != 0,
+        )
     };
     for bytes in &full {
         frame(bytes);
     }
-    for (case, data) in [
-        ("all rows", full.each_ref().map(Vec::as_slice)),
-        ("one row", partial.map(|s| s.as_slice())),
+    for (case, data, seconds, selected) in [
+        ("all rows", full.each_ref().map(Vec::as_slice), 30, false),
+        ("one row", partial.map(|s| s.as_slice()), 30, false),
+        (
+            "all rows with selection",
+            full.each_ref().map(Vec::as_slice),
+            10,
+            true,
+        ),
     ] {
+        if selected {
+            assert!(screen.lock().unwrap().select_all());
+        }
         let mut rounds = 0;
         let mut samples = Vec::new();
-        let end = Instant::now() + Duration::from_secs(30);
+        let end = Instant::now() + Duration::from_secs(seconds);
         while Instant::now() < end {
-            let (elapsed, missing) = frame(data[rounds % 2]);
+            let (elapsed, missing, covered) = frame(data[rounds % 2]);
             assert_eq!(missing, 0);
+            assert_eq!(covered, selected);
             // Sample 1/32 in small batches to measure both alternating frames
             // while bounding the storage used by the faster case.
             if rounds % 64 < 2 {

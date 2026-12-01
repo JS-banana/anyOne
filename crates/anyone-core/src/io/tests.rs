@@ -282,6 +282,27 @@ fn loop_error_reports_runtime_failure_without_panicking() {
 }
 
 #[test]
+fn normal_shutdown_and_drop_do_not_report_runtime_failure() {
+    for explicit in [true, false] {
+        let (failed, failure) = mpsc::channel();
+        let rt = Runtime::new(Box::new(move |id, event| {
+            if matches!(event, Event::RuntimeFailed) {
+                failed.send(id).unwrap();
+            }
+        }))
+        .unwrap();
+        let id = rt.replay(b"normal shutdown", SIZE).unwrap();
+        rt.visible(id, true).unwrap();
+        if explicit {
+            rt.shutdown().unwrap();
+            assert_eq!(failure.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        }
+        drop(rt);
+        assert_eq!(failure.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+}
+
+#[test]
 fn invalid_spawn_is_rejected_before_dispatch() {
     let rt = Runtime::new(Box::new(|_, _| {})).unwrap();
     rt.shutdown().unwrap();

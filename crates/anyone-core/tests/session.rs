@@ -1,6 +1,8 @@
 //! Custom harness: isolate the environment before starting any test threads.
 #[path = "session/input.rs"]
 mod input;
+#[path = "session/pointer.rs"]
+mod pointer;
 mod support;
 
 use anyone_core::ffi::*;
@@ -80,6 +82,10 @@ fn main() {
     );
     deadline("key_protocols", input::key_protocols);
     deadline(
+        "pointer_reports_at_the_pty",
+        input::pointer_reports_at_the_pty,
+    );
+    deadline(
         "caps_lock_preserves_layout_text",
         input::caps_lock_preserves_layout_text,
     );
@@ -90,7 +96,15 @@ fn main() {
         input::mixed_writes_from_two_threads,
     );
     deadline("rejects_invalid_input", input::rejects_invalid_input);
-    println!("session integration: 20 passed");
+    deadline(
+        "scrollback_selection_and_typing",
+        pointer::scrollback_selection_and_typing,
+    );
+    deadline(
+        "rejects_invalid_pointer_input",
+        pointer::rejects_invalid_pointer_input,
+    );
+    println!("session integration: 23 passed");
 }
 
 fn ffi_and_reentry() {

@@ -1,5 +1,7 @@
 //! Mouse reporting using the pinned libghostty-vt mouse/event.h and encoder.h.
 mod scroll;
+#[cfg(test)]
+mod tests;
 use super::{Handle, SUCCESS, Size, Terminal};
 use crate::ffi::{
     ANYONE_MOD_SHIFT, ANYONE_MOUSE_LEFT, ANYONE_MOUSE_NONE, ANYONE_MOUSE_RELEASE, AnyoneMouseEvent,

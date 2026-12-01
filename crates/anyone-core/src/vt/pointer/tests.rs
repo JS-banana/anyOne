@@ -1,0 +1,194 @@
+use super::*;
+use crate::ffi::*;
+use crate::vt::input::KeyEncoder;
+
+fn event(
+    action: u32,
+    button: u32,
+    x_px: f64,
+    y_px: f64,
+    mods: u16,
+    clicks: u8,
+) -> AnyoneMouseEvent {
+    AnyoneMouseEvent {
+        action,
+        button,
+        x_px,
+        y_px,
+        modifiers: mods,
+        click_count: clicks,
+    }
+}
+
+#[test]
+fn mouse_routing_matrix() {
+    for mode in [0, 1000, 1002, 1003] {
+        for mods in [0, ANYONE_MOD_SHIFT] {
+            let mut t = Terminal::new(20, 3).unwrap();
+            t.write(b"alpha beta\r\ngamma delta\x1b[?1006h");
+            if mode != 0 {
+                t.write(format!("\x1b[?{mode}h").as_bytes());
+            }
+            assert_eq!(
+                t.mouse_mode(),
+                MouseMode {
+                    reporting: mode != 0,
+                    motion: mode == 1003
+                }
+            );
+            let report = mode != 0 && mods == 0;
+            let mut send = |action, button, x, y, clicks| {
+                t.mouse(event(action, button, x, y, mods, clicks), true)
+            };
+            let wire = |when, expected: &[u8]| if when { expected.to_vec() } else { Vec::new() };
+            assert_eq!(
+                send(ANYONE_MOUSE_PRESS, ANYONE_MOUSE_LEFT, 12.0, 8.0, 2),
+                (wire(report, b"\x1b[<0;2;1M"), !report),
+                "mode {mode}, mods {mods}"
+            );
+            assert_eq!(
+                send(ANYONE_MOUSE_MOTION, ANYONE_MOUSE_LEFT, 59.0, 8.0, 0),
+                (wire(report && mode != 1000, b"\x1b[<32;8;1M"), !report)
+            );
+            assert_eq!(
+                send(ANYONE_MOUSE_MOTION, ANYONE_MOUSE_LEFT, 60.0, 8.0, 0),
+                (vec![], false)
+            );
+            assert_eq!(
+                send(ANYONE_MOUSE_RELEASE, ANYONE_MOUSE_LEFT, 59.0, 8.0, 0),
+                (wire(report, b"\x1b[<0;8;1m"), false)
+            );
+            assert_eq!(
+                send(ANYONE_MOUSE_MOTION, ANYONE_MOUSE_NONE, 8.0, 18.0, 0),
+                (wire(report && mode == 1003, b"\x1b[<35;2;2M"), false)
+            );
+            assert_eq!(
+                t.selection_text().unwrap(),
+                if report { "" } else { "alpha beta" }
+            );
+        }
+    }
+}
+
+#[test]
+fn mouse_encoder_uses_modifiers_and_current_coordinates_format() {
+    let mut t = Terminal::new(20, 3).unwrap();
+    t.write(b"\x1b[?1000;1006h");
+    let press = event(
+        ANYONE_MOUSE_PRESS,
+        ANYONE_MOUSE_RIGHT,
+        9.0,
+        17.0,
+        ANYONE_MOD_CONTROL,
+        1,
+    );
+    assert_eq!(t.mouse(press, true).0, b"\x1b[<18;2;2M");
+    t.write(b"\x1b[?1016h");
+    assert_eq!(t.mouse(press, true).0, b"\x1b[<18;9;17M");
+    assert_eq!(
+        t.mouse(
+            AnyoneMouseEvent {
+                button: ANYONE_MOUSE_MIDDLE,
+                modifiers: 0,
+                ..press
+            },
+            true
+        )
+        .0,
+        b"\x1b[<1;9;17M"
+    );
+}
+
+#[test]
+fn click_drag_and_shift_extend_copy_wide_and_cross_line_text() {
+    let mut t = Terminal::new(16, 3).unwrap();
+    t.write("one 中文 two\r\nAB CD".as_bytes());
+    let click = |t: &mut Terminal, x: f64, y, count, mods| {
+        let press = event(ANYONE_MOUSE_PRESS, ANYONE_MOUSE_LEFT, x, y, mods, count);
+        t.mouse(press, true);
+        t.mouse(
+            AnyoneMouseEvent {
+                action: ANYONE_MOUSE_RELEASE,
+                ..press
+            },
+            true,
+        );
+        t.selection_text().unwrap()
+    };
+    assert_eq!(click(&mut t, 36.0, 8.0, 2, 0), "中文");
+    assert_eq!(click(&mut t, 36.0, 8.0, 3, 0), "one 中文 two");
+    assert_eq!(click(&mut t, 36.0, 8.0, 1, 0), "");
+    assert_eq!(click(&mut t, 36.0, 8.0, 2, 0), "中文");
+    assert_eq!(
+        click(&mut t, 12.0, 24.0, 1, ANYONE_MOD_SHIFT),
+        "中文 two\nAB"
+    );
+    click(&mut t, 0.0, 8.0, 1, 0);
+    t.mouse(
+        event(ANYONE_MOUSE_PRESS, ANYONE_MOUSE_LEFT, 32.1, 8.0, 0, 1),
+        true,
+    );
+    t.mouse(
+        event(ANYONE_MOUSE_MOTION, ANYONE_MOUSE_LEFT, 14.0, 24.0, 0, 0),
+        true,
+    );
+    t.mouse(
+        event(ANYONE_MOUSE_RELEASE, ANYONE_MOUSE_LEFT, 14.0, 24.0, 0, 0),
+        true,
+    );
+    assert_eq!(t.selection_text().unwrap(), "中文 two\nAB");
+    // A release ends the local drag, including when it ends outside the grid.
+    assert!(
+        !t.mouse(
+            event(ANYONE_MOUSE_MOTION, ANYONE_MOUSE_LEFT, 24.0, 24.0, 0, 0),
+            true
+        )
+        .1
+    );
+}
+
+#[test]
+fn formatter_joins_soft_wrap_and_copies_history_and_live_content() {
+    let mut t = Terminal::new(6, 2).unwrap();
+    t.write("ab中文xyz\r\nnext\r\nlast".as_bytes());
+    assert!(t.select_all());
+    assert_eq!(t.selection_text().unwrap(), "ab中文xyz\nnext\nlast");
+    // The engine selection tracks positions, not a copy of their old text.
+    t.write(b"\rLAST");
+    assert_eq!(t.selection_text().unwrap(), "ab中文xyz\nnext\nLAST");
+}
+
+#[test]
+fn scroll_reports_wheels_before_alternate_scroll_and_keeps_fractional_lines() {
+    let mut t = Terminal::new(10, 2).unwrap();
+    let mut keys = KeyEncoder::new().unwrap();
+    let mut scroll = |t: &mut Terminal, lines, modifiers| {
+        t.scroll(
+            Scroll {
+                lines,
+                x_px: 9.0,
+                y_px: 17.0,
+                modifiers,
+            },
+            true,
+            Some(&mut keys),
+        )
+    };
+    t.write(b"\x1b[?1049;1007;1000;1006h");
+    assert_eq!(scroll(&mut t, 0.25, 0), (vec![], false));
+    assert_eq!(scroll(&mut t, 0.5, 0), (vec![], false));
+    assert_eq!(
+        scroll(&mut t, 1.25, ANYONE_MOD_SHIFT),
+        (b"\x1b[<68;2;2M".repeat(2), false)
+    );
+    assert_eq!(scroll(&mut t, -1.0, 0), (b"\x1b[<65;2;2M".to_vec(), false));
+    t.write(b"\x1b[?1000l");
+    assert_eq!(scroll(&mut t, 1.0, 0), (b"\x1b[A".to_vec(), false));
+    t.write(b"\x1b[?1h");
+    assert_eq!(scroll(&mut t, -2.0, 0), (b"\x1bOB".repeat(2), false));
+    t.write(b"\x1b[?1007l");
+    assert_eq!(scroll(&mut t, 1.0, 0), (vec![], false));
+    t.write(b"\x1b[?1049l\x1b[?1007hA\r\nB\r\nC");
+    assert_eq!(scroll(&mut t, 1.0, 0), (vec![], true));
+    assert_eq!(t.screen_text().unwrap(), "A\nB");
+}
