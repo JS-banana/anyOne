@@ -6,6 +6,7 @@ version = 4
 name = "anyone-core"
 version = "0.1.0"
 dependencies = [
+ "anyoned",
  "cbindgen",
  "libc",
  "serde",
