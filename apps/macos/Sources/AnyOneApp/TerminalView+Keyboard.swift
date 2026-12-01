@@ -1,6 +1,20 @@
 import AppKit
 import CAnyoneCore
 
+@MainActor func writeTerminalSelection(
+  _ result: Result<String?, TerminalCopyError>, to pasteboard: () -> NSPasteboard,
+  beep: () -> Void = { NSSound.beep() }
+) {
+  switch result {
+  case .success(let text?):
+    let board = pasteboard()
+    board.clearContents()
+    board.setString(text, forType: .string)
+  case .success(nil): break
+  case .failure(.tooLarge): beep()
+  }
+}
+
 extension TerminalView {
   func discardComposition() {
     guard hasMarkedText() else { return }
@@ -54,12 +68,11 @@ extension TerminalView {
   ) {
     guard let input = inputSession else { return }
     enqueueInput { [weak self] in
-      guard let text = input.selectionText() else { return }
+      let result = input.selectionSnapshot()
+      if case .success(nil) = result { return }
       DispatchQueue.main.async {
         guard self?.inputSession != nil else { return }
-        let board = pasteboard()
-        board.clearContents()
-        board.setString(text, forType: .string)
+        writeTerminalSelection(result, to: pasteboard)
       }
     }
   }

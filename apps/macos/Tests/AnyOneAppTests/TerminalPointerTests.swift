@@ -74,6 +74,23 @@ struct TerminalPointerTests {
     withExtendedLifetime(runtime) {}
   }
 
+  @MainActor @Test func oversizedSelectionBeepsWithoutAccessingPasteboard() {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    #expect(board.setString("keep this", forType: .string))
+    let before = board.changeCount
+    var beeps = 0
+    writeTerminalSelection(
+      .failure(.tooLarge),
+      to: {
+        Issue.record("An oversized selection must not access the pasteboard")
+        return board
+      }, beep: { beeps += 1 })
+    #expect(beeps == 1)
+    #expect(board.changeCount == before && board.string(forType: .string) == "keep this")
+  }
+
   @Test func rendersASelectionIntoAnOffscreenFrame() async throws {
     try await Task.detached {
       let fonts = TerminalFonts(scale: 2)
@@ -96,7 +113,8 @@ struct TerminalPointerTests {
       mouse.action = UInt32(ANYONE_MOUSE_RELEASE)
       #expect(anyone_session_mouse(runtime.raw, id, &mouse) == UInt32(AnyoneOk.rawValue))
       // The copy fence ensures the drag is applied before the renderer runs.
-      let text = try #require(TerminalInputSession(runtime: runtime, id: id).selectionText())
+      let text = try #require(
+        try TerminalInputSession(runtime: runtime, id: id).selectionSnapshot().get())
       #expect(text == "Drag to select 中文和 English.\n█ Copy preserves wide characters.")
       let image = try TerminalRenderer().image(
         runtime: runtime.raw, id: id, grid: grid, fonts: fonts)
@@ -129,7 +147,7 @@ struct TerminalPointerTests {
       let id = try runtime.replay(Data(contents.utf8), grid: grid, metrics: m)
       let input = TerminalInputSession(runtime: runtime, id: id)
       input.send(.selectAll)
-      let copied = try #require(input.selectionText())
+      let copied = try #require(try input.selectionSnapshot().get())
       #expect(copied.contains("block cursor"))
       let renderer = try TerminalRenderer()
       for style: UInt8 in 0...3 {

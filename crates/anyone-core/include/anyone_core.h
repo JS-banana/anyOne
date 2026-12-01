@@ -85,6 +85,7 @@ enum AnyoneStatus
   AnyoneWouldBlock = 6,
   AnyoneSystemError = 7,
   AnyoneUnsafe = 8,
+  AnyoneSelectionTooLarge = 9,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;
@@ -373,6 +374,10 @@ typedef struct {
    * UTF-8 owned by Rust. Release this result with anyone_screen_text_free.
    */
   AnyoneText text;
+  /**
+   * Rust allocation metadata. Preserve it unchanged for the release call.
+   */
+  size_t capacity;
 } AnyoneScreenText;
 
 /**
@@ -646,6 +651,7 @@ AnyoneScreenText anyone_session_screen_text(const AnyoneRuntime *rt, uint64_t id
  * selected. Call off the main thread: waits for earlier mailbox commands,
  * then formats on the caller under the session lock. From an IO callback
  * only the current selection is read, without waiting on the mailbox.
+ * Returns AnyoneSelectionTooLarge with empty text above 32 MiB.
  * Release this result with anyone_screen_text_free.
  *
  * # Safety

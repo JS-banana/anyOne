@@ -13,7 +13,7 @@ use crate::{
     pty::{CLOSE_GRACE, Closing, Exit, Pty, Size, SpawnCommand, SpawnError},
     vt::{
         AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, Atlas, Effects, HOLD_LIMIT,
-        Notification, ProgramStatus, Terminal,
+        Notification, ProgramStatus, SelectionError, Terminal,
         input::{KEY_RESERVATION, KeyEncoder, KeyEvent, PASTE_FRAMING, PasteError},
         pointer::{MOUSE_RESERVATION, MouseMode, Scroll},
     },
@@ -54,6 +54,7 @@ pub(crate) enum Error {
     WouldBlock,
     System,
     Unsafe,
+    SelectionTooLarge,
 }
 
 pub(crate) struct Spawn {
@@ -413,7 +414,10 @@ impl Runtime {
             .lock()
             .unwrap()
             .selection_text()
-            .ok_or(Error::System)
+            .map_err(|error| match error {
+                SelectionError::TooLarge => Error::SelectionTooLarge,
+                SelectionError::Engine => Error::System,
+            })
     }
 
     pub fn render_frame(

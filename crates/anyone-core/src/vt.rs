@@ -13,6 +13,7 @@ pub use render::{
     AnyoneMissingGlyph, AnyoneRenderCell, AnyoneRenderCursor, AnyoneRenderResult,
 };
 pub(crate) use render::{Atlas, HOLD_LIMIT};
+pub(crate) use selection::SelectionError;
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
 
@@ -24,6 +25,13 @@ const VIEWPORT: c_int = 1;
 const WIDE: c_int = 3;
 const OUT_OF_SPACE: c_int = -3;
 const NO_VALUE: c_int = -4;
+
+// libghostty-vt io.h: synchronous writer shared by paste and formatter.
+#[repr(C)]
+struct Writer {
+    write: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool,
+    userdata: *mut c_void,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]

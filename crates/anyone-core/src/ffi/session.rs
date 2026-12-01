@@ -37,6 +37,7 @@ impl AnyoneSpawnResult {
             AnyoneWouldBlock => "would_block",
             AnyoneSystemError => "system_error",
             AnyoneUnsafe => "unsafe_paste",
+            AnyoneSelectionTooLarge => "selection_too_large",
         };
         Self {
             id: 0,
@@ -219,6 +220,8 @@ pub struct AnyoneScreenText {
     pub status: AnyoneStatus,
     /// UTF-8 owned by Rust. Release this result with anyone_screen_text_free.
     pub text: AnyoneText,
+    /// Rust allocation metadata. Preserve it unchanged for the release call.
+    pub capacity: usize,
 }
 
 /// Copies visible screen text under the session lock; no terminal I/O.
@@ -238,6 +241,7 @@ pub unsafe extern "C" fn anyone_session_screen_text(
 /// selected. Call off the main thread: waits for earlier mailbox commands,
 /// then formats on the caller under the session lock. From an IO callback
 /// only the current selection is read, without waiting on the mailbox.
+/// Returns AnyoneSelectionTooLarge with empty text above 32 MiB.
 /// Release this result with anyone_screen_text_free.
 ///
 /// # Safety
@@ -260,16 +264,16 @@ fn owned_text(
             ptr: ptr::null(),
             len: 0,
         },
+        capacity: 0,
     };
     boundary(empty(AnyoneStatus::AnyoneSystemError), || match f() {
         Ok(text) if text.is_empty() => empty(AnyoneStatus::AnyoneOk),
         Ok(text) => {
-            let bytes = text.into_bytes().into_boxed_slice();
-            let len = bytes.len();
-            let ptr = Box::into_raw(bytes).cast::<u8>();
+            let (ptr, len, capacity) = text.into_bytes().into_raw_parts();
             AnyoneScreenText {
                 status: AnyoneStatus::AnyoneOk,
                 text: AnyoneText { ptr, len },
+                capacity,
             }
         }
         Err(error) => empty(error.into()),
@@ -284,9 +288,15 @@ fn owned_text(
 pub unsafe extern "C" fn anyone_screen_text_free(result: AnyoneScreenText) {
     boundary((), || {
         if !result.text.ptr.is_null() {
-            let bytes = ptr::slice_from_raw_parts_mut(result.text.ptr.cast_mut(), result.text.len);
-            // SAFETY: this is the original pointer and length of a boxed slice.
-            unsafe { drop(Box::from_raw(bytes)) };
+            // SAFETY: these are the unchanged pointer, length and capacity
+            // transferred by Vec::into_raw_parts; this result is freed once.
+            unsafe {
+                drop(Vec::from_raw_parts(
+                    result.text.ptr.cast_mut(),
+                    result.text.len,
+                    result.capacity,
+                ))
+            };
         }
     });
 }

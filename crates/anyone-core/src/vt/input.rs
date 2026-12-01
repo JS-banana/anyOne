@@ -1,5 +1,5 @@
 //! libghostty-vt 1.0.2 keyboard ABI (key/event.h, key/encoder.h).
-use super::{Handle, OUT_OF_SPACE, SUCCESS, Terminal, ghostty_terminal_get};
+use super::{Handle, OUT_OF_SPACE, SUCCESS, Terminal, Writer, ghostty_terminal_get};
 use std::ffi::{c_int, c_void};
 use std::ptr;
 
@@ -18,12 +18,6 @@ pub(crate) enum PasteError {
 struct ModeConfig {
     mode: u16,
     value: bool,
-}
-
-#[repr(C)]
-struct Writer {
-    write: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool,
-    userdata: *mut c_void,
 }
 
 #[repr(C)]

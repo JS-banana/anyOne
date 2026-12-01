@@ -8,6 +8,7 @@ use crate::ffi::{ANYONE_MOUSE_MOTION, ANYONE_MOUSE_PRESS, ANYONE_MOUSE_RELEASE, 
 use std::ffi::{c_int, c_void};
 use std::mem::MaybeUninit;
 use std::ptr;
+pub(crate) use text::SelectionError;
 
 #[repr(C)]
 pub(super) struct Selection {

@@ -176,21 +176,27 @@ struct TerminalInputSession: Sendable {
   }
 
   // The formatter can traverse the full scrollback. Call on the paste queue.
-  func selectionText() -> String? {
-    guard let runtime else { return nil }
+  func selectionSnapshot() -> Result<String?, TerminalCopyError> {
+    guard let runtime else { return .success(nil) }
     let result = anyone_session_selection_text(runtime.raw, id)
     defer {
       anyone_screen_text_free(result)
       withExtendedLifetime(runtime) {}
     }
+    if result.status == UInt32(AnyoneSelectionTooLarge.rawValue) { return .failure(.tooLarge) }
     guard result.status == UInt32(AnyoneOk.rawValue), let bytes = result.text.ptr,
       result.text.len != 0
     else {
-      return nil
+      return .success(nil)
     }
-    return String(
-      decoding: UnsafeBufferPointer(start: bytes, count: result.text.len), as: UTF8.self)
+    return .success(
+      String(
+        decoding: UnsafeBufferPointer(start: bytes, count: result.text.len), as: UTF8.self))
   }
+}
+
+enum TerminalCopyError: Error {
+  case tooLarge
 }
 
 enum TerminalSessionError: Error {
