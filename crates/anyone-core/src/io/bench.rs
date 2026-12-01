@@ -2,8 +2,17 @@ mod compression;
 mod concurrent;
 
 use super::*;
-use std::io::Write;
-use std::path::Path;
+use crate::{
+    pty::Exit,
+    vt::{AnyoneFrame, AnyoneRenderResult},
+};
+use std::{
+    ffi::OsString,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
+};
 
 const PI: &[u8] = include_bytes!("../../tests/fixtures/pi1.pty.bin");
 

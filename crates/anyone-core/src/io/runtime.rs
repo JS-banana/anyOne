@@ -1,0 +1,487 @@
+//! Public runtime operations and the worker's command mailbox.
+use super::{Driver, kqueue::Queue};
+#[cfg(test)]
+use crate::pty::Pty;
+use crate::{
+    ffi::{ANYONE_MOUSE_MOTION, AnyoneMouseEvent},
+    pty::{Exit, Size, SpawnCommand},
+    vt::{
+        AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, Atlas, Notification, ProgramStatus,
+        SelectionError, Terminal,
+        input::{KEY_RESERVATION, KeyEvent, PASTE_FRAMING},
+        pointer::{MOUSE_RESERVATION, MouseMode, Scroll},
+    },
+};
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{OsString, c_int};
+use std::io;
+use std::mem::{self, MaybeUninit};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread::{self, JoinHandle, ThreadId};
+
+// Preallocate both mailbox batches; high-frequency motion alone cannot grow them.
+pub(super) const MOTION_QUEUE_LIMIT: usize = 256;
+pub(crate) const WRITE_LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) const PASTE_TEXT_LIMIT: usize = WRITE_LIMIT - PASTE_FRAMING;
+
+// Darwin pthread/qos.h. libc does not declare this entry point.
+const QOS_CLASS_UTILITY: u32 = 0x11;
+unsafe extern "C" {
+    fn pthread_set_qos_class_self_np(class: u32, relative_priority: c_int) -> c_int;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Error {
+    Invalid,
+    Unknown,
+    QueueFull,
+    NotRunning,
+    Stopped,
+    WouldBlock,
+    System,
+    Unsafe,
+    SelectionTooLarge,
+}
+
+pub(crate) struct Spawn {
+    pub argv: Vec<OsString>,
+    pub cwd: PathBuf,
+    pub size: Size,
+}
+
+pub(crate) struct Spawned {
+    pub id: u64,
+    pub uuid: [u8; 36],
+}
+
+#[derive(Default)]
+pub(crate) struct Summary {
+    pub status: Option<ProgramStatus>,
+    pub title: String,
+    pub bells: u32,
+    pub notification: Option<Notification>,
+    pub clipboard: Option<String>,
+    pub exit: Option<Exit>,
+    pub dropped_replies: u64,
+    pub ignored_status: u64,
+    pub dropped_clipboard: u64,
+    pub callback_panicked: bool,
+    pub io_error: bool,
+}
+
+pub(crate) enum Event<'a> {
+    Dirty,
+    MouseMode(MouseMode),
+    Summary(&'a Summary),
+    RuntimeFailed,
+}
+
+pub(super) type Callback = dyn Fn(u64, Event<'_>) + Send;
+pub(super) type Screen = Arc<Mutex<Terminal>>;
+
+pub(super) struct Access {
+    pub(super) screen: Screen,
+    pub(super) writable: bool,
+    pub(super) pending: usize,
+}
+
+pub(super) struct Shared {
+    pub(super) queue: Queue,
+    pub(super) inbox: Mutex<Inbox>,
+    pub(super) atlas: Mutex<Atlas>,
+}
+
+#[derive(Default)]
+pub(super) struct Inbox {
+    pub(super) commands: VecDeque<Command>,
+    pub(super) sessions: HashMap<u64, Access>,
+    // Session-scoped glyph borrows pin active screens. The atlas separately
+    // guards only the latest glyph payload against asynchronous invalidation.
+    pub(super) render_borrows: HashMap<u64, Screen>,
+    pub(super) stopping: bool,
+}
+
+pub(super) enum Command {
+    Spawn(SpawnCommand, Size, mpsc::SyncSender<Result<Spawned, Error>>),
+    Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
+    Write(u64, Vec<u8>),
+    Input(u64, Input),
+    Pointer(u64, Pointer, usize),
+    SelectionBarrier(mpsc::SyncSender<()>),
+    Resize(u64, Size),
+    Visible(u64, bool),
+    Close(u64),
+    #[cfg(test)]
+    PanicForTest(
+        Pty,
+        Box<Terminal>,
+        mpsc::SyncSender<u64>,
+        mpsc::Receiver<()>,
+    ),
+}
+
+pub(super) enum Pointer {
+    Mouse(AnyoneMouseEvent),
+    Scroll(Scroll),
+    SelectAll,
+}
+
+pub(super) enum Input {
+    Key(KeyEvent),
+    Text(String),
+    Focus(bool),
+    Paste(String, bool, mpsc::SyncSender<Result<(), Error>>),
+}
+
+impl Input {
+    pub(super) fn reserved(&self) -> usize {
+        match self {
+            Self::Key(_) => KEY_RESERVATION,
+            Self::Text(text) => text.len(),
+            Self::Focus(_) => 3,
+            Self::Paste(text, ..) => text.len() + PASTE_FRAMING,
+        }
+    }
+}
+
+pub(crate) struct Runtime {
+    pub(super) shared: Arc<Shared>,
+    pub(super) id: ThreadId,
+    pub(super) thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
+}
+
+impl Runtime {
+    pub fn new(callback: Box<Callback>) -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            queue: Queue::new()?,
+            inbox: Mutex::new(Inbox {
+                commands: VecDeque::with_capacity(MOTION_QUEUE_LIMIT),
+                ..Inbox::default()
+            }),
+            atlas: Mutex::default(),
+        });
+        let worker = Arc::clone(&shared);
+        let (ready, started) = mpsc::sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("anyone-io".into())
+            .spawn(move || {
+                // SAFETY: set QoS for this thread only, with a valid priority.
+                let code = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+                let _ = ready.send(code);
+                let result = if code == 0 {
+                    match catch_unwind(AssertUnwindSafe(|| Driver::new(&worker).run(&*callback))) {
+                        Ok(result) => result,
+                        Err(payload) => {
+                            // Dropping a custom panic payload could panic again.
+                            mem::forget(payload);
+                            Err(io::Error::other("IO worker panicked"))
+                        }
+                    }
+                } else {
+                    Err(io::Error::from_raw_os_error(code))
+                };
+                {
+                    // Stop accepting work and disconnect synchronous callers,
+                    // even if the worker panicked while holding the inbox lock.
+                    let mut inbox = worker.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+                    inbox.stopping = true;
+                    inbox.commands.clear();
+                    inbox.sessions.clear();
+                    worker.inbox.clear_poison();
+                }
+                // On startup failure no runtime was created. Otherwise report
+                // the failure once, without retrying if the callback panics.
+                if code == 0
+                    && result.is_err()
+                    && let Err(payload) =
+                        catch_unwind(AssertUnwindSafe(|| callback(0, Event::RuntimeFailed)))
+                {
+                    mem::forget(payload);
+                }
+                result
+            })?;
+        match started.recv() {
+            Ok(0) => Ok(Self {
+                shared,
+                id: thread.thread().id(),
+                thread: Mutex::new(Some(thread)),
+            }),
+            code => {
+                let _ = thread.join();
+                Err(code.map_or_else(
+                    |_| io::Error::other("IO worker stopped"),
+                    io::Error::from_raw_os_error,
+                ))
+            }
+        }
+    }
+
+    fn on_worker(&self) -> bool {
+        thread::current().id() == self.id
+    }
+
+    pub fn spawn(&self, spec: Spawn) -> Result<Spawned, Error> {
+        if self.on_worker() {
+            return Err(Error::WouldBlock);
+        }
+        if !spec.size.valid() {
+            return Err(Error::Invalid);
+        }
+        let command = SpawnCommand::prepare(&spec.argv, &spec.cwd).ok_or(Error::Invalid)?;
+        let (send, recv) = mpsc::sync_channel(1);
+        self.submit(|inbox| {
+            inbox
+                .commands
+                .push_back(Command::Spawn(command, spec.size, send));
+            Ok(())
+        })?;
+        recv.recv().map_err(|_| Error::Stopped)?
+    }
+
+    pub fn replay(&self, bytes: &[u8], size: Size) -> Result<u64, Error> {
+        if self.on_worker() {
+            return Err(Error::WouldBlock);
+        }
+        if !size.valid() {
+            return Err(Error::Invalid);
+        }
+        let bytes = bytes.to_vec();
+        let (send, recv) = mpsc::sync_channel(1);
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::Replay(bytes, size, send));
+            Ok(())
+        })?;
+        recv.recv().map_err(|_| Error::Stopped)?
+    }
+
+    pub fn write(&self, id: u64, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() > WRITE_LIMIT {
+            return Err(Error::QueueFull);
+        }
+        // Do not copy large writes under the mailbox lock shared by key input.
+        let bytes = bytes.to_vec();
+        self.submit_write(id, bytes.len(), Command::Write(id, bytes))
+    }
+
+    pub fn key(&self, id: u64, key: KeyEvent) -> Result<(), Error> {
+        self.submit_input(id, Input::Key(key))
+    }
+
+    pub fn text(&self, id: u64, text: String) -> Result<(), Error> {
+        self.submit_input(id, Input::Text(text))
+    }
+
+    pub fn focus(&self, id: u64, focused: bool) -> Result<(), Error> {
+        self.submit_input(id, Input::Focus(focused))
+    }
+
+    pub fn mouse(&self, id: u64, mouse: AnyoneMouseEvent) -> Result<(), Error> {
+        self.submit_pointer(id, Pointer::Mouse(mouse), MOUSE_RESERVATION)
+    }
+
+    pub fn scroll(&self, id: u64, scroll: Scroll) -> Result<(), Error> {
+        let reserve = scroll.reserved();
+        self.submit_pointer(id, Pointer::Scroll(scroll), reserve)
+    }
+
+    pub fn select_all(&self, id: u64) -> Result<(), Error> {
+        self.submit_pointer(id, Pointer::SelectAll, 0)
+    }
+
+    fn submit_pointer(&self, id: u64, pointer: Pointer, reserve: usize) -> Result<(), Error> {
+        self.submit(|inbox| {
+            let access = inbox.sessions.get_mut(&id).ok_or(Error::Unknown)?;
+            let reserve = if access.writable { reserve } else { 0 };
+            let motion =
+                matches!(&pointer, Pointer::Mouse(event) if event.action == ANYONE_MOUSE_MOTION);
+            if (motion && inbox.commands.len() >= MOTION_QUEUE_LIMIT)
+                || reserve > WRITE_LIMIT - access.pending
+            {
+                return Err(Error::QueueFull);
+            }
+            access.pending += reserve;
+            inbox
+                .commands
+                .push_back(Command::Pointer(id, pointer, reserve));
+            Ok(())
+        })
+    }
+
+    pub fn paste(&self, id: u64, text: String, allow_unsafe: bool) -> Result<(), Error> {
+        if self.on_worker() {
+            return Err(Error::WouldBlock);
+        }
+        let (send, recv) = mpsc::sync_channel(1);
+        self.submit_input(id, Input::Paste(text, allow_unsafe, send))?;
+        recv.recv().map_err(|_| Error::Stopped)?
+    }
+
+    fn submit_input(&self, id: u64, input: Input) -> Result<(), Error> {
+        self.submit_write(id, input.reserved(), Command::Input(id, input))
+    }
+
+    fn submit_write(&self, id: u64, reserve: usize, cmd: Command) -> Result<(), Error> {
+        self.submit(|inbox| {
+            let access = inbox.sessions.get_mut(&id).ok_or(Error::Unknown)?;
+            if !access.writable {
+                return Err(Error::NotRunning);
+            }
+            if reserve > WRITE_LIMIT - access.pending {
+                return Err(Error::QueueFull);
+            }
+            if reserve != 0 {
+                access.pending += reserve;
+                inbox.commands.push_back(cmd);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn resize(&self, id: u64, size: Size) -> Result<(), Error> {
+        if !size.valid() {
+            return Err(Error::Invalid);
+        }
+        self.control(id, Command::Resize(id, size))
+    }
+
+    pub fn visible(&self, id: u64, visible: bool) -> Result<(), Error> {
+        self.control(id, Command::Visible(id, visible))
+    }
+
+    fn control(&self, id: u64, cmd: Command) -> Result<(), Error> {
+        self.submit(|inbox| {
+            if !inbox.sessions.contains_key(&id) {
+                return Err(Error::Unknown);
+            }
+            inbox.commands.push_back(cmd);
+            Ok(())
+        })
+    }
+
+    pub fn close(&self, id: u64) -> Result<(), Error> {
+        self.submit(|inbox| {
+            inbox.render_borrows.remove(&id);
+            inbox.sessions.remove(&id).ok_or(Error::Unknown)?;
+            inbox.commands.push_back(Command::Close(id));
+            Ok(())
+        })
+    }
+
+    pub(super) fn screen(&self, id: u64) -> Result<Screen, Error> {
+        let inbox = self.shared.inbox.lock().unwrap();
+        Ok(Arc::clone(
+            &inbox.sessions.get(&id).ok_or(Error::Unknown)?.screen,
+        ))
+    }
+
+    pub fn screen_text(&self, id: u64) -> Result<String, Error> {
+        self.screen(id)?
+            .lock()
+            .unwrap()
+            .screen_text()
+            .ok_or(Error::System)
+    }
+
+    pub fn selection_text(&self, id: u64) -> Result<String, Error> {
+        if !self.on_worker() {
+            // A copy immediately after ⌘A or a drag must see the earlier
+            // mailbox commands. Only fence here; format on the caller, not IO.
+            let (ready, applied) = mpsc::sync_channel(1);
+            self.submit(|inbox| {
+                if !inbox.sessions.contains_key(&id) {
+                    return Err(Error::Unknown);
+                }
+                inbox.commands.push_back(Command::SelectionBarrier(ready));
+                Ok(())
+            })?;
+            applied.recv().map_err(|_| Error::Stopped)?;
+        }
+        self.screen(id)?
+            .lock()
+            .unwrap()
+            .selection_text()
+            .map_err(|error| match error {
+                SelectionError::TooLarge => Error::SelectionTooLarge,
+                SelectionError::Engine => Error::System,
+            })
+    }
+
+    pub fn render_frame(
+        &self,
+        id: u64,
+        cells: &mut [MaybeUninit<AnyoneRenderCell>],
+        out: &mut AnyoneFrame,
+    ) -> AnyoneRenderResult {
+        let screen = {
+            let mut inbox = self.shared.inbox.lock().unwrap();
+            inbox.render_borrows.remove(&id);
+            let Some(access) = inbox.sessions.get(&id) else {
+                return AnyoneRenderResult::AnyoneRenderUnknownSession;
+            };
+            Arc::clone(&access.screen)
+        };
+        // No IO code takes the atlas lock. Never hold the mailbox lock while
+        // flattening the snapshot, nor wait for the atlas holding the VT lock.
+        let result = {
+            let mut atlas = self.shared.atlas.lock().unwrap();
+            screen.lock().unwrap().render_frame(&mut atlas, cells, out)
+        };
+        if out.missing_count != 0 {
+            let mut inbox = self.shared.inbox.lock().unwrap();
+            if !inbox.stopping && inbox.sessions.contains_key(&id) {
+                inbox.render_borrows.insert(id, screen);
+            }
+        }
+        result
+    }
+
+    pub fn reset_glyphs(&self, cols: u16, rows: u16) -> u64 {
+        self.shared.atlas.lock().unwrap().reset(cols, rows)
+    }
+
+    pub(super) fn submit(
+        &self,
+        f: impl FnOnce(&mut Inbox) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut inbox = self.shared.inbox.lock().map_err(|_| Error::Stopped)?;
+        if inbox.stopping {
+            return Err(Error::Stopped);
+        }
+        f(&mut inbox)?;
+        // Trigger before unlocking so the IO thread can never miss a command.
+        self.shared.queue.wake().map_err(|_| Error::System)
+    }
+
+    pub fn shutdown(&self) -> Result<(), Error> {
+        if self.on_worker() {
+            return Err(Error::WouldBlock);
+        }
+        let thread = self.thread.lock().unwrap().take();
+        if let Some(thread) = thread {
+            {
+                let mut inbox = self
+                    .shared
+                    .inbox
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                inbox.stopping = true;
+                inbox.sessions.clear();
+                let _ = self.shared.queue.wake();
+            }
+            let joined = thread.join();
+            self.shared.inbox.lock().unwrap().render_borrows.clear();
+            joined
+                .map_err(|_| Error::System)?
+                .map_err(|_| Error::System)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
