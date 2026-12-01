@@ -99,6 +99,41 @@ fn mouse_encoder_uses_modifiers_and_current_coordinates_format() {
 }
 
 #[test]
+fn padding_clicks_and_wheels_are_reported_at_the_nearest_grid_edge() {
+    let mut t = Terminal::new(20, 3).unwrap();
+    t.write(b"\x1b[?1000;1006h");
+    let press = event(ANYONE_MOUSE_PRESS, ANYONE_MOUSE_LEFT, -1.0, -1.0, 0, 1);
+    assert_eq!(t.mouse(press, true).0, b"\x1b[<0;1;1M");
+    assert_eq!(
+        t.mouse(
+            AnyoneMouseEvent {
+                action: ANYONE_MOUSE_RELEASE,
+                x_px: 161.0,
+                y_px: 50.0,
+                click_count: 0,
+                ..press
+            },
+            true
+        )
+        .0,
+        b"\x1b[<0;20;3m"
+    );
+    assert_eq!(
+        t.scroll(
+            Scroll {
+                lines: 1.0,
+                x_px: -1.0,
+                y_px: -1.0,
+                modifiers: 0
+            },
+            true
+        )
+        .0,
+        b"\x1b[<64;1;1M"
+    );
+}
+
+#[test]
 fn reporting_and_hover_follow_effective_ghostty_mode_including_x10() {
     let mut t = Terminal::new(16, 2).unwrap();
     t.write(b"alpha beta\x1b[?1003;1006h");

@@ -139,11 +139,11 @@ impl MouseEncoder {
             cell_height: size.h,
             padding: [0; 4],
         };
-        // Preserve the inside/outside distinction for the encoder, but avoid
-        // narrowing arbitrarily large finite coordinates to infinite floats.
+        // Ghostty drops presses and wheels outside the grid (including our
+        // AppKit padding). Clamp to the last in-grid pixel before narrowing.
         let position = Position {
-            x: mouse.x_px.clamp(-1.0, f64::from(geom.width)) as f32,
-            y: mouse.y_px.clamp(-1.0, f64::from(geom.height)) as f32,
+            x: mouse.x_px.clamp(0.0, f64::from(geom.width - 1)) as f32,
+            y: mouse.y_px.clamp(0.0, f64::from(geom.height - 1)) as f32,
         };
         let held = mouse.button != ANYONE_MOUSE_NONE;
         let event = self.event;
