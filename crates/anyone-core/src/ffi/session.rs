@@ -1,0 +1,271 @@
+use super::{AnyoneRuntime, AnyoneStatus, AnyoneText, boundary, input, result_status, runtime};
+use crate::{io, pty};
+use std::ptr;
+
+#[repr(C)]
+pub struct AnyoneSpawnSpec {
+    pub argv: *const AnyoneText,
+    pub argc: usize,
+    pub cwd: AnyoneText,
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_width_px: u16,
+    pub cell_height_px: u16,
+}
+
+#[repr(C)]
+pub struct AnyoneSpawnResult {
+    /// Zero on failure.
+    pub id: u64,
+    pub status: AnyoneStatus,
+    /// Static ASCII error code, or empty on success. Do not free.
+    pub error: AnyoneText,
+    /// Lowercase UUID v4 in ASCII, without a NUL terminator. Zeros on failure.
+    pub uuid: [u8; 36],
+}
+
+impl AnyoneSpawnResult {
+    fn failed(status: AnyoneStatus) -> Self {
+        use AnyoneStatus::*;
+        let code = match status {
+            AnyoneOk => "",
+            AnyoneInvalidArgument => "invalid_argument",
+            AnyoneUnknownSession => "unknown_session",
+            AnyoneQueueFull => "queue_full",
+            AnyoneNotRunning => "not_running",
+            AnyoneStopped => "runtime_stopped",
+            AnyoneWouldBlock => "would_block",
+            AnyoneSystemError => "system_error",
+            AnyoneUnsafe => "unsafe_paste",
+        };
+        Self {
+            id: 0,
+            status,
+            error: AnyoneText::borrowed(code),
+            uuid: [0; 36],
+        }
+    }
+}
+
+unsafe fn spawn(
+    rt: *const AnyoneRuntime,
+    spec: *const AnyoneSpawnSpec,
+) -> Result<io::Spawned, io::Error> {
+    if spec.is_null() || !spec.is_aligned() {
+        return Err(io::Error::Invalid);
+    }
+    // SAFETY: the caller keeps spec and each byte range live for the call.
+    unsafe {
+        let spec = &*spec;
+        let as_str = |text: AnyoneText| {
+            let bytes = input(text.ptr, text.len)?;
+            if bytes.contains(&0) {
+                return Err(io::Error::Invalid);
+            }
+            std::str::from_utf8(bytes).map_err(|_| io::Error::Invalid)
+        };
+        let rt = runtime(rt)?;
+        let argv = input(spec.argv, spec.argc)?
+            .iter()
+            .copied()
+            .map(|arg| as_str(arg).map(Into::into))
+            .collect::<Result<_, _>>()?;
+        rt.spawn(io::Spawn {
+            argv,
+            cwd: as_str(spec.cwd)?.into(),
+            size: pty::Size {
+                cols: spec.cols,
+                rows: spec.rows,
+                cell_w: spec.cell_width_px,
+                cell_h: spec.cell_height_px,
+            },
+        })
+    }
+}
+
+/// Blocking: call off the main thread. From a callback returns AnyoneWouldBlock.
+/// argv[0] must be an absolute executable path; cwd an absolute directory.
+/// Sessions start invisible. On failure id is zero and error is static.
+///
+/// # Safety
+/// Pass a live runtime (or NULL). spec, argv and all nonempty UTF-8 ranges
+/// must be readable until the function returns. NULL spec is rejected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_spawn(
+    rt: *const AnyoneRuntime,
+    spec: *const AnyoneSpawnSpec,
+) -> AnyoneSpawnResult {
+    boundary(
+        AnyoneSpawnResult::failed(AnyoneStatus::AnyoneSystemError),
+        || {
+            // SAFETY: FFI caller upholds the documented input lifetimes.
+            match unsafe { spawn(rt, spec) } {
+                Ok(result) => AnyoneSpawnResult {
+                    id: result.id,
+                    status: AnyoneStatus::AnyoneOk,
+                    error: AnyoneText::borrowed(""),
+                    uuid: result.uuid,
+                },
+                Err(error) => AnyoneSpawnResult::failed(error.into()),
+            }
+        },
+    )
+}
+
+/// Creates an invisible, read-only session without a child process. Copies
+/// the bytes and waits for registration, not playback; call off the main
+/// thread. The IO worker feeds up to 64 KiB per round, drops protocol replies,
+/// and emits an exit-code-0 summary after the last byte. Returns 0 on failure.
+///
+/// # Safety
+/// Pass a live runtime or NULL and readable bytes for any nonzero len.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_replay(
+    rt: *const AnyoneRuntime,
+    bytes: *const u8,
+    len: usize,
+    cols: u16,
+    rows: u16,
+    cell_width_px: u16,
+    cell_height_px: u16,
+) -> u64 {
+    boundary(0, || {
+        let size = pty::Size {
+            cols,
+            rows,
+            cell_w: cell_width_px,
+            cell_h: cell_height_px,
+        };
+        // SAFETY: FFI caller owns the runtime and byte range for this call.
+        unsafe { runtime(rt).and_then(|rt| rt.replay(input(bytes, len)?, size)) }.unwrap_or(0)
+    })
+}
+
+/// Queues input (copies it before returning). The 8 MiB limit includes pending
+/// commands and protocol replies. Does not wait for the PTY to consume input.
+///
+/// # Safety
+/// Pass a live runtime (or NULL), and readable bytes for any nonzero len.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_write(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    bytes: *const u8,
+    len: usize,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: FFI caller owns the runtime and byte range for this call.
+        result_status(unsafe { runtime(rt).and_then(|rt| rt.write(id, input(bytes, len)?)) })
+    })
+}
+
+/// Queues a size update. Grid and cell dimensions must be nonzero; total pixel
+/// width and height must each fit in uint16_t (Darwin winsize).
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_resize(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    cols: u16,
+    rows: u16,
+    cell_width_px: u16,
+    cell_height_px: u16,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        let size = pty::Size {
+            cols,
+            rows,
+            cell_w: cell_width_px,
+            cell_h: cell_height_px,
+        };
+        // SAFETY: FFI caller keeps the runtime live for the call.
+        result_status(unsafe { runtime(rt).and_then(|rt| rt.resize(id, size)) })
+    })
+}
+
+/// Queues a visibility update. Only visible sessions emit Dirty events.
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_set_visible(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    visible: bool,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: FFI caller keeps the runtime live for the call.
+        result_status(unsafe { runtime(rt).and_then(|rt| rt.visible(id, visible)) })
+    })
+}
+
+/// Invalidates the ID and queues close. The IO thread may still emit an exit
+/// summary while it closes the group and drains its last output.
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_close(rt: *const AnyoneRuntime, id: u64) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: FFI caller keeps the runtime live for the call.
+        result_status(unsafe { runtime(rt).and_then(|rt| rt.close(id)) })
+    })
+}
+
+#[repr(C)]
+pub struct AnyoneScreenText {
+    pub status: AnyoneStatus,
+    /// UTF-8 owned by Rust. Release this result with anyone_screen_text_free.
+    pub text: AnyoneText,
+}
+
+/// Copies visible screen text under the session lock; no terminal I/O.
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_screen_text(
+    rt: *const AnyoneRuntime,
+    id: u64,
+) -> AnyoneScreenText {
+    let empty = |status| AnyoneScreenText {
+        status,
+        text: AnyoneText {
+            ptr: ptr::null(),
+            len: 0,
+        },
+    };
+    boundary(empty(AnyoneStatus::AnyoneSystemError), || {
+        // SAFETY: FFI caller keeps the runtime live for the call.
+        match unsafe { runtime(rt).and_then(|rt| rt.screen_text(id)) } {
+            Ok(text) if text.is_empty() => empty(AnyoneStatus::AnyoneOk),
+            Ok(text) => {
+                let bytes = text.into_bytes().into_boxed_slice();
+                let len = bytes.len();
+                let ptr = Box::into_raw(bytes).cast::<u8>();
+                AnyoneScreenText {
+                    status: AnyoneStatus::AnyoneOk,
+                    text: AnyoneText { ptr, len },
+                }
+            }
+            Err(error) => empty(error.into()),
+        }
+    })
+}
+
+/// Frees a screen-text result, including empty and error results.
+///
+/// # Safety
+/// Pass the unmodified result of anyone_session_screen_text exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_screen_text_free(result: AnyoneScreenText) {
+    boundary((), || {
+        if !result.text.ptr.is_null() {
+            let bytes = ptr::slice_from_raw_parts_mut(result.text.ptr.cast_mut(), result.text.len);
+            // SAFETY: this is the original pointer and length of a boxed slice.
+            unsafe { drop(Box::from_raw(bytes)) };
+        }
+    });
+}
