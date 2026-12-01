@@ -1301,7 +1301,7 @@ impl<'a> Driver<'a> {
             let mut terminal = s.screen.lock().unwrap();
             match pointer {
                 Pointer::Mouse(mouse) => terminal.mouse(mouse, writable),
-                Pointer::Scroll(scroll) => terminal.scroll(scroll, writable, self.keys.as_mut()),
+                Pointer::Scroll(scroll) => terminal.scroll(scroll, writable),
                 Pointer::SelectAll => (Vec::new(), terminal.select_all()),
             }
         };

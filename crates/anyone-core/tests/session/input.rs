@@ -261,7 +261,7 @@ pub fn pointer_reports_at_the_pty() {
         b"\x1b[<0;2;2M\x1b[<32;3;2M\x1b[<0;3;2m\x1b[<68;2;2M"
     );
 
-    let capture = Capture::new(&rt, "\x1b[?1049;1007;1h");
+    let capture = Capture::new(&rt, "\x1b[?1049;1007;1h\x1b[>7u");
     assert_eq!(
         // SAFETY: rt still owns the runtime through the scalar-only call.
         unsafe { anyone_session_scroll(rt.raw, capture.id, -2.0, 9.0, 17.0, 0) },

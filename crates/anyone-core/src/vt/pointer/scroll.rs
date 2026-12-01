@@ -2,7 +2,7 @@
 use super::{Handle, MOUSE_RESERVATION, SUCCESS, Terminal, c_int};
 use crate::{
     ffi::{ANYONE_MOUSE_PRESS, AnyoneMouseEvent},
-    vt::{ghostty_terminal_get, input::KeyEncoder},
+    vt::ghostty_terminal_get,
 };
 use std::ptr;
 
@@ -83,12 +83,7 @@ impl Terminal {
         cleared || moved
     }
 
-    pub(crate) fn scroll(
-        &mut self,
-        scroll: Scroll,
-        writable: bool,
-        keys: Option<&mut KeyEncoder>,
-    ) -> (Vec<u8>, bool) {
+    pub(crate) fn scroll(&mut self, scroll: Scroll, writable: bool) -> (Vec<u8>, bool) {
         let sum = self.scroll_remainder + scroll.lines;
         let lines = sum.trunc() as isize;
         self.scroll_remainder = sum.fract();
@@ -115,10 +110,15 @@ impl Terminal {
             return (buf[..len].repeat(lines.unsigned_abs()), false);
         }
         if writable && self.mode(1007) && self.alternate_screen() {
-            let bytes = keys
-                .and_then(|keys| keys.scroll_key(self, up))
-                .map_or_else(Vec::new, |key| key.repeat(lines.unsigned_abs()));
-            return (bytes, false);
+            // Alternate scroll generates cursor sequences, not physical key
+            // events. Only DECCKM applies, even if Kitty reports key releases.
+            let arrow = match (self.mode(1), up) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1bOB",
+                (false, true) => b"\x1b[A",
+                (false, false) => b"\x1b[B",
+            };
+            return (arrow.repeat(lines.unsigned_abs()), false);
         }
         let old = self.scrollbar().offset;
         let moved = self.scroll_viewport(2, -lines) && self.scrollbar().offset != old;

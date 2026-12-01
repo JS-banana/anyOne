@@ -267,7 +267,7 @@ fn new_output_does_not_move_a_scrolled_viewport_or_show_its_cursor() {
         y_px: 0.0,
         modifiers: 0,
     };
-    assert_eq!(t.scroll(request, true, None), (vec![], true));
+    assert_eq!(t.scroll(request, true), (vec![], true));
     assert_eq!(
         t.render_frame(&mut atlas, &mut cells, &mut frame),
         AnyoneDrawn

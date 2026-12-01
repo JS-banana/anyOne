@@ -232,11 +232,6 @@ impl KeyEncoder {
         )
     }
 
-    pub(super) fn scroll_key(&mut self, terminal: &Terminal, up: bool) -> Option<Vec<u8>> {
-        let physical = physical_key(if up { 0x7e } else { 0x7d });
-        self.encode(terminal, 1, physical, 0, 0, &[], 0, false)
-    }
-
     pub fn text(&mut self, terminal: &Terminal, text: &[u8]) -> Option<Vec<u8>> {
         // PRESS, UNIDENTIFIED, no modifiers or unshifted code point: the
         // encoder sees the whole IME commit, not a physical keystroke.

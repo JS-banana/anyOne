@@ -1,6 +1,5 @@
 use super::*;
 use crate::ffi::*;
-use crate::vt::input::KeyEncoder;
 
 fn event(
     action: u32,
@@ -239,8 +238,7 @@ fn formatter_joins_soft_wrap_and_copies_history_and_live_content() {
 #[test]
 fn scroll_reports_wheels_before_alternate_scroll_and_keeps_fractional_lines() {
     let mut t = Terminal::new(10, 2).unwrap();
-    let mut keys = KeyEncoder::new().unwrap();
-    let mut scroll = |t: &mut Terminal, lines, modifiers| {
+    let scroll = |t: &mut Terminal, lines, modifiers| {
         t.scroll(
             Scroll {
                 lines,
@@ -249,7 +247,6 @@ fn scroll_reports_wheels_before_alternate_scroll_and_keeps_fractional_lines() {
                 modifiers,
             },
             true,
-            Some(&mut keys),
         )
     };
     t.write(b"\x1b[?1049;1007;1000;1006h");
@@ -260,9 +257,11 @@ fn scroll_reports_wheels_before_alternate_scroll_and_keeps_fractional_lines() {
         (b"\x1b[<68;2;2M".repeat(2), false)
     );
     assert_eq!(scroll(&mut t, -1.0, 0), (b"\x1b[<65;2;2M".to_vec(), false));
-    t.write(b"\x1b[?1000l");
+    t.write(b"\x1b[?1000l\x1b[>7u");
     assert_eq!(scroll(&mut t, 1.0, 0), (b"\x1b[A".to_vec(), false));
+    assert_eq!(scroll(&mut t, -1.0, 0), (b"\x1b[B".to_vec(), false));
     t.write(b"\x1b[?1h");
+    assert_eq!(scroll(&mut t, 1.0, 0), (b"\x1bOA".to_vec(), false));
     assert_eq!(scroll(&mut t, -2.0, 0), (b"\x1bOB".repeat(2), false));
     t.write(b"\x1b[?1007l");
     assert_eq!(scroll(&mut t, 1.0, 0), (vec![], false));
