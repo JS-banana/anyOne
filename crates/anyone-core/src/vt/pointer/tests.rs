@@ -174,6 +174,58 @@ fn shift_in_reporting_mode_restarts_and_clears_selection() {
 }
 
 #[test]
+fn held_buttons_keep_their_owner_across_shift_and_mode_changes() {
+    let mut t = Terminal::new(20, 3).unwrap();
+    t.write(b"alpha beta\x1b[?1002;1006h");
+    let send = |t: &mut Terminal, action, button, x, mods| {
+        t.mouse(
+            event(
+                action,
+                button,
+                x,
+                8.0,
+                mods,
+                u8::from(action == ANYONE_MOUSE_PRESS),
+            ),
+            true,
+        )
+    };
+    let (press, drag, release) = (
+        ANYONE_MOUSE_PRESS,
+        ANYONE_MOUSE_MOTION,
+        ANYONE_MOUSE_RELEASE,
+    );
+    let (left, right, shift) = (ANYONE_MOUSE_LEFT, ANYONE_MOUSE_RIGHT, ANYONE_MOD_SHIFT);
+    assert_eq!(send(&mut t, press, left, 0.1, shift), (vec![], false));
+    assert_eq!(send(&mut t, drag, left, 39.9, 0), (vec![], true));
+    assert_eq!(send(&mut t, release, left, 39.9, 0), (vec![], false));
+    assert_eq!(t.selection_text().unwrap(), "alpha");
+
+    // The right button remains reported even while a local left drag is active.
+    send(&mut t, press, left, 48.1, shift);
+    assert_eq!(send(&mut t, press, right, 9.0, 0).0, b"\x1b[<2;2;1M");
+    assert_eq!(send(&mut t, drag, right, 17.0, shift).0, b"\x1b[<38;3;1M");
+    assert_eq!(send(&mut t, release, right, 17.0, shift).0, b"\x1b[<6;3;1m");
+    assert_eq!(send(&mut t, drag, left, 79.9, 0), (vec![], true));
+    send(&mut t, release, left, 79.9, 0);
+    assert_eq!(t.selection_text().unwrap(), "beta");
+
+    t.write(b"\x1b[?1002l");
+    assert_eq!(send(&mut t, press, left, 0.1, 0), (vec![], true));
+    t.write(b"\x1b[?1002h");
+    assert_eq!(send(&mut t, drag, left, 39.9, 0), (vec![], true));
+    assert_eq!(send(&mut t, release, left, 39.9, 0), (vec![], false));
+    assert_eq!(t.selection_text().unwrap(), "alpha");
+
+    assert_eq!(send(&mut t, press, left, 9.0, 0).0, b"\x1b[<0;2;1M");
+    t.write(b"\x1b[?1002l");
+    assert_eq!(send(&mut t, drag, left, 17.0, 0), (vec![], false));
+    t.write(b"\x1b[?1002h");
+    assert_eq!(send(&mut t, release, left, 17.0, 0), (vec![], false));
+    assert_eq!(t.selection_text().unwrap(), "alpha");
+}
+
+#[test]
 fn formatter_joins_soft_wrap_and_copies_history_and_live_content() {
     let mut t = Terminal::new(6, 2).unwrap();
     t.write("ab中文xyz\r\nnext\r\nlast".as_bytes());

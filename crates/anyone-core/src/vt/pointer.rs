@@ -19,6 +19,12 @@ pub(crate) struct MouseMode {
     pub motion: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Owner {
+    Local,
+    Report,
+}
+
 // GhosttyMouseTrackingMode values; DECSET bits may coexist.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -200,28 +206,42 @@ impl Terminal {
     pub(crate) fn mouse(&mut self, mouse: AnyoneMouseEvent, writable: bool) -> (Vec<u8>, bool) {
         let tracking = writable.then(|| self.mouse_tracking()).flatten();
         let shift = mouse.modifiers & ANYONE_MOD_SHIFT != 0;
-        if !shift && let Some(tracking) = tracking {
-            // The encoder filters motion according to the actual tracking
-            // mode and deduplicates reports within the same cell (except 1016).
-            if mouse.action == ANYONE_MOUSE_RELEASE
-                && mouse.button == ANYONE_MOUSE_LEFT
-                && let Some(gesture) = &mut self.gesture
-            {
-                gesture.cancel();
-            }
-            let mut buf = [0; MOUSE_RESERVATION];
-            let len = self.encode_mouse(mouse, tracking, &mut buf);
-            (buf[..len].to_vec(), false)
+        let reporting = tracking.is_some();
+        let owner = if mouse.button == ANYONE_MOUSE_NONE {
+            // Hover has no button lifetime of its own.
+            (reporting && !shift).then_some(Owner::Report)
         } else {
-            // With reporting enabled, Shift only requests a fresh local gesture.
-            let extend = tracking.is_none()
-                && shift
-                && mouse.action == ANYONE_MOUSE_PRESS
-                && mouse.click_count == 1;
-            (
-                Vec::new(),
-                mouse.button == ANYONE_MOUSE_LEFT && self.select_mouse(mouse, extend),
-            )
+            let held = &mut self.mouse_buttons[(mouse.button - 1) as usize];
+            match mouse.action {
+                ANYONE_MOUSE_PRESS => {
+                    let owner = if reporting && !shift {
+                        Owner::Report
+                    } else {
+                        Owner::Local
+                    };
+                    *held = Some(owner);
+                    Some(owner)
+                }
+                ANYONE_MOUSE_RELEASE => held.take(),
+                _ if *held == Some(Owner::Report) && !reporting => held.take(),
+                _ => *held,
+            }
+        };
+        match owner {
+            Some(Owner::Report) if let Some(tracking) = tracking => {
+                let mut buf = [0; MOUSE_RESERVATION];
+                let len = self.encode_mouse(mouse, tracking, &mut buf);
+                (buf[..len].to_vec(), false)
+            }
+            Some(Owner::Local) if mouse.button == ANYONE_MOUSE_LEFT => {
+                // With reporting enabled, Shift only requests a fresh local gesture.
+                let extend = !reporting
+                    && shift
+                    && mouse.action == ANYONE_MOUSE_PRESS
+                    && mouse.click_count == 1;
+                (Vec::new(), self.select_mouse(mouse, extend))
+            }
+            _ => (Vec::new(), false),
         }
     }
 }

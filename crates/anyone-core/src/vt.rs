@@ -81,6 +81,7 @@ pub(crate) struct Terminal {
     render: Option<render::Render>,
     gesture: Option<selection::Gesture>,
     mouse_encoder: Option<pointer::MouseEncoder>,
+    mouse_buttons: [Option<pointer::Owner>; 3],
     scroll_remainder: f64,
 }
 
@@ -115,6 +116,7 @@ impl Terminal {
             render: None,
             gesture: None,
             mouse_encoder: None,
+            mouse_buttons: [None; 3],
             scroll_remainder: 0.0,
         };
         // SAFETY: the terminal owns both allocations, freeing the engine first.
