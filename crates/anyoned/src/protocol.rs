@@ -299,7 +299,7 @@ pub(crate) fn output_into(buf: &mut Vec<u8>, uuid: Uuid, offset: u64, a: &[u8], 
     let len = a.len() + b.len();
     debug_assert!(len <= MAX_DATA);
     buf.clear();
-    buf.reserve_exact(OUTPUT_HEADER + len);
+    buf.reserve(OUTPUT_HEADER + len);
     buf.extend_from_slice(&((OUTPUT_HEADER - 4 + len) as u32).to_le_bytes());
     buf.push(OUTPUT);
     buf.extend_from_slice(uuid.as_bytes());
