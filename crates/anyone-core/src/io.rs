@@ -9,7 +9,7 @@ mod tests;
 
 use crate::{
     env,
-    ffi::AnyoneMouseEvent,
+    ffi::{ANYONE_MOUSE_MOTION, AnyoneMouseEvent},
     pty::{CLOSE_GRACE, Closing, Exit, Pty, Size, SpawnCommand, SpawnError},
     vt::{
         AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, Atlas, Effects, HOLD_LIMIT,
@@ -30,8 +30,8 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 const IO_BUDGET: usize = 64 * 1024;
-// Preallocate both mailbox batches; pointer input alone cannot grow either.
-const POINTER_QUEUE_LIMIT: usize = 256;
+// Preallocate both mailbox batches; high-frequency motion alone cannot grow them.
+const MOTION_QUEUE_LIMIT: usize = 256;
 pub(crate) const WRITE_LIMIT: usize = 8 * 1024 * 1024;
 pub(crate) const PASTE_TEXT_LIMIT: usize = WRITE_LIMIT - PASTE_FRAMING;
 const DIRTY_INTERVAL: Duration = Duration::from_millis(4);
@@ -168,7 +168,7 @@ impl Runtime {
         let shared = Arc::new(Shared {
             queue: Queue::new()?,
             inbox: Mutex::new(Inbox {
-                commands: VecDeque::with_capacity(POINTER_QUEUE_LIMIT),
+                commands: VecDeque::with_capacity(MOTION_QUEUE_LIMIT),
                 ..Inbox::default()
             }),
             atlas: Mutex::default(),
@@ -305,7 +305,10 @@ impl Runtime {
         self.submit(|inbox| {
             let access = inbox.sessions.get_mut(&id).ok_or(Error::Unknown)?;
             let reserve = if access.writable { reserve } else { 0 };
-            if inbox.commands.len() >= POINTER_QUEUE_LIMIT || reserve > WRITE_LIMIT - access.pending
+            let motion =
+                matches!(&pointer, Pointer::Mouse(event) if event.action == ANYONE_MOUSE_MOTION);
+            if (motion && inbox.commands.len() >= MOTION_QUEUE_LIMIT)
+                || reserve > WRITE_LIMIT - access.pending
             {
                 return Err(Error::QueueFull);
             }
@@ -1142,7 +1145,7 @@ impl<'a> Driver<'a> {
         let mut input = [0; IO_BUDGET];
         let mut events = [MaybeUninit::uninit(); 64];
         let mut armed = None;
-        let mut commands = VecDeque::with_capacity(POINTER_QUEUE_LIMIT);
+        let mut commands = VecDeque::with_capacity(MOTION_QUEUE_LIMIT);
         loop {
             let stopping = {
                 let mut inbox = self.shared.inbox.lock().unwrap();

@@ -132,6 +132,7 @@ final class TerminalRuntime: @unchecked Sendable {
 }
 
 struct TerminalInputSession: Sendable {
+  private static let log = Logger(subsystem: "anyOne", category: "TerminalInput")
   // The render worker owns the runtime. Input borrows it only for the call,
   // so a readiness callback on main cannot delay joining IO at shutdown.
   private(set) weak var runtime: TerminalRuntime?
@@ -148,21 +149,30 @@ struct TerminalInputSession: Sendable {
     case .focus(let focused):
       _ = anyone_session_focus(runtime.raw, id, focused)
     case .selectAll:
-      _ = anyone_session_select_all(runtime.raw, id)
+      Self.logRejection(anyone_session_select_all(runtime.raw, id), input: "select all")
     }
   }
 
   func mouse(_ event: AnyoneMouseEvent) {
     guard let runtime else { return }
     var event = event
-    _ = anyone_session_mouse(runtime.raw, id, &event)
+    let status = anyone_session_mouse(runtime.raw, id, &event)
+    if event.action != UInt32(ANYONE_MOUSE_MOTION) { Self.logRejection(status, input: "button") }
     withExtendedLifetime(runtime) {}
   }
 
   func scroll(_ wheel: TerminalWheel) {
     guard let runtime else { return }
-    _ = anyone_session_scroll(runtime.raw, id, wheel.lines, wheel.x, wheel.y, wheel.modifiers)
+    let status = anyone_session_scroll(
+      runtime.raw, id, wheel.lines, wheel.x, wheel.y, wheel.modifiers)
+    Self.logRejection(status, input: "wheel")
     withExtendedLifetime(runtime) {}
+  }
+
+  private static func logRejection(_ status: UInt32, input: String) {
+    if status != UInt32(AnyoneOk.rawValue) {
+      log.error("\(input) rejected (status=\(status))")
+    }
   }
 
   // The formatter can traverse the full scrollback. Call on the paste queue.
