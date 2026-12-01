@@ -12,6 +12,7 @@ use std::os::unix::{
     net::{UnixListener, UnixStream},
 };
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const LOCK_NAME: &str = "anyoned.lock";
 const LOG_NAME: &str = "anyoned.log";
@@ -41,7 +42,8 @@ pub(super) fn socket_path(home: &Path) -> io::Result<PathBuf> {
 }
 
 pub(super) struct Endpoint {
-    socket: BoundSocket, // Drop/unlink before releasing the lock below.
+    socket: Option<BoundSocket>, // Drop/unlink before releasing the lock below.
+    path: PathBuf,
     directory: File,
     pub log: Log,
     uid: libc::uid_t,
@@ -76,7 +78,7 @@ impl Endpoint {
                 }
             })?;
         verify_identity(&lock.metadata()?, &fs::symlink_metadata(&lock_path)?)?;
-        let mut log = Log::open(dir, uid)?;
+        let mut log = Log::new(dir, uid);
         queue.watch(
             directory.as_raw_fd() as usize,
             0,
@@ -96,10 +98,11 @@ impl Endpoint {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
-        let socket = BoundSocket::bind(path, queue, uid)?;
+        let socket = BoundSocket::bind(path.clone(), queue, uid, true)?;
         log.record("daemon started");
         Ok(Self {
-            socket,
+            socket: Some(socket),
+            path,
             directory,
             log,
             uid,
@@ -107,16 +110,34 @@ impl Endpoint {
         })
     }
 
-    pub fn listener(&self) -> &UnixListener {
-        &self.socket.listener
+    pub fn accept(&self) -> io::Result<UnixStream> {
+        let socket = self.socket.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        socket.listener.accept().map(|(stream, _)| stream)
+    }
+
+    pub fn set_accepting(&mut self, queue: &Queue, enabled: bool) -> io::Result<()> {
+        let Some(socket) = &self.socket else {
+            return if enabled {
+                Err(io::ErrorKind::NotConnected.into())
+            } else {
+                Ok(())
+            };
+        };
+        let result = watch_listener(queue, &socket.listener, enabled);
+        if result.is_err() {
+            // Closing the listener removes any stale readiness filter. The
+            // next recovery attempt can rebind; accepted streams stay live.
+            self.socket = None;
+        }
+        result
     }
 
     pub fn check_peer(&mut self, socket: UnixStream) -> Option<UnixStream> {
         accept_peer(socket, self.uid, &mut self.log)
     }
 
-    pub fn refresh(&mut self, queue: &Queue) -> io::Result<()> {
-        let dir = self.socket.path.parent().unwrap();
+    pub fn refresh(&mut self, queue: &Queue, accepting: bool) -> io::Result<()> {
+        let dir = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let meta = fs::symlink_metadata(dir)?;
         verify_directory(&meta, self.uid)?;
         verify_identity(&self.directory.metadata()?, &meta)?;
@@ -124,11 +145,25 @@ impl Endpoint {
             &self.lock.metadata()?,
             &fs::symlink_metadata(dir.join(LOCK_NAME))?,
         )?;
-        match fs::symlink_metadata(&self.socket.path) {
-            Ok(meta) => verify_identity(&self.socket.metadata, &meta),
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) => {
+                let socket = self
+                    .socket
+                    .as_ref()
+                    .ok_or_else(|| denied("runtime socket was replaced"))?;
+                verify_identity(&socket.metadata, &meta)?;
+                self.set_accepting(queue, accepting)
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                self.socket.unlink_on_drop = false;
-                self.socket = BoundSocket::bind(self.socket.path.clone(), queue, self.uid)?;
+                if let Some(mut old) = self.socket.take() {
+                    old.unlink_on_drop = false;
+                }
+                self.socket = Some(BoundSocket::bind(
+                    self.path.clone(),
+                    queue,
+                    self.uid,
+                    accepting,
+                )?);
                 self.log.record("rebound missing socket");
                 Ok(())
             }
@@ -145,7 +180,7 @@ struct BoundSocket {
 }
 
 impl BoundSocket {
-    fn bind(path: PathBuf, queue: &Queue, uid: libc::uid_t) -> io::Result<Self> {
+    fn bind(path: PathBuf, queue: &Queue, uid: libc::uid_t, accepting: bool) -> io::Result<Self> {
         let listener = UnixListener::bind(&path)?;
         let metadata = fs::symlink_metadata(&path)?;
         if !metadata.file_type().is_socket() || metadata.uid() != uid {
@@ -165,15 +200,24 @@ impl BoundSocket {
         }
         no_sigpipe(socket.listener.as_raw_fd())?;
         socket.listener.set_nonblocking(true)?;
-        queue.watch(
-            socket.listener.as_raw_fd() as usize,
-            0,
-            libc::EVFILT_READ,
-            libc::EV_ADD,
-            0,
-        )?;
+        watch_listener(queue, &socket.listener, accepting)?;
         Ok(socket)
     }
+}
+
+fn watch_listener(queue: &Queue, listener: &UnixListener, enabled: bool) -> io::Result<()> {
+    queue.watch(
+        listener.as_raw_fd() as usize,
+        0,
+        libc::EVFILT_READ,
+        libc::EV_ADD
+            | if enabled {
+                libc::EV_ENABLE
+            } else {
+                libc::EV_DISABLE
+            },
+        0,
+    )
 }
 
 impl Drop for BoundSocket {
@@ -286,42 +330,56 @@ fn denied(message: &'static str) -> io::Error {
 
 pub(super) struct Log {
     path: PathBuf,
-    file: File,
+    file: Option<File>,
     uid: libc::uid_t,
     len: u64,
+    retry_at: Option<Instant>,
 }
 
 impl Log {
-    fn open(dir: &Path, uid: libc::uid_t) -> io::Result<Self> {
-        let path = dir.join(LOG_NAME);
-        let file = private_file(&path, uid, true)?;
-        let len = file.metadata()?.len();
-        Ok(Self {
-            path,
-            file,
+    fn new(dir: &Path, uid: libc::uid_t) -> Self {
+        Self {
+            path: dir.join(LOG_NAME),
+            file: None,
             uid,
-            len,
-        })
+            len: 0,
+            retry_at: None,
+        }
     }
 
     pub fn record(&mut self, message: &'static str) {
-        // Only fixed diagnostic strings reach the log, never request values.
-        let _ = self.append(message.as_bytes());
+        // Only fixed diagnostics reach the log. On failure, drop the file
+        // and retry on a later diagnostic, without a standalone idle wake.
+        let now = Instant::now();
+        if self.retry_at.is_some_and(|due| now < due) {
+            return;
+        }
+        self.retry_at = None;
+        if self.append(message.as_bytes()).is_err() {
+            self.file = None;
+            self.retry_at = Some(now + Duration::from_secs(1));
+        }
     }
 
     fn append(&mut self, message: &[u8]) -> io::Result<()> {
+        if self.file.is_none() {
+            let file = private_file(&self.path, self.uid, true)?;
+            self.len = file.metadata()?.len();
+            self.file = Some(file);
+        }
+        let file = self.file.as_mut().ok_or(io::ErrorKind::NotConnected)?;
         let bytes = message.len() as u64 + 1;
-        if self.len + bytes > LOG_LIMIT {
-            verify_identity(&self.file.metadata()?, &fs::symlink_metadata(&self.path)?)?;
+        if self.len.saturating_add(bytes) > LOG_LIMIT {
+            verify_identity(&file.metadata()?, &fs::symlink_metadata(&self.path)?)?;
             if self.len > LOG_LIMIT {
-                self.file.set_len(LOG_LIMIT)?;
+                file.set_len(LOG_LIMIT)?;
             }
             fs::rename(&self.path, self.path.with_file_name("anyoned.log.1"))?;
-            self.file = private_file(&self.path, self.uid, true)?;
+            *file = private_file(&self.path, self.uid, true)?;
             self.len = 0;
         }
-        self.file.write_all(message)?;
-        self.file.write_all(b"\n")?;
+        file.write_all(message)?;
+        file.write_all(b"\n")?;
         self.len += bytes;
         Ok(())
     }
@@ -355,18 +413,43 @@ mod tests {
         let mut endpoint = Endpoint::open(home.path(), &queue).unwrap();
         let log = &mut endpoint.log;
         let backup = log.path.with_file_name("anyoned.log.1");
-        log.file.set_len(LOG_LIMIT).unwrap();
+        log.file.as_ref().unwrap().set_len(LOG_LIMIT).unwrap();
         log.len = LOG_LIMIT;
         log.record("new log");
         assert_eq!(fs::read(&log.path).unwrap(), b"new log\n");
         assert_eq!(fs::metadata(&backup).unwrap().len(), LOG_LIMIT);
         assert_eq!(fs::metadata(&backup).unwrap().mode() & 0o7777, 0o600);
-        log.file.set_len(LOG_LIMIT).unwrap();
+        log.file.as_ref().unwrap().set_len(LOG_LIMIT).unwrap();
         log.len = LOG_LIMIT;
         log.record("third log");
         assert_eq!(fs::read(&log.path).unwrap(), b"third log\n");
         let rolled = fs::read(backup).unwrap();
         assert!(rolled.starts_with(b"new log\n"));
         assert_eq!(rolled.len() as u64, LOG_LIMIT);
+    }
+
+    #[test]
+    fn log_failure_backs_off_and_can_resume() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let queue = Queue::new().unwrap();
+        let mut endpoint = Endpoint::open(home.path(), &queue).unwrap();
+        let log = &mut endpoint.log;
+        let backup = log.path.with_file_name("anyoned.log.1");
+        fs::create_dir(&backup).unwrap();
+        log.file.as_ref().unwrap().set_len(LOG_LIMIT).unwrap();
+        log.len = LOG_LIMIT;
+        log.record("rotation will fail");
+        assert!(log.file.is_none());
+        let retry = log
+            .retry_at
+            .expect("rotation failure should schedule retry");
+        if Instant::now() < retry {
+            log.record("backed off");
+            assert!(log.file.is_none());
+        }
+        fs::remove_dir(&backup).unwrap();
+        log.retry_at = Some(Instant::now());
+        log.record("recovered");
+        assert_eq!(fs::read(&log.path).unwrap(), b"recovered\n");
     }
 }

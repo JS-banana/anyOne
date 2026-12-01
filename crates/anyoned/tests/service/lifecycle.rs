@@ -50,6 +50,53 @@ fn stale_socket_single_instance_and_live_socket_recovery() {
 }
 
 #[test]
+fn failed_socket_refresh_preserves_sessions_and_retries() {
+    let daemon = Daemon::new();
+    let mut client = daemon.client();
+    let uuid = uuid(31);
+    client.spawn(
+        daemon.home(),
+        uuid,
+        "/bin/stty -echo; printf ready; IFS= read -r line; printf '%s' \"$line\"",
+    );
+    assert_eq!(client.output(uuid, 0, 5), b"ready");
+    let path = socket(daemon.home());
+    let blocker = daemon.home().join("blocker");
+    fs::write(&blocker, b"not a socket").unwrap();
+    fs::rename(blocker, &path).unwrap();
+    let log = path.with_file_name("anyoned.log");
+    eventually(|| {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("socket refresh failed")
+    });
+    assert_eq!(fs::read(&path).unwrap(), b"not a socket");
+    assert!(client.list()[0].group_alive);
+    client.send(Request::Input {
+        request_id: 3,
+        uuid,
+        bytes: b"alive\n".to_vec(),
+    });
+    client.until(|m| matches!(m, Message::Output { bytes, .. } if bytes.ends_with(b"alive")));
+    fs::remove_file(path).unwrap();
+    assert_eq!(daemon.client().list()[0].uuid, uuid);
+}
+
+#[test]
+fn unavailable_log_does_not_prevent_serving_and_never_follows_symlinks() {
+    let home = temp();
+    let log = home.path().join("run/anyoned.log");
+    let target = home.path().join("target");
+    fs::create_dir(home.path().join("run")).unwrap();
+    fs::write(&target, b"unchanged").unwrap();
+    symlink(&target, &log).unwrap();
+    let daemon = Daemon::start(home, Duration::from_secs(600));
+    assert!(daemon.client().list().is_empty());
+    assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+    assert_eq!(fs::read_link(&log).unwrap(), target);
+}
+
+#[test]
 fn rejects_symlinks_and_does_not_remove_non_socket_or_lock() {
     let temp_dir = temp();
     let home = temp_dir.path().join("home");
@@ -87,12 +134,7 @@ fn rejects_symlinks_and_does_not_remove_non_socket_or_lock() {
     );
     assert!(lock.is_file());
     assert_eq!(fs::read_to_string(&path).unwrap(), "not a socket");
-    let log = run.join("anyoned.log");
-    fs::remove_file(&log).unwrap();
-    symlink(&dummy, &log).unwrap();
-    assert!(server::run(Config::new(&home), None).is_err());
     assert_eq!(fs::read_to_string(&dummy).unwrap(), "must remain unchanged");
-    assert!(lock.is_file());
 }
 
 #[test]

@@ -15,6 +15,17 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
+fn thread_cpu() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the kernel writes the current thread's CPU time into a live timespec.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    assert_eq!(rc, 0);
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
 fn uuid(n: u8) -> Uuid {
     let mut bytes = *b"a1000000-0000-4000-8000-000000000000";
     bytes[35] = b'0' + n;
@@ -183,6 +194,88 @@ fn read_then_transport_error_still_lags_only_the_affected_client() {
         );
         stop.request().unwrap();
         worker.join().unwrap();
+    });
+}
+
+#[test]
+fn accept_reset_and_fd_exhaustion_preserve_sessions_without_spinning() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let config = Config::new(home.path());
+    let path = config.socket_path().unwrap();
+    let log = path.with_file_name("anyoned.log");
+    let mut server = Server::open(config).unwrap();
+    server
+        .accept_faults
+        .extend([libc::ECONNRESET, libc::EMFILE, libc::EMFILE, libc::EMFILE]);
+    let uuid = uuid(4);
+    let (_, mut healthy) = add_session(
+        &mut server,
+        home.path(),
+        uuid,
+        "/bin/stty -echo; printf ready; IFS= read -r line; printf '%s' \"$line\"; exec /bin/sleep 30",
+    );
+    let mut pending = UnixStream::connect(&path).unwrap();
+    pending
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    send(
+        &mut pending,
+        Request::Hello {
+            request_id: 2,
+            protocol: protocol::VERSION,
+            client_version: String::new(),
+        },
+    );
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let start = Instant::now();
+        let worker = scope.spawn(|| {
+            let cpu = thread_cpu();
+            server.serve(Some(&stop)).unwrap();
+            thread_cpu() - cpu
+        });
+        let _stop_on_failure = StopOnDrop(&stop);
+        until(
+            &mut healthy,
+            |m| matches!(m, Message::Output { bytes, .. } if bytes.ends_with(b"ready")),
+        );
+        while !std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("accept resources exhausted")
+        {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(5));
+        }
+        send(
+            &mut healthy,
+            Request::Input {
+                request_id: 3,
+                uuid,
+                bytes: b"survives\n".to_vec(),
+            },
+        );
+        until(
+            &mut healthy,
+            |m| matches!(m, Message::Output { bytes, .. } if bytes.ends_with(b"survives")),
+        );
+        assert!(matches!(
+            recv(&mut pending),
+            Message::Hello {
+                request_id: 2,
+                alive_sessions: 1,
+                ..
+            }
+        ));
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(log.matches("accept resources exhausted").count(), 3);
+        assert!(!log.contains("accept failed"));
+        assert!(start.elapsed() >= 3 * ACCEPT_BACKOFF);
+        stop.request().unwrap();
+        let cpu = worker.join().unwrap();
+        assert!(
+            cpu < Duration::from_millis(90),
+            "accept backoff used {cpu:?} CPU"
+        );
     });
 }
 

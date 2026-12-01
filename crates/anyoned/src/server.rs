@@ -1,4 +1,10 @@
 //! Single-threaded kqueue service. No terminal interpretation or global process setup.
+//!
+//! The daemon hosts all Agent sessions: stopping or panicking interrupts them
+//! all. Once serving, stop only on explicit shutdown, SIGTERM (or a stop
+//! handle), or idle timeout. Endpoint failures are logged and retried with
+//! backoff; they must never stop the service or close sessions. Runtime-state
+//! lookups must either degrade safely or have a documented local invariant.
 mod client;
 mod endpoint;
 mod poll;
@@ -29,6 +35,8 @@ const DEFAULT_IDLE: Duration = Duration::from_secs(600);
 const ORPHAN_POLL: Duration = Duration::from_secs(1);
 const SHUTDOWN_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 const ACCEPT_BUDGET: usize = 16;
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+const REFRESH_BACKOFF: Duration = Duration::from_secs(1);
 pub const SOCKET_NAME: &str = "anyoned.sock";
 
 pub struct Config<'a> {
@@ -84,7 +92,15 @@ pub struct Server {
     stopping: bool,
     stop_started: bool,
     shutdown_reply: Option<(usize, Instant)>,
+    #[cfg(test)]
+    accept_faults: std::collections::VecDeque<i32>,
     endpoint: Endpoint, // Keep the lock through session teardown on errors, too.
+}
+
+#[derive(Default)]
+struct EndpointRetry {
+    accept_at: Option<Instant>,
+    refresh_at: Option<Instant>,
 }
 
 impl Server {
@@ -111,6 +127,8 @@ impl Server {
             stopping: false,
             stop_started: false,
             shutdown_reply: None,
+            #[cfg(test)]
+            accept_faults: Default::default(),
         })
     }
 
@@ -129,13 +147,9 @@ impl Server {
                 queue.wake()?;
             }
         }
-        let result = self.run(self.idle_timeout);
-        self.endpoint.log.record(if result.is_ok() {
-            "daemon stopped"
-        } else {
-            "daemon stopped after service error"
-        });
-        result
+        self.run(self.idle_timeout);
+        self.endpoint.log.record("daemon stopped");
+        Ok(())
     }
 
     fn allocate_id(&mut self) -> usize {
@@ -144,7 +158,7 @@ impl Server {
         id
     }
 
-    fn run(&mut self, idle_timeout: Duration) -> io::Result<()> {
+    fn run(&mut self, idle_timeout: Duration) {
         let mut buf = [0; MAX_DATA];
         let mut events = [MaybeUninit::uninit(); 128];
         let mut deadline = Some(Instant::now());
@@ -153,11 +167,19 @@ impl Server {
         let mut orphan_alive = false;
         let mut reads = Vec::new();
         let mut writes = Vec::new();
-        let mut endpoint_error = None;
+        let mut endpoint_retry = EndpointRetry::default();
         loop {
             let mut accept = false;
             let mut refresh = false;
-            for ev in self.queue.wait(&mut events, deadline)? {
+            let batch = match self.queue.wait(&mut events, deadline) {
+                Ok(batch) => batch,
+                Err(_) => {
+                    self.endpoint.log.record("kqueue wait failed; retrying");
+                    std::thread::sleep(ACCEPT_BACKOFF);
+                    &[]
+                }
+            };
+            for ev in batch {
                 let id = ev.udata.addr();
                 if id == 0 {
                     match ev.filter {
@@ -183,17 +205,7 @@ impl Server {
                 }
             }
             if !self.stopping {
-                let result = if refresh {
-                    self.endpoint.refresh(&self.queue)
-                } else {
-                    Ok(())
-                };
-                if let Err(error) =
-                    result.and_then(|()| if accept { self.accept() } else { Ok(()) })
-                {
-                    self.stopping = true;
-                    endpoint_error = Some(error);
-                }
+                self.service_endpoint(&mut endpoint_retry, accept, refresh, Instant::now());
             }
             for id in reads.drain(..) {
                 if self.stopping {
@@ -203,7 +215,7 @@ impl Server {
             }
             let now = Instant::now();
             if self.stopping {
-                self.begin_stop(now)?;
+                self.begin_stop(now);
             }
             deadline = self.service_sessions(&mut buf, now);
             for id in writes.drain(..) {
@@ -218,7 +230,7 @@ impl Server {
             self.service_clients();
             if self.stopping {
                 if self.sessions.is_empty() && self.clients.is_empty() {
-                    return endpoint_error.map_or(Ok(()), Err);
+                    return;
                 }
                 deadline = earlier(deadline, self.shutdown_reply.map(|(_, due)| due));
             } else if self.clients.is_empty() {
@@ -244,7 +256,7 @@ impl Server {
                 } else {
                     let since = *idle_since.get_or_insert(now);
                     if now - since >= idle_timeout {
-                        return Ok(());
+                        return;
                     }
                     deadline = earlier(deadline, since.checked_add(idle_timeout));
                 }
@@ -252,16 +264,84 @@ impl Server {
                 idle_since = None;
                 orphan_poll = None;
             }
+            if !self.stopping {
+                deadline = earlier(
+                    deadline,
+                    earlier(endpoint_retry.accept_at, endpoint_retry.refresh_at),
+                );
+            }
         }
+    }
+
+    fn service_endpoint(
+        &mut self,
+        retry: &mut EndpointRetry,
+        accept: bool,
+        refresh: bool,
+        now: Instant,
+    ) {
+        let resume = retry.accept_at.take_if(|due| now >= *due).is_some();
+        let refresh = retry.refresh_at.map_or(refresh, |due| now >= due);
+        if refresh {
+            if self
+                .endpoint
+                .refresh(&self.queue, retry.accept_at.is_none())
+                .is_ok()
+            {
+                retry.refresh_at = None;
+            } else {
+                self.endpoint.log.record("socket refresh failed; retrying");
+                // Don't accept new connections via a path whose identity no
+                // longer checks out. Existing clients and PTYs remain active.
+                let _ = self.endpoint.set_accepting(&self.queue, false);
+                retry.refresh_at = Some(now + REFRESH_BACKOFF);
+            }
+        } else if resume
+            && retry.refresh_at.is_none()
+            && self.endpoint.set_accepting(&self.queue, true).is_err()
+        {
+            self.endpoint
+                .log
+                .record("socket listener resume failed; retrying");
+            retry.refresh_at = Some(now + ACCEPT_BACKOFF);
+        }
+        if accept
+            && retry.accept_at.is_none()
+            && retry.refresh_at.is_none()
+            && let Err(error) = self.accept()
+        {
+            self.endpoint.log.record(match error.raw_os_error() {
+                Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM) => {
+                    "accept resources exhausted; retrying"
+                }
+                _ => "accept failed; retrying",
+            });
+            if self.endpoint.set_accepting(&self.queue, false).is_err() {
+                retry.refresh_at = Some(now + ACCEPT_BACKOFF);
+            }
+            retry.accept_at = Some(now + ACCEPT_BACKOFF);
+        }
+    }
+
+    fn accept_socket(&mut self) -> io::Result<std::os::unix::net::UnixStream> {
+        #[cfg(test)]
+        if let Some(errno) = self.accept_faults.pop_front() {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        self.endpoint.accept()
     }
 
     fn accept(&mut self) -> io::Result<()> {
         for _ in 0..ACCEPT_BUDGET {
-            let socket = match poll::retry(|| self.endpoint.listener().accept()) {
-                Ok((socket, _)) => socket,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => continue,
-                Err(error) => return Err(error),
+            let socket = match self.accept_socket() {
+                Ok(socket) => socket,
+                Err(error) => match error.kind() {
+                    io::ErrorKind::WouldBlock => break,
+                    io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::Interrupted => continue,
+                    _ => return Err(error),
+                },
             };
             let Some(socket) = self.endpoint.check_peer(socket) else {
                 continue;
@@ -424,18 +504,16 @@ impl Server {
         }
     }
 
-    fn begin_stop(&mut self, now: Instant) -> io::Result<()> {
+    fn begin_stop(&mut self, now: Instant) {
         if self.stop_started {
-            return Ok(());
+            return;
         }
         self.stop_started = true;
-        self.queue.watch(
-            self.endpoint.listener().as_raw_fd() as usize,
-            0,
-            libc::EVFILT_READ,
-            libc::EV_DELETE,
-            0,
-        )?;
+        if self.endpoint.set_accepting(&self.queue, false).is_err() {
+            self.endpoint
+                .log
+                .record("could not disable listener on shutdown");
+        }
         let keep = self.shutdown_reply.map(|(id, _)| id);
         if !self.clients.is_empty() {
             let clients = std::mem::take(&mut self.clients);
@@ -459,7 +537,6 @@ impl Server {
         for session in self.sessions.values_mut() {
             session.start_close(now);
         }
-        Ok(())
     }
 
     fn request(&mut self, id: usize, client: &mut Client, request: Request) {
