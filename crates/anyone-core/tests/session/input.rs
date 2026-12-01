@@ -273,6 +273,7 @@ pub fn paste_and_paths() {
         "'x'",
         "a\"b",
         "$HOME",
+        "`echo x`",
         "中文",
         "a\nb",
         "-dash",
@@ -286,7 +287,7 @@ pub fn paste_and_paths() {
     assert_eq!(capture.finish(), concat!(
         "\x1b[200~a\nb\x1b[201~",
         "\x1b[200~a [201~b\x1b[201~",
-        "\x1b[200~/tmp/plain.txt 'a b' ''\\''x'\\''' 'a\"b' '$HOME' '中文' 'a\nb' ./-dash './-a b'\x1b[201~",
+        "\x1b[200~/tmp/plain.txt 'a b' ''\\''x'\\''' 'a\"b' '$HOME' '`echo x`' '中文' 'a\nb' ./-dash './-a b'\x1b[201~",
     ).as_bytes());
 
     let capture = Capture::new(&rt, "");
@@ -360,6 +361,7 @@ pub fn rejects_invalid_input() {
         ptr: b"\xff".as_ptr(),
         len: 1,
     };
+    let long = "a".repeat(65);
     unsafe {
         assert_eq!(
             anyone_session_key(rt.raw, id, std::ptr::null()),
@@ -377,6 +379,17 @@ pub fn rejects_invalid_input() {
         );
         event.modifiers = 0;
         event.text = bad;
+        assert_eq!(
+            anyone_session_key(rt.raw, id, &event),
+            AnyoneInvalidArgument
+        );
+        event.text = borrowed(&long);
+        assert_eq!(
+            anyone_session_key(rt.raw, id, &event),
+            AnyoneInvalidArgument
+        );
+        event.text = borrowed("a");
+        event.unmodified = borrowed(&long);
         assert_eq!(
             anyone_session_key(rt.raw, id, &event),
             AnyoneInvalidArgument
