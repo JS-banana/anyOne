@@ -706,3 +706,6 @@ fn rename_exclusive(source: &Path, backup: &Path) -> Result<(), Error> {
         Err(error.into())
     }
 }
+
+#[cfg(test)]
+mod tests;

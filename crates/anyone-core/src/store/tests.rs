@@ -1,0 +1,601 @@
+use super::*;
+use rusqlite::ffi;
+use std::io::Write;
+use std::os::unix::fs::symlink;
+use tempfile::{Builder, TempDir};
+
+fn temp() -> TempDir {
+    Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().mode() & 0o7777
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn write_private(path: &Path, bytes: &[u8]) {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+fn pragma<T: rusqlite::types::FromSql>(conn: &Connection, name: &str) -> T {
+    conn.pragma_query_value(None, name, |row| row.get(0))
+        .unwrap()
+}
+
+fn sample_project() -> ProjectFields {
+    ProjectFields {
+        key: "/private/tmp/sample/.git".into(),
+        name: "sample".into(),
+        root_path: "/private/tmp/sample".into(),
+        git_common_dir: Some("/private/tmp/sample/.git".into()),
+        sort_order: 7,
+        created_at: 1_234_567_890,
+    }
+}
+
+fn sample_profile() -> ProfileFields {
+    ProfileFields {
+        agent_kind: "pi".into(),
+        name: "custom".into(),
+        is_default: false,
+        sort_order: 10,
+        launch: LaunchOptions {
+            model: Some("sample model".into()),
+            effort: Some("sample effort".into()),
+            extra_args_json: r#"["--sample"]"#.into(),
+            extra_env_json: r#"{"TOKEN":"fixture-secret"}"#.into(),
+            option_as_alt: "left".into(),
+        },
+    }
+}
+
+fn new_session(project_id: i64, launch: SessionLaunch<'_>) -> NewSession<'_> {
+    NewSession {
+        id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        project_id,
+        cwd: "/private/tmp/sample/subdir",
+        launch,
+        status: SessionStatus {
+            state: "Starting",
+            unread: false,
+            last_active_at: 1_234_567_891,
+        },
+        created_at: 1_234_567_891,
+    }
+}
+
+#[test]
+fn creates_private_database_with_connection_pragmas() {
+    let temp = temp();
+    let home = temp.path().join("state");
+    let (mut store, status) = Store::open_at(&home).unwrap();
+    assert_eq!(status, OpenStatus::Ready);
+    assert_eq!(mode(&home), 0o700);
+    let db = home.join(DB);
+    assert_eq!(mode(&db), 0o600);
+    assert_eq!(
+        fs::metadata(db).unwrap().uid(),
+        fs::metadata(&home).unwrap().uid()
+    );
+    assert_eq!(pragma::<String>(&store.conn, "journal_mode"), "wal");
+    assert_eq!(pragma::<i32>(&store.conn, "synchronous"), 1);
+    assert_eq!(pragma::<i32>(&store.conn, "foreign_keys"), 1);
+    assert_eq!(pragma::<i32>(&store.conn, "busy_timeout"), 5000);
+    assert_eq!(pragma::<i64>(&store.conn, "user_version"), SCHEMA_VERSION);
+    for suffix in ["-wal", "-shm"] {
+        assert_eq!(mode(&home.join(format!("{DB}{suffix}"))), 0o600);
+    }
+    let workspace = store.load().unwrap();
+    assert!(workspace.projects.is_empty() && workspace.sessions.is_empty());
+}
+
+#[test]
+fn rejects_symlinks_and_bad_permissions_without_repair() {
+    let temp = temp();
+    let home = temp.path().join("state");
+    let (store, _) = Store::open_at(&home).unwrap();
+    drop(store);
+    let linked_home = temp.path().join("linked-home");
+    symlink(&home, &linked_home).unwrap();
+    assert!(matches!(
+        Store::open_at(&linked_home.join(".")),
+        Err(Error::UnsafeDirectory)
+    ));
+
+    set_mode(&home, 0o755);
+    assert!(matches!(Store::open_at(&home), Err(Error::UnsafeDirectory)));
+    assert_eq!(mode(&home), 0o755);
+    set_mode(&home, 0o700);
+
+    let db = home.join(DB);
+    set_mode(&db, 0o640);
+    assert!(matches!(
+        Store::open_at(&home),
+        Err(Error::UnsafeDatabaseFile)
+    ));
+    assert_eq!(mode(&db), 0o640);
+    set_mode(&db, 0o600);
+
+    let target = temp.path().join("original.db");
+    fs::rename(&db, &target).unwrap();
+    let original = fs::read(&target).unwrap();
+    symlink(&target, &db).unwrap();
+    assert!(matches!(
+        Store::open_at(&home),
+        Err(Error::UnsafeDatabaseFile)
+    ));
+    assert!(db.is_symlink());
+    assert_eq!(fs::read(&target).unwrap(), original);
+
+    fs::remove_file(&db).unwrap();
+    fs::rename(target, db).unwrap();
+    let target = temp.path().join("sidecar-target");
+    write_private(&target, b"not a sidecar");
+    let wal = home.join(format!("{DB}-wal"));
+    // macOS SQLite can leave a persisted WAL after closing the last connection.
+    if wal.exists() {
+        fs::remove_file(&wal).unwrap();
+    }
+    symlink(&target, wal).unwrap();
+    assert!(matches!(
+        Store::open_at(&home),
+        Err(Error::UnsafeDatabaseFile)
+    ));
+    assert_eq!(fs::read(&target).unwrap(), b"not a sidecar");
+}
+
+#[test]
+fn rejects_foreign_ownership() {
+    let temp = temp();
+    let home = temp.path();
+    let (store, _) = Store::open_at(home).unwrap();
+    drop(store);
+    // A normal test user cannot chown files. Use the real metadata with a different
+    // expected uid to exercise the same checks as Store::open_at without sudo.
+    let other_uid = fs::metadata(home).unwrap().uid() ^ 1;
+    assert!(matches!(
+        prepare_home(home, other_uid),
+        Err(Error::UnsafeDirectory)
+    ));
+    assert!(matches!(
+        checked_file(&home.join(DB), other_uid),
+        Err(Error::UnsafeDatabaseFile)
+    ));
+}
+
+#[test]
+fn seeds_the_documented_defaults_once() {
+    let temp = temp();
+    let home = temp.path();
+    let (mut store, _) = Store::open_at(home).unwrap();
+    let defaults = [
+        ("claude", "claude", None, None, "[]"),
+        (
+            "codex",
+            "codex",
+            Some("gpt-6.2-sol"),
+            Some("high"),
+            r#"["--no-daemon"]"#,
+        ),
+        (
+            "agy",
+            "agy",
+            Some("gemini-4-neon-high"),
+            None,
+            r#"["--dangerously-skip-permissions"]"#,
+        ),
+        (
+            "pi",
+            "pi",
+            Some("openai-codex/gpt-6.2-sol"),
+            Some("high"),
+            "[]",
+        ),
+        ("shell", "终端", None, None, "[]"),
+    ];
+    let Workspace { profiles, .. } = store.load().unwrap();
+    assert_eq!(profiles.len(), defaults.len());
+    for (profile, (kind, name, model, effort, args)) in profiles.into_iter().zip(defaults) {
+        let p = profile.fields;
+        assert!(p.is_default);
+        assert_eq!((p.agent_kind.as_str(), p.name.as_str()), (kind, name));
+        assert_eq!(
+            (p.launch.model.as_deref(), p.launch.effort.as_deref()),
+            (model, effort)
+        );
+        assert_eq!(p.launch.extra_args_json, args);
+        assert_eq!(p.launch.extra_env_json, "{}");
+        assert_eq!(p.launch.option_as_alt, "true");
+        store.delete_profile(profile.id).unwrap();
+    }
+    drop(store);
+    let (mut store, status) = Store::open_at(home).unwrap();
+    assert_eq!(status, OpenStatus::Ready);
+    let marker: String = store
+        .conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'defaults_seeded'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(marker, "1");
+    assert!(store.load().unwrap().profiles.is_empty());
+}
+
+#[test]
+fn enforces_one_default_per_kind_and_can_switch_it() {
+    let temp = temp();
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let mut custom = sample_profile();
+    custom.is_default = true;
+    assert!(matches!(
+        store.insert_profile(&custom),
+        Err(Error::Sqlite(
+            ErrorCode::ConstraintViolation,
+            ffi::SQLITE_CONSTRAINT_UNIQUE
+        ))
+    ));
+    custom.is_default = false;
+    let custom_id = store.insert_profile(&custom).unwrap();
+    store.set_default_profile(custom_id).unwrap();
+    assert!(matches!(
+        store.set_default_profile(-1),
+        Err(Error::NotFound)
+    ));
+    let workspace = store.load().unwrap();
+    for p in workspace.profiles {
+        assert_eq!(
+            p.fields.is_default,
+            p.fields.agent_kind != "pi" || p.id == custom_id
+        );
+    }
+}
+
+#[test]
+fn profile_edits_and_deletion_keep_the_session_snapshot() {
+    let temp = temp();
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let project_id = store.insert_project(&sample_project()).unwrap();
+    let profile = sample_profile();
+    let profile_id = store.insert_profile(&profile).unwrap();
+    let session = new_session(project_id, SessionLaunch::Profile(profile_id));
+    let inserted = store.insert_session(&session).unwrap();
+    assert_eq!(inserted.profile_id, Some(profile_id));
+    assert_eq!(inserted.agent_kind, "pi");
+    assert!(inserted.launch == profile.launch);
+
+    let mut changed = profile.clone();
+    changed.launch = LaunchOptions {
+        model: None,
+        effort: None,
+        extra_env_json: "{}".into(),
+        extra_args_json: "[]".into(),
+        option_as_alt: "false".into(),
+    };
+    store.update_profile(profile_id, &changed).unwrap();
+    let loaded = store.load().unwrap();
+    assert!(
+        loaded
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .unwrap()
+            .fields
+            .launch
+            == changed.launch
+    );
+    assert_eq!(loaded.sessions[0].profile_id, Some(profile_id));
+    assert!(loaded.sessions[0].launch == profile.launch);
+    store.delete_profile(profile_id).unwrap();
+    let session = store.load().unwrap().sessions.pop().unwrap();
+    assert_eq!(session.profile_id, None);
+    assert!(session.launch == profile.launch);
+}
+
+#[test]
+fn persists_project_and_session_updates_and_cascades_deletion() {
+    let temp = temp();
+    let home = temp.path();
+    let (mut store, _) = Store::open_at(home).unwrap();
+    let project = sample_project();
+    let project_id = store.insert_project(&project).unwrap();
+    assert!(matches!(
+        store.insert_project(&project),
+        Err(Error::Sqlite(ErrorCode::ConstraintViolation, _))
+    ));
+    store.rename_project(project_id, "renamed").unwrap();
+    store.set_project_sort_order(project_id, 2).unwrap();
+    let options = sample_profile();
+    let mut session = new_session(
+        -1,
+        SessionLaunch::WithoutProfile {
+            agent_kind: "shell",
+            launch: &options.launch,
+        },
+    );
+    assert!(matches!(
+        store.insert_session(&session),
+        Err(Error::Sqlite(
+            ErrorCode::ConstraintViolation,
+            ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+        ))
+    ));
+    session.project_id = project_id;
+    let id = session.id;
+    store.insert_session(&session).unwrap();
+    store
+        .update_session_status(
+            id,
+            SessionStatus {
+                state: "WaitingInput:permission",
+                unread: true,
+                last_active_at: 1_234_567_892,
+            },
+        )
+        .unwrap();
+    store
+        .update_process_fingerprint(id, Some(42), Some(1_234_567_891))
+        .unwrap();
+    store
+        .bind_vendor_session(id, Some("vendor id"), Some("/private/tmp/transcript"))
+        .unwrap();
+    store
+        .set_session_title(id, Some("custom title"), true)
+        .unwrap();
+    store.set_session_closing(id, true).unwrap();
+    drop(store);
+
+    let (mut store, _) = Store::open_at(home).unwrap();
+    let workspace = store.load().unwrap();
+    let persisted_project = &workspace.projects[0];
+    assert_eq!(persisted_project.id, project_id);
+    assert_eq!(persisted_project.fields.key, project.key);
+    assert_eq!(persisted_project.fields.root_path, project.root_path);
+    assert_eq!(
+        persisted_project.fields.git_common_dir,
+        project.git_common_dir
+    );
+    assert_eq!(persisted_project.fields.created_at, project.created_at);
+    assert_eq!(persisted_project.fields.name, "renamed");
+    assert_eq!(persisted_project.fields.sort_order, 2);
+    let loaded = &workspace.sessions[0];
+    assert_eq!(loaded.id, id);
+    assert_eq!(loaded.project_id, project_id);
+    assert_eq!(loaded.cwd, session.cwd);
+    assert_eq!(loaded.agent_kind, "shell");
+    assert_eq!(loaded.profile_id, None);
+    assert_eq!(loaded.vendor_session_id.as_deref(), Some("vendor id"));
+    assert_eq!(
+        loaded.transcript_path.as_deref(),
+        Some("/private/tmp/transcript")
+    );
+    assert_eq!(loaded.title.as_deref(), Some("custom title"));
+    assert!(loaded.title_is_manual && loaded.unread && loaded.closing);
+    assert_eq!(loaded.state, "WaitingInput:permission");
+    assert_eq!(
+        (loaded.pid, loaded.pid_started_at),
+        (Some(42), Some(1_234_567_891))
+    );
+    assert_eq!(
+        (loaded.created_at, loaded.last_active_at),
+        (1_234_567_891, 1_234_567_892)
+    );
+    assert_eq!(loaded.archived_at, None);
+
+    let exited = SessionStatus {
+        state: "Exited",
+        unread: false,
+        last_active_at: 1_234_567_893,
+    };
+    store.record_exit(id, exited, Some(1), None).unwrap();
+    let loaded = store.load().unwrap().sessions.pop().unwrap();
+    assert_eq!(loaded.last_exit_code, Some(1));
+    assert_eq!(loaded.last_exit_signal, None);
+    assert_eq!((loaded.pid, loaded.pid_started_at), (None, None));
+    assert_eq!(loaded.state, "Exited");
+    assert!(loaded.closing && !loaded.unread);
+    store.record_exit(id, exited, None, Some(15)).unwrap();
+    assert_eq!(store.load().unwrap().sessions[0].last_exit_signal, Some(15));
+    store.archive_session(id, 1_234_567_894).unwrap();
+    assert!(store.load().unwrap().sessions.is_empty());
+    let archived_at: i64 = store
+        .conn
+        .query_row(
+            "SELECT archived_at FROM sessions WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(archived_at, 1_234_567_894);
+    store.delete_project(project_id).unwrap();
+    let count: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn migrates_an_existing_version_zero_database() {
+    let temp = temp();
+    let db = temp.path().join(DB);
+    write_private(&db, b"");
+    let conn = Connection::open(&db).unwrap();
+    conn.pragma_update(None, "user_version", 0).unwrap();
+    drop(conn);
+    assert!(fs::metadata(&db).unwrap().len() > 0);
+    let (mut store, status) = Store::open_at(temp.path()).unwrap();
+    assert_eq!(status, OpenStatus::Ready);
+    assert_eq!(pragma::<i64>(&store.conn, "user_version"), SCHEMA_VERSION);
+    assert_eq!(store.load().unwrap().profiles.len(), 5);
+}
+
+#[test]
+fn rolls_back_only_the_failing_migration() {
+    let temp = temp();
+    let mut conn = Connection::open(temp.path().join(DB)).unwrap();
+    let migrations = [
+        (1, "CREATE TABLE first (id INTEGER);"),
+        (
+            2,
+            "CREATE TABLE second (id INTEGER); CREATE TABLE first (id INTEGER);",
+        ),
+    ];
+    assert!(migrate(&mut conn, 0, &migrations).is_err());
+    assert_eq!(pragma::<i64>(&conn, "user_version"), 1);
+    let table: String = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(table, "first");
+    let second_count: i32 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'second'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(second_count, 0);
+}
+
+#[test]
+fn rejects_newer_schema_without_modifying_it() {
+    let temp = temp();
+    let db = temp.path().join(DB);
+    write_private(&db, b"");
+    let conn = Connection::open(&db).unwrap();
+    let future = SCHEMA_VERSION + 1;
+    conn.pragma_update(None, "user_version", future).unwrap();
+    drop(conn);
+    let original = fs::read(&db).unwrap();
+    let result = Store::open_at(temp.path());
+    assert!(
+        matches!(result, Err(Error::NewerSchema { found, supported: SCHEMA_VERSION }) if found == future)
+    );
+    assert_eq!(fs::read(&db).unwrap(), original);
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn rejects_existing_foreign_key_violations_without_rebuilding() {
+    let temp = temp();
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let project_id = store.insert_project(&sample_project()).unwrap();
+    let options = sample_profile();
+    let session = new_session(
+        project_id,
+        SessionLaunch::WithoutProfile {
+            agent_kind: "pi",
+            launch: &options.launch,
+        },
+    );
+    store.insert_session(&session).unwrap();
+    store
+        .conn
+        .execute_batch("PRAGMA foreign_keys=OFF; UPDATE sessions SET project_id = -1;")
+        .unwrap();
+    drop(store);
+    assert!(matches!(
+        Store::open_at(temp.path()),
+        Err(Error::ForeignKeyViolation)
+    ));
+    assert!(temp.path().join(DB).exists());
+    assert!(fs::read_dir(temp.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt.")
+    }));
+}
+
+#[test]
+fn preserves_corrupt_database_and_sidecars_then_rebuilds() {
+    let temp = temp();
+    let home = temp.path();
+    let corrupt = b"this isn't a database";
+    write_private(&home.join(DB), corrupt);
+    write_private(&home.join(format!("{DB}-wal")), b"old wal");
+    let shm = home.join(format!("{DB}-shm"));
+    write_private(&shm, b"old shm");
+    let shm_inode = fs::metadata(shm).unwrap().ino();
+    let (mut store, status) = Store::open_at(home).unwrap();
+    assert_eq!(status, OpenStatus::Rebuilt);
+    let backup = fs::read_dir(home)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| {
+            let name = entry.file_name();
+            name.to_str()
+                .unwrap()
+                .strip_prefix("anyone.db.corrupt.")
+                .is_some_and(|stamp| stamp.parse::<u64>().is_ok())
+        })
+        .unwrap()
+        .file_name();
+    assert_eq!(fs::read(home.join(&backup)).unwrap(), corrupt);
+    assert_eq!(mode(&home.join(&backup)), 0o600);
+    assert_eq!(
+        fs::read(home.join(format!("{}-wal", backup.to_string_lossy()))).unwrap(),
+        b"old wal"
+    );
+    // SQLite may rebuild the transient WAL index before it reports corruption.
+    // Preserve that sidecar entry by renaming it, even if its contents changed.
+    assert_eq!(
+        fs::metadata(home.join(format!("{}-shm", backup.to_string_lossy())))
+            .unwrap()
+            .ino(),
+        shm_inode
+    );
+    let workspace = store.load().unwrap();
+    assert!(workspace.projects.is_empty() && workspace.sessions.is_empty());
+    assert_eq!(workspace.profiles.len(), 5);
+    drop(store);
+    assert_eq!(Store::open_at(home).unwrap().1, OpenStatus::Ready);
+}
+
+#[test]
+fn redacts_database_supplied_error_messages_in_display_and_debug() {
+    let temp = temp();
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let profile = sample_profile();
+    let secret_json = &profile.launch.extra_env_json;
+    store
+        .conn
+        .execute_batch(&format!(
+            "CREATE TRIGGER reject_profile BEFORE INSERT ON launch_profiles
+         WHEN NEW.extra_env_json = '{secret_json}'
+         BEGIN SELECT RAISE(ABORT, '{secret_json}'); END;"
+        ))
+        .unwrap();
+    let raw = store.conn.execute("INSERT INTO launch_profiles (agent_kind, name, extra_env_json, sort_order) VALUES ('pi', 'sample', ?1, 0)", [secret_json]).unwrap_err();
+    assert!(raw.to_string().contains(secret_json));
+    let error = store.insert_profile(&profile).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Sqlite(
+            ErrorCode::ConstraintViolation,
+            ffi::SQLITE_CONSTRAINT_TRIGGER
+        )
+    ));
+    assert!(!error.to_string().contains("fixture-secret"));
+    assert!(!format!("{error:?}").contains("fixture-secret"));
+    assert!(std::error::Error::source(&error).is_none());
+}
