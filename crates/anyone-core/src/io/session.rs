@@ -18,7 +18,6 @@ pub(super) struct Replay {
 pub(super) struct Catchup {
     pub end: u64,
     pub size: Size,
-    pub target: Size,
     pub inputs: Vec<DeferredInput>,
 }
 
@@ -35,11 +34,25 @@ impl DeferredInput {
     }
 }
 
+pub(super) enum Redraw {
+    WhenVisible(Size),
+    Waiting(u32),
+    RestoreAt(Instant),
+}
+
+impl Redraw {
+    fn active(&self) -> bool {
+        !matches!(self, Self::WhenVisible(_))
+    }
+}
+
 pub(super) struct Session {
     pub(super) remote: Option<Uuid>,
     pub(super) replay: Option<Replay>,
     pub(super) catchup: Option<Catchup>,
     pub(super) stream_offset: u64,
+    pub(super) target: Size,
+    pub(super) redraw: Option<Redraw>,
     pub(super) screen: Screen,
     pub(super) write_closed: bool,
     pub(super) visible: bool,
@@ -56,12 +69,14 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn new(remote: Option<Uuid>, screen: Screen) -> Self {
+    pub(super) fn new(remote: Option<Uuid>, screen: Screen, target: Size) -> Self {
         Self {
             remote,
             replay: None,
             catchup: None,
             stream_offset: 0,
+            target,
+            redraw: None,
             screen,
             write_closed: remote.is_none(),
             visible: false,
@@ -81,6 +96,7 @@ impl Session {
     pub(super) fn dirty(&mut self, due: Instant, immediate: bool) {
         if self.visible
             && self.catchup.is_none()
+            && !self.redraw.as_ref().is_some_and(Redraw::active)
             && self.hold_due.is_none()
             && (immediate || self.dirty_due.is_none_or(|pending| due < pending))
         {
@@ -277,7 +293,15 @@ impl Session {
         }
     }
 
+    pub(super) fn cancel_redraw(&mut self) {
+        if self.redraw.take().is_some_and(|r| r.active()) {
+            self.screen.lock().unwrap().render_paused = false;
+            self.dirty(Instant::now(), true);
+        }
+    }
+
     pub(super) fn exited(&mut self, shared: &Shared, id: u64, exit: Exit) {
+        self.cancel_redraw();
         self.end_writes(shared, id);
         if self.summary.exit.is_none() {
             self.summary.exit = Some(exit);
@@ -295,6 +319,7 @@ impl Session {
 
     pub(super) fn disconnect(&mut self, shared: &Shared, id: u64) {
         self.cancel_replay();
+        self.cancel_redraw();
         if self.summary.exit.is_none() {
             self.summary.io_error = true;
             self.exited(shared, id, Exit::Unknown);

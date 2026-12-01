@@ -25,23 +25,23 @@ use runtime::{
     SpawnReply,
 };
 pub(crate) use runtime::{Error, Event, PASTE_TEXT_LIMIT, Runtime, Spawn, Spawned, WRITE_LIMIT};
-use session::{Catchup, DeferredInput, Replay, Session};
-#[cfg(test)]
-use std::time::Duration;
+use session::{Catchup, DeferredInput, Redraw, Replay, Session};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     mem::{self, MaybeUninit},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const IO_BUDGET: usize = 64 * 1024;
+const REDRAW_DELAY: Duration = Duration::from_millis(25);
 
 struct PendingSpawn {
     uuid: Uuid,
     screen: Screen,
+    size: Size,
     reply: SpawnReply,
 }
 
@@ -108,6 +108,10 @@ impl<'a> Driver<'a> {
         Ok(id)
     }
 
+    fn request_id(&mut self) -> Result<u32, Error> {
+        u32::try_from(self.allocate_id()?).map_err(|_| Error::System)
+    }
+
     fn terminal(size: Size) -> Result<Terminal, Error> {
         let mut screen = Terminal::new(size.cols, size.rows).ok_or(Error::System)?;
         screen
@@ -117,7 +121,7 @@ impl<'a> Driver<'a> {
     }
 
     fn prepare_spawn(&mut self, spec: Spawn) -> Result<(u32, Uuid, Screen, Vec<u8>), Error> {
-        let id = u32::try_from(self.allocate_id()?).map_err(|_| Error::System)?;
+        let id = self.request_id()?;
         let uuid = Uuid::new(uuid()?).ok_or(Error::System)?;
         let uuid_text = std::str::from_utf8(uuid.as_bytes()).map_err(|_| Error::System)?;
         let home = match &self.home {
@@ -187,10 +191,7 @@ impl<'a> Driver<'a> {
 
     fn list_sessions(&mut self, callback: &Callback) {
         match self.connect_existing(callback) {
-            Ok(true) => match self
-                .allocate_id()
-                .and_then(|id| u32::try_from(id).map_err(|_| Error::System))
-            {
+            Ok(true) => match self.request_id() {
                 Ok(request_id) => {
                     self.listing.insert(request_id);
                     self.control(Request::List { request_id });
@@ -207,6 +208,7 @@ impl<'a> Driver<'a> {
             let _ = reply.send(Err(Error::DaemonIncompatible));
             return;
         }
+        let size = spec.size;
         match self.prepare_spawn(spec) {
             Ok((id, uuid, screen, frame)) => {
                 self.spawning.insert(
@@ -214,6 +216,7 @@ impl<'a> Driver<'a> {
                     PendingSpawn {
                         uuid,
                         screen,
+                        size,
                         reply,
                     },
                 );
@@ -242,7 +245,7 @@ impl<'a> Driver<'a> {
             if !self.connect_existing(callback)? {
                 return Err(Error::Unknown);
             }
-            u32::try_from(self.allocate_id()?).map_err(|_| Error::System)
+            self.request_id()
         })();
         match result {
             Ok(request_id) => {
@@ -291,13 +294,13 @@ impl<'a> Driver<'a> {
             let mut terminal = Self::terminal(size)?;
             terminal.render_paused = true;
             let id = u64::from(request_id);
-            let mut session = Session::new(Some(uuid), Arc::new(Mutex::new(terminal)));
+            let mut session =
+                Session::new(Some(uuid), Arc::new(Mutex::new(terminal)), pending.target);
             session.write_closed = exit.is_some();
             session.stream_offset = start;
             session.catchup = Some(Catchup {
                 end,
                 size,
-                target: pending.target,
                 inputs: Vec::new(),
             });
             if truncated && !restore.is_empty() {
@@ -336,8 +339,74 @@ impl<'a> Driver<'a> {
                 DeferredInput::Encode(input) => self.input(id, input),
             }
         }
-        if catchup.size != catchup.target {
-            self.resize(id, catchup.target);
+        let s = self.sessions.get_mut(&id).expect("replaying session");
+        let target = s.target;
+        if !s.write_closed && s.screen.lock().unwrap().alternate_screen() {
+            s.redraw = Some(Redraw::WhenVisible(catchup.size));
+            self.redraw_if_visible(id);
+        } else if catchup.size != target {
+            self.resize(id, target);
+        }
+    }
+
+    fn redraw_if_visible(&mut self, id: u64) {
+        let s = self
+            .sessions
+            .get_mut(&id)
+            .expect("redraw session registered");
+        if !s.visible || s.write_closed || !matches!(s.redraw, Some(Redraw::WhenVisible(_))) {
+            return;
+        }
+        let Some(Redraw::WhenVisible(size)) = s.redraw.take() else {
+            unreachable!()
+        };
+        let target = s.target;
+        if (size.cols, size.rows) != (target.cols, target.rows) {
+            self.resize(id, target);
+            return;
+        }
+        if size != target && s.resize(self.shared, id, target).is_err() {
+            self.disconnect_session(id);
+            return;
+        }
+        let Some(uuid) = s.remote else { return };
+        let Ok(request_id) = self.request_id() else {
+            return;
+        };
+        let s = self
+            .sessions
+            .get_mut(&id)
+            .expect("redraw session registered");
+        s.redraw = Some(Redraw::Waiting(request_id));
+        s.dirty_due = None;
+        s.screen.lock().unwrap().render_paused = true;
+        let cols = if target.cols == 1 { 2 } else { target.cols - 1 };
+        let size = Size {
+            cols,
+            cell_w: target.cell_w.min(u16::MAX / cols),
+            ..target
+        };
+        self.control(Request::Resize {
+            request_id,
+            uuid,
+            size,
+        });
+    }
+
+    fn redraw_reply(&mut self, request_id: u32, ok: bool) {
+        if request_id != 0
+            && let Some(s) = self
+                .sessions
+                .values_mut()
+                .find(|s| matches!(s.redraw, Some(Redraw::Waiting(id)) if id == request_id))
+        {
+            if ok {
+                // Measure from the daemon's TIOCSWINSZ acknowledgment, not
+                // enqueue time: a busy socket must not collapse the interval.
+                s.redraw = Some(Redraw::RestoreAt(Instant::now() + REDRAW_DELAY));
+            } else {
+                s.cancel_redraw();
+            }
         }
     }
 
@@ -396,7 +465,7 @@ impl<'a> Driver<'a> {
                 if let Some(pending) = self.spawning.remove(&request_id) {
                     let id = u64::from(request_id);
                     if uuid == pending.uuid && pid > 1 {
-                        self.register(id, Session::new(Some(uuid), pending.screen));
+                        self.register(id, Session::new(Some(uuid), pending.screen, pending.size));
                         self.remote.insert(uuid, id);
                         let _ = pending.reply.send(Ok(Spawned {
                             id,
@@ -415,9 +484,11 @@ impl<'a> Driver<'a> {
                     callback(0, Event::Sessions(Ok(&sessions)));
                 }
             }
+            Message::Ok { request_id } => self.redraw_reply(request_id, true),
             Message::Error {
                 request_id, code, ..
             } => {
+                self.redraw_reply(request_id, false);
                 if self.listing.remove(&request_id) {
                     let error = request_error(code);
                     if error == Error::DaemonIncompatible {
@@ -510,7 +581,7 @@ impl<'a> Driver<'a> {
     fn replay(&mut self, bytes: Vec<u8>, size: Size) -> Result<u64, Error> {
         let id = self.allocate_id()?;
         let screen = Arc::new(Mutex::new(Self::terminal(size)?));
-        let mut session = Session::new(None, screen);
+        let mut session = Session::new(None, screen, size);
         session.replay = Some(Replay { bytes, offset: 0 });
         self.register(id, session);
         Ok(id)
@@ -567,19 +638,39 @@ impl<'a> Driver<'a> {
                 self.disconnect(callback);
             }
             let mut next = None;
-            let mut has_dirty_deadline = false;
+            let mut precise = false;
             let mut replay_pending = false;
+            let mut restore_queued = false;
             for (&id, s) in &mut self.sessions {
+                if let Some(Redraw::RestoreAt(due)) = s.redraw {
+                    if Instant::now() >= due {
+                        s.cancel_redraw();
+                        if let Some(uuid) = s.remote {
+                            queue_control(
+                                &mut self.socket,
+                                Request::Resize {
+                                    request_id: 0,
+                                    uuid,
+                                    size: s.target,
+                                },
+                            );
+                            restore_queued = true;
+                        }
+                    } else {
+                        next = next.into_iter().chain(Some(due)).min();
+                        precise = true;
+                    }
+                }
                 s.replay_round(self.shared, id);
                 let deadline = s.tick(id, callback, Instant::now());
                 next = next.into_iter().chain(deadline).min();
-                has_dirty_deadline |= s.dirty_due.is_some();
+                precise |= s.dirty_due.is_some();
                 replay_pending |= s.replay.is_some();
             }
             // Darwin's normal utility-QoS timer coalescing can turn a 4 ms
             // visible echo wake into tens of ms. Keep the existing coalescing
             // for other work when no visible render deadline is pending.
-            let next = next.map(|due| (due, has_dirty_deadline));
+            let next = next.map(|due| (due, precise));
             if armed != next {
                 self.shared.queue.timer(next)?;
                 armed = next;
@@ -587,7 +678,8 @@ impl<'a> Driver<'a> {
             // Worker-generated replies use the same mailbox without waking
             // this thread. If it has local work, collect other readiness
             // nonblocking before the next round; idle waits still block.
-            let has_local_work = replay_pending
+            let has_local_work = restore_queued
+                || replay_pending
                 || self.socket.as_ref().is_some_and(Socket::has_buffered)
                 || !self.shared.inbox.lock().unwrap().commands.is_empty();
             (read, write) = (false, false);
@@ -733,9 +825,12 @@ impl<'a> Driver<'a> {
 
     fn resize(&mut self, id: u64, size: Size) {
         if let Some(s) = self.sessions.get_mut(&id) {
-            if let Some(catchup) = &mut s.catchup {
-                catchup.target = size;
-            } else if s.resize(self.shared, id, size).is_err() {
+            s.target = size;
+            if s.catchup.is_some() || matches!(s.redraw, Some(Redraw::WhenVisible(_))) {
+                return;
+            }
+            s.cancel_redraw();
+            if s.resize(self.shared, id, size).is_err() {
                 self.disconnect_session(id);
             } else if !s.write_closed
                 && let Some(uuid) = s.remote
@@ -771,6 +866,7 @@ impl<'a> Driver<'a> {
                     s.visible = visible;
                     if visible {
                         s.dirty(Instant::now(), true);
+                        self.redraw_if_visible(id);
                     } else {
                         s.dirty_due = None;
                     }
@@ -798,11 +894,15 @@ impl<'a> Driver<'a> {
     }
 
     fn control(&mut self, request: Request) {
-        if let Some(socket) = &mut self.socket
-            && let Ok(frame) = request.encode()
-        {
-            socket.control(frame);
-        }
+        queue_control(&mut self.socket, request);
+    }
+}
+
+fn queue_control(socket: &mut Option<Socket>, request: Request) {
+    if let Some(socket) = socket
+        && let Ok(frame) = request.encode()
+    {
+        socket.control(frame);
     }
 }
 

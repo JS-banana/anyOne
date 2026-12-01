@@ -294,7 +294,7 @@ fn invalid_spawn_is_rejected_before_dispatch() {
 
 #[test]
 fn output_dirty_wakes_after_idle_and_coalesces_bursts() {
-    let mut session = Session::new(None, Arc::new(Mutex::new(screen())));
+    let mut session = Session::new(None, Arc::new(Mutex::new(screen())), SIZE);
     session.visible = true;
     let (tx, rx) = mpsc::channel();
     let callback = move |_, event: Event<'_>| {
@@ -331,7 +331,7 @@ fn output_dirty_wakes_after_idle_and_coalesces_bursts() {
 
 #[test]
 fn continuous_hold_keeps_first_deadline() {
-    let mut session = Session::new(None, Arc::new(Mutex::new(screen())));
+    let mut session = Session::new(None, Arc::new(Mutex::new(screen())), SIZE);
     session.visible = true;
     let mut start = None;
     for i in 0..10 {
@@ -434,7 +434,10 @@ fn lagged_detached_and_failed_resize_isolate_only_the_affected_session() {
         driver.socket = Some(Socket::new(stream, &shared.queue).unwrap());
         let [slow, fast] = [1, 2].map(|id| {
             let uuid = Uuid::new(uuid().unwrap()).unwrap();
-            driver.register(id, Session::new(Some(uuid), Arc::new(Mutex::new(screen()))));
+            driver.register(
+                id,
+                Session::new(Some(uuid), Arc::new(Mutex::new(screen())), SIZE),
+            );
             driver.remote.insert(uuid, id);
             driver.message(
                 Message::Output {

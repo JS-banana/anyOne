@@ -191,7 +191,7 @@ impl Terminal {
         true
     }
 
-    fn alternate_screen(&self) -> bool {
+    pub(crate) fn alternate_screen(&self) -> bool {
         let mut screen = 0i32;
         // SAFETY: DATA_ACTIVE_SCREEN (6) writes its C enum to writable storage.
         let status = unsafe {
