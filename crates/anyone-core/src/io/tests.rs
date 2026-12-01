@@ -1,14 +1,9 @@
-use super::{
-    kqueue::Queue,
-    session::{DIRTY_INTERVAL, RootExit},
-    *,
-};
+use super::{session::DIRTY_INTERVAL, *};
 use crate::{
     ffi::{ANYONE_MOUSE_MOTION, AnyoneMouseEvent},
-    pty::Exit,
     vt::{AnyoneFrame, AnyoneRenderResult, Effects, HOLD_LIMIT, pointer::Scroll},
 };
-use std::{ffi::OsString, path::Path, ptr, sync::mpsc, thread, time::Duration};
+use std::{ffi::OsString, sync::mpsc, thread, time::Duration};
 
 const SIZE: Size = Size {
     cols: 80,
@@ -17,104 +12,8 @@ const SIZE: Size = Size {
     cell_h: 16,
 };
 
-fn shell(script: &str) -> Pty {
-    // Supply an explicit environment: unit tests must not mutate the process
-    // environment or read the real ANYONE_HOME concurrently with other tests.
-    let command = SpawnCommand::prepare(
-        &["/bin/sh".into(), "-c".into(), script.into()],
-        Path::new("/tmp"),
-    )
-    .unwrap();
-    Pty::spawn(command, SIZE, &[]).unwrap()
-}
-
 fn screen() -> Terminal {
     Terminal::new(SIZE.cols, SIZE.rows).unwrap()
-}
-
-#[test]
-fn kevent_failure_is_session_local() {
-    let faulty = shell("exec /bin/sleep 8");
-    let pid = faulty.pid();
-    let healthy =
-        shell("IFS= read -r line; [ \"$line\" = ok ] || exit 90; printf 'still running\\n'");
-    let shared = Arc::new(Shared {
-        queue: Queue::new().unwrap(),
-        inbox: Mutex::default(),
-        atlas: Mutex::default(),
-    });
-    let worker = Arc::clone(&shared);
-    let (tx, rx) = mpsc::channel();
-    let (ready, started) = mpsc::sync_channel(1);
-    let thread = thread::spawn(move || {
-        let mut driver = Driver::new(&worker);
-        driver.attach(1, faulty, screen()).unwrap();
-        driver.attach(2, healthy, screen()).unwrap();
-        worker.queue.fail_next_add(1, libc::EVFILT_WRITE);
-        ready.send(()).unwrap();
-        driver.run(&move |id, event| {
-            if let Event::Summary(s) = event
-                && let Some(exit) = s.exit
-            {
-                let _ = tx.send((id, s.io_error, exit));
-            }
-        })
-    });
-    let rt = Runtime {
-        shared,
-        id: thread.thread().id(),
-        thread: Mutex::new(Some(thread)),
-    };
-    started.recv_timeout(Duration::from_secs(3)).unwrap();
-    let failed_screen = rt.screen(1).unwrap();
-    failed_screen.lock().unwrap().write(b"Z");
-    rt.reset_glyphs(32, 8);
-    let mut frame = AnyoneFrame::default();
-    let mut cells = vec![MaybeUninit::uninit(); usize::from(SIZE.cols) * usize::from(SIZE.rows)];
-    assert_eq!(
-        rt.render_frame(1, &mut cells, &mut frame),
-        AnyoneRenderResult::AnyoneDrawn
-    );
-    assert_eq!(frame.missing_count, 1);
-    assert!(
-        rt.shared
-            .inbox
-            .lock()
-            .unwrap()
-            .render_borrows
-            .contains_key(&1)
-    );
-    rt.write(1, b"do not reach the PTY\n").unwrap();
-    rt.write(2, b"ok\n").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut exits = [(); 2].map(|()| {
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap()
-    });
-    exits.sort_unstable_by_key(|event| event.0);
-    assert_eq!(
-        exits,
-        [
-            (1, true, Exit::Signal(libc::SIGHUP)),
-            (2, false, Exit::Code(0))
-        ]
-    );
-    assert_eq!(rt.screen_text(1), Err(Error::Unknown));
-    assert!(rt.shared.inbox.lock().unwrap().render_borrows.is_empty());
-    assert!(rt.screen_text(2).unwrap().contains("still running"));
-    assert_child_reaped(pid);
-    rt.shutdown().unwrap();
-    assert_eq!(Arc::strong_count(&failed_screen), 1);
-    drop(failed_screen);
-    // SAFETY: although the VT is gone, the latest glyph payload is guarded
-    // by the atlas until the next frame or runtime free.
-    let text = unsafe { (*frame.missing).text };
-    assert_eq!(
-        // SAFETY: the atlas also owns the immutable bytes named by text;
-        // no other frame has been rendered and rt still owns the atlas.
-        unsafe { std::slice::from_raw_parts(text.ptr, text.len) },
-        b"Z"
-    );
 }
 
 #[test]
@@ -156,33 +55,8 @@ fn concurrent_close_does_not_reinsert_render_borrow() {
 }
 
 #[test]
-fn attach_rejects_failed_registration_and_reaps_child() {
-    let shared = Shared {
-        queue: Queue::new().unwrap(),
-        inbox: Mutex::default(),
-        atlas: Mutex::default(),
-    };
-    let mut driver = Driver::new(&shared);
-    for (id, filter) in [(1, libc::EVFILT_READ), (2, libc::EVFILT_PROC)] {
-        let child = shell("exec /bin/sleep 8");
-        let pid = child.pid();
-        shared.queue.fail_next_add(id, filter);
-        assert_eq!(driver.attach(id, child, screen()), Err(Error::System));
-        assert!(driver.sessions.is_empty());
-        assert!(shared.inbox.lock().unwrap().sessions.is_empty());
-        assert_child_reaped(pid);
-    }
-    shared.inbox.lock().unwrap().stopping = true;
-    driver
-        .run(&|_, _| panic!("rejected spawn published an event"))
-        .unwrap();
-}
-
-#[test]
-fn worker_panic_disconnects_waiters_and_reaps_child() {
+fn worker_panic_disconnects_waiters() {
     let timeout = Duration::from_secs(3);
-    let child = shell("exec /bin/sleep 30");
-    let pid = child.pid();
     let (failed, failure) = mpsc::channel();
     let rt = Arc::new(
         Runtime::new(Box::new(move |id, event| {
@@ -192,25 +66,22 @@ fn worker_panic_disconnects_waiters_and_reaps_child() {
         }))
         .unwrap(),
     );
-    let (attached, session) = mpsc::sync_channel(1);
+    let id = rt.replay(b"", SIZE).unwrap();
+    let (entered, paused_for_panic) = mpsc::sync_channel(1);
     let (resume, paused) = mpsc::sync_channel(1);
     rt.submit(|inbox| {
-        inbox.commands.push_back(Command::PanicForTest(
-            child,
-            Box::new(screen()),
-            attached,
-            paused,
-        ));
+        inbox
+            .commands
+            .push_back(Command::PanicForTest(entered, paused));
         Ok(())
     })
     .unwrap();
-    let id = session.recv_timeout(timeout).unwrap();
+    paused_for_panic.recv_timeout(timeout).unwrap();
 
-    let (done, pasted) = mpsc::channel();
-    let paste_rt = Arc::clone(&rt);
-    let paste = thread::spawn(move || done.send(paste_rt.paste(id, "queued".into(), false)));
-    // The worker is paused after attaching the child. Wait until paste has
-    // handed its reply sender to the mailbox, then let the worker panic.
+    let (done, selected) = mpsc::channel();
+    let selection_rt = Arc::clone(&rt);
+    let select = thread::spawn(move || done.send(selection_rt.selection_text(id)));
+    // Wait until selection has handed its barrier to the paused mailbox.
     let deadline = Instant::now() + timeout;
     while !rt
         .shared
@@ -219,16 +90,18 @@ fn worker_panic_disconnects_waiters_and_reaps_child() {
         .unwrap()
         .commands
         .iter()
-        .any(|cmd| matches!(cmd, Command::Input(queued, Input::Paste(..)) if *queued == id))
+        .any(|cmd| matches!(cmd, Command::SelectionBarrier(_)))
     {
-        assert!(Instant::now() < deadline, "paste was not queued");
+        assert!(
+            Instant::now() < deadline,
+            "selection barrier was not queued"
+        );
         thread::sleep(Duration::from_millis(1));
     }
     resume.send(()).unwrap();
-    assert_eq!(pasted.recv_timeout(timeout).unwrap(), Err(Error::Stopped));
-    paste.join().unwrap().unwrap();
+    assert_eq!(selected.recv_timeout(timeout).unwrap(), Err(Error::Stopped));
+    select.join().unwrap().unwrap();
     assert_eq!(failure.recv_timeout(timeout).unwrap(), 0);
-    assert_child_reaped(pid);
 
     let (done, stopped) = mpsc::channel();
     thread::spawn(move || {
@@ -388,31 +261,14 @@ fn invalid_spawn_is_rejected_before_dispatch() {
         })
         .err()
     };
-    let not_executable = tempfile::NamedTempFile::new_in("/tmp").unwrap();
     for (argv, cwd) in [
         (&[][..], "/tmp"),
         (&["bin/sh"][..], "/tmp"),
-        (&["/dev/null"][..], "/tmp"),
-        (&[not_executable.path().to_str().unwrap()][..], "/tmp"),
         (&["/bin/sh"][..], "relative"),
-        (&["/bin/sh"][..], "/dev/null"),
     ] {
         assert_eq!(run(argv, cwd), Some(Error::Invalid));
     }
     assert_eq!(run(&["/bin/sh"], "/tmp"), Some(Error::Stopped));
-}
-
-fn assert_child_reaped(pid: libc::pid_t) {
-    assert_eq!(
-        // SAFETY: this is the spawned child's PID. waitpid accepts NULL
-        // status when we only need to check for ECHILD after reaping.
-        unsafe { libc::waitpid(pid, ptr::null_mut(), libc::WNOHANG) },
-        -1
-    );
-    assert_eq!(
-        io::Error::last_os_error().raw_os_error(),
-        Some(libc::ECHILD)
-    );
 }
 
 #[test]
@@ -454,10 +310,7 @@ fn output_dirty_wakes_after_idle_and_coalesces_bursts() {
 
 #[test]
 fn continuous_hold_keeps_first_deadline() {
-    let mut session = Session::new(
-        Some(shell("exec /bin/sleep 8")),
-        Arc::new(Mutex::new(screen())),
-    );
+    let mut session = Session::new(None, Arc::new(Mutex::new(screen())));
     session.visible = true;
     let mut start = None;
     for i in 0..10 {
@@ -482,21 +335,4 @@ fn continuous_hold_keeps_first_deadline() {
     };
     session.tick(1, &callback, start.unwrap() + HOLD_LIMIT);
     assert_eq!(rx.try_recv(), Ok(()));
-}
-
-#[test]
-fn exit_drain_stops_at_eagain_without_eof() {
-    let pty = shell("exec /bin/sleep 8");
-    let shared = Shared {
-        queue: Queue::new().unwrap(),
-        inbox: Mutex::default(),
-        atlas: Mutex::default(),
-    };
-    let mut session = Session::new(Some(pty), Arc::new(Mutex::new(screen())));
-    // Simulate the observed leader exit while another writer retains the
-    // slave. Using a live slave guarantees this exercises EAGAIN, not EOF.
-    session.root_exit = RootExit::Exited(Exit::Code(4));
-    session.service(&shared, 1, &mut [0; IO_BUDGET], Instant::now());
-    assert!(session.read_drained && !session.eof);
-    assert_eq!(session.summary.exit, Some(Exit::Code(4)));
 }

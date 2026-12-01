@@ -2,10 +2,8 @@ mod compression;
 mod concurrent;
 
 use super::*;
-use crate::{
-    pty::Exit,
-    vt::{AnyoneFrame, AnyoneRenderResult},
-};
+use crate::vt::{AnyoneFrame, AnyoneRenderResult};
+use anyoned::protocol::Exit;
 use std::{
     ffi::OsString,
     io::Write,

@@ -1,9 +1,9 @@
 use super::{PI, cpu, footprint, isolated_home, spawn, worker_cpu};
 use crate::{
     io::{Command, Event, Runtime},
-    pty::Exit,
     vt::{AnyoneFrame, AnyoneRenderResult},
 };
+use anyoned::protocol::Exit;
 use std::io::Write;
 use std::mem::MaybeUninit;
 use std::sync::mpsc;

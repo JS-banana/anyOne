@@ -1,5 +1,6 @@
 use super::{AnyoneRuntime, AnyoneStatus, AnyoneText, boundary, input, result_status, runtime};
-use crate::{io, pty};
+use crate::io;
+use anyoned::protocol::Size;
 use std::ptr;
 
 #[repr(C)]
@@ -74,7 +75,7 @@ unsafe fn spawn(
         rt.spawn(io::Spawn {
             argv,
             cwd: as_str(spec.cwd)?.into(),
-            size: pty::Size {
+            size: Size {
                 cols: spec.cols,
                 rows: spec.rows,
                 cell_w: spec.cell_width_px,
@@ -131,7 +132,7 @@ pub unsafe extern "C" fn anyone_session_replay(
     cell_height_px: u16,
 ) -> u64 {
     boundary(0, || {
-        let size = pty::Size {
+        let size = Size {
             cols,
             rows,
             cell_w: cell_width_px,
@@ -175,7 +176,7 @@ pub unsafe extern "C" fn anyone_session_resize(
     cell_height_px: u16,
 ) -> AnyoneStatus {
     boundary(AnyoneStatus::AnyoneSystemError, || {
-        let size = pty::Size {
+        let size = Size {
             cols,
             rows,
             cell_w: cell_width_px,

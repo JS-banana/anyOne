@@ -1,4 +1,5 @@
 //! The single kqueue driver: dispatch mailbox commands and service terminal readiness.
+mod daemon;
 mod kqueue;
 mod runtime;
 mod session;
@@ -6,37 +7,54 @@ mod session;
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
-mod daemon;
-#[cfg(test)]
 mod tests;
 
 use crate::{
     env,
-    pty::{Pty, Size, SpawnCommand, SpawnError},
     vt::{
         Terminal,
         input::{KeyEncoder, PasteError},
     },
 };
-use kqueue::event;
-use runtime::{Access, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, Shared};
+use anyoned::protocol::{ErrorCode, Message, Request, Size, Uuid};
+use daemon::{Handshake, Socket};
+use runtime::{
+    Access, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, Screen, Shared, SpawnReply,
+};
 pub(crate) use runtime::{Error, Event, PASTE_TEXT_LIMIT, Runtime, Spawn, Spawned, WRITE_LIMIT};
 use session::{Replay, Session};
-#[cfg(test)]
-use std::time::Duration;
 use std::{
     collections::{HashMap, VecDeque},
     io,
     mem::{self, MaybeUninit},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const IO_BUDGET: usize = 64 * 1024;
 
+struct PendingSpawn {
+    uuid: Uuid,
+    screen: Screen,
+    reply: SpawnReply,
+}
+
+fn spawn_error(code: ErrorCode) -> Error {
+    match code {
+        ErrorCode::InvalidArgument | ErrorCode::TooLarge => Error::Invalid,
+        _ => Error::System,
+    }
+}
+
 struct Driver<'a> {
     shared: &'a Shared,
     sessions: HashMap<u64, Session>,
+    remote: HashMap<Uuid, u64>,
+    spawning: HashMap<u32, PendingSpawn>,
+    socket: Option<Socket>,
+    home: Option<PathBuf>,
     next_id: u64,
     keys: Option<KeyEncoder>,
 }
@@ -46,7 +64,11 @@ impl<'a> Driver<'a> {
         Self {
             shared,
             sessions: HashMap::new(),
-            next_id: 1,
+            remote: HashMap::new(),
+            spawning: HashMap::new(),
+            socket: None,
+            home: None,
+            next_id: 3,
             keys: KeyEncoder::new(),
         }
     }
@@ -65,53 +87,140 @@ impl<'a> Driver<'a> {
             .ok_or(Error::System)
     }
 
-    fn spawn(&mut self, command: SpawnCommand, size: Size) -> Result<Spawned, Error> {
-        let id = self.allocate_id()?;
-        let uuid = uuid()?;
-        let vars = env::launch_environment(std::str::from_utf8(&uuid).unwrap());
-        let screen = Self::terminal(size)?;
-        let pty = Pty::spawn(command, size, &vars).map_err(|error| match error {
-            SpawnError::Invalid => Error::Invalid,
-            SpawnError::System => Error::System,
-        })?;
-        self.attach(id, pty, screen)?;
-        Ok(Spawned { id, uuid })
+    fn prepare_spawn(&mut self, spec: Spawn) -> Result<(u32, Uuid, Screen, Vec<u8>), Error> {
+        let id = u32::try_from(self.allocate_id()?).map_err(|_| Error::System)?;
+        let uuid = Uuid::new(uuid()?).ok_or(Error::System)?;
+        let uuid_text = std::str::from_utf8(uuid.as_bytes()).map_err(|_| Error::System)?;
+        let home = match &self.home {
+            Some(home) => home.clone(),
+            None => env::home().map_err(|_| Error::System)?,
+        };
+        let utf8 = |arg: std::ffi::OsString| arg.into_string().map_err(|_| Error::Invalid);
+        let vars = env::launch_environment(&home, uuid_text)
+            .into_iter()
+            .map(|(key, value)| Ok((utf8(key)?, utf8(value)?)))
+            .collect::<Result<_, Error>>()?;
+        let frame = Request::Spawn {
+            request_id: id,
+            uuid,
+            argv: spec.argv.into_iter().map(utf8).collect::<Result<_, _>>()?,
+            cwd: utf8(spec.cwd.into_os_string())?,
+            env: vars,
+            size: spec.size,
+        }
+        .encode()
+        .map_err(|_| Error::Invalid)?;
+        let screen = Arc::new(Mutex::new(Self::terminal(spec.size)?));
+        self.connect(&home)?;
+        Ok((id, uuid, screen, frame))
     }
 
-    fn attach(&mut self, id: u64, pty: Pty, terminal: Terminal) -> Result<(), Error> {
-        let fd = pty.master().unwrap();
-        let pid = pty.pid();
-        let screen = Arc::new(Mutex::new(terminal));
-        let mut session = Session::new(Some(pty), screen);
-        let queue = &self.shared.queue;
-        // Publish only after registration succeeds. On failure, Pty::drop
-        // kills and reaps the child and closing the fd removes its READ watch.
-        queue
-            .change(event(
-                fd as usize,
-                libc::EVFILT_READ,
-                libc::EV_ADD,
-                0,
-                0,
-                id,
-            ))
-            .map_err(|_| Error::System)?;
-        if let Err(error) = queue.change(event(
-            pid as usize,
-            libc::EVFILT_PROC,
-            libc::EV_ADD | libc::EV_ONESHOT,
-            libc::NOTE_EXIT,
-            0,
-            id,
-        )) {
-            if error.raw_os_error() != Some(libc::ESRCH) {
+    fn connect(&mut self, home: &Path) -> Result<(), Error> {
+        if self.socket.is_none() {
+            let stream =
+                UnixStream::connect(home.join("run/anyoned.sock")).map_err(|_| Error::System)?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let Handshake::Ready(stream) =
+                daemon::handshake(stream, deadline).map_err(|_| Error::System)?
+            else {
                 return Err(Error::System);
-            }
-            // A short-lived command may have already exited.
-            session.try_reap(Instant::now());
+            };
+            self.socket = Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
         }
-        self.register(id, session);
         Ok(())
+    }
+
+    fn spawn(&mut self, spec: Spawn, reply: SpawnReply) {
+        match self.prepare_spawn(spec) {
+            Ok((id, uuid, screen, frame)) => {
+                self.spawning.insert(
+                    id,
+                    PendingSpawn {
+                        uuid,
+                        screen,
+                        reply,
+                    },
+                );
+                self.socket
+                    .as_mut()
+                    .expect("spawn prepared a socket")
+                    .control(frame);
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+
+    fn message(&mut self, message: Message) {
+        match message {
+            Message::Spawned {
+                request_id,
+                uuid,
+                pid,
+            } => {
+                if let Some(pending) = self.spawning.remove(&request_id) {
+                    let id = u64::from(request_id);
+                    if uuid == pending.uuid && pid > 1 {
+                        self.register(id, Session::new(Some(uuid), pending.screen));
+                        self.remote.insert(uuid, id);
+                        let _ = pending.reply.send(Ok(Spawned {
+                            id,
+                            uuid: *uuid.as_bytes(),
+                        }));
+                    } else {
+                        let _ = pending.reply.send(Err(Error::System));
+                    }
+                }
+            }
+            Message::Error {
+                request_id, code, ..
+            } => {
+                if let Some(pending) = self.spawning.remove(&request_id) {
+                    let _ = pending.reply.send(Err(spawn_error(code)));
+                }
+            }
+            Message::Output { uuid, bytes, .. } => {
+                if let Some(&id) = self.remote.get(&uuid)
+                    && let Some(session) = self.sessions.get_mut(&id)
+                {
+                    let effects = session.feed(&bytes);
+                    session.apply_effects(self.shared, id, effects, !bytes.is_empty());
+                }
+            }
+            Message::InputFlushed { uuid, bytes } => {
+                if let Some(&id) = self.remote.get(&uuid)
+                    && let Some(access) = self.shared.inbox.lock().unwrap().sessions.get_mut(&id)
+                    && access.writable
+                {
+                    access.pending = access.pending.saturating_sub(bytes as usize);
+                }
+            }
+            Message::Exit { uuid, exit } => {
+                if let Some(&id) = self.remote.get(&uuid)
+                    && let Some(session) = self.sessions.get_mut(&id)
+                {
+                    session.exited(self.shared, id, exit);
+                    if let Some(socket) = &mut self.socket {
+                        socket.discard_input(uuid);
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.socket = None;
+        for (_, pending) in self.spawning.drain() {
+            let _ = pending.reply.send(Err(Error::System));
+        }
+        for (_, id) in self.remote.drain() {
+            if let Some(session) = self.sessions.get_mut(&id) {
+                session.remote = None;
+                session.disconnect(self.shared, id);
+            }
+        }
     }
 
     fn replay(&mut self, bytes: Vec<u8>, size: Size) -> Result<u64, Error> {
@@ -136,41 +245,42 @@ impl<'a> Driver<'a> {
     }
 
     fn run(&mut self, callback: &Callback) -> io::Result<()> {
-        let mut input = [0; IO_BUDGET];
         let mut events = [MaybeUninit::uninit(); 64];
         let mut armed = None;
         let mut commands = VecDeque::with_capacity(MOTION_QUEUE_LIMIT);
+        let mut read = false;
+        let mut write = false;
         loop {
             let stopping = {
                 let mut inbox = self.shared.inbox.lock().unwrap();
                 mem::swap(&mut inbox.commands, &mut commands);
                 inbox.stopping
             };
-            for cmd in commands.drain(..) {
-                self.command(cmd, stopping);
-            }
             if stopping {
-                self.sessions.retain(|_, s| s.pty.is_some());
-                for (&id, s) in &mut self.sessions {
-                    s.begin_close(self.shared, id);
+                // Only deliver closes explicitly requested before shutdown.
+                for cmd in commands.drain(..) {
+                    if matches!(cmd, Command::Close(_)) {
+                        self.command(cmd);
+                    }
                 }
+                if let Some(mut socket) = self.socket.take() {
+                    socket.finish_closes(&self.shared.queue);
+                }
+                return Ok(());
             }
+            for cmd in commands.drain(..) {
+                self.command(cmd);
+            }
+            self.service_socket(read, write);
             let mut next = None;
             let mut has_dirty_deadline = false;
-            let mut drain_pending = false;
-            self.sessions.retain(|&id, s| {
-                if s.pty.is_none() && s.summary.io_error {
-                    return false;
-                }
-                s.service(self.shared, id, &mut input, Instant::now());
-                let (remove, deadline) = s.tick(id, callback, Instant::now());
+            let mut replay_pending = false;
+            for (&id, s) in &mut self.sessions {
+                s.replay_round(self.shared, id);
+                let deadline = s.tick(id, callback, Instant::now());
                 next = next.into_iter().chain(deadline).min();
-                has_dirty_deadline |= !remove && s.dirty_due.is_some();
-                drain_pending |= !remove && (s.needs_drain() || s.replay.is_some());
-                !remove
-            });
-            if stopping && self.sessions.is_empty() {
-                return Ok(());
+                has_dirty_deadline |= s.dirty_due.is_some();
+                replay_pending |= s.replay.is_some();
             }
             // Darwin's normal utility-QoS timer coalescing can turn a 4 ms
             // visible echo wake into tens of ms. Keep the existing coalescing
@@ -183,59 +293,59 @@ impl<'a> Driver<'a> {
             // Worker-generated replies use the same mailbox without waking
             // this thread. If it has local work, collect other readiness
             // nonblocking before the next round; idle waits still block.
-            let has_local_work =
-                drain_pending || !self.shared.inbox.lock().unwrap().commands.is_empty();
+            let has_local_work = replay_pending
+                || self.socket.as_ref().is_some_and(Socket::has_buffered)
+                || !self.shared.inbox.lock().unwrap().commands.is_empty();
+            (read, write) = (false, false);
             for ev in self.shared.queue.wait(&mut events, has_local_work)? {
-                if ev.filter == libc::EVFILT_TIMER {
-                    armed = None;
-                    continue;
-                }
-                let id = ev.udata.addr() as u64;
-                let Some(s) = self.sessions.get_mut(&id) else {
-                    continue;
-                };
-                if ev.flags & libc::EV_ERROR != 0 {
-                    if ev.filter == libc::EVFILT_PROC {
-                        s.try_reap(Instant::now());
-                    }
-                    s.fail(self.shared, id);
-                    continue;
-                }
                 match ev.filter {
-                    libc::EVFILT_READ if !s.read_in_batch => {
-                        s.read_in_batch = true;
-                        if s.read(self.shared, id, &mut input).is_err() {
-                            s.fail(self.shared, id);
-                        }
-                    }
-                    libc::EVFILT_WRITE => {
-                        if s.flush(self.shared, id).is_err() {
-                            s.fail(self.shared, id);
-                        }
-                    }
-                    libc::EVFILT_PROC => s.try_reap(Instant::now()),
+                    libc::EVFILT_TIMER => armed = None,
+                    libc::EVFILT_READ => read = true,
+                    libc::EVFILT_WRITE => write = true,
                     _ => (),
                 }
             }
         }
     }
 
-    fn input(&mut self, id: u64, input: Input, stopping: bool) {
-        let reserved = input.reserved();
-        let session = if stopping {
-            Err(Error::Stopped)
-        } else {
-            self.sessions
-                .get_mut(&id)
-                .ok_or(Error::Unknown)
-                .and_then(|s| {
-                    if s.write_closed {
-                        Err(Error::NotRunning)
-                    } else {
-                        Ok(s)
+    fn service_socket(&mut self, read: bool, write: bool) {
+        if let Some(socket) = &mut self.socket {
+            if read || socket.has_buffered() {
+                match socket.read(read) {
+                    Ok(messages) => {
+                        for message in messages {
+                            self.message(message);
+                        }
                     }
-                })
-        };
+                    Err(_) => {
+                        self.disconnect();
+                        return;
+                    }
+                }
+            }
+            if let Some(socket) = &mut self.socket
+                && ((write && socket.flush().is_err())
+                    || socket.watch_write(&self.shared.queue).is_err())
+            {
+                self.disconnect();
+            }
+        }
+    }
+
+    fn input(&mut self, id: u64, input: Input) {
+        let reserved = input.reserved();
+        let session = self
+            .sessions
+            .get_mut(&id)
+            .ok_or(Error::Unknown)
+            .and_then(|s| {
+                if s.write_closed {
+                    Err(Error::NotRunning)
+                } else {
+                    Ok(s)
+                }
+            });
+        let socket = &mut self.socket;
         if let Input::Paste(text, allow_unsafe, reply) = input {
             let result = session.and_then(|s| {
                 let (bytes, changed) = {
@@ -253,7 +363,9 @@ impl<'a> Driver<'a> {
                 if changed {
                     s.visual_change(Instant::now());
                 }
-                s.encoded_write(self.shared, id, reserved, bytes)
+                let bytes = s.encoded_write(self.shared, id, reserved, bytes)?;
+                queue_input(socket, s, bytes);
+                Ok(())
             });
             let _ = reply.send(result);
         } else if let Ok(s) = session {
@@ -282,7 +394,11 @@ impl<'a> Driver<'a> {
             if changed {
                 s.visual_change(Instant::now());
             }
-            let _ = s.encoded_write(self.shared, id, reserved, bytes.ok_or(Error::System));
+            if let Ok(bytes) =
+                s.encoded_write(self.shared, id, reserved, bytes.ok_or(Error::System))
+            {
+                queue_input(socket, s, bytes);
+            }
         }
     }
 
@@ -290,9 +406,6 @@ impl<'a> Driver<'a> {
         let Some(s) = self.sessions.get_mut(&id) else {
             return;
         };
-        if s.closing.is_some() {
-            return;
-        }
         let writable = !s.write_closed;
         let (bytes, changed) = {
             let mut terminal = s.screen.lock().unwrap();
@@ -307,48 +420,41 @@ impl<'a> Driver<'a> {
         }
         // EOF resets pending reservations. Local selection still works on
         // replay and retained screens after the child exits.
-        if writable {
-            let _ = s.encoded_write(self.shared, id, reserved, Ok(bytes));
+        if writable && let Ok(bytes) = s.encoded_write(self.shared, id, reserved, Ok(bytes)) {
+            queue_input(&mut self.socket, s, bytes);
         }
     }
 
-    fn command(&mut self, cmd: Command, stopping: bool) {
+    fn command(&mut self, cmd: Command) {
         match cmd {
-            Command::Spawn(command, size, reply) => {
-                let _ = reply.send(if stopping {
-                    Err(Error::Stopped)
-                } else {
-                    self.spawn(command, size)
-                });
-            }
+            Command::Spawn(spec, reply) => self.spawn(spec, reply),
             Command::Replay(bytes, size, reply) => {
-                let _ = reply.send(if stopping {
-                    Err(Error::Stopped)
-                } else {
-                    self.replay(bytes, size)
-                });
+                let _ = reply.send(self.replay(bytes, size));
             }
             Command::Write(id, bytes) => {
-                if let Some(s) = self.sessions.get_mut(&id).filter(|s| !s.write_closed) {
-                    let _ = s.queue_write(self.shared, id, bytes);
+                if let Some(s) = self.sessions.get(&id).filter(|s| !s.write_closed) {
+                    queue_input(&mut self.socket, s, bytes);
                 }
             }
-            Command::Input(id, input) => self.input(id, input, stopping),
-            Command::Pointer(id, pointer, reserved) => {
-                if !stopping {
-                    self.pointer(id, pointer, reserved);
-                }
-            }
+            Command::Input(id, input) => self.input(id, input),
+            Command::Pointer(id, pointer, reserved) => self.pointer(id, pointer, reserved),
             Command::SelectionBarrier(ready) => {
-                if !stopping {
-                    let _ = ready.send(());
-                }
+                let _ = ready.send(());
             }
             Command::Resize(id, size) => {
-                if let Some(s) = self.sessions.get_mut(&id)
-                    && s.resize(self.shared, id, size).is_err()
-                {
-                    s.fail(self.shared, id);
+                if let Some(s) = self.sessions.get_mut(&id) {
+                    if s.resize(self.shared, id, size).is_err() {
+                        s.disconnect(self.shared, id);
+                    }
+                    if !s.write_closed
+                        && let Some(uuid) = s.remote
+                    {
+                        self.control(Request::Resize {
+                            request_id: 0,
+                            uuid,
+                            size,
+                        });
+                    }
                 }
             }
             Command::Visible(id, visible) => {
@@ -364,24 +470,37 @@ impl<'a> Driver<'a> {
                 }
             }
             #[cfg(test)]
-            Command::PanicForTest(child, terminal, attached, resume) => {
-                let id = self.allocate_id().unwrap();
-                self.attach(id, child, *terminal).unwrap();
-                attached.send(id).unwrap();
+            Command::PanicForTest(entered, resume) => {
+                entered.send(()).unwrap();
                 resume.recv_timeout(Duration::from_secs(5)).unwrap();
                 let _inbox = self.shared.inbox.lock().unwrap();
                 panic!("injected IO worker panic");
             }
             Command::Close(id) => {
-                if let Some(s) = self.sessions.get_mut(&id) {
-                    if s.pty.is_some() {
-                        s.begin_close(self.shared, id);
-                    } else {
-                        self.sessions.remove(&id);
+                if let Some(s) = self.sessions.remove(&id)
+                    && let Some(uuid) = s.remote
+                {
+                    self.remote.remove(&uuid);
+                    if let Some(socket) = &mut self.socket {
+                        socket.close(uuid);
                     }
                 }
             }
         }
+    }
+
+    fn control(&mut self, request: Request) {
+        if let Some(socket) = &mut self.socket
+            && let Ok(frame) = request.encode()
+        {
+            socket.control(frame);
+        }
+    }
+}
+
+fn queue_input(socket: &mut Option<Socket>, session: &Session, bytes: Vec<u8>) {
+    if let (Some(socket), Some(uuid)) = (socket, session.remote) {
+        socket.input(uuid, bytes);
     }
 }
 

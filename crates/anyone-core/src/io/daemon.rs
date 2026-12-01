@@ -1,4 +1,7 @@
 //! Client side of the anyoned v1 socket protocol.
+mod socket;
+pub(super) use socket::Socket;
+
 use anyoned::protocol::{self, ErrorCode, Message, Request};
 use std::{
     io::{self, Read, Write},

@@ -1,3 +1,5 @@
+pub mod peer;
+
 use anyone_core::ffi::*;
 use std::ffi::c_void;
 use std::ptr;

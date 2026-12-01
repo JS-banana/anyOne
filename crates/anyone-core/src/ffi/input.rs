@@ -367,7 +367,7 @@ pub unsafe extern "C" fn anyone_session_paste_paths_confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pty;
+    use anyoned::protocol::Size;
     use std::{path::Path, time::Duration};
 
     #[test]
@@ -398,7 +398,7 @@ mod tests {
             argv: ["/bin/sh", "-c", r#"/bin/stty raw -echo || exit 2; printf '\033]2;echo-ready\007'; exec /bin/cat"#]
                 .map(Into::into).into(),
             cwd: home.to_owned(),
-            size: pty::Size { cols: 220, rows: 2, cell_w: 8, cell_h: 16 },
+            size: Size { cols: 220, rows: 2, cell_w: 8, cell_h: 16 },
         }).unwrap().id;
         let timeout = Duration::from_secs(3);
         assert!(recv.recv_timeout(timeout).unwrap().0);

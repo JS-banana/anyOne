@@ -1,5 +1,6 @@
 use super::{AnyoneStatus, AnyoneText, boundary, result_status};
-use crate::{io, pty};
+use crate::io;
+use anyoned::protocol::Exit;
 use std::{ffi::c_void, ptr};
 
 /// Opaque runtime. Only use a live handle returned by anyone_runtime_new.
@@ -132,9 +133,9 @@ impl ForeignCallback {
             }
             (payload.exit_kind, payload.exit_value) = match summary.exit {
                 None => (AnyoneExitKind::AnyoneNoExit, 0),
-                Some(pty::Exit::Code(code)) => (AnyoneExitKind::AnyoneExitCode, code),
-                Some(pty::Exit::Signal(sig)) => (AnyoneExitKind::AnyoneExitSignal, sig),
-                Some(pty::Exit::Unknown) => (AnyoneExitKind::AnyoneExitUnknown, 0),
+                Some(Exit::Code(code)) => (AnyoneExitKind::AnyoneExitCode, code),
+                Some(Exit::Signal(sig)) => (AnyoneExitKind::AnyoneExitSignal, sig),
+                Some(Exit::Unknown) => (AnyoneExitKind::AnyoneExitUnknown, 0),
             };
             payload.dropped_replies = summary.dropped_replies;
             payload.ignored_status = summary.ignored_status;

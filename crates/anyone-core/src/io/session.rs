@@ -1,18 +1,10 @@
 //! Terminal state, effects, and the deadlines for publishing changes.
-#[path = "local.rs"]
-mod local;
-
 use super::{
     IO_BUDGET,
     runtime::{Callback, Command, Error, Event, Screen, Shared, Summary, WRITE_LIMIT},
 };
-use crate::{
-    pty::{CLOSE_GRACE, Closing, Exit, Pty, Size},
-    vt::{Effects, HOLD_LIMIT, pointer::MouseMode},
-};
-use std::collections::VecDeque;
-use std::io;
-use std::mem;
+use crate::vt::{Effects, HOLD_LIMIT, pointer::MouseMode};
+use anyoned::protocol::{Exit, Size, Uuid};
 use std::time::{Duration, Instant};
 
 pub(super) const DIRTY_INTERVAL: Duration = Duration::from_millis(4);
@@ -24,19 +16,10 @@ pub(super) struct Replay {
 }
 
 pub(super) struct Session {
-    pub(super) pty: Option<Pty>,
+    pub(super) remote: Option<Uuid>,
     pub(super) replay: Option<Replay>,
     pub(super) screen: Screen,
-    writes: VecDeque<Vec<u8>>,
-    write_offset: usize,
-    write_enabled: bool,
     pub(super) write_closed: bool,
-    pub(super) eof: bool,
-    pub(super) read_in_batch: bool,
-    pub(super) read_drained: bool,
-    pub(super) root_exit: RootExit,
-    pub(super) closing: Option<Closing>,
-    close_due: Option<Instant>,
     pub(super) visible: bool,
     mouse_mode: MouseMode,
     published_mouse_mode: MouseMode,
@@ -50,29 +33,13 @@ pub(super) struct Session {
     final_sent: bool,
 }
 
-pub(super) enum RootExit {
-    Running,
-    ReapAfter { due: Instant, delay: Duration },
-    Exited(Exit),
-}
-
 impl Session {
-    pub(super) fn new(pty: Option<Pty>, screen: Screen) -> Self {
-        let eof = pty.is_none();
+    pub(super) fn new(remote: Option<Uuid>, screen: Screen) -> Self {
         Self {
-            pty,
+            remote,
             replay: None,
             screen,
-            writes: VecDeque::new(),
-            write_offset: 0,
-            write_enabled: false,
-            write_closed: eof,
-            eof,
-            read_in_batch: false,
-            read_drained: false,
-            root_exit: RootExit::Running,
-            closing: None,
-            close_due: None,
+            write_closed: remote.is_none(),
             visible: false,
             mouse_mode: MouseMode::default(),
             published_mouse_mode: MouseMode::default(),
@@ -90,7 +57,6 @@ impl Session {
     pub(super) fn dirty(&mut self, due: Instant, immediate: bool) {
         if self.visible
             && self.hold_due.is_none()
-            && self.closing.is_none()
             && (immediate || self.dirty_due.is_none_or(|pending| due < pending))
         {
             self.dirty_due = Some(due);
@@ -106,7 +72,7 @@ impl Session {
         self.dirty(due, false);
     }
 
-    fn feed(&mut self, bytes: &[u8]) -> Effects {
+    pub(super) fn feed(&mut self, bytes: &[u8]) -> Effects {
         let mut terminal = self.screen.lock().unwrap();
         terminal.write(bytes);
         self.mouse_mode = terminal.mouse_mode();
@@ -158,10 +124,8 @@ impl Session {
         s.callback_panicked |= effects.callback_panicked;
     }
 
-    fn end_writes(&mut self, shared: &Shared, id: u64) {
+    pub(super) fn end_writes(&mut self, shared: &Shared, id: u64) {
         self.write_closed = true;
-        self.writes.clear();
-        self.write_offset = 0;
         if let Some(access) = shared.inbox.lock().unwrap().sessions.get_mut(&id) {
             access.writable = false;
             access.pending = 0;
@@ -175,7 +139,7 @@ impl Session {
         id: u64,
         reserved: usize,
         bytes: Result<Vec<u8>, Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<u8>, Error> {
         let bytes = bytes.and_then(|bytes| {
             // The pinned encoder never exceeds the kind's reservation. Do
             // not queue a partial input if that changes in a future upgrade.
@@ -187,11 +151,17 @@ impl Session {
         if let Some(access) = shared.inbox.lock().unwrap().sessions.get_mut(&id) {
             access.pending -= reserved - len;
         }
-        self.queue_write(shared, id, bytes?)
+        bytes
     }
 
-    fn apply_effects(&mut self, shared: &Shared, id: u64, mut effects: Effects, output: bool) {
-        if self.pty.is_none() {
+    pub(super) fn apply_effects(
+        &mut self,
+        shared: &Shared,
+        id: u64,
+        mut effects: Effects,
+        output: bool,
+    ) {
+        if self.remote.is_none() {
             // Replay's WRITE_PTY replies are historical: never enqueue them.
             self.summary.dropped_replies = self
                 .summary
@@ -216,23 +186,14 @@ impl Session {
         self.effects(effects, Instant::now(), output);
     }
 
-    pub(super) fn resize(&mut self, shared: &Shared, id: u64, size: Size) -> io::Result<()> {
+    pub(super) fn resize(&mut self, shared: &Shared, id: u64, size: Size) -> Result<(), Error> {
         let effects = {
             let mut t = self.screen.lock().unwrap();
             if !t.resize(size.cols, size.rows, size.cell_w.into(), size.cell_h.into()) {
-                return Err(io::Error::other("VT resize failed"));
+                return Err(Error::System);
             }
             t.drain()
         };
-        // A slave can hang up between queuing resize and applying it. Keep
-        // the new VT size in that case; read will still drain the transport.
-        if !self.eof
-            && let Some(pty) = self.pty.as_mut()
-            && let Err(error) = pty.resize(size)
-            && !matches!(error.raw_os_error(), Some(libc::ENOTTY | libc::EIO))
-        {
-            return Err(error);
-        }
         self.apply_effects(shared, id, effects, false);
         // Keep the existing deferred resize wake. Actual output can still
         // advance it without postponing an already scheduled wake.
@@ -240,7 +201,7 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn service(&mut self, shared: &Shared, id: u64, input: &mut [u8], now: Instant) {
+    pub(super) fn replay_round(&mut self, shared: &Shared, id: u64) {
         if let Some(mut replay) = self.replay.take() {
             let end = replay
                 .offset
@@ -249,62 +210,30 @@ impl Session {
             let effects = self.feed(&replay.bytes[replay.offset..end]);
             self.apply_effects(shared, id, effects, end != replay.offset);
             if end == replay.bytes.len() {
-                self.root_exit = RootExit::Exited(Exit::Code(0));
+                self.exited(shared, id, Exit::Code(0));
             } else {
                 replay.offset = end;
                 self.replay = Some(replay);
             }
         }
-        if matches!(self.root_exit, RootExit::ReapAfter { due, .. } if now >= due) {
-            self.try_reap(now);
-        }
-        if self.close_due.is_some_and(|due| now >= due) {
-            self.close_due = self.closing.as_mut().unwrap().advance(
-                self.pty.as_mut().unwrap(),
-                now,
-                CLOSE_GRACE,
-            );
-            if self.close_due.is_none() {
-                self.read_drained = false;
-            }
-        }
-        // Each round starts with the previous kevent batch. READ and the
-        // forced exit drain share that round's 64 KiB budget. If READ ran
-        // before NOTE_EXIT, the following round takes a fresh drain probe.
-        let read_already = mem::take(&mut self.read_in_batch);
-        if !read_already && self.needs_drain() && self.read(shared, id, input).is_err() {
-            self.fail(shared, id);
-        }
-        if (self.eof || self.read_drained)
-            && self.summary.exit.is_none()
-            && let RootExit::Exited(exit) = self.root_exit
-        {
-            // Keep reading any inherited slave, but the root no longer
-            // accepts input. A transport failure is reported with its exit.
-            if !self.write_closed {
-                self.end_writes(shared, id);
-                if self.watch_writes(&shared.queue, id).is_err() {
-                    self.fail(shared, id);
-                }
-            }
+    }
+
+    pub(super) fn exited(&mut self, shared: &Shared, id: u64, exit: Exit) {
+        self.end_writes(shared, id);
+        if self.summary.exit.is_none() {
             self.summary.exit = Some(exit);
             self.summary_pending = true;
         }
     }
 
-    pub(super) fn tick(
-        &mut self,
-        id: u64,
-        callback: &Callback,
-        now: Instant,
-    ) -> (bool, Option<Instant>) {
-        if self.eof
-            && self.close_due.is_none()
-            && matches!(self.root_exit, RootExit::Exited(_))
-            && let Some(pty) = &mut self.pty
-        {
-            pty.close_master();
+    pub(super) fn disconnect(&mut self, shared: &Shared, id: u64) {
+        if self.summary.exit.is_none() {
+            self.summary.io_error = true;
+            self.exited(shared, id, Exit::Unknown);
         }
+    }
+
+    pub(super) fn tick(&mut self, id: u64, callback: &Callback, now: Instant) -> Option<Instant> {
         if self.hold_due.is_some_and(|due| now >= due) {
             self.hold_due = None;
             self.screen.lock().unwrap().render_hold_elapsed();
@@ -341,25 +270,9 @@ impl Session {
                 summary_due = Some(due);
             }
         }
-        let remove = self.closing.is_some()
-            && self.close_due.is_none()
-            && (self.eof || self.read_drained)
-            && self.final_sent;
-        (
-            remove,
-            [
-                self.close_due,
-                self.hold_due,
-                self.dirty_due,
-                summary_due,
-                match self.root_exit {
-                    RootExit::ReapAfter { due, .. } => Some(due),
-                    _ => None,
-                },
-            ]
+        [self.hold_due, self.dirty_due, summary_due]
             .into_iter()
             .flatten()
-            .min(),
-        )
+            .min()
     }
 }

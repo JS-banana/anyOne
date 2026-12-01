@@ -1,10 +1,7 @@
 //! Public runtime operations and the worker's command mailbox.
 use super::{Driver, kqueue::Queue};
-#[cfg(test)]
-use crate::pty::Pty;
 use crate::{
     ffi::{ANYONE_MOUSE_MOTION, AnyoneMouseEvent},
-    pty::{Exit, Size, SpawnCommand},
     vt::{
         AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, Atlas, Notification, ProgramStatus,
         SelectionError, Terminal,
@@ -12,6 +9,7 @@ use crate::{
         pointer::{MOUSE_RESERVATION, MouseMode, Scroll},
     },
 };
+use anyoned::protocol::{Exit, Size};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsString, c_int};
 use std::io;
@@ -104,7 +102,7 @@ pub(super) struct Inbox {
 }
 
 pub(super) enum Command {
-    Spawn(SpawnCommand, Size, mpsc::SyncSender<Result<Spawned, Error>>),
+    Spawn(Spawn, SpawnReply),
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
     Write(u64, Vec<u8>),
     Input(u64, Input),
@@ -114,13 +112,10 @@ pub(super) enum Command {
     Visible(u64, bool),
     Close(u64),
     #[cfg(test)]
-    PanicForTest(
-        Pty,
-        Box<Terminal>,
-        mpsc::SyncSender<u64>,
-        mpsc::Receiver<()>,
-    ),
+    PanicForTest(mpsc::SyncSender<()>, mpsc::Receiver<()>),
 }
+
+pub(super) type SpawnReply = mpsc::SyncSender<Result<Spawned, Error>>;
 
 pub(super) enum Pointer {
     Mouse(AnyoneMouseEvent),
@@ -226,15 +221,23 @@ impl Runtime {
         if self.on_worker() {
             return Err(Error::WouldBlock);
         }
-        if !spec.size.valid() {
+        if !spec.size.valid()
+            || !spec.cwd.is_absolute()
+            || !spec
+                .argv
+                .first()
+                .is_some_and(|path| std::path::Path::new(path).is_absolute())
+            || spec
+                .argv
+                .iter()
+                .any(|arg| arg.as_encoded_bytes().contains(&0))
+            || spec.cwd.as_os_str().as_encoded_bytes().contains(&0)
+        {
             return Err(Error::Invalid);
         }
-        let command = SpawnCommand::prepare(&spec.argv, &spec.cwd).ok_or(Error::Invalid)?;
         let (send, recv) = mpsc::sync_channel(1);
         self.submit(|inbox| {
-            inbox
-                .commands
-                .push_back(Command::Spawn(command, spec.size, send));
+            inbox.commands.push_back(Command::Spawn(spec, send));
             Ok(())
         })?;
         recv.recv().map_err(|_| Error::Stopped)?
