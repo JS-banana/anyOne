@@ -9,6 +9,7 @@ struct TerminalGrid: Equatable, Sendable {
 }
 
 struct CellMetrics: Equatable, Sendable {
+  static let insetPoints = SIMD2<Int>(8, 6)
   let width: Int
   let height: Int
   let baseline: Int  // from the bottom, in pixels
@@ -26,7 +27,9 @@ struct CellMetrics: Equatable, Sendable {
     height = max(1, naturalHeight, Int((pointSize * 1.3 * scale).rounded()))
     let baselineY = Int(ceil((ascent + leading / 2) * scale)) + (height - naturalHeight) / 2
     baseline = height - baselineY
-    inset = SIMD2(Int((8 * scale).rounded()), Int((6 * scale).rounded()))
+    inset = SIMD2(
+      Int((CGFloat(Self.insetPoints.x) * scale).rounded()),
+      Int((CGFloat(Self.insetPoints.y) * scale).rounded()))
     stroke = min(height, max(1, Int(ceil(max(1, underlineThickness) * scale))))
     let fontLine = Int(
       (CGFloat(baselineY) - underlinePosition * scale - CGFloat(stroke) / 2).rounded())

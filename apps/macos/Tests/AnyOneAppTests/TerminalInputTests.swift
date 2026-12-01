@@ -292,8 +292,11 @@ struct TerminalInputTests {
     let view = TerminalView(argv: [])
     view.frame = NSRect(x: 0, y: 0, width: 300, height: 200)
     let cursor = geometry()
-    view.updateInputGeometry(cursor)
     var actual = notFound
+    #expect(
+      view.firstRect(forCharacterRange: notFound, actualRange: &actual)
+        == NSRect(x: 8, y: 193, width: 1, height: 1))
+    view.updateInputGeometry(cursor)
     let rect = view.firstRect(
       forCharacterRange: NSRange(location: 0, length: 0), actualRange: &actual)
     #expect(rect == NSRect(x: 25, y: 122, width: 8.5, height: 18))

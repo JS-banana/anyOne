@@ -683,8 +683,11 @@ extension TerminalView: @preconcurrency NSTextInputClient {
 
   func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
     actualRange?.pointee = hasMarkedText() ? markedRange() : NSRange(location: 0, length: 0)
-    guard let cursor else { return .zero }
-    let rect = cursor.rect(in: bounds, flipped: isFlipped)
+    let inset = CellMetrics.insetPoints
+    let x = bounds.minX + CGFloat(inset.x)
+    let y = isFlipped ? bounds.minY + CGFloat(inset.y) : bounds.maxY - CGFloat(inset.y) - 1
+    let rect =
+      cursor?.rect(in: bounds, flipped: isFlipped) ?? NSRect(x: x, y: y, width: 1, height: 1)
     guard let window else { return rect }
     return window.convertToScreen(convert(rect, to: nil))
   }
