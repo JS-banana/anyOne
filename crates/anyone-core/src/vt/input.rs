@@ -84,6 +84,7 @@ unsafe extern "C" {
     fn ghostty_key_event_set_action(event: Handle, action: c_int) -> c_int;
     fn ghostty_key_event_set_key(event: Handle, key: c_int) -> c_int;
     fn ghostty_key_event_set_mods(event: Handle, mods: u16) -> c_int;
+    fn ghostty_key_event_set_consumed_mods(event: Handle, mods: u16) -> c_int;
     fn ghostty_key_event_set_composing(event: Handle, composing: bool) -> c_int;
     fn ghostty_key_event_set_utf8(event: Handle, text: Bytes) -> c_int;
     fn ghostty_key_event_set_unshifted_codepoint(event: Handle, codepoint: u32) -> c_int;
@@ -197,11 +198,22 @@ impl KeyEncoder {
             .chars()
             .next()
             .filter(|&c| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(&c));
+        // Only consume Shift when the translated text differs from the base
+        // layout (e.g. "A", not Shift+Space). Control/Command are shortcuts,
+        // and Option is always Alt in M1, so none of those produced the text.
+        const SHIFT: u16 = 1 << 0; // GHOSTTY_MODS_SHIFT
+        let consumed = if unshifted.is_some() && !key.text.is_empty() && key.text != key.unmodified
+        {
+            key.modifiers & SHIFT
+        } else {
+            0
+        };
         self.encode(
             terminal,
             key.action,
             physical_key(key.key_code),
             key.modifiers,
+            consumed,
             key.text.as_bytes(),
             unshifted.map_or(0, u32::from),
             key.composing,
@@ -211,7 +223,7 @@ impl KeyEncoder {
     pub fn text(&mut self, terminal: &Terminal, text: &[u8]) -> Option<Vec<u8>> {
         // PRESS, UNIDENTIFIED, no modifiers or unshifted code point: the
         // encoder sees the whole IME commit, not a physical keystroke.
-        self.encode(terminal, 1, 0, 0, text, 0, false)
+        self.encode(terminal, 1, 0, 0, 0, text, 0, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -221,6 +233,7 @@ impl KeyEncoder {
         action: u32,
         physical: c_int,
         mods: u16,
+        consumed: u16,
         text: &[u8],
         unshifted: u32,
         composing: bool,
@@ -242,6 +255,7 @@ impl KeyEncoder {
                 || ghostty_key_event_set_action(event, action as c_int) != SUCCESS
                 || ghostty_key_event_set_key(event, physical) != SUCCESS
                 || ghostty_key_event_set_mods(event, mods) != SUCCESS
+                || ghostty_key_event_set_consumed_mods(event, consumed) != SUCCESS
                 || ghostty_key_event_set_unshifted_codepoint(event, unshifted) != SUCCESS
                 || ghostty_key_event_set_composing(event, composing) != SUCCESS
                 || ghostty_key_event_set_utf8(event, text.into()) != SUCCESS

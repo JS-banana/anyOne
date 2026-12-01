@@ -105,7 +105,9 @@ pub fn key_protocols() {
     // Kitty adds alternate codes (bit 4) and event types (bit 2):
     // encodeSpecial keeps :1 for arrows while encodeFull omits it. The
     // Enter/Backspace/Tab exception applies while report-all is off.
-    // modifyOtherKeys=2 uses printable text's codepoint *before* C0 mapping.
+    // Consumed Shift keeps layout text literal in Kitty without report-all.
+    // Ghostty 1.0.2's legacy modifyOtherKeys=2 uses raw modifiers and its
+    // IsControlInput range (0x40–0x7f), before C0/fixterms mapping.
     let alt_enter = [
         "\x1b\r",
         "\x1b[13;3u",
@@ -133,7 +135,15 @@ pub fn key_protocols() {
         ("Tab",           P, 0x30, 0, "", "", ["\t"; 6]),
         ("a",             P, 0x00, 0, "a", "a", ["a"; 6]),
         ("Option+g",      P, 0x05, O, "g", "g", ["\x1bg", "\x1b[103;3u", "\x1b[103;3u", "\x1b[103;3u", "\x1b[27;3;103~", "\x1bg"]),
-        ("Shift+A",       P, 0x00, S, "A", "a", ["A", "\x1b[97;2u", "\x1b[97:65;2u", "\x1b[97:65;2u", "\x1b[27;2;65~", "A"]),
+        ("Shift+A",       P, 0x00, S, "A", "a", ["A", "A", "A", "A", "\x1b[27;2;65~", "A"]),
+        ("Shift+2",       P, 0x13, S, "@", "2", ["@", "@", "@", "@", "\x1b[27;2;64~", "@"]),
+        ("Shift+/",       P, 0x2c, S, "?", "/", ["?"; 6]),
+        ("Shift+-",       P, 0x1b, S, "_", "-", ["_", "_", "_", "_", "\x1b[27;2;95~", "_"]),
+        ("Shift+1",       P, 0x12, S, "!", "1", ["!"; 6]),
+        ("Shift+Space",   P, 0x31, S, " ", " ", [" ", "\x1b[32;2u", "\x1b[32;2u", "\x1b[32;2u", "\x1b[27;2;32~", " "]),
+        ("Ctrl+Shift+C",  P, 0x08, C | S, "C", "c", ["\x1b[99;6u", "\x1b[99;6u", "\x1b[99:67;6u", "\x1b[99:67;6u", "\x1b[27;6;67~", "\x1b[99;6u"]),
+        ("Left Shift",    P, 0x38, S, "", "", [""; 6]),
+        ("Release Shift", R, 0x38, 0, "", "", [""; 6]),
         ("Release a",     R, 0x00, 0, "a", "a", ["", "", "", "\x1b[97;1:3u", "", ""]),
         ("Release Up",    R, 0x7e, 0, "", "", ["", "", "", "\x1b[1;1:3A", "", ""]),
         ("Release Enter", R, 0x24, 0, "", "", [""; 6]),
@@ -169,11 +179,23 @@ pub fn key_protocols() {
         assert_eq!(fields.next().unwrap(), b"", "preedit key must not write");
         assert!(fields.next().is_none());
     }
+    let report_all = Capture::new(&rt, "\x1b[>8u");
+    report_all.key(P, 0x38, S, "", "", false);
+    report_all.key(P, 0x00, S, "A", "a", false);
+    report_all.key(R, 0x38, 0, "", "", false);
+    assert_eq!(report_all.finish(), b"\x1b[57441;2u\x1b[97;2u");
+
+    let report_all_events = Capture::new(&rt, "\x1b[>10u");
+    report_all_events.key(P, 0x38, S, "", "", false);
+    report_all_events.key(R, 0x38, 0, "", "", false);
+    assert_eq!(report_all_events.finish(), b"\x1b[57441;2u\x1b[57441;1:3u");
+
     // Real TUI combinations from S2: Kitty takes precedence over modifyOtherKeys.
     let capture = Capture::new(&rt, "\x1b[>5u\x1b[>4;2m");
     capture.key(P, 0x24, O, "", "", false);
     capture.key(P, 0x09, C, "v", "v", false);
-    assert_eq!(capture.finish(), b"\x1b[13;3u\x1b[118;5u");
+    capture.key(P, 0x00, S, "A", "a", false);
+    assert_eq!(capture.finish(), b"\x1b[13;3u\x1b[118;5uA");
 }
 
 pub fn committed_text_and_focus() {
