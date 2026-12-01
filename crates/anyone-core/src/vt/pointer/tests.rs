@@ -99,6 +99,56 @@ fn mouse_encoder_uses_modifiers_and_current_coordinates_format() {
 }
 
 #[test]
+fn reporting_and_hover_follow_effective_ghostty_mode_including_x10() {
+    let mut t = Terminal::new(16, 2).unwrap();
+    t.write(b"alpha beta\x1b[?1003;1006h");
+    let press = event(ANYONE_MOUSE_PRESS, ANYONE_MOUSE_LEFT, 9.0, 8.0, 0, 2);
+    let hover = event(ANYONE_MOUSE_MOTION, ANYONE_MOUSE_NONE, 1.0, 8.0, 0, 0);
+    assert_eq!(
+        t.mouse_mode(),
+        MouseMode {
+            reporting: true,
+            motion: true
+        }
+    );
+    assert_eq!(t.mouse(hover, true).0, b"\x1b[<35;1;1M");
+    t.write(b"\x1b[?1000h"); // Still has the 1003 DEC bit, but the encoder is in 1000.
+    assert_eq!(
+        t.mouse_mode(),
+        MouseMode {
+            reporting: true,
+            motion: false
+        }
+    );
+    assert!(t.mouse(hover, true).0.is_empty());
+    assert_eq!(t.mouse(press, true).0, b"\x1b[<0;2;1M");
+    t.write(b"\x1b[?1003h\x1b[?1003l"); // 1000 DEC bit remains; tracking is now NONE.
+    assert_eq!(t.mouse_mode(), MouseMode::default());
+    assert_eq!(t.mouse(press, true), (vec![], true));
+    assert_eq!(t.selection_text().unwrap(), "alpha");
+    t.write(b"\x1b[?1006l\x1b[?9h");
+    assert_eq!(
+        t.mouse_mode(),
+        MouseMode {
+            reporting: true,
+            motion: false
+        }
+    );
+    assert_eq!(t.mouse(press, true).0, b"\x1b[M \x22\x21");
+    assert!(
+        t.mouse(
+            AnyoneMouseEvent {
+                action: ANYONE_MOUSE_RELEASE,
+                ..press
+            },
+            true
+        )
+        .0
+        .is_empty()
+    );
+}
+
+#[test]
 fn click_drag_and_shift_extend_copy_wide_and_cross_line_text() {
     let mut t = Terminal::new(16, 3).unwrap();
     t.write("one 中文 two\r\nAB CD".as_bytes());

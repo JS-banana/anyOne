@@ -91,7 +91,7 @@ impl Terminal {
             return (Vec::new(), false);
         }
         let up = lines > 0;
-        if writable && let Some(tracking) = self.mouse_tracking() {
+        if writable && self.mouse_mode().reporting {
             let mut buf = [0; MOUSE_RESERVATION];
             let len = self.encode_mouse(
                 AnyoneMouseEvent {
@@ -102,7 +102,6 @@ impl Terminal {
                     modifiers: scroll.modifiers,
                     click_count: 1,
                 },
-                tracking,
                 &mut buf,
             );
             // Identical wheel presses encode identically; the encoder's

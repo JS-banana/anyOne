@@ -81,6 +81,7 @@ pub(crate) struct Terminal {
     render: Option<render::Render>,
     gesture: Option<selection::Gesture>,
     mouse_encoder: Option<pointer::MouseEncoder>,
+    mouse_mode: pointer::MouseMode,
     mouse_buttons: [Option<pointer::Owner>; 3],
     scroll_remainder: f64,
 }
@@ -116,6 +117,7 @@ impl Terminal {
             render: None,
             gesture: None,
             mouse_encoder: None,
+            mouse_mode: pointer::MouseMode::default(),
             mouse_buttons: [None; 3],
             scroll_remainder: 0.0,
         };
@@ -129,6 +131,7 @@ impl Terminal {
     pub(super) fn write(&mut self, bytes: &[u8]) {
         // SAFETY: live exclusive handle; the input is borrowed only for this call.
         unsafe { ghostty_terminal_vt_write(self.handle.as_ptr(), bytes.as_ptr(), bytes.len()) }
+        self.refresh_mouse_mode();
     }
 
     fn receiver(&mut self) -> &mut Receiver {

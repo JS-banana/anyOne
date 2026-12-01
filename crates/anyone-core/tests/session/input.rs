@@ -203,8 +203,8 @@ pub fn key_protocols() {
 
 pub fn pointer_reports_at_the_pty() {
     let rt = Runtime::new(false);
-    // If 1003 is reset but 1002 remains set, only held motion is reported.
-    let capture = Capture::new(&rt, "\x1b[?1049;1007;1002;1003;1006h\x1b[?1003l");
+    // 1002 sends held motion but no hover; reported wheels take precedence over 1007.
+    let capture = Capture::new(&rt, "\x1b[?1049;1007;1002;1006h");
     let mouse = |action, button, x_px, modifiers, click_count| {
         let event = AnyoneMouseEvent {
             action,
