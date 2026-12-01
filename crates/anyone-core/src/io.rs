@@ -210,17 +210,9 @@ impl<'a> Driver<'a> {
                     access.pending = access.pending.saturating_sub(bytes as usize);
                 }
             }
-            Message::Lagged { uuid, .. } => {
-                // The daemon has detached this attachment. Until reattach
-                // is available, keep its final VT and stop accepting input.
-                if let Some(id) = self.remote.remove(&uuid) {
-                    if let Some(session) = self.sessions.get_mut(&id) {
-                        session.remote = None;
-                        session.disconnect(self.shared, id);
-                    }
-                    if let Some(socket) = &mut self.socket {
-                        socket.discard_input(uuid);
-                    }
+            Message::Lagged { uuid, .. } | Message::Detached { uuid } => {
+                if let Some(&id) = self.remote.get(&uuid) {
+                    self.disconnect_session(id);
                 }
             }
             Message::Exit { uuid, exit } => {
@@ -242,11 +234,20 @@ impl<'a> Driver<'a> {
         for (_, pending) in self.spawning.drain() {
             let _ = pending.reply.send(Err(Error::System));
         }
-        for (_, id) in self.remote.drain() {
-            if let Some(session) = self.sessions.get_mut(&id) {
-                session.remote = None;
-                session.disconnect(self.shared, id);
+        for id in mem::take(&mut self.remote).into_values() {
+            self.disconnect_session(id);
+        }
+    }
+
+    fn disconnect_session(&mut self, id: u64) {
+        if let Some(session) = self.sessions.get_mut(&id) {
+            if let Some(uuid) = session.remote.take() {
+                self.remote.remove(&uuid);
+                if let Some(socket) = &mut self.socket {
+                    socket.discard_input(uuid);
+                }
             }
+            session.disconnect(self.shared, id);
         }
     }
 
@@ -467,9 +468,8 @@ impl<'a> Driver<'a> {
             Command::Resize(id, size) => {
                 if let Some(s) = self.sessions.get_mut(&id) {
                     if s.resize(self.shared, id, size).is_err() {
-                        s.disconnect(self.shared, id);
-                    }
-                    if !s.write_closed
+                        self.disconnect_session(id);
+                    } else if !s.write_closed
                         && let Some(uuid) = s.remote
                     {
                         self.control(Request::Resize {

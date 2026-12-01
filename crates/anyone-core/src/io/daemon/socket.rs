@@ -20,9 +20,16 @@ pub(in crate::io) struct Socket {
     input: HashMap<Uuid, Input>,
     writers: VecDeque<Uuid>,
     sending: Vec<u8>,
-    sending_close: bool,
+    sending_kind: FrameKind,
     sent: usize,
     watching_write: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum FrameKind {
+    Control,
+    Close,
+    Input(Uuid),
 }
 
 #[derive(Default)]
@@ -49,7 +56,7 @@ impl Socket {
             input: HashMap::new(),
             writers: VecDeque::new(),
             sending: Vec::new(),
-            sending_close: false,
+            sending_kind: FrameKind::Control,
             sent: 0,
             watching_write: false,
         })
@@ -89,8 +96,8 @@ impl Socket {
         self.input.clear();
         self.writers.clear();
         // A frame already partially written must be finished before close.
-        if !self.sending_close && self.sent == 0 {
-            self.sending.clear();
+        if self.sending_kind != FrameKind::Close && self.sent == 0 {
+            self.clear_sending();
         }
         let fd = self.stream.as_raw_fd() as usize;
         if queue
@@ -112,7 +119,7 @@ impl Socket {
     }
 
     fn pending_close(&self) -> bool {
-        self.sending_close || !self.closes.is_empty()
+        self.sending_kind == FrameKind::Close || !self.closes.is_empty()
     }
 
     pub fn input(&mut self, uuid: Uuid, bytes: Vec<u8>) {
@@ -141,6 +148,11 @@ impl Socket {
     pub fn discard_input(&mut self, uuid: Uuid) {
         self.input.remove(&uuid);
         self.writers.retain(|&writer| writer != uuid);
+        // Completely unsent frames can be discarded, but a written prefix
+        // must be completed to keep the shared stream aligned.
+        if self.sent == 0 && self.sending_kind == FrameKind::Input(uuid) {
+            self.clear_sending();
+        }
     }
 
     pub fn send_round(&mut self, queue: &Queue, writable: bool) -> io::Result<()> {
@@ -184,9 +196,7 @@ impl Socket {
                     self.sent += n;
                     budget -= n;
                     if self.sent == self.sending.len() {
-                        self.sending.clear();
-                        self.sending_close = false;
-                        self.sent = 0;
+                        self.clear_sending();
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
@@ -197,10 +207,16 @@ impl Socket {
         Ok(())
     }
 
+    fn clear_sending(&mut self) {
+        self.sending.clear();
+        self.sending_kind = FrameKind::Control;
+        self.sent = 0;
+    }
+
     fn stage(&mut self) -> io::Result<bool> {
         if let Some(frame) = self.closes.pop_front() {
             self.sending = frame;
-            self.sending_close = true;
+            self.sending_kind = FrameKind::Close;
             return Ok(true);
         }
         if let Some(frame) = self.control.pop_front() {
@@ -235,6 +251,7 @@ impl Socket {
             bytes,
         }
         .encode()?;
+        self.sending_kind = FrameKind::Input(uuid);
         Ok(true)
     }
 }

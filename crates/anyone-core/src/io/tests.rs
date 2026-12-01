@@ -421,71 +421,92 @@ fn framed_input_preserves_order_and_returns_all_credit() {
 }
 
 #[test]
-fn lagged_retains_the_screen_and_only_disconnects_its_own_attachment() {
-    let shared = Shared {
-        queue: kqueue::Queue::new().unwrap(),
-        inbox: Mutex::default(),
-        atlas: Mutex::default(),
-    };
-    let mut driver = Driver::new(&shared, None, None);
-    let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    driver.socket = Some(Socket::new(stream, &shared.queue).unwrap());
-    let [slow, fast] = [1, 2].map(|id| {
-        let uuid = Uuid::new(uuid().unwrap()).unwrap();
-        driver.register(id, Session::new(Some(uuid), Arc::new(Mutex::new(screen()))));
-        driver.remote.insert(uuid, id);
-        driver.message(Message::Output {
-            uuid,
-            offset: 0,
-            bytes: b"retained".to_vec(),
+fn lagged_detached_and_failed_resize_isolate_only_the_affected_session() {
+    use std::io::Read;
+    for cause in 0..3 {
+        let shared = Shared {
+            queue: kqueue::Queue::new().unwrap(),
+            inbox: Mutex::default(),
+            atlas: Mutex::default(),
+        };
+        let mut driver = Driver::new(&shared, None, None);
+        let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        driver.socket = Some(Socket::new(stream, &shared.queue).unwrap());
+        let [slow, fast] = [1, 2].map(|id| {
+            let uuid = Uuid::new(uuid().unwrap()).unwrap();
+            driver.register(id, Session::new(Some(uuid), Arc::new(Mutex::new(screen()))));
+            driver.remote.insert(uuid, id);
+            driver.message(Message::Output {
+                uuid,
+                offset: 0,
+                bytes: b"retained".to_vec(),
+            });
+            uuid
         });
-        uuid
-    });
-    shared
-        .inbox
-        .lock()
-        .unwrap()
-        .sessions
-        .get_mut(&1)
-        .unwrap()
-        .pending = 4;
-    driver
-        .socket
-        .as_mut()
-        .unwrap()
-        .input(slow, b"test".to_vec());
-    driver.message(Message::Lagged { uuid: slow, at: 8 });
-    assert!(driver.socket.is_some() && !driver.remote.contains_key(&slow));
-    assert_eq!(driver.remote[&fast], 2);
-    let inbox = shared.inbox.lock().unwrap();
-    let access = &inbox.sessions[&1];
-    assert!(!access.writable);
-    assert_eq!(access.pending, 0);
-    assert!(inbox.sessions[&2].writable);
-    drop(inbox);
-
-    let (tx, rx) = mpsc::channel();
-    let session = driver.sessions.get_mut(&1).unwrap();
-    assert_eq!(
-        session
-            .screen
+        shared
+            .inbox
             .lock()
             .unwrap()
-            .screen_text()
+            .sessions
+            .get_mut(&1)
             .unwrap()
-            .trim_end(),
-        "retained"
-    );
-    session.tick(
-        1,
-        &move |id, event| {
-            if let Event::Summary(s) = event {
-                tx.send((id, s.exit, s.io_error)).unwrap();
-            }
-        },
-        Instant::now(),
-    );
-    assert_eq!(rx.try_recv(), Ok((1, Some(Exit::Unknown), true)));
+            .pending = 4;
+        driver
+            .socket
+            .as_mut()
+            .unwrap()
+            .input(slow, b"test".to_vec());
+        match cause {
+            0 => driver.message(Message::Lagged { uuid: slow, at: 8 }),
+            1 => driver.message(Message::Detached { uuid: slow }),
+            _ => driver.command(Command::Resize(1, Size { cols: 0, ..SIZE }), &|_, _| {}),
+        }
+        assert!(driver.socket.is_some() && !driver.remote.contains_key(&slow));
+        assert_eq!(driver.remote[&fast], 2);
+        let inbox = shared.inbox.lock().unwrap();
+        let access = &inbox.sessions[&1];
+        assert!(!access.writable);
+        assert_eq!(access.pending, 0);
+        assert!(inbox.sessions[&2].writable);
+        drop(inbox);
+
+        let (tx, rx) = mpsc::channel();
+        let session = driver.sessions.get_mut(&1).unwrap();
+        assert_eq!(
+            session
+                .screen
+                .lock()
+                .unwrap()
+                .screen_text()
+                .unwrap()
+                .trim_end(),
+            "retained"
+        );
+        session.tick(
+            1,
+            &move |id, event| {
+                if let Event::Summary(s) = event {
+                    tx.send((id, s.exit, s.io_error)).unwrap();
+                }
+            },
+            Instant::now(),
+        );
+        assert_eq!(rx.try_recv(), Ok((1, Some(Exit::Unknown), true)));
+        let socket = driver.socket.as_mut().unwrap();
+        socket.input(fast, b"ok".to_vec());
+        socket.send_round(&shared.queue, true).unwrap();
+        let expected = Request::Input {
+            request_id: 0,
+            uuid: fast,
+            bytes: b"ok".to_vec(),
+        }
+        .encode()
+        .unwrap();
+        let mut bytes = vec![0; expected.len()];
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+    }
 }
 
 #[test]
