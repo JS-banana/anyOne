@@ -1,5 +1,6 @@
 import AppKit
 import CAnyoneCore
+import CoreFoundation
 import Testing
 
 @testable import AnyOneApp
@@ -159,14 +160,14 @@ struct TerminalInputTests {
       cursor.rect(in: view.bounds, flipped: true) == NSRect(x: 25, y: 60, width: 8.5, height: 18))
   }
 
-  @Test func pasteRoutingUsesOnlyTheNamedTestPasteboard() throws {
+  @Test func pasteRoutingUsesOnlyTheNamedTestPasteboard() async throws {
     let board = NSPasteboard(name: .init("anyone-input-\(UUID().uuidString)"))
     defer { board.releaseGlobally() }
     let first = NSPasteboardItem()
     try #require(first.setData(Data([0]), forType: .png))
     board.clearContents()
     try #require(board.writeObjects([first]))
-    #expect(TerminalPaste.read(board) == .image)
+    #expect(TerminalPaste.read(board)?.fallback == .image)
     #expect(TerminalPaste.read(board, acceptsImage: false) == nil)
     TerminalKey.imagePaste.withEvent { event in
       #expect(event.key_code == 9 && event.modifiers == UInt16(ANYONE_MOD_CONTROL))
@@ -178,7 +179,7 @@ struct TerminalInputTests {
     try #require(mixed.setString("paste this", forType: .string))
     board.clearContents()
     try #require(board.writeObjects([mixed]))
-    #expect(TerminalPaste.read(board) == .text("paste this"))
+    #expect(TerminalPaste.read(board)?.fallback == .text("paste this"))
 
     let path1 = "/tmp/anyone 中文.png"
     let path2 = "/tmp/anyone 'other'"
@@ -188,8 +189,36 @@ struct TerminalInputTests {
     let other = URL(fileURLWithPath: path2) as NSURL
     board.clearContents()
     try #require(board.writeObjects([withFile, other]))
-    #expect(TerminalPaste.read(board) == .paths([path1, path2]))
-    #expect(TerminalPaste.read(board, acceptsImage: false) == .paths([path1, path2]))
+    let clipboard = try #require(TerminalPaste.read(board))
+    let drop = try #require(TerminalPaste.read(board, acceptsImage: false))
+    let resolved = await Task.detached { [clipboard.resolve(), drop.resolve()] }.value
+    #expect(resolved == [.paths([path1, path2]), .paths([path1, path2])])
+  }
+
+  @Test func clipboardAndDropResolveFileReferenceURLsOffMain() async throws {
+    let file = URL(filePath: "/private/tmp", directoryHint: .isDirectory)
+      .appending(path: "anyone-reference-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: file) }
+    try Data().write(to: file)
+    let path = file.path
+    // Same conversion as NSURL.fileReferenceURL(), but retain the raw CFURL:
+    // bridging its result to Swift URL on macOS 27 normalizes away the file ID.
+    let reference = try #require(CFURLCreateFileReferenceURL(nil, file as CFURL, nil))
+      .takeRetainedValue()
+    let raw = CFURLGetString(reference) as String
+    #expect(raw.hasPrefix("file:///.file/id="))
+    let board = NSPasteboard(name: .init("anyone-reference-\(UUID().uuidString)"))
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    try #require(board.setString(raw, forType: .fileURL))
+    let clipboard = try #require(TerminalPaste.read(board))
+    let drop = try #require(TerminalPaste.read(board, acceptsImage: false))
+    #expect(drop.fileURLs == [raw])
+    board.clearContents()  // Simulate a drag pasteboard going away.
+    let resolved = await Task.detached { [clipboard.resolve(), drop.resolve()] }.value
+    #expect(resolved == [.paths([path]), .paths([path])])
+    try FileManager.default.removeItem(at: file)
+    #expect(await Task.detached { drop.resolve() }.value == nil)
   }
 
   @Test func unsafePasteRetriesOnlyOnConfirmation() {

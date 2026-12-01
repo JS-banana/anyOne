@@ -9,23 +9,37 @@ enum TerminalPaste: Equatable, Sendable {
 
   static let dragTypes: [NSPasteboard.PasteboardType] = [.fileURL, .string]
 
-  static func read(_ board: NSPasteboard, acceptsImage: Bool = true) -> Self? {
-    let paths =
-      board.pasteboardItems?.compactMap { item -> String? in
-        guard let value = item.string(forType: .fileURL), let url = URL(string: value),
-          url.isFileURL, !url.path.isEmpty
-        else { return nil }
-        return url.path
-      } ?? []
-    if !paths.isEmpty { return .paths(paths) }
-    if let text = board.string(forType: .string) { return .text(text) }
-    // Leave the actual bytes on the clipboard for the program to read.
-    if acceptsImage,
+  struct Snapshot: Sendable {
+    let fileURLs: [String]
+    let fallback: TerminalPaste?
+
+    // File references can query the filesystem; only resolve on the paste queue.
+    func resolve() -> TerminalPaste? {
+      let paths = fileURLs.compactMap { raw -> String? in
+        guard let url = NSURL(string: raw), url.isFileURL else { return nil }
+        let path = url.isFileReferenceURL() ? url.filePathURL?.path : url.path
+        guard let path, !path.isEmpty else { return nil }
+        return path
+      }
+      return paths.isEmpty ? fallback : .paths(paths)
+    }
+  }
+
+  static func read(_ board: NSPasteboard, acceptsImage: Bool = true) -> Snapshot? {
+    let urls = board.pasteboardItems?.compactMap { $0.string(forType: .fileURL) } ?? []
+    let fallback: TerminalPaste?
+    if let text = board.string(forType: .string) {
+      fallback = .text(text)
+    } else if acceptsImage,
       board.types?.contains(where: { UTType($0.rawValue)?.conforms(to: .image) == true }) == true
     {
-      return .image
+      // Leave the actual bytes on the clipboard for the program to read.
+      fallback = .image
+    } else {
+      fallback = nil
     }
-    return nil
+    guard !urls.isEmpty || fallback != nil else { return nil }
+    return Snapshot(fileURLs: urls, fallback: fallback)
   }
 
   @MainActor

@@ -446,7 +446,7 @@ final class TerminalView: NSView {
       let board = NSPasteboard(name: .init(name))
       // Do not paste a replacement clipboard if it changed behind the queue.
       guard board.changeCount == changeCount else { return nil }
-      let payload = TerminalPaste.read(board)
+      let payload = TerminalPaste.read(board)?.resolve()
       return board.changeCount == changeCount ? payload : nil
     }
   }
@@ -459,12 +459,12 @@ final class TerminalView: NSView {
   }
 
   override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-    // A drag pasteboard is only valid during the drag, so capture its path
-    // strings/text before returning. File contents are never read here.
+    // The drag board expires after the drop. Capture strings now but resolve
+    // file references on the paste queue, never on AppKit's drag callback.
     guard inputSession != nil, sender.draggingSourceOperationMask.contains(.copy),
-      let payload = TerminalPaste.read(sender.draggingPasteboard, acceptsImage: false)
+      let snapshot = TerminalPaste.read(sender.draggingPasteboard, acceptsImage: false)
     else { return false }
-    submitPaste { payload }
+    submitPaste { snapshot.resolve() }
     return true
   }
 
