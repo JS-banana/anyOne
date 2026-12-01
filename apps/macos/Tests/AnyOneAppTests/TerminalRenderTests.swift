@@ -131,6 +131,58 @@ struct TerminalRenderTests {
     }.value
   }
 
+  @Test func preeditSuppressesTheBlockCursorAndUsesItsCellBackground() async throws {
+    try await Task.detached {
+      let fonts = TerminalFonts(scale: 2)
+      let grid = TerminalGrid(cols: 4, rows: 2)
+      let runtime = try TerminalRuntime()
+      let bytes = Data("\u{1b}[2;1H\u{1b}[48;2;34;50;68m  \u{1b}[0m\u{1b}[2;2H\u{1b}[2 q".utf8)
+      let id = try runtime.replay(bytes, grid: grid, metrics: fonts.metrics)
+      let renderer = try TerminalRenderer()
+      let normal = try renderer.image(runtime: runtime.raw, id: id, grid: grid, fonts: fonts)
+      let hidden = try renderer.image(
+        runtime: runtime.raw, id: id, grid: grid, fonts: fonts, suppressCursor: true)
+      let m = fonts.metrics
+      let x = m.inset.x + m.width
+      let y = m.inset.y + m.height
+      let a = try #require(normal.dataProvider?.data) as Data
+      let b = try #require(hidden.dataProvider?.data) as Data
+      for row in y..<(y + m.height) {
+        for col in x..<(x + m.width) {
+          let i = row * normal.bytesPerRow + col * 4
+          #expect(Array(b[i..<(i + 4)]) == [68, 50, 34, 255])
+          #expect(a[i..<(i + 4)] != b[i..<(i + 4)])
+        }
+      }
+
+      let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: TerminalRenderer.pixelFormat, width: normal.width, height: normal.height,
+        mipmapped: false)
+      descriptor.usage = .renderTarget
+      let texture = try #require(renderer.device.makeTexture(descriptor: descriptor))
+      let result = try renderer.draw(
+        runtime: runtime.raw, id: id, grid: grid, fonts: fonts,
+        focused: true, blinkPhase: false, suppressCursor: true, force: true
+      ) {
+        TerminalRenderer.Surface(texture: texture)
+      }
+      guard case .presented(let cursor) = result else {
+        Issue.record("Missing cursor geometry on the composed frame")
+        return
+      }
+      #expect(cursor.background == 0xff44_3222)
+      guard
+        case .idle(blinking: false) = try renderer.draw(
+          runtime: runtime.raw, id: id,
+          grid: grid, fonts: fonts, focused: true, blinkPhase: true, suppressCursor: true,
+          surface: { nil })
+      else {
+        Issue.record("The cursor must not blink during composition")
+        return
+      }
+    }.value
+  }
+
   @Test func glyphAtlasDistinguishesTextAndEmojiPresentation() async throws {
     try await Task.detached {
       let device = try #require(MTLCreateSystemDefaultDevice())

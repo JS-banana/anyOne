@@ -305,6 +305,30 @@ struct TerminalInputTests {
       cursor.rect(in: view.bounds, flipped: true) == NSRect(x: 25, y: 60, width: 8.5, height: 18))
   }
 
+  @Test func preeditShiftsLeftBeforeClippingAndKeepsItsCursorAnchor() throws {
+    let view = TerminalView(argv: [])
+    view.frame = NSRect(x: 0, y: 0, width: 300, height: 200)
+    let fonts = TerminalFonts(scale: 2)
+    let text = "zhong guo pin yin"
+    view.updateInputGeometry(geometry())
+    view.setMarkedText(
+      text, selectedRange: NSRange(location: 6, length: 3), replacementRange: notFound)
+    let overlay = try #require(view.subviews.first as? TerminalPreedit)
+    let width = overlay.frame.width
+    var frame = AnyoneFrame()
+    frame.cursor.x = 30
+    frame.cursor.y = 3
+    view.updateInputGeometry(TerminalCursorGeometry(frame: frame, metrics: fonts.metrics, scale: 2))
+    let anchor = view.firstRect(forCharacterRange: notFound, actualRange: nil)
+    #expect(overlay.frame.width == width)
+    #expect(overlay.frame.minX < anchor.minX && overlay.frame.contains(anchor))
+    #expect(overlay.frame.maxX == view.bounds.maxX)
+    view.setMarkedText(
+      String(repeating: text, count: 10), selectedRange: notFound, replacementRange: notFound)
+    #expect(overlay.frame.minX == view.bounds.minX && overlay.frame.width == view.bounds.width)
+    #expect(view.firstRect(forCharacterRange: notFound, actualRange: nil) == anchor)
+  }
+
   @Test func pasteRoutingUsesOnlyTheNamedTestPasteboard() async throws {
     let board = NSPasteboard(name: .init("anyone-input-\(UUID().uuidString)"))
     defer { board.releaseGlobally() }

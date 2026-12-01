@@ -101,7 +101,7 @@ private final class LiveTerminal: @unchecked Sendable {
 
   func draw(
     surface: @escaping @Sendable () -> TerminalRenderer.Surface?,
-    focused: Bool, blinkPhase: Bool, force: Bool,
+    focused: Bool, blinkPhase: Bool, suppressCursor: Bool, force: Bool,
     done: @escaping @MainActor @Sendable (TerminalRenderer.Outcome?) -> Void
   ) {
     queue.async {
@@ -111,7 +111,8 @@ private final class LiveTerminal: @unchecked Sendable {
           try s.renderer.configure(runtime: s.runtime.raw, fonts: s.fonts)
           result = try s.renderer.draw(
             runtime: s.runtime.raw, id: s.id, grid: s.grid, fonts: s.fonts,
-            focused: focused, blinkPhase: blinkPhase, force: force, surface: surface)
+            focused: focused, blinkPhase: blinkPhase, suppressCursor: suppressCursor,
+            force: force, surface: surface)
         } catch {
           result = nil
         }
@@ -160,7 +161,7 @@ final class TerminalView: NSView {
   private var pressedKeys: [UInt16: TerminalKey] = [:]
   private var marked = NSAttributedString(string: "")
   private var markedSelection = NSRange(location: 0, length: 0)
-  private let preedit = PreeditLabel(labelWithString: "")
+  private let preedit = TerminalPreedit(frame: .zero)
   private var cursor: TerminalCursorGeometry?
   private var inputFocused = false
   private var inputSession: TerminalInputSession?
@@ -179,8 +180,6 @@ final class TerminalView: NSView {
     wantsLayer = true
     registerForDraggedTypes(TerminalPaste.dragTypes)
     preedit.isHidden = true
-    preedit.drawsBackground = true
-    preedit.lineBreakMode = .byClipping
     addSubview(preedit)
   }
 
@@ -333,7 +332,7 @@ final class TerminalView: NSView {
     let source = DrawableSource(layer: metalLayer)
     worker.draw(
       surface: surface ?? { source.acquire() }, focused: inputFocused,
-      blinkPhase: phase % 2 == 0, force: force
+      blinkPhase: phase % 2 == 0, suppressCursor: hasMarkedText(), force: force
     ) {
       [weak self] result in
       self?.didDraw(result, phase: phase)
@@ -643,12 +642,14 @@ extension TerminalView: @preconcurrency NSTextInputClient {
     if text.isEmpty {
       clearMarkedText()
     } else {
+      let wasMarked = hasMarkedText()
       interpreting?.usedMarkedText = true
       marked = NSAttributedString(string: text)
       let start = min(max(0, selectedRange.location), marked.length)
       let count = min(max(0, selectedRange.length), marked.length - start)
       markedSelection = NSRange(location: start, length: count)
       updatePreedit()
+      if !wasMarked { wake() }  // Recompose without the terminal cursor.
     }
   }
 
@@ -660,6 +661,7 @@ extension TerminalView: @preconcurrency NSTextInputClient {
     marked = NSAttributedString(string: "")
     markedSelection = NSRange(location: 0, length: 0)
     preedit.isHidden = true
+    wake()  // Restore the terminal cursor even if no PTY output follows.
   }
 
   func insertText(_ string: Any, replacementRange: NSRange) {
@@ -712,20 +714,9 @@ extension TerminalView: @preconcurrency NSTextInputClient {
 
   private func updatePreedit() {
     guard let cursor else { return }
-    var rect = cursor.rect(in: bounds, flipped: isFlipped)
-    preedit.attributedStringValue = NSAttributedString(
-      string: marked.string,
-      attributes: [
-        .font: NSFont.monospacedSystemFont(ofSize: TerminalFonts.pointSize, weight: .regular),
-        .foregroundColor: Self.color(cursor.foreground),
-        .underlineStyle: NSUnderlineStyle.single.rawValue,
-      ])
-    preedit.backgroundColor = Self.color(cursor.background)
-    rect.size.width = min(
-      max(rect.width, ceil(preedit.attributedStringValue.size().width) + 4),
-      max(0, bounds.maxX - rect.minX))
-    preedit.frame = rect
-    preedit.isHidden = false
+    preedit.update(
+      marked.string, selection: markedSelection, cursor: cursor, in: bounds,
+      flipped: isFlipped)
     inputContext?.invalidateCharacterCoordinates()
   }
 
@@ -733,13 +724,4 @@ extension TerminalView: @preconcurrency NSTextInputClient {
     (value as? NSAttributedString)?.string ?? value as? String
   }
 
-  private static func color(_ rgba: UInt32) -> NSColor {
-    NSColor(
-      srgbRed: CGFloat(rgba & 255) / 255, green: CGFloat(rgba >> 8 & 255) / 255,
-      blue: CGFloat(rgba >> 16 & 255) / 255, alpha: 1)
-  }
-}
-
-private final class PreeditLabel: NSTextField {
-  override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

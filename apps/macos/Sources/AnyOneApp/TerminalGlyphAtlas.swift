@@ -54,24 +54,27 @@ struct CellMetrics: Equatable, Sendable {
 }
 
 struct TerminalFonts {
-  static let pointSize: CGFloat = 14
+  private static let pointSize: CGFloat = 14
   private let fonts: [CTFont]
   private let textFallbacks: [CTFont]
   let scale: CGFloat
   let metrics: CellMetrics
 
+  private static func monospaced(_ type: CTFontUIFontType, fallback: String) -> CTFont {
+    if let ui = CTFontCreateUIFontForLanguage(type, pointSize, nil),
+      let mono = CTFontCreateCopyWithSymbolicTraits(ui, 0, nil, .traitMonoSpace, .traitMonoSpace)
+    {
+      return mono
+    }
+    return CTFontCreateWithName(fallback as CFString, pointSize, nil)
+  }
+
+  static func regularFont() -> CTFont { monospaced(.system, fallback: "Menlo-Regular") }
+
   init(scale: CGFloat) {
     self.scale = scale
-    func monospaced(_ type: CTFontUIFontType, fallback: String) -> CTFont {
-      if let ui = CTFontCreateUIFontForLanguage(type, Self.pointSize, nil),
-        let mono = CTFontCreateCopyWithSymbolicTraits(ui, 0, nil, .traitMonoSpace, .traitMonoSpace)
-      {
-        return mono
-      }
-      return CTFontCreateWithName(fallback as CFString, Self.pointSize, nil)
-    }
-    let regular = monospaced(.system, fallback: "Menlo-Regular")
-    let bold = monospaced(.emphasizedSystem, fallback: "Menlo-Bold")
+    let regular = Self.regularFont()
+    let bold = Self.monospaced(.emphasizedSystem, fallback: "Menlo-Bold")
     func italic(_ font: CTFont) -> CTFont {
       CTFontCreateCopyWithSymbolicTraits(font, 0, nil, .italicTrait, .italicTrait) ?? font
     }

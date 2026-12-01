@@ -8,16 +8,30 @@ struct TerminalCursorGeometry: Equatable, Sendable {
   let cellFromTop: CGRect
   let foreground: UInt32
   let background: UInt32
+  let metrics: CellMetrics
+  let scale: CGFloat
 
-  init(frame: AnyoneFrame, metrics: CellMetrics, scale: CGFloat) {
+  init(
+    frame: AnyoneFrame, metrics: CellMetrics, scale: CGFloat,
+    cells: UnsafeBufferPointer<AnyoneRenderCell> = .init(start: nil, count: 0)
+  ) {
+    self.metrics = metrics
+    self.scale = scale
     let cursor = frame.cursor
     let col = cursor.wide_tail && cursor.x > 0 ? cursor.x - 1 : cursor.x
     cellFromTop = CGRect(
       x: CGFloat(metrics.inset.x + Int(col) * metrics.width) / scale,
       y: CGFloat(metrics.inset.y + Int(cursor.y) * metrics.height) / scale,
       width: CGFloat(metrics.width) / scale, height: CGFloat(metrics.height) / scale)
-    foreground = frame.foreground
-    background = frame.background
+    let index = Int(cursor.y) * Int(frame.cols) + Int(col)
+    let cell = col < frame.cols && cells.indices.contains(index) ? cells[index] : nil
+    foreground = cell?.foreground ?? frame.foreground
+    // The same alpha sentinel the Metal background pass uses.
+    if let cell, cell.background >> 24 != 0 {
+      background = cell.background
+    } else {
+      background = frame.background
+    }
   }
 
   func rect(in bounds: CGRect, flipped: Bool) -> CGRect {
@@ -146,7 +160,8 @@ final class TerminalRenderer {
 
   func draw(
     runtime: OpaquePointer, id: UInt64, grid: TerminalGrid, fonts: TerminalFonts,
-    focused: Bool, blinkPhase: Bool, force: Bool = false, surface: () -> Surface?
+    focused: Bool, blinkPhase: Bool, suppressCursor: Bool = false, force: Bool = false,
+    surface: () -> Surface?
   ) throws -> Outcome {
     guard atlas != nil else { throw TerminalRenderError.resource }
     let slot = ring[next]
@@ -202,21 +217,26 @@ final class TerminalRenderer {
     }
     guard let latest else { return .idle(blinking: false) }
     let info = latest.info
-    let blinking = focused && info.cursor.visible && info.cursor.blinking
-    let showCursor = info.cursor.visible && (!blinking || blinkPhase)
+    let cursorEnabled = info.cursor.visible && !suppressCursor
+    let blinking = focused && cursorEnabled && info.cursor.blinking
+    let showCursor = cursorEnabled && (!blinking || blinkPhase)
     pending = pending || force || paintedCursor != showCursor
     guard pending else { return .idle(blinking: blinking) }
     guard let target = surface() else { return .noSurface }
     let drawingSlot = ring[latest.slot]
     drawingSlot.available.wait()
     do {
+      let cells = UnsafeBufferPointer(
+        start: drawingSlot.cells!.contents().assumingMemoryBound(to: AnyoneRenderCell.self),
+        count: Int(info.cols) * Int(info.rows))
+      let cursor = TerminalCursorGeometry(
+        frame: info, metrics: fonts.metrics, scale: fonts.scale, cells: cells)
       let command = try encode(
         target, info: info, slot: drawingSlot, showCursor: showCursor, atlas: atlas!)
       lastCommand = command
       pending = false
       paintedCursor = showCursor
-      return .presented(
-        TerminalCursorGeometry(frame: info, metrics: fonts.metrics, scale: fonts.scale))
+      return .presented(cursor)
     } catch {
       drawingSlot.available.signal()
       throw error
@@ -280,9 +300,10 @@ final class TerminalRenderer {
     return command
   }
 
-  func image(runtime: OpaquePointer, id: UInt64, grid: TerminalGrid, fonts: TerminalFonts) throws
-    -> CGImage
-  {
+  func image(
+    runtime: OpaquePointer, id: UInt64, grid: TerminalGrid, fonts: TerminalFonts,
+    suppressCursor: Bool = false
+  ) throws -> CGImage {
     let metrics = fonts.metrics
     try configure(runtime: runtime, fonts: fonts)
     let size = metrics.surfaceSize(grid)
@@ -299,7 +320,7 @@ final class TerminalRenderer {
     func drawImage() throws -> Outcome {
       try draw(
         runtime: runtime, id: id, grid: grid, fonts: fonts, focused: false, blinkPhase: true,
-        force: true
+        suppressCursor: suppressCursor, force: true
       ) {
         Surface(texture: texture)
       }
