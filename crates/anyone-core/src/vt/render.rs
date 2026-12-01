@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 pub(crate) const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -40,8 +40,8 @@ pub struct AnyoneRenderCell {
     pub foreground: u32,
     pub background: u32,
     /// ANYONE_CELL_* bits; underline values: 0 none, 1 single, 2 double,
-    /// 3 curly, 4 dotted, 5 dashed. SELECTED uses the theme foreground as
-    /// background and theme background as foreground.
+    /// 3 curly, 4 dotted, 5 dashed. SELECTED uses the frame selection
+    /// background; the foreground is already corrected for low contrast.
     pub flags: u16,
     pub reserved: u16,
 }
@@ -76,6 +76,7 @@ pub struct AnyoneFrame {
     pub cursor: AnyoneRenderCursor,
     pub foreground: u32,
     pub background: u32,
+    pub selection_background: u32,
     pub generation: u64,
     /// Borrowed, along with each text, until the next render call for this
     /// ID, explicit session close, or runtime free, whichever occurs first.
@@ -223,6 +224,9 @@ struct Cursor {
     style: c_int,
 }
 
+// Host theme accent, alongside the foreground/background resolved by the VT.
+const SELECTION_BACKGROUND: u32 = u32::from_le_bytes([46, 67, 110, 255]);
+
 #[repr(C)]
 struct Colors {
     size: usize,
@@ -262,6 +266,22 @@ fn output<T>(value: &mut T) -> *mut c_void {
 }
 fn rgba([r, g, b]: [u8; 3]) -> u32 {
     u32::from_le_bytes([r, g, b, 255])
+}
+
+fn luminance(color: u32) -> f32 {
+    // Linearize sRGB once, without heap storage or powf in the cell loop.
+    static LINEAR: LazyLock<[f32; 256]> = LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let x = i as f32 / 255.0;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    let [r, g, b, _] = color.to_le_bytes();
+    0.2126 * LINEAR[r as usize] + 0.7152 * LINEAR[g as usize] + 0.0722 * LINEAR[b as usize]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -382,6 +402,7 @@ impl Render {
         out.cursor = key.cursor;
         out.foreground = key.fg;
         out.background = key.bg;
+        out.selection_background = SELECTION_BACKGROUND;
         out.generation = key.generation;
         if dirty == 0 && last == Some(key) {
             self.last = last;
@@ -432,7 +453,7 @@ impl Render {
                     }
                     if !selected.is_empty() {
                         // Engine ranges are cell-based but a wide glyph is
-                        // drawn in two cells. Do not invert half a glyph.
+                        // drawn in two cells. Do not highlight half a glyph.
                         let is_wide_tail = |col: usize| {
                             col > 0
                                 && col < width
@@ -441,8 +462,17 @@ impl Render {
                         };
                         selected.start -= usize::from(is_wide_tail(selected.start));
                         selected.end += usize::from(is_wide_tail(selected.end));
+                        let bg = luminance(SELECTION_BACKGROUND);
                         for cell in &mut cached[selected] {
                             cell.flags |= ANYONE_CELL_SELECTED;
+                            if cell.foreground != key.fg {
+                                let fg = luminance(cell.foreground);
+                                // A 2.25:1 floor catches dark/SGR 7 ink on the
+                                // selection blue without erasing bright ANSI red.
+                                if fg.max(bg) + 0.05 < 2.25 * (fg.min(bg) + 0.05) {
+                                    cell.foreground = key.fg;
+                                }
+                            }
                         }
                     }
                     if rebuild {

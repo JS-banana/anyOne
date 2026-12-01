@@ -11,7 +11,7 @@ struct Uniforms {
     uint2 cellSize, targetSize, origin;
     uint cols, slotsPerRow;
     uint2 cursor;
-    uint cursorStyle, cursorVisible, cursorColor, foreground, background;
+    uint cursorStyle, cursorVisible, cursorColor, selectionBackground, background;
     uint stroke, underlineY, strikeY, baselineY;
 };
 static_assert(sizeof(Uniforms) == 80, "Swift/Metal frame uniforms");
@@ -29,10 +29,27 @@ struct Vertex {
     uint cursorMode [[flat]];
     uint cursorOffset [[flat]];
     uint cursorWidth [[flat]];
+    uint cursorColor [[flat]];
 };
 
 float4 rgba(uint c) {
     return float4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24) / 255.0;
+}
+
+float luminance(uint color) {
+    float3 rgb = rgba(color).rgb;
+    float3 linear = select(rgb / 12.92, pow((rgb + 0.055) / 1.055, float3(2.4)), rgb > 0.04045);
+    return dot(linear, float3(0.2126, 0.7152, 0.0722));
+}
+
+uint contrastingColor(uint preferred, uint background, float minimum) {
+    float fg = luminance(preferred), bg = luminance(background);
+    if (max(fg, bg) + 0.05 >= minimum * (min(fg, bg) + 0.05)) return preferred;
+    return bg > 0.179 ? 0xff000000u : 0xffffffffu; // Whichever of black/white contrasts more.
+}
+
+uint cursorColor(bool isSelected, constant Uniforms &u) {
+    return isSelected ? contrastingColor(u.cursorColor, u.selectionBackground, 3.0) : u.cursorColor;
 }
 
 float4 position(uint2 xy, uint index, constant Uniforms &u) {
@@ -53,8 +70,9 @@ vertex Vertex terminalBackground(uint v [[vertex_id]], uint i [[instance_id]],
     uint2 xy = uint2(i % u.cols, i / u.cols);
     Vertex out = {};
     Cell c = cells[i];
-    uint bg = (c.flags & selected) ? u.foreground : c.background;
-    out.color = u.cursorStyle == 1 && cursorWidth(xy, u, cells) ? u.cursorColor : bg;
+    bool isSelected = c.flags & selected;
+    uint bg = isSelected ? u.selectionBackground : c.background;
+    out.color = u.cursorStyle == 1 && cursorWidth(xy, u, cells) ? cursorColor(isSelected, u) : bg;
     // A degenerate quad incurs no fragment work for default backgrounds.
     out.position = (out.color >> 24) ? position(xy, v, u) : float4(2, 2, 0, 1);
     return out;
@@ -79,14 +97,20 @@ vertex Vertex terminalGlyph(uint v [[vertex_id]], uint i [[instance_id]],
         out.flags = head.flags;
     }
     bool isSelected = c.flags & selected;
-    if (isSelected) out.color = u.background;
     uint span = cursorWidth(xy, u, cells);
     if (span) {
         out.cursorMode = u.cursorStyle + 1; // zero means no cursor
         out.cursorOffset = (xy.x - u.cursor.x) * u.cellSize.x;
         out.cursorWidth = span * u.cellSize.x;
-        if (u.cursorStyle == 1)
-            out.color = isSelected ? u.foreground : (c.background >> 24 ? c.background : u.background);
+        out.cursorColor = cursorColor(isSelected, u);
+        if (u.cursorStyle == 1) {
+            if (isSelected) {
+                out.color = contrastingColor(u.background, out.cursorColor, 4.5);
+                out.flags &= ~faint;
+            } else {
+                out.color = c.background >> 24 ? c.background : u.background;
+            }
+        }
     }
     if (out.flags & hidden) {
         out.glyph = 0;
@@ -107,7 +131,7 @@ fragment float4 terminalInk(Vertex in [[stage_in]], constant Uniforms &u [[buffe
     if ((in.cursorMode == 1 && cx < t) ||
         (in.cursorMode == 3 && p.y >= h - t) ||
         (in.cursorMode == 4 && (cx < t || cx + t >= in.cursorWidth || p.y < t || p.y >= h - t)))
-        return rgba(u.cursorColor);
+        return rgba(in.cursorColor);
 
     float4 fg = rgba(in.color);
     float opacity = (in.flags & faint) ? 0.55 : 1.0;

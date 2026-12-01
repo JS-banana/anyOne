@@ -236,8 +236,8 @@ typedef struct {
   uint32_t background;
   /**
    * ANYONE_CELL_* bits; underline values: 0 none, 1 single, 2 double,
-   * 3 curly, 4 dotted, 5 dashed. SELECTED uses the theme foreground as
-   * background and theme background as foreground.
+   * 3 curly, 4 dotted, 5 dashed. SELECTED uses the frame selection
+   * background; the foreground is already corrected for low contrast.
    */
   uint16_t flags;
   uint16_t reserved;
@@ -271,6 +271,7 @@ typedef struct {
   AnyoneRenderCursor cursor;
   uint32_t foreground;
   uint32_t background;
+  uint32_t selection_background;
   uint64_t generation;
   /**
    * Borrowed, along with each text, until the next render call for this

@@ -105,16 +105,79 @@ struct TerminalPointerTests {
         let i = (m.inset.y + row * m.height) * image.bytesPerRow + (m.inset.x + col * m.width) * 4
         return Array(pixels[i..<(i + 4)])
       }
-      #expect(pixel(col: 40, row: 2) == [0xe8, 0xd0, 0xb6, 0xff])  // selected blank
+      #expect(pixel(col: 40, row: 2) == [0x6e, 0x43, 0x2e, 0xff])  // selected blank
       #expect(pixel(col: 40, row: 3) == [0x32, 0x25, 0x18, 0xff])  // unselected blank
-      #expect(pixel(col: 0, row: 3) == [0x32, 0x25, 0x18, 0xff])  // selected full block ink
-      if let path = ProcessInfo.processInfo.environment["ANYONE_M1C2_PNG"] {
-        let destination = try #require(
-          CGImageDestinationCreateWithURL(
-            URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(destination, image, nil)
-        #expect(CGImageDestinationFinalize(destination))
+      #expect(pixel(col: 0, row: 3) == [0xe8, 0xd0, 0xb6, 0xff])  // selected full block ink
+      try writeSelectionFixture(image)
+    }.value
+  }
+
+  @Test func selectionKeepsSemanticColorsAndAllCursorShapesReadable() async throws {
+    try await Task.detached {
+      let fonts = TerminalFonts(scale: 2)
+      let m = fonts.metrics
+      let grid = TerminalGrid(cols: 42, rows: 6)
+      let runtime = try TerminalRuntime()
+      // Deliberately set OSC 12 to the selection blue to force the cursor fallback.
+      let contents =
+        "\u{1b}]10;#b6d0e8\u{7}\u{1b}]11;#182532\u{7}\u{1b}]12;#2e436e\u{7}"
+        + "anyOne — selection colors\r\n"
+        + "\u{1b}[38;2;255;0;0m█ - red\u{1b}[0m  \u{1b}[38;2;124;201;107m█ + green\u{1b}[0m  "
+        + "\u{1b}[38;2;69;27;121m█ dark\u{1b}[0m\r\n"
+        + "\u{1b}[7m█ Reverse video (SGR 7)\u{1b}[0m\r\n"
+        + "     M block cursor on selected text\u{1b}[4;6H\u{1b}[2 q"
+      let id = try runtime.replay(Data(contents.utf8), grid: grid, metrics: m)
+      let input = TerminalInputSession(runtime: runtime, id: id)
+      input.send(.selectAll)
+      let copied = try #require(input.selectionText())
+      #expect(copied.contains("block cursor"))
+      let renderer = try TerminalRenderer()
+      for style: UInt8 in 0...3 {
+        let image = try renderer.image(
+          runtime: runtime.raw, id: id, grid: grid, fonts: fonts,
+          cursorStyleOverride: style == 1 ? nil : style)
+        let pixels = try #require(image.dataProvider?.data) as Data
+        func pixel(_ col: Int, _ row: Int, x: Int = 0, y: Int = 0) -> [UInt8] {
+          let i =
+            (m.inset.y + row * m.height + y) * image.bytesPerRow
+            + (m.inset.x + col * m.width + x) * 4
+          return Array(pixels[i..<(i + 4)])
+        }
+        let fg: [UInt8] = [0xe8, 0xd0, 0xb6, 0xff]
+        let white: [UInt8] = [255, 255, 255, 255]
+        #expect(pixel(0, 1) == [0, 0, 255, 255])
+        #expect(pixel(9, 1) == [107, 201, 124, 255])
+        #expect(pixel(20, 1) == fg)  // Low-contrast explicit dark color.
+        #expect(pixel(0, 2) == fg)  // Low-contrast foreground resolved from SGR 7.
+        #expect(pixel(1, 2) == [0x6e, 0x43, 0x2e, 0xff])
+        let cursorInk = (0..<m.height).flatMap { y in
+          (0..<m.width).map { x in pixel(5, 3, x: x, y: y) }
+        }
+        #expect(cursorInk.contains(white))
+        if style == 1 {
+          #expect(pixel(5, 3) == white)
+          #expect(cursorInk.contains([0x32, 0x25, 0x18, 0xff]))
+          try writeSelectionFixture(image, name: "selection-colors-cursor.png")
+        } else {
+          #expect(cursorInk.contains(fg))
+          #expect(cursorInk.contains([0x6e, 0x43, 0x2e, 0xff]))
+          switch style {
+          case 0: #expect(pixel(5, 3, y: m.height / 2) == white)
+          case 2: #expect(pixel(5, 3, x: m.width / 2, y: m.height - 1) == white)
+          default: #expect(pixel(5, 3, x: m.width - 1, y: m.height / 2) == white)
+          }
+        }
       }
     }.value
   }
+}
+
+private func writeSelectionFixture(_ image: CGImage, name: String? = nil) throws {
+  guard let path = ProcessInfo.processInfo.environment["ANYONE_M1C2_PNG"] else { return }
+  var url = URL(fileURLWithPath: path)
+  if let name { url = url.deletingLastPathComponent().appendingPathComponent(name) }
+  let destination = try #require(
+    CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
+  CGImageDestinationAddImage(destination, image, nil)
+  #expect(CGImageDestinationFinalize(destination))
 }

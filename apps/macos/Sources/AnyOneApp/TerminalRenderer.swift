@@ -25,11 +25,10 @@ struct TerminalCursorGeometry: Equatable, Sendable {
       width: CGFloat(metrics.width) / scale, height: CGFloat(metrics.height) / scale)
     let index = Int(cursor.y) * Int(frame.cols) + Int(col)
     let cell = col < frame.cols && cells.indices.contains(index) ? cells[index] : nil
+    foreground = cell?.foreground ?? frame.foreground
     if let cell, cell.flags & UInt16(ANYONE_CELL_SELECTED) != 0 {
-      foreground = frame.background
-      background = frame.foreground
+      background = frame.selection_background
     } else {
-      foreground = cell?.foreground ?? frame.foreground
       background =
         cell.flatMap { $0.background >> 24 != 0 ? $0.background : nil } ?? frame.background
     }
@@ -71,7 +70,7 @@ final class TerminalRenderer {
     var cursorStyle: UInt32
     var cursorVisible: UInt32
     var cursorColor: UInt32
-    var foreground: UInt32
+    var selectionBackground: UInt32
     var background: UInt32
     var stroke: UInt32
     var underlineY: UInt32
@@ -163,7 +162,7 @@ final class TerminalRenderer {
   func draw(
     runtime: OpaquePointer, id: UInt64, grid: TerminalGrid, fonts: TerminalFonts,
     focused: Bool, blinkPhase: Bool, suppressCursor: Bool = false, force: Bool = false,
-    surface: () -> Surface?
+    cursorStyleOverride: UInt8? = nil, surface: () -> Surface?
   ) throws -> Outcome {
     guard atlas != nil else { throw TerminalRenderError.resource }
     let slot = ring[next]
@@ -218,7 +217,8 @@ final class TerminalRenderer {
       }
     }
     guard let latest else { return .idle(blinking: false) }
-    let info = latest.info
+    var info = latest.info
+    if let cursorStyleOverride { info.cursor.style = cursorStyleOverride }
     let cursorEnabled = info.cursor.visible && !suppressCursor
     let blinking = focused && cursorEnabled && info.cursor.blinking
     let showCursor = cursorEnabled && (!blinking || blinkPhase)
@@ -274,7 +274,8 @@ final class TerminalRenderer {
       cursor: SIMD2(
         UInt32(cursor.wide_tail && cursor.x > 0 ? cursor.x - 1 : cursor.x), UInt32(cursor.y)),
       cursorStyle: UInt32(cursor.style), cursorVisible: showCursor ? 1 : 0,
-      cursorColor: cursor.color, foreground: info.foreground, background: info.background,
+      cursorColor: cursor.color, selectionBackground: info.selection_background,
+      background: info.background,
       stroke: UInt32(metrics.stroke), underlineY: UInt32(metrics.underlineY),
       strikeY: UInt32(metrics.strikeY), baselineY: UInt32(metrics.height - metrics.baseline))
     let width = target.texture.width - 2 * metrics.inset.x
@@ -304,7 +305,8 @@ final class TerminalRenderer {
 
   func image(
     runtime: OpaquePointer, id: UInt64, grid: TerminalGrid, fonts: TerminalFonts,
-    suppressCursor: Bool = false
+    // The offscreen tests can exercise hollow-block rendering, which has no DECSCUSR code.
+    suppressCursor: Bool = false, cursorStyleOverride: UInt8? = nil
   ) throws -> CGImage {
     let metrics = fonts.metrics
     try configure(runtime: runtime, fonts: fonts)
@@ -322,7 +324,7 @@ final class TerminalRenderer {
     func drawImage() throws -> Outcome {
       try draw(
         runtime: runtime, id: id, grid: grid, fonts: fonts, focused: false, blinkPhase: true,
-        suppressCursor: suppressCursor, force: true
+        suppressCursor: suppressCursor, force: true, cursorStyleOverride: cursorStyleOverride
       ) {
         Surface(texture: texture)
       }
