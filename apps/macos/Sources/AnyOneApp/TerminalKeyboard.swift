@@ -26,18 +26,7 @@ extension TerminalKey {
     self.action = action
     keyCode = event.keyCode
     let flags = event.modifierFlags
-    var mods: UInt16 = 0
-    if flags.contains(.shift) { mods |= UInt16(ANYONE_MOD_SHIFT) }
-    if flags.contains(.control) { mods |= UInt16(ANYONE_MOD_CONTROL) }
-    if flags.contains(.option) {
-      mods |= UInt16(ANYONE_MOD_OPTION)
-      if flags.contains(Self.rightOption) && !flags.contains(Self.leftOption) {
-        mods |= UInt16(ANYONE_MOD_RIGHT_OPTION)
-      }
-    }
-    if flags.contains(.command) { mods |= UInt16(ANYONE_MOD_COMMAND) }
-    if flags.contains(.capsLock) { mods |= UInt16(ANYONE_MOD_CAPS_LOCK) }
-    modifiers = mods
+    modifiers = Self.encodeModifiers(flags)
     self.composing = composing
     if event.type == .flagsChanged {
       text = ""
@@ -52,6 +41,30 @@ extension TerminalKey {
       }
       unmodified = Self.printable(event.characters(byApplyingModifiers: []) ?? ignored.lowercased())
     }
+  }
+
+  private static func encodeModifiers(_ flags: NSEvent.ModifierFlags) -> UInt16 {
+    var mods: UInt16 = 0
+    if flags.contains(.shift) { mods |= UInt16(ANYONE_MOD_SHIFT) }
+    if flags.contains(.control) { mods |= UInt16(ANYONE_MOD_CONTROL) }
+    if flags.contains(.option) {
+      mods |= UInt16(ANYONE_MOD_OPTION)
+      if flags.contains(Self.rightOption) && !flags.contains(Self.leftOption) {
+        mods |= UInt16(ANYONE_MOD_RIGHT_OPTION)
+      }
+    }
+    if flags.contains(.command) { mods |= UInt16(ANYONE_MOD_COMMAND) }
+    if flags.contains(.capsLock) { mods |= UInt16(ANYONE_MOD_CAPS_LOCK) }
+    return mods
+  }
+
+  func released(with event: NSEvent? = nil) -> Self {
+    // Preserve the press's key identity if the layout changed. Command is
+    // App-only, and focus loss releases everything with no active modifiers.
+    let flags = event?.modifierFlags.subtracting(.command) ?? []
+    return Self(
+      action: UInt32(ANYONE_KEY_RELEASE), keyCode: keyCode,
+      modifiers: Self.encodeModifiers(flags), text: text, unmodified: unmodified, composing: false)
   }
 
   static func isPrintable(_ text: String) -> Bool {

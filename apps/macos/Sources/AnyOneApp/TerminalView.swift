@@ -157,7 +157,7 @@ final class TerminalView: NSView {
     var commits: [String] = []
   }
   private var interpreting: KeyInterpretation?
-  private var pressedKeys: Set<UInt16> = []
+  private var pressedKeys: [UInt16: TerminalKey] = [:]
   private var marked = NSAttributedString(string: "")
   private var markedSelection = NSRange(location: 0, length: 0)
   private let preedit = PreeditLabel(labelWithString: "")
@@ -540,8 +540,9 @@ final class TerminalView: NSView {
     guard focused != inputFocused else { return }
     inputFocused = focused
     if !focused {
-      discardComposition()
+      for key in pressedKeys.values { sendInput(.key(key.released())) }
       pressedKeys.removeAll(keepingCapacity: true)
+      discardComposition()
     }
     sendInput(.focus(focused))
     wake()
@@ -577,24 +578,31 @@ final class TerminalView: NSView {
   }
 
   private func forwardKeyDown(_ event: NSEvent, insertedText: String? = nil) {
-    let action = event.isARepeat ? UInt32(ANYONE_KEY_REPEAT) : UInt32(ANYONE_KEY_PRESS)
+    // A repeat after focus/composition changes can be the first event we see.
+    let repeated = event.isARepeat && pressedKeys[event.keyCode] != nil
+    let action = repeated ? UInt32(ANYONE_KEY_REPEAT) : UInt32(ANYONE_KEY_PRESS)
     let key = TerminalKey(event, action: action, insertedText: insertedText)
-    pressedKeys.insert(event.keyCode)
+    if !repeated { pressedKeys[key.keyCode] = key }
     sendInput(.key(key))
   }
 
-  override func keyUp(with event: NSEvent) {
-    guard pressedKeys.remove(event.keyCode) != nil, !event.modifierFlags.contains(.command) else {
-      return
-    }
+  override func keyUp(with event: NSEvent) { releaseKey(with: event) }
+
+  private func releaseKey(with event: NSEvent) {
+    guard let key = pressedKeys.removeValue(forKey: event.keyCode) else { return }
     // The encoder sees the current Kitty event-reporting flag on the IO thread.
-    sendInput(.key(TerminalKey(event, action: UInt32(ANYONE_KEY_RELEASE))))
+    sendInput(.key(key.released(with: event)))
   }
 
   override func flagsChanged(with event: NSEvent) {
-    guard !event.modifierFlags.contains(.command), let action = TerminalKey.modifierAction(event)
-    else { return }
-    sendInput(.key(TerminalKey(event, action: action, composing: hasMarkedText())))
+    guard let action = TerminalKey.modifierAction(event) else { return }
+    if action == UInt32(ANYONE_KEY_RELEASE) {
+      releaseKey(with: event)
+    } else if !event.modifierFlags.contains(.command), pressedKeys[event.keyCode] == nil {
+      let key = TerminalKey(event, action: action, composing: hasMarkedText())
+      pressedKeys[key.keyCode] = key
+      sendInput(.key(key))
+    }
   }
 }
 

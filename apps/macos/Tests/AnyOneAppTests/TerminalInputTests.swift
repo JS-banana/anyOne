@@ -88,11 +88,8 @@ struct TerminalInputTests {
       view.insertText(translated.characters ?? "", replacementRange: notFound)
     }
     view.keyUp(with: up)
-    #expect(
-      events == [
-        .key(.init(down, action: UInt32(ANYONE_KEY_PRESS), insertedText: "g")),
-        .key(.init(up, action: UInt32(ANYONE_KEY_RELEASE))),
-      ])
+    let pressed = TerminalKey(down, action: UInt32(ANYONE_KEY_PRESS), insertedText: "g")
+    #expect(events == [.key(pressed), .key(pressed.released(with: up))])
     events.removeAll()
     let ctrlA = try key(0, "\u{1}", ignoring: "a", modifiers: .control)
     view.handleKeyDown(ctrlA) { _ in
@@ -104,6 +101,58 @@ struct TerminalInputTests {
     }
     view.keyUp(with: try key(126, "\u{f700}", type: .keyUp))
     #expect(events.count == 1)
+  }
+
+  @Test func releasesPressedKeysAndModifiersEvenWithCommandHeld() throws {
+    let view = TerminalView(argv: [])
+    var events: [TerminalInputEvent] = []
+    view.sendInput = { events.append($0) }
+    let press = UInt32(ANYONE_KEY_PRESS)
+    let release = UInt32(ANYONE_KEY_RELEASE)
+    let leftShift: NSEvent.ModifierFlags = [.shift, .init(rawValue: 2)]
+    let up = try key(126, "\u{f700}")
+    view.handleKeyDown(up) { _ in }
+    let shift = try key(56, "", modifiers: leftShift, type: .flagsChanged)
+    view.flagsChanged(with: shift)
+    view.flagsChanged(with: try key(55, "", modifiers: [.command, leftShift], type: .flagsChanged))
+    view.flagsChanged(with: try key(56, "", modifiers: .command, type: .flagsChanged))
+    view.keyUp(with: try key(126, "\u{f700}", modifiers: .command, type: .keyUp))
+    #expect(
+      events == [
+        .key(.init(up, action: press)), .key(.init(shift, action: press)),
+        .key(
+          .init(
+            action: release, keyCode: 56, modifiers: 0, text: "", unmodified: "", composing: false)),
+        .key(
+          .init(
+            action: release, keyCode: 126, modifiers: 0, text: "", unmodified: "", composing: false)
+        ),
+      ])
+    // A modifier chord that started under Command did not send a PRESS.
+    view.flagsChanged(with: try key(56, "", modifiers: [.command, leftShift], type: .flagsChanged))
+    view.flagsChanged(with: try key(56, "", type: .flagsChanged))
+    #expect(events.count == 4)
+  }
+
+  @Test func focusLossReleasesHeldKeysBeforeReportingFocusOut() throws {
+    let view = TerminalView(argv: [])
+    var events: [TerminalInputEvent] = []
+    view.sendInput = { events.append($0) }
+    view.setInputFocused(true)
+    let arrow = try key(126, "\u{f700}")
+    view.handleKeyDown(arrow) { _ in }
+    let shift = try key(56, "", modifiers: .shift, type: .flagsChanged)
+    view.flagsChanged(with: shift)
+    events.removeAll()
+    view.setInputFocused(false)
+    view.keyUp(with: try key(126, "\u{f700}", type: .keyUp))
+    view.flagsChanged(with: try key(56, "", type: .flagsChanged))
+    let released = [arrow, shift].map {
+      TerminalInputEvent.key(TerminalKey($0, action: UInt32(ANYONE_KEY_PRESS)).released())
+    }
+    #expect(
+      events == released + [.focus(false)] || events == Array(released.reversed()) + [.focus(false)]
+    )
   }
 
   @Test func optionAsAltBypassesIMEUntilMarkedTextExists() throws {
