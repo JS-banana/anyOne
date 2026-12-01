@@ -389,7 +389,11 @@ final class TerminalView: NSView {
     failed = true
     stopInput()
     stopCallbacks()
-    if let worker { pasteQueue.async { worker.stop {} } }
+    if let worker {
+      pasteQueue.async { [weak self] in
+        worker.stop { self?.worker = nil }
+      }
+    }
     let label = NSTextField(labelWithString: "无法启动或渲染终端")
     label.translatesAutoresizingMaskIntoConstraints = false
     addSubview(label)
