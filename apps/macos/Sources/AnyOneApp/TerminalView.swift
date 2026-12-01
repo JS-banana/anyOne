@@ -159,7 +159,7 @@ final class TerminalView: NSView {
   private var interpreting: KeyInterpretation?
   private var pressedKeys: Set<UInt16> = []
   private var marked = NSAttributedString(string: "")
-  private var markedSelection = NSRange(location: NSNotFound, length: 0)
+  private var markedSelection = NSRange(location: 0, length: 0)
   private let preedit = PreeditLabel(labelWithString: "")
   private var cursor: TerminalCursorGeometry?
   private var inputFocused = false
@@ -415,7 +415,13 @@ final class TerminalView: NSView {
   private func stopInput() {
     inputSession = nil
     sendInput = { _ in }
-    unmarkText()
+    discardComposition()
+  }
+
+  private func discardComposition() {
+    guard hasMarkedText() else { return }
+    inputContext?.discardMarkedText()
+    clearMarkedText()
   }
 
   private func enqueueInput(_ work: @escaping @Sendable () -> Void) {
@@ -439,6 +445,7 @@ final class TerminalView: NSView {
 
   @objc func paste(_ sender: Any?) {
     guard inputSession != nil else { return }
+    discardComposition()
     let board = NSPasteboard.general
     let name = board.name.rawValue
     let changeCount = board.changeCount
@@ -464,6 +471,7 @@ final class TerminalView: NSView {
     guard inputSession != nil, sender.draggingSourceOperationMask.contains(.copy),
       let snapshot = TerminalPaste.read(sender.draggingPasteboard, acceptsImage: false)
     else { return false }
+    discardComposition()
     submitPaste { snapshot.resolve() }
     return true
   }
@@ -524,11 +532,17 @@ final class TerminalView: NSView {
   }
 
   private func updateInputFocus(firstResponder: Bool? = nil) {
-    let focused =
-      window?.isKeyWindow == true && (firstResponder ?? (window?.firstResponder === self))
+    setInputFocused(
+      window?.isKeyWindow == true && (firstResponder ?? (window?.firstResponder === self)))
+  }
+
+  func setInputFocused(_ focused: Bool) {
     guard focused != inputFocused else { return }
     inputFocused = focused
-    if !focused { pressedKeys.removeAll(keepingCapacity: true) }
+    if !focused {
+      discardComposition()
+      pressedKeys.removeAll(keepingCapacity: true)
+    }
     sendInput(.focus(focused))
     wake()
   }
@@ -599,25 +613,30 @@ extension TerminalView: @preconcurrency NSTextInputClient {
   func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
     guard let text = Self.inputString(string) else { return }
     if text.isEmpty {
-      unmarkText()
+      clearMarkedText()
     } else {
       interpreting?.usedMarkedText = true
       marked = NSAttributedString(string: text)
-      markedSelection = selectedRange
+      let start = min(max(0, selectedRange.location), marked.length)
+      let count = min(max(0, selectedRange.length), marked.length - start)
+      markedSelection = NSRange(location: start, length: count)
       updatePreedit()
     }
   }
 
-  func unmarkText() {
+  // Like Ghostty, unmarkText discards preedit; only insertText commits it.
+  func unmarkText() { clearMarkedText() }
+
+  private func clearMarkedText() {
     guard hasMarkedText() else { return }
     marked = NSAttributedString(string: "")
-    markedSelection = NSRange(location: NSNotFound, length: 0)
+    markedSelection = NSRange(location: 0, length: 0)
     preedit.isHidden = true
   }
 
   func insertText(_ string: Any, replacementRange: NSRange) {
     guard let text = Self.inputString(string) else { return }
-    unmarkText()
+    clearMarkedText()
     guard !text.isEmpty else { return }
     if interpreting != nil {
       interpreting?.commits.append(text)
@@ -634,13 +653,14 @@ extension TerminalView: @preconcurrency NSTextInputClient {
   func attributedSubstring(
     forProposedRange range: NSRange, actualRange: NSRangePointer?
   ) -> NSAttributedString? {
-    let found = hasMarkedText() && range.location < marked.length
-    let accepted =
-      found
-      ? NSRange(location: range.location, length: min(range.length, marked.length - range.location))
-      : NSRange(location: NSNotFound, length: 0)
+    guard range.location >= 0, range.location < marked.length, range.length >= 0 else {
+      actualRange?.pointee = NSRange(location: NSNotFound, length: 0)
+      return nil
+    }
+    let accepted = NSRange(
+      location: range.location, length: min(range.length, marked.length - range.location))
     actualRange?.pointee = accepted
-    return found ? marked.attributedSubstring(from: accepted) : nil
+    return marked.attributedSubstring(from: accepted)
   }
 
   func characterIndex(for point: NSPoint) -> Int { NSNotFound }

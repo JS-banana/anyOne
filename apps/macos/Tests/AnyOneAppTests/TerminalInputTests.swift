@@ -174,6 +174,49 @@ struct TerminalInputTests {
     #expect(events == [.text("中文")])
   }
 
+  @Test func markedTextClampsRangesAndDiscardsOnFocusLossAndStop() async {
+    let view = TerminalView(argv: [])
+    view.frame = NSRect(x: 0, y: 0, width: 300, height: 200)
+    view.updateInputGeometry(geometry())
+    #expect(view.selectedRange() == NSRange(location: 0, length: 0))
+    view.setInputFocused(true)
+    view.setMarkedText(
+      "中文", selectedRange: NSRange(location: -1, length: 99), replacementRange: notFound)
+    #expect(view.selectedRange() == NSRange(location: 0, length: 2))
+    for range in [NSRange(location: -1, length: 1), NSRange(location: 0, length: -1), notFound] {
+      var actual = NSRange(location: 0, length: 0)
+      #expect(view.attributedSubstring(forProposedRange: range, actualRange: &actual) == nil)
+      #expect(actual == notFound)
+    }
+    view.setMarkedText(
+      "中文", selectedRange: NSRange(location: 99, length: 5), replacementRange: notFound)
+    #expect(view.selectedRange() == NSRange(location: 2, length: 0))
+    #expect(view.preeditVisible)
+    view.setInputFocused(false)
+    #expect(!view.hasMarkedText() && !view.preeditVisible)
+    #expect(view.selectedRange() == NSRange(location: 0, length: 0))
+    view.setMarkedText("ni", selectedRange: notFound, replacementRange: notFound)
+    await withCheckedContinuation { continuation in view.stop { continuation.resume() } }
+    #expect(!view.hasMarkedText() && !view.preeditVisible)
+  }
+
+  @Test func composingKeysDoNotLeakAndCandidateClickCommits() throws {
+    let view = TerminalView(argv: [])
+    var events: [TerminalInputEvent] = []
+    view.sendInput = { events.append($0) }
+    view.setMarkedText(
+      "zhong", selectedRange: NSRange(location: 0, length: 0), replacementRange: notFound)
+    let keys: [(UInt16, String)] = [(51, "\u{7f}"), (126, "\u{f700}"), (18, "1")]
+    for (code, text) in keys {
+      view.handleKeyDown(try key(code, text)) { _ in }
+      view.keyUp(with: try key(code, text, type: .keyUp))
+    }
+    #expect(events.isEmpty)
+    view.insertText("中", replacementRange: notFound)  // No surrounding keyDown, e.g. a click.
+    #expect(events == [.text("中")])
+    #expect(!view.hasMarkedText())
+  }
+
   @Test func candidateAnchorIncludesInsetAndBackingScale() {
     let view = TerminalView(argv: [])
     view.frame = NSRect(x: 0, y: 0, width: 300, height: 200)
