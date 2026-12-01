@@ -33,11 +33,6 @@ pub(super) fn connect(
     let mut child: Option<launch::Child> = None;
     loop {
         attempt.slice()?;
-        if child.as_mut().is_some_and(|child| !child.running()) {
-            return Err(io::Error::other(
-                "anyoned exited during startup; see anyoned.start.log",
-            ));
-        }
         let binary = match UnixStream::connect(&path).and_then(|socket| handshake(socket, &attempt))
         {
             Ok(Handshake::Replace(pid)) if child.is_none() => {
@@ -47,10 +42,17 @@ pub(super) fn connect(
             }
             Ok(Handshake::Replace(_)) => return Err(invalid_handshake()),
             Ok(state) => {
-                attempt.slice()?;
+                attempt.check_stopping()?;
                 return Ok(state);
             }
             Err(error) if retry_start(&error) => {
+                // Our child may have lost anyoned.lock to a concurrent launch.
+                // Try the endpoint before treating that child's exit as failure.
+                if child.as_mut().is_some_and(|child| !child.running()) {
+                    return Err(io::Error::other(
+                        "anyoned exited during startup; see anyoned.start.log",
+                    ));
+                }
                 let Some(binary) = executable else {
                     return Err(error);
                 };
@@ -74,8 +76,10 @@ fn wait_for_exit(pid: libc::pid_t, attempt: &Attempt<'_>) -> io::Result<()> {
         if unsafe { libc::kill(pid, 0) } < 0 {
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
-                Some(libc::ESRCH) => return Ok(()),
-                Some(libc::EPERM | libc::EINTR) => (),
+                // Handshake verified the peer UID. A PID we can no longer
+                // probe can no longer be that daemon.
+                Some(libc::ESRCH | libc::EPERM) => return Ok(()),
+                Some(libc::EINTR) => (),
                 _ => return Err(error),
             }
         }
@@ -187,13 +191,18 @@ struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
-    fn slice(&self) -> io::Result<Duration> {
+    fn check_stopping(&self) -> io::Result<()> {
         if (self.stopping)() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "runtime stopping",
             ));
         }
+        Ok(())
+    }
+
+    fn slice(&self) -> io::Result<Duration> {
+        self.check_stopping()?;
         let time = self.deadline.saturating_duration_since(Instant::now());
         if time.is_zero() {
             Err(io::ErrorKind::TimedOut.into())
