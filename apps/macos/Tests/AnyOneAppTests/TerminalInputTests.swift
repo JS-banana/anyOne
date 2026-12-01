@@ -419,16 +419,20 @@ struct TerminalInputTests {
 
   @Test func runCwdOptionDoesNotConsumeChildArguments() throws {
     let args = ["/bin/sh", "-c", "pwd", "--cwd", "child-argument"]
-    let options = try #require(LaunchOptions(["--run", "--cwd", "/tmp/a repo"] + args))
+    let options = try LaunchOptions(["--run", "--cwd", "/tmp/a repo"] + args)
     guard case .run(let argv, let cwd) = options.mode else {
       Issue.record("Expected run")
       return
     }
     #expect(cwd == "/tmp/a repo" && argv == args)
-    let inferred = try #require(LaunchOptions(["--run"] + args))
+    let inferred = try LaunchOptions(["--run"] + args)
     guard case .run(let inferredArgs, let defaultCwd) = inferred.mode else { return }
     #expect(defaultCwd == nil && inferredArgs == args)
-    #expect(LaunchOptions(["--run", "--cwd", "relative", "/bin/sh"]) == nil)
-    #expect(LaunchOptions(["--run", "--cwd", "/tmp"]) == nil)
+    #expect(throws: LaunchOptions.InvalidArguments.self) {
+      try LaunchOptions(["--run", "--cwd", "relative", "/bin/sh"])
+    }
+    #expect(throws: LaunchOptions.InvalidArguments.self) {
+      try LaunchOptions(["--run", "--cwd", "/tmp"])
+    }
   }
 }

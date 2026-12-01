@@ -1,4 +1,5 @@
 import AppKit
+import CAnyoneCore
 import QuartzCore
 
 @MainActor
@@ -7,10 +8,18 @@ public enum AnyOneApplication {
     let args = CommandLine.arguments.dropFirst()
     let launchArgs = args.drop(while: { $0.hasPrefix("-psn_") })
     // Do not strip arguments belonging to the spawned program.
-    let options =
-      launchArgs.first == "--run"
-      ? LaunchOptions(Array(launchArgs)) : LaunchOptions(args.filter { !$0.hasPrefix("-psn_") })
-    guard let options else { exit(EX_USAGE) }
+    let options: LaunchOptions
+    do {
+      options = try LaunchOptions(
+        launchArgs.first == "--run" ? Array(launchArgs) : args.filter { !$0.hasPrefix("-psn_") })
+    } catch {
+      FileHandle.standardError.write(Data(error.diagnostic.utf8))
+      exit(EX_USAGE)
+    }
+    if case .sessions = options.mode {
+      Task { await printSessions() }
+      dispatchMain()  // No NSApplication, window or Dock entry for this mode.
+    }
     let app = NSApplication.shared
     let delegate = ApplicationDelegate(mode: options.mode)
     app.delegate = delegate
@@ -19,6 +28,49 @@ public enum AnyOneApplication {
     default: app.setActivationPolicy(.regular)
     }
     withExtendedLifetime(delegate) { app.run() }
+  }
+
+  private static func printSessions() async -> Never {
+    let result = await listSessions()
+    let status = await onUtility {
+      do {
+        let sessions = try result.get()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var json = try encoder.encode(sessions)
+        json.append(0x0a)
+        try FileHandle.standardOutput.write(contentsOf: json)
+        return EXIT_SUCCESS
+      } catch {
+        let reason =
+          switch error as? TerminalSessionError {
+          case .list(UInt32(AnyoneDaemonIncompatible.rawValue)): "守护进程版本不兼容"
+          case .list(let status): "无法列出会话（状态码 \(status)）"
+          default: "无法列出会话"
+          }
+        FileHandle.standardError.write(Data("anyOne: \(reason)\n".utf8))
+        return EXIT_FAILURE
+      }
+    }
+    exit(status)
+  }
+
+  private static func listSessions() async -> Result<[DaemonSessionInfo], TerminalSessionError> {
+    let (results, completion) = AsyncStream.makeStream(
+      of: Result<[DaemonSessionInfo], TerminalSessionError>.self,
+      bufferingPolicy: .bufferingOldest(1))
+    let runtime = await onUtility {
+      try? TerminalRuntime(events: TerminalEvents(sessions: { completion.yield($0) }))
+    }
+    guard let runtime else { return .failure(.runtime) }
+    defer { withExtendedLifetime(runtime) {} }
+    do {
+      try runtime.listSessions()
+    } catch {
+      return .failure(error as? TerminalSessionError ?? .runtime)
+    }
+    var iterator = results.makeAsyncIterator()
+    return await iterator.next() ?? .failure(.runtime)
   }
 }
 
@@ -37,8 +89,12 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillFinishLaunching(_ notification: Notification) {
-    if case .fixture = mode { return }
-    if case .run(let argv, let cwd) = mode { terminal = TerminalView(argv: argv, cwd: cwd) }
+    switch mode {
+    case .sessions, .fixture: return
+    case .run(let argv, let cwd): terminal = TerminalView(launch: .spawn(argv, cwd: cwd))
+    case .attach(let uuid): terminal = TerminalView(launch: .attach(uuid))
+    default: break
+    }
     // Submit the first window as early as AppKit allows; do not await the core.
     let size: NSSize
     if case .snapshot(_, let snapshotSize) = mode {
@@ -79,12 +135,20 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         if success { NSApp.terminate(nil) } else { exit(EXIT_FAILURE) }
       }
       return
+    case .sessions: return
     case .snapshot: break
-    case .window, .report, .run:
+    case .run, .attach:
+      NSApp.activate(ignoringOtherApps: true)
+      installMenu()
+      DispatchQueue.global(qos: .utility).async {
+        FileHandle.standardError.write(
+          Data("窗口已打开；如果没看到，按 ⌘Tab 切换到 anyOne\n".utf8))
+      }
+      return
+    case .window, .report:
       NSApp.activate()
       installMenu()
     }
-    if case .run = mode { return }
     Task { await loadEnvironment() }
   }
 
@@ -92,7 +156,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     guard let terminal else { return .terminateNow }
-    // Stop rendering and disconnect, including in --run; anyoned keeps the session.
+    // Stop rendering and disconnect; anyoned keeps the session.
     terminal.stop { NSApp.reply(toApplicationShouldTerminate: true) }
     return .terminateLater
   }
@@ -126,7 +190,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     mainWindow?.update(state)
 
     switch mode {
-    case .window, .run, .fixture: break
+    case .window, .run, .fixture, .sessions, .attach: break
     case .snapshot(let url, _):
       await save(mainWindow?.snapshot(), to: url)
     case .report(let url):

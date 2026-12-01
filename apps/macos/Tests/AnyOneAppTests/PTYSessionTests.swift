@@ -83,7 +83,7 @@ struct PTYSessionTests {
         #expect(events == nil)
       }
       terminal.start(
-        ["/usr/bin/true"], cwd: home.path,
+        .spawn(["/usr/bin/true"], cwd: home.path),
         size: TerminalSurfaceSize(width: 240, height: 100, scale: 1), visible: true,
         events: try #require(events), daemonURL: executable, atlasLimits: .standard
       ) { _ in }

@@ -7,20 +7,40 @@ struct LaunchOptions {
     case snapshot(URL, NSSize)
     case fixture(TerminalFixture)
     case run([String], cwd: String?)
+    case sessions
+    case attach(String)
   }
+
+  struct InvalidArguments: Error {
+    let reason: String
+    var diagnostic: String { "anyOne: \(reason)\n\(LaunchOptions.usage)\n" }
+  }
+
+  static let usage = #"""
+    用法：
+      anyOne [--startup-report <path>]
+      anyOne --snapshot-ui --out <png> [--size <width>x<height>]
+      anyOne --render-fixture <bytes> --cols <n> --rows <n> --out <png> [--scale <n>]
+      anyOne --run [--cwd <绝对路径>] <绝对程序路径> [参数…]
+      anyOne --sessions
+      anyOne --attach <uuid>
+    例如：anyOne --run "$(whence -p claude)"
+    """#
 
   let mode: Mode
 
-  init?(_ args: [String]) {
+  init(_ args: [String]) throws(InvalidArguments) {
     switch args.first {
     case nil:
       mode = .window
-    case "--startup-report" where args.count == 2:
-      guard !args[1].isEmpty else { return nil }
+    case "--startup-report":
+      guard args.count == 2, !args[1].isEmpty else {
+        throw InvalidArguments(reason: "--startup-report 需要一个输出路径")
+      }
       mode = .report(URL(filePath: args[1], directoryHint: .notDirectory))
     case "--snapshot-ui":
       guard args.count == 3 || args.count == 5, args[1] == "--out", !args[2].isEmpty else {
-        return nil
+        throw InvalidArguments(reason: "--snapshot-ui 需要 --out <png>，可附加 --size")
       }
       var size = NSSize(width: 1440, height: 900)
       if args.count == 5 {
@@ -28,7 +48,7 @@ struct LaunchOptions {
         guard args[3] == "--size", parts.count == 2,
           let width = Int(parts[0]), let height = Int(parts[1]),
           (1...4096).contains(width), (1...4096).contains(height)
-        else { return nil }
+        else { throw InvalidArguments(reason: "--size 需要 1 至 4096 的宽和高，格式为 widthxheight") }
         size = NSSize(width: width, height: height)
       }
       mode = .snapshot(URL(filePath: args[2], directoryHint: .notDirectory), size)
@@ -37,21 +57,40 @@ struct LaunchOptions {
       var cwd: String?
       if argv.first == "--cwd" {
         argv = argv.dropFirst()
-        guard let path = argv.first, path.hasPrefix("/") else { return nil }
+        guard let path = argv.first else { throw InvalidArguments(reason: "--cwd 缺少路径") }
+        guard path.hasPrefix("/") else {
+          throw InvalidArguments(reason: "工作目录必须是绝对路径，收到的是：\(path)")
+        }
         cwd = path
         argv = argv.dropFirst()
       }
-      guard argv.first?.hasPrefix("/") == true else { return nil }
+      guard let program = argv.first, !program.isEmpty else {
+        throw InvalidArguments(reason: "--run 缺少程序路径")
+      }
+      guard program.hasPrefix("/") else {
+        throw InvalidArguments(reason: "程序必须是绝对路径，收到的是：\(program)")
+      }
       mode = .run(Array(argv), cwd: cwd)
+    case "--sessions":
+      guard args.count == 1 else { throw InvalidArguments(reason: "--sessions 不接受参数") }
+      mode = .sessions
+    case "--attach":
+      guard args.count == 2 else { throw InvalidArguments(reason: "--attach 需要一个 UUID") }
+      guard args[1].utf8.count == 36, let uuid = UUID(uuidString: args[1]) else {
+        throw InvalidArguments(reason: "UUID 格式无效：\(args[1])")
+      }
+      mode = .attach(uuid.uuidString.lowercased())
     case "--render-fixture":
       guard args.count == 8 || args.count == 10, !args[1].isEmpty, !args[7].isEmpty,
         args[2] == "--cols", let cols = UInt16(args[3]), cols > 0,
         args[4] == "--rows", let rows = UInt16(args[5]), rows > 0, args[6] == "--out"
-      else { return nil }
+      else {
+        throw InvalidArguments(reason: "--render-fixture 需要输入路径、正数 --cols 和 --rows，以及 --out <png>")
+      }
       var scale = 2.0
       if args.count == 10 {
         guard args[8] == "--scale", let value = Double(args[9]), (1...4).contains(value) else {
-          return nil
+          throw InvalidArguments(reason: "--scale 必须是 1 至 4 的数值")
         }
         scale = value
       }
@@ -60,8 +99,8 @@ struct LaunchOptions {
           source: URL(filePath: args[1], directoryHint: .notDirectory),
           output: URL(filePath: args[7], directoryHint: .notDirectory),
           grid: TerminalGrid(cols: cols, rows: rows), scale: scale))
-    default:
-      return nil
+    case let argument?:
+      throw InvalidArguments(reason: "无法识别的参数：\(argument)")
     }
   }
 }

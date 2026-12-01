@@ -35,14 +35,17 @@ final class LiveTerminal: @unchecked Sendable {
     var fonts: TerminalFonts
     var grid: TerminalGrid
     var visible: Bool
+    let spawned: Bool
 
-    func close() { _ = anyone_session_close(runtime.raw, id) }
+    func close() {
+      if spawned { _ = anyone_session_close(runtime.raw, id) }
+    }
   }
   private let queue = DispatchQueue(
     label: "anyone.render", qos: .utility, autoreleaseFrequency: .workItem)
   private var state: State?
 
-  // The render queue may be blocked in spawn. Expose only that runtime so
+  // The render queue may be blocked in spawn or attach. Expose only that runtime so
   // stop can request cancellation without racing its ARC-owned handle.
   private struct Startup: Sendable {
     var stopping = false
@@ -58,13 +61,15 @@ final class LiveTerminal: @unchecked Sendable {
   }
 
   func start(
-    _ argv: [String], cwd: String?, size: TerminalSurfaceSize, visible: Bool,
+    _ launch: TerminalLaunch, size: TerminalSurfaceSize, visible: Bool,
     events: TerminalEvents, daemonURL: URL?,
     atlasLimits: TerminalRenderer.AtlasLimits,
-    done: @escaping @MainActor @Sendable (((any MTLDevice), TerminalInputSession)?) -> Void
+    done:
+      @escaping @MainActor @Sendable (Result<((any MTLDevice), TerminalInputSession), any Error>)
+      -> Void
   ) {
     queue.async {
-      let ready: ((any MTLDevice), TerminalInputSession)?
+      let ready: Result<((any MTLDevice), TerminalInputSession), any Error>
       do {
         let renderer = try TerminalRenderer(atlasLimits: atlasLimits)
         let fonts = TerminalFonts(scale: size.scale)
@@ -77,13 +82,23 @@ final class LiveTerminal: @unchecked Sendable {
         }
         guard mayStart else { throw TerminalSessionError.runtime }
         defer { self.startup.withLock { $0.runtime = nil } }
-        let id = try runtime.spawn(argv, cwd: cwd, grid: grid, metrics: fonts.metrics)
+        let id: UInt64
+        let spawned: Bool
+        switch launch {
+        case .spawn(let argv, let cwd):
+          id = try runtime.spawn(argv, cwd: cwd, grid: grid, metrics: fonts.metrics)
+          spawned = true
+        case .attach(let uuid):
+          id = try runtime.attach(uuid, grid: grid, metrics: fonts.metrics)
+          spawned = false
+        }
         if visible { _ = anyone_session_set_visible(runtime.raw, id, true) }
         self.state = State(
-          runtime: runtime, renderer: renderer, id: id, fonts: fonts, grid: grid, visible: visible)
-        ready = (renderer.device, TerminalInputSession(runtime: runtime, id: id))
+          runtime: runtime, renderer: renderer, id: id, fonts: fonts, grid: grid,
+          visible: visible, spawned: spawned)
+        ready = .success((renderer.device, TerminalInputSession(runtime: runtime, id: id)))
       } catch {
-        ready = nil
+        ready = .failure(error)
       }
       DispatchQueue.main.async { done(ready) }
     }
