@@ -164,7 +164,6 @@ impl Server {
         let mut deadline = Some(Instant::now());
         let mut idle_since = None;
         let mut orphan_poll = None;
-        let mut orphan_alive = false;
         let mut reads = Vec::new();
         let mut writes = Vec::new();
         let mut endpoint_retry = EndpointRetry::default();
@@ -233,26 +232,22 @@ impl Server {
                     return;
                 }
                 deadline = earlier(deadline, self.shutdown_reply.map(|(_, due)| due));
-            } else if self.clients.is_empty() {
-                let mut root_alive = false;
-                // No PROC notification for orphaned group members. Check
-                // only while such a group can keep an otherwise idle daemon alive.
+            } else if !self.clients.is_empty() || self.sessions.values().any(|s| !s.root_reaped()) {
+                // Clients or a live root already keep us alive. Wait for a
+                // disconnect or NOTE_EXIT instead of probing orphan groups.
+                idle_since = None;
+                orphan_poll = None;
+            } else {
                 if orphan_poll.is_none_or(|due| now >= due) {
-                    orphan_alive = false;
-                    for s in self.sessions.values_mut() {
-                        if !s.root_reaped() {
-                            root_alive = true;
-                        } else {
-                            orphan_alive |= s.alive();
-                        }
-                    }
-                    orphan_poll = orphan_alive.then(|| now + ORPHAN_POLL);
-                } else {
-                    root_alive = self.sessions.values().any(|s| !s.root_reaped());
+                    orphan_poll = self
+                        .sessions
+                        .values_mut()
+                        .any(Session::alive)
+                        .then(|| now + ORPHAN_POLL);
                 }
-                deadline = earlier(deadline, orphan_poll);
-                if root_alive || orphan_alive {
+                if orphan_poll.is_some() {
                     idle_since = None;
+                    deadline = earlier(deadline, orphan_poll);
                 } else {
                     let since = *idle_since.get_or_insert(now);
                     if now - since >= idle_timeout {
@@ -260,9 +255,6 @@ impl Server {
                     }
                     deadline = earlier(deadline, since.checked_add(idle_timeout));
                 }
-            } else {
-                idle_since = None;
-                orphan_poll = None;
             }
             if !self.stopping {
                 deadline = earlier(
