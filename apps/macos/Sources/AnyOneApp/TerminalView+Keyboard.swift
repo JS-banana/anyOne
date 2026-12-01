@@ -33,10 +33,10 @@ extension TerminalView {
         paste(nil)
         return true
       case "c":
-        copySelection()
+        copy(nil)
         return true
       case "a":
-        sendInput(.selectAll)
+        selectAll(nil)
         return true
       default: break
       }
@@ -62,6 +62,10 @@ extension TerminalView {
     updateInputFocus(firstResponder: false)
     return true
   }
+
+  @objc func copy(_ sender: Any?) { copySelection() }
+
+  @objc override func selectAll(_ sender: Any?) { sendInput(.selectAll) }
 
   func copySelection(
     to pasteboard: @escaping @MainActor @Sendable () -> NSPasteboard = { .general }

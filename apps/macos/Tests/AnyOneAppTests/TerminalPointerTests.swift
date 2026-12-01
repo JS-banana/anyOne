@@ -45,6 +45,17 @@ struct TerminalPointerTests {
     #expect(TerminalMouseMode(reporting: true, motion: true).cursorStyle == .arrow)
   }
 
+  @MainActor @Test func terminalEditActionsUseStandardResponderSelectors() {
+    let view = TerminalView(argv: [])
+    #expect(view.responds(to: NSSelectorFromString("copy:")))
+    #expect(view.responds(to: NSSelectorFromString("selectAll:")))
+    var sent: [TerminalInputEvent] = []
+    view.sendInput = { sent.append($0) }
+    view.selectAll(nil)
+    #expect(sent == [.selectAll])
+    view.copy(nil)  // No session: never resolves NSPasteboard.general.
+  }
+
   @MainActor @Test func copiesAfterSelectAllWithoutTouchingGeneralPasteboard() async throws {
     let (runtime, id) = try await Task.detached {
       let fonts = TerminalFonts(scale: 1)
