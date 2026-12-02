@@ -249,6 +249,51 @@ fn adopts_live_worktree_sessions_after_the_database_is_lost_or_rebuilt() {
 }
 
 #[test]
+fn a_socket_loss_is_not_an_exit_and_preserves_the_old_fingerprint() {
+    let temp = temp();
+    let f = Fixture::new(temp.path());
+    f.warm();
+    let listener = bind(&f.home);
+    let (drop_peer, disconnect) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION);
+        empty_list(&mut conn);
+        let Request::Spawn {
+            request_id, uuid, ..
+        } = request(&mut conn).unwrap()
+        else {
+            panic!("expected Spawn")
+        };
+        reply(
+            &mut conn,
+            Wire::Spawned {
+                request_id,
+                uuid,
+                pid: std::process::id() as i32,
+            },
+        );
+        disconnect.recv_timeout(WAIT).unwrap();
+    });
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let uuid = client.launch(&f.project, project, 1);
+    let live = row(&f.home, uuid);
+    drop_peer.send(()).unwrap();
+    peer.join().unwrap();
+    client.wait(|seen| matches!(seen, Seen::DaemonDisconnected));
+    let (snapshot, _, _) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+    let dormant = session(&snapshot, uuid).unwrap();
+    assert!(
+        dormant.core_id.is_none()
+            && dormant.last_exit_code.is_none()
+            && dormant.last_error.is_none()
+    );
+    assert_eq!(dormant.pid, live.pid);
+    assert_eq!(dormant.pid_started_at, live.started);
+}
+
+#[test]
 fn an_incompatible_list_preserves_live_rows_and_never_launches() {
     let temp = temp();
     let f = Fixture::new(temp.path());

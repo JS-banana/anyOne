@@ -114,6 +114,7 @@ enum Seen {
     Command(CommandId, Result<Outcome, Error>),
     Warning(Error),
     Rebuilt,
+    DaemonDisconnected,
     Dirty(u64, String),
     Detached(u64),
 }
@@ -141,6 +142,7 @@ impl Client {
                     Event::Command { request, result } => Seen::Command(request, result),
                     Event::Warning(error) => Seen::Warning(error),
                     Event::StoreRebuilt => Seen::Rebuilt,
+                    Event::DaemonDisconnected => Seen::DaemonDisconnected,
                     Event::Io {
                         id,
                         event: IoEvent::Dirty,
@@ -273,7 +275,13 @@ fn accepted(listener: UnixListener, version: u32) -> UnixStream {
 fn request(conn: &mut UnixStream) -> Option<Request> {
     let mut prefix = [0; 4];
     if let Err(error) = conn.read_exact(&mut prefix) {
-        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ),
+            "{error}"
+        );
         return None;
     }
     let mut bytes = vec![0; 4 + protocol::frame_len(prefix).unwrap()];
@@ -468,22 +476,19 @@ fn close_records_intent_before_the_wire_and_archives_after_exit() {
             },
         );
         while let Some(req) = request(&mut conn) {
-            match req {
-                Request::List { request_id } => reply(
-                    &mut conn,
-                    Wire::Sessions {
-                        request_id,
-                        sessions: vec![Remote {
-                            uuid,
-                            pid,
-                            size: SIZE,
-                            head: 0,
-                            tail: 0,
-                            exit: Some(Exit::Signal(libc::SIGHUP)),
-                            group_alive: false,
-                        }],
-                    },
-                ),
+            let response = match req {
+                Request::List { request_id } => Wire::Sessions {
+                    request_id,
+                    sessions: vec![Remote {
+                        uuid,
+                        pid,
+                        size: SIZE,
+                        head: 0,
+                        tail: 0,
+                        exit: Some(Exit::Signal(libc::SIGHUP)),
+                        group_alive: false,
+                    }],
+                },
                 Request::Close {
                     request_id,
                     uuid: closed,
@@ -493,9 +498,21 @@ fn close_records_intent_before_the_wire_and_archives_after_exit() {
                     uuid: closed,
                 } => {
                     assert_eq!(closed, uuid);
-                    reply(&mut conn, Wire::Ok { request_id });
+                    Wire::Ok { request_id }
                 }
                 _ => panic!("unexpected request during close"),
+            };
+            // The workspace may drop the socket before the last List/Detach
+            // reply; neither reply is required to finish the exit transaction.
+            if let Err(error) = conn.write_all(&response.encode().unwrap()) {
+                assert!(
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ),
+                    "{error}"
+                );
+                break;
             }
         }
     });
