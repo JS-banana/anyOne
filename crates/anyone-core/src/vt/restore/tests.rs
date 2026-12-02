@@ -118,27 +118,30 @@ fn restores_modes_keys_and_effects_on_both_screens() {
     }
 }
 
-#[test]
-fn omits_absent_status_fields_and_rejects_oversized_payloads() {
-    let mut src = Terminal::new(1, 1).unwrap();
-    src.write(b"\x1b[31mZ\x1b]7501;state=working:progress=0\x07");
-    let mut status = src.drain().status.unwrap().unwrap();
-    assert!(status.app.is_empty() && status.message.is_empty());
+fn set_title(terminal: &mut Terminal, raw: &str) {
     #[repr(C)]
     struct Text {
         ptr: *const u8,
         len: usize,
     }
-    let raw = "a\x07b\x1bc\u{202e}d";
     let title = Text {
         ptr: raw.as_ptr(),
         len: raw.len(),
     };
     // SAFETY: OPT_TITLE (10) copies the borrowed GhosttyString during this call.
     let result = unsafe {
-        crate::vt::ghostty_terminal_set(src.handle.as_ptr(), 10, ptr::from_ref(&title).cast())
+        crate::vt::ghostty_terminal_set(terminal.handle.as_ptr(), 10, ptr::from_ref(&title).cast())
     };
     assert_eq!(result, SUCCESS);
+}
+
+#[test]
+fn omits_absent_status_fields_and_rejects_oversized_payloads() {
+    let mut src = Terminal::new(1, 1).unwrap();
+    src.write(b"\x1b[31mZ\x1b]7501;state=working:progress=0\x07");
+    let mut status = src.drain().status.unwrap().unwrap();
+    assert!(status.app.is_empty() && status.message.is_empty());
+    set_title(&mut src, "a\x07b\x1bc\u{202e}d");
     let bytes = src.restore_bytes(Some(&status)).unwrap();
     assert!(bytes.ends_with(b"\x1b]2;abcd\x1b\\\x1b]7501;state=working:progress=0\x1b\\"));
     let mut dst = Terminal::new(1, 1).unwrap();
@@ -157,6 +160,72 @@ fn omits_absent_status_fields_and_rejects_oversized_payloads() {
     );
     let none = src.restore_bytes(None).unwrap();
     assert!(!none.windows(7).any(|w| w == b"\x1b]7501;"));
+}
+
+#[test]
+fn restore_size_preflight_includes_osc_delimiters() {
+    let mut terminal = Terminal::new(1, 1).unwrap();
+    let overhead = terminal.restore_bytes(None).unwrap().len() + b"\x1b]2;\x1b\\".len();
+    let mut title = "x".repeat(MAX_RESTORE - overhead);
+    set_title(&mut terminal, &title);
+    assert_eq!(terminal.restore_bytes(None).unwrap().len(), MAX_RESTORE);
+    title.push('x');
+    set_title(&mut terminal, &title);
+    assert_eq!(terminal.restore_bytes(None), Err(RestoreError::TooLarge));
+
+    let header = b"\x1b]7501;state=working";
+    for (app, message, encoded_field) in [("abc", "", ":app=abc"), ("", "abc", ":msg=YWJj")] {
+        let status = ProgramStatus {
+            state: 1,
+            kind: 0,
+            progress: -1,
+            app: app.into(),
+            message: message.into(),
+        };
+        let padding = MAX_RESTORE - header.len() - encoded_field.len() - ST.len();
+        let mut exact = vec![0; padding];
+        append_status(&mut exact, &status).unwrap();
+        assert_eq!(exact.len(), MAX_RESTORE);
+        let mut too_long = vec![0; padding + 1];
+        assert_eq!(
+            append_status(&mut too_long, &status),
+            Err(RestoreError::TooLarge)
+        );
+        assert_eq!(
+            &too_long[padding + 1..],
+            header,
+            "overflowing field was copied"
+        );
+    }
+}
+
+#[test]
+fn restore_progress_requires_a_busy_state_and_percentage() {
+    for (state, progress, expected) in [
+        (0, 42, false),
+        (2, 42, false),
+        (4, 42, false),
+        (1, -1, false),
+        (3, 101, false),
+        (1, 0, true),
+        (3, 100, true),
+    ] {
+        let status = ProgramStatus {
+            state,
+            kind: 0,
+            progress,
+            app: String::new(),
+            message: String::new(),
+        };
+        let mut bytes = Vec::new();
+        append_status(&mut bytes, &status).unwrap();
+        let field = b":progress=";
+        assert_eq!(
+            bytes.windows(field.len()).any(|w| w == field),
+            expected,
+            "state {state}, progress {progress}"
+        );
+    }
 }
 
 #[test]

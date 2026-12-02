@@ -42,10 +42,9 @@ impl Terminal {
         };
         bytes.extend_from_slice(&[0x1b, b'[', b'0' + steady - u8::from(blinking), b' ', b'q']);
         if let Some(title) = self.title().filter(|title| !title.is_empty()) {
-            if title.len() > MAX_RESTORE.saturating_sub(bytes.len()) {
-                return Err(RestoreError::TooLarge);
-            }
-            bytes.extend_from_slice(b"\x1b]2;");
+            let prefix = b"\x1b]2;";
+            check_room(&bytes, prefix.len() + title.len() + ST.len())?;
+            bytes.extend_from_slice(prefix);
             bytes.extend_from_slice(title.as_bytes());
             bytes.extend_from_slice(ST);
         }
@@ -82,6 +81,12 @@ impl Terminal {
     }
 }
 
+fn check_room(bytes: &[u8], additional: usize) -> Result<(), RestoreError> {
+    (bytes.len().saturating_add(additional) <= MAX_RESTORE)
+        .then_some(())
+        .ok_or(RestoreError::TooLarge)
+}
+
 fn append_status(bytes: &mut Vec<u8>, status: &ProgramStatus) -> Result<(), RestoreError> {
     let state = match status.state {
         0 => "idle",
@@ -95,10 +100,9 @@ fn append_status(bytes: &mut Vec<u8>, status: &ProgramStatus) -> Result<(), Rest
     bytes.extend_from_slice(state.as_bytes());
     if !status.app.is_empty() {
         // The engine validated this protocol field before delivering it.
-        if status.app.len() > MAX_RESTORE.saturating_sub(bytes.len()) {
-            return Err(RestoreError::TooLarge);
-        }
-        bytes.extend_from_slice(b":app=");
+        let prefix = b":app=";
+        check_room(bytes, prefix.len() + status.app.len() + ST.len())?;
+        bytes.extend_from_slice(prefix);
         bytes.extend_from_slice(status.app.as_bytes());
     }
     let kind = match (status.state, status.kind) {
@@ -111,17 +115,17 @@ fn append_status(bytes: &mut Vec<u8>, status: &ProgramStatus) -> Result<(), Rest
         bytes.extend_from_slice(b":kind=");
         bytes.extend_from_slice(kind.as_bytes());
     }
-    if status.progress >= 0 {
+    if matches!(status.state, 1 | 3) && (0..=100).contains(&status.progress) {
         write!(bytes, ":progress={}", status.progress).map_err(|_| RestoreError::Engine)?;
     }
     if !status.message.is_empty() {
-        bytes.extend_from_slice(b":msg=");
+        let prefix = b":msg=";
         let encoded_len = status.message.len().div_ceil(3).saturating_mul(4);
-        if encoded_len > MAX_RESTORE.saturating_sub(bytes.len()) {
-            return Err(RestoreError::TooLarge);
-        }
+        check_room(bytes, encoded_len.saturating_add(prefix.len() + ST.len()))?;
+        bytes.extend_from_slice(prefix);
         append_base64(bytes, status.message.as_bytes());
     }
+    check_room(bytes, ST.len())?;
     bytes.extend_from_slice(ST);
     Ok(())
 }
