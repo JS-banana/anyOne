@@ -2,7 +2,7 @@
 use crate::protocol::MAX_DATA;
 use std::io;
 
-pub const CAPACITY: usize = 4 * 1024 * 1024;
+pub const CAPACITY: usize = 1024 * 1024;
 const BLOCK: usize = MAX_DATA;
 
 pub struct Ring {
