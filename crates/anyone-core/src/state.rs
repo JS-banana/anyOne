@@ -1,0 +1,200 @@
+//! Application-wide workspace. The state thread is the only SQLite owner.
+
+use crate::{io, store};
+pub use crate::{
+    io::{Error as RuntimeError, Event as IoEvent, Runtime, Summary},
+    vt::{
+        Notification, ProgramStatus,
+        input::KeyEvent,
+        pointer::{MouseMode, Scroll},
+    },
+};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, Condvar, Mutex, mpsc},
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+
+#[derive(Debug)]
+pub enum Error {
+    System(std::io::ErrorKind),
+    Store(store::Error),
+    Runtime(RuntimeError),
+    Stopped,
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::System(error.kind())
+    }
+}
+
+impl From<store::Error> for Error {
+    fn from(error: store::Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+pub enum Event<'a> {
+    Io { id: u64, event: IoEvent<'a> },
+    Warning(Error),
+}
+
+type Events = dyn for<'a> Fn(Event<'a>) + Send + Sync;
+
+enum Message {
+    RuntimeFailed,
+}
+
+#[derive(Default)]
+struct Inbox {
+    queue: VecDeque<Message>,
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct Mailbox {
+    inbox: Mutex<Inbox>,
+    ready: Condvar,
+}
+
+impl Mailbox {
+    fn send(&self, message: Message) -> Result<(), Error> {
+        let mut inbox = self.inbox.lock().unwrap();
+        if inbox.stopped {
+            return Err(Error::Stopped);
+        }
+        inbox.queue.push_back(message);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn receive(&self, deadline: Option<Instant>) -> Result<Option<Message>, Error> {
+        let mut inbox = self.inbox.lock().unwrap();
+        loop {
+            if inbox.stopped {
+                return Err(Error::Stopped);
+            }
+            let remaining = deadline.map(|due| due.saturating_duration_since(Instant::now()));
+            if remaining.is_some_and(|delay| delay.is_zero()) {
+                return Ok(None);
+            }
+            if let Some(message) = inbox.queue.pop_front() {
+                return Ok(Some(message));
+            }
+            inbox = if let Some(remaining) = remaining {
+                self.ready.wait_timeout(inbox, remaining).unwrap().0
+            } else {
+                self.ready.wait(inbox).unwrap()
+            };
+        }
+    }
+
+    fn stop(&self) {
+        let mut inbox = self.inbox.lock().unwrap();
+        inbox.stopped = true;
+        inbox.queue.clear();
+        self.ready.notify_one();
+    }
+}
+
+pub struct Workspace {
+    runtime: Arc<Runtime>,
+    mailbox: Arc<Mailbox>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Workspace {
+    /// Blocking setup: call off the UI thread. The callback runs on either
+    /// `anyone-io` (original IO events) or `anyone-state` and must not block.
+    pub fn open(
+        home: PathBuf,
+        anyoned_path: Option<PathBuf>,
+        events: impl for<'a> Fn(Event<'a>) + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        let events: Arc<Events> = Arc::new(events);
+        let mailbox = Arc::<Mailbox>::default();
+        let (ready, started) = mpsc::sync_channel(1);
+        let worker = Arc::clone(&mailbox);
+        let thread = thread::Builder::new()
+            .name("anyone-state".into())
+            .spawn(move || {
+                let result = (|| {
+                    io::utility_qos()?;
+                    let store = store::Store::open_at(&home)?.0;
+                    let inbox = Arc::clone(&worker);
+                    let forward = Arc::clone(&events);
+                    let runtime = Runtime::start(
+                        Box::new(move |id, event| {
+                            if matches!(event, IoEvent::RuntimeFailed) {
+                                let _ = inbox.send(Message::RuntimeFailed);
+                            }
+                            forward(Event::Io { id, event });
+                        }),
+                        anyoned_path,
+                        Some(home),
+                    )?;
+                    Ok((store, Arc::new(runtime)))
+                })();
+                let (_store, runtime) = match result {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                let end = Shutdown(&worker, &runtime);
+                if ready.send(Ok(Arc::clone(&runtime))).is_ok() {
+                    while worker.receive(None).is_ok() {
+                        events(Event::Warning(Error::Runtime(RuntimeError::System)));
+                    }
+                }
+                drop(end);
+            })?;
+        match started.recv().unwrap_or(Err(Error::Stopped)) {
+            Ok(runtime) => Ok(Self {
+                runtime,
+                mailbox,
+                thread: Some(thread),
+            }),
+            Err(error) => {
+                let _ = thread.join();
+                Err(error)
+            }
+        }
+    }
+
+    /// Handle for input and rendering; workspace lifecycle belongs to `Workspace`.
+    pub fn runtime(&self) -> Arc<Runtime> {
+        Arc::clone(&self.runtime)
+    }
+
+    /// Disconnect only; any explicit daemon closes already queued can finish.
+    /// When called from a callback, requests shutdown without joining itself.
+    pub fn close(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.mailbox.stop();
+            self.runtime.request_stop();
+            if !self.runtime.on_worker() && thread.thread().id() != thread::current().id() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct Shutdown<'a>(&'a Mailbox, &'a Runtime);
+
+impl Drop for Shutdown<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+        let _ = self.1.shutdown();
+    }
+}

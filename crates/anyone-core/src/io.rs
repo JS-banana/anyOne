@@ -26,7 +26,8 @@ use runtime::{
     Access, AttachReply, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, Screen, Shared,
     SpawnReply,
 };
-pub(crate) use runtime::{Error, Event, PASTE_TEXT_LIMIT, Runtime, Spawn, Spawned, WRITE_LIMIT};
+pub use runtime::{Error, Event, Runtime, Summary};
+pub(crate) use runtime::{PASTE_TEXT_LIMIT, Spawn, Spawned, WRITE_LIMIT, utility_qos};
 use session::{Catchup, DeferredInput, Redraw, Replay, Session};
 use std::{
     collections::{HashMap, HashSet, VecDeque},

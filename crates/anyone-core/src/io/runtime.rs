@@ -30,8 +30,16 @@ unsafe extern "C" {
     fn pthread_set_qos_class_self_np(class: u32, relative_priority: c_int) -> c_int;
 }
 
+pub(crate) fn utility_qos() -> io::Result<()> {
+    // SAFETY: set QoS for this thread only, with a valid priority.
+    match unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) } {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code)),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Error {
+pub enum Error {
     Invalid,
     Unknown,
     QueueFull,
@@ -55,9 +63,9 @@ pub(crate) struct Spawned {
     pub uuid: [u8; 36],
 }
 
-#[derive(Default)]
-#[cfg_attr(test, derive(Clone, Debug))]
-pub(crate) struct Summary {
+#[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug))]
+pub struct Summary {
     pub status: Option<ProgramStatus>,
     pub title: String,
     pub bells: u32,
@@ -71,7 +79,7 @@ pub(crate) struct Summary {
     pub io_error: bool,
 }
 
-pub(crate) enum Event<'a> {
+pub enum Event<'a> {
     Dirty,
     MouseMode(MouseMode),
     Summary(&'a Summary),
@@ -165,18 +173,18 @@ impl Input {
     }
 }
 
-pub(crate) struct Runtime {
+pub struct Runtime {
     pub(super) shared: Arc<Shared>,
     pub(super) id: ThreadId,
     pub(super) thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
 }
 
 impl Runtime {
-    pub fn new(callback: Box<Callback>, executable: Option<PathBuf>) -> io::Result<Self> {
+    pub(crate) fn new(callback: Box<Callback>, executable: Option<PathBuf>) -> io::Result<Self> {
         Self::start(callback, executable, None)
     }
 
-    pub(super) fn start(
+    pub(crate) fn start(
         callback: Box<Callback>,
         executable: Option<PathBuf>,
         home: Option<PathBuf>,
@@ -194,22 +202,20 @@ impl Runtime {
         let thread = thread::Builder::new()
             .name("anyone-io".into())
             .spawn(move || {
-                // SAFETY: set QoS for this thread only, with a valid priority.
-                let code = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
-                let _ = ready.send(code);
-                let result = if code == 0 {
-                    match catch_unwind(AssertUnwindSafe(|| {
-                        Driver::new(&worker, executable, home).run(&*callback)
-                    })) {
-                        Ok(result) => result,
-                        Err(payload) => {
-                            // Dropping a custom panic payload could panic again.
-                            mem::forget(payload);
-                            Err(io::Error::other("IO worker panicked"))
-                        }
+                if let Err(error) = utility_qos() {
+                    let _ = ready.send(Err(error));
+                    return Ok(());
+                }
+                let _ = ready.send(Ok(()));
+                let result = match catch_unwind(AssertUnwindSafe(|| {
+                    Driver::new(&worker, executable, home).run(&*callback)
+                })) {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        // Dropping a custom panic payload could panic again.
+                        mem::forget(payload);
+                        Err(io::Error::other("IO worker panicked"))
                     }
-                } else {
-                    Err(io::Error::from_raw_os_error(code))
                 };
                 {
                     // Stop accepting work and disconnect synchronous callers,
@@ -222,8 +228,7 @@ impl Runtime {
                 }
                 // On startup failure no runtime was created. Otherwise report
                 // the failure once, without retrying if the callback panics.
-                if code == 0
-                    && result.is_err()
+                if result.is_err()
                     && let Err(payload) =
                         catch_unwind(AssertUnwindSafe(|| callback(0, Event::RuntimeFailed)))
                 {
@@ -232,26 +237,27 @@ impl Runtime {
                 result
             })?;
         match started.recv() {
-            Ok(0) => Ok(Self {
+            Ok(Ok(())) => Ok(Self {
                 shared,
                 id: thread.thread().id(),
                 thread: Mutex::new(Some(thread)),
             }),
-            code => {
+            Ok(Err(error)) => {
                 let _ = thread.join();
-                Err(code.map_or_else(
-                    |_| io::Error::other("IO worker stopped"),
-                    io::Error::from_raw_os_error,
-                ))
+                Err(error)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(io::Error::other("IO worker stopped"))
             }
         }
     }
 
-    fn on_worker(&self) -> bool {
+    pub(crate) fn on_worker(&self) -> bool {
         thread::current().id() == self.id
     }
 
-    pub fn spawn(&self, spec: Spawn) -> Result<Spawned, Error> {
+    pub(crate) fn spawn(&self, spec: Spawn) -> Result<Spawned, Error> {
         if self.on_worker() {
             return Err(Error::WouldBlock);
         }
