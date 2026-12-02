@@ -357,11 +357,11 @@ impl Runtime {
             let motion =
                 matches!(&pointer, Pointer::Mouse(event) if event.action == ANYONE_MOUSE_MOTION);
             if (motion && inbox.commands.len() >= MOTION_QUEUE_LIMIT)
-                || reserve > WRITE_LIMIT - access.pending
+                || reserve > WRITE_LIMIT.saturating_sub(access.pending)
             {
                 return Err(Error::QueueFull);
             }
-            access.pending += reserve;
+            access.pending = access.pending.saturating_add(reserve);
             inbox
                 .commands
                 .push_back(Command::Pointer(id, pointer, reserve));
@@ -388,11 +388,11 @@ impl Runtime {
             if !access.writable {
                 return Err(Error::NotRunning);
             }
-            if reserve > WRITE_LIMIT - access.pending {
+            if reserve > WRITE_LIMIT.saturating_sub(access.pending) {
                 return Err(Error::QueueFull);
             }
             if reserve != 0 {
-                access.pending += reserve;
+                access.pending = access.pending.saturating_add(reserve);
                 inbox.commands.push_back(cmd);
             }
             Ok(())

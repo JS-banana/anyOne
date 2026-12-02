@@ -95,7 +95,7 @@ fn shutdown_finishes_a_partially_written_input_before_explicit_close() {
     assert_eq!(
         recv_request(&mut peer),
         Request::Input {
-            request_id: 0,
+            request_id: FIRST_INPUT_REQUEST,
             uuid,
             bytes: b"in-flight".to_vec()
         }
@@ -124,7 +124,7 @@ fn discarding_input_drops_a_staged_frame_without_a_written_prefix() {
     assert_eq!(
         recv_request(&mut peer),
         Request::Input {
-            request_id: 0,
+            request_id: FIRST_INPUT_REQUEST + 1,
             uuid: survivor,
             bytes: b"keep".to_vec()
         }

@@ -522,7 +522,7 @@ fn bad_offset_detached_and_failed_resize_isolate_only_the_affected_session() {
         socket.input(fast, b"ok".to_vec());
         socket.send_round(&shared.queue, true).unwrap();
         let expected = Request::Input {
-            request_id: 0,
+            request_id: FIRST_INPUT_REQUEST,
             uuid: fast,
             bytes: b"ok".to_vec(),
         }

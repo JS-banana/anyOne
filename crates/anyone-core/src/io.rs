@@ -21,7 +21,7 @@ use crate::{
     },
 };
 use anyoned::protocol::{ErrorCode, Message, Request, Size, Uuid};
-use daemon::{Handshake, Socket};
+use daemon::{FIRST_INPUT_REQUEST, Handshake, Socket};
 use runtime::{
     Access, AttachReply, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, Screen, Shared,
     SpawnReply,
@@ -115,7 +115,11 @@ impl<'a> Driver<'a> {
     }
 
     fn request_id(&mut self) -> Result<u32, Error> {
-        u32::try_from(self.allocate_id()?).map_err(|_| Error::System)
+        let id = self.allocate_id()?;
+        if id >= u64::from(FIRST_INPUT_REQUEST) {
+            return Err(Error::System);
+        }
+        Ok(id as u32)
     }
 
     fn terminal(size: Size) -> Result<Terminal, Error> {
@@ -591,6 +595,16 @@ impl<'a> Driver<'a> {
             Message::Error {
                 request_id, code, ..
             } => {
+                if request_id >= FIRST_INPUT_REQUEST {
+                    if let Some((uuid, released)) = self
+                        .socket
+                        .as_mut()
+                        .and_then(|s| s.reject_input(request_id))
+                    {
+                        self.release_input(uuid, released);
+                    }
+                    return;
+                }
                 self.redraw_reply(request_id, false);
                 if self.listing.remove(&request_id) {
                     let error = request_error(code);
@@ -617,11 +631,9 @@ impl<'a> Driver<'a> {
                 bytes,
             } => self.output(uuid, offset, &bytes, callback),
             Message::InputFlushed { uuid, bytes } => {
-                if let Some(&id) = self.remote.get(&uuid)
-                    && let Some(access) = self.shared.inbox.lock().unwrap().sessions.get_mut(&id)
-                    && access.writable
-                {
-                    access.pending = access.pending.saturating_sub(bytes as usize);
+                if let Some(socket) = &mut self.socket {
+                    let released = socket.acknowledge_input(uuid, bytes as usize);
+                    self.release_input(uuid, released);
                 }
             }
             Message::Lagged { uuid, at } => self.lagged(uuid, at),
@@ -642,11 +654,21 @@ impl<'a> Driver<'a> {
                     }
                     session.exited(self.shared, id, exit);
                     if let Some(socket) = &mut self.socket {
-                        socket.discard_input(uuid);
+                        socket.forget_input(uuid);
                     }
                 }
             }
             _ => (),
+        }
+    }
+
+    fn release_input(&self, uuid: Uuid, bytes: usize) {
+        if bytes != 0
+            && let Some(&id) = self.remote.get(&uuid)
+            && let Some(access) = self.shared.inbox.lock().unwrap().sessions.get_mut(&id)
+            && access.writable
+        {
+            access.pending = access.pending.saturating_sub(bytes);
         }
     }
 

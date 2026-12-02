@@ -331,6 +331,96 @@ fn lagged_replaces_screen_and_reattaches_both_during_replay_and_live() {
 }
 
 #[test]
+fn stale_input_credits_do_not_release_new_attachment_reservations() {
+    let uuid = test_uuid();
+    let home = temp();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (mut driver, mut peer) = driver(&shared, home.path());
+    let callback: &Callback = &|_, _| {};
+    let id = inject_attach(&mut driver, &mut peer, SIZE, 0, callback);
+    let pending = || shared.inbox.lock().unwrap().sessions[&id].pending;
+    let reserve = |bytes| {
+        shared
+            .inbox
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(&id)
+            .unwrap()
+            .pending += bytes
+    };
+    let ack = |driver: &mut Driver<'_>, bytes| {
+        driver.message(Message::InputFlushed { uuid, bytes }, callback)
+    };
+
+    reserve(64 + 32);
+    let [_, rejected] = [64, 32].map(|len| {
+        driver.write(id, vec![b'x'; len]);
+        flush(&mut driver);
+        let Request::Input {
+            request_id, bytes, ..
+        } = request(&mut peer)
+        else {
+            panic!("expected input")
+        };
+        assert_eq!(bytes.len(), len);
+        request_id
+    });
+    driver.message(Message::Lagged { uuid, at: 0 }, callback);
+    flush(&mut driver);
+    let Request::Attach { request_id, .. } = request(&mut peer) else {
+        panic!("expected reattach")
+    };
+    ack(&mut driver, 4); // Also consumes old credits while the UUID is unlinked.
+    driver.message(
+        Message::Attached {
+            request_id,
+            uuid,
+            pid: 42,
+            size: SIZE,
+            start: 0,
+            end: 0,
+            truncated: false,
+            restore: vec![],
+            exit: None,
+        },
+        callback,
+    );
+    assert_eq!(pending(), 0);
+
+    reserve(KEY_RESERVATION);
+    ack(&mut driver, 16); // Arrives after reservation, before encoding.
+    assert_eq!(pending(), KEY_RESERVATION);
+    driver.input(id, Input::Key(shift_enter()));
+    flush(&mut driver);
+    let Request::Input { bytes, .. } = request(&mut peer) else {
+        panic!("expected encoded key")
+    };
+    assert_eq!(bytes, b"\x1b[27;2;13~");
+    assert_eq!(pending(), bytes.len());
+
+    driver.message(
+        Message::Error {
+            request_id: rejected,
+            code: ErrorCode::Busy,
+            message: String::new(),
+        },
+        callback,
+    );
+    ack(&mut driver, 20); // Old credits still cannot release a fully-sent new frame.
+    assert_eq!(pending(), bytes.len());
+    reserve(KEY_RESERVATION);
+    ack(&mut driver, 24 + bytes.len() as u32); // One frame can acknowledge both attachments.
+    assert_eq!(pending(), KEY_RESERVATION);
+    ack(&mut driver, 100); // No complete input frames remain.
+    assert_eq!(pending(), KEY_RESERVATION);
+}
+
+#[test]
 fn failed_reattach_disconnects_and_detached_after_exit_is_ignored() {
     let uuid = test_uuid();
     for failed in [false, true] {

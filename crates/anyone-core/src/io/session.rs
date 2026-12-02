@@ -232,7 +232,7 @@ impl Session {
         });
         let len = bytes.as_ref().map_or(0, Vec::len);
         if let Some(access) = shared.inbox.lock().unwrap().sessions.get_mut(&id) {
-            access.pending -= reserved - len;
+            access.pending = access.pending.saturating_sub(reserved.saturating_sub(len));
         }
         bytes
     }
@@ -256,9 +256,9 @@ impl Session {
             for reply in effects.replies.drain(..) {
                 if let Some(access) = inbox.sessions.get_mut(&id)
                     && access.writable
-                    && reply.len() <= WRITE_LIMIT - access.pending
+                    && reply.len() <= WRITE_LIMIT.saturating_sub(access.pending)
                 {
-                    access.pending += reply.len();
+                    access.pending = access.pending.saturating_add(reply.len());
                     inbox.commands.push_back(Command::Write(id, reply));
                 } else {
                     self.summary.dropped_replies = self.summary.dropped_replies.saturating_add(1);
