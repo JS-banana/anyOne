@@ -160,36 +160,86 @@ fn omits_absent_status_fields_and_rejects_oversized_payloads() {
 }
 
 #[test]
+fn restore_before_first_frame_keeps_no_renderer_and_draws_all_rows() {
+    use crate::vt::{AnyoneFrame, AnyoneRenderResult, Atlas};
+    use std::mem::MaybeUninit;
+
+    let mut terminal = Terminal::new(3, 2).unwrap();
+    terminal.write(b"ABC\r\nDEF");
+    terminal.restore_bytes(None).unwrap();
+    assert!(terminal.render.is_none());
+
+    let mut atlas = Atlas::default();
+    atlas.reset(32, 32);
+    let mut cells = [MaybeUninit::uninit(); 6];
+    let mut frame = AnyoneFrame::default();
+    assert_eq!(
+        terminal.render_frame(&mut atlas, &mut cells, &mut frame),
+        AnyoneRenderResult::AnyoneDrawn
+    );
+    assert_eq!(frame.missing_count, 6);
+    for (cell, expected) in cells.iter().zip(b"ABCDEF") {
+        // SAFETY: a drawn frame initializes every cell and lends the glyph
+        // payloads until the next frame or atlas reset; neither has occurred.
+        let text = unsafe {
+            let slot = cell.assume_init_ref().slot;
+            let glyphs = std::slice::from_raw_parts(frame.missing, frame.missing_count);
+            let glyph = glyphs.iter().find(|glyph| glyph.slot == slot).unwrap();
+            std::slice::from_raw_parts(glyph.text.ptr, glyph.text.len)
+        };
+        assert_eq!(text, &[*expected]);
+    }
+}
+
+#[test]
 #[ignore = "release mode-snapshot benchmark on a 200×50 alternate screen"]
 fn bench_restore() {
     use std::{hint::black_box, time::Instant};
 
-    let mut t = Terminal::new(200, 50).unwrap();
-    t.write(b"\x1b[?1049h\x1b[=5;1u\x1b[?2004h\x1b[?1006h\x1b[6 q\x1b]2;benchmark\x07\x1b]7501;state=working:app=bench:progress=23\x07");
-    let status = t.drain().status.unwrap().unwrap();
-    let mut repaint = b"\x1b[H\x1b[31m".to_vec();
-    for row in 0..50 {
-        if row != 0 {
-            repaint.extend_from_slice(b"\r\n");
+    use crate::vt::{AnyoneFrame, AnyoneRenderResult, Atlas};
+    use std::mem::MaybeUninit;
+
+    let repaints = [b'x', b'y'].map(|ch| {
+        let mut paint = b"\x1b[H\x1b[31m".to_vec();
+        for row in 0..50 {
+            if row != 0 {
+                paint.extend_from_slice(b"\r\n");
+            }
+            paint.extend_from_slice(&[ch; 199]);
         }
-        repaint.extend_from_slice(&[b'x'; 199]);
+        paint
+    });
+    for (has_rendered, label) in [(true, "previously visible"), (false, "never visible")] {
+        let mut t = Terminal::new(200, 50).unwrap();
+        t.write(b"\x1b[?1049h\x1b[=5;1u\x1b[?2004h\x1b[?1006h\x1b[6 q\x1b]2;benchmark\x07\x1b]7501;state=working:app=bench:progress=23\x07");
+        let status = t.drain().status.unwrap().unwrap();
+        t.write(&repaints[1]);
+        if has_rendered {
+            let mut atlas = Atlas::default();
+            atlas.reset(32, 32);
+            let mut cells = vec![MaybeUninit::uninit(); 200 * 50];
+            assert_eq!(
+                t.render_frame(&mut atlas, &mut cells, &mut AnyoneFrame::default()),
+                AnyoneRenderResult::AnyoneDrawn
+            );
+        }
+        let size = t.restore_bytes(Some(&status)).unwrap().len();
+        let mut samples = Vec::with_capacity(2000);
+        for i in 0..2000 {
+            t.write(&repaints[i % 2]); // Change every row, but time only the snapshot.
+            let start = Instant::now();
+            let bytes = black_box(t.restore_bytes(Some(&status)).unwrap());
+            samples.push(start.elapsed());
+            assert_eq!(bytes.len(), size);
+        }
+        assert_eq!(t.render.is_some(), has_rendered);
+        samples.sort_unstable();
+        let micros = |p: usize| samples[(p * samples.len()).div_ceil(100) - 1].as_secs_f64() * 1e6;
+        println!(
+            "restore ({label}): {} samples, alternate 200×50 with all rows dirty, {size} bytes; P50={:.2} µs, P99={:.2} µs",
+            samples.len(),
+            micros(50),
+            micros(99)
+        );
     }
-    t.write(&repaint);
-    let size = t.restore_bytes(Some(&status)).unwrap().len();
-    let mut samples = Vec::with_capacity(2000);
-    for _ in 0..2000 {
-        t.write(&repaint); // Make every row dirty, but time only the snapshot.
-        let start = Instant::now();
-        let bytes = black_box(t.restore_bytes(Some(&status)).unwrap());
-        samples.push(start.elapsed());
-        assert_eq!(bytes.len(), size);
-    }
-    samples.sort_unstable();
-    let micros = |p: usize| samples[(p * samples.len()).div_ceil(100) - 1].as_secs_f64() * 1e6;
-    println!(
-        "restore: {} samples, alternate 200×50 with all rows dirty, {size} bytes; P50={:.2} µs, P99={:.2} µs",
-        samples.len(),
-        micros(50),
-        micros(99)
-    );
 }
