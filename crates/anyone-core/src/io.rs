@@ -39,6 +39,8 @@ use std::{
 
 const IO_BUDGET: usize = 64 * 1024;
 const REDRAW_DELAY: Duration = Duration::from_millis(25);
+// Like fire-and-forget ID 0, but reserved for Restore so its errors can be counted.
+const RESTORE_REQUEST: u32 = 2;
 
 struct PendingSpawn {
     uuid: Uuid,
@@ -82,6 +84,7 @@ struct Driver<'a> {
     spawning: HashMap<u32, PendingSpawn>,
     listing: HashSet<u32>,
     attaching: HashMap<u32, PendingAttach>,
+    restore_errors: u64,
     socket: Option<Socket>,
     home: Option<PathBuf>,
     executable: Option<PathBuf>,
@@ -99,6 +102,7 @@ impl<'a> Driver<'a> {
             spawning: HashMap::new(),
             listing: HashSet::new(),
             attaching: HashMap::new(),
+            restore_errors: 0,
             socket: None,
             home,
             executable,
@@ -431,8 +435,7 @@ impl<'a> Driver<'a> {
             .get_mut(&id)
             .expect("remote session registered");
         if s.summary.exit.is_none() {
-            s.end_writes(self.shared, id);
-            s.disconnected_screen();
+            s.disconnected_screen(self.shared, id);
             callback(id, Event::Detached);
         }
     }
@@ -455,10 +458,9 @@ impl<'a> Driver<'a> {
         } else if catchup.size != target {
             self.resize(id, target);
         }
-        self.sessions
-            .get_mut(&id)
-            .expect("replaying session")
-            .finish_replay_render();
+        let s = self.sessions.get_mut(&id).expect("replaying session");
+        s.finish_replay_render();
+        s.mark_restore_pending();
     }
 
     fn redraw_if_visible(&mut self, id: u64) {
@@ -477,13 +479,13 @@ impl<'a> Driver<'a> {
             self.resize(id, target);
             return;
         }
-        // Live output may have switched back to the primary screen while
-        // hidden. Never kick a same-grid primary screen with a temporary resize.
-        if !s.screen.lock().unwrap().alternate_screen() {
-            return;
-        }
         if size != target && s.resize(self.shared, id, target).is_err() {
             self.disconnect_session(id);
+            return;
+        }
+        // Live output may have switched back to the primary screen while
+        // hidden. Sync local pixel size above, but don't kick a same-grid PTY.
+        if !s.screen.lock().unwrap().alternate_screen() {
             return;
         }
         let Some(uuid) = s.remote else { return };
@@ -568,6 +570,7 @@ impl<'a> Driver<'a> {
             if !live.is_empty() {
                 let effects = s.feed(live);
                 s.apply_effects(self.shared, id, effects, true);
+                s.mark_restore_pending();
             }
         }
     }
@@ -601,7 +604,16 @@ impl<'a> Driver<'a> {
                     callback(0, Event::Sessions(Ok(&sessions)));
                 }
             }
+            Message::Ok {
+                request_id: RESTORE_REQUEST,
+            } => (),
             Message::Ok { request_id } => self.redraw_reply(request_id, true),
+            Message::Error {
+                request_id: RESTORE_REQUEST,
+                ..
+            } => {
+                self.restore_errors = self.restore_errors.saturating_add(1);
+            }
             Message::Error {
                 request_id, code, ..
             } => {
@@ -741,6 +753,8 @@ impl<'a> Driver<'a> {
         let mut commands = VecDeque::with_capacity(MOTION_QUEUE_LIMIT);
         let mut read = false;
         let mut write = false;
+        #[cfg(test)]
+        let mut timer_woke = false;
         loop {
             let stopping = {
                 let mut inbox = self.shared.inbox.lock().unwrap();
@@ -776,7 +790,7 @@ impl<'a> Driver<'a> {
             let mut next = None;
             let mut precise = false;
             let mut replay_pending = false;
-            let mut restore_queued = false;
+            let mut control_queued = false;
             for (&id, s) in &mut self.sessions {
                 if let Some(Redraw::RestoreAt(due)) = s.redraw {
                     if Instant::now() >= due {
@@ -790,7 +804,7 @@ impl<'a> Driver<'a> {
                                     size: s.target,
                                 },
                             );
-                            restore_queued = true;
+                            control_queued = true;
                         }
                     } else {
                         next = next.into_iter().chain(Some(due)).min();
@@ -798,7 +812,21 @@ impl<'a> Driver<'a> {
                     }
                 }
                 s.replay_round(self.shared, id);
-                let deadline = s.tick(id, callback, Instant::now());
+                let (deadline, restore) = s.tick(id, callback, Instant::now());
+                if let Some(restore) = restore {
+                    #[cfg(test)]
+                    let Request::Restore { at, .. } = &restore else {
+                        unreachable!("session tick can only queue Restore")
+                    };
+                    #[cfg(test)]
+                    let at = *at;
+                    queue_control(&mut self.socket, restore);
+                    control_queued = true;
+                    #[cfg(test)]
+                    if let Some(observer) = &self.shared.inbox.lock().unwrap().restore_observer {
+                        let _ = observer.send(runtime::RestoreQueued { id, at, timer_woke });
+                    }
+                }
                 next = next.into_iter().chain(deadline).min();
                 precise |= s.dirty_due.is_some();
                 replay_pending |= s.replay.is_some();
@@ -814,14 +842,24 @@ impl<'a> Driver<'a> {
             // Worker-generated replies use the same mailbox without waking
             // this thread. If it has local work, collect other readiness
             // nonblocking before the next round; idle waits still block.
-            let has_local_work = restore_queued
+            let has_local_work = control_queued
                 || replay_pending
                 || self.socket.as_ref().is_some_and(Socket::has_buffered)
                 || !self.shared.inbox.lock().unwrap().commands.is_empty();
             (read, write) = (false, false);
+            #[cfg(test)]
+            {
+                timer_woke = false;
+            }
             for ev in self.shared.queue.wait(&mut events, has_local_work)? {
                 match ev.filter {
-                    libc::EVFILT_TIMER => armed = None,
+                    libc::EVFILT_TIMER => {
+                        armed = None;
+                        #[cfg(test)]
+                        {
+                            timer_woke = true;
+                        }
+                    }
                     libc::EVFILT_READ => read = true,
                     libc::EVFILT_WRITE => write = true,
                     _ => (),

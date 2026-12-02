@@ -104,6 +104,15 @@ pub(super) struct Inbox {
     // guards only the latest glyph payload against asynchronous invalidation.
     pub(super) render_borrows: HashMap<u64, Screen>,
     pub(super) stopping: bool,
+    #[cfg(test)]
+    pub(super) restore_observer: Option<mpsc::Sender<RestoreQueued>>,
+}
+
+#[cfg(test)]
+pub(super) struct RestoreQueued {
+    pub(super) id: u64,
+    pub(super) at: u64,
+    pub(super) timer_woke: bool,
 }
 
 pub(super) enum Command {

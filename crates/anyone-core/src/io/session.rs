@@ -1,14 +1,20 @@
 //! Terminal state, effects, and the deadlines for publishing changes.
 use super::{
-    IO_BUDGET,
+    IO_BUDGET, RESTORE_REQUEST,
     runtime::{Callback, Command, Error, Event, Input, Screen, Shared, Summary, WRITE_LIMIT},
 };
-use crate::vt::{Effects, HOLD_LIMIT, pointer::MouseMode};
-use anyoned::protocol::{Exit, Size, Uuid};
+use crate::vt::{Effects, HOLD_LIMIT, RestoreError, pointer::MouseMode};
+use anyoned::protocol::{Exit, Request, Size, Uuid};
 use std::time::{Duration, Instant};
 
 pub(super) const DIRTY_INTERVAL: Duration = Duration::from_millis(4);
 const SUMMARY_INTERVAL: Duration = Duration::from_millis(250);
+const RESTORE_INTERVAL: Duration = Duration::from_millis(250);
+
+enum RestoreCheck {
+    Pending,
+    Retry,
+}
 
 pub(super) struct Replay {
     pub(super) bytes: Vec<u8>,
@@ -67,6 +73,10 @@ pub(super) struct Session {
     last_summary: Option<Instant>,
     summary_pending: bool,
     final_sent: bool,
+    restore_pending: Option<RestoreCheck>,
+    last_restore_check: Option<Instant>,
+    last_restore: Vec<u8>,
+    restore_oversized: u64,
 }
 
 impl Session {
@@ -92,6 +102,10 @@ impl Session {
             last_summary: None,
             summary_pending: false,
             final_sent: false,
+            restore_pending: None,
+            last_restore_check: None,
+            last_restore: Vec::new(),
+            restore_oversized: 0,
         }
     }
 
@@ -275,14 +289,16 @@ impl Session {
         self.effects(effects, Instant::now(), output);
     }
 
+    fn resize_terminal(&self, size: Size) -> Result<Effects, Error> {
+        let mut terminal = self.screen.lock().unwrap();
+        if !terminal.resize(size.cols, size.rows, size.cell_w.into(), size.cell_h.into()) {
+            return Err(Error::System);
+        }
+        Ok(terminal.drain())
+    }
+
     pub(super) fn resize(&mut self, shared: &Shared, id: u64, size: Size) -> Result<(), Error> {
-        let effects = {
-            let mut t = self.screen.lock().unwrap();
-            if !t.resize(size.cols, size.rows, size.cell_w.into(), size.cell_h.into()) {
-                return Err(Error::System);
-            }
-            t.drain()
-        };
+        let effects = self.resize_terminal(size)?;
         self.apply_effects(shared, id, effects, false);
         // Keep the existing deferred resize wake. Actual output can still
         // advance it without postponing an already scheduled wake.
@@ -308,23 +324,28 @@ impl Session {
     }
 
     pub(super) fn cancel_redraw(&mut self) {
-        if self.redraw.take().is_some_and(|r| r.active()) {
-            self.screen.lock().unwrap().render_paused = false;
-            self.dirty(Instant::now(), true);
+        match self.redraw.take() {
+            Some(Redraw::WhenVisible(size)) if size != self.target => {
+                // Keep the retained screen at the host's grid without masking
+                // its exit/loss. effects() drops replies: local-only resize
+                // reports (mode 2048) were never intended for this PTY.
+                if let Ok(effects) = self.resize_terminal(self.target) {
+                    let now = Instant::now();
+                    self.effects(effects, now, false);
+                    self.dirty(now + DIRTY_INTERVAL, false);
+                }
+            }
+            Some(redraw) if redraw.active() => {
+                self.screen.lock().unwrap().render_paused = false;
+                self.dirty(Instant::now(), true);
+            }
+            _ => (),
         }
     }
 
     pub(super) fn exited(&mut self, shared: &Shared, id: u64, exit: Exit) {
-        let resize_local =
-            matches!(self.redraw, Some(Redraw::WhenVisible(size)) if size != self.target);
-        self.cancel_redraw();
         self.end_writes(shared, id);
-        if resize_local {
-            // Keep the retained screen at the host's grid without sending a
-            // resize to the exited PTY. A local resize failure must not hide
-            // the daemon's actual exit status.
-            let _ = self.resize(shared, id, self.target);
-        }
+        self.cancel_redraw();
         if self.summary.exit.is_none() {
             self.summary.exit = Some(exit);
             self.summary_pending = true;
@@ -339,10 +360,12 @@ impl Session {
         }
     }
 
-    pub(super) fn disconnected_screen(&mut self) {
+    pub(super) fn disconnected_screen(&mut self, shared: &Shared, id: u64) {
+        self.end_writes(shared, id);
         self.cancel_replay();
         self.cancel_redraw();
         self.recovering = false;
+        self.restore_pending = None;
         {
             let mut terminal = self.screen.lock().unwrap();
             terminal.render_paused = false;
@@ -364,11 +387,14 @@ impl Session {
         fresh.summary.ignored_status = self.summary.ignored_status;
         fresh.summary.dropped_clipboard = self.summary.dropped_clipboard;
         fresh.summary.callback_panicked = self.summary.callback_panicked;
+        fresh.last_restore_check = self.last_restore_check;
+        fresh.last_restore = std::mem::take(&mut self.last_restore);
+        fresh.restore_oversized = self.restore_oversized;
         *self = fresh;
     }
 
     pub(super) fn disconnect(&mut self, shared: &Shared, id: u64) {
-        self.disconnected_screen();
+        self.disconnected_screen(shared, id);
         if self.summary.exit.is_none() {
             self.summary.io_error = true;
             self.exited(shared, id, Exit::Unknown);
@@ -385,9 +411,62 @@ impl Session {
         self.final_sent = self.summary.exit.is_some();
     }
 
-    pub(super) fn tick(&mut self, id: u64, callback: &Callback, now: Instant) -> Option<Instant> {
+    pub(super) fn mark_restore_pending(&mut self) {
+        self.restore_pending = Some(RestoreCheck::Pending);
+    }
+
+    fn tick_restore(&mut self, now: Instant) -> (Option<Instant>, Option<Request>) {
+        let (Some(uuid), Some(pending)) = (self.remote, self.restore_pending.as_ref()) else {
+            return (None, None);
+        };
+        let due = self
+            .last_restore_check
+            .map_or(now, |last| last + RESTORE_INTERVAL)
+            .max(self.hold_due.unwrap_or(now));
+        if now < due {
+            return (Some(due), None);
+        }
+        self.last_restore_check = Some(now);
+        let mut terminal = self.screen.lock().unwrap();
+        if !terminal.at_ground() {
+            // Give a partial sequence a tail check, but don't poll a
+            // silent PTY indefinitely: only another write can reach ground.
+            if matches!(pending, RestoreCheck::Pending) {
+                self.restore_pending = Some(RestoreCheck::Retry);
+                return (Some(now + RESTORE_INTERVAL), None);
+            }
+            self.restore_pending = None;
+            return (None, None);
+        }
+        self.restore_pending = None;
+        let bytes = match terminal.restore_bytes(self.summary.status.as_ref()) {
+            Ok(bytes) if bytes != self.last_restore => bytes,
+            Err(RestoreError::TooLarge) => {
+                self.restore_oversized = self.restore_oversized.saturating_add(1);
+                return (None, None);
+            }
+            _ => return (None, None),
+        };
+        self.last_restore.clone_from(&bytes);
+        (
+            None,
+            Some(Request::Restore {
+                request_id: RESTORE_REQUEST,
+                uuid,
+                at: self.stream_offset,
+                bytes,
+            }),
+        )
+    }
+
+    pub(super) fn tick(
+        &mut self,
+        id: u64,
+        callback: &Callback,
+        now: Instant,
+    ) -> (Option<Instant>, Option<Request>) {
         if self.replaying() {
-            return None;
+            return (None, None);
         }
         if self.hold_due.is_some_and(|due| now >= due) {
             self.hold_due = None;
@@ -415,9 +494,11 @@ impl Session {
                 summary_due = Some(due);
             }
         }
-        [self.hold_due, self.dirty_due, summary_due]
+        let (restore_due, restore) = self.tick_restore(now);
+        let next = [self.hold_due, self.dirty_due, summary_due, restore_due]
             .into_iter()
             .flatten()
-            .min()
+            .min();
+        (next, restore)
     }
 }

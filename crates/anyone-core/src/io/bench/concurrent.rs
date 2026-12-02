@@ -168,6 +168,12 @@ fn filled_history(rt: &Runtime, id: u64) -> (u64, u64) {
 #[test]
 #[ignore = "release multi-PTY footprint benchmark through anyoned"]
 fn bench_memory() {
+    use crate::io::test_support::{recv, send};
+    use anyoned::{
+        protocol::{Message, Request},
+        ring::CAPACITY,
+    };
+
     let daemon = RealDaemon::new();
     const SESSIONS: usize = 15;
     const FILL_REPEATS: usize = 2048;
@@ -199,10 +205,18 @@ fn bench_memory() {
         previous = current;
         id
     });
-    let daemon_pid = daemon.pid();
+    let (mut peer, daemon_pid) = daemon.peer().unwrap();
+    send(&mut peer, Request::List { request_id: 2 }).unwrap();
+    let Message::Sessions { sessions, .. } = recv(&mut peer).unwrap() else {
+        panic!("expected list of benchmark sessions");
+    };
+    assert_eq!(sessions.len(), SESSIONS);
+    assert!(sessions.iter().all(|s| s.tail - s.head == CAPACITY as u64));
+    drop(peer);
     let host = footprint_of(daemon_pid);
     println!(
-        "15 filled: core={previous:.3} MB, daemon={host:.3} MB, combined={:.3} MB vs <160 MB",
+        "{SESSIONS} filled ({} KiB/ring): core={previous:.3} MB, daemon={host:.3} MB, combined={:.3} MB vs <160 MB (M2-a2: 151 + 65 = 216 MB)",
+        CAPACITY / 1024,
         previous + host
     );
 

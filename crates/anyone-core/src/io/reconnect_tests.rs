@@ -1,6 +1,7 @@
 mod bench;
 mod frames;
 mod redraw;
+mod restore;
 
 use super::{
     runtime::Summary,

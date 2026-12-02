@@ -554,8 +554,9 @@ fn close_retires_a_blocked_attachment_after_bounded_linger() {
     let daemon = Daemon::for_close_delivery();
     let mut slow = daemon.client();
     let uuid = uuid(30);
-    let bytes = 48 * MAX_DATA + 4; // Fits the ring, but not the unread socket.
-    slow.spawn(daemon.home(), uuid, &hup_writer(48));
+    let blocks = CAPACITY / MAX_DATA - 1;
+    let bytes = blocks * MAX_DATA + 4; // Fits the ring, but not the unread socket.
+    slow.spawn(daemon.home(), uuid, &hup_writer(blocks));
     assert_eq!(slow.output(uuid, 0, 5), b"ready");
     slow.ok(Request::Close {
         request_id: 3,
