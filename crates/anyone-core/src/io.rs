@@ -477,6 +477,11 @@ impl<'a> Driver<'a> {
             self.resize(id, target);
             return;
         }
+        // Live output may have switched back to the primary screen while
+        // hidden. Never kick a same-grid primary screen with a temporary resize.
+        if !s.screen.lock().unwrap().alternate_screen() {
+            return;
+        }
         if size != target && s.resize(self.shared, id, target).is_err() {
             self.disconnect_session(id);
             return;

@@ -190,6 +190,72 @@ fn hidden_alternate_screen_resizes_locally_if_it_exits_before_first_show() {
 }
 
 #[test]
+fn deferred_redraw_skips_the_kick_if_the_screen_is_primary_on_first_show() {
+    let uuid = test_uuid();
+    for rows in [SIZE.rows, SIZE.rows + 1] {
+        let home = temp();
+        let shared = Shared {
+            queue: kqueue::Queue::new().unwrap(),
+            inbox: Mutex::default(),
+            atlas: Mutex::default(),
+        };
+        let (mut driver, mut peer) = driver(&shared, home.path());
+        let callback: &Callback = &|_, _| {};
+        let target = Size {
+            rows,
+            cell_w: 9,
+            ..SIZE
+        };
+        let history = b"\x1b[?1049halt";
+        let end = history.len() as u64;
+        let id = inject_attach(&mut driver, &mut peer, target, end, callback);
+        driver.message(
+            Message::Output {
+                uuid,
+                offset: 0,
+                bytes: history.to_vec(),
+            },
+            callback,
+        );
+        assert!(matches!(
+            driver.sessions[&id].redraw,
+            Some(Redraw::WhenVisible(_))
+        ));
+        driver.message(
+            Message::Output {
+                uuid,
+                offset: end,
+                bytes: b"\x1b[?1049lprimary".to_vec(),
+            },
+            callback,
+        );
+        driver.command(Command::Visible(id, true), callback);
+        flush(&mut driver);
+        if rows != SIZE.rows {
+            assert_eq!(
+                request(&mut peer),
+                Request::Resize {
+                    request_id: 0,
+                    uuid,
+                    size: target
+                }
+            );
+        }
+        assert_quiet(&mut peer);
+        let s = &driver.sessions[&id];
+        assert!(s.redraw.is_none() && s.dirty_due.is_some());
+        assert!(
+            s.screen
+                .lock()
+                .unwrap()
+                .screen_text()
+                .unwrap()
+                .starts_with("primary")
+        );
+    }
+}
+
+#[test]
 fn resize_during_redraw_sends_new_target_and_cancels_the_old_deadline() {
     let uuid = test_uuid();
     let home = temp();
