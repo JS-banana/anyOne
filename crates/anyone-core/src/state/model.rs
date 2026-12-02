@@ -95,7 +95,9 @@ pub(super) struct State {
     pub sessions: Vec<Session>,
     pub focused: Option<Uuid>,
     pub app_active: bool,
-    pub detection: Option<env::Detection>,
+    pub hydrated: Option<env::Hydrated>,
+    hydration: Option<JoinHandle<()>>,
+    awaiting_hydration: VecDeque<(CommandId, Uuid)>,
     pub git_thread: Option<(GitJob, JoinHandle<()>)>,
     pub git_pending: VecDeque<(GitJob, PathBuf)>,
     pub inventory: Inventory,
@@ -110,14 +112,16 @@ impl State {
         home: PathBuf,
         events: Arc<Events>,
     ) -> Self {
-        let detection = env::cached_detection_at(&home);
+        let hydrated = env::cached_at(&home);
         Self {
             store,
             runtime,
             mailbox,
             home,
             events,
-            detection,
+            hydrated,
+            hydration: None,
+            awaiting_hydration: VecDeque::new(),
             projects: model.projects,
             profiles: model.profiles,
             sessions: model
@@ -136,7 +140,20 @@ impl State {
         }
     }
 
-    pub(super) fn run(&mut self) {
+    pub(super) fn run(&mut self, hydrate: Box<Hydrate>) {
+        let home = self.home.clone();
+        let mailbox = self.mailbox.clone();
+        match thread::Builder::new()
+            .name("anyone-env".into())
+            .spawn(move || {
+                let result = io::utility_qos()
+                    .ok()
+                    .and_then(|()| hydrate(&home, &|| mailbox.is_stopped()).ok());
+                let _ = mailbox.send(Message::Hydrated(result.map(Box::new)));
+            }) {
+            Ok(thread) => self.hydration = Some(thread),
+            Err(error) => self.warn(error.into()),
+        }
         self.list_sessions();
         let mut deferred = VecDeque::new();
         while !self.mailbox.is_stopped() {
@@ -168,8 +185,23 @@ impl State {
             match message {
                 Message::Command(request, command) => self.command(request, command),
                 Message::Launch(request, uuid) => {
-                    let result = self.launch(uuid);
-                    self.complete(request, result);
+                    if self.hydrated.is_none() && self.hydration.is_some() {
+                        self.awaiting_hydration.push_back((request, uuid));
+                    } else {
+                        let result = self.launch(uuid);
+                        self.complete(request, result);
+                    }
+                }
+                Message::Hydrated(result) => {
+                    if let Some(thread) = self.hydration.take() {
+                        let _ = thread.join();
+                    }
+                    if let Some(hydrated) = result {
+                        self.hydrated = Some(*hydrated);
+                    }
+                    for (request, uuid) in self.awaiting_hydration.drain(..) {
+                        let _ = self.mailbox.send(Message::Launch(request, uuid));
+                    }
                 }
                 Message::ProjectResolved(result) => self.project_resolved(result),
                 Message::Sessions(result) => self.listed(result),
@@ -278,6 +310,10 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.mailbox.stop();
+        if let Some(thread) = self.hydration.take() {
+            let _ = thread.join();
+        }
         if let Some((_, thread)) = self.git_thread.take() {
             let _ = thread.join();
         }

@@ -610,7 +610,7 @@ fn private_mode(metadata: &Metadata, uid: u32, mode: u32) -> bool {
     metadata.uid() == uid && metadata.mode() & 0o7777 == mode
 }
 
-fn prepare_home(home: &Path, uid: u32) -> Result<PathBuf, Error> {
+pub(crate) fn prepare_home(home: &Path, uid: u32) -> Result<PathBuf, Error> {
     // Strip trailing separators and `/.` so lstat checks the directory entry itself.
     let home: PathBuf = home.components().collect();
     if !entry_exists(&home)? {

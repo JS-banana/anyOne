@@ -129,7 +129,8 @@ eval "$2"
     }
 
     fn refresh(&self) -> Result<Detection, Error> {
-        refresh_from(&self.home, &self.shell, self.vars(), None)
+        refresh_from(&self.home, &self.shell, self.vars(), None, &|| false)
+            .map(|hydrated| hydrated.detection)
     }
 }
 
@@ -232,7 +233,13 @@ fn timeout_kills_the_whole_group_even_if_the_leader_exited() {
     f.script("/bin/sleep 60 &\nprintf '%s %s\\n' \"$$\" \"$!\" > \"$CALLS\"\nexit 0\n");
     // The timeout includes shell startup; allow time to record the PIDs under load.
     assert_eq!(
-        run_shell(&f.shell, Mode::Login, &f.vars(), Duration::from_secs(2)),
+        run_shell(
+            &f.shell,
+            Mode::Login,
+            &f.vars(),
+            Duration::from_secs(2),
+            &|| false
+        ),
         Err(Error::Timeout),
     );
     let deadline = Instant::now() + Duration::from_secs(2);

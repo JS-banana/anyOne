@@ -380,12 +380,14 @@ impl State {
         }
         let kind = AgentKind::parse(&s.row.agent_kind).ok_or(LaunchError::UnknownAgent);
         let spec = kind.and_then(|kind| {
-            agents::launch(
+            let hydrated = self
+                .hydrated
+                .as_ref()
+                .ok_or(LaunchError::MissingCli(kind))?;
+            agents::launch_in_environment(
                 &s.row,
-                self.detection
-                    .as_ref()
-                    .ok_or(LaunchError::MissingCli(kind))?,
-                &self.home,
+                &hydrated.detection,
+                hydrated.for_session(&s.row.id),
             )
         });
         let spawned = match spec.map_err(Error::Launch).and_then(|spec| {

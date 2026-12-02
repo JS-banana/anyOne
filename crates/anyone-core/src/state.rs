@@ -1,6 +1,7 @@
 //! Application-wide workspace. The state thread is the only SQLite owner.
 
 mod commands;
+mod instance;
 mod model;
 mod reconcile;
 
@@ -19,7 +20,7 @@ pub use model::Lifecycle;
 use model::State;
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, Condvar, Mutex, mpsc},
     thread::{self, JoinHandle},
@@ -32,6 +33,7 @@ pub enum Error {
     Store(store::Error),
     Runtime(RuntimeError),
     Stopped,
+    AlreadyRunning,
     NotFound,
     Invalid,
     ProjectInUse,
@@ -78,6 +80,7 @@ pub enum Outcome {
 }
 
 type Events = dyn for<'a> Fn(Event<'a>) + Send + Sync;
+type Hydrate = dyn FnOnce(&Path, &dyn Fn() -> bool) -> Result<env::Hydrated, env::Error> + Send;
 
 enum Message {
     RuntimeFailed,
@@ -85,6 +88,7 @@ enum Message {
     Summary(u64, Box<Summary>),
     Command(CommandId, Action),
     Launch(CommandId, Uuid),
+    Hydrated(Option<Box<env::Hydrated>>),
     ProjectResolved(Result<git::ProjectIdentity, Error>),
     Sessions(Result<Vec<anyoned::protocol::Session>, RuntimeError>),
     Remote(io::RemoteEvent),
@@ -161,6 +165,20 @@ impl Workspace {
         anyoned_path: Option<PathBuf>,
         events: impl for<'a> Fn(Event<'a>) + Send + Sync + 'static,
     ) -> Result<Self, Error> {
+        Self::open_inner(
+            home,
+            anyoned_path,
+            events,
+            Box::new(|home, cancelled| env::refresh_at(home, None, cancelled)),
+        )
+    }
+
+    fn open_inner(
+        home: PathBuf,
+        anyoned_path: Option<PathBuf>,
+        events: impl for<'a> Fn(Event<'a>) + Send + Sync + 'static,
+        hydrate: Box<Hydrate>,
+    ) -> Result<Self, Error> {
         let events: Arc<Events> = Arc::new(events);
         let mailbox = Arc::<Mailbox>::default();
         let (ready, started) = mpsc::sync_channel(1);
@@ -170,6 +188,7 @@ impl Workspace {
             .spawn(move || {
                 let result = (|| {
                     io::utility_qos()?;
+                    let lock = instance::acquire(&home)?;
                     let (mut store, status) = store::Store::open_at(&home)?;
                     let model = store.load()?;
                     let inbox = Arc::clone(&worker);
@@ -199,9 +218,9 @@ impl Workspace {
                             let _ = remote.send(Message::Remote(event));
                         })),
                     )?;
-                    Ok((store, status, model, Arc::new(runtime)))
+                    Ok((lock, store, status, model, Arc::new(runtime)))
                 })();
-                let (store, status, model, runtime) = match result {
+                let (_lock, store, status, model, runtime) = match result {
                     Ok(pair) => pair,
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -221,7 +240,7 @@ impl Workspace {
                         home,
                         events,
                     );
-                    state.run();
+                    state.run(hydrate);
                 }
                 drop(end);
             })?;
@@ -245,7 +264,8 @@ impl Workspace {
     }
 
     /// Disconnect only; any explicit daemon closes already queued can finish.
-    /// When called from a callback, requests shutdown without joining itself.
+    /// Call off the UI thread to wait for shutdown. From a callback, requests
+    /// shutdown without joining itself.
     pub fn close(&mut self) {
         if let Some(thread) = self.thread.take() {
             self.mailbox.stop();
