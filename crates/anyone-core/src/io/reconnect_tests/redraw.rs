@@ -144,7 +144,7 @@ fn hidden_alternate_screen_resizes_locally_if_it_exits_before_first_show() {
         rows: 28,
         ..SIZE
     };
-    let history = b"\x1b[?1049hretained";
+    let history = b"\x1b[?1049h\x1b[?2048hretained";
     let id = inject_attach(
         &mut driver,
         &mut peer,
@@ -173,6 +173,10 @@ fn hidden_alternate_screen_resizes_locally_if_it_exits_before_first_show() {
     assert_quiet(&mut peer);
     let s = driver.sessions.get_mut(&id).unwrap();
     assert!(s.redraw.is_none() && s.write_closed);
+    assert_eq!(
+        s.summary.dropped_replies, 0,
+        "local resize is not a dropped PTY reply"
+    );
     s.tick(id, &*callback, Instant::now() + Duration::from_secs(1));
     assert!(rx.try_iter().any(|event| matches!(event, Seen::Summary(session, s) if session == id && s.exit == Some(Exit::Code(7)) && !s.io_error)));
     let mut atlas = shared.atlas.lock().unwrap();
@@ -206,7 +210,7 @@ fn hidden_alternate_screen_resizes_locally_on_disconnect_or_detached() {
             rows: 30,
             ..SIZE
         };
-        let history = b"\x1b[?1049hretained";
+        let history = b"\x1b[?1049h\x1b[?2048hretained";
         let id = inject_attach(
             &mut driver,
             &mut peer,
@@ -236,6 +240,10 @@ fn hidden_alternate_screen_resizes_locally_on_disconnect_or_detached() {
         assert_quiet(&mut peer);
         let s = &driver.sessions[&id];
         assert!(s.redraw.is_none() && s.write_closed);
+        assert_eq!(
+            s.summary.dropped_replies, 0,
+            "local resize is not a dropped PTY reply"
+        );
         let mut screen = s.screen.lock().unwrap();
         assert!(screen.screen_text().unwrap().starts_with("retained"));
         screen.write(b"\x1b[18t");

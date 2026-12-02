@@ -514,17 +514,17 @@ impl<'a> Driver<'a> {
 
     fn redraw_reply(&mut self, request_id: u32, ok: bool) {
         if request_id != 0
-            && let Some((&id, s)) = self
+            && let Some(s) = self
                 .sessions
-                .iter_mut()
-                .find(|(_, s)| matches!(s.redraw, Some(Redraw::Waiting(id)) if id == request_id))
+                .values_mut()
+                .find(|s| matches!(s.redraw, Some(Redraw::Waiting(id)) if id == request_id))
         {
             if ok {
                 // Measure from the daemon's TIOCSWINSZ acknowledgment, not
                 // enqueue time: a busy socket must not collapse the interval.
                 s.redraw = Some(Redraw::RestoreAt(Instant::now() + REDRAW_DELAY));
             } else {
-                s.cancel_redraw(self.shared, id);
+                s.cancel_redraw();
             }
         }
     }
@@ -794,7 +794,7 @@ impl<'a> Driver<'a> {
             for (&id, s) in &mut self.sessions {
                 if let Some(Redraw::RestoreAt(due)) = s.redraw {
                     if Instant::now() >= due {
-                        s.cancel_redraw(self.shared, id);
+                        s.cancel_redraw();
                         if let Some(uuid) = s.remote {
                             queue_control(
                                 &mut self.socket,
@@ -1003,7 +1003,7 @@ impl<'a> Driver<'a> {
             if s.replaying() || matches!(s.redraw, Some(Redraw::WhenVisible(_))) {
                 return;
             }
-            s.cancel_redraw(self.shared, id);
+            s.cancel_redraw();
             if s.resize(self.shared, id, size).is_err() {
                 self.disconnect_session(id);
             } else if !s.write_closed

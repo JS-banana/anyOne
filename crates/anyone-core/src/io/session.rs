@@ -289,14 +289,16 @@ impl Session {
         self.effects(effects, Instant::now(), output);
     }
 
+    fn resize_terminal(&self, size: Size) -> Result<Effects, Error> {
+        let mut terminal = self.screen.lock().unwrap();
+        if !terminal.resize(size.cols, size.rows, size.cell_w.into(), size.cell_h.into()) {
+            return Err(Error::System);
+        }
+        Ok(terminal.drain())
+    }
+
     pub(super) fn resize(&mut self, shared: &Shared, id: u64, size: Size) -> Result<(), Error> {
-        let effects = {
-            let mut t = self.screen.lock().unwrap();
-            if !t.resize(size.cols, size.rows, size.cell_w.into(), size.cell_h.into()) {
-                return Err(Error::System);
-            }
-            t.drain()
-        };
+        let effects = self.resize_terminal(size)?;
         self.apply_effects(shared, id, effects, false);
         // Keep the existing deferred resize wake. Actual output can still
         // advance it without postponing an already scheduled wake.
@@ -321,12 +323,17 @@ impl Session {
         }
     }
 
-    pub(super) fn cancel_redraw(&mut self, shared: &Shared, id: u64) {
+    pub(super) fn cancel_redraw(&mut self) {
         match self.redraw.take() {
             Some(Redraw::WhenVisible(size)) if size != self.target => {
-                // Keep the retained screen at the host's grid. Writes have
-                // ended; don't notify the PTY or mask the actual exit/loss.
-                let _ = self.resize(shared, id, self.target);
+                // Keep the retained screen at the host's grid without masking
+                // its exit/loss. effects() drops replies: local-only resize
+                // reports (mode 2048) were never intended for this PTY.
+                if let Ok(effects) = self.resize_terminal(self.target) {
+                    let now = Instant::now();
+                    self.effects(effects, now, false);
+                    self.dirty(now + DIRTY_INTERVAL, false);
+                }
             }
             Some(redraw) if redraw.active() => {
                 self.screen.lock().unwrap().render_paused = false;
@@ -338,7 +345,7 @@ impl Session {
 
     pub(super) fn exited(&mut self, shared: &Shared, id: u64, exit: Exit) {
         self.end_writes(shared, id);
-        self.cancel_redraw(shared, id);
+        self.cancel_redraw();
         if self.summary.exit.is_none() {
             self.summary.exit = Some(exit);
             self.summary_pending = true;
@@ -356,7 +363,7 @@ impl Session {
     pub(super) fn disconnected_screen(&mut self, shared: &Shared, id: u64) {
         self.end_writes(shared, id);
         self.cancel_replay();
-        self.cancel_redraw(shared, id);
+        self.cancel_redraw();
         self.recovering = false;
         self.restore_pending = None;
         {
