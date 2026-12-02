@@ -1,8 +1,9 @@
 use super::*;
-use crate::vt::input::{KeyEncoder, KeyEvent};
+use crate::vt::input::{KeyEncoder, KeyEvent, ModeConfig};
 
 // libghostty-vt 1.0.2 modes.h: bit 15 distinguishes ANSI from DEC private.
 const ANSI: &[u16] = &[2, 4, 12, 20];
+const ANSI_INSERT: u16 = 4 | 0x8000;
 const DEC: &[u16] = &[
     1, 3, 4, 5, 6, 7, 8, 9, 12, 25, 40, 45, 47, 66, 67, 69, 1000, 1002, 1003, 1004, 1005, 1006,
     1007, 1015, 1016, 1035, 1036, 1039, 1045, 1047, 1048, 1049, 2004, 2026, 2027, 2031, 2033, 2048,
@@ -18,11 +19,25 @@ fn kitty(t: &Terminal) -> u8 {
     flags
 }
 
+fn checked_mode(terminal: &Terminal, mode: u16) -> bool {
+    let mut data = ModeConfig { mode, value: false };
+    // SAFETY: DATA_MODE (37) reads the packed mode and writes the bool.
+    let result = unsafe {
+        ghostty_terminal_get(
+            terminal.handle.as_ptr(),
+            37,
+            ptr::from_mut(&mut data).cast(),
+        )
+    };
+    assert_eq!(result, SUCCESS, "could not query mode {mode:#x}");
+    data.value
+}
+
 fn compare_keys(src: &Terminal, dst: &Terminal) {
     let mut keys = KeyEncoder::new().unwrap();
     for (code, mods, text, unmodified) in [
         (0x24, 1, "", ""),   // Shift+Enter
-        (0x22, 2, "", "i"),  // Ctrl+I
+        (0x22, 2, "i", "i"), // Ctrl+I (layout text, as in the host key event)
         (0x07, 4, "x", "x"), // Alt+x
         (0x7b, 0, "", ""),   // left
         (0x7e, 0, "", ""),   // up
@@ -40,6 +55,10 @@ fn compare_keys(src: &Terminal, dst: &Terminal) {
             composing: false,
         };
         let before = keys.key(src, &key).unwrap();
+        assert!(
+            !before.is_empty(),
+            "key {code:#x}, mods {mods} encoded no bytes"
+        );
         assert_eq!(
             keys.key(dst, &key).unwrap(),
             before,
@@ -68,14 +87,17 @@ fn restores_modes_keys_and_effects_on_both_screens() {
                 "\x1b[>4;2m\x1b[?{mouse}h\x1b[?1006h\x1b[?1004h\x1b[?2004h\x1b[?1h\x1b=\x1b[?25l\x1b[{cursor} q"
             ).as_bytes());
             src.write(concat!(
-                "\x1b[1;31;44m字\x1b[0m\x1b[3;5r\x1b(0",
+                "\x1b[1;31;44m字\x1b[0m\x1b[3;5r\x1b(0\x1b[4h",
                 "\x1b]2;Ti\u{202e}tle\u{0085}\u{2068}\x07",
                 "\x1b]7501;state=blocked:kind=question:app=test:progress=23:msg=Ojs9IOS4reaWhz8=\x07",
             ).as_bytes());
             assert!(src.at_ground());
             assert_eq!(src.alternate_screen(), alt);
             assert_eq!(kitty(&src), if alt { 5 } else { 0 });
-            assert!(src.mode(mouse) && src.mode(1006) && !src.mode(25));
+            assert!(
+                checked_mode(&src, mouse) && checked_mode(&src, 1006) && !checked_mode(&src, 25)
+            );
+            assert!(checked_mode(&src, ANSI_INSERT));
             let status = src.drain().status.unwrap().unwrap();
             assert_eq!(status.message, ":;= 中文?");
             assert_eq!(status.progress, 23);
@@ -95,8 +117,8 @@ fn restores_modes_keys_and_effects_on_both_screens() {
             assert_eq!(dst.alternate_screen(), alt);
             for mode in DEC.iter().copied().chain(ANSI.iter().map(|n| n | 0x8000)) {
                 assert_eq!(
-                    dst.mode(mode),
-                    src.mode(mode),
+                    checked_mode(&dst, mode),
+                    checked_mode(&src, mode),
                     "mode {mode:#x}, alt={alt}, cursor={cursor}"
                 );
             }
@@ -268,7 +290,7 @@ fn bench_restore() {
     use crate::vt::{AnyoneFrame, AnyoneRenderResult, Atlas};
     use std::mem::MaybeUninit;
 
-    let repaints = [b'x', b'y'].map(|ch| {
+    let repaints = (*b"xy").map(|ch| {
         let mut paint = b"\x1b[H\x1b[31m".to_vec();
         for row in 0..50 {
             if row != 0 {
