@@ -16,7 +16,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-pub(super) struct Embedded {
+pub(crate) struct Embedded {
     pub home: TempDir,
     stop: Arc<Stop>,
     thread: Option<thread::JoinHandle<()>>,
@@ -54,7 +54,7 @@ impl Drop for Embedded {
     }
 }
 
-pub(super) fn temp() -> TempDir {
+pub(crate) fn temp() -> TempDir {
     tempfile::Builder::new()
         .prefix("at.")
         .tempdir_in("/tmp")
@@ -173,7 +173,7 @@ impl Drop for RealDaemon {
 }
 
 #[track_caller]
-pub(super) fn eventually(mut done: impl FnMut() -> bool) {
+pub(crate) fn eventually(mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(6);
     while !done() {
         assert!(Instant::now() < deadline, "condition did not become true");
@@ -181,11 +181,11 @@ pub(super) fn eventually(mut done: impl FnMut() -> bool) {
     }
 }
 
-pub(super) fn send(socket: &mut UnixStream, request: Request) -> std::io::Result<()> {
+pub(crate) fn send(socket: &mut UnixStream, request: Request) -> std::io::Result<()> {
     socket.write_all(&request.encode()?)
 }
 
-pub(super) fn recv(socket: &mut UnixStream) -> std::io::Result<Message> {
+pub(crate) fn recv(socket: &mut UnixStream) -> std::io::Result<Message> {
     let mut prefix = [0; 4];
     socket.read_exact(&mut prefix)?;
     let mut frame = vec![0; 4 + protocol::frame_len(prefix)?];

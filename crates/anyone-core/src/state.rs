@@ -5,6 +5,8 @@ mod instance;
 mod model;
 mod reconcile;
 mod snapshot;
+#[cfg(test)]
+mod tests;
 
 use crate::{env, git, io, store};
 pub use crate::{

@@ -1,0 +1,653 @@
+mod commands;
+mod reconciliation;
+
+use super::*;
+use crate::io::test_support::{Embedded, eventually, recv, send, temp};
+use anyoned::protocol::{self, ErrorCode, Exit, Message as Wire, Request, Session as Remote};
+use rusqlite::{Connection, OpenFlags};
+use std::{
+    ffi::OsString,
+    fs,
+    io::{Read, Write},
+    mem::MaybeUninit,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{MetadataExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
+    },
+    process::Command as Process,
+    time::Duration,
+};
+
+const WAIT: Duration = Duration::from_secs(8);
+const SIZE: Size = Size {
+    cols: 80,
+    rows: 24,
+    cell_w: 8,
+    cell_h: 16,
+};
+
+fn script(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+struct Fixture {
+    home: PathBuf,
+    bin: PathBuf,
+    shell: PathBuf,
+    project: PathBuf,
+}
+
+impl Fixture {
+    fn new(home: &Path) -> Self {
+        fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
+        let bin = home.join("bin");
+        let shell = bin.join("hydrator");
+        let project = home.join("project");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&project).unwrap();
+        script(
+            &shell,
+            r#"
+            if [ -n "$GATE" ]; then
+                while [ ! -e "$GATE" ]; do /bin/sleep .01; done
+            fi
+            printf '\000anyOne-env-v1\000PATH=%s\000SHELL=%s\000HOME=%s\000GIT_CONFIG_GLOBAL=/dev/null\000GIT_CONFIG_NOSYSTEM=1\000' "$PATH" "$SHELL" "$HOME"
+        "#,
+        );
+        for kind in ["claude", "codex", "agy", "pi", "node"] {
+            script(
+                &bin.join(kind),
+                r#"
+                printf 'workspace fixture\n'
+                if [ "$M2_ENV" = 'snapshot-secret-9ea' ] && [ "$2" = "$ANYONE_SESSION_ID" ]; then
+                    printf 'overlay and identity ok\n'
+                fi
+                exec /bin/sleep 60
+            "#,
+            );
+        }
+        Self {
+            home: home.into(),
+            bin,
+            shell,
+            project,
+        }
+    }
+
+    fn vars(&self, gate: Option<&Path>) -> Vec<(OsString, OsString)> {
+        let mut vars = vec![
+            (
+                "PATH".into(),
+                format!("{}:/usr/bin:/bin", self.bin.display()).into(),
+            ),
+            ("HOME".into(), self.home.as_os_str().into()),
+            ("SHELL".into(), self.shell.as_os_str().into()),
+        ];
+        if let Some(gate) = gate {
+            vars.push(("GATE".into(), gate.as_os_str().into()));
+        }
+        vars
+    }
+
+    fn warm(&self) {
+        env::refresh_from(&self.home, &self.shell, self.vars(None), None, &|| false).unwrap();
+    }
+
+    fn hydrate(&self, gate: Option<&Path>) -> Box<Hydrate> {
+        let shell = self.shell.clone();
+        let vars = self.vars(gate);
+        Box::new(move |home, cancelled| env::refresh_from(home, &shell, vars, None, cancelled))
+    }
+
+    fn open(&self) -> Client {
+        Client::open(&self.home, self.hydrate(None))
+    }
+}
+
+#[derive(Debug)]
+enum Seen {
+    Snapshot(WorkspaceSnapshot, Instant, libc::mach_port_t),
+    Command(CommandId, Result<Outcome, Error>),
+    Warning(Error),
+    Rebuilt,
+    Dirty(u64, String),
+    Detached(u64),
+}
+
+struct Client {
+    workspace: Workspace,
+    events: mpsc::Receiver<Seen>,
+    queued: VecDeque<Seen>,
+}
+
+impl Client {
+    fn open(home: &Path, hydrate: Box<Hydrate>) -> Self {
+        let (tx, events) = mpsc::channel();
+        let workspace = Workspace::open_inner(
+            home.into(),
+            None,
+            move |event| {
+                let event = match event {
+                    Event::Snapshot(s) => {
+                        assert_eq!(thread::current().name(), Some("anyone-state"));
+                        // SAFETY: the returned port names this live worker's Mach thread.
+                        let port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
+                        Seen::Snapshot(s.clone(), Instant::now(), port)
+                    }
+                    Event::Command { request, result } => Seen::Command(request, result),
+                    Event::Warning(error) => Seen::Warning(error),
+                    Event::StoreRebuilt => Seen::Rebuilt,
+                    Event::Io {
+                        id,
+                        event: IoEvent::Dirty,
+                    } => Seen::Dirty(id, thread::current().name().unwrap().into()),
+                    Event::Io {
+                        id,
+                        event: IoEvent::Detached,
+                    } => Seen::Detached(id),
+                    _ => return,
+                };
+                let _ = tx.send(event);
+            },
+            hydrate,
+        )
+        .unwrap();
+        Self {
+            workspace,
+            events,
+            queued: VecDeque::new(),
+        }
+    }
+
+    #[track_caller]
+    fn wait(&mut self, mut matches: impl FnMut(&Seen) -> bool) -> Seen {
+        if let Some(index) = self.queued.iter().position(&mut matches) {
+            return self.queued.remove(index).unwrap();
+        }
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let event = self
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("{error}, unmatched events: {:?}", self.queued));
+            if matches(&event) {
+                return event;
+            }
+            self.queued.push_back(event);
+        }
+    }
+
+    fn snapshot(
+        &mut self,
+        mut predicate: impl FnMut(&WorkspaceSnapshot) -> bool,
+    ) -> (WorkspaceSnapshot, Instant, libc::mach_port_t) {
+        match self
+            .wait(|event| matches!(event, Seen::Snapshot(snapshot, ..) if predicate(snapshot)))
+        {
+            Seen::Snapshot(snapshot, time, thread) => (snapshot, time, thread),
+            _ => unreachable!(),
+        }
+    }
+
+    fn result(&mut self, id: CommandId) -> Result<Outcome, Error> {
+        match self.wait(|event| matches!(event, Seen::Command(request, _) if *request == id)) {
+            Seen::Command(_, result) => result,
+            _ => unreachable!(),
+        }
+    }
+
+    fn project(&mut self, path: &Path) -> i64 {
+        let request = self.workspace.add_project(path.into()).unwrap();
+        let Outcome::Project(id) = self.result(request).unwrap() else {
+            panic!("expected project")
+        };
+        id
+    }
+
+    fn launch(&mut self, path: &Path, project: i64, profile: i64) -> Uuid {
+        let (request, uuid) = self
+            .workspace
+            .create_session(project, path.into(), profile)
+            .unwrap();
+        assert_eq!(self.result(request).unwrap(), Outcome::Session(uuid));
+        uuid
+    }
+}
+
+fn session(s: &WorkspaceSnapshot, uuid: Uuid) -> Option<&SessionSnapshot> {
+    s.sessions.iter().find(|s| s.uuid == uuid)
+}
+
+fn db(home: &Path) -> Connection {
+    Connection::open_with_flags(home.join("anyone.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+#[derive(Debug)]
+struct Row {
+    state: String,
+    closing: bool,
+    archived: Option<i64>,
+    pid: Option<u32>,
+    started: Option<i64>,
+    error: Option<String>,
+}
+
+fn row(home: &Path, uuid: Uuid) -> Row {
+    db(home).query_row(
+        "SELECT state, closing, archived_at, pid, pid_started_at, last_error FROM sessions WHERE id = ?",
+        [model::uuid_text(&uuid)],
+        |r| Ok(Row { state: r.get(0)?, closing: r.get(1)?, archived: r.get(2)?, pid: r.get(3)?, started: r.get(4)?, error: r.get(5)? }),
+    ).unwrap()
+}
+
+fn bind(home: &Path) -> UnixListener {
+    fs::create_dir(home.join("run")).unwrap();
+    fs::set_permissions(home.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
+    UnixListener::bind(home.join("run/anyoned.sock")).unwrap()
+}
+
+fn accepted(listener: UnixListener, version: u32) -> UnixStream {
+    let (mut conn, _) = listener.accept().unwrap();
+    conn.set_read_timeout(Some(WAIT)).unwrap();
+    conn.set_write_timeout(Some(WAIT)).unwrap();
+    let Request::Hello { request_id, .. } = request(&mut conn).unwrap() else {
+        panic!("expected Hello")
+    };
+    reply(
+        &mut conn,
+        Wire::Hello {
+            request_id,
+            protocol: version,
+            daemon_version: "fixture".into(),
+            pid: 42,
+            alive_sessions: 1,
+        },
+    );
+    conn
+}
+
+fn request(conn: &mut UnixStream) -> Option<Request> {
+    let mut prefix = [0; 4];
+    if let Err(error) = conn.read_exact(&mut prefix) {
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
+        return None;
+    }
+    let mut bytes = vec![0; 4 + protocol::frame_len(prefix).unwrap()];
+    bytes[..4].copy_from_slice(&prefix);
+    conn.read_exact(&mut bytes[4..]).unwrap();
+    Some(Request::decode(&bytes).unwrap())
+}
+
+fn reply(conn: &mut UnixStream, message: Wire) {
+    conn.write_all(&message.encode().unwrap()).unwrap();
+}
+
+fn empty_list(conn: &mut UnixStream) {
+    let Request::List { request_id } = request(conn).unwrap() else {
+        panic!("expected List")
+    };
+    reply(
+        conn,
+        Wire::Sessions {
+            request_id,
+            sessions: Vec::new(),
+        },
+    );
+}
+
+fn remote_list(home: &Path) -> Vec<Remote> {
+    let mut socket = UnixStream::connect(home.join("run/anyoned.sock")).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    send(
+        &mut socket,
+        Request::Hello {
+            request_id: 1,
+            protocol: protocol::VERSION,
+            client_version: "probe".into(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(recv(&mut socket).unwrap(), Wire::Hello { .. }));
+    send(&mut socket, Request::List { request_id: 2 }).unwrap();
+    match recv(&mut socket).unwrap() {
+        Wire::Sessions { sessions, .. } => sessions,
+        _ => panic!("expected sessions"),
+    }
+}
+
+#[test]
+fn waits_for_first_hydration_and_persists_before_a_rejected_spawn() {
+    let temp = temp();
+    let f = Fixture::new(temp.path());
+    let gate = f.home.join("gate");
+    let listener = bind(&f.home);
+    let home = f.home.clone();
+    let peer = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION);
+        empty_list(&mut conn);
+        let Request::Spawn {
+            request_id,
+            uuid,
+            argv,
+            env,
+            ..
+        } = request(&mut conn).unwrap()
+        else {
+            panic!("expected Spawn")
+        };
+        assert_eq!(row(&home, uuid).state, "Starting");
+        assert!(argv[0].ends_with("/bin/claude"));
+        assert_eq!(&argv[1..], ["--session-id", model::uuid_text(&uuid)]);
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "ANYONE_SESSION_ID" && v == model::uuid_text(&uuid))
+        );
+        // Reject before creating a PTY: the daemon has observed the committed row.
+        reply(
+            &mut conn,
+            Wire::Error {
+                request_id,
+                code: ErrorCode::System,
+                message: "fixture rejection".into(),
+            },
+        );
+        assert!(request(&mut conn).is_none());
+    });
+    let mut client = Client::open(&f.home, f.hydrate(Some(&gate)));
+    let project = client.project(&f.project);
+    let (create, uuid) = client
+        .workspace
+        .create_session(project, f.project.clone(), 1)
+        .unwrap();
+    let (_, starting, _) = client
+        .snapshot(|snap| session(snap, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Starting));
+    let fence = client.workspace.set_app_active(true).unwrap();
+    client.result(fence).unwrap();
+    assert_eq!(row(&f.home, uuid).state, "Starting");
+    assert!(!f.home.join("env-cache.json").exists());
+    fs::write(gate, b"").unwrap();
+    assert!(matches!(
+        client.result(create),
+        Err(Error::Runtime(RuntimeError::System))
+    ));
+    let (snapshot, exited, _) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Exited));
+    assert!(exited.duration_since(starting) >= Duration::from_millis(250));
+    let failure = row(&f.home, uuid);
+    assert_eq!(failure.state, "Exited");
+    assert!(failure.pid.is_none() && failure.archived.is_none());
+    assert_eq!(session(&snapshot, uuid).unwrap().last_error, failure.error);
+    assert!(failure.error.is_some());
+    drop(client);
+    peer.join().unwrap();
+}
+
+#[test]
+fn cancelling_hydration_retains_the_unlaunched_row_for_startup() {
+    let temp = temp();
+    let f = Fixture::new(temp.path());
+    let mut client = Client::open(&f.home, f.hydrate(Some(&f.home.join("never"))));
+    let project = client.project(&f.project);
+    let (_, uuid) = client
+        .workspace
+        .create_session(project, f.project.clone(), 1)
+        .unwrap();
+    client.snapshot(|s| session(s, uuid).is_some());
+    client.workspace.close();
+    assert_eq!(row(&f.home, uuid).state, "Starting");
+    assert!(!f.home.join("run/anyoned.sock").exists());
+    let mut reopened = Client::open(&f.home, Box::new(|_, _| Err(env::Error::NoMarker)));
+    reopened.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+    assert_eq!(row(&f.home, uuid).state, "Dormant");
+    let focus = reopened.workspace.focus(uuid).unwrap();
+    assert!(matches!(reopened.result(focus), Err(Error::NeedsRecovery)));
+    let (req, failed) = reopened
+        .workspace
+        .create_session(project, f.project.clone(), 1)
+        .unwrap();
+    assert!(matches!(
+        reopened.result(req),
+        Err(Error::Launch(crate::agents::LaunchError::MissingCli(
+            crate::agents::AgentKind::Claude
+        )))
+    ));
+    assert_eq!(row(&f.home, failed).state, "Exited");
+    assert!(!f.home.join("run/anyoned.sock").exists());
+}
+
+#[test]
+fn close_records_intent_before_the_wire_and_archives_after_exit() {
+    let temp = temp();
+    let f = Fixture::new(temp.path());
+    f.warm();
+    let listener = bind(&f.home);
+    let home = f.home.clone();
+    let (seen, close_seen) = mpsc::channel();
+    let (send_exit, exit_now) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION);
+        empty_list(&mut conn);
+        let Request::Spawn {
+            request_id, uuid, ..
+        } = request(&mut conn).unwrap()
+        else {
+            panic!("expected Spawn")
+        };
+        let pid = std::process::id() as i32;
+        reply(
+            &mut conn,
+            Wire::Spawned {
+                request_id,
+                uuid,
+                pid,
+            },
+        );
+        let Request::Close {
+            request_id,
+            uuid: closed,
+        } = request(&mut conn).unwrap()
+        else {
+            panic!("expected Close")
+        };
+        assert_eq!(uuid, closed);
+        let closing = row(&home, uuid);
+        assert!(closing.closing && closing.archived.is_none());
+        assert_eq!(closing.state, "Live");
+        reply(&mut conn, Wire::Ok { request_id });
+        seen.send(()).unwrap();
+        exit_now.recv_timeout(WAIT).unwrap();
+        reply(
+            &mut conn,
+            Wire::Exit {
+                uuid,
+                exit: Exit::Signal(libc::SIGHUP),
+            },
+        );
+        while let Some(req) = request(&mut conn) {
+            match req {
+                Request::List { request_id } => reply(
+                    &mut conn,
+                    Wire::Sessions {
+                        request_id,
+                        sessions: vec![Remote {
+                            uuid,
+                            pid,
+                            size: SIZE,
+                            head: 0,
+                            tail: 0,
+                            exit: Some(Exit::Signal(libc::SIGHUP)),
+                            group_alive: false,
+                        }],
+                    },
+                ),
+                Request::Close {
+                    request_id,
+                    uuid: closed,
+                }
+                | Request::Detach {
+                    request_id,
+                    uuid: closed,
+                } => {
+                    assert_eq!(closed, uuid);
+                    reply(&mut conn, Wire::Ok { request_id });
+                }
+                _ => panic!("unexpected request during close"),
+            }
+        }
+    });
+    // A valid cache permits this launch while a fresh hydration is still blocked.
+    let mut client = Client::open(&f.home, f.hydrate(Some(&f.home.join("blocked-refresh"))));
+    let project = client.project(&f.project);
+    let uuid = client.launch(&f.project, project, 1);
+    let close = client.workspace.close_session(uuid).unwrap();
+    client.result(close).unwrap();
+    close_seen.recv_timeout(WAIT).unwrap();
+    client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Closing));
+    assert!(row(&f.home, uuid).archived.is_none());
+    client
+        .queued
+        .retain(|event| !matches!(event, Seen::Snapshot(..)));
+    send_exit.send(()).unwrap();
+    client.snapshot(|s| session(s, uuid).is_none());
+    let archived = row(&f.home, uuid);
+    assert_eq!(archived.state, "Exited");
+    assert!(archived.pid.is_none());
+    drop(client);
+    peer.join().unwrap();
+}
+
+fn set_extra_env(home: &Path) {
+    let (mut store, _) = store::Store::open_at(home).unwrap();
+    let mut claude = store.load().unwrap().profiles.remove(0);
+    claude.fields.launch.extra_env_json = r#"{"M2_ENV":"snapshot-secret-9ea"}"#.into();
+    store.update_profile(claude.id, &claude.fields).unwrap();
+}
+
+#[test]
+fn persists_fingerprint_and_restarts_without_attaching_then_replays_on_focus() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    set_extra_env(&f.home);
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let uuid = client.launch(&f.project, project, 1);
+    let (live, _, _) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live));
+    assert_eq!(live.running_count, 1);
+    assert!(!format!("{live:?}").contains("snapshot-secret-9ea"));
+    let bound = row(&f.home, uuid);
+    assert_eq!(bound.pid, session(&live, uuid).unwrap().pid);
+    assert_eq!(
+        bound.started,
+        crate::observe::start_time(bound.pid.unwrap() as i32).unwrap()
+    );
+    assert!(bound.started.is_some());
+    let blocked = client.workspace.remove_project(project).unwrap();
+    assert!(matches!(client.result(blocked), Err(Error::ProjectInUse)));
+    drop(client);
+
+    let mut client = f.open();
+    let (reopened, _, state_thread) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live));
+    assert!(session(&reopened, uuid).unwrap().core_id.is_none());
+    assert_eq!(remote_list(&f.home)[0].pid, bound.pid.unwrap() as i32);
+    // Not even a passive Live session needs periodic mailbox polling.
+    thread::sleep(Duration::from_millis(100));
+    let cpu = thread_cpu_micros(state_thread);
+    thread::sleep(Duration::from_millis(500));
+    let idle = thread_cpu_micros(state_thread) - cpu;
+    println!("unattached Live, state thread idle for 500ms: {idle} µs CPU");
+    assert_eq!(idle, 0);
+
+    let focus = client.workspace.focus(uuid).unwrap();
+    client.result(focus).unwrap();
+    let (attached, _, _) = client.snapshot(|s| s.focused == Some(uuid));
+    let id = session(&attached, uuid).unwrap().core_id.unwrap();
+    let visible = client.workspace.set_visible(uuid, true).unwrap();
+    client.result(visible).unwrap();
+    client.wait(
+        |event| matches!(event, Seen::Dirty(raw, thread) if *raw == id && thread == "anyone-io"),
+    );
+    eventually(|| {
+        client
+            .workspace
+            .runtime()
+            .screen_text(id)
+            .is_ok_and(|s| s.contains("overlay and identity ok"))
+    });
+
+    // An independent client can displace us, but focus must not take it back.
+    let second = daemon.runtime(Box::new(|_, _| {}));
+    let second_id = second.attach(uuid, SIZE).unwrap();
+    client.wait(|event| matches!(event, Seen::Detached(raw) if *raw == id));
+    client.snapshot(|s| {
+        session(s, uuid).is_some_and(|s| s.displaced && s.lifecycle == Lifecycle::Live)
+    });
+    let focus = client.workspace.focus(uuid).unwrap();
+    assert!(matches!(client.result(focus), Err(Error::Detached)));
+    second.write(second_id, b"a").unwrap();
+}
+
+#[test]
+fn background_exits_are_throttled_and_the_last_snapshot_has_both() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    script(
+        &f.bin.join("claude"),
+        r#"
+        while [ ! -e "$HOME/finish" ]; do /bin/sleep .01; done
+        exit 32
+    "#,
+    );
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let first = client.launch(&f.project, project, 1);
+    let second = client.launch(&f.project, project, 1);
+    let (_, live, _) = client.snapshot(|s| s.running_count == 2);
+    fs::write(f.home.join("finish"), b"").unwrap();
+    let (final_snapshot, complete, _) = client.snapshot(|s| {
+        [first, second]
+            .iter()
+            .all(|id| session(s, *id).is_some_and(|s| s.last_exit_code == Some(32)))
+    });
+    assert_eq!(final_snapshot.running_count, 0);
+    let mut last = live;
+    for time in client
+        .queued
+        .iter()
+        .filter_map(|seen| match seen {
+            Seen::Snapshot(_, time, _) if *time > live => Some(*time),
+            _ => None,
+        })
+        .chain([complete])
+    {
+        assert!(time.duration_since(last) >= Duration::from_millis(250));
+        last = time;
+    }
+}
+
+fn thread_cpu_micros(thread: libc::mach_port_t) -> i64 {
+    // SAFETY: thread is a live port and thread_info initializes this layout on success.
+    unsafe {
+        let mut info = MaybeUninit::<libc::thread_basic_info>::uninit();
+        let mut count = libc::THREAD_BASIC_INFO_COUNT;
+        assert_eq!(
+            libc::thread_info(
+                thread,
+                libc::THREAD_BASIC_INFO as u32,
+                info.as_mut_ptr().cast(),
+                &mut count
+            ),
+            0
+        );
+        let info = info.assume_init();
+        i64::from(info.user_time.seconds + info.system_time.seconds) * 1_000_000
+            + i64::from(info.user_time.microseconds + info.system_time.microseconds)
+    }
+}

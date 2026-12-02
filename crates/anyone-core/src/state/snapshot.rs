@@ -110,7 +110,6 @@ impl State {
             })
             .collect();
         self.push.pending = false;
-        self.push.last = Some(Instant::now());
         (self.events)(Event::Snapshot(&WorkspaceSnapshot {
             projects: self.projects.clone(),
             profiles,
@@ -119,5 +118,6 @@ impl State {
             focused: self.focused,
             app_active: self.app_active,
         }));
+        self.push.last = Some(Instant::now());
     }
 }
