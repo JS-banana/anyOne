@@ -454,6 +454,10 @@ impl<'a> Driver<'a> {
         } else if catchup.size != target {
             self.resize(id, target);
         }
+        self.sessions
+            .get_mut(&id)
+            .expect("replaying session")
+            .finish_replay_render();
     }
 
     fn redraw_if_visible(&mut self, id: u64) {

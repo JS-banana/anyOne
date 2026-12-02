@@ -357,13 +357,21 @@ fn empty_history_completes_without_waiting_for_output() {
     let rt = daemon.runtime(callback);
     assert_eq!(list(&rt, &rx)[0].tail, 0);
     let id = rt.attach(uuid, SIZE).unwrap();
-    assert!(matches!(rx.recv_timeout(WAIT).unwrap(), Seen::Dirty(session) if session == id));
     assert!(
         matches!(rx.recv_timeout(WAIT).unwrap(), Seen::Mouse(session, mode) if session == id && mode == MouseMode::default())
     );
     assert!(
         matches!(rx.recv_timeout(WAIT).unwrap(), Seen::Summary(session, s) if session == id && s.exit.is_none())
     );
+    assert!(
+        matches!(
+            rx.recv_timeout(Duration::from_millis(25)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "hidden sessions must not wake the renderer"
+    );
+    rt.visible(id, true).unwrap();
+    assert!(matches!(rx.recv_timeout(WAIT).unwrap(), Seen::Dirty(session) if session == id));
     rt.close(id).unwrap();
 }
 

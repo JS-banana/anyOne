@@ -113,7 +113,6 @@ fn a_single_output_frame_switches_effects_and_releases_deferred_input_at_end() {
         output(uuid, before.len() as u64, &[history, live].concat()),
     );
     assert_eq!(paste.join().unwrap(), Ok(()));
-    assert!(matches!(rx.recv_timeout(WAIT).unwrap(), Seen::Dirty(session) if session == id));
     assert!(
         matches!(rx.recv_timeout(WAIT).unwrap(), Seen::Mouse(session, mode) if session == id && mode.reporting)
     );
@@ -124,6 +123,7 @@ fn a_single_output_frame_switches_effects_and_releases_deferred_input_at_end() {
     assert_eq!(history.bells, 0);
     assert!(history.notification.is_none() && history.clipboard.is_none());
     assert_eq!((history.dropped_replies, history.dropped_clipboard), (0, 0));
+    assert!(matches!(rx.recv_timeout(WAIT).unwrap(), Seen::Dirty(session) if session == id));
     let live = observe(&rx, |event| match event {
         Seen::Summary(_, s) => Some(s),
         _ => None,
@@ -328,6 +328,42 @@ fn lagged_replaces_screen_and_reattaches_both_during_replay_and_live() {
         assert!(summary.status.is_none() && summary.exit.is_none() && !summary.io_error);
         assert!(shared.inbox.lock().unwrap().sessions[&id].writable);
     }
+}
+
+#[test]
+fn replay_done_waits_for_synchronized_output_before_dirty() {
+    let uuid = test_uuid();
+    let home = temp();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (mut driver, mut peer) = driver(&shared, home.path());
+    let (callback, rx) = events();
+    let history = b"\x1b[?2026hheld";
+    let end = history.len() as u64;
+    let id = inject_attach(&mut driver, &mut peer, SIZE, end, &*callback);
+    driver.command(Command::Visible(id, true), &*callback);
+    driver.message(output(uuid, 0, history), &*callback);
+    driver
+        .sessions
+        .get_mut(&id)
+        .unwrap()
+        .tick(id, &*callback, Instant::now());
+    assert!(matches!(rx.try_recv().unwrap(), Seen::Mouse(session, _) if session == id));
+    assert!(matches!(rx.try_recv().unwrap(), Seen::Summary(session, _) if session == id));
+    assert!(
+        rx.try_recv().is_err(),
+        "replay must respect the live sync hold"
+    );
+    driver.message(output(uuid, end, b"\x1b[?2026l"), &*callback);
+    driver
+        .sessions
+        .get_mut(&id)
+        .unwrap()
+        .tick(id, &*callback, Instant::now());
+    assert!(matches!(rx.try_recv().unwrap(), Seen::Dirty(session) if session == id));
 }
 
 #[test]

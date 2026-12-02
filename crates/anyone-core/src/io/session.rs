@@ -140,18 +140,24 @@ impl Session {
         {
             let mut terminal = self.screen.lock().unwrap();
             self.summary.title = terminal.title().unwrap_or_default();
-            terminal.render_paused = false;
             if self.write_closed {
                 self.hold_due = None;
                 self.engine_hold = None;
                 terminal.release_render_hold();
             }
         }
-        self.last_dirty = Some(Instant::now());
-        callback(id, Event::Dirty);
         self.published_mouse_mode = self.effective_mouse_mode();
         callback(id, Event::MouseMode(self.published_mouse_mode));
         self.publish_summary(id, callback);
+    }
+
+    pub(super) fn finish_replay_render(&mut self) {
+        // Keep the VT paused continuously if replay hands off to a redraw.
+        // A renderer already scheduled by the host must not see a gap.
+        if !self.redraw.as_ref().is_some_and(Redraw::active) {
+            self.screen.lock().unwrap().render_paused = false;
+        }
+        self.dirty(Instant::now(), true);
     }
 
     fn effective_mouse_mode(&self) -> MouseMode {

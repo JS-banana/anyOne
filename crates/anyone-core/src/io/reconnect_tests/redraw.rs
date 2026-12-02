@@ -148,6 +148,16 @@ fn resize_during_redraw_sends_new_target_and_cancels_the_old_deadline() {
         &*callback,
     );
     driver.command(Command::Visible(id, true), &*callback);
+    let screen = Arc::clone(&driver.sessions[&id].screen);
+    let callback: Box<Callback> = Box::new(move |id, event| {
+        if matches!(event, Event::Summary(_)) {
+            assert!(
+                screen.lock().unwrap().render_paused,
+                "replay must hand off directly to redraw"
+            );
+        }
+        callback(id, event);
+    });
     driver.message(
         Message::Output {
             uuid,
@@ -164,7 +174,7 @@ fn resize_during_redraw_sends_new_target_and_cancels_the_old_deadline() {
         panic!("expected temporary resize")
     };
     assert_eq!(size, Size { cols: 79, ..SIZE });
-    while rx.try_recv().is_ok() {}
+    assert!(rx.try_iter().all(|event| !matches!(event, Seen::Dirty(_))));
     driver.message(
         Message::Output {
             uuid,
