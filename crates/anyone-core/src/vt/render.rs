@@ -621,6 +621,37 @@ unsafe fn read_cell(
 }
 
 impl Terminal {
+    pub(super) fn restore_cursor(&mut self) -> Result<(c_int, bool)> {
+        if self.render.is_none() {
+            self.render = Some(Render::new()?);
+        }
+        let render = self.render.as_mut().unwrap();
+        let state = render.state;
+        let mut style = 0i32;
+        let mut blinking = false;
+        // SAFETY: exclusive terminal and render state under the session lock.
+        // VISUAL_STYLE (10) and BLINKING (12) write a C enum and bool.
+        // Reuse the frame renderer's state: begin consumes terminal dirt,
+        // and we leave it on that state for the next frame, without clean.
+        let update = unsafe {
+            check(ghostty_render_state_begin_update(
+                state,
+                self.handle.as_ptr(),
+            ))
+            .and_then(|()| check(ghostty_render_state_end_update(state)))
+        };
+        if update.is_err() {
+            render.last = None; // Force a full rebuild if the update consumed dirt before failing.
+        }
+        update?;
+        // SAFETY: the update completed and both outputs match render.h.
+        unsafe {
+            check(ghostty_render_state_get(state, 10, output(&mut style)))?;
+            check(ghostty_render_state_get(state, 12, output(&mut blinking)))?;
+        }
+        Ok((style, blinking))
+    }
+
     pub(crate) fn render_frame(
         &mut self,
         atlas: &mut Atlas,

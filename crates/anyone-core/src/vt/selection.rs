@@ -12,9 +12,9 @@ pub(crate) use text::SelectionError;
 
 #[repr(C)]
 pub(super) struct Selection {
-    start: GridRef,
-    end: GridRef,
-    rectangle: bool,
+    pub(super) start: GridRef,
+    pub(super) end: GridRef,
+    pub(super) rectangle: bool,
 }
 
 #[repr(C)]
