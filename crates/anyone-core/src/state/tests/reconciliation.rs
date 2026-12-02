@@ -256,7 +256,7 @@ fn a_socket_loss_is_not_an_exit_and_preserves_the_old_fingerprint() {
     let listener = bind(&f.home);
     let (drop_peer, disconnect) = mpsc::channel();
     let peer = thread::spawn(move || {
-        let mut conn = accepted(listener, protocol::VERSION);
+        let mut conn = accepted(listener, protocol::VERSION, 0);
         empty_list(&mut conn);
         let Request::Spawn {
             request_id, uuid, ..
@@ -294,17 +294,36 @@ fn a_socket_loss_is_not_an_exit_and_preserves_the_old_fingerprint() {
 }
 
 #[test]
-fn an_incompatible_list_preserves_live_rows_and_never_launches() {
+fn incompatible_startup_preserves_live_rows_and_does_not_replace_the_daemon() {
     let temp = temp();
     let f = Fixture::new(temp.path());
     f.warm();
     let uuid = insert_missing(&f.home, &f.project, Lifecycle::Live);
     let listener = bind(&f.home);
+    let launch_listener = listener.try_clone().unwrap();
+    let binary = f.bin.join("fake-daemon");
+    script(&binary, r#": > "$ANYONE_HOME/should-not-launch""#);
     let peer = thread::spawn(move || {
-        let mut conn = accepted(listener, protocol::VERSION + 1);
+        // Even an empty incompatible daemon is left alone at startup.
+        let mut conn = accepted(listener, protocol::VERSION + 1, 0);
+        assert!(request(&mut conn).is_none());
+        // An explicit create rechecks. The old daemon must be able to veto
+        // replacement if another compatible client has since started a session.
+        let mut conn = accepted(launch_listener, protocol::VERSION + 1, 0);
+        let Request::Shutdown { request_id } = request(&mut conn).unwrap() else {
+            panic!("expected Shutdown")
+        };
+        reply(
+            &mut conn,
+            Wire::Error {
+                request_id,
+                code: ErrorCode::Busy,
+                message: "fixture is busy".into(),
+            },
+        );
         assert!(request(&mut conn).is_none());
     });
-    let mut client = f.open();
+    let mut client = Client::open_with_daemon(&f.home, f.hydrate(None), Some(binary));
     client.wait(|seen| {
         matches!(
             seen,
@@ -323,6 +342,17 @@ fn an_incompatible_list_preserves_live_rows_and_never_launches() {
         client.result(req),
         Err(Error::Runtime(RuntimeError::DaemonIncompatible))
     ));
+    let project = session(&snapshot, uuid).unwrap().project_id;
+    let (request, new) = client
+        .workspace
+        .create_session(project, f.project.clone(), 1)
+        .unwrap();
+    assert!(matches!(
+        client.result(request),
+        Err(Error::Runtime(RuntimeError::DaemonIncompatible))
+    ));
+    assert_eq!(row(&f.home, new).state, "Exited");
+    assert!(!f.home.join("should-not-launch").exists());
     let unchanged = row(&f.home, uuid);
     assert_eq!(unchanged.state, "Live");
     assert!(!unchanged.closing && unchanged.archived.is_none());

@@ -127,10 +127,14 @@ struct Client {
 
 impl Client {
     fn open(home: &Path, hydrate: Box<Hydrate>) -> Self {
+        Self::open_with_daemon(home, hydrate, None)
+    }
+
+    fn open_with_daemon(home: &Path, hydrate: Box<Hydrate>, anyoned_path: Option<PathBuf>) -> Self {
         let (tx, events) = mpsc::channel();
         let workspace = Workspace::open_inner(
             home.into(),
-            None,
+            anyoned_path,
             move |event| {
                 let event = match event {
                     Event::Snapshot(s) => {
@@ -252,7 +256,7 @@ fn bind(home: &Path) -> UnixListener {
     UnixListener::bind(home.join("run/anyoned.sock")).unwrap()
 }
 
-fn accepted(listener: UnixListener, version: u32) -> UnixStream {
+fn accepted(listener: UnixListener, version: u32, alive_sessions: u32) -> UnixStream {
     let (mut conn, _) = listener.accept().unwrap();
     conn.set_read_timeout(Some(WAIT)).unwrap();
     conn.set_write_timeout(Some(WAIT)).unwrap();
@@ -266,7 +270,7 @@ fn accepted(listener: UnixListener, version: u32) -> UnixStream {
             protocol: version,
             daemon_version: "fixture".into(),
             pid: 42,
-            alive_sessions: 1,
+            alive_sessions,
         },
     );
     conn
@@ -335,7 +339,7 @@ fn waits_for_first_hydration_and_persists_before_a_rejected_spawn() {
     let listener = bind(&f.home);
     let home = f.home.clone();
     let peer = thread::spawn(move || {
-        let mut conn = accepted(listener, protocol::VERSION);
+        let mut conn = accepted(listener, protocol::VERSION, 0);
         empty_list(&mut conn);
         let Request::Spawn {
             request_id,
@@ -437,7 +441,7 @@ fn close_records_intent_before_the_wire_and_archives_after_exit() {
     let (seen, close_seen) = mpsc::channel();
     let (send_exit, exit_now) = mpsc::channel();
     let peer = thread::spawn(move || {
-        let mut conn = accepted(listener, protocol::VERSION);
+        let mut conn = accepted(listener, protocol::VERSION, 0);
         empty_list(&mut conn);
         let Request::Spawn {
             request_id, uuid, ..

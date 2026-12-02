@@ -244,13 +244,17 @@ impl<'a> Driver<'a> {
         reply: SpawnReply,
         callback: &Callback,
     ) {
-        if self.incompatible {
+        // A workspace launch is an explicit request. Recheck an incompatible
+        // peer in case its sessions have since ended; the hello/shutdown guard
+        // still prevents replacing a daemon with live sessions.
+        if self.incompatible && resolved.is_none() {
             let _ = reply.send(Err(Error::DaemonIncompatible));
             return;
         }
         let size = spec.size;
         match self.prepare_spawn(spec, resolved) {
             Ok((id, uuid, screen, frame)) => {
+                self.incompatible = false;
                 self.spawning.insert(
                     id,
                     PendingSpawn {

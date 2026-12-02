@@ -399,9 +399,6 @@ impl State {
             )
         });
         let spawned = match spec.map_err(Error::Launch).and_then(|spec| {
-            if self.inventory.incompatible {
-                return Err(Error::Runtime(RuntimeError::DaemonIncompatible));
-            }
             self.runtime
                 .spawn_resolved(uuid, spec, INITIAL_SIZE)
                 .map_err(Error::Runtime)
@@ -414,7 +411,13 @@ impl State {
                 }
                 let reason = match &error {
                     Error::Launch(error) => error.to_string(),
-                    Error::Runtime(RuntimeError::DaemonIncompatible) => "守护进程协议不兼容".into(),
+                    Error::Runtime(RuntimeError::DaemonIncompatible) => {
+                        self.inventory.incompatible = true;
+                        self.inventory.known = false;
+                        self.inventory.due = None;
+                        "守护进程协议不兼容".into()
+                    }
+                    Error::Runtime(RuntimeError::Invalid) => "启动规格无效".into(),
                     _ => "无法启动会话".into(),
                 };
                 self.store.record_launch_failure(&s.row.id, &reason)?;
@@ -433,6 +436,12 @@ impl State {
             let _ = self.runtime.visible(spawned.id, true);
         }
         self.mark_live(index, spawned.pid)?;
+        if !self.inventory.known {
+            // An explicit launch may replace a previously incompatible but
+            // now idle daemon. Reconcile only after connecting successfully.
+            self.inventory.incompatible = false;
+            self.schedule_list();
+        }
         Ok(Outcome::Session(uuid))
     }
 
