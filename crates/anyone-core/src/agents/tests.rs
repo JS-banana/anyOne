@@ -51,6 +51,7 @@ fn session(kind: AgentKind, cwd: &Path) -> Session {
         pid_started_at: None,
         last_exit_code: None,
         last_exit_signal: None,
+        last_error: None,
         created_at: 0,
         last_active_at: 0,
         archived_at: None,

@@ -40,6 +40,7 @@ impl From<store::Error> for Error {
 pub enum Event<'a> {
     Io { id: u64, event: IoEvent<'a> },
     Warning(Error),
+    StoreRebuilt,
 }
 
 type Events = dyn for<'a> Fn(Event<'a>) + Send + Sync;
@@ -123,7 +124,8 @@ impl Workspace {
             .spawn(move || {
                 let result = (|| {
                     io::utility_qos()?;
-                    let store = store::Store::open_at(&home)?.0;
+                    let (mut store, status) = store::Store::open_at(&home)?;
+                    let model = store.load()?;
                     let inbox = Arc::clone(&worker);
                     let forward = Arc::clone(&events);
                     let runtime = Runtime::start(
@@ -136,9 +138,9 @@ impl Workspace {
                         anyoned_path,
                         Some(home),
                     )?;
-                    Ok((store, Arc::new(runtime)))
+                    Ok((store, status, model, Arc::new(runtime)))
                 })();
-                let (_store, runtime) = match result {
+                let (_store, status, _model, runtime) = match result {
                     Ok(pair) => pair,
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -147,6 +149,9 @@ impl Workspace {
                 };
                 let end = Shutdown(&worker, &runtime);
                 if ready.send(Ok(Arc::clone(&runtime))).is_ok() {
+                    if status == store::OpenStatus::Rebuilt {
+                        events(Event::StoreRebuilt);
+                    }
                     while worker.receive(None).is_ok() {
                         events(Event::Warning(Error::Runtime(RuntimeError::System)));
                     }
