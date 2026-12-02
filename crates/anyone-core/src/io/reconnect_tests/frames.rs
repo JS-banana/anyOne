@@ -124,26 +124,34 @@ fn a_single_output_frame_switches_effects_and_releases_deferred_input_at_end() {
     assert!(history.notification.is_none() && history.clipboard.is_none());
     assert_eq!((history.dropped_replies, history.dropped_clipboard), (0, 0));
     assert!(matches!(rx.recv_timeout(WAIT).unwrap(), Seen::Dirty(session) if session == id));
-    let live = observe(&rx, |event| match event {
+    let summary = observe(&rx, |event| match event {
         Seen::Summary(_, s) => Some(s),
         _ => None,
     });
-    assert_eq!(live.notification.unwrap().body, "delivered");
-    assert_eq!(live.clipboard.as_deref(), Some("live"));
-    assert_eq!(live.bells, 1);
+    assert_eq!(summary.notification.unwrap().body, "delivered");
+    assert_eq!(summary.clipboard.as_deref(), Some("live"));
+    assert_eq!(summary.bells, 1);
     let expected = b"raw\x1b[13;2u\x1b[Itext\x1b[200~word\x1b[201~\x1b[1;1R";
     let mut actual = Vec::new();
-    while actual.len() < expected.len() {
-        let Request::Input {
-            uuid: target,
-            bytes,
-            ..
-        } = request(&mut peer)
-        else {
-            panic!("expected only live input")
-        };
-        assert_eq!(target, uuid);
-        actual.extend(bytes);
+    let mut restored = false;
+    while actual.len() < expected.len() || !restored {
+        match request(&mut peer) {
+            Request::Input {
+                uuid: target,
+                bytes,
+                ..
+            } => {
+                assert_eq!(target, uuid);
+                actual.extend(bytes);
+            }
+            Request::Restore {
+                uuid: target, at, ..
+            } if !restored => {
+                assert_eq!((target, at), (uuid, end + live.len() as u64));
+                restored = true;
+            }
+            other => panic!("expected live input or restore, got {other:?}"),
+        }
     }
     assert_eq!(actual, expected);
     assert_quiet(&mut peer);
