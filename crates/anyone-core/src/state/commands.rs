@@ -121,6 +121,7 @@ impl State {
             Action::CreateSession(uuid, project, cwd, profile) => {
                 match self.create(uuid, project, &cwd, profile) {
                     Ok(()) => {
+                        self.push_snapshot();
                         let _ = self.mailbox.send(Message::Launch(request, uuid));
                         return;
                     }
@@ -129,6 +130,13 @@ impl State {
             }
             action => self.apply(action),
         };
+        self.complete_user(request, result);
+    }
+
+    fn complete_user(&mut self, request: CommandId, result: Result<Outcome, Error>) {
+        if result.is_ok() {
+            self.push_snapshot();
+        }
         self.complete(request, result);
     }
 
@@ -302,7 +310,7 @@ impl State {
                 let result = result
                     .and_then(|project| self.insert_project(project))
                     .map(Outcome::Project);
-                self.complete(request, result);
+                self.complete_user(request, result);
             }
             GitJob::Adopt {
                 remote,
@@ -413,12 +421,14 @@ impl State {
                 let s = &mut self.sessions[index];
                 s.row.state = Lifecycle::Exited.as_str().into();
                 s.row.last_error = Some(reason);
+                self.push.pending = true;
                 return Err(error);
             }
         };
         let s = &mut self.sessions[index];
         s.core_id = Some(spawned.id);
         s.remote = Some(INITIAL_SIZE);
+        self.push.pending = true;
         if s.visible {
             let _ = self.runtime.visible(spawned.id, true);
         }
@@ -439,6 +449,12 @@ impl State {
             return Ok(());
         }
         let started = observe::start_time(pid).ok().flatten();
+        if s.row.state == Lifecycle::Live.as_str()
+            && s.row.pid == Some(pid_unsigned)
+            && s.row.pid_started_at == started
+        {
+            return Ok(());
+        }
         self.store
             .mark_session_live(&s.row.id, pid_unsigned, started)?;
         s.row.state = Lifecycle::Live.as_str().into();
@@ -447,6 +463,7 @@ impl State {
         s.row.last_exit_code = None;
         s.row.last_exit_signal = None;
         s.row.last_error = None;
+        self.push.pending = true;
         Ok(())
     }
 
@@ -485,6 +502,7 @@ impl State {
         if !s.row.closing {
             self.store.set_session_closing(&s.row.id, true)?;
             s.row.closing = true;
+            self.push.pending = true;
         }
         if s.remote.is_some() {
             self.runtime.close_remote(uuid).map_err(Error::Runtime)?;

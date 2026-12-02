@@ -51,6 +51,9 @@ impl State {
 
     pub(super) fn listed(&mut self, result: Result<Vec<RemoteSession>, RuntimeError>) {
         self.inventory.listing = false;
+        if self.push.last.is_none() {
+            self.push.pending = true;
+        }
         match result {
             Ok(sessions) => {
                 self.inventory.known = true;
@@ -74,6 +77,7 @@ impl State {
             io::RemoteEvent::Disconnected => {
                 self.inventory.known = false;
                 self.schedule_list();
+                (self.events)(Event::DaemonDisconnected);
             }
             io::RemoteEvent::ProcessEnded(uuid) => {
                 if let Ok(index) = self.index(uuid) {
@@ -172,6 +176,7 @@ impl State {
                 },
             )?;
             s.row.state = lifecycle.into();
+            self.push.pending = true;
             if let Some(id) = s.core_id.take() {
                 let _ = self.runtime.release(id);
             }
@@ -265,6 +270,7 @@ impl State {
             session.remote = Some(remote.size);
             let index = self.sessions.len();
             self.sessions.push(session);
+            self.push.pending = true;
             self.mark_live(index, remote.pid)?;
             self.runtime
                 .watch_exit(remote.uuid, remote.pid)

@@ -96,7 +96,7 @@ pub enum OpenStatus {
     Rebuilt,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ProjectFields {
     pub key: String,
     pub name: String,
@@ -106,7 +106,7 @@ pub struct ProjectFields {
     pub created_at: i64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Project {
     pub id: i64,
     pub fields: ProjectFields,

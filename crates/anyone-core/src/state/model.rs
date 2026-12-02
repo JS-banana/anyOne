@@ -1,5 +1,6 @@
 use super::{
     reconcile::{GitJob, Inventory},
+    snapshot::Push,
     *,
 };
 use anyoned::protocol::Exit;
@@ -101,6 +102,7 @@ pub(super) struct State {
     pub git_thread: Option<(GitJob, JoinHandle<()>)>,
     pub git_pending: VecDeque<(GitJob, PathBuf)>,
     pub inventory: Inventory,
+    pub push: Push,
 }
 
 impl State {
@@ -137,6 +139,7 @@ impl State {
             git_thread: None,
             git_pending: VecDeque::new(),
             inventory: Inventory::default(),
+            push: Push::default(),
         }
     }
 
@@ -157,17 +160,32 @@ impl State {
         self.list_sessions();
         let mut deferred = VecDeque::new();
         while !self.mailbox.is_stopped() {
+            if self
+                .push
+                .deadline()
+                .is_some_and(|due| Instant::now() >= due)
+            {
+                self.push_snapshot();
+            }
+            if !self.inventory.listing
+                && self.inventory.due.is_some_and(|due| Instant::now() >= due)
+            {
+                self.list_sessions();
+            }
+            let deadline = self
+                .push
+                .deadline()
+                .into_iter()
+                .chain(self.inventory.due.filter(|_| !self.inventory.listing))
+                .min();
             let message = match (!self.inventory.listing)
                 .then(|| deferred.pop_front())
                 .flatten()
             {
                 Some(message) => message,
-                None => match self.mailbox.receive(self.inventory.due) {
+                None => match self.mailbox.receive(deadline) {
                     Ok(Some(message)) => message,
-                    Ok(None) => {
-                        self.list_sessions();
-                        continue;
-                    }
+                    Ok(None) => continue,
                     Err(_) => break,
                 },
             };
@@ -216,6 +234,7 @@ impl State {
                     if let Some(session) = self.sessions.iter_mut().find(|s| s.core_id == Some(id))
                     {
                         session.displaced = true;
+                        self.push.pending = true;
                         if let Some(pid) = session.row.pid {
                             let _ = self.runtime.watch_exit(session.uuid, pid as i32);
                         }
@@ -254,6 +273,7 @@ impl State {
             // A lost transport is not a process exit.
             let _ = self.runtime.release(id);
             self.sessions[index].core_id = None;
+            self.push.pending = true;
             self.schedule_list();
         } else if let Some(exit) = summary.exit {
             self.exited(index, exit)?;
@@ -263,12 +283,15 @@ impl State {
 
     pub(super) fn exited(&mut self, index: usize, exit: Exit) -> Result<(), Error> {
         let s = &mut self.sessions[index];
-        if s.row.state != "Exited" {
-            let (code, signal) = match exit {
-                Exit::Code(code) => (Some(code), None),
-                Exit::Signal(signal) => (None, Some(signal)),
-                Exit::Unknown => (None, None),
-            };
+        let (code, signal) = match exit {
+            Exit::Code(code) => (Some(code), None),
+            Exit::Signal(signal) => (None, Some(signal)),
+            Exit::Unknown => (None, None),
+        };
+        if s.row.state != "Exited"
+            || s.row.last_error.is_some()
+            || (s.row.last_exit_code, s.row.last_exit_signal) != (code, signal)
+        {
             let last_active_at = now()?;
             self.store.record_exit(
                 &s.row.id,
@@ -287,6 +310,7 @@ impl State {
             s.row.last_error = None;
             s.row.pid = None;
             s.row.pid_started_at = None;
+            self.push.pending = true;
         }
         if s.row.closing {
             self.archive(index)?;
@@ -304,6 +328,7 @@ impl State {
             self.focused = None;
         }
         self.sessions.remove(index);
+        self.push.pending = true;
         Ok(())
     }
 }

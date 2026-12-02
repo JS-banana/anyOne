@@ -4,6 +4,7 @@ mod commands;
 mod instance;
 mod model;
 mod reconcile;
+mod snapshot;
 
 use crate::{env, git, io, store};
 pub use crate::{
@@ -18,6 +19,7 @@ pub use anyoned::protocol::{Size, Uuid};
 use commands::Action;
 pub use model::Lifecycle;
 use model::State;
+pub use snapshot::{ProfileSnapshot, SessionSnapshot, WorkspaceSnapshot};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -63,6 +65,8 @@ pub enum Event<'a> {
     },
     Warning(Error),
     StoreRebuilt,
+    DaemonDisconnected,
+    Snapshot(&'a WorkspaceSnapshot),
     Command {
         request: CommandId,
         result: Result<Outcome, Error>,
