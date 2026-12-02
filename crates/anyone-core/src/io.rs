@@ -753,6 +753,8 @@ impl<'a> Driver<'a> {
         let mut commands = VecDeque::with_capacity(MOTION_QUEUE_LIMIT);
         let mut read = false;
         let mut write = false;
+        #[cfg(test)]
+        let mut timer_woke = false;
         loop {
             let stopping = {
                 let mut inbox = self.shared.inbox.lock().unwrap();
@@ -812,8 +814,18 @@ impl<'a> Driver<'a> {
                 s.replay_round(self.shared, id);
                 let (deadline, restore) = s.tick(id, callback, Instant::now());
                 if let Some(restore) = restore {
+                    #[cfg(test)]
+                    let Request::Restore { at, .. } = &restore else {
+                        unreachable!("session tick can only queue Restore")
+                    };
+                    #[cfg(test)]
+                    let at = *at;
                     queue_control(&mut self.socket, restore);
                     control_queued = true;
+                    #[cfg(test)]
+                    if let Some(observer) = &self.shared.inbox.lock().unwrap().restore_observer {
+                        let _ = observer.send(runtime::RestoreQueued { id, at, timer_woke });
+                    }
                 }
                 next = next.into_iter().chain(deadline).min();
                 precise |= s.dirty_due.is_some();
@@ -835,9 +847,19 @@ impl<'a> Driver<'a> {
                 || self.socket.as_ref().is_some_and(Socket::has_buffered)
                 || !self.shared.inbox.lock().unwrap().commands.is_empty();
             (read, write) = (false, false);
+            #[cfg(test)]
+            {
+                timer_woke = false;
+            }
             for ev in self.shared.queue.wait(&mut events, has_local_work)? {
                 match ev.filter {
-                    libc::EVFILT_TIMER => armed = None,
+                    libc::EVFILT_TIMER => {
+                        armed = None;
+                        #[cfg(test)]
+                        {
+                            timer_woke = true;
+                        }
+                    }
                     libc::EVFILT_READ => read = true,
                     libc::EVFILT_WRITE => write = true,
                     _ => (),

@@ -1,4 +1,4 @@
-use super::{frames::*, *};
+use super::{frames::*, runtime::RestoreQueued, *};
 use crate::vt::HOLD_LIMIT;
 
 #[test]
@@ -139,11 +139,33 @@ fn restore_waits_for_ground_and_times_out_a_synchronized_frame() {
     }
 }
 
+fn observe_restores(rt: &Runtime) -> Receiver<RestoreQueued> {
+    let (send, recv) = mpsc::channel();
+    rt.shared.inbox.lock().unwrap().restore_observer = Some(send);
+    recv
+}
+
+fn wait_for_restore(rx: &Receiver<RestoreQueued>, id: u64, at: u64) -> bool {
+    let until = Instant::now() + WAIT;
+    loop {
+        let snapshot = rx
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|error| panic!("expected Restore for session {id} at {at}: {error}"));
+        if (snapshot.id, snapshot.at) == (id, at) {
+            return snapshot.timer_woke;
+        }
+    }
+}
+
 #[test]
 fn trailing_snapshot_restores_truncated_alt_screen_and_kitty_input() {
+    const PRIMARY: &[u8] = b"primary\x1b]2;primary\x07";
+    const ALT: &[u8] = b"\x1b[?2026h\x1b[?1049h\x1b[=5;1u\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006halt-ready";
     let daemon = Embedded::with_ring_capacity(MAX_DATA);
     let home = daemon.home.path();
-    let rt = daemon.runtime(Box::new(|_, _| {}));
+    let (callback, rx) = events();
+    let rt = daemon.runtime(callback);
+    let restores = observe_restores(&rt);
     let (id, uuid) = spawn(
         &rt,
         home,
@@ -152,11 +174,9 @@ fn trailing_snapshot_restores_truncated_alt_screen_and_kitty_input() {
             "-c",
             r#"
         /bin/stty raw -echo
-        printf 'primary'
-        /bin/sleep .02
-        printf '\033[?1049h\033[=5;1u\033[?2004h\033[?1004h\033[?1000h\033[?1002h\033[?1003h\033[?1006halt-ready'
-        /bin/sleep .30
-        : > quiet
+        printf 'primary\033]2;primary\007'
+        /bin/dd bs=1 count=1 of=/dev/null 2>/dev/null || exit 2
+        printf '\033[?2026h\033[?1049h\033[=5;1u\033[?2004h\033[?1004h\033[?1000h\033[?1002h\033[?1003h\033[?1006halt-ready'
         while [ ! -f flood ]; do /bin/sleep .01; done
         /usr/bin/yes 'plain output' 2>/dev/null | /usr/bin/head -c 131072
         printf '\r\nretained'
@@ -164,14 +184,25 @@ fn trailing_snapshot_restores_truncated_alt_screen_and_kitty_input() {
     "#,
         ],
     );
-    screen_has(&rt, id, "alt-ready");
-    eventually(|| home.join("quiet").exists());
+    wait_for_restore(&restores, id, PRIMARY.len() as u64);
+    // A List reply on this socket fences earlier queued Restore frames.
+    assert_eq!(list(&rt, &rx)[0].tail, PRIMARY.len() as u64);
+    rt.write(id, b"x").unwrap();
+
+    let prefix_len = PRIMARY.len() + ALT.len();
+    // The synchronized frame forces a tail check even if the test thread
+    // was descheduled for >250 ms before releasing the child. Since it goes
+    // silent with the hold active, no later Output can trigger the snapshot.
+    assert!(
+        wait_for_restore(&restores, id, prefix_len as u64),
+        "expected a timer-driven snapshot"
+    );
+    assert_eq!(list(&rt, &rx)[0].tail, prefix_len as u64);
     // Flood only after disconnect: later live output must not rescue a
     // missing tail check. The small ring then evicts all the original modes.
     drop(rt);
     fs::write(home.join("flood"), b"").unwrap();
     let mut peer = observer(home);
-    let prefix_len = b"primary\x1b[?1049h\x1b[=5;1u\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006halt-ready".len();
     let tail = (prefix_len + 2 * MAX_DATA + b"\r\nretained".len()) as u64;
     eventually(|| {
         snapshot(&mut peer, uuid).is_some_and(|s| s.head > prefix_len as u64 && s.tail == tail)
@@ -232,4 +263,65 @@ fn trailing_snapshot_restores_truncated_alt_screen_and_kitty_input() {
     rt.key(id, shift_enter()).unwrap();
     file_is(&home.join("capture"), b"\x1b[13;2u");
     rt.close(id).unwrap();
+}
+
+#[test]
+fn restore_preserves_visible_dirty_rows() {
+    use crate::ffi::{AnyoneRuntime, anyone_render_frame};
+    use AnyoneRenderResult::{AnyoneDrawn, AnyoneUnchanged};
+    const FIRST: &[u8] = b"first\r\nlast\x1b[H\x1b]2;restore-ready\x07";
+    const CHANGED: &[u8] = b"\x1b[2;1HZ\x1b[H\x1b]2;restore-changed\x07";
+
+    let daemon = Embedded::new();
+    let (callback, rx) = events();
+    let rt = daemon.runtime(callback);
+    let restores = observe_restores(&rt);
+    let (id, _) = spawn(
+        &rt,
+        daemon.home.path(),
+        &[
+            "/bin/sh",
+            "-c",
+            r#"
+        /bin/stty -echo -opost
+        printf 'first\r\nlast\033[H\033]2;restore-ready\007'
+        IFS= read -r go || exit 2
+        printf '\033[2;1HZ\033[H\033]2;restore-changed\007'
+        exec /bin/cat >/dev/null
+    "#,
+        ],
+    );
+    // Snapshot an untouched hidden session, then exercise its first visible frame.
+    wait_for_restore(&restores, id, FIRST.len() as u64);
+    rt.visible(id, true).unwrap();
+    observe(&rx, |event| {
+        matches!(event, Seen::Dirty(session) if session == id).then_some(())
+    });
+    rt.reset_glyphs(32, 32);
+
+    let mut cells = [AnyoneRenderCell::default(); 80 * 24];
+    let mut frame = AnyoneFrame::default();
+    let draw = |handle: &AnyoneRuntime, cells: &mut [AnyoneRenderCell], frame: &mut AnyoneFrame| {
+        // SAFETY: the runtime and disjoint output buffers are live, and only this thread renders.
+        unsafe { anyone_render_frame(handle, id, cells.as_mut_ptr(), size_of_val(cells), frame) }
+    };
+    let handle = AnyoneRuntime::from_test_runtime(rt);
+    assert_eq!(draw(&handle, &mut cells, &mut frame), AnyoneDrawn);
+    let first_slots = (cells[0].slot, cells[80].slot);
+    assert!(first_slots.0 != 0 && first_slots.1 != 0);
+    assert_eq!(draw(&handle, &mut cells, &mut frame), AnyoneUnchanged);
+
+    let go = b"go\n";
+    // SAFETY: handle is live and the command reads the three-byte literal during the call.
+    let write = unsafe { crate::ffi::anyone_session_write(&handle, id, go.as_ptr(), go.len()) };
+    assert_eq!(write, crate::ffi::AnyoneStatus::AnyoneOk);
+    wait_for_restore(&restores, id, (FIRST.len() + CHANGED.len()) as u64);
+    // The cursor returned to its old position. An existing glyph on the
+    // first row and the new glyph on the second must both survive Restore.
+    assert_eq!(draw(&handle, &mut cells, &mut frame), AnyoneDrawn);
+    assert_eq!(cells[0].slot, first_slots.0);
+    assert!(cells[80].slot != 0 && cells[80].slot != first_slots.1);
+    // SAFETY: handle owns the runtime and this is its session.
+    let close = unsafe { crate::ffi::anyone_session_close(&handle, id) };
+    assert_eq!(close, crate::ffi::AnyoneStatus::AnyoneOk);
 }
