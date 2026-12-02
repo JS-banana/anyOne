@@ -131,14 +131,14 @@ fn footprint() {
     let mut daemon = Binary::launch(home.path(), None);
     let mut observer = Client::connect(home.path());
     observer.hello(VERSION, "bench");
+    let blocks = CAPACITY / MAX_DATA + 1;
+    let writer = format!(
+        "/bin/stty raw -echo; exec /bin/dd if=/dev/zero bs={MAX_DATA} count={blocks} 2>/dev/null"
+    );
     for i in 0..15 {
         let mut client = Client::connect(home.path());
         client.hello(VERSION, "bench");
-        client.spawn(
-            home.path(),
-            uuid(200 + i),
-            "/bin/stty raw -echo; exec /bin/dd if=/dev/zero bs=65536 count=65 2>/dev/null",
-        );
+        client.spawn(home.path(), uuid(200 + i), &writer);
     }
     eventually(|| {
         let list = observer.list();
@@ -150,6 +150,9 @@ fn footprint() {
             })
     });
     let mb = usage(daemon.pid()).ri_phys_footprint as f64 / 1_000_000.0;
-    println!("footprint: 15 full 4 MiB rings, {mb:.2} MB daemon phys_footprint");
+    println!(
+        "footprint: 15 full {} KiB rings, {mb:.2} MB daemon phys_footprint",
+        CAPACITY / 1024
+    );
     assert!(daemon.term().success());
 }

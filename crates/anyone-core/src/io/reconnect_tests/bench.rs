@@ -64,7 +64,7 @@ fn bench_attach() {
     samples.sort_unstable();
     let ms = |p: usize| samples[(p * samples.len()).div_ceil(100) - 1].as_secs_f64() * 1000.0;
     println!(
-        "attach to replay end: {} samples, {} KiB mixed VT stream at {}×{}; P50={:.2} ms, P95={:.2} ms",
+        "attach to attached.end: {} samples, full {} KiB ring of mixed VT output at {}×{}; P50={:.2} ms, P95={:.2} ms",
         samples.len(),
         CAPACITY / 1024,
         size.cols,

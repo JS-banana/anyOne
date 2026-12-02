@@ -158,3 +158,38 @@ fn omits_absent_status_fields_and_rejects_oversized_payloads() {
     let none = src.restore_bytes(None).unwrap();
     assert!(!none.windows(7).any(|w| w == b"\x1b]7501;"));
 }
+
+#[test]
+#[ignore = "release mode-snapshot benchmark on a 200×50 alternate screen"]
+fn bench_restore() {
+    use std::{hint::black_box, time::Instant};
+
+    let mut t = Terminal::new(200, 50).unwrap();
+    t.write(b"\x1b[?1049h\x1b[=5;1u\x1b[?2004h\x1b[?1006h\x1b[6 q\x1b]2;benchmark\x07\x1b]7501;state=working:app=bench:progress=23\x07");
+    let status = t.drain().status.unwrap().unwrap();
+    let mut repaint = b"\x1b[H\x1b[31m".to_vec();
+    for row in 0..50 {
+        if row != 0 {
+            repaint.extend_from_slice(b"\r\n");
+        }
+        repaint.extend_from_slice(&[b'x'; 199]);
+    }
+    t.write(&repaint);
+    let size = t.restore_bytes(Some(&status)).unwrap().len();
+    let mut samples = Vec::with_capacity(2000);
+    for _ in 0..2000 {
+        t.write(&repaint); // Make every row dirty, but time only the snapshot.
+        let start = Instant::now();
+        let bytes = black_box(t.restore_bytes(Some(&status)).unwrap());
+        samples.push(start.elapsed());
+        assert_eq!(bytes.len(), size);
+    }
+    samples.sort_unstable();
+    let micros = |p: usize| samples[(p * samples.len()).div_ceil(100) - 1].as_secs_f64() * 1e6;
+    println!(
+        "restore: {} samples, alternate 200×50 with all rows dirty, {size} bytes; P50={:.2} µs, P99={:.2} µs",
+        samples.len(),
+        micros(50),
+        micros(99)
+    );
+}
