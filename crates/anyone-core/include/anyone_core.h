@@ -124,6 +124,8 @@ enum AnyoneEventKind
   AnyoneRuntimeFailed = 3,
   AnyoneMouseMode = 4,
   AnyoneDaemonVersionMismatch = 5,
+  AnyoneSessions = 6,
+  AnyoneDetached = 7,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneEventKind AnyoneEventKind;
@@ -289,9 +291,24 @@ typedef struct {
 } AnyoneFrame;
 
 typedef struct {
+  /**
+   * Lowercase ASCII UUID; not NUL terminated.
+   */
+  uint8_t uuid[36];
+  int32_t pid;
+  uint16_t cols;
+  uint16_t rows;
+  uint64_t head;
+  uint64_t tail;
+  AnyoneExitKind exit_kind;
+  int32_t exit_value;
+  bool group_alive;
+} AnyoneSessionInfo;
+
+typedef struct {
   AnyoneEventKind kind;
   /**
-   * Zero for a runtime-wide failure; otherwise the session ID.
+   * Zero for a runtime-wide event; otherwise the session ID.
    */
   uint64_t id;
   /**
@@ -343,6 +360,12 @@ typedef struct {
    * Only for AnyoneMouseMode: also track motion without a pressed button.
    */
   bool mouse_motion;
+  /**
+   * Only for AnyoneSessions: status and array borrowed during the callback.
+   */
+  AnyoneStatus sessions_status;
+  const AnyoneSessionInfo *sessions;
+  size_t sessions_count;
 } AnyoneEvent;
 
 typedef struct {
@@ -566,6 +589,15 @@ AnyoneRuntime *anyone_runtime_new(void (*callback)(void *ctx, const AnyoneEvent 
                                   size_t daemon_path_len);
 
 /**
+ * Queues a list request. Results arrive in AnyoneSessions on the IO thread.
+ * Does not start a daemon; an absent daemon yields a successful empty list.
+ *
+ * # Safety
+ * Pass a live runtime or NULL and exclude concurrent anyone_runtime_free.
+ */
+AnyoneStatus anyone_runtime_list_sessions(const AnyoneRuntime *rt);
+
+/**
  * Request IO shutdown without joining, closing sessions, or freeing the handle.
  * Can cancel an in-flight spawn from another thread. Still call anyone_runtime_free.
  *
@@ -595,6 +627,23 @@ AnyoneStatus anyone_runtime_free(AnyoneRuntime *rt);
  * must be readable until the function returns. NULL spec is rejected.
  */
 AnyoneSpawnResult anyone_session_spawn(const AnyoneRuntime *rt, const AnyoneSpawnSpec *spec);
+
+/**
+ * Attaches an existing daemon session without launching a daemon. Returns
+ * after registration, not playback. The new session starts invisible.
+ * On the main thread or from a callback returns AnyoneWouldBlock.
+ *
+ * # Safety
+ * Pass a live runtime or NULL, a readable UUID (36 ASCII bytes), and an
+ * aligned, writable out_id (only written on success).
+ */
+AnyoneStatus anyone_session_attach(const AnyoneRuntime *rt,
+                                   AnyoneText uuid,
+                                   uint16_t cols,
+                                   uint16_t rows,
+                                   uint16_t cell_width_px,
+                                   uint16_t cell_height_px,
+                                   uint64_t *out_id);
 
 /**
  * Creates an invisible, read-only session without a child process. Copies

@@ -2,7 +2,7 @@ use super::poll::Queue;
 use crate::{
     protocol::{ErrorCode, Exit, MAX_DATA, Size, Uuid},
     pty::{self, Closing, Pty},
-    ring::{CAPACITY, Ring},
+    ring::Ring,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -12,12 +12,6 @@ use std::time::{Duration, Instant};
 const WRITE_LIMIT: usize = 8 * 1024 * 1024;
 const REAP_RETRY: Duration = Duration::from_millis(1);
 const CLOSE_LINGER: Duration = Duration::from_secs(1);
-pub(super) const PAUSE_READ_AT: u64 = if CAPACITY / 2 < 512 * 1024 {
-    (CAPACITY / 2) as u64
-} else {
-    512 * 1024
-};
-const RESUME_READ_BELOW: u64 = PAUSE_READ_AT / 2;
 
 pub(super) struct Session {
     pub id: usize,
@@ -59,6 +53,7 @@ impl Session {
         size: Size,
         queue: &Queue,
         close_grace: Duration,
+        ring_capacity: usize,
     ) -> io::Result<Self> {
         let master = pty.master().ok_or(io::ErrorKind::NotConnected)?;
         queue.watch(master as usize, id, libc::EVFILT_READ, libc::EV_ADD, 0)?;
@@ -66,7 +61,7 @@ impl Session {
             id,
             pty,
             size,
-            ring: Ring::default(),
+            ring: Ring::new(ring_capacity),
             restore: None,
             owner: None,
             exit: None,
@@ -193,11 +188,15 @@ impl Session {
         }
     }
 
+    pub fn pause_read_at(&self) -> u64 {
+        (512 * 1024).min(self.ring.capacity() / 2) as u64
+    }
+
     pub fn read_can_resume(&self, next: impl FnOnce() -> Option<u64>) -> bool {
         self.read_paused
             && self
                 .throttled_backlog(next())
-                .is_none_or(|backlog| backlog < RESUME_READ_BELOW)
+                .is_none_or(|backlog| backlog < self.pause_read_at() / 2)
     }
 
     fn throttled_backlog(&self, next: Option<u64>) -> Option<u64> {
@@ -244,21 +243,22 @@ impl Session {
         if let Some(master) = self.pty.master() {
             if !self.eof {
                 let backlog = self.throttled_backlog(next);
+                let pause_at = self.pause_read_at();
                 let threshold = if self.read_paused {
-                    RESUME_READ_BELOW
+                    pause_at / 2
                 } else {
-                    PAUSE_READ_AT
+                    pause_at
                 };
                 let pause = backlog.is_some_and(|backlog| backlog >= threshold);
                 let resumed = self.read_paused && !pause;
                 self.pause_read(queue, master, pause)?;
                 if !pause && (resumed || read_ready || finishing_exit || finished_close) {
                     let limit = backlog.map_or(buf.len(), |backlog| {
-                        buf.len().min((PAUSE_READ_AT - backlog) as usize)
+                        buf.len().min((pause_at - backlog) as usize)
                     });
                     let (n, drained, eof) = read(master, &mut buf[..limit])?;
                     self.ring.push(&buf[..n])?;
-                    if !eof && backlog.is_some_and(|backlog| backlog + n as u64 >= PAUSE_READ_AT) {
+                    if !eof && backlog.is_some_and(|backlog| backlog + n as u64 >= pause_at) {
                         self.pause_read(queue, master, true)?;
                     }
                     #[cfg(test)]

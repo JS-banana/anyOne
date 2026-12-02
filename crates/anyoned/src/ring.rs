@@ -4,28 +4,35 @@ use std::io;
 
 pub const CAPACITY: usize = 4 * 1024 * 1024;
 const BLOCK: usize = MAX_DATA;
-const SLOTS: usize = CAPACITY / BLOCK;
 
 pub struct Ring {
     // Grow by allocating only the blocks touched by output. Unlike resizing a
     // contiguous Vec, this neither copies history nor leaves old large malloc
     // allocations behind while a session grows to fill the ring.
-    blocks: [Option<Box<[u8]>>; SLOTS],
+    blocks: Box<[Option<Box<[u8]>>]>,
     tail: u64,
 }
 
 impl Default for Ring {
     fn default() -> Self {
-        Self {
-            blocks: [const { None }; SLOTS],
-            tail: 0,
-        }
+        Self::new(CAPACITY)
     }
 }
 
 impl Ring {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            blocks: (0..capacity / BLOCK).map(|_| None).collect(),
+            tail: 0,
+        }
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.blocks.len() * BLOCK
+    }
+
     pub fn head(&self) -> u64 {
-        self.tail.saturating_sub(CAPACITY as u64)
+        self.tail.saturating_sub(self.capacity() as u64)
     }
 
     pub fn tail(&self) -> u64 {
@@ -37,11 +44,11 @@ impl Ring {
             .tail
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| io::Error::other("PTY offset space exhausted"))?;
-        let keep = bytes.len().min(CAPACITY);
+        let keep = bytes.len().min(self.capacity());
         let mut bytes = &bytes[bytes.len() - keep..]; // keep <= input length.
         let mut at = self.tail - keep as u64;
         while !bytes.is_empty() {
-            let (slot, offset) = location(at);
+            let (slot, offset) = self.location(at);
             // location's modulo bounds slot and offset. Clamp the write to
             // both the remaining source and the fixed-size destination block.
             let block = self.blocks[slot].get_or_insert_with(|| vec![0; BLOCK].into_boxed_slice());
@@ -64,24 +71,24 @@ impl Ring {
         if len == 0 {
             return Some((&[], &[]));
         }
-        let (slot, offset) = location(from);
+        let (slot, offset) = self.location(from);
         let first = len.min(BLOCK - offset);
         let block = self.blocks.get(slot)?.as_deref()?;
         let rest = if first == len {
             &[]
         } else {
             self.blocks
-                .get((slot + 1) % SLOTS)?
+                .get((slot + 1) % self.blocks.len())?
                 .as_deref()?
                 .get(..len - first)?
         };
         Some((block.get(offset..offset + first)?, rest))
     }
-}
 
-fn location(at: u64) -> (usize, usize) {
-    let index = (at % CAPACITY as u64) as usize;
-    (index / BLOCK, index % BLOCK)
+    fn location(&self, at: u64) -> (usize, usize) {
+        let index = (at % self.capacity() as u64) as usize;
+        (index / BLOCK, index % BLOCK)
+    }
 }
 
 #[cfg(test)]
@@ -109,7 +116,7 @@ mod tests {
         assert_eq!(allocated(&ring), 2);
         assert_eq!(ring.slices(0, 4), Some((&b"abcd"[..], &b""[..])));
         ring.push(&vec![b'e'; CAPACITY]).unwrap();
-        assert_eq!(allocated(&ring), SLOTS);
+        assert_eq!(allocated(&ring), CAPACITY / BLOCK);
         assert_eq!(ring.head(), BLOCK as u64 + 3);
         assert_eq!(ring.tail(), (BLOCK + 3 + CAPACITY) as u64);
         assert!(ring.slices(ring.head() - 1, 1).is_none());

@@ -88,6 +88,7 @@ pub(crate) struct Terminal {
     size: Size,
     render: Option<render::Render>,
     gesture: Option<selection::Gesture>,
+    pub(crate) render_paused: bool,
     selection_screens: u8, // A selection may exist on the primary/alternate screen (bits 0 and 1).
     mouse_encoder: Option<pointer::MouseEncoder>,
     mouse_mode: pointer::MouseMode,
@@ -125,6 +126,7 @@ impl Terminal {
             size,
             render: None,
             gesture: None,
+            render_paused: false,
             selection_screens: 0,
             mouse_encoder: None,
             mouse_mode: pointer::MouseMode::default(),
@@ -142,6 +144,17 @@ impl Terminal {
         // SAFETY: live exclusive handle; the input is borrowed only for this call.
         unsafe { ghostty_terminal_vt_write(self.handle.as_ptr(), bytes.as_ptr(), bytes.len()) }
         self.refresh_mouse_mode();
+    }
+
+    pub(crate) fn write_replay(&mut self, bytes: &[u8]) {
+        self.receiver().replaying = true;
+        self.write(bytes);
+        self.receiver().replaying = false;
+    }
+
+    pub(crate) fn title(&self) -> Option<String> {
+        // SAFETY: this Terminal owns the handle and is accessed under its lock.
+        unsafe { effects::title(self.handle.as_ptr()) }
     }
 
     fn receiver(&mut self) -> &mut Receiver {
@@ -162,6 +175,10 @@ impl Terminal {
         receiver.fallback_pending = true;
     }
 
+    pub(crate) fn release_render_hold(&mut self) {
+        self.receiver().release_render_hold();
+    }
+
     pub(crate) fn resize(&mut self, cols: u16, rows: u16, w: u32, h: u32) -> bool {
         if cols == 0 || rows == 0 || w == 0 || h == 0 {
             return false;
@@ -178,7 +195,7 @@ impl Terminal {
         true
     }
 
-    fn alternate_screen(&self) -> bool {
+    pub(crate) fn alternate_screen(&self) -> bool {
         let mut screen = 0i32;
         // SAFETY: DATA_ACTIVE_SCREEN (6) writes its C enum to writable storage.
         let status = unsafe {

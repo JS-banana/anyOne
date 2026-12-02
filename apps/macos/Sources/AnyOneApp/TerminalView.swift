@@ -4,8 +4,7 @@ import os
 
 @MainActor
 final class TerminalView: NSView {
-  private let argv: [String]
-  private let cwd: String?
+  private let launch: TerminalLaunch
   private let daemonURL: URL?
   private let atlasLimits: TerminalRenderer.AtlasLimits
   private var worker: LiveTerminal?
@@ -51,12 +50,18 @@ final class TerminalView: NSView {
   var sendInput: (TerminalInputEvent) -> Void = { _ in }
   var preeditVisible: Bool { !preedit.isHidden }
 
-  init(
+  convenience init(
     argv: [String], cwd: String? = nil, daemonURL: URL? = nil,
     atlasLimits: TerminalRenderer.AtlasLimits = .standard
   ) {
-    self.argv = argv
-    self.cwd = cwd
+    self.init(launch: .spawn(argv, cwd: cwd), daemonURL: daemonURL, atlasLimits: atlasLimits)
+  }
+
+  init(
+    launch: TerminalLaunch, daemonURL: URL? = nil,
+    atlasLimits: TerminalRenderer.AtlasLimits = .standard
+  ) {
+    self.launch = launch
     self.daemonURL = daemonURL
     self.atlasLimits = atlasLimits
     super.init(frame: .zero)
@@ -153,7 +158,7 @@ final class TerminalView: NSView {
       let worker = LiveTerminal()
       self.worker = worker
       worker.start(
-        argv, cwd: cwd, size: size, visible: showing,
+        launch, size: size, visible: showing,
         events: TerminalEvents(
           dirty: { [weak self] in self?.wake() },
           mouseMode: { [weak self] mode in
@@ -165,14 +170,19 @@ final class TerminalView: NSView {
       ) {
         [weak self] started in
         guard let self, !self.stopped, !self.failed else { return }
-        guard let (device, input) = started else {
-          self.showError()
-          return
+        switch started {
+        case .success(let (device, input)):
+          self.metalLayer.device = device
+          self.bindInput(input)
+          self.ready = true
+          self.wake(force: true)
+        case .failure(let error):
+          if let message = (error as? TerminalSessionError)?.attachMessage {
+            self.showError(message)
+          } else {
+            self.showError()
+          }
         }
-        self.metalLayer.device = device
-        self.bindInput(input)
-        self.ready = true
-        self.wake(force: true)
       }
     }
     if showing {
@@ -266,7 +276,7 @@ final class TerminalView: NSView {
 
   func showNotice(_ notice: TerminalNotice) {
     guard !stopped else { return }
-    if notice == .disconnected {
+    if notice == .disconnected || notice == .detached {
       guard !failed else { return }
       disconnected = true
       resetInputState()
@@ -284,8 +294,9 @@ final class TerminalView: NSView {
     stopInput()
     stopCallbacks()
     if let worker {
+      let closeSession = !disconnected
       pasteQueue.async { [weak self] in
-        worker.stop(closeSession: true) { self?.worker = nil }
+        worker.stop(closeSession: closeSession) { self?.worker = nil }
       }
     }
   }

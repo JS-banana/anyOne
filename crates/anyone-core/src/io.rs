@@ -7,6 +7,8 @@ mod session;
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
+mod reconnect_tests;
+#[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
@@ -19,29 +21,51 @@ use crate::{
     },
 };
 use anyoned::protocol::{ErrorCode, Message, Request, Size, Uuid};
-use daemon::{Handshake, Socket};
+use daemon::{FIRST_INPUT_REQUEST, Handshake, Socket};
 use runtime::{
-    Access, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, Screen, Shared, SpawnReply,
+    Access, AttachReply, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, Screen, Shared,
+    SpawnReply,
 };
 pub(crate) use runtime::{Error, Event, PASTE_TEXT_LIMIT, Runtime, Spawn, Spawned, WRITE_LIMIT};
-use session::{Replay, Session};
-#[cfg(test)]
-use std::time::Duration;
+use session::{Catchup, DeferredInput, Redraw, Replay, Session};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     mem::{self, MaybeUninit},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const IO_BUDGET: usize = 64 * 1024;
+const REDRAW_DELAY: Duration = Duration::from_millis(25);
 
 struct PendingSpawn {
     uuid: Uuid,
     screen: Screen,
+    size: Size,
     reply: SpawnReply,
+}
+
+struct PendingAttach {
+    uuid: Uuid,
+    kind: AttachKind,
+}
+
+enum AttachKind {
+    New { target: Size, reply: AttachReply },
+    Recover(u64),
+}
+
+fn request_error(code: ErrorCode) -> Error {
+    match code {
+        ErrorCode::InvalidArgument | ErrorCode::TooLarge => Error::Invalid,
+        ErrorCode::UnknownSession => Error::Unknown,
+        ErrorCode::NotRunning => Error::NotRunning,
+        ErrorCode::QueueFull => Error::QueueFull,
+        ErrorCode::ProtocolMismatch => Error::DaemonIncompatible,
+        _ => Error::System,
+    }
 }
 
 fn spawn_error(code: ErrorCode) -> Error {
@@ -56,6 +80,8 @@ struct Driver<'a> {
     sessions: HashMap<u64, Session>,
     remote: HashMap<Uuid, u64>,
     spawning: HashMap<u32, PendingSpawn>,
+    listing: HashSet<u32>,
+    attaching: HashMap<u32, PendingAttach>,
     socket: Option<Socket>,
     home: Option<PathBuf>,
     executable: Option<PathBuf>,
@@ -71,6 +97,8 @@ impl<'a> Driver<'a> {
             sessions: HashMap::new(),
             remote: HashMap::new(),
             spawning: HashMap::new(),
+            listing: HashSet::new(),
+            attaching: HashMap::new(),
             socket: None,
             home,
             executable,
@@ -86,6 +114,14 @@ impl<'a> Driver<'a> {
         Ok(id)
     }
 
+    fn request_id(&mut self) -> Result<u32, Error> {
+        let id = self.allocate_id()?;
+        if id >= u64::from(FIRST_INPUT_REQUEST) {
+            return Err(Error::System);
+        }
+        Ok(id as u32)
+    }
+
     fn terminal(size: Size) -> Result<Terminal, Error> {
         let mut screen = Terminal::new(size.cols, size.rows).ok_or(Error::System)?;
         screen
@@ -95,7 +131,7 @@ impl<'a> Driver<'a> {
     }
 
     fn prepare_spawn(&mut self, spec: Spawn) -> Result<(u32, Uuid, Screen, Vec<u8>), Error> {
-        let id = u32::try_from(self.allocate_id()?).map_err(|_| Error::System)?;
+        let id = self.request_id()?;
         let uuid = Uuid::new(uuid()?).ok_or(Error::System)?;
         let uuid_text = std::str::from_utf8(uuid.as_bytes()).map_err(|_| Error::System)?;
         let home = match &self.home {
@@ -118,31 +154,63 @@ impl<'a> Driver<'a> {
         .encode()
         .map_err(|_| Error::Invalid)?;
         let screen = Arc::new(Mutex::new(Self::terminal(spec.size)?));
-        self.connect(&home)?;
+        self.connect(&home, true)?;
         Ok((id, uuid, screen, frame))
     }
 
-    fn connect(&mut self, home: &Path) -> Result<(), Error> {
+    fn connect(&mut self, home: &Path, launch: bool) -> Result<bool, Error> {
         if self.socket.is_none() {
             let stopping = || self.shared.inbox.lock().unwrap().stopping;
-            let handshake =
-                daemon::connect(home, self.executable.as_deref(), stopping).map_err(|_| {
-                    if stopping() {
-                        Error::Stopped
-                    } else {
-                        Error::System
-                    }
-                })?;
+            let handshake = if launch {
+                daemon::connect(home, self.executable.as_deref(), stopping)
+            } else {
+                daemon::connect_existing(home, stopping)
+            }
+            .map_err(|_| {
+                if stopping() {
+                    Error::Stopped
+                } else {
+                    Error::System
+                }
+            })?;
             match handshake {
                 Handshake::Ready(stream) => {
                     self.socket =
                         Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
                 }
+                Handshake::Absent => return Ok(false),
                 Handshake::Incompatible => return Err(Error::DaemonIncompatible),
                 Handshake::Replace(_) => return Err(Error::System),
             }
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn connect_existing(&mut self, callback: &Callback) -> Result<bool, Error> {
+        let home = self
+            .home
+            .clone()
+            .map_or_else(env::home, Ok)
+            .map_err(|_| Error::System)?;
+        let result = self.connect(&home, false);
+        if result == Err(Error::DaemonIncompatible) {
+            callback(0, Event::DaemonIncompatible);
+        }
+        result
+    }
+
+    fn list_sessions(&mut self, callback: &Callback) {
+        match self.connect_existing(callback) {
+            Ok(true) => match self.request_id() {
+                Ok(request_id) => {
+                    self.listing.insert(request_id);
+                    self.control(Request::List { request_id });
+                }
+                Err(error) => callback(0, Event::Sessions(Err(error))),
+            },
+            Ok(false) => callback(0, Event::Sessions(Ok(&[]))),
+            Err(error) => callback(0, Event::Sessions(Err(error))),
+        }
     }
 
     fn spawn(&mut self, spec: Spawn, reply: SpawnReply, callback: &Callback) {
@@ -150,6 +218,7 @@ impl<'a> Driver<'a> {
             let _ = reply.send(Err(Error::DaemonIncompatible));
             return;
         }
+        let size = spec.size;
         match self.prepare_spawn(spec) {
             Ok((id, uuid, screen, frame)) => {
                 self.spawning.insert(
@@ -157,6 +226,7 @@ impl<'a> Driver<'a> {
                     PendingSpawn {
                         uuid,
                         screen,
+                        size,
                         reply,
                     },
                 );
@@ -175,7 +245,334 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn message(&mut self, message: Message) {
+    fn attach(&mut self, uuid: Uuid, target: Size, reply: AttachReply, callback: &Callback) {
+        let result = (|| {
+            // The daemon does not send Detached when this same socket attaches
+            // again. Keep one local handle per attachment.
+            if self.remote.contains_key(&uuid) || self.attaching.values().any(|p| p.uuid == uuid) {
+                return Err(Error::Invalid);
+            }
+            if !self.connect_existing(callback)? {
+                return Err(Error::Unknown);
+            }
+            self.request_id()
+        })();
+        match result {
+            Ok(request_id) => {
+                self.attaching.insert(
+                    request_id,
+                    PendingAttach {
+                        uuid,
+                        kind: AttachKind::New { target, reply },
+                    },
+                );
+                self.control(Request::Attach {
+                    request_id,
+                    uuid,
+                    from: 0,
+                });
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+
+    fn attached(&mut self, message: Message, callback: &Callback) {
+        let Message::Attached {
+            request_id,
+            uuid,
+            pid,
+            size,
+            start,
+            end,
+            truncated,
+            restore,
+            exit,
+        } = message
+        else {
+            unreachable!("attached handles only Attached frames");
+        };
+        let Some(pending) = self.attaching.remove(&request_id) else {
+            return;
+        };
+        let result = (|| {
+            if uuid != pending.uuid || pid <= 1 || !size.valid() || start > end {
+                return Err(Error::System);
+            }
+            let (id, mut new) = match &pending.kind {
+                AttachKind::New { target, .. } => {
+                    let mut terminal = Self::terminal(size)?;
+                    terminal.render_paused = true;
+                    let session = Session::new(Some(uuid), Arc::new(Mutex::new(terminal)), *target);
+                    (u64::from(request_id), Some(session))
+                }
+                AttachKind::Recover(id) => {
+                    // Lagged already installed a fresh (and still empty) VT.
+                    let session = self.sessions.get(id).ok_or(Error::Unknown)?;
+                    if !session.screen.lock().unwrap().resize(
+                        size.cols,
+                        size.rows,
+                        size.cell_w.into(),
+                        size.cell_h.into(),
+                    ) {
+                        return Err(Error::System);
+                    }
+                    (*id, None)
+                }
+            };
+            let session = new
+                .as_mut()
+                .unwrap_or_else(|| self.sessions.get_mut(&id).expect("recovering session"));
+            session.remote = Some(uuid);
+            session.recovering = false;
+            session.write_closed = exit.is_some();
+            session.stream_offset = start;
+            session.catchup = Some(Catchup {
+                end,
+                size,
+                inputs: Vec::new(),
+            });
+            if truncated && !restore.is_empty() {
+                session.feed_replay(&restore);
+            }
+            if let Some(session) = new {
+                self.register(id, session);
+            } else if let Some(access) = self.shared.inbox.lock().unwrap().sessions.get_mut(&id) {
+                access.writable = exit.is_none();
+            }
+            self.remote.insert(uuid, id);
+            Ok(id)
+        })();
+        match result {
+            Ok(id) => {
+                if let AttachKind::New { reply, .. } = pending.kind {
+                    let _ = reply.send(Ok(id));
+                }
+                if start == end {
+                    self.finish_replay(id, callback);
+                }
+            }
+            Err(error) => {
+                if uuid == pending.uuid {
+                    self.control(Request::Detach {
+                        request_id: 0,
+                        uuid,
+                    });
+                }
+                self.attach_failed(pending.kind, error);
+            }
+        }
+    }
+
+    fn attach_failed(&mut self, kind: AttachKind, error: Error) {
+        match kind {
+            AttachKind::New { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            AttachKind::Recover(id) => self.disconnect_session(id),
+        }
+    }
+
+    fn lagged(&mut self, uuid: Uuid, at: u64) {
+        let Some(&id) = self.remote.get(&uuid) else {
+            return;
+        };
+        let prepared = self.request_id().and_then(|request_id| {
+            let mut terminal = Self::terminal(self.sessions[&id].target)?;
+            terminal.render_paused = true;
+            Ok((request_id, Arc::new(Mutex::new(terminal))))
+        });
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        let Some(access) = inbox.sessions.get_mut(&id) else {
+            // Runtime::close removes Access before the IO thread sees Close.
+            // Preserve the UUID so that queued command can still close it.
+            return;
+        };
+        let Ok((request_id, screen)) = prepared else {
+            drop(inbox);
+            self.disconnect_session(id);
+            return;
+        };
+        access.writable = false;
+        access.pending = 0;
+        // Do not touch render_borrows: an asynchronous renderer may
+        // still be consuming the glyph slices from the previous VT.
+        access.screen = Arc::clone(&screen);
+        inbox.commands.retain(|cmd| !cmd.discard_lagged_input(id));
+        drop(inbox);
+
+        self.unlink_remote(id);
+        self.sessions
+            .get_mut(&id)
+            .expect("remote session registered")
+            .reset_for_attach(screen);
+        self.attaching.insert(
+            request_id,
+            PendingAttach {
+                uuid,
+                kind: AttachKind::Recover(id),
+            },
+        );
+        self.control(Request::Attach {
+            request_id,
+            uuid,
+            from: at,
+        });
+    }
+
+    fn detached(&mut self, uuid: Uuid, callback: &Callback) {
+        let Some(&id) = self.remote.get(&uuid) else {
+            return;
+        };
+        self.unlink_remote(id);
+        let s = self
+            .sessions
+            .get_mut(&id)
+            .expect("remote session registered");
+        if s.summary.exit.is_none() {
+            s.end_writes(self.shared, id);
+            s.disconnected_screen();
+            callback(id, Event::Detached);
+        }
+    }
+
+    fn finish_replay(&mut self, id: u64, callback: &Callback) {
+        let s = self.sessions.get_mut(&id).expect("replaying session");
+        let catchup = s.catchup.take().expect("replay boundary reached");
+        s.publish_replay_end(id, callback);
+        for input in catchup.inputs {
+            match input {
+                DeferredInput::Write(bytes) => self.write(id, bytes),
+                DeferredInput::Encode(input) => self.input(id, input),
+            }
+        }
+        let s = self.sessions.get_mut(&id).expect("replaying session");
+        let target = s.target;
+        if !s.write_closed && s.screen.lock().unwrap().alternate_screen() {
+            s.redraw = Some(Redraw::WhenVisible(catchup.size));
+            self.redraw_if_visible(id);
+        } else if catchup.size != target {
+            self.resize(id, target);
+        }
+        self.sessions
+            .get_mut(&id)
+            .expect("replaying session")
+            .finish_replay_render();
+    }
+
+    fn redraw_if_visible(&mut self, id: u64) {
+        let s = self
+            .sessions
+            .get_mut(&id)
+            .expect("redraw session registered");
+        if !s.visible || s.write_closed || !matches!(s.redraw, Some(Redraw::WhenVisible(_))) {
+            return;
+        }
+        let Some(Redraw::WhenVisible(size)) = s.redraw.take() else {
+            unreachable!()
+        };
+        let target = s.target;
+        if (size.cols, size.rows) != (target.cols, target.rows) {
+            self.resize(id, target);
+            return;
+        }
+        // Live output may have switched back to the primary screen while
+        // hidden. Never kick a same-grid primary screen with a temporary resize.
+        if !s.screen.lock().unwrap().alternate_screen() {
+            return;
+        }
+        if size != target && s.resize(self.shared, id, target).is_err() {
+            self.disconnect_session(id);
+            return;
+        }
+        let Some(uuid) = s.remote else { return };
+        let Ok(request_id) = self.request_id() else {
+            return;
+        };
+        let s = self
+            .sessions
+            .get_mut(&id)
+            .expect("redraw session registered");
+        s.redraw = Some(Redraw::Waiting(request_id));
+        s.dirty_due = None;
+        s.screen.lock().unwrap().render_paused = true;
+        let cols = if target.cols == 1 { 2 } else { target.cols - 1 };
+        let size = Size {
+            cols,
+            cell_w: target.cell_w.min(u16::MAX / cols),
+            ..target
+        };
+        self.control(Request::Resize {
+            request_id,
+            uuid,
+            size,
+        });
+    }
+
+    fn redraw_reply(&mut self, request_id: u32, ok: bool) {
+        if request_id != 0
+            && let Some(s) = self
+                .sessions
+                .values_mut()
+                .find(|s| matches!(s.redraw, Some(Redraw::Waiting(id)) if id == request_id))
+        {
+            if ok {
+                // Measure from the daemon's TIOCSWINSZ acknowledgment, not
+                // enqueue time: a busy socket must not collapse the interval.
+                s.redraw = Some(Redraw::RestoreAt(Instant::now() + REDRAW_DELAY));
+            } else {
+                s.cancel_redraw();
+            }
+        }
+    }
+
+    fn output(&mut self, uuid: Uuid, offset: u64, bytes: &[u8], callback: &Callback) {
+        let Some(&id) = self.remote.get(&uuid) else {
+            return;
+        };
+        let s = self
+            .sessions
+            .get_mut(&id)
+            .expect("remote session registered");
+        let Some(next) = offset
+            .checked_add(bytes.len() as u64)
+            .filter(|_| offset == s.stream_offset)
+        else {
+            self.control(Request::Detach {
+                request_id: 0,
+                uuid,
+            });
+            self.disconnect_session(id);
+            return;
+        };
+        let mut live = bytes;
+        if let Some(catchup) = &s.catchup {
+            let end = catchup.end;
+            let split = (end - offset).min(bytes.len() as u64) as usize;
+            let (history, rest) = bytes.split_at(split);
+            s.feed_replay(history);
+            s.stream_offset += split as u64;
+            if s.stream_offset != end {
+                return;
+            }
+            self.finish_replay(id, callback);
+            live = rest;
+        }
+        if self.remote.contains_key(&uuid) {
+            let s = self
+                .sessions
+                .get_mut(&id)
+                .expect("remote session registered");
+            s.stream_offset = next;
+            if !live.is_empty() {
+                let effects = s.feed(live);
+                s.apply_effects(self.shared, id, effects, true);
+            }
+        }
+    }
+
+    fn message(&mut self, message: Message, callback: &Callback) {
         match message {
             Message::Spawned {
                 request_id,
@@ -185,7 +582,7 @@ impl<'a> Driver<'a> {
                 if let Some(pending) = self.spawning.remove(&request_id) {
                     let id = u64::from(request_id);
                     if uuid == pending.uuid && pid > 1 {
-                        self.register(id, Session::new(Some(uuid), pending.screen));
+                        self.register(id, Session::new(Some(uuid), pending.screen, pending.size));
                         self.remote.insert(uuid, id);
                         let _ = pending.reply.send(Ok(Spawned {
                             id,
@@ -196,41 +593,78 @@ impl<'a> Driver<'a> {
                     }
                 }
             }
+            Message::Sessions {
+                request_id,
+                sessions,
+            } => {
+                if self.listing.remove(&request_id) {
+                    callback(0, Event::Sessions(Ok(&sessions)));
+                }
+            }
+            Message::Ok { request_id } => self.redraw_reply(request_id, true),
             Message::Error {
                 request_id, code, ..
             } => {
+                if request_id >= FIRST_INPUT_REQUEST {
+                    if let Some((uuid, released)) = self
+                        .socket
+                        .as_mut()
+                        .and_then(|s| s.reject_input(request_id))
+                    {
+                        self.release_input(uuid, released);
+                    }
+                    return;
+                }
+                self.redraw_reply(request_id, false);
+                if self.listing.remove(&request_id) {
+                    let error = request_error(code);
+                    if error == Error::DaemonIncompatible {
+                        callback(0, Event::DaemonIncompatible);
+                    }
+                    callback(0, Event::Sessions(Err(error)));
+                }
                 if let Some(pending) = self.spawning.remove(&request_id) {
                     let _ = pending.reply.send(Err(spawn_error(code)));
                 }
-            }
-            Message::Output { uuid, bytes, .. } => {
-                if let Some(&id) = self.remote.get(&uuid)
-                    && let Some(session) = self.sessions.get_mut(&id)
-                {
-                    let effects = session.feed(&bytes);
-                    session.apply_effects(self.shared, id, effects, !bytes.is_empty());
+                if let Some(pending) = self.attaching.remove(&request_id) {
+                    let error = request_error(code);
+                    if error == Error::DaemonIncompatible {
+                        callback(0, Event::DaemonIncompatible);
+                    }
+                    self.attach_failed(pending.kind, error);
                 }
             }
+            message @ Message::Attached { .. } => self.attached(message, callback),
+            Message::Output {
+                uuid,
+                offset,
+                bytes,
+            } => self.output(uuid, offset, &bytes, callback),
             Message::InputFlushed { uuid, bytes } => {
-                if let Some(&id) = self.remote.get(&uuid)
-                    && let Some(access) = self.shared.inbox.lock().unwrap().sessions.get_mut(&id)
-                    && access.writable
-                {
-                    access.pending = access.pending.saturating_sub(bytes as usize);
+                if let Some(socket) = &mut self.socket {
+                    let released = socket.acknowledge_input(uuid, bytes as usize);
+                    self.release_input(uuid, released);
                 }
             }
-            Message::Lagged { uuid, .. } | Message::Detached { uuid } => {
-                if let Some(&id) = self.remote.get(&uuid) {
-                    self.disconnect_session(id);
-                }
-            }
+            Message::Lagged { uuid, at } => self.lagged(uuid, at),
+            Message::Detached { uuid } => self.detached(uuid, callback),
             Message::Exit { uuid, exit } => {
                 if let Some(&id) = self.remote.get(&uuid)
                     && let Some(session) = self.sessions.get_mut(&id)
                 {
+                    if session.catchup.is_some() {
+                        // The daemon sends Exit only after the replay and all
+                        // subsequent output. Avoid stranding deferred input.
+                        self.control(Request::Detach {
+                            request_id: 0,
+                            uuid,
+                        });
+                        self.disconnect_session(id);
+                        return;
+                    }
                     session.exited(self.shared, id, exit);
                     if let Some(socket) = &mut self.socket {
-                        socket.discard_input(uuid);
+                        socket.forget_input(uuid);
                     }
                 }
             }
@@ -238,24 +672,44 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn disconnect(&mut self) {
+    fn release_input(&self, uuid: Uuid, bytes: usize) {
+        if bytes != 0
+            && let Some(&id) = self.remote.get(&uuid)
+            && let Some(access) = self.shared.inbox.lock().unwrap().sessions.get_mut(&id)
+            && access.writable
+        {
+            access.pending = access.pending.saturating_sub(bytes);
+        }
+    }
+
+    fn disconnect(&mut self, callback: &Callback) {
         self.socket = None;
+        for _ in self.listing.drain() {
+            callback(0, Event::Sessions(Err(Error::System)));
+        }
         for (_, pending) in self.spawning.drain() {
             let _ = pending.reply.send(Err(Error::System));
+        }
+        for pending in mem::take(&mut self.attaching).into_values() {
+            self.attach_failed(pending.kind, Error::System);
         }
         for id in mem::take(&mut self.remote).into_values() {
             self.disconnect_session(id);
         }
     }
 
-    fn disconnect_session(&mut self, id: u64) {
-        if let Some(session) = self.sessions.get_mut(&id) {
-            if let Some(uuid) = session.remote.take() {
-                self.remote.remove(&uuid);
-                if let Some(socket) = &mut self.socket {
-                    socket.discard_input(uuid);
-                }
+    fn unlink_remote(&mut self, id: u64) {
+        if let Some(uuid) = self.sessions.get_mut(&id).and_then(|s| s.remote.take()) {
+            self.remote.remove(&uuid);
+            if let Some(socket) = &mut self.socket {
+                socket.discard_input(uuid);
             }
+        }
+    }
+
+    fn disconnect_session(&mut self, id: u64) {
+        self.unlink_remote(id);
+        if let Some(session) = self.sessions.get_mut(&id) {
             session.disconnect(self.shared, id);
         }
     }
@@ -263,7 +717,7 @@ impl<'a> Driver<'a> {
     fn replay(&mut self, bytes: Vec<u8>, size: Size) -> Result<u64, Error> {
         let id = self.allocate_id()?;
         let screen = Arc::new(Mutex::new(Self::terminal(size)?));
-        let mut session = Session::new(None, screen);
+        let mut session = Session::new(None, screen, size);
         session.replay = Some(Replay { bytes, offset: 0 });
         self.register(id, session);
         Ok(id)
@@ -296,38 +750,63 @@ impl<'a> Driver<'a> {
             if stopping {
                 // Only deliver closes explicitly requested before shutdown.
                 for cmd in commands.drain(..) {
-                    if matches!(cmd, Command::Close(_)) {
-                        self.command(cmd, callback);
+                    match cmd {
+                        Command::Close(_) => self.command(cmd, callback),
+                        Command::ListSessions => callback(0, Event::Sessions(Err(Error::Stopped))),
+                        _ => (),
                     }
+                }
+                for _ in self.listing.drain() {
+                    callback(0, Event::Sessions(Err(Error::Stopped)));
                 }
                 if let Some(mut socket) = self.socket.take() {
                     socket.finish_closes(&self.shared.queue);
                 }
                 return Ok(());
             }
-            self.read_socket(read);
+            self.read_socket(read, callback);
             for cmd in commands.drain(..) {
                 self.command(cmd, callback);
             }
             if let Some(socket) = &mut self.socket
                 && socket.send_round(&self.shared.queue, write).is_err()
             {
-                self.disconnect();
+                self.disconnect(callback);
             }
             let mut next = None;
-            let mut has_dirty_deadline = false;
+            let mut precise = false;
             let mut replay_pending = false;
+            let mut restore_queued = false;
             for (&id, s) in &mut self.sessions {
+                if let Some(Redraw::RestoreAt(due)) = s.redraw {
+                    if Instant::now() >= due {
+                        s.cancel_redraw();
+                        if let Some(uuid) = s.remote {
+                            queue_control(
+                                &mut self.socket,
+                                Request::Resize {
+                                    request_id: 0,
+                                    uuid,
+                                    size: s.target,
+                                },
+                            );
+                            restore_queued = true;
+                        }
+                    } else {
+                        next = next.into_iter().chain(Some(due)).min();
+                        precise = true;
+                    }
+                }
                 s.replay_round(self.shared, id);
                 let deadline = s.tick(id, callback, Instant::now());
                 next = next.into_iter().chain(deadline).min();
-                has_dirty_deadline |= s.dirty_due.is_some();
+                precise |= s.dirty_due.is_some();
                 replay_pending |= s.replay.is_some();
             }
             // Darwin's normal utility-QoS timer coalescing can turn a 4 ms
             // visible echo wake into tens of ms. Keep the existing coalescing
             // for other work when no visible render deadline is pending.
-            let next = next.map(|due| (due, has_dirty_deadline));
+            let next = next.map(|due| (due, precise));
             if armed != next {
                 self.shared.queue.timer(next)?;
                 armed = next;
@@ -335,7 +814,8 @@ impl<'a> Driver<'a> {
             // Worker-generated replies use the same mailbox without waking
             // this thread. If it has local work, collect other readiness
             // nonblocking before the next round; idle waits still block.
-            let has_local_work = replay_pending
+            let has_local_work = restore_queued
+                || replay_pending
                 || self.socket.as_ref().is_some_and(Socket::has_buffered)
                 || !self.shared.inbox.lock().unwrap().commands.is_empty();
             (read, write) = (false, false);
@@ -350,22 +830,39 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn read_socket(&mut self, read: bool) {
+    fn read_socket(&mut self, read: bool, callback: &Callback) {
         if let Some(socket) = &mut self.socket
             && (read || socket.has_buffered())
         {
             match socket.read(read) {
                 Ok(messages) => {
                     for message in messages {
-                        self.message(message);
+                        self.message(message, callback);
                     }
                 }
-                Err(_) => self.disconnect(),
+                Err(_) => self.disconnect(callback),
+            }
+        }
+    }
+
+    fn write(&mut self, id: u64, bytes: Vec<u8>) {
+        if let Some(s) = self.sessions.get_mut(&id).filter(|s| !s.write_closed) {
+            if let Some(catchup) = &mut s.catchup {
+                catchup.inputs.push(DeferredInput::Write(bytes));
+            } else {
+                queue_input(&mut self.socket, s, bytes);
             }
         }
     }
 
     fn input(&mut self, id: u64, input: Input) {
+        if let Some(s) = self.sessions.get_mut(&id)
+            && !s.write_closed
+            && let Some(catchup) = &mut s.catchup
+        {
+            catchup.inputs.push(DeferredInput::Encode(input));
+            return;
+        }
         let reserved = input.reserved();
         let session = self
             .sessions
@@ -439,7 +936,9 @@ impl<'a> Driver<'a> {
         let Some(s) = self.sessions.get_mut(&id) else {
             return;
         };
-        let writable = !s.write_closed;
+        // Selection and local scrolling are still usable, but don't report
+        // pointer events using partly restored modes.
+        let writable = !s.write_closed && s.catchup.is_none();
         let (bytes, changed) = {
             let mut terminal = s.screen.lock().unwrap();
             match pointer {
@@ -453,42 +952,49 @@ impl<'a> Driver<'a> {
         }
         // EOF resets pending reservations. Local selection still works on
         // replay and retained screens after the child exits.
-        if writable && let Ok(bytes) = s.encoded_write(self.shared, id, reserved, Ok(bytes)) {
+        if !s.write_closed
+            && let Ok(bytes) = s.encoded_write(self.shared, id, reserved, Ok(bytes))
+        {
             queue_input(&mut self.socket, s, bytes);
+        }
+    }
+
+    fn resize(&mut self, id: u64, size: Size) {
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.target = size;
+            if s.replaying() || matches!(s.redraw, Some(Redraw::WhenVisible(_))) {
+                return;
+            }
+            s.cancel_redraw();
+            if s.resize(self.shared, id, size).is_err() {
+                self.disconnect_session(id);
+            } else if !s.write_closed
+                && let Some(uuid) = s.remote
+            {
+                self.control(Request::Resize {
+                    request_id: 0,
+                    uuid,
+                    size,
+                });
+            }
         }
     }
 
     fn command(&mut self, cmd: Command, callback: &Callback) {
         match cmd {
             Command::Spawn(spec, reply) => self.spawn(spec, reply, callback),
+            Command::ListSessions => self.list_sessions(callback),
+            Command::Attach(uuid, size, reply) => self.attach(uuid, size, reply, callback),
             Command::Replay(bytes, size, reply) => {
                 let _ = reply.send(self.replay(bytes, size));
             }
-            Command::Write(id, bytes) => {
-                if let Some(s) = self.sessions.get(&id).filter(|s| !s.write_closed) {
-                    queue_input(&mut self.socket, s, bytes);
-                }
-            }
+            Command::Write(id, bytes) => self.write(id, bytes),
             Command::Input(id, input) => self.input(id, input),
             Command::Pointer(id, pointer, reserved) => self.pointer(id, pointer, reserved),
             Command::SelectionBarrier(ready) => {
                 let _ = ready.send(());
             }
-            Command::Resize(id, size) => {
-                if let Some(s) = self.sessions.get_mut(&id) {
-                    if s.resize(self.shared, id, size).is_err() {
-                        self.disconnect_session(id);
-                    } else if !s.write_closed
-                        && let Some(uuid) = s.remote
-                    {
-                        self.control(Request::Resize {
-                            request_id: 0,
-                            uuid,
-                            size,
-                        });
-                    }
-                }
-            }
+            Command::Resize(id, size) => self.resize(id, size),
             Command::Visible(id, visible) => {
                 if let Some(s) = self.sessions.get_mut(&id)
                     && s.visible != visible
@@ -496,6 +1002,7 @@ impl<'a> Driver<'a> {
                     s.visible = visible;
                     if visible {
                         s.dirty(Instant::now(), true);
+                        self.redraw_if_visible(id);
                     } else {
                         s.dirty_due = None;
                     }
@@ -509,12 +1016,21 @@ impl<'a> Driver<'a> {
                 panic!("injected IO worker panic");
             }
             Command::Close(id) => {
-                if let Some(s) = self.sessions.remove(&id)
-                    && let Some(uuid) = s.remote
-                {
-                    self.remote.remove(&uuid);
-                    if let Some(socket) = &mut self.socket {
-                        socket.close(uuid);
+                if let Some(mut s) = self.sessions.remove(&id) {
+                    s.cancel_replay();
+                    let uuid = s.remote.or_else(|| {
+                        if !s.recovering { return None; }
+                        let (&request_id, _) = self.attaching.iter().find(|(_, pending)| {
+                            matches!(pending.kind, AttachKind::Recover(recovering) if recovering == id)
+                        })?;
+                        // A reply already on the wire must not register this ID again.
+                        self.attaching.remove(&request_id).map(|pending| pending.uuid)
+                    });
+                    if let Some(uuid) = uuid {
+                        self.remote.remove(&uuid);
+                        if let Some(socket) = &mut self.socket {
+                            socket.close(uuid);
+                        }
                     }
                 }
             }
@@ -522,11 +1038,15 @@ impl<'a> Driver<'a> {
     }
 
     fn control(&mut self, request: Request) {
-        if let Some(socket) = &mut self.socket
-            && let Ok(frame) = request.encode()
-        {
-            socket.control(frame);
-        }
+        queue_control(&mut self.socket, request);
+    }
+}
+
+fn queue_control(socket: &mut Option<Socket>, request: Request) {
+    if let Some(socket) = socket
+        && let Ok(frame) = request.encode()
+    {
+        socket.control(frame);
     }
 }
 

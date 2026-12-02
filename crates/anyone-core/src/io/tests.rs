@@ -137,7 +137,7 @@ fn panicking_callback_reports_failure_once_and_runtime_drops() {
                 Event::Summary(_) | Event::MouseMode(_) => return,
                 Event::Dirty => (),
                 Event::RuntimeFailed => failed.send(id).unwrap(),
-                Event::DaemonIncompatible => return,
+                Event::DaemonIncompatible | Event::Sessions(_) | Event::Detached => return,
             }
             panic!("injected callback panic");
         }),
@@ -294,7 +294,7 @@ fn invalid_spawn_is_rejected_before_dispatch() {
 
 #[test]
 fn output_dirty_wakes_after_idle_and_coalesces_bursts() {
-    let mut session = Session::new(None, Arc::new(Mutex::new(screen())));
+    let mut session = Session::new(None, Arc::new(Mutex::new(screen())), SIZE);
     session.visible = true;
     let (tx, rx) = mpsc::channel();
     let callback = move |_, event: Event<'_>| {
@@ -331,7 +331,7 @@ fn output_dirty_wakes_after_idle_and_coalesces_bursts() {
 
 #[test]
 fn continuous_hold_keeps_first_deadline() {
-    let mut session = Session::new(None, Arc::new(Mutex::new(screen())));
+    let mut session = Session::new(None, Arc::new(Mutex::new(screen())), SIZE);
     session.visible = true;
     let mut start = None;
     for i in 0..10 {
@@ -421,7 +421,7 @@ fn framed_input_preserves_order_and_returns_all_credit() {
 }
 
 #[test]
-fn lagged_detached_and_failed_resize_isolate_only_the_affected_session() {
+fn bad_offset_detached_and_failed_resize_isolate_only_the_affected_session() {
     use std::io::Read;
     for cause in 0..3 {
         let shared = Shared {
@@ -434,13 +434,19 @@ fn lagged_detached_and_failed_resize_isolate_only_the_affected_session() {
         driver.socket = Some(Socket::new(stream, &shared.queue).unwrap());
         let [slow, fast] = [1, 2].map(|id| {
             let uuid = Uuid::new(uuid().unwrap()).unwrap();
-            driver.register(id, Session::new(Some(uuid), Arc::new(Mutex::new(screen()))));
+            driver.register(
+                id,
+                Session::new(Some(uuid), Arc::new(Mutex::new(screen())), SIZE),
+            );
             driver.remote.insert(uuid, id);
-            driver.message(Message::Output {
-                uuid,
-                offset: 0,
-                bytes: b"retained".to_vec(),
-            });
+            driver.message(
+                Message::Output {
+                    uuid,
+                    offset: 0,
+                    bytes: b"retained".to_vec(),
+                },
+                &|_, _| {},
+            );
             uuid
         });
         shared
@@ -456,10 +462,25 @@ fn lagged_detached_and_failed_resize_isolate_only_the_affected_session() {
             .as_mut()
             .unwrap()
             .input(slow, b"test".to_vec());
+        let (detached, notice) = mpsc::channel();
         match cause {
-            0 => driver.message(Message::Lagged { uuid: slow, at: 8 }),
-            1 => driver.message(Message::Detached { uuid: slow }),
+            0 => driver.message(
+                Message::Output {
+                    uuid: slow,
+                    offset: 9,
+                    bytes: b"bad".to_vec(),
+                },
+                &|_, _| {},
+            ),
+            1 => driver.message(Message::Detached { uuid: slow }, &move |id, event| {
+                if matches!(event, Event::Detached) {
+                    detached.send(id).unwrap();
+                }
+            }),
             _ => driver.command(Command::Resize(1, Size { cols: 0, ..SIZE }), &|_, _| {}),
+        }
+        if cause == 1 {
+            assert_eq!(notice.try_recv(), Ok(1));
         }
         assert!(driver.socket.is_some() && !driver.remote.contains_key(&slow));
         assert_eq!(driver.remote[&fast], 2);
@@ -491,12 +512,17 @@ fn lagged_detached_and_failed_resize_isolate_only_the_affected_session() {
             },
             Instant::now(),
         );
-        assert_eq!(rx.try_recv(), Ok((1, Some(Exit::Unknown), true)));
+        if cause == 1 {
+            assert!(rx.try_recv().is_err());
+            assert!(session.summary.exit.is_none() && !session.summary.io_error);
+        } else {
+            assert_eq!(rx.try_recv(), Ok((1, Some(Exit::Unknown), true)));
+        }
         let socket = driver.socket.as_mut().unwrap();
         socket.input(fast, b"ok".to_vec());
         socket.send_round(&shared.queue, true).unwrap();
         let expected = Request::Input {
-            request_id: 0,
+            request_id: FIRST_INPUT_REQUEST,
             uuid: fast,
             bytes: b"ok".to_vec(),
         }
@@ -504,6 +530,17 @@ fn lagged_detached_and_failed_resize_isolate_only_the_affected_session() {
         .unwrap();
         let mut bytes = vec![0; expected.len()];
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        if cause == 0 {
+            let detach = Request::Detach {
+                request_id: 0,
+                uuid: slow,
+            }
+            .encode()
+            .unwrap();
+            let mut frame = vec![0; detach.len()];
+            peer.read_exact(&mut frame).unwrap();
+            assert_eq!(frame, detach);
+        }
         peer.read_exact(&mut bytes).unwrap();
         assert_eq!(bytes, expected);
     }

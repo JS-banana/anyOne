@@ -9,7 +9,7 @@ use crate::{
         pointer::{MOUSE_RESERVATION, MouseMode, Scroll},
     },
 };
-use anyoned::protocol::{Exit, Size};
+use anyoned::protocol::{self, Exit, Size, Uuid};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsString, c_int};
 use std::io;
@@ -56,6 +56,7 @@ pub(crate) struct Spawned {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug))]
 pub(crate) struct Summary {
     pub status: Option<ProgramStatus>,
     pub title: String,
@@ -76,6 +77,8 @@ pub(crate) enum Event<'a> {
     Summary(&'a Summary),
     RuntimeFailed,
     DaemonIncompatible,
+    Detached,
+    Sessions(Result<&'a [protocol::Session], Error>),
 }
 
 pub(super) type Callback = dyn Fn(u64, Event<'_>) + Send;
@@ -105,6 +108,8 @@ pub(super) struct Inbox {
 
 pub(super) enum Command {
     Spawn(Spawn, SpawnReply),
+    ListSessions,
+    Attach(Uuid, Size, AttachReply),
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
     Write(u64, Vec<u8>),
     Input(u64, Input),
@@ -117,6 +122,23 @@ pub(super) enum Command {
     PanicForTest(mpsc::SyncSender<()>, mpsc::Receiver<()>),
 }
 
+impl Command {
+    pub(super) fn discard_lagged_input(&self, id: u64) -> bool {
+        match self {
+            Self::Input(session, input) if *session == id => {
+                if let Input::Paste(_, _, reply) = input {
+                    let _ = reply.send(Err(Error::NotRunning));
+                }
+                true
+            }
+            Self::Write(session, _) => *session == id,
+            Self::Pointer(session, _, reserved) => *session == id && *reserved != 0,
+            _ => false,
+        }
+    }
+}
+
+pub(super) type AttachReply = mpsc::SyncSender<Result<u64, Error>>;
 pub(super) type SpawnReply = mpsc::SyncSender<Result<Spawned, Error>>;
 
 pub(super) enum Pointer {
@@ -255,6 +277,29 @@ impl Runtime {
         recv.recv().map_err(|_| Error::Stopped)?
     }
 
+    pub fn list_sessions(&self) -> Result<(), Error> {
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::ListSessions);
+            Ok(())
+        })
+    }
+
+    pub fn attach(&self, uuid: Uuid, size: Size) -> Result<u64, Error> {
+        // SAFETY: pthread_main_np just inspects the calling thread on Darwin.
+        if self.on_worker() || unsafe { libc::pthread_main_np() } != 0 {
+            return Err(Error::WouldBlock);
+        }
+        if !size.valid() {
+            return Err(Error::Invalid);
+        }
+        let (send, recv) = mpsc::sync_channel(1);
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::Attach(uuid, size, send));
+            Ok(())
+        })?;
+        recv.recv().map_err(|_| Error::Stopped)?
+    }
+
     pub fn replay(&self, bytes: &[u8], size: Size) -> Result<u64, Error> {
         if self.on_worker() {
             return Err(Error::WouldBlock);
@@ -312,11 +357,11 @@ impl Runtime {
             let motion =
                 matches!(&pointer, Pointer::Mouse(event) if event.action == ANYONE_MOUSE_MOTION);
             if (motion && inbox.commands.len() >= MOTION_QUEUE_LIMIT)
-                || reserve > WRITE_LIMIT - access.pending
+                || reserve > WRITE_LIMIT.saturating_sub(access.pending)
             {
                 return Err(Error::QueueFull);
             }
-            access.pending += reserve;
+            access.pending = access.pending.saturating_add(reserve);
             inbox
                 .commands
                 .push_back(Command::Pointer(id, pointer, reserve));
@@ -343,11 +388,11 @@ impl Runtime {
             if !access.writable {
                 return Err(Error::NotRunning);
             }
-            if reserve > WRITE_LIMIT - access.pending {
+            if reserve > WRITE_LIMIT.saturating_sub(access.pending) {
                 return Err(Error::QueueFull);
             }
             if reserve != 0 {
-                access.pending += reserve;
+                access.pending = access.pending.saturating_add(reserve);
                 inbox.commands.push_back(cmd);
             }
             Ok(())

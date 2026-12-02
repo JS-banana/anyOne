@@ -215,11 +215,12 @@ fn read_then_transport_error_still_lags_only_the_affected_client() {
 #[test]
 fn backpressure_root_exit_while_paused_delivers_the_tail_before_exit() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
-    let config = Config::new(home.path());
+    let mut config = Config::new(home.path());
+    config.ring_capacity = MAX_DATA;
     let socket_path = config.socket_path().unwrap();
     let mut server = Server::open(config).unwrap();
     let uuid = uuid(1);
-    let paused = session::PAUSE_READ_AT;
+    let paused = (MAX_DATA / 2) as u64;
     let end = paused + 4;
     let script = format!(
         r#"
@@ -252,7 +253,16 @@ fn backpressure_root_exit_while_paused_delivers_the_tail_before_exit() {
         .without_session_leadership();
     let pty = Pty::spawn(command, pty_size(size), &[]).unwrap();
     let id = server.allocate_id().unwrap();
-    let mut session = Session::new(id, pty, size, &server.queue, server.close_grace).unwrap();
+    let mut session = Session::new(
+        id,
+        pty,
+        size,
+        &server.queue,
+        server.close_grace,
+        server.ring_capacity,
+    )
+    .unwrap();
+    assert_eq!(session.pause_read_at(), paused);
     let (owner, mut client, mut peer) = client_pair(&mut server);
     let filled = fill_socket(&mut client.socket);
     client.attach(uuid, 0);

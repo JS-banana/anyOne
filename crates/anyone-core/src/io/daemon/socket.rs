@@ -14,6 +14,8 @@ use std::{
 
 // A full frame, including the fixed output header.
 const IO_BUDGET: usize = MAX_DATA + 4 + 1 + 36 + 8 + 4;
+// Input IDs are socket-local; the lower half is reserved for driver requests.
+pub(in crate::io) const FIRST_INPUT_REQUEST: u32 = 1 << 31;
 
 pub(in crate::io) struct Socket {
     stream: UnixStream,
@@ -21,6 +23,8 @@ pub(in crate::io) struct Socket {
     control: VecDeque<Vec<u8>>,
     closes: VecDeque<Vec<u8>>,
     input: HashMap<Uuid, Input>,
+    outstanding: HashMap<Uuid, VecDeque<SentInput>>,
+    next_input_request: u32,
     writers: VecDeque<Uuid>,
     sending: Vec<u8>,
     sending_kind: FrameKind,
@@ -32,7 +36,14 @@ pub(in crate::io) struct Socket {
 enum FrameKind {
     Control,
     Close,
-    Input(Uuid),
+    Input(Uuid, SentInput),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SentInput {
+    request_id: u32,
+    remaining: usize,
+    charged: bool,
 }
 
 #[derive(Default)]
@@ -57,6 +68,8 @@ impl Socket {
             control: VecDeque::new(),
             closes: VecDeque::new(),
             input: HashMap::new(),
+            outstanding: HashMap::new(),
+            next_input_request: FIRST_INPUT_REQUEST,
             writers: VecDeque::new(),
             sending: Vec::new(),
             sending_kind: FrameKind::Control,
@@ -78,7 +91,7 @@ impl Socket {
     }
 
     pub fn close(&mut self, uuid: Uuid) {
-        self.discard_input(uuid);
+        self.forget_input(uuid);
         if let Ok(frame) = (Request::Close {
             request_id: 0,
             uuid,
@@ -151,11 +164,79 @@ impl Socket {
     pub fn discard_input(&mut self, uuid: Uuid) {
         self.input.remove(&uuid);
         self.writers.retain(|&writer| writer != uuid);
+        // anyoned may still flush input it accepted before losing ownership.
+        // Keep those entries in FIFO order so those credits can't release new
+        // reservations after another Attach on the same socket.
+        if let Some(frames) = self.outstanding.get_mut(&uuid) {
+            if frames.is_empty() {
+                self.outstanding.remove(&uuid);
+            } else {
+                for frame in frames {
+                    frame.charged = false;
+                }
+            }
+        }
         // Completely unsent frames can be discarded, but a written prefix
         // must be completed to keep the shared stream aligned.
-        if self.sent == 0 && self.sending_kind == FrameKind::Input(uuid) {
-            self.clear_sending();
+        if let FrameKind::Input(current, input) = &mut self.sending_kind
+            && *current == uuid
+        {
+            if self.sent == 0 {
+                self.clear_sending();
+            } else {
+                input.charged = false;
+            }
         }
+    }
+
+    pub fn forget_input(&mut self, uuid: Uuid) {
+        self.discard_input(uuid);
+        self.outstanding.remove(&uuid);
+        if let FrameKind::Input(current, input) = &mut self.sending_kind
+            && *current == uuid
+        {
+            input.remaining = 0;
+        }
+    }
+
+    pub fn acknowledge_input(&mut self, uuid: Uuid, mut bytes: usize) -> usize {
+        let Some(frames) = self.outstanding.get_mut(&uuid) else {
+            return 0;
+        };
+        let mut credited = 0usize;
+        while bytes != 0
+            && let Some(frame) = frames.front_mut()
+        {
+            let flushed = frame.remaining.min(bytes);
+            if frame.charged {
+                credited = credited.saturating_add(flushed);
+            }
+            frame.remaining = frame.remaining.saturating_sub(flushed);
+            bytes = bytes.saturating_sub(flushed);
+            if frame.remaining == 0 {
+                frames.pop_front();
+            }
+        }
+        if credited == 0 && frames.is_empty() {
+            self.outstanding.remove(&uuid);
+        }
+        credited
+    }
+
+    pub fn reject_input(&mut self, request_id: u32) -> Option<(Uuid, usize)> {
+        // A rejected frame produces no byte credits. Its error arrives before
+        // any credits for later requests, which the daemon processes in order.
+        let (uuid, frames, index) = self.outstanding.iter_mut().find_map(|(&uuid, frames)| {
+            let index = frames
+                .iter()
+                .position(|input| input.request_id == request_id)?;
+            Some((uuid, frames, index))
+        })?;
+        let input = frames.remove(index)?;
+        if !input.charged && frames.is_empty() {
+            self.outstanding.remove(&uuid);
+        }
+        input.charged.then_some((uuid, input.remaining))
     }
 
     pub fn send_round(&mut self, queue: &Queue, writable: bool) -> io::Result<()> {
@@ -199,6 +280,11 @@ impl Socket {
                     self.sent += n;
                     budget -= n;
                     if self.sent == self.sending.len() {
+                        if let FrameKind::Input(uuid, input) = self.sending_kind
+                            && input.remaining != 0
+                        {
+                            self.outstanding.entry(uuid).or_default().push_back(input);
+                        }
                         self.clear_sending();
                     }
                 }
@@ -247,14 +333,27 @@ impl Socket {
         } else {
             self.writers.push_back(uuid);
         }
-        // Success arrives as session-scoped byte credits, not a reply.
+        // Success arrives as session-scoped byte credits, not a reply. Give
+        // each frame an ID so a rejection can remove that frame from the FIFO.
+        let request_id = self.next_input_request;
+        self.next_input_request = request_id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("input request ID space exhausted"))?;
+        let remaining = bytes.len();
         self.sending = Request::Input {
-            request_id: 0,
+            request_id,
             uuid,
             bytes,
         }
         .encode()?;
-        self.sending_kind = FrameKind::Input(uuid);
+        self.sending_kind = FrameKind::Input(
+            uuid,
+            SentInput {
+                request_id,
+                remaining,
+                charged: true,
+            },
+        );
         Ok(true)
     }
 }
@@ -303,13 +402,20 @@ impl Receive {
             .take()
             .map_or_else(|| self.next(), |f| Ok(Some(f)))?
         {
-            if let Message::Output { bytes, .. } = &frame {
-                if bytes.len() > budget {
-                    self.deferred = Some(frame);
-                    break;
-                }
-                budget -= bytes.len();
+            let len = match &frame {
+                Message::Output { bytes, .. } => bytes.len(),
+                Message::Attached {
+                    truncated: true,
+                    restore,
+                    ..
+                } => restore.len(),
+                _ => 0,
+            };
+            if len > budget {
+                self.deferred = Some(frame);
+                break;
             }
+            budget -= len;
             frames.push(frame);
         }
         Ok(frames)

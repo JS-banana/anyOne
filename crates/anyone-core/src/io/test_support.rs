@@ -2,6 +2,7 @@
 use super::{Callback, Runtime};
 use anyoned::{
     protocol::{self, Message, Request},
+    ring::CAPACITY,
     server::{Config, Server, Stop},
 };
 use std::{
@@ -23,8 +24,14 @@ pub(super) struct Embedded {
 
 impl Embedded {
     pub fn new() -> Self {
+        Self::with_ring_capacity(CAPACITY)
+    }
+
+    pub fn with_ring_capacity(ring_capacity: usize) -> Self {
         let home = temp();
-        let server = Server::open(Config::new(home.path())).unwrap();
+        let mut config = Config::new(home.path());
+        config.ring_capacity = ring_capacity;
+        let server = Server::open(config).unwrap();
         let stop = Arc::new(Stop::default());
         let signal = Arc::clone(&stop);
         let thread = thread::spawn(move || server.serve(Some(&signal)).unwrap());
@@ -174,7 +181,7 @@ pub(super) fn eventually(mut done: impl FnMut() -> bool) {
     }
 }
 
-fn send(socket: &mut UnixStream, request: Request) -> std::io::Result<()> {
+pub(super) fn send(socket: &mut UnixStream, request: Request) -> std::io::Result<()> {
     socket.write_all(&request.encode()?)
 }
 

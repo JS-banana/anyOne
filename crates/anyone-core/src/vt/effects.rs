@@ -41,6 +41,7 @@ pub(crate) struct Effects {
 pub(super) struct Receiver {
     pub size: Size,
     effects: Effects,
+    pub(super) replaying: bool,
     // While terminal_paste runs, WRITE_PTY belongs to that mailbox command,
     // not to VT-generated replies that enter at the end of the mailbox.
     pub(super) paste_output: Option<Vec<u8>>,
@@ -61,6 +62,7 @@ impl Receiver {
         Self {
             size,
             effects: Effects::default(),
+            replaying: false,
             paste_output: None,
             held: false,
             held_since: None,
@@ -85,6 +87,12 @@ impl Receiver {
             self.fallback_pending = false;
         }
         effects
+    }
+
+    pub(super) fn release_render_hold(&mut self) {
+        self.held_since = None;
+        self.hold_timed_out = false;
+        self.fallback_pending = false;
     }
 
     pub(super) fn render_held(&self, now: Instant) -> bool {
@@ -202,7 +210,7 @@ fn callback<T>(userdata: *mut c_void, fallback: T, f: impl FnOnce(&mut Receiver)
 
 extern "C" fn write_pty(_: Handle, data: *mut c_void, ptr: *const u8, len: usize) {
     callback(data, (), |r| {
-        if len != 0 {
+        if len != 0 && !r.replaying {
             // SAFETY: Ghostty supplies a nonempty borrowed slice for this call.
             let bytes = unsafe { slice::from_raw_parts(ptr, len) };
             if let Some(paste) = &mut r.paste_output {
@@ -237,14 +245,19 @@ extern "C" fn program_status(_: Handle, data: *mut c_void, report: *const Status
     });
 }
 
+/// Caller holds exclusive access to the terminal, or is in its title callback.
+pub(super) unsafe fn title(terminal: Handle) -> Option<String> {
+    let mut title = Text::EMPTY;
+    // SAFETY: DATA_TITLE=12 writes a GhosttyString and is callback-safe.
+    (unsafe { ghostty_terminal_get(terminal, 12, ptr::from_mut(&mut title).cast()) } == SUCCESS)
+        .then(|| title.cleaned())
+}
+
 extern "C" fn title_changed(terminal: Handle, data: *mut c_void) {
     callback(data, (), |r| {
-        let mut title = Text::EMPTY;
-        // SAFETY: DATA_TITLE=12 writes a GhosttyString and is permitted here.
-        if unsafe { ghostty_terminal_get(terminal, 12, ptr::from_mut(&mut title).cast()) }
-            == SUCCESS
-        {
-            r.effects.title = Some(title.cleaned());
+        // SAFETY: Ghostty lends the live terminal for this title callback.
+        if let Some(title) = unsafe { title(terminal) } {
+            r.effects.title = Some(title);
             #[cfg(test)]
             {
                 r.title_changes += 1;
@@ -255,12 +268,17 @@ extern "C" fn title_changed(terminal: Handle, data: *mut c_void) {
 
 extern "C" fn bell(_: Handle, data: *mut c_void) {
     callback(data, (), |r| {
-        r.effects.bells = r.effects.bells.saturating_add(1)
+        if !r.replaying {
+            r.effects.bells = r.effects.bells.saturating_add(1);
+        }
     });
 }
 
 extern "C" fn notification(_: Handle, data: *mut c_void, request: *const NotificationRequest) {
     callback(data, (), |r| {
+        if r.replaying {
+            return;
+        }
         // SAFETY: Ghostty supplies a valid borrowed request for this call.
         let request = unsafe { &*request };
         r.effects.notification = Some(Notification {
@@ -276,7 +294,7 @@ extern "C" fn clipboard(_: Handle, data: *mut c_void, request: *const ClipboardR
         let request = unsafe { &*request };
         // Only the standard system clipboard (location 0). A request
         // without any text/plain representation is also denied.
-        if request.location != 0 || request.contents_len == 0 {
+        if r.replaying || request.location != 0 || request.contents_len == 0 {
             return false;
         }
         // SAFETY: the nonempty contents array has contents_len initialized

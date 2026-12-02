@@ -6,9 +6,51 @@ enum TerminalNotice: String, Sendable {
   case runtimeFailed = "终端引擎出错，请关闭后重新打开会话"
   case daemonIncompatible = "后台有旧版本的会话在运行，结束它们后才能新建会话"
   case disconnected = "会话已断开"
+  case detached = "此会话已在其他窗口打开"
 }
 
-// Called on Rust's IO thread. Copy exit data or dispatch to the main queue;
+enum TerminalLaunch: Sendable {
+  case spawn([String], cwd: String?)
+  case attach(String)
+}
+
+struct DaemonSessionInfo: Encodable, Sendable {
+  let uuid: String
+  let pid: Int32
+  let cols: UInt16
+  let rows: UInt16
+  let head: UInt64
+  let tail: UInt64
+  let exitKind: String
+  let exitValue: Int32
+  let groupAlive: Bool
+
+  enum CodingKeys: String, CodingKey {
+    case uuid, pid, cols, rows, head, tail
+    case exitKind = "exit_kind"
+    case exitValue = "exit_value"
+    case groupAlive = "group_alive"
+  }
+
+  init(_ info: AnyoneSessionInfo) {
+    uuid = withUnsafeBytes(of: info.uuid) { String(decoding: $0, as: UTF8.self) }
+    pid = info.pid
+    cols = info.cols
+    rows = info.rows
+    head = info.head
+    tail = info.tail
+    switch info.exit_kind {
+    case UInt32(AnyoneNoExit.rawValue): exitKind = "none"
+    case UInt32(AnyoneExitCode.rawValue): exitKind = "code"
+    case UInt32(AnyoneExitSignal.rawValue): exitKind = "signal"
+    default: exitKind = "unknown"
+    }
+    exitValue = info.exit_value
+    groupAlive = info.group_alive
+  }
+}
+
+// Called on Rust's IO thread. Copy any needed data before returning;
 // do not call the renderer or retain a borrowed event.
 final class TerminalEvents: Sendable {
   private struct State {
@@ -20,20 +62,34 @@ final class TerminalEvents: Sendable {
   private let dirty: (@MainActor @Sendable () -> Void)?
   private let mouseMode: (@MainActor @Sendable (TerminalMouseMode) -> Void)?
   private let notice: (@MainActor @Sendable (TerminalNotice) -> Void)?
+  private let sessions: (@Sendable (Result<[DaemonSessionInfo], TerminalSessionError>) -> Void)?
 
   init(
     dirty: (@MainActor @Sendable () -> Void)? = nil,
     mouseMode: (@MainActor @Sendable (TerminalMouseMode) -> Void)? = nil,
-    notice: (@MainActor @Sendable (TerminalNotice) -> Void)? = nil
+    notice: (@MainActor @Sendable (TerminalNotice) -> Void)? = nil,
+    sessions: (@Sendable (Result<[DaemonSessionInfo], TerminalSessionError>) -> Void)? = nil
   ) {
     self.dirty = dirty
     self.mouseMode = mouseMode
     self.notice = notice
+    self.sessions = sessions
   }
 
   func receive(_ event: AnyoneEvent) {
-    if event.kind == UInt32(AnyoneRuntimeFailed.rawValue), let notice {
-      DispatchQueue.main.async { notice(.runtimeFailed) }
+    if event.kind == UInt32(AnyoneRuntimeFailed.rawValue) {
+      sessions?(.failure(.runtime))
+      if let notice { DispatchQueue.main.async { notice(.runtimeFailed) } }
+    } else if event.kind == UInt32(AnyoneSessions.rawValue), let sessions {
+      if event.sessions_status == UInt32(AnyoneOk.rawValue) {
+        let copied = UnsafeBufferPointer(start: event.sessions, count: event.sessions_count)
+          .map(DaemonSessionInfo.init)
+        sessions(.success(copied))
+      } else {
+        sessions(.failure(.list(event.sessions_status)))
+      }
+    } else if event.kind == UInt32(AnyoneDetached.rawValue), let notice {
+      DispatchQueue.main.async { notice(.detached) }
     } else if event.kind == UInt32(AnyoneDaemonVersionMismatch.rawValue), let notice {
       DispatchQueue.main.async { notice(.daemonIncompatible) }
     } else if event.kind == UInt32(AnyoneSummary.rawValue),
@@ -121,6 +177,21 @@ final class TerminalRuntime: @unchecked Sendable {
     }
     guard id != 0, events.waitForReplay(id) else { throw TerminalSessionError.replay }
     return id
+  }
+
+  func attach(_ uuid: String, grid: TerminalGrid, metrics: CellMetrics) throws -> UInt64 {
+    var id: UInt64 = 0
+    let status = withTerminalText(uuid) {
+      anyone_session_attach(
+        raw, $0, grid.cols, grid.rows, UInt16(metrics.width), UInt16(metrics.height), &id)
+    }
+    guard status == UInt32(AnyoneOk.rawValue) else { throw TerminalSessionError.attach(status) }
+    return id
+  }
+
+  func listSessions() throws {
+    let status = anyone_runtime_list_sessions(raw)
+    guard status == UInt32(AnyoneOk.rawValue) else { throw TerminalSessionError.list(status) }
   }
 
   func spawn(_ argv: [String], cwd: String?, grid: TerminalGrid, metrics: CellMetrics) throws
@@ -219,4 +290,16 @@ enum TerminalCopyError: Error {
 
 enum TerminalSessionError: Error {
   case runtime, spawn, replay
+  case attach(UInt32)
+  case list(UInt32)
+
+  var attachMessage: String? {
+    switch self {
+    case .attach(UInt32(AnyoneUnknownSession.rawValue)): "会话不存在"
+    case .attach(UInt32(AnyoneNotRunning.rawValue)): "会话正在关闭"
+    case .attach(UInt32(AnyoneDaemonIncompatible.rawValue)): "守护进程版本不兼容"
+    case .attach: "无法挂接会话"
+    default: nil
+    }
+  }
 }

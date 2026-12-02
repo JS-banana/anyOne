@@ -83,7 +83,7 @@ struct PTYSessionTests {
         #expect(events == nil)
       }
       terminal.start(
-        ["/usr/bin/true"], cwd: home.path,
+        .spawn(["/usr/bin/true"], cwd: home.path),
         size: TerminalSurfaceSize(width: 240, height: 100, scale: 1), visible: true,
         events: try #require(events), daemonURL: executable, atlasLimits: .standard
       ) { _ in }
@@ -135,6 +135,7 @@ struct PTYSessionTests {
     for (kind, exit, message, failed) in [
       (AnyoneDaemonVersionMismatch, AnyoneNoExit, "后台有旧版本的会话在运行，结束它们后才能新建会话", true),
       (AnyoneSummary, AnyoneExitUnknown, "会话已断开", false),
+      (AnyoneDetached, AnyoneNoExit, "此会话已在其他窗口打开", false),
     ] {
       let view = TerminalView(argv: ["/usr/bin/true"])
       await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
@@ -150,7 +151,69 @@ struct PTYSessionTests {
       #expect(view.window == nil)
       let labels = view.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
       #expect(labels.contains(message))
-      #expect(view.failed == failed)
+      #expect(view.failed == failed && !view.acceptsWrites)
+    }
+  }
+
+  @Test @MainActor func detachedViewDoesNotCloseTheNewOwnersSession() async throws {
+    try await withDaemonHome { home in
+      let executable = try await Task.detached { try Self.recordingExecutable(in: home) }.value
+      let marker = home.appendingPathComponent("uuid")
+      let script =
+        #"/bin/stty raw -echo; printf 'ready'; printf '%s' "$ANYONE_SESSION_ID" > "$1"; exec /bin/cat"#
+      let view = TerminalView(
+        argv: ["/bin/sh", "-c", script, "sh", marker.path], daemonURL: executable)
+      view.updateSurface(
+        TerminalSurfaceSize(width: 240, height: 100, scale: 1), attached: true, showing: false)
+      let deadline = ContinuousClock.now + .seconds(5)
+      var uuid: String?
+      while ContinuousClock.now < deadline {
+        if view.inputSession != nil {
+          uuid = await Task.detached { try? String(contentsOf: marker, encoding: .utf8) }.value
+          if uuid?.utf8.count == 36 { break }
+        }
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      let token = try #require(uuid)
+      let grid = TerminalGrid(cols: 40, rows: 6)
+      let (runtime, id, metrics) = try await Task.detached {
+        let metrics = TerminalFonts(scale: 1).metrics
+        let runtime = try TerminalRuntime()
+        return (runtime, try runtime.attach(token, grid: grid, metrics: metrics), metrics)
+      }.value
+      #expect(throws: TerminalSessionError.self) {
+        do {
+          _ = try runtime.attach(token, grid: grid, metrics: metrics)
+        } catch TerminalSessionError.attach(let status) {
+          #expect(status == UInt32(AnyoneWouldBlock.rawValue))
+          throw TerminalSessionError.attach(status)
+        }
+      }
+      let noticeDeadline = ContinuousClock.now + .seconds(5)
+      while view.acceptsWrites && ContinuousClock.now < noticeDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      #expect(!view.acceptsWrites && !view.failed && view.inputSession != nil)
+      #expect(view.window == nil)
+      let labels = view.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+      #expect(labels.contains("此会话已在其他窗口打开"))
+      await withCheckedContinuation { continuation in view.stop { continuation.resume() } }
+      let text = await Task.detached {
+        TerminalInputSession(runtime: runtime, id: id).send(.text("new owner"))
+        let deadline = ContinuousClock.now + .seconds(3)
+        var text = ""
+        while ContinuousClock.now < deadline {
+          let screen = anyone_session_screen_text(runtime.raw, id)
+          text = String(
+            decoding: UnsafeBufferPointer(start: screen.text.ptr, count: screen.text.len),
+            as: UTF8.self)
+          anyone_screen_text_free(screen)
+          if text.contains("readynew owner") { break }
+          try? await Task.sleep(for: .milliseconds(10))
+        }
+        return text
+      }.value
+      #expect(text.contains("readynew owner"))
     }
   }
 

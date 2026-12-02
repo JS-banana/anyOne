@@ -21,6 +21,7 @@ use self::{
 use crate::{
     protocol::{self, ErrorCode, MAX_DATA, MAX_RESTORE, Message, Request, Uuid},
     pty::{CLOSE_GRACE, Pty, SpawnCommand, SpawnError},
+    ring::CAPACITY,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -44,6 +45,8 @@ pub struct Config<'a> {
     pub idle_timeout: Duration,
     /// Time between each escalation signal (SIGHUP, SIGTERM, SIGKILL).
     pub close_grace: Duration,
+    /// Test injection; the daemon binary always uses the default.
+    pub ring_capacity: usize,
     /// Enable only when the host has blocked SIGTERM (the daemon binary).
     pub watch_sigterm: bool,
 }
@@ -54,6 +57,7 @@ impl<'a> Config<'a> {
             home,
             idle_timeout: DEFAULT_IDLE,
             close_grace: CLOSE_GRACE,
+            ring_capacity: CAPACITY,
             watch_sigterm: false,
         }
     }
@@ -92,6 +96,7 @@ pub struct Server {
     queue: Arc<Queue>,
     idle_timeout: Duration,
     close_grace: Duration,
+    ring_capacity: usize,
     clients: HashMap<usize, Client>,
     sessions: BTreeMap<Uuid, Session>,
     session_ids: HashMap<usize, Uuid>,
@@ -112,6 +117,12 @@ struct EndpointRetry {
 
 impl Server {
     pub fn open(config: Config<'_>) -> io::Result<Self> {
+        if config.ring_capacity == 0 || !config.ring_capacity.is_multiple_of(MAX_DATA) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid ring capacity",
+            ));
+        }
         let queue = Arc::new(Queue::new()?);
         if config.watch_sigterm {
             queue.watch(
@@ -128,6 +139,7 @@ impl Server {
             endpoint,
             idle_timeout: config.idle_timeout,
             close_grace: config.close_grace,
+            ring_capacity: config.ring_capacity,
             clients: HashMap::new(),
             sessions: BTreeMap::new(),
             session_ids: HashMap::new(),
@@ -646,8 +658,15 @@ impl Server {
                         SpawnError::System => ErrorCode::System,
                     })?;
                 let pid = pty.pid();
-                let mut s = Session::new(session_id, pty, size, &self.queue, self.close_grace)
-                    .map_err(|_| ErrorCode::System)?;
+                let mut s = Session::new(
+                    session_id,
+                    pty,
+                    size,
+                    &self.queue,
+                    self.close_grace,
+                    self.ring_capacity,
+                )
+                .map_err(|_| ErrorCode::System)?;
                 s.owner = Some(id);
                 self.session_ids.insert(session_id, uuid);
                 self.sessions.insert(uuid, s);

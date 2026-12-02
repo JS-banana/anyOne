@@ -1,7 +1,7 @@
 //! Terminal state, effects, and the deadlines for publishing changes.
 use super::{
     IO_BUDGET,
-    runtime::{Callback, Command, Error, Event, Screen, Shared, Summary, WRITE_LIMIT},
+    runtime::{Callback, Command, Error, Event, Input, Screen, Shared, Summary, WRITE_LIMIT},
 };
 use crate::vt::{Effects, HOLD_LIMIT, pointer::MouseMode};
 use anyoned::protocol::{Exit, Size, Uuid};
@@ -15,9 +15,45 @@ pub(super) struct Replay {
     pub(super) offset: usize,
 }
 
+pub(super) struct Catchup {
+    pub end: u64,
+    pub size: Size,
+    pub inputs: Vec<DeferredInput>,
+}
+
+pub(super) enum DeferredInput {
+    Write(Vec<u8>),
+    Encode(Input),
+}
+
+impl DeferredInput {
+    pub fn reject(self) {
+        if let Self::Encode(Input::Paste(_, _, reply)) = self {
+            let _ = reply.send(Err(Error::NotRunning));
+        }
+    }
+}
+
+pub(super) enum Redraw {
+    WhenVisible(Size),
+    Waiting(u32),
+    RestoreAt(Instant),
+}
+
+impl Redraw {
+    fn active(&self) -> bool {
+        !matches!(self, Self::WhenVisible(_))
+    }
+}
+
 pub(super) struct Session {
     pub(super) remote: Option<Uuid>,
     pub(super) replay: Option<Replay>,
+    pub(super) catchup: Option<Catchup>,
+    pub(super) recovering: bool,
+    pub(super) stream_offset: u64,
+    pub(super) target: Size,
+    pub(super) redraw: Option<Redraw>,
     pub(super) screen: Screen,
     pub(super) write_closed: bool,
     pub(super) visible: bool,
@@ -34,10 +70,15 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn new(remote: Option<Uuid>, screen: Screen) -> Self {
+    pub(super) fn new(remote: Option<Uuid>, screen: Screen, target: Size) -> Self {
         Self {
             remote,
             replay: None,
+            catchup: None,
+            recovering: false,
+            stream_offset: 0,
+            target,
+            redraw: None,
             screen,
             write_closed: remote.is_none(),
             visible: false,
@@ -56,11 +97,17 @@ impl Session {
 
     pub(super) fn dirty(&mut self, due: Instant, immediate: bool) {
         if self.visible
+            && !self.replaying()
+            && !self.redraw.as_ref().is_some_and(Redraw::active)
             && self.hold_due.is_none()
             && (immediate || self.dirty_due.is_none_or(|pending| due < pending))
         {
             self.dirty_due = Some(due);
         }
+    }
+
+    pub(super) fn replaying(&self) -> bool {
+        self.recovering || self.catchup.is_some()
     }
 
     pub(super) fn visual_change(&mut self, now: Instant) {
@@ -77,6 +124,48 @@ impl Session {
         terminal.write(bytes);
         self.mouse_mode = terminal.mouse_mode();
         terminal.drain()
+    }
+
+    pub(super) fn feed_replay(&mut self, bytes: &[u8]) {
+        let effects = {
+            let mut terminal = self.screen.lock().unwrap();
+            terminal.write_replay(bytes);
+            self.mouse_mode = terminal.mouse_mode();
+            terminal.drain()
+        };
+        self.effects(effects, Instant::now(), false);
+    }
+
+    pub(super) fn publish_replay_end(&mut self, id: u64, callback: &Callback) {
+        {
+            let mut terminal = self.screen.lock().unwrap();
+            self.summary.title = terminal.title().unwrap_or_default();
+            if self.write_closed {
+                self.hold_due = None;
+                self.engine_hold = None;
+                terminal.release_render_hold();
+            }
+        }
+        self.published_mouse_mode = self.effective_mouse_mode();
+        callback(id, Event::MouseMode(self.published_mouse_mode));
+        self.publish_summary(id, callback);
+    }
+
+    pub(super) fn finish_replay_render(&mut self) {
+        // Keep the VT paused continuously if replay hands off to a redraw.
+        // A renderer already scheduled by the host must not see a gap.
+        if !self.redraw.as_ref().is_some_and(Redraw::active) {
+            self.screen.lock().unwrap().render_paused = false;
+        }
+        self.dirty(Instant::now(), true);
+    }
+
+    fn effective_mouse_mode(&self) -> MouseMode {
+        if self.write_closed {
+            MouseMode::default()
+        } else {
+            self.mouse_mode
+        }
     }
 
     pub(super) fn effects(&mut self, effects: Effects, now: Instant, output: bool) {
@@ -149,7 +238,7 @@ impl Session {
         });
         let len = bytes.as_ref().map_or(0, Vec::len);
         if let Some(access) = shared.inbox.lock().unwrap().sessions.get_mut(&id) {
-            access.pending -= reserved - len;
+            access.pending = access.pending.saturating_sub(reserved.saturating_sub(len));
         }
         bytes
     }
@@ -173,9 +262,9 @@ impl Session {
             for reply in effects.replies.drain(..) {
                 if let Some(access) = inbox.sessions.get_mut(&id)
                     && access.writable
-                    && reply.len() <= WRITE_LIMIT - access.pending
+                    && reply.len() <= WRITE_LIMIT.saturating_sub(access.pending)
                 {
-                    access.pending += reply.len();
+                    access.pending = access.pending.saturating_add(reply.len());
                     inbox.commands.push_back(Command::Write(id, reply));
                 } else {
                     self.summary.dropped_replies = self.summary.dropped_replies.saturating_add(1);
@@ -218,32 +307,94 @@ impl Session {
         }
     }
 
+    pub(super) fn cancel_redraw(&mut self) {
+        if self.redraw.take().is_some_and(|r| r.active()) {
+            self.screen.lock().unwrap().render_paused = false;
+            self.dirty(Instant::now(), true);
+        }
+    }
+
     pub(super) fn exited(&mut self, shared: &Shared, id: u64, exit: Exit) {
+        let resize_local =
+            matches!(self.redraw, Some(Redraw::WhenVisible(size)) if size != self.target);
+        self.cancel_redraw();
         self.end_writes(shared, id);
+        if resize_local {
+            // Keep the retained screen at the host's grid without sending a
+            // resize to the exited PTY. A local resize failure must not hide
+            // the daemon's actual exit status.
+            let _ = self.resize(shared, id, self.target);
+        }
         if self.summary.exit.is_none() {
             self.summary.exit = Some(exit);
             self.summary_pending = true;
         }
     }
 
+    pub(super) fn cancel_replay(&mut self) {
+        if let Some(catchup) = self.catchup.take() {
+            catchup.inputs.into_iter().for_each(DeferredInput::reject);
+            self.screen.lock().unwrap().render_paused = false;
+            self.dirty(Instant::now(), true);
+        }
+    }
+
+    pub(super) fn disconnected_screen(&mut self) {
+        self.cancel_replay();
+        self.cancel_redraw();
+        self.recovering = false;
+        {
+            let mut terminal = self.screen.lock().unwrap();
+            terminal.render_paused = false;
+            terminal.release_render_hold();
+        }
+        self.hold_due = None;
+        self.engine_hold = None;
+        self.dirty(Instant::now(), true);
+    }
+
+    pub(super) fn reset_for_attach(&mut self, screen: Screen) {
+        if let Some(catchup) = self.catchup.take() {
+            catchup.inputs.into_iter().for_each(DeferredInput::reject);
+        }
+        let mut fresh = Self::new(None, screen, self.target);
+        fresh.visible = self.visible;
+        fresh.recovering = true;
+        fresh.summary.dropped_replies = self.summary.dropped_replies;
+        fresh.summary.ignored_status = self.summary.ignored_status;
+        fresh.summary.dropped_clipboard = self.summary.dropped_clipboard;
+        fresh.summary.callback_panicked = self.summary.callback_panicked;
+        *self = fresh;
+    }
+
     pub(super) fn disconnect(&mut self, shared: &Shared, id: u64) {
+        self.disconnected_screen();
         if self.summary.exit.is_none() {
             self.summary.io_error = true;
             self.exited(shared, id, Exit::Unknown);
         }
     }
 
+    fn publish_summary(&mut self, id: u64, callback: &Callback) {
+        self.last_summary = Some(Instant::now());
+        callback(id, Event::Summary(&self.summary));
+        self.summary_pending = false;
+        self.summary.bells = 0;
+        self.summary.clipboard = None;
+        self.summary.notification = None;
+        self.final_sent = self.summary.exit.is_some();
+    }
+
     pub(super) fn tick(&mut self, id: u64, callback: &Callback, now: Instant) -> Option<Instant> {
+        if self.replaying() {
+            return None;
+        }
         if self.hold_due.is_some_and(|due| now >= due) {
             self.hold_due = None;
             self.screen.lock().unwrap().render_hold_elapsed();
             self.dirty(now, true);
         }
-        let mouse_mode = if self.write_closed {
-            MouseMode::default()
-        } else {
-            self.mouse_mode
-        };
+        let mouse_mode = self.effective_mouse_mode();
         if mouse_mode != self.published_mouse_mode {
             self.published_mouse_mode = mouse_mode;
             callback(id, Event::MouseMode(mouse_mode));
@@ -259,13 +410,7 @@ impl Session {
                 .last_summary
                 .map_or(now, |last| last + SUMMARY_INTERVAL);
             if now >= due {
-                self.last_summary = Some(Instant::now());
-                callback(id, Event::Summary(&self.summary));
-                self.summary_pending = false;
-                self.summary.bells = 0;
-                self.summary.clipboard = None;
-                self.summary.notification = None;
-                self.final_sent = self.summary.exit.is_some();
+                self.publish_summary(id, callback);
             } else {
                 summary_due = Some(due);
             }
