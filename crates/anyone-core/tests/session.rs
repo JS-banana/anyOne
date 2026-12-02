@@ -85,6 +85,9 @@ fn main() {
         fd_lifetime_and_shutdown(home.path());
     });
     deadline("replay_through_abi", replay_through_abi);
+    deadline("restore_preserves_visible_dirty_rows", || {
+        restore_preserves_visible_dirty_rows(home.path())
+    });
     deadline(
         "render_rejects_invalid_abi_arguments",
         render_rejects_invalid_abi_arguments,
@@ -115,7 +118,7 @@ fn main() {
     );
     stop.request().unwrap();
     worker.join().unwrap();
-    println!("session integration: 23 passed");
+    println!("session integration: 24 passed");
 }
 
 fn ffi_and_reentry() {
@@ -699,6 +702,84 @@ fn replay_through_abi() {
         assert_ne!(empty, 0);
         assert_eq!(rt.exited(empty).value, 0);
     }
+}
+
+fn restore_preserves_visible_dirty_rows(home: &Path) {
+    use AnyoneRenderResult::*;
+    use anyoned::{
+        protocol::{MAX_DATA, Uuid},
+        ring::CAPACITY,
+    };
+
+    let rt = Runtime::new(false);
+    let script = format!(
+        r#"
+        /bin/stty -echo -opost
+        /bin/dd if=/dev/zero bs={MAX_DATA} count={} 2>/dev/null
+        printf 'first\033[H\033]2;restore-ready\007'
+        IFS= read -r go || exit 2
+        printf '\033[2;1HZ\033[H\033]2;restore-changed\007'
+        exec /bin/cat >/dev/null
+    "#,
+        CAPACITY / MAX_DATA + 1
+    );
+    let spawned = rt.shell_in(&script, home.to_str().unwrap(), 80, 24);
+    let id = spawned.id;
+    rt.visible(id);
+    rt.until(|ev| ev.id == id && ev.title == "restore-ready");
+    let mut frame = AnyoneFrame::default();
+    let mut cells = [AnyoneRenderCell::default(); 80 * 24];
+    let capacity = size_of_val(&cells);
+    let mut draw = || {
+        // SAFETY: the live handle and exclusive frame/cell buffers are serialized on this thread.
+        unsafe { anyone_render_frame(rt.raw, id, cells.as_mut_ptr(), capacity, &mut frame) }
+    };
+    // SAFETY: owns the live runtime and renders on this thread only.
+    assert_eq!(unsafe { anyone_glyphs_reset(rt.raw, 32, 32) }, 1);
+    assert_eq!(draw(), AnyoneDrawn);
+    assert_eq!(draw(), AnyoneUnchanged);
+
+    assert_eq!(rt.write(id, b"go\n"), AnyoneStatus::AnyoneOk);
+    rt.until(|ev| ev.id == id && ev.title == "restore-changed");
+    // The title was the final output and may land in its own PTY read.
+    // Allow the 250 ms tail check plus timer coalescing before observing it.
+    std::thread::sleep(Duration::from_millis(400));
+    // Prove the new snapshot did run before the renderer samples the screen.
+    let uuid = Uuid::new(spawned.uuid).unwrap();
+    let mut peer = peer::Peer::connect(home);
+    peer.send(Request::Attach {
+        request_id: 3,
+        uuid,
+        from: 0,
+    });
+    let Message::Attached {
+        truncated: true,
+        restore,
+        ..
+    } = peer.recv()
+    else {
+        panic!("expected truncated history")
+    };
+    assert!(
+        restore.ends_with(b"\x1b]2;restore-changed\x1b\\"),
+        "restore bytes: {:?}",
+        String::from_utf8_lossy(&restore)
+    );
+    // This session is still visible, with the cursor at its old position;
+    // only the new cell can make a frame dirty.
+    assert_eq!(draw(), AnyoneDrawn);
+    assert_ne!(cells[80].slot, 0);
+    peer.send(Request::Close {
+        request_id: 4,
+        uuid,
+    });
+    loop {
+        if matches!(peer.recv(), Message::Detached { uuid: actual } if actual == uuid) {
+            break;
+        }
+    }
+    rt.until(|ev| ev.id == id && ev.kind == AnyoneEventKind::AnyoneDetached);
+    assert_eq!(rt.close(id), AnyoneStatus::AnyoneOk);
 }
 
 fn render_rejects_invalid_abi_arguments() {

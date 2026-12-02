@@ -11,6 +11,9 @@ const VT: i32 = 1;
 const EXTRAS: u32 = (1 << 1) | (1 << 5) | (1 << 10) | (1 << 11);
 const ST: &[u8] = b"\x1b\\";
 
+#[cfg(test)]
+mod tests;
+
 impl Terminal {
     pub(crate) fn at_ground(&self) -> bool {
         let mut ground = false;

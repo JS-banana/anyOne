@@ -190,6 +190,60 @@ fn hidden_alternate_screen_resizes_locally_if_it_exits_before_first_show() {
 }
 
 #[test]
+fn hidden_alternate_screen_resizes_locally_on_disconnect_or_detached() {
+    for detached in [false, true] {
+        let home = temp();
+        let shared = Shared {
+            queue: kqueue::Queue::new().unwrap(),
+            inbox: Mutex::default(),
+            atlas: Mutex::default(),
+        };
+        let (mut driver, mut peer) = driver(&shared, home.path());
+        let (callback, rx) = events();
+        let uuid = test_uuid();
+        let target = Size {
+            cols: 100,
+            rows: 30,
+            ..SIZE
+        };
+        let history = b"\x1b[?1049hretained";
+        let id = inject_attach(
+            &mut driver,
+            &mut peer,
+            target,
+            history.len() as u64,
+            &*callback,
+        );
+        driver.output(uuid, 0, history, &*callback);
+        assert!(
+            matches!(driver.sessions[&id].redraw, Some(Redraw::WhenVisible(size)) if size == SIZE)
+        );
+
+        if detached {
+            driver.message(Message::Detached { uuid }, &*callback);
+            assert!(
+                rx.try_iter()
+                    .any(|e| matches!(e, Seen::Detached(session) if session == id))
+            );
+            assert!(driver.sessions[&id].summary.exit.is_none());
+        } else {
+            // Keep the fake socket open to detect any accidentally queued resize.
+            driver.disconnect_session(id);
+            assert_eq!(driver.sessions[&id].summary.exit, Some(Exit::Unknown));
+        }
+        driver.command(Command::Visible(id, true), &*callback);
+        flush(&mut driver);
+        assert_quiet(&mut peer);
+        let s = &driver.sessions[&id];
+        assert!(s.redraw.is_none() && s.write_closed);
+        let mut screen = s.screen.lock().unwrap();
+        assert!(screen.screen_text().unwrap().starts_with("retained"));
+        screen.write(b"\x1b[18t");
+        assert_eq!(screen.drain().replies.concat(), b"\x1b[8;30;100t");
+    }
+}
+
+#[test]
 fn deferred_redraw_skips_the_kick_if_the_screen_is_primary_on_first_show() {
     let uuid = test_uuid();
     for rows in [SIZE.rows, SIZE.rows + 1] {
@@ -244,14 +298,10 @@ fn deferred_redraw_skips_the_kick_if_the_screen_is_primary_on_first_show() {
         assert_quiet(&mut peer);
         let s = &driver.sessions[&id];
         assert!(s.redraw.is_none() && s.dirty_due.is_some());
-        assert!(
-            s.screen
-                .lock()
-                .unwrap()
-                .screen_text()
-                .unwrap()
-                .starts_with("primary")
-        );
+        let mut screen = s.screen.lock().unwrap();
+        assert!(screen.screen_text().unwrap().starts_with("primary"));
+        screen.write(b"\x1b[16t");
+        assert_eq!(screen.drain().replies.concat(), b"\x1b[6;16;9t");
     }
 }
 
