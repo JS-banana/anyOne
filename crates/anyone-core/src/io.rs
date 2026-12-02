@@ -378,46 +378,47 @@ impl<'a> Driver<'a> {
         let Some(&id) = self.remote.get(&uuid) else {
             return;
         };
-        self.unlink_remote(id);
-        let request = self.request_id().and_then(|request_id| {
-            let s = self
-                .sessions
-                .get_mut(&id)
-                .expect("remote session registered");
-            let mut terminal = Self::terminal(s.target)?;
+        let prepared = self.request_id().and_then(|request_id| {
+            let mut terminal = Self::terminal(self.sessions[&id].target)?;
             terminal.render_paused = true;
-            let screen = Arc::new(Mutex::new(terminal));
-            s.reset_for_attach(Arc::clone(&screen));
-            let mut inbox = self.shared.inbox.lock().unwrap();
-            if let Some(access) = inbox.sessions.get_mut(&id) {
-                access.writable = false;
-                access.pending = 0;
-                // Do not touch render_borrows: an asynchronous renderer may
-                // still be consuming the glyph slices from the previous VT.
-                access.screen = screen;
-                inbox.commands.retain(|cmd| !cmd.discard_lagged_input(id));
-                Ok(request_id)
-            } else {
-                Err(Error::Unknown)
-            }
+            Ok((request_id, Arc::new(Mutex::new(terminal))))
         });
-        match request {
-            Ok(request_id) => {
-                self.attaching.insert(
-                    request_id,
-                    PendingAttach {
-                        uuid,
-                        kind: AttachKind::Recover(id),
-                    },
-                );
-                self.control(Request::Attach {
-                    request_id,
-                    uuid,
-                    from: at,
-                });
-            }
-            Err(_) => self.disconnect_session(id),
-        }
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        let Some(access) = inbox.sessions.get_mut(&id) else {
+            // Runtime::close removes Access before the IO thread sees Close.
+            // Preserve the UUID so that queued command can still close it.
+            return;
+        };
+        let Ok((request_id, screen)) = prepared else {
+            drop(inbox);
+            self.disconnect_session(id);
+            return;
+        };
+        access.writable = false;
+        access.pending = 0;
+        // Do not touch render_borrows: an asynchronous renderer may
+        // still be consuming the glyph slices from the previous VT.
+        access.screen = Arc::clone(&screen);
+        inbox.commands.retain(|cmd| !cmd.discard_lagged_input(id));
+        drop(inbox);
+
+        self.unlink_remote(id);
+        self.sessions
+            .get_mut(&id)
+            .expect("remote session registered")
+            .reset_for_attach(screen);
+        self.attaching.insert(
+            request_id,
+            PendingAttach {
+                uuid,
+                kind: AttachKind::Recover(id),
+            },
+        );
+        self.control(Request::Attach {
+            request_id,
+            uuid,
+            from: at,
+        });
     }
 
     fn detached(&mut self, uuid: Uuid, callback: &Callback) {
@@ -1012,7 +1013,15 @@ impl<'a> Driver<'a> {
             Command::Close(id) => {
                 if let Some(mut s) = self.sessions.remove(&id) {
                     s.cancel_replay();
-                    if let Some(uuid) = s.remote {
+                    let uuid = s.remote.or_else(|| {
+                        if !s.recovering { return None; }
+                        let (&request_id, _) = self.attaching.iter().find(|(_, pending)| {
+                            matches!(pending.kind, AttachKind::Recover(recovering) if recovering == id)
+                        })?;
+                        // A reply already on the wire must not register this ID again.
+                        self.attaching.remove(&request_id).map(|pending| pending.uuid)
+                    });
+                    if let Some(uuid) = uuid {
                         self.remote.remove(&uuid);
                         if let Some(socket) = &mut self.socket {
                             socket.close(uuid);

@@ -457,6 +457,80 @@ fn stale_input_credits_do_not_release_new_attachment_reservations() {
 }
 
 #[test]
+fn explicit_close_during_lagged_recovery_sends_close_and_ignores_late_attach() {
+    let uuid = test_uuid();
+    for close_already_queued in [false, true] {
+        let home = temp();
+        let shared = Shared {
+            queue: kqueue::Queue::new().unwrap(),
+            inbox: Mutex::default(),
+            atlas: Mutex::default(),
+        };
+        let (mut driver, mut peer) = driver(&shared, home.path());
+        let (callback, rx) = events();
+        let id = inject_attach(&mut driver, &mut peer, SIZE, 0, &*callback);
+        // Runtime::close removes Access immediately, but IO may see Lagged
+        // before processing the queued Close command.
+        let remove_access = || {
+            shared.inbox.lock().unwrap().sessions.remove(&id).unwrap();
+        };
+        if close_already_queued {
+            remove_access();
+        }
+        driver.message(Message::Lagged { uuid, at: 0 }, &*callback);
+        flush(&mut driver);
+        let recovery = if close_already_queued {
+            assert_quiet(&mut peer);
+            None
+        } else {
+            let Request::Attach {
+                request_id,
+                uuid: recovered,
+                ..
+            } = request(&mut peer)
+            else {
+                panic!("expected in-flight recovery")
+            };
+            assert_eq!(recovered, uuid);
+            remove_access();
+            Some(request_id)
+        };
+        driver.command(Command::Close(id), &*callback);
+        flush(&mut driver);
+        assert_eq!(
+            request(&mut peer),
+            Request::Close {
+                request_id: 0,
+                uuid
+            }
+        );
+        while rx.try_recv().is_ok() {}
+        if let Some(request_id) = recovery {
+            driver.message(
+                Message::Attached {
+                    request_id,
+                    uuid,
+                    pid: 42,
+                    size: SIZE,
+                    start: 0,
+                    end: 0,
+                    truncated: false,
+                    restore: vec![],
+                    exit: None,
+                },
+                &*callback,
+            );
+        }
+        assert!(
+            driver.sessions.is_empty() && driver.remote.is_empty() && driver.attaching.is_empty()
+        );
+        assert!(rx.try_recv().is_err());
+        flush(&mut driver);
+        assert_quiet(&mut peer);
+    }
+}
+
+#[test]
 fn failed_reattach_disconnects_and_detached_after_exit_is_ignored() {
     let uuid = test_uuid();
     for failed in [false, true] {
