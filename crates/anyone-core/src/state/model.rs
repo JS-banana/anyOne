@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    reconcile::{GitJob, Inventory},
+    *,
+};
 use anyoned::protocol::Exit;
 use std::{
     path::Path,
@@ -51,6 +54,7 @@ pub(super) struct Session {
     pub remote: Option<Size>,
     pub visible: bool,
     pub displaced: bool,
+    pub queued_launch: bool,
 }
 
 impl Session {
@@ -62,6 +66,7 @@ impl Session {
             remote: None,
             visible: false,
             displaced: false,
+            queued_launch: false,
         }
     }
 
@@ -91,8 +96,9 @@ pub(super) struct State {
     pub focused: Option<Uuid>,
     pub app_active: bool,
     pub detection: Option<env::Detection>,
-    pub git_thread: Option<JoinHandle<()>>,
-    pub git_pending: VecDeque<(CommandId, PathBuf)>,
+    pub git_thread: Option<(GitJob, JoinHandle<()>)>,
+    pub git_pending: VecDeque<(GitJob, PathBuf)>,
+    pub inventory: Inventory,
 }
 
 impl State {
@@ -126,23 +132,61 @@ impl State {
             app_active: false,
             git_thread: None,
             git_pending: VecDeque::new(),
+            inventory: Inventory::default(),
         }
     }
 
     pub(super) fn run(&mut self) {
-        while let Ok(Some(message)) = self.mailbox.receive(None) {
+        self.list_sessions();
+        let mut deferred = VecDeque::new();
+        while !self.mailbox.is_stopped() {
+            let message = match (!self.inventory.listing)
+                .then(|| deferred.pop_front())
+                .flatten()
+            {
+                Some(message) => message,
+                None => match self.mailbox.receive(self.inventory.due) {
+                    Ok(Some(message)) => message,
+                    Ok(None) => {
+                        self.list_sessions();
+                        continue;
+                    }
+                    Err(_) => break,
+                },
+            };
+            // Don't apply commands/exits against a List snapshot taken before
+            // those mutations. Forwarded IO events never wait for this barrier.
+            if self.inventory.listing
+                && matches!(
+                    message,
+                    Message::Command(..) | Message::Launch(..) | Message::Summary(..)
+                )
+            {
+                deferred.push_back(message);
+                continue;
+            }
             match message {
                 Message::Command(request, command) => self.command(request, command),
                 Message::Launch(request, uuid) => {
                     let result = self.launch(uuid);
                     self.complete(request, result);
                 }
-                Message::ProjectResolved(request, result) => self.project_resolved(request, result),
-                Message::RuntimeFailed => self.warn(Error::Runtime(RuntimeError::System)),
+                Message::ProjectResolved(result) => self.project_resolved(result),
+                Message::Sessions(result) => self.listed(result),
+                Message::Remote(event) => self.remote_event(event),
+                Message::RuntimeFailed => {
+                    self.inventory.listing = false;
+                    self.inventory.due = None;
+                    self.inventory.known = false;
+                    self.warn(Error::Runtime(RuntimeError::System));
+                }
                 Message::Detached(id) => {
                     if let Some(session) = self.sessions.iter_mut().find(|s| s.core_id == Some(id))
                     {
                         session.displaced = true;
+                        if let Some(pid) = session.row.pid {
+                            let _ = self.runtime.watch_exit(session.uuid, pid as i32);
+                        }
                         self.warn(Error::Detached);
                     }
                 }
@@ -178,6 +222,7 @@ impl State {
             // A lost transport is not a process exit.
             let _ = self.runtime.release(id);
             self.sessions[index].core_id = None;
+            self.schedule_list();
         } else if let Some(exit) = summary.exit {
             self.exited(index, exit)?;
         }
@@ -233,7 +278,7 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        if let Some(thread) = self.git_thread.take() {
+        if let Some((_, thread)) = self.git_thread.take() {
             let _ = thread.join();
         }
     }

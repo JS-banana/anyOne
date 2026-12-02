@@ -429,7 +429,7 @@ fn bad_offset_detached_and_failed_resize_isolate_only_the_affected_session() {
             inbox: Mutex::default(),
             atlas: Mutex::default(),
         };
-        let mut driver = Driver::new(&shared, None, None);
+        let mut driver = Driver::new(&shared, None, None, None);
         let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         driver.socket = Some(Socket::new(stream, &shared.queue).unwrap());
         let [slow, fast] = [1, 2].map(|id| {

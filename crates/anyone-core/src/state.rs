@@ -2,6 +2,7 @@
 
 mod commands;
 mod model;
+mod reconcile;
 
 use crate::{env, git, io, store};
 pub use crate::{
@@ -34,6 +35,8 @@ pub enum Error {
     NotFound,
     Invalid,
     ProjectInUse,
+    AdoptionUnavailable(Uuid),
+    ProcessWatchUnavailable(Uuid),
     NeedsRecovery,
     Detached,
     Launch(crate::agents::LaunchError),
@@ -82,7 +85,9 @@ enum Message {
     Summary(u64, Box<Summary>),
     Command(CommandId, Action),
     Launch(CommandId, Uuid),
-    ProjectResolved(CommandId, Result<git::ProjectIdentity, Error>),
+    ProjectResolved(Result<git::ProjectIdentity, Error>),
+    Sessions(Result<Vec<anyoned::protocol::Session>, RuntimeError>),
+    Remote(io::RemoteEvent),
 }
 
 #[derive(Default)]
@@ -129,6 +134,10 @@ impl Mailbox {
         }
     }
 
+    fn is_stopped(&self) -> bool {
+        self.inbox.lock().unwrap().stopped
+    }
+
     fn stop(&self) {
         let mut inbox = self.inbox.lock().unwrap();
         inbox.stopped = true;
@@ -164,12 +173,16 @@ impl Workspace {
                     let (mut store, status) = store::Store::open_at(&home)?;
                     let model = store.load()?;
                     let inbox = Arc::clone(&worker);
+                    let remote = Arc::clone(&worker);
                     let forward = Arc::clone(&events);
-                    let runtime = Runtime::start(
+                    let runtime = Runtime::start_with_remote(
                         Box::new(move |id, event| {
                             let message = match &event {
                                 IoEvent::RuntimeFailed => Some(Message::RuntimeFailed),
                                 IoEvent::Detached => Some(Message::Detached(id)),
+                                IoEvent::Sessions(result) => {
+                                    Some(Message::Sessions(result.map(<[_]>::to_vec)))
+                                }
                                 IoEvent::Summary(summary) => {
                                     Some(Message::Summary(id, Box::new((*summary).clone())))
                                 }
@@ -182,6 +195,9 @@ impl Workspace {
                         }),
                         anyoned_path,
                         Some(home.clone()),
+                        Some(Box::new(move |event| {
+                            let _ = remote.send(Message::Remote(event));
+                        })),
                     )?;
                     Ok((store, status, model, Arc::new(runtime)))
                 })();

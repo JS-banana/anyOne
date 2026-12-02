@@ -96,6 +96,15 @@ pub enum Event<'a> {
 }
 
 pub(super) type Callback = dyn Fn(u64, Event<'_>) + Send;
+
+#[derive(Clone, Copy)]
+pub(crate) enum RemoteEvent {
+    Disconnected,
+    ProcessEnded(Uuid),
+    WatchFailed(Uuid),
+}
+
+pub(super) type RemoteCallback = dyn Fn(RemoteEvent) + Send;
 pub(super) type Screen = Arc<Mutex<Terminal>>;
 
 pub(super) struct Access {
@@ -134,6 +143,7 @@ pub(super) enum Command {
     Close(u64),
     CloseRemote(Uuid),
     Release(u64),
+    WatchExit(Uuid, libc::pid_t),
     #[cfg(test)]
     PanicForTest(mpsc::SyncSender<()>, mpsc::Receiver<()>),
 }
@@ -197,6 +207,15 @@ impl Runtime {
         executable: Option<PathBuf>,
         home: Option<PathBuf>,
     ) -> io::Result<Self> {
+        Self::start_with_remote(callback, executable, home, None)
+    }
+
+    pub(crate) fn start_with_remote(
+        callback: Box<Callback>,
+        executable: Option<PathBuf>,
+        home: Option<PathBuf>,
+        remote: Option<Box<RemoteCallback>>,
+    ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             queue: Queue::new()?,
             inbox: Mutex::new(Inbox {
@@ -216,7 +235,7 @@ impl Runtime {
                 }
                 let _ = ready.send(Ok(()));
                 let result = match catch_unwind(AssertUnwindSafe(|| {
-                    Driver::new(&worker, executable, home).run(&*callback)
+                    Driver::new(&worker, executable, home, remote).run(&*callback)
                 })) {
                     Ok(result) => result,
                     Err(payload) => {
@@ -316,14 +335,14 @@ impl Runtime {
         recv.recv().map_err(|_| Error::Stopped)?
     }
 
-    pub fn list_sessions(&self) -> Result<(), Error> {
+    pub(crate) fn list_sessions(&self) -> Result<(), Error> {
         self.submit(|inbox| {
             inbox.commands.push_back(Command::ListSessions);
             Ok(())
         })
     }
 
-    pub fn attach(&self, uuid: Uuid, size: Size) -> Result<u64, Error> {
+    pub(crate) fn attach(&self, uuid: Uuid, size: Size) -> Result<u64, Error> {
         // SAFETY: pthread_main_np just inspects the calling thread on Darwin.
         if self.on_worker() || unsafe { libc::pthread_main_np() } != 0 {
             return Err(Error::WouldBlock);
@@ -459,7 +478,7 @@ impl Runtime {
         })
     }
 
-    pub fn close(&self, id: u64) -> Result<(), Error> {
+    pub(crate) fn close(&self, id: u64) -> Result<(), Error> {
         self.submit(|inbox| {
             inbox.render_borrows.remove(&id);
             inbox.sessions.remove(&id).ok_or(Error::Unknown)?;
@@ -472,6 +491,13 @@ impl Runtime {
     pub(crate) fn close_remote(&self, uuid: Uuid) -> Result<(), Error> {
         self.submit(|inbox| {
             inbox.commands.push_back(Command::CloseRemote(uuid));
+            Ok(())
+        })
+    }
+
+    pub(crate) fn watch_exit(&self, uuid: Uuid, pid: libc::pid_t) -> Result<(), Error> {
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::WatchExit(uuid, pid));
             Ok(())
         })
     }
@@ -571,7 +597,7 @@ impl Runtime {
         self.shared.queue.wake().map_err(|_| Error::System)
     }
 
-    pub fn request_stop(&self) {
+    pub(crate) fn request_stop(&self) {
         let mut inbox = self
             .shared
             .inbox
@@ -582,7 +608,7 @@ impl Runtime {
         let _ = self.shared.queue.wake();
     }
 
-    pub fn shutdown(&self) -> Result<(), Error> {
+    pub(crate) fn shutdown(&self) -> Result<(), Error> {
         if self.on_worker() {
             return Err(Error::WouldBlock);
         }

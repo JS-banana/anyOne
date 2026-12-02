@@ -1,5 +1,6 @@
 use super::{
     model::{Session, db_path, now, uuid_text},
+    reconcile::GitJob,
     *,
 };
 use crate::{
@@ -113,7 +114,7 @@ impl State {
     pub(super) fn command(&mut self, request: CommandId, action: Action) {
         let result = match action {
             Action::AddProject(path) => {
-                self.git_pending.push_back((request, path));
+                self.git_pending.push_back((GitJob::Add(request), path));
                 self.start_git();
                 return;
             }
@@ -268,7 +269,7 @@ impl State {
 
     pub(super) fn start_git(&mut self) {
         while self.git_thread.is_none()
-            && let Some((request, path)) = self.git_pending.pop_front()
+            && let Some((job, path)) = self.git_pending.pop_front()
         {
             let home = self.home.clone();
             let mailbox = Arc::clone(&self.mailbox);
@@ -279,27 +280,37 @@ impl State {
                         git::discover_project(&path, &env::launch_environment(&home, ""))
                             .map_err(Error::from)
                     });
-                    let _ = mailbox.send(Message::ProjectResolved(request, result));
+                    let _ = mailbox.send(Message::ProjectResolved(result));
                 }) {
-                Ok(thread) => self.git_thread = Some(thread),
-                Err(error) => self.complete(request, Err(error.into())),
+                Ok(thread) => self.git_thread = Some((job, thread)),
+                Err(error) => self.finish_git(job, Err(error.into())),
             }
         }
     }
 
-    pub(super) fn project_resolved(
-        &mut self,
-        request: CommandId,
-        result: Result<git::ProjectIdentity, Error>,
-    ) {
-        if let Some(thread) = self.git_thread.take() {
+    pub(super) fn project_resolved(&mut self, result: Result<git::ProjectIdentity, Error>) {
+        if let Some((job, thread)) = self.git_thread.take() {
             let _ = thread.join();
+            self.finish_git(job, result);
         }
-        let result = result
-            .and_then(|project| self.insert_project(project))
-            .map(Outcome::Project);
-        self.complete(request, result);
         self.start_git();
+    }
+
+    fn finish_git(&mut self, job: GitJob, result: Result<git::ProjectIdentity, Error>) {
+        match job {
+            GitJob::Add(request) => {
+                let result = result
+                    .and_then(|project| self.insert_project(project))
+                    .map(Outcome::Project);
+                self.complete(request, result);
+            }
+            GitJob::Adopt {
+                remote,
+                started_at,
+                cwd,
+                kind,
+            } => self.adopt_resolved(remote, started_at, cwd, kind, result),
+        }
     }
 
     pub(super) fn insert_project(&mut self, project: git::ProjectIdentity) -> Result<i64, Error> {
@@ -354,13 +365,16 @@ impl State {
             store::SessionLaunch::Snapshot(profile),
             Lifecycle::Starting,
         )?;
-        self.sessions.push(Session::new(uuid, row));
+        let mut session = Session::new(uuid, row);
+        session.queued_launch = true;
+        self.sessions.push(session);
         Ok(())
     }
 
     pub(super) fn launch(&mut self, uuid: Uuid) -> Result<Outcome, Error> {
         let index = self.index(uuid)?;
-        let s = &self.sessions[index];
+        let s = &mut self.sessions[index];
+        s.queued_launch = false;
         if s.lifecycle() != Lifecycle::Starting {
             return Err(Error::Invalid);
         }
@@ -375,6 +389,9 @@ impl State {
             )
         });
         let spawned = match spec.map_err(Error::Launch).and_then(|spec| {
+            if self.inventory.incompatible {
+                return Err(Error::Runtime(RuntimeError::DaemonIncompatible));
+            }
             self.runtime
                 .spawn_resolved(uuid, spec, INITIAL_SIZE)
                 .map_err(Error::Runtime)
@@ -436,12 +453,18 @@ impl State {
         if s.displaced {
             return Err(Error::Detached);
         }
-        if s.core_id.is_none()
-            && matches!(s.lifecycle(), Lifecycle::Live | Lifecycle::Exited)
-            && let Some(size) = s.remote
-        {
-            let id = self.runtime.attach(s.uuid, size).map_err(Error::Runtime)?;
-            s.core_id = Some(id);
+        if s.core_id.is_none() && matches!(s.lifecycle(), Lifecycle::Live | Lifecycle::Exited) {
+            if let Some(size) = s.remote {
+                let id = self.runtime.attach(s.uuid, size).map_err(Error::Runtime)?;
+                s.core_id = Some(id);
+            } else if s.lifecycle() == Lifecycle::Live {
+                let error = if self.inventory.incompatible {
+                    RuntimeError::DaemonIncompatible
+                } else {
+                    RuntimeError::System
+                };
+                return Err(Error::Runtime(error));
+            }
         }
         Ok(())
     }
@@ -449,6 +472,14 @@ impl State {
     fn close_session(&mut self, uuid: Uuid) -> Result<(), Error> {
         let index = self.index(uuid)?;
         let s = &mut self.sessions[index];
+        if !self.inventory.known && s.remote.is_none() {
+            let error = if self.inventory.incompatible {
+                RuntimeError::DaemonIncompatible
+            } else {
+                RuntimeError::System
+            };
+            return Err(Error::Runtime(error));
+        }
         if !s.row.closing {
             self.store.set_session_closing(&s.row.id, true)?;
             s.row.closing = true;
@@ -458,6 +489,8 @@ impl State {
         }
         if s.remote.is_none() || s.row.state == "Exited" {
             self.archive(index)?;
+        } else {
+            self.schedule_list();
         }
         Ok(())
     }
