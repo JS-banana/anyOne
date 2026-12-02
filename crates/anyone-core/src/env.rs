@@ -384,7 +384,11 @@ pub fn launch_environment(home: &Path, session_uuid: &str) -> Variables {
 
 /// Detect executables from the cached environment on a background thread.
 pub fn cached_detection() -> Option<Detection> {
-    read_cache(&home().ok()?).map(|cache| cache.detect())
+    cached_detection_at(&home().ok()?)
+}
+
+pub(crate) fn cached_detection_at(home: &Path) -> Option<Detection> {
+    read_cache(home).map(|cache| cache.detect())
 }
 
 pub(super) fn refresh(budget: Option<Duration>) -> Result<Detection, Error> {

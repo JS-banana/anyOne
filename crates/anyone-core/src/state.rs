@@ -1,6 +1,9 @@
 //! Application-wide workspace. The state thread is the only SQLite owner.
 
-use crate::{io, store};
+mod commands;
+mod model;
+
+use crate::{env, git, io, store};
 pub use crate::{
     io::{Error as RuntimeError, Event as IoEvent, Runtime, Summary},
     vt::{
@@ -9,9 +12,14 @@ pub use crate::{
         pointer::{MouseMode, Scroll},
     },
 };
+pub use anyoned::protocol::{Size, Uuid};
+use commands::Action;
+pub use model::Lifecycle;
+use model::State;
 use std::{
     collections::VecDeque,
     path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, Condvar, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::Instant,
@@ -23,6 +31,12 @@ pub enum Error {
     Store(store::Error),
     Runtime(RuntimeError),
     Stopped,
+    NotFound,
+    Invalid,
+    ProjectInUse,
+    NeedsRecovery,
+    Detached,
+    Launch(crate::agents::LaunchError),
 }
 
 impl From<std::io::Error> for Error {
@@ -38,15 +52,37 @@ impl From<store::Error> for Error {
 }
 
 pub enum Event<'a> {
-    Io { id: u64, event: IoEvent<'a> },
+    Io {
+        id: u64,
+        event: IoEvent<'a>,
+    },
     Warning(Error),
     StoreRebuilt,
+    Command {
+        request: CommandId,
+        result: Result<Outcome, Error>,
+    },
+}
+
+pub type CommandId = u64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Done,
+    Project(i64),
+    Profile(i64),
+    Session(Uuid),
 }
 
 type Events = dyn for<'a> Fn(Event<'a>) + Send + Sync;
 
 enum Message {
     RuntimeFailed,
+    Detached(u64),
+    Summary(u64, Box<Summary>),
+    Command(CommandId, Action),
+    Launch(CommandId, Uuid),
+    ProjectResolved(CommandId, Result<git::ProjectIdentity, Error>),
 }
 
 #[derive(Default)]
@@ -105,6 +141,7 @@ pub struct Workspace {
     runtime: Arc<Runtime>,
     mailbox: Arc<Mailbox>,
     thread: Option<JoinHandle<()>>,
+    next: AtomicU64,
 }
 
 impl Workspace {
@@ -130,17 +167,25 @@ impl Workspace {
                     let forward = Arc::clone(&events);
                     let runtime = Runtime::start(
                         Box::new(move |id, event| {
-                            if matches!(event, IoEvent::RuntimeFailed) {
-                                let _ = inbox.send(Message::RuntimeFailed);
+                            let message = match &event {
+                                IoEvent::RuntimeFailed => Some(Message::RuntimeFailed),
+                                IoEvent::Detached => Some(Message::Detached(id)),
+                                IoEvent::Summary(summary) => {
+                                    Some(Message::Summary(id, Box::new((*summary).clone())))
+                                }
+                                _ => None,
+                            };
+                            if let Some(message) = message {
+                                let _ = inbox.send(message);
                             }
                             forward(Event::Io { id, event });
                         }),
                         anyoned_path,
-                        Some(home),
+                        Some(home.clone()),
                     )?;
                     Ok((store, status, model, Arc::new(runtime)))
                 })();
-                let (_store, status, _model, runtime) = match result {
+                let (store, status, model, runtime) = match result {
                     Ok(pair) => pair,
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -152,9 +197,15 @@ impl Workspace {
                     if status == store::OpenStatus::Rebuilt {
                         events(Event::StoreRebuilt);
                     }
-                    while worker.receive(None).is_ok() {
-                        events(Event::Warning(Error::Runtime(RuntimeError::System)));
-                    }
+                    let mut state = State::new(
+                        store,
+                        model,
+                        Arc::clone(&runtime),
+                        worker.clone(),
+                        home,
+                        events,
+                    );
+                    state.run();
                 }
                 drop(end);
             })?;
@@ -163,6 +214,7 @@ impl Workspace {
                 runtime,
                 mailbox,
                 thread: Some(thread),
+                next: AtomicU64::new(1),
             }),
             Err(error) => {
                 let _ = thread.join();

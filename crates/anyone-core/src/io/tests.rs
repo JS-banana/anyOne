@@ -433,7 +433,7 @@ fn bad_offset_detached_and_failed_resize_isolate_only_the_affected_session() {
         let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         driver.socket = Some(Socket::new(stream, &shared.queue).unwrap());
         let [slow, fast] = [1, 2].map(|id| {
-            let uuid = Uuid::new(uuid().unwrap()).unwrap();
+            let uuid = new_uuid().unwrap();
             driver.register(
                 id,
                 Session::new(Some(uuid), Arc::new(Mutex::new(screen())), SIZE),

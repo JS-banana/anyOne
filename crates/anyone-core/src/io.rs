@@ -23,8 +23,8 @@ use crate::{
 use anyoned::protocol::{ErrorCode, Message, Request, Size, Uuid};
 use daemon::{FIRST_INPUT_REQUEST, Handshake, Socket};
 use runtime::{
-    Access, AttachReply, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, Screen, Shared,
-    SpawnReply,
+    Access, AttachReply, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, ResolvedSpawn,
+    Screen, Shared, SpawnReply,
 };
 pub use runtime::{Error, Event, Runtime, Summary};
 pub(crate) use runtime::{PASTE_TEXT_LIMIT, Spawn, Spawned, WRITE_LIMIT, utility_qos};
@@ -131,16 +131,29 @@ impl<'a> Driver<'a> {
             .ok_or(Error::System)
     }
 
-    fn prepare_spawn(&mut self, spec: Spawn) -> Result<(u32, Uuid, Screen, Vec<u8>), Error> {
+    fn prepare_spawn(
+        &mut self,
+        spec: Spawn,
+        resolved: Option<ResolvedSpawn>,
+    ) -> Result<(u32, Uuid, Screen, Vec<u8>), Error> {
         let id = self.request_id()?;
-        let uuid = Uuid::new(uuid()?).ok_or(Error::System)?;
-        let uuid_text = std::str::from_utf8(uuid.as_bytes()).map_err(|_| Error::System)?;
         let home = match &self.home {
             Some(home) => home.clone(),
             None => env::home().map_err(|_| Error::System)?,
         };
+        let ResolvedSpawn { uuid, env } = match resolved {
+            Some(resolved) => resolved,
+            None => {
+                let uuid = new_uuid()?;
+                let text = std::str::from_utf8(uuid.as_bytes()).map_err(|_| Error::System)?;
+                ResolvedSpawn {
+                    uuid,
+                    env: env::launch_environment(&home, text),
+                }
+            }
+        };
         let utf8 = |arg: std::ffi::OsString| arg.into_string().map_err(|_| Error::Invalid);
-        let vars = env::launch_environment(&home, uuid_text)
+        let vars = env
             .into_iter()
             .map(|(key, value)| Ok((utf8(key)?, utf8(value)?)))
             .collect::<Result<_, Error>>()?;
@@ -214,13 +227,19 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn spawn(&mut self, spec: Spawn, reply: SpawnReply, callback: &Callback) {
+    fn spawn(
+        &mut self,
+        spec: Spawn,
+        resolved: Option<ResolvedSpawn>,
+        reply: SpawnReply,
+        callback: &Callback,
+    ) {
         if self.incompatible {
             let _ = reply.send(Err(Error::DaemonIncompatible));
             return;
         }
         let size = spec.size;
-        match self.prepare_spawn(spec) {
+        match self.prepare_spawn(spec, resolved) {
             Ok((id, uuid, screen, frame)) => {
                 self.spawning.insert(
                     id,
@@ -588,6 +607,7 @@ impl<'a> Driver<'a> {
                         let _ = pending.reply.send(Ok(Spawned {
                             id,
                             uuid: *uuid.as_bytes(),
+                            pid,
                         }));
                     } else {
                         let _ = pending.reply.send(Err(Error::System));
@@ -752,7 +772,7 @@ impl<'a> Driver<'a> {
                 // Only deliver closes explicitly requested before shutdown.
                 for cmd in commands.drain(..) {
                     match cmd {
-                        Command::Close(_) => self.command(cmd, callback),
+                        Command::Close(_) | Command::CloseRemote(_) => self.command(cmd, callback),
                         Command::ListSessions => callback(0, Event::Sessions(Err(Error::Stopped))),
                         _ => (),
                     }
@@ -983,7 +1003,7 @@ impl<'a> Driver<'a> {
 
     fn command(&mut self, cmd: Command, callback: &Callback) {
         match cmd {
-            Command::Spawn(spec, reply) => self.spawn(spec, reply, callback),
+            Command::Spawn(spec, resolved, reply) => self.spawn(spec, resolved, reply, callback),
             Command::ListSessions => self.list_sessions(callback),
             Command::Attach(uuid, size, reply) => self.attach(uuid, size, reply, callback),
             Command::Replay(bytes, size, reply) => {
@@ -1016,26 +1036,44 @@ impl<'a> Driver<'a> {
                 let _inbox = self.shared.inbox.lock().unwrap();
                 panic!("injected IO worker panic");
             }
-            Command::Close(id) => {
-                if let Some(mut s) = self.sessions.remove(&id) {
-                    s.cancel_replay();
-                    let uuid = s.remote.or_else(|| {
-                        if !s.recovering { return None; }
-                        let (&request_id, _) = self.attaching.iter().find(|(_, pending)| {
-                            matches!(pending.kind, AttachKind::Recover(recovering) if recovering == id)
-                        })?;
-                        // A reply already on the wire must not register this ID again.
-                        self.attaching.remove(&request_id).map(|pending| pending.uuid)
-                    });
-                    if let Some(uuid) = uuid {
-                        self.remote.remove(&uuid);
+            Command::Close(id) | Command::Release(id) => {
+                if let Some(uuid) = self.remove_session(id) {
+                    if matches!(cmd, Command::Close(_)) {
                         if let Some(socket) = &mut self.socket {
                             socket.close(uuid);
                         }
+                    } else {
+                        self.control(Request::Detach {
+                            request_id: 0,
+                            uuid,
+                        });
                     }
                 }
             }
+            Command::CloseRemote(uuid) => {
+                if self.connect_existing(callback).is_ok()
+                    && let Some(socket) = &mut self.socket
+                {
+                    socket.close(uuid);
+                }
+            }
         }
+    }
+
+    fn remove_session(&mut self, id: u64) -> Option<Uuid> {
+        let mut s = self.sessions.remove(&id)?;
+        s.cancel_replay();
+        let uuid = s.remote.or_else(|| {
+            let (&request_id, _) = self.attaching.iter().find(|(_, pending)| {
+                matches!(pending.kind, AttachKind::Recover(recovering) if recovering == id)
+            })?;
+            // A reply already on the wire must not register this ID again.
+            self.attaching
+                .remove(&request_id)
+                .map(|pending| pending.uuid)
+        })?;
+        self.remote.remove(&uuid);
+        Some(uuid)
     }
 
     fn control(&mut self, request: Request) {
@@ -1057,7 +1095,7 @@ fn queue_input(socket: &mut Option<Socket>, session: &Session, bytes: Vec<u8>) {
     }
 }
 
-fn uuid() -> Result<[u8; 36], Error> {
+pub(crate) fn new_uuid() -> Result<Uuid, Error> {
     let mut random = [0u8; 16];
     // SAFETY: getentropy initializes the given writable 16-byte buffer.
     if unsafe { libc::getentropy(random.as_mut_ptr().cast(), random.len()) } != 0 {
@@ -1080,5 +1118,5 @@ fn uuid() -> Result<[u8; 36], Error> {
         })];
         byte += 1;
     }
-    Ok(text)
+    Uuid::new(text).ok_or(Error::System)
 }

@@ -61,6 +61,12 @@ pub(crate) struct Spawn {
 pub(crate) struct Spawned {
     pub id: u64,
     pub uuid: [u8; 36],
+    pub pid: i32,
+}
+
+pub(super) struct ResolvedSpawn {
+    pub uuid: Uuid,
+    pub env: Vec<(OsString, OsString)>,
 }
 
 #[derive(Clone, Default)]
@@ -115,7 +121,7 @@ pub(super) struct Inbox {
 }
 
 pub(super) enum Command {
-    Spawn(Spawn, SpawnReply),
+    Spawn(Spawn, Option<ResolvedSpawn>, SpawnReply),
     ListSessions,
     Attach(Uuid, Size, AttachReply),
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
@@ -126,6 +132,8 @@ pub(super) enum Command {
     Resize(u64, Size),
     Visible(u64, bool),
     Close(u64),
+    CloseRemote(Uuid),
+    Release(u64),
     #[cfg(test)]
     PanicForTest(mpsc::SyncSender<()>, mpsc::Receiver<()>),
 }
@@ -258,6 +266,29 @@ impl Runtime {
     }
 
     pub(crate) fn spawn(&self, spec: Spawn) -> Result<Spawned, Error> {
+        self.spawn_inner(spec, None)
+    }
+
+    pub(crate) fn spawn_resolved(
+        &self,
+        uuid: Uuid,
+        spec: crate::agents::LaunchSpec,
+        size: Size,
+    ) -> Result<Spawned, Error> {
+        self.spawn_inner(
+            Spawn {
+                argv: spec.argv,
+                cwd: spec.cwd,
+                size,
+            },
+            Some(ResolvedSpawn {
+                uuid,
+                env: spec.env,
+            }),
+        )
+    }
+
+    fn spawn_inner(&self, spec: Spawn, resolved: Option<ResolvedSpawn>) -> Result<Spawned, Error> {
         if self.on_worker() {
             return Err(Error::WouldBlock);
         }
@@ -277,7 +308,9 @@ impl Runtime {
         }
         let (send, recv) = mpsc::sync_channel(1);
         self.submit(|inbox| {
-            inbox.commands.push_back(Command::Spawn(spec, send));
+            inbox
+                .commands
+                .push_back(Command::Spawn(spec, resolved, send));
             Ok(())
         })?;
         recv.recv().map_err(|_| Error::Stopped)?
@@ -431,6 +464,24 @@ impl Runtime {
             inbox.render_borrows.remove(&id);
             inbox.sessions.remove(&id).ok_or(Error::Unknown)?;
             inbox.commands.push_back(Command::Close(id));
+            Ok(())
+        })
+    }
+
+    /// Close by persisted UUID without attaching or discarding final exit events.
+    pub(crate) fn close_remote(&self, uuid: Uuid) -> Result<(), Error> {
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::CloseRemote(uuid));
+            Ok(())
+        })
+    }
+
+    /// Release a local handle without closing its process or ring.
+    pub(crate) fn release(&self, id: u64) -> Result<(), Error> {
+        self.submit(|inbox| {
+            inbox.render_borrows.remove(&id);
+            inbox.sessions.remove(&id).ok_or(Error::Unknown)?;
+            inbox.commands.push_back(Command::Release(id));
             Ok(())
         })
     }
