@@ -26,6 +26,14 @@ fn app_lock_survives_close_and_is_not_inherited() {
     // SAFETY: the lock file owns this descriptor and F_GETFD needs no third argument.
     let flags = unsafe { libc::fcntl(raw_lock.as_raw_fd(), libc::F_GETFD) };
     assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+    // Model a concurrent fork that inherited the file description but has not
+    // reached exec yet. Closing the original FD alone would keep the flock.
+    // SAFETY: F_DUPFD_CLOEXEC duplicates the live lock descriptor, starting at fd 0.
+    let duplicate = unsafe { libc::fcntl(raw_lock.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    assert!(duplicate >= 0);
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: fcntl returned a fresh owned descriptor.
+    let _until_exec = unsafe { OwnedFd::from_raw_fd(duplicate) };
     drop(raw_lock);
     let _second = f.open();
     assert_eq!(fs::metadata(path).unwrap().ino(), before.ino());

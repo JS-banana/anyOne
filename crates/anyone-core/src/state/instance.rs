@@ -10,8 +10,32 @@ use std::{
     path::Path,
 };
 
+pub(super) struct InstanceLock(File);
+
+impl AsRawFd for InstanceLock {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // A concurrent fork can temporarily hold the same file description
+        // until exec applies CLOEXEC. Unlock explicitly so reopening does not
+        // wait for that child to exec.
+        loop {
+            // SAFETY: this guard still owns the locked open file description.
+            if unsafe { libc::flock(self.as_raw_fd(), libc::LOCK_UN) } == 0
+                || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+    }
+}
+
 /// The file is never unlinked: old and new contenders must flock the same inode.
-pub(super) fn acquire(home: &Path) -> Result<File, Error> {
+pub(super) fn acquire(home: &Path) -> Result<InstanceLock, Error> {
     // SAFETY: no inputs and no memory preconditions.
     let uid = unsafe { libc::geteuid() };
     let run = store::prepare_home(home, uid)?.join("run");
@@ -39,8 +63,9 @@ pub(super) fn acquire(home: &Path) -> Result<File, Error> {
     loop {
         // SAFETY: `lock` owns this live fd; LOCK_NB never waits on the holder.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            let lock = InstanceLock(lock);
             if metadata.mode() & 0o7777 != 0o600 {
-                lock.set_permissions(Permissions::from_mode(0o600))?;
+                lock.0.set_permissions(Permissions::from_mode(0o600))?;
             }
             return Ok(lock);
         }
