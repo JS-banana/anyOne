@@ -315,8 +315,16 @@ impl Session {
     }
 
     pub(super) fn exited(&mut self, shared: &Shared, id: u64, exit: Exit) {
+        let resize_local =
+            matches!(self.redraw, Some(Redraw::WhenVisible(size)) if size != self.target);
         self.cancel_redraw();
         self.end_writes(shared, id);
+        if resize_local {
+            // Keep the retained screen at the host's grid without sending a
+            // resize to the exited PTY. A local resize failure must not hide
+            // the daemon's actual exit status.
+            let _ = self.resize(shared, id, self.target);
+        }
         if self.summary.exit.is_none() {
             self.summary.exit = Some(exit);
             self.summary_pending = true;

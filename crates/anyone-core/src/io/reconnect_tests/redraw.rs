@@ -1,5 +1,5 @@
 use super::{
-    frames::{driver, flush, inject_attach},
+    frames::{assert_quiet, driver, flush, inject_attach},
     *,
 };
 
@@ -126,6 +126,67 @@ fn live_winch_redraw_is_visible_alternate_only_and_keeps_the_interval_under_outp
         }
         rt.close(id).unwrap();
     }
+}
+
+#[test]
+fn hidden_alternate_screen_resizes_locally_if_it_exits_before_first_show() {
+    let uuid = test_uuid();
+    let home = temp();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (mut driver, mut peer) = driver(&shared, home.path());
+    let (callback, rx) = events();
+    let target = Size {
+        cols: 96,
+        rows: 28,
+        ..SIZE
+    };
+    let history = b"\x1b[?1049hretained";
+    let id = inject_attach(
+        &mut driver,
+        &mut peer,
+        target,
+        history.len() as u64,
+        &*callback,
+    );
+    driver.message(
+        Message::Output {
+            uuid,
+            offset: 0,
+            bytes: history.to_vec(),
+        },
+        &*callback,
+    );
+    assert!(matches!(driver.sessions[&id].redraw, Some(Redraw::WhenVisible(size)) if size == SIZE));
+    driver.message(
+        Message::Exit {
+            uuid,
+            exit: Exit::Code(7),
+        },
+        &*callback,
+    );
+    driver.command(Command::Visible(id, true), &*callback);
+    flush(&mut driver);
+    assert_quiet(&mut peer);
+    let s = driver.sessions.get_mut(&id).unwrap();
+    assert!(s.redraw.is_none() && s.write_closed);
+    s.tick(id, &*callback, Instant::now() + Duration::from_secs(1));
+    assert!(rx.try_iter().any(|event| matches!(event, Seen::Summary(session, s) if session == id && s.exit == Some(Exit::Code(7)) && !s.io_error)));
+    let mut atlas = shared.atlas.lock().unwrap();
+    atlas.reset(64, 64);
+    let mut frame = AnyoneFrame::default();
+    let mut cells =
+        vec![MaybeUninit::uninit(); usize::from(target.cols) * usize::from(target.rows)];
+    let mut screen = s.screen.lock().unwrap();
+    assert_eq!(
+        screen.render_frame(&mut atlas, &mut cells, &mut frame),
+        AnyoneRenderResult::AnyoneDrawn
+    );
+    assert_eq!((frame.cols, frame.rows), (target.cols, target.rows));
+    assert!(screen.screen_text().unwrap().starts_with("retained"));
 }
 
 #[test]

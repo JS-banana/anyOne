@@ -9,7 +9,7 @@ fn output(uuid: Uuid, offset: u64, bytes: &[u8]) -> Message {
     }
 }
 
-fn assert_quiet(peer: &mut UnixStream) {
+pub(super) fn assert_quiet(peer: &mut UnixStream) {
     peer.set_nonblocking(true).unwrap();
     assert_eq!(
         peer.read(&mut [0]).unwrap_err().kind(),
