@@ -270,6 +270,9 @@ pub(super) unsafe fn open(
     }
     // SAFETY: caller supplies exclusive, writable storage.
     unsafe { out.write(ptr::null_mut()) };
+    if IN_CALLBACK.get() {
+        return AnyoneWouldBlock;
+    }
     let result = (|| {
         // SAFETY: the caller lends both text ranges for this call.
         let (home, daemon) = unsafe { (path(home)?, path(daemon_path)?) };

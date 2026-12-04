@@ -46,12 +46,13 @@ enum Seen {
         Option<AnyoneUuid>,
     ),
     Dirty(u64, bool),
-    Reentrant(AnyoneStatus, AnyoneStatus),
+    Reentrant(String, [AnyoneStatus; 3], bool),
 }
 
 struct Context {
     tx: mpsc::Sender<Seen>,
     handle: AtomicPtr<AnyoneWorkspace>,
+    home: PathBuf,
 }
 
 unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspaceEvent) {
@@ -112,22 +113,13 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                     focused: s.has_focused.then_some(s.focused),
                 })
             }
-            AnyoneWorkspaceEventKind::AnyoneWorkspaceCommand => {
-                let handle = ctx.handle.load(Ordering::Relaxed);
-                if !handle.is_null() {
-                    let _ = ctx.tx.send(Seen::Reentrant(
-                        anyone_workspace_close(handle),
-                        anyone_workspace_free(handle),
-                    ));
-                }
-                Seen::Result(
-                    event.request,
-                    event.status,
-                    event.outcome,
-                    event.row_id,
-                    event.has_uuid.then_some(event.uuid),
-                )
-            }
+            AnyoneWorkspaceEventKind::AnyoneWorkspaceCommand => Seen::Result(
+                event.request,
+                event.status,
+                event.outcome,
+                event.row_id,
+                event.has_uuid.then_some(event.uuid),
+            ),
             AnyoneWorkspaceEventKind::AnyoneWorkspaceIo => {
                 let io = &*event.io;
                 if io.kind != AnyoneEventKind::AnyoneDirty {
@@ -137,6 +129,28 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
             }
             _ => return,
         };
+        if matches!(value, Seen::Result(..) | Seen::Dirty(..)) {
+            let handle = ctx.handle.load(Ordering::Relaxed);
+            if !handle.is_null() {
+                let mut opened = ptr::dangling_mut();
+                let status = anyone_workspace_open(
+                    AnyoneText::borrowed(ctx.home.to_str().unwrap()),
+                    optional(None),
+                    None,
+                    ptr::null_mut(),
+                    &mut opened,
+                );
+                let _ = ctx.tx.send(Seen::Reentrant(
+                    std::thread::current().name().unwrap_or_default().to_owned(),
+                    [
+                        status,
+                        anyone_workspace_close(handle),
+                        anyone_workspace_free(handle),
+                    ],
+                    opened.is_null(),
+                ));
+            }
+        }
         let _ = ctx.tx.send(value);
     }
 }
@@ -154,6 +168,7 @@ impl Client {
         let ctx = Box::new(Context {
             tx,
             handle: AtomicPtr::new(ptr::null_mut()),
+            home: home.to_owned(),
         });
         let mut ws = ptr::null_mut();
         TEST_HYDRATE.with(|value| value.replace(Some(None)));
@@ -326,6 +341,12 @@ fn workspace_abi_snapshots_commands_and_borrowed_terminal() {
     fs::create_dir(&project).unwrap();
     // SAFETY: Client keeps the workspace and writable request slot live on every submission.
     unsafe {
+        let mut request = u64::MAX;
+        assert_eq!(
+            anyone_workspace_add_project(client.ws, optional(None), &mut request),
+            AnyoneInvalidArgument
+        );
+        assert_eq!(request, 0);
         let (outcome, project, _) = client.command(|ws, out| {
             anyone_workspace_add_project(ws, AnyoneText::borrowed(project.to_str().unwrap()), out)
         });
@@ -363,8 +384,12 @@ fn workspace_abi_snapshots_commands_and_borrowed_terminal() {
         let printed = format!("{s:?}");
         assert!(!printed.contains(SECRET) && !printed.contains(EXTRA_ARG));
         assert!(matches!(
-            client.wait(|e| matches!(e, Seen::Reentrant(..))),
-            Seen::Reentrant(AnyoneWouldBlock, AnyoneWouldBlock)
+            client.wait(|e| matches!(e, Seen::Reentrant(thread, ..) if thread == "anyone-state")),
+            Seen::Reentrant(
+                _,
+                [AnyoneWouldBlock, AnyoneWouldBlock, AnyoneWouldBlock],
+                true
+            )
         ));
         let rt = anyone_workspace_runtime(client.ws);
         assert!(!rt.is_null());
@@ -381,6 +406,14 @@ fn workspace_abi_snapshots_commands_and_borrowed_terminal() {
                 && s.sessions[0].strings[4].as_deref() == Some("")
         });
         client.wait(|e| matches!(e, Seen::Dirty(id, true) if *id == core));
+        assert!(matches!(
+            client.wait(|e| matches!(e, Seen::Reentrant(thread, ..) if thread == "anyone-io")),
+            Seen::Reentrant(
+                _,
+                [AnyoneWouldBlock, AnyoneWouldBlock, AnyoneWouldBlock],
+                true
+            )
+        ));
         let screen = || {
             let text = anyone_session_screen_text(rt, core);
             assert_eq!(text.status, AnyoneOk);

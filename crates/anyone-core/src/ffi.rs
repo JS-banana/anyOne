@@ -268,7 +268,8 @@ pub struct AnyoneWorkspaceEvent {
 }
 
 /// Opens a workspace and takes the single-instance lock. Blocking; do not
-/// call on main or from a callback. Empty home follows ANYONE_HOME/~/.anyone.
+/// call on main. From a workspace callback returns AnyoneWouldBlock.
+/// Empty home follows ANYONE_HOME/~/.anyone.
 /// Nonempty paths are absolute. Empty daemon_path disables daemon launching.
 /// A NULL callback is allowed. Callbacks may start before open returns and
 /// run concurrently on the IO and state threads. Copy event data and return
@@ -326,7 +327,7 @@ pub unsafe extern "C" fn anyone_workspace_free(ws: *mut AnyoneWorkspace) -> Anyo
 // Control calls below only validate/copy their arguments and enqueue. On
 // success they return a request ID; completion is AnyoneWorkspaceCommand.
 
-/// Queues project discovery and insertion.
+/// Queues project discovery and insertion. Empty paths are rejected.
 ///
 /// # Safety
 /// Pass a live workspace or NULL, writable request output and a readable path.
@@ -337,7 +338,14 @@ pub unsafe extern "C" fn anyone_workspace_add_project(
     request: *mut u64,
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle, request output and text for this call.
-    unsafe { workspace::submit(ws, request, |ws| ws.add_project(workspace::path(path)?)) }
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            if path.len == 0 {
+                return Err(state::Error::Invalid);
+            }
+            ws.add_project(workspace::path(path)?)
+        })
+    }
 }
 
 /// Queues project removal.

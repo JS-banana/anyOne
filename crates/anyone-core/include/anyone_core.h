@@ -605,7 +605,8 @@ const AnyoneRuntime *anyone_workspace_runtime(const AnyoneWorkspace *ws);
 
 /**
  * Opens a workspace and takes the single-instance lock. Blocking; do not
- * call on main or from a callback. Empty home follows ANYONE_HOME/~/.anyone.
+ * call on main. From a workspace callback returns AnyoneWouldBlock.
+ * Empty home follows ANYONE_HOME/~/.anyone.
  * Nonempty paths are absolute. Empty daemon_path disables daemon launching.
  * A NULL callback is allowed. Callbacks may start before open returns and
  * run concurrently on the IO and state threads. Copy event data and return
@@ -644,7 +645,7 @@ AnyoneStatus anyone_workspace_close(AnyoneWorkspace *ws);
 AnyoneStatus anyone_workspace_free(AnyoneWorkspace *ws);
 
 /**
- * Queues project discovery and insertion.
+ * Queues project discovery and insertion. Empty paths are rejected.
  *
  * # Safety
  * Pass a live workspace or NULL, writable request output and a readable path.
