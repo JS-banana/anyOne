@@ -87,6 +87,8 @@ pub(super) struct ResolvedSpawn {
 #[cfg_attr(test, derive(Debug))]
 pub struct Summary {
     pub status: Option<ProgramStatus>,
+    pub has_user_input: bool,
+    pub replay_baseline: bool,
     pub title: String,
     pub bells: u32,
     pub notification: Option<Notification>,
@@ -154,7 +156,7 @@ pub(super) enum Command {
     ListSessions,
     Attach(Uuid, Size, AnyoneOptionAsAlt, AttachReply),
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
-    Write(u64, Vec<u8>),
+    Write(u64, Vec<u8>, bool),
     Input(u64, Input),
     Pointer(u64, Pointer, usize),
     SelectionBarrier(mpsc::SyncSender<()>),
@@ -177,7 +179,7 @@ impl Command {
                 }
                 true
             }
-            Self::Write(session, _) => *session == id,
+            Self::Write(session, ..) => *session == id,
             Self::Pointer(session, _, reserved) => *session == id && *reserved != 0,
             _ => false,
         }
@@ -421,7 +423,7 @@ impl Runtime {
         }
         // Do not copy large writes under the mailbox lock shared by key input.
         let bytes = bytes.to_vec();
-        self.submit_write(id, bytes.len(), Command::Write(id, bytes))
+        self.submit_write(id, bytes.len(), Command::Write(id, bytes, true))
     }
 
     pub fn key(&self, id: u64, key: KeyEvent) -> Result<(), Error> {

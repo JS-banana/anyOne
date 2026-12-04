@@ -374,6 +374,7 @@ impl<'a> Driver<'a> {
                     let mut session =
                         Session::new(Some(uuid), Arc::new(Mutex::new(terminal)), *target);
                     session.option_as_alt = *option_as_alt;
+                    session.user_input();
                     (u64::from(request_id), Some(session))
                 }
                 AttachKind::Recover(id) => {
@@ -509,7 +510,7 @@ impl<'a> Driver<'a> {
         s.publish_replay_end(id, callback);
         for input in catchup.inputs {
             match input {
-                DeferredInput::Write(bytes) => self.write(id, bytes),
+                DeferredInput::Write(bytes, user) => self.write(id, bytes, user),
                 DeferredInput::Encode(input) => self.input(id, input),
             }
         }
@@ -1008,12 +1009,12 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn write(&mut self, id: u64, bytes: Vec<u8>) {
+    fn write(&mut self, id: u64, bytes: Vec<u8>, user: bool) {
         if let Some(s) = self.sessions.get_mut(&id).filter(|s| !s.write_closed) {
             if let Some(catchup) = &mut s.catchup {
-                catchup.inputs.push(DeferredInput::Write(bytes));
+                catchup.inputs.push(DeferredInput::Write(bytes, user));
             } else {
-                queue_input(&mut self.socket, s, bytes);
+                queue_input(&mut self.socket, s, bytes, user);
             }
         }
     }
@@ -1057,11 +1058,12 @@ impl<'a> Driver<'a> {
                     s.visual_change(Instant::now());
                 }
                 let bytes = s.encoded_write(self.shared, id, reserved, bytes)?;
-                queue_input(socket, s, bytes);
+                queue_input(socket, s, bytes, true);
                 Ok(())
             });
             let _ = reply.send(result);
         } else if let Ok(s) = session {
+            let user = matches!(&input, Input::Key(_) | Input::Text(_));
             let (bytes, changed) = {
                 let mut terminal = s.screen.lock().unwrap();
                 let changed = matches!(&input, Input::Text(_))
@@ -1090,7 +1092,7 @@ impl<'a> Driver<'a> {
             if let Ok(bytes) =
                 s.encoded_write(self.shared, id, reserved, bytes.ok_or(Error::System))
             {
-                queue_input(socket, s, bytes);
+                queue_input(socket, s, bytes, user);
             }
         }
     }
@@ -1118,7 +1120,7 @@ impl<'a> Driver<'a> {
         if !s.write_closed
             && let Ok(bytes) = s.encoded_write(self.shared, id, reserved, Ok(bytes))
         {
-            queue_input(&mut self.socket, s, bytes);
+            queue_input(&mut self.socket, s, bytes, false);
         }
     }
 
@@ -1153,7 +1155,7 @@ impl<'a> Driver<'a> {
             Command::Replay(bytes, size, reply) => {
                 let _ = reply.send(self.replay(bytes, size));
             }
-            Command::Write(id, bytes) => self.write(id, bytes),
+            Command::Write(id, bytes, user) => self.write(id, bytes, user),
             Command::Input(id, input) => self.input(id, input),
             Command::Pointer(id, pointer, reserved) => self.pointer(id, pointer, reserved),
             Command::SelectionBarrier(ready) => {
@@ -1249,8 +1251,11 @@ fn queue_control(socket: &mut Option<Socket>, request: Request) {
     }
 }
 
-fn queue_input(socket: &mut Option<Socket>, session: &Session, bytes: Vec<u8>) {
+fn queue_input(socket: &mut Option<Socket>, session: &mut Session, bytes: Vec<u8>, user: bool) {
     if let (Some(socket), Some(uuid)) = (socket, session.remote) {
+        if user && !bytes.is_empty() {
+            session.user_input();
+        }
         socket.input(uuid, bytes);
     }
 }

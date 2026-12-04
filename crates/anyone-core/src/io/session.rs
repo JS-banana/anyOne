@@ -28,7 +28,7 @@ pub(super) struct Catchup {
 }
 
 pub(super) enum DeferredInput {
-    Write(Vec<u8>),
+    Write(Vec<u8>, bool),
     Encode(Input),
 }
 
@@ -164,7 +164,14 @@ impl Session {
         }
         self.published_mouse_mode = self.effective_mouse_mode();
         callback(id, Event::MouseMode(self.published_mouse_mode));
+        self.summary.replay_baseline = true;
         self.publish_summary(id, callback);
+        self.summary.replay_baseline = false;
+    }
+
+    pub(super) fn user_input(&mut self) {
+        self.summary_pending |= !self.summary.has_user_input;
+        self.summary.has_user_input = true;
     }
 
     pub(super) fn finish_replay_render(&mut self) {
@@ -281,7 +288,7 @@ impl Session {
                     && reply.len() <= WRITE_LIMIT.saturating_sub(access.pending)
                 {
                     access.pending = access.pending.saturating_add(reply.len());
-                    inbox.commands.push_back(Command::Write(id, reply));
+                    inbox.commands.push_back(Command::Write(id, reply, false));
                 } else {
                     self.summary.dropped_replies = self.summary.dropped_replies.saturating_add(1);
                     self.summary_pending = true;
@@ -385,6 +392,7 @@ impl Session {
         let mut fresh = Self::new(None, screen, self.target);
         fresh.visible = self.visible;
         fresh.recovering = true;
+        fresh.summary.has_user_input = self.summary.has_user_input;
         fresh.summary.dropped_replies = self.summary.dropped_replies;
         fresh.summary.ignored_status = self.summary.ignored_status;
         fresh.summary.dropped_clipboard = self.summary.dropped_clipboard;

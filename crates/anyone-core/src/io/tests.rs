@@ -569,7 +569,7 @@ fn release_discards_only_its_own_queued_input_before_detach() {
             Session::new(Some(uuid), Arc::new(Mutex::new(screen())), SIZE),
         );
         driver.remote.insert(uuid, id);
-        driver.write(id, vec![id as u8]);
+        driver.write(id, vec![id as u8], true);
         uuid
     });
     driver.command(Command::Release(1), &|_, _| {});

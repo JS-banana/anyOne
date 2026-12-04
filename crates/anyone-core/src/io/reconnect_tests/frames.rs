@@ -259,7 +259,7 @@ fn lagged_replaces_screen_and_reattaches_both_during_replay_and_live() {
                 );
             }
         }
-        driver.write(id, b"discard".to_vec());
+        driver.write(id, b"discard".to_vec(), true);
         let old = Arc::downgrade(&driver.sessions[&id].screen);
         driver.message(Message::Lagged { uuid, at }, &*callback);
         let session = &driver.sessions[&id];
@@ -363,7 +363,7 @@ fn resident_host_resize_skips_same_size_and_in_band_report() {
     assert!(matches!(request(&mut peer), Request::Resize { size, .. } if size == changed));
     assert!(driver.sessions[&id].dirty_due.is_some());
     assert!(shared.inbox.lock().unwrap().commands.iter().any(|command| {
-        matches!(command, Command::Write(session, bytes) if *session == id && bytes.starts_with(b"\x1b[48;"))
+        matches!(command, Command::Write(session, bytes, false) if *session == id && bytes.starts_with(b"\x1b[48;"))
     }));
 }
 
@@ -432,7 +432,7 @@ fn stale_input_credits_do_not_release_new_attachment_reservations() {
 
     reserve(64 + 32);
     let [_, rejected] = [64, 32].map(|len| {
-        driver.write(id, vec![b'x'; len]);
+        driver.write(id, vec![b'x'; len], true);
         flush(&mut driver);
         let Request::Input {
             request_id, bytes, ..
