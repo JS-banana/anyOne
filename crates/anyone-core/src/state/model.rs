@@ -38,6 +38,8 @@ pub(super) struct Session {
     pub agy_auth_grace: Option<Instant>,
     pub vendor_lookup: metadata::VendorLookup,
     pub vendor_exit_started_at: Option<i64>,
+    pub title_scan: crate::agents::TitleScan,
+    pub terminal_title: Option<String>,
 }
 
 impl Session {
@@ -53,6 +55,8 @@ impl Session {
             agy_auth_grace: None,
             vendor_lookup: metadata::VendorLookup::default(),
             vendor_exit_started_at: None,
+            title_scan: crate::agents::TitleScan::default(),
+            terminal_title: None,
         }
     }
 
@@ -289,7 +293,10 @@ impl State {
             self.push.pending = true;
             self.schedule_list();
         } else {
-            self.apply_statuses(index, summary)?;
+            self.update_terminal_title(index, &summary.title);
+            if let Err(error) = self.apply_statuses(index, summary) {
+                self.warn(error);
+            }
             if let Some(exit) = summary.exit {
                 self.exited(index, exit)?;
             }

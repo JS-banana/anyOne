@@ -255,6 +255,7 @@ impl State {
                     .set_session_title(&s.row.id, Some(&title), true)?;
                 s.row.title = Some(title);
                 s.row.title_is_manual = true;
+                s.title_scan = agents::TitleScan::default();
             }
             Action::SetAppActive(active) => {
                 if active && let Some(index) = self.focused.and_then(|id| self.index(id).ok()) {
@@ -580,6 +581,7 @@ impl State {
                 if s.visible {
                     self.runtime.visible(id, true).map_err(Error::Runtime)?;
                 }
+                self.read_title(index);
             } else if !s.ended()
                 && s.lifecycle() != Lifecycle::Dormant
                 && (s.row.pid.is_some() || s.row.state == "Live")

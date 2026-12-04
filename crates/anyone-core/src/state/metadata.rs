@@ -17,6 +17,19 @@ pub(super) struct VendorLookup {
 }
 
 impl Session {
+    pub(super) fn display_title(&self) -> Option<&str> {
+        self.row.title.as_deref().or_else(|| {
+            self.uses_terminal_title()
+                .then_some(self.terminal_title.as_deref())
+                .flatten()
+        })
+    }
+
+    fn uses_terminal_title(&self) -> bool {
+        self.row.agent_kind == "shell"
+            || (self.row.agent_kind == "codex" && self.row.transcript_path.is_none())
+    }
+
     fn needs_vendor_lookup(&self) -> bool {
         self.row.agent_kind != "shell"
             && (self.row.vendor_session_id.is_none()
@@ -34,6 +47,44 @@ impl Session {
 }
 
 impl State {
+    pub(super) fn update_terminal_title(&mut self, index: usize, raw: &str) {
+        let s = &mut self.sessions[index];
+        if !s.uses_terminal_title()
+            || s.row.title.is_some()
+            || s.terminal_title.as_deref() == Some(raw)
+        {
+            return;
+        }
+        let title = agents::cleaned_title(raw);
+        if s.terminal_title != title {
+            s.terminal_title = title;
+            self.push.pending = true;
+        }
+    }
+
+    pub(super) fn read_title(&mut self, index: usize) {
+        let s = &mut self.sessions[index];
+        if s.row.title_is_manual || s.row.title.is_some() || s.title_scan.is_finished() {
+            return;
+        }
+        if let (Some(path), Some(kind)) = (
+            s.row.transcript_path.as_deref(),
+            AgentKind::parse(&s.row.agent_kind),
+        ) && let Some(title) = s.title_scan.read(kind, Path::new(path))
+        {
+            match self.store.set_session_title(&s.row.id, Some(&title), false) {
+                Ok(()) => {
+                    s.row.title = Some(title);
+                    self.push.pending = true;
+                }
+                Err(error) => {
+                    s.title_scan = agents::TitleScan::default();
+                    self.warn(error.into());
+                }
+            }
+        }
+    }
+
     pub(super) fn vendor_deadline(&self) -> Option<Instant> {
         self.hydrated.as_ref()?;
         self.sessions
@@ -151,9 +202,8 @@ impl State {
     fn bind_vendor(&mut self, index: usize, found: VendorSession) -> Result<(), Error> {
         let s = &mut self.sessions[index];
         let path = found.transcript_path.as_deref().map(db_path).transpose()?;
-        if s.row.vendor_session_id.as_deref() != Some(&found.id)
-            || s.row.transcript_path.as_deref() != path
-        {
+        let path_changed = s.row.transcript_path.as_deref() != path;
+        if s.row.vendor_session_id.as_deref() != Some(&found.id) || path_changed {
             self.store
                 .bind_vendor_session(&s.row.id, Some(&found.id), path)?;
             s.row.vendor_session_id = Some(found.id);
@@ -161,6 +211,11 @@ impl State {
         }
         if !s.needs_vendor_lookup() {
             s.vendor_lookup.due.clear();
+        }
+        if path_changed {
+            s.title_scan = agents::TitleScan::default();
+            self.push.pending = true;
+            self.read_title(index);
         }
         Ok(())
     }

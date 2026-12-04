@@ -99,7 +99,7 @@ impl State {
                     model: row.launch.model.clone(),
                     effort: row.launch.effort.clone(),
                     option_as_alt: row.launch.option_as_alt.clone(),
-                    title: row.title.clone(),
+                    title: s.display_title().map(str::to_owned),
                     title_is_manual: row.title_is_manual,
                     lifecycle,
                     unread: row.unread,

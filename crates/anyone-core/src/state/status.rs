@@ -154,11 +154,13 @@ impl State {
         if entered_running && summary.exit.is_none() {
             s.schedule_vendor_lookup(Instant::now());
         }
+        if changed {
+            self.read_title(index);
+        }
+        let s = &self.sessions[index];
         for body in notifications {
             let title = s
-                .row
-                .title
-                .as_deref()
+                .display_title()
                 .filter(|title| !title.trim().is_empty())
                 .unwrap_or("新会话");
             (self.events)(Event::Notification(
