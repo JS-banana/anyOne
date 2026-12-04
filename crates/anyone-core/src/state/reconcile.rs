@@ -1,0 +1,336 @@
+//! List is observational: only a successful compatible reply can prove absence.
+use super::{
+    commands::insert_session,
+    model::{Session, uuid_text},
+    *,
+};
+use crate::{agents::AgentKind, observe};
+use anyoned::protocol::Session as RemoteSession;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+
+#[cfg(test)]
+mod tests;
+
+const LIST_DELAY: Duration = Duration::from_millis(250);
+const MAX_LIST_DELAY: Duration = Duration::from_secs(5);
+const ORPHAN_RECHECKS: u8 = 3;
+
+#[derive(Default)]
+pub(super) struct Inventory {
+    pub listing: bool,
+    pub known: bool,
+    pub incompatible: bool,
+    pub due: Option<Instant>,
+    retry_delay: Duration,
+    ending: HashSet<Uuid>,
+    orphan_rechecks: HashMap<Uuid, u8>,
+    adopting: HashSet<Uuid>,
+}
+
+pub(super) enum GitJob {
+    Add(CommandId),
+    Adopt {
+        remote: RemoteSession,
+        started_at: i64,
+        cwd: PathBuf,
+        kind: AgentKind,
+    },
+}
+
+impl State {
+    pub(super) fn list_sessions(&mut self) {
+        self.inventory.due = None;
+        if self.inventory.listing {
+            return;
+        }
+        match self.runtime.list_sessions() {
+            Ok(()) => self.inventory.listing = true,
+            Err(error) => self.listed(Err(error)),
+        }
+    }
+
+    pub(super) fn schedule_list(&mut self) {
+        if !self.inventory.incompatible {
+            self.inventory
+                .due
+                .get_or_insert(Instant::now() + LIST_DELAY);
+        }
+    }
+
+    pub(super) fn listed(&mut self, result: Result<Vec<RemoteSession>, RuntimeError>) {
+        self.inventory.listing = false;
+        if self.push.last.is_none() {
+            self.push.pending = true;
+        }
+        match result {
+            Ok(sessions) => {
+                self.inventory.known = true;
+                self.inventory.incompatible = false;
+                self.inventory.retry_delay = Duration::ZERO;
+                self.reconcile(sessions);
+            }
+            Err(error) => {
+                // Downgrade neither Live nor Closing on failed observation.
+                self.inventory.known = false;
+                self.inventory.incompatible = error == RuntimeError::DaemonIncompatible;
+                self.inventory.due =
+                    if self.inventory.incompatible || error == RuntimeError::Stopped {
+                        None
+                    } else {
+                        let delay = self.inventory.retry_delay.max(LIST_DELAY);
+                        self.inventory.retry_delay = (delay * 2).min(MAX_LIST_DELAY);
+                        Some(Instant::now() + delay)
+                    };
+                self.warn(Error::Runtime(error));
+            }
+        }
+    }
+
+    pub(super) fn remote_event(&mut self, event: io::RemoteEvent) {
+        match event {
+            io::RemoteEvent::Disconnected => {
+                self.inventory.known = false;
+                self.schedule_list();
+                (self.events)(Event::DaemonDisconnected);
+            }
+            io::RemoteEvent::ProcessEnded(uuid) => {
+                if let Ok(index) = self.index(uuid) {
+                    let s = &self.sessions[index];
+                    if s.lifecycle() == Lifecycle::Live && (s.core_id.is_none() || s.displaced) {
+                        self.inventory.ending.insert(uuid);
+                        self.schedule_list();
+                    }
+                }
+            }
+            io::RemoteEvent::WatchFailed(uuid) => self.warn(Error::ProcessWatchUnavailable(uuid)),
+        }
+    }
+
+    fn reconcile(&mut self, remotes: Vec<RemoteSession>) {
+        let mut remotes: HashMap<_, _> = remotes.into_iter().map(|r| (r.uuid, r)).collect();
+        // Iterate backwards: archive removes the row from the in-memory list.
+        for index in (0..self.sessions.len()).rev() {
+            let uuid = self.sessions[index].uuid;
+            let result = match remotes.remove(&uuid) {
+                Some(remote) => self.reconcile_known(index, remote),
+                None => self.reconcile_missing(index),
+            };
+            if let Err(error) = result {
+                self.warn(error);
+            }
+        }
+        self.inventory
+            .ending
+            .retain(|uuid| self.sessions.iter().any(|s| s.uuid == *uuid));
+        self.inventory
+            .orphan_rechecks
+            .retain(|uuid, _| remotes.contains_key(uuid));
+        for (_, remote) in remotes {
+            let uuid = remote.uuid;
+            if remote.exit.is_some() {
+                self.inventory.adopting.remove(&uuid);
+                self.inventory.orphan_rechecks.remove(&uuid);
+                if let Err(error) = self.runtime.close_remote(uuid) {
+                    self.warn(Error::Runtime(error));
+                }
+            } else if !self.inventory.adopting.contains(&uuid) {
+                let action = match self.store.session_presence(uuid_text(&uuid)) {
+                    Ok(Some((true, true))) => {
+                        self.runtime.close_remote(uuid).map_err(Error::Runtime)
+                    }
+                    // A historical row still owns its UUID. Don't adopt it again.
+                    Ok(Some(_)) => Ok(()),
+                    Ok(None) => self.prepare_adoption(remote, observe::cwd),
+                    Err(error) => Err(error.into()),
+                };
+                if let Err(error) = action {
+                    self.warn(error);
+                }
+            }
+        }
+        if self
+            .sessions
+            .iter()
+            .any(|s| s.row.closing || self.inventory.ending.contains(&s.uuid))
+        {
+            self.schedule_list();
+        }
+        self.start_git();
+    }
+
+    fn reconcile_known(&mut self, index: usize, remote: RemoteSession) -> Result<(), Error> {
+        let uuid = remote.uuid;
+        self.sessions[index].remote = Some(remote.size);
+        if self.sessions[index].row.closing {
+            // Retry idempotently after an interrupted close and on startup,
+            // including exited roots whose remaining process group/ring persists.
+            self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
+        }
+        if let Some(exit) = remote.exit {
+            self.inventory.ending.remove(&uuid);
+            self.exited(index, exit)?;
+        } else {
+            self.mark_live(index, remote.pid)?;
+            let s = &self.sessions[index];
+            if (s.core_id.is_none() || s.displaced)
+                && !s.row.closing
+                && !self.inventory.ending.contains(&uuid)
+            {
+                self.runtime
+                    .watch_exit(uuid, remote.pid)
+                    .map_err(Error::Runtime)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_missing(&mut self, index: usize) -> Result<(), Error> {
+        let s = &mut self.sessions[index];
+        self.inventory.ending.remove(&s.uuid);
+        s.remote = None;
+        if s.row.spawn_uncertain {
+            self.fail_launch(index, "连接中断后，守护进程未找到本次启动的会话".into())?;
+            if self.sessions[index].row.closing {
+                self.archive(index)?;
+            }
+        } else if s.row.closing {
+            self.archive(index)?;
+        } else if !s.queued_launch && matches!(s.lifecycle(), Lifecycle::Starting | Lifecycle::Live)
+        {
+            let lifecycle = Lifecycle::Dormant.as_str();
+            self.store.update_session_status(
+                &s.row.id,
+                store::SessionStatus {
+                    state: lifecycle,
+                    unread: s.row.unread,
+                    last_active_at: s.row.last_active_at,
+                },
+            )?;
+            s.row.state = lifecycle.into();
+            self.push.pending = true;
+            if let Some(id) = s.core_id.take() {
+                let _ = self.runtime.release(id);
+            }
+            s.displaced = false;
+        }
+        Ok(())
+    }
+
+    fn prepare_adoption(
+        &mut self,
+        remote: RemoteSession,
+        read_cwd: impl FnOnce(i32) -> std::io::Result<Option<PathBuf>>,
+    ) -> Result<(), Error> {
+        let unavailable = || Error::AdoptionUnavailable(remote.uuid);
+        let started_at = match observe::start_time(remote.pid) {
+            Ok(Some(time)) => time,
+            Ok(None) => {
+                self.recheck_orphan(remote.uuid);
+                return Err(unavailable());
+            }
+            Err(_) => return Err(unavailable()),
+        };
+        let cwd = match read_cwd(remote.pid) {
+            Ok(Some(cwd)) => cwd,
+            Ok(None) => {
+                self.recheck_orphan(remote.uuid);
+                return Err(unavailable());
+            }
+            Err(_) => return Err(unavailable()),
+        };
+        let executable = observe::executable(remote.pid).ok().flatten();
+        let kind = executable
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|name| name.to_str())
+            .and_then(AgentKind::parse)
+            .unwrap_or(AgentKind::Shell);
+        self.inventory.adopting.insert(remote.uuid);
+        self.git_pending.push_back((
+            GitJob::Adopt {
+                remote,
+                started_at,
+                cwd: cwd.clone(),
+                kind,
+            },
+            cwd,
+        ));
+        Ok(())
+    }
+
+    fn recheck_orphan(&mut self, uuid: Uuid) {
+        // List can still report no exit while anyoned is draining the last
+        // output. Give that window a few observations, not a permanent timer.
+        let attempts = self.inventory.orphan_rechecks.entry(uuid).or_default();
+        if *attempts < ORPHAN_RECHECKS {
+            *attempts += 1;
+            self.schedule_list();
+        }
+    }
+
+    pub(super) fn adopt_resolved(
+        &mut self,
+        remote: RemoteSession,
+        started_at: i64,
+        cwd: PathBuf,
+        kind: AgentKind,
+        result: Result<git::ProjectIdentity, Error>,
+    ) {
+        if !self.inventory.adopting.remove(&remote.uuid) {
+            return;
+        }
+        if !matches!(observe::start_time(remote.pid), Ok(Some(time)) if time == started_at) {
+            self.recheck_orphan(remote.uuid);
+            return;
+        }
+        self.inventory.orphan_rechecks.remove(&remote.uuid);
+        let adoption = (|| {
+            let pid = u32::try_from(remote.pid)
+                .ok()
+                .filter(|&pid| pid > 1)
+                .ok_or(Error::Invalid)?;
+            let project = self.insert_project(result?)?;
+            let empty = store::LaunchOptions {
+                model: None,
+                effort: None,
+                extra_args_json: "[]".into(),
+                extra_env_json: "{}".into(),
+                option_as_alt: "true".into(),
+            };
+            let launch = self
+                .profiles
+                .iter()
+                .find(|p| p.fields.agent_kind == kind.as_str() && p.fields.is_default)
+                .map_or(
+                    store::SessionLaunch::WithoutProfile {
+                        agent_kind: kind.as_str(),
+                        launch: &empty,
+                    },
+                    store::SessionLaunch::Snapshot,
+                );
+            let row = insert_session(
+                &mut self.store,
+                remote.uuid,
+                project,
+                &cwd,
+                launch,
+                Lifecycle::Live,
+                Some((pid, started_at)),
+            )?;
+            let mut session = Session::new(remote.uuid, row);
+            session.remote = Some(remote.size);
+            self.sessions.push(session);
+            self.push.pending = true;
+            self.runtime
+                .watch_exit(remote.uuid, remote.pid)
+                .map_err(Error::Runtime)?;
+            Ok(())
+        })();
+        if let Err(error) = adoption {
+            self.warn(error);
+        }
+    }
+}

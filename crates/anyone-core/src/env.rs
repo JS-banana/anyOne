@@ -88,7 +88,7 @@ pub struct Detection {
 
 // Error variants intentionally do not carry paths, shell output or parser errors.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Error {
+pub(crate) enum Error {
     MissingHome,
     MissingShell,
     NoMarker,
@@ -96,6 +96,7 @@ pub(super) enum Error {
     ShellIo,
     ShellFailed,
     Timeout,
+    Cancelled,
     CacheWrite,
 }
 
@@ -157,7 +158,11 @@ fn run_shell(
     mode: Mode,
     inherited: &Variables,
     timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Variables, Error> {
+    if cancelled() {
+        return Err(Error::Cancelled);
+    }
     if timeout.is_zero() {
         return Err(Error::Timeout);
     }
@@ -182,6 +187,9 @@ fn run_shell(
     let mut buffer = [0; 16 * 1024];
     let mut eof = false;
     let error = loop {
+        if cancelled() {
+            break Error::Cancelled;
+        }
         if Instant::now() >= deadline {
             break Error::Timeout;
         }
@@ -361,8 +369,14 @@ fn write_cache(home: &Path, cache: &Cache) -> Result<(), Error> {
 /// Read the cached login environment, or use the inherited environment if unavailable.
 /// Call on a background thread; `home` is ANYONE_HOME, not the user's home.
 pub fn launch_environment(home: &Path, session_uuid: &str) -> Variables {
-    let mut vars =
-        clean(read_cache(home).map_or_else(|| env::vars_os().collect(), |cache| cache.variables));
+    for_session(
+        read_cache(home).map_or_else(|| env::vars_os().collect(), |cache| cache.variables),
+        session_uuid,
+    )
+}
+
+fn for_session(variables: Variables, session_uuid: &str) -> Variables {
+    let mut vars = clean(variables);
     let overrides = [
         ("TERM", "xterm-256color"),
         ("COLORTERM", "truecolor"),
@@ -387,21 +401,48 @@ pub fn cached_detection() -> Option<Detection> {
     read_cache(&home().ok()?).map(|cache| cache.detect())
 }
 
+pub(crate) struct Hydrated {
+    pub detection: Detection,
+    variables: Variables,
+}
+
+impl Hydrated {
+    pub fn for_session(&self, uuid: &str) -> Variables {
+        for_session(self.variables.clone(), uuid)
+    }
+}
+
+pub(crate) fn cached_at(home: &Path) -> Option<Hydrated> {
+    let cache = read_cache(home)?;
+    Some(Hydrated {
+        detection: cache.detect(),
+        variables: cache.variables,
+    })
+}
+
 pub(super) fn refresh(budget: Option<Duration>) -> Result<Detection, Error> {
-    let home = home()?;
+    refresh_at(&home()?, budget, &|| false).map(|hydrated| hydrated.detection)
+}
+
+pub(crate) fn refresh_at(
+    home: &Path,
+    budget: Option<Duration>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Hydrated, Error> {
     let shell = env::var_os("SHELL")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or(Error::MissingShell)?;
-    refresh_from(&home, &shell, env::vars_os().collect(), budget)
+    refresh_from(home, &shell, env::vars_os().collect(), budget, cancelled)
 }
 
-fn refresh_from(
+pub(crate) fn refresh_from(
     home: &Path,
     shell: &Path,
     inherited: Variables,
     budget: Option<Duration>,
-) -> Result<Detection, Error> {
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Hydrated, Error> {
     let start = Instant::now();
     let inherited = clean(inherited);
     let preferred = read_cache(home).map_or(Mode::Login, |cache| cache.mode);
@@ -409,7 +450,7 @@ fn refresh_from(
         let timeout = budget.map_or(mode.timeout(), |total| {
             total.saturating_sub(start.elapsed()).min(mode.timeout())
         });
-        let variables = run_shell(shell, mode, &inherited, timeout)?;
+        let variables = run_shell(shell, mode, &inherited, timeout, cancelled)?;
         let cache = Cache { mode, variables };
         let detection = cache.detect();
         Ok((cache, detection))
@@ -431,8 +472,14 @@ fn refresh_from(
             (Err(first), Err(_)) => return Err(first),
         },
     };
+    if cancelled() {
+        return Err(Error::Cancelled);
+    }
     write_cache(home, &cache)?;
-    Ok(detection)
+    Ok(Hydrated {
+        detection,
+        variables: cache.variables,
+    })
 }
 
 #[cfg(test)]

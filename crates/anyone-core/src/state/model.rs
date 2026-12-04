@@ -1,0 +1,354 @@
+use super::{
+    reconcile::{GitJob, Inventory},
+    snapshot::Push,
+    *,
+};
+use anyoned::protocol::Exit;
+use std::{
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lifecycle {
+    Starting,
+    Live,
+    Exited,
+    Dormant,
+    Closing,
+}
+
+impl Lifecycle {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "Starting",
+            Self::Live => "Live",
+            Self::Exited => "Exited",
+            Self::Dormant => "Dormant",
+            Self::Closing => "Closing",
+        }
+    }
+}
+
+pub(super) fn uuid_text(uuid: &Uuid) -> &str {
+    std::str::from_utf8(uuid.as_bytes()).expect("protocol UUID is ASCII")
+}
+
+pub(super) fn db_path(path: &Path) -> Result<&str, Error> {
+    path.to_str()
+        .filter(|path| !path.contains('\0'))
+        .ok_or(Error::Invalid)
+}
+
+pub(super) fn now() -> Result<i64, Error> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|time| i64::try_from(time.as_millis()).ok())
+        .ok_or(Error::Store(store::Error::InvalidClock))
+}
+
+pub(super) struct Session {
+    pub uuid: Uuid,
+    pub row: store::Session,
+    pub core_id: Option<u64>,
+    pub remote: Option<Size>,
+    pub visible: bool,
+    pub displaced: bool,
+    pub queued_launch: bool,
+}
+
+impl Session {
+    pub(super) fn new(uuid: Uuid, row: store::Session) -> Self {
+        Self {
+            uuid,
+            row,
+            core_id: None,
+            remote: None,
+            visible: false,
+            displaced: false,
+            queued_launch: false,
+        }
+    }
+
+    pub(super) fn lifecycle(&self) -> Lifecycle {
+        if self.row.closing {
+            return Lifecycle::Closing;
+        }
+        match self.row.state.as_str() {
+            "Starting" => Lifecycle::Starting,
+            "Live" => Lifecycle::Live,
+            "Exited" => Lifecycle::Exited,
+            "Closing" => Lifecycle::Closing,
+            _ => Lifecycle::Dormant,
+        }
+    }
+}
+
+pub(super) struct State {
+    pub store: store::Store,
+    pub runtime: Arc<Runtime>,
+    pub mailbox: Arc<Mailbox>,
+    pub home: PathBuf,
+    pub events: Arc<Events>,
+    pub projects: Vec<store::Project>,
+    pub profiles: Vec<store::LaunchProfile>,
+    pub sessions: Vec<Session>,
+    pub focused: Option<Uuid>,
+    pub app_active: bool,
+    pub hydrated: Option<env::Hydrated>,
+    hydration: Option<JoinHandle<()>>,
+    awaiting_hydration: VecDeque<(CommandId, Uuid)>,
+    pub git_thread: Option<(GitJob, JoinHandle<()>)>,
+    pub git_pending: VecDeque<(GitJob, PathBuf)>,
+    pub inventory: Inventory,
+    pub push: Push,
+}
+
+impl State {
+    pub(super) fn new(
+        store: store::Store,
+        model: store::Workspace,
+        runtime: Arc<Runtime>,
+        mailbox: Arc<Mailbox>,
+        home: PathBuf,
+        events: Arc<Events>,
+    ) -> Self {
+        let hydrated = env::cached_at(&home);
+        Self {
+            store,
+            runtime,
+            mailbox,
+            home,
+            events,
+            hydrated,
+            hydration: None,
+            awaiting_hydration: VecDeque::new(),
+            projects: model.projects,
+            profiles: model.profiles,
+            sessions: model
+                .sessions
+                .into_iter()
+                .filter_map(|row| {
+                    let uuid = Uuid::new(row.id.as_bytes().try_into().ok()?)?;
+                    Some(Session::new(uuid, row))
+                })
+                .collect(),
+            focused: None,
+            app_active: false,
+            git_thread: None,
+            git_pending: VecDeque::new(),
+            inventory: Inventory::default(),
+            push: Push::default(),
+        }
+    }
+
+    fn start_hydration(&mut self, hydrate: Box<Hydrate>) {
+        let home = self.home.clone();
+        let mailbox = self.mailbox.clone();
+        match thread::Builder::new()
+            .name("anyone-env".into())
+            .spawn(move || {
+                let result = io::utility_qos()
+                    .ok()
+                    .and_then(|()| hydrate(&home, &|| mailbox.is_stopped()).ok());
+                let _ = mailbox.send(Message::Hydrated(result.map(Box::new)));
+            }) {
+            Ok(thread) => self.hydration = Some(thread),
+            Err(error) => self.warn(error.into()),
+        }
+    }
+
+    pub(super) fn run(&mut self, hydrate: Option<Box<Hydrate>>) {
+        if let Some(hydrate) = hydrate {
+            self.start_hydration(hydrate);
+        }
+        self.list_sessions();
+        let mut deferred = VecDeque::new();
+        while !self.mailbox.is_stopped() {
+            if self
+                .push
+                .deadline()
+                .is_some_and(|due| Instant::now() >= due)
+            {
+                self.push_snapshot();
+            }
+            if !self.inventory.listing
+                && self.inventory.due.is_some_and(|due| Instant::now() >= due)
+            {
+                self.list_sessions();
+            }
+            let deadline = self
+                .push
+                .deadline()
+                .into_iter()
+                .chain(self.inventory.due.filter(|_| !self.inventory.listing))
+                .min();
+            let message = match (!self.inventory.listing)
+                .then(|| deferred.pop_front())
+                .flatten()
+            {
+                Some(message) => message,
+                None => match self.mailbox.receive(deadline) {
+                    Ok(Some(message)) => message,
+                    Ok(None) => continue,
+                    Err(_) => break,
+                },
+            };
+            // Don't apply commands/exits against a List snapshot taken before
+            // those mutations. Forwarded IO events never wait for this barrier.
+            if self.inventory.listing
+                && matches!(
+                    message,
+                    Message::Command(..) | Message::Launch(..) | Message::Summary(..)
+                )
+            {
+                deferred.push_back(message);
+                continue;
+            }
+            match message {
+                Message::Command(request, command) => self.command(request, command),
+                Message::Launch(request, uuid) => {
+                    if self.hydrated.is_none() && self.hydration.is_some() {
+                        self.awaiting_hydration.push_back((request, uuid));
+                    } else {
+                        let result = self.launch(uuid);
+                        self.complete(request, result);
+                    }
+                }
+                Message::Hydrated(result) => {
+                    if let Some(thread) = self.hydration.take() {
+                        let _ = thread.join();
+                    }
+                    if let Some(hydrated) = result {
+                        self.hydrated = Some(*hydrated);
+                    }
+                    for (request, uuid) in self.awaiting_hydration.drain(..) {
+                        let _ = self.mailbox.send(Message::Launch(request, uuid));
+                    }
+                }
+                Message::ProjectResolved(result) => self.project_resolved(result),
+                Message::Sessions(result) => self.listed(result),
+                Message::Remote(event) => self.remote_event(event),
+                Message::RuntimeFailed => {
+                    self.inventory.listing = false;
+                    self.inventory.due = None;
+                    self.inventory.known = false;
+                    self.warn(Error::Runtime(RuntimeError::System));
+                }
+                Message::Detached(id) => {
+                    if let Some(session) = self.sessions.iter_mut().find(|s| s.core_id == Some(id))
+                        && !session.row.closing
+                    {
+                        session.displaced = true;
+                        self.push.pending = true;
+                        if let Some(pid) = session.row.pid {
+                            let _ = self.runtime.watch_exit(session.uuid, pid as i32);
+                        }
+                        self.warn(Error::Detached);
+                    }
+                }
+                Message::Summary(id, summary) => {
+                    if let Err(error) = self.summary(id, &summary) {
+                        self.warn(error);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn warn(&self, error: Error) {
+        (self.events)(Event::Warning(error));
+    }
+
+    pub(super) fn complete(&self, request: CommandId, result: Result<Outcome, Error>) {
+        (self.events)(Event::Command { request, result });
+    }
+
+    pub(super) fn index(&self, uuid: Uuid) -> Result<usize, Error> {
+        self.sessions
+            .iter()
+            .position(|s| s.uuid == uuid)
+            .ok_or(Error::NotFound)
+    }
+
+    fn summary(&mut self, id: u64, summary: &Summary) -> Result<(), Error> {
+        let Some(index) = self.sessions.iter().position(|s| s.core_id == Some(id)) else {
+            return Ok(());
+        };
+        if summary.io_error {
+            // A lost transport is not a process exit.
+            let _ = self.runtime.release(id);
+            self.sessions[index].core_id = None;
+            self.push.pending = true;
+            self.schedule_list();
+        } else if let Some(exit) = summary.exit {
+            self.exited(index, exit)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn exited(&mut self, index: usize, exit: Exit) -> Result<(), Error> {
+        let s = &mut self.sessions[index];
+        let (code, signal) = match exit {
+            Exit::Code(code) => (Some(code), None),
+            Exit::Signal(signal) => (None, Some(signal)),
+            Exit::Unknown => (None, None),
+        };
+        if s.row.state != "Exited"
+            || s.row.last_error.is_some()
+            || (s.row.last_exit_code, s.row.last_exit_signal) != (code, signal)
+        {
+            let last_active_at = now()?;
+            self.store.record_exit(
+                &s.row.id,
+                store::SessionStatus {
+                    state: Lifecycle::Exited.as_str(),
+                    unread: s.row.unread,
+                    last_active_at,
+                },
+                code,
+                signal,
+            )?;
+            s.row.state = Lifecycle::Exited.as_str().into();
+            s.row.last_active_at = last_active_at;
+            s.row.last_exit_code = code;
+            s.row.last_exit_signal = signal;
+            s.row.last_error = None;
+            s.row.pid = None;
+            s.row.pid_started_at = None;
+            s.row.spawn_uncertain = false;
+            self.push.pending = true;
+        }
+        if s.row.closing {
+            self.archive(index)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn archive(&mut self, index: usize) -> Result<(), Error> {
+        let s = &self.sessions[index];
+        self.store.archive_session(&s.row.id, now()?)?;
+        if let Some(id) = s.core_id {
+            let _ = self.runtime.release(id);
+        }
+        if self.focused == Some(s.uuid) {
+            self.focused = None;
+        }
+        self.sessions.remove(index);
+        self.push.pending = true;
+        Ok(())
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.mailbox.stop();
+        if let Some(thread) = self.hydration.take() {
+            let _ = thread.join();
+        }
+        if let Some((_, thread)) = self.git_thread.take() {
+            let _ = thread.join();
+        }
+    }
+}

@@ -1,0 +1,596 @@
+use super::{
+    model::{Session, db_path, now, uuid_text},
+    reconcile::GitJob,
+    *,
+};
+use crate::{
+    agents::{self, AgentKind, LaunchError},
+    observe,
+};
+use std::{collections::HashSet, path::Path};
+
+const INITIAL_SIZE: Size = Size {
+    cols: 80,
+    rows: 24,
+    cell_w: 8,
+    cell_h: 16,
+};
+
+pub(super) enum Action {
+    AddProject(PathBuf),
+    RemoveProject(i64),
+    RenameProject(i64, String),
+    ReorderProjects(Vec<i64>),
+    AddProfile(store::ProfileFields),
+    UpdateProfile(i64, store::ProfileFields),
+    RemoveProfile(i64),
+    SetDefaultProfile(i64),
+    CreateSession(Uuid, i64, PathBuf, i64),
+    Focus(Uuid),
+    SetVisible(Uuid, bool),
+    CloseSession(Uuid),
+    RenameSession(Uuid, String),
+    SetAppActive(bool),
+}
+
+impl Workspace {
+    fn submit(&self, action: Action) -> Result<CommandId, Error> {
+        let request = self.next.fetch_add(1, Ordering::Relaxed);
+        self.mailbox.send(Message::Command(request, action))?;
+        Ok(request)
+    }
+
+    pub fn add_project(&self, path: PathBuf) -> Result<CommandId, Error> {
+        self.submit(Action::AddProject(path))
+    }
+
+    pub fn remove_project(&self, id: i64) -> Result<CommandId, Error> {
+        self.submit(Action::RemoveProject(id))
+    }
+
+    pub fn rename_project(&self, id: i64, name: String) -> Result<CommandId, Error> {
+        self.submit(Action::RenameProject(id, name))
+    }
+
+    /// The caller supplies every project exactly once, in display order.
+    pub fn reorder_projects(&self, ids: Vec<i64>) -> Result<CommandId, Error> {
+        self.submit(Action::ReorderProjects(ids))
+    }
+
+    pub fn add_profile(&self, profile: store::ProfileFields) -> Result<CommandId, Error> {
+        self.submit(Action::AddProfile(profile))
+    }
+
+    pub fn update_profile(
+        &self,
+        id: i64,
+        profile: store::ProfileFields,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::UpdateProfile(id, profile))
+    }
+
+    pub fn remove_profile(&self, id: i64) -> Result<CommandId, Error> {
+        self.submit(Action::RemoveProfile(id))
+    }
+
+    pub fn set_default_profile(&self, id: i64) -> Result<CommandId, Error> {
+        self.submit(Action::SetDefaultProfile(id))
+    }
+
+    /// Allocate the UUID now; the correlated result reports persistence/launch.
+    pub fn create_session(
+        &self,
+        project_id: i64,
+        cwd: PathBuf,
+        profile_id: i64,
+    ) -> Result<(CommandId, Uuid), Error> {
+        let uuid = io::new_uuid().map_err(Error::Runtime)?;
+        let request = self.submit(Action::CreateSession(uuid, project_id, cwd, profile_id))?;
+        Ok((request, uuid))
+    }
+
+    pub fn focus(&self, uuid: Uuid) -> Result<CommandId, Error> {
+        self.submit(Action::Focus(uuid))
+    }
+
+    pub fn set_visible(&self, uuid: Uuid, visible: bool) -> Result<CommandId, Error> {
+        self.submit(Action::SetVisible(uuid, visible))
+    }
+
+    pub fn close_session(&self, uuid: Uuid) -> Result<CommandId, Error> {
+        self.submit(Action::CloseSession(uuid))
+    }
+
+    pub fn rename_session(&self, uuid: Uuid, title: String) -> Result<CommandId, Error> {
+        self.submit(Action::RenameSession(uuid, title))
+    }
+
+    pub fn set_app_active(&self, active: bool) -> Result<CommandId, Error> {
+        self.submit(Action::SetAppActive(active))
+    }
+}
+
+impl State {
+    pub(super) fn command(&mut self, request: CommandId, action: Action) {
+        let result = match action {
+            Action::AddProject(path) => {
+                self.git_pending.push_back((GitJob::Add(request), path));
+                self.start_git();
+                return;
+            }
+            Action::CreateSession(uuid, project, cwd, profile) => {
+                match self.create(uuid, project, &cwd, profile) {
+                    Ok(()) => {
+                        self.push_snapshot();
+                        let _ = self.mailbox.send(Message::Launch(request, uuid));
+                        return;
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            action => self.apply(action),
+        };
+        self.complete_user(request, result);
+    }
+
+    fn complete_user(&mut self, request: CommandId, result: Result<Outcome, Error>) {
+        if result.is_ok() {
+            self.push_snapshot();
+        }
+        self.complete(request, result);
+    }
+
+    fn apply(&mut self, action: Action) -> Result<Outcome, Error> {
+        match action {
+            Action::RemoveProject(id) => self.remove_project(id)?,
+            Action::RenameProject(id, name) => {
+                self.store.rename_project(id, &name)?;
+                self.projects
+                    .iter_mut()
+                    .find(|p| p.id == id)
+                    .ok_or(Error::NotFound)?
+                    .fields
+                    .name = name;
+            }
+            Action::ReorderProjects(ids) => {
+                if ids.len() != self.projects.len()
+                    || ids.iter().copied().collect::<HashSet<_>>().len() != ids.len()
+                    || !self.projects.iter().all(|p| ids.contains(&p.id))
+                {
+                    return Err(Error::Invalid);
+                }
+                self.store.reorder_projects(&ids)?;
+                self.projects
+                    .sort_by_key(|p| ids.iter().position(|id| *id == p.id));
+                for (order, project) in self.projects.iter_mut().enumerate() {
+                    project.fields.sort_order = order as i64;
+                }
+            }
+            Action::AddProfile(fields) => {
+                let id = self.store.insert_profile(&fields)?;
+                self.profiles.push(store::LaunchProfile { id, fields });
+                self.sort_profiles();
+                return Ok(Outcome::Profile(id));
+            }
+            Action::UpdateProfile(id, fields) => {
+                let profile = self
+                    .profiles
+                    .iter_mut()
+                    .find(|p| p.id == id)
+                    .ok_or(Error::NotFound)?;
+                self.store.update_profile(id, &fields)?;
+                profile.fields = fields;
+                self.sort_profiles();
+            }
+            Action::RemoveProfile(id) => {
+                self.store.delete_profile(id)?;
+                self.profiles.retain(|p| p.id != id);
+                for session in &mut self.sessions {
+                    if session.row.profile_id == Some(id) {
+                        session.row.profile_id = None;
+                    }
+                }
+            }
+            Action::SetDefaultProfile(id) => {
+                let kind = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .ok_or(Error::NotFound)?
+                    .fields
+                    .agent_kind
+                    .clone();
+                self.store.set_default_profile(id)?;
+                for profile in self
+                    .profiles
+                    .iter_mut()
+                    .filter(|p| p.fields.agent_kind == kind)
+                {
+                    profile.fields.is_default = profile.id == id;
+                }
+            }
+            Action::Focus(uuid) => {
+                let index = self.index(uuid)?;
+                if self.sessions[index].lifecycle() == Lifecycle::Dormant {
+                    return Err(Error::NeedsRecovery);
+                }
+                self.attach(index)?;
+                self.focused = Some(uuid);
+            }
+            Action::SetVisible(uuid, visible) => {
+                let index = self.index(uuid)?;
+                if visible && !self.sessions[index].displaced {
+                    self.attach(index)?;
+                }
+                let s = &mut self.sessions[index];
+                if let Some(id) = s.core_id {
+                    self.runtime.visible(id, visible).map_err(Error::Runtime)?;
+                }
+                s.visible = visible;
+            }
+            Action::CloseSession(uuid) => self.close_session(uuid)?,
+            Action::RenameSession(uuid, title) => {
+                let index = self.index(uuid)?;
+                let s = &mut self.sessions[index];
+                self.store
+                    .set_session_title(&s.row.id, Some(&title), true)?;
+                s.row.title = Some(title);
+                s.row.title_is_manual = true;
+            }
+            Action::SetAppActive(active) => self.app_active = active,
+            Action::AddProject(_) | Action::CreateSession(..) => unreachable!(),
+        }
+        Ok(Outcome::Done)
+    }
+
+    fn sort_profiles(&mut self) {
+        self.profiles.sort_by_key(|p| (p.fields.sort_order, p.id));
+    }
+
+    fn remove_project(&mut self, id: i64) -> Result<(), Error> {
+        if self
+            .sessions
+            .iter()
+            .any(|s| s.row.project_id == id && s.lifecycle() != Lifecycle::Exited)
+        {
+            return Err(Error::ProjectInUse);
+        }
+        self.store.delete_project(id)?;
+        self.projects.retain(|p| p.id != id);
+        self.sessions.retain(|s| {
+            if s.row.project_id != id {
+                return true;
+            }
+            if s.remote.is_some() {
+                let _ = self.runtime.close_remote(s.uuid);
+            }
+            if let Some(id) = s.core_id {
+                let _ = self.runtime.release(id);
+            }
+            if self.focused == Some(s.uuid) {
+                self.focused = None;
+            }
+            false
+        });
+        Ok(())
+    }
+
+    pub(super) fn start_git(&mut self) {
+        while self.git_thread.is_none()
+            && let Some((job, path)) = self.git_pending.pop_front()
+        {
+            let home = self.home.clone();
+            let mailbox = Arc::clone(&self.mailbox);
+            match thread::Builder::new()
+                .name("anyone-git".into())
+                .spawn(move || {
+                    let result = io::utility_qos().map_err(Error::from).and_then(|()| {
+                        git::discover_project(&path, &env::launch_environment(&home, ""))
+                            .map_err(Error::from)
+                    });
+                    let _ = mailbox.send(Message::ProjectResolved(result));
+                }) {
+                Ok(thread) => self.git_thread = Some((job, thread)),
+                Err(error) => self.finish_git(job, Err(error.into())),
+            }
+        }
+    }
+
+    pub(super) fn project_resolved(&mut self, result: Result<git::ProjectIdentity, Error>) {
+        if let Some((job, thread)) = self.git_thread.take() {
+            let _ = thread.join();
+            self.finish_git(job, result);
+        }
+        self.start_git();
+    }
+
+    fn finish_git(&mut self, job: GitJob, result: Result<git::ProjectIdentity, Error>) {
+        match job {
+            GitJob::Add(request) => {
+                let result = result
+                    .and_then(|project| self.insert_project(project))
+                    .map(Outcome::Project);
+                self.complete_user(request, result);
+            }
+            GitJob::Adopt {
+                remote,
+                started_at,
+                cwd,
+                kind,
+            } => self.adopt_resolved(remote, started_at, cwd, kind, result),
+        }
+    }
+
+    pub(super) fn insert_project(&mut self, project: git::ProjectIdentity) -> Result<i64, Error> {
+        let key = db_path(&project.key)?;
+        if let Some(existing) = self.projects.iter().find(|p| p.fields.key == key) {
+            return Ok(existing.id);
+        }
+        let fields = store::ProjectFields {
+            key: key.into(),
+            name: project.name,
+            root_path: db_path(&project.root_path)?.into(),
+            git_common_dir: project
+                .git_common_dir
+                .as_deref()
+                .map(db_path)
+                .transpose()?
+                .map(str::to_owned),
+            sort_order: self
+                .projects
+                .last()
+                .map_or(0, |p| p.fields.sort_order.saturating_add(1)),
+            created_at: now()?,
+        };
+        let id = self.store.insert_project(&fields)?;
+        self.projects.push(store::Project { id, fields });
+        Ok(id)
+    }
+
+    fn create(
+        &mut self,
+        uuid: Uuid,
+        project_id: i64,
+        cwd: &Path,
+        profile_id: i64,
+    ) -> Result<(), Error> {
+        if !cwd.is_absolute() {
+            return Err(Error::Invalid);
+        }
+        if !self.projects.iter().any(|p| p.id == project_id) {
+            return Err(Error::NotFound);
+        }
+        let profile = self
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .ok_or(Error::NotFound)?;
+        let row = insert_session(
+            &mut self.store,
+            uuid,
+            project_id,
+            cwd,
+            store::SessionLaunch::Snapshot(profile),
+            Lifecycle::Starting,
+            None,
+        )?;
+        let mut session = Session::new(uuid, row);
+        session.queued_launch = true;
+        self.sessions.push(session);
+        Ok(())
+    }
+
+    pub(super) fn launch(&mut self, uuid: Uuid) -> Result<Outcome, Error> {
+        let index = self.index(uuid)?;
+        let s = &mut self.sessions[index];
+        s.queued_launch = false;
+        if s.lifecycle() != Lifecycle::Starting {
+            return Err(Error::Invalid);
+        }
+        let kind = AgentKind::parse(&s.row.agent_kind).ok_or(LaunchError::UnknownAgent);
+        let spec = kind.and_then(|kind| {
+            let hydrated = self
+                .hydrated
+                .as_ref()
+                .ok_or(LaunchError::MissingCli(kind))?;
+            agents::launch_in_environment(
+                &s.row,
+                &hydrated.detection,
+                hydrated.for_session(&s.row.id),
+            )
+        });
+        let spawned = match spec.map_err(Error::Launch).and_then(|spec| {
+            self.runtime
+                .spawn_resolved(uuid, spec, INITIAL_SIZE)
+                .map_err(|error| match error {
+                    io::SpawnError::Runtime(error) => Error::Runtime(error),
+                    io::SpawnError::Uncertain => Error::SpawnUncertain,
+                })
+        }) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                if matches!(
+                    error,
+                    Error::SpawnUncertain | Error::Runtime(RuntimeError::Stopped)
+                ) {
+                    // A lost reply is not a rejection. Persist enough to
+                    // distinguish it from a never-dispatched Starting on restart.
+                    self.inventory.known = false;
+                    self.inventory.incompatible = false;
+                    self.schedule_list();
+                    self.sessions[index].row.spawn_uncertain = true;
+                    self.store
+                        .mark_spawn_uncertain(&self.sessions[index].row.id)?;
+                    return Err(error);
+                }
+                if self.inventory.incompatible
+                    && matches!(error, Error::Runtime(runtime) if runtime != RuntimeError::DaemonIncompatible)
+                {
+                    // The transport may already be on a new daemon even
+                    // though the Spawn request itself was rejected.
+                    self.inventory.incompatible = false;
+                    self.schedule_list();
+                }
+                let reason = match &error {
+                    Error::Launch(error) => error.to_string(),
+                    Error::Runtime(RuntimeError::DaemonIncompatible) => {
+                        self.inventory.incompatible = true;
+                        self.inventory.known = false;
+                        self.inventory.due = None;
+                        "守护进程协议不兼容".into()
+                    }
+                    Error::Runtime(RuntimeError::Invalid) => "启动规格无效".into(),
+                    _ => "无法启动会话".into(),
+                };
+                self.fail_launch(index, reason)?;
+                self.push_snapshot();
+                return Err(error);
+            }
+        };
+        let s = &mut self.sessions[index];
+        s.core_id = Some(spawned.id);
+        s.remote = Some(INITIAL_SIZE);
+        self.push.pending = true;
+        if s.visible {
+            let _ = self.runtime.visible(spawned.id, true);
+        }
+        self.mark_live(index, spawned.pid)?;
+        if !self.inventory.known {
+            // An explicit launch may replace a previously incompatible but
+            // now idle daemon. Reconcile only after connecting successfully.
+            self.inventory.incompatible = false;
+            self.schedule_list();
+        }
+        self.push_snapshot();
+        Ok(Outcome::Session(uuid))
+    }
+
+    pub(super) fn fail_launch(&mut self, index: usize, reason: String) -> Result<(), Error> {
+        let s = &mut self.sessions[index];
+        self.store.record_launch_failure(&s.row.id, &reason)?;
+        s.row.state = Lifecycle::Exited.as_str().into();
+        s.row.last_error = Some(reason);
+        s.row.spawn_uncertain = false;
+        self.push.pending = true;
+        Ok(())
+    }
+
+    pub(super) fn mark_live(&mut self, index: usize, pid: i32) -> Result<(), Error> {
+        let pid_unsigned = u32::try_from(pid)
+            .ok()
+            .filter(|&pid| pid > 1)
+            .ok_or(Error::Invalid)?;
+        let s = &mut self.sessions[index];
+        if s.row.state == "Live"
+            && s.row.pid == Some(pid_unsigned)
+            && s.row.pid_started_at.is_some()
+        {
+            return Ok(());
+        }
+        let started = observe::start_time(pid).ok().flatten();
+        if s.row.state == Lifecycle::Live.as_str()
+            && s.row.pid == Some(pid_unsigned)
+            && s.row.pid_started_at == started
+        {
+            return Ok(());
+        }
+        self.store
+            .mark_session_live(&s.row.id, pid_unsigned, started)?;
+        s.row.state = Lifecycle::Live.as_str().into();
+        s.row.pid = Some(pid_unsigned);
+        s.row.pid_started_at = started;
+        s.row.last_exit_code = None;
+        s.row.last_exit_signal = None;
+        s.row.last_error = None;
+        s.row.spawn_uncertain = false;
+        self.push.pending = true;
+        Ok(())
+    }
+
+    fn attach(&mut self, index: usize) -> Result<(), Error> {
+        let s = &mut self.sessions[index];
+        if s.displaced {
+            return Err(Error::Detached);
+        }
+        if s.core_id.is_none() && matches!(s.lifecycle(), Lifecycle::Live | Lifecycle::Exited) {
+            if let Some(size) = s.remote {
+                let id = match self.runtime.attach(s.uuid, size) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        if matches!(error, RuntimeError::Unknown | RuntimeError::NotRunning) {
+                            s.remote = None;
+                            self.schedule_list();
+                        }
+                        return Err(Error::Runtime(error));
+                    }
+                };
+                s.core_id = Some(id);
+                if s.visible {
+                    self.runtime.visible(id, true).map_err(Error::Runtime)?;
+                }
+            } else if s.lifecycle() == Lifecycle::Live {
+                let error = if self.inventory.incompatible {
+                    RuntimeError::DaemonIncompatible
+                } else {
+                    RuntimeError::System
+                };
+                return Err(Error::Runtime(error));
+            }
+        }
+        Ok(())
+    }
+
+    fn close_session(&mut self, uuid: Uuid) -> Result<(), Error> {
+        let index = self.index(uuid)?;
+        let s = &mut self.sessions[index];
+        if !self.inventory.known && s.remote.is_none() && !s.row.spawn_uncertain {
+            let error = if self.inventory.incompatible {
+                RuntimeError::DaemonIncompatible
+            } else {
+                RuntimeError::System
+            };
+            return Err(Error::Runtime(error));
+        }
+        if !s.row.closing {
+            self.store.set_session_closing(&s.row.id, true)?;
+            s.row.closing = true;
+            self.push.pending = true;
+        }
+        if s.remote.is_some() {
+            self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
+        }
+        if !s.row.spawn_uncertain && (s.remote.is_none() || s.row.state == "Exited") {
+            self.archive(index)?;
+        } else {
+            self.schedule_list();
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn insert_session(
+    store: &mut store::Store,
+    uuid: Uuid,
+    project_id: i64,
+    cwd: &Path,
+    launch: store::SessionLaunch<'_>,
+    lifecycle: Lifecycle,
+    fingerprint: Option<(u32, i64)>,
+) -> Result<store::Session, Error> {
+    let time = now()?;
+    Ok(store.insert_session_with_fingerprint(
+        &store::NewSession {
+            id: uuid_text(&uuid),
+            project_id,
+            cwd: db_path(cwd)?,
+            launch,
+            status: store::SessionStatus {
+                state: lifecycle.as_str(),
+                unread: false,
+                last_active_at: time,
+            },
+            created_at: time,
+        },
+        fingerprint,
+    )?)
+}

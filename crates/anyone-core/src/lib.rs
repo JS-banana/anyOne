@@ -4,6 +4,7 @@ pub mod ffi;
 pub mod git;
 mod io;
 pub mod observe;
+pub mod state;
 pub mod store;
 mod text;
 mod vt;

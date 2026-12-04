@@ -6,7 +6,7 @@ use crate::{
 };
 use std::ptr;
 
-pub(crate) struct Scroll {
+pub struct Scroll {
     pub lines: f64,
     pub x_px: f64,
     pub y_px: f64,

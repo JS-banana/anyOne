@@ -37,7 +37,7 @@ struct Paste {
     allow_unsafe: bool,
 }
 
-pub(crate) struct KeyEvent {
+pub struct KeyEvent {
     pub action: u32,
     pub key_code: u16,
     pub modifiers: u16,

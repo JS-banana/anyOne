@@ -1,0 +1,124 @@
+use super::*;
+use std::time::Duration;
+
+const INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Debug)]
+pub struct WorkspaceSnapshot {
+    pub projects: Vec<store::Project>,
+    pub profiles: Vec<ProfileSnapshot>,
+    pub sessions: Vec<SessionSnapshot>,
+    pub running_count: usize,
+    pub focused: Option<Uuid>,
+    pub app_active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProfileSnapshot {
+    pub id: i64,
+    pub agent_kind: String,
+    pub name: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub extra_args_json: String,
+    pub option_as_alt: String,
+    pub is_default: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionSnapshot {
+    pub uuid: Uuid,
+    pub project_id: i64,
+    pub cwd: String,
+    pub agent_kind: String,
+    pub profile_id: Option<i64>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub option_as_alt: String,
+    pub title: Option<String>,
+    pub title_is_manual: bool,
+    pub lifecycle: Lifecycle,
+    pub core_id: Option<u64>,
+    pub pid: Option<u32>,
+    pub pid_started_at: Option<i64>,
+    pub last_exit_code: Option<i32>,
+    pub last_exit_signal: Option<i32>,
+    pub last_error: Option<String>,
+    pub visible: bool,
+    pub displaced: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Push {
+    pub pending: bool,
+    pub last: Option<Instant>,
+}
+
+impl Push {
+    pub fn deadline(&self) -> Option<Instant> {
+        self.pending
+            .then(|| self.last.map_or_else(Instant::now, |last| last + INTERVAL))
+    }
+}
+
+impl State {
+    pub(super) fn push_snapshot(&mut self) {
+        // The presentation types don't have environment fields. Never clone
+        // the persistence structs containing extra_env_json into a snapshot.
+        let profiles = self
+            .profiles
+            .iter()
+            .map(|p| ProfileSnapshot {
+                id: p.id,
+                agent_kind: p.fields.agent_kind.clone(),
+                name: p.fields.name.clone(),
+                model: p.fields.launch.model.clone(),
+                effort: p.fields.launch.effort.clone(),
+                extra_args_json: p.fields.launch.extra_args_json.clone(),
+                option_as_alt: p.fields.launch.option_as_alt.clone(),
+                is_default: p.fields.is_default,
+            })
+            .collect();
+        let mut running_count = 0;
+        let sessions = self
+            .sessions
+            .iter()
+            .map(|s| {
+                let row = &s.row;
+                let lifecycle = s.lifecycle();
+                running_count += usize::from(lifecycle == Lifecycle::Live);
+                SessionSnapshot {
+                    uuid: s.uuid,
+                    project_id: row.project_id,
+                    cwd: row.cwd.clone(),
+                    agent_kind: row.agent_kind.clone(),
+                    profile_id: row.profile_id,
+                    model: row.launch.model.clone(),
+                    effort: row.launch.effort.clone(),
+                    option_as_alt: row.launch.option_as_alt.clone(),
+                    title: row.title.clone(),
+                    title_is_manual: row.title_is_manual,
+                    lifecycle,
+                    core_id: s.core_id,
+                    pid: row.pid,
+                    pid_started_at: row.pid_started_at,
+                    last_exit_code: row.last_exit_code,
+                    last_exit_signal: row.last_exit_signal,
+                    last_error: row.last_error.clone(),
+                    visible: s.visible,
+                    displaced: s.displaced,
+                }
+            })
+            .collect();
+        self.push.pending = false;
+        (self.events)(Event::Snapshot(&WorkspaceSnapshot {
+            projects: self.projects.clone(),
+            profiles,
+            sessions,
+            running_count,
+            focused: self.focused,
+            app_active: self.app_active,
+        }));
+        self.push.last = Some(Instant::now());
+    }
+}

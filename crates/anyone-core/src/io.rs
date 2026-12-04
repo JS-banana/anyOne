@@ -23,13 +23,16 @@ use crate::{
 use anyoned::protocol::{ErrorCode, Message, Request, Size, Uuid};
 use daemon::{FIRST_INPUT_REQUEST, Handshake, Socket};
 use runtime::{
-    Access, AttachReply, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, Screen, Shared,
-    SpawnReply,
+    Access, AttachReply, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, RemoteCallback,
+    ResolvedSpawn, Screen, Shared, SpawnReply,
 };
-pub(crate) use runtime::{Error, Event, PASTE_TEXT_LIMIT, Runtime, Spawn, Spawned, WRITE_LIMIT};
+pub use runtime::{Error, Event, Runtime, Summary};
+pub(crate) use runtime::{
+    PASTE_TEXT_LIMIT, RemoteEvent, Spawn, SpawnError, Spawned, WRITE_LIMIT, utility_qos,
+};
 use session::{Catchup, DeferredInput, Redraw, Replay, Session};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     io,
     mem::{self, MaybeUninit},
     path::{Path, PathBuf},
@@ -82,7 +85,9 @@ struct Driver<'a> {
     sessions: HashMap<u64, Session>,
     remote: HashMap<Uuid, u64>,
     spawning: HashMap<u32, PendingSpawn>,
-    listing: HashSet<u32>,
+    listing: HashMap<u32, Instant>,
+    watches: HashMap<libc::pid_t, (Uuid, u64)>,
+    remote_event: Option<Box<RemoteCallback>>,
     attaching: HashMap<u32, PendingAttach>,
     restore_errors: u64,
     socket: Option<Socket>,
@@ -94,13 +99,20 @@ struct Driver<'a> {
 }
 
 impl<'a> Driver<'a> {
-    fn new(shared: &'a Shared, executable: Option<PathBuf>, home: Option<PathBuf>) -> Self {
+    fn new(
+        shared: &'a Shared,
+        executable: Option<PathBuf>,
+        home: Option<PathBuf>,
+        remote_event: Option<Box<RemoteCallback>>,
+    ) -> Self {
         Self {
             shared,
             sessions: HashMap::new(),
             remote: HashMap::new(),
             spawning: HashMap::new(),
-            listing: HashSet::new(),
+            listing: HashMap::new(),
+            watches: HashMap::new(),
+            remote_event,
             attaching: HashMap::new(),
             restore_errors: 0,
             socket: None,
@@ -134,16 +146,29 @@ impl<'a> Driver<'a> {
             .ok_or(Error::System)
     }
 
-    fn prepare_spawn(&mut self, spec: Spawn) -> Result<(u32, Uuid, Screen, Vec<u8>), Error> {
+    fn prepare_spawn(
+        &mut self,
+        spec: Spawn,
+        resolved: Option<ResolvedSpawn>,
+    ) -> Result<(u32, Uuid, Screen, Vec<u8>), Error> {
         let id = self.request_id()?;
-        let uuid = Uuid::new(uuid()?).ok_or(Error::System)?;
-        let uuid_text = std::str::from_utf8(uuid.as_bytes()).map_err(|_| Error::System)?;
         let home = match &self.home {
             Some(home) => home.clone(),
             None => env::home().map_err(|_| Error::System)?,
         };
+        let ResolvedSpawn { uuid, env } = match resolved {
+            Some(resolved) => resolved,
+            None => {
+                let uuid = new_uuid()?;
+                let text = std::str::from_utf8(uuid.as_bytes()).map_err(|_| Error::System)?;
+                ResolvedSpawn {
+                    uuid,
+                    env: env::launch_environment(&home, text),
+                }
+            }
+        };
         let utf8 = |arg: std::ffi::OsString| arg.into_string().map_err(|_| Error::Invalid);
-        let vars = env::launch_environment(&home, uuid_text)
+        let vars = env
             .into_iter()
             .map(|(key, value)| Ok((utf8(key)?, utf8(value)?)))
             .collect::<Result<_, Error>>()?;
@@ -207,7 +232,8 @@ impl<'a> Driver<'a> {
         match self.connect_existing(callback) {
             Ok(true) => match self.request_id() {
                 Ok(request_id) => {
-                    self.listing.insert(request_id);
+                    self.listing
+                        .insert(request_id, Instant::now() + Duration::from_secs(2));
                     self.control(Request::List { request_id });
                 }
                 Err(error) => callback(0, Event::Sessions(Err(error))),
@@ -217,14 +243,24 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn spawn(&mut self, spec: Spawn, reply: SpawnReply, callback: &Callback) {
-        if self.incompatible {
-            let _ = reply.send(Err(Error::DaemonIncompatible));
+    fn spawn(
+        &mut self,
+        spec: Spawn,
+        resolved: Option<ResolvedSpawn>,
+        reply: SpawnReply,
+        callback: &Callback,
+    ) {
+        // A workspace launch is an explicit request. Recheck an incompatible
+        // peer in case its sessions have since ended; the hello/shutdown guard
+        // still prevents replacing a daemon with live sessions.
+        if self.incompatible && resolved.is_none() {
+            let _ = reply.send(Err(Error::DaemonIncompatible.into()));
             return;
         }
         let size = spec.size;
-        match self.prepare_spawn(spec) {
+        match self.prepare_spawn(spec, resolved) {
             Ok((id, uuid, screen, frame)) => {
+                self.incompatible = false;
                 self.spawning.insert(
                     id,
                     PendingSpawn {
@@ -244,7 +280,7 @@ impl<'a> Driver<'a> {
                     self.incompatible = true;
                     callback(0, Event::DaemonIncompatible);
                 }
-                let _ = reply.send(Err(error));
+                let _ = reply.send(Err(error.into()));
             }
         }
     }
@@ -590,9 +626,10 @@ impl<'a> Driver<'a> {
                         let _ = pending.reply.send(Ok(Spawned {
                             id,
                             uuid: *uuid.as_bytes(),
+                            pid,
                         }));
                     } else {
-                        let _ = pending.reply.send(Err(Error::System));
+                        let _ = pending.reply.send(Err(SpawnError::Uncertain));
                     }
                 }
             }
@@ -600,7 +637,7 @@ impl<'a> Driver<'a> {
                 request_id,
                 sessions,
             } => {
-                if self.listing.remove(&request_id) {
+                if self.listing.remove(&request_id).is_some() {
                     callback(0, Event::Sessions(Ok(&sessions)));
                 }
             }
@@ -628,7 +665,7 @@ impl<'a> Driver<'a> {
                     return;
                 }
                 self.redraw_reply(request_id, false);
-                if self.listing.remove(&request_id) {
+                if self.listing.remove(&request_id).is_some() {
                     let error = request_error(code);
                     if error == Error::DaemonIncompatible {
                         callback(0, Event::DaemonIncompatible);
@@ -636,7 +673,7 @@ impl<'a> Driver<'a> {
                     callback(0, Event::Sessions(Err(error)));
                 }
                 if let Some(pending) = self.spawning.remove(&request_id) {
-                    let _ = pending.reply.send(Err(spawn_error(code)));
+                    let _ = pending.reply.send(Err(spawn_error(code).into()));
                 }
                 if let Some(pending) = self.attaching.remove(&request_id) {
                     let error = request_error(code);
@@ -695,18 +732,55 @@ impl<'a> Driver<'a> {
     }
 
     fn disconnect(&mut self, callback: &Callback) {
-        self.socket = None;
+        if self.socket.take().is_some() {
+            // Invalidate the workspace inventory before waking request waiters.
+            self.report_remote(RemoteEvent::Disconnected);
+        }
         for _ in self.listing.drain() {
             callback(0, Event::Sessions(Err(Error::System)));
         }
         for (_, pending) in self.spawning.drain() {
-            let _ = pending.reply.send(Err(Error::System));
+            let _ = pending.reply.send(Err(SpawnError::Uncertain));
         }
         for pending in mem::take(&mut self.attaching).into_values() {
             self.attach_failed(pending.kind, Error::System);
         }
         for id in mem::take(&mut self.remote).into_values() {
             self.disconnect_session(id);
+        }
+    }
+
+    fn report_remote(&self, event: RemoteEvent) {
+        if let Some(callback) = &self.remote_event {
+            callback(event);
+        }
+    }
+
+    // v1 only sends Exit to the attachment owner. A one-shot process watch
+    // tells the workspace when to ask List for the authoritative exit status.
+    fn watch_exit(&mut self, uuid: Uuid, pid: libc::pid_t) {
+        if self.watches.get(&pid).is_some_and(|&(old, _)| old == uuid) {
+            return;
+        }
+        let Ok(token) = self.allocate_id() else {
+            self.report_remote(RemoteEvent::WatchFailed(uuid));
+            return;
+        };
+        match self.shared.queue.change(kqueue::event(
+            pid as usize,
+            libc::EVFILT_PROC,
+            libc::EV_ADD | libc::EV_ONESHOT,
+            libc::NOTE_EXIT,
+            0,
+            token,
+        )) {
+            Ok(()) => {
+                self.watches.insert(pid, (uuid, token));
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                self.report_remote(RemoteEvent::ProcessEnded(uuid));
+            }
+            Err(_) => self.report_remote(RemoteEvent::WatchFailed(uuid)),
         }
     }
 
@@ -765,7 +839,7 @@ impl<'a> Driver<'a> {
                 // Only deliver closes explicitly requested before shutdown.
                 for cmd in commands.drain(..) {
                     match cmd {
-                        Command::Close(_) => self.command(cmd, callback),
+                        Command::Close(_) | Command::CloseRemote(_) => self.command(cmd, callback),
                         Command::ListSessions => callback(0, Event::Sessions(Err(Error::Stopped))),
                         _ => (),
                     }
@@ -787,7 +861,16 @@ impl<'a> Driver<'a> {
             {
                 self.disconnect(callback);
             }
-            let mut next = None;
+            let now = Instant::now();
+            self.listing.retain(|_, deadline| {
+                if now >= *deadline {
+                    callback(0, Event::Sessions(Err(Error::System)));
+                    false
+                } else {
+                    true
+                }
+            });
+            let mut next = self.listing.values().copied().min();
             let mut precise = false;
             let mut replay_pending = false;
             let mut control_queued = false;
@@ -862,6 +945,19 @@ impl<'a> Driver<'a> {
                     }
                     libc::EVFILT_READ => read = true,
                     libc::EVFILT_WRITE => write = true,
+                    libc::EVFILT_PROC => {
+                        let pid = ev.ident as libc::pid_t;
+                        if let Some(&(uuid, token)) = self.watches.get(&pid)
+                            && ev.udata.addr() as u64 == token
+                        {
+                            self.watches.remove(&pid);
+                            if ev.flags & libc::EV_ERROR != 0 {
+                                self.report_remote(RemoteEvent::WatchFailed(uuid));
+                            } else {
+                                self.report_remote(RemoteEvent::ProcessEnded(uuid));
+                            }
+                        }
+                    }
                     _ => (),
                 }
             }
@@ -1020,7 +1116,7 @@ impl<'a> Driver<'a> {
 
     fn command(&mut self, cmd: Command, callback: &Callback) {
         match cmd {
-            Command::Spawn(spec, reply) => self.spawn(spec, reply, callback),
+            Command::Spawn(spec, resolved, reply) => self.spawn(spec, resolved, reply, callback),
             Command::ListSessions => self.list_sessions(callback),
             Command::Attach(uuid, size, reply) => self.attach(uuid, size, reply, callback),
             Command::Replay(bytes, size, reply) => {
@@ -1053,26 +1149,53 @@ impl<'a> Driver<'a> {
                 let _inbox = self.shared.inbox.lock().unwrap();
                 panic!("injected IO worker panic");
             }
-            Command::Close(id) => {
-                if let Some(mut s) = self.sessions.remove(&id) {
-                    s.cancel_replay();
-                    let uuid = s.remote.or_else(|| {
-                        if !s.recovering { return None; }
-                        let (&request_id, _) = self.attaching.iter().find(|(_, pending)| {
-                            matches!(pending.kind, AttachKind::Recover(recovering) if recovering == id)
-                        })?;
-                        // A reply already on the wire must not register this ID again.
-                        self.attaching.remove(&request_id).map(|pending| pending.uuid)
-                    });
-                    if let Some(uuid) = uuid {
-                        self.remote.remove(&uuid);
+            Command::Close(id) | Command::Release(id) => {
+                if let Some(uuid) = self.remove_session(id) {
+                    if matches!(cmd, Command::Close(_)) {
                         if let Some(socket) = &mut self.socket {
                             socket.close(uuid);
                         }
+                    } else {
+                        if let Some(socket) = &mut self.socket {
+                            socket.discard_input(uuid);
+                        }
+                        self.control(Request::Detach {
+                            request_id: 0,
+                            uuid,
+                        });
                     }
                 }
             }
+            Command::WatchExit(uuid, pid) => self.watch_exit(uuid, pid),
+            Command::CloseRemote(uuid) => {
+                if let Some(&id) = self.remote.get(&uuid)
+                    && let Some(s) = self.sessions.get_mut(&id)
+                {
+                    s.end_writes(self.shared, id);
+                }
+                if self.connect_existing(callback).is_ok()
+                    && let Some(socket) = &mut self.socket
+                {
+                    socket.close(uuid);
+                }
+            }
         }
+    }
+
+    fn remove_session(&mut self, id: u64) -> Option<Uuid> {
+        let mut s = self.sessions.remove(&id)?;
+        s.cancel_replay();
+        let uuid = s.remote.or_else(|| {
+            let (&request_id, _) = self.attaching.iter().find(|(_, pending)| {
+                matches!(pending.kind, AttachKind::Recover(recovering) if recovering == id)
+            })?;
+            // A reply already on the wire must not register this ID again.
+            self.attaching
+                .remove(&request_id)
+                .map(|pending| pending.uuid)
+        })?;
+        self.remote.remove(&uuid);
+        Some(uuid)
     }
 
     fn control(&mut self, request: Request) {
@@ -1094,7 +1217,7 @@ fn queue_input(socket: &mut Option<Socket>, session: &Session, bytes: Vec<u8>) {
     }
 }
 
-fn uuid() -> Result<[u8; 36], Error> {
+pub(crate) fn new_uuid() -> Result<Uuid, Error> {
     let mut random = [0u8; 16];
     // SAFETY: getentropy initializes the given writable 16-byte buffer.
     if unsafe { libc::getentropy(random.as_mut_ptr().cast(), random.len()) } != 0 {
@@ -1117,5 +1240,5 @@ fn uuid() -> Result<[u8; 36], Error> {
         })];
         byte += 1;
     }
-    Ok(text)
+    Uuid::new(text).ok_or(Error::System)
 }

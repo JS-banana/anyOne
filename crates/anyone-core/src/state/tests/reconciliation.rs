@@ -1,0 +1,398 @@
+use super::*;
+
+pub(super) fn insert_missing(home: &Path, cwd: &Path, lifecycle: Lifecycle) -> Uuid {
+    let (mut store, _) = store::Store::open_at(home).unwrap();
+    let project = store
+        .insert_project(&store::ProjectFields {
+            key: "missing".into(),
+            name: "Missing".into(),
+            root_path: cwd.to_str().unwrap().into(),
+            git_common_dir: None,
+            sort_order: 99,
+            created_at: 1,
+        })
+        .unwrap();
+    let uuid = io::new_uuid().unwrap();
+    crate::state::commands::insert_session(
+        &mut store,
+        uuid,
+        project,
+        cwd,
+        store::SessionLaunch::Profile(1),
+        lifecycle,
+        None,
+    )
+    .unwrap();
+    uuid
+}
+
+#[test]
+fn startup_binds_fingerprint_for_a_spawned_but_uncommitted_start() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let uuid = insert_missing(&f.home, &f.project, Lifecycle::Starting);
+    let rt = daemon.runtime(Box::new(|_, _| {}));
+    let spawned = rt
+        .spawn_resolved(
+            uuid,
+            crate::agents::LaunchSpec {
+                argv: vec!["/bin/sleep".into(), "60".into()],
+                cwd: f.project.clone(),
+                env: Vec::new(),
+                ignored_env: Vec::new(),
+            },
+            SIZE,
+        )
+        .unwrap();
+    let started = crate::observe::start_time(spawned.pid).unwrap().unwrap();
+    assert_eq!(row(&f.home, uuid).state, "Starting");
+    assert!(row(&f.home, uuid).pid.is_none());
+    drop(rt);
+
+    let mut client = f.open();
+    let (snapshot, ..) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live));
+    assert!(session(&snapshot, uuid).unwrap().core_id.is_none());
+    let bound = row(&f.home, uuid);
+    assert_eq!(bound.pid, Some(spawned.pid as u32));
+    assert_eq!(bound.started, Some(started));
+}
+
+fn raw_spawn(daemon: &Embedded, cwd: &Path, argv: &[&str]) -> Uuid {
+    let runtime = daemon.runtime(Box::new(|_, _| {}));
+    let spawned = runtime
+        .spawn(io::Spawn {
+            argv: argv.iter().map(OsString::from).collect(),
+            cwd: cwd.into(),
+            size: SIZE,
+        })
+        .unwrap();
+    Uuid::new(spawned.uuid).unwrap()
+}
+
+#[test]
+fn startup_repairs_closing_marks_absent_live_dormant_and_keeps_exited_rings() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    for (kind, gate, code) in [("agy", "pre-exit", 23), ("codex", "post-exit", 24)] {
+        script(
+            &f.bin.join(kind),
+            &format!(
+                r#"
+            printf 'retained fixture output\n'
+            while [ ! -e "$HOME/{gate}" ]; do /bin/sleep .01; done
+            exit {code}
+        "#
+            ),
+        );
+    }
+    f.warm();
+    let missing = insert_missing(&f.home, &f.project, Lifecycle::Live);
+    let mut old = f.open();
+    let project = old.project(&f.project);
+    let closing = old.launch(&f.project, project, 1);
+    let exited = old.launch(&f.project, project, 3);
+    let passive = old.launch(&f.project, project, 2);
+    drop(old);
+    fs::write(f.home.join("pre-exit"), b"").unwrap();
+    let orphan_exit = raw_spawn(&daemon, &f.project, &["/usr/bin/false"]);
+    eventually(|| {
+        let list = remote_list(&f.home);
+        list.iter()
+            .any(|r| r.uuid == exited && r.exit == Some(Exit::Code(23)))
+            && list
+                .iter()
+                .any(|r| r.uuid == orphan_exit && r.exit.is_some())
+    });
+    {
+        // Simulate the App stopping after the persisted intent, before Close.
+        let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+        store
+            .set_session_closing(model::uuid_text(&closing), true)
+            .unwrap();
+    }
+
+    let mut reopened = f.open();
+    let (snapshot, _, _) =
+        reopened.snapshot(|s| session(s, exited).is_some_and(|s| s.last_exit_code == Some(23)));
+    assert!(session(&snapshot, exited).unwrap().core_id.is_none());
+    assert!(session(&snapshot, passive).unwrap().core_id.is_none());
+    assert_eq!(
+        session(&snapshot, missing).unwrap().lifecycle,
+        Lifecycle::Dormant
+    );
+    assert!(session(&snapshot, orphan_exit).is_none());
+    reopened.snapshot(|s| session(s, closing).is_none());
+    assert!(row(&f.home, closing).archived.is_some());
+    eventually(|| {
+        let sessions = remote_list(&f.home);
+        !sessions
+            .iter()
+            .any(|r| r.uuid == closing || r.uuid == orphan_exit)
+    });
+    assert!(remote_list(&f.home).iter().any(|r| r.uuid == exited));
+    let attach_exit = reopened.workspace.focus(exited).unwrap();
+    reopened.result(attach_exit).unwrap();
+    let (snapshot, _, _) = reopened.snapshot(|s| s.focused == Some(exited));
+    let id = session(&snapshot, exited).unwrap().core_id.unwrap();
+    eventually(|| {
+        reopened
+            .workspace
+            .runtime()
+            .screen_text(id)
+            .is_ok_and(|s| s.contains("retained fixture output"))
+    });
+
+    fs::write(f.home.join("post-exit"), b"").unwrap();
+    let (snapshot, _, _) =
+        reopened.snapshot(|s| session(s, passive).is_some_and(|s| s.last_exit_code == Some(24)));
+    assert!(session(&snapshot, passive).unwrap().core_id.is_none());
+    assert!(remote_list(&f.home).iter().any(|r| r.uuid == passive));
+    let close_exit = reopened.workspace.close_session(passive).unwrap();
+    reopened.result(close_exit).unwrap();
+    assert!(row(&f.home, passive).archived.is_some());
+    eventually(|| !remote_list(&f.home).iter().any(|r| r.uuid == passive));
+}
+
+fn make_worktree(f: &Fixture) -> PathBuf {
+    let linked = f.home.join("linked");
+    let selected = Process::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .output()
+        .unwrap();
+    assert!(selected.status.success());
+    let developer = String::from_utf8(selected.stdout).unwrap();
+    let binary = Path::new(developer.trim_end()).join("usr/bin/git");
+    let git = |args: &[&str]| {
+        let output = Process::new(&binary)
+            .env_clear()
+            .envs(f.vars(None))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "--no-optional-locks",
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-C",
+            ])
+            .arg(&f.project)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "--template=", "-b", "trunk"]);
+    git(&["commit", "--allow-empty", "-m", "fixture"]);
+    git(&["worktree", "add", "-b", "topic", linked.to_str().unwrap()]);
+    linked
+}
+
+#[test]
+fn adopts_live_worktree_sessions_after_the_database_is_lost_or_rebuilt() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let linked = make_worktree(&f);
+    let binary = f.bin.join("agy");
+    // A script that execs sleep is deliberately classified as shell. To test
+    // basename matching, copy the inert system binary under a fixture name.
+    fs::remove_file(&binary).unwrap();
+    fs::copy("/bin/sleep", &binary).unwrap();
+    let signed = Process::new("/usr/bin/codesign")
+        .env_clear()
+        .args(["--force", "--sign", "-"])
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        signed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    f.warm();
+    let mut old = f.open();
+    old.project(&f.project);
+    drop(old);
+    let uuid = raw_spawn(&daemon, &linked, &[binary.to_str().unwrap(), "60"]);
+    let shell = raw_spawn(&daemon, &f.project, &["/bin/sleep", "60"]);
+    let pid = remote_list(&f.home)
+        .iter()
+        .find(|r| r.uuid == uuid)
+        .unwrap()
+        .pid;
+
+    for rebuilt in [false, true] {
+        let database = f.home.join("anyone.db");
+        if rebuilt {
+            fs::write(&database, b"not a SQLite database").unwrap();
+        } else {
+            fs::remove_file(&database).unwrap();
+        }
+        let mut reopened = f.open();
+        if rebuilt {
+            reopened.wait(|seen| matches!(seen, Seen::Rebuilt));
+            assert!(fs::read_dir(&f.home).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("anyone.db.corrupt.")
+            }));
+        }
+        let (snapshot, _, _) =
+            reopened.snapshot(|s| session(s, uuid).is_some() && session(s, shell).is_some());
+        assert_eq!(snapshot.projects.len(), 1);
+        assert_eq!(session(&snapshot, shell).unwrap().agent_kind, "shell");
+        assert_eq!(
+            session(&snapshot, shell).unwrap().project_id,
+            snapshot.projects[0].id
+        );
+        let project = &snapshot.projects[0];
+        assert_eq!(
+            Path::new(&project.fields.root_path),
+            f.project.canonicalize().unwrap()
+        );
+        assert_eq!(
+            Path::new(project.fields.git_common_dir.as_deref().unwrap()),
+            f.project.join(".git").canonicalize().unwrap()
+        );
+        let adopted = session(&snapshot, uuid).unwrap();
+        let default = snapshot
+            .profiles
+            .iter()
+            .find(|p| p.agent_kind == "agy" && p.is_default)
+            .unwrap();
+        assert_eq!(adopted.lifecycle, Lifecycle::Live);
+        assert!(adopted.core_id.is_none());
+        assert_eq!(adopted.pid, Some(pid as u32));
+        assert_eq!(
+            adopted.pid_started_at,
+            crate::observe::start_time(pid).unwrap()
+        );
+        assert!(row(&f.home, uuid).started.is_some());
+        assert_eq!(adopted.project_id, project.id);
+        assert_eq!(adopted.agent_kind, "agy");
+        assert_eq!(adopted.profile_id, Some(default.id));
+        assert_eq!(adopted.model, default.model);
+        assert_eq!(Path::new(&adopted.cwd), linked.canonicalize().unwrap());
+        assert_eq!(reopened.project(&linked), project.id);
+    }
+}
+
+#[test]
+fn a_socket_loss_is_not_an_exit_and_preserves_the_old_fingerprint() {
+    let temp = temp();
+    let f = Fixture::new(temp.path());
+    f.warm();
+    let listener = bind(&f.home);
+    let (drop_peer, disconnect) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 0);
+        empty_list(&mut conn);
+        let Request::Spawn {
+            request_id, uuid, ..
+        } = request(&mut conn).unwrap()
+        else {
+            panic!("expected Spawn")
+        };
+        reply(
+            &mut conn,
+            Wire::Spawned {
+                request_id,
+                uuid,
+                pid: std::process::id() as i32,
+            },
+        );
+        disconnect.recv_timeout(WAIT).unwrap();
+    });
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let uuid = client.launch(&f.project, project, 1);
+    let live = row(&f.home, uuid);
+    drop_peer.send(()).unwrap();
+    peer.join().unwrap();
+    client.wait(|seen| matches!(seen, Seen::DaemonDisconnected));
+    let (snapshot, _, _) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+    let dormant = session(&snapshot, uuid).unwrap();
+    assert!(
+        dormant.core_id.is_none()
+            && dormant.last_exit_code.is_none()
+            && dormant.last_error.is_none()
+    );
+    assert_eq!(dormant.pid, live.pid);
+    assert_eq!(dormant.pid_started_at, live.started);
+}
+
+#[test]
+fn incompatible_startup_preserves_live_rows_and_does_not_replace_the_daemon() {
+    let temp = temp();
+    let f = Fixture::new(temp.path());
+    f.warm();
+    let uuid = insert_missing(&f.home, &f.project, Lifecycle::Live);
+    let listener = bind(&f.home);
+    let launch_listener = listener.try_clone().unwrap();
+    let binary = f.bin.join("fake-daemon");
+    script(&binary, r#": > "$ANYONE_HOME/should-not-launch""#);
+    let peer = thread::spawn(move || {
+        // Even an empty incompatible daemon is left alone at startup.
+        let mut conn = accepted(listener, protocol::VERSION + 1, 0);
+        assert!(request(&mut conn).is_none());
+        // An explicit create rechecks. The old daemon must be able to veto
+        // replacement if another compatible client has since started a session.
+        let mut conn = accepted(launch_listener, protocol::VERSION + 1, 0);
+        let Request::Shutdown { request_id } = request(&mut conn).unwrap() else {
+            panic!("expected Shutdown")
+        };
+        reply(
+            &mut conn,
+            Wire::Error {
+                request_id,
+                code: ErrorCode::Busy,
+                message: "fixture is busy".into(),
+            },
+        );
+        assert!(request(&mut conn).is_none());
+    });
+    let mut client = Client::open_with_daemon(&f.home, f.hydrate(None), Some(binary));
+    client.wait(|seen| {
+        matches!(
+            seen,
+            Seen::Warning(Error::Runtime(RuntimeError::DaemonIncompatible))
+        )
+    });
+    let (snapshot, _, _) = client.snapshot(|s| session(s, uuid).is_some());
+    assert_eq!(session(&snapshot, uuid).unwrap().lifecycle, Lifecycle::Live);
+    let req = client.workspace.focus(uuid).unwrap();
+    assert!(matches!(
+        client.result(req),
+        Err(Error::Runtime(RuntimeError::DaemonIncompatible))
+    ));
+    let req = client.workspace.close_session(uuid).unwrap();
+    assert!(matches!(
+        client.result(req),
+        Err(Error::Runtime(RuntimeError::DaemonIncompatible))
+    ));
+    let project = session(&snapshot, uuid).unwrap().project_id;
+    let (request, new) = client
+        .workspace
+        .create_session(project, f.project.clone(), 1)
+        .unwrap();
+    assert!(matches!(
+        client.result(request),
+        Err(Error::Runtime(RuntimeError::DaemonIncompatible))
+    ));
+    assert_eq!(row(&f.home, new).state, "Exited");
+    assert!(!f.home.join("should-not-launch").exists());
+    let unchanged = row(&f.home, uuid);
+    assert_eq!(unchanged.state, "Live");
+    assert!(!unchanged.closing && unchanged.archived.is_none());
+    peer.join().unwrap();
+}

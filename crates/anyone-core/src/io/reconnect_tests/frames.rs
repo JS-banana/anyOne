@@ -158,7 +158,7 @@ fn a_single_output_frame_switches_effects_and_releases_deferred_input_at_end() {
 }
 
 pub(super) fn driver<'a>(shared: &'a Shared, home: &Path) -> (Driver<'a>, UnixStream) {
-    let mut driver = Driver::new(shared, None, Some(home.into()));
+    let mut driver = Driver::new(shared, None, Some(home.into()), None);
     let (stream, peer) = UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(WAIT)).unwrap();
     stream.set_nonblocking(true).unwrap();

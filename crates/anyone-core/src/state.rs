@@ -1,0 +1,302 @@
+//! Application-wide workspace. The state thread is the only SQLite owner.
+
+mod commands;
+mod instance;
+mod model;
+mod reconcile;
+mod snapshot;
+#[cfg(test)]
+mod tests;
+
+use crate::{env, git, io, store};
+pub use crate::{
+    io::{Error as RuntimeError, Event as IoEvent, Runtime, Summary},
+    vt::{
+        Notification, ProgramStatus,
+        input::KeyEvent,
+        pointer::{MouseMode, Scroll},
+    },
+};
+pub use anyoned::protocol::{Size, Uuid};
+use commands::Action;
+pub use model::Lifecycle;
+use model::State;
+pub use snapshot::{ProfileSnapshot, SessionSnapshot, WorkspaceSnapshot};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Condvar, Mutex, mpsc},
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+
+#[derive(Debug)]
+pub enum Error {
+    System(std::io::ErrorKind),
+    Store(store::Error),
+    Runtime(RuntimeError),
+    SpawnUncertain,
+    Stopped,
+    AlreadyRunning,
+    NotFound,
+    Invalid,
+    ProjectInUse,
+    AdoptionUnavailable(Uuid),
+    ProcessWatchUnavailable(Uuid),
+    NeedsRecovery,
+    Detached,
+    Launch(crate::agents::LaunchError),
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::System(error.kind())
+    }
+}
+
+impl From<store::Error> for Error {
+    fn from(error: store::Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+pub enum Event<'a> {
+    Io {
+        id: u64,
+        event: IoEvent<'a>,
+    },
+    Warning(Error),
+    StoreRebuilt,
+    DaemonDisconnected,
+    Snapshot(&'a WorkspaceSnapshot),
+    Command {
+        request: CommandId,
+        result: Result<Outcome, Error>,
+    },
+}
+
+pub type CommandId = u64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Done,
+    Project(i64),
+    Profile(i64),
+    Session(Uuid),
+}
+
+type Events = dyn for<'a> Fn(Event<'a>) + Send + Sync;
+type Hydrate = dyn FnOnce(&Path, &dyn Fn() -> bool) -> Result<env::Hydrated, env::Error> + Send;
+
+enum Message {
+    RuntimeFailed,
+    Detached(u64),
+    Summary(u64, Box<Summary>),
+    Command(CommandId, Action),
+    Launch(CommandId, Uuid),
+    Hydrated(Option<Box<env::Hydrated>>),
+    ProjectResolved(Result<git::ProjectIdentity, Error>),
+    Sessions(Result<Vec<anyoned::protocol::Session>, RuntimeError>),
+    Remote(io::RemoteEvent),
+}
+
+#[derive(Default)]
+struct Inbox {
+    queue: VecDeque<Message>,
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct Mailbox {
+    inbox: Mutex<Inbox>,
+    ready: Condvar,
+}
+
+impl Mailbox {
+    fn send(&self, message: Message) -> Result<(), Error> {
+        let mut inbox = self.inbox.lock().unwrap();
+        if inbox.stopped {
+            return Err(Error::Stopped);
+        }
+        inbox.queue.push_back(message);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn receive(&self, deadline: Option<Instant>) -> Result<Option<Message>, Error> {
+        let mut inbox = self.inbox.lock().unwrap();
+        loop {
+            if inbox.stopped {
+                return Err(Error::Stopped);
+            }
+            let remaining = deadline.map(|due| due.saturating_duration_since(Instant::now()));
+            if remaining.is_some_and(|delay| delay.is_zero()) {
+                return Ok(None);
+            }
+            if let Some(message) = inbox.queue.pop_front() {
+                return Ok(Some(message));
+            }
+            inbox = if let Some(remaining) = remaining {
+                self.ready.wait_timeout(inbox, remaining).unwrap().0
+            } else {
+                self.ready.wait(inbox).unwrap()
+            };
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.inbox.lock().unwrap().stopped
+    }
+
+    fn stop(&self) {
+        let mut inbox = self.inbox.lock().unwrap();
+        inbox.stopped = true;
+        inbox.queue.clear();
+        self.ready.notify_one();
+    }
+}
+
+pub struct Workspace {
+    runtime: Arc<Runtime>,
+    mailbox: Arc<Mailbox>,
+    thread: Option<JoinHandle<()>>,
+    next: AtomicU64,
+}
+
+impl Workspace {
+    /// Blocking setup: call off the UI thread. The callback runs on either
+    /// `anyone-io` (original IO events) or `anyone-state` and must not block.
+    pub fn open(
+        home: PathBuf,
+        anyoned_path: Option<PathBuf>,
+        events: impl for<'a> Fn(Event<'a>) + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        Self::open_inner(
+            home,
+            anyoned_path,
+            events,
+            Some(Box::new(|home, cancelled| {
+                env::refresh_at(home, None, cancelled)
+            })),
+        )
+    }
+
+    fn open_inner(
+        home: PathBuf,
+        anyoned_path: Option<PathBuf>,
+        events: impl for<'a> Fn(Event<'a>) + Send + Sync + 'static,
+        hydrate: Option<Box<Hydrate>>,
+    ) -> Result<Self, Error> {
+        let events: Arc<Events> = Arc::new(events);
+        let mailbox = Arc::<Mailbox>::default();
+        let (ready, started) = mpsc::sync_channel(1);
+        let worker = Arc::clone(&mailbox);
+        let thread = thread::Builder::new()
+            .name("anyone-state".into())
+            .spawn(move || {
+                let result = (|| {
+                    io::utility_qos()?;
+                    let lock = instance::acquire(&home)?;
+                    let (mut store, status) = store::Store::open_at(&home)?;
+                    let model = store.load()?;
+                    let inbox = Arc::clone(&worker);
+                    let remote = Arc::clone(&worker);
+                    let forward = Arc::clone(&events);
+                    let runtime = Runtime::start_with_remote(
+                        Box::new(move |id, event| {
+                            let message = match &event {
+                                IoEvent::RuntimeFailed => Some(Message::RuntimeFailed),
+                                IoEvent::Detached => Some(Message::Detached(id)),
+                                IoEvent::Sessions(result) => {
+                                    Some(Message::Sessions(result.map(<[_]>::to_vec)))
+                                }
+                                IoEvent::Summary(summary) => {
+                                    Some(Message::Summary(id, Box::new((*summary).clone())))
+                                }
+                                _ => None,
+                            };
+                            if let Some(message) = message {
+                                let _ = inbox.send(message);
+                            }
+                            forward(Event::Io { id, event });
+                        }),
+                        anyoned_path,
+                        Some(home.clone()),
+                        Some(Box::new(move |event| {
+                            let _ = remote.send(Message::Remote(event));
+                        })),
+                    )?;
+                    Ok((lock, store, status, model, Arc::new(runtime)))
+                })();
+                let (_lock, store, status, model, runtime) = match result {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                let end = Shutdown(&worker, &runtime);
+                if ready.send(Ok(Arc::clone(&runtime))).is_ok() {
+                    if status == store::OpenStatus::Rebuilt {
+                        events(Event::StoreRebuilt);
+                    }
+                    let mut state = State::new(
+                        store,
+                        model,
+                        Arc::clone(&runtime),
+                        worker.clone(),
+                        home,
+                        events,
+                    );
+                    state.run(hydrate);
+                }
+                drop(end);
+            })?;
+        match started.recv().unwrap_or(Err(Error::Stopped)) {
+            Ok(runtime) => Ok(Self {
+                runtime,
+                mailbox,
+                thread: Some(thread),
+                next: AtomicU64::new(1),
+            }),
+            Err(error) => {
+                let _ = thread.join();
+                Err(error)
+            }
+        }
+    }
+
+    /// Handle for input and rendering; workspace lifecycle belongs to `Workspace`.
+    pub fn runtime(&self) -> Arc<Runtime> {
+        Arc::clone(&self.runtime)
+    }
+
+    /// Disconnect only; any explicit daemon closes already queued can finish.
+    /// Call off the UI thread to wait for shutdown. From a callback, requests
+    /// shutdown without joining itself.
+    pub fn close(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.mailbox.stop();
+            self.runtime.request_stop();
+            if !self.runtime.on_worker() && thread.thread().id() != thread::current().id() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct Shutdown<'a>(&'a Mailbox, &'a Runtime);
+
+impl Drop for Shutdown<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+        let _ = self.1.shutdown();
+    }
+}

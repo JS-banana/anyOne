@@ -16,7 +16,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DB: &str = "anyone.db";
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("store/migrations/001.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("store/migrations/001.sql")),
+    (2, include_str!("store/migrations/002.sql")),
+    (3, include_str!("store/migrations/003.sql")),
+];
 const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
 
 // Don't retain raw SQLite diagnostics: a trigger or conversion error can include
@@ -93,7 +97,7 @@ pub enum OpenStatus {
     Rebuilt,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ProjectFields {
     pub key: String,
     pub name: String,
@@ -103,7 +107,7 @@ pub struct ProjectFields {
     pub created_at: i64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Project {
     pub id: i64,
     pub fields: ProjectFields,
@@ -153,6 +157,8 @@ pub struct Session {
     pub pid_started_at: Option<i64>,
     pub last_exit_code: Option<i32>,
     pub last_exit_signal: Option<i32>,
+    pub last_error: Option<String>,
+    pub spawn_uncertain: bool,
     pub created_at: i64,
     pub last_active_at: i64,
     pub archived_at: Option<i64>,
@@ -165,6 +171,8 @@ pub enum SessionLaunch<'a> {
         agent_kind: &'a str,
         launch: &'a LaunchOptions,
     },
+    /// Use the workspace's in-memory profile instead of reading SQLite again.
+    Snapshot(&'a LaunchProfile),
 }
 
 #[derive(Clone, Copy)]
@@ -273,6 +281,18 @@ impl Store {
         )
     }
 
+    pub fn reorder_projects(&mut self, ids: &[i64]) -> Result<(), Error> {
+        let tx = self.conn.transaction()?;
+        for (order, id) in ids.iter().enumerate() {
+            require_record(tx.execute(
+                "UPDATE projects SET sort_order = ?2 WHERE id = ?1",
+                params![id, order as i64],
+            )?)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_project(&mut self, id: i64) -> Result<(), Error> {
         self.change("DELETE FROM projects WHERE id = ?1", [id])
     }
@@ -338,6 +358,15 @@ impl Store {
     }
 
     pub fn insert_session(&mut self, session: &NewSession<'_>) -> Result<Session, Error> {
+        self.insert_session_with_fingerprint(session, None)
+    }
+
+    pub(crate) fn insert_session_with_fingerprint(
+        &mut self,
+        session: &NewSession<'_>,
+        fingerprint: Option<(u32, i64)>,
+    ) -> Result<Session, Error> {
+        let (pid, started_at) = fingerprint.unzip();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -356,23 +385,61 @@ impl Store {
                 )
             }
             SessionLaunch::WithoutProfile { agent_kind, launch } => (None, agent_kind, launch),
+            SessionLaunch::Snapshot(profile) => (
+                Some(profile.id),
+                profile.fields.agent_kind.as_str(),
+                &profile.fields.launch,
+            ),
         };
         tx.execute(
             "INSERT INTO sessions (id, project_id, cwd, agent_kind, profile_id, model, effort,
-                extra_args_json, extra_env_json, option_as_alt, state, unread, created_at, last_active_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![session.id, session.project_id, session.cwd, agent_kind, profile_id,
-                launch.model, launch.effort, launch.extra_args_json, launch.extra_env_json,
-                launch.option_as_alt, session.status.state, session.status.unread, session.created_at,
-                session.status.last_active_at],
-        )?;
-        let row = tx.query_row(
-            &format!("{SELECT_SESSION} WHERE id = ?1"),
-            [session.id],
-            read_session,
+                extra_args_json, extra_env_json, option_as_alt, state, unread, created_at,
+                last_active_at, pid, pid_started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                session.id,
+                session.project_id,
+                session.cwd,
+                agent_kind,
+                profile_id,
+                launch.model,
+                launch.effort,
+                launch.extra_args_json,
+                launch.extra_env_json,
+                launch.option_as_alt,
+                session.status.state,
+                session.status.unread,
+                session.created_at,
+                session.status.last_active_at,
+                pid,
+                started_at
+            ],
         )?;
         tx.commit()?;
-        Ok(row)
+        Ok(Session {
+            id: session.id.into(),
+            project_id: session.project_id,
+            cwd: session.cwd.into(),
+            agent_kind: agent_kind.into(),
+            profile_id,
+            launch: launch.clone(),
+            vendor_session_id: None,
+            transcript_path: None,
+            title: None,
+            title_is_manual: false,
+            state: session.status.state.into(),
+            unread: session.status.unread,
+            closing: false,
+            pid,
+            pid_started_at: started_at,
+            last_exit_code: None,
+            last_exit_signal: None,
+            last_error: None,
+            spawn_uncertain: false,
+            created_at: session.created_at,
+            last_active_at: session.status.last_active_at,
+            archived_at: None,
+        })
     }
 
     pub fn update_session_status(
@@ -395,6 +462,46 @@ impl Store {
         self.change(
             "UPDATE sessions SET pid = ?2, pid_started_at = ?3 WHERE id = ?1",
             params![id, pid, started_at],
+        )
+    }
+
+    pub fn mark_session_live(
+        &mut self,
+        id: &str,
+        pid: u32,
+        started_at: Option<i64>,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET state = 'Live', pid = ?2, pid_started_at = ?3,
+                last_exit_code = NULL, last_exit_signal = NULL, last_error = NULL,
+                spawn_uncertain = 0 WHERE id = ?1",
+            params![id, pid, started_at],
+        )
+    }
+
+    pub(crate) fn mark_spawn_uncertain(&mut self, id: &str) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET spawn_uncertain = 1 WHERE id = ?1",
+            [id],
+        )
+    }
+
+    pub(crate) fn session_presence(&self, id: &str) -> Result<Option<(bool, bool)>, Error> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT archived_at IS NOT NULL, closing FROM sessions WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn record_launch_failure(&mut self, id: &str, reason: &str) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET state = 'Exited', last_error = ?2, pid = NULL,
+                pid_started_at = NULL, spawn_uncertain = 0 WHERE id = ?1",
+            params![id, reason],
         )
     }
 
@@ -439,8 +546,16 @@ impl Store {
     ) -> Result<(), Error> {
         self.change(
             "UPDATE sessions SET state = ?2, unread = ?3, last_active_at = ?4,
-                last_exit_code = ?5, last_exit_signal = ?6, pid = NULL, pid_started_at = NULL WHERE id = ?1",
-            params![id, status.state, status.unread, status.last_active_at, code, signal],
+                last_exit_code = ?5, last_exit_signal = ?6, last_error = NULL, pid = NULL,
+                pid_started_at = NULL, spawn_uncertain = 0 WHERE id = ?1",
+            params![
+                id,
+                status.state,
+                status.unread,
+                status.last_active_at,
+                code,
+                signal
+            ],
         )
     }
 
@@ -480,7 +595,7 @@ const SELECT_PROFILE: &str = "SELECT id, agent_kind, name, model, effort, extra_
 const SELECT_SESSION: &str = "SELECT id, project_id, cwd, agent_kind, profile_id, model, effort,
     extra_args_json, extra_env_json, option_as_alt, vendor_session_id, transcript_path, title,
     title_is_manual, state, unread, closing, pid, pid_started_at, last_exit_code, last_exit_signal,
-    created_at, last_active_at, archived_at FROM sessions";
+    created_at, last_active_at, archived_at, last_error, spawn_uncertain FROM sessions";
 
 fn read_project(row: &Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
@@ -541,6 +656,8 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         created_at: row.get(21)?,
         last_active_at: row.get(22)?,
         archived_at: row.get(23)?,
+        last_error: row.get(24)?,
+        spawn_uncertain: row.get(25)?,
     })
 }
 
@@ -548,7 +665,7 @@ fn private_mode(metadata: &Metadata, uid: u32, mode: u32) -> bool {
     metadata.uid() == uid && metadata.mode() & 0o7777 == mode
 }
 
-fn prepare_home(home: &Path, uid: u32) -> Result<PathBuf, Error> {
+pub(crate) fn prepare_home(home: &Path, uid: u32) -> Result<PathBuf, Error> {
     // Strip trailing separators and `/.` so lstat checks the directory entry itself.
     let home: PathBuf = home.components().collect();
     if !entry_exists(&home)? {

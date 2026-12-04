@@ -6,7 +6,8 @@ mod render;
 mod restore;
 mod selection;
 
-pub(crate) use effects::{Effects, Notification, ProgramStatus};
+pub(crate) use effects::Effects;
+pub use effects::{Notification, ProgramStatus};
 use effects::{Receiver, Size};
 pub use render::{
     ANYONE_CELL_BOLD, ANYONE_CELL_FAINT, ANYONE_CELL_HIDDEN, ANYONE_CELL_ITALIC,

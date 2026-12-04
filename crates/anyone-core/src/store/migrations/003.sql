@@ -1,0 +1,1 @@
+ALTER TABLE sessions ADD COLUMN spawn_uncertain INTEGER NOT NULL DEFAULT 0;

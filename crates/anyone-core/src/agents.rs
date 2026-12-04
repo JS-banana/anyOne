@@ -164,8 +164,20 @@ pub fn launch(
     detection: &env::Detection,
     anyone_home: &Path,
 ) -> Result<LaunchSpec, LaunchError> {
+    launch_in_environment(
+        session,
+        detection,
+        env::launch_environment(anyone_home, &session.id),
+    )
+}
+
+pub(crate) fn launch_in_environment(
+    session: &Session,
+    detection: &env::Detection,
+    variables: Vec<(OsString, OsString)>,
+) -> Result<LaunchSpec, LaunchError> {
     let kind = AgentKind::parse(&session.agent_kind).ok_or(LaunchError::UnknownAgent)?;
-    build(session, kind, detection, anyone_home, None)
+    build(session, kind, detection, variables, None)
 }
 
 /// Plan a recovery after the caller confirms the old process is gone.
@@ -185,7 +197,13 @@ pub fn recover(
         Ok(_) => RecoveryMode::Resume,
         Err(reason) => RecoveryMode::New(reason),
     };
-    let launch = build(session, kind, detection, anyone_home, target.ok().flatten())?;
+    let launch = build(
+        session,
+        kind,
+        detection,
+        env::launch_environment(anyone_home, &session.id),
+        target.ok().flatten(),
+    )?;
     Ok(RecoverySpec { mode, launch })
 }
 
@@ -226,10 +244,9 @@ fn build(
     session: &Session,
     kind: AgentKind,
     detection: &env::Detection,
-    anyone_home: &Path,
+    mut env: Vec<(OsString, OsString)>,
     resume: Option<&str>,
 ) -> Result<LaunchSpec, LaunchError> {
-    let mut env = env::launch_environment(anyone_home, &session.id);
     let executable = if kind == AgentKind::Shell {
         env.iter()
             .rev()

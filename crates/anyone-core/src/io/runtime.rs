@@ -30,8 +30,16 @@ unsafe extern "C" {
     fn pthread_set_qos_class_self_np(class: u32, relative_priority: c_int) -> c_int;
 }
 
+pub(crate) fn utility_qos() -> io::Result<()> {
+    // SAFETY: set QoS for this thread only, with a valid priority.
+    match unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) } {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code)),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Error {
+pub enum Error {
     Invalid,
     Unknown,
     QueueFull,
@@ -44,6 +52,19 @@ pub(crate) enum Error {
     DaemonIncompatible,
 }
 
+#[derive(Debug)]
+pub(crate) enum SpawnError {
+    Runtime(Error),
+    /// A submitted spawn lost its reply; only List can confirm its effect.
+    Uncertain,
+}
+
+impl From<Error> for SpawnError {
+    fn from(error: Error) -> Self {
+        Self::Runtime(error)
+    }
+}
+
 pub(crate) struct Spawn {
     pub argv: Vec<OsString>,
     pub cwd: PathBuf,
@@ -53,11 +74,17 @@ pub(crate) struct Spawn {
 pub(crate) struct Spawned {
     pub id: u64,
     pub uuid: [u8; 36],
+    pub pid: i32,
 }
 
-#[derive(Default)]
-#[cfg_attr(test, derive(Clone, Debug))]
-pub(crate) struct Summary {
+pub(super) struct ResolvedSpawn {
+    pub uuid: Uuid,
+    pub env: Vec<(OsString, OsString)>,
+}
+
+#[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug))]
+pub struct Summary {
     pub status: Option<ProgramStatus>,
     pub title: String,
     pub bells: u32,
@@ -71,7 +98,7 @@ pub(crate) struct Summary {
     pub io_error: bool,
 }
 
-pub(crate) enum Event<'a> {
+pub enum Event<'a> {
     Dirty,
     MouseMode(MouseMode),
     Summary(&'a Summary),
@@ -82,6 +109,15 @@ pub(crate) enum Event<'a> {
 }
 
 pub(super) type Callback = dyn Fn(u64, Event<'_>) + Send;
+
+#[derive(Clone, Copy)]
+pub(crate) enum RemoteEvent {
+    Disconnected,
+    ProcessEnded(Uuid),
+    WatchFailed(Uuid),
+}
+
+pub(super) type RemoteCallback = dyn Fn(RemoteEvent) + Send;
 pub(super) type Screen = Arc<Mutex<Terminal>>;
 
 pub(super) struct Access {
@@ -116,7 +152,7 @@ pub(super) struct RestoreQueued {
 }
 
 pub(super) enum Command {
-    Spawn(Spawn, SpawnReply),
+    Spawn(Spawn, Option<ResolvedSpawn>, SpawnReply),
     ListSessions,
     Attach(Uuid, Size, AttachReply),
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
@@ -127,6 +163,9 @@ pub(super) enum Command {
     Resize(u64, Size),
     Visible(u64, bool),
     Close(u64),
+    CloseRemote(Uuid),
+    Release(u64),
+    WatchExit(Uuid, libc::pid_t),
     #[cfg(test)]
     PanicForTest(mpsc::SyncSender<()>, mpsc::Receiver<()>),
 }
@@ -148,7 +187,7 @@ impl Command {
 }
 
 pub(super) type AttachReply = mpsc::SyncSender<Result<u64, Error>>;
-pub(super) type SpawnReply = mpsc::SyncSender<Result<Spawned, Error>>;
+pub(super) type SpawnReply = mpsc::SyncSender<Result<Spawned, SpawnError>>;
 
 pub(super) enum Pointer {
     Mouse(AnyoneMouseEvent),
@@ -174,21 +213,30 @@ impl Input {
     }
 }
 
-pub(crate) struct Runtime {
+pub struct Runtime {
     pub(super) shared: Arc<Shared>,
     pub(super) id: ThreadId,
     pub(super) thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
 }
 
 impl Runtime {
-    pub fn new(callback: Box<Callback>, executable: Option<PathBuf>) -> io::Result<Self> {
+    pub(crate) fn new(callback: Box<Callback>, executable: Option<PathBuf>) -> io::Result<Self> {
         Self::start(callback, executable, None)
     }
 
-    pub(super) fn start(
+    pub(crate) fn start(
         callback: Box<Callback>,
         executable: Option<PathBuf>,
         home: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        Self::start_with_remote(callback, executable, home, None)
+    }
+
+    pub(crate) fn start_with_remote(
+        callback: Box<Callback>,
+        executable: Option<PathBuf>,
+        home: Option<PathBuf>,
+        remote: Option<Box<RemoteCallback>>,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             queue: Queue::new()?,
@@ -203,22 +251,20 @@ impl Runtime {
         let thread = thread::Builder::new()
             .name("anyone-io".into())
             .spawn(move || {
-                // SAFETY: set QoS for this thread only, with a valid priority.
-                let code = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
-                let _ = ready.send(code);
-                let result = if code == 0 {
-                    match catch_unwind(AssertUnwindSafe(|| {
-                        Driver::new(&worker, executable, home).run(&*callback)
-                    })) {
-                        Ok(result) => result,
-                        Err(payload) => {
-                            // Dropping a custom panic payload could panic again.
-                            mem::forget(payload);
-                            Err(io::Error::other("IO worker panicked"))
-                        }
+                if let Err(error) = utility_qos() {
+                    let _ = ready.send(Err(error));
+                    return Ok(());
+                }
+                let _ = ready.send(Ok(()));
+                let result = match catch_unwind(AssertUnwindSafe(|| {
+                    Driver::new(&worker, executable, home, remote).run(&*callback)
+                })) {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        // Dropping a custom panic payload could panic again.
+                        mem::forget(payload);
+                        Err(io::Error::other("IO worker panicked"))
                     }
-                } else {
-                    Err(io::Error::from_raw_os_error(code))
                 };
                 {
                     // Stop accepting work and disconnect synchronous callers,
@@ -231,8 +277,7 @@ impl Runtime {
                 }
                 // On startup failure no runtime was created. Otherwise report
                 // the failure once, without retrying if the callback panics.
-                if code == 0
-                    && result.is_err()
+                if result.is_err()
                     && let Err(payload) =
                         catch_unwind(AssertUnwindSafe(|| callback(0, Event::RuntimeFailed)))
                 {
@@ -241,28 +286,59 @@ impl Runtime {
                 result
             })?;
         match started.recv() {
-            Ok(0) => Ok(Self {
+            Ok(Ok(())) => Ok(Self {
                 shared,
                 id: thread.thread().id(),
                 thread: Mutex::new(Some(thread)),
             }),
-            code => {
+            Ok(Err(error)) => {
                 let _ = thread.join();
-                Err(code.map_or_else(
-                    |_| io::Error::other("IO worker stopped"),
-                    io::Error::from_raw_os_error,
-                ))
+                Err(error)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(io::Error::other("IO worker stopped"))
             }
         }
     }
 
-    fn on_worker(&self) -> bool {
+    pub(crate) fn on_worker(&self) -> bool {
         thread::current().id() == self.id
     }
 
-    pub fn spawn(&self, spec: Spawn) -> Result<Spawned, Error> {
+    pub(crate) fn spawn(&self, spec: Spawn) -> Result<Spawned, Error> {
+        self.spawn_inner(spec, None).map_err(|error| match error {
+            SpawnError::Uncertain => Error::System,
+            SpawnError::Runtime(error) => error,
+        })
+    }
+
+    pub(crate) fn spawn_resolved(
+        &self,
+        uuid: Uuid,
+        spec: crate::agents::LaunchSpec,
+        size: Size,
+    ) -> Result<Spawned, SpawnError> {
+        self.spawn_inner(
+            Spawn {
+                argv: spec.argv,
+                cwd: spec.cwd,
+                size,
+            },
+            Some(ResolvedSpawn {
+                uuid,
+                env: spec.env,
+            }),
+        )
+    }
+
+    fn spawn_inner(
+        &self,
+        spec: Spawn,
+        resolved: Option<ResolvedSpawn>,
+    ) -> Result<Spawned, SpawnError> {
         if self.on_worker() {
-            return Err(Error::WouldBlock);
+            return Err(Error::WouldBlock.into());
         }
         if !spec.size.valid()
             || !spec.cwd.is_absolute()
@@ -276,24 +352,26 @@ impl Runtime {
                 .any(|arg| arg.as_encoded_bytes().contains(&0))
             || spec.cwd.as_os_str().as_encoded_bytes().contains(&0)
         {
-            return Err(Error::Invalid);
+            return Err(Error::Invalid.into());
         }
         let (send, recv) = mpsc::sync_channel(1);
         self.submit(|inbox| {
-            inbox.commands.push_back(Command::Spawn(spec, send));
+            inbox
+                .commands
+                .push_back(Command::Spawn(spec, resolved, send));
             Ok(())
         })?;
         recv.recv().map_err(|_| Error::Stopped)?
     }
 
-    pub fn list_sessions(&self) -> Result<(), Error> {
+    pub(crate) fn list_sessions(&self) -> Result<(), Error> {
         self.submit(|inbox| {
             inbox.commands.push_back(Command::ListSessions);
             Ok(())
         })
     }
 
-    pub fn attach(&self, uuid: Uuid, size: Size) -> Result<u64, Error> {
+    pub(crate) fn attach(&self, uuid: Uuid, size: Size) -> Result<u64, Error> {
         // SAFETY: pthread_main_np just inspects the calling thread on Darwin.
         if self.on_worker() || unsafe { libc::pthread_main_np() } != 0 {
             return Err(Error::WouldBlock);
@@ -429,11 +507,36 @@ impl Runtime {
         })
     }
 
-    pub fn close(&self, id: u64) -> Result<(), Error> {
+    pub(crate) fn close(&self, id: u64) -> Result<(), Error> {
         self.submit(|inbox| {
             inbox.render_borrows.remove(&id);
             inbox.sessions.remove(&id).ok_or(Error::Unknown)?;
             inbox.commands.push_back(Command::Close(id));
+            Ok(())
+        })
+    }
+
+    /// Close by persisted UUID without attaching or discarding final exit events.
+    pub(crate) fn close_remote(&self, uuid: Uuid) -> Result<(), Error> {
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::CloseRemote(uuid));
+            Ok(())
+        })
+    }
+
+    pub(crate) fn watch_exit(&self, uuid: Uuid, pid: libc::pid_t) -> Result<(), Error> {
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::WatchExit(uuid, pid));
+            Ok(())
+        })
+    }
+
+    /// Release a local handle without closing its process or ring.
+    pub(crate) fn release(&self, id: u64) -> Result<(), Error> {
+        self.submit(|inbox| {
+            inbox.render_borrows.remove(&id);
+            inbox.sessions.remove(&id).ok_or(Error::Unknown)?;
+            inbox.commands.push_back(Command::Release(id));
             Ok(())
         })
     }
@@ -523,7 +626,7 @@ impl Runtime {
         self.shared.queue.wake().map_err(|_| Error::System)
     }
 
-    pub fn request_stop(&self) {
+    pub(crate) fn request_stop(&self) {
         let mut inbox = self
             .shared
             .inbox
@@ -534,7 +637,7 @@ impl Runtime {
         let _ = self.shared.queue.wake();
     }
 
-    pub fn shutdown(&self) -> Result<(), Error> {
+    pub(crate) fn shutdown(&self) -> Result<(), Error> {
         if self.on_worker() {
             return Err(Error::WouldBlock);
         }

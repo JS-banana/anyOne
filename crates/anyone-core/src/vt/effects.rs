@@ -8,7 +8,7 @@ use std::{mem, ptr, slice};
 const CLIPBOARD_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ProgramStatus {
+pub struct ProgramStatus {
     pub state: u32,
     pub kind: u32,
     pub progress: i8,
@@ -17,7 +17,7 @@ pub(crate) struct ProgramStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Notification {
+pub struct Notification {
     pub title: String,
     pub body: String,
 }
