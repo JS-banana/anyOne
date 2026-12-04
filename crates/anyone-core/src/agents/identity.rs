@@ -196,9 +196,10 @@ fn cwd_matches(record: &Value, cwd: &str) -> bool {
     let Some(record) = record.as_str() else {
         return false;
     };
-    record == cwd
-        || std::fs::canonicalize(record)
-            .is_ok_and(|path| std::fs::canonicalize(cwd).is_ok_and(|cwd| path == cwd))
+    Path::new(record).is_absolute()
+        && (record == cwd
+            || std::fs::canonicalize(record)
+                .is_ok_and(|path| std::fs::canonicalize(cwd).is_ok_and(|cwd| path == cwd)))
 }
 
 fn codex_binding(path: PathBuf, cwd: Option<&str>) -> Option<VendorSession> {

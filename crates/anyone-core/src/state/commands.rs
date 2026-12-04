@@ -439,6 +439,7 @@ impl State {
         let uuid = s.uuid;
         let option = s.row.launch.option_as_alt.as_str().into();
         let spawned = spec.map_err(Error::Launch).and_then(|spec| {
+            self.sessions[index].vendor_lookup.launch_at = now().ok();
             match self
                 .runtime
                 .spawn_resolved(uuid, spec, INITIAL_SIZE, option)

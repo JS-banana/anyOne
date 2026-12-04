@@ -37,7 +37,6 @@ pub(super) struct Session {
     pub queued_launch: bool,
     pub agy_auth_grace: Option<Instant>,
     pub vendor_lookup: metadata::VendorLookup,
-    pub vendor_exit_started_at: Option<i64>,
     pub title_scan: crate::agents::TitleScan,
     pub terminal_title: Option<String>,
 }
@@ -55,7 +54,6 @@ impl Session {
             queued_launch: false,
             agy_auth_grace,
             vendor_lookup: metadata::VendorLookup::default(),
-            vendor_exit_started_at: None,
             title_scan: crate::agents::TitleScan::default(),
             terminal_title: None,
         }

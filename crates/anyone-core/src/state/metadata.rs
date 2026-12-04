@@ -13,7 +13,12 @@ const PROBE_DELAYS_MS: [u64; 4] = [200, 500, 1500, 4000];
 #[derive(Default)]
 pub(super) struct VendorLookup {
     due: BTreeSet<Instant>,
-    exited: bool,
+    pub launch_at: Option<i64>,
+    exit: Option<ExitScan>,
+}
+
+struct ExitScan {
+    started_at: Option<i64>,
 }
 
 impl Session {
@@ -90,7 +95,7 @@ impl State {
         self.sessions
             .iter()
             .filter_map(|s| {
-                if s.vendor_lookup.exited {
+                if s.vendor_lookup.exit.is_some() {
                     Some(Instant::now())
                 } else {
                     s.vendor_lookup.due.first().copied()
@@ -106,11 +111,11 @@ impl State {
         }
         for index in 0..self.sessions.len() {
             let lookup = &mut self.sessions[index].vendor_lookup;
-            let exited = std::mem::take(&mut lookup.exited);
-            if exited || lookup.due.first().is_some_and(|&due| due <= now) {
+            let exit = lookup.exit.take();
+            if exit.is_some() || lookup.due.first().is_some_and(|&due| due <= now) {
                 // One observation satisfies rounds whose deadlines coincide.
-                lookup.due.retain(|&due| due > now && !exited);
-                if let Err(error) = self.lookup_vendor(index, exited) {
+                lookup.due.retain(|&due| due > now && exit.is_none());
+                if let Err(error) = self.lookup_vendor(index, exit) {
                     self.warn(error);
                 }
             }
@@ -127,12 +132,17 @@ impl State {
         if !s.needs_vendor_lookup() || s.ended() {
             return;
         }
-        // The exit transaction clears the fingerprint. Save it for a delayed
-        // fallback if the first hydration is still in progress.
+        // A fast exit can beat the fingerprint read. Use this launch's time
+        // for the scan, including when the UUID was reused for a new process.
+        let exit = ExitScan {
+            started_at: s
+                .row
+                .pid_started_at
+                .or_else(|| s.vendor_lookup.launch_at?.checked_mul(1000)),
+        };
         if self.hydrated.is_none() {
-            s.vendor_exit_started_at = s.row.pid_started_at;
-            s.vendor_lookup.exited = true;
-        } else if let Err(error) = self.lookup_vendor(index, true) {
+            s.vendor_lookup.exit = Some(exit);
+        } else if let Err(error) = self.lookup_vendor(index, Some(exit)) {
             self.warn(error);
         }
     }
@@ -158,7 +168,7 @@ impl State {
         DataDirectories::from_environment(&environment, Path::new(&s.row.cwd))
     }
 
-    fn lookup_vendor(&mut self, index: usize, exited: bool) -> Result<(), Error> {
+    fn lookup_vendor(&mut self, index: usize, exit: Option<ExitScan>) -> Result<(), Error> {
         let Some(dirs) = self.vendor_directories(index) else {
             return Ok(());
         };
@@ -166,14 +176,10 @@ impl State {
         if !s.needs_vendor_lookup() {
             return Ok(());
         }
-        let found = if exited {
-            if s.row.pid_started_at.is_none() && s.vendor_exit_started_at.is_some() {
-                let mut row = s.row.clone();
-                row.pid_started_at = s.vendor_exit_started_at;
-                agents::scan_vendor_session(&row, &dirs)
-            } else {
-                agents::scan_vendor_session(&s.row, &dirs)
-            }
+        let found = if let Some(exit) = exit {
+            let mut row = s.row.clone();
+            row.pid_started_at = exit.started_at;
+            agents::scan_vendor_session(&row, &dirs)
         } else if matches!(
             AgentKind::parse(&s.row.agent_kind),
             Some(AgentKind::Claude | AgentKind::Pi)
