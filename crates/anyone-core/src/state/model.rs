@@ -31,6 +31,7 @@ pub(super) struct Session {
     pub uuid: Uuid,
     pub row: store::Session,
     pub core_id: Option<u64>,
+    pub replaying: bool,
     pub remote: Option<Size>,
     pub visible: bool,
     pub displaced: bool,
@@ -48,6 +49,7 @@ impl Session {
             uuid,
             row,
             core_id: None,
+            replaying: false,
             remote: None,
             visible: false,
             displaced: false,
@@ -180,6 +182,9 @@ impl State {
         self.list_sessions();
         let mut deferred = VecDeque::new();
         while !self.mailbox.is_stopped() {
+            if !self.inventory.listing {
+                self.attach_background();
+            }
             if !self.inventory.listing
                 && self
                     .recovery_deadline()
@@ -282,6 +287,7 @@ impl State {
                         && !session.row.closing
                     {
                         session.displaced = true;
+                        session.replaying = false;
                         self.push.pending = true;
                         if let Some(pid) = session.row.pid {
                             let _ = self.runtime.watch_exit(session.uuid, pid as i32);
@@ -318,6 +324,9 @@ impl State {
         let Some(index) = self.sessions.iter().position(|s| s.core_id == Some(id)) else {
             return Ok(());
         };
+        if summary.replay_baseline || summary.io_error || summary.exit.is_some() {
+            self.sessions[index].replaying = false;
+        }
         if summary.io_error {
             // A lost transport is not a process exit.
             let _ = self.runtime.release(id);

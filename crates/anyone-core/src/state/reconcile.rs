@@ -28,6 +28,7 @@ pub(super) struct Inventory {
     ending: HashSet<Uuid>,
     orphan_rechecks: HashMap<Uuid, u8>,
     adopting: HashSet<Uuid>,
+    attach_queue: VecDeque<Uuid>,
 }
 
 pub(super) enum GitJob {
@@ -41,6 +42,31 @@ pub(super) enum GitJob {
 }
 
 impl State {
+    fn queue_background_attach(&mut self, index: usize) {
+        let s = &self.sessions[index];
+        if s.should_attach() && !self.inventory.attach_queue.contains(&s.uuid) {
+            self.inventory.attach_queue.push_back(s.uuid);
+        }
+    }
+
+    pub(super) fn attach_background(&mut self) {
+        if self.inventory.attach_queue.is_empty() || self.sessions.iter().any(|s| s.replaying) {
+            return;
+        }
+        while let Some(uuid) = self.inventory.attach_queue.pop_front() {
+            let Ok(index) = self.index(uuid) else {
+                continue;
+            };
+            if !self.sessions[index].should_attach() {
+                continue;
+            }
+            match self.attach(index) {
+                Ok(()) => break,
+                Err(error) => self.warn(error),
+            }
+        }
+    }
+
     pub(super) fn list_sessions(&mut self) {
         self.inventory.due = None;
         if self.inventory.listing {
@@ -195,6 +221,7 @@ impl State {
                     .watch_exit(uuid, remote.pid)
                     .map_err(Error::Runtime)?;
             }
+            self.queue_background_attach(index);
         }
         Ok(())
     }
@@ -229,6 +256,7 @@ impl State {
             if let Some(id) = s.core_id.take() {
                 let _ = self.runtime.release(id);
             }
+            s.replaying = false;
             s.displaced = false;
             self.stop_vendor_lookup(index);
         }
@@ -342,10 +370,21 @@ impl State {
             self.runtime
                 .watch_exit(remote.uuid, remote.pid)
                 .map_err(Error::Runtime)?;
+            self.queue_background_attach(self.sessions.len() - 1);
             Ok(())
         })();
         if let Err(error) = adoption {
             self.warn(error);
         }
+    }
+}
+
+impl Session {
+    fn should_attach(&self) -> bool {
+        self.remote.is_some()
+            && self.core_id.is_none()
+            && !self.row.closing
+            && !self.displaced
+            && !self.ended()
     }
 }

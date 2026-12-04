@@ -351,8 +351,8 @@ extension PTYSessionTests {
       let (first, second) = endpoints
       let test: Result<Void, any Error>
       do {
-        try await until { workspace.snapshot?.sessions.count == 2 }
-        #expect(workspace.snapshot?.sessions.first { $0.id == first }?.coreID == nil)
+        try await until { workspace.snapshot?.sessions.filter { $0.coreID != nil }.count == 2 }
+        #expect(workspace.snapshot?.sessions.allSatisfy { !$0.visible } == true)
         #expect(workspace.snapshot?.projects.first?.name == "项目")
         #expect(try await submit(.setAppActive(true), to: workspace) == .done)
         #expect(workspace.snapshot?.appActive == true)
@@ -558,7 +558,7 @@ extension PTYSessionTests {
   }
 
   @Test(arguments: [true, false])
-  @MainActor func reselectingAfterDisconnectRebindsWithEitherEventOrder(
+  @MainActor func reconnectRebindsWithEitherEventOrder(
     noticeFirst: Bool
   ) async throws {
     try await withWorkspaceWindow { window, workspace, project, preset, _ in
@@ -590,20 +590,19 @@ extension PTYSessionTests {
         .appending(path: "run/anyoned.sock")
       let severed = await onUtility { Self.disconnectFixtureSocket(at: socket) }
       try #require(severed)
+      try await until { delayedNotice != nil }
       try await until {
-        guard let session = window.selectedSession else { return false }
-        return session.lifecycle == AnyoneReady.rawValue && session.coreID == nil
-          && view.inputSession == nil && delayedNotice != nil
+        guard let session = window.selectedSession, let coreID = session.coreID else {
+          return false
+        }
+        return session.lifecycle == AnyoneReady.rawValue && coreID != oldID
+          && view.inputSession?.id == coreID && view.hasUsableWorkspaceBinding
       }
-      #expect(view.sessionNotice == .disconnected)
       let content = try #require(window.window.contentView)
-      #expect(visibleLabels(in: content).contains(TerminalNotice.disconnected.rawValue))
       if !noticeFirst, let delayedNotice {
         forward?(delayedNotice)
-        #expect(view.sessionNotice == .disconnected)
       }
 
-      window.selectSession(id)
       let newID = try await waitForBinding(id, view: view, workspace: workspace)
       #expect(newID != oldID)
       #expect(view.hasUsableWorkspaceBinding && view.sessionNotice == nil)

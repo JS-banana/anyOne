@@ -283,7 +283,7 @@ fn keys_text_and_paste_each_mark_user_input() {
 }
 
 #[test]
-fn hot_attach_uses_history_as_baseline_and_reports_live_changes_without_new_input() {
+fn reopening_observes_unselected_completion_and_releases_prevent_sleep() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
     script(
@@ -293,7 +293,9 @@ fn hot_attach_uses_history_as_baseline_and_reports_live_changes_without_new_inpu
         while [ ! -e "$HOME/history" ]; do /bin/sleep .01; done
         printf '\033]7501;state=done:app=codex\007\033]777;notify;history;ignored\007'
         while [ ! -e "$HOME/live" ]; do /bin/sleep .01; done
-        printf '\033]7501;state=working:app=codex\007\033]7501;state=idle:app=codex\007'
+        printf '\033]7501;state=working:app=codex\007'
+        while [ ! -e "$HOME/done" ]; do /bin/sleep .01; done
+        printf '\033]7501;state=done:app=codex\007'
         exec /bin/sleep 60
     "#,
     );
@@ -307,8 +309,8 @@ fn hot_attach_uses_history_as_baseline_and_reports_live_changes_without_new_inpu
     fs::write(f.home.join("history"), b"").unwrap();
     eventually(|| remote_list(&f.home)[0].tail > tail);
     let mut client = f.open();
-    status_after(&mut client, uuid, 0, Lifecycle::Running);
-    let id = select(&mut client, uuid);
+    let (snapshot, ..) = client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
+    let id = session(&snapshot, uuid).unwrap().core_id.unwrap();
     client.wait(|event| {
         matches!(event, Seen::ProgramReport {
         id: core, state: Some((2, _)), replay: true, had_input: true
@@ -318,9 +320,16 @@ fn hot_attach_uses_history_as_baseline_and_reports_live_changes_without_new_inpu
     assert!(!ready.unread);
     assert_no_notices(&mut client);
     fs::write(f.home.join("live"), b"").unwrap();
+    let (active, running) =
+        status_after(&mut client, uuid, ready.last_active_at, Lifecycle::Running);
+    assert!(active.prevent_sleep);
+    assert!(active.focused.is_none() && !running.visible);
+    fs::write(f.home.join("done"), b"").unwrap();
     notice(&mut client, uuid, "codex · 已完成");
-    let (_, live) = status_after(&mut client, uuid, ready.last_active_at, Lifecycle::Ready);
+    let (finished, live) =
+        status_after(&mut client, uuid, running.last_active_at, Lifecycle::Ready);
     assert!(live.unread);
+    assert!(!finished.prevent_sleep && finished.running_count == 0);
     assert_no_notices(&mut client);
 }
 

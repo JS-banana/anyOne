@@ -77,13 +77,11 @@ fn codex_probes_on_launch_running_and_attach() {
             }
             "attach" => {
                 drop(client);
-                client = f.open();
-                client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_none()));
                 fs::write(f.home.join("open"), b"").unwrap();
                 eventually(|| remote_list(&f.home)[0].tail > 0);
                 assert_eq!(binding(&f.home, uuid), (None, None));
-                let request = client.workspace.focus(uuid).unwrap();
-                assert_eq!(client.result(request).unwrap(), Outcome::Done);
+                client = f.open();
+                client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
             }
             _ => (),
         }

@@ -610,7 +610,7 @@ fn set_extra_env(home: &Path) {
 }
 
 #[test]
-fn persists_fingerprint_and_restarts_without_attaching_then_replays_on_focus() {
+fn persists_fingerprint_and_reopens_invisibly_without_idle_polling() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
     f.warm();
@@ -634,16 +634,17 @@ fn persists_fingerprint_and_restarts_without_attaching_then_replays_on_focus() {
 
     // Use the warmed cache without starting a refresh that could race sampling.
     let mut client = Client::open_inner(&f.home, None, None);
-    let (reopened, _, state_thread) =
-        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Starting));
-    assert!(session(&reopened, uuid).unwrap().core_id.is_none());
+    let (reopened, _, state_thread) = client.snapshot(|s| {
+        session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Starting && s.core_id.is_some())
+    });
+    assert!(!session(&reopened, uuid).unwrap().visible);
     assert_eq!(remote_list(&f.home)[0].pid, bound.pid.unwrap() as i32);
-    // Not even a passive session needs periodic mailbox polling.
+    client.wait(|event| matches!(event, Seen::VendorRoundDrained(id) if *id == uuid));
+    // After the finite probes an invisible attachment needs no idle polling.
     let cpu = thread_cpu_micros(state_thread);
     thread::sleep(Duration::from_millis(500));
     let idle = thread_cpu_micros(state_thread) - cpu;
-    println!("unattached agent, state thread idle for 500ms: {idle} µs CPU");
-    // Reopening can leave a one-off wakeup inside the sampling window.
+    println!("invisible agent, state thread idle for 500ms: {idle} µs CPU");
     assert!(idle < 200, "state thread used {idle} µs CPU in 500ms");
 
     let focus = client.workspace.focus(uuid).unwrap();

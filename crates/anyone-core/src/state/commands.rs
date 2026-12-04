@@ -597,6 +597,8 @@ impl State {
                     }
                 };
                 s.core_id = Some(id);
+                s.replaying = true;
+                self.push.pending = true;
                 s.schedule_vendor_lookup(Instant::now());
                 if s.visible {
                     self.runtime.visible(id, true).map_err(Error::Runtime)?;

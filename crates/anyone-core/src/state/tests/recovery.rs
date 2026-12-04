@@ -538,6 +538,35 @@ fn submitted_spawn_losing_reply_stays_starting_until_list_proves_the_outcome() {
             let mut conn = accepted(reconnect, protocol::VERSION, u32::from(exists));
             after_check.recv_timeout(WAIT).unwrap();
             list(&mut conn, exists.then(|| live(uuid)).into_iter().collect());
+            if exists {
+                let Request::Attach {
+                    request_id,
+                    uuid: attached,
+                    ..
+                } = request(&mut conn).unwrap()
+                else {
+                    panic!("expected automatic attach");
+                };
+                assert_eq!(uuid, attached);
+                reply(
+                    &mut conn,
+                    Wire::Attached {
+                        request_id,
+                        uuid,
+                        pid: std::process::id() as i32,
+                        size: SIZE,
+                        start: 0,
+                        end: 0,
+                        truncated: false,
+                        restore: vec![],
+                        exit: None,
+                    },
+                );
+                while let Some(request) = request(&mut conn) {
+                    assert!(matches!(request, Request::Restore { .. }));
+                }
+                return;
+            }
             assert!(request(&mut conn).is_none());
         });
         let mut client = f.open();
@@ -557,14 +586,16 @@ fn submitted_spawn_losing_reply_stays_starting_until_list_proves_the_outcome() {
             Lifecycle::Exited
         };
         let (s, ..) = client.snapshot(|s| {
-            session(s, uuid).is_some_and(|s| s.lifecycle == want && s.pid.is_some() == exists)
+            session(s, uuid).is_some_and(|s| {
+                s.lifecycle == want && s.pid.is_some() == exists && s.core_id.is_some() == exists
+            })
         });
         let record = row(&f.home, uuid);
         assert_eq!(record.state, want.as_str());
         assert_eq!(record.error.is_some(), !exists);
         assert_eq!(record.started.is_some(), exists);
         assert_eq!(record.pid, exists.then_some(std::process::id()));
-        assert!(session(&s, uuid).unwrap().core_id.is_none());
+        assert!(!session(&s, uuid).unwrap().visible);
         drop(client);
         peer.join().unwrap();
     }

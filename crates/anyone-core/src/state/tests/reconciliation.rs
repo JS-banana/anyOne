@@ -2,9 +2,10 @@ use super::*;
 
 pub(super) fn insert_missing(home: &Path, cwd: &Path, state: &str) -> Uuid {
     let (mut store, _) = store::Store::open_at(home).unwrap();
+    let uuid = io::new_uuid().unwrap();
     let project = store
         .insert_project(&store::ProjectFields {
-            key: "missing".into(),
+            key: format!("missing-{}", model::uuid_text(&uuid)),
             name: "Missing".into(),
             root_path: cwd.to_str().unwrap().into(),
             git_common_dir: None,
@@ -12,7 +13,6 @@ pub(super) fn insert_missing(home: &Path, cwd: &Path, state: &str) -> Uuid {
             created_at: 1,
         })
         .unwrap();
-    let uuid = io::new_uuid().unwrap();
     crate::state::commands::insert_session(
         &mut store,
         uuid,
@@ -34,6 +34,168 @@ pub(super) fn insert_missing(home: &Path, cwd: &Path, state: &str) -> Uuid {
         )
         .unwrap();
     uuid
+}
+
+#[test]
+fn background_attaches_wait_for_the_previous_replay_end() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let a = insert_missing(&f.home, &f.project, "Starting");
+    let b = insert_missing(&f.home, &f.project, "Starting");
+    let listener = bind(&f.home);
+    let (advance, first_replayed) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut connection = accepted(listener, protocol::VERSION, 2);
+        let pid = std::process::id() as i32;
+        let remote = |uuid| Remote {
+            uuid,
+            pid,
+            size: SIZE,
+            head: 0,
+            tail: 1,
+            exit: None,
+            group_alive: true,
+        };
+        list(&mut connection, vec![remote(a), remote(b)]);
+        let mut attached = Vec::new();
+        for _ in 0..2 {
+            let (uuid, request_id) = loop {
+                match request(&mut connection).unwrap() {
+                    Request::Attach {
+                        uuid, request_id, ..
+                    } => break (uuid, request_id),
+                    Request::Restore { .. } => (),
+                    other => panic!("unexpected request {other:?}"),
+                }
+            };
+            attached.push(uuid);
+            reply(
+                &mut connection,
+                Wire::Attached {
+                    uuid,
+                    request_id,
+                    pid,
+                    size: SIZE,
+                    start: 0,
+                    end: 1,
+                    truncated: false,
+                    restore: Vec::new(),
+                    exit: None,
+                },
+            );
+            if attached.len() == 1 {
+                first_replayed.recv_timeout(WAIT).unwrap();
+                connection.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    connection.read(&mut [0]).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                connection.set_nonblocking(false).unwrap();
+            }
+            reply(
+                &mut connection,
+                Wire::Output {
+                    uuid,
+                    offset: 0,
+                    bytes: b"x".to_vec(),
+                },
+            );
+        }
+        assert!(attached.contains(&a) && attached.contains(&b));
+        while let Some(request) = request(&mut connection) {
+            assert!(matches!(request, Request::Restore { .. }));
+        }
+    });
+    let mut client = f.open();
+    let count = |s: &WorkspaceSnapshot| s.sessions.iter().filter(|s| s.core_id.is_some()).count();
+    client.snapshot(|s| count(s) == 1);
+    let fence = client.workspace.set_app_active(true).unwrap();
+    assert_eq!(client.result(fence).unwrap(), Outcome::Done);
+    advance.send(()).unwrap();
+    client.snapshot(|s| count(s) == 2);
+    for _ in 0..2 {
+        client.wait(|event| matches!(event, Seen::ProgramReport { replay: true, .. }));
+    }
+    drop(client);
+    wire.join().unwrap();
+}
+
+#[test]
+fn reopening_ten_sessions_reports_replay_time_and_footprint() {
+    let daemon = crate::io::test_support::RealDaemon::new();
+    let f = Fixture::new(daemon.home());
+    script(
+        &f.bin.join("codex"),
+        r#"
+        printf '\033]7501;state=idle:app=codex\007'
+        /usr/bin/awk 'BEGIN { for (i = 0; i < 128; i++) printf "%127s\n", "history" }'
+        exec /bin/sleep 60
+    "#,
+    );
+    f.warm();
+    let open = || Client::open_inner(&f.home, None, Some(daemon.executable().into()));
+    let mut initial = open();
+    let project = initial.project(&f.project);
+    for _ in 0..10 {
+        initial.launch(&f.project, project, 2);
+    }
+    eventually(|| remote_list(&f.home).iter().all(|s| s.tail >= 16_384));
+    drop(initial);
+    fn bytes() -> u64 {
+        let mut usage = MaybeUninit::<libc::rusage_info_v4>::uninit();
+        // SAFETY: RUSAGE_INFO_V4 selects this writable struct for our own PID.
+        let result = unsafe {
+            libc::proc_pid_rusage(
+                std::process::id() as i32,
+                libc::RUSAGE_INFO_V4,
+                usage.as_mut_ptr().cast(),
+            )
+        };
+        assert_eq!(result, 0);
+        // SAFETY: success initialized the resource record.
+        unsafe { usage.assume_init().ri_phys_footprint }
+    }
+    let before = bytes();
+    let start = Instant::now();
+    let mut reopened = open();
+    let mut ids = std::collections::HashSet::new();
+    let mut peak = before;
+    for _ in 0..10 {
+        let Seen::ProgramReport { id, .. } = reopened.wait(|event| {
+            matches!(
+                event,
+                Seen::ProgramReport {
+                    replay: true,
+                    state: Some((0, _)),
+                    ..
+                }
+            )
+        }) else {
+            unreachable!()
+        };
+        assert!(ids.insert(id));
+        peak = peak.max(bytes());
+    }
+    eprintln!(
+        "ten invisible replays: {:?}, footprint {:.2} -> {:.2} MiB (delta {:.2} MiB)",
+        start.elapsed(),
+        before as f64 / 1048576.0,
+        peak as f64 / 1048576.0,
+        peak.saturating_sub(before) as f64 / 1048576.0
+    );
+    let (s, ..) =
+        reopened.snapshot(|s| s.sessions.iter().filter(|s| s.core_id.is_some()).count() == 10);
+    assert!(
+        s.sessions
+            .iter()
+            .all(|s| !s.visible && s.lifecycle == Lifecycle::Ready)
+    );
+    assert!(
+        !reopened
+            .queued
+            .iter()
+            .any(|event| matches!(event, Seen::Dirty(..)))
+    );
 }
 
 #[test]
@@ -62,9 +224,11 @@ fn startup_binds_fingerprint_for_a_spawned_but_uncommitted_start() {
 
     let mut client = f.open();
     let (snapshot, ..) = client.snapshot(|s| {
-        session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Starting && s.pid.is_some())
+        session(s, uuid).is_some_and(|s| {
+            s.lifecycle == Lifecycle::Starting && s.pid.is_some() && s.core_id.is_some()
+        })
     });
-    assert!(session(&snapshot, uuid).unwrap().core_id.is_none());
+    assert!(!session(&snapshot, uuid).unwrap().visible);
     let bound = row(&f.home, uuid);
     assert_eq!(bound.pid, Some(spawned.pid as u32));
     assert_eq!(bound.started, Some(started));
@@ -128,7 +292,7 @@ fn startup_repairs_closing_marks_absent_live_dormant_and_keeps_exited_rings() {
     let (snapshot, _, _) =
         reopened.snapshot(|s| session(s, exited).is_some_and(|s| s.last_exit_code == Some(23)));
     assert!(session(&snapshot, exited).unwrap().core_id.is_none());
-    assert!(session(&snapshot, passive).unwrap().core_id.is_none());
+    assert!(!session(&snapshot, passive).unwrap().visible);
     assert_eq!(
         session(&snapshot, missing).unwrap().lifecycle,
         Lifecycle::Dormant
@@ -158,7 +322,7 @@ fn startup_repairs_closing_marks_absent_live_dormant_and_keeps_exited_rings() {
     fs::write(f.home.join("post-exit"), b"").unwrap();
     let (snapshot, _, _) =
         reopened.snapshot(|s| session(s, passive).is_some_and(|s| s.last_exit_code == Some(24)));
-    assert!(session(&snapshot, passive).unwrap().core_id.is_none());
+    assert!(session(&snapshot, passive).unwrap().core_id.is_some());
     assert!(remote_list(&f.home).iter().any(|r| r.uuid == passive));
     let close_exit = reopened.workspace.close_session(passive).unwrap();
     reopened.result(close_exit).unwrap();
@@ -258,8 +422,11 @@ fn adopts_live_worktree_sessions_after_the_database_is_lost_or_rebuilt() {
                     .starts_with("anyone.db.corrupt.")
             }));
         }
-        let (snapshot, _, _) =
-            reopened.snapshot(|s| session(s, uuid).is_some() && session(s, shell).is_some());
+        let (snapshot, _, _) = reopened.snapshot(|s| {
+            [uuid, shell]
+                .into_iter()
+                .all(|id| session(s, id).is_some_and(|s| s.core_id.is_some()))
+        });
         assert_eq!(snapshot.projects.len(), 1);
         assert_eq!(session(&snapshot, shell).unwrap().agent_kind, "shell");
         assert_eq!(
@@ -282,7 +449,7 @@ fn adopts_live_worktree_sessions_after_the_database_is_lost_or_rebuilt() {
             .find(|p| p.agent_kind == "agy" && p.is_default)
             .unwrap();
         assert_eq!(adopted.lifecycle, Lifecycle::Starting);
-        assert!(adopted.core_id.is_none());
+        assert!(!adopted.visible);
         assert_eq!(adopted.pid, Some(pid as u32));
         assert_eq!(
             adopted.pid_started_at,
