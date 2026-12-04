@@ -94,6 +94,10 @@ impl Descendants {
                 self.groups.entry(pgid).or_default().push(process.identity);
             }
         }
+        self.signal_tracked_groups(signal);
+    }
+
+    fn signal_tracked_groups(&mut self, signal: libc::c_int) {
         self.groups.retain(|&pgid, members| {
             // Check again immediately before kill: the scan can be stale.
             has_member(pgid, members) && signal_process_group(pgid, signal)
@@ -175,4 +179,48 @@ fn has_member(pgid: pid_t, members: &[Identity]) -> bool {
     members.iter().any(|member| {
         Process::read(member.pid).is_some_and(|now| now.identity == *member && now.pgid == pgid)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+
+    struct Sleep(Child);
+
+    impl Drop for Sleep {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn a_reused_pid_does_not_authorize_a_group_signal() {
+        let mut child = Sleep(
+            Command::new("/bin/sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id() as pid_t;
+        let current = Process::read(pid).unwrap();
+        assert_eq!(current.pgid, pid);
+        let mut stale = current.identity;
+        stale.started_at.1 ^= 1;
+        let mut descendants = Descendants::default();
+        descendants.groups.insert(pid, vec![stale]);
+        descendants.signal_tracked_groups(libc::SIGKILL);
+        assert!(!descendants.has_groups());
+        assert!(child.0.try_wait().unwrap().is_none());
+        drop(child);
+        // SAFETY: signal 0 probes only the PID of the reaped test child.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
 }

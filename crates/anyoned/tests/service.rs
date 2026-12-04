@@ -2,6 +2,8 @@
 mod backpressure;
 #[path = "service/bench.rs"]
 mod bench;
+#[path = "service/descendants.rs"]
+mod descendants;
 #[path = "service/lifecycle.rs"]
 mod lifecycle;
 #[path = "service/support.rs"]

@@ -1,4 +1,131 @@
+use super::descendants::Process;
 use super::*;
+
+fn shell(script: &str, cwd: &Path) -> Pty {
+    let command =
+        SpawnCommand::prepare(&["/bin/sh".into(), "-c".into(), script.into()], cwd).unwrap();
+    Pty::spawn(
+        command,
+        Size {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        &[],
+    )
+    .unwrap()
+}
+
+fn eventually<T>(mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "test process did not reach the expected state"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn assert_pid_gone(pid: libc::pid_t) {
+    eventually(|| {
+        // SAFETY: signal zero only checks the recorded test PID.
+        let rc = unsafe { libc::kill(pid, 0) };
+        (rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)).then_some(())
+    });
+}
+
+struct DetachedProcess(Process);
+
+impl Drop for DetachedProcess {
+    fn drop(&mut self) {
+        let pid = self.0.identity.pid;
+        if Process::read(pid).is_some_and(|current| current.identity == self.0.identity) {
+            // SAFETY: this is the original test process, as confirmed above.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+#[test]
+fn emergency_drop_kills_detached_children() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let marker = home.path().join("detached.pid");
+    let pty = shell(
+        r#"
+        /usr/bin/perl -MPOSIX -e '
+            POSIX::setsid() >= 0 or die "setsid: $!";
+            $SIG{HUP} = $SIG{TERM} = "IGNORE";
+            open my $file, ">", "detached.pid" or die "open: $!";
+            print {$file} "$$\n";
+            close $file or die "close: $!";
+            exec "/bin/sleep", 60 or die "exec: $!";
+        ' </dev/null >/dev/null 2>&1 & wait
+    "#,
+        home.path(),
+    );
+    let root = pty.pid();
+    let child = DetachedProcess(eventually(|| {
+        let pid = std::fs::read_to_string(&marker).ok()?.trim().parse().ok()?;
+        Process::read(pid)
+    }));
+    let pid = child.0.identity.pid;
+    assert_eq!(child.0.pgid, pid);
+    // No close request has taken a snapshot before this emergency drop.
+    drop(pty);
+    assert_pid_gone(root);
+    assert_pid_gone(pid);
+}
+
+#[test]
+#[ignore = "manual libproc latency measurement"]
+fn measure_descendant_scan_latency() {
+    let mut pty = shell(
+        r#"
+        i=0
+        while [ "$i" -lt 24 ]; do
+            /bin/sh -c '/bin/sleep 60 & wait' &
+            i=$((i+1))
+        done
+        wait
+    "#,
+        Path::new("/tmp"),
+    );
+    let root = pty.pid();
+    let pids = eventually(|| {
+        let processes = Descendants::default().refresh(Some(root));
+        (processes.len() == 48).then_some(processes.into_keys().collect::<Vec<_>>())
+    });
+    let mut initial = Vec::new();
+    let mut refresh = Vec::new();
+    for _ in 0..200 {
+        let mut descendants = Descendants::default();
+        let start = Instant::now();
+        let first = descendants.refresh(Some(root));
+        initial.push(start.elapsed());
+        let start = Instant::now();
+        let next = descendants.refresh(Some(root));
+        refresh.push(start.elapsed());
+        assert_eq!((first.len(), next.len()), (48, 48));
+    }
+    for (name, mut samples) in [("initial", initial), ("refresh", refresh)] {
+        samples.sort_unstable();
+        eprintln!(
+            "{name} scan, 48 descendants, 200 samples: median {:?}, p95 {:?}, max {:?}",
+            samples[100], samples[189], samples[199]
+        );
+    }
+    pty.signal_close(libc::SIGKILL);
+    drop(pty);
+    assert_pid_gone(root);
+    for pid in pids {
+        assert_pid_gone(pid);
+    }
+}
 
 #[test]
 fn close_escalates_even_after_root_exits() {
