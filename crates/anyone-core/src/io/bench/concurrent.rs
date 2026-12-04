@@ -238,6 +238,7 @@ fn bench_memory() {
 #[ignore = "release concurrent PTY CPU benchmark through anyoned"]
 fn bench_streaming_cpu() {
     use AnyoneRenderResult::{AnyoneDrawn, AnyoneUnchanged};
+    use anyoned::bench_stats;
     let daemon = RealDaemon::new();
     const WINDOW: u64 = 10;
     const FRAME_HZ: u32 = 60;
@@ -270,6 +271,9 @@ fn bench_streaming_cpu() {
     rt.reset_glyphs(128, 32);
     let mut cells = vec![MaybeUninit::uninit(); 200 * 50];
     let daemon_pid = daemon.pid();
+    if bench_stats::ENABLED {
+        std::fs::write(daemon.home().join(bench_stats::WINDOW), WINDOW.to_string()).unwrap();
+    }
     let start = schedule(&rt, &ids);
     let end = start + Duration::from_secs(WINDOW);
     sleep_until(start);
@@ -314,4 +318,18 @@ fn bench_streaming_cpu() {
         100.0 * worker_used / wall
     );
     rt.shutdown().unwrap();
+    if bench_stats::ENABLED {
+        println!(
+            "core counters (includes setup and teardown):\n{}",
+            bench_stats::report(wall)
+        );
+        let report = daemon.home().join(bench_stats::FILE);
+        // SAFETY: this is the daemon started in our exclusive temporary home.
+        assert_eq!(unsafe { libc::kill(daemon_pid, libc::SIGTERM) }, 0);
+        crate::io::test_support::eventually(|| report.is_file());
+        println!(
+            "daemon counters (includes setup and teardown):\n{}",
+            std::fs::read_to_string(report).unwrap()
+        );
+    }
 }

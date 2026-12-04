@@ -4,6 +4,7 @@ mod tests;
 
 use super::{Message, Request, protocol};
 use crate::io::kqueue::{Queue, event};
+use anyoned::bench_stats;
 use protocol::{MAX_DATA, Uuid};
 use std::{
     collections::{HashMap, VecDeque},
@@ -282,7 +283,9 @@ impl Socket {
                 break;
             }
             let end = self.sending.len().min(self.sent + budget);
-            match self.stream.write(&self.sending[self.sent..end]) {
+            let result = self.stream.write(&self.sending[self.sent..end]);
+            bench_stats::SOCKET_WRITE.record(result.as_ref().map_or(-1, |&n| n as isize));
+            match result {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => {
                     self.sent += n;
@@ -392,7 +395,9 @@ impl Receive {
     fn read(&mut self, stream: &mut UnixStream, ready: bool) -> io::Result<Vec<Message>> {
         if ready && self.pos == self.end && self.deferred.is_none() {
             loop {
-                match stream.read(&mut self.buf) {
+                let result = stream.read(&mut self.buf);
+                bench_stats::SOCKET_READ.record(result.as_ref().map_or(-1, |&n| n as isize));
+                match result {
                     Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                     Ok(n) => {
                         self.pos = 0;
@@ -444,6 +449,11 @@ impl Receive {
             return Ok(None);
         }
         let message = Message::decode(&self.frame);
+        if bench_stats::ENABLED
+            && let Ok(Message::Output { bytes, .. }) = &message
+        {
+            bench_stats::OUTPUT.record(bytes.len() as isize);
+        }
         self.frame.clear();
         self.frame_end = 0;
         message.map(Some)

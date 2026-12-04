@@ -433,6 +433,7 @@ fn read(master: RawFd, buf: &mut [u8]) -> io::Result<(usize, bool, bool)> {
         let remaining = &mut buf[total..];
         // SAFETY: live nonblocking master and writable memory up to remaining.len().
         let n = unsafe { libc::read(master, remaining.as_mut_ptr().cast(), remaining.len()) };
+        crate::bench_stats::PTY_READ.record(n);
         if n > 0 {
             total += n as usize;
         } else if n == 0 {

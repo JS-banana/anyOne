@@ -1,4 +1,6 @@
 //! Thin Darwin PTY host and its local wire protocol.
+#[doc(hidden)]
+pub mod bench_stats;
 pub mod protocol;
 pub mod pty;
 pub mod ring;

@@ -89,7 +89,11 @@ impl Client {
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        retry(|| self.socket.read(buf))
+        retry(|| {
+            let result = self.socket.read(buf);
+            crate::bench_stats::SOCKET_READ.record(result.as_ref().map_or(-1, |&n| n as isize));
+            result
+        })
     }
 
     pub fn attach(&mut self, uuid: Uuid, next: u64) {
@@ -208,6 +212,7 @@ impl Client {
                     return false;
                 }
                 cursor.next += (a.len() + b.len()) as u64;
+                crate::bench_stats::OUTPUT.record((a.len() + b.len()) as isize);
                 self.in_flight = Some((cursor.uuid, false));
                 true
             } else if let Some(exit) = s.exit.filter(|_| !cursor.exit_sent) {
@@ -244,7 +249,11 @@ fn write(
     while *pos < bytes.len() && *budget > 0 {
         // The loop starts with pos < len, and clamps end to the same frame.
         let end = bytes.len().min(pos.saturating_add(*budget));
-        match retry(|| socket.write(&bytes[*pos..end])) {
+        match retry(|| {
+            let result = socket.write(&bytes[*pos..end]);
+            crate::bench_stats::SOCKET_WRITE.record(result.as_ref().map_or(-1, |&n| n as isize));
+            result
+        }) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => {
                 *pos += n;
