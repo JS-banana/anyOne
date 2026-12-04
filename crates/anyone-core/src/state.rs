@@ -111,6 +111,12 @@ enum Message {
     Remote(io::RemoteEvent),
 }
 
+impl Message {
+    fn is_focus(&self) -> bool {
+        matches!(self, Self::Command(_, Action::Focus(..)))
+    }
+}
+
 #[derive(Default)]
 struct Inbox {
     queue: VecDeque<Message>,
@@ -153,6 +159,15 @@ impl Mailbox {
                 self.ready.wait(inbox).unwrap()
             };
         }
+    }
+
+    fn has_pending_focus(&self) -> bool {
+        self.inbox
+            .lock()
+            .unwrap()
+            .queue
+            .iter()
+            .any(Message::is_focus)
     }
 
     fn is_stopped(&self) -> bool {

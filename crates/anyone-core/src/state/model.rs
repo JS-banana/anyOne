@@ -202,7 +202,10 @@ impl State {
         self.list_sessions();
         let mut deferred = VecDeque::new();
         while !self.mailbox.is_stopped() {
-            self.tick_attach();
+            // Honor selections received during List before filling an idle slot.
+            let allow_attach = !self.attachments.has_work()
+                || !(deferred.iter().any(Message::is_focus) || self.mailbox.has_pending_focus());
+            self.tick_attach(allow_attach);
             if !self.inventory.listing
                 && self
                     .auth_deadline()
@@ -241,7 +244,7 @@ impl State {
                 .deadline()
                 .into_iter()
                 .chain(self.inventory.due.filter(|_| !self.inventory.listing))
-                .chain(self.attach_deadline())
+                .chain(self.attach_deadline(allow_attach))
                 .chain(
                     (!self.inventory.listing)
                         .then(|| self.auth_deadline())

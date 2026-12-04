@@ -15,6 +15,12 @@ pub(super) struct Attachments {
     ticket: u64,
 }
 
+impl Attachments {
+    pub(super) fn has_work(&self) -> bool {
+        self.active.is_some() || !self.queue.is_empty()
+    }
+}
+
 struct Queued {
     uuid: Uuid,
     attempts: u8,
@@ -84,17 +90,17 @@ impl State {
         }
     }
 
-    pub(super) fn attach_deadline(&self) -> Option<Instant> {
+    pub(super) fn attach_deadline(&self, allow_start: bool) -> Option<Instant> {
         if let Some(active) = &self.attachments.active {
             Some(active.deadline)
-        } else if !self.inventory.listing {
+        } else if allow_start && !self.inventory.listing {
             self.attachments.queue.iter().map(|job| job.ready).min()
         } else {
             None
         }
     }
 
-    pub(super) fn tick_attach(&mut self) {
+    pub(super) fn tick_attach(&mut self, allow_start: bool) {
         let now = Instant::now();
         if self
             .attachments
@@ -104,7 +110,7 @@ impl State {
         {
             self.finish_attach(Err(RuntimeError::System), true);
         }
-        if self.inventory.listing || self.attachments.active.is_some() {
+        if !allow_start || self.inventory.listing || self.attachments.active.is_some() {
             return;
         }
         while let Some((position, _)) = self

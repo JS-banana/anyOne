@@ -952,3 +952,35 @@ fn close_waits_for_the_queued_session_exit_subscription_and_keeps_the_exit_code(
     drop(client);
     wire.join().unwrap();
 }
+
+#[test]
+fn the_latest_focus_during_list_gets_the_first_replay_slot() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let a = insert_missing(&f.home, &f.project, "Starting");
+    let b = insert_missing(&f.home, &f.project, "Starting");
+    let listener = bind(&f.home);
+    let (continue_list, selected) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 2);
+        selected.recv_timeout(WAIT).unwrap();
+        list(&mut conn, vec![mock_live(a, 0), mock_live(b, 0)]);
+        for want in [a, b] {
+            let (request_id, uuid) = attachment(&mut conn);
+            assert_eq!(uuid, want);
+            attached(&mut conn, request_id, uuid, 0);
+        }
+        while let Some(req) = request(&mut conn) {
+            assert!(matches!(req, Request::Restore { .. }));
+        }
+    });
+    let mut client = f.open();
+    let earlier = client.workspace.focus(b).unwrap();
+    let latest = client.workspace.focus(a).unwrap();
+    continue_list.send(()).unwrap();
+    assert_eq!(client.result(earlier).unwrap(), Outcome::Done);
+    assert_eq!(client.result(latest).unwrap(), Outcome::Done);
+    client.snapshot(|s| s.sessions.iter().all(|s| s.core_id.is_some()));
+    drop(client);
+    wire.join().unwrap();
+}
