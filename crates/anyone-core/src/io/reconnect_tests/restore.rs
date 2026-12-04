@@ -13,6 +13,8 @@ fn restore_checks_rate_limit_deduplicate_and_ignore_daemon_errors() {
     let (mut driver, mut peer) = driver(&shared, home.path());
     let callback: &Callback = &|_, _| {};
     let id = inject_attach(&mut driver, &mut peer, SIZE, 2, callback);
+    // Isolate the restore deadline from background scrollback maintenance.
+    driver.command(Command::Visible(id, true), callback);
     let start = Instant::now();
     driver.output(uuid, 0, b"a", callback);
     assert_eq!(

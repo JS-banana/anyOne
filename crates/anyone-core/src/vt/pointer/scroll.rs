@@ -54,6 +54,7 @@ impl Terminal {
         bar
     }
 
+    #[cfg(test)]
     pub(crate) fn history_rows(&self) -> u64 {
         let bar = self.scrollbar();
         bar.total.saturating_sub(bar.len)

@@ -144,8 +144,16 @@ impl Session {
     }
 
     pub(super) fn dirty(&mut self, due: Instant, immediate: bool) {
-        if self.visible
-            && !self.replaying()
+        if !self.visible {
+            return;
+        }
+        // Showing a session calls dirty synchronously, even if it becomes
+        // hidden again in the same command batch or cannot draw yet.
+        if !self.compression_was_visible {
+            self.compression_was_visible = true;
+            self.compression_due = None;
+        }
+        if !self.replaying()
             && !self.redraw.as_ref().is_some_and(Redraw::active)
             && self.hold_due.is_none()
             && (immediate || self.dirty_due.is_none_or(|pending| due < pending))
@@ -178,10 +186,9 @@ impl Session {
         } else {
             terminal.write(bytes);
         }
-        if !bytes.is_empty()
-            && !self.visible
-            && (self.compression_due.is_some() || terminal.history_rows() != 0)
-        {
+        if !bytes.is_empty() && !self.visible {
+            // The write can finish on the alternate screen while leaving
+            // newly populated scrollback on the primary screen.
             self.compression_due = Some(Instant::now() + COMPRESSION_IDLE);
         }
         self.mouse_mode = terminal.mouse_mode();
@@ -426,7 +433,7 @@ impl Session {
         if !terminal.resize(size.cols, size.rows, size.cell_w.into(), size.cell_h.into()) {
             return Err(Error::System);
         }
-        if !self.visible && (self.compression_due.is_some() || terminal.history_rows() != 0) {
+        if !self.visible {
             self.compression_due = Some(Instant::now() + COMPRESSION_IDLE);
         }
         Ok(terminal.drain())
@@ -630,10 +637,16 @@ impl Session {
         }
         let pending = match self.screen.try_lock() {
             Ok(mut terminal) => terminal.compress_scrollback_step(),
-            Err(TryLockError::WouldBlock) => true,
-            Err(TryLockError::Poisoned(_)) => false,
+            Err(TryLockError::WouldBlock) => {
+                self.compression_due = Some(now + COMPRESSION_STEP_INTERVAL);
+                return self.compression_due;
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                self.compression_due = None;
+                return None;
+            }
         };
-        let next = Instant::now() + COMPRESSION_STEP_INTERVAL;
+        let next = Instant::now().max(now) + COMPRESSION_STEP_INTERVAL;
         NEXT_COMPRESSION_STEP.set(Some(next));
         self.compression_due = pending.then_some(next);
         self.compression_due
@@ -696,8 +709,7 @@ impl Session {
 }
 
 #[cfg(test)]
-#[test]
-fn new_output_and_visibility_postpone_background_compression() {
+fn compression_session() -> Session {
     let size = Size {
         cols: 200,
         rows: 50,
@@ -707,7 +719,13 @@ fn new_output_and_visibility_postpone_background_compression() {
     let screen = std::sync::Arc::new(std::sync::Mutex::new(
         crate::vt::Terminal::new(size.cols, size.rows).unwrap(),
     ));
-    let mut session = Session::new(None, screen, size);
+    Session::new(None, screen, size)
+}
+
+#[cfg(test)]
+#[test]
+fn new_output_and_visibility_postpone_background_compression() {
+    let mut session = compression_session();
     session.feed(&b"line\r\n".repeat(5000));
     assert!(session.compression_due.is_some());
     if !session
@@ -763,4 +781,80 @@ fn new_output_and_visibility_postpone_background_compression() {
             .compressed_pages,
         after_output
     );
+}
+
+#[cfg(test)]
+#[test]
+fn hidden_write_that_ends_on_alternate_screen_compresses_primary_history() {
+    let mut session = compression_session();
+    let mut frame = b"line\r\n".repeat(5000);
+    frame.extend_from_slice(b"\x1b[?1049h");
+    session.feed(&frame);
+    let (supported, before) = {
+        let terminal = session.screen.lock().unwrap();
+        assert!(terminal.alternate_screen());
+        assert_eq!(terminal.history_rows(), 0);
+        let usage = terminal.memory_usage();
+        (usage.compression_supported, usage.primary.resident_bytes)
+    };
+    let due = session
+        .compression_due
+        .expect("background output schedules compression");
+    if !supported {
+        return;
+    }
+
+    let mut next = Some(due);
+    for _ in 0..100 {
+        let Some(now) = next else { break };
+        next = session.tick_compression(now);
+    }
+    assert_eq!(next, None);
+    let terminal = session.screen.lock().unwrap();
+    assert!(terminal.alternate_screen());
+    let after = terminal.memory_usage().primary;
+    assert!(after.compressed_pages > 0 && after.resident_bytes < before);
+}
+
+#[cfg(test)]
+#[test]
+fn show_then_hide_in_one_command_batch_restarts_compression_idle_period() {
+    let shared = Shared {
+        queue: super::kqueue::Queue::new().unwrap(),
+        inbox: std::sync::Mutex::default(),
+        atlas: std::sync::Mutex::default(),
+    };
+    let mut driver = super::Driver::new(&shared, None, None, None);
+    let mut session = compression_session();
+    let now = Instant::now();
+    session.compression_due = Some(now);
+    driver.register(1, session);
+    let callback: &Callback = &|_, _| {};
+    for command in [Command::Visible(1, true), Command::Visible(1, false)] {
+        driver.command(command, callback);
+    }
+
+    let session = driver.sessions.get_mut(&1).unwrap();
+    assert!(!session.visible);
+    assert_eq!(session.tick_compression(now), Some(now + COMPRESSION_IDLE));
+}
+
+#[cfg(test)]
+#[test]
+fn busy_vt_does_not_spend_another_sessions_compression_step() {
+    let mut busy = compression_session();
+    let mut available = compression_session();
+    let screen = std::sync::Arc::clone(&busy.screen);
+    let _locked = screen.lock().unwrap();
+    let now = Instant::now();
+    busy.compression_due = Some(now);
+    available.compression_due = Some(now);
+
+    assert_eq!(
+        busy.tick_compression(now),
+        Some(now + COMPRESSION_STEP_INTERVAL)
+    );
+    assert_eq!(NEXT_COMPRESSION_STEP.get(), None);
+    available.tick_compression(now);
+    assert!(NEXT_COMPRESSION_STEP.get().is_some());
 }
