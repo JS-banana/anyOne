@@ -1,0 +1,167 @@
+use super::{
+    model::{Session, db_path},
+    *,
+};
+use crate::{
+    agents::{self, AgentKind, DataDirectories, VendorSession},
+    observe,
+};
+use std::{collections::BTreeSet, time::Duration};
+
+const PROBE_DELAYS_MS: [u64; 4] = [200, 500, 1500, 4000];
+
+#[derive(Default)]
+pub(super) struct VendorLookup {
+    due: BTreeSet<Instant>,
+    exited: bool,
+}
+
+impl Session {
+    fn needs_vendor_lookup(&self) -> bool {
+        self.row.agent_kind != "shell"
+            && (self.row.vendor_session_id.is_none()
+                || (matches!(self.row.agent_kind.as_str(), "claude" | "pi")
+                    && self.row.transcript_path.is_none()))
+    }
+
+    pub(super) fn schedule_vendor_lookup(&mut self, from: Instant) {
+        if self.needs_vendor_lookup() && !self.ended() && !self.row.closing {
+            self.vendor_lookup
+                .due
+                .extend(PROBE_DELAYS_MS.map(|ms| from + Duration::from_millis(ms)));
+        }
+    }
+}
+
+impl State {
+    pub(super) fn vendor_deadline(&self) -> Option<Instant> {
+        self.hydrated.as_ref()?;
+        self.sessions
+            .iter()
+            .filter_map(|s| {
+                if s.vendor_lookup.exited {
+                    Some(Instant::now())
+                } else {
+                    s.vendor_lookup.due.first().copied()
+                }
+            })
+            .min()
+    }
+
+    pub(super) fn tick_vendor_lookup(&mut self, now: Instant) {
+        // With no hydrated environment, keep deadlines until hydration completes.
+        if self.hydrated.is_none() {
+            return;
+        }
+        for index in 0..self.sessions.len() {
+            let lookup = &mut self.sessions[index].vendor_lookup;
+            let exited = std::mem::take(&mut lookup.exited);
+            if exited || lookup.due.first().is_some_and(|&due| due <= now) {
+                // One observation satisfies rounds whose deadlines coincide.
+                lookup.due.retain(|&due| due > now && !exited);
+                if let Err(error) = self.lookup_vendor(index, exited) {
+                    self.warn(error);
+                }
+            }
+        }
+    }
+
+    pub(super) fn stop_vendor_lookup(&mut self, index: usize) {
+        self.sessions[index].vendor_lookup = VendorLookup::default();
+    }
+
+    pub(super) fn lookup_vendor_on_exit(&mut self, index: usize) {
+        let s = &mut self.sessions[index];
+        s.vendor_lookup.due.clear();
+        if !s.needs_vendor_lookup() || s.ended() {
+            return;
+        }
+        // The exit transaction clears the fingerprint. Save it for a delayed
+        // fallback if the first hydration is still in progress.
+        if self.hydrated.is_none() {
+            s.vendor_exit_started_at = s.row.pid_started_at;
+            s.vendor_lookup.exited = true;
+        } else if let Err(error) = self.lookup_vendor(index, true) {
+            self.warn(error);
+        }
+    }
+
+    pub(super) fn seed_vendor_id(&mut self, index: usize) -> Result<(), Error> {
+        let s = &self.sessions[index];
+        if matches!(s.row.agent_kind.as_str(), "claude" | "pi") && s.row.vendor_session_id.is_none()
+        {
+            self.bind_vendor(
+                index,
+                VendorSession {
+                    id: s.row.id.clone(),
+                    transcript_path: None,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn vendor_directories(&self, index: usize) -> Option<DataDirectories> {
+        let s = &self.sessions[index];
+        let environment = self.hydrated.as_ref()?.for_session(&s.row.id);
+        DataDirectories::from_environment(&environment, Path::new(&s.row.cwd))
+    }
+
+    fn lookup_vendor(&mut self, index: usize, exited: bool) -> Result<(), Error> {
+        let Some(dirs) = self.vendor_directories(index) else {
+            return Ok(());
+        };
+        let s = &self.sessions[index];
+        if !s.needs_vendor_lookup() {
+            return Ok(());
+        }
+        let found = if exited {
+            if s.row.pid_started_at.is_none() && s.vendor_exit_started_at.is_some() {
+                let mut row = s.row.clone();
+                row.pid_started_at = s.vendor_exit_started_at;
+                agents::scan_vendor_session(&row, &dirs)
+            } else {
+                agents::scan_vendor_session(&s.row, &dirs)
+            }
+        } else if matches!(
+            AgentKind::parse(&s.row.agent_kind),
+            Some(AgentKind::Claude | AgentKind::Pi)
+        ) {
+            agents::scan_vendor_session(&s.row, &dirs)
+        } else if let (Some(pid), Some(started)) = (s.row.pid, s.row.pid_started_at) {
+            let pid = pid as i32;
+            let same_process =
+                || matches!(observe::start_time(pid), Ok(Some(time)) if time == started);
+            if !same_process() {
+                return Ok(());
+            }
+            agents::probe_vendor_session(&s.row, pid, &dirs)
+                .ok()
+                .flatten()
+                .filter(|_| same_process())
+        } else {
+            None
+        };
+        if let Some(found) = found {
+            self.bind_vendor(index, found)?;
+        }
+        Ok(())
+    }
+
+    fn bind_vendor(&mut self, index: usize, found: VendorSession) -> Result<(), Error> {
+        let s = &mut self.sessions[index];
+        let path = found.transcript_path.as_deref().map(db_path).transpose()?;
+        if s.row.vendor_session_id.as_deref() != Some(&found.id)
+            || s.row.transcript_path.as_deref() != path
+        {
+            self.store
+                .bind_vendor_session(&s.row.id, Some(&found.id), path)?;
+            s.row.vendor_session_id = Some(found.id);
+            s.row.transcript_path = path.map(str::to_owned);
+        }
+        if !s.needs_vendor_lookup() {
+            s.vendor_lookup.due.clear();
+        }
+        Ok(())
+    }
+}

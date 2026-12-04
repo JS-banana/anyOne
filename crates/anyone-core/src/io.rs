@@ -704,7 +704,9 @@ impl<'a> Driver<'a> {
                     callback(0, Event::Sessions(Err(error)));
                 }
                 if let Some(pending) = self.spawning.remove(&request_id) {
-                    let _ = pending.reply.send(Err(spawn_error(code).into()));
+                    let _ = pending
+                        .reply
+                        .send(Err(SpawnError::Rejected(spawn_error(code))));
                 }
                 if let Some(pending) = self.attaching.remove(&request_id) {
                     let error = request_error(code);

@@ -431,14 +431,24 @@ impl State {
             )
         });
         let option = s.row.launch.option_as_alt.as_str().into();
-        let spawned = match spec.map_err(Error::Launch).and_then(|spec| {
-            self.runtime
+        let spawned = spec.map_err(Error::Launch).and_then(|spec| {
+            match self
+                .runtime
                 .spawn_resolved(uuid, spec, INITIAL_SIZE, option)
-                .map_err(|error| match error {
-                    io::SpawnError::Runtime(error) => Error::Runtime(error),
-                    io::SpawnError::Uncertain => Error::SpawnUncertain,
-                })
-        }) {
+            {
+                Ok(spawned) => {
+                    self.connected_for_spawn();
+                    Ok(spawned)
+                }
+                Err(io::SpawnError::Rejected(error)) => {
+                    self.connected_for_spawn();
+                    Err(Error::Runtime(error))
+                }
+                Err(io::SpawnError::Runtime(error)) => Err(Error::Runtime(error)),
+                Err(io::SpawnError::Uncertain) => Err(Error::SpawnUncertain),
+            }
+        });
+        let spawned = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
                 if matches!(
@@ -454,14 +464,6 @@ impl State {
                     self.store
                         .mark_spawn_uncertain(&self.sessions[index].row.id)?;
                     return Err(error);
-                }
-                if self.inventory.incompatible
-                    && matches!(error, Error::Runtime(runtime) if runtime != RuntimeError::DaemonIncompatible)
-                {
-                    // The transport may already be on a new daemon even
-                    // though the Spawn request itself was rejected.
-                    self.inventory.incompatible = false;
-                    self.schedule_list();
                 }
                 let reason = match &error {
                     Error::Launch(error) => error.to_string(),
@@ -491,12 +493,10 @@ impl State {
             self.sessions[index].agy_auth_grace =
                 Some(spawned.at + std::time::Duration::from_secs(1));
         }
-        if !self.inventory.known {
-            // An explicit launch may replace a previously incompatible but
-            // now idle daemon. Reconcile only after connecting successfully.
-            self.inventory.incompatible = false;
-            self.schedule_list();
+        if let Err(error) = self.seed_vendor_id(index) {
+            self.warn(error);
         }
+        self.sessions[index].schedule_vendor_lookup(spawned.at);
         self.push_snapshot();
         Ok(Outcome::Session(uuid))
     }
@@ -576,6 +576,7 @@ impl State {
                     }
                 };
                 s.core_id = Some(id);
+                s.schedule_vendor_lookup(Instant::now());
                 if s.visible {
                     self.runtime.visible(id, true).map_err(Error::Runtime)?;
                 }

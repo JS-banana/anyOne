@@ -60,6 +60,14 @@ impl State {
         }
     }
 
+    pub(super) fn connected_for_spawn(&mut self) {
+        self.inventory.incompatible = false;
+        if !self.inventory.known || self.inventory.due.is_some() {
+            let sooner = Instant::now() + LIST_DELAY;
+            self.inventory.due = Some(self.inventory.due.map_or(sooner, |due| due.min(sooner)));
+        }
+    }
+
     pub(super) fn listed(&mut self, result: Result<Vec<RemoteSession>, RuntimeError>) {
         self.inventory.listing = false;
         if self.push.last.is_none() {
@@ -218,6 +226,7 @@ impl State {
                 let _ = self.runtime.release(id);
             }
             s.displaced = false;
+            self.stop_vendor_lookup(index);
         }
         Ok(())
     }
@@ -245,12 +254,11 @@ impl State {
             Err(_) => return Err(unavailable()),
         };
         let executable = observe::executable(remote.pid).ok().flatten();
-        let kind = executable
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .and_then(|name| name.to_str())
-            .and_then(AgentKind::parse)
-            .unwrap_or(AgentKind::Shell);
+        let arguments = observe::arguments(remote.pid).ok().flatten();
+        let kind = AgentKind::from_process(
+            arguments.as_deref().unwrap_or_default(),
+            executable.as_deref(),
+        );
         self.inventory.adopting.insert(remote.uuid);
         self.git_pending.push_back((
             GitJob::Adopt {

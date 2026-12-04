@@ -2,6 +2,7 @@
 
 mod commands;
 mod instance;
+mod metadata;
 mod model;
 mod reconcile;
 mod snapshot;

@@ -56,6 +56,8 @@ pub enum Error {
 #[derive(Debug)]
 pub(crate) enum SpawnError {
     Runtime(Error),
+    /// A compatible daemon replied that it did not start this session.
+    Rejected(Error),
     /// A submitted spawn lost its reply; only List can confirm its effect.
     Uncertain,
 }
@@ -321,7 +323,7 @@ impl Runtime {
     pub(crate) fn spawn(&self, spec: Spawn) -> Result<Spawned, Error> {
         self.spawn_inner(spec, None).map_err(|error| match error {
             SpawnError::Uncertain => Error::System,
-            SpawnError::Runtime(error) => error,
+            SpawnError::Runtime(error) | SpawnError::Rejected(error) => error,
         })
     }
 

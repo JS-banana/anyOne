@@ -84,6 +84,7 @@ impl State {
         let mut notifications = Vec::new();
         let background = !self.app_active || self.focused != Some(s.uuid);
         let mut changed = false;
+        let mut entered_running = false;
         for change in &summary.status_changes {
             let status = &change.status;
             let Some(next) = Lifecycle::from_program(status) else {
@@ -106,6 +107,7 @@ impl State {
             });
             if lifecycle != next {
                 changed = true;
+                entered_running |= next == Lifecycle::Running && !summary.replay_baseline;
                 if !summary.replay_baseline && change.has_user_input && background {
                     match next {
                         Lifecycle::WaitingInput(kind) => {
@@ -148,6 +150,9 @@ impl State {
             s.row.last_error = reason.map(str::to_owned);
             s.row.last_active_at = time;
             self.push.pending = true;
+        }
+        if entered_running && summary.exit.is_none() {
+            s.schedule_vendor_lookup(Instant::now());
         }
         for body in notifications {
             let title = s

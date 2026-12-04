@@ -57,6 +57,35 @@ impl AgentKind {
             Self::Shell => "shell",
         }
     }
+
+    pub(crate) fn from_process(arguments: &[OsString], executable: Option<&Path>) -> Self {
+        fn from_path(path: &Path) -> Option<AgentKind> {
+            let name = path.file_name()?.to_str()?;
+            AgentKind::parse(name).or_else(|| {
+                path.parent()?
+                    .ends_with("claude/versions")
+                    .then_some(AgentKind::Claude)
+            })
+        }
+        if let Some(command) = arguments.first().map(Path::new) {
+            if let Some(kind) = from_path(command) {
+                return kind;
+            }
+            if matches!(
+                command.file_name().and_then(OsStr::to_str),
+                Some("node" | "nodejs" | "sh" | "bash" | "zsh")
+            ) && let Some(script) = arguments.get(1).map(Path::new)
+            {
+                if let Some(kind) = from_path(script) {
+                    return kind;
+                }
+                if script.ends_with("pi-coding-agent/dist/cli.js") {
+                    return Self::Pi;
+                }
+            }
+        }
+        executable.and_then(from_path).unwrap_or(Self::Shell)
+    }
 }
 
 pub struct DataDirectories {

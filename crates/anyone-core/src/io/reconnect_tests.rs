@@ -35,7 +35,7 @@ const WAIT: Duration = Duration::from_secs(5);
 enum Seen {
     Dirty(u64),
     Mouse(u64, MouseMode),
-    Summary(u64, Summary),
+    Summary(u64, Box<Summary>),
     List(Result<Vec<protocol::Session>, Error>),
     Detached(u64),
     Incompatible,
@@ -48,7 +48,7 @@ fn events() -> (Box<Callback>, Receiver<Seen>) {
         let item = match event {
             Event::Dirty => Seen::Dirty(id),
             Event::MouseMode(mode) => Seen::Mouse(id, mode),
-            Event::Summary(summary) => Seen::Summary(id, summary.clone()),
+            Event::Summary(summary) => Seen::Summary(id, Box::new(summary.clone())),
             Event::Sessions(result) => Seen::List(result.map(<[_]>::to_vec)),
             Event::Detached => Seen::Detached(id),
             Event::DaemonIncompatible => Seen::Incompatible,

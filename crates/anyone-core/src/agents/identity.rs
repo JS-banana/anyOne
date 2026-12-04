@@ -56,31 +56,41 @@ pub fn scan_vendor_session(session: &Session, dirs: &DataDirectories) -> Option<
     let kind = AgentKind::parse(&session.agent_kind)?;
     match kind {
         AgentKind::Claude | AgentKind::Pi => {
-            if !is_file_component(&session.id) {
+            let id = session.vendor_session_id.as_deref().unwrap_or(&session.id);
+            if !is_file_component(id) {
                 return None;
             }
             Some(VendorSession {
-                id: session.id.clone(),
-                transcript_path: find_uuid_transcript(kind, &session.id, dirs),
+                id: id.into(),
+                transcript_path: find_uuid_transcript(kind, id, dirs),
             })
         }
         AgentKind::Codex | AgentKind::Agy => {
-            // Store::Session::created_at is in whole Unix seconds.
-            let created =
-                UNIX_EPOCH.checked_add(Duration::from_secs(session.created_at.try_into().ok()?))?;
+            let launch = match session.pid_started_at {
+                Some(micros) => Duration::from_micros(micros.try_into().ok()?),
+                None => Duration::from_millis(session.created_at.try_into().ok()?),
+            };
+            let created = UNIX_EPOCH.checked_add(launch)?;
             match kind {
                 AgentKind::Codex => {
                     let root = search_root(&dirs.codex, "sessions")?;
                     scan_unique(&root, true, |entry| {
-                        (entry.metadata().ok()?.modified().ok()? >= created)
+                        (entry.metadata().ok()?.created().ok()? >= created)
                             .then(|| codex_binding(entry.path(), Some(&session.cwd)))?
                     })
                 }
                 _ => {
                     let root = search_root(&dirs.agy, "conversations")?;
                     scan_unique(&root, false, |entry| {
-                        (entry.metadata().ok()?.created().ok()? >= created)
-                            .then(|| agy_binding(&entry.path(), dirs))?
+                        if entry.metadata().ok()?.created().ok()? < created {
+                            return None;
+                        }
+                        let binding = agy_binding(&entry.path(), dirs)?;
+                        cwd_matches(
+                            &transcript_header(binding.transcript_path.as_deref()?)?["cwd"],
+                            &session.cwd,
+                        )
+                        .then_some(binding)
                     })
                 }
             }
@@ -171,6 +181,26 @@ fn scan_unique(
     found
 }
 
+fn transcript_header(path: &Path) -> Option<Value> {
+    let mut line = Vec::new();
+    BufReader::new(open_transcript(path)?.take((MAX_TRANSCRIPT_LINE + 1) as u64))
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    if line.strip_suffix(b"\n").unwrap_or(&line).len() > MAX_TRANSCRIPT_LINE {
+        return None;
+    }
+    serde_json::from_slice(&line).ok()
+}
+
+fn cwd_matches(record: &Value, cwd: &str) -> bool {
+    let Some(record) = record.as_str() else {
+        return false;
+    };
+    record == cwd
+        || std::fs::canonicalize(record)
+            .is_ok_and(|path| std::fs::canonicalize(cwd).is_ok_and(|cwd| path == cwd))
+}
+
 fn codex_binding(path: PathBuf, cwd: Option<&str>) -> Option<VendorSession> {
     // Rollout IDs are UUIDs, not just the portion after the last hyphen.
     let name = path.file_name()?.to_str()?.strip_suffix(".jsonl")?;
@@ -179,17 +209,10 @@ fn codex_binding(path: PathBuf, cwd: Option<&str>) -> Option<VendorSession> {
     if timestamp.is_empty() || Uuid::new(id.as_bytes().try_into().ok()?).is_none() {
         return None;
     }
-    let mut line = Vec::new();
-    BufReader::new(open_transcript(&path)?.take((MAX_TRANSCRIPT_LINE + 1) as u64))
-        .read_until(b'\n', &mut line)
-        .ok()?;
-    if line.strip_suffix(b"\n").unwrap_or(&line).len() > MAX_TRANSCRIPT_LINE {
-        return None;
-    }
-    let meta: Value = serde_json::from_slice(&line).ok()?;
+    let meta = transcript_header(&path)?;
     if meta["type"].as_str()? != "session_meta"
         || meta["payload"]["id"].as_str()? != id
-        || cwd.is_some_and(|cwd| meta["payload"]["cwd"].as_str() != Some(cwd))
+        || cwd.is_some_and(|cwd| !cwd_matches(&meta["payload"]["cwd"], cwd))
     {
         return None;
     }

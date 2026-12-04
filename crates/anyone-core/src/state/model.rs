@@ -36,6 +36,8 @@ pub(super) struct Session {
     pub displaced: bool,
     pub queued_launch: bool,
     pub agy_auth_grace: Option<Instant>,
+    pub vendor_lookup: metadata::VendorLookup,
+    pub vendor_exit_started_at: Option<i64>,
 }
 
 impl Session {
@@ -49,6 +51,8 @@ impl Session {
             displaced: false,
             queued_launch: false,
             agy_auth_grace: None,
+            vendor_lookup: metadata::VendorLookup::default(),
+            vendor_exit_started_at: None,
         }
     }
 
@@ -153,6 +157,13 @@ impl State {
         self.list_sessions();
         let mut deferred = VecDeque::new();
         while !self.mailbox.is_stopped() {
+            if !self.inventory.listing
+                && self
+                    .vendor_deadline()
+                    .is_some_and(|due| Instant::now() >= due)
+            {
+                self.tick_vendor_lookup(Instant::now());
+            }
             if self
                 .push
                 .deadline()
@@ -170,6 +181,11 @@ impl State {
                 .deadline()
                 .into_iter()
                 .chain(self.inventory.due.filter(|_| !self.inventory.listing))
+                .chain(
+                    (!self.inventory.listing)
+                        .then(|| self.vendor_deadline())
+                        .flatten(),
+                )
                 .min();
             let message = match (!self.inventory.listing)
                 .then(|| deferred.pop_front())
@@ -282,6 +298,7 @@ impl State {
     }
 
     pub(super) fn exited(&mut self, index: usize, exit: Exit) -> Result<(), Error> {
+        self.lookup_vendor_on_exit(index);
         let s = &mut self.sessions[index];
         let (code, signal) = match exit {
             Exit::Code(code) => (Some(code), None),

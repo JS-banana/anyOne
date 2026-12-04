@@ -2,10 +2,10 @@
 //! the main or PTY I/O thread. These observations do not pin a PID or signal it.
 
 use libc::c_int;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::mem::{MaybeUninit, size_of, size_of_val};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
 // macOS SDK sys/proc_info.h; libc exposes vnode_info_path but not this wrapper.
@@ -139,6 +139,74 @@ pub fn executable(pid: i32) -> io::Result<Option<PathBuf>> {
         return missing(io::Error::last_os_error());
     }
     Ok(path_bytes(&buffer))
+}
+
+/// Darwin returns the executable path, argc strings and then the environment.
+/// Only copy the argument strings out of the kernel buffer.
+pub fn arguments(pid: i32) -> io::Result<Option<Vec<OsString>>> {
+    let pid = valid_pid(pid)?;
+    let mut argmax: c_int = 0;
+    let mut size = size_of_val(&argmax);
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: the MIB and writable argmax/size fields live through this call.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&mut argmax as *mut c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let capacity = usize::try_from(argmax)
+        .ok()
+        .filter(|size| (8..=16 * 1024 * 1024).contains(size))
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let mut bytes = vec![0; capacity];
+    size = capacity;
+    // KERN_PROCARGS2 in the Darwin SDK's sys/sysctl.h.
+    let mut mib = [libc::CTL_KERN, 49, pid];
+    // SAFETY: the byte buffer is writable for the advertised capacity.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            bytes.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return missing(io::Error::last_os_error());
+    }
+    parse_arguments(bytes.get(..size).ok_or(io::ErrorKind::InvalidData)?)
+        .map(Some)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+fn parse_arguments(bytes: &[u8]) -> Option<Vec<OsString>> {
+    let (argc, strings) = bytes.split_first_chunk::<4>()?;
+    let count = usize::try_from(c_int::from_ne_bytes(*argc)).ok()?;
+    let path_end = strings.iter().position(|&byte| byte == 0)?;
+    let strings = &strings[path_end + 1..];
+    let first = strings.iter().position(|&byte| byte != 0)?;
+    let mut arguments = strings[first..].split_inclusive(|&byte| byte == 0);
+    // Bound count by the remaining bytes before collecting an allocation.
+    if count == 0 || count > strings.len() - first {
+        return None;
+    }
+    (0..count)
+        .map(|_| {
+            Some(OsString::from_vec(
+                arguments.next()?.strip_suffix(&[0])?.to_vec(),
+            ))
+        })
+        .collect()
 }
 
 /// Vnode paths in a process's fd table. A closed/replaced fd may be skipped.

@@ -1,7 +1,7 @@
 use super::*;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 fn rollout(path: &Path, id: &str, cwd: &str) {
     fixture(
@@ -189,24 +189,23 @@ fn codex_exit_scan_needs_unique_recent_rollout_in_same_cwd() {
     let sessions = dirs.codex.join("sessions/2026/12/02");
     let first = sessions.join(format!("rollout-a-{VENDOR}.jsonl"));
     let second = sessions.join(format!("rollout-b-{UUID}.jsonl"));
-    let modified = |path: &Path, secs| {
-        File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
-            .unwrap()
-    };
-    record.created_at = 100;
+    record.created_at = 0;
     rollout(&first, VENDOR, &record.cwd);
-    modified(&first, 100);
     rollout(&second, UUID, "/a/different/cwd");
-    modified(&second, 101);
     assert_eq!(scan_vendor_session(&record, &dirs).unwrap().id, VENDOR);
+    let created = |file| {
+        fs::metadata(file)
+            .unwrap()
+            .created()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64
+    };
+    record.pid_started_at = Some(created(&first).max(created(&second)) + 1);
+    assert_eq!(scan_vendor_session(&record, &dirs), None);
+    record.pid_started_at = None;
     rollout(&second, UUID, &record.cwd);
-    modified(&second, 99);
-    assert_eq!(scan_vendor_session(&record, &dirs).unwrap().id, VENDOR);
-    modified(&second, 100);
     assert_eq!(scan_vendor_session(&record, &dirs), None);
 }
 
@@ -220,11 +219,32 @@ fn agy_exit_scan_needs_unique_recent_database_by_creation_time() {
     fixture(&db, "");
     fixture(&base.join("second.db-wal"), "");
     let created = fs::metadata(&db).unwrap().created().unwrap();
-    let created_sec = created.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-    record.created_at = created_sec + 1;
+    let created_ms = created.duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+    let transcript = |id: &str| {
+        dirs.agy.join(format!(
+            "brain/{id}/.system_generated/logs/transcript.jsonl"
+        ))
+    };
+    fixture(&transcript("first"), "{}\n");
+    record.created_at = created_ms;
     assert_eq!(scan_vendor_session(&record, &dirs), None);
-    record.created_at = created_sec;
+    fixture(
+        &transcript("first"),
+        format!("{}\n", json!({"cwd": record.cwd})),
+    );
+    record.created_at = created_ms + 1;
+    assert_eq!(scan_vendor_session(&record, &dirs), None);
+    record.created_at = created_ms;
     assert_eq!(scan_vendor_session(&record, &dirs).unwrap().id, "first");
     fixture(&base.join("second.db"), "");
+    fixture(
+        &transcript("second"),
+        format!("{}\n", json!({"cwd": "/another/project"})),
+    );
+    assert_eq!(scan_vendor_session(&record, &dirs).unwrap().id, "first");
+    fixture(
+        &transcript("second"),
+        format!("{}\n", json!({"cwd": record.cwd})),
+    );
     assert_eq!(scan_vendor_session(&record, &dirs), None);
 }
