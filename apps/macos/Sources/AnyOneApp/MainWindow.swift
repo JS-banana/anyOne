@@ -14,6 +14,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var timeRefresh: Timer?
   private(set) var snapshotValue: WorkspaceSnapshot?
   private(set) var selection: UUID?
+  private(set) var selectionRevision: UInt64 = 0
   private(set) var workspace: WorkspaceRuntime?
   var projectContext: Int64?
   private var terminal: TerminalView?
@@ -257,6 +258,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func selectSession(_ id: UUID) {
     guard let session = snapshotValue?.sessions.first(where: { $0.id == id }) else { return }
+    selectionRevision &+= 1
     if selection != id || focusFailure != nil {
       selection = id
       projectContext = session.projectID

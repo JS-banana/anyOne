@@ -310,34 +310,7 @@ struct PTYSessionTests {
 extension PTYSessionTests {
   @Test @MainActor func workspaceOpensAndSwitchesResidentTerminalFrames() async throws {
     try await withDaemonHome { home in
-      let fixtures: Result<(URL, URL, URL), any Error> = await onUtility {
-        Result {
-          let daemon = try Self.recordingExecutable(in: home)
-          let shell = try Self.makeExecutable(
-            #"""
-            #!/bin/sh
-            /bin/stty raw -echo
-            printf '%s' "${PWD##*/}"
-            exec /bin/cat
-            """#, in: home, name: "fake-shell")
-          let variables = [
-            ["PATH", "/usr/bin:/bin"], ["HOME", home.path], ["SHELL", shell.path],
-            ["GIT_CONFIG_GLOBAL", "/dev/null"], ["GIT_CONFIG_NOSYSTEM", "1"],
-          ]
-          // Match env.rs's Vec<(OsString, OsString)> cache representation.
-          let cache = try JSONSerialization.data(withJSONObject: [
-            "mode": "-lc", "variables": variables.map { $0.map { ["Unix": Array($0.utf8)] } },
-          ])
-          try #require(
-            FileManager.default.createFile(
-              atPath: home.appendingPathComponent("env-cache.json").path, contents: cache,
-              attributes: [.posixPermissions: 0o600]))
-          let project = home.appendingPathComponent("项目")
-          let secondCWD = project.appendingPathComponent("second-directory")
-          try FileManager.default.createDirectory(at: secondCWD, withIntermediateDirectories: true)
-          return (daemon, project, secondCWD)
-        }
-      }
+      let fixtures = await onUtility { Result { try Self.workspaceFixtures(in: home) } }
       let (daemon, project, secondCWD) = try fixtures.get()
       let initial = try await WorkspaceRuntime.open(
         home: home, daemonURL: daemon, refreshEnvironment: false)
@@ -449,6 +422,118 @@ extension PTYSessionTests {
       await withCheckedContinuation { done in view.stop { done.resume() } }
       await workspace.shutdown()
       try test.get()
+    }
+  }
+
+  @Test @MainActor func presetMenuValidatesAndLaunchesItsChoice() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let snapshot = try #require(workspace.snapshot)
+      let menu = try #require(window.profileMenu(for: project.id, cwd: cwd.path))
+      let index = try #require(menu.items.firstIndex { $0.title == "\(preset.name)（默认）" })
+      let item = try #require(menu.item(at: index))
+      menu.update()
+      #expect(item.isEnabled)
+
+      for (projects, profiles) in [
+        (snapshot.projects, snapshot.profiles.filter { $0.id != preset.id }),
+        (snapshot.projects.filter { $0.id != project.id }, snapshot.profiles),
+      ] {
+        window.updateWorkspace(
+          WorkspaceSnapshot(
+            projects: projects, profiles: profiles, sessions: [], runningCount: 0,
+            focused: nil, appActive: false, environmentRefresh: nil))
+        menu.update()
+        #expect(!item.isEnabled)
+      }
+
+      window.updateWorkspace(snapshot)
+      let shortcuts = try #require(window.workspaceMenus().first?.submenu)
+      let newItem = try #require(shortcuts.item(withTitle: "新建会话"))
+      shortcuts.update()
+      #expect(newItem.title == "在「\(project.name)」新建会话")
+
+      menu.update()
+      try #require(item.isEnabled)
+      menu.performActionForItem(at: index)
+      try await until { window.selection != nil }
+      let session = try #require(window.selectedSession)
+      #expect(session.projectID == project.id)
+      #expect(session.profileID == preset.id)
+      #expect(session.cwd == cwd.path)
+    }
+  }
+
+  @Test @MainActor func finishingCreationPreservesALaterSessionSelection() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let first = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let selected) = first else { throw WorkspaceTestError.unexpectedOutcome }
+
+      window.createSession(project: project.id, cwd: cwd.path, profile: preset.id)
+      window.selectSession(selected)
+      try await until { workspace.snapshot?.runningCount == 2 }
+      // The state thread sends create's completion before handling this command.
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(window.selection == selected)
+      #expect(workspace.snapshot?.focused == selected)
+    }
+  }
+
+  private static func workspaceFixtures(in home: URL) throws -> (URL, URL, URL) {
+    let daemon = try Self.recordingExecutable(in: home)
+    let shell = try Self.makeExecutable(
+      #"""
+      #!/bin/sh
+      /bin/stty raw -echo
+      printf '%s' "${PWD##*/}"
+      exec /bin/cat
+      """#, in: home, name: "fake-shell")
+    let variables = [
+      ["PATH", "/usr/bin:/bin"], ["HOME", home.path], ["SHELL", shell.path],
+      ["GIT_CONFIG_GLOBAL", "/dev/null"], ["GIT_CONFIG_NOSYSTEM", "1"],
+    ]
+    // Match env.rs's Vec<(OsString, OsString)> cache representation.
+    let cache = try JSONSerialization.data(withJSONObject: [
+      "mode": "-lc", "variables": variables.map { $0.map { ["Unix": Array($0.utf8)] } },
+    ])
+    try #require(
+      FileManager.default.createFile(
+        atPath: home.appendingPathComponent("env-cache.json").path, contents: cache,
+        attributes: [.posixPermissions: 0o600]))
+    let project = home.appendingPathComponent("项目")
+    let secondCWD = project.appendingPathComponent("second-directory")
+    try FileManager.default.createDirectory(at: secondCWD, withIntermediateDirectories: true)
+    return (daemon, project, secondCWD)
+  }
+
+  @MainActor private func withWorkspaceWindow(
+    _ run: (
+      MainWindow, WorkspaceRuntime, WorkspaceSnapshot.Project, WorkspaceSnapshot.Profile, URL
+    ) async throws -> Void
+  ) async throws {
+    try await withDaemonHome { home in
+      let fixtures = await onUtility { Result { try Self.workspaceFixtures(in: home) } }
+      let (daemon, directory, cwd) = try fixtures.get()
+      let workspace = try await WorkspaceRuntime.open(
+        home: home, daemonURL: daemon, refreshEnvironment: false)
+      _ = NSApplication.shared
+      let window = MainWindow(size: NSSize(width: 900, height: 600))
+      window.connect(workspace)
+      let result: Result<Void, any Error>
+      do {
+        let added = try await submit(.addProject(directory.path), to: workspace)
+        guard case .project(let id) = added else { throw WorkspaceTestError.unexpectedOutcome }
+        let project = try #require(workspace.snapshot?.projects.first { $0.id == id })
+        let profile = try #require(workspace.snapshot?.profiles.first { $0.agentKind == "shell" })
+        try await run(window, workspace, project, profile, cwd)
+        result = .success(())
+      } catch {
+        result = .failure(error)
+      }
+      await window.stop()
+      await workspace.shutdown()
+      window.window.close()
+      try result.get()
     }
   }
 

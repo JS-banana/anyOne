@@ -91,8 +91,20 @@ extension MainWindow: NSMenuItemValidation {
   }
 
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-    guard let action = menuItem.representedObject as? WorkspaceShortcut.Action else { return false }
-    return canPerform(action)
+    switch menuItem.action {
+    case #selector(createFromPreset(_:)):
+      return isValidPresetItem(menuItem)
+    case #selector(runShortcut(_:)):
+      guard let action = menuItem.representedObject as? WorkspaceShortcut.Action else {
+        return false
+      }
+      if action == .newSession {
+        menuItem.title = currentProject.map { "在「\($0.name)」新建会话" } ?? "新建会话"
+      }
+      return canPerform(action)
+    default:
+      return false
+    }
   }
 
   @objc private func runShortcut(_ sender: NSMenuItem) {

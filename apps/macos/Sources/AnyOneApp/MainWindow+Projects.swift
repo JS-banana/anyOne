@@ -58,9 +58,15 @@ extension MainWindow {
 
   func showProfiles(for project: Int64, cwd: String? = nil, at point: NSPoint? = nil) {
     guard let view = window.contentView, window.attachedSheet == nil,
-      let snapshot = snapshotValue, snapshot.projects.contains(where: { $0.id == project }),
-      !snapshot.profiles.isEmpty, workspace != nil
+      let menu = profileMenu(for: project, cwd: cwd)
     else { return }
+    menu.popUp(positioning: nil, at: point ?? menuPoint(nil), in: view)
+  }
+
+  func profileMenu(for project: Int64, cwd: String?) -> NSMenu? {
+    guard let snapshot = snapshotValue, snapshot.projects.contains(where: { $0.id == project }),
+      !snapshot.profiles.isEmpty, workspace != nil
+    else { return nil }
     let menu = NSMenu()
     let groups = Dictionary(grouping: snapshot.profiles, by: \.agentKind)
     let kinds =
@@ -80,18 +86,18 @@ extension MainWindow {
         menu.addItem(item)
       }
     }
-    menu.popUp(
-      positioning: nil, at: point ?? menuPoint(nil),
-      in: view)
+    return menu
   }
 
   func createSession(project: Int64, cwd: String? = nil, profile: Int64) {
+    let revision = selectionRevision
     workspace?.submit(.createSession(projectID: project, cwd: cwd, profileID: profile)) {
       [weak self] result in
       switch result {
       case .success(.session(let id)):
-        self?.revealProject(project)
-        self?.selectSession(id)
+        guard let self, self.selectionRevision == revision else { return }
+        self.revealProject(project)
+        self.selectSession(id)
       case .failure(let error): self?.showCommandError("无法新建会话", error.message)
       default: break
       }
@@ -104,8 +110,19 @@ extension MainWindow {
     let profile: Int64
   }
 
-  @objc private func createFromPreset(_ sender: NSMenuItem) {
-    guard let choice = sender.representedObject as? PresetChoice else { return }
+  private func validPresetChoice(_ item: NSMenuItem) -> PresetChoice? {
+    guard workspace != nil, let snapshot = snapshotValue,
+      let choice = item.representedObject as? PresetChoice,
+      snapshot.projects.contains(where: { $0.id == choice.project }),
+      snapshot.profiles.contains(where: { $0.id == choice.profile })
+    else { return nil }
+    return choice
+  }
+
+  func isValidPresetItem(_ item: NSMenuItem) -> Bool { validPresetChoice(item) != nil }
+
+  @objc func createFromPreset(_ sender: NSMenuItem) {
+    guard let choice = validPresetChoice(sender) else { return }
     createSession(project: choice.project, cwd: choice.cwd, profile: choice.profile)
   }
 
