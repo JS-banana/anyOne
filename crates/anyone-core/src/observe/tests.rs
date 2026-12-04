@@ -99,4 +99,21 @@ fn observes_child_cwd_and_executable() {
         executable(pid).unwrap().as_deref(),
         Some(std::path::Path::new("/bin/sleep"))
     );
+    assert_eq!(arguments(pid).unwrap().unwrap(), ["/bin/sleep", "30"]);
+}
+
+#[test]
+fn parses_darwin_arguments_without_copying_the_environment() {
+    let mut buffer = 3i32.to_ne_bytes().to_vec();
+    buffer.extend_from_slice(b"/path/to/node\0\0\0node\0/path/to/pi\0\0PRIVATE=fixture\0");
+    let argv = parse_arguments(&buffer).unwrap();
+    assert_eq!(argv, ["node", "/path/to/pi", ""]);
+    assert_eq!(
+        crate::agents::AgentKind::from_process(&argv, None),
+        crate::agents::AgentKind::Pi
+    );
+    assert!(parse_arguments(&buffer[..12]).is_none());
+    let mut truncated = 2i32.to_ne_bytes().to_vec();
+    truncated.extend_from_slice(b"/node\0node\0unterminated");
+    assert!(parse_arguments(&truncated).is_none());
 }

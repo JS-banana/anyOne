@@ -1,4 +1,180 @@
 use super::{reconciliation::insert_missing, *};
+use crate::{agents::LaunchError, io::test_support::RealDaemon};
+
+fn dormant_record(
+    f: &Fixture,
+    cwd: &Path,
+    profile: i64,
+    fingerprint: Option<(u32, i64)>,
+    vendor: Option<(&str, &Path)>,
+) -> Uuid {
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let uuid = io::new_uuid().unwrap();
+    let project = store
+        .insert_project(&store::ProjectFields {
+            key: model::uuid_text(&uuid).into(),
+            name: "Recovery project".into(),
+            root_path: f.project.to_str().unwrap().into(),
+            git_common_dir: None,
+            sort_order: 1,
+            created_at: 1,
+        })
+        .unwrap();
+    crate::state::commands::insert_session(
+        &mut store,
+        uuid,
+        project,
+        cwd,
+        store::SessionLaunch::Profile(profile),
+        Lifecycle::Dormant,
+        fingerprint,
+    )
+    .unwrap();
+    if let Some((id, transcript)) = vendor {
+        store
+            .bind_vendor_session(model::uuid_text(&uuid), Some(id), transcript.to_str())
+            .unwrap();
+    }
+    uuid
+}
+
+#[test]
+fn focus_waits_without_signalling_the_original_process_and_retries_after_exit() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut old = Process::new("/bin/sleep")
+        .arg("12")
+        .env_clear()
+        .spawn()
+        .unwrap();
+    let pid = old.id();
+    let time = crate::observe::start_time(pid as i32).unwrap().unwrap();
+    let uuid = dormant_record(&f, &f.project, 1, Some((pid, time)), None);
+    let mut client = f.open();
+    client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+    let now = Instant::now();
+    let focus = client.workspace.focus(uuid).unwrap();
+    client.snapshot(|s| s.focused == Some(uuid));
+    let fence = client.workspace.set_app_active(true).unwrap();
+    assert_eq!(client.result(fence).unwrap(), Outcome::Done);
+    assert!(remote_list(&f.home).is_empty());
+    assert!(matches!(
+        client.result(focus),
+        Err(Error::OldProcessRunning)
+    ));
+    assert!(now.elapsed() >= Duration::from_secs(3));
+    assert!(old.try_wait().unwrap().is_none());
+    let failure = row(&f.home, uuid);
+    assert_eq!(failure.error.as_deref(), Some("原进程正在收尾，稍后再试"));
+    assert_eq!(failure.pid, Some(pid));
+    assert_eq!(failure.started, Some(time));
+    old.kill().unwrap();
+    old.wait().unwrap();
+    let retry = client.workspace.focus(uuid).unwrap();
+    assert_eq!(client.result(retry).unwrap(), Outcome::Done);
+    let restored = remote_list(&f.home).pop().unwrap();
+    assert_eq!(restored.uuid, uuid);
+    let saved = row(&f.home, uuid);
+    assert_eq!(saved.pid, Some(restored.pid as u32));
+    assert_ne!(saved.started, Some(time));
+    assert!(saved.error.is_none());
+}
+
+#[test]
+fn dormant_focus_starts_only_the_selected_uuid_with_saved_or_zero_round_arguments() {
+    let daemon = RealDaemon::new();
+    let f = Fixture::new(daemon.home());
+    let vendor = "01234567-89ab-4cde-8abc-0123456789ab";
+    let transcript = f.home.join("claude-session.jsonl");
+    let empty = f.home.join("empty-rollout.jsonl");
+    fs::write(&transcript, b"saved session\n").unwrap();
+    fs::write(&empty, b"").unwrap();
+    for agent in ["claude", "codex"] {
+        script(
+            &f.bin.join(agent),
+            r#"
+            printf '%s\n' "$@" > "$HOME/args-$ANYONE_SESSION_ID"
+            IFS= read -r line
+        "#,
+        );
+    }
+    f.warm();
+    let resume = dormant_record(&f, &f.project, 1, None, Some((vendor, &transcript)));
+    let zero = dormant_record(&f, &f.project, 2, None, Some((vendor, &empty)));
+    let missing = dormant_record(&f, &f.project.join("removed"), 1, None, None);
+    let mut client =
+        Client::open_with_daemon(&f.home, f.hydrate(None), Some(daemon.executable().into()));
+    client.snapshot(|s| {
+        s.sessions.len() == 3 && s.sessions.iter().all(|s| s.lifecycle == Lifecycle::Dormant)
+    });
+    let socket = f.home.join("run/anyoned.sock");
+    assert!(!socket.exists());
+    let failed = client.workspace.focus(missing).unwrap();
+    assert!(matches!(
+        client.result(failed),
+        Err(Error::Launch(LaunchError::CwdUnavailable))
+    ));
+    assert!(!socket.exists());
+    assert_eq!(
+        row(&f.home, missing).error.as_deref(),
+        Some("会话原来的工作目录不可用")
+    );
+
+    let args = |uuid| f.home.join(format!("args-{}", model::uuid_text(&uuid)));
+    let focus = client.workspace.focus(resume).unwrap();
+    assert_eq!(client.result(focus).unwrap(), Outcome::Done);
+    assert_eq!(
+        remote_list(&f.home)
+            .into_iter()
+            .map(|s| s.uuid)
+            .collect::<Vec<_>>(),
+        [resume]
+    );
+    eventually(|| {
+        fs::read_to_string(args(resume)).is_ok_and(|line| line == format!("--resume\n{vendor}\n"))
+    });
+    let (snapshot, ..) = client.snapshot(|s| {
+        session(s, resume).is_some_and(|s| s.core_id.is_some()) && s.focused == Some(resume)
+    });
+    assert_eq!(
+        session(&snapshot, zero).unwrap().lifecycle,
+        Lifecycle::Dormant
+    );
+    assert!(!args(zero).exists());
+    assert!(!args(missing).exists());
+
+    let focus = client.workspace.focus(zero).unwrap();
+    assert_eq!(client.result(focus).unwrap(), Outcome::Done);
+    eventually(|| fs::read_to_string(args(zero)).is_ok_and(|line| line.contains("--no-daemon")));
+    let args = fs::read_to_string(args(zero)).unwrap();
+    assert!(!args.lines().any(|arg| arg == "resume" || arg == vendor));
+    assert_eq!(remote_list(&f.home).len(), 2);
+    assert_eq!(row(&f.home, zero).state, "Starting");
+    assert_eq!(row(&f.home, missing).state, "Dormant");
+}
+
+#[test]
+fn persisted_uncertain_spawn_missing_on_reopen_is_exited_with_a_reason() {
+    let temp = temp();
+    let f = Fixture::new(temp.path());
+    let uuid = insert_missing(&f.home, &f.project, "Starting");
+    {
+        let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+        store.mark_spawn_uncertain(model::uuid_text(&uuid)).unwrap();
+    }
+    let mut client = f.open();
+    let (snapshot, ..) = client.snapshot(|s| session(s, uuid).is_some());
+    let saved = session(&snapshot, uuid).unwrap();
+    assert_eq!(saved.lifecycle, Lifecycle::Exited);
+    assert!(
+        saved
+            .last_error
+            .as_deref()
+            .is_some_and(|text| text.contains("守护进程未找到"))
+    );
+    assert!(!f.home.join("run/anyoned.sock").exists());
+}
 
 #[test]
 fn transient_list_error_retries_and_unblocks_existing_session_commands() {

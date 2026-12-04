@@ -226,3 +226,66 @@ impl State {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[test]
+fn binding_cancels_pending_vendor_rounds() {
+    let temp = io::test_support::temp();
+    let home = temp.path().join("home");
+    let (mut store, _) = store::Store::open_at(&home).unwrap();
+    let project = store
+        .insert_project(&store::ProjectFields {
+            key: "lookup".into(),
+            name: "Lookup".into(),
+            root_path: home.to_str().unwrap().into(),
+            git_common_dir: None,
+            sort_order: 0,
+            created_at: 1,
+        })
+        .unwrap();
+    let uuid = io::new_uuid().unwrap();
+    commands::insert_session(
+        &mut store,
+        uuid,
+        project,
+        &home,
+        store::SessionLaunch::Profile(2),
+        Lifecycle::Starting,
+        None,
+    )
+    .unwrap();
+    let rows = store.load().unwrap();
+    let runtime = Arc::new(Runtime::start(Box::new(|_, _| {}), None, Some(home.clone())).unwrap());
+    let mut state = State::new(
+        store,
+        rows,
+        runtime,
+        Arc::default(),
+        home.clone(),
+        Arc::new(|_| {}),
+    );
+    let from = Instant::now();
+    state.sessions[0].schedule_vendor_lookup(from);
+    assert_eq!(
+        state.sessions[0]
+            .vendor_lookup
+            .due
+            .iter()
+            .map(|due| (*due - from).as_millis())
+            .collect::<Vec<_>>(),
+        [200, 500, 1500, 4000],
+    );
+    state.sessions[0].schedule_vendor_lookup(from + Duration::from_millis(20));
+    assert_eq!(state.sessions[0].vendor_lookup.due.len(), 8);
+    state
+        .bind_vendor(
+            0,
+            VendorSession {
+                id: "bound".into(),
+                transcript_path: Some(home.join("bound.jsonl")),
+            },
+        )
+        .unwrap();
+    state.sessions[0].schedule_vendor_lookup(from + Duration::from_secs(30));
+    assert!(state.sessions[0].vendor_lookup.due.is_empty());
+}

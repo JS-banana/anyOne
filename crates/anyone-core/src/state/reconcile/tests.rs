@@ -1,3 +1,4 @@
+use super::super::tests::{remote_list, row};
 use super::*;
 use crate::io::test_support::{Embedded, eventually};
 use anyoned::protocol::Exit;
@@ -95,4 +96,107 @@ fn changed_pid_start_time_rejects_a_stale_adoption_job() {
     let saved = state.store.load().unwrap();
     assert!(saved.projects.is_empty() && saved.sessions.is_empty());
     assert!(state.inventory.due.is_some());
+}
+
+#[test]
+fn successful_connection_advances_a_saturated_list_deadline_without_resetting_backoff() {
+    let daemon = Embedded::new();
+    let mut state = model(&daemon);
+    for _ in 0..8 {
+        state.listed(Err(RuntimeError::System));
+    }
+    let last = state.inventory.due.unwrap();
+    assert!(last.saturating_duration_since(Instant::now()) > Duration::from_secs(4));
+    state.schedule_list();
+    assert_eq!(state.inventory.due, Some(last));
+    let before = Instant::now();
+    state.connected_for_spawn();
+    let sooner = state.inventory.due.unwrap();
+    assert!(sooner >= before + LIST_DELAY && sooner <= Instant::now() + LIST_DELAY);
+    assert_eq!(state.inventory.retry_delay, MAX_LIST_DELAY);
+    state.connected_for_spawn();
+    assert_eq!(state.inventory.due, Some(sooner));
+    state.listed(Err(RuntimeError::System));
+    assert!(state.inventory.due.unwrap() > sooner);
+}
+
+#[test]
+fn closing_an_uncertain_spawn_waits_for_inventory_before_archiving() {
+    let daemon = Embedded::new();
+    let mut state = model(&daemon);
+    let project = state
+        .store
+        .insert_project(&store::ProjectFields {
+            key: "uncertain".into(),
+            name: "Uncertain".into(),
+            root_path: state.home.to_str().unwrap().into(),
+            git_common_dir: None,
+            sort_order: 0,
+            created_at: 1,
+        })
+        .unwrap();
+    for exists in [false, true] {
+        let uuid = io::new_uuid().unwrap();
+        let mut record = insert_session(
+            &mut state.store,
+            uuid,
+            project,
+            &state.home,
+            store::SessionLaunch::Profile(1),
+            Lifecycle::Starting,
+            None,
+        )
+        .unwrap();
+        state.store.mark_spawn_uncertain(&record.id).unwrap();
+        record.spawn_uncertain = true;
+        state.sessions.push(Session::new(uuid, record));
+        state.inventory.known = false;
+        if exists {
+            state
+                .runtime
+                .spawn_resolved(
+                    uuid,
+                    crate::agents::LaunchSpec {
+                        argv: vec!["/bin/sleep".into(), "30".into()],
+                        cwd: state.home.clone(),
+                        env: Vec::new(),
+                        ignored_env: Vec::new(),
+                    },
+                    GRID,
+                    Default::default(),
+                )
+                .unwrap();
+        }
+        state.command(1, Action::CloseSession(uuid));
+        let pending = row(&state.home, uuid);
+        assert!(pending.closing && pending.archived.is_none());
+        assert_eq!(pending.state, "Starting");
+        let remotes = remote_list(&state.home);
+        assert_eq!(
+            remotes
+                .iter()
+                .any(|remote| remote.uuid == uuid && remote.exit.is_none()),
+            exists
+        );
+        state.listed(Ok(remotes));
+        if exists {
+            eventually(|| {
+                remote_list(&state.home)
+                    .iter()
+                    .all(|remote| remote.uuid != uuid || remote.exit.is_some())
+            });
+            state.listed(Ok(remote_list(&state.home)));
+        }
+        let archived = row(&state.home, uuid);
+        assert!(archived.archived.is_some());
+        if !exists {
+            assert_eq!(archived.state, "Exited");
+            assert!(
+                archived
+                    .error
+                    .as_deref()
+                    .is_some_and(|text| text.contains("守护进程未找到"))
+            );
+        }
+    }
 }

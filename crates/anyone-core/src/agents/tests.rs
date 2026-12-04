@@ -326,3 +326,58 @@ fn empty_pi_and_shell_recover_with_new_arguments() {
         );
     }
 }
+
+#[test]
+fn process_arguments_identify_versioned_claude_and_pi_scripts() {
+    for (argv, executable, expected) in [
+        (
+            &["/Users/fixture/.local/share/claude/versions/2.1.333"][..],
+            "/fixture/2.1.333",
+            AgentKind::Claude,
+        ),
+        (
+            &["claude", "--session-id", UUID][..],
+            "/fixture/2.1.333",
+            AgentKind::Claude,
+        ),
+        (
+            &[
+                "/opt/bin/node",
+                "/opt/lib/node_modules/@vendor/pi-coding-agent/dist/cli.js",
+            ][..],
+            "/opt/bin/node",
+            AgentKind::Pi,
+        ),
+        (&["node", "/opt/bin/pi"][..], "/opt/bin/node", AgentKind::Pi),
+        (&["sh", "-lc", "claude"][..], "/bin/sh", AgentKind::Shell),
+        (
+            &["node", "some.js", "/opt/bin/pi"][..],
+            "/opt/bin/node",
+            AgentKind::Shell,
+        ),
+    ] {
+        let argv = argv.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            AgentKind::from_process(&argv, Some(Path::new(executable))),
+            expected
+        );
+    }
+}
+
+#[test]
+fn pi_recovery_preserves_a_vendor_id_when_the_transcript_exists() {
+    let temp = temp();
+    let home = temp.path().join("h");
+    cache(&home, "/bin/zsh");
+    let dirs = dirs(temp.path());
+    let transcript = temp.path().join("pi.jsonl");
+    fixture(&transcript, "previous session\n");
+    let mut record = session(AgentKind::Pi, temp.path());
+    record.vendor_session_id = Some(VENDOR.into());
+    record.transcript_path = Some(transcript.to_str().unwrap().into());
+    let spec = recover(&record, &detected(), &home, &dirs).unwrap();
+    assert_eq!(spec.mode, RecoveryMode::Resume);
+    let mut expected = launch(&record, &detected(), &home).unwrap().argv;
+    *expected.last_mut().unwrap() = VENDOR.into();
+    assert_eq!(spec.launch.argv, expected);
+}

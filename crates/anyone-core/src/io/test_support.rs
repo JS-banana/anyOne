@@ -121,6 +121,10 @@ impl RealDaemon {
         self.home.path()
     }
 
+    pub fn executable(&self) -> &Path {
+        &self.binary.path
+    }
+
     pub fn runtime(&self, callback: Box<Callback>) -> Runtime {
         Runtime::start(
             callback,

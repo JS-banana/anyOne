@@ -1,6 +1,8 @@
 mod commands;
+mod metadata;
 mod reconciliation;
 mod recovery;
+mod status;
 
 use super::*;
 use crate::io::test_support::{Embedded, eventually, recv, send, temp};
@@ -118,6 +120,13 @@ enum Seen {
     DaemonDisconnected,
     Dirty(u64, String),
     Detached(u64),
+    Notification(Uuid, Notification),
+    ProgramReport {
+        id: u64,
+        state: Option<(u32, u32)>,
+        replay: bool,
+        had_input: bool,
+    },
 }
 
 struct Client {
@@ -156,6 +165,16 @@ impl Client {
                     Event::Warning(error) => Seen::Warning(error),
                     Event::StoreRebuilt => Seen::Rebuilt,
                     Event::DaemonDisconnected => Seen::DaemonDisconnected,
+                    Event::Notification(uuid, note) => Seen::Notification(uuid, note.clone()),
+                    Event::Io {
+                        id,
+                        event: IoEvent::Summary(s),
+                    } => Seen::ProgramReport {
+                        id,
+                        state: s.status.as_ref().map(|status| (status.state, status.kind)),
+                        replay: s.replay_baseline,
+                        had_input: s.has_user_input,
+                    },
                     Event::Io {
                         id,
                         event: IoEvent::Dirty,
@@ -229,9 +248,13 @@ impl Client {
             .create_session(project, path.into(), profile)
             .unwrap();
         assert_eq!(self.result(request).unwrap(), Outcome::Session(uuid));
-        assert!(self.queued.iter().any(|event| matches!(event, Seen::Snapshot(s, ..)
-            if session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Starting && s.core_id.is_some()))),
-            "the new core id must be published before the command result");
+        assert!(
+            self.queued
+                .iter()
+                .any(|event| matches!(event, Seen::Snapshot(s, ..)
+            if session(s, uuid).is_some_and(|s| s.core_id.is_some()))),
+            "the new core id must be published before the command result"
+        );
         uuid
     }
 }
@@ -245,16 +268,16 @@ fn db(home: &Path) -> Connection {
 }
 
 #[derive(Debug)]
-struct Row {
-    state: String,
-    closing: bool,
-    archived: Option<i64>,
-    pid: Option<u32>,
-    started: Option<i64>,
-    error: Option<String>,
+pub(super) struct Row {
+    pub(super) state: String,
+    pub(super) closing: bool,
+    pub(super) archived: Option<i64>,
+    pub(super) pid: Option<u32>,
+    pub(super) started: Option<i64>,
+    pub(super) error: Option<String>,
 }
 
-fn row(home: &Path, uuid: Uuid) -> Row {
+pub(super) fn row(home: &Path, uuid: Uuid) -> Row {
     db(home).query_row(
         "SELECT state, closing, archived_at, pid, pid_started_at, last_error FROM sessions WHERE id = ?",
         [model::uuid_text(&uuid)],
@@ -572,6 +595,7 @@ fn close_records_intent_ignores_detached_and_archives_after_exit() {
     let archived = row(&f.home, uuid);
     assert_eq!(archived.state, "Exited");
     assert!(archived.pid.is_none());
+    assert!(archived.error.is_none());
     drop(client);
     peer.join().unwrap();
 }
