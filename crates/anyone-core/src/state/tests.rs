@@ -132,6 +132,14 @@ impl Client {
     }
 
     fn open_with_daemon(home: &Path, hydrate: Box<Hydrate>, anyoned_path: Option<PathBuf>) -> Self {
+        Self::open_inner(home, Some(hydrate), anyoned_path)
+    }
+
+    fn open_inner(
+        home: &Path,
+        hydrate: Option<Box<Hydrate>>,
+        anyoned_path: Option<PathBuf>,
+    ) -> Self {
         let (tx, events) = mpsc::channel();
         let workspace = Workspace::open_inner(
             home.into(),
@@ -581,13 +589,13 @@ fn persists_fingerprint_and_restarts_without_attaching_then_replays_on_focus() {
     assert!(matches!(client.result(blocked), Err(Error::ProjectInUse)));
     drop(client);
 
-    let mut client = f.open();
+    // Use the warmed cache without starting a refresh that could race sampling.
+    let mut client = Client::open_inner(&f.home, None, None);
     let (reopened, _, state_thread) =
         client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live));
     assert!(session(&reopened, uuid).unwrap().core_id.is_none());
     assert_eq!(remote_list(&f.home)[0].pid, bound.pid.unwrap() as i32);
     // Not even a passive Live session needs periodic mailbox polling.
-    thread::sleep(Duration::from_millis(100));
     let cpu = thread_cpu_micros(state_thread);
     thread::sleep(Duration::from_millis(500));
     let idle = thread_cpu_micros(state_thread) - cpu;

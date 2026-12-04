@@ -176,7 +176,9 @@ impl Workspace {
             home,
             anyoned_path,
             events,
-            Box::new(|home, cancelled| env::refresh_at(home, None, cancelled)),
+            Some(Box::new(|home, cancelled| {
+                env::refresh_at(home, None, cancelled)
+            })),
         )
     }
 
@@ -184,7 +186,7 @@ impl Workspace {
         home: PathBuf,
         anyoned_path: Option<PathBuf>,
         events: impl for<'a> Fn(Event<'a>) + Send + Sync + 'static,
-        hydrate: Box<Hydrate>,
+        hydrate: Option<Box<Hydrate>>,
     ) -> Result<Self, Error> {
         let events: Arc<Events> = Arc::new(events);
         let mailbox = Arc::<Mailbox>::default();

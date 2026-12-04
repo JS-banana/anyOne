@@ -143,7 +143,7 @@ impl State {
         }
     }
 
-    pub(super) fn run(&mut self, hydrate: Box<Hydrate>) {
+    fn start_hydration(&mut self, hydrate: Box<Hydrate>) {
         let home = self.home.clone();
         let mailbox = self.mailbox.clone();
         match thread::Builder::new()
@@ -156,6 +156,12 @@ impl State {
             }) {
             Ok(thread) => self.hydration = Some(thread),
             Err(error) => self.warn(error.into()),
+        }
+    }
+
+    pub(super) fn run(&mut self, hydrate: Option<Box<Hydrate>>) {
+        if let Some(hydrate) = hydrate {
+            self.start_hydration(hydrate);
         }
         self.list_sessions();
         let mut deferred = VecDeque::new();
