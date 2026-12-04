@@ -25,7 +25,7 @@ pub(super) enum Action {
     UpdateProfile(i64, store::ProfileFields),
     RemoveProfile(i64),
     SetDefaultProfile(i64),
-    CreateSession(Uuid, i64, PathBuf, i64),
+    CreateSession(Option<Uuid>, i64, PathBuf, i64),
     Focus(Uuid),
     SetVisible(Uuid, bool),
     CloseSession(Uuid),
@@ -85,8 +85,22 @@ impl Workspace {
         profile_id: i64,
     ) -> Result<(CommandId, Uuid), Error> {
         let uuid = io::new_uuid().map_err(Error::Runtime)?;
-        let request = self.submit(Action::CreateSession(uuid, project_id, cwd, profile_id))?;
+        let request = self.submit(Action::CreateSession(
+            Some(uuid),
+            project_id,
+            cwd,
+            profile_id,
+        ))?;
         Ok((request, uuid))
+    }
+
+    pub(crate) fn queue_session(
+        &self,
+        project_id: i64,
+        cwd: PathBuf,
+        profile_id: i64,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::CreateSession(None, project_id, cwd, profile_id))
     }
 
     pub fn focus(&self, uuid: Uuid) -> Result<CommandId, Error> {
@@ -119,8 +133,12 @@ impl State {
                 return;
             }
             Action::CreateSession(uuid, project, cwd, profile) => {
-                match self.create(uuid, project, &cwd, profile) {
-                    Ok(()) => {
+                let created = uuid
+                    .map_or_else(io::new_uuid, Ok)
+                    .map_err(Error::Runtime)
+                    .and_then(|uuid| self.create(uuid, project, &cwd, profile).map(|()| uuid));
+                match created {
+                    Ok(uuid) => {
                         self.push_snapshot();
                         let _ = self.mailbox.send(Message::Launch(request, uuid));
                         return;
@@ -354,11 +372,18 @@ impl State {
         cwd: &Path,
         profile_id: i64,
     ) -> Result<(), Error> {
+        let project = self
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .ok_or(Error::NotFound)?;
+        let cwd = if cwd.as_os_str().is_empty() {
+            Path::new(&project.fields.root_path)
+        } else {
+            cwd
+        };
         if !cwd.is_absolute() {
             return Err(Error::Invalid);
-        }
-        if !self.projects.iter().any(|p| p.id == project_id) {
-            return Err(Error::NotFound);
         }
         let profile = self
             .profiles
@@ -399,9 +424,10 @@ impl State {
                 hydrated.for_session(&s.row.id),
             )
         });
+        let option = s.row.launch.option_as_alt.as_str().into();
         let spawned = match spec.map_err(Error::Launch).and_then(|spec| {
             self.runtime
-                .spawn_resolved(uuid, spec, INITIAL_SIZE)
+                .spawn_resolved(uuid, spec, INITIAL_SIZE, option)
                 .map_err(|error| match error {
                     io::SpawnError::Runtime(error) => Error::Runtime(error),
                     io::SpawnError::Uncertain => Error::SpawnUncertain,
@@ -514,7 +540,8 @@ impl State {
         }
         if s.core_id.is_none() && matches!(s.lifecycle(), Lifecycle::Live | Lifecycle::Exited) {
             if let Some(size) = s.remote {
-                let id = match self.runtime.attach(s.uuid, size) {
+                let option = s.row.launch.option_as_alt.as_str().into();
+                let id = match self.runtime.attach_with_option(s.uuid, size, option) {
                     Ok(id) => id,
                     Err(error) => {
                         if matches!(error, RuntimeError::Unknown | RuntimeError::NotRunning) {

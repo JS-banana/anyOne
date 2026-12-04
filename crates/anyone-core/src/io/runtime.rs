@@ -1,7 +1,7 @@
 //! Public runtime operations and the worker's command mailbox.
 use super::{Driver, kqueue::Queue};
 use crate::{
-    ffi::{ANYONE_MOUSE_MOTION, AnyoneMouseEvent},
+    ffi::{ANYONE_MOUSE_MOTION, AnyoneMouseEvent, AnyoneOptionAsAlt},
     vt::{
         AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, Atlas, Notification, ProgramStatus,
         SelectionError, Terminal,
@@ -80,6 +80,7 @@ pub(crate) struct Spawned {
 pub(super) struct ResolvedSpawn {
     pub uuid: Uuid,
     pub env: Vec<(OsString, OsString)>,
+    pub option_as_alt: AnyoneOptionAsAlt,
 }
 
 #[derive(Clone, Default)]
@@ -136,9 +137,6 @@ pub(super) struct Shared {
 pub(super) struct Inbox {
     pub(super) commands: VecDeque<Command>,
     pub(super) sessions: HashMap<u64, Access>,
-    // Session-scoped glyph borrows pin active screens. The atlas separately
-    // guards only the latest glyph payload against asynchronous invalidation.
-    pub(super) render_borrows: HashMap<u64, Screen>,
     pub(super) stopping: bool,
     #[cfg(test)]
     pub(super) restore_observer: Option<mpsc::Sender<RestoreQueued>>,
@@ -154,7 +152,7 @@ pub(super) struct RestoreQueued {
 pub(super) enum Command {
     Spawn(Spawn, Option<ResolvedSpawn>, SpawnReply),
     ListSessions,
-    Attach(Uuid, Size, AttachReply),
+    Attach(Uuid, Size, AnyoneOptionAsAlt, AttachReply),
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
     Write(u64, Vec<u8>),
     Input(u64, Input),
@@ -220,6 +218,7 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    #[cfg(test)]
     pub(crate) fn new(callback: Box<Callback>, executable: Option<PathBuf>) -> io::Result<Self> {
         Self::start(callback, executable, None)
     }
@@ -318,6 +317,7 @@ impl Runtime {
         uuid: Uuid,
         spec: crate::agents::LaunchSpec,
         size: Size,
+        option_as_alt: AnyoneOptionAsAlt,
     ) -> Result<Spawned, SpawnError> {
         self.spawn_inner(
             Spawn {
@@ -328,6 +328,7 @@ impl Runtime {
             Some(ResolvedSpawn {
                 uuid,
                 env: spec.env,
+                option_as_alt,
             }),
         )
     }
@@ -372,6 +373,15 @@ impl Runtime {
     }
 
     pub(crate) fn attach(&self, uuid: Uuid, size: Size) -> Result<u64, Error> {
+        self.attach_with_option(uuid, size, AnyoneOptionAsAlt::default())
+    }
+
+    pub(crate) fn attach_with_option(
+        &self,
+        uuid: Uuid,
+        size: Size,
+        option: AnyoneOptionAsAlt,
+    ) -> Result<u64, Error> {
         // SAFETY: pthread_main_np just inspects the calling thread on Darwin.
         if self.on_worker() || unsafe { libc::pthread_main_np() } != 0 {
             return Err(Error::WouldBlock);
@@ -381,7 +391,9 @@ impl Runtime {
         }
         let (send, recv) = mpsc::sync_channel(1);
         self.submit(|inbox| {
-            inbox.commands.push_back(Command::Attach(uuid, size, send));
+            inbox
+                .commands
+                .push_back(Command::Attach(uuid, size, option, send));
             Ok(())
         })?;
         recv.recv().map_err(|_| Error::Stopped)?
@@ -509,7 +521,6 @@ impl Runtime {
 
     pub(crate) fn close(&self, id: u64) -> Result<(), Error> {
         self.submit(|inbox| {
-            inbox.render_borrows.remove(&id);
             inbox.sessions.remove(&id).ok_or(Error::Unknown)?;
             inbox.commands.push_back(Command::Close(id));
             Ok(())
@@ -534,7 +545,6 @@ impl Runtime {
     /// Release a local handle without closing its process or ring.
     pub(crate) fn release(&self, id: u64) -> Result<(), Error> {
         self.submit(|inbox| {
-            inbox.render_borrows.remove(&id);
             inbox.sessions.remove(&id).ok_or(Error::Unknown)?;
             inbox.commands.push_back(Command::Release(id));
             Ok(())
@@ -580,33 +590,26 @@ impl Runtime {
             })
     }
 
+    pub(crate) fn request_frame_copy(&self, id: u64) -> Result<(), Error> {
+        self.screen(id)?.lock().unwrap().request_frame_copy();
+        Ok(())
+    }
+
     pub fn render_frame(
         &self,
         id: u64,
         cells: &mut [MaybeUninit<AnyoneRenderCell>],
         out: &mut AnyoneFrame,
     ) -> AnyoneRenderResult {
-        let screen = {
-            let mut inbox = self.shared.inbox.lock().unwrap();
-            inbox.render_borrows.remove(&id);
-            let Some(access) = inbox.sessions.get(&id) else {
-                return AnyoneRenderResult::AnyoneRenderUnknownSession;
-            };
-            Arc::clone(&access.screen)
-        };
+        let screen = self.screen(id);
         // No IO code takes the atlas lock. Never hold the mailbox lock while
         // flattening the snapshot, nor wait for the atlas holding the VT lock.
-        let result = {
-            let mut atlas = self.shared.atlas.lock().unwrap();
-            screen.lock().unwrap().render_frame(&mut atlas, cells, out)
+        let mut atlas = self.shared.atlas.lock().unwrap();
+        let Ok(screen) = screen else {
+            atlas.end_frame_borrow();
+            return AnyoneRenderResult::AnyoneRenderUnknownSession;
         };
-        if out.missing_count != 0 {
-            let mut inbox = self.shared.inbox.lock().unwrap();
-            if !inbox.stopping && inbox.sessions.contains_key(&id) {
-                inbox.render_borrows.insert(id, screen);
-            }
-        }
-        result
+        screen.lock().unwrap().render_frame(&mut atlas, cells, out)
     }
 
     pub fn reset_glyphs(&self, cols: u16, rows: u16) -> u64 {
@@ -644,9 +647,8 @@ impl Runtime {
         let thread = self.thread.lock().unwrap().take();
         if let Some(thread) = thread {
             self.request_stop();
-            let joined = thread.join();
-            self.shared.inbox.lock().unwrap().render_borrows.clear();
-            joined
+            thread
+                .join()
                 .map_err(|_| Error::System)?
                 .map_err(|_| Error::System)?;
         }

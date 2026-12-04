@@ -85,24 +85,25 @@ final class TerminalRenderer {
 
   struct Surface {
     let texture: any MTLTexture
-    var drawable: (any CAMetalDrawable)?
+    var present: ((any MTLCommandBuffer) -> Void)?
   }
 
   enum Outcome: Sendable {
     case idle(blinking: Bool)
-    case presented(TerminalCursorGeometry)
+    case submitted(TerminalCursorGeometry)
     case noSurface
   }
 
   private let ring = [Slot(), Slot(), Slot()]
   private var next = 0
   private var latest: (slot: Int, info: AnyoneFrame)?
+  private var frameSession: UInt64?
   private var pending = false
   private var paintedCursor: Bool?
   private var lastCommand: (any MTLCommandBuffer)?
   private var atlas: TerminalGlyphAtlas?
   private var atlasScale: CGFloat?
-  private var generation: UInt64 = 0
+  private(set) var generation: UInt64 = 0
 
   init(atlasLimits: AtlasLimits = .standard) throws {
     self.atlasLimits = atlasLimits
@@ -165,6 +166,15 @@ final class TerminalRenderer {
     cursorStyleOverride: UInt8? = nil, surface: () -> Surface?
   ) throws -> Outcome {
     guard atlas != nil else { throw TerminalRenderError.resource }
+    if frameSession != id {
+      // The ring contains the previous session's cells. Re-copy the new
+      // session's cached frame even if it has no VT dirt; keep the atlas.
+      latest = nil
+      paintedCursor = nil
+      pending = false
+      _ = anyone_session_request_frame_copy(runtime, id)
+      frameSession = id
+    }
     let slot = ring[next]
     slot.available.wait()
     do {
@@ -211,6 +221,9 @@ final class TerminalRenderer {
           latest = (next, info)
           next = (next + 1) % ring.count
           pending = true
+        case UInt32(AnyoneRenderUnknownSession.rawValue):
+          // Workspace close/release can win the race with the next snapshot.
+          return .idle(blinking: false)
         default: throw TerminalRenderError.frame
         }
         break
@@ -238,7 +251,7 @@ final class TerminalRenderer {
       lastCommand = command
       pending = false
       paintedCursor = showCursor
-      return .presented(cursor)
+      return .submitted(cursor)
     } catch {
       drawingSlot.available.signal()
       throw error
@@ -296,7 +309,7 @@ final class TerminalRenderer {
       encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: count)
     }
     encoder.endEncoding()
-    if let drawable = target.drawable { command.present(drawable) }
+    target.present?(command)
     let available = slot.available
     command.addCompletedHandler { _ in available.signal() }
     command.commit()
@@ -339,7 +352,7 @@ final class TerminalRenderer {
       Thread.sleep(forTimeInterval: min(0.02, remaining))
       result = try drawImage()
     }
-    guard case .presented = result, let command = lastCommand else {
+    guard case .submitted = result, let command = lastCommand else {
       throw TerminalRenderError.frame
     }
     command.waitUntilCompleted()

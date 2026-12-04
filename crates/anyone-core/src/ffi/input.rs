@@ -45,7 +45,7 @@ pub unsafe extern "C" fn anyone_session_mouse(
     boundary(AnyoneStatus::AnyoneSystemError, || {
         result_status((|| {
             // SAFETY: the caller keeps the event and runtime live for the call.
-            let (rt, event) = unsafe { (runtime(rt)?, input(event, 1)?[0]) };
+            let (rt, mut event) = unsafe { (runtime(rt)?, input(event, 1)?[0]) };
             if event.action > ANYONE_MOUSE_MOTION
                 || event.button > ANYONE_MOUSE_MIDDLE
                 || (event.action != ANYONE_MOUSE_MOTION && event.button == ANYONE_MOUSE_NONE)
@@ -57,6 +57,7 @@ pub unsafe extern "C" fn anyone_session_mouse(
             {
                 return Err(io::Error::Invalid);
             }
+            event.modifiers &= !ANYONE_MOD_LEFT_OPTION;
             rt.mouse(id, event)
         })())
     })
@@ -90,7 +91,7 @@ pub unsafe extern "C" fn anyone_session_scroll(
             lines: delta_lines,
             x_px,
             y_px,
-            modifiers: mods,
+            modifiers: mods & !ANYONE_MOD_LEFT_OPTION,
         };
         // SAFETY: caller keeps the runtime live for the call.
         result_status(unsafe { runtime(rt).and_then(|rt| rt.scroll(id, scroll)) })
@@ -124,14 +125,31 @@ pub const ANYONE_MOD_CONTROL: u16 = 1 << 1;
 pub const ANYONE_MOD_OPTION: u16 = 1 << 2;
 pub const ANYONE_MOD_COMMAND: u16 = 1 << 3;
 pub const ANYONE_MOD_CAPS_LOCK: u16 = 1 << 4;
-/// Active Option side: right if set, left if clear. Ignored without Option.
+/// Device sides; both may be set. An unsided Option falls back to left.
 pub const ANYONE_MOD_RIGHT_OPTION: u16 = 1 << 8;
-const KEY_MODS: u16 = ANYONE_MOD_SHIFT
-    | ANYONE_MOD_CONTROL
-    | ANYONE_MOD_OPTION
-    | ANYONE_MOD_COMMAND
-    | ANYONE_MOD_CAPS_LOCK
-    | ANYONE_MOD_RIGHT_OPTION;
+pub const ANYONE_MOD_LEFT_OPTION: u16 = 1 << 9;
+pub(crate) const OPTION_MODS: u16 =
+    ANYONE_MOD_OPTION | ANYONE_MOD_RIGHT_OPTION | ANYONE_MOD_LEFT_OPTION;
+
+/// Pure policy check shared by the VT encoder and the host's IME routing.
+/// option_as_alt is an AnyoneOptionAsAlt value; unknown values don't map to Alt.
+#[unsafe(no_mangle)]
+pub extern "C" fn anyone_option_maps_to_alt(option_as_alt: u32, modifiers: u16) -> bool {
+    use super::AnyoneOptionAsAlt::*;
+    if modifiers & ANYONE_MOD_OPTION == 0 {
+        return false;
+    }
+    let right = modifiers & ANYONE_MOD_RIGHT_OPTION != 0;
+    let left = modifiers & ANYONE_MOD_LEFT_OPTION != 0 || !right;
+    match option_as_alt {
+        n if n == AnyoneAltBoth as u32 => true,
+        n if n == AnyoneAltLeft as u32 => left,
+        n if n == AnyoneAltRight as u32 => right,
+        _ => false,
+    }
+}
+const KEY_MODS: u16 =
+    ANYONE_MOD_SHIFT | ANYONE_MOD_CONTROL | OPTION_MODS | ANYONE_MOD_COMMAND | ANYONE_MOD_CAPS_LOCK;
 
 #[repr(C)]
 pub struct AnyoneKeyEvent {
@@ -383,7 +401,7 @@ mod tests {
 
     fn measure_key_to_dirty(daemon: &RealDaemon, idle: Duration) {
         let (send, recv) = std::sync::mpsc::channel();
-        let rt = AnyoneRuntime(daemon.runtime(Box::new(move |_, event| {
+        let rt = AnyoneRuntime::owned(daemon.runtime(Box::new(move |_, event| {
             let ready = matches!(event, io::Event::Summary(s) if s.title == "echo-ready");
             if ready || matches!(event, io::Event::Dirty) {
                 let _ = send.send((ready, std::time::Instant::now()));

@@ -41,11 +41,13 @@ extension TerminalView {
     allowUnsafe: Bool = false, payload read: @escaping @Sendable () -> TerminalPaste?
   ) {
     guard acceptsWrites, let input = inputSession else { return }
+    let revision = bindingRevision
     enqueueInput { [weak self] in
       guard let payload = read() else { return }
       let status = input.paste(payload, allowUnsafe: allowUnsafe)
       DispatchQueue.main.async {
-        self?.pasteFinished(status, payload: payload, allowUnsafe: allowUnsafe)
+        guard let self, self.bindingRevision == revision else { return }
+        self.pasteFinished(status, payload: payload, allowUnsafe: allowUnsafe)
       }
     }
   }
@@ -53,8 +55,10 @@ extension TerminalView {
   private func pasteFinished(_ status: UInt32, payload: TerminalPaste, allowUnsafe: Bool) {
     guard acceptsWrites, inputSession != nil else { return }
     if status == UInt32(AnyoneUnsafe.rawValue), !allowUnsafe {
+      let revision = bindingRevision
       TerminalPaste.confirmUnsafe(status, ask: presentPasteWarning) { [weak self] in
-        self?.submitPaste(allowUnsafe: true) { payload }
+        guard let self, self.bindingRevision == revision else { return }
+        self.submitPaste(allowUnsafe: true) { payload }
       }
     } else if status != UInt32(AnyoneOk.rawValue) {
       logger.error("paste failed (status=\(status))")

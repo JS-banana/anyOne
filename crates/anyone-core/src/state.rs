@@ -46,6 +46,7 @@ pub enum Error {
     ProcessWatchUnavailable(Uuid),
     NeedsRecovery,
     Detached,
+    SessionDisplaced(Uuid),
     Launch(crate::agents::LaunchError),
 }
 
@@ -95,7 +96,7 @@ enum Message {
     Summary(u64, Box<Summary>),
     Command(CommandId, Action),
     Launch(CommandId, Uuid),
-    Hydrated(Option<Box<env::Hydrated>>),
+    Hydrated(Option<Box<env::Hydrated>>, u64),
     ProjectResolved(Result<git::ProjectIdentity, Error>),
     Sessions(Result<Vec<anyoned::protocol::Session>, RuntimeError>),
     Remote(io::RemoteEvent),
@@ -182,7 +183,7 @@ impl Workspace {
         )
     }
 
-    fn open_inner(
+    pub(crate) fn open_inner(
         home: PathBuf,
         anyoned_path: Option<PathBuf>,
         events: impl for<'a> Fn(Event<'a>) + Send + Sync + 'static,

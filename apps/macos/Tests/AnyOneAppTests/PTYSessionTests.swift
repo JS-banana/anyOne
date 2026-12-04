@@ -3,7 +3,9 @@ import CAnyoneCore
 import Darwin
 import Dispatch
 import Foundation
+import Metal
 import Testing
+import os
 
 @testable import AnyOneApp
 
@@ -24,8 +26,6 @@ private let onEvent:
     state.completed.signal()
   }
 
-// Keep tests that touch the process-wide ANYONE_HOME in this suite.
-// WelcomeStateTests does not read or change the environment.
 @Suite(.serialized)
 struct PTYSessionTests {
   @Test func swiftSpawnsPTYAndReadsFinalScreen() async throws {
@@ -38,7 +38,7 @@ struct PTYSessionTests {
       let marker = home.appendingPathComponent("pid")
       let script = #"printf 'ABCDEFGHIJKL'; printf '%s\n' "$$" > "$1"; exec /bin/sleep 30"#
       let view = TerminalView(
-        argv: ["/bin/sh", "-c", script, "sh", marker.path], daemonURL: executable,
+        argv: ["/bin/sh", "-c", script, "sh", marker.path], daemonURL: executable, home: home,
         atlasLimits: .init(initial: 36, maximum: 36))
       // Drive the same view/worker path without a window server refresh or drawable.
       view.updateSurface(
@@ -51,7 +51,7 @@ struct PTYSessionTests {
           pid = await Task.detached { Self.readPID(marker) }.value
         }
         if let pid {
-          view.requestFrame { nil }
+          view.requestFrame(surface: { nil })
           if view.failed && kill(pid, 0) == -1 && errno == ESRCH {
             reaped = true
             break
@@ -85,7 +85,7 @@ struct PTYSessionTests {
       terminal.start(
         .spawn(["/usr/bin/true"], cwd: home.path),
         size: TerminalSurfaceSize(width: 240, height: 100, scale: 1), visible: true,
-        events: try #require(events), daemonURL: executable, atlasLimits: .standard
+        events: try #require(events), daemonURL: executable, home: home, atlasLimits: .standard
       ) { _ in }
       events = nil
       let marker = home.appendingPathComponent("daemon.pid")
@@ -112,16 +112,12 @@ struct PTYSessionTests {
 
   @MainActor private func withDaemonHome(_ run: (URL) async throws -> Void) async throws {
     let home = URL(fileURLWithPath: "/tmp").appendingPathComponent("anyone-\(UUID().uuidString)")
-    let oldHome = getenv("ANYONE_HOME").map { String(cString: $0) }
-    defer {
-      if let oldHome { setenv("ANYONE_HOME", oldHome, 1) } else { unsetenv("ANYONE_HOME") }
-    }
     let result: Result<Void, any Error>
     do {
       try await Task.detached {
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(
+          at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
       }.value
-      try #require(setenv("ANYONE_HOME", home.path, 1) == 0)
       try await run(home)
       result = .success(())
     } catch {
@@ -139,7 +135,7 @@ struct PTYSessionTests {
     ] {
       let view = TerminalView(argv: ["/usr/bin/true"])
       await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-        let events = TerminalEvents(notice: { notice in
+        let events = TerminalEvents(notice: { _, notice in
           view.showNotice(notice)
           done.resume()
         })
@@ -162,7 +158,7 @@ struct PTYSessionTests {
       let script =
         #"/bin/stty raw -echo; printf 'ready'; printf '%s' "$ANYONE_SESSION_ID" > "$1"; exec /bin/cat"#
       let view = TerminalView(
-        argv: ["/bin/sh", "-c", script, "sh", marker.path], daemonURL: executable)
+        argv: ["/bin/sh", "-c", script, "sh", marker.path], daemonURL: executable, home: home)
       view.updateSurface(
         TerminalSurfaceSize(width: 240, height: 100, scale: 1), attached: true, showing: false)
       let deadline = ContinuousClock.now + .seconds(5)
@@ -178,7 +174,7 @@ struct PTYSessionTests {
       let grid = TerminalGrid(cols: 40, rows: 6)
       let (runtime, id, metrics) = try await Task.detached {
         let metrics = TerminalFonts(scale: 1).metrics
-        let runtime = try TerminalRuntime()
+        let runtime = try TerminalRuntime(home: home)
         return (runtime, try runtime.attach(token, grid: grid, metrics: metrics), metrics)
       }.value
       #expect(throws: TerminalSessionError.self) {
@@ -221,24 +217,17 @@ struct PTYSessionTests {
     let fm = FileManager.default
     let home = URL(fileURLWithPath: "/tmp").appendingPathComponent("anyone-\(UUID().uuidString)")
     try fm.createDirectory(at: home, withIntermediateDirectories: false)
-    let oldHome = getenv("ANYONE_HOME").map { String(cString: $0) }
-    defer {
-      if let oldHome {
-        setenv("ANYONE_HOME", oldHome, 1)
-      } else {
-        unsetenv("ANYONE_HOME")
-      }
-      removeDaemonHome(home)
-    }
-    try #require(setenv("ANYONE_HOME", home.path, 1) == 0)
+    defer { removeDaemonHome(home) }
     let executable = try recordingExecutable(in: home)
 
     let state = ExitContext()
     let ctx = Unmanaged.passRetained(state)
     defer { ctx.release() }
     let runtime = try #require(
-      withTerminalText(executable.path) { path in
-        anyone_runtime_new(onEvent, ctx.toOpaque(), path.ptr, path.len)
+      withTerminalText(home.path) { home in
+        withTerminalText(executable.path) { daemon in
+          anyone_runtime_new_at(home, daemon, onEvent, ctx.toOpaque())
+        }
       })
     defer { #expect(anyone_runtime_free(runtime) == UInt32(AnyoneOk.rawValue)) }
     let args = ["/bin/sh", "-c", #"printf "anyOne-%s\n" ok; exit 3"#, "/tmp"].map {
@@ -290,8 +279,10 @@ struct PTYSessionTests {
     return try makeExecutable(script, in: home)
   }
 
-  private static func makeExecutable(_ script: String, in home: URL) throws -> URL {
-    let wrapper = home.appendingPathComponent("start-daemon")
+  private static func makeExecutable(
+    _ script: String, in home: URL, name: String = "start-daemon"
+  ) throws -> URL {
+    let wrapper = home.appendingPathComponent(name)
     try script.write(to: wrapper, atomically: false, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wrapper.path)
     return wrapper
@@ -315,3 +306,306 @@ struct PTYSessionTests {
     try? FileManager.default.removeItem(at: home)
   }
 }
+
+extension PTYSessionTests {
+  @Test @MainActor func workspaceOpensAndSwitchesResidentTerminalFrames() async throws {
+    try await withDaemonHome { home in
+      let fixtures: Result<(URL, URL, URL), any Error> = await onUtility {
+        Result {
+          let daemon = try Self.recordingExecutable(in: home)
+          let shell = try Self.makeExecutable(
+            #"""
+            #!/bin/sh
+            /bin/stty raw -echo
+            printf '%s' "${PWD##*/}"
+            exec /bin/cat
+            """#, in: home, name: "fake-shell")
+          let variables = [
+            ["PATH", "/usr/bin:/bin"], ["HOME", home.path], ["SHELL", shell.path],
+            ["GIT_CONFIG_GLOBAL", "/dev/null"], ["GIT_CONFIG_NOSYSTEM", "1"],
+          ]
+          // Match env.rs's Vec<(OsString, OsString)> cache representation.
+          let cache = try JSONSerialization.data(withJSONObject: [
+            "mode": "-lc", "variables": variables.map { $0.map { ["Unix": Array($0.utf8)] } },
+          ])
+          try #require(
+            FileManager.default.createFile(
+              atPath: home.appendingPathComponent("env-cache.json").path, contents: cache,
+              attributes: [.posixPermissions: 0o600]))
+          let project = home.appendingPathComponent("项目")
+          let secondCWD = project.appendingPathComponent("second-directory")
+          try FileManager.default.createDirectory(at: secondCWD, withIntermediateDirectories: true)
+          return (daemon, project, secondCWD)
+        }
+      }
+      let (daemon, project, secondCWD) = try fixtures.get()
+      let initial = try await WorkspaceRuntime.open(
+        home: home, daemonURL: daemon, refreshEnvironment: false)
+      let endpoints: (UUID, UUID)
+      do {
+        do {
+          let duplicate = try await WorkspaceRuntime.open(
+            home: home, daemonURL: daemon, refreshEnvironment: false)
+          await duplicate.shutdown()
+          Issue.record("duplicate workspace must not open")
+        } catch {
+          #expect(error as? WorkspaceError == .alreadyRunning)
+        }
+        try await until { initial.snapshot != nil }
+        #expect(initial.snapshot?.environmentRefresh == nil)
+        let profile = try #require(initial.snapshot?.profiles.first { $0.agentKind == "shell" })
+        #expect(profile.isDefault && profile.optionAsAlt == UInt32(AnyoneAltBoth.rawValue))
+        let added = try await submit(.addProject(project.path), to: initial)
+        guard case .project(let pid) = added else { throw WorkspaceTestError.unexpectedOutcome }
+        let first = try await submit(
+          .createSession(projectID: pid, profileID: profile.id), to: initial)
+        let second = try await submit(
+          .createSession(projectID: pid, cwd: secondCWD.path, profileID: profile.id), to: initial)
+        guard case .session(let a) = first, case .session(let b) = second else {
+          throw WorkspaceTestError.unexpectedOutcome
+        }
+        #expect(initial.snapshot?.sessions.filter { $0.coreID != nil }.count == 2)
+        endpoints = (a, b)
+      } catch {
+        await initial.shutdown()
+        throw error
+      }
+      await initial.shutdown()
+
+      let workspace = try await WorkspaceRuntime.open(
+        home: home, daemonURL: daemon, refreshEnvironment: false)
+      let view = TerminalView(workspace: workspace)
+      let (first, second) = endpoints
+      let test: Result<Void, any Error>
+      do {
+        try await until { workspace.snapshot?.runningCount == 2 }
+        #expect(workspace.snapshot?.sessions.first { $0.id == first }?.coreID == nil)
+        #expect(workspace.snapshot?.projects.first?.name == "项目")
+        #expect(try await submit(.setAppActive(true), to: workspace) == .done)
+        #expect(workspace.snapshot?.appActive == true)
+
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+          pixelFormat: TerminalRenderer.pixelFormat, width: 900, height: 525, mipmapped: false)
+        descriptor.usage = .renderTarget
+        let texture = try #require(device.makeTexture(descriptor: descriptor))
+        view.updateSurface(.init(width: 900, height: 525, scale: 1), attached: true, showing: true)
+        view.bind(to: first)
+        let a = try await waitForBinding(first, view: view, workspace: workspace)
+        let firstCursor = try await firstPaint(view, texture: texture, requireText: true)
+        let identity = try #require(await view.renderIdentity())
+        #expect(identity.1 != 0)
+        view.bind(to: second)
+        let b = try await waitForBinding(second, view: view, workspace: workspace)
+        #expect(a != b)
+        let secondCursor = try await firstPaint(view, texture: texture, requireText: true)
+        #expect(secondCursor.cellFromTop.minX > firstCursor.cellFromTop.minX)
+        let rebound = try #require(await view.renderIdentity())
+        #expect(identity == rebound)
+        try await until {
+          workspace.snapshot?.sessions.first { $0.id == first }?.visible == false
+            && workspace.snapshot?.sessions.first { $0.id == second }?.visible == true
+        }
+
+        // Run the warmed switch benchmark on demand to avoid a timing assertion
+        // in normal test runs on busy machines. Includes Main↔render queue hops,
+        // the cached frame copy and Metal submission, not display scanout.
+        if ProcessInfo.processInfo.environment["ANYONE_BENCH_SWITCH"] == "1" {
+          var samples: [Double] = []
+          for i in 0..<100 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let (uuid, id) = i.isMultiple(of: 2) ? (first, a) : (second, b)
+            view.bind(to: uuid)
+            _ = await view.renderIdentity()
+            let deadline = ContinuousClock.now + .seconds(1)
+            while view.inputSession?.id != id {
+              guard ContinuousClock.now < deadline else { throw WorkspaceTestError.timeout }
+              await Task.yield()
+            }
+            _ = try await firstPaint(view, texture: texture, requireText: false)
+            samples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+          }
+          samples.sort()
+          let p95 = samples[94]
+          print("workspace resident switch: P95 \(p95) ms (n=\(samples.count))")
+          #expect(p95 < 4)
+        }
+        try await verifyDrawableFailuresAfterRebinding(
+          first: first, second: second, view: view, workspace: workspace, texture: texture)
+        #expect(try await submit(.closeSession(second), to: workspace) == .done)
+        try await until {
+          workspace.snapshot?.sessions.contains { $0.id == second } == false
+            && view.inputSession == nil
+        }
+        #expect(view.isWorkspaceFrameCovered)
+        try await verifyFailedFocusClearsFrameAndInput(
+          closed: second, live: first, view: view, workspace: workspace, texture: texture)
+        #expect(try await submit(.closeSession(first), to: workspace) == .done)
+        try await until { workspace.snapshot?.sessions.isEmpty == true }
+        test = .success(())
+      } catch {
+        test = .failure(error)
+      }
+      await withCheckedContinuation { done in view.stop { done.resume() } }
+      await workspace.shutdown()
+      try test.get()
+    }
+  }
+
+  @MainActor private func verifyDrawableFailuresAfterRebinding(
+    first: UUID, second: UUID, view: TerminalView, workspace: WorkspaceRuntime,
+    texture: any MTLTexture
+  ) async throws {
+    view.bind(to: first)
+    #expect(view.isWorkspaceFrameCovered)
+    _ = try await waitForBinding(first, view: view, workspace: workspace)
+    try await until {
+      workspace.snapshot?.sessions.first { $0.id == first }?.visible == true
+    }
+    let firstAttempt = await draw(view, surface: { nil })
+    guard case .noSurface = firstAttempt else { throw WorkspaceTestError.unexpectedOutcome }
+    // Drive the display tick only after the retry timer asks for one.
+    try await until { view.wantsFrame }
+    let retry = await draw(view, surface: { nil })
+    guard case .noSurface = retry else { throw WorkspaceTestError.unexpectedOutcome }
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(!view.wantsFrame && view.isWorkspaceFrameCovered)
+
+    view.bind(to: second)
+    #expect(view.isWorkspaceFrameCovered)
+    _ = try await waitForBinding(second, view: view, workspace: workspace)
+    let offscreen = OffscreenTexture(value: texture)
+    let presented = OSAllocatedUnfairLock(initialState: Optional<Bool>.none)
+    let submission = await draw(view) {
+      TerminalRenderer.Surface(texture: offscreen.value) { command in
+        // Simulate WindowServer skipping scanout after a Metal submission.
+        command.addCompletedHandler { _ in presented.withLock { $0 = false } }
+      }
+    }
+    guard case .submitted = submission else { throw WorkspaceTestError.unexpectedOutcome }
+    #expect(!view.isWorkspaceFrameCovered)
+    let probe = await draw(view, surface: { nil })
+    guard case .idle(blinking: false) = probe else { throw WorkspaceTestError.unexpectedOutcome }
+    try await until { presented.withLock { $0 } == false }
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(!view.wantsFrame && !view.isWorkspaceFrameCovered)
+  }
+
+  @MainActor private func verifyFailedFocusClearsFrameAndInput(
+    closed: UUID, live: UUID, view: TerminalView, workspace: WorkspaceRuntime,
+    texture: any MTLTexture
+  ) async throws {
+    view.bind(to: live)
+    let id = try await waitForBinding(live, view: view, workspace: workspace)
+    _ = try await firstPaint(view, texture: texture, requireText: true)
+    #expect(!view.isWorkspaceFrameCovered && view.acceptsWrites)
+    view.bind(to: nil)
+    #expect(view.isWorkspaceFrameCovered && view.inputSession == nil && !view.acceptsWrites)
+
+    var failures: [(UUID, WorkspaceError)] = []
+    view.onFocusFailure = { failures.append(($0, $1)) }
+    defer { view.onFocusFailure = nil }
+    view.bind(to: closed)
+    view.bind(to: live)
+    // The state thread handles this after the pending focus attempts. The
+    // failed result for the old selection must not clear the new binding.
+    _ = try await submit(.setAppActive(true), to: workspace)
+    #expect(failures.isEmpty)
+    _ = try await waitForBinding(live, view: view, workspace: workspace)
+    _ = try await firstPaint(view, texture: texture, requireText: true)
+    #expect(!view.isWorkspaceFrameCovered)
+
+    view.bind(to: closed)
+    #expect(view.isWorkspaceFrameCovered && view.inputSession == nil && !view.acceptsWrites)
+    view.insertText(
+      "must-not-reach-old-pty", replacementRange: NSRange(location: NSNotFound, length: 0))
+    try await until { !failures.isEmpty }
+    #expect(failures.count == 1 && failures.first?.0 == closed)
+    #expect(failures.first?.1.status == UInt32(AnyoneWorkspaceNotFound.rawValue))
+    let labels = view.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+    #expect(labels.contains("会话不存在或已关闭"))
+    #expect(view.isWorkspaceFrameCovered && view.inputSession == nil && !view.acceptsWrites)
+
+    let runtime = try #require(workspace.terminalRuntime)
+    let screen = await onUtility {
+      let marker = "after-failed-focus"
+      TerminalInputSession(runtime: runtime, id: id).send(.text(marker))
+      let deadline = ContinuousClock.now + .seconds(3)
+      repeat {
+        let result = anyone_session_screen_text(runtime.raw, id)
+        let text = String(
+          decoding: UnsafeBufferPointer(start: result.text.ptr, count: result.text.len),
+          as: UTF8.self)
+        anyone_screen_text_free(result)
+        if text.contains(marker) { return text }
+        Thread.sleep(forTimeInterval: 0.01)
+      } while ContinuousClock.now < deadline
+      return ""
+    }
+    #expect(screen.contains("after-failed-focus") && !screen.contains("must-not-reach-old-pty"))
+  }
+
+  @MainActor private func submit(
+    _ command: WorkspaceRuntime.Command, to workspace: WorkspaceRuntime
+  )
+    async throws -> WorkspaceOutcome
+  {
+    let result = await withCheckedContinuation { done in
+      workspace.submit(command) { done.resume(returning: $0) }
+    }
+    return try result.get()
+  }
+
+  @MainActor private func until(_ check: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !check() {
+      guard ContinuousClock.now < deadline else { throw WorkspaceTestError.timeout }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+  }
+
+  @MainActor private func waitForBinding(
+    _ uuid: UUID, view: TerminalView, workspace: WorkspaceRuntime
+  )
+    async throws -> UInt64
+  {
+    try await until {
+      guard let id = workspace.snapshot?.sessions.first(where: { $0.id == uuid })?.coreID
+      else { return false }
+      return view.inputSession?.id == id
+    }
+    return try #require(view.inputSession?.id)
+  }
+
+  @MainActor private func firstPaint(
+    _ view: TerminalView, texture: any MTLTexture, requireText: Bool
+  )
+    async throws -> TerminalCursorGeometry
+  {
+    let deadline = ContinuousClock.now + .seconds(5)
+    let offscreen = OffscreenTexture(value: texture)
+    repeat {
+      let result = await draw(view) {
+        TerminalRenderer.Surface(texture: offscreen.value)
+      }
+      if case .submitted(let cursor) = result, !requireText || cursor.cellFromTop.minX > 8 {
+        return cursor
+      }
+      try await Task.sleep(for: .milliseconds(1))
+    } while ContinuousClock.now < deadline
+    throw WorkspaceTestError.timeout
+  }
+
+  @MainActor private func draw(
+    _ view: TerminalView, surface: @escaping @Sendable () -> TerminalRenderer.Surface?
+  ) async -> TerminalRenderer.Outcome? {
+    await withCheckedContinuation { done in
+      view.requestFrame(completed: { done.resume(returning: $0) }, surface: surface)
+    }
+  }
+}
+
+// Only the serial render queue uses the texture as a render target.
+private struct OffscreenTexture: @unchecked Sendable { let value: any MTLTexture }
+
+private enum WorkspaceTestError: Error { case timeout, unexpectedOutcome }

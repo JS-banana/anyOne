@@ -184,7 +184,7 @@ pub(super) fn inject_attach(
 ) -> u64 {
     let uuid = test_uuid();
     let (reply, result) = mpsc::sync_channel(1);
-    driver.attach(uuid, target, reply, callback);
+    driver.attach(uuid, target, Default::default(), reply, callback);
     flush(driver);
     let Request::Attach {
         request_id,
@@ -215,14 +215,19 @@ pub(super) fn inject_attach(
 #[test]
 fn lagged_replaces_screen_and_reattaches_both_during_replay_and_live() {
     let uuid = test_uuid();
-    for during_replay in [false, true] {
+    for (during_replay, switch_before_lag) in [(true, false), (false, false), (false, true)] {
         let home = temp();
-        let shared = Shared {
-            queue: kqueue::Queue::new().unwrap(),
-            inbox: Mutex::default(),
-            atlas: Mutex::default(),
+        let rt = Runtime {
+            shared: Arc::new(Shared {
+                queue: kqueue::Queue::new().unwrap(),
+                inbox: Mutex::default(),
+                atlas: Mutex::default(),
+            }),
+            id: thread::current().id(),
+            thread: Mutex::new(None),
         };
-        let (mut driver, mut peer) = driver(&shared, home.path());
+        let shared = &*rt.shared;
+        let (mut driver, mut peer) = driver(shared, home.path());
         let (callback, rx) = events();
         let first = b"old\x1b]2;obsolete\x07\x1b]7501;state=working:app=test\x07";
         let at = first.len() as u64;
@@ -235,30 +240,24 @@ fn lagged_replaces_screen_and_reattaches_both_during_replay_and_live() {
         );
         driver.message(output(uuid, 0, first), &*callback);
         let (paste_reply, paste_result) = mpsc::sync_channel(1);
-        let mut pinned = None;
         let mut frame = AnyoneFrame::default();
         let mut cells = [MaybeUninit::<AnyoneRenderCell>::uninit(); 80 * 24];
         if during_replay {
             driver.input(id, Input::Paste("drop".into(), false, paste_reply));
         } else {
-            let original = Arc::clone(&driver.sessions[&id].screen);
-            let mut atlas = shared.atlas.lock().unwrap();
-            atlas.reset(64, 64);
+            rt.reset_glyphs(64, 64);
             assert_eq!(
-                original
-                    .lock()
-                    .unwrap()
-                    .render_frame(&mut atlas, &mut cells, &mut frame),
+                rt.render_frame(id, &mut cells, &mut frame),
                 AnyoneRenderResult::AnyoneDrawn
             );
             assert!(frame.missing_count > 0);
-            pinned = Some(Arc::downgrade(&original));
-            shared
-                .inbox
-                .lock()
-                .unwrap()
-                .render_borrows
-                .insert(id, original);
+            if switch_before_lag {
+                let other = driver.replay(Vec::new(), SIZE).unwrap();
+                assert_eq!(
+                    rt.render_frame(other, &mut cells, &mut AnyoneFrame::default()),
+                    AnyoneRenderResult::AnyoneDrawn
+                );
+            }
         }
         driver.write(id, b"discard".to_vec());
         let old = Arc::downgrade(&driver.sessions[&id].screen);
@@ -277,22 +276,17 @@ fn lagged_replaces_screen_and_reattaches_both_during_replay_and_live() {
         if during_replay {
             assert_eq!(paste_result.try_recv(), Ok(Err(Error::NotRunning)));
         }
-        if let Some(pinned) = pinned {
-            let mut atlas = shared.atlas.lock().unwrap();
-            // Another frame invalidates the atlas-wide latest payload guard.
-            assert_eq!(
-                Terminal::new(1, 1).unwrap().render_frame(
-                    &mut atlas,
-                    &mut cells,
-                    &mut AnyoneFrame::default()
-                ),
-                AnyoneRenderResult::AnyoneDrawn
-            );
-            assert!(pinned.upgrade().is_some());
-            // SAFETY: render_borrows pins the old screen that produced the
-            // still-borrowed frame, and there was no second render of that ID.
+        assert!(
+            old.upgrade().is_none(),
+            "glyphs must not pin the old screen"
+        );
+        if !during_replay && !switch_before_lag {
+            // SAFETY: there was no newer frame or atlas reset. The atlas
+            // owns the glyph payload even though lagged dropped the VT.
             let glyph = unsafe { &*frame.missing };
-            assert!(glyph.slot > 0 && glyph.text.len > 0);
+            // SAFETY: this text is owned by the same live glyph payload.
+            let text = unsafe { std::slice::from_raw_parts(glyph.text.ptr, glyph.text.len) };
+            assert_eq!(text, b"o");
         }
         flush(&mut driver);
         let Request::Attach {
@@ -336,6 +330,41 @@ fn lagged_replaces_screen_and_reattaches_both_during_replay_and_live() {
         assert!(summary.status.is_none() && summary.exit.is_none() && !summary.io_error);
         assert!(shared.inbox.lock().unwrap().sessions[&id].writable);
     }
+}
+
+#[test]
+fn resident_host_resize_skips_same_size_and_in_band_report() {
+    let home = temp();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (mut driver, mut peer) = driver(&shared, home.path());
+    let enable = b"\x1b[?2048h";
+    let id = inject_attach(&mut driver, &mut peer, SIZE, 0, &|_, _| {});
+    driver.message(output(test_uuid(), 0, enable), &|_, _| {});
+    let session = driver.sessions.get_mut(&id).unwrap();
+    assert!(!session.replaying() && session.redraw.is_none());
+    session.visible = true;
+    shared.inbox.lock().unwrap().commands.clear();
+    driver.command(Command::Resize(id, SIZE), &|_, _| {});
+    flush(&mut driver);
+    assert_quiet(&mut peer);
+    assert!(shared.inbox.lock().unwrap().commands.is_empty());
+    assert!(driver.sessions[&id].dirty_due.is_none());
+
+    let changed = Size {
+        cols: SIZE.cols + 1,
+        ..SIZE
+    };
+    driver.command(Command::Resize(id, changed), &|_, _| {});
+    flush(&mut driver);
+    assert!(matches!(request(&mut peer), Request::Resize { size, .. } if size == changed));
+    assert!(driver.sessions[&id].dirty_due.is_some());
+    assert!(shared.inbox.lock().unwrap().commands.iter().any(|command| {
+        matches!(command, Command::Write(session, bytes) if *session == id && bytes.starts_with(b"\x1b[48;"))
+    }));
 }
 
 #[test]

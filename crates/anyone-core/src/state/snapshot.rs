@@ -11,6 +11,7 @@ pub struct WorkspaceSnapshot {
     pub running_count: usize,
     pub focused: Option<Uuid>,
     pub app_active: bool,
+    pub environment_refresh: Option<(bool, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -20,7 +21,6 @@ pub struct ProfileSnapshot {
     pub name: String,
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub extra_args_json: String,
     pub option_as_alt: String,
     pub is_default: bool,
 }
@@ -46,6 +46,8 @@ pub struct SessionSnapshot {
     pub last_error: Option<String>,
     pub visible: bool,
     pub displaced: bool,
+    pub created_at: i64,
+    pub last_active_at: i64,
 }
 
 #[derive(Default)]
@@ -74,7 +76,6 @@ impl State {
                 name: p.fields.name.clone(),
                 model: p.fields.launch.model.clone(),
                 effort: p.fields.launch.effort.clone(),
-                extra_args_json: p.fields.launch.extra_args_json.clone(),
                 option_as_alt: p.fields.launch.option_as_alt.clone(),
                 is_default: p.fields.is_default,
             })
@@ -107,6 +108,8 @@ impl State {
                     last_error: row.last_error.clone(),
                     visible: s.visible,
                     displaced: s.displaced,
+                    created_at: row.created_at,
+                    last_active_at: row.last_active_at,
                 }
             })
             .collect();
@@ -118,6 +121,7 @@ impl State {
             running_count,
             focused: self.focused,
             app_active: self.app_active,
+            environment_refresh: self.environment_refresh,
         }));
         self.push.last = Some(Instant::now());
     }

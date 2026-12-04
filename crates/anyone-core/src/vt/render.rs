@@ -78,10 +78,9 @@ pub struct AnyoneFrame {
     pub background: u32,
     pub selection_background: u32,
     pub generation: u64,
-    /// Borrowed, along with each text, until the next render call for this
-    /// ID, explicit session close, or runtime free, whichever occurs first.
-    /// If the transport fails asynchronously, consume before rendering any
-    /// other frame on this runtime.
+    /// Borrowed, along with each text, until the next render call for any
+    /// session on this runtime, atlas reset, or runtime free, whichever occurs first.
+    /// Session close/release and asynchronous screen replacement do not end the borrow.
     pub missing: *const AnyoneMissingGlyph,
     pub missing_count: usize,
 }
@@ -127,13 +126,18 @@ pub(crate) struct Atlas {
     row_end_holes: Vec<u32>,
     generation: u64,
     pending: Vec<Glyph>,
-    // Protect the most recent consumer against an asynchronous transport
-    // failure, without pinning the entire terminal or its scrollback.
+    // The latest payload on this atlas survives session replacement/close
+    // without pinning the terminal or its scrollback.
     published: Option<Arc<FrameGlyphs>>,
 }
 
 impl Atlas {
+    pub(crate) fn end_frame_borrow(&mut self) {
+        self.published = None;
+    }
+
     pub fn reset(&mut self, cols: u16, rows: u16) -> u64 {
+        self.end_frame_borrow();
         if cols == 0 || rows == 0 {
             return 0;
         }
@@ -332,6 +336,7 @@ pub(super) struct Render {
     cache: Vec<AnyoneRenderCell>,
     scratch: Vec<u8>,
     last: Option<FrameKey>,
+    copy_next: bool,
     glyphs: Arc<FrameGlyphs>,
 }
 
@@ -348,6 +353,7 @@ impl Render {
             cache: Vec::new(),
             scratch: Vec::new(),
             last: None,
+            copy_next: false,
             glyphs: Arc::default(),
         };
         // SAFETY: outputs are exclusive; the allocator is NULL (default)
@@ -436,7 +442,7 @@ impl Render {
         out.background = key.bg;
         out.selection_background = SELECTION_BACKGROUND;
         out.generation = key.generation;
-        if dirty == 0 && last == Some(key) {
+        if dirty == 0 && last == Some(key) && !self.copy_next {
             self.last = last;
             return Ok(AnyoneUnchanged);
         }
@@ -524,6 +530,7 @@ impl Render {
             ptr::copy_nonoverlapping(self.cache.as_ptr(), cells.as_mut_ptr().cast(), count);
         }
         self.last = Some(key);
+        self.copy_next = false;
         // Publish only on success. The previous consumer has released its
         // runtime-wide guard before this call, so the vectors can be reused.
         if atlas.pending.is_empty() {
@@ -670,13 +677,19 @@ impl Terminal {
         }
     }
 
+    pub(crate) fn request_frame_copy(&mut self) {
+        if let Some(render) = &mut self.render {
+            render.copy_next = true;
+        }
+    }
+
     pub(crate) fn render_frame(
         &mut self,
         atlas: &mut Atlas,
         cells: &mut [MaybeUninit<AnyoneRenderCell>],
         out: &mut AnyoneFrame,
     ) -> AnyoneRenderResult {
-        atlas.published = None;
+        atlas.end_frame_borrow();
         if let Some(render) = &mut self.render {
             let glyphs = Arc::get_mut(&mut render.glyphs).unwrap();
             glyphs.missing.clear();

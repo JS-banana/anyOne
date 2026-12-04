@@ -562,7 +562,7 @@ fn close_records_intent_ignores_detached_and_archives_after_exit() {
         !client
             .queued
             .iter()
-            .any(|e| matches!(e, Seen::Warning(Error::Detached)))
+            .any(|e| matches!(e, Seen::Warning(Error::SessionDisplaced(_))))
     );
     let archived = row(&f.home, uuid);
     assert_eq!(archived.state, "Exited");

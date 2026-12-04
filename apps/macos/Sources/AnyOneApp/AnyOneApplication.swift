@@ -79,6 +79,10 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private let mode: LaunchOptions.Mode
   private var mainWindow: MainWindow?
   private var terminal: TerminalView?
+  private var workspace: WorkspaceRuntime?
+  private var openingWorkspace: Task<Void, Never>?
+  private var welcomeObserver: UUID?
+  private var terminating = false
   private var state = WelcomeState()
   private var displayLink: CADisplayLink?
   private var submittedAt: CFTimeInterval = 0
@@ -108,8 +112,9 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     main.window.contentMinSize = NSSize(width: 720, height: 440)
     main.window.animationBehavior = .none
     main.window.center()
-    main.window.makeKeyAndOrderFront(nil)
-    main.window.displayIfNeeded()
+    // Don't order or activate a second normal window while checking the lock.
+    if case .window = mode { return }
+    showWindow()
     if case .report = mode {
       submittedAt = CACurrentMediaTime()
       let link = main.window.displayLink(target: self, selector: #selector(displayTick(_:)))
@@ -145,19 +150,109 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
           Data("窗口已打开；如果没看到，按 ⌘Tab 切换到 anyOne\n".utf8))
       }
       return
-    case .window, .report:
+    case .window:
+      openingWorkspace = Task { await openWorkspace() }
+      return
+    case .report:
       NSApp.activate()
       installMenu()
     }
     Task { await loadEnvironment() }
   }
 
+  private func showWindow() {
+    mainWindow?.window.makeKeyAndOrderFront(nil)
+    mainWindow?.window.displayIfNeeded()
+  }
+
+  private func openWorkspace() async {
+    do {
+      let workspace = try await WorkspaceRuntime.open()
+      self.workspace = workspace
+      openingWorkspace = nil
+      guard !terminating else { return }
+      showWindow()
+      NSApp.activate()
+      installMenu()
+      workspace.submit(.setAppActive(NSApp.isActive))
+      await loadWorkspaceWelcome(workspace)
+    } catch {
+      openingWorkspace = nil
+      guard !terminating else { return }
+      if error == .alreadyRunning {
+        if let bundleID = Bundle.main.bundleIdentifier {
+          let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { !$0.isTerminated }
+          let target = existingInstance(
+            bundleID: bundleID, ownPID: getpid(),
+            candidates: candidates.map {
+              ($0.processIdentifier, $0.bundleIdentifier, $0.launchDate)
+            })
+          if let existing = candidates.first(where: { $0.processIdentifier == target }) {
+            // Hand off LaunchServices' activation without ordering this window.
+            NSApp.yieldActivation(to: existing)
+            existing.activate(from: .current, options: [])
+          }
+        }
+        NSApp.terminate(nil)
+      } else {
+        await onUtility {
+          FileHandle.standardError.write(Data("anyOne: 无法打开工作区（状态码 \(error.status)）\n".utf8))
+        }
+        exit(EXIT_FAILURE)
+      }
+    }
+  }
+
+  private func loadWorkspaceWelcome(_ workspace: WorkspaceRuntime) async {
+    let cache = await onUtility { Core.readCache() }
+    guard !terminating else { return }
+    state.read(cache)
+    state.beginRefresh()
+    mainWindow?.update(state)
+    // The workspace refreshes the same cache. Don't run a second login shell
+    // just for the existing welcome page.
+    let finish: (WorkspaceSnapshot) -> Void = { [weak self] snapshot in
+      guard let self, let observer = self.welcomeObserver,
+        let refresh = snapshot.environmentRefresh
+      else { return }
+      self.workspace?.removeObserver(observer)
+      self.welcomeObserver = nil
+      Task {
+        let detection = refresh.ok ? await onUtility { Core.readCache() } : nil
+        guard !self.terminating else { return }
+        self.state.finish(detection, ms: Double(refresh.ms))
+        self.mainWindow?.update(self.state)
+      }
+    }
+    welcomeObserver = workspace.observe(finish)
+    if let snapshot = workspace.snapshot { finish(snapshot) }
+  }
+
+  func applicationDidBecomeActive(_ notification: Notification) {
+    workspace?.submit(.setAppActive(true))
+  }
+
+  func applicationDidResignActive(_ notification: Notification) {
+    workspace?.submit(.setAppActive(false))
+  }
+
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    guard let terminal else { return .terminateNow }
-    // Stop rendering and disconnect; anyoned keeps the session.
-    terminal.stop { NSApp.reply(toApplicationShouldTerminate: true) }
+    guard terminal != nil || workspace != nil || openingWorkspace != nil else {
+      return .terminateNow
+    }
+    guard !terminating else { return .terminateLater }
+    terminating = true
+    Task {
+      await openingWorkspace?.value
+      if let terminal {
+        await withCheckedContinuation { done in terminal.stop { done.resume() } }
+      }
+      await workspace?.shutdown()
+      NSApp.reply(toApplicationShouldTerminate: true)
+    }
     return .terminateLater
   }
 
@@ -264,7 +359,16 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 }
 
-private func onUtility<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+func existingInstance(
+  bundleID: String, ownPID: pid_t, candidates: [(pid_t, String?, Date?)]
+) -> pid_t? {
+  candidates.filter { $0.0 != ownPID && $0.1 == bundleID }
+    .min { lhs, rhs in
+      (lhs.2 ?? .distantFuture, lhs.0) < (rhs.2 ?? .distantFuture, rhs.0)
+    }?.0
+}
+
+func onUtility<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
   await withCheckedContinuation { continuation in
     DispatchQueue.global(qos: .utility).async { continuation.resume(returning: work()) }
   }

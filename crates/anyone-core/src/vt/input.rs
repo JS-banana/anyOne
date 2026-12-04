@@ -1,5 +1,9 @@
 //! libghostty-vt 1.0.2 keyboard ABI (key/event.h, key/encoder.h).
 use super::{Handle, OUT_OF_SPACE, SUCCESS, Terminal, Writer, ghostty_terminal_get};
+use crate::ffi::{
+    ANYONE_MOD_LEFT_OPTION, ANYONE_MOD_OPTION, ANYONE_MOD_RIGHT_OPTION, AnyoneOptionAsAlt,
+    OPTION_MODS, anyone_option_maps_to_alt,
+};
 use std::ffi::{c_int, c_void};
 use std::ptr;
 
@@ -191,7 +195,29 @@ impl KeyEncoder {
         Some(key)
     }
 
-    pub fn key(&mut self, terminal: &Terminal, key: &KeyEvent) -> Option<Vec<u8>> {
+    pub fn key(
+        &mut self,
+        terminal: &Terminal,
+        key: &KeyEvent,
+        policy: AnyoneOptionAsAlt,
+    ) -> Option<Vec<u8>> {
+        // For the Option key itself decide using its physical side, even on
+        // release when macOS no longer includes that side in the flags.
+        let policy_mods = match key.key_code {
+            0x3a => ANYONE_MOD_OPTION | ANYONE_MOD_LEFT_OPTION,
+            0x3d => ANYONE_MOD_OPTION | ANYONE_MOD_RIGHT_OPTION,
+            _ => key.modifiers,
+        };
+        let alt = anyone_option_maps_to_alt(policy as u32, policy_mods);
+        if !alt && matches!(key.key_code, 0x3a | 0x3d) {
+            return Some(Vec::new());
+        }
+        let mods = key.modifiers
+            & !(if alt {
+                ANYONE_MOD_LEFT_OPTION
+            } else {
+                OPTION_MODS
+            });
         let unshifted = key
             .unmodified
             .chars()
@@ -218,7 +244,7 @@ impl KeyEncoder {
             terminal,
             key.action,
             physical_key(key.key_code),
-            key.modifiers,
+            mods,
             consumed,
             key.text.as_bytes(),
             unshifted.map_or(0, u32::from),
@@ -245,7 +271,8 @@ impl KeyEncoder {
         composing: bool,
     ) -> Option<Vec<u8>> {
         const OPTION_AS_ALT: c_int = 7;
-        const OPTION_AS_ALT_TRUE: c_int = 1;
+        // `key` has already selected which Options actually reach Ghostty.
+        let option_as_alt = c_int::from(mods & ANYONE_MOD_OPTION != 0);
         let mut buf = [0; KEY_RESERVATION];
         let mut written = 0;
         let (encoder, event) = (self.encoder, self.event);
@@ -256,7 +283,7 @@ impl KeyEncoder {
                 || ghostty_key_encoder_set(
                     encoder,
                     OPTION_AS_ALT,
-                    ptr::from_ref(&OPTION_AS_ALT_TRUE).cast(),
+                    ptr::from_ref(&option_as_alt).cast(),
                 ) != SUCCESS
                 || ghostty_key_event_set_action(event, action as c_int) != SUCCESS
                 || ghostty_key_event_set_key(event, physical) != SUCCESS
@@ -425,6 +452,65 @@ fn physical_key(code: u16) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use AnyoneOptionAsAlt::*;
+
+    #[test]
+    fn option_policy_encodes_both_device_sides_and_preserves_native_text() {
+        let mut encoder = KeyEncoder::new().unwrap();
+        let mut terminal = Terminal::new(80, 24).unwrap();
+        // Also exercise enhanced modes: a native Option must never leave an
+        // Alt modifier in a Kitty or modifyOtherKeys payload.
+        for mode in [b"".as_slice(), b"\x1b[>5u\x1b[>4;2m"] {
+            terminal.write(mode);
+            let plain = KeyEvent {
+                action: 1,
+                key_code: 5,
+                modifiers: 0,
+                text: "g".into(),
+                unmodified: "g".into(),
+                composing: false,
+            };
+            let normal = encoder.key(&terminal, &plain, AnyoneAltNone).unwrap();
+            let native_text = KeyEvent {
+                text: "©".into(),
+                ..plain
+            };
+            let native = encoder.key(&terminal, &native_text, AnyoneAltNone).unwrap();
+            assert_eq!(native, "©".as_bytes());
+            for side in [ANYONE_MOD_LEFT_OPTION, ANYONE_MOD_RIGHT_OPTION] {
+                let mods = ANYONE_MOD_OPTION | side;
+                let mapped = KeyEvent {
+                    modifiers: mods,
+                    text: "g".into(),
+                    unmodified: "g".into(),
+                    ..native_text
+                };
+                let alt = encoder.key(&terminal, &mapped, AnyoneAltBoth).unwrap();
+                assert_ne!(alt, normal);
+                if mode.is_empty() {
+                    assert_eq!(alt, b"\x1bg");
+                }
+                for (policy, uses_alt) in [
+                    (AnyoneAltBoth, true),
+                    (AnyoneAltNone, false),
+                    (AnyoneAltLeft, side == ANYONE_MOD_LEFT_OPTION),
+                    (AnyoneAltRight, side == ANYONE_MOD_RIGHT_OPTION),
+                ] {
+                    assert_eq!(anyone_option_maps_to_alt(policy as u32, mods), uses_alt);
+                    let key = KeyEvent {
+                        text: if uses_alt { "g" } else { "©" }.into(),
+                        unmodified: "g".into(),
+                        ..mapped
+                    };
+                    assert_eq!(
+                        encoder.key(&terminal, &key, policy).unwrap(),
+                        if uses_alt { &alt } else { &native }.as_slice()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn ime_commit_encodes_without_raw_fallback() {

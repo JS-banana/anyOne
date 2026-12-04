@@ -1,15 +1,23 @@
-use super::{AnyoneStatus, AnyoneText, boundary, input, result_status, runtime};
+use super::{AnyoneStatus, AnyoneText, boundary, result_status, runtime};
 use crate::io;
 use anyoned::protocol::{self, Exit};
-use std::{ffi::c_void, ptr};
+use std::{ffi::c_void, ptr, sync::Arc};
 
-/// Opaque runtime. Only use a live handle returned by anyone_runtime_new.
-pub struct AnyoneRuntime(pub(super) io::Runtime);
+/// Opaque runtime, owned from anyone_runtime_new or borrowed from a workspace.
+pub struct AnyoneRuntime(pub(super) Arc<io::Runtime>, bool);
 
-#[cfg(test)]
 impl AnyoneRuntime {
+    pub(super) fn borrowed(runtime: Arc<io::Runtime>) -> Self {
+        Self(runtime, false)
+    }
+
+    pub(crate) fn owned(runtime: io::Runtime) -> Self {
+        Self(Arc::new(runtime), true)
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_test_runtime(runtime: io::Runtime) -> Self {
-        Self(runtime)
+        Self::owned(runtime)
     }
 }
 
@@ -132,94 +140,99 @@ impl ForeignCallback {
         let Some(function) = self.function else {
             return;
         };
-        let empty = AnyoneText::borrowed("");
-        let mut payload = AnyoneEvent {
-            kind: match event {
-                io::Event::Dirty => AnyoneEventKind::AnyoneDirty,
-                io::Event::MouseMode(_) => AnyoneEventKind::AnyoneMouseMode,
-                io::Event::Summary(_) => AnyoneEventKind::AnyoneSummary,
-                io::Event::RuntimeFailed => AnyoneEventKind::AnyoneRuntimeFailed,
-                io::Event::DaemonIncompatible => AnyoneEventKind::AnyoneDaemonVersionMismatch,
-                io::Event::Sessions(_) => AnyoneEventKind::AnyoneSessions,
-                io::Event::Detached => AnyoneEventKind::AnyoneDetached,
-            },
-            id,
-            has_program_status: false,
-            program_state: 0,
-            program_kind: 0,
-            progress: -1,
-            app: empty,
-            message: empty,
-            title: empty,
-            bells: 0,
-            has_notification: false,
-            notification_title: empty,
-            notification_body: empty,
-            has_clipboard: false,
-            clipboard: empty,
-            exit_kind: AnyoneExitKind::AnyoneNoExit,
-            exit_value: 0,
-            dropped_replies: 0,
-            ignored_status: 0,
-            dropped_clipboard: 0,
-            vt_callback_panicked: false,
-            io_error: false,
-            mouse_reporting: false,
-            mouse_motion: false,
-            sessions_status: AnyoneStatus::AnyoneOk,
-            sessions: ptr::null(),
-            sessions_count: 0,
-        };
-        let sessions;
-        if let io::Event::Sessions(result) = event {
-            match result {
-                Ok(items) if !items.is_empty() => {
-                    sessions = items
-                        .iter()
-                        .map(AnyoneSessionInfo::from)
-                        .collect::<Vec<_>>();
-                    payload.sessions = sessions.as_ptr();
-                    payload.sessions_count = sessions.len();
-                }
-                Ok(_) => (),
-                Err(error) => payload.sessions_status = error.into(),
-            }
-        }
-        if let io::Event::Summary(summary) = event {
-            if let Some(status) = &summary.status {
-                payload.has_program_status = true;
-                payload.program_state = status.state;
-                payload.program_kind = status.kind;
-                payload.progress = status.progress;
-                payload.app = AnyoneText::borrowed(&status.app);
-                payload.message = AnyoneText::borrowed(&status.message);
-            }
-            payload.title = AnyoneText::borrowed(&summary.title);
-            payload.bells = summary.bells;
-            if let Some(notification) = &summary.notification {
-                payload.has_notification = true;
-                payload.notification_title = AnyoneText::borrowed(&notification.title);
-                payload.notification_body = AnyoneText::borrowed(&notification.body);
-            }
-            if let Some(clipboard) = &summary.clipboard {
-                payload.has_clipboard = true;
-                payload.clipboard = AnyoneText::borrowed(clipboard);
-            }
-            (payload.exit_kind, payload.exit_value) = exit_fields(summary.exit);
-            payload.dropped_replies = summary.dropped_replies;
-            payload.ignored_status = summary.ignored_status;
-            payload.dropped_clipboard = summary.dropped_clipboard;
-            payload.vt_callback_panicked = summary.callback_panicked;
-            payload.io_error = summary.io_error;
-        }
-        if let io::Event::MouseMode(mode) = event {
-            payload.mouse_reporting = mode.reporting;
-            payload.mouse_motion = mode.motion;
-        }
-        // SAFETY: caller provided the callback/context and each event borrow
-        // (including strings) lives for the duration of this synchronous call.
-        unsafe { function(self.ctx, &payload) };
+        with_io_event(id, event, |payload| {
+            // SAFETY: caller keeps the callback and ctx alive on the IO thread.
+            unsafe { function(self.ctx, payload) };
+        });
     }
+}
+
+pub(super) fn with_io_event(id: u64, event: io::Event<'_>, emit: impl FnOnce(&AnyoneEvent)) {
+    let empty = AnyoneText::borrowed("");
+    let mut payload = AnyoneEvent {
+        kind: match event {
+            io::Event::Dirty => AnyoneEventKind::AnyoneDirty,
+            io::Event::MouseMode(_) => AnyoneEventKind::AnyoneMouseMode,
+            io::Event::Summary(_) => AnyoneEventKind::AnyoneSummary,
+            io::Event::RuntimeFailed => AnyoneEventKind::AnyoneRuntimeFailed,
+            io::Event::DaemonIncompatible => AnyoneEventKind::AnyoneDaemonVersionMismatch,
+            io::Event::Sessions(_) => AnyoneEventKind::AnyoneSessions,
+            io::Event::Detached => AnyoneEventKind::AnyoneDetached,
+        },
+        id,
+        has_program_status: false,
+        program_state: 0,
+        program_kind: 0,
+        progress: -1,
+        app: empty,
+        message: empty,
+        title: empty,
+        bells: 0,
+        has_notification: false,
+        notification_title: empty,
+        notification_body: empty,
+        has_clipboard: false,
+        clipboard: empty,
+        exit_kind: AnyoneExitKind::AnyoneNoExit,
+        exit_value: 0,
+        dropped_replies: 0,
+        ignored_status: 0,
+        dropped_clipboard: 0,
+        vt_callback_panicked: false,
+        io_error: false,
+        mouse_reporting: false,
+        mouse_motion: false,
+        sessions_status: AnyoneStatus::AnyoneOk,
+        sessions: ptr::null(),
+        sessions_count: 0,
+    };
+    let sessions;
+    if let io::Event::Sessions(result) = event {
+        match result {
+            Ok(items) if !items.is_empty() => {
+                sessions = items
+                    .iter()
+                    .map(AnyoneSessionInfo::from)
+                    .collect::<Vec<_>>();
+                payload.sessions = sessions.as_ptr();
+                payload.sessions_count = sessions.len();
+            }
+            Ok(_) => (),
+            Err(error) => payload.sessions_status = error.into(),
+        }
+    }
+    if let io::Event::Summary(summary) = event {
+        if let Some(status) = &summary.status {
+            payload.has_program_status = true;
+            payload.program_state = status.state;
+            payload.program_kind = status.kind;
+            payload.progress = status.progress;
+            payload.app = AnyoneText::borrowed(&status.app);
+            payload.message = AnyoneText::borrowed(&status.message);
+        }
+        payload.title = AnyoneText::borrowed(&summary.title);
+        payload.bells = summary.bells;
+        if let Some(notification) = &summary.notification {
+            payload.has_notification = true;
+            payload.notification_title = AnyoneText::borrowed(&notification.title);
+            payload.notification_body = AnyoneText::borrowed(&notification.body);
+        }
+        if let Some(clipboard) = &summary.clipboard {
+            payload.has_clipboard = true;
+            payload.clipboard = AnyoneText::borrowed(clipboard);
+        }
+        (payload.exit_kind, payload.exit_value) = exit_fields(summary.exit);
+        payload.dropped_replies = summary.dropped_replies;
+        payload.ignored_status = summary.ignored_status;
+        payload.dropped_clipboard = summary.dropped_clipboard;
+        payload.vt_callback_panicked = summary.callback_panicked;
+        payload.io_error = summary.io_error;
+    }
+    if let io::Event::MouseMode(mode) = event {
+        payload.mouse_reporting = mode.reporting;
+        payload.mouse_motion = mode.motion;
+    }
+    emit(&payload);
 }
 
 /// Creates a worker and returns an owned handle, or NULL on failure. A NULL
@@ -238,30 +251,50 @@ pub unsafe extern "C" fn anyone_runtime_new(
     daemon_path: *const u8,
     daemon_path_len: usize,
 ) -> *mut AnyoneRuntime {
+    // SAFETY: forward the caller's borrowed text and callback context.
+    unsafe {
+        anyone_runtime_new_at(
+            AnyoneText::borrowed(""),
+            AnyoneText {
+                ptr: daemon_path,
+                len: daemon_path_len,
+            },
+            callback,
+            ctx,
+        )
+    }
+}
+
+/// Like anyone_runtime_new, with an explicit run directory. Empty home uses
+/// ANYONE_HOME/~/.anyone; a nonempty home must be an absolute UTF-8 path.
+///
+/// # Safety
+/// The text ranges must be readable for the call, and callback/context must
+/// remain valid on the worker until anyone_runtime_free returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_runtime_new_at(
+    home: AnyoneText,
+    daemon_path: AnyoneText,
+    callback: Option<unsafe extern "C" fn(ctx: *mut c_void, event: *const AnyoneEvent)>,
+    ctx: *mut c_void,
+) -> *mut AnyoneRuntime {
     boundary(ptr::null_mut(), || {
-        // SAFETY: caller lends the UTF-8 range for this invocation only.
-        let Ok(bytes) = (unsafe { input(daemon_path, daemon_path_len) }) else {
+        // SAFETY: caller lends both UTF-8 ranges for this invocation only.
+        let Ok((home, executable)) = (unsafe { super::workspace::paths(home, daemon_path) }) else {
             return ptr::null_mut();
-        };
-        let executable = if bytes.is_empty() {
-            None
-        } else {
-            let Ok(path) = std::str::from_utf8(bytes) else {
-                return ptr::null_mut();
-            };
-            if !path.starts_with('/') || bytes.contains(&0) {
-                return ptr::null_mut();
-            }
-            Some(path.into())
         };
         let cb = ForeignCallback {
             function: callback,
             ctx,
         };
-        io::Runtime::new(Box::new(move |id, event| cb.emit(id, event)), executable)
-            .map_or(ptr::null_mut(), |runtime| {
-                Box::into_raw(Box::new(AnyoneRuntime(runtime)))
-            })
+        io::Runtime::start(
+            Box::new(move |id, event| cb.emit(id, event)),
+            executable,
+            home,
+        )
+        .map_or(ptr::null_mut(), |runtime| {
+            Box::into_raw(Box::new(AnyoneRuntime::owned(runtime)))
+        })
     })
 }
 
@@ -282,12 +315,20 @@ pub unsafe extern "C" fn anyone_runtime_list_sessions(rt: *const AnyoneRuntime) 
 /// Can cancel an in-flight spawn from another thread. Still call anyone_runtime_free.
 ///
 /// # Safety
-/// Pass a live runtime or NULL and exclude concurrent anyone_runtime_free.
+/// Pass an owned runtime from anyone_runtime_new or NULL; exclude concurrent free.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn anyone_runtime_request_stop(rt: *const AnyoneRuntime) -> AnyoneStatus {
     boundary(AnyoneStatus::AnyoneSystemError, || {
+        if rt.is_null() || !rt.is_aligned() {
+            return AnyoneStatus::AnyoneInvalidArgument;
+        }
         // SAFETY: the caller keeps the runtime live while signaling its worker.
-        result_status(unsafe { runtime(rt) }.map(io::Runtime::request_stop))
+        let rt = unsafe { &*rt };
+        if !rt.1 {
+            return AnyoneStatus::AnyoneInvalidArgument;
+        }
+        rt.0.request_stop();
+        AnyoneStatus::AnyoneOk
     })
 }
 
@@ -308,6 +349,9 @@ pub unsafe extern "C" fn anyone_runtime_free(rt: *mut AnyoneRuntime) -> AnyoneSt
         let Some(runtime) = (unsafe { rt.as_ref() }) else {
             return AnyoneStatus::AnyoneOk;
         };
+        if !runtime.1 {
+            return AnyoneStatus::AnyoneInvalidArgument;
+        }
         let status = result_status(runtime.0.shutdown());
         if status != AnyoneStatus::AnyoneWouldBlock {
             // SAFETY: caller transferred the allocation and worker is joined.
