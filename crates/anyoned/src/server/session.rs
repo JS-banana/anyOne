@@ -12,12 +12,14 @@ use std::time::{Duration, Instant};
 const WRITE_LIMIT: usize = 8 * 1024 * 1024;
 const REAP_RETRY: Duration = Duration::from_millis(1);
 const CLOSE_LINGER: Duration = Duration::from_secs(1);
+pub(super) const OUTPUT_INTERVAL: Duration = Duration::from_millis(1);
 
 pub(super) struct Session {
     pub id: usize,
     pub pty: Pty,
     pub size: Size,
     pub ring: Ring,
+    pub burst_start: u64,
     pub restore: Option<(u64, Vec<u8>)>,
     pub owner: Option<usize>,
     pub exit: Option<Exit>,
@@ -29,6 +31,7 @@ pub(super) struct Session {
     #[cfg(test)]
     pub sample_read: Option<Box<dyn FnMut(Instant) + Send>>,
     eof: bool,
+    last_read: Option<Instant>,
     read_paused: bool,
     root_exit: Option<Exit>,
     reap_due: Option<Instant>,
@@ -64,6 +67,7 @@ impl Session {
             pty,
             size,
             ring: Ring::new(ring_capacity),
+            burst_start: 0,
             restore: None,
             owner: None,
             exit: None,
@@ -75,6 +79,7 @@ impl Session {
             #[cfg(test)]
             sample_read: None,
             eof: false,
+            last_read: None,
             read_paused: false,
             root_exit: None,
             reap_due: None,
@@ -105,6 +110,19 @@ impl Session {
 
     pub fn root_reaped(&self) -> bool {
         self.root_exit.is_some()
+    }
+
+    pub(super) fn record_output(&mut self, bytes: &[u8], now: Instant) -> io::Result<()> {
+        let start = self.ring.tail();
+        self.ring.push(bytes)?;
+        if self
+            .last_read
+            .is_none_or(|last| now - last >= OUTPUT_INTERVAL)
+        {
+            self.burst_start = start;
+        }
+        self.last_read = Some(now);
+        Ok(())
     }
 
     pub fn alive(&mut self) -> bool {
@@ -279,13 +297,14 @@ impl Session {
                         buf.len().min((pause_at - backlog) as usize)
                     });
                     let (n, drained, eof) = read(master, &mut buf[..limit])?;
-                    #[cfg(test)]
-                    if n != 0
-                        && let Some(sample) = &mut self.sample_read
-                    {
-                        sample(Instant::now());
+                    if n != 0 {
+                        let read_at = Instant::now();
+                        #[cfg(test)]
+                        if let Some(sample) = &mut self.sample_read {
+                            sample(read_at);
+                        }
+                        self.record_output(&buf[..n], read_at)?;
                     }
-                    self.ring.push(&buf[..n])?;
                     if !eof && backlog.is_some_and(|backlog| backlog + n as u64 >= pause_at) {
                         self.pause_read(queue, master, true)?;
                     }

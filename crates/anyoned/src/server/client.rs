@@ -1,13 +1,12 @@
 use super::poll::retry;
-use super::session::Session;
+use super::session::{OUTPUT_INTERVAL, Session};
 use crate::protocol::{self, MAX_DATA, MAX_FRAME, Message, OUTPUT_HEADER, Request, Uuid};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub(super) const CONTROL_LIMIT: usize = MAX_FRAME + 4;
-const OUTPUT_INTERVAL: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Handshake {
@@ -65,14 +64,16 @@ impl Cursor {
             return (!self.exit_sent && session.exit.is_some()).then_some(now);
         }
         if self.next < session.ring.head()
+            || self.next <= session.burst_start
             || tail.saturating_sub(self.next) >= (MAX_DATA as u64).min(session.pause_read_at())
-            || session.exit.is_some()
+            || (session.exit.is_some() && !self.exit_sent)
             || session.is_closing()
         {
             return Some(now);
         }
-        // The leading edge sends immediately; a continuous stream gets at
-        // most one short interval to accumulate more bytes in its ring.
+        // The read-side burst boundary keeps the leading edge immediate.
+        // During a burst, anchor the tail deadline to the last frame so
+        // additional PTY reads cannot keep postponing it.
         Some(
             self.last_output
                 .map_or(now, |last| now.max(last + OUTPUT_INTERVAL)),
