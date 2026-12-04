@@ -685,21 +685,7 @@ extension PTYSessionTests {
       let newID = try #require(workspace.snapshot?.sessions.first { $0.id == second }?.coreID)
       let runtime = try #require(workspace.terminalRuntime)
       let readyText = [(oldID, project.name), (newID, cwd.lastPathComponent)]
-      let modesReady = await onUtility {
-        let deadline = ContinuousClock.now + .seconds(3)
-        repeat {
-          let ready = readyText.allSatisfy { id, marker in
-            let result = anyone_session_screen_text(runtime.raw, id)
-            defer { anyone_screen_text_free(result) }
-            let bytes = UnsafeBufferPointer(start: result.text.ptr, count: result.text.len)
-            return String(decoding: bytes, as: UTF8.self).contains(marker)
-          }
-          if ready { return true }
-          Thread.sleep(forTimeInterval: 0.005)
-        } while ContinuousClock.now < deadline
-        return false
-      }
-      try #require(modesReady)
+      try await waitForTerminalModes(runtime, readyText: readyText)
       view.setInputFocused(true)
       try await until { !view.hasPendingInput }
       let key = try #require(
@@ -734,6 +720,75 @@ extension PTYSessionTests {
     }
   }
 
+  @Test @MainActor func pointerEventsWaitForTheNewSessionsQueuedFocus() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(window.terminal)
+      view.removeFromSuperview()
+      let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
+      window.selectSession(first)
+      view.updateSurface(size, attached: true, showing: true)
+      let oldID = try await waitForBinding(first, view: view, workspace: workspace)
+      let newID = try #require(workspace.snapshot?.sessions.first { $0.id == second }?.coreID)
+      try await waitForTerminalModes(
+        try #require(workspace.terminalRuntime),
+        readyText: [(oldID, project.name), (newID, cwd.lastPathComponent)])
+      view.setInputFocused(true)
+      try await until { !view.hasPendingInput }
+
+      let gate = DispatchSemaphore(value: 0)
+      view.enqueueInput { _ = gate.wait(timeout: .now() + 10) }
+      defer { gate.signal() }
+      window.selectSession(second)
+      _ = try await waitForBinding(second, view: view, workspace: workspace)
+      #expect(view.hasPendingInput)
+      view.sendWheel(TerminalWheel(lines: 1, x: 8, y: 16, modifiers: 0))
+      view.sendMouse(
+        AnyoneMouseEvent(
+          action: UInt32(ANYONE_MOUSE_MOTION), button: UInt32(ANYONE_MOUSE_NONE), x_px: 20,
+          y_px: 20, modifiers: 0, click_count: 0))
+      gate.signal()
+      try await until { !view.hasPendingInput }
+
+      let inputLog = cwd.appending(path: "input-log")
+      let received = await onUtility {
+        let deadline = ContinuousClock.now + .seconds(3)
+        var text = ""
+        repeat {
+          text = (try? String(contentsOf: inputLog, encoding: .utf8)) ?? ""
+          if text.contains("\u{1b}[I"), text.contains("\u{1b}[<64;"), text.contains("\u{1b}[<35;") {
+            break
+          }
+          Thread.sleep(forTimeInterval: 0.005)
+        } while ContinuousClock.now < deadline
+        return text
+      }
+      #expect(received.hasPrefix("\u{1b}[I\u{1b}[<64;"))
+      #expect(received.contains("M\u{1b}[<35;"))
+    }
+  }
+
+  @MainActor private func waitForTerminalModes(
+    _ runtime: TerminalRuntime, readyText: [(UInt64, String)]
+  ) async throws {
+    let ready = await onUtility {
+      let deadline = ContinuousClock.now + .seconds(3)
+      repeat {
+        let ready = readyText.allSatisfy { id, marker in
+          let result = anyone_session_screen_text(runtime.raw, id)
+          defer { anyone_screen_text_free(result) }
+          let bytes = UnsafeBufferPointer(start: result.text.ptr, count: result.text.len)
+          return String(decoding: bytes, as: UTF8.self).contains(marker)
+        }
+        if ready { return true }
+        Thread.sleep(forTimeInterval: 0.005)
+      } while ContinuousClock.now < deadline
+      return false
+    }
+    try #require(ready)
+  }
+
   @MainActor private func visibleLabels(in view: NSView) -> [String] {
     guard !view.isHiddenOrHasHiddenAncestor else { return [] }
     if let field = view as? NSTextField { return [field.stringValue] }
@@ -758,7 +813,7 @@ extension PTYSessionTests {
       #"""
       #!/bin/sh
       /bin/stty raw -echo
-      printf '\033[?1004h\033[>10u%s' "${PWD##*/}"
+      printf '\033[?1004;1003;1006h\033[>10u%s' "${PWD##*/}"
       exec /usr/bin/tee "$PWD/input-log"
       """#, in: home, name: "fake-shell")
     let variables = [
