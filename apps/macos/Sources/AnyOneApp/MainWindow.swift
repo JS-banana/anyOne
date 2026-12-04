@@ -255,9 +255,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateWorkspacePresentation()
   }
 
-  func selectSession(_ id: UUID) {
-    guard let session = snapshotValue?.sessions.first(where: { $0.id == id }) else { return }
+  @discardableResult
+  func advanceSelectionRevision() -> UInt64 {
     selectionRevision &+= 1
+    return selectionRevision
+  }
+
+  func selectSession(_ id: UUID, userInitiated: Bool = true) {
+    guard let session = snapshotValue?.sessions.first(where: { $0.id == id }) else { return }
+    if userInitiated { advanceSelectionRevision() }
     let retry =
       terminal?.hasUsableWorkspaceBinding == false
       && WorkspacePresentation.canReattach(session)

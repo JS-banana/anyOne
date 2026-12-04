@@ -111,6 +111,14 @@ struct WorkspacePresentationTests {
     #expect(WorkspacePresentation.banner(for: session()) == nil)
   }
 
+  @Test func exitedSessionKeepsExitAndCloseWhenReadbackFails() {
+    let exited = session(lifecycle: AnyoneExited.rawValue, exitCode: 7)
+    let error = WorkspaceError(status: AnyoneWorkspaceNotFound.rawValue)
+    #expect(
+      WorkspacePresentation.banner(for: exited, failure: error, notice: .detached)
+        == .init(text: "已退出 · 退出码 7 · 无法回看：\(error.message)", canClose: true))
+  }
+
   @Test func terminalLifecycleSupersedesAStaleDetachedNotice() {
     let displaced = session(displaced: true)
     let exited = session(lifecycle: AnyoneExited.rawValue, exitCode: 7, displaced: true)

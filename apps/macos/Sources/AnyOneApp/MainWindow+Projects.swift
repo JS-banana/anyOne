@@ -109,14 +109,20 @@ extension MainWindow {
   }
 
   func createSession(project: Int64, cwd: String? = nil, profile: Int64) {
-    let revision = selectionRevision
-    workspace?.submit(.createSession(projectID: project, cwd: cwd, profileID: profile)) {
-      [weak self] result in
+    guard let workspace else { return }
+    workspace.submit(
+      .createSession(projectID: project, cwd: cwd, profileID: profile),
+      completion: trackSessionCreation(in: project))
+  }
+
+  func trackSessionCreation(in project: Int64) -> WorkspaceRuntime.Completion {
+    let revision = advanceSelectionRevision()
+    return { [weak self] result in
       switch result {
       case .success(.session(let id)):
         guard let self, self.selectionRevision == revision else { return }
         self.revealProject(project)
-        self.selectSession(id)
+        self.selectSession(id, userInitiated: false)
       case .failure(let error): self?.showCommandError("无法新建会话", error.message)
       default: break
       }

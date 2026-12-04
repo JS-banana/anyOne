@@ -479,6 +479,45 @@ extension PTYSessionTests {
     }
   }
 
+  @Test(arguments: [true, false], [true, false])
+  @MainActor func consecutiveCreationsRespectTheLatestSelectionIntent(
+    olderCompletesFirst: Bool, userSelectsExisting: Bool
+  ) async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let added = try await submit(.addProject(cwd.path), to: workspace)
+      guard case .project(let otherProject) = added, otherProject != project.id
+      else { throw WorkspaceTestError.unexpectedOutcome }
+
+      let existing = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let existingID) = existing else {
+        throw WorkspaceTestError.unexpectedOutcome
+      }
+
+      let finishOlder = window.trackSessionCreation(in: project.id)
+      let finishNewer = window.trackSessionCreation(in: otherProject)
+      if userSelectsExisting { window.selectSession(existingID) }
+      let older = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      let newer = try await submit(
+        .createSession(projectID: otherProject, profileID: preset.id), to: workspace)
+      guard case .session(let newerID) = newer else { throw WorkspaceTestError.unexpectedOutcome }
+
+      if olderCompletesFirst {
+        finishOlder(.success(older))
+        #expect(window.selection == (userSelectsExisting ? existingID : nil))
+        finishNewer(.success(newer))
+      } else {
+        finishNewer(.success(newer))
+        #expect(window.selection == (userSelectsExisting ? existingID : newerID))
+        finishOlder(.success(older))
+      }
+      #expect(window.selection == (userSelectsExisting ? existingID : newerID))
+      #expect(
+        window.selectedSession?.projectID == (userSelectsExisting ? project.id : otherProject))
+    }
+  }
+
   @Test @MainActor func fatalTerminalErrorCoversItsFrameAndKeepsTheWindowBanner() async throws {
     try await withWorkspaceWindow { window, workspace, project, preset, cwd in
       let (first, second) = try await createPair(

@@ -69,11 +69,16 @@ enum WorkspacePresentation {
       return Banner(text: error, canClose: exited)
     }
     if exited {
+      let exit: String
       if let signal = session.exitSignal {
-        return Banner(text: "已退出 · 信号 \(signal)", canClose: true)
+        exit = "已退出 · 信号 \(signal)"
+      } else if let code = session.exitCode {
+        exit = "已退出 · 退出码 \(code)"
+      } else {
+        exit = "会话已退出"
       }
-      if let code = session.exitCode { return Banner(text: "已退出 · 退出码 \(code)", canClose: true) }
-      return Banner(text: "会话已退出", canClose: true)
+      let text = failure.map { "\(exit) · 无法回看：\($0.message)" } ?? exit
+      return Banner(text: text, canClose: true)
     }
     if session.lifecycle == AnyoneDormant.rawValue {
       return Banner(text: "守护进程重启过，这个会话需要恢复")
