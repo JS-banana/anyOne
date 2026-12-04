@@ -372,6 +372,7 @@ impl State {
             cwd,
             store::SessionLaunch::Snapshot(profile),
             Lifecycle::Starting,
+            None,
         )?;
         let mut session = Session::new(uuid, row);
         session.queued_launch = true;
@@ -572,18 +573,22 @@ pub(super) fn insert_session(
     cwd: &Path,
     launch: store::SessionLaunch<'_>,
     lifecycle: Lifecycle,
+    fingerprint: Option<(u32, i64)>,
 ) -> Result<store::Session, Error> {
     let time = now()?;
-    Ok(store.insert_session(&store::NewSession {
-        id: uuid_text(&uuid),
-        project_id,
-        cwd: db_path(cwd)?,
-        launch,
-        status: store::SessionStatus {
-            state: lifecycle.as_str(),
-            unread: false,
-            last_active_at: time,
+    Ok(store.insert_session_with_fingerprint(
+        &store::NewSession {
+            id: uuid_text(&uuid),
+            project_id,
+            cwd: db_path(cwd)?,
+            launch,
+            status: store::SessionStatus {
+                state: lifecycle.as_str(),
+                unread: false,
+                last_active_at: time,
+            },
+            created_at: time,
         },
-        created_at: time,
-    })?)
+        fingerprint,
+    )?)
 }

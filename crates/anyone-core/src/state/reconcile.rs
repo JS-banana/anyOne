@@ -11,8 +11,12 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
+mod tests;
+
 const LIST_DELAY: Duration = Duration::from_millis(250);
 const MAX_LIST_DELAY: Duration = Duration::from_secs(5);
+const ORPHAN_RECHECKS: u8 = 3;
 
 #[derive(Default)]
 pub(super) struct Inventory {
@@ -22,6 +26,7 @@ pub(super) struct Inventory {
     pub due: Option<Instant>,
     retry_delay: Duration,
     ending: HashSet<Uuid>,
+    orphan_rechecks: HashMap<Uuid, u8>,
     adopting: HashSet<Uuid>,
 }
 
@@ -117,14 +122,17 @@ impl State {
                 self.warn(error);
             }
         }
-        self.inventory.ending.retain(|uuid| {
-            remotes.contains_key(uuid) || self.sessions.iter().any(|s| s.uuid == *uuid)
-        });
+        self.inventory
+            .ending
+            .retain(|uuid| self.sessions.iter().any(|s| s.uuid == *uuid));
+        self.inventory
+            .orphan_rechecks
+            .retain(|uuid, _| remotes.contains_key(uuid));
         for (_, remote) in remotes {
             let uuid = remote.uuid;
             if remote.exit.is_some() {
                 self.inventory.adopting.remove(&uuid);
-                self.inventory.ending.remove(&uuid);
+                self.inventory.orphan_rechecks.remove(&uuid);
                 if let Err(error) = self.runtime.close_remote(uuid) {
                     self.warn(Error::Runtime(error));
                 }
@@ -135,7 +143,7 @@ impl State {
                     }
                     // A historical row still owns its UUID. Don't adopt it again.
                     Ok(Some(_)) => Ok(()),
-                    Ok(None) => self.prepare_adoption(remote),
+                    Ok(None) => self.prepare_adoption(remote, observe::cwd),
                     Err(error) => Err(error.into()),
                 };
                 if let Err(error) = action {
@@ -211,24 +219,28 @@ impl State {
         Ok(())
     }
 
-    fn prepare_adoption(&mut self, remote: RemoteSession) -> Result<(), Error> {
+    fn prepare_adoption(
+        &mut self,
+        remote: RemoteSession,
+        read_cwd: impl FnOnce(i32) -> std::io::Result<Option<PathBuf>>,
+    ) -> Result<(), Error> {
         let unavailable = || Error::AdoptionUnavailable(remote.uuid);
         let started_at = match observe::start_time(remote.pid) {
             Ok(Some(time)) => time,
             Ok(None) => {
-                // The root may have exited since List. Retry once for its ring.
-                if self.inventory.ending.insert(remote.uuid) {
-                    self.schedule_list();
-                }
+                self.recheck_orphan(remote.uuid);
                 return Err(unavailable());
             }
             Err(_) => return Err(unavailable()),
         };
-        self.inventory.ending.remove(&remote.uuid);
-        let cwd = observe::cwd(remote.pid)
-            .ok()
-            .flatten()
-            .ok_or_else(unavailable)?;
+        let cwd = match read_cwd(remote.pid) {
+            Ok(Some(cwd)) => cwd,
+            Ok(None) => {
+                self.recheck_orphan(remote.uuid);
+                return Err(unavailable());
+            }
+            Err(_) => return Err(unavailable()),
+        };
         let executable = observe::executable(remote.pid).ok().flatten();
         let kind = executable
             .as_deref()
@@ -249,6 +261,16 @@ impl State {
         Ok(())
     }
 
+    fn recheck_orphan(&mut self, uuid: Uuid) {
+        // List can still report no exit while anyoned is draining the last
+        // output. Give that window a few observations, not a permanent timer.
+        let attempts = self.inventory.orphan_rechecks.entry(uuid).or_default();
+        if *attempts < ORPHAN_RECHECKS {
+            *attempts += 1;
+            self.schedule_list();
+        }
+    }
+
     pub(super) fn adopt_resolved(
         &mut self,
         remote: RemoteSession,
@@ -261,10 +283,15 @@ impl State {
             return;
         }
         if !matches!(observe::start_time(remote.pid), Ok(Some(time)) if time == started_at) {
-            self.schedule_list();
+            self.recheck_orphan(remote.uuid);
             return;
         }
+        self.inventory.orphan_rechecks.remove(&remote.uuid);
         let adoption = (|| {
+            let pid = u32::try_from(remote.pid)
+                .ok()
+                .filter(|&pid| pid > 1)
+                .ok_or(Error::Invalid)?;
             let project = self.insert_project(result?)?;
             let empty = store::LaunchOptions {
                 model: None,
@@ -291,13 +318,12 @@ impl State {
                 &cwd,
                 launch,
                 Lifecycle::Live,
+                Some((pid, started_at)),
             )?;
             let mut session = Session::new(remote.uuid, row);
             session.remote = Some(remote.size);
-            let index = self.sessions.len();
             self.sessions.push(session);
             self.push.pending = true;
-            self.mark_live(index, remote.pid)?;
             self.runtime
                 .watch_exit(remote.uuid, remote.pid)
                 .map_err(Error::Runtime)?;

@@ -358,6 +358,15 @@ impl Store {
     }
 
     pub fn insert_session(&mut self, session: &NewSession<'_>) -> Result<Session, Error> {
+        self.insert_session_with_fingerprint(session, None)
+    }
+
+    pub(crate) fn insert_session_with_fingerprint(
+        &mut self,
+        session: &NewSession<'_>,
+        fingerprint: Option<(u32, i64)>,
+    ) -> Result<Session, Error> {
+        let (pid, started_at) = fingerprint.unzip();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -384,12 +393,27 @@ impl Store {
         };
         tx.execute(
             "INSERT INTO sessions (id, project_id, cwd, agent_kind, profile_id, model, effort,
-                extra_args_json, extra_env_json, option_as_alt, state, unread, created_at, last_active_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![session.id, session.project_id, session.cwd, agent_kind, profile_id,
-                launch.model, launch.effort, launch.extra_args_json, launch.extra_env_json,
-                launch.option_as_alt, session.status.state, session.status.unread, session.created_at,
-                session.status.last_active_at],
+                extra_args_json, extra_env_json, option_as_alt, state, unread, created_at,
+                last_active_at, pid, pid_started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                session.id,
+                session.project_id,
+                session.cwd,
+                agent_kind,
+                profile_id,
+                launch.model,
+                launch.effort,
+                launch.extra_args_json,
+                launch.extra_env_json,
+                launch.option_as_alt,
+                session.status.state,
+                session.status.unread,
+                session.created_at,
+                session.status.last_active_at,
+                pid,
+                started_at
+            ],
         )?;
         tx.commit()?;
         Ok(Session {
@@ -406,8 +430,8 @@ impl Store {
             state: session.status.state.into(),
             unread: session.status.unread,
             closing: false,
-            pid: None,
-            pid_started_at: None,
+            pid,
+            pid_started_at: started_at,
             last_exit_code: None,
             last_exit_signal: None,
             last_error: None,

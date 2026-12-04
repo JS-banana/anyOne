@@ -52,6 +52,7 @@ pub enum Error {
     DaemonIncompatible,
 }
 
+#[derive(Debug)]
 pub(crate) enum SpawnError {
     Runtime(Error),
     /// A submitted spawn lost its reply; only List can confirm its effect.

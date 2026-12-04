@@ -20,9 +20,42 @@ pub(super) fn insert_missing(home: &Path, cwd: &Path, lifecycle: Lifecycle) -> U
         cwd,
         store::SessionLaunch::Profile(1),
         lifecycle,
+        None,
     )
     .unwrap();
     uuid
+}
+
+#[test]
+fn startup_binds_fingerprint_for_a_spawned_but_uncommitted_start() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let uuid = insert_missing(&f.home, &f.project, Lifecycle::Starting);
+    let rt = daemon.runtime(Box::new(|_, _| {}));
+    let spawned = rt
+        .spawn_resolved(
+            uuid,
+            crate::agents::LaunchSpec {
+                argv: vec!["/bin/sleep".into(), "60".into()],
+                cwd: f.project.clone(),
+                env: Vec::new(),
+                ignored_env: Vec::new(),
+            },
+            SIZE,
+        )
+        .unwrap();
+    let started = crate::observe::start_time(spawned.pid).unwrap().unwrap();
+    assert_eq!(row(&f.home, uuid).state, "Starting");
+    assert!(row(&f.home, uuid).pid.is_none());
+    drop(rt);
+
+    let mut client = f.open();
+    let (snapshot, ..) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live));
+    assert!(session(&snapshot, uuid).unwrap().core_id.is_none());
+    let bound = row(&f.home, uuid);
+    assert_eq!(bound.pid, Some(spawned.pid as u32));
+    assert_eq!(bound.started, Some(started));
 }
 
 fn raw_spawn(daemon: &Embedded, cwd: &Path, argv: &[&str]) -> Uuid {
@@ -239,6 +272,11 @@ fn adopts_live_worktree_sessions_after_the_database_is_lost_or_rebuilt() {
         assert_eq!(adopted.lifecycle, Lifecycle::Live);
         assert!(adopted.core_id.is_none());
         assert_eq!(adopted.pid, Some(pid as u32));
+        assert_eq!(
+            adopted.pid_started_at,
+            crate::observe::start_time(pid).unwrap()
+        );
+        assert!(row(&f.home, uuid).started.is_some());
         assert_eq!(adopted.project_id, project.id);
         assert_eq!(adopted.agent_kind, "agy");
         assert_eq!(adopted.profile_id, Some(default.id));

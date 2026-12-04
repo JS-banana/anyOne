@@ -320,7 +320,7 @@ fn empty_list(conn: &mut UnixStream) {
     list(conn, Vec::new());
 }
 
-fn remote_list(home: &Path) -> Vec<Remote> {
+pub(super) fn remote_list(home: &Path) -> Vec<Remote> {
     let mut socket = UnixStream::connect(home.join("run/anyoned.sock")).unwrap();
     socket.set_read_timeout(Some(WAIT)).unwrap();
     send(
