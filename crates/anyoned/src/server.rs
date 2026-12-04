@@ -254,14 +254,18 @@ impl Server {
                 self.begin_stop(now);
             }
             deadline = self.service_sessions(&mut buf, now);
-            for id in writes.drain(..) {
-                if let Some(client) = self.clients.get_mut(&id)
-                    && !client.broken
+            for (&id, client) in &mut self.clients {
+                // Try newly queued output in this round. Only wait for
+                // EVFILT_WRITE if a previous send left bytes pending.
+                if !client.broken
+                    && (!client.watching_write || writes.contains(&id))
+                    && client.has_send_work(&self.sessions)
                     && client.send(id, &mut self.sessions).is_err()
                 {
                     client.broken = true;
                 }
             }
+            writes.clear();
             deadline = earlier(deadline, self.retire_closed(Instant::now()));
             if !self.reap_only.is_empty() {
                 if reap_only_poll.is_none_or(|due| now >= due) {
