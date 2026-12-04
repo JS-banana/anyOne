@@ -9,6 +9,7 @@ final class TerminalView: NSView {
   private let workspace: WorkspaceRuntime?
   private var workspaceObserver: UUID?
   private var workspaceSelection: UUID?
+  private var selectedSnapshotCoreID: UInt64?
   private var focusRevision: UInt64 = 0
   private var focusFailed = false
   var onFocusFailure: ((UUID, WorkspaceError) -> Void)?
@@ -248,6 +249,7 @@ final class TerminalView: NSView {
   func bind(to uuid: UUID?) {
     guard let workspace, !stopped, !failed else { return }
     if workspaceSelection != uuid {
+      selectedSnapshotCoreID = nil
       setSessionNotice(nil)
     } else if focusFailed {
       clearNoticeLabel()
@@ -284,6 +286,14 @@ final class TerminalView: NSView {
   private func updateWorkspaceBinding() {
     guard let workspace, !stopped, !failed else { return }
     let session = workspace.snapshot?.sessions.first { $0.id == workspaceSelection }
+    let previousCoreID = selectedSnapshotCoreID
+    selectedSnapshotCoreID = session?.coreID
+    // A transport failure can remove the ID before its IO notice reaches the view.
+    if let session, session.lifecycle == AnyoneLive.rawValue, !session.displaced,
+      previousCoreID != nil, session.coreID == nil
+    {
+      showNotice(.disconnected)
+    }
     let coreID = surfaceAttached && !focusFailed ? session?.coreID : nil
     let shown = visible && coreID != nil ? session?.id : nil
     if workspaceVisible != shown {

@@ -3,7 +3,7 @@ import AppKit
 @MainActor
 final class WorkspaceTerminalPane: NSView {
   private let content = NSView()
-  private let message = NSTextField(labelWithString: "")
+  private let message = NSTextField(wrappingLabelWithString: "")
   private let close = NSButton(title: "关闭", target: nil, action: nil)
   private let banner = NSStackView()
   private var currentNotice: WorkspacePresentation.Banner?
@@ -18,6 +18,7 @@ final class WorkspaceTerminalPane: NSView {
     icon.contentTintColor = .secondaryLabelColor
     icon.setAccessibilityElement(false)
     message.font = .systemFont(ofSize: 12)
+    message.maximumNumberOfLines = 2
     message.lineBreakMode = .byTruncatingTail
     message.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     close.bezelStyle = .rounded

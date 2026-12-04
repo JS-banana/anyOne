@@ -1,4 +1,5 @@
 import AppKit
+import CAnyoneCore
 import SwiftUI
 
 @MainActor
@@ -241,8 +242,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
       self.updateSessionBanner()
     }
     terminal.onWorkspaceStatusChanged = { [weak self] in self?.updateSessionBanner() }
+    workspace.onDaemonCompatibilityChanged = { [weak self] in self?.updateSessionBanner() }
     _ = workspace.observe { [weak self] snapshot in self?.updateWorkspace(snapshot) }
-    if let snapshot = workspace.snapshot { updateWorkspace(snapshot) }
+    if let snapshot = workspace.snapshot {
+      updateWorkspace(snapshot)
+    } else {
+      updateSessionBanner()
+    }
   }
 
   func updateWorkspace(_ snapshot: WorkspaceSnapshot) {
@@ -304,9 +310,20 @@ final class MainWindow: NSObject, NSWindowDelegate {
           text: failure, canClose: session.map(WorkspacePresentation.isExited) == true)
       } else {
         WorkspacePresentation.banner(
-          for: session, failure: focusFailure, notice: terminal?.sessionNotice)
+          for: session,
+          failure: workspace?.daemonIncompatible == true
+            && focusFailure?.status == AnyoneDaemonIncompatible.rawValue ? nil : focusFailure,
+          notice: terminal?.sessionNotice)
       }
-    terminalPane.show(banner)
+    if workspace?.daemonIncompatible == true {
+      let message = "守护进程版本不兼容。结束旧会话或重启机器后重试。"
+      terminalPane.show(
+        WorkspacePresentation.Banner(
+          text: banner.map { "\($0.text) · \(message)" } ?? message,
+          canClose: banner?.canClose ?? false))
+    } else {
+      terminalPane.show(banner)
+    }
   }
 
   func stop() async {

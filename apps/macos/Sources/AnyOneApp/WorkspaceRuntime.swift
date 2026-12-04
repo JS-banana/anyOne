@@ -201,6 +201,8 @@ final class WorkspaceRuntime {
   private var observers: [UUID: (WorkspaceSnapshot) -> Void] = [:]
   private(set) var mouseModes: [UInt64: TerminalMouseMode] = [:]
   var terminalEvent: ((WorkspaceIO.Event) -> Void)?
+  private(set) var daemonIncompatible = false
+  var onDaemonCompatibilityChanged: (() -> Void)?
   var onDiagnostic: ((WorkspaceDiagnostic) -> Void)?
 
   private init() {}
@@ -212,12 +214,13 @@ final class WorkspaceRuntime {
     let workspace = WorkspaceRuntime()
     workspace.onDiagnostic = onDiagnostic
     let io = TerminalEvents(
-      dirty: { [weak workspace] in workspace?.terminalEvent?(.dirty) },
+      dirty: { [weak workspace] in workspace?.receiveTerminalEvent(.dirty) },
       mouseMode: { [weak workspace] id, mode in
-        workspace?.mouseModes[id] = mode
-        workspace?.terminalEvent?(.mouseMode(id, mode))
+        workspace?.receiveTerminalEvent(.mouseMode(id, mode))
       },
-      notice: { [weak workspace] id, notice in workspace?.terminalEvent?(.notice(id, notice)) })
+      notice: { [weak workspace] id, notice in
+        workspace?.receiveTerminalEvent(.notice(id, notice))
+      })
     let events = WorkspaceCallbacks(io: io, commands: workspace.commands) {
       [weak workspace] in workspace?.receive($0)
     }
@@ -275,6 +278,7 @@ final class WorkspaceRuntime {
     terminalRuntime = nil
     self.handle = nil
     terminalEvent = nil
+    onDaemonCompatibilityChanged = nil
     observers.removeAll()
     onDiagnostic = nil
     let cancelled = pending
@@ -288,6 +292,22 @@ final class WorkspaceRuntime {
     }
   }
 
+  private func receiveTerminalEvent(_ event: WorkspaceIO.Event) {
+    switch event {
+    case .notice(0, .daemonIncompatible):
+      if !daemonIncompatible {
+        daemonIncompatible = true
+        onDaemonCompatibilityChanged?()
+      }
+      return
+    case .mouseMode(let id, let mode):
+      mouseModes[id] = mode
+    case .dirty, .notice:
+      break
+    }
+    terminalEvent?(event)
+  }
+
   private func receive(_ update: WorkspaceCallbacks.Update) {
     switch update {
     case .snapshot(let snapshot):
@@ -297,7 +317,15 @@ final class WorkspaceRuntime {
           mouseModes.removeValue(forKey: id)
         }
       }
+      let previous = self.snapshot
       self.snapshot = snapshot
+      if daemonIncompatible {
+        let previousIDs = Set(previous?.sessions.compactMap(\.coreID) ?? [])
+        if snapshot.sessions.compactMap(\.coreID).contains(where: { !previousIDs.contains($0) }) {
+          daemonIncompatible = false
+          onDaemonCompatibilityChanged?()
+        }
+      }
       for observer in observers.values { observer(snapshot) }
     case .result(let id, let outcome): pending.removeValue(forKey: id)?(outcome)
     case .diagnostic(let diagnostic): onDiagnostic?(diagnostic)

@@ -523,6 +523,8 @@ extension PTYSessionTests {
       let (first, second) = try await createPair(
         workspace, project: project.id, preset: preset.id, cwd: cwd)
       let view = try #require(window.terminal)
+      // The test owns frame submission, with no display link or automatic first draw.
+      view.removeFromSuperview()
       let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
       window.selectSession(first)
       view.updateSurface(size, attached: true, showing: true)
@@ -542,45 +544,133 @@ extension PTYSessionTests {
       #expect(view.isWorkspaceFrameCovered)
       #expect(!view.hasUsableWorkspaceBinding)
       let content = try #require(window.window.contentView)
-      #expect(labels(in: content).contains(error))
-      #expect(!labels(in: view).contains(error))
+      #expect(visibleLabels(in: content).contains(error))
+      #expect(!visibleLabels(in: view).contains(error))
 
       window.selectSession(second)
       _ = try await submit(.setAppActive(true), to: workspace)
       #expect(window.selection == second)
       #expect(workspace.snapshot?.focused == first)
       #expect(view.isWorkspaceFrameCovered && !view.hasUsableWorkspaceBinding)
-      #expect(labels(in: content).contains(error))
+      #expect(visibleLabels(in: content).contains(error))
     }
   }
 
-  @Test @MainActor func reselectingADisconnectedLiveSessionFocusesAndClearsTheNotice() async throws
-  {
-    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
-      let (first, second) = try await createPair(
-        workspace, project: project.id, preset: preset.id, cwd: cwd)
+  @Test(arguments: [true, false])
+  @MainActor func reselectingAfterDisconnectRebindsWithEitherEventOrder(
+    noticeFirst: Bool
+  ) async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, _ in
+      let created = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
       let view = try #require(window.terminal)
-      let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
-      window.selectSession(first)
-      view.updateSurface(size, attached: true, showing: true)
-      let id = try await waitForBinding(first, view: view, workspace: workspace)
-
-      // Drive the IO notice and drop the view's binding, leaving the session live.
-      workspace.terminalEvent?(.notice(id, .disconnected))
       view.removeFromSuperview()
-      view.updateSurface(size, attached: false, showing: false)
-      #expect(view.sessionNotice == .disconnected && view.inputSession == nil)
-      _ = try await submit(.focus(second), to: workspace)
-      #expect(workspace.snapshot?.focused == second)
-      #expect(window.selection == first)
-
-      window.selectSession(first)
-      try await until { workspace.snapshot?.focused == first }
-      #expect(view.sessionNotice == .disconnected)
+      let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
+      window.selectSession(id)
       view.updateSurface(size, attached: true, showing: true)
-      _ = try await waitForBinding(first, view: view, workspace: workspace)
+      let oldID = try await waitForBinding(id, view: view, workspace: workspace)
+
+      let forward = workspace.terminalEvent
+      var delayedNotice: WorkspaceIO.Event?
+      workspace.terminalEvent = { event in
+        if case .notice(let coreID, .disconnected) = event, coreID == oldID {
+          delayedNotice = event
+        } else {
+          forward?(event)
+        }
+      }
+      if noticeFirst {
+        forward?(.notice(oldID, .disconnected))
+        #expect(view.sessionNotice == .disconnected && view.inputSession?.id == oldID)
+      }
+
+      let socket = URL(filePath: project.root).deletingLastPathComponent()
+        .appending(path: "run/anyoned.sock")
+      let severed = await onUtility { Self.disconnectFixtureSocket(at: socket) }
+      try #require(severed)
+      try await until {
+        guard let session = window.selectedSession else { return false }
+        return session.lifecycle == AnyoneLive.rawValue && session.coreID == nil
+          && view.inputSession == nil && delayedNotice != nil
+      }
+      #expect(view.sessionNotice == .disconnected)
+      let content = try #require(window.window.contentView)
+      #expect(visibleLabels(in: content).contains(TerminalNotice.disconnected.rawValue))
+      if !noticeFirst, let delayedNotice {
+        forward?(delayedNotice)
+        #expect(view.sessionNotice == .disconnected)
+      }
+
+      window.selectSession(id)
+      let newID = try await waitForBinding(id, view: view, workspace: workspace)
+      #expect(newID != oldID)
       #expect(view.hasUsableWorkspaceBinding && view.sessionNotice == nil)
+      #expect(!visibleLabels(in: content).contains(TerminalNotice.disconnected.rawValue))
     }
+  }
+
+  @Test(arguments: [true, false])
+  @MainActor func daemonProtocolMismatchReachesEarlyAndLateWindows(connectFirst: Bool) async throws
+  {
+    try await withWorkspaceWindow(connectWindow: connectFirst) {
+      window, workspace, project, preset, cwd in
+      _ = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+
+      let events = try #require(workspace.terminalRuntime?.events)
+      var event = AnyoneEvent()
+      event.kind = AnyoneDaemonVersionMismatch.rawValue
+      event.id = 0
+      events.receive(event)
+      try await until { workspace.daemonIncompatible }
+      if !connectFirst { window.connect(workspace) }
+
+      let content = try #require(window.window.contentView)
+      let message = "守护进程版本不兼容。结束旧会话或重启机器后重试。"
+      #expect(visibleLabels(in: content).contains(message))
+      #expect(window.terminal?.failed == false)
+
+      _ = try await submit(
+        .createSession(projectID: project.id, cwd: cwd.path, profileID: preset.id), to: workspace)
+      #expect(!workspace.daemonIncompatible)
+      #expect(!visibleLabels(in: content).contains(message))
+    }
+  }
+
+  // Sever only the client socket for this fixture; the daemon and PTY stay alive.
+  private static func disconnectFixtureSocket(at socket: URL) -> Bool {
+    let path = socket.resolvingSymlinksInPath().path
+    let pid = getpid()
+    let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+    guard bytes > 0 else { return false }
+    var fds = [proc_fdinfo](
+      repeating: proc_fdinfo(), count: Int(bytes) / MemoryLayout<proc_fdinfo>.stride + 16)
+    let read = fds.withUnsafeMutableBytes {
+      proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+    }
+    guard read > 0 else { return false }
+    func isFixturePeer(_ fd: Int32) -> Bool {
+      var address = sockaddr_un()
+      var size = socklen_t(MemoryLayout<sockaddr_un>.size)
+      let result = withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &size) }
+      }
+      guard result == 0, address.sun_family == sa_family_t(AF_UNIX) else { return false }
+      let peer = withUnsafeBytes(of: address.sun_path) {
+        String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+      }
+      return !peer.isEmpty && URL(filePath: peer).resolvingSymlinksInPath().path == path
+    }
+    for entry in fds.prefix(Int(read) / MemoryLayout<proc_fdinfo>.stride)
+    where entry.proc_fdtype == PROX_FDTYPE_SOCKET && isFixturePeer(entry.proc_fd) {
+      // Confirm the peer again after retaining the descriptor against fd reuse.
+      let fd = dup(entry.proc_fd)
+      guard fd >= 0 else { continue }
+      defer { close(fd) }
+      if isFixturePeer(fd) { return Darwin.shutdown(fd, SHUT_RDWR) == 0 }
+    }
+    return false
   }
 
   @Test @MainActor func switchingQueuesKeyReleaseAndFocusForTheCorrectSessions() async throws {
@@ -644,9 +734,10 @@ extension PTYSessionTests {
     }
   }
 
-  @MainActor private func labels(in view: NSView) -> [String] {
+  @MainActor private func visibleLabels(in view: NSView) -> [String] {
+    guard !view.isHiddenOrHasHiddenAncestor else { return [] }
     if let field = view as? NSTextField { return [field.stringValue] }
-    return view.subviews.flatMap { labels(in: $0) }
+    return view.subviews.flatMap { visibleLabels(in: $0) }
   }
 
   @MainActor private func createPair(
@@ -689,6 +780,7 @@ extension PTYSessionTests {
   }
 
   @MainActor private func withWorkspaceWindow(
+    connectWindow: Bool = true,
     _ run: (
       MainWindow, WorkspaceRuntime, WorkspaceSnapshot.Project, WorkspaceSnapshot.Profile, URL
     ) async throws -> Void
@@ -700,7 +792,7 @@ extension PTYSessionTests {
         home: home, daemonURL: daemon, refreshEnvironment: false)
       _ = NSApplication.shared
       let window = MainWindow(size: NSSize(width: 900, height: 600))
-      window.connect(workspace)
+      if connectWindow { window.connect(workspace) }
       let result: Result<Void, any Error>
       do {
         let added = try await submit(.addProject(directory.path), to: workspace)
