@@ -310,34 +310,7 @@ struct PTYSessionTests {
 extension PTYSessionTests {
   @Test @MainActor func workspaceOpensAndSwitchesResidentTerminalFrames() async throws {
     try await withDaemonHome { home in
-      let fixtures: Result<(URL, URL, URL), any Error> = await onUtility {
-        Result {
-          let daemon = try Self.recordingExecutable(in: home)
-          let shell = try Self.makeExecutable(
-            #"""
-            #!/bin/sh
-            /bin/stty raw -echo
-            printf '%s' "${PWD##*/}"
-            exec /bin/cat
-            """#, in: home, name: "fake-shell")
-          let variables = [
-            ["PATH", "/usr/bin:/bin"], ["HOME", home.path], ["SHELL", shell.path],
-            ["GIT_CONFIG_GLOBAL", "/dev/null"], ["GIT_CONFIG_NOSYSTEM", "1"],
-          ]
-          // Match env.rs's Vec<(OsString, OsString)> cache representation.
-          let cache = try JSONSerialization.data(withJSONObject: [
-            "mode": "-lc", "variables": variables.map { $0.map { ["Unix": Array($0.utf8)] } },
-          ])
-          try #require(
-            FileManager.default.createFile(
-              atPath: home.appendingPathComponent("env-cache.json").path, contents: cache,
-              attributes: [.posixPermissions: 0o600]))
-          let project = home.appendingPathComponent("项目")
-          let secondCWD = project.appendingPathComponent("second-directory")
-          try FileManager.default.createDirectory(at: secondCWD, withIntermediateDirectories: true)
-          return (daemon, project, secondCWD)
-        }
-      }
+      let fixtures = await onUtility { Result { try Self.workspaceFixtures(in: home) } }
       let (daemon, project, secondCWD) = try fixtures.get()
       let initial = try await WorkspaceRuntime.open(
         home: home, daemonURL: daemon, refreshEnvironment: false)
@@ -449,6 +422,447 @@ extension PTYSessionTests {
       await withCheckedContinuation { done in view.stop { done.resume() } }
       await workspace.shutdown()
       try test.get()
+    }
+  }
+
+  @Test @MainActor func presetMenuValidatesAndLaunchesItsChoice() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let snapshot = try #require(workspace.snapshot)
+      let menu = try #require(window.profileMenu(for: project.id, cwd: cwd.path))
+      let index = try #require(menu.items.firstIndex { $0.title == "\(preset.name)（默认）" })
+      let item = try #require(menu.item(at: index))
+      menu.update()
+      #expect(item.isEnabled)
+
+      for (projects, profiles) in [
+        (snapshot.projects, snapshot.profiles.filter { $0.id != preset.id }),
+        (snapshot.projects.filter { $0.id != project.id }, snapshot.profiles),
+      ] {
+        window.updateWorkspace(
+          WorkspaceSnapshot(
+            projects: projects, profiles: profiles, sessions: [], runningCount: 0,
+            focused: nil, appActive: false, environmentRefresh: nil))
+        menu.update()
+        #expect(!item.isEnabled)
+      }
+
+      window.updateWorkspace(snapshot)
+      let shortcuts = try #require(window.workspaceMenus().first?.submenu)
+      let newItem = try #require(shortcuts.item(withTitle: "新建会话"))
+      shortcuts.update()
+      #expect(newItem.title == "在「\(project.name)」新建会话")
+
+      menu.update()
+      try #require(item.isEnabled)
+      menu.performActionForItem(at: index)
+      try await until { window.selection != nil }
+      let session = try #require(window.selectedSession)
+      #expect(session.projectID == project.id)
+      #expect(session.profileID == preset.id)
+      #expect(session.cwd == cwd.path)
+    }
+  }
+
+  @Test @MainActor func finishingCreationPreservesALaterSessionSelection() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let first = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let selected) = first else { throw WorkspaceTestError.unexpectedOutcome }
+
+      window.createSession(project: project.id, cwd: cwd.path, profile: preset.id)
+      window.selectSession(selected)
+      try await until { workspace.snapshot?.runningCount == 2 }
+      // The state thread sends create's completion before handling this command.
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(window.selection == selected)
+      #expect(workspace.snapshot?.focused == selected)
+    }
+  }
+
+  @Test(arguments: [true, false], [true, false])
+  @MainActor func consecutiveCreationsRespectTheLatestSelectionIntent(
+    olderCompletesFirst: Bool, userSelectsExisting: Bool
+  ) async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let added = try await submit(.addProject(cwd.path), to: workspace)
+      guard case .project(let otherProject) = added, otherProject != project.id
+      else { throw WorkspaceTestError.unexpectedOutcome }
+
+      let existing = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let existingID) = existing else {
+        throw WorkspaceTestError.unexpectedOutcome
+      }
+
+      let finishOlder = window.trackSessionCreation(in: project.id)
+      let finishNewer = window.trackSessionCreation(in: otherProject)
+      if userSelectsExisting { window.selectSession(existingID) }
+      let older = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      let newer = try await submit(
+        .createSession(projectID: otherProject, profileID: preset.id), to: workspace)
+      guard case .session(let newerID) = newer else { throw WorkspaceTestError.unexpectedOutcome }
+
+      if olderCompletesFirst {
+        finishOlder(.success(older))
+        #expect(window.selection == (userSelectsExisting ? existingID : nil))
+        finishNewer(.success(newer))
+      } else {
+        finishNewer(.success(newer))
+        #expect(window.selection == (userSelectsExisting ? existingID : newerID))
+        finishOlder(.success(older))
+      }
+      #expect(window.selection == (userSelectsExisting ? existingID : newerID))
+      #expect(
+        window.selectedSession?.projectID == (userSelectsExisting ? project.id : otherProject))
+    }
+  }
+
+  @Test @MainActor func fatalTerminalErrorCoversItsFrameAndKeepsTheWindowBanner() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(window.terminal)
+      // The test owns frame submission, with no display link or automatic first draw.
+      view.removeFromSuperview()
+      let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
+      window.selectSession(first)
+      view.updateSurface(size, attached: true, showing: true)
+      _ = try await waitForBinding(first, view: view, workspace: workspace)
+
+      let device = try #require(MTLCreateSystemDefaultDevice())
+      let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: TerminalRenderer.pixelFormat, width: size.width, height: size.height,
+        mipmapped: false)
+      descriptor.usage = .renderTarget
+      let texture = try #require(device.makeTexture(descriptor: descriptor))
+      _ = try await firstPaint(view, texture: texture, requireText: true)
+      #expect(!view.isWorkspaceFrameCovered)
+
+      workspace.terminalEvent?(.notice(0, .runtimeFailed))
+      let error = try #require(view.workspaceFailure)
+      #expect(view.isWorkspaceFrameCovered)
+      #expect(!view.hasUsableWorkspaceBinding)
+      let content = try #require(window.window.contentView)
+      #expect(visibleLabels(in: content).contains(error))
+      #expect(!visibleLabels(in: view).contains(error))
+
+      window.selectSession(second)
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(window.selection == second)
+      #expect(workspace.snapshot?.focused == first)
+      #expect(view.isWorkspaceFrameCovered && !view.hasUsableWorkspaceBinding)
+      #expect(visibleLabels(in: content).contains(error))
+    }
+  }
+
+  @Test(arguments: [true, false])
+  @MainActor func reselectingAfterDisconnectRebindsWithEitherEventOrder(
+    noticeFirst: Bool
+  ) async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, _ in
+      let created = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
+      let view = try #require(window.terminal)
+      view.removeFromSuperview()
+      let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
+      window.selectSession(id)
+      view.updateSurface(size, attached: true, showing: true)
+      let oldID = try await waitForBinding(id, view: view, workspace: workspace)
+
+      let forward = workspace.terminalEvent
+      var delayedNotice: WorkspaceIO.Event?
+      workspace.terminalEvent = { event in
+        if case .notice(let coreID, .disconnected) = event, coreID == oldID {
+          delayedNotice = event
+        } else {
+          forward?(event)
+        }
+      }
+      if noticeFirst {
+        forward?(.notice(oldID, .disconnected))
+        #expect(view.sessionNotice == .disconnected && view.inputSession?.id == oldID)
+      }
+
+      let socket = URL(filePath: project.root).deletingLastPathComponent()
+        .appending(path: "run/anyoned.sock")
+      let severed = await onUtility { Self.disconnectFixtureSocket(at: socket) }
+      try #require(severed)
+      try await until {
+        guard let session = window.selectedSession else { return false }
+        return session.lifecycle == AnyoneLive.rawValue && session.coreID == nil
+          && view.inputSession == nil && delayedNotice != nil
+      }
+      #expect(view.sessionNotice == .disconnected)
+      let content = try #require(window.window.contentView)
+      #expect(visibleLabels(in: content).contains(TerminalNotice.disconnected.rawValue))
+      if !noticeFirst, let delayedNotice {
+        forward?(delayedNotice)
+        #expect(view.sessionNotice == .disconnected)
+      }
+
+      window.selectSession(id)
+      let newID = try await waitForBinding(id, view: view, workspace: workspace)
+      #expect(newID != oldID)
+      #expect(view.hasUsableWorkspaceBinding && view.sessionNotice == nil)
+      #expect(!visibleLabels(in: content).contains(TerminalNotice.disconnected.rawValue))
+    }
+  }
+
+  @Test(arguments: [true, false])
+  @MainActor func daemonProtocolMismatchReachesEarlyAndLateWindows(connectFirst: Bool) async throws
+  {
+    try await withWorkspaceWindow(connectWindow: connectFirst) {
+      window, workspace, project, preset, cwd in
+      _ = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+
+      let events = try #require(workspace.terminalRuntime?.events)
+      var event = AnyoneEvent()
+      event.kind = AnyoneDaemonVersionMismatch.rawValue
+      event.id = 0
+      events.receive(event)
+      try await until { workspace.daemonIncompatible }
+      if !connectFirst { window.connect(workspace) }
+
+      let content = try #require(window.window.contentView)
+      let message = "守护进程版本不兼容。结束旧会话或重启机器后重试。"
+      #expect(visibleLabels(in: content).contains(message))
+      #expect(window.terminal?.failed == false)
+
+      _ = try await submit(
+        .createSession(projectID: project.id, cwd: cwd.path, profileID: preset.id), to: workspace)
+      #expect(!workspace.daemonIncompatible)
+      #expect(!visibleLabels(in: content).contains(message))
+    }
+  }
+
+  // Sever only the client socket for this fixture; the daemon and PTY stay alive.
+  private static func disconnectFixtureSocket(at socket: URL) -> Bool {
+    let path = socket.resolvingSymlinksInPath().path
+    let pid = getpid()
+    let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+    guard bytes > 0 else { return false }
+    var fds = [proc_fdinfo](
+      repeating: proc_fdinfo(), count: Int(bytes) / MemoryLayout<proc_fdinfo>.stride + 16)
+    let read = fds.withUnsafeMutableBytes {
+      proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+    }
+    guard read > 0 else { return false }
+    func isFixturePeer(_ fd: Int32) -> Bool {
+      var address = sockaddr_un()
+      var size = socklen_t(MemoryLayout<sockaddr_un>.size)
+      let result = withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &size) }
+      }
+      guard result == 0, address.sun_family == sa_family_t(AF_UNIX) else { return false }
+      let peer = withUnsafeBytes(of: address.sun_path) {
+        String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+      }
+      return !peer.isEmpty && URL(filePath: peer).resolvingSymlinksInPath().path == path
+    }
+    for entry in fds.prefix(Int(read) / MemoryLayout<proc_fdinfo>.stride)
+    where entry.proc_fdtype == PROX_FDTYPE_SOCKET && isFixturePeer(entry.proc_fd) {
+      // Confirm the peer again after retaining the descriptor against fd reuse.
+      let fd = dup(entry.proc_fd)
+      guard fd >= 0 else { continue }
+      defer { close(fd) }
+      if isFixturePeer(fd) { return Darwin.shutdown(fd, SHUT_RDWR) == 0 }
+    }
+    return false
+  }
+
+  @Test @MainActor func switchingQueuesKeyReleaseAndFocusForTheCorrectSessions() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(window.terminal)
+      let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
+      window.selectSession(first)
+      view.updateSurface(size, attached: true, showing: true)
+      let oldID = try await waitForBinding(first, view: view, workspace: workspace)
+      let newID = try #require(workspace.snapshot?.sessions.first { $0.id == second }?.coreID)
+      let runtime = try #require(workspace.terminalRuntime)
+      let readyText = [(oldID, project.name), (newID, cwd.lastPathComponent)]
+      try await waitForTerminalModes(runtime, readyText: readyText)
+      view.setInputFocused(true)
+      try await until { !view.hasPendingInput }
+      let key = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+          windowNumber: 0, context: nil, characters: "a", charactersIgnoringModifiers: "a",
+          isARepeat: false, keyCode: 0))
+      view.handleKeyDown(key) { _ in }
+      #expect(!view.hasPendingInput)
+
+      window.selectSession(second)
+      #expect(view.hasPendingInput)
+      _ = try await waitForBinding(second, view: view, workspace: workspace)
+      try await until { !view.hasPendingInput }
+
+      let outgoing = URL(filePath: project.root).appending(path: "input-log")
+      let incoming = cwd.appending(path: "input-log")
+      let received = await onUtility {
+        let deadline = ContinuousClock.now + .seconds(3)
+        var old = ""
+        var new = ""
+        repeat {
+          old = (try? String(contentsOf: outgoing, encoding: .utf8)) ?? ""
+          new = (try? String(contentsOf: incoming, encoding: .utf8)) ?? ""
+          if old.contains("\u{1b}[O"), new.contains("\u{1b}[I") { break }
+          Thread.sleep(forTimeInterval: 0.005)
+        } while ContinuousClock.now < deadline
+        return (old, new)
+      }
+      #expect(received.0 == "\u{1b}[I\u{1b}[97u\u{1b}[97;1:3u\u{1b}[O")
+      #expect(received.1 == "\u{1b}[I")
+    }
+  }
+
+  @Test @MainActor func pointerEventsWaitForTheNewSessionsQueuedFocus() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(window.terminal)
+      view.removeFromSuperview()
+      let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
+      window.selectSession(first)
+      view.updateSurface(size, attached: true, showing: true)
+      let oldID = try await waitForBinding(first, view: view, workspace: workspace)
+      let newID = try #require(workspace.snapshot?.sessions.first { $0.id == second }?.coreID)
+      try await waitForTerminalModes(
+        try #require(workspace.terminalRuntime),
+        readyText: [(oldID, project.name), (newID, cwd.lastPathComponent)])
+      view.setInputFocused(true)
+      try await until { !view.hasPendingInput }
+
+      let gate = DispatchSemaphore(value: 0)
+      view.enqueueInput { _ = gate.wait(timeout: .now() + 10) }
+      defer { gate.signal() }
+      window.selectSession(second)
+      _ = try await waitForBinding(second, view: view, workspace: workspace)
+      #expect(view.hasPendingInput)
+      view.sendWheel(TerminalWheel(lines: 1, x: 8, y: 16, modifiers: 0))
+      view.sendMouse(
+        AnyoneMouseEvent(
+          action: UInt32(ANYONE_MOUSE_MOTION), button: UInt32(ANYONE_MOUSE_NONE), x_px: 20,
+          y_px: 20, modifiers: 0, click_count: 0))
+      gate.signal()
+      try await until { !view.hasPendingInput }
+
+      let inputLog = cwd.appending(path: "input-log")
+      let received = await onUtility {
+        let deadline = ContinuousClock.now + .seconds(3)
+        var text = ""
+        repeat {
+          text = (try? String(contentsOf: inputLog, encoding: .utf8)) ?? ""
+          if text.contains("\u{1b}[I"), text.contains("\u{1b}[<64;"), text.contains("\u{1b}[<35;") {
+            break
+          }
+          Thread.sleep(forTimeInterval: 0.005)
+        } while ContinuousClock.now < deadline
+        return text
+      }
+      #expect(received.hasPrefix("\u{1b}[I\u{1b}[<64;"))
+      #expect(received.contains("M\u{1b}[<35;"))
+    }
+  }
+
+  @MainActor private func waitForTerminalModes(
+    _ runtime: TerminalRuntime, readyText: [(UInt64, String)]
+  ) async throws {
+    let ready = await onUtility {
+      let deadline = ContinuousClock.now + .seconds(3)
+      repeat {
+        let ready = readyText.allSatisfy { id, marker in
+          let result = anyone_session_screen_text(runtime.raw, id)
+          defer { anyone_screen_text_free(result) }
+          let bytes = UnsafeBufferPointer(start: result.text.ptr, count: result.text.len)
+          return String(decoding: bytes, as: UTF8.self).contains(marker)
+        }
+        if ready { return true }
+        Thread.sleep(forTimeInterval: 0.005)
+      } while ContinuousClock.now < deadline
+      return false
+    }
+    try #require(ready)
+  }
+
+  @MainActor private func visibleLabels(in view: NSView) -> [String] {
+    guard !view.isHiddenOrHasHiddenAncestor else { return [] }
+    if let field = view as? NSTextField { return [field.stringValue] }
+    return view.subviews.flatMap { visibleLabels(in: $0) }
+  }
+
+  @MainActor private func createPair(
+    _ workspace: WorkspaceRuntime, project: Int64, preset: Int64, cwd: URL
+  ) async throws -> (UUID, UUID) {
+    let first = try await submit(
+      .createSession(projectID: project, profileID: preset), to: workspace)
+    let second = try await submit(
+      .createSession(projectID: project, cwd: cwd.path, profileID: preset), to: workspace)
+    guard case .session(let a) = first, case .session(let b) = second
+    else { throw WorkspaceTestError.unexpectedOutcome }
+    return (a, b)
+  }
+
+  private static func workspaceFixtures(in home: URL) throws -> (URL, URL, URL) {
+    let daemon = try Self.recordingExecutable(in: home)
+    let shell = try Self.makeExecutable(
+      #"""
+      #!/bin/sh
+      /bin/stty raw -echo
+      printf '\033[?1004;1003;1006h\033[>10u%s' "${PWD##*/}"
+      exec /usr/bin/tee "$PWD/input-log"
+      """#, in: home, name: "fake-shell")
+    let variables = [
+      ["PATH", "/usr/bin:/bin"], ["HOME", home.path], ["SHELL", shell.path],
+      ["GIT_CONFIG_GLOBAL", "/dev/null"], ["GIT_CONFIG_NOSYSTEM", "1"],
+    ]
+    // Match env.rs's Vec<(OsString, OsString)> cache representation.
+    let cache = try JSONSerialization.data(withJSONObject: [
+      "mode": "-lc", "variables": variables.map { $0.map { ["Unix": Array($0.utf8)] } },
+    ])
+    try #require(
+      FileManager.default.createFile(
+        atPath: home.appendingPathComponent("env-cache.json").path, contents: cache,
+        attributes: [.posixPermissions: 0o600]))
+    let project = home.appendingPathComponent("项目")
+    let secondCWD = project.appendingPathComponent("second-directory")
+    try FileManager.default.createDirectory(at: secondCWD, withIntermediateDirectories: true)
+    return (daemon, project, secondCWD)
+  }
+
+  @MainActor private func withWorkspaceWindow(
+    connectWindow: Bool = true,
+    _ run: (
+      MainWindow, WorkspaceRuntime, WorkspaceSnapshot.Project, WorkspaceSnapshot.Profile, URL
+    ) async throws -> Void
+  ) async throws {
+    try await withDaemonHome { home in
+      let fixtures = await onUtility { Result { try Self.workspaceFixtures(in: home) } }
+      let (daemon, directory, cwd) = try fixtures.get()
+      let workspace = try await WorkspaceRuntime.open(
+        home: home, daemonURL: daemon, refreshEnvironment: false)
+      _ = NSApplication.shared
+      let window = MainWindow(size: NSSize(width: 900, height: 600))
+      if connectWindow { window.connect(workspace) }
+      let result: Result<Void, any Error>
+      do {
+        let added = try await submit(.addProject(directory.path), to: workspace)
+        guard case .project(let id) = added else { throw WorkspaceTestError.unexpectedOutcome }
+        let project = try #require(workspace.snapshot?.projects.first { $0.id == id })
+        let profile = try #require(workspace.snapshot?.profiles.first { $0.agentKind == "shell" })
+        try await run(window, workspace, project, profile, cwd)
+        result = .success(())
+      } catch {
+        result = .failure(error)
+      }
+      await window.stop()
+      await workspace.shutdown()
+      window.window.close()
+      try result.get()
     }
   }
 

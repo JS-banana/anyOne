@@ -1,0 +1,189 @@
+import AppKit
+import CAnyoneCore
+import Testing
+
+@testable import AnyOneApp
+
+struct WorkspacePresentationTests {
+  @Test(arguments: [
+    (AnyoneStarting.rawValue, "启动中", 0xa3b0c4 as UInt32, false),
+    (AnyoneLive.rawValue, "在线", 0xa3b0c4 as UInt32, false),
+    (AnyoneExited.rawValue, "已退出", 0x858c9c as UInt32, false),
+    (AnyoneDormant.rawValue, "休眠", 0x858c9c as UInt32, true),
+    (AnyoneClosing.rawValue, "关闭中", 0xa3b0c4 as UInt32, false),
+  ])
+  func lifecyclePresentation(lifecycle: UInt32, text: String, rgb: UInt32, hollow: Bool) {
+    let status = WorkspaceSessionStatus(lifecycle)
+    #expect(status.text == text)
+    #expect(status.rgb == rgb)
+    #expect(status.hollow == hollow)
+  }
+
+  @Test func numberingUsesRenderedProjectAndSessionOrder() {
+    let first = (1...9).map { _ in session(project: 1) }
+    let collapsed = session(project: 2)
+    let front = session(project: 3)
+    let snapshot = WorkspaceSnapshot(
+      projects: [3, 2, 1].map { .init(id: $0, name: "项目 \($0)", root: "/tmp") },
+      profiles: [], sessions: first + [collapsed, front], runningCount: 0,
+      focused: nil, appActive: false, environmentRefresh: nil)
+    let visible = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [2]).visibleSessions
+    #expect(visible == [front.id] + first.map(\.id))
+    #expect(WorkspacePresentation.numberedSession(1, in: visible) == front.id)
+    #expect(WorkspacePresentation.numberedSession(2, in: visible) == first[0].id)
+    #expect(WorkspacePresentation.numberedSession(9, in: visible) == first[7].id)
+    #expect(WorkspacePresentation.numberedSession(10, in: visible) == nil)
+    #expect(WorkspacePresentation.numberedSession(2, in: [front.id]) == nil)
+  }
+
+  @Test func cyclingWrapsAndStartsAtTheNearestEndWithoutSelection() {
+    let ids = [UUID(), UUID(), UUID()]
+    #expect(WorkspacePresentation.cycle(ids, from: ids[2], by: 1) == ids[0])
+    #expect(WorkspacePresentation.cycle(ids, from: ids[0], by: -1) == ids[2])
+    #expect(WorkspacePresentation.cycle(ids, from: ids[1], by: 1) == ids[2])
+    #expect(WorkspacePresentation.cycle(ids, from: nil, by: 1) == ids[0])
+    #expect(WorkspacePresentation.cycle(ids, from: UUID(), by: -1) == ids[2])
+    #expect(WorkspacePresentation.cycle([], from: nil, by: 1) == nil)
+  }
+
+  @Test func defaultProfileFollowsTheSelectedAgent() {
+    let profiles: [WorkspaceSnapshot.Profile] = [
+      .init(
+        id: 1, agentKind: "codex", name: "备用", model: nil, effort: nil, optionAsAlt: 0,
+        isDefault: false),
+      .init(
+        id: 2, agentKind: "claude", name: "日常", model: nil, effort: nil, optionAsAlt: 0,
+        isDefault: true),
+      .init(
+        id: 3, agentKind: "codex", name: "日常", model: nil, effort: nil, optionAsAlt: 0,
+        isDefault: true),
+      .init(
+        id: 4, agentKind: "shell", name: "终端", model: nil, effort: nil, optionAsAlt: 0,
+        isDefault: true),
+    ]
+    #expect(WorkspacePresentation.defaultProfile(for: nil, profiles: profiles)?.id == 2)
+    #expect(WorkspacePresentation.defaultProfile(for: "codex", profiles: profiles)?.id == 3)
+    #expect(WorkspacePresentation.defaultProfile(for: "shell", profiles: profiles)?.id == 4)
+    #expect(WorkspacePresentation.defaultProfile(for: "pi", profiles: profiles) == nil)
+    #expect(WorkspacePresentation.defaultProfile(for: "codex", profiles: [profiles[0]]) == nil)
+  }
+
+  @Test(arguments: [
+    (-60.0, "刚刚"), (59, "刚刚"), (60, "1 分钟"), (185, "3 分钟"),
+    (3_599, "59 分钟"), (3_600, "1 小时"), (54_000, "15 小时"), (86_400, "1 天"),
+    (178_000, "2 天"),
+  ])
+  func relativeTime(seconds: Double, text: String) {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    #expect(
+      WorkspacePresentation.relativeTime(since: now.addingTimeInterval(-seconds), now: now)
+        == text)
+  }
+
+  @Test func absentTitlesUseAgentAndTerminalDefaults() {
+    #expect(WorkspacePresentation.title(session()) == "新会话")
+    #expect(WorkspacePresentation.title(session(kind: "shell", title: "")) == "终端")
+    #expect(WorkspacePresentation.title(session(title: "   ")) == "新会话")
+    #expect(WorkspacePresentation.title(session(title: "项目的会话")) == "项目的会话")
+  }
+
+  @Test func closeConfirmationProtectsLiveAndStartingProcesses() {
+    #expect(WorkspacePresentation.confirmClose(AnyoneLive.rawValue))
+    #expect(WorkspacePresentation.confirmClose(AnyoneStarting.rawValue))
+    #expect(!WorkspacePresentation.confirmClose(AnyoneExited.rawValue))
+    #expect(!WorkspacePresentation.confirmClose(AnyoneDormant.rawValue))
+    #expect(!WorkspacePresentation.canClose(AnyoneClosing.rawValue))
+  }
+
+  @Test func bannersRetainExitDetailsAndReportUnavailableSessions() {
+    let exited = session(lifecycle: AnyoneExited.rawValue, exitCode: 7)
+    let signalled = session(lifecycle: AnyoneExited.rawValue, signal: 15)
+    let failure = session(lifecycle: AnyoneExited.rawValue, error: "未找到 CLI")
+    let dormant = session(lifecycle: AnyoneDormant.rawValue)
+    let displaced = session(lifecycle: AnyoneLive.rawValue, displaced: true)
+    let error = WorkspaceError(status: AnyoneDaemonIncompatible.rawValue)
+    #expect(WorkspacePresentation.banner(for: exited) == .init(text: "已退出 · 退出码 7", canClose: true))
+    #expect(WorkspacePresentation.banner(for: signalled)?.text == "已退出 · 信号 15")
+    #expect(WorkspacePresentation.banner(for: failure)?.text == "未找到 CLI")
+    #expect(WorkspacePresentation.banner(for: dormant)?.text == "守护进程重启过，这个会话需要恢复")
+    #expect(WorkspacePresentation.banner(for: displaced)?.text == "此会话已在其他窗口打开")
+    #expect(WorkspacePresentation.banner(for: session(), failure: error)?.text == error.message)
+    #expect(WorkspacePresentation.banner(for: session()) == nil)
+  }
+
+  @Test func exitedSessionKeepsExitAndCloseWhenReadbackFails() {
+    let exited = session(lifecycle: AnyoneExited.rawValue, exitCode: 7)
+    let error = WorkspaceError(status: AnyoneWorkspaceNotFound.rawValue)
+    #expect(
+      WorkspacePresentation.banner(for: exited, failure: error, notice: .detached)
+        == .init(text: "已退出 · 退出码 7 · 无法回看：\(error.message)", canClose: true))
+  }
+
+  @Test func terminalLifecycleSupersedesAStaleDetachedNotice() {
+    let displaced = session(displaced: true)
+    let exited = session(lifecycle: AnyoneExited.rawValue, exitCode: 7, displaced: true)
+    let dormant = session(lifecycle: AnyoneDormant.rawValue, displaced: true)
+    #expect(WorkspacePresentation.banner(for: displaced)?.text == TerminalNotice.detached.rawValue)
+    #expect(
+      WorkspacePresentation.banner(for: exited, notice: .detached)
+        == .init(text: "已退出 · 退出码 7", canClose: true))
+    #expect(
+      WorkspacePresentation.banner(for: dormant, notice: .detached)
+        == .init(text: "守护进程重启过，这个会话需要恢复"))
+  }
+
+  @Test func appShortcutsPreserveTerminalControlChords() {
+    #expect(WorkspaceShortcut.action(key: "n", modifiers: .command) == .newSession)
+    #expect(WorkspaceShortcut.action(key: "N", modifiers: [.command, .shift]) == .choosePreset)
+    #expect(WorkspaceShortcut.action(key: "}", modifiers: [.command, .shift]) == .cycle(1))
+    #expect(WorkspaceShortcut.action(key: "[", modifiers: [.command, .shift]) == .cycle(-1))
+    #expect(WorkspaceShortcut.action(key: "S", modifiers: [.command, .control]) == .sidebar)
+    #expect(WorkspaceShortcut.action(key: "s", modifiers: .control) == nil)
+    #expect(WorkspaceShortcut.action(key: "\t", modifiers: .control) == nil)
+    #expect(WorkspaceShortcut.action(key: "w", modifiers: [.command, .option]) == nil)
+  }
+
+  @Test @MainActor func projectRemovalWarnsAboutHistoryAndDefaultsToCancel() {
+    _ = NSApplication.shared
+    let alert = MainWindow.projectRemovalAlert("项目")
+    #expect(alert.messageText == "移除「项目」？")
+    #expect(alert.informativeText.contains("会话记录"))
+    #expect(alert.informativeText.contains("保留的终端画面"))
+    #expect(alert.buttons.first?.title == "取消")
+    #expect(alert.buttons.first?.keyEquivalent == "\r")
+    #expect(alert.buttons.last?.hasDestructiveAction == true)
+    #expect(alert.buttons.last?.keyEquivalent != "\r")
+  }
+
+  @Test func alternateDirectoryMustResolveInsideTheProject() throws {
+    let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let root = base.appending(path: "project")
+    let child = root.appending(path: "worktree")
+    let sibling = base.appending(path: "project-other")
+    let escape = root.appending(path: "outside")
+    let file = root.appending(path: "file")
+    let fm = FileManager.default
+    defer { try? fm.removeItem(at: base) }
+    try fm.createDirectory(at: child, withIntermediateDirectories: true)
+    try fm.createDirectory(at: sibling, withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: escape, withDestinationURL: sibling)
+    try Data().write(to: file)
+    #expect(MainWindow.subdirectory(child, of: root) == child.resolvingSymlinksInPath().path)
+    #expect(MainWindow.subdirectory(root, of: root) == nil)
+    #expect(MainWindow.subdirectory(sibling, of: root) == nil)
+    #expect(MainWindow.subdirectory(escape, of: root) == nil)
+    #expect(MainWindow.subdirectory(file, of: root) == nil)
+  }
+
+  private func session(
+    project: Int64 = 1, kind: String = "claude", title: String? = nil,
+    lifecycle: UInt32 = AnyoneLive.rawValue, exitCode: Int32? = nil, signal: Int32? = nil,
+    error: String? = nil, displaced: Bool = false
+  ) -> WorkspaceSnapshot.Session {
+    WorkspaceSnapshot.Session(
+      id: UUID(), projectID: project, cwd: "/tmp", agentKind: kind, profileID: nil,
+      model: nil, effort: nil, optionAsAlt: 0, title: title, lifecycle: lifecycle,
+      coreID: nil, exitCode: exitCode, exitSignal: signal, lastError: error, visible: false,
+      displaced: displaced, createdAt: .distantPast, lastActiveAt: .distantPast)
+  }
+}

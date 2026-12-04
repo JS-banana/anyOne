@@ -1,30 +1,65 @@
 import AppKit
+import CAnyoneCore
+import SwiftUI
 
 @MainActor
-final class MainWindow {
-  let window: NSWindow
+final class MainWindow: NSObject, NSWindowDelegate {
+  let window: WorkspaceWindow
+  private let split = NSSplitViewController()
+  private let sidebarState = SidebarState()
+  private lazy var sidebarHost = NSHostingController(
+    rootView: WorkspaceSidebar(state: sidebarState))
+  private var sidebar: NSSplitViewItem { split.splitViewItems[0] }
+  private var sidebarPreferences = SidebarPreferences()
+  private var restoringSidebar = false
+  private var timeRefresh: Timer?
+  private var sidebarCollapseObservation: NSKeyValueObservation?
+  private(set) var snapshotValue: WorkspaceSnapshot?
+  private(set) var selection: UUID?
+  private(set) var selectionRevision: UInt64 = 0
+  private(set) var workspace: WorkspaceRuntime?
+  var projectContext: Int64?
+  private(set) var terminal: TerminalView?
+  private let terminalPane = WorkspaceTerminalPane()
+  private let welcome = NSView()
+  private let sessionPrompt = NSTextField(labelWithString: "")
+  private var focusFailure: WorkspaceError?
+  private let addButton = NSButton(title: "添加项目", target: nil, action: nil)
+  private var savesSidebar = false
+  var visibleSessionIDs: [UUID] { sidebarState.content.visibleSessions }
+  private let titleBar = NSHostingView(rootView: WorkspaceTitleBar())
   private let rowLabels: [NSTextField]
   private let status: NSTextField
 
-  init(size: NSSize, version: String, terminal: TerminalView? = nil) {
+  init(size: NSSize, terminal: TerminalView? = nil) {
+    window = WorkspaceWindow(
+      contentRect: NSRect(origin: .zero, size: size),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      backing: .buffered, defer: false)
+    status = Self.label("", size: 13, color: .secondaryLabelColor)
+    rowLabels = WelcomeState.kinds.map { _ in Self.label("", size: 14) }
+    self.terminal = terminal
+    super.init()
+    window.delegate = self
+    sidebarHost.sizingOptions = []
+    titleBar.sizingOptions = []
+    titleBar.safeAreaRegions = []
     let content = NSViewController()
     let root = Self.pane(color: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.14, alpha: 1))
     content.view = root
 
-    let split = NSSplitViewController()
     split.splitView.isVertical = true
     split.splitView.dividerStyle = .thin
-    let sidebar = NSSplitViewItem(sidebarWithViewController: Self.sidebar(version: version))
+    let sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
     sidebar.canCollapse = true
-    sidebar.minimumThickness = 220
-    sidebar.maximumThickness = 380
-    sidebar.preferredThicknessFraction = min(300 / size.width, 0.45)
+    sidebar.canCollapseFromWindowResize = false
+    sidebar.minimumThickness = 240
+    sidebar.maximumThickness = 420
+    // Hold the sidebar across window resizes while yielding to divider drags.
+    sidebar.holdingPriority = NSLayoutConstraint.Priority(350)
+    sidebar.preferredThicknessFraction = 300 / size.width
     split.addSplitViewItem(sidebar)
 
-    let welcome = NSViewController()
-    welcome.view = Self.pane(color: NSColor(srgbRed: 0.09, green: 0.10, blue: 0.13, alpha: 1))
-    status = Self.label("", size: 13, color: .secondaryLabelColor)
-    rowLabels = WelcomeState.kinds.map { _ in Self.label("", size: 14) }
     let rows = zip(WelcomeState.kinds, rowLabels).map { kind, value in
       let name = Self.label(kind, size: 14, weight: .semibold)
       name.widthAnchor.constraint(equalToConstant: 72).isActive = true
@@ -37,36 +72,56 @@ final class MainWindow {
     }
     let heading = Self.label("欢迎使用 anyOne", size: 28, weight: .semibold)
     let subheading = Self.label("Agent 命令行工具", size: 14, color: .secondaryLabelColor)
-    let panel = Self.stack([heading, subheading] + rows + [status], spacing: 12)
-    panel.setCustomSpacing(26, after: subheading)
+    addButton.target = self
+    addButton.action = #selector(addProject(_:))
+    addButton.bezelStyle = .rounded
+    addButton.isHidden = true
+    let panel = Self.stack([heading, addButton, subheading] + rows + [status], spacing: 12)
+    panel.setCustomSpacing(24, after: addButton)
     if let last = rows.last {
       panel.setCustomSpacing(24, after: last)
     }
-    welcome.view.addSubview(panel)
+    welcome.addSubview(panel)
     NSLayoutConstraint.activate(
       [
-        panel.topAnchor.constraint(equalTo: welcome.view.topAnchor, constant: 48),
-        panel.leadingAnchor.constraint(equalTo: welcome.view.leadingAnchor, constant: 36),
-        panel.trailingAnchor.constraint(equalTo: welcome.view.trailingAnchor, constant: -36),
+        panel.topAnchor.constraint(equalTo: welcome.topAnchor, constant: 48),
+        panel.leadingAnchor.constraint(equalTo: welcome.leadingAnchor, constant: 36),
+        panel.trailingAnchor.constraint(equalTo: welcome.trailingAnchor, constant: -36),
         // Let all rows use the available width so long paths truncate rather than disappear.
       ] + rows.map { $0.widthAnchor.constraint(equalTo: panel.widthAnchor) })
+    let controller = NSViewController()
+    controller.view = terminalPane
+    split.addSplitViewItem(NSSplitViewItem(viewController: controller))
+    terminalPane.setCloseAction(target: self, action: #selector(closeSelectedSession(_:)))
+    terminalPane.install(welcome)
+    sessionPrompt.font = .systemFont(ofSize: 14)
+    sessionPrompt.textColor = .secondaryLabelColor
+    sessionPrompt.alignment = .center
+    let prompt = NSView()
+    prompt.addSubview(sessionPrompt)
+    sessionPrompt.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+      sessionPrompt.centerXAnchor.constraint(equalTo: prompt.centerXAnchor),
+      sessionPrompt.centerYAnchor.constraint(equalTo: prompt.centerYAnchor),
+    ])
+    terminalPane.install(prompt)
+    prompt.isHidden = true
     if let terminal {
-      let controller = NSViewController()
-      controller.view = terminal
-      split.addSplitViewItem(NSSplitViewItem(viewController: controller))
-    } else {
-      split.addSplitViewItem(NSSplitViewItem(viewController: welcome))
+      terminalPane.install(terminal)
+      welcome.isHidden = true
     }
 
     let topBar = Self.pane(color: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1))
-    let appName = Self.label("anyOne", size: 13, weight: .semibold)
-    appName.translatesAutoresizingMaskIntoConstraints = false
     let toggle = NSButton(
-      title: "侧栏", target: split, action: #selector(NSSplitViewController.toggleSidebar(_:)))
-    toggle.bezelStyle = .inline
+      image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "显示或隐藏边栏")!,
+      target: self, action: #selector(toggleSidebar(_:)))
+    toggle.isBordered = false
+    toggle.contentTintColor = .secondaryLabelColor
+    toggle.toolTip = "显示或隐藏边栏"
+    titleBar.translatesAutoresizingMaskIntoConstraints = false
     toggle.translatesAutoresizingMaskIntoConstraints = false
+    topBar.addSubview(titleBar)
     topBar.addSubview(toggle)
-    topBar.addSubview(appName)
     content.addChild(split)
     root.addSubview(topBar)
     root.addSubview(split.view)
@@ -76,21 +131,21 @@ final class MainWindow {
       topBar.topAnchor.constraint(equalTo: root.topAnchor),
       topBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
       topBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-      topBar.heightAnchor.constraint(equalToConstant: 46),
-      toggle.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 86),
+      topBar.heightAnchor.constraint(equalToConstant: 40),
+      toggle.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 79),
       toggle.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-      appName.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
-      appName.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+      toggle.widthAnchor.constraint(equalToConstant: 28),
+      toggle.heightAnchor.constraint(equalToConstant: 26),
+      titleBar.topAnchor.constraint(equalTo: topBar.topAnchor),
+      titleBar.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
+      titleBar.leadingAnchor.constraint(equalTo: topBar.leadingAnchor),
+      titleBar.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
       split.view.topAnchor.constraint(equalTo: topBar.bottomAnchor),
       split.view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
       split.view.leadingAnchor.constraint(equalTo: root.leadingAnchor),
       split.view.trailingAnchor.constraint(equalTo: root.trailingAnchor),
     ])
 
-    window = NSWindow(
-      contentRect: NSRect(origin: .zero, size: size),
-      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-      backing: .buffered, defer: false)
     window.title = "anyOne"
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
@@ -100,8 +155,27 @@ final class MainWindow {
     if let terminal { window.initialFirstResponder = terminal }
     window.setContentSize(size)
     root.layoutSubtreeIfNeeded()
-    split.splitView.setPosition(min(300, size.width * 0.45), ofDividerAt: 0)
+    split.splitView.setPosition(sidebarPreferences.width, ofDividerAt: 0)
+    sidebarHost.rootView.toggleProject = { [weak self] id in self?.toggleProject(id) }
+    sidebarHost.rootView.addProject = { [weak self] in self?.addProject(nil) }
+    sidebarHost.rootView.newSession = { [weak self] id in self?.projectPlus(id) }
+    sidebarHost.rootView.removeProject = { [weak self] id in self?.removeProject(id) }
+    sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
+    sidebarHost.rootView.renameSession = { [weak self] id in self?.renameSession(id) }
+    sidebarHost.rootView.closeSession = { [weak self] id in self?.closeSession(id) }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(sidebarResized),
+      name: NSSplitView.didResizeSubviewsNotification, object: split.splitView)
+    sidebarCollapseObservation = sidebar.observe(\.isCollapsed) { [weak self] _, _ in
+      MainActor.assumeIsolated { self?.updateTimeRefresh() }
+    }
     update(WelcomeState())
+  }
+
+  func updateTitle(project: String?, session: WorkspaceSnapshot.Session?) {
+    let updated = WorkspaceTitleBar(
+      project: project, agent: session?.agentKind, model: session?.model, effort: session?.effort)
+    if titleBar.rootView != updated { titleBar.rootView = updated }
   }
 
   func update(_ state: WelcomeState) {
@@ -111,13 +185,14 @@ final class MainWindow {
     status.stringValue = state.phase.text
   }
 
-  func snapshot() -> Data? {
+  func snapshotPNG() -> Data? {
     guard let view = window.contentView else { return nil }
     view.layoutSubtreeIfNeeded()
+    let scale = UISnapshot.scale
     guard
       let bitmap = NSBitmapImageRep(
-        bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width),
-        pixelsHigh: Int(view.bounds.height),
+        bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * scale),
+        pixelsHigh: Int(view.bounds.height * scale),
         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
         colorSpaceName: .deviceRGB,
         bytesPerRow: 0, bitsPerPixel: 0
@@ -128,27 +203,208 @@ final class MainWindow {
     return bitmap.representation(using: .png, properties: [:])
   }
 
-  private static func sidebar(version: String) -> NSViewController {
-    let controller = NSViewController()
-    let view = pane(color: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1))
-    controller.view = view
-    let name = label("anyOne", size: 21, weight: .semibold)
-    let versionLabel = label("版本 \(version)", size: 12, color: .secondaryLabelColor)
-    let projects = label("当前项目 0", size: 13, weight: .semibold)
-    let empty = label("还没有会话", size: 13, color: .secondaryLabelColor)
-    let labels = stack([name, versionLabel, projects, empty], spacing: 8)
-    labels.setCustomSpacing(26, after: versionLabel)
-    let footer = label("0 运行中", size: 12, color: .secondaryLabelColor)
-    footer.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(labels)
-    view.addSubview(footer)
-    NSLayoutConstraint.activate([
-      labels.topAnchor.constraint(equalTo: view.topAnchor, constant: 24),
-      labels.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
-      footer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -18),
-      footer.leadingAnchor.constraint(equalTo: labels.leadingAnchor),
-    ])
-    return controller
+  func showSnapshot(
+    _ snapshot: WorkspaceSnapshot, selected: UUID?, collapsed: Set<Int64>, now: Date,
+    preview: NSView?
+  ) {
+    setSidebarPreferences(SidebarPreferences(collapsed: collapsed), persist: false)
+    sidebarState.canManage = true
+    sidebarState.now = now
+    addButton.isHidden = false
+    selection = selected
+    updateWorkspace(snapshot)
+    if let preview { terminalPane.install(preview) }
+  }
+
+  func setVersion(_ version: String) {
+    if sidebarState.version != version { sidebarState.version = version }
+  }
+
+  func setSidebarPreferences(_ preferences: SidebarPreferences, persist: Bool) {
+    sidebarPreferences = preferences
+    savesSidebar = persist
+    restoreSidebarWidth()
+    updateSidebar()
+  }
+
+  func connect(_ workspace: WorkspaceRuntime) {
+    self.workspace = workspace
+    window.handleShortcut = { [weak self] action in self?.perform(action) == true }
+    sidebarState.canManage = true
+    addButton.isHidden = false
+    let terminal = TerminalView(workspace: workspace)
+    terminal.isHidden = true
+    terminalPane.install(terminal)
+    self.terminal = terminal
+    terminal.onFocusFailure = { [weak self] id, error in
+      guard let self, self.selection == id else { return }
+      self.focusFailure = error
+      self.updateSessionBanner()
+    }
+    terminal.onWorkspaceStatusChanged = { [weak self] in self?.updateSessionBanner() }
+    workspace.onDaemonCompatibilityChanged = { [weak self] in self?.updateSessionBanner() }
+    _ = workspace.observe { [weak self] snapshot in self?.updateWorkspace(snapshot) }
+    if let snapshot = workspace.snapshot {
+      updateWorkspace(snapshot)
+    } else {
+      updateSessionBanner()
+    }
+  }
+
+  func updateWorkspace(_ snapshot: WorkspaceSnapshot) {
+    snapshotValue = snapshot
+    if selection != nil, selectedSession == nil {
+      selection = nil
+      focusFailure = nil
+      terminal?.bind(to: nil)
+    }
+    updateWorkspacePresentation()
+  }
+
+  @discardableResult
+  func advanceSelectionRevision() -> UInt64 {
+    selectionRevision &+= 1
+    return selectionRevision
+  }
+
+  func selectSession(_ id: UUID, userInitiated: Bool = true) {
+    guard let session = snapshotValue?.sessions.first(where: { $0.id == id }) else { return }
+    if userInitiated { advanceSelectionRevision() }
+    let retry =
+      terminal?.hasUsableWorkspaceBinding == false
+      && WorkspacePresentation.canReattach(session)
+    if selection != id || focusFailure != nil || retry {
+      selection = id
+      projectContext = session.projectID
+      focusFailure = nil
+      terminal?.bind(to: id)
+      updateWorkspacePresentation()
+    }
+    if let terminal, !terminal.failed { window.makeFirstResponder(terminal) }
+  }
+
+  func revealProject(_ id: Int64) {
+    if sidebarPreferences.collapsed.contains(id) { toggleProject(id) }
+  }
+
+  private func updateWorkspacePresentation() {
+    let session = selectedSession
+    let project = snapshotValue?.projects.first { $0.id == session?.projectID }
+    updateTitle(project: project?.name, session: session)
+    let hasProjects = snapshotValue?.projects.isEmpty == false
+    welcome.isHidden = hasProjects
+    terminal?.isHidden = session == nil
+    sessionPrompt.superview?.isHidden = !hasProjects || session != nil
+    let prompt =
+      snapshotValue?.sessions.isEmpty == true ? "从项目右侧的 + 新建会话" : "选择一个会话"
+    if sessionPrompt.stringValue != prompt { sessionPrompt.stringValue = prompt }
+    updateSessionBanner()
+    updateSidebar()
+  }
+
+  private func updateSessionBanner() {
+    let session = selectedSession
+    let banner =
+      if let failure = terminal?.workspaceFailure {
+        WorkspacePresentation.Banner(
+          text: failure, canClose: session.map(WorkspacePresentation.isExited) == true)
+      } else {
+        WorkspacePresentation.banner(
+          for: session,
+          failure: workspace?.daemonIncompatible == true
+            && focusFailure?.status == AnyoneDaemonIncompatible.rawValue ? nil : focusFailure,
+          notice: terminal?.sessionNotice)
+      }
+    if workspace?.daemonIncompatible == true {
+      let message = "守护进程版本不兼容。结束旧会话或重启机器后重试。"
+      terminalPane.show(
+        WorkspacePresentation.Banner(
+          text: banner.map { "\($0.text) · \(message)" } ?? message,
+          canClose: banner?.canClose ?? false))
+    } else {
+      terminalPane.show(banner)
+    }
+  }
+
+  func stop() async {
+    stopTimeRefresh()
+    if let terminal {
+      await withCheckedContinuation { done in terminal.stop { done.resume() } }
+    }
+  }
+
+  private func updateSidebar() {
+    let updated = WorkspaceSidebarContent(
+      snapshot: snapshotValue, collapsed: sidebarPreferences.collapsed, selected: selection)
+    if sidebarState.content != updated {
+      sidebarState.content = updated
+      updateTimeRefresh()
+    }
+  }
+
+  private func toggleProject(_ id: Int64) {
+    if selectedSession == nil { projectContext = id }
+    if sidebarPreferences.collapsed.remove(id) == nil {
+      sidebarPreferences.collapsed.insert(id)
+    }
+    if savesSidebar { SidebarPreferences.save(collapsed: sidebarPreferences.collapsed) }
+    updateSidebar()
+  }
+
+  @objc func toggleSidebar(_ sender: Any?) {
+    restoringSidebar = true
+    sidebar.isCollapsed.toggle()
+    if !sidebar.isCollapsed {
+      restoreSidebarWidth()
+      sidebarState.focusRequest &+= 1
+    }
+    restoringSidebar = false
+  }
+
+  private func restoreSidebarWidth() {
+    restoringSidebar = true
+    defer { restoringSidebar = false }
+    split.view.layoutSubtreeIfNeeded()
+    split.splitView.setPosition(sidebarPreferences.width, ofDividerAt: 0)
+  }
+
+  @objc private func sidebarResized() {
+    guard !restoringSidebar, !sidebar.isCollapsed, window.isVisible else { return }
+    let width = sidebarHost.view.frame.width
+    guard (240...420).contains(width), width != sidebarPreferences.width else { return }
+    sidebarPreferences.width = width
+    if savesSidebar { SidebarPreferences.save(width: width) }
+  }
+
+  func windowDidChangeOcclusionState(_ notification: Notification) { updateTimeRefresh() }
+  func windowDidMiniaturize(_ notification: Notification) { updateTimeRefresh() }
+  func windowDidDeminiaturize(_ notification: Notification) { updateTimeRefresh() }
+  func windowWillClose(_ notification: Notification) { stopTimeRefresh() }
+
+  private func updateTimeRefresh() {
+    guard !sidebar.isCollapsed, window.isVisible, !window.isMiniaturized,
+      window.occlusionState.contains(.visible), !sidebarState.content.visibleSessions.isEmpty
+    else {
+      stopTimeRefresh()
+      return
+    }
+    guard timeRefresh == nil else { return }
+    refreshRelativeTime()
+    let timer = Timer(
+      timeInterval: 60, target: self, selector: #selector(refreshRelativeTime),
+      userInfo: nil, repeats: true)
+    timer.tolerance = 5
+    timeRefresh = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+
+  @objc private func refreshRelativeTime() {
+    sidebarState.now = Date()
+  }
+
+  private func stopTimeRefresh() {
+    timeRefresh?.invalidate()
+    timeRefresh = nil
   }
 
   private static func pane(color: NSColor) -> NSView {

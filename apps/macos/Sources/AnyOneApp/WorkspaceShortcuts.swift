@@ -1,0 +1,157 @@
+import AppKit
+
+struct WorkspaceShortcut {
+  enum Action: Equatable {
+    case newSession, choosePreset
+    case select(Int)
+    case cycle(Int)
+    case close, addProject, sidebar
+  }
+
+  let action: Action
+  let title: String
+  let key: String
+  var modifiers: NSEvent.ModifierFlags = .command
+
+  static let sessionMenu = [
+    Self(action: .newSession, title: "新建会话", key: "n"),
+    Self(action: .choosePreset, title: "用预设新建会话…", key: "n", modifiers: [.command, .shift]),
+    Self(action: .close, title: "关闭会话", key: "w"),
+    Self(action: .cycle(1), title: "下一个会话", key: "]", modifiers: [.command, .shift]),
+    Self(action: .cycle(-1), title: "上一个会话", key: "[", modifiers: [.command, .shift]),
+  ]
+
+  static let numbered = (1...9).map {
+    Self(action: .select($0), title: "切到第 \($0) 个会话", key: String($0))
+  }
+
+  static let projectMenu = [
+    Self(action: .addProject, title: "添加项目…", key: "o", modifiers: [.command, .shift]),
+    Self(action: .sidebar, title: "显示或隐藏边栏", key: "s", modifiers: [.command, .control]),
+  ]
+
+  private static let all = sessionMenu + numbered + projectMenu
+
+  static func action(key: String, modifiers: NSEvent.ModifierFlags) -> Action? {
+    let flags = modifiers.intersection([.command, .control, .shift, .option])
+    guard flags.contains(.command) else { return nil }
+    // Shift can already be reflected in charactersIgnoringModifiers.
+    let base =
+      switch key {
+      case "}": "]"
+      case "{": "["
+      default: key.lowercased()
+      }
+    return all.first { $0.key == base && $0.modifiers == flags }?.action
+  }
+}
+
+@MainActor
+final class WorkspaceWindow: NSWindow {
+  var handleShortcut: ((WorkspaceShortcut.Action) -> Bool)?
+
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    if event.type == .keyDown, let key = event.charactersIgnoringModifiers,
+      let action = WorkspaceShortcut.action(key: key, modifiers: event.modifierFlags),
+      handleShortcut?(action) == true
+    {
+      return true
+    }
+    return super.performKeyEquivalent(with: event)
+  }
+}
+
+extension MainWindow: NSMenuItemValidation {
+  func workspaceMenus() -> [NSMenuItem] {
+    let sessions = NSMenu(title: "会话")
+    for shortcut in WorkspaceShortcut.sessionMenu { sessions.addItem(makeItem(shortcut)) }
+    let numbered = NSMenuItem(title: "切到会话", action: nil, keyEquivalent: "")
+    numbered.submenu = NSMenu(title: "切到会话")
+    for shortcut in WorkspaceShortcut.numbered { numbered.submenu?.addItem(makeItem(shortcut)) }
+    sessions.addItem(.separator())
+    sessions.addItem(numbered)
+
+    let projects = NSMenu(title: "项目")
+    for shortcut in WorkspaceShortcut.projectMenu { projects.addItem(makeItem(shortcut)) }
+
+    return [sessions, projects].map { menu in
+      let item = NSMenuItem()
+      item.submenu = menu
+      return item
+    }
+  }
+
+  private func makeItem(_ shortcut: WorkspaceShortcut) -> NSMenuItem {
+    let item = NSMenuItem(
+      title: shortcut.title, action: #selector(runShortcut(_:)), keyEquivalent: shortcut.key)
+    item.keyEquivalentModifierMask = shortcut.modifiers
+    item.representedObject = shortcut.action
+    item.target = self
+    return item
+  }
+
+  func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+    switch menuItem.action {
+    case #selector(createFromPreset(_:)):
+      return isValidPresetItem(menuItem)
+    case #selector(runShortcut(_:)):
+      guard let action = menuItem.representedObject as? WorkspaceShortcut.Action else {
+        return false
+      }
+      if action == .newSession {
+        menuItem.title = currentProject.map { "在「\($0.name)」新建会话" } ?? "新建会话"
+      }
+      return canPerform(action)
+    default:
+      return false
+    }
+  }
+
+  @objc private func runShortcut(_ sender: NSMenuItem) {
+    if let action = sender.representedObject as? WorkspaceShortcut.Action { _ = perform(action) }
+  }
+
+  private var defaultProfile: WorkspaceSnapshot.Profile? {
+    WorkspacePresentation.defaultProfile(
+      for: selectedSession?.agentKind, profiles: snapshotValue?.profiles ?? [])
+  }
+
+  private func canPerform(_ action: WorkspaceShortcut.Action) -> Bool {
+    guard workspace != nil, window.isKeyWindow, window.attachedSheet == nil else { return false }
+    switch action {
+    case .newSession: return currentProject != nil && defaultProfile != nil
+    case .choosePreset: return currentProject != nil && snapshotValue?.profiles.isEmpty == false
+    case .select(let number):
+      return WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
+    case .cycle: return !visibleSessionIDs.isEmpty
+    case .close:
+      return selectedSession.map { WorkspacePresentation.canClose($0.lifecycle) } ?? false
+    case .addProject, .sidebar: return true
+    }
+  }
+
+  @discardableResult
+  func perform(_ action: WorkspaceShortcut.Action) -> Bool {
+    guard canPerform(action) else { return false }
+    switch action {
+    case .newSession:
+      if let project = currentProject, let profile = defaultProfile {
+        createSession(project: project.id, profile: profile.id)
+      }
+    case .choosePreset:
+      if let project = currentProject { showProfiles(for: project.id) }
+    case .select(let number):
+      if let id = WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) {
+        selectSession(id)
+      }
+    case .cycle(let offset):
+      if let id = WorkspacePresentation.cycle(visibleSessionIDs, from: selection, by: offset) {
+        selectSession(id)
+      }
+    case .close: closeSelectedSession(nil)
+    case .addProject: addProject(nil)
+    case .sidebar: toggleSidebar(nil)
+    }
+    return true
+  }
+}

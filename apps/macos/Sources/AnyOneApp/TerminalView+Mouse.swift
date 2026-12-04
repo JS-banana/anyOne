@@ -54,7 +54,7 @@ struct TerminalPointerGeometry {
   }
 }
 
-struct TerminalWheel {
+struct TerminalWheel: Sendable {
   let lines: Double
   let x: Double
   let y: Double
@@ -158,8 +158,9 @@ extension TerminalView {
     // Keep the local selection path on retained screens. The core disables
     // terminal reports before notifying the view of the disconnection.
     guard let input = inputSession else { return }
-    if mouse.action == UInt32(ANYONE_MOUSE_MOTION) {
-      if queuedMousePresses[mouse.button]?.bufferDrag(mouse) != true { input.mouse(mouse) }
+    if mouse.action == UInt32(ANYONE_MOUSE_MOTION),
+      queuedMousePresses[mouse.button]?.bufferDrag(mouse) == true
+    {
       return
     }
     if mouse.action == UInt32(ANYONE_MOUSE_RELEASE) {
@@ -230,13 +231,20 @@ extension TerminalView {
   }
 
   override func scrollWheel(with event: NSEvent) {
-    guard let geometry = pointerGeometry, let inputSession, event.scrollingDeltaY != 0 else {
-      return
-    }
+    guard let geometry = pointerGeometry, event.scrollingDeltaY != 0 else { return }
     // Do not filter by phase: momentum scrolls exactly like direct input.
-    inputSession.scroll(
+    sendWheel(
       geometry.wheel(
         at: convert(event.locationInWindow, from: nil), deltaY: event.scrollingDeltaY,
         precise: event.hasPreciseScrollingDeltas, flags: event.modifierFlags))
+  }
+
+  func sendWheel(_ wheel: TerminalWheel) {
+    guard let input = inputSession else { return }
+    if hasPendingInput {
+      enqueueInput { input.scroll(wheel) }
+    } else {
+      input.scroll(wheel)
+    }
   }
 }

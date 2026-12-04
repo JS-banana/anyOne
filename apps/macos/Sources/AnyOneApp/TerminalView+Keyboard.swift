@@ -91,12 +91,13 @@ extension TerminalView {
     guard focused != inputFocused else { return }
     inputFocused = focused
     setPointerShift(focused && window != nil && NSEvent.modifierFlags.contains(.shift))
-    if !focused {
-      for key in pressedKeys.values { sendInput(.key(key.released())) }
+    if focused {
+      reportTerminalFocus()
+    } else {
+      releaseTerminalFocus(reportBlur: true)
       pressedKeys.removeAll(keepingCapacity: true)
       discardComposition()
     }
-    if acceptsWrites { sendInput(.focus(focused)) }
     wake()
   }
 

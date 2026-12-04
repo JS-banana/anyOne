@@ -94,21 +94,14 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     switch mode {
-    case .sessions, .fixture: return
+    case .sessions, .fixture, .snapshot: return
     case .run(let argv, let cwd): terminal = TerminalView(launch: .spawn(argv, cwd: cwd))
     case .attach(let uuid): terminal = TerminalView(launch: .attach(uuid))
     default: break
     }
     // Submit the first window as early as AppKit allows; do not await the core.
-    let size: NSSize
-    if case .snapshot(_, let snapshotSize) = mode {
-      size = snapshotSize
-    } else {
-      size = NSSize(width: 1080, height: 720)
-    }
-    let main = MainWindow(size: size, version: Core.version(), terminal: terminal)
+    let main = MainWindow(size: NSSize(width: 1080, height: 720), terminal: terminal)
     mainWindow = main
-    if case .snapshot = mode { return }  // Never order the offscreen window.
     main.window.contentMinSize = NSSize(width: 720, height: 440)
     main.window.animationBehavior = .none
     main.window.center()
@@ -124,6 +117,12 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    if mainWindow != nil {
+      Task {
+        let version = await onUtility { Core.version() }
+        mainWindow?.setVersion(version)
+      }
+    }
     switch mode {
     case .fixture(let fixture):
       Task {
@@ -141,7 +140,19 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       }
       return
     case .sessions: return
-    case .snapshot: break
+    case .snapshot(let snapshot):
+      Task {
+        do {
+          try await snapshot.render()
+          NSApp.terminate(nil)
+        } catch {
+          await onUtility {
+            FileHandle.standardError.write(Data("anyOne: 无法输出界面截图（\(error)）\n".utf8))
+          }
+          exit(EXIT_FAILURE)
+        }
+      }
+      return
     case .run, .attach:
       NSApp.activate(ignoringOtherApps: true)
       installMenu()
@@ -169,8 +180,11 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     do {
       let workspace = try await WorkspaceRuntime.open()
       self.workspace = workspace
+      let preferences = await onUtility { SidebarPreferences.load() }
       openingWorkspace = nil
       guard !terminating else { return }
+      mainWindow?.setSidebarPreferences(preferences, persist: true)
+      mainWindow?.connect(workspace)
       showWindow()
       NSApp.activate()
       installMenu()
@@ -196,9 +210,13 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.terminate(nil)
       } else {
-        await onUtility {
-          FileHandle.standardError.write(Data("anyOne: 无法打开工作区（状态码 \(error.status)）\n".utf8))
-        }
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "无法打开工作区"
+        alert.informativeText = "\(error.message)（状态码 \(error.status)）"
+        alert.addButton(withTitle: "退出")
+        alert.runModal()
         exit(EXIT_FAILURE)
       }
     }
@@ -247,9 +265,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     terminating = true
     Task {
       await openingWorkspace?.value
-      if let terminal {
-        await withCheckedContinuation { done in terminal.stop { done.resume() } }
-      }
+      await mainWindow?.stop()
       await workspace?.shutdown()
       NSApp.reply(toApplicationShouldTerminate: true)
     }
@@ -273,10 +289,9 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     mainWindow?.update(state)
     state.beginRefresh()
     mainWindow?.update(state)
-    let budget: UInt32 = if case .snapshot = mode { 9_700 } else { 0 }
     let (detection, ms) = await onUtility {
       let start = DispatchTime.now()
-      let detection = Core.refresh(budgetMS: budget)
+      let detection = Core.refresh(budgetMS: 0)
       return (
         detection, Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6
       )
@@ -285,9 +300,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     mainWindow?.update(state)
 
     switch mode {
-    case .window, .run, .fixture, .sessions, .attach: break
-    case .snapshot(let url, _):
-      await save(mainWindow?.snapshot(), to: url)
+    case .window, .run, .fixture, .sessions, .attach, .snapshot: break
     case .report(let url):
       let (start, selfcheck) = await onUtility { (StartupReport.processStart(), Core.selfcheck()) }
       // If the window never became visible (e.g. a locked display), report null,
@@ -341,11 +354,15 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     appItem.submenu?.addItem(
       withTitle: "退出 anyOne", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     menu.addItem(appItem)
-    let file = NSMenuItem()
-    file.submenu = NSMenu(title: "文件")
-    file.submenu?.addItem(
-      withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-    menu.addItem(file)
+    if let mainWindow, workspace != nil {
+      for item in mainWindow.workspaceMenus() { menu.addItem(item) }
+    } else {
+      let file = NSMenuItem()
+      file.submenu = NSMenu(title: "文件")
+      file.submenu?.addItem(
+        withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+      menu.addItem(file)
+    }
     let edit = NSMenuItem()
     edit.submenu = NSMenu(title: "编辑")
     edit.submenu?.addItem(
