@@ -3,7 +3,7 @@ use super::{
     *,
 };
 use crate::{
-    agents::{self, AgentKind, DataDirectories, VendorSession},
+    agents::{self, AgentKind, VendorSession},
     observe,
 };
 use std::{collections::BTreeSet, time::Duration};
@@ -13,12 +13,6 @@ const PROBE_DELAYS_MS: [u64; 4] = [200, 500, 1500, 4000];
 #[derive(Default)]
 pub(super) struct VendorLookup {
     due: BTreeSet<Instant>,
-    pub launch_at: Option<i64>,
-    exit: Option<ExitScan>,
-}
-
-struct ExitScan {
-    started_at: Option<i64>,
 }
 
 impl Session {
@@ -91,31 +85,19 @@ impl State {
     }
 
     pub(super) fn vendor_deadline(&self) -> Option<Instant> {
-        self.hydrated.as_ref()?;
         self.sessions
             .iter()
-            .filter_map(|s| {
-                if s.vendor_lookup.exit.is_some() {
-                    Some(Instant::now())
-                } else {
-                    s.vendor_lookup.due.first().copied()
-                }
-            })
+            .filter_map(|s| s.vendor_lookup.due.first().copied())
             .min()
     }
 
     pub(super) fn tick_vendor_lookup(&mut self, now: Instant) {
-        // With no hydrated environment, keep deadlines until hydration completes.
-        if self.hydrated.is_none() {
-            return;
-        }
         for index in 0..self.sessions.len() {
             let lookup = &mut self.sessions[index].vendor_lookup;
-            let exit = lookup.exit.take();
-            if exit.is_some() || lookup.due.first().is_some_and(|&due| due <= now) {
+            if lookup.due.first().is_some_and(|&due| due <= now) {
                 // One observation satisfies rounds whose deadlines coincide.
-                lookup.due.retain(|&due| due > now && exit.is_none());
-                if let Err(error) = self.lookup_vendor(index, exit) {
+                lookup.due.retain(|&due| due > now);
+                if let Err(error) = self.lookup_vendor(index, false) {
                     self.warn(error);
                 }
                 #[cfg(test)]
@@ -133,20 +115,9 @@ impl State {
     pub(super) fn lookup_vendor_on_exit(&mut self, index: usize) {
         let s = &mut self.sessions[index];
         s.vendor_lookup.due.clear();
-        if !s.needs_vendor_lookup() || s.ended() {
-            return;
-        }
-        // A fast exit can beat the fingerprint read. Use this launch's time
-        // for the scan, including when the UUID was reused for a new process.
-        let exit = ExitScan {
-            started_at: s
-                .row
-                .pid_started_at
-                .or_else(|| s.vendor_lookup.launch_at?.checked_mul(1000)),
-        };
-        if self.hydrated.is_none() {
-            s.vendor_lookup.exit = Some(exit);
-        } else if let Err(error) = self.lookup_vendor(index, Some(exit)) {
+        if !s.ended()
+            && let Err(error) = self.lookup_vendor(index, true)
+        {
             self.warn(error);
         }
     }
@@ -166,41 +137,37 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn vendor_directories(&self, index: usize) -> Option<DataDirectories> {
+    fn lookup_vendor(&mut self, index: usize, exiting: bool) -> Result<(), Error> {
         let s = &self.sessions[index];
-        let environment = self.hydrated.as_ref()?.for_session(&s.row.id);
-        agents::session_directories(&s.row, environment)
-    }
-
-    fn lookup_vendor(&mut self, index: usize, exit: Option<ExitScan>) -> Result<(), Error> {
-        let Some(dirs) = self.vendor_directories(index) else {
+        let Some(directory) = s.row.vendor_data_dir.as_deref() else {
             return Ok(());
         };
-        let s = &self.sessions[index];
         if !s.needs_vendor_lookup() {
             return Ok(());
         }
-        let found = if let Some(exit) = exit {
-            let mut row = s.row.clone();
-            row.pid_started_at = exit.started_at;
-            if matches!(
-                AgentKind::parse(&row.agent_kind),
-                Some(AgentKind::Codex | AgentKind::Agy)
-            ) {
+        let row = &s.row;
+        let known_id = matches!(
+            AgentKind::parse(&row.agent_kind),
+            Some(AgentKind::Claude | AgentKind::Pi)
+        );
+        let found = if exiting {
+            let Some(since) = row.dispatched_at else {
+                return Ok(());
+            };
+            if known_id {
+                agents::scan_vendor_in_directory(row, directory, |_| true)
+            } else {
                 let peers = self.store.vendor_peers(&row.id, &row.agent_kind)?;
-                let since = exit
-                    .started_at
-                    .map_or(row.created_at, |micros| micros / 1000);
                 // An overlapping, unbound peer could have written the only
                 // candidate. A file held open by our verified PID remains proof.
                 if peers.iter().any(|peer| {
                     peer.vendor_id.is_none()
-                        && peer.ended_at.is_none_or(|end| end >= since)
+                        && peer.ended_at.is_none_or(|end| end >= since / 1000)
                         && agents::same_cwd(&peer.cwd, &row.cwd)
                 }) {
                     return Ok(());
                 }
-                agents::scan_unclaimed_vendor_session(&row, &dirs, |binding| {
+                agents::scan_vendor_in_directory(row, directory, |binding| {
                     !peers.iter().any(|peer| {
                         peer.vendor_id.as_deref() == Some(binding.id.as_str())
                             || peer
@@ -210,22 +177,17 @@ impl State {
                                 .is_some_and(|(path, candidate)| Path::new(path) == candidate)
                     })
                 })
-            } else {
-                agents::scan_vendor_session(&row, &dirs)
             }
-        } else if matches!(
-            AgentKind::parse(&s.row.agent_kind),
-            Some(AgentKind::Claude | AgentKind::Pi)
-        ) {
-            agents::scan_vendor_session(&s.row, &dirs)
-        } else if let (Some(pid), Some(started)) = (s.row.pid, s.row.pid_started_at) {
+        } else if known_id {
+            agents::scan_vendor_in_directory(row, directory, |_| true)
+        } else if let (Some(pid), Some(started)) = (row.pid, row.pid_started_at) {
             let pid = pid as i32;
             let same_process =
                 || matches!(observe::start_time(pid), Ok(Some(time)) if time == started);
             if !same_process() {
                 return Ok(());
             }
-            agents::probe_vendor_session(&s.row, pid, &dirs)
+            agents::probe_vendor_in_directory(row, pid, directory)
                 .ok()
                 .flatten()
                 .filter(|_| same_process())

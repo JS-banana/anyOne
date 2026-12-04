@@ -1,5 +1,5 @@
 use super::{
-    model::{Session, db_path, now, uuid_text},
+    model::{Session, db_path, dispatch_time, now, uuid_text},
     reconcile::GitJob,
     *,
 };
@@ -441,7 +441,14 @@ impl State {
         let uuid = s.uuid;
         let option = s.row.launch.option_as_alt.as_str().into();
         let spawned = spec.map_err(Error::Launch).and_then(|spec| {
-            self.sessions[index].vendor_lookup.launch_at = now().ok();
+            let s = &mut self.sessions[index];
+            let time = dispatch_time()?;
+            let directory = AgentKind::parse(&s.row.agent_kind)
+                .and_then(|kind| agents::data_directory(kind, &spec.env, &spec.cwd));
+            self.store
+                .record_dispatch(&s.row.id, time, directory.as_deref())?;
+            s.row.dispatched_at = Some(time);
+            s.row.vendor_data_dir = directory;
             match self
                 .runtime
                 .spawn_resolved(uuid, spec, INITIAL_SIZE, option)

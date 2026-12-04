@@ -56,6 +56,8 @@ fn session(kind: AgentKind, cwd: &Path) -> Session {
         spawn_uncertain: false,
         reset_vendor_on_spawn: false,
         seen_program_status: false,
+        dispatched_at: None,
+        vendor_data_dir: None,
         created_at: 0,
         last_active_at: 0,
         archived_at: None,
@@ -243,7 +245,7 @@ fn recovery_selects_vendor_args_only_for_nonempty_transcripts() {
     let detection = detected();
     for kind in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
         let mut record = session(kind, temp.path());
-        record.transcript_path = Some(temp.path().join("recorded.jsonl").to_str().unwrap().into());
+
         let new = launch(&record, &detection, &home).unwrap().argv;
         let check = |record: &Session, reason| {
             let result = recover(record, &detection, &home, &dirs).unwrap();
@@ -252,12 +254,19 @@ fn recovery_selects_vendor_args_only_for_nonempty_transcripts() {
         };
         check(&record, NewReason::MissingVendorId);
         record.vendor_session_id = Some(VENDOR.into());
-        check(&record, NewReason::TranscriptUnavailable);
         let transcript = if kind == AgentKind::Agy {
             dirs.agy_transcript(VENDOR).unwrap()
         } else {
-            PathBuf::from(record.transcript_path.as_ref().unwrap())
+            dirs.for_kind(kind)
+                .unwrap()
+                .join(if kind == AgentKind::Claude {
+                    "projects/project/recorded.jsonl"
+                } else {
+                    "sessions/recorded.jsonl"
+                })
         };
+        record.transcript_path = Some(transcript.to_str().unwrap().into());
+        check(&record, NewReason::TranscriptUnavailable);
         fixture(&transcript, "");
         check(&record, NewReason::TranscriptEmpty);
         fixture(&transcript, "some bytes");
@@ -373,7 +382,7 @@ fn pi_recovery_preserves_a_vendor_id_when_the_transcript_exists() {
     let home = temp.path().join("h");
     cache(&home, "/bin/zsh");
     let dirs = dirs(temp.path());
-    let transcript = temp.path().join("pi.jsonl");
+    let transcript = dirs.pi.join("sessions/project/pi.jsonl");
     fixture(&transcript, "previous session\n");
     let mut record = session(AgentKind::Pi, temp.path());
     record.vendor_session_id = Some(VENDOR.into());
@@ -406,9 +415,46 @@ fn recovery_uses_vendor_directories_from_the_effective_environment() {
             .argv
             .ends_with(&["--conversation".into(), VENDOR.into()])
     );
-    let dirs = session_directories(&record, variables).unwrap();
+    let directory = data_directory(AgentKind::Agy, &recovery.launch.env, temp.path()).unwrap();
     assert_eq!(
-        dirs.agy_transcript(VENDOR).as_deref(),
+        agy_transcript(&directory, VENDOR).as_deref(),
         Some(expected.as_path())
     );
+}
+
+#[test]
+fn bound_history_blocks_recovery_into_a_different_vendor_directory() {
+    let temp = temp();
+    for (kind, relative) in [
+        (AgentKind::Claude, "projects/project/original.jsonl"),
+        (AgentKind::Codex, "sessions/original.jsonl"),
+        (
+            AgentKind::Agy,
+            "brain/vendor/.system_generated/logs/transcript.jsonl",
+        ),
+        (AgentKind::Pi, "sessions/project/original.jsonl"),
+    ] {
+        let variables = |home: &str| vec![("HOME".into(), temp.path().join(home).into_os_string())];
+        let directory = data_directory(kind, &variables("original"), temp.path()).unwrap();
+        let path = directory.join(relative);
+        fixture(
+            &path,
+            "previous session
+",
+        );
+        let mut record = session(kind, temp.path());
+        record.vendor_session_id = Some("vendor".into());
+        record.vendor_data_dir = Some(directory);
+        record.transcript_path = Some(path.to_str().unwrap().into());
+        assert_eq!(
+            recover_in_environment(&record, &detected(), variables("current"), None).err(),
+            Some(LaunchError::TranscriptDirectoryConflict)
+        );
+        assert_eq!(
+            recover_in_environment(&record, &detected(), variables("original"), None)
+                .unwrap()
+                .mode,
+            RecoveryMode::Resume,
+        );
+    }
 }

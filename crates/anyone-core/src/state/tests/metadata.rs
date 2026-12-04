@@ -332,3 +332,165 @@ fn codex_title_reads_partial_lines_only_at_state_changes_and_keeps_the_first_pro
     let running = write_state(&mut client, b"working\n", Lifecycle::Running, &mut after);
     assert_eq!(running.title.as_deref(), Some("First prompt"));
 }
+
+#[test]
+fn vendor_lookup_uses_dispatch_directory_after_environment_refresh_and_on_reopen() {
+    for trigger in ["working", "attach", "exit"] {
+        let daemon = Embedded::new();
+        let f = Fixture::new(daemon.home.path());
+        let a = f.home.join("cached");
+        let b = f.home.join("refreshed");
+        let gate = f.home.join("refresh");
+        let emit = fs::read_to_string(&f.shell).unwrap();
+        script(
+            &f.shell,
+            &format!(
+                r#"
+            {emit}
+            printf 'CODEX_HOME=%s\000' "$TEST_CODEX_HOME"
+        "#
+            ),
+        );
+        let hydrate = |directory: &Path, gate: Option<&Path>| {
+            let shell = f.shell.clone();
+            let mut vars = f.vars(gate);
+            vars.push(("TEST_CODEX_HOME".into(), directory.as_os_str().into()));
+            Box::new(move |home: &Path, cancelled: &dyn Fn() -> bool| {
+                env::refresh_from(home, &shell, vars, None, cancelled)
+            }) as Box<Hydrate>
+        };
+        hydrate(&a, None)(&f.home, &|| false).unwrap();
+        script(
+            &f.bin.join("codex"),
+            &format!(
+                r#"
+            while [ ! -e "$HOME/go" ]; do /bin/sleep .01; done
+            name="$CODEX_HOME/sessions/rollout-test-{VENDOR}.jsonl"
+            printf '{{"type":"session_meta","payload":{{"id":"{VENDOR}","cwd":"%s"}}}}\n' "$PWD" > "$name"
+            if [ -e "$HOME/exit" ]; then exit 0; fi
+            exec 3< "$name"
+            printf '\033]7501;state=working:app=codex\007'
+            IFS= read -r command
+        "#
+            ),
+        );
+        fs::create_dir_all(a.join("sessions")).unwrap();
+        fs::create_dir_all(b.join("sessions")).unwrap();
+        if trigger == "exit" {
+            fs::write(f.home.join("exit"), b"").unwrap();
+        }
+        let mut client = Client::open(&f.home, hydrate(&b, Some(&gate)));
+        let project = client.project(&f.project);
+        let uuid = client.launch(&f.project, project, 2);
+        let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+        let saved = store.load().unwrap().sessions.pop().unwrap();
+        assert!(saved.dispatched_at.is_some());
+        assert_eq!(saved.vendor_data_dir.as_deref(), Some(a.as_path()));
+        fs::write(&gate, b"").unwrap();
+        client.snapshot(|s| s.environment_refresh.is_some_and(|(ok, _)| ok));
+        if trigger == "attach" {
+            drop(client);
+            fs::write(f.home.join("go"), b"").unwrap();
+            eventually(|| remote_list(&f.home)[0].tail > 0);
+            client = Client::open_inner(&f.home, None, None);
+            client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
+        } else {
+            if trigger == "working" {
+                client.wait(|event| matches!(event, Seen::VendorRoundDrained(id) if *id == uuid));
+            }
+            fs::write(f.home.join("go"), b"").unwrap();
+            if trigger == "exit" {
+                client.snapshot(|s| {
+                    session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Exited)
+                });
+            }
+        }
+        eventually(|| binding(&f.home, uuid).0.as_deref() == Some(VENDOR));
+        let path = a
+            .join(format!("sessions/rollout-test-{VENDOR}.jsonl"))
+            .canonicalize()
+            .unwrap();
+        assert_eq!(
+            binding(&f.home, uuid).1.as_deref().map(Path::new),
+            Some(path.as_path())
+        );
+        assert_eq!(fs::read_dir(b.join("sessions")).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn exit_scan_cannot_claim_a_rollout_written_while_the_session_was_dormant() {
+    for recorded in [false, true] {
+        let daemon = Embedded::new();
+        let f = Fixture::new(daemon.home.path());
+        let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+        let project = store
+            .insert_project(&store::ProjectFields {
+                key: "prior-rollout".into(),
+                name: "Prior rollout".into(),
+                root_path: f.project.to_str().unwrap().into(),
+                git_common_dir: None,
+                sort_order: 0,
+                created_at: 1,
+            })
+            .unwrap();
+        let uuid = io::new_uuid().unwrap();
+        let saved = crate::state::commands::insert_session(
+            &mut store,
+            uuid,
+            project,
+            &f.project,
+            store::SessionLaunch::Profile(2),
+            Lifecycle::Dormant,
+            None,
+        )
+        .unwrap();
+        let directory = f.home.join("vendor");
+        let path = directory.join(format!("sessions/rollout-unrelated-{VENDOR}.jsonl"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "session_meta", "payload": {"id": VENDOR, "cwd": f.project},
+                })
+            ),
+        )
+        .unwrap();
+        let created = fs::metadata(&path)
+            .unwrap()
+            .created()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64;
+        if recorded {
+            store
+                .record_dispatch(&saved.id, created + 1, Some(&directory))
+                .unwrap();
+        }
+        drop(store);
+        let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+        let rows = store.load().unwrap();
+        let mut state = State::new(
+            store,
+            rows,
+            Arc::new(daemon.runtime(Box::new(|_, _| {}))),
+            Arc::default(),
+            f.home.clone(),
+            Arc::new(|_| {}),
+        );
+        state.listed(Ok(vec![Remote {
+            uuid,
+            pid: std::process::id() as i32,
+            size: SIZE,
+            head: 0,
+            tail: 0,
+            exit: Some(Exit::Code(0)),
+            group_alive: false,
+        }]));
+        assert_eq!(binding(&f.home, uuid), (None, None));
+        assert_eq!(row(&f.home, uuid).state, "Exited");
+    }
+}

@@ -160,7 +160,8 @@ fn dormant_focus_starts_only_the_selected_uuid_with_saved_or_zero_round_argument
     let daemon = RealDaemon::new();
     let f = Fixture::new(daemon.home());
     let vendor = "01234567-89ab-4cde-8abc-0123456789ab";
-    let transcript = f.home.join("claude-session.jsonl");
+    let transcript = f.home.join(".claude/projects/project/claude-session.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     let empty = f.home.join("empty-rollout.jsonl");
     fs::write(&transcript, b"saved session\n").unwrap();
     fs::write(&empty, b"").unwrap();

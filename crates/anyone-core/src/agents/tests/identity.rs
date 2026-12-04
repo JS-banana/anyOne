@@ -189,7 +189,7 @@ fn codex_exit_scan_needs_unique_recent_rollout_in_same_cwd() {
     let sessions = dirs.codex.join("sessions/2026/12/02");
     let first = sessions.join(format!("rollout-a-{VENDOR}.jsonl"));
     let second = sessions.join(format!("rollout-b-{UUID}.jsonl"));
-    record.created_at = 0;
+    record.dispatched_at = Some(0);
     rollout(&first, VENDOR, &record.cwd);
     rollout(&second, UUID, "/a/different/cwd");
     assert_eq!(scan_vendor_session(&record, &dirs).unwrap().id, VENDOR);
@@ -202,9 +202,11 @@ fn codex_exit_scan_needs_unique_recent_rollout_in_same_cwd() {
             .unwrap()
             .as_micros() as i64
     };
-    record.pid_started_at = Some(created(&first).max(created(&second)) + 1);
+    record.dispatched_at = Some(created(&first).max(created(&second)) + 1);
     assert_eq!(scan_vendor_session(&record, &dirs), None);
-    record.pid_started_at = None;
+    record.dispatched_at = None;
+    assert_eq!(scan_vendor_session(&record, &dirs), None);
+    record.dispatched_at = Some(0);
     rollout(&second, UUID, &record.cwd);
     assert_eq!(scan_vendor_session(&record, &dirs), None);
 }
@@ -219,22 +221,22 @@ fn agy_exit_scan_needs_unique_recent_database_by_creation_time() {
     fixture(&db, "");
     fixture(&base.join("second.db-wal"), "");
     let created = fs::metadata(&db).unwrap().created().unwrap();
-    let created_ms = created.duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+    let created_us = created.duration_since(UNIX_EPOCH).unwrap().as_micros() as i64;
     let transcript = |id: &str| {
         dirs.agy.join(format!(
             "brain/{id}/.system_generated/logs/transcript.jsonl"
         ))
     };
     fixture(&transcript("first"), "{}\n");
-    record.created_at = created_ms;
+    record.dispatched_at = Some(created_us);
     assert_eq!(scan_vendor_session(&record, &dirs), None);
     fixture(
         &transcript("first"),
         format!("{}\n", json!({"cwd": record.cwd})),
     );
-    record.created_at = created_ms + 1;
+    record.dispatched_at = Some(created_us + 1);
     assert_eq!(scan_vendor_session(&record, &dirs), None);
-    record.created_at = created_ms;
+    record.dispatched_at = Some(created_us);
     assert_eq!(scan_vendor_session(&record, &dirs).unwrap().id, "first");
     fixture(&base.join("second.db"), "");
     fixture(

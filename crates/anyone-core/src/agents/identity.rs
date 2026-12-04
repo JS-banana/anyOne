@@ -1,4 +1,7 @@
-use super::{AgentKind, DataDirectories, MAX_TRANSCRIPT_LINE, is_file_component, open_transcript};
+use super::{
+    AgentKind, DataDirectories, MAX_TRANSCRIPT_LINE, agy_transcript, is_file_component,
+    open_transcript,
+};
 use crate::{observe, store::Session};
 use anyoned::protocol::Uuid;
 use serde_json::Value;
@@ -21,12 +24,27 @@ pub fn probe_vendor_session(
     pid: i32,
     dirs: &DataDirectories,
 ) -> io::Result<Option<VendorSession>> {
+    let Some(directory) =
+        AgentKind::parse(&session.agent_kind).and_then(|kind| dirs.for_kind(kind))
+    else {
+        return Ok(None);
+    };
+    probe_vendor_in_directory(session, pid, directory)
+}
+
+pub(crate) fn probe_vendor_in_directory(
+    session: &Session,
+    pid: i32,
+    directory: &Path,
+) -> io::Result<Option<VendorSession>> {
     let found = match AgentKind::parse(&session.agent_kind) {
-        Some(AgentKind::Claude | AgentKind::Pi) => return Ok(scan_vendor_session(session, dirs)),
+        Some(AgentKind::Claude | AgentKind::Pi) => {
+            return Ok(scan_vendor_in_directory(session, directory, |_| true));
+        }
         Some(kind @ (AgentKind::Codex | AgentKind::Agy)) => {
             let root = match kind {
-                AgentKind::Codex => search_root(&dirs.codex, "sessions"),
-                _ => search_root(&dirs.agy, "conversations"),
+                AgentKind::Codex => search_root(directory, "sessions"),
+                _ => search_root(directory, "conversations"),
             };
             let Some(root) = root else { return Ok(None) };
             let Some(mut paths) = observe::open_files(pid)? else {
@@ -38,7 +56,7 @@ pub fn probe_vendor_session(
             only_one(paths.into_iter().filter_map(|path| match kind {
                 AgentKind::Codex if path.starts_with(&root) => codex_binding(path, None),
                 AgentKind::Agy if path.parent() == Some(root.as_path()) => {
-                    agy_binding(&path, dirs).filter(|_| {
+                    agy_binding(&path, directory).filter(|_| {
                         fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
                     })
                 }
@@ -53,12 +71,13 @@ pub fn probe_vendor_session(
 /// Scan once, without a PID, on a background thread. For codex and agy this
 /// is the exit-time fallback; for Claude/pi it also resolves a known UUID.
 pub fn scan_vendor_session(session: &Session, dirs: &DataDirectories) -> Option<VendorSession> {
-    scan_unclaimed_vendor_session(session, dirs, |_| true)
+    let directory = dirs.for_kind(AgentKind::parse(&session.agent_kind)?)?;
+    scan_vendor_in_directory(session, directory, |_| true)
 }
 
-pub(crate) fn scan_unclaimed_vendor_session(
+pub(crate) fn scan_vendor_in_directory(
     session: &Session,
-    dirs: &DataDirectories,
+    directory: &Path,
     unclaimed: impl Fn(&VendorSession) -> bool,
 ) -> Option<VendorSession> {
     let kind = AgentKind::parse(&session.agent_kind)?;
@@ -70,18 +89,15 @@ pub(crate) fn scan_unclaimed_vendor_session(
             }
             Some(VendorSession {
                 id: id.into(),
-                transcript_path: find_uuid_transcript(kind, id, dirs).ok().flatten(),
+                transcript_path: find_uuid_transcript(kind, id, directory).ok().flatten(),
             })
         }
         AgentKind::Codex | AgentKind::Agy => {
-            let launch = match session.pid_started_at {
-                Some(micros) => Duration::from_micros(micros.try_into().ok()?),
-                None => Duration::from_millis(session.created_at.try_into().ok()?),
-            };
+            let launch = Duration::from_micros(session.dispatched_at?.try_into().ok()?);
             let created = UNIX_EPOCH.checked_add(launch)?;
             match kind {
                 AgentKind::Codex => {
-                    let root = search_root(&dirs.codex, "sessions")?;
+                    let root = search_root(directory, "sessions")?;
                     scan_unique(&root, true, |entry| {
                         (entry.metadata().ok()?.created().ok()? >= created)
                             .then(|| codex_binding(entry.path(), Some(&session.cwd)))?
@@ -89,12 +105,12 @@ pub(crate) fn scan_unclaimed_vendor_session(
                     })
                 }
                 _ => {
-                    let root = search_root(&dirs.agy, "conversations")?;
+                    let root = search_root(directory, "conversations")?;
                     scan_unique(&root, false, |entry| {
                         if entry.metadata().ok()?.created().ok()? < created {
                             return None;
                         }
-                        let binding = agy_binding(&entry.path(), dirs)?;
+                        let binding = agy_binding(&entry.path(), directory)?;
                         cwd_matches(
                             &transcript_header(binding.transcript_path.as_deref()?)?["cwd"],
                             &session.cwd,
@@ -117,16 +133,16 @@ fn only_one<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
 pub(super) fn find_uuid_transcript(
     kind: AgentKind,
     id: &str,
-    dirs: &DataDirectories,
+    directory: &Path,
 ) -> io::Result<Option<PathBuf>> {
     if !is_file_component(id) {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let (home, dir) = match kind {
-        AgentKind::Claude => (&dirs.claude, "projects"),
-        _ => (&dirs.pi, "sessions"),
+    let dir = match kind {
+        AgentKind::Claude => "projects",
+        _ => "sessions",
     };
-    let root = match home.canonicalize().and_then(|home| {
+    let root = match directory.canonicalize().and_then(|home| {
         let root = home.join(dir);
         if !fs::symlink_metadata(&root)?.is_dir() {
             return Err(io::ErrorKind::InvalidData.into());
@@ -254,9 +270,9 @@ fn codex_binding(path: PathBuf, cwd: Option<&str>) -> Option<VendorSession> {
     })
 }
 
-fn agy_binding(path: &Path, dirs: &DataDirectories) -> Option<VendorSession> {
+fn agy_binding(path: &Path, directory: &Path) -> Option<VendorSession> {
     let id = path.file_name()?.to_str()?.strip_suffix(".db")?;
-    let transcript_path = dirs.agy_transcript(id)?;
+    let transcript_path = agy_transcript(directory, id)?;
     Some(VendorSession {
         id: id.into(),
         transcript_path: Some(transcript_path),

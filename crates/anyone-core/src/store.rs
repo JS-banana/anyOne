@@ -9,7 +9,7 @@ use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, DirBuilder, Metadata, OpenOptions};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,6 +22,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, include_str!("store/migrations/003.sql")),
     (4, include_str!("store/migrations/004.sql")),
     (5, include_str!("store/migrations/005.sql")),
+    (6, include_str!("store/migrations/006.sql")),
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
 
@@ -163,6 +164,8 @@ pub struct Session {
     pub spawn_uncertain: bool,
     pub(crate) reset_vendor_on_spawn: bool,
     pub(crate) seen_program_status: bool,
+    pub(crate) dispatched_at: Option<i64>,
+    pub(crate) vendor_data_dir: Option<PathBuf>,
     pub created_at: i64,
     pub last_active_at: i64,
     pub archived_at: Option<i64>,
@@ -450,6 +453,8 @@ impl Store {
             spawn_uncertain: false,
             reset_vendor_on_spawn: false,
             seen_program_status: false,
+            dispatched_at: None,
+            vendor_data_dir: None,
             created_at: session.created_at,
             last_active_at: session.status.last_active_at,
             archived_at: None,
@@ -520,6 +525,18 @@ impl Store {
                 transcript_path = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE transcript_path END,
                 reset_vendor_on_spawn = 0, spawn_uncertain = 0 WHERE id = ?1",
             params![id, pid, started_at, state, last_active_at],
+        )
+    }
+
+    pub(crate) fn record_dispatch(
+        &mut self,
+        id: &str,
+        time: i64,
+        data_dir: Option<&Path>,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET dispatched_at = ?2, vendor_data_dir = ?3 WHERE id = ?1",
+            params![id, time, data_dir.map(|path| path.as_os_str().as_bytes())],
         )
     }
 
@@ -694,7 +711,7 @@ const SELECT_SESSION: &str = "SELECT id, project_id, cwd, agent_kind, profile_id
     extra_args_json, extra_env_json, option_as_alt, vendor_session_id, transcript_path, title,
     title_is_manual, state, unread, closing, pid, pid_started_at, last_exit_code, last_exit_signal,
     created_at, last_active_at, archived_at, last_error, spawn_uncertain, reset_vendor_on_spawn,
-    seen_program_status FROM sessions";
+    seen_program_status, dispatched_at, vendor_data_dir FROM sessions";
 
 fn read_project(row: &Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
@@ -759,6 +776,10 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         spawn_uncertain: row.get(25)?,
         reset_vendor_on_spawn: row.get(26)?,
         seen_program_status: row.get(27)?,
+        dispatched_at: row.get(28)?,
+        vendor_data_dir: row
+            .get::<_, Option<Vec<u8>>>(29)?
+            .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes))),
     })
 }
 

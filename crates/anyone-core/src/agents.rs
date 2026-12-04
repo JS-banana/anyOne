@@ -6,7 +6,7 @@ mod identity;
 mod tests;
 mod title;
 pub use identity::{VendorSession, probe_vendor_session, scan_vendor_session};
-pub(crate) use identity::{same_cwd, scan_unclaimed_vendor_session};
+pub(crate) use identity::{probe_vendor_in_directory, same_cwd, scan_vendor_in_directory};
 pub use title::TitleScan;
 pub(crate) use title::cleaned_title;
 
@@ -106,38 +106,72 @@ pub struct DataDirectories {
 
 impl DataDirectories {
     /// Resolve from the effective child environment, including profile overrides.
-    /// Relative CODEX_HOME is relative to the session's working directory.
     pub fn from_environment(variables: &[(OsString, OsString)], cwd: &Path) -> Option<Self> {
-        let get = |key: &str| {
-            variables
-                .iter()
-                .rev()
-                .find(|(name, _)| name == key)
-                .map(|(_, value)| Path::new(value))
-        };
-        let home = get("HOME").filter(|path| path.is_absolute())?;
-        let codex = match get("CODEX_HOME").filter(|path| !path.as_os_str().is_empty()) {
-            Some(path) if path.is_absolute() => path.to_path_buf(),
-            Some(path) if cwd.is_absolute() => cwd.join(path),
-            Some(_) => return None,
-            None => home.join(".codex"),
-        };
+        let directory = |kind| data_directory(kind, variables, cwd);
         Some(Self {
-            claude: home.join(".claude"),
-            codex,
-            agy: home.join(".gemini/antigravity-cli"),
-            pi: home.join(".pi/agent"),
+            claude: directory(AgentKind::Claude)?,
+            codex: directory(AgentKind::Codex)?,
+            agy: directory(AgentKind::Agy)?,
+            pi: directory(AgentKind::Pi)?,
         })
     }
 
-    fn agy_transcript(&self, id: &str) -> Option<PathBuf> {
-        is_file_component(id).then(|| {
-            self.agy
-                .join("brain")
-                .join(id)
-                .join(".system_generated/logs/transcript.jsonl")
+    pub(super) fn for_kind(&self, kind: AgentKind) -> Option<&Path> {
+        Some(match kind {
+            AgentKind::Claude => &self.claude,
+            AgentKind::Codex => &self.codex,
+            AgentKind::Agy => &self.agy,
+            AgentKind::Pi => &self.pi,
+            AgentKind::Shell => return None,
         })
     }
+
+    #[cfg(test)]
+    fn agy_transcript(&self, id: &str) -> Option<PathBuf> {
+        agy_transcript(&self.agy, id)
+    }
+}
+
+pub(crate) fn data_directory(
+    kind: AgentKind,
+    variables: &[(OsString, OsString)],
+    cwd: &Path,
+) -> Option<PathBuf> {
+    let get = |key: &str| {
+        variables
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| Path::new(value))
+            .filter(|path| !path.as_os_str().is_empty())
+    };
+    let (override_key, default) = match kind {
+        AgentKind::Claude => (Some("CLAUDE_CONFIG_DIR"), ".claude"),
+        AgentKind::Codex => (Some("CODEX_HOME"), ".codex"),
+        AgentKind::Agy => (None, ".gemini/antigravity-cli"),
+        AgentKind::Pi => (Some("PI_CODING_AGENT_DIR"), ".pi/agent"),
+        AgentKind::Shell => return None,
+    };
+    let absolute = |path: &Path| {
+        if path.is_absolute() {
+            Some(path.to_path_buf())
+        } else {
+            cwd.is_absolute().then(|| cwd.join(path))
+        }
+    };
+    match override_key.and_then(get) {
+        Some(path) => absolute(path),
+        None => Some(absolute(get("HOME")?)?.join(default)),
+    }
+}
+
+fn agy_transcript(directory: &Path, id: &str) -> Option<PathBuf> {
+    is_file_component(id).then(|| {
+        directory
+            .join("brain")
+            .join(id)
+            .join(".system_generated/logs/transcript.jsonl")
+    })
 }
 
 fn is_file_component(id: &str) -> bool {
@@ -160,6 +194,7 @@ pub enum LaunchError {
     InvalidSnapshot,
     CwdUnavailable,
     TranscriptAccess(io::ErrorKind),
+    TranscriptDirectoryConflict,
 }
 
 impl fmt::Display for LaunchError {
@@ -170,6 +205,7 @@ impl fmt::Display for LaunchError {
             Self::MissingNode => f.write_str("找不到 node，无法启动 codex"),
             Self::InvalidSnapshot => f.write_str("会话启动快照无效"),
             Self::CwdUnavailable => f.write_str("会话原来的工作目录不可用"),
+            Self::TranscriptDirectoryConflict => f.write_str("原转录与当前启动的数据目录不一致"),
             Self::TranscriptAccess(io::ErrorKind::PermissionDenied) => {
                 f.write_str("没有读取原转录的权限，请恢复访问权限后再试")
             }
@@ -256,8 +292,11 @@ pub(crate) fn recover_in_environment(
         return Err(LaunchError::CwdUnavailable);
     }
     let environment = merge_environment(session, variables)?;
-    let resolved = DataDirectories::from_environment(&environment.0, Path::new(&session.cwd));
-    let target = recovery_target(session, kind, dirs.or(resolved.as_ref()))?;
+    let resolved = data_directory(kind, &environment.0, Path::new(&session.cwd));
+    let directory = dirs
+        .and_then(|dirs| dirs.for_kind(kind))
+        .or(resolved.as_deref());
+    let target = recovery_target(session, kind, directory)?;
     let mode = match target {
         Ok(_) => RecoveryMode::Resume,
         Err(reason) => RecoveryMode::New(reason),
@@ -269,45 +308,70 @@ pub(crate) fn recover_in_environment(
 fn recovery_target<'a>(
     session: &'a Session,
     kind: AgentKind,
-    dirs: Option<&DataDirectories>,
+    current_dir: Option<&Path>,
 ) -> Result<Result<&'a str, NewReason>, LaunchError> {
     if kind == AgentKind::Shell {
         return Ok(Err(NewReason::Shell));
     }
-    let Some(id) = session
+    let invalid = LaunchError::TranscriptAccess(io::ErrorKind::InvalidData);
+    let id = session
         .vendor_session_id
         .as_deref()
-        .filter(|id| !id.is_empty())
-    else {
-        return Ok(Err(NewReason::MissingVendorId));
-    };
-    let invalid = LaunchError::TranscriptAccess(io::ErrorKind::InvalidData);
+        .filter(|id| !id.is_empty());
+    let original_dir = session.vendor_data_dir.as_deref().or(current_dir);
     let discovered;
-    let path = match (kind, session.transcript_path.as_deref()) {
-        (AgentKind::Agy, _) => {
-            discovered = dirs
-                .and_then(|dirs| dirs.agy_transcript(id))
-                .ok_or(invalid)?;
-            &discovered
-        }
-        (_, Some(path)) => Path::new(path),
-        (AgentKind::Claude | AgentKind::Pi, None) => {
-            let Some(path) = identity::find_uuid_transcript(kind, id, dirs.ok_or(invalid)?)
-                .map_err(|error| LaunchError::TranscriptAccess(error.kind()))?
-            else {
-                return Ok(Err(NewReason::TranscriptUnavailable));
-            };
-            discovered = path;
-            &discovered
-        }
-        _ => return Err(invalid),
+    let path = if let Some(path) = session.transcript_path.as_deref() {
+        Path::new(path)
+    } else {
+        let Some(id) = id else {
+            return Ok(Err(NewReason::MissingVendorId));
+        };
+        let directory = original_dir.ok_or(invalid)?;
+        discovered = match kind {
+            AgentKind::Agy => agy_transcript(directory, id).ok_or(invalid)?,
+            AgentKind::Claude | AgentKind::Pi => {
+                let Some(path) = identity::find_uuid_transcript(kind, id, directory)
+                    .map_err(|error| LaunchError::TranscriptAccess(error.kind()))?
+                else {
+                    return Ok(Err(NewReason::TranscriptUnavailable));
+                };
+                path
+            }
+            _ => return Err(invalid),
+        };
+        &discovered
     };
     if !path.is_absolute() {
         return Err(invalid);
     }
     match checked_transcript(path).and_then(|file| file.metadata()) {
         Ok(metadata) if metadata.len() == 0 => Ok(Err(NewReason::TranscriptEmpty)),
-        Ok(_) => Ok(Ok(id)),
+        Ok(_) => {
+            let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.into());
+            let path = canonical(path);
+            let id = id.ok_or(invalid)?;
+            let matches = current_dir.is_some_and(|directory| {
+                let directory = canonical(directory);
+                let original_matches = session
+                    .vendor_data_dir
+                    .as_deref()
+                    .is_none_or(|original| canonical(original) == directory);
+                original_matches
+                    && match kind {
+                        AgentKind::Agy => agy_transcript(&directory, id).as_ref() == Some(&path),
+                        AgentKind::Claude => path.starts_with(directory.join("projects")),
+                        AgentKind::Codex | AgentKind::Pi => {
+                            path.starts_with(directory.join("sessions"))
+                        }
+                        AgentKind::Shell => false,
+                    }
+            });
+            if matches {
+                Ok(Ok(id))
+            } else {
+                Err(LaunchError::TranscriptDirectoryConflict)
+            }
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             Ok(Err(NewReason::TranscriptUnavailable))
         }
@@ -316,14 +380,6 @@ fn recovery_target<'a>(
 }
 
 type Environment = (Vec<(OsString, OsString)>, Vec<String>);
-
-pub(crate) fn session_directories(
-    session: &Session,
-    variables: Vec<(OsString, OsString)>,
-) -> Option<DataDirectories> {
-    let (variables, _) = merge_environment(session, variables).ok()?;
-    DataDirectories::from_environment(&variables, Path::new(&session.cwd))
-}
 
 fn build(
     session: &Session,

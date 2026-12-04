@@ -19,12 +19,18 @@ pub(super) fn db_path(path: &Path) -> Result<&str, Error> {
         .ok_or(Error::Invalid)
 }
 
-pub(super) fn now() -> Result<i64, Error> {
+fn since_epoch() -> Result<Duration, Error> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|time| i64::try_from(time.as_millis()).ok())
-        .ok_or(Error::Store(store::Error::InvalidClock))
+        .map_err(|_| Error::Store(store::Error::InvalidClock))
+}
+
+pub(super) fn dispatch_time() -> Result<i64, Error> {
+    i64::try_from(since_epoch()?.as_micros()).map_err(|_| Error::Store(store::Error::InvalidClock))
+}
+
+pub(super) fn now() -> Result<i64, Error> {
+    i64::try_from(since_epoch()?.as_millis()).map_err(|_| Error::Store(store::Error::InvalidClock))
 }
 
 pub(super) struct Session {
