@@ -434,6 +434,9 @@ extension PTYSessionTests {
           workspace.snapshot?.sessions.contains { $0.id == second } == false
             && view.inputSession == nil
         }
+        #expect(view.isWorkspaceFrameCovered)
+        try await verifyFailedFocusClearsFrameAndInput(
+          closed: second, live: first, view: view, workspace: workspace, texture: texture)
         #expect(try await submit(.closeSession(first), to: workspace) == .done)
         try await until { workspace.snapshot?.sessions.isEmpty == true }
         test = .success(())
@@ -444,6 +447,60 @@ extension PTYSessionTests {
       await workspace.shutdown()
       try test.get()
     }
+  }
+
+  @MainActor private func verifyFailedFocusClearsFrameAndInput(
+    closed: UUID, live: UUID, view: TerminalView, workspace: WorkspaceRuntime,
+    texture: any MTLTexture
+  ) async throws {
+    view.bind(to: live)
+    let id = try await waitForBinding(live, view: view, workspace: workspace)
+    _ = try await firstPaint(view, texture: texture, requireText: true)
+    #expect(!view.isWorkspaceFrameCovered && view.acceptsWrites)
+    view.bind(to: nil)
+    #expect(view.isWorkspaceFrameCovered && view.inputSession == nil && !view.acceptsWrites)
+
+    var failures: [(UUID, WorkspaceError)] = []
+    view.onFocusFailure = { failures.append(($0, $1)) }
+    defer { view.onFocusFailure = nil }
+    view.bind(to: closed)
+    view.bind(to: live)
+    // The state thread handles this after the pending focus attempts. The
+    // failed result for the old selection must not clear the new binding.
+    _ = try await submit(.setAppActive(true), to: workspace)
+    #expect(failures.isEmpty)
+    _ = try await waitForBinding(live, view: view, workspace: workspace)
+    _ = try await firstPaint(view, texture: texture, requireText: true)
+    #expect(!view.isWorkspaceFrameCovered)
+
+    view.bind(to: closed)
+    #expect(view.isWorkspaceFrameCovered && view.inputSession == nil && !view.acceptsWrites)
+    view.insertText(
+      "must-not-reach-old-pty", replacementRange: NSRange(location: NSNotFound, length: 0))
+    try await until { !failures.isEmpty }
+    #expect(failures.count == 1 && failures.first?.0 == closed)
+    #expect(failures.first?.1.status == UInt32(AnyoneWorkspaceNotFound.rawValue))
+    let labels = view.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+    #expect(labels.contains("会话不存在或已关闭"))
+    #expect(view.isWorkspaceFrameCovered && view.inputSession == nil && !view.acceptsWrites)
+
+    let runtime = try #require(workspace.terminalRuntime)
+    let screen = await onUtility {
+      let marker = "after-failed-focus"
+      TerminalInputSession(runtime: runtime, id: id).send(.text(marker))
+      let deadline = ContinuousClock.now + .seconds(3)
+      repeat {
+        let result = anyone_session_screen_text(runtime.raw, id)
+        let text = String(
+          decoding: UnsafeBufferPointer(start: result.text.ptr, count: result.text.len),
+          as: UTF8.self)
+        anyone_screen_text_free(result)
+        if text.contains(marker) { return text }
+        Thread.sleep(forTimeInterval: 0.01)
+      } while ContinuousClock.now < deadline
+      return ""
+    }
+    #expect(screen.contains("after-failed-focus") && !screen.contains("must-not-reach-old-pty"))
   }
 
   @MainActor private func submit(

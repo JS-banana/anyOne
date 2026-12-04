@@ -9,6 +9,9 @@ final class TerminalView: NSView {
   private let workspace: WorkspaceRuntime?
   private var workspaceObserver: UUID?
   private var workspaceSelection: UUID?
+  private var focusRevision: UInt64 = 0
+  private var focusFailed = false
+  var onFocusFailure: ((UUID, WorkspaceError) -> Void)?
   private var workspaceVisible: UUID?
   private var boundCoreID: UInt64?
   private(set) var bindingRevision: UInt64 = 0
@@ -29,6 +32,8 @@ final class TerminalView: NSView {
   private var disconnected = false
   private(set) var failed = false
   private var errorLabel: NSTextField?
+  private let frameCover: NSView?
+  var isWorkspaceFrameCovered: Bool { frameCover?.isHidden == false }
   private var ticks = 0
   private let trace =
     getenv("ANYONE_TRACE_DISPLAY_LINK").map { String(cString: $0) == "1" } ?? false
@@ -51,7 +56,9 @@ final class TerminalView: NSView {
   var queuedMousePresses: [UInt32: QueuedMousePress] = [:]
   var inputFocused = false
   var inputSession: TerminalInputSession?
-  var acceptsWrites: Bool { !disconnected && !stopped && !failed }
+  var acceptsWrites: Bool {
+    !disconnected && !stopped && !failed && (workspace == nil || inputSession != nil)
+  }
   private let pasteQueue = DispatchQueue(
     label: "anyone.paste", qos: .utility, autoreleaseFrequency: .workItem)
   private var pendingInput = 0
@@ -91,8 +98,18 @@ final class TerminalView: NSView {
     self.daemonURL = daemonURL
     self.home = home
     self.atlasLimits = atlasLimits
+    frameCover = workspace.map { _ in NSView() }
     super.init(frame: .zero)
     wantsLayer = true
+    // Cover the last drawable instead of hiding the Metal layer, which
+    // still needs to acquire and present the next session's first drawable.
+    if let frameCover {
+      frameCover.frame = bounds
+      frameCover.autoresizingMask = [.width, .height]
+      frameCover.wantsLayer = true
+      frameCover.layer?.backgroundColor = NSColor.black.cgColor
+      addSubview(frameCover)
+    }
     registerForDraggedTypes(TerminalPaste.dragTypes)
     preedit.isHidden = true
     addSubview(preedit)
@@ -225,17 +242,41 @@ final class TerminalView: NSView {
   /// a snapshot supplies a core ID. This view owns the one visible terminal.
   func bind(to uuid: UUID?) {
     guard let workspace, !stopped, !failed else { return }
-    if workspaceSelection != uuid {
-      workspaceSelection = uuid
-      updateWorkspaceBinding()
+    if focusFailed || workspaceSelection != uuid { clearNoticeLabel() }
+    workspaceSelection = uuid
+    focusFailed = false
+    focusRevision &+= 1
+    let attempt = focusRevision
+    updateWorkspaceBinding()
+    guard let uuid else { return }
+    workspace.submit(.focus(uuid)) { [weak self] result in
+      guard let self, !self.stopped, !self.failed,
+        attempt == self.focusRevision, uuid == self.workspaceSelection,
+        case .failure(let error) = result
+      else { return }
+      self.focusFailed = true
+      self.updateWorkspaceBinding()
+      self.setNoticeLabel(Self.focusErrorMessage(error))
+      self.onFocusFailure?(uuid, error)
     }
-    if let uuid { workspace.submit(.focus(uuid)) }
+  }
+
+  private static func focusErrorMessage(_ error: WorkspaceError) -> String {
+    switch error.status {
+    case UInt32(AnyoneNeedsRecovery.rawValue): "会话处于休眠，暂不能恢复"
+    case UInt32(AnyoneWorkspaceNotFound.rawValue), UInt32(AnyoneUnknownSession.rawValue):
+      "会话不存在或已关闭"
+    case UInt32(AnyoneWorkspaceDetached.rawValue): TerminalNotice.detached.rawValue
+    case UInt32(AnyoneDaemonIncompatible.rawValue): TerminalNotice.daemonIncompatible.rawValue
+    default: "无法打开会话（状态码 \(error.status)）"
+    }
   }
 
   private func updateWorkspaceBinding() {
     guard let workspace, !stopped, !failed else { return }
     let session = workspace.snapshot?.sessions.first { $0.id == workspaceSelection }
-    let coreID = surfaceAttached ? session?.coreID : nil
+    let coreID = surfaceAttached && !focusFailed ? session?.coreID : nil
+    if coreID == nil { frameCover?.isHidden = false }
     let shown = visible && coreID != nil ? session?.id : nil
     if workspaceVisible != shown {
       if let old = workspaceVisible { workspace.submit(.setVisible(old, false)) }
@@ -250,8 +291,7 @@ final class TerminalView: NSView {
     stopInput()
     cursor = nil
     disconnected = session?.displaced ?? false
-    errorLabel?.removeFromSuperview()
-    errorLabel = nil
+    clearNoticeLabel()
     if disconnected { setNoticeLabel(TerminalNotice.detached.rawValue) }
     optionAsAlt = session?.optionAsAlt ?? UInt32(AnyoneAltBoth.rawValue)
     boundCoreID = coreID
@@ -332,8 +372,20 @@ final class TerminalView: NSView {
     let phase = Int(CACurrentMediaTime() / Self.blinkHalfPeriod)
     let source = DrawableSource(layer: metalLayer)
     let revision = bindingRevision
+    let onPresented: (@Sendable (Bool) -> Void)?
+    if isWorkspaceFrameCovered, surface == nil {
+      onPresented = { [weak self] presented in
+        DispatchQueue.main.async {
+          guard let self, revision == self.bindingRevision, self.ready, !self.failed, !self.stopped
+          else { return }
+          if presented { self.frameCover?.isHidden = true } else { self.wake(force: true) }
+        }
+      }
+    } else {
+      onPresented = nil
+    }
     worker.draw(
-      surface: surface ?? { source.acquire() }, focused: inputFocused,
+      surface: surface ?? { source.acquire(onPresented: onPresented) }, focused: inputFocused,
       blinkPhase: phase % 2 == 0, suppressCursor: hasMarkedText(), force: force
     ) {
       [weak self] result in
@@ -342,6 +394,10 @@ final class TerminalView: NSView {
         return
       }
       if revision == self.bindingRevision {
+        // Tests use an offscreen texture rather than a presented drawable.
+        if surface != nil, case .presented = result, !self.stopped, !self.failed {
+          self.frameCover?.isHidden = true
+        }
         self.didDraw(result, phase: phase)
         completed?(result)
       } else {
@@ -429,6 +485,11 @@ final class TerminalView: NSView {
         worker.stop(closeSession: closeSession) { self?.worker = nil }
       }
     }
+  }
+
+  private func clearNoticeLabel() {
+    errorLabel?.removeFromSuperview()
+    errorLabel = nil
   }
 
   private func setNoticeLabel(_ message: String) {
