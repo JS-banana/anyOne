@@ -251,63 +251,65 @@ impl ForeignCallback {
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-thread_local! {
-    // Tests exercise the real ABI without changing the process-wide login shell.
-    static TEST_HYDRATE: std::cell::RefCell<Option<Option<Box<state::Hydrate>>>> = const { std::cell::RefCell::new(None) };
-}
-
 pub(super) unsafe fn open(
     home: AnyoneText,
     daemon_path: AnyoneText,
     callback: Option<Callback>,
     ctx: *mut c_void,
     out: *mut *mut AnyoneWorkspace,
+    refresh_environment: bool,
 ) -> AnyoneStatus {
     use AnyoneStatus::*;
-    if out.is_null() || !out.is_aligned() {
-        return AnyoneInvalidArgument;
-    }
-    // SAFETY: caller supplies exclusive, writable storage.
-    unsafe { out.write(ptr::null_mut()) };
-    if IN_CALLBACK.get() {
-        return AnyoneWouldBlock;
-    }
-    let result = (|| {
-        // SAFETY: the caller lends both text ranges for this call.
-        let (home, daemon) = unsafe { (path(home)?, path(daemon_path)?) };
-        let home = if home.as_os_str().is_empty() {
-            env::home().map_err(|_| state::Error::Invalid)?
-        } else {
-            home
-        };
-        let daemon = (!daemon.as_os_str().is_empty()).then_some(daemon);
-        let callback = callback.map(|function| ForeignCallback { function, ctx });
-        let forward = move |event: state::Event<'_>| {
-            if let Some(callback) = &callback {
-                callback.emit(event);
+    // No workspace escapes until it has opened successfully.
+    boundary(
+        AnyoneSystemError,
+        AssertUnwindSafe(|| {
+            if out.is_null() || !out.is_aligned() {
+                return AnyoneInvalidArgument;
             }
-        };
-        #[cfg(test)]
-        if let Some(hydrate) = TEST_HYDRATE.with(|value| value.take()) {
-            return state::Workspace::open_inner(home, daemon, forward, hydrate);
-        }
-        state::Workspace::open(home, daemon, forward)
-    })();
-    match result {
-        Ok(workspace) => {
-            let runtime = AnyoneRuntime::borrowed(workspace.runtime());
             // SAFETY: caller supplies exclusive, writable storage.
-            unsafe {
-                out.write(Box::into_raw(Box::new(AnyoneWorkspace {
-                    workspace,
-                    runtime,
-                })))
-            };
-            AnyoneOk
-        }
-        Err(error) => error.into(),
-    }
+            unsafe { out.write(ptr::null_mut()) };
+            if IN_CALLBACK.get() {
+                return AnyoneWouldBlock;
+            }
+            let result = (|| {
+                // SAFETY: caller lends both text ranges for this call.
+                let (home, daemon) = unsafe { paths(home, daemon_path)? };
+                let home = match home {
+                    Some(home) => home,
+                    None if refresh_environment => {
+                        env::home().map_err(|_| state::Error::Invalid)?
+                    }
+                    None => return Err(state::Error::Invalid),
+                };
+                let callback = callback.map(|function| ForeignCallback { function, ctx });
+                let forward = move |event: state::Event<'_>| {
+                    if let Some(callback) = &callback {
+                        callback.emit(event);
+                    }
+                };
+                if refresh_environment {
+                    state::Workspace::open(home, daemon, forward)
+                } else {
+                    state::Workspace::open_inner(home, daemon, forward, None)
+                }
+            })();
+            match result {
+                Ok(workspace) => {
+                    let runtime = AnyoneRuntime::borrowed(workspace.runtime());
+                    // SAFETY: caller supplies exclusive, writable storage.
+                    unsafe {
+                        out.write(Box::into_raw(Box::new(AnyoneWorkspace {
+                            workspace,
+                            runtime,
+                        })))
+                    };
+                    AnyoneOk
+                }
+                Err(error) => error.into(),
+            }
+        }),
+    )
 }
 
 pub(super) unsafe fn shutdown(ws: *mut AnyoneWorkspace, free: bool) -> AnyoneStatus {
@@ -351,6 +353,16 @@ pub(super) unsafe fn path(value: AnyoneText) -> Result<PathBuf, state::Error> {
         return Err(state::Error::Invalid);
     }
     Ok(text.into())
+}
+
+pub(super) unsafe fn paths(
+    home: AnyoneText,
+    daemon_path: AnyoneText,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), state::Error> {
+    // SAFETY: caller loans both text ranges for this call.
+    let (home, daemon) = unsafe { (path(home)?, path(daemon_path)?) };
+    let nonempty = |p: PathBuf| (!p.as_os_str().is_empty()).then_some(p);
+    Ok((nonempty(home), nonempty(daemon)))
 }
 
 pub(super) unsafe fn submit(

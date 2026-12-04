@@ -624,6 +624,20 @@ AnyoneStatus anyone_workspace_open(AnyoneText home,
                                    AnyoneWorkspace **out);
 
 /**
+ * Like anyone_workspace_open, but uses only the preloaded environment cache;
+ * never starts a shell for hydration. Requires a nonempty, explicit home.
+ *
+ * # Safety
+ * Same pointer and callback lifetimes as anyone_workspace_open.
+ */
+AnyoneStatus anyone_workspace_open_cached(AnyoneText home,
+                                          AnyoneText daemon_path,
+                                          void (*callback)(void *ctx,
+                                                           const AnyoneWorkspaceEvent *event),
+                                          void *ctx,
+                                          AnyoneWorkspace **out);
+
+/**
  * Disconnects and joins both workers without closing any daemon session.
  * Repeated close or NULL is OK. Do not call on main. From a workspace
  * callback returns AnyoneWouldBlock without accessing the handle.
@@ -923,6 +937,19 @@ AnyoneRuntime *anyone_runtime_new(void (*callback)(void *ctx, const AnyoneEvent 
                                   void *ctx,
                                   const uint8_t *daemon_path,
                                   size_t daemon_path_len);
+
+/**
+ * Like anyone_runtime_new, with an explicit run directory. Empty home uses
+ * ANYONE_HOME/~/.anyone; a nonempty home must be an absolute UTF-8 path.
+ *
+ * # Safety
+ * The text ranges must be readable for the call, and callback/context must
+ * remain valid on the worker until anyone_runtime_free returns.
+ */
+AnyoneRuntime *anyone_runtime_new_at(AnyoneText home,
+                                     AnyoneText daemon_path,
+                                     void (*callback)(void *ctx, const AnyoneEvent *event),
+                                     void *ctx);
 
 /**
  * Queues a list request. Results arrive in AnyoneSessions on the IO thread.

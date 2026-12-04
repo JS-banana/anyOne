@@ -1,4 +1,4 @@
-use super::{AnyoneStatus, AnyoneText, boundary, input, result_status, runtime};
+use super::{AnyoneStatus, AnyoneText, boundary, result_status, runtime};
 use crate::io;
 use anyoned::protocol::{self, Exit};
 use std::{ffi::c_void, ptr, sync::Arc};
@@ -251,30 +251,50 @@ pub unsafe extern "C" fn anyone_runtime_new(
     daemon_path: *const u8,
     daemon_path_len: usize,
 ) -> *mut AnyoneRuntime {
+    // SAFETY: forward the caller's borrowed text and callback context.
+    unsafe {
+        anyone_runtime_new_at(
+            AnyoneText::borrowed(""),
+            AnyoneText {
+                ptr: daemon_path,
+                len: daemon_path_len,
+            },
+            callback,
+            ctx,
+        )
+    }
+}
+
+/// Like anyone_runtime_new, with an explicit run directory. Empty home uses
+/// ANYONE_HOME/~/.anyone; a nonempty home must be an absolute UTF-8 path.
+///
+/// # Safety
+/// The text ranges must be readable for the call, and callback/context must
+/// remain valid on the worker until anyone_runtime_free returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_runtime_new_at(
+    home: AnyoneText,
+    daemon_path: AnyoneText,
+    callback: Option<unsafe extern "C" fn(ctx: *mut c_void, event: *const AnyoneEvent)>,
+    ctx: *mut c_void,
+) -> *mut AnyoneRuntime {
     boundary(ptr::null_mut(), || {
-        // SAFETY: caller lends the UTF-8 range for this invocation only.
-        let Ok(bytes) = (unsafe { input(daemon_path, daemon_path_len) }) else {
+        // SAFETY: caller lends both UTF-8 ranges for this invocation only.
+        let Ok((home, executable)) = (unsafe { super::workspace::paths(home, daemon_path) }) else {
             return ptr::null_mut();
-        };
-        let executable = if bytes.is_empty() {
-            None
-        } else {
-            let Ok(path) = std::str::from_utf8(bytes) else {
-                return ptr::null_mut();
-            };
-            if !path.starts_with('/') || bytes.contains(&0) {
-                return ptr::null_mut();
-            }
-            Some(path.into())
         };
         let cb = ForeignCallback {
             function: callback,
             ctx,
         };
-        io::Runtime::new(Box::new(move |id, event| cb.emit(id, event)), executable)
-            .map_or(ptr::null_mut(), |runtime| {
-                Box::into_raw(Box::new(AnyoneRuntime::owned(runtime)))
-            })
+        io::Runtime::start(
+            Box::new(move |id, event| cb.emit(id, event)),
+            executable,
+            home,
+        )
+        .map_or(ptr::null_mut(), |runtime| {
+            Box::into_raw(Box::new(AnyoneRuntime::owned(runtime)))
+        })
     })
 }
 

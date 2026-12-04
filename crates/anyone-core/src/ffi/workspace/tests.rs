@@ -171,10 +171,9 @@ impl Client {
             home: home.to_owned(),
         });
         let mut ws = ptr::null_mut();
-        TEST_HYDRATE.with(|value| value.replace(Some(None)));
         // SAFETY: ws is writable, ctx lives through shutdown and home is borrowed for the call.
         let status = unsafe {
-            anyone_workspace_open(
+            anyone_workspace_open_cached(
                 AnyoneText::borrowed(home.to_str().unwrap()),
                 optional(None),
                 Some(receive),

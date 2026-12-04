@@ -70,7 +70,7 @@ final class LiveTerminal: @unchecked Sendable {
 
   func start(
     _ launch: TerminalLaunch, size: TerminalSurfaceSize, visible: Bool,
-    events: TerminalEvents, daemonURL: URL?,
+    events: TerminalEvents, daemonURL: URL?, home: URL? = nil,
     atlasLimits: TerminalRenderer.AtlasLimits,
     done:
       @escaping @MainActor @Sendable (Result<((any MTLDevice), TerminalInputSession), any Error>)
@@ -92,7 +92,7 @@ final class LiveTerminal: @unchecked Sendable {
           spawned = false
           inWorkspace = true
         } else {
-          runtime = try TerminalRuntime(events: events, daemonURL: daemonURL)
+          runtime = try TerminalRuntime(events: events, daemonURL: daemonURL, home: home)
           let mayStart = self.startup.withLock {
             guard !$0.stopping else { return false }
             $0.runtime = runtime

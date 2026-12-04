@@ -101,13 +101,18 @@ final class WorkspaceHandle: @unchecked Sendable {
   let raw: OpaquePointer
   let events: WorkspaceCallbacks
 
-  fileprivate init(home: URL?, daemonURL: URL?, events: WorkspaceCallbacks) throws(WorkspaceError) {
+  fileprivate init(
+    home: URL?, daemonURL: URL?, refreshEnvironment: Bool, events: WorkspaceCallbacks
+  )
+    throws(WorkspaceError)
+  {
     self.events = events
     var handle: OpaquePointer?
     let executable = daemonURL ?? Bundle.main.url(forAuxiliaryExecutable: "anyoned")
     let status = withTerminalText(home?.path ?? "") { home in
       withTerminalText(executable?.path ?? "") { daemon in
-        anyone_workspace_open(
+        let open = refreshEnvironment ? anyone_workspace_open : anyone_workspace_open_cached
+        return open(
           home, daemon, onWorkspaceEvent, Unmanaged.passUnretained(events).toOpaque(), &handle)
       }
     }
@@ -147,7 +152,7 @@ final class WorkspaceRuntime {
   private init() {}
 
   static func open(
-    home: URL? = nil, daemonURL: URL? = nil,
+    home: URL? = nil, daemonURL: URL? = nil, refreshEnvironment: Bool = true,
     onDiagnostic: ((WorkspaceDiagnostic) -> Void)? = nil
   ) async throws(WorkspaceError) -> WorkspaceRuntime {
     let workspace = WorkspaceRuntime()
@@ -162,7 +167,10 @@ final class WorkspaceRuntime {
     let events = WorkspaceCallbacks(io: io) { [weak workspace] in workspace?.receive($0) }
     let opened: Result<WorkspaceHandle, WorkspaceError> = await onUtility {
       do throws(WorkspaceError) {
-        return .success(try WorkspaceHandle(home: home, daemonURL: daemonURL, events: events))
+        return .success(
+          try WorkspaceHandle(
+            home: home, daemonURL: daemonURL, refreshEnvironment: refreshEnvironment, events: events
+          ))
       } catch {
         return .failure(error)
       }

@@ -218,6 +218,7 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    #[cfg(test)]
     pub(crate) fn new(callback: Box<Callback>, executable: Option<PathBuf>) -> io::Result<Self> {
         Self::start(callback, executable, None)
     }

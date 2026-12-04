@@ -14,6 +14,7 @@ final class TerminalView: NSView {
   private(set) var bindingRevision: UInt64 = 0
   private var surfaceAttached = false
   private let daemonURL: URL?
+  private let home: URL?
   private let atlasLimits: TerminalRenderer.AtlasLimits
   private var worker: LiveTerminal?
   private var link: CADisplayLink?
@@ -60,32 +61,35 @@ final class TerminalView: NSView {
   var preeditVisible: Bool { !preedit.isHidden }
 
   convenience init(
-    argv: [String], cwd: String? = nil, daemonURL: URL? = nil,
+    argv: [String], cwd: String? = nil, daemonURL: URL? = nil, home: URL? = nil,
     atlasLimits: TerminalRenderer.AtlasLimits = .standard
   ) {
-    self.init(launch: .spawn(argv, cwd: cwd), daemonURL: daemonURL, atlasLimits: atlasLimits)
+    self.init(
+      launch: .spawn(argv, cwd: cwd), daemonURL: daemonURL, home: home, atlasLimits: atlasLimits)
   }
 
   convenience init(
-    launch: TerminalLaunch, daemonURL: URL? = nil,
+    launch: TerminalLaunch, daemonURL: URL? = nil, home: URL? = nil,
     atlasLimits: TerminalRenderer.AtlasLimits = .standard
   ) {
-    self.init(launch: launch, workspace: nil, daemonURL: daemonURL, atlasLimits: atlasLimits)
+    self.init(
+      launch: launch, workspace: nil, daemonURL: daemonURL, home: home, atlasLimits: atlasLimits)
   }
 
   convenience init(workspace: WorkspaceRuntime) {
-    self.init(launch: nil, workspace: workspace, daemonURL: nil, atlasLimits: .standard)
+    self.init(launch: nil, workspace: workspace, daemonURL: nil, home: nil, atlasLimits: .standard)
     workspaceObserver = workspace.observe { [weak self] _ in self?.updateWorkspaceBinding() }
     workspace.terminalEvent = { [weak self] in self?.receiveWorkspaceIO($0) }
   }
 
   private init(
-    launch: TerminalLaunch?, workspace: WorkspaceRuntime?, daemonURL: URL?,
+    launch: TerminalLaunch?, workspace: WorkspaceRuntime?, daemonURL: URL?, home: URL?,
     atlasLimits: TerminalRenderer.AtlasLimits
   ) {
     self.launch = launch
     self.workspace = workspace
     self.daemonURL = daemonURL
+    self.home = home
     self.atlasLimits = atlasLimits
     super.init(frame: .zero)
     wantsLayer = true
@@ -204,7 +208,7 @@ final class TerminalView: NSView {
           self.setMouseMode(mode)
         },
         notice: { [weak self] _, notice in self?.showNotice(notice) }),
-      daemonURL: daemonURL, atlasLimits: atlasLimits
+      daemonURL: daemonURL, home: home, atlasLimits: atlasLimits
     ) { [weak self] started in
       guard let self, !self.stopped, !self.failed else { return }
       switch started {

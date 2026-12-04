@@ -25,8 +25,6 @@ private let onEvent:
     state.completed.signal()
   }
 
-// Keep tests that touch the process-wide ANYONE_HOME in this suite.
-// WelcomeStateTests does not read or change the environment.
 @Suite(.serialized)
 struct PTYSessionTests {
   @Test func swiftSpawnsPTYAndReadsFinalScreen() async throws {
@@ -39,7 +37,7 @@ struct PTYSessionTests {
       let marker = home.appendingPathComponent("pid")
       let script = #"printf 'ABCDEFGHIJKL'; printf '%s\n' "$$" > "$1"; exec /bin/sleep 30"#
       let view = TerminalView(
-        argv: ["/bin/sh", "-c", script, "sh", marker.path], daemonURL: executable,
+        argv: ["/bin/sh", "-c", script, "sh", marker.path], daemonURL: executable, home: home,
         atlasLimits: .init(initial: 36, maximum: 36))
       // Drive the same view/worker path without a window server refresh or drawable.
       view.updateSurface(
@@ -86,7 +84,7 @@ struct PTYSessionTests {
       terminal.start(
         .spawn(["/usr/bin/true"], cwd: home.path),
         size: TerminalSurfaceSize(width: 240, height: 100, scale: 1), visible: true,
-        events: try #require(events), daemonURL: executable, atlasLimits: .standard
+        events: try #require(events), daemonURL: executable, home: home, atlasLimits: .standard
       ) { _ in }
       events = nil
       let marker = home.appendingPathComponent("daemon.pid")
@@ -113,17 +111,12 @@ struct PTYSessionTests {
 
   @MainActor private func withDaemonHome(_ run: (URL) async throws -> Void) async throws {
     let home = URL(fileURLWithPath: "/tmp").appendingPathComponent("anyone-\(UUID().uuidString)")
-    let oldHome = getenv("ANYONE_HOME").map { String(cString: $0) }
-    defer {
-      if let oldHome { setenv("ANYONE_HOME", oldHome, 1) } else { unsetenv("ANYONE_HOME") }
-    }
     let result: Result<Void, any Error>
     do {
       try await Task.detached {
         try FileManager.default.createDirectory(
           at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
       }.value
-      try #require(setenv("ANYONE_HOME", home.path, 1) == 0)
       try await run(home)
       result = .success(())
     } catch {
@@ -164,7 +157,7 @@ struct PTYSessionTests {
       let script =
         #"/bin/stty raw -echo; printf 'ready'; printf '%s' "$ANYONE_SESSION_ID" > "$1"; exec /bin/cat"#
       let view = TerminalView(
-        argv: ["/bin/sh", "-c", script, "sh", marker.path], daemonURL: executable)
+        argv: ["/bin/sh", "-c", script, "sh", marker.path], daemonURL: executable, home: home)
       view.updateSurface(
         TerminalSurfaceSize(width: 240, height: 100, scale: 1), attached: true, showing: false)
       let deadline = ContinuousClock.now + .seconds(5)
@@ -180,7 +173,7 @@ struct PTYSessionTests {
       let grid = TerminalGrid(cols: 40, rows: 6)
       let (runtime, id, metrics) = try await Task.detached {
         let metrics = TerminalFonts(scale: 1).metrics
-        let runtime = try TerminalRuntime()
+        let runtime = try TerminalRuntime(home: home)
         return (runtime, try runtime.attach(token, grid: grid, metrics: metrics), metrics)
       }.value
       #expect(throws: TerminalSessionError.self) {
@@ -223,24 +216,17 @@ struct PTYSessionTests {
     let fm = FileManager.default
     let home = URL(fileURLWithPath: "/tmp").appendingPathComponent("anyone-\(UUID().uuidString)")
     try fm.createDirectory(at: home, withIntermediateDirectories: false)
-    let oldHome = getenv("ANYONE_HOME").map { String(cString: $0) }
-    defer {
-      if let oldHome {
-        setenv("ANYONE_HOME", oldHome, 1)
-      } else {
-        unsetenv("ANYONE_HOME")
-      }
-      removeDaemonHome(home)
-    }
-    try #require(setenv("ANYONE_HOME", home.path, 1) == 0)
+    defer { removeDaemonHome(home) }
     let executable = try recordingExecutable(in: home)
 
     let state = ExitContext()
     let ctx = Unmanaged.passRetained(state)
     defer { ctx.release() }
     let runtime = try #require(
-      withTerminalText(executable.path) { path in
-        anyone_runtime_new(onEvent, ctx.toOpaque(), path.ptr, path.len)
+      withTerminalText(home.path) { home in
+        withTerminalText(executable.path) { daemon in
+          anyone_runtime_new_at(home, daemon, onEvent, ctx.toOpaque())
+        }
       })
     defer { #expect(anyone_runtime_free(runtime) == UInt32(AnyoneOk.rawValue)) }
     let args = ["/bin/sh", "-c", #"printf "anyOne-%s\n" ok; exit 3"#, "/tmp"].map {
@@ -323,44 +309,49 @@ struct PTYSessionTests {
 extension PTYSessionTests {
   @Test @MainActor func workspaceOpensAndSwitchesResidentTerminalFrames() async throws {
     try await withDaemonHome { home in
-      let fixtures: Result<(URL, URL, URL, URL), any Error> = await onUtility {
+      let fixtures: Result<(URL, URL, URL), any Error> = await onUtility {
         Result {
           let daemon = try Self.recordingExecutable(in: home)
           let shell = try Self.makeExecutable(
             #"""
             #!/bin/sh
-            if [ "$#" -gt 1 ]; then
-              printf '\000anyOne-env-v1\000PATH=/usr/bin:/bin\000SHELL=%s\000HOME=%s\000GIT_CONFIG_GLOBAL=/dev/null\000GIT_CONFIG_NOSYSTEM=1\000' "$0" "${0%/*}"
-            else
-              /bin/stty raw -echo
-              printf '%s' "${PWD##*/}"
-              exec /bin/cat
-            fi
+            /bin/stty raw -echo
+            printf '%s' "${PWD##*/}"
+            exec /bin/cat
             """#, in: home, name: "fake-shell")
+          let variables = [
+            ["PATH", "/usr/bin:/bin"], ["HOME", home.path], ["SHELL", shell.path],
+            ["GIT_CONFIG_GLOBAL", "/dev/null"], ["GIT_CONFIG_NOSYSTEM", "1"],
+          ]
+          // Match env.rs's Vec<(OsString, OsString)> cache representation.
+          let cache = try JSONSerialization.data(withJSONObject: [
+            "mode": "-lc", "variables": variables.map { $0.map { ["Unix": Array($0.utf8)] } },
+          ])
+          try #require(
+            FileManager.default.createFile(
+              atPath: home.appendingPathComponent("env-cache.json").path, contents: cache,
+              attributes: [.posixPermissions: 0o600]))
           let project = home.appendingPathComponent("项目")
           let secondCWD = project.appendingPathComponent("second-directory")
           try FileManager.default.createDirectory(at: secondCWD, withIntermediateDirectories: true)
-          return (daemon, shell, project, secondCWD)
+          return (daemon, project, secondCWD)
         }
       }
-      let (daemon, shell, project, secondCWD) = try fixtures.get()
-      let previous = getenv("SHELL").map { String(cString: $0) }
-      defer {
-        if let previous { setenv("SHELL", previous, 1) } else { unsetenv("SHELL") }
-      }
-      try #require(setenv("SHELL", shell.path, 1) == 0)
-
-      let initial = try await WorkspaceRuntime.open(daemonURL: daemon)
+      let (daemon, project, secondCWD) = try fixtures.get()
+      let initial = try await WorkspaceRuntime.open(
+        home: home, daemonURL: daemon, refreshEnvironment: false)
       let endpoints: (UUID, UUID)
       do {
         do {
-          let duplicate = try await WorkspaceRuntime.open(daemonURL: daemon)
+          let duplicate = try await WorkspaceRuntime.open(
+            home: home, daemonURL: daemon, refreshEnvironment: false)
           await duplicate.shutdown()
           Issue.record("duplicate workspace must not open")
         } catch {
           #expect(error as? WorkspaceError == .alreadyRunning)
         }
-        try await until { initial.snapshot?.environmentRefresh?.ok == true }
+        try await until { initial.snapshot != nil }
+        #expect(initial.snapshot?.environmentRefresh == nil)
         let profile = try #require(initial.snapshot?.profiles.first { $0.agentKind == "shell" })
         #expect(profile.isDefault && profile.optionAsAlt == UInt32(AnyoneAltBoth.rawValue))
         let added = try await submit(.addProject(project.path), to: initial)
@@ -380,7 +371,8 @@ extension PTYSessionTests {
       }
       await initial.shutdown()
 
-      let workspace = try await WorkspaceRuntime.open(daemonURL: daemon)
+      let workspace = try await WorkspaceRuntime.open(
+        home: home, daemonURL: daemon, refreshEnvironment: false)
       let view = TerminalView(workspace: workspace)
       let (first, second) = endpoints
       let test: Result<Void, any Error>

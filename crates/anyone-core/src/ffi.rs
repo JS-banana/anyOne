@@ -289,14 +289,27 @@ pub unsafe extern "C" fn anyone_workspace_open(
     ctx: *mut std::ffi::c_void,
     out: *mut *mut AnyoneWorkspace,
 ) -> AnyoneStatus {
-    // No workspace escapes until it has opened successfully.
-    boundary(
-        AnyoneStatus::AnyoneSystemError,
-        AssertUnwindSafe(|| {
-            // SAFETY: caller lends both paths and writable storage for this call.
-            unsafe { workspace::open(home, daemon_path, callback, ctx, out) }
-        }),
-    )
+    // SAFETY: caller lends both paths and writable storage for this call.
+    unsafe { workspace::open(home, daemon_path, callback, ctx, out, true) }
+}
+
+/// Like anyone_workspace_open, but uses only the preloaded environment cache;
+/// never starts a shell for hydration. Requires a nonempty, explicit home.
+///
+/// # Safety
+/// Same pointer and callback lifetimes as anyone_workspace_open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_open_cached(
+    home: AnyoneText,
+    daemon_path: AnyoneText,
+    callback: Option<
+        unsafe extern "C" fn(ctx: *mut std::ffi::c_void, event: *const AnyoneWorkspaceEvent),
+    >,
+    ctx: *mut std::ffi::c_void,
+    out: *mut *mut AnyoneWorkspace,
+) -> AnyoneStatus {
+    // SAFETY: caller lends both paths and writable storage for this call.
+    unsafe { workspace::open(home, daemon_path, callback, ctx, out, false) }
 }
 
 /// Disconnects and joins both workers without closing any daemon session.

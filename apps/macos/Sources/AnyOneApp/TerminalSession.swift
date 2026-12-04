@@ -156,13 +156,15 @@ final class TerminalRuntime: @unchecked Sendable {
     workspaceOwner = workspace
   }
 
-  init(events: TerminalEvents = TerminalEvents(), daemonURL: URL? = nil) throws {
+  init(events: TerminalEvents = TerminalEvents(), daemonURL: URL? = nil, home: URL? = nil) throws {
     self.events = events
     workspaceOwner = nil
     let executable = daemonURL ?? Bundle.main.url(forAuxiliaryExecutable: "anyoned")
-    let handle = withTerminalText(executable?.path ?? "") { path in
-      anyone_runtime_new(
-        onTerminalEvent, Unmanaged.passUnretained(events).toOpaque(), path.ptr, path.len)
+    let handle = withTerminalText(home?.path ?? "") { home in
+      withTerminalText(executable?.path ?? "") { daemon in
+        anyone_runtime_new_at(
+          home, daemon, onTerminalEvent, Unmanaged.passUnretained(events).toOpaque())
+      }
     }
     guard let raw = handle else { throw TerminalSessionError.runtime }
     self.raw = raw

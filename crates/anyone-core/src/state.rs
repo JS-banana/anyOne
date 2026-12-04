@@ -88,8 +88,7 @@ pub enum Outcome {
 }
 
 type Events = dyn for<'a> Fn(Event<'a>) + Send + Sync;
-pub(crate) type Hydrate =
-    dyn FnOnce(&Path, &dyn Fn() -> bool) -> Result<env::Hydrated, env::Error> + Send;
+type Hydrate = dyn FnOnce(&Path, &dyn Fn() -> bool) -> Result<env::Hydrated, env::Error> + Send;
 
 enum Message {
     RuntimeFailed,
