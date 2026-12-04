@@ -12,7 +12,9 @@ final class TerminalView: NSView {
   private var focusRevision: UInt64 = 0
   private var focusFailed = false
   var onFocusFailure: ((UUID, WorkspaceError) -> Void)?
-  var onWorkspaceNotice: ((TerminalNotice) -> Void)?
+  var onWorkspaceStatusChanged: (() -> Void)?
+  private(set) var sessionNotice: TerminalNotice?
+  private(set) var workspaceFailure: String?
   private var workspaceVisible: UUID?
   private var boundCoreID: UInt64?
   private(set) var bindingRevision: UInt64 = 0
@@ -61,6 +63,7 @@ final class TerminalView: NSView {
   var acceptsWrites: Bool {
     !disconnected && !stopped && !failed && (workspace == nil || inputSession != nil)
   }
+  var hasUsableWorkspaceBinding: Bool { inputSession != nil && acceptsWrites }
   private let pasteQueue = DispatchQueue(
     label: "anyone.paste", qos: .utility, autoreleaseFrequency: .workItem)
   private var pendingInput = 0
@@ -235,11 +238,7 @@ final class TerminalView: NSView {
         self.metalLayer.device = device
         self.finishBinding(input, revision: revision)
       case .failure(let error):
-        if self.onWorkspaceNotice != nil {
-          self.showNotice(.runtimeFailed)
-        } else {
-          self.showError((error as? TerminalSessionError)?.attachMessage ?? "无法启动或渲染终端")
-        }
+        self.showError((error as? TerminalSessionError)?.attachMessage ?? "无法启动或渲染终端")
       }
     }
   }
@@ -248,7 +247,11 @@ final class TerminalView: NSView {
   /// a snapshot supplies a core ID. This view owns the one visible terminal.
   func bind(to uuid: UUID?) {
     guard let workspace, !stopped, !failed else { return }
-    if focusFailed || workspaceSelection != uuid { clearNoticeLabel() }
+    if workspaceSelection != uuid {
+      setSessionNotice(nil)
+    } else if focusFailed {
+      clearNoticeLabel()
+    }
     workspaceSelection = uuid
     focusFailed = false
     focusRevision &+= 1
@@ -262,7 +265,7 @@ final class TerminalView: NSView {
       else { return }
       self.focusFailed = true
       self.updateWorkspaceBinding()
-      if self.onWorkspaceNotice == nil {
+      if self.onWorkspaceStatusChanged == nil {
         self.setNoticeLabel(Self.focusErrorMessage(error))
       }
       self.onFocusFailure?(uuid, error)
@@ -290,15 +293,12 @@ final class TerminalView: NSView {
     }
     guard coreID != boundCoreID else { return }
     frameCover?.isHidden = false
-    if acceptsWrites {
-      for key in pressedKeys.values { sendInput(.key(key.released())) }
-      if inputFocused { sendInput(.focus(false)) }
-    }
+    releaseTerminalFocus(reportBlur: inputFocused)
     stopInput()
     cursor = nil
-    disconnected = session?.displaced ?? false
-    clearNoticeLabel()
-    if disconnected { presentNotice(.detached) }
+    let displaced = session?.displaced == true
+    disconnected = displaced || (coreID == nil && sessionNotice == .disconnected)
+    if displaced { setSessionNotice(.detached) }
     optionAsAlt = session?.optionAsAlt ?? UInt32(AnyoneAltBoth.rawValue)
     boundCoreID = coreID
     bindingRevision &+= 1
@@ -321,6 +321,7 @@ final class TerminalView: NSView {
       setMouseMode(workspace.mouseModes[input.id] ?? TerminalMouseMode())
     }
     ready = true
+    if !disconnected { setSessionNotice(nil) }
     wake(force: true)
     drawWorkspaceFirstFrame()
   }
@@ -462,35 +463,43 @@ final class TerminalView: NSView {
   }
 
   func showNotice(_ notice: TerminalNotice) {
-    guard !stopped else { return }
-    if notice == .disconnected || notice == .detached {
-      guard !failed else { return }
+    guard !stopped, !failed else { return }
+    switch notice {
+    case .disconnected, .detached:
       disconnected = true
       resetInputState()
-      presentNotice(notice)
-    } else if onWorkspaceNotice != nil {
-      presentNotice(notice)
-      showError(notice.rawValue, showLabel: false)
-    } else {
+      setSessionNotice(notice)
+    case .runtimeFailed:
+      showError(workspace != nil ? "终端引擎出错" : notice.rawValue)
+    case .daemonIncompatible:
       showError(notice.rawValue)
     }
   }
 
-  private func presentNotice(_ notice: TerminalNotice) {
-    if let onWorkspaceNotice {
-      onWorkspaceNotice(notice)
-    } else {
+  private func setSessionNotice(_ notice: TerminalNotice?) {
+    let changed = sessionNotice != notice
+    sessionNotice = notice
+    if let onWorkspaceStatusChanged {
+      if changed { onWorkspaceStatusChanged() }
+    } else if let notice {
       setNoticeLabel(notice.rawValue)
+    } else {
+      clearNoticeLabel()
     }
   }
 
-  private func showError(
-    _ message: String = "无法启动或渲染终端", showLabel: Bool = true
-  ) {
-    guard !stopped else { return }
-    if showLabel { setNoticeLabel(message) }
-    guard !failed else { return }
+  private func showError(_ message: String = "无法启动或渲染终端") {
+    guard !stopped, !failed else { return }
     failed = true
+    frameCover?.isHidden = false
+    if workspace != nil {
+      workspaceFailure = "\(message)。请退出并重新打开 anyOne。"
+    }
+    if let onWorkspaceStatusChanged {
+      onWorkspaceStatusChanged()
+    } else {
+      setNoticeLabel(workspaceFailure ?? message)
+    }
     if let old = workspaceVisible { workspace?.submit(.setVisible(old, false)) }
     workspaceVisible = nil
     stopInput()
@@ -552,7 +561,32 @@ final class TerminalView: NSView {
         self.enqueueInput { input.send(event) }
       }
     }
-    if inputFocused, acceptsWrites { sendInput(.focus(true)) }
+    if inputFocused { reportTerminalFocus() }
+  }
+
+  func reportTerminalFocus() {
+    guard acceptsWrites else { return }
+    if workspace != nil, let input = inputSession {
+      enqueueInput { input.send(.focus(true)) }
+    } else {
+      sendInput(.focus(true))
+    }
+  }
+
+  func releaseTerminalFocus(reportBlur: Bool) {
+    guard !pressedKeys.isEmpty || reportBlur else { return }
+    let releases = pressedKeys.values.map { TerminalInputEvent.key($0.released()) }
+    if workspace != nil {
+      guard acceptsWrites, let input = inputSession else { return }
+      // Capture the outgoing handle before rebinding installs the new one.
+      enqueueInput {
+        for event in releases { input.send(event) }
+        if reportBlur { input.send(.focus(false)) }
+      }
+    } else {
+      for event in releases { sendInput(event) }
+      if reportBlur, acceptsWrites { sendInput(.focus(false)) }
+    }
   }
 
   private func stopInput() {

@@ -44,6 +44,16 @@ enum WorkspacePresentation {
 
   static func canClose(_ lifecycle: UInt32) -> Bool { lifecycle != AnyoneClosing.rawValue }
 
+  static func isExited(_ session: WorkspaceSnapshot.Session) -> Bool {
+    session.lifecycle == AnyoneExited.rawValue
+  }
+
+  static func canReattach(_ session: WorkspaceSnapshot.Session) -> Bool {
+    !session.displaced
+      && (session.lifecycle == AnyoneLive.rawValue
+        || (isExited(session) && session.lastError == nil))
+  }
+
   struct Banner: Equatable {
     let text: String
     var canClose = false
@@ -54,17 +64,10 @@ enum WorkspacePresentation {
     notice: TerminalNotice? = nil
   ) -> Banner? {
     guard let session else { return nil }
-    let exited = session.lifecycle == AnyoneExited.rawValue
+    let exited = isExited(session)
     if let error = session.lastError, !error.isEmpty {
       return Banner(text: error, canClose: exited)
     }
-    if session.displaced || notice == .detached {
-      return Banner(text: TerminalNotice.detached.rawValue, canClose: exited)
-    }
-    if session.lifecycle == AnyoneDormant.rawValue {
-      return Banner(text: "守护进程重启过，这个会话需要恢复")
-    }
-    if let failure { return Banner(text: failure.message, canClose: exited) }
     if exited {
       if let signal = session.exitSignal {
         return Banner(text: "已退出 · 信号 \(signal)", canClose: true)
@@ -72,6 +75,13 @@ enum WorkspacePresentation {
       if let code = session.exitCode { return Banner(text: "已退出 · 退出码 \(code)", canClose: true) }
       return Banner(text: "会话已退出", canClose: true)
     }
+    if session.lifecycle == AnyoneDormant.rawValue {
+      return Banner(text: "守护进程重启过，这个会话需要恢复")
+    }
+    if session.displaced || notice == .detached {
+      return Banner(text: TerminalNotice.detached.rawValue)
+    }
+    if let failure { return Banner(text: failure.message) }
     if let notice { return Banner(text: notice.rawValue) }
     return nil
   }

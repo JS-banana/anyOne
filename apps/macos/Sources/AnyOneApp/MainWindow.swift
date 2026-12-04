@@ -17,12 +17,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private(set) var selectionRevision: UInt64 = 0
   private(set) var workspace: WorkspaceRuntime?
   var projectContext: Int64?
-  private var terminal: TerminalView?
+  private(set) var terminal: TerminalView?
   private let terminalPane = WorkspaceTerminalPane()
   private let welcome = NSView()
   private let sessionPrompt = NSTextField(labelWithString: "")
   private var focusFailure: WorkspaceError?
-  private var terminalNotice: TerminalNotice?
   private let addButton = NSButton(title: "添加项目", target: nil, action: nil)
   private var savesSidebar = false
   var visibleSessionIDs: [UUID] { sidebarState.content.visibleSessions }
@@ -237,10 +236,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       self.focusFailure = error
       self.updateSessionBanner()
     }
-    terminal.onWorkspaceNotice = { [weak self] notice in
-      self?.terminalNotice = notice
-      self?.updateSessionBanner()
-    }
+    terminal.onWorkspaceStatusChanged = { [weak self] in self?.updateSessionBanner() }
     _ = workspace.observe { [weak self] snapshot in self?.updateWorkspace(snapshot) }
     if let snapshot = workspace.snapshot { updateWorkspace(snapshot) }
   }
@@ -250,7 +246,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if selection != nil, selectedSession == nil {
       selection = nil
       focusFailure = nil
-      terminalNotice = nil
       terminal?.bind(to: nil)
     }
     updateWorkspacePresentation()
@@ -259,15 +254,17 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func selectSession(_ id: UUID) {
     guard let session = snapshotValue?.sessions.first(where: { $0.id == id }) else { return }
     selectionRevision &+= 1
-    if selection != id || focusFailure != nil {
+    let retry =
+      terminal?.hasUsableWorkspaceBinding == false
+      && WorkspacePresentation.canReattach(session)
+    if selection != id || focusFailure != nil || retry {
       selection = id
       projectContext = session.projectID
       focusFailure = nil
-      terminalNotice = nil
       terminal?.bind(to: id)
       updateWorkspacePresentation()
     }
-    if let terminal { window.makeFirstResponder(terminal) }
+    if let terminal, !terminal.failed { window.makeFirstResponder(terminal) }
   }
 
   func revealProject(_ id: Int64) {
@@ -290,9 +287,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func updateSessionBanner() {
-    terminalPane.show(
-      WorkspacePresentation.banner(
-        for: selectedSession, failure: focusFailure, notice: terminalNotice))
+    let session = selectedSession
+    let banner =
+      if let failure = terminal?.workspaceFailure {
+        WorkspacePresentation.Banner(
+          text: failure, canClose: session.map(WorkspacePresentation.isExited) == true)
+      } else {
+        WorkspacePresentation.banner(
+          for: session, failure: focusFailure, notice: terminal?.sessionNotice)
+      }
+    terminalPane.show(banner)
   }
 
   func stop() async {

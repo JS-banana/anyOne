@@ -111,6 +111,19 @@ struct WorkspacePresentationTests {
     #expect(WorkspacePresentation.banner(for: session()) == nil)
   }
 
+  @Test func terminalLifecycleSupersedesAStaleDetachedNotice() {
+    let displaced = session(displaced: true)
+    let exited = session(lifecycle: AnyoneExited.rawValue, exitCode: 7, displaced: true)
+    let dormant = session(lifecycle: AnyoneDormant.rawValue, displaced: true)
+    #expect(WorkspacePresentation.banner(for: displaced)?.text == TerminalNotice.detached.rawValue)
+    #expect(
+      WorkspacePresentation.banner(for: exited, notice: .detached)
+        == .init(text: "已退出 · 退出码 7", canClose: true))
+    #expect(
+      WorkspacePresentation.banner(for: dormant, notice: .detached)
+        == .init(text: "守护进程重启过，这个会话需要恢复"))
+  }
+
   @Test func appShortcutsPreserveTerminalControlChords() {
     #expect(WorkspaceShortcut.action(key: "n", modifiers: .command) == .newSession)
     #expect(WorkspaceShortcut.action(key: "N", modifiers: [.command, .shift]) == .choosePreset)

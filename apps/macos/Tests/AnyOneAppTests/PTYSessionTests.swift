@@ -479,14 +479,157 @@ extension PTYSessionTests {
     }
   }
 
+  @Test @MainActor func fatalTerminalErrorCoversItsFrameAndKeepsTheWindowBanner() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(window.terminal)
+      let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
+      window.selectSession(first)
+      view.updateSurface(size, attached: true, showing: true)
+      _ = try await waitForBinding(first, view: view, workspace: workspace)
+
+      let device = try #require(MTLCreateSystemDefaultDevice())
+      let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: TerminalRenderer.pixelFormat, width: size.width, height: size.height,
+        mipmapped: false)
+      descriptor.usage = .renderTarget
+      let texture = try #require(device.makeTexture(descriptor: descriptor))
+      _ = try await firstPaint(view, texture: texture, requireText: true)
+      #expect(!view.isWorkspaceFrameCovered)
+
+      workspace.terminalEvent?(.notice(0, .runtimeFailed))
+      let error = try #require(view.workspaceFailure)
+      #expect(view.isWorkspaceFrameCovered)
+      #expect(!view.hasUsableWorkspaceBinding)
+      let content = try #require(window.window.contentView)
+      #expect(labels(in: content).contains(error))
+      #expect(!labels(in: view).contains(error))
+
+      window.selectSession(second)
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(window.selection == second)
+      #expect(workspace.snapshot?.focused == first)
+      #expect(view.isWorkspaceFrameCovered && !view.hasUsableWorkspaceBinding)
+      #expect(labels(in: content).contains(error))
+    }
+  }
+
+  @Test @MainActor func reselectingADisconnectedLiveSessionFocusesAndClearsTheNotice() async throws
+  {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(window.terminal)
+      let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
+      window.selectSession(first)
+      view.updateSurface(size, attached: true, showing: true)
+      let id = try await waitForBinding(first, view: view, workspace: workspace)
+
+      // Drive the IO notice and drop the view's binding, leaving the session live.
+      workspace.terminalEvent?(.notice(id, .disconnected))
+      view.removeFromSuperview()
+      view.updateSurface(size, attached: false, showing: false)
+      #expect(view.sessionNotice == .disconnected && view.inputSession == nil)
+      _ = try await submit(.focus(second), to: workspace)
+      #expect(workspace.snapshot?.focused == second)
+      #expect(window.selection == first)
+
+      window.selectSession(first)
+      try await until { workspace.snapshot?.focused == first }
+      #expect(view.sessionNotice == .disconnected)
+      view.updateSurface(size, attached: true, showing: true)
+      _ = try await waitForBinding(first, view: view, workspace: workspace)
+      #expect(view.hasUsableWorkspaceBinding && view.sessionNotice == nil)
+    }
+  }
+
+  @Test @MainActor func switchingQueuesKeyReleaseAndFocusForTheCorrectSessions() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(window.terminal)
+      let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
+      window.selectSession(first)
+      view.updateSurface(size, attached: true, showing: true)
+      let oldID = try await waitForBinding(first, view: view, workspace: workspace)
+      let newID = try #require(workspace.snapshot?.sessions.first { $0.id == second }?.coreID)
+      let runtime = try #require(workspace.terminalRuntime)
+      let readyText = [(oldID, project.name), (newID, cwd.lastPathComponent)]
+      let modesReady = await onUtility {
+        let deadline = ContinuousClock.now + .seconds(3)
+        repeat {
+          let ready = readyText.allSatisfy { id, marker in
+            let result = anyone_session_screen_text(runtime.raw, id)
+            defer { anyone_screen_text_free(result) }
+            let bytes = UnsafeBufferPointer(start: result.text.ptr, count: result.text.len)
+            return String(decoding: bytes, as: UTF8.self).contains(marker)
+          }
+          if ready { return true }
+          Thread.sleep(forTimeInterval: 0.005)
+        } while ContinuousClock.now < deadline
+        return false
+      }
+      try #require(modesReady)
+      view.setInputFocused(true)
+      try await until { !view.hasPendingInput }
+      let key = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+          windowNumber: 0, context: nil, characters: "a", charactersIgnoringModifiers: "a",
+          isARepeat: false, keyCode: 0))
+      view.handleKeyDown(key) { _ in }
+      #expect(!view.hasPendingInput)
+
+      window.selectSession(second)
+      #expect(view.hasPendingInput)
+      _ = try await waitForBinding(second, view: view, workspace: workspace)
+      try await until { !view.hasPendingInput }
+
+      let outgoing = URL(filePath: project.root).appending(path: "input-log")
+      let incoming = cwd.appending(path: "input-log")
+      let received = await onUtility {
+        let deadline = ContinuousClock.now + .seconds(3)
+        var old = ""
+        var new = ""
+        repeat {
+          old = (try? String(contentsOf: outgoing, encoding: .utf8)) ?? ""
+          new = (try? String(contentsOf: incoming, encoding: .utf8)) ?? ""
+          if old.contains("\u{1b}[O"), new.contains("\u{1b}[I") { break }
+          Thread.sleep(forTimeInterval: 0.005)
+        } while ContinuousClock.now < deadline
+        return (old, new)
+      }
+      #expect(received.0 == "\u{1b}[I\u{1b}[97u\u{1b}[97;1:3u\u{1b}[O")
+      #expect(received.1 == "\u{1b}[I")
+    }
+  }
+
+  @MainActor private func labels(in view: NSView) -> [String] {
+    if let field = view as? NSTextField { return [field.stringValue] }
+    return view.subviews.flatMap { labels(in: $0) }
+  }
+
+  @MainActor private func createPair(
+    _ workspace: WorkspaceRuntime, project: Int64, preset: Int64, cwd: URL
+  ) async throws -> (UUID, UUID) {
+    let first = try await submit(
+      .createSession(projectID: project, profileID: preset), to: workspace)
+    let second = try await submit(
+      .createSession(projectID: project, cwd: cwd.path, profileID: preset), to: workspace)
+    guard case .session(let a) = first, case .session(let b) = second
+    else { throw WorkspaceTestError.unexpectedOutcome }
+    return (a, b)
+  }
+
   private static func workspaceFixtures(in home: URL) throws -> (URL, URL, URL) {
     let daemon = try Self.recordingExecutable(in: home)
     let shell = try Self.makeExecutable(
       #"""
       #!/bin/sh
       /bin/stty raw -echo
-      printf '%s' "${PWD##*/}"
-      exec /bin/cat
+      printf '\033[?1004h\033[>10u%s' "${PWD##*/}"
+      exec /usr/bin/tee "$PWD/input-log"
       """#, in: home, name: "fake-shell")
     let variables = [
       ["PATH", "/usr/bin:/bin"], ["HOME", home.path], ["SHELL", shell.path],
