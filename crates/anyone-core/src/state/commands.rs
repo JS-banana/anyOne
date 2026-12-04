@@ -443,6 +443,7 @@ impl State {
                     _ => "无法启动会话".into(),
                 };
                 self.fail_launch(index, reason)?;
+                self.push_snapshot();
                 return Err(error);
             }
         };
@@ -460,6 +461,7 @@ impl State {
             self.inventory.incompatible = false;
             self.schedule_list();
         }
+        self.push_snapshot();
         Ok(Outcome::Session(uuid))
     }
 

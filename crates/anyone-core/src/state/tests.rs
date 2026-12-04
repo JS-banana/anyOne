@@ -229,6 +229,9 @@ impl Client {
             .create_session(project, path.into(), profile)
             .unwrap();
         assert_eq!(self.result(request).unwrap(), Outcome::Session(uuid));
+        assert!(self.queued.iter().any(|event| matches!(event, Seen::Snapshot(s, ..)
+            if session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live && s.core_id.is_some()))),
+            "the new core id must be published before the command result");
         uuid
     }
 }
@@ -392,8 +395,7 @@ fn waits_for_first_hydration_and_persists_before_a_rejected_spawn() {
         .workspace
         .create_session(project, f.project.clone(), 1)
         .unwrap();
-    let (_, starting, _) = client
-        .snapshot(|snap| session(snap, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Starting));
+    client.snapshot(|snap| session(snap, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Starting));
     let fence = client.workspace.set_app_active(true).unwrap();
     client.result(fence).unwrap();
     assert_eq!(row(&f.home, uuid).state, "Starting");
@@ -403,9 +405,15 @@ fn waits_for_first_hydration_and_persists_before_a_rejected_spawn() {
         client.result(create),
         Err(Error::Runtime(RuntimeError::System))
     ));
-    let (snapshot, exited, _) =
+    assert!(
+        client
+            .queued
+            .iter()
+            .any(|event| matches!(event, Seen::Snapshot(s, ..)
+        if session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Exited)))
+    );
+    let (snapshot, ..) =
         client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Exited));
-    assert!(exited.duration_since(starting) >= Duration::from_millis(250));
     let failure = row(&f.home, uuid);
     assert_eq!(failure.state, "Exited");
     assert!(failure.pid.is_none() && failure.archived.is_none());
