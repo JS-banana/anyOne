@@ -880,6 +880,15 @@ AnyoneStatus anyone_session_paste_paths_confirmed(const AnyoneRuntime *rt,
 uint64_t anyone_glyphs_reset(const AnyoneRuntime *rt, uint16_t slots_per_row, uint16_t slot_rows);
 
 /**
+ * Requests a new copy of the cells on the next successful frame, even if
+ * unchanged. Does not reset the shared atlas. Call on the render queue.
+ *
+ * # Safety
+ * Pass a live runtime or NULL; follow anyone_render_frame's serialization rules.
+ */
+AnyoneStatus anyone_session_request_frame_copy(const AnyoneRuntime *rt, uint64_t id);
+
+/**
  * Call off the main thread. Only Drawn writes cells; BufferTooSmall supplies
  * the required dimensions in out. Unchanged during a synchronized-output
  * hold supplies dimensions only. AtlasFull requires an atlas reset and retry.

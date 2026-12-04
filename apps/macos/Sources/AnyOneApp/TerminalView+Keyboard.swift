@@ -71,11 +71,12 @@ extension TerminalView {
     to pasteboard: @escaping @MainActor @Sendable () -> NSPasteboard = { .general }
   ) {
     guard let input = inputSession else { return }
+    let revision = bindingRevision
     enqueueInput { [weak self] in
       let result = input.selectionSnapshot()
       if case .success(nil) = result { return }
       DispatchQueue.main.async {
-        guard self?.inputSession != nil else { return }
+        guard let self, self.bindingRevision == revision, self.inputSession != nil else { return }
         writeTerminalSelection(result, to: pasteboard)
       }
     }

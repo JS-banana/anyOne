@@ -5,7 +5,14 @@ import os
 
 @MainActor
 final class TerminalView: NSView {
-  private let launch: TerminalLaunch
+  private let launch: TerminalLaunch?
+  private let workspace: WorkspaceRuntime?
+  private var workspaceObserver: UUID?
+  private var workspaceSelection: UUID?
+  private var workspaceVisible: UUID?
+  private var boundCoreID: UInt64?
+  private(set) var bindingRevision: UInt64 = 0
+  private var surfaceAttached = false
   private let daemonURL: URL?
   private let atlasLimits: TerminalRenderer.AtlasLimits
   private var worker: LiveTerminal?
@@ -59,11 +66,25 @@ final class TerminalView: NSView {
     self.init(launch: .spawn(argv, cwd: cwd), daemonURL: daemonURL, atlasLimits: atlasLimits)
   }
 
-  init(
+  convenience init(
     launch: TerminalLaunch, daemonURL: URL? = nil,
     atlasLimits: TerminalRenderer.AtlasLimits = .standard
   ) {
+    self.init(launch: launch, workspace: nil, daemonURL: daemonURL, atlasLimits: atlasLimits)
+  }
+
+  convenience init(workspace: WorkspaceRuntime) {
+    self.init(launch: nil, workspace: workspace, daemonURL: nil, atlasLimits: .standard)
+    workspaceObserver = workspace.observe { [weak self] _ in self?.updateWorkspaceBinding() }
+    workspace.terminalEvent = { [weak self] in self?.receiveWorkspaceIO($0) }
+  }
+
+  private init(
+    launch: TerminalLaunch?, workspace: WorkspaceRuntime?, daemonURL: URL?,
+    atlasLimits: TerminalRenderer.AtlasLimits
+  ) {
     self.launch = launch
+    self.workspace = workspace
     self.daemonURL = daemonURL
     self.atlasLimits = atlasLimits
     super.init(frame: .zero)
@@ -147,45 +168,19 @@ final class TerminalView: NSView {
 
   func updateSurface(_ size: TerminalSurfaceSize, attached: Bool, showing: Bool) {
     guard !stopped, !failed else { return }
-    guard surface != size || visible != showing || (worker == nil && attached) else { return }
+    guard surface != size || visible != showing || surfaceAttached != attached else { return }
+    surfaceAttached = attached
     surface = size
     visible = showing
     if size.width > 0, size.height > 0 {
       metalLayer.contentsScale = size.scale
       metalLayer.drawableSize = CGSize(width: size.width, height: size.height)
     }
-    if let worker {
-      worker.update(size, visible: showing)
-    } else if attached {
-      let worker = LiveTerminal()
-      self.worker = worker
-      worker.start(
-        launch, size: size, visible: showing,
-        events: TerminalEvents(
-          dirty: { [weak self] in self?.wake() },
-          mouseMode: { [weak self] _, mode in
-            guard let self, !self.stopped, !self.failed, !self.disconnected else { return }
-            self.setMouseMode(mode)
-          },
-          notice: { [weak self] _, notice in self?.showNotice(notice) }),
-        daemonURL: daemonURL, atlasLimits: atlasLimits
-      ) {
-        [weak self] started in
-        guard let self, !self.stopped, !self.failed else { return }
-        switch started {
-        case .success(let (device, input)):
-          self.metalLayer.device = device
-          self.bindInput(input)
-          self.ready = true
-          self.wake(force: true)
-        case .failure(let error):
-          if let message = (error as? TerminalSessionError)?.attachMessage {
-            self.showError(message)
-          } else {
-            self.showError()
-          }
-        }
-      }
+    worker?.update(size, visible: showing)
+    if workspace != nil {
+      updateWorkspaceBinding()
+    } else if let launch, attached, worker == nil {
+      start(launch, size: size)
     }
     if showing {
       wake(force: true)
@@ -193,6 +188,110 @@ final class TerminalView: NSView {
       timer?.invalidate()
       timer = nil
       link?.isPaused = true
+    }
+  }
+
+  private func start(_ launch: TerminalLaunch, size: TerminalSurfaceSize) {
+    let worker = LiveTerminal()
+    self.worker = worker
+    let revision = bindingRevision
+    worker.start(
+      launch, size: size, visible: visible,
+      events: TerminalEvents(
+        dirty: { [weak self] in self?.wake() },
+        mouseMode: { [weak self] _, mode in
+          guard let self, !self.stopped, !self.failed, !self.disconnected else { return }
+          self.setMouseMode(mode)
+        },
+        notice: { [weak self] _, notice in self?.showNotice(notice) }),
+      daemonURL: daemonURL, atlasLimits: atlasLimits
+    ) { [weak self] started in
+      guard let self, !self.stopped, !self.failed else { return }
+      switch started {
+      case .success(let (device, input)):
+        self.metalLayer.device = device
+        self.finishBinding(input, revision: revision)
+      case .failure(let error):
+        self.showError((error as? TerminalSessionError)?.attachMessage ?? "无法启动或渲染终端")
+      }
+    }
+  }
+
+  /// Select a workspace session. Focus requests attachment; do not bind until
+  /// a snapshot supplies a core ID. This view owns the one visible terminal.
+  func bind(to uuid: UUID?) {
+    guard let workspace, !stopped, !failed else { return }
+    if workspaceSelection != uuid {
+      workspaceSelection = uuid
+      updateWorkspaceBinding()
+    }
+    if let uuid { workspace.submit(.focus(uuid)) }
+  }
+
+  private func updateWorkspaceBinding() {
+    guard let workspace, !stopped, !failed else { return }
+    let session = workspace.snapshot?.sessions.first { $0.id == workspaceSelection }
+    let coreID = surfaceAttached ? session?.coreID : nil
+    let shown = visible && coreID != nil ? session?.id : nil
+    if workspaceVisible != shown {
+      if let old = workspaceVisible { workspace.submit(.setVisible(old, false)) }
+      if let shown { workspace.submit(.setVisible(shown, true)) }
+      workspaceVisible = shown
+    }
+    guard coreID != boundCoreID else { return }
+    if acceptsWrites {
+      for key in pressedKeys.values { sendInput(.key(key.released())) }
+      if inputFocused { sendInput(.focus(false)) }
+    }
+    stopInput()
+    cursor = nil
+    disconnected = session?.displaced ?? false
+    errorLabel?.removeFromSuperview()
+    errorLabel = nil
+    if disconnected { setNoticeLabel(TerminalNotice.detached.rawValue) }
+    optionAsAlt = session?.optionAsAlt ?? UInt32(AnyoneAltBoth.rawValue)
+    boundCoreID = coreID
+    bindingRevision &+= 1
+    ready = false
+    link?.isPaused = true
+    if let worker {
+      let revision = bindingRevision
+      worker.rebind(to: coreID) { [weak self] input in
+        self?.finishBinding(input, revision: revision)
+      }
+    } else if let coreID, let surface, let runtime = workspace.terminalRuntime {
+      start(.workspace(runtime, coreID), size: surface)
+    }
+  }
+
+  private func finishBinding(_ input: TerminalInputSession?, revision: UInt64) {
+    guard !stopped, !failed, revision == bindingRevision, let input else { return }
+    bindInput(input)
+    if let workspace, !disconnected {
+      setMouseMode(workspace.mouseModes[input.id] ?? TerminalMouseMode())
+    }
+    ready = true
+    wake(force: true)
+    drawWorkspaceFirstFrame()
+  }
+
+  private func drawWorkspaceFirstFrame() {
+    // Don't add a full refresh interval to the switch. This only requests
+    // encoding; it doesn't bypass the drawable/presentation clock.
+    if workspace != nil, window != nil, ready, visible, forceFrame, !rendering {
+      link?.isPaused = true
+      requestFrame()
+    }
+  }
+
+  private func receiveWorkspaceIO(_ event: WorkspaceIO.Event) {
+    guard !stopped, !failed else { return }
+    switch event {
+    case .dirty: wake()
+    case .mouseMode(let id, let mode):
+      if id == boundCoreID && !disconnected { setMouseMode(mode) }
+    case .notice(let id, let notice):
+      if id == boundCoreID || notice == .runtimeFailed { showNotice(notice) }
     }
   }
 
@@ -214,21 +313,44 @@ final class TerminalView: NSView {
     requestFrame()
   }
 
-  func requestFrame(surface: (@Sendable () -> TerminalRenderer.Surface?)? = nil) {
-    guard ready, visible, !rendering, !failed, !stopped, let worker else { return }
+  func requestFrame(
+    completed: (@MainActor @Sendable (TerminalRenderer.Outcome?) -> Void)? = nil,
+    surface: (@Sendable () -> TerminalRenderer.Surface?)? = nil
+  ) {
+    guard ready, visible, !rendering, !failed, !stopped, let worker else {
+      completed?(nil)
+      return
+    }
     rendering = true
     wantsFrame = false
     let force = forceFrame
     forceFrame = false
     let phase = Int(CACurrentMediaTime() / Self.blinkHalfPeriod)
     let source = DrawableSource(layer: metalLayer)
+    let revision = bindingRevision
     worker.draw(
       surface: surface ?? { source.acquire() }, focused: inputFocused,
       blinkPhase: phase % 2 == 0, suppressCursor: hasMarkedText(), force: force
     ) {
       [weak self] result in
-      self?.didDraw(result, phase: phase)
+      guard let self else {
+        completed?(nil)
+        return
+      }
+      if revision == self.bindingRevision {
+        self.didDraw(result, phase: phase)
+        completed?(result)
+      } else {
+        completed?(nil)
+        self.rendering = false
+        self.wake()
+        self.drawWorkspaceFirstFrame()
+      }
     }
+  }
+
+  func renderIdentity() async -> (ObjectIdentifier, UInt64)? {
+    await worker?.renderIdentity()
   }
 
   private func didDraw(_ result: TerminalRenderer.Outcome?, phase: Int) {
@@ -293,6 +415,8 @@ final class TerminalView: NSView {
     setNoticeLabel(message)
     guard !failed else { return }
     failed = true
+    if let old = workspaceVisible { workspace?.submit(.setVisible(old, false)) }
+    workspaceVisible = nil
     stopInput()
     stopCallbacks()
     if let worker {
@@ -320,6 +444,11 @@ final class TerminalView: NSView {
 
   func stop(done: @escaping @MainActor @Sendable () -> Void) {
     stopped = true
+    if let workspace {
+      if let old = workspaceVisible { workspace.submit(.setVisible(old, false)) }
+      if let observer = workspaceObserver { workspace.removeObserver(observer) }
+      workspace.terminalEvent = nil
+    }
     stopInput()
     stopCallbacks()
     // No more sends; let any in-flight input release its handle before the

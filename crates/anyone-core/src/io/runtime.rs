@@ -594,6 +594,11 @@ impl Runtime {
             })
     }
 
+    pub(crate) fn request_frame_copy(&self, id: u64) -> Result<(), Error> {
+        self.screen(id)?.lock().unwrap().request_frame_copy();
+        Ok(())
+    }
+
     pub fn render_frame(
         &self,
         id: u64,

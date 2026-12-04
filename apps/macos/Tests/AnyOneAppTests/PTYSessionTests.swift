@@ -51,7 +51,7 @@ struct PTYSessionTests {
           pid = await Task.detached { Self.readPID(marker) }.value
         }
         if let pid {
-          view.requestFrame { nil }
+          view.requestFrame(surface: { nil })
           if view.failed && kill(pid, 0) == -1 && errno == ESRCH {
             reaped = true
             break

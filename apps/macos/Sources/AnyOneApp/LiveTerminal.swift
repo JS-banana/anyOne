@@ -31,14 +31,22 @@ final class LiveTerminal: @unchecked Sendable {
   private struct State: @unchecked Sendable {
     let runtime: TerminalRuntime
     let renderer: TerminalRenderer
-    let id: UInt64
+    var id: UInt64?
     var fonts: TerminalFonts
     var grid: TerminalGrid
     var visible: Bool
     let spawned: Bool
+    let inWorkspace: Bool
+
+    func resize() {
+      guard let id else { return }
+      let metrics = fonts.metrics
+      _ = anyone_session_resize(
+        runtime.raw, id, grid.cols, grid.rows, UInt16(metrics.width), UInt16(metrics.height))
+    }
 
     func close() {
-      if spawned { _ = anyone_session_close(runtime.raw, id) }
+      if spawned, let id { _ = anyone_session_close(runtime.raw, id) }
     }
   }
   private let queue = DispatchQueue(
@@ -74,33 +82,62 @@ final class LiveTerminal: @unchecked Sendable {
         let renderer = try TerminalRenderer(atlasLimits: atlasLimits)
         let fonts = TerminalFonts(scale: size.scale)
         let grid = size.grid(fonts.metrics)
-        let runtime = try TerminalRuntime(events: events, daemonURL: daemonURL)
-        let mayStart = self.startup.withLock {
-          guard !$0.stopping else { return false }
-          $0.runtime = runtime
-          return true
-        }
-        guard mayStart else { throw TerminalSessionError.runtime }
-        defer { self.startup.withLock { $0.runtime = nil } }
+        let runtime: TerminalRuntime
         let id: UInt64
         let spawned: Bool
-        switch launch {
-        case .spawn(let argv, let cwd):
-          id = try runtime.spawn(argv, cwd: cwd, grid: grid, metrics: fonts.metrics)
-          spawned = true
-        case .attach(let uuid):
-          id = try runtime.attach(uuid, grid: grid, metrics: fonts.metrics)
+        let inWorkspace: Bool
+        if case .workspace(let shared, let coreID) = launch {
+          runtime = shared
+          id = coreID
           spawned = false
+          inWorkspace = true
+        } else {
+          runtime = try TerminalRuntime(events: events, daemonURL: daemonURL)
+          let mayStart = self.startup.withLock {
+            guard !$0.stopping else { return false }
+            $0.runtime = runtime
+            return true
+          }
+          guard mayStart else { throw TerminalSessionError.runtime }
+          defer { self.startup.withLock { $0.runtime = nil } }
+          inWorkspace = false
+          switch launch {
+          case .spawn(let argv, let cwd):
+            id = try runtime.spawn(argv, cwd: cwd, grid: grid, metrics: fonts.metrics)
+            spawned = true
+          case .attach(let uuid):
+            id = try runtime.attach(uuid, grid: grid, metrics: fonts.metrics)
+            spawned = false
+          case .workspace: preconditionFailure("workspace runtime handled above")
+          }
+          if visible { _ = anyone_session_set_visible(runtime.raw, id, true) }
         }
-        if visible { _ = anyone_session_set_visible(runtime.raw, id, true) }
-        self.state = State(
+        let state = State(
           runtime: runtime, renderer: renderer, id: id, fonts: fonts, grid: grid,
-          visible: visible, spawned: spawned)
+          visible: visible, spawned: spawned, inWorkspace: inWorkspace)
+        if inWorkspace { state.resize() }
+        self.state = state
         ready = .success((renderer.device, TerminalInputSession(runtime: runtime, id: id)))
       } catch {
         ready = .failure(error)
       }
       DispatchQueue.main.async { done(ready) }
+    }
+  }
+
+  func rebind(
+    to id: UInt64?, done: @escaping @MainActor @Sendable (TerminalInputSession?) -> Void
+  ) {
+    queue.async {
+      guard var state = self.state else {
+        DispatchQueue.main.async { done(nil) }
+        return
+      }
+      state.id = id
+      state.resize()
+      self.state = state
+      let input = id.map { TerminalInputSession(runtime: state.runtime, id: $0) }
+      DispatchQueue.main.async { done(input) }
     }
   }
 
@@ -113,14 +150,14 @@ final class LiveTerminal: @unchecked Sendable {
         let newMetrics = state.fonts.metrics
         let grid = size.grid(newMetrics)
         if grid != state.grid || newMetrics != metrics {
-          _ = anyone_session_resize(
-            state.runtime.raw, state.id, grid.cols, grid.rows, UInt16(newMetrics.width),
-            UInt16(newMetrics.height))
           state.grid = grid
+          state.resize()
         }
       }
       if state.visible != visible {
-        _ = anyone_session_set_visible(state.runtime.raw, state.id, visible)
+        if !state.inWorkspace, let id = state.id {
+          _ = anyone_session_set_visible(state.runtime.raw, id, visible)
+        }
         state.visible = visible
       }
       self.state = state
@@ -134,11 +171,11 @@ final class LiveTerminal: @unchecked Sendable {
   ) {
     queue.async {
       let result: TerminalRenderer.Outcome?
-      if let s = self.state, s.visible {
+      if let s = self.state, s.visible, let id = s.id {
         do {
           try s.renderer.configure(runtime: s.runtime.raw, fonts: s.fonts)
           result = try s.renderer.draw(
-            runtime: s.runtime.raw, id: s.id, grid: s.grid, fonts: s.fonts,
+            runtime: s.runtime.raw, id: id, grid: s.grid, fonts: s.fonts,
             focused: focused, blinkPhase: blinkPhase, suppressCursor: suppressCursor,
             force: force, surface: surface)
         } catch {
@@ -148,6 +185,15 @@ final class LiveTerminal: @unchecked Sendable {
         result = .idle(blinking: false)
       }
       DispatchQueue.main.async { done(result) }
+    }
+  }
+
+  func renderIdentity() async -> (ObjectIdentifier, UInt64)? {
+    await withCheckedContinuation { done in
+      queue.async {
+        done.resume(
+          returning: self.state.map { (ObjectIdentifier($0.renderer), $0.renderer.generation) })
+      }
     }
   }
 

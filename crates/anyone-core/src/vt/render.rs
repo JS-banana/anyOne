@@ -332,6 +332,7 @@ pub(super) struct Render {
     cache: Vec<AnyoneRenderCell>,
     scratch: Vec<u8>,
     last: Option<FrameKey>,
+    copy_next: bool,
     glyphs: Arc<FrameGlyphs>,
 }
 
@@ -348,6 +349,7 @@ impl Render {
             cache: Vec::new(),
             scratch: Vec::new(),
             last: None,
+            copy_next: false,
             glyphs: Arc::default(),
         };
         // SAFETY: outputs are exclusive; the allocator is NULL (default)
@@ -436,7 +438,7 @@ impl Render {
         out.background = key.bg;
         out.selection_background = SELECTION_BACKGROUND;
         out.generation = key.generation;
-        if dirty == 0 && last == Some(key) {
+        if dirty == 0 && last == Some(key) && !self.copy_next {
             self.last = last;
             return Ok(AnyoneUnchanged);
         }
@@ -524,6 +526,7 @@ impl Render {
             ptr::copy_nonoverlapping(self.cache.as_ptr(), cells.as_mut_ptr().cast(), count);
         }
         self.last = Some(key);
+        self.copy_next = false;
         // Publish only on success. The previous consumer has released its
         // runtime-wide guard before this call, so the vectors can be reused.
         if atlas.pending.is_empty() {
@@ -667,6 +670,12 @@ impl Terminal {
             // this temporary state consumes terminal dirt. Keep no grid or
             // iterator allocations resident for sessions never rendered.
             RenderState::new(ptr::null())?.cursor(terminal)
+        }
+    }
+
+    pub(crate) fn request_frame_copy(&mut self) {
+        if let Some(render) = &mut self.render {
+            render.copy_next = true;
         }
     }
 

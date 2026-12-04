@@ -1,4 +1,4 @@
-use super::{AnyoneRuntime, boundary, runtime};
+use super::{AnyoneRuntime, AnyoneStatus, boundary, result_status, runtime};
 use std::{mem, slice};
 
 pub use crate::vt::{
@@ -23,6 +23,22 @@ pub unsafe extern "C" fn anyone_glyphs_reset(
     boundary(0, || {
         // SAFETY: caller keeps the runtime live.
         unsafe { runtime(rt) }.map_or(0, |rt| rt.reset_glyphs(slots_per_row, slot_rows))
+    })
+}
+
+/// Requests a new copy of the cells on the next successful frame, even if
+/// unchanged. Does not reset the shared atlas. Call on the render queue.
+///
+/// # Safety
+/// Pass a live runtime or NULL; follow anyone_render_frame's serialization rules.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_request_frame_copy(
+    rt: *const AnyoneRuntime,
+    id: u64,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: caller keeps the runtime live and issues this on its render queue.
+        result_status(unsafe { runtime(rt) }.and_then(|rt| rt.request_frame_copy(id)))
     })
 }
 

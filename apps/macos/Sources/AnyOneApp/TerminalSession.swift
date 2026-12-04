@@ -12,6 +12,7 @@ enum TerminalNotice: String, Sendable {
 enum TerminalLaunch: Sendable {
   case spawn([String], cwd: String?)
   case attach(String)
+  case workspace(TerminalRuntime, UInt64)
 }
 
 struct DaemonSessionInfo: Encodable, Sendable {
