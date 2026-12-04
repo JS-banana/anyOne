@@ -11,6 +11,7 @@ pub struct WorkspaceSnapshot {
     pub running_count: usize,
     pub focused: Option<Uuid>,
     pub app_active: bool,
+    pub environment_refresh: Option<(bool, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +121,7 @@ impl State {
             running_count,
             focused: self.focused,
             app_active: self.app_active,
+            environment_refresh: self.environment_refresh,
         }));
         self.push.last = Some(Instant::now());
     }

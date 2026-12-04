@@ -139,7 +139,7 @@ struct PTYSessionTests {
     ] {
       let view = TerminalView(argv: ["/usr/bin/true"])
       await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-        let events = TerminalEvents(notice: { notice in
+        let events = TerminalEvents(notice: { _, notice in
           view.showNotice(notice)
           done.resume()
         })

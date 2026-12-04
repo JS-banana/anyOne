@@ -152,6 +152,9 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         has_focused: snapshot.focused.is_some(),
         focused: snapshot.focused.map(Into::into).unwrap_or_default(),
         app_active: snapshot.app_active,
+        environment_refresh_finished: snapshot.environment_refresh.is_some(),
+        environment_refresh_ok: snapshot.environment_refresh.is_some_and(|(ok, _)| ok),
+        environment_refresh_ms: snapshot.environment_refresh.map_or(0, |(_, ms)| ms),
     });
 }
 

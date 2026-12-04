@@ -97,6 +97,7 @@ pub(super) struct State {
     pub focused: Option<Uuid>,
     pub app_active: bool,
     pub hydrated: Option<env::Hydrated>,
+    pub environment_refresh: Option<(bool, u64)>,
     hydration: Option<JoinHandle<()>>,
     awaiting_hydration: VecDeque<(CommandId, Uuid)>,
     pub git_thread: Option<(GitJob, JoinHandle<()>)>,
@@ -122,6 +123,7 @@ impl State {
             home,
             events,
             hydrated,
+            environment_refresh: None,
             hydration: None,
             awaiting_hydration: VecDeque::new(),
             projects: model.projects,
@@ -149,13 +151,18 @@ impl State {
         match thread::Builder::new()
             .name("anyone-env".into())
             .spawn(move || {
+                let start = Instant::now();
                 let result = io::utility_qos()
                     .ok()
                     .and_then(|()| hydrate(&home, &|| mailbox.is_stopped()).ok());
-                let _ = mailbox.send(Message::Hydrated(result.map(Box::new)));
+                let ms = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+                let _ = mailbox.send(Message::Hydrated(result.map(Box::new), ms));
             }) {
             Ok(thread) => self.hydration = Some(thread),
-            Err(error) => self.warn(error.into()),
+            Err(error) => {
+                self.environment_refresh = Some((false, 0));
+                self.warn(error.into());
+            }
         }
     }
 
@@ -216,7 +223,9 @@ impl State {
                         self.complete(request, result);
                     }
                 }
-                Message::Hydrated(result) => {
+                Message::Hydrated(result, ms) => {
+                    self.environment_refresh = Some((result.is_some(), ms));
+                    self.push.pending = true;
                     if let Some(thread) = self.hydration.take() {
                         let _ = thread.join();
                     }

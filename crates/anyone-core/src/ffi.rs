@@ -221,6 +221,10 @@ pub struct AnyoneWorkspaceSnapshot {
     pub has_focused: bool,
     pub focused: AnyoneUuid,
     pub app_active: bool,
+    /// Completion of the initial environment refresh (for startup status only).
+    pub environment_refresh_finished: bool,
+    pub environment_refresh_ok: bool,
+    pub environment_refresh_ms: u64,
 }
 
 #[repr(u32)]

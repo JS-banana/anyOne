@@ -389,6 +389,12 @@ typedef struct {
   bool has_focused;
   AnyoneUuid focused;
   bool app_active;
+  /**
+   * Completion of the initial environment refresh (for startup status only).
+   */
+  bool environment_refresh_finished;
+  bool environment_refresh_ok;
+  uint64_t environment_refresh_ms;
 } AnyoneWorkspaceSnapshot;
 
 /**

@@ -163,11 +163,11 @@ final class TerminalView: NSView {
         launch, size: size, visible: showing,
         events: TerminalEvents(
           dirty: { [weak self] in self?.wake() },
-          mouseMode: { [weak self] mode in
+          mouseMode: { [weak self] _, mode in
             guard let self, !self.stopped, !self.failed, !self.disconnected else { return }
             self.setMouseMode(mode)
           },
-          notice: { [weak self] in self?.showNotice($0) }),
+          notice: { [weak self] _, notice in self?.showNotice(notice) }),
         daemonURL: daemonURL, atlasLimits: atlasLimits
       ) {
         [weak self] started in

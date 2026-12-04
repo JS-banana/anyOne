@@ -97,7 +97,7 @@ enum Message {
     Summary(u64, Box<Summary>),
     Command(CommandId, Action),
     Launch(CommandId, Uuid),
-    Hydrated(Option<Box<env::Hydrated>>),
+    Hydrated(Option<Box<env::Hydrated>>, u64),
     ProjectResolved(Result<git::ProjectIdentity, Error>),
     Sessions(Result<Vec<anyoned::protocol::Session>, RuntimeError>),
     Remote(io::RemoteEvent),

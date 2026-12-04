@@ -60,14 +60,14 @@ final class TerminalEvents: Sendable {
   private let state = OSAllocatedUnfairLock(initialState: State())
   private let exited = DispatchSemaphore(value: 0)
   private let dirty: (@MainActor @Sendable () -> Void)?
-  private let mouseMode: (@MainActor @Sendable (TerminalMouseMode) -> Void)?
-  private let notice: (@MainActor @Sendable (TerminalNotice) -> Void)?
+  private let mouseMode: (@MainActor @Sendable (UInt64, TerminalMouseMode) -> Void)?
+  private let notice: (@MainActor @Sendable (UInt64, TerminalNotice) -> Void)?
   private let sessions: (@Sendable (Result<[DaemonSessionInfo], TerminalSessionError>) -> Void)?
 
   init(
     dirty: (@MainActor @Sendable () -> Void)? = nil,
-    mouseMode: (@MainActor @Sendable (TerminalMouseMode) -> Void)? = nil,
-    notice: (@MainActor @Sendable (TerminalNotice) -> Void)? = nil,
+    mouseMode: (@MainActor @Sendable (UInt64, TerminalMouseMode) -> Void)? = nil,
+    notice: (@MainActor @Sendable (UInt64, TerminalNotice) -> Void)? = nil,
     sessions: (@Sendable (Result<[DaemonSessionInfo], TerminalSessionError>) -> Void)? = nil
   ) {
     self.dirty = dirty
@@ -77,9 +77,10 @@ final class TerminalEvents: Sendable {
   }
 
   func receive(_ event: AnyoneEvent) {
+    let id = event.id
     if event.kind == UInt32(AnyoneRuntimeFailed.rawValue) {
       sessions?(.failure(.runtime))
-      if let notice { DispatchQueue.main.async { notice(.runtimeFailed) } }
+      if let notice { DispatchQueue.main.async { notice(id, .runtimeFailed) } }
     } else if event.kind == UInt32(AnyoneSessions.rawValue), let sessions {
       if event.sessions_status == UInt32(AnyoneOk.rawValue) {
         let copied = UnsafeBufferPointer(start: event.sessions, count: event.sessions_count)
@@ -89,16 +90,16 @@ final class TerminalEvents: Sendable {
         sessions(.failure(.list(event.sessions_status)))
       }
     } else if event.kind == UInt32(AnyoneDetached.rawValue), let notice {
-      DispatchQueue.main.async { notice(.detached) }
+      DispatchQueue.main.async { notice(id, .detached) }
     } else if event.kind == UInt32(AnyoneDaemonVersionMismatch.rawValue), let notice {
-      DispatchQueue.main.async { notice(.daemonIncompatible) }
+      DispatchQueue.main.async { notice(id, .daemonIncompatible) }
     } else if event.kind == UInt32(AnyoneSummary.rawValue),
       event.exit_kind == UInt32(AnyoneExitUnknown.rawValue), let notice
     {
-      DispatchQueue.main.async { notice(.disconnected) }
+      DispatchQueue.main.async { notice(id, .disconnected) }
     } else if event.kind == UInt32(AnyoneMouseMode.rawValue), let mouseMode {
       let mode = TerminalMouseMode(reporting: event.mouse_reporting, motion: event.mouse_motion)
-      DispatchQueue.main.async { mouseMode(mode) }
+      DispatchQueue.main.async { mouseMode(id, mode) }
     } else if event.kind == UInt32(AnyoneDirty.rawValue), let dirty {
       let schedule = state.withLock {
         guard !$0.wakeScheduled else { return false }
@@ -146,9 +147,17 @@ final class TerminalRuntime: @unchecked Sendable {
 
   let raw: OpaquePointer
   let events: TerminalEvents
+  private let workspaceOwner: WorkspaceHandle?
+
+  init(borrowing raw: OpaquePointer, workspace: WorkspaceHandle) {
+    self.raw = raw
+    events = workspace.events.io
+    workspaceOwner = workspace
+  }
 
   init(events: TerminalEvents = TerminalEvents(), daemonURL: URL? = nil) throws {
     self.events = events
+    workspaceOwner = nil
     let executable = daemonURL ?? Bundle.main.url(forAuxiliaryExecutable: "anyoned")
     let handle = withTerminalText(executable?.path ?? "") { path in
       anyone_runtime_new(
@@ -159,6 +168,7 @@ final class TerminalRuntime: @unchecked Sendable {
   }
 
   deinit {
+    guard workspaceOwner == nil else { return }
     let release = Release(raw: raw, events: events)
     if Thread.isMainThread {
       DispatchQueue.global(qos: .utility).async { release.run() }
