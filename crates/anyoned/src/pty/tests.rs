@@ -1,59 +1,202 @@
 use super::*;
 
+use crate::{close_fixture, process_load};
+
+fn shell(script: &str, cwd: &Path) -> Pty {
+    let command =
+        SpawnCommand::prepare(&["/bin/sh".into(), "-c".into(), script.into()], cwd).unwrap();
+    Pty::spawn(
+        command,
+        Size {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
+        &[],
+    )
+    .unwrap()
+}
+
+fn eventually<T>(mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "test process did not reach the expected state"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn assert_pid_gone(pid: libc::pid_t) {
+    eventually(|| {
+        // SAFETY: signal zero only checks the recorded test PID.
+        let rc = unsafe { libc::kill(pid, 0) };
+        (rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)).then_some(())
+    });
+}
+
+#[test]
+fn emergency_drop_kills_detached_children() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let listener = close_fixture::Listener::new(home.path());
+    let script = close_fixture::script(
+        r#"
+        POSIX::setsid() >= 0 or die "setsid: $!";
+        $SIG{HUP} = $SIG{TERM} = "IGNORE";
+        print $bus "READY $$\n";
+        idle($bus);
+    "#,
+        "wait",
+    );
+    let pty = shell(&script, home.path());
+    let root = pty.pid();
+    let mut child = listener.accept();
+    let pid = child.ready();
+    // No close request has taken a snapshot before this emergency drop.
+    drop(pty);
+    assert_eq!(child.event(), "");
+    assert_pid_gone(root);
+    assert_pid_gone(pid);
+}
+
+#[test]
+fn initial_snapshot_retries_before_delivering_hup() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let listener = close_fixture::Listener::new(home.path());
+    let mut pty = shell(
+        &close_fixture::script(
+            r#"
+            POSIX::setsid() >= 0 or die "setsid: $!";
+            $SIG{HUP} = sub { print $bus "HUP\n"; exit 0 };
+            print $bus "READY $$\n";
+            idle($bus);
+            "#,
+            "wait",
+        ),
+        home.path(),
+    );
+    let mut worker = listener.accept();
+    let pid = worker.ready();
+    let root = pty.pid();
+    pty.failed_scans = 1;
+    let mut closing = Closing::start(&mut pty, Instant::now(), CLOSE_GRACE);
+    assert_eq!(closing.signal, 0);
+    assert!(!child_waitable(root).unwrap());
+    assert!(pty.descendants.is_none());
+    let due = closing.due();
+    assert!(closing.advance(&mut pty, due, CLOSE_GRACE).is_some());
+    assert_eq!(closing.signal, libc::SIGHUP);
+    assert_eq!(pty.descendants.as_ref().unwrap().records_len(), 1);
+    assert_eq!(worker.event(), "HUP");
+    eventually(|| pty.reap());
+    assert_pid_gone(root);
+    assert_pid_gone(pid);
+}
+
+#[test]
+fn initial_snapshot_timeout_logs_incomplete_cleanup_once() {
+    let mut pty = shell("IFS= read -r line", Path::new("/tmp"));
+    pty.failed_scans = usize::MAX;
+    let mut closing = Closing::start(&mut pty, Instant::now(), CLOSE_GRACE);
+    assert_eq!(closing.signal, 0);
+    let deadline = closing.deadline;
+    assert!(closing.advance(&mut pty, deadline, CLOSE_GRACE).is_some());
+    assert_eq!(closing.signal, libc::SIGHUP);
+    let mut notices = Vec::new();
+    pty.report_close_issues(|message| notices.push(message));
+    assert!(notices.contains(&"PTY initial process scan timed out; cleanup may be incomplete"));
+    pty.report_close_issues(|_| panic!("notice was already reported"));
+}
+
+#[test]
+#[ignore = "release benchmark: libproc scan latency near 1000 system processes"]
+fn measure_descendant_scan_latency() {
+    let _load = process_load::Load::reach(950);
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let listener = close_fixture::Listener::new(home.path());
+    let script = close_fixture::script(process_load::WORKER_TREE, "wait");
+    let pty = shell(&script, home.path());
+    let root = pty.pid();
+    let mut worker = listener.accept();
+    let pid = worker.ready();
+
+    let mut initial = Vec::new();
+    let mut refresh = Vec::new();
+    let mut system_count = 0..=0;
+    for _ in 0..200 {
+        let mut descendants = Descendants::default();
+        let start = Instant::now();
+        let first = descendants.refresh(root, Some(root), None).unwrap();
+        initial.push(start.elapsed());
+        let start = Instant::now();
+        let next = descendants.refresh(root, Some(root), None).unwrap();
+        refresh.push(start.elapsed());
+        let min = if *system_count.start() == 0 {
+            first.min(next)
+        } else {
+            first.min(next).min(*system_count.start())
+        };
+        system_count = min..=first.max(next).max(*system_count.end());
+        assert_eq!(descendants.records_len(), 48);
+    }
+    for (name, mut samples) in [("initial", initial), ("refresh", refresh)] {
+        samples.sort_unstable();
+        eprintln!(
+            "{name} scan, {system_count:?} system processes, 48 descendants, 200 samples: median {:?}, p95 {:?}, max {:?}",
+            (samples[99] + samples[100]) / 2,
+            samples[189],
+            samples[199]
+        );
+    }
+    drop(pty);
+    assert_eq!(worker.event(), "");
+    assert_pid_gone(root);
+    assert_pid_gone(pid);
+}
+
 #[test]
 fn close_escalates_even_after_root_exits() {
-    // This program inherits ignored HUP and TERM in the same process group.
-    // The first run keeps the leader alive; the second leaves only the
-    // grandchild and verifies that reaping the leader does not end cleanup.
     for keep_leader in [true, false] {
-        let script = if keep_leader {
-            "trap '' HUP TERM; /bin/sleep 8 & printf 'ready\\n'; wait"
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let listener = close_fixture::Listener::new(home.path());
+        let root_script = if keep_leader {
+            "wait"
         } else {
-            "trap '' HUP TERM; /bin/sleep 8 & printf 'ready\\n'; exit 17"
+            "IFS= read -r line; exit 17"
         };
-        let command = SpawnCommand::prepare(
-            &["/bin/sh".into(), "-c".into(), script.into()],
-            Path::new("/tmp"),
-        )
-        .unwrap();
-        let mut pty = Pty::spawn(
-            command,
-            Size {
-                cols: 80,
-                rows: 24,
-                cell_w: 8,
-                cell_h: 16,
-            },
-            &[],
-        )
-        .unwrap();
-        let master = pty.master().unwrap();
+        let script = close_fixture::script(
+            r#"
+            $SIG{HUP} = $SIG{TERM} = "IGNORE";
+            print $bus "READY $$\n";
+            idle($bus);
+        "#,
+            root_script,
+        );
+        let script = if keep_leader {
+            format!("trap '' HUP TERM\n{script}")
+        } else {
+            script
+        };
+        let mut pty = shell(&script, home.path());
         let pgid = pty.pid();
-        let timeout = Instant::now() + Duration::from_secs(3);
-        let mut out = Vec::new();
-        while !out.windows(5).any(|bytes| bytes == b"ready") {
-            let mut buf = [0u8; 32];
-            // SAFETY: live nonblocking master and writable local buffer.
-            let n = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                out.extend_from_slice(&buf[..n as usize]);
-            }
-            assert!(Instant::now() < timeout, "child did not become ready");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let mut worker = listener.accept();
+        let pid = worker.ready();
         if !keep_leader {
-            while pty.reap().is_none() {
-                assert!(Instant::now() < timeout, "root did not exit");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            assert_eq!(pty.reap(), Some(Exit::Code(17)));
+            let input = b"done\n";
+            // SAFETY: the master is live and input borrows initialized bytes.
+            let n =
+                unsafe { libc::write(pty.master().unwrap(), input.as_ptr().cast(), input.len()) };
+            assert_eq!(n, input.len() as isize);
+            assert_eq!(eventually(|| pty.reap()), Exit::Code(17));
         }
+        let timeout = Instant::now() + Duration::from_secs(3);
         let grace = Duration::from_millis(40);
         let mut close = Closing::start(&mut pty, Instant::now(), grace);
-        std::thread::sleep(grace);
-        assert!(close.advance(&mut pty, Instant::now(), grace).is_some());
-        std::thread::sleep(grace);
-        assert!(close.advance(&mut pty, Instant::now(), grace).is_some());
         loop {
             pty.reap();
             let Some(due) = close.advance(&mut pty, Instant::now(), grace) else {
@@ -63,26 +206,21 @@ fn close_escalates_even_after_root_exits() {
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
         }
         assert_eq!(
-            pty.reap(),
-            Some(if keep_leader {
+            eventually(|| pty.reap()),
+            if keep_leader {
                 Exit::Signal(libc::SIGKILL)
             } else {
                 Exit::Code(17)
-            })
-        );
-        // SAFETY: pgid is the spawned leader's positive PID; zero only
-        // checks whether the associated process group still exists.
-        assert_eq!(unsafe { libc::kill(-pgid, 0) }, -1);
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
-        assert_eq!(
-            // SAFETY: query only the spawned leader; waitpid allows NULL
-            // status when checking that the child has already been reaped.
-            unsafe { libc::waitpid(pgid, ptr::null_mut(), libc::WNOHANG) },
-            -1
+            }
         );
         assert_eq!(
-            io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
+            signal_process_group(pgid, 0),
+            GroupStatus::Gone,
+            "root group {pgid}: {}",
+            io::Error::last_os_error()
         );
+        assert_eq!(worker.event(), "");
+        assert_pid_gone(pgid);
+        assert_pid_gone(pid);
     }
 }

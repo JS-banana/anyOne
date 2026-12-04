@@ -1,4 +1,7 @@
 //! Darwin PTY ownership and process lifecycle. Independent of VT and kqueue.
+mod descendants;
+
+use descendants::{Descendants, Group, GroupStatus, signal_process_group};
 use std::ffi::{CStr, CString, OsString, c_int, c_ulong};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -12,6 +15,14 @@ const TIOCPTYGNAME: c_ulong = 0x4080_7453;
 // Darwin SDK sys/spawn.h; libc 0.2 does not expose SETSID on macOS.
 const POSIX_SPAWN_SETSID: c_int = 0x0400;
 pub const CLOSE_GRACE: Duration = Duration::from_secs(2);
+const CLOSE_RETRY: Duration = Duration::from_millis(1);
+const INITIAL_SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(200);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+const SCAN_LIMIT: u8 = 1;
+const QUERY_FAILURE: u8 = 2;
+const DELIVERY_FAILURE: u8 = 4;
+const CLEANUP_TIMEOUT_NOTICE: u8 = 8;
+const INCOMPLETE_SNAPSHOT: u8 = 16;
 
 #[derive(Clone, Copy)]
 pub struct Size {
@@ -51,6 +62,14 @@ pub struct Pty {
     pid: libc::pid_t,
     exit: Option<Exit>,
     group_gone: bool,
+    root_group: Group,
+    reap_limit: Option<Instant>,
+    descendants: Option<Descendants>,
+    cleanup_abandoned: bool,
+    notices: u8,
+    reported: u8,
+    #[cfg(test)]
+    failed_scans: usize,
 }
 
 fn cvt(value: c_int) -> io::Result<c_int> {
@@ -274,6 +293,14 @@ impl Pty {
             pid,
             exit: None,
             group_gone: false,
+            root_group: Group::default(),
+            reap_limit: None,
+            descendants: None,
+            cleanup_abandoned: false,
+            notices: 0,
+            reported: 0,
+            #[cfg(test)]
+            failed_scans: 0,
         })
     }
 
@@ -291,96 +318,344 @@ impl Pty {
     }
 
     pub fn reap(&mut self) -> Option<Exit> {
-        self.wait(libc::WNOHANG)
-    }
-
-    fn wait(&mut self, flags: c_int) -> Option<Exit> {
-        if self.exit.is_none() {
-            let mut status = 0;
-            loop {
-                // SAFETY: wait only for our child, output points to a local int.
-                match cvt(unsafe { libc::waitpid(self.pid, &mut status, flags) }) {
-                    Ok(0) => return None,
-                    Ok(_) => {
-                        self.exit = Some(if libc::WIFEXITED(status) {
-                            Exit::Code(libc::WEXITSTATUS(status))
-                        } else if libc::WIFSIGNALED(status) {
-                            Exit::Signal(libc::WTERMSIG(status))
-                        } else {
-                            continue;
-                        });
-                        break;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+        if self.exit.is_some() {
+            return self.exit;
+        }
+        if self.cleanup_abandoned {
+            // The close deadline has passed. Capture any available exit
+            // status without waiting for another group snapshot.
+            self.exit = wait_pid(self.pid, libc::WNOHANG);
+            return self.exit;
+        }
+        // Keep the waitable child (and thus its PID) until the original group
+        // has been sampled. After waitpid, that number may be reused.
+        match child_waitable(self.pid) {
+            Ok(true) => (),
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                self.group_gone = true;
+                self.exit = Some(Exit::Unknown);
+                return self.exit;
+            }
+            _ => return None,
+        }
+        if !self.group_gone {
+            if signal_process_group(self.pid, 0) == GroupStatus::Gone {
+                self.group_gone = true;
+            } else {
+                match self.root_group.remember_root_members(self.pid) {
+                    Ok(true) => self.note(SCAN_LIMIT),
+                    Ok(false) => (),
                     Err(_) => {
-                        self.exit = Some(Exit::Unknown);
-                        break;
+                        self.note(QUERY_FAILURE);
+                        let now = Instant::now();
+                        if now < *self.reap_limit.get_or_insert(now + CLEANUP_TIMEOUT) {
+                            return None;
+                        }
                     }
                 }
             }
-            self.signal_group(0);
         }
+        self.exit = wait_pid(self.pid, libc::WNOHANG);
         self.exit
     }
 
-    /// Returns false once the kernel reports the group is gone. Never send
-    /// another signal to an ID once it is known to be reusable.
-    pub fn signal_group(&mut self, signal: c_int) -> bool {
-        if !self.group_gone {
-            // SAFETY: pid is a positive child ID, never 0 or 1; negation
-            // addresses a process group, not all processes.
-            self.group_gone = unsafe { libc::kill(-self.pid, signal) } == -1
-                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    fn root_operation(&mut self, signal: c_int) -> GroupStatus {
+        if self.group_gone {
+            return GroupStatus::Gone;
         }
-        !self.group_gone
+        let status = self
+            .root_group
+            .operate(self.pid, signal, self.exit.is_none());
+        self.group_gone = status.done();
+        self.note_status(&status);
+        status
+    }
+
+    pub fn signal_group(&mut self, signal: c_int) -> bool {
+        !self.root_operation(signal).done()
+    }
+
+    fn refresh_close(&mut self) -> bool {
+        #[cfg(test)]
+        if self.failed_scans > 0 {
+            self.failed_scans -= 1;
+            self.note(QUERY_FAILURE);
+            return false;
+        }
+        let descendants = self.descendants.get_or_insert_with(Descendants::default);
+        let root = self.exit.is_none().then_some(self.pid);
+        let root_group = (root.is_none() && !self.group_gone).then_some(&self.root_group);
+        let ok = descendants.refresh(self.pid, root, root_group).is_ok();
+        if descendants.truncated {
+            self.note(SCAN_LIMIT);
+        }
+        if !ok {
+            self.note(QUERY_FAILURE);
+        }
+        ok
+    }
+
+    fn signal_close(&mut self, signal: c_int) -> bool {
+        let mut failed = self.root_operation(signal).failed();
+        if let Some(descendants) = &mut self.descendants {
+            let mut notices = 0;
+            descendants.operate(signal, |status| notices |= failure_notice(status));
+            self.note(notices);
+            failed |= notices != 0;
+        }
+        failed
+    }
+
+    fn closing_groups_alive(&mut self) -> bool {
+        let Some(descendants) = &mut self.descendants else {
+            return false;
+        };
+        let mut notices = 0;
+        descendants.operate(0, |status| notices |= failure_notice(status));
+        let alive = descendants.has_groups();
+        self.note(notices);
+        alive
+    }
+
+    pub(crate) fn cleanup_abandoned(&self) -> bool {
+        self.cleanup_abandoned
+    }
+
+    fn note_status(&mut self, status: &GroupStatus) {
+        self.note(failure_notice(status));
+    }
+
+    fn note(&mut self, notices: u8) {
+        self.notices |= notices & !self.reported;
+        self.reported |= notices;
+    }
+
+    pub(crate) fn report_close_issues(&mut self, mut report: impl FnMut(&'static str)) {
+        let notices = std::mem::take(&mut self.notices);
+        for (flag, message) in [
+            (
+                SCAN_LIMIT,
+                "PTY process scan reached its process or depth limit",
+            ),
+            (
+                QUERY_FAILURE,
+                "PTY cleanup could not verify a process or group",
+            ),
+            (
+                DELIVERY_FAILURE,
+                "PTY cleanup could not deliver a group signal",
+            ),
+            (
+                CLEANUP_TIMEOUT_NOTICE,
+                "PTY cleanup deadline expired with unconfirmed processes",
+            ),
+            (
+                INCOMPLETE_SNAPSHOT,
+                "PTY initial process scan timed out; cleanup may be incomplete",
+            ),
+        ] {
+            if notices & flag != 0 {
+                report(message);
+            }
+        }
+    }
+}
+
+pub(crate) fn child_waitable(pid: libc::pid_t) -> io::Result<bool> {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: waitid queries only our child and writes to live siginfo storage.
+    cvt(unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    })?;
+    // SAFETY: the output was zero-initialized and waitid succeeded.
+    Ok(unsafe { info.assume_init().si_pid() } != 0)
+}
+
+fn failure_notice(status: &GroupStatus) -> u8 {
+    match status {
+        GroupStatus::QueryFailed => QUERY_FAILURE,
+        GroupStatus::DeliveryFailed => DELIVERY_FAILURE,
+        _ => 0,
+    }
+}
+
+fn wait_pid(pid: libc::pid_t, flags: c_int) -> Option<Exit> {
+    let mut status = 0;
+    loop {
+        // SAFETY: wait only for our child; the output points to a local int.
+        match cvt(unsafe { libc::waitpid(pid, &mut status, flags) }) {
+            Ok(0) => return None,
+            Ok(_) if libc::WIFEXITED(status) => return Some(Exit::Code(libc::WEXITSTATUS(status))),
+            Ok(_) if libc::WIFSIGNALED(status) => {
+                return Some(Exit::Signal(libc::WTERMSIG(status)));
+            }
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(_) => return Some(Exit::Unknown),
+        }
+    }
+}
+
+pub(crate) fn child_reaped(pid: libc::pid_t) -> bool {
+    wait_pid(pid, libc::WNOHANG).is_some()
+}
+
+pub(crate) fn reap_after_service(pid: libc::pid_t) {
+    if child_reaped(pid) {
+        return;
+    }
+    if std::thread::Builder::new()
+        .spawn(move || {
+            wait_pid(pid, 0);
+        })
+        .is_err()
+    {
+        // A live library host still owns this child if thread creation fails.
+        wait_pid(pid, 0);
     }
 }
 
 /// Driven by process/EOF events and a one-shot timer, not a blocking wait.
-/// When only orphaned group members remain there is no NOTE_EXIT for them.
 pub struct Closing {
     deadline: Instant,
-    next_signal: c_int,
+    signal: c_int,
+    retry_at: Instant,
     retry: Duration,
+    scan_failed: bool,
+    send_failed: bool,
 }
 
 impl Closing {
     pub fn start(pty: &mut Pty, now: Instant, grace: Duration) -> Self {
-        pty.signal_group(libc::SIGHUP);
+        let now = Instant::now().max(now);
+        let mut close = Self {
+            deadline: now + INITIAL_SNAPSHOT_TIMEOUT,
+            signal: 0,
+            retry_at: now,
+            retry: CLOSE_RETRY,
+            scan_failed: false,
+            send_failed: false,
+        };
+        close.prepare_hup(pty, now, grace);
+        close
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expired(now: Instant) -> Self {
         Self {
-            deadline: now + grace,
-            next_signal: libc::SIGTERM,
-            retry: Duration::from_millis(1),
+            deadline: now,
+            signal: libc::SIGKILL,
+            retry_at: now + CLEANUP_TIMEOUT,
+            retry: CLOSE_RETRY,
+            scan_failed: false,
+            send_failed: true,
         }
     }
 
-    pub fn advance(&mut self, pty: &mut Pty, now: Instant, grace: Duration) -> Option<Instant> {
-        if !pty.signal_group(0) {
-            return None;
+    pub(crate) fn due(&self) -> Instant {
+        self.retry_at.min(self.deadline)
+    }
+
+    fn prepare_hup(&mut self, pty: &mut Pty, now: Instant, grace: Duration) {
+        if now < self.deadline {
+            self.scan_failed = !pty.refresh_close();
         }
-        if now >= self.deadline {
-            match self.next_signal {
-                libc::SIGTERM => {
-                    if !pty.signal_group(libc::SIGTERM) {
-                        return None;
-                    }
-                    self.next_signal = libc::SIGKILL;
-                    self.deadline = now + grace;
-                }
-                libc::SIGKILL => {
-                    if !pty.signal_group(libc::SIGKILL) {
-                        return None;
-                    }
-                    self.next_signal = 0;
-                    self.deadline = now + self.retry;
-                }
-                _ => {
-                    self.retry = (self.retry * 2).min(Duration::from_millis(100));
-                    self.deadline = now + self.retry;
-                }
+        let sampled_at = Instant::now().max(now);
+        if self.scan_failed {
+            if sampled_at < self.deadline {
+                self.back_off(sampled_at);
+                return;
+            }
+            pty.note(INCOMPLETE_SNAPSHOT);
+        }
+        self.signal = libc::SIGHUP;
+        self.send_phase(pty, sampled_at, grace);
+        if !self.scan_failed && !self.send_failed {
+            // Finish an already empty session in the close turn. Further
+            // probes use the backoff timer, independently of PTY reads.
+            self.retry_at = sampled_at;
+        }
+    }
+
+    fn send_phase(&mut self, pty: &mut Pty, now: Instant, grace: Duration) {
+        self.send_failed = pty.signal_close(self.signal);
+        let sent_at = Instant::now().max(now);
+        self.deadline = sent_at + grace;
+        self.retry = CLOSE_RETRY;
+        self.retry_at = sent_at + self.retry;
+    }
+
+    fn has_groups(pty: &mut Pty) -> bool {
+        let root = pty.signal_group(0);
+        let extra = pty.closing_groups_alive();
+        root || extra
+    }
+
+    pub fn advance(&mut self, pty: &mut Pty, now: Instant, grace: Duration) -> Option<Instant> {
+        if now < self.due() {
+            return Some(self.due());
+        }
+        if self.signal == 0 {
+            self.prepare_hup(pty, now, grace);
+            return Some(self.due());
+        }
+        if now >= self.deadline && self.signal != libc::SIGKILL {
+            self.signal = if self.signal == libc::SIGHUP {
+                libc::SIGTERM
+            } else {
+                libc::SIGKILL
+            };
+            let duration = if self.signal == libc::SIGKILL {
+                CLEANUP_TIMEOUT
+            } else {
+                grace
+            };
+            self.scan_failed = !pty.refresh_close();
+            self.send_phase(pty, now, duration);
+        } else if now >= self.retry_at {
+            if self.scan_failed {
+                self.scan_failed = !pty.refresh_close();
+                self.send_failed = true;
+            }
+            if self.send_failed {
+                // Successful deliveries are remembered per group and phase.
+                self.send_failed = pty.signal_close(self.signal);
             }
         }
-        Some(self.deadline)
+
+        if !Self::has_groups(pty) && !self.scan_failed {
+            // A recorded child can create a new group as the old one empties.
+            // Refresh before reporting completion, even if the root is gone.
+            self.scan_failed = !pty.refresh_close();
+            if !self.scan_failed && !Self::has_groups(pty) {
+                return None;
+            }
+            if self.signal == libc::SIGKILL {
+                self.send_failed |= pty.signal_close(self.signal);
+            }
+        }
+        if self.signal == libc::SIGKILL && now >= self.deadline {
+            pty.cleanup_abandoned = true;
+            pty.note(CLEANUP_TIMEOUT_NOTICE);
+            return None;
+        }
+
+        // Orphaned members generate no NOTE_EXIT. Back off both existence
+        // probes and failed queries or deliveries.
+        if now >= self.retry_at {
+            self.back_off(Instant::now().max(now));
+        }
+        Some(self.due())
+    }
+
+    fn back_off(&mut self, now: Instant) {
+        self.retry_at = now + self.retry;
+        self.retry = (self.retry * 2).min(Duration::from_millis(100));
     }
 }
 
@@ -389,11 +664,26 @@ mod tests;
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // Emergency cleanup (e.g. kqueue registration failed). Normal close
-        // has already cleared the group and reaped the leader on the IO thread.
-        self.signal_group(libc::SIGKILL);
+        // Registration failure or daemon unwinding may skip the close timer.
+        if self.cleanup_abandoned {
+            return;
+        }
+        if !self.group_gone
+            || self
+                .descendants
+                .as_ref()
+                .is_some_and(Descendants::has_groups)
+        {
+            self.refresh_close();
+            self.signal_close(libc::SIGKILL);
+        }
         if self.exit.is_none() {
-            self.wait(0);
+            let flags = if !self.group_gone && !self.root_operation(libc::SIGKILL).failed() {
+                0
+            } else {
+                libc::WNOHANG
+            };
+            wait_pid(self.pid, flags);
         }
     }
 }
