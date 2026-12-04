@@ -51,8 +51,20 @@ fn restore_checks_rate_limit_deduplicate_and_ignore_daemon_errors() {
     assert_eq!(driver.restore_errors, 1);
     assert!(!driver.sessions[&id].write_closed && driver.sessions[&id].summary.exit.is_none());
 
+    // A mode change alone has no summary timer to service the restore tail.
+    let mode = b"\x1b[?2004h";
+    driver.output(uuid, 2, mode, callback);
+    assert_eq!(
+        driver
+            .sessions
+            .get_mut(&id)
+            .unwrap()
+            .tick(id, callback, start + Duration::from_millis(10),),
+        (Some(start + Duration::from_millis(250)), None)
+    );
+
     // Keep changing the snapshot throughout a burst and use a deterministic clock.
-    let mut at = 2;
+    let mut at = 2 + mode.len() as u64;
     let mut sent = 1;
     for ms in (10..1000).step_by(10) {
         let input = format!("\x1b]2;title-{ms}\x07");
