@@ -1156,6 +1156,9 @@ impl<'a> Driver<'a> {
                             socket.close(uuid);
                         }
                     } else {
+                        if let Some(socket) = &mut self.socket {
+                            socket.discard_input(uuid);
+                        }
                         self.control(Request::Detach {
                             request_id: 0,
                             uuid,

@@ -547,6 +547,53 @@ fn bad_offset_detached_and_failed_resize_isolate_only_the_affected_session() {
 }
 
 #[test]
+fn release_discards_only_its_own_queued_input_before_detach() {
+    use std::io::Read;
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let mut driver = Driver::new(&shared, None, None, None);
+    let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    driver.socket = Some(Socket::new(stream, &shared.queue).unwrap());
+    let [released, kept] = [1, 2].map(|id| {
+        let uuid = new_uuid().unwrap();
+        driver.register(
+            id,
+            Session::new(Some(uuid), Arc::new(Mutex::new(screen())), SIZE),
+        );
+        driver.remote.insert(uuid, id);
+        driver.write(id, vec![id as u8]);
+        uuid
+    });
+    driver.command(Command::Release(1), &|_, _| {});
+    driver
+        .socket
+        .as_mut()
+        .unwrap()
+        .send_round(&shared.queue, true)
+        .unwrap();
+    for req in [
+        Request::Detach {
+            request_id: 0,
+            uuid: released,
+        },
+        Request::Input {
+            request_id: FIRST_INPUT_REQUEST,
+            uuid: kept,
+            bytes: vec![2],
+        },
+    ] {
+        let expected = req.encode().unwrap();
+        let mut actual = vec![0; expected.len()];
+        peer.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 fn killed_daemon_disconnects_both_screens_and_next_spawn_restarts() {
     let daemon = RealDaemon::new();
     let (tx, rx) = mpsc::channel();
