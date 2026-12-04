@@ -94,7 +94,12 @@ impl State {
         if let Some(active) = &self.attachments.active {
             Some(active.deadline)
         } else if allow_start && !self.inventory.listing {
-            self.attachments.queue.iter().map(|job| job.ready).min()
+            self.attachments
+                .queue
+                .iter()
+                .filter(|job| self.candidate(job.uuid).is_some())
+                .map(|job| job.ready)
+                .min()
         } else {
             None
         }
@@ -113,37 +118,28 @@ impl State {
         if !allow_start || self.inventory.listing || self.attachments.active.is_some() {
             return;
         }
-        while let Some((position, _)) = self
+        while let Some((position, index, _)) = self
             .attachments
             .queue
             .iter()
             .enumerate()
             .filter(|(_, job)| job.ready <= now)
-            .min_by_key(|(_, job)| {
-                if self.focused == Some(job.uuid) {
+            .filter_map(|(position, job)| {
+                let index = self.candidate(job.uuid)?;
+                let priority = if self.focused == Some(job.uuid) {
                     0
-                } else if self
-                    .sessions
-                    .iter()
-                    .any(|s| s.uuid == job.uuid && s.row.closing)
-                {
+                } else if self.sessions[index].row.closing {
                     1
                 } else {
                     2
-                }
+                };
+                Some((position, index, priority))
             })
+            .min_by_key(|&(_, _, priority)| priority)
         {
             let mut job = self.attachments.queue.remove(position).unwrap();
-            let Ok(index) = self.index(job.uuid) else {
-                continue;
-            };
             let s = &self.sessions[index];
-            let Some(size) = s.remote.filter(|_| s.core_id.is_none() && !s.displaced) else {
-                continue;
-            };
-            if s.ended() && !s.visible && self.focused != Some(s.uuid) && !s.row.closing {
-                continue;
-            }
+            let size = s.remote.expect("validated attachment candidate");
             self.attachments.ticket += 1;
             let ticket = self.attachments.ticket;
             let result = self.runtime.attach_workspace(
@@ -164,6 +160,16 @@ impl State {
                 Err(error) => self.finish_attach(Err(error), false),
             }
         }
+    }
+
+    fn candidate(&self, uuid: Uuid) -> Option<usize> {
+        let index = self.index(uuid).ok()?;
+        let s = &self.sessions[index];
+        (s.remote.is_some()
+            && s.core_id.is_none()
+            && !s.displaced
+            && (!s.ended() || s.visible || self.focused == Some(uuid) || s.row.closing))
+            .then_some(index)
     }
 
     pub(super) fn attach_result(&mut self, ticket: u64, result: Result<u64, RuntimeError>) {
@@ -264,6 +270,7 @@ impl State {
         if cancel {
             let _ = self.runtime.cancel_attach(active.ticket);
         }
+        let stale = matches!(error, RuntimeError::Unknown | RuntimeError::NotRunning);
         let mut retry = false;
         if let Ok(index) = self.index(uuid) {
             let s = &mut self.sessions[index];
@@ -273,10 +280,10 @@ impl State {
                 s.pending_auth = None;
                 self.push.pending = true;
             }
-            if matches!(error, RuntimeError::Unknown | RuntimeError::NotRunning) {
+            if stale {
                 s.remote = None;
-                self.schedule_list();
-            } else if s.remote.is_some() && !s.displaced {
+            }
+            if (s.remote.is_some() || stale) && !s.displaced {
                 if active.job.attempts < MAX_ATTEMPTS {
                     active.job.ready = Instant::now()
                         + Duration::from_millis(250 * u64::from(active.job.attempts));
@@ -287,7 +294,12 @@ impl State {
                 }
             }
         }
-        if !retry {
+        if stale {
+            // Wait for List to revalidate the remote without resetting its
+            // attempt count if the same UUID is still reported.
+            self.schedule_list();
+        }
+        if stale || !retry {
             self.complete_attach_focus(uuid, Err(Error::Runtime(error)));
         }
         self.warn(Error::Runtime(error));

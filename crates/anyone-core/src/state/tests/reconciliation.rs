@@ -984,3 +984,41 @@ fn the_latest_focus_during_list_gets_the_first_replay_slot() {
     drop(client);
     wire.join().unwrap();
 }
+
+#[test]
+fn repeated_stale_attach_errors_remain_bounded_across_inventory_refreshes() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let uuid = insert_missing(&f.home, &f.project, "Starting");
+    let listener = bind(&f.home);
+    let (listed, last_list) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 1);
+        for _ in 0..3 {
+            list(&mut conn, vec![mock_live(uuid, 0)]);
+            let (request_id, target) = attachment(&mut conn);
+            assert_eq!(target, uuid);
+            reply(
+                &mut conn,
+                Wire::Error {
+                    request_id,
+                    code: ErrorCode::NotRunning,
+                    message: String::new(),
+                },
+            );
+        }
+        list(&mut conn, vec![mock_live(uuid, 0)]);
+        listed.send(()).unwrap();
+        assert!(
+            request(&mut conn).is_none(),
+            "List rearmed an exhausted session"
+        );
+    });
+    let mut client = f.open();
+    last_list.recv_timeout(WAIT).unwrap();
+    let fence = client.workspace.set_app_active(true).unwrap();
+    assert_eq!(client.result(fence).unwrap(), Outcome::Done);
+    client.workspace.runtime().io_barrier().unwrap();
+    drop(client);
+    wire.join().unwrap();
+}
