@@ -12,7 +12,9 @@ struct WorkspaceError: Error, Equatable, Sendable {
     case AnyoneQueueFull.rawValue: "工作区忙，请重试"
     case AnyoneUnknownSession.rawValue, AnyoneWorkspaceNotFound.rawValue: "项目、预设或会话已不存在"
     case AnyoneProjectInUse.rawValue: "项目还有未关闭的会话"
-    case AnyoneNeedsRecovery.rawValue: "守护进程重启过，这个会话需要恢复"
+    case AnyoneOldProcessRunning.rawValue: "原进程正在收尾，稍后再试"
+    case AnyoneOldProcessUnavailable.rawValue: "无法确认原进程已退出，稍后再试"
+    case AnyoneRecoveryCwdUnavailable.rawValue: "会话原来的工作目录不可用"
     case AnyoneWorkspaceDetached.rawValue: TerminalNotice.detached.rawValue
     case AnyoneDaemonIncompatible.rawValue: TerminalNotice.daemonIncompatible.rawValue
     case AnyoneStoreError.rawValue: "无法读写工作区数据库"
@@ -37,6 +39,12 @@ enum WorkspaceDiagnostic: Sendable {
   case storeRebuilt, daemonDisconnected
 }
 
+struct WorkspaceNotification: Sendable {
+  let session: UUID
+  let title: String
+  let body: String
+}
+
 struct WorkspaceIO {
   enum Event {
     case dirty
@@ -50,6 +58,7 @@ final class WorkspaceCallbacks: Sendable {
     case snapshot(WorkspaceSnapshot)
     case result(UInt64, Result<WorkspaceOutcome, WorkspaceError>)
     case diagnostic(WorkspaceDiagnostic)
+    case notification(WorkspaceNotification)
   }
 
   let io: TerminalEvents
@@ -95,6 +104,12 @@ final class WorkspaceCallbacks: Sendable {
     case UInt32(AnyoneWorkspaceStoreRebuilt.rawValue): copied = .diagnostic(.storeRebuilt)
     case UInt32(AnyoneWorkspaceDaemonDisconnected.rawValue):
       copied = .diagnostic(.daemonDisconnected)
+    case UInt32(AnyoneWorkspaceNotification.rawValue):
+      guard borrowed.has_uuid, let title = copy(borrowed.notification_title),
+        let body = copy(borrowed.notification_body)
+      else { return }
+      copied = .notification(
+        WorkspaceNotification(session: UUID(uuid: borrowed.uuid.bytes), title: title, body: body))
     default: return
     }
     if case .result = copied {
@@ -204,6 +219,7 @@ final class WorkspaceRuntime {
   private(set) var daemonIncompatible = false
   var onDaemonCompatibilityChanged: (() -> Void)?
   var onDiagnostic: ((WorkspaceDiagnostic) -> Void)?
+  var onNotification: ((WorkspaceNotification) -> Void)?
 
   private init() {}
 
@@ -281,6 +297,7 @@ final class WorkspaceRuntime {
     onDaemonCompatibilityChanged = nil
     observers.removeAll()
     onDiagnostic = nil
+    onNotification = nil
     let cancelled = pending
     pending.removeAll()
     for completion in cancelled.values { completion(.failure(.stopped)) }
@@ -329,6 +346,7 @@ final class WorkspaceRuntime {
       for observer in observers.values { observer(snapshot) }
     case .result(let id, let outcome): pending.removeValue(forKey: id)?(outcome)
     case .diagnostic(let diagnostic): onDiagnostic?(diagnostic)
+    case .notification(let notification): onNotification?(notification)
     }
   }
 }

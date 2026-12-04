@@ -163,7 +163,7 @@ struct WorkspaceSidebar: View {
         VStack(alignment: .leading, spacing: 4) {
           HStack(spacing: 5) {
             Text(row.title)
-              .font(.system(size: 12, weight: selected ? .semibold : .regular))
+              .font(.system(size: 12, weight: row.unread ? .bold : selected ? .semibold : .regular))
               .lineLimit(1)
               .frame(maxWidth: .infinity, alignment: .leading)
             Text(relativeTime)
@@ -212,8 +212,11 @@ struct WorkspaceSidebar: View {
     }
     .accessibilityLabel(row.title)
     .accessibilityValue(
-      [AgentAppearance.name(row.agent), row.status.text, row.model, relativeTime]
-        .compactMap { $0 }.joined(separator: "，")
+      [
+        AgentAppearance.name(row.agent), row.status.text, row.unread ? "未读" : nil, row.model,
+        relativeTime,
+      ]
+      .compactMap { $0 }.joined(separator: "，")
     )
     .accessibilityAddTraits(selected ? .isSelected : [])
     .contextMenu {

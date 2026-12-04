@@ -276,9 +276,11 @@ final class TerminalView: NSView {
 
   private static func focusErrorMessage(_ error: WorkspaceError) -> String {
     switch error.status {
-    case AnyoneNeedsRecovery.rawValue: "会话处于休眠，暂不能恢复"
     case AnyoneWorkspaceNotFound.rawValue, AnyoneUnknownSession.rawValue: "会话不存在或已关闭"
-    case AnyoneWorkspaceDetached.rawValue, AnyoneDaemonIncompatible.rawValue: error.message
+    case AnyoneWorkspaceDetached.rawValue, AnyoneDaemonIncompatible.rawValue,
+      AnyoneOldProcessRunning.rawValue, AnyoneOldProcessUnavailable.rawValue,
+      AnyoneRecoveryCwdUnavailable.rawValue:
+      error.message
     default: "无法打开会话（状态码 \(error.status)）"
     }
   }
@@ -289,7 +291,7 @@ final class TerminalView: NSView {
     let previousCoreID = selectedSnapshotCoreID
     selectedSnapshotCoreID = session?.coreID
     // A transport failure can remove the ID before its IO notice reaches the view.
-    if let session, session.lifecycle == AnyoneLive.rawValue, !session.displaced,
+    if let session, WorkspacePresentation.isLive(session), !session.displaced,
       previousCoreID != nil, session.coreID == nil
     {
       showNotice(.disconnected)

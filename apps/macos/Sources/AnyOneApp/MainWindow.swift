@@ -93,6 +93,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     controller.view = terminalPane
     split.addSplitViewItem(NSSplitViewItem(viewController: controller))
     terminalPane.setCloseAction(target: self, action: #selector(closeSelectedSession(_:)))
+    terminalPane.setRecoverAction(target: self, action: #selector(recoverSelectedSession(_:)))
     terminalPane.install(welcome)
     sessionPrompt.font = .systemFont(ofSize: 14)
     sessionPrompt.textColor = .secondaryLabelColor
@@ -273,7 +274,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let retry =
       terminal?.hasUsableWorkspaceBinding == false
       && WorkspacePresentation.canReattach(session)
-    if selection != id || focusFailure != nil || retry {
+    if selection != id || focusFailure != nil || retry
+      || (userInitiated && session.lifecycle == AnyoneDormant.rawValue)
+    {
       selection = id
       projectContext = session.projectID
       focusFailure = nil
@@ -320,7 +323,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminalPane.show(
         WorkspacePresentation.Banner(
           text: banner.map { "\($0.text) · \(message)" } ?? message,
-          canClose: banner?.canClose ?? false))
+          canClose: banner?.canClose ?? false, canRecover: banner?.canRecover ?? false))
     } else {
       terminalPane.show(banner)
     }

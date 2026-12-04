@@ -7,7 +7,12 @@ import Testing
 struct WorkspacePresentationTests {
   @Test(arguments: [
     (AnyoneStarting.rawValue, "启动中", 0xa3b0c4 as UInt32, false),
-    (AnyoneLive.rawValue, "在线", 0xa3b0c4 as UInt32, false),
+    (AnyoneRunning.rawValue, "运行中", 0x78aaff as UInt32, false),
+    (AnyoneWaitingPermission.rawValue, "等你确认权限", 0xf4ac65 as UInt32, false),
+    (AnyoneWaitingQuestion.rawValue, "等你回答提问", 0xf4ac65 as UInt32, false),
+    (AnyoneWaitingAuth.rawValue, "等你登录", 0xf4ac65 as UInt32, false),
+    (AnyoneReady.rawValue, "就绪", 0x9acb84 as UInt32, false),
+    (AnyoneError.rawValue, "错误", 0xf38b89 as UInt32, false),
     (AnyoneExited.rawValue, "已退出", 0x858c9c as UInt32, false),
     (AnyoneDormant.rawValue, "休眠", 0x858c9c as UInt32, true),
     (AnyoneClosing.rawValue, "关闭中", 0xa3b0c4 as UInt32, false),
@@ -25,7 +30,7 @@ struct WorkspacePresentationTests {
     let front = session(project: 3)
     let snapshot = WorkspaceSnapshot(
       projects: [3, 2, 1].map { .init(id: $0, name: "项目 \($0)", root: "/tmp") },
-      profiles: [], sessions: first + [collapsed, front], runningCount: 0,
+      profiles: [], sessions: first + [collapsed, front], runningCount: 0, preventSleep: false,
       focused: nil, appActive: false, environmentRefresh: nil)
     let visible = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [2]).visibleSessions
     #expect(visible == [front.id] + first.map(\.id))
@@ -88,10 +93,12 @@ struct WorkspacePresentationTests {
   }
 
   @Test func closeConfirmationProtectsLiveAndStartingProcesses() {
-    #expect(WorkspacePresentation.confirmClose(AnyoneLive.rawValue))
-    #expect(WorkspacePresentation.confirmClose(AnyoneStarting.rawValue))
-    #expect(!WorkspacePresentation.confirmClose(AnyoneExited.rawValue))
-    #expect(!WorkspacePresentation.confirmClose(AnyoneDormant.rawValue))
+    #expect(WorkspacePresentation.isLive(session(lifecycle: AnyoneRunning.rawValue)))
+    #expect(WorkspacePresentation.isLive(session(lifecycle: AnyoneStarting.rawValue)))
+    #expect(WorkspacePresentation.isLive(session(lifecycle: AnyoneError.rawValue)))
+    #expect(!WorkspacePresentation.isLive(session(lifecycle: AnyoneError.rawValue, exitCode: 1)))
+    #expect(!WorkspacePresentation.isLive(session(lifecycle: AnyoneExited.rawValue)))
+    #expect(!WorkspacePresentation.isLive(session(lifecycle: AnyoneDormant.rawValue)))
     #expect(!WorkspacePresentation.canClose(AnyoneClosing.rawValue))
   }
 
@@ -100,12 +107,16 @@ struct WorkspacePresentationTests {
     let signalled = session(lifecycle: AnyoneExited.rawValue, signal: 15)
     let failure = session(lifecycle: AnyoneExited.rawValue, error: "未找到 CLI")
     let dormant = session(lifecycle: AnyoneDormant.rawValue)
-    let displaced = session(lifecycle: AnyoneLive.rawValue, displaced: true)
+    let displaced = session(lifecycle: AnyoneReady.rawValue, displaced: true)
     let error = WorkspaceError(status: AnyoneDaemonIncompatible.rawValue)
     #expect(WorkspacePresentation.banner(for: exited) == .init(text: "已退出 · 退出码 7", canClose: true))
     #expect(WorkspacePresentation.banner(for: signalled)?.text == "已退出 · 信号 15")
     #expect(WorkspacePresentation.banner(for: failure)?.text == "未找到 CLI")
     #expect(WorkspacePresentation.banner(for: dormant)?.text == "守护进程重启过，这个会话需要恢复")
+    let recoveryFailure = WorkspaceError(status: AnyoneOldProcessRunning.rawValue)
+    #expect(
+      WorkspacePresentation.banner(for: dormant, failure: recoveryFailure)
+        == .init(text: "原进程正在收尾，稍后再试", canRecover: true))
     #expect(WorkspacePresentation.banner(for: displaced)?.text == "此会话已在其他窗口打开")
     #expect(WorkspacePresentation.banner(for: session(), failure: error)?.text == error.message)
     #expect(WorkspacePresentation.banner(for: session()) == nil)
@@ -129,7 +140,7 @@ struct WorkspacePresentationTests {
         == .init(text: "已退出 · 退出码 7", canClose: true))
     #expect(
       WorkspacePresentation.banner(for: dormant, notice: .detached)
-        == .init(text: "守护进程重启过，这个会话需要恢复"))
+        == .init(text: "守护进程重启过，这个会话需要恢复", canRecover: true))
   }
 
   @Test func appShortcutsPreserveTerminalControlChords() {
@@ -177,13 +188,14 @@ struct WorkspacePresentationTests {
 
   private func session(
     project: Int64 = 1, kind: String = "claude", title: String? = nil,
-    lifecycle: UInt32 = AnyoneLive.rawValue, exitCode: Int32? = nil, signal: Int32? = nil,
+    lifecycle: UInt32 = AnyoneReady.rawValue, exitCode: Int32? = nil, signal: Int32? = nil,
     error: String? = nil, displaced: Bool = false
   ) -> WorkspaceSnapshot.Session {
     WorkspaceSnapshot.Session(
       id: UUID(), projectID: project, cwd: "/tmp", agentKind: kind, profileID: nil,
       model: nil, effort: nil, optionAsAlt: 0, title: title, lifecycle: lifecycle,
-      coreID: nil, exitCode: exitCode, exitSignal: signal, lastError: error, visible: false,
+      unread: false, coreID: nil, exitCode: exitCode, exitSignal: signal, lastError: error,
+      visible: false,
       displaced: displaced, createdAt: .distantPast, lastActiveAt: .distantPast)
   }
 }

@@ -351,7 +351,7 @@ extension PTYSessionTests {
       let (first, second) = endpoints
       let test: Result<Void, any Error>
       do {
-        try await until { workspace.snapshot?.runningCount == 2 }
+        try await until { workspace.snapshot?.sessions.count == 2 }
         #expect(workspace.snapshot?.sessions.first { $0.id == first }?.coreID == nil)
         #expect(workspace.snapshot?.projects.first?.name == "项目")
         #expect(try await submit(.setAppActive(true), to: workspace) == .done)
@@ -441,6 +441,7 @@ extension PTYSessionTests {
         window.updateWorkspace(
           WorkspaceSnapshot(
             projects: projects, profiles: profiles, sessions: [], runningCount: 0,
+            preventSleep: false,
             focused: nil, appActive: false, environmentRefresh: nil))
         menu.update()
         #expect(!item.isEnabled)
@@ -471,7 +472,7 @@ extension PTYSessionTests {
 
       window.createSession(project: project.id, cwd: cwd.path, profile: preset.id)
       window.selectSession(selected)
-      try await until { workspace.snapshot?.runningCount == 2 }
+      try await until { workspace.snapshot?.sessions.filter { $0.coreID != nil }.count == 2 }
       // The state thread sends create's completion before handling this command.
       _ = try await submit(.setAppActive(true), to: workspace)
       #expect(window.selection == selected)
@@ -591,7 +592,7 @@ extension PTYSessionTests {
       try #require(severed)
       try await until {
         guard let session = window.selectedSession else { return false }
-        return session.lifecycle == AnyoneLive.rawValue && session.coreID == nil
+        return session.lifecycle == AnyoneReady.rawValue && session.coreID == nil
           && view.inputSession == nil && delayedNotice != nil
       }
       #expect(view.sessionNotice == .disconnected)
