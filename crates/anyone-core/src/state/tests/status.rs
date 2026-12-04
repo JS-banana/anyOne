@@ -239,6 +239,139 @@ fn agy_first_auth_report_is_exempt_until_the_first_idle() {
 }
 
 #[test]
+fn agy_single_auth_report_becomes_waiting_when_grace_expires() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    script(
+        &f.bin.join("agy"),
+        r#"
+        printf '\033]7501;state=blocked:app=agy:kind=auth\007'
+        exec /bin/sleep 60
+    "#,
+    );
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let start = Instant::now();
+    let uuid = client.launch(&f.project, project, 3);
+    let (_, auth) = status_after(
+        &mut client,
+        uuid,
+        0,
+        Lifecycle::WaitingInput(WaitingKind::Auth),
+    );
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert!(!auth.unread);
+    assert_no_notices(&mut client);
+}
+
+#[test]
+fn terminal_notifications_fall_back_only_until_a_root_program_report() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    script(
+        &f.bin.join("codex"),
+        r#"
+        printf '\033]777;notify;Terminal;before input\007\033]2;boot\007'
+        while IFS= read -r cmd; do
+            case "$cmd" in
+                nine) printf '\033]9;fallback nine\007\033]2;nine\007' ;;
+                seven) printf '\033]777;notify;Terminal;fallback 777\007\033]2;seven\007' ;;
+                root) printf '\033]7501;state=clear:app=codex\007\033]777;notify;Terminal;after report\007\033]2;root\007' ;;
+            esac
+        done
+    "#,
+    );
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let uuid = client.launch(&f.project, project, 2);
+    let (s, ..) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.title.as_deref() == Some("boot")));
+    let id = session(&s, uuid).unwrap().core_id.unwrap();
+    assert_no_notices(&mut client);
+    let send = |client: &mut Client, command: &str| {
+        client
+            .workspace
+            .runtime()
+            .write(id, format!("{command}\n").as_bytes())
+            .unwrap();
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.title.as_deref() == Some(command)));
+    };
+    send(&mut client, "nine");
+    notice(&mut client, uuid, "fallback nine");
+    send(&mut client, "seven");
+    notice(&mut client, uuid, "fallback 777");
+    send(&mut client, "root");
+    assert_no_notices(&mut client);
+    let seen = db(&f.home)
+        .query_row(
+            "SELECT seen_program_status FROM sessions WHERE id = ?",
+            [model::uuid_text(&uuid)],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap();
+    assert!(seen);
+}
+
+#[test]
+fn reports_in_one_summary_use_focus_between_frames() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let uuid = super::reconciliation::insert_missing(&f.home, &f.project, "Starting");
+    let other = io::new_uuid().unwrap();
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let model = store.load().unwrap();
+    let notifications = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&notifications);
+    let mut state = State::new(
+        store,
+        model,
+        Arc::new(daemon.runtime(Box::new(|_, _| {}))),
+        Arc::default(),
+        f.home.clone(),
+        Arc::new(move |event| {
+            if let Event::Notification(_, note) = event {
+                observed.lock().unwrap().push(note.body.clone());
+            }
+        }),
+    );
+    let start = Instant::now();
+    state.app_active = true;
+    state.focused = Some(uuid);
+    state.record_foreground(start);
+    state.focused = Some(other);
+    state.record_foreground(start + Duration::from_millis(20));
+    let report = |state, kind, ms| io::StatusChange {
+        status: ProgramStatus {
+            state,
+            kind,
+            app: "claude".into(),
+            message: String::new(),
+            progress: -1,
+        },
+        at: start + Duration::from_millis(ms),
+        has_user_input: true,
+    };
+    state
+        .apply_statuses(
+            0,
+            &Summary {
+                status_changes: vec![
+                    report(1, 0, 5),
+                    report(2, 0, 10),
+                    report(1, 0, 25),
+                    report(3, 1, 30),
+                ],
+                ..Summary::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(&*notifications.lock().unwrap(), &["claude · 等你确认权限"]);
+    assert!(state.sessions[0].row.unread);
+}
+
+#[test]
 fn keys_text_and_paste_each_mark_user_input() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());

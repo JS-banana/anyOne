@@ -35,10 +35,11 @@ pub(crate) struct Effects {
     pub replies: Vec<Vec<u8>>,
     // Some(None) is a root clear; None means there was no root report.
     pub status: Option<Option<ProgramStatus>>,
-    pub status_changes: Vec<ProgramStatus>,
+    pub status_changes: Vec<(ProgramStatus, Instant)>,
     pub title: Option<String>,
     pub bells: u32,
     pub notification: Option<Notification>,
+    pub notification_at: Option<Instant>,
     pub clipboard: Option<String>,
     pub ignored_status: u64,
     pub dropped_clipboard: u64,
@@ -250,13 +251,14 @@ extern "C" fn program_status(_: Handle, data: *mut c_void, report: *const Status
         if r.trace {
             r.reports.push(status.clone());
         }
-        if status.state != 5
-            && r.effects
-                .status_changes
-                .last()
-                .is_none_or(|last| !last.same_state(&status))
+        if r.effects
+            .status_changes
+            .last()
+            .is_none_or(|(last, _)| !last.same_state(&status))
         {
-            r.effects.status_changes.push(status.clone());
+            r.effects
+                .status_changes
+                .push((status.clone(), Instant::now()));
         }
         r.effects.status = Some((status.state != 5).then_some(status));
     });
@@ -302,6 +304,7 @@ extern "C" fn notification(_: Handle, data: *mut c_void, request: *const Notific
             title: request.title.cleaned(),
             body: request.body.cleaned(),
         });
+        r.effects.notification_at = Some(Instant::now());
     });
 }
 

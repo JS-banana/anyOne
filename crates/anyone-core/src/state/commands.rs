@@ -26,11 +26,11 @@ pub(super) enum Action {
     RemoveProfile(i64),
     SetDefaultProfile(i64),
     CreateSession(Option<Uuid>, i64, PathBuf, i64),
-    Focus(Uuid),
+    Focus(Uuid, Instant),
     SetVisible(Uuid, bool),
     CloseSession(Uuid),
     RenameSession(Uuid, String),
-    SetAppActive(bool),
+    SetAppActive(bool, Instant),
 }
 
 impl Workspace {
@@ -104,7 +104,7 @@ impl Workspace {
     }
 
     pub fn focus(&self, uuid: Uuid) -> Result<CommandId, Error> {
-        self.submit(Action::Focus(uuid))
+        self.submit(Action::Focus(uuid, Instant::now()))
     }
 
     pub fn set_visible(&self, uuid: Uuid, visible: bool) -> Result<CommandId, Error> {
@@ -120,7 +120,7 @@ impl Workspace {
     }
 
     pub fn set_app_active(&self, active: bool) -> Result<CommandId, Error> {
-        self.submit(Action::SetAppActive(active))
+        self.submit(Action::SetAppActive(active, Instant::now()))
     }
 }
 
@@ -146,8 +146,8 @@ impl State {
                     Err(error) => Err(error),
                 }
             }
-            Action::Focus(uuid) => {
-                self.request_focus(request, uuid);
+            Action::Focus(uuid, at) => {
+                self.request_focus(request, uuid, at);
                 return;
             }
             action => self.apply(action),
@@ -252,13 +252,14 @@ impl State {
                 s.row.title_is_manual = true;
                 s.title_scan = agents::TitleScan::default();
             }
-            Action::SetAppActive(active) => {
+            Action::SetAppActive(active, at) => {
                 if active && let Some(index) = self.focused.and_then(|id| self.index(id).ok()) {
-                    self.clear_unread(index)?;
+                    self.clear_unread(index, at)?;
                 }
                 self.app_active = active;
+                self.record_foreground(at);
             }
-            Action::AddProject(_) | Action::CreateSession(..) | Action::Focus(_) => unreachable!(),
+            Action::AddProject(_) | Action::CreateSession(..) | Action::Focus(..) => unreachable!(),
         }
         Ok(Outcome::Done)
     }
@@ -292,6 +293,7 @@ impl State {
             }
             false
         });
+        self.record_foreground(Instant::now());
         Ok(())
     }
 
@@ -633,6 +635,7 @@ impl State {
         if !s.row.closing {
             self.store.set_session_closing(&s.row.id, true)?;
             s.row.closing = true;
+            s.pending_auth = None;
             self.push.pending = true;
         }
         if s.remote.is_some() {

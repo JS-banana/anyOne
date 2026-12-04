@@ -37,6 +37,8 @@ pub(super) struct Session {
     pub displaced: bool,
     pub queued_launch: bool,
     pub agy_auth_grace: Option<Instant>,
+    pub pending_auth: Option<(io::StatusChange, bool)>,
+    pub last_viewed: Option<Instant>,
     pub vendor_lookup: metadata::VendorLookup,
     pub title_scan: crate::agents::TitleScan,
     pub terminal_title: Option<String>,
@@ -55,6 +57,8 @@ impl Session {
             displaced: false,
             queued_launch: false,
             agy_auth_grace,
+            pending_auth: None,
+            last_viewed: None,
             vendor_lookup: metadata::VendorLookup::default(),
             title_scan: crate::agents::TitleScan::default(),
             terminal_title: None,
@@ -99,6 +103,7 @@ pub(super) struct State {
     pub sessions: Vec<Session>,
     pub focused: Option<Uuid>,
     pub app_active: bool,
+    pub foreground: Vec<(Instant, Option<Uuid>)>,
     pub hydrated: Option<env::Hydrated>,
     pub environment_refresh: Option<(bool, u64)>,
     hydration: Option<JoinHandle<()>>,
@@ -142,6 +147,7 @@ impl State {
                 .collect(),
             focused: None,
             app_active: false,
+            foreground: Vec::new(),
             git_thread: None,
             git_pending: VecDeque::new(),
             inventory: Inventory::default(),
@@ -187,6 +193,13 @@ impl State {
             }
             if !self.inventory.listing
                 && self
+                    .auth_deadline()
+                    .is_some_and(|due| Instant::now() >= due)
+            {
+                self.tick_auth();
+            }
+            if !self.inventory.listing
+                && self
                     .recovery_deadline()
                     .is_some_and(|due| Instant::now() >= due)
             {
@@ -216,6 +229,11 @@ impl State {
                 .deadline()
                 .into_iter()
                 .chain(self.inventory.due.filter(|_| !self.inventory.listing))
+                .chain(
+                    (!self.inventory.listing)
+                        .then(|| self.auth_deadline())
+                        .flatten(),
+                )
                 .chain(
                     (!self.inventory.listing)
                         .then(|| self.vendor_deadline())
@@ -288,6 +306,7 @@ impl State {
                     {
                         session.displaced = true;
                         session.replaying = false;
+                        session.pending_auth = None;
                         self.push.pending = true;
                         if let Some(pid) = session.row.pid {
                             let _ = self.runtime.watch_exit(session.uuid, pid as i32);
@@ -331,11 +350,15 @@ impl State {
             // A lost transport is not a process exit.
             let _ = self.runtime.release(id);
             self.sessions[index].core_id = None;
+            self.sessions[index].pending_auth = None;
             self.push.pending = true;
             self.schedule_list();
         } else {
             self.update_terminal_title(index, &summary.title);
             if let Err(error) = self.apply_statuses(index, summary) {
+                self.warn(error);
+            }
+            if let Err(error) = self.apply_terminal_notification(index, summary) {
                 self.warn(error);
             }
             if let Some(exit) = summary.exit {
@@ -348,6 +371,7 @@ impl State {
     pub(super) fn exited(&mut self, index: usize, exit: Exit) -> Result<(), Error> {
         self.lookup_vendor_on_exit(index);
         let s = &mut self.sessions[index];
+        s.pending_auth = None;
         let (code, signal) = match exit {
             Exit::Code(code) => (Some(code), None),
             Exit::Signal(signal) => (None, Some(signal)),
@@ -405,6 +429,7 @@ impl State {
             self.focused = None;
         }
         let removed = self.sessions.remove(index);
+        self.record_foreground(Instant::now());
         if self
             .recovery
             .as_ref()

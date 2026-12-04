@@ -28,7 +28,8 @@ use runtime::{
 };
 pub use runtime::{Error, Event, Runtime, Summary};
 pub(crate) use runtime::{
-    PASTE_TEXT_LIMIT, RemoteEvent, Spawn, SpawnError, Spawned, WRITE_LIMIT, utility_qos,
+    PASTE_TEXT_LIMIT, RemoteEvent, Spawn, SpawnError, Spawned, StatusChange, WRITE_LIMIT,
+    utility_qos,
 };
 use session::{Catchup, DeferredInput, Redraw, Replay, Session};
 use std::{
@@ -507,6 +508,7 @@ impl<'a> Driver<'a> {
     fn finish_replay(&mut self, id: u64, callback: &Callback) {
         let s = self.sessions.get_mut(&id).expect("replaying session");
         let catchup = s.catchup.take().expect("replay boundary reached");
+        s.advance_user_input_boundary();
         s.publish_replay_end(id, callback);
         for input in catchup.inputs {
             match input {
@@ -630,10 +632,27 @@ impl<'a> Driver<'a> {
                 .sessions
                 .get_mut(&id)
                 .expect("remote session registered");
-            s.stream_offset = next;
             if !live.is_empty() {
-                let effects = s.feed(live);
-                s.apply_effects(self.shared, id, effects, true);
+                let start = next - live.len() as u64;
+                let split = if s.user_input_written && !s.summary.has_user_input {
+                    s.user_input_offset.map_or(live.len(), |boundary| {
+                        boundary.saturating_sub(start).min(live.len() as u64) as usize
+                    })
+                } else {
+                    0
+                };
+                let (before, after) = live.split_at(split);
+                if !before.is_empty() {
+                    let effects = s.feed(before);
+                    s.apply_effects(self.shared, id, effects, true);
+                }
+                s.stream_offset = start + split as u64;
+                s.advance_user_input_boundary();
+                if !after.is_empty() {
+                    let effects = s.feed(after);
+                    s.apply_effects(self.shared, id, effects, true);
+                }
+                s.stream_offset = next;
                 s.mark_restore_pending();
             }
         }
@@ -670,6 +689,12 @@ impl<'a> Driver<'a> {
             } => {
                 if self.listing.remove(&request_id).is_some() {
                     callback(0, Event::Sessions(Ok(&sessions)));
+                } else if let Some(s) = self.take_input_fence(request_id)
+                    && let Some(remote) =
+                        sessions.iter().find(|remote| Some(remote.uuid) == s.remote)
+                {
+                    s.user_input_offset = Some(remote.tail.max(s.stream_offset));
+                    s.advance_user_input_boundary();
                 }
             }
             Message::Ok {
@@ -703,6 +728,7 @@ impl<'a> Driver<'a> {
                     }
                     callback(0, Event::Sessions(Err(error)));
                 }
+                self.take_input_fence(request_id);
                 if let Some(pending) = self.spawning.remove(&request_id) {
                     let _ = pending
                         .reply
@@ -732,7 +758,13 @@ impl<'a> Driver<'a> {
                             .get(&uuid)
                             .and_then(|id| self.sessions.get_mut(id))
                     {
-                        session.user_input();
+                        session.user_input_written = true;
+                        if self.remote_event.is_none() {
+                            session
+                                .user_input_offset
+                                .get_or_insert(session.stream_offset);
+                        }
+                        session.advance_user_input_boundary();
                     }
                 }
             }
@@ -770,6 +802,15 @@ impl<'a> Driver<'a> {
         {
             access.pending = access.pending.saturating_sub(bytes);
         }
+    }
+
+    fn take_input_fence(&mut self, request: u32) -> Option<&mut Session> {
+        let s = self
+            .sessions
+            .values_mut()
+            .find(|s| s.input_fence.is_some_and(|(id, _)| id == request))?;
+        s.input_fence = None;
+        Some(s)
     }
 
     fn disconnect(&mut self, callback: &Callback) {
@@ -857,6 +898,7 @@ impl<'a> Driver<'a> {
                 screen: Arc::clone(&session.screen),
                 writable: !session.write_closed,
                 pending: 0,
+                last_program_report: None,
             },
         );
         self.sessions.insert(id, session);
@@ -916,6 +958,13 @@ impl<'a> Driver<'a> {
             let mut replay_pending = false;
             let mut control_queued = false;
             for (&id, s) in &mut self.sessions {
+                if let Some((_, due)) = s.input_fence {
+                    if now >= due {
+                        s.input_fence = None;
+                    } else {
+                        next = next.into_iter().chain(Some(due)).min();
+                    }
+                }
                 if let Some(Redraw::RestoreAt(due)) = s.redraw {
                     if Instant::now() >= due {
                         s.cancel_redraw();
@@ -1025,7 +1074,7 @@ impl<'a> Driver<'a> {
             if let Some(catchup) = &mut s.catchup {
                 catchup.inputs.push(DeferredInput::Write(bytes, user));
             } else {
-                queue_input(&mut self.socket, s, bytes, user);
+                self.queue_input(id, bytes, user);
             }
         }
     }
@@ -1050,7 +1099,6 @@ impl<'a> Driver<'a> {
                     Ok(s)
                 }
             });
-        let socket = &mut self.socket;
         if let Input::Paste(text, allow_unsafe, reply) = input {
             let result = session.and_then(|s| {
                 let (bytes, changed) = {
@@ -1068,11 +1116,9 @@ impl<'a> Driver<'a> {
                 if changed {
                     s.visual_change(Instant::now());
                 }
-                let bytes = s.encoded_write(self.shared, id, reserved, bytes)?;
-                queue_input(socket, s, bytes, true);
-                Ok(())
+                s.encoded_write(self.shared, id, reserved, bytes)
             });
-            let _ = reply.send(result);
+            let _ = reply.send(result.map(|bytes| self.queue_input(id, bytes, true)));
         } else if let Ok(s) = session {
             let user = matches!(&input, Input::Key(_) | Input::Text(_));
             let (bytes, changed) = {
@@ -1103,7 +1149,7 @@ impl<'a> Driver<'a> {
             if let Ok(bytes) =
                 s.encoded_write(self.shared, id, reserved, bytes.ok_or(Error::System))
             {
-                queue_input(socket, s, bytes, user);
+                self.queue_input(id, bytes, user);
             }
         }
     }
@@ -1131,7 +1177,7 @@ impl<'a> Driver<'a> {
         if !s.write_closed
             && let Ok(bytes) = s.encoded_write(self.shared, id, reserved, Ok(bytes))
         {
-            queue_input(&mut self.socket, s, bytes, false);
+            self.queue_input(id, bytes, false);
         }
     }
 
@@ -1252,6 +1298,33 @@ impl<'a> Driver<'a> {
     fn control(&mut self, request: Request) {
         queue_control(&mut self.socket, request);
     }
+
+    fn queue_input(&mut self, id: u64, bytes: Vec<u8>, user: bool) {
+        if bytes.is_empty() {
+            return;
+        }
+        let s = &self.sessions[&id];
+        let Some(uuid) = s.remote else {
+            return;
+        };
+        let first_user = user && !s.summary.has_user_input;
+        if first_user
+            && self.remote_event.is_some()
+            && s.input_fence.is_none()
+            && s.user_input_offset.is_none()
+            && let Ok(request_id) = self.request_id()
+        {
+            // v1 input receipts carry only a byte count and can overtake
+            // Output. Take an ordered snapshot of the daemon's stream tail
+            // before queueing the first user bytes on this same socket.
+            self.sessions.get_mut(&id).unwrap().input_fence =
+                Some((request_id, Instant::now() + Duration::from_secs(2)));
+            self.control(Request::List { request_id });
+        }
+        if let Some(socket) = &mut self.socket {
+            socket.input(uuid, bytes, first_user);
+        }
+    }
 }
 
 fn queue_control(socket: &mut Option<Socket>, request: Request) {
@@ -1259,12 +1332,6 @@ fn queue_control(socket: &mut Option<Socket>, request: Request) {
         && let Ok(frame) = request.encode()
     {
         socket.control(frame);
-    }
-}
-
-fn queue_input(socket: &mut Option<Socket>, session: &Session, bytes: Vec<u8>, user: bool) {
-    if let (Some(socket), Some(uuid)) = (socket, session.remote) {
-        socket.input(uuid, bytes, user && !session.summary.has_user_input);
     }
 }
 

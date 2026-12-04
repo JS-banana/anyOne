@@ -1,0 +1,1 @@
+ALTER TABLE sessions ADD COLUMN seen_program_status INTEGER NOT NULL DEFAULT 0;

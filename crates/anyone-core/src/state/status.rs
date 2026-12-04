@@ -79,6 +79,79 @@ impl Lifecycle {
 }
 
 impl State {
+    pub(super) fn record_foreground(&mut self, at: Instant) {
+        let focused = if self.app_active { self.focused } else { None };
+        if self.foreground.last().and_then(|&(_, uuid)| uuid) != focused {
+            let at = self
+                .foreground
+                .last()
+                .map_or(at, |(previous, _)| at.max(*previous));
+            self.foreground.push((at, focused));
+        }
+    }
+
+    pub(super) fn auth_deadline(&self) -> Option<Instant> {
+        self.sessions
+            .iter()
+            .filter_map(|s| {
+                s.pending_auth.as_ref()?;
+                s.agy_auth_grace
+            })
+            .min()
+    }
+
+    pub(super) fn tick_auth(&mut self) {
+        let now = Instant::now();
+        for index in 0..self.sessions.len() {
+            let s = &mut self.sessions[index];
+            if !s.agy_auth_grace.is_some_and(|due| due <= now) {
+                continue;
+            }
+            let Some((auth, replay)) = s.pending_auth.take() else {
+                continue;
+            };
+            if s.core_id
+                .and_then(|id| self.runtime.last_program_report(id))
+                .is_some_and(|last| last > auth.at)
+            {
+                // A later report is already in IO's next summary.
+                continue;
+            }
+            s.agy_auth_grace = None;
+            let summary = Summary {
+                status_changes: vec![auth],
+                replay_baseline: replay,
+                ..Summary::default()
+            };
+            if let Err(error) = self.apply_statuses(index, &summary) {
+                self.warn(error);
+            }
+        }
+    }
+
+    pub(super) fn apply_terminal_notification(
+        &mut self,
+        index: usize,
+        summary: &Summary,
+    ) -> Result<(), Error> {
+        let s = &mut self.sessions[index];
+        if summary.seen_program_status && !s.row.seen_program_status {
+            s.row.seen_program_status = true;
+            self.store.mark_program_status_seen(&s.row.id)?;
+        }
+        if !s.row.seen_program_status
+            && !summary.replay_baseline
+            && !s.row.closing
+            && !s.ended()
+            && let Some((at, true)) = summary.notification_context
+            && foreground_at(&self.foreground, at) != Some(s.uuid)
+            && let Some(note) = &summary.notification
+        {
+            (self.events)(Event::Notification(s.uuid, note));
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_statuses(&mut self, index: usize, summary: &Summary) -> Result<(), Error> {
         let s = &mut self.sessions[index];
         if s.row.closing || s.ended() || s.row.agent_kind == "shell" {
@@ -87,16 +160,17 @@ impl State {
         let mut lifecycle = s.lifecycle();
         if summary.replay_baseline && summary.replay_saw_idle {
             s.agy_auth_grace = None;
+            s.pending_auth = None;
         }
         let mut reason = s.row.last_error.as_deref();
         let mut unread = s.row.unread;
         let mut notifications = Vec::new();
-        let background = !self.app_active || self.focused != Some(s.uuid);
         let mut changed = false;
         let mut running_since = Vec::new();
         let mut read_title = false;
         for change in &summary.status_changes {
             let status = &change.status;
+            s.pending_auth = None;
             let Some(next) = Lifecycle::from_program(status) else {
                 continue;
             };
@@ -106,6 +180,7 @@ impl State {
             if next == Lifecycle::WaitingInput(WaitingKind::Auth)
                 && s.agy_auth_grace.is_some_and(|until| change.at < until)
             {
+                s.pending_auth = Some((change.clone(), summary.replay_baseline));
                 continue;
             }
             reason = (next == Lifecycle::Error).then(|| {
@@ -123,10 +198,14 @@ impl State {
                 {
                     running_since.push(change.at);
                 }
-                if !summary.replay_baseline && change.has_user_input && background {
+                if !summary.replay_baseline
+                    && change.has_user_input
+                    && foreground_at(&self.foreground, change.at) != Some(s.uuid)
+                {
+                    let still_unread = s.last_viewed.is_none_or(|viewed| viewed < change.at);
                     match next {
                         Lifecycle::WaitingInput(kind) => {
-                            unread = true;
+                            unread |= still_unread;
                             notifications.push(match kind {
                                 WaitingKind::Permission => "等你确认权限",
                                 WaitingKind::Question => "等你回答提问",
@@ -134,7 +213,7 @@ impl State {
                             });
                         }
                         Lifecycle::Ready => {
-                            unread = true;
+                            unread |= still_unread;
                             if lifecycle == Lifecycle::Running {
                                 notifications.push("已完成");
                             }
@@ -189,7 +268,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn clear_unread(&mut self, index: usize) -> Result<(), Error> {
+    pub(super) fn clear_unread(&mut self, index: usize, at: Instant) -> Result<(), Error> {
         let s = &mut self.sessions[index];
         if s.row.unread {
             self.store.update_session_status(
@@ -202,6 +281,12 @@ impl State {
             )?;
             s.row.unread = false;
         }
+        s.last_viewed = Some(s.last_viewed.map_or(at, |previous| at.max(previous)));
         Ok(())
     }
+}
+
+fn foreground_at(history: &[(Instant, Option<Uuid>)], at: Instant) -> Option<Uuid> {
+    let end = history.partition_point(|&(since, _)| since <= at);
+    end.checked_sub(1).and_then(|index| history[index].1)
 }

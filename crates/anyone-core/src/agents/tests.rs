@@ -55,6 +55,7 @@ fn session(kind: AgentKind, cwd: &Path) -> Session {
         last_error: None,
         spawn_uncertain: false,
         reset_vendor_on_spawn: false,
+        seen_program_status: false,
         created_at: 0,
         last_active_at: 0,
         archived_at: None,

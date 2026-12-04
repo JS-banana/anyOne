@@ -60,6 +60,9 @@ pub(super) struct Session {
     pub(super) catchup: Option<Catchup>,
     pub(super) recovering: bool,
     pub(super) stream_offset: u64,
+    pub(super) user_input_offset: Option<u64>,
+    pub(super) user_input_written: bool,
+    pub(super) input_fence: Option<(u32, Instant)>,
     pub(super) target: Size,
     pub(super) redraw: Option<Redraw>,
     pub(super) screen: Screen,
@@ -91,6 +94,9 @@ impl Session {
             catchup: None,
             recovering: false,
             stream_offset: 0,
+            user_input_offset: None,
+            user_input_written: false,
+            input_fence: None,
             target,
             redraw: None,
             screen,
@@ -177,6 +183,16 @@ impl Session {
         self.summary.has_user_input = true;
     }
 
+    pub(super) fn advance_user_input_boundary(&mut self) {
+        if self.user_input_written
+            && self
+                .user_input_offset
+                .is_some_and(|offset| self.stream_offset >= offset)
+        {
+            self.user_input();
+        }
+    }
+
     pub(super) fn finish_replay_render(&mut self) {
         // Keep the VT paused continuously if replay hands off to a redraw.
         // A renderer already scheduled by the host must not see a gap.
@@ -220,9 +236,10 @@ impl Session {
             || effects.callback_panicked;
         self.summary_pending |= changed;
         if let Some(status) = effects.status {
+            s.seen_program_status = true;
             s.status = status;
         }
-        for status in effects.status_changes {
+        for (status, at) in effects.status_changes {
             s.replay_saw_idle |= !output && status.state == 0;
             // An agy auth report can outlast startup's one-second grace.
             if (status.state, status.kind) != (3, 3)
@@ -234,14 +251,14 @@ impl Session {
                 continue;
             }
             self.last_status_change = Some(status.clone());
-            if !output {
+            if !output && status.state != 5 {
                 // Only the final effective status is a baseline. clear leaves
                 // this unchanged, even when it is the last report in history.
                 s.status_changes.clear();
             }
             s.status_changes.push(StatusChange {
                 status,
-                at: now,
+                at,
                 has_user_input: s.has_user_input,
             });
         }
@@ -251,6 +268,10 @@ impl Session {
         s.bells = s.bells.saturating_add(effects.bells);
         if effects.notification.is_some() {
             s.notification = effects.notification;
+            s.notification_context = effects
+                .notification_at
+                .filter(|_| output)
+                .map(|at| (at, s.has_user_input));
         }
         if effects.clipboard.is_some() {
             s.clipboard = effects.clipboard;
@@ -321,7 +342,13 @@ impl Session {
                 }
             }
         }
-        self.effects(effects, Instant::now(), output);
+        let now = Instant::now();
+        if let Some((_, at)) = effects.status_changes.last()
+            && let Some(access) = shared.inbox.lock().unwrap().sessions.get_mut(&id)
+        {
+            access.last_program_report = Some(*at);
+        }
+        self.effects(effects, now, output);
     }
 
     fn resize_terminal(&self, size: Size) -> Result<Effects, Error> {
@@ -419,6 +446,11 @@ impl Session {
         fresh.visible = self.visible;
         fresh.recovering = true;
         fresh.summary.has_user_input = self.summary.has_user_input;
+        if self.user_input_written {
+            fresh.user_input_written = true;
+            fresh.user_input_offset = self.user_input_offset;
+        }
+        fresh.summary.seen_program_status = self.summary.seen_program_status;
         fresh.summary.dropped_replies = self.summary.dropped_replies;
         fresh.summary.ignored_status = self.summary.ignored_status;
         fresh.summary.dropped_clipboard = self.summary.dropped_clipboard;
@@ -447,6 +479,7 @@ impl Session {
         self.summary.replay_saw_idle = false;
         self.summary.clipboard = None;
         self.summary.notification = None;
+        self.summary.notification_context = None;
         self.final_sent = self.summary.exit.is_some();
     }
 

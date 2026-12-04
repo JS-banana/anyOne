@@ -494,6 +494,65 @@ fn stale_input_credits_do_not_release_new_attachment_reservations() {
 }
 
 #[test]
+fn first_input_credit_cannot_make_older_stream_offsets_eligible() {
+    let home = temp();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (mut driver, mut peer) = driver(&shared, home.path());
+    driver.remote_event = Some(Box::new(|_| {}));
+    let callback: &Callback = &|_, _| {};
+    let uuid = test_uuid();
+    let id = inject_attach(&mut driver, &mut peer, SIZE, 0, callback);
+    driver.sessions.get_mut(&id).unwrap().summary.has_user_input = false;
+    driver.write(id, b"x".to_vec(), true);
+    flush(&mut driver);
+    let request_id = loop {
+        match request(&mut peer) {
+            Request::List { request_id } => break request_id,
+            Request::Restore { .. } => (),
+            other => panic!("unexpected request before boundary: {other:?}"),
+        }
+    };
+    assert!(matches!(request(&mut peer), Request::Input { bytes, .. } if bytes == b"x"));
+    let old = b"\x1b]7501;state=working:app=codex\x07\x1b]7501;state=idle:app=codex\x07";
+    let new = b"\x1b]7501;state=working:app=codex\x07\x1b]7501;state=done:app=codex\x07";
+    driver.message(
+        Message::Sessions {
+            request_id,
+            sessions: vec![protocol::Session {
+                uuid,
+                pid: 42,
+                size: SIZE,
+                head: 0,
+                tail: old.len() as u64,
+                exit: None,
+                group_alive: true,
+            }],
+        },
+        callback,
+    );
+    driver.message(Message::InputFlushed { uuid, bytes: 1 }, callback);
+    assert!(!driver.sessions[&id].summary.has_user_input);
+    driver.message(
+        output(uuid, 0, &[old.as_slice(), new.as_slice()].concat()),
+        callback,
+    );
+    let summary = &driver.sessions[&id].summary;
+    assert!(summary.has_user_input);
+    assert_eq!(
+        summary
+            .status_changes
+            .iter()
+            .map(|change| change.has_user_input)
+            .collect::<Vec<_>>(),
+        [false, false, true, true]
+    );
+}
+
+#[test]
 fn explicit_close_during_lagged_recovery_sends_close_and_ignores_late_attach() {
     let uuid = test_uuid();
     for close_already_queued in [false, true] {

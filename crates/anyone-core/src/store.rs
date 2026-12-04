@@ -21,6 +21,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (2, include_str!("store/migrations/002.sql")),
     (3, include_str!("store/migrations/003.sql")),
     (4, include_str!("store/migrations/004.sql")),
+    (5, include_str!("store/migrations/005.sql")),
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
 
@@ -161,6 +162,7 @@ pub struct Session {
     pub last_error: Option<String>,
     pub spawn_uncertain: bool,
     pub(crate) reset_vendor_on_spawn: bool,
+    pub(crate) seen_program_status: bool,
     pub created_at: i64,
     pub last_active_at: i64,
     pub archived_at: Option<i64>,
@@ -447,6 +449,7 @@ impl Store {
             last_error: None,
             spawn_uncertain: false,
             reset_vendor_on_spawn: false,
+            seen_program_status: false,
             created_at: session.created_at,
             last_active_at: session.status.last_active_at,
             archived_at: None,
@@ -492,6 +495,13 @@ impl Store {
                 status.last_active_at,
                 error
             ],
+        )
+    }
+
+    pub(crate) fn mark_program_status_seen(&mut self, id: &str) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET seen_program_status = 1 WHERE id = ?1",
+            [id],
         )
     }
 
@@ -683,7 +693,8 @@ const SELECT_PROFILE: &str = "SELECT id, agent_kind, name, model, effort, extra_
 const SELECT_SESSION: &str = "SELECT id, project_id, cwd, agent_kind, profile_id, model, effort,
     extra_args_json, extra_env_json, option_as_alt, vendor_session_id, transcript_path, title,
     title_is_manual, state, unread, closing, pid, pid_started_at, last_exit_code, last_exit_signal,
-    created_at, last_active_at, archived_at, last_error, spawn_uncertain, reset_vendor_on_spawn FROM sessions";
+    created_at, last_active_at, archived_at, last_error, spawn_uncertain, reset_vendor_on_spawn,
+    seen_program_status FROM sessions";
 
 fn read_project(row: &Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
@@ -747,6 +758,7 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         last_error: row.get(24)?,
         spawn_uncertain: row.get(25)?,
         reset_vendor_on_spawn: row.get(26)?,
+        seen_program_status: row.get(27)?,
     })
 }
 

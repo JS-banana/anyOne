@@ -21,13 +21,13 @@ enum RecoveryStep {
 }
 
 impl State {
-    pub(super) fn request_focus(&mut self, request: CommandId, uuid: Uuid) {
-        if let Err(error) = self.focus(request, uuid) {
+    pub(super) fn request_focus(&mut self, request: CommandId, uuid: Uuid, at: Instant) {
+        if let Err(error) = self.focus(request, uuid, at) {
             self.complete(request, Err(error));
         }
     }
 
-    fn focus(&mut self, request: CommandId, uuid: Uuid) -> Result<(), Error> {
+    fn focus(&mut self, request: CommandId, uuid: Uuid, at: Instant) -> Result<(), Error> {
         let index = self.index(uuid)?;
         if let Some(job) = &mut self.recovery {
             if job.uuid == uuid {
@@ -41,8 +41,9 @@ impl State {
         if !dormant {
             self.attach(index)?;
         }
-        self.clear_unread(index)?;
+        self.clear_unread(index, at)?;
         self.focused = Some(uuid);
+        self.record_foreground(at);
         self.push_snapshot();
         if dormant {
             let now = Instant::now();
@@ -174,6 +175,7 @@ impl State {
         s.row.pid_started_at = None;
         s.terminal_title = None;
         s.agy_auth_grace = None;
+        s.pending_auth = None;
         s.row.reset_vendor_on_spawn = reset_vendor;
         self.stop_vendor_lookup(index);
         self.push_snapshot();

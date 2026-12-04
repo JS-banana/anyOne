@@ -95,6 +95,8 @@ pub struct Summary {
     pub replay_baseline: bool,
     pub(crate) replay_saw_idle: bool,
     pub(crate) status_changes: Vec<StatusChange>,
+    pub(crate) seen_program_status: bool,
+    pub(crate) notification_context: Option<(Instant, bool)>,
     pub title: String,
     pub bells: u32,
     pub notification: Option<Notification>,
@@ -141,6 +143,7 @@ pub(super) struct Access {
     pub(super) screen: Screen,
     pub(super) writable: bool,
     pub(super) pending: usize,
+    pub(super) last_program_report: Option<Instant>,
 }
 
 pub(super) struct Shared {
@@ -572,6 +575,16 @@ impl Runtime {
         Ok(Arc::clone(
             &inbox.sessions.get(&id).ok_or(Error::Unknown)?.screen,
         ))
+    }
+
+    pub(crate) fn last_program_report(&self, id: u64) -> Option<Instant> {
+        self.shared
+            .inbox
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&id)?
+            .last_program_report
     }
 
     pub fn screen_text(&self, id: u64) -> Result<String, Error> {

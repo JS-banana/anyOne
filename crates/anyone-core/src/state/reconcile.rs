@@ -257,6 +257,7 @@ impl State {
                 let _ = self.runtime.release(id);
             }
             s.replaying = false;
+            s.pending_auth = None;
             s.displaced = false;
             self.stop_vendor_lookup(index);
         }
