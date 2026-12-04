@@ -44,10 +44,8 @@ fn concurrent_close_leaves_the_published_glyphs_readable() {
             // SAFETY: no other frame, atlas reset or runtime free can run here.
             let glyph = unsafe { &*frame.missing };
             // SAFETY: the atlas owns the glyph bytes until the next frame/reset.
-            assert_eq!(
-                unsafe { std::slice::from_raw_parts(glyph.text.ptr, glyph.text.len) },
-                b"Z"
-            );
+            let text = unsafe { std::slice::from_raw_parts(glyph.text.ptr, glyph.text.len) };
+            assert_eq!(text, b"Z");
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while Arc::strong_count(&screen) == initial {

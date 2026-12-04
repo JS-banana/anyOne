@@ -285,10 +285,8 @@ fn lagged_replaces_screen_and_reattaches_both_during_replay_and_live() {
             // owns the glyph payload even though lagged dropped the VT.
             let glyph = unsafe { &*frame.missing };
             // SAFETY: this text is owned by the same live glyph payload.
-            assert_eq!(
-                unsafe { std::slice::from_raw_parts(glyph.text.ptr, glyph.text.len) },
-                b"o"
-            );
+            let text = unsafe { std::slice::from_raw_parts(glyph.text.ptr, glyph.text.len) };
+            assert_eq!(text, b"o");
         }
         flush(&mut driver);
         let Request::Attach {
