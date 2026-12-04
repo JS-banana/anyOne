@@ -575,6 +575,11 @@ impl Closing {
         }
         self.signal = libc::SIGHUP;
         self.send_phase(pty, sampled_at, grace);
+        if !self.scan_failed && !self.send_failed {
+            // Finish an already empty session in the close turn. Further
+            // probes use the backoff timer, independently of PTY reads.
+            self.retry_at = sampled_at;
+        }
     }
 
     fn send_phase(&mut self, pty: &mut Pty, now: Instant, grace: Duration) {
