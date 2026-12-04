@@ -1163,11 +1163,7 @@ impl<'a> Driver<'a> {
                 // A host rebind repeats the window size. Internal replay/redraw
                 // calls still force resize: the PTY can be at a different size
                 // than the saved target while those paths catch up.
-                if self
-                    .sessions
-                    .get(&id)
-                    .is_some_and(|s| s.target != size || s.replaying() || s.redraw.is_some())
-                {
+                if self.sessions.get(&id).is_some_and(|s| s.target != size) {
                     self.resize(id, size);
                 }
             }

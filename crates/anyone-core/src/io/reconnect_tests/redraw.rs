@@ -314,6 +314,52 @@ fn deferred_redraw_skips_the_kick_if_the_screen_is_primary_on_first_show() {
 }
 
 #[test]
+fn same_size_host_resize_preserves_the_first_visible_redraw() {
+    let uuid = test_uuid();
+    let home = temp();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (mut driver, mut peer) = driver(&shared, home.path());
+    let callback: &Callback = &|_, _| {};
+    let history = b"\x1b[?1049hready";
+    let id = inject_attach(&mut driver, &mut peer, SIZE, history.len() as u64, callback);
+    driver.output(uuid, 0, history, callback);
+    assert!(matches!(
+        driver.sessions[&id].redraw,
+        Some(Redraw::WhenVisible(_))
+    ));
+
+    driver.command(Command::Visible(id, true), callback);
+    flush(&mut driver);
+    let Request::Resize {
+        request_id, size, ..
+    } = request(&mut peer)
+    else {
+        panic!("expected temporary resize");
+    };
+    assert_eq!(size, Size { cols: 79, ..SIZE });
+
+    driver.command(Command::Resize(id, SIZE), callback);
+    let s = &driver.sessions[&id];
+    assert!(matches!(s.redraw, Some(Redraw::Waiting(waiting)) if waiting == request_id));
+    assert!(s.screen.lock().unwrap().render_paused);
+
+    driver.message(Message::Ok { request_id }, callback);
+    let Some(Redraw::RestoreAt(due)) = driver.sessions[&id].redraw else {
+        panic!("expected a restore deadline");
+    };
+    driver.command(Command::Resize(id, SIZE), callback);
+    let s = &driver.sessions[&id];
+    assert!(matches!(s.redraw, Some(Redraw::RestoreAt(unchanged)) if unchanged == due));
+    assert!(s.screen.lock().unwrap().render_paused);
+    flush(&mut driver);
+    assert_quiet(&mut peer);
+}
+
+#[test]
 fn resize_during_redraw_sends_new_target_and_cancels_the_old_deadline() {
     let uuid = test_uuid();
     let home = temp();
