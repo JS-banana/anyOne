@@ -1,5 +1,159 @@
 use super::{reconciliation::insert_missing, *};
 
+#[test]
+fn reconnect_focus_restores_visibility_without_another_set_visible() {
+    let temp = temp();
+    let f = Fixture::new(temp.path());
+    f.warm();
+    let listener = bind(&f.home);
+    let reconnect = listener.try_clone().unwrap();
+    let (drop_peer, disconnect) = mpsc::channel();
+    let (listed, list_sent) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 0);
+        empty_list(&mut conn);
+        let Request::Spawn {
+            request_id, uuid, ..
+        } = request(&mut conn).unwrap()
+        else {
+            panic!("expected Spawn")
+        };
+        let session = live(uuid);
+        reply(
+            &mut conn,
+            Wire::Spawned {
+                request_id,
+                uuid,
+                pid: session.pid,
+            },
+        );
+        disconnect.recv_timeout(WAIT).unwrap();
+        drop(conn);
+        let mut conn = accepted(reconnect, protocol::VERSION, 1);
+        list(&mut conn, vec![session.clone()]);
+        listed.send(()).unwrap();
+        let mut attached = false;
+        while let Some(req) = request(&mut conn) {
+            match req {
+                Request::Attach {
+                    request_id,
+                    uuid: target,
+                    ..
+                } => {
+                    assert_eq!(target, uuid);
+                    assert!(!attached);
+                    attached = true;
+                    reply(
+                        &mut conn,
+                        Wire::Attached {
+                            request_id,
+                            uuid,
+                            pid: session.pid,
+                            size: SIZE,
+                            start: 0,
+                            end: 0,
+                            truncated: false,
+                            restore: Vec::new(),
+                            exit: None,
+                        },
+                    );
+                    reply(
+                        &mut conn,
+                        Wire::Output {
+                            uuid,
+                            offset: 0,
+                            bytes: b"reattached".to_vec(),
+                        },
+                    );
+                }
+                Request::List { request_id } => reply(
+                    &mut conn,
+                    Wire::Sessions {
+                        request_id,
+                        sessions: vec![session.clone()],
+                    },
+                ),
+                Request::Restore { .. } => (),
+                _ => panic!("unexpected request after reconnect"),
+            }
+        }
+        assert!(attached);
+    });
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let uuid = client.launch(&f.project, project, 1);
+    let show = client.workspace.set_visible(uuid, true).unwrap();
+    client.result(show).unwrap();
+    drop_peer.send(()).unwrap();
+    list_sent.recv_timeout(WAIT).unwrap();
+    client.snapshot(|s| {
+        session(s, uuid)
+            .is_some_and(|s| s.visible && s.core_id.is_none() && s.lifecycle == Lifecycle::Live)
+    });
+    let focus = client.workspace.focus(uuid).unwrap();
+    client.result(focus).unwrap();
+    let (s, ..) = client.snapshot(|s| s.focused == Some(uuid));
+    let id = session(&s, uuid).unwrap().core_id.unwrap();
+    client.wait(|event| matches!(event, Seen::Dirty(core, _) if *core == id));
+    eventually(|| {
+        client
+            .workspace
+            .runtime()
+            .screen_text(id)
+            .is_ok_and(|s| s.contains("reattached"))
+    });
+    drop(client);
+    peer.join().unwrap();
+}
+
+#[test]
+fn rejected_attach_forgets_the_stale_ring_and_requests_a_list() {
+    for (code, expected) in [
+        (ErrorCode::UnknownSession, RuntimeError::Unknown),
+        (ErrorCode::NotRunning, RuntimeError::NotRunning),
+    ] {
+        let temp = temp();
+        let f = Fixture::new(temp.path());
+        let uuid = insert_missing(&f.home, &f.project, Lifecycle::Exited);
+        let listener = bind(&f.home);
+        let (sent, listed) = mpsc::channel();
+        let peer = thread::spawn(move || {
+            let mut conn = accepted(listener, protocol::VERSION, 0);
+            let mut exited = live(uuid);
+            exited.exit = Some(Exit::Code(0));
+            list(&mut conn, vec![exited]);
+            let Request::Attach {
+                request_id,
+                uuid: target,
+                ..
+            } = request(&mut conn).unwrap()
+            else {
+                panic!("expected Attach")
+            };
+            assert_eq!(target, uuid);
+            reply(
+                &mut conn,
+                Wire::Error {
+                    request_id,
+                    code,
+                    message: String::new(),
+                },
+            );
+            empty_list(&mut conn);
+            sent.send(()).unwrap();
+            assert!(request(&mut conn).is_none());
+        });
+        let mut client = f.open();
+        let focus = client.workspace.focus(uuid).unwrap();
+        assert!(matches!(client.result(focus), Err(Error::Runtime(error)) if error == expected));
+        listed.recv_timeout(WAIT).unwrap();
+        let focus = client.workspace.focus(uuid).unwrap();
+        assert_eq!(client.result(focus).unwrap(), Outcome::Done);
+        drop(client);
+        peer.join().unwrap();
+    }
+}
+
 fn live(uuid: Uuid) -> Remote {
     Remote {
         uuid,

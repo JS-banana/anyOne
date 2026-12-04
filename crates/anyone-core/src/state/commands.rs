@@ -503,8 +503,20 @@ impl State {
         }
         if s.core_id.is_none() && matches!(s.lifecycle(), Lifecycle::Live | Lifecycle::Exited) {
             if let Some(size) = s.remote {
-                let id = self.runtime.attach(s.uuid, size).map_err(Error::Runtime)?;
+                let id = match self.runtime.attach(s.uuid, size) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        if matches!(error, RuntimeError::Unknown | RuntimeError::NotRunning) {
+                            s.remote = None;
+                            self.schedule_list();
+                        }
+                        return Err(Error::Runtime(error));
+                    }
+                };
                 s.core_id = Some(id);
+                if s.visible {
+                    self.runtime.visible(id, true).map_err(Error::Runtime)?;
+                }
             } else if s.lifecycle() == Lifecycle::Live {
                 let error = if self.inventory.incompatible {
                     RuntimeError::DaemonIncompatible
