@@ -88,7 +88,22 @@ impl State {
                 .last()
                 .map_or(at, |(previous, _)| at.max(*previous));
             self.foreground.push((at, focused));
+            self.runtime.request_activity_watermark();
         }
+    }
+
+    pub(super) fn trim_foreground(&mut self, delivered: Instant) {
+        let delivered = self
+            .activity_delivered
+            .map_or(delivered, |previous| previous.max(delivered));
+        self.activity_delivered = Some(delivered);
+        let oldest = self
+            .sessions
+            .iter()
+            .filter_map(|s| s.pending_auth.as_ref().map(|(change, _)| change.at))
+            .fold(delivered, Instant::min);
+        let before = self.foreground.partition_point(|(at, _)| *at <= oldest);
+        self.foreground.drain(..before.saturating_sub(1));
     }
 
     pub(super) fn auth_deadline(&self) -> Option<Instant> {
@@ -128,6 +143,9 @@ impl State {
                 self.warn(error);
             }
         }
+        if let Some(delivered) = self.activity_delivered {
+            self.trim_foreground(delivered);
+        }
     }
 
     pub(super) fn apply_terminal_notification(
@@ -140,15 +158,14 @@ impl State {
             s.row.seen_program_status = true;
             self.store.mark_program_status_seen(&s.row.id)?;
         }
-        if !s.row.seen_program_status
-            && !summary.replay_baseline
-            && !s.row.closing
-            && !s.ended()
-            && let Some((at, true)) = summary.notification_context
-            && foreground_at(&self.foreground, at) != Some(s.uuid)
-            && let Some(note) = &summary.notification
-        {
-            (self.events)(Event::Notification(s.uuid, note));
+        if !s.row.seen_program_status && !summary.replay_baseline && !s.row.closing && !s.ended() {
+            for notification in &summary.notifications {
+                if notification.has_user_input
+                    && foreground_at(&self.foreground, notification.at) != Some(s.uuid)
+                {
+                    (self.events)(Event::Notification(s.uuid, &notification.note));
+                }
+            }
         }
         Ok(())
     }

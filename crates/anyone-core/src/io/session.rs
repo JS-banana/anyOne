@@ -2,10 +2,13 @@
 use super::{
     IO_BUDGET, RESTORE_REQUEST,
     runtime::{
-        Callback, Command, Error, Event, Input, Screen, Shared, StatusChange, Summary, WRITE_LIMIT,
+        Callback, Command, Error, Event, Input, Screen, Shared, StatusChange, Summary,
+        TerminalNotification, WRITE_LIMIT,
     },
 };
-use crate::vt::{Effects, HOLD_LIMIT, ProgramStatus, RestoreError, pointer::MouseMode};
+use crate::vt::{
+    Effects, HOLD_LIMIT, NOTIFICATION_BATCH_LIMIT, ProgramStatus, RestoreError, pointer::MouseMode,
+};
 use anyoned::protocol::{Exit, Request, Size, Uuid};
 use std::time::{Duration, Instant};
 
@@ -79,7 +82,7 @@ pub(super) struct Session {
     hold_due: Option<Instant>,
     pub(super) summary: Summary,
     last_status_change: Option<ProgramStatus>,
-    last_summary: Option<Instant>,
+    pub(super) last_summary: Option<Instant>,
     summary_pending: bool,
     final_sent: bool,
     restore_pending: Option<RestoreCheck>,
@@ -204,8 +207,8 @@ impl Session {
             for change in &mut self.summary.status_changes {
                 change.has_user_input |= change.at >= at;
             }
-            if let Some((time, eligible)) = &mut self.summary.notification_context {
-                *eligible |= *time >= at;
+            for notification in &mut self.summary.notifications {
+                notification.has_user_input |= notification.at >= at;
             }
         }
         self.confirm_user_input_boundary();
@@ -264,7 +267,7 @@ impl Session {
         let changed = effects.status.is_some()
             || effects.title.is_some()
             || effects.bells != 0
-            || effects.notification.is_some()
+            || !effects.notifications.is_empty()
             || effects.clipboard.is_some()
             || effects.ignored_status != 0
             || effects.dropped_clipboard != 0
@@ -301,12 +304,20 @@ impl Session {
             s.title = title;
         }
         s.bells = s.bells.saturating_add(effects.bells);
-        if effects.notification.is_some() {
-            s.notification = effects.notification;
-            s.notification_context = effects
-                .notification_at
-                .filter(|_| output)
-                .map(|at| (at, s.has_user_input));
+        if output {
+            let remaining = NOTIFICATION_BATCH_LIMIT - s.notifications.len();
+            s.notifications
+                .extend(
+                    effects
+                        .notifications
+                        .into_iter()
+                        .take(remaining)
+                        .map(|(at, note)| TerminalNotification {
+                            at,
+                            note,
+                            has_user_input: s.has_user_input,
+                        }),
+                );
         }
         if effects.clipboard.is_some() {
             s.clipboard = effects.clipboard;
@@ -506,6 +517,16 @@ impl Session {
         }
     }
 
+    pub(super) fn pending_activity(&self) -> Option<Instant> {
+        self.summary
+            .status_changes
+            .first()
+            .map(|change| change.at)
+            .into_iter()
+            .chain(self.summary.notifications.first().map(|note| note.at))
+            .min()
+    }
+
     pub(super) fn publish_summary(&mut self, id: u64, callback: &Callback) {
         self.last_summary = Some(Instant::now());
         callback(id, Event::Summary(&self.summary));
@@ -514,8 +535,7 @@ impl Session {
         self.summary.status_changes.clear();
         self.summary.replay_saw_idle = false;
         self.summary.clipboard = None;
-        self.summary.notification = None;
-        self.summary.notification_context = None;
+        self.summary.notifications.clear();
         self.final_sent = self.summary.exit.is_some();
     }
 

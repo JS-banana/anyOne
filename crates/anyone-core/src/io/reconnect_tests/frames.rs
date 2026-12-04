@@ -121,14 +121,14 @@ fn a_single_output_frame_switches_effects_and_releases_deferred_input_at_end() {
     };
     assert_eq!(history.status.unwrap().state, 0);
     assert_eq!(history.bells, 0);
-    assert!(history.notification.is_none() && history.clipboard.is_none());
+    assert!(history.notifications.is_empty() && history.clipboard.is_none());
     assert_eq!((history.dropped_replies, history.dropped_clipboard), (0, 0));
     assert!(matches!(rx.recv_timeout(WAIT).unwrap(), Seen::Dirty(session) if session == id));
     let summary = observe(&rx, |event| match event {
         Seen::Summary(_, s) => Some(s),
         _ => None,
     });
-    assert_eq!(summary.notification.unwrap().body, "delivered");
+    assert_eq!(summary.notifications[0].note.body, "delivered");
     assert_eq!(summary.clipboard.as_deref(), Some("live"));
     assert_eq!(summary.bells, 1);
     let expected = b"raw\x1b[13;2u\x1b[Itext\x1b[200~word\x1b[201~\x1b[1;1R";

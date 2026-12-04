@@ -4,7 +4,9 @@ fn select(client: &mut Client, uuid: Uuid) -> u64 {
     let focus = client.workspace.focus(uuid).unwrap();
     assert_eq!(client.result(focus).unwrap(), Outcome::Done);
     client
-        .snapshot(|s| s.focused == Some(uuid))
+        .snapshot(|s| {
+            s.focused == Some(uuid) && session(s, uuid).is_some_and(|s| s.core_id.is_some())
+        })
         .0
         .sessions
         .iter()
@@ -315,11 +317,11 @@ fn terminal_notifications_fall_back_only_until_a_root_program_report() {
 }
 
 #[test]
-fn reports_in_one_summary_use_focus_between_frames() {
+fn delayed_focus_commands_use_the_event_clock_between_frames() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
     let uuid = super::reconciliation::insert_missing(&f.home, &f.project, "Starting");
-    let other = io::new_uuid().unwrap();
+    let other = super::reconciliation::insert_missing(&f.home, &f.project, "Starting");
     let (mut store, _) = store::Store::open_at(&f.home).unwrap();
     let model = store.load().unwrap();
     let notifications = Arc::new(Mutex::new(Vec::new()));
@@ -336,12 +338,13 @@ fn reports_in_one_summary_use_focus_between_frames() {
             }
         }),
     );
-    let start = Instant::now();
-    state.app_active = true;
-    state.focused = Some(uuid);
-    state.record_foreground(start);
-    state.focused = Some(other);
-    state.record_foreground(start + Duration::from_millis(20));
+    let start = Instant::now() - Duration::from_secs(1);
+    let at = |ms| start + Duration::from_millis(ms);
+    // These interface events all predate consumption of the commands and
+    // the combined summary. B became focused between the two report pairs.
+    state.command(1, Action::SetAppActive(true, at(0)));
+    state.command(2, Action::Focus(uuid, at(1)));
+    state.command(3, Action::Focus(other, at(20)));
     let report = |state, kind, ms| io::StatusChange {
         status: ProgramStatus {
             state,
@@ -350,12 +353,12 @@ fn reports_in_one_summary_use_focus_between_frames() {
             message: String::new(),
             progress: -1,
         },
-        at: start + Duration::from_millis(ms),
+        at: at(ms),
         has_user_input: true,
     };
     state
         .apply_statuses(
-            0,
+            state.index(uuid).unwrap(),
             &Summary {
                 status_changes: vec![
                     report(1, 0, 5),
@@ -368,7 +371,7 @@ fn reports_in_one_summary_use_focus_between_frames() {
         )
         .unwrap();
     assert_eq!(&*notifications.lock().unwrap(), &["claude · 等你确认权限"]);
-    assert!(state.sessions[0].row.unread);
+    assert!(state.sessions[state.index(uuid).unwrap()].row.unread);
 }
 
 #[test]
@@ -509,14 +512,13 @@ fn reopening_observes_unselected_completion_and_releases_prevent_sleep() {
     fs::write(f.home.join("history"), b"").unwrap();
     eventually(|| remote_list(&f.home)[0].tail > tail);
     let mut client = f.open();
-    let (snapshot, ..) = client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
+    let (snapshot, ready) = status_after(&mut client, uuid, 0, Lifecycle::Ready);
     let id = session(&snapshot, uuid).unwrap().core_id.unwrap();
     client.wait(|event| {
         matches!(event, Seen::ProgramReport {
         id: core, state: Some((2, _)), replay: true, had_input: true
     } if *core == id)
     });
-    let (_, ready) = status_after(&mut client, uuid, 0, Lifecycle::Ready);
     assert!(!ready.unread);
     assert_no_notices(&mut client);
     fs::write(f.home.join("live"), b"").unwrap();
@@ -620,4 +622,86 @@ fn opening_an_old_failed_exit_uses_error_even_without_a_daemon_ring() {
     assert_eq!(s.lifecycle, Lifecycle::Error);
     assert_eq!(s.last_exit_code, Some(7));
     assert_eq!(s.last_active_at, 1);
+}
+
+#[test]
+fn activity_watermark_preserves_delayed_auth_and_checks_each_terminal_notification() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let uuid = super::reconciliation::insert_missing(&f.home, &f.project, "Starting");
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let saved = store.load().unwrap();
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let captured = notices.clone();
+    let mut state = State::new(
+        store,
+        saved,
+        Arc::new(daemon.runtime(Box::new(|_, _| {}))),
+        Arc::default(),
+        f.home.clone(),
+        Arc::new(move |event| {
+            if let Event::Notification(_, note) = event {
+                captured.lock().unwrap().push(note.body.clone());
+            }
+        }),
+    );
+    let base = Instant::now() - Duration::from_secs(1);
+    let at = |ms| base + Duration::from_millis(ms);
+    state.command(1, Action::Focus(uuid, at(0)));
+    state.command(2, Action::SetAppActive(true, at(1)));
+    state.command(3, Action::SetAppActive(false, at(10)));
+    state.command(4, Action::SetAppActive(true, at(20)));
+    state.command(5, Action::SetAppActive(false, at(30)));
+    state.sessions[0].pending_auth = Some((
+        io::StatusChange {
+            status: ProgramStatus {
+                state: 3,
+                kind: 3,
+                app: "agy".into(),
+                message: String::new(),
+                progress: -1,
+            },
+            at: at(14),
+            has_user_input: false,
+        },
+        false,
+    ));
+    state.trim_foreground(at(35));
+    assert_eq!(
+        state
+            .foreground
+            .iter()
+            .map(|&(at, _)| at)
+            .collect::<Vec<_>>(),
+        [at(10), at(20), at(30)]
+    );
+    let terminal_note = |ms, has_user_input, body: &str| io::TerminalNotification {
+        at: at(ms),
+        has_user_input,
+        note: Notification {
+            title: "TUI".into(),
+            body: body.into(),
+        },
+    };
+    state
+        .apply_terminal_notification(
+            0,
+            &Summary {
+                notifications: vec![
+                    terminal_note(11, false, "before input"),
+                    terminal_note(12, true, "background"),
+                    terminal_note(23, true, "foreground"),
+                    terminal_note(31, true, "background again"),
+                ],
+                ..Summary::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        &*notices.lock().unwrap(),
+        &["background", "background again"]
+    );
+    state.sessions[0].pending_auth = None;
+    state.trim_foreground(at(35));
+    assert_eq!(state.foreground, [(at(30), None)]);
 }

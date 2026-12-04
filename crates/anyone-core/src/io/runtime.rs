@@ -96,10 +96,9 @@ pub struct Summary {
     pub(crate) replay_saw_idle: bool,
     pub(crate) status_changes: Vec<StatusChange>,
     pub(crate) seen_program_status: bool,
-    pub(crate) notification_context: Option<(Instant, bool)>,
+    pub(crate) notifications: Vec<TerminalNotification>,
     pub title: String,
     pub bells: u32,
-    pub notification: Option<Notification>,
     pub clipboard: Option<String>,
     pub exit: Option<Exit>,
     pub dropped_replies: u64,
@@ -115,6 +114,14 @@ pub(crate) struct StatusChange {
     pub status: ProgramStatus,
     pub at: Instant,
     pub has_user_input: bool,
+}
+
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct TerminalNotification {
+    pub at: Instant,
+    pub has_user_input: bool,
+    pub note: Notification,
 }
 
 pub enum Event<'a> {
@@ -136,6 +143,7 @@ pub(crate) enum RemoteEvent {
     WatchFailed(Uuid),
     AttachResult(u64, Result<u64, Error>),
     ReplayProgress(u64, Instant),
+    ActivityDelivered(Instant),
 }
 
 pub(super) type RemoteCallback = dyn Fn(RemoteEvent) + Send;
@@ -175,6 +183,7 @@ pub(super) enum Command {
     ListSessions,
     Attach(Uuid, Size, AnyoneOptionAsAlt, AttachReply),
     CancelAttach(u64),
+    ActivityWatermark,
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
     Write(u64, Vec<u8>, bool),
     Input(u64, Input),
@@ -425,6 +434,13 @@ impl Runtime {
             Ok(())
         })?;
         recv.recv().map_err(|_| Error::Stopped)?
+    }
+
+    pub(crate) fn request_activity_watermark(&self) {
+        let _ = self.submit(|inbox| {
+            inbox.commands.push_back(Command::ActivityWatermark);
+            Ok(())
+        });
     }
 
     pub(crate) fn attach_workspace(

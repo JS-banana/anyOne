@@ -30,6 +30,8 @@ pub struct Notification {
     pub body: String,
 }
 
+pub(crate) const NOTIFICATION_BATCH_LIMIT: usize = 16;
+
 #[derive(Default)]
 pub(crate) struct Effects {
     pub replies: Vec<Vec<u8>>,
@@ -38,8 +40,7 @@ pub(crate) struct Effects {
     pub status_changes: Vec<(ProgramStatus, Instant)>,
     pub title: Option<String>,
     pub bells: u32,
-    pub notification: Option<Notification>,
-    pub notification_at: Option<Instant>,
+    pub notifications: Vec<(Instant, Notification)>,
     pub clipboard: Option<String>,
     pub ignored_status: u64,
     pub dropped_clipboard: u64,
@@ -300,11 +301,15 @@ extern "C" fn notification(_: Handle, data: *mut c_void, request: *const Notific
         }
         // SAFETY: Ghostty supplies a valid borrowed request for this call.
         let request = unsafe { &*request };
-        r.effects.notification = Some(Notification {
-            title: request.title.cleaned(),
-            body: request.body.cleaned(),
-        });
-        r.effects.notification_at = Some(Instant::now());
+        if r.effects.notifications.len() < NOTIFICATION_BATCH_LIMIT {
+            r.effects.notifications.push((
+                Instant::now(),
+                Notification {
+                    title: request.title.cleaned(),
+                    body: request.body.cleaned(),
+                },
+            ));
+        }
     });
 }
 

@@ -177,7 +177,7 @@ fn queries_sizes_and_sanitizes_effects() {
     assert_eq!(status.message, "beforeafter");
     assert_eq!(effects.ignored_status, 1);
     assert_eq!(
-        effects.notification,
+        effects.notifications.last().map(|(_, note)| note.clone()),
         Some(Notification {
             title: "title".into(),
             body: "body".into()
@@ -257,4 +257,19 @@ fn bench_vt() {
     }
     let mixed = FIXTURES.map(|(_, data)| data).concat();
     sample("mixed", &mixed, 100_000_000);
+}
+
+#[test]
+fn terminal_notifications_keep_the_first_batch_in_feed_order() {
+    let mut terminal = Terminal::new(80, 24).unwrap();
+    let sequences = (0..super::NOTIFICATION_BATCH_LIMIT + 3)
+        .map(|index| format!("\x1b]777;notify;Title;{index}\x07"))
+        .collect::<String>();
+    terminal.write(sequences.as_bytes());
+    let notes = terminal.drain().notifications;
+    assert_eq!(notes.len(), super::NOTIFICATION_BATCH_LIMIT);
+    for (index, (at, note)) in notes.iter().enumerate() {
+        assert_eq!(note.body, index.to_string());
+        assert!(*at >= notes[0].0);
+    }
 }

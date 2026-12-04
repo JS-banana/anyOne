@@ -22,6 +22,8 @@ use crate::{
 };
 use anyoned::protocol::{ErrorCode, Message, Request, Size, Uuid};
 use daemon::{FIRST_INPUT_REQUEST, Handshake, Socket};
+#[cfg(test)]
+pub(crate) use runtime::TerminalNotification;
 use runtime::{
     Access, AttachReply, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, RemoteCallback,
     ResolvedSpawn, Screen, Shared, SpawnReply,
@@ -98,6 +100,7 @@ struct Driver<'a> {
     remote_event: Option<Box<RemoteCallback>>,
     attaching: HashMap<u32, PendingAttach>,
     restore_errors: u64,
+    send_activity_watermark: bool,
     socket: Option<Socket>,
     home: Option<PathBuf>,
     executable: Option<PathBuf>,
@@ -123,6 +126,7 @@ impl<'a> Driver<'a> {
             remote_event,
             attaching: HashMap::new(),
             restore_errors: 0,
+            send_activity_watermark: false,
             socket: None,
             home,
             executable,
@@ -969,6 +973,7 @@ impl<'a> Driver<'a> {
         let mut commands = VecDeque::with_capacity(MOTION_QUEUE_LIMIT);
         let mut read = false;
         let mut write = false;
+        let mut last_delivery = None;
         #[cfg(test)]
         let mut timer_woke = false;
         loop {
@@ -1058,6 +1063,19 @@ impl<'a> Driver<'a> {
                 next = next.into_iter().chain(deadline).min();
                 precise |= s.dirty_due.is_some();
                 replay_pending |= s.replay.is_some();
+                if self.remote_event.is_some() {
+                    oldest_pending = oldest_pending.into_iter().chain(s.pending_activity()).min();
+                    newest_delivery = newest_delivery.max(s.last_summary);
+                }
+            }
+            if self.remote_event.is_some()
+                && (std::mem::take(&mut self.send_activity_watermark)
+                    || newest_delivery > last_delivery)
+            {
+                last_delivery = newest_delivery;
+                self.report_remote(RemoteEvent::ActivityDelivered(
+                    oldest_pending.unwrap_or_else(Instant::now),
+                ));
             }
             // Darwin's normal utility-QoS timer coalescing can turn a 4 ms
             // visible echo wake into tens of ms. Keep the existing coalescing
@@ -1265,6 +1283,7 @@ impl<'a> Driver<'a> {
                 self.attach(uuid, size, option, reply, callback)
             }
             Command::CancelAttach(ticket) => self.cancel_attach(ticket),
+            Command::ActivityWatermark => self.send_activity_watermark = true,
             Command::Replay(bytes, size, reply) => {
                 let _ = reply.send(self.replay(bytes, size));
             }

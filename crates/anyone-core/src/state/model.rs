@@ -110,6 +110,7 @@ pub(super) struct State {
     pub focused: Option<Uuid>,
     pub app_active: bool,
     pub foreground: Vec<(Instant, Option<Uuid>)>,
+    pub activity_delivered: Option<Instant>,
     pub hydrated: Option<env::Hydrated>,
     pub environment_refresh: Option<(bool, u64)>,
     hydration: Option<JoinHandle<()>>,
@@ -157,6 +158,7 @@ impl State {
             focused: None,
             app_active: false,
             foreground: Vec::new(),
+            activity_delivered: None,
             git_thread: None,
             git_pending: VecDeque::new(),
             inventory: Inventory::default(),
@@ -272,7 +274,10 @@ impl State {
             if self.inventory.listing
                 && matches!(
                     message,
-                    Message::Command(..) | Message::Launch(..) | Message::Summary(..)
+                    Message::Command(..)
+                        | Message::Launch(..)
+                        | Message::Summary(..)
+                        | Message::Remote(io::RemoteEvent::ActivityDelivered(_))
                 )
             {
                 deferred.push_back(message);
