@@ -4,6 +4,8 @@ use std::mem::MaybeUninit;
 
 use libc::pid_t;
 
+use super::signal_process_group;
+
 const MAX_PROCESSES: usize = 4096;
 const MAX_DEPTH: usize = 64;
 
@@ -56,11 +58,38 @@ impl Process {
 #[derive(Default)]
 pub(super) struct Descendants {
     records: HashMap<pid_t, (Process, usize)>,
+    groups: HashMap<pid_t, Vec<Identity>>,
     truncated: bool,
     reported: bool,
 }
 
 impl Descendants {
+    pub fn signal_groups(&mut self, root_pgid: pid_t, root: Option<pid_t>, signal: libc::c_int) {
+        let live = self.refresh(root);
+        let mut previous = std::mem::take(&mut self.groups);
+        previous.retain(|&pgid, members| {
+            members.iter().any(|member| {
+                live.get(&member.pid)
+                    .is_some_and(|now| now.identity == *member && now.pgid == pgid)
+            })
+        });
+        for process in live.values() {
+            let pgid = process.pgid;
+            // Admit only a descendant's own group, or one already anchored
+            // by a known member even after its leader has gone.
+            if pgid > 1
+                && pgid != root_pgid
+                && (live.contains_key(&pgid) || previous.contains_key(&pgid))
+            {
+                self.groups.entry(pgid).or_default().push(process.identity);
+            }
+        }
+        self.groups.retain(|&pgid, members| {
+            // Check again immediately before kill: the scan can be stale.
+            has_member(pgid, members) && signal_process_group(pgid, signal)
+        });
+    }
+
     /// `root` is only supplied while the PTY owns its unreaped child PID.
     /// Keep the other identities across scans so reparenting does not lose them.
     pub fn refresh(&mut self, root: Option<pid_t>) -> HashMap<pid_t, Process> {
@@ -130,4 +159,10 @@ impl Descendants {
     pub fn take_limit_notice(&mut self) -> bool {
         self.truncated && !std::mem::replace(&mut self.reported, true)
     }
+}
+
+fn has_member(pgid: pid_t, members: &[Identity]) -> bool {
+    members.iter().any(|member| {
+        Process::read(member.pid).is_some_and(|now| now.identity == *member && now.pgid == pgid)
+    })
 }

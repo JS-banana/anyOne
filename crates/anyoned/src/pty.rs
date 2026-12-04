@@ -1,4 +1,7 @@
 //! Darwin PTY ownership and process lifecycle. Independent of VT and kqueue.
+mod descendants;
+
+use descendants::Descendants;
 use std::ffi::{CStr, CString, OsString, c_int, c_ulong};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -51,6 +54,7 @@ pub struct Pty {
     pid: libc::pid_t,
     exit: Option<Exit>,
     group_gone: bool,
+    descendants: Option<Descendants>,
 }
 
 fn cvt(value: c_int) -> io::Result<c_int> {
@@ -274,6 +278,7 @@ impl Pty {
             pid,
             exit: None,
             group_gone: false,
+            descendants: None,
         })
     }
 
@@ -327,13 +332,41 @@ impl Pty {
     /// another signal to an ID once it is known to be reusable.
     pub fn signal_group(&mut self, signal: c_int) -> bool {
         if !self.group_gone {
-            // SAFETY: pid is a positive child ID, never 0 or 1; negation
-            // addresses a process group, not all processes.
-            self.group_gone = unsafe { libc::kill(-self.pid, signal) } == -1
-                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            // An unreaped child pins its PID. After reap, Darwin still reserves
+            // the ID while the original group exists. A new PID with that ID
+            // means the original group is gone.
+            if signal != 0 && self.exit.is_some() {
+                // SAFETY: pid is the positive PTY child ID; zero only probes it.
+                let result = unsafe { libc::kill(self.pid, 0) };
+                if result == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                    self.group_gone = true;
+                    return false;
+                }
+            }
+            self.group_gone = !signal_process_group(self.pid, signal);
         }
         !self.group_gone
     }
+
+    fn signal_close(&mut self, signal: c_int) -> bool {
+        self.descendants
+            .get_or_insert_with(Descendants::default)
+            .signal_groups(self.pid, self.exit.is_none().then_some(self.pid), signal);
+        self.signal_group(signal)
+    }
+
+    pub(crate) fn take_close_limit_notice(&mut self) -> bool {
+        self.descendants
+            .as_mut()
+            .is_some_and(Descendants::take_limit_notice)
+    }
+}
+
+fn signal_process_group(pgid: libc::pid_t, signal: c_int) -> bool {
+    // SAFETY: only negate group IDs greater than 1 to avoid broadcast sends.
+    pgid > 1
+        && (unsafe { libc::kill(-pgid, signal) } == 0
+            || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH))
 }
 
 /// Driven by process/EOF events and a one-shot timer, not a blocking wait.
@@ -346,9 +379,9 @@ pub struct Closing {
 
 impl Closing {
     pub fn start(pty: &mut Pty, now: Instant, grace: Duration) -> Self {
-        pty.signal_group(libc::SIGHUP);
+        pty.signal_close(libc::SIGHUP);
         Self {
-            deadline: now + grace,
+            deadline: Instant::now().max(now) + grace,
             next_signal: libc::SIGTERM,
             retry: Duration::from_millis(1),
         }
@@ -361,14 +394,14 @@ impl Closing {
         if now >= self.deadline {
             match self.next_signal {
                 libc::SIGTERM => {
-                    if !pty.signal_group(libc::SIGTERM) {
+                    if !pty.signal_close(libc::SIGTERM) {
                         return None;
                     }
                     self.next_signal = libc::SIGKILL;
-                    self.deadline = now + grace;
+                    self.deadline = Instant::now().max(now) + grace;
                 }
                 libc::SIGKILL => {
-                    if !pty.signal_group(libc::SIGKILL) {
+                    if !pty.signal_close(libc::SIGKILL) {
                         return None;
                     }
                     self.next_signal = 0;

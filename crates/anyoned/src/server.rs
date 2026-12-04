@@ -451,6 +451,11 @@ impl Server {
                     }
                 }
             };
+            if s.pty.take_close_limit_notice() {
+                self.endpoint
+                    .log
+                    .record("PTY descendant scan reached its process or depth limit");
+            }
             for (id, bytes) in progress.flushed {
                 if let Some(client) = self.clients.get_mut(&id) {
                     client.enqueue(Message::InputFlushed { uuid, bytes });
