@@ -1,8 +1,11 @@
 import AppKit
+import SwiftUI
 
 @MainActor
 final class MainWindow {
   let window: NSWindow
+  private let split = NSSplitViewController()
+  private let titleBar = NSHostingView(rootView: WorkspaceTitleBar())
   private let rowLabels: [NSTextField]
   private let status: NSTextField
 
@@ -11,14 +14,15 @@ final class MainWindow {
     let root = Self.pane(color: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.14, alpha: 1))
     content.view = root
 
-    let split = NSSplitViewController()
     split.splitView.isVertical = true
     split.splitView.dividerStyle = .thin
     let sidebar = NSSplitViewItem(sidebarWithViewController: Self.sidebar(version: version))
     sidebar.canCollapse = true
-    sidebar.minimumThickness = 220
-    sidebar.maximumThickness = 380
-    sidebar.preferredThicknessFraction = min(300 / size.width, 0.45)
+    sidebar.canCollapseFromWindowResize = false
+    sidebar.minimumThickness = 240
+    sidebar.maximumThickness = 420
+    sidebar.holdingPriority = .defaultHigh
+    sidebar.preferredThicknessFraction = 300 / size.width
     split.addSplitViewItem(sidebar)
 
     let welcome = NSViewController()
@@ -59,14 +63,16 @@ final class MainWindow {
     }
 
     let topBar = Self.pane(color: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1))
-    let appName = Self.label("anyOne", size: 13, weight: .semibold)
-    appName.translatesAutoresizingMaskIntoConstraints = false
     let toggle = NSButton(
-      title: "侧栏", target: split, action: #selector(NSSplitViewController.toggleSidebar(_:)))
-    toggle.bezelStyle = .inline
+      image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "显示或隐藏边栏")!,
+      target: split, action: #selector(NSSplitViewController.toggleSidebar(_:)))
+    toggle.isBordered = false
+    toggle.contentTintColor = .secondaryLabelColor
+    toggle.toolTip = "显示或隐藏边栏"
+    titleBar.translatesAutoresizingMaskIntoConstraints = false
     toggle.translatesAutoresizingMaskIntoConstraints = false
+    topBar.addSubview(titleBar)
     topBar.addSubview(toggle)
-    topBar.addSubview(appName)
     content.addChild(split)
     root.addSubview(topBar)
     root.addSubview(split.view)
@@ -76,11 +82,15 @@ final class MainWindow {
       topBar.topAnchor.constraint(equalTo: root.topAnchor),
       topBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
       topBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-      topBar.heightAnchor.constraint(equalToConstant: 46),
-      toggle.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 86),
+      topBar.heightAnchor.constraint(equalToConstant: 40),
+      toggle.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 79),
       toggle.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-      appName.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
-      appName.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+      toggle.widthAnchor.constraint(equalToConstant: 28),
+      toggle.heightAnchor.constraint(equalToConstant: 26),
+      titleBar.topAnchor.constraint(equalTo: topBar.topAnchor),
+      titleBar.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
+      titleBar.leadingAnchor.constraint(equalTo: topBar.leadingAnchor),
+      titleBar.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
       split.view.topAnchor.constraint(equalTo: topBar.bottomAnchor),
       split.view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
       split.view.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -100,8 +110,14 @@ final class MainWindow {
     if let terminal { window.initialFirstResponder = terminal }
     window.setContentSize(size)
     root.layoutSubtreeIfNeeded()
-    split.splitView.setPosition(min(300, size.width * 0.45), ofDividerAt: 0)
+    split.splitView.setPosition(300, ofDividerAt: 0)
     update(WelcomeState())
+  }
+
+  func updateTitle(project: String?, session: WorkspaceSnapshot.Session?) {
+    let updated = WorkspaceTitleBar(
+      project: project, agent: session?.agentKind, model: session?.model, effort: session?.effort)
+    if titleBar.rootView != updated { titleBar.rootView = updated }
   }
 
   func update(_ state: WelcomeState) {
