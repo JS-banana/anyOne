@@ -2,21 +2,41 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class MainWindow {
+final class MainWindow: NSObject, NSWindowDelegate {
   let window: NSWindow
   private let split = NSSplitViewController()
+  private let sidebarState = SidebarState()
+  private lazy var sidebarHost = NSHostingController(
+    rootView: WorkspaceSidebar(state: sidebarState))
+  private var sidebar: NSSplitViewItem { split.splitViewItems[0] }
+  private var sidebarPreferences = SidebarPreferences()
+  private var restoringSidebar = false
+  private var timeRefresh: Timer?
+  private var snapshotValue: WorkspaceSnapshot?
+  private var selection: UUID?
+  private var savesSidebar = false
   private let titleBar = NSHostingView(rootView: WorkspaceTitleBar())
   private let rowLabels: [NSTextField]
   private let status: NSTextField
 
-  init(size: NSSize, version: String, terminal: TerminalView? = nil) {
+  init(size: NSSize, terminal: TerminalView? = nil) {
+    window = NSWindow(
+      contentRect: NSRect(origin: .zero, size: size),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      backing: .buffered, defer: false)
+    status = Self.label("", size: 13, color: .secondaryLabelColor)
+    rowLabels = WelcomeState.kinds.map { _ in Self.label("", size: 14) }
+    super.init()
+    window.delegate = self
+    sidebarHost.sizingOptions = []
+    titleBar.sizingOptions = []
     let content = NSViewController()
     let root = Self.pane(color: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.14, alpha: 1))
     content.view = root
 
     split.splitView.isVertical = true
     split.splitView.dividerStyle = .thin
-    let sidebar = NSSplitViewItem(sidebarWithViewController: Self.sidebar(version: version))
+    let sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
     sidebar.canCollapse = true
     sidebar.canCollapseFromWindowResize = false
     sidebar.minimumThickness = 240
@@ -27,8 +47,6 @@ final class MainWindow {
 
     let welcome = NSViewController()
     welcome.view = Self.pane(color: NSColor(srgbRed: 0.09, green: 0.10, blue: 0.13, alpha: 1))
-    status = Self.label("", size: 13, color: .secondaryLabelColor)
-    rowLabels = WelcomeState.kinds.map { _ in Self.label("", size: 14) }
     let rows = zip(WelcomeState.kinds, rowLabels).map { kind, value in
       let name = Self.label(kind, size: 14, weight: .semibold)
       name.widthAnchor.constraint(equalToConstant: 72).isActive = true
@@ -65,7 +83,7 @@ final class MainWindow {
     let topBar = Self.pane(color: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1))
     let toggle = NSButton(
       image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "显示或隐藏边栏")!,
-      target: split, action: #selector(NSSplitViewController.toggleSidebar(_:)))
+      target: self, action: #selector(toggleSidebar(_:)))
     toggle.isBordered = false
     toggle.contentTintColor = .secondaryLabelColor
     toggle.toolTip = "显示或隐藏边栏"
@@ -97,10 +115,6 @@ final class MainWindow {
       split.view.trailingAnchor.constraint(equalTo: root.trailingAnchor),
     ])
 
-    window = NSWindow(
-      contentRect: NSRect(origin: .zero, size: size),
-      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-      backing: .buffered, defer: false)
     window.title = "anyOne"
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
@@ -110,7 +124,11 @@ final class MainWindow {
     if let terminal { window.initialFirstResponder = terminal }
     window.setContentSize(size)
     root.layoutSubtreeIfNeeded()
-    split.splitView.setPosition(300, ofDividerAt: 0)
+    split.splitView.setPosition(sidebarPreferences.width, ofDividerAt: 0)
+    sidebarHost.rootView.toggleProject = { [weak self] id in self?.toggleProject(id) }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(sidebarResized),
+      name: NSSplitView.didResizeSubviewsNotification, object: split.splitView)
     update(WelcomeState())
   }
 
@@ -144,27 +162,91 @@ final class MainWindow {
     return bitmap.representation(using: .png, properties: [:])
   }
 
-  private static func sidebar(version: String) -> NSViewController {
-    let controller = NSViewController()
-    let view = pane(color: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1))
-    controller.view = view
-    let name = label("anyOne", size: 21, weight: .semibold)
-    let versionLabel = label("版本 \(version)", size: 12, color: .secondaryLabelColor)
-    let projects = label("当前项目 0", size: 13, weight: .semibold)
-    let empty = label("还没有会话", size: 13, color: .secondaryLabelColor)
-    let labels = stack([name, versionLabel, projects, empty], spacing: 8)
-    labels.setCustomSpacing(26, after: versionLabel)
-    let footer = label("0 运行中", size: 12, color: .secondaryLabelColor)
-    footer.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(labels)
-    view.addSubview(footer)
-    NSLayoutConstraint.activate([
-      labels.topAnchor.constraint(equalTo: view.topAnchor, constant: 24),
-      labels.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
-      footer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -18),
-      footer.leadingAnchor.constraint(equalTo: labels.leadingAnchor),
-    ])
-    return controller
+  func setVersion(_ version: String) {
+    if sidebarState.version != version { sidebarState.version = version }
+  }
+
+  func setSidebarPreferences(_ preferences: SidebarPreferences, persist: Bool) {
+    sidebarPreferences = preferences
+    savesSidebar = persist
+    restoreSidebarWidth()
+    updateSidebar()
+  }
+
+  func updateWorkspace(_ snapshot: WorkspaceSnapshot) {
+    snapshotValue = snapshot
+    updateSidebar()
+  }
+
+  private func updateSidebar() {
+    let updated = WorkspaceSidebarContent(
+      snapshot: snapshotValue, collapsed: sidebarPreferences.collapsed, selected: selection)
+    if sidebarState.content != updated {
+      sidebarState.content = updated
+      updateTimeRefresh()
+    }
+  }
+
+  private func toggleProject(_ id: Int64) {
+    if sidebarPreferences.collapsed.remove(id) == nil {
+      sidebarPreferences.collapsed.insert(id)
+    }
+    if savesSidebar { SidebarPreferences.save(collapsed: sidebarPreferences.collapsed) }
+    updateSidebar()
+  }
+
+  @objc func toggleSidebar(_ sender: Any?) {
+    restoringSidebar = true
+    sidebar.isCollapsed.toggle()
+    if !sidebar.isCollapsed { restoreSidebarWidth() }
+    restoringSidebar = false
+    updateTimeRefresh()
+  }
+
+  private func restoreSidebarWidth() {
+    restoringSidebar = true
+    defer { restoringSidebar = false }
+    split.view.layoutSubtreeIfNeeded()
+    split.splitView.setPosition(sidebarPreferences.width, ofDividerAt: 0)
+  }
+
+  @objc private func sidebarResized() {
+    guard !restoringSidebar, !sidebar.isCollapsed, window.isVisible else { return }
+    let width = sidebarHost.view.frame.width
+    guard (240...420).contains(width), width != sidebarPreferences.width else { return }
+    sidebarPreferences.width = width
+    if savesSidebar { SidebarPreferences.save(width: width) }
+  }
+
+  func windowDidChangeOcclusionState(_ notification: Notification) { updateTimeRefresh() }
+  func windowDidMiniaturize(_ notification: Notification) { updateTimeRefresh() }
+  func windowDidDeminiaturize(_ notification: Notification) { updateTimeRefresh() }
+  func windowWillClose(_ notification: Notification) { stopTimeRefresh() }
+
+  private func updateTimeRefresh() {
+    guard !sidebar.isCollapsed, window.isVisible, !window.isMiniaturized,
+      window.occlusionState.contains(.visible), !sidebarState.content.visibleSessions.isEmpty
+    else {
+      stopTimeRefresh()
+      return
+    }
+    guard timeRefresh == nil else { return }
+    refreshRelativeTime()
+    let timer = Timer(
+      timeInterval: 60, target: self, selector: #selector(refreshRelativeTime),
+      userInfo: nil, repeats: true)
+    timer.tolerance = 5
+    timeRefresh = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+
+  @objc private func refreshRelativeTime() {
+    sidebarState.now = Date()
+  }
+
+  private func stopTimeRefresh() {
+    timeRefresh?.invalidate()
+    timeRefresh = nil
   }
 
   private static func pane(color: NSColor) -> NSView {

@@ -82,6 +82,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private var workspace: WorkspaceRuntime?
   private var openingWorkspace: Task<Void, Never>?
   private var welcomeObserver: UUID?
+  private var windowObserver: UUID?
   private var terminating = false
   private var state = WelcomeState()
   private var displayLink: CADisplayLink?
@@ -106,7 +107,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     } else {
       size = NSSize(width: 1080, height: 720)
     }
-    let main = MainWindow(size: size, version: Core.version(), terminal: terminal)
+    let main = MainWindow(size: size, terminal: terminal)
     mainWindow = main
     if case .snapshot = mode { return }  // Never order the offscreen window.
     main.window.contentMinSize = NSSize(width: 720, height: 440)
@@ -124,6 +125,12 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    if mainWindow != nil {
+      Task {
+        let version = await onUtility { Core.version() }
+        mainWindow?.setVersion(version)
+      }
+    }
     switch mode {
     case .fixture(let fixture):
       Task {
@@ -169,8 +176,14 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     do {
       let workspace = try await WorkspaceRuntime.open()
       self.workspace = workspace
+      let preferences = await onUtility { SidebarPreferences.load() }
       openingWorkspace = nil
       guard !terminating else { return }
+      mainWindow?.setSidebarPreferences(preferences, persist: true)
+      windowObserver = workspace.observe { [weak self] snapshot in
+        self?.mainWindow?.updateWorkspace(snapshot)
+      }
+      if let snapshot = workspace.snapshot { mainWindow?.updateWorkspace(snapshot) }
       showWindow()
       NSApp.activate()
       installMenu()
