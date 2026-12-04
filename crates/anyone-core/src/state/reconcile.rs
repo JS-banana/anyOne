@@ -12,6 +12,7 @@ use std::{
 };
 
 const LIST_DELAY: Duration = Duration::from_millis(250);
+const MAX_LIST_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct Inventory {
@@ -19,6 +20,7 @@ pub(super) struct Inventory {
     pub known: bool,
     pub incompatible: bool,
     pub due: Option<Instant>,
+    retry_delay: Duration,
     ending: HashSet<Uuid>,
     adopting: HashSet<Uuid>,
 }
@@ -62,15 +64,21 @@ impl State {
             Ok(sessions) => {
                 self.inventory.known = true;
                 self.inventory.incompatible = false;
+                self.inventory.retry_delay = Duration::ZERO;
                 self.reconcile(sessions);
             }
             Err(error) => {
                 // Downgrade neither Live nor Closing on failed observation.
                 self.inventory.known = false;
                 self.inventory.incompatible = error == RuntimeError::DaemonIncompatible;
-                if self.inventory.incompatible {
-                    self.inventory.due = None;
-                }
+                self.inventory.due =
+                    if self.inventory.incompatible || error == RuntimeError::Stopped {
+                        None
+                    } else {
+                        let delay = self.inventory.retry_delay.max(LIST_DELAY);
+                        self.inventory.retry_delay = (delay * 2).min(MAX_LIST_DELAY);
+                        Some(Instant::now() + delay)
+                    };
                 self.warn(Error::Runtime(error));
             }
         }

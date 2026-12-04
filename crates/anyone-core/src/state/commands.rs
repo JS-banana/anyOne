@@ -422,6 +422,14 @@ impl State {
                         .mark_spawn_uncertain(&self.sessions[index].row.id)?;
                     return Err(error);
                 }
+                if self.inventory.incompatible
+                    && matches!(error, Error::Runtime(runtime) if runtime != RuntimeError::DaemonIncompatible)
+                {
+                    // The transport may already be on a new daemon even
+                    // though the Spawn request itself was rejected.
+                    self.inventory.incompatible = false;
+                    self.schedule_list();
+                }
                 let reason = match &error {
                     Error::Launch(error) => error.to_string(),
                     Error::Runtime(RuntimeError::DaemonIncompatible) => {

@@ -1,6 +1,109 @@
 use super::{reconciliation::insert_missing, *};
 
 #[test]
+fn transient_list_error_retries_and_unblocks_existing_session_commands() {
+    let temp = temp();
+    let f = Fixture::new(temp.path());
+    let uuid = insert_missing(&f.home, &f.project, Lifecycle::Live);
+    let listener = bind(&f.home);
+    let peer = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 0);
+        let Request::List { request_id } = request(&mut conn).unwrap() else {
+            panic!("expected List")
+        };
+        let started = Instant::now();
+        reply(
+            &mut conn,
+            Wire::Error {
+                request_id,
+                code: ErrorCode::System,
+                message: String::new(),
+            },
+        );
+        empty_list(&mut conn);
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert!(request(&mut conn).is_none());
+    });
+    let mut client = f.open();
+    client.wait(|e| matches!(e, Seen::Warning(Error::Runtime(RuntimeError::System))));
+    client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+    let close = client.workspace.close_session(uuid).unwrap();
+    assert_eq!(client.result(close).unwrap(), Outcome::Done);
+    assert!(row(&f.home, uuid).archived.is_some());
+    drop(client);
+    peer.join().unwrap();
+}
+
+#[test]
+fn rejected_spawn_after_daemon_replacement_still_reconciles() {
+    let temp = temp();
+    let f = Fixture::new(temp.path());
+    f.warm();
+    let existing = insert_missing(&f.home, &f.project, Lifecycle::Live);
+    let listener = bind(&f.home);
+    let launch = listener.try_clone().unwrap();
+    let path = f.home.join("run/anyoned.sock");
+    let peer = thread::spawn(move || {
+        // The client's replacement handshake waits for this test-owned PID.
+        let mut old = Process::new("/bin/sleep")
+            .arg("12")
+            .env_clear()
+            .spawn()
+            .unwrap();
+        let pid = old.id() as i32;
+        let mut startup = accepted_pid(listener, protocol::VERSION + 1, 0, pid);
+        assert!(request(&mut startup).is_none());
+        let mut conn = accepted_pid(launch, protocol::VERSION + 1, 0, pid);
+        let Request::Shutdown { request_id } = request(&mut conn).unwrap() else {
+            panic!("expected Shutdown")
+        };
+        fs::remove_file(&path).unwrap();
+        let compatible = UnixListener::bind(path).unwrap();
+        reply(&mut conn, Wire::Ok { request_id });
+        old.kill().unwrap();
+        old.wait().unwrap();
+        let mut conn = accepted(compatible, protocol::VERSION, 0);
+        let Request::Spawn { request_id, .. } = request(&mut conn).unwrap() else {
+            panic!("expected Spawn")
+        };
+        reply(
+            &mut conn,
+            Wire::Error {
+                request_id,
+                code: ErrorCode::InvalidArgument,
+                message: String::new(),
+            },
+        );
+        empty_list(&mut conn);
+        assert!(request(&mut conn).is_none());
+    });
+    // The mock installs the replacement socket; this harmless executable
+    // fills the launch slot without starting another daemon.
+    let mut client =
+        Client::open_with_daemon(&f.home, f.hydrate(None), Some("/usr/bin/true".into()));
+    client.wait(|e| {
+        matches!(
+            e,
+            Seen::Warning(Error::Runtime(RuntimeError::DaemonIncompatible))
+        )
+    });
+    let (initial, ..) = client.snapshot(|s| session(s, existing).is_some());
+    let project = session(&initial, existing).unwrap().project_id;
+    let (create, uuid) = client
+        .workspace
+        .create_session(project, f.project.join("missing"), 1)
+        .unwrap();
+    assert!(matches!(
+        client.result(create),
+        Err(Error::Runtime(RuntimeError::Invalid))
+    ));
+    assert_eq!(row(&f.home, uuid).state, "Exited");
+    client.snapshot(|s| session(s, existing).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+    drop(client);
+    peer.join().unwrap();
+}
+
+#[test]
 fn reconnect_focus_restores_visibility_without_another_set_visible() {
     let temp = temp();
     let f = Fixture::new(temp.path());
