@@ -82,7 +82,6 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private var workspace: WorkspaceRuntime?
   private var openingWorkspace: Task<Void, Never>?
   private var welcomeObserver: UUID?
-  private var windowObserver: UUID?
   private var terminating = false
   private var state = WelcomeState()
   private var displayLink: CADisplayLink?
@@ -180,10 +179,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       openingWorkspace = nil
       guard !terminating else { return }
       mainWindow?.setSidebarPreferences(preferences, persist: true)
-      windowObserver = workspace.observe { [weak self] snapshot in
-        self?.mainWindow?.updateWorkspace(snapshot)
-      }
-      if let snapshot = workspace.snapshot { mainWindow?.updateWorkspace(snapshot) }
+      mainWindow?.connect(workspace)
       showWindow()
       NSApp.activate()
       installMenu()
@@ -209,9 +205,13 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.terminate(nil)
       } else {
-        await onUtility {
-          FileHandle.standardError.write(Data("anyOne: 无法打开工作区（状态码 \(error.status)）\n".utf8))
-        }
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "无法打开工作区"
+        alert.informativeText = "\(error.message)（状态码 \(error.status)）"
+        alert.addButton(withTitle: "退出")
+        alert.runModal()
         exit(EXIT_FAILURE)
       }
     }

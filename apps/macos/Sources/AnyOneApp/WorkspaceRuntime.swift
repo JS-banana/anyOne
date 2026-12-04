@@ -5,6 +5,24 @@ struct WorkspaceError: Error, Equatable, Sendable {
   let status: UInt32
   static let alreadyRunning = Self(status: UInt32(AnyoneAlreadyRunning.rawValue))
   static let stopped = Self(status: UInt32(AnyoneStopped.rawValue))
+
+  var message: String {
+    switch status {
+    case AnyoneInvalidArgument.rawValue: "参数无效"
+    case AnyoneQueueFull.rawValue: "工作区忙，请重试"
+    case AnyoneUnknownSession.rawValue, AnyoneWorkspaceNotFound.rawValue: "项目、预设或会话已不存在"
+    case AnyoneProjectInUse.rawValue: "项目还有未关闭的会话"
+    case AnyoneNeedsRecovery.rawValue: "守护进程重启过，这个会话需要恢复"
+    case AnyoneWorkspaceDetached.rawValue: TerminalNotice.detached.rawValue
+    case AnyoneDaemonIncompatible.rawValue: TerminalNotice.daemonIncompatible.rawValue
+    case AnyoneStoreError.rawValue: "无法读写工作区数据库"
+    case AnyoneLaunchError.rawValue: "无法启动会话，请查看会话中的错误原因"
+    case AnyoneSpawnUncertain.rawValue: "守护进程未确认启动结果"
+    case AnyoneSystemError.rawValue: "系统错误，请检查运行目录权限和守护进程"
+    case AnyoneStopped.rawValue: "工作区已关闭"
+    default: "操作失败（状态码 \(status)）"
+    }
+  }
 }
 
 enum WorkspaceOutcome: Equatable, Sendable {
@@ -35,10 +53,15 @@ final class WorkspaceCallbacks: Sendable {
   }
 
   let io: TerminalEvents
+  private let commands: DispatchQueue
   private let update: @MainActor @Sendable (Update) -> Void
 
-  init(io: TerminalEvents, update: @escaping @MainActor @Sendable (Update) -> Void) {
+  init(
+    io: TerminalEvents, commands: DispatchQueue,
+    update: @escaping @MainActor @Sendable (Update) -> Void
+  ) {
     self.io = io
+    self.commands = commands
     self.update = update
   }
 
@@ -74,7 +97,13 @@ final class WorkspaceCallbacks: Sendable {
       copied = .diagnostic(.daemonDisconnected)
     default: return
     }
-    DispatchQueue.main.async { self.update(copied) }
+    if case .result = copied {
+      // A result can arrive inside the enqueue call. Let that call post
+      // completion registration before this result crosses to main.
+      commands.async { DispatchQueue.main.async { self.update(copied) } }
+    } else {
+      DispatchQueue.main.async { self.update(copied) }
+    }
   }
 }
 
@@ -120,6 +149,29 @@ final class WorkspaceHandle: @unchecked Sendable {
     raw = handle
   }
 
+  fileprivate func enqueue(_ command: WorkspaceRuntime.Command) -> (UInt32, UInt64) {
+    var request: UInt64 = 0
+    func uuid(_ id: UUID) -> AnyoneUuid { AnyoneUuid(bytes: id.uuid) }
+    let status =
+      switch command {
+      case .addProject(let path):
+        withTerminalText(path) { anyone_workspace_add_project(raw, $0, &request) }
+      case .removeProject(let id): anyone_workspace_remove_project(raw, id, &request)
+      case .createSession(let project, let cwd, let profile):
+        withTerminalText(cwd ?? "") {
+          anyone_workspace_create_session(raw, project, $0, profile, &request)
+        }
+      case .focus(let id): anyone_workspace_focus(raw, uuid(id), &request)
+      case .setVisible(let id, let visible):
+        anyone_workspace_set_visible(raw, uuid(id), visible, &request)
+      case .closeSession(let id): anyone_workspace_close_session(raw, uuid(id), &request)
+      case .renameSession(let id, let title):
+        withTerminalText(title) { anyone_workspace_rename_session(raw, uuid(id), $0, &request) }
+      case .setAppActive(let active): anyone_workspace_set_app_active(raw, active, &request)
+      }
+    return (status, request)
+  }
+
   deinit {
     let release = Release(raw: raw, events: events)
     DispatchQueue.global(qos: .utility).async { release.run() }
@@ -128,7 +180,7 @@ final class WorkspaceHandle: @unchecked Sendable {
 
 @MainActor
 final class WorkspaceRuntime {
-  enum Command {
+  enum Command: Sendable {
     case addProject(String)
     case removeProject(Int64)
     case createSession(projectID: Int64, cwd: String? = nil, profileID: Int64)
@@ -138,7 +190,9 @@ final class WorkspaceRuntime {
     case renameSession(UUID, String)
     case setAppActive(Bool)
   }
-  typealias Completion = @MainActor (Result<WorkspaceOutcome, WorkspaceError>) -> Void
+  typealias Completion = @MainActor @Sendable (Result<WorkspaceOutcome, WorkspaceError>) -> Void
+
+  private let commands = DispatchQueue(label: "anyone.workspace-commands", qos: .userInitiated)
 
   private var handle: WorkspaceHandle?
   private(set) var terminalRuntime: TerminalRuntime?
@@ -164,22 +218,22 @@ final class WorkspaceRuntime {
         workspace?.terminalEvent?(.mouseMode(id, mode))
       },
       notice: { [weak workspace] id, notice in workspace?.terminalEvent?(.notice(id, notice)) })
-    let events = WorkspaceCallbacks(io: io) { [weak workspace] in workspace?.receive($0) }
-    let opened: Result<WorkspaceHandle, WorkspaceError> = await onUtility {
+    let events = WorkspaceCallbacks(io: io, commands: workspace.commands) {
+      [weak workspace] in workspace?.receive($0)
+    }
+    let opened: Result<(WorkspaceHandle, TerminalRuntime?), WorkspaceError> = await onUtility {
       do throws(WorkspaceError) {
-        return .success(
-          try WorkspaceHandle(
-            home: home, daemonURL: daemonURL, refreshEnvironment: refreshEnvironment, events: events
-          ))
+        let handle = try WorkspaceHandle(
+          home: home, daemonURL: daemonURL, refreshEnvironment: refreshEnvironment, events: events)
+        let terminal = anyone_workspace_runtime(handle.raw).map {
+          TerminalRuntime(borrowing: $0, workspace: handle)
+        }
+        return .success((handle, terminal))
       } catch {
         return .failure(error)
       }
     }
-    let handle = try opened.get()
-    workspace.handle = handle
-    if let raw = anyone_workspace_runtime(handle.raw) {
-      workspace.terminalRuntime = TerminalRuntime(borrowing: raw, workspace: handle)
-    }
+    (workspace.handle, workspace.terminalRuntime) = try opened.get()
     return workspace
   }
 
@@ -196,32 +250,21 @@ final class WorkspaceRuntime {
       completion?(.failure(.stopped))
       return
     }
-    let raw = handle.raw
-    var request: UInt64 = 0
-    func uuid(_ id: UUID) -> AnyoneUuid { AnyoneUuid(bytes: id.uuid) }
-    let status =
-      switch command {
-      case .addProject(let path):
-        withTerminalText(path) { anyone_workspace_add_project(raw, $0, &request) }
-      case .removeProject(let id): anyone_workspace_remove_project(raw, id, &request)
-      case .createSession(let project, let cwd, let profile):
-        withTerminalText(cwd ?? "") {
-          anyone_workspace_create_session(raw, project, $0, profile, &request)
+    commands.async { [weak self] in
+      let (status, request) = handle.enqueue(command)
+      if let completion {
+        DispatchQueue.main.async {
+          guard let self, self.handle != nil else {
+            completion(.failure(.stopped))
+            return
+          }
+          if status == AnyoneOk.rawValue {
+            self.pending[request] = completion
+          } else {
+            completion(.failure(WorkspaceError(status: status)))
+          }
         }
-      case .focus(let id): anyone_workspace_focus(raw, uuid(id), &request)
-      case .setVisible(let id, let visible):
-        anyone_workspace_set_visible(raw, uuid(id), visible, &request)
-      case .closeSession(let id): anyone_workspace_close_session(raw, uuid(id), &request)
-      case .renameSession(let id, let title):
-        withTerminalText(title) { anyone_workspace_rename_session(raw, uuid(id), $0, &request) }
-      case .setAppActive(let active): anyone_workspace_set_app_active(raw, active, &request)
       }
-    if status == UInt32(AnyoneOk.rawValue) {
-      // All results hop asynchronously to main, so registration always wins
-      // even when Rust already delivered the result on its worker.
-      pending[request] = completion
-    } else {
-      completion?(.failure(WorkspaceError(status: status)))
     }
   }
 
@@ -237,7 +280,12 @@ final class WorkspaceRuntime {
     let cancelled = pending
     pending.removeAll()
     for completion in cancelled.values { completion(.failure(.stopped)) }
-    await onUtility { _ = anyone_workspace_close(handle.raw) }
+    await withCheckedContinuation { done in
+      commands.async {
+        _ = anyone_workspace_close(handle.raw)
+        done.resume()
+      }
+    }
   }
 
   private func receive(_ update: WorkspaceCallbacks.Update) {

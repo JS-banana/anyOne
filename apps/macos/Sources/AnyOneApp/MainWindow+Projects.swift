@@ -1,0 +1,161 @@
+import AppKit
+
+extension MainWindow {
+  var selectedSession: WorkspaceSnapshot.Session? {
+    snapshotValue?.sessions.first { $0.id == selection }
+  }
+
+  var currentProject: WorkspaceSnapshot.Project? {
+    guard let projects = snapshotValue?.projects else { return nil }
+    let id = selectedSession?.projectID ?? projectContext
+    return projects.first { $0.id == id } ?? projects.first
+  }
+
+  @objc func addProject(_ sender: Any?) {
+    guard workspace != nil else { return }
+    chooseDirectory(prompt: "添加项目", directory: nil) { [weak self] url in
+      self?.workspace?.submit(.addProject(url.path)) { [weak self] result in
+        switch result {
+        case .success(.project(let id)):
+          self?.projectContext = id
+          self?.revealProject(id)
+        case .failure(let error): self?.showCommandError("无法添加项目", error.message)
+        default: break
+        }
+      }
+    }
+  }
+
+  func removeProject(_ id: Int64) {
+    workspace?.submit(.removeProject(id)) { [weak self] result in
+      if case .failure(let error) = result {
+        self?.showCommandError("无法移除项目", error.message)
+      }
+    }
+  }
+
+  func projectPlus(_ id: Int64) {
+    guard let project = snapshotValue?.projects.first(where: { $0.id == id }) else { return }
+    let event = NSApp.currentEvent
+    let point = menuPoint(event)
+    if event?.modifierFlags.contains(.option) == true {
+      let root = URL(filePath: project.root, directoryHint: .isDirectory)
+      chooseDirectory(prompt: "选择工作目录", directory: root) { [weak self] url in
+        Task {
+          let cwd = await onUtility { Self.subdirectory(url, of: root) }
+          guard let self, self.window.isVisible else { return }
+          if let cwd {
+            self.showProfiles(for: id, cwd: cwd, at: point)
+          } else {
+            self.showCommandError("无法使用此工作目录", "请选择项目根目录下的子目录或 worktree。")
+          }
+        }
+      }
+    } else {
+      showProfiles(for: id, cwd: nil, at: point)
+    }
+  }
+
+  func showProfiles(for project: Int64, cwd: String? = nil, at point: NSPoint? = nil) {
+    guard let view = window.contentView, window.attachedSheet == nil,
+      let snapshot = snapshotValue, snapshot.projects.contains(where: { $0.id == project }),
+      !snapshot.profiles.isEmpty, workspace != nil
+    else { return }
+    let menu = NSMenu()
+    let groups = Dictionary(grouping: snapshot.profiles, by: \.agentKind)
+    let kinds =
+      AgentAppearance.kinds
+      + groups.keys.filter { !AgentAppearance.kinds.contains($0) }
+      .sorted()
+    for kind in kinds {
+      guard let profiles = groups[kind] else { continue }
+      if !menu.items.isEmpty { menu.addItem(.separator()) }
+      menu.addItem(.sectionHeader(title: AgentAppearance.name(kind)))
+      for profile in profiles {
+        let name = profile.isDefault ? "\(profile.name)（默认）" : profile.name
+        let item = NSMenuItem(
+          title: name, action: #selector(createFromPreset(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = PresetChoice(project: project, cwd: cwd, profile: profile.id)
+        menu.addItem(item)
+      }
+    }
+    menu.popUp(
+      positioning: nil, at: point ?? menuPoint(nil),
+      in: view)
+  }
+
+  func createSession(project: Int64, cwd: String? = nil, profile: Int64) {
+    workspace?.submit(.createSession(projectID: project, cwd: cwd, profileID: profile)) {
+      [weak self] result in
+      switch result {
+      case .success(.session(let id)):
+        self?.revealProject(project)
+        self?.selectSession(id)
+      case .failure(let error): self?.showCommandError("无法新建会话", error.message)
+      default: break
+      }
+    }
+  }
+
+  private struct PresetChoice {
+    let project: Int64
+    let cwd: String?
+    let profile: Int64
+  }
+
+  @objc private func createFromPreset(_ sender: NSMenuItem) {
+    guard let choice = sender.representedObject as? PresetChoice else { return }
+    createSession(project: choice.project, cwd: choice.cwd, profile: choice.profile)
+  }
+
+  private func chooseDirectory(
+    prompt: String, directory: URL?, completion: @escaping (URL) -> Void
+  ) {
+    guard window.isVisible, window.attachedSheet == nil else { return }
+    let panel = NSOpenPanel()
+    panel.prompt = prompt
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.canCreateDirectories = false
+    panel.directoryURL = directory
+    panel.beginSheetModal(for: window) { result in
+      if result == .OK, let url = panel.url { completion(url) }
+    }
+  }
+
+  nonisolated static func subdirectory(_ url: URL, of root: URL) -> String? {
+    let selected = url.resolvingSymlinksInPath()
+    let root = root.resolvingSymlinksInPath()
+    var relationship = FileManager.URLRelationship.other
+    do {
+      try FileManager.default.getRelationship(
+        &relationship, ofDirectoryAt: root, toItemAt: selected)
+      guard relationship == .contains,
+        try selected.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
+      else { return nil }
+      return selected.path
+    } catch {
+      return nil
+    }
+  }
+
+  private func menuPoint(_ event: NSEvent?) -> NSPoint {
+    guard let view = window.contentView else { return .zero }
+    if let event, event.window === window,
+      event.type == .leftMouseUp || event.type == .leftMouseDown
+    {
+      return view.convert(event.locationInWindow, from: nil)
+    }
+    return NSPoint(x: 116, y: view.bounds.maxY - 38)
+  }
+
+  func showCommandError(_ title: String, _ reason: String) {
+    guard window.isVisible else { return }
+    let alert = NSAlert()
+    alert.messageText = title
+    alert.informativeText = reason
+    alert.addButton(withTitle: "好")
+    alert.beginSheetModal(for: window)
+  }
+}

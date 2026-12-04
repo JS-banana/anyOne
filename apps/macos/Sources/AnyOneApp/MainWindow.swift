@@ -12,8 +12,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var sidebarPreferences = SidebarPreferences()
   private var restoringSidebar = false
   private var timeRefresh: Timer?
-  private var snapshotValue: WorkspaceSnapshot?
-  private var selection: UUID?
+  private(set) var snapshotValue: WorkspaceSnapshot?
+  private(set) var selection: UUID?
+  private(set) var workspace: WorkspaceRuntime?
+  var projectContext: Int64?
+  private let addButton = NSButton(title: "添加项目", target: nil, action: nil)
   private var savesSidebar = false
   private let titleBar = NSHostingView(rootView: WorkspaceTitleBar())
   private let rowLabels: [NSTextField]
@@ -59,8 +62,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     let heading = Self.label("欢迎使用 anyOne", size: 28, weight: .semibold)
     let subheading = Self.label("Agent 命令行工具", size: 14, color: .secondaryLabelColor)
-    let panel = Self.stack([heading, subheading] + rows + [status], spacing: 12)
-    panel.setCustomSpacing(26, after: subheading)
+    addButton.target = self
+    addButton.action = #selector(addProject(_:))
+    addButton.bezelStyle = .rounded
+    addButton.isHidden = true
+    let panel = Self.stack([heading, addButton, subheading] + rows + [status], spacing: 12)
+    panel.setCustomSpacing(24, after: addButton)
     if let last = rows.last {
       panel.setCustomSpacing(24, after: last)
     }
@@ -126,6 +133,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     root.layoutSubtreeIfNeeded()
     split.splitView.setPosition(sidebarPreferences.width, ofDividerAt: 0)
     sidebarHost.rootView.toggleProject = { [weak self] id in self?.toggleProject(id) }
+    sidebarHost.rootView.addProject = { [weak self] in self?.addProject(nil) }
+    sidebarHost.rootView.newSession = { [weak self] id in self?.projectPlus(id) }
+    sidebarHost.rootView.removeProject = { [weak self] id in self?.removeProject(id) }
     NotificationCenter.default.addObserver(
       self, selector: #selector(sidebarResized),
       name: NSSplitView.didResizeSubviewsNotification, object: split.splitView)
@@ -173,8 +183,34 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateSidebar()
   }
 
+  func connect(_ workspace: WorkspaceRuntime) {
+    self.workspace = workspace
+    sidebarState.canManage = true
+    addButton.isHidden = false
+    _ = workspace.observe { [weak self] snapshot in self?.updateWorkspace(snapshot) }
+    if let snapshot = workspace.snapshot { updateWorkspace(snapshot) }
+  }
+
   func updateWorkspace(_ snapshot: WorkspaceSnapshot) {
     snapshotValue = snapshot
+    updateWorkspacePresentation()
+  }
+
+  func selectSession(_ id: UUID) {
+    guard let session = snapshotValue?.sessions.first(where: { $0.id == id }) else { return }
+    selection = id
+    projectContext = session.projectID
+    updateWorkspacePresentation()
+  }
+
+  func revealProject(_ id: Int64) {
+    if sidebarPreferences.collapsed.contains(id) { toggleProject(id) }
+  }
+
+  private func updateWorkspacePresentation() {
+    let session = selectedSession
+    let project = snapshotValue?.projects.first { $0.id == session?.projectID }
+    updateTitle(project: project?.name, session: session)
     updateSidebar()
   }
 
@@ -188,6 +224,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func toggleProject(_ id: Int64) {
+    if selectedSession == nil { projectContext = id }
     if sidebarPreferences.collapsed.remove(id) == nil {
       sidebarPreferences.collapsed.insert(id)
     }
