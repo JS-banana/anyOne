@@ -335,6 +335,41 @@ fn lagged_replaces_screen_and_reattaches_both_during_replay_and_live() {
 }
 
 #[test]
+fn resident_host_resize_skips_same_size_and_in_band_report() {
+    let home = temp();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (mut driver, mut peer) = driver(&shared, home.path());
+    let enable = b"\x1b[?2048h";
+    let id = inject_attach(&mut driver, &mut peer, SIZE, 0, &|_, _| {});
+    driver.message(output(test_uuid(), 0, enable), &|_, _| {});
+    let session = driver.sessions.get_mut(&id).unwrap();
+    assert!(!session.replaying() && session.redraw.is_none());
+    session.visible = true;
+    shared.inbox.lock().unwrap().commands.clear();
+    driver.command(Command::Resize(id, SIZE), &|_, _| {});
+    flush(&mut driver);
+    assert_quiet(&mut peer);
+    assert!(shared.inbox.lock().unwrap().commands.is_empty());
+    assert!(driver.sessions[&id].dirty_due.is_none());
+
+    let changed = Size {
+        cols: SIZE.cols + 1,
+        ..SIZE
+    };
+    driver.command(Command::Resize(id, changed), &|_, _| {});
+    flush(&mut driver);
+    assert!(matches!(request(&mut peer), Request::Resize { size, .. } if size == changed));
+    assert!(driver.sessions[&id].dirty_due.is_some());
+    assert!(shared.inbox.lock().unwrap().commands.iter().any(|command| {
+        matches!(command, Command::Write(session, bytes) if *session == id && bytes.starts_with(b"\x1b[48;"))
+    }));
+}
+
+#[test]
 fn replay_done_waits_for_synchronized_output_before_dirty() {
     let uuid = test_uuid();
     let home = temp();

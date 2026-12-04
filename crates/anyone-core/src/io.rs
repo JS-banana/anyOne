@@ -1159,7 +1159,18 @@ impl<'a> Driver<'a> {
             Command::SelectionBarrier(ready) => {
                 let _ = ready.send(());
             }
-            Command::Resize(id, size) => self.resize(id, size),
+            Command::Resize(id, size) => {
+                // A host rebind repeats the window size. Internal replay/redraw
+                // calls still force resize: the PTY can be at a different size
+                // than the saved target while those paths catch up.
+                if self
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|s| s.target != size || s.replaying() || s.redraw.is_some())
+                {
+                    self.resize(id, size);
+                }
+            }
             Command::Visible(id, visible) => {
                 if let Some(s) = self.sessions.get_mut(&id)
                     && s.visible != visible
