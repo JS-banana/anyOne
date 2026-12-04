@@ -182,7 +182,7 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 | Agent | 默认参数（用户可改） |
 | :-- | :-- |
 | claude | 无 |
-| codex | `-m gpt-6.2-sol -c model_reasoning_effort="high" --no-daemon`（`--no-daemon` 暂定加上：S2 因订阅过期没能测出工具进程的归属，见 05 Q-02） |
+| codex | `-m gpt-6.2-sol -c model_reasoning_effort="high" --no-daemon`（2026-12-05 复核后保留，见 05 Q-02） |
 | agy | `--model gemini-4-neon-high --dangerously-skip-permissions` |
 | pi | `--model openai-codex/gpt-6.2-sol --thinking high` |
 
@@ -199,7 +199,7 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
   - 后台执行 `$SHELL -lc` 刷新缓存，实测 1.6~2.4 秒。命令里先输出一个 NUL 分隔的标记再执行 `env -0`，只解析标记之后的内容，避免 rc 文件的杂项输出混进来；
   - 预设用到的 CLI（以及 codex 需要的 `node`）在水合后的 PATH 里找不到时，再用 `$SHELL -ilc` 补一次（实测 4.0~4.4 秒，超时设 8 秒），并把选用的方式记进缓存。原因：nvm 一般只在 `.zshrc` 里加载，`-lc` 读不到；只有 `.zprofile` 主动 source 了 `.zshrc` 时，`-lc` 才够用；
   - `codex` 是 Node 脚本，水合后的 PATH 里必须能找到 `node`。
-- **进程组**：子进程是 PTY 会话的首进程，自成一个进程组。关闭会话时先发 SIGHUP，宽限期后依次发 SIGTERM、SIGKILL。codex 的 `node_repl` 子进程会另建进程组，但实测向根进程组发 SIGHUP 后没有残留（S2）。宽限期各 2 秒，以整个进程组清空为准，不只看根进程。
+- **进程组**：子进程是 PTY 会话的首进程，自成一个进程组。关闭会话时先发 SIGHUP，宽限期后依次发 SIGTERM、SIGKILL。codex 的 `node_repl` 子进程会另建进程组，但实测向根进程组发 SIGHUP 后没有残留（S2）。**codex 的工具进程不同**（2026-12-05 主控实测 0.174.0，带不带 `--no-daemon` 一样）：工具命令（如 `sh -c sleep 87`）是 codex 根进程的子进程，但自成进程组、没有控制终端；对根进程组发 SIGHUP 或 SIGTERM 后 codex 退出，正在跑的工具进程树存活成孤儿。所以用户关闭会话时，守护进程在发第一个信号之前记下根进程的全部后代（pid、启动时间、进程组），之后每一步升级都同时发给"由后代领头的其他进程组"，发之前用启动时间核对、不对 pid 已被复用的进程发信号（M2-a4）；Agent 自己正常退出时留下的后台进程不管。宽限期各 2 秒，以整个进程组清空为准，不只看根进程。
 - **拉起方式**（M1-a 实测）：用 `posix_spawn`，flags 为 `SETSID | CLOEXEC_DEFAULT | SETSIGDEF | SETSIGMASK`；子进程以不带 `O_NOCTTY` 的方式打开 slave 作为 fd 0，从而拿到控制终端。拉起延迟 P50 约 0.9ms。不要用 fork 后逐个关闭 fd 的做法：本机 fd 上限为 52 万，每次拉起约 70ms，并且会长时间持有父进程全部 fd 的副本。slave 从未被打开过时，`TIOCSWINSZ` 会失败，所以父进程要先打开一个不可继承的占位 fd 来保住初始尺寸，拉起后关掉。
 - **退出判定**：收到 `NOTE_EXIT` 后，把 master 里已有的输出读到 EAGAIN 就报告退出（根进程退出前写出的字节此时都已在缓冲区里），之后继续读到 EOF。不能等 EOF：`nohup` 起的后台进程可能一直持有 slave。
 
@@ -348,6 +348,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 
 - **pi 1.7.0**：会话文件是 `~/.pi/agent/sessions/--<cwd-slug>--/<ISO 时间>_<id>.jsonl`（slug 保留 `.`，而 claude 会把 `.` 换成 `-`）；`--session-id <id>` 在当前目录下有这个 ID 就接着用，没有就新建，所以启动时就能确定 ID，恢复也用同一个参数；**内置 OSC 7501**，先探测（ST 结尾），实测到 idle、working、done，默认没有审批弹窗，blocked 只由扩展对话框触发（CHANGELOG），本次未实测；收到 SIGHUP 后退出码为 0，退出前发 `clear`（S2 的 pi1、pi2 录制）；启动时会跑一次 npm 检查；`-e <ext>` 按次加载扩展；`--no-extensions` 会关闭全局扩展（用户目录里有 Orca 装的 `orca-*.ts` 扩展）；没有系统沙盒。
 - **2026-12-02 复核**（主控用 `--help` 实测，前后配置哈希不变）：claude 2.1.333、agy 1.5.21、pi 1.7.0、codex 0.172.0。模型与档位的参数：claude `--model`、`--effort low|medium|high|xhigh|max`；codex `-m`、`-c model_reasoning_effort="…"`；agy `--model`、`--effort`（同 claude 的五档，1.5.21 新增），`agy models` 列出的模型 ID 自带档位后缀（如 `gemini-4-neon-high`、`-xhigh`）；pi `--model <pattern[:thinking]>`、`--thinking off|minimal|low|medium|high|xhigh|max`。codex 的恢复子命令 `codex resume [选项] <id>` 自己接受 `-m`、`-c`、`--no-daemon` 等选项，所以恢复命令拼成 `codex resume <预设参数> <id>`。
+- **2026-12-05**：codex 升到 0.174.0（主控实测时被 codex 启动时的更新提示触发了 `npm install -g`，非有意升级）；`--help` 的 `--no-daemon` 仍为"Run without the shared background server"。工具进程的归属见 §4.3。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。
