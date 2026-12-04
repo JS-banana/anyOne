@@ -174,7 +174,6 @@ impl Session {
     }
 
     pub(super) fn user_input(&mut self) {
-        self.summary_pending |= !self.summary.has_user_input;
         self.summary.has_user_input = true;
     }
 

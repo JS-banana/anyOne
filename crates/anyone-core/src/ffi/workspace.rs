@@ -128,6 +128,7 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 option_as_alt: s.option_as_alt.as_str().into(),
                 title: optional(s.title.as_deref()),
                 lifecycle: s.lifecycle.into(),
+                unread: s.unread,
                 core_id: s.core_id.unwrap_or(0),
                 exit_kind,
                 exit_value,
@@ -154,6 +155,7 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         sessions: array(&sessions),
         session_count: sessions.len(),
         running_count: snapshot.running_count,
+        prevent_sleep: snapshot.prevent_sleep,
         has_focused: snapshot.focused.is_some(),
         focused: snapshot.focused.map(Into::into).unwrap_or_default(),
         app_active: snapshot.app_active,
@@ -191,6 +193,8 @@ impl ForeignCallback {
             row_id: 0,
             has_uuid: false,
             uuid: AnyoneUuid::default(),
+            notification_title: optional(None),
+            notification_body: optional(None),
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -248,6 +252,15 @@ impl ForeignCallback {
             }
             state::Event::StoreRebuilt => event.kind = AnyoneWorkspaceStoreRebuilt,
             state::Event::DaemonDisconnected => event.kind = AnyoneWorkspaceDaemonDisconnected,
+            state::Event::Notification(uuid, notification) => {
+                event.kind = AnyoneWorkspaceNotification;
+                event.has_uuid = true;
+                event.uuid = uuid.into();
+                event.notification_title = AnyoneText::borrowed(&notification.title);
+                event.notification_body = AnyoneText::borrowed(&notification.body);
+                send(&event);
+                return;
+            }
         }
         send(&event);
     }

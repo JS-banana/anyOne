@@ -119,6 +119,7 @@ enum AnyoneWorkspaceEventKind
   AnyoneWorkspaceWarning = 3,
   AnyoneWorkspaceStoreRebuilt = 4,
   AnyoneWorkspaceDaemonDisconnected = 5,
+  AnyoneWorkspaceNotification = 6,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneWorkspaceEventKind AnyoneWorkspaceEventKind;
@@ -364,6 +365,7 @@ typedef struct {
   AnyoneOptionAsAlt option_as_alt;
   AnyoneText title;
   AnyoneLifecycle lifecycle;
+  bool unread;
   /**
    * Zero when not attached to the core runtime.
    */
@@ -392,6 +394,7 @@ typedef struct {
   const AnyoneWorkspaceSession *sessions;
   size_t session_count;
   size_t running_count;
+  bool prevent_sleep;
   bool has_focused;
   AnyoneUuid focused;
   bool app_active;
@@ -424,10 +427,12 @@ typedef struct {
    */
   int64_t row_id;
   /**
-   * Session outcome or session-specific warning.
+   * Session outcome, notification, or session-specific warning.
    */
   bool has_uuid;
   AnyoneUuid uuid;
+  AnyoneText notification_title;
+  AnyoneText notification_body;
 } AnyoneWorkspaceEvent;
 
 typedef struct {

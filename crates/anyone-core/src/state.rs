@@ -72,6 +72,7 @@ pub enum Event<'a> {
     StoreRebuilt,
     DaemonDisconnected,
     Snapshot(&'a WorkspaceSnapshot),
+    Notification(Uuid, &'a Notification),
     Command {
         request: CommandId,
         result: Result<Outcome, Error>,

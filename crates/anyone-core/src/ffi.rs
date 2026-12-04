@@ -201,6 +201,7 @@ pub struct AnyoneWorkspaceSession {
     pub option_as_alt: AnyoneOptionAsAlt,
     pub title: AnyoneText,
     pub lifecycle: AnyoneLifecycle,
+    pub unread: bool,
     /// Zero when not attached to the core runtime.
     pub core_id: u64,
     pub exit_kind: AnyoneExitKind,
@@ -224,6 +225,7 @@ pub struct AnyoneWorkspaceSnapshot {
     pub sessions: *const AnyoneWorkspaceSession,
     pub session_count: usize,
     pub running_count: usize,
+    pub prevent_sleep: bool,
     pub has_focused: bool,
     pub focused: AnyoneUuid,
     pub app_active: bool,
@@ -243,6 +245,7 @@ pub enum AnyoneWorkspaceEventKind {
     AnyoneWorkspaceWarning = 3,
     AnyoneWorkspaceStoreRebuilt = 4,
     AnyoneWorkspaceDaemonDisconnected = 5,
+    AnyoneWorkspaceNotification = 6,
 }
 
 #[repr(u32)]
@@ -268,9 +271,11 @@ pub struct AnyoneWorkspaceEvent {
     pub outcome: AnyoneWorkspaceOutcome,
     /// Project or profile ID, according to outcome.
     pub row_id: i64,
-    /// Session outcome or session-specific warning.
+    /// Session outcome, notification, or session-specific warning.
     pub has_uuid: bool,
     pub uuid: AnyoneUuid,
+    pub notification_title: AnyoneText,
+    pub notification_body: AnyoneText,
 }
 
 /// Opens a workspace and takes the single-instance lock. Blocking; do not

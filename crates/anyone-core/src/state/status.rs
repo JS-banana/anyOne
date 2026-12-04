@@ -80,6 +80,9 @@ impl State {
         }
         let mut lifecycle = s.lifecycle();
         let mut reason = s.row.last_error.as_deref();
+        let mut unread = s.row.unread;
+        let mut notifications = Vec::new();
+        let background = !self.app_active || self.focused != Some(s.uuid);
         let mut changed = false;
         for change in &summary.status_changes {
             let status = &change.status;
@@ -101,7 +104,28 @@ impl State {
                     &status.message
                 }
             });
-            changed |= lifecycle != next;
+            if lifecycle != next {
+                changed = true;
+                if !summary.replay_baseline && change.has_user_input && background {
+                    match next {
+                        Lifecycle::WaitingInput(kind) => {
+                            unread = true;
+                            notifications.push(match kind {
+                                WaitingKind::Permission => "等你确认权限",
+                                WaitingKind::Question => "等你回答提问",
+                                WaitingKind::Auth => "等你登录",
+                            });
+                        }
+                        Lifecycle::Ready => {
+                            unread = true;
+                            if lifecycle == Lifecycle::Running {
+                                notifications.push("已完成");
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+            }
             lifecycle = next;
         }
         if changed || reason != s.row.last_error.as_deref() {
@@ -114,15 +138,47 @@ impl State {
                 &s.row.id,
                 store::SessionStatus {
                     state: lifecycle.as_str(),
-                    unread: s.row.unread,
+                    unread,
                     last_active_at: time,
                 },
                 reason,
             )?;
             s.row.state = lifecycle.as_str().into();
+            s.row.unread = unread;
             s.row.last_error = reason.map(str::to_owned);
             s.row.last_active_at = time;
             self.push.pending = true;
+        }
+        for body in notifications {
+            let title = s
+                .row
+                .title
+                .as_deref()
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or("新会话");
+            (self.events)(Event::Notification(
+                s.uuid,
+                &Notification {
+                    title: title.to_owned(),
+                    body: format!("{} · {body}", s.row.agent_kind),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_unread(&mut self, index: usize) -> Result<(), Error> {
+        let s = &mut self.sessions[index];
+        if s.row.unread {
+            self.store.update_session_status(
+                &s.row.id,
+                store::SessionStatus {
+                    state: &s.row.state,
+                    unread: false,
+                    last_active_at: s.row.last_active_at,
+                },
+            )?;
+            s.row.unread = false;
         }
         Ok(())
     }

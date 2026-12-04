@@ -233,6 +233,7 @@ impl State {
                     return Err(Error::NeedsRecovery);
                 }
                 self.attach(index)?;
+                self.clear_unread(index)?;
                 self.focused = Some(uuid);
             }
             Action::SetVisible(uuid, visible) => {
@@ -255,7 +256,12 @@ impl State {
                 s.row.title = Some(title);
                 s.row.title_is_manual = true;
             }
-            Action::SetAppActive(active) => self.app_active = active,
+            Action::SetAppActive(active) => {
+                if active && let Some(index) = self.focused.and_then(|id| self.index(id).ok()) {
+                    self.clear_unread(index)?;
+                }
+                self.app_active = active;
+            }
             Action::AddProject(_) | Action::CreateSession(..) => unreachable!(),
         }
         Ok(Outcome::Done)
