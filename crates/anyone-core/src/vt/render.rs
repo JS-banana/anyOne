@@ -127,13 +127,18 @@ pub(crate) struct Atlas {
     row_end_holes: Vec<u32>,
     generation: u64,
     pending: Vec<Glyph>,
-    // Protect the most recent consumer against an asynchronous transport
-    // failure, without pinning the entire terminal or its scrollback.
+    // The latest payload on this atlas survives session replacement/close
+    // without pinning the terminal or its scrollback.
     published: Option<Arc<FrameGlyphs>>,
 }
 
 impl Atlas {
+    pub(crate) fn end_frame_borrow(&mut self) {
+        self.published = None;
+    }
+
     pub fn reset(&mut self, cols: u16, rows: u16) -> u64 {
+        self.end_frame_borrow();
         if cols == 0 || rows == 0 {
             return 0;
         }
@@ -685,7 +690,7 @@ impl Terminal {
         cells: &mut [MaybeUninit<AnyoneRenderCell>],
         out: &mut AnyoneFrame,
     ) -> AnyoneRenderResult {
-        atlas.published = None;
+        atlas.end_frame_borrow();
         if let Some(render) = &mut self.render {
             let glyphs = Arc::get_mut(&mut render.glyphs).unwrap();
             glyphs.missing.clear();

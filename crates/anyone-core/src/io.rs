@@ -465,8 +465,6 @@ impl<'a> Driver<'a> {
         };
         access.writable = false;
         access.pending = 0;
-        // Do not touch render_borrows: an asynchronous renderer may
-        // still be consuming the glyph slices from the previous VT.
         access.screen = Arc::clone(&screen);
         inbox.commands.retain(|cmd| !cmd.discard_lagged_input(id));
         drop(inbox);

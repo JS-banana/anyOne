@@ -50,8 +50,9 @@ pub unsafe extern "C" fn anyone_session_request_frame_copy(
 /// # Safety
 /// Pass a live runtime or NULL. out and cells are exclusive, aligned,
 /// nonoverlapping writable storage; NULL cells is valid with zero capacity.
-/// Consume borrowed glyphs on the render queue before the next frame, atlas
-/// reset, explicit session close, or runtime free.
+/// Consume borrowed glyphs before the next frame (any session on this runtime),
+/// atlas reset or runtime free. Session close/release and asynchronous screen
+/// replacement do not invalidate the published glyphs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn anyone_render_frame(
     rt: *const AnyoneRuntime,

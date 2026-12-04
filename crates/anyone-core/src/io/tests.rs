@@ -22,7 +22,7 @@ fn screen() -> Terminal {
 }
 
 #[test]
-fn concurrent_close_does_not_reinsert_render_borrow() {
+fn concurrent_close_leaves_the_published_glyphs_readable() {
     let rt = Runtime::new(Box::new(|_, _| {}), None).unwrap();
     let id = rt.replay(b"", SIZE).unwrap();
     let screen = rt.screen(id).unwrap();
@@ -41,6 +41,13 @@ fn concurrent_close_does_not_reinsert_render_borrow() {
                 AnyoneRenderResult::AnyoneDrawn
             );
             assert_eq!(frame.missing_count, 1);
+            // SAFETY: no other frame, atlas reset or runtime free can run here.
+            let glyph = unsafe { &*frame.missing };
+            // SAFETY: the atlas owns the glyph bytes until the next frame/reset.
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(glyph.text.ptr, glyph.text.len) },
+                b"Z"
+            );
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while Arc::strong_count(&screen) == initial {
@@ -54,7 +61,6 @@ fn concurrent_close_does_not_reinsert_render_borrow() {
         drop(atlas);
         draw.join().unwrap();
     });
-    assert!(rt.shared.inbox.lock().unwrap().render_borrows.is_empty());
     rt.shutdown().unwrap();
     assert_eq!(Arc::strong_count(&screen), 1);
 }
