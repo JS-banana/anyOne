@@ -201,7 +201,12 @@ fn close_escalates_even_after_root_exits() {
                 Exit::Code(17)
             }
         );
-        assert_eq!(signal_process_group(pgid, 0), GroupStatus::Gone);
+        assert_eq!(
+            signal_process_group(pgid, 0),
+            GroupStatus::Gone,
+            "root group {pgid}: {}",
+            io::Error::last_os_error()
+        );
         assert_eq!(worker.event(), "");
         assert_pid_gone(pgid);
         assert_pid_gone(pid);

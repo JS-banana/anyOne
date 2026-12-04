@@ -94,6 +94,24 @@ fn query_and_delivery_failures_allow_retry_without_duplicate_delivery() {
 }
 
 #[test]
+fn failed_existence_probe_does_not_clear_a_group_with_missing_members() {
+    let mut group = Group::default();
+    group.members.insert(process(31, 1, 30, 1).identity);
+    let status = group.with_group(
+        30,
+        libc::SIGKILL,
+        false,
+        |_| Ok(None),
+        |_, signal| {
+            assert_eq!(signal, 0);
+            GroupStatus::QueryFailed
+        },
+    );
+    assert_eq!(status, GroupStatus::QueryFailed);
+    assert!(!status.done());
+}
+
+#[test]
 fn traced_process_and_its_subtree_are_not_admitted() {
     let root = process(30, 1, 30, 1);
     let mut tracee = process(31, 30, 31, 2);

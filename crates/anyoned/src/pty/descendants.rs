@@ -190,7 +190,9 @@ impl Group {
                 // recycled. It can settle a disappeared group despite a read error.
                 return match (query_failed, send(pgid, 0)) {
                     (_, GroupStatus::Gone) => GroupStatus::Gone,
-                    (true, _) => GroupStatus::QueryFailed,
+                    // On Darwin a last exiting member can disappear from
+                    // PID info before the group probe starts returning ESRCH.
+                    (true, _) | (_, GroupStatus::QueryFailed) => GroupStatus::QueryFailed,
                     (false, _) => GroupStatus::Unverified,
                 };
             }
