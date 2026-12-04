@@ -123,6 +123,9 @@ fn session_environment_scan_matches_only_the_exact_marker() {
     let uuid = b"99a48fb0-903d-4f14-878e-201481a3b977";
     let text = std::str::from_utf8(uuid).unwrap();
     let child = Sleeper(crate::io::test_support::session_marker_child(text));
+    crate::io::test_support::eventually(|| {
+        matches!(session_process(uuid), Ok(OldProcess::StillRunning))
+    });
     let absent = b"99a48fb0-903d-4f14-878e-201481a3b978";
     let times = |id, expected| {
         let mut values = (0..12)

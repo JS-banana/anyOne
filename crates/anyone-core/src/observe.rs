@@ -177,24 +177,31 @@ fn argument_buffer() -> io::Result<Vec<u8>> {
 
 fn process_strings(pid: i32, bytes: &mut [u8]) -> io::Result<Option<&[u8]>> {
     let pid = valid_pid(pid)?;
-    let mut size = bytes.len();
     // KERN_PROCARGS2 in the Darwin SDK's sys/sysctl.h.
     let mut mib = [libc::CTL_KERN, 49, pid];
-    // SAFETY: the byte buffer is writable for the advertised capacity.
-    if unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            bytes.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-    {
-        return missing(io::Error::last_os_error());
+    let mut retry = true;
+    loop {
+        let mut size = bytes.len();
+        // SAFETY: the byte buffer is writable for the advertised capacity.
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                bytes.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0
+        {
+            return Ok(Some(bytes.get(..size).ok_or(io::ErrorKind::InvalidData)?));
+        }
+        let error = io::Error::last_os_error();
+        // XNU can lose the stack mapping to an exec or an exit mid-copy.
+        if !std::mem::take(&mut retry) || error.raw_os_error() != Some(libc::EIO) {
+            return missing(error);
+        }
     }
-    Ok(Some(bytes.get(..size).ok_or(io::ErrorKind::InvalidData)?))
 }
 
 fn argument_strings(bytes: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]>)> {
@@ -270,12 +277,12 @@ pub(crate) fn session_process(uuid: &[u8]) -> io::Result<OldProcess> {
     for pid in pids.into_iter().take(count).filter(|&pid| pid > 0) {
         match process_strings(pid, &mut bytes) {
             Ok(Some(bytes)) if has_session_id(bytes, uuid) => return Ok(OldProcess::StillRunning),
-            // Darwin returns EINVAL for processes without accessible argument
-            // storage (including zombies and protected platform processes).
+            // These are per-process observation failures. In particular EIO
+            // can persist for an exiting process whose PID is still listed.
             Err(error)
                 if matches!(
                     error.raw_os_error(),
-                    Some(libc::EINVAL | libc::EPERM | libc::EACCES)
+                    Some(libc::EINVAL | libc::EPERM | libc::EACCES | libc::EIO)
                 ) => {}
             Err(error) if !matches!(start_time(pid), Ok(None)) => {
                 scan_error.get_or_insert(error);
