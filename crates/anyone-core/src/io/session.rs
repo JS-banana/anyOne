@@ -62,8 +62,9 @@ pub(super) struct Session {
     pub(super) recovering: bool,
     pub(super) stream_offset: u64,
     pub(super) user_input_offset: Option<u64>,
-    pub(super) user_input_written: bool,
+    pub(super) first_user_write_ack: Option<Instant>,
     pub(super) input_fence: Option<(u32, Instant)>,
+    pub(super) input_fence_fallback: bool,
     pub(super) target: Size,
     pub(super) redraw: Option<Redraw>,
     pub(super) screen: Screen,
@@ -97,8 +98,9 @@ impl Session {
             recovering: false,
             stream_offset: 0,
             user_input_offset: None,
-            user_input_written: false,
+            first_user_write_ack: None,
             input_fence: None,
+            input_fence_fallback: false,
             target,
             redraw: None,
             screen,
@@ -186,13 +188,44 @@ impl Session {
     }
 
     pub(super) fn advance_user_input_boundary(&mut self) {
-        if self.user_input_written
+        if self.first_user_write_ack.is_some()
             && self
                 .user_input_offset
                 .is_some_and(|offset| self.stream_offset >= offset)
         {
             self.user_input();
         }
+    }
+
+    pub(super) fn allow_input_fallback(&mut self) {
+        self.input_fence = None;
+        self.input_fence_fallback = true;
+        if let Some(at) = self.first_user_write_ack {
+            for change in &mut self.summary.status_changes {
+                change.has_user_input |= change.at >= at;
+            }
+            if let Some((time, eligible)) = &mut self.summary.notification_context {
+                *eligible |= *time >= at;
+            }
+        }
+        self.confirm_user_input_boundary();
+    }
+
+    pub(super) fn input_fence_deadline(&mut self, now: Instant) -> Option<Instant> {
+        let (_, due) = self.input_fence?;
+        if now >= due {
+            self.allow_input_fallback();
+            None
+        } else {
+            Some(due)
+        }
+    }
+
+    pub(super) fn confirm_user_input_boundary(&mut self) {
+        if self.first_user_write_ack.is_some() && self.input_fence_fallback {
+            self.user_input_offset.get_or_insert(self.stream_offset);
+        }
+        self.advance_user_input_boundary();
     }
 
     pub(super) fn finish_replay_render(&mut self) {
@@ -449,10 +482,10 @@ impl Session {
         fresh.recovering = true;
         fresh.summary.has_user_input = self.summary.has_user_input;
         fresh.attach_ticket = self.attach_ticket;
-        if self.user_input_written {
-            fresh.user_input_written = true;
-            fresh.user_input_offset = self.user_input_offset;
-        }
+        fresh.first_user_write_ack = self.first_user_write_ack;
+        fresh.user_input_offset = self.user_input_offset;
+        fresh.input_fence = self.input_fence;
+        fresh.input_fence_fallback = self.input_fence_fallback;
         fresh.summary.seen_program_status = self.summary.seen_program_status;
         fresh.summary.dropped_replies = self.summary.dropped_replies;
         fresh.summary.ignored_status = self.summary.ignored_status;
@@ -559,7 +592,12 @@ impl Session {
             callback(id, Event::Dirty);
         }
         let mut summary_due = None;
-        if self.summary_pending && !self.final_sent {
+        // If the receipt beat List, hold activity until we can apply the
+        // sampled boundary or fall back to the receipt's arrival time.
+        if self.summary_pending
+            && !self.final_sent
+            && !(self.input_fence.is_some() && self.first_user_write_ack.is_some())
+        {
             let due = self
                 .last_summary
                 .map_or(now, |last| last + SUMMARY_INTERVAL);

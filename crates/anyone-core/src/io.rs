@@ -678,7 +678,7 @@ impl<'a> Driver<'a> {
                 .expect("remote session registered");
             if !live.is_empty() {
                 let start = next - live.len() as u64;
-                let split = if s.user_input_written && !s.summary.has_user_input {
+                let split = if s.first_user_write_ack.is_some() && !s.summary.has_user_input {
                     s.user_input_offset.map_or(live.len(), |boundary| {
                         boundary.saturating_sub(start).min(live.len() as u64) as usize
                     })
@@ -733,12 +733,15 @@ impl<'a> Driver<'a> {
             } => {
                 if self.listing.remove(&request_id).is_some() {
                     callback(0, Event::Sessions(Ok(&sessions)));
-                } else if let Some(s) = self.take_input_fence(request_id)
-                    && let Some(remote) =
+                } else if let Some(s) = self.take_input_fence(request_id) {
+                    if let Some(remote) =
                         sessions.iter().find(|remote| Some(remote.uuid) == s.remote)
-                {
-                    s.user_input_offset = Some(remote.tail.max(s.stream_offset));
-                    s.advance_user_input_boundary();
+                    {
+                        s.user_input_offset = Some(remote.tail.max(s.stream_offset));
+                        s.advance_user_input_boundary();
+                    } else {
+                        s.allow_input_fallback();
+                    }
                 }
             }
             Message::Ok {
@@ -772,7 +775,9 @@ impl<'a> Driver<'a> {
                     }
                     callback(0, Event::Sessions(Err(error)));
                 }
-                self.take_input_fence(request_id);
+                if let Some(s) = self.take_input_fence(request_id) {
+                    s.allow_input_fallback();
+                }
                 if let Some(pending) = self.spawning.remove(&request_id) {
                     let _ = pending
                         .reply
@@ -802,13 +807,14 @@ impl<'a> Driver<'a> {
                             .get(&uuid)
                             .and_then(|id| self.sessions.get_mut(id))
                     {
-                        session.user_input_written = true;
+                        session
+                            .first_user_write_ack
+                            .get_or_insert_with(Instant::now);
                         if self.remote_event.is_none() {
-                            session
-                                .user_input_offset
-                                .get_or_insert(session.stream_offset);
+                            session.allow_input_fallback();
+                        } else {
+                            session.confirm_user_input_boundary();
                         }
-                        session.advance_user_input_boundary();
                     }
                 }
             }
@@ -827,6 +833,9 @@ impl<'a> Driver<'a> {
                         });
                         self.disconnect_session(id);
                         return;
+                    }
+                    if session.input_fence.is_some() {
+                        session.allow_input_fallback();
                     }
                     session.exited(self.shared, id, exit);
                     if self.remote_event.is_some() {
@@ -858,6 +867,7 @@ impl<'a> Driver<'a> {
             .sessions
             .values_mut()
             .find(|s| s.input_fence.is_some_and(|(id, _)| id == request))?;
+        s.input_fence_deadline(Instant::now())?;
         s.input_fence = None;
         Some(s)
     }
@@ -1006,14 +1016,10 @@ impl<'a> Driver<'a> {
             let mut precise = false;
             let mut replay_pending = false;
             let mut control_queued = false;
+            let mut oldest_pending = None;
+            let mut newest_delivery = last_delivery;
             for (&id, s) in &mut self.sessions {
-                if let Some((_, due)) = s.input_fence {
-                    if now >= due {
-                        s.input_fence = None;
-                    } else {
-                        next = next.into_iter().chain(Some(due)).min();
-                    }
-                }
+                next = next.into_iter().chain(s.input_fence_deadline(now)).min();
                 if let Some(Redraw::RestoreAt(due)) = s.redraw {
                     if Instant::now() >= due {
                         s.cancel_redraw();
@@ -1361,15 +1367,20 @@ impl<'a> Driver<'a> {
         if first_user
             && self.remote_event.is_some()
             && s.input_fence.is_none()
+            && !s.input_fence_fallback
             && s.user_input_offset.is_none()
-            && let Ok(request_id) = self.request_id()
         {
-            // v1 input receipts carry only a byte count and can overtake
-            // Output. Take an ordered snapshot of the daemon's stream tail
-            // before queueing the first user bytes on this same socket.
-            self.sessions.get_mut(&id).unwrap().input_fence =
-                Some((request_id, Instant::now() + Duration::from_secs(2)));
-            self.control(Request::List { request_id });
+            // v1 input receipts carry only a byte count and can overtake Output.
+            // List fences older output, but startup bytes read between sampling
+            // its tail and the actual PTY write can still produce a notification.
+            // An exact boundary requires an offset on the daemon's write receipt.
+            if let Ok(request_id) = self.request_id() {
+                self.sessions.get_mut(&id).unwrap().input_fence =
+                    Some((request_id, Instant::now() + Duration::from_secs(2)));
+                self.control(Request::List { request_id });
+            } else {
+                self.sessions.get_mut(&id).unwrap().allow_input_fallback();
+            }
         }
         if let Some(socket) = &mut self.socket {
             socket.input(uuid, bytes, first_user);

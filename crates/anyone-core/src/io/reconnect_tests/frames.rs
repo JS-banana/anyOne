@@ -679,3 +679,65 @@ fn failed_reattach_disconnects_and_detached_after_exit_is_ignored() {
         assert!(!shared.inbox.lock().unwrap().sessions[&id].writable);
     }
 }
+
+#[test]
+fn first_input_uses_the_write_receipt_when_list_times_out() {
+    for early_receipt in [false, true] {
+        let home = temp();
+        let shared = Shared {
+            queue: kqueue::Queue::new().unwrap(),
+            inbox: Mutex::default(),
+            atlas: Mutex::default(),
+        };
+        let (mut driver, mut peer) = driver(&shared, home.path());
+        driver.remote_event = Some(Box::new(|_| {}));
+        let uuid = test_uuid();
+        let callback: &Callback = &|_, _| {};
+        let id = inject_attach(&mut driver, &mut peer, SIZE, 0, callback);
+        driver.sessions.get_mut(&id).unwrap().summary.has_user_input = false;
+        driver.write(id, b"x".to_vec(), true);
+        flush(&mut driver);
+        let request_id = loop {
+            match request(&mut peer) {
+                Request::List { request_id } => break request_id,
+                Request::Restore { .. } => (),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(matches!(request(&mut peer), Request::Input { bytes, .. } if bytes == b"x"));
+        let expire = |driver: &mut Driver| {
+            let session = driver.sessions.get_mut(&id).unwrap();
+            let (_, due) = session.input_fence.unwrap();
+            assert_eq!(session.input_fence_deadline(due), None);
+        };
+        if !early_receipt {
+            expire(&mut driver);
+            assert!(!driver.sessions[&id].summary.has_user_input);
+        }
+        driver.message(Message::InputFlushed { uuid, bytes: 1 }, callback);
+        let reports = b"\x1b]7501;state=working:app=codex\x07\x1b]7501;state=done:app=codex\x07";
+        driver.message(output(uuid, 0, reports), callback);
+        if early_receipt {
+            let unexpected: &Callback = &|_, event| assert!(!matches!(event, Event::Summary(_)));
+            let session = driver.sessions.get_mut(&id).unwrap();
+            session.tick(id, unexpected, session.input_fence.unwrap().1);
+            expire(&mut driver);
+        }
+        driver.message(
+            Message::Sessions {
+                request_id,
+                sessions: vec![],
+            },
+            callback,
+        );
+        let summary = &driver.sessions[&id].summary;
+        assert!(summary.has_user_input);
+        assert_eq!(summary.status_changes.len(), 2);
+        assert!(
+            summary
+                .status_changes
+                .iter()
+                .all(|change| change.has_user_input)
+        );
+    }
+}
