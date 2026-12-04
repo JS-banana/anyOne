@@ -1,5 +1,9 @@
 //! List is observational: only a successful compatible reply can prove absence.
-use super::{commands::insert_session, model::Session, *};
+use super::{
+    commands::insert_session,
+    model::{Session, uuid_text},
+    *,
+};
 use crate::{agents::AgentKind, observe};
 use anyoned::protocol::Session as RemoteSession;
 use std::{
@@ -116,10 +120,19 @@ impl State {
                 if let Err(error) = self.runtime.close_remote(uuid) {
                     self.warn(Error::Runtime(error));
                 }
-            } else if !self.inventory.adopting.contains(&uuid)
-                && let Err(error) = self.prepare_adoption(remote)
-            {
-                self.warn(error);
+            } else if !self.inventory.adopting.contains(&uuid) {
+                let action = match self.store.session_presence(uuid_text(&uuid)) {
+                    Ok(Some((true, true))) => {
+                        self.runtime.close_remote(uuid).map_err(Error::Runtime)
+                    }
+                    // A historical row still owns its UUID. Don't adopt it again.
+                    Ok(Some(_)) => Ok(()),
+                    Ok(None) => self.prepare_adoption(remote),
+                    Err(error) => Err(error.into()),
+                };
+                if let Err(error) = action {
+                    self.warn(error);
+                }
             }
         }
         if self
@@ -162,7 +175,12 @@ impl State {
         let s = &mut self.sessions[index];
         self.inventory.ending.remove(&s.uuid);
         s.remote = None;
-        if s.row.closing {
+        if s.row.spawn_uncertain {
+            self.fail_launch(index, "连接中断后，守护进程未找到本次启动的会话".into())?;
+            if self.sessions[index].row.closing {
+                self.archive(index)?;
+            }
+        } else if s.row.closing {
             self.archive(index)?;
         } else if !s.queued_launch && matches!(s.lifecycle(), Lifecycle::Starting | Lifecycle::Live)
         {

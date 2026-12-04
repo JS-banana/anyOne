@@ -1,5 +1,6 @@
 mod commands;
 mod reconciliation;
+mod recovery;
 
 use super::*;
 use crate::io::test_support::{Embedded, eventually, recv, send, temp};
@@ -298,7 +299,7 @@ fn reply(conn: &mut UnixStream, message: Wire) {
     conn.write_all(&message.encode().unwrap()).unwrap();
 }
 
-fn empty_list(conn: &mut UnixStream) {
+fn list(conn: &mut UnixStream, sessions: Vec<Remote>) {
     let Request::List { request_id } = request(conn).unwrap() else {
         panic!("expected List")
     };
@@ -306,9 +307,13 @@ fn empty_list(conn: &mut UnixStream) {
         conn,
         Wire::Sessions {
             request_id,
-            sessions: Vec::new(),
+            sessions,
         },
     );
+}
+
+fn empty_list(conn: &mut UnixStream) {
+    list(conn, Vec::new());
 }
 
 fn remote_list(home: &Path) -> Vec<Remote> {

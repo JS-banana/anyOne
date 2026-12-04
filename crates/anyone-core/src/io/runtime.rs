@@ -52,6 +52,18 @@ pub enum Error {
     DaemonIncompatible,
 }
 
+pub(crate) enum SpawnError {
+    Runtime(Error),
+    /// A submitted spawn lost its reply; only List can confirm its effect.
+    Uncertain,
+}
+
+impl From<Error> for SpawnError {
+    fn from(error: Error) -> Self {
+        Self::Runtime(error)
+    }
+}
+
 pub(crate) struct Spawn {
     pub argv: Vec<OsString>,
     pub cwd: PathBuf,
@@ -174,7 +186,7 @@ impl Command {
 }
 
 pub(super) type AttachReply = mpsc::SyncSender<Result<u64, Error>>;
-pub(super) type SpawnReply = mpsc::SyncSender<Result<Spawned, Error>>;
+pub(super) type SpawnReply = mpsc::SyncSender<Result<Spawned, SpawnError>>;
 
 pub(super) enum Pointer {
     Mouse(AnyoneMouseEvent),
@@ -294,7 +306,10 @@ impl Runtime {
     }
 
     pub(crate) fn spawn(&self, spec: Spawn) -> Result<Spawned, Error> {
-        self.spawn_inner(spec, None)
+        self.spawn_inner(spec, None).map_err(|error| match error {
+            SpawnError::Uncertain => Error::System,
+            SpawnError::Runtime(error) => error,
+        })
     }
 
     pub(crate) fn spawn_resolved(
@@ -302,7 +317,7 @@ impl Runtime {
         uuid: Uuid,
         spec: crate::agents::LaunchSpec,
         size: Size,
-    ) -> Result<Spawned, Error> {
+    ) -> Result<Spawned, SpawnError> {
         self.spawn_inner(
             Spawn {
                 argv: spec.argv,
@@ -316,9 +331,13 @@ impl Runtime {
         )
     }
 
-    fn spawn_inner(&self, spec: Spawn, resolved: Option<ResolvedSpawn>) -> Result<Spawned, Error> {
+    fn spawn_inner(
+        &self,
+        spec: Spawn,
+        resolved: Option<ResolvedSpawn>,
+    ) -> Result<Spawned, SpawnError> {
         if self.on_worker() {
-            return Err(Error::WouldBlock);
+            return Err(Error::WouldBlock.into());
         }
         if !spec.size.valid()
             || !spec.cwd.is_absolute()
@@ -332,7 +351,7 @@ impl Runtime {
                 .any(|arg| arg.as_encoded_bytes().contains(&0))
             || spec.cwd.as_os_str().as_encoded_bytes().contains(&0)
         {
-            return Err(Error::Invalid);
+            return Err(Error::Invalid.into());
         }
         let (send, recv) = mpsc::sync_channel(1);
         self.submit(|inbox| {

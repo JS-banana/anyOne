@@ -310,6 +310,7 @@ impl State {
             s.row.last_error = None;
             s.row.pid = None;
             s.row.pid_started_at = None;
+            s.row.spawn_uncertain = false;
             self.push.pending = true;
         }
         if s.row.closing {

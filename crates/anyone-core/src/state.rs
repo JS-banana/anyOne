@@ -36,6 +36,7 @@ pub enum Error {
     System(std::io::ErrorKind),
     Store(store::Error),
     Runtime(RuntimeError),
+    SpawnUncertain,
     Stopped,
     AlreadyRunning,
     NotFound,

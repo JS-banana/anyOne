@@ -401,12 +401,25 @@ impl State {
         let spawned = match spec.map_err(Error::Launch).and_then(|spec| {
             self.runtime
                 .spawn_resolved(uuid, spec, INITIAL_SIZE)
-                .map_err(Error::Runtime)
+                .map_err(|error| match error {
+                    io::SpawnError::Runtime(error) => Error::Runtime(error),
+                    io::SpawnError::Uncertain => Error::SpawnUncertain,
+                })
         }) {
             Ok(spawned) => spawned,
             Err(error) => {
-                if matches!(error, Error::Runtime(RuntimeError::Stopped)) {
-                    // The daemon may already have accepted spawn; let startup reconcile it.
+                if matches!(
+                    error,
+                    Error::SpawnUncertain | Error::Runtime(RuntimeError::Stopped)
+                ) {
+                    // A lost reply is not a rejection. Persist enough to
+                    // distinguish it from a never-dispatched Starting on restart.
+                    self.inventory.known = false;
+                    self.inventory.incompatible = false;
+                    self.schedule_list();
+                    self.sessions[index].row.spawn_uncertain = true;
+                    self.store
+                        .mark_spawn_uncertain(&self.sessions[index].row.id)?;
                     return Err(error);
                 }
                 let reason = match &error {
@@ -420,11 +433,7 @@ impl State {
                     Error::Runtime(RuntimeError::Invalid) => "启动规格无效".into(),
                     _ => "无法启动会话".into(),
                 };
-                self.store.record_launch_failure(&s.row.id, &reason)?;
-                let s = &mut self.sessions[index];
-                s.row.state = Lifecycle::Exited.as_str().into();
-                s.row.last_error = Some(reason);
-                self.push.pending = true;
+                self.fail_launch(index, reason)?;
                 return Err(error);
             }
         };
@@ -443,6 +452,16 @@ impl State {
             self.schedule_list();
         }
         Ok(Outcome::Session(uuid))
+    }
+
+    pub(super) fn fail_launch(&mut self, index: usize, reason: String) -> Result<(), Error> {
+        let s = &mut self.sessions[index];
+        self.store.record_launch_failure(&s.row.id, &reason)?;
+        s.row.state = Lifecycle::Exited.as_str().into();
+        s.row.last_error = Some(reason);
+        s.row.spawn_uncertain = false;
+        self.push.pending = true;
+        Ok(())
     }
 
     pub(super) fn mark_live(&mut self, index: usize, pid: i32) -> Result<(), Error> {
@@ -472,6 +491,7 @@ impl State {
         s.row.last_exit_code = None;
         s.row.last_exit_signal = None;
         s.row.last_error = None;
+        s.row.spawn_uncertain = false;
         self.push.pending = true;
         Ok(())
     }
@@ -500,7 +520,7 @@ impl State {
     fn close_session(&mut self, uuid: Uuid) -> Result<(), Error> {
         let index = self.index(uuid)?;
         let s = &mut self.sessions[index];
-        if !self.inventory.known && s.remote.is_none() {
+        if !self.inventory.known && s.remote.is_none() && !s.row.spawn_uncertain {
             let error = if self.inventory.incompatible {
                 RuntimeError::DaemonIncompatible
             } else {
@@ -516,7 +536,7 @@ impl State {
         if s.remote.is_some() {
             self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
         }
-        if s.remote.is_none() || s.row.state == "Exited" {
+        if !s.row.spawn_uncertain && (s.remote.is_none() || s.row.state == "Exited") {
             self.archive(index)?;
         } else {
             self.schedule_list();

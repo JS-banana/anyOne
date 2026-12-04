@@ -1,6 +1,6 @@
 use super::*;
 
-fn insert_missing(home: &Path, cwd: &Path, lifecycle: Lifecycle) -> Uuid {
+pub(super) fn insert_missing(home: &Path, cwd: &Path, lifecycle: Lifecycle) -> Uuid {
     let (mut store, _) = store::Store::open_at(home).unwrap();
     let project = store
         .insert_project(&store::ProjectFields {

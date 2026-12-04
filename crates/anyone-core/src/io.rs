@@ -27,7 +27,9 @@ use runtime::{
     ResolvedSpawn, Screen, Shared, SpawnReply,
 };
 pub use runtime::{Error, Event, Runtime, Summary};
-pub(crate) use runtime::{PASTE_TEXT_LIMIT, RemoteEvent, Spawn, Spawned, WRITE_LIMIT, utility_qos};
+pub(crate) use runtime::{
+    PASTE_TEXT_LIMIT, RemoteEvent, Spawn, SpawnError, Spawned, WRITE_LIMIT, utility_qos,
+};
 use session::{Catchup, DeferredInput, Redraw, Replay, Session};
 use std::{
     collections::{HashMap, VecDeque},
@@ -252,7 +254,7 @@ impl<'a> Driver<'a> {
         // peer in case its sessions have since ended; the hello/shutdown guard
         // still prevents replacing a daemon with live sessions.
         if self.incompatible && resolved.is_none() {
-            let _ = reply.send(Err(Error::DaemonIncompatible));
+            let _ = reply.send(Err(Error::DaemonIncompatible.into()));
             return;
         }
         let size = spec.size;
@@ -278,7 +280,7 @@ impl<'a> Driver<'a> {
                     self.incompatible = true;
                     callback(0, Event::DaemonIncompatible);
                 }
-                let _ = reply.send(Err(error));
+                let _ = reply.send(Err(error.into()));
             }
         }
     }
@@ -627,7 +629,7 @@ impl<'a> Driver<'a> {
                             pid,
                         }));
                     } else {
-                        let _ = pending.reply.send(Err(Error::System));
+                        let _ = pending.reply.send(Err(SpawnError::Uncertain));
                     }
                 }
             }
@@ -671,7 +673,7 @@ impl<'a> Driver<'a> {
                     callback(0, Event::Sessions(Err(error)));
                 }
                 if let Some(pending) = self.spawning.remove(&request_id) {
-                    let _ = pending.reply.send(Err(spawn_error(code)));
+                    let _ = pending.reply.send(Err(spawn_error(code).into()));
                 }
                 if let Some(pending) = self.attaching.remove(&request_id) {
                     let error = request_error(code);
@@ -730,21 +732,21 @@ impl<'a> Driver<'a> {
     }
 
     fn disconnect(&mut self, callback: &Callback) {
-        let connected = self.socket.take().is_some();
+        if self.socket.take().is_some() {
+            // Invalidate the workspace inventory before waking request waiters.
+            self.report_remote(RemoteEvent::Disconnected);
+        }
         for _ in self.listing.drain() {
             callback(0, Event::Sessions(Err(Error::System)));
         }
         for (_, pending) in self.spawning.drain() {
-            let _ = pending.reply.send(Err(Error::System));
+            let _ = pending.reply.send(Err(SpawnError::Uncertain));
         }
         for pending in mem::take(&mut self.attaching).into_values() {
             self.attach_failed(pending.kind, Error::System);
         }
         for id in mem::take(&mut self.remote).into_values() {
             self.disconnect_session(id);
-        }
-        if connected {
-            self.report_remote(RemoteEvent::Disconnected);
         }
     }
 
