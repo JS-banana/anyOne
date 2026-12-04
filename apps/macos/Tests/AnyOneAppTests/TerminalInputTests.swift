@@ -78,6 +78,37 @@ struct TerminalInputTests {
     #expect(optionShift.modifierFlags.contains(.option))
   }
 
+  @Test func optionPolicyRoutesOnlyTheConfiguredSideAroundIME() throws {
+    let view = TerminalView(argv: [])
+    let left = NSEvent.ModifierFlags(rawValue: 0x20)
+    let right = NSEvent.ModifierFlags(rawValue: 0x40)
+    for (policy, bypass) in [
+      (AnyoneAltBoth, [true, true]), (AnyoneAltNone, [false, false]),
+      (AnyoneAltLeft, [true, false]), (AnyoneAltRight, [false, true]),
+    ] {
+      view.optionAsAlt = UInt32(policy.rawValue)
+      for (side, bypassesIME) in zip([left, right], bypass) {
+        let event = try key(5, "©", ignoring: "g", modifiers: [.option, side])
+        var delivered: NSEvent?
+        var output: [TerminalInputEvent] = []
+        view.sendInput = { output.append($0) }
+        view.handleKeyDown(event) { input in
+          delivered = input
+          view.insertText("©", replacementRange: notFound)
+        }
+        #expect((delivered == nil) == bypassesIME)
+        if !bypassesIME {
+          #expect(delivered === event)
+          guard case .key(let encoded) = try #require(output.first) else {
+            Issue.record("native Option should forward the layout text")
+            continue
+          }
+          #expect(encoded.text == "©")
+        }
+      }
+    }
+  }
+
   @Test func interpretsKeyDownAndForwardsOnlyMatchingReleases() throws {
     let view = TerminalView(argv: [])
     var events: [TerminalInputEvent] = []

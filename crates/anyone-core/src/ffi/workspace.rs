@@ -249,6 +249,9 @@ impl ForeignCallback {
 }
 
 #[cfg(test)]
+mod tests;
+
+#[cfg(test)]
 thread_local! {
     // Tests exercise the real ABI without changing the process-wide login shell.
     static TEST_HYDRATE: std::cell::RefCell<Option<Option<Box<state::Hydrate>>>> = const { std::cell::RefCell::new(None) };

@@ -453,6 +453,65 @@ fn physical_key(code: u16) -> c_int {
 mod tests {
     use super::*;
 
+    use AnyoneOptionAsAlt::*;
+
+    #[test]
+    fn option_policy_encodes_both_device_sides_and_preserves_native_text() {
+        let mut encoder = KeyEncoder::new().unwrap();
+        let mut terminal = Terminal::new(80, 24).unwrap();
+        // Also exercise enhanced modes: a native Option must never leave an
+        // Alt modifier in a Kitty or modifyOtherKeys payload.
+        for mode in [b"".as_slice(), b"\x1b[>5u\x1b[>4;2m"] {
+            terminal.write(mode);
+            let plain = KeyEvent {
+                action: 1,
+                key_code: 5,
+                modifiers: 0,
+                text: "g".into(),
+                unmodified: "g".into(),
+                composing: false,
+            };
+            let normal = encoder.key(&terminal, &plain, AnyoneAltNone).unwrap();
+            let native_text = KeyEvent {
+                text: "©".into(),
+                ..plain
+            };
+            let native = encoder.key(&terminal, &native_text, AnyoneAltNone).unwrap();
+            assert_eq!(native, "©".as_bytes());
+            for side in [ANYONE_MOD_LEFT_OPTION, ANYONE_MOD_RIGHT_OPTION] {
+                let mods = ANYONE_MOD_OPTION | side;
+                let mapped = KeyEvent {
+                    modifiers: mods,
+                    text: "g".into(),
+                    unmodified: "g".into(),
+                    ..native_text
+                };
+                let alt = encoder.key(&terminal, &mapped, AnyoneAltBoth).unwrap();
+                assert_ne!(alt, normal);
+                if mode.is_empty() {
+                    assert_eq!(alt, b"\x1bg");
+                }
+                for (policy, uses_alt) in [
+                    (AnyoneAltBoth, true),
+                    (AnyoneAltNone, false),
+                    (AnyoneAltLeft, side == ANYONE_MOD_LEFT_OPTION),
+                    (AnyoneAltRight, side == ANYONE_MOD_RIGHT_OPTION),
+                ] {
+                    assert_eq!(anyone_option_maps_to_alt(policy as u32, mods), uses_alt);
+                    let key = KeyEvent {
+                        text: if uses_alt { "g" } else { "©" }.into(),
+                        unmodified: "g".into(),
+                        ..mapped
+                    };
+                    assert_eq!(
+                        encoder.key(&terminal, &key, policy).unwrap(),
+                        if uses_alt { &alt } else { &native }.as_slice()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn ime_commit_encodes_without_raw_fallback() {
         let mut terminal = Terminal::new(8, 2).unwrap();
