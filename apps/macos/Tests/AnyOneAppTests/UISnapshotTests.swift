@@ -1,0 +1,40 @@
+import Foundation
+import ImageIO
+import Testing
+import UniformTypeIdentifiers
+
+struct UISnapshotTests {
+  private final class TestBundle {}
+
+  @Test func snapshotCommandWritesBothRetinaPNGs() throws {
+    let temporary = URL(filePath: "/tmp", directoryHint: .isDirectory)
+      .appending(path: "ao-ui-\(UUID().uuidString)")
+    let fm = FileManager.default
+    try fm.createDirectory(at: temporary, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: temporary) }
+
+    let products = Bundle(for: TestBundle.self).bundleURL.deletingLastPathComponent()
+    let binary = products.appending(path: "anyOne")
+    let output = temporary.appending(path: "workspace.png")
+    let process = Process()
+    process.executableURL = binary
+    process.arguments = ["--snapshot-ui", "--out", output.path]
+    var environment = ProcessInfo.processInfo.environment
+    environment["ANYONE_HOME"] = temporary.path
+    process.environment = environment
+    try process.run()
+    process.waitUntilExit()
+    try #require(process.terminationStatus == EXIT_SUCCESS)
+
+    for url in [output, temporary.appending(path: "workspace-empty.png")] {
+      let data = try Data(contentsOf: url)
+      #expect(!data.isEmpty)
+      let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+      #expect(CGImageSourceGetType(source) as String? == UTType.png.identifier)
+      let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+      #expect(image.width == 1440 * 2)
+      #expect(image.height == 900 * 2)
+    }
+    #expect(!fm.fileExists(atPath: temporary.appending(path: "run").path))
+  }
+}
