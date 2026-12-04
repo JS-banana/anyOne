@@ -60,6 +60,11 @@ impl Terminal {
         bar.total.saturating_sub(bar.len)
     }
 
+    #[cfg(test)]
+    pub(crate) fn viewport_offset(&self) -> u64 {
+        self.scrollbar().offset
+    }
+
     /// Perform one bounded step. Returns true while more work is pending.
     pub(crate) fn compress_scrollback_step(&mut self) -> bool {
         let mut result = 0;

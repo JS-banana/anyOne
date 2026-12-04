@@ -46,6 +46,42 @@ fn scroll_to_top(term: &mut Terminal, history: u64) -> Duration {
 }
 
 #[test]
+fn compression_preserves_viewport_scroll_position_and_selection_text() {
+    let mut term = Terminal::new(200, 50).unwrap();
+    if !term.memory_usage().compression_supported {
+        return;
+    }
+    let mut lines = String::new();
+    for n in 0..5000 {
+        write!(lines, "history line {n:04}\r\n").unwrap();
+    }
+    term.write(lines.as_bytes());
+    let (_, moved) = term.scroll(
+        Scroll {
+            lines: (term.history_rows() / 2) as f64,
+            x_px: 0.0,
+            y_px: 0.0,
+            modifiers: 0,
+        },
+        false,
+    );
+    assert!(moved && term.select_all());
+    let offset = term.viewport_offset();
+    let viewport = term.screen_text().unwrap();
+    let selection = term.selection_text().unwrap();
+    assert!(offset > 0 && offset < term.history_rows());
+    assert!(viewport.contains("history line "));
+    assert!(selection.contains("history line 4999"));
+
+    let complete = (0..100).any(|_| !term.compress_scrollback_step());
+    assert!(complete && term.memory_usage().primary.compressed_pages > 0);
+    assert_eq!(term.viewport_offset(), offset);
+    assert_eq!(term.screen_text().unwrap(), viewport);
+    assert_eq!(term.selection_text().unwrap(), selection);
+    assert_eq!(term.viewport_offset(), offset);
+}
+
+#[test]
 #[ignore = "release incremental compression benchmark; no PTY or CLI needed"]
 fn bench_scrollback_compression() {
     let mut log = String::new();
