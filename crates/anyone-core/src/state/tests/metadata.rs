@@ -249,8 +249,15 @@ fn codex_title_reads_partial_lines_only_at_state_changes_and_keeps_the_first_pro
         .unwrap();
     let running = write_state(&mut client, b"working\n", Lifecycle::Running, &mut after);
     assert!(running.title.is_none());
+    let done = write_state(&mut client, b"done\n", Lifecycle::Ready, &mut after);
+    assert!(done.title.is_none());
     transcript.write_all(b" prompt\"}}\n").unwrap();
-    let ready = write_state(&mut client, b"idle\n", Lifecycle::Ready, &mut after);
+    client.workspace.runtime().write(id, b"idle\n").unwrap();
+    let (snapshot, ..) = client
+        .snapshot(|s| session(s, uuid).is_some_and(|s| s.title.as_deref() == Some("First prompt")));
+    let ready = session(&snapshot, uuid).unwrap();
+    assert_eq!(ready.lifecycle, Lifecycle::Ready);
+    assert_eq!(ready.last_active_at, after);
     assert_eq!(ready.title.as_deref(), Some("First prompt"));
     fs::write(&path, format!("{header}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Second prompt\"}}}}\n")).unwrap();
     let running = write_state(&mut client, b"working\n", Lifecycle::Running, &mut after);
