@@ -80,53 +80,51 @@
 
 ## 5. 多 Agent 协作分工（本仓库的研发流程）
 
-> 2026-11-30 起，用户的 Codex 订阅已到期，开发改走 **pi**（另一个账号的订阅，使用 GPT 模型）。当前的派活计划见 [04 §执行计划](docs/04-roadmap.md)。
+> 2026-12-04 起（用户决定）：用户开通了 Codex Pro，开发与审查改走 **Codex**——`gpt-6.2-sol` 开发、`gpt-6.2-astra` 审查，两者搭配；**pi 暂停**，**agy（Neon、Carbon）暂无额度、不参与**。2026-11-30 至 12-04 期间开发走 pi、审查走 Neon、咨询走 Carbon。当前的派活计划见 [04 §执行计划](docs/04-roadmap.md)。
 
 | 角色 | 承担者 | 职责 |
 | :-- | :-- | :-- |
 | **主控** | Claude Code | 全局规划、方案定案、写派活单、验收（亲自跑验证命令、审阅 diff、看离屏渲染图）、维护文档和决策台账；亲自做 CLI 行为实测。**不直接写产品代码** |
-| **开发** | pi · `openai-codex/gpt-6.2-sol` | 按派活单实现代码和测试。思考档位默认 `high`；VT、IO、FFI、渲染、守护进程这类并发或性能敏感的切片用 `xhigh`；机械的小改动改用 `openai-codex/gpt-6.1-terra` · `high` |
-| **审查** | agy · `gemini-4-neon-high` | 换一个模型家族做独立代码审查，同时审交互、界面（对照原型图）、文案和键位 |
-| **方案讨论** | agy · `gemini-4-carbon-high` | 出现架构分歧时，做独立评审或对抗式讨论 |
+| **开发** | codex · `gpt-6.2-sol` | 按派活单实现代码和测试。思考档位默认 `high`；VT、IO、FFI、渲染、守护进程这类并发或性能敏感的切片用 `xhigh`；需要时改用 `gpt-6.2-astra` |
+| **审查** | codex · `gpt-6.2-astra`（只读沙盒） | 独立代码审查，同时审交互、界面（对照原型图）、文案和键位；与开发用不同的模型 |
+| **方案讨论** | codex · `gpt-6.2-astra` | 出现架构分歧时，做独立评审或对抗式讨论 |
+| **界面实测** | codex computer use | 需要真实窗口的验证（前台、遮挡、切换 Space、界面操作）；屏幕解锁时才能用 |
 
 协作规则：
 
 1. **派活单必须自包含**：写明目标、引用的规范章节、范围（允许改动的路径）、验收命令和禁止事项，不能假设对方读过主控的对话。模板见[调用手册 §8](docs/research/agent-cli-invocation-playbook.md)。
 2. **一单一个 worktree**：每张派活单都在独立的 worktree `../anyOne-wt/<wo>`（分支 `wo/<wo>`）里完成，主检出不让开发 Agent 碰。
-3. **pi 没有系统沙盒**，所以靠下面三层约束：
+3. **开发 Agent 不在沙盒里跑**（codex 的 `workspace-write` 沙盒不允许写 `/tmp` 和 `TMPDIR`，而测试需要；pi 本来就没有沙盒），所以靠下面三层约束：
    - 派活单写明禁止事项：不写 worktree 以外的位置（构建缓存和临时目录除外）、不推送、不碰任何 CLI 配置、不全局安装软件；
    - 主控在每张单结束后核查：主检出是否干净，CLI 配置文件哈希是否不变，改动是否越出范围；
-   - 运行时加 `--no-extensions --no-skills`，避开用户安装的扩展。
+   - pi 运行时加 `--no-extensions --no-skills`，避开用户安装的扩展；派活单开头注明"不得转派"。
 4. **派活前先冒烟**：先用一条最小命令确认账号和模型可用（手册 §3.3）。后台运行时关闭 stdin，以进程退出作为完成的依据；在日志里匹配 `usage limit`（手册 §9）。只有一个账号，所以派活单**串行执行**。
 5. **审查**：
-   - Neon 在被审 SHA 的 detached worktree 中做只读审查，**最多 2 轮**；问题越来越边缘时，由主控按风险决定是否收敛；
-   - 涉及界面的改动，把离屏 PNG 和[原型图](docs/assets/ui-prototype-reference.jpeg)一起交给 Neon。
+   - 审查者（astra）在被审 SHA 的 detached worktree 中做只读审查（`--sandbox read-only`），**最多 2 轮**；问题越来越边缘时，由主控按风险决定是否收敛；
+   - 涉及界面的改动，把离屏 PNG 和[原型图](docs/assets/ui-prototype-reference.jpeg)一起交给审查者。
 6. **咨询双盲进行**：
    - 只给中立的事实包，不给主控的结论；
    - 主控先封存自己的草案，再读咨询结果；
-   - 不使用 `agy --mode plan`；
    - 归因合成写进咨询记录（例如 [2026-11-30 咨询](docs/research/consults/2026-11-30-native-arch.md) §1）。
 7. **验收与合流**：
-   - 主控亲自执行 §4 的验证命令，并审阅关键 diff；不通过的项写成返工单，同一个 pi 会话继续处理；
-   - 通过后，主控推送 `wo/<wo>` 并开 PR（`gh pr create`），正文写明目标、验证结果和 Neon 的审查结论；用 merge commit 合并（`gh pr merge --merge --delete-branch`），然后同步本地 `main`；
+   - 主控亲自执行 §4 的验证命令，并审阅关键 diff；不通过的项写成返工单，同一个开发会话继续处理（codex 用 `exec resume <thread_id>`）；
+   - 通过后，主控推送 `wo/<wo>` 并开 PR（`gh pr create`），正文写明目标、验证结果和审查结论；用 merge commit 合并（`gh pr merge --merge --delete-branch`），然后同步本地 `main`；
    - 开发 Agent 只在自己的分支上做本地提交，**不推送、不开 PR**。
 
 参考调用（用 `command` 跳过 shell 里同名的函数和 alias）：
 
 ```bash
-# 开发（pi）：一单一个 worktree；--session-id 让返工沿用同一个会话的上下文
-WO=s1-vt; WT=../anyOne-wt/$WO; D=/tmp/anyone-wo
+# 派活统一用 agent-dispatch 的脚本：stdin 传派活单、结果与日志分开、按进程退出判完成、错误关键字与停滞告警
+RUN=~/.claude/skills/agent-dispatch/scripts/run-agent.sh
+WO=m2-c; WT=../anyOne-wt/$WO; D=/tmp/anyone-wo
+
+# 开发（codex sol）：一单一个 worktree
 git worktree add -b "wo/$WO" "$WT" main
-(cd "$WT" && pi -p --session-id "wo-$WO" --no-extensions --no-skills \
-  --model openai-codex/gpt-6.2-sol --thinking xhigh "$(cat $D/$WO.md)" \
-  < /dev/null > "$D/$WO.result.md" 2> "$D/$WO.log") &
-# 返工：在同一个目录、用同一个 --session-id，把派活单换成 $D/$WO.rework-1.md
+$RUN codex "$WT" "$D/$WO.md" "$D/$WO" gpt-6.2-sol xhigh
+# 返工：沿用同一个会话（thread_id 在 $D/$WO.log 开头）
+command codex exec resume <thread_id> - < "$D/$WO.rework-1.md"
 
-# 审查（Neon）：在被审 SHA 的 detached worktree 里只读审查
+# 审查（codex astra，只读沙盒）：在被审 SHA 的 detached worktree 里
 git worktree add --detach "/tmp/anyone-review-$WO" <sha>
-(cd "/tmp/anyone-review-$WO" && command agy --dangerously-skip-permissions --model gemini-4-neon-high \
-  -p "$(cat $D/$WO.review.md)" < /dev/null > "$D/$WO.review.out" 2> "$D/$WO.review.err")
-
-# 方案讨论（Carbon）：在隔离目录中运行，-p 的值就是 prompt
-command agy --dangerously-skip-permissions --model gemini-4-carbon-high -p "$(cat brief.md)" < /dev/null > out.md
+$RUN codex "/tmp/anyone-review-$WO" "$D/$WO.review.md" "$D/$WO.review" gpt-6.2-astra xhigh -- --sandbox read-only
 ```
