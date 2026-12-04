@@ -115,27 +115,30 @@ impl State {
             self.push_snapshot();
             return Ok(RecoveryStep::Finished);
         }
-        if let Some(pid) = s.row.pid {
+        let process = if let (Some(pid), Some(started)) = (s.row.pid, s.row.pid_started_at) {
             let pid = i32::try_from(pid).map_err(|_| Error::OldProcessUnavailable)?;
-            let process = if let Some(started) = s.row.pid_started_at {
-                observe::confirm_old_process(pid, started)
-            } else {
-                // With only a PID, a live process could still be the old one.
-                observe::start_time(pid).map(|time| {
-                    if time.is_some() {
-                        OldProcess::StillRunning
-                    } else {
-                        OldProcess::Gone
+            observe::confirm_old_process(pid, started)
+        } else {
+            observe::session_process(s.uuid.as_bytes()).and_then(|found| {
+                if found == OldProcess::Gone
+                    && let Some(pid) = s.row.pid
+                {
+                    // With only a PID, a live process may still be the original,
+                    // even if Darwin hid its environment.
+                    let pid = i32::try_from(pid).map_err(|_| std::io::ErrorKind::InvalidData)?;
+                    if observe::start_time(pid)?.is_some() {
+                        return Ok(OldProcess::StillRunning);
                     }
-                })
-            };
-            if process.map_err(|_| Error::OldProcessUnavailable)? == OldProcess::StillRunning {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(Error::OldProcessRunning);
                 }
-                return Ok(RecoveryStep::Wait(Some((now + PROCESS_POLL).min(deadline))));
+                Ok(found)
+            })
+        };
+        if process.map_err(|_| Error::OldProcessUnavailable)? == OldProcess::StillRunning {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::OldProcessRunning);
             }
+            return Ok(RecoveryStep::Wait(Some((now + PROCESS_POLL).min(deadline))));
         }
         if !Path::new(&s.row.cwd).is_dir() {
             return Err(Error::Launch(LaunchError::CwdUnavailable));

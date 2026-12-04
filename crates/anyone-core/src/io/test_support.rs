@@ -9,11 +9,29 @@ use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
+
+pub(crate) fn session_marker_child(uuid: &str) -> Child {
+    // Apple's platform binaries hide their environments from KERN_PROCARGS2.
+    // Use the same unrestricted test executable as the fake old process.
+    Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "observe::tests::session_marker_child_fixture",
+        ])
+        .env_clear()
+        .env("ANYONE_SESSION_ID", uuid)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
 use tempfile::TempDir;
 
 pub(crate) struct Embedded {

@@ -82,6 +82,38 @@ fn focus_waits_without_signalling_the_original_process_and_retries_after_exit() 
 }
 
 #[test]
+fn recovery_without_fingerprint_waits_for_the_session_marker() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let uuid = dormant_record(&f, &f.project, 1, None, None);
+    let mut old = crate::io::test_support::session_marker_child(model::uuid_text(&uuid));
+    eventually(|| {
+        matches!(
+            crate::observe::session_process(uuid.as_bytes()),
+            Ok(crate::observe::OldProcess::StillRunning)
+        )
+    });
+    let mut client = f.open();
+    client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+    let start = Instant::now();
+    let focus = client.workspace.focus(uuid).unwrap();
+    let result = client.result(focus);
+    assert!(
+        matches!(result, Err(Error::OldProcessRunning)),
+        "{result:?}"
+    );
+    assert!(start.elapsed() >= Duration::from_secs(3));
+    assert!(old.try_wait().unwrap().is_none());
+    assert!(remote_list(&f.home).is_empty());
+    old.kill().unwrap();
+    old.wait().unwrap();
+    let again = client.workspace.focus(uuid).unwrap();
+    assert_eq!(client.result(again).unwrap(), Outcome::Done);
+    assert_eq!(remote_list(&f.home)[0].uuid, uuid);
+}
+
+#[test]
 fn dormant_focus_starts_only_the_selected_uuid_with_saved_or_zero_round_arguments() {
     let daemon = RealDaemon::new();
     let f = Fixture::new(daemon.home());

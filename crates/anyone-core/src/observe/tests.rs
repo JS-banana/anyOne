@@ -117,3 +117,37 @@ fn parses_darwin_arguments_without_copying_the_environment() {
     truncated.extend_from_slice(b"/node\0node\0unterminated");
     assert!(parse_arguments(&truncated).is_none());
 }
+
+#[test]
+fn session_environment_scan_matches_only_the_exact_marker() {
+    let uuid = b"99a48fb0-903d-4f14-878e-201481a3b977";
+    let text = std::str::from_utf8(uuid).unwrap();
+    let child = Sleeper(crate::io::test_support::session_marker_child(text));
+    let absent = b"99a48fb0-903d-4f14-878e-201481a3b978";
+    let times = |id, expected| {
+        let mut values = (0..12)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                assert_eq!(session_process(id).unwrap(), expected);
+                start.elapsed()
+            })
+            .collect::<Vec<_>>();
+        values.sort();
+        (values[values.len() / 2], *values.last().unwrap())
+    };
+    eprintln!(
+        "proc environment scan (P50, max): hit {:?}, full miss {:?}",
+        times(uuid, OldProcess::StillRunning),
+        times(absent, OldProcess::Gone)
+    );
+    drop(child);
+    assert_eq!(session_process(uuid).unwrap(), OldProcess::Gone);
+}
+
+#[test]
+#[ignore = "child process for testing read-only session marker scans"]
+fn session_marker_child_fixture() {
+    if std::env::var_os("ANYONE_SESSION_ID").is_some() {
+        let _ = io::Read::read(&mut io::stdin(), &mut [0]);
+    }
+}

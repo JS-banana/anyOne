@@ -144,7 +144,13 @@ pub fn executable(pid: i32) -> io::Result<Option<PathBuf>> {
 /// Darwin returns the executable path, argc strings and then the environment.
 /// Only copy the argument strings out of the kernel buffer.
 pub fn arguments(pid: i32) -> io::Result<Option<Vec<OsString>>> {
-    let pid = valid_pid(pid)?;
+    let mut bytes = argument_buffer()?;
+    process_strings(pid, &mut bytes)?
+        .map(|bytes| parse_arguments(bytes).ok_or_else(|| io::ErrorKind::InvalidData.into()))
+        .transpose()
+}
+
+fn argument_buffer() -> io::Result<Vec<u8>> {
     let mut argmax: c_int = 0;
     let mut size = size_of_val(&argmax);
     let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
@@ -166,8 +172,12 @@ pub fn arguments(pid: i32) -> io::Result<Option<Vec<OsString>>> {
         .ok()
         .filter(|size| (8..=16 * 1024 * 1024).contains(size))
         .ok_or(io::ErrorKind::InvalidData)?;
-    let mut bytes = vec![0; capacity];
-    size = capacity;
+    Ok(vec![0; capacity])
+}
+
+fn process_strings(pid: i32, bytes: &mut [u8]) -> io::Result<Option<&[u8]>> {
+    let pid = valid_pid(pid)?;
+    let mut size = bytes.len();
     // KERN_PROCARGS2 in the Darwin SDK's sys/sysctl.h.
     let mut mib = [libc::CTL_KERN, 49, pid];
     // SAFETY: the byte buffer is writable for the advertised capacity.
@@ -184,22 +194,24 @@ pub fn arguments(pid: i32) -> io::Result<Option<Vec<OsString>>> {
     {
         return missing(io::Error::last_os_error());
     }
-    parse_arguments(bytes.get(..size).ok_or(io::ErrorKind::InvalidData)?)
-        .map(Some)
-        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    Ok(Some(bytes.get(..size).ok_or(io::ErrorKind::InvalidData)?))
 }
 
-fn parse_arguments(bytes: &[u8]) -> Option<Vec<OsString>> {
+fn argument_strings(bytes: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]>)> {
     let (argc, strings) = bytes.split_first_chunk::<4>()?;
     let count = usize::try_from(c_int::from_ne_bytes(*argc)).ok()?;
     let path_end = strings.iter().position(|&byte| byte == 0)?;
     let strings = &strings[path_end + 1..];
     let first = strings.iter().position(|&byte| byte != 0)?;
-    let mut arguments = strings[first..].split_inclusive(|&byte| byte == 0);
     // Bound count by the remaining bytes before collecting an allocation.
     if count == 0 || count > strings.len() - first {
         return None;
     }
+    Some((count, strings[first..].split_inclusive(|&byte| byte == 0)))
+}
+
+fn parse_arguments(bytes: &[u8]) -> Option<Vec<OsString>> {
+    let (count, mut arguments) = argument_strings(bytes)?;
     (0..count)
         .map(|_| {
             Some(OsString::from_vec(
@@ -207,6 +219,71 @@ fn parse_arguments(bytes: &[u8]) -> Option<Vec<OsString>> {
             ))
         })
         .collect()
+}
+
+fn has_session_id(bytes: &[u8], uuid: &[u8]) -> bool {
+    let Some((count, strings)) = argument_strings(bytes) else {
+        return false;
+    };
+    strings
+        .skip(count)
+        .map_while(|entry| entry.strip_suffix(&[0]))
+        .take_while(|entry| !entry.is_empty())
+        .any(|entry| entry.strip_prefix(b"ANYONE_SESSION_ID=") == Some(uuid))
+}
+
+/// Check only the current user's processes and retain only the existence of
+/// an exact session marker. Processes can disappear during the scan.
+pub(crate) fn session_process(uuid: &[u8]) -> io::Result<OldProcess> {
+    const PROC_UID_ONLY: u32 = 4; // Darwin sys/proc_info.h
+    // SAFETY: geteuid has no inputs or memory effects on the Rust side.
+    let uid = unsafe { libc::geteuid() };
+    let mut pids = vec![0i32; 256];
+    let count = loop {
+        let capacity = size_of_val(pids.as_slice());
+        // SAFETY: the writable buffer contains capacity bytes of aligned PIDs.
+        let n = unsafe {
+            libc::proc_listpids(
+                PROC_UID_ONLY,
+                uid,
+                pids.as_mut_ptr().cast(),
+                capacity as c_int,
+            )
+        };
+        if n <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = n as usize;
+        if n < capacity {
+            if !n.is_multiple_of(size_of::<i32>()) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            break n / size_of::<i32>();
+        }
+        if pids.len() >= 65536 {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        pids.resize(pids.len() * 2, 0);
+    };
+    let mut bytes = argument_buffer()?;
+    let mut scan_error = None;
+    for pid in pids.into_iter().take(count).filter(|&pid| pid > 0) {
+        match process_strings(pid, &mut bytes) {
+            Ok(Some(bytes)) if has_session_id(bytes, uuid) => return Ok(OldProcess::StillRunning),
+            // Darwin returns EINVAL for processes without accessible argument
+            // storage (including zombies and protected platform processes).
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EINVAL | libc::EPERM | libc::EACCES)
+                ) => {}
+            Err(error) if !matches!(start_time(pid), Ok(None)) => {
+                scan_error.get_or_insert(error);
+            }
+            _ => (),
+        }
+    }
+    scan_error.map_or(Ok(OldProcess::Gone), Err)
 }
 
 /// Vnode paths in a process's fd table. A closed/replaced fd may be skipped.
