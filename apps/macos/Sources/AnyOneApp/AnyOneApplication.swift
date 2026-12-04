@@ -188,7 +188,11 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             candidates: candidates.map {
               ($0.processIdentifier, $0.bundleIdentifier, $0.launchDate)
             })
-          candidates.first { $0.processIdentifier == target }?.activate(options: [])
+          if let existing = candidates.first(where: { $0.processIdentifier == target }) {
+            // Hand off LaunchServices' activation without ordering this window.
+            NSApp.yieldActivation(to: existing)
+            existing.activate(from: .current, options: [])
+          }
         }
         NSApp.terminate(nil)
       } else {
