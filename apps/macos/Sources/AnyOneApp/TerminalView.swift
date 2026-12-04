@@ -12,6 +12,7 @@ final class TerminalView: NSView {
   private var focusRevision: UInt64 = 0
   private var focusFailed = false
   var onFocusFailure: ((UUID, WorkspaceError) -> Void)?
+  var onWorkspaceNotice: ((TerminalNotice) -> Void)?
   private var workspaceVisible: UUID?
   private var boundCoreID: UInt64?
   private(set) var bindingRevision: UInt64 = 0
@@ -234,7 +235,11 @@ final class TerminalView: NSView {
         self.metalLayer.device = device
         self.finishBinding(input, revision: revision)
       case .failure(let error):
-        self.showError((error as? TerminalSessionError)?.attachMessage ?? "无法启动或渲染终端")
+        if self.onWorkspaceNotice != nil {
+          self.showNotice(.runtimeFailed)
+        } else {
+          self.showError((error as? TerminalSessionError)?.attachMessage ?? "无法启动或渲染终端")
+        }
       }
     }
   }
@@ -257,18 +262,18 @@ final class TerminalView: NSView {
       else { return }
       self.focusFailed = true
       self.updateWorkspaceBinding()
-      self.setNoticeLabel(Self.focusErrorMessage(error))
+      if self.onWorkspaceNotice == nil {
+        self.setNoticeLabel(Self.focusErrorMessage(error))
+      }
       self.onFocusFailure?(uuid, error)
     }
   }
 
   private static func focusErrorMessage(_ error: WorkspaceError) -> String {
     switch error.status {
-    case UInt32(AnyoneNeedsRecovery.rawValue): "会话处于休眠，暂不能恢复"
-    case UInt32(AnyoneWorkspaceNotFound.rawValue), UInt32(AnyoneUnknownSession.rawValue):
-      "会话不存在或已关闭"
-    case UInt32(AnyoneWorkspaceDetached.rawValue): TerminalNotice.detached.rawValue
-    case UInt32(AnyoneDaemonIncompatible.rawValue): TerminalNotice.daemonIncompatible.rawValue
+    case AnyoneNeedsRecovery.rawValue: "会话处于休眠，暂不能恢复"
+    case AnyoneWorkspaceNotFound.rawValue, AnyoneUnknownSession.rawValue: "会话不存在或已关闭"
+    case AnyoneWorkspaceDetached.rawValue, AnyoneDaemonIncompatible.rawValue: error.message
     default: "无法打开会话（状态码 \(error.status)）"
     }
   }
@@ -293,7 +298,7 @@ final class TerminalView: NSView {
     cursor = nil
     disconnected = session?.displaced ?? false
     clearNoticeLabel()
-    if disconnected { setNoticeLabel(TerminalNotice.detached.rawValue) }
+    if disconnected { presentNotice(.detached) }
     optionAsAlt = session?.optionAsAlt ?? UInt32(AnyoneAltBoth.rawValue)
     boundCoreID = coreID
     bindingRevision &+= 1
@@ -462,15 +467,28 @@ final class TerminalView: NSView {
       guard !failed else { return }
       disconnected = true
       resetInputState()
-      setNoticeLabel(notice.rawValue)
+      presentNotice(notice)
+    } else if onWorkspaceNotice != nil {
+      presentNotice(notice)
+      showError(notice.rawValue, showLabel: false)
     } else {
       showError(notice.rawValue)
     }
   }
 
-  private func showError(_ message: String = "无法启动或渲染终端") {
+  private func presentNotice(_ notice: TerminalNotice) {
+    if let onWorkspaceNotice {
+      onWorkspaceNotice(notice)
+    } else {
+      setNoticeLabel(notice.rawValue)
+    }
+  }
+
+  private func showError(
+    _ message: String = "无法启动或渲染终端", showLabel: Bool = true
+  ) {
     guard !stopped else { return }
-    setNoticeLabel(message)
+    if showLabel { setNoticeLabel(message) }
     guard !failed else { return }
     failed = true
     if let old = workspaceVisible { workspace?.submit(.setVisible(old, false)) }

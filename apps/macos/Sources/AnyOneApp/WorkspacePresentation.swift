@@ -22,6 +22,42 @@ struct WorkspaceSessionStatus: Equatable {
 }
 
 enum WorkspacePresentation {
+  struct Banner: Equatable {
+    let text: String
+    var canClose = false
+  }
+
+  static func banner(
+    for session: WorkspaceSnapshot.Session?, failure: WorkspaceError? = nil,
+    notice: TerminalNotice? = nil
+  ) -> Banner? {
+    guard let session else { return nil }
+    let exited = session.lifecycle == AnyoneExited.rawValue
+    if let error = session.lastError, !error.isEmpty {
+      return Banner(text: error, canClose: exited)
+    }
+    if session.displaced || notice == .detached {
+      return Banner(text: TerminalNotice.detached.rawValue, canClose: exited)
+    }
+    if session.lifecycle == AnyoneDormant.rawValue {
+      return Banner(text: "守护进程重启过，这个会话需要恢复")
+    }
+    if let failure { return Banner(text: failure.message, canClose: exited) }
+    if exited {
+      if let signal = session.exitSignal {
+        return Banner(text: "已退出 · 信号 \(signal)", canClose: true)
+      }
+      if let code = session.exitCode { return Banner(text: "已退出 · 退出码 \(code)", canClose: true) }
+      return Banner(text: "会话已退出", canClose: true)
+    }
+    if let notice { return Banner(text: notice.rawValue) }
+    return nil
+  }
+
+  static func confirmClose(_ lifecycle: UInt32) -> Bool {
+    lifecycle == AnyoneLive.rawValue || lifecycle == AnyoneStarting.rawValue
+  }
+
   static func title(_ session: WorkspaceSnapshot.Session) -> String {
     if let title = session.title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       return title

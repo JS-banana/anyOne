@@ -260,9 +260,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     terminating = true
     Task {
       await openingWorkspace?.value
-      if let terminal {
-        await withCheckedContinuation { done in terminal.stop { done.resume() } }
-      }
+      await mainWindow?.stop()
       await workspace?.shutdown()
       NSApp.reply(toApplicationShouldTerminate: true)
     }

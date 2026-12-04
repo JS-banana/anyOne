@@ -1,0 +1,77 @@
+import AppKit
+
+@MainActor
+final class WorkspaceTerminalPane: NSView {
+  private let content = NSView()
+  private let message = NSTextField(labelWithString: "")
+  private let close = NSButton(title: "关闭", target: nil, action: nil)
+  private let banner = NSStackView()
+  private var currentNotice: WorkspacePresentation.Banner?
+
+  init() {
+    super.init(frame: .zero)
+    wantsLayer = true
+    layer?.backgroundColor = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.13, alpha: 1).cgColor
+
+    let icon = NSImageView(
+      image: NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)!)
+    icon.contentTintColor = .secondaryLabelColor
+    icon.setAccessibilityElement(false)
+    message.font = .systemFont(ofSize: 12)
+    message.lineBreakMode = .byTruncatingTail
+    message.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    close.bezelStyle = .rounded
+    close.controlSize = .small
+    banner.orientation = .horizontal
+    banner.spacing = 8
+    banner.alignment = .centerY
+    banner.edgeInsets = NSEdgeInsets(top: 4, left: 12, bottom: 4, right: 12)
+    banner.wantsLayer = true
+    banner.layer?.backgroundColor =
+      NSColor(srgbRed: 0.15, green: 0.17, blue: 0.22, alpha: 1).cgColor
+    for view in [icon, message, close] { banner.addArrangedSubview(view) }
+    banner.isHidden = true
+
+    let stack = NSStackView(views: [banner, content])
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 0
+    addSubview(stack)
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+      stack.topAnchor.constraint(equalTo: topAnchor),
+      stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+      stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+      stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+      banner.widthAnchor.constraint(equalTo: stack.widthAnchor),
+      content.widthAnchor.constraint(equalTo: stack.widthAnchor),
+    ])
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  func install(_ view: NSView) {
+    view.translatesAutoresizingMaskIntoConstraints = false
+    content.addSubview(view)
+    NSLayoutConstraint.activate([
+      view.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+      view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+      view.topAnchor.constraint(equalTo: content.topAnchor),
+      view.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+    ])
+  }
+
+  func setCloseAction(target: AnyObject, action: Selector) {
+    close.target = target
+    close.action = action
+  }
+
+  func show(_ notice: WorkspacePresentation.Banner?) {
+    guard currentNotice != notice else { return }
+    currentNotice = notice
+    message.stringValue = notice?.text ?? ""
+    message.toolTip = notice?.text
+    close.isHidden = notice?.canClose != true
+    banner.isHidden = notice == nil
+  }
+}
