@@ -546,10 +546,9 @@ typedef struct {
   uint32_t selection_background;
   uint64_t generation;
   /**
-   * Borrowed, along with each text, until the next render call for this
-   * ID, explicit session close, or runtime free, whichever occurs first.
-   * If the transport fails asynchronously, consume before rendering any
-   * other frame on this runtime.
+   * Borrowed, along with each text, until the next render call for any
+   * session on this runtime, atlas reset, or runtime free, whichever occurs first.
+   * Session close/release and asynchronous screen replacement do not end the borrow.
    */
   const AnyoneMissingGlyph *missing;
   size_t missing_count;

@@ -78,10 +78,9 @@ pub struct AnyoneFrame {
     pub background: u32,
     pub selection_background: u32,
     pub generation: u64,
-    /// Borrowed, along with each text, until the next render call for this
-    /// ID, explicit session close, or runtime free, whichever occurs first.
-    /// If the transport fails asynchronously, consume before rendering any
-    /// other frame on this runtime.
+    /// Borrowed, along with each text, until the next render call for any
+    /// session on this runtime, atlas reset, or runtime free, whichever occurs first.
+    /// Session close/release and asynchronous screen replacement do not end the borrow.
     pub missing: *const AnyoneMissingGlyph,
     pub missing_count: usize,
 }
