@@ -17,12 +17,9 @@ struct TerminalSurfaceSize: Equatable, Sendable {
 struct DrawableSource: @unchecked Sendable {
   let layer: CAMetalLayer
 
-  func acquire(onPresented: (@Sendable (Bool) -> Void)? = nil) -> TerminalRenderer.Surface? {
+  func acquire() -> TerminalRenderer.Surface? {
     guard let drawable = layer.nextDrawable() else { return nil }
-    if let onPresented {
-      drawable.addPresentedHandler { onPresented($0.presentedTime != 0) }
-    }
-    return TerminalRenderer.Surface(texture: drawable.texture, drawable: drawable)
+    return TerminalRenderer.Surface(texture: drawable.texture) { $0.present(drawable) }
   }
 }
 

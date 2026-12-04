@@ -154,9 +154,9 @@ struct TerminalRenderTests {
           TerminalRenderer.Surface(texture: texture)
         }
       }
-      guard case .presented = try frame(true, true),
+      guard case .submitted = try frame(true, true),
         case .idle(blinking: true) = try frame(true, true),
-        case .presented = try frame(true, false), case .presented = try frame(false, false),
+        case .submitted = try frame(true, false), case .submitted = try frame(false, false),
         case .idle(blinking: false) = try frame(false, false)
       else {
         Issue.record("Expected idle frames between cursor composition changes")
@@ -200,7 +200,7 @@ struct TerminalRenderTests {
       ) {
         TerminalRenderer.Surface(texture: texture)
       }
-      guard case .presented(let cursor) = result else {
+      guard case .submitted(let cursor) = result else {
         Issue.record("Missing cursor geometry on the composed frame")
         return
       }

@@ -85,12 +85,12 @@ final class TerminalRenderer {
 
   struct Surface {
     let texture: any MTLTexture
-    var drawable: (any CAMetalDrawable)?
+    var present: ((any MTLCommandBuffer) -> Void)?
   }
 
   enum Outcome: Sendable {
     case idle(blinking: Bool)
-    case presented(TerminalCursorGeometry)
+    case submitted(TerminalCursorGeometry)
     case noSurface
   }
 
@@ -251,7 +251,7 @@ final class TerminalRenderer {
       lastCommand = command
       pending = false
       paintedCursor = showCursor
-      return .presented(cursor)
+      return .submitted(cursor)
     } catch {
       drawingSlot.available.signal()
       throw error
@@ -309,7 +309,7 @@ final class TerminalRenderer {
       encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: count)
     }
     encoder.endEncoding()
-    if let drawable = target.drawable { command.present(drawable) }
+    target.present?(command)
     let available = slot.available
     command.addCompletedHandler { _ in available.signal() }
     command.commit()
@@ -352,7 +352,7 @@ final class TerminalRenderer {
       Thread.sleep(forTimeInterval: min(0.02, remaining))
       result = try drawImage()
     }
-    guard case .presented = result, let command = lastCommand else {
+    guard case .submitted = result, let command = lastCommand else {
       throw TerminalRenderError.frame
     }
     command.waitUntilCompleted()

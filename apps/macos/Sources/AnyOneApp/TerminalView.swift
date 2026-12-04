@@ -26,8 +26,9 @@ final class TerminalView: NSView {
   private var visible = false
   private var ready = false
   private var rendering = false
-  private var wantsFrame = false
+  private(set) var wantsFrame = false
   private var forceFrame = false
+  private var retriedMissingSurface = false
   private var stopped = false
   private var disconnected = false
   private(set) var failed = false
@@ -276,7 +277,6 @@ final class TerminalView: NSView {
     guard let workspace, !stopped, !failed else { return }
     let session = workspace.snapshot?.sessions.first { $0.id == workspaceSelection }
     let coreID = surfaceAttached && !focusFailed ? session?.coreID : nil
-    if coreID == nil { frameCover?.isHidden = false }
     let shown = visible && coreID != nil ? session?.id : nil
     if workspaceVisible != shown {
       if let old = workspaceVisible { workspace.submit(.setVisible(old, false)) }
@@ -284,6 +284,7 @@ final class TerminalView: NSView {
       workspaceVisible = shown
     }
     guard coreID != boundCoreID else { return }
+    frameCover?.isHidden = false
     if acceptsWrites {
       for key in pressedKeys.values { sendInput(.key(key.released())) }
       if inputFocused { sendInput(.focus(false)) }
@@ -341,6 +342,7 @@ final class TerminalView: NSView {
 
   func wake(force: Bool = false) {
     guard !stopped, !failed else { return }
+    if force { retriedMissingSurface = false }
     wantsFrame = true
     forceFrame = forceFrame || force
     timer?.invalidate()
@@ -372,20 +374,8 @@ final class TerminalView: NSView {
     let phase = Int(CACurrentMediaTime() / Self.blinkHalfPeriod)
     let source = DrawableSource(layer: metalLayer)
     let revision = bindingRevision
-    let onPresented: (@Sendable (Bool) -> Void)?
-    if isWorkspaceFrameCovered, surface == nil {
-      onPresented = { [weak self] presented in
-        DispatchQueue.main.async {
-          guard let self, revision == self.bindingRevision, self.ready, !self.failed, !self.stopped
-          else { return }
-          if presented { self.frameCover?.isHidden = true } else { self.wake(force: true) }
-        }
-      }
-    } else {
-      onPresented = nil
-    }
     worker.draw(
-      surface: surface ?? { source.acquire(onPresented: onPresented) }, focused: inputFocused,
+      surface: surface ?? { source.acquire() }, focused: inputFocused,
       blinkPhase: phase % 2 == 0, suppressCursor: hasMarkedText(), force: force
     ) {
       [weak self] result in
@@ -394,10 +384,6 @@ final class TerminalView: NSView {
         return
       }
       if revision == self.bindingRevision {
-        // Tests use an offscreen texture rather than a presented drawable.
-        if surface != nil, case .presented = result, !self.stopped, !self.failed {
-          self.frameCover?.isHidden = true
-        }
         self.didDraw(result, phase: phase)
         completed?(result)
       } else {
@@ -421,14 +407,26 @@ final class TerminalView: NSView {
       return
     }
     guard visible else { return }
-    if case .presented(let cursor) = result { updateInputGeometry(cursor) }
+    if case .submitted(let cursor) = result {
+      // The current session's frame was committed. WindowServer may skip
+      // scanout, so uncover here without waiting for a presentation report.
+      frameCover?.isHidden = true
+      retriedMissingSurface = false
+      updateInputGeometry(cursor)
+    }
     if wantsFrame {
       wake()
       return
     }
     switch result {
-    case .presented: wake()  // Probe for Unchanged before going idle.
-    case .noSurface: scheduleWake(after: 0.05)
+    case .submitted: wake()  // Probe for Unchanged before going idle.
+    case .noSurface:
+      // A transient drawable failure gets one retry. If it persists, wait
+      // for a dirty frame or for the window to become visible or change size.
+      if !retriedMissingSurface {
+        retriedMissingSurface = true
+        scheduleWake(after: 0.05)
+      }
     case .idle(let blinking):
       if trace { logger.notice("paused count=\(self.ticks) blink=\(blinking)") }
       if blinking {

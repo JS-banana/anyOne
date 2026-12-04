@@ -5,6 +5,7 @@ import Dispatch
 import Foundation
 import Metal
 import Testing
+import os
 
 @testable import AnyOneApp
 
@@ -429,6 +430,8 @@ extension PTYSessionTests {
           print("workspace resident switch: P95 \(p95) ms (n=\(samples.count))")
           #expect(p95 < 4)
         }
+        try await verifyDrawableFailuresAfterRebinding(
+          first: first, second: second, view: view, workspace: workspace, texture: texture)
         #expect(try await submit(.closeSession(second), to: workspace) == .done)
         try await until {
           workspace.snapshot?.sessions.contains { $0.id == second } == false
@@ -447,6 +450,45 @@ extension PTYSessionTests {
       await workspace.shutdown()
       try test.get()
     }
+  }
+
+  @MainActor private func verifyDrawableFailuresAfterRebinding(
+    first: UUID, second: UUID, view: TerminalView, workspace: WorkspaceRuntime,
+    texture: any MTLTexture
+  ) async throws {
+    view.bind(to: first)
+    #expect(view.isWorkspaceFrameCovered)
+    _ = try await waitForBinding(first, view: view, workspace: workspace)
+    try await until {
+      workspace.snapshot?.sessions.first { $0.id == first }?.visible == true
+    }
+    let firstAttempt = await draw(view, surface: { nil })
+    guard case .noSurface = firstAttempt else { throw WorkspaceTestError.unexpectedOutcome }
+    // Drive the display tick only after the retry timer asks for one.
+    try await until { view.wantsFrame }
+    let retry = await draw(view, surface: { nil })
+    guard case .noSurface = retry else { throw WorkspaceTestError.unexpectedOutcome }
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(!view.wantsFrame && view.isWorkspaceFrameCovered)
+
+    view.bind(to: second)
+    #expect(view.isWorkspaceFrameCovered)
+    _ = try await waitForBinding(second, view: view, workspace: workspace)
+    let offscreen = OffscreenTexture(value: texture)
+    let presented = OSAllocatedUnfairLock(initialState: Optional<Bool>.none)
+    let submission = await draw(view) {
+      TerminalRenderer.Surface(texture: offscreen.value) { command in
+        // Simulate WindowServer skipping scanout after a Metal submission.
+        command.addCompletedHandler { _ in presented.withLock { $0 = false } }
+      }
+    }
+    guard case .submitted = submission else { throw WorkspaceTestError.unexpectedOutcome }
+    #expect(!view.isWorkspaceFrameCovered)
+    let probe = await draw(view, surface: { nil })
+    guard case .idle(blinking: false) = probe else { throw WorkspaceTestError.unexpectedOutcome }
+    try await until { presented.withLock { $0 } == false }
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(!view.wantsFrame && !view.isWorkspaceFrameCovered)
   }
 
   @MainActor private func verifyFailedFocusClearsFrameAndInput(
@@ -543,17 +585,23 @@ extension PTYSessionTests {
     let deadline = ContinuousClock.now + .seconds(5)
     let offscreen = OffscreenTexture(value: texture)
     repeat {
-      let result = await withCheckedContinuation { done in
-        view.requestFrame(completed: { done.resume(returning: $0) }) {
-          TerminalRenderer.Surface(texture: offscreen.value)
-        }
+      let result = await draw(view) {
+        TerminalRenderer.Surface(texture: offscreen.value)
       }
-      if case .presented(let cursor) = result, !requireText || cursor.cellFromTop.minX > 8 {
+      if case .submitted(let cursor) = result, !requireText || cursor.cellFromTop.minX > 8 {
         return cursor
       }
       try await Task.sleep(for: .milliseconds(1))
     } while ContinuousClock.now < deadline
     throw WorkspaceTestError.timeout
+  }
+
+  @MainActor private func draw(
+    _ view: TerminalView, surface: @escaping @Sendable () -> TerminalRenderer.Surface?
+  ) async -> TerminalRenderer.Outcome? {
+    await withCheckedContinuation { done in
+      view.requestFrame(completed: { done.resume(returning: $0) }, surface: surface)
+    }
   }
 }
 
