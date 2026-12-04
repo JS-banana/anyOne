@@ -14,7 +14,7 @@ mod tests;
 
 use self::{
     client::{Client, Handshake},
-    endpoint::{Endpoint, no_sigpipe},
+    endpoint::{Endpoint, no_sigpipe, size_output_buffer},
     poll::Queue,
     session::{Progress, Session, pty_size},
 };
@@ -407,6 +407,7 @@ impl Server {
                     .record("rejected socket peer: socket setup failed");
                 continue;
             }
+            size_output_buffer(socket.as_raw_fd());
             let id = self.allocate_id()?;
             self.queue.watch(
                 socket.as_raw_fd() as usize,

@@ -263,6 +263,22 @@ pub(super) fn no_sigpipe(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn size_output_buffer(fd: RawFd) {
+    // Fit a full output frame and leave room for the next one while the peer
+    // wakes up. The per-session ring still applies its own backpressure.
+    let bytes: libc::c_int = 128 * 1024;
+    // SAFETY: fd is an accepted Unix socket, and the option reads one int.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            std::ptr::from_ref(&bytes).cast(),
+            size_of_val(&bytes) as libc::socklen_t,
+        );
+    }
+}
+
 fn accept_peer(socket: UnixStream, uid: libc::uid_t, log: &mut Log) -> Option<UnixStream> {
     if check_peer(socket.as_raw_fd(), uid).is_ok() {
         Some(socket)
