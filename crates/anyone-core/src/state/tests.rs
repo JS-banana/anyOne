@@ -113,6 +113,7 @@ impl Fixture {
 
 #[derive(Debug)]
 enum Seen {
+    VendorRoundDrained(Uuid),
     Snapshot(WorkspaceSnapshot, Instant, libc::mach_port_t),
     Command(CommandId, Result<Outcome, Error>),
     Warning(Error),
@@ -155,6 +156,7 @@ impl Client {
             anyoned_path,
             move |event| {
                 let event = match event {
+                    Event::VendorRoundDrained(uuid) => Seen::VendorRoundDrained(uuid),
                     Event::Snapshot(s) => {
                         assert_eq!(thread::current().name(), Some("anyone-state"));
                         // SAFETY: the returned port names this live worker's Mach thread.

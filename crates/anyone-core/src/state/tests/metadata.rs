@@ -2,6 +2,19 @@ use super::*;
 
 const VENDOR: &str = "01234567-89ab-4cde-8abc-0123456789ab";
 
+fn set_codex_home(f: &Fixture) {
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let mut codex = store
+        .load()
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.fields.agent_kind == "codex")
+        .unwrap();
+    codex.fields.launch.extra_env_json = r#"{"CODEX_HOME":"vendor-data"}"#.into();
+    store.update_profile(codex.id, &codex.fields).unwrap();
+}
+
 fn binding(home: &Path, uuid: Uuid) -> (Option<String>, Option<String>) {
     db(home)
         .query_row(
@@ -17,9 +30,10 @@ fn codex_probes_on_launch_running_and_attach() {
     for trigger in ["launch", "running", "attach"] {
         let daemon = Embedded::new();
         let f = Fixture::new(daemon.home.path());
+        set_codex_home(&f);
         let path = f
-            .home
-            .join(format!(".codex/sessions/rollout-test-{VENDOR}.jsonl"));
+            .project
+            .join(format!("vendor-data/sessions/rollout-test-{VENDOR}.jsonl"));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
@@ -53,7 +67,7 @@ fn codex_probes_on_launch_running_and_attach() {
             "running" => {
                 // Open after the last launch deadline. Entering Running is the
                 // only event that can arm a fresh round on this attachment.
-                thread::sleep(Duration::from_millis(4100));
+                client.wait(|event| matches!(event, Seen::VendorRoundDrained(id) if *id == uuid));
                 assert_eq!(binding(&f.home, uuid), (None, None));
                 fs::write(f.home.join("working"), b"").unwrap();
                 fs::write(f.home.join("open"), b"").unwrap();
@@ -78,6 +92,62 @@ fn codex_probes_on_launch_running_and_attach() {
             binding(&f.home, uuid).1.as_deref().map(Path::new),
             Some(path.canonicalize().unwrap().as_path()),
         );
+    }
+}
+
+#[test]
+fn codex_exit_does_not_claim_another_sessions_rollout() {
+    for claimed in [false, true] {
+        let daemon = Embedded::new();
+        let f = Fixture::new(daemon.home.path());
+        let dir = f.home.join(".codex/sessions");
+        let path = dir.join(format!("rollout-peer-{VENDOR}.jsonl"));
+        fs::create_dir_all(dir).unwrap();
+        script(
+            &f.bin.join("codex"),
+            &format!(
+                r#"
+            IFS= read -r command
+            if [ "$command" = "hold" ]; then
+                exec 3< "$HOME/.codex/sessions/rollout-peer-{VENDOR}.jsonl"
+                printf '\033]7501;state=working:app=codex\007'
+                IFS= read -r command
+            fi
+        "#
+            ),
+        );
+        f.warm();
+        let mut client = f.open();
+        let project = client.project(&f.project);
+        let first = client.launch(&f.project, project, 2);
+        let second = client.launch(&f.project, project, 2);
+        let (snapshot, ..) =
+            client.snapshot(|s| s.sessions.iter().filter(|s| s.core_id.is_some()).count() == 2);
+        let core = |uuid| session(&snapshot, uuid).unwrap().core_id.unwrap();
+        fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":VENDOR,"cwd":f.project}})
+            ),
+        )
+        .unwrap();
+        if claimed {
+            client
+                .workspace
+                .runtime()
+                .write(core(second), b"hold\n")
+                .unwrap();
+            eventually(|| binding(&f.home, second).0.as_deref() == Some(VENDOR));
+        }
+        client
+            .workspace
+            .runtime()
+            .write(core(first), b"exit\n")
+            .unwrap();
+        client.snapshot(|s| session(s, first).is_some_and(|s| s.lifecycle == Lifecycle::Exited));
+        assert_eq!(binding(&f.home, first), (None, None));
+        assert_eq!(binding(&f.home, second).0.is_some(), claimed);
     }
 }
 
@@ -122,14 +192,15 @@ fn agy_uses_its_open_database_and_reads_the_bound_transcript() {
 fn codex_exit_checks_for_a_rollout_it_never_held_open() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
-    let dir = f.home.join(".codex/sessions");
+    set_codex_home(&f);
+    let dir = f.project.join("vendor-data/sessions");
     fs::create_dir_all(&dir).unwrap();
     script(
         &f.bin.join("codex"),
         &format!(
             r#"
         printf '{{"type":"session_meta","payload":{{"id":"{VENDOR}","cwd":"%s"}}}}\n' "$PWD" \
-            > "$HOME/.codex/sessions/rollout-fast-{VENDOR}.jsonl"
+            > "$CODEX_HOME/sessions/rollout-fast-{VENDOR}.jsonl"
         exit 0
     "#
         ),

@@ -118,6 +118,10 @@ impl State {
                 if let Err(error) = self.lookup_vendor(index, exit) {
                     self.warn(error);
                 }
+                #[cfg(test)]
+                if self.sessions[index].vendor_lookup.due.is_empty() {
+                    (self.events)(Event::VendorRoundDrained(self.sessions[index].uuid));
+                }
             }
         }
     }
@@ -165,7 +169,7 @@ impl State {
     pub(super) fn vendor_directories(&self, index: usize) -> Option<DataDirectories> {
         let s = &self.sessions[index];
         let environment = self.hydrated.as_ref()?.for_session(&s.row.id);
-        DataDirectories::from_environment(&environment, Path::new(&s.row.cwd))
+        agents::session_directories(&s.row, environment)
     }
 
     fn lookup_vendor(&mut self, index: usize, exit: Option<ExitScan>) -> Result<(), Error> {
@@ -179,7 +183,36 @@ impl State {
         let found = if let Some(exit) = exit {
             let mut row = s.row.clone();
             row.pid_started_at = exit.started_at;
-            agents::scan_vendor_session(&row, &dirs)
+            if matches!(
+                AgentKind::parse(&row.agent_kind),
+                Some(AgentKind::Codex | AgentKind::Agy)
+            ) {
+                let peers = self.store.vendor_peers(&row.id, &row.agent_kind)?;
+                let since = exit
+                    .started_at
+                    .map_or(row.created_at, |micros| micros / 1000);
+                // An overlapping, unbound peer could have written the only
+                // candidate. A file held open by our verified PID remains proof.
+                if peers.iter().any(|peer| {
+                    peer.vendor_id.is_none()
+                        && peer.ended_at.is_none_or(|end| end >= since)
+                        && agents::same_cwd(&peer.cwd, &row.cwd)
+                }) {
+                    return Ok(());
+                }
+                agents::scan_unclaimed_vendor_session(&row, &dirs, |binding| {
+                    !peers.iter().any(|peer| {
+                        peer.vendor_id.as_deref() == Some(binding.id.as_str())
+                            || peer
+                                .path
+                                .as_deref()
+                                .zip(binding.transcript_path.as_deref())
+                                .is_some_and(|(path, candidate)| Path::new(path) == candidate)
+                    })
+                })
+            } else {
+                agents::scan_vendor_session(&row, &dirs)
+            }
         } else if matches!(
             AgentKind::parse(&s.row.agent_kind),
             Some(AgentKind::Claude | AgentKind::Pi)

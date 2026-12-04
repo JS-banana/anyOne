@@ -53,6 +53,14 @@ pub fn probe_vendor_session(
 /// Scan once, without a PID, on a background thread. For codex and agy this
 /// is the exit-time fallback; for Claude/pi it also resolves a known UUID.
 pub fn scan_vendor_session(session: &Session, dirs: &DataDirectories) -> Option<VendorSession> {
+    scan_unclaimed_vendor_session(session, dirs, |_| true)
+}
+
+pub(crate) fn scan_unclaimed_vendor_session(
+    session: &Session,
+    dirs: &DataDirectories,
+    unclaimed: impl Fn(&VendorSession) -> bool,
+) -> Option<VendorSession> {
     let kind = AgentKind::parse(&session.agent_kind)?;
     match kind {
         AgentKind::Claude | AgentKind::Pi => {
@@ -62,7 +70,7 @@ pub fn scan_vendor_session(session: &Session, dirs: &DataDirectories) -> Option<
             }
             Some(VendorSession {
                 id: id.into(),
-                transcript_path: find_uuid_transcript(kind, id, dirs),
+                transcript_path: find_uuid_transcript(kind, id, dirs).ok().flatten(),
             })
         }
         AgentKind::Codex | AgentKind::Agy => {
@@ -77,6 +85,7 @@ pub fn scan_vendor_session(session: &Session, dirs: &DataDirectories) -> Option<
                     scan_unique(&root, true, |entry| {
                         (entry.metadata().ok()?.created().ok()? >= created)
                             .then(|| codex_binding(entry.path(), Some(&session.cwd)))?
+                            .filter(&unclaimed)
                     })
                 }
                 _ => {
@@ -91,6 +100,7 @@ pub fn scan_vendor_session(session: &Session, dirs: &DataDirectories) -> Option<
                             &session.cwd,
                         )
                         .then_some(binding)
+                        .filter(&unclaimed)
                     })
                 }
             }
@@ -104,48 +114,65 @@ fn only_one<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
     matches.next().is_none().then_some(first)
 }
 
-fn find_uuid_transcript(kind: AgentKind, id: &str, dirs: &DataDirectories) -> Option<PathBuf> {
-    let root = match kind {
-        AgentKind::Claude => search_root(&dirs.claude, "projects")?,
-        _ => search_root(&dirs.pi, "sessions")?,
+pub(super) fn find_uuid_transcript(
+    kind: AgentKind,
+    id: &str,
+    dirs: &DataDirectories,
+) -> io::Result<Option<PathBuf>> {
+    if !is_file_component(id) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let (home, dir) = match kind {
+        AgentKind::Claude => (&dirs.claude, "projects"),
+        _ => (&dirs.pi, "sessions"),
+    };
+    let root = match home.canonicalize().and_then(|home| {
+        let root = home.join(dir);
+        if !fs::symlink_metadata(&root)?.is_dir() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        fs::read_dir(root)
+    }) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
     };
     let suffix = match kind {
         AgentKind::Claude => format!("{id}.jsonl"),
         _ => format!("_{id}.jsonl"),
     };
     let mut found = None;
-    for dir in fs::read_dir(root).ok()? {
-        let dir = dir.ok()?;
-        if !dir.file_type().ok()?.is_dir() {
+    for dir in root {
+        let dir = dir?;
+        if !dir.file_type()?.is_dir() {
             continue;
         }
         if kind == AgentKind::Claude {
             let path = dir.path().join(&suffix);
             match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_file() => {
+                Ok(_) => {
                     if found.replace(path).is_some() {
-                        return None;
+                        return Err(io::ErrorKind::InvalidData.into());
                     }
                 }
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return None,
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => (),
             }
         } else {
-            for entry in fs::read_dir(dir.path()).ok()? {
-                let entry = entry.ok()?;
+            for entry in fs::read_dir(dir.path())? {
+                let entry = entry?;
                 if entry
                     .file_name()
                     .as_encoded_bytes()
                     .ends_with(suffix.as_bytes())
-                    && entry.file_type().ok()?.is_file()
                     && found.replace(entry.path()).is_some()
                 {
-                    return None;
+                    return Err(io::ErrorKind::InvalidData.into());
                 }
             }
         }
     }
-    found
+    Ok(found)
 }
 
 // libproc reports real paths (including /private/tmp for /tmp). Canonicalize
@@ -196,6 +223,10 @@ fn cwd_matches(record: &Value, cwd: &str) -> bool {
     let Some(record) = record.as_str() else {
         return false;
     };
+    same_cwd(record, cwd)
+}
+
+pub(crate) fn same_cwd(record: &str, cwd: &str) -> bool {
     Path::new(record).is_absolute()
         && (record == cwd
             || std::fs::canonicalize(record)

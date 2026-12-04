@@ -521,6 +521,7 @@ impl State {
         s.row.last_active_at = time;
         s.row.last_error = Some(reason);
         s.row.spawn_uncertain = false;
+        s.row.reset_vendor_on_spawn = false;
         self.push.pending = true;
         Ok(())
     }
@@ -534,6 +535,7 @@ impl State {
         let same_pid = s.row.pid == Some(pid_unsigned);
         let existing = same_pid
             && !s.row.spawn_uncertain
+            && !s.row.reset_vendor_on_spawn
             && !s.ended()
             && s.row.state != Lifecycle::Dormant.as_str();
         if existing && s.row.pid_started_at.is_some() && s.row.state != "Live" {
@@ -557,6 +559,12 @@ impl State {
         };
         self.store
             .record_spawn(&s.row.id, state.as_str(), time, pid_unsigned, started)?;
+        if s.row.reset_vendor_on_spawn {
+            s.row.vendor_session_id = None;
+            s.row.transcript_path = None;
+            s.title_scan = agents::TitleScan::default();
+            s.row.reset_vendor_on_spawn = false;
+        }
         s.row.state = state.as_str().into();
         s.row.last_active_at = time;
         s.row.pid = Some(pid_unsigned);

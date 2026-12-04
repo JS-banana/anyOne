@@ -4,6 +4,7 @@ mod title;
 use super::*;
 use crate::store::LaunchOptions;
 use serde_json::json;
+use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use tempfile::TempDir;
 
@@ -53,6 +54,7 @@ fn session(kind: AgentKind, cwd: &Path) -> Session {
         last_exit_signal: None,
         last_error: None,
         spawn_uncertain: false,
+        reset_vendor_on_spawn: false,
         created_at: 0,
         last_active_at: 0,
         archived_at: None,
@@ -380,4 +382,32 @@ fn pi_recovery_preserves_a_vendor_id_when_the_transcript_exists() {
     let mut expected = launch(&record, &detected(), &home).unwrap().argv;
     *expected.last_mut().unwrap() = VENDOR.into();
     assert_eq!(spec.launch.argv, expected);
+}
+
+#[test]
+fn recovery_uses_vendor_directories_from_the_effective_environment() {
+    let temp = temp();
+    let home = temp.path().join("default");
+    let overridden = temp.path().join("overridden");
+    let mut record = session(AgentKind::Agy, temp.path());
+    record.vendor_session_id = Some(VENDOR.into());
+    record.launch.extra_env_json = json!({"HOME": overridden}).to_string();
+    let expected = overridden.join(format!(
+        ".gemini/antigravity-cli/brain/{VENDOR}/.system_generated/logs/transcript.jsonl"
+    ));
+    fixture(&expected, "previous session\n");
+    let variables = vec![("HOME".into(), home.into_os_string())];
+    let recovery = recover_in_environment(&record, &detected(), variables.clone(), None).unwrap();
+    assert_eq!(recovery.mode, RecoveryMode::Resume);
+    assert!(
+        recovery
+            .launch
+            .argv
+            .ends_with(&["--conversation".into(), VENDOR.into()])
+    );
+    let dirs = session_directories(&record, variables).unwrap();
+    assert_eq!(
+        dirs.agy_transcript(VENDOR).as_deref(),
+        Some(expected.as_path())
+    );
 }

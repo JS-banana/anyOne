@@ -148,14 +148,6 @@ impl State {
         if self.hydrated.is_none() && self.hydrating() {
             return Ok(RecoveryStep::Wait(None));
         }
-        let dirs = self.vendor_directories(index);
-        if matches!(kind, AgentKind::Claude | AgentKind::Pi)
-            && s.row.transcript_path.is_none()
-            && let Some(dirs) = &dirs
-            && let Some(binding) = agents::scan_vendor_session(&s.row, dirs)
-        {
-            self.bind_vendor(index, binding)?;
-        }
         let hydrated = self
             .hydrated
             .as_ref()
@@ -165,14 +157,14 @@ impl State {
             &s.row,
             &hydrated.detection,
             hydrated.for_session(&s.row.id),
-            dirs.as_ref(),
+            None,
         )
         .map_err(Error::Launch)?;
 
         let s = &mut self.sessions[index];
-        let keep_vendor = spec.mode == RecoveryMode::Resume;
+        let reset_vendor = spec.mode != RecoveryMode::Resume;
         let time = now()?;
-        self.store.begin_recovery(&s.row.id, time, keep_vendor)?;
+        self.store.begin_recovery(&s.row.id, time, reset_vendor)?;
         s.row.state = Lifecycle::Starting.as_str().into();
         s.row.last_active_at = time;
         s.row.last_error = None;
@@ -182,11 +174,7 @@ impl State {
         s.row.pid_started_at = None;
         s.terminal_title = None;
         s.agy_auth_grace = None;
-        if !keep_vendor {
-            s.row.vendor_session_id = None;
-            s.row.transcript_path = None;
-            s.title_scan = agents::TitleScan::default();
-        }
+        s.row.reset_vendor_on_spawn = reset_vendor;
         self.stop_vendor_lookup(index);
         self.push_snapshot();
         // Spawn automatically attaches the new PTY under the same UUID.
@@ -202,18 +190,12 @@ impl State {
         } else {
             now()?
         };
-        self.store.record_program_status(
-            &s.row.id,
-            store::SessionStatus {
-                state,
-                unread: s.row.unread,
-                last_active_at: time,
-            },
-            Some(reason),
-        )?;
+        self.store
+            .record_recovery_failure(&s.row.id, time, reason)?;
         s.row.state = state.into();
         s.row.last_active_at = time;
         s.row.last_error = Some(reason.into());
+        s.row.reset_vendor_on_spawn = false;
         self.push.pending = true;
         Ok(())
     }

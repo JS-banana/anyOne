@@ -209,6 +209,8 @@ impl ForeignCallback {
             })
         };
         match incoming {
+            #[cfg(test)]
+            state::Event::VendorRoundDrained(_) => return,
             state::Event::Io { id, event: io } => {
                 return runtime::with_io_event(id, io, |io| {
                     event.io = io;

@@ -67,6 +67,8 @@ impl From<store::Error> for Error {
 }
 
 pub enum Event<'a> {
+    #[cfg(test)]
+    VendorRoundDrained(Uuid),
     Io {
         id: u64,
         event: IoEvent<'a>,

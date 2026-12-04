@@ -114,6 +114,48 @@ fn recovery_without_fingerprint_waits_for_the_session_marker() {
 }
 
 #[test]
+fn unreadable_transcript_and_rejected_replacement_keep_the_binding() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let vendor = "01234567-89ab-4cde-8abc-0123456789ab";
+    let path = f.home.join("old-rollout.jsonl");
+    fs::write(&path, b"saved transcript\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let uuid = dormant_record(&f, &f.project, 2, None, Some((vendor, &path)));
+    f.warm();
+    let mut client = Client::open_inner(&f.home, None, None);
+    client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+    let stored = || {
+        db(&f.home)
+            .query_row(
+                "SELECT vendor_session_id, transcript_path FROM sessions WHERE id = ?",
+                [model::uuid_text(&uuid)],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .unwrap()
+    };
+    let original = stored();
+    let attempt = client.workspace.focus(uuid).unwrap();
+    assert!(matches!(
+        client.result(attempt),
+        Err(Error::Launch(LaunchError::TranscriptAccess(
+            std::io::ErrorKind::PermissionDenied
+        )))
+    ));
+    assert_eq!(stored(), original);
+    assert_eq!(row(&f.home, uuid).state, "Dormant");
+    assert!(remote_list(&f.home).is_empty());
+
+    fs::remove_file(&path).unwrap();
+    let binary = f.bin.join("codex");
+    fs::remove_file(&binary).unwrap();
+    let attempt = client.workspace.focus(uuid).unwrap();
+    assert!(matches!(client.result(attempt), Err(Error::Runtime(_))));
+    assert_eq!(row(&f.home, uuid).state, "Dormant");
+    assert_eq!(stored(), original);
+}
+
+#[test]
 fn dormant_focus_starts_only_the_selected_uuid_with_saved_or_zero_round_arguments() {
     let daemon = RealDaemon::new();
     let f = Fixture::new(daemon.home());

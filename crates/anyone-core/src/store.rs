@@ -20,6 +20,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("store/migrations/001.sql")),
     (2, include_str!("store/migrations/002.sql")),
     (3, include_str!("store/migrations/003.sql")),
+    (4, include_str!("store/migrations/004.sql")),
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
 
@@ -159,6 +160,7 @@ pub struct Session {
     pub last_exit_signal: Option<i32>,
     pub last_error: Option<String>,
     pub spawn_uncertain: bool,
+    pub(crate) reset_vendor_on_spawn: bool,
     pub created_at: i64,
     pub last_active_at: i64,
     pub archived_at: Option<i64>,
@@ -189,6 +191,14 @@ pub struct NewSession<'a> {
     pub launch: SessionLaunch<'a>,
     pub status: SessionStatus<'a>,
     pub created_at: i64,
+}
+
+pub(crate) struct VendorPeer {
+    pub cwd: String,
+    pub vendor_id: Option<String>,
+    pub path: Option<String>,
+    /// None while the other launch can still be running.
+    pub ended_at: Option<i64>,
 }
 
 pub struct Workspace {
@@ -436,6 +446,7 @@ impl Store {
             last_exit_signal: None,
             last_error: None,
             spawn_uncertain: false,
+            reset_vendor_on_spawn: false,
             created_at: session.created_at,
             last_active_at: session.status.last_active_at,
             archived_at: None,
@@ -495,7 +506,9 @@ impl Store {
         self.change(
             "UPDATE sessions SET state = ?4, last_active_at = ?5, pid = ?2, pid_started_at = ?3,
                 last_exit_code = NULL, last_exit_signal = NULL, last_error = NULL,
-                spawn_uncertain = 0 WHERE id = ?1",
+                vendor_session_id = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE vendor_session_id END,
+                transcript_path = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE transcript_path END,
+                reset_vendor_on_spawn = 0, spawn_uncertain = 0 WHERE id = ?1",
             params![id, pid, started_at, state, last_active_at],
         )
     }
@@ -511,14 +524,26 @@ impl Store {
         &mut self,
         id: &str,
         last_active_at: i64,
-        keep_vendor: bool,
+        reset_vendor_on_spawn: bool,
     ) -> Result<(), Error> {
         self.change(
             "UPDATE sessions SET state = 'Starting', last_active_at = ?2, last_error = NULL,
                 pid = NULL, pid_started_at = NULL, last_exit_code = NULL, last_exit_signal = NULL,
-                vendor_session_id = CASE WHEN ?3 THEN vendor_session_id ELSE NULL END,
-                transcript_path = CASE WHEN ?3 THEN transcript_path ELSE NULL END WHERE id = ?1",
-            params![id, last_active_at, keep_vendor],
+                reset_vendor_on_spawn = ?3 WHERE id = ?1",
+            params![id, last_active_at, reset_vendor_on_spawn],
+        )
+    }
+
+    pub(crate) fn record_recovery_failure(
+        &mut self,
+        id: &str,
+        time: i64,
+        reason: &str,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET state = 'Dormant', last_active_at = ?2, last_error = ?3,
+                reset_vendor_on_spawn = 0 WHERE id = ?1",
+            params![id, time, reason],
         )
     }
 
@@ -541,7 +566,8 @@ impl Store {
     ) -> Result<(), Error> {
         self.change(
             "UPDATE sessions SET state = 'Exited', last_error = ?2, pid = NULL,
-                pid_started_at = NULL, spawn_uncertain = 0, last_active_at = ?3 WHERE id = ?1",
+                pid_started_at = NULL, reset_vendor_on_spawn = 0, spawn_uncertain = 0,
+                last_active_at = ?3 WHERE id = ?1",
             params![id, reason, last_active_at],
         )
     }
@@ -556,6 +582,25 @@ impl Store {
             "UPDATE sessions SET vendor_session_id = ?2, transcript_path = ?3 WHERE id = ?1",
             params![id, vendor_session_id, transcript_path],
         )
+    }
+
+    pub(crate) fn vendor_peers(&self, id: &str, kind: &str) -> Result<Vec<VendorPeer>, Error> {
+        let mut query = self.conn.prepare(
+            "SELECT cwd, vendor_session_id, transcript_path,
+                CASE WHEN state IN ('Dormant', 'Exited') OR archived_at IS NOT NULL
+                    OR (state = 'Error' AND pid IS NULL) THEN last_active_at END
+             FROM sessions WHERE agent_kind = ?1 AND id <> ?2",
+        )?;
+        Ok(query
+            .query_map(params![kind, id], |row| {
+                Ok(VendorPeer {
+                    cwd: row.get(0)?,
+                    vendor_id: row.get(1)?,
+                    path: row.get(2)?,
+                    ended_at: row.get(3)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn set_session_title(
@@ -638,7 +683,7 @@ const SELECT_PROFILE: &str = "SELECT id, agent_kind, name, model, effort, extra_
 const SELECT_SESSION: &str = "SELECT id, project_id, cwd, agent_kind, profile_id, model, effort,
     extra_args_json, extra_env_json, option_as_alt, vendor_session_id, transcript_path, title,
     title_is_manual, state, unread, closing, pid, pid_started_at, last_exit_code, last_exit_signal,
-    created_at, last_active_at, archived_at, last_error, spawn_uncertain FROM sessions";
+    created_at, last_active_at, archived_at, last_error, spawn_uncertain, reset_vendor_on_spawn FROM sessions";
 
 fn read_project(row: &Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
@@ -701,6 +746,7 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         archived_at: row.get(23)?,
         last_error: row.get(24)?,
         spawn_uncertain: row.get(25)?,
+        reset_vendor_on_spawn: row.get(26)?,
     })
 }
 

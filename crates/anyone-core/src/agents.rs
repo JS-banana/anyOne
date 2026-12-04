@@ -6,6 +6,7 @@ mod identity;
 mod tests;
 mod title;
 pub use identity::{VendorSession, probe_vendor_session, scan_vendor_session};
+pub(crate) use identity::{same_cwd, scan_unclaimed_vendor_session};
 pub use title::TitleScan;
 pub(crate) use title::cleaned_title;
 
@@ -13,19 +14,26 @@ use crate::{env, store::Session};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const MAX_TRANSCRIPT_LINE: usize = 1024 * 1024;
 
 fn open_transcript(path: &Path) -> Option<File> {
+    checked_transcript(path).ok()
+}
+
+fn checked_transcript(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    file.metadata().ok()?.is_file().then_some(file)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,7 +105,7 @@ pub struct DataDirectories {
 }
 
 impl DataDirectories {
-    /// Resolve from the hydrated environment, before overlaying profile variables.
+    /// Resolve from the effective child environment, including profile overrides.
     /// Relative CODEX_HOME is relative to the session's working directory.
     pub fn from_environment(variables: &[(OsString, OsString)], cwd: &Path) -> Option<Self> {
         let get = |key: &str| {
@@ -151,6 +159,7 @@ pub enum LaunchError {
     MissingNode,
     InvalidSnapshot,
     CwdUnavailable,
+    TranscriptAccess(io::ErrorKind),
 }
 
 impl fmt::Display for LaunchError {
@@ -161,6 +170,10 @@ impl fmt::Display for LaunchError {
             Self::MissingNode => f.write_str("找不到 node，无法启动 codex"),
             Self::InvalidSnapshot => f.write_str("会话启动快照无效"),
             Self::CwdUnavailable => f.write_str("会话原来的工作目录不可用"),
+            Self::TranscriptAccess(io::ErrorKind::PermissionDenied) => {
+                f.write_str("没有读取原转录的权限，请恢复访问权限后再试")
+            }
+            Self::TranscriptAccess(_) => f.write_str("暂时无法确认原转录可读，请稍后再试"),
         }
     }
 }
@@ -207,7 +220,13 @@ pub(crate) fn launch_in_environment(
     variables: Vec<(OsString, OsString)>,
 ) -> Result<LaunchSpec, LaunchError> {
     let kind = AgentKind::parse(&session.agent_kind).ok_or(LaunchError::UnknownAgent)?;
-    build(session, kind, detection, variables, None)
+    build(
+        session,
+        kind,
+        detection,
+        merge_environment(session, variables)?,
+        None,
+    )
 }
 
 /// Plan a recovery after the caller confirms the old process is gone.
@@ -236,12 +255,14 @@ pub(crate) fn recover_in_environment(
     if !Path::new(&session.cwd).is_dir() {
         return Err(LaunchError::CwdUnavailable);
     }
-    let target = recovery_target(session, kind, dirs);
+    let environment = merge_environment(session, variables)?;
+    let resolved = DataDirectories::from_environment(&environment.0, Path::new(&session.cwd));
+    let target = recovery_target(session, kind, dirs.or(resolved.as_ref()))?;
     let mode = match target {
         Ok(_) => RecoveryMode::Resume,
         Err(reason) => RecoveryMode::New(reason),
     };
-    let launch = build(session, kind, detection, variables, target.ok().flatten())?;
+    let launch = build(session, kind, detection, environment, target.ok())?;
     Ok(RecoverySpec { mode, launch })
 }
 
@@ -249,38 +270,66 @@ fn recovery_target<'a>(
     session: &'a Session,
     kind: AgentKind,
     dirs: Option<&DataDirectories>,
-) -> Result<Option<&'a str>, NewReason> {
+) -> Result<Result<&'a str, NewReason>, LaunchError> {
     if kind == AgentKind::Shell {
-        return Err(NewReason::Shell);
+        return Ok(Err(NewReason::Shell));
     }
-    let id = session
+    let Some(id) = session
         .vendor_session_id
         .as_deref()
         .filter(|id| !id.is_empty())
-        .ok_or(NewReason::MissingVendorId)?;
-    let agy_path;
-    let path = if kind == AgentKind::Agy {
-        agy_path = dirs.and_then(|dirs| dirs.agy_transcript(id));
-        agy_path.as_deref()
-    } else {
-        session.transcript_path.as_deref().map(Path::new)
+    else {
+        return Ok(Err(NewReason::MissingVendorId));
     };
-    let metadata = path
-        .filter(|path| path.is_absolute())
-        .and_then(|path| fs::symlink_metadata(path).ok())
-        .filter(|metadata| metadata.is_file())
-        .ok_or(NewReason::TranscriptUnavailable)?;
-    if metadata.len() == 0 {
-        return Err(NewReason::TranscriptEmpty);
+    let invalid = LaunchError::TranscriptAccess(io::ErrorKind::InvalidData);
+    let discovered;
+    let path = match (kind, session.transcript_path.as_deref()) {
+        (AgentKind::Agy, _) => {
+            discovered = dirs
+                .and_then(|dirs| dirs.agy_transcript(id))
+                .ok_or(invalid)?;
+            &discovered
+        }
+        (_, Some(path)) => Path::new(path),
+        (AgentKind::Claude | AgentKind::Pi, None) => {
+            let Some(path) = identity::find_uuid_transcript(kind, id, dirs.ok_or(invalid)?)
+                .map_err(|error| LaunchError::TranscriptAccess(error.kind()))?
+            else {
+                return Ok(Err(NewReason::TranscriptUnavailable));
+            };
+            discovered = path;
+            &discovered
+        }
+        _ => return Err(invalid),
+    };
+    if !path.is_absolute() {
+        return Err(invalid);
     }
-    Ok(Some(id))
+    match checked_transcript(path).and_then(|file| file.metadata()) {
+        Ok(metadata) if metadata.len() == 0 => Ok(Err(NewReason::TranscriptEmpty)),
+        Ok(_) => Ok(Ok(id)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(Err(NewReason::TranscriptUnavailable))
+        }
+        Err(error) => Err(LaunchError::TranscriptAccess(error.kind())),
+    }
+}
+
+type Environment = (Vec<(OsString, OsString)>, Vec<String>);
+
+pub(crate) fn session_directories(
+    session: &Session,
+    variables: Vec<(OsString, OsString)>,
+) -> Option<DataDirectories> {
+    let (variables, _) = merge_environment(session, variables).ok()?;
+    DataDirectories::from_environment(&variables, Path::new(&session.cwd))
 }
 
 fn build(
     session: &Session,
     kind: AgentKind,
     detection: &env::Detection,
-    mut env: Vec<(OsString, OsString)>,
+    (env, ignored_env): Environment,
     resume: Option<&str>,
 ) -> Result<LaunchSpec, LaunchError> {
     let executable = if kind == AgentKind::Shell {
@@ -364,6 +413,18 @@ fn build(
         }
     }
 
+    Ok(LaunchSpec {
+        argv,
+        cwd: PathBuf::from(&session.cwd),
+        env,
+        ignored_env,
+    })
+}
+
+fn merge_environment(
+    session: &Session,
+    mut env: Vec<(OsString, OsString)>,
+) -> Result<Environment, LaunchError> {
     let extra_env: BTreeMap<String, String> = serde_json::from_str(&session.launch.extra_env_json)
         .map_err(|_| LaunchError::InvalidSnapshot)?;
     let (ignored_env, applied): (Vec<_>, Vec<_>) = extra_env.into_iter().partition(|(key, _)| {
@@ -378,10 +439,5 @@ fn build(
             .into_iter()
             .map(|(key, value)| (key.into(), value.into())),
     );
-    Ok(LaunchSpec {
-        argv,
-        cwd: PathBuf::from(&session.cwd),
-        env,
-        ignored_env: ignored_env.into_iter().map(|(key, _)| key).collect(),
-    })
+    Ok((env, ignored_env.into_iter().map(|(key, _)| key).collect()))
 }

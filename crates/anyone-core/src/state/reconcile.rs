@@ -179,6 +179,10 @@ impl State {
         }
         if let Some(exit) = remote.exit {
             self.inventory.ending.remove(&uuid);
+            if self.sessions[index].row.reset_vendor_on_spawn {
+                // List proved this replacement started, even if it already quit.
+                self.mark_spawned(index, remote.pid)?;
+            }
             self.exited(index, exit)?;
         } else {
             self.mark_spawned(index, remote.pid)?;
