@@ -104,6 +104,10 @@ impl Session {
     }
 
     pub fn alive(&mut self) -> bool {
+        self.root_group_alive() || self.pty.closing_groups_alive()
+    }
+
+    fn root_group_alive(&mut self) -> bool {
         !self.root_reaped() || self.pty.signal_group(0)
     }
 
@@ -132,7 +136,7 @@ impl Session {
             head: self.ring.head(),
             tail: self.ring.tail(),
             exit: self.exit,
-            group_alive: self.alive(),
+            group_alive: self.root_group_alive(),
         }
     }
 
@@ -284,9 +288,9 @@ impl Session {
                             self.exit = self.root_exit;
                         }
                         if finished_close {
-                            // The group has gone and all available output is in
+                            // The groups have gone and all available output is in
                             // the ring. Do not keep reading a slave retained by a
-                            // process outside the original group.
+                            // process outside the tracked groups.
                             self.eof = true;
                         }
                     } else if finishing_exit || finished_close {

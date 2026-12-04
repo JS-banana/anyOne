@@ -64,6 +64,16 @@ pub(super) struct Descendants {
 }
 
 impl Descendants {
+    pub fn groups_alive(&mut self) -> bool {
+        self.groups
+            .retain(|&pgid, members| signal_process_group(pgid, 0) && has_member(pgid, members));
+        !self.groups.is_empty()
+    }
+
+    pub fn has_groups(&self) -> bool {
+        !self.groups.is_empty()
+    }
+
     pub fn signal_groups(&mut self, root_pgid: pid_t, root: Option<pid_t>, signal: libc::c_int) {
         let live = self.refresh(root);
         let mut previous = std::mem::take(&mut self.groups);

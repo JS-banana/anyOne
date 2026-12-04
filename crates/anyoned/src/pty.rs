@@ -15,6 +15,7 @@ const TIOCPTYGNAME: c_ulong = 0x4080_7453;
 // Darwin SDK sys/spawn.h; libc 0.2 does not expose SETSID on macOS.
 const POSIX_SPAWN_SETSID: c_int = 0x0400;
 pub const CLOSE_GRACE: Duration = Duration::from_secs(2);
+const CLOSE_RETRY: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy)]
 pub struct Size {
@@ -348,11 +349,17 @@ impl Pty {
         !self.group_gone
     }
 
-    fn signal_close(&mut self, signal: c_int) -> bool {
+    fn signal_close(&mut self, signal: c_int) {
         self.descendants
             .get_or_insert_with(Descendants::default)
             .signal_groups(self.pid, self.exit.is_none().then_some(self.pid), signal);
-        self.signal_group(signal)
+        self.signal_group(signal);
+    }
+
+    pub(crate) fn closing_groups_alive(&mut self) -> bool {
+        self.descendants
+            .as_mut()
+            .is_some_and(Descendants::groups_alive)
     }
 
     pub(crate) fn take_close_limit_notice(&mut self) -> bool {
@@ -383,35 +390,36 @@ impl Closing {
         Self {
             deadline: Instant::now().max(now) + grace,
             next_signal: libc::SIGTERM,
-            retry: Duration::from_millis(1),
+            retry: CLOSE_RETRY,
         }
     }
 
     pub fn advance(&mut self, pty: &mut Pty, now: Instant, grace: Duration) -> Option<Instant> {
-        if !pty.signal_group(0) {
+        if now >= self.deadline && self.next_signal != 0 {
+            pty.signal_close(self.next_signal);
+            self.next_signal = if self.next_signal == libc::SIGTERM {
+                libc::SIGKILL
+            } else {
+                0
+            };
+            self.deadline = Instant::now().max(now) + grace;
+            self.retry = CLOSE_RETRY;
+        }
+        let root_alive = pty.signal_group(0);
+        let extra_alive = pty.closing_groups_alive();
+        if !root_alive && !extra_alive {
             return None;
         }
-        if now >= self.deadline {
-            match self.next_signal {
-                libc::SIGTERM => {
-                    if !pty.signal_close(libc::SIGTERM) {
-                        return None;
-                    }
-                    self.next_signal = libc::SIGKILL;
-                    self.deadline = Instant::now().max(now) + grace;
-                }
-                libc::SIGKILL => {
-                    if !pty.signal_close(libc::SIGKILL) {
-                        return None;
-                    }
-                    self.next_signal = 0;
-                    self.deadline = now + self.retry;
-                }
-                _ => {
-                    self.retry = (self.retry * 2).min(Duration::from_millis(100));
-                    self.deadline = now + self.retry;
-                }
-            }
+        if self.next_signal == 0 || pty.exit.is_some() {
+            // No NOTE_EXIT will wake us once only descendants remain. Probe
+            // their groups without waiting out the next signal's grace period.
+            let retry_at = Instant::now().max(now) + self.retry;
+            self.retry = (self.retry * 2).min(Duration::from_millis(100));
+            return Some(if self.next_signal == 0 {
+                retry_at
+            } else {
+                retry_at.min(self.deadline)
+            });
         }
         Some(self.deadline)
     }
@@ -423,8 +431,15 @@ mod tests;
 impl Drop for Pty {
     fn drop(&mut self) {
         // Emergency cleanup (e.g. kqueue registration failed). Normal close
-        // has already cleared the group and reaped the leader on the IO thread.
-        self.signal_group(libc::SIGKILL);
+        // has already cleared the groups and reaped the leader on the IO thread.
+        if !self.group_gone
+            || self
+                .descendants
+                .as_ref()
+                .is_some_and(Descendants::has_groups)
+        {
+            self.signal_close(libc::SIGKILL);
+        }
         if self.exit.is_none() {
             self.wait(0);
         }
