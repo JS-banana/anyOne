@@ -106,10 +106,10 @@ fn bench_scrollback_compression() {
         let start = Instant::now();
         loop {
             let step_start = Instant::now();
-            let complete = term.compress_step_complete();
+            let pending = term.compress_scrollback_step();
             longest = longest.max(step_start.elapsed());
             steps += 1;
-            if complete {
+            if !pending {
                 break;
             }
             assert!(steps < 10_000, "compression did not reach COMPLETE");

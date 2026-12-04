@@ -26,6 +26,7 @@ fn replay(
     chunk: usize,
     ms: u64,
     duration: u64,
+    hold_after: bool,
 ) -> u64 {
     spawn(
         rt,
@@ -40,6 +41,7 @@ fn replay(
             &chunk.to_string(),
             &ms.to_string(),
             &duration.to_string(),
+            if hold_after { "hold" } else { "" },
         ],
     )
 }
@@ -83,6 +85,9 @@ fn runtime(daemon: &RealDaemon) -> (Runtime, mpsc::Receiver<(u64, Notice)>) {
             Event::Summary(s) if s.title == "bench-ready" => {
                 // SAFETY: this is the runtime's IO pthread, live through both CPU samples.
                 Notice::Ready(unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) })
+            }
+            Event::Summary(s) if let Some(sent) = s.title.strip_prefix("bench-idle-bytes:") => {
+                Notice::Done(sent.parse().unwrap())
             }
             _ => return,
         };
@@ -193,7 +198,9 @@ fn bench_memory() {
 
     let mut previous = baseline;
     let ids: [u64; SESSIONS] = std::array::from_fn(|i| {
-        let id = replay(&rt, &file, FILL_REPEATS, PI.len(), 32, STEADY);
+        let id = replay(&rt, &file, FILL_REPEATS, PI.len(), 32, STEADY, true);
+        // Keep early sessions uncompressed until the all-filled sample.
+        rt.visible(id, true).unwrap();
         ready(&rx, id); // The ordered OSC title fences all previous VT writes.
         let (rows, resident) = filled_history(&rt, id);
         let current = footprint();
@@ -220,6 +227,9 @@ fn bench_memory() {
         previous + host
     );
 
+    for &id in &ids[1..] {
+        rt.visible(id, false).unwrap();
+    }
     let start = schedule(&rt, &ids);
     let before = footprint() + footprint_of(daemon_pid);
     sleep_until(start + Duration::from_secs(STEADY));
@@ -230,6 +240,35 @@ fn bench_memory() {
         "{STEADY}s post-fill: {:.3} MB/s aggregate; history={rows:?}; footprint={before:.3} -> {after:.3} MB; growth={:+.3}% vs <5% (short run)",
         bytes as f64 / STEADY as f64 / 1e6,
         100.0 * (after - before) / before
+    );
+    let idle_since = std::time::Instant::now();
+    let deadline = idle_since + TIMEOUT;
+    loop {
+        let compact = ids[1..].iter().all(|&id| {
+            let screen = rt.screen(id).unwrap();
+            let term = screen.lock().unwrap();
+            term.memory_usage().primary.resident_bytes < 2_000_000
+        });
+        if compact {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background compression did not settle"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    for (id, rows) in ids.into_iter().zip(rows) {
+        let screen = rt.screen(id).unwrap();
+        assert_eq!(screen.lock().unwrap().history_rows(), rows);
+    }
+    let (_, foreground) = filled_history(&rt, ids[0]);
+    let core = footprint();
+    let host = footprint_of(daemon_pid);
+    println!(
+        "{SESSIONS} filled then idle, 1 visible ({foreground} B resident) + 14 hidden: core={core:.3} MB, daemon={host:.3} MB, combined={:.3} MB vs <160 MB; settled in {:.3}s",
+        core + host,
+        idle_since.elapsed().as_secs_f64()
     );
     rt.shutdown().unwrap();
 }
@@ -258,8 +297,8 @@ fn bench_streaming_cpu() {
     let mut worker = None;
     let ids: [u64; 7] = std::array::from_fn(|i| {
         let id = match streams.get(i) {
-            Some(file) => replay(&rt, file, 0, 1024, 16, WINDOW),
-            None => replay(&rt, &log, 0, LOG_CHUNK, 2, WINDOW),
+            Some(file) => replay(&rt, file, 0, 1024, 16, WINDOW, false),
+            None => replay(&rt, &log, 0, LOG_CHUNK, 2, WINDOW, false),
         };
         let thread = ready(&rx, id);
         assert_eq!(*worker.get_or_insert(thread), thread);

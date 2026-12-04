@@ -323,15 +323,22 @@ fn bench_idle() {
         ],
     );
     let thread = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    for _ in 0..9 {
+    for _ in 0..14 {
         spawn(&rt, &["/bin/sleep", "30"]);
     }
+    let daemon_pid = daemon.pid();
+    std::thread::sleep(Duration::from_secs(2));
     let start = Instant::now();
     let before = worker_cpu(thread);
-    std::thread::sleep(Duration::from_secs(5));
+    let app_before = cpu();
+    let daemon_before = process_cpu(daemon_pid);
+    std::thread::sleep(Duration::from_secs(10));
     let used = worker_cpu(thread) - before;
+    let app_used = cpu() - app_before;
+    let daemon_used = process_cpu(daemon_pid) - daemon_before;
     println!(
-        "7c: 10 sleeping PTYs; wall={:.3}s; IO thread CPU={used:.6}s",
-        start.elapsed().as_secs_f64()
+        "15 sleeping PTYs; wall={:.3}s; IO thread CPU={used:.6}s; App CPU={app_used:.6}s; daemon CPU={daemon_used:.6}s; combined={:.4}%",
+        start.elapsed().as_secs_f64(),
+        100.0 * (app_used + daemon_used) / start.elapsed().as_secs_f64()
     );
 }
