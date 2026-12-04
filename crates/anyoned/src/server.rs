@@ -20,7 +20,7 @@ use self::{
 };
 use crate::{
     protocol::{self, ErrorCode, MAX_DATA, MAX_RESTORE, Message, Request, Uuid},
-    pty::{CLOSE_GRACE, Pty, SpawnCommand, SpawnError, child_reaped},
+    pty::{CLOSE_GRACE, Pty, SpawnCommand, SpawnError, child_reaped, reap_after_service},
     ring::CAPACITY,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -173,6 +173,11 @@ impl Server {
             }
         }
         self.run(self.idle_timeout);
+        // A library caller can outlive the daemon loop. Keep a wait owner
+        // for roots that were alive when their timed-out sessions retired.
+        for pid in self.reap_only.drain(..) {
+            reap_after_service(pid);
+        }
         self.endpoint.log.record("daemon stopped");
         Ok(())
     }

@@ -235,8 +235,16 @@ impl Descendants {
 
     /// The root PID is supplied only while an unreaped child pins it. Keep
     /// the other identities across scans so reparenting does not lose them.
-    pub fn refresh(&mut self, root_pgid: pid_t, root: Option<pid_t>) -> io::Result<usize> {
-        if root.is_none() && self.records.is_empty() {
+    pub fn refresh(
+        &mut self,
+        root_pgid: pid_t,
+        root: Option<pid_t>,
+        root_group: Option<&Group>,
+    ) -> io::Result<usize> {
+        if root.is_none()
+            && self.records.is_empty()
+            && root_group.is_none_or(|group| group.members.is_empty())
+        {
             return Ok(0);
         }
         let pids = list_pids(|buffer, size| {
@@ -259,15 +267,32 @@ impl Descendants {
         }
         let mut relevant_failure = root.is_some_and(|pid| failed.contains(&pid))
             || self.records.keys().any(|id| failed.contains(&id.pid));
-        let live = self.walk(root, &snapshot, |parent| match Process::read(parent.pid) {
-            Ok(Some(p)) => p.identity == parent && !p.traced(),
-            Ok(None) => false,
+        if let Some(group) = root_group {
+            // The leader was reaped before close. Known members of its original
+            // group can still spawn descendants or move into their own groups.
+            for id in &group.members {
+                relevant_failure |= failed.contains(&id.pid);
+                if snapshot
+                    .get(&id.pid)
+                    .is_some_and(|p| p.identity == *id && p.pgid == root_pgid && !p.traced())
+                    && !self.records.contains_key(id)
+                {
+                    if self.records.len() == MAX_PROCESSES {
+                        self.truncated = true;
+                        break;
+                    }
+                    self.records.insert(*id, 1);
+                }
+            }
+        }
+        let live = self.walk(root, &snapshot, |pid| match Process::read(pid) {
+            Ok(process) => process,
             Err(_) => {
                 relevant_failure = true;
-                false
+                None
             }
         });
-        self.update_groups(root_pgid, &live);
+        self.update_groups(root_pgid, live.into_values());
         if relevant_failure {
             Err(io::Error::other("could not query a session process"))
         } else {
@@ -279,7 +304,7 @@ impl Descendants {
         &mut self,
         root: Option<pid_t>,
         snapshot: &HashMap<pid_t, Process>,
-        mut verify_parent: impl FnMut(Identity) -> bool,
+        mut read: impl FnMut(pid_t) -> Option<Process>,
     ) -> HashMap<pid_t, Process> {
         let mut children: HashMap<pid_t, Vec<Process>> = HashMap::new();
         for &p in snapshot.values().filter(|p| !p.traced()) {
@@ -304,6 +329,7 @@ impl Descendants {
         }
 
         let mut live = HashMap::new();
+        let mut verified = Vec::new();
         while let Some((parent, depth)) = frontier.pop_front() {
             let pid = parent.identity.pid;
             if depth != 0 {
@@ -312,9 +338,10 @@ impl Descendants {
             let Some(children) = children.get(&pid) else {
                 continue;
             };
-            let new = children
-                .iter()
-                .filter(|child| !self.records.contains_key(&child.identity));
+            let new = children.iter().filter(|child| {
+                child.identity.started_at >= parent.identity.started_at
+                    && !self.records.contains_key(&child.identity)
+            });
             if new.clone().next().is_none() {
                 continue;
             }
@@ -322,62 +349,55 @@ impl Descendants {
                 self.truncated = true;
                 continue;
             }
-            // The numeric PPID in a snapshot is insufficient if its original
-            // parent exited and its PID was recycled while we read the table.
-            if !verify_parent(parent.identity) {
+            // A numeric PPID from the table can describe an earlier parent.
+            // Check both ends against current identities before committing edges.
+            let same_parent =
+                |current: Process| current.identity == parent.identity && !current.traced();
+            if !read(pid).is_some_and(same_parent) {
                 continue;
             }
-            for child in children {
-                if self.records.contains_key(&child.identity) {
-                    continue;
-                }
-                if self.records.len() == MAX_PROCESSES {
+            verified.clear();
+            for child in new {
+                if self.records.len() + verified.len() == MAX_PROCESSES {
                     self.truncated = true;
                     break;
                 }
-                self.records.insert(child.identity, depth + 1);
-                frontier.push_back((*child, depth + 1));
+                if let Some(current) = read(child.identity.pid)
+                    .filter(|p| p.identity == child.identity && p.ppid == pid && !p.traced())
+                {
+                    verified.push(current);
+                }
+            }
+            if !verified.is_empty() && read(pid).is_some_and(same_parent) {
+                for child in verified.drain(..) {
+                    self.records.insert(child.identity, depth + 1);
+                    frontier.push_back((child, depth + 1));
+                }
             }
         }
         live
     }
 
-    fn update_groups(&mut self, root_pgid: pid_t, live: &HashMap<pid_t, Process>) {
-        let anchored: HashSet<_> = self
-            .groups
-            .iter()
-            .filter_map(|(&pgid, group)| {
-                group
-                    .members
-                    .iter()
-                    .any(|member| {
-                        live.get(&member.pid)
-                            .is_some_and(|p| p.identity == *member && p.pgid == pgid)
-                    })
-                    .then_some(pgid)
-            })
-            .collect();
-        for process in live.values() {
+    fn update_groups(&mut self, root_pgid: pid_t, live: impl IntoIterator<Item = Process>) {
+        let mut descendant_pids = HashSet::new();
+        let mut groups: HashMap<pid_t, HashSet<Identity>> = HashMap::new();
+        for process in live {
             let pgid = process.pgid;
-            if pgid <= 1 || pgid == root_pgid {
-                continue;
+            descendant_pids.insert(process.identity.pid);
+            if pgid > 1 && pgid != root_pgid {
+                groups.entry(pgid).or_default().insert(process.identity);
             }
-            if !anchored.contains(&pgid) {
-                let Some(leader) = live.get(&pgid) else {
-                    continue;
-                };
-                // An entirely new incarnation must not inherit a sent signal.
-                if let Some(group) = self.groups.get(&pgid)
-                    && !group.members.contains(&leader.identity)
-                {
-                    self.groups.remove(&pgid);
-                }
+        }
+        for (pgid, members) in groups {
+            if let Some(group) = self.groups.get_mut(&pgid)
+                && !group.members.is_disjoint(&members)
+            {
+                group.members.extend(members);
+            } else if descendant_pids.contains(&pgid) {
+                // Decide generation once per group, before installing any of
+                // its members. No old identity anchors this incarnation.
+                self.groups.insert(pgid, Group { members, sent: 0 });
             }
-            self.groups
-                .entry(pgid)
-                .or_default()
-                .members
-                .insert(process.identity);
         }
     }
 }

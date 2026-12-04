@@ -119,10 +119,17 @@ impl Session {
 
     pub fn start_close(&mut self, now: Instant) {
         if self.closing.is_none() {
-            self.closing = Some(Closing::start(&mut self.pty, now, self.close_grace));
-            self.close_due = Some(now);
+            let closing = Closing::start(&mut self.pty, now, self.close_grace);
+            self.close_due = Some(closing.due());
+            self.closing = Some(closing);
             self.clear_writes();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_close(&mut self, now: Instant) {
+        self.closing = Some(Closing::expired(now));
+        self.close_due = Some(now);
     }
 
     pub fn is_closing(&self) -> bool {
@@ -192,9 +199,6 @@ impl Session {
         } else {
             self.reap_due = None;
             self.clear_writes();
-            if self.close_due.is_some() {
-                self.close_due = Some(now);
-            }
         }
     }
 
@@ -232,9 +236,7 @@ impl Session {
             self.reap(now);
         }
         if let Some(closing) = &mut self.closing
-            && self
-                .close_due
-                .is_some_and(|due| now >= due || self.read_ready)
+            && self.close_due.is_some_and(|due| now >= due)
         {
             self.close_due = closing.advance(&mut self.pty, now, self.close_grace);
             if self.close_due.is_none() && self.root_exit.is_none() && self.reap_due.is_none() {
@@ -242,11 +244,14 @@ impl Session {
             }
         }
         if self.pty.cleanup_abandoned() && !self.root_reaped() {
-            // The close deadline has expired. Detach without claiming the
-            // root exited, and let the server reap it if it exits later.
-            self.pty.close_master();
-            self.retire_at = Some(now);
-            return Ok(Progress::default());
+            self.reap(now);
+            if !self.root_reaped() {
+                // Detach without claiming the root exited, and let the
+                // server reap it if it exits later.
+                self.pty.close_master();
+                self.retire_at = Some(now);
+                return Ok(Progress::default());
+            }
         }
         let finished_close =
             self.closing.is_some() && self.close_due.is_none() && self.root_exit.is_some();
@@ -298,9 +303,6 @@ impl Session {
                             libc::EV_DELETE,
                             0,
                         )?;
-                        if self.close_due.is_some() {
-                            self.close_due = Some(now);
-                        }
                     }
                     if drained {
                         if finishing_exit {

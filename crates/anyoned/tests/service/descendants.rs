@@ -84,8 +84,13 @@ fn close_terms_detached_worker_after_root_is_reaped() {
     let script = fixture::script(
         r#"
         POSIX::setsid() >= 0 or die "setsid: $!";
+        my $root = getppid();
         $SIG{HUP} = sub { print $bus "HUP\n" };
-        $SIG{TERM} = sub { print $bus "TERM ", getppid(), "\n"; exit 0 };
+        $SIG{TERM} = sub {
+            my $reaped = !kill(0, $root) && $!{ESRCH};
+            print $bus "TERM ", getppid(), " ", $root, " ", ($reaped ? "ESRCH" : "present"), "\n";
+            exit 0;
+        };
         print $bus "READY $$\n";
         idle($bus);
     "#,
@@ -99,7 +104,7 @@ fn close_terms_detached_worker_after_root_is_reaped() {
     client.until(|message| matches!(message, Message::Exit { uuid, .. } if *uuid == id));
     wait_detached(&mut client, id, &[pid]);
     assert_eq!(worker.event(), "HUP");
-    assert_eq!(worker.event(), "TERM 1");
+    assert_eq!(worker.event(), format!("TERM 1 {root} ESRCH"));
     assert_eq!(worker.event(), "");
     assert!(pid_gone(root));
     eventually(|| pid_gone(pid));
@@ -173,21 +178,38 @@ fn close_finds_a_new_group_created_during_the_hup_grace_period() {
 
 #[test]
 fn close_rescans_when_the_last_root_group_member_calls_setsid() {
+    close_rescans_after_setsid(false);
+}
+
+#[test]
+fn close_after_root_reap_seeds_rescan_for_worker_that_calls_setsid() {
+    close_rescans_after_setsid(true);
+}
+
+fn close_rescans_after_setsid(reap_first: bool) {
     let daemon = Daemon::new();
     let mut client = daemon.client();
     let listener = fixture::Listener::new(daemon.home());
     let script = fixture::script(
         r#"
+        $SIG{HUP} = "IGNORE";
+        print $bus "READY $$\n";
+        my $arm;
+        sysread($bus, $arm, 1) or exit 0;
         $SIG{HUP} = sub {
             $SIG{HUP} = "IGNORE";
             POSIX::setsid() >= 0 or die "setsid: $!";
             print $bus "SETSID\n";
         };
         $SIG{TERM} = sub { print $bus "TERM ", getppid(), "\n"; exit 0 };
-        print $bus "READY $$\n";
+        print $bus "ARMED\n";
         idle($bus);
     "#,
-        "wait",
+        if reap_first {
+            "IFS= read -r line; exit 7"
+        } else {
+            "wait"
+        },
     );
     let id = uuid(46);
     let pgid = client.spawn(daemon.home(), id, &script);
@@ -195,6 +217,26 @@ fn close_rescans_when_the_last_root_group_member_calls_setsid() {
     let pid = worker.ready();
     // SAFETY: getpgid only queries the child reported by the fixture.
     assert_eq!(unsafe { libc::getpgid(pid) }, pgid);
+    if reap_first {
+        client.send(Request::Input {
+            request_id: 3,
+            uuid: id,
+            bytes: b"done\n".to_vec(),
+        });
+        client.until(|message| {
+            *message
+                == Message::Exit {
+                    uuid: id,
+                    exit: Exit::Code(7),
+                }
+        });
+        assert!(pid_gone(pgid));
+        assert!(client.list()[0].group_alive);
+    }
+    // Closing the controlling terminal can send HUP on natural root exit.
+    // Migrate only on the HUP from the explicit Close request.
+    worker.write_all(b"a").unwrap();
+    assert_eq!(worker.event(), "ARMED");
     close(&mut client, id);
     wait_detached(&mut client, id, &[pgid, pid]);
     assert_eq!(worker.event(), "SETSID");

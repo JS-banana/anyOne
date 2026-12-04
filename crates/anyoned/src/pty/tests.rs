@@ -65,40 +65,52 @@ fn emergency_drop_kills_detached_children() {
 }
 
 #[test]
-fn persistent_cleanup_failure_finishes_at_deadline() {
+fn initial_snapshot_retries_before_delivering_hup() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let listener = close_fixture::Listener::new(home.path());
-    let pty = shell(
-        &close_fixture::script(r#"print $bus "READY $$\n"; idle($bus);"#, "wait"),
+    let mut pty = shell(
+        &close_fixture::script(
+            r#"
+            POSIX::setsid() >= 0 or die "setsid: $!";
+            $SIG{HUP} = sub { print $bus "HUP\n"; exit 0 };
+            print $bus "READY $$\n";
+            idle($bus);
+            "#,
+            "wait",
+        ),
         home.path(),
     );
     let mut worker = listener.accept();
     let pid = worker.ready();
     let root = pty.pid();
-    let now = Instant::now();
-    // Model an unresolved target when the final retry window has expired.
-    let mut closing = Closing {
-        deadline: now,
-        signal: libc::SIGKILL,
-        retry_at: now + CLOSE_RETRY,
-        retry: CLOSE_RETRY,
-        scan_failed: false,
-        send_failed: true,
-    };
-    let mut pty = pty;
-    assert_eq!(closing.advance(&mut pty, now, CLOSE_GRACE), None);
-    assert!(pty.cleanup_abandoned());
-    let mut messages = Vec::new();
-    pty.report_close_issues(|message| messages.push(message));
-    pty.report_close_issues(|message| messages.push(message));
-    assert_eq!(
-        messages,
-        ["PTY cleanup deadline expired with unconfirmed processes"]
-    );
-    drop(worker);
-    eventually(|| child_reaped(root).then_some(()));
-    assert_pid_gone(pid);
+    pty.failed_scans = 1;
+    let mut closing = Closing::start(&mut pty, Instant::now(), CLOSE_GRACE);
+    assert_eq!(closing.signal, 0);
+    assert!(!child_waitable(root).unwrap());
+    assert!(pty.descendants.is_none());
+    let due = closing.due();
+    assert!(closing.advance(&mut pty, due, CLOSE_GRACE).is_some());
+    assert_eq!(closing.signal, libc::SIGHUP);
+    assert_eq!(pty.descendants.as_ref().unwrap().records_len(), 1);
+    assert_eq!(worker.event(), "HUP");
+    eventually(|| pty.reap());
     assert_pid_gone(root);
+    assert_pid_gone(pid);
+}
+
+#[test]
+fn initial_snapshot_timeout_logs_incomplete_cleanup_once() {
+    let mut pty = shell("IFS= read -r line", Path::new("/tmp"));
+    pty.failed_scans = usize::MAX;
+    let mut closing = Closing::start(&mut pty, Instant::now(), CLOSE_GRACE);
+    assert_eq!(closing.signal, 0);
+    let deadline = closing.deadline;
+    assert!(closing.advance(&mut pty, deadline, CLOSE_GRACE).is_some());
+    assert_eq!(closing.signal, libc::SIGHUP);
+    let mut notices = Vec::new();
+    pty.report_close_issues(|message| notices.push(message));
+    assert!(notices.contains(&"PTY initial process scan timed out; cleanup may be incomplete"));
+    pty.report_close_issues(|_| panic!("notice was already reported"));
 }
 
 #[test]
@@ -119,10 +131,10 @@ fn measure_descendant_scan_latency() {
     for _ in 0..200 {
         let mut descendants = Descendants::default();
         let start = Instant::now();
-        let first = descendants.refresh(root, Some(root)).unwrap();
+        let first = descendants.refresh(root, Some(root), None).unwrap();
         initial.push(start.elapsed());
         let start = Instant::now();
-        let next = descendants.refresh(root, Some(root)).unwrap();
+        let next = descendants.refresh(root, Some(root), None).unwrap();
         refresh.push(start.elapsed());
         let min = if *system_count.start() == 0 {
             first.min(next)

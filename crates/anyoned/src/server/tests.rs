@@ -615,8 +615,145 @@ fn sender_can_detach_an_overwritten_cursor_without_the_driver_check() {
 use crate::{close_fixture, process_load};
 
 #[test]
+fn close_timeout_delivers_tail_and_waitable_exit_before_detached() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let listener = close_fixture::Listener::new(home.path());
+    let mut server = Server::open(Config::new(home.path())).unwrap();
+    let uuid = uuid(6);
+    let script = close_fixture::script(
+        r#"open my $slave, ">&=3" or die "slave: $!";
+           $SIG{HUP} = "IGNORE"; print $bus "READY $$\n"; idle($bus);"#,
+        r#"while [ ! -f finish ]; do /bin/sleep .01; done; printf tail; exit 7"#,
+    );
+    // Keep the slave open and avoid the controlling-terminal hangup that
+    // otherwise discards unread output on Darwin when its leader exits.
+    let argv = [
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("exec 3>&1\n{script}").into(),
+    ];
+    let command = SpawnCommand::prepare(&argv, home.path())
+        .unwrap()
+        .without_session_leadership();
+    let size = Size {
+        cols: 80,
+        rows: 24,
+        cell_w: 8,
+        cell_h: 16,
+    };
+    let pty = Pty::spawn(command, pty_size(size), &[]).unwrap();
+    let id = server.allocate_id().unwrap();
+    let mut session = Session::new(
+        id,
+        pty,
+        size,
+        &server.queue,
+        server.close_grace,
+        server.ring_capacity,
+    )
+    .unwrap();
+    let (owner, mut client, mut peer) = client_pair(&mut server);
+    client.attach(uuid, 0);
+    session.owner = Some(owner);
+    server.clients.insert(owner, client);
+    server.session_ids.insert(id, uuid);
+    server.sessions.insert(uuid, session);
+    let mut worker = listener.accept();
+    worker.ready();
+    let root = server.sessions[&uuid].pty.pid();
+    std::fs::write(home.path().join("finish"), []).unwrap();
+    let limit = Instant::now() + Duration::from_secs(3);
+    while !crate::pty::child_waitable(root).unwrap() {
+        assert!(Instant::now() < limit, "root did not become waitable");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let now = Instant::now();
+    server.session(uuid).unwrap().expire_close(now);
+    // No NOTE_EXIT has been serviced. At this point the root is waitable and
+    // the same-group worker is still alive, so cleanup hits its deadline.
+    server.service_sessions(&mut [0; MAX_DATA], now);
+    assert!(server.sessions[&uuid].pty.cleanup_abandoned());
+    assert_eq!(server.sessions[&uuid].exit, Some(Exit::Code(7)));
+    let client = server.clients.get_mut(&owner).unwrap();
+    client.send(owner, &mut server.sessions).unwrap();
+    assert_eq!(
+        recv(&mut peer),
+        Message::Output {
+            uuid,
+            offset: 0,
+            bytes: b"tail".to_vec()
+        }
+    );
+    assert_eq!(
+        recv(&mut peer),
+        Message::Exit {
+            uuid,
+            exit: Exit::Code(7)
+        }
+    );
+    assert!(server.retire_closed(now).is_none());
+    server
+        .clients
+        .get_mut(&owner)
+        .unwrap()
+        .send(owner, &mut server.sessions)
+        .unwrap();
+    assert_eq!(recv(&mut peer), Message::Detached { uuid });
+    assert!(server.reap_only.is_empty());
+}
+
+#[test]
+fn server_reaps_timed_out_child_even_after_stopping() {
+    for stop_first in [false, true] {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let listener = close_fixture::Listener::new(home.path());
+        let mut server = Server::open(Config::new(home.path())).unwrap();
+        let id = uuid(7);
+        let script = close_fixture::script(r#"print $bus "READY $$\n"; idle($bus);"#, "wait");
+        let script = format!("trap '' HUP TERM\n{script}");
+        let (_, mut peer) = add_session(&mut server, home.path(), id, &script);
+        let mut worker = listener.accept();
+        worker.ready();
+        let root = server.sessions[&id].pty.pid();
+        server.session(id).unwrap().expire_close(Instant::now());
+        let stop = Stop::default();
+        thread::scope(|scope| {
+            let mut server_thread = Some(scope.spawn(|| server.serve(Some(&stop)).unwrap()));
+            let _stop_on_failure = StopOnDrop(&stop);
+            until(&mut peer, |message| {
+                *message == Message::Detached { uuid: id }
+            });
+            if stop_first {
+                stop.request().unwrap();
+                server_thread.take().unwrap().join().unwrap();
+            }
+            assert!(!crate::pty::child_waitable(root).unwrap());
+            drop(worker);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match crate::pty::child_waitable(root) {
+                    Err(error) if error.raw_os_error() == Some(libc::ECHILD) => break,
+                    _ if Instant::now() >= deadline => {
+                        // Clean up the fixture on failure only. The assertion
+                        // requires the server or its reaper to have waited.
+                        child_reaped(root);
+                        panic!("root remained a child after close (stop first: {stop_first})");
+                    }
+                    _ => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            if let Some(server_thread) = server_thread {
+                stop.request().unwrap();
+                server_thread.join().unwrap();
+            }
+        });
+    }
+}
+
+#[test]
 #[ignore = "release benchmark: active PTY service intervals during close scans"]
-fn measure_concurrent_pty_service_during_close() {
+fn measure_concurrent_pty_service_during_streaming_close() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     let _load = process_load::Load::reach(950);
@@ -626,18 +763,31 @@ fn measure_concurrent_pty_service_during_close() {
     config.close_grace = Duration::from_millis(50);
     let mut server = Server::open(config).unwrap();
     let target = uuid(1);
-    let script = close_fixture::script(process_load::WORKER_TREE, "wait");
-    let (_, mut control) = add_session(&mut server, home.path(), target, &script);
+    let script = close_fixture::script(process_load::WORKER_TREE, "exec /usr/bin/yes closing");
+    let script = format!("trap '' HUP TERM\n{script}");
+    let (control_id, mut control) = add_session(&mut server, home.path(), target, &script);
     let mut worker = listener.accept();
     let pid = worker.ready();
     let active = uuid(2);
     let (_, mut stream) = add_session(&mut server, home.path(), active, "exec /usr/bin/yes active");
+    // Keep draining the closing PTY even if its ring wraps, without delivery
+    // or a Lagged event gating the completion measurement.
+    server.clients.get_mut(&control_id).unwrap().detach(target);
+    server.sessions.get_mut(&target).unwrap().owner = None;
 
     let measuring = AtomicBool::new(false);
     let samples = AtomicU64::new(0);
     let max_gap = AtomicU64::new(0);
     let counters = Arc::new((measuring, samples, max_gap));
     let io_counters = counters.clone();
+    let target_reads = Arc::new(AtomicU64::new(0));
+    let io_target_reads = target_reads.clone();
+    let target_gate = counters.clone();
+    server.sessions.get_mut(&target).unwrap().sample_read = Some(Box::new(move |_| {
+        if target_gate.0.load(Ordering::Relaxed) {
+            io_target_reads.fetch_add(1, Ordering::Relaxed);
+        }
+    }));
     let mut previous = None;
     server.sessions.get_mut(&active).unwrap().sample_read = Some(Box::new(move |now: Instant| {
         if io_counters.0.load(Ordering::Relaxed)
@@ -669,7 +819,18 @@ fn measure_concurrent_pty_service_during_close() {
                 uuid: target,
             },
         );
-        until(&mut control, |m| *m == Message::Detached { uuid: target });
+        until(&mut control, |m| *m == Message::Ok { request_id: 2 });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            send(&mut control, Request::List { request_id: 3 });
+            if matches!(recv(&mut control), Message::Sessions { sessions, .. }
+                if sessions.iter().all(|session| session.uuid != target))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "streaming target did not close");
+            thread::sleep(Duration::from_millis(2));
+        }
         counters.0.store(false, Ordering::Relaxed);
         // SAFETY: a zero signal only queries the recorded detached group.
         assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
@@ -679,9 +840,11 @@ fn measure_concurrent_pty_service_during_close() {
     });
 
     let samples = counters.1.load(Ordering::Relaxed);
+    let closing_reads = target_reads.load(Ordering::Relaxed);
     assert!(samples > 10);
+    assert!(closing_reads > 10);
     eprintln!(
-        "{system} system processes, active PTY max read service gap {:?} across {samples} reads during close",
+        "{system} system processes, active PTY max read service gap {:?} across {samples} reads, closing PTY {closing_reads} reads",
         Duration::from_nanos(counters.2.load(Ordering::Relaxed))
     );
 }

@@ -123,9 +123,9 @@ fn traced_process_and_its_subtree_are_not_admitted() {
         .map(|p| (p.identity.pid, p))
         .collect();
     let mut descendants = Descendants::default();
-    let live = descendants.walk(Some(30), &snapshot, |_| true);
-    descendants.update_groups(30, &live);
+    let live = descendants.walk(Some(30), &snapshot, |pid| snapshot.get(&pid).copied());
     assert_eq!(live.keys().copied().collect::<Vec<_>>(), vec![33]);
+    descendants.update_groups(30, live.into_values());
     assert_eq!(
         descendants.groups.keys().copied().collect::<Vec<_>>(),
         vec![33]
@@ -141,12 +141,84 @@ fn reused_pid_is_only_admitted_under_a_verified_parent() {
     let mut descendants = Descendants::default();
     for (child, expected) in [(old, true), (foreign, false), (replacement, true)] {
         let snapshot = [(30, root), (31, child)].into_iter().collect();
-        let live = descendants.walk(Some(30), &snapshot, |parent| parent == root.identity);
-        descendants.update_groups(30, &live);
+        let live = descendants.walk(Some(30), &snapshot, |pid| snapshot.get(&pid).copied());
         assert_eq!(live.contains_key(&31), expected);
+        descendants.update_groups(30, live.into_values());
     }
     assert_eq!(
         descendants.groups[&31].members,
         [replacement.identity].into_iter().collect()
     );
+}
+
+#[test]
+fn mixed_generation_snapshot_never_targets_the_external_group() {
+    let root = process(30, 1, 30, 1);
+    // The table read the external child before PID 31 was recycled, then
+    // read the replacement (a new child of our root) with the same PID.
+    let external = process(32, 31, 32, 3);
+    let replacement = process(31, 30, 30, 4);
+    let snapshot = [root, external, replacement]
+        .into_iter()
+        .map(|p| (p.identity.pid, p))
+        .collect();
+    let mut descendants = Descendants::default();
+    let live = descendants.walk(Some(30), &snapshot, |pid| snapshot.get(&pid).copied());
+    assert!(live.contains_key(&31));
+    assert!(!descendants.records.contains_key(&external.identity));
+    descendants.update_groups(30, live.into_values());
+    assert!(descendants.groups.is_empty());
+}
+
+#[test]
+fn snapshot_edge_must_survive_fresh_child_and_parent_reads() {
+    let root = process(30, 1, 30, 1);
+    let child = process(31, 30, 31, 2);
+    let snapshot = [(30, root), (31, child)].into_iter().collect();
+    let mut traced = child;
+    traced.flags = PROC_FLAG_TRACED;
+    for fresh_child in [traced, process(31, 99, 31, 2), process(31, 30, 31, 3)] {
+        let mut descendants = Descendants::default();
+        let live = descendants.walk(Some(30), &snapshot, |pid| {
+            Some(if pid == 30 { root } else { fresh_child })
+        });
+        assert!(live.is_empty());
+    }
+    let mut parent_reads = 0;
+    let mut descendants = Descendants::default();
+    let live = descendants.walk(Some(30), &snapshot, |pid| {
+        if pid == 31 {
+            Some(child)
+        } else {
+            parent_reads += 1;
+            (parent_reads == 1).then_some(root)
+        }
+    });
+    assert_eq!(parent_reads, 2);
+    assert!(live.is_empty());
+}
+
+#[test]
+fn group_keeps_surviving_member_regardless_of_initial_order() {
+    let leader = process(31, 30, 31, 2);
+    let member = process(32, 31, 31, 3);
+    for initial in [[leader, member], [member, leader]] {
+        let mut descendants = Descendants::default();
+        descendants.update_groups(30, initial);
+        descendants.groups.get_mut(&31).unwrap().sent = libc::SIGHUP;
+        descendants.update_groups(30, [member]);
+        let group = descendants.groups.get_mut(&31).unwrap();
+        assert_eq!(group.sent, libc::SIGHUP);
+        let status = group.with_group(
+            31,
+            libc::SIGTERM,
+            false,
+            |pid| Ok((pid == 32).then_some(member)),
+            |pgid, signal| {
+                assert_eq!((pgid, signal), (31, libc::SIGTERM));
+                GroupStatus::Present
+            },
+        );
+        assert_eq!(status, GroupStatus::Present);
+    }
 }
