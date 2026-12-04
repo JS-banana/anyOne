@@ -449,7 +449,7 @@ fn cancelling_hydration_retains_the_unlaunched_row_for_startup() {
 }
 
 #[test]
-fn close_records_intent_before_the_wire_and_archives_after_exit() {
+fn close_records_intent_ignores_detached_and_archives_after_exit() {
     let temp = temp();
     let f = Fixture::new(temp.path());
     f.warm();
@@ -489,13 +489,8 @@ fn close_records_intent_before_the_wire_and_archives_after_exit() {
         reply(&mut conn, Wire::Ok { request_id });
         seen.send(()).unwrap();
         exit_now.recv_timeout(WAIT).unwrap();
-        reply(
-            &mut conn,
-            Wire::Exit {
-                uuid,
-                exit: Exit::Signal(libc::SIGHUP),
-            },
-        );
+        // A closing session can be detached before the owner sees Exit.
+        reply(&mut conn, Wire::Detached { uuid });
         while let Some(req) = request(&mut conn) {
             let response = match req {
                 Request::List { request_id } => Wire::Sessions {
@@ -544,13 +539,23 @@ fn close_records_intent_before_the_wire_and_archives_after_exit() {
     let close = client.workspace.close_session(uuid).unwrap();
     client.result(close).unwrap();
     close_seen.recv_timeout(WAIT).unwrap();
-    client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Closing));
+    let (closing, ..) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Closing));
+    assert_eq!(closing.running_count, 0);
+    let id = session(&closing, uuid).unwrap().core_id.unwrap();
     assert!(row(&f.home, uuid).archived.is_none());
     client
         .queued
         .retain(|event| !matches!(event, Seen::Snapshot(..)));
     send_exit.send(()).unwrap();
+    client.wait(|event| matches!(event, Seen::Detached(raw) if *raw == id));
     client.snapshot(|s| session(s, uuid).is_none());
+    assert!(
+        !client
+            .queued
+            .iter()
+            .any(|e| matches!(e, Seen::Warning(Error::Detached)))
+    );
     let archived = row(&f.home, uuid);
     assert_eq!(archived.state, "Exited");
     assert!(archived.pid.is_none());

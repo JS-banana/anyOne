@@ -238,6 +238,7 @@ impl State {
                 }
                 Message::Detached(id) => {
                     if let Some(session) = self.sessions.iter_mut().find(|s| s.core_id == Some(id))
+                        && !session.row.closing
                     {
                         session.displaced = true;
                         self.push.pending = true;

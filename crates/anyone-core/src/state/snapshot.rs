@@ -85,7 +85,8 @@ impl State {
             .iter()
             .map(|s| {
                 let row = &s.row;
-                running_count += usize::from(row.state == Lifecycle::Live.as_str());
+                let lifecycle = s.lifecycle();
+                running_count += usize::from(lifecycle == Lifecycle::Live);
                 SessionSnapshot {
                     uuid: s.uuid,
                     project_id: row.project_id,
@@ -97,7 +98,7 @@ impl State {
                     option_as_alt: row.launch.option_as_alt.clone(),
                     title: row.title.clone(),
                     title_is_manual: row.title_is_manual,
-                    lifecycle: s.lifecycle(),
+                    lifecycle,
                     core_id: s.core_id,
                     pid: row.pid,
                     pid_started_at: row.pid_started_at,
