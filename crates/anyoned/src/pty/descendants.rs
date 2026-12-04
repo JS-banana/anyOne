@@ -1,0 +1,133 @@
+//! Bounded process-tree snapshots for explicit PTY teardown.
+use std::collections::{HashMap, VecDeque};
+use std::mem::MaybeUninit;
+
+use libc::pid_t;
+
+const MAX_PROCESSES: usize = 4096;
+const MAX_DEPTH: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Identity {
+    pub pid: pid_t,
+    started_at: (u64, u64),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Process {
+    pub identity: Identity,
+    pub pgid: pid_t,
+    ppid: pid_t,
+}
+
+impl Process {
+    pub fn read(pid: pid_t) -> Option<Self> {
+        if pid <= 1 {
+            return None;
+        }
+        let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = size_of_val(&info) as libc::c_int;
+        // SAFETY: PROC_PIDTBSDINFO takes writable storage for one proc_bsdinfo.
+        let count = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if count != size {
+            return None;
+        }
+        // SAFETY: libproc reported initializing the entire structure.
+        let info = unsafe { info.assume_init() };
+        Some(Self {
+            identity: Identity {
+                pid,
+                started_at: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+            },
+            pgid: info.pbi_pgid as pid_t,
+            ppid: info.pbi_ppid as pid_t,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Descendants {
+    records: HashMap<pid_t, (Process, usize)>,
+    truncated: bool,
+    reported: bool,
+}
+
+impl Descendants {
+    /// `root` is only supplied while the PTY owns its unreaped child PID.
+    /// Keep the other identities across scans so reparenting does not lose them.
+    pub fn refresh(&mut self, root: Option<pid_t>) -> HashMap<pid_t, Process> {
+        let mut frontier = VecDeque::new();
+        if let Some(root) = root.and_then(Process::read) {
+            frontier.push_back((root, 0));
+        }
+        for &(record, depth) in self.records.values() {
+            if let Some(current) = Process::read(record.identity.pid)
+                .filter(|current| current.identity == record.identity)
+            {
+                frontier.push_back((current, depth));
+            }
+        }
+
+        let mut live = HashMap::new();
+        let mut remaining = MAX_PROCESSES;
+        let mut pids = [0; MAX_PROCESSES + 1];
+        let mut children = Vec::new();
+        while let Some((parent, depth)) = frontier.pop_front() {
+            if depth != 0 {
+                self.records.insert(parent.identity.pid, (parent, depth));
+                live.insert(parent.identity.pid, parent);
+            }
+            let parent_pid = parent.identity.pid;
+            // SAFETY: the buffer is initialized, writable, and sized in bytes.
+            // proc_listchildpids returns the number of PIDs, not bytes.
+            let count = unsafe {
+                libc::proc_listchildpids(
+                    parent_pid,
+                    pids.as_mut_ptr().cast(),
+                    size_of_val(&pids[..=remaining]) as libc::c_int,
+                )
+            }
+            .max(0) as usize;
+            self.truncated |= count > remaining;
+            let count = count.min(remaining);
+            remaining -= count;
+            children.clear();
+            for &pid in &pids[..count] {
+                if self.records.contains_key(&pid) {
+                    continue;
+                }
+                if depth == MAX_DEPTH || self.records.len() + children.len() == MAX_PROCESSES {
+                    self.truncated = true;
+                    break;
+                }
+                if let Some(child) = Process::read(pid).filter(|child| child.ppid == parent_pid) {
+                    children.push(child);
+                }
+            }
+            // A saved parent can exit and its PID can be recycled while we
+            // read its children. Confirm its identity again before trusting them.
+            if !children.is_empty()
+                && Process::read(parent_pid)
+                    .is_some_and(|current| current.identity == parent.identity)
+            {
+                for child in children.drain(..) {
+                    self.records.insert(child.identity.pid, (child, depth + 1));
+                    frontier.push_back((child, depth + 1));
+                }
+            }
+        }
+        live
+    }
+
+    pub fn take_limit_notice(&mut self) -> bool {
+        self.truncated && !std::mem::replace(&mut self.reported, true)
+    }
+}
