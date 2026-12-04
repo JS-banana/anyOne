@@ -118,6 +118,24 @@ unsafe fn input<'a, T>(ptr: *const T, len: usize) -> Result<&'a [T], io::Error> 
 /// Owned workspace. Use only a handle from anyone_workspace_open.
 pub struct AnyoneWorkspace {
     workspace: state::Workspace,
+    runtime: AnyoneRuntime,
+}
+
+/// Borrows the workspace's runtime until workspace_free. Do not pass it to
+/// anyone_runtime_free or anyone_runtime_request_stop. Use workspace commands
+/// for lifetime, visibility and other workspace session management.
+///
+/// # Safety
+/// Pass NULL or a live workspace; exclude concurrent close/free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_runtime(
+    ws: *const AnyoneWorkspace,
+) -> *const AnyoneRuntime {
+    if ws.is_null() || !ws.is_aligned() {
+        return std::ptr::null();
+    }
+    // SAFETY: the workspace is kept alive by the caller through all borrows.
+    unsafe { &raw const (*ws).runtime }
 }
 
 /// UUID in standard byte order (e.g. Swift UUID.uuid), not ASCII.

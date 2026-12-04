@@ -1,15 +1,23 @@
 use super::{AnyoneStatus, AnyoneText, boundary, input, result_status, runtime};
 use crate::io;
 use anyoned::protocol::{self, Exit};
-use std::{ffi::c_void, ptr};
+use std::{ffi::c_void, ptr, sync::Arc};
 
-/// Opaque runtime. Only use a live handle returned by anyone_runtime_new.
-pub struct AnyoneRuntime(pub(super) io::Runtime);
+/// Opaque runtime, owned from anyone_runtime_new or borrowed from a workspace.
+pub struct AnyoneRuntime(pub(super) Arc<io::Runtime>, bool);
 
-#[cfg(test)]
 impl AnyoneRuntime {
+    pub(super) fn borrowed(runtime: Arc<io::Runtime>) -> Self {
+        Self(runtime, false)
+    }
+
+    pub(crate) fn owned(runtime: io::Runtime) -> Self {
+        Self(Arc::new(runtime), true)
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_test_runtime(runtime: io::Runtime) -> Self {
-        Self(runtime)
+        Self::owned(runtime)
     }
 }
 
@@ -265,7 +273,7 @@ pub unsafe extern "C" fn anyone_runtime_new(
         };
         io::Runtime::new(Box::new(move |id, event| cb.emit(id, event)), executable)
             .map_or(ptr::null_mut(), |runtime| {
-                Box::into_raw(Box::new(AnyoneRuntime(runtime)))
+                Box::into_raw(Box::new(AnyoneRuntime::owned(runtime)))
             })
     })
 }
@@ -287,12 +295,20 @@ pub unsafe extern "C" fn anyone_runtime_list_sessions(rt: *const AnyoneRuntime) 
 /// Can cancel an in-flight spawn from another thread. Still call anyone_runtime_free.
 ///
 /// # Safety
-/// Pass a live runtime or NULL and exclude concurrent anyone_runtime_free.
+/// Pass an owned runtime from anyone_runtime_new or NULL; exclude concurrent free.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn anyone_runtime_request_stop(rt: *const AnyoneRuntime) -> AnyoneStatus {
     boundary(AnyoneStatus::AnyoneSystemError, || {
+        if rt.is_null() || !rt.is_aligned() {
+            return AnyoneStatus::AnyoneInvalidArgument;
+        }
         // SAFETY: the caller keeps the runtime live while signaling its worker.
-        result_status(unsafe { runtime(rt) }.map(io::Runtime::request_stop))
+        let rt = unsafe { &*rt };
+        if !rt.1 {
+            return AnyoneStatus::AnyoneInvalidArgument;
+        }
+        rt.0.request_stop();
+        AnyoneStatus::AnyoneOk
     })
 }
 
@@ -313,6 +329,9 @@ pub unsafe extern "C" fn anyone_runtime_free(rt: *mut AnyoneRuntime) -> AnyoneSt
         let Some(runtime) = (unsafe { rt.as_ref() }) else {
             return AnyoneStatus::AnyoneOk;
         };
+        if !runtime.1 {
+            return AnyoneStatus::AnyoneInvalidArgument;
+        }
         let status = result_status(runtime.0.shutdown());
         if status != AnyoneStatus::AnyoneWouldBlock {
             // SAFETY: caller transferred the allocation and worker is joined.

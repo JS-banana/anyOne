@@ -287,8 +287,14 @@ pub(super) unsafe fn open(
     })();
     match result {
         Ok(workspace) => {
+            let runtime = AnyoneRuntime::borrowed(workspace.runtime());
             // SAFETY: caller supplies exclusive, writable storage.
-            unsafe { out.write(Box::into_raw(Box::new(AnyoneWorkspace { workspace }))) };
+            unsafe {
+                out.write(Box::into_raw(Box::new(AnyoneWorkspace {
+                    workspace,
+                    runtime,
+                })))
+            };
             AnyoneOk
         }
         Err(error) => error.into(),

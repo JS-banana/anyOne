@@ -227,7 +227,7 @@ typedef uint32_t AnyoneRenderResult;
 #endif // __STDC_VERSION__ >= 202311L
 
 /**
- * Opaque runtime. Only use a live handle returned by anyone_runtime_new.
+ * Opaque runtime, owned from anyone_runtime_new or borrowed from a workspace.
  */
 typedef struct AnyoneRuntime AnyoneRuntime;
 
@@ -586,6 +586,16 @@ typedef struct {
 } AnyoneScreenText;
 
 /**
+ * Borrows the workspace's runtime until workspace_free. Do not pass it to
+ * anyone_runtime_free or anyone_runtime_request_stop. Use workspace commands
+ * for lifetime, visibility and other workspace session management.
+ *
+ * # Safety
+ * Pass NULL or a live workspace; exclude concurrent close/free.
+ */
+const AnyoneRuntime *anyone_workspace_runtime(const AnyoneWorkspace *ws);
+
+/**
  * Opens a workspace and takes the single-instance lock. Blocking; do not
  * call on main or from a callback. Empty home follows ANYONE_HOME/~/.anyone.
  * Nonempty paths are absolute. Empty daemon_path disables daemon launching.
@@ -903,7 +913,7 @@ AnyoneStatus anyone_runtime_list_sessions(const AnyoneRuntime *rt);
  * Can cancel an in-flight spawn from another thread. Still call anyone_runtime_free.
  *
  * # Safety
- * Pass a live runtime or NULL and exclude concurrent anyone_runtime_free.
+ * Pass an owned runtime from anyone_runtime_new or NULL; exclude concurrent free.
  */
 AnyoneStatus anyone_runtime_request_stop(const AnyoneRuntime *rt);
 

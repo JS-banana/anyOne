@@ -383,7 +383,7 @@ mod tests {
 
     fn measure_key_to_dirty(daemon: &RealDaemon, idle: Duration) {
         let (send, recv) = std::sync::mpsc::channel();
-        let rt = AnyoneRuntime(daemon.runtime(Box::new(move |_, event| {
+        let rt = AnyoneRuntime::owned(daemon.runtime(Box::new(move |_, event| {
             let ready = matches!(event, io::Event::Summary(s) if s.title == "echo-ready");
             if ready || matches!(event, io::Event::Dirty) {
                 let _ = send.send((ready, std::time::Instant::now()));
