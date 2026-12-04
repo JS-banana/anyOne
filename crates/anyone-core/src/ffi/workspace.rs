@@ -1,0 +1,368 @@
+use super::*;
+use crate::env;
+use anyoned::protocol::Uuid;
+use std::{cell::Cell, ffi::c_void, path::PathBuf, ptr};
+
+impl From<state::Error> for AnyoneStatus {
+    fn from(error: state::Error) -> Self {
+        use state::Error::*;
+        match error {
+            System(_) => Self::AnyoneSystemError,
+            Store(_) => Self::AnyoneStoreError,
+            Runtime(error) => error.into(),
+            SpawnUncertain => Self::AnyoneSpawnUncertain,
+            Stopped => Self::AnyoneStopped,
+            AlreadyRunning => Self::AnyoneAlreadyRunning,
+            NotFound => Self::AnyoneWorkspaceNotFound,
+            Invalid => Self::AnyoneInvalidArgument,
+            ProjectInUse => Self::AnyoneProjectInUse,
+            AdoptionUnavailable(_) => Self::AnyoneAdoptionUnavailable,
+            ProcessWatchUnavailable(_) => Self::AnyoneProcessWatchUnavailable,
+            NeedsRecovery => Self::AnyoneNeedsRecovery,
+            Detached | SessionDisplaced(_) => Self::AnyoneWorkspaceDetached,
+            Launch(_) => Self::AnyoneLaunchError,
+        }
+    }
+}
+
+impl From<Uuid> for AnyoneUuid {
+    fn from(uuid: Uuid) -> Self {
+        let mut digits = uuid.as_bytes().iter().filter(|&&b| b != b'-');
+        let mut next = || (*digits.next().unwrap() as char).to_digit(16).unwrap() as u8;
+        Self {
+            bytes: std::array::from_fn(|_| (next() << 4) | next()),
+        }
+    }
+}
+
+impl From<AnyoneUuid> for Uuid {
+    fn from(uuid: AnyoneUuid) -> Self {
+        let mut text = [b'-'; 36];
+        let mut digits = uuid.bytes.into_iter().flat_map(|b| [b >> 4, b & 0xf]);
+        for i in (0..36).filter(|i| !matches!(i, 8 | 13 | 18 | 23)) {
+            text[i] = b"0123456789abcdef"[usize::from(digits.next().unwrap())];
+        }
+        Uuid::new(text).unwrap()
+    }
+}
+
+impl From<&str> for AnyoneOptionAsAlt {
+    fn from(value: &str) -> Self {
+        match value {
+            "false" => Self::AnyoneAltNone,
+            "left" => Self::AnyoneAltLeft,
+            "right" => Self::AnyoneAltRight,
+            _ => Self::AnyoneAltBoth,
+        }
+    }
+}
+
+impl From<state::Lifecycle> for AnyoneLifecycle {
+    fn from(value: state::Lifecycle) -> Self {
+        use state::Lifecycle::*;
+        match value {
+            Starting => Self::AnyoneStarting,
+            Live => Self::AnyoneLive,
+            Exited => Self::AnyoneExited,
+            Dormant => Self::AnyoneDormant,
+            Closing => Self::AnyoneClosing,
+        }
+    }
+}
+
+fn optional(value: Option<&str>) -> AnyoneText {
+    value.map_or(
+        AnyoneText {
+            ptr: ptr::null(),
+            len: 0,
+        },
+        AnyoneText::borrowed,
+    )
+}
+
+fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneWorkspaceSnapshot)) {
+    let projects = snapshot
+        .projects
+        .iter()
+        .map(|p| AnyoneProjectSnapshot {
+            id: p.id,
+            name: AnyoneText::borrowed(&p.fields.name),
+            root: AnyoneText::borrowed(&p.fields.root_path),
+        })
+        .collect::<Vec<_>>();
+    let profiles = snapshot
+        .profiles
+        .iter()
+        .map(|p| AnyoneProfileSnapshot {
+            id: p.id,
+            agent_kind: AnyoneText::borrowed(&p.agent_kind),
+            name: AnyoneText::borrowed(&p.name),
+            model: optional(p.model.as_deref()),
+            effort: optional(p.effort.as_deref()),
+            option_as_alt: p.option_as_alt.as_str().into(),
+            is_default: p.is_default,
+        })
+        .collect::<Vec<_>>();
+    let sessions = snapshot
+        .sessions
+        .iter()
+        .map(|s| {
+            let (exit_kind, exit_value) = match (s.last_exit_code, s.last_exit_signal) {
+                (Some(code), _) => (AnyoneExitKind::AnyoneExitCode, code),
+                (_, Some(signal)) => (AnyoneExitKind::AnyoneExitSignal, signal),
+                _ => (AnyoneExitKind::AnyoneNoExit, 0),
+            };
+            AnyoneWorkspaceSession {
+                uuid: s.uuid.into(),
+                project_id: s.project_id,
+                cwd: AnyoneText::borrowed(&s.cwd),
+                agent_kind: AnyoneText::borrowed(&s.agent_kind),
+                profile_id: s.profile_id.unwrap_or(0),
+                model: optional(s.model.as_deref()),
+                effort: optional(s.effort.as_deref()),
+                option_as_alt: s.option_as_alt.as_str().into(),
+                title: optional(s.title.as_deref()),
+                lifecycle: s.lifecycle.into(),
+                core_id: s.core_id.unwrap_or(0),
+                exit_kind,
+                exit_value,
+                last_error: optional(s.last_error.as_deref()),
+                visible: s.visible,
+                displaced: s.displaced,
+                created_at: s.created_at,
+                last_active_at: s.last_active_at,
+            }
+        })
+        .collect::<Vec<_>>();
+    fn array<T>(items: &[T]) -> *const T {
+        if items.is_empty() {
+            ptr::null()
+        } else {
+            items.as_ptr()
+        }
+    }
+    emit(&AnyoneWorkspaceSnapshot {
+        projects: array(&projects),
+        project_count: projects.len(),
+        profiles: array(&profiles),
+        profile_count: profiles.len(),
+        sessions: array(&sessions),
+        session_count: sessions.len(),
+        running_count: snapshot.running_count,
+        has_focused: snapshot.focused.is_some(),
+        focused: snapshot.focused.map(Into::into).unwrap_or_default(),
+        app_active: snapshot.app_active,
+    });
+}
+
+type Callback = unsafe extern "C" fn(*mut c_void, *const AnyoneWorkspaceEvent);
+struct ForeignCallback {
+    function: Callback,
+    ctx: *mut c_void,
+}
+// SAFETY: open requires the context to support both callback threads until joined.
+unsafe impl Send for ForeignCallback {}
+// SAFETY: Rust never dereferences the context, and the caller synchronizes its uses.
+unsafe impl Sync for ForeignCallback {}
+
+thread_local! {
+    static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+impl ForeignCallback {
+    fn emit(&self, incoming: state::Event<'_>) {
+        use AnyoneWorkspaceEventKind::*;
+        use AnyoneWorkspaceOutcome::*;
+        let mut event = AnyoneWorkspaceEvent {
+            kind: AnyoneWorkspaceIo,
+            io: ptr::null(),
+            snapshot: ptr::null(),
+            status: AnyoneStatus::AnyoneOk,
+            request: 0,
+            outcome: AnyoneWorkspaceDone,
+            row_id: 0,
+            has_uuid: false,
+            uuid: AnyoneUuid::default(),
+        };
+        let send = |event: &_| {
+            IN_CALLBACK.with(|flag| {
+                let previous = flag.replace(true);
+                // SAFETY: the caller keeps ctx live and the event borrows only for this call.
+                unsafe { (self.function)(self.ctx, event) };
+                flag.set(previous);
+            })
+        };
+        match incoming {
+            state::Event::Io { id, event: io } => {
+                return runtime::with_io_event(id, io, |io| {
+                    event.io = io;
+                    send(&event);
+                });
+            }
+            state::Event::Snapshot(snapshot) => {
+                return with_snapshot(snapshot, |snapshot| {
+                    event.kind = AnyoneWorkspaceUpdated;
+                    event.snapshot = snapshot;
+                    send(&event);
+                });
+            }
+            state::Event::Command { request, result } => {
+                event.kind = AnyoneWorkspaceCommand;
+                event.request = request;
+                match result {
+                    Ok(state::Outcome::Done) => (),
+                    Ok(state::Outcome::Project(id)) => {
+                        event.outcome = AnyoneWorkspaceProject;
+                        event.row_id = id;
+                    }
+                    Ok(state::Outcome::Profile(id)) => {
+                        event.outcome = AnyoneWorkspaceProfile;
+                        event.row_id = id;
+                    }
+                    Ok(state::Outcome::Session(uuid)) => {
+                        event.outcome = AnyoneWorkspaceSessionId;
+                        event.has_uuid = true;
+                        event.uuid = uuid.into();
+                    }
+                    Err(error) => event.status = error.into(),
+                }
+            }
+            state::Event::Warning(error) => {
+                event.kind = AnyoneWorkspaceWarning;
+                if let state::Error::AdoptionUnavailable(uuid)
+                | state::Error::ProcessWatchUnavailable(uuid)
+                | state::Error::SessionDisplaced(uuid) = error
+                {
+                    event.has_uuid = true;
+                    event.uuid = uuid.into();
+                }
+                event.status = error.into();
+            }
+            state::Event::StoreRebuilt => event.kind = AnyoneWorkspaceStoreRebuilt,
+            state::Event::DaemonDisconnected => event.kind = AnyoneWorkspaceDaemonDisconnected,
+        }
+        send(&event);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Tests exercise the real ABI without changing the process-wide login shell.
+    static TEST_HYDRATE: std::cell::RefCell<Option<Option<Box<state::Hydrate>>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) unsafe fn open(
+    home: AnyoneText,
+    daemon_path: AnyoneText,
+    callback: Option<Callback>,
+    ctx: *mut c_void,
+    out: *mut *mut AnyoneWorkspace,
+) -> AnyoneStatus {
+    use AnyoneStatus::*;
+    if out.is_null() || !out.is_aligned() {
+        return AnyoneInvalidArgument;
+    }
+    // SAFETY: caller supplies exclusive, writable storage.
+    unsafe { out.write(ptr::null_mut()) };
+    let result = (|| {
+        // SAFETY: the caller lends both text ranges for this call.
+        let (home, daemon) = unsafe { (path(home)?, path(daemon_path)?) };
+        let home = if home.as_os_str().is_empty() {
+            env::home().map_err(|_| state::Error::Invalid)?
+        } else {
+            home
+        };
+        let daemon = (!daemon.as_os_str().is_empty()).then_some(daemon);
+        let callback = callback.map(|function| ForeignCallback { function, ctx });
+        let forward = move |event: state::Event<'_>| {
+            if let Some(callback) = &callback {
+                callback.emit(event);
+            }
+        };
+        #[cfg(test)]
+        if let Some(hydrate) = TEST_HYDRATE.with(|value| value.take()) {
+            return state::Workspace::open_inner(home, daemon, forward, hydrate);
+        }
+        state::Workspace::open(home, daemon, forward)
+    })();
+    match result {
+        Ok(workspace) => {
+            // SAFETY: caller supplies exclusive, writable storage.
+            unsafe { out.write(Box::into_raw(Box::new(AnyoneWorkspace { workspace }))) };
+            AnyoneOk
+        }
+        Err(error) => error.into(),
+    }
+}
+
+pub(super) unsafe fn shutdown(ws: *mut AnyoneWorkspace, free: bool) -> AnyoneStatus {
+    use AnyoneStatus::*;
+    boundary(
+        AnyoneSystemError,
+        AssertUnwindSafe(|| {
+            if ws.is_null() {
+                return AnyoneOk;
+            }
+            if IN_CALLBACK.get() {
+                return AnyoneWouldBlock;
+            }
+            if !ws.is_aligned() {
+                return AnyoneInvalidArgument;
+            }
+            // SAFETY: caller owns the live allocation and excludes concurrent uses;
+            // the worker callbacks don't borrow it and cannot recursively close/free.
+            unsafe {
+                if free {
+                    drop(Box::from_raw(ws));
+                } else {
+                    (*ws).workspace.close();
+                }
+            }
+            AnyoneOk
+        }),
+    )
+}
+
+pub(super) unsafe fn text<'a>(value: AnyoneText) -> Result<&'a str, state::Error> {
+    // SAFETY: caller keeps the bytes readable for the requested lifetime.
+    let bytes = unsafe { input(value.ptr, value.len) }.map_err(state::Error::Runtime)?;
+    std::str::from_utf8(bytes).map_err(|_| state::Error::Invalid)
+}
+
+pub(super) unsafe fn path(value: AnyoneText) -> Result<PathBuf, state::Error> {
+    // SAFETY: the caller loans the range until it is validated and copied here.
+    let text = unsafe { text(value)? };
+    if !text.is_empty() && (!text.starts_with('/') || text.contains('\0')) {
+        return Err(state::Error::Invalid);
+    }
+    Ok(text.into())
+}
+
+pub(super) unsafe fn submit(
+    ws: *const AnyoneWorkspace,
+    request: *mut u64,
+    queue: impl FnOnce(&state::Workspace) -> Result<u64, state::Error> + UnwindSafe,
+) -> AnyoneStatus {
+    use AnyoneStatus::*;
+    boundary(
+        AnyoneSystemError,
+        AssertUnwindSafe(|| {
+            if ws.is_null() || !ws.is_aligned() || request.is_null() || !request.is_aligned() {
+                return AnyoneInvalidArgument;
+            }
+            // SAFETY: the caller keeps the workspace live and the output exclusive.
+            unsafe {
+                match queue(&(*ws).workspace) {
+                    Ok(id) => {
+                        request.write(id);
+                        AnyoneOk
+                    }
+                    Err(error) => {
+                        request.write(0);
+                        error.into()
+                    }
+                }
+            }
+        }),
+    )
+}

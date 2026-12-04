@@ -46,6 +46,7 @@ pub enum Error {
     ProcessWatchUnavailable(Uuid),
     NeedsRecovery,
     Detached,
+    SessionDisplaced(Uuid),
     Launch(crate::agents::LaunchError),
 }
 
@@ -87,7 +88,8 @@ pub enum Outcome {
 }
 
 type Events = dyn for<'a> Fn(Event<'a>) + Send + Sync;
-type Hydrate = dyn FnOnce(&Path, &dyn Fn() -> bool) -> Result<env::Hydrated, env::Error> + Send;
+pub(crate) type Hydrate =
+    dyn FnOnce(&Path, &dyn Fn() -> bool) -> Result<env::Hydrated, env::Error> + Send;
 
 enum Message {
     RuntimeFailed,
@@ -182,7 +184,7 @@ impl Workspace {
         )
     }
 
-    fn open_inner(
+    pub(crate) fn open_inner(
         home: PathBuf,
         anyoned_path: Option<PathBuf>,
         events: impl for<'a> Fn(Event<'a>) + Send + Sync + 'static,

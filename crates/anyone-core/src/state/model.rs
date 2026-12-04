@@ -245,7 +245,8 @@ impl State {
                         if let Some(pid) = session.row.pid {
                             let _ = self.runtime.watch_exit(session.uuid, pid as i32);
                         }
-                        self.warn(Error::Detached);
+                        let uuid = session.uuid;
+                        self.warn(Error::SessionDisplaced(uuid));
                     }
                 }
                 Message::Summary(id, summary) => {

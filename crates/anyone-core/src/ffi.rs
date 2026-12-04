@@ -5,9 +5,10 @@ mod input;
 mod render;
 mod runtime;
 mod session;
+mod workspace;
 
-use crate::io;
-use std::panic::{UnwindSafe, catch_unwind};
+use crate::{io, state};
+use std::panic::{AssertUnwindSafe, UnwindSafe, catch_unwind};
 use std::{mem, slice};
 
 pub use detect::*;
@@ -46,6 +47,16 @@ pub enum AnyoneStatus {
     AnyoneUnsafe = 8,
     AnyoneSelectionTooLarge = 9,
     AnyoneDaemonIncompatible = 10,
+    AnyoneAlreadyRunning = 11,
+    AnyoneWorkspaceNotFound = 12,
+    AnyoneProjectInUse = 13,
+    AnyoneNeedsRecovery = 14,
+    AnyoneWorkspaceDetached = 15,
+    AnyoneStoreError = 16,
+    AnyoneLaunchError = 17,
+    AnyoneSpawnUncertain = 18,
+    AnyoneAdoptionUnavailable = 19,
+    AnyoneProcessWatchUnavailable = 20,
 }
 
 impl From<io::Error> for AnyoneStatus {
@@ -102,4 +113,317 @@ unsafe fn input<'a, T>(ptr: *const T, len: usize) -> Result<&'a [T], io::Error> 
     }
     // SAFETY: caller provides initialized, readable storage for this borrow.
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+/// Owned workspace. Use only a handle from anyone_workspace_open.
+pub struct AnyoneWorkspace {
+    workspace: state::Workspace,
+}
+
+/// UUID in standard byte order (e.g. Swift UUID.uuid), not ASCII.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnyoneUuid {
+    pub bytes: [u8; 16],
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnyoneOptionAsAlt {
+    AnyoneAltNone = 0,
+    #[default]
+    AnyoneAltBoth = 1,
+    AnyoneAltLeft = 2,
+    AnyoneAltRight = 3,
+}
+
+#[repr(u32)]
+pub enum AnyoneLifecycle {
+    AnyoneStarting = 0,
+    AnyoneLive = 1,
+    AnyoneExited = 2,
+    AnyoneDormant = 3,
+    AnyoneClosing = 4,
+}
+
+#[repr(C)]
+pub struct AnyoneProjectSnapshot {
+    pub id: i64,
+    pub name: AnyoneText,
+    pub root: AnyoneText,
+}
+
+#[repr(C)]
+pub struct AnyoneProfileSnapshot {
+    pub id: i64,
+    pub agent_kind: AnyoneText,
+    pub name: AnyoneText,
+    pub model: AnyoneText,
+    pub effort: AnyoneText,
+    pub option_as_alt: AnyoneOptionAsAlt,
+    pub is_default: bool,
+}
+
+#[repr(C)]
+pub struct AnyoneWorkspaceSession {
+    pub uuid: AnyoneUuid,
+    pub project_id: i64,
+    pub cwd: AnyoneText,
+    pub agent_kind: AnyoneText,
+    /// Zero when no profile is associated.
+    pub profile_id: i64,
+    pub model: AnyoneText,
+    pub effort: AnyoneText,
+    pub option_as_alt: AnyoneOptionAsAlt,
+    pub title: AnyoneText,
+    pub lifecycle: AnyoneLifecycle,
+    /// Zero when not attached to the core runtime.
+    pub core_id: u64,
+    pub exit_kind: AnyoneExitKind,
+    pub exit_value: i32,
+    pub last_error: AnyoneText,
+    pub visible: bool,
+    pub displaced: bool,
+    /// Unix epoch milliseconds.
+    pub created_at: i64,
+    pub last_active_at: i64,
+}
+
+/// Arrays and UTF-8 slices (NULL = absent; non-NULL with length zero = empty)
+/// are owned by the core and only valid until the callback returns.
+#[repr(C)]
+pub struct AnyoneWorkspaceSnapshot {
+    pub projects: *const AnyoneProjectSnapshot,
+    pub project_count: usize,
+    pub profiles: *const AnyoneProfileSnapshot,
+    pub profile_count: usize,
+    pub sessions: *const AnyoneWorkspaceSession,
+    pub session_count: usize,
+    pub running_count: usize,
+    pub has_focused: bool,
+    pub focused: AnyoneUuid,
+    pub app_active: bool,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Default)]
+pub enum AnyoneWorkspaceEventKind {
+    #[default]
+    AnyoneWorkspaceIo = 0,
+    AnyoneWorkspaceUpdated = 1,
+    AnyoneWorkspaceCommand = 2,
+    AnyoneWorkspaceWarning = 3,
+    AnyoneWorkspaceStoreRebuilt = 4,
+    AnyoneWorkspaceDaemonDisconnected = 5,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum AnyoneWorkspaceOutcome {
+    #[default]
+    AnyoneWorkspaceDone = 0,
+    AnyoneWorkspaceProject = 1,
+    AnyoneWorkspaceProfile = 2,
+    AnyoneWorkspaceSessionId = 3,
+}
+
+/// All pointers are valid only for the callback. Inactive fields are zero/NULL.
+#[repr(C)]
+pub struct AnyoneWorkspaceEvent {
+    pub kind: AnyoneWorkspaceEventKind,
+    pub io: *const AnyoneEvent,
+    pub snapshot: *const AnyoneWorkspaceSnapshot,
+    /// Command and warning status/category.
+    pub status: AnyoneStatus,
+    /// Command only. A result can arrive before the enqueuing call returns.
+    pub request: u64,
+    pub outcome: AnyoneWorkspaceOutcome,
+    /// Project or profile ID, according to outcome.
+    pub row_id: i64,
+    /// Session outcome or session-specific warning.
+    pub has_uuid: bool,
+    pub uuid: AnyoneUuid,
+}
+
+/// Opens a workspace and takes the single-instance lock. Blocking; do not
+/// call on main or from a callback. Empty home follows ANYONE_HOME/~/.anyone.
+/// Nonempty paths are absolute. Empty daemon_path disables daemon launching.
+/// A NULL callback is allowed. Callbacks may start before open returns and
+/// run concurrently on the IO and state threads. Copy event data and return
+/// promptly; do not unwind, wait for a worker, or close/free from a callback.
+///
+/// # Safety
+/// out is exclusive writable storage (set to NULL on failure). Lend readable
+/// UTF-8 ranges for the call. Keep callback/context valid on both workers
+/// through close/free (or until open returns on failure).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_open(
+    home: AnyoneText,
+    daemon_path: AnyoneText,
+    callback: Option<
+        unsafe extern "C" fn(ctx: *mut std::ffi::c_void, event: *const AnyoneWorkspaceEvent),
+    >,
+    ctx: *mut std::ffi::c_void,
+    out: *mut *mut AnyoneWorkspace,
+) -> AnyoneStatus {
+    // No workspace escapes until it has opened successfully.
+    boundary(
+        AnyoneStatus::AnyoneSystemError,
+        AssertUnwindSafe(|| {
+            // SAFETY: caller lends both paths and writable storage for this call.
+            unsafe { workspace::open(home, daemon_path, callback, ctx, out) }
+        }),
+    )
+}
+
+/// Disconnects and joins both workers without closing any daemon session.
+/// Repeated close or NULL is OK. Do not call on main. From a workspace
+/// callback returns AnyoneWouldBlock without accessing the handle.
+///
+/// # Safety
+/// Pass a live workspace or NULL. Exclude concurrent uses of the handle and
+/// its borrowed runtime while closing (callbacks may still finish).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_close(ws: *mut AnyoneWorkspace) -> AnyoneStatus {
+    // SAFETY: caller keeps the handle live and excludes concurrent uses.
+    unsafe { workspace::shutdown(ws, false) }
+}
+
+/// Closes if necessary and frees. Do not call on main. NULL is OK. From a
+/// workspace callback returns AnyoneWouldBlock without accessing the handle.
+///
+/// # Safety
+/// Pass NULL or transfer a live handle exactly once (except AnyoneWouldBlock).
+/// Exclude concurrent use, including all uses of the borrowed runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_free(ws: *mut AnyoneWorkspace) -> AnyoneStatus {
+    // SAFETY: caller transfers the handle and excludes concurrent uses.
+    unsafe { workspace::shutdown(ws, true) }
+}
+
+// Control calls below only validate/copy their arguments and enqueue. On
+// success they return a request ID; completion is AnyoneWorkspaceCommand.
+
+/// Queues project discovery and insertion.
+///
+/// # Safety
+/// Pass a live workspace or NULL, writable request output and a readable path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_add_project(
+    ws: *const AnyoneWorkspace,
+    path: AnyoneText,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle, request output and text for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.add_project(workspace::path(path)?)) }
+}
+
+/// Queues project removal.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_remove_project(
+    ws: *const AnyoneWorkspace,
+    id: i64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.remove_project(id)) }
+}
+
+/// Queues session creation. Empty cwd uses the project's root directory.
+///
+/// # Safety
+/// Pass a live workspace or NULL, writable request output and a readable cwd.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_create_session(
+    ws: *const AnyoneWorkspace,
+    project_id: i64,
+    cwd: AnyoneText,
+    profile_id: i64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle, request output and text for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.queue_session(project_id, workspace::path(cwd)?, profile_id)
+        })
+    }
+}
+
+/// Queues focus and on-demand attachment.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_focus(
+    ws: *const AnyoneWorkspace,
+    uuid: AnyoneUuid,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.focus(uuid.into())) }
+}
+
+/// Queues a session visibility change.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_set_visible(
+    ws: *const AnyoneWorkspace,
+    uuid: AnyoneUuid,
+    visible: bool,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.set_visible(uuid.into(), visible)) }
+}
+
+/// Queues an explicit session close (as opposed to disconnecting the App).
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_close_session(
+    ws: *const AnyoneWorkspace,
+    uuid: AnyoneUuid,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.close_session(uuid.into())) }
+}
+
+/// Queues a manual session title update.
+///
+/// # Safety
+/// Pass a live workspace or NULL, writable request output and a readable title.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_rename_session(
+    ws: *const AnyoneWorkspace,
+    uuid: AnyoneUuid,
+    title: AnyoneText,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle, request output and text for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.rename_session(uuid.into(), workspace::text(title)?.into())
+        })
+    }
+}
+
+/// Queues App foreground/background state.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_set_app_active(
+    ws: *const AnyoneWorkspace,
+    active: bool,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.set_app_active(active)) }
 }

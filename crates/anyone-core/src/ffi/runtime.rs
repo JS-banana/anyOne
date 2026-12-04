@@ -132,94 +132,99 @@ impl ForeignCallback {
         let Some(function) = self.function else {
             return;
         };
-        let empty = AnyoneText::borrowed("");
-        let mut payload = AnyoneEvent {
-            kind: match event {
-                io::Event::Dirty => AnyoneEventKind::AnyoneDirty,
-                io::Event::MouseMode(_) => AnyoneEventKind::AnyoneMouseMode,
-                io::Event::Summary(_) => AnyoneEventKind::AnyoneSummary,
-                io::Event::RuntimeFailed => AnyoneEventKind::AnyoneRuntimeFailed,
-                io::Event::DaemonIncompatible => AnyoneEventKind::AnyoneDaemonVersionMismatch,
-                io::Event::Sessions(_) => AnyoneEventKind::AnyoneSessions,
-                io::Event::Detached => AnyoneEventKind::AnyoneDetached,
-            },
-            id,
-            has_program_status: false,
-            program_state: 0,
-            program_kind: 0,
-            progress: -1,
-            app: empty,
-            message: empty,
-            title: empty,
-            bells: 0,
-            has_notification: false,
-            notification_title: empty,
-            notification_body: empty,
-            has_clipboard: false,
-            clipboard: empty,
-            exit_kind: AnyoneExitKind::AnyoneNoExit,
-            exit_value: 0,
-            dropped_replies: 0,
-            ignored_status: 0,
-            dropped_clipboard: 0,
-            vt_callback_panicked: false,
-            io_error: false,
-            mouse_reporting: false,
-            mouse_motion: false,
-            sessions_status: AnyoneStatus::AnyoneOk,
-            sessions: ptr::null(),
-            sessions_count: 0,
-        };
-        let sessions;
-        if let io::Event::Sessions(result) = event {
-            match result {
-                Ok(items) if !items.is_empty() => {
-                    sessions = items
-                        .iter()
-                        .map(AnyoneSessionInfo::from)
-                        .collect::<Vec<_>>();
-                    payload.sessions = sessions.as_ptr();
-                    payload.sessions_count = sessions.len();
-                }
-                Ok(_) => (),
-                Err(error) => payload.sessions_status = error.into(),
-            }
-        }
-        if let io::Event::Summary(summary) = event {
-            if let Some(status) = &summary.status {
-                payload.has_program_status = true;
-                payload.program_state = status.state;
-                payload.program_kind = status.kind;
-                payload.progress = status.progress;
-                payload.app = AnyoneText::borrowed(&status.app);
-                payload.message = AnyoneText::borrowed(&status.message);
-            }
-            payload.title = AnyoneText::borrowed(&summary.title);
-            payload.bells = summary.bells;
-            if let Some(notification) = &summary.notification {
-                payload.has_notification = true;
-                payload.notification_title = AnyoneText::borrowed(&notification.title);
-                payload.notification_body = AnyoneText::borrowed(&notification.body);
-            }
-            if let Some(clipboard) = &summary.clipboard {
-                payload.has_clipboard = true;
-                payload.clipboard = AnyoneText::borrowed(clipboard);
-            }
-            (payload.exit_kind, payload.exit_value) = exit_fields(summary.exit);
-            payload.dropped_replies = summary.dropped_replies;
-            payload.ignored_status = summary.ignored_status;
-            payload.dropped_clipboard = summary.dropped_clipboard;
-            payload.vt_callback_panicked = summary.callback_panicked;
-            payload.io_error = summary.io_error;
-        }
-        if let io::Event::MouseMode(mode) = event {
-            payload.mouse_reporting = mode.reporting;
-            payload.mouse_motion = mode.motion;
-        }
-        // SAFETY: caller provided the callback/context and each event borrow
-        // (including strings) lives for the duration of this synchronous call.
-        unsafe { function(self.ctx, &payload) };
+        with_io_event(id, event, |payload| {
+            // SAFETY: caller keeps the callback and ctx alive on the IO thread.
+            unsafe { function(self.ctx, payload) };
+        });
     }
+}
+
+pub(super) fn with_io_event(id: u64, event: io::Event<'_>, emit: impl FnOnce(&AnyoneEvent)) {
+    let empty = AnyoneText::borrowed("");
+    let mut payload = AnyoneEvent {
+        kind: match event {
+            io::Event::Dirty => AnyoneEventKind::AnyoneDirty,
+            io::Event::MouseMode(_) => AnyoneEventKind::AnyoneMouseMode,
+            io::Event::Summary(_) => AnyoneEventKind::AnyoneSummary,
+            io::Event::RuntimeFailed => AnyoneEventKind::AnyoneRuntimeFailed,
+            io::Event::DaemonIncompatible => AnyoneEventKind::AnyoneDaemonVersionMismatch,
+            io::Event::Sessions(_) => AnyoneEventKind::AnyoneSessions,
+            io::Event::Detached => AnyoneEventKind::AnyoneDetached,
+        },
+        id,
+        has_program_status: false,
+        program_state: 0,
+        program_kind: 0,
+        progress: -1,
+        app: empty,
+        message: empty,
+        title: empty,
+        bells: 0,
+        has_notification: false,
+        notification_title: empty,
+        notification_body: empty,
+        has_clipboard: false,
+        clipboard: empty,
+        exit_kind: AnyoneExitKind::AnyoneNoExit,
+        exit_value: 0,
+        dropped_replies: 0,
+        ignored_status: 0,
+        dropped_clipboard: 0,
+        vt_callback_panicked: false,
+        io_error: false,
+        mouse_reporting: false,
+        mouse_motion: false,
+        sessions_status: AnyoneStatus::AnyoneOk,
+        sessions: ptr::null(),
+        sessions_count: 0,
+    };
+    let sessions;
+    if let io::Event::Sessions(result) = event {
+        match result {
+            Ok(items) if !items.is_empty() => {
+                sessions = items
+                    .iter()
+                    .map(AnyoneSessionInfo::from)
+                    .collect::<Vec<_>>();
+                payload.sessions = sessions.as_ptr();
+                payload.sessions_count = sessions.len();
+            }
+            Ok(_) => (),
+            Err(error) => payload.sessions_status = error.into(),
+        }
+    }
+    if let io::Event::Summary(summary) = event {
+        if let Some(status) = &summary.status {
+            payload.has_program_status = true;
+            payload.program_state = status.state;
+            payload.program_kind = status.kind;
+            payload.progress = status.progress;
+            payload.app = AnyoneText::borrowed(&status.app);
+            payload.message = AnyoneText::borrowed(&status.message);
+        }
+        payload.title = AnyoneText::borrowed(&summary.title);
+        payload.bells = summary.bells;
+        if let Some(notification) = &summary.notification {
+            payload.has_notification = true;
+            payload.notification_title = AnyoneText::borrowed(&notification.title);
+            payload.notification_body = AnyoneText::borrowed(&notification.body);
+        }
+        if let Some(clipboard) = &summary.clipboard {
+            payload.has_clipboard = true;
+            payload.clipboard = AnyoneText::borrowed(clipboard);
+        }
+        (payload.exit_kind, payload.exit_value) = exit_fields(summary.exit);
+        payload.dropped_replies = summary.dropped_replies;
+        payload.ignored_status = summary.ignored_status;
+        payload.dropped_clipboard = summary.dropped_clipboard;
+        payload.vt_callback_panicked = summary.callback_panicked;
+        payload.io_error = summary.io_error;
+    }
+    if let io::Event::MouseMode(mode) = event {
+        payload.mouse_reporting = mode.reporting;
+        payload.mouse_motion = mode.motion;
+    }
+    emit(&payload);
 }
 
 /// Creates a worker and returns an owned handle, or NULL on failure. A NULL

@@ -89,6 +89,16 @@ enum AnyoneStatus
   AnyoneUnsafe = 8,
   AnyoneSelectionTooLarge = 9,
   AnyoneDaemonIncompatible = 10,
+  AnyoneAlreadyRunning = 11,
+  AnyoneWorkspaceNotFound = 12,
+  AnyoneProjectInUse = 13,
+  AnyoneNeedsRecovery = 14,
+  AnyoneWorkspaceDetached = 15,
+  AnyoneStoreError = 16,
+  AnyoneLaunchError = 17,
+  AnyoneSpawnUncertain = 18,
+  AnyoneAdoptionUnavailable = 19,
+  AnyoneProcessWatchUnavailable = 20,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;
@@ -96,22 +106,22 @@ typedef enum AnyoneStatus AnyoneStatus;
 typedef uint32_t AnyoneStatus;
 #endif // __STDC_VERSION__ >= 202311L
 
-enum AnyoneRenderResult
+enum AnyoneWorkspaceEventKind
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
 #endif // __STDC_VERSION__ >= 202311L
  {
-  AnyoneUnchanged = 0,
-  AnyoneDrawn = 1,
-  AnyoneBufferTooSmall = 2,
-  AnyoneAtlasFull = 3,
-  AnyoneRenderUnknownSession = 4,
-  AnyoneRenderError = 5,
+  AnyoneWorkspaceIo = 0,
+  AnyoneWorkspaceUpdated = 1,
+  AnyoneWorkspaceCommand = 2,
+  AnyoneWorkspaceWarning = 3,
+  AnyoneWorkspaceStoreRebuilt = 4,
+  AnyoneWorkspaceDaemonDisconnected = 5,
 };
 #if __STDC_VERSION__ >= 202311L
-typedef enum AnyoneRenderResult AnyoneRenderResult;
+typedef enum AnyoneWorkspaceEventKind AnyoneWorkspaceEventKind;
 #else
-typedef uint32_t AnyoneRenderResult;
+typedef uint32_t AnyoneWorkspaceEventKind;
 #endif // __STDC_VERSION__ >= 202311L
 
 enum AnyoneEventKind
@@ -149,15 +159,262 @@ typedef enum AnyoneExitKind AnyoneExitKind;
 typedef uint32_t AnyoneExitKind;
 #endif // __STDC_VERSION__ >= 202311L
 
+enum AnyoneOptionAsAlt
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneAltNone = 0,
+  AnyoneAltBoth = 1,
+  AnyoneAltLeft = 2,
+  AnyoneAltRight = 3,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneOptionAsAlt AnyoneOptionAsAlt;
+#else
+typedef uint32_t AnyoneOptionAsAlt;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyoneLifecycle
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneStarting = 0,
+  AnyoneLive = 1,
+  AnyoneExited = 2,
+  AnyoneDormant = 3,
+  AnyoneClosing = 4,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneLifecycle AnyoneLifecycle;
+#else
+typedef uint32_t AnyoneLifecycle;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyoneWorkspaceOutcome
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneWorkspaceDone = 0,
+  AnyoneWorkspaceProject = 1,
+  AnyoneWorkspaceProfile = 2,
+  AnyoneWorkspaceSessionId = 3,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneWorkspaceOutcome AnyoneWorkspaceOutcome;
+#else
+typedef uint32_t AnyoneWorkspaceOutcome;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyoneRenderResult
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneUnchanged = 0,
+  AnyoneDrawn = 1,
+  AnyoneBufferTooSmall = 2,
+  AnyoneAtlasFull = 3,
+  AnyoneRenderUnknownSession = 4,
+  AnyoneRenderError = 5,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneRenderResult AnyoneRenderResult;
+#else
+typedef uint32_t AnyoneRenderResult;
+#endif // __STDC_VERSION__ >= 202311L
+
 /**
  * Opaque runtime. Only use a live handle returned by anyone_runtime_new.
  */
 typedef struct AnyoneRuntime AnyoneRuntime;
 
+/**
+ * Owned workspace. Use only a handle from anyone_workspace_open.
+ */
+typedef struct AnyoneWorkspace AnyoneWorkspace;
+
 typedef struct {
   const uint8_t *ptr;
   size_t len;
 } AnyoneText;
+
+typedef struct {
+  /**
+   * Lowercase ASCII UUID; not NUL terminated.
+   */
+  uint8_t uuid[36];
+  int32_t pid;
+  uint16_t cols;
+  uint16_t rows;
+  uint64_t head;
+  uint64_t tail;
+  AnyoneExitKind exit_kind;
+  int32_t exit_value;
+  bool group_alive;
+} AnyoneSessionInfo;
+
+typedef struct {
+  AnyoneEventKind kind;
+  /**
+   * Zero for a runtime-wide event; otherwise the session ID.
+   */
+  uint64_t id;
+  /**
+   * Summary fields (through io_error). Texts are borrowed for this callback.
+   */
+  bool has_program_status;
+  /**
+   * 0 idle, 1 working, 2 done, 3 blocked, 4 error (when status is present).
+   */
+  uint32_t program_state;
+  /**
+   * 0 none, 1 permission, 2 question, 3 auth.
+   */
+  uint32_t program_kind;
+  /**
+   * -1 if absent, otherwise percentage (0–100).
+   */
+  int8_t progress;
+  AnyoneText app;
+  AnyoneText message;
+  AnyoneText title;
+  uint32_t bells;
+  bool has_notification;
+  AnyoneText notification_title;
+  AnyoneText notification_body;
+  bool has_clipboard;
+  AnyoneText clipboard;
+  AnyoneExitKind exit_kind;
+  /**
+   * An exit code or signal number, according to exit_kind.
+   */
+  int32_t exit_value;
+  /**
+   * Cumulative diagnostic counters and flag.
+   */
+  uint64_t dropped_replies;
+  uint64_t ignored_status;
+  uint64_t dropped_clipboard;
+  bool vt_callback_panicked;
+  /**
+   * The session's transport failed; its last screen remains available.
+   */
+  bool io_error;
+  /**
+   * Only for AnyoneMouseMode: button reporting is active.
+   */
+  bool mouse_reporting;
+  /**
+   * Only for AnyoneMouseMode: also track motion without a pressed button.
+   */
+  bool mouse_motion;
+  /**
+   * Only for AnyoneSessions: status and array borrowed during the callback.
+   */
+  AnyoneStatus sessions_status;
+  const AnyoneSessionInfo *sessions;
+  size_t sessions_count;
+} AnyoneEvent;
+
+typedef struct {
+  int64_t id;
+  AnyoneText name;
+  AnyoneText root;
+} AnyoneProjectSnapshot;
+
+typedef struct {
+  int64_t id;
+  AnyoneText agent_kind;
+  AnyoneText name;
+  AnyoneText model;
+  AnyoneText effort;
+  AnyoneOptionAsAlt option_as_alt;
+  bool is_default;
+} AnyoneProfileSnapshot;
+
+/**
+ * UUID in standard byte order (e.g. Swift UUID.uuid), not ASCII.
+ */
+typedef struct {
+  uint8_t bytes[16];
+} AnyoneUuid;
+
+typedef struct {
+  AnyoneUuid uuid;
+  int64_t project_id;
+  AnyoneText cwd;
+  AnyoneText agent_kind;
+  /**
+   * Zero when no profile is associated.
+   */
+  int64_t profile_id;
+  AnyoneText model;
+  AnyoneText effort;
+  AnyoneOptionAsAlt option_as_alt;
+  AnyoneText title;
+  AnyoneLifecycle lifecycle;
+  /**
+   * Zero when not attached to the core runtime.
+   */
+  uint64_t core_id;
+  AnyoneExitKind exit_kind;
+  int32_t exit_value;
+  AnyoneText last_error;
+  bool visible;
+  bool displaced;
+  /**
+   * Unix epoch milliseconds.
+   */
+  int64_t created_at;
+  int64_t last_active_at;
+} AnyoneWorkspaceSession;
+
+/**
+ * Arrays and UTF-8 slices (NULL = absent; non-NULL with length zero = empty)
+ * are owned by the core and only valid until the callback returns.
+ */
+typedef struct {
+  const AnyoneProjectSnapshot *projects;
+  size_t project_count;
+  const AnyoneProfileSnapshot *profiles;
+  size_t profile_count;
+  const AnyoneWorkspaceSession *sessions;
+  size_t session_count;
+  size_t running_count;
+  bool has_focused;
+  AnyoneUuid focused;
+  bool app_active;
+} AnyoneWorkspaceSnapshot;
+
+/**
+ * All pointers are valid only for the callback. Inactive fields are zero/NULL.
+ */
+typedef struct {
+  AnyoneWorkspaceEventKind kind;
+  const AnyoneEvent *io;
+  const AnyoneWorkspaceSnapshot *snapshot;
+  /**
+   * Command and warning status/category.
+   */
+  AnyoneStatus status;
+  /**
+   * Command only. A result can arrive before the enqueuing call returns.
+   */
+  uint64_t request;
+  AnyoneWorkspaceOutcome outcome;
+  /**
+   * Project or profile ID, according to outcome.
+   */
+  int64_t row_id;
+  /**
+   * Session outcome or session-specific warning.
+   */
+  bool has_uuid;
+  AnyoneUuid uuid;
+} AnyoneWorkspaceEvent;
 
 typedef struct {
   AnyoneText version;
@@ -292,84 +549,6 @@ typedef struct {
 
 typedef struct {
   /**
-   * Lowercase ASCII UUID; not NUL terminated.
-   */
-  uint8_t uuid[36];
-  int32_t pid;
-  uint16_t cols;
-  uint16_t rows;
-  uint64_t head;
-  uint64_t tail;
-  AnyoneExitKind exit_kind;
-  int32_t exit_value;
-  bool group_alive;
-} AnyoneSessionInfo;
-
-typedef struct {
-  AnyoneEventKind kind;
-  /**
-   * Zero for a runtime-wide event; otherwise the session ID.
-   */
-  uint64_t id;
-  /**
-   * Summary fields (through io_error). Texts are borrowed for this callback.
-   */
-  bool has_program_status;
-  /**
-   * 0 idle, 1 working, 2 done, 3 blocked, 4 error (when status is present).
-   */
-  uint32_t program_state;
-  /**
-   * 0 none, 1 permission, 2 question, 3 auth.
-   */
-  uint32_t program_kind;
-  /**
-   * -1 if absent, otherwise percentage (0–100).
-   */
-  int8_t progress;
-  AnyoneText app;
-  AnyoneText message;
-  AnyoneText title;
-  uint32_t bells;
-  bool has_notification;
-  AnyoneText notification_title;
-  AnyoneText notification_body;
-  bool has_clipboard;
-  AnyoneText clipboard;
-  AnyoneExitKind exit_kind;
-  /**
-   * An exit code or signal number, according to exit_kind.
-   */
-  int32_t exit_value;
-  /**
-   * Cumulative diagnostic counters and flag.
-   */
-  uint64_t dropped_replies;
-  uint64_t ignored_status;
-  uint64_t dropped_clipboard;
-  bool vt_callback_panicked;
-  /**
-   * The session's transport failed; its last screen remains available.
-   */
-  bool io_error;
-  /**
-   * Only for AnyoneMouseMode: button reporting is active.
-   */
-  bool mouse_reporting;
-  /**
-   * Only for AnyoneMouseMode: also track motion without a pressed button.
-   */
-  bool mouse_motion;
-  /**
-   * Only for AnyoneSessions: status and array borrowed during the callback.
-   */
-  AnyoneStatus sessions_status;
-  const AnyoneSessionInfo *sessions;
-  size_t sessions_count;
-} AnyoneEvent;
-
-typedef struct {
-  /**
    * Zero on failure.
    */
   uint64_t id;
@@ -405,6 +584,128 @@ typedef struct {
    */
   size_t capacity;
 } AnyoneScreenText;
+
+/**
+ * Opens a workspace and takes the single-instance lock. Blocking; do not
+ * call on main or from a callback. Empty home follows ANYONE_HOME/~/.anyone.
+ * Nonempty paths are absolute. Empty daemon_path disables daemon launching.
+ * A NULL callback is allowed. Callbacks may start before open returns and
+ * run concurrently on the IO and state threads. Copy event data and return
+ * promptly; do not unwind, wait for a worker, or close/free from a callback.
+ *
+ * # Safety
+ * out is exclusive writable storage (set to NULL on failure). Lend readable
+ * UTF-8 ranges for the call. Keep callback/context valid on both workers
+ * through close/free (or until open returns on failure).
+ */
+AnyoneStatus anyone_workspace_open(AnyoneText home,
+                                   AnyoneText daemon_path,
+                                   void (*callback)(void *ctx, const AnyoneWorkspaceEvent *event),
+                                   void *ctx,
+                                   AnyoneWorkspace **out);
+
+/**
+ * Disconnects and joins both workers without closing any daemon session.
+ * Repeated close or NULL is OK. Do not call on main. From a workspace
+ * callback returns AnyoneWouldBlock without accessing the handle.
+ *
+ * # Safety
+ * Pass a live workspace or NULL. Exclude concurrent uses of the handle and
+ * its borrowed runtime while closing (callbacks may still finish).
+ */
+AnyoneStatus anyone_workspace_close(AnyoneWorkspace *ws);
+
+/**
+ * Closes if necessary and frees. Do not call on main. NULL is OK. From a
+ * workspace callback returns AnyoneWouldBlock without accessing the handle.
+ *
+ * # Safety
+ * Pass NULL or transfer a live handle exactly once (except AnyoneWouldBlock).
+ * Exclude concurrent use, including all uses of the borrowed runtime.
+ */
+AnyoneStatus anyone_workspace_free(AnyoneWorkspace *ws);
+
+/**
+ * Queues project discovery and insertion.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, writable request output and a readable path.
+ */
+AnyoneStatus anyone_workspace_add_project(const AnyoneWorkspace *ws,
+                                          AnyoneText path,
+                                          uint64_t *request);
+
+/**
+ * Queues project removal.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_remove_project(const AnyoneWorkspace *ws,
+                                             int64_t id,
+                                             uint64_t *request);
+
+/**
+ * Queues session creation. Empty cwd uses the project's root directory.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, writable request output and a readable cwd.
+ */
+AnyoneStatus anyone_workspace_create_session(const AnyoneWorkspace *ws,
+                                             int64_t project_id,
+                                             AnyoneText cwd,
+                                             int64_t profile_id,
+                                             uint64_t *request);
+
+/**
+ * Queues focus and on-demand attachment.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_focus(const AnyoneWorkspace *ws, AnyoneUuid uuid, uint64_t *request);
+
+/**
+ * Queues a session visibility change.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_visible(const AnyoneWorkspace *ws,
+                                          AnyoneUuid uuid,
+                                          bool visible,
+                                          uint64_t *request);
+
+/**
+ * Queues an explicit session close (as opposed to disconnecting the App).
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_close_session(const AnyoneWorkspace *ws,
+                                            AnyoneUuid uuid,
+                                            uint64_t *request);
+
+/**
+ * Queues a manual session title update.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, writable request output and a readable title.
+ */
+AnyoneStatus anyone_workspace_rename_session(const AnyoneWorkspace *ws,
+                                             AnyoneUuid uuid,
+                                             AnyoneText title,
+                                             uint64_t *request);
+
+/**
+ * Queues App foreground/background state.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_app_active(const AnyoneWorkspace *ws,
+                                             bool active,
+                                             uint64_t *request);
 
 /**
  * Statically borrowed UTF-8; do not free.
