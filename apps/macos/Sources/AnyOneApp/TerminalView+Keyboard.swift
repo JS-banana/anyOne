@@ -106,13 +106,14 @@ extension TerminalView {
   func handleKeyDown(_ event: NSEvent, interpret: (NSEvent) -> Void) {
     guard acceptsWrites, !event.modifierFlags.contains(.command) else { return }
     let hasPreedit = hasMarkedText()
+    let mapsToAlt = TerminalKey.optionMapsToAlt(event, policy: optionAsAlt)
     // With no composition to protect, an Alt shortcut must not become a
     // plain letter or punctuation event in the current input method.
-    if event.modifierFlags.contains(.option), !hasPreedit {
-      forwardKeyDown(event)
+    if mapsToAlt, !hasPreedit {
+      forwardKeyDown(event, mapsToAlt: true)
       return
     }
-    let translated = TerminalKey.interpretingOptionAsAlt(event)
+    let translated = TerminalKey.interpretingOptionAsAlt(event, mapsToAlt: mapsToAlt)
     interpreting = KeyInterpretation(usedMarkedText: hasPreedit)
     interpret(translated)
     guard let result = interpreting else { return }
@@ -125,14 +126,16 @@ extension TerminalView {
       if !inserted.isEmpty { sendInput(.text(inserted)) }
       return
     }
-    forwardKeyDown(event, insertedText: inserted.isEmpty ? nil : inserted)
+    forwardKeyDown(event, insertedText: inserted.isEmpty ? nil : inserted, mapsToAlt: mapsToAlt)
   }
 
-  private func forwardKeyDown(_ event: NSEvent, insertedText: String? = nil) {
+  private func forwardKeyDown(
+    _ event: NSEvent, insertedText: String? = nil, mapsToAlt: Bool
+  ) {
     // A repeat after focus/composition changes can be the first event we see.
     let repeated = event.isARepeat && pressedKeys[event.keyCode] != nil
     let action = repeated ? UInt32(ANYONE_KEY_REPEAT) : UInt32(ANYONE_KEY_PRESS)
-    let key = TerminalKey(event, action: action, insertedText: insertedText)
+    let key = TerminalKey(event, action: action, insertedText: insertedText, optionAsAlt: mapsToAlt)
     if !repeated { pressedKeys[key.keyCode] = key }
     sendInput(.key(key))
   }

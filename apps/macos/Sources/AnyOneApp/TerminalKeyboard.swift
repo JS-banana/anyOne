@@ -21,7 +21,8 @@ extension TerminalKey {
   private static let rightOption = NSEvent.ModifierFlags(rawValue: 0x40)
 
   init(
-    _ event: NSEvent, action: UInt32, insertedText: String? = nil, composing: Bool = false
+    _ event: NSEvent, action: UInt32, insertedText: String? = nil, composing: Bool = false,
+    optionAsAlt: Bool = true
   ) {
     self.action = action
     keyCode = event.keyCode
@@ -36,6 +37,8 @@ extension TerminalKey {
       let layout = event.characters(byApplyingModifiers: flags.intersection([.shift, .capsLock]))
       if let insertedText, Self.isPrintable(insertedText) {
         text = insertedText
+      } else if flags.contains(.option), !optionAsAlt {
+        text = Self.printable(event.characters ?? "")
       } else {
         text = Self.printable(layout ?? ignored)
       }
@@ -49,9 +52,8 @@ extension TerminalKey {
     if flags.contains(.control) { mods |= UInt16(ANYONE_MOD_CONTROL) }
     if flags.contains(.option) {
       mods |= UInt16(ANYONE_MOD_OPTION)
-      if flags.contains(Self.rightOption) && !flags.contains(Self.leftOption) {
-        mods |= UInt16(ANYONE_MOD_RIGHT_OPTION)
-      }
+      if flags.contains(Self.rightOption) { mods |= UInt16(ANYONE_MOD_RIGHT_OPTION) }
+      if flags.contains(Self.leftOption) { mods |= UInt16(ANYONE_MOD_LEFT_OPTION) }
     }
     if flags.contains(.command) { mods |= UInt16(ANYONE_MOD_COMMAND) }
     if flags.contains(.capsLock) { mods |= UInt16(ANYONE_MOD_CAPS_LOCK) }
@@ -75,8 +77,12 @@ extension TerminalKey {
 
   private static func printable(_ text: String) -> String { isPrintable(text) ? text : "" }
 
-  static func interpretingOptionAsAlt(_ event: NSEvent) -> NSEvent {
-    guard event.modifierFlags.contains(.option) else { return event }
+  static func optionMapsToAlt(_ event: NSEvent, policy: UInt32) -> Bool {
+    anyone_option_maps_to_alt(policy, encodeModifiers(event.modifierFlags))
+  }
+
+  static func interpretingOptionAsAlt(_ event: NSEvent, mapsToAlt: Bool) -> NSEvent {
+    guard mapsToAlt else { return event }
     let flags = event.modifierFlags.subtracting([.option, leftOption, rightOption])
     let ignored = event.charactersIgnoringModifiers ?? ""
     return NSEvent.keyEvent(

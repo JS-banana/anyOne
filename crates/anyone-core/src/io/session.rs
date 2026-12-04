@@ -63,6 +63,7 @@ pub(super) struct Session {
     pub(super) screen: Screen,
     pub(super) write_closed: bool,
     pub(super) visible: bool,
+    pub(super) option_as_alt: super::AnyoneOptionAsAlt,
     mouse_mode: MouseMode,
     published_mouse_mode: MouseMode,
     pub(super) dirty_due: Option<Instant>,
@@ -92,6 +93,7 @@ impl Session {
             screen,
             write_closed: remote.is_none(),
             visible: false,
+            option_as_alt: super::AnyoneOptionAsAlt::default(),
             mouse_mode: MouseMode::default(),
             published_mouse_mode: MouseMode::default(),
             dirty_due: None,
@@ -388,6 +390,7 @@ impl Session {
         fresh.summary.dropped_clipboard = self.summary.dropped_clipboard;
         fresh.summary.callback_panicked = self.summary.callback_panicked;
         fresh.last_restore_check = self.last_restore_check;
+        fresh.option_as_alt = self.option_as_alt;
         fresh.last_restore = std::mem::take(&mut self.last_restore);
         fresh.restore_oversized = self.restore_oversized;
         *self = fresh;

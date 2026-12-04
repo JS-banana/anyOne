@@ -45,10 +45,13 @@ const REDRAW_DELAY: Duration = Duration::from_millis(25);
 // Like fire-and-forget ID 0, but reserved for Restore so its errors can be counted.
 const RESTORE_REQUEST: u32 = 2;
 
+use crate::ffi::AnyoneOptionAsAlt;
+
 struct PendingSpawn {
     uuid: Uuid,
     screen: Screen,
     size: Size,
+    option_as_alt: AnyoneOptionAsAlt,
     reply: SpawnReply,
 }
 
@@ -58,7 +61,11 @@ struct PendingAttach {
 }
 
 enum AttachKind {
-    New { target: Size, reply: AttachReply },
+    New {
+        target: Size,
+        option_as_alt: AnyoneOptionAsAlt,
+        reply: AttachReply,
+    },
     Recover(u64),
 }
 
@@ -156,7 +163,7 @@ impl<'a> Driver<'a> {
             Some(home) => home.clone(),
             None => env::home().map_err(|_| Error::System)?,
         };
-        let ResolvedSpawn { uuid, env } = match resolved {
+        let ResolvedSpawn { uuid, env, .. } = match resolved {
             Some(resolved) => resolved,
             None => {
                 let uuid = new_uuid()?;
@@ -164,6 +171,7 @@ impl<'a> Driver<'a> {
                 ResolvedSpawn {
                     uuid,
                     env: env::launch_environment(&home, text),
+                    option_as_alt: AnyoneOptionAsAlt::default(),
                 }
             }
         };
@@ -258,6 +266,9 @@ impl<'a> Driver<'a> {
             return;
         }
         let size = spec.size;
+        let option_as_alt = resolved
+            .as_ref()
+            .map_or_else(AnyoneOptionAsAlt::default, |r| r.option_as_alt);
         match self.prepare_spawn(spec, resolved) {
             Ok((id, uuid, screen, frame)) => {
                 self.incompatible = false;
@@ -267,6 +278,7 @@ impl<'a> Driver<'a> {
                         uuid,
                         screen,
                         size,
+                        option_as_alt,
                         reply,
                     },
                 );
@@ -285,7 +297,14 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn attach(&mut self, uuid: Uuid, target: Size, reply: AttachReply, callback: &Callback) {
+    fn attach(
+        &mut self,
+        uuid: Uuid,
+        target: Size,
+        option_as_alt: AnyoneOptionAsAlt,
+        reply: AttachReply,
+        callback: &Callback,
+    ) {
         let result = (|| {
             // The daemon does not send Detached when this same socket attaches
             // again. Keep one local handle per attachment.
@@ -303,7 +322,11 @@ impl<'a> Driver<'a> {
                     request_id,
                     PendingAttach {
                         uuid,
-                        kind: AttachKind::New { target, reply },
+                        kind: AttachKind::New {
+                            target,
+                            option_as_alt,
+                            reply,
+                        },
                     },
                 );
                 self.control(Request::Attach {
@@ -341,10 +364,16 @@ impl<'a> Driver<'a> {
                 return Err(Error::System);
             }
             let (id, mut new) = match &pending.kind {
-                AttachKind::New { target, .. } => {
+                AttachKind::New {
+                    target,
+                    option_as_alt,
+                    ..
+                } => {
                     let mut terminal = Self::terminal(size)?;
                     terminal.render_paused = true;
-                    let session = Session::new(Some(uuid), Arc::new(Mutex::new(terminal)), *target);
+                    let mut session =
+                        Session::new(Some(uuid), Arc::new(Mutex::new(terminal)), *target);
+                    session.option_as_alt = *option_as_alt;
                     (u64::from(request_id), Some(session))
                 }
                 AttachKind::Recover(id) => {
@@ -621,7 +650,9 @@ impl<'a> Driver<'a> {
                 if let Some(pending) = self.spawning.remove(&request_id) {
                     let id = u64::from(request_id);
                     if uuid == pending.uuid && pid > 1 {
-                        self.register(id, Session::new(Some(uuid), pending.screen, pending.size));
+                        let mut session = Session::new(Some(uuid), pending.screen, pending.size);
+                        session.option_as_alt = pending.option_as_alt;
+                        self.register(id, session);
                         self.remote.insert(uuid, id);
                         let _ = pending.reply.send(Ok(Spawned {
                             id,
@@ -1042,7 +1073,7 @@ impl<'a> Driver<'a> {
                     Input::Key(key) => self
                         .keys
                         .as_mut()
-                        .and_then(|encoder| encoder.key(&terminal, &key)),
+                        .and_then(|encoder| encoder.key(&terminal, &key, s.option_as_alt)),
                     Input::Text(text) => Some(
                         self.keys
                             .as_mut()
@@ -1118,7 +1149,9 @@ impl<'a> Driver<'a> {
         match cmd {
             Command::Spawn(spec, resolved, reply) => self.spawn(spec, resolved, reply, callback),
             Command::ListSessions => self.list_sessions(callback),
-            Command::Attach(uuid, size, reply) => self.attach(uuid, size, reply, callback),
+            Command::Attach(uuid, size, option, reply) => {
+                self.attach(uuid, size, option, reply, callback)
+            }
             Command::Replay(bytes, size, reply) => {
                 let _ = reply.send(self.replay(bytes, size));
             }

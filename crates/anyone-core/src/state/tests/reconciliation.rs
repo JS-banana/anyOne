@@ -42,6 +42,7 @@ fn startup_binds_fingerprint_for_a_spawned_but_uncommitted_start() {
                 ignored_env: Vec::new(),
             },
             SIZE,
+            Default::default(),
         )
         .unwrap();
     let started = crate::observe::start_time(spawned.pid).unwrap().unwrap();

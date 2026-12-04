@@ -47,9 +47,11 @@
 #define ANYONE_MOD_CAPS_LOCK (1 << 4)
 
 /**
- * Active Option side: right if set, left if clear. Ignored without Option.
+ * Device sides; both may be set. An unsided Option falls back to left.
  */
 #define ANYONE_MOD_RIGHT_OPTION (1 << 8)
+
+#define ANYONE_MOD_LEFT_OPTION (1 << 9)
 
 #define ANYONE_CELL_BOLD (1 << 0)
 
@@ -781,6 +783,12 @@ AnyoneStatus anyone_session_scroll(const AnyoneRuntime *rt,
  * Pass a live runtime or NULL.
  */
 AnyoneStatus anyone_session_select_all(const AnyoneRuntime *rt, uint64_t id);
+
+/**
+ * Pure policy check shared by the VT encoder and the host's IME routing.
+ * option_as_alt is an AnyoneOptionAsAlt value; unknown values don't map to Alt.
+ */
+bool anyone_option_maps_to_alt(uint32_t option_as_alt, uint16_t modifiers);
 
 /**
  * Queues a key for encoding on the IO thread using its current VT modes.

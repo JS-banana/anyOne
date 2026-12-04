@@ -1,7 +1,7 @@
 //! Public runtime operations and the worker's command mailbox.
 use super::{Driver, kqueue::Queue};
 use crate::{
-    ffi::{ANYONE_MOUSE_MOTION, AnyoneMouseEvent},
+    ffi::{ANYONE_MOUSE_MOTION, AnyoneMouseEvent, AnyoneOptionAsAlt},
     vt::{
         AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, Atlas, Notification, ProgramStatus,
         SelectionError, Terminal,
@@ -80,6 +80,7 @@ pub(crate) struct Spawned {
 pub(super) struct ResolvedSpawn {
     pub uuid: Uuid,
     pub env: Vec<(OsString, OsString)>,
+    pub option_as_alt: AnyoneOptionAsAlt,
 }
 
 #[derive(Clone, Default)]
@@ -154,7 +155,7 @@ pub(super) struct RestoreQueued {
 pub(super) enum Command {
     Spawn(Spawn, Option<ResolvedSpawn>, SpawnReply),
     ListSessions,
-    Attach(Uuid, Size, AttachReply),
+    Attach(Uuid, Size, AnyoneOptionAsAlt, AttachReply),
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
     Write(u64, Vec<u8>),
     Input(u64, Input),
@@ -318,6 +319,7 @@ impl Runtime {
         uuid: Uuid,
         spec: crate::agents::LaunchSpec,
         size: Size,
+        option_as_alt: AnyoneOptionAsAlt,
     ) -> Result<Spawned, SpawnError> {
         self.spawn_inner(
             Spawn {
@@ -328,6 +330,7 @@ impl Runtime {
             Some(ResolvedSpawn {
                 uuid,
                 env: spec.env,
+                option_as_alt,
             }),
         )
     }
@@ -372,6 +375,15 @@ impl Runtime {
     }
 
     pub(crate) fn attach(&self, uuid: Uuid, size: Size) -> Result<u64, Error> {
+        self.attach_with_option(uuid, size, AnyoneOptionAsAlt::default())
+    }
+
+    pub(crate) fn attach_with_option(
+        &self,
+        uuid: Uuid,
+        size: Size,
+        option: AnyoneOptionAsAlt,
+    ) -> Result<u64, Error> {
         // SAFETY: pthread_main_np just inspects the calling thread on Darwin.
         if self.on_worker() || unsafe { libc::pthread_main_np() } != 0 {
             return Err(Error::WouldBlock);
@@ -381,7 +393,9 @@ impl Runtime {
         }
         let (send, recv) = mpsc::sync_channel(1);
         self.submit(|inbox| {
-            inbox.commands.push_back(Command::Attach(uuid, size, send));
+            inbox
+                .commands
+                .push_back(Command::Attach(uuid, size, option, send));
             Ok(())
         })?;
         recv.recv().map_err(|_| Error::Stopped)?

@@ -424,9 +424,10 @@ impl State {
                 hydrated.for_session(&s.row.id),
             )
         });
+        let option = s.row.launch.option_as_alt.as_str().into();
         let spawned = match spec.map_err(Error::Launch).and_then(|spec| {
             self.runtime
-                .spawn_resolved(uuid, spec, INITIAL_SIZE)
+                .spawn_resolved(uuid, spec, INITIAL_SIZE, option)
                 .map_err(|error| match error {
                     io::SpawnError::Runtime(error) => Error::Runtime(error),
                     io::SpawnError::Uncertain => Error::SpawnUncertain,
@@ -539,7 +540,8 @@ impl State {
         }
         if s.core_id.is_none() && matches!(s.lifecycle(), Lifecycle::Live | Lifecycle::Exited) {
             if let Some(size) = s.remote {
-                let id = match self.runtime.attach(s.uuid, size) {
+                let option = s.row.launch.option_as_alt.as_str().into();
+                let id = match self.runtime.attach_with_option(s.uuid, size, option) {
                     Ok(id) => id,
                     Err(error) => {
                         if matches!(error, RuntimeError::Unknown | RuntimeError::NotRunning) {

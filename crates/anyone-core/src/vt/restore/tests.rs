@@ -54,13 +54,13 @@ fn compare_keys(src: &Terminal, dst: &Terminal) {
             unmodified: unmodified.into(),
             composing: false,
         };
-        let before = keys.key(src, &key).unwrap();
+        let before = keys.key(src, &key, Default::default()).unwrap();
         assert!(
             !before.is_empty(),
             "key {code:#x}, mods {mods} encoded no bytes"
         );
         assert_eq!(
-            keys.key(dst, &key).unwrap(),
+            keys.key(dst, &key, Default::default()).unwrap(),
             before,
             "key {code:#x}, mods {mods}"
         );

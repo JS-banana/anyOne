@@ -71,7 +71,7 @@ struct TerminalInputTests {
       }
     }
     let optionShift = try key(5, "˝", ignoring: "G", modifiers: [.shift, .option, right])
-    let translated = TerminalKey.interpretingOptionAsAlt(optionShift)
+    let translated = TerminalKey.interpretingOptionAsAlt(optionShift, mapsToAlt: true)
     #expect(translated.modifierFlags == .shift)
     #expect(translated.keyCode == 5)
     #expect(translated.characters == "G")

@@ -1,4 +1,5 @@
 import AppKit
+import CAnyoneCore
 import QuartzCore
 import os
 
@@ -31,6 +32,7 @@ final class TerminalView: NSView {
   }
   var interpreting: KeyInterpretation?
   var pressedKeys: [UInt16: TerminalKey] = [:]
+  var optionAsAlt = UInt32(AnyoneAltBoth.rawValue)
   var marked = NSAttributedString(string: "")
   var markedSelection = NSRange(location: 0, length: 0)
   let preedit = TerminalPreedit(frame: .zero)

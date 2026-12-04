@@ -37,6 +37,7 @@ fn disappearing_orphan_cwd_retries_boundedly_then_closes_the_exit_ring() {
                 ignored_env: Vec::new(),
             },
             GRID,
+            Default::default(),
         )
         .unwrap();
     let remotes = || super::super::tests::remote_list(daemon.home.path());
