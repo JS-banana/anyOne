@@ -724,8 +724,16 @@ impl<'a> Driver<'a> {
             } => self.output(uuid, offset, &bytes, callback),
             Message::InputFlushed { uuid, bytes } => {
                 if let Some(socket) = &mut self.socket {
-                    let released = socket.acknowledge_input(uuid, bytes as usize);
+                    let (released, user_written) = socket.acknowledge_input(uuid, bytes as usize);
                     self.release_input(uuid, released);
+                    if user_written
+                        && let Some(session) = self
+                            .remote
+                            .get(&uuid)
+                            .and_then(|id| self.sessions.get_mut(id))
+                    {
+                        session.user_input();
+                    }
                 }
             }
             Message::Lagged { uuid, at } => self.lagged(uuid, at),
@@ -1254,12 +1262,9 @@ fn queue_control(socket: &mut Option<Socket>, request: Request) {
     }
 }
 
-fn queue_input(socket: &mut Option<Socket>, session: &mut Session, bytes: Vec<u8>, user: bool) {
+fn queue_input(socket: &mut Option<Socket>, session: &Session, bytes: Vec<u8>, user: bool) {
     if let (Some(socket), Some(uuid)) = (socket, session.remote) {
-        if user && !bytes.is_empty() {
-            session.user_input();
-        }
-        socket.input(uuid, bytes);
+        socket.input(uuid, bytes, user && !session.summary.has_user_input);
     }
 }
 
