@@ -4,8 +4,10 @@ use crate::protocol::{self, MAX_DATA, MAX_FRAME, Message, OUTPUT_HEADER, Request
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 pub(super) const CONTROL_LIMIT: usize = MAX_FRAME + 4;
+const OUTPUT_INTERVAL: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Handshake {
@@ -53,6 +55,29 @@ pub(super) struct Cursor {
     pub uuid: Uuid,
     pub next: u64,
     pub exit_sent: bool,
+    last_output: Option<Instant>,
+}
+
+impl Cursor {
+    fn send_at(&self, session: &Session, now: Instant) -> Option<Instant> {
+        let tail = session.ring.tail();
+        if self.next == tail {
+            return (!self.exit_sent && session.exit.is_some()).then_some(now);
+        }
+        if self.next < session.ring.head()
+            || tail.saturating_sub(self.next) >= (MAX_DATA as u64).min(session.pause_read_at())
+            || session.exit.is_some()
+            || session.is_closing()
+        {
+            return Some(now);
+        }
+        // The leading edge sends immediately; a continuous stream gets at
+        // most one short interval to accumulate more bytes in its ring.
+        Some(
+            self.last_output
+                .map_or(now, |last| now.max(last + OUTPUT_INTERVAL)),
+        )
+    }
 }
 
 pub(super) struct Client {
@@ -102,6 +127,7 @@ impl Client {
             uuid,
             next,
             exit_sent: false,
+            last_output: None,
         });
     }
 
@@ -138,17 +164,31 @@ impl Client {
         !self.control.is_empty()
     }
 
-    pub fn has_send_work(&self, sessions: &BTreeMap<Uuid, Session>) -> bool {
-        !self.control.is_empty()
-            || !self.output.is_empty()
-            || self.cursors.iter().any(|c| {
-                sessions
-                    .get(&c.uuid)
-                    .is_none_or(|s| c.next != s.ring.tail() || (!c.exit_sent && s.exit.is_some()))
-            })
+    pub fn send_at(&self, sessions: &BTreeMap<Uuid, Session>, now: Instant) -> Option<Instant> {
+        if !self.control.is_empty() || !self.output.is_empty() {
+            return Some(now);
+        }
+        let mut next = None;
+        for cursor in &self.cursors {
+            if let Some(due) = sessions
+                .get(&cursor.uuid)
+                .map_or(Some(now), |session| cursor.send_at(session, now))
+            {
+                if due == now {
+                    return Some(now);
+                }
+                next = Some(next.map_or(due, |current: Instant| current.min(due)));
+            }
+        }
+        next
     }
 
-    pub fn send(&mut self, id: usize, sessions: &mut BTreeMap<Uuid, Session>) -> io::Result<()> {
+    pub fn send(
+        &mut self,
+        id: usize,
+        sessions: &mut BTreeMap<Uuid, Session>,
+        now: Instant,
+    ) -> io::Result<()> {
         let mut budget = MAX_DATA + OUTPUT_HEADER;
         while budget > 0 {
             if !self.output.is_empty() {
@@ -174,14 +214,19 @@ impl Client {
                 self.control_bytes -= bytes.len();
                 self.control.pop_front();
                 self.control_pos = 0;
-            } else if !self.stage_next(id, sessions) {
+            } else if !self.stage_next(id, sessions, now) {
                 break;
             }
         }
         Ok(())
     }
 
-    fn stage_next(&mut self, id: usize, sessions: &mut BTreeMap<Uuid, Session>) -> bool {
+    fn stage_next(
+        &mut self,
+        id: usize,
+        sessions: &mut BTreeMap<Uuid, Session>,
+        now: Instant,
+    ) -> bool {
         for _ in 0..self.cursors.len() {
             let Some(mut cursor) = self.cursors.pop_front() else {
                 break;
@@ -190,6 +235,10 @@ impl Client {
                 self.enqueue(Message::Detached { uuid: cursor.uuid });
                 return true;
             };
+            if cursor.send_at(s, now) != Some(now) {
+                self.cursors.push_back(cursor);
+                continue;
+            }
             let ready = if cursor.next != s.ring.tail() {
                 // Defend the wire cursor even if the service-side lag check
                 // did not run for this attachment.
@@ -212,6 +261,7 @@ impl Client {
                     return false;
                 }
                 cursor.next += (a.len() + b.len()) as u64;
+                cursor.last_output = Some(now);
                 crate::bench_stats::OUTPUT.record((a.len() + b.len()) as isize);
                 self.in_flight = Some((cursor.uuid, false));
                 true

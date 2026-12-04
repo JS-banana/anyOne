@@ -254,13 +254,14 @@ impl Server {
                 self.begin_stop(now);
             }
             deadline = self.service_sessions(&mut buf, now);
+            let send_now = Instant::now();
             for (&id, client) in &mut self.clients {
                 // Try newly queued output in this round. Only wait for
                 // EVFILT_WRITE if a previous send left bytes pending.
                 if !client.broken
                     && (!client.watching_write || writes.contains(&id))
-                    && client.has_send_work(&self.sessions)
-                    && client.send(id, &mut self.sessions).is_err()
+                    && client.send_at(&self.sessions, send_now) == Some(send_now)
+                    && client.send(id, &mut self.sessions, send_now).is_err()
                 {
                     client.broken = true;
                 }
@@ -276,7 +277,7 @@ impl Server {
                     deadline = earlier(deadline, reap_only_poll);
                 }
             }
-            if self.service_clients()
+            if self.service_clients(&mut deadline, send_now)
                 || self.sessions.iter().any(|(&uuid, session)| {
                     session.read_can_resume(|| attached_next(&self.clients, session.owner, uuid))
                 })
@@ -529,7 +530,7 @@ impl Server {
         deadline
     }
 
-    fn service_clients(&mut self) -> bool {
+    fn service_clients(&mut self, deadline: &mut Option<Instant>, now: Instant) -> bool {
         let mut disconnect = Vec::new();
         for (&id, client) in &mut self.clients {
             if client.broken
@@ -542,7 +543,11 @@ impl Server {
                 disconnect.push(id);
                 continue;
             }
-            let watch = client.has_send_work(&self.sessions);
+            let due = client.send_at(&self.sessions, now);
+            let watch = due == Some(now);
+            if !watch {
+                *deadline = earlier(*deadline, due);
+            }
             if watch != client.watching_write {
                 if self
                     .queue
