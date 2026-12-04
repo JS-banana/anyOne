@@ -507,6 +507,21 @@ impl Store {
         )
     }
 
+    pub(crate) fn begin_recovery(
+        &mut self,
+        id: &str,
+        last_active_at: i64,
+        keep_vendor: bool,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET state = 'Starting', last_active_at = ?2, last_error = NULL,
+                pid = NULL, pid_started_at = NULL, last_exit_code = NULL, last_exit_signal = NULL,
+                vendor_session_id = CASE WHEN ?3 THEN vendor_session_id ELSE NULL END,
+                transcript_path = CASE WHEN ?3 THEN transcript_path ELSE NULL END WHERE id = ?1",
+            params![id, last_active_at, keep_vendor],
+        )
+    }
+
     pub(crate) fn session_presence(&self, id: &str) -> Result<Option<(bool, bool)>, Error> {
         Ok(self
             .conn

@@ -441,7 +441,12 @@ fn cancelling_hydration_retains_the_unlaunched_row_for_startup() {
     reopened.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
     assert_eq!(row(&f.home, uuid).state, "Dormant");
     let focus = reopened.workspace.focus(uuid).unwrap();
-    assert!(matches!(reopened.result(focus), Err(Error::NeedsRecovery)));
+    assert!(matches!(
+        reopened.result(focus),
+        Err(Error::Launch(crate::agents::LaunchError::MissingCli(
+            crate::agents::AgentKind::Claude
+        )))
+    ));
     let (req, failed) = reopened
         .workspace
         .create_session(project, f.project.clone(), 1)

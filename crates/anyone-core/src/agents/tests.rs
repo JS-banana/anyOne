@@ -302,14 +302,14 @@ fn recovery_selects_vendor_args_only_for_nonempty_transcripts() {
 }
 
 #[test]
-fn pi_delegates_resume_to_cli_and_shell_always_starts_new() {
+fn empty_pi_and_shell_recover_with_new_arguments() {
     let temp = temp();
     let home = temp.path().join("h");
     cache(&home, "/bin/zsh");
     let dirs = dirs(temp.path());
     let detection = detected();
     for (kind, mode) in [
-        (AgentKind::Pi, RecoveryMode::Resume),
+        (AgentKind::Pi, RecoveryMode::New(NewReason::MissingVendorId)),
         (AgentKind::Shell, RecoveryMode::New(NewReason::Shell)),
     ] {
         let mut record = session(kind, temp.path());

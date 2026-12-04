@@ -101,6 +101,9 @@ enum AnyoneStatus
   AnyoneSpawnUncertain = 18,
   AnyoneAdoptionUnavailable = 19,
   AnyoneProcessWatchUnavailable = 20,
+  AnyoneOldProcessRunning = 21,
+  AnyoneOldProcessUnavailable = 22,
+  AnyoneRecoveryCwdUnavailable = 23,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;

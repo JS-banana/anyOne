@@ -18,8 +18,12 @@ impl From<state::Error> for AnyoneStatus {
             ProjectInUse => Self::AnyoneProjectInUse,
             AdoptionUnavailable(_) => Self::AnyoneAdoptionUnavailable,
             ProcessWatchUnavailable(_) => Self::AnyoneProcessWatchUnavailable,
-            NeedsRecovery => Self::AnyoneNeedsRecovery,
+            OldProcessRunning => Self::AnyoneOldProcessRunning,
+            OldProcessUnavailable => Self::AnyoneOldProcessUnavailable,
             Detached | SessionDisplaced(_) => Self::AnyoneWorkspaceDetached,
+            Launch(crate::agents::LaunchError::CwdUnavailable) => {
+                Self::AnyoneRecoveryCwdUnavailable
+            }
             Launch(_) => Self::AnyoneLaunchError,
         }
     }

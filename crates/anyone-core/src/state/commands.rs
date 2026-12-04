@@ -146,6 +146,10 @@ impl State {
                     Err(error) => Err(error),
                 }
             }
+            Action::Focus(uuid) => {
+                self.request_focus(request, uuid);
+                return;
+            }
             action => self.apply(action),
         };
         self.complete_user(request, result);
@@ -227,15 +231,6 @@ impl State {
                     profile.fields.is_default = profile.id == id;
                 }
             }
-            Action::Focus(uuid) => {
-                let index = self.index(uuid)?;
-                if self.sessions[index].lifecycle() == Lifecycle::Dormant {
-                    return Err(Error::NeedsRecovery);
-                }
-                self.attach(index)?;
-                self.clear_unread(index)?;
-                self.focused = Some(uuid);
-            }
             Action::SetVisible(uuid, visible) => {
                 let index = self.index(uuid)?;
                 if visible && !self.sessions[index].displaced {
@@ -263,7 +258,7 @@ impl State {
                 }
                 self.app_active = active;
             }
-            Action::AddProject(_) | Action::CreateSession(..) => unreachable!(),
+            Action::AddProject(_) | Action::CreateSession(..) | Action::Focus(_) => unreachable!(),
         }
         Ok(Outcome::Done)
     }
@@ -431,6 +426,17 @@ impl State {
                 hydrated.for_session(&s.row.id),
             )
         });
+        self.dispatch_spawn(index, spec, false)
+    }
+
+    pub(super) fn dispatch_spawn(
+        &mut self,
+        index: usize,
+        spec: Result<agents::LaunchSpec, LaunchError>,
+        recovering: bool,
+    ) -> Result<Outcome, Error> {
+        let s = &self.sessions[index];
+        let uuid = s.uuid;
         let option = s.row.launch.option_as_alt.as_str().into();
         let spawned = spec.map_err(Error::Launch).and_then(|spec| {
             match self
@@ -477,7 +483,11 @@ impl State {
                     Error::Runtime(RuntimeError::Invalid) => "启动规格无效".into(),
                     _ => "无法启动会话".into(),
                 };
-                self.fail_launch(index, reason)?;
+                if recovering {
+                    self.recovery_failed(index, &reason)?;
+                } else {
+                    self.fail_launch(index, reason)?;
+                }
                 self.push_snapshot();
                 return Err(error);
             }
@@ -558,7 +568,7 @@ impl State {
         Ok(())
     }
 
-    fn attach(&mut self, index: usize) -> Result<(), Error> {
+    pub(super) fn attach(&mut self, index: usize) -> Result<(), Error> {
         let s = &mut self.sessions[index];
         if s.displaced {
             return Err(Error::Detached);

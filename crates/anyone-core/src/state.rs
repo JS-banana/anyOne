@@ -5,6 +5,7 @@ mod instance;
 mod metadata;
 mod model;
 mod reconcile;
+mod recovery;
 mod snapshot;
 mod status;
 #[cfg(test)]
@@ -46,7 +47,8 @@ pub enum Error {
     ProjectInUse,
     AdoptionUnavailable(Uuid),
     ProcessWatchUnavailable(Uuid),
-    NeedsRecovery,
+    OldProcessRunning,
+    OldProcessUnavailable,
     Detached,
     SessionDisplaced(Uuid),
     Launch(crate::agents::LaunchError),

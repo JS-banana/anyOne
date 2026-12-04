@@ -218,6 +218,20 @@ pub fn recover(
     anyone_home: &Path,
     dirs: &DataDirectories,
 ) -> Result<RecoverySpec, LaunchError> {
+    recover_in_environment(
+        session,
+        detection,
+        env::launch_environment(anyone_home, &session.id),
+        Some(dirs),
+    )
+}
+
+pub(crate) fn recover_in_environment(
+    session: &Session,
+    detection: &env::Detection,
+    variables: Vec<(OsString, OsString)>,
+    dirs: Option<&DataDirectories>,
+) -> Result<RecoverySpec, LaunchError> {
     let kind = AgentKind::parse(&session.agent_kind).ok_or(LaunchError::UnknownAgent)?;
     if !Path::new(&session.cwd).is_dir() {
         return Err(LaunchError::CwdUnavailable);
@@ -227,25 +241,17 @@ pub fn recover(
         Ok(_) => RecoveryMode::Resume,
         Err(reason) => RecoveryMode::New(reason),
     };
-    let launch = build(
-        session,
-        kind,
-        detection,
-        env::launch_environment(anyone_home, &session.id),
-        target.ok().flatten(),
-    )?;
+    let launch = build(session, kind, detection, variables, target.ok().flatten())?;
     Ok(RecoverySpec { mode, launch })
 }
 
 fn recovery_target<'a>(
     session: &'a Session,
     kind: AgentKind,
-    dirs: &DataDirectories,
+    dirs: Option<&DataDirectories>,
 ) -> Result<Option<&'a str>, NewReason> {
-    match kind {
-        AgentKind::Shell => return Err(NewReason::Shell),
-        AgentKind::Pi => return Ok(None),
-        _ => (),
+    if kind == AgentKind::Shell {
+        return Err(NewReason::Shell);
     }
     let id = session
         .vendor_session_id
@@ -254,7 +260,7 @@ fn recovery_target<'a>(
         .ok_or(NewReason::MissingVendorId)?;
     let agy_path;
     let path = if kind == AgentKind::Agy {
-        agy_path = dirs.agy_transcript(id);
+        agy_path = dirs.and_then(|dirs| dirs.agy_transcript(id));
         agy_path.as_deref()
     } else {
         session.transcript_path.as_deref().map(Path::new)
@@ -350,6 +356,7 @@ fn build(
             (AgentKind::Claude, Some(id)) => argv.extend(["--resume".into(), id.into()]),
             (AgentKind::Agy, Some(id)) => argv.extend(["--conversation".into(), id.into()]),
             (AgentKind::Codex, Some(id)) => argv.push(id.into()),
+            (AgentKind::Pi, Some(id)) => argv.extend(["--session-id".into(), id.into()]),
             (AgentKind::Claude | AgentKind::Pi, None) => {
                 argv.extend(["--session-id".into(), session.id.as_str().into()]);
             }

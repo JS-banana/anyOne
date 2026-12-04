@@ -91,6 +91,7 @@ pub(super) struct State {
     pub git_thread: Option<(GitJob, JoinHandle<()>)>,
     pub git_pending: VecDeque<(GitJob, PathBuf)>,
     pub inventory: Inventory,
+    pub recovery: Option<recovery::Recovery>,
     pub push: Push,
 }
 
@@ -129,6 +130,7 @@ impl State {
             git_thread: None,
             git_pending: VecDeque::new(),
             inventory: Inventory::default(),
+            recovery: None,
             push: Push::default(),
         }
     }
@@ -154,6 +156,10 @@ impl State {
         }
     }
 
+    pub(super) fn hydrating(&self) -> bool {
+        self.hydration.is_some()
+    }
+
     pub(super) fn run(&mut self, hydrate: Option<Box<Hydrate>>) {
         if let Some(hydrate) = hydrate {
             self.start_hydration(hydrate);
@@ -161,6 +167,13 @@ impl State {
         self.list_sessions();
         let mut deferred = VecDeque::new();
         while !self.mailbox.is_stopped() {
+            if !self.inventory.listing
+                && self
+                    .recovery_deadline()
+                    .is_some_and(|due| Instant::now() >= due)
+            {
+                self.tick_recovery();
+            }
             if !self.inventory.listing
                 && self
                     .vendor_deadline()
@@ -188,6 +201,11 @@ impl State {
                 .chain(
                     (!self.inventory.listing)
                         .then(|| self.vendor_deadline())
+                        .flatten(),
+                )
+                .chain(
+                    (!self.inventory.listing)
+                        .then(|| self.recovery_deadline())
                         .flatten(),
                 )
                 .min();
@@ -232,6 +250,7 @@ impl State {
                     if let Some(hydrated) = result {
                         self.hydrated = Some(*hydrated);
                     }
+                    self.wake_recovery_after_hydration();
                     for (request, uuid) in self.awaiting_hydration.drain(..) {
                         let _ = self.mailbox.send(Message::Launch(request, uuid));
                     }
@@ -363,7 +382,14 @@ impl State {
         if self.focused == Some(s.uuid) {
             self.focused = None;
         }
-        self.sessions.remove(index);
+        let removed = self.sessions.remove(index);
+        if self
+            .recovery
+            .as_ref()
+            .is_some_and(|job| job.uuid == removed.uuid)
+        {
+            self.cancel_recovery();
+        }
         self.push.pending = true;
         Ok(())
     }
