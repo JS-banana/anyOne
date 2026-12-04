@@ -26,6 +26,8 @@ pub(super) struct Session {
     pub write_ready: bool,
     #[cfg(test)]
     pub fail_after_read: bool,
+    #[cfg(test)]
+    pub sample_read: Option<Box<dyn FnMut(Instant) + Send>>,
     eof: bool,
     read_paused: bool,
     root_exit: Option<Exit>,
@@ -70,6 +72,8 @@ impl Session {
             write_ready: false,
             #[cfg(test)]
             fail_after_read: false,
+            #[cfg(test)]
+            sample_read: None,
             eof: false,
             read_paused: false,
             root_exit: None,
@@ -104,7 +108,9 @@ impl Session {
     }
 
     pub fn alive(&mut self) -> bool {
-        self.root_group_alive() || self.pty.closing_groups_alive()
+        // A pending close can still be retrying an incomplete process scan,
+        // even after the root group has gone.
+        self.close_due.is_some() || self.root_group_alive()
     }
 
     fn root_group_alive(&mut self) -> bool {
@@ -235,6 +241,13 @@ impl Session {
                 self.reap_due = Some(now);
             }
         }
+        if self.pty.cleanup_abandoned() && !self.root_reaped() {
+            // The close deadline has expired. Detach without claiming the
+            // root exited, and let the server reap it if it exits later.
+            self.pty.close_master();
+            self.retire_at = Some(now);
+            return Ok(Progress::default());
+        }
         let finished_close =
             self.closing.is_some() && self.close_due.is_none() && self.root_exit.is_some();
         if finished_close {
@@ -261,6 +274,12 @@ impl Session {
                         buf.len().min((pause_at - backlog) as usize)
                     });
                     let (n, drained, eof) = read(master, &mut buf[..limit])?;
+                    #[cfg(test)]
+                    if n != 0
+                        && let Some(sample) = &mut self.sample_read
+                    {
+                        sample(Instant::now());
+                    }
                     self.ring.push(&buf[..n])?;
                     if !eof && backlog.is_some_and(|backlog| backlog + n as u64 >= pause_at) {
                         self.pause_read(queue, master, true)?;
@@ -354,6 +373,8 @@ impl Session {
     }
 
     pub fn fail_transport(&mut self, now: Instant) {
+        // An unusable PTY is torn down just like an explicit Close, including
+        // its extra groups. A normal agent exit only reaps the root.
         self.start_close(now);
         self.pty.close_master();
         self.eof = true;

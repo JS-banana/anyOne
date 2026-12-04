@@ -1,34 +1,39 @@
-//! Bounded process-tree snapshots for explicit PTY teardown.
-use std::collections::{HashMap, VecDeque};
+//! Bounded process-tree snapshots for PTY teardown.
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
 use std::mem::MaybeUninit;
 
-use libc::pid_t;
-
-use super::signal_process_group;
+use libc::{c_int, c_void, pid_t};
 
 const MAX_PROCESSES: usize = 4096;
 const MAX_DEPTH: usize = 64;
+// XNU PID_MAX is 99999. Leave room for every PID in a single enumeration,
+// even if the process count changes during the call.
+const PID_SLOTS: usize = 100_000;
+// Darwin SDK sys/proc_info.h.
+const PROC_FLAG_TRACED: u32 = 2;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Identity {
     pub pid: pid_t,
     started_at: (u64, u64),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Process {
     pub identity: Identity,
     pub pgid: pid_t,
     ppid: pid_t,
+    flags: u32,
 }
 
 impl Process {
-    pub fn read(pid: pid_t) -> Option<Self> {
+    pub fn read(pid: pid_t) -> io::Result<Option<Self>> {
         if pid <= 1 {
-            return None;
+            return Ok(None);
         }
         let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
-        let size = size_of_val(&info) as libc::c_int;
+        let size = size_of_val(&info) as c_int;
         // SAFETY: PROC_PIDTBSDINFO takes writable storage for one proc_bsdinfo.
         let count = unsafe {
             libc::proc_pidinfo(
@@ -39,188 +44,341 @@ impl Process {
                 size,
             )
         };
+        if count == 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::ESRCH) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
         if count != size {
-            return None;
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
         // SAFETY: libproc reported initializing the entire structure.
         let info = unsafe { info.assume_init() };
-        Some(Self {
+        Ok(Some(Self {
             identity: Identity {
                 pid,
                 started_at: (info.pbi_start_tvsec, info.pbi_start_tvusec),
             },
             pgid: info.pbi_pgid as pid_t,
             ppid: info.pbi_ppid as pid_t,
-        })
+            flags: info.pbi_flags,
+        }))
+    }
+
+    fn traced(self) -> bool {
+        self.flags & PROC_FLAG_TRACED != 0
+    }
+}
+
+fn list_pids(list: impl FnOnce(*mut c_void, c_int) -> c_int) -> io::Result<Vec<pid_t>> {
+    let mut pids = Vec::<pid_t>::with_capacity(PID_SLOTS);
+    // SAFETY: libproc returns zero both for an empty list and on error. Clear
+    // this thread's errno so only an error from the current call is observed.
+    unsafe { *libc::__error() = 0 };
+    let count = list(
+        pids.as_mut_ptr().cast(),
+        (PID_SLOTS * size_of::<pid_t>()) as c_int,
+    );
+    if count <= 0 {
+        let error = io::Error::last_os_error();
+        if count < 0 || error.raw_os_error().is_some_and(|errno| errno != 0) {
+            return Err(error);
+        }
+    }
+    if count as usize > PID_SLOTS {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // SAFETY: both list wrappers return the number of whole PIDs written.
+    unsafe { pids.set_len(count as usize) };
+    Ok(pids)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum GroupStatus {
+    Present,
+    Gone,
+    Unverified,
+    QueryFailed,
+    DeliveryFailed,
+}
+
+impl GroupStatus {
+    pub fn done(&self) -> bool {
+        matches!(self, Self::Gone | Self::Unverified)
+    }
+
+    pub fn failed(&self) -> bool {
+        matches!(self, Self::QueryFailed | Self::DeliveryFailed)
+    }
+}
+
+pub(super) fn signal_process_group(pgid: pid_t, signal: c_int) -> GroupStatus {
+    if pgid <= 1 {
+        return GroupStatus::Unverified;
+    }
+    // SAFETY: pgid > 1 makes the negative PID address just this process group.
+    if unsafe { libc::kill(-pgid, signal) } == 0 {
+        return GroupStatus::Present;
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => GroupStatus::Gone,
+        _ if signal == 0 => GroupStatus::QueryFailed,
+        _ => GroupStatus::DeliveryFailed,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Group {
+    members: HashSet<Identity>,
+    sent: c_int,
+}
+
+impl Group {
+    /// Called while the root is waitable but still owns its PID.
+    pub fn remember_root_members(&mut self, pgid: pid_t) -> io::Result<bool> {
+        let pids = list_pids(|buffer, size| {
+            // SAFETY: list_pids provides writable PID storage of size bytes.
+            unsafe { libc::proc_listpgrppids(pgid, buffer, size) }
+        })?;
+        let mut result = Ok(pids.len() > MAX_PROCESSES);
+        for pid in pids
+            .into_iter()
+            .filter(|&pid| pid != pgid)
+            .take(MAX_PROCESSES)
+        {
+            match Process::read(pid) {
+                Ok(Some(p)) if p.pgid == pgid && !p.traced() => {
+                    self.members.insert(p.identity);
+                }
+                Err(error) => result = Err(error),
+                _ => (),
+            }
+        }
+        result
+    }
+
+    pub fn operate(&mut self, pgid: pid_t, signal: c_int, pinned: bool) -> GroupStatus {
+        self.with_group(pgid, signal, pinned, Process::read, signal_process_group)
+    }
+
+    fn with_group(
+        &mut self,
+        pgid: pid_t,
+        signal: c_int,
+        pinned: bool,
+        mut read: impl FnMut(pid_t) -> io::Result<Option<Process>>,
+        mut send: impl FnMut(pid_t, c_int) -> GroupStatus,
+    ) -> GroupStatus {
+        if signal != 0 && self.sent == signal {
+            return GroupStatus::Present;
+        }
+        if !pinned {
+            let mut query_failed = false;
+            let verified = self.members.iter().any(|member| match read(member.pid) {
+                Ok(Some(p)) => p.identity == *member && p.pgid == pgid && !p.traced(),
+                Ok(None) => false,
+                Err(_) => {
+                    query_failed = true;
+                    false
+                }
+            });
+            if !verified {
+                // A zero signal does not target a process, even if the ID was
+                // recycled. It can settle a disappeared group despite a read error.
+                return match (query_failed, send(pgid, 0)) {
+                    (_, GroupStatus::Gone) => GroupStatus::Gone,
+                    (true, _) => GroupStatus::QueryFailed,
+                    (false, _) => GroupStatus::Unverified,
+                };
+            }
+        }
+        // Darwin does not bind kill(-pgid) to the identity just read. The
+        // last member can exit and the number be recycled between calls.
+        // Group delivery also reaches members forked after verification.
+        let status = send(pgid, signal);
+        if signal != 0 && status == GroupStatus::Present {
+            self.sent = signal;
+        }
+        status
     }
 }
 
 #[derive(Default)]
 pub(super) struct Descendants {
-    records: HashMap<pid_t, (Process, usize)>,
-    groups: HashMap<pid_t, Vec<Identity>>,
-    truncated: bool,
-    reported: bool,
+    records: HashMap<Identity, usize>,
+    groups: HashMap<pid_t, Group>,
+    pub truncated: bool,
 }
 
 impl Descendants {
-    pub fn groups_alive(&mut self) -> bool {
-        self.groups
-            .retain(|&pgid, members| signal_process_group(pgid, 0) && has_member(pgid, members));
-        !self.groups.is_empty()
+    #[cfg(test)]
+    pub(super) fn records_len(&self) -> usize {
+        self.records.len()
     }
 
     pub fn has_groups(&self) -> bool {
         !self.groups.is_empty()
     }
 
-    pub fn signal_groups(&mut self, root_pgid: pid_t, root: Option<pid_t>, signal: libc::c_int) {
-        let live = self.refresh(root);
-        let mut previous = std::mem::take(&mut self.groups);
-        previous.retain(|&pgid, members| {
-            members.iter().any(|member| {
-                live.get(&member.pid)
-                    .is_some_and(|now| now.identity == *member && now.pgid == pgid)
-            })
+    pub fn operate(&mut self, signal: c_int, mut report: impl FnMut(&GroupStatus)) {
+        self.groups.retain(|&pgid, group| {
+            let status = group.operate(pgid, signal, false);
+            report(&status);
+            !status.done()
         });
-        for process in live.values() {
-            let pgid = process.pgid;
-            // Admit only a descendant's own group, or one already anchored
-            // by a known member even after its leader has gone.
-            if pgid > 1
-                && pgid != root_pgid
-                && (live.contains_key(&pgid) || previous.contains_key(&pgid))
-            {
-                self.groups.entry(pgid).or_default().push(process.identity);
+    }
+
+    /// The root PID is supplied only while an unreaped child pins it. Keep
+    /// the other identities across scans so reparenting does not lose them.
+    pub fn refresh(&mut self, root_pgid: pid_t, root: Option<pid_t>) -> io::Result<usize> {
+        if root.is_none() && self.records.is_empty() {
+            return Ok(0);
+        }
+        let pids = list_pids(|buffer, size| {
+            // SAFETY: list_pids provides writable PID storage of size bytes.
+            unsafe { libc::proc_listallpids(buffer, size) }
+        })?;
+        let count = pids.len();
+        let mut snapshot = HashMap::with_capacity(count);
+        let mut failed = HashSet::new();
+        for pid in pids {
+            match Process::read(pid) {
+                Ok(Some(process)) => {
+                    snapshot.insert(pid, process);
+                }
+                Ok(None) => (),
+                Err(_) => {
+                    failed.insert(pid);
+                }
             }
         }
-        self.signal_tracked_groups(signal);
-    }
-
-    fn signal_tracked_groups(&mut self, signal: libc::c_int) {
-        self.groups.retain(|&pgid, members| {
-            // Check again immediately before kill: the scan can be stale.
-            has_member(pgid, members) && signal_process_group(pgid, signal)
+        let mut relevant_failure = root.is_some_and(|pid| failed.contains(&pid))
+            || self.records.keys().any(|id| failed.contains(&id.pid));
+        let live = self.walk(root, &snapshot, |parent| match Process::read(parent.pid) {
+            Ok(Some(p)) => p.identity == parent && !p.traced(),
+            Ok(None) => false,
+            Err(_) => {
+                relevant_failure = true;
+                false
+            }
         });
+        self.update_groups(root_pgid, &live);
+        if relevant_failure {
+            Err(io::Error::other("could not query a session process"))
+        } else {
+            Ok(count)
+        }
     }
 
-    /// `root` is only supplied while the PTY owns its unreaped child PID.
-    /// Keep the other identities across scans so reparenting does not lose them.
-    pub fn refresh(&mut self, root: Option<pid_t>) -> HashMap<pid_t, Process> {
-        let mut frontier = VecDeque::new();
-        if let Some(root) = root.and_then(Process::read) {
-            frontier.push_back((root, 0));
+    fn walk(
+        &mut self,
+        root: Option<pid_t>,
+        snapshot: &HashMap<pid_t, Process>,
+        mut verify_parent: impl FnMut(Identity) -> bool,
+    ) -> HashMap<pid_t, Process> {
+        let mut children: HashMap<pid_t, Vec<Process>> = HashMap::new();
+        for &p in snapshot.values().filter(|p| !p.traced()) {
+            // A debugger can temporarily appear to be the tracee's parent.
+            // Never admit the tracee or follow edges through its subtree.
+            children.entry(p.ppid).or_default().push(p);
         }
-        for &(record, depth) in self.records.values() {
-            if let Some(current) = Process::read(record.identity.pid)
-                .filter(|current| current.identity == record.identity)
+        let mut frontier = VecDeque::new();
+        if let Some(p) = root
+            .and_then(|pid| snapshot.get(&pid))
+            .filter(|p| !p.traced())
+        {
+            frontier.push_back((*p, 0));
+        }
+        for (&id, &depth) in &self.records {
+            if let Some(p) = snapshot
+                .get(&id.pid)
+                .filter(|p| p.identity == id && !p.traced())
             {
-                frontier.push_back((current, depth));
+                frontier.push_back((*p, depth));
             }
         }
 
         let mut live = HashMap::new();
-        let mut remaining = MAX_PROCESSES;
-        let mut pids = [0; MAX_PROCESSES + 1];
-        let mut children = Vec::new();
         while let Some((parent, depth)) = frontier.pop_front() {
+            let pid = parent.identity.pid;
             if depth != 0 {
-                self.records.insert(parent.identity.pid, (parent, depth));
-                live.insert(parent.identity.pid, parent);
+                live.insert(pid, parent);
             }
-            let parent_pid = parent.identity.pid;
-            // SAFETY: the buffer is initialized, writable, and sized in bytes.
-            // proc_listchildpids returns the number of PIDs, not bytes.
-            let count = unsafe {
-                libc::proc_listchildpids(
-                    parent_pid,
-                    pids.as_mut_ptr().cast(),
-                    size_of_val(&pids[..=remaining]) as libc::c_int,
-                )
+            let Some(children) = children.get(&pid) else {
+                continue;
+            };
+            let new = children
+                .iter()
+                .filter(|child| !self.records.contains_key(&child.identity));
+            if new.clone().next().is_none() {
+                continue;
             }
-            .max(0) as usize;
-            self.truncated |= count > remaining;
-            let count = count.min(remaining);
-            remaining -= count;
-            children.clear();
-            for &pid in &pids[..count] {
-                if self.records.contains_key(&pid) {
+            if depth == MAX_DEPTH || self.records.len() == MAX_PROCESSES {
+                self.truncated = true;
+                continue;
+            }
+            // The numeric PPID in a snapshot is insufficient if its original
+            // parent exited and its PID was recycled while we read the table.
+            if !verify_parent(parent.identity) {
+                continue;
+            }
+            for child in children {
+                if self.records.contains_key(&child.identity) {
                     continue;
                 }
-                if depth == MAX_DEPTH || self.records.len() + children.len() == MAX_PROCESSES {
+                if self.records.len() == MAX_PROCESSES {
                     self.truncated = true;
                     break;
                 }
-                if let Some(child) = Process::read(pid).filter(|child| child.ppid == parent_pid) {
-                    children.push(child);
-                }
-            }
-            // A saved parent can exit and its PID can be recycled while we
-            // read its children. Confirm its identity again before trusting them.
-            if !children.is_empty()
-                && Process::read(parent_pid)
-                    .is_some_and(|current| current.identity == parent.identity)
-            {
-                for child in children.drain(..) {
-                    self.records.insert(child.identity.pid, (child, depth + 1));
-                    frontier.push_back((child, depth + 1));
-                }
+                self.records.insert(child.identity, depth + 1);
+                frontier.push_back((*child, depth + 1));
             }
         }
         live
     }
 
-    pub fn take_limit_notice(&mut self) -> bool {
-        self.truncated && !std::mem::replace(&mut self.reported, true)
+    fn update_groups(&mut self, root_pgid: pid_t, live: &HashMap<pid_t, Process>) {
+        let anchored: HashSet<_> = self
+            .groups
+            .iter()
+            .filter_map(|(&pgid, group)| {
+                group
+                    .members
+                    .iter()
+                    .any(|member| {
+                        live.get(&member.pid)
+                            .is_some_and(|p| p.identity == *member && p.pgid == pgid)
+                    })
+                    .then_some(pgid)
+            })
+            .collect();
+        for process in live.values() {
+            let pgid = process.pgid;
+            if pgid <= 1 || pgid == root_pgid {
+                continue;
+            }
+            if !anchored.contains(&pgid) {
+                let Some(leader) = live.get(&pgid) else {
+                    continue;
+                };
+                // An entirely new incarnation must not inherit a sent signal.
+                if let Some(group) = self.groups.get(&pgid)
+                    && !group.members.contains(&leader.identity)
+                {
+                    self.groups.remove(&pgid);
+                }
+            }
+            self.groups
+                .entry(pgid)
+                .or_default()
+                .members
+                .insert(process.identity);
+        }
     }
-}
-
-fn has_member(pgid: pid_t, members: &[Identity]) -> bool {
-    members.iter().any(|member| {
-        Process::read(member.pid).is_some_and(|now| now.identity == *member && now.pgid == pgid)
-    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::process::CommandExt;
-    use std::process::{Child, Command};
-
-    struct Sleep(Child);
-
-    impl Drop for Sleep {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    #[test]
-    fn a_reused_pid_does_not_authorize_a_group_signal() {
-        let mut child = Sleep(
-            Command::new("/bin/sleep")
-                .arg("60")
-                .process_group(0)
-                .spawn()
-                .unwrap(),
-        );
-        let pid = child.0.id() as pid_t;
-        let current = Process::read(pid).unwrap();
-        assert_eq!(current.pgid, pid);
-        let mut stale = current.identity;
-        stale.started_at.1 ^= 1;
-        let mut descendants = Descendants::default();
-        descendants.groups.insert(pid, vec![stale]);
-        descendants.signal_tracked_groups(libc::SIGKILL);
-        assert!(!descendants.has_groups());
-        assert!(child.0.try_wait().unwrap().is_none());
-        drop(child);
-        // SAFETY: signal 0 probes only the PID of the reaped test child.
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
-    }
-}
+mod tests;

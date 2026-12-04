@@ -20,7 +20,7 @@ use self::{
 };
 use crate::{
     protocol::{self, ErrorCode, MAX_DATA, MAX_RESTORE, Message, Request, Uuid},
-    pty::{CLOSE_GRACE, Pty, SpawnCommand, SpawnError},
+    pty::{CLOSE_GRACE, Pty, SpawnCommand, SpawnError, child_reaped},
     ring::CAPACITY,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -100,6 +100,7 @@ pub struct Server {
     clients: HashMap<usize, Client>,
     sessions: BTreeMap<Uuid, Session>,
     session_ids: HashMap<usize, Uuid>,
+    reap_only: Vec<libc::pid_t>,
     next_id: usize,
     stopping: bool,
     stop_started: bool,
@@ -143,6 +144,7 @@ impl Server {
             clients: HashMap::new(),
             sessions: BTreeMap::new(),
             session_ids: HashMap::new(),
+            reap_only: Vec::new(),
             next_id: 1,
             stopping: false,
             stop_started: false,
@@ -190,6 +192,7 @@ impl Server {
         let mut deadline = Some(Instant::now());
         let mut idle_since = None;
         let mut orphan_poll = None;
+        let mut reap_only_poll = None;
         let mut reads = Vec::new();
         let mut writes = Vec::new();
         let mut endpoint_retry = EndpointRetry::default();
@@ -255,6 +258,15 @@ impl Server {
                 }
             }
             deadline = earlier(deadline, self.retire_closed(Instant::now()));
+            if !self.reap_only.is_empty() {
+                if reap_only_poll.is_none_or(|due| now >= due) {
+                    self.reap_only.retain(|&pid| !child_reaped(pid));
+                    reap_only_poll = Some(now + ORPHAN_POLL);
+                }
+                if !self.reap_only.is_empty() {
+                    deadline = earlier(deadline, reap_only_poll);
+                }
+            }
             if self.service_clients()
                 || self.sessions.iter().any(|(&uuid, session)| {
                     session.read_can_resume(|| attached_next(&self.clients, session.owner, uuid))
@@ -451,11 +463,8 @@ impl Server {
                     }
                 }
             };
-            if s.pty.take_close_limit_notice() {
-                self.endpoint
-                    .log
-                    .record("PTY descendant scan reached its process or depth limit");
-            }
+            s.pty
+                .report_close_issues(|message| self.endpoint.log.record(message));
             for (id, bytes) in progress.flushed {
                 if let Some(client) = self.clients.get_mut(&id) {
                     client.enqueue(Message::InputFlushed { uuid, bytes });
@@ -501,6 +510,11 @@ impl Server {
                 client.enqueue(Message::Detached { uuid });
             }
             self.session_ids.remove(&s.id);
+            if s.pty.cleanup_abandoned() && !s.root_reaped() {
+                // Close is done. Reap this direct child if it exits later,
+                // without keeping the session or another signaling target.
+                self.reap_only.push(s.pty.pid());
+            }
             false
         });
         deadline

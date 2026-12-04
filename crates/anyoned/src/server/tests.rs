@@ -611,3 +611,77 @@ fn sender_can_detach_an_overwritten_cursor_without_the_driver_check() {
     assert!(client.cursors.is_empty());
     assert!(server.sessions.get(&uuid(3)).unwrap().owner.is_none());
 }
+
+use crate::{close_fixture, process_load};
+
+#[test]
+#[ignore = "release benchmark: active PTY service intervals during close scans"]
+fn measure_concurrent_pty_service_during_close() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let _load = process_load::Load::reach(950);
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let listener = close_fixture::Listener::new(home.path());
+    let mut config = Config::new(home.path());
+    config.close_grace = Duration::from_millis(50);
+    let mut server = Server::open(config).unwrap();
+    let target = uuid(1);
+    let script = close_fixture::script(process_load::WORKER_TREE, "wait");
+    let (_, mut control) = add_session(&mut server, home.path(), target, &script);
+    let mut worker = listener.accept();
+    let pid = worker.ready();
+    let active = uuid(2);
+    let (_, mut stream) = add_session(&mut server, home.path(), active, "exec /usr/bin/yes active");
+
+    let measuring = AtomicBool::new(false);
+    let samples = AtomicU64::new(0);
+    let max_gap = AtomicU64::new(0);
+    let counters = Arc::new((measuring, samples, max_gap));
+    let io_counters = counters.clone();
+    let mut previous = None;
+    server.sessions.get_mut(&active).unwrap().sample_read = Some(Box::new(move |now: Instant| {
+        if io_counters.0.load(Ordering::Relaxed)
+            && let Some(last) = previous
+        {
+            io_counters.1.fetch_add(1, Ordering::Relaxed);
+            io_counters.2.fetch_max(
+                now.duration_since(last).as_nanos() as u64,
+                Ordering::Relaxed,
+            );
+        }
+        previous = Some(now);
+    }));
+
+    let system = process_load::count();
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let io = scope.spawn(|| server.serve(Some(&stop)).unwrap());
+        let _stop_on_failure = StopOnDrop(&stop);
+        until(&mut stream, |m| matches!(m, Message::Output { .. }));
+        scope.spawn(move || {
+            let _ = io::copy(&mut stream, &mut io::sink());
+        });
+        counters.0.store(true, Ordering::Relaxed);
+        send(
+            &mut control,
+            Request::Close {
+                request_id: 2,
+                uuid: target,
+            },
+        );
+        until(&mut control, |m| *m == Message::Detached { uuid: target });
+        counters.0.store(false, Ordering::Relaxed);
+        // SAFETY: a zero signal only queries the recorded detached group.
+        assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        stop.request().unwrap();
+        io.join().unwrap();
+    });
+
+    let samples = counters.1.load(Ordering::Relaxed);
+    assert!(samples > 10);
+    eprintln!(
+        "{system} system processes, active PTY max read service gap {:?} across {samples} reads during close",
+        Duration::from_nanos(counters.2.load(Ordering::Relaxed))
+    );
+}
