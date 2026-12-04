@@ -134,6 +134,8 @@ pub(crate) enum RemoteEvent {
     Disconnected,
     ProcessEnded(Uuid),
     WatchFailed(Uuid),
+    AttachResult(u64, Result<u64, Error>),
+    ReplayProgress(u64, Instant),
 }
 
 pub(super) type RemoteCallback = dyn Fn(RemoteEvent) + Send;
@@ -172,6 +174,7 @@ pub(super) enum Command {
     Spawn(Spawn, Option<ResolvedSpawn>, SpawnReply),
     ListSessions,
     Attach(Uuid, Size, AnyoneOptionAsAlt, AttachReply),
+    CancelAttach(u64),
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
     Write(u64, Vec<u8>, bool),
     Input(u64, Input),
@@ -203,7 +206,10 @@ impl Command {
     }
 }
 
-pub(super) type AttachReply = mpsc::SyncSender<Result<u64, Error>>;
+pub(super) enum AttachReply {
+    Blocking(mpsc::SyncSender<Result<u64, Error>>),
+    Workspace(u64),
+}
 pub(super) type SpawnReply = mpsc::SyncSender<Result<Spawned, SpawnError>>;
 
 pub(super) enum Pointer {
@@ -410,12 +416,43 @@ impl Runtime {
         }
         let (send, recv) = mpsc::sync_channel(1);
         self.submit(|inbox| {
-            inbox
-                .commands
-                .push_back(Command::Attach(uuid, size, option, send));
+            inbox.commands.push_back(Command::Attach(
+                uuid,
+                size,
+                option,
+                AttachReply::Blocking(send),
+            ));
             Ok(())
         })?;
         recv.recv().map_err(|_| Error::Stopped)?
+    }
+
+    pub(crate) fn attach_workspace(
+        &self,
+        uuid: Uuid,
+        size: Size,
+        option: AnyoneOptionAsAlt,
+        ticket: u64,
+    ) -> Result<(), Error> {
+        if !size.valid() {
+            return Err(Error::Invalid);
+        }
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::Attach(
+                uuid,
+                size,
+                option,
+                AttachReply::Workspace(ticket),
+            ));
+            Ok(())
+        })
+    }
+
+    pub(crate) fn cancel_attach(&self, ticket: u64) -> Result<(), Error> {
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::CancelAttach(ticket));
+            Ok(())
+        })
     }
 
     pub fn replay(&self, bytes: &[u8], size: Size) -> Result<u64, Error> {

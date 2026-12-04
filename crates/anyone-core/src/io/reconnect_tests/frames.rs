@@ -184,7 +184,13 @@ pub(super) fn inject_attach(
 ) -> u64 {
     let uuid = test_uuid();
     let (reply, result) = mpsc::sync_channel(1);
-    driver.attach(uuid, target, Default::default(), reply, callback);
+    driver.attach(
+        uuid,
+        target,
+        Default::default(),
+        super::AttachReply::Blocking(reply),
+        callback,
+    );
     flush(driver);
     let Request::Attach {
         request_id,

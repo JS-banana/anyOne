@@ -243,7 +243,7 @@ impl State {
             Action::SetVisible(uuid, visible) => {
                 let index = self.index(uuid)?;
                 if visible && !self.sessions[index].displaced {
-                    self.attach(index)?;
+                    self.queue_attach(index);
                 }
                 let s = &mut self.sessions[index];
                 if let Some(id) = s.core_id {
@@ -599,47 +599,6 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn attach(&mut self, index: usize) -> Result<(), Error> {
-        let s = &mut self.sessions[index];
-        if s.displaced {
-            return Err(Error::Detached);
-        }
-        if s.core_id.is_none() && !s.row.closing {
-            if let Some(size) = s.remote {
-                let option = s.row.launch.option_as_alt.as_str().into();
-                let id = match self.runtime.attach_with_option(s.uuid, size, option) {
-                    Ok(id) => id,
-                    Err(error) => {
-                        if matches!(error, RuntimeError::Unknown | RuntimeError::NotRunning) {
-                            s.remote = None;
-                            self.schedule_list();
-                        }
-                        return Err(Error::Runtime(error));
-                    }
-                };
-                s.core_id = Some(id);
-                s.replaying = true;
-                self.push.pending = true;
-                s.schedule_vendor_lookup(Instant::now());
-                if s.visible {
-                    self.runtime.visible(id, true).map_err(Error::Runtime)?;
-                }
-                self.read_title(index);
-            } else if !s.ended()
-                && s.lifecycle() != Lifecycle::Dormant
-                && (s.row.pid.is_some() || s.row.state == "Live")
-            {
-                let error = if self.inventory.incompatible {
-                    RuntimeError::DaemonIncompatible
-                } else {
-                    RuntimeError::System
-                };
-                return Err(Error::Runtime(error));
-            }
-        }
-        Ok(())
-    }
-
     fn close_session(&mut self, uuid: Uuid) -> Result<(), Error> {
         let index = self.index(uuid)?;
         let s = &mut self.sessions[index];
@@ -657,12 +616,21 @@ impl State {
             s.pending_auth = None;
             self.push.pending = true;
         }
-        if s.remote.is_some() {
-            self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
-        }
         if !s.row.spawn_uncertain && ((s.remote.is_none() && s.core_id.is_none()) || s.ended()) {
+            if s.remote.is_some() {
+                self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
+            }
             self.archive(index)?;
         } else {
+            // An explicit close can reclaim the exit subscription if another
+            // client displaced our previous attachment.
+            if s.displaced && s.remote.is_some() {
+                if let Some(id) = s.core_id.take() {
+                    let _ = self.runtime.release(id);
+                }
+                s.displaced = false;
+            }
+            self.close_or_attach(index)?;
             self.schedule_list();
         }
         Ok(())

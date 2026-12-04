@@ -337,7 +337,7 @@ impl<'a> Driver<'a> {
                 });
             }
             Err(error) => {
-                let _ = reply.send(Err(error));
+                self.reply_attach(reply, Err(error));
             }
         }
     }
@@ -368,13 +368,16 @@ impl<'a> Driver<'a> {
                 AttachKind::New {
                     target,
                     option_as_alt,
-                    ..
+                    reply,
                 } => {
                     let mut terminal = Self::terminal(size)?;
                     terminal.render_paused = true;
                     let mut session =
                         Session::new(Some(uuid), Arc::new(Mutex::new(terminal)), *target);
                     session.option_as_alt = *option_as_alt;
+                    if let AttachReply::Workspace(ticket) = reply {
+                        session.attach_ticket = Some(*ticket);
+                    }
                     session.user_input();
                     (u64::from(request_id), Some(session))
                 }
@@ -418,7 +421,7 @@ impl<'a> Driver<'a> {
         match result {
             Ok(id) => {
                 if let AttachKind::New { reply, .. } = pending.kind {
-                    let _ = reply.send(Ok(id));
+                    self.reply_attach(reply, Ok(id));
                 }
                 if start == end {
                     self.finish_replay(id, callback);
@@ -436,12 +439,50 @@ impl<'a> Driver<'a> {
         }
     }
 
+    fn reply_attach(&self, reply: AttachReply, result: Result<u64, Error>) {
+        match reply {
+            AttachReply::Blocking(reply) => {
+                let _ = reply.send(result);
+            }
+            AttachReply::Workspace(ticket) => {
+                self.report_remote(RemoteEvent::AttachResult(ticket, result))
+            }
+        }
+    }
+
     fn attach_failed(&mut self, kind: AttachKind, error: Error) {
         match kind {
-            AttachKind::New { reply, .. } => {
-                let _ = reply.send(Err(error));
-            }
+            AttachKind::New { reply, .. } => self.reply_attach(reply, Err(error)),
             AttachKind::Recover(id) => self.disconnect_session(id),
+        }
+    }
+
+    fn cancel_attach(&mut self, ticket: u64) {
+        let pending = self.attaching.iter().find_map(|(&id, pending)| {
+            matches!(pending.kind, AttachKind::New { reply: AttachReply::Workspace(active), .. } if active == ticket).then_some(id)
+        });
+        let uuid = if let Some(id) = pending {
+            self.attaching.remove(&id).map(|pending| pending.uuid)
+        } else if let Some(id) = self
+            .sessions
+            .iter()
+            .find_map(|(&id, session)| (session.attach_ticket == Some(ticket)).then_some(id))
+        {
+            self.shared.inbox.lock().unwrap().sessions.remove(&id);
+            self.remove_session(id)
+        } else {
+            None
+        };
+        if let Some(uuid) = uuid {
+            if let Some(socket) = &mut self.socket {
+                socket.discard_input(uuid);
+            }
+            // Attach and Detach are ordered on this socket. Ignore a late
+            // Attached or trailing Output for the cancelled request.
+            self.control(Request::Detach {
+                request_id: 0,
+                uuid,
+            });
         }
     }
 
@@ -622,6 +663,9 @@ impl<'a> Driver<'a> {
             s.feed_replay(history);
             s.stream_offset += split as u64;
             if s.stream_offset != end {
+                if split != 0 && s.attach_ticket.is_some() {
+                    self.report_remote(RemoteEvent::ReplayProgress(id, Instant::now()));
+                }
                 return;
             }
             self.finish_replay(id, callback);
@@ -1214,6 +1258,7 @@ impl<'a> Driver<'a> {
             Command::Attach(uuid, size, option, reply) => {
                 self.attach(uuid, size, option, reply, callback)
             }
+            Command::CancelAttach(ticket) => self.cancel_attach(ticket),
             Command::Replay(bytes, size, reply) => {
                 let _ = reply.send(self.replay(bytes, size));
             }

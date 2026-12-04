@@ -151,22 +151,27 @@ fn closing_an_uncertain_spawn_waits_for_inventory_before_archiving() {
         record.spawn_uncertain = true;
         state.sessions.push(Session::new(uuid, record));
         state.inventory.known = false;
-        if exists {
-            state
-                .runtime
-                .spawn_resolved(
-                    uuid,
-                    crate::agents::LaunchSpec {
-                        argv: vec!["/bin/sleep".into(), "30".into()],
-                        cwd: state.home.clone(),
-                        env: Vec::new(),
-                        ignored_env: Vec::new(),
-                    },
-                    GRID,
-                    Default::default(),
-                )
-                .unwrap();
-        }
+        let local = if exists {
+            Some(
+                state
+                    .runtime
+                    .spawn_resolved(
+                        uuid,
+                        crate::agents::LaunchSpec {
+                            argv: vec!["/bin/sleep".into(), "30".into()],
+                            cwd: state.home.clone(),
+                            env: Vec::new(),
+                            ignored_env: Vec::new(),
+                        },
+                        GRID,
+                        Default::default(),
+                    )
+                    .unwrap()
+                    .id,
+            )
+        } else {
+            None
+        };
         state.command(1, Action::CloseSession(uuid));
         let pending = row(&state.home, uuid);
         assert!(pending.closing && pending.archived.is_none());
@@ -178,6 +183,7 @@ fn closing_an_uncertain_spawn_waits_for_inventory_before_archiving() {
                 .any(|remote| remote.uuid == uuid && remote.exit.is_none()),
             exists
         );
+        state.sessions.last_mut().unwrap().core_id = local;
         state.listed(Ok(remotes));
         if exists {
             eventually(|| {
@@ -185,7 +191,17 @@ fn closing_an_uncertain_spawn_waits_for_inventory_before_archiving() {
                     .iter()
                     .all(|remote| remote.uuid != uuid || remote.exit.is_some())
             });
-            state.listed(Ok(remote_list(&state.home)));
+            let listed = remote_list(&state.home);
+            if !listed.iter().any(|remote| remote.uuid == uuid) {
+                // The attached IO path receives Exit even when List has
+                // already dropped the closed ring.
+                let index = state.index(uuid).unwrap();
+                state
+                    .exited(index, anyoned::protocol::Exit::Signal(libc::SIGHUP))
+                    .unwrap();
+            } else {
+                state.listed(Ok(listed));
+            }
         }
         let archived = row(&state.home, uuid);
         assert!(archived.archived.is_some());

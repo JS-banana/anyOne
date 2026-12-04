@@ -309,7 +309,9 @@ fn startup_repairs_closing_marks_absent_live_dormant_and_keeps_exited_rings() {
     assert!(remote_list(&f.home).iter().any(|r| r.uuid == exited));
     let attach_exit = reopened.workspace.focus(exited).unwrap();
     reopened.result(attach_exit).unwrap();
-    let (snapshot, _, _) = reopened.snapshot(|s| s.focused == Some(exited));
+    let (snapshot, _, _) = reopened.snapshot(|s| {
+        s.focused == Some(exited) && session(s, exited).is_some_and(|s| s.core_id.is_some())
+    });
     let id = session(&snapshot, exited).unwrap().core_id.unwrap();
     eventually(|| {
         reopened
@@ -577,4 +579,278 @@ fn incompatible_startup_preserves_live_rows_and_does_not_replace_the_daemon() {
     assert_eq!(unchanged.state, "Live");
     assert!(!unchanged.closing && unchanged.archived.is_none());
     peer.join().unwrap();
+}
+
+fn mock_live(uuid: Uuid, tail: u64) -> Remote {
+    Remote {
+        uuid,
+        pid: std::process::id() as i32,
+        size: SIZE,
+        head: 0,
+        tail,
+        exit: None,
+        group_alive: true,
+    }
+}
+
+fn attachment(conn: &mut UnixStream) -> (u32, Uuid) {
+    loop {
+        match request(conn).unwrap() {
+            Request::Attach {
+                request_id, uuid, ..
+            } => return (request_id, uuid),
+            Request::Restore { .. } => (),
+            other => panic!("expected Attach, got {other:?}"),
+        }
+    }
+}
+
+fn attached(conn: &mut UnixStream, request_id: u32, uuid: Uuid, end: u64) {
+    reply(
+        conn,
+        Wire::Attached {
+            uuid,
+            request_id,
+            pid: std::process::id() as i32,
+            size: SIZE,
+            start: 0,
+            end,
+            truncated: false,
+            restore: vec![],
+            exit: None,
+        },
+    );
+}
+
+fn unresponsive_attach_does_not_block_workspace(acknowledge: bool) {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let sessions = [
+        insert_missing(&f.home, &f.project, "Starting"),
+        insert_missing(&f.home, &f.project, "Starting"),
+    ];
+    let listener = bind(&f.home);
+    let (blocked, waiting) = mpsc::channel();
+    let (first_retry, retried) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 2);
+        list(&mut conn, sessions.map(|uuid| mock_live(uuid, 2)).into());
+        let (req, first) = attachment(&mut conn);
+        if acknowledge {
+            attached(&mut conn, req, first, 2);
+            reply(
+                &mut conn,
+                Wire::Output {
+                    uuid: first,
+                    offset: 0,
+                    bytes: b"x".to_vec(),
+                },
+            );
+        }
+        blocked.send(first).unwrap();
+        let mut attempts = 1;
+        let mut healthy = None;
+        while let Some(req) = request(&mut conn) {
+            match req {
+                Request::Detach { uuid, .. } => assert_eq!(uuid, first),
+                Request::Restore { .. } => (),
+                Request::Attach {
+                    request_id, uuid, ..
+                } if uuid != first => {
+                    assert!(healthy.replace(uuid).is_none());
+                    attached(&mut conn, request_id, uuid, 0);
+                }
+                Request::Attach {
+                    request_id, uuid, ..
+                } => {
+                    assert!(
+                        healthy.is_some(),
+                        "a stalled session retried before its peer"
+                    );
+                    attempts += 1;
+                    assert!(attempts <= 3);
+                    reply(
+                        &mut conn,
+                        Wire::Error {
+                            request_id,
+                            code: ErrorCode::System,
+                            message: String::new(),
+                        },
+                    );
+                    if attempts == 3 {
+                        first_retry.send(()).unwrap();
+                    }
+                    assert_eq!(uuid, first);
+                }
+                other => panic!("unexpected request {other:?}"),
+            }
+        }
+        assert_eq!(attempts, 3);
+    });
+    let mut client = f.open();
+    let first = waiting.recv_timeout(WAIT).unwrap();
+    let command = client.workspace.set_app_active(true).unwrap();
+    assert_eq!(client.result(command).unwrap(), Outcome::Done);
+    let (snapshot, ..) = client.snapshot(|s| s.app_active);
+    let second = *sessions.iter().find(|&&uuid| uuid != first).unwrap();
+    assert!(session(&snapshot, second).unwrap().core_id.is_none());
+    client.snapshot(|s| session(s, second).is_some_and(|s| s.core_id.is_some()));
+    retried.recv_timeout(WAIT).unwrap();
+    drop(client);
+    wire.join().unwrap();
+}
+
+#[test]
+fn attached_reply_timeout_allows_other_sessions_and_bounded_retries() {
+    unresponsive_attach_does_not_block_workspace(false);
+}
+
+#[test]
+fn stalled_replay_timeout_allows_other_sessions_and_bounded_retries() {
+    unresponsive_attach_does_not_block_workspace(true);
+}
+
+#[test]
+fn rapid_focus_changes_promote_the_latest_session_without_parallel_replay() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let uuids = [(); 3].map(|()| insert_missing(&f.home, &f.project, "Starting"));
+    let listener = bind(&f.home);
+    let (replaying, first) = mpsc::channel();
+    let (advance, chosen) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 3);
+        list(&mut conn, uuids.map(|uuid| mock_live(uuid, 1)).into());
+        let (request_id, uuid) = attachment(&mut conn);
+        attached(&mut conn, request_id, uuid, 1);
+        replaying.send(uuid).unwrap();
+        let (latest, superseded) = chosen.recv_timeout(WAIT).unwrap();
+        conn.set_nonblocking(true).unwrap();
+        assert_eq!(
+            conn.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        conn.set_nonblocking(false).unwrap();
+        reply(
+            &mut conn,
+            Wire::Output {
+                uuid,
+                offset: 0,
+                bytes: b"x".to_vec(),
+            },
+        );
+        for want in [latest, superseded] {
+            let (request_id, uuid) = attachment(&mut conn);
+            assert_eq!(uuid, want);
+            attached(&mut conn, request_id, uuid, 0);
+        }
+        while let Some(req) = request(&mut conn) {
+            assert!(matches!(req, Request::Restore { .. }));
+        }
+    });
+    let mut client = f.open();
+    let first = first.recv_timeout(WAIT).unwrap();
+    let remaining = uuids
+        .into_iter()
+        .filter(|&uuid| uuid != first)
+        .collect::<Vec<_>>();
+    let earlier = client.workspace.focus(remaining[0]).unwrap();
+    let latest = client.workspace.focus(remaining[1]).unwrap();
+    assert_eq!(client.result(earlier).unwrap(), Outcome::Done);
+    client.snapshot(|s| s.focused == Some(remaining[1]));
+    advance.send((remaining[1], remaining[0])).unwrap();
+    assert_eq!(client.result(latest).unwrap(), Outcome::Done);
+    client.snapshot(|s| s.sessions.iter().all(|s| s.core_id.is_some()));
+    drop(client);
+    wire.join().unwrap();
+}
+
+#[test]
+fn close_waits_for_the_queued_session_exit_subscription_and_keeps_the_exit_code() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let uuids = [(); 2].map(|()| insert_missing(&f.home, &f.project, "Starting"));
+    let listener = bind(&f.home);
+    let (replaying, first) = mpsc::channel();
+    let (advance, closing) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 2);
+        let remotes: Vec<_> = uuids.map(|uuid| mock_live(uuid, 1)).into();
+        list(&mut conn, remotes.clone());
+        let (request_id, uuid) = attachment(&mut conn);
+        attached(&mut conn, request_id, uuid, 1);
+        replaying.send(uuid).unwrap();
+        let closing = closing.recv_timeout(WAIT).unwrap();
+        reply(
+            &mut conn,
+            Wire::Output {
+                uuid,
+                offset: 0,
+                bytes: b"x".to_vec(),
+            },
+        );
+        let mut acknowledged = false;
+        let mut exited = false;
+        while let Some(req) = request(&mut conn) {
+            match req {
+                Request::List { request_id } => reply(
+                    &mut conn,
+                    Wire::Sessions {
+                        request_id,
+                        sessions: remotes
+                            .iter()
+                            .filter(|r| !exited || r.uuid != closing)
+                            .cloned()
+                            .collect(),
+                    },
+                ),
+                Request::Attach {
+                    request_id, uuid, ..
+                } => {
+                    assert_eq!(uuid, closing);
+                    assert!(!acknowledged);
+                    acknowledged = true;
+                    attached(&mut conn, request_id, uuid, 0);
+                }
+                Request::Close { request_id, uuid } => {
+                    assert!(acknowledged, "close before the exit subscription");
+                    assert_eq!(uuid, closing);
+                    reply(&mut conn, Wire::Ok { request_id });
+                    if !exited {
+                        reply(
+                            &mut conn,
+                            Wire::Exit {
+                                uuid,
+                                exit: Exit::Code(17),
+                            },
+                        );
+                        exited = true;
+                    }
+                }
+                Request::Restore { .. } | Request::Detach { .. } => (),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(exited);
+    });
+    let mut client = f.open();
+    let first = first.recv_timeout(WAIT).unwrap();
+    let close = *uuids.iter().find(|&&uuid| uuid != first).unwrap();
+    let command = client.workspace.close_session(close).unwrap();
+    assert_eq!(client.result(command).unwrap(), Outcome::Done);
+    let (snapshot, ..) =
+        client.snapshot(|s| session(s, close).is_some_and(|s| s.lifecycle == Lifecycle::Closing));
+    assert!(session(&snapshot, close).unwrap().core_id.is_none());
+    advance.send(close).unwrap();
+    client.snapshot(|s| session(s, close).is_none());
+    let (code, archived) = db(&f.home)
+        .query_row(
+            "SELECT last_exit_code, archived_at IS NOT NULL FROM sessions WHERE id = ?",
+            [model::uuid_text(&close)],
+            |row| Ok((row.get::<_, i32>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .unwrap();
+    assert_eq!((code, archived), (17, true));
+    drop(client);
+    wire.join().unwrap();
 }

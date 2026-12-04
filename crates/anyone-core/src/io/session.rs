@@ -58,6 +58,7 @@ pub(super) struct Session {
     pub(super) remote: Option<Uuid>,
     pub(super) replay: Option<Replay>,
     pub(super) catchup: Option<Catchup>,
+    pub(super) attach_ticket: Option<u64>,
     pub(super) recovering: bool,
     pub(super) stream_offset: u64,
     pub(super) user_input_offset: Option<u64>,
@@ -92,6 +93,7 @@ impl Session {
             remote,
             replay: None,
             catchup: None,
+            attach_ticket: None,
             recovering: false,
             stream_offset: 0,
             user_input_offset: None,
@@ -446,6 +448,7 @@ impl Session {
         fresh.visible = self.visible;
         fresh.recovering = true;
         fresh.summary.has_user_input = self.summary.has_user_input;
+        fresh.attach_ticket = self.attach_ticket;
         if self.user_input_written {
             fresh.user_input_written = true;
             fresh.user_input_offset = self.user_input_offset;

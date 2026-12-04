@@ -50,9 +50,10 @@ impl State {
             self.cancel_recovery();
         }
         let dormant = self.sessions[index].lifecycle() == Lifecycle::Dormant;
-        if !dormant {
-            self.attach(index)?;
+        if self.sessions[index].displaced {
+            return Err(Error::Detached);
         }
+        self.supersede_attach_focus();
         self.clear_unread(index, at)?;
         self.focused = Some(uuid);
         self.record_foreground(at);
@@ -60,7 +61,7 @@ impl State {
         if dormant {
             self.queue_recovery(request, uuid, false);
         } else {
-            self.complete(request, Ok(Outcome::Done));
+            self.attach_focus(index, request)?;
         }
         Ok(())
     }
@@ -148,7 +149,7 @@ impl State {
         let s = &self.sessions[index];
         if s.lifecycle() != Lifecycle::Dormant {
             // A compatible List may rediscover the original daemon while waiting.
-            self.attach(index)?;
+            self.queue_attach(index);
             self.push_snapshot();
             return Ok(RecoveryStep::Finished);
         }

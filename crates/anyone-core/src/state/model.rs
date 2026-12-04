@@ -117,6 +117,7 @@ pub(super) struct State {
     pub git_thread: Option<(GitJob, JoinHandle<()>)>,
     pub git_pending: VecDeque<(GitJob, PathBuf)>,
     pub inventory: Inventory,
+    pub attachments: attach::Attachments,
     pub recovery: Option<recovery::Recovery>,
     #[cfg(test)]
     pub scan_session: fn(&[u8]) -> std::io::Result<crate::observe::SessionProcess>,
@@ -159,6 +160,7 @@ impl State {
             git_thread: None,
             git_pending: VecDeque::new(),
             inventory: Inventory::default(),
+            attachments: attach::Attachments::default(),
             recovery: None,
             #[cfg(test)]
             scan_session: crate::observe::session_process,
@@ -198,9 +200,7 @@ impl State {
         self.list_sessions();
         let mut deferred = VecDeque::new();
         while !self.mailbox.is_stopped() {
-            if !self.inventory.listing {
-                self.attach_background();
-            }
+            self.tick_attach();
             if !self.inventory.listing
                 && self
                     .auth_deadline()
@@ -239,6 +239,7 @@ impl State {
                 .deadline()
                 .into_iter()
                 .chain(self.inventory.due.filter(|_| !self.inventory.listing))
+                .chain(self.attach_deadline())
                 .chain(
                     (!self.inventory.listing)
                         .then(|| self.auth_deadline())
@@ -324,6 +325,7 @@ impl State {
                         let uuid = session.uuid;
                         self.warn(Error::SessionDisplaced(uuid));
                     }
+                    self.attach_interrupted(id);
                 }
                 Message::Summary(id, summary) => {
                     if let Err(error) = self.summary(id, &summary) {
@@ -358,6 +360,7 @@ impl State {
         }
         if summary.io_error {
             // A lost transport is not a process exit.
+            self.attach_interrupted(id);
             let _ = self.runtime.release(id);
             self.sessions[index].core_id = None;
             self.sessions[index].pending_auth = None;
@@ -373,6 +376,9 @@ impl State {
             }
             if let Some(exit) = summary.exit {
                 self.exited(index, exit)?;
+            }
+            if summary.replay_baseline || summary.exit.is_some() {
+                self.attach_replay_finished(id);
             }
         }
         Ok(())
@@ -443,6 +449,7 @@ impl State {
             self.focused = None;
         }
         let removed = self.sessions.remove(index);
+        self.remove_attach(removed.uuid);
         self.record_foreground(Instant::now());
         if self
             .recovery

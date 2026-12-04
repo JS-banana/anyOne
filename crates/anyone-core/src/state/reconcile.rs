@@ -28,7 +28,6 @@ pub(super) struct Inventory {
     ending: HashSet<Uuid>,
     orphan_rechecks: HashMap<Uuid, u8>,
     adopting: HashSet<Uuid>,
-    attach_queue: VecDeque<Uuid>,
 }
 
 pub(super) enum GitJob {
@@ -42,31 +41,6 @@ pub(super) enum GitJob {
 }
 
 impl State {
-    fn queue_background_attach(&mut self, index: usize) {
-        let s = &self.sessions[index];
-        if s.should_attach() && !self.inventory.attach_queue.contains(&s.uuid) {
-            self.inventory.attach_queue.push_back(s.uuid);
-        }
-    }
-
-    pub(super) fn attach_background(&mut self) {
-        if self.inventory.attach_queue.is_empty() || self.sessions.iter().any(|s| s.replaying) {
-            return;
-        }
-        while let Some(uuid) = self.inventory.attach_queue.pop_front() {
-            let Ok(index) = self.index(uuid) else {
-                continue;
-            };
-            if !self.sessions[index].should_attach() {
-                continue;
-            }
-            match self.attach(index) {
-                Ok(()) => break,
-                Err(error) => self.warn(error),
-            }
-        }
-    }
-
     pub(super) fn list_sessions(&mut self) {
         self.inventory.due = None;
         if self.inventory.listing {
@@ -140,6 +114,8 @@ impl State {
                 }
             }
             io::RemoteEvent::WatchFailed(uuid) => self.warn(Error::ProcessWatchUnavailable(uuid)),
+            io::RemoteEvent::AttachResult(ticket, result) => self.attach_result(ticket, result),
+            io::RemoteEvent::ReplayProgress(id, at) => self.replay_progress(id, at),
         }
     }
 
@@ -198,13 +174,11 @@ impl State {
     fn reconcile_known(&mut self, index: usize, remote: RemoteSession) -> Result<(), Error> {
         let uuid = remote.uuid;
         self.sessions[index].remote = Some(remote.size);
-        if self.sessions[index].row.closing {
-            // Retry idempotently after an interrupted close and on startup,
-            // including exited roots whose remaining process group/ring persists.
-            self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
-        }
         if let Some(exit) = remote.exit {
             self.inventory.ending.remove(&uuid);
+            if self.sessions[index].row.closing {
+                self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
+            }
             if self.sessions[index].row.reset_vendor_on_spawn {
                 // List proved this replacement started, even if it already quit.
                 self.mark_spawned(index, remote.pid)?;
@@ -221,7 +195,11 @@ impl State {
                     .watch_exit(uuid, remote.pid)
                     .map_err(Error::Runtime)?;
             }
-            self.queue_background_attach(index);
+            if self.sessions[index].row.closing {
+                self.close_or_attach(index)?;
+            } else {
+                self.queue_attach(index);
+            }
         }
         Ok(())
     }
@@ -229,6 +207,7 @@ impl State {
     fn reconcile_missing(&mut self, index: usize) -> Result<(), Error> {
         let s = &mut self.sessions[index];
         self.inventory.ending.remove(&s.uuid);
+        let uuid = s.uuid;
         let had_remote = s.remote.take().is_some();
         if s.row.spawn_uncertain {
             self.fail_launch(index, "连接中断后，守护进程未找到本次启动的会话".into())?;
@@ -267,6 +246,7 @@ impl State {
             s.displaced = false;
             self.stop_vendor_lookup(index);
         }
+        self.remove_attach(uuid);
         Ok(())
     }
 
@@ -377,21 +357,11 @@ impl State {
             self.runtime
                 .watch_exit(remote.uuid, remote.pid)
                 .map_err(Error::Runtime)?;
-            self.queue_background_attach(self.sessions.len() - 1);
+            self.queue_attach(self.sessions.len() - 1);
             Ok(())
         })();
         if let Err(error) = adoption {
             self.warn(error);
         }
-    }
-}
-
-impl Session {
-    fn should_attach(&self) -> bool {
-        self.remote.is_some()
-            && self.core_id.is_none()
-            && !self.row.closing
-            && !self.displaced
-            && !self.ended()
     }
 }
