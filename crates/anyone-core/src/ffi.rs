@@ -162,6 +162,12 @@ pub enum AnyoneLifecycle {
     AnyoneExited = 2,
     AnyoneDormant = 3,
     AnyoneClosing = 4,
+    AnyoneRunning = 5,
+    AnyoneWaitingPermission = 6,
+    AnyoneWaitingQuestion = 7,
+    AnyoneWaitingAuth = 8,
+    AnyoneReady = 9,
+    AnyoneError = 10,
 }
 
 #[repr(C)]

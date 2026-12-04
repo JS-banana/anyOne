@@ -1,7 +1,7 @@
 //! List is observational: only a successful compatible reply can prove absence.
 use super::{
     commands::insert_session,
-    model::{Session, uuid_text},
+    model::{Session, now, uuid_text},
     *,
 };
 use crate::{agents::AgentKind, observe};
@@ -99,7 +99,7 @@ impl State {
             io::RemoteEvent::ProcessEnded(uuid) => {
                 if let Ok(index) = self.index(uuid) {
                     let s = &self.sessions[index];
-                    if s.lifecycle() == Lifecycle::Live && (s.core_id.is_none() || s.displaced) {
+                    if !s.ended() && s.remote.is_some() && (s.core_id.is_none() || s.displaced) {
                         self.inventory.ending.insert(uuid);
                         self.schedule_list();
                     }
@@ -173,7 +173,7 @@ impl State {
             self.inventory.ending.remove(&uuid);
             self.exited(index, exit)?;
         } else {
-            self.mark_live(index, remote.pid)?;
+            self.mark_spawned(index, remote.pid)?;
             let s = &self.sessions[index];
             if (s.core_id.is_none() || s.displaced)
                 && !s.row.closing
@@ -198,18 +198,21 @@ impl State {
             }
         } else if s.row.closing {
             self.archive(index)?;
-        } else if !s.queued_launch && matches!(s.lifecycle(), Lifecycle::Starting | Lifecycle::Live)
-        {
+        } else if !s.queued_launch && !s.ended() && s.lifecycle() != Lifecycle::Dormant {
             let lifecycle = Lifecycle::Dormant.as_str();
-            self.store.update_session_status(
+            let time = now()?;
+            self.store.record_program_status(
                 &s.row.id,
                 store::SessionStatus {
                     state: lifecycle,
                     unread: s.row.unread,
-                    last_active_at: s.row.last_active_at,
+                    last_active_at: time,
                 },
+                None,
             )?;
             s.row.state = lifecycle.into();
+            s.row.last_active_at = time;
+            s.row.last_error = None;
             self.push.pending = true;
             if let Some(id) = s.core_id.take() {
                 let _ = self.runtime.release(id);
@@ -317,7 +320,7 @@ impl State {
                 project,
                 &cwd,
                 launch,
-                Lifecycle::Live,
+                Lifecycle::initial(kind.as_str()),
                 Some((pid, started_at)),
             )?;
             let mut session = Session::new(remote.uuid, row);

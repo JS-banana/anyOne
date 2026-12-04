@@ -230,7 +230,7 @@ impl Client {
             .unwrap();
         assert_eq!(self.result(request).unwrap(), Outcome::Session(uuid));
         assert!(self.queued.iter().any(|event| matches!(event, Seen::Snapshot(s, ..)
-            if session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live && s.core_id.is_some()))),
+            if session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Starting && s.core_id.is_some()))),
             "the new core id must be published before the command result");
         uuid
     }
@@ -493,7 +493,7 @@ fn close_records_intent_ignores_detached_and_archives_after_exit() {
         assert_eq!(uuid, closed);
         let closing = row(&home, uuid);
         assert!(closing.closing && closing.archived.is_none());
-        assert_eq!(closing.state, "Live");
+        assert_eq!(closing.state, "Starting");
         reply(&mut conn, Wire::Ok { request_id });
         seen.send(()).unwrap();
         exit_now.recv_timeout(WAIT).unwrap();
@@ -587,9 +587,8 @@ fn persists_fingerprint_and_restarts_without_attaching_then_replays_on_focus() {
     let mut client = f.open();
     let project = client.project(&f.project);
     let uuid = client.launch(&f.project, project, 1);
-    let (live, _, _) =
-        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live));
-    assert_eq!(live.running_count, 1);
+    let (live, _, _) = client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
+    assert_eq!(live.running_count, 0);
     assert!(!format!("{live:?}").contains("snapshot-secret-9ea"));
     let bound = row(&f.home, uuid);
     assert_eq!(bound.pid, session(&live, uuid).unwrap().pid);
@@ -605,14 +604,14 @@ fn persists_fingerprint_and_restarts_without_attaching_then_replays_on_focus() {
     // Use the warmed cache without starting a refresh that could race sampling.
     let mut client = Client::open_inner(&f.home, None, None);
     let (reopened, _, state_thread) =
-        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live));
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Starting));
     assert!(session(&reopened, uuid).unwrap().core_id.is_none());
     assert_eq!(remote_list(&f.home)[0].pid, bound.pid.unwrap() as i32);
-    // Not even a passive Live session needs periodic mailbox polling.
+    // Not even a passive session needs periodic mailbox polling.
     let cpu = thread_cpu_micros(state_thread);
     thread::sleep(Duration::from_millis(500));
     let idle = thread_cpu_micros(state_thread) - cpu;
-    println!("unattached Live, state thread idle for 500ms: {idle} µs CPU");
+    println!("unattached agent, state thread idle for 500ms: {idle} µs CPU");
     // Reopening can leave a one-off wakeup inside the sampling window.
     assert!(idle < 200, "state thread used {idle} µs CPU in 500ms");
 
@@ -638,7 +637,7 @@ fn persists_fingerprint_and_restarts_without_attaching_then_replays_on_focus() {
     let second_id = second.attach(uuid, SIZE).unwrap();
     client.wait(|event| matches!(event, Seen::Detached(raw) if *raw == id));
     client.snapshot(|s| {
-        session(s, uuid).is_some_and(|s| s.displaced && s.lifecycle == Lifecycle::Live)
+        session(s, uuid).is_some_and(|s| s.displaced && s.lifecycle == Lifecycle::Starting)
     });
     let focus = client.workspace.focus(uuid).unwrap();
     assert!(matches!(client.result(focus), Err(Error::Detached)));
@@ -652,6 +651,7 @@ fn background_exits_are_throttled_and_the_last_snapshot_has_both() {
     script(
         &f.bin.join("claude"),
         r#"
+        printf '\033]7501;state=working:app=claude\007'
         while [ ! -e "$HOME/finish" ]; do /bin/sleep .01; done
         exit 32
     "#,

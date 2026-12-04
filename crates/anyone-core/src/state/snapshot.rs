@@ -9,6 +9,7 @@ pub struct WorkspaceSnapshot {
     pub profiles: Vec<ProfileSnapshot>,
     pub sessions: Vec<SessionSnapshot>,
     pub running_count: usize,
+    pub prevent_sleep: bool,
     pub focused: Option<Uuid>,
     pub app_active: bool,
     pub environment_refresh: Option<(bool, u64)>,
@@ -87,7 +88,7 @@ impl State {
             .map(|s| {
                 let row = &s.row;
                 let lifecycle = s.lifecycle();
-                running_count += usize::from(lifecycle == Lifecycle::Live);
+                running_count += usize::from(lifecycle == Lifecycle::Running);
                 SessionSnapshot {
                     uuid: s.uuid,
                     project_id: row.project_id,
@@ -119,6 +120,7 @@ impl State {
             profiles,
             sessions,
             running_count,
+            prevent_sleep: running_count != 0,
             focused: self.focused,
             app_active: self.app_active,
             environment_refresh: self.environment_refresh,

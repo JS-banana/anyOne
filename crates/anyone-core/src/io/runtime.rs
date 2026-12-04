@@ -18,6 +18,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle, ThreadId};
+use std::time::Instant;
 
 // Preallocate both mailbox batches; high-frequency motion alone cannot grow them.
 pub(super) const MOTION_QUEUE_LIMIT: usize = 256;
@@ -75,6 +76,7 @@ pub(crate) struct Spawned {
     pub id: u64,
     pub uuid: [u8; 36],
     pub pid: i32,
+    pub at: Instant,
 }
 
 pub(super) struct ResolvedSpawn {
@@ -89,6 +91,7 @@ pub struct Summary {
     pub status: Option<ProgramStatus>,
     pub has_user_input: bool,
     pub replay_baseline: bool,
+    pub(crate) status_changes: Vec<StatusChange>,
     pub title: String,
     pub bells: u32,
     pub notification: Option<Notification>,
@@ -99,6 +102,14 @@ pub struct Summary {
     pub dropped_clipboard: u64,
     pub callback_panicked: bool,
     pub io_error: bool,
+}
+
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct StatusChange {
+    pub status: ProgramStatus,
+    pub at: Instant,
+    pub has_user_input: bool,
 }
 
 pub enum Event<'a> {

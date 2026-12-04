@@ -1,9 +1,11 @@
 //! Terminal state, effects, and the deadlines for publishing changes.
 use super::{
     IO_BUDGET, RESTORE_REQUEST,
-    runtime::{Callback, Command, Error, Event, Input, Screen, Shared, Summary, WRITE_LIMIT},
+    runtime::{
+        Callback, Command, Error, Event, Input, Screen, Shared, StatusChange, Summary, WRITE_LIMIT,
+    },
 };
-use crate::vt::{Effects, HOLD_LIMIT, RestoreError, pointer::MouseMode};
+use crate::vt::{Effects, HOLD_LIMIT, ProgramStatus, RestoreError, pointer::MouseMode};
 use anyoned::protocol::{Exit, Request, Size, Uuid};
 use std::time::{Duration, Instant};
 
@@ -71,6 +73,7 @@ pub(super) struct Session {
     engine_hold: Option<Instant>,
     hold_due: Option<Instant>,
     pub(super) summary: Summary,
+    last_status_change: Option<ProgramStatus>,
     last_summary: Option<Instant>,
     summary_pending: bool,
     final_sent: bool,
@@ -101,6 +104,7 @@ impl Session {
             engine_hold: None,
             hold_due: None,
             summary: Summary::default(),
+            last_status_change: None,
             last_summary: None,
             summary_pending: false,
             final_sent: false,
@@ -218,6 +222,28 @@ impl Session {
         self.summary_pending |= changed;
         if let Some(status) = effects.status {
             s.status = status;
+        }
+        for status in effects.status_changes {
+            // An agy auth report can outlast startup's one-second grace.
+            if (status.state, status.kind) != (3, 3)
+                && self
+                    .last_status_change
+                    .as_ref()
+                    .is_some_and(|last| last.same_state(&status))
+            {
+                continue;
+            }
+            self.last_status_change = Some(status.clone());
+            if !output {
+                // Only the final effective status is a baseline. clear leaves
+                // this unchanged, even when it is the last report in history.
+                s.status_changes.clear();
+            }
+            s.status_changes.push(StatusChange {
+                status,
+                at: now,
+                has_user_input: s.has_user_input,
+            });
         }
         if let Some(title) = effects.title {
             s.title = title;
@@ -417,6 +443,7 @@ impl Session {
         callback(id, Event::Summary(&self.summary));
         self.summary_pending = false;
         self.summary.bells = 0;
+        self.summary.status_changes.clear();
         self.summary.clipboard = None;
         self.summary.notification = None;
         self.final_sent = self.summary.exit.is_some();

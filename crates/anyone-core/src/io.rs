@@ -657,6 +657,7 @@ impl<'a> Driver<'a> {
                             id,
                             uuid: *uuid.as_bytes(),
                             pid,
+                            at: Instant::now(),
                         }));
                     } else {
                         let _ = pending.reply.send(Err(SpawnError::Uncertain));

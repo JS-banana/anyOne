@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn insert_missing(home: &Path, cwd: &Path, lifecycle: Lifecycle) -> Uuid {
+pub(super) fn insert_missing(home: &Path, cwd: &Path, state: &str) -> Uuid {
     let (mut store, _) = store::Store::open_at(home).unwrap();
     let project = store
         .insert_project(&store::ProjectFields {
@@ -19,10 +19,20 @@ pub(super) fn insert_missing(home: &Path, cwd: &Path, lifecycle: Lifecycle) -> U
         project,
         cwd,
         store::SessionLaunch::Profile(1),
-        lifecycle,
+        Lifecycle::Starting,
         None,
     )
     .unwrap();
+    store
+        .update_session_status(
+            model::uuid_text(&uuid),
+            store::SessionStatus {
+                state,
+                unread: false,
+                last_active_at: 1,
+            },
+        )
+        .unwrap();
     uuid
 }
 
@@ -30,7 +40,7 @@ pub(super) fn insert_missing(home: &Path, cwd: &Path, lifecycle: Lifecycle) -> U
 fn startup_binds_fingerprint_for_a_spawned_but_uncommitted_start() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
-    let uuid = insert_missing(&f.home, &f.project, Lifecycle::Starting);
+    let uuid = insert_missing(&f.home, &f.project, "Starting");
     let rt = daemon.runtime(Box::new(|_, _| {}));
     let spawned = rt
         .spawn_resolved(
@@ -51,8 +61,9 @@ fn startup_binds_fingerprint_for_a_spawned_but_uncommitted_start() {
     drop(rt);
 
     let mut client = f.open();
-    let (snapshot, ..) =
-        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live));
+    let (snapshot, ..) = client.snapshot(|s| {
+        session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Starting && s.pid.is_some())
+    });
     assert!(session(&snapshot, uuid).unwrap().core_id.is_none());
     let bound = row(&f.home, uuid);
     assert_eq!(bound.pid, Some(spawned.pid as u32));
@@ -88,7 +99,7 @@ fn startup_repairs_closing_marks_absent_live_dormant_and_keeps_exited_rings() {
         );
     }
     f.warm();
-    let missing = insert_missing(&f.home, &f.project, Lifecycle::Live);
+    let missing = insert_missing(&f.home, &f.project, "Live");
     let mut old = f.open();
     let project = old.project(&f.project);
     let closing = old.launch(&f.project, project, 1);
@@ -270,7 +281,7 @@ fn adopts_live_worktree_sessions_after_the_database_is_lost_or_rebuilt() {
             .iter()
             .find(|p| p.agent_kind == "agy" && p.is_default)
             .unwrap();
-        assert_eq!(adopted.lifecycle, Lifecycle::Live);
+        assert_eq!(adopted.lifecycle, Lifecycle::Starting);
         assert!(adopted.core_id.is_none());
         assert_eq!(adopted.pid, Some(pid as u32));
         assert_eq!(
@@ -337,7 +348,7 @@ fn incompatible_startup_preserves_live_rows_and_does_not_replace_the_daemon() {
     let temp = temp();
     let f = Fixture::new(temp.path());
     f.warm();
-    let uuid = insert_missing(&f.home, &f.project, Lifecycle::Live);
+    let uuid = insert_missing(&f.home, &f.project, "Live");
     let listener = bind(&f.home);
     let launch_listener = listener.try_clone().unwrap();
     let binary = f.bin.join("fake-daemon");
@@ -370,7 +381,10 @@ fn incompatible_startup_preserves_live_rows_and_does_not_replace_the_daemon() {
         )
     });
     let (snapshot, _, _) = client.snapshot(|s| session(s, uuid).is_some());
-    assert_eq!(session(&snapshot, uuid).unwrap().lifecycle, Lifecycle::Live);
+    assert_eq!(
+        session(&snapshot, uuid).unwrap().lifecycle,
+        Lifecycle::Starting
+    );
     let req = client.workspace.focus(uuid).unwrap();
     assert!(matches!(
         client.result(req),

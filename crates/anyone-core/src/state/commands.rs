@@ -480,7 +480,11 @@ impl State {
         if s.visible {
             let _ = self.runtime.visible(spawned.id, true);
         }
-        self.mark_live(index, spawned.pid)?;
+        self.mark_spawned(index, spawned.pid)?;
+        if self.sessions[index].row.agent_kind == "agy" {
+            self.sessions[index].agy_auth_grace =
+                Some(spawned.at + std::time::Duration::from_secs(1));
+        }
         if !self.inventory.known {
             // An explicit launch may replace a previously incompatible but
             // now idle daemon. Reconcile only after connecting successfully.
@@ -493,36 +497,50 @@ impl State {
 
     pub(super) fn fail_launch(&mut self, index: usize, reason: String) -> Result<(), Error> {
         let s = &mut self.sessions[index];
-        self.store.record_launch_failure(&s.row.id, &reason)?;
+        let time = now()?;
+        self.store.record_launch_failure(&s.row.id, &reason, time)?;
         s.row.state = Lifecycle::Exited.as_str().into();
+        s.row.last_active_at = time;
         s.row.last_error = Some(reason);
         s.row.spawn_uncertain = false;
         self.push.pending = true;
         Ok(())
     }
 
-    pub(super) fn mark_live(&mut self, index: usize, pid: i32) -> Result<(), Error> {
+    pub(super) fn mark_spawned(&mut self, index: usize, pid: i32) -> Result<(), Error> {
         let pid_unsigned = u32::try_from(pid)
             .ok()
             .filter(|&pid| pid > 1)
             .ok_or(Error::Invalid)?;
         let s = &mut self.sessions[index];
-        if s.row.state == "Live"
-            && s.row.pid == Some(pid_unsigned)
-            && s.row.pid_started_at.is_some()
-        {
+        let same_pid = s.row.pid == Some(pid_unsigned);
+        let existing = same_pid
+            && !s.row.spawn_uncertain
+            && !s.ended()
+            && s.row.state != Lifecycle::Dormant.as_str();
+        if existing && s.row.pid_started_at.is_some() && s.row.state != "Live" {
             return Ok(());
         }
         let started = observe::start_time(pid).ok().flatten();
-        if s.row.state == Lifecycle::Live.as_str()
-            && s.row.pid == Some(pid_unsigned)
-            && s.row.pid_started_at == started
-        {
+        if existing && s.row.state != "Live" {
+            if s.row.pid_started_at != started {
+                self.store
+                    .update_process_fingerprint(&s.row.id, Some(pid_unsigned), started)?;
+                s.row.pid_started_at = started;
+                self.push.pending = true;
+            }
             return Ok(());
         }
+        let state = Lifecycle::initial(&s.row.agent_kind);
+        let time = if Lifecycle::from_row(&s.row) == state {
+            s.row.last_active_at
+        } else {
+            now()?
+        };
         self.store
-            .mark_session_live(&s.row.id, pid_unsigned, started)?;
-        s.row.state = Lifecycle::Live.as_str().into();
+            .record_spawn(&s.row.id, state.as_str(), time, pid_unsigned, started)?;
+        s.row.state = state.as_str().into();
+        s.row.last_active_at = time;
         s.row.pid = Some(pid_unsigned);
         s.row.pid_started_at = started;
         s.row.last_exit_code = None;
@@ -538,7 +556,7 @@ impl State {
         if s.displaced {
             return Err(Error::Detached);
         }
-        if s.core_id.is_none() && matches!(s.lifecycle(), Lifecycle::Live | Lifecycle::Exited) {
+        if s.core_id.is_none() && !s.row.closing {
             if let Some(size) = s.remote {
                 let option = s.row.launch.option_as_alt.as_str().into();
                 let id = match self.runtime.attach_with_option(s.uuid, size, option) {
@@ -555,7 +573,10 @@ impl State {
                 if s.visible {
                     self.runtime.visible(id, true).map_err(Error::Runtime)?;
                 }
-            } else if s.lifecycle() == Lifecycle::Live {
+            } else if !s.ended()
+                && s.lifecycle() != Lifecycle::Dormant
+                && (s.row.pid.is_some() || s.row.state == "Live")
+            {
                 let error = if self.inventory.incompatible {
                     RuntimeError::DaemonIncompatible
                 } else {
@@ -586,7 +607,7 @@ impl State {
         if s.remote.is_some() {
             self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
         }
-        if !s.row.spawn_uncertain && (s.remote.is_none() || s.row.state == "Exited") {
+        if !s.row.spawn_uncertain && (s.remote.is_none() || s.ended()) {
             self.archive(index)?;
         } else {
             self.schedule_list();

@@ -5,6 +5,7 @@ mod instance;
 mod model;
 mod reconcile;
 mod snapshot;
+mod status;
 #[cfg(test)]
 mod tests;
 
@@ -19,9 +20,9 @@ pub use crate::{
 };
 pub use anyoned::protocol::{Size, Uuid};
 use commands::Action;
-pub use model::Lifecycle;
 use model::State;
 pub use snapshot::{ProfileSnapshot, SessionSnapshot, WorkspaceSnapshot};
+pub use status::{Lifecycle, WaitingKind};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},

@@ -9,27 +9,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Lifecycle {
-    Starting,
-    Live,
-    Exited,
-    Dormant,
-    Closing,
-}
-
-impl Lifecycle {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Starting => "Starting",
-            Self::Live => "Live",
-            Self::Exited => "Exited",
-            Self::Dormant => "Dormant",
-            Self::Closing => "Closing",
-        }
-    }
-}
-
 pub(super) fn uuid_text(uuid: &Uuid) -> &str {
     std::str::from_utf8(uuid.as_bytes()).expect("protocol UUID is ASCII")
 }
@@ -56,6 +35,7 @@ pub(super) struct Session {
     pub visible: bool,
     pub displaced: bool,
     pub queued_launch: bool,
+    pub agy_auth_grace: Option<Instant>,
 }
 
 impl Session {
@@ -68,6 +48,7 @@ impl Session {
             visible: false,
             displaced: false,
             queued_launch: false,
+            agy_auth_grace: None,
         }
     }
 
@@ -75,13 +56,12 @@ impl Session {
         if self.row.closing {
             return Lifecycle::Closing;
         }
-        match self.row.state.as_str() {
-            "Starting" => Lifecycle::Starting,
-            "Live" => Lifecycle::Live,
-            "Exited" => Lifecycle::Exited,
-            "Closing" => Lifecycle::Closing,
-            _ => Lifecycle::Dormant,
-        }
+        Lifecycle::from_row(&self.row)
+    }
+
+    pub(super) fn ended(&self) -> bool {
+        matches!(self.row.state.as_str(), "Exited")
+            || (self.row.state == "Error" && self.row.pid.is_none())
     }
 }
 
@@ -292,8 +272,11 @@ impl State {
             self.sessions[index].core_id = None;
             self.push.pending = true;
             self.schedule_list();
-        } else if let Some(exit) = summary.exit {
-            self.exited(index, exit)?;
+        } else {
+            self.apply_statuses(index, summary)?;
+            if let Some(exit) = summary.exit {
+                self.exited(index, exit)?;
+            }
         }
         Ok(())
     }
@@ -305,26 +288,37 @@ impl State {
             Exit::Signal(signal) => (None, Some(signal)),
             Exit::Unknown => (None, None),
         };
-        if s.row.state != "Exited"
-            || s.row.last_error.is_some()
+        let error = match exit {
+            Exit::Code(code) if code != 0 => Some(format!("退出码 {code}")),
+            Exit::Signal(signal) if !s.row.closing => Some(format!("信号 {signal}")),
+            _ => None,
+        };
+        let lifecycle = if error.is_some() {
+            Lifecycle::Error
+        } else {
+            Lifecycle::Exited
+        };
+        if s.row.state != lifecycle.as_str()
+            || s.row.last_error != error
             || (s.row.last_exit_code, s.row.last_exit_signal) != (code, signal)
         {
             let last_active_at = now()?;
             self.store.record_exit(
                 &s.row.id,
                 store::SessionStatus {
-                    state: Lifecycle::Exited.as_str(),
+                    state: lifecycle.as_str(),
                     unread: s.row.unread,
                     last_active_at,
                 },
                 code,
                 signal,
+                error.as_deref(),
             )?;
-            s.row.state = Lifecycle::Exited.as_str().into();
+            s.row.state = lifecycle.as_str().into();
             s.row.last_active_at = last_active_at;
             s.row.last_exit_code = code;
             s.row.last_exit_signal = signal;
-            s.row.last_error = None;
+            s.row.last_error = error;
             s.row.pid = None;
             s.row.pid_started_at = None;
             s.row.spawn_uncertain = false;

@@ -4,7 +4,7 @@ use super::{reconciliation::insert_missing, *};
 fn transient_list_error_retries_and_unblocks_existing_session_commands() {
     let temp = temp();
     let f = Fixture::new(temp.path());
-    let uuid = insert_missing(&f.home, &f.project, Lifecycle::Live);
+    let uuid = insert_missing(&f.home, &f.project, "Live");
     let listener = bind(&f.home);
     let peer = thread::spawn(move || {
         let mut conn = accepted(listener, protocol::VERSION, 0);
@@ -39,7 +39,7 @@ fn rejected_spawn_after_daemon_replacement_still_reconciles() {
     let temp = temp();
     let f = Fixture::new(temp.path());
     f.warm();
-    let existing = insert_missing(&f.home, &f.project, Lifecycle::Live);
+    let existing = insert_missing(&f.home, &f.project, "Live");
     let listener = bind(&f.home);
     let launch = listener.try_clone().unwrap();
     let path = f.home.join("run/anyoned.sock");
@@ -191,7 +191,7 @@ fn reconnect_focus_restores_visibility_without_another_set_visible() {
     list_sent.recv_timeout(WAIT).unwrap();
     client.snapshot(|s| {
         session(s, uuid)
-            .is_some_and(|s| s.visible && s.core_id.is_none() && s.lifecycle == Lifecycle::Live)
+            .is_some_and(|s| s.visible && s.core_id.is_none() && s.lifecycle == Lifecycle::Starting)
     });
     let focus = client.workspace.focus(uuid).unwrap();
     client.result(focus).unwrap();
@@ -217,7 +217,7 @@ fn rejected_attach_forgets_the_stale_ring_and_requests_a_list() {
     ] {
         let temp = temp();
         let f = Fixture::new(temp.path());
-        let uuid = insert_missing(&f.home, &f.project, Lifecycle::Exited);
+        let uuid = insert_missing(&f.home, &f.project, "Exited");
         let listener = bind(&f.home);
         let (sent, listed) = mpsc::channel();
         let peer = thread::spawn(move || {
@@ -302,11 +302,13 @@ fn submitted_spawn_losing_reply_stays_starting_until_list_proves_the_outcome() {
         assert!(waiting.error.is_none() && waiting.archived.is_none());
         continue_list.send(()).unwrap();
         let want = if exists {
-            Lifecycle::Live
+            Lifecycle::Starting
         } else {
             Lifecycle::Exited
         };
-        let (s, ..) = client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == want));
+        let (s, ..) = client.snapshot(|s| {
+            session(s, uuid).is_some_and(|s| s.lifecycle == want && s.pid.is_some() == exists)
+        });
         let record = row(&f.home, uuid);
         assert_eq!(record.state, want.as_str());
         assert_eq!(record.error.is_some(), !exists);
@@ -323,7 +325,7 @@ fn archived_close_intent_reissues_close_instead_of_reinserting() {
     let temp = temp();
     let f = Fixture::new(temp.path());
     f.warm();
-    let uuid = insert_missing(&f.home, &f.project, Lifecycle::Live);
+    let uuid = insert_missing(&f.home, &f.project, "Live");
     {
         let (mut store, _) = store::Store::open_at(&f.home).unwrap();
         store

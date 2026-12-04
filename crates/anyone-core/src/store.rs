@@ -465,17 +465,38 @@ impl Store {
         )
     }
 
-    pub fn mark_session_live(
+    pub(crate) fn record_program_status(
         &mut self,
         id: &str,
+        status: SessionStatus<'_>,
+        error: Option<&str>,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET state = ?2, unread = ?3, last_active_at = ?4, last_error = ?5
+             WHERE id = ?1",
+            params![
+                id,
+                status.state,
+                status.unread,
+                status.last_active_at,
+                error
+            ],
+        )
+    }
+
+    pub(crate) fn record_spawn(
+        &mut self,
+        id: &str,
+        state: &str,
+        last_active_at: i64,
         pid: u32,
         started_at: Option<i64>,
     ) -> Result<(), Error> {
         self.change(
-            "UPDATE sessions SET state = 'Live', pid = ?2, pid_started_at = ?3,
+            "UPDATE sessions SET state = ?4, last_active_at = ?5, pid = ?2, pid_started_at = ?3,
                 last_exit_code = NULL, last_exit_signal = NULL, last_error = NULL,
                 spawn_uncertain = 0 WHERE id = ?1",
-            params![id, pid, started_at],
+            params![id, pid, started_at, state, last_active_at],
         )
     }
 
@@ -497,11 +518,16 @@ impl Store {
             .optional()?)
     }
 
-    pub fn record_launch_failure(&mut self, id: &str, reason: &str) -> Result<(), Error> {
+    pub fn record_launch_failure(
+        &mut self,
+        id: &str,
+        reason: &str,
+        last_active_at: i64,
+    ) -> Result<(), Error> {
         self.change(
             "UPDATE sessions SET state = 'Exited', last_error = ?2, pid = NULL,
-                pid_started_at = NULL, spawn_uncertain = 0 WHERE id = ?1",
-            params![id, reason],
+                pid_started_at = NULL, spawn_uncertain = 0, last_active_at = ?3 WHERE id = ?1",
+            params![id, reason, last_active_at],
         )
     }
 
@@ -543,10 +569,11 @@ impl Store {
         status: SessionStatus<'_>,
         code: Option<i32>,
         signal: Option<i32>,
+        error: Option<&str>,
     ) -> Result<(), Error> {
         self.change(
             "UPDATE sessions SET state = ?2, unread = ?3, last_active_at = ?4,
-                last_exit_code = ?5, last_exit_signal = ?6, last_error = NULL, pid = NULL,
+                last_exit_code = ?5, last_exit_signal = ?6, last_error = ?7, pid = NULL,
                 pid_started_at = NULL, spawn_uncertain = 0 WHERE id = ?1",
             params![
                 id,
@@ -554,7 +581,8 @@ impl Store {
                 status.unread,
                 status.last_active_at,
                 code,
-                signal
+                signal,
+                error,
             ],
         )
     }

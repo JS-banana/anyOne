@@ -59,10 +59,15 @@ impl From<&str> for AnyoneOptionAsAlt {
 
 impl From<state::Lifecycle> for AnyoneLifecycle {
     fn from(value: state::Lifecycle) -> Self {
-        use state::Lifecycle::*;
+        use state::{Lifecycle::*, WaitingKind};
         match value {
             Starting => Self::AnyoneStarting,
-            Live => Self::AnyoneLive,
+            Running => Self::AnyoneRunning,
+            WaitingInput(WaitingKind::Permission) => Self::AnyoneWaitingPermission,
+            WaitingInput(WaitingKind::Question) => Self::AnyoneWaitingQuestion,
+            WaitingInput(WaitingKind::Auth) => Self::AnyoneWaitingAuth,
+            Ready => Self::AnyoneReady,
+            Error => Self::AnyoneError,
             Exited => Self::AnyoneExited,
             Dormant => Self::AnyoneDormant,
             Closing => Self::AnyoneClosing,

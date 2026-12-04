@@ -16,6 +16,14 @@ pub struct ProgramStatus {
     pub message: String,
 }
 
+impl ProgramStatus {
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        self.state == other.state
+            && (self.state != 3 || self.kind == other.kind)
+            && (self.state != 4 || self.message == other.message)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
     pub title: String,
@@ -27,6 +35,7 @@ pub(crate) struct Effects {
     pub replies: Vec<Vec<u8>>,
     // Some(None) is a root clear; None means there was no root report.
     pub status: Option<Option<ProgramStatus>>,
+    pub status_changes: Vec<ProgramStatus>,
     pub title: Option<String>,
     pub bells: u32,
     pub notification: Option<Notification>,
@@ -240,6 +249,14 @@ extern "C" fn program_status(_: Handle, data: *mut c_void, report: *const Status
         #[cfg(test)]
         if r.trace {
             r.reports.push(status.clone());
+        }
+        if status.state != 5
+            && r.effects
+                .status_changes
+                .last()
+                .is_none_or(|last| !last.same_state(&status))
+        {
+            r.effects.status_changes.push(status.clone());
         }
         r.effects.status = Some((status.state != 5).then_some(status));
     });
