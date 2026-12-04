@@ -407,10 +407,8 @@ fn measure_resume_key_latency(compressed: bool) {
         sleep_until(start + PERIOD * index);
         let pressed = Instant::now();
         // SAFETY: the runtime and key are live and the key borrows static text.
-        assert_eq!(
-            unsafe { anyone_session_key(&rt, probe, &key) },
-            AnyoneStatus::AnyoneOk
-        );
+        let status = unsafe { anyone_session_key(&rt, probe, &key) };
+        assert_eq!(status, AnyoneStatus::AnyoneOk);
         let (id, dirtied) = echo.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(id, probe);
         assert!(dirtied >= pressed);
