@@ -82,6 +82,7 @@ final class WorkspaceTerminalPane: NSView {
     message.toolTip = notice?.text
     close.isHidden = notice?.canClose != true
     recover.isHidden = notice?.canRecover != true
+    recover.title = notice?.recoveryConfirmation == true ? "仍然恢复" : "恢复"
     banner.isHidden = notice == nil
   }
 }

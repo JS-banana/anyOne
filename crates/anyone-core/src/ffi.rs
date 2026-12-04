@@ -210,6 +210,7 @@ pub struct AnyoneWorkspaceSession {
     pub exit_kind: AnyoneExitKind,
     pub exit_value: i32,
     pub last_error: AnyoneText,
+    pub recovery_confirmation: bool,
     pub visible: bool,
     pub displaced: bool,
     /// Unix epoch milliseconds.
@@ -421,6 +422,20 @@ pub unsafe extern "C" fn anyone_workspace_focus(
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle and request output for this call.
     unsafe { workspace::submit(ws, request, |ws| ws.focus(uuid.into())) }
+}
+
+/// Confirms the displayed recovery prompt for the currently focused session.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_confirm_recovery(
+    ws: *const AnyoneWorkspace,
+    uuid: AnyoneUuid,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.confirm_recovery(uuid.into())) }
 }
 
 /// Queues a session visibility change.

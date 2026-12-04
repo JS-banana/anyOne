@@ -19,7 +19,9 @@ impl From<state::Error> for AnyoneStatus {
             AdoptionUnavailable(_) => Self::AnyoneAdoptionUnavailable,
             ProcessWatchUnavailable(_) => Self::AnyoneProcessWatchUnavailable,
             OldProcessRunning => Self::AnyoneOldProcessRunning,
-            OldProcessUnavailable => Self::AnyoneOldProcessUnavailable,
+            OldProcessUnavailable | RecoveryConfirmationRequired => {
+                Self::AnyoneOldProcessUnavailable
+            }
             Detached | SessionDisplaced(_) => Self::AnyoneWorkspaceDetached,
             Launch(crate::agents::LaunchError::CwdUnavailable) => {
                 Self::AnyoneRecoveryCwdUnavailable
@@ -137,6 +139,7 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 exit_kind,
                 exit_value,
                 last_error: optional(s.last_error.as_deref()),
+                recovery_confirmation: s.recovery_confirmation,
                 visible: s.visible,
                 displaced: s.displaced,
                 created_at: s.created_at,

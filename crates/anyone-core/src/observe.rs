@@ -228,20 +228,49 @@ fn parse_arguments(bytes: &[u8]) -> Option<Vec<OsString>> {
         .collect()
 }
 
-fn has_session_id(bytes: &[u8], uuid: &[u8]) -> bool {
-    let Some((count, strings)) = argument_strings(bytes) else {
-        return false;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SessionProcess {
+    Gone,
+    Running,
+    Incomplete,
+}
+
+fn session_marker(bytes: &[u8], uuid: &[u8]) -> SessionProcess {
+    let Some((count, mut strings)) = argument_strings(bytes) else {
+        return SessionProcess::Incomplete;
     };
-    strings
-        .skip(count)
-        .map_while(|entry| entry.strip_suffix(&[0]))
-        .take_while(|entry| !entry.is_empty())
-        .any(|entry| entry.strip_prefix(b"ANYONE_SESSION_ID=") == Some(uuid))
+    if strings
+        .nth(count - 1)
+        .and_then(|arg| arg.strip_suffix(&[0]))
+        .is_none()
+    {
+        return SessionProcess::Incomplete;
+    }
+    // XNU truncates KERN_PROCARGS2 at the end of argv for protected
+    // processes. An empty environment also cannot prove a complete read.
+    let mut complete = false;
+    for entry in strings {
+        let Some(entry) = entry.strip_suffix(&[0]) else {
+            return SessionProcess::Incomplete;
+        };
+        if entry.is_empty() {
+            break;
+        }
+        if entry.strip_prefix(b"ANYONE_SESSION_ID=") == Some(uuid) {
+            return SessionProcess::Running;
+        }
+        complete |= entry.contains(&b'=');
+    }
+    if complete {
+        SessionProcess::Gone
+    } else {
+        SessionProcess::Incomplete
+    }
 }
 
 /// Check only the current user's processes and retain only the existence of
 /// an exact session marker. Processes can disappear during the scan.
-pub(crate) fn session_process(uuid: &[u8]) -> io::Result<OldProcess> {
+pub(crate) fn session_process(uuid: &[u8]) -> io::Result<SessionProcess> {
     const PROC_UID_ONLY: u32 = 4; // Darwin sys/proc_info.h
     // SAFETY: geteuid has no inputs or memory effects on the Rust side.
     let uid = unsafe { libc::geteuid() };
@@ -273,24 +302,22 @@ pub(crate) fn session_process(uuid: &[u8]) -> io::Result<OldProcess> {
         pids.resize(pids.len() * 2, 0);
     };
     let mut bytes = argument_buffer()?;
-    let mut scan_error = None;
+    let mut result = SessionProcess::Gone;
     for pid in pids.into_iter().take(count).filter(|&pid| pid > 0) {
         match process_strings(pid, &mut bytes) {
-            Ok(Some(bytes)) if has_session_id(bytes, uuid) => return Ok(OldProcess::StillRunning),
-            // These are per-process observation failures. In particular EIO
-            // can persist for an exiting process whose PID is still listed.
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::EINVAL | libc::EPERM | libc::EACCES | libc::EIO)
-                ) => {}
-            Err(error) if !matches!(start_time(pid), Ok(None)) => {
-                scan_error.get_or_insert(error);
+            Ok(Some(bytes)) => match session_marker(bytes, uuid) {
+                SessionProcess::Running => return Ok(SessionProcess::Running),
+                SessionProcess::Incomplete => result = SessionProcess::Incomplete,
+                SessionProcess::Gone => (),
+            },
+            // EINVAL can also mean the process vanished during the scan.
+            Err(_) if !matches!(start_time(pid), Ok(None)) => {
+                result = SessionProcess::Incomplete;
             }
             _ => (),
         }
     }
-    scan_error.map_or(Ok(OldProcess::Gone), Err)
+    Ok(result)
 }
 
 /// Vnode paths in a process's fd table. A closed/replaced fd may be skipped.

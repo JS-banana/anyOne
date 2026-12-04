@@ -78,6 +78,7 @@ enum WorkspacePresentation {
     let text: String
     var canClose = false
     var canRecover = false
+    var recoveryConfirmation = false
   }
 
   static func banner(
@@ -88,7 +89,7 @@ enum WorkspacePresentation {
     if session.lifecycle == AnyoneDormant.rawValue {
       return Banner(
         text: session.lastError ?? failure?.message ?? "守护进程重启过，这个会话需要恢复",
-        canRecover: true)
+        canRecover: true, recoveryConfirmation: session.recoveryConfirmation)
     }
     let exited = isExited(session)
     if let error = session.lastError, !error.isEmpty {

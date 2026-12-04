@@ -143,6 +143,15 @@ struct WorkspacePresentationTests {
         == .init(text: "守护进程重启过，这个会话需要恢复", canRecover: true))
   }
 
+  @Test func dormantBannerOffersExplicitRecoveryWhenTheOldProcessCannotBeConfirmed() {
+    let reason = "无法确认上次启动的进程已经退出"
+    let dormant = session(
+      lifecycle: AnyoneDormant.rawValue, error: reason, recoveryConfirmation: true)
+    #expect(
+      WorkspacePresentation.banner(for: dormant)
+        == .init(text: reason, canRecover: true, recoveryConfirmation: true))
+  }
+
   @Test func appShortcutsPreserveTerminalControlChords() {
     #expect(WorkspaceShortcut.action(key: "n", modifiers: .command) == .newSession)
     #expect(WorkspaceShortcut.action(key: "N", modifiers: [.command, .shift]) == .choosePreset)
@@ -189,13 +198,13 @@ struct WorkspacePresentationTests {
   private func session(
     project: Int64 = 1, kind: String = "claude", title: String? = nil,
     lifecycle: UInt32 = AnyoneReady.rawValue, exitCode: Int32? = nil, signal: Int32? = nil,
-    error: String? = nil, displaced: Bool = false
+    error: String? = nil, displaced: Bool = false, recoveryConfirmation: Bool = false
   ) -> WorkspaceSnapshot.Session {
     WorkspaceSnapshot.Session(
       id: UUID(), projectID: project, cwd: "/tmp", agentKind: kind, profileID: nil,
       model: nil, effort: nil, optionAsAlt: 0, title: title, lifecycle: lifecycle,
       unread: false, coreID: nil, exitCode: exitCode, exitSignal: signal, lastError: error,
-      visible: false,
+      recoveryConfirmation: recoveryConfirmation, visible: false,
       displaced: displaced, createdAt: .distantPast, lastActiveAt: .distantPast)
   }
 }

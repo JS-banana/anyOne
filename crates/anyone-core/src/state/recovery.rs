@@ -1,18 +1,30 @@
-use super::{model::now, *};
+use super::{
+    model::{Session, now},
+    *,
+};
 use crate::{
     agents::{self, AgentKind, LaunchError, RecoveryMode},
-    observe::{self, OldProcess},
+    observe::{self, OldProcess, SessionProcess},
 };
 use std::time::Duration;
 
 const PROCESS_POLL: Duration = Duration::from_millis(200);
 const PROCESS_WAIT: Duration = Duration::from_secs(3);
+const CONFIRMATION_REASON: &str = "无法确认上次启动的进程已经退出";
+
+impl Session {
+    pub(super) fn needs_recovery_confirmation(&self) -> bool {
+        self.lifecycle() == Lifecycle::Dormant
+            && self.row.last_error.as_deref() == Some(CONFIRMATION_REASON)
+    }
+}
 
 pub(super) struct Recovery {
     pub uuid: Uuid,
     request: CommandId,
     deadline: Instant,
     due: Option<Instant>,
+    confirmed: bool,
 }
 
 enum RecoveryStep {
@@ -46,17 +58,35 @@ impl State {
         self.record_foreground(at);
         self.push_snapshot();
         if dormant {
-            let now = Instant::now();
-            self.recovery = Some(Recovery {
-                uuid,
-                request,
-                deadline: now + PROCESS_WAIT,
-                due: Some(now),
-            });
+            self.queue_recovery(request, uuid, false);
         } else {
             self.complete(request, Ok(Outcome::Done));
         }
         Ok(())
+    }
+
+    pub(super) fn confirm_recovery(&mut self, request: CommandId, uuid: Uuid) {
+        if self.focused == Some(uuid)
+            && self
+                .index(uuid)
+                .is_ok_and(|index| self.sessions[index].needs_recovery_confirmation())
+        {
+            self.cancel_recovery();
+            self.queue_recovery(request, uuid, true);
+        } else {
+            self.complete(request, Err(Error::Invalid));
+        }
+    }
+
+    fn queue_recovery(&mut self, request: CommandId, uuid: Uuid, confirmed: bool) {
+        let now = Instant::now();
+        self.recovery = Some(Recovery {
+            uuid,
+            request,
+            deadline: now + PROCESS_WAIT,
+            due: Some(now),
+            confirmed,
+        });
     }
 
     pub(super) fn cancel_recovery(&mut self) {
@@ -81,11 +111,12 @@ impl State {
             return;
         };
         let result = self.index(job.uuid).and_then(|index| {
-            let result = self.recover_session(index, job.deadline);
+            let result = self.recover_session(index, job.deadline, job.confirmed);
             if self.sessions[index].lifecycle() == Lifecycle::Dormant
                 && let Err(error) = &result
                 && let Some(reason) = match error {
                     Error::OldProcessRunning => Some("原进程正在收尾，稍后再试".to_owned()),
+                    Error::RecoveryConfirmationRequired => Some(CONFIRMATION_REASON.to_owned()),
                     Error::OldProcessUnavailable => {
                         Some("无法确认原进程已退出，稍后再试".to_owned())
                     }
@@ -108,7 +139,12 @@ impl State {
         }
     }
 
-    fn recover_session(&mut self, index: usize, deadline: Instant) -> Result<RecoveryStep, Error> {
+    fn recover_session(
+        &mut self,
+        index: usize,
+        deadline: Instant,
+        confirmed: bool,
+    ) -> Result<RecoveryStep, Error> {
         let s = &self.sessions[index];
         if s.lifecycle() != Lifecycle::Dormant {
             // A compatible List may rediscover the original daemon while waiting.
@@ -116,25 +152,33 @@ impl State {
             self.push_snapshot();
             return Ok(RecoveryStep::Finished);
         }
-        let process = if let (Some(pid), Some(started)) = (s.row.pid, s.row.pid_started_at) {
+        let running = if let (Some(pid), Some(started)) = (s.row.pid, s.row.pid_started_at) {
             let pid = i32::try_from(pid).map_err(|_| Error::OldProcessUnavailable)?;
-            observe::confirm_old_process(pid, started)
-        } else {
-            observe::session_process(s.uuid.as_bytes()).and_then(|found| {
-                if found == OldProcess::Gone
-                    && let Some(pid) = s.row.pid
-                {
-                    // With only a PID, a live process may still be the original,
-                    // even if Darwin hid its environment.
-                    let pid = i32::try_from(pid).map_err(|_| std::io::ErrorKind::InvalidData)?;
-                    if observe::start_time(pid)?.is_some() {
-                        return Ok(OldProcess::StillRunning);
-                    }
+            observe::confirm_old_process(pid, started).map_err(|_| Error::OldProcessUnavailable)?
+                == OldProcess::StillRunning
+        } else if s.row.dispatched_at.is_some() || s.row.pid.is_some() {
+            #[cfg(not(test))]
+            let scan = observe::session_process(s.uuid.as_bytes());
+            #[cfg(test)]
+            let scan = (self.scan_session)(s.uuid.as_bytes());
+            let scan = scan.unwrap_or(SessionProcess::Incomplete);
+            let live_pid = s
+                .row
+                .pid
+                .and_then(|pid| i32::try_from(pid).ok())
+                .is_some_and(|pid| matches!(observe::start_time(pid), Ok(Some(_))));
+            match scan {
+                SessionProcess::Running => true,
+                _ if live_pid => true,
+                SessionProcess::Incomplete if !confirmed => {
+                    return Err(Error::RecoveryConfirmationRequired);
                 }
-                Ok(found)
-            })
+                _ => false,
+            }
+        } else {
+            false
         };
-        if process.map_err(|_| Error::OldProcessUnavailable)? == OldProcess::StillRunning {
+        if running {
             let now = Instant::now();
             if now >= deadline {
                 return Err(Error::OldProcessRunning);

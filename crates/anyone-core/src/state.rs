@@ -49,6 +49,7 @@ pub enum Error {
     ProcessWatchUnavailable(Uuid),
     OldProcessRunning,
     OldProcessUnavailable,
+    RecoveryConfirmationRequired,
     Detached,
     SessionDisplaced(Uuid),
     Launch(crate::agents::LaunchError),

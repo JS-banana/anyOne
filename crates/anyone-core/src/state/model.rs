@@ -118,6 +118,8 @@ pub(super) struct State {
     pub git_pending: VecDeque<(GitJob, PathBuf)>,
     pub inventory: Inventory,
     pub recovery: Option<recovery::Recovery>,
+    #[cfg(test)]
+    pub scan_session: fn(&[u8]) -> std::io::Result<crate::observe::SessionProcess>,
     pub push: Push,
 }
 
@@ -158,6 +160,8 @@ impl State {
             git_pending: VecDeque::new(),
             inventory: Inventory::default(),
             recovery: None,
+            #[cfg(test)]
+            scan_session: crate::observe::session_process,
             push: Push::default(),
         }
     }

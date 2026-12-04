@@ -246,7 +246,7 @@ final class TerminalView: NSView {
 
   /// Select a workspace session. Focus requests attachment; do not bind until
   /// a snapshot supplies a core ID. This view owns the one visible terminal.
-  func bind(to uuid: UUID?) {
+  func bind(to uuid: UUID?, confirmRecovery: Bool = false) {
     guard let workspace, !stopped, !failed else { return }
     if workspaceSelection != uuid {
       selectedSnapshotCoreID = nil
@@ -260,7 +260,8 @@ final class TerminalView: NSView {
     let attempt = focusRevision
     updateWorkspaceBinding()
     guard let uuid else { return }
-    workspace.submit(.focus(uuid)) { [weak self] result in
+    workspace.submit(confirmRecovery ? .confirmRecovery(uuid) : .focus(uuid)) {
+      [weak self] result in
       guard let self, !self.stopped, !self.failed,
         attempt == self.focusRevision, uuid == self.workspaceSelection,
         case .failure(let error) = result

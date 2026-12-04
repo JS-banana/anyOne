@@ -87,11 +87,20 @@ fn recovery_without_fingerprint_waits_for_the_session_marker() {
     let f = Fixture::new(daemon.home.path());
     f.warm();
     let uuid = dormant_record(&f, &f.project, 1, None, None);
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    store
+        .record_dispatch(
+            model::uuid_text(&uuid),
+            model::dispatch_time().unwrap(),
+            None,
+        )
+        .unwrap();
+    drop(store);
     let mut old = crate::io::test_support::session_marker_child(model::uuid_text(&uuid));
     eventually(|| {
         matches!(
             crate::observe::session_process(uuid.as_bytes()),
-            Ok(crate::observe::OldProcess::StillRunning)
+            Ok(crate::observe::SessionProcess::Running)
         )
     });
     let mut client = f.open();
@@ -109,7 +118,14 @@ fn recovery_without_fingerprint_waits_for_the_session_marker() {
     old.kill().unwrap();
     old.wait().unwrap();
     let again = client.workspace.focus(uuid).unwrap();
-    assert_eq!(client.result(again).unwrap(), Outcome::Done);
+    match client.result(again) {
+        Ok(Outcome::Done) => (),
+        Err(Error::RecoveryConfirmationRequired) => {
+            let confirmation = client.workspace.confirm_recovery(uuid).unwrap();
+            assert_eq!(client.result(confirmation).unwrap(), Outcome::Done);
+        }
+        result => panic!("{result:?}"),
+    }
     assert_eq!(remote_list(&f.home)[0].uuid, uuid);
 }
 
@@ -446,7 +462,9 @@ fn reconnect_focus_restores_visibility_without_another_set_visible() {
     });
     let focus = client.workspace.focus(uuid).unwrap();
     client.result(focus).unwrap();
-    let (s, ..) = client.snapshot(|s| s.focused == Some(uuid));
+    let (s, ..) = client.snapshot(|s| {
+        s.focused == Some(uuid) && session(s, uuid).is_some_and(|s| s.core_id.is_some())
+    });
     let id = session(&s, uuid).unwrap().core_id.unwrap();
     client.wait(|event| matches!(event, Seen::Dirty(core, _) if *core == id));
     eventually(|| {
@@ -649,4 +667,86 @@ fn archived_close_intent_reissues_close_instead_of_reinserting() {
     assert_eq!(row(&f.home, uuid).archived, Some(11));
     drop(client);
     peer.join().unwrap();
+}
+
+#[test]
+fn incomplete_scan_requires_confirmation_for_a_previously_dispatched_session() {
+    use crate::observe::SessionProcess;
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let uuid = dormant_record(&f, &f.project, 1, None, None);
+    let never_dispatched = dormant_record(&f, &f.project, 1, None, None);
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    store
+        .record_dispatch(
+            model::uuid_text(&uuid),
+            model::dispatch_time().unwrap(),
+            None,
+        )
+        .unwrap();
+    let saved = store.load().unwrap();
+    let mut state = State::new(
+        store,
+        saved,
+        Arc::new(daemon.runtime(Box::new(|_, _| {}))),
+        Arc::default(),
+        f.home.clone(),
+        Arc::new(|_| {}),
+    );
+    state.scan_session = |_| Ok(SessionProcess::Incomplete);
+    state.listed(Ok(vec![]));
+    state.command(1, Action::Focus(uuid, Instant::now()));
+    state.tick_recovery();
+    assert!(state.sessions[state.index(uuid).unwrap()].needs_recovery_confirmation());
+    assert!(remote_list(&f.home).is_empty());
+
+    state.command(2, Action::ConfirmRecovery(uuid));
+    state.scan_session = |_| Ok(SessionProcess::Running);
+    state.tick_recovery();
+    assert!(state.recovery.is_some());
+    assert!(remote_list(&f.home).is_empty());
+    state.scan_session = |_| Ok(SessionProcess::Incomplete);
+    state.tick_recovery();
+    assert_eq!(remote_list(&f.home)[0].uuid, uuid);
+
+    state.command(3, Action::Focus(never_dispatched, Instant::now()));
+    state.tick_recovery();
+    assert!(
+        remote_list(&f.home)
+            .iter()
+            .any(|remote| remote.uuid == never_dispatched)
+    );
+}
+
+#[test]
+fn agy_directory_conflict_is_shown_without_losing_saved_history() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let original = f.home.join("old/.gemini/antigravity-cli");
+    let transcript = original.join("brain/old/.system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(&transcript, b"history").unwrap();
+    f.warm();
+    let uuid = dormant_record(&f, &f.project, 3, None, Some(("old", &transcript)));
+    let mut client = f.open();
+    let focus = client.workspace.focus(uuid).unwrap();
+    assert!(matches!(
+        client.result(focus),
+        Err(Error::Launch(LaunchError::TranscriptDirectoryConflict))
+    ));
+    client.snapshot(|s| {
+        session(s, uuid).is_some_and(|s| {
+            s.lifecycle == Lifecycle::Dormant
+                && s.last_error.as_deref() == Some("原转录与当前启动的数据目录不一致")
+        })
+    });
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let saved = store.load().unwrap().sessions.pop().unwrap();
+    assert_eq!(saved.vendor_session_id.as_deref(), Some("old"));
+    assert_eq!(
+        saved.transcript_path.as_deref().map(Path::new),
+        Some(transcript.as_path())
+    );
+    assert!(saved.dispatched_at.is_none() && remote_list(&f.home).is_empty());
 }

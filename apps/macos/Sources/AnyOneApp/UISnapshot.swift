@@ -12,6 +12,11 @@ struct UISnapshot: Sendable {
       output.deletingPathExtension().lastPathComponent + "-empty.png")
   }
 
+  var recoveryOutput: URL {
+    output.deletingLastPathComponent().appendingPathComponent(
+      output.deletingPathExtension().lastPathComponent + "-recovery.png")
+  }
+
   private enum Failure: Error {
     case terminal, window, write
   }
@@ -36,6 +41,12 @@ struct UISnapshot: Sendable {
       populated, selected: populated.focused, collapsed: [3], now: now,
       preview: SnapshotTerminal(image: terminal))
 
+    let recovery = MainWindow(size: size)
+    recovery.setVersion(version)
+    recovery.showSnapshot(
+      populated, selected: populated.sessions.first { $0.recoveryConfirmation }?.id,
+      collapsed: [3], now: now, preview: nil)
+
     let welcome = MainWindow(size: size)
     welcome.setVersion(version)
     welcome.showSnapshot(empty, selected: nil, collapsed: [], now: now, preview: nil)
@@ -51,13 +62,16 @@ struct UISnapshot: Sendable {
         ]))
     welcome.update(welcomeState)
 
-    guard let mainPNG = main.snapshotPNG(), let emptyPNG = welcome.snapshotPNG() else {
+    guard let mainPNG = main.snapshotPNG(), let emptyPNG = welcome.snapshotPNG(),
+      let recoveryPNG = recovery.snapshotPNG()
+    else {
       throw Failure.window
     }
     let written = await onUtility {
       do {
         try mainPNG.write(to: output, options: .atomic)
         try emptyPNG.write(to: emptyOutput, options: .atomic)
+        try recoveryPNG.write(to: recoveryOutput, options: .atomic)
         return true
       } catch {
         return false
@@ -88,14 +102,16 @@ struct UISnapshot: Sendable {
     func session(
       _ project: Int, _ agent: String, _ title: String?, _ lifecycle: UInt32,
       age: TimeInterval, model: String? = nil, effort: String? = nil, exitCode: Int32? = nil,
-      unread: Bool = false
+      unread: Bool = false, recoveryConfirmation: Bool = false
     ) -> WorkspaceSnapshot.Session {
       WorkspaceSnapshot.Session(
         id: UUID(), projectID: projects[project].id, cwd: projects[project].root,
         agentKind: agent, profileID: nil, model: model, effort: effort,
         optionAsAlt: AnyoneAltBoth.rawValue, title: title, lifecycle: lifecycle, unread: unread,
         coreID: nil,
-        exitCode: exitCode, exitSignal: nil, lastError: nil, visible: false, displaced: false,
+        exitCode: exitCode, exitSignal: nil,
+        lastError: recoveryConfirmation ? "无法确认上次启动的进程已经退出" : nil,
+        recoveryConfirmation: recoveryConfirmation, visible: false, displaced: false,
         createdAt: now.addingTimeInterval(-3 * 86_400), lastActiveAt: now.addingTimeInterval(-age))
     }
     let sessions = [
@@ -109,7 +125,8 @@ struct UISnapshot: Sendable {
       session(0, "claude", "检查测试权限", AnyoneWaitingPermission.rawValue, age: 120, unread: true),
       session(0, "shell", nil, AnyoneExited.rawValue, age: 178_000, exitCode: 0),
       session(
-        1, "pi", "回看动画帧率", AnyoneDormant.rawValue, age: 63, model: "openai-codex/gpt-6.2-sol"),
+        1, "pi", "回看动画帧率", AnyoneDormant.rawValue, age: 63, model: "openai-codex/gpt-6.2-sol",
+        recoveryConfirmation: true),
       session(1, "pi", "选择输入方式", AnyoneWaitingQuestion.rawValue, age: 20),
       session(1, "agy", "检查账户", AnyoneWaitingAuth.rawValue, age: 22, unread: true),
       session(1, "shell", "构建", AnyoneError.rawValue, age: 5, exitCode: 1),

@@ -376,6 +376,7 @@ typedef struct {
   AnyoneExitKind exit_kind;
   int32_t exit_value;
   AnyoneText last_error;
+  bool recovery_confirmation;
   bool visible;
   bool displaced;
   /**
@@ -710,6 +711,16 @@ AnyoneStatus anyone_workspace_create_session(const AnyoneWorkspace *ws,
  * Pass a live workspace or NULL and writable request output.
  */
 AnyoneStatus anyone_workspace_focus(const AnyoneWorkspace *ws, AnyoneUuid uuid, uint64_t *request);
+
+/**
+ * Confirms the displayed recovery prompt for the currently focused session.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_confirm_recovery(const AnyoneWorkspace *ws,
+                                               AnyoneUuid uuid,
+                                               uint64_t *request);
 
 /**
  * Queues a session visibility change.

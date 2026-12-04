@@ -8,7 +8,7 @@ extension MainWindow {
 
   @objc func recoverSelectedSession(_ sender: Any?) {
     if let selection, selectedSession?.lifecycle == AnyoneDormant.rawValue {
-      selectSession(selection)
+      selectSession(selection, confirmRecovery: selectedSession?.recoveryConfirmation == true)
     }
   }
 

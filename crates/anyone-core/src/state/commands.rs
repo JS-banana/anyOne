@@ -27,6 +27,7 @@ pub(super) enum Action {
     SetDefaultProfile(i64),
     CreateSession(Option<Uuid>, i64, PathBuf, i64),
     Focus(Uuid, Instant),
+    ConfirmRecovery(Uuid),
     SetVisible(Uuid, bool),
     CloseSession(Uuid),
     RenameSession(Uuid, String),
@@ -107,6 +108,10 @@ impl Workspace {
         self.submit(Action::Focus(uuid, Instant::now()))
     }
 
+    pub fn confirm_recovery(&self, uuid: Uuid) -> Result<CommandId, Error> {
+        self.submit(Action::ConfirmRecovery(uuid))
+    }
+
     pub fn set_visible(&self, uuid: Uuid, visible: bool) -> Result<CommandId, Error> {
         self.submit(Action::SetVisible(uuid, visible))
     }
@@ -148,6 +153,10 @@ impl State {
             }
             Action::Focus(uuid, at) => {
                 self.request_focus(request, uuid, at);
+                return;
+            }
+            Action::ConfirmRecovery(uuid) => {
+                self.confirm_recovery(request, uuid);
                 return;
             }
             action => self.apply(action),
@@ -259,7 +268,10 @@ impl State {
                 self.app_active = active;
                 self.record_foreground(at);
             }
-            Action::AddProject(_) | Action::CreateSession(..) | Action::Focus(..) => unreachable!(),
+            Action::AddProject(_)
+            | Action::CreateSession(..)
+            | Action::Focus(..)
+            | Action::ConfirmRecovery(..) => unreachable!(),
         }
         Ok(Outcome::Done)
     }

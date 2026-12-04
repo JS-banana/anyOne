@@ -268,7 +268,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     return selectionRevision
   }
 
-  func selectSession(_ id: UUID, userInitiated: Bool = true) {
+  func selectSession(_ id: UUID, userInitiated: Bool = true, confirmRecovery: Bool = false) {
     guard let session = snapshotValue?.sessions.first(where: { $0.id == id }) else { return }
     if userInitiated { advanceSelectionRevision() }
     let retry =
@@ -280,7 +280,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       selection = id
       projectContext = session.projectID
       focusFailure = nil
-      terminal?.bind(to: id)
+      terminal?.bind(to: id, confirmRecovery: confirmRecovery)
       updateWorkspacePresentation()
     }
     if let terminal, !terminal.failed { window.makeFirstResponder(terminal) }

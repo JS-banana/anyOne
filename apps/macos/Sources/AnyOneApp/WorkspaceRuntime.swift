@@ -177,6 +177,7 @@ final class WorkspaceHandle: @unchecked Sendable {
           anyone_workspace_create_session(raw, project, $0, profile, &request)
         }
       case .focus(let id): anyone_workspace_focus(raw, uuid(id), &request)
+      case .confirmRecovery(let id): anyone_workspace_confirm_recovery(raw, uuid(id), &request)
       case .setVisible(let id, let visible):
         anyone_workspace_set_visible(raw, uuid(id), visible, &request)
       case .closeSession(let id): anyone_workspace_close_session(raw, uuid(id), &request)
@@ -200,6 +201,7 @@ final class WorkspaceRuntime {
     case removeProject(Int64)
     case createSession(projectID: Int64, cwd: String? = nil, profileID: Int64)
     case focus(UUID)
+    case confirmRecovery(UUID)
     case setVisible(UUID, Bool)
     case closeSession(UUID)
     case renameSession(UUID, String)
