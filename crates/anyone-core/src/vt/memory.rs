@@ -25,7 +25,6 @@ pub(crate) struct MemoryUsage {
 
 unsafe extern "C" {
     fn ghostty_terminal_compression_activity(terminal: Handle, out_activity: *mut u64) -> c_int;
-    fn ghostty_terminal_compress(terminal: Handle, mode: c_int, out_result: *mut c_int) -> c_int;
 }
 
 impl Terminal {
@@ -51,19 +50,5 @@ impl Terminal {
             unsafe { ghostty_terminal_compression_activity(self.handle.as_ptr(), &mut activity) };
         assert_eq!(status, SUCCESS);
         activity
-    }
-
-    // Only call after checking compression_supported. True means COMPLETE.
-    pub(crate) fn compress_step_complete(&mut self) -> bool {
-        let mut result = 0;
-        // SAFETY: this borrow serializes compression, writes and renders;
-        // INCREMENTAL (0) and the writable C enum match terminal.h.
-        let status = unsafe { ghostty_terminal_compress(self.handle.as_ptr(), 0, &mut result) };
-        assert_eq!(status, SUCCESS);
-        match result {
-            1 => false, // PENDING
-            2 => true,  // COMPLETE
-            _ => panic!("unexpected incremental compression result: {result}"),
-        }
     }
 }

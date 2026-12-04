@@ -3,7 +3,7 @@ use strict;
 use warnings;
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 
-my ($path, $fill, $chunk, $ms, $duration) = @ARGV;
+my ($path, $fill, $chunk, $ms, $duration, $hold) = @ARGV;
 my $period = $ms / 1000;
 open my $fixture, '<:raw', $path or die "open fixture: $!";
 my $payload = do { local $/; <$fixture> };
@@ -68,4 +68,9 @@ for (my $slot = 0; ; ++$slot) {
 my $remaining = $end - now();
 sleep($remaining) if $remaining > 0;
 # Cancel a partial control sequence before publishing the payload count.
-emit("\x18\e\\\e]2;bench-bytes:$sent\a");
+if ($hold) {
+    emit("\x18\e\\\e]2;bench-idle-bytes:$sent\a");
+    1 while sysread(STDIN, my $discard, 4096);
+} else {
+    emit("\x18\e\\\e]2;bench-bytes:$sent\a");
+}

@@ -14,7 +14,7 @@ mod tests;
 
 use self::{
     client::{Client, Handshake},
-    endpoint::{Endpoint, no_sigpipe},
+    endpoint::{Endpoint, no_sigpipe, size_output_buffer},
     poll::Queue,
     session::{Progress, Session, pty_size},
 };
@@ -254,14 +254,19 @@ impl Server {
                 self.begin_stop(now);
             }
             deadline = self.service_sessions(&mut buf, now);
-            for id in writes.drain(..) {
-                if let Some(client) = self.clients.get_mut(&id)
-                    && !client.broken
-                    && client.send(id, &mut self.sessions).is_err()
+            let send_now = Instant::now();
+            for (&id, client) in &mut self.clients {
+                // Try newly queued output in this round. Only wait for
+                // EVFILT_WRITE if a previous send left bytes pending.
+                if !client.broken
+                    && (!client.watching_write || writes.contains(&id))
+                    && client.send_at(&self.sessions, send_now) == Some(send_now)
+                    && client.send(id, &mut self.sessions, send_now).is_err()
                 {
                     client.broken = true;
                 }
             }
+            writes.clear();
             deadline = earlier(deadline, self.retire_closed(Instant::now()));
             if !self.reap_only.is_empty() {
                 if reap_only_poll.is_none_or(|due| now >= due) {
@@ -272,7 +277,7 @@ impl Server {
                     deadline = earlier(deadline, reap_only_poll);
                 }
             }
-            if self.service_clients()
+            if self.service_clients(&mut deadline, send_now)
                 || self.sessions.iter().any(|(&uuid, session)| {
                     session.read_can_resume(|| attached_next(&self.clients, session.owner, uuid))
                 })
@@ -402,6 +407,7 @@ impl Server {
                     .record("rejected socket peer: socket setup failed");
                 continue;
             }
+            size_output_buffer(socket.as_raw_fd());
             let id = self.allocate_id()?;
             self.queue.watch(
                 socket.as_raw_fd() as usize,
@@ -525,7 +531,7 @@ impl Server {
         deadline
     }
 
-    fn service_clients(&mut self) -> bool {
+    fn service_clients(&mut self, deadline: &mut Option<Instant>, now: Instant) -> bool {
         let mut disconnect = Vec::new();
         for (&id, client) in &mut self.clients {
             if client.broken
@@ -538,7 +544,11 @@ impl Server {
                 disconnect.push(id);
                 continue;
             }
-            let watch = client.has_send_work(&self.sessions);
+            let due = client.send_at(&self.sessions, now);
+            let watch = due == Some(now);
+            if !watch {
+                *deadline = earlier(*deadline, due);
+            }
             if watch != client.watching_write {
                 if self
                     .queue

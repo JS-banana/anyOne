@@ -1,4 +1,7 @@
-use anyoned::server::{Config, Server};
+use anyoned::{
+    bench_stats,
+    server::{Config, Server},
+};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -77,7 +80,17 @@ fn run() -> io::Result<()> {
     setup_signals_and_qos()?;
     let server = Server::open(config)?;
     redirect_stdio()?;
-    server.serve(None)
+    let result = server.serve(None);
+    if bench_stats::ENABLED
+        && let Ok(window) = std::fs::read_to_string(home.join(bench_stats::WINDOW))
+        && let Ok(seconds) = window.parse::<f64>()
+    {
+        let path = home.join(bench_stats::FILE);
+        let partial = path.with_extension("tmp");
+        std::fs::write(&partial, bench_stats::report(seconds))?;
+        std::fs::rename(partial, path)?;
+    }
+    result
 }
 
 fn main() -> ExitCode {

@@ -43,6 +43,7 @@ struct Scrollbar {
 
 unsafe extern "C" {
     fn ghostty_terminal_scroll_viewport(terminal: Handle, behavior: ScrollBehavior) -> c_int;
+    fn ghostty_terminal_compress(terminal: Handle, mode: c_int, out_result: *mut c_int) -> c_int;
 }
 
 impl Terminal {
@@ -57,6 +58,20 @@ impl Terminal {
     pub(crate) fn history_rows(&self) -> u64 {
         let bar = self.scrollbar();
         bar.total.saturating_sub(bar.len)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn viewport_offset(&self) -> u64 {
+        self.scrollbar().offset
+    }
+
+    /// Perform one bounded step. Returns true while more work is pending.
+    pub(crate) fn compress_scrollback_step(&mut self) -> bool {
+        let mut result = 0;
+        // SAFETY: exclusive terminal access; INCREMENTAL (0) and the output
+        // enum match terminal.h. The engine restores pages on demand.
+        let status = unsafe { ghostty_terminal_compress(self.handle.as_ptr(), 0, &mut result) };
+        status == SUCCESS && result == 1
     }
 
     fn scroll_viewport(&mut self, tag: c_int, delta: isize) -> bool {

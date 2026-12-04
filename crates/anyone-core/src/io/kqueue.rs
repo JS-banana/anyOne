@@ -1,3 +1,4 @@
+use anyoned::bench_stats;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -74,6 +75,7 @@ impl Queue {
             }
         }
         loop {
+            bench_stats::change();
             // SAFETY: submit one initialized change without an event output buffer.
             let res = unsafe {
                 libc::kevent(
@@ -154,6 +156,7 @@ impl Queue {
                     timeout,
                 )
             };
+            bench_stats::wait(res, !has_local_work);
             if res >= 0 {
                 // SAFETY: kevent initialized exactly res elements.
                 return Ok(unsafe {

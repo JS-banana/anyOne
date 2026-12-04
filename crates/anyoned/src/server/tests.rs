@@ -468,7 +468,9 @@ fn closing_session_rejects_attach_and_preserves_the_final_stream() {
         thread::sleep(Duration::from_millis(5));
     }
     let mut attached = server.clients.remove(&owner).unwrap();
-    attached.send(owner, &mut server.sessions).unwrap();
+    attached
+        .send(owner, &mut server.sessions, Instant::now())
+        .unwrap();
     assert!(matches!(recv(&mut peer), Message::Spawned { .. }));
     assert_eq!(
         recv(&mut peer),
@@ -528,7 +530,9 @@ fn closing_session_rejects_attach_and_preserves_the_final_stream() {
     assert!(server.retire_closed(now).is_some());
     server.request(other, &mut client, attach(4));
     server.request(other, &mut client, Request::List { request_id: 5 });
-    client.send(other, &mut server.sessions).unwrap();
+    client
+        .send(other, &mut server.sessions, Instant::now())
+        .unwrap();
     assert!(matches!(
         recv(&mut observer),
         Message::Error {
@@ -547,7 +551,7 @@ fn closing_session_rejects_attach_and_preserves_the_final_stream() {
         .clients
         .get_mut(&owner)
         .unwrap()
-        .send(owner, &mut server.sessions)
+        .send(owner, &mut server.sessions, Instant::now())
         .unwrap();
     assert!(server.retire_closed(now).is_none());
     assert!(!server.sessions.contains_key(&uuid));
@@ -555,7 +559,7 @@ fn closing_session_rejects_attach_and_preserves_the_final_stream() {
         .clients
         .get_mut(&owner)
         .unwrap()
-        .send(owner, &mut server.sessions)
+        .send(owner, &mut server.sessions, Instant::now())
         .unwrap();
     assert_eq!(recv(&mut peer), Message::Ok { request_id: 2 });
     assert_eq!(
@@ -599,7 +603,9 @@ fn sender_can_detach_an_overwritten_cursor_without_the_driver_check() {
         .push(&vec![0; CAPACITY + 1])
         .unwrap();
     let client = server.clients.get_mut(&id).unwrap();
-    client.send(id, &mut server.sessions).unwrap();
+    client
+        .send(id, &mut server.sessions, Instant::now())
+        .unwrap();
     assert!(matches!(recv(&mut peer), Message::Spawned { .. }));
     assert_eq!(
         recv(&mut peer),
@@ -610,6 +616,139 @@ fn sender_can_detach_an_overwritten_cursor_without_the_driver_check() {
     );
     assert!(client.cursors.is_empty());
     assert!(server.sessions.get(&uuid(3)).unwrap().owner.is_none());
+}
+
+#[test]
+fn sender_keeps_the_leading_edge_and_batches_the_tail_per_session() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let mut server = Server::open(Config::new(home.path())).unwrap();
+    let (owner, mut peer) = add_session(&mut server, home.path(), uuid(1), "exec /bin/sleep 30");
+    let (other, _) = add_session(&mut server, home.path(), uuid(2), "exec /bin/sleep 30");
+    server.clients.get_mut(&other).unwrap().detach(uuid(2));
+    let mut client = server.clients.remove(&owner).unwrap();
+    client.attach(uuid(2), 0);
+    server.session(uuid(2)).unwrap().owner = Some(owner);
+    let start = Instant::now();
+    server
+        .session(uuid(1))
+        .unwrap()
+        .record_output(b"first", start)
+        .unwrap();
+    client.send(owner, &mut server.sessions, start).unwrap();
+    assert!(matches!(recv(&mut peer), Message::Spawned { .. }));
+    assert_eq!(
+        recv(&mut peer),
+        Message::Output {
+            uuid: uuid(1),
+            offset: 0,
+            bytes: b"first".to_vec()
+        }
+    );
+
+    let early = start + Duration::from_micros(100);
+    server
+        .session(uuid(1))
+        .unwrap()
+        .record_output(b"second", early)
+        .unwrap();
+    server
+        .session(uuid(2))
+        .unwrap()
+        .record_output(b"echo", early)
+        .unwrap();
+    client.send(owner, &mut server.sessions, early).unwrap();
+    assert_eq!(
+        recv(&mut peer),
+        Message::Output {
+            uuid: uuid(2),
+            offset: 0,
+            bytes: b"echo".to_vec()
+        }
+    );
+    let due = start + Duration::from_millis(1);
+    assert_eq!(client.send_at(&server.sessions, early), Some(due));
+    server
+        .session(uuid(1))
+        .unwrap()
+        .record_output(b"third", early)
+        .unwrap();
+    client.send(owner, &mut server.sessions, due).unwrap();
+    assert_eq!(
+        recv(&mut peer),
+        Message::Output {
+            uuid: uuid(1),
+            offset: 5,
+            bytes: b"secondthird".to_vec()
+        }
+    );
+    assert_eq!(client.send_at(&server.sessions, due), None);
+
+    // The tail went out only 0.2 ms ago, but the PTY was quiet for 1.1 ms.
+    let echo_at = start + Duration::from_micros(1200);
+    server
+        .session(uuid(1))
+        .unwrap()
+        .record_output(b"echo", echo_at)
+        .unwrap();
+    assert_eq!(client.send_at(&server.sessions, echo_at), Some(echo_at));
+    client.send(owner, &mut server.sessions, echo_at).unwrap();
+    assert_eq!(
+        recv(&mut peer),
+        Message::Output {
+            uuid: uuid(1),
+            offset: 16,
+            bytes: b"echo".to_vec()
+        }
+    );
+}
+
+#[test]
+fn sender_batches_descendant_output_after_delivering_root_exit() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let mut server = Server::open(Config::new(home.path())).unwrap();
+    let uuid = uuid(1);
+    let (owner, mut peer) = add_session(&mut server, home.path(), uuid, "exec /bin/sleep 30");
+    let mut client = server.clients.remove(&owner).unwrap();
+    let start = Instant::now();
+    server
+        .session(uuid)
+        .unwrap()
+        .record_output(b"first", start)
+        .unwrap();
+    client.send(owner, &mut server.sessions, start).unwrap();
+    assert!(matches!(recv(&mut peer), Message::Spawned { .. }));
+    assert!(matches!(recv(&mut peer), Message::Output { .. }));
+
+    let exit_at = start + Duration::from_micros(100);
+    let s = server.session(uuid).unwrap();
+    s.record_output(b"tail", exit_at).unwrap();
+    s.exit = Some(Exit::Code(0));
+    assert_eq!(client.send_at(&server.sessions, exit_at), Some(exit_at));
+    client.send(owner, &mut server.sessions, exit_at).unwrap();
+    assert!(matches!(recv(&mut peer), Message::Output { bytes, .. } if bytes == b"tail"));
+    assert_eq!(
+        recv(&mut peer),
+        Message::Exit {
+            uuid,
+            exit: Exit::Code(0)
+        }
+    );
+
+    let descendant_at = start + Duration::from_micros(200);
+    server
+        .session(uuid)
+        .unwrap()
+        .record_output(b"descendant", descendant_at)
+        .unwrap();
+    assert_eq!(
+        client.send_at(&server.sessions, descendant_at),
+        Some(exit_at + Duration::from_millis(1))
+    );
+    server.session(uuid).unwrap().start_close(descendant_at);
+    assert_eq!(
+        client.send_at(&server.sessions, descendant_at),
+        Some(descendant_at)
+    );
 }
 
 use crate::{close_fixture, process_load};
@@ -676,7 +815,9 @@ fn close_timeout_delivers_tail_and_waitable_exit_before_detached() {
     assert!(server.sessions[&uuid].pty.cleanup_abandoned());
     assert_eq!(server.sessions[&uuid].exit, Some(Exit::Code(7)));
     let client = server.clients.get_mut(&owner).unwrap();
-    client.send(owner, &mut server.sessions).unwrap();
+    client
+        .send(owner, &mut server.sessions, Instant::now())
+        .unwrap();
     assert_eq!(
         recv(&mut peer),
         Message::Output {
@@ -697,7 +838,7 @@ fn close_timeout_delivers_tail_and_waitable_exit_before_detached() {
         .clients
         .get_mut(&owner)
         .unwrap()
-        .send(owner, &mut server.sessions)
+        .send(owner, &mut server.sessions, Instant::now())
         .unwrap();
     assert_eq!(recv(&mut peer), Message::Detached { uuid });
     assert!(server.reap_only.is_empty());

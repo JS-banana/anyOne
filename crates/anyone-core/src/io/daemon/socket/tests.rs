@@ -66,16 +66,22 @@ fn receives_multiple_frames_in_one_read() {
 
 #[test]
 fn rejects_an_oversized_frame_from_its_prefix() {
-    let queue = Queue::new().unwrap();
-    let (mut socket, mut peer) = pair(&queue);
-    peer.write_all(&((protocol::MAX_FRAME + 1) as u32).to_le_bytes())
-        .unwrap();
-    assert_eq!(
-        socket.read(true).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
-    assert_eq!(socket.receive.frame.len(), 4);
-    assert_eq!(socket.receive.frame_end, 0); // no body was accepted
+    let prefix = ((protocol::MAX_FRAME + 1) as u32).to_le_bytes();
+    for split in [0, 2] {
+        let queue = Queue::new().unwrap();
+        let (mut socket, mut peer) = pair(&queue);
+        if split != 0 {
+            peer.write_all(&prefix[..split]).unwrap();
+            assert!(socket.read(true).unwrap().is_empty());
+        }
+        peer.write_all(&prefix[split..]).unwrap();
+        assert_eq!(
+            socket.read(true).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(socket.receive.frame.len() <= prefix.len());
+        assert_eq!(socket.receive.frame_end, 0); // no body was accepted
+    }
 }
 
 #[test]

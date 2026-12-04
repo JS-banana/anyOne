@@ -4,6 +4,7 @@ mod tests;
 
 use super::{Message, Request, protocol};
 use crate::io::kqueue::{Queue, event};
+use anyoned::bench_stats;
 use protocol::{MAX_DATA, Uuid};
 use std::{
     collections::{HashMap, VecDeque},
@@ -282,7 +283,9 @@ impl Socket {
                 break;
             }
             let end = self.sending.len().min(self.sent + budget);
-            match self.stream.write(&self.sending[self.sent..end]) {
+            let result = self.stream.write(&self.sending[self.sent..end]);
+            bench_stats::SOCKET_WRITE.record(result.as_ref().map_or(-1, |&n| n as isize));
+            match result {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => {
                     self.sent += n;
@@ -392,7 +395,9 @@ impl Receive {
     fn read(&mut self, stream: &mut UnixStream, ready: bool) -> io::Result<Vec<Message>> {
         if ready && self.pos == self.end && self.deferred.is_none() {
             loop {
-                match stream.read(&mut self.buf) {
+                let result = stream.read(&mut self.buf);
+                bench_stats::SOCKET_READ.record(result.as_ref().map_or(-1, |&n| n as isize));
+                match result {
                     Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                     Ok(n) => {
                         self.pos = 0;
@@ -433,20 +438,44 @@ impl Receive {
 
     fn next(&mut self) -> io::Result<Option<Message>> {
         if self.frame_end == 0 {
-            self.copy(4);
-            let Ok(prefix) = self.frame.as_slice().try_into() else {
-                return Ok(None);
-            };
-            self.frame_end = 4 + protocol::frame_len(prefix)?;
+            if self.frame.is_empty()
+                && let Some(prefix) = self.buf[self.pos..self.end].first_chunk()
+            {
+                let len = 4 + protocol::frame_len(*prefix)?;
+                let end = self.pos + len;
+                if end <= self.end {
+                    // Decode the common case directly from the socket buffer.
+                    let frame = &self.buf[self.pos..end];
+                    self.pos = end;
+                    return Self::decode(frame).map(Some);
+                }
+                self.frame_end = len;
+            } else {
+                self.copy(4);
+                let Ok(prefix) = self.frame.as_slice().try_into() else {
+                    return Ok(None);
+                };
+                self.frame_end = 4 + protocol::frame_len(prefix)?;
+            }
         }
         self.copy(self.frame_end);
         if self.frame.len() != self.frame_end {
             return Ok(None);
         }
-        let message = Message::decode(&self.frame);
+        let message = Self::decode(&self.frame);
         self.frame.clear();
         self.frame_end = 0;
         message.map(Some)
+    }
+
+    fn decode(frame: &[u8]) -> io::Result<Message> {
+        let message = Message::decode(frame)?;
+        if bench_stats::ENABLED
+            && let Message::Output { bytes, .. } = &message
+        {
+            bench_stats::OUTPUT.record(bytes.len() as isize);
+        }
+        Ok(message)
     }
 
     fn copy(&mut self, end: usize) {

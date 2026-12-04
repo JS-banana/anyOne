@@ -269,6 +269,106 @@ fn startup_process_that_exits_is_launched_only_once() {
 }
 
 #[test]
+#[ignore = "release cold launch latency, including concurrent launches under CPU load"]
+fn bench_daemon_cold_start() {
+    use crate::io::test_support::{Binary, eventually, recv, send};
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    };
+
+    let binary = Binary::new();
+    let sample = |home: &Path| {
+        let start = Instant::now();
+        let result = connect(home, Some(&binary.path), || false);
+        let duration = start.elapsed();
+        let (connection, error) = match result {
+            Ok(Handshake::Ready(socket)) => (Some(socket), None),
+            Ok(state) => panic!("expected a fresh daemon, got {state:?}"),
+            Err(error) => {
+                let connection = match connect_existing(home, || false) {
+                    Ok(Handshake::Ready(socket)) => Some(socket),
+                    _ => None,
+                };
+                (connection, Some(error))
+            }
+        };
+        // Shut down only the daemon in this launch's private home.
+        if let Some(mut socket) = connection {
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            send(&mut socket, Request::Shutdown { request_id: 3 }).unwrap();
+            assert!(matches!(
+                recv(&mut socket).unwrap(),
+                Message::Ok { request_id: 3 }
+            ));
+            eventually(|| !home.join("run/anyoned.sock").exists());
+        }
+        (duration, error)
+    };
+    let workers = thread::available_parallelism().unwrap().get();
+    for (parallel, waves, load) in [(1, 20, 0), (8, 5, workers)] {
+        let done = AtomicBool::new(false);
+        let mut samples = thread::scope(|scope| {
+            let busy = (0..load)
+                .map(|_| {
+                    scope.spawn(|| {
+                        while !done.load(Relaxed) {
+                            std::hint::spin_loop();
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            let samples = (0..waves)
+                .flat_map(|_| {
+                    let gate = Barrier::new(parallel);
+                    thread::scope(|scope| {
+                        let jobs = (0..parallel)
+                            .map(|_| {
+                                scope.spawn(|| {
+                                    gate.wait();
+                                    let home = temp();
+                                    sample(home.path())
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        jobs.into_iter().map(|job| job.join()).collect::<Vec<_>>()
+                    })
+                })
+                .collect::<Vec<_>>();
+            done.store(true, Relaxed);
+            for job in busy {
+                job.join().unwrap();
+            }
+            samples
+        })
+        .into_iter()
+        .map(|sample| sample.unwrap())
+        .collect::<Vec<_>>();
+        samples.sort_unstable_by_key(|&(elapsed, _)| elapsed);
+        let ms = |p: usize| {
+            samples[(samples.len() * p).div_ceil(100) - 1]
+                .0
+                .as_secs_f64()
+                * 1000.0
+        };
+        let errors = samples
+            .iter()
+            .filter_map(|(_, error)| error.as_ref())
+            .collect::<Vec<_>>();
+        println!(
+            "cold start: {} attempts, {parallel}/wave, {load} busy threads; P50={:.1}ms P95={:.1}ms max={:.1}ms; errors={errors:?}",
+            samples.len(),
+            ms(50),
+            ms(95),
+            ms(100)
+        );
+    }
+}
+
+#[test]
 fn stop_cancels_both_a_partial_hello_and_waiting_for_an_old_pid() {
     for replace in [false, true] {
         let home = temp();

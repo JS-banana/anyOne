@@ -1,3 +1,4 @@
+use crate::bench_stats;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -37,6 +38,7 @@ impl Queue {
             udata: ptr::without_provenance_mut(id),
         };
         retry(|| {
+            bench_stats::change();
             // SAFETY: valid queue, one initialized change and no event buffer.
             cvt(unsafe {
                 libc::kevent(
@@ -69,7 +71,7 @@ impl Queue {
             });
             // SAFETY: events provides storage for the indicated number of events;
             // the timeout points to a live timespec or is null for an idle wait.
-            cvt(unsafe {
+            let result = unsafe {
                 libc::kevent(
                     self.0.as_raw_fd(),
                     ptr::null(),
@@ -78,7 +80,9 @@ impl Queue {
                     events.len() as i32,
                     timeout.as_ref().map_or(ptr::null(), ptr::from_ref),
                 )
-            })
+            };
+            bench_stats::wait(result, delay.is_none_or(|delay| !delay.is_zero()));
+            cvt(result)
         })?;
         // SAFETY: kevent initialized precisely the first n elements.
         Ok(unsafe { std::slice::from_raw_parts(events.as_ptr().cast(), n as usize) })

@@ -26,6 +26,7 @@ fn replay(
     chunk: usize,
     ms: u64,
     duration: u64,
+    hold_after: bool,
 ) -> u64 {
     spawn(
         rt,
@@ -40,6 +41,7 @@ fn replay(
             &chunk.to_string(),
             &ms.to_string(),
             &duration.to_string(),
+            if hold_after { "hold" } else { "" },
         ],
     )
 }
@@ -52,8 +54,16 @@ enum Notice {
 }
 
 fn runtime(daemon: &RealDaemon) -> (Runtime, mpsc::Receiver<(u64, Notice)>) {
+    runtime_observed(daemon, |_, _| {})
+}
+
+fn runtime_observed(
+    daemon: &RealDaemon,
+    observe: impl Fn(u64, &Event<'_>) + Send + 'static,
+) -> (Runtime, mpsc::Receiver<(u64, Notice)>) {
     let (tx, rx) = mpsc::channel();
     let rt = daemon.runtime(Box::new(move |id, event| {
+        observe(id, &event);
         let notice = match event {
             Event::RuntimeFailed => Notice::Failed,
             Event::Summary(s) if s.io_error || s.callback_panicked || s.dropped_replies != 0 => {
@@ -83,6 +93,9 @@ fn runtime(daemon: &RealDaemon) -> (Runtime, mpsc::Receiver<(u64, Notice)>) {
             Event::Summary(s) if s.title == "bench-ready" => {
                 // SAFETY: this is the runtime's IO pthread, live through both CPU samples.
                 Notice::Ready(unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) })
+            }
+            Event::Summary(s) if let Some(sent) = s.title.strip_prefix("bench-idle-bytes:") => {
+                Notice::Done(sent.parse().unwrap())
             }
             _ => return,
         };
@@ -193,7 +206,9 @@ fn bench_memory() {
 
     let mut previous = baseline;
     let ids: [u64; SESSIONS] = std::array::from_fn(|i| {
-        let id = replay(&rt, &file, FILL_REPEATS, PI.len(), 32, STEADY);
+        let id = replay(&rt, &file, FILL_REPEATS, PI.len(), 32, STEADY, true);
+        // Keep early sessions uncompressed until the all-filled sample.
+        rt.visible(id, true).unwrap();
         ready(&rx, id); // The ordered OSC title fences all previous VT writes.
         let (rows, resident) = filled_history(&rt, id);
         let current = footprint();
@@ -220,6 +235,9 @@ fn bench_memory() {
         previous + host
     );
 
+    for &id in &ids[1..] {
+        rt.visible(id, false).unwrap();
+    }
     let start = schedule(&rt, &ids);
     let before = footprint() + footprint_of(daemon_pid);
     sleep_until(start + Duration::from_secs(STEADY));
@@ -231,13 +249,204 @@ fn bench_memory() {
         bytes as f64 / STEADY as f64 / 1e6,
         100.0 * (after - before) / before
     );
+    let idle_since = std::time::Instant::now();
+    let deadline = idle_since + TIMEOUT;
+    loop {
+        let compact = ids[1..].iter().all(|&id| {
+            let screen = rt.screen(id).unwrap();
+            let term = screen.lock().unwrap();
+            term.memory_usage().primary.resident_bytes < 2_000_000
+        });
+        if compact {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background compression did not settle"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    for (id, rows) in ids.into_iter().zip(rows) {
+        let screen = rt.screen(id).unwrap();
+        assert_eq!(screen.lock().unwrap().history_rows(), rows);
+    }
+    let (_, foreground) = filled_history(&rt, ids[0]);
+    let core = footprint();
+    let host = footprint_of(daemon_pid);
+    println!(
+        "{SESSIONS} filled then idle, 1 visible ({foreground} B resident) + 14 hidden: core={core:.3} MB, daemon={host:.3} MB, combined={:.3} MB vs <160 MB; settled in {:.3}s",
+        core + host,
+        idle_since.elapsed().as_secs_f64()
+    );
     rt.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "release foreground key latency when 14 background PTYs resume together"]
+fn bench_compression_resume_key_latency() {
+    for compressed in [false, true, true, false] {
+        measure_resume_key_latency(compressed);
+    }
+}
+
+fn measure_resume_key_latency(compressed: bool) {
+    use crate::ffi::{
+        ANYONE_KEY_PRESS, AnyoneKeyEvent, AnyoneRuntime, AnyoneStatus, AnyoneText,
+        anyone_session_key,
+    };
+    use crate::io::Spawn;
+    use anyoned::protocol::Size;
+    use std::time::Instant;
+
+    const PRODUCERS: usize = 14;
+    const SAMPLE_COUNT: u32 = 200;
+    const PERIOD: Duration = Duration::from_millis(8);
+    const WINDOW: u64 = 2;
+    let daemon = RealDaemon::new();
+    let file = fixture(PI);
+    let (dirty, echo) = mpsc::channel();
+    let (rt, rx) = runtime_observed(&daemon, move |id, event| {
+        if matches!(event, Event::Dirty) {
+            let _ = dirty.send((id, Instant::now()));
+        }
+    });
+    let probe = rt
+        .spawn(Spawn {
+            argv: [
+                "/bin/sh",
+                "-c",
+                r#"/bin/stty raw -echo || exit 2; printf '\033]2;bench-ready\007'; exec /bin/cat"#,
+            ]
+            .map(Into::into)
+            .into(),
+            cwd: daemon.home().into(),
+            size: Size {
+                cols: 220,
+                rows: 2,
+                cell_w: 8,
+                cell_h: 16,
+            },
+        })
+        .unwrap()
+        .id;
+    let worker = ready(&rx, probe);
+    rt.visible(probe, true).unwrap();
+    assert_eq!(echo.recv_timeout(TIMEOUT).unwrap().0, probe);
+    let probe_screen = rt.screen(probe).unwrap();
+    let ids: [u64; PRODUCERS] = std::array::from_fn(|_| {
+        let id = replay(&rt, &file, 2048, PI.len(), 8, WINDOW, false);
+        rt.visible(id, true).unwrap();
+        assert_eq!(ready(&rx, id), worker);
+        filled_history(&rt, id);
+        id
+    });
+
+    // Keep the same idle dwell for both arms. The control stays visible
+    // during the dwell so it keeps its history resident.
+    let idle = Instant::now();
+    if compressed {
+        for &id in &ids {
+            rt.visible(id, false).unwrap();
+        }
+    }
+    thread::sleep(Duration::from_secs(7));
+    if compressed {
+        loop {
+            if ids.iter().all(|&id| {
+                rt.screen(id)
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .memory_usage()
+                    .primary
+                    .resident_bytes
+                    < 2_000_000
+            }) {
+                break;
+            }
+            assert!(
+                idle.elapsed() < TIMEOUT,
+                "background compression did not settle"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        for &id in &ids {
+            assert_eq!(
+                rt.screen(id)
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .memory_usage()
+                    .primary
+                    .compressed_pages,
+                0
+            );
+            rt.visible(id, false).unwrap();
+        }
+    }
+    // Both arms now have the same visibility and simultaneous release time.
+    // Discard any Dirty notifications generated while the producers filled.
+    let start = schedule(&rt, &ids);
+    while echo.try_recv().is_ok() {}
+    let rt = AnyoneRuntime::from_test_runtime(rt);
+    let text = AnyoneText {
+        ptr: b"a".as_ptr(),
+        len: 1,
+    };
+    let key = AnyoneKeyEvent {
+        action: ANYONE_KEY_PRESS,
+        key_code: 0,
+        modifiers: 0,
+        text,
+        unmodified: text,
+        composing: false,
+    };
+    let mut samples = Vec::with_capacity(SAMPLE_COUNT as usize);
+    for index in 0..SAMPLE_COUNT {
+        sleep_until(start + PERIOD * index);
+        let pressed = Instant::now();
+        // SAFETY: the runtime and key are live and the key borrows static text.
+        let status = unsafe { anyone_session_key(&rt, probe, &key) };
+        assert_eq!(status, AnyoneStatus::AnyoneOk);
+        let (id, dirtied) = echo.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(id, probe);
+        assert!(dirtied >= pressed);
+        samples.push(dirtied - pressed);
+        let screen = probe_screen.lock().unwrap().screen_text().unwrap();
+        assert_eq!(
+            screen.lines().next().unwrap(),
+            "a".repeat(index as usize + 1)
+        );
+    }
+    assert!(monotonic() < start + Duration::from_secs(WINDOW));
+    let bytes = delivered(&rx, &ids);
+    assert!(
+        bytes
+            .iter()
+            .all(|&n| n == (WINDOW * 1000 / 8) * PI.len() as u64),
+        "{bytes:?}"
+    );
+    // The first 64 slots cover the first ~0.5 s, when each producer writes
+    // its first MB and may reclaim pages from the compressed scrollback.
+    let mut onset = samples[..64].to_vec();
+    let percentiles = |values: &mut [Duration]| {
+        values.sort_unstable();
+        [95, 99].map(|p| values[(values.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.0)
+    };
+    let [p95, p99] = percentiles(&mut samples);
+    let [onset_p95, onset_p99] = percentiles(&mut onset);
+    println!(
+        "resume compressed={compressed}: {PRODUCERS} background PTYs, {:.3} MB/s aggregate; {SAMPLE_COUNT} foreground keys, P95={p95:.3} ms, P99={p99:.3} ms; first 64 P95={onset_p95:.3} ms, P99={onset_p99:.3} ms",
+        bytes.iter().sum::<u64>() as f64 / WINDOW as f64 / 1e6,
+    );
 }
 
 #[test]
 #[ignore = "release concurrent PTY CPU benchmark through anyoned"]
 fn bench_streaming_cpu() {
     use AnyoneRenderResult::{AnyoneDrawn, AnyoneUnchanged};
+    use anyoned::bench_stats;
     let daemon = RealDaemon::new();
     const WINDOW: u64 = 10;
     const FRAME_HZ: u32 = 60;
@@ -257,8 +466,8 @@ fn bench_streaming_cpu() {
     let mut worker = None;
     let ids: [u64; 7] = std::array::from_fn(|i| {
         let id = match streams.get(i) {
-            Some(file) => replay(&rt, file, 0, 1024, 16, WINDOW),
-            None => replay(&rt, &log, 0, LOG_CHUNK, 2, WINDOW),
+            Some(file) => replay(&rt, file, 0, 1024, 16, WINDOW, false),
+            None => replay(&rt, &log, 0, LOG_CHUNK, 2, WINDOW, false),
         };
         let thread = ready(&rx, id);
         assert_eq!(*worker.get_or_insert(thread), thread);
@@ -270,6 +479,9 @@ fn bench_streaming_cpu() {
     rt.reset_glyphs(128, 32);
     let mut cells = vec![MaybeUninit::uninit(); 200 * 50];
     let daemon_pid = daemon.pid();
+    if bench_stats::ENABLED {
+        std::fs::write(daemon.home().join(bench_stats::WINDOW), WINDOW.to_string()).unwrap();
+    }
     let start = schedule(&rt, &ids);
     let end = start + Duration::from_secs(WINDOW);
     sleep_until(start);
@@ -314,4 +526,18 @@ fn bench_streaming_cpu() {
         100.0 * worker_used / wall
     );
     rt.shutdown().unwrap();
+    if bench_stats::ENABLED {
+        println!(
+            "core counters (includes setup and teardown):\n{}",
+            bench_stats::report(wall)
+        );
+        let report = daemon.home().join(bench_stats::FILE);
+        // SAFETY: this is the daemon started in our exclusive temporary home.
+        assert_eq!(unsafe { libc::kill(daemon_pid, libc::SIGTERM) }, 0);
+        crate::io::test_support::eventually(|| report.is_file());
+        println!(
+            "daemon counters (includes setup and teardown):\n{}",
+            std::fs::read_to_string(report).unwrap()
+        );
+    }
 }
