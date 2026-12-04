@@ -12,6 +12,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var sidebarPreferences = SidebarPreferences()
   private var restoringSidebar = false
   private var timeRefresh: Timer?
+  private var sidebarCollapseObservation: NSKeyValueObservation?
   private(set) var snapshotValue: WorkspaceSnapshot?
   private(set) var selection: UUID?
   private(set) var selectionRevision: UInt64 = 0
@@ -164,6 +165,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     NotificationCenter.default.addObserver(
       self, selector: #selector(sidebarResized),
       name: NSSplitView.didResizeSubviewsNotification, object: split.splitView)
+    sidebarCollapseObservation = sidebar.observe(\.isCollapsed) { [weak self] _, _ in
+      MainActor.assumeIsolated { self?.updateTimeRefresh() }
+    }
     update(WelcomeState())
   }
 
@@ -332,7 +336,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
       sidebarState.focusRequest &+= 1
     }
     restoringSidebar = false
-    updateTimeRefresh()
   }
 
   private func restoreSidebarWidth() {
