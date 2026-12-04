@@ -4,7 +4,7 @@ struct LaunchOptions {
   enum Mode {
     case window
     case report(URL)
-    case snapshot(URL, NSSize)
+    case snapshot(UISnapshot)
     case fixture(TerminalFixture)
     case run([String], cwd: String?)
     case sessions
@@ -51,7 +51,8 @@ struct LaunchOptions {
         else { throw InvalidArguments(reason: "--size 需要 1 至 4096 的宽和高，格式为 widthxheight") }
         size = NSSize(width: width, height: height)
       }
-      mode = .snapshot(URL(filePath: args[2], directoryHint: .notDirectory), size)
+      mode = .snapshot(
+        UISnapshot(output: URL(filePath: args[2], directoryHint: .notDirectory), size: size))
     case "--run":
       var argv = args.dropFirst()
       var cwd: String?

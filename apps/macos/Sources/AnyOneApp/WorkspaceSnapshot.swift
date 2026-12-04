@@ -47,6 +47,9 @@ struct WorkspaceSnapshot: Sendable {
   let appActive: Bool
   let environmentRefresh: (ok: Bool, ms: UInt64)?
 
+}
+
+extension WorkspaceSnapshot {
   // Copy inside the callback; no borrowed addresses in the Swift model.
   init(_ snapshot: AnyoneWorkspaceSnapshot) {
     projects = UnsafeBufferPointer(start: snapshot.projects, count: snapshot.project_count).map {

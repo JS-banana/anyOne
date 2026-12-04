@@ -41,6 +41,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     window.delegate = self
     sidebarHost.sizingOptions = []
     titleBar.sizingOptions = []
+    titleBar.safeAreaRegions = []
     let content = NSViewController()
     let root = Self.pane(color: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.14, alpha: 1))
     content.view = root
@@ -52,7 +53,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebar.canCollapseFromWindowResize = false
     sidebar.minimumThickness = 240
     sidebar.maximumThickness = 420
-    sidebar.holdingPriority = .defaultHigh
+    // Hold the sidebar across window resizes while yielding to divider drags.
+    sidebar.holdingPriority = NSLayoutConstraint.Priority(350)
     sidebar.preferredThicknessFraction = 300 / size.width
     split.addSplitViewItem(sidebar)
 
@@ -178,13 +180,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     status.stringValue = state.phase.text
   }
 
-  func snapshot() -> Data? {
+  func snapshotPNG() -> Data? {
     guard let view = window.contentView else { return nil }
     view.layoutSubtreeIfNeeded()
+    let scale = UISnapshot.scale
     guard
       let bitmap = NSBitmapImageRep(
-        bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width),
-        pixelsHigh: Int(view.bounds.height),
+        bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * scale),
+        pixelsHigh: Int(view.bounds.height * scale),
         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
         colorSpaceName: .deviceRGB,
         bytesPerRow: 0, bitsPerPixel: 0
@@ -193,6 +196,19 @@ final class MainWindow: NSObject, NSWindowDelegate {
     bitmap.size = view.bounds.size
     view.cacheDisplay(in: view.bounds, to: bitmap)
     return bitmap.representation(using: .png, properties: [:])
+  }
+
+  func showSnapshot(
+    _ snapshot: WorkspaceSnapshot, selected: UUID?, collapsed: Set<Int64>, now: Date,
+    preview: NSView?
+  ) {
+    setSidebarPreferences(SidebarPreferences(collapsed: collapsed), persist: false)
+    sidebarState.canManage = true
+    sidebarState.now = now
+    addButton.isHidden = false
+    selection = selected
+    updateWorkspace(snapshot)
+    if let preview { terminalPane.install(preview) }
   }
 
   func setVersion(_ version: String) {

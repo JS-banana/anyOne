@@ -94,21 +94,14 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     switch mode {
-    case .sessions, .fixture: return
+    case .sessions, .fixture, .snapshot: return
     case .run(let argv, let cwd): terminal = TerminalView(launch: .spawn(argv, cwd: cwd))
     case .attach(let uuid): terminal = TerminalView(launch: .attach(uuid))
     default: break
     }
     // Submit the first window as early as AppKit allows; do not await the core.
-    let size: NSSize
-    if case .snapshot(_, let snapshotSize) = mode {
-      size = snapshotSize
-    } else {
-      size = NSSize(width: 1080, height: 720)
-    }
-    let main = MainWindow(size: size, terminal: terminal)
+    let main = MainWindow(size: NSSize(width: 1080, height: 720), terminal: terminal)
     mainWindow = main
-    if case .snapshot = mode { return }  // Never order the offscreen window.
     main.window.contentMinSize = NSSize(width: 720, height: 440)
     main.window.animationBehavior = .none
     main.window.center()
@@ -147,7 +140,19 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       }
       return
     case .sessions: return
-    case .snapshot: break
+    case .snapshot(let snapshot):
+      Task {
+        do {
+          try await snapshot.render()
+          NSApp.terminate(nil)
+        } catch {
+          await onUtility {
+            FileHandle.standardError.write(Data("anyOne: 无法输出界面截图（\(error)）\n".utf8))
+          }
+          exit(EXIT_FAILURE)
+        }
+      }
+      return
     case .run, .attach:
       NSApp.activate(ignoringOtherApps: true)
       installMenu()
@@ -284,10 +289,9 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     mainWindow?.update(state)
     state.beginRefresh()
     mainWindow?.update(state)
-    let budget: UInt32 = if case .snapshot = mode { 9_700 } else { 0 }
     let (detection, ms) = await onUtility {
       let start = DispatchTime.now()
-      let detection = Core.refresh(budgetMS: budget)
+      let detection = Core.refresh(budgetMS: 0)
       return (
         detection, Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6
       )
@@ -296,9 +300,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     mainWindow?.update(state)
 
     switch mode {
-    case .window, .run, .fixture, .sessions, .attach: break
-    case .snapshot(let url, _):
-      await save(mainWindow?.snapshot(), to: url)
+    case .window, .run, .fixture, .sessions, .attach, .snapshot: break
     case .report(let url):
       let (start, selfcheck) = await onUtility { (StartupReport.processStart(), Core.selfcheck()) }
       // If the window never became visible (e.g. a locked display), report null,
