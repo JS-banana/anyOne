@@ -436,6 +436,18 @@ impl Runtime {
         recv.recv().map_err(|_| Error::Stopped)?
     }
 
+    #[cfg(test)]
+    pub(crate) fn io_barrier(&self) -> Result<(), Error> {
+        let (ready, applied) = mpsc::sync_channel(1);
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::SelectionBarrier(ready));
+            Ok(())
+        })?;
+        applied
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| Error::System)
+    }
+
     pub(crate) fn request_activity_watermark(&self) {
         let _ = self.submit(|inbox| {
             inbox.commands.push_back(Command::ActivityWatermark);

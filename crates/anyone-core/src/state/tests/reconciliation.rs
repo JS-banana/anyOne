@@ -120,44 +120,50 @@ fn background_attaches_wait_for_the_previous_replay_end() {
     wire.join().unwrap();
 }
 
-#[test]
-fn reopening_ten_sessions_reports_replay_time_and_footprint() {
-    let daemon = crate::io::test_support::RealDaemon::new();
-    let f = Fixture::new(daemon.home());
+fn seed_full_rings(f: &Fixture, executable: &Path) {
     script(
         &f.bin.join("codex"),
         r#"
+        /usr/bin/awk 'BEGIN { for (i = 0; i < 8192; i++) printf "%127s\n", "history" }'
         printf '\033]7501;state=idle:app=codex\007'
-        /usr/bin/awk 'BEGIN { for (i = 0; i < 128; i++) printf "%127s\n", "history" }'
         exec /bin/sleep 60
     "#,
     );
     f.warm();
-    let open = || Client::open_inner(&f.home, None, Some(daemon.executable().into()));
-    let mut initial = open();
+    let mut initial = Client::open_inner(&f.home, None, Some(executable.into()));
     let project = initial.project(&f.project);
     for _ in 0..10 {
         initial.launch(&f.project, project, 2);
     }
-    eventually(|| remote_list(&f.home).iter().all(|s| s.tail >= 16_384));
-    drop(initial);
-    fn bytes() -> u64 {
-        let mut usage = MaybeUninit::<libc::rusage_info_v4>::uninit();
-        // SAFETY: RUSAGE_INFO_V4 selects this writable struct for our own PID.
-        let result = unsafe {
-            libc::proc_pid_rusage(
-                std::process::id() as i32,
-                libc::RUSAGE_INFO_V4,
-                usage.as_mut_ptr().cast(),
-            )
-        };
-        assert_eq!(result, 0);
-        // SAFETY: success initialized the resource record.
-        unsafe { usage.assume_init().ri_phys_footprint }
-    }
-    let before = bytes();
+    eventually(|| {
+        let remotes = remote_list(&f.home);
+        remotes.len() == 10
+            && remotes
+                .iter()
+                .all(|s| s.head > 0 && s.tail - s.head == anyoned::ring::CAPACITY as u64)
+    });
+    initial.snapshot(|s| s.sessions.iter().all(|s| s.lifecycle == Lifecycle::Ready));
+}
+
+fn usage(pid: i32) -> libc::rusage_info_v4 {
+    let mut usage = MaybeUninit::<libc::rusage_info_v4>::uninit();
+    // SAFETY: RUSAGE_INFO_V4 writes the matching structure for the selected PID.
+    let result =
+        unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) };
+    assert_eq!(result, 0);
+    // SAFETY: success initialized the resource record.
+    unsafe { usage.assume_init() }
+}
+
+#[test]
+fn reopening_ten_full_rings_finishes_invisibly_before_the_io_barrier() {
+    let daemon = crate::io::test_support::RealDaemon::new();
+    let f = Fixture::new(daemon.home());
+    seed_full_rings(&f, daemon.executable());
+    let pid = std::process::id() as i32;
+    let before = usage(pid).ri_phys_footprint;
     let start = Instant::now();
-    let mut reopened = open();
+    let mut reopened = Client::open_inner(&f.home, None, Some(daemon.executable().into()));
     let mut ids = std::collections::HashSet::new();
     let mut peak = before;
     for _ in 0..10 {
@@ -174,15 +180,10 @@ fn reopening_ten_sessions_reports_replay_time_and_footprint() {
             unreachable!()
         };
         assert!(ids.insert(id));
-        peak = peak.max(bytes());
+        peak = peak.max(usage(pid).ri_phys_footprint);
     }
-    eprintln!(
-        "ten invisible replays: {:?}, footprint {:.2} -> {:.2} MiB (delta {:.2} MiB)",
-        start.elapsed(),
-        before as f64 / 1048576.0,
-        peak as f64 / 1048576.0,
-        peak.saturating_sub(before) as f64 / 1048576.0
-    );
+    reopened.workspace.runtime().io_barrier().unwrap();
+    let replay_elapsed = start.elapsed();
     let (s, ..) =
         reopened.snapshot(|s| s.sessions.iter().filter(|s| s.core_id.is_some()).count() == 10);
     assert!(
@@ -190,11 +191,108 @@ fn reopening_ten_sessions_reports_replay_time_and_footprint() {
             .iter()
             .all(|s| !s.visible && s.lifecycle == Lifecycle::Ready)
     );
+    reopened.queued.extend(reopened.events.try_iter());
+    assert!(!reopened.queued.iter().any(|e| matches!(e, Seen::Dirty(..))));
+    eprintln!(
+        "ten invisible 1 MiB replays through IO barrier: {replay_elapsed:?}, footprint {:.2} -> {:.2} MiB (delta {:.2} MiB)",
+        before as f64 / 1048576.0,
+        peak as f64 / 1048576.0,
+        peak.saturating_sub(before) as f64 / 1048576.0
+    );
+}
+
+#[test]
+#[ignore = "requires the bundled App and an AppKit session; run alone with ANYONE_BENCH_APP"]
+fn bundled_app_and_daemon_idle_after_ten_full_rings() {
+    struct App(std::process::Child);
+    impl Drop for App {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let executable =
+        std::env::var_os("ANYONE_BENCH_APP").expect("absolute bundled executable path");
+    let daemon = crate::io::test_support::RealDaemon::new();
+    let f = Fixture::new(daemon.home());
+    seed_full_rings(&f, daemon.executable());
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    for row in store.load().unwrap().sessions {
+        store
+            .update_session_status(
+                &row.id,
+                store::SessionStatus {
+                    state: "Starting",
+                    unread: false,
+                    last_active_at: row.last_active_at,
+                },
+            )
+            .unwrap();
+    }
+    drop(store);
+    let database = db(&f.home);
+    let started = Instant::now();
+    let mut app = App(Process::new(executable)
+        .env_clear()
+        .envs(f.vars(None))
+        .env("ANYONE_HOME", &f.home)
+        .env("CFFIXED_USER_HOME", &f.home)
+        .spawn()
+        .unwrap());
+    let pid = app.0.id() as i32;
+    let daemon_pid = daemon.pid();
+    eventually(|| {
+        assert!(
+            app.0.try_wait().unwrap().is_none(),
+            "fixture App exited before reattachment"
+        );
+        database
+            .query_row(
+                "SELECT count(*) FROM sessions WHERE state = 'Ready'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap()
+            == 10
+    });
+    let replay_elapsed = started.elapsed();
+    // Let the last deferred restore/state publication and App startup finish.
+    thread::sleep(Duration::from_secs(1));
+    let app_usage = usage(pid);
+    let daemon_usage = usage(daemon_pid);
+    let sample = Process::new("/usr/bin/top")
+        .env_clear()
+        .args([
+            "-l",
+            "4",
+            "-s",
+            "2",
+            "-pid",
+            &pid.to_string(),
+            "-pid",
+            &daemon_pid.to_string(),
+            "-stats",
+            "pid,command,cpu,mem",
+        ])
+        .output()
+        .unwrap();
+    assert!(sample.status.success());
+    let output = String::from_utf8_lossy(&sample.stdout);
     assert!(
-        !reopened
-            .queued
-            .iter()
-            .any(|event| matches!(event, Seen::Dirty(..)))
+        output
+            .lines()
+            .any(|line| line.contains(&pid.to_string()) && line.contains("anyOne"))
+    );
+    assert!(
+        output
+            .lines()
+            .any(|line| line.contains(&daemon_pid.to_string()) && line.contains("anyoned"))
+    );
+    eprintln!(
+        "App ready after ten full rings in {replay_elapsed:?}, lifetime peak footprint App {:.2} MiB daemon {:.2} MiB\n{output}",
+        app_usage.ri_lifetime_max_phys_footprint as f64 / 1048576.0,
+        daemon_usage.ri_lifetime_max_phys_footprint as f64 / 1048576.0,
     );
 }
 
