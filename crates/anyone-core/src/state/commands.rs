@@ -272,7 +272,7 @@ impl State {
         if self
             .sessions
             .iter()
-            .any(|s| s.row.project_id == id && s.lifecycle() != Lifecycle::Exited)
+            .any(|s| s.row.project_id == id && !s.ended())
         {
             return Err(Error::ProjectInUse);
         }
@@ -641,7 +641,7 @@ impl State {
         if s.remote.is_some() {
             self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
         }
-        if !s.row.spawn_uncertain && (s.remote.is_none() || s.ended()) {
+        if !s.row.spawn_uncertain && ((s.remote.is_none() && s.core_id.is_none()) || s.ended()) {
             self.archive(index)?;
         } else {
             self.schedule_list();

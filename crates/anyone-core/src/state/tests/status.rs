@@ -372,6 +372,73 @@ fn reports_in_one_summary_use_focus_between_frames() {
 }
 
 #[test]
+fn close_with_nonzero_trap_exit_preserves_code_without_error() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    script(
+        &f.bin.join("claude"),
+        r#"
+        trap 'exit 1' HUP
+        printf '\033]7501;state=working:app=claude\007'
+        while :; do /bin/sleep .1; done
+    "#,
+    );
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let uuid = client.launch(&f.project, project, 1);
+    status_after(&mut client, uuid, 0, Lifecycle::Running);
+    let close = client.workspace.close_session(uuid).unwrap();
+    assert_eq!(client.result(close).unwrap(), Outcome::Done);
+    client.snapshot(|s| {
+        session(s, uuid).is_none()
+            && s.running_count == 0
+            && s.focused.is_none()
+            && row(&f.home, uuid).archived.is_some()
+    });
+    let code = db(&f.home)
+        .query_row(
+            "SELECT last_exit_code FROM sessions WHERE id = ?",
+            [model::uuid_text(&uuid)],
+            |r| r.get::<_, i32>(0),
+        )
+        .unwrap();
+    assert_eq!(code, 1);
+    let archived = row(&f.home, uuid);
+    assert_eq!(archived.state, "Exited");
+    assert!(archived.error.is_none());
+}
+
+#[test]
+fn project_removal_distinguishes_live_osc_error_from_process_exit() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    script(
+        &f.bin.join("claude"),
+        r#"
+        printf '\033]7501;state=error:app=claude\007'
+        IFS= read -r done
+        exit 7
+    "#,
+    );
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let uuid = client.launch(&f.project, project, 1);
+    let (_, error) = status_after(&mut client, uuid, 0, Lifecycle::Error);
+    let remove = client.workspace.remove_project(project).unwrap();
+    assert!(matches!(client.result(remove), Err(Error::ProjectInUse)));
+    client
+        .workspace
+        .runtime()
+        .write(error.core_id.unwrap(), b"\n")
+        .unwrap();
+    client.snapshot(|s| session(s, uuid).is_some_and(|s| s.last_exit_code == Some(7)));
+    let remove = client.workspace.remove_project(project).unwrap();
+    assert_eq!(client.result(remove).unwrap(), Outcome::Done);
+}
+
+#[test]
 fn keys_text_and_paste_each_mark_user_input() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());

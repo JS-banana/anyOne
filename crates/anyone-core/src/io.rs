@@ -785,6 +785,11 @@ impl<'a> Driver<'a> {
                         return;
                     }
                     session.exited(self.shared, id, exit);
+                    if self.remote_event.is_some() {
+                        // Workspace state needs the authoritative exit before
+                        // the next inventory can retire a closing session.
+                        session.publish_summary(id, callback);
+                    }
                     if let Some(socket) = &mut self.socket {
                         socket.forget_input(uuid);
                     }

@@ -45,8 +45,9 @@ impl Lifecycle {
             "WaitingAuth" => Self::WaitingInput(WaitingKind::Auth),
             "Ready" => Self::Ready,
             "Exited"
-                if row.last_exit_code.is_some_and(|code| code != 0)
-                    || row.last_exit_signal.is_some() =>
+                if !row.closing
+                    && (row.last_exit_code.is_some_and(|code| code != 0)
+                        || row.last_exit_signal.is_some()) =>
             {
                 Self::Error
             }

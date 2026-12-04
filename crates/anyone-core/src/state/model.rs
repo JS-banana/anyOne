@@ -377,10 +377,14 @@ impl State {
             Exit::Signal(signal) => (None, Some(signal)),
             Exit::Unknown => (None, None),
         };
-        let error = match exit {
-            Exit::Code(code) if code != 0 => Some(format!("退出码 {code}")),
-            Exit::Signal(signal) if !s.row.closing => Some(format!("信号 {signal}")),
-            _ => None,
+        let error = if s.row.closing {
+            None
+        } else {
+            match exit {
+                Exit::Code(code) if code != 0 => Some(format!("退出码 {code}")),
+                Exit::Signal(signal) => Some(format!("信号 {signal}")),
+                _ => None,
+            }
         };
         let lifecycle = if error.is_some() {
             Lifecycle::Error

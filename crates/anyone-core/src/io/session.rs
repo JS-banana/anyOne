@@ -470,7 +470,7 @@ impl Session {
         }
     }
 
-    fn publish_summary(&mut self, id: u64, callback: &Callback) {
+    pub(super) fn publish_summary(&mut self, id: u64, callback: &Callback) {
         self.last_summary = Some(Instant::now());
         callback(id, Event::Summary(&self.summary));
         self.summary_pending = false;

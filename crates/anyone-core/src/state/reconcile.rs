@@ -229,13 +229,19 @@ impl State {
     fn reconcile_missing(&mut self, index: usize) -> Result<(), Error> {
         let s = &mut self.sessions[index];
         self.inventory.ending.remove(&s.uuid);
-        s.remote = None;
+        let had_remote = s.remote.take().is_some();
         if s.row.spawn_uncertain {
             self.fail_launch(index, "连接中断后，守护进程未找到本次启动的会话".into())?;
             if self.sessions[index].row.closing {
                 self.archive(index)?;
             }
         } else if s.row.closing {
+            // A List can overtake an already queued final summary, and its
+            // reconciliation runs before the deferred summary. Let the local
+            // attachment report the exit code before archiving on the next List.
+            if had_remote && s.core_id.is_some() && !s.displaced && !s.ended() {
+                return Ok(());
+            }
             self.archive(index)?;
         } else if !s.queued_launch && !s.ended() && s.lifecycle() != Lifecycle::Dormant {
             let lifecycle = Lifecycle::Dormant.as_str();
