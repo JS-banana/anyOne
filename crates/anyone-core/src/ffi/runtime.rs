@@ -212,7 +212,8 @@ pub(super) fn with_io_event(id: u64, event: io::Event<'_>, emit: impl FnOnce(&An
         }
         payload.title = AnyoneText::borrowed(&summary.title);
         payload.bells = summary.bells;
-        if let Some(notification) = &summary.notification {
+        if let Some(last) = summary.notifications.last() {
+            let notification = &last.note;
             payload.has_notification = true;
             payload.notification_title = AnyoneText::borrowed(&notification.title);
             payload.notification_body = AnyoneText::borrowed(&notification.body);

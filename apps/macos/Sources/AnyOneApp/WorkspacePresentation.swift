@@ -9,10 +9,16 @@ struct WorkspaceSessionStatus: Equatable {
   init(_ lifecycle: UInt32) {
     let neutral: UInt32 = 0xa3b0c4
     let gray: UInt32 = 0x858c9c
+    let orange: UInt32 = 0xf4ac65
     (text, rgb, hollow) =
       switch lifecycle {
       case AnyoneStarting.rawValue: ("启动中", neutral, false)
-      case AnyoneLive.rawValue: ("在线", neutral, false)
+      case AnyoneRunning.rawValue: ("运行中", 0x78aaff, false)
+      case AnyoneWaitingPermission.rawValue: ("等你确认权限", orange, false)
+      case AnyoneWaitingQuestion.rawValue: ("等你回答提问", orange, false)
+      case AnyoneWaitingAuth.rawValue: ("等你登录", orange, false)
+      case AnyoneReady.rawValue: ("就绪", 0x9acb84, false)
+      case AnyoneError.rawValue: ("错误", 0xf38b89, false)
       case AnyoneExited.rawValue: ("已退出", gray, false)
       case AnyoneDormant.rawValue: ("休眠", gray, true)
       case AnyoneClosing.rawValue: ("关闭中", neutral, false)
@@ -46,17 +52,33 @@ enum WorkspacePresentation {
 
   static func isExited(_ session: WorkspaceSnapshot.Session) -> Bool {
     session.lifecycle == AnyoneExited.rawValue
+      || (session.lifecycle == AnyoneError.rawValue
+        && (session.exitCode != nil || session.exitSignal != nil))
+  }
+
+  static func isLive(_ session: WorkspaceSnapshot.Session) -> Bool {
+    switch session.lifecycle {
+    case AnyoneStarting.rawValue, AnyoneRunning.rawValue, AnyoneReady.rawValue,
+      AnyoneWaitingPermission.rawValue, AnyoneWaitingQuestion.rawValue, AnyoneWaitingAuth.rawValue:
+      true
+    case AnyoneError.rawValue:
+      !isExited(session)
+    default:
+      false
+    }
   }
 
   static func canReattach(_ session: WorkspaceSnapshot.Session) -> Bool {
     !session.displaced
-      && (session.lifecycle == AnyoneLive.rawValue
+      && (isLive(session) || session.exitCode != nil || session.exitSignal != nil
         || (isExited(session) && session.lastError == nil))
   }
 
   struct Banner: Equatable {
     let text: String
     var canClose = false
+    var canRecover = false
+    var recoveryConfirmation = false
   }
 
   static func banner(
@@ -64,6 +86,11 @@ enum WorkspacePresentation {
     notice: TerminalNotice? = nil
   ) -> Banner? {
     guard let session else { return nil }
+    if session.lifecycle == AnyoneDormant.rawValue {
+      return Banner(
+        text: session.lastError ?? failure?.message ?? "守护进程重启过，这个会话需要恢复",
+        canRecover: true, recoveryConfirmation: session.recoveryConfirmation)
+    }
     let exited = isExited(session)
     if let error = session.lastError, !error.isEmpty {
       return Banner(text: error, canClose: exited)
@@ -80,19 +107,12 @@ enum WorkspacePresentation {
       let text = failure.map { "\(exit) · 无法回看：\($0.message)" } ?? exit
       return Banner(text: text, canClose: true)
     }
-    if session.lifecycle == AnyoneDormant.rawValue {
-      return Banner(text: "守护进程重启过，这个会话需要恢复")
-    }
     if session.displaced || notice == .detached {
       return Banner(text: TerminalNotice.detached.rawValue)
     }
     if let failure { return Banner(text: failure.message) }
     if let notice { return Banner(text: notice.rawValue) }
     return nil
-  }
-
-  static func confirmClose(_ lifecycle: UInt32) -> Bool {
-    lifecycle == AnyoneLive.rawValue || lifecycle == AnyoneStarting.rawValue
   }
 
   static func title(_ session: WorkspaceSnapshot.Session) -> String {
@@ -124,6 +144,7 @@ struct WorkspaceSidebarContent: Equatable {
     let title: String
     let agent: String
     let status: WorkspaceSessionStatus
+    let unread: Bool
     let model: String?
     let lastActive: Date
   }
@@ -144,7 +165,8 @@ struct WorkspaceSidebarContent: Equatable {
         sessions: (rows[project.id] ?? []).map { session in
           Row(
             id: session.id, title: WorkspacePresentation.title(session), agent: session.agentKind,
-            status: WorkspaceSessionStatus(session.lifecycle), model: session.model,
+            status: WorkspaceSessionStatus(session.lifecycle), unread: session.unread,
+            model: session.model,
             lastActive: session.lastActiveAt)
         })
     }

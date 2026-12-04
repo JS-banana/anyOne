@@ -1,4 +1,5 @@
 mod effects;
+pub(crate) use effects::NOTIFICATION_BATCH_LIMIT;
 mod formatter;
 pub(crate) mod input;
 pub(crate) mod pointer;

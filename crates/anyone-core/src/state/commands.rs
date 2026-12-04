@@ -1,5 +1,5 @@
 use super::{
-    model::{Session, db_path, now, uuid_text},
+    model::{Session, db_path, dispatch_time, now, uuid_text},
     reconcile::GitJob,
     *,
 };
@@ -26,11 +26,12 @@ pub(super) enum Action {
     RemoveProfile(i64),
     SetDefaultProfile(i64),
     CreateSession(Option<Uuid>, i64, PathBuf, i64),
-    Focus(Uuid),
+    Focus(Uuid, Instant),
+    ConfirmRecovery(Uuid),
     SetVisible(Uuid, bool),
     CloseSession(Uuid),
     RenameSession(Uuid, String),
-    SetAppActive(bool),
+    SetAppActive(bool, Instant),
 }
 
 impl Workspace {
@@ -104,7 +105,15 @@ impl Workspace {
     }
 
     pub fn focus(&self, uuid: Uuid) -> Result<CommandId, Error> {
-        self.submit(Action::Focus(uuid))
+        self.focus_at(uuid, Instant::now())
+    }
+
+    pub(crate) fn focus_at(&self, uuid: Uuid, at: Instant) -> Result<CommandId, Error> {
+        self.submit(Action::Focus(uuid, at))
+    }
+
+    pub fn confirm_recovery(&self, uuid: Uuid) -> Result<CommandId, Error> {
+        self.submit(Action::ConfirmRecovery(uuid))
     }
 
     pub fn set_visible(&self, uuid: Uuid, visible: bool) -> Result<CommandId, Error> {
@@ -120,7 +129,11 @@ impl Workspace {
     }
 
     pub fn set_app_active(&self, active: bool) -> Result<CommandId, Error> {
-        self.submit(Action::SetAppActive(active))
+        self.set_app_active_at(active, Instant::now())
+    }
+
+    pub(crate) fn set_app_active_at(&self, active: bool, at: Instant) -> Result<CommandId, Error> {
+        self.submit(Action::SetAppActive(active, at))
     }
 }
 
@@ -145,6 +158,14 @@ impl State {
                     }
                     Err(error) => Err(error),
                 }
+            }
+            Action::Focus(uuid, at) => {
+                self.request_focus(request, uuid, at);
+                return;
+            }
+            Action::ConfirmRecovery(uuid) => {
+                self.confirm_recovery(request, uuid);
+                return;
             }
             action => self.apply(action),
         };
@@ -227,18 +248,10 @@ impl State {
                     profile.fields.is_default = profile.id == id;
                 }
             }
-            Action::Focus(uuid) => {
-                let index = self.index(uuid)?;
-                if self.sessions[index].lifecycle() == Lifecycle::Dormant {
-                    return Err(Error::NeedsRecovery);
-                }
-                self.attach(index)?;
-                self.focused = Some(uuid);
-            }
             Action::SetVisible(uuid, visible) => {
                 let index = self.index(uuid)?;
                 if visible && !self.sessions[index].displaced {
-                    self.attach(index)?;
+                    self.queue_attach(index);
                 }
                 let s = &mut self.sessions[index];
                 if let Some(id) = s.core_id {
@@ -254,9 +267,19 @@ impl State {
                     .set_session_title(&s.row.id, Some(&title), true)?;
                 s.row.title = Some(title);
                 s.row.title_is_manual = true;
+                s.title_scan = agents::TitleScan::default();
             }
-            Action::SetAppActive(active) => self.app_active = active,
-            Action::AddProject(_) | Action::CreateSession(..) => unreachable!(),
+            Action::SetAppActive(active, at) => {
+                if active && let Some(index) = self.focused.and_then(|id| self.index(id).ok()) {
+                    self.clear_unread(index, at)?;
+                }
+                self.app_active = active;
+                self.record_foreground(at);
+            }
+            Action::AddProject(_)
+            | Action::CreateSession(..)
+            | Action::Focus(..)
+            | Action::ConfirmRecovery(..) => unreachable!(),
         }
         Ok(Outcome::Done)
     }
@@ -269,7 +292,7 @@ impl State {
         if self
             .sessions
             .iter()
-            .any(|s| s.row.project_id == id && s.lifecycle() != Lifecycle::Exited)
+            .any(|s| s.row.project_id == id && !s.ended())
         {
             return Err(Error::ProjectInUse);
         }
@@ -290,6 +313,7 @@ impl State {
             }
             false
         });
+        self.record_foreground(Instant::now());
         Ok(())
     }
 
@@ -424,15 +448,44 @@ impl State {
                 hydrated.for_session(&s.row.id),
             )
         });
+        self.dispatch_spawn(index, spec, false)
+    }
+
+    pub(super) fn dispatch_spawn(
+        &mut self,
+        index: usize,
+        spec: Result<agents::LaunchSpec, LaunchError>,
+        recovering: bool,
+    ) -> Result<Outcome, Error> {
+        let s = &self.sessions[index];
+        let uuid = s.uuid;
         let option = s.row.launch.option_as_alt.as_str().into();
-        let spawned = match spec.map_err(Error::Launch).and_then(|spec| {
-            self.runtime
+        let spawned = spec.map_err(Error::Launch).and_then(|spec| {
+            let s = &mut self.sessions[index];
+            let time = dispatch_time()?;
+            let directory = AgentKind::parse(&s.row.agent_kind)
+                .and_then(|kind| agents::data_directory(kind, &spec.env, &spec.cwd));
+            self.store
+                .record_dispatch(&s.row.id, time, directory.as_deref())?;
+            s.row.dispatched_at = Some(time);
+            s.row.vendor_data_dir = directory;
+            match self
+                .runtime
                 .spawn_resolved(uuid, spec, INITIAL_SIZE, option)
-                .map_err(|error| match error {
-                    io::SpawnError::Runtime(error) => Error::Runtime(error),
-                    io::SpawnError::Uncertain => Error::SpawnUncertain,
-                })
-        }) {
+            {
+                Ok(spawned) => {
+                    self.connected_for_spawn();
+                    Ok(spawned)
+                }
+                Err(io::SpawnError::Rejected(error)) => {
+                    self.connected_for_spawn();
+                    Err(Error::Runtime(error))
+                }
+                Err(io::SpawnError::Runtime(error)) => Err(Error::Runtime(error)),
+                Err(io::SpawnError::Uncertain) => Err(Error::SpawnUncertain),
+            }
+        });
+        let spawned = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
                 if matches!(
@@ -449,14 +502,6 @@ impl State {
                         .mark_spawn_uncertain(&self.sessions[index].row.id)?;
                     return Err(error);
                 }
-                if self.inventory.incompatible
-                    && matches!(error, Error::Runtime(runtime) if runtime != RuntimeError::DaemonIncompatible)
-                {
-                    // The transport may already be on a new daemon even
-                    // though the Spawn request itself was rejected.
-                    self.inventory.incompatible = false;
-                    self.schedule_list();
-                }
                 let reason = match &error {
                     Error::Launch(error) => error.to_string(),
                     Error::Runtime(RuntimeError::DaemonIncompatible) => {
@@ -468,7 +513,11 @@ impl State {
                     Error::Runtime(RuntimeError::Invalid) => "启动规格无效".into(),
                     _ => "无法启动会话".into(),
                 };
-                self.fail_launch(index, reason)?;
+                if recovering {
+                    self.recovery_failed(index, &reason)?;
+                } else {
+                    self.fail_launch(index, reason)?;
+                }
                 self.push_snapshot();
                 return Err(error);
             }
@@ -480,90 +529,81 @@ impl State {
         if s.visible {
             let _ = self.runtime.visible(spawned.id, true);
         }
-        self.mark_live(index, spawned.pid)?;
-        if !self.inventory.known {
-            // An explicit launch may replace a previously incompatible but
-            // now idle daemon. Reconcile only after connecting successfully.
-            self.inventory.incompatible = false;
-            self.schedule_list();
+        self.mark_spawned(index, spawned.pid)?;
+        if self.sessions[index].row.agent_kind == "agy" {
+            self.sessions[index].agy_auth_grace =
+                Some(spawned.at + std::time::Duration::from_secs(1));
         }
+        if let Err(error) = self.seed_vendor_id(index) {
+            self.warn(error);
+        }
+        self.sessions[index].schedule_vendor_lookup(spawned.at);
         self.push_snapshot();
         Ok(Outcome::Session(uuid))
     }
 
     pub(super) fn fail_launch(&mut self, index: usize, reason: String) -> Result<(), Error> {
         let s = &mut self.sessions[index];
-        self.store.record_launch_failure(&s.row.id, &reason)?;
+        let time = now()?;
+        self.store.record_launch_failure(&s.row.id, &reason, time)?;
         s.row.state = Lifecycle::Exited.as_str().into();
+        s.row.last_active_at = time;
         s.row.last_error = Some(reason);
         s.row.spawn_uncertain = false;
+        s.row.reset_vendor_on_spawn = false;
         self.push.pending = true;
         Ok(())
     }
 
-    pub(super) fn mark_live(&mut self, index: usize, pid: i32) -> Result<(), Error> {
+    pub(super) fn mark_spawned(&mut self, index: usize, pid: i32) -> Result<(), Error> {
         let pid_unsigned = u32::try_from(pid)
             .ok()
             .filter(|&pid| pid > 1)
             .ok_or(Error::Invalid)?;
         let s = &mut self.sessions[index];
-        if s.row.state == "Live"
-            && s.row.pid == Some(pid_unsigned)
-            && s.row.pid_started_at.is_some()
-        {
+        let same_pid = s.row.pid == Some(pid_unsigned);
+        let existing = same_pid
+            && !s.row.spawn_uncertain
+            && !s.row.reset_vendor_on_spawn
+            && !s.ended()
+            && s.row.state != Lifecycle::Dormant.as_str();
+        if existing && s.row.pid_started_at.is_some() && s.row.state != "Live" {
             return Ok(());
         }
         let started = observe::start_time(pid).ok().flatten();
-        if s.row.state == Lifecycle::Live.as_str()
-            && s.row.pid == Some(pid_unsigned)
-            && s.row.pid_started_at == started
-        {
+        if existing && s.row.state != "Live" {
+            if s.row.pid_started_at != started {
+                self.store
+                    .update_process_fingerprint(&s.row.id, Some(pid_unsigned), started)?;
+                s.row.pid_started_at = started;
+                self.push.pending = true;
+            }
             return Ok(());
         }
+        let state = Lifecycle::initial(&s.row.agent_kind);
+        let time = if Lifecycle::from_row(&s.row) == state {
+            s.row.last_active_at
+        } else {
+            now()?
+        };
         self.store
-            .mark_session_live(&s.row.id, pid_unsigned, started)?;
-        s.row.state = Lifecycle::Live.as_str().into();
+            .record_spawn(&s.row.id, state.as_str(), time, pid_unsigned, started)?;
+        if s.row.reset_vendor_on_spawn {
+            s.row.vendor_session_id = None;
+            s.row.transcript_path = None;
+            s.title_scan = agents::TitleScan::default();
+            s.row.reset_vendor_on_spawn = false;
+        }
+        s.row.state = state.as_str().into();
+        s.row.last_active_at = time;
         s.row.pid = Some(pid_unsigned);
         s.row.pid_started_at = started;
         s.row.last_exit_code = None;
         s.row.last_exit_signal = None;
         s.row.last_error = None;
         s.row.spawn_uncertain = false;
+        s.agy_auth_grace = Session::saved_auth_grace(&s.row);
         self.push.pending = true;
-        Ok(())
-    }
-
-    fn attach(&mut self, index: usize) -> Result<(), Error> {
-        let s = &mut self.sessions[index];
-        if s.displaced {
-            return Err(Error::Detached);
-        }
-        if s.core_id.is_none() && matches!(s.lifecycle(), Lifecycle::Live | Lifecycle::Exited) {
-            if let Some(size) = s.remote {
-                let option = s.row.launch.option_as_alt.as_str().into();
-                let id = match self.runtime.attach_with_option(s.uuid, size, option) {
-                    Ok(id) => id,
-                    Err(error) => {
-                        if matches!(error, RuntimeError::Unknown | RuntimeError::NotRunning) {
-                            s.remote = None;
-                            self.schedule_list();
-                        }
-                        return Err(Error::Runtime(error));
-                    }
-                };
-                s.core_id = Some(id);
-                if s.visible {
-                    self.runtime.visible(id, true).map_err(Error::Runtime)?;
-                }
-            } else if s.lifecycle() == Lifecycle::Live {
-                let error = if self.inventory.incompatible {
-                    RuntimeError::DaemonIncompatible
-                } else {
-                    RuntimeError::System
-                };
-                return Err(Error::Runtime(error));
-            }
-        }
         Ok(())
     }
 
@@ -581,14 +621,24 @@ impl State {
         if !s.row.closing {
             self.store.set_session_closing(&s.row.id, true)?;
             s.row.closing = true;
+            s.pending_auth = None;
             self.push.pending = true;
         }
-        if s.remote.is_some() {
-            self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
-        }
-        if !s.row.spawn_uncertain && (s.remote.is_none() || s.row.state == "Exited") {
+        if !s.row.spawn_uncertain && ((s.remote.is_none() && s.core_id.is_none()) || s.ended()) {
+            if s.remote.is_some() {
+                self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
+            }
             self.archive(index)?;
         } else {
+            // An explicit close can reclaim the exit subscription if another
+            // client displaced our previous attachment.
+            if s.displaced && s.remote.is_some() {
+                if let Some(id) = s.core_id.take() {
+                    let _ = self.runtime.release(id);
+                }
+                s.displaced = false;
+            }
+            self.close_or_attach(index)?;
             self.schedule_list();
         }
         Ok(())

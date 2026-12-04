@@ -401,14 +401,14 @@ fn persists_project_and_session_updates_and_cascades_deletion() {
         unread: false,
         last_active_at: 1_234_567_893,
     };
-    store.record_exit(id, exited, Some(1), None).unwrap();
+    store.record_exit(id, exited, Some(1), None, None).unwrap();
     let loaded = store.load().unwrap().sessions.pop().unwrap();
     assert_eq!(loaded.last_exit_code, Some(1));
     assert_eq!(loaded.last_exit_signal, None);
     assert_eq!((loaded.pid, loaded.pid_started_at), (None, None));
     assert_eq!(loaded.state, "Exited");
     assert!(loaded.closing && !loaded.unread);
-    store.record_exit(id, exited, None, Some(15)).unwrap();
+    store.record_exit(id, exited, None, Some(15), None).unwrap();
     assert_eq!(store.load().unwrap().sessions[0].last_exit_signal, Some(15));
     store.archive_session(id, 1_234_567_894).unwrap();
     assert!(store.load().unwrap().sessions.is_empty());

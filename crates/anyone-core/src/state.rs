@@ -1,10 +1,14 @@
 //! Application-wide workspace. The state thread is the only SQLite owner.
 
+mod attach;
 mod commands;
 mod instance;
+mod metadata;
 mod model;
 mod reconcile;
+mod recovery;
 mod snapshot;
+mod status;
 #[cfg(test)]
 mod tests;
 
@@ -19,9 +23,9 @@ pub use crate::{
 };
 pub use anyoned::protocol::{Size, Uuid};
 use commands::Action;
-pub use model::Lifecycle;
 use model::State;
 pub use snapshot::{ProfileSnapshot, SessionSnapshot, WorkspaceSnapshot};
+pub use status::{Lifecycle, WaitingKind};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -44,7 +48,9 @@ pub enum Error {
     ProjectInUse,
     AdoptionUnavailable(Uuid),
     ProcessWatchUnavailable(Uuid),
-    NeedsRecovery,
+    OldProcessRunning,
+    OldProcessUnavailable,
+    RecoveryConfirmationRequired,
     Detached,
     SessionDisplaced(Uuid),
     Launch(crate::agents::LaunchError),
@@ -63,6 +69,8 @@ impl From<store::Error> for Error {
 }
 
 pub enum Event<'a> {
+    #[cfg(test)]
+    VendorRoundDrained(Uuid),
     Io {
         id: u64,
         event: IoEvent<'a>,
@@ -71,6 +79,7 @@ pub enum Event<'a> {
     StoreRebuilt,
     DaemonDisconnected,
     Snapshot(&'a WorkspaceSnapshot),
+    Notification(Uuid, &'a Notification),
     Command {
         request: CommandId,
         result: Result<Outcome, Error>,
@@ -100,6 +109,12 @@ enum Message {
     ProjectResolved(Result<git::ProjectIdentity, Error>),
     Sessions(Result<Vec<anyoned::protocol::Session>, RuntimeError>),
     Remote(io::RemoteEvent),
+}
+
+impl Message {
+    fn is_focus(&self) -> bool {
+        matches!(self, Self::Command(_, Action::Focus(..)))
+    }
 }
 
 #[derive(Default)]
@@ -144,6 +159,15 @@ impl Mailbox {
                 self.ready.wait(inbox).unwrap()
             };
         }
+    }
+
+    fn has_pending_focus(&self) -> bool {
+        self.inbox
+            .lock()
+            .unwrap()
+            .queue
+            .iter()
+            .any(Message::is_focus)
     }
 
     fn is_stopped(&self) -> bool {

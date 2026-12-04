@@ -1,9 +1,14 @@
 //! Terminal state, effects, and the deadlines for publishing changes.
 use super::{
     IO_BUDGET, RESTORE_REQUEST,
-    runtime::{Callback, Command, Error, Event, Input, Screen, Shared, Summary, WRITE_LIMIT},
+    runtime::{
+        Callback, Command, Error, Event, Input, Screen, Shared, StatusChange, Summary,
+        TerminalNotification, WRITE_LIMIT,
+    },
 };
-use crate::vt::{Effects, HOLD_LIMIT, RestoreError, pointer::MouseMode};
+use crate::vt::{
+    Effects, HOLD_LIMIT, NOTIFICATION_BATCH_LIMIT, ProgramStatus, RestoreError, pointer::MouseMode,
+};
 use anyoned::protocol::{Exit, Request, Size, Uuid};
 use std::time::{Duration, Instant};
 
@@ -28,7 +33,7 @@ pub(super) struct Catchup {
 }
 
 pub(super) enum DeferredInput {
-    Write(Vec<u8>),
+    Write(Vec<u8>, bool),
     Encode(Input),
 }
 
@@ -56,8 +61,13 @@ pub(super) struct Session {
     pub(super) remote: Option<Uuid>,
     pub(super) replay: Option<Replay>,
     pub(super) catchup: Option<Catchup>,
+    pub(super) attach_ticket: Option<u64>,
     pub(super) recovering: bool,
     pub(super) stream_offset: u64,
+    pub(super) user_input_offset: Option<u64>,
+    pub(super) first_user_write_ack: Option<Instant>,
+    pub(super) input_fence: Option<(u32, Instant)>,
+    pub(super) input_fence_fallback: bool,
     pub(super) target: Size,
     pub(super) redraw: Option<Redraw>,
     pub(super) screen: Screen,
@@ -71,7 +81,8 @@ pub(super) struct Session {
     engine_hold: Option<Instant>,
     hold_due: Option<Instant>,
     pub(super) summary: Summary,
-    last_summary: Option<Instant>,
+    last_status_change: Option<ProgramStatus>,
+    pub(super) last_summary: Option<Instant>,
     summary_pending: bool,
     final_sent: bool,
     restore_pending: Option<RestoreCheck>,
@@ -86,8 +97,13 @@ impl Session {
             remote,
             replay: None,
             catchup: None,
+            attach_ticket: None,
             recovering: false,
             stream_offset: 0,
+            user_input_offset: None,
+            first_user_write_ack: None,
+            input_fence: None,
+            input_fence_fallback: false,
             target,
             redraw: None,
             screen,
@@ -101,6 +117,7 @@ impl Session {
             engine_hold: None,
             hold_due: None,
             summary: Summary::default(),
+            last_status_change: None,
             last_summary: None,
             summary_pending: false,
             final_sent: false,
@@ -164,7 +181,54 @@ impl Session {
         }
         self.published_mouse_mode = self.effective_mouse_mode();
         callback(id, Event::MouseMode(self.published_mouse_mode));
+        self.summary.replay_baseline = true;
         self.publish_summary(id, callback);
+        self.summary.replay_baseline = false;
+    }
+
+    pub(super) fn user_input(&mut self) {
+        self.summary.has_user_input = true;
+    }
+
+    pub(super) fn advance_user_input_boundary(&mut self) {
+        if self.first_user_write_ack.is_some()
+            && self
+                .user_input_offset
+                .is_some_and(|offset| self.stream_offset >= offset)
+        {
+            self.user_input();
+        }
+    }
+
+    pub(super) fn allow_input_fallback(&mut self) {
+        self.input_fence = None;
+        self.input_fence_fallback = true;
+        if let Some(at) = self.first_user_write_ack {
+            for change in &mut self.summary.status_changes {
+                change.has_user_input |= change.at >= at;
+            }
+            for notification in &mut self.summary.notifications {
+                notification.has_user_input |= notification.at >= at;
+            }
+        }
+        self.confirm_user_input_boundary();
+    }
+
+    pub(super) fn input_fence_deadline(&mut self, now: Instant) -> Option<Instant> {
+        let (_, due) = self.input_fence?;
+        if now >= due {
+            self.allow_input_fallback();
+            None
+        } else {
+            Some(due)
+        }
+    }
+
+    pub(super) fn confirm_user_input_boundary(&mut self) {
+        if self.first_user_write_ack.is_some() && self.input_fence_fallback {
+            self.user_input_offset.get_or_insert(self.stream_offset);
+        }
+        self.advance_user_input_boundary();
     }
 
     pub(super) fn finish_replay_render(&mut self) {
@@ -203,21 +267,57 @@ impl Session {
         let changed = effects.status.is_some()
             || effects.title.is_some()
             || effects.bells != 0
-            || effects.notification.is_some()
+            || !effects.notifications.is_empty()
             || effects.clipboard.is_some()
             || effects.ignored_status != 0
             || effects.dropped_clipboard != 0
             || effects.callback_panicked;
         self.summary_pending |= changed;
         if let Some(status) = effects.status {
+            s.seen_program_status = true;
             s.status = status;
+        }
+        for (status, at) in effects.status_changes {
+            s.replay_saw_idle |= !output && status.state == 0;
+            // An agy auth report can outlast startup's one-second grace.
+            if (status.state, status.kind) != (3, 3)
+                && self
+                    .last_status_change
+                    .as_ref()
+                    .is_some_and(|last| last.same_state(&status))
+            {
+                continue;
+            }
+            self.last_status_change = Some(status.clone());
+            if !output && status.state != 5 {
+                // Only the final effective status is a baseline. clear leaves
+                // this unchanged, even when it is the last report in history.
+                s.status_changes.clear();
+            }
+            s.status_changes.push(StatusChange {
+                status,
+                at,
+                has_user_input: s.has_user_input,
+            });
         }
         if let Some(title) = effects.title {
             s.title = title;
         }
         s.bells = s.bells.saturating_add(effects.bells);
-        if effects.notification.is_some() {
-            s.notification = effects.notification;
+        if output {
+            let remaining = NOTIFICATION_BATCH_LIMIT - s.notifications.len();
+            s.notifications
+                .extend(
+                    effects
+                        .notifications
+                        .into_iter()
+                        .take(remaining)
+                        .map(|(at, note)| TerminalNotification {
+                            at,
+                            note,
+                            has_user_input: s.has_user_input,
+                        }),
+                );
         }
         if effects.clipboard.is_some() {
             s.clipboard = effects.clipboard;
@@ -281,14 +381,20 @@ impl Session {
                     && reply.len() <= WRITE_LIMIT.saturating_sub(access.pending)
                 {
                     access.pending = access.pending.saturating_add(reply.len());
-                    inbox.commands.push_back(Command::Write(id, reply));
+                    inbox.commands.push_back(Command::Write(id, reply, false));
                 } else {
                     self.summary.dropped_replies = self.summary.dropped_replies.saturating_add(1);
                     self.summary_pending = true;
                 }
             }
         }
-        self.effects(effects, Instant::now(), output);
+        let now = Instant::now();
+        if let Some((_, at)) = effects.status_changes.last()
+            && let Some(access) = shared.inbox.lock().unwrap().sessions.get_mut(&id)
+        {
+            access.last_program_report = Some(*at);
+        }
+        self.effects(effects, now, output);
     }
 
     fn resize_terminal(&self, size: Size) -> Result<Effects, Error> {
@@ -385,6 +491,13 @@ impl Session {
         let mut fresh = Self::new(None, screen, self.target);
         fresh.visible = self.visible;
         fresh.recovering = true;
+        fresh.summary.has_user_input = self.summary.has_user_input;
+        fresh.attach_ticket = self.attach_ticket;
+        fresh.first_user_write_ack = self.first_user_write_ack;
+        fresh.user_input_offset = self.user_input_offset;
+        fresh.input_fence = self.input_fence;
+        fresh.input_fence_fallback = self.input_fence_fallback;
+        fresh.summary.seen_program_status = self.summary.seen_program_status;
         fresh.summary.dropped_replies = self.summary.dropped_replies;
         fresh.summary.ignored_status = self.summary.ignored_status;
         fresh.summary.dropped_clipboard = self.summary.dropped_clipboard;
@@ -404,13 +517,25 @@ impl Session {
         }
     }
 
-    fn publish_summary(&mut self, id: u64, callback: &Callback) {
+    pub(super) fn pending_activity(&self) -> Option<Instant> {
+        self.summary
+            .status_changes
+            .first()
+            .map(|change| change.at)
+            .into_iter()
+            .chain(self.summary.notifications.first().map(|note| note.at))
+            .min()
+    }
+
+    pub(super) fn publish_summary(&mut self, id: u64, callback: &Callback) {
         self.last_summary = Some(Instant::now());
         callback(id, Event::Summary(&self.summary));
         self.summary_pending = false;
         self.summary.bells = 0;
+        self.summary.status_changes.clear();
+        self.summary.replay_saw_idle = false;
         self.summary.clipboard = None;
-        self.summary.notification = None;
+        self.summary.notifications.clear();
         self.final_sent = self.summary.exit.is_some();
     }
 
@@ -487,7 +612,12 @@ impl Session {
             callback(id, Event::Dirty);
         }
         let mut summary_due = None;
-        if self.summary_pending && !self.final_sent {
+        // If the receipt beat List, hold activity until we can apply the
+        // sampled boundary or fall back to the receipt's arrival time.
+        if self.summary_pending
+            && !self.final_sent
+            && !(self.input_fence.is_some() && self.first_user_write_ack.is_some())
+        {
             let due = self
                 .last_summary
                 .map_or(now, |last| last + SUMMARY_INTERVAL);

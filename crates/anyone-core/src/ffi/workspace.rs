@@ -18,8 +18,14 @@ impl From<state::Error> for AnyoneStatus {
             ProjectInUse => Self::AnyoneProjectInUse,
             AdoptionUnavailable(_) => Self::AnyoneAdoptionUnavailable,
             ProcessWatchUnavailable(_) => Self::AnyoneProcessWatchUnavailable,
-            NeedsRecovery => Self::AnyoneNeedsRecovery,
+            OldProcessRunning => Self::AnyoneOldProcessRunning,
+            OldProcessUnavailable | RecoveryConfirmationRequired => {
+                Self::AnyoneOldProcessUnavailable
+            }
             Detached | SessionDisplaced(_) => Self::AnyoneWorkspaceDetached,
+            Launch(crate::agents::LaunchError::CwdUnavailable) => {
+                Self::AnyoneRecoveryCwdUnavailable
+            }
             Launch(_) => Self::AnyoneLaunchError,
         }
     }
@@ -59,10 +65,15 @@ impl From<&str> for AnyoneOptionAsAlt {
 
 impl From<state::Lifecycle> for AnyoneLifecycle {
     fn from(value: state::Lifecycle) -> Self {
-        use state::Lifecycle::*;
+        use state::{Lifecycle::*, WaitingKind};
         match value {
             Starting => Self::AnyoneStarting,
-            Live => Self::AnyoneLive,
+            Running => Self::AnyoneRunning,
+            WaitingInput(WaitingKind::Permission) => Self::AnyoneWaitingPermission,
+            WaitingInput(WaitingKind::Question) => Self::AnyoneWaitingQuestion,
+            WaitingInput(WaitingKind::Auth) => Self::AnyoneWaitingAuth,
+            Ready => Self::AnyoneReady,
+            Error => Self::AnyoneError,
             Exited => Self::AnyoneExited,
             Dormant => Self::AnyoneDormant,
             Closing => Self::AnyoneClosing,
@@ -123,10 +134,12 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 option_as_alt: s.option_as_alt.as_str().into(),
                 title: optional(s.title.as_deref()),
                 lifecycle: s.lifecycle.into(),
+                unread: s.unread,
                 core_id: s.core_id.unwrap_or(0),
                 exit_kind,
                 exit_value,
                 last_error: optional(s.last_error.as_deref()),
+                recovery_confirmation: s.recovery_confirmation,
                 visible: s.visible,
                 displaced: s.displaced,
                 created_at: s.created_at,
@@ -149,6 +162,7 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         sessions: array(&sessions),
         session_count: sessions.len(),
         running_count: snapshot.running_count,
+        prevent_sleep: snapshot.prevent_sleep,
         has_focused: snapshot.focused.is_some(),
         focused: snapshot.focused.map(Into::into).unwrap_or_default(),
         app_active: snapshot.app_active,
@@ -186,6 +200,8 @@ impl ForeignCallback {
             row_id: 0,
             has_uuid: false,
             uuid: AnyoneUuid::default(),
+            notification_title: optional(None),
+            notification_body: optional(None),
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -196,6 +212,8 @@ impl ForeignCallback {
             })
         };
         match incoming {
+            #[cfg(test)]
+            state::Event::VendorRoundDrained(_) => return,
             state::Event::Io { id, event: io } => {
                 return runtime::with_io_event(id, io, |io| {
                     event.io = io;
@@ -243,6 +261,15 @@ impl ForeignCallback {
             }
             state::Event::StoreRebuilt => event.kind = AnyoneWorkspaceStoreRebuilt,
             state::Event::DaemonDisconnected => event.kind = AnyoneWorkspaceDaemonDisconnected,
+            state::Event::Notification(uuid, notification) => {
+                event.kind = AnyoneWorkspaceNotification;
+                event.has_uuid = true;
+                event.uuid = uuid.into();
+                event.notification_title = AnyoneText::borrowed(&notification.title);
+                event.notification_body = AnyoneText::borrowed(&notification.body);
+                send(&event);
+                return;
+            }
         }
         send(&event);
     }

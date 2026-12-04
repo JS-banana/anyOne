@@ -9,7 +9,7 @@ use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, DirBuilder, Metadata, OpenOptions};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("store/migrations/001.sql")),
     (2, include_str!("store/migrations/002.sql")),
     (3, include_str!("store/migrations/003.sql")),
+    (4, include_str!("store/migrations/004.sql")),
+    (5, include_str!("store/migrations/005.sql")),
+    (6, include_str!("store/migrations/006.sql")),
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
 
@@ -159,6 +162,10 @@ pub struct Session {
     pub last_exit_signal: Option<i32>,
     pub last_error: Option<String>,
     pub spawn_uncertain: bool,
+    pub(crate) reset_vendor_on_spawn: bool,
+    pub(crate) seen_program_status: bool,
+    pub(crate) dispatched_at: Option<i64>,
+    pub(crate) vendor_data_dir: Option<PathBuf>,
     pub created_at: i64,
     pub last_active_at: i64,
     pub archived_at: Option<i64>,
@@ -189,6 +196,14 @@ pub struct NewSession<'a> {
     pub launch: SessionLaunch<'a>,
     pub status: SessionStatus<'a>,
     pub created_at: i64,
+}
+
+pub(crate) struct VendorPeer {
+    pub cwd: String,
+    pub vendor_id: Option<String>,
+    pub path: Option<String>,
+    /// None while the other launch can still be running.
+    pub ended_at: Option<i64>,
 }
 
 pub struct Workspace {
@@ -436,6 +451,10 @@ impl Store {
             last_exit_signal: None,
             last_error: None,
             spawn_uncertain: false,
+            reset_vendor_on_spawn: false,
+            seen_program_status: false,
+            dispatched_at: None,
+            vendor_data_dir: None,
             created_at: session.created_at,
             last_active_at: session.status.last_active_at,
             archived_at: None,
@@ -465,17 +484,59 @@ impl Store {
         )
     }
 
-    pub fn mark_session_live(
+    pub(crate) fn record_program_status(
         &mut self,
         id: &str,
+        status: SessionStatus<'_>,
+        error: Option<&str>,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET state = ?2, unread = ?3, last_active_at = ?4, last_error = ?5
+             WHERE id = ?1",
+            params![
+                id,
+                status.state,
+                status.unread,
+                status.last_active_at,
+                error
+            ],
+        )
+    }
+
+    pub(crate) fn mark_program_status_seen(&mut self, id: &str) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET seen_program_status = 1 WHERE id = ?1",
+            [id],
+        )
+    }
+
+    pub(crate) fn record_spawn(
+        &mut self,
+        id: &str,
+        state: &str,
+        last_active_at: i64,
         pid: u32,
         started_at: Option<i64>,
     ) -> Result<(), Error> {
         self.change(
-            "UPDATE sessions SET state = 'Live', pid = ?2, pid_started_at = ?3,
+            "UPDATE sessions SET state = ?4, last_active_at = ?5, pid = ?2, pid_started_at = ?3,
                 last_exit_code = NULL, last_exit_signal = NULL, last_error = NULL,
-                spawn_uncertain = 0 WHERE id = ?1",
-            params![id, pid, started_at],
+                vendor_session_id = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE vendor_session_id END,
+                transcript_path = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE transcript_path END,
+                reset_vendor_on_spawn = 0, spawn_uncertain = 0 WHERE id = ?1",
+            params![id, pid, started_at, state, last_active_at],
+        )
+    }
+
+    pub(crate) fn record_dispatch(
+        &mut self,
+        id: &str,
+        time: i64,
+        data_dir: Option<&Path>,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET dispatched_at = ?2, vendor_data_dir = ?3 WHERE id = ?1",
+            params![id, time, data_dir.map(|path| path.as_os_str().as_bytes())],
         )
     }
 
@@ -483,6 +544,33 @@ impl Store {
         self.change(
             "UPDATE sessions SET spawn_uncertain = 1 WHERE id = ?1",
             [id],
+        )
+    }
+
+    pub(crate) fn begin_recovery(
+        &mut self,
+        id: &str,
+        last_active_at: i64,
+        reset_vendor_on_spawn: bool,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET state = 'Starting', last_active_at = ?2, last_error = NULL,
+                pid = NULL, pid_started_at = NULL, last_exit_code = NULL, last_exit_signal = NULL,
+                reset_vendor_on_spawn = ?3 WHERE id = ?1",
+            params![id, last_active_at, reset_vendor_on_spawn],
+        )
+    }
+
+    pub(crate) fn record_recovery_failure(
+        &mut self,
+        id: &str,
+        time: i64,
+        reason: &str,
+    ) -> Result<(), Error> {
+        self.change(
+            "UPDATE sessions SET state = 'Dormant', last_active_at = ?2, last_error = ?3,
+                reset_vendor_on_spawn = 0 WHERE id = ?1",
+            params![id, time, reason],
         )
     }
 
@@ -497,11 +585,17 @@ impl Store {
             .optional()?)
     }
 
-    pub fn record_launch_failure(&mut self, id: &str, reason: &str) -> Result<(), Error> {
+    pub fn record_launch_failure(
+        &mut self,
+        id: &str,
+        reason: &str,
+        last_active_at: i64,
+    ) -> Result<(), Error> {
         self.change(
             "UPDATE sessions SET state = 'Exited', last_error = ?2, pid = NULL,
-                pid_started_at = NULL, spawn_uncertain = 0 WHERE id = ?1",
-            params![id, reason],
+                pid_started_at = NULL, reset_vendor_on_spawn = 0, spawn_uncertain = 0,
+                last_active_at = ?3 WHERE id = ?1",
+            params![id, reason, last_active_at],
         )
     }
 
@@ -515,6 +609,25 @@ impl Store {
             "UPDATE sessions SET vendor_session_id = ?2, transcript_path = ?3 WHERE id = ?1",
             params![id, vendor_session_id, transcript_path],
         )
+    }
+
+    pub(crate) fn vendor_peers(&self, id: &str, kind: &str) -> Result<Vec<VendorPeer>, Error> {
+        let mut query = self.conn.prepare(
+            "SELECT cwd, vendor_session_id, transcript_path,
+                CASE WHEN state IN ('Dormant', 'Exited') OR archived_at IS NOT NULL
+                    OR (state = 'Error' AND pid IS NULL) THEN last_active_at END
+             FROM sessions WHERE agent_kind = ?1 AND id <> ?2",
+        )?;
+        Ok(query
+            .query_map(params![kind, id], |row| {
+                Ok(VendorPeer {
+                    cwd: row.get(0)?,
+                    vendor_id: row.get(1)?,
+                    path: row.get(2)?,
+                    ended_at: row.get(3)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn set_session_title(
@@ -543,10 +656,11 @@ impl Store {
         status: SessionStatus<'_>,
         code: Option<i32>,
         signal: Option<i32>,
+        error: Option<&str>,
     ) -> Result<(), Error> {
         self.change(
             "UPDATE sessions SET state = ?2, unread = ?3, last_active_at = ?4,
-                last_exit_code = ?5, last_exit_signal = ?6, last_error = NULL, pid = NULL,
+                last_exit_code = ?5, last_exit_signal = ?6, last_error = ?7, pid = NULL,
                 pid_started_at = NULL, spawn_uncertain = 0 WHERE id = ?1",
             params![
                 id,
@@ -554,7 +668,8 @@ impl Store {
                 status.unread,
                 status.last_active_at,
                 code,
-                signal
+                signal,
+                error,
             ],
         )
     }
@@ -595,7 +710,8 @@ const SELECT_PROFILE: &str = "SELECT id, agent_kind, name, model, effort, extra_
 const SELECT_SESSION: &str = "SELECT id, project_id, cwd, agent_kind, profile_id, model, effort,
     extra_args_json, extra_env_json, option_as_alt, vendor_session_id, transcript_path, title,
     title_is_manual, state, unread, closing, pid, pid_started_at, last_exit_code, last_exit_signal,
-    created_at, last_active_at, archived_at, last_error, spawn_uncertain FROM sessions";
+    created_at, last_active_at, archived_at, last_error, spawn_uncertain, reset_vendor_on_spawn,
+    seen_program_status, dispatched_at, vendor_data_dir FROM sessions";
 
 fn read_project(row: &Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
@@ -658,6 +774,12 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         archived_at: row.get(23)?,
         last_error: row.get(24)?,
         spawn_uncertain: row.get(25)?,
+        reset_vendor_on_spawn: row.get(26)?,
+        seen_program_status: row.get(27)?,
+        dispatched_at: row.get(28)?,
+        vendor_data_dir: row
+            .get::<_, Option<Vec<u8>>>(29)?
+            .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes))),
     })
 }
 

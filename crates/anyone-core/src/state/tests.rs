@@ -1,6 +1,8 @@
 mod commands;
+mod metadata;
 mod reconciliation;
 mod recovery;
+mod status;
 
 use super::*;
 use crate::io::test_support::{Embedded, eventually, recv, send, temp};
@@ -111,6 +113,7 @@ impl Fixture {
 
 #[derive(Debug)]
 enum Seen {
+    VendorRoundDrained(Uuid),
     Snapshot(WorkspaceSnapshot, Instant, libc::mach_port_t),
     Command(CommandId, Result<Outcome, Error>),
     Warning(Error),
@@ -118,6 +121,13 @@ enum Seen {
     DaemonDisconnected,
     Dirty(u64, String),
     Detached(u64),
+    Notification(Uuid, Notification),
+    ProgramReport {
+        id: u64,
+        state: Option<(u32, u32)>,
+        replay: bool,
+        had_input: bool,
+    },
 }
 
 struct Client {
@@ -146,6 +156,7 @@ impl Client {
             anyoned_path,
             move |event| {
                 let event = match event {
+                    Event::VendorRoundDrained(uuid) => Seen::VendorRoundDrained(uuid),
                     Event::Snapshot(s) => {
                         assert_eq!(thread::current().name(), Some("anyone-state"));
                         // SAFETY: the returned port names this live worker's Mach thread.
@@ -156,6 +167,16 @@ impl Client {
                     Event::Warning(error) => Seen::Warning(error),
                     Event::StoreRebuilt => Seen::Rebuilt,
                     Event::DaemonDisconnected => Seen::DaemonDisconnected,
+                    Event::Notification(uuid, note) => Seen::Notification(uuid, note.clone()),
+                    Event::Io {
+                        id,
+                        event: IoEvent::Summary(s),
+                    } => Seen::ProgramReport {
+                        id,
+                        state: s.status.as_ref().map(|status| (status.state, status.kind)),
+                        replay: s.replay_baseline,
+                        had_input: s.has_user_input,
+                    },
                     Event::Io {
                         id,
                         event: IoEvent::Dirty,
@@ -229,9 +250,13 @@ impl Client {
             .create_session(project, path.into(), profile)
             .unwrap();
         assert_eq!(self.result(request).unwrap(), Outcome::Session(uuid));
-        assert!(self.queued.iter().any(|event| matches!(event, Seen::Snapshot(s, ..)
-            if session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live && s.core_id.is_some()))),
-            "the new core id must be published before the command result");
+        assert!(
+            self.queued
+                .iter()
+                .any(|event| matches!(event, Seen::Snapshot(s, ..)
+            if session(s, uuid).is_some_and(|s| s.core_id.is_some()))),
+            "the new core id must be published before the command result"
+        );
         uuid
     }
 }
@@ -245,16 +270,16 @@ fn db(home: &Path) -> Connection {
 }
 
 #[derive(Debug)]
-struct Row {
-    state: String,
-    closing: bool,
-    archived: Option<i64>,
-    pid: Option<u32>,
-    started: Option<i64>,
-    error: Option<String>,
+pub(super) struct Row {
+    pub(super) state: String,
+    pub(super) closing: bool,
+    pub(super) archived: Option<i64>,
+    pub(super) pid: Option<u32>,
+    pub(super) started: Option<i64>,
+    pub(super) error: Option<String>,
 }
 
-fn row(home: &Path, uuid: Uuid) -> Row {
+pub(super) fn row(home: &Path, uuid: Uuid) -> Row {
     db(home).query_row(
         "SELECT state, closing, archived_at, pid, pid_started_at, last_error FROM sessions WHERE id = ?",
         [model::uuid_text(&uuid)],
@@ -441,7 +466,12 @@ fn cancelling_hydration_retains_the_unlaunched_row_for_startup() {
     reopened.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
     assert_eq!(row(&f.home, uuid).state, "Dormant");
     let focus = reopened.workspace.focus(uuid).unwrap();
-    assert!(matches!(reopened.result(focus), Err(Error::NeedsRecovery)));
+    assert!(matches!(
+        reopened.result(focus),
+        Err(Error::Launch(crate::agents::LaunchError::MissingCli(
+            crate::agents::AgentKind::Claude
+        )))
+    ));
     let (req, failed) = reopened
         .workspace
         .create_session(project, f.project.clone(), 1)
@@ -493,7 +523,7 @@ fn close_records_intent_ignores_detached_and_archives_after_exit() {
         assert_eq!(uuid, closed);
         let closing = row(&home, uuid);
         assert!(closing.closing && closing.archived.is_none());
-        assert_eq!(closing.state, "Live");
+        assert_eq!(closing.state, "Starting");
         reply(&mut conn, Wire::Ok { request_id });
         seen.send(()).unwrap();
         exit_now.recv_timeout(WAIT).unwrap();
@@ -567,6 +597,7 @@ fn close_records_intent_ignores_detached_and_archives_after_exit() {
     let archived = row(&f.home, uuid);
     assert_eq!(archived.state, "Exited");
     assert!(archived.pid.is_none());
+    assert!(archived.error.is_none());
     drop(client);
     peer.join().unwrap();
 }
@@ -579,7 +610,7 @@ fn set_extra_env(home: &Path) {
 }
 
 #[test]
-fn persists_fingerprint_and_restarts_without_attaching_then_replays_on_focus() {
+fn persists_fingerprint_and_reopens_invisibly_without_idle_polling() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
     f.warm();
@@ -587,9 +618,8 @@ fn persists_fingerprint_and_restarts_without_attaching_then_replays_on_focus() {
     let mut client = f.open();
     let project = client.project(&f.project);
     let uuid = client.launch(&f.project, project, 1);
-    let (live, _, _) =
-        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live));
-    assert_eq!(live.running_count, 1);
+    let (live, _, _) = client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
+    assert_eq!(live.running_count, 0);
     assert!(!format!("{live:?}").contains("snapshot-secret-9ea"));
     let bound = row(&f.home, uuid);
     assert_eq!(bound.pid, session(&live, uuid).unwrap().pid);
@@ -604,16 +634,17 @@ fn persists_fingerprint_and_restarts_without_attaching_then_replays_on_focus() {
 
     // Use the warmed cache without starting a refresh that could race sampling.
     let mut client = Client::open_inner(&f.home, None, None);
-    let (reopened, _, state_thread) =
-        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live));
-    assert!(session(&reopened, uuid).unwrap().core_id.is_none());
+    let (reopened, _, state_thread) = client.snapshot(|s| {
+        session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Starting && s.core_id.is_some())
+    });
+    assert!(!session(&reopened, uuid).unwrap().visible);
     assert_eq!(remote_list(&f.home)[0].pid, bound.pid.unwrap() as i32);
-    // Not even a passive Live session needs periodic mailbox polling.
+    client.wait(|event| matches!(event, Seen::VendorRoundDrained(id) if *id == uuid));
+    // After the finite probes an invisible attachment needs no idle polling.
     let cpu = thread_cpu_micros(state_thread);
     thread::sleep(Duration::from_millis(500));
     let idle = thread_cpu_micros(state_thread) - cpu;
-    println!("unattached Live, state thread idle for 500ms: {idle} µs CPU");
-    // Reopening can leave a one-off wakeup inside the sampling window.
+    println!("invisible agent, state thread idle for 500ms: {idle} µs CPU");
     assert!(idle < 200, "state thread used {idle} µs CPU in 500ms");
 
     let focus = client.workspace.focus(uuid).unwrap();
@@ -638,7 +669,7 @@ fn persists_fingerprint_and_restarts_without_attaching_then_replays_on_focus() {
     let second_id = second.attach(uuid, SIZE).unwrap();
     client.wait(|event| matches!(event, Seen::Detached(raw) if *raw == id));
     client.snapshot(|s| {
-        session(s, uuid).is_some_and(|s| s.displaced && s.lifecycle == Lifecycle::Live)
+        session(s, uuid).is_some_and(|s| s.displaced && s.lifecycle == Lifecycle::Starting)
     });
     let focus = client.workspace.focus(uuid).unwrap();
     assert!(matches!(client.result(focus), Err(Error::Detached)));
@@ -652,6 +683,7 @@ fn background_exits_are_throttled_and_the_last_snapshot_has_both() {
     script(
         &f.bin.join("claude"),
         r#"
+        printf '\033]7501;state=working:app=claude\007'
         while [ ! -e "$HOME/finish" ]; do /bin/sleep .01; done
         exit 32
     "#,

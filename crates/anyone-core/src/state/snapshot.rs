@@ -9,6 +9,7 @@ pub struct WorkspaceSnapshot {
     pub profiles: Vec<ProfileSnapshot>,
     pub sessions: Vec<SessionSnapshot>,
     pub running_count: usize,
+    pub prevent_sleep: bool,
     pub focused: Option<Uuid>,
     pub app_active: bool,
     pub environment_refresh: Option<(bool, u64)>,
@@ -38,12 +39,14 @@ pub struct SessionSnapshot {
     pub title: Option<String>,
     pub title_is_manual: bool,
     pub lifecycle: Lifecycle,
+    pub unread: bool,
     pub core_id: Option<u64>,
     pub pid: Option<u32>,
     pub pid_started_at: Option<i64>,
     pub last_exit_code: Option<i32>,
     pub last_exit_signal: Option<i32>,
     pub last_error: Option<String>,
+    pub recovery_confirmation: bool,
     pub visible: bool,
     pub displaced: bool,
     pub created_at: i64,
@@ -87,7 +90,7 @@ impl State {
             .map(|s| {
                 let row = &s.row;
                 let lifecycle = s.lifecycle();
-                running_count += usize::from(lifecycle == Lifecycle::Live);
+                running_count += usize::from(lifecycle == Lifecycle::Running);
                 SessionSnapshot {
                     uuid: s.uuid,
                     project_id: row.project_id,
@@ -97,15 +100,17 @@ impl State {
                     model: row.launch.model.clone(),
                     effort: row.launch.effort.clone(),
                     option_as_alt: row.launch.option_as_alt.clone(),
-                    title: row.title.clone(),
+                    title: s.display_title().map(str::to_owned),
                     title_is_manual: row.title_is_manual,
                     lifecycle,
+                    unread: row.unread,
                     core_id: s.core_id,
                     pid: row.pid,
                     pid_started_at: row.pid_started_at,
                     last_exit_code: row.last_exit_code,
                     last_exit_signal: row.last_exit_signal,
                     last_error: row.last_error.clone(),
+                    recovery_confirmation: s.needs_recovery_confirmation(),
                     visible: s.visible,
                     displaced: s.displaced,
                     created_at: row.created_at,
@@ -119,6 +124,7 @@ impl State {
             profiles,
             sessions,
             running_count,
+            prevent_sleep: running_count != 0,
             focused: self.focused,
             app_active: self.app_active,
             environment_refresh: self.environment_refresh,

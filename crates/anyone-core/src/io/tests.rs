@@ -465,7 +465,7 @@ fn bad_offset_detached_and_failed_resize_isolate_only_the_affected_session() {
             .socket
             .as_mut()
             .unwrap()
-            .input(slow, b"test".to_vec());
+            .input(slow, b"test".to_vec(), true);
         let (detached, notice) = mpsc::channel();
         match cause {
             0 => driver.message(
@@ -523,7 +523,7 @@ fn bad_offset_detached_and_failed_resize_isolate_only_the_affected_session() {
             assert_eq!(rx.try_recv(), Ok((1, Some(Exit::Unknown), true)));
         }
         let socket = driver.socket.as_mut().unwrap();
-        socket.input(fast, b"ok".to_vec());
+        socket.input(fast, b"ok".to_vec(), true);
         socket.send_round(&shared.queue, true).unwrap();
         let expected = Request::Input {
             request_id: FIRST_INPUT_REQUEST,
@@ -569,7 +569,7 @@ fn release_discards_only_its_own_queued_input_before_detach() {
             Session::new(Some(uuid), Arc::new(Mutex::new(screen())), SIZE),
         );
         driver.remote.insert(uuid, id);
-        driver.write(id, vec![id as u8]);
+        driver.write(id, vec![id as u8], true);
         uuid
     });
     driver.command(Command::Release(1), &|_, _| {});

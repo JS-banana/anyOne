@@ -18,6 +18,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle, ThreadId};
+use std::time::Instant;
 
 // Preallocate both mailbox batches; high-frequency motion alone cannot grow them.
 pub(super) const MOTION_QUEUE_LIMIT: usize = 256;
@@ -55,6 +56,8 @@ pub enum Error {
 #[derive(Debug)]
 pub(crate) enum SpawnError {
     Runtime(Error),
+    /// A compatible daemon replied that it did not start this session.
+    Rejected(Error),
     /// A submitted spawn lost its reply; only List can confirm its effect.
     Uncertain,
 }
@@ -75,6 +78,7 @@ pub(crate) struct Spawned {
     pub id: u64,
     pub uuid: [u8; 36],
     pub pid: i32,
+    pub at: Instant,
 }
 
 pub(super) struct ResolvedSpawn {
@@ -87,9 +91,14 @@ pub(super) struct ResolvedSpawn {
 #[cfg_attr(test, derive(Debug))]
 pub struct Summary {
     pub status: Option<ProgramStatus>,
+    pub has_user_input: bool,
+    pub replay_baseline: bool,
+    pub(crate) replay_saw_idle: bool,
+    pub(crate) status_changes: Vec<StatusChange>,
+    pub(crate) seen_program_status: bool,
+    pub(crate) notifications: Vec<TerminalNotification>,
     pub title: String,
     pub bells: u32,
-    pub notification: Option<Notification>,
     pub clipboard: Option<String>,
     pub exit: Option<Exit>,
     pub dropped_replies: u64,
@@ -97,6 +106,22 @@ pub struct Summary {
     pub dropped_clipboard: u64,
     pub callback_panicked: bool,
     pub io_error: bool,
+}
+
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct StatusChange {
+    pub status: ProgramStatus,
+    pub at: Instant,
+    pub has_user_input: bool,
+}
+
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct TerminalNotification {
+    pub at: Instant,
+    pub has_user_input: bool,
+    pub note: Notification,
 }
 
 pub enum Event<'a> {
@@ -116,6 +141,9 @@ pub(crate) enum RemoteEvent {
     Disconnected,
     ProcessEnded(Uuid),
     WatchFailed(Uuid),
+    AttachResult(u64, Result<u64, Error>),
+    ReplayProgress(u64, Instant),
+    ActivityDelivered(Instant),
 }
 
 pub(super) type RemoteCallback = dyn Fn(RemoteEvent) + Send;
@@ -125,6 +153,7 @@ pub(super) struct Access {
     pub(super) screen: Screen,
     pub(super) writable: bool,
     pub(super) pending: usize,
+    pub(super) last_program_report: Option<Instant>,
 }
 
 pub(super) struct Shared {
@@ -153,8 +182,10 @@ pub(super) enum Command {
     Spawn(Spawn, Option<ResolvedSpawn>, SpawnReply),
     ListSessions,
     Attach(Uuid, Size, AnyoneOptionAsAlt, AttachReply),
+    CancelAttach(u64),
+    ActivityWatermark,
     Replay(Vec<u8>, Size, mpsc::SyncSender<Result<u64, Error>>),
-    Write(u64, Vec<u8>),
+    Write(u64, Vec<u8>, bool),
     Input(u64, Input),
     Pointer(u64, Pointer, usize),
     SelectionBarrier(mpsc::SyncSender<()>),
@@ -177,14 +208,17 @@ impl Command {
                 }
                 true
             }
-            Self::Write(session, _) => *session == id,
+            Self::Write(session, ..) => *session == id,
             Self::Pointer(session, _, reserved) => *session == id && *reserved != 0,
             _ => false,
         }
     }
 }
 
-pub(super) type AttachReply = mpsc::SyncSender<Result<u64, Error>>;
+pub(super) enum AttachReply {
+    Blocking(mpsc::SyncSender<Result<u64, Error>>),
+    Workspace(u64),
+}
 pub(super) type SpawnReply = mpsc::SyncSender<Result<Spawned, SpawnError>>;
 
 pub(super) enum Pointer {
@@ -308,7 +342,7 @@ impl Runtime {
     pub(crate) fn spawn(&self, spec: Spawn) -> Result<Spawned, Error> {
         self.spawn_inner(spec, None).map_err(|error| match error {
             SpawnError::Uncertain => Error::System,
-            SpawnError::Runtime(error) => error,
+            SpawnError::Runtime(error) | SpawnError::Rejected(error) => error,
         })
     }
 
@@ -391,12 +425,62 @@ impl Runtime {
         }
         let (send, recv) = mpsc::sync_channel(1);
         self.submit(|inbox| {
-            inbox
-                .commands
-                .push_back(Command::Attach(uuid, size, option, send));
+            inbox.commands.push_back(Command::Attach(
+                uuid,
+                size,
+                option,
+                AttachReply::Blocking(send),
+            ));
             Ok(())
         })?;
         recv.recv().map_err(|_| Error::Stopped)?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn io_barrier(&self) -> Result<(), Error> {
+        let (ready, applied) = mpsc::sync_channel(1);
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::SelectionBarrier(ready));
+            Ok(())
+        })?;
+        applied
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| Error::System)
+    }
+
+    pub(crate) fn request_activity_watermark(&self) {
+        let _ = self.submit(|inbox| {
+            inbox.commands.push_back(Command::ActivityWatermark);
+            Ok(())
+        });
+    }
+
+    pub(crate) fn attach_workspace(
+        &self,
+        uuid: Uuid,
+        size: Size,
+        option: AnyoneOptionAsAlt,
+        ticket: u64,
+    ) -> Result<(), Error> {
+        if !size.valid() {
+            return Err(Error::Invalid);
+        }
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::Attach(
+                uuid,
+                size,
+                option,
+                AttachReply::Workspace(ticket),
+            ));
+            Ok(())
+        })
+    }
+
+    pub(crate) fn cancel_attach(&self, ticket: u64) -> Result<(), Error> {
+        self.submit(|inbox| {
+            inbox.commands.push_back(Command::CancelAttach(ticket));
+            Ok(())
+        })
     }
 
     pub fn replay(&self, bytes: &[u8], size: Size) -> Result<u64, Error> {
@@ -421,7 +505,7 @@ impl Runtime {
         }
         // Do not copy large writes under the mailbox lock shared by key input.
         let bytes = bytes.to_vec();
-        self.submit_write(id, bytes.len(), Command::Write(id, bytes))
+        self.submit_write(id, bytes.len(), Command::Write(id, bytes, true))
     }
 
     pub fn key(&self, id: u64, key: KeyEvent) -> Result<(), Error> {
@@ -556,6 +640,16 @@ impl Runtime {
         Ok(Arc::clone(
             &inbox.sessions.get(&id).ok_or(Error::Unknown)?.screen,
         ))
+    }
+
+    pub(crate) fn last_program_report(&self, id: u64) -> Option<Instant> {
+        self.shared
+            .inbox
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&id)?
+            .last_program_report
     }
 
     pub fn screen_text(&self, id: u64) -> Result<String, Error> {

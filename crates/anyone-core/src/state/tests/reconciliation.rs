@@ -1,10 +1,11 @@
 use super::*;
 
-pub(super) fn insert_missing(home: &Path, cwd: &Path, lifecycle: Lifecycle) -> Uuid {
+pub(super) fn insert_missing(home: &Path, cwd: &Path, state: &str) -> Uuid {
     let (mut store, _) = store::Store::open_at(home).unwrap();
+    let uuid = io::new_uuid().unwrap();
     let project = store
         .insert_project(&store::ProjectFields {
-            key: "missing".into(),
+            key: format!("missing-{}", model::uuid_text(&uuid)),
             name: "Missing".into(),
             root_path: cwd.to_str().unwrap().into(),
             git_common_dir: None,
@@ -12,25 +13,294 @@ pub(super) fn insert_missing(home: &Path, cwd: &Path, lifecycle: Lifecycle) -> U
             created_at: 1,
         })
         .unwrap();
-    let uuid = io::new_uuid().unwrap();
     crate::state::commands::insert_session(
         &mut store,
         uuid,
         project,
         cwd,
         store::SessionLaunch::Profile(1),
-        lifecycle,
+        Lifecycle::Starting,
         None,
     )
     .unwrap();
+    store
+        .update_session_status(
+            model::uuid_text(&uuid),
+            store::SessionStatus {
+                state,
+                unread: false,
+                last_active_at: 1,
+            },
+        )
+        .unwrap();
     uuid
+}
+
+#[test]
+fn background_attaches_wait_for_the_previous_replay_end() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let a = insert_missing(&f.home, &f.project, "Starting");
+    let b = insert_missing(&f.home, &f.project, "Starting");
+    let listener = bind(&f.home);
+    let (advance, first_replayed) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut connection = accepted(listener, protocol::VERSION, 2);
+        let pid = std::process::id() as i32;
+        let remote = |uuid| Remote {
+            uuid,
+            pid,
+            size: SIZE,
+            head: 0,
+            tail: 1,
+            exit: None,
+            group_alive: true,
+        };
+        list(&mut connection, vec![remote(a), remote(b)]);
+        let mut attached = Vec::new();
+        for _ in 0..2 {
+            let (uuid, request_id) = loop {
+                match request(&mut connection).unwrap() {
+                    Request::Attach {
+                        uuid, request_id, ..
+                    } => break (uuid, request_id),
+                    Request::Restore { .. } => (),
+                    other => panic!("unexpected request {other:?}"),
+                }
+            };
+            attached.push(uuid);
+            reply(
+                &mut connection,
+                Wire::Attached {
+                    uuid,
+                    request_id,
+                    pid,
+                    size: SIZE,
+                    start: 0,
+                    end: 1,
+                    truncated: false,
+                    restore: Vec::new(),
+                    exit: None,
+                },
+            );
+            if attached.len() == 1 {
+                first_replayed.recv_timeout(WAIT).unwrap();
+                connection.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    connection.read(&mut [0]).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                connection.set_nonblocking(false).unwrap();
+            }
+            reply(
+                &mut connection,
+                Wire::Output {
+                    uuid,
+                    offset: 0,
+                    bytes: b"x".to_vec(),
+                },
+            );
+        }
+        assert!(attached.contains(&a) && attached.contains(&b));
+        while let Some(request) = request(&mut connection) {
+            assert!(matches!(request, Request::Restore { .. }));
+        }
+    });
+    let mut client = f.open();
+    let count = |s: &WorkspaceSnapshot| s.sessions.iter().filter(|s| s.core_id.is_some()).count();
+    client.snapshot(|s| count(s) == 1);
+    let fence = client.workspace.set_app_active(true).unwrap();
+    assert_eq!(client.result(fence).unwrap(), Outcome::Done);
+    advance.send(()).unwrap();
+    client.snapshot(|s| count(s) == 2);
+    for _ in 0..2 {
+        client.wait(|event| matches!(event, Seen::ProgramReport { replay: true, .. }));
+    }
+    drop(client);
+    wire.join().unwrap();
+}
+
+fn seed_full_rings(f: &Fixture, executable: &Path) {
+    script(
+        &f.bin.join("codex"),
+        r#"
+        /usr/bin/awk 'BEGIN { for (i = 0; i < 8192; i++) printf "%127s\n", "history" }'
+        printf '\033]7501;state=idle:app=codex\007'
+        exec /bin/sleep 60
+    "#,
+    );
+    f.warm();
+    let mut initial = Client::open_inner(&f.home, None, Some(executable.into()));
+    let project = initial.project(&f.project);
+    for _ in 0..10 {
+        initial.launch(&f.project, project, 2);
+    }
+    eventually(|| {
+        let remotes = remote_list(&f.home);
+        remotes.len() == 10
+            && remotes
+                .iter()
+                .all(|s| s.head > 0 && s.tail - s.head == anyoned::ring::CAPACITY as u64)
+    });
+    initial.snapshot(|s| s.sessions.iter().all(|s| s.lifecycle == Lifecycle::Ready));
+}
+
+fn usage(pid: i32) -> libc::rusage_info_v4 {
+    let mut usage = MaybeUninit::<libc::rusage_info_v4>::uninit();
+    // SAFETY: RUSAGE_INFO_V4 writes the matching structure for the selected PID.
+    let result =
+        unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) };
+    assert_eq!(result, 0);
+    // SAFETY: success initialized the resource record.
+    unsafe { usage.assume_init() }
+}
+
+#[test]
+fn reopening_ten_full_rings_finishes_invisibly_before_the_io_barrier() {
+    let daemon = crate::io::test_support::RealDaemon::new();
+    let f = Fixture::new(daemon.home());
+    seed_full_rings(&f, daemon.executable());
+    let pid = std::process::id() as i32;
+    let before = usage(pid).ri_phys_footprint;
+    let start = Instant::now();
+    let mut reopened = Client::open_inner(&f.home, None, Some(daemon.executable().into()));
+    let mut ids = std::collections::HashSet::new();
+    let mut peak = before;
+    for _ in 0..10 {
+        let Seen::ProgramReport { id, .. } = reopened.wait(|event| {
+            matches!(
+                event,
+                Seen::ProgramReport {
+                    replay: true,
+                    state: Some((0, _)),
+                    ..
+                }
+            )
+        }) else {
+            unreachable!()
+        };
+        assert!(ids.insert(id));
+        peak = peak.max(usage(pid).ri_phys_footprint);
+    }
+    reopened.workspace.runtime().io_barrier().unwrap();
+    let replay_elapsed = start.elapsed();
+    let (s, ..) =
+        reopened.snapshot(|s| s.sessions.iter().filter(|s| s.core_id.is_some()).count() == 10);
+    assert!(
+        s.sessions
+            .iter()
+            .all(|s| !s.visible && s.lifecycle == Lifecycle::Ready)
+    );
+    reopened.queued.extend(reopened.events.try_iter());
+    assert!(!reopened.queued.iter().any(|e| matches!(e, Seen::Dirty(..))));
+    eprintln!(
+        "ten invisible 1 MiB replays through IO barrier: {replay_elapsed:?}, footprint {:.2} -> {:.2} MiB (delta {:.2} MiB)",
+        before as f64 / 1048576.0,
+        peak as f64 / 1048576.0,
+        peak.saturating_sub(before) as f64 / 1048576.0
+    );
+}
+
+#[test]
+#[ignore = "requires the bundled App and an AppKit session; run alone with ANYONE_BENCH_APP"]
+fn bundled_app_and_daemon_idle_after_ten_full_rings() {
+    struct App(std::process::Child);
+    impl Drop for App {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let executable =
+        std::env::var_os("ANYONE_BENCH_APP").expect("absolute bundled executable path");
+    let daemon = crate::io::test_support::RealDaemon::new();
+    let f = Fixture::new(daemon.home());
+    seed_full_rings(&f, daemon.executable());
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    for row in store.load().unwrap().sessions {
+        store
+            .update_session_status(
+                &row.id,
+                store::SessionStatus {
+                    state: "Starting",
+                    unread: false,
+                    last_active_at: row.last_active_at,
+                },
+            )
+            .unwrap();
+    }
+    drop(store);
+    let database = db(&f.home);
+    let started = Instant::now();
+    let mut app = App(Process::new(executable)
+        .env_clear()
+        .envs(f.vars(None))
+        .env("ANYONE_HOME", &f.home)
+        .env("CFFIXED_USER_HOME", &f.home)
+        .spawn()
+        .unwrap());
+    let pid = app.0.id() as i32;
+    let daemon_pid = daemon.pid();
+    eventually(|| {
+        assert!(
+            app.0.try_wait().unwrap().is_none(),
+            "fixture App exited before reattachment"
+        );
+        database
+            .query_row(
+                "SELECT count(*) FROM sessions WHERE state = 'Ready'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap()
+            == 10
+    });
+    let replay_elapsed = started.elapsed();
+    // Let the last deferred restore/state publication and App startup finish.
+    thread::sleep(Duration::from_secs(1));
+    let app_usage = usage(pid);
+    let daemon_usage = usage(daemon_pid);
+    let sample = Process::new("/usr/bin/top")
+        .env_clear()
+        .args([
+            "-l",
+            "4",
+            "-s",
+            "2",
+            "-pid",
+            &pid.to_string(),
+            "-pid",
+            &daemon_pid.to_string(),
+            "-stats",
+            "pid,command,cpu,mem",
+        ])
+        .output()
+        .unwrap();
+    assert!(sample.status.success());
+    let output = String::from_utf8_lossy(&sample.stdout);
+    assert!(
+        output
+            .lines()
+            .any(|line| line.contains(&pid.to_string()) && line.contains("anyOne"))
+    );
+    assert!(
+        output
+            .lines()
+            .any(|line| line.contains(&daemon_pid.to_string()) && line.contains("anyoned"))
+    );
+    eprintln!(
+        "App ready after ten full rings in {replay_elapsed:?}, lifetime peak footprint App {:.2} MiB daemon {:.2} MiB\n{output}",
+        app_usage.ri_lifetime_max_phys_footprint as f64 / 1048576.0,
+        daemon_usage.ri_lifetime_max_phys_footprint as f64 / 1048576.0,
+    );
 }
 
 #[test]
 fn startup_binds_fingerprint_for_a_spawned_but_uncommitted_start() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
-    let uuid = insert_missing(&f.home, &f.project, Lifecycle::Starting);
+    let uuid = insert_missing(&f.home, &f.project, "Starting");
     let rt = daemon.runtime(Box::new(|_, _| {}));
     let spawned = rt
         .spawn_resolved(
@@ -51,9 +321,12 @@ fn startup_binds_fingerprint_for_a_spawned_but_uncommitted_start() {
     drop(rt);
 
     let mut client = f.open();
-    let (snapshot, ..) =
-        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Live));
-    assert!(session(&snapshot, uuid).unwrap().core_id.is_none());
+    let (snapshot, ..) = client.snapshot(|s| {
+        session(s, uuid).is_some_and(|s| {
+            s.lifecycle == Lifecycle::Starting && s.pid.is_some() && s.core_id.is_some()
+        })
+    });
+    assert!(!session(&snapshot, uuid).unwrap().visible);
     let bound = row(&f.home, uuid);
     assert_eq!(bound.pid, Some(spawned.pid as u32));
     assert_eq!(bound.started, Some(started));
@@ -88,7 +361,7 @@ fn startup_repairs_closing_marks_absent_live_dormant_and_keeps_exited_rings() {
         );
     }
     f.warm();
-    let missing = insert_missing(&f.home, &f.project, Lifecycle::Live);
+    let missing = insert_missing(&f.home, &f.project, "Live");
     let mut old = f.open();
     let project = old.project(&f.project);
     let closing = old.launch(&f.project, project, 1);
@@ -117,7 +390,7 @@ fn startup_repairs_closing_marks_absent_live_dormant_and_keeps_exited_rings() {
     let (snapshot, _, _) =
         reopened.snapshot(|s| session(s, exited).is_some_and(|s| s.last_exit_code == Some(23)));
     assert!(session(&snapshot, exited).unwrap().core_id.is_none());
-    assert!(session(&snapshot, passive).unwrap().core_id.is_none());
+    assert!(!session(&snapshot, passive).unwrap().visible);
     assert_eq!(
         session(&snapshot, missing).unwrap().lifecycle,
         Lifecycle::Dormant
@@ -134,7 +407,9 @@ fn startup_repairs_closing_marks_absent_live_dormant_and_keeps_exited_rings() {
     assert!(remote_list(&f.home).iter().any(|r| r.uuid == exited));
     let attach_exit = reopened.workspace.focus(exited).unwrap();
     reopened.result(attach_exit).unwrap();
-    let (snapshot, _, _) = reopened.snapshot(|s| s.focused == Some(exited));
+    let (snapshot, _, _) = reopened.snapshot(|s| {
+        s.focused == Some(exited) && session(s, exited).is_some_and(|s| s.core_id.is_some())
+    });
     let id = session(&snapshot, exited).unwrap().core_id.unwrap();
     eventually(|| {
         reopened
@@ -147,7 +422,7 @@ fn startup_repairs_closing_marks_absent_live_dormant_and_keeps_exited_rings() {
     fs::write(f.home.join("post-exit"), b"").unwrap();
     let (snapshot, _, _) =
         reopened.snapshot(|s| session(s, passive).is_some_and(|s| s.last_exit_code == Some(24)));
-    assert!(session(&snapshot, passive).unwrap().core_id.is_none());
+    assert!(session(&snapshot, passive).unwrap().core_id.is_some());
     assert!(remote_list(&f.home).iter().any(|r| r.uuid == passive));
     let close_exit = reopened.workspace.close_session(passive).unwrap();
     reopened.result(close_exit).unwrap();
@@ -247,8 +522,11 @@ fn adopts_live_worktree_sessions_after_the_database_is_lost_or_rebuilt() {
                     .starts_with("anyone.db.corrupt.")
             }));
         }
-        let (snapshot, _, _) =
-            reopened.snapshot(|s| session(s, uuid).is_some() && session(s, shell).is_some());
+        let (snapshot, _, _) = reopened.snapshot(|s| {
+            [uuid, shell]
+                .into_iter()
+                .all(|id| session(s, id).is_some_and(|s| s.core_id.is_some()))
+        });
         assert_eq!(snapshot.projects.len(), 1);
         assert_eq!(session(&snapshot, shell).unwrap().agent_kind, "shell");
         assert_eq!(
@@ -270,8 +548,8 @@ fn adopts_live_worktree_sessions_after_the_database_is_lost_or_rebuilt() {
             .iter()
             .find(|p| p.agent_kind == "agy" && p.is_default)
             .unwrap();
-        assert_eq!(adopted.lifecycle, Lifecycle::Live);
-        assert!(adopted.core_id.is_none());
+        assert_eq!(adopted.lifecycle, Lifecycle::Starting);
+        assert!(!adopted.visible);
         assert_eq!(adopted.pid, Some(pid as u32));
         assert_eq!(
             adopted.pid_started_at,
@@ -337,7 +615,7 @@ fn incompatible_startup_preserves_live_rows_and_does_not_replace_the_daemon() {
     let temp = temp();
     let f = Fixture::new(temp.path());
     f.warm();
-    let uuid = insert_missing(&f.home, &f.project, Lifecycle::Live);
+    let uuid = insert_missing(&f.home, &f.project, "Live");
     let listener = bind(&f.home);
     let launch_listener = listener.try_clone().unwrap();
     let binary = f.bin.join("fake-daemon");
@@ -370,7 +648,10 @@ fn incompatible_startup_preserves_live_rows_and_does_not_replace_the_daemon() {
         )
     });
     let (snapshot, _, _) = client.snapshot(|s| session(s, uuid).is_some());
-    assert_eq!(session(&snapshot, uuid).unwrap().lifecycle, Lifecycle::Live);
+    assert_eq!(
+        session(&snapshot, uuid).unwrap().lifecycle,
+        Lifecycle::Starting
+    );
     let req = client.workspace.focus(uuid).unwrap();
     assert!(matches!(
         client.result(req),
@@ -396,4 +677,348 @@ fn incompatible_startup_preserves_live_rows_and_does_not_replace_the_daemon() {
     assert_eq!(unchanged.state, "Live");
     assert!(!unchanged.closing && unchanged.archived.is_none());
     peer.join().unwrap();
+}
+
+fn mock_live(uuid: Uuid, tail: u64) -> Remote {
+    Remote {
+        uuid,
+        pid: std::process::id() as i32,
+        size: SIZE,
+        head: 0,
+        tail,
+        exit: None,
+        group_alive: true,
+    }
+}
+
+fn attachment(conn: &mut UnixStream) -> (u32, Uuid) {
+    loop {
+        match request(conn).unwrap() {
+            Request::Attach {
+                request_id, uuid, ..
+            } => return (request_id, uuid),
+            Request::Restore { .. } => (),
+            other => panic!("expected Attach, got {other:?}"),
+        }
+    }
+}
+
+fn attached(conn: &mut UnixStream, request_id: u32, uuid: Uuid, end: u64) {
+    reply(
+        conn,
+        Wire::Attached {
+            uuid,
+            request_id,
+            pid: std::process::id() as i32,
+            size: SIZE,
+            start: 0,
+            end,
+            truncated: false,
+            restore: vec![],
+            exit: None,
+        },
+    );
+}
+
+fn unresponsive_attach_does_not_block_workspace(acknowledge: bool) {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let sessions = [
+        insert_missing(&f.home, &f.project, "Starting"),
+        insert_missing(&f.home, &f.project, "Starting"),
+    ];
+    let listener = bind(&f.home);
+    let (blocked, waiting) = mpsc::channel();
+    let (first_retry, retried) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 2);
+        list(&mut conn, sessions.map(|uuid| mock_live(uuid, 2)).into());
+        let (req, first) = attachment(&mut conn);
+        if acknowledge {
+            attached(&mut conn, req, first, 2);
+            reply(
+                &mut conn,
+                Wire::Output {
+                    uuid: first,
+                    offset: 0,
+                    bytes: b"x".to_vec(),
+                },
+            );
+        }
+        blocked.send(first).unwrap();
+        let mut attempts = 1;
+        let mut healthy = None;
+        while let Some(req) = request(&mut conn) {
+            match req {
+                Request::Detach { uuid, .. } => assert_eq!(uuid, first),
+                Request::Restore { .. } => (),
+                Request::Attach {
+                    request_id, uuid, ..
+                } if uuid != first => {
+                    assert!(healthy.replace(uuid).is_none());
+                    attached(&mut conn, request_id, uuid, 0);
+                }
+                Request::Attach {
+                    request_id, uuid, ..
+                } => {
+                    assert!(
+                        healthy.is_some(),
+                        "a stalled session retried before its peer"
+                    );
+                    attempts += 1;
+                    assert!(attempts <= 3);
+                    reply(
+                        &mut conn,
+                        Wire::Error {
+                            request_id,
+                            code: ErrorCode::System,
+                            message: String::new(),
+                        },
+                    );
+                    if attempts == 3 {
+                        first_retry.send(()).unwrap();
+                    }
+                    assert_eq!(uuid, first);
+                }
+                other => panic!("unexpected request {other:?}"),
+            }
+        }
+        assert_eq!(attempts, 3);
+    });
+    let mut client = f.open();
+    let first = waiting.recv_timeout(WAIT).unwrap();
+    let command = client.workspace.set_app_active(true).unwrap();
+    assert_eq!(client.result(command).unwrap(), Outcome::Done);
+    let (snapshot, ..) = client.snapshot(|s| s.app_active);
+    let second = *sessions.iter().find(|&&uuid| uuid != first).unwrap();
+    assert!(session(&snapshot, second).unwrap().core_id.is_none());
+    client.snapshot(|s| session(s, second).is_some_and(|s| s.core_id.is_some()));
+    retried.recv_timeout(WAIT).unwrap();
+    drop(client);
+    wire.join().unwrap();
+}
+
+#[test]
+fn attached_reply_timeout_allows_other_sessions_and_bounded_retries() {
+    unresponsive_attach_does_not_block_workspace(false);
+}
+
+#[test]
+fn stalled_replay_timeout_allows_other_sessions_and_bounded_retries() {
+    unresponsive_attach_does_not_block_workspace(true);
+}
+
+#[test]
+fn rapid_focus_changes_promote_the_latest_session_without_parallel_replay() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let uuids = [(); 3].map(|()| insert_missing(&f.home, &f.project, "Starting"));
+    let listener = bind(&f.home);
+    let (replaying, first) = mpsc::channel();
+    let (advance, chosen) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 3);
+        list(&mut conn, uuids.map(|uuid| mock_live(uuid, 1)).into());
+        let (request_id, uuid) = attachment(&mut conn);
+        attached(&mut conn, request_id, uuid, 1);
+        replaying.send(uuid).unwrap();
+        let (latest, superseded) = chosen.recv_timeout(WAIT).unwrap();
+        conn.set_nonblocking(true).unwrap();
+        assert_eq!(
+            conn.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        conn.set_nonblocking(false).unwrap();
+        reply(
+            &mut conn,
+            Wire::Output {
+                uuid,
+                offset: 0,
+                bytes: b"x".to_vec(),
+            },
+        );
+        for want in [latest, superseded] {
+            let (request_id, uuid) = attachment(&mut conn);
+            assert_eq!(uuid, want);
+            attached(&mut conn, request_id, uuid, 0);
+        }
+        while let Some(req) = request(&mut conn) {
+            assert!(matches!(req, Request::Restore { .. }));
+        }
+    });
+    let mut client = f.open();
+    let first = first.recv_timeout(WAIT).unwrap();
+    let remaining = uuids
+        .into_iter()
+        .filter(|&uuid| uuid != first)
+        .collect::<Vec<_>>();
+    let earlier = client.workspace.focus(remaining[0]).unwrap();
+    let latest = client.workspace.focus(remaining[1]).unwrap();
+    assert_eq!(client.result(earlier).unwrap(), Outcome::Done);
+    client.snapshot(|s| s.focused == Some(remaining[1]));
+    advance.send((remaining[1], remaining[0])).unwrap();
+    assert_eq!(client.result(latest).unwrap(), Outcome::Done);
+    client.snapshot(|s| s.sessions.iter().all(|s| s.core_id.is_some()));
+    drop(client);
+    wire.join().unwrap();
+}
+
+#[test]
+fn close_waits_for_the_queued_session_exit_subscription_and_keeps_the_exit_code() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let uuids = [(); 2].map(|()| insert_missing(&f.home, &f.project, "Starting"));
+    let listener = bind(&f.home);
+    let (replaying, first) = mpsc::channel();
+    let (advance, closing) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 2);
+        let remotes: Vec<_> = uuids.map(|uuid| mock_live(uuid, 1)).into();
+        list(&mut conn, remotes.clone());
+        let (request_id, uuid) = attachment(&mut conn);
+        attached(&mut conn, request_id, uuid, 1);
+        replaying.send(uuid).unwrap();
+        let closing = closing.recv_timeout(WAIT).unwrap();
+        reply(
+            &mut conn,
+            Wire::Output {
+                uuid,
+                offset: 0,
+                bytes: b"x".to_vec(),
+            },
+        );
+        let mut acknowledged = false;
+        let mut exited = false;
+        while let Some(req) = request(&mut conn) {
+            match req {
+                Request::List { request_id } => reply(
+                    &mut conn,
+                    Wire::Sessions {
+                        request_id,
+                        sessions: remotes
+                            .iter()
+                            .filter(|r| !exited || r.uuid != closing)
+                            .cloned()
+                            .collect(),
+                    },
+                ),
+                Request::Attach {
+                    request_id, uuid, ..
+                } => {
+                    assert_eq!(uuid, closing);
+                    assert!(!acknowledged);
+                    acknowledged = true;
+                    attached(&mut conn, request_id, uuid, 0);
+                }
+                Request::Close { request_id, uuid } => {
+                    assert!(acknowledged, "close before the exit subscription");
+                    assert_eq!(uuid, closing);
+                    reply(&mut conn, Wire::Ok { request_id });
+                    if !exited {
+                        reply(
+                            &mut conn,
+                            Wire::Exit {
+                                uuid,
+                                exit: Exit::Code(17),
+                            },
+                        );
+                        exited = true;
+                    }
+                }
+                Request::Restore { .. } | Request::Detach { .. } => (),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(exited);
+    });
+    let mut client = f.open();
+    let first = first.recv_timeout(WAIT).unwrap();
+    let close = *uuids.iter().find(|&&uuid| uuid != first).unwrap();
+    let command = client.workspace.close_session(close).unwrap();
+    assert_eq!(client.result(command).unwrap(), Outcome::Done);
+    let (snapshot, ..) =
+        client.snapshot(|s| session(s, close).is_some_and(|s| s.lifecycle == Lifecycle::Closing));
+    assert!(session(&snapshot, close).unwrap().core_id.is_none());
+    advance.send(close).unwrap();
+    client.snapshot(|s| session(s, close).is_none());
+    let (code, archived) = db(&f.home)
+        .query_row(
+            "SELECT last_exit_code, archived_at IS NOT NULL FROM sessions WHERE id = ?",
+            [model::uuid_text(&close)],
+            |row| Ok((row.get::<_, i32>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .unwrap();
+    assert_eq!((code, archived), (17, true));
+    drop(client);
+    wire.join().unwrap();
+}
+
+#[test]
+fn the_latest_focus_during_list_gets_the_first_replay_slot() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let a = insert_missing(&f.home, &f.project, "Starting");
+    let b = insert_missing(&f.home, &f.project, "Starting");
+    let listener = bind(&f.home);
+    let (continue_list, selected) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 2);
+        selected.recv_timeout(WAIT).unwrap();
+        list(&mut conn, vec![mock_live(a, 0), mock_live(b, 0)]);
+        for want in [a, b] {
+            let (request_id, uuid) = attachment(&mut conn);
+            assert_eq!(uuid, want);
+            attached(&mut conn, request_id, uuid, 0);
+        }
+        while let Some(req) = request(&mut conn) {
+            assert!(matches!(req, Request::Restore { .. }));
+        }
+    });
+    let mut client = f.open();
+    let earlier = client.workspace.focus(b).unwrap();
+    let latest = client.workspace.focus(a).unwrap();
+    continue_list.send(()).unwrap();
+    assert_eq!(client.result(earlier).unwrap(), Outcome::Done);
+    assert_eq!(client.result(latest).unwrap(), Outcome::Done);
+    client.snapshot(|s| s.sessions.iter().all(|s| s.core_id.is_some()));
+    drop(client);
+    wire.join().unwrap();
+}
+
+#[test]
+fn repeated_stale_attach_errors_remain_bounded_across_inventory_refreshes() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let uuid = insert_missing(&f.home, &f.project, "Starting");
+    let listener = bind(&f.home);
+    let (listed, last_list) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 1);
+        for _ in 0..3 {
+            list(&mut conn, vec![mock_live(uuid, 0)]);
+            let (request_id, target) = attachment(&mut conn);
+            assert_eq!(target, uuid);
+            reply(
+                &mut conn,
+                Wire::Error {
+                    request_id,
+                    code: ErrorCode::NotRunning,
+                    message: String::new(),
+                },
+            );
+        }
+        list(&mut conn, vec![mock_live(uuid, 0)]);
+        listed.send(()).unwrap();
+        assert!(
+            request(&mut conn).is_none(),
+            "List rearmed an exhausted session"
+        );
+    });
+    let mut client = f.open();
+    last_list.recv_timeout(WAIT).unwrap();
+    let fence = client.workspace.set_app_active(true).unwrap();
+    assert_eq!(client.result(fence).unwrap(), Outcome::Done);
+    client.workspace.runtime().io_barrier().unwrap();
+    drop(client);
+    wire.join().unwrap();
 }

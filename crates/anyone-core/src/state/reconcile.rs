@@ -1,7 +1,7 @@
 //! List is observational: only a successful compatible reply can prove absence.
 use super::{
     commands::insert_session,
-    model::{Session, uuid_text},
+    model::{Session, now, uuid_text},
     *,
 };
 use crate::{agents::AgentKind, observe};
@@ -60,6 +60,14 @@ impl State {
         }
     }
 
+    pub(super) fn connected_for_spawn(&mut self) {
+        self.inventory.incompatible = false;
+        if !self.inventory.known || self.inventory.due.is_some() {
+            let sooner = Instant::now() + LIST_DELAY;
+            self.inventory.due = Some(self.inventory.due.map_or(sooner, |due| due.min(sooner)));
+        }
+    }
+
     pub(super) fn listed(&mut self, result: Result<Vec<RemoteSession>, RuntimeError>) {
         self.inventory.listing = false;
         if self.push.last.is_none() {
@@ -99,13 +107,16 @@ impl State {
             io::RemoteEvent::ProcessEnded(uuid) => {
                 if let Ok(index) = self.index(uuid) {
                     let s = &self.sessions[index];
-                    if s.lifecycle() == Lifecycle::Live && (s.core_id.is_none() || s.displaced) {
+                    if !s.ended() && s.remote.is_some() && (s.core_id.is_none() || s.displaced) {
                         self.inventory.ending.insert(uuid);
                         self.schedule_list();
                     }
                 }
             }
             io::RemoteEvent::WatchFailed(uuid) => self.warn(Error::ProcessWatchUnavailable(uuid)),
+            io::RemoteEvent::AttachResult(ticket, result) => self.attach_result(ticket, result),
+            io::RemoteEvent::ReplayProgress(id, at) => self.replay_progress(id, at),
+            io::RemoteEvent::ActivityDelivered(at) => self.trim_foreground(at),
         }
     }
 
@@ -164,16 +175,18 @@ impl State {
     fn reconcile_known(&mut self, index: usize, remote: RemoteSession) -> Result<(), Error> {
         let uuid = remote.uuid;
         self.sessions[index].remote = Some(remote.size);
-        if self.sessions[index].row.closing {
-            // Retry idempotently after an interrupted close and on startup,
-            // including exited roots whose remaining process group/ring persists.
-            self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
-        }
         if let Some(exit) = remote.exit {
             self.inventory.ending.remove(&uuid);
+            if self.sessions[index].row.closing {
+                self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
+            }
+            if self.sessions[index].row.reset_vendor_on_spawn {
+                // List proved this replacement started, even if it already quit.
+                self.mark_spawned(index, remote.pid)?;
+            }
             self.exited(index, exit)?;
         } else {
-            self.mark_live(index, remote.pid)?;
+            self.mark_spawned(index, remote.pid)?;
             let s = &self.sessions[index];
             if (s.core_id.is_none() || s.displaced)
                 && !s.row.closing
@@ -183,6 +196,11 @@ impl State {
                     .watch_exit(uuid, remote.pid)
                     .map_err(Error::Runtime)?;
             }
+            if self.sessions[index].row.closing {
+                self.close_or_attach(index)?;
+            } else {
+                self.queue_attach(index);
+            }
         }
         Ok(())
     }
@@ -190,32 +208,46 @@ impl State {
     fn reconcile_missing(&mut self, index: usize) -> Result<(), Error> {
         let s = &mut self.sessions[index];
         self.inventory.ending.remove(&s.uuid);
-        s.remote = None;
+        let uuid = s.uuid;
+        let had_remote = s.remote.take().is_some();
         if s.row.spawn_uncertain {
             self.fail_launch(index, "连接中断后，守护进程未找到本次启动的会话".into())?;
             if self.sessions[index].row.closing {
                 self.archive(index)?;
             }
         } else if s.row.closing {
+            // A List can overtake an already queued final summary, and its
+            // reconciliation runs before the deferred summary. Let the local
+            // attachment report the exit code before archiving on the next List.
+            if had_remote && s.core_id.is_some() && !s.displaced && !s.ended() {
+                return Ok(());
+            }
             self.archive(index)?;
-        } else if !s.queued_launch && matches!(s.lifecycle(), Lifecycle::Starting | Lifecycle::Live)
-        {
+        } else if !s.queued_launch && !s.ended() && s.lifecycle() != Lifecycle::Dormant {
             let lifecycle = Lifecycle::Dormant.as_str();
-            self.store.update_session_status(
+            let time = now()?;
+            self.store.record_program_status(
                 &s.row.id,
                 store::SessionStatus {
                     state: lifecycle,
                     unread: s.row.unread,
-                    last_active_at: s.row.last_active_at,
+                    last_active_at: time,
                 },
+                None,
             )?;
             s.row.state = lifecycle.into();
+            s.row.last_active_at = time;
+            s.row.last_error = None;
             self.push.pending = true;
             if let Some(id) = s.core_id.take() {
                 let _ = self.runtime.release(id);
             }
+            s.replaying = false;
+            s.pending_auth = None;
             s.displaced = false;
+            self.stop_vendor_lookup(index);
         }
+        self.remove_attach(uuid);
         Ok(())
     }
 
@@ -242,12 +274,11 @@ impl State {
             Err(_) => return Err(unavailable()),
         };
         let executable = observe::executable(remote.pid).ok().flatten();
-        let kind = executable
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .and_then(|name| name.to_str())
-            .and_then(AgentKind::parse)
-            .unwrap_or(AgentKind::Shell);
+        let arguments = observe::arguments(remote.pid).ok().flatten();
+        let kind = AgentKind::from_process(
+            arguments.as_deref().unwrap_or_default(),
+            executable.as_deref(),
+        );
         self.inventory.adopting.insert(remote.uuid);
         self.git_pending.push_back((
             GitJob::Adopt {
@@ -317,7 +348,7 @@ impl State {
                 project,
                 &cwd,
                 launch,
-                Lifecycle::Live,
+                Lifecycle::initial(kind.as_str()),
                 Some((pid, started_at)),
             )?;
             let mut session = Session::new(remote.uuid, row);
@@ -327,6 +358,7 @@ impl State {
             self.runtime
                 .watch_exit(remote.uuid, remote.pid)
                 .map_err(Error::Runtime)?;
+            self.queue_attach(self.sessions.len() - 1);
             Ok(())
         })();
         if let Err(error) = adoption {

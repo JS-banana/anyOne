@@ -57,6 +57,9 @@ pub enum AnyoneStatus {
     AnyoneSpawnUncertain = 18,
     AnyoneAdoptionUnavailable = 19,
     AnyoneProcessWatchUnavailable = 20,
+    AnyoneOldProcessRunning = 21,
+    AnyoneOldProcessUnavailable = 22,
+    AnyoneRecoveryCwdUnavailable = 23,
 }
 
 impl From<io::Error> for AnyoneStatus {
@@ -162,6 +165,12 @@ pub enum AnyoneLifecycle {
     AnyoneExited = 2,
     AnyoneDormant = 3,
     AnyoneClosing = 4,
+    AnyoneRunning = 5,
+    AnyoneWaitingPermission = 6,
+    AnyoneWaitingQuestion = 7,
+    AnyoneWaitingAuth = 8,
+    AnyoneReady = 9,
+    AnyoneError = 10,
 }
 
 #[repr(C)]
@@ -195,11 +204,13 @@ pub struct AnyoneWorkspaceSession {
     pub option_as_alt: AnyoneOptionAsAlt,
     pub title: AnyoneText,
     pub lifecycle: AnyoneLifecycle,
+    pub unread: bool,
     /// Zero when not attached to the core runtime.
     pub core_id: u64,
     pub exit_kind: AnyoneExitKind,
     pub exit_value: i32,
     pub last_error: AnyoneText,
+    pub recovery_confirmation: bool,
     pub visible: bool,
     pub displaced: bool,
     /// Unix epoch milliseconds.
@@ -218,6 +229,7 @@ pub struct AnyoneWorkspaceSnapshot {
     pub sessions: *const AnyoneWorkspaceSession,
     pub session_count: usize,
     pub running_count: usize,
+    pub prevent_sleep: bool,
     pub has_focused: bool,
     pub focused: AnyoneUuid,
     pub app_active: bool,
@@ -237,6 +249,7 @@ pub enum AnyoneWorkspaceEventKind {
     AnyoneWorkspaceWarning = 3,
     AnyoneWorkspaceStoreRebuilt = 4,
     AnyoneWorkspaceDaemonDisconnected = 5,
+    AnyoneWorkspaceNotification = 6,
 }
 
 #[repr(u32)]
@@ -262,9 +275,11 @@ pub struct AnyoneWorkspaceEvent {
     pub outcome: AnyoneWorkspaceOutcome,
     /// Project or profile ID, according to outcome.
     pub row_id: i64,
-    /// Session outcome or session-specific warning.
+    /// Session outcome, notification, or session-specific warning.
     pub has_uuid: bool,
     pub uuid: AnyoneUuid,
+    pub notification_title: AnyoneText,
+    pub notification_body: AnyoneText,
 }
 
 /// Opens a workspace and takes the single-instance lock. Blocking; do not
@@ -409,6 +424,61 @@ pub unsafe extern "C" fn anyone_workspace_focus(
     unsafe { workspace::submit(ws, request, |ws| ws.focus(uuid.into())) }
 }
 
+fn workspace_clock_origin() -> std::time::Instant {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *ORIGIN.get_or_init(std::time::Instant::now)
+}
+
+fn workspace_event_time(nanos: u64) -> Result<std::time::Instant, crate::state::Error> {
+    workspace_clock_origin()
+        .checked_add(std::time::Duration::from_nanos(nanos))
+        .filter(|at| *at <= std::time::Instant::now())
+        .ok_or(crate::state::Error::Invalid)
+}
+
+/// Capture an event time in the same monotonic clock as PTY reports, in ns.
+#[unsafe(no_mangle)]
+pub extern "C" fn anyone_workspace_event_time() -> u64 {
+    workspace_clock_origin()
+        .elapsed()
+        .as_nanos()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+/// Queues focus with a timestamp from anyone_workspace_event_time.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_focus_at(
+    ws: *const AnyoneWorkspace,
+    uuid: AnyoneUuid,
+    event_time: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.focus_at(uuid.into(), workspace_event_time(event_time)?)
+        })
+    }
+}
+
+/// Confirms the displayed recovery prompt for the currently focused session.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_confirm_recovery(
+    ws: *const AnyoneWorkspace,
+    uuid: AnyoneUuid,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.confirm_recovery(uuid.into())) }
+}
+
 /// Queues a session visibility change.
 ///
 /// # Safety
@@ -469,4 +539,23 @@ pub unsafe extern "C" fn anyone_workspace_set_app_active(
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle and request output for this call.
     unsafe { workspace::submit(ws, request, |ws| ws.set_app_active(active)) }
+}
+
+/// Queues foreground/background state with a timestamp from anyone_workspace_event_time.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_set_app_active_at(
+    ws: *const AnyoneWorkspace,
+    active: bool,
+    event_time: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.set_app_active_at(active, workspace_event_time(event_time)?)
+        })
+    }
 }

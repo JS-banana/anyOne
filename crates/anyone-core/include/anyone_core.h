@@ -101,6 +101,9 @@ enum AnyoneStatus
   AnyoneSpawnUncertain = 18,
   AnyoneAdoptionUnavailable = 19,
   AnyoneProcessWatchUnavailable = 20,
+  AnyoneOldProcessRunning = 21,
+  AnyoneOldProcessUnavailable = 22,
+  AnyoneRecoveryCwdUnavailable = 23,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;
@@ -119,6 +122,7 @@ enum AnyoneWorkspaceEventKind
   AnyoneWorkspaceWarning = 3,
   AnyoneWorkspaceStoreRebuilt = 4,
   AnyoneWorkspaceDaemonDisconnected = 5,
+  AnyoneWorkspaceNotification = 6,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneWorkspaceEventKind AnyoneWorkspaceEventKind;
@@ -187,6 +191,12 @@ enum AnyoneLifecycle
   AnyoneExited = 2,
   AnyoneDormant = 3,
   AnyoneClosing = 4,
+  AnyoneRunning = 5,
+  AnyoneWaitingPermission = 6,
+  AnyoneWaitingQuestion = 7,
+  AnyoneWaitingAuth = 8,
+  AnyoneReady = 9,
+  AnyoneError = 10,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneLifecycle AnyoneLifecycle;
@@ -358,6 +368,7 @@ typedef struct {
   AnyoneOptionAsAlt option_as_alt;
   AnyoneText title;
   AnyoneLifecycle lifecycle;
+  bool unread;
   /**
    * Zero when not attached to the core runtime.
    */
@@ -365,6 +376,7 @@ typedef struct {
   AnyoneExitKind exit_kind;
   int32_t exit_value;
   AnyoneText last_error;
+  bool recovery_confirmation;
   bool visible;
   bool displaced;
   /**
@@ -386,6 +398,7 @@ typedef struct {
   const AnyoneWorkspaceSession *sessions;
   size_t session_count;
   size_t running_count;
+  bool prevent_sleep;
   bool has_focused;
   AnyoneUuid focused;
   bool app_active;
@@ -418,10 +431,12 @@ typedef struct {
    */
   int64_t row_id;
   /**
-   * Session outcome or session-specific warning.
+   * Session outcome, notification, or session-specific warning.
    */
   bool has_uuid;
   AnyoneUuid uuid;
+  AnyoneText notification_title;
+  AnyoneText notification_body;
 } AnyoneWorkspaceEvent;
 
 typedef struct {
@@ -698,6 +713,32 @@ AnyoneStatus anyone_workspace_create_session(const AnyoneWorkspace *ws,
 AnyoneStatus anyone_workspace_focus(const AnyoneWorkspace *ws, AnyoneUuid uuid, uint64_t *request);
 
 /**
+ * Capture an event time in the same monotonic clock as PTY reports, in ns.
+ */
+uint64_t anyone_workspace_event_time(void);
+
+/**
+ * Queues focus with a timestamp from anyone_workspace_event_time.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_focus_at(const AnyoneWorkspace *ws,
+                                       AnyoneUuid uuid,
+                                       uint64_t event_time,
+                                       uint64_t *request);
+
+/**
+ * Confirms the displayed recovery prompt for the currently focused session.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_confirm_recovery(const AnyoneWorkspace *ws,
+                                               AnyoneUuid uuid,
+                                               uint64_t *request);
+
+/**
  * Queues a session visibility change.
  *
  * # Safety
@@ -738,6 +779,17 @@ AnyoneStatus anyone_workspace_rename_session(const AnyoneWorkspace *ws,
 AnyoneStatus anyone_workspace_set_app_active(const AnyoneWorkspace *ws,
                                              bool active,
                                              uint64_t *request);
+
+/**
+ * Queues foreground/background state with a timestamp from anyone_workspace_event_time.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_app_active_at(const AnyoneWorkspace *ws,
+                                                bool active,
+                                                uint64_t event_time,
+                                                uint64_t *request);
 
 /**
  * Statically borrowed UTF-8; do not free.

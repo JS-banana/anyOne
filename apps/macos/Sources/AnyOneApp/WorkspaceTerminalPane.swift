@@ -5,6 +5,7 @@ final class WorkspaceTerminalPane: NSView {
   private let content = NSView()
   private let message = NSTextField(wrappingLabelWithString: "")
   private let close = NSButton(title: "关闭", target: nil, action: nil)
+  private let recover = NSButton(title: "恢复", target: nil, action: nil)
   private let banner = NSStackView()
   private var currentNotice: WorkspacePresentation.Banner?
 
@@ -23,6 +24,8 @@ final class WorkspaceTerminalPane: NSView {
     message.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     close.bezelStyle = .rounded
     close.controlSize = .small
+    recover.bezelStyle = .rounded
+    recover.controlSize = .small
     banner.orientation = .horizontal
     banner.spacing = 8
     banner.alignment = .centerY
@@ -30,7 +33,7 @@ final class WorkspaceTerminalPane: NSView {
     banner.wantsLayer = true
     banner.layer?.backgroundColor =
       NSColor(srgbRed: 0.15, green: 0.17, blue: 0.22, alpha: 1).cgColor
-    for view in [icon, message, close] { banner.addArrangedSubview(view) }
+    for view in [icon, message, close, recover] { banner.addArrangedSubview(view) }
     banner.isHidden = true
 
     let stack = NSStackView(views: [banner, content])
@@ -67,12 +70,19 @@ final class WorkspaceTerminalPane: NSView {
     close.action = action
   }
 
+  func setRecoverAction(target: AnyObject, action: Selector) {
+    recover.target = target
+    recover.action = action
+  }
+
   func show(_ notice: WorkspacePresentation.Banner?) {
     guard currentNotice != notice else { return }
     currentNotice = notice
     message.stringValue = notice?.text ?? ""
     message.toolTip = notice?.text
     close.isHidden = notice?.canClose != true
+    recover.isHidden = notice?.canRecover != true
+    recover.title = notice?.recoveryConfirmation == true ? "仍然恢复" : "恢复"
     banner.isHidden = notice == nil
   }
 }

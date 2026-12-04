@@ -121,14 +121,14 @@ fn a_single_output_frame_switches_effects_and_releases_deferred_input_at_end() {
     };
     assert_eq!(history.status.unwrap().state, 0);
     assert_eq!(history.bells, 0);
-    assert!(history.notification.is_none() && history.clipboard.is_none());
+    assert!(history.notifications.is_empty() && history.clipboard.is_none());
     assert_eq!((history.dropped_replies, history.dropped_clipboard), (0, 0));
     assert!(matches!(rx.recv_timeout(WAIT).unwrap(), Seen::Dirty(session) if session == id));
     let summary = observe(&rx, |event| match event {
         Seen::Summary(_, s) => Some(s),
         _ => None,
     });
-    assert_eq!(summary.notification.unwrap().body, "delivered");
+    assert_eq!(summary.notifications[0].note.body, "delivered");
     assert_eq!(summary.clipboard.as_deref(), Some("live"));
     assert_eq!(summary.bells, 1);
     let expected = b"raw\x1b[13;2u\x1b[Itext\x1b[200~word\x1b[201~\x1b[1;1R";
@@ -184,7 +184,13 @@ pub(super) fn inject_attach(
 ) -> u64 {
     let uuid = test_uuid();
     let (reply, result) = mpsc::sync_channel(1);
-    driver.attach(uuid, target, Default::default(), reply, callback);
+    driver.attach(
+        uuid,
+        target,
+        Default::default(),
+        super::AttachReply::Blocking(reply),
+        callback,
+    );
     flush(driver);
     let Request::Attach {
         request_id,
@@ -259,7 +265,7 @@ fn lagged_replaces_screen_and_reattaches_both_during_replay_and_live() {
                 );
             }
         }
-        driver.write(id, b"discard".to_vec());
+        driver.write(id, b"discard".to_vec(), true);
         let old = Arc::downgrade(&driver.sessions[&id].screen);
         driver.message(Message::Lagged { uuid, at }, &*callback);
         let session = &driver.sessions[&id];
@@ -363,7 +369,7 @@ fn resident_host_resize_skips_same_size_and_in_band_report() {
     assert!(matches!(request(&mut peer), Request::Resize { size, .. } if size == changed));
     assert!(driver.sessions[&id].dirty_due.is_some());
     assert!(shared.inbox.lock().unwrap().commands.iter().any(|command| {
-        matches!(command, Command::Write(session, bytes) if *session == id && bytes.starts_with(b"\x1b[48;"))
+        matches!(command, Command::Write(session, bytes, false) if *session == id && bytes.starts_with(b"\x1b[48;"))
     }));
 }
 
@@ -432,7 +438,7 @@ fn stale_input_credits_do_not_release_new_attachment_reservations() {
 
     reserve(64 + 32);
     let [_, rejected] = [64, 32].map(|len| {
-        driver.write(id, vec![b'x'; len]);
+        driver.write(id, vec![b'x'; len], true);
         flush(&mut driver);
         let Request::Input {
             request_id, bytes, ..
@@ -491,6 +497,65 @@ fn stale_input_credits_do_not_release_new_attachment_reservations() {
     assert_eq!(pending(), KEY_RESERVATION);
     ack(&mut driver, 100); // No complete input frames remain.
     assert_eq!(pending(), KEY_RESERVATION);
+}
+
+#[test]
+fn first_input_credit_cannot_make_older_stream_offsets_eligible() {
+    let home = temp();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (mut driver, mut peer) = driver(&shared, home.path());
+    driver.remote_event = Some(Box::new(|_| {}));
+    let callback: &Callback = &|_, _| {};
+    let uuid = test_uuid();
+    let id = inject_attach(&mut driver, &mut peer, SIZE, 0, callback);
+    driver.sessions.get_mut(&id).unwrap().summary.has_user_input = false;
+    driver.write(id, b"x".to_vec(), true);
+    flush(&mut driver);
+    let request_id = loop {
+        match request(&mut peer) {
+            Request::List { request_id } => break request_id,
+            Request::Restore { .. } => (),
+            other => panic!("unexpected request before boundary: {other:?}"),
+        }
+    };
+    assert!(matches!(request(&mut peer), Request::Input { bytes, .. } if bytes == b"x"));
+    let old = b"\x1b]7501;state=working:app=codex\x07\x1b]7501;state=idle:app=codex\x07";
+    let new = b"\x1b]7501;state=working:app=codex\x07\x1b]7501;state=done:app=codex\x07";
+    driver.message(
+        Message::Sessions {
+            request_id,
+            sessions: vec![protocol::Session {
+                uuid,
+                pid: 42,
+                size: SIZE,
+                head: 0,
+                tail: old.len() as u64,
+                exit: None,
+                group_alive: true,
+            }],
+        },
+        callback,
+    );
+    driver.message(Message::InputFlushed { uuid, bytes: 1 }, callback);
+    assert!(!driver.sessions[&id].summary.has_user_input);
+    driver.message(
+        output(uuid, 0, &[old.as_slice(), new.as_slice()].concat()),
+        callback,
+    );
+    let summary = &driver.sessions[&id].summary;
+    assert!(summary.has_user_input);
+    assert_eq!(
+        summary
+            .status_changes
+            .iter()
+            .map(|change| change.has_user_input)
+            .collect::<Vec<_>>(),
+        [false, false, true, true]
+    );
 }
 
 #[test]
@@ -612,5 +677,67 @@ fn failed_reattach_disconnects_and_detached_after_exit_is_ignored() {
         );
         assert!(rx.try_recv().is_err());
         assert!(!shared.inbox.lock().unwrap().sessions[&id].writable);
+    }
+}
+
+#[test]
+fn first_input_uses_the_write_receipt_when_list_times_out() {
+    for early_receipt in [false, true] {
+        let home = temp();
+        let shared = Shared {
+            queue: kqueue::Queue::new().unwrap(),
+            inbox: Mutex::default(),
+            atlas: Mutex::default(),
+        };
+        let (mut driver, mut peer) = driver(&shared, home.path());
+        driver.remote_event = Some(Box::new(|_| {}));
+        let uuid = test_uuid();
+        let callback: &Callback = &|_, _| {};
+        let id = inject_attach(&mut driver, &mut peer, SIZE, 0, callback);
+        driver.sessions.get_mut(&id).unwrap().summary.has_user_input = false;
+        driver.write(id, b"x".to_vec(), true);
+        flush(&mut driver);
+        let request_id = loop {
+            match request(&mut peer) {
+                Request::List { request_id } => break request_id,
+                Request::Restore { .. } => (),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(matches!(request(&mut peer), Request::Input { bytes, .. } if bytes == b"x"));
+        let expire = |driver: &mut Driver| {
+            let session = driver.sessions.get_mut(&id).unwrap();
+            let (_, due) = session.input_fence.unwrap();
+            assert_eq!(session.input_fence_deadline(due), None);
+        };
+        if !early_receipt {
+            expire(&mut driver);
+            assert!(!driver.sessions[&id].summary.has_user_input);
+        }
+        driver.message(Message::InputFlushed { uuid, bytes: 1 }, callback);
+        let reports = b"\x1b]7501;state=working:app=codex\x07\x1b]7501;state=done:app=codex\x07";
+        driver.message(output(uuid, 0, reports), callback);
+        if early_receipt {
+            let unexpected: &Callback = &|_, event| assert!(!matches!(event, Event::Summary(_)));
+            let session = driver.sessions.get_mut(&id).unwrap();
+            session.tick(id, unexpected, session.input_fence.unwrap().1);
+            expire(&mut driver);
+        }
+        driver.message(
+            Message::Sessions {
+                request_id,
+                sessions: vec![],
+            },
+            callback,
+        );
+        let summary = &driver.sessions[&id].summary;
+        assert!(summary.has_user_input);
+        assert_eq!(summary.status_changes.len(), 2);
+        assert!(
+            summary
+                .status_changes
+                .iter()
+                .all(|change| change.has_user_input)
+        );
     }
 }

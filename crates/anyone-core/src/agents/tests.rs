@@ -4,6 +4,7 @@ mod title;
 use super::*;
 use crate::store::LaunchOptions;
 use serde_json::json;
+use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use tempfile::TempDir;
 
@@ -53,6 +54,10 @@ fn session(kind: AgentKind, cwd: &Path) -> Session {
         last_exit_signal: None,
         last_error: None,
         spawn_uncertain: false,
+        reset_vendor_on_spawn: false,
+        seen_program_status: false,
+        dispatched_at: None,
+        vendor_data_dir: None,
         created_at: 0,
         last_active_at: 0,
         archived_at: None,
@@ -240,7 +245,7 @@ fn recovery_selects_vendor_args_only_for_nonempty_transcripts() {
     let detection = detected();
     for kind in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
         let mut record = session(kind, temp.path());
-        record.transcript_path = Some(temp.path().join("recorded.jsonl").to_str().unwrap().into());
+
         let new = launch(&record, &detection, &home).unwrap().argv;
         let check = |record: &Session, reason| {
             let result = recover(record, &detection, &home, &dirs).unwrap();
@@ -249,12 +254,19 @@ fn recovery_selects_vendor_args_only_for_nonempty_transcripts() {
         };
         check(&record, NewReason::MissingVendorId);
         record.vendor_session_id = Some(VENDOR.into());
-        check(&record, NewReason::TranscriptUnavailable);
         let transcript = if kind == AgentKind::Agy {
             dirs.agy_transcript(VENDOR).unwrap()
         } else {
-            PathBuf::from(record.transcript_path.as_ref().unwrap())
+            dirs.for_kind(kind)
+                .unwrap()
+                .join(if kind == AgentKind::Claude {
+                    "projects/project/recorded.jsonl"
+                } else {
+                    "sessions/recorded.jsonl"
+                })
         };
+        record.transcript_path = Some(transcript.to_str().unwrap().into());
+        check(&record, NewReason::TranscriptUnavailable);
         fixture(&transcript, "");
         check(&record, NewReason::TranscriptEmpty);
         fixture(&transcript, "some bytes");
@@ -302,14 +314,14 @@ fn recovery_selects_vendor_args_only_for_nonempty_transcripts() {
 }
 
 #[test]
-fn pi_delegates_resume_to_cli_and_shell_always_starts_new() {
+fn empty_pi_and_shell_recover_with_new_arguments() {
     let temp = temp();
     let home = temp.path().join("h");
     cache(&home, "/bin/zsh");
     let dirs = dirs(temp.path());
     let detection = detected();
     for (kind, mode) in [
-        (AgentKind::Pi, RecoveryMode::Resume),
+        (AgentKind::Pi, RecoveryMode::New(NewReason::MissingVendorId)),
         (AgentKind::Shell, RecoveryMode::New(NewReason::Shell)),
     ] {
         let mut record = session(kind, temp.path());
@@ -323,6 +335,126 @@ fn pi_delegates_resume_to_cli_and_shell_always_starts_new() {
         assert_eq!(
             recover(&record, &detection, &home, &dirs).err(),
             Some(LaunchError::CwdUnavailable)
+        );
+    }
+}
+
+#[test]
+fn process_arguments_identify_versioned_claude_and_pi_scripts() {
+    for (argv, executable, expected) in [
+        (
+            &["/Users/fixture/.local/share/claude/versions/2.1.333"][..],
+            "/fixture/2.1.333",
+            AgentKind::Claude,
+        ),
+        (
+            &["claude", "--session-id", UUID][..],
+            "/fixture/2.1.333",
+            AgentKind::Claude,
+        ),
+        (
+            &[
+                "/opt/bin/node",
+                "/opt/lib/node_modules/@vendor/pi-coding-agent/dist/cli.js",
+            ][..],
+            "/opt/bin/node",
+            AgentKind::Pi,
+        ),
+        (&["node", "/opt/bin/pi"][..], "/opt/bin/node", AgentKind::Pi),
+        (&["sh", "-lc", "claude"][..], "/bin/sh", AgentKind::Shell),
+        (
+            &["node", "some.js", "/opt/bin/pi"][..],
+            "/opt/bin/node",
+            AgentKind::Shell,
+        ),
+    ] {
+        let argv = argv.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            AgentKind::from_process(&argv, Some(Path::new(executable))),
+            expected
+        );
+    }
+}
+
+#[test]
+fn pi_recovery_preserves_a_vendor_id_when_the_transcript_exists() {
+    let temp = temp();
+    let home = temp.path().join("h");
+    cache(&home, "/bin/zsh");
+    let dirs = dirs(temp.path());
+    let transcript = dirs.pi.join("sessions/project/pi.jsonl");
+    fixture(&transcript, "previous session\n");
+    let mut record = session(AgentKind::Pi, temp.path());
+    record.vendor_session_id = Some(VENDOR.into());
+    record.transcript_path = Some(transcript.to_str().unwrap().into());
+    let spec = recover(&record, &detected(), &home, &dirs).unwrap();
+    assert_eq!(spec.mode, RecoveryMode::Resume);
+    let mut expected = launch(&record, &detected(), &home).unwrap().argv;
+    *expected.last_mut().unwrap() = VENDOR.into();
+    assert_eq!(spec.launch.argv, expected);
+}
+
+#[test]
+fn recovery_uses_vendor_directories_from_the_effective_environment() {
+    let temp = temp();
+    let home = temp.path().join("default");
+    let overridden = temp.path().join("overridden");
+    let mut record = session(AgentKind::Agy, temp.path());
+    record.vendor_session_id = Some(VENDOR.into());
+    record.launch.extra_env_json = json!({"HOME": overridden}).to_string();
+    let expected = overridden.join(format!(
+        ".gemini/antigravity-cli/brain/{VENDOR}/.system_generated/logs/transcript.jsonl"
+    ));
+    fixture(&expected, "previous session\n");
+    let variables = vec![("HOME".into(), home.into_os_string())];
+    let recovery = recover_in_environment(&record, &detected(), variables.clone(), None).unwrap();
+    assert_eq!(recovery.mode, RecoveryMode::Resume);
+    assert!(
+        recovery
+            .launch
+            .argv
+            .ends_with(&["--conversation".into(), VENDOR.into()])
+    );
+    let directory = data_directory(AgentKind::Agy, &recovery.launch.env, temp.path()).unwrap();
+    assert_eq!(
+        agy_transcript(&directory, VENDOR).as_deref(),
+        Some(expected.as_path())
+    );
+}
+
+#[test]
+fn bound_history_blocks_recovery_into_a_different_vendor_directory() {
+    let temp = temp();
+    for (kind, relative) in [
+        (AgentKind::Claude, "projects/project/original.jsonl"),
+        (AgentKind::Codex, "sessions/original.jsonl"),
+        (
+            AgentKind::Agy,
+            "brain/vendor/.system_generated/logs/transcript.jsonl",
+        ),
+        (AgentKind::Pi, "sessions/project/original.jsonl"),
+    ] {
+        let variables = |home: &str| vec![("HOME".into(), temp.path().join(home).into_os_string())];
+        let directory = data_directory(kind, &variables("original"), temp.path()).unwrap();
+        let path = directory.join(relative);
+        fixture(
+            &path,
+            "previous session
+",
+        );
+        let mut record = session(kind, temp.path());
+        record.vendor_session_id = Some("vendor".into());
+        record.vendor_data_dir = Some(directory);
+        record.transcript_path = Some(path.to_str().unwrap().into());
+        assert_eq!(
+            recover_in_environment(&record, &detected(), variables("current"), None).err(),
+            Some(LaunchError::TranscriptDirectoryConflict)
+        );
+        assert_eq!(
+            recover_in_environment(&record, &detected(), variables("original"), None)
+                .unwrap()
+                .mode,
+            RecoveryMode::Resume,
         );
     }
 }

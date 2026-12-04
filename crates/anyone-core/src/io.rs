@@ -22,13 +22,16 @@ use crate::{
 };
 use anyoned::protocol::{ErrorCode, Message, Request, Size, Uuid};
 use daemon::{FIRST_INPUT_REQUEST, Handshake, Socket};
+#[cfg(test)]
+pub(crate) use runtime::TerminalNotification;
 use runtime::{
     Access, AttachReply, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, RemoteCallback,
     ResolvedSpawn, Screen, Shared, SpawnReply,
 };
 pub use runtime::{Error, Event, Runtime, Summary};
 pub(crate) use runtime::{
-    PASTE_TEXT_LIMIT, RemoteEvent, Spawn, SpawnError, Spawned, WRITE_LIMIT, utility_qos,
+    PASTE_TEXT_LIMIT, RemoteEvent, Spawn, SpawnError, Spawned, StatusChange, WRITE_LIMIT,
+    utility_qos,
 };
 use session::{Catchup, DeferredInput, Redraw, Replay, Session};
 use std::{
@@ -97,6 +100,7 @@ struct Driver<'a> {
     remote_event: Option<Box<RemoteCallback>>,
     attaching: HashMap<u32, PendingAttach>,
     restore_errors: u64,
+    send_activity_watermark: bool,
     socket: Option<Socket>,
     home: Option<PathBuf>,
     executable: Option<PathBuf>,
@@ -122,6 +126,7 @@ impl<'a> Driver<'a> {
             remote_event,
             attaching: HashMap::new(),
             restore_errors: 0,
+            send_activity_watermark: false,
             socket: None,
             home,
             executable,
@@ -336,7 +341,7 @@ impl<'a> Driver<'a> {
                 });
             }
             Err(error) => {
-                let _ = reply.send(Err(error));
+                self.reply_attach(reply, Err(error));
             }
         }
     }
@@ -367,13 +372,17 @@ impl<'a> Driver<'a> {
                 AttachKind::New {
                     target,
                     option_as_alt,
-                    ..
+                    reply,
                 } => {
                     let mut terminal = Self::terminal(size)?;
                     terminal.render_paused = true;
                     let mut session =
                         Session::new(Some(uuid), Arc::new(Mutex::new(terminal)), *target);
                     session.option_as_alt = *option_as_alt;
+                    if let AttachReply::Workspace(ticket) = reply {
+                        session.attach_ticket = Some(*ticket);
+                    }
+                    session.user_input();
                     (u64::from(request_id), Some(session))
                 }
                 AttachKind::Recover(id) => {
@@ -416,7 +425,7 @@ impl<'a> Driver<'a> {
         match result {
             Ok(id) => {
                 if let AttachKind::New { reply, .. } = pending.kind {
-                    let _ = reply.send(Ok(id));
+                    self.reply_attach(reply, Ok(id));
                 }
                 if start == end {
                     self.finish_replay(id, callback);
@@ -434,12 +443,50 @@ impl<'a> Driver<'a> {
         }
     }
 
+    fn reply_attach(&self, reply: AttachReply, result: Result<u64, Error>) {
+        match reply {
+            AttachReply::Blocking(reply) => {
+                let _ = reply.send(result);
+            }
+            AttachReply::Workspace(ticket) => {
+                self.report_remote(RemoteEvent::AttachResult(ticket, result))
+            }
+        }
+    }
+
     fn attach_failed(&mut self, kind: AttachKind, error: Error) {
         match kind {
-            AttachKind::New { reply, .. } => {
-                let _ = reply.send(Err(error));
-            }
+            AttachKind::New { reply, .. } => self.reply_attach(reply, Err(error)),
             AttachKind::Recover(id) => self.disconnect_session(id),
+        }
+    }
+
+    fn cancel_attach(&mut self, ticket: u64) {
+        let pending = self.attaching.iter().find_map(|(&id, pending)| {
+            matches!(pending.kind, AttachKind::New { reply: AttachReply::Workspace(active), .. } if active == ticket).then_some(id)
+        });
+        let uuid = if let Some(id) = pending {
+            self.attaching.remove(&id).map(|pending| pending.uuid)
+        } else if let Some(id) = self
+            .sessions
+            .iter()
+            .find_map(|(&id, session)| (session.attach_ticket == Some(ticket)).then_some(id))
+        {
+            self.shared.inbox.lock().unwrap().sessions.remove(&id);
+            self.remove_session(id)
+        } else {
+            None
+        };
+        if let Some(uuid) = uuid {
+            if let Some(socket) = &mut self.socket {
+                socket.discard_input(uuid);
+            }
+            // Attach and Detach are ordered on this socket. Ignore a late
+            // Attached or trailing Output for the cancelled request.
+            self.control(Request::Detach {
+                request_id: 0,
+                uuid,
+            });
         }
     }
 
@@ -506,10 +553,11 @@ impl<'a> Driver<'a> {
     fn finish_replay(&mut self, id: u64, callback: &Callback) {
         let s = self.sessions.get_mut(&id).expect("replaying session");
         let catchup = s.catchup.take().expect("replay boundary reached");
+        s.advance_user_input_boundary();
         s.publish_replay_end(id, callback);
         for input in catchup.inputs {
             match input {
-                DeferredInput::Write(bytes) => self.write(id, bytes),
+                DeferredInput::Write(bytes, user) => self.write(id, bytes, user),
                 DeferredInput::Encode(input) => self.input(id, input),
             }
         }
@@ -619,6 +667,9 @@ impl<'a> Driver<'a> {
             s.feed_replay(history);
             s.stream_offset += split as u64;
             if s.stream_offset != end {
+                if split != 0 && s.attach_ticket.is_some() {
+                    self.report_remote(RemoteEvent::ReplayProgress(id, Instant::now()));
+                }
                 return;
             }
             self.finish_replay(id, callback);
@@ -629,10 +680,27 @@ impl<'a> Driver<'a> {
                 .sessions
                 .get_mut(&id)
                 .expect("remote session registered");
-            s.stream_offset = next;
             if !live.is_empty() {
-                let effects = s.feed(live);
-                s.apply_effects(self.shared, id, effects, true);
+                let start = next - live.len() as u64;
+                let split = if s.first_user_write_ack.is_some() && !s.summary.has_user_input {
+                    s.user_input_offset.map_or(live.len(), |boundary| {
+                        boundary.saturating_sub(start).min(live.len() as u64) as usize
+                    })
+                } else {
+                    0
+                };
+                let (before, after) = live.split_at(split);
+                if !before.is_empty() {
+                    let effects = s.feed(before);
+                    s.apply_effects(self.shared, id, effects, true);
+                }
+                s.stream_offset = start + split as u64;
+                s.advance_user_input_boundary();
+                if !after.is_empty() {
+                    let effects = s.feed(after);
+                    s.apply_effects(self.shared, id, effects, true);
+                }
+                s.stream_offset = next;
                 s.mark_restore_pending();
             }
         }
@@ -656,6 +724,7 @@ impl<'a> Driver<'a> {
                             id,
                             uuid: *uuid.as_bytes(),
                             pid,
+                            at: Instant::now(),
                         }));
                     } else {
                         let _ = pending.reply.send(Err(SpawnError::Uncertain));
@@ -668,6 +737,15 @@ impl<'a> Driver<'a> {
             } => {
                 if self.listing.remove(&request_id).is_some() {
                     callback(0, Event::Sessions(Ok(&sessions)));
+                } else if let Some(s) = self.take_input_fence(request_id) {
+                    if let Some(remote) =
+                        sessions.iter().find(|remote| Some(remote.uuid) == s.remote)
+                    {
+                        s.user_input_offset = Some(remote.tail.max(s.stream_offset));
+                        s.advance_user_input_boundary();
+                    } else {
+                        s.allow_input_fallback();
+                    }
                 }
             }
             Message::Ok {
@@ -701,8 +779,13 @@ impl<'a> Driver<'a> {
                     }
                     callback(0, Event::Sessions(Err(error)));
                 }
+                if let Some(s) = self.take_input_fence(request_id) {
+                    s.allow_input_fallback();
+                }
                 if let Some(pending) = self.spawning.remove(&request_id) {
-                    let _ = pending.reply.send(Err(spawn_error(code).into()));
+                    let _ = pending
+                        .reply
+                        .send(Err(SpawnError::Rejected(spawn_error(code))));
                 }
                 if let Some(pending) = self.attaching.remove(&request_id) {
                     let error = request_error(code);
@@ -720,8 +803,23 @@ impl<'a> Driver<'a> {
             } => self.output(uuid, offset, &bytes, callback),
             Message::InputFlushed { uuid, bytes } => {
                 if let Some(socket) = &mut self.socket {
-                    let released = socket.acknowledge_input(uuid, bytes as usize);
+                    let (released, user_written) = socket.acknowledge_input(uuid, bytes as usize);
                     self.release_input(uuid, released);
+                    if user_written
+                        && let Some(session) = self
+                            .remote
+                            .get(&uuid)
+                            .and_then(|id| self.sessions.get_mut(id))
+                    {
+                        session
+                            .first_user_write_ack
+                            .get_or_insert_with(Instant::now);
+                        if self.remote_event.is_none() {
+                            session.allow_input_fallback();
+                        } else {
+                            session.confirm_user_input_boundary();
+                        }
+                    }
                 }
             }
             Message::Lagged { uuid, at } => self.lagged(uuid, at),
@@ -740,7 +838,15 @@ impl<'a> Driver<'a> {
                         self.disconnect_session(id);
                         return;
                     }
+                    if session.input_fence.is_some() {
+                        session.allow_input_fallback();
+                    }
                     session.exited(self.shared, id, exit);
+                    if self.remote_event.is_some() {
+                        // Workspace state needs the authoritative exit before
+                        // the next inventory can retire a closing session.
+                        session.publish_summary(id, callback);
+                    }
                     if let Some(socket) = &mut self.socket {
                         socket.forget_input(uuid);
                     }
@@ -758,6 +864,16 @@ impl<'a> Driver<'a> {
         {
             access.pending = access.pending.saturating_sub(bytes);
         }
+    }
+
+    fn take_input_fence(&mut self, request: u32) -> Option<&mut Session> {
+        let s = self
+            .sessions
+            .values_mut()
+            .find(|s| s.input_fence.is_some_and(|(id, _)| id == request))?;
+        s.input_fence_deadline(Instant::now())?;
+        s.input_fence = None;
+        Some(s)
     }
 
     fn disconnect(&mut self, callback: &Callback) {
@@ -845,6 +961,7 @@ impl<'a> Driver<'a> {
                 screen: Arc::clone(&session.screen),
                 writable: !session.write_closed,
                 pending: 0,
+                last_program_report: None,
             },
         );
         self.sessions.insert(id, session);
@@ -856,6 +973,7 @@ impl<'a> Driver<'a> {
         let mut commands = VecDeque::with_capacity(MOTION_QUEUE_LIMIT);
         let mut read = false;
         let mut write = false;
+        let mut last_delivery = None;
         #[cfg(test)]
         let mut timer_woke = false;
         loop {
@@ -903,7 +1021,10 @@ impl<'a> Driver<'a> {
             let mut precise = false;
             let mut replay_pending = false;
             let mut control_queued = false;
+            let mut oldest_pending = None;
+            let mut newest_delivery = last_delivery;
             for (&id, s) in &mut self.sessions {
+                next = next.into_iter().chain(s.input_fence_deadline(now)).min();
                 if let Some(Redraw::RestoreAt(due)) = s.redraw {
                     if Instant::now() >= due {
                         s.cancel_redraw();
@@ -942,6 +1063,19 @@ impl<'a> Driver<'a> {
                 next = next.into_iter().chain(deadline).min();
                 precise |= s.dirty_due.is_some();
                 replay_pending |= s.replay.is_some();
+                if self.remote_event.is_some() {
+                    oldest_pending = oldest_pending.into_iter().chain(s.pending_activity()).min();
+                    newest_delivery = newest_delivery.max(s.last_summary);
+                }
+            }
+            if self.remote_event.is_some()
+                && (std::mem::take(&mut self.send_activity_watermark)
+                    || newest_delivery > last_delivery)
+            {
+                last_delivery = newest_delivery;
+                self.report_remote(RemoteEvent::ActivityDelivered(
+                    oldest_pending.unwrap_or_else(Instant::now),
+                ));
             }
             // Darwin's normal utility-QoS timer coalescing can turn a 4 ms
             // visible echo wake into tens of ms. Keep the existing coalescing
@@ -1008,12 +1142,12 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn write(&mut self, id: u64, bytes: Vec<u8>) {
+    fn write(&mut self, id: u64, bytes: Vec<u8>, user: bool) {
         if let Some(s) = self.sessions.get_mut(&id).filter(|s| !s.write_closed) {
             if let Some(catchup) = &mut s.catchup {
-                catchup.inputs.push(DeferredInput::Write(bytes));
+                catchup.inputs.push(DeferredInput::Write(bytes, user));
             } else {
-                queue_input(&mut self.socket, s, bytes);
+                self.queue_input(id, bytes, user);
             }
         }
     }
@@ -1038,7 +1172,6 @@ impl<'a> Driver<'a> {
                     Ok(s)
                 }
             });
-        let socket = &mut self.socket;
         if let Input::Paste(text, allow_unsafe, reply) = input {
             let result = session.and_then(|s| {
                 let (bytes, changed) = {
@@ -1056,12 +1189,11 @@ impl<'a> Driver<'a> {
                 if changed {
                     s.visual_change(Instant::now());
                 }
-                let bytes = s.encoded_write(self.shared, id, reserved, bytes)?;
-                queue_input(socket, s, bytes);
-                Ok(())
+                s.encoded_write(self.shared, id, reserved, bytes)
             });
-            let _ = reply.send(result);
+            let _ = reply.send(result.map(|bytes| self.queue_input(id, bytes, true)));
         } else if let Ok(s) = session {
+            let user = matches!(&input, Input::Key(_) | Input::Text(_));
             let (bytes, changed) = {
                 let mut terminal = s.screen.lock().unwrap();
                 let changed = matches!(&input, Input::Text(_))
@@ -1090,7 +1222,7 @@ impl<'a> Driver<'a> {
             if let Ok(bytes) =
                 s.encoded_write(self.shared, id, reserved, bytes.ok_or(Error::System))
             {
-                queue_input(socket, s, bytes);
+                self.queue_input(id, bytes, user);
             }
         }
     }
@@ -1118,7 +1250,7 @@ impl<'a> Driver<'a> {
         if !s.write_closed
             && let Ok(bytes) = s.encoded_write(self.shared, id, reserved, Ok(bytes))
         {
-            queue_input(&mut self.socket, s, bytes);
+            self.queue_input(id, bytes, false);
         }
     }
 
@@ -1150,10 +1282,12 @@ impl<'a> Driver<'a> {
             Command::Attach(uuid, size, option, reply) => {
                 self.attach(uuid, size, option, reply, callback)
             }
+            Command::CancelAttach(ticket) => self.cancel_attach(ticket),
+            Command::ActivityWatermark => self.send_activity_watermark = true,
             Command::Replay(bytes, size, reply) => {
                 let _ = reply.send(self.replay(bytes, size));
             }
-            Command::Write(id, bytes) => self.write(id, bytes),
+            Command::Write(id, bytes, user) => self.write(id, bytes, user),
             Command::Input(id, input) => self.input(id, input),
             Command::Pointer(id, pointer, reserved) => self.pointer(id, pointer, reserved),
             Command::SelectionBarrier(ready) => {
@@ -1239,6 +1373,38 @@ impl<'a> Driver<'a> {
     fn control(&mut self, request: Request) {
         queue_control(&mut self.socket, request);
     }
+
+    fn queue_input(&mut self, id: u64, bytes: Vec<u8>, user: bool) {
+        if bytes.is_empty() {
+            return;
+        }
+        let s = &self.sessions[&id];
+        let Some(uuid) = s.remote else {
+            return;
+        };
+        let first_user = user && !s.summary.has_user_input;
+        if first_user
+            && self.remote_event.is_some()
+            && s.input_fence.is_none()
+            && !s.input_fence_fallback
+            && s.user_input_offset.is_none()
+        {
+            // v1 input receipts carry only a byte count and can overtake Output.
+            // List fences older output, but startup bytes read between sampling
+            // its tail and the actual PTY write can still produce a notification.
+            // An exact boundary requires an offset on the daemon's write receipt.
+            if let Ok(request_id) = self.request_id() {
+                self.sessions.get_mut(&id).unwrap().input_fence =
+                    Some((request_id, Instant::now() + Duration::from_secs(2)));
+                self.control(Request::List { request_id });
+            } else {
+                self.sessions.get_mut(&id).unwrap().allow_input_fallback();
+            }
+        }
+        if let Some(socket) = &mut self.socket {
+            socket.input(uuid, bytes, first_user);
+        }
+    }
 }
 
 fn queue_control(socket: &mut Option<Socket>, request: Request) {
@@ -1246,12 +1412,6 @@ fn queue_control(socket: &mut Option<Socket>, request: Request) {
         && let Ok(frame) = request.encode()
     {
         socket.control(frame);
-    }
-}
-
-fn queue_input(socket: &mut Option<Socket>, session: &Session, bytes: Vec<u8>) {
-    if let (Some(socket), Some(uuid)) = (socket, session.remote) {
-        socket.input(uuid, bytes);
     }
 }
 

@@ -44,11 +44,17 @@ struct SentInput {
     request_id: u32,
     remaining: usize,
     charged: bool,
+    user: bool,
+}
+
+struct InputChunk {
+    bytes: Vec<u8>,
+    user: bool,
 }
 
 #[derive(Default)]
 struct Input {
-    chunks: VecDeque<Vec<u8>>,
+    chunks: VecDeque<InputChunk>,
     offset: usize,
 }
 
@@ -138,7 +144,7 @@ impl Socket {
         self.sending_kind == FrameKind::Close || !self.closes.is_empty()
     }
 
-    pub fn input(&mut self, uuid: Uuid, bytes: Vec<u8>) {
+    pub fn input(&mut self, uuid: Uuid, bytes: Vec<u8>, user: bool) {
         if bytes.is_empty() {
             return;
         }
@@ -153,11 +159,11 @@ impl Socket {
         // Coalesce adjacent keystrokes if the socket is already backed up.
         if let Some(last) = chunks
             .back_mut()
-            .filter(|last| last.len() + bytes.len() <= MAX_DATA)
+            .filter(|last| last.user == user && last.bytes.len() + bytes.len() <= MAX_DATA)
         {
-            last.extend(bytes);
+            last.bytes.extend(bytes);
         } else {
-            chunks.push_back(bytes);
+            chunks.push_back(InputChunk { bytes, user });
         }
     }
 
@@ -199,17 +205,19 @@ impl Socket {
         }
     }
 
-    pub fn acknowledge_input(&mut self, uuid: Uuid, mut bytes: usize) -> usize {
+    pub fn acknowledge_input(&mut self, uuid: Uuid, mut bytes: usize) -> (usize, bool) {
         let Some(frames) = self.outstanding.get_mut(&uuid) else {
-            return 0;
+            return (0, false);
         };
         let mut credited = 0usize;
+        let mut user_written = false;
         while bytes != 0
             && let Some(frame) = frames.front_mut()
         {
             let flushed = frame.remaining.min(bytes);
             if frame.charged {
                 credited = credited.saturating_add(flushed);
+                user_written |= frame.user && flushed > 0;
             }
             frame.remaining = frame.remaining.saturating_sub(flushed);
             bytes = bytes.saturating_sub(flushed);
@@ -220,7 +228,7 @@ impl Socket {
         if credited == 0 && frames.is_empty() {
             self.outstanding.remove(&uuid);
         }
-        credited
+        (credited, user_written)
     }
 
     pub fn reject_input(&mut self, request_id: u32) -> Option<(Uuid, usize)> {
@@ -320,9 +328,10 @@ impl Socket {
             .get_mut(&uuid)
             .expect("scheduled writer has input");
         let first = input.chunks.front().expect("scheduled writer has a chunk");
-        let end = first.len().min(input.offset + MAX_DATA);
-        let bytes = first[input.offset..end].to_vec();
-        if end == first.len() {
+        let end = first.bytes.len().min(input.offset + MAX_DATA);
+        let bytes = first.bytes[input.offset..end].to_vec();
+        let user = first.user;
+        if end == first.bytes.len() {
             input.chunks.pop_front();
             input.offset = 0;
         } else {
@@ -352,6 +361,7 @@ impl Socket {
                 request_id,
                 remaining,
                 charged: true,
+                user,
             },
         );
         Ok(true)

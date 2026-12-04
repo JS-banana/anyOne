@@ -83,9 +83,9 @@ fn shutdown_finishes_a_partially_written_input_before_explicit_close() {
     let queue = Queue::new().unwrap();
     let (mut socket, mut peer) = pair(&queue);
     let uuid = uuid(b'1');
-    socket.input(uuid, b"in-flight".to_vec());
+    socket.input(uuid, b"in-flight".to_vec(), true);
     assert!(socket.stage().unwrap());
-    socket.input(uuid, b"unsent".to_vec());
+    socket.input(uuid, b"unsent".to_vec(), true);
     // Force a partial write without relying on platform socket buffer sizes.
     socket.stream.write_all(&socket.sending[..11]).unwrap();
     socket.sent = 11;
@@ -116,9 +116,9 @@ fn discarding_input_drops_a_staged_frame_without_a_written_prefix() {
     let (mut socket, mut peer) = pair(&queue);
     let old = uuid(b'1');
     let survivor = uuid(b'2');
-    socket.input(old, b"unsent".to_vec());
+    socket.input(old, b"unsent".to_vec(), true);
     assert!(socket.stage().unwrap());
-    socket.input(survivor, b"keep".to_vec());
+    socket.input(survivor, b"keep".to_vec(), true);
     socket.discard_input(old);
     socket.send_round(&queue, true).unwrap();
     assert_eq!(
@@ -129,4 +129,20 @@ fn discarding_input_drops_a_staged_frame_without_a_written_prefix() {
             bytes: b"keep".to_vec()
         }
     );
+}
+
+#[test]
+fn only_written_user_bytes_mark_input() {
+    let queue = Queue::new().unwrap();
+    let (mut socket, mut peer) = pair(&queue);
+    let uuid = uuid(b'1');
+    socket.input(uuid, b"reply".to_vec(), false);
+    socket.input(uuid, b"key".to_vec(), true);
+    socket.send_round(&queue, true).unwrap();
+    assert!(matches!(recv_request(&mut peer), Request::Input { bytes, .. } if bytes == b"reply"));
+    assert!(matches!(recv_request(&mut peer), Request::Input { bytes, .. } if bytes == b"key"));
+    assert_eq!(socket.acknowledge_input(uuid, 5), (5, false));
+    assert_eq!(socket.acknowledge_input(uuid, 1), (1, true));
+    socket.discard_input(uuid);
+    assert_eq!(socket.acknowledge_input(uuid, 2), (0, false));
 }

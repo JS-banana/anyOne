@@ -2,10 +2,10 @@
 //! the main or PTY I/O thread. These observations do not pin a PID or signal it.
 
 use libc::c_int;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::mem::{MaybeUninit, size_of, size_of_val};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
 // macOS SDK sys/proc_info.h; libc exposes vnode_info_path but not this wrapper.
@@ -139,6 +139,185 @@ pub fn executable(pid: i32) -> io::Result<Option<PathBuf>> {
         return missing(io::Error::last_os_error());
     }
     Ok(path_bytes(&buffer))
+}
+
+/// Darwin returns the executable path, argc strings and then the environment.
+/// Only copy the argument strings out of the kernel buffer.
+pub fn arguments(pid: i32) -> io::Result<Option<Vec<OsString>>> {
+    let mut bytes = argument_buffer()?;
+    process_strings(pid, &mut bytes)?
+        .map(|bytes| parse_arguments(bytes).ok_or_else(|| io::ErrorKind::InvalidData.into()))
+        .transpose()
+}
+
+fn argument_buffer() -> io::Result<Vec<u8>> {
+    let mut argmax: c_int = 0;
+    let mut size = size_of_val(&argmax);
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: the MIB and writable argmax/size fields live through this call.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&mut argmax as *mut c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let capacity = usize::try_from(argmax)
+        .ok()
+        .filter(|size| (8..=16 * 1024 * 1024).contains(size))
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok(vec![0; capacity])
+}
+
+fn process_strings(pid: i32, bytes: &mut [u8]) -> io::Result<Option<&[u8]>> {
+    let pid = valid_pid(pid)?;
+    // KERN_PROCARGS2 in the Darwin SDK's sys/sysctl.h.
+    let mut mib = [libc::CTL_KERN, 49, pid];
+    let mut retry = true;
+    loop {
+        let mut size = bytes.len();
+        // SAFETY: the byte buffer is writable for the advertised capacity.
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                bytes.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0
+        {
+            return Ok(Some(bytes.get(..size).ok_or(io::ErrorKind::InvalidData)?));
+        }
+        let error = io::Error::last_os_error();
+        // XNU can lose the stack mapping to an exec or an exit mid-copy.
+        if !std::mem::take(&mut retry) || error.raw_os_error() != Some(libc::EIO) {
+            return missing(error);
+        }
+    }
+}
+
+fn argument_strings(bytes: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]>)> {
+    let (argc, strings) = bytes.split_first_chunk::<4>()?;
+    let count = usize::try_from(c_int::from_ne_bytes(*argc)).ok()?;
+    let path_end = strings.iter().position(|&byte| byte == 0)?;
+    let strings = &strings[path_end + 1..];
+    let first = strings.iter().position(|&byte| byte != 0)?;
+    // Bound count by the remaining bytes before collecting an allocation.
+    if count == 0 || count > strings.len() - first {
+        return None;
+    }
+    Some((count, strings[first..].split_inclusive(|&byte| byte == 0)))
+}
+
+fn parse_arguments(bytes: &[u8]) -> Option<Vec<OsString>> {
+    let (count, mut arguments) = argument_strings(bytes)?;
+    (0..count)
+        .map(|_| {
+            Some(OsString::from_vec(
+                arguments.next()?.strip_suffix(&[0])?.to_vec(),
+            ))
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SessionProcess {
+    Gone,
+    Running,
+    Incomplete,
+}
+
+fn session_marker(bytes: &[u8], uuid: &[u8]) -> SessionProcess {
+    let Some((count, mut strings)) = argument_strings(bytes) else {
+        return SessionProcess::Incomplete;
+    };
+    if strings
+        .nth(count - 1)
+        .and_then(|arg| arg.strip_suffix(&[0]))
+        .is_none()
+    {
+        return SessionProcess::Incomplete;
+    }
+    // XNU truncates KERN_PROCARGS2 at the end of argv for protected
+    // processes. An empty environment also cannot prove a complete read.
+    let mut complete = false;
+    for entry in strings {
+        let Some(entry) = entry.strip_suffix(&[0]) else {
+            return SessionProcess::Incomplete;
+        };
+        if entry.is_empty() {
+            break;
+        }
+        if entry.strip_prefix(b"ANYONE_SESSION_ID=") == Some(uuid) {
+            return SessionProcess::Running;
+        }
+        complete |= entry.contains(&b'=');
+    }
+    if complete {
+        SessionProcess::Gone
+    } else {
+        SessionProcess::Incomplete
+    }
+}
+
+/// Check only the current user's processes and retain only the existence of
+/// an exact session marker. Processes can disappear during the scan.
+pub(crate) fn session_process(uuid: &[u8]) -> io::Result<SessionProcess> {
+    const PROC_UID_ONLY: u32 = 4; // Darwin sys/proc_info.h
+    // SAFETY: geteuid has no inputs or memory effects on the Rust side.
+    let uid = unsafe { libc::geteuid() };
+    let mut pids = vec![0i32; 256];
+    let count = loop {
+        let capacity = size_of_val(pids.as_slice());
+        // SAFETY: the writable buffer contains capacity bytes of aligned PIDs.
+        let n = unsafe {
+            libc::proc_listpids(
+                PROC_UID_ONLY,
+                uid,
+                pids.as_mut_ptr().cast(),
+                capacity as c_int,
+            )
+        };
+        if n <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = n as usize;
+        if n < capacity {
+            if !n.is_multiple_of(size_of::<i32>()) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            break n / size_of::<i32>();
+        }
+        if pids.len() >= 65536 {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        pids.resize(pids.len() * 2, 0);
+    };
+    let mut bytes = argument_buffer()?;
+    let mut result = SessionProcess::Gone;
+    for pid in pids.into_iter().take(count).filter(|&pid| pid > 0) {
+        match process_strings(pid, &mut bytes) {
+            Ok(Some(bytes)) => match session_marker(bytes, uuid) {
+                SessionProcess::Running => return Ok(SessionProcess::Running),
+                SessionProcess::Incomplete => result = SessionProcess::Incomplete,
+                SessionProcess::Gone => (),
+            },
+            // EINVAL can also mean the process vanished during the scan.
+            Err(_) if !matches!(start_time(pid), Ok(None)) => {
+                result = SessionProcess::Incomplete;
+            }
+            _ => (),
+        }
+    }
+    Ok(result)
 }
 
 /// Vnode paths in a process's fd table. A closed/replaced fd may be skipped.

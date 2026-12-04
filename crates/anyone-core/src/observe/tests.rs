@@ -99,4 +99,79 @@ fn observes_child_cwd_and_executable() {
         executable(pid).unwrap().as_deref(),
         Some(std::path::Path::new("/bin/sleep"))
     );
+    assert_eq!(arguments(pid).unwrap().unwrap(), ["/bin/sleep", "30"]);
+}
+
+#[test]
+fn parses_darwin_arguments_without_copying_the_environment() {
+    let mut buffer = 3i32.to_ne_bytes().to_vec();
+    buffer.extend_from_slice(b"/path/to/node\0\0\0node\0/path/to/pi\0\0PRIVATE=fixture\0");
+    let argv = parse_arguments(&buffer).unwrap();
+    assert_eq!(argv, ["node", "/path/to/pi", ""]);
+    assert_eq!(
+        crate::agents::AgentKind::from_process(&argv, None),
+        crate::agents::AgentKind::Pi
+    );
+    assert!(parse_arguments(&buffer[..12]).is_none());
+    let mut truncated = 2i32.to_ne_bytes().to_vec();
+    truncated.extend_from_slice(b"/node\0node\0unterminated");
+    assert!(parse_arguments(&truncated).is_none());
+}
+
+#[test]
+fn session_environment_scan_matches_only_the_exact_marker() {
+    let uuid = b"99a48fb0-903d-4f14-878e-201481a3b977";
+    let text = std::str::from_utf8(uuid).unwrap();
+    let child = Sleeper(crate::io::test_support::session_marker_child(text));
+    crate::io::test_support::eventually(|| {
+        matches!(session_process(uuid), Ok(SessionProcess::Running))
+    });
+    let absent = b"99a48fb0-903d-4f14-878e-201481a3b978";
+    let times = |id, expected| {
+        let mut values = (0..12)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                assert_eq!(
+                    session_process(id).unwrap() == SessionProcess::Running,
+                    expected
+                );
+                start.elapsed()
+            })
+            .collect::<Vec<_>>();
+        values.sort();
+        (values[values.len() / 2], *values.last().unwrap())
+    };
+    eprintln!(
+        "proc environment scan (P50, max): hit {:?}, full miss {:?}",
+        times(uuid, true),
+        times(absent, false)
+    );
+    drop(child);
+    assert_ne!(session_process(uuid).unwrap(), SessionProcess::Running);
+}
+
+#[test]
+#[ignore = "child process for testing read-only session marker scans"]
+fn session_marker_child_fixture() {
+    if std::env::var_os("ANYONE_SESSION_ID").is_some() {
+        let _ = io::Read::read(&mut io::stdin(), &mut [0]);
+    }
+}
+
+#[test]
+fn session_marker_distinguishes_hidden_environment_from_a_complete_miss() {
+    let mut buffer = 2i32.to_ne_bytes().to_vec();
+    buffer.extend_from_slice(b"/path/to/agent\0\0agent\0ANYONE_SESSION_ID=match\0");
+    assert_eq!(
+        session_marker(&buffer, b"match"),
+        SessionProcess::Incomplete
+    );
+    buffer.extend_from_slice(b"HOME=/fixture\0");
+    assert_eq!(session_marker(&buffer, b"match"), SessionProcess::Gone);
+    buffer.extend_from_slice(b"ANYONE_SESSION_ID=match\0");
+    assert_eq!(session_marker(&buffer, b"match"), SessionProcess::Running);
+    assert_eq!(
+        session_marker(&buffer[..buffer.len() - 1], b"match"),
+        SessionProcess::Incomplete
+    );
 }

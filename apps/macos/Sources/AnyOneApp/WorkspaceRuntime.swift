@@ -12,7 +12,9 @@ struct WorkspaceError: Error, Equatable, Sendable {
     case AnyoneQueueFull.rawValue: "工作区忙，请重试"
     case AnyoneUnknownSession.rawValue, AnyoneWorkspaceNotFound.rawValue: "项目、预设或会话已不存在"
     case AnyoneProjectInUse.rawValue: "项目还有未关闭的会话"
-    case AnyoneNeedsRecovery.rawValue: "守护进程重启过，这个会话需要恢复"
+    case AnyoneOldProcessRunning.rawValue: "原进程正在收尾，稍后再试"
+    case AnyoneOldProcessUnavailable.rawValue: "无法确认原进程已退出，稍后再试"
+    case AnyoneRecoveryCwdUnavailable.rawValue: "会话原来的工作目录不可用"
     case AnyoneWorkspaceDetached.rawValue: TerminalNotice.detached.rawValue
     case AnyoneDaemonIncompatible.rawValue: TerminalNotice.daemonIncompatible.rawValue
     case AnyoneStoreError.rawValue: "无法读写工作区数据库"
@@ -37,6 +39,12 @@ enum WorkspaceDiagnostic: Sendable {
   case storeRebuilt, daemonDisconnected
 }
 
+struct WorkspaceNotification: Sendable {
+  let session: UUID
+  let title: String
+  let body: String
+}
+
 struct WorkspaceIO {
   enum Event {
     case dirty
@@ -50,6 +58,7 @@ final class WorkspaceCallbacks: Sendable {
     case snapshot(WorkspaceSnapshot)
     case result(UInt64, Result<WorkspaceOutcome, WorkspaceError>)
     case diagnostic(WorkspaceDiagnostic)
+    case notification(WorkspaceNotification)
   }
 
   let io: TerminalEvents
@@ -95,6 +104,12 @@ final class WorkspaceCallbacks: Sendable {
     case UInt32(AnyoneWorkspaceStoreRebuilt.rawValue): copied = .diagnostic(.storeRebuilt)
     case UInt32(AnyoneWorkspaceDaemonDisconnected.rawValue):
       copied = .diagnostic(.daemonDisconnected)
+    case UInt32(AnyoneWorkspaceNotification.rawValue):
+      guard borrowed.has_uuid, let title = copy(borrowed.notification_title),
+        let body = copy(borrowed.notification_body)
+      else { return }
+      copied = .notification(
+        WorkspaceNotification(session: UUID(uuid: borrowed.uuid.bytes), title: title, body: body))
     default: return
     }
     if case .result = copied {
@@ -149,7 +164,9 @@ final class WorkspaceHandle: @unchecked Sendable {
     raw = handle
   }
 
-  fileprivate func enqueue(_ command: WorkspaceRuntime.Command) -> (UInt32, UInt64) {
+  fileprivate func enqueue(_ command: WorkspaceRuntime.Command, eventTime: UInt64 = 0) -> (
+    UInt32, UInt64
+  ) {
     var request: UInt64 = 0
     func uuid(_ id: UUID) -> AnyoneUuid { AnyoneUuid(bytes: id.uuid) }
     let status =
@@ -161,13 +178,15 @@ final class WorkspaceHandle: @unchecked Sendable {
         withTerminalText(cwd ?? "") {
           anyone_workspace_create_session(raw, project, $0, profile, &request)
         }
-      case .focus(let id): anyone_workspace_focus(raw, uuid(id), &request)
+      case .focus(let id): anyone_workspace_focus_at(raw, uuid(id), eventTime, &request)
+      case .confirmRecovery(let id): anyone_workspace_confirm_recovery(raw, uuid(id), &request)
       case .setVisible(let id, let visible):
         anyone_workspace_set_visible(raw, uuid(id), visible, &request)
       case .closeSession(let id): anyone_workspace_close_session(raw, uuid(id), &request)
       case .renameSession(let id, let title):
         withTerminalText(title) { anyone_workspace_rename_session(raw, uuid(id), $0, &request) }
-      case .setAppActive(let active): anyone_workspace_set_app_active(raw, active, &request)
+      case .setAppActive(let active):
+        anyone_workspace_set_app_active_at(raw, active, eventTime, &request)
       }
     return (status, request)
   }
@@ -185,6 +204,7 @@ final class WorkspaceRuntime {
     case removeProject(Int64)
     case createSession(projectID: Int64, cwd: String? = nil, profileID: Int64)
     case focus(UUID)
+    case confirmRecovery(UUID)
     case setVisible(UUID, Bool)
     case closeSession(UUID)
     case renameSession(UUID, String)
@@ -204,15 +224,18 @@ final class WorkspaceRuntime {
   private(set) var daemonIncompatible = false
   var onDaemonCompatibilityChanged: (() -> Void)?
   var onDiagnostic: ((WorkspaceDiagnostic) -> Void)?
+  var onNotification: ((WorkspaceNotification) -> Void)?
 
   private init() {}
 
   static func open(
     home: URL? = nil, daemonURL: URL? = nil, refreshEnvironment: Bool = true,
-    onDiagnostic: ((WorkspaceDiagnostic) -> Void)? = nil
+    onDiagnostic: ((WorkspaceDiagnostic) -> Void)? = nil,
+    onNotification: ((WorkspaceNotification) -> Void)? = nil
   ) async throws(WorkspaceError) -> WorkspaceRuntime {
     let workspace = WorkspaceRuntime()
     workspace.onDiagnostic = onDiagnostic
+    workspace.onNotification = onNotification
     let io = TerminalEvents(
       dirty: { [weak workspace] in workspace?.receiveTerminalEvent(.dirty) },
       mouseMode: { [weak workspace] id, mode in
@@ -253,21 +276,38 @@ final class WorkspaceRuntime {
       completion?(.failure(.stopped))
       return
     }
+    switch command {
+    case .focus, .setAppActive:
+      // The FFI call only enqueues. Post these events before IO can deliver
+      // later activity with a timestamp between the UI event and enqueue.
+      let (status, request) = handle.enqueue(command, eventTime: anyone_workspace_event_time())
+      if let completion { register(status, request, completion) }
+      return
+    default: break
+    }
     commands.async { [weak self] in
       let (status, request) = handle.enqueue(command)
       if let completion {
         DispatchQueue.main.async {
-          guard let self, self.handle != nil else {
-            completion(.failure(.stopped))
-            return
-          }
-          if status == AnyoneOk.rawValue {
-            self.pending[request] = completion
+          if let self {
+            self.register(status, request, completion)
           } else {
-            completion(.failure(WorkspaceError(status: status)))
+            completion(.failure(.stopped))
           }
         }
       }
+    }
+  }
+
+  private func register(_ status: UInt32, _ request: UInt64, _ completion: @escaping Completion) {
+    guard handle != nil else {
+      completion(.failure(.stopped))
+      return
+    }
+    if status == AnyoneOk.rawValue {
+      pending[request] = completion
+    } else {
+      completion(.failure(WorkspaceError(status: status)))
     }
   }
 
@@ -281,6 +321,7 @@ final class WorkspaceRuntime {
     onDaemonCompatibilityChanged = nil
     observers.removeAll()
     onDiagnostic = nil
+    onNotification = nil
     let cancelled = pending
     pending.removeAll()
     for completion in cancelled.values { completion(.failure(.stopped)) }
@@ -329,6 +370,7 @@ final class WorkspaceRuntime {
       for observer in observers.values { observer(snapshot) }
     case .result(let id, let outcome): pending.removeValue(forKey: id)?(outcome)
     case .diagnostic(let diagnostic): onDiagnostic?(diagnostic)
+    case .notification(let notification): onNotification?(notification)
     }
   }
 }

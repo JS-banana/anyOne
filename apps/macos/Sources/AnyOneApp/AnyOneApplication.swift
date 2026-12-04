@@ -83,6 +83,9 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private var openingWorkspace: Task<Void, Never>?
   private var welcomeObserver: UUID?
   private var terminating = false
+  private var notifications: WorkspaceNotifications?
+  private var notificationSelection: UUID?
+  private let sleepAssertion = WorkspaceSleepAssertion()
   private var state = WelcomeState()
   private var displayLink: CADisplayLink?
   private var submittedAt: CFTimeInterval = 0
@@ -106,7 +109,14 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     main.window.animationBehavior = .none
     main.window.center()
     // Don't order or activate a second normal window while checking the lock.
-    if case .window = mode { return }
+    if case .window = mode {
+      notifications = WorkspaceNotifications { [weak self] id in
+        guard let self, !self.terminating else { return }
+        self.notificationSelection = id
+        self.selectNotifiedSession()
+      }
+      return
+    }
     showWindow()
     if case .report = mode {
       submittedAt = CACurrentMediaTime()
@@ -178,13 +188,17 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   private func openWorkspace() async {
     do {
-      let workspace = try await WorkspaceRuntime.open()
+      let workspace = try await WorkspaceRuntime.open(onNotification: { [weak self] notification in
+        if let self, !self.terminating { self.notifications?.deliver(notification) }
+      })
       self.workspace = workspace
       let preferences = await onUtility { SidebarPreferences.load() }
       openingWorkspace = nil
       guard !terminating else { return }
       mainWindow?.setSidebarPreferences(preferences, persist: true)
       mainWindow?.connect(workspace)
+      _ = workspace.observe { [weak self] snapshot in self?.updateSystemIntegration(snapshot) }
+      if let snapshot = workspace.snapshot { updateSystemIntegration(snapshot) }
       showWindow()
       NSApp.activate()
       installMenu()
@@ -220,6 +234,27 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         exit(EXIT_FAILURE)
       }
     }
+  }
+
+  private func updateSystemIntegration(_ snapshot: WorkspaceSnapshot) {
+    guard !terminating else { return }
+    sleepAssertion.update(snapshot.preventSleep)
+    if notificationSelection != nil {
+      // The window and the system integration receive the same snapshot.
+      Task { selectNotifiedSession() }
+    }
+  }
+
+  private func selectNotifiedSession() {
+    guard !terminating, let id = notificationSelection, let snapshot = mainWindow?.snapshotValue
+    else { return }
+    notificationSelection = nil
+    if let session = snapshot.sessions.first(where: { $0.id == id }) {
+      mainWindow?.revealProject(session.projectID)
+      mainWindow?.selectSession(id)
+    }
+    showWindow()
+    NSApp.activate()
   }
 
   private func loadWorkspaceWelcome(_ workspace: WorkspaceRuntime) async {
@@ -263,6 +298,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
     guard !terminating else { return .terminateLater }
     terminating = true
+    sleepAssertion.update(false)
     Task {
       await openingWorkspace?.value
       await mainWindow?.stop()

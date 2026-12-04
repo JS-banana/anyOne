@@ -363,7 +363,7 @@ fn workspace_abi_snapshots_commands_and_borrowed_terminal() {
         let uuid = uuid.unwrap();
         let s =
             client.snapshot(|s| s.active && s.sessions.iter().any(|s| s.id == uuid && s.core != 0));
-        assert_eq!(s.running, 1);
+        assert_eq!(s.running, 0);
         let row = &s.sessions[0];
         let core = row.core;
         assert_eq!(row.profile, profile);
@@ -453,9 +453,8 @@ fn workspace_abi_snapshots_commands_and_borrowed_terminal() {
         client.close();
         drop(client);
         let mut reopened = Client::open(home).unwrap();
-        let restored = reopened.snapshot(|s| s.running == 1);
+        let restored = reopened.snapshot(|s| s.sessions.iter().any(|row| row.core != 0));
         assert_eq!(restored.sessions[0].id, uuid);
-        assert_eq!(restored.sessions[0].core, 0);
         reopened.command(|ws, out| anyone_workspace_focus(ws, uuid, out));
         let attached = reopened.snapshot(|s| s.sessions[0].core != 0);
         assert_eq!(attached.sessions[0].strings[4].as_deref(), Some(""));

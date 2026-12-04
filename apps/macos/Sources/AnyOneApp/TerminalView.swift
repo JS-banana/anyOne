@@ -246,7 +246,7 @@ final class TerminalView: NSView {
 
   /// Select a workspace session. Focus requests attachment; do not bind until
   /// a snapshot supplies a core ID. This view owns the one visible terminal.
-  func bind(to uuid: UUID?) {
+  func bind(to uuid: UUID?, confirmRecovery: Bool = false) {
     guard let workspace, !stopped, !failed else { return }
     if workspaceSelection != uuid {
       selectedSnapshotCoreID = nil
@@ -260,7 +260,8 @@ final class TerminalView: NSView {
     let attempt = focusRevision
     updateWorkspaceBinding()
     guard let uuid else { return }
-    workspace.submit(.focus(uuid)) { [weak self] result in
+    workspace.submit(confirmRecovery ? .confirmRecovery(uuid) : .focus(uuid)) {
+      [weak self] result in
       guard let self, !self.stopped, !self.failed,
         attempt == self.focusRevision, uuid == self.workspaceSelection,
         case .failure(let error) = result
@@ -276,9 +277,11 @@ final class TerminalView: NSView {
 
   private static func focusErrorMessage(_ error: WorkspaceError) -> String {
     switch error.status {
-    case AnyoneNeedsRecovery.rawValue: "会话处于休眠，暂不能恢复"
     case AnyoneWorkspaceNotFound.rawValue, AnyoneUnknownSession.rawValue: "会话不存在或已关闭"
-    case AnyoneWorkspaceDetached.rawValue, AnyoneDaemonIncompatible.rawValue: error.message
+    case AnyoneWorkspaceDetached.rawValue, AnyoneDaemonIncompatible.rawValue,
+      AnyoneOldProcessRunning.rawValue, AnyoneOldProcessUnavailable.rawValue,
+      AnyoneRecoveryCwdUnavailable.rawValue:
+      error.message
     default: "无法打开会话（状态码 \(error.status)）"
     }
   }
@@ -289,7 +292,7 @@ final class TerminalView: NSView {
     let previousCoreID = selectedSnapshotCoreID
     selectedSnapshotCoreID = session?.coreID
     // A transport failure can remove the ID before its IO notice reaches the view.
-    if let session, session.lifecycle == AnyoneLive.rawValue, !session.displaced,
+    if let session, WorkspacePresentation.isLive(session), !session.displaced,
       previousCoreID != nil, session.coreID == nil
     {
       showNotice(.disconnected)

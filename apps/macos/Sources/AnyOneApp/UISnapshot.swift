@@ -12,6 +12,11 @@ struct UISnapshot: Sendable {
       output.deletingPathExtension().lastPathComponent + "-empty.png")
   }
 
+  var recoveryOutput: URL {
+    output.deletingLastPathComponent().appendingPathComponent(
+      output.deletingPathExtension().lastPathComponent + "-recovery.png")
+  }
+
   private enum Failure: Error {
     case terminal, window, write
   }
@@ -26,7 +31,8 @@ struct UISnapshot: Sendable {
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let populated = Self.example(at: now)
     let empty = WorkspaceSnapshot(
-      projects: [], profiles: [], sessions: [], runningCount: 0, focused: nil, appActive: false,
+      projects: [], profiles: [], sessions: [], runningCount: 0, preventSleep: false,
+      focused: nil, appActive: false,
       environmentRefresh: nil)
 
     let main = MainWindow(size: size)
@@ -34,6 +40,12 @@ struct UISnapshot: Sendable {
     main.showSnapshot(
       populated, selected: populated.focused, collapsed: [3], now: now,
       preview: SnapshotTerminal(image: terminal))
+
+    let recovery = MainWindow(size: size)
+    recovery.setVersion(version)
+    recovery.showSnapshot(
+      populated, selected: populated.sessions.first { $0.recoveryConfirmation }?.id,
+      collapsed: [3], now: now, preview: nil)
 
     let welcome = MainWindow(size: size)
     welcome.setVersion(version)
@@ -50,13 +62,16 @@ struct UISnapshot: Sendable {
         ]))
     welcome.update(welcomeState)
 
-    guard let mainPNG = main.snapshotPNG(), let emptyPNG = welcome.snapshotPNG() else {
+    guard let mainPNG = main.snapshotPNG(), let emptyPNG = welcome.snapshotPNG(),
+      let recoveryPNG = recovery.snapshotPNG()
+    else {
       throw Failure.window
     }
     let written = await onUtility {
       do {
         try mainPNG.write(to: output, options: .atomic)
         try emptyPNG.write(to: emptyOutput, options: .atomic)
+        try recoveryPNG.write(to: recoveryOutput, options: .atomic)
         return true
       } catch {
         return false
@@ -86,31 +101,40 @@ struct UISnapshot: Sendable {
     ]
     func session(
       _ project: Int, _ agent: String, _ title: String?, _ lifecycle: UInt32,
-      age: TimeInterval, model: String? = nil, effort: String? = nil, exitCode: Int32? = nil
+      age: TimeInterval, model: String? = nil, effort: String? = nil, exitCode: Int32? = nil,
+      unread: Bool = false, recoveryConfirmation: Bool = false
     ) -> WorkspaceSnapshot.Session {
       WorkspaceSnapshot.Session(
         id: UUID(), projectID: projects[project].id, cwd: projects[project].root,
         agentKind: agent, profileID: nil, model: model, effort: effort,
-        optionAsAlt: AnyoneAltBoth.rawValue, title: title, lifecycle: lifecycle, coreID: nil,
-        exitCode: exitCode, exitSignal: nil, lastError: nil, visible: false, displaced: false,
+        optionAsAlt: AnyoneAltBoth.rawValue, title: title, lifecycle: lifecycle, unread: unread,
+        coreID: nil,
+        exitCode: exitCode, exitSignal: nil,
+        lastError: recoveryConfirmation ? "无法确认上次启动的进程已经退出" : nil,
+        recoveryConfirmation: recoveryConfirmation, visible: false, displaced: false,
         createdAt: now.addingTimeInterval(-3 * 86_400), lastActiveAt: now.addingTimeInterval(-age))
     }
     let sessions = [
       session(0, "claude", nil, AnyoneStarting.rawValue, age: 4),
       session(
-        0, "agy", "检查会话切换后的输入焦点", AnyoneLive.rawValue, age: 185,
+        0, "agy", "检查会话切换后的输入焦点", AnyoneRunning.rawValue, age: 185,
         model: "gemini-4-neon-xhigh", effort: "xhigh"),
       session(
         0, "codex", "Review workspace startup behavior and session identity after a daemon restart",
-        AnyoneLive.rawValue, age: 55_000, model: "gpt-6.2-sol", effort: "high"),
+        AnyoneReady.rawValue, age: 55_000, model: "gpt-6.2-sol", effort: "high", unread: true),
+      session(0, "claude", "检查测试权限", AnyoneWaitingPermission.rawValue, age: 120, unread: true),
       session(0, "shell", nil, AnyoneExited.rawValue, age: 178_000, exitCode: 0),
       session(
-        1, "pi", "回看动画帧率", AnyoneDormant.rawValue, age: 63, model: "openai-codex/gpt-6.2-sol"),
+        1, "pi", "回看动画帧率", AnyoneDormant.rawValue, age: 63, model: "openai-codex/gpt-6.2-sol",
+        recoveryConfirmation: true),
+      session(1, "pi", "选择输入方式", AnyoneWaitingQuestion.rawValue, age: 20),
+      session(1, "agy", "检查账户", AnyoneWaitingAuth.rawValue, age: 22, unread: true),
+      session(1, "shell", "构建", AnyoneError.rawValue, age: 5, exitCode: 1),
       session(1, "codex", "检查渲染夹具", AnyoneClosing.rawValue, age: 25, model: "gpt-6.2-sol"),
-      session(2, "shell", "构建", AnyoneExited.rawValue, age: 5, exitCode: 1),
+      session(2, "shell", "终端", AnyoneReady.rawValue, age: 600),
     ]
     return WorkspaceSnapshot(
-      projects: projects, profiles: [], sessions: sessions, runningCount: 2,
+      projects: projects, profiles: [], sessions: sessions, runningCount: 1, preventSleep: true,
       focused: sessions[1].id,
       appActive: false, environmentRefresh: nil)
   }

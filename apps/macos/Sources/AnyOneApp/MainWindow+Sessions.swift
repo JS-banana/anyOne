@@ -1,8 +1,15 @@
 import AppKit
+import CAnyoneCore
 
 extension MainWindow {
   @objc func closeSelectedSession(_ sender: Any?) {
     if let selection { closeSession(selection) }
+  }
+
+  @objc func recoverSelectedSession(_ sender: Any?) {
+    if let selection, selectedSession?.lifecycle == AnyoneDormant.rawValue {
+      selectSession(selection, confirmRecovery: selectedSession?.recoveryConfirmation == true)
+    }
   }
 
   func closeSession(_ id: UUID) {
@@ -17,7 +24,7 @@ extension MainWindow {
         }
       }
     }
-    if WorkspacePresentation.confirmClose(session.lifecycle) {
+    if WorkspacePresentation.isLive(session) {
       let alert = NSAlert()
       alert.messageText = "关闭「\(WorkspacePresentation.title(session))」？"
       alert.informativeText =

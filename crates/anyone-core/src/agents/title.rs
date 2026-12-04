@@ -208,7 +208,7 @@ fn starts_with_any(text: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|prefix| text.starts_with(prefix))
 }
 
-fn cleaned_title(text: &str) -> Option<String> {
+pub(crate) fn cleaned_title(text: &str) -> Option<String> {
     let mut cleaned = String::new();
     let mut space = false;
     for c in text.chars() {
