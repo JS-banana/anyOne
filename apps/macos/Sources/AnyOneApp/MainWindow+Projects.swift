@@ -27,11 +27,30 @@ extension MainWindow {
   }
 
   func removeProject(_ id: Int64) {
-    workspace?.submit(.removeProject(id)) { [weak self] result in
-      if case .failure(let error) = result {
-        self?.showCommandError("无法移除项目", error.message)
+    guard let workspace, window.attachedSheet == nil,
+      let project = snapshotValue?.projects.first(where: { $0.id == id })
+    else { return }
+    let alert = Self.projectRemovalAlert(project.name)
+    alert.beginSheetModal(for: window) { [weak self] response in
+      guard response == .alertSecondButtonReturn else { return }
+      workspace.submit(.removeProject(id)) { [weak self] result in
+        if case .failure(let error) = result {
+          self?.showCommandError("无法移除项目", error.message)
+        }
       }
     }
+  }
+
+  static func projectRemovalAlert(_ name: String) -> NSAlert {
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = "移除「\(name)」？"
+    alert.informativeText = "移除会清除该项目的会话记录和保留的终端画面。"
+    let cancel = alert.addButton(withTitle: "取消")
+    cancel.keyEquivalent = "\r"
+    let remove = alert.addButton(withTitle: "移除")
+    remove.hasDestructiveAction = true
+    return alert
   }
 
   func projectPlus(_ id: Int64) {

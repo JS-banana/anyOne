@@ -135,6 +135,18 @@ struct WorkspacePresentationTests {
     #expect(WorkspaceShortcut.action(key: "w", modifiers: [.command, .option]) == nil)
   }
 
+  @Test @MainActor func projectRemovalWarnsAboutHistoryAndDefaultsToCancel() {
+    _ = NSApplication.shared
+    let alert = MainWindow.projectRemovalAlert("项目")
+    #expect(alert.messageText == "移除「项目」？")
+    #expect(alert.informativeText.contains("会话记录"))
+    #expect(alert.informativeText.contains("保留的终端画面"))
+    #expect(alert.buttons.first?.title == "取消")
+    #expect(alert.buttons.first?.keyEquivalent == "\r")
+    #expect(alert.buttons.last?.hasDestructiveAction == true)
+    #expect(alert.buttons.last?.keyEquivalent != "\r")
+  }
+
   @Test func alternateDirectoryMustResolveInsideTheProject() throws {
     let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     let root = base.appending(path: "project")
