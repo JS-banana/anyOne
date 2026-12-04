@@ -1,7 +1,9 @@
 mod effects;
+mod formatter;
 pub(crate) mod input;
 pub(crate) mod pointer;
 mod render;
+mod restore;
 mod selection;
 
 pub(crate) use effects::Effects;
@@ -14,6 +16,7 @@ pub use render::{
     AnyoneMissingGlyph, AnyoneRenderCell, AnyoneRenderCursor, AnyoneRenderResult,
 };
 pub(crate) use render::{Atlas, HOLD_LIMIT};
+pub(crate) use restore::RestoreError;
 pub(crate) use selection::SelectionError;
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
@@ -53,6 +56,7 @@ struct Point {
     value: PointValue,
 }
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct GridRef {
     node: Handle,
@@ -279,12 +283,13 @@ impl Terminal {
     }
 
     fn grid_ref(&self, x: u16, y: u32) -> Option<GridRef> {
+        self.grid_ref_at(VIEWPORT, x, y)
+    }
+
+    fn grid_ref_at(&self, tag: c_int, x: u16, y: u32) -> Option<GridRef> {
         let mut value = PointValue { padding: [0; 2] };
         value.coordinate = Coordinate { x, y };
-        let point = Point {
-            tag: VIEWPORT,
-            value,
-        };
+        let point = Point { tag, value };
         let mut reference = GridRef {
             node: ptr::null_mut(),
             x: 0,

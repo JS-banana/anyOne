@@ -15,9 +15,9 @@ pub(crate) enum PasteError {
 }
 
 #[repr(C)]
-struct ModeConfig {
-    mode: u16,
-    value: bool,
+pub(super) struct ModeConfig {
+    pub(super) mode: u16,
+    pub(super) value: bool,
 }
 
 #[repr(C)]

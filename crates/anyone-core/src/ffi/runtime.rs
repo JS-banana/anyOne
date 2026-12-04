@@ -6,6 +6,13 @@ use std::{ffi::c_void, ptr};
 /// Opaque runtime. Only use a live handle returned by anyone_runtime_new.
 pub struct AnyoneRuntime(pub(super) io::Runtime);
 
+#[cfg(test)]
+impl AnyoneRuntime {
+    pub(crate) fn from_test_runtime(runtime: io::Runtime) -> Self {
+        Self(runtime)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum AnyoneEventKind {

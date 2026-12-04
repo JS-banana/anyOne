@@ -134,7 +134,7 @@ impl RealDaemon {
         self.peer().unwrap().1
     }
 
-    fn peer(&self) -> Option<(UnixStream, i32)> {
+    pub(super) fn peer(&self) -> Option<(UnixStream, i32)> {
         let mut socket = UnixStream::connect(self.home().join("run/anyoned.sock")).ok()?;
         let timeout = Some(Duration::from_millis(250));
         socket.set_read_timeout(timeout).ok()?;

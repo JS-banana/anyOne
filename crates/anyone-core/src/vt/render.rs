@@ -293,8 +293,40 @@ struct FrameKey {
     generation: u64,
 }
 
+struct RenderState(Handle);
+
+impl RenderState {
+    fn new(allocator: *const c_void) -> Result<Self> {
+        let mut state = Self(ptr::null_mut());
+        // SAFETY: the allocator is NULL or the static test allocator; the output is exclusive.
+        check(unsafe { ghostty_render_state_new(allocator, &mut state.0) })?;
+        Ok(state)
+    }
+
+    fn cursor(&mut self, terminal: Handle) -> Result<(c_int, bool)> {
+        let mut style = 0i32;
+        let mut blinking = false;
+        // SAFETY: both handles are live and exclusive under the session lock.
+        // VISUAL_STYLE (10) and BLINKING (12) write a C enum and bool.
+        unsafe {
+            check(ghostty_render_state_begin_update(self.0, terminal))?;
+            check(ghostty_render_state_end_update(self.0))?;
+            check(ghostty_render_state_get(self.0, 10, output(&mut style)))?;
+            check(ghostty_render_state_get(self.0, 12, output(&mut blinking)))?;
+        }
+        Ok((style, blinking))
+    }
+}
+
+impl Drop for RenderState {
+    fn drop(&mut self) {
+        // SAFETY: exclusively owned; the destructor permits NULL.
+        unsafe { ghostty_render_state_free(self.0) };
+    }
+}
+
 pub(super) struct Render {
-    state: Handle,
+    state: RenderState,
     rows: Handle,
     cells: Handle,
     cache: Vec<AnyoneRenderCell>,
@@ -305,8 +337,12 @@ pub(super) struct Render {
 
 impl Render {
     fn new() -> Result<Self> {
+        #[cfg(not(test))]
+        let allocator = ptr::null();
+        #[cfg(test)]
+        let allocator = tests::allocator();
         let mut render = Self {
-            state: ptr::null_mut(),
+            state: RenderState::new(allocator)?,
             rows: ptr::null_mut(),
             cells: ptr::null_mut(),
             cache: Vec::new(),
@@ -314,14 +350,9 @@ impl Render {
             last: None,
             glyphs: Arc::default(),
         };
-        #[cfg(not(test))]
-        let allocator = ptr::null();
-        #[cfg(test)]
-        let allocator = tests::allocator();
         // SAFETY: outputs are exclusive; the allocator is NULL (default)
         // or an immutable static vtable for allocation-counting tests.
         unsafe {
-            check(ghostty_render_state_new(allocator, &mut render.state))?;
             check(ghostty_render_state_row_iterator_new(
                 allocator,
                 &mut render.rows,
@@ -351,7 +382,7 @@ impl Render {
         // Take the last key before touching the engine. If any step fails, the
         // next call rebuilds every row (begin_update consumes terminal dirt).
         let last = self.last.take();
-        let state = self.state;
+        let state = self.state.0;
         let mut dirty = 0i32;
         let mut cursor = Cursor {
             size: size_of::<Cursor>(),
@@ -523,7 +554,6 @@ impl Drop for Render {
         unsafe {
             ghostty_render_state_row_cells_free(self.cells);
             ghostty_render_state_row_iterator_free(self.rows);
-            ghostty_render_state_free(self.state);
         }
     }
 }
@@ -621,6 +651,25 @@ unsafe fn read_cell(
 }
 
 impl Terminal {
+    pub(super) fn restore_cursor(&mut self) -> Result<(c_int, bool)> {
+        let terminal = self.handle.as_ptr();
+        if let Some(render) = &mut self.render {
+            // Begin consumes terminal dirt. Leave it on the existing state
+            // for the renderer, without calling clean.
+            let cursor = render.state.cursor(terminal);
+            if cursor.is_err() {
+                render.last = None; // Force a full rebuild if the update consumed dirt before failing.
+            }
+            cursor
+        } else {
+            // No frame has been rendered. The first frame creates a fresh
+            // Render with last == None and rebuilds every row even though
+            // this temporary state consumes terminal dirt. Keep no grid or
+            // iterator allocations resident for sessions never rendered.
+            RenderState::new(ptr::null())?.cursor(terminal)
+        }
+    }
+
     pub(crate) fn render_frame(
         &mut self,
         atlas: &mut Atlas,
