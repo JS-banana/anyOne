@@ -713,6 +713,22 @@ AnyoneStatus anyone_workspace_create_session(const AnyoneWorkspace *ws,
 AnyoneStatus anyone_workspace_focus(const AnyoneWorkspace *ws, AnyoneUuid uuid, uint64_t *request);
 
 /**
+ * Capture an event time in the same monotonic clock as PTY reports, in ns.
+ */
+uint64_t anyone_workspace_event_time(void);
+
+/**
+ * Queues focus with a timestamp from anyone_workspace_event_time.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_focus_at(const AnyoneWorkspace *ws,
+                                       AnyoneUuid uuid,
+                                       uint64_t event_time,
+                                       uint64_t *request);
+
+/**
  * Confirms the displayed recovery prompt for the currently focused session.
  *
  * # Safety
@@ -763,6 +779,17 @@ AnyoneStatus anyone_workspace_rename_session(const AnyoneWorkspace *ws,
 AnyoneStatus anyone_workspace_set_app_active(const AnyoneWorkspace *ws,
                                              bool active,
                                              uint64_t *request);
+
+/**
+ * Queues foreground/background state with a timestamp from anyone_workspace_event_time.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_app_active_at(const AnyoneWorkspace *ws,
+                                                bool active,
+                                                uint64_t event_time,
+                                                uint64_t *request);
 
 /**
  * Statically borrowed UTF-8; do not free.

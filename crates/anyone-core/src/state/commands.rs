@@ -105,7 +105,11 @@ impl Workspace {
     }
 
     pub fn focus(&self, uuid: Uuid) -> Result<CommandId, Error> {
-        self.submit(Action::Focus(uuid, Instant::now()))
+        self.focus_at(uuid, Instant::now())
+    }
+
+    pub(crate) fn focus_at(&self, uuid: Uuid, at: Instant) -> Result<CommandId, Error> {
+        self.submit(Action::Focus(uuid, at))
     }
 
     pub fn confirm_recovery(&self, uuid: Uuid) -> Result<CommandId, Error> {
@@ -125,7 +129,11 @@ impl Workspace {
     }
 
     pub fn set_app_active(&self, active: bool) -> Result<CommandId, Error> {
-        self.submit(Action::SetAppActive(active, Instant::now()))
+        self.set_app_active_at(active, Instant::now())
+    }
+
+    pub(crate) fn set_app_active_at(&self, active: bool, at: Instant) -> Result<CommandId, Error> {
+        self.submit(Action::SetAppActive(active, at))
     }
 }
 

@@ -32,6 +32,71 @@ struct PTYSessionTests {
     try await Task.detached { try Self.roundTrip() }.value
   }
 
+  @Test @MainActor func reopenedWorkspaceReceivesFirstNotificationWhilePreferencesLoad()
+    async throws
+  {
+    try await withDaemonHome { home in
+      let setup = await onUtility {
+        Result {
+          let (daemon, project, _) = try Self.workspaceFixtures(in: home)
+          _ = try Self.makeExecutable(
+            #"""
+            #!/bin/sh
+            IFS= read -r input
+            printf '\033]777;notify;Fixture;First live message\007'
+            IFS= read -r finish
+            """#, in: home, name: "fake-shell")
+          return (daemon, project)
+        }
+      }
+      let (daemon, project) = try setup.get()
+      let initial = try await WorkspaceRuntime.open(
+        home: home, daemonURL: daemon, refreshEnvironment: false)
+      let added = try await submit(.addProject(project.path), to: initial)
+      guard case .project(let projectID) = added else { throw WorkspaceTestError.unexpectedOutcome }
+      let profile = try #require(initial.snapshot?.profiles.first { $0.agentKind == "shell" })
+      let launched = try await submit(
+        .createSession(projectID: projectID, profileID: profile.id), to: initial)
+      guard case .session(let id) = launched else { throw WorkspaceTestError.unexpectedOutcome }
+      await initial.shutdown()
+
+      var received: [WorkspaceNotification] = []
+      let reopened = try await WorkspaceRuntime.open(
+        home: home, daemonURL: daemon, refreshEnvironment: false,
+        onNotification: { received.append($0) })
+      let releasePreferences = DispatchSemaphore(value: 0)
+      var loaded = false
+      let preferences = Task { @MainActor in
+        _ = await onUtility {
+          _ = releasePreferences.wait(timeout: .now() + 8)
+          return SidebarPreferences()
+        }
+        loaded = true
+      }
+      do {
+        try await until { reopened.snapshot?.sessions.first { $0.id == id }?.coreID != nil }
+        let coreID = try #require(reopened.snapshot?.sessions.first { $0.id == id }?.coreID)
+        let runtime = try #require(reopened.terminalRuntime)
+        let status = Array("prompt\n".utf8).withUnsafeBufferPointer {
+          anyone_session_write(runtime.raw, coreID, $0.baseAddress, $0.count)
+        }
+        #expect(status == AnyoneOk.rawValue)
+        try await until { !received.isEmpty }
+        #expect(!loaded)
+        #expect(received.count == 1 && received.first?.session == id)
+        #expect(received.first?.body == "First live message")
+      } catch {
+        releasePreferences.signal()
+        await preferences.value
+        await reopened.shutdown()
+        throw error
+      }
+      releasePreferences.signal()
+      await preferences.value
+      await reopened.shutdown()
+    }
+  }
+
   @Test @MainActor func atlasLimitShowsErrorAndClosesTheLiveProcess() async throws {
     try await withDaemonHome { home in
       let executable = try await Task.detached { try Self.recordingExecutable(in: home) }.value

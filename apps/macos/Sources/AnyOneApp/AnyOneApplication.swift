@@ -188,16 +188,15 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   private func openWorkspace() async {
     do {
-      let workspace = try await WorkspaceRuntime.open()
+      let workspace = try await WorkspaceRuntime.open(onNotification: { [weak self] notification in
+        if let self, !self.terminating { self.notifications?.deliver(notification) }
+      })
       self.workspace = workspace
       let preferences = await onUtility { SidebarPreferences.load() }
       openingWorkspace = nil
       guard !terminating else { return }
       mainWindow?.setSidebarPreferences(preferences, persist: true)
       mainWindow?.connect(workspace)
-      workspace.onNotification = { [weak self] notification in
-        if let self, !self.terminating { self.notifications?.deliver(notification) }
-      }
       _ = workspace.observe { [weak self] snapshot in self?.updateSystemIntegration(snapshot) }
       if let snapshot = workspace.snapshot { updateSystemIntegration(snapshot) }
       showWindow()

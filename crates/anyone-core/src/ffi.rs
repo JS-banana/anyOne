@@ -424,6 +424,47 @@ pub unsafe extern "C" fn anyone_workspace_focus(
     unsafe { workspace::submit(ws, request, |ws| ws.focus(uuid.into())) }
 }
 
+fn workspace_clock_origin() -> std::time::Instant {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *ORIGIN.get_or_init(std::time::Instant::now)
+}
+
+fn workspace_event_time(nanos: u64) -> Result<std::time::Instant, crate::state::Error> {
+    workspace_clock_origin()
+        .checked_add(std::time::Duration::from_nanos(nanos))
+        .filter(|at| *at <= std::time::Instant::now())
+        .ok_or(crate::state::Error::Invalid)
+}
+
+/// Capture an event time in the same monotonic clock as PTY reports, in ns.
+#[unsafe(no_mangle)]
+pub extern "C" fn anyone_workspace_event_time() -> u64 {
+    workspace_clock_origin()
+        .elapsed()
+        .as_nanos()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+/// Queues focus with a timestamp from anyone_workspace_event_time.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_focus_at(
+    ws: *const AnyoneWorkspace,
+    uuid: AnyoneUuid,
+    event_time: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.focus_at(uuid.into(), workspace_event_time(event_time)?)
+        })
+    }
+}
+
 /// Confirms the displayed recovery prompt for the currently focused session.
 ///
 /// # Safety
@@ -498,4 +539,23 @@ pub unsafe extern "C" fn anyone_workspace_set_app_active(
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle and request output for this call.
     unsafe { workspace::submit(ws, request, |ws| ws.set_app_active(active)) }
+}
+
+/// Queues foreground/background state with a timestamp from anyone_workspace_event_time.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_set_app_active_at(
+    ws: *const AnyoneWorkspace,
+    active: bool,
+    event_time: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.set_app_active_at(active, workspace_event_time(event_time)?)
+        })
+    }
 }
