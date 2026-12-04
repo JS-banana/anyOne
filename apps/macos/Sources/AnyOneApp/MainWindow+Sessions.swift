@@ -1,5 +1,4 @@
 import AppKit
-import CAnyoneCore
 
 extension MainWindow {
   @objc func closeSelectedSession(_ sender: Any?) {
@@ -9,7 +8,7 @@ extension MainWindow {
   func closeSession(_ id: UUID) {
     guard let session = snapshotValue?.sessions.first(where: { $0.id == id }),
       let workspace, window.attachedSheet == nil,
-      session.lifecycle != AnyoneClosing.rawValue
+      WorkspacePresentation.canClose(session.lifecycle)
     else { return }
     let close: () -> Void = { [weak self] in
       workspace.submit(.closeSession(id)) { [weak self] result in

@@ -352,11 +352,15 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     appItem.submenu?.addItem(
       withTitle: "退出 anyOne", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     menu.addItem(appItem)
-    let file = NSMenuItem()
-    file.submenu = NSMenu(title: "文件")
-    file.submenu?.addItem(
-      withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-    menu.addItem(file)
+    if let mainWindow, workspace != nil {
+      for item in mainWindow.workspaceMenus() { menu.addItem(item) }
+    } else {
+      let file = NSMenuItem()
+      file.submenu = NSMenu(title: "文件")
+      file.submenu?.addItem(
+        withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+      menu.addItem(file)
+    }
     let edit = NSMenuItem()
     edit.submenu = NSMenu(title: "编辑")
     edit.submenu?.addItem(

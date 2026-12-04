@@ -7,6 +7,7 @@ final class SidebarState {
   var version = ""
   var now = Date()
   var canManage = false
+  var focusRequest = 0
 }
 
 struct WorkspaceSidebar: View {
@@ -19,6 +20,7 @@ struct WorkspaceSidebar: View {
   var renameSession: (UUID) -> Void = { _ in }
   var closeSession: (UUID) -> Void = { _ in }
   @FocusState private var focusedSession: UUID?
+  @FocusState private var addProjectFocused: Bool
 
   var body: some View {
     VStack(spacing: 0) {
@@ -47,6 +49,8 @@ struct WorkspaceSidebar: View {
         Spacer(minLength: 4)
         plus("添加项目", action: addProject)
           .disabled(!state.canManage)
+          .focusable(interactions: .activate)
+          .focused($addProjectFocused)
       }
       .padding(.horizontal, 14)
       .padding(.bottom, 6)
@@ -84,6 +88,16 @@ struct WorkspaceSidebar: View {
       .frame(height: 32)
     }
     .background(Color(red: 0.098, green: 0.103, blue: 0.14))
+    .onChange(of: state.focusRequest) {
+      let visible = state.content.visibleSessions
+      if let selected = state.content.selected, visible.contains(selected) {
+        focusedSession = selected
+      } else if let first = visible.first {
+        focusedSession = first
+      } else if state.canManage {
+        addProjectFocused = true
+      }
+    }
   }
 
   private func projectGroup(_ group: WorkspaceSidebarContent.Group) -> some View {
@@ -178,7 +192,10 @@ struct WorkspaceSidebar: View {
       )
       .overlay(
         RoundedRectangle(cornerRadius: 7)
-          .strokeBorder(selected ? Color(red: 0.39, green: 0.51, blue: 0.69) : .clear)
+          .strokeBorder(
+            focusedSession == row.id
+              ? .accentColor
+              : selected ? Color(red: 0.39, green: 0.51, blue: 0.69) : .clear)
       )
       .contentShape(Rectangle())
     }
@@ -189,12 +206,9 @@ struct WorkspaceSidebar: View {
       selectSession(row.id)
       return .handled
     }
-    .onMoveCommand { direction in
-      switch direction {
-      case .up: focusedSession = adjacent(to: row.id, offset: -1)
-      case .down: focusedSession = adjacent(to: row.id, offset: 1)
-      default: break
-      }
+    .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { press in
+      focusedSession = adjacent(to: row.id, offset: press.key == .upArrow ? -1 : 1)
+      return .handled
     }
     .accessibilityLabel(row.title)
     .accessibilityValue(

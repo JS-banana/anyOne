@@ -3,7 +3,7 @@ import SwiftUI
 
 @MainActor
 final class MainWindow: NSObject, NSWindowDelegate {
-  let window: NSWindow
+  let window: WorkspaceWindow
   private let split = NSSplitViewController()
   private let sidebarState = SidebarState()
   private lazy var sidebarHost = NSHostingController(
@@ -24,12 +24,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var terminalNotice: TerminalNotice?
   private let addButton = NSButton(title: "添加项目", target: nil, action: nil)
   private var savesSidebar = false
+  var visibleSessionIDs: [UUID] { sidebarState.content.visibleSessions }
   private let titleBar = NSHostingView(rootView: WorkspaceTitleBar())
   private let rowLabels: [NSTextField]
   private let status: NSTextField
 
   init(size: NSSize, terminal: TerminalView? = nil) {
-    window = NSWindow(
+    window = WorkspaceWindow(
       contentRect: NSRect(origin: .zero, size: size),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered, defer: false)
@@ -207,6 +208,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func connect(_ workspace: WorkspaceRuntime) {
     self.workspace = workspace
+    window.handleShortcut = { [weak self] action in self?.perform(action) == true }
     sidebarState.canManage = true
     addButton.isHidden = false
     let terminal = TerminalView(workspace: workspace)
@@ -303,7 +305,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
   @objc func toggleSidebar(_ sender: Any?) {
     restoringSidebar = true
     sidebar.isCollapsed.toggle()
-    if !sidebar.isCollapsed { restoreSidebarWidth() }
+    if !sidebar.isCollapsed {
+      restoreSidebarWidth()
+      sidebarState.focusRequest &+= 1
+    }
     restoringSidebar = false
     updateTimeRefresh()
   }

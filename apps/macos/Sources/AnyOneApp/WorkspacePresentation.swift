@@ -22,6 +22,28 @@ struct WorkspaceSessionStatus: Equatable {
 }
 
 enum WorkspacePresentation {
+  static func defaultProfile(
+    for agent: String?, profiles: [WorkspaceSnapshot.Profile]
+  ) -> WorkspaceSnapshot.Profile? {
+    profiles.first { $0.isDefault && $0.agentKind == (agent ?? "claude") }
+  }
+
+  static func numberedSession(_ number: Int, in sessions: [UUID]) -> UUID? {
+    guard (1...9).contains(number), number <= sessions.count else { return nil }
+    return sessions[number - 1]
+  }
+
+  static func cycle(_ sessions: [UUID], from selected: UUID?, by offset: Int) -> UUID? {
+    guard !sessions.isEmpty else { return nil }
+    guard let selected, let index = sessions.firstIndex(of: selected) else {
+      return offset > 0 ? sessions.first : sessions.last
+    }
+    let count = sessions.count
+    return sessions[(index + offset % count + count) % count]
+  }
+
+  static func canClose(_ lifecycle: UInt32) -> Bool { lifecycle != AnyoneClosing.rawValue }
+
   struct Banner: Equatable {
     let text: String
     var canClose = false
