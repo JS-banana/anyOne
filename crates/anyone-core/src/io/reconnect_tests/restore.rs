@@ -108,6 +108,8 @@ fn restore_waits_for_ground_and_times_out_a_synchronized_frame() {
             Arc::new(Mutex::new(Driver::terminal(SIZE).unwrap())),
             SIZE,
         );
+        // A visible session has no competing compression deadline.
+        s.visible = true;
         let effects = s.feed(partial);
         let start = Instant::now();
         s.effects(effects, start, true);
