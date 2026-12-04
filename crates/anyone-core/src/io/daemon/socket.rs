@@ -438,25 +438,44 @@ impl Receive {
 
     fn next(&mut self) -> io::Result<Option<Message>> {
         if self.frame_end == 0 {
-            self.copy(4);
-            let Ok(prefix) = self.frame.as_slice().try_into() else {
-                return Ok(None);
-            };
-            self.frame_end = 4 + protocol::frame_len(prefix)?;
+            if self.frame.is_empty()
+                && let Some(prefix) = self.buf[self.pos..self.end].first_chunk()
+            {
+                let len = 4 + protocol::frame_len(*prefix)?;
+                let end = self.pos + len;
+                if end <= self.end {
+                    // Decode the common case directly from the socket buffer.
+                    let frame = &self.buf[self.pos..end];
+                    self.pos = end;
+                    return Self::decode(frame).map(Some);
+                }
+                self.frame_end = len;
+            } else {
+                self.copy(4);
+                let Ok(prefix) = self.frame.as_slice().try_into() else {
+                    return Ok(None);
+                };
+                self.frame_end = 4 + protocol::frame_len(prefix)?;
+            }
         }
         self.copy(self.frame_end);
         if self.frame.len() != self.frame_end {
             return Ok(None);
         }
-        let message = Message::decode(&self.frame);
-        if bench_stats::ENABLED
-            && let Ok(Message::Output { bytes, .. }) = &message
-        {
-            bench_stats::OUTPUT.record(bytes.len() as isize);
-        }
+        let message = Self::decode(&self.frame);
         self.frame.clear();
         self.frame_end = 0;
         message.map(Some)
+    }
+
+    fn decode(frame: &[u8]) -> io::Result<Message> {
+        let message = Message::decode(frame)?;
+        if bench_stats::ENABLED
+            && let Message::Output { bytes, .. } = &message
+        {
+            bench_stats::OUTPUT.record(bytes.len() as isize);
+        }
+        Ok(message)
     }
 
     fn copy(&mut self, end: usize) {
