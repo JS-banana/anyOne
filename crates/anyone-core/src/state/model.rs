@@ -6,7 +6,7 @@ use super::{
 use anyoned::protocol::Exit;
 use std::{
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub(super) fn uuid_text(uuid: &Uuid) -> &str {
@@ -44,6 +44,7 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn new(uuid: Uuid, row: store::Session) -> Self {
+        let agy_auth_grace = Self::saved_auth_grace(&row);
         Self {
             uuid,
             row,
@@ -52,12 +53,26 @@ impl Session {
             visible: false,
             displaced: false,
             queued_launch: false,
-            agy_auth_grace: None,
+            agy_auth_grace,
             vendor_lookup: metadata::VendorLookup::default(),
             vendor_exit_started_at: None,
             title_scan: crate::agents::TitleScan::default(),
             terminal_title: None,
         }
+    }
+
+    pub(super) fn saved_auth_grace(row: &store::Session) -> Option<Instant> {
+        if row.agent_kind != "agy" || Lifecycle::from_row(row) != Lifecycle::Starting {
+            return None;
+        }
+        let grace = Duration::from_secs(1);
+        let started =
+            UNIX_EPOCH.checked_add(Duration::from_micros(row.pid_started_at?.try_into().ok()?))?;
+        let remaining = started
+            .checked_add(grace)?
+            .duration_since(SystemTime::now())
+            .ok()?;
+        Some(Instant::now() + remaining.min(grace))
     }
 
     pub(super) fn lifecycle(&self) -> Lifecycle {

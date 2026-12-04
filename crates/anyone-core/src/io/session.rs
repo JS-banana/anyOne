@@ -223,6 +223,7 @@ impl Session {
             s.status = status;
         }
         for status in effects.status_changes {
+            s.replay_saw_idle |= !output && status.state == 0;
             // An agy auth report can outlast startup's one-second grace.
             if (status.state, status.kind) != (3, 3)
                 && self
@@ -443,6 +444,7 @@ impl Session {
         self.summary_pending = false;
         self.summary.bells = 0;
         self.summary.status_changes.clear();
+        self.summary.replay_saw_idle = false;
         self.summary.clipboard = None;
         self.summary.notification = None;
         self.final_sent = self.summary.exit.is_some();

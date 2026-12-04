@@ -564,6 +564,7 @@ impl State {
         s.row.last_exit_signal = None;
         s.row.last_error = None;
         s.row.spawn_uncertain = false;
+        s.agy_auth_grace = Session::saved_auth_grace(&s.row);
         self.push.pending = true;
         Ok(())
     }

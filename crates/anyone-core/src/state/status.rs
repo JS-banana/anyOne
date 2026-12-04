@@ -44,6 +44,12 @@ impl Lifecycle {
             "WaitingQuestion" => Self::WaitingInput(WaitingKind::Question),
             "WaitingAuth" => Self::WaitingInput(WaitingKind::Auth),
             "Ready" => Self::Ready,
+            "Exited"
+                if row.last_exit_code.is_some_and(|code| code != 0)
+                    || row.last_exit_signal.is_some() =>
+            {
+                Self::Error
+            }
             "Exited" => Self::Exited,
             "Error" => Self::Error,
             "Closing" => Self::Closing,
@@ -79,6 +85,9 @@ impl State {
             return Ok(());
         }
         let mut lifecycle = s.lifecycle();
+        if summary.replay_baseline && summary.replay_saw_idle {
+            s.agy_auth_grace = None;
+        }
         let mut reason = s.row.last_error.as_deref();
         let mut unread = s.row.unread;
         let mut notifications = Vec::new();
