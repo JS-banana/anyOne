@@ -88,8 +88,12 @@ fn codex_reports_drive_lifecycle_unread_notifications_and_sleep() {
     let mut client = f.open();
     let project = client.project(&f.project);
     let uuid = client.launch(&f.project, project, 2);
-    let (startup, ready) = status_after(&mut client, uuid, 0, Lifecycle::Ready);
-    assert_eq!(ready.title.as_deref(), Some("Terminal prompt"));
+    let (startup, ..) = client.snapshot(|s| {
+        session(s, uuid).is_some_and(|s| {
+            s.lifecycle == Lifecycle::Ready && s.title.as_deref() == Some("Terminal prompt")
+        })
+    });
+    let ready = session(&startup, uuid).unwrap();
     assert!(!ready.unread && !startup.prevent_sleep);
     assert_no_notices(&mut client);
     let id = ready.core_id.unwrap();
