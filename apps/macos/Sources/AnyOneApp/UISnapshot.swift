@@ -45,6 +45,15 @@ struct UISnapshot: Sendable {
     guard let expandedPNG = expanded.snapshotPNG() else { throw Failure.window }
     expanded.showSnapshotLog(for: call, text: Self.stderrText)
 
+    let mixed = MainWindow(size: size)
+    let mixedExample = Self.example(at: now, mixed: true)
+    guard let mixedSession = mixedExample.focused else { throw Failure.window }
+    mixed.setVersion(version)
+    mixed.showSnapshot(
+      mixedExample, selected: mixedSession, collapsed: [3], now: now,
+      expandedSubcalls: [mixedSession],
+      preview: SnapshotTerminal(image: terminal))
+
     let recovery = MainWindow(size: size)
     recovery.setVersion(version)
     recovery.showSnapshot(
@@ -67,7 +76,8 @@ struct UISnapshot: Sendable {
     welcome.update(welcomeState)
 
     guard let mainPNG = main.snapshotPNG(), let emptyPNG = welcome.snapshotPNG(),
-      let recoveryPNG = recovery.snapshotPNG(), let drawerPNG = expanded.snapshotPNG()
+      let recoveryPNG = recovery.snapshotPNG(), let drawerPNG = expanded.snapshotPNG(),
+      let mixedPNG = mixed.snapshotPNG()
     else {
       throw Failure.window
     }
@@ -78,6 +88,7 @@ struct UISnapshot: Sendable {
         try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
         try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
+        try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
         return true
       } catch {
         return false
@@ -110,7 +121,7 @@ struct UISnapshot: Sendable {
     \u{1b}[38;5;111m›\u{1b}[0m \u{1b}[?25l
     """.replacingOccurrences(of: "\n", with: "\r\n").utf8)
 
-  private static func example(at now: Date) -> WorkspaceSnapshot {
+  private static func example(at now: Date, mixed: Bool = false) -> WorkspaceSnapshot {
     let projects: [WorkspaceSnapshot.Project] = [
       .init(id: 1, name: "one-rust", root: "/projects/one-rust"),
       .init(id: 2, name: "js-motion", root: "/projects/js-motion"),
@@ -162,9 +173,12 @@ struct UISnapshot: Sendable {
       .init(
         id: 2, session: parent, pid: 4023, agentKind: "pi", model: "sol", effort: "low",
         cwd: "/projects/one-rust/worktrees/sidebar", startedAt: now.addingTimeInterval(-70),
-        endedAt: nil, cpuNS: 130_000_000, stdinKind: AnyoneSubcallStdinPipeOpen.rawValue,
+        endedAt: mixed ? now.addingTimeInterval(-20) : nil,
+        cpuNS: 130_000_000, stdinKind: AnyoneSubcallStdinPipeOpen.rawValue,
         stdoutPath: "/tmp/sidebar.stdout", stderrPath: nil, resultPath: nil,
-        warning: AnyoneSubcallWarningWaitingStdin.rawValue, warningLine: nil),
+        warning: mixed
+          ? AnyoneSubcallNoWarning.rawValue : AnyoneSubcallWarningWaitingStdin.rawValue,
+        warningLine: nil),
     ]
     return WorkspaceSnapshot(
       projects: projects, profiles: [], sessions: sessions, runningCount: 1, preventSleep: true,

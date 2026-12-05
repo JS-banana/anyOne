@@ -28,7 +28,7 @@ struct UISnapshotTests {
 
     for name in [
       "workspace.png", "workspace-empty.png", "workspace-recovery.png",
-      "workspace-subcalls-expanded.png", "workspace-subcall-log.png",
+      "workspace-subcalls-expanded.png", "workspace-subcall-log.png", "workspace-mixed.png",
     ] {
       let url = temporary.appending(path: name)
       let data = try Data(contentsOf: url)
