@@ -108,6 +108,7 @@ struct Pass {
     started: bool,
     continuation: bool,
     retry_read: bool,
+    waiting_for_title: bool,
     entries: Option<ReadDir>,
     files: VecDeque<String>,
     again: VecDeque<String>,
@@ -123,6 +124,7 @@ pub(super) struct Transcripts {
     save_at: Option<Instant>,
     saved_at: Option<Instant>,
     metadata_dirty: bool,
+    pending_title: Option<String>,
     #[cfg(test)]
     lists: usize,
 }
@@ -175,6 +177,7 @@ impl Transcripts {
             started: false,
             continuation: false,
             retry_read: false,
+            waiting_for_title: false,
             entries: None,
             files: VecDeque::new(),
             again: VecDeque::new(),
@@ -204,7 +207,9 @@ impl Transcripts {
     }
 
     fn dirty(&self) -> bool {
-        self.metadata_dirty || self.files.values().any(|file| file.dirty)
+        self.metadata_dirty
+            || self.pending_title.is_some()
+            || self.files.values().any(|file| file.dirty)
     }
 }
 
@@ -383,7 +388,6 @@ impl State {
                 t.request(Mode::Poll, now);
             }
             let mut force_save = false;
-            let mut title = None;
             if let Some(mut pass) = t.pass.take() {
                 if now >= pass.due {
                     if let (Some(path), Some(kind)) =
@@ -397,7 +401,10 @@ impl State {
                             now,
                             &mut round,
                         );
-                        title = scanned.title;
+                        if let Some(title) = scanned.title {
+                            t.pending_title = Some(title);
+                            force_save = true;
+                        }
                         if let Some(file) = t.files.get(path) {
                             let usage = &file.usage;
                             let context = (usage.context != 0).then_some(usage.context);
@@ -416,7 +423,7 @@ impl State {
                         pass.due = now.max(Instant::now()) + CONTINUE;
                         t.pass = Some(pass);
                     } else {
-                        force_save = (matches!(pass.mode, Mode::Finish | Mode::Exit)
+                        force_save |= (matches!(pass.mode, Mode::Finish | Mode::Exit)
                             && (!pass.continuation || pass.again.is_empty()))
                             || (!live
                                 && !matches!(pass.mode, Mode::Poll | Mode::Title)
@@ -454,15 +461,15 @@ impl State {
                 t.save_at = Some(t.saved_at.unwrap_or(now) + SAVE_INTERVAL);
             }
             if (force_save || t.save_at.is_some_and(|due| now >= due)) && t.dirty() {
-                // Save after the other work has yielded if this slice was full.
-                if Instant::now() >= round.deadline {
+                // If usage has reached EOF while the title scan still has bytes,
+                // a restart at that checkpoint would only stat the file.
+                if let Some(pass) = t.pass.as_ref().filter(|pass| pass.waiting_for_title) {
+                    t.save_at = Some(pass.due);
+                } else if Instant::now() >= round.deadline {
                     t.save_at = Some(now.max(Instant::now()) + CONTINUE);
                 } else if let Err(error) = self.save_transcript(index, now) {
                     self.warn(error.into());
                 }
-            }
-            if let Some(title) = title {
-                self.save_title(index, title);
             }
             let s = &self.sessions[index];
             if s.row.closing
@@ -505,15 +512,21 @@ impl State {
                 dedupe_key: file.usage.key(),
             })
         });
+        let apply_title = !s.row.title_is_manual && s.row.title.is_none();
         t.save_at = Some(now + SAVE_INTERVAL);
         self.store.save_transcripts(
             &s.row.id,
             s.row.observed_model.as_deref(),
             s.row.context_tokens,
+            t.pending_title.as_deref().filter(|_| apply_title),
             writes,
         )?;
         for file in t.files.values_mut() {
             file.dirty = false;
+        }
+        if let Some(title) = t.pending_title.take().filter(|_| apply_title) {
+            s.row.title = Some(title);
+            self.push.pending = true;
         }
         t.metadata_dirty = false;
         t.saved_at = Some(now);
@@ -626,6 +639,7 @@ impl Transcripts {
             let mut more = title_batch.more;
             if title_batch.result.is_some() {
                 scanned.title = title_batch.result;
+                pass.waiting_for_title = false;
             }
             if !title_only {
                 if !round.full() {
@@ -658,6 +672,9 @@ impl Transcripts {
                         tokens != file.usage.tokens || (primary && rate != file.usage.rate());
                     file.dirty |= reset || was != file.lines.position();
                     round.consume(&path, batch.read);
+                    if primary && pass.mode != Mode::Poll {
+                        pass.waiting_for_title = title_batch.more && !batch.more && !batch.failed;
+                    }
                     if pass.mode == Mode::Hydrate && batch.failed {
                         pass.retry_read = true;
                         more = true;

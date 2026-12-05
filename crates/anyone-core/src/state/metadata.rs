@@ -61,20 +61,6 @@ impl State {
         }
     }
 
-    pub(super) fn save_title(&mut self, index: usize, title: String) {
-        let s = &mut self.sessions[index];
-        match self.store.set_session_title(&s.row.id, Some(&title), false) {
-            Ok(()) => {
-                s.row.title = Some(title);
-                self.push.pending = true;
-            }
-            Err(error) => {
-                s.title_scan = agents::TitleScan::default();
-                self.warn(error.into());
-            }
-        }
-    }
-
     pub(super) fn vendor_deadline(&self) -> Option<Instant> {
         self.sessions
             .iter()

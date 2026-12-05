@@ -106,12 +106,15 @@ impl Store {
         session: &str,
         model: Option<&str>,
         context: Option<u64>,
+        title: Option<&str>,
         cursors: impl IntoIterator<Item = CursorWrite<'a>>,
     ) -> Result<(), Error> {
         let tx = self.conn.transaction()?;
         require_record(tx.execute(
-            "UPDATE sessions SET observed_model = ?2, context_tokens = ?3 WHERE id = ?1",
-            params![session, model, context.map(|value| value as i64)],
+            "UPDATE sessions SET observed_model = ?2, context_tokens = ?3,
+                title = CASE WHEN title_is_manual THEN title ELSE COALESCE(title, ?4) END
+             WHERE id = ?1",
+            params![session, model, context.map(|value| value as i64), title],
         )?)?;
         {
             let mut cursor = tx.prepare(

@@ -986,3 +986,82 @@ fn startup_catchup_survives_a_poll_during_slow_hydration_and_a_replayed_live_ses
     let state = fixture.state();
     assert_eq!(output(&state, &path), 4500);
 }
+
+#[test]
+fn final_title_and_cursor_are_committed_together_and_recovered_after_rollback() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    // Pretend the title scan has not yet caught up to an existing usage checkpoint.
+    state.sessions[0].row.title = Some("Temporary test title".into());
+    let path = fixture.path("final-title.jsonl");
+    append(&path, claude("previous", 100));
+    append(&path, format!("{}\n", "x".repeat(8191)).repeat(48));
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    state.save_transcript(0, start).unwrap();
+    let checkpoint = fs::metadata(&path).unwrap().len();
+    state.sessions[0].row.title = None;
+    append(
+        &path,
+        br#"{"type":"user","origin":{"kind":"human"},"message":{"content":"Final title"}}
+"#,
+    );
+    append(&path, claude("last", 4400));
+
+    let db = rusqlite::Connection::open(fixture.home.join("anyone.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_final_title BEFORE UPDATE OF title ON sessions
+         WHEN old.title IS NULL AND new.title = 'Final title'
+         BEGIN SELECT RAISE(ABORT, 'test final cursor and title'); END;",
+    )
+    .unwrap();
+    state.exited(0, Exit::Code(0)).unwrap();
+    let now = Instant::now();
+    state.tick_transcripts(now);
+    assert_eq!(output(&state, &path), 4500);
+    let id = state.sessions[0].row.id.clone();
+    assert_eq!(
+        state.store.load().unwrap().transcripts[&id][path.to_str().unwrap()]
+            .position
+            .offset,
+        checkpoint
+    );
+    let last = state.transcript_deadline(now).unwrap();
+    state.tick_transcripts(last);
+    assert_eq!(
+        state.sessions[0].transcripts.pending_title.as_deref(),
+        Some("Final title")
+    );
+    let stored = state.store.load().unwrap();
+    assert_eq!(stored.sessions[0].title, None);
+    assert_eq!(
+        stored.transcripts[&id][path.to_str().unwrap()]
+            .position
+            .offset,
+        checkpoint
+    );
+    assert_eq!(
+        stored.transcripts[&id][path.to_str().unwrap()]
+            .tokens
+            .output,
+        100
+    );
+
+    db.execute_batch("DROP TRIGGER fail_final_title").unwrap();
+    drop(db);
+    drop(state);
+    let mut state = fixture.state();
+    let mut now = Instant::now();
+    let mut turns = 0;
+    while let Some(due) = state.transcript_deadline(now) {
+        now = now.max(due);
+        state.tick_transcripts(now);
+        turns += 1;
+        assert!(turns < 10);
+    }
+    let stored = state.store.load().unwrap();
+    assert_eq!(stored.sessions[0].title.as_deref(), Some("Final title"));
+    let cursor = &stored.transcripts[&state.sessions[0].row.id][path.to_str().unwrap()];
+    assert_eq!(cursor.position.offset, fs::metadata(&path).unwrap().len());
+    assert_eq!(cursor.tokens.output, 4500);
+}

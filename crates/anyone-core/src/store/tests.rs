@@ -648,7 +648,7 @@ fn commits_all_cursor_values_atomically_and_cascades_on_session_delete() {
         dedupe_key: Some(format!("response-{offset}")),
     };
     store
-        .save_transcripts(id, Some("original"), Some(1), [cursor("a", 50, 600)])
+        .save_transcripts(id, Some("original"), Some(1), None, [cursor("a", 50, 600)])
         .unwrap();
     // Force the second upsert to fail, after changing the first cursor and session fields.
     store
@@ -664,6 +664,7 @@ fn commits_all_cursor_values_atomically_and_cascades_on_session_delete() {
                 id,
                 Some("failed"),
                 Some(2),
+                Some("uncommitted title"),
                 [cursor("b", 80, 500), cursor("a", 90, 800)],
             )
             .is_err()
@@ -674,6 +675,7 @@ fn commits_all_cursor_values_atomically_and_cascades_on_session_delete() {
         Some("original")
     );
     assert_eq!(workspace.sessions[0].context_tokens, Some(1));
+    assert_eq!(workspace.sessions[0].title, None);
     let files = &workspace.transcripts[id];
     assert_eq!(files.len(), 1);
     assert_eq!(files["a"].position.offset, 50);
