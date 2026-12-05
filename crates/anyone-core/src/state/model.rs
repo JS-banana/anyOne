@@ -118,6 +118,7 @@ pub(super) struct State {
     pub git_thread: Option<(GitJob, JoinHandle<()>)>,
     pub git_pending: VecDeque<(GitJob, PathBuf)>,
     pub inventory: Inventory,
+    pub daemon_restart: Option<daemon_update::DaemonRestart>,
     pub attachments: attach::Attachments,
     pub recovery: Option<recovery::Recovery>,
     pub subcalls: subcalls::Observer,
@@ -163,6 +164,7 @@ impl State {
             git_thread: None,
             git_pending: VecDeque::new(),
             inventory: Inventory::default(),
+            daemon_restart: None,
             attachments: attach::Attachments::default(),
             recovery: None,
             subcalls: subcalls::Observer::default(),
@@ -197,6 +199,12 @@ impl State {
         self.hydration.is_some()
     }
 
+    pub(super) fn reject_pending_launches_for_update(&mut self) {
+        for (request, uuid) in std::mem::take(&mut self.awaiting_hydration) {
+            self.reject_launch_for_update(request, uuid);
+        }
+    }
+
     pub(super) fn run(&mut self, hydrate: Option<Box<Hydrate>>) {
         if let Some(hydrate) = hydrate {
             self.start_hydration(hydrate);
@@ -205,8 +213,11 @@ impl State {
         let mut deferred = VecDeque::new();
         while !self.mailbox.is_stopped() {
             // Honor selections received during List before filling an idle slot.
-            let allow_attach = !self.attachments.has_work()
-                || !(deferred.iter().any(Message::is_focus) || self.mailbox.has_pending_focus());
+            self.tick_daemon_restart(Instant::now());
+            let allow_attach = self.daemon_restart.is_none()
+                && (!self.attachments.has_work()
+                    || !(deferred.iter().any(Message::is_focus)
+                        || self.mailbox.has_pending_focus()));
             self.tick_attach(allow_attach);
             if !self.inventory.listing
                 && self
@@ -240,7 +251,8 @@ impl State {
             {
                 self.push_snapshot();
             }
-            if !self.inventory.listing
+            if self.daemon_restart.is_none()
+                && !self.inventory.listing
                 && self.inventory.due.is_some_and(|due| Instant::now() >= due)
             {
                 self.list_sessions();
@@ -249,7 +261,12 @@ impl State {
                 .push
                 .deadline()
                 .into_iter()
-                .chain(self.inventory.due.filter(|_| !self.inventory.listing))
+                .chain(self.daemon_restart_deadline())
+                .chain(
+                    self.inventory
+                        .due
+                        .filter(|_| self.daemon_restart.is_none() && !self.inventory.listing),
+                )
                 .chain(self.attach_deadline(allow_attach))
                 .chain(self.subcall_deadline(Instant::now()))
                 .chain(
@@ -279,6 +296,21 @@ impl State {
                     Err(_) => break,
                 },
             };
+            if self.daemon_restart.is_some() {
+                match message {
+                    Message::Command(request, ref action)
+                        if action.blocked_during_daemon_update() =>
+                    {
+                        self.complete(request, Err(Error::DaemonUpdating));
+                        continue;
+                    }
+                    Message::Launch(request, uuid) => {
+                        self.reject_launch_for_update(request, uuid);
+                        continue;
+                    }
+                    _ => (),
+                }
+            }
             // Don't apply commands/exits against a List snapshot taken before
             // those mutations. Forwarded IO events never wait for this barrier.
             if self.inventory.listing
@@ -324,6 +356,7 @@ impl State {
                     self.inventory.listing = false;
                     self.inventory.due = None;
                     self.inventory.known = false;
+                    self.finish_daemon_restart(Err(Error::Runtime(RuntimeError::System)));
                     self.warn(Error::Runtime(RuntimeError::System));
                 }
                 Message::Detached(id) => {
@@ -451,6 +484,9 @@ impl State {
         }
         if s.row.closing {
             self.archive(index)?;
+        }
+        if self.inventory.daemon_outdated() {
+            self.schedule_list();
         }
         Ok(())
     }

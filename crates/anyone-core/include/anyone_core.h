@@ -104,6 +104,9 @@ enum AnyoneStatus
   AnyoneOldProcessRunning = 21,
   AnyoneOldProcessUnavailable = 22,
   AnyoneRecoveryCwdUnavailable = 23,
+  AnyoneDaemonUpdating = 24,
+  AnyoneDaemonProcessUnavailable = 25,
+  AnyoneDaemonRestartTimedOut = 26,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;
@@ -495,6 +498,9 @@ typedef struct {
   uint64_t environment_refresh_ms;
   const AnyoneSubcallSnapshot *subcalls;
   size_t subcall_count;
+  bool daemon_outdated;
+  bool daemon_updating;
+  size_t daemon_alive_sessions;
 } AnyoneWorkspaceSnapshot;
 
 /**
@@ -836,6 +842,14 @@ AnyoneStatus anyone_workspace_focus_at(const AnyoneWorkspace *ws,
 AnyoneStatus anyone_workspace_confirm_recovery(const AnyoneWorkspace *ws,
                                                AnyoneUuid uuid,
                                                uint64_t *request);
+
+/**
+ * Queues replacement of a compatible, outdated daemon. Completion is asynchronous.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_restart_daemon(const AnyoneWorkspace *ws, uint64_t *request);
 
 /**
  * Queues a session visibility change.

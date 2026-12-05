@@ -1,4 +1,5 @@
 mod commands;
+mod daemon_update;
 mod metadata;
 mod reconciliation;
 mod recovery;
@@ -122,6 +123,7 @@ enum Seen {
     Dirty(u64, String),
     Detached(u64),
     Notification(Uuid, Notification),
+    TerminalExit,
     ProgramReport {
         id: u64,
         state: Option<(u32, u32)>,
@@ -171,12 +173,17 @@ impl Client {
                     Event::Io {
                         id,
                         event: IoEvent::Summary(s),
-                    } => Seen::ProgramReport {
-                        id,
-                        state: s.status.as_ref().map(|status| (status.state, status.kind)),
-                        replay: s.replay_baseline,
-                        had_input: s.has_user_input,
-                    },
+                    } => {
+                        if s.exit.is_some() && !s.io_error {
+                            let _ = tx.send(Seen::TerminalExit);
+                        }
+                        Seen::ProgramReport {
+                            id,
+                            state: s.status.as_ref().map(|status| (status.state, status.kind)),
+                            replay: s.replay_baseline,
+                            had_input: s.has_user_input,
+                        }
+                    }
                     Event::Io {
                         id,
                         event: IoEvent::Dirty,
@@ -200,11 +207,16 @@ impl Client {
     }
 
     #[track_caller]
-    fn wait(&mut self, mut matches: impl FnMut(&Seen) -> bool) -> Seen {
+    fn wait(&mut self, matches: impl FnMut(&Seen) -> bool) -> Seen {
+        self.wait_for(WAIT, matches)
+    }
+
+    #[track_caller]
+    fn wait_for(&mut self, timeout: Duration, mut matches: impl FnMut(&Seen) -> bool) -> Seen {
         if let Some(index) = self.queued.iter().position(&mut matches) {
             return self.queued.remove(index).unwrap();
         }
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + timeout;
         loop {
             let event = self
                 .events

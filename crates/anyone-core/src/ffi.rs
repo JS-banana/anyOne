@@ -60,6 +60,9 @@ pub enum AnyoneStatus {
     AnyoneOldProcessRunning = 21,
     AnyoneOldProcessUnavailable = 22,
     AnyoneRecoveryCwdUnavailable = 23,
+    AnyoneDaemonUpdating = 24,
+    AnyoneDaemonProcessUnavailable = 25,
+    AnyoneDaemonRestartTimedOut = 26,
 }
 
 impl From<io::Error> for AnyoneStatus {
@@ -287,6 +290,9 @@ pub struct AnyoneWorkspaceSnapshot {
     pub environment_refresh_ms: u64,
     pub subcalls: *const AnyoneSubcallSnapshot,
     pub subcall_count: usize,
+    pub daemon_outdated: bool,
+    pub daemon_updating: bool,
+    pub daemon_alive_sessions: usize,
 }
 
 #[repr(u32)]
@@ -547,6 +553,19 @@ pub unsafe extern "C" fn anyone_workspace_confirm_recovery(
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle and request output for this call.
     unsafe { workspace::submit(ws, request, |ws| ws.confirm_recovery(uuid.into())) }
+}
+
+/// Queues replacement of a compatible, outdated daemon. Completion is asynchronous.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_restart_daemon(
+    ws: *const AnyoneWorkspace,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, state::Workspace::restart_daemon) }
 }
 
 /// Queues a session visibility change.

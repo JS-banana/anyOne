@@ -139,6 +139,7 @@ pub(super) type Callback = dyn Fn(u64, Event<'_>) + Send;
 #[derive(Clone, Copy)]
 pub(crate) enum RemoteEvent {
     DaemonVersion(super::DaemonVersion),
+    DaemonSuspended(Result<(), Error>),
     Disconnected,
     ProcessEnded(Uuid),
     WatchFailed(Uuid),
@@ -181,7 +182,11 @@ pub(super) struct RestoreQueued {
 
 pub(super) enum Command {
     Spawn(Spawn, Option<ResolvedSpawn>, SpawnReply),
-    ListSessions,
+    ListSessions {
+        launch: bool,
+    },
+    SuspendDaemon(super::DaemonProcess),
+    UnsuspendDaemon,
     Attach(Uuid, Size, AnyoneOptionAsAlt, AttachReply),
     CancelAttach(u64),
     ActivityWatermark,
@@ -401,8 +406,28 @@ impl Runtime {
     }
 
     pub(crate) fn list_sessions(&self) -> Result<(), Error> {
+        self.queue_list(false)
+    }
+
+    pub(crate) fn list_restarted_daemon(&self) -> Result<(), Error> {
+        self.queue_list(true)
+    }
+
+    fn queue_list(&self, launch: bool) -> Result<(), Error> {
+        self.daemon_command(Command::ListSessions { launch })
+    }
+
+    pub(crate) fn suspend_daemon(&self, process: super::DaemonProcess) -> Result<(), Error> {
+        self.daemon_command(Command::SuspendDaemon(process))
+    }
+
+    pub(crate) fn unsuspend_daemon(&self) -> Result<(), Error> {
+        self.daemon_command(Command::UnsuspendDaemon)
+    }
+
+    fn daemon_command(&self, command: Command) -> Result<(), Error> {
         self.submit(|inbox| {
-            inbox.commands.push_back(Command::ListSessions);
+            inbox.commands.push_back(command);
             Ok(())
         })
     }

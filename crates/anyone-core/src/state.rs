@@ -2,6 +2,7 @@
 
 mod attach;
 mod commands;
+mod daemon_update;
 mod instance;
 mod metadata;
 mod model;
@@ -52,6 +53,9 @@ pub enum Error {
     ProcessWatchUnavailable(Uuid),
     OldProcessRunning,
     OldProcessUnavailable,
+    DaemonUpdating,
+    DaemonProcessUnavailable,
+    DaemonRestartTimedOut,
     RecoveryConfirmationRequired,
     Detached,
     SessionDisplaced(Uuid),
@@ -124,6 +128,7 @@ impl Message {
 struct Inbox {
     queue: VecDeque<Message>,
     stopped: bool,
+    daemon_updating: bool,
 }
 
 #[derive(Default)]
@@ -137,6 +142,11 @@ impl Mailbox {
         let mut inbox = self.inbox.lock().unwrap();
         if inbox.stopped {
             return Err(Error::Stopped);
+        }
+        if inbox.daemon_updating
+            && matches!(&message, Message::Command(_, action) if action.blocked_during_daemon_update())
+        {
+            return Err(Error::DaemonUpdating);
         }
         inbox.queue.push_back(message);
         self.ready.notify_one();
@@ -175,6 +185,10 @@ impl Mailbox {
 
     fn is_stopped(&self) -> bool {
         self.inbox.lock().unwrap().stopped
+    }
+
+    fn set_daemon_updating(&self, updating: bool) {
+        self.inbox.lock().unwrap().daemon_updating = updating;
     }
 
     fn stop(&self) {

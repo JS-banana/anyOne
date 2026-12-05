@@ -24,11 +24,18 @@ pub(super) struct Inventory {
     pub known: bool,
     pub incompatible: bool,
     pub daemon_version: io::DaemonVersion,
+    pub daemon_alive_sessions: usize,
     pub due: Option<Instant>,
     retry_delay: Duration,
     ending: HashSet<Uuid>,
     orphan_rechecks: HashMap<Uuid, u8>,
     adopting: HashSet<Uuid>,
+}
+
+impl Inventory {
+    pub(super) fn daemon_outdated(&self) -> bool {
+        matches!(self.daemon_version, io::DaemonVersion::Outdated(_))
+    }
 }
 
 pub(super) enum GitJob {
@@ -63,7 +70,8 @@ impl State {
 
     pub(super) fn connected_for_spawn(&mut self) {
         self.inventory.incompatible = false;
-        if !self.inventory.known || self.inventory.due.is_some() {
+        if !self.inventory.known || self.inventory.due.is_some() || self.inventory.daemon_outdated()
+        {
             let sooner = Instant::now() + LIST_DELAY;
             self.inventory.due = Some(self.inventory.due.map_or(sooner, |due| due.min(sooner)));
         }
@@ -71,11 +79,20 @@ impl State {
 
     pub(super) fn listed(&mut self, result: Result<Vec<RemoteSession>, RuntimeError>) {
         self.inventory.listing = false;
+        let listed = result.as_ref().map(|_| ()).map_err(|&error| error);
         if self.push.last.is_none() {
             self.push.pending = true;
         }
         match result {
             Ok(sessions) => {
+                let alive = sessions
+                    .iter()
+                    .filter(|s| s.group_alive || s.exit.is_none())
+                    .count();
+                if self.inventory.daemon_alive_sessions != alive {
+                    self.inventory.daemon_alive_sessions = alive;
+                    self.push.pending |= self.inventory.daemon_outdated();
+                }
                 self.inventory.known = true;
                 self.inventory.incompatible = false;
                 self.inventory.retry_delay = Duration::ZERO;
@@ -97,6 +114,7 @@ impl State {
                 self.warn(Error::Runtime(error));
             }
         }
+        self.restarted_daemon_listed(listed);
     }
 
     pub(super) fn remote_event(&mut self, event: io::RemoteEvent) {
@@ -107,9 +125,11 @@ impl State {
                     self.push.pending = true;
                 }
             }
+            io::RemoteEvent::DaemonSuspended(result) => self.daemon_suspended(result),
             io::RemoteEvent::Disconnected => {
-                if self.inventory.daemon_version != io::DaemonVersion::Current {
+                if self.daemon_restart.is_none() && self.inventory.daemon_outdated() {
                     self.inventory.daemon_version = io::DaemonVersion::Current;
+                    self.inventory.daemon_alive_sessions = 0;
                     self.push.pending = true;
                 }
                 self.inventory.known = false;
@@ -218,6 +238,9 @@ impl State {
     }
 
     fn reconcile_missing(&mut self, index: usize) -> Result<(), Error> {
+        if self.daemon_restart.is_some() {
+            self.remove_attach(self.sessions[index].uuid);
+        }
         let s = &mut self.sessions[index];
         self.inventory.ending.remove(&s.uuid);
         let uuid = s.uuid;

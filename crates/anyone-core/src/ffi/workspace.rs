@@ -22,6 +22,9 @@ impl From<state::Error> for AnyoneStatus {
             OldProcessUnavailable | RecoveryConfirmationRequired => {
                 Self::AnyoneOldProcessUnavailable
             }
+            DaemonUpdating => Self::AnyoneDaemonUpdating,
+            DaemonProcessUnavailable => Self::AnyoneDaemonProcessUnavailable,
+            DaemonRestartTimedOut => Self::AnyoneDaemonRestartTimedOut,
             Detached | SessionDisplaced(_) => Self::AnyoneWorkspaceDetached,
             Launch(crate::agents::LaunchError::CwdUnavailable) => {
                 Self::AnyoneRecoveryCwdUnavailable
@@ -236,6 +239,9 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         environment_refresh_ms: snapshot.environment_refresh.map_or(0, |(_, ms)| ms),
         subcalls: array(&subcalls),
         subcall_count: subcalls.len(),
+        daemon_outdated: snapshot.daemon_outdated,
+        daemon_updating: snapshot.daemon_updating,
+        daemon_alive_sessions: snapshot.daemon_alive_sessions,
     });
 }
 
