@@ -8,6 +8,9 @@ use std::mem::{MaybeUninit, size_of, size_of_val};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
+mod invocation;
+pub(crate) mod processes;
+
 // macOS SDK sys/proc_info.h; libc exposes vnode_info_path but not this wrapper.
 const PROC_PIDFDVNODEPATHINFO: c_int = 2;
 #[repr(C)]
@@ -61,6 +64,10 @@ fn fixed_result<T>(n: c_int) -> io::Result<Option<()>> {
 
 /// Process start time in microseconds since the Unix epoch, or None for ESRCH.
 pub fn start_time(pid: i32) -> io::Result<Option<i64>> {
+    bsd_info(pid)?.map(|info| started_at(&info)).transpose()
+}
+
+fn bsd_info(pid: i32) -> io::Result<Option<libc::proc_bsdinfo>> {
     let pid = valid_pid(pid)?;
     let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
     // SAFETY: PROC_PIDTBSDINFO takes a writable proc_bsdinfo of exactly this size.
@@ -77,14 +84,15 @@ pub fn start_time(pid: i32) -> io::Result<Option<i64>> {
         return Ok(None);
     }
     // SAFETY: libproc reported writing the complete proc_bsdinfo.
-    let info = unsafe { info.assume_init() };
-    let micros = info
-        .pbi_start_tvsec
+    Ok(Some(unsafe { info.assume_init() }))
+}
+
+fn started_at(info: &libc::proc_bsdinfo) -> io::Result<i64> {
+    info.pbi_start_tvsec
         .checked_mul(1_000_000)
         .and_then(|secs| secs.checked_add(info.pbi_start_tvusec))
         .and_then(|micros| i64::try_from(micros).ok())
-        .ok_or(io::ErrorKind::InvalidData)?;
-    Ok(Some(micros))
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 pub fn confirm_old_process(pid: i32, started_at: i64) -> io::Result<OldProcess> {
@@ -205,16 +213,25 @@ fn process_strings(pid: i32, bytes: &mut [u8]) -> io::Result<Option<&[u8]>> {
 }
 
 fn argument_strings(bytes: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]>)> {
+    let (_, count, strings) = command_strings(bytes)?;
+    Some((count, strings))
+}
+
+fn command_strings(bytes: &[u8]) -> Option<(&[u8], usize, impl Iterator<Item = &[u8]>)> {
     let (argc, strings) = bytes.split_first_chunk::<4>()?;
     let count = usize::try_from(c_int::from_ne_bytes(*argc)).ok()?;
     let path_end = strings.iter().position(|&byte| byte == 0)?;
-    let strings = &strings[path_end + 1..];
+    let (path, strings) = (&strings[..path_end], &strings[path_end + 1..]);
     let first = strings.iter().position(|&byte| byte != 0)?;
     // Bound count by the remaining bytes before collecting an allocation.
     if count == 0 || count > strings.len() - first {
         return None;
     }
-    Some((count, strings[first..].split_inclusive(|&byte| byte == 0)))
+    Some((
+        path,
+        count,
+        strings[first..].split_inclusive(|&byte| byte == 0),
+    ))
 }
 
 fn parse_arguments(bytes: &[u8]) -> Option<Vec<OsString>> {
@@ -364,23 +381,9 @@ pub fn open_files(pid: i32) -> io::Result<Option<Vec<PathBuf>>> {
         if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
             continue;
         }
-        let mut info = MaybeUninit::<VnodeFdInfoWithPath>::uninit();
-        // SAFETY: this flavor writes a Darwin vnode_fdinfowithpath; the repr(C)
-        // buffer above matches sys/proc_info.h and is sized for the whole record.
-        let n = unsafe {
-            libc::proc_pidfdinfo(
-                pid,
-                fd.proc_fd,
-                PROC_PIDFDVNODEPATHINFO,
-                info.as_mut_ptr().cast(),
-                size_of_val(&info) as c_int,
-            )
-        };
-        match fixed_result::<VnodeFdInfoWithPath>(n) {
-            Ok(Some(())) => {
-                // SAFETY: libproc reported writing the complete vnode_fdinfowithpath.
-                let info = unsafe { info.assume_init() };
-                paths.extend(vnode_path(&info.info));
+        match vnode_fd(pid, fd.proc_fd) {
+            Ok(Some(info)) => {
+                paths.extend(vnode_path(&info));
             }
             Ok(None) => return Ok(None),
             Err(error)
@@ -395,4 +398,24 @@ pub fn open_files(pid: i32) -> io::Result<Option<Vec<PathBuf>>> {
         }
     }
     Ok(Some(paths))
+}
+
+fn vnode_fd(pid: i32, fd: i32) -> io::Result<Option<libc::vnode_info_path>> {
+    let mut info = MaybeUninit::<VnodeFdInfoWithPath>::uninit();
+    // SAFETY: the flavor writes one vnode_fdinfowithpath into the matching
+    // repr(C) buffer and is given the buffer's exact size.
+    let n = unsafe {
+        libc::proc_pidfdinfo(
+            pid,
+            fd,
+            PROC_PIDFDVNODEPATHINFO,
+            info.as_mut_ptr().cast(),
+            size_of_val(&info) as c_int,
+        )
+    };
+    if fixed_result::<VnodeFdInfoWithPath>(n)?.is_none() {
+        return Ok(None);
+    }
+    // SAFETY: libproc reported writing the complete record.
+    Ok(Some(unsafe { info.assume_init() }.info))
 }

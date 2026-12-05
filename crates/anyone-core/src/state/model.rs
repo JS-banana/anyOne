@@ -120,6 +120,7 @@ pub(super) struct State {
     pub inventory: Inventory,
     pub attachments: attach::Attachments,
     pub recovery: Option<recovery::Recovery>,
+    pub subcalls: subcalls::Observer,
     #[cfg(test)]
     pub scan_session: fn(&[u8]) -> std::io::Result<crate::observe::SessionProcess>,
     pub push: Push,
@@ -164,6 +165,7 @@ impl State {
             inventory: Inventory::default(),
             attachments: attach::Attachments::default(),
             recovery: None,
+            subcalls: subcalls::Observer::default(),
             #[cfg(test)]
             scan_session: crate::observe::session_process,
             push: Push::default(),
@@ -227,6 +229,10 @@ impl State {
             {
                 self.tick_vendor_lookup(Instant::now());
             }
+            let now = Instant::now();
+            if self.subcall_deadline(now).is_some_and(|due| due <= now) {
+                self.tick_subcalls(now);
+            }
             if self
                 .push
                 .deadline()
@@ -245,6 +251,7 @@ impl State {
                 .into_iter()
                 .chain(self.inventory.due.filter(|_| !self.inventory.listing))
                 .chain(self.attach_deadline(allow_attach))
+                .chain(self.subcall_deadline(Instant::now()))
                 .chain(
                     (!self.inventory.listing)
                         .then(|| self.auth_deadline())
@@ -439,6 +446,7 @@ impl State {
             s.row.pid = None;
             s.row.pid_started_at = None;
             s.row.spawn_uncertain = false;
+            self.subcalls.request_scan();
             self.push.pending = true;
         }
         if s.row.closing {
@@ -457,6 +465,7 @@ impl State {
             self.focused = None;
         }
         let removed = self.sessions.remove(index);
+        self.subcalls.remove_session(removed.uuid);
         self.remove_attach(removed.uuid);
         self.record_foreground(Instant::now());
         if self

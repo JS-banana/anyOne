@@ -32,6 +32,7 @@ pub(super) enum Action {
     CloseSession(Uuid),
     RenameSession(Uuid, String),
     SetAppActive(bool, Instant),
+    FollowSubcall(Option<(u64, SubcallStream)>),
 }
 
 impl Workspace {
@@ -135,6 +136,13 @@ impl Workspace {
     pub(crate) fn set_app_active_at(&self, active: bool, at: Instant) -> Result<CommandId, Error> {
         self.submit(Action::SetAppActive(active, at))
     }
+
+    pub fn follow_subcall_log(
+        &self,
+        target: Option<(u64, SubcallStream)>,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::FollowSubcall(target))
+    }
 }
 
 impl State {
@@ -165,6 +173,11 @@ impl State {
             }
             Action::ConfirmRecovery(uuid) => {
                 self.confirm_recovery(request, uuid);
+                return;
+            }
+            Action::FollowSubcall(target) => {
+                let result = self.follow_subcall(target).map(|()| Outcome::Done);
+                self.complete(request, result);
                 return;
             }
             action => self.apply(action),
@@ -279,7 +292,8 @@ impl State {
             Action::AddProject(_)
             | Action::CreateSession(..)
             | Action::Focus(..)
-            | Action::ConfirmRecovery(..) => unreachable!(),
+            | Action::ConfirmRecovery(..)
+            | Action::FollowSubcall(..) => unreachable!(),
         }
         Ok(Outcome::Done)
     }
@@ -551,6 +565,7 @@ impl State {
         s.row.last_error = Some(reason);
         s.row.spawn_uncertain = false;
         s.row.reset_vendor_on_spawn = false;
+        self.subcalls.request_scan();
         self.push.pending = true;
         Ok(())
     }
@@ -603,6 +618,9 @@ impl State {
         s.row.last_error = None;
         s.row.spawn_uncertain = false;
         s.agy_auth_grace = Session::saved_auth_grace(&s.row);
+        if state == Lifecycle::Ready {
+            self.subcalls.request_scan();
+        }
         self.push.pending = true;
         Ok(())
     }

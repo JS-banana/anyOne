@@ -224,6 +224,9 @@ impl State {
             let uuid = active.job.uuid;
             self.finish_attach(Ok(()), false);
             if let Ok(index) = self.index(uuid) {
+                if !self.sessions[index].visible && self.focused != Some(uuid) {
+                    self.subcalls.request_scan();
+                }
                 self.sessions[index].schedule_vendor_lookup(Instant::now());
                 self.read_title(index);
                 if self.sessions[index].row.closing

@@ -186,6 +186,7 @@ impl State {
         let mut changed = false;
         let mut running_since = Vec::new();
         let mut read_title = false;
+        let mut scan_subcalls = false;
         for change in &summary.status_changes {
             let status = &change.status;
             s.pending_auth = None;
@@ -212,6 +213,10 @@ impl State {
             read_title |= lifecycle != next || next == Lifecycle::Ready;
             if lifecycle != next {
                 changed = true;
+                scan_subcalls |= matches!(
+                    next,
+                    Lifecycle::Ready | Lifecycle::WaitingInput(_) | Lifecycle::Error
+                );
                 if next == Lifecycle::Running && !summary.replay_baseline && summary.exit.is_none()
                 {
                     running_since.push(change.at);
@@ -265,6 +270,9 @@ impl State {
         }
         for since in running_since {
             s.schedule_vendor_lookup(since);
+        }
+        if scan_subcalls {
+            self.subcalls.request_scan();
         }
         if read_title {
             self.read_title(index);

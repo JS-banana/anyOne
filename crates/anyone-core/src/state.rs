@@ -9,6 +9,7 @@ mod reconcile;
 mod recovery;
 mod snapshot;
 mod status;
+mod subcalls;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +35,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Instant,
 };
+pub use subcalls::{StdinKind, SubcallLog, SubcallSnapshot, SubcallStream, SubcallWarning};
 
 #[derive(Debug)]
 pub enum Error {
@@ -79,6 +81,7 @@ pub enum Event<'a> {
     StoreRebuilt,
     DaemonDisconnected,
     Snapshot(&'a WorkspaceSnapshot),
+    SubcallLog(SubcallLog<'a>),
     Notification(Uuid, &'a Notification),
     Command {
         request: CommandId,
