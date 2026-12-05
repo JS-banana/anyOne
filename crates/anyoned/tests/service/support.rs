@@ -236,10 +236,14 @@ impl Client {
     }
 
     pub fn spawn(&mut self, home: &Path, uuid: Uuid, script: &str) -> i32 {
+        self.spawn_argv(home, uuid, &["/bin/sh", "-c", script])
+    }
+
+    pub fn spawn_argv(&mut self, home: &Path, uuid: Uuid, argv: &[&str]) -> i32 {
         self.send(Request::Spawn {
             request_id: 2,
             uuid,
-            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            argv: argv.iter().map(|&arg| arg.into()).collect(),
             cwd: home.to_str().unwrap().into(),
             env: vec![("PATH".into(), "/usr/bin:/bin".into())],
             size: SIZE,
@@ -337,6 +341,10 @@ impl Binary {
                 });
             }
         }
+        Self::spawn(cmd)
+    }
+
+    pub fn spawn(mut cmd: Command) -> Self {
         Self(cmd.spawn().unwrap())
     }
 

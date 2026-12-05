@@ -1,19 +1,18 @@
 //! Darwin PTY ownership and process lifecycle. Independent of VT and kqueue.
 mod descendants;
+mod spawn;
 
 use descendants::{Descendants, Group, GroupStatus, signal_process_group};
+use spawn::spawn_child;
 use std::ffi::{CStr, CString, OsString, c_int, c_ulong};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::ptr;
 use std::time::{Duration, Instant};
 
 // Darwin SDK sys/ttycom.h: _IOC(IOC_OUT, 't', 83, 128).
 const TIOCPTYGNAME: c_ulong = 0x4080_7453;
-// Darwin SDK sys/spawn.h; libc 0.2 does not expose SETSID on macOS.
-const POSIX_SPAWN_SETSID: c_int = 0x0400;
 pub const CLOSE_GRACE: Duration = Duration::from_secs(2);
 const CLOSE_RETRY: Duration = Duration::from_millis(1);
 const INITIAL_SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(200);
@@ -83,12 +82,17 @@ fn cvt(value: c_int) -> io::Result<c_int> {
 #[derive(Debug)]
 pub enum SpawnError {
     Invalid,
-    System,
+    System(io::Error),
+    /// A killed child still needs a wait owner until it becomes waitable.
+    PendingReap {
+        error: io::Error,
+        pid: libc::pid_t,
+    },
 }
 
 impl From<io::Error> for SpawnError {
-    fn from(_: io::Error) -> Self {
-        Self::System
+    fn from(error: io::Error) -> Self {
+        Self::System(error)
     }
 }
 
@@ -132,107 +136,10 @@ impl SpawnCommand {
     }
 }
 
-// The spawn APIs return errno directly rather than setting it.
-fn spawn_result(code: c_int) -> io::Result<()> {
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(code))
-    }
-}
-
 fn apply_size(fd: RawFd, size: Size) -> io::Result<()> {
     let size = size.winsize().ok_or(io::ErrorKind::InvalidInput)?;
     // SAFETY: fd is live and TIOCSWINSZ takes a borrowed winsize pointer.
     cvt(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size) }).map(|_| ())
-}
-
-struct SpawnAttrs(libc::posix_spawnattr_t);
-
-impl Drop for SpawnAttrs {
-    fn drop(&mut self) {
-        // SAFETY: constructed only after successful init; owned exactly once.
-        unsafe { libc::posix_spawnattr_destroy(&mut self.0) };
-    }
-}
-
-struct FileActions(libc::posix_spawn_file_actions_t);
-
-impl Drop for FileActions {
-    fn drop(&mut self) {
-        // SAFETY: constructed only after successful init; owned exactly once.
-        unsafe { libc::posix_spawn_file_actions_destroy(&mut self.0) };
-    }
-}
-
-fn spawn_child(slave: &CStr, command: &SpawnCommand, vars: &[CString]) -> io::Result<libc::pid_t> {
-    let executable = command.argv.first().ok_or(io::ErrorKind::InvalidInput)?;
-    let pointers = |args: &[CString]| {
-        args.iter()
-            .map(|s| s.as_ptr().cast_mut())
-            .chain([ptr::null_mut()])
-            .collect::<Vec<_>>()
-    };
-    let argv_ptrs = pointers(&command.argv);
-    let envp = pointers(vars);
-    let mut pid = 0;
-    // SAFETY: all handles are initialized before use; spawn borrows the live,
-    // NUL-terminated path/argument storage and writes pid only on success.
-    unsafe {
-        let mut raw = ptr::null_mut();
-        spawn_result(libc::posix_spawnattr_init(&mut raw))?;
-        let mut attrs = SpawnAttrs(raw);
-        let (mut all, mut empty) = (0, 0);
-        cvt(libc::sigfillset(&mut all))?;
-        cvt(libc::sigemptyset(&mut empty))?;
-        spawn_result(libc::posix_spawnattr_setsigdefault(&mut attrs.0, &all))?;
-        spawn_result(libc::posix_spawnattr_setsigmask(&mut attrs.0, &empty))?;
-        let session_flag = POSIX_SPAWN_SETSID;
-        #[cfg(test)]
-        let session_flag = if command.process_group_only {
-            spawn_result(libc::posix_spawnattr_setpgroup(&mut attrs.0, 0))?;
-            libc::POSIX_SPAWN_SETPGROUP
-        } else {
-            session_flag
-        };
-        let flags = session_flag
-            | libc::POSIX_SPAWN_CLOEXEC_DEFAULT
-            | libc::POSIX_SPAWN_SETSIGDEF
-            | libc::POSIX_SPAWN_SETSIGMASK;
-        spawn_result(libc::posix_spawnattr_setflags(
-            &mut attrs.0,
-            flags as libc::c_short,
-        ))?;
-
-        let mut raw = ptr::null_mut();
-        spawn_result(libc::posix_spawn_file_actions_init(&mut raw))?;
-        let mut actions = FileActions(raw);
-        // SETSID runs before addopen; without O_NOCTTY the child's open
-        // acquires its controlling terminal. Only stdio survives CLOEXEC_DEFAULT.
-        spawn_result(libc::posix_spawn_file_actions_addopen(
-            &mut actions.0,
-            0,
-            slave.as_ptr(),
-            libc::O_RDWR,
-            0,
-        ))?;
-        spawn_result(libc::posix_spawn_file_actions_adddup2(&mut actions.0, 0, 1))?;
-        spawn_result(libc::posix_spawn_file_actions_adddup2(&mut actions.0, 0, 2))?;
-        // _np is available since macOS 10.15, unlike the macOS 26 spelling.
-        spawn_result(libc::posix_spawn_file_actions_addchdir_np(
-            &mut actions.0,
-            command.cwd.as_ptr(),
-        ))?;
-        spawn_result(libc::posix_spawn(
-            &mut pid,
-            executable.as_ptr(),
-            &actions.0,
-            &attrs.0,
-            argv_ptrs.as_ptr(),
-            envp.as_ptr(),
-        ))?;
-    }
-    Ok(pid)
 }
 
 impl Pty {
@@ -515,7 +422,8 @@ pub(crate) fn reap_after_service(pid: libc::pid_t) {
         })
         .is_err()
     {
-        // A live library host still owns this child if thread creation fails.
+        // The event loop has already stopped. A live library host still owns
+        // this child if thread creation fails, so wait here before returning.
         wait_pid(pid, 0);
     }
 }
@@ -664,10 +572,33 @@ mod tests;
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // Registration failure or daemon unwinding may skip the close timer.
         if self.cleanup_abandoned {
             return;
         }
+        self.kill_and_close();
+        if self.exit.is_none() {
+            // During teardown there is no service loop to keep polling.
+            let flags = if !self.group_gone && !self.root_operation(libc::SIGKILL).failed() {
+                0
+            } else {
+                libc::WNOHANG
+            };
+            wait_pid(self.pid, flags);
+        }
+    }
+}
+
+impl Pty {
+    pub(crate) fn discard_unregistered(mut self, reap_only: &mut Vec<libc::pid_t>) {
+        self.kill_and_close();
+        if !child_reaped(self.pid) {
+            reap_only.push(self.pid);
+        }
+        // The server now owns any pending wait, so Drop must skip cleanup.
+        self.cleanup_abandoned = true;
+    }
+
+    fn kill_and_close(&mut self) {
         if !self.group_gone
             || self
                 .descendants
@@ -677,13 +608,8 @@ impl Drop for Pty {
             self.refresh_close();
             self.signal_close(libc::SIGKILL);
         }
-        if self.exit.is_none() {
-            let flags = if !self.group_gone && !self.root_operation(libc::SIGKILL).failed() {
-                0
-            } else {
-                libc::WNOHANG
-            };
-            wait_pid(self.pid, flags);
-        }
+        // There is no reader during emergency teardown. Darwin can hold a
+        // terminating session leader in ttywait until the master closes.
+        self.close_master();
     }
 }

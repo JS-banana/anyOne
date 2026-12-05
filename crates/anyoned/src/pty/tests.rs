@@ -1,21 +1,23 @@
 use super::*;
 
 use crate::{close_fixture, process_load};
+use std::mem::MaybeUninit;
+use std::os::unix::fs::MetadataExt;
+
+const TEST_SIZE: Size = Size {
+    cols: 80,
+    rows: 24,
+    cell_w: 8,
+    cell_h: 16,
+};
+
+fn command(argv: &[&str], cwd: &Path) -> SpawnCommand {
+    let argv: Vec<_> = argv.iter().map(OsString::from).collect();
+    SpawnCommand::prepare(&argv, cwd).unwrap()
+}
 
 fn shell(script: &str, cwd: &Path) -> Pty {
-    let command =
-        SpawnCommand::prepare(&["/bin/sh".into(), "-c".into(), script.into()], cwd).unwrap();
-    Pty::spawn(
-        command,
-        Size {
-            cols: 80,
-            rows: 24,
-            cell_w: 8,
-            cell_h: 16,
-        },
-        &[],
-    )
-    .unwrap()
+    Pty::spawn(command(&["/bin/sh", "-c", script], cwd), TEST_SIZE, &[]).unwrap()
 }
 
 fn eventually<T>(mut check: impl FnMut() -> Option<T>) -> T {
@@ -40,6 +42,72 @@ fn assert_pid_gone(pid: libc::pid_t) {
     });
 }
 
+fn assert_controlling_terminal(argv: &[&str]) {
+    let pty = Pty::spawn(command(argv, Path::new("/tmp")), TEST_SIZE, &[]).unwrap();
+    let pid = pty.pid();
+    let mut name = [0; 128];
+    let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    // SAFETY: the PTY keeps the master and child alive; both queries write
+    // to correctly sized local buffers, and success initializes the results.
+    let (slave, info) = unsafe {
+        cvt(libc::ioctl(
+            pty.master().unwrap(),
+            TIOCPTYGNAME,
+            name.as_mut_ptr(),
+        ))
+        .unwrap();
+        assert_eq!(
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size_of::<libc::proc_bsdinfo>() as c_int,
+            ) as usize,
+            size_of::<libc::proc_bsdinfo>()
+        );
+        (CStr::from_ptr(name.as_ptr()), info.assume_init())
+    };
+    let device = std::fs::metadata(std::ffi::OsStr::from_bytes(slave.to_bytes())).unwrap();
+    assert_eq!(info.e_tpgid, pid as u32, "foreground group for {argv:?}");
+    assert_eq!(u64::from(info.e_tdev), device.rdev(), "slave for {argv:?}");
+    drop(pty);
+    assert_pid_gone(pid);
+}
+
+#[test]
+fn sleep_controls_its_slave() {
+    assert_controlling_terminal(&["/bin/sleep", "30"]);
+}
+
+#[test]
+fn zsh_controls_its_slave() {
+    assert_controlling_terminal(&["/bin/zsh", "-f", "-c", "IFS= read -r line"]);
+}
+
+#[test]
+#[ignore = "release benchmark: Pty::spawn latency"]
+fn measure_pty_spawn_latency() {
+    const SAMPLES: usize = 300;
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for index in 0..(20 + SAMPLES) {
+        let command = command(&["/usr/bin/true"], Path::new("/tmp"));
+        let start = Instant::now();
+        let mut pty = Pty::spawn(command, TEST_SIZE, &[]).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(eventually(|| pty.reap()), Exit::Code(0));
+        if index >= 20 {
+            samples.push(elapsed);
+        }
+    }
+    samples.sort_unstable();
+    eprintln!(
+        "Pty::spawn, {SAMPLES} samples: P50 {:?}, P95 {:?}",
+        (samples[SAMPLES / 2 - 1] + samples[SAMPLES / 2]) / 2,
+        samples[SAMPLES * 95 / 100 - 1],
+    );
+}
+
 #[test]
 fn emergency_drop_kills_detached_children() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -53,7 +121,7 @@ fn emergency_drop_kills_detached_children() {
     "#,
         "wait",
     );
-    let pty = shell(&script, home.path());
+    let pty = shell(&format!("printf pending-output\n{script}"), home.path());
     let root = pty.pid();
     let mut child = listener.accept();
     let pid = child.ready();
@@ -180,7 +248,10 @@ fn close_escalates_even_after_root_exits() {
         let script = if keep_leader {
             format!("trap '' HUP TERM\n{script}")
         } else {
-            script
+            // This test has no reader on the master. Avoid echoing the input
+            // that asks the root to exit, since Darwin drains a leader's tty
+            // output before making it waitable.
+            format!("/bin/stty -echo\n{script}")
         };
         let mut pty = shell(&script, home.path());
         let pgid = pty.pid();

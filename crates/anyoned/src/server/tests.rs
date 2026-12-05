@@ -1,10 +1,12 @@
 use super::*;
 use crate::{
     protocol::{Exit, Size},
+    pty::child_waitable,
     ring::CAPACITY,
 };
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, Stdio};
 use std::thread;
 
 struct StopOnDrop<'a>(&'a Stop);
@@ -56,27 +58,36 @@ fn client_pair(server: &mut Server) -> (usize, Client, UnixStream) {
 }
 
 fn add_session(server: &mut Server, home: &Path, uuid: Uuid, script: &str) -> (usize, UnixStream) {
+    add_session_argv(server, home, uuid, &["/bin/sh", "-c", script])
+}
+
+fn add_session_argv(
+    server: &mut Server,
+    home: &Path,
+    uuid: Uuid,
+    argv: &[&str],
+) -> (usize, UnixStream) {
     let (id, mut client, peer) = client_pair(server);
-    server.request(
-        id,
-        &mut client,
-        Request::Spawn {
-            request_id: 1,
-            uuid,
-            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
-            cwd: home.to_str().unwrap().into(),
-            env: vec![],
-            size: Size {
-                cols: 80,
-                rows: 24,
-                cell_w: 8,
-                cell_h: 16,
-            },
-        },
-    );
+    server.request(id, &mut client, spawn_request(home, uuid, argv));
     assert!(server.sessions.contains_key(&uuid));
     server.clients.insert(id, client);
     (id, peer)
+}
+
+fn spawn_request(home: &Path, uuid: Uuid, argv: &[&str]) -> Request {
+    Request::Spawn {
+        request_id: 1,
+        uuid,
+        argv: argv.iter().map(|&arg| arg.into()).collect(),
+        cwd: home.to_str().unwrap().into(),
+        env: vec![],
+        size: Size {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+        },
+    }
 }
 
 fn fill_socket(socket: &mut UnixStream) -> u64 {
@@ -95,6 +106,23 @@ fn fill_socket(socket: &mut UnixStream) -> u64 {
         }
     }
     filled
+}
+
+fn wait_for_pty_read_pause(server: &mut Server, uuid: Uuid) {
+    let paused = server.sessions[&uuid].pause_read_at();
+    let mut buf = [0; MAX_DATA];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.sessions[&uuid].ring.tail() < paused {
+        server.session(uuid).unwrap().read_ready = true;
+        server.service_sessions(&mut buf, Instant::now());
+        assert!(
+            Instant::now() < deadline,
+            "PTY did not fill the read window"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(server.sessions[&uuid].ring.tail(), paused);
+    assert!(server.sessions[&uuid].read_can_resume(|| None));
 }
 
 fn send(socket: &mut UnixStream, request: Request) {
@@ -119,6 +147,81 @@ fn until(socket: &mut UnixStream, predicate: impl Fn(&Message) -> bool) -> Messa
         }
         assert!(Instant::now() < deadline, "last frame: {message:?}");
     }
+}
+
+#[test]
+fn spawn_timeout_keeps_serving_and_reaps_child() {
+    struct WaitOnDrop(Child);
+    impl Drop for WaitOnDrop {
+        fn drop(&mut self) {
+            // The input pipe closes on unwind, letting cat exit. This wait
+            // cleans up on failure if the server did not take ownership.
+            let _ = self.0.wait();
+        }
+    }
+
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let mut server = Server::open(Config::new(home.path())).unwrap();
+    let (client_id, client, mut peer) = client_pair(&mut server);
+    server.clients.insert(client_id, client);
+    let reply_limit = Duration::from_secs(3);
+    peer.set_read_timeout(Some(reply_limit)).unwrap();
+
+    // Keep a real child alive past the simulated timeout to exercise the
+    // handoff that happens when SIGKILL has not made the process waitable yet.
+    let mut blocked = WaitOnDrop(
+        Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = blocked.0.id() as libc::pid_t;
+    let input = blocked.0.stdin.take().unwrap();
+    server.spawn_fault = Some(SpawnError::PendingReap {
+        error: io::Error::from_raw_os_error(libc::ETIMEDOUT),
+        pid,
+    });
+
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| server.serve(Some(&stop)).unwrap());
+        let _stop_on_failure = StopOnDrop(&stop);
+        let start = Instant::now();
+        send(
+            &mut peer,
+            spawn_request(home.path(), uuid(9), &["/usr/bin/true"]),
+        );
+        assert!(matches!(
+            recv(&mut peer),
+            Message::Error {
+                request_id: 1,
+                code: ErrorCode::System,
+                ..
+            }
+        ));
+        assert!(start.elapsed() < reply_limit);
+        send(&mut peer, Request::List { request_id: 2 });
+        assert_eq!(
+            recv(&mut peer),
+            Message::Sessions {
+                request_id: 2,
+                sessions: vec![]
+            }
+        );
+        assert!(!child_waitable(pid).unwrap());
+
+        drop(input);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child_waitable(pid) {
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => break,
+                result => assert!(Instant::now() < deadline, "child not reaped: {result:?}"),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop.request().unwrap();
+        worker.join().unwrap();
+    });
 }
 
 #[test]
@@ -260,6 +363,7 @@ fn backpressure_root_exit_while_paused_delivers_the_tail_before_exit() {
         &server.queue,
         server.close_grace,
         server.ring_capacity,
+        &mut server.reap_only,
     )
     .unwrap();
     assert_eq!(session.pause_read_at(), paused);
@@ -272,18 +376,7 @@ fn backpressure_root_exit_while_paused_delivers_the_tail_before_exit() {
     server.sessions.insert(uuid, session);
     // Fill and pause the read window before permitting the child to write
     // its four-byte footer and exit. The owner still isn't reading.
-    let mut buf = [0; MAX_DATA];
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while server.sessions[&uuid].ring.tail() < paused {
-        server.session(uuid).unwrap().read_ready = true;
-        server.service_sessions(&mut buf, Instant::now());
-        assert!(
-            Instant::now() < deadline,
-            "PTY did not fill the read window"
-        );
-        thread::sleep(Duration::from_millis(1));
-    }
-    assert!(server.sessions[&uuid].read_can_resume(|| None));
+    wait_for_pty_read_pause(&mut server, uuid);
     let mut observer = UnixStream::connect(socket_path).unwrap();
     observer
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -349,6 +442,143 @@ fn backpressure_root_exit_while_paused_delivers_the_tail_before_exit() {
         assert!(output[..output.len() - 4].iter().all(|&b| b == 0));
         assert!(output.ends_with(b"tail"));
         std::fs::write(home.path().join("release"), []).unwrap();
+        stop.request().unwrap();
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn controlling_terminal_exit_finishes_when_owner_reads_again() {
+    controlling_terminal_exit_while_paused(false);
+}
+
+#[test]
+fn controlling_terminal_exit_finishes_when_owner_disconnects() {
+    controlling_terminal_exit_while_paused(true);
+}
+
+fn controlling_terminal_exit_while_paused(disconnect: bool) {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let mut config = Config::new(home.path());
+    config.ring_capacity = MAX_DATA;
+    let mut server = Server::open(config).unwrap();
+    let uuid = uuid(1);
+    let paused = MAX_DATA / 2;
+    let script = format!(
+        r#"
+        : </dev/tty || exit 2
+        /bin/dd if=/dev/zero bs={paused} count=1 2>/dev/null || exit 3
+        while [[ ! -f finish ]]; do /bin/sleep .02; done
+        printf tail
+        exit 7
+    "#,
+    );
+    let (owner, mut peer) = add_session_argv(
+        &mut server,
+        home.path(),
+        uuid,
+        &["/bin/zsh", "-f", "-c", &script],
+    );
+    let filled = fill_socket(&mut server.clients.get_mut(&owner).unwrap().socket);
+    wait_for_pty_read_pause(&mut server, uuid);
+    let pid = server.sessions[&uuid].pty.pid();
+    let (observer_id, observer, mut observer_peer) = client_pair(&mut server);
+    server.clients.insert(observer_id, observer);
+    let mut snapshot = || {
+        send(&mut observer_peer, Request::List { request_id: 2 });
+        match recv(&mut observer_peer) {
+            Message::Sessions {
+                request_id: 2,
+                mut sessions,
+            } if sessions.len() == 1 => {
+                let session = sessions.pop().unwrap();
+                assert_eq!(session.uuid, uuid);
+                session
+            }
+            other => panic!("unexpected session list: {other:?}"),
+        }
+    };
+
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| server.serve(Some(&stop)).unwrap());
+        let _stop_on_failure = StopOnDrop(&stop);
+        std::fs::write(home.path().join("finish"), []).unwrap();
+        // Darwin ps marks a process trying to exit with E. Wait for this
+        // before releasing backpressure so the tail is still in the PTY.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pid_arg = pid.to_string();
+        loop {
+            let status = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid_arg])
+                .output()
+                .unwrap();
+            if status.status.success() && status.stdout.contains(&b'E') {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "leader did not start exiting while paused"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!child_waitable(pid).unwrap());
+        let before = snapshot();
+        assert_eq!((before.tail, before.exit), (paused as u64, None));
+
+        if disconnect {
+            drop(peer);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let after = snapshot();
+                if after.exit == Some(Exit::Code(7)) {
+                    assert_eq!(after.tail, (paused + 4) as u64);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "exit not recorded after disconnect: {after:?}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            assert_eq!(
+                io::copy(&mut Read::by_ref(&mut peer).take(filled), &mut io::sink()).unwrap(),
+                filled
+            );
+            assert_eq!(
+                recv(&mut peer),
+                Message::Spawned {
+                    request_id: 1,
+                    uuid,
+                    pid
+                }
+            );
+            let mut output = Vec::new();
+            loop {
+                match recv(&mut peer) {
+                    Message::Output {
+                        uuid: actual,
+                        offset,
+                        bytes,
+                    } => {
+                        assert_eq!((actual, offset), (uuid, output.len() as u64));
+                        output.extend(bytes);
+                    }
+                    Message::Exit {
+                        uuid: actual,
+                        exit: Exit::Code(7),
+                    } => {
+                        assert_eq!(actual, uuid);
+                        break;
+                    }
+                    other => panic!("unexpected after resuming reads: {other:?}"),
+                }
+            }
+            assert_eq!(output.len(), paused + 4);
+            assert!(output[..paused].iter().all(|&byte| byte == 0));
+            assert_eq!(&output[paused..], b"tail");
+        }
         stop.request().unwrap();
         worker.join().unwrap();
     });
@@ -789,6 +1019,7 @@ fn close_timeout_delivers_tail_and_waitable_exit_before_detached() {
         &server.queue,
         server.close_grace,
         server.ring_capacity,
+        &mut server.reap_only,
     )
     .unwrap();
     let (owner, mut client, mut peer) = client_pair(&mut server);

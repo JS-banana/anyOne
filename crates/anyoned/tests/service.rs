@@ -6,6 +6,8 @@ mod bench;
 mod descendants;
 #[path = "service/lifecycle.rs"]
 mod lifecycle;
+#[path = "service/spawn.rs"]
+mod spawn;
 #[path = "service/support.rs"]
 mod support;
 

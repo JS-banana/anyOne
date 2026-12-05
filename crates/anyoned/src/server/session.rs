@@ -59,9 +59,18 @@ impl Session {
         queue: &Queue,
         close_grace: Duration,
         ring_capacity: usize,
+        reap_only: &mut Vec<libc::pid_t>,
     ) -> io::Result<Self> {
-        let master = pty.master().ok_or(io::ErrorKind::NotConnected)?;
-        queue.watch(master as usize, id, libc::EVFILT_READ, libc::EV_ADD, 0)?;
+        let watch_master = pty
+            .master()
+            .ok_or_else(|| io::ErrorKind::NotConnected.into())
+            .and_then(|master| {
+                queue.watch(master as usize, id, libc::EVFILT_READ, libc::EV_ADD, 0)
+            });
+        if let Err(error) = watch_master {
+            pty.discard_unregistered(reap_only);
+            return Err(error);
+        }
         let mut s = Self {
             id,
             pty,
@@ -100,6 +109,7 @@ impl Session {
             libc::NOTE_EXIT,
         ) {
             if error.raw_os_error() != Some(libc::ESRCH) {
+                s.pty.discard_unregistered(reap_only);
                 return Err(error);
             }
             // Short-lived commands may have exited before registration.
