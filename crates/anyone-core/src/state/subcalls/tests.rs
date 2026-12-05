@@ -129,7 +129,7 @@ fn real_process_pipes_growth_log_exit_and_expiry() {
             && observer
                 .calls
                 .iter()
-                .any(|c| c.process.pid == closed && c.fds.stdin == StdinKind::PipeClosed)
+                .any(|c| c.process.pid == closed && c.stdin == StdinKind::PipeClosed)
     });
     assert!(observer.scan(&roots, start + Duration::from_millis(110), wall + 110));
     let calls = observer.snapshots(start + Duration::from_millis(110));
@@ -198,7 +198,7 @@ fn real_process_pipes_growth_log_exit_and_expiry() {
 }
 
 #[test]
-fn keeps_only_outer_call_after_parent_exits_and_rejects_stale_root() {
+fn blocks_unreadable_ancestors_and_replaces_an_existing_inner_call() {
     let temp = temp();
     let dir = temp.path();
     script(
@@ -237,10 +237,56 @@ fn keeps_only_outer_call_after_parent_exits_and_rejects_stale_root() {
     assert!(!observer.scan(&HashMap::from([(session, Some(stale))]), now, wall));
 
     let roots = HashMap::from([(session, Some(root_process))]);
+    let mut table = ProcessTable::read().unwrap();
+    let mut args = InvocationArgs::new().unwrap();
+    table.processes.get_mut(&outer).unwrap().traced = true;
+    assert!(!observer.discover(
+        &table,
+        &roots,
+        |pid, source| args.read(pid, source),
+        now,
+        wall
+    ));
+    table.processes.get_mut(&outer).unwrap().traced = false;
+    assert!(!observer.discover(
+        &table,
+        &roots,
+        |pid, source| {
+            if pid == outer {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                args.read(pid, source)
+            }
+        },
+        now,
+        wall
+    ));
+    assert!(observer.calls.is_empty());
+
+    // The outer PID may previously have had nonmatching argv (e.g. before
+    // exec). When it becomes a call, remove the previously observed inner PID.
+    assert!(observer.discover(
+        &table,
+        &roots,
+        |pid, source| {
+            if pid == outer {
+                Ok(None)
+            } else {
+                args.read(pid, source)
+            }
+        },
+        now,
+        wall
+    ));
+    assert_eq!(observer.calls.len(), 1);
+    assert_eq!(observer.calls[0].process.pid, inner);
+    observer
+        .follow(Some((observer.calls[0].id, SubcallStream::Stdout)), now)
+        .unwrap();
     assert!(observer.scan(&roots, now, wall));
     assert_eq!(observer.calls.len(), 1);
     assert_eq!(observer.calls[0].process.pid, outer);
-    assert_ne!(observer.calls[0].process.pid, inner);
+    assert!(observer.following.is_none());
     let id = observer.calls[0].id;
 
     fs::write(dir.join("release-root"), b"").unwrap();
@@ -264,20 +310,38 @@ fn keeps_only_outer_call_after_parent_exits_and_rejects_stale_root() {
 }
 
 #[test]
-fn attributes_a_new_launchd_adoptee_by_exact_marker() {
+fn attributes_an_orphan_even_after_the_descendant_budget_is_exhausted() {
     let temp = temp();
     let dir = temp.path();
-    // Native shell copy gives the fixture the eligible kernel name "codex".
-    // It interprets the local file "exec", keeping a Codex-shaped argv.
-    let executable = dir.join("codex");
-    fs::copy("/bin/bash", &executable).unwrap();
-    let signed = Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(executable)
+    // A native fixture has the eligible kernel name "codex" after adoption.
+    let source = dir.join("fixture.c");
+    fs::write(
+        &source,
+        r#"
+#include <stdio.h>
+#include <unistd.h>
+int main(void) {
+    FILE *ready = fopen("orphan.pid", "w");
+    if (!ready) return 1;
+    fprintf(ready, "%d\n", getpid());
+    fclose(ready);
+    while (access("orphan.keep", F_OK) == 0) usleep(20000);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let built = Command::new("/usr/bin/cc")
+        .arg(source)
+        .arg("-o")
+        .arg(dir.join("codex"))
         .output()
         .unwrap();
-    assert!(signed.status.success(), "{:?}", signed.stderr);
-    script(dir, "exec", FAKE);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
     fs::write(dir.join("orphan.keep"), b"").unwrap();
     let session = uuid();
     let marker = model::uuid_text(&session);
@@ -299,16 +363,49 @@ fn attributes_a_new_launchd_adoptee_by_exact_marker() {
             .get(&pid)
             .is_some_and(|p| p.parent == 1)
     });
-    let table = ProcessTable::read().unwrap();
+    let mut table = ProcessTable::read().unwrap();
     assert!(table.processes[&pid].orphan_candidate);
     let mut observer = Observer::default();
     let now = Instant::now();
     let wall = model::now().unwrap();
     assert!(!observer.scan(&HashMap::from([(uuid(), None)]), now, wall));
-    assert!(observer.scan(&HashMap::from([(session, None)]), now, wall));
+    let fake = |pid, parent| Process {
+        fingerprint: Fingerprint { pid, started_at: 1 },
+        parent,
+        _group: 0,
+        same_user: true,
+        traced: false,
+        orphan_candidate: false,
+    };
+    let fake_root = fake(2_000_000, 0);
+    table.processes.insert(fake_root.fingerprint.pid, fake_root);
+    let children = (2_000_001..).take(MAX_VISITED).collect::<Vec<_>>();
+    for &child in &children {
+        table
+            .processes
+            .insert(child, fake(child, fake_root.fingerprint.pid));
+    }
+    table.children.insert(fake_root.fingerprint.pid, children);
+    let mut args = InvocationArgs::new().unwrap();
+    let mut examined = 0;
+    assert!(observer.discover(
+        &table,
+        &HashMap::from([(session, Some(fake_root.fingerprint))]),
+        |pid, source| {
+            if pid > 2_000_000 {
+                examined += 1;
+                Ok(None)
+            } else {
+                args.read(pid, source)
+            }
+        },
+        now,
+        wall
+    ));
+    assert_eq!(examined, MAX_VISITED - MAX_ORPHANS);
     assert_eq!(observer.calls.len(), 1);
     let call = &observer.calls[0];
-    assert_eq!(call.fds.stdin, StdinKind::DevNull);
+    assert_eq!(call.stdin, StdinKind::DevNull);
     assert_eq!(call.details.model.as_deref(), Some("orphan"));
     assert_eq!(call.session, session);
     assert_eq!(call.process.pid, pid);
@@ -329,6 +426,7 @@ fn cpu_window_and_publication_are_independent() {
             cwd: None,
             output: None,
         },
+        Tracking::new(1, Vec::new()),
         now,
     );
     assert!(!c.sample_cpu(now, idle, Some(10)));
@@ -358,6 +456,7 @@ fn capacity_prefers_live_calls_and_evicts_the_earliest_end() {
                 cwd: None,
                 output: None
             },
+            Vec::new(),
             start,
             1000,
         ));
@@ -407,6 +506,7 @@ fn tail_resets_appends_rotates_and_stops() {
             cwd: None,
             output: Some(log.clone()),
         },
+        Tracking::new(1, Vec::new()),
         now,
     );
     observer.calls.push(call);
@@ -663,4 +763,171 @@ fn scan_latency() {
         times[95],
         times[100]
     );
+}
+
+#[test]
+fn uncertain_pids_retry_without_full_scans_and_end_at_last_confirmation() {
+    let now = Instant::now();
+    let process = Fingerprint {
+        pid: -1,
+        started_at: 1_000_000,
+    };
+    let details = || Details {
+        agent: AgentKind::Codex,
+        model: None,
+        effort: None,
+        cwd: None,
+        output: None,
+    };
+    let session = uuid();
+    let mut observer = Observer::default();
+    assert!(observer.insert(session, process, details(), Vec::new(), now, 1000));
+    assert!(observer.insert(
+        session,
+        Fingerprint { pid: -2, ..process },
+        details(),
+        Vec::new(),
+        now,
+        1000
+    ));
+
+    let failed = || Err(std::io::ErrorKind::PermissionDenied.into());
+    assert!(observer.refresh(now, 2000, false, |current| {
+        if current == process {
+            current.liveness(failed())
+        } else {
+            current.liveness(Ok(Some(process.started_at + 1)))
+        }
+    }));
+    assert_eq!(observer.calls[1].ended, Some((now, 2000)));
+    assert_eq!(observer.calls[0].ended, None);
+    assert!(observer.scan_deadline(false, now).is_none());
+
+    for (at, next) in [(1, 3), (3, 7), (7, 15), (15, 23), (23, 30)] {
+        let due = now + Duration::from_secs(at);
+        assert_eq!(observer.retry_deadline(), Some(due));
+        assert!(
+            !observer.refresh(due - Duration::from_millis(1), 2000, true, |_| {
+                panic!("must wait for retry deadline")
+            })
+        );
+        assert!(!observer.refresh(due, 2000, true, |current| current.liveness(failed())));
+        assert_eq!(
+            observer.retry_deadline(),
+            Some(now + Duration::from_secs(next))
+        );
+        assert!(observer.scan_deadline(false, due).is_none());
+    }
+    let cutoff = now + Duration::from_secs(30);
+    assert!(observer.refresh(cutoff, 32_000, true, |current| current.liveness(failed())));
+    assert_eq!(observer.calls[0].ended, Some((cutoff, 1000)));
+    assert_eq!(observer.retry_deadline(), None);
+    assert_eq!(observer.scans, 0);
+}
+
+#[test]
+fn exiting_process_checks_the_end_of_an_oversize_log() {
+    let temp = temp();
+    let dir = temp.path();
+    script(
+        dir,
+        "codex",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > ready
+until [ -e finish ]; do /bin/sleep .01; done
+/usr/bin/head -c 307200 /dev/zero | /usr/bin/tr '\000' x >&2
+printf '\n%s\n' "ERROR: You've hit your usage limit." >&2
+"#,
+    );
+    let root = Group::shell(
+        dir,
+        r#"
+        ./codex exec -o result >stdout 2>stderr &
+        wait
+        while [ ! -e release ]; do /bin/sleep .05; done
+    "#,
+    );
+    let pid = ready(dir, "ready");
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    let mut observer = Observer::default();
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    assert_eq!(observer.calls[0].warning, SubcallWarning::None);
+    fs::write(dir.join("finish"), b"").unwrap();
+    eventually(|| start_time(pid).unwrap().is_none());
+    assert!(fs::metadata(dir.join("stderr")).unwrap().len() > 300 * 1024);
+
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    assert!(observer.calls[0].ended.is_some());
+    assert_eq!(
+        observer.calls[0].warning,
+        SubcallWarning::Log("ERROR: You've hit your usage limit.".into())
+    );
+}
+
+#[test]
+fn closed_stdout_remains_the_result_and_keeps_its_tail() {
+    let temp = temp();
+    let dir = temp.path().canonicalize().unwrap();
+    script(
+        &dir,
+        "pi",
+        r#"#!/bin/sh
+printf 'final answer\n'
+printf '%s\n' "$$" > ready
+until [ -e close ]; do /bin/sleep .01; done
+exec 1>&-
+: > closed
+until [ -e finish ]; do /bin/sleep .01; done
+"#,
+    );
+    let root = Group::shell(
+        &dir,
+        r#"
+        ./pi -p >result &
+        wait
+        while [ ! -e release ]; do /bin/sleep .05; done
+    "#,
+    );
+    let pid = ready(&dir, "ready");
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    let mut observer = Observer::default();
+    let now = Instant::now();
+    let wall = model::now().unwrap();
+    assert!(observer.scan(&roots, now, wall));
+    assert_eq!(
+        observer.calls[0].path(SubcallStream::Result),
+        Some(dir.join("result").as_path())
+    );
+    let original = observer.calls[0].stdout.as_ref().unwrap().clone();
+
+    observer
+        .follow(Some((observer.calls[0].id, SubcallStream::Result)), now)
+        .unwrap();
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let sink = updates.clone();
+    let capture = move |event: Event<'_>| {
+        if let Event::SubcallLog(log) = event {
+            sink.lock().unwrap().push((log.reset, log.text.to_owned()));
+        }
+    };
+    observer.tick_follow(now, &capture);
+    fs::write(dir.join("close"), b"").unwrap();
+    eventually(|| dir.join("closed").exists());
+    assert!(Descriptors::read(pid).stdout.is_none());
+    observer.scan(&roots, now + SCAN_INTERVAL, wall + 1000);
+    observer.tick_follow(now + SCAN_INTERVAL, &capture);
+    assert_eq!(
+        observer.calls[0].stdout.as_ref().unwrap().inode,
+        original.inode
+    );
+    assert_eq!(
+        updates.lock().unwrap().as_slice(),
+        [(true, "final answer\n".into())]
+    );
+
+    fs::write(dir.join("finish"), b"").unwrap();
+    eventually(|| start_time(pid).unwrap().is_none());
+    observer.scan(&roots, now + SCAN_INTERVAL * 2, wall + 2000);
+    assert!(observer.calls[0].ended.is_some());
+    assert_eq!(observer.calls[0].warning, SubcallWarning::None);
 }

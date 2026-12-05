@@ -1,4 +1,4 @@
-use crate::text::is_display_char;
+use crate::{observe::processes::OutputFile, text::is_display_char};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
@@ -42,6 +42,10 @@ impl FileStamp {
     pub(super) fn same_file(self, other: Self) -> bool {
         self.device == other.device && self.inode == other.inode
     }
+
+    pub(super) fn matches_fd(self, file: &OutputFile) -> bool {
+        self.device == file.device && self.inode == file.inode
+    }
 }
 
 fn open_regular(path: &Path) -> io::Result<(File, FileStamp)> {
@@ -64,6 +68,17 @@ struct Cursor {
 }
 
 impl Cursor {
+    fn seek_tail(&mut self, file: &mut File, stamp: FileStamp, limit: usize) -> io::Result<bool> {
+        self.offset = stamp.len.saturating_sub(limit as u64);
+        let Some(before) = self.offset.checked_sub(1) else {
+            return Ok(false);
+        };
+        let mut previous = [0];
+        file.seek(SeekFrom::Start(before))?;
+        file.read_exact(&mut previous)?;
+        Ok(previous[0] != b'\n')
+    }
+
     fn needs_reset(&self, stamp: FileStamp) -> bool {
         self.stamp
             .is_none_or(|old| !old.same_file(stamp) || stamp.len < old.len)
@@ -98,12 +113,32 @@ impl WarningLog {
         ended: bool,
     ) -> (usize, Option<String>) {
         let mut used = 0;
-        if let Some((file, stamp)) = path.and_then(|path| open_regular(path).ok()) {
+        if let Some((mut file, stamp)) = path.and_then(|path| open_regular(path).ok()) {
             if self.cursor.needs_reset(stamp) {
                 *self = Self::default();
             }
+            let skip_partial =
+                if ended && stamp.len.saturating_sub(self.cursor.offset) > budget as u64 {
+                    // No more observation rounds will run for this process. Check
+                    // the most recent complete lines, including its final errors.
+                    *self = Self::default();
+                    match self.cursor.seek_tail(&mut file, stamp, budget) {
+                        Ok(skip) => skip,
+                        Err(_) => return (0, None),
+                    }
+                } else {
+                    false
+                };
             if let Ok(bytes) = self.cursor.read(file, stamp, budget) {
                 used = bytes.len();
+                let bytes = if skip_partial {
+                    bytes
+                        .iter()
+                        .position(|&byte| byte == b'\n')
+                        .map_or(&[][..], |position| &bytes[position + 1..])
+                } else {
+                    &bytes
+                };
                 for chunk in bytes.split_inclusive(|&b| b == b'\n') {
                     let read = chunk.len().min(LINE_LIMIT - self.line.len());
                     self.line.extend_from_slice(&chunk[..read]);
@@ -156,13 +191,19 @@ impl WarningLogs {
         ended: bool,
     ) -> Option<String> {
         let stderr = stderr.filter(|&path| stdout != Some(path));
+        if ended {
+            return self.0[0]
+                .update(stdout, WARNING_LIMIT, true)
+                .1
+                .or_else(|| self.0[1].update(stderr, WARNING_LIMIT, true).1);
+        }
         let stdout_budget = if stderr.is_some() {
             WARNING_LIMIT / 2
         } else {
             WARNING_LIMIT
         };
-        let (used, line) = self.0[0].update(stdout, stdout_budget, ended);
-        line.or_else(|| self.0[1].update(stderr, WARNING_LIMIT - used, ended).1)
+        let (used, line) = self.0[0].update(stdout, stdout_budget, false);
+        line.or_else(|| self.0[1].update(stderr, WARNING_LIMIT - used, false).1)
     }
 }
 
@@ -188,14 +229,7 @@ impl Tail {
         };
         let reset = self.cursor.needs_reset(stamp);
         if reset {
-            self.cursor.offset = stamp.len.saturating_sub(TAIL_LIMIT as u64);
-            self.skip_partial = false;
-            if let Some(before) = self.cursor.offset.checked_sub(1) {
-                let mut previous = [0];
-                file.seek(SeekFrom::Start(before)).ok()?;
-                file.read_exact(&mut previous).ok()?;
-                self.skip_partial = previous[0] != b'\n';
-            }
+            self.skip_partial = self.cursor.seek_tail(&mut file, stamp, TAIL_LIMIT).ok()?;
             self.sanitize = Sanitize::default();
         }
         let bytes = self.cursor.read(file, stamp, TAIL_LIMIT).ok()?;

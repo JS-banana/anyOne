@@ -17,17 +17,65 @@ pub(crate) struct Fingerprint {
 
 impl Fingerprint {
     pub fn is_current(self) -> bool {
-        matches!(start_time(self.pid), Ok(Some(started)) if started == self.started_at)
+        self.liveness(start_time(self.pid)) == Liveness::Alive
+    }
+
+    pub fn liveness(self, started_at: io::Result<Option<i64>>) -> Liveness {
+        match started_at {
+            Ok(Some(started)) if started == self.started_at => Liveness::Alive,
+            Ok(_) => Liveness::Ended,
+            Err(_) => Liveness::Unconfirmed,
+        }
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Liveness {
+    Alive,
+    Ended,
+    Unconfirmed,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Process {
     pub fingerprint: Fingerprint,
     pub parent: i32,
     // Record the group without using it for attribution. Descendants can setsid.
     pub _group: i32,
     pub same_user: bool,
+    pub traced: bool,
     pub orphan_candidate: bool,
+}
+
+impl Process {
+    fn from_bsd(pid: i32, info: libc::proc_bsdinfo, uid: u32) -> io::Result<Self> {
+        const PROC_FLAG_TRACED: u32 = 2;
+        let parent = info.pbi_ppid as i32;
+        let same_user = info.pbi_uid == uid;
+        let traced = info.pbi_flags & PROC_FLAG_TRACED != 0;
+        let orphan_candidate = parent == 1 && same_user && !traced && {
+            let name = info.pbi_comm.map(|c| c as u8);
+            let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            invocation::orphan_name(&name[..end])
+        };
+        Ok(Self {
+            fingerprint: Fingerprint {
+                pid,
+                started_at: started_at(&info)?,
+            },
+            parent,
+            _group: info.pbi_pgid as i32,
+            same_user,
+            traced,
+            orphan_candidate,
+        })
+    }
+
+    pub fn read(pid: i32) -> Option<Self> {
+        // SAFETY: geteuid has no arguments and cannot access Rust memory.
+        let uid = unsafe { libc::geteuid() };
+        Self::from_bsd(pid, bsd_info(pid).ok()??, uid).ok()
+    }
 }
 
 pub(crate) struct ProcessTable {
@@ -64,29 +112,12 @@ impl ProcessTable {
             let Ok(Some(info)) = bsd_info(pid) else {
                 continue;
             };
-            let Ok(started_at) = started_at(&info) else {
-                continue;
-            };
-            let parent = info.pbi_ppid as i32;
-            let same_user = info.pbi_uid == uid;
-            let orphan_candidate = parent == 1 && same_user && {
-                let name = info.pbi_comm.map(|c| c as u8);
-                let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-                invocation::orphan_name(&name[..end])
-            };
-            processes.insert(
-                pid,
-                Process {
-                    fingerprint: Fingerprint { pid, started_at },
-                    parent,
-                    _group: info.pbi_pgid as i32,
-                    same_user,
-                    orphan_candidate,
-                },
-            );
+            if let Ok(process) = Process::from_bsd(pid, info, uid) {
+                processes.insert(pid, process);
+            }
         }
         let mut children = HashMap::<i32, Vec<i32>>::new();
-        for process in processes.values() {
+        for process in processes.values().filter(|p| !p.traced) {
             children
                 .entry(process.parent)
                 .or_default()
@@ -100,16 +131,48 @@ impl ProcessTable {
         })
     }
 
-    pub fn alive(&self, fingerprint: Fingerprint) -> bool {
-        self.processes.get(&fingerprint.pid).map_or_else(
-            // A process may have been absent from the non-atomic list, or
-            // unavailable for a reason other than exit. Keep it on uncertainty.
-            || match start_time(fingerprint.pid) {
-                Ok(started) => started == Some(fingerprint.started_at),
-                Err(_) => true,
-            },
-            |process| process.fingerprint == fingerprint,
-        )
+    pub fn liveness(&self, fingerprint: Fingerprint) -> Liveness {
+        let started = self.processes.get(&fingerprint.pid).map_or_else(
+            || start_time(fingerprint.pid),
+            |process| Ok(Some(process.fingerprint.started_at)),
+        );
+        fingerprint.liveness(started)
+    }
+
+    pub fn verified_ancestry(
+        &self,
+        child: Fingerprint,
+        root: Fingerprint,
+        limit: usize,
+        mut read: impl FnMut(i32) -> Option<Process>,
+    ) -> Option<Vec<Fingerprint>> {
+        let mut child = child;
+        let mut ancestors = Vec::new();
+        for _ in 0..=limit {
+            let snapshot = self.processes.get(&child.pid)?;
+            let current = read(child.pid)?;
+            if snapshot.fingerprint != child
+                || current.fingerprint != child
+                || snapshot.traced
+                || current.traced
+                || !current.same_user
+            {
+                return None;
+            }
+            if child == root {
+                return Some(ancestors);
+            }
+            if current.parent != snapshot.parent {
+                return None;
+            }
+            let parent = self.processes.get(&current.parent)?.fingerprint;
+            if child.started_at < parent.started_at {
+                return None;
+            }
+            ancestors.push(parent);
+            child = parent;
+        }
+        None
     }
 }
 
@@ -125,31 +188,41 @@ impl InvocationArgs {
         argument_buffer().map(Self)
     }
 
-    pub fn read(&mut self, pid: i32, source: Source<'_>) -> Option<(Uuid, Details)> {
-        let bytes = process_strings(pid, &mut self.0).ok()??;
-        let (executable, count, mut strings) = command_strings(bytes)?;
+    pub fn read(&mut self, pid: i32, source: Source<'_>) -> io::Result<Option<(Uuid, Details)>> {
+        let bytes = process_strings(pid, &mut self.0)?.ok_or(io::ErrorKind::NotFound)?;
+        let (executable, count, mut strings) =
+            command_strings(bytes).ok_or(io::ErrorKind::InvalidData)?;
         let args = strings
             .by_ref()
             .take(count)
             .map(|arg| Some(OsStr::from_bytes(arg.strip_suffix(&[0])?)))
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>()
+            .ok_or(io::ErrorKind::InvalidData)?;
         if args.len() != count {
-            return None;
+            return Err(io::ErrorKind::InvalidData.into());
         }
         let uuid = match source {
             Source::Descendant(uuid) => uuid,
             Source::Orphan(sessions) => {
-                let marker = strings
+                let Some(marker) = strings
                     .map_while(|entry| entry.strip_suffix(&[0]).filter(|entry| !entry.is_empty()))
-                    .find_map(|entry| entry.strip_prefix(b"ANYONE_SESSION_ID="))?;
-                let uuid = Uuid::new(marker.try_into().ok()?)?;
+                    .find_map(|entry| entry.strip_prefix(b"ANYONE_SESSION_ID="))
+                else {
+                    return Ok(None);
+                };
+                let Some(uuid) = marker.try_into().ok().and_then(Uuid::new) else {
+                    return Ok(None);
+                };
                 if uuid.as_bytes() != marker || !sessions.contains(&uuid) {
-                    return None;
+                    return Ok(None);
                 }
                 uuid
             }
         };
-        let parsed = invocation::parse(&args, Path::new(OsStr::from_bytes(executable)))?;
+        let Some(parsed) = invocation::parse(&args, Path::new(OsStr::from_bytes(executable)))
+        else {
+            return Ok(None);
+        };
         let process_cwd = cwd(pid).ok().flatten();
         let absolute = |path: &Path| {
             if path.is_absolute() {
@@ -162,7 +235,7 @@ impl InvocationArgs {
             Some(path) => absolute(path),
             None => process_cwd.clone(),
         };
-        Some((
+        Ok(Some((
             uuid,
             Details {
                 agent: parsed.agent,
@@ -171,7 +244,7 @@ impl InvocationArgs {
                 cwd,
                 output: parsed.output.and_then(absolute),
             },
-        ))
+        )))
     }
 }
 
@@ -197,17 +270,32 @@ pub enum StdinKind {
 #[derive(Default)]
 pub(crate) struct Descriptors {
     pub stdin: StdinKind,
-    pub stdout: Option<PathBuf>,
-    pub stderr: Option<PathBuf>,
+    pub stdout: Option<OutputFile>,
+    pub stderr: Option<OutputFile>,
+}
+
+#[derive(Clone)]
+pub(crate) struct OutputFile {
+    pub path: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+    pub len: u64,
 }
 
 impl Descriptors {
     pub fn read(pid: i32) -> Self {
         let regular = |fd| {
             let vnode = vnode_fd(pid, fd).ok()??;
-            (vnode.vip_vi.vi_stat.vst_mode & libc::S_IFMT == libc::S_IFREG)
-                .then(|| vnode_path(&vnode))
-                .flatten()
+            let stat = &vnode.vip_vi.vi_stat;
+            if stat.vst_mode & libc::S_IFMT != libc::S_IFREG {
+                return None;
+            }
+            Some(OutputFile {
+                path: vnode_path(&vnode)?,
+                device: u64::from(stat.vst_dev),
+                inode: stat.vst_ino,
+                len: stat.vst_size.try_into().ok()?,
+            })
         };
         Self {
             stdin: stdin_kind(pid),
@@ -317,6 +405,77 @@ fn timebase() -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ancestry_checks_current_edges_exact_fingerprints_and_trace_flags() {
+        let process = |pid, parent| Process {
+            fingerprint: Fingerprint {
+                pid,
+                started_at: i64::from(pid),
+            },
+            parent,
+            _group: 0,
+            same_user: true,
+            traced: false,
+            orphan_candidate: false,
+        };
+        let root = process(2, 1);
+        let parent = process(3, 2);
+        let child = process(4, 3);
+        let table = ProcessTable {
+            processes: HashMap::from([(2, root), (3, parent), (4, child)]),
+            children: HashMap::new(),
+            listed: 3,
+        };
+        let verify = |changed: Process| {
+            table.verified_ancestry(child.fingerprint, root.fingerprint, 64, |pid| {
+                if pid == changed.fingerprint.pid {
+                    Some(changed)
+                } else {
+                    table.processes.get(&pid).copied()
+                }
+            })
+        };
+        assert_eq!(
+            verify(parent),
+            Some(vec![parent.fingerprint, root.fingerprint])
+        );
+        assert_eq!(
+            verify(Process {
+                traced: true,
+                ..parent
+            }),
+            None
+        );
+        assert_eq!(
+            verify(Process {
+                traced: true,
+                ..child
+            }),
+            None
+        );
+        assert_eq!(verify(Process { parent: 1, ..child }), None);
+        let reused = Process {
+            fingerprint: Fingerprint {
+                started_at: 5,
+                ..parent.fingerprint
+            },
+            ..parent
+        };
+        assert_eq!(verify(reused), None);
+        let older = ProcessTable {
+            processes: HashMap::from([(2, root), (3, reused), (4, child)]),
+            ..table
+        };
+        assert!(
+            older
+                .verified_ancestry(child.fingerprint, root.fingerprint, 64, |pid| older
+                    .processes
+                    .get(&pid)
+                    .copied())
+                .is_none()
+        );
+    }
 
     #[test]
     fn task_cpu_nanoseconds_agree_with_getrusage() {

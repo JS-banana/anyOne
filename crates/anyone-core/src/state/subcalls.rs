@@ -2,15 +2,18 @@ use super::*;
 use crate::{
     agents::AgentKind,
     observe::processes::{
-        Descriptors, Details, Fingerprint, InvocationArgs, ProcessTable, Source, cpu_ns,
+        Descriptors, Details, Fingerprint, InvocationArgs, Liveness, OutputFile, Process,
+        ProcessTable, Source, cpu_ns,
     },
 };
+use liveness::Tracking;
 use logs::{FileStamp, Tail, WarningLogs};
 use std::{
     collections::{HashMap, HashSet},
     time::Duration,
 };
 
+mod liveness;
 mod logs;
 #[cfg(test)]
 mod tests;
@@ -21,6 +24,7 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const CPU_REFRESH: Duration = Duration::from_secs(5);
 const MAX_PER_SESSION: usize = 8;
 const MAX_VISITED: usize = 4096;
+const MAX_ORPHANS: usize = 64;
 const MAX_DEPTH: usize = 64;
 
 #[derive(Clone, Debug)]
@@ -84,8 +88,11 @@ struct Call {
     session: Uuid,
     process: Fingerprint,
     details: Details,
+    tracking: Tracking,
     ended: Option<(Instant, i64)>,
-    fds: Descriptors,
+    stdin: StdinKind,
+    stdout: Option<OutputFile>,
+    stderr: Option<OutputFile>,
     cpu: u64,
     published_cpu: (Instant, u64),
     cpu_window: VecDeque<(Instant, u64)>,
@@ -96,14 +103,24 @@ struct Call {
 }
 
 impl Call {
-    fn new(id: u64, session: Uuid, process: Fingerprint, details: Details, now: Instant) -> Self {
+    fn new(
+        id: u64,
+        session: Uuid,
+        process: Fingerprint,
+        details: Details,
+        tracking: Tracking,
+        now: Instant,
+    ) -> Self {
         Self {
             id,
             session,
             process,
             details,
+            tracking,
             ended: None,
-            fds: Descriptors::default(),
+            stdin: StdinKind::default(),
+            stdout: None,
+            stderr: None,
             cpu: 0,
             published_cpu: (now, 0),
             cpu_window: VecDeque::new(),
@@ -116,12 +133,12 @@ impl Call {
 
     fn path(&self, stream: SubcallStream) -> Option<&Path> {
         match stream {
-            SubcallStream::Stdout => self.fds.stdout.as_deref(),
-            SubcallStream::Stderr => self.fds.stderr.as_deref(),
+            SubcallStream::Stdout => self.stdout.as_ref().map(|file| file.path.as_path()),
+            SubcallStream::Stderr => self.stderr.as_ref().map(|file| file.path.as_path()),
             SubcallStream::Result if self.details.agent == AgentKind::Codex => {
                 self.details.output.as_deref()
             }
-            SubcallStream::Result => self.fds.stdout.as_deref(),
+            SubcallStream::Result => self.stdout.as_ref().map(|file| file.path.as_path()),
         }
     }
 
@@ -132,17 +149,36 @@ impl Call {
         if !self.process.is_current() {
             return false;
         }
-        let fds_changed = self.fds.stdin != fds.stdin
-            || self.fds.stdout != fds.stdout
-            || self.fds.stderr != fds.stderr;
-        self.fds = fds;
+        // Keep the last confirmed vnode for each stream even after the
+        // current descriptor has closed or a libproc query has failed.
+        let outputs_changed = Self::remember_output(&mut self.stdout, fds.stdout)
+            | Self::remember_output(&mut self.stderr, fds.stderr);
+        let fds_changed = self.stdin != fds.stdin || outputs_changed;
+        self.stdin = fds.stdin;
         let cpu_quiet = self.sample_cpu(now, idle, cpu);
         let output_quiet = self.sample_output(now, idle);
         let old_enough =
             wall_ms.saturating_sub(self.process.started_at / 1000) >= idle.as_millis() as i64;
-        let waiting =
-            self.fds.stdin == StdinKind::PipeOpen && old_enough && cpu_quiet && output_quiet;
+        let waiting = self.stdin == StdinKind::PipeOpen && old_enough && cpu_quiet && output_quiet;
         self.update_warning(waiting, false) || fds_changed
+    }
+
+    fn remember_output(saved: &mut Option<OutputFile>, current: Option<OutputFile>) -> bool {
+        let Some(current) = current else {
+            return false;
+        };
+        let changed = saved.as_ref().is_none_or(|old| {
+            old.path != current.path || old.device != current.device || old.inode != current.inode
+        });
+        *saved = Some(current);
+        changed
+    }
+
+    fn finish(&mut self, now: Instant, wall_ms: i64) {
+        self.ended = Some((now, wall_ms));
+        self.update_warning(false, true);
+        self.cpu_window = VecDeque::new();
+        self.logs = WarningLogs::default();
     }
 
     fn sample_cpu(&mut self, now: Instant, idle: Duration, cpu: Option<u64>) -> bool {
@@ -210,8 +246,8 @@ impl Call {
             return false;
         }
         let line = self.logs.update(
-            self.fds.stdout.as_deref(),
-            self.fds.stderr.as_deref(),
+            self.stdout.as_ref().map(|file| file.path.as_path()),
+            self.stderr.as_ref().map(|file| file.path.as_path()),
             ended,
         );
         let warning = if let Some(line) = line {
@@ -219,18 +255,7 @@ impl Call {
             SubcallWarning::Log(line)
         } else if waiting {
             SubcallWarning::WaitingStdin
-        } else if ended
-            && self
-                .path(SubcallStream::Result)
-                .map(FileStamp::read)
-                .is_none_or(|stamp| match stamp {
-                    Ok(stamp) => stamp.len == 0,
-                    Err(err) => matches!(
-                        err.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
-                    ),
-                })
-        {
+        } else if ended && self.no_final_output() {
             SubcallWarning::NoFinalOutput
         } else {
             SubcallWarning::None
@@ -238,6 +263,28 @@ impl Call {
         let changed = self.warning != warning;
         self.warning = warning;
         changed
+    }
+
+    fn no_final_output(&self) -> bool {
+        self.path(SubcallStream::Result)
+            .is_none_or(|path| match FileStamp::read(path) {
+                Ok(stamp) => {
+                    // If the path was reused, the other inode's size says
+                    // nothing about what this call wrote to its stdout.
+                    let saved = self
+                        .stdout
+                        .as_ref()
+                        .filter(|_| self.details.agent != AgentKind::Codex);
+                    saved
+                        .filter(|file| !stamp.matches_fd(file))
+                        .map_or(stamp.len, |file| file.len)
+                        == 0
+                }
+                Err(err) => matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                ),
+            })
     }
 
     fn snapshot(&mut self, now: Instant) -> SubcallSnapshot {
@@ -260,7 +307,7 @@ impl Call {
             started_at_ms: self.process.started_at / 1000,
             ended_at_ms: self.ended.map_or(0, |(_, wall)| wall),
             cpu_ns: self.published_cpu.1,
-            stdin: self.fds.stdin,
+            stdin: self.stdin,
             stdout_path: path(SubcallStream::Stdout),
             stderr_path: path(SubcallStream::Stderr),
             result_path: path(SubcallStream::Result),
@@ -272,7 +319,7 @@ impl Call {
 #[derive(Default)]
 pub(super) struct Observer {
     calls: Vec<Call>,
-    extra: HashMap<Fingerprint, Uuid>,
+    extra: HashMap<Fingerprint, Extra>,
     next_id: u64,
     retention: Retention,
     requested: bool,
@@ -281,6 +328,11 @@ pub(super) struct Observer {
     following: Option<Follow>,
     #[cfg(test)]
     scans: usize,
+}
+
+struct Extra {
+    session: Uuid,
+    tracking: Tracking,
 }
 
 struct Follow {
@@ -294,7 +346,11 @@ type Roots = HashMap<Uuid, Option<Fingerprint>>;
 
 impl Observer {
     fn live(&self) -> bool {
-        !self.extra.is_empty() || self.calls.iter().any(|call| call.ended.is_none())
+        self.extra.values().any(|call| call.tracking.confirmed())
+            || self
+                .calls
+                .iter()
+                .any(|call| call.ended.is_none() && call.tracking.confirmed())
     }
 
     fn scan_deadline(&self, active: bool, now: Instant) -> Option<Instant> {
@@ -305,6 +361,15 @@ impl Observer {
         } else {
             None
         }
+    }
+
+    fn retry_deadline(&self) -> Option<Instant> {
+        self.calls
+            .iter()
+            .filter(|c| c.ended.is_none())
+            .filter_map(|c| c.tracking.deadline())
+            .chain(self.extra.values().filter_map(|c| c.tracking.deadline()))
+            .min()
     }
 
     fn expiry_deadline(&self) -> Option<Instant> {
@@ -326,7 +391,7 @@ impl Observer {
 
     pub(super) fn remove_session(&mut self, uuid: Uuid) {
         self.calls.retain(|c| c.session != uuid);
-        self.extra.retain(|_, owner| *owner != uuid);
+        self.extra.retain(|_, call| call.session != uuid);
         self.check_follow();
     }
 
@@ -360,38 +425,55 @@ impl Observer {
         {
             self.scans += 1;
         }
-        let Ok(table) = ProcessTable::read() else {
-            return false;
-        };
-        self.apply_scan(&table, roots, now, wall_ms)
+        let table = ProcessTable::read().ok();
+        let mut changed = self.refresh(now, wall_ms, false, |process| {
+            table.as_ref().map_or_else(
+                || process.liveness(crate::observe::start_time(process.pid)),
+                |table| table.liveness(process),
+            )
+        });
+        if let (Some(table), Ok(mut args)) = (&table, InvocationArgs::new()) {
+            changed |= self.discover(
+                table,
+                roots,
+                |pid, source| args.read(pid, source),
+                now,
+                wall_ms,
+            );
+        }
+        self.check_follow();
+        changed
     }
 
-    fn apply_scan(
+    fn refresh(
         &mut self,
-        table: &ProcessTable,
-        roots: &Roots,
         now: Instant,
         wall_ms: i64,
+        retry_only: bool,
+        mut query: impl FnMut(Fingerprint) -> Liveness,
     ) -> bool {
         let before = self.extra.len();
-        self.extra.retain(|&process, _| table.alive(process));
+        self.extra.retain(|&process, extra| {
+            let track = &mut extra.tracking;
+            !track.should_check(now, retry_only)
+                || track.update(query(process), now, wall_ms).is_none()
+        });
         let mut changed = before != self.extra.len();
         for call in self.calls.iter_mut().filter(|c| c.ended.is_none()) {
-            if table.alive(call.process) {
+            if !call.tracking.should_check(now, retry_only) {
+                continue;
+            }
+            let status = query(call.process);
+            if let Some(end) = call.tracking.update(status, now, wall_ms) {
+                call.finish(now, end);
+                changed = true;
+            } else if status == Liveness::Alive {
                 changed |= call.sample(now, wall_ms, self.retention.idle);
-            } else {
-                call.ended = Some((now, wall_ms));
-                call.update_warning(false, true);
-                call.cpu_window = VecDeque::new();
-                call.logs = WarningLogs::default();
+            } else if call.warning == SubcallWarning::WaitingStdin {
+                call.warning = SubcallWarning::None;
                 changed = true;
             }
         }
-
-        if let Ok(mut args) = InvocationArgs::new() {
-            changed |= self.discover(table, roots, &mut args, now, wall_ms);
-        }
-        self.check_follow();
         changed
     }
 
@@ -399,7 +481,7 @@ impl Observer {
         &mut self,
         table: &ProcessTable,
         roots: &Roots,
-        args: &mut InvocationArgs,
+        mut read: impl FnMut(i32, Source<'_>) -> std::io::Result<Option<(Uuid, Details)>>,
         now: Instant,
         wall_ms: i64,
     ) -> bool {
@@ -423,61 +505,88 @@ impl Observer {
                 && table
                     .processes
                     .get(&root.pid)
-                    .is_some_and(|p| p.fingerprint == root)
+                    .is_some_and(|p| p.fingerprint == root && p.same_user && !p.traced)
             {
-                stack.push((uuid, root, 0));
+                stack.push((uuid, root, root, 0));
             }
         }
-        while let Some((uuid, parent, depth)) = stack.pop() {
+        while let Some((uuid, root, parent, depth)) = stack.pop() {
             let Some(children) = table.children.get(&parent.pid) else {
                 continue;
             };
             for &pid in children {
-                if visited.len() >= MAX_VISITED {
+                if visited.len() >= MAX_VISITED - MAX_ORPHANS {
                     break;
                 }
                 let process = &table.processes[&pid];
                 let child = process.fingerprint;
-                if child.started_at < parent.started_at
+                if process.traced
+                    || !process.same_user
+                    || child.started_at < parent.started_at
                     || root_ids.contains(&child)
                     || !visited.insert(pid)
                     || known.contains(&child)
                 {
                     continue;
                 }
-                if process.same_user
-                    && let Some((_, details)) = args.read(pid, Source::Descendant(uuid))
-                    && child.is_current()
-                {
-                    changed |= self.insert(uuid, child, details, now, wall_ms);
-                } else if depth + 1 < MAX_DEPTH {
-                    stack.push((uuid, child, depth + 1));
+                match read(pid, Source::Descendant(uuid)) {
+                    Ok(Some((_, details))) => {
+                        if let Some(ancestors) =
+                            table.verified_ancestry(child, root, MAX_DEPTH, Process::read)
+                        {
+                            changed |= self.remove_nested(table, child);
+                            changed |= self.insert(uuid, child, details, ancestors, now, wall_ms);
+                        }
+                    }
+                    Ok(None) if depth + 1 < MAX_DEPTH => stack.push((uuid, root, child, depth + 1)),
+                    // An unreadable ancestor may itself be a one-shot call.
+                    _ => (),
                 }
             }
         }
 
         if let Some(orphans) = table.children.get(&1) {
             let sessions = roots.keys().copied().collect();
-            for &pid in orphans {
-                if visited.len() >= MAX_VISITED {
-                    break;
-                }
+            let candidates = orphans.iter().copied().filter(|&pid| {
                 let process = &table.processes[&pid];
-                if !process.orphan_candidate
-                    || root_ids.contains(&process.fingerprint)
-                    || known.contains(&process.fingerprint)
-                    || !visited.insert(pid)
+                process.orphan_candidate
+                    && !process.traced
+                    && !root_ids.contains(&process.fingerprint)
+                    && !known.contains(&process.fingerprint)
+                    && !visited.contains(&pid)
+            });
+            for pid in candidates.take(MAX_ORPHANS) {
+                let child = table.processes[&pid].fingerprint;
+                if let Ok(Some((uuid, details))) = read(pid, Source::Orphan(&sessions))
+                    && Process::read(pid)
+                        .is_some_and(|p| p.fingerprint == child && p.orphan_candidate)
                 {
-                    continue;
-                }
-                if let Some((uuid, details)) = args.read(pid, Source::Orphan(&sessions))
-                    && process.fingerprint.is_current()
-                {
-                    changed |= self.insert(uuid, process.fingerprint, details, now, wall_ms);
+                    changed |= self.remove_nested(table, child);
+                    changed |= self.insert(uuid, child, details, Vec::new(), now, wall_ms);
                 }
             }
         }
         changed
+    }
+
+    fn remove_nested(&mut self, table: &ProcessTable, outer: Fingerprint) -> bool {
+        let nested = |inner, tracking: &Tracking| {
+            inner != outer
+                && (tracking.ancestors.contains(&outer)
+                    || table
+                        .verified_ancestry(inner, outer, MAX_DEPTH, |pid| {
+                            table.processes.get(&pid).copied()
+                        })
+                        .is_some()
+                        && table
+                            .verified_ancestry(inner, outer, MAX_DEPTH, Process::read)
+                            .is_some())
+        };
+        let before = self.calls.len() + self.extra.len();
+        self.calls.retain(|c| !nested(c.process, &c.tracking));
+        self.extra
+            .retain(|&process, c| !nested(process, &c.tracking));
+        before != self.calls.len() + self.extra.len()
     }
 
     fn insert(
@@ -485,9 +594,11 @@ impl Observer {
         session: Uuid,
         process: Fingerprint,
         details: Details,
+        ancestors: Vec<Fingerprint>,
         now: Instant,
         wall_ms: i64,
     ) -> bool {
+        let tracking = Tracking::new(wall_ms, ancestors);
         if self.calls.iter().filter(|c| c.session == session).count() == MAX_PER_SESSION {
             let oldest = self
                 .calls
@@ -498,14 +609,14 @@ impl Observer {
             if let Some((index, _)) = oldest {
                 self.calls.remove(index);
             } else if self.extra.len() < MAX_VISITED {
-                self.extra.insert(process, session);
+                self.extra.insert(process, Extra { session, tracking });
                 return true;
             } else {
                 return false;
             }
         }
         self.next_id += 1;
-        let mut call = Call::new(self.next_id, session, process, details, now);
+        let mut call = Call::new(self.next_id, session, process, details, tracking, now);
         call.sample(now, wall_ms, self.retention.idle);
         call.published_cpu.1 = call.cpu;
         self.calls.push(call);
@@ -518,8 +629,8 @@ impl Observer {
 
     pub(super) fn overflow(&self) -> HashMap<Uuid, usize> {
         let mut counts = HashMap::new();
-        for &session in self.extra.values() {
-            *counts.entry(session).or_default() += 1;
+        for extra in self.extra.values() {
+            *counts.entry(extra.session).or_default() += 1;
         }
         counts
     }
@@ -580,6 +691,7 @@ impl State {
             .scan_deadline(self.agent_active(), now)
             .into_iter()
             .chain(self.subcalls.expiry_deadline())
+            .chain(self.subcalls.retry_deadline())
             .chain(self.subcalls.following.as_ref().map(|f| f.due))
             .min()
     }
@@ -614,6 +726,12 @@ impl State {
                 })
                 .collect();
             self.push.pending |= self.subcalls.scan(&roots, now, wall_ms);
+        } else if self.subcalls.retry_deadline().is_some_and(|due| due <= now)
+            && let Ok(wall_ms) = model::now()
+        {
+            self.push.pending |= self.subcalls.refresh(now, wall_ms, true, |process| {
+                process.liveness(crate::observe::start_time(process.pid))
+            });
         }
         self.subcalls.tick_follow(now, &*self.events);
     }
