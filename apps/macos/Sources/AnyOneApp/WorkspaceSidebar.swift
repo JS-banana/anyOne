@@ -6,8 +6,62 @@ final class SidebarState {
   var content = WorkspaceSidebarContent()
   var version = ""
   var now = Date()
+  var subcallNow = Date()
   var canManage = false
   var focusRequest = 0
+  var expandedSubcalls: Set<UUID> = []
+  var viewedSubcallID: UInt64?
+  @ObservationIgnored var onSubcallTick: ((Date) -> Void)?
+  @ObservationIgnored private(set) var sessionTimeRefresh: Timer?
+  @ObservationIgnored private(set) var subcallTimeRefresh: Timer?
+
+  func updateTimeRefresh(windowVisible: Bool, sidebarVisible: Bool, runningDrawer: Bool) {
+    if windowVisible, sidebarVisible, !content.visibleSessions.isEmpty {
+      if sessionTimeRefresh == nil {
+        now = Date()
+        sessionTimeRefresh = timer(every: 60, tolerance: 5) { $0.now = Date() }
+      }
+    } else {
+      sessionTimeRefresh?.invalidate()
+      sessionTimeRefresh = nil
+    }
+
+    if windowVisible, runningDrawer || (sidebarVisible && content.hasVisibleRunningSubcalls) {
+      if subcallTimeRefresh == nil {
+        refreshSubcallTime()
+        subcallTimeRefresh = timer(every: 1, tolerance: 0.1) { $0.refreshSubcallTime() }
+      }
+    } else {
+      subcallTimeRefresh?.invalidate()
+      subcallTimeRefresh = nil
+    }
+  }
+
+  func stopTimeRefresh() {
+    updateTimeRefresh(windowVisible: false, sidebarVisible: false, runningDrawer: false)
+  }
+
+  private func refreshSubcallTime() {
+    let now = Date()
+    subcallNow = now
+    onSubcallTick?(now)
+  }
+
+  private func timer(
+    every interval: TimeInterval, tolerance: TimeInterval,
+    tick: @escaping @MainActor @Sendable (SidebarState) -> Void
+  ) -> Timer {
+    let timer = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
+      guard let self else {
+        timer.invalidate()
+        return
+      }
+      MainActor.assumeIsolated { tick(self) }
+    }
+    timer.tolerance = tolerance
+    RunLoop.main.add(timer, forMode: .common)
+    return timer
+  }
 }
 
 struct WorkspaceSidebar: View {
@@ -19,6 +73,7 @@ struct WorkspaceSidebar: View {
   var selectSession: (UUID) -> Void = { _ in }
   var renameSession: (UUID) -> Void = { _ in }
   var closeSession: (UUID) -> Void = { _ in }
+  var openSubcall: (WorkspaceSnapshot.Subcall) -> Void = { _ in }
   @FocusState private var focusedSession: UUID?
   @FocusState private var addProjectFocused: Bool
 
@@ -136,7 +191,12 @@ struct WorkspaceSidebar: View {
       if !group.collapsed, !group.sessions.isEmpty {
         VStack(spacing: 2) {
           ForEach(group.sessions) { session in
-            sessionRow(session)
+            VStack(spacing: 1) {
+              sessionRow(session)
+              if !session.subcalls.isEmpty || session.extraRunningSubcalls > 0 {
+                WorkspaceSidebarSubcalls(state: state, row: session, openSubcall: openSubcall)
+              }
+            }
           }
         }
         .padding(.horizontal, 5)

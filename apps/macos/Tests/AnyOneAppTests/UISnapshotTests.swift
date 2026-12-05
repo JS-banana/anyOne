@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 struct UISnapshotTests {
   private final class TestBundle {}
 
-  @Test func snapshotCommandWritesBothRetinaPNGs() throws {
+  @Test func snapshotCommandWritesRetinaPNGsIncludingSubcalls() throws {
     let temporary = URL(filePath: "/tmp", directoryHint: .isDirectory)
       .appending(path: "ao-ui-\(UUID().uuidString)")
     let fm = FileManager.default
@@ -26,7 +26,11 @@ struct UISnapshotTests {
     process.waitUntilExit()
     try #require(process.terminationStatus == EXIT_SUCCESS)
 
-    for url in [output, temporary.appending(path: "workspace-empty.png")] {
+    for name in [
+      "workspace.png", "workspace-empty.png", "workspace-recovery.png",
+      "workspace-subcalls-expanded.png", "workspace-subcall-log.png", "workspace-mixed.png",
+    ] {
+      let url = temporary.appending(path: name)
       let data = try Data(contentsOf: url)
       #expect(!data.isEmpty)
       let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
