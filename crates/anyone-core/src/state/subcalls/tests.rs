@@ -309,10 +309,7 @@ fn blocks_unreadable_ancestors_and_replaces_an_existing_inner_call() {
     assert!(observer.calls[0].ended.is_none());
 }
 
-#[test]
-fn attributes_an_orphan_even_after_the_descendant_budget_is_exhausted() {
-    let temp = temp();
-    let dir = temp.path();
+fn native_codex(dir: &Path) {
     // A native fixture has the eligible kernel name "codex" after adoption.
     let source = dir.join("fixture.c");
     fs::write(
@@ -342,6 +339,13 @@ int main(void) {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
+}
+
+#[test]
+fn attributes_an_orphan_even_after_the_descendant_budget_is_exhausted() {
+    let temp = temp();
+    let dir = temp.path();
+    native_codex(dir);
     fs::write(dir.join("orphan.keep"), b"").unwrap();
     let session = uuid();
     let marker = model::uuid_text(&session);
@@ -930,4 +934,168 @@ until [ -e finish ]; do /bin/sleep .01; done
     observer.scan(&roots, now + SCAN_INTERVAL * 2, wall + 2000);
     assert!(observer.calls[0].ended.is_some());
     assert_eq!(observer.calls[0].warning, SubcallWarning::None);
+}
+
+#[test]
+fn replaced_descriptor_logs_are_never_read_after_the_fds_close() {
+    let temp = temp();
+    let dir = temp.path().canonicalize().unwrap();
+    script(
+        &dir,
+        "pi",
+        r#"#!/bin/sh
+printf 'original result\n'
+printf 'original stderr\n' >&2
+printf '%s\n' "$$" > ready
+until [ -e close ]; do /bin/sleep .01; done
+exec 1>&- 2>&-
+: > closed
+until [ -e finish ]; do /bin/sleep .01; done
+"#,
+    );
+    let root = Group::shell(
+        &dir,
+        r#"
+        ./pi -p >result 2>stderr &
+        wait
+        while [ ! -e release ]; do /bin/sleep .05; done
+    "#,
+    );
+    let pid = ready(&dir, "ready");
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    let started = Instant::now();
+    let wall = model::now().unwrap();
+    let mut observer = Observer::default();
+    assert!(observer.scan(&roots, started, wall));
+    let id = observer.calls[0].id;
+
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let sink = updates.clone();
+    let capture = move |event: Event<'_>| {
+        if let Event::SubcallLog(log) = event {
+            sink.lock().unwrap().push(log.text.to_owned());
+        }
+    };
+    observer
+        .follow(Some((id, SubcallStream::Result)), started)
+        .unwrap();
+    observer.tick_follow(started, &capture);
+
+    fs::write(dir.join("close"), b"").unwrap();
+    eventually(|| dir.join("closed").exists());
+    let current = Descriptors::read(pid);
+    assert!(current.stdout.is_none() && current.stderr.is_none());
+    for path in ["result", "stderr"] {
+        let replacement = dir.join("incoming");
+        fs::write(&replacement, b"ERROR: usage limit from another call\n").unwrap();
+        fs::rename(&replacement, dir.join(path)).unwrap();
+    }
+
+    let now = started + SCAN_INTERVAL;
+    observer.scan(&roots, now, wall + 1000);
+    observer.tick_follow(now, &capture);
+    assert!(observer.following.is_none());
+    for stream in [
+        SubcallStream::Stdout,
+        SubcallStream::Stderr,
+        SubcallStream::Result,
+    ] {
+        observer.follow(Some((id, stream)), now).unwrap();
+        observer.tick_follow(now, &capture);
+        assert!(
+            observer.following.is_none(),
+            "{stream:?} must stop on a different vnode"
+        );
+    }
+    assert_eq!(updates.lock().unwrap().as_slice(), ["original result\n"]);
+    assert_eq!(observer.calls[0].warning, SubcallWarning::None);
+    assert!(!observer.calls[0].no_final_output());
+
+    fs::write(dir.join("finish"), b"").unwrap();
+    eventually(|| start_time(pid).unwrap().is_none());
+    observer.scan(&roots, now + SCAN_INTERVAL, wall + 2000);
+    assert!(observer.calls[0].ended.is_some());
+    assert_eq!(observer.calls[0].warning, SubcallWarning::None);
+}
+
+#[test]
+fn suppressed_inner_call_stays_hidden_after_launchd_adoption() {
+    let temp = temp();
+    let dir = temp.path();
+    native_codex(dir);
+    script(
+        dir,
+        "claude",
+        r#"#!/bin/sh
+./launcher &
+printf '%s\n' "$$" > outer.pid
+wait
+while [ ! -e finish-outer ]; do /bin/sleep .025; done
+"#,
+    );
+    script(
+        dir,
+        "launcher",
+        r#"#!/bin/sh
+./codex exec -m gpt-inner &
+until [ -e release-inner ]; do /bin/sleep .025; done
+"#,
+    );
+    fs::write(dir.join("orphan.keep"), b"").unwrap();
+    let session = uuid();
+    let root = Group::shell(
+        dir,
+        &format!(
+            "export ANYONE_SESSION_ID={}; ./claude --bare -p 'fixture prompt' & wait",
+            model::uuid_text(&session)
+        ),
+    );
+    let roots = HashMap::from([(session, Some(root.root()))]);
+    let outer = ready(dir, "outer.pid");
+    let inner = ready(dir, "orphan.pid");
+    let inner_process = fingerprint(inner);
+    let mut observer = Observer::default();
+    let mut args = InvocationArgs::new().unwrap();
+
+    // Earlier argv of the same outer PID was nonmatching. The inner call
+    // was therefore visible before the outer one-shot mode was observed.
+    assert!(observer.discover(
+        &ProcessTable::read().unwrap(),
+        &roots,
+        |pid, source| if pid == outer {
+            Ok(None)
+        } else {
+            args.read(pid, source)
+        },
+        Instant::now(),
+        model::now().unwrap(),
+    ));
+    assert_eq!(observer.calls.len(), 1);
+    assert_eq!(observer.calls[0].process, inner_process);
+
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    assert_eq!(observer.calls.len(), 1);
+    assert_eq!(observer.calls[0].process.pid, outer);
+    assert_eq!(observer.calls[0].details.agent, AgentKind::Claude);
+    assert!(observer.suppressed.contains(&inner_process));
+
+    fs::write(dir.join("release-inner"), b"").unwrap();
+    eventually(|| Process::read(inner).is_some_and(|p| p.parent == 1 && p.orphan_candidate));
+    // This orphan really does carry the marker and would be admitted again
+    // without its suppression record.
+    assert!(matches!(
+        args.read(inner, Source::Orphan(&HashSet::from([session]))),
+        Ok(Some((owner, _))) if owner == session
+    ));
+    observer.scan(&roots, Instant::now(), model::now().unwrap());
+    assert_eq!(observer.calls.len(), 1);
+    assert_eq!(observer.calls[0].process.pid, outer);
+    assert!(observer.calls[0].ended.is_none());
+    assert!(observer.overflow().is_empty());
+    assert!(observer.suppressed.contains(&inner_process));
+
+    fs::remove_file(dir.join("orphan.keep")).unwrap();
+    eventually(|| start_time(inner).unwrap().is_none());
+    observer.scan(&roots, Instant::now(), model::now().unwrap());
+    assert!(!observer.suppressed.contains(&inner_process));
 }

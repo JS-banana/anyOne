@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use liveness::Tracking;
-use logs::{FileStamp, Tail, WarningLogs};
+use logs::{FileStamp, LogSource, Tail, TailUpdate, WarningLogs};
 use std::{
     collections::{HashMap, HashSet},
     time::Duration,
@@ -131,15 +131,24 @@ impl Call {
         }
     }
 
-    fn path(&self, stream: SubcallStream) -> Option<&Path> {
+    fn log_source(&self, stream: SubcallStream) -> Option<LogSource<'_>> {
         match stream {
-            SubcallStream::Stdout => self.stdout.as_ref().map(|file| file.path.as_path()),
-            SubcallStream::Stderr => self.stderr.as_ref().map(|file| file.path.as_path()),
+            SubcallStream::Stdout => self.stdout.as_ref().map(LogSource::Descriptor),
+            SubcallStream::Stderr => self.stderr.as_ref().map(LogSource::Descriptor),
             SubcallStream::Result if self.details.agent == AgentKind::Codex => {
-                self.details.output.as_deref()
+                self.details.output.as_deref().map(LogSource::Explicit)
             }
-            SubcallStream::Result => self.stdout.as_ref().map(|file| file.path.as_path()),
+            SubcallStream::Result => self.stdout.as_ref().map(LogSource::Descriptor),
         }
+    }
+
+    fn path(&self, stream: SubcallStream) -> Option<&Path> {
+        self.log_source(stream).map(LogSource::path)
+    }
+
+    fn output_stamp(source: LogSource<'_>) -> std::io::Result<Option<FileStamp>> {
+        let stamp = FileStamp::read(source.path())?;
+        Ok(source.matches(stamp).then_some(stamp))
     }
 
     fn sample(&mut self, now: Instant, wall_ms: i64, idle: Duration) -> bool {
@@ -213,8 +222,8 @@ impl Call {
         .into_iter()
         .enumerate()
         {
-            let stamp = match self.path(stream).map(FileStamp::read).transpose() {
-                Ok(stamp) => stamp,
+            let stamp = match self.log_source(stream).map(Self::output_stamp).transpose() {
+                Ok(stamp) => stamp.flatten(),
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -245,11 +254,9 @@ impl Call {
         if matches!(self.warning, SubcallWarning::Log(_)) {
             return false;
         }
-        let line = self.logs.update(
-            self.stdout.as_ref().map(|file| file.path.as_path()),
-            self.stderr.as_ref().map(|file| file.path.as_path()),
-            ended,
-        );
+        let line = self
+            .logs
+            .update(self.stdout.as_ref(), self.stderr.as_ref(), ended);
         let warning = if let Some(line) = line {
             self.logs = WarningLogs::default();
             SubcallWarning::Log(line)
@@ -266,25 +273,17 @@ impl Call {
     }
 
     fn no_final_output(&self) -> bool {
-        self.path(SubcallStream::Result)
-            .is_none_or(|path| match FileStamp::read(path) {
-                Ok(stamp) => {
-                    // If the path was reused, the other inode's size says
-                    // nothing about what this call wrote to its stdout.
-                    let saved = self
-                        .stdout
-                        .as_ref()
-                        .filter(|_| self.details.agent != AgentKind::Codex);
-                    saved
-                        .filter(|file| !stamp.matches_fd(file))
-                        .map_or(stamp.len, |file| file.len)
-                        == 0
-                }
+        self.log_source(SubcallStream::Result).is_none_or(|source| {
+            match Self::output_stamp(source) {
+                Ok(Some(stamp)) => stamp.len == 0,
+                // A replacement's size says nothing about the former stdout.
+                Ok(None) => matches!(source, LogSource::Descriptor(file) if file.len == 0),
                 Err(err) => matches!(
                     err.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
                 ),
-            })
+            }
+        })
     }
 
     fn snapshot(&mut self, now: Instant) -> SubcallSnapshot {
@@ -320,6 +319,7 @@ impl Call {
 pub(super) struct Observer {
     calls: Vec<Call>,
     extra: HashMap<Fingerprint, Extra>,
+    suppressed: HashSet<Fingerprint>,
     next_id: u64,
     retention: Retention,
     requested: bool,
@@ -485,12 +485,17 @@ impl Observer {
         now: Instant,
         wall_ms: i64,
     ) -> bool {
+        // Nested records stay suppressed on reparenting. Confirmed exits can
+        // be pruned whenever there is already a process-table scan due.
+        self.suppressed
+            .retain(|&process| table.liveness(process) != Liveness::Ended);
         let mut changed = false;
         let mut visited = HashSet::new();
         let known = self
             .extra
             .keys()
             .copied()
+            .chain(self.suppressed.iter().copied())
             .chain(
                 self.calls
                     .iter()
@@ -526,6 +531,7 @@ impl Observer {
                     || root_ids.contains(&child)
                     || !visited.insert(pid)
                     || known.contains(&child)
+                    || self.suppressed.contains(&child)
                 {
                     continue;
                 }
@@ -557,7 +563,8 @@ impl Observer {
             });
             for pid in candidates.take(MAX_ORPHANS) {
                 let child = table.processes[&pid].fingerprint;
-                if let Ok(Some((uuid, details))) = read(pid, Source::Orphan(&sessions))
+                if !self.suppressed.contains(&child)
+                    && let Ok(Some((uuid, details))) = read(pid, Source::Orphan(&sessions))
                     && Process::read(pid)
                         .is_some_and(|p| p.fingerprint == child && p.orphan_candidate)
                 {
@@ -583,9 +590,16 @@ impl Observer {
                             .is_some())
         };
         let before = self.calls.len() + self.extra.len();
-        self.calls.retain(|c| !nested(c.process, &c.tracking));
-        self.extra
-            .retain(|&process, c| !nested(process, &c.tracking));
+        let suppressed = &mut self.suppressed;
+        let mut keep = |process, tracking: &Tracking| {
+            if nested(process, tracking) {
+                suppressed.insert(process);
+                return false;
+            }
+            true
+        };
+        self.calls.retain(|c| keep(c.process, &c.tracking));
+        self.extra.retain(|&process, c| keep(process, &c.tracking));
         before != self.calls.len() + self.extra.len()
     }
 
@@ -661,16 +675,18 @@ impl Observer {
         let Some(call) = self.calls.iter().find(|c| c.id == follow.id) else {
             return;
         };
-        if let Some((reset, text)) = follow
+        match follow
             .tail
-            .update(call.path(follow.stream), call.ended.is_some())
+            .update(call.log_source(follow.stream), call.ended.is_some())
         {
-            events(Event::SubcallLog(SubcallLog {
+            Some(TailUpdate::Text { reset, text }) => events(Event::SubcallLog(SubcallLog {
                 id: follow.id,
                 stream: follow.stream,
                 reset,
                 text: &text,
-            }));
+            })),
+            Some(TailUpdate::Replaced) => self.following = None,
+            None => (),
         }
     }
 }

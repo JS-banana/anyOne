@@ -48,8 +48,31 @@ impl FileStamp {
     }
 }
 
-fn open_regular(path: &Path) -> io::Result<(File, FileStamp)> {
-    let path = path.canonicalize()?;
+#[derive(Clone, Copy)]
+pub(super) enum LogSource<'a> {
+    Descriptor(&'a OutputFile),
+    Explicit(&'a Path),
+}
+
+impl<'a> LogSource<'a> {
+    pub(super) fn path(self) -> &'a Path {
+        match self {
+            Self::Descriptor(file) => &file.path,
+            Self::Explicit(path) => path,
+        }
+    }
+
+    pub(super) fn matches(self, stamp: FileStamp) -> bool {
+        match self {
+            Self::Descriptor(file) => stamp.matches_fd(file),
+            Self::Explicit(_) => true,
+        }
+    }
+}
+
+// Ok(None) means the opened vnode differs from the remembered descriptor.
+fn open_regular(source: LogSource<'_>) -> io::Result<Option<(File, FileStamp)>> {
+    let path = source.path().canonicalize()?;
     // Check before open, as even a read-only open of a special file can have
     // effects. NONBLOCK and the second check cover concurrent replacement.
     FileStamp::read(&path)?;
@@ -58,7 +81,7 @@ fn open_regular(path: &Path) -> io::Result<(File, FileStamp)> {
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)?;
     let stamp = FileStamp::regular(file.metadata()?)?;
-    Ok((file, stamp))
+    Ok(source.matches(stamp).then_some((file, stamp)))
 }
 
 #[derive(Default)]
@@ -108,12 +131,14 @@ struct WarningLog {
 impl WarningLog {
     fn update(
         &mut self,
-        path: Option<&Path>,
+        source: Option<LogSource<'_>>,
         budget: usize,
         ended: bool,
     ) -> (usize, Option<String>) {
         let mut used = 0;
-        if let Some((mut file, stamp)) = path.and_then(|path| open_regular(path).ok()) {
+        if let Some((mut file, stamp)) =
+            source.and_then(|source| open_regular(source).ok().flatten())
+        {
             if self.cursor.needs_reset(stamp) {
                 *self = Self::default();
             }
@@ -186,11 +211,18 @@ pub(super) struct WarningLogs([WarningLog; 2]);
 impl WarningLogs {
     pub(super) fn update(
         &mut self,
-        stdout: Option<&Path>,
-        stderr: Option<&Path>,
+        stdout: Option<&OutputFile>,
+        stderr: Option<&OutputFile>,
         ended: bool,
     ) -> Option<String> {
-        let stderr = stderr.filter(|&path| stdout != Some(path));
+        let stderr = stderr
+            .filter(|file| {
+                stdout.is_none_or(|out| {
+                    file.path != out.path || file.device != out.device || file.inode != out.inode
+                })
+            })
+            .map(LogSource::Descriptor);
+        let stdout = stdout.map(LogSource::Descriptor);
         if ended {
             return self.0[0]
                 .update(stdout, WARNING_LIMIT, true)
@@ -215,17 +247,33 @@ pub(super) struct Tail {
     skip_partial: bool,
 }
 
+pub(super) enum TailUpdate {
+    Text { reset: bool, text: String },
+    Replaced,
+}
+
 impl Tail {
     /// The first update is a reset even if the file does not yet exist.
-    pub(super) fn update(&mut self, path: Option<&Path>, ended: bool) -> Option<(bool, String)> {
+    pub(super) fn update(
+        &mut self,
+        source: Option<LogSource<'_>>,
+        ended: bool,
+    ) -> Option<TailUpdate> {
         let first = !self.started;
-        let Some((mut file, stamp)) = path.and_then(|path| open_regular(path).ok()) else {
-            let reset = first || self.cursor.stamp.is_some();
-            self.started = true;
-            self.cursor = Cursor::default();
-            self.sanitize = Sanitize::default();
-            self.skip_partial = false;
-            return reset.then(|| (true, String::new()));
+        let (mut file, stamp) = match source.map(open_regular) {
+            Some(Ok(Some(opened))) => opened,
+            Some(Ok(None)) => return Some(TailUpdate::Replaced),
+            _ => {
+                let reset = first || self.cursor.stamp.is_some();
+                *self = Self {
+                    started: true,
+                    ..Self::default()
+                };
+                return reset.then(|| TailUpdate::Text {
+                    reset: true,
+                    text: String::new(),
+                });
+            }
         };
         let reset = self.cursor.needs_reset(stamp);
         if reset {
@@ -262,7 +310,7 @@ impl Tail {
             };
             text = start.map_or_else(String::new, |start| text.split_off(start));
         }
-        (reset || !text.is_empty()).then_some((reset, text))
+        (reset || !text.is_empty()).then_some(TailUpdate::Text { reset, text })
     }
 }
 
@@ -371,14 +419,15 @@ mod tests {
         content.extend_from_slice(b" unauthorized\n");
         content.extend_from_slice(b"no match\n");
         fs::write(&path, content).unwrap();
+        let source = Some(LogSource::Explicit(&path));
         let mut log = WarningLog::default();
-        assert_eq!(log.update(Some(&path), WARNING_LIMIT, false).1, None);
+        assert_eq!(log.update(source, WARNING_LIMIT, false).1, None);
         fs::write(&path, b"NOT SUP").unwrap();
-        assert_eq!(log.update(Some(&path), WARNING_LIMIT, false).1, None);
+        assert_eq!(log.update(source, WARNING_LIMIT, false).1, None);
         let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
         writer.write_all(b"PORTED\n").unwrap();
         assert_eq!(
-            log.update(Some(&path), WARNING_LIMIT, false).1.as_deref(),
+            log.update(source, WARNING_LIMIT, false).1.as_deref(),
             Some("NOT SUPPORTED")
         );
 
@@ -386,8 +435,8 @@ mod tests {
         let line = format!("\x1b[31munauthorized\x1b[0m\t{}", "文".repeat(400));
         fs::write(&replacement, line).unwrap();
         fs::rename(replacement, &path).unwrap();
-        assert_eq!(log.update(Some(&path), WARNING_LIMIT, false).1, None);
-        let line = log.update(Some(&path), WARNING_LIMIT, true).1.unwrap();
+        assert_eq!(log.update(source, WARNING_LIMIT, false).1, None);
+        let line = log.update(source, WARNING_LIMIT, true).1.unwrap();
         assert_eq!(line, format!("unauthorized{}", "文".repeat(188)));
 
         let mut content = vec![b'\n'; WARNING_LIMIT];
@@ -396,11 +445,11 @@ mod tests {
         fs::write(&replacement, content).unwrap();
         fs::rename(replacement, &path).unwrap();
         assert_eq!(
-            log.update(Some(&path), WARNING_LIMIT, false),
+            log.update(source, WARNING_LIMIT, false),
             (WARNING_LIMIT, None)
         );
         assert_eq!(
-            log.update(Some(&path), WARNING_LIMIT, false).1.as_deref(),
+            log.update(source, WARNING_LIMIT, false).1.as_deref(),
             Some("usage limit")
         );
     }
@@ -416,7 +465,11 @@ mod tests {
             file.write_all(b"\n").unwrap();
         }
         file.write_all(b"end\x1bOA\n").unwrap();
-        let (reset, text) = Tail::default().update(Some(&path), true).unwrap();
+        let Some(TailUpdate::Text { reset, text }) =
+            Tail::default().update(Some(LogSource::Explicit(&path)), true)
+        else {
+            panic!("expected initial text");
+        };
         assert!(reset && text.len() <= TAIL_LIMIT);
         assert!(text.ends_with("end\n"));
         for line in text.lines().filter(|&line| line != "end") {
