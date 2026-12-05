@@ -105,8 +105,8 @@ fn real_process_pipes_growth_log_exit_and_expiry() {
     let root = Group::shell(
         &dir,
         r#"
-        /bin/sleep 100 | KEEP=open.keep READY=open.pid ./codex exec -m open -C sub -o open.result - > open.stdout 2> open.stderr &
-        printf x | KEEP=closed.keep READY=closed.pid ./codex e --model=closed -o closed.result - > closed.stdout 2> closed.stderr &
+        /bin/sleep 100 | KEEP=open.keep READY=open.pid ./codex exec -m gpt-open -C sub -o open.result - > open.stdout 2> open.stderr &
+        printf x | KEEP=closed.keep READY=closed.pid ./codex e --model=gpt-closed -o closed.result - > closed.stdout 2> closed.stderr &
         wait
     "#,
     );
@@ -135,7 +135,7 @@ fn real_process_pipes_growth_log_exit_and_expiry() {
     let calls = observer.snapshots(start + Duration::from_millis(110));
     let waiting = calls.iter().find(|c| c.pid == open).unwrap();
     assert_eq!(waiting.session, session);
-    assert_eq!(waiting.model.as_deref(), Some("open"));
+    assert_eq!(waiting.model.as_deref(), Some("gpt-open"));
     assert_eq!(waiting.cwd.as_deref(), dir.join("sub").to_str());
     assert_eq!(
         waiting.result_path.as_deref(),
@@ -349,7 +349,7 @@ int main(void) {
         dir,
         &format!(
             r#"
-        ANYONE_SESSION_ID={marker} READY=orphan.pid KEEP=orphan.keep ./codex exec -m orphan > orphan.log &
+        ANYONE_SESSION_ID={marker} READY=orphan.pid KEEP=orphan.keep ./codex exec -m gpt-orphan > orphan.log &
         until [ -s orphan.pid ]; do /bin/sleep .01; done
     "#
         ),
@@ -406,7 +406,7 @@ int main(void) {
     assert_eq!(observer.calls.len(), 1);
     let call = &observer.calls[0];
     assert_eq!(call.stdin, StdinKind::DevNull);
-    assert_eq!(call.details.model.as_deref(), Some("orphan"));
+    assert_eq!(call.details.model.as_deref(), Some("gpt-orphan"));
     assert_eq!(call.session, session);
     assert_eq!(call.process.pid, pid);
 }
@@ -704,7 +704,7 @@ fn scan_latency() {
             Group::shell(
                 dir,
                 &format!(
-                    "KEEP=keep READY={n}.pid ./codex exec -m sol -o {n}.result > {n}.log 2>&1 & wait"
+                    "KEEP=keep READY={n}.pid ./codex exec -m gpt-sol -o {n}.result > {n}.log 2>&1 & wait"
                 ),
             )
         } else {

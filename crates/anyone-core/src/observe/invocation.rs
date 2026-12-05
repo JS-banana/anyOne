@@ -28,6 +28,7 @@ pub(super) fn orphan_name(name: &[u8]) -> bool {
 enum Arity {
     Flag,
     Value,
+    Optional,
     List,
 }
 
@@ -111,15 +112,11 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"--output-format"
             | b"--json-schema",
         ) => Value,
-        (
-            Claude | Agy,
-            b"--effort" | b"--agent" | b"--agents" | b"--resume" | b"--fallback-model",
-        ) => Value,
+        (Claude | Agy, b"--effort" | b"--agent" | b"--agents" | b"--fallback-model") => Value,
+        (Claude, b"-r" | b"--resume" | b"--from-pr" | b"--remote-control" | b"--rc") => Optional,
         (
             Claude,
-            b"-r"
-            | b"--from-pr"
-            | b"--advisor"
+            b"--advisor"
             | b"--environment"
             | b"--exec"
             | b"--metadata"
@@ -156,12 +153,12 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"--continue"
             | b"--dangerously-skip-permissions"
             | b"--disable-slash-commands"
-            | b"--remote-control"
             | b"--verbose",
         ) => Flag,
         (
             Claude,
             b"--allow-dangerously-skip-permissions"
+            | b"--bare"
             | b"--debug"
             | b"-d"
             | b"--no-chrome"
@@ -178,13 +175,16 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"--replay-user-messages"
             | b"--exclude-dynamic-system-prompt-sections",
         ) => Flag,
-        (Agy, b"--sandbox" | b"--remote-agent" | b"--new-project") => Flag,
+        (Agy, b"--sandbox" | b"--remote-agent" | b"--new-project" | b"--remote-control") => Flag,
+        (Agy, b"-p" | b"--print") => Value,
+        (Claude | Pi, b"-p" | b"--print") => Flag,
+        (Pi, b"--list-models") => Optional,
         (
             Pi,
-            b"--thinking" | b"--provider" | b"--api-key" | b"--models" | b"--list-models"
-            | b"--session" | b"--fork" | b"--session-dir" | b"--agent-dir" | b"--tools" | b"-e"
-            | b"--extension" | b"--skill" | b"--prompt-template" | b"--theme" | b"--use-theme"
-            | b"--tui-mode" | b"--export" | b"--mcp-config",
+            b"--thinking" | b"--provider" | b"--api-key" | b"--models" | b"--session" | b"--fork"
+            | b"--session-dir" | b"--agent-dir" | b"--tools" | b"-e" | b"--extension" | b"--skill"
+            | b"--prompt-template" | b"--theme" | b"--use-theme" | b"--tui-mode" | b"--export"
+            | b"--mcp-config",
         ) => Value,
         (
             Pi,
@@ -219,12 +219,42 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
 fn model_id(value: &str) -> Option<&str> {
     let bytes = value.as_bytes();
     let (&first, rest) = bytes.split_first()?;
-    (bytes.len() <= 80
-        && first.is_ascii_alphanumeric()
-        && rest
+    if bytes.len() > 80
+        || !first.is_ascii_alphanumeric()
+        || !rest
             .iter()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(b)))
-    .then_some(value)
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(b))
+    {
+        return None;
+    }
+    let name = if let Some((provider, name)) = value.split_once('/') {
+        if !provider
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || name.contains('/')
+        {
+            return None;
+        }
+        name.as_bytes()
+    } else {
+        bytes
+    };
+    let known = [
+        b"gpt".as_slice(),
+        b"codex",
+        b"claude",
+        b"opus",
+        b"sonnet",
+        b"haiku",
+        b"fable",
+        b"gemini",
+    ]
+    .iter()
+    .any(|prefix| {
+        name.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    }) || matches!(name, [b'o' | b'O', digit, ..] if digit.is_ascii_digit());
+    known.then_some(value)
 }
 
 fn thinking_level(value: &str) -> Option<&str> {
@@ -287,6 +317,68 @@ fn effort(config: &OsStr) -> Option<&str> {
     )
 }
 
+fn take_value<'arg>(
+    arity: Arity,
+    inline: Option<&'arg OsStr>,
+    args: &mut &[&'arg OsStr],
+) -> Option<&'arg OsStr> {
+    if matches!(arity, Arity::Flag) {
+        return None;
+    }
+    let value = if let Some(value) = inline {
+        value
+    } else {
+        let (&value, rest) = args.split_first()?;
+        if matches!(arity, Arity::Optional) && value.as_encoded_bytes().starts_with(b"-") {
+            return None;
+        }
+        *args = rest;
+        value
+    };
+    if matches!(arity, Arity::List) {
+        while let Some((&value, rest)) = args.split_first()
+            && !value.as_encoded_bytes().starts_with(b"-")
+        {
+            *args = rest;
+        }
+    }
+    Some(value)
+}
+
+fn codex_exec(arg: &[u8]) -> bool {
+    matches!(arg, b"exec" | b"e")
+}
+
+// Known operands are opaque to the marker search. Unknown options cannot
+// prevent recognition, even when their arity blocks metadata extraction.
+fn has_one_shot_marker(agent: AgentKind, mut args: &[&OsStr]) -> bool {
+    let mut unknown_option = false;
+    while let Some((&raw, rest)) = args.split_first() {
+        args = rest;
+        let (option, inline) = split_option(raw);
+        if !option.starts_with(b"-") || raw == "-" {
+            if agent == AgentKind::Codex {
+                if codex_exec(raw.as_encoded_bytes()) {
+                    return true;
+                }
+                if !unknown_option || raw == "exec-server" {
+                    return false;
+                }
+            }
+        } else if agent != AgentKind::Codex
+            && matches!(option, b"-p" | b"--print")
+            && (agent == AgentKind::Agy || inline.is_none())
+        {
+            return true;
+        } else if let Some(arity) = arity(agent, option) {
+            take_value(arity, inline, &mut args);
+        } else {
+            unknown_option = true;
+        }
+    }
+    false
+}
+
 pub(super) fn parse<'a>(args: &[&'a OsStr], executable: &Path) -> Option<Invocation<'a>> {
     let (first, rest) = args.split_first()?;
     let first = Path::new(first);
@@ -295,13 +387,22 @@ pub(super) fn parse<'a>(args: &[&'a OsStr], executable: &Path) -> Option<Invocat
         "node" | "bun" | "sh" | "bash" | "zsh" => rest,
         _ => args,
     };
-    let (program, mut args) = args.split_first()?;
+    let (program, args) = args.split_first()?;
     let program = Path::new(program);
     let agent = match AgentKind::parse(program.file_name()?.to_str()?) {
         Some(agent) if agent != AgentKind::Shell => agent,
         _ if claude_version(program) || claude_version(executable) => AgentKind::Claude,
         _ => return None,
     };
+    let end = args
+        .iter()
+        .position(|&arg| arg == "--")
+        .unwrap_or(args.len());
+    let args = &args[..end];
+    has_one_shot_marker(agent, args).then(|| extract(agent, args))
+}
+
+fn extract<'arg>(agent: AgentKind, mut args: &[&'arg OsStr]) -> Invocation<'arg> {
     let mut invocation = Invocation {
         agent,
         model: None,
@@ -309,68 +410,22 @@ pub(super) fn parse<'a>(args: &[&'a OsStr], executable: &Path) -> Option<Invocat
         cd: None,
         output: None,
     };
-    let mut matched = false;
+    let mut past_exec = false;
     let mut pi_model_effort = None;
     let mut pi_explicit_effort = false;
     while let Some((&raw, rest)) = args.split_first() {
         args = rest;
-        if raw == "--" {
-            break;
-        }
         let (option, inline) = split_option(raw);
         if !option.starts_with(b"-") || raw == "-" {
-            if agent == AgentKind::Codex && !matched {
-                if !matches!(raw.as_encoded_bytes(), b"exec" | b"e") {
-                    return None;
-                }
-                matched = true;
-            }
-            // Positional prompts and input files are opaque.
-            continue;
-        }
-        if agent != AgentKind::Codex && matches!(option, b"-p" | b"--print") {
-            if agent == AgentKind::Agy {
-                if inline.is_none() {
-                    let (&prompt, rest) = args.split_first()?;
-                    args = rest;
-                    matched = true;
-                    if prompt == "--" {
-                        break;
-                    }
-                } else {
-                    matched = true;
-                }
-            } else if inline.is_none() {
-                matched = true;
-            }
+            past_exec |= agent == AgentKind::Codex && codex_exec(raw.as_encoded_bytes());
             continue;
         }
         let Some(arity) = arity(agent, option) else {
-            // This may be an option with opaque or multiple values (e.g. a
-            // Pi extension). Stop extracting fields at an ambiguous boundary.
             break;
         };
-        if matches!(arity, Arity::Flag) {
+        let Some(value) = take_value(arity, inline, &mut args) else {
             continue;
-        }
-        let value = if let Some(value) = inline {
-            value
-        } else if let Some((&value, rest)) = args.split_first() {
-            args = rest;
-            value
-        } else {
-            break;
         };
-        if value == "--" && inline.is_none() {
-            break;
-        }
-        if matches!(arity, Arity::List) {
-            while let Some((&value, rest)) = args.split_first()
-                && !value.as_encoded_bytes().starts_with(b"-")
-            {
-                args = rest;
-            }
-        }
 
         match (agent, option) {
             (AgentKind::Pi, b"-m" | b"--model") => {
@@ -388,7 +443,7 @@ pub(super) fn parse<'a>(args: &[&'a OsStr], executable: &Path) -> Option<Invocat
             (AgentKind::Codex, b"-C" | b"--cd") => {
                 invocation.cd = (!value.is_empty()).then(|| Path::new(value));
             }
-            (AgentKind::Codex, b"-o" | b"--output-last-message") if matched => {
+            (AgentKind::Codex, b"-o" | b"--output-last-message") if past_exec => {
                 invocation.output = (!value.is_empty()).then(|| Path::new(value));
             }
             (AgentKind::Claude | AgentKind::Agy, b"--effort") => {
@@ -404,7 +459,7 @@ pub(super) fn parse<'a>(args: &[&'a OsStr], executable: &Path) -> Option<Invocat
     if agent == AgentKind::Pi && !pi_explicit_effort {
         invocation.effort = pi_model_effort;
     }
-    matched.then_some(invocation)
+    invocation
 }
 
 #[cfg(test)]
@@ -415,6 +470,41 @@ mod tests {
     fn prompt_and_opaque_option_values_never_become_metadata() {
         let cases: &[&[&str]] = &[
             &["claude", "-p", "--system-prompt", "--model=SECRET"],
+            &[
+                "claude",
+                "-p",
+                "--resume",
+                "--system-prompt",
+                "--model=SECRET",
+            ],
+            &[
+                "claude",
+                "-p",
+                "--resume",
+                "--system-prompt",
+                "--model=gpt-SECRET",
+            ],
+            &[
+                "claude",
+                "-p",
+                "--from-pr",
+                "--system-prompt",
+                "--model=gpt-SECRET",
+            ],
+            &[
+                "claude",
+                "-p",
+                "--remote-control",
+                "--system-prompt",
+                "--model=gpt-SECRET",
+            ],
+            &[
+                "pi",
+                "-p",
+                "--list-models",
+                "--system-prompt",
+                "--model=gpt-SECRET",
+            ],
             &["claude", "-p", "--append-system-prompt", "-m SECRET"],
             &["claude", "-p", "--settings", "--effort=SECRET"],
             &["claude", "-p", "--mcp-config", "--model=SECRET", "mcp.json"],
@@ -443,15 +533,111 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_markers_after_an_unknown_option_without_extracting_its_payload() {
+        let cases: &[&[&str]] = &[
+            &["claude", "--future-option", "-p", "--model=gpt-SECRET"],
+            &[
+                "claude",
+                "--future-option",
+                "opaque",
+                "--bare",
+                "-p",
+                "--model=gpt-SECRET",
+            ],
+            &[
+                "codex",
+                "--future-option",
+                "opaque",
+                "e",
+                "--model=gpt-SECRET",
+            ],
+            &[
+                "agy",
+                "--future-option",
+                "opaque",
+                "--print",
+                "--model=gpt-SECRET",
+            ],
+            &[
+                "pi",
+                "--future-option",
+                "opaque",
+                "-p",
+                "--model=gpt-SECRET",
+            ],
+        ];
+        for case in cases {
+            let args = case.iter().map(OsStr::new).collect::<Vec<_>>();
+            let call = parse(&args, Path::new("")).unwrap();
+            assert_eq!(
+                (call.model, call.effort, call.cd, call.output),
+                (None, None, None, None)
+            );
+        }
+        let positive = |args: &[&'static str]| {
+            let args = args.iter().copied().map(OsStr::new).collect::<Vec<_>>();
+            parse(&args, Path::new("")).unwrap().model
+        };
+        assert_eq!(
+            positive(&[
+                "claude",
+                "--bare",
+                "-p",
+                "--resume",
+                "session",
+                "--model=gpt-SECRET"
+            ]),
+            Some("gpt-SECRET")
+        );
+        assert_eq!(
+            positive(&["claude", "-p", "--from-pr=123", "--model=Sonnet"]),
+            Some("Sonnet")
+        );
+        assert_eq!(
+            positive(&["claude", "-p", "--resume", "--model=SECRET"]),
+            None
+        );
+    }
+
+    #[test]
     fn validates_model_ids_and_efforts_including_pi_suffixes() {
         let parse_fields = |args: &[&'static str]| {
             let args = args.iter().copied().map(OsStr::new).collect::<Vec<_>>();
             let call = parse(&args, Path::new("")).unwrap();
             (call.model, call.effort)
         };
-        assert_eq!(model_id("A1._:/@+-"), Some("A1._:/@+-"));
-        assert!(model_id(&"a".repeat(80)).is_some());
-        assert!(model_id(&"a".repeat(81)).is_none());
+        for value in [
+            "gpt",
+            "gpt-SECRET",
+            "OPENAI-CODEX/GPT-5",
+            "o3",
+            "O4-mini",
+            "Codex",
+            "Anthropic/Claude-Sonnet-4.5",
+            "Opus",
+            "sonnet",
+            "haiku",
+            "fable",
+            "Google/Gemini-3.1._:@+-",
+        ] {
+            assert_eq!(model_id(value), Some(value));
+        }
+        for value in [
+            "SECRET",
+            "OpenAI/SECRET",
+            "open_ai/gpt-5",
+            "google/gemini/more",
+            "o",
+            "openai",
+            "gpt secret",
+            "-openai/gpt",
+            " /gpt-5",
+            "gpt-🦀",
+        ] {
+            assert_eq!(model_id(value), None);
+        }
+        assert!(model_id(&format!("gpt{}", "a".repeat(77))).is_some());
+        assert!(model_id(&format!("gpt{}", "a".repeat(78))).is_none());
         assert_eq!(
             parse_fields(&["claude", "-p", "-m", "model secret", "--effort=SECRET"]),
             (None, None)
@@ -467,16 +653,16 @@ mod tests {
             (None, None)
         );
         assert_eq!(
-            parse_fields(&["pi", "-p", "--model", "vendor/a:SECRET:high"]),
-            (Some("vendor/a"), None)
+            parse_fields(&["pi", "-p", "--model", "vendor/sonnet:SECRET:high"]),
+            (Some("vendor/sonnet"), None)
         );
         assert_eq!(
-            parse_fields(&["pi", "-p", "--model", "vendor/a:high"]),
-            (Some("vendor/a"), Some("high"))
+            parse_fields(&["pi", "-p", "--model", "vendor/sonnet:high"]),
+            (Some("vendor/sonnet"), Some("high"))
         );
         assert_eq!(
-            parse_fields(&["pi", "-p", "--thinking=off", "--model", "a:max"]),
-            (Some("a"), Some("off"))
+            parse_fields(&["pi", "-p", "--thinking=off", "--model", "sonnet:max"]),
+            (Some("sonnet"), Some("off"))
         );
     }
 
@@ -501,7 +687,7 @@ mod tests {
                     "x",
                     "exec",
                     "-m",
-                    "sol",
+                    "gpt-sol",
                     "-c",
                     "model_reasoning_effort=\"xhigh\"",
                     "-C",
@@ -511,7 +697,7 @@ mod tests {
                     "-",
                 ][..],
                 Codex,
-                Some("sol"),
+                Some("gpt-sol"),
                 Some("xhigh"),
                 Some("/project"),
                 Some("result"),
@@ -519,14 +705,14 @@ mod tests {
             (
                 &[
                     "codex",
-                    "--model=sol",
+                    "--model=gpt-sol",
                     "--config=model_reasoning_effort='high'",
                     "e",
                     "--cd=project",
                     "--output-last-message=out",
                 ],
                 Codex,
-                Some("sol"),
+                Some("gpt-sol"),
                 Some("high"),
                 Some("project"),
                 Some("out"),
@@ -545,10 +731,10 @@ mod tests {
                     "/node_modules/.bin/pi",
                     "-p",
                     "--thinking=medium",
-                    "--model=x",
+                    "--model=claude-x",
                 ],
                 Pi,
-                Some("x"),
+                Some("claude-x"),
                 Some("medium"),
                 None,
                 None,
@@ -596,14 +782,14 @@ mod tests {
                 &[
                     "agy",
                     "--model",
-                    "neon",
+                    "gemini-neon",
                     "-p",
                     "--model=private prompt",
                     "--effort",
                     "high",
                 ],
                 Agy,
-                Some("neon"),
+                Some("gemini-neon"),
                 Some("high"),
                 None,
                 None,
@@ -664,7 +850,7 @@ mod tests {
             &["codex", "some prompt", "exec"],
             &["codex", "--", "exec"],
             &["node", "/helpers/node_repl", "exec"],
-            &["node", "pi", "--model=x"],
+            &["node", "pi", "--model=claude-x"],
             &["claude", "--", "-p"],
             &["/usr/bin/env", "-i", "NAME=value"],
             &["zsh"],

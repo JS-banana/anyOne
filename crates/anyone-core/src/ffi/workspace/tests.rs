@@ -543,8 +543,9 @@ while [ ! -e finish ]; do /bin/sleep .025; done
     let uuid = crate::io::new_uuid().unwrap();
     let spawned = runtime.spawn_resolved(uuid, crate::agents::LaunchSpec {
         argv: ["/bin/sh", "-c", r#"
-            ./codex exec -m sol -c model_reasoning_effort=high -o result </dev/null >stdout 2>stderr &
-            ./claude -p --system-prompt '--model=SECRET' --append-system-prompt '-m SECRET' \
+            ./codex exec -m gpt-sol -c model_reasoning_effort=high -o result </dev/null >stdout 2>stderr &
+            ./claude -p --resume --system-prompt '--model=SECRET' \
+                --resume --system-prompt '--model=gpt-SECRET' --from-pr --append-system-prompt '-m SECRET' \
                 --settings '--effort=SECRET' --mcp-config '--model=SECRET' \
                 -- 'literal --model=SECRET -m SECRET --effort=SECRET' &
             ./agy --add-dir '-p' -p '--model=SECRET' --effort=SECRET &
@@ -628,7 +629,7 @@ while [ ! -e finish ]; do /bin/sleep .025; done
         call.strings,
         [
             Some("codex".into()),
-            Some("sol".into()),
+            Some("gpt-sol".into()),
             Some("high".into()),
             Some(dir.into()),
             Some(format!("{dir}/stdout")),
