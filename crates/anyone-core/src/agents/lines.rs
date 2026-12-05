@@ -1,7 +1,7 @@
-use super::open_transcript;
+use super::checked_transcript;
 use std::{
     fs,
-    io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom},
     ops::ControlFlow,
     os::unix::fs::MetadataExt,
     path::Path,
@@ -26,6 +26,7 @@ pub(crate) struct Batch<B> {
     pub consumed: u64,
     pub read: u64,
     pub more: bool,
+    pub failed: bool,
     pub result: Option<B>,
 }
 
@@ -35,6 +36,7 @@ impl<B> Default for Batch<B> {
             consumed: 0,
             read: 0,
             more: false,
+            failed: false,
             result: None,
         }
     }
@@ -72,15 +74,17 @@ impl Lines {
     }
 
     /// Check a restored cursor without opening an unchanged file.
-    pub(crate) fn needs_read(&self, path: &Path) -> bool {
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            return false;
+    pub(crate) fn needs_read(&self, path: &Path) -> io::Result<bool> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if unavailable(&error) => return Ok(false),
+            Err(error) => return Err(error),
         };
-        meta.is_file()
+        Ok(meta.is_file()
             && match self.identity {
                 Some(identity) => identity != (meta.dev(), meta.ino()) || meta.len() != self.offset,
                 None => meta.len() > 0,
-            }
+            })
     }
 
     pub(crate) fn read<B>(
@@ -91,11 +95,20 @@ impl Lines {
         deadline: Option<Instant>,
         mut visit: impl FnMut(LineEvent<'_>) -> ControlFlow<B>,
     ) -> Batch<B> {
-        let Some(mut file) = open_transcript(path) else {
-            return Batch::default();
+        let mut file = match checked_transcript(path) {
+            Ok(file) => file,
+            Err(error) => {
+                return Batch {
+                    failed: !unavailable(&error),
+                    ..Batch::default()
+                };
+            }
         };
         let Ok(metadata) = file.metadata() else {
-            return Batch::default();
+            return Batch {
+                failed: true,
+                ..Batch::default()
+            };
         };
         let identity = (metadata.dev(), metadata.ino());
         if self.identity != Some(identity) || metadata.len() < self.offset {
@@ -112,7 +125,10 @@ impl Lines {
             }
         }
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return Batch::default();
+            return Batch {
+                failed: true,
+                ..Batch::default()
+            };
         }
         let start = self.offset;
         let budget = budget.min(metadata.len().saturating_sub(start));
@@ -167,9 +183,17 @@ impl Lines {
             consumed: self.offset - start,
             read: budget - reader.get_ref().limit(),
             more: !failed && self.offset < metadata.len(),
+            failed,
             result,
         }
     }
+}
+
+fn unavailable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidData
+    ) || error.raw_os_error() == Some(libc::ELOOP)
 }
 
 pub(super) fn find_byte(bytes: &[u8], byte: u8) -> Option<usize> {

@@ -107,6 +107,7 @@ struct Pass {
     due: Instant,
     started: bool,
     continuation: bool,
+    retry_read: bool,
     entries: Option<ReadDir>,
     files: VecDeque<String>,
     again: VecDeque<String>,
@@ -158,13 +159,22 @@ impl Transcripts {
             .map_or(0.0, |file| file.usage.rate())
     }
 
+    fn hydrate_due(&self, hydrated: bool) -> bool {
+        self.hydrate_pending
+            && hydrated
+            && self
+                .pass
+                .as_ref()
+                .is_none_or(|pass| matches!(pass.mode, Mode::Poll | Mode::Title))
+    }
+
     fn request(&mut self, mode: Mode, now: Instant) {
-        self.hydrate_pending = false;
         self.pass = Some(Pass {
             mode,
             due: now,
             started: false,
             continuation: false,
+            retry_read: false,
             entries: None,
             files: VecDeque::new(),
             again: VecDeque::new(),
@@ -183,7 +193,7 @@ impl Transcripts {
         [
             self.pass.as_ref().map(|pass| pass.due),
             self.save_at,
-            (self.hydrate_pending && hydrated).then_some(now),
+            self.hydrate_due(hydrated).then_some(now),
             (self.pass.is_none() && active)
                 .then_some(self.poll_at)
                 .flatten(),
@@ -317,7 +327,11 @@ impl State {
 
     pub(super) fn stop_transcript(&mut self, index: usize, now: Instant) {
         let t = &mut self.sessions[index].transcripts;
-        if !t.archive_pending() {
+        let keep_pass = t
+            .pass
+            .as_ref()
+            .is_some_and(|pass| matches!(pass.mode, Mode::Hydrate | Mode::Finish | Mode::Exit));
+        if !keep_pass {
             t.pass = None;
             for file in t.files.values_mut() {
                 file.release_partial();
@@ -360,7 +374,7 @@ impl State {
             self.transcript_turn = (index + 1) % len;
             let s = &mut self.sessions[index];
             let live = active(s);
-            if s.transcripts.hydrate_pending && hydrated {
+            if s.transcripts.hydrate_due(hydrated) {
                 s.transcripts.request(Mode::Hydrate, now);
             }
             let scan_title = s.needs_title();
@@ -403,18 +417,26 @@ impl State {
                         t.pass = Some(pass);
                     } else {
                         force_save = (matches!(pass.mode, Mode::Finish | Mode::Exit)
-                            && !pass.continuation)
+                            && (!pass.continuation || pass.again.is_empty()))
                             || (!live
                                 && !matches!(pass.mode, Mode::Poll | Mode::Title)
                                 && pass.again.is_empty());
                         if pass.again.is_empty() {
+                            if pass.mode == Mode::Hydrate {
+                                t.hydrate_pending = false;
+                            }
                             if live && pass.mode != Mode::Title {
                                 t.poll_at =
                                     Some(t.poll_at.map_or(now + POLL, |due| due.max(now + POLL)));
                             }
                         } else {
                             pass.files = std::mem::take(&mut pass.again);
-                            pass.due = now.max(Instant::now()) + CONTINUE;
+                            let delay = if std::mem::take(&mut pass.retry_read) {
+                                POLL
+                            } else {
+                                CONTINUE
+                            };
+                            pass.due = now.max(Instant::now()) + delay;
                             pass.continuation = true;
                             t.pass = Some(pass);
                         }
@@ -572,8 +594,14 @@ impl Transcripts {
                 {
                     file.probes += 1;
                 }
-                if !file.lines.needs_read(Path::new(&path)) {
-                    continue;
+                match file.lines.needs_read(Path::new(&path)) {
+                    Ok(true) => (),
+                    Ok(false) => continue,
+                    Err(_) => {
+                        pass.retry_read = true;
+                        pass.again.push_back(path);
+                        continue;
+                    }
                 }
             }
             let primary = path == main;
@@ -630,6 +658,10 @@ impl Transcripts {
                         tokens != file.usage.tokens || (primary && rate != file.usage.rate());
                     file.dirty |= reset || was != file.lines.position();
                     round.consume(&path, batch.read);
+                    if pass.mode == Mode::Hydrate && batch.failed {
+                        pass.retry_read = true;
+                        more = true;
+                    }
                     more |= batch.more;
                 } else {
                     more = true;

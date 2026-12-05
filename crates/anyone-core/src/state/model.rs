@@ -184,7 +184,7 @@ impl State {
         }
     }
 
-    fn start_hydration(&mut self, hydrate: Box<Hydrate>) {
+    pub(super) fn start_hydration(&mut self, hydrate: Box<Hydrate>) {
         let home = self.home.clone();
         let mailbox = self.mailbox.clone();
         match thread::Builder::new()
@@ -202,6 +202,21 @@ impl State {
                 self.environment_refresh = Some((false, 0));
                 self.warn(error.into());
             }
+        }
+    }
+
+    pub(super) fn finish_hydration(&mut self, result: Option<Box<env::Hydrated>>, ms: u64) {
+        self.environment_refresh = Some((result.is_some(), ms));
+        self.push.pending = true;
+        if let Some(thread) = self.hydration.take() {
+            let _ = thread.join();
+        }
+        if let Some(hydrated) = result {
+            self.hydrated = Some(*hydrated);
+        }
+        self.wake_recovery_after_hydration();
+        for (request, uuid) in self.awaiting_hydration.drain(..) {
+            let _ = self.mailbox.send(Message::Launch(request, uuid));
         }
     }
 
@@ -325,20 +340,7 @@ impl State {
                         self.complete(request, result);
                     }
                 }
-                Message::Hydrated(result, ms) => {
-                    self.environment_refresh = Some((result.is_some(), ms));
-                    self.push.pending = true;
-                    if let Some(thread) = self.hydration.take() {
-                        let _ = thread.join();
-                    }
-                    if let Some(hydrated) = result {
-                        self.hydrated = Some(*hydrated);
-                    }
-                    self.wake_recovery_after_hydration();
-                    for (request, uuid) in self.awaiting_hydration.drain(..) {
-                        let _ = self.mailbox.send(Message::Launch(request, uuid));
-                    }
-                }
+                Message::Hydrated(result, ms) => self.finish_hydration(result, ms),
                 Message::ProjectResolved(result) => self.project_resolved(result),
                 Message::Sessions(result) => self.listed(result),
                 Message::Remote(event) => self.remote_event(event),

@@ -130,6 +130,10 @@ fn reads(state: &State, path: &Path) -> usize {
 }
 
 fn status(state: &mut State, code: u32, kind: u32) {
+    program_status(state, code, kind, false);
+}
+
+fn program_status(state: &mut State, code: u32, kind: u32, replay_baseline: bool) {
     state
         .apply_statuses(
             0,
@@ -145,6 +149,7 @@ fn status(state: &mut State, code: u32, kind: u32) {
                     at: Instant::now(),
                     has_user_input: false,
                 }],
+                replay_baseline,
                 ..Summary::default()
             },
         )
@@ -885,4 +890,99 @@ fn clearing_binding_preserves_historical_totals_when_the_same_filename_is_recrea
     assert_eq!(state.sessions[0].token_totals().output, 120_300);
     assert_eq!(state.sessions[0].token_totals().input, 21);
     assert_eq!(output(&state, &child), 0);
+}
+
+#[test]
+fn final_read_finishes_after_dormancy_and_immediately_saves_a_waiting_tail() {
+    for dormant in [true, false] {
+        let fixture = Fixture::new();
+        let mut state = fixture.create(Lifecycle::Running, 1);
+        state.sessions[0].row.title = Some("Existing title".into());
+        let path = fixture.path("final.jsonl");
+        append(&path, claude("initial", 100));
+        let start = bind(&mut state, &path);
+        state.tick_transcripts(start);
+        append(&path, claude("first", 600));
+        append(&path, format!("{}\n", "x".repeat(8191)).repeat(96));
+        append(&path, claude("last", 3800));
+        status(
+            &mut state,
+            if dormant { 2 } else { 3 },
+            if dormant { 0 } else { 1 },
+        );
+        let now = start + Duration::from_millis(50);
+        assert_eq!(state.tick_transcripts(now), FILE_BYTES);
+        assert_eq!(output(&state, &path), 700);
+        assert!(state.sessions[0].transcripts.pass.is_some());
+        if dormant {
+            // An empty daemon inventory is the production path to Dormant.
+            state.listed(Ok(Vec::new()));
+            assert_eq!(state.sessions[0].lifecycle(), Lifecycle::Dormant);
+        }
+        let next = state.transcript_deadline(now).unwrap();
+        assert!(next < now + POLL);
+        state.tick_transcripts(next);
+        assert_eq!(output(&state, &path), 4500);
+        assert!(state.sessions[0].transcripts.pass.is_none());
+        drop(state);
+        let state = fixture.state();
+        assert_eq!(output(&state, &path), 4500);
+    }
+}
+
+#[test]
+fn startup_catchup_survives_a_poll_during_slow_hydration_and_a_replayed_live_session() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let path = fixture.path("hot-reconnect.jsonl");
+    append(&path, claude("initial", 100));
+    let now = bind(&mut state, &path);
+    state.tick_transcripts(now);
+    state
+        .store
+        .set_session_title(&state.sessions[0].row.id, Some("Existing title"), true)
+        .unwrap();
+    drop(state);
+    append(&path, claude("first", 600));
+    append(&path, format!("{}\n", "x".repeat(8191)).repeat(160));
+    append(&path, claude("last", 3800));
+
+    let mut state = fixture.state();
+    let (release, hold) = std::sync::mpsc::channel();
+    state.start_hydration(Box::new(move |_, _| {
+        let _ = hold.recv_timeout(Duration::from_secs(10));
+        Err(crate::env::Error::Cancelled)
+    }));
+    program_status(&mut state, 1, 0, true);
+    assert_eq!(state.sessions[0].lifecycle(), Lifecycle::Running);
+    let poll = state.transcript_deadline(Instant::now()).unwrap();
+    assert_eq!(state.tick_transcripts(poll), FILE_BYTES);
+    assert_eq!(output(&state, &path), 700);
+    assert!(state.hydrating());
+    assert!(state.sessions[0].transcripts.hydrate_pending);
+    status(&mut state, 4, 0);
+    assert_eq!(state.sessions[0].lifecycle(), Lifecycle::Error);
+    release.send(()).unwrap();
+    let Some(crate::state::Message::Hydrated(result, ms)) = state
+        .mailbox
+        .receive(Some(Instant::now() + Duration::from_secs(2)))
+        .unwrap()
+    else {
+        panic!("hydration did not finish");
+    };
+    state.finish_hydration(result, ms);
+    assert!(!state.hydrating());
+    assert!(state.sessions[0].transcripts.hydrate_pending);
+    let now = poll + Duration::from_millis(1);
+    assert_eq!(state.transcript_deadline(now), Some(now));
+    assert_eq!(state.tick_transcripts(now), FILE_BYTES);
+    assert!(state.sessions[0].transcripts.hydrate_pending);
+    assert_eq!(output(&state, &path), 700);
+    let next = state.transcript_deadline(now).unwrap();
+    state.tick_transcripts(next);
+    assert!(!state.sessions[0].transcripts.hydrate_pending);
+    assert_eq!(output(&state, &path), 4500);
+    drop(state);
+    let state = fixture.state();
+    assert_eq!(output(&state, &path), 4500);
 }
