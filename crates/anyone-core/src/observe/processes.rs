@@ -323,10 +323,8 @@ mod tests {
         fn getrusage_ns() -> u64 {
             let mut usage = MaybeUninit::<libc::rusage>::uninit();
             // SAFETY: getrusage takes a writable struct rusage and RUSAGE_SELF is valid.
-            assert_eq!(
-                unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
-                0
-            );
+            let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+            assert_eq!(status, 0);
             // SAFETY: getrusage succeeded and filled the record.
             let usage = unsafe { usage.assume_init() };
             let ns = |t: libc::timeval| t.tv_sec as u64 * 1_000_000_000 + t.tv_usec as u64 * 1000;
