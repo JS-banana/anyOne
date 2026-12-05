@@ -232,7 +232,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | L1 | **OSC 7501**（四家内置，§9） | 收到探测 `ESC ] 7501 ; ? ST` 时，引擎（`PROGRAM_STATUS` 回调，§2.2）按相同的终止符应答 `ESC ] 7501 ; ? : states=idle,working,done,blocked,error : kinds=permission,question,auth ST`。claude、agy、pi 先探测，**收不到应答就一帧都不发**；codex 不探测，直接上报。上报帧是冒号分隔的 `key=value`：`state=…:app=…[:kind=…][:msg=<base64 描述>]`，各家字段顺序不同，解析不能依赖顺序。映射：`working` → Running，`blocked` + kind → WaitingInput，`done`（一轮正常结束）→ Ready 并按 §5.1 置未读，`idle`（启动后或被中断后的空闲）→ Ready，`error` → Error，`clear`（claude 和 pi 退出时发，pi 收到 SIGHUP 也发；codex 和 agy 不发）→ 清除。agy 启动时会先报约 0.3 秒的 `blocked:auth` 再报 `idle`，所以首个 `idle` 之前 1 秒内的 `blocked:auth` 不算 WaitingInput。支持层级 `id`（S2 未观察到） | M2 |
 | L2 | 进程 | 守护进程上报的退出码 → Exited 或 Error | M2 |
 | L3 | 转录文件（只读） | 标题（第一条真实用户消息）在 M2；模型、token 在 M3 | M2/M3 |
-| L4 | 单会话注入（不写配置） | claude 和 agy 通过 `--settings` 挂一个 statusLine，指向 `anyone tap`，拿 5h/7d 配额、费用和上下文占用。`anyone tap` **必须串联调用用户自己配置的 statusLine 命令**（S2：`--settings` 和用户设置按顶层键合并，但注入的 statusLine 会把用户原有的整个替换掉），只读读取用户设置来找到它，并原样输出它的结果，不能让用户自己的状态栏消失。codex 用 `-c notify=[…]` 作为一轮结束的兜底信号，配额从 rollout 读取 | M3 |
+| L4 | 单会话注入（不写配置） | claude 和 agy 通过 `--settings` 挂一个 statusLine，指向 `anyone tap`，拿 5h/7d 配额、费用和上下文占用。`anyone tap` **必须串联调用用户自己配置的 statusLine 命令**（S2：`--settings` 和用户设置按顶层键合并，但注入的 statusLine 会把用户原有的整个替换掉），只读读取用户设置来找到它，并原样输出它的结果，不能让用户自己的状态栏消失。codex 的配额从 rollout 读取；`-c notify=[…]` 原定作一轮结束的兜底信号，因 OSC 7501 已可靠覆盖，M3 先不做，出现漏报再加 | M3 |
 
 - **禁止**：屏幕正则识别；写配置；为了"应答"Agent 的提示而合成按键。
 - **防串台**：状态只认会话自己 PTY 上的 OSC 7501。S2 已证实：claude 的 Bash 工具在没有控制终端的会话里运行，`/dev/tty` 打不开；四家的 `-p` / `exec` 即使在有控制终端的 shell 里运行，也不会往 TTY 写 7501。L4 事件要核对 `ANYONE_SESSION_ID` 和会话的根进程。
@@ -292,13 +292,14 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 
 ## 7. 跨 Agent 调用观察（M3，只看不管）
 
-- **识别**：会话进程树里出现 `codex exec`、`agy -p/--print`、`pi -p`、`claude -p/--print` 时，用 `KERN_PROCARGS2` 读出 argv。如果进程被重新挂到了 launchd 下，就靠它继承的 `ANYONE_SESSION_ID` 归属回原会话。只在观察面板可见时才采样（≤ 1Hz）或监听。
-- **展示**：在父会话下显示紧凑的摘要行，例如 `↳ 2 个子调用运行中（codex · sol 4m，agy · neon 1m）`，包含模型（从 argv 取）、cwd、时长、CPU、存活状态。点开后，以只读抽屉的形式尾随它的输出日志（fd1/fd2 重定向的文件或 `-o` 指定的文件）。
+- **进程形态**（2026-12-05 主控实测）：claude 的 Bash 工具命令是 claude 根进程的直接子进程（自成进程组、没有控制终端），codex 的工具进程同理（§4.3）；Agent 派出的一次性调用就在会话根进程的后代里。例如用户派活脚本里的 `printf … | codex exec … -o <结果> - > <日志> 2>&1 &`，祖先链是会话根 claude → zsh（Bash 工具）→ bash（脚本）→ bash（管道子 shell）→ codex；fd0 是管道，fd1、fd2 是日志文件。codex 的 Node 包装会 `execve` 成原生二进制，argv 仍是 `codex exec …`，它自己还会派生 `codex-code-mode-host`、`node_repl` 等辅助进程；pi 的入口是 sh 启动脚本，最终 exec 成 `node …/pi -p …`；claude 的可执行文件名是版本号（argv[0] 通常是 `claude`）。
+- **识别**：在 `state` 线程上扫描（不新建常驻线程）。只在有 Agent 会话处于运行中或等你处理、或者还有存活的子调用时每秒一次，另在状态切换、启动对账和后台挂接后各补扫一次；其余时候不扫，保证全部空闲时 CPU 为 0。一次扫描用 `proc_listallpids` 建一次进程表，从指纹（pid + 启动时间）一致的会话根进程向下找严格的后代，只对后代读 argv（`KERN_PROCARGS2`）。argv 先跳过解释器（`node`、`bun`、`sh`、`bash`、`zsh`、`env`），再按程序名认：`codex` 的第一个位置参数是 `exec` 或其别名 `e`；`claude`、`agy`、`pi` 带 `-p`/`--print`。**只认最外层**：子调用内部的进程不再单独计数。从 argv 解析模型（`-m`/`--model`）、档位（codex `-c model_reasoning_effort`、claude 与 agy `--effort`、pi `--thinking`）、工作目录（codex `-C`，否则进程 cwd）和结果文件（codex `-o`）。父进程退出后被 launchd 收养的子调用按 pid + 启动时间续命；新出现的孤儿候选，靠它继承的 `ANYONE_SESSION_ID` 归属回原会话。
+- **展示**：在父会话下显示紧凑的摘要行，例如 `↳ 2 个子调用运行中（codex · sol 4m，pi · sol 1m）`，包含模型、cwd、时长、CPU、存活状态。点开后，以只读抽屉的形式尾随它的输出（fd1、fd2 重定向到的普通文件，或 `-o` 指定的结果文件）：先给末尾 ≤ 64KB，之后每秒追加，去掉转义序列。结束的子调用保留 10 分钟；每个会话最多 8 条；不入库，App 重启后运行中的靠扫描重新发现。
 - **告警**（对应手册里踩过的坑）：
-  - fd0 是管道，启动 45 秒后 CPU 时间仍 < 0.2 秒，而且没有输出 → "疑似在等 stdin"；
-  - 日志里出现 `usage limit`、`not supported`、`unauthorized` → 标红；
-  - 以进程退出作为完成的依据，不看输出文件是否非空。
-- **不做**：不在左栏为这类调用加会话行；不自动 kill（最多提供一个需要二次确认的手动 SIGTERM）；不改写命令；不建 worktree。
+  - **疑似在等 stdin**：运行满 45 秒，fd0 是**写端仍开着**的管道，最近 45 秒输出文件没有增长、CPU 增量 < 0.2 秒。写端是否关闭用 `proc_pidfdinfo(PROC_PIDFDPIPEINFO)` 判断：实测写端关闭后 `pipe_status` 带 `0x80`、`pipe_peerhandle` 为 0。`printf … |` 这类早已写完的管道不会误报；
+  - 日志里出现 `usage limit`、`not supported`、`unauthorized`、`not logged in` → 标红，并显示命中的那一行（按 `(inode, offset)` 增量读取）；
+  - 以进程退出作为完成的依据，不看输出文件是否非空；拿不到非子进程的退出码（`NOTE_EXITSTATUS` 只对子进程有效），所以只显示"已结束"。结束时结果文件不存在或为空，提示"结束但没有最终输出"。
+- **不做**：不在左栏为这类调用加会话行；不自动 kill（手动结束按钮见 04 推迟清单）；不改写命令；不建 worktree。argv 和 env 只在内存里解析出上面的字段，不记日志、不入库（agy 的 `-p` 后面就是提示词正文）。
 
 ---
 
@@ -343,12 +344,17 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | 转录 | `~/.claude/projects/<cwd-slug>/<id>.jsonl`，实时追加 | `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl`；首行 `session_meta` 含 id 和 cwd；有 `task_started` / `task_complete` | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`；按步记录，含 model 和 token |
 | OSC 7501 | 内置；先探测（BEL 结尾），收不到应答就不上报；状态有 idle、working、done、blocked（permission、question）、error，退出时发 `clear`；error 要等一轮内的重试结束才发（实测约 3 分钟） | **不探测，直接上报**（ST 结尾）；实测到 idle、working、error；启动时会有一次 idle → working → idle | 内置，先探测（BEL 结尾）；`AGY_CLI_OSC7501=on/off`；启动时先报约 0.3 秒的 `blocked:auth`；实测到 idle、working、done、blocked（auth、permission） |
 | 单会话设置 | `--settings <file-or-json>`：和用户设置按顶层键合并，传入的 statusLine 会整个替换用户原有的 | `-c key=value` 按次覆盖（`-c 'projects={…}'` 可以按次标记信任，不写 config.toml）；`hooks` 功能为 stable（事件名与 Claude 同类，含 `PermissionRequest`） | `--settings`："for this session only, never saved"，合并语义同 claude；`toolPermission` 可取 `always-proceed`、`request-review`、`strict` |
-| 配额与费用 | statusLine 的输入含 `session_id`、`transcript_path`、`model`、`effort`、`cost.total_cost_usd`、`context_window.*`；**按 API 计费的登录方式下实测没有 `rate_limits`**，订阅登录下【待验证】 | rollout 和二进制中有 `rate_limits` primary（5h）/ secondary（7d）【待验证】 | statusLine 含 `session_id`、`quota.gemini-5h` / `quota.gemini-weekly` 的 `remaining_fraction` 与 `reset_time`、`context_window.*`，还有邮箱和账号档位；它给的 `transcript_path` 指向不存在的 `~/.gemini/antigravity/brain/…`，不能用；支持 `stack_with_default` |
+| 配额与费用 | statusLine 的输入含 `session_id`、`transcript_path`、`model`、`effort`、`cost.total_cost_usd`、`context_window.*`；**按 API 计费的登录方式下实测没有 `rate_limits`**；订阅登录下有（2026-12-05 复核，见本节末） | rollout 的 `token_count` 事件带 `rate_limits` 与累计 token（2026-12-05 复核，见本节末；primary 不一定是 5 小时窗口） | statusLine 含 `session_id`、`quota.gemini-5h` / `quota.gemini-weekly` 的 `remaining_fraction` 与 `reset_time`、`context_window.*`，还有邮箱和账号档位；它给的 `transcript_path` 指向不存在的 `~/.gemini/antigravity/brain/…`，不能用；支持 `stack_with_default` |
 | 其他 | 一轮进行中收到 stdin EOF 时，会把这一轮跑完再退出；新目录首次运行有信任弹窗（会检查父目录），接受后会写 `~/.claude.json` | Node 包装脚本用 `execve` 替换成原生二进制；`--no-daemon`；`daemon_auto_start` 默认 true；按 `TERM_PROGRAM` 等识别终端，从 `osc9`、`osc777`、`bel` 中选通知方式，`notification_condition` 有 `unfocused`；有 `codex queue`。用户全局默认是 astra + danger-full-access + never，所以要显式传 `-m` | 信任弹窗按精确路径匹配（子目录也会弹），接受会写入 `settings.json` 的 `trustedWorkspaces`；`--mode plan` 只出计划、不直接作答；用户的 alias 自带 `--dangerously-skip-permissions` |
 
 - **pi 1.7.0**：会话文件是 `~/.pi/agent/sessions/--<cwd-slug>--/<ISO 时间>_<id>.jsonl`（slug 保留 `.`，而 claude 会把 `.` 换成 `-`）；`--session-id <id>` 在当前目录下有这个 ID 就接着用，没有就新建，所以启动时就能确定 ID，恢复也用同一个参数；**内置 OSC 7501**，先探测（ST 结尾），实测到 idle、working、done，默认没有审批弹窗，blocked 只由扩展对话框触发（CHANGELOG），本次未实测；收到 SIGHUP 后退出码为 0，退出前发 `clear`（S2 的 pi1、pi2 录制）；启动时会跑一次 npm 检查；`-e <ext>` 按次加载扩展；`--no-extensions` 会关闭全局扩展（用户目录里有 Orca 装的 `orca-*.ts` 扩展）；没有系统沙盒。
 - **2026-12-02 复核**（主控用 `--help` 实测，前后配置哈希不变）：claude 2.1.333、agy 1.5.21、pi 1.7.0、codex 0.172.0。模型与档位的参数：claude `--model`、`--effort low|medium|high|xhigh|max`；codex `-m`、`-c model_reasoning_effort="…"`；agy `--model`、`--effort`（同 claude 的五档，1.5.21 新增），`agy models` 列出的模型 ID 自带档位后缀（如 `gemini-4-neon-high`、`-xhigh`）；pi `--model <pattern[:thinking]>`、`--thinking off|minimal|low|medium|high|xhigh|max`。codex 的恢复子命令 `codex resume [选项] <id>` 自己接受 `-m`、`-c`、`--no-daemon` 等选项，所以恢复命令拼成 `codex resume <预设参数> <id>`。
 - **2026-12-05**：codex 升到 0.174.0（主控实测时被 codex 启动时的更新提示触发了 `npm install -g`，非有意升级）；`--help` 的 `--no-daemon` 仍为"Run without the shared background server"。工具进程的归属见 §4.3。
+- **2026-12-05 复核（M3-0，只读，前后配置哈希不变）**：claude 2.1.337、codex 0.174.0、pi 1.7.0。
+  - **claude 配额**：订阅登录下，statusLine 的 stdin 有 `rate_limits.five_hour` / `rate_limits.seven_day`，各含 `used_percentage` 与 `resets_at`（Unix 秒），会话**收到第一个回复之后**才出现；API key、Bedrock、Vertex 登录没有。依据：用户装的 claude-hud 0.15.4 正是读这两个字段（`src/stdin.ts`、`src/types.ts`），状态栏实际显示了 5 小时和每周用量。用户的 statusLine 是 `bash -c … bun …/claude-hud/…/src/index.ts`，带 `refreshInterval: 60`：注入时要把用户配置里的 `padding`、`refreshInterval` 一并带上，否则刷新频率和边距会变。
+  - **codex 配额与 token**：rollout 里 `type: event_msg` 的 `token_count` 事件带 `info.total_token_usage`（`input_tokens`、`cached_input_tokens`、`output_tokens`、`reasoning_output_tokens`、`total_tokens`）和 `rate_limits`（`primary`、`secondary` 各含 `used_percent`、`window_minutes`、`resets_at`，另有 `plan_type`）。实测用户当前套餐的 `primary.window_minutes = 10080`（7 天）、`secondary` 为空，所以**按 `window_minutes` 归到 5 小时或 7 天窗口**，不能假定 primary 是 5 小时。
+  - **token 来源**：claude 转录里助手消息的 `message.usage`（`input_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens`、`output_tokens`）与 `message.model`；pi 会话文件的 `usage`（`input`、`output`、`cacheRead`、`cacheWrite`、`reasoning`、`totalTokens`、`cost.total`）；agy 转录按步记录 model 和 token（S2）。
+  - **一次性调用的写法**（`--help`）：`codex exec`（别名 `e`；`exec-server` 是另一个子命令）；claude、agy、pi 都是 `-p`/`--print`；pi 的入口 `~/.pi/agent/bin/pi` 是 sh 启动脚本，最终 exec 成 `node …/node_modules/.bin/pi`。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。
