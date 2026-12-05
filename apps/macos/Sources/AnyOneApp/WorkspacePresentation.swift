@@ -145,9 +145,9 @@ enum WorkspacePresentation {
       }
     }
 
-    func summaryReason(line: String?) -> String {
+    var summaryReason: String {
       switch self {
-      case .log: line.map { "日志出现 \($0)" } ?? "日志出现错误"
+      case .log: "日志出现错误关键字"
       case .waitingStdin: "疑似在等 stdin"
       case .noFinalOutput: "结束但没有最终输出"
       }
@@ -155,10 +155,18 @@ enum WorkspacePresentation {
   }
 
   struct SubcallSummary: Equatable {
-    let text: String
+    let statusText: String
     let warning: SubcallWarning?
-    let warningReason: String?
+    let warningSource: String?
     let canExpand: Bool
+
+    var text: String { statusText + sourceSuffix }
+
+    var accessibilityWarning: String? {
+      warning.map { "告警：\($0.summaryReason)\(sourceSuffix)" }
+    }
+
+    private var sourceSuffix: String { warningSource.map { "；\($0)" } ?? "" }
   }
 
   static func subcallWarning(_ call: WorkspaceSnapshot.Subcall) -> SubcallWarning? {
@@ -176,23 +184,38 @@ enum WorkspacePresentation {
     guard !calls.isEmpty || extraRunning > 0 else { return nil }
     let running = calls.filter(\.isRunning)
     let count = running.count + extraRunning
-    let issue = calls.compactMap { call in
-      subcallWarning(call).map { (warning: $0, line: call.warningLine) }
-    }.max { $0.warning < $1.warning }
-    let warning = issue?.warning
+    let warning = calls.compactMap(subcallWarning).max()
     let prefix = warning == .log ? "⚠ ↳ " : "↳ "
     let status = count > 0 ? "\(count) 个子调用运行中" : "子调用已结束"
     let listed = count > 0 ? running : calls
-    var details = listed.prefix(2).map {
+    let shown = listed.prefix(2)
+    var details = shown.map {
       "\(subcallName($0, includeEffort: false)) \(subcallDuration($0, now: now))"
     }
     if listed.count > 2 { details.append("…") }
     if !listed.isEmpty, extraRunning > 0 { details.append("等 \(extraRunning) 个") }
+    if listed.isEmpty, !calls.isEmpty { details.append("未列出") }
     let suffix = details.isEmpty ? "" : "（\(details.joined(separator: "，"))）"
     return SubcallSummary(
-      text: "\(prefix)\(status)\(suffix)", warning: warning,
-      warningReason: issue.map { $0.warning.summaryReason(line: $0.line) },
+      statusText: "\(prefix)\(status)\(suffix)", warning: warning,
+      warningSource: warning.flatMap { unlistedWarningSource($0, in: calls, shown: shown) },
       canExpand: !calls.isEmpty)
+  }
+
+  private static func unlistedWarningSource(
+    _ warning: SubcallWarning, in calls: [WorkspaceSnapshot.Subcall],
+    shown: ArraySlice<WorkspaceSnapshot.Subcall>
+  ) -> String? {
+    let shownIDs = Set(shown.map(\.id))
+    let unlisted = calls.filter { !shownIDs.contains($0.id) && subcallWarning($0) == warning }
+    guard !unlisted.isEmpty else { return nil }
+    let ended = unlisted.filter { !$0.isRunning }
+    let running = unlisted.count - ended.count
+    var sources: [String] = []
+    if ended.count == 1, let call = ended.first { sources.append("已结束的 \(call.agentKind) 有告警") }
+    if ended.count > 1 { sources.append("另有 \(ended.count) 个已结束的调用有告警") }
+    if running > 0 { sources.append("另有 \(running) 个调用有告警") }
+    return sources.joined(separator: "；")
   }
 
   static func subcallName(_ call: WorkspaceSnapshot.Subcall, includeEffort: Bool = true) -> String {

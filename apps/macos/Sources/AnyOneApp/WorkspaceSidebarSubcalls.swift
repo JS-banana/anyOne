@@ -33,7 +33,7 @@ struct WorkspaceSidebarSubcalls: View {
   private func summaryButton(
     _ summary: WorkspacePresentation.SubcallSummary, expanded: Bool
   ) -> some View {
-    let value = [expanded ? "已展开" : "已折叠", summary.warningReason.map { "告警：\($0)" }]
+    let value = [expanded ? "已展开" : "已折叠", summary.accessibilityWarning]
       .compactMap { $0 }.joined(separator: "，")
     return Button(action: toggle) {
       summaryLabel(summary, expanded: expanded)
@@ -44,7 +44,7 @@ struct WorkspaceSidebarSubcalls: View {
       toggle()
       return .handled
     }
-    .accessibilityLabel(summary.text)
+    .accessibilityLabel(summary.statusText)
     .accessibilityValue(value)
     .accessibilityHint(expanded ? "收起明细" : "展开查看")
     .help(summary.text)

@@ -169,7 +169,8 @@ struct UISnapshot: Sendable {
         endedAt: nil, cpuNS: 1_220_000_000, stdinKind: AnyoneSubcallStdinPipeClosed.rawValue,
         stdoutPath: "/tmp/focus.stdout", stderrPath: "/tmp/focus.stderr",
         resultPath: "/tmp/focus.md",
-        warning: AnyoneSubcallWarningLog.rawValue, warningLine: logWarning),
+        warning: mixed ? AnyoneSubcallNoWarning.rawValue : AnyoneSubcallWarningLog.rawValue,
+        warningLine: mixed ? nil : logWarning),
       .init(
         id: 2, session: parent, pid: 4023, agentKind: "pi", model: "sol", effort: "low",
         cwd: "/projects/one-rust/worktrees/sidebar", startedAt: now.addingTimeInterval(-70),
@@ -177,8 +178,8 @@ struct UISnapshot: Sendable {
         cpuNS: 130_000_000, stdinKind: AnyoneSubcallStdinPipeOpen.rawValue,
         stdoutPath: "/tmp/sidebar.stdout", stderrPath: nil, resultPath: nil,
         warning: mixed
-          ? AnyoneSubcallNoWarning.rawValue : AnyoneSubcallWarningWaitingStdin.rawValue,
-        warningLine: nil),
+          ? AnyoneSubcallWarningLog.rawValue : AnyoneSubcallWarningWaitingStdin.rawValue,
+        warningLine: mixed ? logWarning : nil),
     ]
     return WorkspaceSnapshot(
       projects: projects, profiles: [], sessions: sessions, runningCount: 1, preventSleep: true,
