@@ -6,9 +6,62 @@ final class SidebarState {
   var content = WorkspaceSidebarContent()
   var version = ""
   var now = Date()
+  var subcallNow = Date()
   var canManage = false
   var focusRequest = 0
   var expandedSubcalls: Set<UUID> = []
+  var viewedSubcallID: UInt64?
+  @ObservationIgnored var onSubcallTick: ((Date) -> Void)?
+  @ObservationIgnored private(set) var sessionTimeRefresh: Timer?
+  @ObservationIgnored private(set) var subcallTimeRefresh: Timer?
+
+  func updateTimeRefresh(windowVisible: Bool, sidebarVisible: Bool, runningDrawer: Bool) {
+    if windowVisible, sidebarVisible, !content.visibleSessions.isEmpty {
+      if sessionTimeRefresh == nil {
+        now = Date()
+        sessionTimeRefresh = timer(every: 60, tolerance: 5) { $0.now = Date() }
+      }
+    } else {
+      sessionTimeRefresh?.invalidate()
+      sessionTimeRefresh = nil
+    }
+
+    if windowVisible, runningDrawer || (sidebarVisible && content.hasVisibleRunningSubcalls) {
+      if subcallTimeRefresh == nil {
+        refreshSubcallTime()
+        subcallTimeRefresh = timer(every: 1, tolerance: 0.1) { $0.refreshSubcallTime() }
+      }
+    } else {
+      subcallTimeRefresh?.invalidate()
+      subcallTimeRefresh = nil
+    }
+  }
+
+  func stopTimeRefresh() {
+    updateTimeRefresh(windowVisible: false, sidebarVisible: false, runningDrawer: false)
+  }
+
+  private func refreshSubcallTime() {
+    let now = Date()
+    subcallNow = now
+    onSubcallTick?(now)
+  }
+
+  private func timer(
+    every interval: TimeInterval, tolerance: TimeInterval,
+    tick: @escaping @MainActor @Sendable (SidebarState) -> Void
+  ) -> Timer {
+    let timer = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
+      guard let self else {
+        timer.invalidate()
+        return
+      }
+      MainActor.assumeIsolated { tick(self) }
+    }
+    timer.tolerance = tolerance
+    RunLoop.main.add(timer, forMode: .common)
+    return timer
+  }
 }
 
 struct WorkspaceSidebar: View {
@@ -140,7 +193,9 @@ struct WorkspaceSidebar: View {
           ForEach(group.sessions) { session in
             VStack(spacing: 1) {
               sessionRow(session)
-              subcallRows(session)
+              if !session.subcalls.isEmpty || session.extraRunningSubcalls > 0 {
+                WorkspaceSidebarSubcalls(state: state, row: session, openSubcall: openSubcall)
+              }
             }
           }
         }
@@ -150,108 +205,6 @@ struct WorkspaceSidebar: View {
     }
     .background(.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
     .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.09)))
-  }
-
-  @ViewBuilder
-  private func subcallRows(_ row: WorkspaceSidebarContent.Row) -> some View {
-    if let summary = WorkspacePresentation.subcallSummary(
-      row.subcalls, extraRunning: row.extraRunningSubcalls, now: state.now)
-    {
-      let expanded = state.expandedSubcalls.contains(row.id)
-      let toggle = {
-        if state.expandedSubcalls.remove(row.id) == nil { state.expandedSubcalls.insert(row.id) }
-      }
-      Button(action: toggle) {
-        HStack(spacing: 5) {
-          Text(summary.text)
-            .lineLimit(1)
-            .fontWidth(.condensed)
-            .minimumScaleFactor(0.9)
-            .truncationMode(.middle)
-            .frame(maxWidth: .infinity, alignment: .leading)
-          Image(systemName: expanded ? "chevron.down" : "chevron.right")
-            .font(.system(size: 8, weight: .semibold))
-            .accessibilityHidden(true)
-        }
-        .font(.system(size: 10, weight: .medium))
-        .foregroundStyle(subcallColor(summary.warning))
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .focusable(interactions: .activate)
-      .onKeyPress(.return) {
-        toggle()
-        return .handled
-      }
-      .accessibilityLabel(summary.text)
-      .accessibilityValue(expanded ? "已展开" : "已折叠")
-      .accessibilityHint(summary.warning?.message(line: nil) ?? "")
-      .help(summary.text)
-      .padding(.leading, 40)
-      .padding(.trailing, 7)
-
-      if expanded {
-        ForEach(row.subcalls) { call in
-          subcallRow(call)
-            .padding(.leading, 40)
-            .padding(.trailing, 7)
-        }
-      }
-    }
-  }
-
-  private func subcallRow(_ call: WorkspaceSnapshot.Subcall) -> some View {
-    let name = WorkspacePresentation.subcallName(call)
-    let directory = (call.cwd as NSString).lastPathComponent
-    let duration = WorkspacePresentation.subcallDuration(call, now: state.now)
-    let cpu = WorkspacePresentation.subcallCPU(call)
-    let status = WorkspacePresentation.subcallStatus(call)
-    let warning = WorkspacePresentation.subcallWarning(call)
-    let message = warning?.message(line: call.warningLine)
-    let details = [name, directory, duration, cpu, status, message].compactMap { $0 }
-      .filter { !$0.isEmpty }
-    return Button {
-      openSubcall(call)
-    } label: {
-      VStack(alignment: .leading, spacing: 3) {
-        HStack(spacing: 4) {
-          Text(name).foregroundStyle(.primary).layoutPriority(1)
-          if !directory.isEmpty { Text(directory).truncationMode(.middle) }
-          Text(duration).monospacedDigit().fixedSize()
-          Text(cpu).monospacedDigit().fixedSize()
-          Text(status).fixedSize()
-        }
-        .lineLimit(1)
-        .foregroundStyle(.secondary)
-        if let message {
-          Text(warning == .log ? "⚠ \(message)" : message)
-            .foregroundStyle(subcallColor(warning))
-            .lineLimit(1)
-        }
-      }
-      .font(.system(size: 10))
-      .padding(.vertical, 4)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .focusable(interactions: .activate)
-    .onKeyPress(.return) {
-      openSubcall(call)
-      return .handled
-    }
-    .accessibilityLabel(details.joined(separator: "，"))
-    .accessibilityHint("打开日志")
-    .help(details.joined(separator: "\n"))
-  }
-
-  private func subcallColor(_ warning: WorkspacePresentation.SubcallWarning?) -> Color {
-    guard let rgb = warning?.rgb else { return .secondary }
-    return Color(
-      red: Double((rgb >> 16) & 0xff) / 255,
-      green: Double((rgb >> 8) & 0xff) / 255,
-      blue: Double(rgb & 0xff) / 255)
   }
 
   private func sessionRow(_ row: WorkspaceSidebarContent.Row) -> some View {

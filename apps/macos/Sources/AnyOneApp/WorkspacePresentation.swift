@@ -144,11 +144,21 @@ enum WorkspacePresentation {
       case .noFinalOutput: "结束但没有最终输出"
       }
     }
+
+    func summaryReason(line: String?) -> String {
+      switch self {
+      case .log: line.map { "日志出现 \($0)" } ?? "日志出现错误"
+      case .waitingStdin: "疑似在等 stdin"
+      case .noFinalOutput: "结束但没有最终输出"
+      }
+    }
   }
 
   struct SubcallSummary: Equatable {
     let text: String
     let warning: SubcallWarning?
+    let warningReason: String?
+    let canExpand: Bool
   }
 
   static func subcallWarning(_ call: WorkspaceSnapshot.Subcall) -> SubcallWarning? {
@@ -165,18 +175,24 @@ enum WorkspacePresentation {
   ) -> SubcallSummary? {
     guard !calls.isEmpty || extraRunning > 0 else { return nil }
     let running = calls.filter(\.isRunning)
-    let finished = calls.filter { !$0.isRunning }
     let count = running.count + extraRunning
-    let warning = calls.compactMap(subcallWarning).max()
+    let issue = calls.compactMap { call in
+      subcallWarning(call).map { (warning: $0, line: call.warningLine) }
+    }.max { $0.warning < $1.warning }
+    let warning = issue?.warning
     let prefix = warning == .log ? "⚠ ↳ " : "↳ "
     let status = count > 0 ? "\(count) 个子调用运行中" : "子调用已结束"
-    var details = (running + finished).prefix(2).map {
+    let listed = count > 0 ? running : calls
+    var details = listed.prefix(2).map {
       "\(subcallName($0, includeEffort: false)) \(subcallDuration($0, now: now))"
     }
-    if calls.count > 2 { details.append("…") }
-    if extraRunning > 0 { details.append("等 \(extraRunning) 个") }
+    if listed.count > 2 { details.append("…") }
+    if !listed.isEmpty, extraRunning > 0 { details.append("等 \(extraRunning) 个") }
+    let suffix = details.isEmpty ? "" : "（\(details.joined(separator: "，"))）"
     return SubcallSummary(
-      text: "\(prefix)\(status)（\(details.joined(separator: "，"))）", warning: warning)
+      text: "\(prefix)\(status)\(suffix)", warning: warning,
+      warningReason: issue.map { $0.warning.summaryReason(line: $0.line) },
+      canExpand: !calls.isEmpty)
   }
 
   static func subcallName(_ call: WorkspaceSnapshot.Subcall, includeEffort: Bool = true) -> String {
@@ -253,10 +269,7 @@ struct WorkspaceSidebarContent: Equatable {
 
   var hasVisibleRunningSubcalls: Bool {
     groups.contains { group in
-      !group.collapsed
-        && group.sessions.contains {
-          $0.extraRunningSubcalls > 0 || $0.subcalls.contains(where: \.isRunning)
-        }
+      !group.collapsed && group.sessions.contains { $0.subcalls.contains(where: \.isRunning) }
     }
   }
 }

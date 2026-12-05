@@ -12,7 +12,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var sidebar: NSSplitViewItem { split.splitViewItems[0] }
   private var sidebarPreferences = SidebarPreferences()
   private var restoringSidebar = false
-  private var timeRefresh: Timer?
   private var sidebarCollapseObservation: NSKeyValueObservation?
   private(set) var snapshotValue: WorkspaceSnapshot?
   private(set) var selection: UUID?
@@ -22,6 +21,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private(set) var terminal: TerminalView?
   private let terminalPane = WorkspaceTerminalPane()
   private var subcallDrawer: WorkspaceSubcallDrawer?
+  typealias SubmitSubcallCommand = (WorkspaceRuntime.Command, WorkspaceRuntime.Completion?) -> Void
+  private let submitSubcallCommand: SubmitSubcallCommand?
+  private var logCommandSender: SubmitSubcallCommand? {
+    submitSubcallCommand ?? workspace?.submit(_:completion:)
+  }
   private var logFollowRevision: UInt64 = 0
   private let welcome = NSView()
   private let sessionPrompt = NSTextField(labelWithString: "")
@@ -33,7 +37,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let rowLabels: [NSTextField]
   private let status: NSTextField
 
-  init(size: NSSize, terminal: TerminalView? = nil) {
+  init(
+    size: NSSize, terminal: TerminalView? = nil, submitSubcallCommand: SubmitSubcallCommand? = nil
+  ) {
     window = WorkspaceWindow(
       contentRect: NSRect(origin: .zero, size: size),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -41,6 +47,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     status = Self.label("", size: 13, color: .secondaryLabelColor)
     rowLabels = WelcomeState.kinds.map { _ in Self.label("", size: 14) }
     self.terminal = terminal
+    self.submitSubcallCommand = submitSubcallCommand
     super.init()
     window.delegate = self
     sidebarHost.sizingOptions = []
@@ -167,7 +174,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.renameSession = { [weak self] id in self?.renameSession(id) }
     sidebarHost.rootView.closeSession = { [weak self] id in self?.closeSession(id) }
     sidebarHost.rootView.openSubcall = { [weak self] call in self?.openSubcall(call) }
-    window.handleLogEscape = { [weak self] in self?.closeSubcallDrawer() == true }
+    window.handleLogEscape = { [weak self] in self?.dismissVisibleSubcallDrawer() == true }
+    sidebarState.onSubcallTick = { [weak self] now in self?.subcallDrawer?.refreshTime(now) }
     NotificationCenter.default.addObserver(
       self, selector: #selector(sidebarResized),
       name: NSSplitView.didResizeSubviewsNotification, object: split.splitView)
@@ -215,6 +223,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     setSidebarPreferences(SidebarPreferences(collapsed: collapsed), persist: false)
     sidebarState.canManage = true
     sidebarState.now = now
+    sidebarState.subcallNow = now
     sidebarState.expandedSubcalls = expandedSubcalls
     addButton.isHidden = false
     selection = selected
@@ -284,14 +293,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
       return
     }
     guard call != drawer.call else { return }
-    drawer.update(call, now: sidebarState.now)
+    drawer.update(call, now: sidebarState.subcallNow)
     let stream =
       drawer.stream.flatMap { drawer.streams.contains($0) ? $0 : nil } ?? drawer.streams.first
     if drawer.stream != stream { followSubcallLog(stream) }
     updateTimeRefresh()
   }
 
-  private func openSubcall(_ requested: WorkspaceSnapshot.Subcall) {
+  func openSubcall(_ requested: WorkspaceSnapshot.Subcall) {
     guard
       let call = snapshotValue?.subcallsBySession[requested.session]?.first(where: {
         $0.id == requested.id
@@ -301,10 +310,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
       subcallDrawer?.focus()
       return
     }
-    let drawer = WorkspaceSubcallDrawer(call: call, now: sidebarState.now)
+    let drawer = WorkspaceSubcallDrawer(call: call, now: sidebarState.subcallNow)
     drawer.onClose = { [weak self] in self?.closeSubcallDrawer() }
     drawer.onStream = { [weak self] stream in self?.followSubcallLog(stream) }
     subcallDrawer = drawer
+    sidebarState.viewedSubcallID = call.id
     terminalPane.showDrawer(drawer)
     followSubcallLog(drawer.streams.first)
     updateTimeRefresh()
@@ -320,7 +330,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       stopSubcallFollow(revision: revision)
       return
     }
-    workspace?.submit(.followSubcallLog(drawer.call.id, stream)) { [weak self] result in
+    logCommandSender?(.followSubcallLog(drawer.call.id, stream)) { [weak self] result in
       guard let self, self.logFollowRevision == revision else { return }
       self.subcallDrawer?.followCompleted(result)
       if case .failure = result { self.stopSubcallFollow(revision: revision) }
@@ -328,7 +338,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func stopSubcallFollow(revision: UInt64) {
-    workspace?.submit(.stopSubcallLog) { [weak self] result in
+    logCommandSender?(.stopSubcallLog) { [weak self] result in
       guard case .failure(let error) = result, error.status == AnyoneQueueFull.rawValue else {
         return
       }
@@ -339,10 +349,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
-  @discardableResult
-  private func closeSubcallDrawer(restoreFocus: Bool = true) -> Bool {
-    guard subcallDrawer != nil else { return false }
+  private func dismissVisibleSubcallDrawer() -> Bool {
+    guard let drawer = subcallDrawer, drawer.window === window, isWindowVisible,
+      !drawer.isHiddenOrHasHiddenAncestor, !drawer.visibleRect.isEmpty
+    else { return false }
+    closeSubcallDrawer()
+    return true
+  }
+
+  private func closeSubcallDrawer(restoreFocus: Bool = true) {
+    guard subcallDrawer != nil else { return }
     subcallDrawer = nil
+    sidebarState.viewedSubcallID = nil
     terminalPane.showDrawer(nil)
     logFollowRevision &+= 1
     stopSubcallFollow(revision: logFollowRevision)
@@ -350,7 +368,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
       window.makeFirstResponder(terminal)
     }
     updateTimeRefresh()
-    return true
   }
 
   @discardableResult
@@ -362,6 +379,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func selectSession(_ id: UUID, userInitiated: Bool = true, confirmRecovery: Bool = false) {
     guard let session = snapshotValue?.sessions.first(where: { $0.id == id }) else { return }
     if userInitiated { advanceSelectionRevision() }
+    if selection != id { closeSubcallDrawer(restoreFocus: false) }
     let retry =
       terminal?.hasUsableWorkspaceBinding == false
       && WorkspacePresentation.canReattach(session)
@@ -422,7 +440,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func stop() async {
     closeSubcallDrawer(restoreFocus: false)
-    stopTimeRefresh()
+    sidebarState.stopTimeRefresh()
     if let terminal {
       await withCheckedContinuation { done in terminal.stop { done.resume() } }
     }
@@ -433,7 +451,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
       snapshot: snapshotValue, collapsed: sidebarPreferences.collapsed, selected: selection)
     if sidebarState.content != updated {
       sidebarState.content = updated
-      if workspace != nil { refreshRelativeTime() }
       updateTimeRefresh()
     }
   }
@@ -477,36 +494,17 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func windowDidDeminiaturize(_ notification: Notification) { updateTimeRefresh() }
   func windowWillClose(_ notification: Notification) {
     closeSubcallDrawer(restoreFocus: false)
-    stopTimeRefresh()
+    sidebarState.stopTimeRefresh()
   }
 
   private func updateTimeRefresh() {
-    guard window.isVisible, !window.isMiniaturized, window.occlusionState.contains(.visible),
-      subcallDrawer?.call.isRunning == true
-        || (!sidebar.isCollapsed && sidebarState.content.hasVisibleRunningSubcalls)
-    else {
-      stopTimeRefresh()
-      return
-    }
-    guard timeRefresh == nil else { return }
-    refreshRelativeTime()
-    let timer = Timer(
-      timeInterval: 1, target: self, selector: #selector(refreshRelativeTime),
-      userInfo: nil, repeats: true)
-    timer.tolerance = 0.1
-    timeRefresh = timer
-    RunLoop.main.add(timer, forMode: .common)
+    sidebarState.updateTimeRefresh(
+      windowVisible: isWindowVisible, sidebarVisible: !sidebar.isCollapsed,
+      runningDrawer: subcallDrawer?.call.isRunning == true)
   }
 
-  @objc private func refreshRelativeTime() {
-    let now = Date()
-    sidebarState.now = now
-    subcallDrawer?.refreshTime(now)
-  }
-
-  private func stopTimeRefresh() {
-    timeRefresh?.invalidate()
-    timeRefresh = nil
+  private var isWindowVisible: Bool {
+    window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
   }
 
   private static func pane(color: NSColor) -> NSView {

@@ -13,25 +13,42 @@ struct WorkspaceSubcallTests {
     let ended = call(agent: "claude", age: 900, endedAgo: 180)
     #expect(summary([codex, pi]) == "↳ 2 个子调用运行中（codex · sol 4m，pi · sol 1m）")
     #expect(summary([ended]) == "↳ 子调用已结束（claude 12m）")
-    #expect(summary([ended, codex, pi]) == "↳ 2 个子调用运行中（codex · sol 4m，pi · sol 1m，…）")
+    let agy = call(agent: "agy", age: 20)
+    #expect(summary([ended, codex, pi, agy]) == "↳ 3 个子调用运行中（codex · sol 4m，pi · sol 1m，…）")
     #expect(summary([codex, pi], extra: 3) == "↳ 5 个子调用运行中（codex · sol 4m，pi · sol 1m，等 3 个）")
-    #expect(summary([], extra: 1) == "↳ 1 个子调用运行中（等 1 个）")
     #expect(summary([]) == nil)
+  }
+
+  @Test func mixedSummaryOnlyListsRunningCalls() {
+    let running = call(agent: "codex", model: "sol", age: 240)
+    let ended = call(agent: "pi", model: "sol", age: 90, endedAgo: 30)
+    let mixed = WorkspacePresentation.subcallSummary([ended, running], extraRunning: 0, now: now)
+    #expect(mixed?.text == "↳ 1 个子调用运行中（codex · sol 4m）")
+    #expect(mixed?.canExpand == true)
+    #expect(summary([ended, running, ended], extra: 2) == "↳ 3 个子调用运行中（codex · sol 4m，等 2 个）")
+  }
+
+  @Test func hiddenOnlySummaryHasNoExpansion() {
+    let hidden = WorkspacePresentation.subcallSummary([], extraRunning: 3, now: now)
+    #expect(hidden?.text == "↳ 3 个子调用运行中")
+    #expect(hidden?.canExpand == false)
   }
 
   @Test func logWarningTakesPriorityOverYellowWarnings() {
     let noOutput = call(endedAgo: 0, warning: AnyoneSubcallWarningNoFinalOutput.rawValue)
     let waiting = call(warning: AnyoneSubcallWarningWaitingStdin.rawValue)
-    let log = call(warning: AnyoneSubcallWarningLog.rawValue)
+    let log = call(warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit")
     let yellow = WorkspacePresentation.subcallSummary(
       [noOutput, waiting], extraRunning: 0, now: now)
     #expect(yellow?.warning == .waitingStdin)
+    #expect(yellow?.warningReason == "疑似在等 stdin")
     #expect(yellow?.warning?.rgb == 0xf2cd77)
     #expect(WorkspacePresentation.subcallWarning(noOutput)?.rgb == 0xf2cd77)
     #expect(yellow?.text.hasPrefix("↳") == true)
     let red = WorkspacePresentation.subcallSummary(
       [noOutput, waiting, log], extraRunning: 0, now: now)
     #expect(red?.warning == .log)
+    #expect(red?.warningReason == "日志出现 usage limit")
     #expect(red?.warning?.rgb == 0xf38b89)
     #expect(red?.text.hasPrefix("⚠") == true)
     #expect(red?.warning?.message(line: "usage limit") == "usage limit")
@@ -87,14 +104,15 @@ struct WorkspaceSubcallTests {
 
   private func call(
     agent: String = "codex", model: String? = nil, age: TimeInterval = 60,
-    endedAgo: TimeInterval? = nil, warning: UInt32 = AnyoneSubcallNoWarning.rawValue
+    endedAgo: TimeInterval? = nil, warning: UInt32 = AnyoneSubcallNoWarning.rawValue,
+    warningLine: String? = nil
   ) -> WorkspaceSnapshot.Subcall {
     .init(
       id: 1, session: UUID(), pid: 1, agentKind: agent, model: model, effort: "high", cwd: "/tmp",
       startedAt: now.addingTimeInterval(-age),
       endedAt: endedAgo.map { now.addingTimeInterval(-$0) },
       cpuNS: 0, stdinKind: AnyoneSubcallStdinOther.rawValue,
-      stdoutPath: nil, stderrPath: nil, resultPath: nil, warning: warning, warningLine: nil)
+      stdoutPath: nil, stderrPath: nil, resultPath: nil, warning: warning, warningLine: warningLine)
   }
 
   private func copySnapshot(
