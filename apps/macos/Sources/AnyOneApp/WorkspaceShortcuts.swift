@@ -47,7 +47,7 @@ struct WorkspaceShortcut {
 }
 
 @MainActor
-final class WorkspaceWindow: NSWindow {
+class WorkspaceWindow: NSWindow {
   var handleShortcut: ((WorkspaceShortcut.Action) -> Bool)?
   var handleLogEscape: (() -> Bool)?
 

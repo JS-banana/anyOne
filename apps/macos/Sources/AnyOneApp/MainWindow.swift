@@ -38,12 +38,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let status: NSTextField
 
   init(
-    size: NSSize, terminal: TerminalView? = nil, submitSubcallCommand: SubmitSubcallCommand? = nil
+    size: NSSize, terminal: TerminalView? = nil, submitSubcallCommand: SubmitSubcallCommand? = nil,
+    nativeWindow: WorkspaceWindow? = nil
   ) {
-    window = WorkspaceWindow(
-      contentRect: NSRect(origin: .zero, size: size),
-      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-      backing: .buffered, defer: false)
+    window =
+      nativeWindow
+      ?? WorkspaceWindow(
+        contentRect: NSRect(origin: .zero, size: size),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+        backing: .buffered, defer: false)
     status = Self.label("", size: 13, color: .secondaryLabelColor)
     rowLabels = WelcomeState.kinds.map { _ in Self.label("", size: 14) }
     self.terminal = terminal
@@ -174,7 +177,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.renameSession = { [weak self] id in self?.renameSession(id) }
     sidebarHost.rootView.closeSession = { [weak self] id in self?.closeSession(id) }
     sidebarHost.rootView.openSubcall = { [weak self] call in self?.openSubcall(call) }
-    window.handleLogEscape = { [weak self] in self?.dismissVisibleSubcallDrawer() == true }
+    window.handleLogEscape = { [weak self] in self?.dismissFocusedSubcallDrawer() == true }
     sidebarState.onSubcallTick = { [weak self] now in self?.subcallDrawer?.refreshTime(now) }
     NotificationCenter.default.addObserver(
       self, selector: #selector(sidebarResized),
@@ -289,7 +292,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         $0.id == drawer.call.id
       })
     else {
-      closeSubcallDrawer()
+      closeSubcallDrawer(restoreFocus: subcallDrawerHasFocus)
       return
     }
     guard call != drawer.call else { return }
@@ -349,9 +352,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
-  private func dismissVisibleSubcallDrawer() -> Bool {
+  private var subcallDrawerHasFocus: Bool {
+    guard let drawer = subcallDrawer, let responder = window.firstResponder as? NSView else {
+      return false
+    }
+    return responder === drawer || responder.isDescendant(of: drawer)
+  }
+
+  private func dismissFocusedSubcallDrawer() -> Bool {
     guard let drawer = subcallDrawer, drawer.window === window, isWindowVisible,
-      !drawer.isHiddenOrHasHiddenAncestor, !drawer.visibleRect.isEmpty
+      !drawer.isHiddenOrHasHiddenAncestor, !drawer.visibleRect.isEmpty, subcallDrawerHasFocus
     else { return false }
     closeSubcallDrawer()
     return true

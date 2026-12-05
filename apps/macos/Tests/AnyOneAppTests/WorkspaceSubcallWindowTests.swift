@@ -53,6 +53,32 @@ struct WorkspaceSubcallWindowTests {
     #expect(commands == ["follow", "stop"])
   }
 
+  @Test(arguments: [true, false]) func removalOnlyReturnsFocusFromTheDrawer(drawerFocused: Bool)
+    throws
+  {
+    _ = NSApplication.shared
+    let (snapshot, call) = fixture()
+    let terminal = TerminalView(argv: [])
+    let main = MainWindow(size: NSSize(width: 900, height: 600), terminal: terminal)
+    defer { main.window.close() }
+    main.showSnapshot(snapshot, selected: call.session, collapsed: [], now: Date(), preview: nil)
+    main.openSubcall(call)
+    let root = try #require(main.window.contentView)
+    let drawer = try #require(subcallDrawer(in: root))
+    try #require(main.window.firstResponder is NSTextView)
+    let other = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 32))
+    if !drawerFocused {
+      root.addSubview(other)
+      try #require(main.window.makeFirstResponder(other))
+    }
+
+    var removed = snapshot
+    removed.subcallsBySession = [:]
+    main.updateWorkspace(removed)
+    #expect(drawer.superview == nil)
+    #expect(main.window.firstResponder === (drawerFocused ? terminal : other))
+  }
+
   @Test func sidebarClocksRunIndependentlyAndRefreshWhenVisibleAgain() throws {
     let (snapshot, _) = fixture()
     var withoutCalls = snapshot
