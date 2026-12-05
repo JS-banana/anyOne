@@ -24,13 +24,23 @@ pub(super) fn orphan_name(name: &[u8]) -> bool {
                 .all(|part| !part.is_empty() && part.iter().all(u8::is_ascii_digit)))
 }
 
-// Known global options that take one value before the Codex subcommand.
-fn codex_value(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"-m"
-            | b"--model"
-            | b"-c"
+#[derive(Clone, Copy)]
+enum Arity {
+    Flag,
+    Value,
+    List,
+}
+
+// Startup flags from the CLI references and the captured --help facts in
+// docs/03-architecture-spec.md §9. The lists model consumption, not display.
+fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
+    use AgentKind::*;
+    use Arity::*;
+    Some(match (agent, option) {
+        (_, b"-m" | b"--model") => Value,
+        (
+            Codex,
+            b"-c"
             | b"--config"
             | b"-C"
             | b"--cd"
@@ -48,27 +58,181 @@ fn codex_value(name: &[u8]) -> bool {
             | b"--remote-auth-token-env"
             | b"-i"
             | b"--image"
-    )
-}
-
-fn non_codex_value(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"-m"
-            | b"--model"
-            | b"--effort"
-            | b"--thinking"
+            | b"-o"
+            | b"--output-last-message"
+            | b"--output-schema"
+            | b"--color"
+            | b"--thread-source"
+            | b"--cyber-access-program",
+        ) => Value,
+        (
+            Codex,
+            b"--skip-git-repo-check"
+            | b"--no-daemon"
+            | b"--full-auto"
+            | b"--oss"
+            | b"--ephemeral"
+            | b"--json"
+            | b"--experimental-json"
+            | b"--ignore-rules"
+            | b"--ignore-user-config"
+            | b"--trust"
+            | b"--worktree"
+            | b"--all"
+            | b"--last"
+            | b"--dangerously-bypass-approvals-and-sandbox"
+            | b"--yolo"
+            | b"--dangerously-bypass-hook-trust"
+            | b"--approve-for-me"
+            | b"--not-so-yolo",
+        ) => Flag,
+        (
+            Claude,
+            b"--add-dir"
+            | b"--mcp-config"
+            | b"--allowedTools"
+            | b"--allowed-tools"
+            | b"--disallowedTools"
+            | b"--disallowed-tools"
+            | b"--tools"
+            | b"--plugin-dir"
+            | b"--setting-sources",
+        ) => List,
+        (
+            Claude | Agy | Pi,
+            b"--system-prompt"
+            | b"--append-system-prompt"
+            | b"--system-prompt-file"
+            | b"--append-system-prompt-file"
             | b"--settings"
             | b"--session-id"
-            | b"--resume"
-            | b"--conversation"
-            | b"--provider"
             | b"--mode"
-            | b"--output-format"
             | b"--input-format"
-            | b"--system-prompt"
-            | b"--append-system-prompt"
+            | b"--output-format"
+            | b"--json-schema",
+        ) => Value,
+        (
+            Claude | Agy,
+            b"--effort" | b"--agent" | b"--agents" | b"--resume" | b"--fallback-model",
+        ) => Value,
+        (
+            Claude,
+            b"-r"
+            | b"--from-pr"
+            | b"--advisor"
+            | b"--environment"
+            | b"--exec"
+            | b"--metadata"
+            | b"-n"
+            | b"--name"
+            | b"--permission-mode"
+            | b"--max-budget-usd"
+            | b"--max-turns"
+            | b"--debug-file"
+            | b"--file"
+            | b"--betas"
+            | b"--permission-prompt-tool"
+            | b"--remote-control-session-name",
+        ) => Value,
+        (
+            Agy,
+            b"--add-dir"
+            | b"--mcp-config"
+            | b"--allowedTools"
+            | b"--allowed-tools"
+            | b"--disallowedTools"
+            | b"--disallowed-tools"
+            | b"--tools"
+            | b"--conversation"
+            | b"-i"
+            | b"--prompt-interactive"
+            | b"--print-timeout"
+            | b"--project"
+            | b"--log-file",
+        ) => Value,
+        (
+            Claude | Agy,
+            b"-c"
+            | b"--continue"
+            | b"--dangerously-skip-permissions"
+            | b"--disable-slash-commands"
+            | b"--remote-control"
+            | b"--verbose",
+        ) => Flag,
+        (
+            Claude,
+            b"--allow-dangerously-skip-permissions"
+            | b"--debug"
+            | b"-d"
+            | b"--no-chrome"
+            | b"--chrome"
+            | b"--no-session-persistence"
+            | b"--strict-mcp-config"
+            | b"--fork-session"
+            | b"--ide"
+            | b"--include-hook-events"
+            | b"--include-partial-messages"
+            | b"--init"
+            | b"--maintenance"
+            | b"--forward-subagent-text"
+            | b"--replay-user-messages"
+            | b"--exclude-dynamic-system-prompt-sections",
+        ) => Flag,
+        (Agy, b"--sandbox" | b"--remote-agent" | b"--new-project") => Flag,
+        (
+            Pi,
+            b"--thinking" | b"--provider" | b"--api-key" | b"--models" | b"--list-models"
+            | b"--session" | b"--fork" | b"--session-dir" | b"--agent-dir" | b"--tools" | b"-e"
+            | b"--extension" | b"--skill" | b"--prompt-template" | b"--theme" | b"--use-theme"
+            | b"--tui-mode" | b"--export" | b"--mcp-config",
+        ) => Value,
+        (
+            Pi,
+            b"-c"
+            | b"--continue"
+            | b"-r"
+            | b"--resume"
+            | b"--no-session"
+            | b"--no-tools"
+            | b"-ne"
+            | b"--no-extensions"
+            | b"-ns"
+            | b"--no-skills"
+            | b"-np"
+            | b"--no-prompt-templates"
+            | b"-nt"
+            | b"--no-themes"
+            | b"-nc"
+            | b"--no-context-files"
+            | b"--no-mcp"
+            | b"-a"
+            | b"--approve"
+            | b"-na"
+            | b"--no-approve"
+            | b"--offline"
+            | b"--verbose",
+        ) => Flag,
+        _ => return None,
+    })
+}
+
+fn model_id(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    let (&first, rest) = bytes.split_first()?;
+    (bytes.len() <= 80
+        && first.is_ascii_alphanumeric()
+        && rest
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(b)))
+    .then_some(value)
+}
+
+fn thinking_level(value: &str) -> Option<&str> {
+    matches!(
+        value,
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "off"
     )
+    .then_some(value)
 }
 
 fn split_option(arg: &OsStr) -> (&[u8], Option<&OsStr>) {
@@ -79,6 +243,33 @@ fn split_option(arg: &OsStr) -> (&[u8], Option<&OsStr>) {
         .map_or((bytes, None), |eq| {
             (&bytes[..eq], Some(OsStr::from_bytes(&bytes[eq + 1..])))
         })
+}
+
+fn env_command<'a, 'arg>(mut args: &'a [&'arg OsStr]) -> Option<&'a [&'arg OsStr]> {
+    let mut options = true;
+    while let Some((&raw, rest)) = args.split_first() {
+        let (option, inline) = split_option(raw);
+        if options && option.starts_with(b"-") {
+            args = match option {
+                b"--" => {
+                    options = false;
+                    rest
+                }
+                b"-" | b"-i" | b"--ignore-environment" | b"-v" => rest,
+                b"-u" | b"--unset" | b"-C" | b"--chdir" | b"-P" => match inline {
+                    Some(_) => rest,
+                    None => rest.get(1..)?,
+                },
+                // In particular, env -S can inject a command from one value.
+                _ => return None,
+            };
+        } else if inline.is_some() && !option.contains(&b'/') {
+            args = rest;
+        } else {
+            return Some(args);
+        }
+    }
+    None
 }
 
 fn effort(config: &OsStr) -> Option<&str> {
@@ -100,13 +291,7 @@ pub(super) fn parse<'a>(args: &[&'a OsStr], executable: &Path) -> Option<Invocat
     let (first, rest) = args.split_first()?;
     let first = Path::new(first);
     let args = match first.file_name()?.to_str()? {
-        "env" => {
-            let i = rest.iter().position(|arg| {
-                let bytes = arg.as_encoded_bytes();
-                !bytes.starts_with(b"-") && !bytes.contains(&b'=')
-            })?;
-            &rest[i..]
-        }
+        "env" => env_command(rest)?,
         "node" | "bun" | "sh" | "bash" | "zsh" => rest,
         _ => args,
     };
@@ -125,70 +310,99 @@ pub(super) fn parse<'a>(args: &[&'a OsStr], executable: &Path) -> Option<Invocat
         output: None,
     };
     let mut matched = false;
+    let mut pi_model_effort = None;
+    let mut pi_explicit_effort = false;
     while let Some((&raw, rest)) = args.split_first() {
         args = rest;
-        let (option, inline) = split_option(raw);
         if raw == "--" {
             break;
         }
-        if agent == AgentKind::Codex && !matched && !option.starts_with(b"-") {
-            if !matches!(raw.as_encoded_bytes(), b"exec" | b"e") {
-                return None;
+        let (option, inline) = split_option(raw);
+        if !option.starts_with(b"-") || raw == "-" {
+            if agent == AgentKind::Codex && !matched {
+                if !matches!(raw.as_encoded_bytes(), b"exec" | b"e") {
+                    return None;
+                }
+                matched = true;
             }
-            matched = true;
+            // Positional prompts and input files are opaque.
             continue;
         }
-        if agent != AgentKind::Codex && matches!(option, b"-p" | b"--print") && inline.is_none() {
-            matched = true;
-            // agy supplies the prompt as this option's value. Even a prompt
-            // that looks exactly like a metadata option must be skipped.
-            if agent == AgentKind::Agy && !args.is_empty() {
-                args = &args[1..];
-            }
-            continue;
-        }
-        let takes_value = if agent == AgentKind::Codex {
-            codex_value(option)
-                || (matched
-                    && matches!(
-                        option,
-                        b"-o" | b"--output-last-message" | b"--output-schema"
-                    ))
-        } else {
-            non_codex_value(option)
-        };
-        if !takes_value {
-            continue;
-        }
-        let value = match inline {
-            Some(value) => value,
-            None => match args.split_first() {
-                Some((&value, rest)) if !value.as_encoded_bytes().starts_with(b"-") => {
+        if agent != AgentKind::Codex && matches!(option, b"-p" | b"--print") {
+            if agent == AgentKind::Agy {
+                if inline.is_none() {
+                    let (&prompt, rest) = args.split_first()?;
                     args = rest;
-                    value
+                    matched = true;
+                    if prompt == "--" {
+                        break;
+                    }
+                } else {
+                    matched = true;
                 }
-                _ => continue,
-            },
-        };
-        if value.is_empty() {
+            } else if inline.is_none() {
+                matched = true;
+            }
             continue;
         }
+        let Some(arity) = arity(agent, option) else {
+            // This may be an option with opaque or multiple values (e.g. a
+            // Pi extension). Stop extracting fields at an ambiguous boundary.
+            break;
+        };
+        if matches!(arity, Arity::Flag) {
+            continue;
+        }
+        let value = if let Some(value) = inline {
+            value
+        } else if let Some((&value, rest)) = args.split_first() {
+            args = rest;
+            value
+        } else {
+            break;
+        };
+        if value == "--" && inline.is_none() {
+            break;
+        }
+        if matches!(arity, Arity::List) {
+            while let Some((&value, rest)) = args.split_first()
+                && !value.as_encoded_bytes().starts_with(b"-")
+            {
+                args = rest;
+            }
+        }
+
         match (agent, option) {
-            (_, b"-m" | b"--model") => invocation.model = value.to_str(),
+            (AgentKind::Pi, b"-m" | b"--model") => {
+                let value = value.to_str().unwrap_or_default();
+                let (base, suffix) = value.split_once(':').unwrap_or((value, ""));
+                invocation.model = model_id(base);
+                pi_model_effort = invocation.model.and(thinking_level(suffix));
+            }
+            (_, b"-m" | b"--model") => invocation.model = value.to_str().and_then(model_id),
             (AgentKind::Codex, b"-c" | b"--config") => {
-                if let Some(effort) = effort(value) {
-                    invocation.effort = Some(effort);
+                if let Some(level) = effort(value) {
+                    invocation.effort = thinking_level(level);
                 }
             }
-            (AgentKind::Codex, b"-C" | b"--cd") => invocation.cd = Some(Path::new(value)),
-            (AgentKind::Codex, b"-o" | b"--output-last-message") => {
-                invocation.output = Some(Path::new(value));
+            (AgentKind::Codex, b"-C" | b"--cd") => {
+                invocation.cd = (!value.is_empty()).then(|| Path::new(value));
             }
-            (AgentKind::Claude | AgentKind::Agy, b"--effort") | (AgentKind::Pi, b"--thinking") => {
-                invocation.effort = value.to_str();
+            (AgentKind::Codex, b"-o" | b"--output-last-message") if matched => {
+                invocation.output = (!value.is_empty()).then(|| Path::new(value));
+            }
+            (AgentKind::Claude | AgentKind::Agy, b"--effort") => {
+                invocation.effort = value.to_str().and_then(thinking_level);
+            }
+            (AgentKind::Pi, b"--thinking") => {
+                pi_explicit_effort = true;
+                invocation.effort = value.to_str().and_then(thinking_level);
             }
             _ => (),
         }
+    }
+    if agent == AgentKind::Pi && !pi_explicit_effort {
+        invocation.effort = pi_model_effort;
     }
     matched.then_some(invocation)
 }
@@ -196,6 +410,75 @@ pub(super) fn parse<'a>(args: &[&'a OsStr], executable: &Path) -> Option<Invocat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_and_opaque_option_values_never_become_metadata() {
+        let cases: &[&[&str]] = &[
+            &["claude", "-p", "--system-prompt", "--model=SECRET"],
+            &["claude", "-p", "--append-system-prompt", "-m SECRET"],
+            &["claude", "-p", "--settings", "--effort=SECRET"],
+            &["claude", "-p", "--mcp-config", "--model=SECRET", "mcp.json"],
+            &["claude", "-p", "--allowedTools", "-m", "SECRET"],
+            &["claude", "-p", "--disallowed-tools", "--model=SECRET"],
+            &["agy", "--add-dir", "-p", "-p", "--model=SECRET"],
+            &["agy", "-p", "-m", "SECRET"],
+            &["agy", "--print=--model=SECRET"],
+            &["pi", "-p", "--api-key", "--model=SECRET", "-m SECRET"],
+            &["pi", "-p", "--extension-option", "x", "--model=SECRET"],
+            &["pi", "-p", "--", "--model=SECRET", "-m", "SECRET"],
+            &["codex", "exec", "--add-dir", "--output-last-message=SECRET"],
+            &["codex", "exec", "--output-schema", "-m", "SECRET"],
+        ];
+        for case in cases {
+            let args = case.iter().map(OsStr::new).collect::<Vec<_>>();
+            let fields = parse(&args, Path::new("")).expect(case[0]);
+            assert!(
+                fields.model.is_none()
+                    && fields.effort.is_none()
+                    && fields.cd.is_none()
+                    && fields.output.is_none(),
+                "{case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_model_ids_and_efforts_including_pi_suffixes() {
+        let parse_fields = |args: &[&'static str]| {
+            let args = args.iter().copied().map(OsStr::new).collect::<Vec<_>>();
+            let call = parse(&args, Path::new("")).unwrap();
+            (call.model, call.effort)
+        };
+        assert_eq!(model_id("A1._:/@+-"), Some("A1._:/@+-"));
+        assert!(model_id(&"a".repeat(80)).is_some());
+        assert!(model_id(&"a".repeat(81)).is_none());
+        assert_eq!(
+            parse_fields(&["claude", "-p", "-m", "model secret", "--effort=SECRET"]),
+            (None, None)
+        );
+        assert_eq!(
+            parse_fields(&[
+                "codex",
+                "exec",
+                "--model=-SECRET",
+                "-c",
+                "model_reasoning_effort=SECRET"
+            ]),
+            (None, None)
+        );
+        assert_eq!(
+            parse_fields(&["pi", "-p", "--model", "vendor/a:SECRET:high"]),
+            (Some("vendor/a"), None)
+        );
+        assert_eq!(
+            parse_fields(&["pi", "-p", "--model", "vendor/a:high"]),
+            (Some("vendor/a"), Some("high"))
+        );
+        assert_eq!(
+            parse_fields(&["pi", "-p", "--thinking=off", "--model", "a:max"]),
+            (Some("a"), Some("off"))
+        );
+    }
 
     #[test]
     fn parses_supported_invocations() {

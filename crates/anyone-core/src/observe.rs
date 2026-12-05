@@ -221,17 +221,21 @@ fn command_strings(bytes: &[u8]) -> Option<(&[u8], usize, impl Iterator<Item = &
     let (argc, strings) = bytes.split_first_chunk::<4>()?;
     let count = usize::try_from(c_int::from_ne_bytes(*argc)).ok()?;
     let path_end = strings.iter().position(|&byte| byte == 0)?;
-    let (path, strings) = (&strings[..path_end], &strings[path_end + 1..]);
-    let first = strings.iter().position(|&byte| byte != 0)?;
-    // Bound count by the remaining bytes before collecting an allocation.
-    if count == 0 || count > strings.len() - first {
+    // XNU's exec_extract_strings aligns argv to the target pointer width.
+    // Both native and Rosetta executables on supported macOS are 64-bit.
+    // Skipping every NUL would skip empty argv entries and shift into envp.
+    let aligned = (path_end + 1).next_multiple_of(8);
+    let path = &strings[..path_end];
+    let args = strings.get(aligned..)?;
+    if path.is_empty()
+        || strings[path_end..aligned].iter().any(|&byte| byte != 0)
+        || count == 0
+        || count > args.len()
+        || args.first() == Some(&0)
+    {
         return None;
     }
-    Some((
-        path,
-        count,
-        strings[first..].split_inclusive(|&byte| byte == 0),
-    ))
+    Some((path, count, args.split_inclusive(|&byte| byte == 0)))
 }
 
 fn parse_arguments(bytes: &[u8]) -> Option<Vec<OsString>> {
