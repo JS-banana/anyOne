@@ -57,6 +57,7 @@ final class WorkspaceCallbacks: Sendable {
   enum Update: Sendable {
     case snapshot(WorkspaceSnapshot)
     case result(UInt64, Result<WorkspaceOutcome, WorkspaceError>)
+    case subcallLog(WorkspaceSubcallLog)
     case diagnostic(WorkspaceDiagnostic)
     case notification(WorkspaceNotification)
   }
@@ -110,13 +111,19 @@ final class WorkspaceCallbacks: Sendable {
       else { return }
       copied = .notification(
         WorkspaceNotification(session: UUID(uuid: borrowed.uuid.bytes), title: title, body: body))
+    case UInt32(AnyoneWorkspaceSubcallLog.rawValue):
+      guard let log = borrowed.subcall_log.flatMap({ WorkspaceSubcallLog($0.pointee) }) else {
+        return
+      }
+      copied = .subcallLog(log)
     default: return
     }
-    if case .result = copied {
+    switch copied {
+    case .result, .subcallLog:
       // A result can arrive inside the enqueue call. Let that call post
-      // completion registration before this result crosses to main.
+      // registration first, and keep log events ordered after follow results.
       commands.async { DispatchQueue.main.async { self.update(copied) } }
-    } else {
+    default:
       DispatchQueue.main.async { self.update(copied) }
     }
   }
@@ -187,6 +194,9 @@ final class WorkspaceHandle: @unchecked Sendable {
         withTerminalText(title) { anyone_workspace_rename_session(raw, uuid(id), $0, &request) }
       case .setAppActive(let active):
         anyone_workspace_set_app_active_at(raw, active, eventTime, &request)
+      case .followSubcallLog(let id, let stream):
+        anyone_workspace_follow_subcall_log(raw, id, stream.code, &request)
+      case .stopSubcallLog: anyone_workspace_stop_subcall_log(raw, &request)
       }
     return (status, request)
   }
@@ -209,6 +219,8 @@ final class WorkspaceRuntime {
     case closeSession(UUID)
     case renameSession(UUID, String)
     case setAppActive(Bool)
+    case followSubcallLog(UInt64, WorkspaceSubcallStream)
+    case stopSubcallLog
   }
   typealias Completion = @MainActor @Sendable (Result<WorkspaceOutcome, WorkspaceError>) -> Void
 
@@ -225,6 +237,7 @@ final class WorkspaceRuntime {
   var onDaemonCompatibilityChanged: (() -> Void)?
   var onDiagnostic: ((WorkspaceDiagnostic) -> Void)?
   var onNotification: ((WorkspaceNotification) -> Void)?
+  var onSubcallLog: ((WorkspaceSubcallLog) -> Void)?
 
   private init() {}
 
@@ -322,6 +335,7 @@ final class WorkspaceRuntime {
     observers.removeAll()
     onDiagnostic = nil
     onNotification = nil
+    onSubcallLog = nil
     let cancelled = pending
     pending.removeAll()
     for completion in cancelled.values { completion(.failure(.stopped)) }
@@ -371,6 +385,7 @@ final class WorkspaceRuntime {
     case .result(let id, let outcome): pending.removeValue(forKey: id)?(outcome)
     case .diagnostic(let diagnostic): onDiagnostic?(diagnostic)
     case .notification(let notification): onNotification?(notification)
+    case .subcallLog(let log): onSubcallLog?(log)
     }
   }
 }

@@ -39,6 +39,28 @@ struct WorkspaceSnapshot: Sendable {
     let displaced: Bool
     let createdAt: Date
     let lastActiveAt: Date
+    var extraRunningSubcalls = 0
+  }
+
+  struct Subcall: Sendable, Equatable, Identifiable {
+    let id: UInt64
+    let session: UUID
+    let pid: Int32
+    let agentKind: String
+    let model: String?
+    let effort: String?
+    let cwd: String
+    let startedAt: Date
+    let endedAt: Date?
+    let cpuNS: UInt64
+    let stdinKind: UInt32
+    let stdoutPath: String?
+    let stderrPath: String?
+    let resultPath: String?
+    let warning: UInt32
+    let warningLine: String?
+
+    var isRunning: Bool { endedAt == nil }
   }
 
   let projects: [Project]
@@ -49,7 +71,7 @@ struct WorkspaceSnapshot: Sendable {
   let focused: UUID?
   let appActive: Bool
   let environmentRefresh: (ok: Bool, ms: UInt64)?
-
+  var subcallsBySession: [UUID: [Subcall]] = [:]
 }
 
 extension WorkspaceSnapshot {
@@ -76,8 +98,23 @@ extension WorkspaceSnapshot {
         lastError: copy($0.last_error), recoveryConfirmation: $0.recovery_confirmation,
         visible: $0.visible, displaced: $0.displaced,
         createdAt: Date(timeIntervalSince1970: Double($0.created_at) / 1000),
-        lastActiveAt: Date(timeIntervalSince1970: Double($0.last_active_at) / 1000))
+        lastActiveAt: Date(timeIntervalSince1970: Double($0.last_active_at) / 1000),
+        extraRunningSubcalls: $0.extra_running_subcalls)
     }
+    let subcalls = UnsafeBufferPointer(start: snapshot.subcalls, count: snapshot.subcall_count).map
+    {
+      Subcall(
+        id: $0.id, session: UUID(uuid: $0.session.bytes), pid: $0.pid,
+        agentKind: copy($0.agent_kind) ?? "", model: copy($0.model), effort: copy($0.effort),
+        cwd: copy($0.cwd) ?? "",
+        startedAt: Date(timeIntervalSince1970: Double($0.started_at_ms) / 1000),
+        endedAt: $0.ended_at_ms == 0
+          ? nil : Date(timeIntervalSince1970: Double($0.ended_at_ms) / 1000),
+        cpuNS: $0.cpu_ns, stdinKind: $0.stdin_kind, stdoutPath: copy($0.stdout_path),
+        stderrPath: copy($0.stderr_path), resultPath: copy($0.result_path),
+        warning: $0.warning, warningLine: copy($0.warning_line))
+    }
+    subcallsBySession = Dictionary(grouping: subcalls, by: \.session)
     runningCount = snapshot.running_count
     preventSleep = snapshot.prevent_sleep
     focused = snapshot.has_focused ? UUID(uuid: snapshot.focused.bytes) : nil

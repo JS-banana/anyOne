@@ -738,6 +738,80 @@ extension PTYSessionTests {
     return false
   }
 
+  @Test @MainActor func escapeAndNumberedShortcutsFollowTheFocusedView() async throws {
+    _ = NSApplication.shared
+    let nativeWindow = VisibleKeyWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: nativeWindow) {
+      controller, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let terminal = try #require(controller.terminal)
+      let window = controller.window
+      controller.selectSession(first)
+      terminal.updateSurface(
+        TerminalSurfaceSize(width: 900, height: 525, scale: 1), attached: true, showing: true)
+      _ = try await waitForBinding(first, view: terminal, workspace: workspace)
+
+      var snapshot = try #require(workspace.snapshot)
+      let call = WorkspaceSnapshot.Subcall(
+        id: 1, session: first, pid: 42, agentKind: "codex", model: "sol", effort: nil,
+        cwd: cwd.path, startedAt: Date(), endedAt: nil, cpuNS: 0, stdinKind: 0,
+        stdoutPath: nil, stderrPath: "/tmp/sample", resultPath: nil, warning: 0, warningLine: nil)
+      snapshot.subcallsBySession[first] = [call]
+      controller.updateWorkspace(snapshot)
+      // The synthetic subcall only populates the UI. Keep the key sequence synchronous.
+      @MainActor func openDrawer() throws -> WorkspaceSubcallDrawer {
+        controller.openSubcall(call)
+        let responder = try #require(window.firstResponder as? NSTextView)
+        return try #require(
+          sequence(first: responder as NSView, next: { $0.superview })
+            .compactMap { $0 as? WorkspaceSubcallDrawer }.first)
+      }
+      @MainActor func pressNumber(for session: UUID) throws {
+        let index = try #require(controller.visibleSessionIDs.firstIndex(of: session))
+        let number = String(index + 1)
+        let keyCode: UInt16 = index == 0 ? 18 : 19
+        let event = try #require(
+          NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: number,
+            charactersIgnoringModifiers: number, isARepeat: false, keyCode: keyCode))
+        try #require(window.performKeyEquivalent(with: event))
+      }
+      let escape = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+          windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
+          charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+      let terminalEscape = TerminalInputEvent.key(.init(escape, action: UInt32(ANYONE_KEY_PRESS)))
+      var input: [TerminalInputEvent] = []
+      terminal.sendInput = { input.append($0) }
+
+      let clicked = try openDrawer()
+      try #require(window.makeFirstResponder(terminal))
+      window.sendEvent(escape)
+      #expect(input.last == terminalEscape)
+      #expect(clicked.window === window && window.firstResponder === terminal)
+      clicked.focus()
+      input.removeAll()
+      window.sendEvent(escape)
+      #expect(!input.contains(terminalEscape))
+      #expect(clicked.superview == nil && window.firstResponder === terminal)
+
+      let shortcut = try openDrawer()
+      try pressNumber(for: first)
+      #expect(controller.selection == first && window.firstResponder === terminal)
+      #expect(shortcut.window === window)
+      window.sendEvent(escape)
+      #expect(input.last == terminalEscape && shortcut.window === window)
+      try pressNumber(for: second)
+      #expect(controller.selection == second && window.firstResponder === terminal)
+      #expect(shortcut.superview == nil)
+    }
+  }
+
   @Test @MainActor func switchingQueuesKeyReleaseAndFocusForTheCorrectSessions() async throws {
     try await withWorkspaceWindow { window, workspace, project, preset, cwd in
       let (first, second) = try await createPair(
@@ -901,6 +975,7 @@ extension PTYSessionTests {
 
   @MainActor private func withWorkspaceWindow(
     connectWindow: Bool = true,
+    nativeWindow: WorkspaceWindow? = nil,
     _ run: (
       MainWindow, WorkspaceRuntime, WorkspaceSnapshot.Project, WorkspaceSnapshot.Profile, URL
     ) async throws -> Void
@@ -911,7 +986,7 @@ extension PTYSessionTests {
       let workspace = try await WorkspaceRuntime.open(
         home: home, daemonURL: daemon, refreshEnvironment: false)
       _ = NSApplication.shared
-      let window = MainWindow(size: NSSize(width: 900, height: 600))
+      let window = MainWindow(size: NSSize(width: 900, height: 600), nativeWindow: nativeWindow)
       if connectWindow { window.connect(workspace) }
       let result: Result<Void, any Error>
       do {
@@ -929,6 +1004,14 @@ extension PTYSessionTests {
       window.window.close()
       try result.get()
     }
+  }
+
+  // SwiftPM runs with activation prohibited. Simulate a visible key window while using
+  // the real responder chain and shortcut handlers without ordering it onto the desktop.
+  private final class VisibleKeyWorkspaceWindow: WorkspaceWindow {
+    override var isKeyWindow: Bool { true }
+    override var isVisible: Bool { true }
+    override var occlusionState: NSWindow.OcclusionState { .visible }
   }
 
   @MainActor private func verifyDrawableFailuresAfterRebinding(

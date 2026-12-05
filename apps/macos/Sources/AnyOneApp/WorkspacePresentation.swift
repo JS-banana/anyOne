@@ -129,6 +129,116 @@ enum WorkspacePresentation {
     if seconds < 86_400 { return "\(Int(seconds / 3_600)) 小时" }
     return "\(Int(seconds / 86_400)) 天"
   }
+
+  enum SubcallWarning: Int, Comparable {
+    case noFinalOutput, waitingStdin, log
+
+    static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+
+    var rgb: UInt32 { self == .log ? 0xf38b89 : 0xf2cd77 }
+
+    func message(line: String?) -> String {
+      switch self {
+      case .log: line ?? "日志出现错误"
+      case .waitingStdin: "疑似在等 stdin：管道没关，45 秒没有输出"
+      case .noFinalOutput: "结束但没有最终输出"
+      }
+    }
+
+    var summaryReason: String {
+      switch self {
+      case .log: "日志出现错误关键字"
+      case .waitingStdin: "疑似在等 stdin"
+      case .noFinalOutput: "结束但没有最终输出"
+      }
+    }
+  }
+
+  struct SubcallSummary: Equatable {
+    let statusText: String
+    let warning: SubcallWarning?
+    let warningSource: String?
+    let canExpand: Bool
+
+    var text: String { statusText + sourceSuffix }
+
+    var accessibilityWarning: String? {
+      warning.map { "告警：\($0.summaryReason)\(sourceSuffix)" }
+    }
+
+    private var sourceSuffix: String { warningSource.map { "；\($0)" } ?? "" }
+  }
+
+  static func subcallWarning(_ call: WorkspaceSnapshot.Subcall) -> SubcallWarning? {
+    switch call.warning {
+    case AnyoneSubcallWarningLog.rawValue: .log
+    case AnyoneSubcallWarningWaitingStdin.rawValue: .waitingStdin
+    case AnyoneSubcallWarningNoFinalOutput.rawValue: .noFinalOutput
+    default: nil
+    }
+  }
+
+  static func subcallSummary(
+    _ calls: [WorkspaceSnapshot.Subcall], extraRunning: Int, now: Date
+  ) -> SubcallSummary? {
+    guard !calls.isEmpty || extraRunning > 0 else { return nil }
+    let running = calls.filter(\.isRunning)
+    let count = running.count + extraRunning
+    let warning = calls.compactMap(subcallWarning).max()
+    let prefix = warning == .log ? "⚠ ↳ " : "↳ "
+    let status = count > 0 ? "\(count) 个子调用运行中" : "子调用已结束"
+    let listed = count > 0 ? running : calls
+    let shown = listed.prefix(2)
+    var details = shown.map {
+      "\(subcallName($0, includeEffort: false)) \(subcallDuration($0, now: now))"
+    }
+    if listed.count > 2 { details.append("…") }
+    if !listed.isEmpty, extraRunning > 0 { details.append("等 \(extraRunning) 个") }
+    if listed.isEmpty, !calls.isEmpty { details.append("未列出") }
+    let suffix = details.isEmpty ? "" : "（\(details.joined(separator: "，"))）"
+    return SubcallSummary(
+      statusText: "\(prefix)\(status)\(suffix)", warning: warning,
+      warningSource: warning.flatMap { unlistedWarningSource($0, in: calls, shown: shown) },
+      canExpand: !calls.isEmpty)
+  }
+
+  private static func unlistedWarningSource(
+    _ warning: SubcallWarning, in calls: [WorkspaceSnapshot.Subcall],
+    shown: ArraySlice<WorkspaceSnapshot.Subcall>
+  ) -> String? {
+    let shownIDs = Set(shown.map(\.id))
+    let unlisted = calls.filter { !shownIDs.contains($0.id) && subcallWarning($0) == warning }
+    guard !unlisted.isEmpty else { return nil }
+    let ended = unlisted.filter { !$0.isRunning }
+    let running = unlisted.count - ended.count
+    var sources: [String] = []
+    if ended.count == 1, let call = ended.first { sources.append("已结束的 \(call.agentKind) 有告警") }
+    if ended.count > 1 { sources.append("另有 \(ended.count) 个已结束的调用有告警") }
+    if running > 0 { sources.append("另有 \(running) 个调用有告警") }
+    return sources.joined(separator: "；")
+  }
+
+  static func subcallName(_ call: WorkspaceSnapshot.Subcall, includeEffort: Bool = true) -> String {
+    [call.agentKind, call.model, includeEffort ? call.effort : nil]
+      .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+  }
+
+  static func subcallDuration(_ call: WorkspaceSnapshot.Subcall, now: Date) -> String {
+    let seconds = Int(max(0, (call.endedAt ?? now).timeIntervalSince(call.startedAt)))
+    if seconds < 60 { return "\(seconds)s" }
+    if seconds < 3_600 { return "\(seconds / 60)m" }
+    if seconds < 86_400 { return "\(seconds / 3_600)h \(seconds % 3_600 / 60)m" }
+    return "\(seconds / 86_400)d \(seconds % 86_400 / 3_600)h"
+  }
+
+  static func subcallCPU(_ call: WorkspaceSnapshot.Subcall) -> String {
+    let seconds = Double(call.cpuNS) / 1_000_000_000
+    return "CPU \(seconds.formatted(.number.precision(.fractionLength(1))))s"
+  }
+
+  static func subcallStatus(_ call: WorkspaceSnapshot.Subcall) -> String {
+    call.isRunning ? "运行中" : "已结束"
+  }
 }
 
 struct WorkspaceSidebarContent: Equatable {
@@ -147,6 +257,8 @@ struct WorkspaceSidebarContent: Equatable {
     let unread: Bool
     let model: String?
     let lastActive: Date
+    let subcalls: [WorkspaceSnapshot.Subcall]
+    let extraRunningSubcalls: Int
   }
 
   let groups: [Group]
@@ -167,12 +279,20 @@ struct WorkspaceSidebarContent: Equatable {
             id: session.id, title: WorkspacePresentation.title(session), agent: session.agentKind,
             status: WorkspaceSessionStatus(session.lifecycle), unread: session.unread,
             model: session.model,
-            lastActive: session.lastActiveAt)
+            lastActive: session.lastActiveAt,
+            subcalls: snapshot?.subcallsBySession[session.id] ?? [],
+            extraRunningSubcalls: session.extraRunningSubcalls)
         })
     }
   }
 
   var visibleSessions: [UUID] {
     groups.filter { !$0.collapsed }.flatMap { $0.sessions.map(\.id) }
+  }
+
+  var hasVisibleRunningSubcalls: Bool {
+    groups.contains { group in
+      !group.collapsed && group.sessions.contains { $0.subcalls.contains(where: \.isRunning) }
+    }
   }
 }
