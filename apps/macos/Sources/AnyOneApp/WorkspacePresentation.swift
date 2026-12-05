@@ -218,6 +218,8 @@ struct WorkspaceSidebarContent: Equatable {
     let unread: Bool
     let model: String?
     let lastActive: Date
+    let subcalls: [WorkspaceSnapshot.Subcall]
+    let extraRunningSubcalls: Int
   }
 
   let groups: [Group]
@@ -238,12 +240,23 @@ struct WorkspaceSidebarContent: Equatable {
             id: session.id, title: WorkspacePresentation.title(session), agent: session.agentKind,
             status: WorkspaceSessionStatus(session.lifecycle), unread: session.unread,
             model: session.model,
-            lastActive: session.lastActiveAt)
+            lastActive: session.lastActiveAt,
+            subcalls: snapshot?.subcallsBySession[session.id] ?? [],
+            extraRunningSubcalls: session.extraRunningSubcalls)
         })
     }
   }
 
   var visibleSessions: [UUID] {
     groups.filter { !$0.collapsed }.flatMap { $0.sessions.map(\.id) }
+  }
+
+  var hasVisibleRunningSubcalls: Bool {
+    groups.contains { group in
+      !group.collapsed
+        && group.sessions.contains {
+          $0.extraRunningSubcalls > 0 || $0.subcalls.contains(where: \.isRunning)
+        }
+    }
   }
 }

@@ -8,6 +8,7 @@ final class SidebarState {
   var now = Date()
   var canManage = false
   var focusRequest = 0
+  var expandedSubcalls: Set<UUID> = []
 }
 
 struct WorkspaceSidebar: View {
@@ -136,7 +137,10 @@ struct WorkspaceSidebar: View {
       if !group.collapsed, !group.sessions.isEmpty {
         VStack(spacing: 2) {
           ForEach(group.sessions) { session in
-            sessionRow(session)
+            VStack(spacing: 1) {
+              sessionRow(session)
+              subcallRows(session)
+            }
           }
         }
         .padding(.horizontal, 5)
@@ -145,6 +149,93 @@ struct WorkspaceSidebar: View {
     }
     .background(.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
     .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.09)))
+  }
+
+  @ViewBuilder
+  private func subcallRows(_ row: WorkspaceSidebarContent.Row) -> some View {
+    if let summary = WorkspacePresentation.subcallSummary(
+      row.subcalls, extraRunning: row.extraRunningSubcalls, now: state.now)
+    {
+      let expanded = state.expandedSubcalls.contains(row.id)
+      let toggle = {
+        if state.expandedSubcalls.remove(row.id) == nil { state.expandedSubcalls.insert(row.id) }
+      }
+      Button(action: toggle) {
+        HStack(spacing: 5) {
+          Text(summary.text)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          Image(systemName: expanded ? "chevron.down" : "chevron.right")
+            .font(.system(size: 8, weight: .semibold))
+            .accessibilityHidden(true)
+        }
+        .font(.system(size: 10, weight: .medium))
+        .foregroundStyle(subcallColor(summary.warning))
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .focusable(interactions: .activate)
+      .onKeyPress(.return) {
+        toggle()
+        return .handled
+      }
+      .accessibilityLabel(summary.text)
+      .accessibilityValue(expanded ? "已展开" : "已折叠")
+      .accessibilityHint(summary.warning?.message(line: nil) ?? "")
+      .help(summary.text)
+      .padding(.leading, 40)
+      .padding(.trailing, 7)
+
+      if expanded {
+        ForEach(row.subcalls) { call in
+          subcallRow(call)
+            .padding(.leading, 40)
+            .padding(.trailing, 7)
+        }
+      }
+    }
+  }
+
+  private func subcallRow(_ call: WorkspaceSnapshot.Subcall) -> some View {
+    let name = WorkspacePresentation.subcallName(call)
+    let directory = (call.cwd as NSString).lastPathComponent
+    let duration = WorkspacePresentation.subcallDuration(call, now: state.now)
+    let cpu = WorkspacePresentation.subcallCPU(call)
+    let status = WorkspacePresentation.subcallStatus(call)
+    let warning = WorkspacePresentation.subcallWarning(call)
+    let message = warning?.message(line: call.warningLine)
+    let fields = [name, directory, duration, cpu, status].filter { !$0.isEmpty }
+    return VStack(alignment: .leading, spacing: 3) {
+      HStack(spacing: 4) {
+        Text(name).foregroundStyle(.primary).layoutPriority(1)
+        if !directory.isEmpty { Text(directory).truncationMode(.middle) }
+        Text(duration).monospacedDigit().fixedSize()
+        Text(cpu).monospacedDigit().fixedSize()
+        Text(status).fixedSize()
+      }
+      .lineLimit(1)
+      .foregroundStyle(.secondary)
+      if let message {
+        Text(warning == .log ? "⚠ \(message)" : message)
+          .foregroundStyle(subcallColor(warning))
+          .lineLimit(1)
+      }
+    }
+    .font(.system(size: 10))
+    .padding(.vertical, 4)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel((fields + [message].compactMap { $0 }).joined(separator: "，"))
+    .help((fields + [message].compactMap { $0 }).joined(separator: "\n"))
+  }
+
+  private func subcallColor(_ warning: WorkspacePresentation.SubcallWarning?) -> Color {
+    guard let rgb = warning?.rgb else { return .secondary }
+    return Color(
+      red: Double((rgb >> 16) & 0xff) / 255,
+      green: Double((rgb >> 8) & 0xff) / 255,
+      blue: Double(rgb & 0xff) / 255)
   }
 
   private func sessionRow(_ row: WorkspaceSidebarContent.Row) -> some View {

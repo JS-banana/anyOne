@@ -341,6 +341,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       snapshot: snapshotValue, collapsed: sidebarPreferences.collapsed, selected: selection)
     if sidebarState.content != updated {
       sidebarState.content = updated
+      if workspace != nil { refreshRelativeTime() }
       updateTimeRefresh()
     }
   }
@@ -386,7 +387,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private func updateTimeRefresh() {
     guard !sidebar.isCollapsed, window.isVisible, !window.isMiniaturized,
-      window.occlusionState.contains(.visible), !sidebarState.content.visibleSessions.isEmpty
+      window.occlusionState.contains(.visible), sidebarState.content.hasVisibleRunningSubcalls
     else {
       stopTimeRefresh()
       return
@@ -394,9 +395,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     guard timeRefresh == nil else { return }
     refreshRelativeTime()
     let timer = Timer(
-      timeInterval: 60, target: self, selector: #selector(refreshRelativeTime),
+      timeInterval: 1, target: self, selector: #selector(refreshRelativeTime),
       userInfo: nil, repeats: true)
-    timer.tolerance = 5
+    timer.tolerance = 0.1
     timeRefresh = timer
     RunLoop.main.add(timer, forMode: .common)
   }
