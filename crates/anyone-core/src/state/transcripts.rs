@@ -612,6 +612,7 @@ impl Transcripts {
                                     reset = true;
                                 }
                                 LineEvent::Line(line) => file.usage.observe(kind, line, primary),
+                                LineEvent::Skipped => file.usage.skipped_line(kind),
                             }
                             ControlFlow::Continue(())
                         },

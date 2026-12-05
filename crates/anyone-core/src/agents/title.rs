@@ -51,7 +51,7 @@ impl TitleScan {
                 LineEvent::Line(line) => {
                     parse_title(kind, line).map_or(ControlFlow::Continue(()), ControlFlow::Break)
                 }
-                LineEvent::Reset => ControlFlow::Continue(()),
+                LineEvent::Reset | LineEvent::Skipped => ControlFlow::Continue(()),
             },
         );
         self.scanned += batch.consumed;

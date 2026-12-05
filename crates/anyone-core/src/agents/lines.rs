@@ -10,6 +10,7 @@ use std::{
 
 pub(crate) enum LineEvent<'a> {
     Reset,
+    Skipped,
     Line(&'a [u8]),
 }
 
@@ -150,6 +151,7 @@ impl Lines {
             if newline.is_some() && self.skipping {
                 self.skipping = false;
                 self.skipped += 1;
+                result = visit(LineEvent::Skipped);
             }
             let consumed = end + usize::from(newline.is_some());
             reader.consume(consumed);
@@ -195,6 +197,7 @@ mod tests {
                     match event {
                         LineEvent::Line(line) => seen.push(line.to_vec()),
                         LineEvent::Reset => panic!("unexpected replacement"),
+                        LineEvent::Skipped => seen.push(b"skipped".to_vec()),
                     }
                     ControlFlow::Continue(())
                 })
@@ -213,7 +216,7 @@ mod tests {
             .write_all(b"rt\n")
             .unwrap();
         assert_eq!(read(&mut lines, 100), 3);
-        assert_eq!(seen, [b"ab".as_slice(), b"ok", b"part"]);
+        assert_eq!(seen, [b"ab".as_slice(), b"skipped", b"ok", b"part"]);
     }
 
     #[test]
@@ -229,6 +232,7 @@ mod tests {
                 .read::<()>(&path, 100, 32, None, |event| {
                     seen.push(match event {
                         LineEvent::Reset => None,
+                        LineEvent::Skipped => panic!("unexpected oversized line"),
                         LineEvent::Line(line) => Some(line.to_vec()),
                     });
                     ControlFlow::Continue(())

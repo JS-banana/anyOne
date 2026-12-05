@@ -156,13 +156,18 @@ struct Codex {
     first_output_seen: bool,
     start: Option<i64>,
     usage_record_seen: bool,
+    timing_gap: bool,
 }
 
 impl Codex {
     fn finish(&mut self, end: Option<i64>) -> Option<i64> {
         self.first_output_seen = false;
         self.latest_input = None;
-        end.zip(self.start.take())
+        let start = self.start.take();
+        if std::mem::take(&mut self.timing_gap) {
+            return None;
+        }
+        end.zip(start)
             .and_then(|(end, start)| end.checked_sub(start))
     }
 }
@@ -212,6 +217,16 @@ impl Usage {
     fn model(&mut self, model: Option<String>) {
         if model.is_some() {
             self.model = model;
+        }
+    }
+
+    pub(crate) fn skipped_line(&mut self, kind: AgentKind) {
+        match kind {
+            AgentKind::Codex => self.codex.timing_gap = true,
+            AgentKind::Agy => self.agy.pending = None,
+            // Pi timings are local to one line. Claude only uses explicitly
+            // referenced anchors and cannot match an anchor it did not read.
+            _ => (),
         }
     }
 

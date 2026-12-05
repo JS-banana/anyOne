@@ -822,3 +822,31 @@ fn startup_finishes_a_closing_session_and_discovers_new_claude_subagents() {
     assert!(archived);
     assert_eq!(output, 950);
 }
+
+#[test]
+fn oversized_codex_tool_output_excludes_one_speed_sample_but_counts_usage() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 2);
+    let path = fixture.path("large-tool.jsonl");
+    append(&path, br#"{"type":"turn_context","timestamp":"2026-12-05T00:00:00Z","payload":{"model":"first"}}
+{"type":"response_item","timestamp":"2026-12-05T00:00:50Z","payload":{"type":"function_call_output","output":""#);
+    append(&path, vec![b'x'; MAX_TRANSCRIPT_LINE]);
+    append(&path, br#""}}
+{"type":"response_item","timestamp":"2026-12-05T00:00:51Z","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:52Z","payload":{"usage":{"output_tokens":500}}}
+{"type":"turn_context","timestamp":"2026-12-05T00:00:56Z","payload":{"model":"next"}}
+{"type":"response_item","timestamp":"2026-12-05T00:00:57Z","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:01:00Z","payload":{"usage":{"output_tokens":600}}}
+"#);
+    let mut now = bind(&mut state, &path);
+    let mut rounds = 0;
+    while let Some(due) = state.transcript_deadline(now) {
+        now = now.max(due);
+        assert!(state.tick_transcripts(now) <= FILE_BYTES);
+        rounds += 1;
+        assert!(rounds < 20);
+    }
+    assert!(rounds >= 3);
+    assert_eq!(output(&state, &path), 1100);
+    assert_eq!(state.sessions[0].transcripts.rate(path.to_str()), 150.0);
+}
