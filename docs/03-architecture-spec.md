@@ -77,7 +77,8 @@ anyoned ── 薄 PTY 宿主（Rust）
 ```text
 crates/
 ├── anyone-core/   # lib + staticlib，cbindgen 生成 C 头文件
-└── anyoned/       # （M2）bin + lib（protocol 帧定义、pty、server 服务循环）。不依赖 anyone-core
+├── anyoned/       # （M2）bin + lib（protocol 帧定义、pty、server 服务循环）。不依赖 anyone-core
+└── anyone/        # （M3）命令行 `anyone`：先只有 `tap`（statusLine 串联）；只依赖 serde_json 与 libc
 apps/macos/        # SwiftPM 包：Swift 外壳。由 scripts/ 先编译 Rust 静态库，再构建并打包成 anyOne.app
 scripts/           # check.sh（全量格式、lint、构建、测试）、bundle-app.sh、libghostty-vt 获取脚本
 ```
@@ -232,7 +233,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | L1 | **OSC 7501**（四家内置，§9） | 收到探测 `ESC ] 7501 ; ? ST` 时，引擎（`PROGRAM_STATUS` 回调，§2.2）按相同的终止符应答 `ESC ] 7501 ; ? : states=idle,working,done,blocked,error : kinds=permission,question,auth ST`。claude、agy、pi 先探测，**收不到应答就一帧都不发**；codex 不探测，直接上报。上报帧是冒号分隔的 `key=value`：`state=…:app=…[:kind=…][:msg=<base64 描述>]`，各家字段顺序不同，解析不能依赖顺序。映射：`working` → Running，`blocked` + kind → WaitingInput，`done`（一轮正常结束）→ Ready 并按 §5.1 置未读，`idle`（启动后或被中断后的空闲）→ Ready，`error` → Error，`clear`（claude 和 pi 退出时发，pi 收到 SIGHUP 也发；codex 和 agy 不发）→ 清除。agy 启动时会先报约 0.3 秒的 `blocked:auth` 再报 `idle`，所以首个 `idle` 之前 1 秒内的 `blocked:auth` 不算 WaitingInput。支持层级 `id`（S2 未观察到） | M2 |
 | L2 | 进程 | 守护进程上报的退出码 → Exited 或 Error | M2 |
 | L3 | 转录文件（只读） | 标题（第一条真实用户消息）在 M2；模型、token 在 M3 | M2/M3 |
-| L4 | 单会话注入（不写配置） | claude 和 agy 通过 `--settings` 挂一个 statusLine，指向 `anyone tap`，拿 5h/7d 配额、费用和上下文占用。`anyone tap` **必须串联调用用户自己配置的 statusLine 命令**（S2：`--settings` 和用户设置按顶层键合并，但注入的 statusLine 会把用户原有的整个替换掉），只读读取用户设置来找到它，并原样输出它的结果，不能让用户自己的状态栏消失。codex 的配额从 rollout 读取；`-c notify=[…]` 原定作一轮结束的兜底信号，因 OSC 7501 已可靠覆盖，M3 先不做，出现漏报再加 | M3 |
+| L4 | 单会话注入（不写配置） | claude 和 agy 通过 `--settings` 挂一个 statusLine，指向 `anyone tap`，拿 5h/7d 配额、费用和上下文占用。`anyone tap` **必须串联调用用户自己配置的 statusLine 命令**（S2：`--settings` 和用户设置按顶层键合并，但注入的 statusLine 会把用户原有的整个替换掉），只读读取用户设置来找到它，并原样输出它的结果，不能让用户自己的状态栏消失。做法（M3-d，05 D-24）：启动与恢复命令加 `--settings '{"statusLine":{"type":"command","command":"<anyone> tap <kind> --home <ANYONE_HOME>", …用户原有 statusLine 的其余键}}'`；预设里已有 `--settings` 时不注入。`anyone tap` 每次被调用时：读完 stdin，把白名单字段（配额、费用、模型、档位、厂商会话 ID；不含邮箱、账号、路径与正文）原子写到 `<ANYONE_HOME>/run/tap/<ANYONE_SESSION_ID>.json`（0600），再按用户配置的优先级解析出生效的 statusLine 命令，用 `/bin/sh -c` 以同样的 stdin 运行并透传输出与退出码；自身任何失败都只跳过写文件。核心在转录读取的同一节奏上读这些文件。codex 的配额从 rollout 读取；`-c notify=[…]` 原定作一轮结束的兜底信号，因 OSC 7501 已可靠覆盖，M3 先不做，出现漏报再加 | M3 |
 
 - **禁止**：屏幕正则识别；写配置；为了"应答"Agent 的提示而合成按键。
 - **防串台**：状态只认会话自己 PTY 上的 OSC 7501。S2 已证实：claude 的 Bash 工具在没有控制终端的会话里运行，`/dev/tty` 打不开；四家的 `-p` / `exec` 即使在有控制终端的 shell 里运行，也不会往 TTY 写 7501。L4 事件要核对 `ANYONE_SESSION_ID` 和会话的根进程。
@@ -314,7 +315,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 4. 推给侧栏和顶栏的摘要合并到 ≤ 4Hz。
 5. 回滚上限：每个会话 10,000 行**与** 10MB（Ghostty 应用的默认 `scrollback-limit`），先到先截（05 D-18）；200 列宽时约保留 5,500 行，窄窗口时由行数上限约束。引擎按页（约 400KB）淘汰，不是精确的行环。回滚只存在于主屏；claude、codex、agy 运行在备用屏，几乎不积累回滚。
 6. 转录文件按 `(inode, offset)` 增量读取，遇到超长行时跳过大字段。
-7. git 探测一律加 `--no-optional-locks`（否则会和 Agent 的提交争 `index.lock`）；FSEvents 按仓库去抖 800ms，冷却 3 秒，最多 2 个并发，2 秒超时，使用 utility QoS。
+7. git 探测一律加 `--no-optional-locks`（否则会和 Agent 的提交争 `index.lock`）；按仓库冷却 3 秒，最多 2 个并发，2 秒超时，使用 utility QoS。**M3 不用 FSEvents**（05 D-23），改由事件触发：该项目下的会话一轮结束或退出、App 变为活跃、展开项目或打开改动列表、有会话运行中时每 30 秒；其余时候不采集。
 8. 后台线程使用 utility QoS；整个 App 不用 WebView。
 
 ### 8.2 预算【目标】
@@ -362,6 +363,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - **pi**：assistant 消息的 `message.usage`（`input`、`output`、`cacheRead`、`cacheWrite`、`reasoning`、`cost.total`）每次响应一行，`output` 已含推理；`message.durationMs` 给出耗时；模型逐条取（会中途切换）。
   - **agy**：只有 `PLANNER_RESPONSE` 步带 `input_tokens`、`cache_read_tokens`、`output_tokens` 与 `model`（带档位后缀，会中途交替）；`created_at` 只到秒；`status == ERROR` 的步可能带异常的 `output_tokens = 262144`，要排除；`chunks/` 下是跨行切开的分片，不能解析。
   - 四家算出的都是端到端速度（含首 token 延迟），短输出会被显著低估。未验证：codex 恢复已压缩成 `.zst` 的旧会话时的行为；agy 会话进行中是否原地重写转录。
+- **2026-12-06 补充（M3-c 审查时主控实测，只看 ID 与行长）**：claude 同一 `message.id` 的多行总是连续出现（89 个主转录、32 个子代理转录里交错为 0），所以跨重启只需记住最后一个 ID；各家**带用量的行**最长：claude assistant 行 173KB、pi assistant 行 165KB、codex 用量相关行 8.3KB、agy `PLANNER_RESPONSE` 行 37KB，超过 1MiB 的只有不带用量的工具结果、图片等行；codex 0.174 的 rollout 每行多了 `ordinal` 字段。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。
