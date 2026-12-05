@@ -463,7 +463,7 @@ typedef struct {
    * Sampled process user + system CPU time, in nanoseconds.
    */
   uint64_t cpu_ns;
-  AnyoneSubcallStdin stdin;
+  AnyoneSubcallStdin stdin_kind;
   AnyoneText stdout_path;
   AnyoneText stderr_path;
   AnyoneText result_path;

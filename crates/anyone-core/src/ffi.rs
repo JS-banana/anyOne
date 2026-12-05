@@ -258,7 +258,7 @@ pub struct AnyoneSubcallSnapshot {
     pub ended_at_ms: i64,
     /// Sampled process user + system CPU time, in nanoseconds.
     pub cpu_ns: u64,
-    pub stdin: AnyoneSubcallStdin,
+    pub stdin_kind: AnyoneSubcallStdin,
     pub stdout_path: AnyoneText,
     pub stderr_path: AnyoneText,
     pub result_path: AnyoneText,

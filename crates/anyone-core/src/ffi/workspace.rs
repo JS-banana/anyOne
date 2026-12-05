@@ -126,7 +126,7 @@ fn subcall_snapshot(call: &state::SubcallSnapshot) -> AnyoneSubcallSnapshot {
         started_at_ms: call.started_at_ms,
         ended_at_ms: call.ended_at_ms,
         cpu_ns: call.cpu_ns,
-        stdin,
+        stdin_kind: stdin,
         stdout_path: optional(call.stdout_path.as_deref()),
         stderr_path: optional(call.stderr_path.as_deref()),
         result_path: optional(call.result_path.as_deref()),

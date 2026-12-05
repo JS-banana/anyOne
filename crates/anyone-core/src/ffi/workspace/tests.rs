@@ -135,7 +135,7 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                             started_at_ms: c.started_at_ms,
                             ended_at_ms: c.ended_at_ms,
                             cpu_ns: c.cpu_ns,
-                            stdin: c.stdin,
+                            stdin: c.stdin_kind,
                             warning: c.warning,
                             strings: [
                                 read(c.agent_kind),
@@ -528,10 +528,28 @@ while [ ! -e finish ]; do /bin/sleep .025; done
     )
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    for kind in ["claude", "agy"] {
+        let path = home.join(kind);
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\n: > ready-{kind}\nwhile [ ! -e finish ]; do /bin/sleep .025; done\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let runtime = daemon.runtime(Box::new(|_, _| {}));
     let uuid = crate::io::new_uuid().unwrap();
     let spawned = runtime.spawn_resolved(uuid, crate::agents::LaunchSpec {
-        argv: ["/bin/sh", "-c", "./codex exec -m sol -c model_reasoning_effort=high -o result </dev/null >stdout 2>stderr & wait"]
+        argv: ["/bin/sh", "-c", r#"
+            ./codex exec -m sol -c model_reasoning_effort=high -o result </dev/null >stdout 2>stderr &
+            ./claude -p --system-prompt '--model=SECRET' --append-system-prompt '-m SECRET' \
+                --settings '--effort=SECRET' --mcp-config '--model=SECRET' \
+                -- 'literal --model=SECRET -m SECRET --effort=SECRET' &
+            ./agy --add-dir '-p' -p '--model=SECRET' --effort=SECRET &
+            wait
+        "#]
             .map(Into::into).to_vec(),
         cwd: home.clone(),
         env: vec![],
@@ -580,12 +598,22 @@ while [ ! -e finish ]; do /bin/sleep .025; done
         pid = fs::read_to_string(home.join("ready"))
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok());
-        pid.is_some()
+        pid.is_some() && home.join("ready-claude").exists() && home.join("ready-agy").exists()
     });
     let pid = pid.unwrap();
     let mut client = Client::open(&home).unwrap();
-    let snapshot = client.snapshot(|s| !s.subcalls.is_empty());
-    let call = &snapshot.subcalls[0];
+    let snapshot = client.snapshot(|s| s.subcalls.len() == 3);
+    // The callback copied the complete snapshot, including every subcall text field.
+    assert!(!format!("{snapshot:?}").contains("SECRET"));
+    for kind in ["claude", "agy"] {
+        let call = snapshot
+            .subcalls
+            .iter()
+            .find(|c| c.strings[0].as_deref() == Some(kind))
+            .unwrap();
+        assert_eq!(call.strings[1..3], [None, None]);
+    }
+    let call = snapshot.subcalls.iter().find(|c| c.pid == pid).unwrap();
     assert_ne!(call.id, 0);
     assert_eq!(call.session, uuid.into());
     assert_eq!(call.pid, pid);
@@ -649,8 +677,38 @@ while [ ! -e finish ]; do /bin/sleep .025; done
             .iter()
             .any(|c| c.id == call.id && c.ended_at_ms > 0)
     });
-    assert_eq!(
-        done.subcalls[0].warning,
-        AnyoneSubcallWarning::AnyoneSubcallWarningLog
-    );
+    let ended = done.subcalls.iter().find(|c| c.id == call.id).unwrap();
+    assert_eq!(ended.warning, AnyoneSubcallWarning::AnyoneSubcallWarningLog);
+}
+
+#[test]
+fn c_subcall_stdin_kind_compiles_with_stdio_in_either_order() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
+    for headers in [
+        "#include <stdio.h>\n#include \"anyone_core.h\"",
+        "#include \"anyone_core.h\"\n#include <stdio.h>",
+    ] {
+        let mut compiler = Command::new("/usr/bin/cc")
+            .args(["-std=c11", "-Wall", "-Werror", "-fsyntax-only", "-I"])
+            .arg(&include)
+            .args(["-x", "c", "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            compiler.stdin.take().unwrap(),
+            "{headers}\nAnyoneSubcallStdin f(AnyoneSubcallSnapshot s) {{ return s.stdin_kind; }}"
+        )
+        .unwrap();
+        let result = compiler.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }
