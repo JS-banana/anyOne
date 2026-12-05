@@ -12,6 +12,7 @@ mod status;
 mod subcalls;
 #[cfg(test)]
 mod tests;
+mod transcripts;
 
 use crate::{env, git, io, store};
 pub use crate::{

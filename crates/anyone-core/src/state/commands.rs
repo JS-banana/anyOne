@@ -601,9 +601,16 @@ impl State {
         } else {
             now()?
         };
-        self.store
-            .record_spawn(&s.row.id, state.as_str(), time, pid_unsigned, started)?;
         if s.row.reset_vendor_on_spawn {
+            self.save_transcript(index, Instant::now())?;
+        }
+        let s = &mut self.sessions[index];
+        let retired =
+            self.store
+                .record_spawn(&s.row.id, state.as_str(), time, pid_unsigned, started)?;
+        if let Some(retired) = retired {
+            s.row.retired_usage = retired;
+            s.transcripts.retire_counts();
             s.row.vendor_session_id = None;
             s.row.transcript_path = None;
             s.title_scan = agents::TitleScan::default();
@@ -618,6 +625,9 @@ impl State {
         s.row.last_error = None;
         s.row.spawn_uncertain = false;
         s.agy_auth_grace = Session::saved_auth_grace(&s.row);
+        if retired.is_some() {
+            self.transcript_binding_changed(index, Instant::now());
+        }
         if state == Lifecycle::Ready {
             self.subcalls.request_scan();
         }

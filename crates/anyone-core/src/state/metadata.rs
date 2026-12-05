@@ -61,29 +61,6 @@ impl State {
         }
     }
 
-    pub(super) fn read_title(&mut self, index: usize) {
-        let s = &mut self.sessions[index];
-        if s.row.title_is_manual || s.row.title.is_some() || s.title_scan.is_finished() {
-            return;
-        }
-        if let (Some(path), Some(kind)) = (
-            s.row.transcript_path.as_deref(),
-            AgentKind::parse(&s.row.agent_kind),
-        ) && let Some(title) = s.title_scan.read(kind, Path::new(path))
-        {
-            match self.store.set_session_title(&s.row.id, Some(&title), false) {
-                Ok(()) => {
-                    s.row.title = Some(title);
-                    self.push.pending = true;
-                }
-                Err(error) => {
-                    s.title_scan = agents::TitleScan::default();
-                    self.warn(error.into());
-                }
-            }
-        }
-    }
-
     pub(super) fn vendor_deadline(&self) -> Option<Instant> {
         self.sessions
             .iter()
@@ -201,9 +178,12 @@ impl State {
     }
 
     pub(super) fn bind_vendor(&mut self, index: usize, found: VendorSession) -> Result<(), Error> {
-        let s = &mut self.sessions[index];
         let path = found.transcript_path.as_deref().map(db_path).transpose()?;
-        let path_changed = s.row.transcript_path.as_deref() != path;
+        let path_changed = self.sessions[index].row.transcript_path.as_deref() != path;
+        if path_changed {
+            self.save_transcript(index, Instant::now())?;
+        }
+        let s = &mut self.sessions[index];
         if s.row.vendor_session_id.as_deref() != Some(&found.id) || path_changed {
             self.store
                 .bind_vendor_session(&s.row.id, Some(&found.id), path)?;
@@ -216,7 +196,7 @@ impl State {
         if path_changed {
             s.title_scan = agents::TitleScan::default();
             self.push.pending = true;
-            self.read_title(index);
+            self.transcript_binding_changed(index, Instant::now());
         }
         Ok(())
     }
