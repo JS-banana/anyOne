@@ -61,6 +61,10 @@ fn main() {
         terminal_environment_and_signals(home.path())
     });
     deadline(
+        "non_shell_controlling_terminal",
+        non_shell_controlling_terminal,
+    );
+    deadline(
         "spawn_does_not_inherit_host_fd",
         spawn_does_not_inherit_host_fd,
     );
@@ -272,6 +276,14 @@ fn terminal_environment_and_signals(cwd: &Path) {
         (AnyoneExitKind::AnyoneExitSignal, libc::SIGPIPE)
     );
     assert_reaped(pid);
+}
+
+fn non_shell_controlling_terminal() {
+    let rt = Runtime::new(false);
+    let child = rt.spawn(&["/bin/zsh", "-f", "-c", ": </dev/tty"], "/tmp", 80, 24);
+    assert_eq!(child.status, AnyoneStatus::AnyoneOk);
+    let exit = rt.exited(child.id);
+    assert_eq!((exit.exit, exit.value), (AnyoneExitKind::AnyoneExitCode, 0));
 }
 
 fn spawn_does_not_inherit_host_fd() {
