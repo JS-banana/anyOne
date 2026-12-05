@@ -82,12 +82,17 @@ fn cvt(value: c_int) -> io::Result<c_int> {
 #[derive(Debug)]
 pub enum SpawnError {
     Invalid,
-    System,
+    System(io::Error),
+    /// A killed child still needs a wait owner until it becomes waitable.
+    PendingReap {
+        error: io::Error,
+        pid: libc::pid_t,
+    },
 }
 
 impl From<io::Error> for SpawnError {
-    fn from(_: io::Error) -> Self {
-        Self::System
+    fn from(error: io::Error) -> Self {
+        Self::System(error)
     }
 }
 
@@ -417,7 +422,8 @@ pub(crate) fn reap_after_service(pid: libc::pid_t) {
         })
         .is_err()
     {
-        // A live library host still owns this child if thread creation fails.
+        // The event loop has already stopped. A live library host still owns
+        // this child if thread creation fails, so wait here before returning.
         wait_pid(pid, 0);
     }
 }
@@ -566,10 +572,33 @@ mod tests;
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // Registration failure or daemon unwinding may skip the close timer.
         if self.cleanup_abandoned {
             return;
         }
+        self.kill_and_close();
+        if self.exit.is_none() {
+            // During teardown there is no service loop to keep polling.
+            let flags = if !self.group_gone && !self.root_operation(libc::SIGKILL).failed() {
+                0
+            } else {
+                libc::WNOHANG
+            };
+            wait_pid(self.pid, flags);
+        }
+    }
+}
+
+impl Pty {
+    pub(crate) fn discard_unregistered(mut self, reap_only: &mut Vec<libc::pid_t>) {
+        self.kill_and_close();
+        if !child_reaped(self.pid) {
+            reap_only.push(self.pid);
+        }
+        // The server now owns any pending wait, so Drop must skip cleanup.
+        self.cleanup_abandoned = true;
+    }
+
+    fn kill_and_close(&mut self) {
         if !self.group_gone
             || self
                 .descendants
@@ -579,16 +608,8 @@ impl Drop for Pty {
             self.refresh_close();
             self.signal_close(libc::SIGKILL);
         }
-        if self.exit.is_none() {
-            // There is no reader during emergency drop. Darwin can hold a
-            // terminating session leader in ttywait until the master closes.
-            self.close_master();
-            let flags = if !self.group_gone && !self.root_operation(libc::SIGKILL).failed() {
-                0
-            } else {
-                libc::WNOHANG
-            };
-            wait_pid(self.pid, flags);
-        }
+        // There is no reader during emergency teardown. Darwin can hold a
+        // terminating session leader in ttywait until the master closes.
+        self.close_master();
     }
 }

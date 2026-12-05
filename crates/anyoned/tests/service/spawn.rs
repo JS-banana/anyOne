@@ -1,4 +1,5 @@
 use super::*;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::process::Command;
@@ -150,7 +151,7 @@ fn spawn_resets_ignored_and_blocked_signals() {
                 sa_mask: 0,
                 sa_flags: 0,
             };
-            for signal in [libc::SIGINT, libc::SIGHUP, libc::SIGPIPE] {
+            for signal in [libc::SIGINT, libc::SIGHUP] {
                 if libc::sigaction(signal, &action, ptr::null_mut()) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -167,7 +168,7 @@ fn spawn_resets_ignored_and_blocked_signals() {
     let mut daemon = Binary::spawn(command);
     let mut client = Client::connect(home.path());
     client.hello(VERSION, "spawn signals");
-    for signal in [libc::SIGINT, libc::SIGHUP, libc::SIGPIPE, libc::SIGTERM] {
+    for signal in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
         let id = uuid(310 + signal as u32);
         let pid = client.spawn_argv(home.path(), id, &["/bin/sleep", "30"]);
         let result = Command::new("/bin/ps")
@@ -191,6 +192,36 @@ fn spawn_resets_ignored_and_blocked_signals() {
         assert_gone(pid);
     }
     assert!(daemon.term().success());
+}
+
+#[test]
+fn embedded_spawn_resets_host_sigpipe() {
+    let mut action = MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: query the current action into correctly sized storage without
+    // changing the host's disposition. The Rust test host ignores SIGPIPE.
+    let action = unsafe {
+        assert_eq!(
+            libc::sigaction(libc::SIGPIPE, ptr::null(), action.as_mut_ptr()),
+            0
+        );
+        action.assume_init()
+    };
+    assert_eq!(action.sa_sigaction, libc::SIG_IGN);
+
+    let daemon = Daemon::new();
+    let mut client = daemon.client();
+    let id = uuid(310 + libc::SIGPIPE as u32);
+    let pid = client.spawn_argv(daemon.home(), id, &["/bin/sleep", "30"]);
+    // SAFETY: signal only the positive PID returned for this test's child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGPIPE) }, 0);
+    assert_eq!(
+        client.recv(),
+        Message::Exit {
+            uuid: id,
+            exit: Exit::Signal(libc::SIGPIPE)
+        }
+    );
+    assert_gone(pid);
 }
 
 #[test]

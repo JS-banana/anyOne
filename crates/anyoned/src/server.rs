@@ -107,6 +107,8 @@ pub struct Server {
     shutdown_reply: Option<(usize, Instant)>,
     #[cfg(test)]
     accept_faults: std::collections::VecDeque<i32>,
+    #[cfg(test)]
+    spawn_fault: Option<SpawnError>,
     endpoint: Endpoint, // Keep the lock through session teardown on errors, too.
 }
 
@@ -151,6 +153,8 @@ impl Server {
             shutdown_reply: None,
             #[cfg(test)]
             accept_faults: Default::default(),
+            #[cfg(test)]
+            spawn_fault: None,
         })
     }
 
@@ -174,7 +178,7 @@ impl Server {
         }
         self.run(self.idle_timeout);
         // A library caller can outlive the daemon loop. Keep a wait owner
-        // for roots that were alive when their timed-out sessions retired.
+        // for children left over from failed spawns and timed-out closes.
         for pid in self.reap_only.drain(..) {
             reap_after_service(pid);
         }
@@ -686,11 +690,19 @@ impl Server {
                 let command = SpawnCommand::prepare(&argv, Path::new(&cwd))
                     .ok_or(ErrorCode::InvalidArgument)?;
                 let session_id = self.allocate_id().map_err(|_| ErrorCode::System)?;
-                let pty =
-                    Pty::spawn(command, pty_size(size), &vars).map_err(|error| match error {
-                        SpawnError::Invalid => ErrorCode::InvalidArgument,
-                        SpawnError::System => ErrorCode::System,
-                    })?;
+                let spawn = || Pty::spawn(command, pty_size(size), &vars);
+                #[cfg(test)]
+                let pty = self.spawn_fault.take().map_or_else(spawn, Err);
+                #[cfg(not(test))]
+                let pty = spawn();
+                let pty = pty.map_err(|error| match error {
+                    SpawnError::Invalid => ErrorCode::InvalidArgument,
+                    SpawnError::System(_) => ErrorCode::System,
+                    SpawnError::PendingReap { pid, .. } => {
+                        self.reap_only.push(pid);
+                        ErrorCode::System
+                    }
+                })?;
                 let pid = pty.pid();
                 let mut s = Session::new(
                     session_id,
@@ -699,6 +711,7 @@ impl Server {
                     &self.queue,
                     self.close_grace,
                     self.ring_capacity,
+                    &mut self.reap_only,
                 )
                 .map_err(|_| ErrorCode::System)?;
                 s.owner = Some(id);

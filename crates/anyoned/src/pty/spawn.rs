@@ -1,4 +1,4 @@
-use super::{SpawnCommand, child_reaped, cvt, reap_after_service};
+use super::{SpawnCommand, SpawnError, child_reaped, cvt};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::File;
 use std::io::{self, Read};
@@ -13,7 +13,7 @@ pub(super) fn spawn_child(
     slave: &CStr,
     command: &SpawnCommand,
     vars: &[CString],
-) -> io::Result<libc::pid_t> {
+) -> Result<libc::pid_t, SpawnError> {
     let pointers = |strings: &[CString]| {
         strings
             .iter()
@@ -31,7 +31,7 @@ pub(super) fn spawn_child(
     let estimate =
         unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
     if estimate <= 0 {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::last_os_error().into());
     }
     let slots = (estimate as usize / size_of::<libc::proc_fdinfo>()).max(256);
     let mut fds = Vec::<libc::proc_fdinfo>::new();
@@ -48,7 +48,7 @@ pub(super) fn spawn_child(
         libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old_mask)
     };
     if mask_error != 0 {
-        return Err(io::Error::from_raw_os_error(mask_error));
+        return Err(io::Error::from_raw_os_error(mask_error).into());
     }
     // SAFETY: the child uses only prepared storage and async-signal-safe
     // operations until exec or _exit. It never returns into the caller.
@@ -63,8 +63,10 @@ pub(super) fn spawn_child(
     let pid = pid?;
     drop(write);
     if mask_error != 0 {
-        terminate_unstarted_child(pid);
-        return Err(io::Error::from_raw_os_error(mask_error));
+        return Err(terminate_unstarted_child(
+            pid,
+            io::Error::from_raw_os_error(mask_error),
+        ));
     }
     await_exec(pid, read, Instant::now() + EXEC_TIMEOUT)?;
     Ok(pid)
@@ -106,26 +108,26 @@ fn error_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((read, write))
 }
 
-fn await_exec(pid: libc::pid_t, read: OwnedFd, deadline: Instant) -> io::Result<()> {
+fn await_exec(pid: libc::pid_t, read: OwnedFd, deadline: Instant) -> Result<(), SpawnError> {
     match read_exec_status(read, deadline) {
+        // Only the service thread forks in the daemon binary, so another
+        // child cannot keep this write end open. An external SIGKILL before
+        // exec also yields EOF and is reported as Spawned followed by Exit.
         Ok(None) => Ok(()),
         Ok(Some(errno)) => {
+            let error = io::Error::from_raw_os_error(errno);
             // The child calls _exit after writing errno. Bound this wait too,
             // in case the child stops between sending the error and exiting.
             while !child_reaped(pid) {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    terminate_unstarted_child(pid);
-                    break;
+                    return Err(terminate_unstarted_child(pid, error));
                 }
                 std::thread::sleep(remaining.min(Duration::from_millis(1)));
             }
-            Err(io::Error::from_raw_os_error(errno))
+            Err(error.into())
         }
-        Err(error) => {
-            terminate_unstarted_child(pid);
-            Err(error)
-        }
+        Err(error) => Err(terminate_unstarted_child(pid, error)),
     }
 }
 
@@ -165,12 +167,16 @@ fn read_exec_status(read: OwnedFd, deadline: Instant) -> io::Result<Option<c_int
     }
 }
 
-fn terminate_unstarted_child(pid: libc::pid_t) {
+fn terminate_unstarted_child(pid: libc::pid_t, error: io::Error) -> SpawnError {
     // SAFETY: pid is our positive, unreaped child. It may not have called
     // setsid yet, so address the process itself rather than its group.
     unsafe { libc::kill(pid, libc::SIGKILL) };
-    // A child stalled in the kernel can take time to respond to SIGKILL.
-    reap_after_service(pid);
+    if child_reaped(pid) {
+        error.into()
+    } else {
+        // Leave the wait to the service loop if SIGKILL has not taken effect.
+        SpawnError::PendingReap { error, pid }
+    }
 }
 
 fn exec_in_child(
@@ -283,17 +289,37 @@ fn child_check(ret: c_int) -> Result<c_int, c_int> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pty::wait_pid;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    struct ChildGuard(libc::pid_t);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if !child_reaped(self.0) {
+                // SAFETY: waitpid confirmed the PID is still our child, and
+                // this test has exclusive responsibility for waiting on it.
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+                wait_pid(self.0, 0);
+            }
+        }
+    }
+
+    fn errno(error: SpawnError) -> Option<c_int> {
+        match error {
+            SpawnError::System(error) | SpawnError::PendingReap { error, .. } => {
+                error.raw_os_error()
+            }
+            SpawnError::Invalid => None,
+        }
+    }
 
     #[test]
     fn controlling_terminal_setup_error_is_reported() {
         let command = SpawnCommand::prepare(&["/usr/bin/true".into()], Path::new("/tmp")).unwrap();
         let error = spawn_child(c"/dev/null", &command, &[]).unwrap_err();
-        assert!(matches!(
-            error.raw_os_error(),
-            Some(libc::ENODEV | libc::ENOTTY)
-        ));
+        assert!(matches!(errno(error), Some(libc::ENODEV | libc::ENOTTY)));
     }
 
     #[test]
@@ -307,10 +333,10 @@ mod tests {
             .without_session_leadership();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let error = spawn_child(c"/dev/null", &command, &[]).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+        assert_eq!(errno(error), Some(libc::EACCES));
         std::fs::remove_file(&path).unwrap();
         let error = spawn_child(c"/dev/null", &command, &[]).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+        assert_eq!(errno(error), Some(libc::ENOENT));
     }
 
     #[test]
@@ -326,17 +352,18 @@ mod tests {
             }
             pid
         };
-        assert!(pid > 0);
+        let pid = cvt(pid).unwrap();
+        let _child = ChildGuard(pid);
         drop(write);
-        let error = await_exec(pid, read, Instant::now() + Duration::from_millis(30)).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::ETIMEDOUT));
+        let start = Instant::now();
+        let error = await_exec(pid, read, start + Duration::from_millis(30)).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        if let SpawnError::PendingReap { pid: pending, .. } = &error {
+            assert_eq!(*pending, pid);
+        }
+        assert_eq!(errno(error), Some(libc::ETIMEDOUT));
         let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            // SAFETY: signal zero checks the child's existence without reaping it.
-            if unsafe { libc::kill(pid, 0) } == -1 {
-                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
-                break;
-            }
+        while !child_reaped(pid) {
             assert!(Instant::now() < deadline, "child was not reaped");
             std::thread::sleep(Duration::from_millis(1));
         }
