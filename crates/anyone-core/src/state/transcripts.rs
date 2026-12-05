@@ -30,6 +30,8 @@ struct File {
     dirty: bool,
     #[cfg(test)]
     reads: usize,
+    #[cfg(test)]
+    probes: usize,
 }
 
 impl File {
@@ -53,6 +55,7 @@ impl File {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Mode {
+    Hydrate,
     Initial,
     Poll,
     Finish,
@@ -72,7 +75,7 @@ struct Pass {
 #[derive(Default)]
 pub(super) struct Transcripts {
     files: BTreeMap<String, File>,
-    initial: bool,
+    hydrate_pending: bool,
     pass: Option<Pass>,
     poll_at: Option<Instant>,
     list_at: Option<Instant>,
@@ -96,7 +99,7 @@ impl Transcripts {
                 .collect();
         }
         if let Some(path) = &row.transcript_path {
-            self.initial = true;
+            self.hydrate_pending = true;
             let usage = &mut self.files.entry(path.clone()).or_default().usage;
             usage.model = row.observed_model.clone();
             usage.context = row.context_tokens.unwrap_or(0);
@@ -116,7 +119,7 @@ impl Transcripts {
     }
 
     fn request(&mut self, mode: Mode, now: Instant) {
-        self.initial = false;
+        self.hydrate_pending = false;
         self.pass = Some(Pass {
             mode,
             due: now,
@@ -128,17 +131,19 @@ impl Transcripts {
         });
     }
 
-    pub(super) fn exit_pending(&self) -> bool {
-        self.pass
-            .as_ref()
-            .is_some_and(|pass| pass.mode == Mode::Exit)
+    pub(super) fn archive_pending(&self) -> bool {
+        self.hydrate_pending
+            || self
+                .pass
+                .as_ref()
+                .is_some_and(|pass| matches!(pass.mode, Mode::Hydrate | Mode::Exit))
     }
 
     fn due(&self, now: Instant, active: bool, hydrated: bool) -> Option<Instant> {
         [
             self.pass.as_ref().map(|pass| pass.due),
             self.save_at,
-            (self.initial && hydrated).then_some(now),
+            (self.hydrate_pending && hydrated).then_some(now),
             (self.pass.is_none() && active)
                 .then_some(self.poll_at)
                 .flatten(),
@@ -192,7 +197,8 @@ impl State {
         let (ended, dormant) = (s.ended(), s.lifecycle() == Lifecycle::Dormant);
         let t = &mut s.transcripts;
         t.pass = None;
-        t.initial = false;
+        t.hydrate_pending = false;
+        t.list_at = None;
         for file in t.files.values_mut() {
             file.release_partial();
             file.usage.forget_timing();
@@ -213,11 +219,10 @@ impl State {
         &mut self,
         index: usize,
         boundary: bool,
-        finished: bool,
         now: Instant,
     ) {
         let s = &mut self.sessions[index];
-        if s.row.transcript_path.is_some() && finished {
+        if s.row.transcript_path.is_some() && boundary {
             s.transcripts.request(Mode::Finish, now);
         }
         if !active(s)
@@ -227,9 +232,6 @@ impl State {
                 .is_some_and(|pass| pass.mode == Mode::Poll)
         {
             s.transcripts.pass = None;
-        }
-        if boundary && !finished && s.transcripts.dirty() {
-            s.transcripts.save_at = Some(now);
         }
         s.transcripts.poll_at = active(s).then_some(now + POLL);
     }
@@ -247,12 +249,13 @@ impl State {
 
     pub(super) fn stop_transcript(&mut self, index: usize, now: Instant) {
         let t = &mut self.sessions[index].transcripts;
-        t.pass = None;
-        t.poll_at = None;
-        t.initial = false;
-        for file in t.files.values_mut() {
-            file.release_partial();
+        if !t.archive_pending() {
+            t.pass = None;
+            for file in t.files.values_mut() {
+                file.release_partial();
+            }
         }
+        t.poll_at = None;
         if t.dirty() {
             t.save_at = Some(now);
         }
@@ -290,11 +293,8 @@ impl State {
             self.transcript_turn = (index + 1) % len;
             let s = &mut self.sessions[index];
             let live = active(s);
-            if s.transcripts.initial && hydrated {
-                s.transcripts.initial = false;
-                if !s.ended() && s.lifecycle() != Lifecycle::Dormant && !s.row.closing {
-                    s.transcripts.request(Mode::Initial, now);
-                }
+            if s.transcripts.hydrate_pending && hydrated {
+                s.transcripts.request(Mode::Hydrate, now);
             }
             let t = &mut s.transcripts;
             if live && t.pass.is_none() && t.poll_at.is_some_and(|due| now >= due) {
@@ -363,7 +363,10 @@ impl State {
                 }
             }
             let s = &self.sessions[index];
-            if s.row.closing && s.ended() && !s.transcripts.exit_pending() && !s.transcripts.dirty()
+            if s.row.closing
+                && s.ended()
+                && !s.transcripts.archive_pending()
+                && !s.transcripts.dirty()
             {
                 archive.push(index);
             }
@@ -440,7 +443,7 @@ impl Transcripts {
                         })
                         .cloned(),
                 );
-                if self.list_at.is_none_or(|due| now >= due) {
+                if pass.mode != Mode::Poll || self.list_at.is_none_or(|due| now >= due) {
                     self.list_at = Some(now + LIST_INTERVAL);
                     #[cfg(test)]
                     {
@@ -476,6 +479,15 @@ impl Transcripts {
                 break;
             };
             let file = self.files.entry(path.clone()).or_default();
+            if pass.mode == Mode::Hydrate && !pass.continuation {
+                #[cfg(test)]
+                {
+                    file.probes += 1;
+                }
+                if !file.lines.needs_read(Path::new(&path)) {
+                    continue;
+                }
+            }
             let primary = path == main;
             let was = file.lines.position();
             let tokens = file.usage.tokens;

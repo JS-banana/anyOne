@@ -439,22 +439,42 @@ fn transcript_body_never_reaches_snapshot_events_or_database() {
 }
 
 #[test]
-fn dormant_at_hydration_performs_zero_transcript_reads() {
+fn dormant_at_hydration_only_stats_an_unchanged_file_once() {
     let fixture = Fixture::new();
-    let mut state = fixture.create(Lifecycle::Dormant, 1);
+    let mut state = fixture.create(Lifecycle::Ready, 1);
     let path = fixture.path("dormant.jsonl");
-    append(&path, claude("dormant", 800));
+    append(&path, claude("first", 800));
+    let now = bind(&mut state, &path);
+    state.tick_transcripts(now);
     let id = state.sessions[0].row.id.clone();
     state
         .store
-        .bind_vendor_session(&id, Some("vendor"), path.to_str())
+        .update_session_status(
+            &id,
+            store::SessionStatus {
+                state: "Dormant",
+                unread: false,
+                last_active_at: 1,
+            },
+        )
         .unwrap();
     drop(state);
     let mut state = fixture.state();
     let now = Instant::now();
     assert_eq!(state.tick_transcripts(now), 0);
     assert_eq!(reads(&state, &path), 0);
+    assert_eq!(
+        state.sessions[0].transcripts.files[path.to_str().unwrap()].probes,
+        1
+    );
     assert_eq!(state.transcript_deadline(now), None);
+
+    // Bytes appended after the old app checkpoint are recovered even in Dormant.
+    drop(state);
+    append(&path, claude("second", 400));
+    let mut state = fixture.state();
+    state.tick_transcripts(Instant::now());
+    assert_eq!(output(&state, &path), 1200);
 }
 
 #[test]
@@ -521,4 +541,192 @@ fn snapshot_combines_all_file_counters_and_main_only_response_metrics() {
         [410, 31, 30, 700, 50, 60]
     );
     assert_eq!(row.output_tokens_per_second, 100.0);
+}
+
+#[test]
+fn exited_session_recovers_on_startup_before_and_during_final_read() {
+    for start_final_read in [false, true] {
+        let fixture = Fixture::new();
+        let mut state = fixture.create(Lifecycle::Running, 1);
+        let path = fixture.path("exit.jsonl");
+        append(&path, claude("first", 600));
+        let padding = format!("{}\n", "x".repeat(8191)).repeat(128);
+        append(&path, padding);
+        append(&path, claude("last", 3800));
+        bind(&mut state, &path);
+        state.exited(0, Exit::Code(0)).unwrap();
+        let id = state.sessions[0].row.id.clone();
+        if start_final_read {
+            state.tick_transcripts(Instant::now());
+            let stored = state.store.load().unwrap();
+            let cursor = &stored.transcripts[&id][path.to_str().unwrap()];
+            assert!(
+                cursor.position.offset > 0
+                    && cursor.position.offset < fs::metadata(&path).unwrap().len()
+            );
+            assert_eq!(cursor.tokens.output, 600);
+        } else {
+            assert!(!state.store.load().unwrap().transcripts.contains_key(&id));
+        }
+        assert_eq!(state.store.load().unwrap().sessions[0].state, "Exited");
+        drop(state);
+        let mut state = fixture.state();
+        let mut now = Instant::now();
+        let mut turns = 0;
+        while let Some(due) = state.transcript_deadline(now) {
+            now = now.max(due);
+            assert!(state.tick_transcripts(now) <= FILE_BYTES);
+            turns += 1;
+            assert!(turns < 10);
+        }
+        assert_eq!(
+            state.sessions[0].transcripts.files[path.to_str().unwrap()].probes,
+            1
+        );
+        assert_eq!(
+            state.store.load().unwrap().transcripts[&id][path.to_str().unwrap()]
+                .tokens
+                .output,
+            4400
+        );
+        assert_eq!(state.sessions[0].lifecycle(), Lifecycle::Exited);
+    }
+}
+
+#[test]
+fn claude_final_pass_enumerates_subagents_created_inside_the_throttle_window() {
+    for final_status in [Some((2, 0)), Some((3, 1)), None] {
+        let fixture = Fixture::new();
+        let mut state = fixture.create(Lifecycle::Running, 1);
+        let path = fixture.path("short.jsonl");
+        let dir = fixture.path("short/subagents");
+        fs::create_dir_all(&dir).unwrap();
+        append(&path, claude("main", 50));
+        let start = bind(&mut state, &path);
+        state.tick_transcripts(start);
+        assert_eq!(state.sessions[0].transcripts.lists, 1);
+        let late = dir.join("agent-late.jsonl");
+        append(&late, claude("late", 4500));
+        for i in 0..68 {
+            fs::write(dir.join(format!("agent-empty-{i}.jsonl")), []).unwrap();
+        }
+        state.tick_transcripts(start + POLL);
+        assert!(
+            !state.sessions[0]
+                .transcripts
+                .files
+                .contains_key(late.to_str().unwrap())
+        );
+        if let Some((code, kind)) = final_status {
+            status(&mut state, code, kind);
+        } else {
+            state.exited(0, Exit::Code(0)).unwrap();
+        }
+        let now = start + Duration::from_secs(8);
+        state.tick_transcripts(now);
+        let next = state.transcript_deadline(now).unwrap();
+        assert!(next < start + LIST_INTERVAL);
+        state.tick_transcripts(next);
+        assert_eq!(state.sessions[0].transcripts.lists, 2);
+        assert_eq!(state.sessions[0].transcripts.files.len(), 70);
+        assert_eq!(state.sessions[0].transcripts.totals().output, 4550);
+        let id = &state.sessions[0].row.id;
+        assert_eq!(
+            state.store.load().unwrap().transcripts[id][late.to_str().unwrap()]
+                .tokens
+                .output,
+            4500
+        );
+    }
+}
+
+#[test]
+fn replacing_or_clearing_a_binding_saves_old_dirty_usage_before_restart() {
+    for replace in [true, false] {
+        let fixture = Fixture::new();
+        let mut state = fixture.create(Lifecycle::Running, 1);
+        let old = fixture.path("old.jsonl");
+        let next = fixture.path("new.jsonl");
+        append(&old, claude("first", 500));
+        let t = bind(&mut state, &old);
+        state.tick_transcripts(t);
+        state.save_transcript(0, t).unwrap();
+        append(&old, claude("uncommitted", 700));
+        state.tick_transcripts(t + POLL);
+        let id = state.sessions[0].row.id.clone();
+        assert_eq!(output(&state, &old), 1200);
+        assert_eq!(
+            state.store.load().unwrap().transcripts[&id][old.to_str().unwrap()]
+                .tokens
+                .output,
+            500
+        );
+        if replace {
+            append(&next, claude("new", 300));
+            bind(&mut state, &next);
+        } else {
+            state.store.begin_recovery(&id, 2, true).unwrap();
+            state.sessions[0].row.reset_vendor_on_spawn = true;
+            state.mark_spawned(0, std::process::id() as i32).unwrap();
+        }
+        drop(state);
+        let mut state = fixture.state();
+        assert_eq!(
+            state.store.load().unwrap().transcripts[&id][old.to_str().unwrap()]
+                .tokens
+                .output,
+            1200
+        );
+        assert_eq!(
+            state.sessions[0].row.transcript_path.as_deref(),
+            replace.then(|| next.to_str().unwrap())
+        );
+        state.tick_transcripts(Instant::now());
+        assert_eq!(
+            state.sessions[0].transcripts.totals().output,
+            if replace { 1500 } else { 1200 }
+        );
+        assert_eq!(reads(&state, &old), 0);
+    }
+}
+
+#[test]
+fn startup_finishes_a_closing_session_and_discovers_new_claude_subagents() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    let path = fixture.path("closing.jsonl");
+    append(&path, claude("main", 50));
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    state.save_transcript(0, start).unwrap();
+    let id = state.sessions[0].row.id.clone();
+    state.store.set_session_closing(&id, true).unwrap();
+    state.sessions[0].row.closing = true;
+    let dir = fixture.path("closing/subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let sub = dir.join("agent-late.jsonl");
+    append(&sub, claude("late", 900));
+    state.exited(0, Exit::Code(0)).unwrap();
+    drop(state);
+
+    let mut state = fixture.state();
+    state.archive(0).unwrap();
+    assert_eq!(state.sessions.len(), 1);
+    state.tick_transcripts(Instant::now());
+    assert!(state.sessions.is_empty());
+    let db = rusqlite::Connection::open_with_flags(
+        fixture.home.join("anyone.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (archived, output): (bool, i64) = db
+        .query_row(
+            "SELECT archived_at IS NOT NULL, sum(output) FROM sessions
+         JOIN transcript_cursors ON session_id = id WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(archived);
+    assert_eq!(output, 950);
 }

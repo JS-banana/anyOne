@@ -482,7 +482,7 @@ impl State {
     }
 
     pub(super) fn archive(&mut self, index: usize) -> Result<(), Error> {
-        if self.sessions[index].transcripts.exit_pending() {
+        if self.sessions[index].transcripts.archive_pending() {
             return Ok(());
         }
         self.save_transcript(index, Instant::now())?;

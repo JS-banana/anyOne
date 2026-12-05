@@ -601,9 +601,13 @@ impl State {
         } else {
             now()?
         };
+        let path_reset = s.row.reset_vendor_on_spawn;
+        if path_reset {
+            self.save_transcript(index, Instant::now())?;
+        }
+        let s = &mut self.sessions[index];
         self.store
             .record_spawn(&s.row.id, state.as_str(), time, pid_unsigned, started)?;
-        let path_reset = s.row.reset_vendor_on_spawn;
         if path_reset {
             s.row.vendor_session_id = None;
             s.row.transcript_path = None;

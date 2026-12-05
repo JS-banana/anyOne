@@ -201,9 +201,12 @@ impl State {
     }
 
     pub(super) fn bind_vendor(&mut self, index: usize, found: VendorSession) -> Result<(), Error> {
-        let s = &mut self.sessions[index];
         let path = found.transcript_path.as_deref().map(db_path).transpose()?;
-        let path_changed = s.row.transcript_path.as_deref() != path;
+        let path_changed = self.sessions[index].row.transcript_path.as_deref() != path;
+        if path_changed {
+            self.save_transcript(index, Instant::now())?;
+        }
+        let s = &mut self.sessions[index];
         if s.row.vendor_session_id.as_deref() != Some(&found.id) || path_changed {
             self.store
                 .bind_vendor_session(&s.row.id, Some(&found.id), path)?;

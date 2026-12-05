@@ -1,5 +1,6 @@
 use super::open_transcript;
 use std::{
+    fs,
     io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom},
     ops::ControlFlow,
     os::unix::fs::MetadataExt,
@@ -67,6 +68,18 @@ impl Lines {
             inode,
             offset: self.complete_offset,
         })
+    }
+
+    /// Check a restored cursor without opening an unchanged file.
+    pub(crate) fn needs_read(&self, path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        meta.is_file()
+            && match self.identity {
+                Some(identity) => identity != (meta.dev(), meta.ino()) || meta.len() != self.offset,
+                None => meta.len() > 0,
+            }
     }
 
     pub(crate) fn read<B>(
