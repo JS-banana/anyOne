@@ -3,6 +3,7 @@ mod launch;
 mod socket;
 pub(super) use socket::{FIRST_INPUT_REQUEST, Socket};
 
+use crate::observe;
 use anyoned::protocol::{self, ErrorCode, Message, Request};
 use std::{
     io::{self, Read, Write},
@@ -15,10 +16,23 @@ const RETRY_SLICE: Duration = Duration::from_millis(20);
 
 #[derive(Debug)]
 pub(super) enum Handshake {
-    Ready(UnixStream),
+    Ready(UnixStream, DaemonVersion),
     Absent,
     Replace(libc::pid_t),
     Incompatible,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DaemonProcess {
+    pub pid: libc::pid_t,
+    pub started_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum DaemonVersion {
+    #[default]
+    Current,
+    Outdated(Option<DaemonProcess>),
 }
 
 pub(super) fn connect_existing(home: &Path, stopping: impl Fn() -> bool) -> io::Result<Handshake> {
@@ -28,15 +42,8 @@ pub(super) fn connect_existing(home: &Path, stopping: impl Fn() -> bool) -> io::
     };
     attempt.check_stopping()?;
     match UnixStream::connect(home.join("run/anyoned.sock")) {
-        Ok(socket) => handshake(socket, &attempt, false),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            Ok(Handshake::Absent)
-        }
+        Ok(socket) => handshake(socket, &attempt, None, false),
+        Err(error) if absent(&error) => Ok(Handshake::Absent),
         Err(error) => Err(error),
     }
 }
@@ -44,6 +51,7 @@ pub(super) fn connect_existing(home: &Path, stopping: impl Fn() -> bool) -> io::
 pub(super) fn connect(
     home: &Path,
     executable: Option<&Path>,
+    launch_if_absent: bool,
     stopping: impl Fn() -> bool,
 ) -> io::Result<Handshake> {
     let path = home.join("run/anyoned.sock");
@@ -52,11 +60,22 @@ pub(super) fn connect(
         stopping: &stopping,
     };
     let mut child: Option<launch::Child> = None;
+    let expected = executable.map(|binary| anyoned::executable_version(Some(binary)));
     loop {
         attempt.slice()?;
-        let binary = match UnixStream::connect(&path)
-            .and_then(|socket| handshake(socket, &attempt, executable.is_some()))
-        {
+        let state = match UnixStream::connect(&path) {
+            Ok(socket) => handshake(
+                socket,
+                &attempt,
+                expected.as_deref(),
+                launch_if_absent && executable.is_some(),
+            ),
+            Err(error) if !launch_if_absent && child.is_none() && absent(&error) => {
+                Ok(Handshake::Absent)
+            }
+            Err(error) => Err(error),
+        };
+        let binary = match state {
             Ok(Handshake::Replace(pid)) if child.is_none() => {
                 let binary = executable.ok_or_else(invalid_handshake)?;
                 wait_for_exit(pid, &attempt)?;
@@ -67,7 +86,7 @@ pub(super) fn connect(
                 attempt.check_stopping()?;
                 return Ok(state);
             }
-            Err(error) if retry_start(&error) => {
+            Err(error) if (launch_if_absent || child.is_some()) && retry_start(&error) => {
                 // Our child may have lost anyoned.lock to a concurrent launch.
                 // Try the endpoint before treating that child's exit as failure.
                 if child.as_mut().is_some_and(|child| !child.running()) {
@@ -109,6 +128,13 @@ fn wait_for_exit(pid: libc::pid_t, attempt: &Attempt<'_>) -> io::Result<()> {
     }
 }
 
+fn absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
+}
+
 fn retry_start(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -125,7 +151,8 @@ fn retry_start(error: &io::Error) -> bool {
 fn handshake(
     mut stream: UnixStream,
     attempt: &Attempt<'_>,
-    replace: bool,
+    expected: Option<&str>,
+    replace_incompatible: bool,
 ) -> io::Result<Handshake> {
     prepare(&stream)?;
     // Install once while the connection is live. In particular, keep reading
@@ -141,40 +168,90 @@ fn handshake(
         },
         attempt,
     )?;
-    match reply {
-        Message::Hello {
-            request_id: 1,
-            protocol: protocol::VERSION,
-            ..
-        } => {
-            stream.set_read_timeout(None)?;
-            stream.set_write_timeout(None)?;
-            stream.set_nonblocking(true)?;
-            Ok(Handshake::Ready(stream))
+    let Message::Hello {
+        request_id: 1,
+        protocol,
+        daemon_version,
+        pid,
+        alive_sessions,
+    } = reply
+    else {
+        return Err(invalid_handshake());
+    };
+    let compatible = protocol == protocol::VERSION;
+    let outdated = compatible && expected.is_some_and(|expected| expected != daemon_version);
+    if alive_sessions == 0 && (outdated || (!compatible && replace_incompatible)) {
+        if pid <= 1 || (outdated && peer_pid(&stream)? != pid) {
+            return Err(invalid_handshake());
         }
-        Message::Hello {
-            request_id: 1,
-            alive_sessions: 0,
-            pid,
-            ..
-        } if replace => {
-            if pid <= 1 {
-                return Err(invalid_handshake());
-            }
-            match round_trip(&mut stream, Request::Shutdown { request_id: 2 }, attempt)? {
-                Message::Ok { request_id: 2 } => Ok(Handshake::Replace(pid)),
-                // A compatible old client may have started a session since hello.
-                Message::Error {
-                    request_id: 2,
-                    code: ErrorCode::Busy,
-                    ..
-                } => Ok(Handshake::Incompatible),
-                _ => Err(invalid_handshake()),
-            }
+        match round_trip(&mut stream, Request::Shutdown { request_id: 2 }, attempt)? {
+            Message::Ok { request_id: 2 } => return Ok(Handshake::Replace(pid)),
+            // Another compatible client may have started a session since hello.
+            Message::Error {
+                request_id: 2,
+                code: ErrorCode::Busy,
+                ..
+            } => (),
+            _ => return Err(invalid_handshake()),
         }
-        Message::Hello { request_id: 1, .. } => Ok(Handshake::Incompatible),
-        _ => Err(invalid_handshake()),
     }
+    if !compatible {
+        return Ok(Handshake::Incompatible);
+    }
+
+    let version = if outdated {
+        DaemonVersion::Outdated(peer_process(&stream, pid))
+    } else {
+        DaemonVersion::Current
+    };
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(None)?;
+    stream.set_nonblocking(true)?;
+    Ok(Handshake::Ready(stream, version))
+}
+
+fn peer_process(stream: &UnixStream, pid: libc::pid_t) -> Option<DaemonProcess> {
+    if peer_pid(stream).ok()? != pid {
+        return None;
+    }
+    let started_at = observe::start_time(pid).ok()??;
+    // No events can arrive before the first session request. Make sure the
+    // peer was still connected while we read its start time, ruling out a PID
+    // reused between hello and the process lookup.
+    let mut byte = 0u8;
+    // SAFETY: the connected fd is live and the one-byte output is writable.
+    let n = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            std::ptr::from_mut(&mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    (n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock)
+        .then_some(DaemonProcess { pid, started_at })
+}
+
+fn peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
+    let mut pid: libc::pid_t = 0;
+    let mut len = size_of_val(&pid) as libc::socklen_t;
+    // SAFETY: getsockopt writes a pid_t to the provided buffer and updates len.
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            std::ptr::from_mut(&mut pid).cast(),
+            &mut len,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != size_of_val(&pid) || pid <= 1 {
+        return Err(invalid_handshake());
+    }
+    Ok(pid)
 }
 
 fn invalid_handshake() -> io::Error {

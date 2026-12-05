@@ -23,6 +23,7 @@ pub(super) struct Inventory {
     pub listing: bool,
     pub known: bool,
     pub incompatible: bool,
+    pub daemon_version: io::DaemonVersion,
     pub due: Option<Instant>,
     retry_delay: Duration,
     ending: HashSet<Uuid>,
@@ -100,7 +101,17 @@ impl State {
 
     pub(super) fn remote_event(&mut self, event: io::RemoteEvent) {
         match event {
+            io::RemoteEvent::DaemonVersion(version) => {
+                if self.inventory.daemon_version != version {
+                    self.inventory.daemon_version = version;
+                    self.push.pending = true;
+                }
+            }
             io::RemoteEvent::Disconnected => {
+                if self.inventory.daemon_version != io::DaemonVersion::Current {
+                    self.inventory.daemon_version = io::DaemonVersion::Current;
+                    self.push.pending = true;
+                }
                 self.inventory.known = false;
                 self.schedule_list();
                 (self.events)(Event::DaemonDisconnected);

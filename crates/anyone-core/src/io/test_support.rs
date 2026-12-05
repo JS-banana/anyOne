@@ -220,50 +220,17 @@ pub(crate) fn recv(socket: &mut UnixStream) -> std::io::Result<Message> {
 fn concurrent_cold_spawns_share_the_daemon_that_wins_the_lock() {
     use super::Spawn;
     use anyoned::protocol::{Size, Uuid};
-    use std::{
-        fs,
-        os::unix::fs::{PermissionsExt, symlink},
-        sync::Barrier,
-    };
+    use std::{fs, os::unix::net::UnixListener};
 
     let daemon = RealDaemon::new();
     let home = daemon.home();
-    symlink(&daemon.binary.path, home.join("real-anyoned")).unwrap();
-    // Ensure both runtimes actually launch. Start the second binary only
-    // after the first binds, so the loser exits with a reachable winner.
-    let [first, second] = [
-        ("first", ":", r#"[ -f "$ANYONE_HOME/second-attempt" ]"#),
-        (
-            "second",
-            r#": > "$ANYONE_HOME/second-attempt""#,
-            r#"[ -S "$ANYONE_HOME/run/anyoned.sock" ]"#,
-        ),
-    ]
-    .map(|(name, announce, ready)| {
-        let path = home.join(name);
-        fs::write(
-            &path,
-            format!(
-                r#"#!/bin/sh
-{announce}
-i=0
-while ! {ready}; do
-    i=$((i + 1))
-    [ "$i" -lt 200 ] || exit 2
-    /bin/sleep .01
-done
-exec "$ANYONE_HOME/real-anyoned"
-"#
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        Runtime::start(Box::new(|_, _| {}), Some(path), Some(home.into())).unwrap()
-    });
-    assert!(!home.join("run/anyoned.sock").exists());
-    let ready = Barrier::new(3);
+    let [first, second] = [(); 2].map(|()| daemon.runtime(Box::new(|_, _| {})));
+    // Both clients start the real binary after losing the fake endpoint
+    // during hello. The loser of the lock race must use the winner's socket.
+    fs::create_dir(home.join("run")).unwrap();
+    let path = home.join("run/anyoned.sock");
+    let listener = UnixListener::bind(&path).unwrap();
     let spawn = |runtime: &Runtime| {
-        ready.wait();
         runtime
             .spawn(Spawn {
                 argv: vec!["/usr/bin/true".into()],
@@ -281,7 +248,20 @@ exec "$ANYONE_HOME/real-anyoned"
     let uuids = thread::scope(|scope| {
         let a = scope.spawn(|| spawn(&first));
         let b = scope.spawn(|| spawn(&second));
-        ready.wait();
+        let sockets = [(); 2].map(|()| {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut header = [0; 4];
+            socket.read_exact(&mut header).unwrap();
+            let mut payload = vec![0; protocol::frame_len(header).unwrap()];
+            socket.read_exact(&mut payload).unwrap();
+            socket
+        });
+        fs::remove_file(path).unwrap();
+        drop(listener);
+        drop(sockets);
         [a.join().unwrap(), b.join().unwrap()].map(|uuid| Uuid::new(uuid).unwrap())
     });
     let log = home.join("run/anyoned.start.log");

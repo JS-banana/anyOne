@@ -21,6 +21,7 @@ use crate::{
     },
 };
 use anyoned::protocol::{ErrorCode, Message, Request, Size, Uuid};
+pub(crate) use daemon::DaemonVersion;
 use daemon::{FIRST_INPUT_REQUEST, Handshake, Socket};
 #[cfg(test)]
 pub(crate) use runtime::TerminalNotification;
@@ -203,8 +204,9 @@ impl<'a> Driver<'a> {
     fn connect(&mut self, home: &Path, launch: bool) -> Result<bool, Error> {
         if self.socket.is_none() {
             let stopping = || self.shared.inbox.lock().unwrap().stopping;
-            let handshake = if launch {
-                daemon::connect(home, self.executable.as_deref(), stopping)
+            let handshake = if launch || (self.remote_event.is_some() && self.executable.is_some())
+            {
+                daemon::connect(home, self.executable.as_deref(), launch, stopping)
             } else {
                 daemon::connect_existing(home, stopping)
             }
@@ -216,9 +218,10 @@ impl<'a> Driver<'a> {
                 }
             })?;
             match handshake {
-                Handshake::Ready(stream) => {
+                Handshake::Ready(stream, version) => {
                     self.socket =
                         Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
+                    self.report_remote(RemoteEvent::DaemonVersion(version));
                 }
                 Handshake::Absent => return Ok(false),
                 Handshake::Incompatible => return Err(Error::DaemonIncompatible),

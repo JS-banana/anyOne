@@ -40,13 +40,37 @@ fn receive(socket: &mut UnixStream) -> Request {
 
 #[test]
 fn hello_selects_compatible_replace_or_incompatible() {
-    for (version, alive, busy) in [
-        (protocol::VERSION, 1, false),
-        (protocol::VERSION + 1, 0, false),
-        (protocol::VERSION + 1, 0, true),
-        (protocol::VERSION + 1, 1, false),
+    const CURRENT: &str = "0.1.0+exe.1.2.3.4";
+    use DaemonVersion::{Current, Outdated};
+    let pid = std::process::id() as i32;
+    let process = Some(DaemonProcess {
+        pid,
+        started_at: observe::start_time(pid).unwrap().unwrap(),
+    });
+    let v1 = protocol::VERSION;
+    let v2 = v1 + 1;
+    for (version, build, expected, alive, shutdown, result) in [
+        (v1, CURRENT, Some(CURRENT), 0, None, Some(Current)),
+        (v1, "other", Some(CURRENT), 0, Some(false), None),
+        (v1, "other", Some(CURRENT), 1, None, Some(Outdated(process))),
+        (
+            v1,
+            "other",
+            Some(CURRENT),
+            0,
+            Some(true),
+            Some(Outdated(process)),
+        ),
+        (v1, "0.1.0", Some(CURRENT), 1, None, Some(Outdated(process))),
+        (v1, "other", None, 0, None, Some(Current)),
+        (v2, "other", Some(CURRENT), 0, Some(false), None),
+        (v2, "other", Some(CURRENT), 0, Some(true), None),
+        (v2, "other", Some(CURRENT), 1, None, None),
     ] {
-        let (client, mut peer) = UnixStream::pair().unwrap();
+        let home = temp();
+        let listener = listener(home.path());
+        let client = UnixStream::connect(home.path().join("run/anyoned.sock")).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let worker = std::thread::spawn(move || {
             let Request::Hello {
@@ -62,8 +86,8 @@ fn hello_selects_compatible_replace_or_incompatible() {
             let reply = Message::Hello {
                 request_id,
                 protocol: version,
-                daemon_version: "different build".into(),
-                pid: 42,
+                daemon_version: build.into(),
+                pid,
                 alive_sessions: alive,
             }
             .encode()
@@ -72,7 +96,7 @@ fn hello_selects_compatible_replace_or_incompatible() {
             for chunk in reply.chunks(3) {
                 peer.write_all(chunk).unwrap();
             }
-            if version != protocol::VERSION && alive == 0 {
+            if let Some(busy) = shutdown {
                 let Request::Shutdown { request_id } = receive(&mut peer) else {
                     panic!("old daemon without sessions must be asked to shut down");
                 };
@@ -95,14 +119,17 @@ fn hello_selects_compatible_replace_or_incompatible() {
             deadline: Instant::now() + Duration::from_secs(2),
             stopping: &|| false,
         };
-        let result = handshake(client, &attempt, true).unwrap();
-        match (version == protocol::VERSION, alive, busy, result) {
-            (true, _, _, Handshake::Ready(socket)) => assert_eq!(
-                (&socket).read(&mut [0]).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            ),
-            (false, 0, false, Handshake::Replace(42)) => (),
-            (false, _, _, Handshake::Incompatible) => (),
+        let handshake = handshake(client, &attempt, expected, expected.is_some()).unwrap();
+        match (result, shutdown, handshake) {
+            (Some(expected), _, Handshake::Ready(socket, actual)) => {
+                assert_eq!(actual, expected);
+                assert_eq!(
+                    (&socket).read(&mut [0]).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
+            (None, Some(false), Handshake::Replace(old_pid)) => assert_eq!(old_pid, pid),
+            (None, _, Handshake::Incompatible) => assert_eq!(version, v2),
             other => panic!("unexpected handshake result: {other:?}"),
         }
         worker.join().unwrap();
@@ -260,7 +287,7 @@ fn startup_process_that_exits_is_launched_only_once() {
     let binary = home.path().join("fail");
     fs::write(&binary, "#!/bin/sh\necho deliberate-failure >&2\nexit 19\n").unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    let error = connect(home.path(), Some(&binary), || false).unwrap_err();
+    let error = connect(home.path(), Some(&binary), true, || false).unwrap_err();
     assert!(error.to_string().contains("exited during startup"));
     assert_eq!(
         fs::read_to_string(home.path().join("run/anyoned.start.log")).unwrap(),
@@ -280,14 +307,14 @@ fn bench_daemon_cold_start() {
     let binary = Binary::new();
     let sample = |home: &Path| {
         let start = Instant::now();
-        let result = connect(home, Some(&binary.path), || false);
+        let result = connect(home, Some(&binary.path), true, || false);
         let duration = start.elapsed();
         let (connection, error) = match result {
-            Ok(Handshake::Ready(socket)) => (Some(socket), None),
+            Ok(Handshake::Ready(socket, DaemonVersion::Current)) => (Some(socket), None),
             Ok(state) => panic!("expected a fresh daemon, got {state:?}"),
             Err(error) => {
                 let connection = match connect_existing(home, || false) {
-                    Ok(Handshake::Ready(socket)) => Some(socket),
+                    Ok(Handshake::Ready(socket, _)) => Some(socket),
                     _ => None,
                 };
                 (connection, Some(error))

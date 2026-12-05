@@ -138,6 +138,7 @@ pub(super) type Callback = dyn Fn(u64, Event<'_>) + Send;
 
 #[derive(Clone, Copy)]
 pub(crate) enum RemoteEvent {
+    DaemonVersion(super::DaemonVersion),
     Disconnected,
     ProcessEnded(Uuid),
     WatchFailed(Uuid),

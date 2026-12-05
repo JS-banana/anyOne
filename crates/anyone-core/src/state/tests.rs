@@ -298,6 +298,16 @@ fn accepted(listener: UnixListener, version: u32, alive_sessions: u32) -> UnixSt
 }
 
 fn accepted_pid(listener: UnixListener, version: u32, alive_sessions: u32, pid: i32) -> UnixStream {
+    accepted_version(listener, version, alive_sessions, pid, "fixture".into())
+}
+
+fn accepted_version(
+    listener: UnixListener,
+    version: u32,
+    alive_sessions: u32,
+    pid: i32,
+    daemon_version: String,
+) -> UnixStream {
     let (mut conn, _) = listener.accept().unwrap();
     conn.set_read_timeout(Some(WAIT)).unwrap();
     conn.set_write_timeout(Some(WAIT)).unwrap();
@@ -309,7 +319,7 @@ fn accepted_pid(listener: UnixListener, version: u32, alive_sessions: u32, pid: 
         Wire::Hello {
             request_id,
             protocol: version,
-            daemon_version: "fixture".into(),
+            daemon_version,
             pid,
             alive_sessions,
         },

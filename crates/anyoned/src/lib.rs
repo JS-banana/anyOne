@@ -6,6 +6,9 @@ pub mod pty;
 pub mod ring;
 pub mod server;
 
+mod version;
+pub use version::executable_version;
+
 #[cfg(test)]
 #[path = "../tests/support/close_fixture.rs"]
 mod close_fixture;
