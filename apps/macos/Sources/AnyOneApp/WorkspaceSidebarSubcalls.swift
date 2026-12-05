@@ -53,12 +53,13 @@ struct WorkspaceSidebarSubcalls: View {
   private func summaryLabel(
     _ summary: WorkspacePresentation.SubcallSummary, expanded: Bool?
   ) -> some View {
-    HStack(spacing: 5) {
+    HStack(alignment: .firstTextBaseline, spacing: 5) {
       Text(summary.text)
-        .lineLimit(1)
+        .lineLimit(2)
+        .multilineTextAlignment(.leading)
         .fontWidth(.condensed)
         .minimumScaleFactor(0.9)
-        .truncationMode(.middle)
+        .truncationMode(.tail)
         .frame(maxWidth: .infinity, alignment: .leading)
       if let expanded {
         Image(systemName: expanded ? "chevron.down" : "chevron.right")
