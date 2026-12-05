@@ -277,6 +277,7 @@ impl Usage {
             Record::CodexOutput => {
                 if !self.codex.first_output_seen {
                     self.codex.first_output_seen = true;
+                    self.codex.usage_record_seen = false;
                     self.codex.start = self.codex.latest_input;
                 }
             }

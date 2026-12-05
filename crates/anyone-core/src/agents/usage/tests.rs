@@ -164,3 +164,32 @@ fn speed_keeps_five_positive_duration_samples_and_weights_by_time() {
     assert_eq!(speed.samples.len(), 5);
     assert!((speed.rate() - (1000.0 / 15.0)).abs() < 0.00001);
 }
+
+#[test]
+fn codex_zero_count_is_a_timing_anchor_without_replacing_metrics() {
+    let mut usage = Usage::default();
+    read(
+        &mut usage,
+        AgentKind::Codex,
+        r#"
+{"type":"turn_context","timestamp":"2026-12-05T00:00:00Z","payload":{"model":"first"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant"}}
+{"type":"token_usage_record","payload":{"usage":{"input_tokens":10,"output_tokens":400}}}
+{"type":"event_msg","timestamp":"2026-12-05T00:00:04Z","payload":{"type":"token_count","info":{"last_token_usage":{},"total_token_usage":{"output_tokens":9000}}}}
+"#,
+    );
+    assert_eq!(usage.tokens, Tokens::new(10, 0, 0, 400, 0));
+    assert_eq!(usage.context, 10);
+    assert_eq!(usage.rate(), 0.0);
+    read(
+        &mut usage,
+        AgentKind::Codex,
+        r#"
+{"type":"response_item","timestamp":"2026-12-05T00:00:05Z","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:06Z","payload":{"usage":{"input_tokens":20,"output_tokens":600}}}
+"#,
+    );
+    assert_eq!(usage.tokens, Tokens::new(30, 0, 0, 1000, 0));
+    assert_eq!(usage.context, 20);
+    assert_eq!(usage.rate(), 300.0);
+}

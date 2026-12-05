@@ -242,7 +242,10 @@ fn codex(line: &[u8]) -> Option<Record> {
         ("event_msg", Some("token_count")) => {
             let count = payload.info?;
             let last = count.last_token_usage.normalized();
-            (!last.is_empty()).then(|| Record::CodexCount {
+            if last.is_empty() {
+                return Some(input(None));
+            }
+            Some(Record::CodexCount {
                 at: timestamp(row.timestamp.as_deref()),
                 last,
                 total: count.total_token_usage.normalized(),
