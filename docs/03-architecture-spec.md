@@ -34,7 +34,7 @@ anyoned ── 薄 PTY 宿主（Rust）
 - **`anyoned` 不做这些**：VT 解析、状态判断、SQLite、git、遥测。这样它的协议很少需要改，App 可以随意重启。
 - **守护进程协议 v1**（2026-12-01 经实现前设计评审定稿，见[评审记录](research/consults/2026-12-01-anyoned-design-review.md)）：
   - **帧**：Unix socket 上的 u32 小端长度 + u8 类型 + 载荷；字符串和字节串是 u32 长度加内容，`uuid` 是定长 36 字节。单帧上限 1MiB，`output` 和 `input` 的数据每帧不超过 64KiB。帧不合法时只断开这个客户端。每个请求带 `request_id`，回复原样带回。
-  - **握手**：`hello{protocol, client_version}` → `hello{protocol, daemon_version, pid, alive_sessions}`。只按协议号判断兼容；协议号不一致时照常回 `hello`，这条连接之后只接受 `shutdown`。`hello` 与 `shutdown` 的帧布局永久冻结。
+  - **握手**：`hello{protocol, client_version}` → `hello{protocol, daemon_version, pid, alive_sessions}`。只按协议号判断兼容；协议号不一致时照常回 `hello`，这条连接之后只接受 `shutdown`。`hello` 与 `shutdown` 的帧布局永久冻结。`daemon_version` 带上守护进程可执行文件的身份（`<版本>+exe.<dev>.<ino>.<size>.<mtime_ns>`，启动时读一次）；App 用它要拉起的那个文件算出期望值，不一致就说明守护进程是旧的：没有存活会话时自动 `shutdown` 并换成新的；有存活会话时照常使用，并在左栏提示，用户确认后由 App 断开、核对 pid 与启动时间后发 SIGTERM，等旧守护进程退出再重连，原来的会话按 §6.2 转为休眠（M3-u，05 D-21）。
   - **请求**：`spawn{uuid, argv, cwd, env, size}`（自动以独占方式挂接发起方，回 `spawned{uuid, pid}`）、`attach{uuid, from}`、`detach`、`input{uuid, bytes}`、`resize`、`restore{uuid, at, bytes}`（≤ 32KiB，只保存不解析）、`close`、`list`、`shutdown`（只在没有存活会话时执行）。成功统一回 `ok`（另有专门回复的除外；`input` 成功不回复），失败回 `error{code}`，`code` 是固定枚举。M2 不需要 `signal` 请求，以后有调用方再加。
   - **事件**：`attached{pid, size, start, end, truncated, restore, exit}`、`output{uuid, offset, bytes}`、`input_flushed{uuid, bytes}`（写进 PTY 后按轮合并，供核心维持 8MiB 输入背压）、`lagged{uuid, at}`、`detached{uuid}`、`exit{uuid, Code|Signal|Unknown}`、`sessions{…}`（包括根进程已退出、但还没被 `close` 的会话）。
   - **回放**：环里的位置用会话内单调递增的 u64 偏移表示（`head` 是最早仍在环里的字节，`tail` 是下一个写入位置）。`attach{from}`：`from` 仍在环里时从 `from` 原样回放，不发恢复字节；`from < head`（已被覆盖）时先给出恢复字节，再从 `head` 回放，并标记 `truncated`，客户端要用新的 VT 来接。`attached.end` 是挂接时的 `tail`，客户端到达它之前都处于"历史回放"状态。
@@ -285,7 +285,8 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - `sessions`（id、project_id、cwd、agent_kind、profile_id、vendor_session_id、transcript_path、title、title_is_manual、state、last_exit_code、created_at、last_active_at、archived_at）
   - 2026-12-02 评审补充：`launch_profiles` 加 `option_as_alt`（05 D-17）；`sessions` 加 `unread`、`closing`（"正在关闭"的意图）、`pid` 与 `pid_started_at`（进程指纹），以及创建时的 `model`、`effort`、启动参数快照——改动或删除预设不影响已有会话的显示和恢复，`profile_id` 用 `ON DELETE SET NULL`。
 - **连接**：只在 `state` 线程上用一个连接；WAL、`synchronous=NORMAL`、`foreign_keys=ON`、`busy_timeout`。链接系统自带的 SQLite（不编译进来）。版本用 `PRAGMA user_version`，每一版的迁移在一个事务里完成；库的版本比 App 新时拒绝写入。默认预设只预置一次（在库里记下已预置），用户删改后不会被重新灌入。只有结构性的变化（新建、关闭、绑定厂商 ID、改名、退出）立即提交；状态变化合并后提交，不为持续输出反复写盘。库损坏时把原文件改名保留，重建空库，再按上面的对账规则从守护进程收编。
-- M3 增加：转录读取位置（`transcript_inode`、`transcript_offset`）、token 列和配额表。
+- M3 增加：转录读取游标表 `transcript_cursors`（每个会话的每个转录文件一行：`dev`、`inode`、`offset`、去重键，以及该文件计入的 `input`、`cache_read`、`cache_write`、`output`、`reasoning`；游标与计数在同一个事务里提交，文件身份变化时清零重算）；`sessions` 加 `observed_model`、`context_tokens`（M3-c）；配额表（M3-d）。
+- **用量的口径**（M3-c，05 D-22）：会话的 token 是它所有转录文件之和（claude 包括 `<sid>/subagents/` 下的子代理文件）；上下文大小取主转录最近一次响应的 `input + cache_read + cache_write`；输出速度是最近 5 次输出 ≥ 200 tokens 的响应的 `Σoutput / Σ耗时`，耗时从请求开始算到响应写完（含首 token 延迟），只在内存里。读取只在绑定、启动水合、会话运行中或等你处理时每 2 秒、状态切换时进行，每个文件每次 ≤ 512KB、每轮合计 ≤ 2MB。
 - 对话正文以各家的转录文件为准，anyOne 只存索引。
 
 ---
@@ -355,6 +356,12 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - **codex 配额与 token**：rollout 里 `type: event_msg` 的 `token_count` 事件带 `info.total_token_usage`（`input_tokens`、`cached_input_tokens`、`output_tokens`、`reasoning_output_tokens`、`total_tokens`）和 `rate_limits`（`primary`、`secondary` 各含 `used_percent`、`window_minutes`、`resets_at`，另有 `plan_type`）。实测用户当前套餐的 `primary.window_minutes = 10080`（7 天）、`secondary` 为空，所以**按 `window_minutes` 归到 5 小时或 7 天窗口**，不能假定 primary 是 5 小时。
   - **token 来源**：claude 转录里助手消息的 `message.usage`（`input_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens`、`output_tokens`）与 `message.model`；pi 会话文件的 `usage`（`input`、`output`、`cacheRead`、`cacheWrite`、`reasoning`、`totalTokens`、`cost.total`）；agy 转录按步记录 model 和 token（S2）。
   - **一次性调用的写法**（`--help`）：`codex exec`（别名 `e`；`exec-server` 是另一个子命令）；claude、agy、pi 都是 `-p`/`--print`；pi 的入口 `~/.pi/agent/bin/pi` 是 sh 启动脚本，最终 exec 成 `node …/node_modules/.bin/pi`。
+- **2026-12-05 转录用量实测（M3-c，只读本机转录，只看键名与数字；claude 2.1.337、codex 0.174.0、pi 1.8.0、agy 1.5.24）**：
+  - **claude**：`assistant` 行的 `message.usage` 是**每次请求自身**的值；一次响应的每个内容块各写一行、每行重复整份 usage（6419 个多行响应里 `output_tokens` 全部一致），**按 `message.id` 只计一次**，直接累加会高估约 2.5 倍；`message.model == "<synthetic>"` 的错误行排除；模型逐行取（会话中途会切换）。`api-request` 行在请求开始时落盘，其 `id` 等于 assistant 行的 `requestRef`，用来算耗时。子代理写在 `<sid>/subagents/agent-*.jsonl`；`/compact` 与恢复都追加到同一文件；退出时才写的 `cost-state` 不能当实时来源。单行可达 1.2MB。
+  - **codex**：`token_count.info.total_token_usage` 是累计值（`input_tokens` 已含缓存、`output_tokens` 已含推理），压缩后会紧跟一条 `last_token_usage` 全 0 的记录；0.174 起另有顶层 `token_usage_record`（单次响应，含 `model`）。模型取每轮的 `turn_context.payload.model`，`session_meta` 里没有模型。单行可达 8MB、单文件可达 126MB；约 7 天前的 rollout 会被原地压缩成 `.jsonl.zst`。
+  - **pi**：assistant 消息的 `message.usage`（`input`、`output`、`cacheRead`、`cacheWrite`、`reasoning`、`cost.total`）每次响应一行，`output` 已含推理；`message.durationMs` 给出耗时；模型逐条取（会中途切换）。
+  - **agy**：只有 `PLANNER_RESPONSE` 步带 `input_tokens`、`cache_read_tokens`、`output_tokens` 与 `model`（带档位后缀，会中途交替）；`created_at` 只到秒；`status == ERROR` 的步可能带异常的 `output_tokens = 262144`，要排除；`chunks/` 下是跨行切开的分片，不能解析。
+  - 四家算出的都是端到端速度（含首 token 延迟），短输出会被显著低估。未验证：codex 恢复已压缩成 `.zst` 的旧会话时的行为；agy 会话进行中是否原地重写转录。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。
