@@ -28,7 +28,6 @@ struct File {
     lines: Lines,
     usage: Usage,
     dirty: bool,
-    reset: bool,
     #[cfg(test)]
     reads: usize,
 }
@@ -37,7 +36,6 @@ impl File {
     fn restore(kind: AgentKind, saved: SavedCursor) -> Self {
         let mut usage = Usage::default();
         usage.tokens = saved.tokens;
-        usage.pi_ids = saved.pi_ids;
         if let Some(key) = saved.dedupe_key {
             usage.restore_key(kind, key);
         }
@@ -398,8 +396,6 @@ impl State {
                 position: file.lines.position()?,
                 tokens: file.usage.tokens,
                 dedupe_key: file.usage.key(),
-                reset: file.reset,
-                pi_ids: &file.usage.new_pi_ids,
             })
         });
         t.save_at = Some(now + SAVE_INTERVAL);
@@ -411,8 +407,6 @@ impl State {
         )?;
         for file in t.files.values_mut() {
             file.dirty = false;
-            file.reset = false;
-            file.usage.new_pi_ids.clear();
         }
         t.metadata_dirty = false;
         t.saved_at = Some(now);
@@ -490,6 +484,7 @@ impl Transcripts {
             {
                 file.reads += 1;
             }
+            let mut reset = false;
             let batch = file.lines.read::<()>(
                 Path::new(&path),
                 remaining.min(FILE_BYTES),
@@ -499,7 +494,7 @@ impl Transcripts {
                     match event {
                         LineEvent::Reset => {
                             file.usage = Usage::default();
-                            file.reset = true;
+                            reset = true;
                         }
                         LineEvent::Line(line) => file.usage.observe(kind, line, primary),
                     }
@@ -507,7 +502,7 @@ impl Transcripts {
                 },
             );
             changed |= tokens != file.usage.tokens || (primary && rate != file.usage.rate());
-            file.dirty |= file.reset || was != file.lines.position();
+            file.dirty |= reset || was != file.lines.position();
             remaining -= batch.read;
             if batch.more && pass.mode != Mode::Poll {
                 pass.again.push_back(path);

@@ -6,9 +6,9 @@ mod tests;
 
 use super::AgentKind;
 use records::{Record, parse};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
-const RECENT_CLAUDE: usize = 64;
+const RECENT_RESPONSES: usize = 64;
 const MIN_OUTPUT: u64 = 200;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -66,8 +66,7 @@ pub(crate) struct Usage {
     speed: Speed,
     claude: Claude,
     codex: Codex,
-    pub(crate) pi_ids: HashSet<String>,
-    pub(crate) new_pi_ids: Vec<String>,
+    pi_ids: VecDeque<String>,
     agy: Agy,
 }
 
@@ -135,7 +134,7 @@ struct ClaudeResponse {
 
 impl Claude {
     fn remember(&mut self, key: String, time: i64, request: bool) {
-        if self.anchors.len() == RECENT_CLAUDE {
+        if self.anchors.len() == RECENT_RESPONSES {
             self.anchors.pop_front();
         }
         self.anchors.push_back((key, time, request));
@@ -181,6 +180,7 @@ impl Usage {
                 id: key,
                 timing: None,
             }),
+            AgentKind::Pi => self.pi_ids.push_back(key),
             AgentKind::Agy => self.agy.step = key.parse().ok(),
             _ => (),
         }
@@ -191,6 +191,7 @@ impl Usage {
             .responses
             .back()
             .map(|r| r.id.clone())
+            .or_else(|| self.pi_ids.back().cloned())
             .or_else(|| self.agy.step.map(|step| step.to_string()))
     }
 
@@ -242,7 +243,7 @@ impl Usage {
                             response.timing
                         } else {
                             self.tokens = self.tokens.plus(usage);
-                            if self.claude.responses.len() == RECENT_CLAUDE {
+                            if self.claude.responses.len() == RECENT_RESPONSES {
                                 self.claude.responses.pop_front();
                             }
                             let timing = if primary {
@@ -308,10 +309,13 @@ impl Usage {
                 self.model(model);
                 if let Some(usage) = usage {
                     if let Some(id) = id {
-                        if !self.pi_ids.insert(id.clone()) {
+                        if self.pi_ids.contains(&id) {
                             return;
                         }
-                        self.new_pi_ids.push(id);
+                        if self.pi_ids.len() == RECENT_RESPONSES {
+                            self.pi_ids.pop_front();
+                        }
+                        self.pi_ids.push_back(id);
                     }
                     self.tokens = self.tokens.plus(usage);
                     self.context = usage.context();

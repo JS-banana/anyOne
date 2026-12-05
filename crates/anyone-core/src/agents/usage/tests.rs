@@ -193,3 +193,22 @@ fn codex_zero_count_is_a_timing_anchor_without_replacing_metrics() {
     assert_eq!(usage.context, 20);
     assert_eq!(usage.rate(), 300.0);
 }
+
+#[test]
+fn pi_retains_only_the_most_recent_sixty_four_response_ids() {
+    let mut usage = Usage::default();
+    let response = |id| {
+        format!(
+            r#"{{"type":"message","message":{{"role":"assistant","responseId":"{id}","usage":{{"output":200}}}}}}"#
+        )
+    };
+    for id in 0..65 {
+        read(&mut usage, AgentKind::Pi, &response(id));
+    }
+    assert_eq!(usage.pi_ids.len(), 64);
+    assert_eq!(usage.key().as_deref(), Some("64"));
+    read(&mut usage, AgentKind::Pi, &response(1));
+    assert_eq!(usage.tokens.output, 65 * 200);
+    read(&mut usage, AgentKind::Pi, &response(0));
+    assert_eq!(usage.tokens.output, 66 * 200);
+}

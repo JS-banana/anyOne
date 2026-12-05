@@ -634,8 +634,7 @@ fn commits_all_cursor_values_atomically_and_cascades_on_session_delete() {
         .insert_session(&new_session(project, SessionLaunch::Profile(4)))
         .unwrap();
     let id = row.id.as_str();
-    let pi_ids = ["response".to_owned()];
-    let cursor = |path, offset, output, ids| CursorWrite {
+    let cursor = |path, offset, output| CursorWrite {
         path,
         position: Position {
             dev: 1,
@@ -646,27 +645,26 @@ fn commits_all_cursor_values_atomically_and_cascades_on_session_delete() {
             output,
             ..Tokens::default()
         },
-        dedupe_key: None,
-        reset: false,
-        pi_ids: ids,
+        dedupe_key: Some(format!("response-{offset}")),
     };
     store
-        .save_transcripts(
-            id,
-            Some("original"),
-            Some(1),
-            [cursor("a", 50, 600, &pi_ids)],
+        .save_transcripts(id, Some("original"), Some(1), [cursor("a", 50, 600)])
+        .unwrap();
+    // Force the second upsert to fail, after changing the first cursor and session fields.
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER fail_cursor BEFORE INSERT ON transcript_cursors WHEN new.path = 'a'
+         BEGIN SELECT RAISE(ABORT, 'test rollback'); END;",
         )
         .unwrap();
-    // A duplicate response id forces the second cursor write to fail, after
-    // the first cursor and the session-level fields have already been updated.
     assert!(
         store
             .save_transcripts(
                 id,
                 Some("failed"),
                 Some(2),
-                [cursor("b", 80, 500, &[]), cursor("a", 90, 800, &pi_ids)]
+                [cursor("b", 80, 500), cursor("a", 90, 800)],
             )
             .is_err()
     );
@@ -680,17 +678,16 @@ fn commits_all_cursor_values_atomically_and_cascades_on_session_delete() {
     assert_eq!(files.len(), 1);
     assert_eq!(files["a"].position.offset, 50);
     assert_eq!(files["a"].tokens.output, 600);
+    assert_eq!(files["a"].dedupe_key.as_deref(), Some("response-50"));
     store
         .conn
         .execute("DELETE FROM sessions WHERE id = ?1", [id])
         .unwrap();
-    for table in ["transcript_cursors", "transcript_pi_responses"] {
-        let count: u64 = store
-            .conn
-            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap() as u64;
-        assert_eq!(count, 0);
-    }
+    let count: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM transcript_cursors", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
 }

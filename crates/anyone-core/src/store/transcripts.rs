@@ -1,13 +1,12 @@
 use super::{Error, Store, require_record};
 use crate::agents::{lines::Position, usage::Tokens};
 use rusqlite::{Row, Transaction, params};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 pub(crate) struct SavedCursor {
     pub position: Position,
     pub tokens: Tokens,
     pub dedupe_key: Option<String>,
-    pub pi_ids: HashSet<String>,
 }
 
 pub(crate) struct CursorWrite<'a> {
@@ -15,8 +14,6 @@ pub(crate) struct CursorWrite<'a> {
     pub position: Position,
     pub tokens: Tokens,
     pub dedupe_key: Option<String>,
-    pub reset: bool,
-    pub pi_ids: &'a [String],
 }
 
 pub(super) fn load(
@@ -48,24 +45,8 @@ pub(super) fn load(
                     output: unsigned(row, 9)?,
                     reasoning: unsigned(row, 10)?,
                 },
-                pi_ids: HashSet::new(),
             },
         );
-    }
-    let mut query = tx.prepare(
-        "SELECT session_id, path, response_id
-         FROM transcript_pi_responses JOIN sessions ON sessions.id = session_id
-         WHERE archived_at IS NULL",
-    )?;
-    let mut rows = query.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let path: String = row.get(1)?;
-        let cursor = saved
-            .get_mut(&id)
-            .and_then(|files| files.get_mut(&path))
-            .ok_or(Error::InvalidData)?;
-        cursor.pi_ids.insert(row.get(2)?);
     }
     Ok(saved)
 }
@@ -101,12 +82,6 @@ impl Store {
                     dedupe_key = excluded.dedupe_key, input = excluded.input, cache_read = excluded.cache_read,
                     cache_write = excluded.cache_write, output = excluded.output, reasoning = excluded.reasoning",
             )?;
-            let mut forget = tx.prepare(
-                "DELETE FROM transcript_pi_responses WHERE session_id = ?1 AND path = ?2",
-            )?;
-            let mut remember = tx.prepare(
-                "INSERT INTO transcript_pi_responses (session_id, path, response_id) VALUES (?1, ?2, ?3)",
-            )?;
             for file in cursors {
                 let t = file.tokens;
                 cursor.execute(params![
@@ -122,12 +97,6 @@ impl Store {
                     t.output as i64,
                     t.reasoning as i64
                 ])?;
-                if file.reset {
-                    forget.execute(params![session, file.path])?;
-                }
-                for response in file.pi_ids {
-                    remember.execute(params![session, file.path, response])?;
-                }
             }
         }
         tx.commit()?;

@@ -15,12 +15,3 @@ CREATE TABLE transcript_cursors (
     reasoning INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session_id, path)
 );
-
--- Pi IDs can recur after an arbitrary number of intervening branched messages.
-CREATE TABLE transcript_pi_responses (
-    session_id TEXT NOT NULL,
-    path TEXT NOT NULL,
-    response_id TEXT NOT NULL,
-    PRIMARY KEY (session_id, path, response_id),
-    FOREIGN KEY (session_id, path) REFERENCES transcript_cursors(session_id, path) ON DELETE CASCADE
-);

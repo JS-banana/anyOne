@@ -345,7 +345,7 @@ fn missing_files_keep_usage_and_replacement_or_truncation_recounts_only_that_fil
 }
 
 #[test]
-fn pi_dedupes_nonadjacent_ids_after_restart_and_ignores_claude_subdirectories() {
+fn pi_restores_last_dedupe_key_and_ignores_claude_subdirectories() {
     let fixture = Fixture::new();
     let mut state = fixture.create(Lifecycle::Ready, 4);
     let path = fixture.path("pi.jsonl");
@@ -358,7 +358,7 @@ fn pi_dedupes_nonadjacent_ids_after_restart_and_ignores_claude_subdirectories() 
     assert_eq!(output(&state, &path), 900);
     assert_eq!(state.sessions[0].transcripts.lists, 0);
     drop(state);
-    append(&path, a);
+    append(&path, b);
     let mut state = fixture.state();
     state.tick_transcripts(Instant::now());
     assert_eq!(output(&state, &path), 900);
