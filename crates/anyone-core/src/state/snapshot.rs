@@ -101,7 +101,7 @@ impl State {
             .map(|s| {
                 let row = &s.row;
                 let lifecycle = s.lifecycle();
-                let tokens = s.transcripts.totals();
+                let tokens = s.token_totals();
                 running_count += usize::from(lifecycle == Lifecycle::Running);
                 SessionSnapshot {
                     uuid: s.uuid,

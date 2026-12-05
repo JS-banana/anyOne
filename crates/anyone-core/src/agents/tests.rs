@@ -45,6 +45,7 @@ fn session(kind: AgentKind, cwd: &Path) -> Session {
         transcript_path: None,
         observed_model: None,
         context_tokens: None,
+        retired_usage: Default::default(),
         title: None,
         title_is_manual: false,
         state: "Dormant".into(),

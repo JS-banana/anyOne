@@ -146,10 +146,10 @@ impl Transcripts {
         }
     }
 
-    pub(super) fn totals(&self) -> Tokens {
-        self.files
-            .values()
-            .fold(Tokens::default(), |sum, file| sum.plus(file.usage.tokens))
+    pub(super) fn retire_counts(&mut self) {
+        for file in self.files.values_mut() {
+            file.usage.tokens = Tokens::default();
+        }
     }
 
     pub(super) fn rate(&self, primary_path: Option<&str>) -> f64 {
@@ -199,6 +199,15 @@ impl Transcripts {
 }
 
 impl Session {
+    pub(super) fn token_totals(&self) -> Tokens {
+        self.transcripts
+            .files
+            .values()
+            .fold(self.row.retired_usage, |sum, file| {
+                sum.plus(file.usage.tokens)
+            })
+    }
+
     fn needs_title(&self) -> bool {
         !self.row.title_is_manual && self.row.title.is_none() && !self.title_scan.is_finished()
     }

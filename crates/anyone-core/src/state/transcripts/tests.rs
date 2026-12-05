@@ -465,7 +465,7 @@ fn binding_fifty_mib_codex_and_six_due_sessions_stays_within_twenty_ms() {
         state
             .sessions
             .iter()
-            .all(|s| s.row.title.is_none() && s.transcripts.totals().output == 550)
+            .all(|s| s.row.title.is_none() && s.token_totals().output == 550)
     );
 }
 
@@ -721,7 +721,7 @@ fn claude_final_pass_enumerates_subagents_created_inside_the_throttle_window() {
         state.tick_transcripts(next);
         assert_eq!(state.sessions[0].transcripts.lists, 2);
         assert_eq!(state.sessions[0].transcripts.files.len(), 70);
-        assert_eq!(state.sessions[0].transcripts.totals().output, 4550);
+        assert_eq!(state.sessions[0].token_totals().output, 4550);
         let id = &state.sessions[0].row.id;
         assert_eq!(
             state.store.load().unwrap().transcripts[id][late.to_str().unwrap()]
@@ -763,11 +763,14 @@ fn replacing_or_clearing_a_binding_saves_old_dirty_usage_before_restart() {
         }
         drop(state);
         let mut state = fixture.state();
+        let stored = state.store.load().unwrap();
         assert_eq!(
-            state.store.load().unwrap().transcripts[&id][old.to_str().unwrap()]
-                .tokens
-                .output,
-            1200
+            stored.transcripts[&id][old.to_str().unwrap()].tokens.output,
+            if replace { 1200 } else { 0 }
+        );
+        assert_eq!(
+            stored.sessions[0].retired_usage.output,
+            if replace { 0 } else { 1200 }
         );
         assert_eq!(
             state.sessions[0].row.transcript_path.as_deref(),
@@ -775,7 +778,7 @@ fn replacing_or_clearing_a_binding_saves_old_dirty_usage_before_restart() {
         );
         state.tick_transcripts(Instant::now());
         assert_eq!(
-            state.sessions[0].transcripts.totals().output,
+            state.sessions[0].token_totals().output,
             if replace { 1500 } else { 1200 }
         );
         assert_eq!(reads(&state, &old), 0);
@@ -849,4 +852,37 @@ fn oversized_codex_tool_output_excludes_one_speed_sample_but_counts_usage() {
     assert!(rounds >= 3);
     assert_eq!(output(&state, &path), 1100);
     assert_eq!(state.sessions[0].transcripts.rate(path.to_str()), 150.0);
+}
+
+#[test]
+fn clearing_binding_preserves_historical_totals_when_the_same_filename_is_recreated() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    let path = fixture.path("same.jsonl");
+    append(&path, claude("old", 120_000));
+    let dir = fixture.path("same/subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let child = dir.join("agent-old.jsonl");
+    append(&child, claude("old-child", 0));
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    let id = state.sessions[0].row.id.clone();
+    assert_eq!(state.sessions[0].token_totals().output, 120_000);
+    assert_eq!(state.sessions[0].token_totals().input, 14);
+    // Retain the renamed file so the replacement necessarily has a different inode.
+    fs::rename(&path, fixture.path("moved.jsonl")).unwrap();
+    state.store.begin_recovery(&id, 2, true).unwrap();
+    state.sessions[0].row.reset_vendor_on_spawn = true;
+    state.mark_spawned(0, std::process::id() as i32).unwrap();
+    assert_eq!(state.sessions[0].token_totals().output, 120_000);
+    append(&path, claude("new", 300));
+    let now = bind(&mut state, &path);
+    state.tick_transcripts(now);
+    assert_eq!(output(&state, &path), 300);
+    assert_eq!(state.sessions[0].token_totals().output, 120_300);
+    drop(state);
+    let state = fixture.state();
+    assert_eq!(state.sessions[0].token_totals().output, 120_300);
+    assert_eq!(state.sessions[0].token_totals().input, 21);
+    assert_eq!(output(&state, &child), 0);
 }

@@ -1,6 +1,6 @@
 use super::{Error, Store, require_record};
 use crate::agents::{lines::Position, usage::Tokens};
-use rusqlite::{Row, Transaction, params};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
 use std::collections::{BTreeMap, HashMap};
 
 pub(crate) struct SavedCursor {
@@ -38,13 +38,7 @@ pub(super) fn load(
                     offset: unsigned(row, 4)?,
                 },
                 dedupe_key: row.get(5)?,
-                tokens: Tokens {
-                    input: unsigned(row, 6)?,
-                    cache_read: unsigned(row, 7)?,
-                    cache_write: unsigned(row, 8)?,
-                    output: unsigned(row, 9)?,
-                    reasoning: unsigned(row, 10)?,
-                },
+                tokens: read_tokens(row, 6)?,
             },
         );
     }
@@ -57,6 +51,53 @@ pub(super) fn nonnegative(column: usize, value: i64) -> rusqlite::Result<u64> {
 
 fn unsigned(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
     nonnegative(column, row.get(column)?)
+}
+
+pub(super) fn read_tokens(row: &Row<'_>, column: usize) -> rusqlite::Result<Tokens> {
+    Ok(Tokens {
+        input: unsigned(row, column)?,
+        cache_read: unsigned(row, column + 1)?,
+        cache_write: unsigned(row, column + 2)?,
+        output: unsigned(row, column + 3)?,
+        reasoning: unsigned(row, column + 4)?,
+    })
+}
+
+pub(super) fn retire_for_spawn(tx: &Transaction<'_>, id: &str) -> Result<Option<Tokens>, Error> {
+    let Some(retired) = tx.query_row(
+        "SELECT retired_input, retired_cache_read, retired_cache_write, retired_output, retired_reasoning
+         FROM sessions WHERE id = ?1 AND reset_vendor_on_spawn",
+        [id], |row| read_tokens(row, 0),
+    ).optional()? else { return Ok(None) };
+    let mut cursors = tx.prepare(
+        "SELECT input, cache_read, cache_write, output, reasoning
+         FROM transcript_cursors WHERE session_id = ?1",
+    )?;
+    let mut rows = cursors.query([id])?;
+    let mut total = retired;
+    while let Some(row) = rows.next()? {
+        total = total.plus(read_tokens(row, 0)?);
+    }
+    tx.execute(
+        "UPDATE sessions SET retired_input = ?2, retired_cache_read = ?3,
+            retired_cache_write = ?4, retired_output = ?5, retired_reasoning = ?6 WHERE id = ?1",
+        params![
+            id,
+            total.input as i64,
+            total.cache_read as i64,
+            total.cache_write as i64,
+            total.output as i64,
+            total.reasoning as i64
+        ],
+    )?;
+    // Keep the positions of any old files still on disk. In particular, an
+    // existing Claude subagent must not contribute its old lines a second time.
+    tx.execute(
+        "UPDATE transcript_cursors SET input = 0, cache_read = 0, cache_write = 0,
+            output = 0, reasoning = 0 WHERE session_id = ?1",
+        [id],
+    )?;
+    Ok(Some(total))
 }
 
 impl Store {

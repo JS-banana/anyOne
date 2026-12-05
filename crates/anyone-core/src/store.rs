@@ -2,6 +2,7 @@
 //! main or PTY I/O thread. The caller owns the in-memory model and schedules writes.
 
 mod transcripts;
+use crate::agents::usage::Tokens;
 pub(crate) use transcripts::{CursorWrite, SavedCursor};
 
 use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
@@ -160,6 +161,7 @@ pub struct Session {
     pub transcript_path: Option<String>,
     pub(crate) observed_model: Option<String>,
     pub(crate) context_tokens: Option<u64>,
+    pub(crate) retired_usage: Tokens,
     pub title: Option<String>,
     pub title_is_manual: bool,
     pub state: String,
@@ -454,6 +456,7 @@ impl Store {
             transcript_path: None,
             observed_model: None,
             context_tokens: None,
+            retired_usage: Tokens::default(),
             title: None,
             title_is_manual: false,
             state: session.status.state.into(),
@@ -531,8 +534,10 @@ impl Store {
         last_active_at: i64,
         pid: u32,
         started_at: Option<i64>,
-    ) -> Result<(), Error> {
-        self.change(
+    ) -> Result<Option<Tokens>, Error> {
+        let tx = self.conn.transaction()?;
+        let retired = transcripts::retire_for_spawn(&tx, id)?;
+        require_record(tx.execute(
             "UPDATE sessions SET state = ?4, last_active_at = ?5, pid = ?2, pid_started_at = ?3,
                 last_exit_code = NULL, last_exit_signal = NULL, last_error = NULL,
                 vendor_session_id = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE vendor_session_id END,
@@ -541,7 +546,9 @@ impl Store {
                 context_tokens = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE context_tokens END,
                 reset_vendor_on_spawn = 0, spawn_uncertain = 0 WHERE id = ?1",
             params![id, pid, started_at, state, last_active_at],
-        )
+        )?)?;
+        tx.commit()?;
+        Ok(retired)
     }
 
     pub(crate) fn record_dispatch(
@@ -730,7 +737,8 @@ const SELECT_SESSION: &str = "SELECT id, project_id, cwd, agent_kind, profile_id
     extra_args_json, extra_env_json, option_as_alt, vendor_session_id, transcript_path, title,
     title_is_manual, state, unread, closing, pid, pid_started_at, last_exit_code, last_exit_signal,
     created_at, last_active_at, archived_at, last_error, spawn_uncertain, reset_vendor_on_spawn,
-    seen_program_status, dispatched_at, vendor_data_dir, observed_model, context_tokens FROM sessions";
+    seen_program_status, dispatched_at, vendor_data_dir, observed_model, context_tokens,
+    retired_input, retired_cache_read, retired_cache_write, retired_output, retired_reasoning FROM sessions";
 
 fn read_project(row: &Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
@@ -804,6 +812,7 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
             .get::<_, Option<i64>>(31)?
             .map(|value| transcripts::nonnegative(31, value))
             .transpose()?,
+        retired_usage: transcripts::read_tokens(row, 32)?,
     })
 }
 
