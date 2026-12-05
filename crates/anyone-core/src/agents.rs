@@ -6,6 +6,8 @@ mod lines;
 #[cfg(test)]
 mod tests;
 mod title;
+#[cfg(test)]
+mod usage;
 pub use identity::{VendorSession, probe_vendor_session, scan_vendor_session};
 pub(crate) use identity::{probe_vendor_in_directory, same_cwd, scan_vendor_in_directory};
 pub use title::TitleScan;
