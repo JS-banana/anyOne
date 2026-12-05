@@ -282,7 +282,7 @@ impl State {
             self.transcript_activity_changed(index, transcript_boundary, Instant::now());
         }
         if read_title {
-            self.read_title(index);
+            self.schedule_title(index, Instant::now());
         }
         let s = &self.sessions[index];
         for body in notifications {

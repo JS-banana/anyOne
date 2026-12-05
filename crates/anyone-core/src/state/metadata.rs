@@ -61,25 +61,16 @@ impl State {
         }
     }
 
-    pub(super) fn read_title(&mut self, index: usize) {
+    pub(super) fn save_title(&mut self, index: usize, title: String) {
         let s = &mut self.sessions[index];
-        if s.row.title_is_manual || s.row.title.is_some() || s.title_scan.is_finished() {
-            return;
-        }
-        if let (Some(path), Some(kind)) = (
-            s.row.transcript_path.as_deref(),
-            AgentKind::parse(&s.row.agent_kind),
-        ) && let Some(title) = s.title_scan.read(kind, Path::new(path))
-        {
-            match self.store.set_session_title(&s.row.id, Some(&title), false) {
-                Ok(()) => {
-                    s.row.title = Some(title);
-                    self.push.pending = true;
-                }
-                Err(error) => {
-                    s.title_scan = agents::TitleScan::default();
-                    self.warn(error.into());
-                }
+        match self.store.set_session_title(&s.row.id, Some(&title), false) {
+            Ok(()) => {
+                s.row.title = Some(title);
+                self.push.pending = true;
+            }
+            Err(error) => {
+                s.title_scan = agents::TitleScan::default();
+                self.warn(error.into());
             }
         }
     }
@@ -220,7 +211,6 @@ impl State {
             s.title_scan = agents::TitleScan::default();
             self.push.pending = true;
             self.transcript_binding_changed(index, Instant::now());
-            self.read_title(index);
         }
         Ok(())
     }

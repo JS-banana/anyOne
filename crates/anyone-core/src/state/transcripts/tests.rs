@@ -155,6 +155,7 @@ fn status(state: &mut State, code: u32, kind: u32) {
 fn polls_only_active_sessions_and_flushes_running_to_ready_waiting_and_exit() {
     let fixture = Fixture::new();
     let mut state = fixture.create(Lifecycle::Ready, 1);
+    state.sessions[0].row.title = Some("Existing title".into());
     let path = fixture.path("main.jsonl");
     append(&path, claude("first", 200));
     let start = bind(&mut state, &path);
@@ -239,6 +240,10 @@ fn running_saves_at_most_every_thirty_seconds_and_resumes_between_claude_blocks(
     assert_eq!(file.dedupe_key.as_deref(), Some("same-message"));
     assert_eq!(stored.sessions[0].observed_model.as_deref(), Some("opus"));
     assert_eq!(stored.sessions[0].context_tokens, Some(10));
+    state
+        .store
+        .set_session_title(&id, Some("Existing title"), false)
+        .unwrap();
     drop(state);
 
     append(&path, &first);
@@ -365,45 +370,132 @@ fn pi_restores_last_dedupe_key_and_ignores_claude_subdirectories() {
 }
 
 #[test]
-fn cold_scan_advances_fifty_mib_in_bounded_state_turns() {
+#[ignore = "wall-clock budget benchmark, run isolated"]
+fn binding_fifty_mib_codex_and_six_due_sessions_stays_within_twenty_ms() {
     let fixture = Fixture::new();
-    let mut state = fixture.create(Lifecycle::Ready, 1);
-    let path = fixture.path("large.jsonl");
-    let mut writer = BufWriter::new(fs::File::create(&path).unwrap());
-    let start = r#"{"type":"user","uuid":"legacy-parent","timestamp":"2026-12-05T00:00:00Z","message":{"content":""#;
-    let end = "\"}}\n";
-    let body = "p".repeat(16 * 1024 - start.len() - end.len());
-    for _ in 0..3200 {
-        writeln!(writer, "{start}{body}{}", end.trim_end()).unwrap();
+    let mut state = fixture.create(Lifecycle::Ready, 2);
+    let project = state.sessions[0].row.project_id;
+    let mut paths = Vec::new();
+    let mut expected_bytes = 0;
+    let line_start = r#"{"type":"response_item","timestamp":"2026-12-05T00:00:00Z","payload":{"type":"function_call_output","output":""#;
+    let line_end = "\"}}\n";
+    let body = "x".repeat(16 * 1024 - line_start.len() - line_end.len());
+    let last = b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"output_tokens\":550},\"total_token_usage\":{\"output_tokens\":550}}}}\n";
+    for index in 0..7 {
+        if index > 0 {
+            let uuid = io::new_uuid().unwrap();
+            let row = commands::insert_session(
+                &mut state.store,
+                uuid,
+                project,
+                fixture.temp.path(),
+                store::SessionLaunch::Profile(2),
+                Lifecycle::Ready,
+                None,
+            )
+            .unwrap();
+            state.sessions.push(Session::new(uuid, row));
+        }
+        let path = fixture.path(&format!("rollout-{index}.jsonl"));
+        let mut writer = BufWriter::new(fs::File::create(&path).unwrap());
+        let blocks = if index == 0 { 3200 } else { 32 };
+        for _ in 0..blocks {
+            write!(writer, "{line_start}{body}{line_end}").unwrap();
+        }
+        writer.write_all(last).unwrap();
+        writer.flush().unwrap();
+        let size = fs::metadata(&path).unwrap().len();
+        expected_bytes += size + size.min(4 * 1024 * 1024);
+        paths.push(path);
     }
-    let last = claude("last", 550);
-    writer.write_all(last.as_bytes()).unwrap();
-    writer.flush().unwrap();
 
-    // Isolate the usage scheduler from the existing one-time title lookup.
-    state.sessions[0].row.title = Some("Existing title".into());
-    let mut now = bind(&mut state, &path);
-    let mut max = Duration::ZERO;
+    let binding = Instant::now();
+    for (index, path) in paths.into_iter().enumerate() {
+        state
+            .bind_vendor(
+                index,
+                VendorSession {
+                    id: format!("fixture-{index}"),
+                    transcript_path: Some(path),
+                },
+            )
+            .unwrap();
+    }
+    let bind_time = binding.elapsed();
+    assert!(
+        state
+            .sessions
+            .iter()
+            .all(|s| s.row.title.is_none() && !s.title_scan.is_finished())
+    );
+    let mut now = Instant::now();
+    assert!(state.sessions.iter().all(|s| {
+        s.transcripts
+            .pass
+            .as_ref()
+            .is_some_and(|pass| pass.due <= now)
+    }));
     let mut rounds = 0;
-    let total = fs::metadata(&path).unwrap().len();
     let mut read = 0;
+    let mut max = Duration::ZERO;
     while let Some(due) = state.transcript_deadline(now) {
         now = now.max(due);
-        let started = Instant::now();
+        let start = Instant::now();
         let bytes = state.tick_transcripts(now);
-        max = max.max(started.elapsed());
-        assert!(bytes <= FILE_BYTES);
+        let binding_time = if rounds == 0 {
+            bind_time
+        } else {
+            Duration::ZERO
+        };
+        max = max.max(binding_time + start.elapsed());
+        assert!(bytes <= ROUND_BYTES);
         rounds += 1;
         assert!(rounds < 500);
         read += bytes;
     }
     eprintln!(
-        "transcript fixture: {read} bytes in {rounds} state turns, max {:.3} ms",
-        max.as_secs_f64() * 1000.0
+        "7 bound sessions: {read} bytes in {rounds} state turns (title + usage), longest {:.3} ms; binding block {:.3} ms",
+        max.as_secs_f64() * 1000.0,
+        bind_time.as_secs_f64() * 1000.0
     );
-    assert!(rounds > 100);
-    assert_eq!(read, total);
-    assert_eq!(output(&state, &path), 550);
+    assert!(max <= Duration::from_millis(20));
+    assert_eq!(read, expected_bytes);
+    assert!(state.sessions[0].title_scan.is_finished());
+    assert!(
+        state
+            .sessions
+            .iter()
+            .all(|s| s.row.title.is_none() && s.transcripts.totals().output == 550)
+    );
+}
+
+#[test]
+fn binding_schedules_title_under_the_same_file_budget_and_stops_on_match() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let path = fixture.path("late-title.jsonl");
+    let padding = format!("{}\n", "x".repeat(8191)).repeat(45);
+    append(&path, padding);
+    append(
+        &path,
+        br#"{"type":"user","origin":{"kind":"human"},"message":{"content":"A useful title"}}
+{"type":"user","origin":{"kind":"human"},"message":{"content":"Another title"}}
+"#,
+    );
+    append(&path, claude("reply", 500));
+    let mut now = bind(&mut state, &path);
+    assert_eq!(state.sessions[0].row.title, None);
+    assert_eq!(state.tick_transcripts(now), FILE_BYTES);
+    assert_eq!(state.sessions[0].row.title, None);
+    now = state.transcript_deadline(now).unwrap();
+    assert!(state.tick_transcripts(now) <= FILE_BYTES);
+    assert_eq!(
+        state.store.load().unwrap().sessions[0].title.as_deref(),
+        Some("A useful title")
+    );
+    assert!(state.sessions[0].title_scan.is_finished());
+    assert_eq!(output(&state, &path), 500);
+    assert_eq!(state.transcript_deadline(now), None);
 }
 
 #[test]

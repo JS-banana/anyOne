@@ -1,7 +1,7 @@
 use super::{Lifecycle, State, model::Session};
 use crate::{
     agents::{
-        AgentKind, MAX_TRANSCRIPT_LINE,
+        AgentKind, MAX_TRANSCRIPT_LINE, TitleScan,
         lines::{LineEvent, Lines},
         usage::{Tokens, Usage},
     },
@@ -60,6 +60,46 @@ enum Mode {
     Poll,
     Finish,
     Exit,
+    Title,
+}
+
+struct ReadRound {
+    deadline: Instant,
+    remaining: u64,
+    read: BTreeMap<String, u64>,
+}
+
+impl ReadRound {
+    fn new() -> Self {
+        Self {
+            deadline: Instant::now() + ROUND_TIME,
+            remaining: ROUND_BYTES,
+            read: BTreeMap::new(),
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.remaining == 0 || Instant::now() >= self.deadline
+    }
+
+    fn limit(&self, path: &str) -> u64 {
+        self.remaining
+            .min(FILE_BYTES - self.read.get(path).copied().unwrap_or(0))
+    }
+
+    fn consume(&mut self, path: &str, bytes: u64) {
+        debug_assert!(bytes <= self.limit(path));
+        if bytes > 0 {
+            self.remaining -= bytes;
+            *self.read.entry(path.to_owned()).or_default() += bytes;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Scanned {
+    changed: bool,
+    title: Option<String>,
 }
 
 struct Pass {
@@ -158,6 +198,12 @@ impl Transcripts {
     }
 }
 
+impl Session {
+    fn needs_title(&self) -> bool {
+        !self.row.title_is_manual && self.row.title.is_none() && !self.title_scan.is_finished()
+    }
+}
+
 fn active(session: &Session) -> bool {
     matches!(
         session.lifecycle(),
@@ -192,6 +238,19 @@ fn is_subagent(path: &Path) -> bool {
 }
 
 impl State {
+    pub(super) fn schedule_title(&mut self, index: usize, now: Instant) {
+        let s = &mut self.sessions[index];
+        if s.row.transcript_path.is_some()
+            && s.needs_title()
+            && !s.ended()
+            && s.lifecycle() != Lifecycle::Dormant
+            && !s.transcripts.hydrate_pending
+            && s.transcripts.pass.is_none()
+        {
+            s.transcripts.request(Mode::Title, now);
+        }
+    }
+
     pub(super) fn transcript_binding_changed(&mut self, index: usize, now: Instant) {
         let s = &mut self.sessions[index];
         let (ended, dormant) = (s.ended(), s.lifecycle() == Lifecycle::Dormant);
@@ -275,8 +334,7 @@ impl State {
 
     pub(super) fn tick_transcripts(&mut self, now: Instant) -> u64 {
         self.transcript_resume = None;
-        let end = Instant::now() + ROUND_TIME;
-        let mut remaining = ROUND_BYTES;
+        let mut round = ReadRound::new();
         let hydrated = !self.hydrating();
         let len = self.sessions.len();
         if len == 0 {
@@ -285,7 +343,7 @@ impl State {
         self.transcript_turn %= len;
         let mut archive = Vec::new();
         for _ in 0..len {
-            if remaining == 0 || Instant::now() >= end {
+            if round.full() {
                 self.transcript_resume = Some(Instant::now() + CONTINUE);
                 break;
             }
@@ -296,19 +354,27 @@ impl State {
             if s.transcripts.hydrate_pending && hydrated {
                 s.transcripts.request(Mode::Hydrate, now);
             }
+            let scan_title = s.needs_title();
             let t = &mut s.transcripts;
             if live && t.pass.is_none() && t.poll_at.is_some_and(|due| now >= due) {
                 t.request(Mode::Poll, now);
             }
             let mut force_save = false;
+            let mut title = None;
             if let Some(mut pass) = t.pass.take() {
                 if now >= pass.due {
                     if let (Some(path), Some(kind)) =
                         (&s.row.transcript_path, AgentKind::parse(&s.row.agent_kind))
                     {
-                        let (bytes, changed) =
-                            t.advance(&mut pass, kind, path, now, end, remaining);
-                        remaining -= bytes;
+                        let scanned = t.advance(
+                            &mut pass,
+                            kind,
+                            path,
+                            scan_title.then_some(&mut s.title_scan),
+                            now,
+                            &mut round,
+                        );
+                        title = scanned.title;
                         if let Some(file) = t.files.get(path) {
                             let usage = &file.usage;
                             let context = (usage.context != 0).then_some(usage.context);
@@ -321,7 +387,7 @@ impl State {
                                 self.push.pending = true;
                             }
                         }
-                        self.push.pending |= changed;
+                        self.push.pending |= scanned.changed;
                     }
                     if pass.entries.is_some() || !pass.files.is_empty() {
                         pass.due = now.max(Instant::now()) + CONTINUE;
@@ -329,9 +395,11 @@ impl State {
                     } else {
                         force_save = (matches!(pass.mode, Mode::Finish | Mode::Exit)
                             && !pass.continuation)
-                            || (!live && pass.mode != Mode::Poll && pass.again.is_empty());
+                            || (!live
+                                && !matches!(pass.mode, Mode::Poll | Mode::Title)
+                                && pass.again.is_empty());
                         if pass.again.is_empty() {
-                            if live {
+                            if live && pass.mode != Mode::Title {
                                 t.poll_at =
                                     Some(t.poll_at.map_or(now + POLL, |due| due.max(now + POLL)));
                             }
@@ -356,11 +424,14 @@ impl State {
             }
             if (force_save || t.save_at.is_some_and(|due| now >= due)) && t.dirty() {
                 // Save after the other work has yielded if this slice was full.
-                if Instant::now() >= end {
+                if Instant::now() >= round.deadline {
                     t.save_at = Some(now.max(Instant::now()) + CONTINUE);
                 } else if let Err(error) = self.save_transcript(index, now) {
                     self.warn(error.into());
                 }
+            }
+            if let Some(title) = title {
+                self.save_title(index, title);
             }
             let s = &self.sessions[index];
             if s.row.closing
@@ -377,7 +448,9 @@ impl State {
                 self.warn(error);
             }
         }
-        ROUND_BYTES - remaining
+        #[cfg(test)]
+        assert!(round.read.values().all(|&bytes| bytes <= FILE_BYTES));
+        ROUND_BYTES - round.remaining
     }
 
     pub(super) fn save_transcript(
@@ -424,14 +497,15 @@ impl Transcripts {
         pass: &mut Pass,
         kind: AgentKind,
         main: &str,
+        mut title_scan: Option<&mut TitleScan>,
         now: Instant,
-        end: Instant,
-        budget: u64,
-    ) -> (u64, bool) {
+        round: &mut ReadRound,
+    ) -> Scanned {
         if !pass.started {
             pass.started = true;
             pass.files.push_back(main.to_owned());
-            if kind == AgentKind::Claude
+            if pass.mode != Mode::Title
+                && kind == AgentKind::Claude
                 && let Some(dir) = subagent_dir(main)
             {
                 pass.files.extend(
@@ -455,7 +529,7 @@ impl Transcripts {
         }
         if let Some(entries) = &mut pass.entries {
             for _ in 0..64 {
-                if Instant::now() >= end {
+                if Instant::now() >= round.deadline {
                     break;
                 }
                 let Some(entry) = entries.next() else {
@@ -472,12 +546,17 @@ impl Transcripts {
                 }
             }
         }
-        let mut remaining = budget;
-        let mut changed = false;
-        while remaining > 0 && Instant::now() < end {
+        let mut scanned = Scanned::default();
+        let mut deferred = VecDeque::new();
+        while !round.full() {
             let Some(path) = pass.files.pop_front() else {
                 break;
             };
+            let budget = round.limit(&path);
+            if budget == 0 {
+                deferred.push_back(path);
+                continue;
+            }
             let file = self.files.entry(path.clone()).or_default();
             if pass.mode == Mode::Hydrate && !pass.continuation {
                 #[cfg(test)]
@@ -489,38 +568,69 @@ impl Transcripts {
                 }
             }
             let primary = path == main;
-            let was = file.lines.position();
-            let tokens = file.usage.tokens;
-            let rate = file.usage.rate();
-            #[cfg(test)]
-            {
-                file.reads += 1;
+            let title_only = pass.mode == Mode::Title;
+            let title_budget = if title_only { budget } else { budget / 2 };
+            let title_batch = if primary && title_budget > 0 {
+                title_scan
+                    .as_deref_mut()
+                    .map(|scan| {
+                        scan.read_bounded(
+                            kind,
+                            Path::new(&path),
+                            title_budget,
+                            Some(round.deadline),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            round.consume(&path, title_batch.read);
+            let mut more = title_batch.more;
+            if title_batch.result.is_some() {
+                scanned.title = title_batch.result;
             }
-            let mut reset = false;
-            let batch = file.lines.read::<()>(
-                Path::new(&path),
-                remaining.min(FILE_BYTES),
-                MAX_TRANSCRIPT_LINE,
-                Some(end),
-                |event| {
-                    match event {
-                        LineEvent::Reset => {
-                            file.usage = Usage::default();
-                            reset = true;
-                        }
-                        LineEvent::Line(line) => file.usage.observe(kind, line, primary),
+            if !title_only {
+                if !round.full() {
+                    let was = file.lines.position();
+                    let tokens = file.usage.tokens;
+                    let rate = file.usage.rate();
+                    #[cfg(test)]
+                    {
+                        file.reads += 1;
                     }
-                    ControlFlow::Continue(())
-                },
-            );
-            changed |= tokens != file.usage.tokens || (primary && rate != file.usage.rate());
-            file.dirty |= reset || was != file.lines.position();
-            remaining -= batch.read;
-            if batch.more && pass.mode != Mode::Poll {
+                    let mut reset = false;
+                    let batch = file.lines.read::<()>(
+                        Path::new(&path),
+                        budget - title_batch.read,
+                        MAX_TRANSCRIPT_LINE,
+                        Some(round.deadline),
+                        |event| {
+                            match event {
+                                LineEvent::Reset => {
+                                    file.usage = Usage::default();
+                                    reset = true;
+                                }
+                                LineEvent::Line(line) => file.usage.observe(kind, line, primary),
+                            }
+                            ControlFlow::Continue(())
+                        },
+                    );
+                    scanned.changed |=
+                        tokens != file.usage.tokens || (primary && rate != file.usage.rate());
+                    file.dirty |= reset || was != file.lines.position();
+                    round.consume(&path, batch.read);
+                    more |= batch.more;
+                } else {
+                    more = true;
+                }
+            }
+            if more && pass.mode != Mode::Poll {
                 pass.again.push_back(path);
             }
         }
-        (budget - remaining, changed)
+        pass.files.extend(deferred);
+        scanned
     }
 }
 

@@ -1,12 +1,13 @@
 use super::{
     AgentKind, MAX_TRANSCRIPT_LINE,
-    lines::{LineEvent, Lines},
+    lines::{Batch, LineEvent, Lines},
 };
 use serde_json::Value;
 use std::ffi::c_void;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::ptr;
+use std::time::Instant;
 
 const SCAN_LIMIT: u64 = 4 * 1024 * 1024;
 const TITLE_LIMIT: usize = 200;
@@ -28,14 +29,24 @@ impl TitleScan {
     /// Return a title once, when there is a complete qualifying line.
     /// Missing, unreadable and malformed transcripts are silently skipped.
     pub fn read(&mut self, kind: AgentKind, path: &Path) -> Option<String> {
+        self.read_bounded(kind, path, SCAN_LIMIT, None).result
+    }
+
+    pub(crate) fn read_bounded(
+        &mut self,
+        kind: AgentKind,
+        path: &Path,
+        budget: u64,
+        deadline: Option<Instant>,
+    ) -> Batch<String> {
         if self.finished || kind == AgentKind::Shell {
-            return None;
+            return Batch::default();
         }
-        let batch = self.lines.read(
+        let mut batch = self.lines.read(
             path,
-            SCAN_LIMIT - self.scanned,
+            budget.min(SCAN_LIMIT - self.scanned),
             MAX_TRANSCRIPT_LINE,
-            None,
+            deadline,
             |event| match event {
                 LineEvent::Line(line) => {
                     parse_title(kind, line).map_or(ControlFlow::Continue(()), ControlFlow::Break)
@@ -43,13 +54,13 @@ impl TitleScan {
                 LineEvent::Reset => ControlFlow::Continue(()),
             },
         );
-        let title = batch.result;
         self.scanned += batch.consumed;
-        if title.is_some() || self.scanned == SCAN_LIMIT {
+        if batch.result.is_some() || self.scanned == SCAN_LIMIT {
             self.finished = true;
             self.lines = Lines::default();
+            batch.more = false;
         }
-        title
+        batch
     }
 }
 
