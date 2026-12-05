@@ -210,15 +210,24 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func showSnapshot(
     _ snapshot: WorkspaceSnapshot, selected: UUID?, collapsed: Set<Int64>, now: Date,
-    preview: NSView?
+    expandedSubcalls: Set<UUID> = [], preview: NSView?
   ) {
     setSidebarPreferences(SidebarPreferences(collapsed: collapsed), persist: false)
     sidebarState.canManage = true
     sidebarState.now = now
+    sidebarState.expandedSubcalls = expandedSubcalls
     addButton.isHidden = false
     selection = selected
     updateWorkspace(snapshot)
     if let preview { terminalPane.install(preview) }
+  }
+
+  func showSnapshotLog(for call: WorkspaceSnapshot.Subcall, text: String) {
+    openSubcall(call)
+    guard let drawer = subcallDrawer, let stream = drawer.stream else { return }
+    window.contentView?.layoutSubtreeIfNeeded()
+    drawer.followCompleted(.success(.done))
+    drawer.receive(.init(id: call.id, stream: stream, reset: true, text: text))
   }
 
   func setVersion(_ version: String) {

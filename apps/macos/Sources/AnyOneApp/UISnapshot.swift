@@ -6,15 +6,9 @@ struct UISnapshot: Sendable {
   let output: URL
   let size: NSSize
 
-  var emptyOutput: URL {
-    let base = output.deletingLastPathComponent()
-    return base.appendingPathComponent(
-      output.deletingPathExtension().lastPathComponent + "-empty.png")
-  }
-
-  var recoveryOutput: URL {
+  private func output(withSuffix suffix: String) -> URL {
     output.deletingLastPathComponent().appendingPathComponent(
-      output.deletingPathExtension().lastPathComponent + "-recovery.png")
+      output.deletingPathExtension().lastPathComponent + "-\(suffix).png")
   }
 
   private enum Failure: Error {
@@ -30,6 +24,8 @@ struct UISnapshot: Sendable {
     guard let terminal else { throw Failure.terminal }
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let populated = Self.example(at: now)
+    guard let focused = populated.focused, let call = populated.subcallsBySession[focused]?.first
+    else { throw Failure.window }
     let empty = WorkspaceSnapshot(
       projects: [], profiles: [], sessions: [], runningCount: 0, preventSleep: false,
       focused: nil, appActive: false,
@@ -38,8 +34,16 @@ struct UISnapshot: Sendable {
     let main = MainWindow(size: size)
     main.setVersion(version)
     main.showSnapshot(
-      populated, selected: populated.focused, collapsed: [3], now: now,
+      populated, selected: focused, collapsed: [3], now: now,
       preview: SnapshotTerminal(image: terminal))
+
+    let expanded = MainWindow(size: size)
+    expanded.setVersion(version)
+    expanded.showSnapshot(
+      populated, selected: focused, collapsed: [3], now: now, expandedSubcalls: [focused],
+      preview: SnapshotTerminal(image: terminal))
+    guard let expandedPNG = expanded.snapshotPNG() else { throw Failure.window }
+    expanded.showSnapshotLog(for: call, text: Self.stderrText)
 
     let recovery = MainWindow(size: size)
     recovery.setVersion(version)
@@ -63,15 +67,17 @@ struct UISnapshot: Sendable {
     welcome.update(welcomeState)
 
     guard let mainPNG = main.snapshotPNG(), let emptyPNG = welcome.snapshotPNG(),
-      let recoveryPNG = recovery.snapshotPNG()
+      let recoveryPNG = recovery.snapshotPNG(), let drawerPNG = expanded.snapshotPNG()
     else {
       throw Failure.window
     }
     let written = await onUtility {
       do {
         try mainPNG.write(to: output, options: .atomic)
-        try emptyPNG.write(to: emptyOutput, options: .atomic)
-        try recoveryPNG.write(to: recoveryOutput, options: .atomic)
+        try emptyPNG.write(to: output(withSuffix: "empty"), options: .atomic)
+        try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
+        try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
+        try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
         return true
       } catch {
         return false
@@ -79,6 +85,17 @@ struct UISnapshot: Sendable {
     }
     if !written { throw Failure.write }
   }
+
+  private static let logWarning = "error: usage limit reached for this account"
+  private static let stderrText =
+    ([
+      "[14:37:04] workspace: /projects/one-rust/worktrees/focus",
+      "[14:37:04] model: sol · high",
+    ]
+    + (5...52).map { second in
+      "[14:37:\(second.formatted(.number.precision(.integerLength(2))))] checking terminal focus trace"
+    }
+    + ["[14:37:53] \(logWarning)", "[14:37:53] retry scheduled"]).joined(separator: "\n")
 
   private static let terminalBytes = Data(
     """
@@ -133,10 +150,26 @@ struct UISnapshot: Sendable {
       session(1, "codex", "检查渲染夹具", AnyoneClosing.rawValue, age: 25, model: "gpt-6.2-sol"),
       session(2, "shell", "终端", AnyoneReady.rawValue, age: 600),
     ]
+    let parent = sessions[1].id
+    let subcalls: [WorkspaceSnapshot.Subcall] = [
+      .init(
+        id: 1, session: parent, pid: 3911, agentKind: "codex", model: "sol", effort: "high",
+        cwd: "/projects/one-rust/worktrees/focus", startedAt: now.addingTimeInterval(-240),
+        endedAt: nil, cpuNS: 1_220_000_000, stdinKind: AnyoneSubcallStdinPipeClosed.rawValue,
+        stdoutPath: "/tmp/focus.stdout", stderrPath: "/tmp/focus.stderr",
+        resultPath: "/tmp/focus.md",
+        warning: AnyoneSubcallWarningLog.rawValue, warningLine: logWarning),
+      .init(
+        id: 2, session: parent, pid: 4023, agentKind: "pi", model: "sol", effort: "low",
+        cwd: "/projects/one-rust/worktrees/sidebar", startedAt: now.addingTimeInterval(-70),
+        endedAt: nil, cpuNS: 130_000_000, stdinKind: AnyoneSubcallStdinPipeOpen.rawValue,
+        stdoutPath: "/tmp/sidebar.stdout", stderrPath: nil, resultPath: nil,
+        warning: AnyoneSubcallWarningWaitingStdin.rawValue, warningLine: nil),
+    ]
     return WorkspaceSnapshot(
       projects: projects, profiles: [], sessions: sessions, runningCount: 1, preventSleep: true,
-      focused: sessions[1].id,
-      appActive: false, environmentRefresh: nil)
+      focused: parent, appActive: false, environmentRefresh: nil,
+      subcallsBySession: [parent: subcalls])
   }
 }
 
