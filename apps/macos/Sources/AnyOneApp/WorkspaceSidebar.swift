@@ -20,6 +20,7 @@ struct WorkspaceSidebar: View {
   var selectSession: (UUID) -> Void = { _ in }
   var renameSession: (UUID) -> Void = { _ in }
   var closeSession: (UUID) -> Void = { _ in }
+  var openSubcall: (WorkspaceSnapshot.Subcall) -> Void = { _ in }
   @FocusState private var focusedSession: UUID?
   @FocusState private var addProjectFocused: Bool
 
@@ -164,6 +165,9 @@ struct WorkspaceSidebar: View {
         HStack(spacing: 5) {
           Text(summary.text)
             .lineLimit(1)
+            .fontWidth(.condensed)
+            .minimumScaleFactor(0.9)
+            .truncationMode(.middle)
             .frame(maxWidth: .infinity, alignment: .leading)
           Image(systemName: expanded ? "chevron.down" : "chevron.right")
             .font(.system(size: 8, weight: .semibold))
@@ -205,29 +209,41 @@ struct WorkspaceSidebar: View {
     let status = WorkspacePresentation.subcallStatus(call)
     let warning = WorkspacePresentation.subcallWarning(call)
     let message = warning?.message(line: call.warningLine)
-    let fields = [name, directory, duration, cpu, status].filter { !$0.isEmpty }
-    return VStack(alignment: .leading, spacing: 3) {
-      HStack(spacing: 4) {
-        Text(name).foregroundStyle(.primary).layoutPriority(1)
-        if !directory.isEmpty { Text(directory).truncationMode(.middle) }
-        Text(duration).monospacedDigit().fixedSize()
-        Text(cpu).monospacedDigit().fixedSize()
-        Text(status).fixedSize()
+    let details = [name, directory, duration, cpu, status, message].compactMap { $0 }
+      .filter { !$0.isEmpty }
+    return Button {
+      openSubcall(call)
+    } label: {
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 4) {
+          Text(name).foregroundStyle(.primary).layoutPriority(1)
+          if !directory.isEmpty { Text(directory).truncationMode(.middle) }
+          Text(duration).monospacedDigit().fixedSize()
+          Text(cpu).monospacedDigit().fixedSize()
+          Text(status).fixedSize()
+        }
+        .lineLimit(1)
+        .foregroundStyle(.secondary)
+        if let message {
+          Text(warning == .log ? "⚠ \(message)" : message)
+            .foregroundStyle(subcallColor(warning))
+            .lineLimit(1)
+        }
       }
-      .lineLimit(1)
-      .foregroundStyle(.secondary)
-      if let message {
-        Text(warning == .log ? "⚠ \(message)" : message)
-          .foregroundStyle(subcallColor(warning))
-          .lineLimit(1)
-      }
+      .font(.system(size: 10))
+      .padding(.vertical, 4)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
     }
-    .font(.system(size: 10))
-    .padding(.vertical, 4)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel((fields + [message].compactMap { $0 }).joined(separator: "，"))
-    .help((fields + [message].compactMap { $0 }).joined(separator: "\n"))
+    .buttonStyle(.plain)
+    .focusable(interactions: .activate)
+    .onKeyPress(.return) {
+      openSubcall(call)
+      return .handled
+    }
+    .accessibilityLabel(details.joined(separator: "，"))
+    .accessibilityHint("打开日志")
+    .help(details.joined(separator: "\n"))
   }
 
   private func subcallColor(_ warning: WorkspacePresentation.SubcallWarning?) -> Color {

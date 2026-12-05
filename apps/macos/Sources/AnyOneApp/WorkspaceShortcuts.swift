@@ -49,6 +49,17 @@ struct WorkspaceShortcut {
 @MainActor
 final class WorkspaceWindow: NSWindow {
   var handleShortcut: ((WorkspaceShortcut.Action) -> Bool)?
+  var handleLogEscape: (() -> Bool)?
+
+  override func sendEvent(_ event: NSEvent) {
+    if event.type == .keyDown, event.keyCode == 53, attachedSheet == nil,
+      event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty,
+      handleLogEscape?() == true
+    {
+      return
+    }
+    super.sendEvent(event)
+  }
 
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
     if event.type == .keyDown, let key = event.charactersIgnoringModifiers,

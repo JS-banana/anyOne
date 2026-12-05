@@ -8,6 +8,7 @@ final class WorkspaceTerminalPane: NSView {
   private let recover = NSButton(title: "恢复", target: nil, action: nil)
   private let banner = NSStackView()
   private var currentNotice: WorkspacePresentation.Banner?
+  private var drawer: WorkspaceSubcallDrawer?
 
   init() {
     super.init(frame: .zero)
@@ -65,6 +66,23 @@ final class WorkspaceTerminalPane: NSView {
     ])
   }
 
+  func showDrawer(_ drawer: WorkspaceSubcallDrawer?) {
+    self.drawer?.removeFromSuperview()
+    self.drawer = drawer
+    if let drawer { addSubview(drawer, positioned: .above, relativeTo: nil) }
+    needsLayout = true
+    layoutSubtreeIfNeeded()
+  }
+
+  override func layout() {
+    super.layout()
+    guard let drawer else { return }
+    // The drawer is outside the stack that sizes the terminal and its banner.
+    let area = convert(content.bounds, from: content)
+    let width = min(area.width, max(360, (area.width * 0.45).rounded()))
+    drawer.frame = NSRect(x: area.maxX - width, y: area.minY, width: width, height: area.height)
+  }
+
   func setCloseAction(target: AnyObject, action: Selector) {
     close.target = target
     close.action = action
@@ -84,5 +102,6 @@ final class WorkspaceTerminalPane: NSView {
     recover.isHidden = notice?.canRecover != true
     recover.title = notice?.recoveryConfirmation == true ? "仍然恢复" : "恢复"
     banner.isHidden = notice == nil
+    if drawer != nil { needsLayout = true }
   }
 }

@@ -21,6 +21,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   var projectContext: Int64?
   private(set) var terminal: TerminalView?
   private let terminalPane = WorkspaceTerminalPane()
+  private var subcallDrawer: WorkspaceSubcallDrawer?
+  private var logFollowRevision: UInt64 = 0
   private let welcome = NSView()
   private let sessionPrompt = NSTextField(labelWithString: "")
   private var focusFailure: WorkspaceError?
@@ -164,6 +166,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
     sidebarHost.rootView.renameSession = { [weak self] id in self?.renameSession(id) }
     sidebarHost.rootView.closeSession = { [weak self] id in self?.closeSession(id) }
+    sidebarHost.rootView.openSubcall = { [weak self] call in self?.openSubcall(call) }
+    window.handleLogEscape = { [weak self] in self?.closeSubcallDrawer() == true }
     NotificationCenter.default.addObserver(
       self, selector: #selector(sidebarResized),
       name: NSSplitView.didResizeSubviewsNotification, object: split.splitView)
@@ -244,6 +248,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     terminal.onWorkspaceStatusChanged = { [weak self] in self?.updateSessionBanner() }
     workspace.onDaemonCompatibilityChanged = { [weak self] in self?.updateSessionBanner() }
+    workspace.onSubcallLog = { [weak self] log in self?.subcallDrawer?.receive(log) }
     _ = workspace.observe { [weak self] snapshot in self?.updateWorkspace(snapshot) }
     if let snapshot = workspace.snapshot {
       updateWorkspace(snapshot)
@@ -260,6 +265,83 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminal?.bind(to: nil)
     }
     updateWorkspacePresentation()
+    guard let drawer = subcallDrawer else { return }
+    guard
+      let call = snapshot.subcallsBySession[drawer.call.session]?.first(where: {
+        $0.id == drawer.call.id
+      })
+    else {
+      closeSubcallDrawer()
+      return
+    }
+    guard call != drawer.call else { return }
+    drawer.update(call, now: sidebarState.now)
+    let stream =
+      drawer.stream.flatMap { drawer.streams.contains($0) ? $0 : nil } ?? drawer.streams.first
+    if drawer.stream != stream { followSubcallLog(stream) }
+    updateTimeRefresh()
+  }
+
+  private func openSubcall(_ requested: WorkspaceSnapshot.Subcall) {
+    guard
+      let call = snapshotValue?.subcallsBySession[requested.session]?.first(where: {
+        $0.id == requested.id
+      })
+    else { return }
+    if subcallDrawer?.call.id == call.id {
+      subcallDrawer?.focus()
+      return
+    }
+    let drawer = WorkspaceSubcallDrawer(call: call, now: sidebarState.now)
+    drawer.onClose = { [weak self] in self?.closeSubcallDrawer() }
+    drawer.onStream = { [weak self] stream in self?.followSubcallLog(stream) }
+    subcallDrawer = drawer
+    terminalPane.showDrawer(drawer)
+    followSubcallLog(drawer.streams.first)
+    updateTimeRefresh()
+    drawer.focus()
+  }
+
+  private func followSubcallLog(_ stream: WorkspaceSubcallStream?) {
+    guard let drawer = subcallDrawer else { return }
+    logFollowRevision &+= 1
+    let revision = logFollowRevision
+    drawer.select(stream)
+    guard let stream else {
+      stopSubcallFollow(revision: revision)
+      return
+    }
+    workspace?.submit(.followSubcallLog(drawer.call.id, stream)) { [weak self] result in
+      guard let self, self.logFollowRevision == revision else { return }
+      self.subcallDrawer?.followCompleted(result)
+      if case .failure = result { self.stopSubcallFollow(revision: revision) }
+    }
+  }
+
+  private func stopSubcallFollow(revision: UInt64) {
+    workspace?.submit(.stopSubcallLog) { [weak self] result in
+      guard case .failure(let error) = result, error.status == AnyoneQueueFull.rawValue else {
+        return
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+        guard let self, self.logFollowRevision == revision else { return }
+        self.stopSubcallFollow(revision: revision)
+      }
+    }
+  }
+
+  @discardableResult
+  private func closeSubcallDrawer(restoreFocus: Bool = true) -> Bool {
+    guard subcallDrawer != nil else { return false }
+    subcallDrawer = nil
+    terminalPane.showDrawer(nil)
+    logFollowRevision &+= 1
+    stopSubcallFollow(revision: logFollowRevision)
+    if restoreFocus, let terminal, !terminal.isHidden, !terminal.failed {
+      window.makeFirstResponder(terminal)
+    }
+    updateTimeRefresh()
+    return true
   }
 
   @discardableResult
@@ -330,6 +412,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func stop() async {
+    closeSubcallDrawer(restoreFocus: false)
     stopTimeRefresh()
     if let terminal {
       await withCheckedContinuation { done in terminal.stop { done.resume() } }
@@ -383,11 +466,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func windowDidChangeOcclusionState(_ notification: Notification) { updateTimeRefresh() }
   func windowDidMiniaturize(_ notification: Notification) { updateTimeRefresh() }
   func windowDidDeminiaturize(_ notification: Notification) { updateTimeRefresh() }
-  func windowWillClose(_ notification: Notification) { stopTimeRefresh() }
+  func windowWillClose(_ notification: Notification) {
+    closeSubcallDrawer(restoreFocus: false)
+    stopTimeRefresh()
+  }
 
   private func updateTimeRefresh() {
-    guard !sidebar.isCollapsed, window.isVisible, !window.isMiniaturized,
-      window.occlusionState.contains(.visible), sidebarState.content.hasVisibleRunningSubcalls
+    guard window.isVisible, !window.isMiniaturized, window.occlusionState.contains(.visible),
+      subcallDrawer?.call.isRunning == true
+        || (!sidebar.isCollapsed && sidebarState.content.hasVisibleRunningSubcalls)
     else {
       stopTimeRefresh()
       return
@@ -403,7 +490,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   @objc private func refreshRelativeTime() {
-    sidebarState.now = Date()
+    let now = Date()
+    sidebarState.now = now
+    subcallDrawer?.refreshTime(now)
   }
 
   private func stopTimeRefresh() {

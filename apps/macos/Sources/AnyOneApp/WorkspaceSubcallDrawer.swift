@@ -1,0 +1,259 @@
+import AppKit
+
+@MainActor
+final class WorkspaceSubcallDrawer: NSView {
+  private(set) var call: WorkspaceSnapshot.Subcall
+  private var buffer: WorkspaceSubcallLogBuffer
+  private(set) var streams: [WorkspaceSubcallStream] = []
+  private var followFailed = false
+  var stream: WorkspaceSubcallStream? { buffer.stream }
+  var onClose: (() -> Void)?
+  var onStream: ((WorkspaceSubcallStream) -> Void)?
+
+  private let heading = NSTextField(labelWithString: "")
+  private let cwd = NSTextField(labelWithString: "")
+  private let status = NSTextField(labelWithString: "")
+  private let warning = NSTextField(wrappingLabelWithString: "")
+  private let streamPicker = NSSegmentedControl()
+  private let closeButton = NSButton(
+    image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭日志")!,
+    target: nil, action: nil)
+  private let scrollView = NSScrollView()
+  private let logView = NSTextView(usingTextLayoutManager: false)
+  private let placeholder = NSTextField(labelWithString: "")
+  private let logFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+
+  init(call: WorkspaceSnapshot.Subcall, now: Date) {
+    self.call = call
+    buffer = WorkspaceSubcallLogBuffer(id: call.id)
+    super.init(frame: .zero)
+    wantsLayer = true
+    layer?.backgroundColor = NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1).cgColor
+    setAccessibilityRole(.group)
+    setAccessibilityLabel("子调用日志")
+
+    heading.font = .systemFont(ofSize: 14, weight: .semibold)
+    heading.lineBreakMode = .byTruncatingTail
+    heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    cwd.lineBreakMode = .byTruncatingMiddle
+    cwd.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    closeButton.bezelStyle = .rounded
+    closeButton.controlSize = .small
+    closeButton.toolTip = "关闭日志（Esc）"
+    closeButton.target = self
+    closeButton.action = #selector(close)
+
+    for label in [cwd, status, warning, placeholder] {
+      label.font = .systemFont(ofSize: 11)
+      label.textColor = .secondaryLabelColor
+    }
+    warning.maximumNumberOfLines = 3
+    warning.lineBreakMode = .byTruncatingTail
+
+    streamPicker.trackingMode = .selectOne
+    streamPicker.segmentStyle = .rounded
+    streamPicker.controlSize = .small
+    streamPicker.target = self
+    streamPicker.action = #selector(chooseStream)
+    streamPicker.setAccessibilityLabel("日志流")
+
+    let header = NSStackView()
+    header.addView(heading, in: .leading)
+    header.addView(closeButton, in: .trailing)
+    header.alignment = .centerY
+    header.spacing = 10
+    let details = NSStackView(views: [header, cwd, status, warning, streamPicker])
+    details.orientation = .vertical
+    details.alignment = .leading
+    details.spacing = 6
+    details.edgeInsets = NSEdgeInsets(top: 11, left: 14, bottom: 10, right: 13)
+    details.setHuggingPriority(.required, for: .vertical)
+    header.setHuggingPriority(.required, for: .vertical)
+    header.widthAnchor.constraint(equalTo: details.widthAnchor, constant: -27).isActive = true
+    cwd.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor).isActive = true
+    warning.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor).isActive = true
+
+    logView.isEditable = false
+    logView.isSelectable = true
+    logView.isRichText = false
+    logView.allowsUndo = false
+    logView.font = logFont
+    logView.textColor = .labelColor
+    logView.drawsBackground = false
+    logView.textContainerInset = NSSize(width: 9, height: 7)
+    logView.isVerticallyResizable = true
+    logView.isHorizontallyResizable = false
+    logView.autoresizingMask = [.width]
+    logView.textContainer?.widthTracksTextView = true
+    logView.setAccessibilityLabel("子调用日志文本")
+    scrollView.documentView = logView
+    scrollView.hasVerticalScroller = true
+    scrollView.drawsBackground = false
+    placeholder.alignment = .center
+
+    let separator = NSBox()
+    separator.boxType = .separator
+    let edge = NSView()
+    edge.wantsLayer = true
+    edge.layer?.backgroundColor = NSColor(srgbRed: 0.31, green: 0.35, blue: 0.42, alpha: 1).cgColor
+    for view in [details, separator, scrollView, placeholder, edge] {
+      view.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(view)
+    }
+    NSLayoutConstraint.activate([
+      details.topAnchor.constraint(equalTo: topAnchor),
+      details.leadingAnchor.constraint(equalTo: leadingAnchor),
+      details.trailingAnchor.constraint(equalTo: trailingAnchor),
+      separator.topAnchor.constraint(equalTo: details.bottomAnchor),
+      separator.leadingAnchor.constraint(equalTo: leadingAnchor),
+      separator.trailingAnchor.constraint(equalTo: trailingAnchor),
+      scrollView.topAnchor.constraint(equalTo: separator.bottomAnchor),
+      scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
+      scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+      scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+      placeholder.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
+      placeholder.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+      placeholder.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -28),
+      edge.leadingAnchor.constraint(equalTo: leadingAnchor),
+      edge.topAnchor.constraint(equalTo: topAnchor),
+      edge.bottomAnchor.constraint(equalTo: bottomAnchor),
+      edge.widthAnchor.constraint(equalToConstant: 1),
+    ])
+    update(call, now: now)
+    select(nil)
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  func update(_ call: WorkspaceSnapshot.Subcall, now: Date) {
+    self.call = call
+    heading.stringValue = WorkspacePresentation.subcallName(call)
+    heading.toolTip = heading.stringValue
+    cwd.stringValue = call.cwd
+    cwd.toolTip = call.cwd
+    cwd.isHidden = call.cwd.isEmpty
+    if let issue = WorkspacePresentation.subcallWarning(call) {
+      let message = issue.message(line: call.warningLine)
+      let rgb = issue.rgb
+      warning.stringValue = issue == .log ? "⚠ \(message)" : message
+      warning.toolTip = message
+      warning.textColor = NSColor(
+        srgbRed: CGFloat((rgb >> 16) & 0xff) / 255,
+        green: CGFloat((rgb >> 8) & 0xff) / 255, blue: CGFloat(rgb & 0xff) / 255, alpha: 1)
+      warning.isHidden = false
+    } else {
+      warning.isHidden = true
+    }
+    refreshTime(now)
+
+    let available = WorkspaceSubcallStream.allCases.filter { $0.path(in: call)?.isEmpty == false }
+    if available != streams {
+      streams = available
+      streamPicker.segmentCount = streams.count
+      for (index, stream) in streams.enumerated() {
+        streamPicker.setLabel(stream.label, forSegment: index)
+      }
+      streamPicker.selectedSegment = stream.flatMap { streams.firstIndex(of: $0) } ?? -1
+    }
+    streamPicker.isHidden = streams.isEmpty
+  }
+
+  func refreshTime(_ now: Date) {
+    let text =
+      "\(WorkspacePresentation.subcallStatus(call)) · \(WorkspacePresentation.subcallDuration(call, now: now))"
+    if status.stringValue != text { status.stringValue = text }
+  }
+
+  func select(_ stream: WorkspaceSubcallStream?) {
+    buffer.select(stream)
+    followFailed = false
+    streamPicker.selectedSegment = stream.flatMap { streams.firstIndex(of: $0) } ?? -1
+    logView.string = ""
+    placeholder.stringValue = stream == nil ? "没有可查看的日志文件" : "正在读取日志…"
+    placeholder.isHidden = false
+  }
+
+  func focus() {
+    window?.makeFirstResponder(stream == nil ? closeButton : logView)
+  }
+
+  func followCompleted(_ result: Result<WorkspaceOutcome, WorkspaceError>) {
+    switch result {
+    case .success:
+      buffer.begin()
+    case .failure(let error):
+      followFailed = true
+      placeholder.stringValue = error.message
+    }
+  }
+
+  func receive(_ event: WorkspaceSubcallLog) {
+    guard let edit = buffer.receive(event), let storage = logView.textStorage else { return }
+    let clip = scrollView.contentView
+    let origin = clip.bounds.origin
+    let atBottom = clip.bounds.maxY >= logView.bounds.maxY - 2
+    var scrollY = origin.y
+    switch edit {
+    case .replace(let text):
+      storage.setAttributedString(attributed(text))
+      logView.setSelectedRange(NSRange(location: 0, length: 0))
+    case .append(let text, let droppingUTF16):
+      let anchor = !atBottom && droppingUTF16 > 0 ? topLine(at: origin.y) : nil
+      let selection = logView.selectedRange()
+      storage.beginEditing()
+      storage.deleteCharacters(in: NSRange(location: 0, length: droppingUTF16))
+      storage.append(attributed(text))
+      storage.endEditing()
+      if droppingUTF16 > 0 {
+        let start = max(0, selection.location - droppingUTF16)
+        let end = max(start, NSMaxRange(selection) - droppingUTF16)
+        logView.setSelectedRange(NSRange(location: start, length: end - start))
+      }
+      if let anchor {
+        scrollY = lineY(at: anchor.index - droppingUTF16).map { $0 + anchor.offset } ?? 0
+      }
+    }
+    placeholder.stringValue = "日志为空"
+    placeholder.isHidden = storage.length > 0
+    if let container = logView.textContainer { logView.layoutManager?.ensureLayout(for: container) }
+    var proposed = clip.bounds
+    proposed.origin.y = atBottom ? logView.bounds.maxY : scrollY
+    proposed.origin.x = origin.x
+    clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+    scrollView.reflectScrolledClipView(clip)
+  }
+
+  private func attributed(_ text: String) -> NSAttributedString {
+    NSAttributedString(
+      string: text, attributes: [.font: logFont, .foregroundColor: NSColor.labelColor])
+  }
+
+  // Preserve the visible text when the bounded buffer evicts earlier lines.
+  private func topLine(at y: CGFloat) -> (index: Int, offset: CGFloat)? {
+    guard let layout = logView.layoutManager, let container = logView.textContainer,
+      layout.numberOfGlyphs > 0
+    else { return nil }
+    let inset = logView.textContainerOrigin.y
+    let glyph = layout.glyphIndex(for: NSPoint(x: 0, y: y - inset), in: container)
+    var line = NSRange()
+    let rect = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &line)
+    return (layout.characterIndexForGlyph(at: line.location), y - rect.minY - inset)
+  }
+
+  private func lineY(at index: Int) -> CGFloat? {
+    guard let layout = logView.layoutManager, let storage = logView.textStorage,
+      index >= 0, index < storage.length
+    else { return nil }
+    let glyph = layout.glyphIndexForCharacter(at: index)
+    return layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY
+      + logView.textContainerOrigin.y
+  }
+
+  @objc private func close() { onClose?() }
+
+  @objc private func chooseStream() {
+    let index = streamPicker.selectedSegment
+    guard streams.indices.contains(index), streams[index] != stream || followFailed else { return }
+    onStream?(streams[index])
+  }
+}
