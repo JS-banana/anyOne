@@ -129,6 +129,77 @@ enum WorkspacePresentation {
     if seconds < 86_400 { return "\(Int(seconds / 3_600)) 小时" }
     return "\(Int(seconds / 86_400)) 天"
   }
+
+  enum SubcallWarning: Int, Comparable {
+    case noFinalOutput, waitingStdin, log
+
+    static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+
+    var rgb: UInt32 { self == .log ? 0xf38b89 : 0xf2cd77 }
+
+    func message(line: String?) -> String {
+      switch self {
+      case .log: line ?? "日志出现错误"
+      case .waitingStdin: "疑似在等 stdin：管道没关，45 秒没有输出"
+      case .noFinalOutput: "结束但没有最终输出"
+      }
+    }
+  }
+
+  struct SubcallSummary: Equatable {
+    let text: String
+    let warning: SubcallWarning?
+  }
+
+  static func subcallWarning(_ call: WorkspaceSnapshot.Subcall) -> SubcallWarning? {
+    switch call.warning {
+    case AnyoneSubcallWarningLog.rawValue: .log
+    case AnyoneSubcallWarningWaitingStdin.rawValue: .waitingStdin
+    case AnyoneSubcallWarningNoFinalOutput.rawValue: .noFinalOutput
+    default: nil
+    }
+  }
+
+  static func subcallSummary(
+    _ calls: [WorkspaceSnapshot.Subcall], extraRunning: Int, now: Date
+  ) -> SubcallSummary? {
+    guard !calls.isEmpty || extraRunning > 0 else { return nil }
+    let running = calls.filter(\.isRunning)
+    let finished = calls.filter { !$0.isRunning }
+    let count = running.count + extraRunning
+    let warning = calls.compactMap(subcallWarning).max()
+    let prefix = warning == .log ? "⚠ ↳ " : "↳ "
+    let status = count > 0 ? "\(count) 个子调用运行中" : "子调用已结束"
+    var details = (running + finished).prefix(2).map {
+      "\(subcallName($0, includeEffort: false)) \(subcallDuration($0, now: now))"
+    }
+    if calls.count > 2 { details.append("…") }
+    if extraRunning > 0 { details.append("等 \(extraRunning) 个") }
+    return SubcallSummary(
+      text: "\(prefix)\(status)（\(details.joined(separator: "，"))）", warning: warning)
+  }
+
+  static func subcallName(_ call: WorkspaceSnapshot.Subcall, includeEffort: Bool = true) -> String {
+    [call.agentKind, call.model, includeEffort ? call.effort : nil]
+      .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+  }
+
+  static func subcallDuration(_ call: WorkspaceSnapshot.Subcall, now: Date) -> String {
+    let seconds = Int(max(0, (call.endedAt ?? now).timeIntervalSince(call.startedAt)))
+    if seconds < 60 { return "\(seconds)s" }
+    if seconds < 3_600 { return "\(seconds / 60)m" }
+    if seconds < 86_400 { return "\(seconds / 3_600)h \(seconds % 3_600 / 60)m" }
+    return "\(seconds / 86_400)d \(seconds % 86_400 / 3_600)h"
+  }
+
+  static func subcallCPU(_ call: WorkspaceSnapshot.Subcall) -> String {
+    let seconds = Double(call.cpuNS) / 1_000_000_000
+    return "CPU \(seconds.formatted(.number.precision(.fractionLength(1))))s"
+  }
+
+  static func subcallStatus(_ call: WorkspaceSnapshot.Subcall) -> String {
+    call.isRunning ? "运行中" : "已结束"
+  }
 }
 
 struct WorkspaceSidebarContent: Equatable {
