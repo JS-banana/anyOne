@@ -2,6 +2,7 @@
 //! This module never spawns processes or writes vendor data.
 
 mod identity;
+mod lines;
 #[cfg(test)]
 mod tests;
 mod title;
