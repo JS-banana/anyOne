@@ -181,6 +181,7 @@ final class WorkspaceSubcallDrawer: NSView {
     switch result {
     case .success:
       buffer.begin()
+      placeholder.stringValue = "暂无输出"
     case .failure(let error):
       followFailed = true
       placeholder.stringValue = error.message
@@ -213,7 +214,6 @@ final class WorkspaceSubcallDrawer: NSView {
         scrollY = lineY(at: anchor.index - droppingUTF16).map { $0 + anchor.offset } ?? 0
       }
     }
-    placeholder.stringValue = "日志为空"
     placeholder.isHidden = storage.length > 0
     if let container = logView.textContainer { logView.layoutManager?.ensureLayout(for: container) }
     var proposed = clip.bounds

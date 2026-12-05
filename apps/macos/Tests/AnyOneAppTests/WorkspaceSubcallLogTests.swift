@@ -56,6 +56,24 @@ struct WorkspaceSubcallLogTests {
     #expect(buffer.receive(event(oversized, reset: true)) == .replace(body + "end"))
   }
 
+  @Test func repeatedSmallAppendsKeepTheFirstLineComplete() {
+    let line = "[14:37:05] 日志\n"
+    let limit = WorkspaceSubcallLogBuffer.capacity
+    let full = String(repeating: line, count: limit / line.utf8.count)
+    var buffer = WorkspaceSubcallLogBuffer(id: 7)
+    buffer.select(.stderr)
+    buffer.begin()
+    _ = buffer.receive(event(full, reset: true))
+    // Fragmented chunks and a full-line chunk move the byte cut through timestamps and Unicode.
+    for _ in 0..<14 {
+      for chunk in ["[14:", "37:05] ", "日志", "\n", line] {
+        _ = buffer.receive(event(chunk))
+        #expect(buffer.text.hasPrefix(line))
+        #expect(buffer.text.utf8.count <= limit)
+      }
+    }
+  }
+
   @Test @MainActor func drawerOverlaysTerminalFrameAndKeepsScrollPosition() throws {
     _ = NSApplication.shared
     let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -84,6 +102,10 @@ struct WorkspaceSubcallLogTests {
     #expect(!text.isEditable && text.isSelectable)
     drawer.select(.stderr)
     drawer.followCompleted(.success(.done))
+    #expect(
+      drawer.subviews.compactMap { $0 as? NSTextField }.contains {
+        !$0.isHidden && $0.stringValue == "暂无输出"
+      })
     drawer.receive(event(String(repeating: "stderr line\n", count: 100), reset: true))
     #expect(abs(scroll.contentView.bounds.maxY - text.bounds.maxY) <= 2)
     drawer.receive(event("at the bottom\n"))

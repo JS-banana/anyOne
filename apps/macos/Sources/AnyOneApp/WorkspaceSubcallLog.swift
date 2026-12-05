@@ -72,25 +72,32 @@ struct WorkspaceSubcallLogBuffer {
 
   mutating func receive(_ event: WorkspaceSubcallLog) -> Edit? {
     guard accepting, event.id == id, event.stream == stream else { return nil }
+    guard event.reset || !event.text.isEmpty else { return nil }
+    let received = event.reset ? event.text : text + event.text
+    let start = Self.tailStart(received)
+    let kept = String(received[start...])
     if event.reset {
-      text = String(event.text[Self.tailStart(event.text, keeping: Self.capacity)...])
+      text = kept
       return .replace(text)
     }
-    guard !event.text.isEmpty else { return nil }
-
-    let appended = String(event.text[Self.tailStart(event.text, keeping: Self.capacity)...])
-    let keep = max(0, Self.capacity - event.text.utf8.count)
-    let start = Self.tailStart(text, keeping: keep)
-    let dropped = text[..<start].utf16.count
-    if dropped > 0 { text = String(text[start...]) }
-    text.append(appended)
-    return .append(appended, droppingUTF16: dropped)
+    let previousLength = text.utf16.count
+    let dropped = received[..<start].utf16.count
+    text = kept
+    // The line boundary can fall in either the old text or the new chunk.
+    return .append(
+      dropped <= previousLength ? event.text : kept,
+      droppingUTF16: min(dropped, previousLength))
   }
 
-  private static func tailStart(_ text: String, keeping count: Int) -> String.Index {
+  private static func tailStart(_ text: String) -> String.Index {
     let bytes = text.utf8
-    guard bytes.count > count else { return bytes.startIndex }
-    var start = bytes.index(bytes.endIndex, offsetBy: -count)
+    guard bytes.count > capacity else { return bytes.startIndex }
+    var start = bytes.index(bytes.endIndex, offsetBy: -capacity)
+    if bytes[bytes.index(before: start)] == 0x0a { return start }
+    let limit = bytes.index(start, offsetBy: 4_096, limitedBy: bytes.endIndex) ?? bytes.endIndex
+    if let newline = bytes[start..<limit].firstIndex(of: 0x0a) {
+      return bytes.index(after: newline)
+    }
     // A UTF-8 suffix can start inside a scalar.
     while start < bytes.endIndex, bytes[start] & 0xc0 == 0x80 {
       bytes.formIndex(after: &start)
