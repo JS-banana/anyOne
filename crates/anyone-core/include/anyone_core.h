@@ -123,6 +123,7 @@ enum AnyoneWorkspaceEventKind
   AnyoneWorkspaceStoreRebuilt = 4,
   AnyoneWorkspaceDaemonDisconnected = 5,
   AnyoneWorkspaceNotification = 6,
+  AnyoneWorkspaceSubcallLog = 7,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneWorkspaceEventKind AnyoneWorkspaceEventKind;
@@ -204,6 +205,40 @@ typedef enum AnyoneLifecycle AnyoneLifecycle;
 typedef uint32_t AnyoneLifecycle;
 #endif // __STDC_VERSION__ >= 202311L
 
+enum AnyoneSubcallStdin
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneSubcallStdinOther = 0,
+  AnyoneSubcallStdinTerminal = 1,
+  AnyoneSubcallStdinPipeOpen = 2,
+  AnyoneSubcallStdinPipeClosed = 3,
+  AnyoneSubcallStdinFile = 4,
+  AnyoneSubcallStdinDevNull = 5,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneSubcallStdin AnyoneSubcallStdin;
+#else
+typedef uint32_t AnyoneSubcallStdin;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyoneSubcallWarning
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneSubcallNoWarning = 0,
+  AnyoneSubcallWarningLog = 1,
+  AnyoneSubcallWarningWaitingStdin = 2,
+  AnyoneSubcallWarningNoFinalOutput = 3,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneSubcallWarning AnyoneSubcallWarning;
+#else
+typedef uint32_t AnyoneSubcallWarning;
+#endif // __STDC_VERSION__ >= 202311L
+
 enum AnyoneWorkspaceOutcome
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
@@ -218,6 +253,21 @@ enum AnyoneWorkspaceOutcome
 typedef enum AnyoneWorkspaceOutcome AnyoneWorkspaceOutcome;
 #else
 typedef uint32_t AnyoneWorkspaceOutcome;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyoneSubcallStream
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneSubcallStdout = 0,
+  AnyoneSubcallStderr = 1,
+  AnyoneSubcallResult = 2,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneSubcallStream AnyoneSubcallStream;
+#else
+typedef uint32_t AnyoneSubcallStream;
 #endif // __STDC_VERSION__ >= 202311L
 
 enum AnyoneRenderResult
@@ -384,7 +434,42 @@ typedef struct {
    */
   int64_t created_at;
   int64_t last_active_at;
+  /**
+   * Running calls beyond the eight retained entries for this session.
+   */
+  size_t extra_running_subcalls;
 } AnyoneWorkspaceSession;
+
+typedef struct {
+  /**
+   * Nonzero, stable for this workspace lifetime.
+   */
+  uint64_t id;
+  AnyoneUuid session;
+  int32_t pid;
+  AnyoneText agent_kind;
+  AnyoneText model;
+  AnyoneText effort;
+  AnyoneText cwd;
+  /**
+   * Unix epoch milliseconds.
+   */
+  int64_t started_at_ms;
+  /**
+   * Unix epoch milliseconds. Zero while running.
+   */
+  int64_t ended_at_ms;
+  /**
+   * Sampled process user + system CPU time, in nanoseconds.
+   */
+  uint64_t cpu_ns;
+  AnyoneSubcallStdin stdin_kind;
+  AnyoneText stdout_path;
+  AnyoneText stderr_path;
+  AnyoneText result_path;
+  AnyoneSubcallWarning warning;
+  AnyoneText warning_line;
+} AnyoneSubcallSnapshot;
 
 /**
  * Arrays and UTF-8 slices (NULL = absent; non-NULL with length zero = empty)
@@ -408,7 +493,20 @@ typedef struct {
   bool environment_refresh_finished;
   bool environment_refresh_ok;
   uint64_t environment_refresh_ms;
+  const AnyoneSubcallSnapshot *subcalls;
+  size_t subcall_count;
 } AnyoneWorkspaceSnapshot;
+
+/**
+ * Borrowed until the callback returns. A reset replaces the previous text,
+ * including when its text is empty. Otherwise append the text.
+ */
+typedef struct {
+  uint64_t id;
+  AnyoneSubcallStream stream;
+  bool reset;
+  AnyoneText text;
+} AnyoneSubcallLog;
 
 /**
  * All pointers are valid only for the callback. Inactive fields are zero/NULL.
@@ -437,6 +535,7 @@ typedef struct {
   AnyoneUuid uuid;
   AnyoneText notification_title;
   AnyoneText notification_body;
+  const AnyoneSubcallLog *subcall_log;
 } AnyoneWorkspaceEvent;
 
 typedef struct {
@@ -790,6 +889,26 @@ AnyoneStatus anyone_workspace_set_app_active_at(const AnyoneWorkspace *ws,
                                                 bool active,
                                                 uint64_t event_time,
                                                 uint64_t *request);
+
+/**
+ * Queues following a log stream (AnyoneSubcallStream value). Replaces any
+ * previous follow. Completion precedes the first AnyoneWorkspaceSubcallLog.
+ *
+ * # Safety
+ * Keep ws live for this call and lend exclusive writable request storage.
+ */
+AnyoneStatus anyone_workspace_follow_subcall_log(const AnyoneWorkspace *ws,
+                                                 uint64_t id,
+                                                 uint32_t stream,
+                                                 uint64_t *request);
+
+/**
+ * Queues stopping the workspace's current log follow, if any.
+ *
+ * # Safety
+ * Keep ws live for this call and lend exclusive writable request storage.
+ */
+AnyoneStatus anyone_workspace_stop_subcall_log(const AnyoneWorkspace *ws, uint64_t *request);
 
 /**
  * Statically borrowed UTF-8; do not free.

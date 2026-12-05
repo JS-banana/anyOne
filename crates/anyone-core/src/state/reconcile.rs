@@ -79,6 +79,7 @@ impl State {
                 self.inventory.incompatible = false;
                 self.inventory.retry_delay = Duration::ZERO;
                 self.reconcile(sessions);
+                self.subcalls.reconciled();
             }
             Err(error) => {
                 // Downgrade neither Live nor Closing on failed observation.
@@ -354,6 +355,9 @@ impl State {
             let mut session = Session::new(remote.uuid, row);
             session.remote = Some(remote.size);
             self.sessions.push(session);
+            if kind == AgentKind::Shell {
+                self.subcalls.request_scan();
+            }
             self.push.pending = true;
             self.runtime
                 .watch_exit(remote.uuid, remote.pid)

@@ -19,6 +19,7 @@ struct Snapshot {
     projects: Vec<(i64, String, String)>,
     profiles: Vec<(i64, Vec<Option<String>>, bool, AnyoneOptionAsAlt)>,
     sessions: Vec<Session>,
+    subcalls: Vec<CopiedSubcall>,
     active: bool,
     running: usize,
     focused: Option<AnyoneUuid>,
@@ -33,6 +34,20 @@ struct Session {
     strings: [Option<String>; 6],
     created: i64,
     active: i64,
+    extra_running_subcalls: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CopiedSubcall {
+    id: u64,
+    session: AnyoneUuid,
+    pid: i32,
+    started_at_ms: i64,
+    ended_at_ms: i64,
+    cpu_ns: u64,
+    stdin: AnyoneSubcallStdin,
+    warning: AnyoneSubcallWarning,
+    strings: [Option<String>; 8],
 }
 
 #[derive(Debug)]
@@ -46,6 +61,7 @@ enum Seen {
         Option<AnyoneUuid>,
     ),
     Dirty(u64, bool),
+    SubcallLog(u64, AnyoneSubcallStream, bool, String),
     Reentrant(String, [AnyoneStatus; 3], bool),
 }
 
@@ -106,6 +122,31 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                             ],
                             created: s.created_at,
                             active: s.last_active_at,
+                            extra_running_subcalls: s.extra_running_subcalls,
+                        })
+                        .collect(),
+                    subcalls: input(s.subcalls, s.subcall_count)
+                        .unwrap()
+                        .iter()
+                        .map(|c| CopiedSubcall {
+                            id: c.id,
+                            session: c.session,
+                            pid: c.pid,
+                            started_at_ms: c.started_at_ms,
+                            ended_at_ms: c.ended_at_ms,
+                            cpu_ns: c.cpu_ns,
+                            stdin: c.stdin_kind,
+                            warning: c.warning,
+                            strings: [
+                                read(c.agent_kind),
+                                read(c.model),
+                                read(c.effort),
+                                read(c.cwd),
+                                read(c.stdout_path),
+                                read(c.stderr_path),
+                                read(c.result_path),
+                                read(c.warning_line),
+                            ],
                         })
                         .collect(),
                     active: s.app_active,
@@ -120,6 +161,10 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                 event.row_id,
                 event.has_uuid.then_some(event.uuid),
             ),
+            AnyoneWorkspaceEventKind::AnyoneWorkspaceSubcallLog => {
+                let log = &*event.subcall_log;
+                Seen::SubcallLog(log.id, log.stream, log.reset, read(log.text).unwrap())
+            }
             AnyoneWorkspaceEventKind::AnyoneWorkspaceIo => {
                 let io = &*event.io;
                 if io.kind != AnyoneEventKind::AnyoneDirty {
@@ -463,5 +508,208 @@ fn workspace_abi_snapshots_commands_and_borrowed_terminal() {
         reopened.snapshot(|s| s.sessions.is_empty());
         reopened.command(|ws, out| anyone_workspace_remove_project(ws, project, out));
         reopened.snapshot(|s| s.projects.is_empty());
+    }
+}
+
+#[test]
+fn workspace_abi_copies_real_subcall_and_follows_its_log() {
+    let daemon = Embedded::new();
+    let home = daemon.home.path().canonicalize().unwrap();
+    let dir = home.to_str().unwrap();
+    let fake = home.join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+printf 'first result\n' > result
+printf 'ERROR: not logged in.\n' >&2
+printf '%s\n' "$$" > ready
+while [ ! -e finish ]; do /bin/sleep .025; done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    for kind in ["claude", "agy"] {
+        let path = home.join(kind);
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\n: > ready-{kind}\nwhile [ ! -e finish ]; do /bin/sleep .025; done\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let runtime = daemon.runtime(Box::new(|_, _| {}));
+    let uuid = crate::io::new_uuid().unwrap();
+    let spawned = runtime.spawn_resolved(uuid, crate::agents::LaunchSpec {
+        argv: ["/bin/sh", "-c", r#"
+            ./codex exec -m gpt-sol -c model_reasoning_effort=high -o result </dev/null >stdout 2>stderr &
+            ./claude -p --resume --system-prompt '--model=SECRET' \
+                --resume --system-prompt '--model=gpt-SECRET' --from-pr --append-system-prompt '-m SECRET' \
+                --settings '--effort=SECRET' --mcp-config '--model=SECRET' \
+                -- 'literal --model=SECRET -m SECRET --effort=SECRET' &
+            ./agy --add-dir '-p' -p '--model=SECRET' --effort=SECRET &
+            wait
+        "#]
+            .map(Into::into).to_vec(),
+        cwd: home.clone(),
+        env: vec![],
+        ignored_env: vec![],
+    }, state::Size { cols: 80, rows: 24, cell_w: 8, cell_h: 16 }, Default::default()).unwrap();
+    let started = crate::observe::start_time(spawned.pid).unwrap().unwrap();
+    let (mut db, _) = store::Store::open_at(&home).unwrap();
+    let project_id = db
+        .insert_project(&store::ProjectFields {
+            key: dir.into(),
+            name: "subcall".into(),
+            root_path: dir.into(),
+            git_common_dir: None,
+            sort_order: 0,
+            created_at: 0,
+        })
+        .unwrap();
+    let profile = db
+        .load()
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.fields.agent_kind == "codex")
+        .unwrap();
+    let id = std::str::from_utf8(uuid.as_bytes()).unwrap();
+    db.insert_session_with_fingerprint(
+        &store::NewSession {
+            id,
+            project_id,
+            cwd: dir,
+            launch: store::SessionLaunch::Profile(profile.id),
+            status: store::SessionStatus {
+                state: "Ready",
+                unread: false,
+                last_active_at: 1,
+            },
+            created_at: 1,
+        },
+        Some((spawned.pid as u32, started)),
+    )
+    .unwrap();
+    drop(db);
+    drop(runtime);
+    let mut pid = None;
+    eventually(|| {
+        pid = fs::read_to_string(home.join("ready"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok());
+        pid.is_some() && home.join("ready-claude").exists() && home.join("ready-agy").exists()
+    });
+    let pid = pid.unwrap();
+    let mut client = Client::open(&home).unwrap();
+    let snapshot = client.snapshot(|s| s.subcalls.len() == 3);
+    // The callback copied the complete snapshot, including every subcall text field.
+    assert!(!format!("{snapshot:?}").contains("SECRET"));
+    for kind in ["claude", "agy"] {
+        let call = snapshot
+            .subcalls
+            .iter()
+            .find(|c| c.strings[0].as_deref() == Some(kind))
+            .unwrap();
+        assert_eq!(call.strings[1..3], [None, None]);
+    }
+    let call = snapshot.subcalls.iter().find(|c| c.pid == pid).unwrap();
+    assert_ne!(call.id, 0);
+    assert_eq!(call.session, uuid.into());
+    assert_eq!(call.pid, pid);
+    assert_eq!(
+        call.started_at_ms,
+        crate::observe::start_time(pid).unwrap().unwrap() / 1000
+    );
+    assert_eq!(call.ended_at_ms, 0);
+    assert_eq!(call.stdin, AnyoneSubcallStdin::AnyoneSubcallStdinDevNull);
+    assert_eq!(call.warning, AnyoneSubcallWarning::AnyoneSubcallWarningLog);
+    assert_eq!(
+        call.strings,
+        [
+            Some("codex".into()),
+            Some("gpt-sol".into()),
+            Some("high".into()),
+            Some(dir.into()),
+            Some(format!("{dir}/stdout")),
+            Some(format!("{dir}/stderr")),
+            Some(format!("{dir}/result")),
+            Some("ERROR: not logged in.".into()),
+        ]
+    );
+    assert_eq!(snapshot.sessions[0].extra_running_subcalls, 0);
+
+    // SAFETY: Client owns the workspace and lends exclusive request storage.
+    unsafe {
+        let mut request = u64::MAX;
+        assert_eq!(
+            anyone_workspace_follow_subcall_log(client.ws, call.id, u32::MAX, &mut request),
+            AnyoneStatus::AnyoneInvalidArgument
+        );
+        assert_eq!(request, 0);
+        client.command(|ws, out| {
+            anyone_workspace_follow_subcall_log(
+                ws,
+                call.id,
+                AnyoneSubcallStream::AnyoneSubcallResult as u32,
+                out,
+            )
+        });
+        let log = client.wait(|e| matches!(e, Seen::SubcallLog(..)));
+        let Seen::SubcallLog(id, stream, reset, text) = log else {
+            unreachable!()
+        };
+        assert_eq!(
+            (id, stream, reset, text.as_str()),
+            (
+                call.id,
+                AnyoneSubcallStream::AnyoneSubcallResult,
+                true,
+                "first result\n"
+            )
+        );
+        client.command(|ws, out| anyone_workspace_stop_subcall_log(ws, out));
+    }
+
+    fs::write(home.join("finish"), b"").unwrap();
+    let done = client.snapshot(|s| {
+        s.subcalls
+            .iter()
+            .any(|c| c.id == call.id && c.ended_at_ms > 0)
+    });
+    let ended = done.subcalls.iter().find(|c| c.id == call.id).unwrap();
+    assert_eq!(ended.warning, AnyoneSubcallWarning::AnyoneSubcallWarningLog);
+}
+
+#[test]
+fn c_subcall_stdin_kind_compiles_with_stdio_in_either_order() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
+    for headers in [
+        "#include <stdio.h>\n#include \"anyone_core.h\"",
+        "#include \"anyone_core.h\"\n#include <stdio.h>",
+    ] {
+        let mut compiler = Command::new("/usr/bin/cc")
+            .args(["-std=c11", "-Wall", "-Werror", "-fsyntax-only", "-I"])
+            .arg(&include)
+            .args(["-x", "c", "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            compiler.stdin.take().unwrap(),
+            "{headers}\nAnyoneSubcallStdin f(AnyoneSubcallSnapshot s) {{ return s.stdin_kind; }}"
+        )
+        .unwrap();
+        let result = compiler.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 }

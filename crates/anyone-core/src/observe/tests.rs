@@ -1,5 +1,6 @@
 use super::*;
 use std::fs::File;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
 struct Sleeper(Child);
@@ -114,7 +115,7 @@ fn parses_darwin_arguments_without_copying_the_environment() {
     );
     assert!(parse_arguments(&buffer[..12]).is_none());
     let mut truncated = 2i32.to_ne_bytes().to_vec();
-    truncated.extend_from_slice(b"/node\0node\0unterminated");
+    truncated.extend_from_slice(b"/node\0\0\0node\0unterminated");
     assert!(parse_arguments(&truncated).is_none());
 }
 
@@ -172,6 +173,42 @@ fn session_marker_distinguishes_hidden_environment_from_a_complete_miss() {
     assert_eq!(session_marker(&buffer, b"match"), SessionProcess::Running);
     assert_eq!(
         session_marker(&buffer[..buffer.len() - 1], b"match"),
+        SessionProcess::Incomplete
+    );
+}
+
+#[test]
+fn empty_darwin_argv_zero_does_not_shift_into_the_environment() {
+    let child = Sleeper(
+        Command::new(std::env::current_exe().unwrap())
+            .arg0("")
+            .args([
+                "--exact",
+                "observe::tests::session_marker_child_fixture",
+                "--ignored",
+            ])
+            .env_clear()
+            .env("ANYONE_SESSION_ID", "fixture")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut buffer = argument_buffer().unwrap();
+    let bytes = process_strings(child.0.id() as i32, &mut buffer)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes[..4], &4i32.to_ne_bytes());
+    let path_end = bytes[4..].iter().position(|&byte| byte == 0).unwrap();
+    let offset = 4 + (path_end + 1).next_multiple_of(8);
+    assert!(bytes[offset..].starts_with(
+        b"\0--exact\0observe::tests::session_marker_child_fixture\0--ignored\0ANYONE_SESSION_ID=fixture\0"
+    ));
+    let mut skipped = bytes[offset + 1..].split_inclusive(|&b| b == 0);
+    assert_eq!(skipped.nth(3), Some(&b"ANYONE_SESSION_ID=fixture\0"[..]));
+    assert!(parse_arguments(bytes).is_none());
+    assert_eq!(
+        session_marker(bytes, b"fixture"),
         SessionProcess::Incomplete
     );
 }

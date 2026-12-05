@@ -8,6 +8,7 @@ pub struct WorkspaceSnapshot {
     pub projects: Vec<store::Project>,
     pub profiles: Vec<ProfileSnapshot>,
     pub sessions: Vec<SessionSnapshot>,
+    pub subcalls: Vec<SubcallSnapshot>,
     pub running_count: usize,
     pub prevent_sleep: bool,
     pub focused: Option<Uuid>,
@@ -51,6 +52,7 @@ pub struct SessionSnapshot {
     pub displaced: bool,
     pub created_at: i64,
     pub last_active_at: i64,
+    pub extra_running_subcalls: usize,
 }
 
 #[derive(Default)]
@@ -84,6 +86,7 @@ impl State {
             })
             .collect();
         let mut running_count = 0;
+        let overflow = self.subcalls.overflow();
         let sessions = self
             .sessions
             .iter()
@@ -115,6 +118,7 @@ impl State {
                     displaced: s.displaced,
                     created_at: row.created_at,
                     last_active_at: row.last_active_at,
+                    extra_running_subcalls: overflow.get(&s.uuid).copied().unwrap_or(0),
                 }
             })
             .collect();
@@ -123,6 +127,7 @@ impl State {
             projects: self.projects.clone(),
             profiles,
             sessions,
+            subcalls: self.subcalls.snapshots(Instant::now()),
             running_count,
             prevent_sleep: running_count != 0,
             focused: self.focused,
