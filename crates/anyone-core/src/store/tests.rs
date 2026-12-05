@@ -599,3 +599,98 @@ fn redacts_database_supplied_error_messages_in_display_and_debug() {
     assert!(!format!("{error:?}").contains("fixture-secret"));
     assert!(std::error::Error::source(&error).is_none());
 }
+
+#[test]
+fn adds_transcript_schema_to_existing_v6_sessions() {
+    let temp = temp();
+    let db = temp.path().join(DB);
+    write_private(&db, b"");
+    let mut conn = Connection::open(&db).unwrap();
+    migrate(&mut conn, 0, &MIGRATIONS[..6]).unwrap();
+    seed_defaults(&mut conn).unwrap();
+    let mut legacy = Store { conn };
+    let project = legacy.insert_project(&sample_project()).unwrap();
+    legacy
+        .insert_session(&new_session(project, SessionLaunch::Profile(1)))
+        .unwrap();
+    drop(legacy);
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let workspace = store.load().unwrap();
+    assert_eq!(pragma::<i64>(&store.conn, "user_version"), 7);
+    assert_eq!(workspace.sessions.len(), 1);
+    assert_eq!(workspace.sessions[0].observed_model, None);
+    assert_eq!(workspace.sessions[0].context_tokens, None);
+    assert!(workspace.transcripts.is_empty());
+}
+
+#[test]
+fn commits_all_cursor_values_atomically_and_cascades_on_session_delete() {
+    use crate::agents::{lines::Position, usage::Tokens};
+
+    let temp = temp();
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let project = store.insert_project(&sample_project()).unwrap();
+    let row = store
+        .insert_session(&new_session(project, SessionLaunch::Profile(4)))
+        .unwrap();
+    let id = row.id.as_str();
+    let pi_ids = ["response".to_owned()];
+    let cursor = |path, offset, output, ids| CursorWrite {
+        path,
+        position: Position {
+            dev: 1,
+            inode: 2,
+            offset,
+        },
+        tokens: Tokens {
+            output,
+            ..Tokens::default()
+        },
+        dedupe_key: None,
+        reset: false,
+        pi_ids: ids,
+    };
+    store
+        .save_transcripts(
+            id,
+            Some("original"),
+            Some(1),
+            [cursor("a", 50, 600, &pi_ids)],
+        )
+        .unwrap();
+    // A duplicate response id forces the second cursor write to fail, after
+    // the first cursor and the session-level fields have already been updated.
+    assert!(
+        store
+            .save_transcripts(
+                id,
+                Some("failed"),
+                Some(2),
+                [cursor("b", 80, 500, &[]), cursor("a", 90, 800, &pi_ids)]
+            )
+            .is_err()
+    );
+    let workspace = store.load().unwrap();
+    assert_eq!(
+        workspace.sessions[0].observed_model.as_deref(),
+        Some("original")
+    );
+    assert_eq!(workspace.sessions[0].context_tokens, Some(1));
+    let files = &workspace.transcripts[id];
+    assert_eq!(files.len(), 1);
+    assert_eq!(files["a"].position.offset, 50);
+    assert_eq!(files["a"].tokens.output, 600);
+    store
+        .conn
+        .execute("DELETE FROM sessions WHERE id = ?1", [id])
+        .unwrap();
+    for table in ["transcript_cursors", "transcript_pi_responses"] {
+        let count: u64 = store
+            .conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap() as u64;
+        assert_eq!(count, 0);
+    }
+}

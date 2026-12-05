@@ -43,6 +43,8 @@ fn session(kind: AgentKind, cwd: &Path) -> Session {
         },
         vendor_session_id: None,
         transcript_path: None,
+        observed_model: None,
+        context_tokens: None,
         title: None,
         title_is_manual: false,
         state: "Dormant".into(),

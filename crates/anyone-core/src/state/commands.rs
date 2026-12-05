@@ -603,7 +603,8 @@ impl State {
         };
         self.store
             .record_spawn(&s.row.id, state.as_str(), time, pid_unsigned, started)?;
-        if s.row.reset_vendor_on_spawn {
+        let path_reset = s.row.reset_vendor_on_spawn;
+        if path_reset {
             s.row.vendor_session_id = None;
             s.row.transcript_path = None;
             s.title_scan = agents::TitleScan::default();
@@ -618,6 +619,9 @@ impl State {
         s.row.last_error = None;
         s.row.spawn_uncertain = false;
         s.agy_auth_grace = Session::saved_auth_grace(&s.row);
+        if path_reset {
+            self.transcript_binding_changed(index, Instant::now());
+        }
         if state == Lifecycle::Ready {
             self.subcalls.request_scan();
         }

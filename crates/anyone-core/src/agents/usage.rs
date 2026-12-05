@@ -66,8 +66,8 @@ pub(crate) struct Usage {
     speed: Speed,
     claude: Claude,
     codex: Codex,
-    pub(super) pi_ids: HashSet<String>,
-    pub(super) new_pi_ids: Vec<String>,
+    pub(crate) pi_ids: HashSet<String>,
+    pub(crate) new_pi_ids: Vec<String>,
     agy: Agy,
 }
 
@@ -175,6 +175,35 @@ struct Agy {
 }
 
 impl Usage {
+    pub(crate) fn restore_key(&mut self, kind: AgentKind, key: String) {
+        match kind {
+            AgentKind::Claude => self.claude.responses.push_back(ClaudeResponse {
+                id: key,
+                timing: None,
+            }),
+            AgentKind::Agy => self.agy.step = key.parse().ok(),
+            _ => (),
+        }
+    }
+
+    pub(crate) fn key(&self) -> Option<String> {
+        self.claude
+            .responses
+            .back()
+            .map(|r| r.id.clone())
+            .or_else(|| self.agy.step.map(|step| step.to_string()))
+    }
+
+    pub(crate) fn forget_timing(&mut self) {
+        self.speed = Speed::default();
+        self.claude.anchors.clear();
+        for response in &mut self.claude.responses {
+            response.timing = None;
+        }
+        self.codex = Codex::default();
+        self.agy.pending = None;
+    }
+
     pub(crate) fn rate(&self) -> f64 {
         self.speed.rate()
     }

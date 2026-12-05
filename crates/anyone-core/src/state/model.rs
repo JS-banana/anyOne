@@ -48,6 +48,7 @@ pub(super) struct Session {
     pub vendor_lookup: metadata::VendorLookup,
     pub title_scan: crate::agents::TitleScan,
     pub terminal_title: Option<String>,
+    pub transcripts: transcripts::Transcripts,
 }
 
 impl Session {
@@ -68,6 +69,7 @@ impl Session {
             vendor_lookup: metadata::VendorLookup::default(),
             title_scan: crate::agents::TitleScan::default(),
             terminal_title: None,
+            transcripts: transcripts::Transcripts::default(),
         }
     }
 
@@ -124,12 +126,14 @@ pub(super) struct State {
     #[cfg(test)]
     pub scan_session: fn(&[u8]) -> std::io::Result<crate::observe::SessionProcess>,
     pub push: Push,
+    pub transcript_turn: usize,
+    pub transcript_resume: Option<Instant>,
 }
 
 impl State {
     pub(super) fn new(
         store: store::Store,
-        model: store::Workspace,
+        mut model: store::Workspace,
         runtime: Arc<Runtime>,
         mailbox: Arc<Mailbox>,
         home: PathBuf,
@@ -153,7 +157,13 @@ impl State {
                 .into_iter()
                 .filter_map(|row| {
                     let uuid = Uuid::new(row.id.as_bytes().try_into().ok()?)?;
-                    Some(Session::new(uuid, row))
+                    let mut session = Session::new(uuid, row);
+                    let files = model
+                        .transcripts
+                        .remove(&session.row.id)
+                        .unwrap_or_default();
+                    session.transcripts.restore(&session.row, files);
+                    Some(session)
                 })
                 .collect(),
             focused: None,
@@ -169,6 +179,8 @@ impl State {
             #[cfg(test)]
             scan_session: crate::observe::session_process,
             push: Push::default(),
+            transcript_turn: 0,
+            transcript_resume: None,
         }
     }
 
@@ -230,6 +242,11 @@ impl State {
                 self.tick_vendor_lookup(Instant::now());
             }
             let now = Instant::now();
+            if !self.inventory.listing
+                && self.transcript_deadline(now).is_some_and(|due| due <= now)
+            {
+                self.tick_transcripts(now);
+            }
             if self.subcall_deadline(now).is_some_and(|due| due <= now) {
                 self.tick_subcalls(now);
             }
@@ -252,6 +269,11 @@ impl State {
                 .chain(self.inventory.due.filter(|_| !self.inventory.listing))
                 .chain(self.attach_deadline(allow_attach))
                 .chain(self.subcall_deadline(Instant::now()))
+                .chain(
+                    (!self.inventory.listing)
+                        .then(|| self.transcript_deadline(Instant::now()))
+                        .flatten(),
+                )
                 .chain(
                     (!self.inventory.listing)
                         .then(|| self.auth_deadline())
@@ -400,6 +422,7 @@ impl State {
     }
 
     pub(super) fn exited(&mut self, index: usize, exit: Exit) -> Result<(), Error> {
+        let newly_ended = !self.sessions[index].ended();
         self.lookup_vendor_on_exit(index);
         let s = &mut self.sessions[index];
         s.pending_auth = None;
@@ -449,13 +472,20 @@ impl State {
             self.subcalls.request_scan();
             self.push.pending = true;
         }
-        if s.row.closing {
+        if newly_ended {
+            self.transcript_exit(index, Instant::now());
+        }
+        if self.sessions[index].row.closing {
             self.archive(index)?;
         }
         Ok(())
     }
 
     pub(super) fn archive(&mut self, index: usize) -> Result<(), Error> {
+        if self.sessions[index].transcripts.exit_pending() {
+            return Ok(());
+        }
+        self.save_transcript(index, Instant::now())?;
         let s = &self.sessions[index];
         self.store.archive_session(&s.row.id, now()?)?;
         if let Some(id) = s.core_id {

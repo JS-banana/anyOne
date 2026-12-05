@@ -4,37 +4,84 @@ use std::{
     ops::ControlFlow,
     os::unix::fs::MetadataExt,
     path::Path,
+    time::Instant,
 };
 
-pub(super) enum LineEvent<'a> {
+pub(crate) enum LineEvent<'a> {
     Reset,
     Line(&'a [u8]),
+}
+
+/// Only newline-terminated lines advance the restorable offset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Position {
+    pub dev: u64,
+    pub inode: u64,
+    pub offset: u64,
+}
+
+pub(crate) struct Batch<B> {
+    pub consumed: u64,
+    pub read: u64,
+    pub more: bool,
+    pub result: Option<B>,
+}
+
+impl<B> Default for Batch<B> {
+    fn default() -> Self {
+        Self {
+            consumed: 0,
+            read: 0,
+            more: false,
+            result: None,
+        }
+    }
 }
 
 /// Follow complete, bounded lines in a regular transcript. A missing file
 /// leaves the cursor alone. Replacement and truncation discard the partial line.
 #[derive(Default)]
-pub(super) struct Lines {
+pub(crate) struct Lines {
     identity: Option<(u64, u64)>,
     offset: u64,
+    complete_offset: u64,
     line: Vec<u8>,
     skipping: bool,
     skipped: u64,
 }
 
 impl Lines {
-    pub(super) fn read<B>(
+    pub(crate) fn resume(position: Option<Position>) -> Self {
+        position.map_or_else(Self::default, |p| Self {
+            identity: Some((p.dev, p.inode)),
+            offset: p.offset,
+            complete_offset: p.offset,
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn position(&self) -> Option<Position> {
+        let (dev, inode) = self.identity?;
+        Some(Position {
+            dev,
+            inode,
+            offset: self.complete_offset,
+        })
+    }
+
+    pub(crate) fn read<B>(
         &mut self,
         path: &Path,
         budget: u64,
         line_limit: usize,
+        deadline: Option<Instant>,
         mut visit: impl FnMut(LineEvent<'_>) -> ControlFlow<B>,
-    ) -> (u64, Option<B>) {
+    ) -> Batch<B> {
         let Some(mut file) = open_transcript(path) else {
-            return (0, None);
+            return Batch::default();
         };
         let Ok(metadata) = file.metadata() else {
-            return (0, None);
+            return Batch::default();
         };
         let identity = (metadata.dev(), metadata.ino());
         if self.identity != Some(identity) || metadata.len() < self.offset {
@@ -44,20 +91,31 @@ impl Lines {
                 ..Self::default()
             };
             if replaced && let ControlFlow::Break(value) = visit(LineEvent::Reset) {
-                return (0, Some(value));
+                return Batch {
+                    result: Some(value),
+                    ..Batch::default()
+                };
             }
         }
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return (0, None);
+            return Batch::default();
         }
         let start = self.offset;
+        let budget = budget.min(metadata.len().saturating_sub(start));
         let mut reader = BufReader::new(file.take(budget));
+        let mut failed = false;
         let result = loop {
+            if reader.buffer().is_empty() && deadline.is_some_and(|until| Instant::now() >= until) {
+                break None;
+            }
             let bytes = match reader.fill_buf() {
                 Ok([]) => break None,
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break None,
+                Err(_) => {
+                    failed = true;
+                    break None;
+                }
             };
             let newline = find_byte(bytes, b'\n');
             let end = newline.unwrap_or(bytes.len());
@@ -72,7 +130,7 @@ impl Lines {
                     self.line.extend_from_slice(&bytes[..end]);
                     if newline.is_some() {
                         result = visit(LineEvent::Line(&self.line));
-                        self.line.clear();
+                        self.line = Vec::new();
                     }
                 }
             }
@@ -83,11 +141,19 @@ impl Lines {
             let consumed = end + usize::from(newline.is_some());
             reader.consume(consumed);
             self.offset += consumed as u64;
+            if newline.is_some() {
+                self.complete_offset = self.offset;
+            }
             if let ControlFlow::Break(value) = result {
                 break Some(value);
             }
         };
-        (self.offset - start, result)
+        Batch {
+            consumed: self.offset - start,
+            read: budget - reader.get_ref().limit(),
+            more: !failed && self.offset < metadata.len(),
+            result,
+        }
     }
 }
 
@@ -112,14 +178,14 @@ mod tests {
         let mut seen = Vec::new();
         let mut read = |lines: &mut Lines, budget| {
             lines
-                .read::<()>(&path, budget, 4, |event| {
+                .read::<()>(&path, budget, 4, None, |event| {
                     match event {
                         LineEvent::Line(line) => seen.push(line.to_vec()),
                         LineEvent::Reset => panic!("unexpected replacement"),
                     }
                     ControlFlow::Continue(())
                 })
-                .0
+                .read
         };
         assert_eq!(read(&mut lines, 1), 1);
         assert_eq!(read(&mut lines, 6), 6);
@@ -147,14 +213,14 @@ mod tests {
         let mut seen = Vec::new();
         let mut read = || {
             lines
-                .read::<()>(&path, 100, 32, |event| {
+                .read::<()>(&path, 100, 32, None, |event| {
                     seen.push(match event {
                         LineEvent::Reset => None,
                         LineEvent::Line(line) => Some(line.to_vec()),
                     });
                     ControlFlow::Continue(())
                 })
-                .0
+                .read
         };
         assert_eq!(read(), 11);
         fs::rename(&path, &original).unwrap();

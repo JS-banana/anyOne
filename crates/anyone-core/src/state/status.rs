@@ -187,6 +187,8 @@ impl State {
         let mut running_since = Vec::new();
         let mut read_title = false;
         let mut scan_subcalls = false;
+        let mut transcript_boundary = false;
+        let mut transcript_finish = false;
         for change in &summary.status_changes {
             let status = &change.status;
             s.pending_auth = None;
@@ -213,6 +215,10 @@ impl State {
             read_title |= lifecycle != next || next == Lifecycle::Ready;
             if lifecycle != next {
                 changed = true;
+                if matches!(next, Lifecycle::Ready | Lifecycle::WaitingInput(_)) {
+                    transcript_boundary = true;
+                    transcript_finish |= lifecycle == Lifecycle::Running;
+                }
                 scan_subcalls |= matches!(
                     next,
                     Lifecycle::Ready | Lifecycle::WaitingInput(_) | Lifecycle::Error
@@ -273,6 +279,14 @@ impl State {
         }
         if scan_subcalls {
             self.subcalls.request_scan();
+        }
+        if changed {
+            self.transcript_activity_changed(
+                index,
+                transcript_boundary,
+                transcript_finish,
+                Instant::now(),
+            );
         }
         if read_title {
             self.read_title(index);

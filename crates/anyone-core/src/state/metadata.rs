@@ -216,6 +216,7 @@ impl State {
         if path_changed {
             s.title_scan = agents::TitleScan::default();
             self.push.pending = true;
+            self.transcript_binding_changed(index, Instant::now());
             self.read_title(index);
         }
         Ok(())

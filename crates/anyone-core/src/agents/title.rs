@@ -31,10 +31,11 @@ impl TitleScan {
         if self.finished || kind == AgentKind::Shell {
             return None;
         }
-        let (bytes, title) = self.lines.read(
+        let batch = self.lines.read(
             path,
             SCAN_LIMIT - self.scanned,
             MAX_TRANSCRIPT_LINE,
+            None,
             |event| match event {
                 LineEvent::Line(line) => {
                     parse_title(kind, line).map_or(ControlFlow::Continue(()), ControlFlow::Break)
@@ -42,7 +43,8 @@ impl TitleScan {
                 LineEvent::Reset => ControlFlow::Continue(()),
             },
         );
-        self.scanned += bytes;
+        let title = batch.result;
+        self.scanned += batch.consumed;
         if title.is_some() || self.scanned == SCAN_LIMIT {
             self.finished = true;
             self.lines = Lines::default();
