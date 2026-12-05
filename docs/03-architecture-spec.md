@@ -30,7 +30,7 @@ anyoned ── 薄 PTY 宿主（Rust）
 ```
 
 - **M1** 先由核心在 App 进程内持有 PTY，把终端质量做好；**M2** 再把 PTY 迁到 `anyoned`，然后开始在 anyOne 里开发 anyOne（自举）。
-- **`anyoned` 只做这些**：用 `posix_spawn` 拉起 PTY 子进程；持有 master fd 和子进程；为每个会话维护原始输出字节环（上限 4MB，按需增长，空闲会话不预先占满）；转发输入、窗口尺寸；按 §4.3 关闭会话；用 kqueue `NOTE_EXIT` 上报退出码；列出会话。
+- **`anyoned` 只做这些**：按 §4.3 拉起 PTY 子进程（并取得控制终端）；持有 master fd 和子进程；为每个会话维护原始输出字节环（上限 4MB，按需增长，空闲会话不预先占满）；转发输入、窗口尺寸；按 §4.3 关闭会话；用 kqueue `NOTE_EXIT` 上报退出码；列出会话。
 - **`anyoned` 不做这些**：VT 解析、状态判断、SQLite、git、遥测。这样它的协议很少需要改，App 可以随意重启。
 - **守护进程协议 v1**（2026-12-01 经实现前设计评审定稿，见[评审记录](research/consults/2026-12-01-anyoned-design-review.md)）：
   - **帧**：Unix socket 上的 u32 小端长度 + u8 类型 + 载荷；字符串和字节串是 u32 长度加内容，`uuid` 是定长 36 字节。单帧上限 1MiB，`output` 和 `input` 的数据每帧不超过 64KiB。帧不合法时只断开这个客户端。每个请求带 `request_id`，回复原样带回。
@@ -47,7 +47,7 @@ anyoned ── 薄 PTY 宿主（Rust）
   - **停服原则**：守护进程是所有 Agent 的宿主，它退出或 panic 就等于所有会话中断。只有显式 `shutdown`、SIGTERM、空闲超时可以停服；端点故障（`accept` 出错、socket 自愈失败、日志写失败、kqueue 报错）只记日志、退避重试，不能停服或关闭会话；生产代码不对运行时状态做 `unwrap`（M2-a1 审计）。
   - App 连不上时，以脱离会话的方式拉起 `anyoned`。没有存活会话、也没有客户端满 10 分钟后，它自行退出。协议号不一致时：没有存活会话就 `shutdown` 后换新版本；有就报告不兼容，继续使用旧版本，直到会话结束。
   - `run/anyoned.lock` 全程用 `flock` 持有，任何退出路径都不删除它（删了会让新实例在新 inode 上拿到锁，出现两个守护进程）；运行中 socket 文件被删时，用 kqueue 监视 `run/` 目录发现后重新 bind。
-  - **不修改 `umask`**：它会被 `posix_spawn` 出来的子进程继承，让用户 Agent 新建的文件都变成 0600。权限靠 0700 的 `run/` 目录加上 bind 后把 socket 改成 0600 来保证。
+  - **不修改 `umask`**：它会被拉起的子进程继承，让用户 Agent 新建的文件都变成 0600。权限靠 0700 的 `run/` 目录加上 bind 后把 socket 改成 0600 来保证。
   - 服务循环是 lib 里的普通函数，不碰 stdio、信号掩码，也不调用 `exit`；这些只在 bin 的 `main` 里做（SIGTERM 经 kqueue `EVFILT_SIGNAL` 接收）。停止时所有会话并发升级关闭，最坏约 4 秒。
 - **App 重连**：列出会话，对每个要显示的会话 `attach`，把回放的字节喂给 VT；到达 `attached.end` 之前，引擎经 `WRITE_PTY` 产生的应答，以及通知、BEL、OSC 52 等副作用一律丢弃（那些当初已经处理过）。然后让 TUI 整屏重绘。
   - **挂接的细节**（2026-12-02，M2-a3 派活前经 Carbon 预审，见[评审记录](research/consults/2026-12-02-m2a3-order-review.md)）：
@@ -200,7 +200,7 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
   - 预设用到的 CLI（以及 codex 需要的 `node`）在水合后的 PATH 里找不到时，再用 `$SHELL -ilc` 补一次（实测 4.0~4.4 秒，超时设 8 秒），并把选用的方式记进缓存。原因：nvm 一般只在 `.zshrc` 里加载，`-lc` 读不到；只有 `.zprofile` 主动 source 了 `.zshrc` 时，`-lc` 才够用；
   - `codex` 是 Node 脚本，水合后的 PATH 里必须能找到 `node`。
 - **进程组**：子进程是 PTY 会话的首进程，自成一个进程组。关闭会话时先发 SIGHUP，宽限期后依次发 SIGTERM、SIGKILL。codex 的 `node_repl` 子进程会另建进程组，但实测向根进程组发 SIGHUP 后没有残留（S2）。**codex 的工具进程不同**（2026-12-05 主控实测 0.174.0，带不带 `--no-daemon` 一样）：工具命令（如 `sh -c sleep 87`）是 codex 根进程的子进程，但自成进程组、没有控制终端；对根进程组发 SIGHUP 或 SIGTERM 后 codex 退出，正在跑的工具进程树存活成孤儿。所以用户关闭会话时，守护进程在发第一个信号之前记下根进程的全部后代（pid、启动时间、进程组），之后每一步升级都同时发给"由后代领头的其他进程组"，发之前用启动时间核对、不对 pid 已被复用的进程发信号（M2-a4）；Agent 自己正常退出时留下的后台进程不管。实现要点（M2-a4，2026-12-05）：每轮一次 `proc_listallpids` 建父子表（约 1000 个系统进程时 P95 约 0.56ms），接纳父子关系要求子进程启动时间不早于父进程；被调试器附加（`PROC_FLAG_TRACED`）的进程及其子树不收；根进程用 `waitid(WNOWAIT)` 保留到记下原进程组成员之后再回收，防止根组编号被复用后误发；首次快照失败先有上限地重试（≤ 200ms）再发 HUP；SIGKILL 后最多再等 1 秒。PTY 传输故障触发的拆除与用户关闭同样处理。已接受的残余风险：核对身份与 `kill(-pgid)` 之间的微秒级窗口；快照之前已脱离进程树的进程。宽限期各 2 秒，以整个进程组清空为准，不只看根进程。
-- **拉起方式**（M1-a 实测）：用 `posix_spawn`，flags 为 `SETSID | CLOEXEC_DEFAULT | SETSIGDEF | SETSIGMASK`；子进程以不带 `O_NOCTTY` 的方式打开 slave 作为 fd 0，从而拿到控制终端。拉起延迟 P50 约 0.9ms。不要用 fork 后逐个关闭 fd 的做法：本机 fd 上限为 52 万，每次拉起约 70ms，并且会长时间持有父进程全部 fd 的副本。slave 从未被打开过时，`TIOCSWINSZ` 会失败，所以父进程要先打开一个不可继承的占位 fd 来保住初始尺寸，拉起后关掉。
+- **拉起方式**：守护进程 fork 后在子进程里依次 `setsid` → 打开 slave → `ioctl(TIOCSCTTY)` → 把 slave 接到 fd 0/1/2 → `chdir` → 全部信号处置复位为默认、清空信号掩码 → 用 `PROC_PIDLISTFDS` 列出自己实际打开的 fd、关闭所有大于 2 的（列表可能被截断时拒绝 exec）→ `execve`；fork 到 exec 之间只做异步信号安全的调用，参数和缓冲区在 fork 前备好。任何一步失败都经一条 CLOEXEC 管道把 errno 回报给父进程，父进程读到 EOF 才算拉起成功，否则回收子进程、按原错误码报错，最多等 2 秒。拉起延迟 P50 约 2.0ms、P95 约 2.6ms（M2-fix1 实测）。**不能用 `posix_spawn`**（2026-12-05 主控实测，macOS 27.2）：`POSIX_SPAWN_SETSID` 加文件动作里不带 `O_NOCTTY` 打开 slave，子进程**拿不到控制终端**（TPGID 为 0），缩放时 SIGWINCH 发不到 TUI、热重连的整屏重绘失效、`shell` 会话的 Ctrl+C 无效；macOS 的 `/bin/sh` 启动时会自己去拿控制终端，所以只用 `/bin/sh` 的测试发现不了，相关测试必须用非 sh 的程序（`/bin/sleep`、`zsh -f`）。也不要 fork 后循环关闭到 fd 上限：本机上限为 52 万，每次拉起约 70ms。slave 从未被打开过时，`TIOCSWINSZ` 会失败，所以父进程要先打开一个不可继承的占位 fd 来保住初始尺寸，拉起后关掉。
 - **退出判定**：收到 `NOTE_EXIT` 后，把 master 里已有的输出读到 EAGAIN 就报告退出（根进程退出前写出的字节此时都已在缓冲区里），之后继续读到 EOF。不能等 EOF：`nohup` 起的后台进程可能一直持有 slave。
 
 ---
