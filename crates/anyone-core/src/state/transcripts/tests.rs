@@ -484,3 +484,41 @@ fn one_state_turn_limits_total_bytes_across_main_and_subagent_files() {
     assert!(rounds >= 3); // 4 × 512 KiB, then 2 × 512 KiB, then at least one continuation.
     assert_eq!(bytes, payload.len() as u64 * 6);
 }
+
+#[test]
+fn snapshot_combines_all_file_counters_and_main_only_response_metrics() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let snapshot = Arc::new(Mutex::new(None));
+    let out = snapshot.clone();
+    state.events = Arc::new(move |event| {
+        if let Event::Snapshot(value) = event {
+            *out.lock().unwrap() = value.sessions.first().cloned();
+        }
+    });
+    let path = fixture.path("main.jsonl");
+    let dir = fixture.path("main/subagents");
+    fs::create_dir_all(&dir).unwrap();
+    append(&dir.join("agent-extra.jsonl"), br#"{"type":"assistant","message":{"id":"sub","model":"sub-model","usage":{"input_tokens":400,"cache_read_input_tokens":11,"output_tokens":300}}}
+"#);
+    append(&path, br#"{"type":"api-request","id":"r","timestamp":"2026-12-05T00:00:00Z"}
+{"type":"assistant","requestRef":"r","timestamp":"2026-12-05T00:00:04Z","message":{"id":"main","model":"main-model","usage":{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":30,"output_tokens":400,"output_tokens_details":{"thinking_tokens":50}}}}
+"#);
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    state.push_snapshot();
+    let row = snapshot.lock().unwrap().take().unwrap();
+    assert_eq!(row.observed_model.as_deref(), Some("main-model"));
+    assert_eq!(
+        [
+            row.tokens_input,
+            row.tokens_cache_read,
+            row.tokens_cache_write,
+            row.tokens_output,
+            row.tokens_reasoning,
+            row.context_tokens
+        ],
+        [410, 31, 30, 700, 50, 60]
+    );
+    assert_eq!(row.output_tokens_per_second, 100.0);
+}

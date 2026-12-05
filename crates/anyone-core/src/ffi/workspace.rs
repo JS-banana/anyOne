@@ -204,6 +204,14 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 created_at: s.created_at,
                 last_active_at: s.last_active_at,
                 extra_running_subcalls: s.extra_running_subcalls,
+                observed_model: optional(s.observed_model.as_deref()),
+                tokens_input: s.tokens_input,
+                tokens_cache_read: s.tokens_cache_read,
+                tokens_cache_write: s.tokens_cache_write,
+                tokens_output: s.tokens_output,
+                tokens_reasoning: s.tokens_reasoning,
+                context_tokens: s.context_tokens,
+                output_tokens_per_second: s.output_tokens_per_second,
             }
         })
         .collect::<Vec<_>>();

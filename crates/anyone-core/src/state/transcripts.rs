@@ -3,7 +3,7 @@ use crate::{
     agents::{
         AgentKind, MAX_TRANSCRIPT_LINE,
         lines::{LineEvent, Lines},
-        usage::Usage,
+        usage::{Tokens, Usage},
     },
     store::{CursorWrite, SavedCursor},
 };
@@ -103,6 +103,18 @@ impl Transcripts {
             usage.model = row.observed_model.clone();
             usage.context = row.context_tokens.unwrap_or(0);
         }
+    }
+
+    pub(super) fn totals(&self) -> Tokens {
+        self.files
+            .values()
+            .fold(Tokens::default(), |sum, file| sum.plus(file.usage.tokens))
+    }
+
+    pub(super) fn rate(&self, primary_path: Option<&str>) -> f64 {
+        primary_path
+            .and_then(|path| self.files.get(path))
+            .map_or(0.0, |file| file.usage.rate())
     }
 
     fn request(&mut self, mode: Mode, now: Instant) {
