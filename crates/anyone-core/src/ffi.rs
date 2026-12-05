@@ -216,6 +216,54 @@ pub struct AnyoneWorkspaceSession {
     /// Unix epoch milliseconds.
     pub created_at: i64,
     pub last_active_at: i64,
+    /// Running calls beyond the eight retained entries for this session.
+    pub extra_running_subcalls: usize,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum AnyoneSubcallStdin {
+    #[default]
+    AnyoneSubcallStdinOther = 0,
+    AnyoneSubcallStdinTerminal = 1,
+    AnyoneSubcallStdinPipeOpen = 2,
+    AnyoneSubcallStdinPipeClosed = 3,
+    AnyoneSubcallStdinFile = 4,
+    AnyoneSubcallStdinDevNull = 5,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum AnyoneSubcallWarning {
+    #[default]
+    AnyoneSubcallNoWarning = 0,
+    AnyoneSubcallWarningLog = 1,
+    AnyoneSubcallWarningWaitingStdin = 2,
+    AnyoneSubcallWarningNoFinalOutput = 3,
+}
+
+#[repr(C)]
+pub struct AnyoneSubcallSnapshot {
+    /// Nonzero, stable for this workspace lifetime.
+    pub id: u64,
+    pub session: AnyoneUuid,
+    pub pid: i32,
+    pub agent_kind: AnyoneText,
+    pub model: AnyoneText,
+    pub effort: AnyoneText,
+    pub cwd: AnyoneText,
+    /// Unix epoch milliseconds.
+    pub started_at_ms: i64,
+    /// Unix epoch milliseconds. Zero while running.
+    pub ended_at_ms: i64,
+    /// Sampled process user + system CPU time, in nanoseconds.
+    pub cpu_ns: u64,
+    pub stdin: AnyoneSubcallStdin,
+    pub stdout_path: AnyoneText,
+    pub stderr_path: AnyoneText,
+    pub result_path: AnyoneText,
+    pub warning: AnyoneSubcallWarning,
+    pub warning_line: AnyoneText,
 }
 
 /// Arrays and UTF-8 slices (NULL = absent; non-NULL with length zero = empty)
@@ -237,6 +285,8 @@ pub struct AnyoneWorkspaceSnapshot {
     pub environment_refresh_finished: bool,
     pub environment_refresh_ok: bool,
     pub environment_refresh_ms: u64,
+    pub subcalls: *const AnyoneSubcallSnapshot,
+    pub subcall_count: usize,
 }
 
 #[repr(u32)]
@@ -250,6 +300,25 @@ pub enum AnyoneWorkspaceEventKind {
     AnyoneWorkspaceStoreRebuilt = 4,
     AnyoneWorkspaceDaemonDisconnected = 5,
     AnyoneWorkspaceNotification = 6,
+    AnyoneWorkspaceSubcallLog = 7,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnyoneSubcallStream {
+    AnyoneSubcallStdout = 0,
+    AnyoneSubcallStderr = 1,
+    AnyoneSubcallResult = 2,
+}
+
+/// Borrowed until the callback returns. A reset replaces the previous text,
+/// including when its text is empty. Otherwise append the text.
+#[repr(C)]
+pub struct AnyoneSubcallLog {
+    pub id: u64,
+    pub stream: AnyoneSubcallStream,
+    pub reset: bool,
+    pub text: AnyoneText,
 }
 
 #[repr(u32)]
@@ -280,6 +349,7 @@ pub struct AnyoneWorkspaceEvent {
     pub uuid: AnyoneUuid,
     pub notification_title: AnyoneText,
     pub notification_body: AnyoneText,
+    pub subcall_log: *const AnyoneSubcallLog,
 }
 
 /// Opens a workspace and takes the single-instance lock. Blocking; do not
@@ -558,4 +628,38 @@ pub unsafe extern "C" fn anyone_workspace_set_app_active_at(
             ws.set_app_active_at(active, workspace_event_time(event_time)?)
         })
     }
+}
+
+/// Queues following a log stream (AnyoneSubcallStream value). Replaces any
+/// previous follow. Completion precedes the first AnyoneWorkspaceSubcallLog.
+///
+/// # Safety
+/// Keep ws live for this call and lend exclusive writable request storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_follow_subcall_log(
+    ws: *const AnyoneWorkspace,
+    id: u64,
+    stream: u32,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: the caller keeps the handle live and request writable and exclusive.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            let stream = workspace::subcall_stream(stream)?;
+            ws.follow_subcall_log(Some((id, stream)))
+        })
+    }
+}
+
+/// Queues stopping the workspace's current log follow, if any.
+///
+/// # Safety
+/// Keep ws live for this call and lend exclusive writable request storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_stop_subcall_log(
+    ws: *const AnyoneWorkspace,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: the caller keeps the handle live and request writable and exclusive.
+    unsafe { workspace::submit(ws, request, |ws| ws.follow_subcall_log(None)) }
 }

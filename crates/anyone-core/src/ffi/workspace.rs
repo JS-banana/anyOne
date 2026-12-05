@@ -91,6 +91,65 @@ fn optional(value: Option<&str>) -> AnyoneText {
     )
 }
 
+fn subcall_snapshot(call: &state::SubcallSnapshot) -> AnyoneSubcallSnapshot {
+    use state::{StdinKind, SubcallWarning};
+    let (warning, line) = match &call.warning {
+        SubcallWarning::None => (AnyoneSubcallWarning::AnyoneSubcallNoWarning, None),
+        SubcallWarning::Log(line) => (
+            AnyoneSubcallWarning::AnyoneSubcallWarningLog,
+            Some(line.as_str()),
+        ),
+        SubcallWarning::WaitingStdin => {
+            (AnyoneSubcallWarning::AnyoneSubcallWarningWaitingStdin, None)
+        }
+        SubcallWarning::NoFinalOutput => (
+            AnyoneSubcallWarning::AnyoneSubcallWarningNoFinalOutput,
+            None,
+        ),
+    };
+    let stdin = match call.stdin {
+        StdinKind::Other => AnyoneSubcallStdin::AnyoneSubcallStdinOther,
+        StdinKind::Terminal => AnyoneSubcallStdin::AnyoneSubcallStdinTerminal,
+        StdinKind::PipeOpen => AnyoneSubcallStdin::AnyoneSubcallStdinPipeOpen,
+        StdinKind::PipeClosed => AnyoneSubcallStdin::AnyoneSubcallStdinPipeClosed,
+        StdinKind::File => AnyoneSubcallStdin::AnyoneSubcallStdinFile,
+        StdinKind::DevNull => AnyoneSubcallStdin::AnyoneSubcallStdinDevNull,
+    };
+    AnyoneSubcallSnapshot {
+        id: call.id,
+        session: call.session.into(),
+        pid: call.pid,
+        agent_kind: AnyoneText::borrowed(call.agent_kind.as_str()),
+        model: optional(call.model.as_deref()),
+        effort: optional(call.effort.as_deref()),
+        cwd: optional(call.cwd.as_deref()),
+        started_at_ms: call.started_at_ms,
+        ended_at_ms: call.ended_at_ms,
+        cpu_ns: call.cpu_ns,
+        stdin,
+        stdout_path: optional(call.stdout_path.as_deref()),
+        stderr_path: optional(call.stderr_path.as_deref()),
+        result_path: optional(call.result_path.as_deref()),
+        warning,
+        warning_line: optional(line),
+    }
+}
+
+pub(super) fn subcall_stream(raw: u32) -> Result<state::SubcallStream, state::Error> {
+    match raw {
+        n if n == AnyoneSubcallStream::AnyoneSubcallStdout as u32 => {
+            Ok(state::SubcallStream::Stdout)
+        }
+        n if n == AnyoneSubcallStream::AnyoneSubcallStderr as u32 => {
+            Ok(state::SubcallStream::Stderr)
+        }
+        n if n == AnyoneSubcallStream::AnyoneSubcallResult as u32 => {
+            Ok(state::SubcallStream::Result)
+        }
+        _ => Err(state::Error::Invalid),
+    }
+}
+
 fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneWorkspaceSnapshot)) {
     let projects = snapshot
         .projects
@@ -144,8 +203,14 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 displaced: s.displaced,
                 created_at: s.created_at,
                 last_active_at: s.last_active_at,
+                extra_running_subcalls: s.extra_running_subcalls,
             }
         })
+        .collect::<Vec<_>>();
+    let subcalls = snapshot
+        .subcalls
+        .iter()
+        .map(subcall_snapshot)
         .collect::<Vec<_>>();
     fn array<T>(items: &[T]) -> *const T {
         if items.is_empty() {
@@ -169,6 +234,8 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         environment_refresh_finished: snapshot.environment_refresh.is_some(),
         environment_refresh_ok: snapshot.environment_refresh.is_some_and(|(ok, _)| ok),
         environment_refresh_ms: snapshot.environment_refresh.map_or(0, |(_, ms)| ms),
+        subcalls: array(&subcalls),
+        subcall_count: subcalls.len(),
     });
 }
 
@@ -202,6 +269,7 @@ impl ForeignCallback {
             uuid: AnyoneUuid::default(),
             notification_title: optional(None),
             notification_body: optional(None),
+            subcall_log: ptr::null(),
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -214,7 +282,6 @@ impl ForeignCallback {
         match incoming {
             #[cfg(test)]
             state::Event::VendorRoundDrained(_) => return,
-            state::Event::SubcallLog(_) => return,
             state::Event::Io { id, event: io } => {
                 return runtime::with_io_event(id, io, |io| {
                     event.io = io;
@@ -268,6 +335,23 @@ impl ForeignCallback {
                 event.uuid = uuid.into();
                 event.notification_title = AnyoneText::borrowed(&notification.title);
                 event.notification_body = AnyoneText::borrowed(&notification.body);
+                send(&event);
+                return;
+            }
+            state::Event::SubcallLog(log) => {
+                let stream = match log.stream {
+                    state::SubcallStream::Stdout => AnyoneSubcallStream::AnyoneSubcallStdout,
+                    state::SubcallStream::Stderr => AnyoneSubcallStream::AnyoneSubcallStderr,
+                    state::SubcallStream::Result => AnyoneSubcallStream::AnyoneSubcallResult,
+                };
+                let log = AnyoneSubcallLog {
+                    id: log.id,
+                    stream,
+                    reset: log.reset,
+                    text: AnyoneText::borrowed(log.text),
+                };
+                event.kind = AnyoneWorkspaceSubcallLog;
+                event.subcall_log = &log;
                 send(&event);
                 return;
             }
