@@ -177,6 +177,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.renameSession = { [weak self] id in self?.renameSession(id) }
     sidebarHost.rootView.closeSession = { [weak self] id in self?.closeSession(id) }
     sidebarHost.rootView.openSubcall = { [weak self] call in self?.openSubcall(call) }
+    sidebarHost.rootView.restartDaemon = { [weak self] in self?.confirmDaemonRestart() }
     window.handleLogEscape = { [weak self] in self?.dismissFocusedSubcallDrawer() == true }
     sidebarState.onSubcallTick = { [weak self] now in self?.subcallDrawer?.refreshTime(now) }
     NotificationCenter.default.addObserver(
@@ -301,6 +302,37 @@ final class MainWindow: NSObject, NSWindowDelegate {
       drawer.stream.flatMap { drawer.streams.contains($0) ? $0 : nil } ?? drawer.streams.first
     if drawer.stream != stream { followSubcallLog(stream) }
     updateTimeRefresh()
+  }
+
+  static func daemonRestartAlert(aliveSessions: Int) -> NSAlert {
+    let alert = NSAlert()
+    alert.messageText = "更新守护进程？"
+    alert.informativeText = "将结束 \(aliveSessions) 个运行中的会话（Agent 进程会退出）。点开会话时会按原对话恢复。"
+    alert.alertStyle = .warning
+    let cancel = alert.addButton(withTitle: "取消")
+    cancel.keyEquivalent = "\r"
+    let update = alert.addButton(withTitle: "更新")
+    update.hasDestructiveAction = true
+    return alert
+  }
+
+  private func confirmDaemonRestart() {
+    guard let snapshot = snapshotValue, snapshot.daemonOutdated, !snapshot.daemonUpdating,
+      !sidebarState.daemonRestartRequested, let workspace, window.attachedSheet == nil
+    else { return }
+
+    let alert = Self.daemonRestartAlert(aliveSessions: snapshot.daemonAliveSessions)
+    alert.beginSheetModal(for: window) { [weak self] response in
+      guard let self, response == .alertSecondButtonReturn else { return }
+      self.sidebarState.daemonRestartRequested = true
+      workspace.submit(.restartDaemon) { [weak self] result in
+        guard let self else { return }
+        self.sidebarState.daemonRestartRequested = false
+        if case .failure(let error) = result {
+          self.showCommandError("无法更新守护进程", error.message)
+        }
+      }
+    }
   }
 
   func openSubcall(_ requested: WorkspaceSnapshot.Subcall) {

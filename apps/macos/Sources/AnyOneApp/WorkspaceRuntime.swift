@@ -17,6 +17,9 @@ struct WorkspaceError: Error, Equatable, Sendable {
     case AnyoneRecoveryCwdUnavailable.rawValue: "会话原来的工作目录不可用"
     case AnyoneWorkspaceDetached.rawValue: TerminalNotice.detached.rawValue
     case AnyoneDaemonIncompatible.rawValue: TerminalNotice.daemonIncompatible.rawValue
+    case AnyoneDaemonUpdating.rawValue: "正在更新守护进程"
+    case AnyoneDaemonProcessUnavailable.rawValue: "无法确认守护进程身份，请稍后再试"
+    case AnyoneDaemonRestartTimedOut.rawValue: "守护进程没有按时退出，请稍后再试"
     case AnyoneStoreError.rawValue: "无法读写工作区数据库"
     case AnyoneLaunchError.rawValue: "无法启动会话，请查看会话中的错误原因"
     case AnyoneSpawnUncertain.rawValue: "守护进程未确认启动结果"
@@ -187,6 +190,7 @@ final class WorkspaceHandle: @unchecked Sendable {
         }
       case .focus(let id): anyone_workspace_focus_at(raw, uuid(id), eventTime, &request)
       case .confirmRecovery(let id): anyone_workspace_confirm_recovery(raw, uuid(id), &request)
+      case .restartDaemon: anyone_workspace_restart_daemon(raw, &request)
       case .setVisible(let id, let visible):
         anyone_workspace_set_visible(raw, uuid(id), visible, &request)
       case .closeSession(let id): anyone_workspace_close_session(raw, uuid(id), &request)
@@ -215,6 +219,7 @@ final class WorkspaceRuntime {
     case createSession(projectID: Int64, cwd: String? = nil, profileID: Int64)
     case focus(UUID)
     case confirmRecovery(UUID)
+    case restartDaemon
     case setVisible(UUID, Bool)
     case closeSession(UUID)
     case renameSession(UUID, String)

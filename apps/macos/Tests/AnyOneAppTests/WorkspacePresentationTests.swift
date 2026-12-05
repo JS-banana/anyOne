@@ -5,6 +5,31 @@ import Testing
 @testable import AnyOneApp
 
 struct WorkspacePresentationTests {
+  @Test func copiesDaemonUpdateFieldsFromCore() {
+    var raw = AnyoneWorkspaceSnapshot()
+    #expect(!WorkspaceSnapshot(raw).daemonOutdated)
+    raw.daemon_outdated = true
+    raw.daemon_updating = true
+    raw.daemon_alive_sessions = 3
+    let snapshot = WorkspaceSnapshot(raw)
+    #expect(snapshot.daemonOutdated)
+    #expect(snapshot.daemonUpdating)
+    #expect(snapshot.daemonAliveSessions == 3)
+    let sidebar = WorkspaceSidebarContent(snapshot: snapshot)
+    #expect(sidebar.daemonOutdated)
+    #expect(sidebar.daemonUpdating)
+  }
+
+  @Test @MainActor func daemonUpdateConfirmationDefaultsToCancel() {
+    _ = NSApplication.shared
+    let alert = MainWindow.daemonRestartAlert(aliveSessions: 3)
+    #expect(alert.messageText == "更新守护进程？")
+    #expect(alert.informativeText == "将结束 3 个运行中的会话（Agent 进程会退出）。点开会话时会按原对话恢复。")
+    #expect(alert.buttons.map(\.title) == ["取消", "更新"])
+    #expect(alert.buttons.first?.keyEquivalent == "\r")
+    #expect(alert.buttons.last?.hasDestructiveAction == true)
+  }
+
   @Test(arguments: [
     (AnyoneStarting.rawValue, "启动中", 0xa3b0c4 as UInt32, false),
     (AnyoneRunning.rawValue, "运行中", 0x78aaff as UInt32, false),
