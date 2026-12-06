@@ -27,11 +27,19 @@ step '9/12 Swift tests' swift test --package-path apps/macos
 step '10/12 Bundle anyOne.app' scripts/bundle-app.sh
 
 app=build/anyOne.app
-step '11/12 Verify bundled helpers are executable' test -x "$app/Contents/MacOS/anyoned"
+daemon=$app/Contents/Helpers/anyoned.app
+plist=$daemon/Contents/Info.plist
+step '11/12 Verify bundled helpers' test -x "$daemon/Contents/MacOS/anyoned"
 test -x "$app/Contents/Helpers/anyone"
-codesign --verify --strict "$app/Contents/MacOS/anyoned"
-codesign --verify --strict "$app/Contents/Helpers/anyone"
-step '12/12 Verify App signature and static VT linkage' codesign --verify --strict "$app"
+test ! -e "$app/Contents/MacOS/anyoned"
+test "$(plutil -extract CFBundleExecutable raw -expect string "$plist")" = anyoned
+test "$(plutil -extract CFBundleIdentifier raw -expect string "$plist")" = dev.anyone.app.daemon
+test "$(plutil -extract CFBundleName raw -expect string "$plist")" = anyoned
+test "$(plutil -extract CFBundlePackageType raw -expect string "$plist")" = APPL
+test "$(plutil -extract LSBackgroundOnly raw -expect bool "$plist")" = true
+test "$(plutil -extract LSMinimumSystemVersion raw -expect string "$plist")" = \
+  "$(plutil -extract LSMinimumSystemVersion raw -expect string "$app/Contents/Info.plist")"
+step '12/12 Verify App signature and static VT linkage' codesign --verify --strict --deep "$app"
 linked=$(otool -L "$app/Contents/MacOS/anyOne")
 printf '%s\n' "$linked"
 if printf '%s\n' "$linked" | grep -qi 'ghostty.*\.dylib'; then
