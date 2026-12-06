@@ -47,12 +47,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var countdownTimer: Timer?
   private var mainWindowVisible = false
   private var snapshotTitleNow: Date?
+  private let titleClock: () -> Date
   private let rowLabels: [NSTextField]
   private let status: NSTextField
 
   init(
     size: NSSize, terminal: TerminalView? = nil, submitSubcallCommand: SubmitSubcallCommand? = nil,
-    nativeWindow: WorkspaceWindow? = nil
+    nativeWindow: WorkspaceWindow? = nil, titleClock: @escaping () -> Date = Date.init
   ) {
     window =
       nativeWindow
@@ -64,15 +65,22 @@ final class MainWindow: NSObject, NSWindowDelegate {
     rowLabels = WelcomeState.kinds.map { _ in Self.label("", size: 14) }
     self.terminal = terminal
     self.submitSubcallCommand = submitSubcallCommand
+    self.titleClock = titleClock
     super.init()
     window.delegate = self
     sidebarHost.sizingOptions = []
     titleBar.sizingOptions = []
     titleBar.safeAreaRegions = []
     titleBar.rootView.onDetailChange = { [weak self] detail in
-      self?.titleDetail = detail
-      self?.systemMetricsView.setDetail(detail)
-      self?.scheduleCountdown()
+      guard let self, self.titleDetail != detail else { return }
+      // Refreshing the host can report the same layout again.
+      self.titleDetail = detail
+      self.systemMetricsView.setDetail(detail)
+      if detail == .full {
+        self.updateTitle()
+      } else {
+        self.scheduleCountdown()
+      }
     }
     let content = NSViewController()
     let root = Self.pane(color: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.14, alpha: 1))
@@ -218,7 +226,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func updateTitle() {
-    let now = snapshotTitleNow ?? Date()
+    let now = snapshotTitleNow ?? titleClock()
     let content = WorkspaceTitleBarContent(
       project: currentProject, session: selectedSession,
       quotas: snapshotValue?.quotas ?? [], now: now)
@@ -226,7 +234,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     scheduleCountdown(now: now)
   }
 
-  private func scheduleCountdown(now: Date = Date()) {
+  private func scheduleCountdown(now: Date? = nil) {
     guard snapshotTitleNow == nil, mainWindowVisible, let titleDetail,
       let reset = titleContent.session?.nextReset(for: titleDetail)
     else {
@@ -236,7 +244,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     let refresh =
       titleDetail == .full
-      ? WorkspaceTitleBarContent.nextCountdownRefresh(now: now, nextReset: reset) : reset
+      ? WorkspaceTitleBarContent.nextCountdownRefresh(now: now ?? titleClock(), nextReset: reset)
+      : reset
     if countdownTimer?.fireDate == refresh { return }
     countdownTimer?.invalidate()
     let timer = Timer(fire: refresh, interval: 0, repeats: false) { [weak self] _ in

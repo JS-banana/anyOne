@@ -318,6 +318,40 @@ struct WorkspaceTitleBarTests {
     }
   }
 
+  @Test func wideningRefreshesCountdownWithoutANewSnapshot() throws {
+    _ = NSApplication.shared
+    var clock = now
+    let window = MainWindow(size: NSSize(width: 900, height: 440), titleClock: { clock })
+    let selected = populatedSession
+    let snapshot = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [selected], runningCount: 0,
+      preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil,
+      quotas: [
+        quota("5h", 23, remaining: 4 * 3600 + 53 * 60),
+        quota("7d", 45, remaining: 406_800),
+      ])
+    window.updateWorkspace(snapshot)
+    window.selectSession(selected.id)
+    try #require(window.snapshotPNG() != nil)
+    try #require(window.titleDetail == .compact)
+    guard case .quota(let before) = window.titleContent.session?.segments.first else {
+      Issue.record("Expected a 5h quota")
+      return
+    }
+    #expect(before.countdown == "4h53m")
+
+    clock = now.addingTimeInterval(30 * 60)
+    window.window.setContentSize(NSSize(width: 1440, height: 440))
+    try #require(window.snapshotPNG() != nil)
+    #expect(window.titleDetail == .full)
+    guard case .quota(let after) = window.titleContent.session?.segments.first else {
+      Issue.record("Expected a 5h quota after widening")
+      return
+    }
+    #expect(after.countdown == "4h23m")
+    #expect(window.snapshotValue == snapshot)
+  }
+
   @Test(arguments: [900.0, 720.0])
   func quotaExpiresWithoutANewSnapshot(width: Double) async throws {
     _ = NSApplication.shared
