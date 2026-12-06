@@ -1,0 +1,1067 @@
+use super::*;
+use crate::{
+    agents::VendorSession,
+    io,
+    state::{Event, Runtime, Summary, commands},
+    store,
+    vt::ProgramStatus,
+};
+use anyoned::protocol::Exit;
+use std::{
+    fs::OpenOptions,
+    io::{BufWriter, Write},
+    sync::{Arc, Mutex},
+};
+
+struct Fixture {
+    temp: tempfile::TempDir,
+    home: PathBuf,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = io::test_support::temp();
+        let home = temp.path().join("home");
+        Self {
+            temp,
+            home,
+            events: Arc::default(),
+        }
+    }
+
+    fn state(&self) -> State {
+        let (mut store, _) = store::Store::open_at(&self.home).unwrap();
+        let rows = store.load().unwrap();
+        let runtime =
+            Arc::new(Runtime::start(Box::new(|_, _| {}), None, Some(self.home.clone())).unwrap());
+        let events = self.events.clone();
+        State::new(
+            store,
+            rows,
+            runtime,
+            Arc::default(),
+            self.home.clone(),
+            Arc::new(move |event| {
+                let text = match event {
+                    Event::Warning(error) => format!("{error:?}"),
+                    Event::Snapshot(snapshot) => format!("{snapshot:?}"),
+                    Event::Notification(_, note) => format!("{note:?}"),
+                    Event::SubcallLog(log) => log.text.to_owned(),
+                    _ => return,
+                };
+                events.lock().unwrap().push(text);
+            }),
+        )
+    }
+
+    fn create(&self, lifecycle: Lifecycle, profile: i64) -> State {
+        let mut state = self.state();
+        let project = state
+            .store
+            .insert_project(&store::ProjectFields {
+                key: "fixture".into(),
+                name: "fixture".into(),
+                root_path: self.temp.path().to_str().unwrap().into(),
+                git_common_dir: None,
+                sort_order: 0,
+                created_at: 1,
+            })
+            .unwrap();
+        let uuid = io::new_uuid().unwrap();
+        let row = commands::insert_session(
+            &mut state.store,
+            uuid,
+            project,
+            self.temp.path(),
+            store::SessionLaunch::Profile(profile),
+            lifecycle,
+            None,
+        )
+        .unwrap();
+        state.sessions.push(Session::new(uuid, row));
+        state
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.temp.path().join(name)
+    }
+}
+
+fn bind(state: &mut State, path: &Path) -> Instant {
+    state
+        .bind_vendor(
+            0,
+            VendorSession {
+                id: "fixture".into(),
+                transcript_path: Some(path.to_owned()),
+            },
+        )
+        .unwrap();
+    Instant::now()
+}
+
+fn claude(id: &str, output: u64) -> String {
+    format!(
+        r#"{{"type":"assistant","message":{{"id":"{id}","model":"opus","usage":{{"input_tokens":7,"cache_read_input_tokens":3,"output_tokens":{output}}}}}}}
+"#
+    )
+}
+
+fn append(path: &Path, bytes: impl AsRef<[u8]>) {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes.as_ref())
+        .unwrap();
+}
+
+fn output(state: &State, path: &Path) -> u64 {
+    state.sessions[0].transcripts.files[path.to_str().unwrap()]
+        .usage
+        .tokens
+        .output
+}
+
+fn reads(state: &State, path: &Path) -> usize {
+    state.sessions[0].transcripts.files[path.to_str().unwrap()].reads
+}
+
+fn status(state: &mut State, code: u32, kind: u32) {
+    program_status(state, code, kind, false);
+}
+
+fn program_status(state: &mut State, code: u32, kind: u32, replay_baseline: bool) {
+    state
+        .apply_statuses(
+            0,
+            &Summary {
+                status_changes: vec![io::StatusChange {
+                    status: ProgramStatus {
+                        state: code,
+                        kind,
+                        progress: -1,
+                        app: "claude".into(),
+                        message: String::new(),
+                    },
+                    at: Instant::now(),
+                    has_user_input: false,
+                }],
+                replay_baseline,
+                ..Summary::default()
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn polls_only_active_sessions_and_flushes_running_to_ready_waiting_and_exit() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    state.sessions[0].row.title = Some("Existing title".into());
+    let path = fixture.path("main.jsonl");
+    append(&path, claude("first", 200));
+    let start = bind(&mut state, &path);
+    assert!(state.tick_transcripts(start) > 0);
+    assert_eq!(reads(&state, &path), 1);
+    append(&path, claude("second", 300));
+    assert_eq!(state.transcript_deadline(start + SAVE_INTERVAL), None);
+    assert_eq!(state.tick_transcripts(start + SAVE_INTERVAL), 0);
+    assert_eq!(reads(&state, &path) - 1, 0);
+
+    status(&mut state, 1, 0);
+    let due = state.transcript_deadline(Instant::now()).unwrap();
+    assert_eq!(state.tick_transcripts(due - Duration::from_millis(1)), 0);
+    assert!(state.tick_transcripts(due) > 0);
+    assert_eq!(reads(&state, &path), 2);
+    assert_eq!(output(&state, &path), 500);
+    append(&path, claude("waiting", 400));
+    status(&mut state, 3, 1);
+    assert!(state.tick_transcripts(due + Duration::from_millis(1)) > 0);
+    assert_eq!(output(&state, &path), 900);
+    let id = state.sessions[0].row.id.clone();
+    assert_eq!(
+        state.store.load().unwrap().transcripts[&id][path.to_str().unwrap()]
+            .tokens
+            .output,
+        900
+    );
+
+    append(&path, claude("while-waiting", 500));
+    assert!(state.tick_transcripts(due + POLL + Duration::from_millis(1)) > 0);
+    assert_eq!(output(&state, &path), 1400);
+    status(&mut state, 1, 0);
+    append(&path, claude("ready", 600));
+    status(&mut state, 2, 0);
+    assert!(state.tick_transcripts(due + POLL + Duration::from_millis(2)) > 0);
+    assert_eq!(output(&state, &path), 2000);
+    assert_eq!(
+        state.store.load().unwrap().transcripts[&id][path.to_str().unwrap()]
+            .tokens
+            .output,
+        2000
+    );
+
+    status(&mut state, 1, 0);
+    append(&path, claude("final", 700));
+    state.exited(0, Exit::Code(0)).unwrap();
+    assert!(state.tick_transcripts(due + POLL + Duration::from_millis(3)) > 0);
+    assert_eq!(output(&state, &path), 2700);
+    assert_eq!(
+        state.store.load().unwrap().transcripts[&id][path.to_str().unwrap()]
+            .tokens
+            .output,
+        2700
+    );
+    let before = reads(&state, &path);
+    assert_eq!(state.tick_transcripts(due + SAVE_INTERVAL), 0);
+    assert_eq!(reads(&state, &path), before);
+}
+
+#[test]
+fn running_saves_at_most_every_thirty_seconds_and_resumes_between_claude_blocks() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    let path = fixture.path("main.jsonl");
+    let first = claude("same-message", 200);
+    append(&path, &first);
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    let id = state.sessions[0].row.id.clone();
+    state.tick_transcripts(start + SAVE_INTERVAL - Duration::from_millis(1));
+    assert!(!state.store.load().unwrap().transcripts.contains_key(&id));
+    state.tick_transcripts(start + SAVE_INTERVAL);
+    let mut stored = state.store.load().unwrap();
+    let file = stored
+        .transcripts
+        .remove(&id)
+        .unwrap()
+        .remove(path.to_str().unwrap())
+        .unwrap();
+    assert_eq!(file.position.offset, first.len() as u64);
+    assert_eq!(file.tokens.output, 200);
+    assert_eq!(file.dedupe_key.as_deref(), Some("same-message"));
+    assert_eq!(stored.sessions[0].observed_model.as_deref(), Some("opus"));
+    assert_eq!(stored.sessions[0].context_tokens, Some(10));
+    state
+        .store
+        .set_session_title(&id, Some("Existing title"), false)
+        .unwrap();
+    drop(state);
+
+    append(&path, &first);
+    append(&path, claude("next-message", 300));
+    let mut state = fixture.state();
+    let hydrated = Instant::now();
+    assert_eq!(
+        state.tick_transcripts(hydrated) as usize,
+        fs::metadata(&path).unwrap().len() as usize - first.len()
+    );
+    assert_eq!(output(&state, &path), 500);
+    assert_eq!(
+        state.sessions[0].transcripts.files[path.to_str().unwrap()]
+            .usage
+            .rate(),
+        0.0
+    );
+}
+
+#[test]
+fn discovers_claude_subagents_at_ten_seconds_and_rebinding_retires_old_files() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    let path = fixture.path("main.jsonl");
+    let dir = fixture.path("main/subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let sub = dir.join("agent-first.jsonl");
+    append(&sub, claude("sub1", 250));
+    append(&path, claude("main1", 500));
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    assert_eq!(output(&state, &sub), 250);
+    assert_eq!(state.sessions[0].row.context_tokens, Some(10));
+    let other = dir.join("agent-later.jsonl");
+    append(&other, claude("sub2", 100));
+    append(&dir.join("agent-ignore.meta.json"), claude("ignored", 9000));
+    for i in 1..5 {
+        state.tick_transcripts(start + POLL * i);
+    }
+    assert_eq!(state.sessions[0].transcripts.lists, 1);
+    assert!(
+        !state.sessions[0]
+            .transcripts
+            .files
+            .contains_key(other.to_str().unwrap())
+    );
+    state.tick_transcripts(start + LIST_INTERVAL);
+    assert_eq!(state.sessions[0].transcripts.lists, 2);
+    assert_eq!(output(&state, &other), 100);
+    assert_eq!(state.sessions[0].transcripts.files.len(), 3);
+
+    let new = fixture.path("new.jsonl");
+    append(&new, claude("new", 900));
+    bind(&mut state, &new);
+    let future = start + LIST_INTERVAL + POLL;
+    state.tick_transcripts(future);
+    let old_reads = [
+        reads(&state, &path),
+        reads(&state, &sub),
+        reads(&state, &other),
+    ];
+    append(&sub, claude("retired-sub", 9000));
+    append(&path, claude("retired-main", 9000));
+    state.tick_transcripts(future + POLL);
+    assert_eq!(
+        [
+            reads(&state, &path),
+            reads(&state, &sub),
+            reads(&state, &other)
+        ],
+        old_reads
+    );
+    assert_eq!(
+        [
+            output(&state, &path),
+            output(&state, &sub),
+            output(&state, &other),
+            output(&state, &new)
+        ],
+        [500, 250, 100, 900]
+    );
+}
+
+#[test]
+fn missing_files_keep_usage_and_replacement_or_truncation_recounts_only_that_file() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    let main = fixture.path("main.jsonl");
+    append(&main, claude("one", 800));
+    append(&main, claude("two", 1000));
+    let start = bind(&mut state, &main);
+    state.tick_transcripts(start);
+    let rotated = fixture.path("main.jsonl.zst");
+    fs::rename(&main, rotated).unwrap();
+    assert_eq!(state.tick_transcripts(start + POLL), 0);
+    assert_eq!(output(&state, &main), 1800);
+    append(&main, claude("one", 400));
+    append(&main, claude("three", 200));
+    state.tick_transcripts(start + POLL * 2);
+    assert_eq!(output(&state, &main), 600);
+    fs::write(&main, claude("one", 300)).unwrap();
+    state.tick_transcripts(start + POLL * 3);
+    assert_eq!(output(&state, &main), 300);
+}
+
+#[test]
+fn pi_restores_last_dedupe_key_and_ignores_claude_subdirectories() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 4);
+    let path = fixture.path("pi.jsonl");
+    let a = b"{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"responseId\":\"a\",\"usage\":{\"output\":200}}}\n";
+    let b = b"{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"responseId\":\"b\",\"usage\":{\"output\":700}}}\n";
+    append(&path, a);
+    append(&path, b);
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    assert_eq!(output(&state, &path), 900);
+    assert_eq!(state.sessions[0].transcripts.lists, 0);
+    drop(state);
+    append(&path, b);
+    let mut state = fixture.state();
+    state.tick_transcripts(Instant::now());
+    assert_eq!(output(&state, &path), 900);
+}
+
+#[test]
+#[ignore = "wall-clock budget benchmark, run isolated"]
+fn binding_fifty_mib_codex_and_six_due_sessions_stays_within_twenty_ms() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 2);
+    let project = state.sessions[0].row.project_id;
+    let mut paths = Vec::new();
+    let mut expected_bytes = 0;
+    let line_start = r#"{"type":"response_item","timestamp":"2026-12-05T00:00:00Z","payload":{"type":"function_call_output","output":""#;
+    let line_end = "\"}}\n";
+    let body = "x".repeat(16 * 1024 - line_start.len() - line_end.len());
+    let last = b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"output_tokens\":550},\"total_token_usage\":{\"output_tokens\":550}}}}\n";
+    for index in 0..7 {
+        if index > 0 {
+            let uuid = io::new_uuid().unwrap();
+            let row = commands::insert_session(
+                &mut state.store,
+                uuid,
+                project,
+                fixture.temp.path(),
+                store::SessionLaunch::Profile(2),
+                Lifecycle::Ready,
+                None,
+            )
+            .unwrap();
+            state.sessions.push(Session::new(uuid, row));
+        }
+        let path = fixture.path(&format!("rollout-{index}.jsonl"));
+        let mut writer = BufWriter::new(fs::File::create(&path).unwrap());
+        let blocks = if index == 0 { 3200 } else { 32 };
+        for _ in 0..blocks {
+            write!(writer, "{line_start}{body}{line_end}").unwrap();
+        }
+        writer.write_all(last).unwrap();
+        writer.flush().unwrap();
+        let size = fs::metadata(&path).unwrap().len();
+        expected_bytes += size + size.min(4 * 1024 * 1024);
+        paths.push(path);
+    }
+
+    let binding = Instant::now();
+    for (index, path) in paths.into_iter().enumerate() {
+        state
+            .bind_vendor(
+                index,
+                VendorSession {
+                    id: format!("fixture-{index}"),
+                    transcript_path: Some(path),
+                },
+            )
+            .unwrap();
+    }
+    let bind_time = binding.elapsed();
+    assert!(
+        state
+            .sessions
+            .iter()
+            .all(|s| s.row.title.is_none() && !s.title_scan.is_finished())
+    );
+    let mut now = Instant::now();
+    assert!(state.sessions.iter().all(|s| {
+        s.transcripts
+            .pass
+            .as_ref()
+            .is_some_and(|pass| pass.due <= now)
+    }));
+    let mut rounds = 0;
+    let mut read = 0;
+    let mut max = Duration::ZERO;
+    while let Some(due) = state.transcript_deadline(now) {
+        now = now.max(due);
+        let start = Instant::now();
+        let bytes = state.tick_transcripts(now);
+        let binding_time = if rounds == 0 {
+            bind_time
+        } else {
+            Duration::ZERO
+        };
+        max = max.max(binding_time + start.elapsed());
+        assert!(bytes <= ROUND_BYTES);
+        rounds += 1;
+        assert!(rounds < 500);
+        read += bytes;
+    }
+    eprintln!(
+        "7 bound sessions: {read} bytes in {rounds} state turns (title + usage), longest {:.3} ms; binding block {:.3} ms",
+        max.as_secs_f64() * 1000.0,
+        bind_time.as_secs_f64() * 1000.0
+    );
+    assert!(max <= Duration::from_millis(20));
+    assert_eq!(read, expected_bytes);
+    assert!(state.sessions[0].title_scan.is_finished());
+    assert!(
+        state
+            .sessions
+            .iter()
+            .all(|s| s.row.title.is_none() && s.token_totals().output == 550)
+    );
+}
+
+#[test]
+fn binding_schedules_title_under_the_same_file_budget_and_stops_on_match() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let path = fixture.path("late-title.jsonl");
+    let padding = format!("{}\n", "x".repeat(8191)).repeat(45);
+    append(&path, padding);
+    append(
+        &path,
+        br#"{"type":"user","origin":{"kind":"human"},"message":{"content":"A useful title"}}
+{"type":"user","origin":{"kind":"human"},"message":{"content":"Another title"}}
+"#,
+    );
+    append(&path, claude("reply", 500));
+    let mut now = bind(&mut state, &path);
+    assert_eq!(state.sessions[0].row.title, None);
+    assert_eq!(state.tick_transcripts(now), FILE_BYTES);
+    assert_eq!(state.sessions[0].row.title, None);
+    now = state.transcript_deadline(now).unwrap();
+    assert!(state.tick_transcripts(now) <= FILE_BYTES);
+    assert_eq!(
+        state.store.load().unwrap().sessions[0].title.as_deref(),
+        Some("A useful title")
+    );
+    assert!(state.sessions[0].title_scan.is_finished());
+    assert_eq!(output(&state, &path), 500);
+    assert_eq!(state.transcript_deadline(now), None);
+}
+
+#[test]
+fn transcript_body_never_reaches_snapshot_events_or_database() {
+    const MARKER: &str = "M3C_PRIVATE_BODY_7ef5c14b";
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let path = fixture.path("private.jsonl");
+    append(
+        &path,
+        format!(
+            r#"{{"type":"assistant","message":{{"id":"msg","model":"opus","content":[{{"tool_result":"{MARKER}"}}],"usage":{{"output_tokens":250}}}}}}
+{{"type":"assistant","message":{{"content":"{MARKER}"
+"#
+        ),
+    );
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    assert_eq!(output(&state, &path), 250);
+    state.push_snapshot();
+    let events = fixture.events.lock().unwrap();
+    assert_eq!(events.len(), 1); // a snapshot, no transcript error or log events
+    assert!(!events[0].contains(MARKER));
+    for suffix in ["", "-wal", "-shm"] {
+        if let Ok(bytes) = fs::read(fixture.home.join(format!("anyone.db{suffix}"))) {
+            assert!(
+                !bytes
+                    .windows(MARKER.len())
+                    .any(|window| window == MARKER.as_bytes())
+            );
+        }
+    }
+}
+
+#[test]
+fn dormant_at_hydration_only_stats_an_unchanged_file_once() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let path = fixture.path("dormant.jsonl");
+    append(&path, claude("first", 800));
+    let now = bind(&mut state, &path);
+    state.tick_transcripts(now);
+    let id = state.sessions[0].row.id.clone();
+    state
+        .store
+        .update_session_status(
+            &id,
+            store::SessionStatus {
+                state: "Dormant",
+                unread: false,
+                last_active_at: 1,
+            },
+        )
+        .unwrap();
+    drop(state);
+    let mut state = fixture.state();
+    let now = Instant::now();
+    assert_eq!(state.tick_transcripts(now), 0);
+    assert_eq!(reads(&state, &path), 0);
+    assert_eq!(
+        state.sessions[0].transcripts.files[path.to_str().unwrap()].probes,
+        1
+    );
+    assert_eq!(state.transcript_deadline(now), None);
+
+    // Bytes appended after the old app checkpoint are recovered even in Dormant.
+    drop(state);
+    append(&path, claude("second", 400));
+    let mut state = fixture.state();
+    state.tick_transcripts(Instant::now());
+    assert_eq!(output(&state, &path), 1200);
+}
+
+#[test]
+fn one_state_turn_limits_total_bytes_across_main_and_subagent_files() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let path = fixture.path("main.jsonl");
+    let dir = fixture.path("main/subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let payload = vec![b'x'; FILE_BYTES as usize + 7];
+    append(&path, &payload);
+    for i in 0..5 {
+        append(&dir.join(format!("agent-{i}.jsonl")), &payload);
+    }
+    state.sessions[0].row.title = Some("Existing title".into());
+    let mut now = bind(&mut state, &path);
+    let mut rounds = 0;
+    let mut bytes = 0;
+    while let Some(due) = state.transcript_deadline(now) {
+        now = now.max(due);
+        let read = state.tick_transcripts(now);
+        assert!(read <= ROUND_BYTES);
+        bytes += read;
+        rounds += 1;
+        assert!(rounds < 20);
+    }
+    assert!(rounds >= 3); // 4 × 512 KiB, then 2 × 512 KiB, then at least one continuation.
+    assert_eq!(bytes, payload.len() as u64 * 6);
+}
+
+#[test]
+fn snapshot_combines_all_file_counters_and_main_only_response_metrics() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let snapshot = Arc::new(Mutex::new(None));
+    let out = snapshot.clone();
+    state.events = Arc::new(move |event| {
+        if let Event::Snapshot(value) = event {
+            *out.lock().unwrap() = value.sessions.first().cloned();
+        }
+    });
+    let path = fixture.path("main.jsonl");
+    let dir = fixture.path("main/subagents");
+    fs::create_dir_all(&dir).unwrap();
+    append(&dir.join("agent-extra.jsonl"), br#"{"type":"assistant","message":{"id":"sub","model":"sub-model","usage":{"input_tokens":400,"cache_read_input_tokens":11,"output_tokens":300}}}
+"#);
+    append(&path, br#"{"type":"api-request","id":"r","timestamp":"2026-12-05T00:00:00Z"}
+{"type":"assistant","requestRef":"r","timestamp":"2026-12-05T00:00:04Z","message":{"id":"main","model":"main-model","usage":{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":30,"output_tokens":400,"output_tokens_details":{"thinking_tokens":50}}}}
+"#);
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    state.push_snapshot();
+    let row = snapshot.lock().unwrap().take().unwrap();
+    assert_eq!(row.observed_model.as_deref(), Some("main-model"));
+    assert_eq!(
+        [
+            row.tokens_input,
+            row.tokens_cache_read,
+            row.tokens_cache_write,
+            row.tokens_output,
+            row.tokens_reasoning,
+            row.context_tokens
+        ],
+        [410, 31, 30, 700, 50, 60]
+    );
+    assert_eq!(row.output_tokens_per_second, 100.0);
+}
+
+#[test]
+fn exited_session_recovers_on_startup_before_and_during_final_read() {
+    for start_final_read in [false, true] {
+        let fixture = Fixture::new();
+        let mut state = fixture.create(Lifecycle::Running, 1);
+        let path = fixture.path("exit.jsonl");
+        append(&path, claude("first", 600));
+        let padding = format!("{}\n", "x".repeat(8191)).repeat(128);
+        append(&path, padding);
+        append(&path, claude("last", 3800));
+        bind(&mut state, &path);
+        state.exited(0, Exit::Code(0)).unwrap();
+        let id = state.sessions[0].row.id.clone();
+        if start_final_read {
+            state.tick_transcripts(Instant::now());
+            let stored = state.store.load().unwrap();
+            let cursor = &stored.transcripts[&id][path.to_str().unwrap()];
+            assert!(
+                cursor.position.offset > 0
+                    && cursor.position.offset < fs::metadata(&path).unwrap().len()
+            );
+            assert_eq!(cursor.tokens.output, 600);
+        } else {
+            assert!(!state.store.load().unwrap().transcripts.contains_key(&id));
+        }
+        assert_eq!(state.store.load().unwrap().sessions[0].state, "Exited");
+        drop(state);
+        let mut state = fixture.state();
+        let mut now = Instant::now();
+        let mut turns = 0;
+        while let Some(due) = state.transcript_deadline(now) {
+            now = now.max(due);
+            assert!(state.tick_transcripts(now) <= FILE_BYTES);
+            turns += 1;
+            assert!(turns < 10);
+        }
+        assert_eq!(
+            state.sessions[0].transcripts.files[path.to_str().unwrap()].probes,
+            1
+        );
+        assert_eq!(
+            state.store.load().unwrap().transcripts[&id][path.to_str().unwrap()]
+                .tokens
+                .output,
+            4400
+        );
+        assert_eq!(state.sessions[0].lifecycle(), Lifecycle::Exited);
+    }
+}
+
+#[test]
+fn claude_final_pass_enumerates_subagents_created_inside_the_throttle_window() {
+    for final_status in [Some((2, 0)), Some((3, 1)), None] {
+        let fixture = Fixture::new();
+        let mut state = fixture.create(Lifecycle::Running, 1);
+        let path = fixture.path("short.jsonl");
+        let dir = fixture.path("short/subagents");
+        fs::create_dir_all(&dir).unwrap();
+        append(&path, claude("main", 50));
+        let start = bind(&mut state, &path);
+        state.tick_transcripts(start);
+        assert_eq!(state.sessions[0].transcripts.lists, 1);
+        let late = dir.join("agent-late.jsonl");
+        append(&late, claude("late", 4500));
+        for i in 0..68 {
+            fs::write(dir.join(format!("agent-empty-{i}.jsonl")), []).unwrap();
+        }
+        state.tick_transcripts(start + POLL);
+        assert!(
+            !state.sessions[0]
+                .transcripts
+                .files
+                .contains_key(late.to_str().unwrap())
+        );
+        if let Some((code, kind)) = final_status {
+            status(&mut state, code, kind);
+        } else {
+            state.exited(0, Exit::Code(0)).unwrap();
+        }
+        let now = start + Duration::from_secs(8);
+        state.tick_transcripts(now);
+        let next = state.transcript_deadline(now).unwrap();
+        assert!(next < start + LIST_INTERVAL);
+        state.tick_transcripts(next);
+        assert_eq!(state.sessions[0].transcripts.lists, 2);
+        assert_eq!(state.sessions[0].transcripts.files.len(), 70);
+        assert_eq!(state.sessions[0].token_totals().output, 4550);
+        let id = &state.sessions[0].row.id;
+        assert_eq!(
+            state.store.load().unwrap().transcripts[id][late.to_str().unwrap()]
+                .tokens
+                .output,
+            4500
+        );
+    }
+}
+
+#[test]
+fn replacing_or_clearing_a_binding_saves_old_dirty_usage_before_restart() {
+    for replace in [true, false] {
+        let fixture = Fixture::new();
+        let mut state = fixture.create(Lifecycle::Running, 1);
+        let old = fixture.path("old.jsonl");
+        let next = fixture.path("new.jsonl");
+        append(&old, claude("first", 500));
+        let t = bind(&mut state, &old);
+        state.tick_transcripts(t);
+        state.save_transcript(0, t).unwrap();
+        append(&old, claude("uncommitted", 700));
+        state.tick_transcripts(t + POLL);
+        let id = state.sessions[0].row.id.clone();
+        assert_eq!(output(&state, &old), 1200);
+        assert_eq!(
+            state.store.load().unwrap().transcripts[&id][old.to_str().unwrap()]
+                .tokens
+                .output,
+            500
+        );
+        if replace {
+            append(&next, claude("new", 300));
+            bind(&mut state, &next);
+        } else {
+            state.store.begin_recovery(&id, 2, true).unwrap();
+            state.sessions[0].row.reset_vendor_on_spawn = true;
+            state.mark_spawned(0, std::process::id() as i32).unwrap();
+        }
+        drop(state);
+        let mut state = fixture.state();
+        let stored = state.store.load().unwrap();
+        assert_eq!(
+            stored.transcripts[&id][old.to_str().unwrap()].tokens.output,
+            if replace { 1200 } else { 0 }
+        );
+        assert_eq!(
+            stored.sessions[0].retired_usage.output,
+            if replace { 0 } else { 1200 }
+        );
+        assert_eq!(
+            state.sessions[0].row.transcript_path.as_deref(),
+            replace.then(|| next.to_str().unwrap())
+        );
+        state.tick_transcripts(Instant::now());
+        assert_eq!(
+            state.sessions[0].token_totals().output,
+            if replace { 1500 } else { 1200 }
+        );
+        assert_eq!(reads(&state, &old), 0);
+    }
+}
+
+#[test]
+fn startup_finishes_a_closing_session_and_discovers_new_claude_subagents() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    let path = fixture.path("closing.jsonl");
+    append(&path, claude("main", 50));
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    state.save_transcript(0, start).unwrap();
+    let id = state.sessions[0].row.id.clone();
+    state.store.set_session_closing(&id, true).unwrap();
+    state.sessions[0].row.closing = true;
+    let dir = fixture.path("closing/subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let sub = dir.join("agent-late.jsonl");
+    append(&sub, claude("late", 900));
+    state.exited(0, Exit::Code(0)).unwrap();
+    drop(state);
+
+    let mut state = fixture.state();
+    state.archive(0).unwrap();
+    assert_eq!(state.sessions.len(), 1);
+    state.tick_transcripts(Instant::now());
+    assert!(state.sessions.is_empty());
+    let db = rusqlite::Connection::open_with_flags(
+        fixture.home.join("anyone.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (archived, output): (bool, i64) = db
+        .query_row(
+            "SELECT archived_at IS NOT NULL, sum(output) FROM sessions
+         JOIN transcript_cursors ON session_id = id WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(archived);
+    assert_eq!(output, 950);
+}
+
+#[test]
+fn oversized_codex_tool_output_excludes_one_speed_sample_but_counts_usage() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 2);
+    let path = fixture.path("large-tool.jsonl");
+    append(&path, br#"{"type":"turn_context","timestamp":"2026-12-05T00:00:00Z","payload":{"model":"first"}}
+{"type":"response_item","timestamp":"2026-12-05T00:00:50Z","payload":{"type":"function_call_output","output":""#);
+    append(&path, vec![b'x'; MAX_TRANSCRIPT_LINE]);
+    append(&path, br#""}}
+{"type":"response_item","timestamp":"2026-12-05T00:00:51Z","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:52Z","payload":{"usage":{"output_tokens":500}}}
+{"type":"turn_context","timestamp":"2026-12-05T00:00:56Z","payload":{"model":"next"}}
+{"type":"response_item","timestamp":"2026-12-05T00:00:57Z","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:01:00Z","payload":{"usage":{"output_tokens":600}}}
+"#);
+    let mut now = bind(&mut state, &path);
+    let mut rounds = 0;
+    while let Some(due) = state.transcript_deadline(now) {
+        now = now.max(due);
+        assert!(state.tick_transcripts(now) <= FILE_BYTES);
+        rounds += 1;
+        assert!(rounds < 20);
+    }
+    assert!(rounds >= 3);
+    assert_eq!(output(&state, &path), 1100);
+    assert_eq!(state.sessions[0].transcripts.rate(path.to_str()), 150.0);
+}
+
+#[test]
+fn clearing_binding_preserves_historical_totals_when_the_same_filename_is_recreated() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    let path = fixture.path("same.jsonl");
+    append(&path, claude("old", 120_000));
+    let dir = fixture.path("same/subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let child = dir.join("agent-old.jsonl");
+    append(&child, claude("old-child", 0));
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    let id = state.sessions[0].row.id.clone();
+    assert_eq!(state.sessions[0].token_totals().output, 120_000);
+    assert_eq!(state.sessions[0].token_totals().input, 14);
+    // Retain the renamed file so the replacement necessarily has a different inode.
+    fs::rename(&path, fixture.path("moved.jsonl")).unwrap();
+    state.store.begin_recovery(&id, 2, true).unwrap();
+    state.sessions[0].row.reset_vendor_on_spawn = true;
+    state.mark_spawned(0, std::process::id() as i32).unwrap();
+    assert_eq!(state.sessions[0].token_totals().output, 120_000);
+    append(&path, claude("new", 300));
+    let now = bind(&mut state, &path);
+    state.tick_transcripts(now);
+    assert_eq!(output(&state, &path), 300);
+    assert_eq!(state.sessions[0].token_totals().output, 120_300);
+    drop(state);
+    let state = fixture.state();
+    assert_eq!(state.sessions[0].token_totals().output, 120_300);
+    assert_eq!(state.sessions[0].token_totals().input, 21);
+    assert_eq!(output(&state, &child), 0);
+}
+
+#[test]
+fn final_read_finishes_after_dormancy_and_immediately_saves_a_waiting_tail() {
+    for dormant in [true, false] {
+        let fixture = Fixture::new();
+        let mut state = fixture.create(Lifecycle::Running, 1);
+        state.sessions[0].row.title = Some("Existing title".into());
+        let path = fixture.path("final.jsonl");
+        append(&path, claude("initial", 100));
+        let start = bind(&mut state, &path);
+        state.tick_transcripts(start);
+        append(&path, claude("first", 600));
+        append(&path, format!("{}\n", "x".repeat(8191)).repeat(96));
+        append(&path, claude("last", 3800));
+        status(
+            &mut state,
+            if dormant { 2 } else { 3 },
+            if dormant { 0 } else { 1 },
+        );
+        let now = start + Duration::from_millis(50);
+        assert_eq!(state.tick_transcripts(now), FILE_BYTES);
+        assert_eq!(output(&state, &path), 700);
+        assert!(state.sessions[0].transcripts.pass.is_some());
+        if dormant {
+            // An empty daemon inventory is the production path to Dormant.
+            state.listed(Ok(Vec::new()));
+            assert_eq!(state.sessions[0].lifecycle(), Lifecycle::Dormant);
+        }
+        let next = state.transcript_deadline(now).unwrap();
+        assert!(next < now + POLL);
+        state.tick_transcripts(next);
+        assert_eq!(output(&state, &path), 4500);
+        assert!(state.sessions[0].transcripts.pass.is_none());
+        drop(state);
+        let state = fixture.state();
+        assert_eq!(output(&state, &path), 4500);
+    }
+}
+
+#[test]
+fn startup_catchup_survives_a_poll_during_slow_hydration_and_a_replayed_live_session() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let path = fixture.path("hot-reconnect.jsonl");
+    append(&path, claude("initial", 100));
+    let now = bind(&mut state, &path);
+    state.tick_transcripts(now);
+    state
+        .store
+        .set_session_title(&state.sessions[0].row.id, Some("Existing title"), true)
+        .unwrap();
+    drop(state);
+    append(&path, claude("first", 600));
+    append(&path, format!("{}\n", "x".repeat(8191)).repeat(160));
+    append(&path, claude("last", 3800));
+
+    let mut state = fixture.state();
+    let (release, hold) = std::sync::mpsc::channel();
+    state.start_hydration(Box::new(move |_, _| {
+        let _ = hold.recv_timeout(Duration::from_secs(10));
+        Err(crate::env::Error::Cancelled)
+    }));
+    program_status(&mut state, 1, 0, true);
+    assert_eq!(state.sessions[0].lifecycle(), Lifecycle::Running);
+    let poll = state.transcript_deadline(Instant::now()).unwrap();
+    assert_eq!(state.tick_transcripts(poll), FILE_BYTES);
+    assert_eq!(output(&state, &path), 700);
+    assert!(state.hydrating());
+    assert!(state.sessions[0].transcripts.hydrate_pending);
+    status(&mut state, 4, 0);
+    assert_eq!(state.sessions[0].lifecycle(), Lifecycle::Error);
+    release.send(()).unwrap();
+    let Some(crate::state::Message::Hydrated(result, ms)) = state
+        .mailbox
+        .receive(Some(Instant::now() + Duration::from_secs(2)))
+        .unwrap()
+    else {
+        panic!("hydration did not finish");
+    };
+    state.finish_hydration(result, ms);
+    assert!(!state.hydrating());
+    assert!(state.sessions[0].transcripts.hydrate_pending);
+    let now = poll + Duration::from_millis(1);
+    assert_eq!(state.transcript_deadline(now), Some(now));
+    assert_eq!(state.tick_transcripts(now), FILE_BYTES);
+    assert!(state.sessions[0].transcripts.hydrate_pending);
+    assert_eq!(output(&state, &path), 700);
+    let next = state.transcript_deadline(now).unwrap();
+    state.tick_transcripts(next);
+    assert!(!state.sessions[0].transcripts.hydrate_pending);
+    assert_eq!(output(&state, &path), 4500);
+    drop(state);
+    let state = fixture.state();
+    assert_eq!(output(&state, &path), 4500);
+}
+
+#[test]
+fn final_title_and_cursor_are_committed_together_and_recovered_after_rollback() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    // Pretend the title scan has not yet caught up to an existing usage checkpoint.
+    state.sessions[0].row.title = Some("Temporary test title".into());
+    let path = fixture.path("final-title.jsonl");
+    append(&path, claude("previous", 100));
+    append(&path, format!("{}\n", "x".repeat(8191)).repeat(48));
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    state.save_transcript(0, start).unwrap();
+    let checkpoint = fs::metadata(&path).unwrap().len();
+    state.sessions[0].row.title = None;
+    append(
+        &path,
+        br#"{"type":"user","origin":{"kind":"human"},"message":{"content":"Final title"}}
+"#,
+    );
+    append(&path, claude("last", 4400));
+
+    let db = rusqlite::Connection::open(fixture.home.join("anyone.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_final_title BEFORE UPDATE OF title ON sessions
+         WHEN old.title IS NULL AND new.title = 'Final title'
+         BEGIN SELECT RAISE(ABORT, 'test final cursor and title'); END;",
+    )
+    .unwrap();
+    state.exited(0, Exit::Code(0)).unwrap();
+    let now = Instant::now();
+    state.tick_transcripts(now);
+    assert_eq!(output(&state, &path), 4500);
+    let id = state.sessions[0].row.id.clone();
+    assert_eq!(
+        state.store.load().unwrap().transcripts[&id][path.to_str().unwrap()]
+            .position
+            .offset,
+        checkpoint
+    );
+    let last = state.transcript_deadline(now).unwrap();
+    state.tick_transcripts(last);
+    assert_eq!(
+        state.sessions[0].transcripts.pending_title.as_deref(),
+        Some("Final title")
+    );
+    let stored = state.store.load().unwrap();
+    assert_eq!(stored.sessions[0].title, None);
+    assert_eq!(
+        stored.transcripts[&id][path.to_str().unwrap()]
+            .position
+            .offset,
+        checkpoint
+    );
+    assert_eq!(
+        stored.transcripts[&id][path.to_str().unwrap()]
+            .tokens
+            .output,
+        100
+    );
+
+    db.execute_batch("DROP TRIGGER fail_final_title").unwrap();
+    drop(db);
+    drop(state);
+    let mut state = fixture.state();
+    let mut now = Instant::now();
+    let mut turns = 0;
+    while let Some(due) = state.transcript_deadline(now) {
+        now = now.max(due);
+        state.tick_transcripts(now);
+        turns += 1;
+        assert!(turns < 10);
+    }
+    let stored = state.store.load().unwrap();
+    assert_eq!(stored.sessions[0].title.as_deref(), Some("Final title"));
+    let cursor = &stored.transcripts[&state.sessions[0].row.id][path.to_str().unwrap()];
+    assert_eq!(cursor.position.offset, fs::metadata(&path).unwrap().len());
+    assert_eq!(cursor.tokens.output, 4500);
+}

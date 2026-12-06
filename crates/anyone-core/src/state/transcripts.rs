@@ -1,0 +1,697 @@
+use super::{Lifecycle, State, model::Session};
+use crate::{
+    agents::{
+        AgentKind, MAX_TRANSCRIPT_LINE, TitleScan,
+        lines::{LineEvent, Lines},
+        usage::{Tokens, Usage},
+    },
+    store::{CursorWrite, SavedCursor},
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs::{self, ReadDir},
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+const POLL: Duration = Duration::from_secs(2);
+const LIST_INTERVAL: Duration = Duration::from_secs(10);
+const SAVE_INTERVAL: Duration = Duration::from_secs(30);
+const CONTINUE: Duration = Duration::from_millis(10);
+const ROUND_TIME: Duration = Duration::from_millis(12);
+const FILE_BYTES: u64 = 512 * 1024;
+const ROUND_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Default)]
+struct File {
+    lines: Lines,
+    usage: Usage,
+    dirty: bool,
+    #[cfg(test)]
+    reads: usize,
+    #[cfg(test)]
+    probes: usize,
+}
+
+impl File {
+    fn restore(kind: AgentKind, saved: SavedCursor) -> Self {
+        let mut usage = Usage::default();
+        usage.tokens = saved.tokens;
+        if let Some(key) = saved.dedupe_key {
+            usage.restore_key(kind, key);
+        }
+        Self {
+            lines: Lines::resume(Some(saved.position)),
+            usage,
+            ..Self::default()
+        }
+    }
+
+    fn release_partial(&mut self) {
+        self.lines = Lines::resume(self.lines.position());
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Mode {
+    Hydrate,
+    Initial,
+    Poll,
+    Finish,
+    Exit,
+    Title,
+}
+
+struct ReadRound {
+    deadline: Instant,
+    remaining: u64,
+    read: BTreeMap<String, u64>,
+}
+
+impl ReadRound {
+    fn new() -> Self {
+        Self {
+            deadline: Instant::now() + ROUND_TIME,
+            remaining: ROUND_BYTES,
+            read: BTreeMap::new(),
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.remaining == 0 || Instant::now() >= self.deadline
+    }
+
+    fn limit(&self, path: &str) -> u64 {
+        self.remaining
+            .min(FILE_BYTES - self.read.get(path).copied().unwrap_or(0))
+    }
+
+    fn consume(&mut self, path: &str, bytes: u64) {
+        debug_assert!(bytes <= self.limit(path));
+        if bytes > 0 {
+            self.remaining -= bytes;
+            *self.read.entry(path.to_owned()).or_default() += bytes;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Scanned {
+    changed: bool,
+    title: Option<String>,
+}
+
+struct Pass {
+    mode: Mode,
+    due: Instant,
+    started: bool,
+    continuation: bool,
+    retry_read: bool,
+    waiting_for_title: bool,
+    entries: Option<ReadDir>,
+    files: VecDeque<String>,
+    again: VecDeque<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Transcripts {
+    files: BTreeMap<String, File>,
+    hydrate_pending: bool,
+    pass: Option<Pass>,
+    poll_at: Option<Instant>,
+    list_at: Option<Instant>,
+    save_at: Option<Instant>,
+    saved_at: Option<Instant>,
+    metadata_dirty: bool,
+    pending_title: Option<String>,
+    #[cfg(test)]
+    lists: usize,
+}
+
+impl Transcripts {
+    pub(super) fn restore(
+        &mut self,
+        row: &crate::store::Session,
+        files: BTreeMap<String, SavedCursor>,
+    ) {
+        if let Some(kind) = AgentKind::parse(&row.agent_kind) {
+            self.files = files
+                .into_iter()
+                .map(|(path, file)| (path, File::restore(kind, file)))
+                .collect();
+        }
+        if let Some(path) = &row.transcript_path {
+            self.hydrate_pending = true;
+            let usage = &mut self.files.entry(path.clone()).or_default().usage;
+            usage.model = row.observed_model.clone();
+            usage.context = row.context_tokens.unwrap_or(0);
+        }
+    }
+
+    pub(super) fn retire_counts(&mut self) {
+        for file in self.files.values_mut() {
+            file.usage.tokens = Tokens::default();
+        }
+    }
+
+    pub(super) fn rate(&self, primary_path: Option<&str>) -> f64 {
+        primary_path
+            .and_then(|path| self.files.get(path))
+            .map_or(0.0, |file| file.usage.rate())
+    }
+
+    fn hydrate_due(&self, hydrated: bool) -> bool {
+        self.hydrate_pending
+            && hydrated
+            && self
+                .pass
+                .as_ref()
+                .is_none_or(|pass| matches!(pass.mode, Mode::Poll | Mode::Title))
+    }
+
+    fn request(&mut self, mode: Mode, now: Instant) {
+        self.pass = Some(Pass {
+            mode,
+            due: now,
+            started: false,
+            continuation: false,
+            retry_read: false,
+            waiting_for_title: false,
+            entries: None,
+            files: VecDeque::new(),
+            again: VecDeque::new(),
+        });
+    }
+
+    pub(super) fn archive_pending(&self) -> bool {
+        self.hydrate_pending
+            || self
+                .pass
+                .as_ref()
+                .is_some_and(|pass| matches!(pass.mode, Mode::Hydrate | Mode::Exit))
+    }
+
+    fn due(&self, now: Instant, active: bool, hydrated: bool) -> Option<Instant> {
+        [
+            self.pass.as_ref().map(|pass| pass.due),
+            self.save_at,
+            self.hydrate_due(hydrated).then_some(now),
+            (self.pass.is_none() && active)
+                .then_some(self.poll_at)
+                .flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn dirty(&self) -> bool {
+        self.metadata_dirty
+            || self.pending_title.is_some()
+            || self.files.values().any(|file| file.dirty)
+    }
+}
+
+impl Session {
+    pub(super) fn token_totals(&self) -> Tokens {
+        self.transcripts
+            .files
+            .values()
+            .fold(self.row.retired_usage, |sum, file| {
+                sum.plus(file.usage.tokens)
+            })
+    }
+
+    fn needs_title(&self) -> bool {
+        !self.row.title_is_manual && self.row.title.is_none() && !self.title_scan.is_finished()
+    }
+}
+
+fn active(session: &Session) -> bool {
+    matches!(
+        session.lifecycle(),
+        Lifecycle::Running | Lifecycle::WaitingInput(_)
+    ) && session.row.transcript_path.is_some()
+}
+
+fn subagent_dir(path: &str) -> Option<PathBuf> {
+    let main = Path::new(path);
+    if main.extension()?.to_str()? != "jsonl" {
+        return None;
+    }
+    Some(main.with_extension("").join("subagents"))
+}
+
+fn open_subagents(path: &Path) -> Option<ReadDir> {
+    // The vendor layout uses real directories. The file opener also rejects
+    // symlinks and special files at each transcript's final component.
+    if !fs::symlink_metadata(path.parent()?).ok()?.is_dir()
+        || !fs::symlink_metadata(path).ok()?.is_dir()
+    {
+        return None;
+    }
+    fs::read_dir(path).ok()
+}
+
+fn is_subagent(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|p| p.to_str())
+        .and_then(|name| name.strip_prefix("agent-")?.strip_suffix(".jsonl"))
+        .is_some_and(|id| !id.is_empty())
+}
+
+impl State {
+    pub(super) fn schedule_title(&mut self, index: usize, now: Instant) {
+        let s = &mut self.sessions[index];
+        if s.row.transcript_path.is_some()
+            && s.needs_title()
+            && !s.ended()
+            && s.lifecycle() != Lifecycle::Dormant
+            && !s.transcripts.hydrate_pending
+            && s.transcripts.pass.is_none()
+        {
+            s.transcripts.request(Mode::Title, now);
+        }
+    }
+
+    pub(super) fn transcript_binding_changed(&mut self, index: usize, now: Instant) {
+        let s = &mut self.sessions[index];
+        let (ended, dormant) = (s.ended(), s.lifecycle() == Lifecycle::Dormant);
+        let t = &mut s.transcripts;
+        t.pass = None;
+        t.hydrate_pending = false;
+        t.list_at = None;
+        for file in t.files.values_mut() {
+            file.release_partial();
+            file.usage.forget_timing();
+        }
+        s.row.observed_model = None;
+        s.row.context_tokens = None;
+        if let Some(path) = &s.row.transcript_path {
+            let usage = &mut t.files.entry(path.clone()).or_default().usage;
+            usage.model = None;
+            usage.context = 0;
+            if !ended && !dormant {
+                t.request(Mode::Initial, now);
+            }
+        }
+    }
+
+    pub(super) fn transcript_activity_changed(
+        &mut self,
+        index: usize,
+        boundary: bool,
+        now: Instant,
+    ) {
+        let s = &mut self.sessions[index];
+        if s.row.transcript_path.is_some() && boundary {
+            s.transcripts.request(Mode::Finish, now);
+        }
+        if !active(s)
+            && s.transcripts
+                .pass
+                .as_ref()
+                .is_some_and(|pass| pass.mode == Mode::Poll)
+        {
+            s.transcripts.pass = None;
+        }
+        s.transcripts.poll_at = active(s).then_some(now + POLL);
+    }
+
+    pub(super) fn transcript_exit(&mut self, index: usize, now: Instant) {
+        let s = &mut self.sessions[index];
+        let t = &mut s.transcripts;
+        t.poll_at = None;
+        if s.row.transcript_path.is_some() {
+            t.request(Mode::Exit, now);
+        } else if t.dirty() {
+            t.save_at = Some(now);
+        }
+    }
+
+    pub(super) fn stop_transcript(&mut self, index: usize, now: Instant) {
+        let t = &mut self.sessions[index].transcripts;
+        let keep_pass = t
+            .pass
+            .as_ref()
+            .is_some_and(|pass| matches!(pass.mode, Mode::Hydrate | Mode::Finish | Mode::Exit));
+        if !keep_pass {
+            t.pass = None;
+            for file in t.files.values_mut() {
+                file.release_partial();
+            }
+        }
+        t.poll_at = None;
+        if t.dirty() {
+            t.save_at = Some(now);
+        }
+    }
+
+    pub(super) fn transcript_deadline(&self, now: Instant) -> Option<Instant> {
+        let hydrated = !self.hydrating();
+        self.sessions
+            .iter()
+            .filter_map(|s| s.transcripts.due(now, active(s), hydrated))
+            .min()
+            .map(|deadline| {
+                self.transcript_resume
+                    .map_or(deadline, |resume| deadline.max(resume))
+            })
+    }
+
+    pub(super) fn tick_transcripts(&mut self, now: Instant) -> u64 {
+        self.transcript_resume = None;
+        let mut round = ReadRound::new();
+        let hydrated = !self.hydrating();
+        let len = self.sessions.len();
+        if len == 0 {
+            return 0;
+        }
+        self.transcript_turn %= len;
+        let mut archive = Vec::new();
+        for _ in 0..len {
+            if round.full() {
+                self.transcript_resume = Some(Instant::now() + CONTINUE);
+                break;
+            }
+            let index = self.transcript_turn;
+            self.transcript_turn = (index + 1) % len;
+            let s = &mut self.sessions[index];
+            let live = active(s);
+            if s.transcripts.hydrate_due(hydrated) {
+                s.transcripts.request(Mode::Hydrate, now);
+            }
+            let scan_title = s.needs_title();
+            let t = &mut s.transcripts;
+            if live && t.pass.is_none() && t.poll_at.is_some_and(|due| now >= due) {
+                t.request(Mode::Poll, now);
+            }
+            let mut force_save = false;
+            if let Some(mut pass) = t.pass.take() {
+                if now >= pass.due {
+                    if let (Some(path), Some(kind)) =
+                        (&s.row.transcript_path, AgentKind::parse(&s.row.agent_kind))
+                    {
+                        let scanned = t.advance(
+                            &mut pass,
+                            kind,
+                            path,
+                            scan_title.then_some(&mut s.title_scan),
+                            now,
+                            &mut round,
+                        );
+                        if let Some(title) = scanned.title {
+                            t.pending_title = Some(title);
+                            force_save = true;
+                        }
+                        if let Some(file) = t.files.get(path) {
+                            let usage = &file.usage;
+                            let context = (usage.context != 0).then_some(usage.context);
+                            if s.row.observed_model != usage.model
+                                || s.row.context_tokens != context
+                            {
+                                s.row.observed_model.clone_from(&usage.model);
+                                s.row.context_tokens = context;
+                                t.metadata_dirty = true;
+                                self.push.pending = true;
+                            }
+                        }
+                        self.push.pending |= scanned.changed;
+                    }
+                    if pass.entries.is_some() || !pass.files.is_empty() {
+                        pass.due = now.max(Instant::now()) + CONTINUE;
+                        t.pass = Some(pass);
+                    } else {
+                        force_save |= (matches!(pass.mode, Mode::Finish | Mode::Exit)
+                            && (!pass.continuation || pass.again.is_empty()))
+                            || (!live
+                                && !matches!(pass.mode, Mode::Poll | Mode::Title)
+                                && pass.again.is_empty());
+                        if pass.again.is_empty() {
+                            if pass.mode == Mode::Hydrate {
+                                t.hydrate_pending = false;
+                            }
+                            if live && pass.mode != Mode::Title {
+                                t.poll_at =
+                                    Some(t.poll_at.map_or(now + POLL, |due| due.max(now + POLL)));
+                            }
+                        } else {
+                            pass.files = std::mem::take(&mut pass.again);
+                            let delay = if std::mem::take(&mut pass.retry_read) {
+                                POLL
+                            } else {
+                                CONTINUE
+                            };
+                            pass.due = now.max(Instant::now()) + delay;
+                            pass.continuation = true;
+                            t.pass = Some(pass);
+                        }
+                    }
+                    if !live && t.pass.is_none() {
+                        for file in t.files.values_mut() {
+                            file.release_partial();
+                        }
+                    }
+                } else {
+                    t.pass = Some(pass);
+                }
+            }
+            if t.dirty() && t.save_at.is_none() {
+                t.save_at = Some(t.saved_at.unwrap_or(now) + SAVE_INTERVAL);
+            }
+            if (force_save || t.save_at.is_some_and(|due| now >= due)) && t.dirty() {
+                // If usage has reached EOF while the title scan still has bytes,
+                // a restart at that checkpoint would only stat the file.
+                if let Some(pass) = t.pass.as_ref().filter(|pass| pass.waiting_for_title) {
+                    t.save_at = Some(pass.due);
+                } else if Instant::now() >= round.deadline {
+                    t.save_at = Some(now.max(Instant::now()) + CONTINUE);
+                } else if let Err(error) = self.save_transcript(index, now) {
+                    self.warn(error.into());
+                }
+            }
+            let s = &self.sessions[index];
+            if s.row.closing
+                && s.ended()
+                && !s.transcripts.archive_pending()
+                && !s.transcripts.dirty()
+            {
+                archive.push(index);
+            }
+        }
+        archive.sort_unstable_by(|a, b| b.cmp(a));
+        for index in archive {
+            if let Err(error) = self.archive(index) {
+                self.warn(error);
+            }
+        }
+        #[cfg(test)]
+        assert!(round.read.values().all(|&bytes| bytes <= FILE_BYTES));
+        ROUND_BYTES - round.remaining
+    }
+
+    pub(super) fn save_transcript(
+        &mut self,
+        index: usize,
+        now: Instant,
+    ) -> Result<(), crate::store::Error> {
+        let s = &mut self.sessions[index];
+        let t = &mut s.transcripts;
+        if !t.dirty() {
+            return Ok(());
+        }
+        let writes = t.files.iter().filter_map(|(path, file)| {
+            if !file.dirty {
+                return None;
+            }
+            Some(CursorWrite {
+                path,
+                position: file.lines.position()?,
+                tokens: file.usage.tokens,
+                dedupe_key: file.usage.key(),
+            })
+        });
+        let apply_title = !s.row.title_is_manual && s.row.title.is_none();
+        t.save_at = Some(now + SAVE_INTERVAL);
+        self.store.save_transcripts(
+            &s.row.id,
+            s.row.observed_model.as_deref(),
+            s.row.context_tokens,
+            t.pending_title.as_deref().filter(|_| apply_title),
+            writes,
+        )?;
+        for file in t.files.values_mut() {
+            file.dirty = false;
+        }
+        if let Some(title) = t.pending_title.take().filter(|_| apply_title) {
+            s.row.title = Some(title);
+            self.push.pending = true;
+        }
+        t.metadata_dirty = false;
+        t.saved_at = Some(now);
+        t.save_at = None;
+        Ok(())
+    }
+}
+
+impl Transcripts {
+    fn advance(
+        &mut self,
+        pass: &mut Pass,
+        kind: AgentKind,
+        main: &str,
+        mut title_scan: Option<&mut TitleScan>,
+        now: Instant,
+        round: &mut ReadRound,
+    ) -> Scanned {
+        if !pass.started {
+            pass.started = true;
+            pass.files.push_back(main.to_owned());
+            if pass.mode != Mode::Title
+                && kind == AgentKind::Claude
+                && let Some(dir) = subagent_dir(main)
+            {
+                pass.files.extend(
+                    self.files
+                        .keys()
+                        .filter(|path| {
+                            let path = Path::new(path);
+                            path.parent() == Some(dir.as_path()) && is_subagent(path)
+                        })
+                        .cloned(),
+                );
+                if pass.mode != Mode::Poll || self.list_at.is_none_or(|due| now >= due) {
+                    self.list_at = Some(now + LIST_INTERVAL);
+                    #[cfg(test)]
+                    {
+                        self.lists += 1;
+                    }
+                    pass.entries = open_subagents(&dir);
+                }
+            }
+        }
+        if let Some(entries) = &mut pass.entries {
+            for _ in 0..64 {
+                if Instant::now() >= round.deadline {
+                    break;
+                }
+                let Some(entry) = entries.next() else {
+                    pass.entries = None;
+                    break;
+                };
+                if let Ok(entry) = entry
+                    && is_subagent(Path::new(&entry.file_name()))
+                    && let Ok(path) = entry.path().into_os_string().into_string()
+                    && !self.files.contains_key(&path)
+                {
+                    self.files.insert(path.clone(), File::default());
+                    pass.files.push_back(path);
+                }
+            }
+        }
+        let mut scanned = Scanned::default();
+        let mut deferred = VecDeque::new();
+        while !round.full() {
+            let Some(path) = pass.files.pop_front() else {
+                break;
+            };
+            let budget = round.limit(&path);
+            if budget == 0 {
+                deferred.push_back(path);
+                continue;
+            }
+            let file = self.files.entry(path.clone()).or_default();
+            if pass.mode == Mode::Hydrate && !pass.continuation {
+                #[cfg(test)]
+                {
+                    file.probes += 1;
+                }
+                match file.lines.needs_read(Path::new(&path)) {
+                    Ok(true) => (),
+                    Ok(false) => continue,
+                    Err(_) => {
+                        pass.retry_read = true;
+                        pass.again.push_back(path);
+                        continue;
+                    }
+                }
+            }
+            let primary = path == main;
+            let title_only = pass.mode == Mode::Title;
+            let title_budget = if title_only { budget } else { budget / 2 };
+            let title_batch = if primary && title_budget > 0 {
+                title_scan
+                    .as_deref_mut()
+                    .map(|scan| {
+                        scan.read_bounded(
+                            kind,
+                            Path::new(&path),
+                            title_budget,
+                            Some(round.deadline),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            round.consume(&path, title_batch.read);
+            let mut more = title_batch.more;
+            if title_batch.result.is_some() {
+                scanned.title = title_batch.result;
+                pass.waiting_for_title = false;
+            }
+            if !title_only {
+                if !round.full() {
+                    let was = file.lines.position();
+                    let tokens = file.usage.tokens;
+                    let rate = file.usage.rate();
+                    #[cfg(test)]
+                    {
+                        file.reads += 1;
+                    }
+                    let mut reset = false;
+                    let batch = file.lines.read::<()>(
+                        Path::new(&path),
+                        budget - title_batch.read,
+                        MAX_TRANSCRIPT_LINE,
+                        Some(round.deadline),
+                        |event| {
+                            match event {
+                                LineEvent::Reset => {
+                                    file.usage = Usage::default();
+                                    reset = true;
+                                }
+                                LineEvent::Line(line) => file.usage.observe(kind, line, primary),
+                                LineEvent::Skipped => file.usage.skipped_line(kind),
+                            }
+                            ControlFlow::Continue(())
+                        },
+                    );
+                    scanned.changed |=
+                        tokens != file.usage.tokens || (primary && rate != file.usage.rate());
+                    file.dirty |= reset || was != file.lines.position();
+                    round.consume(&path, batch.read);
+                    if primary && pass.mode != Mode::Poll {
+                        pass.waiting_for_title = title_batch.more && !batch.more && !batch.failed;
+                    }
+                    if pass.mode == Mode::Hydrate && batch.failed {
+                        pass.retry_read = true;
+                        more = true;
+                    }
+                    more |= batch.more;
+                } else {
+                    more = true;
+                }
+            }
+            if more && pass.mode != Mode::Poll {
+                pass.again.push_back(path);
+            }
+        }
+        pass.files.extend(deferred);
+        scanned
+    }
+}
+
+#[cfg(test)]
+mod tests;

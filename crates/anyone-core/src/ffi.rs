@@ -221,6 +221,19 @@ pub struct AnyoneWorkspaceSession {
     pub last_active_at: i64,
     /// Running calls beyond the eight retained entries for this session.
     pub extra_running_subcalls: usize,
+    /// Model reported by the main transcript. Empty when unknown.
+    pub observed_model: AnyoneText,
+    /// Uncached input over the session's transcripts.
+    pub tokens_input: u64,
+    pub tokens_cache_read: u64,
+    pub tokens_cache_write: u64,
+    /// Includes reasoning tokens.
+    pub tokens_output: u64,
+    pub tokens_reasoning: u64,
+    /// Input including caches for the latest main response. Zero when unknown.
+    pub context_tokens: u64,
+    /// Recent main-transcript output tokens per second. Zero when unknown.
+    pub output_tokens_per_second: f64,
 }
 
 #[repr(u32)]

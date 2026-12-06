@@ -281,6 +281,7 @@ impl State {
             s.pending_auth = None;
             s.displaced = false;
             self.stop_vendor_lookup(index);
+            self.stop_transcript(index, Instant::now());
         }
         self.remove_attach(uuid);
         Ok(())

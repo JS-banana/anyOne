@@ -1,28 +1,23 @@
-use super::{AgentKind, MAX_TRANSCRIPT_LINE, open_transcript};
+use super::{
+    AgentKind, MAX_TRANSCRIPT_LINE,
+    lines::{Batch, LineEvent, Lines},
+};
 use serde_json::Value;
 use std::ffi::c_void;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::ptr;
+use std::time::Instant;
 
 const SCAN_LIMIT: u64 = 4 * 1024 * 1024;
 const TITLE_LIMIT: usize = 200;
-
-#[derive(Default)]
-struct Cursor {
-    file: Option<(u64, u64)>,
-    offset: u64,
-}
 
 /// Keep one scanner per session. Scan only on a background thread, and stop
 /// calling after a title is returned or the session's byte budget is exhausted.
 #[derive(Default)]
 pub struct TitleScan {
-    cursor: Cursor,
+    lines: Lines,
     scanned: u64,
-    line: Vec<u8>,
-    skipping_line: bool,
     finished: bool,
 }
 
@@ -34,60 +29,38 @@ impl TitleScan {
     /// Return a title once, when there is a complete qualifying line.
     /// Missing, unreadable and malformed transcripts are silently skipped.
     pub fn read(&mut self, kind: AgentKind, path: &Path) -> Option<String> {
+        self.read_bounded(kind, path, SCAN_LIMIT, None).result
+    }
+
+    pub(crate) fn read_bounded(
+        &mut self,
+        kind: AgentKind,
+        path: &Path,
+        budget: u64,
+        deadline: Option<Instant>,
+    ) -> Batch<String> {
         if self.finished || kind == AgentKind::Shell {
-            return None;
+            return Batch::default();
         }
-        let mut file = open_transcript(path)?;
-        let metadata = file.metadata().ok()?;
-        let identity = (metadata.dev(), metadata.ino());
-        if self.cursor.file != Some(identity) || metadata.len() < self.cursor.offset {
-            self.cursor = Cursor {
-                file: Some(identity),
-                offset: 0,
-            };
-            self.line.clear();
-            self.skipping_line = false;
-        }
-        file.seek(SeekFrom::Start(self.cursor.offset)).ok()?;
-        let mut reader = BufReader::new(file.take(SCAN_LIMIT - self.scanned));
-        let title = loop {
-            let bytes = match reader.fill_buf() {
-                Ok([]) => break None,
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break None,
-            };
-            let newline = bytes.iter().position(|&b| b == b'\n');
-            let end = newline.unwrap_or(bytes.len());
-            if !self.skipping_line {
-                if self.line.len() + end <= MAX_TRANSCRIPT_LINE {
-                    self.line.extend_from_slice(&bytes[..end]);
-                } else {
-                    // Discard the remainder of this line, even across calls.
-                    self.line.clear();
-                    self.skipping_line = true;
+        let mut batch = self.lines.read(
+            path,
+            budget.min(SCAN_LIMIT - self.scanned),
+            MAX_TRANSCRIPT_LINE,
+            deadline,
+            |event| match event {
+                LineEvent::Line(line) => {
+                    parse_title(kind, line).map_or(ControlFlow::Continue(()), ControlFlow::Break)
                 }
-            }
-            let consumed = end + usize::from(newline.is_some());
-            reader.consume(consumed);
-            self.cursor.offset += consumed as u64;
-            self.scanned += consumed as u64;
-            if newline.is_some() {
-                let title = (!self.skipping_line)
-                    .then(|| parse_title(kind, &self.line))
-                    .flatten();
-                self.line.clear();
-                self.skipping_line = false;
-                if title.is_some() {
-                    break title;
-                }
-            }
-        };
-        if title.is_some() || self.scanned == SCAN_LIMIT {
+                LineEvent::Reset | LineEvent::Skipped => ControlFlow::Continue(()),
+            },
+        );
+        self.scanned += batch.consumed;
+        if batch.result.is_some() || self.scanned == SCAN_LIMIT {
             self.finished = true;
-            self.line = Vec::new();
+            self.lines = Lines::default();
+            batch.more = false;
         }
-        title
+        batch
     }
 }
 

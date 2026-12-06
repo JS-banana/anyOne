@@ -2,9 +2,11 @@
 //! This module never spawns processes or writes vendor data.
 
 mod identity;
+pub(crate) mod lines;
 #[cfg(test)]
 mod tests;
 mod title;
+pub(crate) mod usage;
 pub use identity::{VendorSession, probe_vendor_session, scan_vendor_session};
 pub(crate) use identity::{probe_vendor_in_directory, same_cwd, scan_vendor_in_directory};
 pub use title::TitleScan;
@@ -19,7 +21,7 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-const MAX_TRANSCRIPT_LINE: usize = 1024 * 1024;
+pub(crate) const MAX_TRANSCRIPT_LINE: usize = 1024 * 1024;
 
 fn open_transcript(path: &Path) -> Option<File> {
     checked_transcript(path).ok()
