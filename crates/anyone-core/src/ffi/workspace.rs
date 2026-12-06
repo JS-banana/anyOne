@@ -212,6 +212,9 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 tokens_reasoning: s.tokens_reasoning,
                 context_tokens: s.context_tokens,
                 output_tokens_per_second: s.output_tokens_per_second,
+                quota_account_id: s.quota_account_id,
+                cost_usd: s.cost_usd.unwrap_or(-1.0),
+                observed_effort: optional(s.observed_effort.as_deref()),
             }
         })
         .collect::<Vec<_>>();
@@ -219,6 +222,18 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         .subcalls
         .iter()
         .map(subcall_snapshot)
+        .collect::<Vec<_>>();
+    let quotas = snapshot
+        .quotas
+        .iter()
+        .map(|quota| AnyoneQuotaSnapshot {
+            agent_kind: AnyoneText::borrowed(&quota.agent_kind),
+            account_id: quota.account_id,
+            window: AnyoneText::borrowed(quota.window),
+            used_percent: quota.used_percent,
+            resets_at_ms: quota.resets_at_ms.unwrap_or(0),
+            observed_at_ms: quota.observed_at_ms,
+        })
         .collect::<Vec<_>>();
     fn array<T>(items: &[T]) -> *const T {
         if items.is_empty() {
@@ -244,6 +259,8 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         environment_refresh_ms: snapshot.environment_refresh.map_or(0, |(_, ms)| ms),
         subcalls: array(&subcalls),
         subcall_count: subcalls.len(),
+        quotas: array(&quotas),
+        quota_count: quotas.len(),
     });
 }
 

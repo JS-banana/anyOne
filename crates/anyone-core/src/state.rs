@@ -27,7 +27,7 @@ pub use crate::{
 pub use anyoned::protocol::{Size, Uuid};
 use commands::Action;
 use model::State;
-pub use snapshot::{ProfileSnapshot, SessionSnapshot, WorkspaceSnapshot};
+pub use snapshot::{ProfileSnapshot, QuotaSnapshot, SessionSnapshot, WorkspaceSnapshot};
 pub use status::{Lifecycle, WaitingKind};
 use std::{
     collections::VecDeque,

@@ -540,6 +540,55 @@ fn agy_quota_uses_its_vendor_directory_and_keeps_newer_windows() {
 }
 
 #[test]
+fn quota_snapshot_ids_stay_stable_when_another_vendor_directory_appears() {
+    use crate::store::quotas::{Key, Observation, Window};
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 2);
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let events = snapshots.clone();
+    state.events = Arc::new(move |event| {
+        if let Event::Snapshot(snapshot) = event {
+            events.lock().unwrap().push(snapshot.clone());
+        }
+    });
+    let first_account = fixture.path("z-private-vendor-path");
+    let first = Key {
+        agent_kind: "codex".into(),
+        account: first_account.to_str().unwrap().into(),
+        window: Window::SevenDays,
+    };
+    let observation = Observation {
+        used_percent: 1.0,
+        resets_at_ms: None,
+        observed_at_ms: 10,
+    };
+    state.sessions[0].row.vendor_data_dir = Some(first_account);
+    state.quotas.insert(first.clone(), observation);
+    state.push_snapshot();
+
+    let other_account = fixture.path("a-private-vendor-path");
+    state.sessions[0].row.vendor_data_dir = Some(other_account.clone());
+    state.quotas.insert(
+        Key {
+            account: other_account.to_str().unwrap().into(),
+            window: Window::FiveHours,
+            ..first
+        },
+        observation,
+    );
+    state.push_snapshot();
+    let snapshots = snapshots.lock().unwrap();
+    let first_id = snapshots[0].sessions[0].quota_account_id;
+    let other_id = snapshots[1].sessions[0].quota_account_id;
+    assert_ne!(first_id, 0);
+    assert_ne!(first_id, other_id);
+    assert_eq!(snapshots[0].quotas[0].account_id, first_id);
+    assert_eq!(snapshots[1].quotas[0].account_id, other_id);
+    assert_eq!(snapshots[1].quotas[1].account_id, first_id);
+    assert!(!format!("{snapshots:?}").contains("private-vendor-path"));
+}
+
+#[test]
 fn pi_costs_rebuild_v7_cursor_then_accumulate_across_files_without_replay() {
     let fixture = Fixture::new();
     let mut state = fixture.create(Lifecycle::Ready, 4);

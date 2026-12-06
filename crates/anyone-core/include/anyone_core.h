@@ -461,6 +461,18 @@ typedef struct {
    * Recent main-transcript output tokens per second. Zero when unknown.
    */
   double output_tokens_per_second;
+  /**
+   * Zero for agents without a quota source. Otherwise stable for this workspace lifetime.
+   */
+  uint32_t quota_account_id;
+  /**
+   * Reported or measured session cost in US dollars. Negative when unknown.
+   */
+  double cost_usd;
+  /**
+   * Effort reported by the agent. NULL when unknown.
+   */
+  AnyoneText observed_effort;
 } AnyoneWorkspaceSession;
 
 typedef struct {
@@ -494,6 +506,27 @@ typedef struct {
   AnyoneText warning_line;
 } AnyoneSubcallSnapshot;
 
+typedef struct {
+  AnyoneText agent_kind;
+  /**
+   * Nonzero, stable for this workspace lifetime.
+   */
+  uint32_t account_id;
+  /**
+   * "5h" or "7d".
+   */
+  AnyoneText window;
+  double used_percent;
+  /**
+   * Unix epoch milliseconds. Zero when unknown.
+   */
+  int64_t resets_at_ms;
+  /**
+   * Unix epoch milliseconds.
+   */
+  int64_t observed_at_ms;
+} AnyoneQuotaSnapshot;
+
 /**
  * Arrays and UTF-8 slices (NULL = absent; non-NULL with length zero = empty)
  * are owned by the core and only valid until the callback returns.
@@ -518,6 +551,8 @@ typedef struct {
   uint64_t environment_refresh_ms;
   const AnyoneSubcallSnapshot *subcalls;
   size_t subcall_count;
+  const AnyoneQuotaSnapshot *quotas;
+  size_t quota_count;
 } AnyoneWorkspaceSnapshot;
 
 /**

@@ -683,8 +683,9 @@ while [ ! -e finish ]; do /bin/sleep .025; done
 }
 
 #[test]
-fn c_subcall_stdin_kind_compiles_with_stdio_in_either_order() {
+fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
     use std::io::Write;
+    use std::mem::{offset_of, size_of};
     use std::process::{Command, Stdio};
 
     let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
@@ -700,11 +701,35 @@ fn c_subcall_stdin_kind_compiles_with_stdio_in_either_order() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut input = compiler.stdin.take().unwrap();
         writeln!(
-            compiler.stdin.take().unwrap(),
+            input,
             "{headers}\nAnyoneSubcallStdin f(AnyoneSubcallSnapshot s) {{ return s.stdin_kind; }}"
         )
         .unwrap();
+        macro_rules! layout {
+            ($ty:ident, $($field:ident),+ $(,)?) => {{
+                writeln!(input, "_Static_assert(sizeof({}) == {}, \"size\");", stringify!($ty), size_of::<$ty>()).unwrap();
+                $(writeln!(input, "_Static_assert(offsetof({}, {}) == {}, \"offset\");", stringify!($ty), stringify!($field), offset_of!($ty, $field)).unwrap();)+
+            }};
+        }
+        layout!(
+            AnyoneQuotaSnapshot,
+            agent_kind,
+            account_id,
+            window,
+            used_percent,
+            resets_at_ms,
+            observed_at_ms
+        );
+        layout!(
+            AnyoneWorkspaceSession,
+            quota_account_id,
+            cost_usd,
+            observed_effort
+        );
+        layout!(AnyoneWorkspaceSnapshot, quotas, quota_count);
+        drop(input);
         let result = compiler.wait_with_output().unwrap();
         assert!(
             result.status.success(),
@@ -753,6 +778,9 @@ fn workspace_session_exposes_observed_usage_during_callback() {
             tokens_reasoning: 55,
             context_tokens: 66,
             output_tokens_per_second: 111.25,
+            quota_account_id: 4,
+            cost_usd: Some(0.75),
+            observed_effort: Some("high".into()),
         }],
         subcalls: Vec::new(),
         running_count: 0,
@@ -760,12 +788,47 @@ fn workspace_session_exposes_observed_usage_during_callback() {
         focused: None,
         app_active: true,
         environment_refresh: None,
+        quotas: vec![
+            state::QuotaSnapshot {
+                agent_kind: "claude".into(),
+                account_id: 4,
+                window: "5h",
+                used_percent: 11.25,
+                resets_at_ms: Some(1017),
+                observed_at_ms: 1016,
+            },
+            state::QuotaSnapshot {
+                agent_kind: "claude".into(),
+                account_id: 4,
+                window: "7d",
+                used_percent: 22.5,
+                resets_at_ms: None,
+                observed_at_ms: 1016,
+            },
+        ],
     };
+    let mut copied = Vec::new();
     with_snapshot(&snapshot, |snapshot| {
         assert_eq!(snapshot.session_count, 1);
+        assert_eq!(snapshot.quota_count, 2);
         // SAFETY: the array and all its text buffers are live during this callback.
         unsafe {
             let row = &*snapshot.sessions;
+            assert_eq!(row.quota_account_id, 4);
+            assert_eq!(row.cost_usd, 0.75);
+            copied.push(text(row.observed_effort).unwrap().to_owned());
+            let quotas = std::slice::from_raw_parts(snapshot.quotas, snapshot.quota_count);
+            for quota in quotas {
+                assert_eq!(text(quota.agent_kind).unwrap(), "claude");
+                assert_eq!(quota.account_id, row.quota_account_id);
+                assert_eq!(quota.observed_at_ms, 1016);
+                copied.push(text(quota.window).unwrap().to_owned());
+            }
+            assert_eq!(
+                (quotas[0].used_percent, quotas[0].resets_at_ms),
+                (11.25, 1017)
+            );
+            assert_eq!((quotas[1].used_percent, quotas[1].resets_at_ms), (22.5, 0));
             assert_eq!(text(row.model).unwrap(), "configured");
             assert_eq!(text(row.observed_model).unwrap(), "observed");
             assert_eq!(
@@ -785,6 +848,9 @@ fn workspace_session_exposes_observed_usage_during_callback() {
     snapshot.sessions[0].observed_model = None;
     snapshot.sessions[0].context_tokens = 0;
     snapshot.sessions[0].output_tokens_per_second = 0.0;
+    snapshot.sessions[0].cost_usd = None;
+    snapshot.sessions[0].observed_effort = None;
+    snapshot.quotas.clear();
     with_snapshot(&snapshot, |snapshot| {
         // SAFETY: snapshot still owns a live, nonempty array during the callback.
         let row = unsafe { &*snapshot.sessions };
@@ -792,5 +858,11 @@ fn workspace_session_exposes_observed_usage_during_callback() {
         assert_eq!(row.observed_model.len, 0);
         assert_eq!(row.context_tokens, 0);
         assert_eq!(row.output_tokens_per_second, 0.0);
+        assert!(row.cost_usd < 0.0);
+        assert!(row.observed_effort.ptr.is_null());
+        assert_eq!(snapshot.quota_count, 0);
+        assert!(snapshot.quotas.is_null());
     });
+    drop(snapshot);
+    assert_eq!(copied, ["high", "5h", "7d"]);
 }
