@@ -500,3 +500,38 @@ fn outdated_inventory_waits_for_valid_list_and_does_not_poll_retained_exit() {
         "more than one extra list while idle"
     );
 }
+
+#[test]
+fn workspace_reconnect_uses_the_home_resolved_at_open() {
+    use std::os::unix::fs::symlink;
+
+    let daemon = RealDaemon::new();
+    let (old, new) = copies(&daemon);
+    let (_, old, _) = start_old_with_sleep(&daemon, old);
+    let alias_dir = temp();
+    let alias = alias_dir.path().join("alias");
+    let leaf = daemon.home().file_name().unwrap();
+    symlink(daemon.home().parent().unwrap(), &alias).unwrap();
+
+    let fake_home = alias_dir.path().join(leaf);
+    fs::create_dir(&fake_home).unwrap();
+    let alternate = bind(&fake_home);
+    alternate.set_nonblocking(true).unwrap();
+    let mut client = Client::open_inner(&alias.join(leaf), None, Some(new));
+    let (shown, ..) = client.snapshot(|s| s.daemon_outdated && s.daemon_alive_sessions_valid);
+
+    fs::remove_file(&alias).unwrap();
+    symlink(alias_dir.path(), &alias).unwrap();
+    assert_eq!(
+        alias.join(leaf).canonicalize().unwrap(),
+        fake_home.canonicalize().unwrap()
+    );
+
+    let request = restart(&client, &shown);
+    assert_eq!(client.result(request).unwrap(), Outcome::Done);
+    assert_ne!(daemon.pid(), old.pid);
+    assert_eq!(
+        alternate.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

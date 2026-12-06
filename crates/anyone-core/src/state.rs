@@ -240,7 +240,7 @@ impl Workspace {
             .spawn(move || {
                 let result = (|| {
                     io::utility_qos()?;
-                    let lock = instance::acquire(&home)?;
+                    let (lock, home) = instance::acquire(&home)?;
                     let (mut store, status) = store::Store::open_at(&home)?;
                     let model = store.load()?;
                     let inbox = Arc::clone(&worker);
@@ -270,9 +270,9 @@ impl Workspace {
                             let _ = remote.send(Message::Remote(event));
                         })),
                     )?;
-                    Ok((lock, store, status, model, Arc::new(runtime)))
+                    Ok((lock, home, store, status, model, Arc::new(runtime)))
                 })();
-                let (_lock, store, status, model, runtime) = match result {
+                let (_lock, home, store, status, model, runtime) = match result {
                     Ok(pair) => pair,
                     Err(error) => {
                         let _ = ready.send(Err(error));
