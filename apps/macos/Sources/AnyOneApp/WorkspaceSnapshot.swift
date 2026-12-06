@@ -1,15 +1,15 @@
 import CAnyoneCore
 import Foundation
 
-struct WorkspaceSnapshot: Sendable {
-  struct Project: Sendable, Identifiable {
+struct WorkspaceSnapshot: Equatable, Sendable {
+  struct Project: Equatable, Sendable, Identifiable {
     let id: Int64
     let name: String
     let root: String
     var git: WorkspaceGitSummary = .init()
   }
 
-  struct Profile: Sendable, Identifiable {
+  struct Profile: Equatable, Sendable, Identifiable {
     let id: Int64
     let agentKind: String
     let name: String
@@ -19,7 +19,7 @@ struct WorkspaceSnapshot: Sendable {
     let isDefault: Bool
   }
 
-  struct Session: Sendable, Identifiable {
+  struct Session: Equatable, Sendable, Identifiable {
     let id: UUID
     let projectID: Int64
     let cwd: String
@@ -41,6 +41,41 @@ struct WorkspaceSnapshot: Sendable {
     let createdAt: Date
     let lastActiveAt: Date
     var extraRunningSubcalls = 0
+    var usage = SessionUsage()
+  }
+
+  struct SessionUsage: Equatable, Sendable {
+    var observedModel: String?
+    var observedEffort: String?
+    var tokens = TokenUsage()
+    var outputTokensPerSecond = 0.0
+    var quotaAccountID: UInt32 = 0
+    var costUSD: Double?
+  }
+
+  struct TokenUsage: Sendable, Equatable {
+    var input: UInt64 = 0
+    var cacheRead: UInt64 = 0
+    var cacheWrite: UInt64 = 0
+    var output: UInt64 = 0
+    var reasoning: UInt64 = 0
+    var context: UInt64 = 0
+  }
+
+  struct Quota: Sendable, Equatable {
+    let agentKind: String
+    let accountID: UInt32
+    let window: String
+    let usedPercent: Double
+    let resetsAt: Date?
+    let observedAt: Date
+  }
+
+  struct SystemMetrics: Sendable, Equatable {
+    var cpuPercent: Float?
+    var cpuHistory: [Float] = []
+    var memUsedBytes: UInt64 = 0
+    var memTotalBytes: UInt64 = 0
   }
 
   struct Subcall: Sendable, Equatable, Identifiable {
@@ -64,6 +99,11 @@ struct WorkspaceSnapshot: Sendable {
     var isRunning: Bool { endedAt == nil }
   }
 
+  struct EnvironmentRefresh: Equatable, Sendable {
+    let ok: Bool
+    let ms: UInt64
+  }
+
   let projects: [Project]
   let profiles: [Profile]
   let sessions: [Session]
@@ -71,13 +111,15 @@ struct WorkspaceSnapshot: Sendable {
   let preventSleep: Bool
   let focused: UUID?
   let appActive: Bool
-  let environmentRefresh: (ok: Bool, ms: UInt64)?
+  let environmentRefresh: EnvironmentRefresh?
   var subcallsBySession: [UUID: [Subcall]] = [:]
   var daemonOutdated = false
   var daemonUpdating = false
   var daemonAliveSessions = 0
   var daemonGeneration: UInt64 = 0
   var daemonAliveSessionsValid = false
+  var quotas: [Quota] = []
+  var system = SystemMetrics()
 }
 
 extension WorkspaceSnapshot {
@@ -107,7 +149,15 @@ extension WorkspaceSnapshot {
         visible: $0.visible, displaced: $0.displaced,
         createdAt: Date(timeIntervalSince1970: Double($0.created_at) / 1000),
         lastActiveAt: Date(timeIntervalSince1970: Double($0.last_active_at) / 1000),
-        extraRunningSubcalls: $0.extra_running_subcalls)
+        extraRunningSubcalls: $0.extra_running_subcalls,
+        usage: SessionUsage(
+          observedModel: copy($0.observed_model), observedEffort: copy($0.observed_effort),
+          tokens: TokenUsage(
+            input: $0.tokens_input, cacheRead: $0.tokens_cache_read,
+            cacheWrite: $0.tokens_cache_write,
+            output: $0.tokens_output, reasoning: $0.tokens_reasoning, context: $0.context_tokens),
+          outputTokensPerSecond: $0.output_tokens_per_second, quotaAccountID: $0.quota_account_id,
+          costUSD: $0.cost_usd >= 0 ? $0.cost_usd : nil))
     }
     let subcalls = UnsafeBufferPointer(start: snapshot.subcalls, count: snapshot.subcall_count).map
     {
@@ -123,6 +173,20 @@ extension WorkspaceSnapshot {
         warning: $0.warning, warningLine: copy($0.warning_line))
     }
     subcallsBySession = Dictionary(grouping: subcalls, by: \.session)
+    quotas = UnsafeBufferPointer(start: snapshot.quotas, count: snapshot.quota_count).map {
+      Quota(
+        agentKind: copy($0.agent_kind) ?? "", accountID: $0.account_id,
+        window: copy($0.window) ?? "", usedPercent: $0.used_percent,
+        resetsAt: $0.resets_at_ms == 0
+          ? nil : Date(timeIntervalSince1970: Double($0.resets_at_ms) / 1000),
+        observedAt: Date(timeIntervalSince1970: Double($0.observed_at_ms) / 1000))
+    }
+    system = SystemMetrics(
+      cpuPercent: snapshot.system_cpu_percent >= 0 ? snapshot.system_cpu_percent : nil,
+      cpuHistory: Array(
+        UnsafeBufferPointer(
+          start: snapshot.system_cpu_history, count: snapshot.system_cpu_history_count)),
+      memUsedBytes: snapshot.system_mem_used_bytes, memTotalBytes: snapshot.system_mem_total_bytes)
     runningCount = snapshot.running_count
     daemonOutdated = snapshot.daemon_outdated
     daemonUpdating = snapshot.daemon_updating
@@ -134,7 +198,8 @@ extension WorkspaceSnapshot {
     appActive = snapshot.app_active
     environmentRefresh =
       snapshot.environment_refresh_finished
-      ? (snapshot.environment_refresh_ok, snapshot.environment_refresh_ms) : nil
+      ? EnvironmentRefresh(ok: snapshot.environment_refresh_ok, ms: snapshot.environment_refresh_ms)
+      : nil
   }
 }
 

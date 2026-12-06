@@ -1,5 +1,6 @@
 import CAnyoneCore
 import Foundation
+import os
 
 struct WorkspaceError: Error, Equatable, Sendable {
   let status: UInt32
@@ -64,6 +65,7 @@ struct WorkspaceIO {
 final class WorkspaceCallbacks: Sendable {
   enum Update: Sendable {
     case snapshot(WorkspaceSnapshot)
+    case systemMetrics(WorkspaceSnapshot.SystemMetrics)
     case result(UInt64, Result<WorkspaceOutcome, WorkspaceError>)
     case subcallLog(WorkspaceSubcallLog)
     case diagnostic(WorkspaceDiagnostic)
@@ -71,6 +73,7 @@ final class WorkspaceCallbacks: Sendable {
   }
 
   let io: TerminalEvents
+  private let previousSnapshot = OSAllocatedUnfairLock<WorkspaceSnapshot?>(initialState: nil)
   private let commands: DispatchQueue
   private let update: @MainActor @Sendable (Update) -> Void
 
@@ -83,6 +86,20 @@ final class WorkspaceCallbacks: Sendable {
     self.update = update
   }
 
+  // Compare copied values on the callback thread, before waking workspace observers.
+  func publish(_ snapshot: WorkspaceSnapshot) {
+    let change = previousSnapshot.withLock { previous -> Update? in
+      let old = previous
+      previous = snapshot
+      guard var old else { return .snapshot(snapshot) }
+      let oldSystem = old.system
+      old.system = snapshot.system
+      guard old == snapshot else { return .snapshot(snapshot) }
+      return oldSystem == snapshot.system ? nil : .systemMetrics(snapshot.system)
+    }
+    if let change { DispatchQueue.main.async { self.update(change) } }
+  }
+
   fileprivate func receive(_ event: UnsafePointer<AnyoneWorkspaceEvent>) {
     let borrowed = event.pointee
     let copied: Update
@@ -92,7 +109,8 @@ final class WorkspaceCallbacks: Sendable {
       return
     case UInt32(AnyoneWorkspaceUpdated.rawValue):
       guard let snapshot = borrowed.snapshot else { return }
-      copied = .snapshot(WorkspaceSnapshot(snapshot.pointee))
+      publish(WorkspaceSnapshot(snapshot.pointee))
+      return
     case UInt32(AnyoneWorkspaceCommand.rawValue):
       let result: Result<WorkspaceOutcome, WorkspaceError>
       if borrowed.status == UInt32(AnyoneOk.rawValue) {
@@ -214,6 +232,8 @@ final class WorkspaceHandle: @unchecked Sendable {
         withTerminalText(title) { anyone_workspace_rename_session(raw, uuid(id), $0, &request) }
       case .setAppActive(let active):
         anyone_workspace_set_app_active_at(raw, active, eventTime, &request)
+      case .setWindowVisible(let visible):
+        anyone_workspace_set_window_visible(raw, visible, &request)
       case .followSubcallLog(let id, let stream):
         anyone_workspace_follow_subcall_log(raw, id, stream.code, &request)
       case .stopSubcallLog: anyone_workspace_stop_subcall_log(raw, &request)
@@ -243,6 +263,7 @@ final class WorkspaceRuntime {
     case closeSession(UUID)
     case renameSession(UUID, String)
     case setAppActive(Bool)
+    case setWindowVisible(Bool)
     case followSubcallLog(UInt64, WorkspaceSubcallStream)
     case stopSubcallLog
   }
@@ -262,6 +283,7 @@ final class WorkspaceRuntime {
   var onDiagnostic: ((WorkspaceDiagnostic) -> Void)?
   var onNotification: ((WorkspaceNotification) -> Void)?
   var onSubcallLog: ((WorkspaceSubcallLog) -> Void)?
+  var onSystemMetrics: ((WorkspaceSnapshot.SystemMetrics) -> Void)?
 
   private init() {}
 
@@ -360,6 +382,7 @@ final class WorkspaceRuntime {
     onDiagnostic = nil
     onNotification = nil
     onSubcallLog = nil
+    onSystemMetrics = nil
     let cancelled = pending
     pending.removeAll()
     for completion in cancelled.values { completion(.failure(.stopped)) }
@@ -406,6 +429,9 @@ final class WorkspaceRuntime {
         }
       }
       for observer in observers.values { observer(snapshot) }
+    case .systemMetrics(let metrics):
+      snapshot?.system = metrics
+      onSystemMetrics?(metrics)
     case .result(let id, let outcome): pending.removeValue(forKey: id)?(outcome)
     case .diagnostic(let diagnostic): onDiagnostic?(diagnostic)
     case .notification(let notification): onNotification?(notification)

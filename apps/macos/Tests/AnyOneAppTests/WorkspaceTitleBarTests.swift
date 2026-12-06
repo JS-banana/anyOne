@@ -1,0 +1,417 @@
+import AppKit
+import CAnyoneCore
+import Observation
+import SwiftUI
+import Testing
+
+@testable import AnyOneApp
+
+@MainActor
+struct WorkspaceTitleBarTests {
+  private typealias Content = WorkspaceTitleBarContent
+  private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+  private func session(_ kind: String = "claude") -> WorkspaceSnapshot.Session {
+    .init(
+      id: UUID(), projectID: 1, cwd: "/project", agentKind: kind, profileID: nil,
+      model: "claude-opus-default", effort: "high", optionAsAlt: AnyoneAltBoth.rawValue,
+      title: nil, lifecycle: AnyoneReady.rawValue, unread: false, coreID: nil,
+      exitCode: nil, exitSignal: nil, lastError: nil, visible: false, displaced: false,
+      createdAt: now, lastActiveAt: now)
+  }
+
+  private func quota(
+    _ window: String, _ percent: Double, agent: String = "claude", account: UInt32 = 7,
+    remaining: TimeInterval? = nil
+  ) -> WorkspaceSnapshot.Quota {
+    .init(
+      agentKind: agent, accountID: account, window: window, usedPercent: percent,
+      resetsAt: remaining.map { now.addingTimeInterval($0) }, observedAt: now)
+  }
+
+  private var project: WorkspaceSnapshot.Project {
+    .init(
+      id: 1, name: "one-rust", root: "/project",
+      git: .init(state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12))
+  }
+
+  private var system: WorkspaceSnapshot.SystemMetrics {
+    .init(
+      cpuPercent: 19, cpuHistory: [10, 15, 19], memUsedBytes: 54_653_458_842,
+      memTotalBytes: 64 << 30)
+  }
+
+  private var populatedSession: WorkspaceSnapshot.Session {
+    var selected = session()
+    selected.usage = .init(
+      observedModel: "claude-opus-4-8", observedEffort: "xhigh",
+      tokens: .init(input: 123_000, cacheRead: 612_000, cacheWrite: 57_000, output: 37_000),
+      outputTokensPerSecond: 94.4, quotaAccountID: 7, costUSD: 0.53)
+    return selected
+  }
+
+  private var populated: Content {
+    Content(
+      project: project, session: populatedSession,
+      quotas: [quota("5h", 0, remaining: 4 * 3600 + 53 * 60), quota("7d", 21, remaining: 406_800)],
+      now: now)
+  }
+
+  @Test func copiesBorrowedSessionQuotaAndSystemTelemetry() throws {
+    let copied = withTerminalText("claude") { kind in
+      withTerminalText("observed") { model in
+        withTerminalText("xhigh") { effort in
+          withTerminalText("5h") { window in
+            var session = AnyoneWorkspaceSession()
+            session.observed_model = model
+            session.observed_effort = effort
+            session.tokens_input = 11
+            session.tokens_cache_read = 22
+            session.tokens_cache_write = 33
+            session.tokens_output = 44
+            session.tokens_reasoning = 5
+            session.context_tokens = 66
+            session.output_tokens_per_second = 94.4
+            session.quota_account_id = 7
+            session.cost_usd = 0.53
+            var quota = AnyoneQuotaSnapshot(
+              agent_kind: kind, account_id: 7, window: window, used_percent: 77.5,
+              resets_at_ms: 1234, observed_at_ms: 1000)
+            var history: [Float] = [12, 19, 11]
+            return history.withUnsafeMutableBufferPointer { samples in
+              withUnsafeMutablePointer(to: &session) { row in
+                withUnsafeMutablePointer(to: &quota) { limit in
+                  var raw = AnyoneWorkspaceSnapshot()
+                  raw.sessions = UnsafePointer(row)
+                  raw.session_count = 1
+                  raw.quotas = UnsafePointer(limit)
+                  raw.quota_count = 1
+                  raw.system_cpu_percent = 11
+                  raw.system_cpu_history = UnsafePointer(samples.baseAddress)
+                  raw.system_cpu_history_count = samples.count
+                  raw.system_mem_used_bytes = 100
+                  raw.system_mem_total_bytes = 200
+                  let copied = WorkspaceSnapshot(raw)
+                  samples[0] = 99
+                  row.pointee.tokens_input = 99
+                  limit.pointee.used_percent = 99
+                  return copied
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    let usage = try #require(copied.sessions.first?.usage)
+    #expect(usage.observedModel == "observed")
+    #expect(usage.observedEffort == "xhigh")
+    #expect(
+      usage.tokens
+        == .init(input: 11, cacheRead: 22, cacheWrite: 33, output: 44, reasoning: 5, context: 66))
+    #expect(usage.outputTokensPerSecond == 94.4)
+    #expect(usage.quotaAccountID == 7)
+    #expect(usage.costUSD == 0.53)
+    #expect(
+      copied.quotas == [
+        .init(
+          agentKind: "claude", accountID: 7, window: "5h", usedPercent: 77.5,
+          resetsAt: Date(timeIntervalSince1970: 1.234), observedAt: Date(timeIntervalSince1970: 1))
+      ])
+    #expect(
+      copied.system
+        == .init(cpuPercent: 11, cpuHistory: [12, 19, 11], memUsedBytes: 100, memTotalBytes: 200))
+    var unknown = AnyoneWorkspaceSnapshot()
+    unknown.system_cpu_percent = -1
+    #expect(WorkspaceSnapshot(unknown).system == .init())
+  }
+
+  @Test func quotasRequireAgentAndNonzeroMatchingAccountAndHideExpiredPercentage() throws {
+    var selected = session()
+    selected.usage.quotaAccountID = 7
+    let quotas = [
+      quota("5h", 42, account: 6), quota("5h", 91, agent: "codex"),
+      quota("5h", 88, remaining: -1), quota("7d", 21), quota("other", 12),
+      quota("7d", 42, account: 0),
+    ]
+    let title = try #require(Content(session: selected, quotas: quotas, now: now).session)
+    #expect(title.segments.map(\.id) == [.quota(.fiveHours), .quota(.sevenDays)])
+    guard case .quota(let expired) = title.segments[0],
+      case .quota(let weekly) = title.segments[1]
+    else {
+      Issue.record("Expected quota segments")
+      return
+    }
+    #expect(expired.percent == nil)
+    #expect(expired.percentText == "—")
+    #expect(expired.countdown == nil)
+    #expect(expired.accessibilityLabel(showCountdown: true) == "5 小时用量未知")
+    #expect(weekly.percentText == "21%")
+    #expect(weekly.countdown == nil)
+    #expect(title.nextReset(for: .full) == nil)
+
+    selected.usage.quotaAccountID = 0
+    #expect(Content(session: selected, quotas: quotas, now: now).session?.segments == [])
+  }
+
+  @Test func showsObservedIdentityAndOnlyAvailableSegments() throws {
+    let ready = populated
+    #expect(ready.branch == "main*")
+    let title = try #require(ready.session)
+    #expect(title.model == "claude-opus-4-8")
+    #expect(title.effort == "xhigh")
+    #expect(
+      title.segments(for: .full).map(\.id) == [
+        .quota(.fiveHours), .quota(.sevenDays), .tokens, .cost, .speed,
+      ])
+    #expect(
+      title.segments(for: .compact).map(\.id) == [
+        .quota(.fiveHours), .quota(.sevenDays), .tokens, .cost,
+      ])
+    #expect(title.segments(for: .minimal).map(\.id) == [.quota(.fiveHours)])
+
+    var pending = project
+    pending.git.state = AnyoneGitUnknown.rawValue
+    #expect(Content(project: pending).branch == nil)
+    pending.git.state = AnyoneGitNotRepository.rawValue
+    #expect(Content(project: pending).branch == nil)
+
+    var selected = session("codex")
+    selected.usage.observedModel = ""
+    let fallback = try #require(Content(session: selected, now: now).session)
+    #expect(fallback.model == selected.model && fallback.effort == selected.effort)
+    #expect(fallback.segments.isEmpty)
+    selected.usage.costUSD = 0
+    #expect(Content(session: selected, now: now).session?.segments == [.cost(0)])
+    selected.usage.costUSD = -1
+    #expect(Content(session: selected, now: now).session?.segments == [])
+    let shell = try #require(Content(session: session("shell")).session)
+    #expect(
+      shell.agent == "shell" && shell.model == nil && shell.effort == nil && shell.segments.isEmpty)
+    #expect(Content(project: project).session == nil)
+  }
+
+  @Test func formatsCountdownTokensCostAndSystemValuesAtBoundaries() {
+    #expect(Content.countdown(59).short == "0m")
+    #expect(Content.countdown(59 * 60 + 59).short == "59m")
+    #expect(Content.countdown(60 * 60).short == "1h0m")
+    #expect(Content.countdown(24 * 3600 - 1).short == "23h59m")
+    #expect(Content.countdown(24 * 3600).short == "1d0h")
+    #expect(Content.countdown(4 * 86_400 + 17 * 3600).short == "4d17h")
+    #expect(
+      Content.nextCountdownRefresh(
+        now: now.addingTimeInterval(13), nextReset: now.addingTimeInterval(95))
+        == now.addingTimeInterval(60))
+    #expect(
+      Content.nextCountdownRefresh(
+        now: now.addingTimeInterval(13), nextReset: now.addingTimeInterval(21))
+        == now.addingTimeInterval(21))
+    #expect(Content.tokenCount(999) == "999")
+    #expect(Content.tokenCount(1000) == "1.0k")
+    #expect(Content.tokenCount(8200) == "8.2k")
+    #expect(Content.tokenCount(10_000) == "10k")
+    #expect(Content.tokenCount(829_000) == "829k")
+    #expect(Content.tokenCount(1_000_000) == "1.0M")
+    #expect(Content.tokenCount(12_400_000) == "12.4M")
+    let tokens = WorkspaceSnapshot.TokenUsage(
+      input: 123_000, cacheRead: 612_000, cacheWrite: 57_000, output: 37_000,
+      reasoning: 14_000, context: 123_000)
+    #expect(tokens.total == 829_000)
+    #expect(tokens.spoken == "82.9 万")
+    #expect(tokens.help.contains("推理 14k · 上下文 123k"))
+    #expect(WorkspaceSnapshot.TokenUsage(input: .max, output: 2).total == .max)
+    #expect(Content.cost(0) == "$0.00")
+    #expect(Content.cost(99.99) == "$99.99")
+    #expect(Content.cost(100) == "$100")
+    #expect(Content.speed(94.38) == "94.4")
+    #expect(WorkspaceSystemMetricsView.memoryUnits(system.memUsedBytes, multiplier: 10) == 509)
+    #expect(WorkspaceSystemMetricsView.memoryUnits(system.memTotalBytes, multiplier: 1) == 64)
+  }
+
+  @Test func quotaColorsUseRawPercentAndAccessibilityIncludesVisibleCountdown() {
+    for (value, severity): (Double, Content.Quota.Severity) in [
+      (69.999, .normal), (70, .amber), (89.999, .amber), (90, .red), (100, .red),
+    ] {
+      #expect(
+        Content.Quota(window: .fiveHours, quota: quota("5h", value), now: now).severity == severity)
+    }
+    let limit = Content.Quota(
+      window: .fiveHours, quota: quota("5h", 0, remaining: 4 * 3600 + 53 * 60), now: now)
+    #expect(limit.accessibilityLabel(showCountdown: true) == "5 小时用量 0%，4 小时 53 分后重置")
+    #expect(limit.accessibilityLabel(showCountdown: false) == "5 小时用量 0%")
+  }
+
+  @Test func viewThatFitsUsesFullCompactAndMinimalLayouts() throws {
+    _ = NSApplication.shared
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1440, height: 40), styleMask: .borderless,
+      backing: .buffered, defer: false)
+    var layout: Content.Detail?
+    let hosting = NSHostingView(
+      rootView: WorkspaceTitleBar(content: populated, onDetailChange: { layout = $0 }))
+    window.contentView = hosting
+    for (width, expected): (CGFloat, Content.Detail) in [
+      (1440, .full), (900, .compact), (720, .minimal), (1440, .full),
+    ] {
+      window.setContentSize(NSSize(width: width, height: 40))
+      hosting.layoutSubtreeIfNeeded()
+      let image = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+      hosting.cacheDisplay(in: hosting.bounds, to: image)
+      #expect(layout == expected)
+    }
+  }
+
+  @Test func systemOnlySnapshotUpdatesOnlyTheSystemView() async {
+    _ = NSApplication.shared
+    let selected = populatedSession
+    let snapshot = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [selected], runningCount: 0,
+      preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil)
+    let window = MainWindow(size: NSSize(width: 1440, height: 900))
+    window.showSnapshot(snapshot, selected: selected.id, collapsed: [], now: now, preview: nil)
+
+    var workspaceUpdates = 0
+    var metricUpdates = 0
+    let callbacks = WorkspaceCallbacks(io: TerminalEvents(), commands: .main) { update in
+      switch update {
+      case .snapshot(let value):
+        workspaceUpdates += 1
+        window.updateWorkspace(value)
+      case .systemMetrics(let metrics):
+        metricUpdates += 1
+        window.updateSystemMetrics(metrics)
+      default: Issue.record("Unexpected callback")
+      }
+    }
+    callbacks.publish(snapshot)
+    await deliveredUpdates()
+    #expect(workspaceUpdates == 1)
+    let title = window.titleContent
+    var sidebarChanged = false
+    withObservationTracking {
+      #expect(window.visibleSessionIDs == [selected.id])
+    } onChange: {
+      MainActor.assumeIsolated { sidebarChanged = true }
+    }
+    var updated = snapshot
+    updated.system = system
+    callbacks.publish(updated)
+    callbacks.publish(updated)
+    await deliveredUpdates()
+    #expect(workspaceUpdates == 1)
+    #expect(metricUpdates == 1)
+    #expect(!sidebarChanged)
+    #expect(window.titleContent == title)
+    #expect(window.displayedSystemMetrics == system)
+    #expect(window.snapshotValue?.system == system)
+
+    updated.quotas = [quota("5h", 70)]
+    callbacks.publish(updated)
+    await deliveredUpdates()
+    #expect(workspaceUpdates == 2)
+    #expect(window.titleContent != title)
+  }
+
+  private func deliveredUpdates() async {
+    await withCheckedContinuation { done in
+      DispatchQueue.main.async { done.resume() }
+    }
+  }
+
+  @Test func wideningRefreshesCountdownWithoutANewSnapshot() throws {
+    _ = NSApplication.shared
+    var clock = now
+    let window = MainWindow(size: NSSize(width: 900, height: 440), titleClock: { clock })
+    let selected = populatedSession
+    let snapshot = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [selected], runningCount: 0,
+      preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil,
+      quotas: [
+        quota("5h", 23, remaining: 4 * 3600 + 53 * 60),
+        quota("7d", 45, remaining: 406_800),
+      ])
+    window.updateWorkspace(snapshot)
+    window.selectSession(selected.id)
+    try #require(window.snapshotPNG() != nil)
+    try #require(window.titleDetail == .compact)
+    guard case .quota(let before) = window.titleContent.session?.segments.first else {
+      Issue.record("Expected a 5h quota")
+      return
+    }
+    #expect(before.countdown == "4h53m")
+
+    clock = now.addingTimeInterval(30 * 60)
+    window.window.setContentSize(NSSize(width: 1440, height: 440))
+    try #require(window.snapshotPNG() != nil)
+    #expect(window.titleDetail == .full)
+    guard case .quota(let after) = window.titleContent.session?.segments.first else {
+      Issue.record("Expected a 5h quota after widening")
+      return
+    }
+    #expect(after.countdown == "4h23m")
+    #expect(window.snapshotValue == snapshot)
+  }
+
+  @Test(arguments: [900.0, 720.0])
+  func quotaExpiresWithoutANewSnapshot(width: Double) async throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: width, height: 440)
+    let native = VisibleWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let window = MainWindow(size: frame.size, nativeWindow: native)
+    defer { window.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
+
+    let selected = populatedSession
+    let clock = Date()
+    let reset = clock.addingTimeInterval(2)
+    let limits: [WorkspaceSnapshot.Quota] = [
+      .init(
+        agentKind: "claude", accountID: 7, window: "5h", usedPercent: 23, resetsAt: reset,
+        observedAt: clock),
+      .init(
+        agentKind: "claude", accountID: 7, window: "7d", usedPercent: 45,
+        resetsAt: clock.addingTimeInterval(406_800), observedAt: clock),
+    ]
+    let snapshot = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [selected], runningCount: 0,
+      preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil,
+      quotas: limits, system: system)
+    window.updateWorkspace(snapshot)
+    window.selectSession(selected.id)
+    window.updateWindowVisibility()
+    try #require(window.snapshotPNG() != nil)
+    #expect(window.titleDetail == (width == 900 ? .compact : .minimal))
+    #expect(fiveHourText(window.titleContent) == "23%")
+
+    let waitUntil = reset.addingTimeInterval(1)
+    while fiveHourText(window.titleContent) == "23%", Date() < waitUntil {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(fiveHourText(window.titleContent) == "—")
+    #expect(window.snapshotValue == snapshot)
+  }
+
+  @Test func minimalLayoutSchedulesOnlyItsVisibleQuota() throws {
+    let selected = populatedSession
+    let title = try #require(
+      Content(
+        session: selected, quotas: [quota("7d", 91, remaining: 10), quota("5h", 4, remaining: 20)],
+        now: now
+      ).session)
+    #expect(title.nextReset(for: .full) == now.addingTimeInterval(10))
+    #expect(title.nextReset(for: .compact) == now.addingTimeInterval(10))
+    #expect(title.nextReset(for: .minimal) == now.addingTimeInterval(20))
+  }
+
+  private func fiveHourText(_ content: Content) -> String? {
+    guard let first = content.session?.segments.first, case .quota(let quota) = first,
+      quota.window == .fiveHours
+    else { return nil }
+    return quota.percentText
+  }
+
+  private final class VisibleWindow: WorkspaceWindow {
+    override var isVisible: Bool { true }
+    override var occlusionState: NSWindow.OcclusionState { .visible }
+  }
+}

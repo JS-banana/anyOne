@@ -184,6 +184,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private func showWindow() {
     mainWindow?.window.makeKeyAndOrderFront(nil)
     mainWindow?.window.displayIfNeeded()
+    mainWindow?.updateWindowVisibility()
   }
 
   private func openWorkspace() async {
@@ -289,6 +290,14 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func applicationDidResignActive(_ notification: Notification) {
     workspace?.submit(.setAppActive(false))
+  }
+
+  func applicationDidHide(_ notification: Notification) {
+    mainWindow?.updateWindowVisibility()
+  }
+
+  func applicationDidUnhide(_ notification: Notification) {
+    mainWindow?.updateWindowVisibility()
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }

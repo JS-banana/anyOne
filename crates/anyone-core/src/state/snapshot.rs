@@ -21,6 +21,10 @@ pub struct WorkspaceSnapshot {
     pub app_active: bool,
     pub environment_refresh: Option<(bool, u64)>,
     pub quotas: Vec<QuotaSnapshot>,
+    pub system_cpu_percent: f32,
+    pub system_cpu_history: Vec<f32>,
+    pub system_mem_used_bytes: u64,
+    pub system_mem_total_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +257,10 @@ impl State {
             app_active: self.app_active,
             environment_refresh: self.environment_refresh,
             quotas,
+            system_cpu_percent: self.system.sample.cpu_percent.unwrap_or(-1.0),
+            system_cpu_history: self.system.cpu_history.iter().copied().collect(),
+            system_mem_used_bytes: self.system.sample.mem_used_bytes,
+            system_mem_total_bytes: self.system.sample.mem_total_bytes,
         }));
         self.push.last = Some(Instant::now());
     }

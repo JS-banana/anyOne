@@ -607,6 +607,23 @@ typedef struct {
   bool daemon_alive_sessions_valid;
   const AnyoneQuotaSnapshot *quotas;
   size_t quota_count;
+  /**
+   * Percent across all cores, or a negative value if unknown.
+   */
+  float system_cpu_percent;
+  /**
+   * At most 30 valid samples, oldest first.
+   */
+  const float *system_cpu_history;
+  size_t system_cpu_history_count;
+  /**
+   * Zero if unknown.
+   */
+  uint64_t system_mem_used_bytes;
+  /**
+   * Zero if unknown.
+   */
+  uint64_t system_mem_total_bytes;
 } AnyoneWorkspaceSnapshot;
 
 /**
@@ -1077,6 +1094,17 @@ AnyoneStatus anyone_workspace_set_app_active_at(const AnyoneWorkspace *ws,
                                                 bool active,
                                                 uint64_t event_time,
                                                 uint64_t *request);
+
+/**
+ * Queues main-window visibility for system telemetry. Reports completion as
+ * an AnyoneWorkspaceCommand event and samples only while visible.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_window_visible(const AnyoneWorkspace *ws,
+                                                 bool visible,
+                                                 uint64_t *request);
 
 /**
  * Queues following a log stream (AnyoneSubcallStream value). Replaces any

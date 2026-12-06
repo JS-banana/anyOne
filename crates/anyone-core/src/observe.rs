@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 mod invocation;
 pub(crate) mod processes;
+pub(crate) mod system;
 
 // macOS SDK sys/proc_info.h; libc exposes vnode_info_path but not this wrapper.
 const PROC_PIDFDVNODEPATHINFO: c_int = 2;
