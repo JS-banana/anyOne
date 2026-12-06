@@ -2,8 +2,8 @@ use super::*;
 use crate::{
     agents::AgentKind,
     observe::processes::{
-        Descriptors, Details, Fingerprint, InvocationArgs, Liveness, OutputFile, Process,
-        ProcessTable, Source, cpu_ns,
+        Candidate, Descriptors, Details, Fingerprint, InvocationArgs, Liveness, OutputFile,
+        Process, ProcessTable, Source, Stdout, cpu_ns,
     },
 };
 use liveness::Tracking;
@@ -151,9 +151,15 @@ impl Call {
         Ok(source.matches(stamp).then_some(stamp))
     }
 
-    fn sample(&mut self, now: Instant, wall_ms: i64, idle: Duration) -> bool {
+    fn sample(
+        &mut self,
+        now: Instant,
+        wall_ms: i64,
+        idle: Duration,
+        stdout: Option<Stdout>,
+    ) -> bool {
         let pid = self.process.pid;
-        let fds = Descriptors::read(pid);
+        let fds = Descriptors::read(pid, stdout);
         let cpu = cpu_ns(pid);
         if !self.process.is_current() {
             return false;
@@ -468,7 +474,7 @@ impl Observer {
                 call.finish(now, end);
                 changed = true;
             } else if status == Liveness::Alive {
-                changed |= call.sample(now, wall_ms, self.retention.idle);
+                changed |= call.sample(now, wall_ms, self.retention.idle, None);
             } else if call.warning == SubcallWarning::WaitingStdin {
                 call.warning = SubcallWarning::None;
                 changed = true;
@@ -481,7 +487,7 @@ impl Observer {
         &mut self,
         table: &ProcessTable,
         roots: &Roots,
-        mut read: impl FnMut(i32, Source<'_>) -> std::io::Result<Option<(Uuid, Details)>>,
+        mut read: impl FnMut(i32, Source<'_>) -> std::io::Result<Option<(Uuid, Candidate)>>,
         now: Instant,
         wall_ms: i64,
     ) -> bool {
@@ -536,12 +542,12 @@ impl Observer {
                     continue;
                 }
                 match read(pid, Source::Descendant(uuid)) {
-                    Ok(Some((_, details))) => {
+                    Ok(Some((_, candidate))) => {
                         if let Some(ancestors) =
                             table.verified_ancestry(child, root, MAX_DEPTH, Process::read)
                         {
                             changed |= self.remove_nested(table, child);
-                            changed |= self.insert(uuid, child, details, ancestors, now, wall_ms);
+                            changed |= self.insert(uuid, child, candidate, ancestors, now, wall_ms);
                         }
                     }
                     Ok(None) if depth + 1 < MAX_DEPTH => stack.push((uuid, root, child, depth + 1)),
@@ -564,12 +570,12 @@ impl Observer {
             for pid in candidates.take(MAX_ORPHANS) {
                 let child = table.processes[&pid].fingerprint;
                 if !self.suppressed.contains(&child)
-                    && let Ok(Some((uuid, details))) = read(pid, Source::Orphan(&sessions))
+                    && let Ok(Some((uuid, candidate))) = read(pid, Source::Orphan(&sessions))
                     && Process::read(pid)
                         .is_some_and(|p| p.fingerprint == child && p.orphan_candidate)
                 {
                     changed |= self.remove_nested(table, child);
-                    changed |= self.insert(uuid, child, details, Vec::new(), now, wall_ms);
+                    changed |= self.insert(uuid, child, candidate, Vec::new(), now, wall_ms);
                 }
             }
         }
@@ -607,7 +613,7 @@ impl Observer {
         &mut self,
         session: Uuid,
         process: Fingerprint,
-        details: Details,
+        candidate: Candidate,
         ancestors: Vec<Fingerprint>,
         now: Instant,
         wall_ms: i64,
@@ -630,8 +636,9 @@ impl Observer {
             }
         }
         self.next_id += 1;
+        let Candidate { details, stdout } = candidate;
         let mut call = Call::new(self.next_id, session, process, details, tracking, now);
-        call.sample(now, wall_ms, self.retention.idle);
+        call.sample(now, wall_ms, self.retention.idle, stdout);
         call.published_cpu.1 = call.cpu;
         self.calls.push(call);
         true

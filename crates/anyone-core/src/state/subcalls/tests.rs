@@ -453,12 +453,15 @@ fn capacity_prefers_live_calls_and_evicts_the_earliest_end() {
                 pid,
                 started_at: 1_000_000
             },
-            Details {
-                agent: AgentKind::Codex,
-                model: None,
-                effort: None,
-                cwd: None,
-                output: None
+            Candidate {
+                details: Details {
+                    agent: AgentKind::Codex,
+                    model: None,
+                    effort: None,
+                    cwd: None,
+                    output: None,
+                },
+                stdout: None,
             },
             Vec::new(),
             start,
@@ -776,20 +779,23 @@ fn uncertain_pids_retry_without_full_scans_and_end_at_last_confirmation() {
         pid: -1,
         started_at: 1_000_000,
     };
-    let details = || Details {
-        agent: AgentKind::Codex,
-        model: None,
-        effort: None,
-        cwd: None,
-        output: None,
+    let candidate = || Candidate {
+        details: Details {
+            agent: AgentKind::Codex,
+            model: None,
+            effort: None,
+            cwd: None,
+            output: None,
+        },
+        stdout: None,
     };
     let session = uuid();
     let mut observer = Observer::default();
-    assert!(observer.insert(session, process, details(), Vec::new(), now, 1000));
+    assert!(observer.insert(session, process, candidate(), Vec::new(), now, 1000));
     assert!(observer.insert(
         session,
         Fingerprint { pid: -2, ..process },
-        details(),
+        candidate(),
         Vec::new(),
         now,
         1000
@@ -917,7 +923,7 @@ until [ -e finish ]; do /bin/sleep .01; done
     observer.tick_follow(now, &capture);
     fs::write(dir.join("close"), b"").unwrap();
     eventually(|| dir.join("closed").exists());
-    assert!(Descriptors::read(pid).stdout.is_none());
+    assert!(Descriptors::read(pid, None).stdout.is_none());
     observer.scan(&roots, now + SCAN_INTERVAL, wall + 1000);
     observer.tick_follow(now + SCAN_INTERVAL, &capture);
     assert_eq!(
@@ -983,7 +989,7 @@ until [ -e finish ]; do /bin/sleep .01; done
 
     fs::write(dir.join("close"), b"").unwrap();
     eventually(|| dir.join("closed").exists());
-    let current = Descriptors::read(pid);
+    let current = Descriptors::read(pid, None);
     assert!(current.stdout.is_none() && current.stderr.is_none());
     for path in ["result", "stderr"] {
         let replacement = dir.join("incoming");
