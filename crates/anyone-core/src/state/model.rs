@@ -119,6 +119,7 @@ pub(super) struct State {
     awaiting_hydration: VecDeque<(CommandId, Uuid)>,
     pub git_thread: Option<(GitJob, JoinHandle<()>)>,
     pub git_pending: VecDeque<(GitJob, PathBuf)>,
+    pub git_changes: git_changes::Changes,
     pub inventory: Inventory,
     pub daemon_restart: Option<daemon_update::DaemonRestart>,
     pub attachments: attach::Attachments,
@@ -173,6 +174,7 @@ impl State {
             activity_delivered: None,
             git_thread: None,
             git_pending: VecDeque::new(),
+            git_changes: git_changes::Changes::default(),
             inventory: Inventory::default(),
             daemon_restart: None,
             attachments: attach::Attachments::default(),
@@ -268,6 +270,7 @@ impl State {
                 self.tick_vendor_lookup(Instant::now());
             }
             let now = Instant::now();
+            self.tick_git_changes(now);
             if !self.listing() && self.transcript_deadline(now).is_some_and(|due| due <= now) {
                 self.tick_transcripts(now);
             }
@@ -301,6 +304,7 @@ impl State {
                         .flatten(),
                 )
                 .chain(self.attach_deadline(allow_attach))
+                .chain(self.git_changes.deadline(self.git_thread.is_some()))
                 .chain(self.subcall_deadline(Instant::now()))
                 .chain(
                     (!self.listing())
@@ -364,6 +368,9 @@ impl State {
                 }
                 Message::Hydrated(result, ms) => self.finish_hydration(result, ms),
                 Message::ProjectResolved(result) => self.project_resolved(result),
+                Message::ChangesCollected(project, result) => {
+                    self.changes_collected(project, result)
+                }
                 Message::Sessions(result) => self.listed(result),
                 Message::Remote(event) => self.remote_event(event),
                 Message::RuntimeFailed => {
@@ -498,6 +505,8 @@ impl State {
         }
         s.pending_auth = None;
         if newly_ended {
+            self.git_changes
+                .request(s.row.project_id, None, Instant::now());
             self.transcript_exit(index, Instant::now());
         }
         if self.sessions[index].row.closing {

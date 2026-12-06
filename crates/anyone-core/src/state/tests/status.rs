@@ -55,6 +55,99 @@ fn assert_no_notices(client: &mut Client) {
 }
 
 #[test]
+fn running_round_and_exit_refresh_git_without_idle_polls() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    assert!(
+        Process::new("/usr/bin/git")
+            .current_dir(&f.project)
+            .env_clear()
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "--no-optional-locks",
+                "init",
+                "-q",
+                "--template=",
+                "-b",
+                "topic"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    script(
+        &f.bin.join("git"),
+        r#"
+        for flag in "$@"; do
+            if [ "$flag" = --porcelain=v2 ]; then printf 'probe\n' >> "$HOME/git-probes"; fi
+        done
+        exec /usr/bin/git "$@"
+    "#,
+    );
+    script(
+        &f.bin.join("codex"),
+        r#"
+        report() { printf '\033]7501;state=%s:app=codex\007' "$1"; }
+        report idle
+        while IFS= read -r command; do
+            case "$command" in
+                working|idle) report "$command" ;;
+                exit) exit 0 ;;
+            esac
+        done
+    "#,
+    );
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let uuid = client.launch(&f.project, project, 2);
+    let id = select(&mut client, uuid);
+    let probes = f.home.join("git-probes");
+    let ready = client
+        .snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Ready))
+        .0;
+    assert!(!probes.exists());
+    let send = |client: &Client, input: &[u8]| client.workspace.runtime().write(id, input).unwrap();
+    send(&client, b"working\n");
+    let (_, running) = status_after(
+        &mut client,
+        uuid,
+        session(&ready, uuid).unwrap().last_active_at,
+        Lifecycle::Running,
+    );
+    assert!(!probes.exists());
+    fs::write(f.project.join("from-round"), b"").unwrap();
+    send(&client, b"idle\n");
+    client.snapshot(|s| {
+        session(s, uuid).is_some_and(|s| {
+            s.last_active_at > running.last_active_at && s.lifecycle == Lifecycle::Ready
+        }) && matches!(
+            s.projects[0].git,
+            ProjectGitSnapshot::Ready {
+                changed_files: 1,
+                ..
+            }
+        )
+    });
+    assert_eq!(fs::read_to_string(&probes).unwrap().lines().count(), 1);
+
+    fs::write(f.project.join("from-exit"), b"").unwrap();
+    send(&client, b"exit\n");
+    client.snapshot(|s| {
+        session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Exited)
+            && matches!(
+                s.projects[0].git,
+                ProjectGitSnapshot::Ready {
+                    changed_files: 2,
+                    ..
+                }
+            )
+    });
+    assert_eq!(fs::read_to_string(probes).unwrap().lines().count(), 2);
+}
+
+#[test]
 fn codex_reports_drive_lifecycle_unread_notifications_and_sleep() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());

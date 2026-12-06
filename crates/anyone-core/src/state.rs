@@ -3,6 +3,7 @@
 mod attach;
 mod commands;
 mod daemon_update;
+mod git_changes;
 mod instance;
 mod metadata;
 mod model;
@@ -27,7 +28,9 @@ pub use crate::{
 pub use anyoned::protocol::{Size, Uuid};
 use commands::Action;
 use model::State;
-pub use snapshot::{ProfileSnapshot, SessionSnapshot, WorkspaceSnapshot};
+pub use snapshot::{
+    ProfileSnapshot, ProjectGitSnapshot, ProjectSnapshot, SessionSnapshot, WorkspaceSnapshot,
+};
 pub use status::{Lifecycle, WaitingKind};
 use std::{
     collections::VecDeque,
@@ -93,6 +96,11 @@ pub enum Event<'a> {
         request: CommandId,
         result: Result<Outcome, Error>,
     },
+    Changes {
+        request: CommandId,
+        project: i64,
+        summary: Option<&'a git::GitSummary>,
+    },
 }
 
 pub type CommandId = u64;
@@ -116,6 +124,7 @@ enum Message {
     Launch(CommandId, Uuid),
     Hydrated(Option<Box<env::Hydrated>>, u64),
     ProjectResolved(Result<git::ProjectIdentity, Error>),
+    ChangesCollected(i64, std::io::Result<Option<git::GitSummary>>),
     Sessions(Result<Vec<anyoned::protocol::Session>, RuntimeError>),
     Remote(io::RemoteEvent),
 }
