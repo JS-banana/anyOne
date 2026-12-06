@@ -231,6 +231,7 @@ fn concurrent_cold_spawns_share_the_daemon_that_wins_the_lock() {
     let daemon = RealDaemon::new();
     let home = daemon.home();
     let [first, second] = [(); 2].map(|()| daemon.runtime(Box::new(|_, _| {})));
+    let log = home.join("run/anyoned.start.log");
     // Both clients start the real binary after losing the fake endpoint
     // during hello. The loser of the lock race must use the winner's socket.
     fs::create_dir(home.join("run")).unwrap();
@@ -248,7 +249,13 @@ fn concurrent_cold_spawns_share_the_daemon_that_wins_the_lock() {
                     cell_h: 16,
                 },
             })
-            .unwrap()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{error:?}; binary={:?}; start.log={:?}",
+                    daemon.executable(),
+                    fs::read_to_string(&log)
+                )
+            })
             .uuid
     };
     let uuids = thread::scope(|scope| {
@@ -270,7 +277,6 @@ fn concurrent_cold_spawns_share_the_daemon_that_wins_the_lock() {
         drop(sockets);
         [a.join().unwrap(), b.join().unwrap()].map(|uuid| Uuid::new(uuid).unwrap())
     });
-    let log = home.join("run/anyoned.start.log");
     eventually(|| {
         fs::read_to_string(&log).is_ok_and(|log| log.contains("anyoned lock is already held"))
     });

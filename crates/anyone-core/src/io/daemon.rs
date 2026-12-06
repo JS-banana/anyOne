@@ -5,7 +5,10 @@ pub(super) use launch::replacement_version;
 pub(super) use socket::{FIRST_INPUT_REQUEST, Socket};
 
 use crate::observe;
-use anyoned::protocol::{self, ErrorCode, Message, Request};
+use anyoned::{
+    protocol::{self, ErrorCode, Message, Request},
+    server::InstanceLockHeld,
+};
 use std::{
     io::{self, Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
@@ -126,14 +129,17 @@ pub(super) fn connect(
                     return Ok(state);
                 }
                 Err(error) if (launch_if_absent || started.is_some()) && retry_start(&error) => {
-                    // Our child may have lost anyoned.lock to a concurrent launch.
-                    // Try the endpoint before treating that child's exit as failure.
                     if let Some(launch::Started::Direct(child)) = started.as_mut()
-                        && !child.running()
+                        && let Some(status) = child.try_wait()?
                     {
-                        return Err(io::Error::other(
-                            "anyoned exited during startup; see anyoned.start.log",
-                        ));
+                        if status.code() != Some(i32::from(InstanceLockHeld::EXIT_CODE)) {
+                            return Err(io::Error::other(
+                                "anyoned exited during startup; see anyoned.start.log",
+                            ));
+                        }
+                        // The lock holder may still be preparing its socket.
+                        // Wait within the original deadline without launching again.
+                        started = Some(launch::Started::LockContended);
                     }
                     started.is_none().then_some(target.ok_or(error)?)
                 }

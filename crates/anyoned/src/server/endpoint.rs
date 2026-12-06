@@ -19,6 +19,21 @@ const LOG_NAME: &str = "anyoned.log";
 const LOG_LIMIT: u64 = 1024 * 1024;
 const UNIX_PATH_BYTES: usize = 104; // Darwin sockaddr_un.sun_path, including the NUL.
 
+#[derive(Debug)]
+pub struct InstanceLockHeld;
+
+impl InstanceLockHeld {
+    pub const EXIT_CODE: u8 = 75;
+}
+
+impl std::fmt::Display for InstanceLockHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("anyoned lock is already held")
+    }
+}
+
+impl std::error::Error for InstanceLockHeld {}
+
 pub(super) fn socket_path(home: &Path) -> io::Result<PathBuf> {
     let path = home.join("run").join(SOCKET_NAME);
     let bytes = path.as_os_str().as_bytes();
@@ -72,7 +87,7 @@ impl Endpoint {
         retry(|| cvt(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }))
             .map_err(|err| {
                 if err.kind() == io::ErrorKind::WouldBlock {
-                    io::Error::new(io::ErrorKind::AddrInUse, "anyoned lock is already held")
+                    io::Error::new(io::ErrorKind::AddrInUse, InstanceLockHeld)
                 } else {
                     err
                 }
