@@ -287,8 +287,9 @@ impl Call {
     }
 
     fn no_final_output(&self) -> bool {
-        self.log_source(SubcallStream::Result).is_none_or(|source| {
-            match Self::output_stamp(source) {
+        // A non-file stdout can still have carried the final answer.
+        self.log_source(SubcallStream::Result)
+            .is_some_and(|source| match Self::output_stamp(source) {
                 Ok(Some(stamp)) => stamp.len == 0,
                 // A replacement's size says nothing about the former stdout.
                 Ok(None) => matches!(source, LogSource::Descriptor(file) if file.len == 0),
@@ -296,8 +297,7 @@ impl Call {
                     err.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
                 ),
-            }
-        })
+            })
     }
 
     fn snapshot(&mut self, now: Instant) -> SubcallSnapshot {

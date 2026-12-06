@@ -496,6 +496,55 @@ fn capacity_prefers_live_calls_and_evicts_the_earliest_end() {
 }
 
 #[test]
+fn finished_calls_with_piped_stdout_have_no_warning() {
+    for (agent, args) in [
+        (AgentKind::Codex, "exec"),
+        (AgentKind::Claude, "-p"),
+        (AgentKind::Agy, "-p"),
+        (AgentKind::Pi, "-p"),
+    ] {
+        let temp = temp();
+        let dir = temp.path();
+        let name = agent.as_str();
+        script(
+            dir,
+            name,
+            r#"#!/bin/sh
+printf '%s\n' "$$" > ready
+until [ -e finish ]; do /bin/sleep .01; done
+printf 'final answer\n'
+"#,
+        );
+        let root = Group::shell(
+            dir,
+            &format!("./{name} {args} fixture | /bin/cat > captured\nexec /bin/sleep 60"),
+        );
+        let pid = ready(dir, "ready");
+        let roots = HashMap::from([(uuid(), Some(root.root()))]);
+        let mut observer = Observer::default();
+        let now = Instant::now();
+        let wall = model::now().unwrap();
+        assert!(observer.scan(&roots, now, wall));
+        assert_eq!(observer.calls.len(), 1, "{name}");
+        let call = &observer.calls[0];
+        assert_eq!(call.process.pid, pid);
+        assert_eq!(call.details.agent, agent);
+        assert!(call.ended.is_none());
+        assert!(call.path(SubcallStream::Result).is_none());
+
+        fs::write(dir.join("finish"), b"").unwrap();
+        eventually(|| {
+            start_time(pid).unwrap().is_none()
+                && fs::read(dir.join("captured")).is_ok_and(|bytes| bytes == b"final answer\n")
+        });
+        assert!(observer.scan(&roots, now + SCAN_INTERVAL, wall + 1000));
+        let call = &observer.calls[0];
+        assert!(call.ended.is_some(), "{name}");
+        assert_eq!(call.warning, SubcallWarning::None, "{name}");
+    }
+}
+
+#[test]
 fn codex_result_uses_stdout_unless_an_explicit_file_is_set() {
     use SubcallWarning::NoFinalOutput;
 
