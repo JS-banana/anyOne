@@ -10,7 +10,9 @@ use anyoned::protocol::Exit;
 use std::{
     fs::OpenOptions,
     io::{BufWriter, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 struct Fixture {
@@ -372,6 +374,563 @@ fn pi_restores_last_dedupe_key_and_ignores_claude_subdirectories() {
     let mut state = fixture.state();
     state.tick_transcripts(Instant::now());
     assert_eq!(output(&state, &path), 900);
+}
+
+fn write_tap(home: &Path, id: &str, json: &str, mtime: u64) -> PathBuf {
+    let dir = home.join("run/tap");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let path = dir.join(format!("{id}.json"));
+    let scratch = dir.join(".fixture");
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&scratch)
+        .unwrap();
+    file.write_all(json.as_bytes()).unwrap();
+    file.set_times(
+        fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(mtime)),
+    )
+    .unwrap();
+    fs::rename(scratch, &path).unwrap();
+    path
+}
+
+#[test]
+fn documented_statusline_stdin_shapes_reach_snapshot_fields() {
+    let samples = [
+        (1, br#"{"session_id":"fixture","model":{"id":"claude-opus","display_name":"Opus"},"effort":{"level":"high"},"cost":{"total_cost_usd":0.25},"rate_limits":{"seven_day":{"used_percentage":40.5,"resets_at":false}}}"#.as_slice(), "claude-opus", "high", Some(0.25), 40.5),
+        (3, br#"{"session_id":"fixture","model":{"id":"Gemini 4 Argon (Medium)","display_name":"Gemini","effort":"medium"},"quota":{"gemini-weekly":{"remaining_fraction":0.75,"reset_time":"2026-07-06T07:50:32Z","reset_in_seconds":560580}},"email":"private@example.com","cost":{"total_usd":0.4213}}"#.as_slice(), "Gemini 4 Argon (Medium)", "medium", None, 25.0),
+    ];
+    for (profile, stdin, model, effort, cost, used) in samples {
+        let fixture = Fixture::new();
+        let mut state = fixture.create(Lifecycle::Ready, profile);
+        let id = state.sessions[0].row.id.clone();
+        let snapshot = Arc::new(Mutex::new(None));
+        let output = snapshot.clone();
+        state.events = Arc::new(move |event| {
+            if let Event::Snapshot(snapshot) = event {
+                *output.lock().unwrap() = Some(snapshot.clone());
+            }
+        });
+        fs::create_dir_all(fixture.home.join("run")).unwrap();
+        tap::deliver_stdin(&fixture.home, &id, profile == 3, stdin, 10);
+        let now = Instant::now();
+        state.transcript_activity_changed(0, true, now);
+        state.tick_transcripts(now);
+        state.push_snapshot();
+        let snapshot = snapshot.lock().unwrap();
+        let snapshot = snapshot.as_ref().unwrap();
+        let session = &snapshot.sessions[0];
+        assert_eq!(session.observed_model.as_deref(), Some(model));
+        assert_eq!(session.observed_effort.as_deref(), Some(effort));
+        assert_eq!(session.cost_usd, cost);
+        assert_eq!(snapshot.quotas.len(), 1);
+        assert_eq!(snapshot.quotas[0].window, "7d");
+        assert_eq!(snapshot.quotas[0].used_percent, used);
+        assert_eq!(
+            snapshot.quotas[0].resets_at_ms,
+            (profile == 3).then_some(1_783_324_232_000)
+        );
+    }
+}
+
+#[test]
+fn snapshot_model_uses_newest_observation_and_tap_model_change_clears_effort() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let id = state.sessions[0].row.id.clone();
+    let path = fixture.path("models.jsonl");
+    let snapshot = |state: &mut State| {
+        let captured = Arc::new(Mutex::new(None));
+        let output = captured.clone();
+        state.events = Arc::new(move |event| {
+            if let Event::Snapshot(snapshot) = event {
+                let session = &snapshot.sessions[0];
+                *output.lock().unwrap() = Some((
+                    session.observed_model.clone(),
+                    session.observed_effort.clone(),
+                ));
+            }
+        });
+        state.push_snapshot();
+        captured.lock().unwrap().take().unwrap()
+    };
+    let line = |model: &str, timestamp: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant", "timestamp": timestamp,
+                "message": {"id": model, "model": model},
+            })
+        )
+    };
+    append(&path, line("older-transcript", "1970-01-01T00:00:01Z"));
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"claude","at_ms":2000,"model":{"id":"first-tap"},"effort":"high"}"#,
+        1,
+    );
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    assert_eq!(
+        snapshot(&mut state),
+        (Some("first-tap".into()), Some("high".into()))
+    );
+    drop(state);
+
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"claude","at_ms":3000,"model":{"id":"second-tap"}}"#,
+        2,
+    );
+    let mut state = fixture.state();
+    state.tick_transcripts(Instant::now());
+    assert_eq!(snapshot(&mut state), (Some("second-tap".into()), None));
+    assert_eq!(
+        state.store.load().unwrap().sessions[0].observed_effort,
+        None
+    );
+
+    append(&path, line("newer-transcript", "1970-01-01T00:00:04Z"));
+    let now = Instant::now();
+    state.transcript_activity_changed(0, true, now);
+    state.tick_transcripts(now);
+    assert_eq!(
+        snapshot(&mut state),
+        (Some("newer-transcript".into()), None)
+    );
+    drop(state);
+
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"claude","at_ms":5000,"cost":{"total_cost_usd":0.5}}"#,
+        3,
+    );
+    let mut state = fixture.state();
+    state.tick_transcripts(Instant::now());
+    assert_eq!(
+        snapshot(&mut state),
+        (Some("newer-transcript".into()), None)
+    );
+    let stored = &state.store.load().unwrap().sessions[0];
+    assert_eq!(stored.tap_model_at_ms, Some(3000));
+    assert_eq!(stored.observed_model_at_ms, Some(4000));
+}
+
+#[test]
+fn tap_uses_state_boundaries_and_polls_only_while_active_even_without_a_transcript() {
+    use crate::store::quotas::Window;
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let id = state.sessions[0].row.id.clone();
+    let other_id = "d712c4e0-46f8-466f-adb3-e77777777777";
+    let orphan = write_tap(
+        &fixture.home,
+        other_id,
+        r#"{"v":1,"kind":"claude","at_ms":800,"cost":{"total_cost_usd":99}}"#,
+        1,
+    );
+    let first = r#"{"v":1,"kind":"claude","at_ms":100,"cost":{"total_cost_usd":1.25},"effort":{"level":"high"},"rate_limits":{"five_hour":{"used_percentage":20,"resets_at":1700000000}}}"#;
+    let path = write_tap(&fixture.home, &id, first, 1);
+    let start = Instant::now();
+    state.tick_transcripts(start);
+    assert_eq!(state.sessions[0].transcripts.tap.probes, 0);
+    assert!(state.transcript_deadline(start).is_none());
+    assert!(state.quotas.is_empty());
+
+    state.sessions[0].row.state = Lifecycle::Running.as_str().into();
+    state.transcript_activity_changed(0, false, start);
+    state.tick_transcripts(start);
+    assert_eq!(state.sessions[0].transcripts.tap.reads, 1);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(1.25));
+    assert_eq!(
+        state.sessions[0].row.observed_effort.as_deref(),
+        Some("high")
+    );
+    let (key, quota) = state.quotas.first_key_value().unwrap();
+    assert_eq!(key.window, Window::FiveHours);
+    assert_eq!(key.account, "");
+    assert_eq!(quota.resets_at_ms, Some(1_700_000_000_000));
+
+    let changed = r#"{"v":1,"kind":"claude","at_ms":200,"cost":{"total_cost_usd":2}}"#;
+    write_tap(&fixture.home, &id, changed, 1);
+    state.tick_transcripts(start + POLL);
+    assert_eq!(state.sessions[0].transcripts.tap.probes, 2);
+    assert_eq!(state.sessions[0].transcripts.tap.reads, 1);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(1.25));
+
+    for (i, bad) in [
+        "{broken",
+        r#"{"v":9,"kind":"claude","at_ms":300}"#,
+        r#"{"v":1,"kind":"claude","at_ms":300,"cost":{"total_cost_usd":"bad"}}"#,
+        r#"{"v":1,"kind":"agy","at_ms":300}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write_tap(&fixture.home, &id, bad, i as u64 + 2);
+        state.tick_transcripts(start + POLL * (i as u32 + 2));
+        assert_eq!(state.sessions[0].row.cost_usd, Some(1.25));
+    }
+    write_tap(&fixture.home, &id, changed, 9);
+    state.tick_transcripts(start + POLL * 6);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(2.0));
+    assert_eq!(state.store.load().unwrap().sessions[0].cost_usd, Some(1.25));
+    state.sessions[0].row.state = Lifecycle::Ready.as_str().into();
+    state.transcript_activity_changed(0, true, start + POLL * 7);
+    state.tick_transcripts(start + POLL * 7);
+    assert_eq!(state.store.load().unwrap().sessions[0].cost_usd, Some(2.0));
+    state.tick_transcripts(start + POLL * 8);
+    assert!(state.transcript_deadline(start + SAVE_INTERVAL).is_none());
+    drop(state);
+
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"claude","at_ms":400,"cost":{"total_cost_usd":3}}"#,
+        10,
+    );
+    let mut state = fixture.state();
+    assert!(path.exists());
+    assert!(!orphan.exists());
+    state.tick_transcripts(Instant::now());
+    assert_eq!(state.sessions[0].row.cost_usd, Some(3.0));
+    let probes = state.sessions[0].transcripts.tap.probes;
+    state.tick_transcripts(Instant::now() + SAVE_INTERVAL);
+    assert_eq!(state.sessions[0].transcripts.tap.probes, probes);
+    state.archive(0).unwrap();
+    assert!(!path.exists());
+    assert!(state.sessions.is_empty());
+}
+
+#[test]
+fn late_tap_after_ready_or_waiting_gets_one_follow_up_then_no_more_probes() {
+    for lifecycle in [
+        Lifecycle::Ready,
+        Lifecycle::WaitingInput(crate::state::WaitingKind::Permission),
+    ] {
+        let fixture = Fixture::new();
+        let mut state = fixture.create(Lifecycle::Running, 1);
+        let id = state.sessions[0].row.id.clone();
+        let snapshot = Arc::new(Mutex::new(None));
+        let output = snapshot.clone();
+        state.events = Arc::new(move |event| {
+            if let Event::Snapshot(snapshot) = event {
+                *output.lock().unwrap() = Some(snapshot.clone());
+            }
+        });
+
+        let path = fixture.path("waiting.jsonl");
+        if lifecycle != Lifecycle::Ready {
+            append(&path, claude("first", 20));
+            let now = bind(&mut state, &path);
+            state.tick_transcripts(now);
+        }
+        let now = Instant::now();
+        state.sessions[0].row.state = lifecycle.as_str().into();
+        state.transcript_activity_changed(0, true, now);
+        state.tick_transcripts(now);
+        let before = state.sessions[0].transcripts.tap.probes;
+        assert_eq!(state.sessions[0].row.cost_usd, None);
+        write_tap(
+            &fixture.home,
+            &id,
+            r#"{"v":1,"kind":"claude","at_ms":800,"cost":{"total_cost_usd":4},"rate_limits":{"five_hour":{"used_percentage":33}}}"#,
+            1,
+        );
+        state.tick_transcripts(now + POLL - Duration::from_millis(1));
+        assert_eq!(state.sessions[0].transcripts.tap.probes, before);
+        state.tick_transcripts(now + POLL);
+        assert_eq!(state.sessions[0].transcripts.tap.probes, before + 1);
+        assert!(state.push.pending);
+        state.push_snapshot();
+        let snapshots = snapshot.lock().unwrap();
+        let snapshot = snapshots.as_ref().unwrap();
+        assert_eq!(snapshot.sessions[0].cost_usd, Some(4.0));
+        assert_eq!(snapshot.quotas[0].used_percent, 33.0);
+        assert_eq!(state.store.load().unwrap().sessions[0].cost_usd, Some(4.0));
+        for elapsed in [POLL * 2, POLL * 3, SAVE_INTERVAL] {
+            state.tick_transcripts(now + elapsed);
+        }
+        assert_eq!(state.sessions[0].transcripts.tap.probes, before + 1);
+        if lifecycle == Lifecycle::Ready {
+            assert!(state.transcript_deadline(now + SAVE_INTERVAL).is_none());
+        }
+    }
+}
+
+#[test]
+fn tap_over_sixteen_kib_is_ignored_before_reading() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    let id = state.sessions[0].row.id.clone();
+    let body = r#"{"v":1,"kind":"claude","at_ms":800,"cost":{"total_cost_usd":4}}"#;
+    let at_limit = format!("{body}{}", " ".repeat(16 * 1024 - body.len()));
+    write_tap(&fixture.home, &id, &format!("{at_limit} "), 1);
+    let now = Instant::now();
+    state.transcript_activity_changed(0, false, now);
+    assert_eq!(state.sessions[0].transcripts.tap.reads, 0);
+    assert_eq!(state.sessions[0].row.cost_usd, None);
+    write_tap(&fixture.home, &id, &at_limit, 2);
+    state.tick_transcripts(now + POLL);
+    assert_eq!(state.sessions[0].transcripts.tap.reads, 1);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(4.0));
+}
+
+#[test]
+fn startup_removes_only_old_tap_temporary_files() {
+    let fixture = Fixture::new();
+    let state = fixture.create(Lifecycle::Ready, 1);
+    let id = &state.sessions[0].row.id;
+    let file = write_tap(
+        &fixture.home,
+        id,
+        r#"{"v":1,"kind":"claude","at_ms":800}"#,
+        1,
+    );
+    let folder = file.parent().unwrap();
+    let old = folder.join(format!(".{id}.123.tmp"));
+    let fresh = folder.join(format!(".{id}.456.tmp"));
+    let unrelated = folder.join(format!(".{id}.test.tmp"));
+    let past = fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(61));
+    for path in [&old, &unrelated] {
+        fs::File::create(path).unwrap().set_times(past).unwrap();
+    }
+    fs::write(&fresh, b"in progress").unwrap();
+    drop(state);
+    let _state = fixture.state();
+    assert!(!old.exists());
+    assert!(fresh.exists() && unrelated.exists() && file.exists());
+}
+
+#[test]
+fn confirmed_fresh_recovery_clears_tap_values_but_keeps_account_quota() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let id = state.sessions[0].row.id.clone();
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"claude","at_ms":100,"model":{"id":"opus"},"effort":"high","cost":{"total_cost_usd":4},"rate_limits":{"five_hour":{"used_percentage":33}}}"#,
+        1,
+    );
+    let start = Instant::now();
+    state.transcript_activity_changed(0, true, start);
+    state.tick_transcripts(start);
+    let quota = state.quotas.clone();
+    assert_eq!(
+        state.store.load().unwrap().sessions[0].tap_observed_at,
+        Some(100)
+    );
+
+    state.store.begin_recovery(&id, 110, false).unwrap();
+    state.mark_spawned(0, std::process::id() as i32).unwrap();
+    let resumed = state.store.load().unwrap();
+    assert_eq!(resumed.sessions[0].cost_usd, Some(4.0));
+    assert_eq!(resumed.sessions[0].observed_effort.as_deref(), Some("high"));
+    assert_eq!(resumed.sessions[0].tap_observed_at, Some(100));
+
+    state.store.begin_recovery(&id, 300, true).unwrap();
+    state.store.record_dispatch(&id, 300_000, None).unwrap();
+    state.sessions[0].row.reset_vendor_on_spawn = true;
+    state.sessions[0].row.dispatched_at = Some(300_000);
+    assert_eq!(state.store.load().unwrap().sessions[0].cost_usd, Some(4.0));
+    state.mark_spawned(0, std::process::id() as i32).unwrap();
+    state.read_session_tap(0);
+
+    let after = state.store.load().unwrap();
+    for row in [&after.sessions[0], &state.sessions[0].row] {
+        assert_eq!(row.cost_usd, None);
+        assert_eq!(row.observed_effort, None);
+        assert_eq!(row.tap_observed_at, None);
+        assert_eq!(row.tap_model, None);
+        assert_eq!(row.tap_model_at_ms, None);
+    }
+    assert_eq!(state.quotas, quota);
+    assert_eq!(after.quotas, quota);
+}
+
+#[test]
+fn confirmed_fresh_pi_recovery_does_not_reuse_old_cursor_costs() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 4);
+    let old = fixture.path("pi-old.jsonl");
+    append(&old, b"{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"responseId\":\"a\",\"usage\":{\"output\":200,\"cost\":{\"total\":0.25}}}}\n");
+    let now = bind(&mut state, &old);
+    state.tick_transcripts(now);
+    let id = state.sessions[0].row.id.clone();
+    let saved = state.store.load().unwrap();
+    assert_eq!(saved.sessions[0].cost_usd, Some(0.25));
+    let offset = saved.transcripts[&id][old.to_str().unwrap()]
+        .position
+        .offset;
+    state.store.begin_recovery(&id, 300, true).unwrap();
+    state.sessions[0].row.reset_vendor_on_spawn = true;
+    state.mark_spawned(0, std::process::id() as i32).unwrap();
+    assert_eq!(state.sessions[0].row.cost_usd, None);
+    let saved = state.store.load().unwrap();
+    let cursor = &saved.transcripts[&id][old.to_str().unwrap()];
+    assert_eq!(cursor.cost_usd, None);
+    assert_eq!(cursor.position.offset, offset);
+
+    drop(state);
+    let mut state = fixture.state();
+    let new = fixture.path("pi-new.jsonl");
+    append(&new, b"{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"responseId\":\"b\",\"usage\":{\"output\":500,\"cost\":{\"total\":0.5}}}}\n");
+    let now = bind(&mut state, &new);
+    state.tick_transcripts(now);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(0.5));
+}
+
+#[test]
+fn agy_quota_uses_its_vendor_directory_and_keeps_newer_windows() {
+    use crate::store::quotas::Window;
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 3);
+    let row = &mut state.sessions[0].row;
+    row.vendor_data_dir = Some(fixture.path("agy.account"));
+    let id = row.id.clone();
+    let base = Instant::now();
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"agy","at_ms":99,"quota":{"gemini-5h":{"remaining_fraction":0.75,"reset_time":"2026-12-06T00:00:00Z"},"gemini-weekly":{"remaining_fraction":0.5,"reset_time":null}}}"#,
+        1,
+    );
+    state.transcript_activity_changed(0, true, base);
+    state.tick_transcripts(base);
+    let (five, seven) = state
+        .quotas
+        .iter()
+        .next()
+        .zip(state.quotas.iter().last())
+        .unwrap();
+    assert_eq!(five.0.window, Window::FiveHours);
+    assert_eq!(
+        five.0.account,
+        fixture.path("agy.account").to_str().unwrap()
+    );
+    assert_eq!(five.1.used_percent, 25.0);
+    assert_eq!(five.1.resets_at_ms, Some(1_796_515_200_000));
+    assert_eq!(seven.1.used_percent, 50.0);
+    assert_eq!(seven.1.resets_at_ms, None);
+    for (n, at) in [(1, 90), (2, 99), (3, 100)] {
+        write_tap(
+            &fixture.home,
+            &id,
+            &format!(
+                r#"{{"v":1,"kind":"agy","at_ms":{at},"quota":{{"gemini-5h":{{"remaining_fraction":0.5}}}}}}"#
+            ),
+            n + 1,
+        );
+        let now = base + Duration::from_secs(n);
+        state.transcript_activity_changed(0, true, now);
+        state.tick_transcripts(now);
+        let expected = if n == 3 { 50.0 } else { 25.0 };
+        assert_eq!(
+            state.quotas.first_key_value().unwrap().1.used_percent,
+            expected
+        );
+    }
+    assert_eq!(state.quotas, state.store.load().unwrap().quotas);
+    assert_eq!(state.sessions[0].row.cost_usd, None);
+}
+
+#[test]
+fn quota_snapshot_ids_stay_stable_when_another_vendor_directory_appears() {
+    use crate::store::quotas::{Key, Observation, Window};
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 2);
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let events = snapshots.clone();
+    state.events = Arc::new(move |event| {
+        if let Event::Snapshot(snapshot) = event {
+            events.lock().unwrap().push(snapshot.clone());
+        }
+    });
+    let first_account = fixture.path("z-private-vendor-path");
+    let first = Key {
+        agent_kind: "codex".into(),
+        account: first_account.to_str().unwrap().into(),
+        window: Window::SevenDays,
+    };
+    let observation = Observation {
+        used_percent: 1.0,
+        resets_at_ms: None,
+        observed_at_ms: 10,
+    };
+    state.sessions[0].row.vendor_data_dir = Some(first_account);
+    state.quotas.insert(first.clone(), observation);
+    state.push_snapshot();
+
+    let other_account = fixture.path("a-private-vendor-path");
+    state.sessions[0].row.vendor_data_dir = Some(other_account.clone());
+    state.quotas.insert(
+        Key {
+            account: other_account.to_str().unwrap().into(),
+            window: Window::FiveHours,
+            ..first
+        },
+        observation,
+    );
+    state.push_snapshot();
+    let snapshots = snapshots.lock().unwrap();
+    let first_id = snapshots[0].sessions[0].quota_account_id;
+    let other_id = snapshots[1].sessions[0].quota_account_id;
+    assert_ne!(first_id, 0);
+    assert_ne!(first_id, other_id);
+    assert_eq!(snapshots[0].quotas[0].account_id, first_id);
+    assert_eq!(snapshots[1].quotas[0].account_id, other_id);
+    assert_eq!(snapshots[1].quotas[1].account_id, first_id);
+    assert!(!format!("{snapshots:?}").contains("private-vendor-path"));
+}
+
+#[test]
+fn pi_costs_rebuild_v7_cursor_then_accumulate_across_files_without_replay() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 4);
+    let path = fixture.path("pi.jsonl");
+    let a = b"{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"responseId\":\"a\",\"usage\":{\"output\":200,\"cost\":{\"total\":0.25}}}}\n";
+    let b = b"{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"responseId\":\"b\",\"usage\":{\"output\":700,\"cost\":{\"total\":0.5}}}}\n";
+    append(&path, a);
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(0.25));
+    drop(state);
+    {
+        let db = rusqlite::Connection::open(fixture.home.join("anyone.db")).unwrap();
+        db.execute_batch("UPDATE transcript_cursors SET cost_scanned = 0, cost_usd = NULL; UPDATE sessions SET cost_usd = NULL;").unwrap();
+    }
+    append(&path, b);
+    let mut state = fixture.state();
+    assert_eq!(state.sessions[0].token_totals().output, 200);
+    state.tick_transcripts(Instant::now());
+    assert_eq!(state.sessions[0].token_totals().output, 900);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(0.75));
+    let second = fixture.path("pi-second.jsonl");
+    append(&second, b);
+    let start = bind(&mut state, &second);
+    state.tick_transcripts(start);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(1.25));
+    drop(state);
+
+    append(&second, b);
+    let mut state = fixture.state();
+    state.tick_transcripts(Instant::now());
+    assert_eq!(state.sessions[0].row.cost_usd, Some(1.25));
+    let rows = state.store.load().unwrap();
+    assert_eq!(rows.sessions[0].cost_usd, Some(1.25));
+    let files = &rows.transcripts[&rows.sessions[0].id];
+    assert_eq!(files[path.to_str().unwrap()].cost_usd, Some(0.75));
+    assert_eq!(files[second.to_str().unwrap()].cost_usd, Some(0.5));
 }
 
 #[test]

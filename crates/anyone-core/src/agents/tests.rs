@@ -44,8 +44,14 @@ fn session(kind: AgentKind, cwd: &Path) -> Session {
         vendor_session_id: None,
         transcript_path: None,
         observed_model: None,
+        observed_model_at_ms: None,
+        tap_model: None,
+        tap_model_at_ms: None,
         context_tokens: None,
         retired_usage: Default::default(),
+        cost_usd: None,
+        observed_effort: None,
+        tap_observed_at: None,
         title: None,
         title_is_manual: false,
         state: "Dormant".into(),
@@ -97,6 +103,298 @@ fn detected() -> env::Detection {
             node_ok: kind == "codex",
         }),
     }
+}
+
+#[test]
+fn tap_path_uses_outermost_app_or_development_sibling() {
+    for (daemon, expected) in [
+        (
+            "/fixture/X.app/Contents/MacOS/anyoned",
+            "/fixture/X.app/Contents/Helpers/anyone",
+        ),
+        (
+            "/fixture/X.app/Contents/Helpers/anyoned.app/Contents/MacOS/anyoned",
+            "/fixture/X.app/Contents/Helpers/anyone",
+        ),
+        ("target/debug/anyoned", "target/debug/anyone"),
+    ] {
+        assert_eq!(tap_executable(Path::new(daemon)), Path::new(expected));
+    }
+}
+
+#[test]
+fn status_line_is_injected_on_fresh_and_resumed_launches() {
+    let temp = temp();
+    let root = temp.path();
+    let home = root.join("App's data");
+    let managed = root.join("managed.json");
+    let dirs = dirs(root);
+    let daemon = root.join("Agent's App.app/Contents/MacOS/anyoned");
+    let executable = tap_executable(&daemon);
+    let missing = tap_executable(&root.join("unbundled/anyoned"));
+    fixture(&executable, b"#!/bin/sh\nprintf '%s\\n' \"$@\"\n");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let cwd = root.join("project");
+    fixture(
+        &cwd.join(".claude/settings.local.json"),
+        r#"{"statusLine":{"type":"command","command":"old secret","padding":3,"refreshInterval":60,"extra":"private","enabled":false}}"#,
+    );
+    let agy_dir = root.join(".gemini/antigravity-cli");
+    fixture(
+        &agy_dir.join("settings.json"),
+        r#"{"statusLine":{"command":"old secret","padding":2,"enabled":false,"stack_with_default":false,"refreshInterval":60,"extra":"private"}}"#,
+    );
+    let vars = || {
+        vec![
+            ("HOME".into(), root.as_os_str().into()),
+            ("CLAUDE_CONFIG_DIR".into(), dirs.claude.as_os_str().into()),
+            ("ANYONE_HOME".into(), home.as_os_str().into()),
+        ]
+    };
+    let tap = || Some(TapInvocation::new(&home, Some(&executable)).with_managed(&managed));
+    for (kind, path, resume_flag) in [
+        (
+            AgentKind::Claude,
+            dirs.claude.join("projects/project/run.jsonl"),
+            "--resume",
+        ),
+        (
+            AgentKind::Agy,
+            agy_transcript(&agy_dir, VENDOR).unwrap(),
+            "--conversation",
+        ),
+    ] {
+        let mut session = session(kind, &cwd);
+        session.launch.extra_args_json = r#"["-p","prompt"]"#.into();
+        fixture(&path, b"record\n");
+        session.vendor_session_id = Some(VENDOR.into());
+        session.transcript_path = Some(path.to_str().unwrap().into());
+        let fresh = launch_in_environment(&session, &detected(), vars(), tap()).unwrap();
+        let resumed = recover_in_environment(&session, &detected(), vars(), None, tap()).unwrap();
+        let absent = || Some(TapInvocation::new(&home, Some(&missing)).with_managed(&managed));
+        for spec in [
+            launch_in_environment(&session, &detected(), vars(), absent()).unwrap(),
+            recover_in_environment(&session, &detected(), vars(), None, absent())
+                .unwrap()
+                .launch,
+        ] {
+            assert!(!spec.argv.iter().any(|argument| argument == "--settings"));
+        }
+        assert_eq!(resumed.mode, RecoveryMode::Resume);
+        assert!(
+            resumed
+                .launch
+                .argv
+                .windows(2)
+                .any(|args| args[0] == resume_flag && args[1] == VENDOR)
+        );
+        for spec in [fresh, resumed.launch] {
+            let settings = spec
+                .argv
+                .iter()
+                .position(|arg| arg == "--settings")
+                .unwrap();
+            assert_eq!(spec.argv[settings + 2], "-p");
+            let value: serde_json::Value =
+                serde_json::from_str(spec.argv[settings + 1].to_str().unwrap()).unwrap();
+            assert_eq!(value.as_object().unwrap().len(), 1);
+            let line = &value["statusLine"];
+            assert_eq!(line["type"], "command");
+            assert!(line.get("extra").is_none());
+            let status_command = line["command"].as_str().unwrap();
+            assert!(!status_command.contains("old secret"));
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", status_command])
+                .env_clear()
+                .envs(vars())
+                .current_dir(&cwd)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!("tap\n{}\n--home\n{}\n", kind.as_str(), home.display())
+            );
+            if kind == AgentKind::Claude {
+                assert_eq!(line["padding"], 3);
+                assert_eq!(line["refreshInterval"], 60);
+                assert!(line.get("enabled").is_none());
+            } else {
+                assert_eq!(line["padding"], 2);
+                assert_eq!(line["enabled"], false);
+                assert_eq!(line["stack_with_default"], false);
+                assert!(line.get("refreshInterval").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn status_line_injection_skips_missing_tap_explicit_config_and_unsupported_kind() {
+    let temp = temp();
+    let root = temp.path();
+    let executable = root.join("anyone");
+    let managed = root.join("managed.json");
+    let build = |session: &Session| {
+        launch_in_environment(
+            session,
+            &detected(),
+            Vec::new(),
+            Some(TapInvocation::new(root, Some(&executable)).with_managed(&managed)),
+        )
+        .unwrap()
+        .argv
+    };
+    let mut claude = session(AgentKind::Claude, root);
+    assert!(!build(&claude).contains(&"--settings".into()));
+    fixture(&executable, b"");
+    assert!(!build(&claude).contains(&"--settings".into()));
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    for flag in ["--settings", "--setting-sources"] {
+        for args in [
+            vec![flag.into(), "user".into()],
+            vec![format!("{flag}=user")],
+        ] {
+            claude.launch.extra_args_json = serde_json::to_string(&args).unwrap();
+            let argv = build(&claude);
+            assert!(argv.ends_with(&["--session-id".into(), UUID.into()]));
+            assert_eq!(
+                &argv[argv.len() - 2 - args.len()..argv.len() - 2],
+                args.into_iter().map(OsString::from).collect::<Vec<_>>()
+            );
+            assert!(
+                !argv
+                    .iter()
+                    .any(|arg| arg.to_str().unwrap().contains("statusLine"))
+            );
+        }
+    }
+    let pi = session(AgentKind::Pi, root);
+    assert!(!build(&pi).contains(&"--settings".into()));
+}
+
+#[test]
+fn status_line_injection_copies_only_valid_display_values() {
+    let temp = temp();
+    let root = temp.path();
+    let executable = tap_executable(&root.join("anyoned"));
+    fixture(&executable, b"");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let managed = root.join("managed.json");
+    let agy_settings = root.join(".gemini/antigravity-cli/settings.json");
+    for (kind, path, input, expected) in [
+        (
+            AgentKind::Claude,
+            &managed,
+            json!({"padding":1.5,"refreshInterval":1}),
+            json!({"refreshInterval":1}),
+        ),
+        (
+            AgentKind::Claude,
+            &managed,
+            json!({"padding":0,"refreshInterval":0}),
+            json!({"padding":0}),
+        ),
+        (
+            AgentKind::Claude,
+            &managed,
+            json!({"padding":true,"refreshInterval":1.5}),
+            json!({}),
+        ),
+        (
+            AgentKind::Agy,
+            &agy_settings,
+            json!({"padding":1.5,"enabled":"false","stack_with_default":false}),
+            json!({"stack_with_default":false}),
+        ),
+        (
+            AgentKind::Agy,
+            &agy_settings,
+            json!({"padding":-1,"enabled":true,"stack_with_default":1}),
+            json!({"enabled":true}),
+        ),
+    ] {
+        let mut status = input.as_object().unwrap().clone();
+        status.insert("type".into(), json!("command"));
+        status.insert("command".into(), json!("echo custom"));
+        fixture(path, json!({"statusLine":status}).to_string());
+        let row = session(kind, root);
+        let spec = launch_in_environment(
+            &row,
+            &detected(),
+            vec![("HOME".into(), root.as_os_str().into())],
+            Some(TapInvocation::new(root, Some(&executable)).with_managed(&managed)),
+        )
+        .unwrap();
+        let index = spec
+            .argv
+            .iter()
+            .position(|argument| argument == "--settings")
+            .unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_str(spec.argv[index + 1].to_str().unwrap()).unwrap();
+        let status = value["statusLine"].as_object_mut().unwrap();
+        assert_eq!(status.remove("type"), Some(json!("command")));
+        assert!(
+            status
+                .remove("command")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains(" tap ")
+        );
+        assert_eq!(status, expected.as_object().unwrap());
+    }
+}
+
+#[test]
+fn agy_injection_stacks_with_builtin_only_without_custom_command_and_limits_settings_size() {
+    let temp = temp();
+    let root = temp.path();
+    let executable = tap_executable(&root.join("anyoned"));
+    fixture(&executable, b"");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let settings = root.join(".gemini/antigravity-cli/settings.json");
+    let row = session(AgentKind::Agy, root);
+    let inject = || {
+        let spec = launch_in_environment(
+            &row,
+            &detected(),
+            vec![("HOME".into(), root.as_os_str().into())],
+            Some(TapInvocation::new(root, Some(&executable))),
+        )
+        .unwrap();
+        let index = spec
+            .argv
+            .iter()
+            .position(|argument| argument == "--settings")
+            .unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(spec.argv[index + 1].to_str().unwrap()).unwrap();
+        settings["statusLine"].clone()
+    };
+    assert_eq!(inject()["stack_with_default"], true);
+    fixture(
+        &settings,
+        r#"{"statusLine":{"padding":2,"stack_with_default":false}}"#,
+    );
+    assert_eq!(inject()["stack_with_default"], true);
+    fixture(
+        &settings,
+        r#"{"statusLine":{"padding":2,"command":"echo custom"}}"#,
+    );
+    assert!(inject().get("stack_with_default").is_none());
+    assert_eq!(inject()["padding"], 2);
+
+    let mut large = fs::read(&settings).unwrap();
+    large.resize(1024 * 1024, b' ');
+    fs::write(&settings, &large).unwrap();
+    assert_eq!(inject()["padding"], 2);
+    large.push(b' ');
+    fs::write(&settings, large).unwrap();
+    let oversized = inject();
+    assert!(oversized.get("padding").is_none());
+    assert_eq!(oversized["stack_with_default"], true);
 }
 
 #[test]
@@ -210,6 +508,22 @@ fn reserved_env_is_not_overridden_and_bad_snapshots_do_not_leak() {
     let error = launch(&record, &detected(), &home).err().unwrap();
     assert_eq!(error, LaunchError::InvalidSnapshot);
     assert!(!error.to_string().contains("fixture-secret"));
+}
+
+#[test]
+fn tap_recursion_guard_never_reaches_top_level_session_environment() {
+    let temp = temp();
+    let mut record = session(AgentKind::Claude, temp.path());
+    record.launch.extra_env_json = r#"{"ANYONE_TAP_ACTIVE":"","KEEP":"profile"}"#.into();
+    let spec = launch_in_environment(
+        &record,
+        &detected(),
+        vec![("ANYONE_TAP_ACTIVE".into(), "1".into())],
+        None,
+    )
+    .unwrap();
+    assert_eq!(spec.env, [("KEEP".into(), "profile".into())]);
+    assert_eq!(spec.ignored_env, ["ANYONE_TAP_ACTIVE"]);
 }
 
 #[test]
@@ -410,7 +724,8 @@ fn recovery_uses_vendor_directories_from_the_effective_environment() {
     ));
     fixture(&expected, "previous session\n");
     let variables = vec![("HOME".into(), home.into_os_string())];
-    let recovery = recover_in_environment(&record, &detected(), variables.clone(), None).unwrap();
+    let recovery =
+        recover_in_environment(&record, &detected(), variables.clone(), None, None).unwrap();
     assert_eq!(recovery.mode, RecoveryMode::Resume);
     assert!(
         recovery
@@ -450,11 +765,11 @@ fn bound_history_blocks_recovery_into_a_different_vendor_directory() {
         record.vendor_data_dir = Some(directory);
         record.transcript_path = Some(path.to_str().unwrap().into());
         assert_eq!(
-            recover_in_environment(&record, &detected(), variables("current"), None).err(),
+            recover_in_environment(&record, &detected(), variables("current"), None, None).err(),
             Some(LaunchError::TranscriptDirectoryConflict)
         );
         assert_eq!(
-            recover_in_environment(&record, &detected(), variables("original"), None)
+            recover_in_environment(&record, &detected(), variables("original"), None, None)
                 .unwrap()
                 .mode,
             RecoveryMode::Resume,

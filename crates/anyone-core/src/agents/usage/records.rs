@@ -1,6 +1,8 @@
 use super::{AgentKind, Tokens};
 use crate::agents::lines::find_byte;
+use crate::store::quotas::{Observation, Window, Windows, seconds_to_ms};
 use serde::{Deserialize, de::IgnoredAny};
+use std::sync::Once;
 
 pub(super) enum Record {
     ClaudeStart {
@@ -29,14 +31,16 @@ pub(super) enum Record {
     },
     CodexCount {
         at: Option<i64>,
-        last: Tokens,
-        total: Tokens,
+        count: Option<(Tokens, Tokens)>,
+        quotas: Windows,
     },
     PiResponse {
         id: Option<String>,
         model: Option<String>,
+        at: Option<i64>,
         usage: Option<Tokens>,
         duration: Option<i64>,
+        cost_usd: Option<f64>,
     },
     AgyStep {
         index: u64,
@@ -173,12 +177,60 @@ struct CodexPayload {
     info: Option<CodexCount>,
     usage: Option<CodexTokens>,
     thread_token_usage: Option<CodexTokens>,
+    rate_limits: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct CodexCount {
     total_token_usage: CodexTokens,
     last_token_usage: CodexTokens,
+}
+
+#[derive(Deserialize)]
+struct CodexWindow {
+    used_percent: f64,
+    window_minutes: Option<u64>,
+    resets_at: Option<i64>,
+}
+
+fn codex_quotas(limits: Option<serde_json::Value>, at: Option<i64>) -> Windows {
+    let mut quotas = Windows::default();
+    let (Some(serde_json::Value::Object(mut limits)), Some(at)) = (limits, at) else {
+        return quotas;
+    };
+    if limits
+        .get("limit_id")
+        .is_some_and(|id| !id.is_null() && id.as_str() != Some("codex"))
+    {
+        static LOG_POOL: Once = Once::new();
+        LOG_POOL.call_once(|| eprintln!("anyone: ignoring a non-default Codex quota pool"));
+        return quotas;
+    }
+    for name in ["primary", "secondary"] {
+        let Some(window) = limits
+            .remove(name)
+            .and_then(|value| serde_json::from_value::<CodexWindow>(value).ok())
+        else {
+            continue;
+        };
+        let key = match window.window_minutes {
+            Some(300) => Window::FiveHours,
+            Some(10080) => Window::SevenDays,
+            _ => {
+                static LOG: Once = Once::new();
+                LOG.call_once(|| eprintln!("anyone: ignoring an unrecognized Codex quota window"));
+                continue;
+            }
+        };
+        if window.used_percent >= 0.0 && quotas[key as usize].is_none() {
+            quotas[key as usize] = Some(Observation {
+                used_percent: window.used_percent,
+                resets_at_ms: window.resets_at.and_then(seconds_to_ms),
+                observed_at_ms: at,
+            });
+        }
+    }
+    quotas
 }
 
 #[derive(Default, Deserialize)]
@@ -240,15 +292,16 @@ fn codex(line: &[u8]) -> Option<Record> {
             total: payload.thread_token_usage.map(CodexTokens::normalized),
         }),
         ("event_msg", Some("token_count")) => {
-            let count = payload.info?;
-            let last = count.last_token_usage.normalized();
-            if last.is_empty() {
-                return Some(input(None));
-            }
+            let at = timestamp(row.timestamp.as_deref());
             Some(Record::CodexCount {
-                at: timestamp(row.timestamp.as_deref()),
-                last,
-                total: count.total_token_usage.normalized(),
+                at,
+                count: payload.info.map(|count| {
+                    (
+                        count.last_token_usage.normalized(),
+                        count.total_token_usage.normalized(),
+                    )
+                }),
+                quotas: codex_quotas(payload.rate_limits, at),
             })
         }
         _ => None,
@@ -282,6 +335,7 @@ struct PiUsage {
     cache_write: u64,
     output: u64,
     reasoning: u64,
+    cost: Option<serde_json::Value>,
 }
 
 fn pi(line: &[u8]) -> Option<Record> {
@@ -293,12 +347,17 @@ fn pi(line: &[u8]) -> Option<Record> {
     if row.kind != "message" || msg.role != "assistant" {
         return None;
     }
+    let at = timestamp(row.timestamp.as_deref());
     Some(Record::PiResponse {
         id: identifier(msg.response_id),
         model: identifier(msg.model),
-        duration: msg
-            .duration_ms
-            .or_else(|| timestamp(row.timestamp.as_deref())?.checked_sub(msg.timestamp?)),
+        at: at.or(msg.timestamp),
+        duration: msg.duration_ms.or_else(|| at?.checked_sub(msg.timestamp?)),
+        cost_usd: msg
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.cost.as_ref()?.get("total")?.as_f64())
+            .filter(|value| *value >= 0.0),
         usage: msg
             .usage
             .map(|u| Tokens::new(u.input, u.cache_read, u.cache_write, u.output, u.reasoning)),
@@ -350,7 +409,7 @@ fn agy(line: &[u8]) -> Option<Record> {
 }
 
 // The vendors write ISO 8601 timestamps, with UTC or an explicit offset.
-fn timestamp(text: Option<&str>) -> Option<i64> {
+pub(super) fn timestamp(text: Option<&str>) -> Option<i64> {
     let text = text?;
     let bytes = text.as_bytes();
     if bytes.len() < 20 || [bytes[4], bytes[7], bytes[10], bytes[13], bytes[16]] != *b"--T::" {

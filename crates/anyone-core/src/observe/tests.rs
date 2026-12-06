@@ -120,6 +120,65 @@ fn parses_darwin_arguments_without_copying_the_environment() {
 }
 
 #[test]
+fn discovers_node_after_it_rewrites_argv_to_pi() {
+    use crate::{agents::AgentKind, io::test_support::eventually};
+    use processes::{InvocationArgs, Source, Stdout};
+
+    let temp = tempfile::Builder::new()
+        .prefix("obs")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let output = dir.join("stdout");
+    let child = match Command::new("node")
+        .args([
+            "-e",
+            "process.title=\"pi\"; setTimeout(()=>{},5000)",
+            "--",
+            "-p",
+            "x",
+        ])
+        .current_dir(&dir)
+        .env_clear()
+        .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
+        .stdin(Stdio::null())
+        .stdout(File::create(&output).unwrap())
+        .spawn()
+    {
+        Ok(child) => Sleeper(child),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("skipping rewritten title test: node was not found on PATH");
+            return;
+        }
+        Err(error) => panic!("could not start node: {error}"),
+    };
+    let pid = child.0.id() as i32;
+    eventually(|| {
+        arguments(pid).is_ok_and(|args| {
+            args.is_some_and(|args| {
+                args.len() > 1 && args[0] == "pi" && args[1..].iter().all(|arg| arg.is_empty())
+            })
+        })
+    });
+    let session = crate::io::new_uuid().unwrap();
+    let (owner, candidate) = InvocationArgs::new()
+        .unwrap()
+        .read(pid, Source::Descendant(session))
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner, session);
+    assert_eq!(candidate.details.agent, AgentKind::Pi);
+    assert!(candidate.details.model.is_none());
+    assert!(candidate.details.effort.is_none());
+    assert!(candidate.details.output.is_none());
+    assert_eq!(candidate.details.cwd, Some(dir));
+    let Some(Stdout::NonTerminal(Some(stdout))) = candidate.stdout else {
+        panic!("rewritten title discovery must retain the sampled stdout file");
+    };
+    assert_eq!(stdout.path, output);
+}
+
+#[test]
 fn session_environment_scan_matches_only_the_exact_marker() {
     let uuid = b"99a48fb0-903d-4f14-878e-201481a3b977";
     let text = std::str::from_utf8(uuid).unwrap();

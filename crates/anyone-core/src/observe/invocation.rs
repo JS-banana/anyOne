@@ -379,10 +379,20 @@ fn has_one_shot_marker(agent: AgentKind, mut args: &[&OsStr]) -> bool {
     false
 }
 
-pub(super) fn parse<'a>(args: &[&'a OsStr], executable: &Path) -> Option<Invocation<'a>> {
+pub(super) fn parse<'a>(
+    args: &[&'a OsStr],
+    executable: &Path,
+    nonterminal_stdout: impl FnOnce() -> bool,
+) -> Option<Invocation<'a>> {
     let (first, rest) = args.split_first()?;
-    let first = Path::new(first);
-    let args = match first.file_name()?.to_str()? {
+    let first = Path::new(first).file_name()?.to_str()?;
+    if let Some(agent) = AgentKind::parse(first).filter(|&agent| agent != AgentKind::Shell)
+        && !rest.is_empty()
+        && rest.iter().all(|arg| arg.is_empty())
+    {
+        return nonterminal_stdout().then(|| extract(agent, &[]));
+    }
+    let args = match first {
         "env" => env_command(rest)?,
         "node" | "bun" | "sh" | "bash" | "zsh" => rest,
         _ => args,
@@ -464,7 +474,29 @@ fn extract<'arg>(agent: AgentKind, mut args: &[&'arg OsStr]) -> Invocation<'arg>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{parse as parse_with_stdout, *};
+
+    fn parse<'a>(args: &[&'a OsStr], executable: &Path) -> Option<Invocation<'a>> {
+        parse_with_stdout(args, executable, || {
+            panic!("ordinary argv must not probe stdout")
+        })
+    }
+
+    #[test]
+    fn rewritten_title_requires_nonterminal_stdout_and_multiple_arguments() {
+        let node = Path::new("/usr/local/bin/node");
+        let argv = ["pi", "", "", ""].map(OsStr::new);
+        let invocation = parse_with_stdout(&argv, node, || true).unwrap();
+        assert_eq!(invocation.agent, AgentKind::Pi);
+        assert!(invocation.model.is_none());
+        assert!(invocation.effort.is_none());
+        assert!(invocation.cd.is_none());
+        assert!(invocation.output.is_none());
+        assert!(parse_with_stdout(&argv, node, || false).is_none());
+        assert!(parse(&argv[..1], node).is_none());
+        assert!(parse(&["shell", ""].map(OsStr::new), node).is_none());
+        assert!(parse(&["node", "pi", ""].map(OsStr::new), node).is_none());
+    }
 
     #[test]
     fn prompt_and_opaque_option_values_never_become_metadata() {

@@ -3,12 +3,16 @@
 
 mod identity;
 pub(crate) mod lines;
+#[path = "../../anyone/src/settings.rs"]
+mod settings;
+mod tap;
 #[cfg(test)]
 mod tests;
 mod title;
 pub(crate) mod usage;
 pub use identity::{VendorSession, probe_vendor_session, scan_vendor_session};
 pub(crate) use identity::{probe_vendor_in_directory, same_cwd, scan_vendor_in_directory};
+pub(crate) use tap::{TapInvocation, tap_executable};
 pub use title::TitleScan;
 pub(crate) use title::cleaned_title;
 
@@ -249,6 +253,7 @@ pub fn launch(
         session,
         detection,
         env::launch_environment(anyone_home, &session.id),
+        None,
     )
 }
 
@@ -256,6 +261,7 @@ pub(crate) fn launch_in_environment(
     session: &Session,
     detection: &env::Detection,
     variables: Vec<(OsString, OsString)>,
+    tap: Option<TapInvocation<'_>>,
 ) -> Result<LaunchSpec, LaunchError> {
     let kind = AgentKind::parse(&session.agent_kind).ok_or(LaunchError::UnknownAgent)?;
     build(
@@ -264,6 +270,7 @@ pub(crate) fn launch_in_environment(
         detection,
         merge_environment(session, variables)?,
         None,
+        tap,
     )
 }
 
@@ -280,6 +287,7 @@ pub fn recover(
         detection,
         env::launch_environment(anyone_home, &session.id),
         Some(dirs),
+        None,
     )
 }
 
@@ -288,6 +296,7 @@ pub(crate) fn recover_in_environment(
     detection: &env::Detection,
     variables: Vec<(OsString, OsString)>,
     dirs: Option<&DataDirectories>,
+    tap: Option<TapInvocation<'_>>,
 ) -> Result<RecoverySpec, LaunchError> {
     let kind = AgentKind::parse(&session.agent_kind).ok_or(LaunchError::UnknownAgent)?;
     if !Path::new(&session.cwd).is_dir() {
@@ -303,7 +312,7 @@ pub(crate) fn recover_in_environment(
         Ok(_) => RecoveryMode::Resume,
         Err(reason) => RecoveryMode::New(reason),
     };
-    let launch = build(session, kind, detection, environment, target.ok())?;
+    let launch = build(session, kind, detection, environment, target.ok(), tap)?;
     Ok(RecoverySpec { mode, launch })
 }
 
@@ -389,6 +398,7 @@ fn build(
     detection: &env::Detection,
     (env, ignored_env): Environment,
     resume: Option<&str>,
+    tap: Option<TapInvocation<'_>>,
 ) -> Result<LaunchSpec, LaunchError> {
     let executable = if kind == AgentKind::Shell {
         env.iter()
@@ -417,6 +427,9 @@ fn build(
     let mut argv = vec![executable.as_os_str().to_owned()];
     if kind == AgentKind::Shell {
         argv.push("-l".into());
+        if let Some(tap) = tap {
+            tap.add_settings(&mut argv, kind, &[], &env, Path::new(&session.cwd));
+        }
     } else {
         if kind == AgentKind::Codex && resume.is_some() {
             argv.push("resume".into());
@@ -458,6 +471,9 @@ fn build(
         }
         let extra_args: Vec<String> = serde_json::from_str(&session.launch.extra_args_json)
             .map_err(|_| LaunchError::InvalidSnapshot)?;
+        if let Some(tap) = tap {
+            tap.add_settings(&mut argv, kind, &extra_args, &env, Path::new(&session.cwd));
+        }
         argv.extend(extra_args.into_iter().map(OsString::from));
         match (kind, resume) {
             (AgentKind::Claude, Some(id)) => argv.extend(["--resume".into(), id.into()]),
@@ -488,10 +504,12 @@ fn merge_environment(
     let (ignored_env, applied): (Vec<_>, Vec<_>) = extra_env.into_iter().partition(|(key, _)| {
         matches!(
             key.as_str(),
-            "ANYONE_SESSION_ID" | "TERM" | "COLORTERM" | "TERM_PROGRAM"
+            env::TAP_ACTIVE | "ANYONE_SESSION_ID" | "TERM" | "COLORTERM" | "TERM_PROGRAM"
         )
     });
-    env.retain(|(key, _)| !applied.iter().any(|(name, _)| key == name.as_str()));
+    env.retain(|(key, _)| {
+        key != env::TAP_ACTIVE && !applied.iter().any(|(name, _)| key == name.as_str())
+    });
     env.extend(
         applied
             .into_iter()

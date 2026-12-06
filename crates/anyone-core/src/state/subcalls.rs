@@ -2,8 +2,8 @@ use super::*;
 use crate::{
     agents::AgentKind,
     observe::processes::{
-        Descriptors, Details, Fingerprint, InvocationArgs, Liveness, OutputFile, Process,
-        ProcessTable, Source, cpu_ns,
+        Candidate, Descriptors, Details, Fingerprint, InvocationArgs, Liveness, OutputFile,
+        Process, ProcessTable, Source, Stdout, cpu_ns,
     },
 };
 use liveness::Tracking;
@@ -133,12 +133,16 @@ impl Call {
 
     fn log_source(&self, stream: SubcallStream) -> Option<LogSource<'_>> {
         match stream {
-            SubcallStream::Stdout => self.stdout.as_ref().map(LogSource::Descriptor),
             SubcallStream::Stderr => self.stderr.as_ref().map(LogSource::Descriptor),
-            SubcallStream::Result if self.details.agent == AgentKind::Codex => {
-                self.details.output.as_deref().map(LogSource::Explicit)
+            SubcallStream::Result
+                if self.details.agent == AgentKind::Codex
+                    && let Some(path) = self.details.output.as_deref() =>
+            {
+                Some(LogSource::Explicit(path))
             }
-            SubcallStream::Result => self.stdout.as_ref().map(LogSource::Descriptor),
+            SubcallStream::Stdout | SubcallStream::Result => {
+                self.stdout.as_ref().map(LogSource::Descriptor)
+            }
         }
     }
 
@@ -151,9 +155,15 @@ impl Call {
         Ok(source.matches(stamp).then_some(stamp))
     }
 
-    fn sample(&mut self, now: Instant, wall_ms: i64, idle: Duration) -> bool {
+    fn sample(
+        &mut self,
+        now: Instant,
+        wall_ms: i64,
+        idle: Duration,
+        stdout: Option<Stdout>,
+    ) -> bool {
         let pid = self.process.pid;
-        let fds = Descriptors::read(pid);
+        let fds = Descriptors::read(pid, stdout);
         let cpu = cpu_ns(pid);
         if !self.process.is_current() {
             return false;
@@ -222,7 +232,11 @@ impl Call {
         .into_iter()
         .enumerate()
         {
-            let stamp = match self.log_source(stream).map(Self::output_stamp).transpose() {
+            // A Result backed by stdout was already sampled above.
+            let source = self.log_source(stream).filter(|source| {
+                stream != SubcallStream::Result || matches!(source, LogSource::Explicit(_))
+            });
+            let stamp = match source.map(Self::output_stamp).transpose() {
                 Ok(stamp) => stamp.flatten(),
                 Err(error)
                     if matches!(
@@ -273,8 +287,9 @@ impl Call {
     }
 
     fn no_final_output(&self) -> bool {
-        self.log_source(SubcallStream::Result).is_none_or(|source| {
-            match Self::output_stamp(source) {
+        // A non-file stdout can still have carried the final answer.
+        self.log_source(SubcallStream::Result)
+            .is_some_and(|source| match Self::output_stamp(source) {
                 Ok(Some(stamp)) => stamp.len == 0,
                 // A replacement's size says nothing about the former stdout.
                 Ok(None) => matches!(source, LogSource::Descriptor(file) if file.len == 0),
@@ -282,8 +297,7 @@ impl Call {
                     err.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
                 ),
-            }
-        })
+            })
     }
 
     fn snapshot(&mut self, now: Instant) -> SubcallSnapshot {
@@ -468,7 +482,7 @@ impl Observer {
                 call.finish(now, end);
                 changed = true;
             } else if status == Liveness::Alive {
-                changed |= call.sample(now, wall_ms, self.retention.idle);
+                changed |= call.sample(now, wall_ms, self.retention.idle, None);
             } else if call.warning == SubcallWarning::WaitingStdin {
                 call.warning = SubcallWarning::None;
                 changed = true;
@@ -481,7 +495,7 @@ impl Observer {
         &mut self,
         table: &ProcessTable,
         roots: &Roots,
-        mut read: impl FnMut(i32, Source<'_>) -> std::io::Result<Option<(Uuid, Details)>>,
+        mut read: impl FnMut(i32, Source<'_>) -> std::io::Result<Option<(Uuid, Candidate)>>,
         now: Instant,
         wall_ms: i64,
     ) -> bool {
@@ -536,12 +550,12 @@ impl Observer {
                     continue;
                 }
                 match read(pid, Source::Descendant(uuid)) {
-                    Ok(Some((_, details))) => {
+                    Ok(Some((_, candidate))) => {
                         if let Some(ancestors) =
                             table.verified_ancestry(child, root, MAX_DEPTH, Process::read)
                         {
                             changed |= self.remove_nested(table, child);
-                            changed |= self.insert(uuid, child, details, ancestors, now, wall_ms);
+                            changed |= self.insert(uuid, child, candidate, ancestors, now, wall_ms);
                         }
                     }
                     Ok(None) if depth + 1 < MAX_DEPTH => stack.push((uuid, root, child, depth + 1)),
@@ -564,12 +578,12 @@ impl Observer {
             for pid in candidates.take(MAX_ORPHANS) {
                 let child = table.processes[&pid].fingerprint;
                 if !self.suppressed.contains(&child)
-                    && let Ok(Some((uuid, details))) = read(pid, Source::Orphan(&sessions))
+                    && let Ok(Some((uuid, candidate))) = read(pid, Source::Orphan(&sessions))
                     && Process::read(pid)
                         .is_some_and(|p| p.fingerprint == child && p.orphan_candidate)
                 {
                     changed |= self.remove_nested(table, child);
-                    changed |= self.insert(uuid, child, details, Vec::new(), now, wall_ms);
+                    changed |= self.insert(uuid, child, candidate, Vec::new(), now, wall_ms);
                 }
             }
         }
@@ -607,7 +621,7 @@ impl Observer {
         &mut self,
         session: Uuid,
         process: Fingerprint,
-        details: Details,
+        candidate: Candidate,
         ancestors: Vec<Fingerprint>,
         now: Instant,
         wall_ms: i64,
@@ -630,8 +644,9 @@ impl Observer {
             }
         }
         self.next_id += 1;
+        let Candidate { details, stdout } = candidate;
         let mut call = Call::new(self.next_id, session, process, details, tracking, now);
-        call.sample(now, wall_ms, self.retention.idle);
+        call.sample(now, wall_ms, self.retention.idle, stdout);
         call.published_cpu.1 = call.cpu;
         self.calls.push(call);
         true

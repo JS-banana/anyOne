@@ -12,6 +12,7 @@ mod recovery;
 mod snapshot;
 mod status;
 mod subcalls;
+mod tap;
 #[cfg(test)]
 mod tests;
 mod transcripts;
@@ -29,7 +30,8 @@ pub use anyoned::protocol::{Size, Uuid};
 use commands::Action;
 use model::State;
 pub use snapshot::{
-    ProfileSnapshot, ProjectGitSnapshot, ProjectSnapshot, SessionSnapshot, WorkspaceSnapshot,
+    ProfileSnapshot, ProjectGitSnapshot, ProjectSnapshot, QuotaSnapshot, SessionSnapshot,
+    WorkspaceSnapshot,
 };
 pub use status::{Lifecycle, WaitingKind};
 use std::{
@@ -242,6 +244,7 @@ impl Workspace {
         hydrate: Option<Box<Hydrate>>,
     ) -> Result<Self, Error> {
         let events: Arc<Events> = Arc::new(events);
+        let tap_executable = anyoned_path.as_deref().map(crate::agents::tap_executable);
         let mailbox = Arc::<Mailbox>::default();
         let (ready, started) = mpsc::sync_channel(1);
         let worker = Arc::clone(&mailbox);
@@ -302,6 +305,7 @@ impl Workspace {
                         home,
                         events,
                     );
+                    state.tap_executable = tap_executable;
                     state.run(hydrate);
                 }
                 drop(end);

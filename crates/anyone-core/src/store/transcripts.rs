@@ -1,4 +1,8 @@
-use super::{Error, Store, require_record};
+use super::{
+    Error, Session, Store,
+    quotas::{self, Quotas},
+    require_record,
+};
 use crate::agents::{lines::Position, usage::Tokens};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use std::collections::{BTreeMap, HashMap};
@@ -7,6 +11,8 @@ pub(crate) struct SavedCursor {
     pub position: Position,
     pub tokens: Tokens,
     pub dedupe_key: Option<String>,
+    pub cost_usd: Option<f64>,
+    pub cost_scanned: bool,
 }
 
 pub(crate) struct CursorWrite<'a> {
@@ -14,6 +20,7 @@ pub(crate) struct CursorWrite<'a> {
     pub position: Position,
     pub tokens: Tokens,
     pub dedupe_key: Option<String>,
+    pub cost_usd: Option<f64>,
 }
 
 pub(super) fn load(
@@ -22,7 +29,7 @@ pub(super) fn load(
     let mut saved = HashMap::<String, BTreeMap<_, _>>::new();
     let mut query = tx.prepare(
         "SELECT session_id, path, dev, inode, offset, dedupe_key, input, cache_read,
-                cache_write, output, reasoning
+                cache_write, output, reasoning, transcript_cursors.cost_usd, cost_scanned
          FROM transcript_cursors JOIN sessions ON sessions.id = session_id
          WHERE archived_at IS NULL",
     )?;
@@ -39,6 +46,8 @@ pub(super) fn load(
                 },
                 dedupe_key: row.get(5)?,
                 tokens: read_tokens(row, 6)?,
+                cost_usd: row.get(11)?,
+                cost_scanned: row.get(12)?,
             },
         );
     }
@@ -94,7 +103,7 @@ pub(super) fn retire_for_spawn(tx: &Transaction<'_>, id: &str) -> Result<Option<
     // existing Claude subagent must not contribute its old lines a second time.
     tx.execute(
         "UPDATE transcript_cursors SET input = 0, cache_read = 0, cache_write = 0,
-            output = 0, reasoning = 0 WHERE session_id = ?1",
+            output = 0, reasoning = 0, cost_usd = NULL, cost_scanned = 1 WHERE session_id = ?1",
         [id],
     )?;
     Ok(Some(total))
@@ -103,33 +112,46 @@ pub(super) fn retire_for_spawn(tx: &Transaction<'_>, id: &str) -> Result<Option<
 impl Store {
     pub(crate) fn save_transcripts<'a>(
         &mut self,
-        session: &str,
-        model: Option<&str>,
-        context: Option<u64>,
+        session: &Session,
         title: Option<&str>,
         cursors: impl IntoIterator<Item = CursorWrite<'a>>,
+        quotas: &Quotas,
     ) -> Result<(), Error> {
         let tx = self.conn.transaction()?;
         require_record(tx.execute(
             "UPDATE sessions SET observed_model = ?2, context_tokens = ?3,
-                title = CASE WHEN title_is_manual THEN title ELSE COALESCE(title, ?4) END
+                title = CASE WHEN title_is_manual THEN title ELSE COALESCE(title, ?4) END,
+                cost_usd = ?5, observed_effort = ?6, tap_observed_at = ?7,
+                observed_model_at_ms = ?8, tap_model = ?9, tap_model_at_ms = ?10
              WHERE id = ?1",
-            params![session, model, context.map(|value| value as i64), title],
+            params![
+                session.id,
+                session.observed_model,
+                session.context_tokens.map(|value| value as i64),
+                title,
+                session.cost_usd,
+                session.observed_effort,
+                session.tap_observed_at,
+                session.observed_model_at_ms,
+                session.tap_model,
+                session.tap_model_at_ms
+            ],
         )?)?;
         {
             let mut cursor = tx.prepare(
                 "INSERT INTO transcript_cursors
-                   (session_id, path, dev, inode, offset, dedupe_key, input, cache_read, cache_write, output, reasoning)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                   (session_id, path, dev, inode, offset, dedupe_key, input, cache_read, cache_write, output, reasoning, cost_usd, cost_scanned)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
                  ON CONFLICT (session_id, path) DO UPDATE SET
                     dev = excluded.dev, inode = excluded.inode, offset = excluded.offset,
                     dedupe_key = excluded.dedupe_key, input = excluded.input, cache_read = excluded.cache_read,
-                    cache_write = excluded.cache_write, output = excluded.output, reasoning = excluded.reasoning",
+                    cache_write = excluded.cache_write, output = excluded.output, reasoning = excluded.reasoning,
+                    cost_usd = excluded.cost_usd, cost_scanned = 1",
             )?;
             for file in cursors {
                 let t = file.tokens;
                 cursor.execute(params![
-                    session,
+                    session.id,
                     file.path,
                     file.position.dev as i64,
                     file.position.inode as i64,
@@ -139,10 +161,12 @@ impl Store {
                     t.cache_read as i64,
                     t.cache_write as i64,
                     t.output as i64,
-                    t.reasoning as i64
+                    t.reasoning as i64,
+                    file.cost_usd
                 ])?;
             }
         }
+        quotas::save(&tx, quotas)?;
         tx.commit()?;
         Ok(())
     }

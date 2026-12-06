@@ -188,7 +188,7 @@ impl InvocationArgs {
         argument_buffer().map(Self)
     }
 
-    pub fn read(&mut self, pid: i32, source: Source<'_>) -> io::Result<Option<(Uuid, Details)>> {
+    pub fn read(&mut self, pid: i32, source: Source<'_>) -> io::Result<Option<(Uuid, Candidate)>> {
         let bytes = process_strings(pid, &mut self.0)?.ok_or(io::ErrorKind::NotFound)?;
         let (executable, count, mut strings) =
             command_strings(bytes).ok_or(io::ErrorKind::InvalidData)?;
@@ -219,8 +219,12 @@ impl InvocationArgs {
                 uuid
             }
         };
-        let Some(parsed) = invocation::parse(&args, Path::new(OsStr::from_bytes(executable)))
-        else {
+        let mut stdout = None;
+        let executable = Path::new(OsStr::from_bytes(executable));
+        let Some(parsed) = invocation::parse(&args, executable, || {
+            stdout = Stdout::read(pid);
+            matches!(stdout, Some(Stdout::NonTerminal(_)))
+        }) else {
             return Ok(None);
         };
         let process_cwd = cwd(pid).ok().flatten();
@@ -237,15 +241,24 @@ impl InvocationArgs {
         };
         Ok(Some((
             uuid,
-            Details {
-                agent: parsed.agent,
-                model: parsed.model.map(str::to_owned),
-                effort: parsed.effort.map(str::to_owned),
-                cwd,
-                output: parsed.output.and_then(absolute),
+            Candidate {
+                details: Details {
+                    agent: parsed.agent,
+                    model: parsed.model.map(str::to_owned),
+                    effort: parsed.effort.map(str::to_owned),
+                    cwd,
+                    output: parsed.output.and_then(absolute),
+                },
+                stdout,
             },
         )))
     }
+}
+
+pub(crate) struct Candidate {
+    pub details: Details,
+    // Reuse the fd 1 observation made during rewritten-title discovery.
+    pub stdout: Option<Stdout>,
 }
 
 pub(crate) struct Details {
@@ -283,26 +296,59 @@ pub(crate) struct OutputFile {
 }
 
 impl Descriptors {
-    pub fn read(pid: i32) -> Self {
-        let regular = |fd| {
-            let vnode = vnode_fd(pid, fd).ok()??;
-            let stat = &vnode.vip_vi.vi_stat;
-            if stat.vst_mode & libc::S_IFMT != libc::S_IFREG {
-                return None;
-            }
-            Some(OutputFile {
-                path: vnode_path(&vnode)?,
-                device: u64::from(stat.vst_dev),
-                inode: stat.vst_ino,
-                len: stat.vst_size.try_into().ok()?,
-            })
-        };
+    pub fn read(pid: i32, stdout: Option<Stdout>) -> Self {
         Self {
             stdin: stdin_kind(pid),
-            stdout: regular(1),
-            stderr: regular(2),
+            stdout: match stdout.or_else(|| Stdout::read(pid)) {
+                Some(Stdout::NonTerminal(file)) => file,
+                _ => None,
+            },
+            stderr: vnode_fd(pid, 2)
+                .ok()
+                .flatten()
+                .as_ref()
+                .and_then(regular_output),
         }
     }
+}
+
+pub(crate) enum Stdout {
+    Terminal,
+    NonTerminal(Option<OutputFile>),
+}
+
+impl Stdout {
+    fn read(pid: i32) -> Option<Self> {
+        let vnode = match vnode_fd(pid, 1) {
+            // Darwin reports EBADF both for non-vnodes (such as pipes)
+            // and for closed descriptors.
+            Err(error) if error.raw_os_error() == Some(libc::EBADF) => {
+                return Some(Self::NonTerminal(None));
+            }
+            result => result.ok()??,
+        };
+        if vnode.vip_vi.vi_stat.vst_mode & libc::S_IFMT == libc::S_IFCHR {
+            let path = vnode_path(&vnode)?;
+            let path = path.as_os_str().as_encoded_bytes();
+            if path.starts_with(b"/dev/tty") || path.starts_with(b"/dev/pty") {
+                return Some(Self::Terminal);
+            }
+        }
+        Some(Self::NonTerminal(regular_output(&vnode)))
+    }
+}
+
+fn regular_output(vnode: &libc::vnode_info_path) -> Option<OutputFile> {
+    let stat = &vnode.vip_vi.vi_stat;
+    if stat.vst_mode & libc::S_IFMT != libc::S_IFREG {
+        return None;
+    }
+    Some(OutputFile {
+        path: vnode_path(vnode)?,
+        device: u64::from(stat.vst_dev),
+        inode: stat.vst_ino,
+        len: stat.vst_size.try_into().ok()?,
+    })
 }
 
 // Darwin sys/proc_info.h: proc_fileinfo followed by pipe_info.

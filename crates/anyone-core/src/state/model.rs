@@ -105,10 +105,12 @@ pub(super) struct State {
     pub runtime: Arc<Runtime>,
     pub mailbox: Arc<Mailbox>,
     pub home: PathBuf,
+    pub tap_executable: Option<PathBuf>,
     pub events: Arc<Events>,
     pub projects: Vec<store::Project>,
     pub profiles: Vec<store::LaunchProfile>,
     pub sessions: Vec<Session>,
+    pub quotas: store::quotas::Quotas,
     pub focused: Option<Uuid>,
     pub app_active: bool,
     pub foreground: Vec<(Instant, Option<Uuid>)>,
@@ -142,11 +144,12 @@ impl State {
         events: Arc<Events>,
     ) -> Self {
         let hydrated = env::cached_at(&home);
-        Self {
+        let state = Self {
             store,
             runtime,
             mailbox,
             home,
+            tap_executable: None,
             events,
             hydrated,
             environment_refresh: None,
@@ -168,6 +171,7 @@ impl State {
                     Some(session)
                 })
                 .collect(),
+            quotas: model.quotas,
             focused: None,
             app_active: false,
             foreground: Vec::new(),
@@ -185,7 +189,9 @@ impl State {
             push: Push::default(),
             transcript_turn: 0,
             transcript_resume: None,
-        }
+        };
+        super::tap::remove_orphans(&state.home, &state.sessions);
+        state
     }
 
     pub(super) fn start_hydration(&mut self, hydrate: Box<Hydrate>) {
@@ -519,12 +525,15 @@ impl State {
     }
 
     pub(super) fn archive(&mut self, index: usize) -> Result<(), Error> {
-        if self.sessions[index].transcripts.archive_pending() {
+        let session = &self.sessions[index];
+        if session.row.transcript_path.is_some() && session.transcripts.archive_pending() {
             return Ok(());
         }
+        self.read_session_tap(index);
         self.save_transcript(index, Instant::now())?;
         let s = &self.sessions[index];
         self.store.archive_session(&s.row.id, now()?)?;
+        super::tap::remove(&self.home, s.uuid);
         if let Some(id) = s.core_id {
             let _ = self.runtime.release(id);
         }

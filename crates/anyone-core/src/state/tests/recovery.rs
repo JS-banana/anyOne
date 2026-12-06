@@ -194,8 +194,12 @@ fn dormant_focus_starts_only_the_selected_uuid_with_saved_or_zero_round_argument
     let resume = dormant_record(&f, &f.project, 1, None, Some((vendor, &transcript)));
     let zero = dormant_record(&f, &f.project, 2, None, Some((vendor, &empty)));
     let missing = dormant_record(&f, &f.project.join("removed"), 1, None, None);
-    let mut client =
-        Client::open_with_daemon(&f.home, f.hydrate(None), Some(daemon.executable().into()));
+    // Exercise recovery without a tap even when Cargo built one alongside anyoned.
+    let daemon_dir = f.home.join("daemon-fixture");
+    fs::create_dir(&daemon_dir).unwrap();
+    let anyoned = daemon_dir.join("anyoned");
+    fs::copy(daemon.executable(), &anyoned).unwrap();
+    let mut client = Client::open_with_daemon(&f.home, f.hydrate(None), Some(anyoned));
     client.snapshot(|s| {
         s.sessions.len() == 3 && s.sessions.iter().all(|s| s.lifecycle == Lifecycle::Dormant)
     });
