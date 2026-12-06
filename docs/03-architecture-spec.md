@@ -317,6 +317,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 6. 转录文件按 `(inode, offset)` 增量读取，遇到超长行时跳过大字段。
 7. git 探测一律加 `--no-optional-locks`（否则会和 Agent 的提交争 `index.lock`）；按仓库冷却 3 秒，最多 2 个并发，2 秒超时，使用 utility QoS。**M3 不用 FSEvents**（05 D-23），改由事件触发：该项目下的会话一轮结束或退出、App 变为活跃、展开项目或打开改动列表、有会话运行中时每 30 秒；其余时候不采集。
 8. 后台线程使用 utility QoS；整个 App 不用 WebView。
+9. 顶栏的系统 CPU 与内存由核心在 `state` 线程上每 2 秒采样一次，只在主窗口可见时采（05 D-25）；倒计时按分钟刷新，只在顶栏有倒计时且窗口可见时运行。
 
 ### 8.2 预算【目标】
 
