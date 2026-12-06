@@ -16,12 +16,16 @@ struct UISnapshot: Sendable {
   }
 
   @MainActor func render() async throws {
-    let (version, terminal) = await onUtility {
+    let (version, terminal, telemetryTerminal) = await onUtility {
       let image = try? TerminalFixture.image(
-        Self.terminalBytes, grid: TerminalGrid(cols: 132, rows: 48), scale: Self.scale)
-      return (Core.version(), image)
+        Self.terminalBytes(heading: "Gemini 4 Neon (XHigh)"),
+        grid: TerminalGrid(cols: 132, rows: 48), scale: Self.scale)
+      let telemetryImage = try? TerminalFixture.image(
+        Self.terminalBytes(heading: "anyOne"), grid: TerminalGrid(cols: 132, rows: 48),
+        scale: Self.scale)
+      return (Core.version(), image, telemetryImage)
     }
-    guard let terminal else { throw Failure.terminal }
+    guard let terminal, let telemetryTerminal else { throw Failure.terminal }
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let populated = Self.example(at: now)
     guard let focused = populated.focused, let call = populated.subcallsBySession[focused]?.first
@@ -99,6 +103,7 @@ struct UISnapshot: Sendable {
     guard let changesPNG = main.snapshotChangesPNG(project: 1, list: changes) else {
       throw Failure.window
     }
+    let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let written = await onUtility {
       do {
         try mainPNG.write(to: output, options: .atomic)
@@ -108,12 +113,37 @@ struct UISnapshot: Sendable {
         try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
         try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
+        for (suffix, png) in telemetry {
+          try png.write(to: output(withSuffix: suffix), options: .atomic)
+        }
         return true
       } catch {
         return false
       }
     }
     if !written { throw Failure.write }
+  }
+
+  @MainActor private func telemetryPNGs(at now: Date, terminal: CGImage) throws -> [(String, Data)]
+  {
+    let full = MainWindow(size: size)
+    let narrow = MainWindow(size: NSSize(width: 900, height: size.height))
+    let sample = Self.example(at: now, telemetry: true)
+    let expired = Self.example(at: now, telemetry: true, expired: true)
+
+    return try [
+      ("telemetry-claude", full, sample, "claude", true),
+      ("telemetry-codex", full, sample, "codex", false),
+      ("telemetry-expired", full, expired, "claude", false),
+      ("telemetry-terminal", full, sample, "shell", false),
+      ("telemetry-narrow", narrow, sample, "claude", true),
+    ].map { suffix, window, snapshot, kind, installPreview in
+      window.showSnapshot(
+        snapshot, selected: snapshot.sessions.first { $0.agentKind == kind }?.id,
+        collapsed: [3], now: now, preview: installPreview ? SnapshotTerminal(image: terminal) : nil)
+      guard let png = window.snapshotPNG() else { throw Failure.window }
+      return (suffix, png)
+    }
   }
 
   private static let logWarning = "error: usage limit reached for this account"
@@ -127,18 +157,20 @@ struct UISnapshot: Sendable {
     }
     + ["[14:37:53] \(logWarning)", "[14:37:53] retry scheduled"]).joined(separator: "\n")
 
-  private static let terminalBytes = Data(
-    """
-    \u{1b}[38;5;111m◆  Gemini 4 Neon (XHigh)\u{1b}[0m
-    \u{1b}[2m   ~/projects/one-rust\u{1b}[0m
+  private static func terminalBytes(heading: String) -> Data {
+    Data(
+      """
+      \u{1b}[38;5;111m◆  \(heading)\u{1b}[0m
+      \u{1b}[2m   ~/projects/one-rust\u{1b}[0m
 
-    \u{1b}[38;5;111m›\u{1b}[0m 检查会话切换后的输入焦点
+      \u{1b}[38;5;111m›\u{1b}[0m 检查会话切换后的输入焦点
 
-    \u{1b}[38;5;150m●\u{1b}[0m 已确认终端视图复用同一个渲染器。
-      切换时，新会话在首帧就绪后接收输入。
+      \u{1b}[38;5;150m●\u{1b}[0m 已确认终端视图复用同一个渲染器。
+        切换时，新会话在首帧就绪后接收输入。
 
-    \u{1b}[38;5;111m›\u{1b}[0m \u{1b}[?25l
-    """.replacingOccurrences(of: "\n", with: "\r\n").utf8)
+      \u{1b}[38;5;111m›\u{1b}[0m \u{1b}[?25l
+      """.replacingOccurrences(of: "\n", with: "\r\n").utf8)
+  }
 
   private static var exampleChanges: WorkspaceGitChanges {
     let files: [WorkspaceGitChanges.File] = [
@@ -162,7 +194,7 @@ struct UISnapshot: Sendable {
   }
 
   private static func example(
-    at now: Date, mixed: Bool = false,
+    at now: Date, mixed: Bool = false, telemetry: Bool = false, expired: Bool = false,
     git: WorkspaceGitSummary = .init(
       state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
   ) -> WorkspaceSnapshot {
@@ -188,7 +220,7 @@ struct UISnapshot: Sendable {
         recoveryConfirmation: recoveryConfirmation, visible: false, displaced: false,
         createdAt: now.addingTimeInterval(-3 * 86_400), lastActiveAt: now.addingTimeInterval(-age))
     }
-    let sessions = [
+    var sessions = [
       session(0, "claude", nil, AnyoneStarting.rawValue, age: 4),
       session(
         0, "agy", "检查会话切换后的输入焦点", AnyoneRunning.rawValue, age: 185,
@@ -207,6 +239,18 @@ struct UISnapshot: Sendable {
       session(1, "codex", "检查渲染夹具", AnyoneClosing.rawValue, age: 25, model: "gpt-6.2-sol"),
       session(2, "shell", "终端", AnyoneReady.rawValue, age: 600),
     ]
+    if telemetry {
+      sessions[0].usage = .init(
+        observedModel: "claude-opus-4-8", observedEffort: "xhigh",
+        tokens: .init(
+          input: 123_000, cacheRead: 612_000, cacheWrite: 57_000, output: 37_000,
+          reasoning: 14_000, context: 123_000),
+        outputTokensPerSecond: 94.4, quotaAccountID: 1, costUSD: 0.53)
+      sessions[2].usage = .init(
+        observedModel: "gpt-6.2-sol",
+        tokens: .init(input: 821, cacheRead: 6480, output: 899, reasoning: 200, context: 7301),
+        outputTokensPerSecond: 76.2, quotaAccountID: 2)
+    }
     let parent = sessions[1].id
     let subcalls: [WorkspaceSnapshot.Subcall] = [
       .init(
@@ -230,8 +274,35 @@ struct UISnapshot: Sendable {
     return WorkspaceSnapshot(
       projects: projects, profiles: [], sessions: sessions, runningCount: 1, preventSleep: true,
       focused: parent, appActive: false, environmentRefresh: nil,
-      subcallsBySession: [parent: subcalls])
+      subcallsBySession: [parent: subcalls],
+      quotas: telemetry ? Self.exampleQuotas(at: now, expired: expired) : [],
+      system: telemetry ? Self.exampleSystem : .init())
   }
+  private static func exampleQuotas(at now: Date, expired: Bool) -> [WorkspaceSnapshot.Quota] {
+    [
+      .init(
+        agentKind: "claude", accountID: 1, window: "5h", usedPercent: 0,
+        resetsAt: now.addingTimeInterval(expired ? -1 : 4 * 3600 + 53 * 60), observedAt: now),
+      .init(
+        agentKind: "claude", accountID: 1, window: "7d", usedPercent: 21,
+        resetsAt: now.addingTimeInterval(4 * 86_400 + 17 * 3600), observedAt: now),
+      .init(
+        agentKind: "codex", accountID: 2, window: "5h", usedPercent: 75,
+        resetsAt: now.addingTimeInterval(53 * 60), observedAt: now),
+      .init(
+        agentKind: "codex", accountID: 2, window: "7d", usedPercent: 93,
+        resetsAt: nil, observedAt: now),
+    ]
+  }
+
+  private static let exampleSystem = WorkspaceSnapshot.SystemMetrics(
+    cpuPercent: 19,
+    cpuHistory: [
+      17, 16, 19, 36, 38, 33, 42, 37, 30, 25, 28, 23, 18, 19, 27,
+      23, 21, 17, 32, 54, 43, 28, 23, 29, 24, 21, 16, 19, 24, 19,
+    ],
+    memUsedBytes: 54_653_458_842, memTotalBytes: 64 << 30)
+
 }
 
 @MainActor

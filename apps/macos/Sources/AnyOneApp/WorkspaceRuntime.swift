@@ -215,6 +215,8 @@ final class WorkspaceHandle: @unchecked Sendable {
         withTerminalText(title) { anyone_workspace_rename_session(raw, uuid(id), $0, &request) }
       case .setAppActive(let active):
         anyone_workspace_set_app_active_at(raw, active, eventTime, &request)
+      case .setWindowVisible(let visible):
+        anyone_workspace_set_window_visible(raw, visible, &request)
       case .followSubcallLog(let id, let stream):
         anyone_workspace_follow_subcall_log(raw, id, stream.code, &request)
       case .stopSubcallLog: anyone_workspace_stop_subcall_log(raw, &request)
@@ -244,6 +246,7 @@ final class WorkspaceRuntime {
     case closeSession(UUID)
     case renameSession(UUID, String)
     case setAppActive(Bool)
+    case setWindowVisible(Bool)
     case followSubcallLog(UInt64, WorkspaceSubcallStream)
     case stopSubcallLog
   }

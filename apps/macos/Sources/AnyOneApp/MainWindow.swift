@@ -17,7 +17,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private(set) var selection: UUID?
   private(set) var selectionRevision: UInt64 = 0
   private(set) var workspace: WorkspaceRuntime?
-  var projectContext: Int64?
+  var projectContext: Int64? {
+    didSet {
+      if projectContext != oldValue { updateTitle() }
+    }
+  }
   private(set) var terminal: TerminalView?
   private let terminalPane = WorkspaceTerminalPane()
   private var subcallDrawer: WorkspaceSubcallDrawer?
@@ -36,6 +40,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var savesSidebar = false
   var visibleSessionIDs: [UUID] { sidebarState.content.visibleSessions }
   private let titleBar = NSHostingView(rootView: WorkspaceTitleBar())
+  private var titleDetail: WorkspaceTitleBarContent.Detail?
+  private var countdownTimer: Timer?
+  private var mainWindowVisible = false
+  private var snapshotTitleNow: Date?
   private let rowLabels: [NSTextField]
   private let status: NSTextField
 
@@ -58,6 +66,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.sizingOptions = []
     titleBar.sizingOptions = []
     titleBar.safeAreaRegions = []
+    titleBar.rootView.onDetailChange = { [weak self] detail in
+      self?.titleDetail = detail
+      self?.scheduleCountdown()
+    }
     let content = NSViewController()
     let root = Self.pane(color: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.14, alpha: 1))
     content.view = root
@@ -195,10 +207,34 @@ final class MainWindow: NSObject, NSWindowDelegate {
     update(WelcomeState())
   }
 
-  func updateTitle(project: String?, session: WorkspaceSnapshot.Session?) {
-    let updated = WorkspaceTitleBar(
-      project: project, agent: session?.agentKind, model: session?.model, effort: session?.effort)
-    if titleBar.rootView != updated { titleBar.rootView = updated }
+  private func updateTitle() {
+    let now = snapshotTitleNow ?? Date()
+    let content = WorkspaceTitleBarContent(
+      project: currentProject, session: selectedSession,
+      quotas: snapshotValue?.quotas ?? [], system: snapshotValue?.system ?? .init(), now: now)
+    if titleBar.rootView.content != content { titleBar.rootView.content = content }
+    scheduleCountdown(now: now)
+  }
+
+  private func scheduleCountdown(now: Date = Date()) {
+    guard workspace != nil, mainWindowVisible, titleDetail == .full,
+      let reset = titleBar.rootView.content.session?.nextReset, reset > now
+    else {
+      countdownTimer?.invalidate()
+      countdownTimer = nil
+      return
+    }
+    let refresh = WorkspaceTitleBarContent.nextCountdownRefresh(now: now, nextReset: reset)
+    if countdownTimer?.fireDate == refresh { return }
+    countdownTimer?.invalidate()
+    let timer = Timer(fire: refresh, interval: 0, repeats: false) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.countdownTimer = nil
+        self?.updateTitle()
+      }
+    }
+    countdownTimer = timer
+    RunLoop.main.add(timer, forMode: .common)
   }
 
   func update(_ state: WelcomeState) {
@@ -234,6 +270,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarState.canManage = true
     sidebarState.now = now
     sidebarState.subcallNow = now
+    snapshotTitleNow = now
     sidebarState.expandedSubcalls = expandedSubcalls
     addButton.isHidden = false
     selection = selected
@@ -262,6 +299,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func connect(_ workspace: WorkspaceRuntime) {
     self.workspace = workspace
+    if mainWindowVisible { workspace.submit(.setWindowVisible(true)) }
     window.handleShortcut = { [weak self] action in self?.perform(action) == true }
     sidebarState.canManage = true
     addButton.isHidden = false
@@ -458,12 +496,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private func updateWorkspacePresentation() {
     let session = selectedSession
-    let project = snapshotValue?.projects.first { $0.id == session?.projectID }
-    updateTitle(project: project?.name, session: session)
+    updateTitle()
     let hasProjects = snapshotValue?.projects.isEmpty == false
-    welcome.isHidden = hasProjects
-    terminal?.isHidden = session == nil
-    sessionPrompt.superview?.isHidden = !hasProjects || session != nil
+    if welcome.isHidden != hasProjects { welcome.isHidden = hasProjects }
+    let hideTerminal = session == nil
+    if let terminal, terminal.isHidden != hideTerminal { terminal.isHidden = hideTerminal }
+    let hidePrompt = !hasProjects || session != nil
+    if let prompt = sessionPrompt.superview, prompt.isHidden != hidePrompt {
+      prompt.isHidden = hidePrompt
+    }
     let prompt =
       snapshotValue?.sessions.isEmpty == true ? "从项目右侧的 + 新建会话" : "选择一个会话"
     if sessionPrompt.stringValue != prompt { sessionPrompt.stringValue = prompt }
@@ -496,6 +537,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func stop() async {
+    setWindowVisibility(false)
     closeSubcallDrawer(restoreFocus: false)
     sidebarState.stopTimeRefresh()
     if let terminal {
@@ -552,13 +594,27 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if savesSidebar { SidebarPreferences.save(width: width) }
   }
 
-  func windowDidChangeOcclusionState(_ notification: Notification) { updateTimeRefresh() }
-  func windowDidMiniaturize(_ notification: Notification) { updateTimeRefresh() }
-  func windowDidDeminiaturize(_ notification: Notification) { updateTimeRefresh() }
+  func windowDidChangeOcclusionState(_ notification: Notification) { updateWindowVisibility() }
+  func windowDidMiniaturize(_ notification: Notification) { updateWindowVisibility() }
+  func windowDidDeminiaturize(_ notification: Notification) { updateWindowVisibility() }
+
   func windowWillClose(_ notification: Notification) {
+    setWindowVisibility(false)
     changesPopover?.close()
     closeSubcallDrawer(restoreFocus: false)
     sidebarState.stopTimeRefresh()
+  }
+
+  func updateWindowVisibility() {
+    setWindowVisibility(isWindowVisible)
+    updateTimeRefresh()
+  }
+
+  private func setWindowVisibility(_ visible: Bool) {
+    guard visible != mainWindowVisible else { return }
+    mainWindowVisible = visible
+    workspace?.submit(.setWindowVisible(visible))
+    if visible { updateTitle() } else { scheduleCountdown() }
   }
 
   private func updateTimeRefresh() {
@@ -568,7 +624,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private var isWindowVisible: Bool {
-    window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+    window.isVisible && !window.isMiniaturized && NSApp?.isHidden != true
+      && window.occlusionState.contains(.visible)
   }
 
   private static func pane(color: NSColor) -> NSView {
