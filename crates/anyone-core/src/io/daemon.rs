@@ -14,6 +14,7 @@ use std::{
 };
 
 const RETRY_SLICE: Duration = Duration::from_millis(20);
+const APP_START_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub(super) enum Handshake {
@@ -84,13 +85,13 @@ pub(super) fn connect(
     stopping: impl Fn() -> bool,
 ) -> io::Result<Handshake> {
     let path = home.join("run/anyoned.sock");
-    let attempt = Attempt {
+    let mut attempt = Attempt {
         deadline: Instant::now() + Duration::from_secs(2),
         stopping: &stopping,
     };
     let mut replaced = false;
+    let mut started = None;
     let result = (|| {
-        let mut child: Option<launch::Child> = None;
         loop {
             attempt.slice()?;
             let state = match UnixStream::connect(&path) {
@@ -100,13 +101,13 @@ pub(super) fn connect(
                     executable,
                     launch_if_absent && executable.is_some(),
                 ),
-                Err(error) if !launch_if_absent && child.is_none() && absent(&error) => {
+                Err(error) if !launch_if_absent && started.is_none() && absent(&error) => {
                     Ok(Handshake::Absent)
                 }
                 Err(error) => Err(error),
             };
             let binary = match state {
-                Ok(Handshake::Replace(pid)) if child.is_none() => {
+                Ok(Handshake::Replace(pid)) if started.is_none() => {
                     let binary = executable.ok_or_else(invalid_handshake)?;
                     wait_for_exit(pid, &attempt)?;
                     replaced = true;
@@ -117,10 +118,12 @@ pub(super) fn connect(
                     attempt.check_stopping()?;
                     return Ok(state);
                 }
-                Err(error) if (launch_if_absent || child.is_some()) && retry_start(&error) => {
+                Err(error) if (launch_if_absent || started.is_some()) && retry_start(&error) => {
                     // Our child may have lost anyoned.lock to a concurrent launch.
                     // Try the endpoint before treating that child's exit as failure.
-                    if child.as_mut().is_some_and(|child| !child.running()) {
+                    if let Some(launch::Started::Direct(child)) = started.as_mut()
+                        && !child.running()
+                    {
                         return Err(io::Error::other(
                             "anyoned exited during startup; see anyoned.start.log",
                         ));
@@ -128,17 +131,32 @@ pub(super) fn connect(
                     let Some(binary) = executable else {
                         return Err(error);
                     };
-                    child.is_none().then_some(binary)
+                    started.is_none().then_some(binary)
                 }
                 Err(error) => return Err(error),
             };
             if let Some(binary) = binary {
                 attempt.slice()?;
-                child = Some(launch::launch(binary, home)?);
+                let target = launch::Target::new(binary);
+                if matches!(target, launch::Target::App(_)) {
+                    attempt.deadline = Instant::now() + APP_START_TIMEOUT;
+                }
+                started = Some(target.launch(home, &attempt)?);
             }
             std::thread::sleep(attempt.slice()?);
         }
-    })();
+    })()
+    .map_err(|error| {
+        if matches!(started, Some(launch::Started::App)) && error.kind() == io::ErrorKind::TimedOut
+        {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "anyoned timed out during startup; see anyoned.start.log",
+            )
+        } else {
+            error
+        }
+    });
     // Only offer a launch-only retry once shutdown was acknowledged and the
     // old process is gone. Original startup errors keep their usual path.
     if replaced && !stopping() && !matches!(result, Ok(Handshake::Ready(..))) {

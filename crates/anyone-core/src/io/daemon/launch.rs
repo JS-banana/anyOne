@@ -1,6 +1,7 @@
 //! Launch a detached daemon without modifying process-global signal state.
+use super::Attempt;
 use std::{
-    ffi::{CString, OsStr},
+    ffi::CString,
     fs::{DirBuilder, File, OpenOptions, Permissions},
     io::{self, Write},
     os::{
@@ -8,14 +9,18 @@ use std::{
         unix::{
             ffi::OsStrExt,
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            process::ExitStatusExt,
         },
     },
     path::{Path, PathBuf},
+    process::ExitStatus,
     ptr,
 };
 
 // Darwin SDK sys/spawn.h; libc does not export SETSID here.
 const POSIX_SPAWN_SETSID: libc::c_int = 0x0400;
+const OPEN: &str = "/usr/bin/open";
+const START_LOG: &str = "run/anyoned.start.log";
 
 pub(in crate::io) fn replacement_version(binary: &Path) -> io::Result<String> {
     let version = anyoned::executable_identity(binary)?;
@@ -27,15 +32,117 @@ pub(in crate::io) fn replacement_version(binary: &Path) -> io::Result<String> {
     Ok(version)
 }
 
-pub(super) fn launch(binary: &Path, home: &Path) -> io::Result<Child> {
-    let mut log = open_log(home)?;
-    match spawn(binary, home, &log) {
-        Ok(pid) => Ok(Child(Some(pid))),
-        Err(error) => {
-            let _ = writeln!(log, "anyoned: posix_spawn: {error}");
-            Err(error)
+pub(super) enum Target<'a> {
+    Direct(&'a Path),
+    App(&'a Path),
+}
+
+pub(super) enum Started {
+    Direct(Child),
+    App,
+}
+
+impl<'a> Target<'a> {
+    pub(super) fn new(binary: &'a Path) -> Self {
+        let bundle = (|| {
+            let macos = binary.parent()?;
+            let contents = macos.parent()?;
+            let app = contents.parent()?;
+            (macos.file_name()? == "MacOS"
+                && contents.file_name()? == "Contents"
+                && app.extension()? == "app")
+                .then_some(app)
+        })();
+        bundle.map_or(Self::Direct(binary), Self::App)
+    }
+
+    pub(super) fn launch(self, home: &Path, attempt: &Attempt<'_>) -> io::Result<Started> {
+        let mut log = open_log(home)?;
+        match self {
+            Self::Direct(binary) => {
+                let result = spawn_direct(binary, home, &log);
+                if let Err(error) = &result {
+                    let _ = writeln!(log, "anyoned: posix_spawn: {error}");
+                }
+                result.map(Started::Direct)
+            }
+            Self::App(bundle) => launch_app(bundle, home, &mut log, attempt).map(|()| Started::App),
         }
     }
+}
+
+fn spawn_direct(binary: &Path, home: &Path, log: &File) -> io::Result<Child> {
+    if !binary.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let argv = [CString::new(binary.as_os_str().as_bytes())?];
+    // Session environments come from Spawn requests, not the daemon process.
+    spawn(&argv, &[home_env(home)?], log, false)
+}
+
+fn launch_app(bundle: &Path, home: &Path, log: &mut File, attempt: &Attempt<'_>) -> io::Result<()> {
+    let result = (|| {
+        let argv = open_arguments(bundle, home)?;
+        let mut child = spawn(&argv, &[], log, true)?;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(status.to_string()))
+                };
+            }
+            let delay = match attempt.slice() {
+                Ok(delay) => delay,
+                Err(error) => {
+                    if let Some(pid) = child.0 {
+                        // SAFETY: try_wait just observed our unreaped open process.
+                        // LaunchServices owns any daemon it has already started.
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                    return Err(error);
+                }
+            };
+            std::thread::sleep(delay);
+        }
+    })();
+    result.map_err(|error| {
+        let _ = writeln!(log, "anyoned: {OPEN}: {error}");
+        io::Error::new(
+            error.kind(),
+            format!("{OPEN}: {error}; see anyoned.start.log"),
+        )
+    })
+}
+
+fn home_env(home: &Path) -> io::Result<CString> {
+    Ok(CString::new(
+        [b"ANYONE_HOME=", home.as_os_str().as_bytes()].concat(),
+    )?)
+}
+
+fn open_arguments(bundle: &Path, home: &Path) -> io::Result<Vec<CString>> {
+    if !bundle.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let log = home.join(START_LOG);
+    let env = home_env(home)?;
+    [
+        OPEN.as_bytes(),
+        b"-g",
+        b"-j",
+        b"-n",
+        b"--env",
+        env.as_bytes(),
+        b"--stdout",
+        log.as_os_str().as_bytes(),
+        b"--stderr",
+        log.as_os_str().as_bytes(),
+        bundle.as_os_str().as_bytes(),
+    ]
+    .into_iter()
+    .map(|arg| CString::new(arg).map_err(io::Error::from))
+    .collect()
 }
 
 fn private_directory(path: &Path, uid: libc::uid_t) -> io::Result<()> {
@@ -66,7 +173,7 @@ fn open_log(home: &Path) -> io::Result<File> {
         .create(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(run.join("anyoned.start.log"))?;
+        .open(home.join(START_LOG))?;
     let meta = log.metadata()?;
     if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -86,21 +193,17 @@ fn open_log(home: &Path) -> io::Result<File> {
     Ok(log)
 }
 
-fn spawn(binary: &Path, home: &Path, log: &File) -> io::Result<libc::pid_t> {
-    if !binary.is_absolute() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let binary = CString::new(binary.as_os_str().as_bytes())?;
-    let env_home = CString::new(
-        [
-            OsStr::new("ANYONE_HOME=").as_bytes(),
-            home.as_os_str().as_bytes(),
-        ]
-        .concat(),
-    )?;
-    let argv = [binary.as_ptr().cast_mut(), ptr::null_mut()];
-    // Session environments come from Spawn requests, not the daemon process.
-    let envp = [env_home.as_ptr().cast_mut(), ptr::null_mut()];
+fn spawn(argv: &[CString], env: &[CString], log: &File, log_stdout: bool) -> io::Result<Child> {
+    let pointers = |strings: &[CString]| {
+        strings
+            .iter()
+            .map(|s| s.as_ptr().cast_mut())
+            .chain(std::iter::once(ptr::null_mut()))
+            .collect::<Vec<_>>()
+    };
+    let binary = argv[0].as_ptr();
+    let argv = pointers(argv);
+    let envp = pointers(env);
     let mut pid = 0;
     // SAFETY: initialized Darwin spawn handles are owned by the guards.
     // CString storage, stdio source fd and pointer arrays live through spawn.
@@ -126,15 +229,25 @@ fn spawn(binary: &Path, home: &Path, log: &File) -> io::Result<libc::pid_t> {
         let mut raw = ptr::null_mut();
         check(libc::posix_spawn_file_actions_init(&mut raw))?;
         let mut actions = Actions(raw);
-        for (fd, mode) in [
-            (libc::STDIN_FILENO, libc::O_RDONLY),
-            (libc::STDOUT_FILENO, libc::O_WRONLY),
-        ] {
+        check(libc::posix_spawn_file_actions_addopen(
+            &mut actions.0,
+            libc::STDIN_FILENO,
+            c"/dev/null".as_ptr(),
+            libc::O_RDONLY,
+            0,
+        ))?;
+        if log_stdout {
+            check(libc::posix_spawn_file_actions_adddup2(
+                &mut actions.0,
+                log.as_raw_fd(),
+                libc::STDOUT_FILENO,
+            ))?;
+        } else {
             check(libc::posix_spawn_file_actions_addopen(
                 &mut actions.0,
-                fd,
+                libc::STDOUT_FILENO,
                 c"/dev/null".as_ptr(),
-                mode,
+                libc::O_WRONLY,
                 0,
             ))?;
         }
@@ -145,14 +258,14 @@ fn spawn(binary: &Path, home: &Path, log: &File) -> io::Result<libc::pid_t> {
         ))?;
         check(libc::posix_spawn(
             &mut pid,
-            binary.as_ptr(),
+            binary,
             &actions.0,
             &attrs.0,
             argv.as_ptr(),
             envp.as_ptr(),
         ))?;
     }
-    Ok(pid)
+    Ok(Child(Some(pid)))
 }
 
 fn check(code: libc::c_int) -> io::Result<()> {
@@ -182,13 +295,18 @@ impl Drop for Actions {
 pub(super) struct Child(Option<libc::pid_t>);
 impl Child {
     pub(super) fn running(&mut self) -> bool {
-        if let Some(pid) = self.0
-            && !wait(pid, libc::WNOHANG)
-        {
-            return true;
+        self.0.is_some() && matches!(self.try_wait(), Ok(None))
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let Some(pid) = self.0 else {
+            return Err(io::Error::from_raw_os_error(libc::ECHILD));
+        };
+        let status = wait(pid, libc::WNOHANG);
+        if !matches!(status, Ok(None)) {
+            self.0 = None;
         }
-        self.0 = None;
-        false
+        status
     }
 }
 
@@ -202,20 +320,100 @@ impl Drop for Child {
             let _ = std::thread::Builder::new()
                 .name("anyone-reap".into())
                 .spawn(move || {
-                    wait(pid, 0);
+                    let _ = wait(pid, 0);
                 });
         }
     }
 }
 
-fn wait(pid: libc::pid_t, flags: libc::c_int) -> bool {
+fn wait(pid: libc::pid_t, flags: libc::c_int) -> io::Result<Option<ExitStatus>> {
     loop {
-        // SAFETY: pid is our positive child PID; no exit details are needed.
-        let result = unsafe { libc::waitpid(pid, ptr::null_mut(), flags) };
-        match result {
-            0 => return false,
-            -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => (),
-            _ => return true,
+        let mut status = 0;
+        // SAFETY: pid is our positive child PID and status is writable.
+        match unsafe { libc::waitpid(pid, &mut status, flags) } {
+            0 => return Ok(None),
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            _ => return Ok(Some(ExitStatus::from_raw(status))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::test_support::temp;
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn selects_the_app_that_contains_the_executable() {
+        let app = "/Build/anyOne.app/Contents/Helpers/anyoned.app";
+        let binary = Path::new(app).join("Contents/MacOS/anyoned");
+        assert!(matches!(Target::new(&binary), Target::App(path) if path == Path::new(app)));
+        for binary in [
+            "/Build/target/debug/anyoned",
+            "/Build/not-an-app/Contents/MacOS/anyoned",
+            "/Build/anyOne.app/Contents/Helpers/anyoned",
+            "/Build/anyOne.app/Contents/MacOS/bin/anyoned",
+        ] {
+            let binary = Path::new(binary);
+            assert!(matches!(Target::new(binary), Target::Direct(path) if path == binary));
+        }
+    }
+
+    #[test]
+    fn open_arguments_preserve_spaces_in_paths() {
+        let app = "/tmp/An App.app";
+        let home = "/tmp/测试 Home";
+        let args = open_arguments(Path::new(app), Path::new(home)).unwrap();
+        assert_eq!(
+            args.iter()
+                .map(|arg| arg.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "/usr/bin/open",
+                "-g",
+                "-j",
+                "-n",
+                "--env",
+                "ANYONE_HOME=/tmp/测试 Home",
+                "--stdout",
+                "/tmp/测试 Home/run/anyoned.start.log",
+                "--stderr",
+                "/tmp/测试 Home/run/anyoned.start.log",
+                app,
+            ]
+        );
+    }
+
+    #[test]
+    fn unsuccessful_open_returns_status_and_logs_its_output() {
+        let home = temp();
+        let app = home.path().join("No Such Application.app");
+        let attempt = Attempt {
+            deadline: Instant::now() + Duration::from_secs(5),
+            stopping: &|| false,
+        };
+        let Err(error) = Target::App(&app).launch(home.path(), &attempt) else {
+            panic!("expected open to fail");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains(OPEN) && error.contains("exit status"),
+            "{error}"
+        );
+        assert!(error.contains("see anyoned.start.log"));
+        let path = home.path().join(START_LOG);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        let log = fs::read_to_string(path).unwrap();
+        assert!(log.contains("No Such Application.app"), "{log}");
+        assert!(log.contains("anyoned: /usr/bin/open: exit status"), "{log}");
     }
 }

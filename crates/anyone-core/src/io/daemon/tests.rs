@@ -459,7 +459,15 @@ fn launch_log_rejects_a_symlink_home_with_a_trailing_slash() {
     let alias = home.path().join("alias");
     symlink(&target, &alias).unwrap();
     let with_slash = format!("{}/", alias.display());
-    assert!(launch::launch(Path::new("/usr/bin/true"), Path::new(&with_slash)).is_err());
+    assert!(
+        connect(
+            Path::new(&with_slash),
+            Some(Path::new("/usr/bin/true")),
+            true,
+            || false,
+        )
+        .is_err()
+    );
     assert_eq!(
         fs::metadata(&target).unwrap().permissions().mode() & 0o777,
         0o755
