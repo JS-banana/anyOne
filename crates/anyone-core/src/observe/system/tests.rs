@@ -72,10 +72,20 @@ fn repeated_mach_samples_do_not_grow_footprint() {
         assert!(!sampler.previous_ticks.is_empty());
         assert!((1..=sample.mem_total_bytes).contains(&sample.mem_used_bytes));
     }
+    // Kernel and allocator bookkeeping can fluctuate by a few pages.
+    // An unreleased touched Mach buffer costs at least one page per sample.
+    // SAFETY: sysconf has no memory or ownership preconditions.
+    let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
     let before = footprint();
-    for _ in 0..8192 {
-        sampler.sample();
+    let mut batches = [0; 8];
+    for batch in &mut batches {
+        for _ in 0..1024 {
+            sampler.sample();
+        }
+        *batch = footprint();
     }
-    let after = footprint();
-    assert!(after <= before, "phys_footprint: {before} -> {after}");
+    assert!(
+        batches.iter().all(|&bytes| bytes <= before + 8 * page_size),
+        "phys_footprint: {before} -> {batches:?}"
+    );
 }

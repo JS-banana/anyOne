@@ -24,6 +24,9 @@ impl Telemetry {
         }
         self.next_sample = visible.then_some(now);
         self.sampler.reset_cpu();
+        if !visible {
+            self.cpu_history.clear();
+        }
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -86,6 +89,34 @@ mod tests {
         assert!(telemetry.tick(later));
         assert_eq!(telemetry.samples, 3);
         assert_eq!(telemetry.sample.cpu_percent, None);
+    }
+
+    #[test]
+    fn history_starts_over_after_hiding() {
+        let now = Instant::now();
+        let mut telemetry = Telemetry::default();
+        telemetry.set_visible(true, now);
+        assert!(telemetry.tick(now));
+        telemetry.record(SystemSample {
+            cpu_percent: Some(42.0),
+            ..SystemSample::default()
+        });
+        assert_eq!(telemetry.cpu_history.len(), 1);
+        telemetry.set_visible(false, now + INTERVAL);
+        assert!(telemetry.cpu_history.is_empty());
+
+        let revealed = now + Duration::from_secs(60);
+        telemetry.set_visible(true, revealed);
+        assert!(telemetry.tick(revealed));
+        assert!(telemetry.cpu_history.is_empty());
+        // Drive the real Mach counters forward before taking the second sample.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(30) {
+            std::hint::spin_loop();
+        }
+        assert!(telemetry.tick(revealed + INTERVAL));
+        let percent = telemetry.sample.cpu_percent.unwrap();
+        assert_eq!(telemetry.cpu_history, [percent]);
     }
 
     #[test]
