@@ -334,6 +334,11 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         daemon_alive_sessions_valid: snapshot.daemon_alive_sessions_valid,
         quotas: array(&quotas),
         quota_count: quotas.len(),
+        system_cpu_percent: snapshot.system_cpu_percent,
+        system_cpu_history: array(&snapshot.system_cpu_history),
+        system_cpu_history_count: snapshot.system_cpu_history.len(),
+        system_mem_used_bytes: snapshot.system_mem_used_bytes,
+        system_mem_total_bytes: snapshot.system_mem_total_bytes,
     });
 }
 

@@ -22,6 +22,7 @@ struct Snapshot {
     sessions: Vec<Session>,
     subcalls: Vec<CopiedSubcall>,
     active: bool,
+    system_memory: u64,
     running: usize,
     focused: Option<AnyoneUuid>,
 }
@@ -172,6 +173,7 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                         })
                         .collect(),
                     active: s.app_active,
+                    system_memory: s.system_mem_used_bytes,
                     running: s.running_count,
                     focused: s.has_focused.then_some(s.focused),
                 })
@@ -985,8 +987,17 @@ fn workspace_session_exposes_observed_usage_during_callback() {
     with_snapshot(&snapshot, |snapshot| {
         assert_eq!(snapshot.session_count, 1);
         assert_eq!(snapshot.quota_count, 2);
+        assert_eq!(snapshot.system_cpu_percent, 19.5);
+        assert_eq!(snapshot.system_mem_used_bytes, 512);
+        assert_eq!(snapshot.system_mem_total_bytes, 1024);
         // SAFETY: the array and all its text buffers are live during this callback.
         unsafe {
+            let history = input(
+                snapshot.system_cpu_history,
+                snapshot.system_cpu_history_count,
+            )
+            .unwrap();
+            assert_eq!(history, [11.0, 19.5]);
             let row = &*snapshot.sessions;
             assert_eq!(row.quota_account_id, 4);
             assert_eq!(row.cost_usd, 0.75);
@@ -1025,6 +1036,10 @@ fn workspace_session_exposes_observed_usage_during_callback() {
     snapshot.sessions[0].cost_usd = None;
     snapshot.sessions[0].observed_effort = None;
     snapshot.quotas.clear();
+    snapshot.system_cpu_percent = -1.0;
+    snapshot.system_cpu_history.clear();
+    snapshot.system_mem_used_bytes = 0;
+    snapshot.system_mem_total_bytes = 0;
     with_snapshot(&snapshot, |snapshot| {
         // SAFETY: snapshot still owns a live, nonempty array during the callback.
         let row = unsafe { &*snapshot.sessions };
@@ -1036,7 +1051,35 @@ fn workspace_session_exposes_observed_usage_during_callback() {
         assert!(row.observed_effort.ptr.is_null());
         assert_eq!(snapshot.quota_count, 0);
         assert!(snapshot.quotas.is_null());
+        assert_eq!(snapshot.system_cpu_percent, -1.0);
+        assert_eq!(snapshot.system_cpu_history_count, 0);
+        assert!(snapshot.system_cpu_history.is_null());
+        assert_eq!(snapshot.system_mem_used_bytes, 0);
+        assert_eq!(snapshot.system_mem_total_bytes, 0);
     });
     drop(snapshot);
     assert_eq!(copied, ["high", "5h", "7d"]);
+}
+
+#[test]
+fn window_visibility_command_enables_system_sampling_without_app_activation() {
+    let daemon = Embedded::new();
+    let mut client = Client::open(daemon.home.path()).unwrap();
+    assert_eq!(client.snapshot(|_| true).system_memory, 0);
+    // SAFETY: Client retains the live workspace and supplies the writable output.
+    unsafe {
+        assert_eq!(
+            client
+                .command(|ws, out| anyone_workspace_set_window_visible(ws, true, out))
+                .0,
+            AnyoneWorkspaceOutcome::AnyoneWorkspaceDone
+        );
+        assert!(!client.snapshot(|s| s.system_memory > 0).active);
+        assert_eq!(
+            client
+                .command(|ws, out| anyone_workspace_set_window_visible(ws, false, out))
+                .0,
+            AnyoneWorkspaceOutcome::AnyoneWorkspaceDone
+        );
+    }
 }

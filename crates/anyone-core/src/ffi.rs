@@ -382,6 +382,15 @@ pub struct AnyoneWorkspaceSnapshot {
     pub daemon_alive_sessions_valid: bool,
     pub quotas: *const AnyoneQuotaSnapshot,
     pub quota_count: usize,
+    /// Percent across all cores, or a negative value if unknown.
+    pub system_cpu_percent: f32,
+    /// At most 30 valid samples, oldest first.
+    pub system_cpu_history: *const f32,
+    pub system_cpu_history_count: usize,
+    /// Zero if unknown.
+    pub system_mem_used_bytes: u64,
+    /// Zero if unknown.
+    pub system_mem_total_bytes: u64,
 }
 
 #[repr(u32)]
@@ -809,6 +818,21 @@ pub unsafe extern "C" fn anyone_workspace_set_app_active_at(
             ws.set_app_active_at(active, workspace_event_time(event_time)?)
         })
     }
+}
+
+/// Queues main-window visibility for system telemetry. Reports completion as
+/// an AnyoneWorkspaceCommand event and samples only while visible.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_set_window_visible(
+    ws: *const AnyoneWorkspace,
+    visible: bool,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.set_window_visible(visible)) }
 }
 
 /// Queues following a log stream (AnyoneSubcallStream value). Replaces any
