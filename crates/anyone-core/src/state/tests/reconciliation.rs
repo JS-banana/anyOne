@@ -871,6 +871,7 @@ fn close_waits_for_the_queued_session_exit_subscription_and_keeps_the_exit_code(
     let listener = bind(&f.home);
     let (replaying, first) = mpsc::channel();
     let (advance, closing) = mpsc::channel();
+    let (client_done, wait_for_client) = mpsc::channel();
     let wire = thread::spawn(move || {
         let mut conn = accepted(listener, protocol::VERSION, 2);
         let remotes: Vec<_> = uuids.map(|uuid| mock_live(uuid, 1)).into();
@@ -888,18 +889,13 @@ fn close_waits_for_the_queued_session_exit_subscription_and_keeps_the_exit_code(
             },
         );
         let mut acknowledged = false;
-        let mut exited = false;
-        while let Some(req) = request(&mut conn) {
-            match req {
+        loop {
+            match request(&mut conn).expect("client disconnected before closing the session") {
                 Request::List { request_id } => reply(
                     &mut conn,
                     Wire::Sessions {
                         request_id,
-                        sessions: remotes
-                            .iter()
-                            .filter(|r| !exited || r.uuid != closing)
-                            .cloned()
-                            .collect(),
+                        sessions: remotes.clone(),
                     },
                 ),
                 Request::Attach {
@@ -914,22 +910,22 @@ fn close_waits_for_the_queued_session_exit_subscription_and_keeps_the_exit_code(
                     assert!(acknowledged, "close before the exit subscription");
                     assert_eq!(uuid, closing);
                     reply(&mut conn, Wire::Ok { request_id });
-                    if !exited {
-                        reply(
-                            &mut conn,
-                            Wire::Exit {
-                                uuid,
-                                exit: Exit::Code(17),
-                            },
-                        );
-                        exited = true;
-                    }
+                    reply(
+                        &mut conn,
+                        Wire::Exit {
+                            uuid,
+                            exit: Exit::Code(17),
+                        },
+                    );
+                    break;
                 }
                 Request::Restore { .. } | Request::Detach { .. } => (),
                 other => panic!("{other:?}"),
             }
         }
-        assert!(exited);
+        // The client can archive on Exit while an inventory refresh is in
+        // flight. Keep its connection open through the assertion and teardown.
+        wait_for_client.recv_timeout(WAIT).unwrap();
     });
     let mut client = f.open();
     let first = first.recv_timeout(WAIT).unwrap();
@@ -950,6 +946,7 @@ fn close_waits_for_the_queued_session_exit_subscription_and_keeps_the_exit_code(
         .unwrap();
     assert_eq!((code, archived), (17, true));
     drop(client);
+    client_done.send(()).unwrap();
     wire.join().unwrap();
 }
 
