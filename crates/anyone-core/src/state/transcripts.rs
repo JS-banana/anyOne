@@ -1,11 +1,18 @@
-use super::{Lifecycle, State, model::Session};
+use super::{
+    Lifecycle, State, Uuid,
+    model::Session,
+    tap::{self, TapFile},
+};
 use crate::{
     agents::{
         AgentKind, MAX_TRANSCRIPT_LINE, TitleScan,
-        lines::{LineEvent, Lines},
+        lines::{LineEvent, Lines, Position},
         usage::{Tokens, Usage},
     },
-    store::{CursorWrite, SavedCursor},
+    store::{
+        self, CursorWrite, SavedCursor,
+        quotas::{self, Key, Quotas, Window, Windows},
+    },
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -28,6 +35,9 @@ struct File {
     lines: Lines,
     usage: Usage,
     dirty: bool,
+    // v7 had already counted tokens up to this point, but saved no costs.
+    // Keep that checkpoint visible and durable while rebuilding on the usual budget.
+    pi_backfill: Option<(Position, Tokens)>,
     #[cfg(test)]
     reads: usize,
     #[cfg(test)]
@@ -36,8 +46,15 @@ struct File {
 
 impl File {
     fn restore(kind: AgentKind, saved: SavedCursor) -> Self {
+        if kind == AgentKind::Pi && !saved.cost_scanned && saved.position.offset > 0 {
+            return Self {
+                pi_backfill: Some((saved.position, saved.tokens)),
+                ..Self::default()
+            };
+        }
         let mut usage = Usage::default();
         usage.tokens = saved.tokens;
+        usage.cost_usd = saved.cost_usd;
         if let Some(key) = saved.dedupe_key {
             usage.restore_key(kind, key);
         }
@@ -50,6 +67,11 @@ impl File {
 
     fn release_partial(&mut self) {
         self.lines = Lines::resume(self.lines.position());
+    }
+
+    fn tokens(&self) -> Tokens {
+        self.pi_backfill
+            .map_or(self.usage.tokens, |(_, tokens)| tokens)
     }
 }
 
@@ -125,6 +147,9 @@ pub(super) struct Transcripts {
     saved_at: Option<Instant>,
     metadata_dirty: bool,
     pending_title: Option<String>,
+    pending_quotas: Quotas,
+    tap: TapFile,
+    tap_dirty: bool,
     #[cfg(test)]
     lists: usize,
 }
@@ -135,6 +160,7 @@ impl Transcripts {
         row: &crate::store::Session,
         files: BTreeMap<String, SavedCursor>,
     ) {
+        self.hydrate_pending = tap::supported(&row.agent_kind);
         if let Some(kind) = AgentKind::parse(&row.agent_kind) {
             self.files = files
                 .into_iter()
@@ -151,6 +177,10 @@ impl Transcripts {
 
     pub(super) fn retire_counts(&mut self) {
         for file in self.files.values_mut() {
+            if let Some((checkpoint, _)) = file.pi_backfill.take() {
+                file.lines = Lines::resume(Some(checkpoint));
+                file.usage = Usage::default();
+            }
             file.usage.tokens = Tokens::default();
         }
     }
@@ -209,7 +239,47 @@ impl Transcripts {
     fn dirty(&self) -> bool {
         self.metadata_dirty
             || self.pending_title.is_some()
+            || !self.pending_quotas.is_empty()
             || self.files.values().any(|file| file.dirty)
+    }
+
+    fn stage_quotas(
+        &mut self,
+        row: &store::Session,
+        current: &mut Quotas,
+        windows: Windows,
+    ) -> bool {
+        let mut changed = false;
+        for (window, obs) in Window::ALL.into_iter().zip(windows) {
+            let Some(obs) = obs else { continue };
+            let key = Key {
+                agent_kind: row.agent_kind.clone(),
+                account: quotas::account(row.vendor_data_dir.as_deref()).into_owned(),
+                window,
+            };
+            if obs.newer_than(current.get(&key).copied()) {
+                current.insert(key.clone(), obs);
+                self.pending_quotas.insert(key, obs);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn read_tap(
+        &mut self,
+        home: &Path,
+        uuid: Uuid,
+        row: &mut store::Session,
+        quotas: &mut Quotas,
+    ) -> bool {
+        if !tap::supported(&row.agent_kind) {
+            return false;
+        }
+        let (windows, changed) = self.tap.observe(home, uuid, row);
+        self.tap_dirty |= changed;
+        self.metadata_dirty |= changed;
+        self.stage_quotas(row, quotas, windows) || changed
     }
 }
 
@@ -218,9 +288,7 @@ impl Session {
         self.transcripts
             .files
             .values()
-            .fold(self.row.retired_usage, |sum, file| {
-                sum.plus(file.usage.tokens)
-            })
+            .fold(self.row.retired_usage, |sum, file| sum.plus(file.tokens()))
     }
 
     fn needs_title(&self) -> bool {
@@ -232,7 +300,7 @@ fn active(session: &Session) -> bool {
     matches!(
         session.lifecycle(),
         Lifecycle::Running | Lifecycle::WaitingInput(_)
-    ) && session.row.transcript_path.is_some()
+    ) && (session.row.transcript_path.is_some() || tap::supported(&session.row.agent_kind))
 }
 
 fn subagent_dir(path: &str) -> Option<PathBuf> {
@@ -305,7 +373,9 @@ impl State {
         now: Instant,
     ) {
         let s = &mut self.sessions[index];
-        if s.row.transcript_path.is_some() && boundary {
+        let has_tap = tap::supported(&s.row.agent_kind);
+        let pass = boundary && (s.row.transcript_path.is_some() || has_tap);
+        if pass {
             s.transcripts.request(Mode::Finish, now);
         }
         if !active(s)
@@ -317,13 +387,20 @@ impl State {
             s.transcripts.pass = None;
         }
         s.transcripts.poll_at = active(s).then_some(now + POLL);
+        if has_tap && !pass {
+            self.read_session_tap(index);
+            let t = &mut self.sessions[index].transcripts;
+            if t.tap_dirty || !t.pending_quotas.is_empty() {
+                t.save_at = Some(now);
+            }
+        }
     }
 
     pub(super) fn transcript_exit(&mut self, index: usize, now: Instant) {
         let s = &mut self.sessions[index];
         let t = &mut s.transcripts;
         t.poll_at = None;
-        if s.row.transcript_path.is_some() {
+        if s.row.transcript_path.is_some() || tap::supported(&s.row.agent_kind) {
             t.request(Mode::Exit, now);
         } else if t.dirty() {
             t.save_at = Some(now);
@@ -331,6 +408,7 @@ impl State {
     }
 
     pub(super) fn stop_transcript(&mut self, index: usize, now: Instant) {
+        self.read_session_tap(index);
         let t = &mut self.sessions[index].transcripts;
         let keep_pass = t
             .pass
@@ -358,6 +436,16 @@ impl State {
                 self.transcript_resume
                     .map_or(deadline, |resume| deadline.max(resume))
             })
+    }
+
+    pub(super) fn read_session_tap(&mut self, index: usize) {
+        let session = &mut self.sessions[index];
+        self.push.pending |= session.transcripts.read_tap(
+            &self.home,
+            session.uuid,
+            &mut session.row,
+            &mut self.quotas,
+        );
     }
 
     pub(super) fn tick_transcripts(&mut self, now: Instant) -> u64 {
@@ -390,6 +478,10 @@ impl State {
             let mut force_save = false;
             if let Some(mut pass) = t.pass.take() {
                 if now >= pass.due {
+                    if !pass.started && pass.mode != Mode::Title {
+                        self.push.pending |=
+                            t.read_tap(&self.home, s.uuid, &mut s.row, &mut self.quotas);
+                    }
                     if let (Some(path), Some(kind)) =
                         (&s.row.transcript_path, AgentKind::parse(&s.row.agent_kind))
                     {
@@ -405,14 +497,34 @@ impl State {
                             t.pending_title = Some(title);
                             force_save = true;
                         }
-                        if let Some(file) = t.files.get(path) {
-                            let usage = &file.usage;
+                        if let Some(file) = t.files.get_mut(path) {
+                            let usage = &mut file.usage;
                             let context = (usage.context != 0).then_some(usage.context);
                             if s.row.observed_model != usage.model
                                 || s.row.context_tokens != context
                             {
                                 s.row.observed_model.clone_from(&usage.model);
                                 s.row.context_tokens = context;
+                                t.metadata_dirty = true;
+                                self.push.pending = true;
+                            }
+                            let windows = std::mem::take(&mut usage.quotas);
+                            self.push.pending |= t.stage_quotas(&s.row, &mut self.quotas, windows);
+                        }
+                        if kind == AgentKind::Pi {
+                            let cost = t
+                                .files
+                                .values()
+                                .filter_map(|file| {
+                                    file.pi_backfill
+                                        .is_none()
+                                        .then_some(file.usage.cost_usd)
+                                        .flatten()
+                                })
+                                .reduce(|a, b| a + b)
+                                .filter(|total| total.is_finite());
+                            if s.row.cost_usd != cost {
+                                s.row.cost_usd = cost;
                                 t.metadata_dirty = true;
                                 self.push.pending = true;
                             }
@@ -510,16 +622,16 @@ impl State {
                 position: file.lines.position()?,
                 tokens: file.usage.tokens,
                 dedupe_key: file.usage.key(),
+                cost_usd: file.usage.cost_usd,
             })
         });
         let apply_title = !s.row.title_is_manual && s.row.title.is_none();
         t.save_at = Some(now + SAVE_INTERVAL);
         self.store.save_transcripts(
-            &s.row.id,
-            s.row.observed_model.as_deref(),
-            s.row.context_tokens,
+            &s.row,
             t.pending_title.as_deref().filter(|_| apply_title),
             writes,
+            &t.pending_quotas,
         )?;
         for file in t.files.values_mut() {
             file.dirty = false;
@@ -529,6 +641,8 @@ impl State {
             self.push.pending = true;
         }
         t.metadata_dirty = false;
+        t.tap_dirty = false;
+        t.pending_quotas.clear();
         t.saved_at = Some(now);
         t.save_at = None;
         Ok(())
@@ -644,7 +758,7 @@ impl Transcripts {
             if !title_only {
                 if !round.full() {
                     let was = file.lines.position();
-                    let tokens = file.usage.tokens;
+                    let tokens = file.tokens();
                     let rate = file.usage.rate();
                     #[cfg(test)]
                     {
@@ -668,9 +782,22 @@ impl Transcripts {
                             ControlFlow::Continue(())
                         },
                     );
+                    let position = file.lines.position();
+                    let backfill_finished = file.pi_backfill.is_some_and(|(saved, _)| {
+                        position.is_some_and(|new| {
+                            !batch.failed
+                                && ((new.dev, new.inode) != (saved.dev, saved.inode)
+                                    || new.offset >= saved.offset
+                                    || !batch.more)
+                        })
+                    });
+                    if backfill_finished {
+                        file.pi_backfill = None;
+                    }
                     scanned.changed |=
-                        tokens != file.usage.tokens || (primary && rate != file.usage.rate());
-                    file.dirty |= reset || was != file.lines.position();
+                        tokens != file.tokens() || (primary && rate != file.usage.rate());
+                    file.dirty |= file.pi_backfill.is_none()
+                        && (reset || backfill_finished || was != position);
                     round.consume(&path, batch.read);
                     if primary && pass.mode != Mode::Poll {
                         pass.waiting_for_title = title_batch.more && !batch.more && !batch.failed;

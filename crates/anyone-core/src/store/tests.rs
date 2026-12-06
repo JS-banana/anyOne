@@ -616,11 +616,78 @@ fn adds_transcript_schema_to_existing_v6_sessions() {
     drop(legacy);
     let (mut store, _) = Store::open_at(temp.path()).unwrap();
     let workspace = store.load().unwrap();
-    assert_eq!(pragma::<i64>(&store.conn, "user_version"), 7);
+    assert_eq!(pragma::<i64>(&store.conn, "user_version"), SCHEMA_VERSION);
     assert_eq!(workspace.sessions.len(), 1);
     assert_eq!(workspace.sessions[0].observed_model, None);
     assert_eq!(workspace.sessions[0].context_tokens, None);
     assert!(workspace.transcripts.is_empty());
+}
+
+#[test]
+fn v8_preserves_v7_session_and_cursor_state_and_upserts_only_newer_quotas() {
+    use super::quotas::{Key, Observation, Quotas, Window};
+    let temp = temp();
+    let db = temp.path().join(DB);
+    write_private(&db, b"");
+    let mut conn = Connection::open(&db).unwrap();
+    migrate(&mut conn, 0, &MIGRATIONS[..7]).unwrap();
+    seed_defaults(&mut conn).unwrap();
+    let mut legacy = Store { conn };
+    let project = legacy.insert_project(&sample_project()).unwrap();
+    let row = legacy
+        .insert_session(&new_session(project, SessionLaunch::Profile(4)))
+        .unwrap();
+    legacy.conn.execute("INSERT INTO transcript_cursors(session_id,path,dev,inode,offset,output) VALUES (?1,'pi',3,4,250,500)", [&row.id]).unwrap();
+    drop(legacy);
+
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    assert_eq!(pragma::<i64>(&store.conn, "user_version"), 8);
+    let old = store.load().unwrap();
+    assert_eq!(old.sessions[0].cost_usd, None);
+    assert_eq!(old.sessions[0].observed_effort, None);
+    let cursor = &old.transcripts[&row.id]["pi"];
+    assert_eq!(cursor.position.offset, 250);
+    assert_eq!(cursor.tokens.output, 500);
+    assert_eq!(cursor.cost_usd, None);
+    assert!(!cursor.cost_scanned);
+    assert!(old.quotas.is_empty());
+
+    let key = Key {
+        agent_kind: "codex".into(),
+        account: "/fixture/account".into(),
+        window: Window::SevenDays,
+    };
+    let update = |used_percent, observed_at_ms, resets_at_ms| Observation {
+        used_percent,
+        observed_at_ms,
+        resets_at_ms,
+    };
+    let latest = update(20.0, 10, None);
+    for observation in [
+        latest,
+        update(50.0, 9, Some(15)),
+        update(51.0, 10, Some(16)),
+    ] {
+        store
+            .save_transcripts(&row, None, [], &Quotas::from([(key.clone(), observation)]))
+            .unwrap();
+    }
+    let other = Key {
+        account: "/fixture/other".into(),
+        ..key.clone()
+    };
+    let newer = update(40.0, 11, Some(18));
+    store
+        .save_transcripts(&row, None, [], &Quotas::from([(other.clone(), newer)]))
+        .unwrap();
+    assert_eq!(
+        store.load().unwrap().quotas,
+        Quotas::from([(key.clone(), latest), (other, newer)])
+    );
+    store
+        .save_transcripts(&row, None, [], &Quotas::from([(key.clone(), newer)]))
+        .unwrap();
+    assert_eq!(store.load().unwrap().quotas[&key], newer);
 }
 
 #[test]
@@ -630,10 +697,9 @@ fn commits_all_cursor_values_atomically_and_cascades_on_session_delete() {
     let temp = temp();
     let (mut store, _) = Store::open_at(temp.path()).unwrap();
     let project = store.insert_project(&sample_project()).unwrap();
-    let row = store
+    let mut row = store
         .insert_session(&new_session(project, SessionLaunch::Profile(4)))
         .unwrap();
-    let id = row.id.as_str();
     let cursor = |path, offset, output| CursorWrite {
         path,
         position: Position {
@@ -646,9 +712,13 @@ fn commits_all_cursor_values_atomically_and_cascades_on_session_delete() {
             ..Tokens::default()
         },
         dedupe_key: Some(format!("response-{offset}")),
+        cost_usd: Some(0.25),
     };
+    row.observed_model = Some("original".into());
+    row.context_tokens = Some(1);
+    row.cost_usd = Some(0.25);
     store
-        .save_transcripts(id, Some("original"), Some(1), None, [cursor("a", 50, 600)])
+        .save_transcripts(&row, None, [cursor("a", 50, 600)], &Default::default())
         .unwrap();
     // Force the second upsert to fail, after changing the first cursor and session fields.
     store
@@ -658,14 +728,16 @@ fn commits_all_cursor_values_atomically_and_cascades_on_session_delete() {
          BEGIN SELECT RAISE(ABORT, 'test rollback'); END;",
         )
         .unwrap();
+    row.observed_model = Some("failed".into());
+    row.context_tokens = Some(2);
+    row.cost_usd = Some(0.75);
     assert!(
         store
             .save_transcripts(
-                id,
-                Some("failed"),
-                Some(2),
+                &row,
                 Some("uncommitted title"),
                 [cursor("b", 80, 500), cursor("a", 90, 800)],
+                &Default::default(),
             )
             .is_err()
     );
@@ -676,11 +748,14 @@ fn commits_all_cursor_values_atomically_and_cascades_on_session_delete() {
     );
     assert_eq!(workspace.sessions[0].context_tokens, Some(1));
     assert_eq!(workspace.sessions[0].title, None);
+    assert_eq!(workspace.sessions[0].cost_usd, Some(0.25));
+    let id = row.id.as_str();
     let files = &workspace.transcripts[id];
     assert_eq!(files.len(), 1);
     assert_eq!(files["a"].position.offset, 50);
     assert_eq!(files["a"].tokens.output, 600);
     assert_eq!(files["a"].dedupe_key.as_deref(), Some("response-50"));
+    assert_eq!(files["a"].cost_usd, Some(0.25));
     store
         .conn
         .execute("DELETE FROM sessions WHERE id = ?1", [id])

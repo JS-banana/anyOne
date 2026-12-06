@@ -10,7 +10,9 @@ use anyoned::protocol::Exit;
 use std::{
     fs::OpenOptions,
     io::{BufWriter, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 struct Fixture {
@@ -372,6 +374,209 @@ fn pi_restores_last_dedupe_key_and_ignores_claude_subdirectories() {
     let mut state = fixture.state();
     state.tick_transcripts(Instant::now());
     assert_eq!(output(&state, &path), 900);
+}
+
+fn write_tap(home: &Path, id: &str, json: &str, mtime: u64) -> PathBuf {
+    let dir = home.join("run/tap");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let path = dir.join(format!("{id}.json"));
+    let scratch = dir.join(".fixture");
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&scratch)
+        .unwrap();
+    file.write_all(json.as_bytes()).unwrap();
+    file.set_times(
+        fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(mtime)),
+    )
+    .unwrap();
+    fs::rename(scratch, &path).unwrap();
+    path
+}
+
+#[test]
+fn tap_uses_state_boundaries_and_polls_only_while_active_even_without_a_transcript() {
+    use crate::store::quotas::Window;
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let id = state.sessions[0].row.id.clone();
+    let other_id = "d712c4e0-46f8-466f-adb3-e77777777777";
+    let orphan = write_tap(
+        &fixture.home,
+        other_id,
+        r#"{"v":1,"kind":"claude","at_ms":800,"cost":{"total_cost_usd":99}}"#,
+        1,
+    );
+    let first = r#"{"v":1,"kind":"claude","at_ms":100,"cost":{"total_cost_usd":1.25},"effort":{"level":"high"},"rate_limits":{"five_hour":{"used_percentage":20,"resets_at":1700000000}}}"#;
+    let path = write_tap(&fixture.home, &id, first, 1);
+    let start = Instant::now();
+    state.tick_transcripts(start);
+    assert_eq!(state.sessions[0].transcripts.tap.probes, 0);
+    assert!(state.transcript_deadline(start).is_none());
+    assert!(state.quotas.is_empty());
+
+    state.sessions[0].row.state = Lifecycle::Running.as_str().into();
+    state.transcript_activity_changed(0, false, start);
+    state.tick_transcripts(start);
+    assert_eq!(state.sessions[0].transcripts.tap.reads, 1);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(1.25));
+    assert_eq!(
+        state.sessions[0].row.observed_effort.as_deref(),
+        Some("high")
+    );
+    let (key, quota) = state.quotas.first_key_value().unwrap();
+    assert_eq!(key.window, Window::FiveHours);
+    assert_eq!(key.account, "");
+    assert_eq!(quota.resets_at_ms, Some(1_700_000_000_000));
+
+    let changed = r#"{"v":1,"kind":"claude","at_ms":200,"cost":{"total_cost_usd":2}}"#;
+    write_tap(&fixture.home, &id, changed, 1);
+    state.tick_transcripts(start + POLL);
+    assert_eq!(state.sessions[0].transcripts.tap.probes, 2);
+    assert_eq!(state.sessions[0].transcripts.tap.reads, 1);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(1.25));
+
+    for (i, bad) in [
+        "{broken",
+        r#"{"v":9,"kind":"claude","at_ms":300}"#,
+        r#"{"v":1,"kind":"claude","at_ms":300,"cost":{"total_cost_usd":"bad"}}"#,
+        r#"{"v":1,"kind":"agy","at_ms":300}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write_tap(&fixture.home, &id, bad, i as u64 + 2);
+        state.tick_transcripts(start + POLL * (i as u32 + 2));
+        assert_eq!(state.sessions[0].row.cost_usd, Some(1.25));
+    }
+    write_tap(&fixture.home, &id, changed, 9);
+    state.tick_transcripts(start + POLL * 6);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(2.0));
+    assert_eq!(state.store.load().unwrap().sessions[0].cost_usd, Some(1.25));
+    state.sessions[0].row.state = Lifecycle::Ready.as_str().into();
+    state.transcript_activity_changed(0, true, start + POLL * 7);
+    state.tick_transcripts(start + POLL * 7);
+    assert_eq!(state.store.load().unwrap().sessions[0].cost_usd, Some(2.0));
+    assert!(state.transcript_deadline(start + SAVE_INTERVAL).is_none());
+    drop(state);
+
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"claude","at_ms":400,"cost":{"total_cost_usd":3}}"#,
+        10,
+    );
+    let mut state = fixture.state();
+    assert!(path.exists());
+    assert!(!orphan.exists());
+    state.tick_transcripts(Instant::now());
+    assert_eq!(state.sessions[0].row.cost_usd, Some(3.0));
+    let probes = state.sessions[0].transcripts.tap.probes;
+    state.tick_transcripts(Instant::now() + SAVE_INTERVAL);
+    assert_eq!(state.sessions[0].transcripts.tap.probes, probes);
+    state.archive(0).unwrap();
+    assert!(!path.exists());
+    assert!(state.sessions.is_empty());
+}
+
+#[test]
+fn agy_quota_uses_its_vendor_directory_and_keeps_newer_windows() {
+    use crate::store::quotas::Window;
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 3);
+    let row = &mut state.sessions[0].row;
+    row.vendor_data_dir = Some(fixture.path("agy.account"));
+    let id = row.id.clone();
+    let base = Instant::now();
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"agy","at_ms":99,"quota":{"gemini-5h":{"remaining_fraction":0.75,"reset_time":"2026-12-06T00:00:00Z"},"gemini-weekly":{"remaining_fraction":0.5,"reset_time":null}}}"#,
+        1,
+    );
+    state.transcript_activity_changed(0, true, base);
+    state.tick_transcripts(base);
+    let (five, seven) = state
+        .quotas
+        .iter()
+        .next()
+        .zip(state.quotas.iter().last())
+        .unwrap();
+    assert_eq!(five.0.window, Window::FiveHours);
+    assert_eq!(
+        five.0.account,
+        fixture.path("agy.account").to_str().unwrap()
+    );
+    assert_eq!(five.1.used_percent, 25.0);
+    assert_eq!(five.1.resets_at_ms, Some(1_796_515_200_000));
+    assert_eq!(seven.1.used_percent, 50.0);
+    assert_eq!(seven.1.resets_at_ms, None);
+    for (n, at) in [(1, 90), (2, 99), (3, 100)] {
+        write_tap(
+            &fixture.home,
+            &id,
+            &format!(
+                r#"{{"v":1,"kind":"agy","at_ms":{at},"quota":{{"gemini-5h":{{"remaining_fraction":0.5}}}}}}"#
+            ),
+            n + 1,
+        );
+        let now = base + Duration::from_secs(n);
+        state.transcript_activity_changed(0, true, now);
+        state.tick_transcripts(now);
+        let expected = if n == 3 { 50.0 } else { 25.0 };
+        assert_eq!(
+            state.quotas.first_key_value().unwrap().1.used_percent,
+            expected
+        );
+    }
+    assert_eq!(state.quotas, state.store.load().unwrap().quotas);
+    assert_eq!(state.sessions[0].row.cost_usd, None);
+}
+
+#[test]
+fn pi_costs_rebuild_v7_cursor_then_accumulate_across_files_without_replay() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 4);
+    let path = fixture.path("pi.jsonl");
+    let a = b"{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"responseId\":\"a\",\"usage\":{\"output\":200,\"cost\":{\"total\":0.25}}}}\n";
+    let b = b"{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"responseId\":\"b\",\"usage\":{\"output\":700,\"cost\":{\"total\":0.5}}}}\n";
+    append(&path, a);
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(0.25));
+    drop(state);
+    {
+        let db = rusqlite::Connection::open(fixture.home.join("anyone.db")).unwrap();
+        db.execute_batch("UPDATE transcript_cursors SET cost_scanned = 0, cost_usd = NULL; UPDATE sessions SET cost_usd = NULL;").unwrap();
+    }
+    append(&path, b);
+    let mut state = fixture.state();
+    assert_eq!(state.sessions[0].token_totals().output, 200);
+    state.tick_transcripts(Instant::now());
+    assert_eq!(state.sessions[0].token_totals().output, 900);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(0.75));
+    let second = fixture.path("pi-second.jsonl");
+    append(&second, b);
+    let start = bind(&mut state, &second);
+    state.tick_transcripts(start);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(1.25));
+    drop(state);
+
+    append(&second, b);
+    let mut state = fixture.state();
+    state.tick_transcripts(Instant::now());
+    assert_eq!(state.sessions[0].row.cost_usd, Some(1.25));
+    let rows = state.store.load().unwrap();
+    assert_eq!(rows.sessions[0].cost_usd, Some(1.25));
+    let files = &rows.transcripts[&rows.sessions[0].id];
+    assert_eq!(files[path.to_str().unwrap()].cost_usd, Some(0.75));
+    assert_eq!(files[second.to_str().unwrap()].cost_usd, Some(0.5));
 }
 
 #[test]

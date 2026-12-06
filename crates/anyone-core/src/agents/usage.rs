@@ -5,8 +5,13 @@ mod records;
 mod tests;
 
 use super::AgentKind;
+use crate::store::quotas::Windows;
 use records::{Record, parse};
 use std::collections::VecDeque;
+
+pub(crate) fn iso_timestamp(text: &str) -> Option<i64> {
+    records::timestamp(Some(text))
+}
 
 const RECENT_RESPONSES: usize = 64;
 const MIN_OUTPUT: u64 = 200;
@@ -63,6 +68,8 @@ pub(crate) struct Usage {
     pub tokens: Tokens,
     pub model: Option<String>,
     pub context: u64,
+    pub cost_usd: Option<f64>,
+    pub quotas: Windows,
     speed: Speed,
     claude: Claude,
     codex: Codex,
@@ -306,7 +313,17 @@ impl Usage {
                     self.speed.add(usage.output, duration);
                 }
             }
-            Record::CodexCount { at, last, total } => {
+            Record::CodexCount { at, count, quotas } => {
+                for (slot, incoming) in self.quotas.iter_mut().zip(quotas) {
+                    if let Some(obs) = incoming.filter(|obs| obs.newer_than(*slot)) {
+                        *slot = Some(obs);
+                    }
+                }
+                let Some((last, total)) = count else { return };
+                if last.is_empty() {
+                    self.codex.latest_input = at.or(self.codex.latest_input);
+                    return;
+                }
                 self.tokens = total;
                 self.context = last.context();
                 if !std::mem::take(&mut self.codex.usage_record_seen) {
@@ -320,6 +337,7 @@ impl Usage {
                 model,
                 usage,
                 duration,
+                cost_usd,
             } => {
                 self.model(model);
                 if let Some(usage) = usage {
@@ -335,6 +353,12 @@ impl Usage {
                     self.tokens = self.tokens.plus(usage);
                     self.context = usage.context();
                     self.speed.add(usage.output, duration);
+                    if let Some(cost) = cost_usd {
+                        let total = self.cost_usd.unwrap_or(0.0) + cost;
+                        if total.is_finite() {
+                            self.cost_usd = Some(total);
+                        }
+                    }
                 }
             }
             Record::AgyStep {

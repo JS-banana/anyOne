@@ -1,5 +1,26 @@
 use super::*;
 
+#[test]
+fn codex_quota_windows_are_classified_by_duration_even_on_quota_only_rows() {
+    use crate::store::quotas::Window;
+    let mut usage = Usage::default();
+    usage.observe(AgentKind::Codex, br#"{"type":"event_msg","timestamp":"2026-12-06T00:00:00.120Z","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":21.5,"window_minutes":10080,"resets_at":null},"secondary":{"used_percent":6.5,"window_minutes":300,"resets_at":1796515200}}}}"#, true);
+    let five = usage.quotas[Window::FiveHours as usize].unwrap();
+    let seven = usage.quotas[Window::SevenDays as usize].unwrap();
+    assert_eq!(
+        (five.used_percent, five.resets_at_ms),
+        (6.5, Some(1_796_515_200_000))
+    );
+    assert_eq!((seven.used_percent, seven.resets_at_ms), (21.5, None));
+    assert_eq!(five.observed_at_ms, 1_796_515_200_120);
+    usage.observe(AgentKind::Codex, br#"{"type":"event_msg","timestamp":"2026-12-05T23:00:00Z","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":51,"window_minutes":10080},"secondary":null}}}"#, true);
+    usage.observe(AgentKind::Codex, br#"{"type":"event_msg","timestamp":"2026-12-06T01:00:00Z","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":51,"window_minutes":60},"secondary":null}}}"#, true);
+    assert_eq!(usage.quotas, [Some(five), Some(seven)]);
+    assert_eq!(usage.tokens, Tokens::default());
+    usage.observe(AgentKind::Codex, br#"{"type":"event_msg","timestamp":"2026-12-06T01:00:00Z","payload":{"type":"token_count","info":{"last_token_usage":{"output_tokens":400},"total_token_usage":{"output_tokens":500}},"rate_limits":null}}"#, true);
+    assert_eq!(usage.tokens.output, 500);
+}
+
 fn read(usage: &mut Usage, kind: AgentKind, lines: &str) {
     for line in lines.lines() {
         usage.observe(kind, line.as_bytes(), true);

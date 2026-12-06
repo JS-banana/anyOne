@@ -1,0 +1,198 @@
+#[path = "../../../anyone/src/payload.rs"]
+mod payload;
+
+use super::{
+    Uuid,
+    model::{Session, uuid_text},
+};
+use crate::{
+    agents::usage::iso_timestamp,
+    store::{
+        self,
+        quotas::{Observation, Windows, seconds_to_ms},
+    },
+};
+use payload::{AgyReset, ClaudeEffort, Delivery, Fields, VERSION};
+use std::{
+    fs::{self, File, Metadata},
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+const MAX_DELIVERY: u64 = 1024 * 1024 + 256;
+
+pub(super) fn supported(kind: &str) -> bool {
+    matches!(kind, "claude" | "agy")
+}
+
+fn directory(home: &Path) -> Option<PathBuf> {
+    // SAFETY: getuid takes no arguments and has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let run = home.join("run");
+    let metadata = fs::symlink_metadata(&run).ok()?;
+    if !metadata.is_dir() || metadata.uid() != uid {
+        return None;
+    }
+    let tap = run.join("tap");
+    let metadata = fs::symlink_metadata(&tap).ok()?;
+    (metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0).then_some(tap)
+}
+
+fn file_path(home: &Path, uuid: Uuid) -> Option<PathBuf> {
+    Some(directory(home)?.join(format!("{}.json", uuid_text(&uuid))))
+}
+
+pub(super) fn remove(home: &Path, uuid: Uuid) {
+    if let Some(path) = file_path(home, uuid) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub(super) fn remove_orphans(home: &Path, sessions: &[Session]) {
+    let Some(entries) = directory(home).and_then(|tap| fs::read_dir(tap).ok()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(uuid) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .and_then(|name| Uuid::new(name.as_bytes().try_into().ok()?))
+            && !sessions.iter().any(|session| session.uuid == uuid)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TapFile {
+    modified: Option<SystemTime>,
+    #[cfg(test)]
+    pub(super) probes: usize,
+    #[cfg(test)]
+    pub(super) reads: usize,
+}
+
+impl TapFile {
+    fn read(&mut self, home: &Path, uuid: Uuid) -> Option<Delivery> {
+        #[cfg(test)]
+        {
+            self.probes += 1;
+        }
+        let path = file_path(home, uuid)?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                self.modified = None;
+                return None;
+            }
+        };
+        // SAFETY: getuid takes no arguments and has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let valid = |m: &Metadata| m.is_file() && m.uid() == uid && m.mode() & 0o777 == 0o600;
+        if !valid(&metadata) || Some(metadata.modified().ok()?) == self.modified {
+            return None;
+        }
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        if !valid(&metadata) || metadata.len() > MAX_DELIVERY {
+            return None;
+        }
+        let modified = metadata.modified().ok()?;
+        if self.modified == Some(modified) {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(MAX_DELIVERY + 1).read_to_end(&mut bytes).ok()?;
+        self.modified = Some(modified);
+        if bytes.len() as u64 > MAX_DELIVERY {
+            return None;
+        }
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        home: &Path,
+        uuid: Uuid,
+        row: &mut store::Session,
+    ) -> (Windows, bool) {
+        let mut windows = Windows::default();
+        let Some(delivery) = self.read(home, uuid) else {
+            return (windows, false);
+        };
+        let at = delivery.at_ms;
+        if delivery.v != VERSION
+            || at <= 0
+            || row.dispatched_at.is_some_and(|time| at < time / 1000)
+        {
+            return (windows, false);
+        }
+        let observation = |used_percent, resets_at_ms| Observation {
+            used_percent,
+            resets_at_ms,
+            observed_at_ms: at,
+        };
+        let mut changed = false;
+        match (row.agent_kind.as_str(), delivery.fields) {
+            ("claude", Fields::Claude(fields)) => {
+                if let Some(limits) = fields.rate_limits {
+                    windows = [limits.five_hour, limits.seven_day].map(|window| {
+                        let window = window.filter(|window| window.used_percentage >= 0.0)?;
+                        Some(observation(
+                            window.used_percentage,
+                            window.resets_at.and_then(seconds_to_ms),
+                        ))
+                    });
+                }
+                if row.tap_observed_at.is_none_or(|prev| at >= prev) {
+                    let cost = fields
+                        .cost
+                        .map(|cost| cost.total_cost_usd)
+                        .filter(|cost| *cost >= 0.0);
+                    let effort = fields.effort.map(|effort| match effort {
+                        ClaudeEffort::Level { level } | ClaudeEffort::Text(level) => level,
+                    });
+                    changed = row.tap_observed_at != Some(at)
+                        || row.cost_usd != cost
+                        || row.observed_effort != effort;
+                    row.tap_observed_at = Some(at);
+                    row.cost_usd = cost;
+                    row.observed_effort = effort;
+                }
+            }
+            ("agy", Fields::Agy(fields)) => {
+                if let Some(quota) = fields.quota {
+                    windows = [quota.five_hour, quota.seven_day].map(|window| {
+                        let window =
+                            window.filter(|w| (0.0..=1.0).contains(&w.remaining_fraction))?;
+                        let resets = match window.reset_time {
+                            Some(AgyReset::UnixSeconds(seconds)) => seconds_to_ms(seconds),
+                            Some(AgyReset::Iso8601(text)) => {
+                                iso_timestamp(&text).filter(|&time| time > 0)
+                            }
+                            None => None,
+                        };
+                        Some(observation(
+                            (1.0 - window.remaining_fraction) * 100.0,
+                            resets,
+                        ))
+                    });
+                }
+            }
+            _ => (),
+        }
+        (windows, changed)
+    }
+}
