@@ -428,4 +428,6 @@ fn read_exact(
 }
 
 #[cfg(test)]
+mod launch_services_tests;
+#[cfg(test)]
 mod tests;
