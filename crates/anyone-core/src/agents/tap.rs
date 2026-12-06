@@ -103,7 +103,10 @@ impl<'a> TapInvocation<'a> {
         let mut status = Map::new();
         for (key, value) in &configured {
             let display = match (kind, key.as_str()) {
-                (_, "padding") | (AgentKind::Claude, "refreshInterval") => value.is_number(),
+                (_, "padding") => value.is_u64(),
+                (AgentKind::Claude, "refreshInterval") => {
+                    value.as_u64().is_some_and(|seconds| seconds > 0)
+                }
                 (AgentKind::Agy, "enabled" | "stack_with_default") => value.is_boolean(),
                 _ => false,
             };

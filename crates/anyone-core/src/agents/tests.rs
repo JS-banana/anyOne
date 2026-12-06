@@ -271,6 +271,80 @@ fn status_line_injection_skips_missing_tap_explicit_config_and_unsupported_kind(
 }
 
 #[test]
+fn status_line_injection_copies_only_valid_display_values() {
+    let temp = temp();
+    let root = temp.path();
+    let executable = tap_executable(&root.join("anyoned"));
+    fixture(&executable, b"");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let managed = root.join("managed.json");
+    let agy_settings = root.join(".gemini/antigravity-cli/settings.json");
+    for (kind, path, input, expected) in [
+        (
+            AgentKind::Claude,
+            &managed,
+            json!({"padding":1.5,"refreshInterval":1}),
+            json!({"refreshInterval":1}),
+        ),
+        (
+            AgentKind::Claude,
+            &managed,
+            json!({"padding":0,"refreshInterval":0}),
+            json!({"padding":0}),
+        ),
+        (
+            AgentKind::Claude,
+            &managed,
+            json!({"padding":true,"refreshInterval":1.5}),
+            json!({}),
+        ),
+        (
+            AgentKind::Agy,
+            &agy_settings,
+            json!({"padding":1.5,"enabled":"false","stack_with_default":false}),
+            json!({"stack_with_default":false}),
+        ),
+        (
+            AgentKind::Agy,
+            &agy_settings,
+            json!({"padding":-1,"enabled":true,"stack_with_default":1}),
+            json!({"enabled":true}),
+        ),
+    ] {
+        let mut status = input.as_object().unwrap().clone();
+        status.insert("type".into(), json!("command"));
+        status.insert("command".into(), json!("echo custom"));
+        fixture(path, json!({"statusLine":status}).to_string());
+        let row = session(kind, root);
+        let spec = launch_in_environment(
+            &row,
+            &detected(),
+            vec![("HOME".into(), root.as_os_str().into())],
+            Some(TapInvocation::new(root, Some(&executable)).with_managed(&managed)),
+        )
+        .unwrap();
+        let index = spec
+            .argv
+            .iter()
+            .position(|argument| argument == "--settings")
+            .unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_str(spec.argv[index + 1].to_str().unwrap()).unwrap();
+        let status = value["statusLine"].as_object_mut().unwrap();
+        assert_eq!(status.remove("type"), Some(json!("command")));
+        assert!(
+            status
+                .remove("command")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains(" tap ")
+        );
+        assert_eq!(status, expected.as_object().unwrap());
+    }
+}
+
+#[test]
 fn agy_injection_stacks_with_builtin_only_without_custom_command_and_limits_settings_size() {
     let temp = temp();
     let root = temp.path();
