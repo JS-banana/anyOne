@@ -626,9 +626,8 @@ fn killed_daemon_disconnects_both_screens_and_next_spawn_restarts() {
     let mut ready = ids.map(|_| rx.recv_timeout(Duration::from_secs(3)).unwrap());
     ready.sort_unstable_by_key(|summary| summary.0);
     assert_eq!(ready, ids.map(|id| (id, "ready".into(), None, false)));
-    let old = daemon.pid();
-    // SAFETY: the pid came from the daemon launched in our private test home.
-    assert_eq!(unsafe { libc::kill(old, libc::SIGKILL) }, 0);
+    let old = daemon.process();
+    old.signal(libc::SIGKILL).unwrap();
     let mut exits = [0; 2];
     for id in &mut exits {
         let (actual, _, exit, failed) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -641,7 +640,7 @@ fn killed_daemon_disconnects_both_screens_and_next_spawn_restarts() {
     exits.sort_unstable();
     assert_eq!(exits, ids);
     let new = spawn();
-    assert_ne!(daemon.pid(), old);
+    assert_ne!(daemon.pid(), old.pid);
     assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap().0, new);
     rt.close(new).unwrap();
 }

@@ -18,7 +18,7 @@ fn running(pid: i32) -> i64 {
     start_time(pid).unwrap().unwrap()
 }
 
-fn start_old_with_sleep(daemon: &RealDaemon, old: PathBuf) -> (Uuid, DaemonProcess, DaemonProcess) {
+fn start_old_with_sleep(daemon: &RealDaemon, old: PathBuf) -> (Uuid, DaemonProcess, (i32, i64)) {
     let home = daemon.home();
     let uuid = reconciliation::insert_missing(home, home, "Starting");
     let old_runtime = Runtime::start(Box::new(|_, _| {}), Some(old), Some(home.into())).unwrap();
@@ -35,12 +35,20 @@ fn start_old_with_sleep(daemon: &RealDaemon, old: PathBuf) -> (Uuid, DaemonProce
             Default::default(),
         )
         .unwrap();
-    let old_pid = daemon.pid();
-    let process = |pid| DaemonProcess {
-        pid,
-        started_at: running(pid),
-    };
-    (uuid, process(old_pid), process(sleep.pid))
+    (uuid, daemon.process(), (sleep.pid, running(sleep.pid)))
+}
+
+#[test]
+fn audit_token_signals_only_its_live_daemon_instance() {
+    let daemon = RealDaemon::new();
+    let (old, _) = copies(&daemon);
+    let (_, old, _) = start_old_with_sleep(&daemon, old);
+    old.signal(libc::SIGTERM).unwrap();
+    eventually(|| confirm_old_process(old.pid, old.started_at).unwrap() == OldProcess::Gone);
+    assert_eq!(
+        old.signal(libc::SIGTERM).unwrap_err().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 #[test]
@@ -48,7 +56,7 @@ fn confirmed_update_disconnects_before_stopping_sessions_and_reconciles_to_dorma
     let daemon = RealDaemon::new();
     let home = daemon.home();
     let (old, new) = copies(&daemon);
-    let (uuid, old, sleep) = start_old_with_sleep(&daemon, old);
+    let (uuid, old, (sleep_pid, sleep_started)) = start_old_with_sleep(&daemon, old);
 
     let mut client = Client::open_inner(home, None, Some(new));
     let (snapshot, ..) = client
@@ -56,7 +64,7 @@ fn confirmed_update_disconnects_before_stopping_sessions_and_reconciles_to_dorma
     assert_eq!(snapshot.daemon_alive_sessions, 1);
     assert!(!snapshot.daemon_updating);
     assert_eq!(daemon.pid(), old.pid);
-    assert_eq!(running(sleep.pid), sleep.started_at);
+    assert_eq!(running(sleep_pid), sleep_started);
 
     let restart = client.workspace.restart_daemon().unwrap();
     client.snapshot(|s| s.daemon_updating);
@@ -79,7 +87,7 @@ fn confirmed_update_disconnects_before_stopping_sessions_and_reconciles_to_dorma
         OldProcess::Gone
     );
     assert_eq!(
-        confirm_old_process(sleep.pid, sleep.started_at).unwrap(),
+        confirm_old_process(sleep_pid, sleep_started).unwrap(),
         OldProcess::Gone
     );
     assert_ne!(daemon.pid(), old.pid);
@@ -103,12 +111,7 @@ struct PausedDaemon(DaemonProcess);
 
 impl Drop for PausedDaemon {
     fn drop(&mut self) {
-        let DaemonProcess { pid, started_at } = self.0;
-        if confirm_old_process(pid, started_at).is_ok_and(|state| state == OldProcess::StillRunning)
-        {
-            // SAFETY: resume only the matching daemon in this test's private home.
-            unsafe { libc::kill(pid, libc::SIGCONT) };
-        }
+        let _ = self.0.signal(libc::SIGCONT);
     }
 }
 
@@ -122,8 +125,7 @@ fn stuck_daemon_times_out_without_force_kill_and_rejects_launches_during_update(
     let (snapshot, ..) = client.snapshot(|s| s.daemon_outdated && s.daemon_alive_sessions == 1);
     let project = session(&snapshot, uuid).unwrap().project_id;
     assert_eq!(running(old.pid), old.started_at);
-    // SAFETY: pause the real daemon started in this test's private home only.
-    assert_eq!(unsafe { libc::kill(old.pid, libc::SIGSTOP) }, 0);
+    old.signal(libc::SIGSTOP).unwrap();
     let paused = PausedDaemon(old);
 
     let restart = client.workspace.restart_daemon().unwrap();

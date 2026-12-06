@@ -139,7 +139,7 @@ struct PTYSessionTests {
           """
           #!/bin/sh
           printf '%s\\n' "$$" > "$ANYONE_HOME/daemon.pid"
-          exec /bin/sleep 30
+          exec /bin/sleep 2
           """, in: home)
       }.value
       let terminal = LiveTerminal()
@@ -322,7 +322,7 @@ struct PTYSessionTests {
       decoding: UnsafeBufferPointer(start: screen.text.ptr, count: screen.text.len), as: UTF8.self
     )
     #expect(text.contains("anyOne-ok"))
-    #expect(fixtureDaemonPID(in: home) != nil)
+    #expect(fixtureDaemonToken(in: home) != nil)
     #expect(anyone_session_close(runtime, result.id) == UInt32(AnyoneOk.rawValue))
   }
 
@@ -341,7 +341,7 @@ struct PTYSessionTests {
   }
 
   // Check that the socket peer really runs this test's copy before signaling it.
-  private static func fixtureDaemonPID(in home: URL) -> pid_t? {
+  private static func fixtureDaemonToken(in home: URL) -> audit_token_t? {
     let path = home.appendingPathComponent("run/anyoned.sock").path
     let bytes = Array(path.utf8CString)
     var address = sockaddr_un()
@@ -363,6 +363,11 @@ struct PTYSessionTests {
     var pid: pid_t = 0
     var size = socklen_t(MemoryLayout<pid_t>.size)
     guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0, pid > 1 else { return nil }
+    var token = audit_token_t()
+    size = socklen_t(MemoryLayout<audit_token_t>.size)
+    guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0,
+      size == MemoryLayout<audit_token_t>.size, token.val.5 == UInt32(pid)
+    else { return nil }
     // Darwin sys/proc_info.h defines PROC_PIDPATHINFO_MAXSIZE as 4 * MAXPATHLEN.
     let capacity = 4 * Int(MAXPATHLEN)
     var executable = [UInt8](repeating: 0, count: capacity)
@@ -371,7 +376,7 @@ struct PTYSessionTests {
     let expected = home.appendingPathComponent("anyoned-test").path
     guard let resolved = realpath(expected, nil) else { return nil }
     defer { free(resolved) }
-    return actual == String(cString: resolved) ? pid : nil
+    return actual == String(cString: resolved) ? token : nil
   }
 
   private static func makeExecutable(
@@ -391,8 +396,9 @@ struct PTYSessionTests {
   }
 
   private static func removeDaemonHome(_ home: URL) {
-    if let pid = fixtureDaemonPID(in: home) ?? readPID(home.appendingPathComponent("daemon.pid")) {
-      _ = kill(pid, SIGTERM)
+    if var token = fixtureDaemonToken(in: home) {
+      #expect(proc_signal_with_audittoken(&token, SIGTERM) == 0)
+      let pid = pid_t(token.val.5)
       let deadline = ContinuousClock.now + .seconds(5)
       while ContinuousClock.now < deadline && (kill(pid, 0) == 0 || errno != ESRCH) {
         Thread.sleep(forTimeInterval: 0.01)

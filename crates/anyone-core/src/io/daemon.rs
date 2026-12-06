@@ -26,6 +26,33 @@ pub(super) enum Handshake {
 pub(crate) struct DaemonProcess {
     pub pid: libc::pid_t,
     pub started_at: i64,
+    token: AuditToken,
+}
+
+// Darwin's audit_token_t is eight uint32_t values. The sixth holds the PID;
+// libproc also checks the PID version in the token when delivering a signal.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AuditToken([u32; 8]);
+
+unsafe extern "C" {
+    fn proc_signal_with_audittoken(token: *mut AuditToken, signal: libc::c_int) -> libc::c_int;
+}
+
+impl DaemonProcess {
+    pub(crate) fn signal(self, signal: libc::c_int) -> io::Result<()> {
+        self.token.signal(signal)
+    }
+}
+
+impl AuditToken {
+    fn signal(mut self, signal: libc::c_int) -> io::Result<()> {
+        // SAFETY: libproc borrows a complete audit_token_t for this call.
+        match unsafe { proc_signal_with_audittoken(&mut self, signal) } {
+            0 => Ok(()),
+            errno => Err(io::Error::from_raw_os_error(errno)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -210,48 +237,47 @@ fn handshake(
     Ok(Handshake::Ready(stream, version))
 }
 
-fn peer_process(stream: &UnixStream, pid: libc::pid_t) -> Option<DaemonProcess> {
-    if peer_pid(stream).ok()? != pid {
+pub(super) fn peer_process(stream: &UnixStream, pid: libc::pid_t) -> Option<DaemonProcess> {
+    let token: AuditToken = peer_option(stream, libc::LOCAL_PEERTOKEN, AuditToken([0; 8])).ok()?;
+    if peer_pid(stream).ok()? != pid || i32::try_from(token.0[5]).ok()? != pid {
         return None;
     }
     let started_at = observe::start_time(pid).ok()??;
-    // No events can arrive before the first session request. Make sure the
-    // peer was still connected while we read its start time, ruling out a PID
-    // reused between hello and the process lookup.
-    let mut byte = 0u8;
-    // SAFETY: the connected fd is live and the one-byte output is writable.
-    let n = unsafe {
-        libc::recv(
-            stream.as_raw_fd(),
-            std::ptr::from_mut(&mut byte).cast(),
-            1,
-            libc::MSG_PEEK | libc::MSG_DONTWAIT,
-        )
-    };
-    (n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock)
-        .then_some(DaemonProcess { pid, started_at })
+    Some(DaemonProcess {
+        pid,
+        started_at,
+        token,
+    })
 }
 
 fn peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
-    let mut pid: libc::pid_t = 0;
-    let mut len = size_of_val(&pid) as libc::socklen_t;
-    // SAFETY: getsockopt writes a pid_t to the provided buffer and updates len.
+    let pid = peer_option(stream, libc::LOCAL_PEERPID, 0 as libc::pid_t)?;
+    if pid <= 1 {
+        return Err(invalid_handshake());
+    }
+    Ok(pid)
+}
+
+fn peer_option<T>(stream: &UnixStream, option: libc::c_int, mut value: T) -> io::Result<T> {
+    let mut len = size_of_val(&value) as libc::socklen_t;
+    // SAFETY: callers supply the C integer or audit token matching the socket
+    // option. The initialized buffer and len are writable for this call.
     if unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),
             libc::SOL_LOCAL,
-            libc::LOCAL_PEERPID,
-            std::ptr::from_mut(&mut pid).cast(),
+            option,
+            std::ptr::from_mut(&mut value).cast(),
             &mut len,
         )
     } < 0
     {
         return Err(io::Error::last_os_error());
     }
-    if len as usize != size_of_val(&pid) || pid <= 1 {
+    if len as usize != size_of_val(&value) {
         return Err(invalid_handshake());
     }
-    Ok(pid)
+    Ok(value)
 }
 
 fn invalid_handshake() -> io::Error {

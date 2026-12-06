@@ -154,15 +154,9 @@ fn terminate(process: DaemonProcess) -> Result<bool, Error> {
     if old_daemon(process)? == OldProcess::Gone {
         return Ok(false);
     }
-    // SAFETY: a positive socket peer PID was verified during hello, and its
-    // start time still matches. Signal only that process, never its group.
-    if unsafe { libc::kill(process.pid, libc::SIGTERM) } == 0 {
-        return Ok(true);
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        Ok(false)
-    } else {
-        Err(error.into())
+    match process.signal(libc::SIGTERM) {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }

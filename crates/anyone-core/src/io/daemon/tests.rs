@@ -43,26 +43,15 @@ fn hello_selects_compatible_replace_or_incompatible() {
     const CURRENT: &str = "0.1.0+exe.1.2.3.4";
     use DaemonVersion::{Current, Outdated};
     let pid = std::process::id() as i32;
-    let process = Some(DaemonProcess {
-        pid,
-        started_at: observe::start_time(pid).unwrap().unwrap(),
-    });
     let v1 = protocol::VERSION;
     let v2 = v1 + 1;
     for (version, build, expected, alive, shutdown, result) in [
-        (v1, CURRENT, Some(CURRENT), 0, None, Some(Current)),
+        (v1, CURRENT, Some(CURRENT), 0, None, Some(false)),
         (v1, "other", Some(CURRENT), 0, Some(false), None),
-        (v1, "other", Some(CURRENT), 1, None, Some(Outdated(process))),
-        (
-            v1,
-            "other",
-            Some(CURRENT),
-            0,
-            Some(true),
-            Some(Outdated(process)),
-        ),
-        (v1, "0.1.0", Some(CURRENT), 1, None, Some(Outdated(process))),
-        (v1, "other", None, 0, None, Some(Current)),
+        (v1, "other", Some(CURRENT), 1, None, Some(true)),
+        (v1, "other", Some(CURRENT), 0, Some(true), Some(true)),
+        (v1, "0.1.0", Some(CURRENT), 1, None, Some(true)),
+        (v1, "other", None, 0, None, Some(false)),
         (v2, "other", Some(CURRENT), 0, Some(false), None),
         (v2, "other", Some(CURRENT), 0, Some(true), None),
         (v2, "other", Some(CURRENT), 1, None, None),
@@ -122,7 +111,15 @@ fn hello_selects_compatible_replace_or_incompatible() {
         let handshake = handshake(client, &attempt, expected, expected.is_some()).unwrap();
         match (result, shutdown, handshake) {
             (Some(expected), _, Handshake::Ready(socket, actual)) => {
-                assert_eq!(actual, expected);
+                if expected {
+                    let Outdated(Some(process)) = actual else {
+                        panic!("missing peer identity: {actual:?}");
+                    };
+                    assert_eq!(process.pid, pid);
+                    assert_eq!(Some(process.started_at), observe::start_time(pid).unwrap());
+                } else {
+                    assert_eq!(actual, Current);
+                }
                 assert_eq!(
                     (&socket).read(&mut [0]).unwrap_err().kind(),
                     io::ErrorKind::WouldBlock

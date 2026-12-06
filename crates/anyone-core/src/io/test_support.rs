@@ -156,6 +156,11 @@ impl RealDaemon {
         self.peer().unwrap().1
     }
 
+    pub fn process(&self) -> super::DaemonProcess {
+        let (socket, pid) = self.peer().unwrap();
+        super::daemon::peer_process(&socket, pid).unwrap()
+    }
+
     pub(super) fn peer(&self) -> Option<(UnixStream, i32)> {
         let mut socket = UnixStream::connect(self.home().join("run/anyoned.sock")).ok()?;
         let timeout = Some(Duration::from_millis(250));
@@ -185,9 +190,10 @@ impl RealDaemon {
 
 impl Drop for RealDaemon {
     fn drop(&mut self) {
-        if let Some((_, pid)) = self.peer() {
-            // SAFETY: this is the real daemon started in our exclusive temp home.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+        if let Some((socket, pid)) = self.peer()
+            && let Some(process) = super::daemon::peer_process(&socket, pid)
+        {
+            process.signal(libc::SIGTERM).unwrap();
             let socket = self.home().join("run/anyoned.sock");
             eventually(|| !socket.exists());
         }
