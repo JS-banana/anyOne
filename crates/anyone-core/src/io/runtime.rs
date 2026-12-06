@@ -39,7 +39,7 @@ pub(crate) fn utility_qos() -> io::Result<()> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Invalid,
     Unknown,
@@ -54,6 +54,7 @@ pub enum Error {
     DaemonChanged,
     DaemonExecutableUnavailable,
     DaemonProcessUnavailable,
+    DaemonStartup(String),
 }
 
 #[derive(Debug)]

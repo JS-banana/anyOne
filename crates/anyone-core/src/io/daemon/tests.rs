@@ -299,6 +299,36 @@ fn incompatible_live_sessions_report_once_and_reject_future_spawns() {
 }
 
 #[test]
+fn idle_replacement_starts_the_requested_non_main_executable_directly() {
+    let daemon = RealDaemon::new();
+    let home = daemon.home();
+    let Handshake::Ready(old, None) =
+        connect(home, Some(daemon.executable()), true, || false).unwrap()
+    else {
+        panic!("expected the original daemon");
+    };
+    let old_pid = peer_pid(&old).unwrap();
+    drop(old);
+
+    let bundle = home.join("Tools.app/Contents");
+    fs::create_dir_all(bundle.join("MacOS")).unwrap();
+    fs::write(
+        bundle.join("Info.plist"),
+        r#"<?xml version="1.0"?><plist version="1.0"><dict>
+        <key>CFBundleExecutable</key><string>Tools</string>
+        </dict></plist>"#,
+    )
+    .unwrap();
+    let binary = bundle.join("MacOS/anyoned");
+    fs::copy(daemon.executable(), &binary).unwrap();
+    let Handshake::Ready(new, None) = connect(home, Some(&binary), true, || false).unwrap() else {
+        panic!("expected the requested executable's identity after replacement");
+    };
+    assert_ne!(peer_pid(&new).unwrap(), old_pid);
+    assert!(observe::start_time(old_pid).unwrap().is_none());
+}
+
+#[test]
 fn startup_process_that_exits_is_launched_only_once() {
     let home = temp();
     let binary = home.path().join("fail");
@@ -459,7 +489,15 @@ fn launch_log_rejects_a_symlink_home_with_a_trailing_slash() {
     let alias = home.path().join("alias");
     symlink(&target, &alias).unwrap();
     let with_slash = format!("{}/", alias.display());
-    assert!(launch::launch(Path::new("/usr/bin/true"), Path::new(&with_slash)).is_err());
+    assert!(
+        connect(
+            Path::new(&with_slash),
+            Some(Path::new("/usr/bin/true")),
+            true,
+            || false,
+        )
+        .is_err()
+    );
     assert_eq!(
         fs::metadata(&target).unwrap().permissions().mode() & 0o777,
         0o755

@@ -85,6 +85,7 @@ impl From<io::Error> for AnyoneStatus {
             DaemonChanged => Self::AnyoneDaemonChanged,
             DaemonExecutableUnavailable => Self::AnyoneDaemonExecutableUnavailable,
             DaemonProcessUnavailable => Self::AnyoneDaemonProcessUnavailable,
+            DaemonStartup(_) => Self::AnyoneLaunchError,
         }
     }
 }

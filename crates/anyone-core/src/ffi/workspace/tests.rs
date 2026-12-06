@@ -14,6 +14,37 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[test]
+fn daemon_startup_timeout_is_forwarded_as_a_command_error_detail() {
+    let detail = "anyoned startup failed while waiting for the daemon socket: timed out. See /tmp/test/run/anyoned.start.log";
+    let mut copied: Option<(u64, AnyoneStatus, String)> = None;
+    unsafe extern "C" fn receive_detail(context: *mut c_void, event: *const AnyoneWorkspaceEvent) {
+        // SAFETY: the test lends this slot during emit, and event borrows its text for this call.
+        unsafe {
+            let event = &*event;
+            *context.cast::<Option<(u64, AnyoneStatus, String)>>() = Some((
+                event.request,
+                event.status,
+                text(event.error_detail).unwrap().to_owned(),
+            ));
+        }
+    }
+    let callback = ForeignCallback {
+        function: receive_detail,
+        ctx: ptr::from_mut(&mut copied).cast(),
+    };
+    callback.emit(state::Event::Command {
+        request: 42,
+        result: Err(state::Error::Runtime(io::Error::DaemonStartup(
+            detail.into(),
+        ))),
+    });
+    assert_eq!(
+        copied,
+        Some((42, AnyoneStatus::AnyoneLaunchError, detail.into()))
+    );
+}
+
 #[derive(Debug)]
 struct Snapshot {
     projects: Vec<(i64, String, String)>,

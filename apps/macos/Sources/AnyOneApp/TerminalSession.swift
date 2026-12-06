@@ -132,6 +132,11 @@ private let onTerminalEvent:
     Unmanaged<TerminalEvents>.fromOpaque(ctx).takeUnretainedValue().receive(event.pointee)
   }
 
+func bundledDaemonURL(in bundle: Bundle = .main) -> URL? {
+  let helper = bundle.bundleURL.appending(path: "Contents/Helpers/anyoned.app")
+  return Bundle(url: helper)?.executableURL
+}
+
 // Rust synchronizes calls on the live handle. ARC keeps it alive through
 // concurrent calls, and its final release joins before dropping the callback.
 final class TerminalRuntime: @unchecked Sendable {
@@ -159,7 +164,7 @@ final class TerminalRuntime: @unchecked Sendable {
   init(events: TerminalEvents = TerminalEvents(), daemonURL: URL? = nil, home: URL? = nil) throws {
     self.events = events
     workspaceOwner = nil
-    let executable = daemonURL ?? Bundle.main.url(forAuxiliaryExecutable: "anyoned")
+    let executable = daemonURL ?? bundledDaemonURL()
     let handle = withTerminalText(home?.path ?? "") { home in
       withTerminalText(executable?.path ?? "") { daemon in
         anyone_runtime_new_at(

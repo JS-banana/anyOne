@@ -303,7 +303,7 @@ impl State {
             self.schedule_list();
         }
         if stale || !retry {
-            self.complete_attach_focus(uuid, Err(Error::Runtime(error)));
+            self.complete_attach_focus(uuid, Err(Error::Runtime(error.clone())));
         }
         self.warn(Error::Runtime(error));
     }

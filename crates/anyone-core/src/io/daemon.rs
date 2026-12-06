@@ -14,13 +14,14 @@ use std::{
 };
 
 const RETRY_SLICE: Duration = Duration::from_millis(20);
+const APP_START_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub(super) enum Handshake {
     Ready(UnixStream, Option<OutdatedPeer>),
     Absent,
     Replace(libc::pid_t),
-    ReplacementPending,
+    ReplacementPending(io::Error),
     Incompatible,
 }
 
@@ -84,67 +85,90 @@ pub(super) fn connect(
     stopping: impl Fn() -> bool,
 ) -> io::Result<Handshake> {
     let path = home.join("run/anyoned.sock");
-    let attempt = Attempt {
+    let mut attempt = Attempt {
         deadline: Instant::now() + Duration::from_secs(2),
         stopping: &stopping,
     };
+    // Resolve how this executable will be started before hello can shut down
+    // an idle peer. A bundle may contain executables other than its main one.
+    let target = executable.map(launch::Target::new);
     let mut replaced = false;
+    let mut started = None;
+    let mut stage = launch::StartupStage::Socket;
     let result = (|| {
-        let mut child: Option<launch::Child> = None;
         loop {
             attempt.slice()?;
             let state = match UnixStream::connect(&path) {
-                Ok(socket) => handshake(
-                    socket,
-                    &attempt,
-                    executable,
-                    launch_if_absent && executable.is_some(),
-                ),
-                Err(error) if !launch_if_absent && child.is_none() && absent(&error) => {
+                Ok(socket) => {
+                    stage = launch::StartupStage::Handshake;
+                    handshake(
+                        socket,
+                        &attempt,
+                        executable,
+                        launch_if_absent && executable.is_some(),
+                    )
+                }
+                Err(error) if !launch_if_absent && started.is_none() && absent(&error) => {
                     Ok(Handshake::Absent)
                 }
                 Err(error) => Err(error),
             };
-            let binary = match state {
-                Ok(Handshake::Replace(pid)) if child.is_none() => {
-                    let binary = executable.ok_or_else(invalid_handshake)?;
+            let to_launch = match state {
+                Ok(Handshake::Replace(pid)) if started.is_none() => {
+                    let target = target.ok_or_else(invalid_handshake)?;
                     wait_for_exit(pid, &attempt)?;
                     replaced = true;
-                    Some(binary)
+                    Some(target)
                 }
                 Ok(Handshake::Replace(_)) => return Err(invalid_handshake()),
                 Ok(state) => {
                     attempt.check_stopping()?;
                     return Ok(state);
                 }
-                Err(error) if (launch_if_absent || child.is_some()) && retry_start(&error) => {
+                Err(error) if (launch_if_absent || started.is_some()) && retry_start(&error) => {
                     // Our child may have lost anyoned.lock to a concurrent launch.
                     // Try the endpoint before treating that child's exit as failure.
-                    if child.as_mut().is_some_and(|child| !child.running()) {
+                    if let Some(launch::Started::Direct(child)) = started.as_mut()
+                        && !child.running()
+                    {
                         return Err(io::Error::other(
                             "anyoned exited during startup; see anyoned.start.log",
                         ));
                     }
-                    let Some(binary) = executable else {
-                        return Err(error);
-                    };
-                    child.is_none().then_some(binary)
+                    started.is_none().then_some(target.ok_or(error)?)
                 }
                 Err(error) => return Err(error),
             };
-            if let Some(binary) = binary {
+            if let Some(target) = to_launch {
                 attempt.slice()?;
-                child = Some(launch::launch(binary, home)?);
+                if matches!(target, launch::Target::App(_)) {
+                    attempt.deadline = Instant::now() + APP_START_TIMEOUT;
+                    stage = launch::StartupStage::Socket;
+                }
+                started = Some(target.launch(home, &attempt)?);
             }
             std::thread::sleep(attempt.slice()?);
         }
-    })();
+    })()
+    .map_err(|error| match &started {
+        Some(launch::Started::App(log)) => launch::report_start_error(log, home, stage, error),
+        _ => error,
+    });
     // Only offer a launch-only retry once shutdown was acknowledged and the
     // old process is gone. Original startup errors keep their usual path.
     if replaced && !stopping() && !matches!(result, Ok(Handshake::Ready(..))) {
-        Ok(Handshake::ReplacementPending)
+        Ok(Handshake::ReplacementPending(
+            result.err().unwrap_or_else(invalid_handshake),
+        ))
     } else {
         result
+    }
+}
+
+pub(super) fn connect_error(error: io::Error) -> super::Error {
+    match error.downcast::<launch::StartupFailure>() {
+        Ok(failure) => super::Error::DaemonStartup(failure.0),
+        Err(_) => super::Error::System,
     }
 }
 
@@ -409,5 +433,7 @@ fn read_exact(
     Ok(())
 }
 
+#[cfg(test)]
+mod launch_services_tests;
 #[cfg(test)]
 mod tests;
