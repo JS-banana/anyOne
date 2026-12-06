@@ -419,6 +419,12 @@ impl ForeignCallback {
                         send(&event);
                         return;
                     }
+                    Err(state::Error::Runtime(io::Error::DaemonStartup(detail))) => {
+                        event.status = AnyoneStatus::AnyoneLaunchError;
+                        event.error_detail = AnyoneText::borrowed(&detail);
+                        send(&event);
+                        return;
+                    }
                     Err(error) => event.status = error.into(),
                 }
             }

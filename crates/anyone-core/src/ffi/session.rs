@@ -40,6 +40,7 @@ impl AnyoneSpawnResult {
             AnyoneUnsafe => "unsafe_paste",
             AnyoneSelectionTooLarge => "selection_too_large",
             AnyoneDaemonIncompatible => "daemon_incompatible",
+            AnyoneLaunchError => "daemon_startup",
             _ => "system_error", // Workspace statuses cannot arise from a debug session spawn.
         };
         Self {

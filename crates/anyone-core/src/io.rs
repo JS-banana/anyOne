@@ -238,11 +238,11 @@ impl<'a> Driver<'a> {
             } else {
                 daemon::connect_existing(home, stopping)
             }
-            .map_err(|_| {
+            .map_err(|error| {
                 if stopping() {
                     Error::Stopped
                 } else {
-                    Error::System
+                    daemon::connect_error(error)
                 }
             })?;
             match handshake {
@@ -254,11 +254,11 @@ impl<'a> Driver<'a> {
                     self.report_remote(RemoteEvent::DaemonUpdateAvailable(generation));
                 }
                 Handshake::Absent => return Ok(false),
-                Handshake::ReplacementPending => {
+                Handshake::ReplacementPending(error) => {
                     let generation = self.allocate_id()?;
                     self.outdated_daemon = None;
                     self.report_remote(RemoteEvent::DaemonReplacementPending(generation));
-                    return Err(Error::System);
+                    return Err(daemon::connect_error(error));
                 }
                 Handshake::Incompatible => return Err(Error::DaemonIncompatible),
                 Handshake::Replace(_) => return Err(Error::System),

@@ -28,6 +28,38 @@ private let onEvent:
 
 @Suite(.serialized)
 struct PTYSessionTests {
+  @Test func reportsDaemonStartupDetailInWorkspaceAlerts() {
+    let detail =
+      "anyoned startup failed while waiting for the daemon socket: timed out. See /tmp/test/run/anyoned.start.log"
+    let error = WorkspaceError(status: AnyoneLaunchError.rawValue, detail: detail)
+    #expect(error.message == detail)
+  }
+
+  @Test func resolvesDaemonFromNestedHelperBundle() throws {
+    let temp = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let app = temp.appending(path: "Host.app")
+    let helper = app.appending(path: "Contents/Helpers/anyoned.app")
+    defer { try? FileManager.default.removeItem(at: temp) }
+    for (bundle, executable) in [(app, "Host"), (helper, "anyoned")] {
+      let bin = bundle.appending(path: "Contents/MacOS")
+      try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+      let plist = try PropertyListSerialization.data(
+        fromPropertyList: [
+          "CFBundleExecutable": executable,
+          "CFBundleIdentifier": "dev.anyone.test.\(executable).\(UUID().uuidString)",
+          "CFBundlePackageType": "APPL",
+        ], format: .binary, options: 0)
+      try plist.write(to: bundle.appending(path: "Contents/Info.plist"))
+      try FileManager.default.copyItem(
+        at: URL(filePath: "/usr/bin/true"), to: bin.appending(path: executable))
+    }
+    let bundle = try #require(Bundle(url: app))
+    let daemon = try #require(bundledDaemonURL(in: bundle))
+    #expect(
+      daemon.resolvingSymlinksInPath()
+        == helper.appending(path: "Contents/MacOS/anyoned").resolvingSymlinksInPath())
+  }
+
   @Test func swiftSpawnsPTYAndReadsFinalScreen() async throws {
     try await Task.detached { try Self.roundTrip() }.value
   }

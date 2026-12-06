@@ -8,8 +8,7 @@ struct WorkspaceError: Error, Equatable, Sendable {
   static let stopped = Self(status: UInt32(AnyoneStopped.rawValue))
 
   var message: String {
-    if let detail { return "会话对账失败（\(detail)）" }
-    return switch status {
+    switch status {
     case AnyoneInvalidArgument.rawValue: "参数无效"
     case AnyoneQueueFull.rawValue: "工作区忙，请重试"
     case AnyoneUnknownSession.rawValue, AnyoneWorkspaceNotFound.rawValue: "项目、预设或会话已不存在"
@@ -25,8 +24,8 @@ struct WorkspaceError: Error, Equatable, Sendable {
     case AnyoneDaemonChanged.rawValue: "守护进程的状态有变化，请重新确认"
     case AnyoneDaemonExecutableUnavailable.rawValue: "找不到新版守护进程，请重新打开 App"
     case AnyoneDaemonAdoptionPending.rawValue: "正在接管运行中的会话，请稍后再试"
-    case AnyoneStoreError.rawValue: "无法读写工作区数据库"
-    case AnyoneLaunchError.rawValue: "无法启动会话，请查看会话中的错误原因"
+    case AnyoneStoreError.rawValue: detail.map { "会话对账失败（\($0)）" } ?? "无法读写工作区数据库"
+    case AnyoneLaunchError.rawValue: detail ?? "无法启动会话，请查看会话中的错误原因"
     case AnyoneSpawnUncertain.rawValue: "守护进程未确认启动结果"
     case AnyoneSystemError.rawValue: "系统错误，请检查运行目录权限和守护进程"
     case AnyoneStopped.rawValue: "工作区已关闭"
@@ -172,7 +171,7 @@ final class WorkspaceHandle: @unchecked Sendable {
   {
     self.events = events
     var handle: OpaquePointer?
-    let executable = daemonURL ?? Bundle.main.url(forAuxiliaryExecutable: "anyoned")
+    let executable = daemonURL ?? bundledDaemonURL()
     let status = withTerminalText(home?.path ?? "") { home in
       withTerminalText(executable?.path ?? "") { daemon in
         let open = refreshEnvironment ? anyone_workspace_open : anyone_workspace_open_cached
