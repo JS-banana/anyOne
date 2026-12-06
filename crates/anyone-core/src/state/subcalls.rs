@@ -133,12 +133,16 @@ impl Call {
 
     fn log_source(&self, stream: SubcallStream) -> Option<LogSource<'_>> {
         match stream {
-            SubcallStream::Stdout => self.stdout.as_ref().map(LogSource::Descriptor),
             SubcallStream::Stderr => self.stderr.as_ref().map(LogSource::Descriptor),
-            SubcallStream::Result if self.details.agent == AgentKind::Codex => {
-                self.details.output.as_deref().map(LogSource::Explicit)
+            SubcallStream::Result
+                if self.details.agent == AgentKind::Codex
+                    && let Some(path) = self.details.output.as_deref() =>
+            {
+                Some(LogSource::Explicit(path))
             }
-            SubcallStream::Result => self.stdout.as_ref().map(LogSource::Descriptor),
+            SubcallStream::Stdout | SubcallStream::Result => {
+                self.stdout.as_ref().map(LogSource::Descriptor)
+            }
         }
     }
 
@@ -228,7 +232,11 @@ impl Call {
         .into_iter()
         .enumerate()
         {
-            let stamp = match self.log_source(stream).map(Self::output_stamp).transpose() {
+            // A Result backed by stdout was already sampled above.
+            let source = self.log_source(stream).filter(|source| {
+                stream != SubcallStream::Result || matches!(source, LogSource::Explicit(_))
+            });
+            let stamp = match source.map(Self::output_stamp).transpose() {
                 Ok(stamp) => stamp.flatten(),
                 Err(error)
                     if matches!(

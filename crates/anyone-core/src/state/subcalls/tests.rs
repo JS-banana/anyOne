@@ -6,7 +6,10 @@ use crate::{
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     process::{Child, Command, Stdio},
     sync::Mutex,
 };
@@ -490,6 +493,92 @@ fn capacity_prefers_live_calls_and_evicts_the_earliest_end() {
     observer.remove_session(session);
     assert!(!observer.live());
     assert!(observer.calls.is_empty() && observer.overflow().is_empty());
+}
+
+#[test]
+fn codex_result_uses_stdout_unless_an_explicit_file_is_set() {
+    use SubcallWarning::NoFinalOutput;
+
+    let cases = [
+        (
+            "stdout has output",
+            "stdout answer\n",
+            None,
+            SubcallWarning::None,
+        ),
+        ("stdout is empty", "", None, NoFinalOutput),
+        (
+            "explicit file has output",
+            "",
+            Some(Some("file answer\n")),
+            SubcallWarning::None,
+        ),
+        (
+            "explicit file is empty",
+            "stdout answer\n",
+            Some(Some("")),
+            NoFinalOutput,
+        ),
+        (
+            "explicit file is missing",
+            "stdout answer\n",
+            Some(None),
+            NoFinalOutput,
+        ),
+    ];
+    let now = Instant::now();
+    let session = uuid();
+    let process = fingerprint(std::process::id() as i32);
+    for (case, stdout_text, explicit_text, warning) in cases {
+        let temp = temp();
+        let stdout = temp.path().join("stdout");
+        let output = temp.path().join("result");
+        fs::write(&stdout, stdout_text).unwrap();
+        if let Some(Some(text)) = explicit_text {
+            fs::write(&output, text).unwrap();
+        }
+        let meta = fs::metadata(&stdout).unwrap();
+        let mut call = Call::new(
+            1,
+            session,
+            process,
+            Details {
+                agent: AgentKind::Codex,
+                model: None,
+                effort: None,
+                cwd: None,
+                output: explicit_text.map(|_| output.clone()),
+            },
+            Tracking::new(1, Vec::new()),
+            now,
+        );
+        call.stdout = Some(OutputFile {
+            path: stdout.clone(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            len: meta.len(),
+        });
+        call.finish(now, 1);
+        assert_eq!(call.warning, warning, "{case}");
+
+        let result = call.log_source(SubcallStream::Result).unwrap();
+        let expected_path = if explicit_text.is_some() {
+            &output
+        } else {
+            &stdout
+        };
+        assert_eq!(result.path(), expected_path, "{case}");
+        let expected_text = explicit_text
+            .unwrap_or(Some(stdout_text))
+            .unwrap_or_default();
+        assert!(
+            matches!(
+                Tail::default().update(Some(result), true),
+                Some(TailUpdate::Text { reset: true, text }) if text == expected_text
+            ),
+            "{case}"
+        );
+    }
 }
 
 #[test]
