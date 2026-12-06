@@ -593,6 +593,7 @@ pub unsafe extern "C" fn anyone_workspace_refresh_git(
 }
 
 /// Queues file collection and replies once with the changes outcome.
+/// Closing the workspace cancels pending requests without a callback.
 ///
 /// # Safety
 /// Pass a live workspace or NULL and writable request output.
@@ -607,6 +608,7 @@ pub unsafe extern "C" fn anyone_workspace_list_changes(
 }
 
 /// Replies once with the last available changes for a project without collecting.
+/// Closing the workspace cancels pending requests without a callback.
 ///
 /// # Safety
 /// Pass a live workspace or NULL and writable request output.

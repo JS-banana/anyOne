@@ -948,6 +948,7 @@ AnyoneStatus anyone_workspace_refresh_git(const AnyoneWorkspace *ws,
 
 /**
  * Queues file collection and replies once with the changes outcome.
+ * Closing the workspace cancels pending requests without a callback.
  *
  * # Safety
  * Pass a live workspace or NULL and writable request output.
@@ -958,6 +959,7 @@ AnyoneStatus anyone_workspace_list_changes(const AnyoneWorkspace *ws,
 
 /**
  * Replies once with the last available changes for a project without collecting.
+ * Closing the workspace cancels pending requests without a callback.
  *
  * # Safety
  * Pass a live workspace or NULL and writable request output.

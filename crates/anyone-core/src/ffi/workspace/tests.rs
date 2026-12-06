@@ -502,6 +502,14 @@ fn workspace_git_snapshot_and_one_shot_cached_and_fresh_lists() {
                 .chain(client.rx.try_iter().collect::<Vec<_>>().iter())
                 .any(|e| matches!(e, Seen::Changes(r, ..) if [first, cached, fresh].contains(r)))
         );
+
+        // The fresh list just completed. A new request waits for the cooldown.
+        let pending = client.enqueue(|ws, out| anyone_workspace_list_changes(ws, id, out));
+        let barrier = client.enqueue(|ws, out| anyone_workspace_cached_changes(ws, id, out));
+        assert_eq!(list(&mut client, barrier).total, 2);
+        client.close();
+        assert!(!client.queued.iter().chain(client.rx.try_iter().collect::<Vec<_>>().iter())
+            .any(|event| matches!(event, Seen::Changes(request, ..) | Seen::Result(request, ..) if *request == pending)));
     }
 }
 
