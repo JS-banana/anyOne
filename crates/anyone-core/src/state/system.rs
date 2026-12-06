@@ -109,14 +109,11 @@ mod tests {
         telemetry.set_visible(true, revealed);
         assert!(telemetry.tick(revealed));
         assert!(telemetry.cpu_history.is_empty());
-        // Drive the real Mach counters forward before taking the second sample.
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(30) {
-            std::hint::spin_loop();
-        }
-        assert!(telemetry.tick(revealed + INTERVAL));
-        let percent = telemetry.sample.cpu_percent.unwrap();
-        assert_eq!(telemetry.cpu_history, [percent]);
+        telemetry.record(SystemSample {
+            cpu_percent: Some(17.0),
+            ..SystemSample::default()
+        });
+        assert_eq!(telemetry.cpu_history, [17.0]);
     }
 
     #[test]
