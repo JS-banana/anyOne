@@ -365,6 +365,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - **agy**：只有 `PLANNER_RESPONSE` 步带 `input_tokens`、`cache_read_tokens`、`output_tokens` 与 `model`（带档位后缀，会中途交替）；`created_at` 只到秒；`status == ERROR` 的步可能带异常的 `output_tokens = 262144`，要排除；`chunks/` 下是跨行切开的分片，不能解析。
   - 四家算出的都是端到端速度（含首 token 延迟），短输出会被显著低估。未验证：codex 恢复已压缩成 `.zst` 的旧会话时的行为；agy 会话进行中是否原地重写转录。
 - **2026-12-06 补充（M3-c 审查时主控实测，只看 ID 与行长）**：claude 同一 `message.id` 的多行总是连续出现（89 个主转录、32 个子代理转录里交错为 0），所以跨重启只需记住最后一个 ID；各家**带用量的行**最长：claude assistant 行 173KB、pi assistant 行 165KB、codex 用量相关行 8.3KB、agy `PLANNER_RESPONSE` 行 37KB，超过 1MiB 的只有不带用量的工具结果、图片等行；codex 0.174 的 rollout 每行多了 `ordinal` 字段。
+- **2026-12-06 tap 串联实测（M3-d 合入后，`main` f795633）**：`anyone tap <claude|agy> --home <临时目录>` 喂与 statusLine 输入同结构的合成 JSON（含邮箱字段），与直接用 `/bin/sh -c` 运行用户配置的命令对比：claude-hud 输出 364 字节、agy-hud 输出 350 字节，都**逐字节一致**，退出码 0。投递文件 0600、目录 0700，只含白名单字段（无邮箱、转录路径、cwd）；agy 的 `model` 对象取到 `id` 与 `model.effort`。前后四家 CLI 配置哈希不变。未验证：真实会话里 claude 订阅配额在首个回复后出现、agy 真实输入的字段形状。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。
