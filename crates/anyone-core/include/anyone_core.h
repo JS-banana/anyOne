@@ -172,6 +172,21 @@ typedef enum AnyoneExitKind AnyoneExitKind;
 typedef uint32_t AnyoneExitKind;
 #endif // __STDC_VERSION__ >= 202311L
 
+enum AnyoneGitState
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneGitUnknown = 0,
+  AnyoneGitNotRepository = 1,
+  AnyoneGitReady = 2,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneGitState AnyoneGitState;
+#else
+typedef uint32_t AnyoneGitState;
+#endif // __STDC_VERSION__ >= 202311L
+
 enum AnyoneOptionAsAlt
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
@@ -254,6 +269,7 @@ enum AnyoneWorkspaceOutcome
   AnyoneWorkspaceProject = 1,
   AnyoneWorkspaceProfile = 2,
   AnyoneWorkspaceSessionId = 3,
+  AnyoneWorkspaceChanges = 4,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneWorkspaceOutcome AnyoneWorkspaceOutcome;
@@ -274,6 +290,25 @@ enum AnyoneSubcallStream
 typedef enum AnyoneSubcallStream AnyoneSubcallStream;
 #else
 typedef uint32_t AnyoneSubcallStream;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyoneGitChangeKind
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneGitAdded = 0,
+  AnyoneGitCopied = 1,
+  AnyoneGitDeleted = 2,
+  AnyoneGitModified = 3,
+  AnyoneGitRenamed = 4,
+  AnyoneGitConflicted = 5,
+  AnyoneGitUntracked = 6,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneGitChangeKind AnyoneGitChangeKind;
+#else
+typedef uint32_t AnyoneGitChangeKind;
 #endif // __STDC_VERSION__ >= 202311L
 
 enum AnyoneRenderResult
@@ -391,6 +426,11 @@ typedef struct {
   int64_t id;
   AnyoneText name;
   AnyoneText root;
+  AnyoneText branch;
+  AnyoneGitState git_state;
+  size_t changed_files;
+  uint64_t lines_added;
+  uint64_t lines_removed;
 } AnyoneProjectSnapshot;
 
 typedef struct {
@@ -580,6 +620,28 @@ typedef struct {
   AnyoneText text;
 } AnyoneSubcallLog;
 
+typedef struct {
+  /**
+   * Relative filesystem path bytes, not NUL terminated. May be non-UTF-8.
+   */
+  const uint8_t *path;
+  size_t path_len;
+  AnyoneGitChangeKind kind;
+  uint64_t lines_added;
+  uint64_t lines_removed;
+  bool binary;
+  bool available;
+} AnyoneGitChange;
+
+/**
+ * Files and paths are borrowed only for the duration of the callback.
+ */
+typedef struct {
+  const AnyoneGitChange *files;
+  size_t file_count;
+  size_t total_count;
+} AnyoneGitChangeList;
+
 /**
  * All pointers are valid only for the callback. Inactive fields are zero/NULL.
  */
@@ -597,7 +659,7 @@ typedef struct {
   uint64_t request;
   AnyoneWorkspaceOutcome outcome;
   /**
-   * Project or profile ID, according to outcome.
+   * Project or profile ID, according to outcome. Changes use the project ID.
    */
   int64_t row_id;
   /**
@@ -612,6 +674,11 @@ typedef struct {
    * Optional command error detail, borrowed only during this callback.
    */
   AnyoneText error_detail;
+  /**
+   * Changes outcome only. NULL when there is no summary. A clean repository
+   * has a non-NULL list with zero total_count.
+   */
+  const AnyoneGitChangeList *changes;
 } AnyoneWorkspaceEvent;
 
 typedef struct {
@@ -865,6 +932,40 @@ AnyoneStatus anyone_workspace_add_project(const AnyoneWorkspace *ws,
  */
 AnyoneStatus anyone_workspace_remove_project(const AnyoneWorkspace *ws,
                                              int64_t id,
+                                             uint64_t *request);
+
+/**
+ * Requests a background summary for each of the supplied projects.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, writable request output and a readable
+ * project ID array for this call (which may be NULL if count is zero).
+ */
+AnyoneStatus anyone_workspace_refresh_git(const AnyoneWorkspace *ws,
+                                          const int64_t *projects,
+                                          size_t count,
+                                          uint64_t *request);
+
+/**
+ * Queues file collection and replies once with the changes outcome.
+ * Closing the workspace cancels pending requests without a callback.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_list_changes(const AnyoneWorkspace *ws,
+                                           int64_t project_id,
+                                           uint64_t *request);
+
+/**
+ * Replies once with the last available changes for a project without collecting.
+ * Closing the workspace cancels pending requests without a callback.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_cached_changes(const AnyoneWorkspace *ws,
+                                             int64_t project_id,
                                              uint64_t *request);
 
 /**

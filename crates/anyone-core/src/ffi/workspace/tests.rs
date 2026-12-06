@@ -17,12 +17,19 @@ use std::{
 #[derive(Debug)]
 struct Snapshot {
     projects: Vec<(i64, String, String)>,
+    git: Vec<(i64, AnyoneGitState, Option<String>, usize, u64, u64)>,
     profiles: Vec<(i64, Vec<Option<String>>, bool, AnyoneOptionAsAlt)>,
     sessions: Vec<Session>,
     subcalls: Vec<CopiedSubcall>,
     active: bool,
     running: usize,
     focused: Option<AnyoneUuid>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CopiedChanges {
+    total: usize,
+    entries: Vec<(Vec<u8>, AnyoneGitChangeKind, u64, u64, bool, bool)>,
 }
 
 #[derive(Debug)]
@@ -61,6 +68,7 @@ enum Seen {
         Option<AnyoneUuid>,
     ),
     Dirty(u64, bool),
+    Changes(u64, i64, Option<CopiedChanges>),
     SubcallLog(u64, AnyoneSubcallStream, bool, String),
     Reentrant(String, [AnyoneStatus; 3], bool),
 }
@@ -86,6 +94,20 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                         .unwrap()
                         .iter()
                         .map(|p| (p.id, read(p.name).unwrap(), read(p.root).unwrap()))
+                        .collect(),
+                    git: input(s.projects, s.project_count)
+                        .unwrap()
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.id,
+                                p.git_state,
+                                read(p.branch),
+                                p.changed_files,
+                                p.lines_added,
+                                p.lines_removed,
+                            )
+                        })
                         .collect(),
                     profiles: input(s.profiles, s.profile_count)
                         .unwrap()
@@ -153,6 +175,31 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                     running: s.running_count,
                     focused: s.has_focused.then_some(s.focused),
                 })
+            }
+            AnyoneWorkspaceEventKind::AnyoneWorkspaceCommand
+                if event.outcome == AnyoneWorkspaceOutcome::AnyoneWorkspaceChanges =>
+            {
+                Seen::Changes(
+                    event.request,
+                    event.row_id,
+                    event.changes.as_ref().map(|list| CopiedChanges {
+                        total: list.total_count,
+                        entries: input(list.files, list.file_count)
+                            .unwrap()
+                            .iter()
+                            .map(|file| {
+                                (
+                                    input(file.path, file.path_len).unwrap().to_vec(),
+                                    file.kind,
+                                    file.lines_added,
+                                    file.lines_removed,
+                                    file.binary,
+                                    file.available,
+                                )
+                            })
+                            .collect(),
+                    }),
+                )
             }
             AnyoneWorkspaceEventKind::AnyoneWorkspaceCommand => Seen::Result(
                 event.request,
@@ -346,6 +393,124 @@ fi
     p.fields.launch.option_as_alt = "right".into();
     db.update_profile(p.id, &p.fields).unwrap();
     p.id
+}
+
+#[test]
+fn workspace_git_snapshot_and_one_shot_cached_and_fresh_lists() {
+    use std::process::Command;
+
+    let daemon = Embedded::new();
+    let home = daemon.home.path();
+    seed(home);
+    let repo = home.join("git-project");
+    fs::create_dir(&repo).unwrap();
+    let run = |args: &[&str]| {
+        assert!(
+            Command::new("/usr/bin/git")
+                .current_dir(&repo)
+                .env_clear()
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .arg("--no-optional-locks")
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    run(&["init", "-q", "--template=", "-b", "topic"]);
+    fs::write(repo.join("new\nfile"), b"one\ntwo\n").unwrap();
+    run(&["add", "."]);
+
+    let mut client = Client::open(home).unwrap();
+    // SAFETY: the workspace and each borrowed pointer live across the call.
+    unsafe {
+        let (_, id, _) = client.command(|ws, request| {
+            anyone_workspace_add_project(ws, AnyoneText::borrowed(repo.to_str().unwrap()), request)
+        });
+        let snapshot = client.snapshot(|s| s.git.iter().any(|p| p.0 == id));
+        assert_eq!(
+            snapshot.git,
+            vec![(id, AnyoneGitState::AnyoneGitUnknown, None, 0, 0, 0)]
+        );
+        let first = client.enqueue(|ws, out| anyone_workspace_cached_changes(ws, id, out));
+        assert!(
+            matches!(client.wait(|e| matches!(e, Seen::Changes(r, ..) if *r == first)), Seen::Changes(_, p, None) if p == id)
+        );
+        client.command(|ws, out| anyone_workspace_refresh_git(ws, &id, 1, out));
+        let snapshot =
+            client.snapshot(|s| s.git.iter().any(|p| p.1 == AnyoneGitState::AnyoneGitReady));
+        assert_eq!(
+            snapshot.git,
+            vec![(
+                id,
+                AnyoneGitState::AnyoneGitReady,
+                Some("topic".into()),
+                1,
+                2,
+                0
+            )]
+        );
+        fs::write(repo.join("untracked"), b"does not count\n").unwrap();
+        let cached = client.enqueue(|ws, out| anyone_workspace_cached_changes(ws, id, out));
+        let fresh = client.enqueue(|ws, out| anyone_workspace_list_changes(ws, id, out));
+        let expected = (
+            b"new\nfile".to_vec(),
+            AnyoneGitChangeKind::AnyoneGitAdded,
+            2,
+            0,
+            false,
+            true,
+        );
+        let list = |client: &mut Client, request| {
+            let Seen::Changes(_, p, Some(list)) =
+                client.wait(|e| matches!(e, Seen::Changes(r, ..) if *r == request))
+            else {
+                panic!("missing Git list")
+            };
+            assert_eq!(p, id);
+            list
+        };
+        assert_eq!(
+            list(&mut client, cached),
+            CopiedChanges {
+                total: 1,
+                entries: vec![expected.clone()]
+            }
+        );
+        assert_eq!(
+            list(&mut client, fresh),
+            CopiedChanges {
+                total: 2,
+                entries: vec![
+                    expected,
+                    (
+                        b"untracked".to_vec(),
+                        AnyoneGitChangeKind::AnyoneGitUntracked,
+                        0,
+                        0,
+                        false,
+                        true
+                    )
+                ],
+            }
+        );
+        assert!(
+            !client
+                .queued
+                .iter()
+                .chain(client.rx.try_iter().collect::<Vec<_>>().iter())
+                .any(|e| matches!(e, Seen::Changes(r, ..) if [first, cached, fresh].contains(r)))
+        );
+
+        // The fresh list just completed. A new request waits for the cooldown.
+        let pending = client.enqueue(|ws, out| anyone_workspace_list_changes(ws, id, out));
+        let barrier = client.enqueue(|ws, out| anyone_workspace_cached_changes(ws, id, out));
+        assert_eq!(list(&mut client, barrier).total, 2);
+        client.close();
+        assert!(!client.queued.iter().chain(client.rx.try_iter().collect::<Vec<_>>().iter())
+            .any(|event| matches!(event, Seen::Changes(request, ..) | Seen::Result(request, ..) if *request == pending)));
+    }
 }
 
 #[test]

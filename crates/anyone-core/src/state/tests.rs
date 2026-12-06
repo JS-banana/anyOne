@@ -176,6 +176,7 @@ impl Client {
                         Seen::Snapshot(s.clone(), Instant::now(), port)
                     }
                     Event::Command { request, result } => Seen::Command(request, result),
+                    Event::Changes { .. } => return,
                     Event::Warning(error) => Seen::Warning(error),
                     Event::StoreRebuilt => Seen::Rebuilt,
                     Event::DaemonDisconnected => Seen::DaemonDisconnected,

@@ -1,4 +1,7 @@
-//! Project identity discovery for the background workers; no runtime scheduling.
+//! Read-only Git probes for the background workers; no runtime scheduling.
+
+mod changes;
+pub use changes::{Change, ChangeKind, GitSummary, collect_changes};
 
 use std::env;
 use std::ffi::{CString, OsStr, OsString};
@@ -7,7 +10,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -39,6 +42,7 @@ pub fn discover_project(
     let probe = Probe {
         env: hydrated_env,
         deadline: Instant::now() + TIMEOUT,
+        max_output: MAX_OUTPUT,
     };
     if let Some(identity) = probe
         .git_path()
@@ -58,6 +62,7 @@ pub fn discover_project(
 struct Probe<'a> {
     env: &'a [(OsString, OsString)],
     deadline: Instant,
+    max_output: usize,
 }
 
 impl Probe<'_> {
@@ -164,24 +169,46 @@ impl Probe<'_> {
     }
 
     fn git(&self, git: &Path, dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-        self.capture(
+        let (status, output) = self.git_output(git, dir, args)?;
+        status.success().then_some(output)
+    }
+
+    fn git_output(&self, git: &Path, dir: &Path, args: &[&str]) -> Option<(ExitStatus, Vec<u8>)> {
+        self.capture_output(
             Command::new(git)
                 .arg("--no-optional-locks")
+                .args(["-c", "core.fsmonitor=false"])
                 .arg("-C")
                 .arg(dir)
                 .args(args)
                 .env_clear()
-                .envs(self.env.iter().map(|(key, value)| (key, value)))
+                // Git tracing (including Trace2) can write to inherited file paths.
+                .envs(
+                    self.env
+                        .iter()
+                        .filter(|(key, _)| !key.as_bytes().starts_with(b"GIT_TRACE"))
+                        .map(|(key, value)| (key, value)),
+                )
                 // Identify `dir`, not a repository selected by an ambient override.
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_COMMON_DIR")
                 .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_OBJECT_DIRECTORY")
+                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                .env_remove("GIT_NAMESPACE")
+                .env("GIT_NO_LAZY_FETCH", "1")
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env("GIT_OPTIONAL_LOCKS", "0"),
         )
     }
 
     fn capture(&self, command: &mut Command) -> Option<Vec<u8>> {
+        let (status, output) = self.capture_output(command)?;
+        status.success().then_some(output)
+    }
+
+    fn capture_output(&self, command: &mut Command) -> Option<(ExitStatus, Vec<u8>)> {
         if Instant::now() >= self.deadline {
             return None;
         }
@@ -206,7 +233,7 @@ impl Probe<'_> {
             if !eof {
                 match reader.read(&mut buffer) {
                     Ok(0) => eof = true,
-                    Ok(n) if output.len() + n <= MAX_OUTPUT => {
+                    Ok(n) if output.len() + n <= self.max_output => {
                         output.extend_from_slice(&buffer[..n]);
                         continue;
                     }
@@ -219,7 +246,7 @@ impl Probe<'_> {
             // timeout can still kill the process group without signaling a reused PID.
             if eof {
                 match child.try_wait() {
-                    Ok(Some(status)) => return status.success().then_some(output),
+                    Ok(Some(status)) => return Some((status, output)),
                     Ok(None) => (),
                     Err(_) => break,
                 }

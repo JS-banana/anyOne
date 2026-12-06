@@ -187,6 +187,51 @@ pub struct AnyoneProjectSnapshot {
     pub id: i64,
     pub name: AnyoneText,
     pub root: AnyoneText,
+    pub branch: AnyoneText,
+    pub git_state: AnyoneGitState,
+    pub changed_files: usize,
+    pub lines_added: u64,
+    pub lines_removed: u64,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnyoneGitState {
+    AnyoneGitUnknown = 0,
+    AnyoneGitNotRepository = 1,
+    AnyoneGitReady = 2,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnyoneGitChangeKind {
+    AnyoneGitAdded = 0,
+    AnyoneGitCopied = 1,
+    AnyoneGitDeleted = 2,
+    AnyoneGitModified = 3,
+    AnyoneGitRenamed = 4,
+    AnyoneGitConflicted = 5,
+    AnyoneGitUntracked = 6,
+}
+
+#[repr(C)]
+pub struct AnyoneGitChange {
+    /// Relative filesystem path bytes, not NUL terminated. May be non-UTF-8.
+    pub path: *const u8,
+    pub path_len: usize,
+    pub kind: AnyoneGitChangeKind,
+    pub lines_added: u64,
+    pub lines_removed: u64,
+    pub binary: bool,
+    pub available: bool,
+}
+
+/// Files and paths are borrowed only for the duration of the callback.
+#[repr(C)]
+pub struct AnyoneGitChangeList {
+    pub files: *const AnyoneGitChange,
+    pub file_count: usize,
+    pub total_count: usize,
 }
 
 #[repr(C)]
@@ -379,6 +424,7 @@ pub enum AnyoneWorkspaceOutcome {
     AnyoneWorkspaceProject = 1,
     AnyoneWorkspaceProfile = 2,
     AnyoneWorkspaceSessionId = 3,
+    AnyoneWorkspaceChanges = 4,
 }
 
 /// All pointers are valid only for the callback. Inactive fields are zero/NULL.
@@ -392,7 +438,7 @@ pub struct AnyoneWorkspaceEvent {
     /// Command only. A result can arrive before the enqueuing call returns.
     pub request: u64,
     pub outcome: AnyoneWorkspaceOutcome,
-    /// Project or profile ID, according to outcome.
+    /// Project or profile ID, according to outcome. Changes use the project ID.
     pub row_id: i64,
     /// Session outcome, notification, or session-specific warning.
     pub has_uuid: bool,
@@ -402,6 +448,9 @@ pub struct AnyoneWorkspaceEvent {
     pub subcall_log: *const AnyoneSubcallLog,
     /// Optional command error detail, borrowed only during this callback.
     pub error_detail: AnyoneText,
+    /// Changes outcome only. NULL when there is no summary. A clean repository
+    /// has a non-NULL list with zero total_count.
+    pub changes: *const AnyoneGitChangeList,
 }
 
 /// Opens a workspace and takes the single-instance lock. Blocking; do not
@@ -510,6 +559,67 @@ pub unsafe extern "C" fn anyone_workspace_remove_project(
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle and request output for this call.
     unsafe { workspace::submit(ws, request, |ws| ws.remove_project(id)) }
+}
+
+/// Requests a background summary for each of the supplied projects.
+///
+/// # Safety
+/// Pass a live workspace or NULL, writable request output and a readable
+/// project ID array for this call (which may be NULL if count is zero).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_refresh_git(
+    ws: *const AnyoneWorkspace,
+    projects: *const i64,
+    count: usize,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle, project IDs, and request output.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            let projects = if count == 0 {
+                Vec::new()
+            } else {
+                if projects.is_null()
+                    || !projects.is_aligned()
+                    || count > isize::MAX as usize / std::mem::size_of::<i64>()
+                {
+                    return Err(state::Error::Invalid);
+                }
+                std::slice::from_raw_parts(projects, count).to_vec()
+            };
+            ws.refresh_git(projects)
+        })
+    }
+}
+
+/// Queues file collection and replies once with the changes outcome.
+/// Closing the workspace cancels pending requests without a callback.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_list_changes(
+    ws: *const AnyoneWorkspace,
+    project_id: i64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output.
+    unsafe { workspace::submit(ws, request, |ws| ws.list_changes(project_id, false)) }
+}
+
+/// Replies once with the last available changes for a project without collecting.
+/// Closing the workspace cancels pending requests without a callback.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_cached_changes(
+    ws: *const AnyoneWorkspace,
+    project_id: i64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output.
+    unsafe { workspace::submit(ws, request, |ws| ws.list_changes(project_id, true)) }
 }
 
 /// Queues session creation. Empty cwd uses the project's root directory.

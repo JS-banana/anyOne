@@ -6,7 +6,7 @@ const INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub struct WorkspaceSnapshot {
-    pub projects: Vec<store::Project>,
+    pub projects: Vec<ProjectSnapshot>,
     pub profiles: Vec<ProfileSnapshot>,
     pub sessions: Vec<SessionSnapshot>,
     pub subcalls: Vec<SubcallSnapshot>,
@@ -31,6 +31,26 @@ pub struct QuotaSnapshot {
     pub used_percent: f64,
     pub resets_at_ms: Option<i64>,
     pub observed_at_ms: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectSnapshot {
+    pub id: i64,
+    pub fields: store::ProjectFields,
+    pub git: ProjectGitSnapshot,
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum ProjectGitSnapshot {
+    #[default]
+    Unknown,
+    NotRepository,
+    Ready {
+        branch: String,
+        changed_files: usize,
+        lines_added: u64,
+        lines_removed: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -202,8 +222,23 @@ impl State {
             })
             .collect();
         self.push.pending = false;
+        self.git_changes.sync_running(
+            self.sessions
+                .iter()
+                .filter(|s| s.lifecycle() == Lifecycle::Running)
+                .map(|s| s.row.project_id),
+            Instant::now(),
+        );
         (self.events)(Event::Snapshot(&WorkspaceSnapshot {
-            projects: self.projects.clone(),
+            projects: self
+                .projects
+                .iter()
+                .map(|project| ProjectSnapshot {
+                    id: project.id,
+                    fields: project.fields.clone(),
+                    git: self.git_changes.snapshot(project.id),
+                })
+                .collect(),
             profiles,
             sessions,
             subcalls: self.subcalls.snapshots(Instant::now()),
