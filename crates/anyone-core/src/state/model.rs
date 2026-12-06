@@ -333,11 +333,18 @@ impl State {
                 .min();
             let message = match (!self.listing()).then(|| deferred.pop_front()).flatten() {
                 Some(message) => message,
-                None => match self.mailbox.receive(deadline) {
-                    Ok(Some(message)) => message,
-                    Ok(None) => continue,
-                    Err(_) => break,
-                },
+                None => {
+                    let received = self.mailbox.receive(deadline);
+                    #[cfg(test)]
+                    if let Ok(message) = &received {
+                        super::tests::benchmark::idle_receive(message.is_none());
+                    }
+                    match received {
+                        Ok(Some(message)) => message,
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    }
+                }
             };
             if self.daemon_restart.is_some() {
                 match message {

@@ -1,3 +1,4 @@
+pub(super) mod benchmark;
 mod commands;
 mod daemon_update;
 mod metadata;
@@ -161,12 +162,26 @@ impl Client {
         anyoned_path: Option<PathBuf>,
         observe: impl for<'a> Fn(&Event<'a>) + Send + Sync + 'static,
     ) -> Self {
+        Self::filtered(home, hydrate, anyoned_path, move |event| {
+            observe(event);
+            true
+        })
+    }
+
+    fn filtered(
+        home: &Path,
+        hydrate: Option<Box<Hydrate>>,
+        anyoned_path: Option<PathBuf>,
+        forward: impl for<'a> Fn(&Event<'a>) -> bool + Send + Sync + 'static,
+    ) -> Self {
         let (tx, events) = mpsc::channel();
         let workspace = Workspace::open_inner(
             home.into(),
             anyoned_path,
             move |event| {
-                observe(&event);
+                if !forward(&event) {
+                    return;
+                }
                 let event = match event {
                     Event::VendorRoundDrained(uuid) => Seen::VendorRoundDrained(uuid),
                     Event::Snapshot(s) => {
