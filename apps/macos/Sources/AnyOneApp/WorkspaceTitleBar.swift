@@ -12,17 +12,16 @@ struct WorkspaceTitleBar: View {
   private let usedColor = Color(red: 0.73, green: 0.87, blue: 0.68)
   private let tokenColor = Color(red: 0.98, green: 0.77, blue: 0.60)
   private let speedColor = Color(red: 0.52, green: 0.86, blue: 0.88)
-  private let memoryColor = Color(red: 0.82, green: 0.71, blue: 0.94)
 
   var body: some View {
     GeometryReader { geometry in
-      // Symmetric side regions keep the capsule centered and leave the native
-      // window controls and sidebar toggle clear.
-      let sideWidth = geometry.size.width * 0.25 + 5
+      let width = geometry.size.width
+      let systemReserve = WorkspaceSystemMetricsView.width + 24
+      let reserve = min(width / 2, max(systemReserve, min(210, width * 0.25)))
       ViewThatFits(in: .horizontal) {
-        row(.full, sideWidth: sideWidth)
-        row(.compact, sideWidth: sideWidth)
-        row(.minimal, sideWidth: sideWidth)
+        row(.full, sideReserve: reserve)
+        row(.compact, sideReserve: reserve)
+        row(.minimal, sideReserve: max(reserve, width / 3))
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -31,54 +30,50 @@ struct WorkspaceTitleBar: View {
     }
   }
 
-  private func row(_ detail: Detail, sideWidth: CGFloat) -> some View {
-    HStack(spacing: 0) {
-      project(branchWidth: max(0, (sideWidth - 124) * 0.55))
-        .padding(.leading, 116)
-        .padding(.trailing, 8)
-        .frame(width: sideWidth, alignment: .leading)
-      Spacer(minLength: 0)
+  private func row(_ detail: Detail, sideReserve: CGFloat) -> some View {
+    TitleRowLayout(sideReserve: sideReserve) {
+      projectName
+      projectBranch
       if let session = content.session {
         capsule(session, detail: detail)
-          .fixedSize(horizontal: detail != .minimal, vertical: false)
+      } else {
+        Color.clear.frame(width: 0, height: 0)
       }
-      Spacer(minLength: 0)
-      Group {
-        if detail != .minimal { system(showHistory: detail == .full) }
-      }
-      .padding(.leading, 8)
-      .padding(.trailing, 16)
-      .frame(width: sideWidth, alignment: .trailing)
     }
     .onAppear { onDetailChange(detail) }
   }
 
-  private func project(branchWidth: CGFloat) -> some View {
-    HStack(spacing: 6) {
-      if let name = content.project {
-        Text(name)
-          .font(.system(size: 12, weight: .semibold))
-          .foregroundStyle(projectColor)
-          .truncationMode(.middle)
-          .help(name)
-          .accessibilityLabel("项目 \(name)")
-      }
-      if let branch = content.branch {
-        HStack(spacing: 3) {
-          Image(systemName: "arrow.triangle.branch")
-            .accessibilityHidden(true)
-          Text(branch).truncationMode(.middle)
-        }
-        .font(.system(size: 10, weight: .medium, design: .monospaced))
-        .foregroundStyle(branchColor)
-        .frame(maxWidth: branchWidth, alignment: .leading)
-        .layoutPriority(1)
-        .help(branch)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("分支 \(branch)")
-      }
+  @ViewBuilder
+  private var projectName: some View {
+    if let name = content.project {
+      Text(name)
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(projectColor)
+        .lineLimit(1)
+        .truncationMode(.middle)
+        .help(name)
+        .accessibilityLabel("项目 \(name)")
+    } else {
+      Color.clear.frame(width: 0, height: 0)
     }
-    .lineLimit(1)
+  }
+
+  @ViewBuilder
+  private var projectBranch: some View {
+    if let branch = content.branch {
+      HStack(spacing: 3) {
+        Image(systemName: "arrow.triangle.branch")
+          .accessibilityHidden(true)
+        Text(branch).lineLimit(1).truncationMode(.middle)
+      }
+      .font(.system(size: 10, weight: .medium, design: .monospaced))
+      .foregroundStyle(branchColor)
+      .help(branch)
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel("分支 \(branch)")
+    } else {
+      Color.clear.frame(width: 0, height: 0)
+    }
   }
 
   private func capsule(_ session: WorkspaceTitleBarContent.Session, detail: Detail) -> some View {
@@ -94,8 +89,11 @@ struct WorkspaceTitleBar: View {
     .lineLimit(1)
     .padding(.horizontal, 11)
     .frame(height: 27)
-    .background(modelColor.opacity(0.065), in: Capsule())
-    .overlay(Capsule().strokeBorder(speedColor.opacity(0.25)))
+    .background {
+      let outline = RoundedRectangle(cornerRadius: 13.5, style: .circular)
+      outline.fill(modelColor.opacity(0.065))
+        .overlay(outline.strokeBorder(speedColor.opacity(0.25)))
+    }
   }
 
   private var rule: some View {
@@ -186,51 +184,44 @@ struct WorkspaceTitleBar: View {
     .accessibilityLabel(quota.accessibilityLabel(showCountdown: showCountdown))
   }
 
-  private func system(showHistory: Bool) -> some View {
-    HStack(spacing: 8) {
-      if let cpu = content.system.cpuPercent {
-        let percent = String(format: "%.0f%%", cpu)
-        HStack(spacing: 5) {
-          Text("CPU").foregroundStyle(.secondary)
-          Text(percent).foregroundStyle(modelColor)
-          if showHistory, content.system.cpuHistory.count >= 2 {
-            sparkline(content.system.cpuHistory)
-          }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("系统 CPU \(percent)")
-      }
-      if content.system.memUsedBytes > 0 {
-        if content.system.cpuPercent != nil { rule }
-        let used = WorkspaceTitleBarContent.gibibytes(content.system.memUsedBytes, places: 1)
-        let total = WorkspaceTitleBarContent.gibibytes(content.system.memTotalBytes, places: 0)
-        let knownTotal = content.system.memTotalBytes > 0
-        HStack(spacing: 5) {
-          Text("MEM").foregroundStyle(.secondary)
-          Text("\(used)G").foregroundStyle(memoryColor)
-        }
-        .help(knownTotal ? "已用 \(used) GB / 共 \(total) GB" : "已用 \(used) GB")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(
-          knownTotal ? "内存已用 \(used) GB，共 \(total) GB" : "内存已用 \(used) GB")
-      }
-    }
-    .font(.system(size: 10, weight: .medium, design: .monospaced))
-    .fixedSize(horizontal: true, vertical: false)
+}
+
+// Keep the capsule centered. The project and branch use the actual space to
+// its left, and the fixed-width system view has a clear area on its right.
+private struct TitleRowLayout: Layout {
+  let sideReserve: CGFloat
+
+  func sizeThatFits(
+    proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+  ) -> CGSize {
+    CGSize(width: proposal.width ?? 2 * sideReserve + idealWidth(subviews[2]), height: 40)
   }
 
-  private func sparkline(_ samples: [Float]) -> some View {
-    Path { path in
-      let step = 31.0 / 29
-      let offset = Double(30 - samples.count) * step
-      for (index, percent) in samples.enumerated() {
-        let point = CGPoint(x: offset + Double(index) * step, y: 11 * (1 - Double(percent) / 100))
-        if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
-      }
-    }
-    .stroke(modelColor, style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round))
-    .frame(width: 32, height: 12)
-    .accessibilityHidden(true)
+  func placeSubviews(
+    in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+  ) {
+    let center = subviews[2]
+    let centerWidth = min(idealWidth(center), max(0, bounds.width - 2 * sideReserve))
+    center.place(
+      at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center,
+      proposal: ProposedViewSize(width: centerWidth, height: bounds.height))
+
+    let left = bounds.minX + 116
+    let gap: CGFloat = 6
+    let available = max(0, bounds.midX - centerWidth / 2 - 8 - left)
+    let branchWidth = min(idealWidth(subviews[1]), 120, available * 0.55)
+    let nameWidth = min(
+      idealWidth(subviews[0]), max(0, available - branchWidth - (branchWidth > 0 ? gap : 0)))
+    subviews[0].place(
+      at: CGPoint(x: left, y: bounds.midY), anchor: .leading,
+      proposal: ProposedViewSize(width: nameWidth, height: bounds.height))
+    subviews[1].place(
+      at: CGPoint(x: left + nameWidth + gap, y: bounds.midY), anchor: .leading,
+      proposal: ProposedViewSize(width: branchWidth, height: bounds.height))
+  }
+
+  private func idealWidth(_ view: LayoutSubview) -> CGFloat {
+    view.sizeThatFits(.unspecified).width
   }
 }
 

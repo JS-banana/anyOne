@@ -40,6 +40,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var savesSidebar = false
   var visibleSessionIDs: [UUID] { sidebarState.content.visibleSessions }
   private let titleBar = NSHostingView(rootView: WorkspaceTitleBar())
+  private let systemMetricsView = WorkspaceSystemMetricsView()
+  var titleContent: WorkspaceTitleBarContent { titleBar.rootView.content }
+  var displayedSystemMetrics: WorkspaceSnapshot.SystemMetrics { systemMetricsView.metrics }
   private var titleDetail: WorkspaceTitleBarContent.Detail?
   private var countdownTimer: Timer?
   private var mainWindowVisible = false
@@ -68,6 +71,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     titleBar.safeAreaRegions = []
     titleBar.rootView.onDetailChange = { [weak self] detail in
       self?.titleDetail = detail
+      self?.systemMetricsView.setDetail(detail)
       self?.scheduleCountdown()
     }
     let content = NSViewController()
@@ -146,8 +150,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
     toggle.contentTintColor = .secondaryLabelColor
     toggle.toolTip = "显示或隐藏边栏"
     titleBar.translatesAutoresizingMaskIntoConstraints = false
+    systemMetricsView.translatesAutoresizingMaskIntoConstraints = false
     toggle.translatesAutoresizingMaskIntoConstraints = false
     topBar.addSubview(titleBar)
+    topBar.addSubview(systemMetricsView)
     topBar.addSubview(toggle)
     content.addChild(split)
     root.addSubview(topBar)
@@ -167,6 +173,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
       titleBar.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
       titleBar.leadingAnchor.constraint(equalTo: topBar.leadingAnchor),
       titleBar.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
+      systemMetricsView.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -16),
+      systemMetricsView.topAnchor.constraint(equalTo: topBar.topAnchor),
+      systemMetricsView.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
+      systemMetricsView.widthAnchor.constraint(equalToConstant: WorkspaceSystemMetricsView.width),
       split.view.topAnchor.constraint(equalTo: topBar.bottomAnchor),
       split.view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
       split.view.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -211,14 +221,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let now = snapshotTitleNow ?? Date()
     let content = WorkspaceTitleBarContent(
       project: currentProject, session: selectedSession,
-      quotas: snapshotValue?.quotas ?? [], system: snapshotValue?.system ?? .init(), now: now)
+      quotas: snapshotValue?.quotas ?? [], now: now)
     if titleBar.rootView.content != content { titleBar.rootView.content = content }
     scheduleCountdown(now: now)
   }
 
   private func scheduleCountdown(now: Date = Date()) {
     guard workspace != nil, mainWindowVisible, titleDetail == .full,
-      let reset = titleBar.rootView.content.session?.nextReset, reset > now
+      let reset = titleContent.session?.nextReset, reset > now
     else {
       countdownTimer?.invalidate()
       countdownTimer = nil
@@ -315,6 +325,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     terminal.onWorkspaceStatusChanged = { [weak self] in self?.updateSessionBanner() }
     workspace.onDaemonCompatibilityChanged = { [weak self] in self?.updateSessionBanner() }
     workspace.onSubcallLog = { [weak self] log in self?.subcallDrawer?.receive(log) }
+    workspace.onSystemMetrics = { [weak self] metrics in self?.updateSystemMetrics(metrics) }
     _ = workspace.observe { [weak self] snapshot in self?.updateWorkspace(snapshot) }
     if let snapshot = workspace.snapshot {
       updateWorkspace(snapshot)
@@ -323,8 +334,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  func updateSystemMetrics(_ metrics: WorkspaceSnapshot.SystemMetrics) {
+    snapshotValue?.system = metrics
+    var displayed = metrics
+    if workspace != nil, !mainWindowVisible { displayed.cpuHistory = [] }
+    systemMetricsView.update(displayed)
+  }
+
   func updateWorkspace(_ snapshot: WorkspaceSnapshot) {
     snapshotValue = snapshot
+    updateSystemMetrics(snapshot.system)
     if let project = changesPopover?.state.project,
       !snapshot.projects.contains(where: { $0.id == project })
     {
@@ -614,7 +633,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     guard visible != mainWindowVisible else { return }
     mainWindowVisible = visible
     workspace?.submit(.setWindowVisible(visible))
-    if visible { updateTitle() } else { scheduleCountdown() }
+    if visible {
+      updateTitle()
+    } else {
+      if let metrics = snapshotValue?.system { updateSystemMetrics(metrics) }
+      scheduleCountdown()
+    }
   }
 
   private func updateTimeRefresh() {

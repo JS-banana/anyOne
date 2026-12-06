@@ -32,7 +32,7 @@ struct UISnapshotTests {
       "workspace-git-changes.png", "workspace-telemetry-claude.png",
       "workspace-telemetry-codex.png",
       "workspace-telemetry-expired.png", "workspace-telemetry-terminal.png",
-      "workspace-telemetry-narrow.png",
+      "workspace-telemetry-narrow.png", "workspace-telemetry-long.png",
     ] {
       let url = temporary.appending(path: name)
       let data = try Data(contentsOf: url)
@@ -40,7 +40,13 @@ struct UISnapshotTests {
       let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
       #expect(CGImageSourceGetType(source) as String? == UTType.png.identifier)
       let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
-      #expect(image.width == (name == "workspace-telemetry-narrow.png" ? 900 : 1440) * 2)
+      let width =
+        switch name {
+        case "workspace-telemetry-narrow.png": 900
+        case "workspace-telemetry-long.png": 720
+        default: 1440
+        }
+      #expect(image.width == width * 2)
       #expect(image.height == 900 * 2)
     }
     #expect(!fm.fileExists(atPath: temporary.appending(path: "run").path))

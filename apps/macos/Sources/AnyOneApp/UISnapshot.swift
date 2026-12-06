@@ -128,6 +128,12 @@ struct UISnapshot: Sendable {
   {
     let full = MainWindow(size: size)
     let narrow = MainWindow(size: NSSize(width: 900, height: size.height))
+    let long = MainWindow(size: NSSize(width: 720, height: size.height))
+    let longNames = Self.example(
+      at: now, telemetry: true, longNames: true,
+      git: .init(
+        state: AnyoneGitReady.rawValue, branch: "feature/restore-workspace-selection-and-history",
+        changedFiles: 12))
     let sample = Self.example(at: now, telemetry: true)
     let expired = Self.example(at: now, telemetry: true, expired: true)
 
@@ -137,6 +143,7 @@ struct UISnapshot: Sendable {
       ("telemetry-expired", full, expired, "claude", false),
       ("telemetry-terminal", full, sample, "shell", false),
       ("telemetry-narrow", narrow, sample, "claude", true),
+      ("telemetry-long", long, longNames, "claude", true),
     ].map { suffix, window, snapshot, kind, installPreview in
       window.showSnapshot(
         snapshot, selected: snapshot.sessions.first { $0.agentKind == kind }?.id,
@@ -195,11 +202,14 @@ struct UISnapshot: Sendable {
 
   private static func example(
     at now: Date, mixed: Bool = false, telemetry: Bool = false, expired: Bool = false,
+    longNames: Bool = false,
     git: WorkspaceGitSummary = .init(
       state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
   ) -> WorkspaceSnapshot {
     let projects: [WorkspaceSnapshot.Project] = [
-      .init(id: 1, name: "one-rust", root: "/projects/one-rust", git: git),
+      .init(
+        id: 1, name: longNames ? "workspace-session-recovery-and-presentation" : "one-rust",
+        root: "/projects/one-rust", git: git),
       .init(
         id: 2, name: "js-motion", root: "/projects/js-motion",
         git: .init(state: AnyoneGitReady.rawValue, branch: "feature/sidebar-keyboard-navigation")),
@@ -241,7 +251,9 @@ struct UISnapshot: Sendable {
     ]
     if telemetry {
       sessions[0].usage = .init(
-        observedModel: "claude-opus-4-8", observedEffort: "xhigh",
+        observedModel: longNames
+          ? "provider/claude-opus-research-extended-context-and-thinking" : "claude-opus-4-8",
+        observedEffort: "xhigh",
         tokens: .init(
           input: 123_000, cacheRead: 612_000, cacheWrite: 57_000, output: 37_000,
           reasoning: 14_000, context: 123_000),

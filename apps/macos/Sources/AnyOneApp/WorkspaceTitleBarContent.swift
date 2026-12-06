@@ -141,12 +141,10 @@ struct WorkspaceTitleBarContent: Equatable {
   let project: String?
   let branch: String?
   let session: Session?
-  let system: WorkspaceSnapshot.SystemMetrics
 
   init(
     project: WorkspaceSnapshot.Project? = nil, session: WorkspaceSnapshot.Session? = nil,
-    quotas: [WorkspaceSnapshot.Quota] = [], system: WorkspaceSnapshot.SystemMetrics = .init(),
-    now: Date = .distantPast
+    quotas: [WorkspaceSnapshot.Quota] = [], now: Date = .distantPast
   ) {
     self.project = project?.name
     if let git = project?.git, git.state == AnyoneGitReady.rawValue,
@@ -157,7 +155,6 @@ struct WorkspaceTitleBarContent: Equatable {
       branch = nil
     }
     self.session = session.map { Session($0, quotas: quotas, now: now) }
-    self.system = system
   }
 
   static func nextCountdownRefresh(now: Date, nextReset: Date) -> Date {

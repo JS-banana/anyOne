@@ -41,16 +41,20 @@ struct WorkspaceTitleBarTests {
       memTotalBytes: 64 << 30)
   }
 
-  private var populated: Content {
+  private var populatedSession: WorkspaceSnapshot.Session {
     var selected = session()
     selected.usage = .init(
       observedModel: "claude-opus-4-8", observedEffort: "xhigh",
       tokens: .init(input: 123_000, cacheRead: 612_000, cacheWrite: 57_000, output: 37_000),
       outputTokensPerSecond: 94.4, quotaAccountID: 7, costUSD: 0.53)
-    return Content(
-      project: project, session: selected,
+    return selected
+  }
+
+  private var populated: Content {
+    Content(
+      project: project, session: populatedSession,
       quotas: [quota("5h", 0, remaining: 4 * 3600 + 53 * 60), quota("7d", 21, remaining: 406_800)],
-      system: system, now: now)
+      now: now)
   }
 
   @Test func copiesBorrowedSessionQuotaAndSystemTelemetry() throws {
@@ -256,24 +260,60 @@ struct WorkspaceTitleBarTests {
     }
   }
 
-  @Test func systemOnlySnapshotDoesNotMutateObservedSidebarContent() {
+  @Test func systemOnlySnapshotUpdatesOnlyTheSystemView() async {
     _ = NSApplication.shared
-    let selected = session()
+    let selected = populatedSession
     let snapshot = WorkspaceSnapshot(
       projects: [project], profiles: [], sessions: [selected], runningCount: 0,
       preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil)
     let window = MainWindow(size: NSSize(width: 1440, height: 900))
     window.showSnapshot(snapshot, selected: selected.id, collapsed: [], now: now, preview: nil)
-    var redraw = false
+
+    var workspaceUpdates = 0
+    var metricUpdates = 0
+    let callbacks = WorkspaceCallbacks(io: TerminalEvents(), commands: .main) { update in
+      switch update {
+      case .snapshot(let value):
+        workspaceUpdates += 1
+        window.updateWorkspace(value)
+      case .systemMetrics(let metrics):
+        metricUpdates += 1
+        window.updateSystemMetrics(metrics)
+      default: Issue.record("Unexpected callback")
+      }
+    }
+    callbacks.publish(snapshot)
+    await deliveredUpdates()
+    #expect(workspaceUpdates == 1)
+    let title = window.titleContent
+    var sidebarChanged = false
     withObservationTracking {
       #expect(window.visibleSessionIDs == [selected.id])
     } onChange: {
-      MainActor.assumeIsolated { redraw = true }
+      MainActor.assumeIsolated { sidebarChanged = true }
     }
     var updated = snapshot
     updated.system = system
-    window.updateWorkspace(updated)
-    #expect(!redraw)
+    callbacks.publish(updated)
+    callbacks.publish(updated)
+    await deliveredUpdates()
+    #expect(workspaceUpdates == 1)
+    #expect(metricUpdates == 1)
+    #expect(!sidebarChanged)
+    #expect(window.titleContent == title)
+    #expect(window.displayedSystemMetrics == system)
     #expect(window.snapshotValue?.system == system)
+
+    updated.quotas = [quota("5h", 70)]
+    callbacks.publish(updated)
+    await deliveredUpdates()
+    #expect(workspaceUpdates == 2)
+    #expect(window.titleContent != title)
+  }
+
+  private func deliveredUpdates() async {
+    await withCheckedContinuation { done in
+      DispatchQueue.main.async { done.resume() }
+    }
   }
 }

@@ -1,15 +1,15 @@
 import CAnyoneCore
 import Foundation
 
-struct WorkspaceSnapshot: Sendable {
-  struct Project: Sendable, Identifiable {
+struct WorkspaceSnapshot: Equatable, Sendable {
+  struct Project: Equatable, Sendable, Identifiable {
     let id: Int64
     let name: String
     let root: String
     var git: WorkspaceGitSummary = .init()
   }
 
-  struct Profile: Sendable, Identifiable {
+  struct Profile: Equatable, Sendable, Identifiable {
     let id: Int64
     let agentKind: String
     let name: String
@@ -19,7 +19,7 @@ struct WorkspaceSnapshot: Sendable {
     let isDefault: Bool
   }
 
-  struct Session: Sendable, Identifiable {
+  struct Session: Equatable, Sendable, Identifiable {
     let id: UUID
     let projectID: Int64
     let cwd: String
@@ -44,7 +44,7 @@ struct WorkspaceSnapshot: Sendable {
     var usage = SessionUsage()
   }
 
-  struct SessionUsage: Sendable {
+  struct SessionUsage: Equatable, Sendable {
     var observedModel: String?
     var observedEffort: String?
     var tokens = TokenUsage()
@@ -99,6 +99,11 @@ struct WorkspaceSnapshot: Sendable {
     var isRunning: Bool { endedAt == nil }
   }
 
+  struct EnvironmentRefresh: Equatable, Sendable {
+    let ok: Bool
+    let ms: UInt64
+  }
+
   let projects: [Project]
   let profiles: [Profile]
   let sessions: [Session]
@@ -106,7 +111,7 @@ struct WorkspaceSnapshot: Sendable {
   let preventSleep: Bool
   let focused: UUID?
   let appActive: Bool
-  let environmentRefresh: (ok: Bool, ms: UInt64)?
+  let environmentRefresh: EnvironmentRefresh?
   var subcallsBySession: [UUID: [Subcall]] = [:]
   var daemonOutdated = false
   var daemonUpdating = false
@@ -193,7 +198,8 @@ extension WorkspaceSnapshot {
     appActive = snapshot.app_active
     environmentRefresh =
       snapshot.environment_refresh_finished
-      ? (snapshot.environment_refresh_ok, snapshot.environment_refresh_ms) : nil
+      ? EnvironmentRefresh(ok: snapshot.environment_refresh_ok, ms: snapshot.environment_refresh_ms)
+      : nil
   }
 }
 
