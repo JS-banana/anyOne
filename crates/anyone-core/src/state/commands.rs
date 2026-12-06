@@ -460,6 +460,10 @@ impl State {
                 &s.row,
                 &hydrated.detection,
                 hydrated.for_session(&s.row.id),
+                Some(agents::TapInvocation::new(
+                    &self.home,
+                    self.tap_executable.as_deref(),
+                )),
             )
         });
         self.dispatch_spawn(index, spec, false)

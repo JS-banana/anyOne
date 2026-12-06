@@ -100,6 +100,141 @@ fn detected() -> env::Detection {
 }
 
 #[test]
+fn status_line_is_injected_on_fresh_and_resumed_launches() {
+    let temp = temp();
+    let root = temp.path();
+    let home = root.join("App's data");
+    let managed = root.join("managed.json");
+    let dirs = dirs(root);
+    let executable = root.join("App's MacOS/anyone");
+    fixture(&executable, b"#!/bin/sh\nprintf '%s\\n' \"$@\"\n");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let cwd = root.join("project");
+    fixture(
+        &cwd.join(".claude/settings.local.json"),
+        r#"{"statusLine":{"type":"command","command":"old secret","padding":3,"refreshInterval":60}}"#,
+    );
+    let agy_dir = root.join(".gemini/antigravity-cli");
+    fixture(
+        &agy_dir.join("settings.json"),
+        r#"{"statusLine":{"type":"command","command":"old secret","enabled":false,"stack_with_default":true}}"#,
+    );
+    let vars = || {
+        vec![
+            ("HOME".into(), root.as_os_str().into()),
+            ("CLAUDE_CONFIG_DIR".into(), dirs.claude.as_os_str().into()),
+            ("ANYONE_HOME".into(), home.as_os_str().into()),
+        ]
+    };
+    let tap = || Some(TapInvocation::new(&home, Some(&executable)).with_managed(&managed));
+    for (kind, path, resume_flag) in [
+        (
+            AgentKind::Claude,
+            dirs.claude.join("projects/project/run.jsonl"),
+            "--resume",
+        ),
+        (
+            AgentKind::Agy,
+            agy_transcript(&agy_dir, VENDOR).unwrap(),
+            "--conversation",
+        ),
+    ] {
+        let mut session = session(kind, &cwd);
+        session.launch.extra_args_json = r#"["-p","prompt"]"#.into();
+        fixture(&path, b"record\n");
+        session.vendor_session_id = Some(VENDOR.into());
+        session.transcript_path = Some(path.to_str().unwrap().into());
+        let fresh = launch_in_environment(&session, &detected(), vars(), tap()).unwrap();
+        let resumed = recover_in_environment(&session, &detected(), vars(), None, tap()).unwrap();
+        assert_eq!(resumed.mode, RecoveryMode::Resume);
+        assert!(
+            resumed
+                .launch
+                .argv
+                .windows(2)
+                .any(|args| args[0] == resume_flag && args[1] == VENDOR)
+        );
+        for spec in [fresh, resumed.launch] {
+            let settings = spec
+                .argv
+                .iter()
+                .position(|arg| arg == "--settings")
+                .unwrap();
+            assert_eq!(spec.argv[settings + 2], "-p");
+            let value: serde_json::Value =
+                serde_json::from_str(spec.argv[settings + 1].to_str().unwrap()).unwrap();
+            assert_eq!(value.as_object().unwrap().len(), 1);
+            let line = &value["statusLine"];
+            assert_eq!(line["type"], "command");
+            let status_command = line["command"].as_str().unwrap();
+            assert!(!status_command.contains("old secret"));
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", status_command])
+                .env_clear()
+                .envs(vars())
+                .current_dir(&cwd)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!("tap\n{}\n--home\n{}\n", kind.as_str(), home.display())
+            );
+            if kind == AgentKind::Claude {
+                assert_eq!(line["padding"], 3);
+                assert_eq!(line["refreshInterval"], 60);
+            } else {
+                assert_eq!(line["enabled"], false);
+                assert_eq!(line["stack_with_default"], true);
+            }
+        }
+    }
+}
+
+#[test]
+fn status_line_injection_skips_missing_tap_explicit_settings_and_unsupported_kind() {
+    let temp = temp();
+    let root = temp.path();
+    let executable = root.join("anyone");
+    let managed = root.join("managed.json");
+    let build = |session: &Session| {
+        launch_in_environment(
+            session,
+            &detected(),
+            Vec::new(),
+            Some(TapInvocation::new(root, Some(&executable)).with_managed(&managed)),
+        )
+        .unwrap()
+        .argv
+    };
+    let mut claude = session(AgentKind::Claude, root);
+    assert!(!build(&claude).contains(&"--settings".into()));
+    fixture(&executable, b"");
+    assert!(!build(&claude).contains(&"--settings".into()));
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    for args in [
+        r#"["--settings","custom.json"]"#,
+        r#"["--settings=custom.json"]"#,
+    ] {
+        claude.launch.extra_args_json = args.into();
+        assert_eq!(
+            build(&claude)
+                .iter()
+                .filter(|arg| arg.to_str().unwrap().starts_with("--settings"))
+                .count(),
+            1
+        );
+        assert!(
+            !build(&claude)
+                .iter()
+                .any(|arg| arg.to_str().unwrap().contains("statusLine"))
+        );
+    }
+    let pi = session(AgentKind::Pi, root);
+    assert!(!build(&pi).contains(&"--settings".into()));
+}
+
+#[test]
 fn launch_argv_uses_snapshot_and_absolute_executables() {
     let temp = temp();
     let home = temp.path().join("h");
@@ -410,7 +545,8 @@ fn recovery_uses_vendor_directories_from_the_effective_environment() {
     ));
     fixture(&expected, "previous session\n");
     let variables = vec![("HOME".into(), home.into_os_string())];
-    let recovery = recover_in_environment(&record, &detected(), variables.clone(), None).unwrap();
+    let recovery =
+        recover_in_environment(&record, &detected(), variables.clone(), None, None).unwrap();
     assert_eq!(recovery.mode, RecoveryMode::Resume);
     assert!(
         recovery
@@ -450,11 +586,11 @@ fn bound_history_blocks_recovery_into_a_different_vendor_directory() {
         record.vendor_data_dir = Some(directory);
         record.transcript_path = Some(path.to_str().unwrap().into());
         assert_eq!(
-            recover_in_environment(&record, &detected(), variables("current"), None).err(),
+            recover_in_environment(&record, &detected(), variables("current"), None, None).err(),
             Some(LaunchError::TranscriptDirectoryConflict)
         );
         assert_eq!(
-            recover_in_environment(&record, &detected(), variables("original"), None)
+            recover_in_environment(&record, &detected(), variables("original"), None, None)
                 .unwrap()
                 .mode,
             RecoveryMode::Resume,
