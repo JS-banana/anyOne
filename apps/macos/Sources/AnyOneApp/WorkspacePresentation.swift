@@ -264,11 +264,17 @@ struct WorkspaceSidebarContent: Equatable {
   let groups: [Group]
   let selected: UUID?
   let runningCount: Int
+  let daemonOutdated: Bool
+  let daemonUpdating: Bool
+  let daemonAliveSessionsValid: Bool
   let sessionCount: Int
 
   init(snapshot: WorkspaceSnapshot? = nil, collapsed: Set<Int64> = [], selected: UUID? = nil) {
     self.selected = selected
     runningCount = snapshot?.runningCount ?? 0
+    daemonOutdated = snapshot?.daemonOutdated ?? false
+    daemonUpdating = snapshot?.daemonUpdating ?? false
+    daemonAliveSessionsValid = snapshot?.daemonAliveSessionsValid ?? false
     sessionCount = snapshot?.sessions.count ?? 0
     let rows = Dictionary(grouping: snapshot?.sessions ?? [], by: \.projectID)
     groups = (snapshot?.projects ?? []).map { project in

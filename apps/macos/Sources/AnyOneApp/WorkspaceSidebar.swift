@@ -8,6 +8,7 @@ final class SidebarState {
   var now = Date()
   var subcallNow = Date()
   var canManage = false
+  var daemonRestartRequested = false
   var focusRequest = 0
   var expandedSubcalls: Set<UUID> = []
   var viewedSubcallID: UInt64?
@@ -74,6 +75,7 @@ struct WorkspaceSidebar: View {
   var renameSession: (UUID) -> Void = { _ in }
   var closeSession: (UUID) -> Void = { _ in }
   var openSubcall: (WorkspaceSnapshot.Subcall) -> Void = { _ in }
+  var restartDaemon: () -> Void = {}
   @FocusState private var focusedSession: UUID?
   @FocusState private var addProjectFocused: Bool
 
@@ -138,6 +140,14 @@ struct WorkspaceSidebar: View {
           .font(.system(size: 11))
           .foregroundStyle(.secondary)
         Spacer()
+        let updating = state.content.daemonUpdating || state.daemonRestartRequested
+        if state.content.daemonOutdated || updating {
+          Button(updating ? "正在更新…" : "守护进程待更新", action: restartDaemon)
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .foregroundStyle(.secondary)
+            .disabled(updating || !state.content.daemonAliveSessionsValid)
+        }
       }
       .padding(.horizontal, 15)
       .frame(height: 32)

@@ -280,7 +280,7 @@ final class TerminalView: NSView {
     case AnyoneWorkspaceNotFound.rawValue, AnyoneUnknownSession.rawValue: "会话不存在或已关闭"
     case AnyoneWorkspaceDetached.rawValue, AnyoneDaemonIncompatible.rawValue,
       AnyoneOldProcessRunning.rawValue, AnyoneOldProcessUnavailable.rawValue,
-      AnyoneRecoveryCwdUnavailable.rawValue:
+      AnyoneRecoveryCwdUnavailable.rawValue, AnyoneDaemonUpdating.rawValue:
       error.message
     default: "无法打开会话（状态码 \(error.status)）"
     }

@@ -26,6 +26,10 @@ pub(super) enum Action {
     RemoveProfile(i64),
     SetDefaultProfile(i64),
     CreateSession(Option<Uuid>, i64, PathBuf, i64),
+    RestartDaemon {
+        generation: u64,
+        alive_sessions: usize,
+    },
     Focus(Uuid, Instant),
     ConfirmRecovery(Uuid),
     SetVisible(Uuid, bool),
@@ -33,6 +37,19 @@ pub(super) enum Action {
     RenameSession(Uuid, String),
     SetAppActive(bool, Instant),
     FollowSubcall(Option<(u64, SubcallStream)>),
+}
+
+impl Action {
+    pub(super) fn blocked_during_daemon_update(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateSession(..)
+                | Self::Focus(..)
+                | Self::ConfirmRecovery(..)
+                | Self::RestartDaemon { .. }
+                | Self::CloseSession(..)
+        )
+    }
 }
 
 impl Workspace {
@@ -117,6 +134,17 @@ impl Workspace {
         self.submit(Action::ConfirmRecovery(uuid))
     }
 
+    pub fn restart_daemon(
+        &self,
+        generation: u64,
+        alive_sessions: usize,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::RestartDaemon {
+            generation,
+            alive_sessions,
+        })
+    }
+
     pub fn set_visible(&self, uuid: Uuid, visible: bool) -> Result<CommandId, Error> {
         self.submit(Action::SetVisible(uuid, visible))
     }
@@ -173,6 +201,15 @@ impl State {
             }
             Action::ConfirmRecovery(uuid) => {
                 self.confirm_recovery(request, uuid);
+                return;
+            }
+            Action::RestartDaemon {
+                generation,
+                alive_sessions,
+            } => {
+                if let Err(error) = self.start_daemon_restart(request, generation, alive_sessions) {
+                    self.complete(request, Err(error));
+                }
                 return;
             }
             Action::FollowSubcall(target) => {
@@ -291,6 +328,7 @@ impl State {
             }
             Action::AddProject(_)
             | Action::CreateSession(..)
+            | Action::RestartDaemon { .. }
             | Action::Focus(..)
             | Action::ConfirmRecovery(..)
             | Action::FollowSubcall(..) => unreachable!(),
@@ -463,6 +501,15 @@ impl State {
             )
         });
         self.dispatch_spawn(index, spec, false)
+    }
+
+    pub(super) fn reject_launch_for_update(&mut self, request: CommandId, uuid: Uuid) {
+        let result = self.index(uuid).and_then(|index| {
+            self.sessions[index].queued_launch = false;
+            self.fail_launch(index, "正在更新守护进程".into())?;
+            Err(Error::DaemonUpdating)
+        });
+        self.complete(request, result);
     }
 
     pub(super) fn dispatch_spawn(

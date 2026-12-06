@@ -17,6 +17,16 @@ use std::{
 // Darwin SDK sys/spawn.h; libc does not export SETSID here.
 const POSIX_SPAWN_SETSID: libc::c_int = 0x0400;
 
+pub(in crate::io) fn replacement_version(binary: &Path) -> io::Result<String> {
+    let version = anyoned::executable_identity(binary)?;
+    let path = CString::new(binary.as_os_str().as_bytes())?;
+    // SAFETY: path is a NUL-terminated string valid for this access check.
+    if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(version)
+}
+
 pub(super) fn launch(binary: &Path, home: &Path) -> io::Result<Child> {
     let mut log = open_log(home)?;
     match spawn(binary, home, &log) {

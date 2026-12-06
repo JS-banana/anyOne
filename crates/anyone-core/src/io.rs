@@ -21,17 +21,18 @@ use crate::{
     },
 };
 use anyoned::protocol::{ErrorCode, Message, Request, Size, Uuid};
-use daemon::{FIRST_INPUT_REQUEST, Handshake, Socket};
+pub(crate) use daemon::DaemonProcess;
+use daemon::{FIRST_INPUT_REQUEST, Handshake, OutdatedPeer, Socket};
 #[cfg(test)]
 pub(crate) use runtime::TerminalNotification;
 use runtime::{
-    Access, AttachReply, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, RemoteCallback,
-    ResolvedSpawn, Screen, Shared, SpawnReply,
+    Access, AttachReply, Callback, Command, Input, ListMode, MOTION_QUEUE_LIMIT, Pointer,
+    RemoteCallback, ResolvedSpawn, Screen, Shared, SpawnReply,
 };
 pub use runtime::{Error, Event, Runtime, Summary};
 pub(crate) use runtime::{
-    PASTE_TEXT_LIMIT, RemoteEvent, Spawn, SpawnError, Spawned, StatusChange, WRITE_LIMIT,
-    utility_qos,
+    PASTE_TEXT_LIMIT, RemoteEvent, RestartList, Spawn, SpawnError, Spawned, StatusChange,
+    WRITE_LIMIT, utility_qos,
 };
 use session::{Catchup, DeferredInput, Redraw, Replay, Session};
 use std::{
@@ -61,6 +62,27 @@ struct PendingSpawn {
 struct PendingAttach {
     uuid: Uuid,
     kind: AttachKind,
+}
+
+struct PendingList {
+    mode: ListMode,
+    deadline: Instant,
+}
+
+fn report_list(
+    mode: ListMode,
+    remote: Option<&RemoteCallback>,
+    callback: &Callback,
+    result: Result<&[anyoned::protocol::Session], Error>,
+) {
+    if let (Some(stage), Some(remote)) = (mode.restart_stage(), remote) {
+        remote(RemoteEvent::DaemonRestartList(
+            stage,
+            result.map(<[_]>::to_vec),
+        ));
+    } else {
+        callback(0, Event::Sessions(result));
+    }
 }
 
 enum AttachKind {
@@ -95,13 +117,15 @@ struct Driver<'a> {
     sessions: HashMap<u64, Session>,
     remote: HashMap<Uuid, u64>,
     spawning: HashMap<u32, PendingSpawn>,
-    listing: HashMap<u32, Instant>,
+    listing: HashMap<u32, PendingList>,
     watches: HashMap<libc::pid_t, (Uuid, u64)>,
     remote_event: Option<Box<RemoteCallback>>,
     attaching: HashMap<u32, PendingAttach>,
     restore_errors: u64,
     send_activity_watermark: bool,
     socket: Option<Socket>,
+    outdated_daemon: Option<(u64, OutdatedPeer)>,
+    daemon_suspended: bool,
     home: Option<PathBuf>,
     executable: Option<PathBuf>,
     incompatible: bool,
@@ -128,6 +152,8 @@ impl<'a> Driver<'a> {
             restore_errors: 0,
             send_activity_watermark: false,
             socket: None,
+            outdated_daemon: None,
+            daemon_suspended: false,
             home,
             executable,
             incompatible: false,
@@ -163,6 +189,9 @@ impl<'a> Driver<'a> {
         spec: Spawn,
         resolved: Option<ResolvedSpawn>,
     ) -> Result<(u32, Uuid, Screen, Vec<u8>), Error> {
+        if self.daemon_suspended {
+            return Err(Error::WouldBlock);
+        }
         let id = self.request_id()?;
         let home = match &self.home {
             Some(home) => home.clone(),
@@ -203,8 +232,9 @@ impl<'a> Driver<'a> {
     fn connect(&mut self, home: &Path, launch: bool) -> Result<bool, Error> {
         if self.socket.is_none() {
             let stopping = || self.shared.inbox.lock().unwrap().stopping;
-            let handshake = if launch {
-                daemon::connect(home, self.executable.as_deref(), stopping)
+            let handshake = if launch || (self.remote_event.is_some() && self.executable.is_some())
+            {
+                daemon::connect(home, self.executable.as_deref(), launch, stopping)
             } else {
                 daemon::connect_existing(home, stopping)
             }
@@ -216,11 +246,20 @@ impl<'a> Driver<'a> {
                 }
             })?;
             match handshake {
-                Handshake::Ready(stream) => {
+                Handshake::Ready(stream, outdated) => {
+                    let generation = outdated.as_ref().map(|_| self.allocate_id()).transpose()?;
                     self.socket =
                         Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
+                    self.outdated_daemon = generation.zip(outdated);
+                    self.report_remote(RemoteEvent::DaemonUpdateAvailable(generation));
                 }
                 Handshake::Absent => return Ok(false),
+                Handshake::ReplacementPending => {
+                    let generation = self.allocate_id()?;
+                    self.outdated_daemon = None;
+                    self.report_remote(RemoteEvent::DaemonReplacementPending(generation));
+                    return Err(Error::System);
+                }
                 Handshake::Incompatible => return Err(Error::DaemonIncompatible),
                 Handshake::Replace(_) => return Err(Error::System),
             }
@@ -228,31 +267,55 @@ impl<'a> Driver<'a> {
         Ok(true)
     }
 
-    fn connect_existing(&mut self, callback: &Callback) -> Result<bool, Error> {
+    fn connect_for_control(&mut self, launch: bool, callback: &Callback) -> Result<bool, Error> {
+        if self.daemon_suspended && self.socket.is_none() && !launch {
+            return Err(Error::WouldBlock);
+        }
         let home = self
             .home
             .clone()
             .map_or_else(env::home, Ok)
             .map_err(|_| Error::System)?;
-        let result = self.connect(&home, false);
+        let result = self.connect(&home, launch);
         if result == Err(Error::DaemonIncompatible) {
             callback(0, Event::DaemonIncompatible);
         }
         result
     }
 
-    fn list_sessions(&mut self, callback: &Callback) {
-        match self.connect_existing(callback) {
+    fn list_sessions(&mut self, mode: ListMode, callback: &Callback) {
+        let connected = match mode {
+            ListMode::Observe => self.connect_for_control(false, callback),
+            ListMode::BeforeRestart(_) if self.socket.is_none() => Err(Error::DaemonChanged),
+            ListMode::BeforeRestart(generation) => match self.restart_needed(generation) {
+                Ok(false) => {
+                    self.report_remote(RemoteEvent::DaemonRestartReady(Ok(None)));
+                    return;
+                }
+                result => result,
+            },
+            ListMode::AfterRestart => self
+                .check_replacement()
+                .and_then(|_| self.connect_for_control(true, callback)),
+        };
+        match connected {
             Ok(true) => match self.request_id() {
                 Ok(request_id) => {
-                    self.listing
-                        .insert(request_id, Instant::now() + Duration::from_secs(2));
+                    self.daemon_suspended |=
+                        mode.restart_stage().is_some() && self.remote_event.is_some();
+                    self.listing.insert(
+                        request_id,
+                        PendingList {
+                            mode,
+                            deadline: Instant::now() + Duration::from_secs(2),
+                        },
+                    );
                     self.control(Request::List { request_id });
                 }
-                Err(error) => callback(0, Event::Sessions(Err(error))),
+                Err(error) => report_list(mode, self.remote_event.as_deref(), callback, Err(error)),
             },
-            Ok(false) => callback(0, Event::Sessions(Ok(&[]))),
-            Err(error) => callback(0, Event::Sessions(Err(error))),
+            Ok(false) => report_list(mode, self.remote_event.as_deref(), callback, Ok(&[])),
+            Err(error) => report_list(mode, self.remote_event.as_deref(), callback, Err(error)),
         }
     }
 
@@ -316,7 +379,7 @@ impl<'a> Driver<'a> {
             if self.remote.contains_key(&uuid) || self.attaching.values().any(|p| p.uuid == uuid) {
                 return Err(Error::Invalid);
             }
-            if !self.connect_existing(callback)? {
+            if !self.connect_for_control(false, callback)? {
                 return Err(Error::Unknown);
             }
             self.request_id()
@@ -735,8 +798,13 @@ impl<'a> Driver<'a> {
                 request_id,
                 sessions,
             } => {
-                if self.listing.remove(&request_id).is_some() {
-                    callback(0, Event::Sessions(Ok(&sessions)));
+                if let Some(pending) = self.listing.remove(&request_id) {
+                    report_list(
+                        pending.mode,
+                        self.remote_event.as_deref(),
+                        callback,
+                        Ok(&sessions),
+                    );
                 } else if let Some(s) = self.take_input_fence(request_id) {
                     if let Some(remote) =
                         sessions.iter().find(|remote| Some(remote.uuid) == s.remote)
@@ -772,12 +840,17 @@ impl<'a> Driver<'a> {
                     return;
                 }
                 self.redraw_reply(request_id, false);
-                if self.listing.remove(&request_id).is_some() {
+                if let Some(pending) = self.listing.remove(&request_id) {
                     let error = request_error(code);
                     if error == Error::DaemonIncompatible {
                         callback(0, Event::DaemonIncompatible);
                     }
-                    callback(0, Event::Sessions(Err(error)));
+                    report_list(
+                        pending.mode,
+                        self.remote_event.as_deref(),
+                        callback,
+                        Err(error),
+                    );
                 }
                 if let Some(s) = self.take_input_fence(request_id) {
                     s.allow_input_fallback();
@@ -881,8 +954,13 @@ impl<'a> Driver<'a> {
             // Invalidate the workspace inventory before waking request waiters.
             self.report_remote(RemoteEvent::Disconnected);
         }
-        for _ in self.listing.drain() {
-            callback(0, Event::Sessions(Err(Error::System)));
+        for (_, pending) in self.listing.drain() {
+            report_list(
+                pending.mode,
+                self.remote_event.as_deref(),
+                callback,
+                Err(Error::System),
+            );
         }
         for (_, pending) in self.spawning.drain() {
             let _ = pending.reply.send(Err(SpawnError::Uncertain));
@@ -893,6 +971,50 @@ impl<'a> Driver<'a> {
         for id in mem::take(&mut self.remote).into_values() {
             self.disconnect_session(id);
         }
+    }
+
+    fn restart_peer(&self, generation: u64) -> Result<&OutdatedPeer, Error> {
+        self.outdated_daemon
+            .as_ref()
+            .filter(|(id, _)| *id == generation)
+            .map(|(_, peer)| peer)
+            .ok_or(Error::DaemonChanged)
+    }
+
+    fn check_replacement(&self) -> Result<String, Error> {
+        self.executable
+            .as_deref()
+            .and_then(|binary| daemon::replacement_version(binary).ok())
+            .ok_or(Error::DaemonExecutableUnavailable)
+    }
+
+    fn restart_needed(&mut self, generation: u64) -> Result<bool, Error> {
+        let installed = self.check_replacement()?;
+        let peer = self.restart_peer(generation)?;
+        if self.socket.is_some() && peer.version == installed {
+            self.outdated_daemon = None;
+            self.report_remote(RemoteEvent::DaemonUpdateAvailable(None));
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn suspend_daemon(&mut self, generation: u64, callback: &Callback) {
+        let result = self.restart_needed(generation).and_then(|needed| {
+            if !needed {
+                return Ok(None);
+            }
+            let peer = self.restart_peer(generation)?;
+            let process = peer
+                .process
+                .or_else(|| self.socket.as_ref()?.peer_process(peer.pid));
+            process.map(Some).ok_or(Error::DaemonProcessUnavailable)
+        });
+        if matches!(result, Ok(Some(_))) {
+            self.daemon_suspended = true;
+            self.disconnect(callback);
+        }
+        self.report_remote(RemoteEvent::DaemonRestartReady(result));
     }
 
     fn report_remote(&self, event: RemoteEvent) {
@@ -987,12 +1109,24 @@ impl<'a> Driver<'a> {
                 for cmd in commands.drain(..) {
                     match cmd {
                         Command::Close(_) | Command::CloseRemote(_) => self.command(cmd, callback),
-                        Command::ListSessions => callback(0, Event::Sessions(Err(Error::Stopped))),
+                        Command::ListSessions(mode) => {
+                            report_list(
+                                mode,
+                                self.remote_event.as_deref(),
+                                callback,
+                                Err(Error::Stopped),
+                            );
+                        }
                         _ => (),
                     }
                 }
-                for _ in self.listing.drain() {
-                    callback(0, Event::Sessions(Err(Error::Stopped)));
+                for (_, pending) in self.listing.drain() {
+                    report_list(
+                        pending.mode,
+                        self.remote_event.as_deref(),
+                        callback,
+                        Err(Error::Stopped),
+                    );
                 }
                 if let Some(mut socket) = self.socket.take() {
                     socket.finish_closes(&self.shared.queue);
@@ -1009,15 +1143,20 @@ impl<'a> Driver<'a> {
                 self.disconnect(callback);
             }
             let now = Instant::now();
-            self.listing.retain(|_, deadline| {
-                if now >= *deadline {
-                    callback(0, Event::Sessions(Err(Error::System)));
+            self.listing.retain(|_, pending| {
+                if now >= pending.deadline {
+                    report_list(
+                        pending.mode,
+                        self.remote_event.as_deref(),
+                        callback,
+                        Err(Error::System),
+                    );
                     false
                 } else {
                     true
                 }
             });
-            let mut next = self.listing.values().copied().min();
+            let mut next = self.listing.values().map(|pending| pending.deadline).min();
             let mut precise = false;
             let mut replay_pending = false;
             let mut control_queued = false;
@@ -1278,7 +1417,9 @@ impl<'a> Driver<'a> {
     fn command(&mut self, cmd: Command, callback: &Callback) {
         match cmd {
             Command::Spawn(spec, resolved, reply) => self.spawn(spec, resolved, reply, callback),
-            Command::ListSessions => self.list_sessions(callback),
+            Command::ListSessions(mode) => self.list_sessions(mode, callback),
+            Command::SuspendDaemon(generation) => self.suspend_daemon(generation, callback),
+            Command::UnsuspendDaemon => self.daemon_suspended = false,
             Command::Attach(uuid, size, option, reply) => {
                 self.attach(uuid, size, option, reply, callback)
             }
@@ -1345,7 +1486,7 @@ impl<'a> Driver<'a> {
                 {
                     s.end_writes(self.shared, id);
                 }
-                if self.connect_existing(callback).is_ok()
+                if self.connect_for_control(false, callback).is_ok()
                     && let Some(socket) = &mut self.socket
                 {
                     socket.close(uuid);
