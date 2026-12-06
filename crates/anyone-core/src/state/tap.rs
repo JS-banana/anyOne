@@ -104,7 +104,6 @@ fn is_scratch(name: &str) -> bool {
 #[derive(Default)]
 pub(super) struct TapFile {
     modified: Option<SystemTime>,
-    pub(super) model: Option<String>,
     #[cfg(test)]
     pub(super) probes: usize,
     #[cfg(test)]
@@ -223,12 +222,18 @@ impl TapFile {
         if row.tap_observed_at.is_some_and(|prev| at < prev) {
             return (windows, false);
         }
-        let changed = row.tap_observed_at != Some(at)
-            || (model.is_some() && self.model != model)
-            || (effort.is_some() && row.observed_effort != effort)
-            || (cost.is_some() && row.cost_usd != cost);
-        self.model = model.or_else(|| self.model.take());
-        row.observed_effort = effort.or_else(|| row.observed_effort.take());
+        let model_changed = model.is_some() && row.tap_model != model;
+        let mut changed =
+            row.tap_observed_at != Some(at) || (cost.is_some() && row.cost_usd != cost);
+        if let Some(model) = model {
+            changed |= model_changed || row.tap_model_at_ms != Some(at);
+            row.tap_model = Some(model);
+            row.tap_model_at_ms = Some(at);
+        }
+        if model_changed || effort.is_some() {
+            changed |= row.observed_effort != effort;
+            row.observed_effort = effort;
+        }
         row.cost_usd = cost.or(row.cost_usd);
         row.tap_observed_at = Some(at);
         (windows, changed)

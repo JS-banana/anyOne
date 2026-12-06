@@ -67,6 +67,7 @@ fn db_integer(value: u64) -> u64 {
 pub(crate) struct Usage {
     pub tokens: Tokens,
     pub model: Option<String>,
+    pub model_at_ms: Option<i64>,
     pub context: u64,
     pub cost_usd: Option<f64>,
     pub quotas: Windows,
@@ -221,9 +222,18 @@ impl Usage {
         self.speed.rate()
     }
 
-    fn model(&mut self, model: Option<String>) {
-        if model.is_some() {
-            self.model = model;
+    fn model(&mut self, model: Option<String>, at_ms: Option<i64>) {
+        let Some(model) = model else { return };
+        if at_ms
+            .zip(self.model_at_ms)
+            .is_some_and(|(at, previous)| at < previous)
+        {
+            return;
+        }
+        // Untimed records can still change the transcript model in file order.
+        if at_ms.is_some() || self.model.as_deref() != Some(&model) {
+            self.model = Some(model);
+            self.model_at_ms = at_ms;
         }
     }
 
@@ -257,7 +267,7 @@ impl Usage {
                 usage,
             } => {
                 if primary {
-                    self.model(model);
+                    self.model(model, at);
                 }
                 if let Some((id, usage)) = id.zip(usage) {
                     let timing =
@@ -294,7 +304,7 @@ impl Usage {
                 }
             }
             Record::CodexInput { at, model } => {
-                self.model(model);
+                self.model(model, at);
                 self.codex.latest_input = at.or(self.codex.latest_input);
             }
             Record::CodexOutput => {
@@ -335,11 +345,12 @@ impl Usage {
             Record::PiResponse {
                 id,
                 model,
+                at,
                 usage,
                 duration,
                 cost_usd,
             } => {
-                self.model(model);
+                self.model(model, at);
                 if let Some(usage) = usage {
                     if let Some(id) = id {
                         if self.pi_ids.contains(&id) {
@@ -374,7 +385,7 @@ impl Usage {
                     self.speed.add(output, end.checked_sub(start));
                 }
                 if let Some((model, usage, has_tools)) = response {
-                    self.model(model);
+                    self.model(model, at);
                     self.tokens = self.tokens.plus(usage);
                     self.context = usage.context();
                     if has_tools && usage.output >= MIN_OUTPUT {

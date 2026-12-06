@@ -121,7 +121,8 @@ impl Store {
         require_record(tx.execute(
             "UPDATE sessions SET observed_model = ?2, context_tokens = ?3,
                 title = CASE WHEN title_is_manual THEN title ELSE COALESCE(title, ?4) END,
-                cost_usd = ?5, observed_effort = ?6, tap_observed_at = ?7
+                cost_usd = ?5, observed_effort = ?6, tap_observed_at = ?7,
+                observed_model_at_ms = ?8, tap_model = ?9, tap_model_at_ms = ?10
              WHERE id = ?1",
             params![
                 session.id,
@@ -130,7 +131,10 @@ impl Store {
                 title,
                 session.cost_usd,
                 session.observed_effort,
-                session.tap_observed_at
+                session.tap_observed_at,
+                session.observed_model_at_ms,
+                session.tap_model,
+                session.tap_model_at_ms
             ],
         )?)?;
         {

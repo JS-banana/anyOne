@@ -665,6 +665,8 @@ impl State {
             s.row.cost_usd = None;
             s.row.observed_effort = None;
             s.row.tap_observed_at = None;
+            s.row.tap_model = None;
+            s.row.tap_model_at_ms = None;
             s.row.vendor_session_id = None;
             s.row.transcript_path = None;
             s.title_scan = agents::TitleScan::default();

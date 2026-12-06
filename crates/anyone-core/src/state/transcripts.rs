@@ -172,6 +172,7 @@ impl Transcripts {
             self.hydrate_pending = true;
             let usage = &mut self.files.entry(path.clone()).or_default().usage;
             usage.model = row.observed_model.clone();
+            usage.model_at_ms = row.observed_model_at_ms;
             usage.context = row.context_tokens.unwrap_or(0);
         }
     }
@@ -193,10 +194,6 @@ impl Transcripts {
         primary_path
             .and_then(|path| self.files.get(path))
             .map_or(0.0, |file| file.usage.rate())
-    }
-
-    pub(super) fn tap_model(&self) -> Option<&str> {
-        self.tap.model.as_deref()
     }
 
     fn hydrate_due(&self, hydrated: bool) -> bool {
@@ -367,10 +364,12 @@ impl State {
             file.usage.forget_timing();
         }
         s.row.observed_model = None;
+        s.row.observed_model_at_ms = None;
         s.row.context_tokens = None;
         if let Some(path) = &s.row.transcript_path {
             let usage = &mut t.files.entry(path.clone()).or_default().usage;
             usage.model = None;
+            usage.model_at_ms = None;
             usage.context = 0;
             if !ended && !dormant {
                 t.request(Mode::Initial, now);
@@ -529,9 +528,11 @@ impl State {
                             let usage = &mut file.usage;
                             let context = (usage.context != 0).then_some(usage.context);
                             if s.row.observed_model != usage.model
+                                || s.row.observed_model_at_ms != usage.model_at_ms
                                 || s.row.context_tokens != context
                             {
                                 s.row.observed_model.clone_from(&usage.model);
+                                s.row.observed_model_at_ms = usage.model_at_ms;
                                 s.row.context_tokens = context;
                                 t.metadata_dirty = true;
                                 self.push.pending = true;

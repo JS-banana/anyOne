@@ -440,6 +440,92 @@ fn documented_statusline_stdin_shapes_reach_snapshot_fields() {
 }
 
 #[test]
+fn snapshot_model_uses_newest_observation_and_tap_model_change_clears_effort() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let id = state.sessions[0].row.id.clone();
+    let path = fixture.path("models.jsonl");
+    let snapshot = |state: &mut State| {
+        let captured = Arc::new(Mutex::new(None));
+        let output = captured.clone();
+        state.events = Arc::new(move |event| {
+            if let Event::Snapshot(snapshot) = event {
+                let session = &snapshot.sessions[0];
+                *output.lock().unwrap() = Some((
+                    session.observed_model.clone(),
+                    session.observed_effort.clone(),
+                ));
+            }
+        });
+        state.push_snapshot();
+        captured.lock().unwrap().take().unwrap()
+    };
+    let line = |model: &str, timestamp: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant", "timestamp": timestamp,
+                "message": {"id": model, "model": model},
+            })
+        )
+    };
+    append(&path, line("older-transcript", "1970-01-01T00:00:01Z"));
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"claude","at_ms":2000,"model":{"id":"first-tap"},"effort":"high"}"#,
+        1,
+    );
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    assert_eq!(
+        snapshot(&mut state),
+        (Some("first-tap".into()), Some("high".into()))
+    );
+    drop(state);
+
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"claude","at_ms":3000,"model":{"id":"second-tap"}}"#,
+        2,
+    );
+    let mut state = fixture.state();
+    state.tick_transcripts(Instant::now());
+    assert_eq!(snapshot(&mut state), (Some("second-tap".into()), None));
+    assert_eq!(
+        state.store.load().unwrap().sessions[0].observed_effort,
+        None
+    );
+
+    append(&path, line("newer-transcript", "1970-01-01T00:00:04Z"));
+    let now = Instant::now();
+    state.transcript_activity_changed(0, true, now);
+    state.tick_transcripts(now);
+    assert_eq!(
+        snapshot(&mut state),
+        (Some("newer-transcript".into()), None)
+    );
+    drop(state);
+
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"claude","at_ms":5000,"cost":{"total_cost_usd":0.5}}"#,
+        3,
+    );
+    let mut state = fixture.state();
+    state.tick_transcripts(Instant::now());
+    assert_eq!(
+        snapshot(&mut state),
+        (Some("newer-transcript".into()), None)
+    );
+    let stored = &state.store.load().unwrap().sessions[0];
+    assert_eq!(stored.tap_model_at_ms, Some(3000));
+    assert_eq!(stored.observed_model_at_ms, Some(4000));
+}
+
+#[test]
 fn tap_uses_state_boundaries_and_polls_only_while_active_even_without_a_transcript() {
     use crate::store::quotas::Window;
     let fixture = Fixture::new();
@@ -665,8 +751,9 @@ fn confirmed_fresh_recovery_clears_tap_values_but_keeps_account_quota() {
         assert_eq!(row.cost_usd, None);
         assert_eq!(row.observed_effort, None);
         assert_eq!(row.tap_observed_at, None);
+        assert_eq!(row.tap_model, None);
+        assert_eq!(row.tap_model_at_ms, None);
     }
-    assert_eq!(state.sessions[0].transcripts.tap_model(), None);
     assert_eq!(state.quotas, quota);
     assert_eq!(after.quotas, quota);
 }

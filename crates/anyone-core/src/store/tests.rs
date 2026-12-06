@@ -624,6 +624,34 @@ fn adds_transcript_schema_to_existing_v6_sessions() {
 }
 
 #[test]
+fn v9_preserves_v8_telemetry_with_unknown_model_observation_times() {
+    let temp = temp();
+    let db = temp.path().join(DB);
+    write_private(&db, b"");
+    let mut conn = Connection::open(&db).unwrap();
+    migrate(&mut conn, 0, &MIGRATIONS[..8]).unwrap();
+    seed_defaults(&mut conn).unwrap();
+    let mut legacy = Store { conn };
+    let project = legacy.insert_project(&sample_project()).unwrap();
+    let row = legacy
+        .insert_session(&new_session(project, SessionLaunch::Profile(1)))
+        .unwrap();
+    legacy.conn.execute("UPDATE sessions SET observed_model = 'fixture', observed_effort = 'high', tap_observed_at = 1700000000000 WHERE id = ?1", [&row.id]).unwrap();
+    drop(legacy);
+
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    assert_eq!(pragma::<i64>(&store.conn, "user_version"), 9);
+    let workspace = store.load().unwrap();
+    let row = &workspace.sessions[0];
+    assert_eq!(row.observed_model.as_deref(), Some("fixture"));
+    assert_eq!(row.observed_effort.as_deref(), Some("high"));
+    assert_eq!(row.tap_observed_at, Some(1_700_000_000_000));
+    assert_eq!(row.observed_model_at_ms, None);
+    assert_eq!(row.tap_model, None);
+    assert_eq!(row.tap_model_at_ms, None);
+}
+
+#[test]
 fn v8_preserves_v7_session_and_cursor_state_and_upserts_only_newer_quotas() {
     use super::quotas::{Key, Observation, Quotas, Window};
     let temp = temp();
@@ -641,7 +669,7 @@ fn v8_preserves_v7_session_and_cursor_state_and_upserts_only_newer_quotas() {
     drop(legacy);
 
     let (mut store, _) = Store::open_at(temp.path()).unwrap();
-    assert_eq!(pragma::<i64>(&store.conn, "user_version"), 8);
+    assert_eq!(pragma::<i64>(&store.conn, "user_version"), SCHEMA_VERSION);
     let old = store.load().unwrap();
     assert_eq!(old.sessions[0].cost_usd, None);
     assert_eq!(old.sessions[0].observed_effort, None);

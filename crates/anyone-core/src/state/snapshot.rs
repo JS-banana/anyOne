@@ -157,11 +157,15 @@ impl State {
                     created_at: row.created_at,
                     last_active_at: row.last_active_at,
                     extra_running_subcalls: overflow.get(&s.uuid).copied().unwrap_or(0),
-                    observed_model: s
-                        .transcripts
-                        .tap_model()
-                        .or(row.observed_model.as_deref())
-                        .map(str::to_owned),
+                    observed_model: row
+                        .tap_model
+                        .as_ref()
+                        .filter(|_| {
+                            row.observed_model.is_none()
+                                || row.tap_model_at_ms >= row.observed_model_at_ms
+                        })
+                        .or(row.observed_model.as_ref())
+                        .cloned(),
                     tokens_input: tokens.input,
                     tokens_cache_read: tokens.cache_read,
                     tokens_cache_write: tokens.cache_write,

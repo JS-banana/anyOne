@@ -37,6 +37,7 @@ pub(super) enum Record {
     PiResponse {
         id: Option<String>,
         model: Option<String>,
+        at: Option<i64>,
         usage: Option<Tokens>,
         duration: Option<i64>,
         cost_usd: Option<f64>,
@@ -346,12 +347,12 @@ fn pi(line: &[u8]) -> Option<Record> {
     if row.kind != "message" || msg.role != "assistant" {
         return None;
     }
+    let at = timestamp(row.timestamp.as_deref());
     Some(Record::PiResponse {
         id: identifier(msg.response_id),
         model: identifier(msg.model),
-        duration: msg
-            .duration_ms
-            .or_else(|| timestamp(row.timestamp.as_deref())?.checked_sub(msg.timestamp?)),
+        at: at.or(msg.timestamp),
+        duration: msg.duration_ms.or_else(|| at?.checked_sub(msg.timestamp?)),
         cost_usd: msg
             .usage
             .as_ref()

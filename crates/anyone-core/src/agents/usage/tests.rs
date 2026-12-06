@@ -128,6 +128,7 @@ fn codex_uses_cumulative_usage_and_one_precisely_timed_sample() {
     assert_eq!(usage.tokens, Tokens::new(148, 32, 10, 2010, 200));
     assert_eq!(usage.context, 56);
     assert_eq!(usage.model.as_deref(), Some("second"));
+    assert_eq!(usage.model_at_ms, None);
     assert_eq!(usage.rate(), 150.0);
     assert_eq!(usage.speed.samples.len(), 1);
     read(
