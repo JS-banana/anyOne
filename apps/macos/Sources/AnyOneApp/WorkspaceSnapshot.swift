@@ -6,6 +6,7 @@ struct WorkspaceSnapshot: Sendable {
     let id: Int64
     let name: String
     let root: String
+    var git: WorkspaceGitSummary = .init()
   }
 
   struct Profile: Sendable, Identifiable {
@@ -83,7 +84,9 @@ extension WorkspaceSnapshot {
   // Copy inside the callback; no borrowed addresses in the Swift model.
   init(_ snapshot: AnyoneWorkspaceSnapshot) {
     projects = UnsafeBufferPointer(start: snapshot.projects, count: snapshot.project_count).map {
-      Project(id: $0.id, name: copy($0.name) ?? "", root: copy($0.root) ?? "")
+      Project(
+        id: $0.id, name: copy($0.name) ?? "", root: copy($0.root) ?? "",
+        git: WorkspaceGitSummary($0))
     }
     profiles = UnsafeBufferPointer(start: snapshot.profiles, count: snapshot.profile_count).map {
       Profile(

@@ -21,6 +21,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private(set) var terminal: TerminalView?
   private let terminalPane = WorkspaceTerminalPane()
   private var subcallDrawer: WorkspaceSubcallDrawer?
+  private var changesPopover: WorkspaceChangesPopover?
+  private var expandedGitProjects: Set<Int64> = []
   typealias SubmitSubcallCommand = (WorkspaceRuntime.Command, WorkspaceRuntime.Completion?) -> Void
   private let submitSubcallCommand: SubmitSubcallCommand?
   private var logCommandSender: SubmitSubcallCommand? {
@@ -177,8 +179,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.renameSession = { [weak self] id in self?.renameSession(id) }
     sidebarHost.rootView.closeSession = { [weak self] id in self?.closeSession(id) }
     sidebarHost.rootView.openSubcall = { [weak self] call in self?.openSubcall(call) }
+    sidebarHost.rootView.openChanges = { [weak self] id in self?.openChanges(id) }
     sidebarHost.rootView.restartDaemon = { [weak self] in self?.confirmDaemonRestart() }
     window.handleLogEscape = { [weak self] in self?.dismissFocusedSubcallDrawer() == true }
+    window.handleChangesKey = { [weak self] event in
+      self?.changesPopover?.state.handle(event) == true
+    }
     sidebarState.onSubcallTick = { [weak self] now in self?.subcallDrawer?.refreshTime(now) }
     NotificationCenter.default.addObserver(
       self, selector: #selector(sidebarResized),
@@ -281,6 +287,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func updateWorkspace(_ snapshot: WorkspaceSnapshot) {
     snapshotValue = snapshot
+    if let project = changesPopover?.state.project,
+      !snapshot.projects.contains(where: { $0.id == project })
+    {
+      changesPopover?.close()
+    }
     if selection != nil, selectedSession == nil {
       selection = nil
       focusFailure = nil
@@ -499,6 +510,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
       sidebarState.content = updated
       updateTimeRefresh()
     }
+    if let workspace {
+      let expanded = updated.groups.filter { !$0.collapsed }.map(\.id)
+      let added = expanded.filter { !expandedGitProjects.contains($0) }
+      expandedGitProjects = Set(expanded)
+      if !added.isEmpty { workspace.submit(.refreshGit(added)) }
+    }
   }
 
   private func toggleProject(_ id: Int64) {
@@ -539,6 +556,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func windowDidMiniaturize(_ notification: Notification) { updateTimeRefresh() }
   func windowDidDeminiaturize(_ notification: Notification) { updateTimeRefresh() }
   func windowWillClose(_ notification: Notification) {
+    changesPopover?.close()
     closeSubcallDrawer(restoreFocus: false)
     sidebarState.stopTimeRefresh()
   }
@@ -576,5 +594,105 @@ final class MainWindow: NSObject, NSWindowDelegate {
     stack.spacing = spacing
     stack.translatesAutoresizingMaskIntoConstraints = false
     return stack
+  }
+}
+
+extension MainWindow {
+  var selectedGitProject: WorkspaceSnapshot.Project? {
+    guard let project = selectedSession?.projectID else { return nil }
+    return snapshotValue?.projects.first {
+      $0.id == project && $0.git.state != AnyoneGitNotRepository.rawValue
+    }
+  }
+
+  func refreshVisibleGitProjects() {
+    guard let workspace, window.isVisible, !window.isMiniaturized, !sidebar.isCollapsed else {
+      return
+    }
+    let visible = sidebarState.content.groups.filter {
+      !$0.collapsed && visibleGitAnchor($0.id) != nil
+    }
+    .map(\.id)
+    if !visible.isEmpty { workspace.submit(.refreshGit(visible)) }
+  }
+
+  func openChanges(_ id: Int64) {
+    guard let workspace, let container = window.contentView,
+      let project = snapshotValue?.projects.first(where: { $0.id == id }),
+      project.git.state != AnyoneGitNotRepository.rawValue
+    else { return }
+    if changesPopover?.state.project == id { return }
+    changesPopover?.close()
+    let changes = WorkspaceChangesPopover(project: id, name: project.name)
+    changesPopover = changes
+    changes.onDismiss = { [weak self, weak changes] in
+      guard let self, self.changesPopover === changes else { return }
+      self.changesPopover = nil
+      if let terminal = self.terminal, !terminal.isHidden, !terminal.failed {
+        self.window.makeFirstResponder(terminal)
+      }
+    }
+    changes.state.onOpen = { [weak changes] file in
+      changes?.close()
+      DispatchQueue.global(qos: .utility).async {
+        NSWorkspace.shared.open(file.url(in: project.root))
+      }
+    }
+
+    if let anchor = visibleGitAnchor(id), !sidebar.isCollapsed {
+      let visible = anchor.visibleRect
+      let row = NSRect(
+        x: visible.minX, y: visible.minY, width: visible.width,
+        height: min(visible.height, WorkspaceGitSummaryRow.height))
+      changes.show(relativeTo: row, of: anchor)
+    } else {
+      let top = NSRect(x: 12, y: container.bounds.maxY - 86, width: 1, height: 28)
+      changes.show(relativeTo: top, of: container)
+    }
+    workspace.submit(.cachedChanges(id)) { [weak changes] result in
+      if case .success(.changes(id, let list)) = result {
+        changes?.receive(list, finished: false)
+      }
+    }
+    workspace.submit(.listChanges(id)) { [weak changes] result in
+      if case .success(.changes(id, let list)) = result {
+        changes?.receive(list, finished: true)
+      } else {
+        changes?.receive(nil, finished: true)
+      }
+    }
+  }
+
+  private func visibleGitAnchor(_ id: Int64) -> NSView? {
+    guard let view = sidebarState.projectAnchors.object(forKey: NSNumber(value: id)),
+      view.window === window, !view.visibleRect.isEmpty
+    else { return nil }
+    return view
+  }
+
+  func snapshotChangesPNG(project: Int64, list: WorkspaceGitChanges) -> Data? {
+    guard let container = window.contentView,
+      let name = snapshotValue?.projects.first(where: { $0.id == project })?.name
+    else { return nil }
+    let state = WorkspaceChangesState(project: project, name: name)
+    state.receive(list, finished: true)
+    let view = NSHostingView(rootView: WorkspaceChangesView(state: state))
+    view.wantsLayer = true
+    view.layer?.backgroundColor = NSColor(srgbRed: 0.15, green: 0.16, blue: 0.20, alpha: 1).cgColor
+    view.layer?.borderWidth = 1
+    view.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+    view.layer?.cornerRadius = 10
+    view.layer?.shadowOpacity = 0.4
+    view.layer?.shadowRadius = 10
+    let height = WorkspaceChangesView.height(for: list)
+    let y =
+      visibleGitAnchor(project).map { container.convert($0.bounds, from: $0).midY }
+      ?? container.bounds.maxY - 170
+    view.frame = NSRect(
+      x: sidebarHost.view.frame.width + 8, y: max(8, y - height / 2),
+      width: WorkspaceChangesView.width, height: height)
+    container.addSubview(view, positioned: .above, relativeTo: nil)
+    defer { view.removeFromSuperview() }
+    return snapshotPNG()
   }
 }

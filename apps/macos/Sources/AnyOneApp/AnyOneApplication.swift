@@ -284,6 +284,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func applicationDidBecomeActive(_ notification: Notification) {
     workspace?.submit(.setAppActive(true))
+    mainWindow?.refreshVisibleGitProjects()
   }
 
   func applicationDidResignActive(_ notification: Notification) {

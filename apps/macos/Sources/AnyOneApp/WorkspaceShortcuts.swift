@@ -5,7 +5,7 @@ struct WorkspaceShortcut {
     case newSession, choosePreset
     case select(Int)
     case cycle(Int)
-    case close, addProject, sidebar
+    case close, addProject, sidebar, changes
   }
 
   let action: Action
@@ -26,6 +26,7 @@ struct WorkspaceShortcut {
   }
 
   static let projectMenu = [
+    Self(action: .changes, title: "打开改动文件列表", key: "o"),
     Self(action: .addProject, title: "添加项目…", key: "o", modifiers: [.command, .shift]),
     Self(action: .sidebar, title: "显示或隐藏边栏", key: "s", modifiers: [.command, .control]),
   ]
@@ -50,8 +51,10 @@ struct WorkspaceShortcut {
 class WorkspaceWindow: NSWindow {
   var handleShortcut: ((WorkspaceShortcut.Action) -> Bool)?
   var handleLogEscape: (() -> Bool)?
+  var handleChangesKey: ((NSEvent) -> Bool)?
 
   override func sendEvent(_ event: NSEvent) {
+    if event.type == .keyDown, attachedSheet == nil, handleChangesKey?(event) == true { return }
     if event.type == .keyDown, event.keyCode == 53, attachedSheet == nil,
       event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty,
       handleLogEscape?() == true
@@ -137,6 +140,7 @@ extension MainWindow: NSMenuItemValidation {
     case .cycle: return !visibleSessionIDs.isEmpty
     case .close:
       return selectedSession.map { WorkspacePresentation.canClose($0.lifecycle) } ?? false
+    case .changes: return selectedGitProject != nil
     case .addProject, .sidebar: return true
     }
   }
@@ -160,6 +164,8 @@ extension MainWindow: NSMenuItemValidation {
         selectSession(id)
       }
     case .close: closeSelectedSession(nil)
+    case .changes:
+      if let project = selectedGitProject { openChanges(project.id) }
     case .addProject: addProject(nil)
     case .sidebar: toggleSidebar(nil)
     }

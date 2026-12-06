@@ -13,6 +13,7 @@ final class SidebarState {
   var expandedSubcalls: Set<UUID> = []
   var viewedSubcallID: UInt64?
   @ObservationIgnored var onSubcallTick: ((Date) -> Void)?
+  @ObservationIgnored let projectAnchors = NSMapTable<NSNumber, NSView>.strongToWeakObjects()
   @ObservationIgnored private(set) var sessionTimeRefresh: Timer?
   @ObservationIgnored private(set) var subcallTimeRefresh: Timer?
 
@@ -75,6 +76,7 @@ struct WorkspaceSidebar: View {
   var renameSession: (UUID) -> Void = { _ in }
   var closeSession: (UUID) -> Void = { _ in }
   var openSubcall: (WorkspaceSnapshot.Subcall) -> Void = { _ in }
+  var openChanges: (Int64) -> Void = { _ in }
   var restartDaemon: () -> Void = {}
   @FocusState private var focusedSession: UUID?
   @FocusState private var addProjectFocused: Bool
@@ -167,36 +169,58 @@ struct WorkspaceSidebar: View {
 
   private func projectGroup(_ group: WorkspaceSidebarContent.Group) -> some View {
     VStack(spacing: 0) {
-      HStack(spacing: 3) {
-        Button {
-          toggleProject(group.id)
-        } label: {
-          HStack(spacing: 7) {
-            Image(systemName: group.collapsed ? "chevron.right" : "chevron.down")
-              .font(.system(size: 8, weight: .semibold))
-              .frame(width: 10)
-              .foregroundStyle(.secondary)
-            Image(systemName: "folder")
-              .font(.system(size: 12))
-              .foregroundStyle(Color(red: 0.60, green: 0.75, blue: 0.89))
-            Text(group.name)
-              .font(.system(size: 13, weight: .semibold))
-              .lineLimit(1)
-            Spacer(minLength: 0)
+      VStack(spacing: 0) {
+        HStack(spacing: 3) {
+          Button {
+            toggleProject(group.id)
+          } label: {
+            HStack(spacing: 7) {
+              Image(systemName: group.collapsed ? "chevron.right" : "chevron.down")
+                .font(.system(size: 8, weight: .semibold))
+                .frame(width: 10)
+                .foregroundStyle(.secondary)
+              Image(systemName: "folder")
+                .font(.system(size: 12))
+                .foregroundStyle(Color(red: 0.60, green: 0.75, blue: 0.89))
+              Text(group.name)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+              if group.git.isReady, let branch = group.git.branch {
+                Text(branch)
+                  .font(.system(size: 10, weight: .medium, design: .monospaced))
+                  .foregroundStyle(Color(red: 0.88, green: 0.67, blue: 0.77))
+                  .lineLimit(1)
+                  .truncationMode(.middle)
+                  .padding(.horizontal, 5)
+                  .padding(.vertical, 2)
+                  .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+                  .frame(maxWidth: 100, alignment: .leading)
+                  .help(branch)
+              }
+              Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+            .frame(height: 32)
           }
-          .contentShape(Rectangle())
-          .frame(height: 32)
+          .buttonStyle(.plain)
+          .accessibilityLabel(group.name)
+          .accessibilityValue(projectAccessibility(group))
+          plus("在\(group.name)新建会话") { newSession(group.id) }
+            .help("新建会话（按住 ⌥ 选择工作目录）")
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(group.name)
-        .accessibilityValue(group.collapsed ? "已折叠" : "已展开")
-        plus("在\(group.name)新建会话") { newSession(group.id) }
-          .help("新建会话（按住 ⌥ 选择工作目录）")
+        .padding(.horizontal, 9)
+        .contextMenu {
+          Button("移除项目") { removeProject(group.id) }
+        }
+
+        if !group.collapsed, group.git.isReady {
+          WorkspaceGitSummaryRow(
+            summary: group.git,
+            showsShortcut: group.sessions.contains { $0.id == state.content.selected }
+          ) { openChanges(group.id) }
+        }
       }
-      .padding(.horizontal, 9)
-      .contextMenu {
-        Button("移除项目") { removeProject(group.id) }
-      }
+      .background(WorkspaceProjectAnchor(id: group.id, state: state))
 
       if !group.collapsed, !group.sessions.isEmpty {
         VStack(spacing: 2) {
@@ -215,6 +239,11 @@ struct WorkspaceSidebar: View {
     }
     .background(.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
     .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.09)))
+  }
+
+  private func projectAccessibility(_ group: WorkspaceSidebarContent.Group) -> String {
+    let expanded = group.collapsed ? "已折叠" : "已展开"
+    return group.git.branch.map { "\(expanded)，分支 \($0)" } ?? expanded
   }
 
   private func sessionRow(_ row: WorkspaceSidebarContent.Row) -> some View {
