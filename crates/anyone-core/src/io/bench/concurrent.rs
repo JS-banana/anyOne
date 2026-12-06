@@ -532,8 +532,7 @@ fn bench_streaming_cpu() {
             bench_stats::report(wall)
         );
         let report = daemon.home().join(bench_stats::FILE);
-        // SAFETY: this is the daemon started in our exclusive temporary home.
-        assert_eq!(unsafe { libc::kill(daemon_pid, libc::SIGTERM) }, 0);
+        daemon.process().signal(libc::SIGTERM).unwrap();
         crate::io::test_support::eventually(|| report.is_file());
         println!(
             "daemon counters (includes setup and teardown):\n{}",

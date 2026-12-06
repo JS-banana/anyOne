@@ -56,7 +56,7 @@ fn disappearing_orphan_cwd_retries_boundedly_then_closes_the_exit_ring() {
             .iter()
             .any(|remote| remote.exit == Some(Exit::Code(0)))
     });
-    state.reconcile(remotes());
+    state.reconcile(remotes()).unwrap();
     eventually(|| remotes().is_empty());
     assert!(!state.inventory.orphan_rechecks.contains_key(&uuid));
     assert!(state.sessions.is_empty());

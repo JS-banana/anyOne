@@ -99,7 +99,7 @@ struct PTYSessionTests {
 
   @Test @MainActor func atlasLimitShowsErrorAndClosesTheLiveProcess() async throws {
     try await withDaemonHome { home in
-      let executable = try await Task.detached { try Self.recordingExecutable(in: home) }.value
+      let executable = try await Task.detached { try Self.copyDaemonExecutable(into: home) }.value
       let marker = home.appendingPathComponent("pid")
       let script = #"printf 'ABCDEFGHIJKL'; printf '%s\n' "$$" > "$1"; exec /bin/sleep 30"#
       let view = TerminalView(
@@ -139,7 +139,7 @@ struct PTYSessionTests {
           """
           #!/bin/sh
           printf '%s\\n' "$$" > "$ANYONE_HOME/daemon.pid"
-          exec /bin/sleep 30
+          while [ -d "$ANYONE_HOME" ]; do /bin/sleep .02; done
           """, in: home)
       }.value
       let terminal = LiveTerminal()
@@ -218,7 +218,7 @@ struct PTYSessionTests {
 
   @Test @MainActor func detachedViewDoesNotCloseTheNewOwnersSession() async throws {
     try await withDaemonHome { home in
-      let executable = try await Task.detached { try Self.recordingExecutable(in: home) }.value
+      let executable = try await Task.detached { try Self.copyDaemonExecutable(into: home) }.value
       let marker = home.appendingPathComponent("uuid")
       let script =
         #"/bin/stty raw -echo; printf 'ready'; printf '%s' "$ANYONE_SESSION_ID" > "$1"; exec /bin/cat"#
@@ -283,7 +283,7 @@ struct PTYSessionTests {
     let home = URL(fileURLWithPath: "/tmp").appendingPathComponent("anyone-\(UUID().uuidString)")
     try fm.createDirectory(at: home, withIntermediateDirectories: false)
     defer { removeDaemonHome(home) }
-    let executable = try recordingExecutable(in: home)
+    let executable = try copyDaemonExecutable(into: home)
 
     let state = ExitContext()
     let ctx = Unmanaged.passRetained(state)
@@ -322,12 +322,12 @@ struct PTYSessionTests {
       decoding: UnsafeBufferPointer(start: screen.text.ptr, count: screen.text.len), as: UTF8.self
     )
     #expect(text.contains("anyOne-ok"))
-    #expect(fm.fileExists(atPath: home.appendingPathComponent("daemon.pid").path))
+    #expect(fixtureDaemonToken(in: home) != nil)
     #expect(anyone_session_close(runtime, result.id) == UInt32(AnyoneOk.rawValue))
   }
 
-  // The wrapper proves the supplied path was used and records the PID for cleanup.
-  private static func recordingExecutable(in home: URL) throws -> URL {
+  // The expected identity and hello must describe the same executable file.
+  private static func copyDaemonExecutable(into home: URL) throws -> URL {
     var root = URL(fileURLWithPath: #filePath)
     for _ in 0..<5 { root.deleteLastPathComponent() }
     let candidates = ["debug", "release"].map {
@@ -335,13 +335,48 @@ struct PTYSessionTests {
     }
     let binary = try #require(
       candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) })
-    let quoted = binary.path.replacingOccurrences(of: "'", with: "'\\''")
-    let script = """
-      #!/bin/sh
-      printf '%s\\n' "$$" > "$ANYONE_HOME/daemon.pid"
-      exec '\(quoted)'
-      """
-    return try makeExecutable(script, in: home)
+    let executable = home.appendingPathComponent("anyoned-test")
+    try FileManager.default.copyItem(at: binary, to: executable)
+    return executable
+  }
+
+  // Check that the socket peer really runs this test's copy before signaling it.
+  private static func fixtureDaemonToken(in home: URL) -> audit_token_t? {
+    let path = home.appendingPathComponent("run/anyoned.sock").path
+    let bytes = Array(path.utf8CString)
+    var address = sockaddr_un()
+    guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else { return nil }
+    address.sun_family = sa_family_t(AF_UNIX)
+    address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    withUnsafeMutableBytes(of: &address.sun_path) { destination in
+      bytes.withUnsafeBytes { destination.copyMemory(from: $0) }
+    }
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    let connected = withUnsafePointer(to: &address) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+      }
+    }
+    guard connected == 0 else { return nil }
+    var pid: pid_t = 0
+    var size = socklen_t(MemoryLayout<pid_t>.size)
+    guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0, pid > 1 else { return nil }
+    var token = audit_token_t()
+    size = socklen_t(MemoryLayout<audit_token_t>.size)
+    guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0,
+      size == MemoryLayout<audit_token_t>.size, token.val.5 == UInt32(pid)
+    else { return nil }
+    // Darwin sys/proc_info.h defines PROC_PIDPATHINFO_MAXSIZE as 4 * MAXPATHLEN.
+    let capacity = 4 * Int(MAXPATHLEN)
+    var executable = [UInt8](repeating: 0, count: capacity)
+    guard proc_pidpath(pid, &executable, UInt32(capacity)) > 0 else { return nil }
+    let actual = String(decoding: executable.prefix { $0 != 0 }, as: UTF8.self)
+    let expected = home.appendingPathComponent("anyoned-test").path
+    guard let resolved = realpath(expected, nil) else { return nil }
+    defer { free(resolved) }
+    return actual == String(cString: resolved) ? token : nil
   }
 
   private static func makeExecutable(
@@ -361,8 +396,9 @@ struct PTYSessionTests {
   }
 
   private static func removeDaemonHome(_ home: URL) {
-    if let pid = readPID(home.appendingPathComponent("daemon.pid")) {
-      _ = kill(pid, SIGTERM)
+    if var token = fixtureDaemonToken(in: home) {
+      #expect(proc_signal_with_audittoken(&token, SIGTERM) == 0)
+      let pid = pid_t(token.val.5)
       let deadline = ContinuousClock.now + .seconds(5)
       while ContinuousClock.now < deadline && (kill(pid, 0) == 0 || errno != ESRCH) {
         Thread.sleep(forTimeInterval: 0.01)
@@ -947,7 +983,7 @@ extension PTYSessionTests {
   }
 
   private static func workspaceFixtures(in home: URL) throws -> (URL, URL, URL) {
-    let daemon = try Self.recordingExecutable(in: home)
+    let daemon = try Self.copyDaemonExecutable(into: home)
     let shell = try Self.makeExecutable(
       #"""
       #!/bin/sh

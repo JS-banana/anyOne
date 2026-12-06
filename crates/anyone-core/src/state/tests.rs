@@ -1,4 +1,5 @@
 mod commands;
+mod daemon_update;
 mod metadata;
 mod reconciliation;
 mod recovery;
@@ -122,6 +123,7 @@ enum Seen {
     Dirty(u64, String),
     Detached(u64),
     Notification(Uuid, Notification),
+    TerminalExit,
     ProgramReport {
         id: u64,
         state: Option<(u32, u32)>,
@@ -150,11 +152,21 @@ impl Client {
         hydrate: Option<Box<Hydrate>>,
         anyoned_path: Option<PathBuf>,
     ) -> Self {
+        Self::observing(home, hydrate, anyoned_path, |_| {})
+    }
+
+    fn observing(
+        home: &Path,
+        hydrate: Option<Box<Hydrate>>,
+        anyoned_path: Option<PathBuf>,
+        observe: impl for<'a> Fn(&Event<'a>) + Send + Sync + 'static,
+    ) -> Self {
         let (tx, events) = mpsc::channel();
         let workspace = Workspace::open_inner(
             home.into(),
             anyoned_path,
             move |event| {
+                observe(&event);
                 let event = match event {
                     Event::VendorRoundDrained(uuid) => Seen::VendorRoundDrained(uuid),
                     Event::Snapshot(s) => {
@@ -171,12 +183,17 @@ impl Client {
                     Event::Io {
                         id,
                         event: IoEvent::Summary(s),
-                    } => Seen::ProgramReport {
-                        id,
-                        state: s.status.as_ref().map(|status| (status.state, status.kind)),
-                        replay: s.replay_baseline,
-                        had_input: s.has_user_input,
-                    },
+                    } => {
+                        if s.exit.is_some() && !s.io_error {
+                            let _ = tx.send(Seen::TerminalExit);
+                        }
+                        Seen::ProgramReport {
+                            id,
+                            state: s.status.as_ref().map(|status| (status.state, status.kind)),
+                            replay: s.replay_baseline,
+                            had_input: s.has_user_input,
+                        }
+                    }
                     Event::Io {
                         id,
                         event: IoEvent::Dirty,
@@ -200,11 +217,16 @@ impl Client {
     }
 
     #[track_caller]
-    fn wait(&mut self, mut matches: impl FnMut(&Seen) -> bool) -> Seen {
+    fn wait(&mut self, matches: impl FnMut(&Seen) -> bool) -> Seen {
+        self.wait_for(WAIT, matches)
+    }
+
+    #[track_caller]
+    fn wait_for(&mut self, timeout: Duration, mut matches: impl FnMut(&Seen) -> bool) -> Seen {
         if let Some(index) = self.queued.iter().position(&mut matches) {
             return self.queued.remove(index).unwrap();
         }
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + timeout;
         loop {
             let event = self
                 .events
@@ -298,6 +320,16 @@ fn accepted(listener: UnixListener, version: u32, alive_sessions: u32) -> UnixSt
 }
 
 fn accepted_pid(listener: UnixListener, version: u32, alive_sessions: u32, pid: i32) -> UnixStream {
+    accepted_version(listener, version, alive_sessions, pid, "fixture".into())
+}
+
+fn accepted_version(
+    listener: UnixListener,
+    version: u32,
+    alive_sessions: u32,
+    pid: i32,
+    daemon_version: String,
+) -> UnixStream {
     let (mut conn, _) = listener.accept().unwrap();
     conn.set_read_timeout(Some(WAIT)).unwrap();
     conn.set_write_timeout(Some(WAIT)).unwrap();
@@ -309,7 +341,7 @@ fn accepted_pid(listener: UnixListener, version: u32, alive_sessions: u32, pid: 
         Wire::Hello {
             request_id,
             protocol: version,
-            daemon_version: "fixture".into(),
+            daemon_version,
             pid,
             alive_sessions,
         },

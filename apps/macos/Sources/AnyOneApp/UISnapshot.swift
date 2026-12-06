@@ -33,8 +33,13 @@ struct UISnapshot: Sendable {
 
     let main = MainWindow(size: size)
     main.setVersion(version)
+    var outdated = populated
+    outdated.daemonOutdated = true
+    outdated.daemonAliveSessions = 8
+    outdated.daemonGeneration = 1
+    outdated.daemonAliveSessionsValid = true
     main.showSnapshot(
-      populated, selected: focused, collapsed: [3], now: now,
+      outdated, selected: focused, collapsed: [3], now: now,
       preview: SnapshotTerminal(image: terminal))
 
     let expanded = MainWindow(size: size)

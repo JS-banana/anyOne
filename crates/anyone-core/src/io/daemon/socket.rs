@@ -60,6 +60,10 @@ struct Input {
 }
 
 impl Socket {
+    pub fn peer_process(&self, pid: libc::pid_t) -> Option<super::DaemonProcess> {
+        super::peer_process(&self.stream, pid)
+    }
+
     pub fn new(stream: UnixStream, queue: &Queue) -> io::Result<Self> {
         queue.change(event(
             stream.as_raw_fd() as usize,

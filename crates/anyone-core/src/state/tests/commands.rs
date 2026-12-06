@@ -22,7 +22,7 @@ fn app_lock_survives_close_and_is_not_inherited() {
         first.workspace.set_app_active(true),
         Err(Error::Stopped)
     ));
-    let raw_lock = instance::acquire(&f.home).unwrap();
+    let (raw_lock, _) = instance::acquire(&f.home).unwrap();
     // SAFETY: the lock file owns this descriptor and F_GETFD needs no third argument.
     let flags = unsafe { libc::fcntl(raw_lock.as_raw_fd(), libc::F_GETFD) };
     assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);

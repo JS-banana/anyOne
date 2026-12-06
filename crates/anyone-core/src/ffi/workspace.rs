@@ -8,7 +8,7 @@ impl From<state::Error> for AnyoneStatus {
         use state::Error::*;
         match error {
             System(_) => Self::AnyoneSystemError,
-            Store(_) => Self::AnyoneStoreError,
+            Store(_) | DaemonReconcile(_) => Self::AnyoneStoreError,
             Runtime(error) => error.into(),
             SpawnUncertain => Self::AnyoneSpawnUncertain,
             Stopped => Self::AnyoneStopped,
@@ -22,6 +22,9 @@ impl From<state::Error> for AnyoneStatus {
             OldProcessUnavailable | RecoveryConfirmationRequired => {
                 Self::AnyoneOldProcessUnavailable
             }
+            DaemonUpdating => Self::AnyoneDaemonUpdating,
+            DaemonRestartTimedOut => Self::AnyoneDaemonRestartTimedOut,
+            DaemonAdoptionPending => Self::AnyoneDaemonAdoptionPending,
             Detached | SessionDisplaced(_) => Self::AnyoneWorkspaceDetached,
             Launch(crate::agents::LaunchError::CwdUnavailable) => {
                 Self::AnyoneRecoveryCwdUnavailable
@@ -244,6 +247,11 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         environment_refresh_ms: snapshot.environment_refresh.map_or(0, |(_, ms)| ms),
         subcalls: array(&subcalls),
         subcall_count: subcalls.len(),
+        daemon_outdated: snapshot.daemon_outdated,
+        daemon_updating: snapshot.daemon_updating,
+        daemon_alive_sessions: snapshot.daemon_alive_sessions,
+        daemon_generation: snapshot.daemon_generation,
+        daemon_alive_sessions_valid: snapshot.daemon_alive_sessions_valid,
     });
 }
 
@@ -278,6 +286,7 @@ impl ForeignCallback {
             notification_title: optional(None),
             notification_body: optional(None),
             subcall_log: ptr::null(),
+            error_detail: optional(None),
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -320,6 +329,12 @@ impl ForeignCallback {
                         event.outcome = AnyoneWorkspaceSessionId;
                         event.has_uuid = true;
                         event.uuid = uuid.into();
+                    }
+                    Err(state::Error::DaemonReconcile(detail)) => {
+                        event.status = AnyoneStatus::AnyoneStoreError;
+                        event.error_detail = AnyoneText::borrowed(&detail);
+                        send(&event);
+                        return;
                     }
                     Err(error) => event.status = error.into(),
                 }
