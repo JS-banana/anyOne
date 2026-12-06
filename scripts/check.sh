@@ -12,8 +12,8 @@ step() {
 
 step '1/12 Fetch libghostty-vt' scripts/fetch-ghostty-vt.sh
 step '2/12 Rust formatting' cargo fmt --all --check
-step '3/12 Rust lint' cargo clippy --locked --all-targets -- -D warnings
-step '4/12 Rust tests' cargo test --locked
+step '3/12 Rust lint' cargo clippy --locked --workspace --all-targets -- -D warnings
+step '4/12 Rust tests' cargo test --locked --workspace
 step '5/12 Rust release archive' cargo build --locked --release --target-dir "$root/target" -p anyone-core
 step '6/12 Generated C header' env ANYONE_HEADER=check cargo build --locked --release --target-dir "$root/target" -p anyone-core
 step '7/12 Swift formatting' swift format lint --strict --recursive apps/macos
@@ -27,10 +27,12 @@ step '9/12 Swift tests' swift test --package-path apps/macos
 step '10/12 Bundle anyOne.app' scripts/bundle-app.sh
 
 app=build/anyOne.app
-step '11/12 Verify bundled anyoned is executable' test -x "$app/Contents/MacOS/anyoned"
+step '11/12 Verify bundled helpers are executable' test -x "$app/Contents/MacOS/anyoned"
+test -x "$app/Contents/MacOS/anyone"
 codesign --verify --strict "$app/Contents/MacOS/anyoned"
+codesign --verify --strict "$app/Contents/MacOS/anyone"
 step '12/12 Verify App signature and static VT linkage' codesign --verify --strict "$app"
-linked=$(otool -L "$app/Contents/MacOS/anyOne")
+linked=$(otool -L "$app/Contents/MacOS/anyOneApp")
 printf '%s\n' "$linked"
 if printf '%s\n' "$linked" | grep -qi 'ghostty.*\.dylib'; then
   echo 'Unexpected dynamic libghostty-vt dependency' >&2
