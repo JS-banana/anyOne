@@ -1,7 +1,7 @@
 //! Launch a detached daemon without modifying process-global signal state.
 use super::Attempt;
 use std::{
-    ffi::CString,
+    ffi::{CString, OsStr, c_void},
     fs::{DirBuilder, File, OpenOptions, Permissions},
     io::{self, Write},
     os::{
@@ -32,6 +32,7 @@ pub(in crate::io) fn replacement_version(binary: &Path) -> io::Result<String> {
     Ok(version)
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Target<'a> {
     Direct(&'a Path),
     App(&'a Path),
@@ -48,10 +49,12 @@ impl<'a> Target<'a> {
             let macos = binary.parent()?;
             let contents = macos.parent()?;
             let app = contents.parent()?;
-            (macos.file_name()? == "MacOS"
+            (binary.is_absolute()
+                && macos.file_name()? == "MacOS"
                 && contents.file_name()? == "Contents"
-                && app.extension()? == "app")
-                .then_some(app)
+                && app.extension()? == "app"
+                && bundle_executable_matches(app, binary.file_name()?))
+            .then_some(app)
         })();
         bundle.map_or(Self::Direct(binary), Self::App)
     }
@@ -68,6 +71,61 @@ impl<'a> Target<'a> {
             }
             Self::App(bundle) => launch_app(bundle, home, &mut log, attempt).map(|()| Started::App),
         }
+    }
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBundleExecutableKey: *const c_void;
+    fn CFURLCreateFromFileSystemRepresentation(
+        allocator: *const c_void,
+        bytes: *const u8,
+        len: isize,
+        is_directory: u8,
+    ) -> *const c_void;
+    fn CFBundleCopyInfoDictionaryInDirectory(url: *const c_void) -> *const c_void;
+    fn CFDictionaryGetValue(dictionary: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFStringCreateWithBytes(
+        allocator: *const c_void,
+        bytes: *const u8,
+        len: isize,
+        encoding: u32,
+        is_external: u8,
+    ) -> *const c_void;
+    fn CFEqual(a: *const c_void, b: *const c_void) -> u8;
+    fn CFRelease(value: *const c_void);
+}
+
+fn bundle_executable_matches(bundle: &Path, name: &OsStr) -> bool {
+    const UTF8: u32 = 0x0800_0100; // kCFStringEncodingUTF8
+    let path = bundle.as_os_str().as_bytes();
+    let name = name.as_bytes();
+    // SAFETY: the slices back the inputs for both create calls. Each non-null
+    // create/copy result is released once. The dictionary owns the borrowed value.
+    unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(
+            ptr::null(),
+            path.as_ptr(),
+            path.len() as isize,
+            1,
+        );
+        if url.is_null() {
+            return false;
+        }
+        let info = CFBundleCopyInfoDictionaryInDirectory(url);
+        CFRelease(url);
+        if info.is_null() {
+            return false;
+        }
+        let actual = CFDictionaryGetValue(info, kCFBundleExecutableKey);
+        let expected =
+            CFStringCreateWithBytes(ptr::null(), name.as_ptr(), name.len() as isize, UTF8, 0);
+        let matches = !actual.is_null() && !expected.is_null() && CFEqual(actual, expected) != 0;
+        if !expected.is_null() {
+            CFRelease(expected);
+        }
+        CFRelease(info);
+        matches
     }
 }
 
@@ -353,10 +411,26 @@ mod tests {
     };
 
     #[test]
-    fn selects_the_app_that_contains_the_executable() {
-        let app = "/Build/anyOne.app/Contents/Helpers/anyoned.app";
-        let binary = Path::new(app).join("Contents/MacOS/anyoned");
-        assert!(matches!(Target::new(&binary), Target::App(path) if path == Path::new(app)));
+    fn selects_only_a_bundles_main_executable() {
+        let home = temp();
+        let app = home.path().join("anyOne.app/Contents/Helpers/Tools.app");
+        let bin = app.join("Contents/MacOS");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0"?><plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>Tools</string>
+            </dict></plist>"#,
+        )
+        .unwrap();
+        let main = bin.join("Tools");
+        let other = bin.join("anyoned");
+        fs::write(&main, []).unwrap();
+        fs::write(&other, []).unwrap();
+        assert!(matches!(Target::new(&main), Target::App(path) if path == app));
+        assert!(matches!(Target::new(&other), Target::Direct(path) if path == other));
+        fs::remove_file(app.join("Contents/Info.plist")).unwrap();
+        assert!(matches!(Target::new(&main), Target::Direct(path) if path == main));
         for binary in [
             "/Build/target/debug/anyoned",
             "/Build/not-an-app/Contents/MacOS/anyoned",

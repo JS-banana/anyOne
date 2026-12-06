@@ -89,6 +89,9 @@ pub(super) fn connect(
         deadline: Instant::now() + Duration::from_secs(2),
         stopping: &stopping,
     };
+    // Resolve how this executable will be started before hello can shut down
+    // an idle peer. A bundle may contain executables other than its main one.
+    let target = executable.map(launch::Target::new);
     let mut replaced = false;
     let mut started = None;
     let result = (|| {
@@ -106,12 +109,12 @@ pub(super) fn connect(
                 }
                 Err(error) => Err(error),
             };
-            let binary = match state {
+            let to_launch = match state {
                 Ok(Handshake::Replace(pid)) if started.is_none() => {
-                    let binary = executable.ok_or_else(invalid_handshake)?;
+                    let target = target.ok_or_else(invalid_handshake)?;
                     wait_for_exit(pid, &attempt)?;
                     replaced = true;
-                    Some(binary)
+                    Some(target)
                 }
                 Ok(Handshake::Replace(_)) => return Err(invalid_handshake()),
                 Ok(state) => {
@@ -128,16 +131,12 @@ pub(super) fn connect(
                             "anyoned exited during startup; see anyoned.start.log",
                         ));
                     }
-                    let Some(binary) = executable else {
-                        return Err(error);
-                    };
-                    started.is_none().then_some(binary)
+                    started.is_none().then_some(target.ok_or(error)?)
                 }
                 Err(error) => return Err(error),
             };
-            if let Some(binary) = binary {
+            if let Some(target) = to_launch {
                 attempt.slice()?;
-                let target = launch::Target::new(binary);
                 if matches!(target, launch::Target::App(_)) {
                     attempt.deadline = Instant::now() + APP_START_TIMEOUT;
                 }
