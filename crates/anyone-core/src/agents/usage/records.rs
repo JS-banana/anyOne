@@ -197,6 +197,14 @@ fn codex_quotas(limits: Option<serde_json::Value>, at: Option<i64>) -> Windows {
     let (Some(serde_json::Value::Object(mut limits)), Some(at)) = (limits, at) else {
         return quotas;
     };
+    if limits
+        .get("limit_id")
+        .is_some_and(|id| id.as_str() != Some("codex"))
+    {
+        static LOG_POOL: Once = Once::new();
+        LOG_POOL.call_once(|| eprintln!("anyone: ignoring a non-default Codex quota pool"));
+        return quotas;
+    }
     for name in ["primary", "secondary"] {
         let Some(window) = limits
             .remove(name)

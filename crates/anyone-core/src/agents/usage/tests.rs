@@ -21,6 +21,32 @@ fn codex_quota_windows_are_classified_by_duration_even_on_quota_only_rows() {
     assert_eq!(usage.tokens.output, 500);
 }
 
+#[test]
+fn codex_uses_default_or_legacy_quota_pool_when_pools_interleave() {
+    use crate::store::quotas::Window;
+    let mut usage = Usage::default();
+    for (minute, id, used, expected) in [
+        ("00", "", 11, 11.0),
+        ("01", r#""limit_id":"codex_spark","#, 80, 11.0),
+        ("02", r#""limit_id":"codex","#, 13, 13.0),
+        ("03", r#""limit_id":"codex_spark","#, 91, 13.0),
+        ("04", r#""limit_id":null,"#, 92, 13.0),
+        ("05", "", 14, 14.0),
+    ] {
+        let line = format!(
+            r#"{{"type":"event_msg","timestamp":"2026-12-06T00:{minute}:00Z","payload":{{"type":"token_count","info":{{"last_token_usage":{{"output_tokens":1}},"total_token_usage":{{"output_tokens":{used}}}}},"rate_limits":{{{id}"primary":{{"used_percent":{used},"window_minutes":300}}}}}}}}"#
+        );
+        usage.observe(AgentKind::Codex, line.as_bytes(), true);
+        assert_eq!(
+            usage.quotas[Window::FiveHours as usize]
+                .unwrap()
+                .used_percent,
+            expected
+        );
+        assert_eq!(usage.tokens.output, used);
+    }
+}
+
 fn read(usage: &mut Usage, kind: AgentKind, lines: &str) {
     for line in lines.lines() {
         usage.observe(kind, line.as_bytes(), true);
