@@ -228,7 +228,7 @@ impl State {
                     self.subcalls.request_scan();
                 }
                 self.sessions[index].schedule_vendor_lookup(Instant::now());
-                self.read_title(index);
+                self.schedule_title(index, Instant::now());
                 if self.sessions[index].row.closing
                     && let Err(error) = self.close_or_attach(index)
                 {

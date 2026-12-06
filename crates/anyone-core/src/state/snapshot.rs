@@ -53,6 +53,14 @@ pub struct SessionSnapshot {
     pub created_at: i64,
     pub last_active_at: i64,
     pub extra_running_subcalls: usize,
+    pub observed_model: Option<String>,
+    pub tokens_input: u64,
+    pub tokens_cache_read: u64,
+    pub tokens_cache_write: u64,
+    pub tokens_output: u64,
+    pub tokens_reasoning: u64,
+    pub context_tokens: u64,
+    pub output_tokens_per_second: f64,
 }
 
 #[derive(Default)]
@@ -93,6 +101,7 @@ impl State {
             .map(|s| {
                 let row = &s.row;
                 let lifecycle = s.lifecycle();
+                let tokens = s.token_totals();
                 running_count += usize::from(lifecycle == Lifecycle::Running);
                 SessionSnapshot {
                     uuid: s.uuid,
@@ -119,6 +128,14 @@ impl State {
                     created_at: row.created_at,
                     last_active_at: row.last_active_at,
                     extra_running_subcalls: overflow.get(&s.uuid).copied().unwrap_or(0),
+                    observed_model: row.observed_model.clone(),
+                    tokens_input: tokens.input,
+                    tokens_cache_read: tokens.cache_read,
+                    tokens_cache_write: tokens.cache_write,
+                    tokens_output: tokens.output,
+                    tokens_reasoning: tokens.reasoning,
+                    context_tokens: row.context_tokens.unwrap_or(0),
+                    output_tokens_per_second: s.transcripts.rate(row.transcript_path.as_deref()),
                 }
             })
             .collect();

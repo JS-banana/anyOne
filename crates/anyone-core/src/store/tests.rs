@@ -599,3 +599,97 @@ fn redacts_database_supplied_error_messages_in_display_and_debug() {
     assert!(!format!("{error:?}").contains("fixture-secret"));
     assert!(std::error::Error::source(&error).is_none());
 }
+
+#[test]
+fn adds_transcript_schema_to_existing_v6_sessions() {
+    let temp = temp();
+    let db = temp.path().join(DB);
+    write_private(&db, b"");
+    let mut conn = Connection::open(&db).unwrap();
+    migrate(&mut conn, 0, &MIGRATIONS[..6]).unwrap();
+    seed_defaults(&mut conn).unwrap();
+    let mut legacy = Store { conn };
+    let project = legacy.insert_project(&sample_project()).unwrap();
+    legacy
+        .insert_session(&new_session(project, SessionLaunch::Profile(1)))
+        .unwrap();
+    drop(legacy);
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let workspace = store.load().unwrap();
+    assert_eq!(pragma::<i64>(&store.conn, "user_version"), 7);
+    assert_eq!(workspace.sessions.len(), 1);
+    assert_eq!(workspace.sessions[0].observed_model, None);
+    assert_eq!(workspace.sessions[0].context_tokens, None);
+    assert!(workspace.transcripts.is_empty());
+}
+
+#[test]
+fn commits_all_cursor_values_atomically_and_cascades_on_session_delete() {
+    use crate::agents::{lines::Position, usage::Tokens};
+
+    let temp = temp();
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let project = store.insert_project(&sample_project()).unwrap();
+    let row = store
+        .insert_session(&new_session(project, SessionLaunch::Profile(4)))
+        .unwrap();
+    let id = row.id.as_str();
+    let cursor = |path, offset, output| CursorWrite {
+        path,
+        position: Position {
+            dev: 1,
+            inode: 2,
+            offset,
+        },
+        tokens: Tokens {
+            output,
+            ..Tokens::default()
+        },
+        dedupe_key: Some(format!("response-{offset}")),
+    };
+    store
+        .save_transcripts(id, Some("original"), Some(1), None, [cursor("a", 50, 600)])
+        .unwrap();
+    // Force the second upsert to fail, after changing the first cursor and session fields.
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER fail_cursor BEFORE INSERT ON transcript_cursors WHEN new.path = 'a'
+         BEGIN SELECT RAISE(ABORT, 'test rollback'); END;",
+        )
+        .unwrap();
+    assert!(
+        store
+            .save_transcripts(
+                id,
+                Some("failed"),
+                Some(2),
+                Some("uncommitted title"),
+                [cursor("b", 80, 500), cursor("a", 90, 800)],
+            )
+            .is_err()
+    );
+    let workspace = store.load().unwrap();
+    assert_eq!(
+        workspace.sessions[0].observed_model.as_deref(),
+        Some("original")
+    );
+    assert_eq!(workspace.sessions[0].context_tokens, Some(1));
+    assert_eq!(workspace.sessions[0].title, None);
+    let files = &workspace.transcripts[id];
+    assert_eq!(files.len(), 1);
+    assert_eq!(files["a"].position.offset, 50);
+    assert_eq!(files["a"].tokens.output, 600);
+    assert_eq!(files["a"].dedupe_key.as_deref(), Some("response-50"));
+    store
+        .conn
+        .execute("DELETE FROM sessions WHERE id = ?1", [id])
+        .unwrap();
+    let count: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM transcript_cursors", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}

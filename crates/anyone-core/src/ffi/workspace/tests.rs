@@ -713,3 +713,84 @@ fn c_subcall_stdin_kind_compiles_with_stdio_in_either_order() {
         );
     }
 }
+
+#[test]
+fn workspace_session_exposes_observed_usage_during_callback() {
+    let uuid = crate::io::new_uuid().unwrap();
+    let mut snapshot = state::WorkspaceSnapshot {
+        projects: Vec::new(),
+        profiles: Vec::new(),
+        sessions: vec![state::SessionSnapshot {
+            uuid,
+            project_id: 1,
+            cwd: "/tmp".into(),
+            agent_kind: "claude".into(),
+            profile_id: None,
+            model: Some("configured".into()),
+            effort: None,
+            option_as_alt: "none".into(),
+            title: None,
+            title_is_manual: false,
+            lifecycle: state::Lifecycle::Ready,
+            unread: false,
+            core_id: None,
+            pid: None,
+            pid_started_at: None,
+            last_exit_code: None,
+            last_exit_signal: None,
+            last_error: None,
+            recovery_confirmation: false,
+            visible: false,
+            displaced: false,
+            created_at: 1,
+            last_active_at: 2,
+            extra_running_subcalls: 0,
+            observed_model: Some("observed".into()),
+            tokens_input: 11,
+            tokens_cache_read: 22,
+            tokens_cache_write: 33,
+            tokens_output: 444,
+            tokens_reasoning: 55,
+            context_tokens: 66,
+            output_tokens_per_second: 111.25,
+        }],
+        subcalls: Vec::new(),
+        running_count: 0,
+        prevent_sleep: false,
+        focused: None,
+        app_active: true,
+        environment_refresh: None,
+    };
+    with_snapshot(&snapshot, |snapshot| {
+        assert_eq!(snapshot.session_count, 1);
+        // SAFETY: the array and all its text buffers are live during this callback.
+        unsafe {
+            let row = &*snapshot.sessions;
+            assert_eq!(text(row.model).unwrap(), "configured");
+            assert_eq!(text(row.observed_model).unwrap(), "observed");
+            assert_eq!(
+                [
+                    row.tokens_input,
+                    row.tokens_cache_read,
+                    row.tokens_cache_write,
+                    row.tokens_output,
+                    row.tokens_reasoning,
+                    row.context_tokens
+                ],
+                [11, 22, 33, 444, 55, 66]
+            );
+            assert_eq!(row.output_tokens_per_second, 111.25);
+        }
+    });
+    snapshot.sessions[0].observed_model = None;
+    snapshot.sessions[0].context_tokens = 0;
+    snapshot.sessions[0].output_tokens_per_second = 0.0;
+    with_snapshot(&snapshot, |snapshot| {
+        // SAFETY: snapshot still owns a live, nonempty array during the callback.
+        let row = unsafe { &*snapshot.sessions };
+        assert!(row.observed_model.ptr.is_null());
+        assert_eq!(row.observed_model.len, 0);
+        assert_eq!(row.context_tokens, 0);
+        assert_eq!(row.output_tokens_per_second, 0.0);
+    });
+}

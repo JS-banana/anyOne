@@ -438,6 +438,29 @@ typedef struct {
    * Running calls beyond the eight retained entries for this session.
    */
   size_t extra_running_subcalls;
+  /**
+   * Model reported by the main transcript. Empty when unknown.
+   */
+  AnyoneText observed_model;
+  /**
+   * Uncached input over the session's transcripts.
+   */
+  uint64_t tokens_input;
+  uint64_t tokens_cache_read;
+  uint64_t tokens_cache_write;
+  /**
+   * Includes reasoning tokens.
+   */
+  uint64_t tokens_output;
+  uint64_t tokens_reasoning;
+  /**
+   * Input including caches for the latest main response. Zero when unknown.
+   */
+  uint64_t context_tokens;
+  /**
+   * Recent main-transcript output tokens per second. Zero when unknown.
+   */
+  double output_tokens_per_second;
 } AnyoneWorkspaceSession;
 
 typedef struct {
