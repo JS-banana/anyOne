@@ -182,7 +182,13 @@ impl Probe<'_> {
                 .arg(dir)
                 .args(args)
                 .env_clear()
-                .envs(self.env.iter().map(|(key, value)| (key, value)))
+                // Git tracing (including Trace2) can write to inherited file paths.
+                .envs(
+                    self.env
+                        .iter()
+                        .filter(|(key, _)| !key.as_bytes().starts_with(b"GIT_TRACE"))
+                        .map(|(key, value)| (key, value)),
+                )
                 // Identify `dir`, not a repository selected by an ambient override.
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_COMMON_DIR")
@@ -191,6 +197,7 @@ impl Probe<'_> {
                 .env_remove("GIT_OBJECT_DIRECTORY")
                 .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
                 .env_remove("GIT_NAMESPACE")
+                .env("GIT_NO_LAZY_FETCH", "1")
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env("GIT_OPTIONAL_LOCKS", "0"),
         )

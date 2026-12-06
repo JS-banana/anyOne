@@ -201,6 +201,104 @@ fn unborn_detached_clean_and_non_repository() {
 }
 
 #[test]
+fn timestamp_only_change_does_not_refresh_or_lock_index() {
+    let repo = Repo::new();
+    repo.write("tracked", b"unchanged\n");
+    repo.run(&["add", "tracked"]);
+    repo.run(&["commit", "-qm", "initial"]);
+    repo.run(&["config", "diff.autoRefreshIndex", "true"]);
+
+    let git_dir = repo.path().join(".git");
+    let index = git_dir.join("index");
+    let lock = git_dir.join("index.lock");
+    let index_bytes = fs::read(&index).unwrap();
+    let modified = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    let index_mtime = modified(&index);
+    let past = index_mtime - Duration::from_secs(60);
+    fs::File::open(repo.path().join("tracked"))
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    // Backdate the directory so even a lock created and removed during the
+    // probe would leave a different mtime regardless of timestamp resolution.
+    fs::File::open(&git_dir)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    let git_dir_mtime = modified(&git_dir);
+    assert!(!lock.exists());
+
+    assert_eq!(repo.collect().changed_files, 0);
+    assert_eq!(fs::read(&index).unwrap(), index_bytes);
+    assert_eq!(modified(&index), index_mtime);
+    assert_eq!(modified(&git_dir), git_dir_mtime);
+    assert!(!lock.exists());
+}
+
+#[test]
+fn probes_do_not_write_inherited_trace_files() {
+    let mut repo = Repo::new();
+    let trace_files = [
+        "GIT_TRACE",
+        "GIT_TRACE_SETUP",
+        "GIT_TRACE_PERFORMANCE",
+        "GIT_TRACE2_EVENT",
+    ]
+    .map(|key| (key, repo.path().join(".git").join(key)));
+    repo.env.extend(
+        trace_files
+            .iter()
+            .map(|(key, path)| ((*key).into(), path.as_os_str().to_owned())),
+    );
+
+    assert_eq!(
+        discover_project(repo.path(), &repo.env)
+            .unwrap()
+            .branch
+            .as_deref(),
+        Some("test")
+    );
+    assert_eq!(repo.collect().changed_files, 0);
+    for (_, path) in trace_files {
+        assert!(!path.exists(), "unexpected trace file: {}", path.display());
+    }
+}
+
+#[test]
+fn missing_promisor_blob_fails_without_calling_the_remote() {
+    let mut repo = Repo::new();
+    repo.write("tracked", b"old\n");
+    repo.run(&["add", "tracked"]);
+    repo.run(&["commit", "-qm", "initial"]);
+    let hash = repo.run(&["rev-parse", "HEAD:tracked"]);
+    let [hash] = lines(&hash).unwrap();
+    let hash = std::str::from_utf8(hash).unwrap();
+    let git_dir = repo.path().join(".git");
+    fs::remove_file(git_dir.join("objects").join(&hash[..2]).join(&hash[2..])).unwrap();
+    repo.write("tracked", b"changed\n");
+
+    // The promisor remote is a local fixture that records any fetch attempt.
+    let remote = git_dir.join("remote-probe");
+    fs::write(
+        &remote,
+        b"#!/bin/sh\n: > \"${0%/*}/remote-called\"\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&remote, fs::Permissions::from_mode(0o700)).unwrap();
+    repo.run(&["config", "protocol.ext.allow", "always"]);
+    repo.run(&["config", "remote.origin.promisor", "true"]);
+    repo.run(&[
+        "config",
+        "remote.origin.url",
+        &format!("ext::{}", remote.display()),
+    ]);
+    repo.env.push(("GIT_NO_LAZY_FETCH".into(), "0".into()));
+
+    assert!(collect_changes(repo.path(), &repo.env).is_err());
+    assert!(!git_dir.join("remote-called").exists());
+}
+
+#[test]
 fn caps_rows_after_sorting_but_counts_every_file() {
     let repo = Repo::new();
     for index in 0..501 {
@@ -217,6 +315,20 @@ fn caps_rows_after_sorting_but_counts_every_file() {
         (501, 501, 500)
     );
     assert_eq!(summary.files.last().unwrap().path, Path::new("file-499"));
+}
+
+#[test]
+fn ten_thousand_untracked_files_keep_only_five_hundred_slots() {
+    let repo = Repo::new();
+    fs::create_dir(repo.path().join("untracked")).unwrap();
+    for index in 0..10_000 {
+        repo.write(&format!("untracked/file-{index:05}"), b"");
+    }
+
+    let summary = repo.collect();
+    assert_eq!(summary.changed_files, 10_000);
+    assert_eq!(summary.files.len(), 500);
+    assert!(summary.files.capacity() <= 500);
 }
 
 #[test]

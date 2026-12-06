@@ -108,6 +108,8 @@ impl Probe<'_> {
             &git,
             root,
             &[
+                "-c",
+                "diff.autoRefreshIndex=false",
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -122,6 +124,7 @@ impl Probe<'_> {
         files.sort_unstable_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.path.cmp(&b.path)));
         let changed_files = files.len();
         files.truncate(MAX_FILES);
+        files.shrink_to_fit();
         Some(Some(GitSummary {
             branch,
             changed_files,
