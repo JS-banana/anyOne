@@ -150,6 +150,7 @@ pub(super) struct Transcripts {
     pending_quotas: Quotas,
     tap: TapFile,
     tap_dirty: bool,
+    tap_follow_up_at: Option<Instant>,
     #[cfg(test)]
     lists: usize,
 }
@@ -230,6 +231,7 @@ impl Transcripts {
         [
             self.pass.as_ref().map(|pass| pass.due),
             self.save_at,
+            self.tap_follow_up_at,
             self.hydrate_due(hydrated).then_some(now),
             (self.pass.is_none() && active)
                 .then_some(self.poll_at)
@@ -301,10 +303,13 @@ impl Session {
 }
 
 fn active(session: &Session) -> bool {
-    matches!(
-        session.lifecycle(),
-        Lifecycle::Running | Lifecycle::WaitingInput(_)
-    ) && (session.row.transcript_path.is_some() || tap::supported(&session.row.agent_kind))
+    match session.lifecycle() {
+        Lifecycle::Running => {
+            session.row.transcript_path.is_some() || tap::supported(&session.row.agent_kind)
+        }
+        Lifecycle::WaitingInput(_) => session.row.transcript_path.is_some(),
+        _ => false,
+    }
 }
 
 fn subagent_dir(path: &str) -> Option<PathBuf> {
@@ -378,6 +383,9 @@ impl State {
     ) {
         let s = &mut self.sessions[index];
         let has_tap = tap::supported(&s.row.agent_kind);
+        s.transcripts.tap_follow_up_at = (has_tap
+            && matches!(s.lifecycle(), Lifecycle::Ready | Lifecycle::WaitingInput(_)))
+        .then_some(now + POLL);
         let pass = boundary && (s.row.transcript_path.is_some() || has_tap);
         if pass {
             s.transcripts.request(Mode::Finish, now);
@@ -404,6 +412,7 @@ impl State {
         let s = &mut self.sessions[index];
         let t = &mut s.transcripts;
         t.poll_at = None;
+        t.tap_follow_up_at = None;
         if s.row.transcript_path.is_some() || tap::supported(&s.row.agent_kind) {
             t.request(Mode::Exit, now);
         } else if t.dirty() {
@@ -425,6 +434,7 @@ impl State {
             }
         }
         t.poll_at = None;
+        t.tap_follow_up_at = None;
         if t.dirty() {
             t.save_at = Some(now);
         }
@@ -471,6 +481,7 @@ impl State {
             self.transcript_turn = (index + 1) % len;
             let s = &mut self.sessions[index];
             let live = active(s);
+            let running = s.lifecycle() == Lifecycle::Running;
             if s.transcripts.hydrate_due(hydrated) {
                 s.transcripts.request(Mode::Hydrate, now);
             }
@@ -479,10 +490,20 @@ impl State {
             if live && t.pass.is_none() && t.poll_at.is_some_and(|due| now >= due) {
                 t.request(Mode::Poll, now);
             }
+            let follow_up = t.tap_follow_up_at.is_some_and(|at| now >= at);
             let mut force_save = false;
+            if follow_up {
+                t.tap_follow_up_at = None;
+                self.push.pending |= t.read_tap(&self.home, s.uuid, &mut s.row, &mut self.quotas);
+                force_save = t.tap_dirty || !t.pending_quotas.is_empty();
+            }
             if let Some(mut pass) = t.pass.take() {
                 if now >= pass.due {
-                    if !pass.started && pass.mode != Mode::Title {
+                    if !follow_up
+                        && !pass.started
+                        && pass.mode != Mode::Title
+                        && (pass.mode != Mode::Poll || running)
+                    {
                         self.push.pending |=
                             t.read_tap(&self.home, s.uuid, &mut s.row, &mut self.quotas);
                     }

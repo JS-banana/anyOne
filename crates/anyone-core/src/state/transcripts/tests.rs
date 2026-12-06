@@ -502,6 +502,7 @@ fn tap_uses_state_boundaries_and_polls_only_while_active_even_without_a_transcri
     state.transcript_activity_changed(0, true, start + POLL * 7);
     state.tick_transcripts(start + POLL * 7);
     assert_eq!(state.store.load().unwrap().sessions[0].cost_usd, Some(2.0));
+    state.tick_transcripts(start + POLL * 8);
     assert!(state.transcript_deadline(start + SAVE_INTERVAL).is_none());
     drop(state);
 
@@ -522,6 +523,106 @@ fn tap_uses_state_boundaries_and_polls_only_while_active_even_without_a_transcri
     state.archive(0).unwrap();
     assert!(!path.exists());
     assert!(state.sessions.is_empty());
+}
+
+#[test]
+fn late_tap_after_ready_or_waiting_gets_one_follow_up_then_no_more_probes() {
+    for lifecycle in [
+        Lifecycle::Ready,
+        Lifecycle::WaitingInput(crate::state::WaitingKind::Permission),
+    ] {
+        let fixture = Fixture::new();
+        let mut state = fixture.create(Lifecycle::Running, 1);
+        let id = state.sessions[0].row.id.clone();
+        let snapshot = Arc::new(Mutex::new(None));
+        let output = snapshot.clone();
+        state.events = Arc::new(move |event| {
+            if let Event::Snapshot(snapshot) = event {
+                *output.lock().unwrap() = Some(snapshot.clone());
+            }
+        });
+
+        let path = fixture.path("waiting.jsonl");
+        if lifecycle != Lifecycle::Ready {
+            append(&path, claude("first", 20));
+            let now = bind(&mut state, &path);
+            state.tick_transcripts(now);
+        }
+        let now = Instant::now();
+        state.sessions[0].row.state = lifecycle.as_str().into();
+        state.transcript_activity_changed(0, true, now);
+        state.tick_transcripts(now);
+        let before = state.sessions[0].transcripts.tap.probes;
+        assert_eq!(state.sessions[0].row.cost_usd, None);
+        write_tap(
+            &fixture.home,
+            &id,
+            r#"{"v":1,"kind":"claude","at_ms":800,"cost":{"total_cost_usd":4},"rate_limits":{"five_hour":{"used_percentage":33}}}"#,
+            1,
+        );
+        state.tick_transcripts(now + POLL - Duration::from_millis(1));
+        assert_eq!(state.sessions[0].transcripts.tap.probes, before);
+        state.tick_transcripts(now + POLL);
+        assert_eq!(state.sessions[0].transcripts.tap.probes, before + 1);
+        assert!(state.push.pending);
+        state.push_snapshot();
+        let snapshots = snapshot.lock().unwrap();
+        let snapshot = snapshots.as_ref().unwrap();
+        assert_eq!(snapshot.sessions[0].cost_usd, Some(4.0));
+        assert_eq!(snapshot.quotas[0].used_percent, 33.0);
+        assert_eq!(state.store.load().unwrap().sessions[0].cost_usd, Some(4.0));
+        for elapsed in [POLL * 2, POLL * 3, SAVE_INTERVAL] {
+            state.tick_transcripts(now + elapsed);
+        }
+        assert_eq!(state.sessions[0].transcripts.tap.probes, before + 1);
+        if lifecycle == Lifecycle::Ready {
+            assert!(state.transcript_deadline(now + SAVE_INTERVAL).is_none());
+        }
+    }
+}
+
+#[test]
+fn tap_over_sixteen_kib_is_ignored_before_reading() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    let id = state.sessions[0].row.id.clone();
+    let body = r#"{"v":1,"kind":"claude","at_ms":800,"cost":{"total_cost_usd":4}}"#;
+    let at_limit = format!("{body}{}", " ".repeat(16 * 1024 - body.len()));
+    write_tap(&fixture.home, &id, &format!("{at_limit} "), 1);
+    let now = Instant::now();
+    state.transcript_activity_changed(0, false, now);
+    assert_eq!(state.sessions[0].transcripts.tap.reads, 0);
+    assert_eq!(state.sessions[0].row.cost_usd, None);
+    write_tap(&fixture.home, &id, &at_limit, 2);
+    state.tick_transcripts(now + POLL);
+    assert_eq!(state.sessions[0].transcripts.tap.reads, 1);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(4.0));
+}
+
+#[test]
+fn startup_removes_only_old_tap_temporary_files() {
+    let fixture = Fixture::new();
+    let state = fixture.create(Lifecycle::Ready, 1);
+    let id = &state.sessions[0].row.id;
+    let file = write_tap(
+        &fixture.home,
+        id,
+        r#"{"v":1,"kind":"claude","at_ms":800}"#,
+        1,
+    );
+    let folder = file.parent().unwrap();
+    let old = folder.join(format!(".{id}.123.tmp"));
+    let fresh = folder.join(format!(".{id}.456.tmp"));
+    let unrelated = folder.join(format!(".{id}.test.tmp"));
+    let past = fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(61));
+    for path in [&old, &unrelated] {
+        fs::File::create(path).unwrap().set_times(past).unwrap();
+    }
+    fs::write(&fresh, b"in progress").unwrap();
+    drop(state);
+    let _state = fixture.state();
+    assert!(!old.exists());
+    assert!(fresh.exists() && unrelated.exists() && file.exists());
 }
 
 #[test]

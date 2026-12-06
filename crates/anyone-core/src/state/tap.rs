@@ -21,10 +21,10 @@ use std::{
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
-const MAX_DELIVERY: u64 = 1024 * 1024 + 256;
+const MAX_DELIVERY: u64 = 16 * 1024;
 
 pub(super) fn supported(kind: &str) -> bool {
     matches!(kind, "claude" | "agy")
@@ -57,17 +57,45 @@ pub(super) fn remove_orphans(home: &Path, sessions: &[Session]) {
     let Some(entries) = directory(home).and_then(|tap| fs::read_dir(tap).ok()) else {
         return;
     };
+    let now = SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if let Some(uuid) = name
-            .to_str()
-            .and_then(|name| name.strip_suffix(".json"))
-            .and_then(|name| Uuid::new(name.as_bytes().try_into().ok()?))
-            && !sessions.iter().any(|session| session.uuid == uuid)
-        {
+        let Some(name) = name.to_str() else { continue };
+        let orphan = name
+            .strip_suffix(".json")
+            .and_then(parse_uuid)
+            .is_some_and(|uuid| !sessions.iter().any(|session| session.uuid == uuid));
+        let stale_scratch = is_scratch(name)
+            && entry.metadata().ok().is_some_and(|metadata| {
+                metadata.is_file()
+                    && metadata
+                        .modified()
+                        .ok()
+                        .and_then(|modified| now.duration_since(modified).ok())
+                        .is_some_and(|age| age > Duration::from_secs(60))
+            });
+        if orphan || stale_scratch {
             let _ = fs::remove_file(entry.path());
         }
     }
+}
+
+fn parse_uuid(value: &str) -> Option<Uuid> {
+    Uuid::new(value.as_bytes().try_into().ok()?)
+}
+
+fn is_scratch(name: &str) -> bool {
+    let Some((id, pid)) = name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".tmp"))
+        .and_then(|name| name.split_once('.'))
+    else {
+        return false;
+    };
+    parse_uuid(id).is_some_and(|uuid| uuid_text(&uuid) == id)
+        && pid
+            .parse::<u32>()
+            .is_ok_and(|value| value != 0 && value.to_string() == pid)
 }
 
 #[derive(Default)]
@@ -96,7 +124,9 @@ impl TapFile {
         };
         // SAFETY: getuid takes no arguments and has no preconditions.
         let uid = unsafe { libc::getuid() };
-        let valid = |m: &Metadata| m.is_file() && m.uid() == uid && m.mode() & 0o777 == 0o600;
+        let valid = |m: &Metadata| {
+            m.is_file() && m.uid() == uid && m.mode() & 0o777 == 0o600 && m.len() <= MAX_DELIVERY
+        };
         if !valid(&metadata) || Some(metadata.modified().ok()?) == self.modified {
             return None;
         }
@@ -106,7 +136,7 @@ impl TapFile {
             .open(path)
             .ok()?;
         let metadata = file.metadata().ok()?;
-        if !valid(&metadata) || metadata.len() > MAX_DELIVERY {
+        if !valid(&metadata) {
             return None;
         }
         let modified = metadata.modified().ok()?;
