@@ -1,4 +1,4 @@
-module CAnyoneCore [system] {
+module CAnyoneCore {
   header "../../../../crates/anyone-core/include/anyone_core.h"
   export *
 }
