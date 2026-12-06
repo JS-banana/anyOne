@@ -1,4 +1,7 @@
 #[cfg(test)]
+#[path = "../../../anyone/src/deliver.rs"]
+mod deliver;
+#[cfg(test)]
 #[path = "../../../anyone/src/ingest.rs"]
 mod ingest;
 #[path = "../../../anyone/src/payload.rs"]
@@ -233,13 +236,13 @@ impl TapFile {
 }
 
 #[cfg(test)]
-pub(super) fn delivery_from_stdin(agy: bool, input: &[u8], at_ms: i64) -> String {
+pub(super) fn deliver_stdin(home: &Path, id: &str, agy: bool, input: &[u8], at_ms: i64) {
     let json = serde_json::from_slice(input).unwrap();
     let fields = ingest::fields(agy, &json).unwrap();
-    serde_json::to_string(&Delivery {
+    let delivery = Delivery {
         v: VERSION,
         at_ms,
         fields,
-    })
-    .unwrap()
+    };
+    deliver::write(home, id, &delivery).unwrap();
 }

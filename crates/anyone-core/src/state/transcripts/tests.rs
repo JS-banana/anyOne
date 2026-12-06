@@ -417,8 +417,8 @@ fn documented_statusline_stdin_shapes_reach_snapshot_fields() {
                 *output.lock().unwrap() = Some(snapshot.clone());
             }
         });
-        let json = tap::delivery_from_stdin(profile == 3, stdin, 10);
-        write_tap(&fixture.home, &id, &json, 1);
+        fs::create_dir_all(fixture.home.join("run")).unwrap();
+        tap::deliver_stdin(&fixture.home, &id, profile == 3, stdin, 10);
         let now = Instant::now();
         state.transcript_activity_changed(0, true, now);
         state.tick_transcripts(now);

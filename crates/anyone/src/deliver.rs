@@ -1,4 +1,4 @@
-use crate::payload::Delivery;
+use super::payload::Delivery;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
