@@ -30,6 +30,16 @@ impl State {
             DaemonVersion::Outdated(None) => return Err(Error::DaemonProcessUnavailable),
             DaemonVersion::Current => return Err(Error::Invalid),
         };
+        for index in 0..self.sessions.len() {
+            let session = &self.sessions[index];
+            if session.remote.is_some()
+                && !session.ended()
+                && session.needs_vendor_lookup()
+                && let Err(error) = self.lookup_vendor(index, false)
+            {
+                self.warn(error);
+            }
+        }
         self.runtime
             .suspend_daemon(process)
             .map_err(Error::Runtime)?;

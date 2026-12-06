@@ -29,7 +29,7 @@ impl Session {
             || (self.row.agent_kind == "codex" && self.row.transcript_path.is_none())
     }
 
-    fn needs_vendor_lookup(&self) -> bool {
+    pub(super) fn needs_vendor_lookup(&self) -> bool {
         self.row.agent_kind != "shell"
             && (self.row.vendor_session_id.is_none()
                 || (matches!(self.row.agent_kind.as_str(), "claude" | "pi")
@@ -114,7 +114,7 @@ impl State {
         Ok(())
     }
 
-    fn lookup_vendor(&mut self, index: usize, exiting: bool) -> Result<(), Error> {
+    pub(super) fn lookup_vendor(&mut self, index: usize, exiting: bool) -> Result<(), Error> {
         let s = &self.sessions[index];
         let Some(directory) = s.row.vendor_data_dir.as_deref() else {
             return Ok(());
@@ -164,10 +164,7 @@ impl State {
             if !same_process() {
                 return Ok(());
             }
-            agents::probe_vendor_in_directory(row, pid, directory)
-                .ok()
-                .flatten()
-                .filter(|_| same_process())
+            agents::probe_vendor_in_directory(row, pid, directory)?.filter(|_| same_process())
         } else {
             None
         };
