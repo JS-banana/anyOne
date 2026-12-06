@@ -107,6 +107,8 @@ enum AnyoneStatus
   AnyoneDaemonUpdating = 24,
   AnyoneDaemonProcessUnavailable = 25,
   AnyoneDaemonRestartTimedOut = 26,
+  AnyoneDaemonChanged = 27,
+  AnyoneDaemonExecutableUnavailable = 28,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;
@@ -524,6 +526,11 @@ typedef struct {
   bool daemon_outdated;
   bool daemon_updating;
   size_t daemon_alive_sessions;
+  /**
+   * Zero if there is no daemon awaiting an update.
+   */
+  uint64_t daemon_generation;
+  bool daemon_alive_sessions_valid;
 } AnyoneWorkspaceSnapshot;
 
 /**
@@ -565,6 +572,10 @@ typedef struct {
   AnyoneText notification_title;
   AnyoneText notification_body;
   const AnyoneSubcallLog *subcall_log;
+  /**
+   * Optional command error detail, borrowed only during this callback.
+   */
+  AnyoneText error_detail;
 } AnyoneWorkspaceEvent;
 
 typedef struct {
@@ -872,7 +883,10 @@ AnyoneStatus anyone_workspace_confirm_recovery(const AnyoneWorkspace *ws,
  * # Safety
  * Pass a live workspace or NULL and writable request output.
  */
-AnyoneStatus anyone_workspace_restart_daemon(const AnyoneWorkspace *ws, uint64_t *request);
+AnyoneStatus anyone_workspace_restart_daemon(const AnyoneWorkspace *ws,
+                                             uint64_t generation,
+                                             size_t alive_sessions,
+                                             uint64_t *request);
 
 /**
  * Queues a session visibility change.

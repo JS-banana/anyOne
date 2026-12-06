@@ -1,20 +1,28 @@
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
+use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 
 /// Identity of the installed executable, with the package version as fallback.
 /// The App bundle is recreated by `install` (new inode) and `codesign` rewrites
 /// the executable (new mtime), even when the package version stays the same.
 pub fn executable_version(executable: Option<&Path>) -> String {
+    executable
+        .and_then(|path| executable_identity(path).ok())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into())
+}
+
+/// Returns the complete identity only when metadata names a regular file.
+pub fn executable_identity(executable: &Path) -> io::Result<String> {
+    let meta = fs::metadata(executable)?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let version = env!("CARGO_PKG_VERSION");
-    let Some(meta) = executable.and_then(|path| fs::metadata(path).ok()) else {
-        return version.into();
-    };
     let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    format!(
+    Ok(format!(
         "{version}+exe.{}.{}.{}.{mtime_ns}",
         meta.dev(),
         meta.ino(),
         meta.size()
-    )
+    ))
 }
 
 #[cfg(test)]

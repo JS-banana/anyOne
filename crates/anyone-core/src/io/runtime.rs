@@ -51,6 +51,9 @@ pub enum Error {
     Unsafe,
     SelectionTooLarge,
     DaemonIncompatible,
+    DaemonChanged,
+    DaemonExecutableUnavailable,
+    DaemonProcessUnavailable,
 }
 
 #[derive(Debug)]
@@ -138,8 +141,8 @@ pub(super) type Callback = dyn Fn(u64, Event<'_>) + Send;
 
 #[derive(Clone, Copy)]
 pub(crate) enum RemoteEvent {
-    DaemonVersion(super::DaemonVersion),
-    DaemonSuspended(Result<(), Error>),
+    DaemonUpdateAvailable(Option<u64>),
+    DaemonSuspended(Result<super::DaemonProcess, Error>),
     Disconnected,
     ProcessEnded(Uuid),
     WatchFailed(Uuid),
@@ -180,12 +183,16 @@ pub(super) struct RestoreQueued {
     pub(super) timer_woke: bool,
 }
 
+pub(super) enum ListMode {
+    Observe,
+    BeforeRestart(u64),
+    AfterRestart,
+}
+
 pub(super) enum Command {
     Spawn(Spawn, Option<ResolvedSpawn>, SpawnReply),
-    ListSessions {
-        launch: bool,
-    },
-    SuspendDaemon(super::DaemonProcess),
+    ListSessions(ListMode),
+    SuspendDaemon(u64),
     UnsuspendDaemon,
     Attach(Uuid, Size, AnyoneOptionAsAlt, AttachReply),
     CancelAttach(u64),
@@ -406,19 +413,19 @@ impl Runtime {
     }
 
     pub(crate) fn list_sessions(&self) -> Result<(), Error> {
-        self.queue_list(false)
+        self.daemon_command(Command::ListSessions(ListMode::Observe))
+    }
+
+    pub(crate) fn list_before_daemon_restart(&self, generation: u64) -> Result<(), Error> {
+        self.daemon_command(Command::ListSessions(ListMode::BeforeRestart(generation)))
     }
 
     pub(crate) fn list_restarted_daemon(&self) -> Result<(), Error> {
-        self.queue_list(true)
+        self.daemon_command(Command::ListSessions(ListMode::AfterRestart))
     }
 
-    fn queue_list(&self, launch: bool) -> Result<(), Error> {
-        self.daemon_command(Command::ListSessions { launch })
-    }
-
-    pub(crate) fn suspend_daemon(&self, process: super::DaemonProcess) -> Result<(), Error> {
-        self.daemon_command(Command::SuspendDaemon(process))
+    pub(crate) fn suspend_daemon(&self, generation: u64) -> Result<(), Error> {
+        self.daemon_command(Command::SuspendDaemon(generation))
     }
 
     pub(crate) fn unsuspend_daemon(&self) -> Result<(), Error> {

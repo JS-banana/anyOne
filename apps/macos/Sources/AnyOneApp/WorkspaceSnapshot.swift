@@ -75,6 +75,8 @@ struct WorkspaceSnapshot: Sendable {
   var daemonOutdated = false
   var daemonUpdating = false
   var daemonAliveSessions = 0
+  var daemonGeneration: UInt64 = 0
+  var daemonAliveSessionsValid = false
 }
 
 extension WorkspaceSnapshot {
@@ -122,6 +124,8 @@ extension WorkspaceSnapshot {
     daemonOutdated = snapshot.daemon_outdated
     daemonUpdating = snapshot.daemon_updating
     daemonAliveSessions = snapshot.daemon_alive_sessions
+    daemonGeneration = snapshot.daemon_generation
+    daemonAliveSessionsValid = snapshot.daemon_alive_sessions_valid
     preventSleep = snapshot.prevent_sleep
     focused = snapshot.has_focused ? UUID(uuid: snapshot.focused.bytes) : nil
     appActive = snapshot.app_active

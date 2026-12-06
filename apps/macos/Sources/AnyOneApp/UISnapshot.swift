@@ -36,6 +36,8 @@ struct UISnapshot: Sendable {
     var outdated = populated
     outdated.daemonOutdated = true
     outdated.daemonAliveSessions = 8
+    outdated.daemonGeneration = 1
+    outdated.daemonAliveSessionsValid = true
     main.showSnapshot(
       outdated, selected: focused, collapsed: [3], now: now,
       preview: SnapshotTerminal(image: terminal))

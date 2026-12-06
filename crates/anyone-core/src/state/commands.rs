@@ -26,7 +26,10 @@ pub(super) enum Action {
     RemoveProfile(i64),
     SetDefaultProfile(i64),
     CreateSession(Option<Uuid>, i64, PathBuf, i64),
-    RestartDaemon,
+    RestartDaemon {
+        generation: u64,
+        alive_sessions: usize,
+    },
     Focus(Uuid, Instant),
     ConfirmRecovery(Uuid),
     SetVisible(Uuid, bool),
@@ -43,7 +46,7 @@ impl Action {
             Self::CreateSession(..)
                 | Self::Focus(..)
                 | Self::ConfirmRecovery(..)
-                | Self::RestartDaemon
+                | Self::RestartDaemon { .. }
                 | Self::CloseSession(..)
         )
     }
@@ -131,8 +134,15 @@ impl Workspace {
         self.submit(Action::ConfirmRecovery(uuid))
     }
 
-    pub fn restart_daemon(&self) -> Result<CommandId, Error> {
-        self.submit(Action::RestartDaemon)
+    pub fn restart_daemon(
+        &self,
+        generation: u64,
+        alive_sessions: usize,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::RestartDaemon {
+            generation,
+            alive_sessions,
+        })
     }
 
     pub fn set_visible(&self, uuid: Uuid, visible: bool) -> Result<CommandId, Error> {
@@ -193,8 +203,11 @@ impl State {
                 self.confirm_recovery(request, uuid);
                 return;
             }
-            Action::RestartDaemon => {
-                if let Err(error) = self.start_daemon_restart(request) {
+            Action::RestartDaemon {
+                generation,
+                alive_sessions,
+            } => {
+                if let Err(error) = self.start_daemon_restart(request, generation, alive_sessions) {
                     self.complete(request, Err(error));
                 }
                 return;
@@ -315,7 +328,7 @@ impl State {
             }
             Action::AddProject(_)
             | Action::CreateSession(..)
-            | Action::RestartDaemon
+            | Action::RestartDaemon { .. }
             | Action::Focus(..)
             | Action::ConfirmRecovery(..)
             | Action::FollowSubcall(..) => unreachable!(),

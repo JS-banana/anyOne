@@ -284,8 +284,10 @@ impl State {
                 self.push_snapshot();
             }
             if self.daemon_restart.is_none()
-                && !self.inventory.listing
-                && self.inventory.due.is_some_and(|due| Instant::now() >= due)
+                && self
+                    .inventory
+                    .list_deadline()
+                    .is_some_and(|due| Instant::now() >= due)
             {
                 self.list_sessions();
             }
@@ -295,9 +297,10 @@ impl State {
                 .into_iter()
                 .chain(self.daemon_restart_deadline())
                 .chain(
-                    self.inventory
-                        .due
-                        .filter(|_| self.daemon_restart.is_none() && !self.inventory.listing),
+                    self.daemon_restart
+                        .is_none()
+                        .then(|| self.inventory.list_deadline())
+                        .flatten(),
                 )
                 .chain(self.attach_deadline(allow_attach))
                 .chain(self.subcall_deadline(Instant::now()))
@@ -460,7 +463,6 @@ impl State {
         let newly_ended = !self.sessions[index].ended();
         self.lookup_vendor_on_exit(index);
         let s = &mut self.sessions[index];
-        s.pending_auth = None;
         let (code, signal) = match exit {
             Exit::Code(code) => (Some(code), None),
             Exit::Signal(signal) => (None, Some(signal)),
@@ -507,6 +509,7 @@ impl State {
             self.subcalls.request_scan();
             self.push.pending = true;
         }
+        s.pending_auth = None;
         if newly_ended {
             self.transcript_exit(index, Instant::now());
         }

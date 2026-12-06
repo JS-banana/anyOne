@@ -1,6 +1,7 @@
 //! Client side of the anyoned v1 socket protocol.
 mod launch;
 mod socket;
+pub(super) use launch::replacement_version;
 pub(super) use socket::{FIRST_INPUT_REQUEST, Socket};
 
 use crate::observe;
@@ -16,7 +17,7 @@ const RETRY_SLICE: Duration = Duration::from_millis(20);
 
 #[derive(Debug)]
 pub(super) enum Handshake {
-    Ready(UnixStream, DaemonVersion),
+    Ready(UnixStream, Option<OutdatedPeer>),
     Absent,
     Replace(libc::pid_t),
     Incompatible,
@@ -55,11 +56,10 @@ impl AuditToken {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum DaemonVersion {
-    #[default]
-    Current,
-    Outdated(Option<DaemonProcess>),
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OutdatedPeer {
+    pub pid: libc::pid_t,
+    pub process: Option<DaemonProcess>,
 }
 
 pub(super) fn connect_existing(home: &Path, stopping: impl Fn() -> bool) -> io::Result<Handshake> {
@@ -87,14 +87,13 @@ pub(super) fn connect(
         stopping: &stopping,
     };
     let mut child: Option<launch::Child> = None;
-    let expected = executable.map(|binary| anyoned::executable_version(Some(binary)));
     loop {
         attempt.slice()?;
         let state = match UnixStream::connect(&path) {
             Ok(socket) => handshake(
                 socket,
                 &attempt,
-                expected.as_deref(),
+                executable,
                 launch_if_absent && executable.is_some(),
             ),
             Err(error) if !launch_if_absent && child.is_none() && absent(&error) => {
@@ -178,7 +177,7 @@ fn retry_start(error: &io::Error) -> bool {
 fn handshake(
     mut stream: UnixStream,
     attempt: &Attempt<'_>,
-    expected: Option<&str>,
+    executable: Option<&Path>,
     replace_incompatible: bool,
 ) -> io::Result<Handshake> {
     prepare(&stream)?;
@@ -206,8 +205,15 @@ fn handshake(
         return Err(invalid_handshake());
     };
     let compatible = protocol == protocol::VERSION;
-    let outdated = compatible && expected.is_some_and(|expected| expected != daemon_version);
-    if alive_sessions == 0 && (outdated || (!compatible && replace_incompatible)) {
+    let expected = executable.map(replacement_version);
+    let outdated = compatible
+        && expected.as_ref().is_some_and(|expected| {
+            !expected
+                .as_ref()
+                .is_ok_and(|version| *version == daemon_version)
+        });
+    let can_replace = expected.is_some_and(|version| version.is_ok());
+    if alive_sessions == 0 && can_replace && (outdated || (!compatible && replace_incompatible)) {
         if pid <= 1 || (outdated && peer_pid(&stream)? != pid) {
             return Err(invalid_handshake());
         }
@@ -226,15 +232,14 @@ fn handshake(
         return Ok(Handshake::Incompatible);
     }
 
-    let version = if outdated {
-        DaemonVersion::Outdated(peer_process(&stream, pid))
-    } else {
-        DaemonVersion::Current
-    };
+    let peer = outdated.then(|| OutdatedPeer {
+        pid,
+        process: peer_process(&stream, pid),
+    });
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
     stream.set_nonblocking(true)?;
-    Ok(Handshake::Ready(stream, version))
+    Ok(Handshake::Ready(stream, peer))
 }
 
 pub(super) fn peer_process(stream: &UnixStream, pid: libc::pid_t) -> Option<DaemonProcess> {

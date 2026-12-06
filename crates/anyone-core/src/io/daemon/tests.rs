@@ -40,27 +40,43 @@ fn receive(socket: &mut UnixStream) -> Request {
 
 #[test]
 fn hello_selects_compatible_replace_or_incompatible() {
-    const CURRENT: &str = "0.1.0+exe.1.2.3.4";
-    use DaemonVersion::{Current, Outdated};
+    let installed = Path::new("/usr/bin/true");
+    let installed_version = replacement_version(installed).unwrap();
     let pid = std::process::id() as i32;
     let v1 = protocol::VERSION;
     let v2 = v1 + 1;
     for (version, build, expected, alive, shutdown, result) in [
-        (v1, CURRENT, Some(CURRENT), 0, None, Some(false)),
-        (v1, "other", Some(CURRENT), 0, Some(false), None),
-        (v1, "other", Some(CURRENT), 1, None, Some(true)),
-        (v1, "other", Some(CURRENT), 0, Some(true), Some(true)),
-        (v1, "0.1.0", Some(CURRENT), 1, None, Some(true)),
+        (
+            v1,
+            installed_version.as_str(),
+            Some(installed),
+            0,
+            None,
+            Some(false),
+        ),
+        (v1, "other", Some(installed), 0, Some(false), None),
+        (v1, "other", Some(installed), 1, None, Some(true)),
+        (v1, "other", Some(installed), 0, Some(true), Some(true)),
+        (v1, "0.1.0", Some(installed), 1, None, Some(true)),
+        (
+            v1,
+            "other",
+            Some(Path::new("/dev/null")),
+            0,
+            None,
+            Some(true),
+        ),
         (v1, "other", None, 0, None, Some(false)),
-        (v2, "other", Some(CURRENT), 0, Some(false), None),
-        (v2, "other", Some(CURRENT), 0, Some(true), None),
-        (v2, "other", Some(CURRENT), 1, None, None),
+        (v2, "other", Some(installed), 0, Some(false), None),
+        (v2, "other", Some(installed), 0, Some(true), None),
+        (v2, "other", Some(installed), 1, None, None),
     ] {
         let home = temp();
         let listener = listener(home.path());
         let client = UnixStream::connect(home.path().join("run/anyoned.sock")).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let build = build.to_owned();
         let worker = std::thread::spawn(move || {
             let Request::Hello {
                 request_id,
@@ -75,7 +91,7 @@ fn hello_selects_compatible_replace_or_incompatible() {
             let reply = Message::Hello {
                 request_id,
                 protocol: version,
-                daemon_version: build.into(),
+                daemon_version: build,
                 pid,
                 alive_sessions: alive,
             }
@@ -112,13 +128,17 @@ fn hello_selects_compatible_replace_or_incompatible() {
         match (result, shutdown, handshake) {
             (Some(expected), _, Handshake::Ready(socket, actual)) => {
                 if expected {
-                    let Outdated(Some(process)) = actual else {
+                    let Some(OutdatedPeer {
+                        process: Some(process),
+                        ..
+                    }) = actual
+                    else {
                         panic!("missing peer identity: {actual:?}");
                     };
                     assert_eq!(process.pid, pid);
                     assert_eq!(Some(process.started_at), observe::start_time(pid).unwrap());
                 } else {
-                    assert_eq!(actual, Current);
+                    assert!(actual.is_none());
                 }
                 assert_eq!(
                     (&socket).read(&mut [0]).unwrap_err().kind(),
@@ -307,7 +327,7 @@ fn bench_daemon_cold_start() {
         let result = connect(home, Some(&binary.path), true, || false);
         let duration = start.elapsed();
         let (connection, error) = match result {
-            Ok(Handshake::Ready(socket, DaemonVersion::Current)) => (Some(socket), None),
+            Ok(Handshake::Ready(socket, None)) => (Some(socket), None),
             Ok(state) => panic!("expected a fresh daemon, got {state:?}"),
             Err(error) => {
                 let connection = match connect_existing(home, || false) {

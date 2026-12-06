@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
-    io::{DaemonProcess, DaemonVersion},
+    io::DaemonProcess,
     observe::{self, OldProcess},
 };
+use anyoned::protocol::Session as RemoteSession;
 use std::time::Duration;
 
 const EXIT_WAIT: Duration = Duration::from_secs(15);
@@ -10,44 +11,64 @@ const EXIT_POLL: Duration = Duration::from_millis(50);
 
 pub(super) struct DaemonRestart {
     request: CommandId,
-    process: DaemonProcess,
     phase: Phase,
 }
 
 enum Phase {
+    Checking {
+        generation: u64,
+        alive_sessions: usize,
+    },
     Disconnecting,
-    Waiting { deadline: Instant, due: Instant },
+    Waiting {
+        process: DaemonProcess,
+        deadline: Instant,
+        due: Instant,
+    },
     Listing,
 }
 
 impl State {
-    pub(super) fn start_daemon_restart(&mut self, request: CommandId) -> Result<(), Error> {
+    pub(super) fn start_daemon_restart(
+        &mut self,
+        request: CommandId,
+        generation: u64,
+        alive_sessions: usize,
+    ) -> Result<(), Error> {
         if self.daemon_restart.is_some() {
             return Err(Error::DaemonUpdating);
         }
-        let process = match self.inventory.daemon_version {
-            DaemonVersion::Outdated(Some(process)) => process,
-            DaemonVersion::Outdated(None) => return Err(Error::DaemonProcessUnavailable),
-            DaemonVersion::Current => return Err(Error::Invalid),
-        };
-        for index in 0..self.sessions.len() {
-            let session = &self.sessions[index];
-            if session.remote.is_some()
-                && !session.ended()
-                && session.needs_vendor_lookup()
-                && let Err(error) = self.lookup_vendor(index, false)
-            {
-                self.warn(error);
-            }
+        if self.inventory.daemon_generation != Some(generation)
+            || self.inventory.daemon_alive_sessions.is_none()
+        {
+            return Err(Error::Runtime(RuntimeError::DaemonChanged));
         }
-        self.runtime
-            .suspend_daemon(process)
-            .map_err(Error::Runtime)?;
-        self.daemon_restart = Some(DaemonRestart {
-            request,
-            process,
-            phase: Phase::Disconnecting,
-        });
+        let phase = if self.inventory.replacement_pending {
+            self.runtime
+                .list_restarted_daemon()
+                .map_err(Error::Runtime)?;
+            Phase::Listing
+        } else {
+            for index in 0..self.sessions.len() {
+                let session = &self.sessions[index];
+                if session.remote.is_some()
+                    && !session.ended()
+                    && session.needs_vendor_lookup()
+                    && let Err(error) = self.lookup_vendor(index, false)
+                {
+                    self.warn(error);
+                }
+            }
+            self.runtime
+                .list_before_daemon_restart(generation)
+                .map_err(Error::Runtime)?;
+            Phase::Checking {
+                generation,
+                alive_sessions,
+            }
+        };
+        self.inventory.listing = true;
+        self.daemon_restart = Some(DaemonRestart { request, phase });
         self.mailbox.set_daemon_updating(true);
         self.inventory.due = None;
         self.cancel_recovery();
@@ -57,22 +78,63 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn daemon_suspended(&mut self, result: Result<(), RuntimeError>) {
+    pub(super) fn daemon_restart_checking(&self) -> bool {
+        self.daemon_restart
+            .as_ref()
+            .is_some_and(|restart| matches!(restart.phase, Phase::Checking { .. }))
+    }
+
+    pub(super) fn daemon_restart_checked(
+        &mut self,
+        result: Result<Vec<RemoteSession>, RuntimeError>,
+    ) {
+        let Some(DaemonRestart {
+            phase:
+                Phase::Checking {
+                    generation,
+                    alive_sessions,
+                },
+            ..
+        }) = self.daemon_restart.as_ref()
+        else {
+            return;
+        };
+        let (generation, confirmed_count) = (*generation, *alive_sessions);
+        let result = result.and_then(|sessions| {
+            if self.inventory.daemon_generation != Some(generation)
+                || self.update_daemon_session_count(&sessions) > confirmed_count
+            {
+                return Err(RuntimeError::DaemonChanged);
+            }
+            self.runtime.suspend_daemon(generation)
+        });
+        match result {
+            Ok(()) => {
+                if let Some(restart) = &mut self.daemon_restart {
+                    restart.phase = Phase::Disconnecting;
+                }
+            }
+            Err(error) => self.finish_daemon_restart(Err(Error::Runtime(error))),
+        }
+    }
+
+    pub(super) fn daemon_suspended(&mut self, result: Result<DaemonProcess, RuntimeError>) {
         let Some(restart) = &mut self.daemon_restart else {
             return;
         };
         match result
             .map_err(Error::Runtime)
-            .and_then(|()| terminate(restart.process))
+            .and_then(|process| terminate(process).map(|signaled| (process, signaled)))
         {
-            Ok(true) => {
+            Ok((process, true)) => {
                 let now = Instant::now();
                 restart.phase = Phase::Waiting {
+                    process,
                     deadline: now + EXIT_WAIT,
                     due: now + EXIT_POLL,
                 };
             }
-            Ok(false) => self.connect_restarted_daemon(),
+            Ok((_, false)) => self.connect_restarted_daemon(),
             Err(error) => self.finish_daemon_restart(Err(error)),
         }
     }
@@ -89,6 +151,7 @@ impl State {
             return;
         };
         let Phase::Waiting {
+            process,
             deadline,
             ref mut due,
         } = restart.phase
@@ -96,7 +159,7 @@ impl State {
             return;
         };
         if now >= *due {
-            match old_daemon(restart.process) {
+            match old_daemon(process) {
                 Ok(OldProcess::Gone) => self.connect_restarted_daemon(),
                 Ok(OldProcess::StillRunning) if now < deadline => {
                     *due = (now + EXIT_POLL).min(deadline);
@@ -111,8 +174,7 @@ impl State {
 
     fn connect_restarted_daemon(&mut self) {
         self.inventory.due = None;
-        self.inventory.daemon_version = DaemonVersion::Current;
-        self.inventory.daemon_alive_sessions = 0;
+        self.inventory.replacement_pending = true;
         match self.runtime.list_restarted_daemon() {
             Ok(()) => {
                 self.inventory.listing = true;
@@ -124,17 +186,17 @@ impl State {
         }
     }
 
-    pub(super) fn restarted_daemon_listed(&mut self, result: Result<(), RuntimeError>) {
+    pub(super) fn restarted_daemon_listed(&mut self, result: Result<(), Error>) {
         if self
             .daemon_restart
             .as_ref()
             .is_some_and(|restart| matches!(restart.phase, Phase::Listing))
         {
-            let result = result.map_err(Error::Runtime).and_then(|()| {
-                if self.inventory.daemon_version == DaemonVersion::Current {
+            let result = result.and_then(|()| {
+                if !self.inventory.daemon_outdated() {
                     Ok(())
                 } else {
-                    Err(Error::Runtime(RuntimeError::NotRunning))
+                    Err(Error::Runtime(RuntimeError::DaemonChanged))
                 }
             });
             self.finish_daemon_restart(result);
@@ -146,7 +208,7 @@ impl State {
             let resumed = self.runtime.unsuspend_daemon().map_err(Error::Runtime);
             let result = result.and(resumed).map(|()| Outcome::Done);
             self.mailbox.set_daemon_updating(false);
-            if !self.inventory.known {
+            if !self.inventory.known && !self.inventory.replacement_pending {
                 self.schedule_list();
             }
             self.push_snapshot();
@@ -157,7 +219,7 @@ impl State {
 
 fn old_daemon(process: DaemonProcess) -> Result<OldProcess, Error> {
     observe::confirm_old_process(process.pid, process.started_at)
-        .map_err(|_| Error::DaemonProcessUnavailable)
+        .map_err(|_| Error::Runtime(RuntimeError::DaemonProcessUnavailable))
 }
 
 fn terminate(process: DaemonProcess) -> Result<bool, Error> {

@@ -63,6 +63,8 @@ pub enum AnyoneStatus {
     AnyoneDaemonUpdating = 24,
     AnyoneDaemonProcessUnavailable = 25,
     AnyoneDaemonRestartTimedOut = 26,
+    AnyoneDaemonChanged = 27,
+    AnyoneDaemonExecutableUnavailable = 28,
 }
 
 impl From<io::Error> for AnyoneStatus {
@@ -79,6 +81,9 @@ impl From<io::Error> for AnyoneStatus {
             Unsafe => Self::AnyoneUnsafe,
             SelectionTooLarge => Self::AnyoneSelectionTooLarge,
             DaemonIncompatible => Self::AnyoneDaemonIncompatible,
+            DaemonChanged => Self::AnyoneDaemonChanged,
+            DaemonExecutableUnavailable => Self::AnyoneDaemonExecutableUnavailable,
+            DaemonProcessUnavailable => Self::AnyoneDaemonProcessUnavailable,
         }
     }
 }
@@ -306,6 +311,9 @@ pub struct AnyoneWorkspaceSnapshot {
     pub daemon_outdated: bool,
     pub daemon_updating: bool,
     pub daemon_alive_sessions: usize,
+    /// Zero if there is no daemon awaiting an update.
+    pub daemon_generation: u64,
+    pub daemon_alive_sessions_valid: bool,
 }
 
 #[repr(u32)]
@@ -369,6 +377,8 @@ pub struct AnyoneWorkspaceEvent {
     pub notification_title: AnyoneText,
     pub notification_body: AnyoneText,
     pub subcall_log: *const AnyoneSubcallLog,
+    /// Optional command error detail, borrowed only during this callback.
+    pub error_detail: AnyoneText,
 }
 
 /// Opens a workspace and takes the single-instance lock. Blocking; do not
@@ -575,10 +585,16 @@ pub unsafe extern "C" fn anyone_workspace_confirm_recovery(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn anyone_workspace_restart_daemon(
     ws: *const AnyoneWorkspace,
+    generation: u64,
+    alive_sessions: usize,
     request: *mut u64,
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle and request output for this call.
-    unsafe { workspace::submit(ws, request, state::Workspace::restart_daemon) }
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.restart_daemon(generation, alive_sessions)
+        })
+    }
 }
 
 /// Queues a session visibility change.

@@ -18,6 +18,14 @@ fn running(pid: i32) -> i64 {
     start_time(pid).unwrap().unwrap()
 }
 
+fn restart(client: &Client, snapshot: &WorkspaceSnapshot) -> CommandId {
+    assert!(snapshot.daemon_outdated && snapshot.daemon_alive_sessions_valid);
+    client
+        .workspace
+        .restart_daemon(snapshot.daemon_generation, snapshot.daemon_alive_sessions)
+        .unwrap()
+}
+
 fn start_old_with_sleep(daemon: &RealDaemon, old: PathBuf) -> (Uuid, DaemonProcess, (i32, i64)) {
     let home = daemon.home();
     let uuid = reconciliation::insert_missing(home, home, "Starting");
@@ -66,7 +74,8 @@ fn confirmed_update_disconnects_before_stopping_sessions_and_reconciles_to_dorma
     assert_eq!(daemon.pid(), old.pid);
     assert_eq!(running(sleep_pid), sleep_started);
 
-    let restart = client.workspace.restart_daemon().unwrap();
+    let restart = restart(&client, &snapshot);
+    let generation = snapshot.daemon_generation;
     client.snapshot(|s| s.daemon_updating);
     client.wait(|seen| matches!(seen, Seen::DaemonDisconnected));
     assert_eq!(client.result(restart).unwrap(), Outcome::Done);
@@ -100,10 +109,10 @@ fn confirmed_update_disconnects_before_stopping_sessions_and_reconciles_to_dorma
             .chain(&client.events.try_iter().collect::<Vec<_>>())
             .all(|event| !matches!(event, Seen::TerminalExit | Seen::Notification(..)))
     );
-    let already_updated = client.workspace.restart_daemon().unwrap();
+    let already_updated = client.workspace.restart_daemon(generation, 1).unwrap();
     assert!(matches!(
         client.result(already_updated),
-        Err(Error::Invalid)
+        Err(Error::Runtime(RuntimeError::DaemonChanged))
     ));
 }
 
@@ -121,17 +130,22 @@ fn stuck_daemon_times_out_without_force_kill_and_rejects_launches_during_update(
     let home = daemon.home();
     let (old, new) = copies(&daemon);
     let (uuid, old, _) = start_old_with_sleep(&daemon, old);
-    let mut client = Client::open_inner(home, None, Some(new));
+    let paused = PausedDaemon(old);
+    let mut client = Client::observing(home, None, Some(new), move |event| {
+        if matches!(event, Event::DaemonDisconnected) {
+            let _ = old.signal(libc::SIGSTOP);
+        }
+    });
     let (snapshot, ..) = client.snapshot(|s| s.daemon_outdated && s.daemon_alive_sessions == 1);
     let project = session(&snapshot, uuid).unwrap().project_id;
     assert_eq!(running(old.pid), old.started_at);
-    old.signal(libc::SIGSTOP).unwrap();
-    let paused = PausedDaemon(old);
-
-    let restart = client.workspace.restart_daemon().unwrap();
+    let restart = restart(&client, &snapshot);
     client.snapshot(|s| s.daemon_updating);
+    client.wait(|event| matches!(event, Seen::DaemonDisconnected));
     assert!(matches!(
-        client.workspace.restart_daemon(),
+        client
+            .workspace
+            .restart_daemon(snapshot.daemon_generation, 1),
         Err(Error::DaemonUpdating)
     ));
     assert!(matches!(
@@ -185,4 +199,304 @@ fn opening_workspace_automatically_replaces_an_idle_outdated_daemon() {
     );
     assert_ne!(daemon.pid(), old_pid);
     assert!(remote_list(home).is_empty());
+}
+
+#[test]
+fn unavailable_replacement_keeps_an_idle_old_daemon_running() {
+    let daemon = RealDaemon::new();
+    let home = daemon.home();
+    let (old, new) = copies(&daemon);
+    let (uuid, process, _) = start_old_with_sleep(&daemon, old);
+    let runtime = Runtime::start(Box::new(|_, _| {}), None, Some(home.into())).unwrap();
+    runtime.close_remote(uuid).unwrap();
+    eventually(|| remote_list(home).is_empty());
+
+    fs::remove_file(&new).unwrap();
+    let mut client = Client::open_inner(home, None, Some(new.clone()));
+    let (snapshot, ..) = client.snapshot(|s| s.daemon_outdated && s.daemon_alive_sessions_valid);
+    assert_eq!(snapshot.daemon_alive_sessions, 0);
+    for missing in [true, false] {
+        if !missing {
+            fs::copy(daemon.executable(), &new).unwrap();
+            fs::set_permissions(&new, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let request = restart(&client, &snapshot);
+        assert!(matches!(
+            client.result(request),
+            Err(Error::Runtime(RuntimeError::DaemonExecutableUnavailable))
+        ));
+        assert_eq!(running(process.pid), process.started_at);
+        assert_eq!(daemon.pid(), process.pid);
+    }
+}
+
+#[test]
+fn launch_failure_keeps_confirmation_available_and_can_retry() {
+    let daemon = RealDaemon::new();
+    let home = daemon.home();
+    let (old, new) = copies(&daemon);
+    let (uuid, process, _) = start_old_with_sleep(&daemon, old);
+    fs::remove_file(&new).unwrap();
+    script(&new, "exit 42");
+    let mut client = Client::open_inner(home, None, Some(new.clone()));
+    let (snapshot, ..) = client.snapshot(|s| s.daemon_outdated && s.daemon_alive_sessions_valid);
+    let request = restart(&client, &snapshot);
+    assert!(matches!(
+        client.result(request),
+        Err(Error::Runtime(RuntimeError::System))
+    ));
+    assert_eq!(
+        confirm_old_process(process.pid, process.started_at).unwrap(),
+        OldProcess::Gone
+    );
+    let (retry, ..) = client
+        .snapshot(|s| s.daemon_outdated && !s.daemon_updating && s.daemon_alive_sessions_valid);
+    assert_eq!(retry.daemon_generation, snapshot.daemon_generation);
+    fs::remove_file(&new).unwrap();
+    fs::copy(daemon.executable(), &new).unwrap();
+    let request = restart(&client, &retry);
+    assert_eq!(client.result(request).unwrap(), Outcome::Done);
+    assert_ne!(daemon.pid(), process.pid);
+    client.snapshot(|s| {
+        !s.daemon_outdated && session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant)
+    });
+}
+
+#[test]
+fn restart_rejects_stale_generation_and_growth_but_allows_a_smaller_count() {
+    let daemon = RealDaemon::new();
+    let home = daemon.home();
+    let (old, new) = copies(&daemon);
+    let (_, old, _) = start_old_with_sleep(&daemon, old);
+    let mut client = Client::open_inner(home, None, Some(new));
+    let (shown, ..) = client.snapshot(|s| {
+        s.daemon_outdated && s.daemon_alive_sessions == 1 && s.daemon_alive_sessions_valid
+    });
+    let request = client
+        .workspace
+        .restart_daemon(shown.daemon_generation + 1, 1)
+        .unwrap();
+    assert!(matches!(
+        client.result(request),
+        Err(Error::Runtime(RuntimeError::DaemonChanged))
+    ));
+
+    let extra = Runtime::start(Box::new(|_, _| {}), None, Some(home.into())).unwrap();
+    let second = extra
+        .spawn(io::Spawn {
+            argv: vec!["/bin/sleep".into(), "600".into()],
+            cwd: home.into(),
+            size: SIZE,
+        })
+        .unwrap();
+    let request = restart(&client, &shown);
+    assert!(matches!(
+        client.result(request),
+        Err(Error::Runtime(RuntimeError::DaemonChanged))
+    ));
+    assert_eq!(daemon.pid(), old.pid);
+    let (updated, ..) = client.snapshot(|s| s.daemon_alive_sessions == 2 && !s.daemon_updating);
+    assert_eq!(updated.daemon_generation, shown.daemon_generation);
+
+    extra.close(second.id).unwrap();
+    eventually(|| remote_list(home).len() == 1);
+    let request = restart(&client, &updated);
+    assert_eq!(client.result(request).unwrap(), Outcome::Done);
+    assert_ne!(daemon.pid(), old.pid);
+}
+
+#[test]
+fn restart_reports_a_failed_dormancy_write_and_retries_the_row() {
+    let daemon = RealDaemon::new();
+    let home = daemon.home();
+    let (old, new) = copies(&daemon);
+    let (uuid, _, _) = start_old_with_sleep(&daemon, old);
+    let mut client = Client::open_inner(home, None, Some(new));
+    let (shown, ..) = client
+        .snapshot(|s| s.daemon_outdated && session(s, uuid).is_some_and(|s| s.core_id.is_some()));
+    let old_state = row(home, uuid).state;
+    let connection = Connection::open(home.join("anyone.db")).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_dormancy BEFORE UPDATE OF state ON sessions
+         WHEN new.state = 'Dormant' BEGIN SELECT RAISE(ABORT, 'test failed dormancy'); END;",
+        )
+        .unwrap();
+    let request = restart(&client, &shown);
+    assert!(
+        matches!(client.result(request), Err(Error::DaemonReconcile(detail)) if detail.contains("ConstraintViolation"))
+    );
+    let (failed, ..) = client.snapshot(|s| !s.daemon_outdated && !s.daemon_updating);
+    assert_eq!(
+        session(&failed, uuid).unwrap().lifecycle,
+        session(&shown, uuid).unwrap().lifecycle
+    );
+    assert_eq!(row(home, uuid).state, old_state);
+
+    connection
+        .execute_batch("DROP TRIGGER fail_dormancy")
+        .unwrap();
+    client.workspace.runtime().list_sessions().unwrap();
+    client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+    assert_eq!(row(home, uuid).state, "Dormant");
+}
+
+#[test]
+fn restart_binds_the_open_codex_rollout_before_dormancy() {
+    use crate::agents::{self, RecoveryMode};
+
+    const VENDOR: &str = "01234567-89ab-4cde-8abc-0123456789ab";
+    let daemon = RealDaemon::new();
+    let (old, new) = copies(&daemon);
+    let f = Fixture::new(daemon.home());
+    f.warm();
+    let directory = f.home.join("vendor");
+    let rollout = directory.join(format!("sessions/rollout-update-{VENDOR}.jsonl"));
+    fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+    fs::write(
+        &rollout,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "session_meta", "payload": {"id": VENDOR, "cwd": f.project}
+            })
+        ),
+    )
+    .unwrap();
+    let uuid = io::new_uuid().unwrap();
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let project = store
+        .insert_project(&store::ProjectFields {
+            key: "codex-update".into(),
+            name: "Codex fixture".into(),
+            root_path: f.project.to_str().unwrap().into(),
+            git_common_dir: None,
+            sort_order: 0,
+            created_at: 1,
+        })
+        .unwrap();
+    crate::state::commands::insert_session(
+        &mut store,
+        uuid,
+        project,
+        &f.project,
+        store::SessionLaunch::Profile(2),
+        Lifecycle::Starting,
+        None,
+    )
+    .unwrap();
+    store
+        .record_dispatch(
+            model::uuid_text(&uuid),
+            model::dispatch_time().unwrap(),
+            Some(&directory),
+        )
+        .unwrap();
+    drop(store);
+    let runtime = Runtime::start(Box::new(|_, _| {}), Some(old), Some(f.home.clone())).unwrap();
+    let gate = f.home.join("open-rollout");
+    let opened = f.home.join("rollout-open");
+    runtime.spawn_resolved(uuid, agents::LaunchSpec {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"while [ ! -e "$1" ]; do /bin/sleep .01; done; exec 3< "$2"; : > "$3"; IFS= read -r hold"#.into(),
+            "sh".into(),
+            gate.as_os_str().into(),
+            rollout.as_os_str().into(),
+            opened.as_os_str().into(),
+        ],
+        cwd: f.project.clone(),
+        env: Vec::new(),
+        ignored_env: Vec::new(),
+    }, SIZE, Default::default()).unwrap();
+    drop(runtime);
+    let mut client = Client::open_inner(&f.home, None, Some(new));
+    let (shown, ..) = client.snapshot(|s| s.daemon_outdated && s.daemon_alive_sessions_valid);
+    client.wait(|event| matches!(event, Seen::VendorRoundDrained(id) if *id == uuid));
+    fs::write(&gate, b"").unwrap();
+    eventually(|| opened.exists());
+
+    let saved_session = || {
+        let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+        store
+            .load()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.id == model::uuid_text(&uuid))
+            .unwrap()
+    };
+    let hydrated = env::cached_at(&f.home).unwrap();
+    let recovery = |session: &store::Session| {
+        let mut vars = hydrated.for_session(&session.id);
+        vars.push(("CODEX_HOME".into(), directory.as_os_str().into()));
+        agents::recover_in_environment(session, &hydrated.detection, vars, None).unwrap()
+    };
+    let before = saved_session();
+    assert!(before.vendor_session_id.is_none());
+    assert_eq!(
+        recovery(&before).mode,
+        RecoveryMode::New(agents::NewReason::MissingVendorId)
+    );
+
+    let request = restart(&client, &shown);
+    assert_eq!(client.result(request).unwrap(), Outcome::Done);
+    let saved = saved_session();
+    assert_eq!(saved.state, "Dormant");
+    assert_eq!(saved.vendor_session_id.as_deref(), Some(VENDOR));
+    assert_eq!(recovery(&saved).mode, RecoveryMode::Resume);
+}
+
+#[test]
+fn outdated_inventory_waits_for_valid_list_and_does_not_poll_retained_exit() {
+    let dir = temp();
+    let home = dir.path();
+    fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
+    let uuid = reconciliation::insert_missing(home, home, "Exited");
+    let pid = std::process::id() as i32;
+    let server = bind(home);
+    let (ready, read) = mpsc::channel();
+    let (advance, proceed) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        // The last active session exited between hello and the first list.
+        let mut connection = accepted_pid(server, protocol::VERSION, 1, pid);
+        let mut requests = 0;
+        while let Some(Request::List { request_id }) = request(&mut connection) {
+            requests += 1;
+            if requests == 1 {
+                ready.send(()).unwrap();
+                proceed.recv_timeout(WAIT).unwrap();
+            }
+            reply(
+                &mut connection,
+                Wire::Sessions {
+                    request_id,
+                    sessions: vec![Remote {
+                        uuid,
+                        pid,
+                        size: SIZE,
+                        head: 0,
+                        tail: 0,
+                        exit: Some(Exit::Code(0)),
+                        group_alive: false,
+                    }],
+                },
+            );
+        }
+        requests
+    });
+    let mut client = Client::open_inner(home, None, Some("/usr/bin/true".into()));
+    read.recv_timeout(WAIT).unwrap();
+    client.snapshot(|s| s.daemon_outdated && !s.daemon_alive_sessions_valid);
+    advance.send(()).unwrap();
+    client.snapshot(|s| {
+        s.daemon_outdated && s.daemon_alive_sessions_valid && s.daemon_alive_sessions == 0
+    });
+    thread::sleep(Duration::from_secs(2));
+    drop(client);
+    assert!(
+        worker.join().unwrap() <= 2,
+        "more than one extra list while idle"
+    );
 }

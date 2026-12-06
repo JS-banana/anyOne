@@ -21,13 +21,13 @@ use crate::{
     },
 };
 use anyoned::protocol::{ErrorCode, Message, Request, Size, Uuid};
-pub(crate) use daemon::{DaemonProcess, DaemonVersion};
-use daemon::{FIRST_INPUT_REQUEST, Handshake, Socket};
+pub(crate) use daemon::DaemonProcess;
+use daemon::{FIRST_INPUT_REQUEST, Handshake, OutdatedPeer, Socket};
 #[cfg(test)]
 pub(crate) use runtime::TerminalNotification;
 use runtime::{
-    Access, AttachReply, Callback, Command, Input, MOTION_QUEUE_LIMIT, Pointer, RemoteCallback,
-    ResolvedSpawn, Screen, Shared, SpawnReply,
+    Access, AttachReply, Callback, Command, Input, ListMode, MOTION_QUEUE_LIMIT, Pointer,
+    RemoteCallback, ResolvedSpawn, Screen, Shared, SpawnReply,
 };
 pub use runtime::{Error, Event, Runtime, Summary};
 pub(crate) use runtime::{
@@ -103,7 +103,7 @@ struct Driver<'a> {
     restore_errors: u64,
     send_activity_watermark: bool,
     socket: Option<Socket>,
-    daemon_version: DaemonVersion,
+    outdated_daemon: Option<(u64, OutdatedPeer)>,
     daemon_suspended: bool,
     home: Option<PathBuf>,
     executable: Option<PathBuf>,
@@ -131,7 +131,7 @@ impl<'a> Driver<'a> {
             restore_errors: 0,
             send_activity_watermark: false,
             socket: None,
-            daemon_version: DaemonVersion::Current,
+            outdated_daemon: None,
             daemon_suspended: false,
             home,
             executable,
@@ -225,11 +225,12 @@ impl<'a> Driver<'a> {
                 }
             })?;
             match handshake {
-                Handshake::Ready(stream, version) => {
+                Handshake::Ready(stream, outdated) => {
+                    let generation = outdated.map(|_| self.allocate_id()).transpose()?;
                     self.socket =
                         Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
-                    self.daemon_version = version;
-                    self.report_remote(RemoteEvent::DaemonVersion(version));
+                    self.outdated_daemon = generation.zip(outdated);
+                    self.report_remote(RemoteEvent::DaemonUpdateAvailable(generation));
                 }
                 Handshake::Absent => return Ok(false),
                 Handshake::Incompatible => return Err(Error::DaemonIncompatible),
@@ -255,10 +256,22 @@ impl<'a> Driver<'a> {
         result
     }
 
-    fn list_sessions(&mut self, launch: bool, callback: &Callback) {
-        match self.connect_for_control(launch, callback) {
+    fn list_sessions(&mut self, mode: ListMode, callback: &Callback) {
+        let checking_update = matches!(mode, ListMode::BeforeRestart(_));
+        let connected = match mode {
+            ListMode::Observe => self.connect_for_control(false, callback),
+            ListMode::BeforeRestart(generation) => self
+                .restart_peer(generation)
+                .and_then(|_| self.socket.as_ref().ok_or(Error::DaemonChanged))
+                .and_then(|_| self.check_replacement().map(|()| true)),
+            ListMode::AfterRestart => self
+                .check_replacement()
+                .and_then(|()| self.connect_for_control(true, callback)),
+        };
+        match connected {
             Ok(true) => match self.request_id() {
                 Ok(request_id) => {
+                    self.daemon_suspended |= checking_update;
                     self.listing
                         .insert(request_id, Instant::now() + Duration::from_secs(2));
                     self.control(Request::List { request_id });
@@ -892,7 +905,6 @@ impl<'a> Driver<'a> {
 
     fn disconnect(&mut self, callback: &Callback) {
         if self.socket.take().is_some() {
-            self.daemon_version = DaemonVersion::Current;
             // Invalidate the workspace inventory before waking request waiters.
             self.report_remote(RemoteEvent::Disconnected);
         }
@@ -910,16 +922,34 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn suspend_daemon(&mut self, process: DaemonProcess, callback: &Callback) {
-        let result = if self.socket.is_some()
-            && self.daemon_version != DaemonVersion::Outdated(Some(process))
-        {
-            Err(Error::NotRunning)
-        } else {
+    fn restart_peer(&self, generation: u64) -> Result<OutdatedPeer, Error> {
+        self.outdated_daemon
+            .filter(|&(id, _)| id == generation)
+            .map(|(_, peer)| peer)
+            .ok_or(Error::DaemonChanged)
+    }
+
+    fn check_replacement(&self) -> Result<(), Error> {
+        self.executable
+            .as_deref()
+            .and_then(|binary| daemon::replacement_version(binary).ok())
+            .map(|_| ())
+            .ok_or(Error::DaemonExecutableUnavailable)
+    }
+
+    fn suspend_daemon(&mut self, generation: u64, callback: &Callback) {
+        let result = self
+            .check_replacement()
+            .and_then(|()| self.restart_peer(generation))
+            .and_then(|peer| {
+                peer.process
+                    .or_else(|| self.socket.as_ref()?.peer_process(peer.pid))
+                    .ok_or(Error::DaemonProcessUnavailable)
+            });
+        if result.is_ok() {
             self.daemon_suspended = true;
             self.disconnect(callback);
-            Ok(())
-        };
+        }
         self.report_remote(RemoteEvent::DaemonSuspended(result));
     }
 
@@ -1015,7 +1045,7 @@ impl<'a> Driver<'a> {
                 for cmd in commands.drain(..) {
                     match cmd {
                         Command::Close(_) | Command::CloseRemote(_) => self.command(cmd, callback),
-                        Command::ListSessions { .. } => {
+                        Command::ListSessions(_) => {
                             callback(0, Event::Sessions(Err(Error::Stopped)))
                         }
                         _ => (),
@@ -1308,8 +1338,8 @@ impl<'a> Driver<'a> {
     fn command(&mut self, cmd: Command, callback: &Callback) {
         match cmd {
             Command::Spawn(spec, resolved, reply) => self.spawn(spec, resolved, reply, callback),
-            Command::ListSessions { launch } => self.list_sessions(launch, callback),
-            Command::SuspendDaemon(process) => self.suspend_daemon(process, callback),
+            Command::ListSessions(mode) => self.list_sessions(mode, callback),
+            Command::SuspendDaemon(generation) => self.suspend_daemon(generation, callback),
             Command::UnsuspendDaemon => self.daemon_suspended = false,
             Command::Attach(uuid, size, option, reply) => {
                 self.attach(uuid, size, option, reply, callback)

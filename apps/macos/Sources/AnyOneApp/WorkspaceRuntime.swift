@@ -3,11 +3,13 @@ import Foundation
 
 struct WorkspaceError: Error, Equatable, Sendable {
   let status: UInt32
+  var detail: String? = nil
   static let alreadyRunning = Self(status: UInt32(AnyoneAlreadyRunning.rawValue))
   static let stopped = Self(status: UInt32(AnyoneStopped.rawValue))
 
   var message: String {
-    switch status {
+    if let detail { return "会话对账失败（\(detail)）" }
+    return switch status {
     case AnyoneInvalidArgument.rawValue: "参数无效"
     case AnyoneQueueFull.rawValue: "工作区忙，请重试"
     case AnyoneUnknownSession.rawValue, AnyoneWorkspaceNotFound.rawValue: "项目、预设或会话已不存在"
@@ -20,6 +22,8 @@ struct WorkspaceError: Error, Equatable, Sendable {
     case AnyoneDaemonUpdating.rawValue: "正在更新守护进程"
     case AnyoneDaemonProcessUnavailable.rawValue: "无法确认守护进程身份，请稍后再试"
     case AnyoneDaemonRestartTimedOut.rawValue: "守护进程没有按时退出，请稍后再试"
+    case AnyoneDaemonChanged.rawValue: "守护进程的状态有变化，请重新确认"
+    case AnyoneDaemonExecutableUnavailable.rawValue: "找不到新版守护进程，请重新打开 App"
     case AnyoneStoreError.rawValue: "无法读写工作区数据库"
     case AnyoneLaunchError.rawValue: "无法启动会话，请查看会话中的错误原因"
     case AnyoneSpawnUncertain.rawValue: "守护进程未确认启动结果"
@@ -99,7 +103,8 @@ final class WorkspaceCallbacks: Sendable {
         default: result = .success(.done)
         }
       } else {
-        result = .failure(WorkspaceError(status: borrowed.status))
+        result = .failure(
+          WorkspaceError(status: borrowed.status, detail: copy(borrowed.error_detail)))
       }
       copied = .result(borrowed.request, result)
     case UInt32(AnyoneWorkspaceWarning.rawValue):
@@ -190,7 +195,8 @@ final class WorkspaceHandle: @unchecked Sendable {
         }
       case .focus(let id): anyone_workspace_focus_at(raw, uuid(id), eventTime, &request)
       case .confirmRecovery(let id): anyone_workspace_confirm_recovery(raw, uuid(id), &request)
-      case .restartDaemon: anyone_workspace_restart_daemon(raw, &request)
+      case .restartDaemon(let generation, let aliveSessions):
+        anyone_workspace_restart_daemon(raw, generation, aliveSessions, &request)
       case .setVisible(let id, let visible):
         anyone_workspace_set_visible(raw, uuid(id), visible, &request)
       case .closeSession(let id): anyone_workspace_close_session(raw, uuid(id), &request)
@@ -219,7 +225,7 @@ final class WorkspaceRuntime {
     case createSession(projectID: Int64, cwd: String? = nil, profileID: Int64)
     case focus(UUID)
     case confirmRecovery(UUID)
-    case restartDaemon
+    case restartDaemon(generation: UInt64, aliveSessions: Int)
     case setVisible(UUID, Bool)
     case closeSession(UUID)
     case renameSession(UUID, String)

@@ -146,7 +146,7 @@ struct WorkspaceSidebar: View {
             .buttonStyle(.bordered)
             .controlSize(.mini)
             .foregroundStyle(.secondary)
-            .disabled(updating)
+            .disabled(updating || !state.content.daemonAliveSessionsValid)
         }
       }
       .padding(.horizontal, 15)

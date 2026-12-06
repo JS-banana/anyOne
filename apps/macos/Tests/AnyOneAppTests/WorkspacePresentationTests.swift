@@ -8,16 +8,21 @@ struct WorkspacePresentationTests {
   @Test func copiesDaemonUpdateFieldsFromCore() {
     var raw = AnyoneWorkspaceSnapshot()
     #expect(!WorkspaceSnapshot(raw).daemonOutdated)
+    #expect(!WorkspaceSidebarContent(snapshot: WorkspaceSnapshot(raw)).daemonAliveSessionsValid)
     raw.daemon_outdated = true
     raw.daemon_updating = true
     raw.daemon_alive_sessions = 3
+    raw.daemon_generation = 42
+    raw.daemon_alive_sessions_valid = true
     let snapshot = WorkspaceSnapshot(raw)
     #expect(snapshot.daemonOutdated)
     #expect(snapshot.daemonUpdating)
     #expect(snapshot.daemonAliveSessions == 3)
+    #expect(snapshot.daemonGeneration == 42)
     let sidebar = WorkspaceSidebarContent(snapshot: snapshot)
     #expect(sidebar.daemonOutdated)
     #expect(sidebar.daemonUpdating)
+    #expect(sidebar.daemonAliveSessionsValid)
   }
 
   @Test @MainActor func daemonUpdateConfirmationDefaultsToCancel() {
@@ -28,6 +33,18 @@ struct WorkspacePresentationTests {
     #expect(alert.buttons.map(\.title) == ["取消", "更新"])
     #expect(alert.buttons.first?.keyEquivalent == "\r")
     #expect(alert.buttons.last?.hasDestructiveAction == true)
+  }
+
+  @Test func daemonUpdateReportsStaleConfirmationAndReconciliationDetails() {
+    #expect(
+      WorkspaceError(status: AnyoneDaemonChanged.rawValue).message == "守护进程的状态有变化，请重新确认")
+    #expect(
+      WorkspaceError(status: AnyoneDaemonExecutableUnavailable.rawValue).message
+        == "找不到新版守护进程，请重新打开 App")
+    #expect(
+      WorkspaceError(status: AnyoneStoreError.rawValue, detail: "ConstraintViolation (1811)")
+        .message
+        == "会话对账失败（ConstraintViolation (1811)）")
   }
 
   @Test(arguments: [

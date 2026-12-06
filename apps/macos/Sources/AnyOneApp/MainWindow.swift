@@ -318,6 +318,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private func confirmDaemonRestart() {
     guard let snapshot = snapshotValue, snapshot.daemonOutdated, !snapshot.daemonUpdating,
+      snapshot.daemonAliveSessionsValid,
       !sidebarState.daemonRestartRequested, let workspace, window.attachedSheet == nil
     else { return }
 
@@ -325,7 +326,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
     alert.beginSheetModal(for: window) { [weak self] response in
       guard let self, response == .alertSecondButtonReturn else { return }
       self.sidebarState.daemonRestartRequested = true
-      workspace.submit(.restartDaemon) { [weak self] result in
+      workspace.submit(
+        .restartDaemon(
+          generation: snapshot.daemonGeneration, aliveSessions: snapshot.daemonAliveSessions)
+      ) { [weak self] result in
         guard let self else { return }
         self.sidebarState.daemonRestartRequested = false
         if case .failure(let error) = result {

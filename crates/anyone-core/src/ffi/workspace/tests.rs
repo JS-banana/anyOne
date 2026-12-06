@@ -759,6 +759,8 @@ fn workspace_session_exposes_observed_usage_during_callback() {
         daemon_outdated: false,
         daemon_updating: false,
         daemon_alive_sessions: 0,
+        daemon_generation: 0,
+        daemon_alive_sessions_valid: false,
         prevent_sleep: false,
         focused: None,
         app_active: true,

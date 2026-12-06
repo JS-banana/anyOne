@@ -644,3 +644,60 @@ fn killed_daemon_disconnects_both_screens_and_next_spawn_restarts() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap().0, new);
     rt.close(new).unwrap();
 }
+
+#[test]
+fn suspend_retries_missing_identity_on_the_original_connection() {
+    let daemon = RealDaemon::new();
+    let rt = daemon.runtime(Box::new(|_, _| {}));
+    rt.spawn(Spawn {
+        argv: vec!["/bin/sleep".into(), "600".into()],
+        cwd: daemon.home().into(),
+        size: SIZE,
+    })
+    .unwrap();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (send, received) = mpsc::channel();
+    let mut driver = Driver::new(
+        &shared,
+        Some("/usr/bin/true".into()),
+        Some(daemon.home().into()),
+        Some(Box::new(move |event| {
+            if let RemoteEvent::DaemonSuspended(result) = event {
+                send.send(result).unwrap();
+            }
+        })),
+    );
+    assert!(driver.connect(daemon.home(), false).unwrap());
+    let (generation, peer) = driver.outdated_daemon.unwrap();
+    let expected = peer.process.unwrap();
+    // Emulate an unavailable fingerprint during hello, first with a peer
+    // whose claimed PID still cannot be verified and then with a matching PID.
+    driver.outdated_daemon = Some((
+        generation,
+        OutdatedPeer {
+            pid: 1,
+            process: None,
+        },
+    ));
+    driver.suspend_daemon(generation, &|_, _| {});
+    assert_eq!(
+        received.recv().unwrap(),
+        Err(Error::DaemonProcessUnavailable)
+    );
+    assert!(driver.socket.is_some());
+
+    driver.outdated_daemon = Some((
+        generation,
+        OutdatedPeer {
+            process: None,
+            ..peer
+        },
+    ));
+    driver.suspend_daemon(generation, &|_, _| {});
+    assert_eq!(received.recv().unwrap(), Ok(expected));
+    assert!(driver.socket.is_none());
+}

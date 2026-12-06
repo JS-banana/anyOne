@@ -8,7 +8,7 @@ impl From<state::Error> for AnyoneStatus {
         use state::Error::*;
         match error {
             System(_) => Self::AnyoneSystemError,
-            Store(_) => Self::AnyoneStoreError,
+            Store(_) | DaemonReconcile(_) => Self::AnyoneStoreError,
             Runtime(error) => error.into(),
             SpawnUncertain => Self::AnyoneSpawnUncertain,
             Stopped => Self::AnyoneStopped,
@@ -23,7 +23,6 @@ impl From<state::Error> for AnyoneStatus {
                 Self::AnyoneOldProcessUnavailable
             }
             DaemonUpdating => Self::AnyoneDaemonUpdating,
-            DaemonProcessUnavailable => Self::AnyoneDaemonProcessUnavailable,
             DaemonRestartTimedOut => Self::AnyoneDaemonRestartTimedOut,
             Detached | SessionDisplaced(_) => Self::AnyoneWorkspaceDetached,
             Launch(crate::agents::LaunchError::CwdUnavailable) => {
@@ -250,6 +249,8 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         daemon_outdated: snapshot.daemon_outdated,
         daemon_updating: snapshot.daemon_updating,
         daemon_alive_sessions: snapshot.daemon_alive_sessions,
+        daemon_generation: snapshot.daemon_generation,
+        daemon_alive_sessions_valid: snapshot.daemon_alive_sessions_valid,
     });
 }
 
@@ -284,6 +285,7 @@ impl ForeignCallback {
             notification_title: optional(None),
             notification_body: optional(None),
             subcall_log: ptr::null(),
+            error_detail: optional(None),
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -326,6 +328,12 @@ impl ForeignCallback {
                         event.outcome = AnyoneWorkspaceSessionId;
                         event.has_uuid = true;
                         event.uuid = uuid.into();
+                    }
+                    Err(state::Error::DaemonReconcile(detail)) => {
+                        event.status = AnyoneStatus::AnyoneStoreError;
+                        event.error_detail = AnyoneText::borrowed(&detail);
+                        send(&event);
+                        return;
                     }
                     Err(error) => event.status = error.into(),
                 }

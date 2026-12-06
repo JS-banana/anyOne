@@ -139,7 +139,7 @@ struct PTYSessionTests {
           """
           #!/bin/sh
           printf '%s\\n' "$$" > "$ANYONE_HOME/daemon.pid"
-          exec /bin/sleep 2
+          while [ -d "$ANYONE_HOME" ]; do /bin/sleep .02; done
           """, in: home)
       }.value
       let terminal = LiveTerminal()

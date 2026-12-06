@@ -152,11 +152,21 @@ impl Client {
         hydrate: Option<Box<Hydrate>>,
         anyoned_path: Option<PathBuf>,
     ) -> Self {
+        Self::observing(home, hydrate, anyoned_path, |_| {})
+    }
+
+    fn observing(
+        home: &Path,
+        hydrate: Option<Box<Hydrate>>,
+        anyoned_path: Option<PathBuf>,
+        observe: impl for<'a> Fn(&Event<'a>) + Send + Sync + 'static,
+    ) -> Self {
         let (tx, events) = mpsc::channel();
         let workspace = Workspace::open_inner(
             home.into(),
             anyoned_path,
             move |event| {
+                observe(&event);
                 let event = match event {
                     Event::VendorRoundDrained(uuid) => Seen::VendorRoundDrained(uuid),
                     Event::Snapshot(s) => {
