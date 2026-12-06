@@ -168,8 +168,7 @@ final class WorkspaceHandle: @unchecked Sendable {
   {
     self.events = events
     var handle: OpaquePointer?
-    let daemonBundle = Bundle.main.bundleURL.appending(path: "Contents/Helpers/anyoned.app")
-    let executable = daemonURL ?? Bundle(url: daemonBundle)?.executableURL
+    let executable = daemonURL ?? bundledDaemonURL()
     let status = withTerminalText(home?.path ?? "") { home in
       withTerminalText(executable?.path ?? "") { daemon in
         let open = refreshEnvironment ? anyone_workspace_open : anyone_workspace_open_cached
