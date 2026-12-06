@@ -12,6 +12,7 @@ mod recovery;
 mod snapshot;
 mod status;
 mod subcalls;
+mod system;
 mod tap;
 #[cfg(test)]
 mod tests;

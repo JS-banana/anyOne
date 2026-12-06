@@ -127,6 +127,7 @@ pub(super) struct State {
     pub attachments: attach::Attachments,
     pub recovery: Option<recovery::Recovery>,
     pub subcalls: subcalls::Observer,
+    pub system: system::Telemetry,
     #[cfg(test)]
     pub scan_session: fn(&[u8]) -> std::io::Result<crate::observe::SessionProcess>,
     pub push: Push,
@@ -184,6 +185,7 @@ impl State {
             attachments: attach::Attachments::default(),
             recovery: None,
             subcalls: subcalls::Observer::default(),
+            system: system::Telemetry::default(),
             #[cfg(test)]
             scan_session: crate::observe::session_process,
             push: Push::default(),
@@ -276,6 +278,9 @@ impl State {
                 self.tick_vendor_lookup(Instant::now());
             }
             let now = Instant::now();
+            if self.system.tick(now) {
+                self.push.pending = true;
+            }
             self.tick_git_changes(now);
             if !self.listing() && self.transcript_deadline(now).is_some_and(|due| due <= now) {
                 self.tick_transcripts(now);
@@ -303,6 +308,7 @@ impl State {
                 .deadline()
                 .into_iter()
                 .chain(self.daemon_restart_deadline())
+                .chain(self.system.deadline())
                 .chain(
                     self.daemon_restart
                         .is_none()
@@ -347,6 +353,12 @@ impl State {
                     }
                     _ => (),
                 }
+            }
+            // Window telemetry is independent of the daemon inventory. Stop
+            // sampling promptly even while waiting for a List reply.
+            if let Message::Command(request, Action::SetWindowVisible(visible)) = message {
+                self.command(request, Action::SetWindowVisible(visible));
+                continue;
             }
             // Don't apply commands/exits against a List snapshot taken before
             // those mutations. Forwarded IO events never wait for this barrier.

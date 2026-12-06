@@ -38,6 +38,7 @@ pub(super) enum Action {
     CloseSession(Uuid),
     RenameSession(Uuid, String),
     SetAppActive(bool, Instant),
+    SetWindowVisible(bool),
     FollowSubcall(Option<(u64, SubcallStream)>),
 }
 
@@ -175,6 +176,10 @@ impl Workspace {
         self.submit(Action::SetAppActive(active, at))
     }
 
+    pub fn set_window_visible(&self, visible: bool) -> Result<CommandId, Error> {
+        self.submit(Action::SetWindowVisible(visible))
+    }
+
     pub fn follow_subcall_log(
         &self,
         target: Option<(u64, SubcallStream)>,
@@ -220,6 +225,11 @@ impl State {
                 if let Err(error) = self.start_daemon_restart(request, generation, alive_sessions) {
                     self.complete(request, Err(error));
                 }
+                return;
+            }
+            Action::SetWindowVisible(visible) => {
+                self.system.set_visible(visible, Instant::now());
+                self.complete(request, Ok(Outcome::Done));
                 return;
             }
             Action::FollowSubcall(target) => {
@@ -357,6 +367,7 @@ impl State {
             | Action::RestartDaemon { .. }
             | Action::Focus(..)
             | Action::ConfirmRecovery(..)
+            | Action::SetWindowVisible(..)
             | Action::FollowSubcall(..) => unreachable!(),
         }
         Ok(Outcome::Done)

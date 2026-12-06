@@ -958,6 +958,10 @@ fn workspace_session_exposes_observed_usage_during_callback() {
         focused: None,
         app_active: true,
         environment_refresh: None,
+        system_cpu_percent: 19.5,
+        system_cpu_history: vec![11.0, 19.5],
+        system_mem_used_bytes: 512,
+        system_mem_total_bytes: 1024,
         quotas: vec![
             state::QuotaSnapshot {
                 agent_kind: "claude".into(),
