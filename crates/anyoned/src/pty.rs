@@ -246,7 +246,7 @@ impl Pty {
             _ => return None,
         }
         if !self.group_gone {
-            if signal_process_group(self.pid, 0) == GroupStatus::Gone {
+            if signal_process_group(self.pid, 0, true) == GroupStatus::Gone {
                 self.group_gone = true;
             } else {
                 match self.root_group.remember_root_members(self.pid) {
