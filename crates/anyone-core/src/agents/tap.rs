@@ -5,7 +5,19 @@ use super::{
 use serde_json::Value;
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn tap_executable(anyoned: &Path) -> PathBuf {
+    anyoned
+        .ancestors()
+        .skip(1)
+        .filter(|path| path.extension().is_some_and(|extension| extension == "app"))
+        .last()
+        .map_or_else(
+            || anyoned.with_file_name("anyone"),
+            |app| app.join("Contents/Helpers/anyone"),
+        )
+}
 
 pub(crate) struct TapInvocation<'a> {
     home: &'a Path,

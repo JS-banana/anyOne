@@ -12,7 +12,7 @@ mod title;
 pub(crate) mod usage;
 pub use identity::{VendorSession, probe_vendor_session, scan_vendor_session};
 pub(crate) use identity::{probe_vendor_in_directory, same_cwd, scan_vendor_in_directory};
-pub(crate) use tap::TapInvocation;
+pub(crate) use tap::{TapInvocation, tap_executable};
 pub use title::TitleScan;
 pub(crate) use title::cleaned_title;
 

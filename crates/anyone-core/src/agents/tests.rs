@@ -103,13 +103,32 @@ fn detected() -> env::Detection {
 }
 
 #[test]
+fn tap_path_uses_outermost_app_or_development_sibling() {
+    for (daemon, expected) in [
+        (
+            "/fixture/X.app/Contents/MacOS/anyoned",
+            "/fixture/X.app/Contents/Helpers/anyone",
+        ),
+        (
+            "/fixture/X.app/Contents/Helpers/anyoned.app/Contents/MacOS/anyoned",
+            "/fixture/X.app/Contents/Helpers/anyone",
+        ),
+        ("target/debug/anyoned", "target/debug/anyone"),
+    ] {
+        assert_eq!(tap_executable(Path::new(daemon)), Path::new(expected));
+    }
+}
+
+#[test]
 fn status_line_is_injected_on_fresh_and_resumed_launches() {
     let temp = temp();
     let root = temp.path();
     let home = root.join("App's data");
     let managed = root.join("managed.json");
     let dirs = dirs(root);
-    let executable = root.join("App's MacOS/anyone");
+    let daemon = root.join("Agent's App.app/Contents/MacOS/anyoned");
+    let executable = tap_executable(&daemon);
+    let missing = tap_executable(&root.join("unbundled/anyoned"));
     fixture(&executable, b"#!/bin/sh\nprintf '%s\\n' \"$@\"\n");
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     let cwd = root.join("project");
@@ -149,6 +168,15 @@ fn status_line_is_injected_on_fresh_and_resumed_launches() {
         session.transcript_path = Some(path.to_str().unwrap().into());
         let fresh = launch_in_environment(&session, &detected(), vars(), tap()).unwrap();
         let resumed = recover_in_environment(&session, &detected(), vars(), None, tap()).unwrap();
+        let absent = || Some(TapInvocation::new(&home, Some(&missing)).with_managed(&managed));
+        for spec in [
+            launch_in_environment(&session, &detected(), vars(), absent()).unwrap(),
+            recover_in_environment(&session, &detected(), vars(), None, absent())
+                .unwrap()
+                .launch,
+        ] {
+            assert!(!spec.argv.iter().any(|argument| argument == "--settings"));
+        }
         assert_eq!(resumed.mode, RecoveryMode::Resume);
         assert!(
             resumed

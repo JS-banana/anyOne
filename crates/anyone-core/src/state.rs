@@ -219,9 +219,7 @@ impl Workspace {
         hydrate: Option<Box<Hydrate>>,
     ) -> Result<Self, Error> {
         let events: Arc<Events> = Arc::new(events);
-        let tap_executable = anyoned_path
-            .as_ref()
-            .map(|path| path.with_file_name("anyone"));
+        let tap_executable = anyoned_path.as_deref().map(crate::agents::tap_executable);
         let mailbox = Arc::<Mailbox>::default();
         let (ready, started) = mpsc::sync_channel(1);
         let worker = Arc::clone(&mailbox);

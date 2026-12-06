@@ -28,11 +28,11 @@ step '10/12 Bundle anyOne.app' scripts/bundle-app.sh
 
 app=build/anyOne.app
 step '11/12 Verify bundled helpers are executable' test -x "$app/Contents/MacOS/anyoned"
-test -x "$app/Contents/MacOS/anyone"
+test -x "$app/Contents/Helpers/anyone"
 codesign --verify --strict "$app/Contents/MacOS/anyoned"
-codesign --verify --strict "$app/Contents/MacOS/anyone"
+codesign --verify --strict "$app/Contents/Helpers/anyone"
 step '12/12 Verify App signature and static VT linkage' codesign --verify --strict "$app"
-linked=$(otool -L "$app/Contents/MacOS/anyOneApp")
+linked=$(otool -L "$app/Contents/MacOS/anyOne")
 printf '%s\n' "$linked"
 if printf '%s\n' "$linked" | grep -qi 'ghostty.*\.dylib'; then
   echo 'Unexpected dynamic libghostty-vt dependency' >&2
