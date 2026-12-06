@@ -24,6 +24,7 @@ impl From<state::Error> for AnyoneStatus {
             }
             DaemonUpdating => Self::AnyoneDaemonUpdating,
             DaemonRestartTimedOut => Self::AnyoneDaemonRestartTimedOut,
+            DaemonAdoptionPending => Self::AnyoneDaemonAdoptionPending,
             Detached | SessionDisplaced(_) => Self::AnyoneWorkspaceDetached,
             Launch(crate::agents::LaunchError::CwdUnavailable) => {
                 Self::AnyoneRecoveryCwdUnavailable

@@ -666,23 +666,19 @@ fn suspend_retries_missing_identity_on_the_original_connection() {
         Some("/usr/bin/true".into()),
         Some(daemon.home().into()),
         Some(Box::new(move |event| {
-            if let RemoteEvent::DaemonSuspended(result) = event {
+            if let RemoteEvent::DaemonRestartReady(result) = event {
                 send.send(result).unwrap();
             }
         })),
     );
     assert!(driver.connect(daemon.home(), false).unwrap());
-    let (generation, peer) = driver.outdated_daemon.unwrap();
+    let (generation, peer) = driver.outdated_daemon.as_mut().unwrap();
+    let (generation, pid) = (*generation, peer.pid);
     let expected = peer.process.unwrap();
     // Emulate an unavailable fingerprint during hello, first with a peer
     // whose claimed PID still cannot be verified and then with a matching PID.
-    driver.outdated_daemon = Some((
-        generation,
-        OutdatedPeer {
-            pid: 1,
-            process: None,
-        },
-    ));
+    peer.pid = 1;
+    peer.process = None;
     driver.suspend_daemon(generation, &|_, _| {});
     assert_eq!(
         received.recv().unwrap(),
@@ -690,14 +686,8 @@ fn suspend_retries_missing_identity_on_the_original_connection() {
     );
     assert!(driver.socket.is_some());
 
-    driver.outdated_daemon = Some((
-        generation,
-        OutdatedPeer {
-            process: None,
-            ..peer
-        },
-    ));
+    driver.outdated_daemon.as_mut().unwrap().1.pid = pid;
     driver.suspend_daemon(generation, &|_, _| {});
-    assert_eq!(received.recv().unwrap(), Ok(expected));
+    assert_eq!(received.recv().unwrap(), Ok(Some(expected)));
     assert!(driver.socket.is_none());
 }

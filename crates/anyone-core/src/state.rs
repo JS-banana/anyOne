@@ -56,6 +56,7 @@ pub enum Error {
     OldProcessUnavailable,
     DaemonUpdating,
     DaemonRestartTimedOut,
+    DaemonAdoptionPending,
     DaemonReconcile(String),
     RecoveryConfirmationRequired,
     Detached,

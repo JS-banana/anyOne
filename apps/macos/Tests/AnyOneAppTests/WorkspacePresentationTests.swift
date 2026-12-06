@@ -42,6 +42,9 @@ struct WorkspacePresentationTests {
       WorkspaceError(status: AnyoneDaemonExecutableUnavailable.rawValue).message
         == "找不到新版守护进程，请重新打开 App")
     #expect(
+      WorkspaceError(status: AnyoneDaemonAdoptionPending.rawValue).message
+        == "正在接管运行中的会话，请稍后再试")
+    #expect(
       WorkspaceError(status: AnyoneStoreError.rawValue, detail: "ConstraintViolation (1811)")
         .message
         == "会话对账失败（ConstraintViolation (1811)）")

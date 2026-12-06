@@ -246,21 +246,21 @@ impl State {
                     || !(deferred.iter().any(Message::is_focus)
                         || self.mailbox.has_pending_focus()));
             self.tick_attach(allow_attach);
-            if !self.inventory.listing
+            if !self.listing()
                 && self
                     .auth_deadline()
                     .is_some_and(|due| Instant::now() >= due)
             {
                 self.tick_auth();
             }
-            if !self.inventory.listing
+            if !self.listing()
                 && self
                     .recovery_deadline()
                     .is_some_and(|due| Instant::now() >= due)
             {
                 self.tick_recovery();
             }
-            if !self.inventory.listing
+            if !self.listing()
                 && self
                     .vendor_deadline()
                     .is_some_and(|due| Instant::now() >= due)
@@ -268,9 +268,7 @@ impl State {
                 self.tick_vendor_lookup(Instant::now());
             }
             let now = Instant::now();
-            if !self.inventory.listing
-                && self.transcript_deadline(now).is_some_and(|due| due <= now)
-            {
+            if !self.listing() && self.transcript_deadline(now).is_some_and(|due| due <= now) {
                 self.tick_transcripts(now);
             }
             if self.subcall_deadline(now).is_some_and(|due| due <= now) {
@@ -305,30 +303,19 @@ impl State {
                 .chain(self.attach_deadline(allow_attach))
                 .chain(self.subcall_deadline(Instant::now()))
                 .chain(
-                    (!self.inventory.listing)
+                    (!self.listing())
                         .then(|| self.transcript_deadline(Instant::now()))
                         .flatten(),
                 )
+                .chain((!self.listing()).then(|| self.auth_deadline()).flatten())
+                .chain((!self.listing()).then(|| self.vendor_deadline()).flatten())
                 .chain(
-                    (!self.inventory.listing)
-                        .then(|| self.auth_deadline())
-                        .flatten(),
-                )
-                .chain(
-                    (!self.inventory.listing)
-                        .then(|| self.vendor_deadline())
-                        .flatten(),
-                )
-                .chain(
-                    (!self.inventory.listing)
+                    (!self.listing())
                         .then(|| self.recovery_deadline())
                         .flatten(),
                 )
                 .min();
-            let message = match (!self.inventory.listing)
-                .then(|| deferred.pop_front())
-                .flatten()
-            {
+            let message = match (!self.listing()).then(|| deferred.pop_front()).flatten() {
                 Some(message) => message,
                 None => match self.mailbox.receive(deadline) {
                     Ok(Some(message)) => message,
@@ -353,7 +340,7 @@ impl State {
             }
             // Don't apply commands/exits against a List snapshot taken before
             // those mutations. Forwarded IO events never wait for this barrier.
-            if self.inventory.listing
+            if self.listing()
                 && matches!(
                     message,
                     Message::Command(..)

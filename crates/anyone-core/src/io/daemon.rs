@@ -56,10 +56,11 @@ impl AuditToken {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(super) struct OutdatedPeer {
     pub pid: libc::pid_t,
     pub process: Option<DaemonProcess>,
+    pub version: String,
 }
 
 pub(super) fn connect_existing(home: &Path, stopping: impl Fn() -> bool) -> io::Result<Handshake> {
@@ -235,6 +236,7 @@ fn handshake(
     let peer = outdated.then(|| OutdatedPeer {
         pid,
         process: peer_process(&stream, pid),
+        version: daemon_version,
     });
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;

@@ -139,10 +139,10 @@ pub enum Event<'a> {
 
 pub(super) type Callback = dyn Fn(u64, Event<'_>) + Send;
 
-#[derive(Clone, Copy)]
 pub(crate) enum RemoteEvent {
     DaemonUpdateAvailable(Option<u64>),
-    DaemonSuspended(Result<super::DaemonProcess, Error>),
+    DaemonRestartList(RestartList, Result<Vec<protocol::Session>, Error>),
+    DaemonRestartReady(Result<Option<super::DaemonProcess>, Error>),
     Disconnected,
     ProcessEnded(Uuid),
     WatchFailed(Uuid),
@@ -183,10 +183,27 @@ pub(super) struct RestoreQueued {
     pub(super) timer_woke: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RestartList {
+    Before,
+    After,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum ListMode {
     Observe,
     BeforeRestart(u64),
     AfterRestart,
+}
+
+impl ListMode {
+    pub(super) fn restart_stage(self) -> Option<RestartList> {
+        match self {
+            Self::Observe => None,
+            Self::BeforeRestart(_) => Some(RestartList::Before),
+            Self::AfterRestart => Some(RestartList::After),
+        }
+    }
 }
 
 pub(super) enum Command {

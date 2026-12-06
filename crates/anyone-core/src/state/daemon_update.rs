@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    io::DaemonProcess,
+    io::{DaemonProcess, RestartList},
     observe::{self, OldProcess},
 };
 use anyoned::protocol::Session as RemoteSession;
@@ -67,7 +67,6 @@ impl State {
                 alive_sessions,
             }
         };
-        self.inventory.listing = true;
         self.daemon_restart = Some(DaemonRestart { request, phase });
         self.mailbox.set_daemon_updating(true);
         self.inventory.due = None;
@@ -78,16 +77,29 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn daemon_restart_checking(&self) -> bool {
-        self.daemon_restart
-            .as_ref()
-            .is_some_and(|restart| matches!(restart.phase, Phase::Checking { .. }))
+    pub(super) fn listing(&self) -> bool {
+        self.inventory.listing
+            || self.daemon_restart.as_ref().is_some_and(|restart| {
+                matches!(restart.phase, Phase::Checking { .. } | Phase::Listing)
+            })
     }
 
-    pub(super) fn daemon_restart_checked(
+    pub(super) fn daemon_restart_listed(
         &mut self,
+        stage: RestartList,
         result: Result<Vec<RemoteSession>, RuntimeError>,
     ) {
+        let phase = self.daemon_restart.as_ref().map(|restart| &restart.phase);
+        match (stage, phase) {
+            (RestartList::Before, Some(Phase::Checking { .. })) => {
+                self.daemon_restart_checked(result)
+            }
+            (RestartList::After, Some(Phase::Listing)) => self.restarted_daemon_listed(result),
+            _ => (),
+        }
+    }
+
+    fn daemon_restart_checked(&mut self, result: Result<Vec<RemoteSession>, RuntimeError>) {
         let Some(DaemonRestart {
             phase:
                 Phase::Checking {
@@ -100,13 +112,19 @@ impl State {
             return;
         };
         let (generation, confirmed_count) = (*generation, *alive_sessions);
-        let result = result.and_then(|sessions| {
+        let result = result.map_err(Error::Runtime).and_then(|sessions| {
             if self.inventory.daemon_generation != Some(generation)
                 || self.update_daemon_session_count(&sessions) > confirmed_count
             {
-                return Err(RuntimeError::DaemonChanged);
+                return Err(Error::Runtime(RuntimeError::DaemonChanged));
             }
-            self.runtime.suspend_daemon(generation)
+            if let Err(error) = self.ensure_live_sessions_adopted(&sessions) {
+                self.schedule_list();
+                return Err(error);
+            }
+            self.runtime
+                .suspend_daemon(generation)
+                .map_err(Error::Runtime)
         });
         match result {
             Ok(()) => {
@@ -114,16 +132,28 @@ impl State {
                     restart.phase = Phase::Disconnecting;
                 }
             }
-            Err(error) => self.finish_daemon_restart(Err(Error::Runtime(error))),
+            Err(error) => self.finish_daemon_restart(Err(error)),
         }
     }
 
-    pub(super) fn daemon_suspended(&mut self, result: Result<DaemonProcess, RuntimeError>) {
+    pub(super) fn daemon_restart_ready(
+        &mut self,
+        result: Result<Option<DaemonProcess>, RuntimeError>,
+    ) {
         let Some(restart) = &mut self.daemon_restart else {
             return;
         };
+        if matches!(result, Ok(None))
+            && matches!(restart.phase, Phase::Checking { .. } | Phase::Disconnecting)
+        {
+            return self.finish_daemon_restart(Ok(()));
+        }
+        if !matches!(restart.phase, Phase::Disconnecting) {
+            return;
+        }
         match result
             .map_err(Error::Runtime)
+            .and_then(|process| process.ok_or(Error::Invalid))
             .and_then(|process| terminate(process).map(|signaled| (process, signaled)))
         {
             Ok((process, true)) => {
@@ -177,7 +207,6 @@ impl State {
         self.inventory.replacement_pending = true;
         match self.runtime.list_restarted_daemon() {
             Ok(()) => {
-                self.inventory.listing = true;
                 if let Some(restart) = &mut self.daemon_restart {
                     restart.phase = Phase::Listing;
                 }
@@ -186,21 +215,22 @@ impl State {
         }
     }
 
-    pub(super) fn restarted_daemon_listed(&mut self, result: Result<(), Error>) {
-        if self
-            .daemon_restart
-            .as_ref()
-            .is_some_and(|restart| matches!(restart.phase, Phase::Listing))
-        {
-            let result = result.and_then(|()| {
-                if !self.inventory.daemon_outdated() {
-                    Ok(())
-                } else {
-                    Err(Error::Runtime(RuntimeError::DaemonChanged))
-                }
-            });
-            self.finish_daemon_restart(result);
-        }
+    fn restarted_daemon_listed(&mut self, result: Result<Vec<RemoteSession>, RuntimeError>) {
+        let received = result.is_ok();
+        let result = match self.apply_list(result) {
+            Err(error) if received => {
+                self.schedule_list();
+                Err(Error::DaemonReconcile(match error {
+                    Error::Store(error) => error.to_string(),
+                    _ => format!("{error:?}"),
+                }))
+            }
+            Ok(()) if self.inventory.daemon_outdated() => {
+                Err(Error::Runtime(RuntimeError::DaemonChanged))
+            }
+            result => result,
+        };
+        self.finish_daemon_restart(result);
     }
 
     pub(super) fn finish_daemon_restart(&mut self, result: Result<(), Error>) {

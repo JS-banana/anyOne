@@ -109,6 +109,7 @@ enum AnyoneStatus
   AnyoneDaemonRestartTimedOut = 26,
   AnyoneDaemonChanged = 27,
   AnyoneDaemonExecutableUnavailable = 28,
+  AnyoneDaemonAdoptionPending = 29,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;

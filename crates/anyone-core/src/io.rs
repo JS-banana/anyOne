@@ -31,8 +31,8 @@ use runtime::{
 };
 pub use runtime::{Error, Event, Runtime, Summary};
 pub(crate) use runtime::{
-    PASTE_TEXT_LIMIT, RemoteEvent, Spawn, SpawnError, Spawned, StatusChange, WRITE_LIMIT,
-    utility_qos,
+    PASTE_TEXT_LIMIT, RemoteEvent, RestartList, Spawn, SpawnError, Spawned, StatusChange,
+    WRITE_LIMIT, utility_qos,
 };
 use session::{Catchup, DeferredInput, Redraw, Replay, Session};
 use std::{
@@ -62,6 +62,27 @@ struct PendingSpawn {
 struct PendingAttach {
     uuid: Uuid,
     kind: AttachKind,
+}
+
+struct PendingList {
+    mode: ListMode,
+    deadline: Instant,
+}
+
+fn report_list(
+    mode: ListMode,
+    remote: Option<&RemoteCallback>,
+    callback: &Callback,
+    result: Result<&[anyoned::protocol::Session], Error>,
+) {
+    if let (Some(stage), Some(remote)) = (mode.restart_stage(), remote) {
+        remote(RemoteEvent::DaemonRestartList(
+            stage,
+            result.map(<[_]>::to_vec),
+        ));
+    } else {
+        callback(0, Event::Sessions(result));
+    }
 }
 
 enum AttachKind {
@@ -96,7 +117,7 @@ struct Driver<'a> {
     sessions: HashMap<u64, Session>,
     remote: HashMap<Uuid, u64>,
     spawning: HashMap<u32, PendingSpawn>,
-    listing: HashMap<u32, Instant>,
+    listing: HashMap<u32, PendingList>,
     watches: HashMap<libc::pid_t, (Uuid, u64)>,
     remote_event: Option<Box<RemoteCallback>>,
     attaching: HashMap<u32, PendingAttach>,
@@ -226,7 +247,7 @@ impl<'a> Driver<'a> {
             })?;
             match handshake {
                 Handshake::Ready(stream, outdated) => {
-                    let generation = outdated.map(|_| self.allocate_id()).transpose()?;
+                    let generation = outdated.as_ref().map(|_| self.allocate_id()).transpose()?;
                     self.socket =
                         Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
                     self.outdated_daemon = generation.zip(outdated);
@@ -257,29 +278,38 @@ impl<'a> Driver<'a> {
     }
 
     fn list_sessions(&mut self, mode: ListMode, callback: &Callback) {
-        let checking_update = matches!(mode, ListMode::BeforeRestart(_));
         let connected = match mode {
             ListMode::Observe => self.connect_for_control(false, callback),
-            ListMode::BeforeRestart(generation) => self
-                .restart_peer(generation)
-                .and_then(|_| self.socket.as_ref().ok_or(Error::DaemonChanged))
-                .and_then(|_| self.check_replacement().map(|()| true)),
+            ListMode::BeforeRestart(_) if self.socket.is_none() => Err(Error::DaemonChanged),
+            ListMode::BeforeRestart(generation) => match self.restart_needed(generation) {
+                Ok(false) => {
+                    self.report_remote(RemoteEvent::DaemonRestartReady(Ok(None)));
+                    return;
+                }
+                result => result,
+            },
             ListMode::AfterRestart => self
                 .check_replacement()
-                .and_then(|()| self.connect_for_control(true, callback)),
+                .and_then(|_| self.connect_for_control(true, callback)),
         };
         match connected {
             Ok(true) => match self.request_id() {
                 Ok(request_id) => {
-                    self.daemon_suspended |= checking_update;
-                    self.listing
-                        .insert(request_id, Instant::now() + Duration::from_secs(2));
+                    self.daemon_suspended |=
+                        mode.restart_stage().is_some() && self.remote_event.is_some();
+                    self.listing.insert(
+                        request_id,
+                        PendingList {
+                            mode,
+                            deadline: Instant::now() + Duration::from_secs(2),
+                        },
+                    );
                     self.control(Request::List { request_id });
                 }
-                Err(error) => callback(0, Event::Sessions(Err(error))),
+                Err(error) => report_list(mode, self.remote_event.as_deref(), callback, Err(error)),
             },
-            Ok(false) => callback(0, Event::Sessions(Ok(&[]))),
-            Err(error) => callback(0, Event::Sessions(Err(error))),
+            Ok(false) => report_list(mode, self.remote_event.as_deref(), callback, Ok(&[])),
+            Err(error) => report_list(mode, self.remote_event.as_deref(), callback, Err(error)),
         }
     }
 
@@ -762,8 +792,13 @@ impl<'a> Driver<'a> {
                 request_id,
                 sessions,
             } => {
-                if self.listing.remove(&request_id).is_some() {
-                    callback(0, Event::Sessions(Ok(&sessions)));
+                if let Some(pending) = self.listing.remove(&request_id) {
+                    report_list(
+                        pending.mode,
+                        self.remote_event.as_deref(),
+                        callback,
+                        Ok(&sessions),
+                    );
                 } else if let Some(s) = self.take_input_fence(request_id) {
                     if let Some(remote) =
                         sessions.iter().find(|remote| Some(remote.uuid) == s.remote)
@@ -799,12 +834,17 @@ impl<'a> Driver<'a> {
                     return;
                 }
                 self.redraw_reply(request_id, false);
-                if self.listing.remove(&request_id).is_some() {
+                if let Some(pending) = self.listing.remove(&request_id) {
                     let error = request_error(code);
                     if error == Error::DaemonIncompatible {
                         callback(0, Event::DaemonIncompatible);
                     }
-                    callback(0, Event::Sessions(Err(error)));
+                    report_list(
+                        pending.mode,
+                        self.remote_event.as_deref(),
+                        callback,
+                        Err(error),
+                    );
                 }
                 if let Some(s) = self.take_input_fence(request_id) {
                     s.allow_input_fallback();
@@ -908,8 +948,13 @@ impl<'a> Driver<'a> {
             // Invalidate the workspace inventory before waking request waiters.
             self.report_remote(RemoteEvent::Disconnected);
         }
-        for _ in self.listing.drain() {
-            callback(0, Event::Sessions(Err(Error::System)));
+        for (_, pending) in self.listing.drain() {
+            report_list(
+                pending.mode,
+                self.remote_event.as_deref(),
+                callback,
+                Err(Error::System),
+            );
         }
         for (_, pending) in self.spawning.drain() {
             let _ = pending.reply.send(Err(SpawnError::Uncertain));
@@ -922,35 +967,48 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn restart_peer(&self, generation: u64) -> Result<OutdatedPeer, Error> {
+    fn restart_peer(&self, generation: u64) -> Result<&OutdatedPeer, Error> {
         self.outdated_daemon
-            .filter(|&(id, _)| id == generation)
+            .as_ref()
+            .filter(|(id, _)| *id == generation)
             .map(|(_, peer)| peer)
             .ok_or(Error::DaemonChanged)
     }
 
-    fn check_replacement(&self) -> Result<(), Error> {
+    fn check_replacement(&self) -> Result<String, Error> {
         self.executable
             .as_deref()
             .and_then(|binary| daemon::replacement_version(binary).ok())
-            .map(|_| ())
             .ok_or(Error::DaemonExecutableUnavailable)
     }
 
+    fn restart_needed(&mut self, generation: u64) -> Result<bool, Error> {
+        let installed = self.check_replacement()?;
+        let peer = self.restart_peer(generation)?;
+        if self.socket.is_some() && peer.version == installed {
+            self.outdated_daemon = None;
+            self.report_remote(RemoteEvent::DaemonUpdateAvailable(None));
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn suspend_daemon(&mut self, generation: u64, callback: &Callback) {
-        let result = self
-            .check_replacement()
-            .and_then(|()| self.restart_peer(generation))
-            .and_then(|peer| {
-                peer.process
-                    .or_else(|| self.socket.as_ref()?.peer_process(peer.pid))
-                    .ok_or(Error::DaemonProcessUnavailable)
-            });
-        if result.is_ok() {
+        let result = self.restart_needed(generation).and_then(|needed| {
+            if !needed {
+                return Ok(None);
+            }
+            let peer = self.restart_peer(generation)?;
+            let process = peer
+                .process
+                .or_else(|| self.socket.as_ref()?.peer_process(peer.pid));
+            process.map(Some).ok_or(Error::DaemonProcessUnavailable)
+        });
+        if matches!(result, Ok(Some(_))) {
             self.daemon_suspended = true;
             self.disconnect(callback);
         }
-        self.report_remote(RemoteEvent::DaemonSuspended(result));
+        self.report_remote(RemoteEvent::DaemonRestartReady(result));
     }
 
     fn report_remote(&self, event: RemoteEvent) {
@@ -1045,14 +1103,24 @@ impl<'a> Driver<'a> {
                 for cmd in commands.drain(..) {
                     match cmd {
                         Command::Close(_) | Command::CloseRemote(_) => self.command(cmd, callback),
-                        Command::ListSessions(_) => {
-                            callback(0, Event::Sessions(Err(Error::Stopped)))
+                        Command::ListSessions(mode) => {
+                            report_list(
+                                mode,
+                                self.remote_event.as_deref(),
+                                callback,
+                                Err(Error::Stopped),
+                            );
                         }
                         _ => (),
                     }
                 }
-                for _ in self.listing.drain() {
-                    callback(0, Event::Sessions(Err(Error::Stopped)));
+                for (_, pending) in self.listing.drain() {
+                    report_list(
+                        pending.mode,
+                        self.remote_event.as_deref(),
+                        callback,
+                        Err(Error::Stopped),
+                    );
                 }
                 if let Some(mut socket) = self.socket.take() {
                     socket.finish_closes(&self.shared.queue);
@@ -1069,15 +1137,20 @@ impl<'a> Driver<'a> {
                 self.disconnect(callback);
             }
             let now = Instant::now();
-            self.listing.retain(|_, deadline| {
-                if now >= *deadline {
-                    callback(0, Event::Sessions(Err(Error::System)));
+            self.listing.retain(|_, pending| {
+                if now >= pending.deadline {
+                    report_list(
+                        pending.mode,
+                        self.remote_event.as_deref(),
+                        callback,
+                        Err(Error::System),
+                    );
                     false
                 } else {
                     true
                 }
             });
-            let mut next = self.listing.values().copied().min();
+            let mut next = self.listing.values().map(|pending| pending.deadline).min();
             let mut precise = false;
             let mut replay_pending = false;
             let mut control_queued = false;

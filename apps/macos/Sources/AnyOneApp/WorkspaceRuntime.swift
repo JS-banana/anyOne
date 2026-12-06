@@ -24,6 +24,7 @@ struct WorkspaceError: Error, Equatable, Sendable {
     case AnyoneDaemonRestartTimedOut.rawValue: "守护进程没有按时退出，请稍后再试"
     case AnyoneDaemonChanged.rawValue: "守护进程的状态有变化，请重新确认"
     case AnyoneDaemonExecutableUnavailable.rawValue: "找不到新版守护进程，请重新打开 App"
+    case AnyoneDaemonAdoptionPending.rawValue: "正在接管运行中的会话，请稍后再试"
     case AnyoneStoreError.rawValue: "无法读写工作区数据库"
     case AnyoneLaunchError.rawValue: "无法启动会话，请查看会话中的错误原因"
     case AnyoneSpawnUncertain.rawValue: "守护进程未确认启动结果"

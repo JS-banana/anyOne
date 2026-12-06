@@ -535,3 +535,154 @@ fn workspace_reconnect_uses_the_home_resolved_at_open() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn stale_observation_cannot_answer_the_restart_preflight() {
+    let home = temp();
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let uuid = reconciliation::insert_missing(home.path(), home.path(), "Exited");
+    let listener = bind(home.path());
+    let (proceed, answer_preflight) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        // The unverified hello PID makes an accidental suspend harmless in this fixture.
+        let mut peer = accepted_pid(listener, protocol::VERSION, 1, 1);
+        let listed = Remote {
+            uuid,
+            pid: std::process::id() as i32,
+            size: SIZE,
+            head: 0,
+            tail: 0,
+            exit: Some(Exit::Code(0)),
+            group_alive: true,
+        };
+        list(&mut peer, vec![listed.clone()]);
+
+        let Some(Request::List {
+            request_id: observation,
+        }) = request(&mut peer)
+        else {
+            panic!("expected ordinary list");
+        };
+        let Some(Request::List {
+            request_id: preflight,
+        }) = request(&mut peer)
+        else {
+            panic!("expected restart preflight list");
+        };
+        assert_ne!(observation, preflight);
+        reply(
+            &mut peer,
+            Wire::Sessions {
+                request_id: observation,
+                sessions: vec![],
+            },
+        );
+        answer_preflight.recv_timeout(WAIT).unwrap();
+        let extra = Remote {
+            uuid: io::new_uuid().unwrap(),
+            ..listed.clone()
+        };
+        reply(
+            &mut peer,
+            Wire::Sessions {
+                request_id: preflight,
+                sessions: vec![listed, extra],
+            },
+        );
+        assert!(request(&mut peer).is_none());
+    });
+
+    let mut client = Client::open_inner(home.path(), None, Some("/usr/bin/true".into()));
+    let (shown, ..) = client.snapshot(|s| s.daemon_outdated && s.daemon_alive_sessions == 1);
+    client.workspace.runtime().list_sessions().unwrap();
+    let request = restart(&client, &shown);
+    client.snapshot(|s| {
+        s.daemon_updating && s.daemon_alive_sessions_valid && s.daemon_alive_sessions == 0
+    });
+    proceed.send(()).unwrap();
+    assert!(matches!(
+        client.result(request),
+        Err(Error::Runtime(RuntimeError::DaemonChanged))
+    ));
+    client.snapshot(|s| s.daemon_outdated && !s.daemon_updating && s.daemon_alive_sessions == 2);
+    drop(client);
+    worker.join().unwrap();
+}
+
+#[test]
+fn restart_leaves_a_live_session_without_a_database_row_untouched() {
+    let daemon = RealDaemon::new();
+    let home = daemon.home();
+    let (old, new) = copies(&daemon);
+    let (_, old, _) = start_old_with_sleep(&daemon, old);
+    let mut client = Client::open_inner(home, None, Some(new));
+    let (shown, ..) = client.snapshot(|s| s.daemon_outdated && s.daemon_alive_sessions_valid);
+
+    let external = Runtime::start(Box::new(|_, _| {}), None, Some(home.into())).unwrap();
+    let orphan = external
+        .spawn(io::Spawn {
+            argv: vec!["/bin/sleep".into(), "600".into()],
+            cwd: home.into(),
+            size: SIZE,
+        })
+        .unwrap();
+    let orphan_uuid = Uuid::new(orphan.uuid).unwrap();
+    let orphan_started = running(orphan.pid);
+    let (store, _) = store::Store::open_at(home).unwrap();
+    assert!(
+        store
+            .session_presence(model::uuid_text(&orphan_uuid))
+            .unwrap()
+            .is_none()
+    );
+
+    // Confirm the exact total so that the missing record, not the count guard,
+    // decides whether the daemon may be stopped.
+    let request = client
+        .workspace
+        .restart_daemon(shown.daemon_generation, 2)
+        .unwrap();
+    assert!(matches!(
+        client.result(request),
+        Err(Error::DaemonAdoptionPending)
+    ));
+    client.snapshot(|s| s.daemon_outdated && !s.daemon_updating && s.daemon_alive_sessions == 2);
+    assert_eq!(daemon.pid(), old.pid);
+    assert_eq!(running(orphan.pid), orphan_started);
+    assert!(
+        remote_list(home)
+            .iter()
+            .any(|session| session.uuid == orphan_uuid)
+    );
+}
+
+#[test]
+fn restored_executable_identity_clears_the_update_without_disconnecting() {
+    let daemon = RealDaemon::new();
+    let (installed, _) = copies(&daemon);
+    let (uuid, old, (sleep, started)) = start_old_with_sleep(&daemon, installed.clone());
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut client = Client::open_inner(daemon.home(), None, Some(installed.clone()));
+    let (shown, ..) = client.snapshot(|s| {
+        s.daemon_outdated
+            && s.daemon_alive_sessions_valid
+            && session(s, uuid).is_some_and(|s| s.core_id.is_some())
+    });
+
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o700)).unwrap();
+    let request = restart(&client, &shown);
+    assert_eq!(client.result(request).unwrap(), Outcome::Done);
+    let (after, ..) = client.snapshot(|s| !s.daemon_outdated && !s.daemon_updating);
+    assert_eq!(
+        session(&after, uuid).unwrap().core_id,
+        session(&shown, uuid).unwrap().core_id
+    );
+    assert_eq!(daemon.pid(), old.pid);
+    assert_eq!(running(sleep), started);
+    assert!(
+        !client
+            .queued
+            .iter()
+            .any(|event| matches!(event, Seen::DaemonDisconnected))
+    );
+}

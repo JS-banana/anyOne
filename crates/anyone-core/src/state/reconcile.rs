@@ -44,6 +44,12 @@ impl Inventory {
     }
 }
 
+pub(super) fn live_sessions(sessions: &[RemoteSession]) -> impl Iterator<Item = &RemoteSession> {
+    sessions
+        .iter()
+        .filter(|s| s.group_alive || s.exit.is_none())
+}
+
 pub(super) enum GitJob {
     Add(CommandId),
     Adopt {
@@ -85,14 +91,19 @@ impl State {
 
     pub(super) fn listed(&mut self, result: Result<Vec<RemoteSession>, RuntimeError>) {
         self.inventory.listing = false;
-        if self.daemon_restart_checking() {
-            self.daemon_restart_checked(result);
-            return;
+        if let Err(error) = self.apply_list(result) {
+            self.warn(error);
         }
+    }
+
+    pub(super) fn apply_list(
+        &mut self,
+        result: Result<Vec<RemoteSession>, RuntimeError>,
+    ) -> Result<(), Error> {
         if self.push.last.is_none() {
             self.push.pending = true;
         }
-        let listed = match result {
+        match result {
             Ok(sessions) => {
                 self.update_daemon_session_count(&sessions);
                 self.inventory.known = true;
@@ -100,20 +111,7 @@ impl State {
                 self.inventory.retry_delay = Duration::ZERO;
                 let result = self.reconcile(sessions);
                 self.subcalls.reconciled();
-                match result {
-                    Err(error) if self.daemon_restart.is_some() => {
-                        self.schedule_list();
-                        Err(Error::DaemonReconcile(match error {
-                            Error::Store(error) => error.to_string(),
-                            _ => format!("{error:?}"),
-                        }))
-                    }
-                    Err(error) => {
-                        self.warn(error);
-                        Ok(())
-                    }
-                    Ok(()) => Ok(()),
-                }
+                result
             }
             Err(error) => {
                 // Downgrade neither Live nor Closing on failed observation.
@@ -132,18 +130,30 @@ impl State {
                         self.inventory.retry_delay = (delay * 2).min(MAX_LIST_DELAY);
                         Some(Instant::now() + delay)
                     };
-                self.warn(Error::Runtime(error));
                 Err(Error::Runtime(error))
             }
-        };
-        self.restarted_daemon_listed(listed);
+        }
+    }
+
+    pub(super) fn ensure_live_sessions_adopted(
+        &self,
+        sessions: &[RemoteSession],
+    ) -> Result<(), Error> {
+        for session in live_sessions(sessions) {
+            if self.inventory.adopting.contains(&session.uuid)
+                || self
+                    .store
+                    .session_presence(uuid_text(&session.uuid))?
+                    .is_none()
+            {
+                return Err(Error::DaemonAdoptionPending);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn update_daemon_session_count(&mut self, sessions: &[RemoteSession]) -> usize {
-        let alive = sessions
-            .iter()
-            .filter(|s| s.group_alive || s.exit.is_none())
-            .count();
+        let alive = live_sessions(sessions).count();
         if self.inventory.daemon_alive_sessions.replace(alive) != Some(alive) {
             self.push.pending |= self.inventory.daemon_outdated();
         }
@@ -160,7 +170,10 @@ impl State {
                     self.push.pending = true;
                 }
             }
-            io::RemoteEvent::DaemonSuspended(result) => self.daemon_suspended(result),
+            io::RemoteEvent::DaemonRestartList(stage, result) => {
+                self.daemon_restart_listed(stage, result)
+            }
+            io::RemoteEvent::DaemonRestartReady(result) => self.daemon_restart_ready(result),
             io::RemoteEvent::Disconnected => {
                 if self.daemon_restart.is_none() && self.inventory.daemon_outdated() {
                     self.inventory.daemon_generation = None;
