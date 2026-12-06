@@ -12,6 +12,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 
+pub use self::endpoint::InstanceLockHeld;
 use self::{
     client::{Client, Handshake},
     endpoint::{Endpoint, no_sigpipe, size_output_buffer},

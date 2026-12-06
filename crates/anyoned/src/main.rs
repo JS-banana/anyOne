@@ -1,6 +1,6 @@
 use anyoned::{
     bench_stats,
-    server::{Config, Server},
+    server::{Config, InstanceLockHeld, Server},
 };
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -98,7 +98,14 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let _ = writeln!(io::stderr().lock(), "anyoned: {error}");
-            ExitCode::FAILURE
+            if error
+                .get_ref()
+                .is_some_and(|error| error.is::<InstanceLockHeld>())
+            {
+                ExitCode::from(InstanceLockHeld::EXIT_CODE)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

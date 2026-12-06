@@ -177,6 +177,7 @@ fn initial_snapshot_timeout_logs_incomplete_cleanup_once() {
     assert_eq!(closing.signal, libc::SIGHUP);
     let mut notices = Vec::new();
     pty.report_close_issues(|message| notices.push(message));
+    assert!(notices.contains(&"PTY cleanup could not verify a process or group"));
     assert!(notices.contains(&"PTY initial process scan timed out; cleanup may be incomplete"));
     pty.report_close_issues(|_| panic!("notice was already reported"));
 }
@@ -285,7 +286,7 @@ fn close_escalates_even_after_root_exits() {
             }
         );
         assert_eq!(
-            signal_process_group(pgid, 0),
+            signal_process_group(pgid, 0, false),
             GroupStatus::Gone,
             "root group {pgid}: {}",
             io::Error::last_os_error()

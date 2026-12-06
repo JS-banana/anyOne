@@ -329,6 +329,32 @@ fn idle_replacement_starts_the_requested_non_main_executable_directly() {
 }
 
 #[test]
+fn direct_launch_that_loses_the_lock_waits_for_the_winners_socket() {
+    let daemon = RealDaemon::new();
+    let home = daemon.home();
+    let run = home.join("run");
+    fs::create_dir(&run).unwrap();
+    // Hold the winner's lock without publishing a socket. The launch must
+    // fail at the connection deadline, with exactly one attempt to start.
+    let lock = fs::File::create(run.join("anyoned.lock")).unwrap();
+    lock.lock().unwrap();
+    let start = Instant::now();
+    let error = connect(home, Some(daemon.executable()), true, || false).unwrap_err();
+    let log = fs::read_to_string(run.join("anyoned.start.log")).unwrap();
+    assert_eq!(
+        log.matches("anyoned lock is already held").count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::TimedOut,
+        "{error}; elapsed={:?}; {log}",
+        start.elapsed()
+    );
+}
+
+#[test]
 fn startup_process_that_exits_is_launched_only_once() {
     let home = temp();
     let binary = home.path().join("fail");

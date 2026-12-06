@@ -311,6 +311,23 @@ fn binary_uses_pty_with_original_umask_no_inherited_fds_and_stops_on_sigterm() {
 }
 
 #[test]
+fn binary_sigterm_cleans_up_a_single_sleep_without_query_failure() {
+    let home = temp();
+    let mut daemon = Binary::launch(home.path(), None);
+    let mut client = Client::connect(home.path());
+    assert_eq!(client.hello(VERSION, "sigterm test"), 0);
+    let pid = client.spawn_argv(home.path(), uuid(0), &["/bin/sleep", "600"]);
+
+    assert!(daemon.term().success());
+    assert_gone(pid);
+    let log = fs::read_to_string(home.path().join("run/anyoned.log")).unwrap();
+    assert!(
+        !log.contains("PTY cleanup could not verify a process or group"),
+        "{log}"
+    );
+}
+
+#[test]
 fn binary_survives_broken_socket_writes_with_default_sigpipe() {
     let home = temp();
     let mut daemon = Binary::launch(home.path(), None);

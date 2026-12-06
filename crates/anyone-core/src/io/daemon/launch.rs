@@ -41,6 +41,7 @@ pub(super) enum Target<'a> {
 
 pub(super) enum Started {
     Direct(Child),
+    LockContended,
     App(File),
 }
 
@@ -392,7 +393,7 @@ impl Child {
         self.0.is_some() && matches!(self.try_wait(), Ok(None))
     }
 
-    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         let Some(pid) = self.0 else {
             return Err(io::Error::from_raw_os_error(libc::ECHILD));
         };

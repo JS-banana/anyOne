@@ -115,7 +115,7 @@ impl GroupStatus {
     }
 }
 
-pub(super) fn signal_process_group(pgid: pid_t, signal: c_int) -> GroupStatus {
+pub(super) fn signal_process_group(pgid: pid_t, signal: c_int, pinned: bool) -> GroupStatus {
     if pgid <= 1 {
         return GroupStatus::Unverified;
     }
@@ -125,9 +125,28 @@ pub(super) fn signal_process_group(pgid: pid_t, signal: c_int) -> GroupStatus {
     }
     match io::Error::last_os_error().raw_os_error() {
         Some(libc::ESRCH) => GroupStatus::Gone,
+        // Darwin can return EPERM while the last process is exiting but
+        // still on the group's PID list. With the leader's ID pinned, check
+        // that it has disappeared from proc_pidinfo before sampling the group
+        // for members that could still be running.
+        Some(libc::EPERM)
+            if signal == 0
+                && pinned
+                && matches!(Process::read(pgid), Ok(None))
+                && group_pids(pgid).is_ok_and(|pids| pids.iter().all(|&pid| pid == pgid)) =>
+        {
+            GroupStatus::Gone
+        }
         _ if signal == 0 => GroupStatus::QueryFailed,
         _ => GroupStatus::DeliveryFailed,
     }
+}
+
+fn group_pids(pgid: pid_t) -> io::Result<Vec<pid_t>> {
+    list_pids(|buffer, size| {
+        // SAFETY: list_pids provides writable PID storage of size bytes.
+        unsafe { libc::proc_listpgrppids(pgid, buffer, size) }
+    })
 }
 
 #[derive(Default)]
@@ -139,10 +158,7 @@ pub(super) struct Group {
 impl Group {
     /// Called while the root is waitable but still owns its PID.
     pub fn remember_root_members(&mut self, pgid: pid_t) -> io::Result<bool> {
-        let pids = list_pids(|buffer, size| {
-            // SAFETY: list_pids provides writable PID storage of size bytes.
-            unsafe { libc::proc_listpgrppids(pgid, buffer, size) }
-        })?;
+        let pids = group_pids(pgid)?;
         let mut result = Ok(pids.len() > MAX_PROCESSES);
         for pid in pids
             .into_iter()
@@ -161,7 +177,9 @@ impl Group {
     }
 
     pub fn operate(&mut self, pgid: pid_t, signal: c_int, pinned: bool) -> GroupStatus {
-        self.with_group(pgid, signal, pinned, Process::read, signal_process_group)
+        self.with_group(pgid, signal, pinned, Process::read, |pgid, signal| {
+            signal_process_group(pgid, signal, pinned)
+        })
     }
 
     fn with_group(

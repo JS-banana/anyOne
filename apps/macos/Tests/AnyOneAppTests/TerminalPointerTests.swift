@@ -137,10 +137,12 @@ struct TerminalPointerTests {
     view.setMarkedText("ignored", selectedRange: .init(), replacementRange: .init())
     #expect(!view.hasMarkedText())
 
+    // Keep the synthetic wheel independent of the active desktop's event state.
+    let source = try #require(CGEventSource(stateID: .privateState))
     let wheel = try #require(
       CGEvent(
-        scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 100, wheel2: 0, wheel3: 0
-      ))
+        scrollWheelEvent2Source: source, units: .line, wheelCount: 1, wheel1: 100, wheel2: 0,
+        wheel3: 0))
     view.scrollWheel(with: try #require(NSEvent(cgEvent: wheel)))
     view.sendMouse(
       AnyoneMouseEvent(
