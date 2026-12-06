@@ -1,9 +1,9 @@
 mod deliver;
+mod ingest;
 mod payload;
 mod settings;
 
-use payload::{Delivery, Fields, VERSION};
-use serde::Deserialize;
+use payload::{Delivery, VERSION};
 use serde_json::Value;
 use settings::{MANAGED_CLAUDE, Settings, configured_command};
 use std::env;
@@ -53,19 +53,18 @@ fn tap_status_line(kind: Kind, home: &Path, mut input: impl Read) -> i32 {
     let json: Option<Value> = complete
         .then(|| serde_json::from_slice(&bytes).ok())
         .flatten();
-    if let (Ok(id), Some(json)) = (env::var("ANYONE_SESSION_ID"), json.as_ref()) {
-        let fields = match kind {
-            Kind::Claude => payload::Claude::deserialize(json).map(Fields::Claude),
-            Kind::Agy => payload::Agy::deserialize(json).map(Fields::Agy),
+    if let (Ok(id), Some(fields), Ok(now)) = (
+        env::var("ANYONE_SESSION_ID"),
+        json.as_ref()
+            .and_then(|json| ingest::fields(kind == Kind::Agy, json)),
+        SystemTime::now().duration_since(UNIX_EPOCH),
+    ) {
+        let delivery = Delivery {
+            v: VERSION,
+            at_ms: now.as_millis() as i64,
+            fields,
         };
-        if let (Ok(fields), Ok(now)) = (fields, SystemTime::now().duration_since(UNIX_EPOCH)) {
-            let delivery = Delivery {
-                v: VERSION,
-                at_ms: now.as_millis() as i64,
-                fields,
-            };
-            let _ = deliver::write(home, &id, &delivery);
-        }
+        let _ = deliver::write(home, &id, &delivery);
     }
     let command = user_command(kind, json.as_ref());
     forward(command.as_deref(), &bytes, input)

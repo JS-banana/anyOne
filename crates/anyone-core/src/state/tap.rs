@@ -1,3 +1,6 @@
+#[cfg(test)]
+#[path = "../../../anyone/src/ingest.rs"]
+mod ingest;
 #[path = "../../../anyone/src/payload.rs"]
 mod payload;
 
@@ -70,6 +73,7 @@ pub(super) fn remove_orphans(home: &Path, sessions: &[Session]) {
 #[derive(Default)]
 pub(super) struct TapFile {
     modified: Option<SystemTime>,
+    pub(super) model: Option<String>,
     #[cfg(test)]
     pub(super) probes: usize,
     #[cfg(test)]
@@ -144,39 +148,31 @@ impl TapFile {
             resets_at_ms,
             observed_at_ms: at,
         };
-        let mut changed = false;
-        match (row.agent_kind.as_str(), delivery.fields) {
+        let (model, effort, cost) = match (row.agent_kind.as_str(), delivery.fields) {
             ("claude", Fields::Claude(fields)) => {
                 if let Some(limits) = fields.rate_limits {
                     windows = [limits.five_hour, limits.seven_day].map(|window| {
-                        let window = window.filter(|window| window.used_percentage >= 0.0)?;
-                        Some(observation(
-                            window.used_percentage,
-                            window.resets_at.and_then(seconds_to_ms),
-                        ))
+                        let window = window?;
+                        let used = window.used_percentage.filter(|percent| *percent >= 0.0)?;
+                        Some(observation(used, window.resets_at.and_then(seconds_to_ms)))
                     });
                 }
-                if row.tap_observed_at.is_none_or(|prev| at >= prev) {
-                    let cost = fields
-                        .cost
-                        .map(|cost| cost.total_cost_usd)
-                        .filter(|cost| *cost >= 0.0);
-                    let effort = fields.effort.map(|effort| match effort {
-                        ClaudeEffort::Level { level } | ClaudeEffort::Text(level) => level,
-                    });
-                    changed = row.tap_observed_at != Some(at)
-                        || row.cost_usd != cost
-                        || row.observed_effort != effort;
-                    row.tap_observed_at = Some(at);
-                    row.cost_usd = cost;
-                    row.observed_effort = effort;
-                }
+                let cost = fields
+                    .cost
+                    .map(|cost| cost.total_cost_usd)
+                    .filter(|cost| *cost >= 0.0);
+                let effort = fields.effort.map(|effort| match effort {
+                    ClaudeEffort::Level { level } | ClaudeEffort::Text(level) => level,
+                });
+                (fields.model.map(|model| model.id), effort, cost)
             }
             ("agy", Fields::Agy(fields)) => {
                 if let Some(quota) = fields.quota {
                     windows = [quota.five_hour, quota.seven_day].map(|window| {
-                        let window =
-                            window.filter(|w| (0.0..=1.0).contains(&w.remaining_fraction))?;
+                        let window = window?;
+                        let remaining = window
+                            .remaining_fraction
+                            .filter(|fraction| (0.0..=1.0).contains(fraction))?;
                         let resets = match window.reset_time {
                             Some(AgyReset::UnixSeconds(seconds)) => seconds_to_ms(seconds),
                             Some(AgyReset::Iso8601(text)) => {
@@ -184,15 +180,36 @@ impl TapFile {
                             }
                             None => None,
                         };
-                        Some(observation(
-                            (1.0 - window.remaining_fraction) * 100.0,
-                            resets,
-                        ))
+                        Some(observation((1.0 - remaining) * 100.0, resets))
                     });
                 }
+                (fields.model, fields.effort, None)
             }
-            _ => (),
+            _ => return (windows, false),
+        };
+        if row.tap_observed_at.is_some_and(|prev| at < prev) {
+            return (windows, false);
         }
+        let changed = row.tap_observed_at != Some(at)
+            || (model.is_some() && self.model != model)
+            || (effort.is_some() && row.observed_effort != effort)
+            || (cost.is_some() && row.cost_usd != cost);
+        self.model = model.or_else(|| self.model.take());
+        row.observed_effort = effort.or_else(|| row.observed_effort.take());
+        row.cost_usd = cost.or(row.cost_usd);
+        row.tap_observed_at = Some(at);
         (windows, changed)
     }
+}
+
+#[cfg(test)]
+pub(super) fn delivery_from_stdin(agy: bool, input: &[u8], at_ms: i64) -> String {
+    let json = serde_json::from_slice(input).unwrap();
+    let fields = ingest::fields(agy, &json).unwrap();
+    serde_json::to_string(&Delivery {
+        v: VERSION,
+        at_ms,
+        fields,
+    })
+    .unwrap()
 }

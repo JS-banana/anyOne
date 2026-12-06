@@ -60,7 +60,8 @@ pub(crate) struct ClaudeLimits {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ClaudeWindow {
-    pub used_percentage: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_percentage: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<i64>,
 }
@@ -71,6 +72,8 @@ pub(crate) struct Agy {
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota: Option<AgyQuota>,
 }
@@ -85,7 +88,8 @@ pub(crate) struct AgyQuota {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct AgyWindow {
-    pub remaining_fraction: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_fraction: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_time: Option<AgyReset>,
 }

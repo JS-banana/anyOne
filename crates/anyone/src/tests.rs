@@ -106,7 +106,7 @@ fn claude_delivery_serializes_only_the_documented_status_fields() {
             "seven_day":{"used_percentage":41.2}, "spend_limit":{"used_usd":123}
         }, "email":"ignored", "prompt":"ignored",
     });
-    let fields = super::payload::Fields::Claude(serde_json::from_value(stdin).unwrap());
+    let fields = super::ingest::fields(false, &stdin).unwrap();
     assert_eq!(
         serde_json::to_value(Delivery {
             v: 1,
@@ -120,4 +120,37 @@ fn claude_delivery_serializes_only_the_documented_status_fields() {
             "rate_limits":{"five_hour":{"used_percentage":20.5,"resets_at":1796500000},"seven_day":{"used_percentage":41.2}},
         })
     );
+}
+
+#[test]
+fn delivery_discards_only_malformed_leaves_and_accepts_legacy_models() {
+    let claude = json!({
+        "session_id":1, "model":"claude-legacy", "effort":{"level":false},
+        "cost":{"total_cost_usd":0.3},
+        "rate_limits":{"five_hour":{"used_percentage":20,"resets_at":false},"seven_day":{"used_percentage":"bad","resets_at":1796500000}},
+    });
+    let agy = json!({
+        "session_id":"fixture", "model":{"id": false, "display_name":"Gemini", "effort":"medium"},
+        "quota":{"gemini-5h":{"remaining_fraction":0.5,"reset_time":[]},"gemini-weekly":{"remaining_fraction":false,"reset_time":"2026-07-06T07:50:32Z"}},
+    });
+    for (is_agy, input, expected) in [
+        (
+            false,
+            claude,
+            json!({"kind":"claude","model":{"id":"claude-legacy"},"cost":{"total_cost_usd":0.3},"rate_limits":{"five_hour":{"used_percentage":20.0},"seven_day":{"resets_at":1796500000}}}),
+        ),
+        (
+            true,
+            agy,
+            json!({"kind":"agy","session_id":"fixture","model":"Gemini","effort":"medium","quota":{"gemini-5h":{"remaining_fraction":0.5},"gemini-weekly":{"reset_time":"2026-07-06T07:50:32Z"}}}),
+        ),
+        (
+            true,
+            json!({"model":"agy-legacy"}),
+            json!({"kind":"agy","model":"agy-legacy"}),
+        ),
+    ] {
+        let fields = super::ingest::fields(is_agy, &input).unwrap();
+        assert_eq!(serde_json::to_value(fields).unwrap(), expected);
+    }
 }

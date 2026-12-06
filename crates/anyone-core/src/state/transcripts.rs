@@ -191,6 +191,10 @@ impl Transcripts {
             .map_or(0.0, |file| file.usage.rate())
     }
 
+    pub(super) fn tap_model(&self) -> Option<&str> {
+        self.tap.model.as_deref()
+    }
+
     fn hydrate_due(&self, hydrated: bool) -> bool {
         self.hydrate_pending
             && hydrated

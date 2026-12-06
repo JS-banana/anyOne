@@ -94,7 +94,7 @@ fn forwards_bytes_environment_cwd_output_and_exit_status() {
 #[test]
 fn only_allowlisted_fields_are_delivered_and_replacement_is_atomic() {
     let tap = Fixture::new();
-    let input = br#"{"session_id":"vendor-id","model":"gemini","quota":{"gemini-5h":{"remaining_fraction":0.75,"reset_time":"2026-12-06T00:00:00Z","email":"private@example.com"},"other":{"remaining_fraction":0}},"email":"private@example.com","prompt":"PRIVATE PROMPT"}"#;
+    let input = br#"{"session_id":"vendor-id","model":{"id":"gemini","display_name":"Gemini","effort":"medium"},"quota":{"gemini-5h":{"remaining_fraction":0.75,"reset_time":"2026-12-06T00:00:00Z","email":"private@example.com"},"gemini-weekly":{"remaining_fraction":0.8,"reset_time":false},"other":{"remaining_fraction":0}},"email":"private@example.com","prompt":"PRIVATE PROMPT"}"#;
     let output = tap.run(input, Some(ID));
     assert!(output.status.success());
     assert!(output.stdout.is_empty() && output.stderr.is_empty());
@@ -122,7 +122,7 @@ fn only_allowlisted_fields_are_delivered_and_replacement_is_atomic() {
     );
     assert_eq!(
         body,
-        json!({"v":1,"kind":"agy","session_id":"vendor-id","model":"gemini","quota":{"gemini-5h":{"remaining_fraction":0.75,"reset_time":"2026-12-06T00:00:00Z"}}})
+        json!({"v":1,"kind":"agy","session_id":"vendor-id","model":"gemini","effort":"medium","quota":{"gemini-5h":{"remaining_fraction":0.75,"reset_time":"2026-12-06T00:00:00Z"},"gemini-weekly":{"remaining_fraction":0.8}}})
     );
     assert!(!raw.contains("private@example.com") && !raw.contains("PRIVATE PROMPT"));
     let mut old = fs::File::open(&path).unwrap();

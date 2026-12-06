@@ -401,6 +401,45 @@ fn write_tap(home: &Path, id: &str, json: &str, mtime: u64) -> PathBuf {
 }
 
 #[test]
+fn documented_statusline_stdin_shapes_reach_snapshot_fields() {
+    let samples = [
+        (1, br#"{"session_id":"fixture","model":{"id":"claude-opus","display_name":"Opus"},"effort":{"level":"high"},"cost":{"total_cost_usd":0.25},"rate_limits":{"seven_day":{"used_percentage":40.5,"resets_at":false}}}"#.as_slice(), "claude-opus", "high", Some(0.25), 40.5),
+        (3, br#"{"session_id":"fixture","model":{"id":"Gemini 4 Argon (Medium)","display_name":"Gemini","effort":"medium"},"quota":{"gemini-weekly":{"remaining_fraction":0.75,"reset_time":"2026-07-06T07:50:32Z","reset_in_seconds":560580}},"email":"private@example.com","cost":{"total_usd":0.4213}}"#.as_slice(), "Gemini 4 Argon (Medium)", "medium", None, 25.0),
+    ];
+    for (profile, stdin, model, effort, cost, used) in samples {
+        let fixture = Fixture::new();
+        let mut state = fixture.create(Lifecycle::Ready, profile);
+        let id = state.sessions[0].row.id.clone();
+        let snapshot = Arc::new(Mutex::new(None));
+        let output = snapshot.clone();
+        state.events = Arc::new(move |event| {
+            if let Event::Snapshot(snapshot) = event {
+                *output.lock().unwrap() = Some(snapshot.clone());
+            }
+        });
+        let json = tap::delivery_from_stdin(profile == 3, stdin, 10);
+        write_tap(&fixture.home, &id, &json, 1);
+        let now = Instant::now();
+        state.transcript_activity_changed(0, true, now);
+        state.tick_transcripts(now);
+        state.push_snapshot();
+        let snapshot = snapshot.lock().unwrap();
+        let snapshot = snapshot.as_ref().unwrap();
+        let session = &snapshot.sessions[0];
+        assert_eq!(session.observed_model.as_deref(), Some(model));
+        assert_eq!(session.observed_effort.as_deref(), Some(effort));
+        assert_eq!(session.cost_usd, cost);
+        assert_eq!(snapshot.quotas.len(), 1);
+        assert_eq!(snapshot.quotas[0].window, "7d");
+        assert_eq!(snapshot.quotas[0].used_percent, used);
+        assert_eq!(
+            snapshot.quotas[0].resets_at_ms,
+            (profile == 3).then_some(1_783_324_232_000)
+        );
+    }
+}
+
+#[test]
 fn tap_uses_state_boundaries_and_polls_only_while_active_even_without_a_transcript() {
     use crate::store::quotas::Window;
     let fixture = Fixture::new();
