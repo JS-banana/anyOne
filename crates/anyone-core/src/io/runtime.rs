@@ -141,6 +141,7 @@ pub(super) type Callback = dyn Fn(u64, Event<'_>) + Send;
 
 pub(crate) enum RemoteEvent {
     DaemonUpdateAvailable(Option<u64>),
+    DaemonReplacementPending(u64),
     DaemonRestartList(RestartList, Result<Vec<protocol::Session>, Error>),
     DaemonRestartReady(Result<Option<super::DaemonProcess>, Error>),
     Disconnected,

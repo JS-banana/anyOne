@@ -20,6 +20,7 @@ pub(super) enum Handshake {
     Ready(UnixStream, Option<OutdatedPeer>),
     Absent,
     Replace(libc::pid_t),
+    ReplacementPending,
     Incompatible,
 }
 
@@ -87,52 +88,63 @@ pub(super) fn connect(
         deadline: Instant::now() + Duration::from_secs(2),
         stopping: &stopping,
     };
-    let mut child: Option<launch::Child> = None;
-    loop {
-        attempt.slice()?;
-        let state = match UnixStream::connect(&path) {
-            Ok(socket) => handshake(
-                socket,
-                &attempt,
-                executable,
-                launch_if_absent && executable.is_some(),
-            ),
-            Err(error) if !launch_if_absent && child.is_none() && absent(&error) => {
-                Ok(Handshake::Absent)
-            }
-            Err(error) => Err(error),
-        };
-        let binary = match state {
-            Ok(Handshake::Replace(pid)) if child.is_none() => {
-                let binary = executable.ok_or_else(invalid_handshake)?;
-                wait_for_exit(pid, &attempt)?;
-                Some(binary)
-            }
-            Ok(Handshake::Replace(_)) => return Err(invalid_handshake()),
-            Ok(state) => {
-                attempt.check_stopping()?;
-                return Ok(state);
-            }
-            Err(error) if (launch_if_absent || child.is_some()) && retry_start(&error) => {
-                // Our child may have lost anyoned.lock to a concurrent launch.
-                // Try the endpoint before treating that child's exit as failure.
-                if child.as_mut().is_some_and(|child| !child.running()) {
-                    return Err(io::Error::other(
-                        "anyoned exited during startup; see anyoned.start.log",
-                    ));
-                }
-                let Some(binary) = executable else {
-                    return Err(error);
-                };
-                child.is_none().then_some(binary)
-            }
-            Err(error) => return Err(error),
-        };
-        if let Some(binary) = binary {
+    let mut replaced = false;
+    let result = (|| {
+        let mut child: Option<launch::Child> = None;
+        loop {
             attempt.slice()?;
-            child = Some(launch::launch(binary, home)?);
+            let state = match UnixStream::connect(&path) {
+                Ok(socket) => handshake(
+                    socket,
+                    &attempt,
+                    executable,
+                    launch_if_absent && executable.is_some(),
+                ),
+                Err(error) if !launch_if_absent && child.is_none() && absent(&error) => {
+                    Ok(Handshake::Absent)
+                }
+                Err(error) => Err(error),
+            };
+            let binary = match state {
+                Ok(Handshake::Replace(pid)) if child.is_none() => {
+                    let binary = executable.ok_or_else(invalid_handshake)?;
+                    wait_for_exit(pid, &attempt)?;
+                    replaced = true;
+                    Some(binary)
+                }
+                Ok(Handshake::Replace(_)) => return Err(invalid_handshake()),
+                Ok(state) => {
+                    attempt.check_stopping()?;
+                    return Ok(state);
+                }
+                Err(error) if (launch_if_absent || child.is_some()) && retry_start(&error) => {
+                    // Our child may have lost anyoned.lock to a concurrent launch.
+                    // Try the endpoint before treating that child's exit as failure.
+                    if child.as_mut().is_some_and(|child| !child.running()) {
+                        return Err(io::Error::other(
+                            "anyoned exited during startup; see anyoned.start.log",
+                        ));
+                    }
+                    let Some(binary) = executable else {
+                        return Err(error);
+                    };
+                    child.is_none().then_some(binary)
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(binary) = binary {
+                attempt.slice()?;
+                child = Some(launch::launch(binary, home)?);
+            }
+            std::thread::sleep(attempt.slice()?);
         }
-        std::thread::sleep(attempt.slice()?);
+    })();
+    // Only offer a launch-only retry once shutdown was acknowledged and the
+    // old process is gone. Original startup errors keep their usual path.
+    if replaced && !stopping() && !matches!(result, Ok(Handshake::Ready(..))) {
+        Ok(Handshake::ReplacementPending)
+    } else {
+        result
     }
 }
 

@@ -254,6 +254,12 @@ impl<'a> Driver<'a> {
                     self.report_remote(RemoteEvent::DaemonUpdateAvailable(generation));
                 }
                 Handshake::Absent => return Ok(false),
+                Handshake::ReplacementPending => {
+                    let generation = self.allocate_id()?;
+                    self.outdated_daemon = None;
+                    self.report_remote(RemoteEvent::DaemonReplacementPending(generation));
+                    return Err(Error::System);
+                }
                 Handshake::Incompatible => return Err(Error::DaemonIncompatible),
                 Handshake::Replace(_) => return Err(Error::System),
             }

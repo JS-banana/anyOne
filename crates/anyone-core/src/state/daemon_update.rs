@@ -14,6 +14,12 @@ pub(super) struct DaemonRestart {
     phase: Phase,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DaemonReplacement {
+    AwaitingExit(DaemonProcess),
+    ReadyToLaunch,
+}
+
 enum Phase {
     Checking {
         generation: u64,
@@ -43,7 +49,13 @@ impl State {
         {
             return Err(Error::Runtime(RuntimeError::DaemonChanged));
         }
-        let phase = if self.inventory.replacement_pending {
+        let phase = if let Some(replacement) = self.inventory.replacement {
+            if let DaemonReplacement::AwaitingExit(process) = replacement
+                && old_daemon(process)? == OldProcess::StillRunning
+            {
+                return Err(Error::DaemonRestartTimedOut);
+            }
+            self.mark_replacement_ready();
             self.runtime
                 .list_restarted_daemon()
                 .map_err(Error::Runtime)?;
@@ -195,6 +207,7 @@ impl State {
                     *due = (now + EXIT_POLL).min(deadline);
                 }
                 Ok(OldProcess::StillRunning) => {
+                    self.inventory.replacement = Some(DaemonReplacement::AwaitingExit(process));
                     self.finish_daemon_restart(Err(Error::DaemonRestartTimedOut));
                 }
                 Err(error) => self.finish_daemon_restart(Err(error)),
@@ -202,9 +215,18 @@ impl State {
         }
     }
 
-    fn connect_restarted_daemon(&mut self) {
+    pub(super) fn mark_replacement_ready(&mut self) {
         self.inventory.due = None;
-        self.inventory.replacement_pending = true;
+        self.inventory.known = false;
+        self.inventory.replacement = Some(DaemonReplacement::ReadyToLaunch);
+        // A confirmed exit proves that there are no remaining sessions to end,
+        // even when the replacement could not start and return a list.
+        self.inventory.daemon_alive_sessions = Some(0);
+        self.push.pending = true;
+    }
+
+    fn connect_restarted_daemon(&mut self) {
+        self.mark_replacement_ready();
         match self.runtime.list_restarted_daemon() {
             Ok(()) => {
                 if let Some(restart) = &mut self.daemon_restart {
@@ -238,7 +260,7 @@ impl State {
             let resumed = self.runtime.unsuspend_daemon().map_err(Error::Runtime);
             let result = result.and(resumed).map(|()| Outcome::Done);
             self.mailbox.set_daemon_updating(false);
-            if !self.inventory.known && !self.inventory.replacement_pending {
+            if !self.inventory.known && self.inventory.replacement.is_none() {
                 self.schedule_list();
             }
             self.push_snapshot();

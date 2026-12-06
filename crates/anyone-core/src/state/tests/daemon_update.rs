@@ -125,7 +125,7 @@ impl Drop for PausedDaemon {
 }
 
 #[test]
-fn stuck_daemon_times_out_without_force_kill_and_rejects_launches_during_update() {
+fn timed_out_daemon_can_be_retried_after_its_verified_process_exits() {
     let daemon = RealDaemon::new();
     let home = daemon.home();
     let (old, new) = copies(&daemon);
@@ -164,17 +164,31 @@ fn stuck_daemon_times_out_without_force_kill_and_rejects_launches_during_update(
         result,
         Seen::Command(_, Err(Error::DaemonRestartTimedOut))
     ));
-    client.snapshot(|s| s.daemon_outdated && !s.daemon_updating);
+    let (retry, ..) = client.snapshot(|s| s.daemon_outdated && !s.daemon_updating);
     assert_eq!(running(old.pid), old.started_at);
+    let still_running = client
+        .workspace
+        .restart_daemon(retry.daemon_generation, retry.daemon_alive_sessions)
+        .unwrap();
+    assert!(matches!(
+        client.result(still_running),
+        Err(Error::DaemonRestartTimedOut)
+    ));
     drop(paused);
     eventually(|| confirm_old_process(old.pid, old.started_at).unwrap() == OldProcess::Gone);
+    let request = client
+        .workspace
+        .restart_daemon(retry.daemon_generation, retry.daemon_alive_sessions)
+        .unwrap();
+    assert_eq!(client.result(request).unwrap(), Outcome::Done);
+    assert_ne!(daemon.pid(), old.pid);
+    client.snapshot(|s| {
+        !s.daemon_outdated && session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant)
+    });
 }
 
-#[test]
-fn opening_workspace_automatically_replaces_an_idle_outdated_daemon() {
-    let daemon = RealDaemon::new();
+fn start_idle_daemon(daemon: &RealDaemon, executable: PathBuf) -> DaemonProcess {
     let home = daemon.home();
-    let (old, new) = copies(&daemon);
     let (send, received) = mpsc::channel();
     let old_runtime = Runtime::start(
         Box::new(move |_, event| {
@@ -182,23 +196,56 @@ fn opening_workspace_automatically_replaces_an_idle_outdated_daemon() {
                 send.send(result.map(<[_]>::len)).unwrap();
             }
         }),
-        Some(old),
+        Some(executable),
         Some(home.into()),
     )
     .unwrap();
     old_runtime.list_restarted_daemon().unwrap();
     assert_eq!(received.recv_timeout(WAIT).unwrap(), Ok(0));
-    let old_pid = daemon.pid();
-    let old_started = running(old_pid);
+    daemon.process()
+}
+
+#[test]
+fn opening_workspace_automatically_replaces_an_idle_outdated_daemon() {
+    let daemon = RealDaemon::new();
+    let home = daemon.home();
+    let (old, new) = copies(&daemon);
+    let old = start_idle_daemon(&daemon, old);
 
     let mut client = Client::open_inner(home, None, Some(new));
     client.snapshot(|s| !s.daemon_updating && !s.daemon_outdated);
     assert_eq!(
-        confirm_old_process(old_pid, old_started).unwrap(),
+        confirm_old_process(old.pid, old.started_at).unwrap(),
         OldProcess::Gone
     );
-    assert_ne!(daemon.pid(), old_pid);
+    assert_ne!(daemon.pid(), old.pid);
     assert!(remote_list(home).is_empty());
+}
+
+#[test]
+fn failed_idle_replacement_offers_a_launch_only_retry() {
+    let daemon = RealDaemon::new();
+    let home = daemon.home();
+    let (old, new) = copies(&daemon);
+    let old = start_idle_daemon(&daemon, old);
+    fs::remove_file(&new).unwrap();
+    script(&new, "exit 42");
+
+    let mut client = Client::open_inner(home, None, Some(new.clone()));
+    let (retry, ..) = client.snapshot(|s| s.daemon_outdated && s.daemon_alive_sessions_valid);
+    assert_eq!(retry.daemon_alive_sessions, 0);
+    assert_eq!(
+        confirm_old_process(old.pid, old.started_at).unwrap(),
+        OldProcess::Gone
+    );
+    assert!(!home.join("run/anyoned.sock").exists());
+
+    fs::remove_file(&new).unwrap();
+    fs::copy(daemon.executable(), &new).unwrap();
+    let request = restart(&client, &retry);
+    assert_eq!(client.result(request).unwrap(), Outcome::Done);
+    assert_ne!(daemon.pid(), old.pid);
+    client.snapshot(|s| !s.daemon_outdated && !s.daemon_updating);
 }
 
 #[test]

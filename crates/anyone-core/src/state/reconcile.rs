@@ -1,6 +1,7 @@
 //! List is observational: only a successful compatible reply can prove absence.
 use super::{
     commands::insert_session,
+    daemon_update::DaemonReplacement,
     model::{Session, now, uuid_text},
     *,
 };
@@ -25,7 +26,7 @@ pub(super) struct Inventory {
     pub incompatible: bool,
     pub daemon_generation: Option<u64>,
     pub daemon_alive_sessions: Option<usize>,
-    pub replacement_pending: bool,
+    pub replacement: Option<DaemonReplacement>,
     pub due: Option<Instant>,
     retry_delay: Duration,
     ending: HashSet<Uuid>,
@@ -40,7 +41,7 @@ impl Inventory {
 
     pub(super) fn list_deadline(&self) -> Option<Instant> {
         self.due
-            .filter(|_| !self.listing && !self.replacement_pending)
+            .filter(|_| !self.listing && self.replacement.is_none())
     }
 }
 
@@ -116,7 +117,8 @@ impl State {
             Err(error) => {
                 // Downgrade neither Live nor Closing on failed observation.
                 self.inventory.known = false;
-                if !self.inventory.replacement_pending
+                if self.inventory.replacement.is_none()
+                    && self.daemon_restart.is_none()
                     && self.inventory.daemon_alive_sessions.take().is_some()
                 {
                     self.push.pending |= self.inventory.daemon_outdated();
@@ -163,19 +165,26 @@ impl State {
     pub(super) fn remote_event(&mut self, event: io::RemoteEvent) {
         match event {
             io::RemoteEvent::DaemonUpdateAvailable(generation) => {
-                self.inventory.replacement_pending = false;
+                self.inventory.replacement = None;
                 if self.inventory.daemon_generation != generation {
                     self.inventory.daemon_generation = generation;
                     self.inventory.daemon_alive_sessions = None;
                     self.push.pending = true;
                 }
             }
+            io::RemoteEvent::DaemonReplacementPending(generation) => {
+                self.inventory.daemon_generation = Some(generation);
+                self.mark_replacement_ready();
+            }
             io::RemoteEvent::DaemonRestartList(stage, result) => {
                 self.daemon_restart_listed(stage, result)
             }
             io::RemoteEvent::DaemonRestartReady(result) => self.daemon_restart_ready(result),
             io::RemoteEvent::Disconnected => {
-                if self.daemon_restart.is_none() && self.inventory.daemon_outdated() {
+                if self.daemon_restart.is_none()
+                    && self.inventory.replacement.is_none()
+                    && self.inventory.daemon_outdated()
+                {
                     self.inventory.daemon_generation = None;
                     self.inventory.daemon_alive_sessions = None;
                     self.push.pending = true;
