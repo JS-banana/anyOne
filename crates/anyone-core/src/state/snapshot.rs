@@ -1,5 +1,6 @@
 use super::*;
-use std::time::Duration;
+use crate::store::quotas;
+use std::{collections::BTreeMap, time::Duration};
 
 const INTERVAL: Duration = Duration::from_millis(250);
 
@@ -19,6 +20,17 @@ pub struct WorkspaceSnapshot {
     pub focused: Option<Uuid>,
     pub app_active: bool,
     pub environment_refresh: Option<(bool, u64)>,
+    pub quotas: Vec<QuotaSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuotaSnapshot {
+    pub agent_kind: String,
+    pub account_id: u32,
+    pub window: &'static str,
+    pub used_percent: f64,
+    pub resets_at_ms: Option<i64>,
+    pub observed_at_ms: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -66,18 +78,30 @@ pub struct SessionSnapshot {
     pub tokens_reasoning: u64,
     pub context_tokens: u64,
     pub output_tokens_per_second: f64,
+    pub quota_account_id: u32,
+    pub cost_usd: Option<f64>,
+    pub observed_effort: Option<String>,
 }
 
 #[derive(Default)]
 pub(super) struct Push {
     pub pending: bool,
     pub last: Option<Instant>,
+    quota_accounts: BTreeMap<(String, String), u32>,
 }
 
 impl Push {
     pub fn deadline(&self) -> Option<Instant> {
         self.pending
             .then(|| self.last.map_or_else(Instant::now, |last| last + INTERVAL))
+    }
+
+    fn account_id(&mut self, kind: &str, account: &str) -> u32 {
+        let next = u32::try_from(self.quota_accounts.len() + 1).expect("quota account ID overflow");
+        *self
+            .quota_accounts
+            .entry((kind.to_owned(), account.to_owned()))
+            .or_insert(next)
     }
 }
 
@@ -133,7 +157,15 @@ impl State {
                     created_at: row.created_at,
                     last_active_at: row.last_active_at,
                     extra_running_subcalls: overflow.get(&s.uuid).copied().unwrap_or(0),
-                    observed_model: row.observed_model.clone(),
+                    observed_model: row
+                        .tap_model
+                        .as_ref()
+                        .filter(|_| {
+                            row.observed_model.is_none()
+                                || row.tap_model_at_ms >= row.observed_model_at_ms
+                        })
+                        .or(row.observed_model.as_ref())
+                        .cloned(),
                     tokens_input: tokens.input,
                     tokens_cache_read: tokens.cache_read,
                     tokens_cache_write: tokens.cache_write,
@@ -141,7 +173,32 @@ impl State {
                     tokens_reasoning: tokens.reasoning,
                     context_tokens: row.context_tokens.unwrap_or(0),
                     output_tokens_per_second: s.transcripts.rate(row.transcript_path.as_deref()),
+                    quota_account_id: if matches!(
+                        row.agent_kind.as_str(),
+                        "claude" | "codex" | "agy"
+                    ) {
+                        self.push.account_id(
+                            &row.agent_kind,
+                            &quotas::account(row.vendor_data_dir.as_deref()),
+                        )
+                    } else {
+                        0
+                    },
+                    cost_usd: row.cost_usd,
+                    observed_effort: row.observed_effort.clone(),
                 }
+            })
+            .collect();
+        let quotas = self
+            .quotas
+            .iter()
+            .map(|(key, value)| QuotaSnapshot {
+                agent_kind: key.agent_kind.clone(),
+                account_id: self.push.account_id(&key.agent_kind, &key.account),
+                window: key.window.as_str(),
+                used_percent: value.used_percent,
+                resets_at_ms: value.resets_at_ms,
+                observed_at_ms: value.observed_at_ms,
             })
             .collect();
         self.push.pending = false;
@@ -160,6 +217,7 @@ impl State {
             focused: self.focused,
             app_active: self.app_active,
             environment_refresh: self.environment_refresh,
+            quotas,
         }));
         self.push.last = Some(Instant::now());
     }

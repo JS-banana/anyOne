@@ -204,6 +204,10 @@ impl State {
             &hydrated.detection,
             hydrated.for_session(&s.row.id),
             None,
+            Some(agents::TapInvocation::new(
+                &self.home,
+                self.tap_executable.as_deref(),
+            )),
         )
         .map_err(Error::Launch)?;
 

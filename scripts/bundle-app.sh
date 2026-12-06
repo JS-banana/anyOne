@@ -9,7 +9,7 @@ if [ ! -f "$root/target/release/libanyone_core.a" ]; then
   echo 'Build the Rust release archive first (or run scripts/check.sh).' >&2
   exit 1
 fi
-cargo build --locked --release --manifest-path "$root/Cargo.toml" --target-dir "$root/target" -p anyoned
+cargo build --locked --release --manifest-path "$root/Cargo.toml" --target-dir "$root/target" -p anyoned -p anyone
 swift build --package-path "$package" --configuration release
 bin=$(swift build --package-path "$package" --configuration release --show-bin-path)
 resources=$bin/anyOne_AnyOneApp.bundle
@@ -19,7 +19,7 @@ if [ ! -f "$resources/Contents/Resources/default.metallib" ]; then
 fi
 
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
 cp "$package/Info.plist" "$app/Contents/Info.plist"
 cp -R "$resources" "$app/Contents/Resources/"
 if [ ! -f "$app/Contents/Resources/anyOne_AnyOneApp.bundle/Contents/Resources/default.metallib" ]; then
@@ -28,6 +28,8 @@ if [ ! -f "$app/Contents/Resources/anyOne_AnyOneApp.bundle/Contents/Resources/de
 fi
 install -m 755 "$bin/anyOne" "$app/Contents/MacOS/anyOne"
 install -m 755 "$root/target/release/anyoned" "$app/Contents/MacOS/anyoned"
+install -m 755 "$root/target/release/anyone" "$app/Contents/Helpers/anyone"
 codesign --force --sign - "$app/Contents/MacOS/anyoned"
+codesign --force --sign - "$app/Contents/Helpers/anyone"
 codesign --force --sign - "$app"
 printf 'Bundled %s\n' "$app"

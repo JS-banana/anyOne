@@ -240,6 +240,26 @@ pub struct AnyoneWorkspaceSession {
     pub context_tokens: u64,
     /// Recent main-transcript output tokens per second. Zero when unknown.
     pub output_tokens_per_second: f64,
+    /// Zero for agents without a quota source. Otherwise stable for this workspace lifetime.
+    pub quota_account_id: u32,
+    /// Reported or measured session cost in US dollars. Negative when unknown.
+    pub cost_usd: f64,
+    /// Effort reported by the agent. NULL when unknown.
+    pub observed_effort: AnyoneText,
+}
+
+#[repr(C)]
+pub struct AnyoneQuotaSnapshot {
+    pub agent_kind: AnyoneText,
+    /// Nonzero, stable for this workspace lifetime.
+    pub account_id: u32,
+    /// "5h" or "7d".
+    pub window: AnyoneText,
+    pub used_percent: f64,
+    /// Unix epoch milliseconds. Zero when unknown.
+    pub resets_at_ms: i64,
+    /// Unix epoch milliseconds.
+    pub observed_at_ms: i64,
 }
 
 #[repr(u32)]
@@ -315,6 +335,8 @@ pub struct AnyoneWorkspaceSnapshot {
     /// Zero if there is no daemon awaiting an update.
     pub daemon_generation: u64,
     pub daemon_alive_sessions_valid: bool,
+    pub quotas: *const AnyoneQuotaSnapshot,
+    pub quota_count: usize,
 }
 
 #[repr(u32)]

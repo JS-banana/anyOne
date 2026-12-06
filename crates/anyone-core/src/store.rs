@@ -1,6 +1,7 @@
 //! SQLite persistence. Open and use the store on the state thread, not on the
 //! main or PTY I/O thread. The caller owns the in-memory model and schedules writes.
 
+pub(crate) mod quotas;
 mod transcripts;
 use crate::agents::usage::Tokens;
 pub(crate) use transcripts::{CursorWrite, SavedCursor};
@@ -31,6 +32,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (5, include_str!("store/migrations/005.sql")),
     (6, include_str!("store/migrations/006.sql")),
     (7, include_str!("store/migrations/007.sql")),
+    (8, include_str!("store/migrations/008.sql")),
+    (9, include_str!("store/migrations/009.sql")),
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
 
@@ -160,8 +163,14 @@ pub struct Session {
     pub vendor_session_id: Option<String>,
     pub transcript_path: Option<String>,
     pub(crate) observed_model: Option<String>,
+    pub(crate) observed_model_at_ms: Option<i64>,
+    pub(crate) tap_model: Option<String>,
+    pub(crate) tap_model_at_ms: Option<i64>,
     pub(crate) context_tokens: Option<u64>,
     pub(crate) retired_usage: Tokens,
+    pub(crate) cost_usd: Option<f64>,
+    pub(crate) observed_effort: Option<String>,
+    pub(crate) tap_observed_at: Option<i64>,
     pub title: Option<String>,
     pub title_is_manual: bool,
     pub state: String,
@@ -222,6 +231,7 @@ pub struct Workspace {
     pub profiles: Vec<LaunchProfile>,
     pub sessions: Vec<Session>,
     pub(crate) transcripts: HashMap<String, BTreeMap<String, SavedCursor>>,
+    pub(crate) quotas: quotas::Quotas,
 }
 
 pub struct Store {
@@ -272,12 +282,14 @@ impl Store {
             .query_map([], read_session)?
             .collect::<rusqlite::Result<_>>()?;
         let transcripts = transcripts::load(&tx)?;
+        let quotas = quotas::load(&tx)?;
         tx.commit()?;
         Ok(Workspace {
             projects,
             profiles,
             sessions,
             transcripts,
+            quotas,
         })
     }
 
@@ -455,8 +467,14 @@ impl Store {
             vendor_session_id: None,
             transcript_path: None,
             observed_model: None,
+            observed_model_at_ms: None,
+            tap_model: None,
+            tap_model_at_ms: None,
             context_tokens: None,
             retired_usage: Tokens::default(),
+            cost_usd: None,
+            observed_effort: None,
+            tap_observed_at: None,
             title: None,
             title_is_manual: false,
             state: session.status.state.into(),
@@ -543,7 +561,13 @@ impl Store {
                 vendor_session_id = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE vendor_session_id END,
                 transcript_path = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE transcript_path END,
                 observed_model = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE observed_model END,
+                observed_model_at_ms = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE observed_model_at_ms END,
                 context_tokens = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE context_tokens END,
+                cost_usd = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE cost_usd END,
+                observed_effort = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE observed_effort END,
+                tap_observed_at = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE tap_observed_at END,
+                tap_model = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE tap_model END,
+                tap_model_at_ms = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE tap_model_at_ms END,
                 reset_vendor_on_spawn = 0, spawn_uncertain = 0 WHERE id = ?1",
             params![id, pid, started_at, state, last_active_at],
         )?)?;
@@ -631,6 +655,7 @@ impl Store {
         self.change(
             "UPDATE sessions SET vendor_session_id = ?2, transcript_path = ?3,
                 observed_model = CASE WHEN transcript_path IS ?3 THEN observed_model END,
+                observed_model_at_ms = CASE WHEN transcript_path IS ?3 THEN observed_model_at_ms END,
                 context_tokens = CASE WHEN transcript_path IS ?3 THEN context_tokens END
              WHERE id = ?1",
             params![id, vendor_session_id, transcript_path],
@@ -738,7 +763,8 @@ const SELECT_SESSION: &str = "SELECT id, project_id, cwd, agent_kind, profile_id
     title_is_manual, state, unread, closing, pid, pid_started_at, last_exit_code, last_exit_signal,
     created_at, last_active_at, archived_at, last_error, spawn_uncertain, reset_vendor_on_spawn,
     seen_program_status, dispatched_at, vendor_data_dir, observed_model, context_tokens,
-    retired_input, retired_cache_read, retired_cache_write, retired_output, retired_reasoning FROM sessions";
+    retired_input, retired_cache_read, retired_cache_write, retired_output, retired_reasoning,
+    cost_usd, observed_effort, tap_observed_at, observed_model_at_ms, tap_model, tap_model_at_ms FROM sessions";
 
 fn read_project(row: &Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
@@ -813,6 +839,12 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
             .map(|value| transcripts::nonnegative(31, value))
             .transpose()?,
         retired_usage: transcripts::read_tokens(row, 32)?,
+        cost_usd: row.get(37)?,
+        observed_effort: row.get(38)?,
+        tap_observed_at: row.get(39)?,
+        observed_model_at_ms: row.get(40)?,
+        tap_model: row.get(41)?,
+        tap_model_at_ms: row.get(42)?,
     })
 }
 

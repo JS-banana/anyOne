@@ -5,8 +5,13 @@ mod records;
 mod tests;
 
 use super::AgentKind;
+use crate::store::quotas::Windows;
 use records::{Record, parse};
 use std::collections::VecDeque;
+
+pub(crate) fn iso_timestamp(text: &str) -> Option<i64> {
+    records::timestamp(Some(text))
+}
 
 const RECENT_RESPONSES: usize = 64;
 const MIN_OUTPUT: u64 = 200;
@@ -62,7 +67,10 @@ fn db_integer(value: u64) -> u64 {
 pub(crate) struct Usage {
     pub tokens: Tokens,
     pub model: Option<String>,
+    pub model_at_ms: Option<i64>,
     pub context: u64,
+    pub cost_usd: Option<f64>,
+    pub quotas: Windows,
     speed: Speed,
     claude: Claude,
     codex: Codex,
@@ -214,9 +222,18 @@ impl Usage {
         self.speed.rate()
     }
 
-    fn model(&mut self, model: Option<String>) {
-        if model.is_some() {
-            self.model = model;
+    fn model(&mut self, model: Option<String>, at_ms: Option<i64>) {
+        let Some(model) = model else { return };
+        if at_ms
+            .zip(self.model_at_ms)
+            .is_some_and(|(at, previous)| at < previous)
+        {
+            return;
+        }
+        // Untimed records can still change the transcript model in file order.
+        if at_ms.is_some() || self.model.as_deref() != Some(&model) {
+            self.model = Some(model);
+            self.model_at_ms = at_ms;
         }
     }
 
@@ -250,7 +267,7 @@ impl Usage {
                 usage,
             } => {
                 if primary {
-                    self.model(model);
+                    self.model(model, at);
                 }
                 if let Some((id, usage)) = id.zip(usage) {
                     let timing =
@@ -287,7 +304,7 @@ impl Usage {
                 }
             }
             Record::CodexInput { at, model } => {
-                self.model(model);
+                self.model(model, at);
                 self.codex.latest_input = at.or(self.codex.latest_input);
             }
             Record::CodexOutput => {
@@ -306,7 +323,17 @@ impl Usage {
                     self.speed.add(usage.output, duration);
                 }
             }
-            Record::CodexCount { at, last, total } => {
+            Record::CodexCount { at, count, quotas } => {
+                for (slot, incoming) in self.quotas.iter_mut().zip(quotas) {
+                    if let Some(obs) = incoming.filter(|obs| obs.newer_than(*slot)) {
+                        *slot = Some(obs);
+                    }
+                }
+                let Some((last, total)) = count else { return };
+                if last.is_empty() {
+                    self.codex.latest_input = at.or(self.codex.latest_input);
+                    return;
+                }
                 self.tokens = total;
                 self.context = last.context();
                 if !std::mem::take(&mut self.codex.usage_record_seen) {
@@ -318,10 +345,12 @@ impl Usage {
             Record::PiResponse {
                 id,
                 model,
+                at,
                 usage,
                 duration,
+                cost_usd,
             } => {
-                self.model(model);
+                self.model(model, at);
                 if let Some(usage) = usage {
                     if let Some(id) = id {
                         if self.pi_ids.contains(&id) {
@@ -335,6 +364,12 @@ impl Usage {
                     self.tokens = self.tokens.plus(usage);
                     self.context = usage.context();
                     self.speed.add(usage.output, duration);
+                    if let Some(cost) = cost_usd {
+                        let total = self.cost_usd.unwrap_or(0.0) + cost;
+                        if total.is_finite() {
+                            self.cost_usd = Some(total);
+                        }
+                    }
                 }
             }
             Record::AgyStep {
@@ -350,7 +385,7 @@ impl Usage {
                     self.speed.add(output, end.checked_sub(start));
                 }
                 if let Some((model, usage, has_tools)) = response {
-                    self.model(model);
+                    self.model(model, at);
                     self.tokens = self.tokens.plus(usage);
                     self.context = usage.context();
                     if has_tools && usage.output >= MIN_OUTPUT {
