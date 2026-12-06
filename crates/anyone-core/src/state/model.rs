@@ -513,7 +513,7 @@ impl State {
         if self.sessions[index].row.closing {
             self.archive(index)?;
         }
-        if self.inventory.daemon_outdated() {
+        if newly_ended && self.inventory.daemon_outdated() {
             self.schedule_list();
         }
         Ok(())
