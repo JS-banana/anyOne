@@ -555,6 +555,9 @@ impl Store {
                 transcript_path = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE transcript_path END,
                 observed_model = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE observed_model END,
                 context_tokens = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE context_tokens END,
+                cost_usd = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE cost_usd END,
+                observed_effort = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE observed_effort END,
+                tap_observed_at = CASE WHEN reset_vendor_on_spawn THEN NULL ELSE tap_observed_at END,
                 reset_vendor_on_spawn = 0, spawn_uncertain = 0 WHERE id = ?1",
             params![id, pid, started_at, state, last_active_at],
         )?)?;

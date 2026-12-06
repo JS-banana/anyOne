@@ -626,6 +626,84 @@ fn startup_removes_only_old_tap_temporary_files() {
 }
 
 #[test]
+fn confirmed_fresh_recovery_clears_tap_values_but_keeps_account_quota() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let id = state.sessions[0].row.id.clone();
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"claude","at_ms":100,"model":{"id":"opus"},"effort":"high","cost":{"total_cost_usd":4},"rate_limits":{"five_hour":{"used_percentage":33}}}"#,
+        1,
+    );
+    let start = Instant::now();
+    state.transcript_activity_changed(0, true, start);
+    state.tick_transcripts(start);
+    let quota = state.quotas.clone();
+    assert_eq!(
+        state.store.load().unwrap().sessions[0].tap_observed_at,
+        Some(100)
+    );
+
+    state.store.begin_recovery(&id, 110, false).unwrap();
+    state.mark_spawned(0, std::process::id() as i32).unwrap();
+    let resumed = state.store.load().unwrap();
+    assert_eq!(resumed.sessions[0].cost_usd, Some(4.0));
+    assert_eq!(resumed.sessions[0].observed_effort.as_deref(), Some("high"));
+    assert_eq!(resumed.sessions[0].tap_observed_at, Some(100));
+
+    state.store.begin_recovery(&id, 300, true).unwrap();
+    state.store.record_dispatch(&id, 300_000, None).unwrap();
+    state.sessions[0].row.reset_vendor_on_spawn = true;
+    state.sessions[0].row.dispatched_at = Some(300_000);
+    assert_eq!(state.store.load().unwrap().sessions[0].cost_usd, Some(4.0));
+    state.mark_spawned(0, std::process::id() as i32).unwrap();
+    state.read_session_tap(0);
+
+    let after = state.store.load().unwrap();
+    for row in [&after.sessions[0], &state.sessions[0].row] {
+        assert_eq!(row.cost_usd, None);
+        assert_eq!(row.observed_effort, None);
+        assert_eq!(row.tap_observed_at, None);
+    }
+    assert_eq!(state.sessions[0].transcripts.tap_model(), None);
+    assert_eq!(state.quotas, quota);
+    assert_eq!(after.quotas, quota);
+}
+
+#[test]
+fn confirmed_fresh_pi_recovery_does_not_reuse_old_cursor_costs() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 4);
+    let old = fixture.path("pi-old.jsonl");
+    append(&old, b"{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"responseId\":\"a\",\"usage\":{\"output\":200,\"cost\":{\"total\":0.25}}}}\n");
+    let now = bind(&mut state, &old);
+    state.tick_transcripts(now);
+    let id = state.sessions[0].row.id.clone();
+    let saved = state.store.load().unwrap();
+    assert_eq!(saved.sessions[0].cost_usd, Some(0.25));
+    let offset = saved.transcripts[&id][old.to_str().unwrap()]
+        .position
+        .offset;
+    state.store.begin_recovery(&id, 300, true).unwrap();
+    state.sessions[0].row.reset_vendor_on_spawn = true;
+    state.mark_spawned(0, std::process::id() as i32).unwrap();
+    assert_eq!(state.sessions[0].row.cost_usd, None);
+    let saved = state.store.load().unwrap();
+    let cursor = &saved.transcripts[&id][old.to_str().unwrap()];
+    assert_eq!(cursor.cost_usd, None);
+    assert_eq!(cursor.position.offset, offset);
+
+    drop(state);
+    let mut state = fixture.state();
+    let new = fixture.path("pi-new.jsonl");
+    append(&new, b"{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"responseId\":\"b\",\"usage\":{\"output\":500,\"cost\":{\"total\":0.5}}}}\n");
+    let now = bind(&mut state, &new);
+    state.tick_transcripts(now);
+    assert_eq!(state.sessions[0].row.cost_usd, Some(0.5));
+}
+
+#[test]
 fn agy_quota_uses_its_vendor_directory_and_keeps_newer_windows() {
     use crate::store::quotas::Window;
     let fixture = Fixture::new();

@@ -176,13 +176,16 @@ impl Transcripts {
         }
     }
 
-    pub(super) fn retire_counts(&mut self) {
+    pub(super) fn retire_for_spawn(&mut self) {
+        self.tap = TapFile::default();
+        self.tap_follow_up_at = None;
         for file in self.files.values_mut() {
             if let Some((checkpoint, _)) = file.pi_backfill.take() {
                 file.lines = Lines::resume(Some(checkpoint));
                 file.usage = Usage::default();
             }
             file.usage.tokens = Tokens::default();
+            file.usage.cost_usd = None;
         }
     }
 

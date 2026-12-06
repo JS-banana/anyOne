@@ -614,7 +614,10 @@ impl State {
                 .record_spawn(&s.row.id, state.as_str(), time, pid_unsigned, started)?;
         if let Some(retired) = retired {
             s.row.retired_usage = retired;
-            s.transcripts.retire_counts();
+            s.transcripts.retire_for_spawn();
+            s.row.cost_usd = None;
+            s.row.observed_effort = None;
+            s.row.tap_observed_at = None;
             s.row.vendor_session_id = None;
             s.row.transcript_path = None;
             s.title_scan = agents::TitleScan::default();

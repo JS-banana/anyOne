@@ -103,7 +103,7 @@ pub(super) fn retire_for_spawn(tx: &Transaction<'_>, id: &str) -> Result<Option<
     // existing Claude subagent must not contribute its old lines a second time.
     tx.execute(
         "UPDATE transcript_cursors SET input = 0, cache_read = 0, cache_write = 0,
-            output = 0, reasoning = 0 WHERE session_id = ?1",
+            output = 0, reasoning = 0, cost_usd = NULL, cost_scanned = 1 WHERE session_id = ?1",
         [id],
     )?;
     Ok(Some(total))
