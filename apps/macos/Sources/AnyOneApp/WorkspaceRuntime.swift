@@ -39,6 +39,7 @@ enum WorkspaceOutcome: Equatable, Sendable {
   case project(Int64)
   case profile(Int64)
   case session(UUID)
+  case changes(Int64, WorkspaceGitChanges?)
 }
 
 enum WorkspaceDiagnostic: Sendable {
@@ -100,6 +101,9 @@ final class WorkspaceCallbacks: Sendable {
         case UInt32(AnyoneWorkspaceProfile.rawValue): result = .success(.profile(borrowed.row_id))
         case UInt32(AnyoneWorkspaceSessionId.rawValue):
           result = .success(.session(UUID(uuid: borrowed.uuid.bytes)))
+        case UInt32(AnyoneWorkspaceChanges.rawValue):
+          result = .success(
+            .changes(borrowed.row_id, borrowed.changes.map { WorkspaceGitChanges($0.pointee) }))
         default: result = .success(.done)
         }
       } else {
@@ -189,6 +193,12 @@ final class WorkspaceHandle: @unchecked Sendable {
       case .addProject(let path):
         withTerminalText(path) { anyone_workspace_add_project(raw, $0, &request) }
       case .removeProject(let id): anyone_workspace_remove_project(raw, id, &request)
+      case .refreshGit(let projects):
+        projects.withUnsafeBufferPointer {
+          anyone_workspace_refresh_git(raw, $0.baseAddress, $0.count, &request)
+        }
+      case .cachedChanges(let id): anyone_workspace_cached_changes(raw, id, &request)
+      case .listChanges(let id): anyone_workspace_list_changes(raw, id, &request)
       case .createSession(let project, let cwd, let profile):
         withTerminalText(cwd ?? "") {
           anyone_workspace_create_session(raw, project, $0, profile, &request)
@@ -222,6 +232,9 @@ final class WorkspaceRuntime {
   enum Command: Sendable {
     case addProject(String)
     case removeProject(Int64)
+    case refreshGit([Int64])
+    case cachedChanges(Int64)
+    case listChanges(Int64)
     case createSession(projectID: Int64, cwd: String? = nil, profileID: Int64)
     case focus(UUID)
     case confirmRecovery(UUID)

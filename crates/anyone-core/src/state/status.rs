@@ -188,6 +188,7 @@ impl State {
         let mut read_title = false;
         let mut scan_subcalls = false;
         let mut transcript_boundary = false;
+        let mut refresh_git = false;
         for change in &summary.status_changes {
             let status = &change.status;
             s.pending_auth = None;
@@ -221,6 +222,8 @@ impl State {
                     next,
                     Lifecycle::Ready | Lifecycle::WaitingInput(_) | Lifecycle::Error
                 );
+                refresh_git |=
+                    !summary.replay_baseline && super::git_changes::round_ended(lifecycle, next);
                 if next == Lifecycle::Running && !summary.replay_baseline && summary.exit.is_none()
                 {
                     running_since.push(change.at);
@@ -277,6 +280,10 @@ impl State {
         }
         if scan_subcalls {
             self.subcalls.request_scan();
+        }
+        if refresh_git {
+            self.git_changes
+                .request(self.sessions[index].row.project_id, None, Instant::now());
         }
         if changed {
             self.transcript_activity_changed(index, transcript_boundary, Instant::now());

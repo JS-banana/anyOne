@@ -21,6 +21,8 @@ pub(super) enum Action {
     RemoveProject(i64),
     RenameProject(i64, String),
     ReorderProjects(Vec<i64>),
+    RefreshGit(Vec<i64>),
+    ListChanges(i64, bool),
     AddProfile(store::ProfileFields),
     UpdateProfile(i64, store::ProfileFields),
     RemoveProfile(i64),
@@ -74,6 +76,14 @@ impl Workspace {
     /// The caller supplies every project exactly once, in display order.
     pub fn reorder_projects(&self, ids: Vec<i64>) -> Result<CommandId, Error> {
         self.submit(Action::ReorderProjects(ids))
+    }
+
+    pub fn refresh_git(&self, projects: Vec<i64>) -> Result<CommandId, Error> {
+        self.submit(Action::RefreshGit(projects))
+    }
+
+    pub fn list_changes(&self, project: i64, cached_only: bool) -> Result<CommandId, Error> {
+        self.submit(Action::ListChanges(project, cached_only))
     }
 
     pub fn add_profile(&self, profile: store::ProfileFields) -> Result<CommandId, Error> {
@@ -217,6 +227,20 @@ impl State {
                 self.complete(request, result);
                 return;
             }
+            Action::RefreshGit(projects) => {
+                let now = Instant::now();
+                for id in projects {
+                    if self.projects.iter().any(|p| p.id == id) {
+                        self.git_changes.request(id, None, now);
+                    }
+                }
+                self.complete(request, Ok(Outcome::Done));
+                return;
+            }
+            Action::ListChanges(project, cached_only) => {
+                self.list_changes(request, project, cached_only);
+                return;
+            }
             action => self.apply(action),
         };
         self.complete_user(request, result);
@@ -327,6 +351,8 @@ impl State {
                 self.record_foreground(at);
             }
             Action::AddProject(_)
+            | Action::RefreshGit(_)
+            | Action::ListChanges(..)
             | Action::CreateSession(..)
             | Action::RestartDaemon { .. }
             | Action::Focus(..)
@@ -350,6 +376,9 @@ impl State {
         }
         self.store.delete_project(id)?;
         self.projects.retain(|p| p.id != id);
+        for request in self.git_changes.remove(id) {
+            self.complete(request, Err(Error::NotFound));
+        }
         self.sessions.retain(|s| {
             if s.row.project_id != id {
                 return true;
@@ -371,6 +400,7 @@ impl State {
 
     pub(super) fn start_git(&mut self) {
         while self.git_thread.is_none()
+            && self.git_changes.has_slot(false)
             && let Some((job, path)) = self.git_pending.pop_front()
         {
             let home = self.home.clone();

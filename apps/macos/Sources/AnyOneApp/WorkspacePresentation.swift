@@ -246,6 +246,7 @@ struct WorkspaceSidebarContent: Equatable {
     let id: Int64
     let name: String
     let collapsed: Bool
+    let git: WorkspaceGitSummary
     let sessions: [Row]
   }
 
@@ -280,6 +281,7 @@ struct WorkspaceSidebarContent: Equatable {
     groups = (snapshot?.projects ?? []).map { project in
       Group(
         id: project.id, name: project.name, collapsed: collapsed.contains(project.id),
+        git: project.git,
         sessions: (rows[project.id] ?? []).map { session in
           Row(
             id: session.id, title: WorkspacePresentation.title(session), agent: session.agentKind,

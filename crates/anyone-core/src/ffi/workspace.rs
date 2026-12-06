@@ -1,7 +1,7 @@
 use super::*;
-use crate::env;
+use crate::{env, git};
 use anyoned::protocol::Uuid;
-use std::{cell::Cell, ffi::c_void, path::PathBuf, ptr};
+use std::{cell::Cell, ffi::c_void, os::unix::ffi::OsStrExt, path::PathBuf, ptr};
 
 impl From<state::Error> for AnyoneStatus {
     fn from(error: state::Error) -> Self {
@@ -94,6 +94,54 @@ fn optional(value: Option<&str>) -> AnyoneText {
     )
 }
 
+fn array<T>(items: &[T]) -> *const T {
+    if items.is_empty() {
+        ptr::null()
+    } else {
+        items.as_ptr()
+    }
+}
+
+impl From<git::ChangeKind> for AnyoneGitChangeKind {
+    fn from(value: git::ChangeKind) -> Self {
+        use git::ChangeKind::*;
+        match value {
+            Added => Self::AnyoneGitAdded,
+            Copied => Self::AnyoneGitCopied,
+            Deleted => Self::AnyoneGitDeleted,
+            Modified => Self::AnyoneGitModified,
+            Renamed => Self::AnyoneGitRenamed,
+            Conflicted => Self::AnyoneGitConflicted,
+            Untracked => Self::AnyoneGitUntracked,
+        }
+    }
+}
+
+fn with_changes(summary: &git::GitSummary, emit: impl FnOnce(&AnyoneGitChangeList)) {
+    let files: Vec<_> = summary
+        .files
+        .iter()
+        .map(|file| {
+            let path = file.path.as_os_str().as_bytes();
+            let (lines_added, lines_removed) = file.lines.unwrap_or_default();
+            AnyoneGitChange {
+                path: path.as_ptr(),
+                path_len: path.len(),
+                kind: file.kind.into(),
+                lines_added,
+                lines_removed,
+                binary: file.lines.is_none(),
+                available: file.available,
+            }
+        })
+        .collect();
+    emit(&AnyoneGitChangeList {
+        files: array(&files),
+        file_count: files.len(),
+        total_count: summary.changed_files,
+    });
+}
+
 fn subcall_snapshot(call: &state::SubcallSnapshot) -> AnyoneSubcallSnapshot {
     use state::{StdinKind, SubcallWarning};
     let (warning, line) = match &call.warning {
@@ -157,10 +205,34 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
     let projects = snapshot
         .projects
         .iter()
-        .map(|p| AnyoneProjectSnapshot {
-            id: p.id,
-            name: AnyoneText::borrowed(&p.fields.name),
-            root: AnyoneText::borrowed(&p.fields.root_path),
+        .map(|p| {
+            use state::ProjectGitSnapshot::*;
+            let (git_state, branch, changed_files, lines_added, lines_removed) = match &p.git {
+                Unknown => (AnyoneGitState::AnyoneGitUnknown, None, 0, 0, 0),
+                NotRepository => (AnyoneGitState::AnyoneGitNotRepository, None, 0, 0, 0),
+                Ready {
+                    branch,
+                    changed_files,
+                    lines_added,
+                    lines_removed,
+                } => (
+                    AnyoneGitState::AnyoneGitReady,
+                    Some(branch.as_str()),
+                    *changed_files,
+                    *lines_added,
+                    *lines_removed,
+                ),
+            };
+            AnyoneProjectSnapshot {
+                id: p.id,
+                name: AnyoneText::borrowed(&p.fields.name),
+                root: AnyoneText::borrowed(&p.fields.root_path),
+                branch: optional(branch),
+                git_state,
+                changed_files,
+                lines_added,
+                lines_removed,
+            }
         })
         .collect::<Vec<_>>();
     let profiles = snapshot
@@ -238,13 +310,6 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
             observed_at_ms: quota.observed_at_ms,
         })
         .collect::<Vec<_>>();
-    fn array<T>(items: &[T]) -> *const T {
-        if items.is_empty() {
-            ptr::null()
-        } else {
-            items.as_ptr()
-        }
-    }
     emit(&AnyoneWorkspaceSnapshot {
         projects: array(&projects),
         project_count: projects.len(),
@@ -304,6 +369,7 @@ impl ForeignCallback {
             notification_body: optional(None),
             subcall_log: ptr::null(),
             error_detail: optional(None),
+            changes: ptr::null(),
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -360,6 +426,22 @@ impl ForeignCallback {
                         return;
                     }
                     Err(error) => event.status = error.into(),
+                }
+            }
+            state::Event::Changes {
+                request,
+                project,
+                summary,
+            } => {
+                event.kind = AnyoneWorkspaceCommand;
+                event.request = request;
+                event.outcome = AnyoneWorkspaceChanges;
+                event.row_id = project;
+                if let Some(summary) = summary {
+                    return with_changes(summary, |changes| {
+                        event.changes = changes;
+                        send(&event);
+                    });
                 }
             }
             state::Event::Warning(error) => {

@@ -86,6 +86,19 @@ struct UISnapshot: Sendable {
     else {
       throw Failure.window
     }
+    let changes = Self.exampleChanges
+    let gitExample = Self.example(
+      at: now,
+      git: .init(
+        state: AnyoneGitReady.rawValue, branch: "main", changedFiles: changes.total,
+        added: changes.files.reduce(0) { $0 + $1.added },
+        removed: changes.files.reduce(0) { $0 + $1.removed }))
+    main.showSnapshot(
+      gitExample, selected: gitExample.focused, collapsed: [3], now: now,
+      preview: SnapshotTerminal(image: terminal))
+    guard let changesPNG = main.snapshotChangesPNG(project: 1, list: changes) else {
+      throw Failure.window
+    }
     let written = await onUtility {
       do {
         try mainPNG.write(to: output, options: .atomic)
@@ -94,6 +107,7 @@ struct UISnapshot: Sendable {
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
         try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
         try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
+        try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
         return true
       } catch {
         return false
@@ -126,10 +140,37 @@ struct UISnapshot: Sendable {
     \u{1b}[38;5;111m›\u{1b}[0m \u{1b}[?25l
     """.replacingOccurrences(of: "\n", with: "\r\n").utf8)
 
-  private static func example(at now: Date, mixed: Bool = false) -> WorkspaceSnapshot {
+  private static var exampleChanges: WorkspaceGitChanges {
+    let files: [WorkspaceGitChanges.File] = [
+      .init(
+        path: Array("src/workspace/presenter.rs".utf8), kind: AnyoneGitAdded.rawValue,
+        added: 124, removed: 0),
+      .init(
+        path: Array("src/legacy_status.rs".utf8), kind: AnyoneGitDeleted.rawValue,
+        added: 0, removed: 76, available: false),
+      .init(
+        path: Array("crates/anyone-core/src/workspace/project/session/terminal_activity.rs".utf8),
+        kind: AnyoneGitModified.rawValue, added: 57, removed: 18),
+      .init(
+        path: Array("docs/session states.md".utf8), kind: AnyoneGitRenamed.rawValue,
+        added: 3, removed: 1),
+      .init(
+        path: Array("notes/review.txt".utf8), kind: AnyoneGitUntracked.rawValue,
+        added: 0, removed: 0),
+    ]
+    return WorkspaceGitChanges(files: files, total: files.count)
+  }
+
+  private static func example(
+    at now: Date, mixed: Bool = false,
+    git: WorkspaceGitSummary = .init(
+      state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
+  ) -> WorkspaceSnapshot {
     let projects: [WorkspaceSnapshot.Project] = [
-      .init(id: 1, name: "one-rust", root: "/projects/one-rust"),
-      .init(id: 2, name: "js-motion", root: "/projects/js-motion"),
+      .init(id: 1, name: "one-rust", root: "/projects/one-rust", git: git),
+      .init(
+        id: 2, name: "js-motion", root: "/projects/js-motion",
+        git: .init(state: AnyoneGitReady.rawValue, branch: "feature/sidebar-keyboard-navigation")),
       .init(id: 3, name: "rust-tui", root: "/projects/rust-tui"),
     ]
     func session(
