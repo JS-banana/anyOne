@@ -43,7 +43,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let systemMetricsView = WorkspaceSystemMetricsView()
   var titleContent: WorkspaceTitleBarContent { titleBar.rootView.content }
   var displayedSystemMetrics: WorkspaceSnapshot.SystemMetrics { systemMetricsView.metrics }
-  private var titleDetail: WorkspaceTitleBarContent.Detail?
+  private(set) var titleDetail: WorkspaceTitleBarContent.Detail?
   private var countdownTimer: Timer?
   private var mainWindowVisible = false
   private var snapshotTitleNow: Date?
@@ -227,14 +227,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func scheduleCountdown(now: Date = Date()) {
-    guard workspace != nil, mainWindowVisible, titleDetail == .full,
-      let reset = titleContent.session?.nextReset, reset > now
+    guard snapshotTitleNow == nil, mainWindowVisible, let titleDetail,
+      let reset = titleContent.session?.nextReset(for: titleDetail)
     else {
       countdownTimer?.invalidate()
       countdownTimer = nil
       return
     }
-    let refresh = WorkspaceTitleBarContent.nextCountdownRefresh(now: now, nextReset: reset)
+    let refresh =
+      titleDetail == .full
+      ? WorkspaceTitleBarContent.nextCountdownRefresh(now: now, nextReset: reset) : reset
     if countdownTimer?.fireDate == refresh { return }
     countdownTimer?.invalidate()
     let timer = Timer(fire: refresh, interval: 0, repeats: false) { [weak self] _ in

@@ -148,7 +148,7 @@ struct WorkspaceTitleBarTests {
     #expect(expired.accessibilityLabel(showCountdown: true) == "5 小时用量未知")
     #expect(weekly.percentText == "21%")
     #expect(weekly.countdown == nil)
-    #expect(title.nextReset == nil)
+    #expect(title.nextReset(for: .full) == nil)
 
     selected.usage.quotaAccountID = 0
     #expect(Content(session: selected, quotas: quotas, now: now).session?.segments == [])
@@ -315,5 +315,68 @@ struct WorkspaceTitleBarTests {
     await withCheckedContinuation { done in
       DispatchQueue.main.async { done.resume() }
     }
+  }
+
+  @Test(arguments: [900.0, 720.0])
+  func quotaExpiresWithoutANewSnapshot(width: Double) async throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: width, height: 440)
+    let native = VisibleWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let window = MainWindow(size: frame.size, nativeWindow: native)
+    defer { window.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
+
+    let selected = populatedSession
+    let clock = Date()
+    let reset = clock.addingTimeInterval(2)
+    let limits: [WorkspaceSnapshot.Quota] = [
+      .init(
+        agentKind: "claude", accountID: 7, window: "5h", usedPercent: 23, resetsAt: reset,
+        observedAt: clock),
+      .init(
+        agentKind: "claude", accountID: 7, window: "7d", usedPercent: 45,
+        resetsAt: clock.addingTimeInterval(406_800), observedAt: clock),
+    ]
+    let snapshot = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [selected], runningCount: 0,
+      preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil,
+      quotas: limits, system: system)
+    window.updateWorkspace(snapshot)
+    window.selectSession(selected.id)
+    window.updateWindowVisibility()
+    try #require(window.snapshotPNG() != nil)
+    #expect(window.titleDetail == (width == 900 ? .compact : .minimal))
+    #expect(fiveHourText(window.titleContent) == "23%")
+
+    let waitUntil = reset.addingTimeInterval(1)
+    while fiveHourText(window.titleContent) == "23%", Date() < waitUntil {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(fiveHourText(window.titleContent) == "—")
+    #expect(window.snapshotValue == snapshot)
+  }
+
+  @Test func minimalLayoutSchedulesOnlyItsVisibleQuota() throws {
+    let selected = populatedSession
+    let title = try #require(
+      Content(
+        session: selected, quotas: [quota("7d", 91, remaining: 10), quota("5h", 4, remaining: 20)],
+        now: now
+      ).session)
+    #expect(title.nextReset(for: .full) == now.addingTimeInterval(10))
+    #expect(title.nextReset(for: .compact) == now.addingTimeInterval(10))
+    #expect(title.nextReset(for: .minimal) == now.addingTimeInterval(20))
+  }
+
+  private func fiveHourText(_ content: Content) -> String? {
+    guard let first = content.session?.segments.first, case .quota(let quota) = first,
+      quota.window == .fiveHours
+    else { return nil }
+    return quota.percentText
+  }
+
+  private final class VisibleWindow: WorkspaceWindow {
+    override var isVisible: Bool { true }
+    override var occlusionState: NSWindow.OcclusionState { .visible }
   }
 }

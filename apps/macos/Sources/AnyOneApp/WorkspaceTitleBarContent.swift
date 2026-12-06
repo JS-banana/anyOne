@@ -126,8 +126,8 @@ struct WorkspaceTitleBarContent: Equatable {
       }
     }
 
-    var nextReset: Date? {
-      segments.compactMap { segment in
+    func nextReset(for detail: Detail) -> Date? {
+      segments(for: detail).compactMap { segment in
         if case .quota(let quota) = segment { return quota.resetsAt }
         return nil
       }.min()
