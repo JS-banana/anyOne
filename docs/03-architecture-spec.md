@@ -45,7 +45,7 @@ anyoned ── 薄 PTY 宿主（Rust）
   - **关闭**：`close` 之后，进程组清空时，如果挂接方没有落后，先把剩余输出和 `exit` 发给它，再发 `detached` 并删除会话；为此最多保留 1 秒，超时或挂接方落后就直接删除。关闭中的会话拒绝新的挂接（`NotRunning`），但 `list` 仍列出它。
 - **守护进程的生命周期与安全**：
   - **停服原则**：守护进程是所有 Agent 的宿主，它退出或 panic 就等于所有会话中断。只有显式 `shutdown`、SIGTERM、空闲超时可以停服；端点故障（`accept` 出错、socket 自愈失败、日志写失败、kqueue 报错）只记日志、退避重试，不能停服或关闭会话；生产代码不对运行时状态做 `unwrap`（M2-a1 审计）。
-  - App 连不上时，以脱离会话的方式拉起 `anyoned`。没有存活会话、也没有客户端满 10 分钟后，它自行退出。协议号不一致时：没有存活会话就 `shutdown` 后换新版本；有就报告不兼容，继续使用旧版本，直到会话结束。
+  - App 连不上时，以脱离会话的方式拉起 `anyoned`。打包后的守护进程是后台辅助 App `Contents/Helpers/anyoned.app`（`LSBackgroundOnly`），核心用 `/usr/bin/open -g -j -n --env ANYONE_HOME=… --stdout/--stderr <run/anyoned.start.log>` 交给 LaunchServices 启动，不作为 App 的子进程（M3-v，05 D-26）。原因（2026-12-06 主控实测）：App 拉起的子进程（`POSIX_SPAWN_SETSID`、二次 fork、`launchctl submit`、放弃“负责进程”都一样）存活时，LaunchServices 在 App 退出后仍把 App 登记为运行中，Dock 指示灯不灭；用户对它“强制退出”会连带结束守护进程（收到 SIGTERM）和全部 Agent。经 `open` 启动的辅助 App 有自己的登记，App 退出即注销。开发与测试时不在 `.app` 内的 `anyoned` 仍直接 `posix_spawn`。没有存活会话、也没有客户端满 10 分钟后，它自行退出。协议号不一致时：没有存活会话就 `shutdown` 后换新版本；有就报告不兼容，继续使用旧版本，直到会话结束。
   - `run/anyoned.lock` 全程用 `flock` 持有，任何退出路径都不删除它（删了会让新实例在新 inode 上拿到锁，出现两个守护进程）；运行中 socket 文件被删时，用 kqueue 监视 `run/` 目录发现后重新 bind。
   - **不修改 `umask`**：它会被拉起的子进程继承，让用户 Agent 新建的文件都变成 0600。权限靠 0700 的 `run/` 目录加上 bind 后把 socket 改成 0600 来保证。
   - 服务循环是 lib 里的普通函数，不碰 stdio、信号掩码，也不调用 `exit`；这些只在 bin 的 `main` 里做（SIGTERM 经 kqueue `EVFILT_SIGNAL` 接收）。停止时所有会话并发升级关闭，最坏约 4 秒。
@@ -295,12 +295,12 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 ## 7. 跨 Agent 调用观察（M3，只看不管）
 
 - **进程形态**（2026-12-05 主控实测）：claude 的 Bash 工具命令是 claude 根进程的直接子进程（自成进程组、没有控制终端），codex 的工具进程同理（§4.3）；Agent 派出的一次性调用就在会话根进程的后代里。例如用户派活脚本里的 `printf … | codex exec … -o <结果> - > <日志> 2>&1 &`，祖先链是会话根 claude → zsh（Bash 工具）→ bash（脚本）→ bash（管道子 shell）→ codex；fd0 是管道，fd1、fd2 是日志文件。codex 的 Node 包装会 `execve` 成原生二进制，argv 仍是 `codex exec …`，它自己还会派生 `codex-code-mode-host`、`node_repl` 等辅助进程；pi 的入口是 sh 启动脚本，最终 exec 成 `node …/pi -p …`；claude 的可执行文件名是版本号（argv[0] 通常是 `claude`）。
-- **识别**：在 `state` 线程上扫描（不新建常驻线程）。只在有 Agent 会话处于运行中或等你处理、或者还有存活的子调用时每秒一次，另在状态切换、启动对账和后台挂接后各补扫一次；其余时候不扫，保证全部空闲时 CPU 为 0。一次扫描用 `proc_listallpids` 建一次进程表，从指纹（pid + 启动时间）一致的会话根进程向下找严格的后代，只对后代读 argv（`KERN_PROCARGS2`）。argv 先跳过解释器（`node`、`bun`、`sh`、`bash`、`zsh`、`env`），再按程序名认：`codex` 的第一个位置参数是 `exec` 或其别名 `e`；`claude`、`agy`、`pi` 带 `-p`/`--print`。**只认最外层**：子调用内部的进程不再单独计数。从 argv 解析模型（`-m`/`--model`）、档位（codex `-c model_reasoning_effort`、claude 与 agy `--effort`、pi `--thinking`）、工作目录（codex `-C`，否则进程 cwd）和结果文件（codex `-o`）。父进程退出后被 launchd 收养的子调用按 pid + 启动时间续命；新出现的孤儿候选，靠它继承的 `ANYONE_SESSION_ID` 归属回原会话。
+- **识别**：在 `state` 线程上扫描（不新建常驻线程）。只在有 Agent 会话处于运行中或等你处理、或者还有存活的子调用时每秒一次，另在状态切换、启动对账和后台挂接后各补扫一次；其余时候不扫，保证全部空闲时 CPU 为 0。一次扫描用 `proc_listallpids` 建一次进程表，从指纹（pid + 启动时间）一致的会话根进程向下找严格的后代，只对后代读 argv（`KERN_PROCARGS2`）。argv 先跳过解释器（`node`、`bun`、`sh`、`bash`、`zsh`、`env`），再按程序名认：`codex` 的第一个位置参数是 `exec` 或其别名 `e`；`claude`、`agy`、`pi` 带 `-p`/`--print`。**只认最外层**：子调用内部的进程不再单独计数。从 argv 解析模型（`-m`/`--model`）、档位（codex `-c model_reasoning_effort`、claude 与 agy `--effort`、pi `--thinking`）、工作目录（codex `-C`，否则进程 cwd）和结果文件（codex `-o`）。父进程退出后被 launchd 收养的子调用按 pid + 启动时间续命；新出现的孤儿候选，靠它继承的 `ANYONE_SESSION_ID` 归属回原会话。 **标题被改写的进程**：pi 1.8.0 设置 `process.title`，Node 在 macOS 上会覆盖整个 argv 区，`KERN_PROCARGS2` 只剩 `["pi", "", …]`（2026-12-06 主控实测）；第一个参数能认出是哪家、其余参数全空时，改看 fd 1：不是终端就按一次性调用计，模型与档位未知（M3-b-fix1）。
 - **展示**：在父会话下显示紧凑的摘要行，例如 `↳ 2 个子调用运行中（codex · sol 4m，pi · sol 1m）`，包含模型、cwd、时长、CPU、存活状态。点开后，以只读抽屉的形式尾随它的输出（fd1、fd2 重定向到的普通文件，或 `-o` 指定的结果文件）：先给末尾 ≤ 64KB，之后每秒追加，去掉转义序列。结束的子调用保留 10 分钟；每个会话最多 8 条；不入库，App 重启后运行中的靠扫描重新发现。
 - **告警**（对应手册里踩过的坑）：
   - **疑似在等 stdin**：运行满 45 秒，fd0 是**写端仍开着**的管道，最近 45 秒输出文件没有增长、CPU 增量 < 0.2 秒。写端是否关闭用 `proc_pidfdinfo(PROC_PIDFDPIPEINFO)` 判断：实测写端关闭后 `pipe_status` 带 `0x80`、`pipe_peerhandle` 为 0。`printf … |` 这类早已写完的管道不会误报；
   - 日志里出现 `usage limit`、`not supported`、`unauthorized`、`not logged in` → 标红，并显示命中的那一行（按 `(inode, offset)` 增量读取）；
-  - 以进程退出作为完成的依据，不看输出文件是否非空；拿不到非子进程的退出码（`NOTE_EXITSTATUS` 只对子进程有效），所以只显示"已结束"。结束时结果文件不存在或为空，提示"结束但没有最终输出"。
+  - 以进程退出作为完成的依据，不看输出文件是否非空；拿不到非子进程的退出码（`NOTE_EXITSTATUS` 只对子进程有效），所以只显示"已结束"。结束时结果文件（codex 有 `-o` 时是该文件，否则与其他三家一样是 stdout）不存在或为空，提示"结束但没有最终输出"。
 - **不做**：不在左栏为这类调用加会话行；不自动 kill（手动结束按钮见 04 推迟清单）；不改写命令；不建 worktree。argv 和 env 只在内存里解析出上面的字段，不记日志、不入库（agy 的 `-p` 后面就是提示词正文）。
 
 ---
