@@ -52,6 +52,18 @@ struct WorkspaceGitChanges: Equatable, Sendable {
       }
     }
 
+    private var isUntracked: Bool { kind == AnyoneGitUntracked.rawValue }
+
+    var lineCountPlaceholder: String? {
+      if isUntracked { return "—" }
+      return binary ? "–" : nil
+    }
+
+    var accessibilityLineCounts: String {
+      if isUntracked { return "未统计行数" }
+      return binary ? "二进制文件" : "增加 \(added) 行，删除 \(removed) 行"
+    }
+
     func url(in root: String) -> URL {
       let base = URL(fileURLWithPath: root, isDirectory: true)
       let terminated = (path + [0]).map { CChar(bitPattern: $0) }

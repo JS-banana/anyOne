@@ -188,8 +188,8 @@ struct WorkspaceChangesView: View {
           .lineLimit(1)
           .truncationMode(.middle)
           .frame(maxWidth: .infinity, alignment: .leading)
-        if file.binary {
-          Text("–").foregroundStyle(.secondary)
+        if let placeholder = file.lineCountPlaceholder {
+          Text(placeholder).foregroundStyle(.secondary)
         } else {
           GitLineCounts(added: file.added, removed: file.removed)
         }
@@ -203,8 +203,8 @@ struct WorkspaceChangesView: View {
     .buttonStyle(.plain)
     .disabled(!file.available)
     .help(file.displayPath)
-    .accessibilityLabel("\(file.status.accessibility)，\(file.displayPath)")
-    .accessibilityValue(file.binary ? "二进制文件" : "增加 \(file.added) 行，删除 \(file.removed) 行")
+    .accessibilityLabel("\(file.displayPath)，\(file.status.accessibility)")
+    .accessibilityValue(file.accessibilityLineCounts)
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
 }

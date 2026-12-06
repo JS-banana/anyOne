@@ -632,10 +632,13 @@ extension MainWindow {
         self.window.makeFirstResponder(terminal)
       }
     }
-    changes.state.onOpen = { [weak changes] file in
+    changes.state.onOpen = { [weak self, weak changes] file in
       changes?.close()
-      DispatchQueue.global(qos: .utility).async {
-        NSWorkspace.shared.open(file.url(in: project.root))
+      Task { [weak self] in
+        let opened = await onUtility { NSWorkspace.shared.open(file.url(in: project.root)) }
+        if !opened {
+          self?.showCommandError("无法打开文件", "\(project.name) · \(file.displayPath)")
+        }
       }
     }
 

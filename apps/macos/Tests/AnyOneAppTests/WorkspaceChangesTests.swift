@@ -106,6 +106,20 @@ struct WorkspaceChangesTests {
     #expect(removed.redComponent > removed.greenComponent)
   }
 
+  @Test func untrackedAndBinaryFilesHaveDistinctLineCountPlaceholdersAndSpeech() {
+    let untracked = file("untracked.swift", AnyoneGitUntracked.rawValue)
+    let binary = WorkspaceGitChanges.File(
+      path: Array("tracked.png".utf8), kind: AnyoneGitModified.rawValue, added: 0, removed: 0,
+      binary: true)
+    let tracked = file("tracked.swift", AnyoneGitModified.rawValue)
+
+    #expect(untracked.lineCountPlaceholder == "—")
+    #expect("\(untracked.status.accessibility)，\(untracked.accessibilityLineCounts)" == "未跟踪，未统计行数")
+    #expect(binary.lineCountPlaceholder == "–" && binary.accessibilityLineCounts == "二进制文件")
+    #expect(
+      tracked.lineCountPlaceholder == nil && tracked.accessibilityLineCounts == "增加 1 行，删除 2 行")
+  }
+
   private func file(_ path: String, _ kind: UInt32, available: Bool = true)
     -> WorkspaceGitChanges.File
   {
