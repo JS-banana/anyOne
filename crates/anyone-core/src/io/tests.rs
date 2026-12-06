@@ -626,9 +626,8 @@ fn killed_daemon_disconnects_both_screens_and_next_spawn_restarts() {
     let mut ready = ids.map(|_| rx.recv_timeout(Duration::from_secs(3)).unwrap());
     ready.sort_unstable_by_key(|summary| summary.0);
     assert_eq!(ready, ids.map(|id| (id, "ready".into(), None, false)));
-    let old = daemon.pid();
-    // SAFETY: the pid came from the daemon launched in our private test home.
-    assert_eq!(unsafe { libc::kill(old, libc::SIGKILL) }, 0);
+    let old = daemon.process();
+    old.signal(libc::SIGKILL).unwrap();
     let mut exits = [0; 2];
     for id in &mut exits {
         let (actual, _, exit, failed) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -641,7 +640,54 @@ fn killed_daemon_disconnects_both_screens_and_next_spawn_restarts() {
     exits.sort_unstable();
     assert_eq!(exits, ids);
     let new = spawn();
-    assert_ne!(daemon.pid(), old);
+    assert_ne!(daemon.pid(), old.pid);
     assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap().0, new);
     rt.close(new).unwrap();
+}
+
+#[test]
+fn suspend_retries_missing_identity_on_the_original_connection() {
+    let daemon = RealDaemon::new();
+    let rt = daemon.runtime(Box::new(|_, _| {}));
+    rt.spawn(Spawn {
+        argv: vec!["/bin/sleep".into(), "600".into()],
+        cwd: daemon.home().into(),
+        size: SIZE,
+    })
+    .unwrap();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (send, received) = mpsc::channel();
+    let mut driver = Driver::new(
+        &shared,
+        Some("/usr/bin/true".into()),
+        Some(daemon.home().into()),
+        Some(Box::new(move |event| {
+            if let RemoteEvent::DaemonRestartReady(result) = event {
+                send.send(result).unwrap();
+            }
+        })),
+    );
+    assert!(driver.connect(daemon.home(), false).unwrap());
+    let (generation, peer) = driver.outdated_daemon.as_mut().unwrap();
+    let (generation, pid) = (*generation, peer.pid);
+    let expected = peer.process.unwrap();
+    // Emulate an unavailable fingerprint during hello, first with a peer
+    // whose claimed PID still cannot be verified and then with a matching PID.
+    peer.pid = 1;
+    peer.process = None;
+    driver.suspend_daemon(generation, &|_, _| {});
+    assert_eq!(
+        received.recv().unwrap(),
+        Err(Error::DaemonProcessUnavailable)
+    );
+    assert!(driver.socket.is_some());
+
+    driver.outdated_daemon.as_mut().unwrap().1.pid = pid;
+    driver.suspend_daemon(generation, &|_, _| {});
+    assert_eq!(received.recv().unwrap(), Ok(Some(expected)));
+    assert!(driver.socket.is_none());
 }

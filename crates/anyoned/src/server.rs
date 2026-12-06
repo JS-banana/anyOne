@@ -94,6 +94,7 @@ pub fn run(config: Config<'_>, stop: Option<&Stop>) -> io::Result<()> {
 /// A bound endpoint that has not yet started serving clients.
 pub struct Server {
     queue: Arc<Queue>,
+    version: String,
     idle_timeout: Duration,
     close_grace: Duration,
     ring_capacity: usize,
@@ -139,6 +140,7 @@ impl Server {
         let endpoint = Endpoint::open(config.home, &queue)?;
         Ok(Self {
             queue,
+            version: crate::executable_version(std::env::current_exe().ok().as_deref()),
             endpoint,
             idle_timeout: config.idle_timeout,
             close_grace: config.close_grace,
@@ -631,7 +633,7 @@ impl Server {
                 Ok(Some(Message::Hello {
                     request_id,
                     protocol: protocol::VERSION,
-                    daemon_version: env!("CARGO_PKG_VERSION").into(),
+                    daemon_version: self.version.clone(),
                     pid: std::process::id() as i32,
                     alive_sessions,
                 }))

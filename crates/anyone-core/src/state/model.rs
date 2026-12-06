@@ -122,6 +122,7 @@ pub(super) struct State {
     pub git_thread: Option<(GitJob, JoinHandle<()>)>,
     pub git_pending: VecDeque<(GitJob, PathBuf)>,
     pub inventory: Inventory,
+    pub daemon_restart: Option<daemon_update::DaemonRestart>,
     pub attachments: attach::Attachments,
     pub recovery: Option<recovery::Recovery>,
     pub subcalls: subcalls::Observer,
@@ -177,6 +178,7 @@ impl State {
             git_thread: None,
             git_pending: VecDeque::new(),
             inventory: Inventory::default(),
+            daemon_restart: None,
             attachments: attach::Attachments::default(),
             recovery: None,
             subcalls: subcalls::Observer::default(),
@@ -230,6 +232,12 @@ impl State {
         self.hydration.is_some()
     }
 
+    pub(super) fn reject_pending_launches_for_update(&mut self) {
+        for (request, uuid) in std::mem::take(&mut self.awaiting_hydration) {
+            self.reject_launch_for_update(request, uuid);
+        }
+    }
+
     pub(super) fn run(&mut self, hydrate: Option<Box<Hydrate>>) {
         if let Some(hydrate) = hydrate {
             self.start_hydration(hydrate);
@@ -238,24 +246,27 @@ impl State {
         let mut deferred = VecDeque::new();
         while !self.mailbox.is_stopped() {
             // Honor selections received during List before filling an idle slot.
-            let allow_attach = !self.attachments.has_work()
-                || !(deferred.iter().any(Message::is_focus) || self.mailbox.has_pending_focus());
+            self.tick_daemon_restart(Instant::now());
+            let allow_attach = self.daemon_restart.is_none()
+                && (!self.attachments.has_work()
+                    || !(deferred.iter().any(Message::is_focus)
+                        || self.mailbox.has_pending_focus()));
             self.tick_attach(allow_attach);
-            if !self.inventory.listing
+            if !self.listing()
                 && self
                     .auth_deadline()
                     .is_some_and(|due| Instant::now() >= due)
             {
                 self.tick_auth();
             }
-            if !self.inventory.listing
+            if !self.listing()
                 && self
                     .recovery_deadline()
                     .is_some_and(|due| Instant::now() >= due)
             {
                 self.tick_recovery();
             }
-            if !self.inventory.listing
+            if !self.listing()
                 && self
                     .vendor_deadline()
                     .is_some_and(|due| Instant::now() >= due)
@@ -263,9 +274,7 @@ impl State {
                 self.tick_vendor_lookup(Instant::now());
             }
             let now = Instant::now();
-            if !self.inventory.listing
-                && self.transcript_deadline(now).is_some_and(|due| due <= now)
-            {
+            if !self.listing() && self.transcript_deadline(now).is_some_and(|due| due <= now) {
                 self.tick_transcripts(now);
             }
             if self.subcall_deadline(now).is_some_and(|due| due <= now) {
@@ -278,8 +287,11 @@ impl State {
             {
                 self.push_snapshot();
             }
-            if !self.inventory.listing
-                && self.inventory.due.is_some_and(|due| Instant::now() >= due)
+            if self.daemon_restart.is_none()
+                && self
+                    .inventory
+                    .list_deadline()
+                    .is_some_and(|due| Instant::now() >= due)
             {
                 self.list_sessions();
             }
@@ -287,34 +299,29 @@ impl State {
                 .push
                 .deadline()
                 .into_iter()
-                .chain(self.inventory.due.filter(|_| !self.inventory.listing))
+                .chain(self.daemon_restart_deadline())
+                .chain(
+                    self.daemon_restart
+                        .is_none()
+                        .then(|| self.inventory.list_deadline())
+                        .flatten(),
+                )
                 .chain(self.attach_deadline(allow_attach))
                 .chain(self.subcall_deadline(Instant::now()))
                 .chain(
-                    (!self.inventory.listing)
+                    (!self.listing())
                         .then(|| self.transcript_deadline(Instant::now()))
                         .flatten(),
                 )
+                .chain((!self.listing()).then(|| self.auth_deadline()).flatten())
+                .chain((!self.listing()).then(|| self.vendor_deadline()).flatten())
                 .chain(
-                    (!self.inventory.listing)
-                        .then(|| self.auth_deadline())
-                        .flatten(),
-                )
-                .chain(
-                    (!self.inventory.listing)
-                        .then(|| self.vendor_deadline())
-                        .flatten(),
-                )
-                .chain(
-                    (!self.inventory.listing)
+                    (!self.listing())
                         .then(|| self.recovery_deadline())
                         .flatten(),
                 )
                 .min();
-            let message = match (!self.inventory.listing)
-                .then(|| deferred.pop_front())
-                .flatten()
-            {
+            let message = match (!self.listing()).then(|| deferred.pop_front()).flatten() {
                 Some(message) => message,
                 None => match self.mailbox.receive(deadline) {
                     Ok(Some(message)) => message,
@@ -322,9 +329,24 @@ impl State {
                     Err(_) => break,
                 },
             };
+            if self.daemon_restart.is_some() {
+                match message {
+                    Message::Command(request, ref action)
+                        if action.blocked_during_daemon_update() =>
+                    {
+                        self.complete(request, Err(Error::DaemonUpdating));
+                        continue;
+                    }
+                    Message::Launch(request, uuid) => {
+                        self.reject_launch_for_update(request, uuid);
+                        continue;
+                    }
+                    _ => (),
+                }
+            }
             // Don't apply commands/exits against a List snapshot taken before
             // those mutations. Forwarded IO events never wait for this barrier.
-            if self.inventory.listing
+            if self.listing()
                 && matches!(
                     message,
                     Message::Command(..)
@@ -354,6 +376,7 @@ impl State {
                     self.inventory.listing = false;
                     self.inventory.due = None;
                     self.inventory.known = false;
+                    self.finish_daemon_restart(Err(Error::Runtime(RuntimeError::System)));
                     self.warn(Error::Runtime(RuntimeError::System));
                 }
                 Message::Detached(id) => {
@@ -433,7 +456,6 @@ impl State {
         let newly_ended = !self.sessions[index].ended();
         self.lookup_vendor_on_exit(index);
         let s = &mut self.sessions[index];
-        s.pending_auth = None;
         let (code, signal) = match exit {
             Exit::Code(code) => (Some(code), None),
             Exit::Signal(signal) => (None, Some(signal)),
@@ -480,11 +502,15 @@ impl State {
             self.subcalls.request_scan();
             self.push.pending = true;
         }
+        s.pending_auth = None;
         if newly_ended {
             self.transcript_exit(index, Instant::now());
         }
         if self.sessions[index].row.closing {
             self.archive(index)?;
+        }
+        if newly_ended && self.inventory.daemon_outdated() {
+            self.schedule_list();
         }
         Ok(())
     }

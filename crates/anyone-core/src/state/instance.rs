@@ -7,7 +7,7 @@ use std::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(super) struct InstanceLock(File);
@@ -35,10 +35,11 @@ impl Drop for InstanceLock {
 }
 
 /// The file is never unlinked: old and new contenders must flock the same inode.
-pub(super) fn acquire(home: &Path) -> Result<InstanceLock, Error> {
+pub(super) fn acquire(home: &Path) -> Result<(InstanceLock, PathBuf), Error> {
     // SAFETY: no inputs and no memory preconditions.
     let uid = unsafe { libc::geteuid() };
-    let run = store::prepare_home(home, uid)?.join("run");
+    let home = store::prepare_home(home, uid)?;
+    let run = home.join("run");
     match DirBuilder::new().mode(0o700).create(&run) {
         Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
@@ -67,7 +68,7 @@ pub(super) fn acquire(home: &Path) -> Result<InstanceLock, Error> {
             if metadata.mode() & 0o7777 != 0o600 {
                 lock.0.set_permissions(Permissions::from_mode(0o600))?;
             }
-            return Ok(lock);
+            return Ok((lock, home));
         }
         let error = io::Error::last_os_error();
         match error.kind() {

@@ -333,7 +333,13 @@ fn rejected_spawn_after_daemon_replacement_still_reconciles() {
         reply(&mut conn, Wire::Ok { request_id });
         old.kill().unwrap();
         old.wait().unwrap();
-        let mut conn = accepted(compatible, protocol::VERSION, 0);
+        let mut conn = accepted_version(
+            compatible,
+            protocol::VERSION,
+            0,
+            std::process::id() as i32,
+            anyoned::executable_version(Some(Path::new("/usr/bin/true"))),
+        );
         let Request::Spawn { request_id, .. } = request(&mut conn).unwrap() else {
             panic!("expected Spawn")
         };

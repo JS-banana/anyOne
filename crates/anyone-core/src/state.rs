@@ -2,6 +2,7 @@
 
 mod attach;
 mod commands;
+mod daemon_update;
 mod instance;
 mod metadata;
 mod model;
@@ -54,6 +55,10 @@ pub enum Error {
     ProcessWatchUnavailable(Uuid),
     OldProcessRunning,
     OldProcessUnavailable,
+    DaemonUpdating,
+    DaemonRestartTimedOut,
+    DaemonAdoptionPending,
+    DaemonReconcile(String),
     RecoveryConfirmationRequired,
     Detached,
     SessionDisplaced(Uuid),
@@ -126,6 +131,7 @@ impl Message {
 struct Inbox {
     queue: VecDeque<Message>,
     stopped: bool,
+    daemon_updating: bool,
 }
 
 #[derive(Default)]
@@ -139,6 +145,11 @@ impl Mailbox {
         let mut inbox = self.inbox.lock().unwrap();
         if inbox.stopped {
             return Err(Error::Stopped);
+        }
+        if inbox.daemon_updating
+            && matches!(&message, Message::Command(_, action) if action.blocked_during_daemon_update())
+        {
+            return Err(Error::DaemonUpdating);
         }
         inbox.queue.push_back(message);
         self.ready.notify_one();
@@ -177,6 +188,10 @@ impl Mailbox {
 
     fn is_stopped(&self) -> bool {
         self.inbox.lock().unwrap().stopped
+    }
+
+    fn set_daemon_updating(&self, updating: bool) {
+        self.inbox.lock().unwrap().daemon_updating = updating;
     }
 
     fn stop(&self) {
@@ -228,7 +243,7 @@ impl Workspace {
             .spawn(move || {
                 let result = (|| {
                     io::utility_qos()?;
-                    let lock = instance::acquire(&home)?;
+                    let (lock, home) = instance::acquire(&home)?;
                     let (mut store, status) = store::Store::open_at(&home)?;
                     let model = store.load()?;
                     let inbox = Arc::clone(&worker);
@@ -258,9 +273,9 @@ impl Workspace {
                             let _ = remote.send(Message::Remote(event));
                         })),
                     )?;
-                    Ok((lock, store, status, model, Arc::new(runtime)))
+                    Ok((lock, home, store, status, model, Arc::new(runtime)))
                 })();
-                let (_lock, store, status, model, runtime) = match result {
+                let (_lock, home, store, status, model, runtime) = match result {
                     Ok(pair) => pair,
                     Err(error) => {
                         let _ = ready.send(Err(error));
