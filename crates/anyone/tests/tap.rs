@@ -176,3 +176,20 @@ fn disabled_recursive_or_missing_status_line_is_silent() {
         assert!(output.stdout.is_empty() && output.stderr.is_empty());
     }
 }
+
+#[test]
+fn agy_default_type_runs_wrapped_command_and_guard_stops_the_nested_tap() {
+    let tap = Fixture::new();
+    let wrapper = tap.0.join("wrapper.sh");
+    fs::write(&wrapper, format!(
+        "#!/bin/sh\nset -eu\ntest \"$ANYONE_TAP_ACTIVE\" = 1\nprintf '%s' '{{\"session_id\":\"nested\"}}' | '{}' tap agy --home \"$ANYONE_HOME\"\nprintf outer:\n/bin/cat\n",
+        env!("CARGO_BIN_EXE_anyone"),
+    )).unwrap();
+    tap.settings(json!({"command":format!("/bin/sh '{}'", wrapper.display())}));
+    let output = tap.run(br#"{"session_id":"outer"}"#, Some(ID));
+    assert!(output.status.success());
+    assert_eq!(output.stdout, br#"outer:{"session_id":"outer"}"#);
+    assert!(output.stderr.is_empty());
+    let delivery: Value = serde_json::from_slice(&fs::read(tap.delivery()).unwrap()).unwrap();
+    assert_eq!(delivery["session_id"], "outer");
+}

@@ -88,14 +88,11 @@ fn claude_settings_first_defined_wins_and_directory_falls_back() {
 }
 
 #[test]
-fn recursion_check_understands_shell_quoted_paths() {
-    assert!(super::is_tap("anyone tap agy --home /path"));
-    assert!(super::is_tap(
-        " exec '/an app'\"'\"'s/anyone' 'tap' claude --home /path"
-    ));
-    assert!(super::is_tap("/path\\ with\\ spaces/anyone tap"));
-    assert!(!super::is_tap("echo anyone tap"));
-    assert!(!super::is_tap("anyone tapdance"));
+fn direct_tap_without_a_wrapper_is_silent() {
+    assert!(super::is_direct_tap("anyone tap agy --home /path"));
+    assert!(super::is_direct_tap("/path/anyone tap"));
+    assert!(!super::is_direct_tap("anyone tap; echo status"));
+    assert!(!super::is_direct_tap("echo anyone tap"));
 }
 
 #[test]

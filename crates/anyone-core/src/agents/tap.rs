@@ -1,8 +1,8 @@
 use super::{
     AgentKind, data_directory,
-    settings::{MANAGED_CLAUDE, Settings},
+    settings::{MANAGED_CLAUDE, Settings, configured_command},
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -55,12 +55,19 @@ impl<'a> TapInvocation<'a> {
             );
             return;
         }
-        if extra_args
-            .iter()
-            .any(|arg| arg == "--settings" || arg.starts_with("--settings="))
+        if let Some(flag) = ["--settings", "--setting-sources"]
+            .into_iter()
+            .find(|flag| {
+                extra_args.iter().any(|argument| {
+                    argument.as_str() == *flag
+                        || argument
+                            .strip_prefix(flag)
+                            .is_some_and(|rest| rest.starts_with('='))
+                })
+            })
         {
             eprintln!(
-                "anyone: skipping statusLine injection because the launch profile supplies --settings"
+                "anyone: skipping statusLine injection because the launch profile supplies {flag}"
             );
             return;
         }
@@ -91,7 +98,22 @@ impl<'a> TapInvocation<'a> {
         } else {
             Settings::Agy { user_dir }
         };
-        let mut status = settings.status_line().unwrap_or_default();
+        let agy = kind == AgentKind::Agy;
+        let configured = settings.status_line(Some(1024 * 1024)).unwrap_or_default();
+        let mut status = Map::new();
+        for (key, value) in &configured {
+            let display = match (kind, key.as_str()) {
+                (_, "padding") | (AgentKind::Claude, "refreshInterval") => value.is_number(),
+                (AgentKind::Agy, "enabled" | "stack_with_default") => value.is_boolean(),
+                _ => false,
+            };
+            if display {
+                status.insert(key.clone(), value.clone());
+            }
+        }
+        if agy && configured_command(&configured, true).is_none() {
+            status.insert("stack_with_default".into(), Value::Bool(true));
+        }
         status.insert("type".into(), Value::from("command"));
         status.insert(
             "command".into(),

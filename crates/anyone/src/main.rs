@@ -5,9 +5,8 @@ mod settings;
 use payload::{Delivery, Fields, VERSION};
 use serde::Deserialize;
 use serde_json::Value;
-use settings::{MANAGED_CLAUDE, Settings};
+use settings::{MANAGED_CLAUDE, Settings, configured_command};
 use std::env;
-use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -15,6 +14,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_INPUT: usize = 1024 * 1024;
+const TAP_ACTIVE: &str = "ANYONE_TAP_ACTIVE";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -23,6 +23,9 @@ enum Kind {
 }
 
 fn main() -> ExitCode {
+    if env::var_os(TAP_ACTIVE).is_some() {
+        return ExitCode::SUCCESS;
+    }
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [tap, kind, flag, home] = args.as_slice() else {
         return ExitCode::from(2);
@@ -106,54 +109,31 @@ fn user_command(kind: Kind, json: Option<&Value>) -> Option<String> {
 }
 
 fn status_command(kind: Kind, settings: Settings<'_>) -> Option<String> {
-    let mut status = settings.status_line()?;
-    if status.get("type")?.as_str()? != "command"
-        || (kind == Kind::Agy && status.get("enabled").and_then(Value::as_bool) == Some(false))
-    {
+    let status = settings.status_line(None)?;
+    let agy = kind == Kind::Agy;
+    if agy && status.get("enabled").and_then(Value::as_bool) == Some(false) {
         return None;
     }
-    let Value::String(command) = status.remove("command")? else {
-        return None;
-    };
-    (!command.trim().is_empty() && !is_tap(&command)).then_some(command)
+    let command = configured_command(&status, agy)?;
+    (!is_direct_tap(command)).then(|| command.to_owned())
 }
 
-fn is_tap(command: &str) -> bool {
-    // Recognize a direct call including the adjacent quoted segments emitted by
-    // sh escaping. Leave interpretation of arbitrary shell scripts to /bin/sh.
-    fn word(input: &mut &str) -> Option<String> {
-        *input = input.trim_start();
-        let mut chars = input.char_indices();
-        let mut word = String::new();
-        let mut quote = None;
-        while let Some((index, ch)) = chars.next() {
-            match (quote, ch) {
-                (None, ch) if ch.is_whitespace() || ";|&<>()".contains(ch) => {
-                    *input = &input[index..];
-                    return Some(word);
-                }
-                (None, '\'' | '"') => quote = Some(ch),
-                (Some(open), ch) if open == ch => quote = None,
-                (None | Some('"'), '\\') => word.push(chars.next()?.1),
-                _ => word.push(ch),
-            }
-        }
-        *input = "";
-        quote.is_none().then_some(word)
-    }
-
-    let mut input = command;
-    let Some(mut executable) = word(&mut input) else {
+fn is_direct_tap(command: &str) -> bool {
+    // Treat a literal standalone tap as an absent command, even when it is not
+    // on PATH. Shell scripts and compound commands rely on the inherited guard.
+    let command = command.trim();
+    if command.contains([
+        ';', '|', '&', '<', '>', '(', ')', '\n', '\\', '"', '\'', '$', '`',
+    ]) {
         return false;
-    };
-    if matches!(executable.as_str(), "exec" | "command") {
-        let Some(next) = word(&mut input) else {
-            return false;
-        };
-        executable = next;
     }
-    Path::new(&executable).file_name() == Some(OsStr::new("anyone"))
-        && word(&mut input).as_deref() == Some("tap")
+    let words: Vec<_> = command.split_ascii_whitespace().collect();
+    match words.as_slice() {
+        [exe, "tap"] | [exe, "tap", "claude" | "agy", "--home", _] => Path::new(exe)
+            .file_name()
+            .is_some_and(|name| name == "anyone"),
+        _ => false,
+    }
 }
 
 fn forward(command: Option<&str>, bytes: &[u8], mut rest: impl Read) -> i32 {
@@ -163,6 +143,7 @@ fn forward(command: Option<&str>, bytes: &[u8], mut rest: impl Read) -> i32 {
     };
     let Ok(mut child) = Command::new("/bin/sh")
         .args(["-c", command])
+        .env(TAP_ACTIVE, "1")
         .stdin(Stdio::piped())
         .spawn()
     else {

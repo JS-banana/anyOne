@@ -134,12 +134,12 @@ fn status_line_is_injected_on_fresh_and_resumed_launches() {
     let cwd = root.join("project");
     fixture(
         &cwd.join(".claude/settings.local.json"),
-        r#"{"statusLine":{"type":"command","command":"old secret","padding":3,"refreshInterval":60}}"#,
+        r#"{"statusLine":{"type":"command","command":"old secret","padding":3,"refreshInterval":60,"extra":"private","enabled":false}}"#,
     );
     let agy_dir = root.join(".gemini/antigravity-cli");
     fixture(
         &agy_dir.join("settings.json"),
-        r#"{"statusLine":{"type":"command","command":"old secret","enabled":false,"stack_with_default":true}}"#,
+        r#"{"statusLine":{"command":"old secret","padding":2,"enabled":false,"stack_with_default":false,"refreshInterval":60,"extra":"private"}}"#,
     );
     let vars = || {
         vec![
@@ -197,6 +197,7 @@ fn status_line_is_injected_on_fresh_and_resumed_launches() {
             assert_eq!(value.as_object().unwrap().len(), 1);
             let line = &value["statusLine"];
             assert_eq!(line["type"], "command");
+            assert!(line.get("extra").is_none());
             let status_command = line["command"].as_str().unwrap();
             assert!(!status_command.contains("old secret"));
             let output = std::process::Command::new("/bin/sh")
@@ -214,16 +215,19 @@ fn status_line_is_injected_on_fresh_and_resumed_launches() {
             if kind == AgentKind::Claude {
                 assert_eq!(line["padding"], 3);
                 assert_eq!(line["refreshInterval"], 60);
+                assert!(line.get("enabled").is_none());
             } else {
+                assert_eq!(line["padding"], 2);
                 assert_eq!(line["enabled"], false);
-                assert_eq!(line["stack_with_default"], true);
+                assert_eq!(line["stack_with_default"], false);
+                assert!(line.get("refreshInterval").is_none());
             }
         }
     }
 }
 
 #[test]
-fn status_line_injection_skips_missing_tap_explicit_settings_and_unsupported_kind() {
+fn status_line_injection_skips_missing_tap_explicit_config_and_unsupported_kind() {
     let temp = temp();
     let root = temp.path();
     let executable = root.join("anyone");
@@ -243,26 +247,77 @@ fn status_line_injection_skips_missing_tap_explicit_settings_and_unsupported_kin
     fixture(&executable, b"");
     assert!(!build(&claude).contains(&"--settings".into()));
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
-    for args in [
-        r#"["--settings","custom.json"]"#,
-        r#"["--settings=custom.json"]"#,
-    ] {
-        claude.launch.extra_args_json = args.into();
-        assert_eq!(
-            build(&claude)
-                .iter()
-                .filter(|arg| arg.to_str().unwrap().starts_with("--settings"))
-                .count(),
-            1
-        );
-        assert!(
-            !build(&claude)
-                .iter()
-                .any(|arg| arg.to_str().unwrap().contains("statusLine"))
-        );
+    for flag in ["--settings", "--setting-sources"] {
+        for args in [
+            vec![flag.into(), "user".into()],
+            vec![format!("{flag}=user")],
+        ] {
+            claude.launch.extra_args_json = serde_json::to_string(&args).unwrap();
+            let argv = build(&claude);
+            assert!(argv.ends_with(&["--session-id".into(), UUID.into()]));
+            assert_eq!(
+                &argv[argv.len() - 2 - args.len()..argv.len() - 2],
+                args.into_iter().map(OsString::from).collect::<Vec<_>>()
+            );
+            assert!(
+                !argv
+                    .iter()
+                    .any(|arg| arg.to_str().unwrap().contains("statusLine"))
+            );
+        }
     }
     let pi = session(AgentKind::Pi, root);
     assert!(!build(&pi).contains(&"--settings".into()));
+}
+
+#[test]
+fn agy_injection_stacks_with_builtin_only_without_custom_command_and_limits_settings_size() {
+    let temp = temp();
+    let root = temp.path();
+    let executable = tap_executable(&root.join("anyoned"));
+    fixture(&executable, b"");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let settings = root.join(".gemini/antigravity-cli/settings.json");
+    let row = session(AgentKind::Agy, root);
+    let inject = || {
+        let spec = launch_in_environment(
+            &row,
+            &detected(),
+            vec![("HOME".into(), root.as_os_str().into())],
+            Some(TapInvocation::new(root, Some(&executable))),
+        )
+        .unwrap();
+        let index = spec
+            .argv
+            .iter()
+            .position(|argument| argument == "--settings")
+            .unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(spec.argv[index + 1].to_str().unwrap()).unwrap();
+        settings["statusLine"].clone()
+    };
+    assert_eq!(inject()["stack_with_default"], true);
+    fixture(
+        &settings,
+        r#"{"statusLine":{"padding":2,"stack_with_default":false}}"#,
+    );
+    assert_eq!(inject()["stack_with_default"], true);
+    fixture(
+        &settings,
+        r#"{"statusLine":{"padding":2,"command":"echo custom"}}"#,
+    );
+    assert!(inject().get("stack_with_default").is_none());
+    assert_eq!(inject()["padding"], 2);
+
+    let mut large = fs::read(&settings).unwrap();
+    large.resize(1024 * 1024, b' ');
+    fs::write(&settings, &large).unwrap();
+    assert_eq!(inject()["padding"], 2);
+    large.push(b' ');
+    fs::write(&settings, large).unwrap();
+    let oversized = inject();
+    assert!(oversized.get("padding").is_none());
+    assert_eq!(oversized["stack_with_default"], true);
 }
 
 #[test]
