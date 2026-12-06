@@ -375,6 +375,8 @@ pub fn launch_environment(home: &Path, session_uuid: &str) -> Variables {
     )
 }
 
+pub(crate) const TAP_ACTIVE: &str = "ANYONE_TAP_ACTIVE";
+
 fn for_session(variables: Variables, session_uuid: &str) -> Variables {
     let mut vars = clean(variables);
     let overrides = [
@@ -384,7 +386,7 @@ fn for_session(variables: Variables, session_uuid: &str) -> Variables {
         ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
         ("ANYONE_SESSION_ID", session_uuid),
     ];
-    vars.retain(|(key, _)| !overrides.iter().any(|(name, _)| key == *name));
+    vars.retain(|(key, _)| key != TAP_ACTIVE && !overrides.iter().any(|(name, _)| key == *name));
     vars.extend(overrides.map(|(key, value)| (key.into(), value.into())));
     if !vars.iter().any(|(key, _)| {
         ["LC_ALL", "LC_CTYPE", "LANG"]

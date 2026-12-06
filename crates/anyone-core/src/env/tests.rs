@@ -20,6 +20,16 @@ fn parses_only_marked_nul_records() {
 }
 
 #[test]
+fn session_defaults_discard_inherited_tap_guard() {
+    let vars = for_session(vec![("ANYONE_TAP_ACTIVE".into(), "1".into())], "fixture");
+    assert!(!vars.iter().any(|(key, _)| key == "ANYONE_TAP_ACTIVE"));
+    assert!(
+        vars.iter()
+            .any(|(key, value)| key == "ANYONE_SESSION_ID" && value == "fixture")
+    );
+}
+
+#[test]
 fn strips_only_the_specified_names() {
     for key in [
         "OTTY_TOKEN",

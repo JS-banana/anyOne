@@ -504,10 +504,12 @@ fn merge_environment(
     let (ignored_env, applied): (Vec<_>, Vec<_>) = extra_env.into_iter().partition(|(key, _)| {
         matches!(
             key.as_str(),
-            "ANYONE_SESSION_ID" | "TERM" | "COLORTERM" | "TERM_PROGRAM"
+            env::TAP_ACTIVE | "ANYONE_SESSION_ID" | "TERM" | "COLORTERM" | "TERM_PROGRAM"
         )
     });
-    env.retain(|(key, _)| !applied.iter().any(|(name, _)| key == name.as_str()));
+    env.retain(|(key, _)| {
+        key != env::TAP_ACTIVE && !applied.iter().any(|(name, _)| key == name.as_str())
+    });
     env.extend(
         applied
             .into_iter()

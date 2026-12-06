@@ -434,6 +434,22 @@ fn reserved_env_is_not_overridden_and_bad_snapshots_do_not_leak() {
 }
 
 #[test]
+fn tap_recursion_guard_never_reaches_top_level_session_environment() {
+    let temp = temp();
+    let mut record = session(AgentKind::Claude, temp.path());
+    record.launch.extra_env_json = r#"{"ANYONE_TAP_ACTIVE":"","KEEP":"profile"}"#.into();
+    let spec = launch_in_environment(
+        &record,
+        &detected(),
+        vec![("ANYONE_TAP_ACTIVE".into(), "1".into())],
+        None,
+    )
+    .unwrap();
+    assert_eq!(spec.env, [("KEEP".into(), "profile".into())]);
+    assert_eq!(spec.ignored_env, ["ANYONE_TAP_ACTIVE"]);
+}
+
+#[test]
 fn missing_cli_node_and_invalid_extra_args() {
     let temp = temp();
     let home = temp.path().join("h");
