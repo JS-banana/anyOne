@@ -569,6 +569,7 @@ impl State {
                 }
                 let reason = match &error {
                     Error::Launch(error) => error.to_string(),
+                    Error::Runtime(RuntimeError::DaemonStartup(detail)) => detail.clone(),
                     Error::Runtime(RuntimeError::DaemonIncompatible) => {
                         self.inventory.incompatible = true;
                         self.inventory.known = false;

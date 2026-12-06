@@ -2,6 +2,7 @@
 use super::Attempt;
 use std::{
     ffi::{CString, OsStr, c_void},
+    fmt,
     fs::{DirBuilder, File, OpenOptions, Permissions},
     io::{self, Write},
     os::{
@@ -40,7 +41,47 @@ pub(super) enum Target<'a> {
 
 pub(super) enum Started {
     Direct(Child),
-    App,
+    App(File),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StartupStage {
+    Open,
+    Socket,
+    Handshake,
+}
+
+#[derive(Debug)]
+pub(super) struct StartupFailure(pub(super) String);
+
+impl fmt::Display for StartupFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StartupFailure {}
+
+pub(super) fn report_start_error(
+    mut log: &File,
+    home: &Path,
+    stage: StartupStage,
+    error: io::Error,
+) -> io::Error {
+    if error.kind() == io::ErrorKind::Interrupted {
+        return error;
+    }
+    let step = match stage {
+        StartupStage::Open => OPEN,
+        StartupStage::Socket => "the daemon socket",
+        StartupStage::Handshake => "the daemon handshake",
+    };
+    let detail = StartupFailure(format!(
+        "anyoned startup failed while waiting for {step}: {error}. See {}",
+        home.join(START_LOG).display()
+    ));
+    let _ = writeln!(log, "{detail}");
+    io::Error::new(error.kind(), detail)
 }
 
 impl<'a> Target<'a> {
@@ -69,7 +110,11 @@ impl<'a> Target<'a> {
                 }
                 result.map(Started::Direct)
             }
-            Self::App(bundle) => launch_app(bundle, home, &mut log, attempt).map(|()| Started::App),
+            Self::App(bundle) => {
+                launch_app(bundle, home, &log, attempt)
+                    .map_err(|error| report_start_error(&log, home, StartupStage::Open, error))?;
+                Ok(Started::App(log))
+            }
         }
     }
 }
@@ -138,39 +183,30 @@ fn spawn_direct(binary: &Path, home: &Path, log: &File) -> io::Result<Child> {
     spawn(&argv, &[home_env(home)?], log, false)
 }
 
-fn launch_app(bundle: &Path, home: &Path, log: &mut File, attempt: &Attempt<'_>) -> io::Result<()> {
-    let result = (|| {
-        let argv = open_arguments(bundle, home)?;
-        let mut child = spawn(&argv, &[], log, true)?;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(status.to_string()))
-                };
-            }
-            let delay = match attempt.slice() {
-                Ok(delay) => delay,
-                Err(error) => {
-                    if let Some(pid) = child.0 {
-                        // SAFETY: try_wait just observed our unreaped open process.
-                        // LaunchServices owns any daemon it has already started.
-                        unsafe { libc::kill(pid, libc::SIGKILL) };
-                    }
-                    return Err(error);
-                }
+fn launch_app(bundle: &Path, home: &Path, log: &File, attempt: &Attempt<'_>) -> io::Result<()> {
+    let argv = open_arguments(bundle, home)?;
+    let mut child = spawn(&argv, &[], log, true)?;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(status.to_string()))
             };
-            std::thread::sleep(delay);
         }
-    })();
-    result.map_err(|error| {
-        let _ = writeln!(log, "anyoned: {OPEN}: {error}");
-        io::Error::new(
-            error.kind(),
-            format!("{OPEN}: {error}; see anyoned.start.log"),
-        )
-    })
+        let delay = match attempt.slice() {
+            Ok(delay) => delay,
+            Err(error) => {
+                if let Some(pid) = child.0 {
+                    // SAFETY: try_wait just observed our unreaped open process.
+                    // LaunchServices owns any daemon it has already started.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+                return Err(error);
+            }
+        };
+        std::thread::sleep(delay);
+    }
 }
 
 fn home_env(home: &Path) -> io::Result<CString> {
@@ -483,11 +519,36 @@ mod tests {
             error.contains(OPEN) && error.contains("exit status"),
             "{error}"
         );
-        assert!(error.contains("see anyoned.start.log"));
         let path = home.path().join(START_LOG);
+        assert!(error.contains(&path.display().to_string()));
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         let log = fs::read_to_string(path).unwrap();
         assert!(log.contains("No Such Application.app"), "{log}");
-        assert!(log.contains("anyoned: /usr/bin/open: exit status"), "{log}");
+        assert!(log.contains(&error), "{log}");
+    }
+
+    #[test]
+    fn timeout_stages_are_logged_and_kept_in_the_core_error() {
+        let home = temp();
+        let path = home.path().join(START_LOG);
+        let log = open_log(home.path()).unwrap();
+        for (stage, step) in [
+            (StartupStage::Open, "/usr/bin/open"),
+            (StartupStage::Socket, "the daemon socket"),
+            (StartupStage::Handshake, "the daemon handshake"),
+        ] {
+            let error =
+                report_start_error(&log, home.path(), stage, io::ErrorKind::TimedOut.into());
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            let detail = error.to_string();
+            assert!(detail.contains(&format!("waiting for {step}")), "{detail}");
+            assert!(detail.contains("timed out"), "{detail}");
+            assert!(detail.contains(&path.display().to_string()), "{detail}");
+            assert!(fs::read_to_string(&path).unwrap().contains(&detail));
+            assert_eq!(
+                super::super::connect_error(error),
+                crate::io::Error::DaemonStartup(detail)
+            );
+        }
     }
 }

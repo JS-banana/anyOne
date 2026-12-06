@@ -187,7 +187,7 @@ pub(super) fn with_io_event(id: u64, event: io::Event<'_>, emit: impl FnOnce(&An
         sessions_count: 0,
     };
     let sessions;
-    if let io::Event::Sessions(result) = event {
+    if let io::Event::Sessions(result) = &event {
         match result {
             Ok(items) if !items.is_empty() => {
                 sessions = items
@@ -198,7 +198,7 @@ pub(super) fn with_io_event(id: u64, event: io::Event<'_>, emit: impl FnOnce(&An
                 payload.sessions_count = sessions.len();
             }
             Ok(_) => (),
-            Err(error) => payload.sessions_status = error.into(),
+            Err(error) => payload.sessions_status = error.clone().into(),
         }
     }
     if let io::Event::Summary(summary) = event {

@@ -28,6 +28,13 @@ private let onEvent:
 
 @Suite(.serialized)
 struct PTYSessionTests {
+  @Test func reportsDaemonStartupDetailInWorkspaceAlerts() {
+    let detail =
+      "anyoned startup failed while waiting for the daemon socket: timed out. See /tmp/test/run/anyoned.start.log"
+    let error = WorkspaceError(status: AnyoneLaunchError.rawValue, detail: detail)
+    #expect(error.message == detail)
+  }
+
   @Test func resolvesDaemonFromNestedHelperBundle() throws {
     let temp = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     let app = temp.appending(path: "Host.app")

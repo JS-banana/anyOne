@@ -21,7 +21,7 @@ pub(super) enum Handshake {
     Ready(UnixStream, Option<OutdatedPeer>),
     Absent,
     Replace(libc::pid_t),
-    ReplacementPending,
+    ReplacementPending(io::Error),
     Incompatible,
 }
 
@@ -94,16 +94,20 @@ pub(super) fn connect(
     let target = executable.map(launch::Target::new);
     let mut replaced = false;
     let mut started = None;
+    let mut stage = launch::StartupStage::Socket;
     let result = (|| {
         loop {
             attempt.slice()?;
             let state = match UnixStream::connect(&path) {
-                Ok(socket) => handshake(
-                    socket,
-                    &attempt,
-                    executable,
-                    launch_if_absent && executable.is_some(),
-                ),
+                Ok(socket) => {
+                    stage = launch::StartupStage::Handshake;
+                    handshake(
+                        socket,
+                        &attempt,
+                        executable,
+                        launch_if_absent && executable.is_some(),
+                    )
+                }
                 Err(error) if !launch_if_absent && started.is_none() && absent(&error) => {
                     Ok(Handshake::Absent)
                 }
@@ -139,29 +143,32 @@ pub(super) fn connect(
                 attempt.slice()?;
                 if matches!(target, launch::Target::App(_)) {
                     attempt.deadline = Instant::now() + APP_START_TIMEOUT;
+                    stage = launch::StartupStage::Socket;
                 }
                 started = Some(target.launch(home, &attempt)?);
             }
             std::thread::sleep(attempt.slice()?);
         }
     })()
-    .map_err(|error| {
-        if matches!(started, Some(launch::Started::App)) && error.kind() == io::ErrorKind::TimedOut
-        {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "anyoned timed out during startup; see anyoned.start.log",
-            )
-        } else {
-            error
-        }
+    .map_err(|error| match &started {
+        Some(launch::Started::App(log)) => launch::report_start_error(log, home, stage, error),
+        _ => error,
     });
     // Only offer a launch-only retry once shutdown was acknowledged and the
     // old process is gone. Original startup errors keep their usual path.
     if replaced && !stopping() && !matches!(result, Ok(Handshake::Ready(..))) {
-        Ok(Handshake::ReplacementPending)
+        Ok(Handshake::ReplacementPending(
+            result.err().unwrap_or_else(invalid_handshake),
+        ))
     } else {
         result
+    }
+}
+
+pub(super) fn connect_error(error: io::Error) -> super::Error {
+    match error.downcast::<launch::StartupFailure>() {
+        Ok(failure) => super::Error::DaemonStartup(failure.0),
+        Err(_) => super::Error::System,
     }
 }
 

@@ -255,7 +255,7 @@ impl Workspace {
                                 IoEvent::RuntimeFailed => Some(Message::RuntimeFailed),
                                 IoEvent::Detached => Some(Message::Detached(id)),
                                 IoEvent::Sessions(result) => {
-                                    Some(Message::Sessions(result.map(<[_]>::to_vec)))
+                                    Some(Message::Sessions(result.clone().map(<[_]>::to_vec)))
                                 }
                                 IoEvent::Summary(summary) => {
                                     Some(Message::Summary(id, Box::new((*summary).clone())))
