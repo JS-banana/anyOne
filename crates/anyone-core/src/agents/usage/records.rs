@@ -199,7 +199,7 @@ fn codex_quotas(limits: Option<serde_json::Value>, at: Option<i64>) -> Windows {
     };
     if limits
         .get("limit_id")
-        .is_some_and(|id| id.as_str() != Some("codex"))
+        .is_some_and(|id| !id.is_null() && id.as_str() != Some("codex"))
     {
         static LOG_POOL: Once = Once::new();
         LOG_POOL.call_once(|| eprintln!("anyone: ignoring a non-default Codex quota pool"));

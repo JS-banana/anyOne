@@ -4,7 +4,7 @@ use super::*;
 fn codex_quota_windows_are_classified_by_duration_even_on_quota_only_rows() {
     use crate::store::quotas::Window;
     let mut usage = Usage::default();
-    usage.observe(AgentKind::Codex, br#"{"type":"event_msg","timestamp":"2026-12-06T00:00:00.120Z","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":21.5,"window_minutes":10080,"resets_at":null},"secondary":{"used_percent":6.5,"window_minutes":300,"resets_at":1796515200}}}}"#, true);
+    usage.observe(AgentKind::Codex, br#"{"type":"event_msg","timestamp":"2026-12-06T00:00:00.120Z","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":null,"primary":{"used_percent":21.5,"window_minutes":10080,"resets_at":null},"secondary":{"used_percent":6.5,"window_minutes":300,"resets_at":1796515200}}}}"#, true);
     let five = usage.quotas[Window::FiveHours as usize].unwrap();
     let seven = usage.quotas[Window::SevenDays as usize].unwrap();
     assert_eq!(
@@ -30,8 +30,9 @@ fn codex_uses_default_or_legacy_quota_pool_when_pools_interleave() {
         ("01", r#""limit_id":"codex_spark","#, 80, 11.0),
         ("02", r#""limit_id":"codex","#, 13, 13.0),
         ("03", r#""limit_id":"codex_spark","#, 91, 13.0),
-        ("04", r#""limit_id":null,"#, 92, 13.0),
-        ("05", "", 14, 14.0),
+        ("04", r#""limit_id":42,"#, 92, 13.0),
+        ("05", r#""limit_id":null,"#, 14, 14.0),
+        ("06", "", 15, 15.0),
     ] {
         let line = format!(
             r#"{{"type":"event_msg","timestamp":"2026-12-06T00:{minute}:00Z","payload":{{"type":"token_count","info":{{"last_token_usage":{{"output_tokens":1}},"total_token_usage":{{"output_tokens":{used}}}}},"rate_limits":{{{id}"primary":{{"used_percent":{used},"window_minutes":300}}}}}}}}"#
