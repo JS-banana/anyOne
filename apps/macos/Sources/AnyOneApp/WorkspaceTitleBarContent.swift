@@ -191,10 +191,6 @@ struct WorkspaceTitleBarContent: Equatable {
   }
 
   static func speed(_ perSecond: Double) -> String { String(format: "%.1f", perSecond) }
-
-  static func gibibytes(_ bytes: UInt64, places: Int) -> String {
-    String(format: "%.*f", places, Double(bytes) / Double(1 << 30))
-  }
 }
 
 extension WorkspaceSnapshot.TokenUsage {

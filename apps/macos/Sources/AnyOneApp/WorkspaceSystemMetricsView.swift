@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import QuartzCore
 
 /// A fixed-size sibling of the title-bar host. Sampling changes only its layers.
@@ -7,13 +8,15 @@ final class WorkspaceSystemMetricsView: NSView {
   static let width: CGFloat = 164
   private let cpu = NSView()
   private let memory = NSView()
-  private let cpuText = CATextLayer()
-  private let memoryText = CATextLayer()
+  private let cpuText = CALayer()
+  private let memoryText = CALayer()
   private let graph = CAShapeLayer()
   private let divider = CALayer()
   private(set) var metrics = WorkspaceSnapshot.SystemMetrics()
   private var detail: WorkspaceTitleBarContent.Detail = .full
-  private let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .medium)
+  private let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .medium) as CTFont
+  private var textScale: CGFloat = 2
+  private var cpuLabels: [Int: CGImage] = [:]
   private let cpuColor = NSColor(srgbRed: 0.67, green: 0.81, blue: 1, alpha: 1)
   private let memoryColor = NSColor(srgbRed: 0.82, green: 0.71, blue: 0.94, alpha: 1)
   private let labelColor = NSColor(srgbRed: 0.62, green: 0.64, blue: 0.69, alpha: 1)
@@ -25,10 +28,12 @@ final class WorkspaceSystemMetricsView: NSView {
       view.wantsLayer = true
       view.setAccessibilityElement(true)
       view.setAccessibilityRole(.staticText)
-      text.alignmentMode = .right
+      text.contentsScale = textScale
+      text.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
       view.layer?.addSublayer(text)
       addSubview(view)
     }
+    graph.actions = ["path": NSNull(), "hidden": NSNull()]
     graph.strokeColor = cpuColor.cgColor
     graph.fillColor = nil
     graph.lineWidth = 1
@@ -36,6 +41,7 @@ final class WorkspaceSystemMetricsView: NSView {
     graph.lineJoin = .round
     graph.frame = CGRect(x: 55, y: 14, width: 32, height: 12)
     cpu.layer?.addSublayer(graph)
+    divider.actions = ["hidden": NSNull()]
     divider.backgroundColor = NSColor(white: 1, alpha: 0.13).cgColor
     layer?.addSublayer(divider)
     updateVisibility()
@@ -45,44 +51,26 @@ final class WorkspaceSystemMetricsView: NSView {
 
   override func viewDidChangeBackingProperties() {
     super.viewDidChangeBackingProperties()
-    let scale = window?.backingScaleFactor ?? 1
+    let scale = window?.backingScaleFactor ?? 2
+    guard scale != textScale else { return }
+    textScale = scale
+    cpuLabels.removeAll(keepingCapacity: true)
     cpuText.contentsScale = scale
     memoryText.contentsScale = scale
+    updateLabels(previous: WorkspaceSnapshot.SystemMetrics())
   }
 
   func setDetail(_ detail: WorkspaceTitleBarContent.Detail) {
     guard self.detail != detail else { return }
     self.detail = detail
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
     updateVisibility()
-    CATransaction.commit()
   }
 
   func update(_ metrics: WorkspaceSnapshot.SystemMetrics) {
     guard self.metrics != metrics else { return }
     let old = self.metrics
     self.metrics = metrics
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    if let percent = metrics.cpuPercent.map({ String(format: "%.0f%%", $0) }),
-      percent != old.cpuPercent.map({ String(format: "%.0f%%", $0) })
-    {
-      cpuText.string = label("CPU", value: percent, color: cpuColor)
-      cpu.setAccessibilityLabel("系统 CPU \(percent)")
-    }
-    if metrics.memUsedBytes > 0 {
-      let used = WorkspaceTitleBarContent.gibibytes(metrics.memUsedBytes, places: 1)
-      let total = WorkspaceTitleBarContent.gibibytes(metrics.memTotalBytes, places: 0)
-      let hasTotal = metrics.memTotalBytes > 0
-      let help = hasTotal ? "已用 \(used) GB / 共 \(total) GB" : "已用 \(used) GB"
-      if memory.toolTip != help {
-        memoryText.string = label("MEM", value: "\(used)G", color: memoryColor)
-        memory.toolTip = help
-        memory.setAccessibilityLabel(
-          hasTotal ? "内存已用 \(used) GB，共 \(total) GB" : "内存已用 \(used) GB")
-      }
-    }
+    updateLabels(previous: old)
     if old.cpuHistory != metrics.cpuHistory {
       graph.path = Self.path(metrics.cpuHistory)
     }
@@ -91,7 +79,47 @@ final class WorkspaceSystemMetricsView: NSView {
     {
       updateVisibility()
     }
-    CATransaction.commit()
+  }
+
+  private func updateLabels(previous: WorkspaceSnapshot.SystemMetrics) {
+    if let percent = metrics.cpuPercent.map(Self.roundedPercent),
+      percent != previous.cpuPercent.map(Self.roundedPercent)
+    {
+      let text = "\(percent)%"
+      if cpuLabels[percent] == nil {
+        if cpuLabels.count == 24 { cpuLabels.removeAll(keepingCapacity: true) }
+        cpuLabels[percent] = labelImage("CPU", value: text, color: cpuColor, width: 50)
+      }
+      cpuText.contents = cpuLabels[percent]
+      cpu.setAccessibilityLabel("系统 CPU \(text)")
+    }
+
+    let used = Self.memoryUnits(metrics.memUsedBytes, multiplier: 10)
+    let total = Self.memoryUnits(metrics.memTotalBytes, multiplier: 1)
+    let useChanged =
+      used != Self.memoryUnits(previous.memUsedBytes, multiplier: 10)
+      || (metrics.memUsedBytes == 0) != (previous.memUsedBytes == 0)
+    let totalChanged =
+      total != Self.memoryUnits(previous.memTotalBytes, multiplier: 1)
+      || (metrics.memTotalBytes == 0) != (previous.memTotalBytes == 0)
+    if metrics.memUsedBytes > 0, useChanged || totalChanged {
+      let text = "\(used / 10).\(used % 10)"
+      let hasTotal = metrics.memTotalBytes > 0
+      if useChanged {
+        memoryText.contents = labelImage("MEM", value: "\(text)G", color: memoryColor, width: 62)
+      }
+      memory.toolTip = hasTotal ? "已用 \(text) GB / 共 \(total) GB" : "已用 \(text) GB"
+      memory.setAccessibilityLabel(
+        hasTotal ? "内存已用 \(text) GB，共 \(total) GB" : "内存已用 \(text) GB")
+    }
+  }
+
+  private static func roundedPercent(_ percent: Float) -> Int {
+    Int(percent.rounded(.toNearestOrEven))
+  }
+
+  static func memoryUnits(_ bytes: UInt64, multiplier: Double) -> UInt64 {
+    UInt64((Double(bytes) / Double(1 << 30) * multiplier).rounded(.toNearestOrEven))
   }
 
   private func updateVisibility() {
@@ -117,12 +145,38 @@ final class WorkspaceSystemMetricsView: NSView {
     divider.frame = CGRect(x: memoryLeft - 8, y: 13.5, width: 1, height: 13)
   }
 
-  private func label(_ name: String, value: String, color: NSColor) -> NSAttributedString {
-    let text = NSMutableAttributedString(
-      string: "\(name) ", attributes: [.font: font, .foregroundColor: labelColor])
-    text.append(
-      NSAttributedString(string: value, attributes: [.font: font, .foregroundColor: color]))
-    return text
+  // Publish pixels directly. CATextLayer prepares its own backing store and
+  // re-typesets on each change, even with a fixed-size view around it.
+  private func labelImage(
+    _ name: String, value: String, color: NSColor, width: CGFloat
+  ) -> CGImage? {
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    guard
+      let context = CGContext(
+        data: nil, width: Int(width * textScale), height: Int(15 * textScale),
+        bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return nil }
+    context.scaleBy(x: textScale, y: textScale)
+    let prefix = line("\(name) ", color: labelColor)
+    let suffix = line(value, color: color)
+    let prefixWidth = CTLineGetTypographicBounds(prefix, nil, nil, nil)
+    let suffixWidth = CTLineGetTypographicBounds(suffix, nil, nil, nil)
+    context.textPosition = CGPoint(x: width - prefixWidth - suffixWidth, y: 4)
+    CTLineDraw(prefix, context)
+    context.textPosition = CGPoint(x: width - suffixWidth, y: 4)
+    CTLineDraw(suffix, context)
+    return context.makeImage()
+  }
+
+  private func line(_ text: String, color: NSColor) -> CTLine {
+    CTLineCreateWithAttributedString(
+      NSAttributedString(
+        string: text,
+        attributes: [
+          NSAttributedString.Key(kCTFontAttributeName as String): font,
+          NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor,
+        ]))
   }
 
   private static func path(_ samples: [Float]) -> CGPath? {

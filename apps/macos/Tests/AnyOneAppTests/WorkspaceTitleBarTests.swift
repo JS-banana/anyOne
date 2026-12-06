@@ -224,7 +224,8 @@ struct WorkspaceTitleBarTests {
     #expect(Content.cost(99.99) == "$99.99")
     #expect(Content.cost(100) == "$100")
     #expect(Content.speed(94.38) == "94.4")
-    #expect(Content.gibibytes(system.memUsedBytes, places: 1) == "50.9")
+    #expect(WorkspaceSystemMetricsView.memoryUnits(system.memUsedBytes, multiplier: 10) == 509)
+    #expect(WorkspaceSystemMetricsView.memoryUnits(system.memTotalBytes, multiplier: 1) == 64)
   }
 
   @Test func quotaColorsUseRawPercentAndAccessibilityIncludesVisibleCountdown() {
