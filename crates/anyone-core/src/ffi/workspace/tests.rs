@@ -493,16 +493,43 @@ fn profile_commands_copy_update_and_promote_presets() {
 
         client.command(|ws, req| anyone_workspace_set_default_profile(ws, second, req));
         let _ = client.snapshot(|s| s.profiles.iter().any(|p| p.id == second && p.is_default));
-        client.command(|ws, req| anyone_workspace_remove_profile(ws, second, req));
-        let _ = client.snapshot(|s| s.profiles.iter().any(|p| p.id == builtin && p.is_default));
-        client.command(|ws, req| anyone_workspace_remove_profile(ws, builtin, req));
-        let _ = client.snapshot(|s| s.profiles.iter().any(|p| p.id == first && p.is_default));
-        client.command(|ws, req| anyone_workspace_remove_profile(ws, first, req));
-        let _ = client.snapshot(|s| {
-            s.profiles
+        for (removed, successor) in [
+            (second, Some(builtin)),
+            (builtin, Some(first)),
+            (first, None),
+        ] {
+            client.queued.clear();
+            client.command(|ws, req| anyone_workspace_remove_profile(ws, removed, req));
+            let saved = client
+                .queued
                 .iter()
-                .all(|p| p.fields[0].as_deref() != Some("codex"))
-        });
+                .rev()
+                .find_map(|event| match event {
+                    Seen::Snapshot(snapshot) => Some(snapshot),
+                    _ => None,
+                })
+                .expect("deletion must publish its snapshot before its result");
+            assert!(saved.profiles.iter().all(|p| p.id != removed));
+            let codex = saved
+                .profiles
+                .iter()
+                .filter(|p| p.fields[0].as_deref() == Some("codex"));
+            assert_eq!(
+                codex
+                    .filter(|p| p.is_default)
+                    .map(|p| p.id)
+                    .collect::<Vec<_>>(),
+                successor.into_iter().collect::<Vec<_>>()
+            );
+            if successor.is_none() {
+                assert!(
+                    saved
+                        .profiles
+                        .iter()
+                        .all(|p| p.fields[0].as_deref() != Some("codex"))
+                );
+            }
+        }
         let missing =
             client.enqueue(|ws, req| anyone_workspace_set_default_profile(ws, first, req));
         assert!(matches!(

@@ -112,21 +112,28 @@ fn user_changes_publish_before_results_and_keep_session_launch_snapshots() {
         .workspace
         .update_profile(id, Field::Model, "after".into())
         .unwrap();
-    let remove = client.workspace.remove_profile(id).unwrap();
     client.result(update).unwrap();
+    client.queued.clear();
+    let remove = client.workspace.remove_profile(id).unwrap();
     client.result(remove).unwrap();
-    let (snapshot, _, _) = client.snapshot(|s| {
-        s.profiles.iter().all(|p| p.id != id)
-            && s.profiles.iter().any(|p| p.id == 1 && p.is_default)
-    });
-    assert_eq!(
-        snapshot
-            .profiles
-            .iter()
-            .filter(|p| p.agent_kind == "claude")
-            .count(),
-        1
-    );
+    let snapshot = client
+        .queued
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Seen::Snapshot(snapshot, ..) => Some(snapshot),
+            _ => None,
+        })
+        .expect("deletion must publish its snapshot before its result");
+    assert!(snapshot.profiles.iter().all(|p| p.id != id));
+    let claude: Vec<_> = snapshot
+        .profiles
+        .iter()
+        .filter(|p| p.agent_kind == "claude")
+        .collect();
+    assert_eq!(claude.len(), 1);
+    assert_eq!(claude[0].id, 1);
+    assert!(claude[0].is_default);
     let rename = client
         .workspace
         .rename_session(uuid, "manual".into())
