@@ -323,7 +323,7 @@ fn option_matches(kind: AgentKind, arg: &str, flag: &str) -> bool {
     }
 }
 
-pub(crate) fn inline_credential(kind: AgentKind, args: &[String]) -> Option<&'static str> {
+fn inline_credential(kind: AgentKind, args: &[String]) -> Option<&'static str> {
     let flags: &[&str] = match kind {
         AgentKind::Pi => &["--api-key"],
         _ => &[],
