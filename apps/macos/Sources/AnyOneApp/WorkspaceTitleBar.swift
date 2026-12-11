@@ -16,7 +16,8 @@ struct WorkspaceTitleBar: View {
   var body: some View {
     GeometryReader { geometry in
       let width = geometry.size.width
-      let systemReserve = WorkspaceSystemMetricsView.width + 24
+      let systemReserve =
+        WorkspaceSystemMetricsView.width + WorkspaceHistoryPopover.buttonWidth + 32
       let reserve = min(width / 2, max(systemReserve, min(210, width * 0.25)))
       ViewThatFits(in: .horizontal) {
         row(.full, sideReserve: reserve)

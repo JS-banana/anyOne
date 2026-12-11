@@ -156,6 +156,12 @@ fn timed_out_daemon_can_be_retried_after_its_verified_process_exits() {
         client.workspace.confirm_recovery(uuid),
         Err(Error::DaemonUpdating)
     ));
+    for target in [Some(uuid), None] {
+        assert!(matches!(
+            client.workspace.reopen_session(target),
+            Err(Error::DaemonUpdating)
+        ));
+    }
     let result = client.wait_for(
         Duration::from_secs(18),
         |event| matches!(event, Seen::Command(request, _) if *request == restart),

@@ -1,6 +1,7 @@
 pub(super) mod benchmark;
 mod commands;
 mod daemon_update;
+mod history;
 mod metadata;
 mod reconciliation;
 mod recovery;
@@ -118,6 +119,7 @@ enum Seen {
     VendorRoundDrained(Uuid),
     Snapshot(WorkspaceSnapshot, Instant, libc::mach_port_t),
     Command(CommandId, Result<Outcome, Error>),
+    History(CommandId, Vec<ArchivedSession>),
     Warning(Error),
     Rebuilt,
     DaemonDisconnected,
@@ -192,6 +194,9 @@ impl Client {
                     }
                     Event::Command { request, result } => Seen::Command(request, result),
                     Event::Changes { .. } => return,
+                    Event::History { request, sessions } => {
+                        Seen::History(request, sessions.to_vec())
+                    }
                     Event::Warning(error) => Seen::Warning(error),
                     Event::StoreRebuilt => Seen::Rebuilt,
                     Event::DaemonDisconnected => Seen::DaemonDisconnected,
@@ -577,20 +582,28 @@ fn close_records_intent_ignores_detached_and_archives_after_exit() {
         exit_now.recv_timeout(WAIT).unwrap();
         // A closing session can be detached before the owner sees Exit.
         reply(&mut conn, Wire::Detached { uuid });
+        let mut retained_exit = true;
         while let Some(req) = request(&mut conn) {
             let response = match req {
-                Request::List { request_id } => Wire::Sessions {
-                    request_id,
-                    sessions: vec![Remote {
-                        uuid,
-                        pid,
-                        size: SIZE,
-                        head: 0,
-                        tail: 0,
-                        exit: Some(Exit::Signal(libc::SIGHUP)),
-                        group_alive: false,
-                    }],
-                },
+                Request::List { request_id } => {
+                    assert!(row(&home, uuid).archived.is_none());
+                    let sessions = std::mem::take(&mut retained_exit)
+                        .then_some(Remote {
+                            uuid,
+                            pid,
+                            size: SIZE,
+                            head: 0,
+                            tail: 0,
+                            exit: Some(Exit::Signal(libc::SIGHUP)),
+                            group_alive: false,
+                        })
+                        .into_iter()
+                        .collect();
+                    Wire::Sessions {
+                        request_id,
+                        sessions,
+                    }
+                }
                 Request::Close {
                     request_id,
                     uuid: closed,
@@ -604,8 +617,7 @@ fn close_records_intent_ignores_detached_and_archives_after_exit() {
                 }
                 _ => panic!("unexpected request during close"),
             };
-            // The workspace may drop the socket before the last List/Detach
-            // reply; neither reply is required to finish the exit transaction.
+            // A final Detach can race workspace shutdown after archiving.
             if let Err(error) = conn.write_all(&response.encode().unwrap()) {
                 assert!(
                     matches!(

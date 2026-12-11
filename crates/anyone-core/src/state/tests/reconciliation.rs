@@ -426,6 +426,7 @@ fn startup_repairs_closing_marks_absent_live_dormant_and_keeps_exited_rings() {
     assert!(remote_list(&f.home).iter().any(|r| r.uuid == passive));
     let close_exit = reopened.workspace.close_session(passive).unwrap();
     reopened.result(close_exit).unwrap();
+    reopened.snapshot(|s| session(s, passive).is_none());
     assert!(row(&f.home, passive).archived.is_some());
     eventually(|| !remote_list(&f.home).iter().any(|r| r.uuid == passive));
 }
@@ -923,8 +924,38 @@ fn close_waits_for_the_queued_session_exit_subscription_and_keeps_the_exit_code(
                 other => panic!("{other:?}"),
             }
         }
-        // The client can archive on Exit while an inventory refresh is in
-        // flight. Keep its connection open through the assertion and teardown.
+        // Exit alone leaves the UUID reserved by the daemon. Report the
+        // retained exit once, then confirm the daemon has released it.
+        let mut checked_exit = false;
+        loop {
+            match request(&mut conn).expect("client disconnected before checking close") {
+                Request::List { request_id } => {
+                    let mut sessions: Vec<_> = remotes
+                        .iter()
+                        .filter(|r| !checked_exit || r.uuid != closing)
+                        .cloned()
+                        .collect();
+                    if let Some(remote) = sessions.iter_mut().find(|r| r.uuid == closing) {
+                        remote.exit = Some(Exit::Code(17));
+                        remote.group_alive = false;
+                    }
+                    reply(
+                        &mut conn,
+                        Wire::Sessions {
+                            request_id,
+                            sessions,
+                        },
+                    );
+                    if checked_exit {
+                        break;
+                    }
+                    checked_exit = true;
+                }
+                Request::Close { request_id, .. } => reply(&mut conn, Wire::Ok { request_id }),
+                Request::Detach { .. } | Request::Restore { .. } => (),
+                other => panic!("{other:?}"),
+            }
+        }
         wait_for_client.recv_timeout(WAIT).unwrap();
     });
     let mut client = f.open();

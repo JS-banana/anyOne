@@ -1,0 +1,91 @@
+import AppKit
+import CAnyoneCore
+import Testing
+
+@testable import AnyOneApp
+
+@MainActor
+struct WorkspaceHistoryTests {
+  @Test func presentsGroupedHistoryAndHandlesKeysAndReopenFailure() throws {
+    _ = NSApplication.shared
+    let state = WorkspaceHistoryState()
+    let content = WorkspaceHistoryContent(state: state)
+    content.layoutSubtreeIfNeeded()
+    #expect(content.frame.size == content.contentSize)
+    let first = row(1, title: "原来的会话")
+    let second = row(1, title: nil, fresh: true)
+    let third = row(2, title: "另一项目")
+    state.receive([first, second, third])
+    #expect(state.groups.map(\.id) == [1, 2])
+    #expect(state.groups.map { $0.rows.map(\.id) } == [[first.id, second.id], [third.id]])
+    #expect(second.displayTitle == "新会话")
+    #expect(second.modelAndEffort == "gpt-6.2-sol · high")
+    #expect(WorkspacePresentation.relativeTime(since: second.archivedAt, now: state.now) == "6 分钟")
+    #expect(state.selected == first.id)
+    var reopened: [UUID] = []
+    var closed = false
+    state.onOpen = { reopened.append($0) }
+    state.onClose = { closed = true }
+    #expect(content.handle(try key(125)))
+    #expect(content.handle(try key(125)))
+    #expect(state.selected == third.id)
+    #expect(content.handle(try key(126)))
+    #expect(state.selected == second.id)
+    #expect(content.handle(try key(36)))
+    #expect(reopened == [second.id])
+    let height = content.contentSize.height
+    state.setReopenError(WorkspaceError(status: AnyoneDaemonUpdating.rawValue))
+    #expect(state.reopenError == "正在更新守护进程")
+    #expect(state.selected == second.id && content.contentSize.height > height)
+    #expect(content.handle(try key(53)) && closed)
+  }
+
+  @Test func nativeSearchFieldForwardsTextAndIgnoresSupersededResults() async throws {
+    _ = NSApplication.shared
+    let state = WorkspaceHistoryState()
+    let content = WorkspaceHistoryContent(state: state)
+    let oldRow = row(1, title: "上次的结果")
+    let matching = row(2, title: "中文匹配")
+    var queries: [(String, WorkspaceRuntime.Completion)] = []
+    state.onQuery = { queries.append(($0, $1)) }
+    state.search("")
+    #expect(state.emptyMessage == "正在读取历史会话…")
+    let oldReply = try #require(queries.first?.1)
+    content.searchField.stringValue = "中文"
+    try await confirmation { submitted in
+      state.onQuery = { filter, completion in
+        #expect(filter == "中文")
+        oldReply(.success(.history([oldRow])))
+        #expect(state.rows.isEmpty)
+        completion(.success(.history([matching])))
+        submitted()
+      }
+      content.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+      let deadline = ContinuousClock.now + .seconds(3)
+      while state.loading && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+      }
+    }
+    #expect(state.rows == [matching] && state.selected == matching.id)
+    state.receive([])
+    #expect(state.emptyMessage == "没有匹配的会话")
+    state.onQuery = { _, completion in completion(.success(.history([]))) }
+    state.search("")
+    #expect(state.emptyMessage == "还没有关闭过的会话")
+  }
+
+  private func row(_ project: Int64, title: String?, fresh: Bool = false) -> WorkspaceHistoryRow {
+    WorkspaceHistoryRow(
+      id: UUID(), projectID: project, projectName: "项目 \(project)", agent: "codex",
+      title: title, model: "gpt-6.2-sol", effort: "high",
+      archivedAt: Date(timeIntervalSinceNow: -380), startsNewConversation: fresh)
+  }
+
+  private func key(_ code: UInt16) throws -> NSEvent {
+    try #require(
+      NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+        context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false,
+        keyCode: code))
+  }
+}

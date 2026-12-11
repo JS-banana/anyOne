@@ -303,11 +303,7 @@ pub(crate) fn recover_in_environment(
         return Err(LaunchError::CwdUnavailable);
     }
     let environment = merge_environment(session, variables)?;
-    let resolved = data_directory(kind, &environment.0, Path::new(&session.cwd));
-    let directory = dirs
-        .and_then(|dirs| dirs.for_kind(kind))
-        .or(resolved.as_deref());
-    let target = recovery_target(session, kind, directory)?;
+    let target = recovery_target(session, kind, &environment.0, dirs)?;
     let mode = match target {
         Ok(_) => RecoveryMode::Resume,
         Err(reason) => RecoveryMode::New(reason),
@@ -316,27 +312,46 @@ pub(crate) fn recover_in_environment(
     Ok(RecoverySpec { mode, launch })
 }
 
+pub(crate) fn starts_new_conversation(
+    session: &Session,
+    variables: Vec<(OsString, OsString)>,
+) -> bool {
+    let Some(kind) = AgentKind::parse(&session.agent_kind) else {
+        return false;
+    };
+    // An inaccessible transcript or conflicting directory blocks recovery.
+    // Only mark rows for which recovery would actually choose a fresh launch.
+    merge_environment(session, variables)
+        .and_then(|(variables, _)| recovery_target(session, kind, &variables, None))
+        .is_ok_and(|target| target.is_err())
+}
+
 fn recovery_target<'a>(
     session: &'a Session,
     kind: AgentKind,
-    current_dir: Option<&Path>,
+    variables: &[(OsString, OsString)],
+    dirs: Option<&DataDirectories>,
 ) -> Result<Result<&'a str, NewReason>, LaunchError> {
     if kind == AgentKind::Shell {
         return Ok(Err(NewReason::Shell));
     }
     let invalid = LaunchError::TranscriptAccess(io::ErrorKind::InvalidData);
-    let id = session
+    let Some(id) = session
         .vendor_session_id
         .as_deref()
-        .filter(|id| !id.is_empty());
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(Err(NewReason::MissingVendorId));
+    };
+    let resolved = data_directory(kind, variables, Path::new(&session.cwd));
+    let current_dir = dirs
+        .and_then(|dirs| dirs.for_kind(kind))
+        .or(resolved.as_deref());
     let original_dir = session.vendor_data_dir.as_deref().or(current_dir);
     let discovered;
     let path = if let Some(path) = session.transcript_path.as_deref() {
         Path::new(path)
     } else {
-        let Some(id) = id else {
-            return Ok(Err(NewReason::MissingVendorId));
-        };
         let directory = original_dir.ok_or(invalid)?;
         discovered = match kind {
             AgentKind::Agy => agy_transcript(directory, id).ok_or(invalid)?,
@@ -360,7 +375,6 @@ fn recovery_target<'a>(
         Ok(_) => {
             let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.into());
             let path = canonical(path);
-            let id = id.ok_or(invalid)?;
             let matches = current_dir.is_some_and(|directory| {
                 let directory = canonical(directory);
                 let original_matches = session

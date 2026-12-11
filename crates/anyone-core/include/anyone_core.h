@@ -270,6 +270,7 @@ enum AnyoneWorkspaceOutcome
   AnyoneWorkspaceProfile = 2,
   AnyoneWorkspaceSessionId = 3,
   AnyoneWorkspaceChanges = 4,
+  AnyoneWorkspaceHistory = 5,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneWorkspaceOutcome AnyoneWorkspaceOutcome;
@@ -649,6 +650,11 @@ typedef struct {
    * Zero if unknown.
    */
   uint64_t system_mem_total_bytes;
+  bool has_archived_sessions;
+  /**
+   * Changes when sessions enter or leave history.
+   */
+  uint64_t history_revision;
 } AnyoneWorkspaceSnapshot;
 
 /**
@@ -683,6 +689,26 @@ typedef struct {
   size_t file_count;
   size_t total_count;
 } AnyoneGitChangeList;
+
+typedef struct {
+  AnyoneUuid uuid;
+  int64_t project_id;
+  AnyoneText project_name;
+  AnyoneText agent_kind;
+  AnyoneText title;
+  AnyoneText model;
+  AnyoneText effort;
+  int64_t archived_at;
+  bool starts_new_conversation;
+} AnyoneArchivedSession;
+
+/**
+ * Rows and their UTF-8 slices are borrowed until the callback returns.
+ */
+typedef struct {
+  const AnyoneArchivedSession *sessions;
+  size_t session_count;
+} AnyoneHistoryList;
 
 /**
  * All pointers are valid only for the callback. Inactive fields are zero/NULL.
@@ -721,6 +747,10 @@ typedef struct {
    * has a non-NULL list with zero total_count.
    */
   const AnyoneGitChangeList *changes;
+  /**
+   * History outcome only. An empty history has a non-NULL list with zero rows.
+   */
+  const AnyoneHistoryList *history;
 } AnyoneWorkspaceEvent;
 
 typedef struct {
@@ -1038,6 +1068,29 @@ AnyoneStatus anyone_workspace_list_changes(const AnyoneWorkspace *ws,
  */
 AnyoneStatus anyone_workspace_cached_changes(const AnyoneWorkspace *ws,
                                              int64_t project_id,
+                                             uint64_t *request);
+
+/**
+ * Queues a title search of archived sessions. A zero preferred project
+ * leaves the groups in most recently closed order.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, writable request output and a readable filter.
+ */
+AnyoneStatus anyone_workspace_list_history(const AnyoneWorkspace *ws,
+                                           int64_t preferred_project,
+                                           AnyoneText filter,
+                                           uint64_t *request);
+
+/**
+ * Queues reopening a session without launching it. If uuid is NULL, choose
+ * the latest archive across all projects. The result includes the session UUID.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, writable request output and a readable UUID or NULL.
+ */
+AnyoneStatus anyone_workspace_reopen_session(const AnyoneWorkspace *ws,
+                                             const AnyoneUuid *uuid,
                                              uint64_t *request);
 
 /**

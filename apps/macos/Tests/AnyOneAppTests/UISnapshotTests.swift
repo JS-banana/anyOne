@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 struct UISnapshotTests {
   private final class TestBundle {}
 
-  @Test func snapshotCommandWritesRetinaPNGsIncludingSubcallsAndGitChanges() throws {
+  @Test func snapshotCommandWritesRetinaPNGsIncludingHistory() throws {
     let temporary = URL(filePath: "/tmp", directoryHint: .isDirectory)
       .appending(path: "ao-ui-\(UUID().uuidString)")
     let fm = FileManager.default
@@ -29,7 +29,7 @@ struct UISnapshotTests {
     for name in [
       "workspace.png", "workspace-empty.png", "workspace-recovery.png",
       "workspace-subcalls-expanded.png", "workspace-subcall-log.png", "workspace-mixed.png",
-      "workspace-git-changes.png", "workspace-telemetry-claude.png",
+      "workspace-git-changes.png", "workspace-history.png", "workspace-telemetry-claude.png",
       "workspace-telemetry-codex.png",
       "workspace-telemetry-expired.png", "workspace-telemetry-terminal.png",
       "workspace-telemetry-narrow.png", "workspace-telemetry-long.png",

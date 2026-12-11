@@ -233,6 +233,12 @@ pub struct Workspace {
     pub sessions: Vec<Session>,
     pub(crate) transcripts: HashMap<String, BTreeMap<String, SavedCursor>>,
     pub(crate) quotas: quotas::Quotas,
+    pub(crate) has_archived_sessions: bool,
+}
+
+pub(crate) struct ReopenedSession {
+    pub row: Session,
+    pub transcripts: BTreeMap<String, SavedCursor>,
 }
 
 pub struct Store {
@@ -282,8 +288,9 @@ impl Store {
             ))?
             .query_map([], read_session)?
             .collect::<rusqlite::Result<_>>()?;
-        let transcripts = transcripts::load(&tx)?;
+        let transcripts = transcripts::load(&tx, None)?;
         let quotas = quotas::load(&tx)?;
+        let has_archived_sessions = latest_archived(&tx, None)?.is_some();
         tx.commit()?;
         Ok(Workspace {
             projects,
@@ -291,6 +298,7 @@ impl Store {
             sessions,
             transcripts,
             quotas,
+            has_archived_sessions,
         })
     }
 
@@ -756,6 +764,75 @@ impl Store {
         )
     }
 
+    pub(crate) fn archived_sessions(
+        &self,
+        project: i64,
+        title: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Session>, Error> {
+        let title = title.to_lowercase();
+        let mut query = self.conn.prepare(&format!(
+            "{SELECT_SESSION} WHERE project_id = ?1 AND archived_at IS NOT NULL
+             ORDER BY archived_at DESC, id DESC"
+        ))?;
+        let mut rows = query.query([project])?;
+        let mut skipped = 0;
+        let mut sessions = Vec::new();
+        // Match before paginating. SQLite's built-in case conversion is ASCII-only.
+        while sessions.len() < limit {
+            let Some(row) = rows.next()? else { break };
+            if !title.is_empty()
+                && !row
+                    .get::<_, Option<String>>("title")?
+                    .is_some_and(|value| value.to_lowercase().contains(&title))
+            {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
+            } else {
+                sessions.push(read_session(row)?);
+            }
+        }
+        Ok(sessions)
+    }
+
+    pub(crate) fn latest_archived(
+        &self,
+        project: Option<i64>,
+    ) -> Result<Option<(String, i64)>, Error> {
+        latest_archived(&self.conn, project)
+    }
+
+    pub(crate) fn reopen_session(&mut self, id: &str) -> Result<ReopenedSession, Error> {
+        let tx = self.conn.transaction()?;
+        // An observed exit needs no process scan on focus. Preserve the dispatch
+        // marker for archives whose original process might still be running.
+        tx.execute(
+            "UPDATE sessions SET archived_at = NULL, state = 'Dormant',
+                closing = 0, pid = NULL, pid_started_at = NULL, spawn_uncertain = 0,
+                unread = 0, last_error = NULL,
+                dispatched_at = CASE WHEN state = 'Exited' OR last_exit_code IS NOT NULL
+                    OR last_exit_signal IS NOT NULL THEN NULL ELSE dispatched_at END
+             WHERE id = ?1 AND archived_at IS NOT NULL",
+            [id],
+        )?;
+        let row = tx
+            .query_row(
+                &format!("{SELECT_SESSION} WHERE id = ?1"),
+                [id],
+                read_session,
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        let transcripts = transcripts::load(&tx, Some(id))?
+            .remove(id)
+            .unwrap_or_default();
+        tx.commit()?;
+        Ok(ReopenedSession { row, transcripts })
+    }
+
     fn insert(&mut self, sql: &str, params: impl Params) -> Result<i64, Error> {
         let tx = self.conn.transaction()?;
         require_record(tx.execute(sql, params)?)?;
@@ -770,6 +847,27 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn latest_archived(
+    conn: &Connection,
+    project: Option<i64>,
+) -> Result<Option<(String, i64)>, Error> {
+    let condition = if project.is_some() {
+        " AND project_id = ?1"
+    } else {
+        ""
+    };
+    let mut query = conn.prepare(&format!(
+        "SELECT id, archived_at FROM sessions WHERE archived_at IS NOT NULL{condition}
+         ORDER BY archived_at DESC, id DESC LIMIT 1"
+    ))?;
+    let read = |row: &Row<'_>| Ok((row.get(0)?, row.get(1)?));
+    Ok(match project {
+        Some(id) => query.query_row([id], read),
+        None => query.query_row([], read),
+    }
+    .optional()?)
 }
 
 fn require_record(changed: usize) -> Result<(), Error> {

@@ -399,6 +399,29 @@ pub struct AnyoneWorkspaceSnapshot {
     pub system_mem_used_bytes: u64,
     /// Zero if unknown.
     pub system_mem_total_bytes: u64,
+    pub has_archived_sessions: bool,
+    /// Changes when sessions enter or leave history.
+    pub history_revision: u64,
+}
+
+#[repr(C)]
+pub struct AnyoneArchivedSession {
+    pub uuid: AnyoneUuid,
+    pub project_id: i64,
+    pub project_name: AnyoneText,
+    pub agent_kind: AnyoneText,
+    pub title: AnyoneText,
+    pub model: AnyoneText,
+    pub effort: AnyoneText,
+    pub archived_at: i64,
+    pub starts_new_conversation: bool,
+}
+
+/// Rows and their UTF-8 slices are borrowed until the callback returns.
+#[repr(C)]
+pub struct AnyoneHistoryList {
+    pub sessions: *const AnyoneArchivedSession,
+    pub session_count: usize,
 }
 
 #[repr(u32)]
@@ -442,6 +465,7 @@ pub enum AnyoneWorkspaceOutcome {
     AnyoneWorkspaceProfile = 2,
     AnyoneWorkspaceSessionId = 3,
     AnyoneWorkspaceChanges = 4,
+    AnyoneWorkspaceHistory = 5,
 }
 
 /// All pointers are valid only for the callback. Inactive fields are zero/NULL.
@@ -468,6 +492,8 @@ pub struct AnyoneWorkspaceEvent {
     /// Changes outcome only. NULL when there is no summary. A clean repository
     /// has a non-NULL list with zero total_count.
     pub changes: *const AnyoneGitChangeList,
+    /// History outcome only. An empty history has a non-NULL list with zero rows.
+    pub history: *const AnyoneHistoryList,
 }
 
 /// Opens a workspace and takes the single-instance lock. Blocking; do not
@@ -637,6 +663,48 @@ pub unsafe extern "C" fn anyone_workspace_cached_changes(
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle and request output.
     unsafe { workspace::submit(ws, request, |ws| ws.list_changes(project_id, true)) }
+}
+
+/// Queues a title search of archived sessions. A zero preferred project
+/// leaves the groups in most recently closed order.
+///
+/// # Safety
+/// Pass a live workspace or NULL, writable request output and a readable filter.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_list_history(
+    ws: *const AnyoneWorkspace,
+    preferred_project: i64,
+    filter: AnyoneText,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle, request output and filter for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.list_history(
+                (preferred_project != 0).then_some(preferred_project),
+                workspace::text(filter)?.to_owned(),
+            )
+        })
+    }
+}
+
+/// Queues reopening a session without launching it. If uuid is NULL, choose
+/// the latest archive across all projects. The result includes the session UUID.
+///
+/// # Safety
+/// Pass a live workspace or NULL, writable request output and a readable UUID or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_reopen_session(
+    ws: *const AnyoneWorkspace,
+    uuid: *const AnyoneUuid,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle, request output and optional UUID for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.reopen_session(uuid.as_ref().copied().map(Into::into))
+        })
+    }
 }
 
 /// Queues session creation. Empty cwd uses the project's root directory.

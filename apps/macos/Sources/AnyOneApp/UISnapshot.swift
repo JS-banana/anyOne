@@ -117,6 +117,9 @@ struct UISnapshot: Sendable {
     guard let changesPNG = main.snapshotChangesPNG(project: 1, list: changes) else {
       throw Failure.window
     }
+    main.updateSystemMetrics(Self.exampleSystem)
+    let history = Self.exampleHistory(at: now)
+    guard let historyPNG = main.snapshotHistoryPNG(history, now: now) else { throw Failure.window }
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let settings = try settingsPNG(error: false)
     let settingsError = try settingsPNG(error: true)
@@ -129,6 +132,7 @@ struct UISnapshot: Sendable {
         try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
         try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
+        try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
         for (suffix, png) in telemetry {
@@ -240,6 +244,23 @@ struct UISnapshot: Sendable {
         added: 0, removed: 0),
     ]
     return WorkspaceGitChanges(files: files, total: files.count)
+  }
+
+  private static func exampleHistory(at now: Date) -> [WorkspaceHistoryRow] {
+    [
+      .init(
+        id: UUID(), projectID: 1, projectName: "one-rust", agent: "codex",
+        title: "检查终端恢复后的输入焦点", model: "gpt-6.2-sol", effort: "high",
+        archivedAt: now.addingTimeInterval(-360), startsNewConversation: false),
+      .init(
+        id: UUID(), projectID: 1, projectName: "one-rust", agent: "claude",
+        title: nil, model: "claude-opus-4-8", effort: "medium",
+        archivedAt: now.addingTimeInterval(-7_200), startsNewConversation: true),
+      .init(
+        id: UUID(), projectID: 2, projectName: "js-motion", agent: "pi",
+        title: "回看动画帧率", model: "gpt-6.2-sol", effort: "low",
+        archivedAt: now.addingTimeInterval(-40), startsNewConversation: false),
+    ]
   }
 
   private static func example(

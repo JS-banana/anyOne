@@ -110,6 +110,8 @@ pub(super) struct State {
     pub projects: Vec<store::Project>,
     pub profiles: Vec<store::LaunchProfile>,
     pub sessions: Vec<Session>,
+    pub has_archived_sessions: bool,
+    pub history_revision: u64,
     pub quotas: store::quotas::Quotas,
     pub focused: Option<Uuid>,
     pub app_active: bool,
@@ -173,6 +175,8 @@ impl State {
                 })
                 .collect(),
             quotas: model.quotas,
+            has_archived_sessions: model.has_archived_sessions,
+            history_revision: 0,
             focused: None,
             app_active: false,
             foreground: Vec::new(),
@@ -545,6 +549,12 @@ impl State {
 
     pub(super) fn archive(&mut self, index: usize) -> Result<(), Error> {
         let session = &self.sessions[index];
+        // Exit can arrive before the daemon releases the UUID. An archive
+        // must be safe to reopen immediately under that same UUID.
+        if session.remote.is_some() {
+            self.schedule_list();
+            return Ok(());
+        }
         if session.row.transcript_path.is_some() && session.transcripts.archive_pending() {
             return Ok(());
         }
@@ -552,6 +562,8 @@ impl State {
         self.save_transcript(index, Instant::now())?;
         let s = &self.sessions[index];
         self.store.archive_session(&s.row.id, now()?)?;
+        self.has_archived_sessions = true;
+        self.history_revision = self.history_revision.wrapping_add(1);
         super::tap::remove(&self.home, s.uuid);
         if let Some(id) = s.core_id {
             let _ = self.runtime.release(id);

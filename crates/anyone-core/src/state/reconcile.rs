@@ -269,6 +269,7 @@ impl State {
 
     fn reconcile_known(&mut self, index: usize, remote: RemoteSession) -> Result<(), Error> {
         let uuid = remote.uuid;
+        self.sessions[index].remote = Some(remote.size);
         if let Some(exit) = remote.exit {
             if self.sessions[index].row.closing {
                 self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
@@ -279,12 +280,8 @@ impl State {
             }
             self.exited(index, exit)?;
             self.inventory.ending.remove(&uuid);
-            if let Some(session) = self.sessions.get_mut(index).filter(|s| s.uuid == uuid) {
-                session.remote = Some(remote.size);
-            }
         } else {
             self.mark_spawned(index, remote.pid)?;
-            self.sessions[index].remote = Some(remote.size);
             let s = &self.sessions[index];
             if (s.core_id.is_none() || s.displaced)
                 && !s.row.closing
@@ -307,6 +304,7 @@ impl State {
         let s = &mut self.sessions[index];
         let uuid = s.uuid;
         let had_remote = s.remote.is_some();
+        s.remote = None;
         if s.row.spawn_uncertain {
             self.fail_launch(index, "连接中断后，守护进程未找到本次启动的会话".into())?;
             if self.sessions[index].row.closing {
@@ -317,7 +315,6 @@ impl State {
             // reconciliation runs before the deferred summary. Let the local
             // attachment report the exit code before archiving on the next List.
             if had_remote && s.core_id.is_some() && !s.displaced && !s.ended() {
-                s.remote = None;
                 return Ok(());
             }
             self.archive(index)?;
@@ -345,9 +342,6 @@ impl State {
             s.displaced = false;
             self.stop_vendor_lookup(index);
             self.stop_transcript(index, Instant::now());
-        }
-        if let Some(session) = self.sessions.get_mut(index).filter(|s| s.uuid == uuid) {
-            session.remote = None;
         }
         self.inventory.ending.remove(&uuid);
         self.remove_attach(uuid);

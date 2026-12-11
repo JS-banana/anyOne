@@ -78,6 +78,162 @@ fn new_session(project_id: i64, launch: SessionLaunch<'_>) -> NewSession<'_> {
 }
 
 #[test]
+fn history_pages_matching_archives_in_each_project() {
+    let temp = temp();
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let first = store.insert_project(&sample_project()).unwrap();
+    let second = store
+        .insert_project(&ProjectFields {
+            key: "/other".into(),
+            ..sample_project()
+        })
+        .unwrap();
+    let profile = store.insert_profile(&sample_profile()).unwrap();
+    for n in 0..55 {
+        let id = format!("aaaaaaaa-bbbb-4ccc-8ddd-{n:012}");
+        let mut entry = new_session(
+            if n == 54 { second } else { first },
+            SessionLaunch::Profile(profile),
+        );
+        entry.id = &id;
+        store.insert_session(&entry).unwrap();
+        let title = if n < 3 {
+            "中文 Ägent_%"
+        } else {
+            "其他会话"
+        };
+        store.set_session_title(&id, Some(title), true).unwrap();
+        store.archive_session(&id, n).unwrap();
+    }
+    store
+        .insert_session(&new_session(first, SessionLaunch::Profile(profile)))
+        .unwrap();
+
+    let times = |rows: Vec<Session>| {
+        rows.into_iter()
+            .map(|row| row.archived_at.unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        times(store.archived_sessions(first, "", 0, 50).unwrap()),
+        (4..54).rev().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        times(store.archived_sessions(first, "", 50, 50).unwrap()),
+        [3, 2, 1, 0]
+    );
+    assert_eq!(
+        times(
+            store
+                .archived_sessions(first, "中文 äGENT_%", 1, 1)
+                .unwrap()
+        ),
+        [1]
+    );
+    assert_eq!(
+        times(store.archived_sessions(second, "", 0, 50).unwrap()),
+        [54]
+    );
+    assert!(store.archived_sessions(first, "", 0, 0).unwrap().is_empty());
+    assert!(
+        store
+            .archived_sessions(first, "%x", 0, 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.latest_archived(None).unwrap().unwrap().1, 54);
+    store.delete_project(second).unwrap();
+    assert_eq!(store.latest_archived(None).unwrap().unwrap().1, 53);
+}
+
+#[test]
+fn reopening_resets_process_state_and_keeps_the_launch_and_transcript() {
+    let temp = temp();
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let project = store.insert_project(&sample_project()).unwrap();
+    let preset = sample_profile();
+    let profile = store.insert_profile(&preset).unwrap();
+    let entry = new_session(project, SessionLaunch::Profile(profile));
+    let id = entry.id;
+    let mut row = store.insert_session(&entry).unwrap();
+    let path = "/tmp/history-fixture.jsonl";
+    store
+        .bind_vendor_session(id, Some("vendor"), Some(path))
+        .unwrap();
+    store
+        .set_session_title(id, Some("原来的标题"), true)
+        .unwrap();
+    row.retired_usage.input = 100;
+    row.context_tokens = Some(72);
+    store.conn.execute(
+        "UPDATE sessions SET closing = 1, unread = 1, pid = 42, pid_started_at = 84,
+         spawn_uncertain = 1, last_error = 'failure', retired_input = ?2, dispatched_at = 12 WHERE id = ?1",
+        params![id, row.retired_usage.input as i64],
+    ).unwrap();
+    store
+        .save_transcripts(
+            &row,
+            None,
+            [CursorWrite {
+                path,
+                position: crate::agents::lines::Position {
+                    dev: 1,
+                    inode: 2,
+                    offset: 300,
+                },
+                tokens: Tokens {
+                    input: 20,
+                    output: 15,
+                    ..Tokens::default()
+                },
+                dedupe_key: Some("message".into()),
+                cost_usd: None,
+            }],
+            &Default::default(),
+        )
+        .unwrap();
+    store.archive_session(id, 1000).unwrap();
+    let before = store.load().unwrap();
+    assert!(
+        before.has_archived_sessions && before.sessions.is_empty() && before.transcripts.is_empty()
+    );
+
+    let ReopenedSession { row, transcripts } = store.reopen_session(id).unwrap();
+    assert_eq!(row.project_id, project);
+    assert_eq!(row.profile_id, Some(profile));
+    assert_eq!(row.state, "Dormant");
+    assert!(!row.closing && !row.unread && !row.spawn_uncertain);
+    assert_eq!(
+        (row.archived_at, row.pid_started_at, row.pid, row.last_error),
+        (None, None, None, None)
+    );
+    assert_eq!(
+        row.dispatched_at,
+        Some(12),
+        "an unconfirmed launch still gets checked on focus"
+    );
+    assert_eq!(row.title.as_deref(), Some("原来的标题"));
+    assert!(row.title_is_manual);
+    assert!(row.launch == preset.launch);
+    assert_eq!(row.vendor_session_id.as_deref(), Some("vendor"));
+    assert_eq!(row.transcript_path.as_deref(), Some(path));
+    assert_eq!(row.context_tokens, Some(72));
+    assert_eq!(row.retired_usage.input, 100);
+    assert_eq!(transcripts[path].position.offset, 300);
+    assert_eq!(transcripts[path].tokens.input, 20);
+    assert_eq!(transcripts[path].tokens.output, 15);
+    assert_eq!(transcripts[path].dedupe_key.as_deref(), Some("message"));
+    store.set_session_title(id, Some("新标题"), true).unwrap();
+    let repeated = store.reopen_session(id).unwrap();
+    assert_eq!(repeated.row.title.as_deref(), Some("新标题"));
+    assert!(!store.load().unwrap().has_archived_sessions);
+    assert!(matches!(
+        store.reopen_session("missing"),
+        Err(Error::NotFound)
+    ));
+}
+
+#[test]
 fn creates_private_database_with_connection_pragmas() {
     let temp = temp();
     let home = temp.path().join("state");

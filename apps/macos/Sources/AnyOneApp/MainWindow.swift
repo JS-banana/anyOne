@@ -27,6 +27,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let terminalPane = WorkspaceTerminalPane()
   private var subcallDrawer: WorkspaceSubcallDrawer?
   private var changesPopover: WorkspaceChangesPopover?
+  private var historyPopover: WorkspaceHistoryPopover?
+  private var historyReopening = false
+  private let historyButton = NSButton(
+    image: NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: "历史会话")!,
+    target: nil, action: nil)
   private var expandedGitProjects: Set<Int64> = []
   typealias SubmitSubcallCommand = (WorkspaceRuntime.Command, WorkspaceRuntime.Completion?) -> Void
   private let submitSubcallCommand: SubmitSubcallCommand?
@@ -158,12 +163,20 @@ final class MainWindow: NSObject, NSWindowDelegate {
     toggle.isBordered = false
     toggle.contentTintColor = .secondaryLabelColor
     toggle.toolTip = "显示或隐藏边栏"
+    historyButton.target = self
+    historyButton.action = #selector(openHistory)
+    historyButton.isBordered = false
+    historyButton.contentTintColor = .secondaryLabelColor
+    historyButton.toolTip = "历史会话（⌘Y）"
+    historyButton.setAccessibilityLabel("历史会话")
     titleBar.translatesAutoresizingMaskIntoConstraints = false
     systemMetricsView.translatesAutoresizingMaskIntoConstraints = false
     toggle.translatesAutoresizingMaskIntoConstraints = false
+    historyButton.translatesAutoresizingMaskIntoConstraints = false
     topBar.addSubview(titleBar)
     topBar.addSubview(systemMetricsView)
     topBar.addSubview(toggle)
+    topBar.addSubview(historyButton)
     content.addChild(split)
     root.addSubview(topBar)
     root.addSubview(split.view)
@@ -186,6 +199,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
       systemMetricsView.topAnchor.constraint(equalTo: topBar.topAnchor),
       systemMetricsView.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
       systemMetricsView.widthAnchor.constraint(equalToConstant: WorkspaceSystemMetricsView.width),
+      historyButton.trailingAnchor.constraint(
+        equalTo: systemMetricsView.leadingAnchor, constant: -8),
+      historyButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+      historyButton.widthAnchor.constraint(equalToConstant: WorkspaceHistoryPopover.buttonWidth),
+      historyButton.heightAnchor.constraint(equalToConstant: 26),
       split.view.topAnchor.constraint(equalTo: topBar.bottomAnchor),
       split.view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
       split.view.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -214,8 +232,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.restartDaemon = { [weak self] in self?.confirmDaemonRestart() }
     sidebarHost.rootView.openSettings = { [weak self] in self?.openSettings() }
     window.handleLogEscape = { [weak self] in self?.dismissFocusedSubcallDrawer() == true }
-    window.handleChangesKey = { [weak self] event in
-      self?.changesPopover?.state.handle(event) == true
+    window.handlePopoverKey = { [weak self] event in
+      if let history = self?.historyPopover { return history.handle(event) }
+      return self?.changesPopover?.state.handle(event) == true
     }
     sidebarState.onSubcallTick = { [weak self] now in self?.subcallDrawer?.refreshTime(now) }
     NotificationCenter.default.addObserver(
@@ -342,6 +361,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func updateWorkspace(_ snapshot: WorkspaceSnapshot) {
+    let previous = snapshotValue
+    let preferredProject = selectedSession?.projectID
     snapshotValue = snapshot
     updateSystemMetrics(snapshot.system)
     if let project = changesPopover?.state.project,
@@ -355,6 +376,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminal?.bind(to: nil)
     }
     updateWorkspacePresentation()
+    if let history = historyPopover,
+      previous?.historyRevision != snapshot.historyRevision
+        || previous?.projects.map(\.name) != snapshot.projects.map(\.name)
+        || preferredProject != selectedSession?.projectID
+    {
+      history.state.search(history.state.filter)
+    }
     guard let drawer = subcallDrawer else { return }
     guard
       let call = snapshot.subcallsBySession[drawer.call.session]?.first(where: {
@@ -492,6 +520,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func selectSession(_ id: UUID, userInitiated: Bool = true, confirmRecovery: Bool = false) {
     guard let session = snapshotValue?.sessions.first(where: { $0.id == id }) else { return }
+    let previousProject = selectedSession?.projectID
     if userInitiated { advanceSelectionRevision() }
     if selection != id { closeSubcallDrawer(restoreFocus: false) }
     let retry =
@@ -505,6 +534,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
       focusFailure = nil
       terminal?.bind(to: id, confirmRecovery: confirmRecovery)
       updateWorkspacePresentation()
+      if let history = historyPopover, previousProject != session.projectID {
+        history.state.search(history.state.filter)
+      }
     }
     if let terminal, !terminal.failed { window.makeFirstResponder(terminal) }
   }
@@ -620,6 +652,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func windowWillClose(_ notification: Notification) {
     setWindowVisibility(false)
     changesPopover?.close()
+    historyPopover?.close()
     closeSubcallDrawer(restoreFocus: false)
     sidebarState.stopTimeRefresh()
   }
@@ -703,6 +736,7 @@ extension MainWindow {
       project.git.state != AnyoneGitNotRepository.rawValue
     else { return }
     if changesPopover?.state.project == id { return }
+    historyPopover?.close()
     changesPopover?.close()
     let changes = WorkspaceChangesPopover(project: id, name: project.name)
     changesPopover = changes
@@ -752,6 +786,84 @@ extension MainWindow {
       view.window === window, !view.visibleRect.isEmpty
     else { return nil }
     return view
+  }
+
+  var historyHasKeyWindow: Bool { historyPopover?.isKeyWindow == true }
+  var canReopenLatest: Bool { snapshotValue?.hasArchivedSessions == true && !historyReopening }
+
+  @objc func openHistory() {
+    guard let workspace else { return }
+    if let historyPopover {
+      historyPopover.focusSearch()
+      return
+    }
+    changesPopover?.close()
+    let history = WorkspaceHistoryPopover()
+    historyPopover = history
+    history.onDismiss = { [weak self, weak history] in
+      guard let self, self.historyPopover === history else { return }
+      self.historyPopover = nil
+      if let terminal = self.terminal, !terminal.isHidden, !terminal.failed {
+        self.window.makeFirstResponder(terminal)
+      }
+    }
+    history.state.onQuery = { [weak self, weak workspace] filter, completion in
+      workspace?.submit(
+        .listHistory(preferredProject: self?.selectedSession?.projectID, filter: filter),
+        completion: completion)
+    }
+    history.state.onOpen = { [weak self] id in self?.reopenSession(id) }
+    history.show(from: historyButton)
+    history.state.search("")
+  }
+
+  func reopenSession(_ id: UUID?) {
+    guard let workspace, !historyReopening else { return }
+    historyReopening = true
+    historyPopover?.state.setReopenError(nil)
+    let revision = advanceSelectionRevision()
+    workspace.submit(.reopenSession(id)) { [weak self] result in
+      guard let self else { return }
+      self.historyReopening = false
+      switch result {
+      case .success(.session(let id)):
+        self.historyPopover?.close()
+        guard self.selectionRevision == revision, self.window.isVisible,
+          let project = self.snapshotValue?.sessions.first(where: { $0.id == id })?.projectID
+        else { return }
+        self.revealProject(project)
+        self.selectSession(id)
+      case .failure(let error):
+        guard self.window.isVisible else { return }
+        if self.historyPopover == nil { self.openHistory() }
+        self.historyPopover?.state.setReopenError(error)
+      default: break
+      }
+    }
+  }
+
+  func snapshotHistoryPNG(_ rows: [WorkspaceHistoryRow], now: Date) -> Data? {
+    guard let container = window.contentView else { return nil }
+    let state = WorkspaceHistoryState(now: now)
+    state.receive(rows)
+    let view = WorkspaceHistoryContent(state: state)
+    view.wantsLayer = true
+    view.layer?.backgroundColor = NSColor(srgbRed: 0.15, green: 0.16, blue: 0.20, alpha: 1).cgColor
+    view.layer?.borderWidth = 1
+    view.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+    view.layer?.cornerRadius = 10
+    view.layer?.shadowOpacity = 0.4
+    view.layer?.shadowRadius = 10
+    container.layoutSubtreeIfNeeded()
+    let anchor = container.convert(historyButton.bounds, from: historyButton)
+    let size = view.contentSize
+    view.frame = NSRect(
+      x: min(max(8, anchor.midX - size.width / 2), container.bounds.maxX - size.width - 8),
+      y: max(8, anchor.minY - size.height - 6),
+      width: size.width, height: size.height)
+    container.addSubview(view, positioned: .above, relativeTo: nil)
+    defer { view.removeFromSuperview() }
+    return snapshotPNG()
   }
 
   func snapshotChangesPNG(project: Int64, list: WorkspaceGitChanges) -> Data? {
