@@ -29,11 +29,11 @@ use runtime::{
     Access, AttachReply, Callback, Command, Input, ListMode, MOTION_QUEUE_LIMIT, Pointer,
     RemoteCallback, ResolvedSpawn, Screen, Shared, SpawnReply,
 };
-pub use runtime::{Error, Event, Runtime, Summary};
 pub(crate) use runtime::{
-    PASTE_TEXT_LIMIT, RemoteEvent, RestartList, Spawn, SpawnError, Spawned, StatusChange,
-    WRITE_LIMIT, utility_qos,
+    AttachFailure, PASTE_TEXT_LIMIT, RemoteEvent, RestartList, Spawn, SpawnError, Spawned,
+    StatusChange, WRITE_LIMIT, utility_qos,
 };
+pub use runtime::{Error, Event, Runtime, Summary};
 use session::{Catchup, DeferredInput, Redraw, Replay, Session};
 use std::{
     collections::{HashMap, VecDeque},
@@ -118,6 +118,7 @@ struct Driver<'a> {
     remote: HashMap<Uuid, u64>,
     spawning: HashMap<u32, PendingSpawn>,
     listing: HashMap<u32, PendingList>,
+    closing: HashMap<u32, (Uuid, u64, Instant)>,
     watches: HashMap<libc::pid_t, (Uuid, u64)>,
     remote_event: Option<Box<RemoteCallback>>,
     attaching: HashMap<u32, PendingAttach>,
@@ -146,6 +147,7 @@ impl<'a> Driver<'a> {
             remote: HashMap::new(),
             spawning: HashMap::new(),
             listing: HashMap::new(),
+            closing: HashMap::new(),
             watches: HashMap::new(),
             remote_event,
             attaching: HashMap::new(),
@@ -251,7 +253,7 @@ impl<'a> Driver<'a> {
                     self.socket =
                         Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
                     self.outdated_daemon = generation.zip(outdated);
-                    self.report_remote(RemoteEvent::DaemonUpdateAvailable(generation));
+                    self.report_remote(RemoteEvent::DaemonConnected(generation));
                 }
                 Handshake::Absent => return Ok(false),
                 Handshake::ReplacementPending(error) => {
@@ -314,6 +316,12 @@ impl<'a> Driver<'a> {
                 }
                 Err(error) => report_list(mode, self.remote_event.as_deref(), callback, Err(error)),
             },
+            Ok(false) if mode.restart_stage().is_some() => report_list(
+                mode,
+                self.remote_event.as_deref(),
+                callback,
+                Err(Error::System),
+            ),
             Ok(false) => report_list(mode, self.remote_event.as_deref(), callback, Ok(&[])),
             Err(error) => report_list(mode, self.remote_event.as_deref(), callback, Err(error)),
         }
@@ -377,12 +385,15 @@ impl<'a> Driver<'a> {
             // The daemon does not send Detached when this same socket attaches
             // again. Keep one local handle per attachment.
             if self.remote.contains_key(&uuid) || self.attaching.values().any(|p| p.uuid == uuid) {
-                return Err(Error::Invalid);
+                return Err(Error::Invalid.into());
             }
-            if !self.connect_for_control(false, callback)? {
-                return Err(Error::Unknown);
+            if !self
+                .connect_for_control(false, callback)
+                .map_err(AttachFailure::Connection)?
+            {
+                return Err(AttachFailure::Connection(Error::Unknown));
             }
-            self.request_id()
+            self.request_id().map_err(AttachFailure::from)
         })();
         match result {
             Ok(request_id) => {
@@ -501,15 +512,15 @@ impl<'a> Driver<'a> {
                         uuid,
                     });
                 }
-                self.attach_failed(pending.kind, error);
+                self.attach_failed(pending.kind, error.into());
             }
         }
     }
 
-    fn reply_attach(&self, reply: AttachReply, result: Result<u64, Error>) {
+    fn reply_attach(&self, reply: AttachReply, result: Result<u64, AttachFailure>) {
         match reply {
             AttachReply::Blocking(reply) => {
-                let _ = reply.send(result);
+                let _ = reply.send(result.map_err(Error::from));
             }
             AttachReply::Workspace(ticket) => {
                 self.report_remote(RemoteEvent::AttachResult(ticket, result))
@@ -517,7 +528,7 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn attach_failed(&mut self, kind: AttachKind, error: Error) {
+    fn attach_failed(&mut self, kind: AttachKind, error: AttachFailure) {
         match kind {
             AttachKind::New { reply, .. } => self.reply_attach(reply, Err(error)),
             AttachKind::Recover(id) => self.disconnect_session(id),
@@ -819,7 +830,11 @@ impl<'a> Driver<'a> {
             Message::Ok {
                 request_id: RESTORE_REQUEST,
             } => (),
-            Message::Ok { request_id } => self.redraw_reply(request_id, true),
+            Message::Ok { request_id } => {
+                if self.closing.remove(&request_id).is_none() {
+                    self.redraw_reply(request_id, true);
+                }
+            }
             Message::Error {
                 request_id: RESTORE_REQUEST,
                 ..
@@ -829,6 +844,12 @@ impl<'a> Driver<'a> {
             Message::Error {
                 request_id, code, ..
             } => {
+                if let Some((uuid, ticket, _)) = self.closing.remove(&request_id) {
+                    if code == ErrorCode::UnknownSession {
+                        self.report_remote(RemoteEvent::CloseUnknown(uuid, ticket));
+                    }
+                    return;
+                }
                 if request_id >= FIRST_INPUT_REQUEST {
                     if let Some((uuid, released)) = self
                         .socket
@@ -865,7 +886,12 @@ impl<'a> Driver<'a> {
                     if error == Error::DaemonIncompatible {
                         callback(0, Event::DaemonIncompatible);
                     }
-                    self.attach_failed(pending.kind, error);
+                    let failure = if code == ErrorCode::UnknownSession {
+                        AttachFailure::UnknownSession
+                    } else {
+                        error.into()
+                    };
+                    self.attach_failed(pending.kind, failure);
                 }
             }
             message @ Message::Attached { .. } => self.attached(message, callback),
@@ -962,11 +988,12 @@ impl<'a> Driver<'a> {
                 Err(Error::System),
             );
         }
+        self.closing.clear();
         for (_, pending) in self.spawning.drain() {
             let _ = pending.reply.send(Err(SpawnError::Uncertain));
         }
         for pending in mem::take(&mut self.attaching).into_values() {
-            self.attach_failed(pending.kind, Error::System);
+            self.attach_failed(pending.kind, AttachFailure::Connection(Error::System));
         }
         for id in mem::take(&mut self.remote).into_values() {
             self.disconnect_session(id);
@@ -1108,7 +1135,7 @@ impl<'a> Driver<'a> {
                 // Only deliver closes explicitly requested before shutdown.
                 for cmd in commands.drain(..) {
                     match cmd {
-                        Command::Close(_) | Command::CloseRemote(_) => self.command(cmd, callback),
+                        Command::Close(_) | Command::CloseRemote(..) => self.command(cmd, callback),
                         Command::ListSessions(mode) => {
                             report_list(
                                 mode,
@@ -1156,7 +1183,13 @@ impl<'a> Driver<'a> {
                     true
                 }
             });
-            let mut next = self.listing.values().map(|pending| pending.deadline).min();
+            self.closing.retain(|_, (_, _, deadline)| *deadline > now);
+            let mut next = self
+                .listing
+                .values()
+                .map(|pending| pending.deadline)
+                .chain(self.closing.values().map(|(_, _, deadline)| *deadline))
+                .min();
             let mut precise = false;
             let mut replay_pending = false;
             let mut control_queued = false;
@@ -1466,7 +1499,7 @@ impl<'a> Driver<'a> {
                 if let Some(uuid) = self.remove_session(id) {
                     if matches!(cmd, Command::Close(_)) {
                         if let Some(socket) = &mut self.socket {
-                            socket.close(uuid);
+                            socket.close(uuid, 0);
                         }
                     } else {
                         if let Some(socket) = &mut self.socket {
@@ -1480,16 +1513,24 @@ impl<'a> Driver<'a> {
                 }
             }
             Command::WatchExit(uuid, pid) => self.watch_exit(uuid, pid),
-            Command::CloseRemote(uuid) => {
+            Command::CloseRemote(uuid, ticket) => {
                 if let Some(&id) = self.remote.get(&uuid)
                     && let Some(s) = self.sessions.get_mut(&id)
                 {
                     s.end_writes(self.shared, id);
                 }
-                if self.connect_for_control(false, callback).is_ok()
-                    && let Some(socket) = &mut self.socket
-                {
-                    socket.close(uuid);
+                if self.connect_for_control(false, callback) == Ok(true) {
+                    let request_id = ticket
+                        .and_then(|ticket| {
+                            let request_id = self.request_id().ok()?;
+                            self.closing.insert(
+                                request_id,
+                                (uuid, ticket, Instant::now() + Duration::from_secs(2)),
+                            );
+                            Some(request_id)
+                        })
+                        .unwrap_or(0);
+                    self.socket.as_mut().unwrap().close(uuid, request_id);
                 }
             }
         }

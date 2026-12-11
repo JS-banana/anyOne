@@ -1,6 +1,7 @@
 pub(super) mod benchmark;
 mod commands;
 mod daemon_update;
+mod history;
 mod metadata;
 mod reconciliation;
 mod recovery;
@@ -118,6 +119,7 @@ enum Seen {
     VendorRoundDrained(Uuid),
     Snapshot(WorkspaceSnapshot, Instant, libc::mach_port_t),
     Command(CommandId, Result<Outcome, Error>),
+    History(CommandId, Vec<ArchivedSession>),
     Warning(Error),
     Rebuilt,
     DaemonDisconnected,
@@ -192,6 +194,9 @@ impl Client {
                     }
                     Event::Command { request, result } => Seen::Command(request, result),
                     Event::Changes { .. } => return,
+                    Event::History { request, sessions } => {
+                        Seen::History(request, sessions.to_vec())
+                    }
                     Event::Warning(error) => Seen::Warning(error),
                     Event::StoreRebuilt => Seen::Rebuilt,
                     Event::DaemonDisconnected => Seen::DaemonDisconnected,
@@ -577,20 +582,28 @@ fn close_records_intent_ignores_detached_and_archives_after_exit() {
         exit_now.recv_timeout(WAIT).unwrap();
         // A closing session can be detached before the owner sees Exit.
         reply(&mut conn, Wire::Detached { uuid });
+        let mut retained_exit = true;
         while let Some(req) = request(&mut conn) {
             let response = match req {
-                Request::List { request_id } => Wire::Sessions {
-                    request_id,
-                    sessions: vec![Remote {
-                        uuid,
-                        pid,
-                        size: SIZE,
-                        head: 0,
-                        tail: 0,
-                        exit: Some(Exit::Signal(libc::SIGHUP)),
-                        group_alive: false,
-                    }],
-                },
+                Request::List { request_id } => {
+                    assert!(row(&home, uuid).archived.is_none());
+                    let sessions = std::mem::take(&mut retained_exit)
+                        .then_some(Remote {
+                            uuid,
+                            pid,
+                            size: SIZE,
+                            head: 0,
+                            tail: 0,
+                            exit: Some(Exit::Signal(libc::SIGHUP)),
+                            group_alive: false,
+                        })
+                        .into_iter()
+                        .collect();
+                    Wire::Sessions {
+                        request_id,
+                        sessions,
+                    }
+                }
                 Request::Close {
                     request_id,
                     uuid: closed,
@@ -604,8 +617,7 @@ fn close_records_intent_ignores_detached_and_archives_after_exit() {
                 }
                 _ => panic!("unexpected request during close"),
             };
-            // The workspace may drop the socket before the last List/Detach
-            // reply; neither reply is required to finish the exit transaction.
+            // A final Detach can race workspace shutdown after archiving.
             if let Err(error) = conn.write_all(&response.encode().unwrap()) {
                 assert!(
                     matches!(
@@ -646,6 +658,188 @@ fn close_records_intent_ignores_detached_and_archives_after_exit() {
     assert_eq!(archived.state, "Exited");
     assert!(archived.pid.is_none());
     assert!(archived.error.is_none());
+    drop(client);
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_released_uuid_archives_once_with_or_without_a_queued_exit() {
+    for exit_queued in [true, false] {
+        let home = temp();
+        let f = Fixture::new(home.path());
+        f.warm();
+        let listener = bind(&f.home);
+        let peer = thread::spawn(move || {
+            let mut conn = accepted(listener, protocol::VERSION, 0);
+            empty_list(&mut conn);
+            let Request::Spawn {
+                request_id, uuid, ..
+            } = request(&mut conn).unwrap()
+            else {
+                panic!("expected initial Spawn")
+            };
+            reply(
+                &mut conn,
+                Wire::Spawned {
+                    request_id,
+                    uuid,
+                    pid: std::process::id() as i32,
+                },
+            );
+            let Request::Close {
+                request_id,
+                uuid: closed,
+            } = request(&mut conn).unwrap()
+            else {
+                panic!("expected Close")
+            };
+            assert_eq!(closed, uuid);
+            reply(&mut conn, Wire::Ok { request_id });
+            let Request::List { request_id } = request(&mut conn).unwrap() else {
+                panic!("expected List to confirm release")
+            };
+            if exit_queued {
+                reply(
+                    &mut conn,
+                    Wire::Exit {
+                        uuid,
+                        exit: Exit::Code(17),
+                    },
+                );
+            }
+            reply(&mut conn, Wire::Detached { uuid });
+            reply(
+                &mut conn,
+                Wire::Sessions {
+                    request_id,
+                    sessions: vec![],
+                },
+            );
+            if exit_queued {
+                let Request::Spawn {
+                    request_id,
+                    uuid: reopened,
+                    ..
+                } = request(&mut conn).unwrap()
+                else {
+                    panic!("expected Spawn after the observed exit")
+                };
+                assert_eq!(reopened, uuid);
+                reply(
+                    &mut conn,
+                    Wire::Error {
+                        request_id,
+                        code: ErrorCode::System,
+                        message: "fixture rejects spawn".into(),
+                    },
+                );
+            }
+            assert!(
+                request(&mut conn).is_none(),
+                "unexpected repeat List or Spawn"
+            );
+        });
+        let mut client = f.open();
+        let project = client.project(&f.project);
+        let uuid = client.launch(&f.project, project, 5);
+        let request = client.workspace.close_session(uuid).unwrap();
+        assert_eq!(client.result(request).unwrap(), Outcome::Done);
+        let (archived, ..) = client.snapshot(|s| s.has_archived_sessions && s.sessions.is_empty());
+        assert_eq!(archived.history_revision, 1);
+        let (exit, dispatch): (Option<i32>, Option<i64>) = db(&f.home)
+            .query_row(
+                "SELECT last_exit_code, dispatched_at FROM sessions WHERE id = ?1",
+                [model::uuid_text(&uuid)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(exit, exit_queued.then_some(17));
+        assert!(dispatch.is_some());
+        let reopen = client.workspace.reopen_session(Some(uuid)).unwrap();
+        assert_eq!(client.result(reopen).unwrap(), Outcome::Session(uuid));
+        let (reopened, ..) = client
+            .snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+        assert_eq!(reopened.history_revision, 2);
+        let saved = row(&f.home, uuid);
+        assert_eq!(saved.pid, (!exit_queued).then_some(std::process::id()));
+        assert_eq!(saved.started.is_some(), !exit_queued);
+        let dispatch: Option<i64> = db(&f.home)
+            .query_row(
+                "SELECT dispatched_at FROM sessions WHERE id = ?1",
+                [model::uuid_text(&uuid)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dispatch.is_some(), !exit_queued);
+        let focus = client.workspace.focus(uuid).unwrap();
+        if exit_queued {
+            assert!(matches!(
+                client.result(focus),
+                Err(Error::Runtime(RuntimeError::System))
+            ));
+        } else {
+            assert!(matches!(
+                client.result(focus),
+                Err(Error::OldProcessRunning)
+            ));
+        }
+        drop(client);
+        peer.join().unwrap();
+    }
+}
+
+#[test]
+fn close_unknown_confirms_release_without_waiting_for_a_list() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let listener = bind(&f.home);
+    let peer = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 0);
+        empty_list(&mut conn);
+        let Request::Spawn {
+            request_id, uuid, ..
+        } = request(&mut conn).unwrap()
+        else {
+            panic!("expected Spawn")
+        };
+        reply(
+            &mut conn,
+            Wire::Spawned {
+                request_id,
+                uuid,
+                pid: std::process::id() as i32,
+            },
+        );
+        let Request::Close {
+            request_id,
+            uuid: closed,
+        } = request(&mut conn).unwrap()
+        else {
+            panic!("expected Close")
+        };
+        assert_eq!(closed, uuid);
+        assert_ne!(request_id, 0);
+        reply(
+            &mut conn,
+            Wire::Error {
+                request_id,
+                code: ErrorCode::UnknownSession,
+                message: String::new(),
+            },
+        );
+        // Release may send Detach for the old local handle.
+        while let Some(req) = request(&mut conn) {
+            assert!(matches!(req, Request::Detach { uuid: detached, .. } if detached == uuid));
+        }
+    });
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let uuid = client.launch(&f.project, project, 5);
+    let close = client.workspace.close_session(uuid).unwrap();
+    assert_eq!(client.result(close).unwrap(), Outcome::Done);
+    let (archived, ..) = client.snapshot(|s| s.has_archived_sessions && s.sessions.is_empty());
+    assert_eq!(archived.history_revision, 1);
     drop(client);
     peer.join().unwrap();
 }

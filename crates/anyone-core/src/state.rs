@@ -1,9 +1,11 @@
 //! Application-wide workspace. The state thread is the only SQLite owner.
 
 mod attach;
+mod closing;
 mod commands;
 mod daemon_update;
 mod git_changes;
+mod history;
 mod instance;
 mod metadata;
 mod model;
@@ -29,6 +31,7 @@ pub use crate::{
 };
 pub use anyoned::protocol::{Size, Uuid};
 use commands::Action;
+pub use history::ArchivedSession;
 use model::State;
 pub use snapshot::{
     ProfileSnapshot, ProjectGitSnapshot, ProjectSnapshot, QuotaSnapshot, SessionSnapshot,
@@ -104,6 +107,10 @@ pub enum Event<'a> {
         request: CommandId,
         project: i64,
         summary: Option<&'a git::GitSummary>,
+    },
+    History {
+        request: CommandId,
+        sessions: &'a [ArchivedSession],
     },
 }
 

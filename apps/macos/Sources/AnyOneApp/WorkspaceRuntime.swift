@@ -41,6 +41,7 @@ enum WorkspaceOutcome: Equatable, Sendable {
   case profile(Int64)
   case session(UUID)
   case changes(Int64, WorkspaceGitChanges?)
+  case history([WorkspaceHistoryRow])
 }
 
 enum WorkspaceDiagnostic: Sendable {
@@ -122,6 +123,12 @@ final class WorkspaceCallbacks: Sendable {
         case UInt32(AnyoneWorkspaceChanges.rawValue):
           result = .success(
             .changes(borrowed.row_id, borrowed.changes.map { WorkspaceGitChanges($0.pointee) }))
+        case UInt32(AnyoneWorkspaceHistory.rawValue):
+          let list = borrowed.history?.pointee
+          result = .success(
+            .history(
+              UnsafeBufferPointer(start: list?.sessions, count: list?.session_count ?? 0)
+                .map(WorkspaceHistoryRow.init)))
         default: result = .success(.done)
         }
       } else {
@@ -217,6 +224,14 @@ final class WorkspaceHandle: @unchecked Sendable {
         }
       case .cachedChanges(let id): anyone_workspace_cached_changes(raw, id, &request)
       case .listChanges(let id): anyone_workspace_list_changes(raw, id, &request)
+      case .listHistory(let project, let filter):
+        withTerminalText(filter) { anyone_workspace_list_history(raw, project ?? 0, $0, &request) }
+      case .reopenSession(let id):
+        if let id {
+          withUnsafePointer(to: uuid(id)) { anyone_workspace_reopen_session(raw, $0, &request) }
+        } else {
+          anyone_workspace_reopen_session(raw, nil, &request)
+        }
       case .addProfile(let kind):
         withTerminalText(kind) { anyone_workspace_add_profile(raw, $0, &request) }
       case .updateProfile(let id, let field, let value):
@@ -263,6 +278,8 @@ final class WorkspaceRuntime {
     case refreshGit([Int64])
     case cachedChanges(Int64)
     case listChanges(Int64)
+    case listHistory(preferredProject: Int64?, filter: String)
+    case reopenSession(UUID?)
     case addProfile(String)
     case updateProfile(Int64, LaunchProfileForm.Field, String)
     case removeProfile(Int64)

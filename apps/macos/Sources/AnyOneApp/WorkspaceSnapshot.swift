@@ -123,11 +123,15 @@ struct WorkspaceSnapshot: Equatable, Sendable {
   var daemonAliveSessionsValid = false
   var quotas: [Quota] = []
   var system = SystemMetrics()
+  var hasArchivedSessions = false
+  var historyRevision: UInt64 = 0
 }
 
 extension WorkspaceSnapshot {
   // Copy inside the callback; no borrowed addresses in the Swift model.
   init(_ snapshot: AnyoneWorkspaceSnapshot) {
+    hasArchivedSessions = snapshot.has_archived_sessions
+    historyRevision = snapshot.history_revision
     projects = UnsafeBufferPointer(start: snapshot.projects, count: snapshot.project_count).map {
       Project(
         id: $0.id, name: copy($0.name) ?? "", root: copy($0.root) ?? "",

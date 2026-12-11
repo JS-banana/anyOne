@@ -25,6 +25,8 @@ pub struct WorkspaceSnapshot {
     pub system_cpu_history: Vec<f32>,
     pub system_mem_used_bytes: u64,
     pub system_mem_total_bytes: u64,
+    pub has_archived_sessions: bool,
+    pub history_revision: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -277,6 +279,8 @@ impl State {
             system_cpu_history: self.system.cpu_history.iter().copied().collect(),
             system_mem_used_bytes: self.system.sample.mem_used_bytes,
             system_mem_total_bytes: self.system.sample.mem_total_bytes,
+            has_archived_sessions: self.has_archived_sessions,
+            history_revision: self.history_revision,
         }));
         self.push.last = Some(Instant::now());
     }

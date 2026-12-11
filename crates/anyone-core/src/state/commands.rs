@@ -23,6 +23,8 @@ pub(super) enum Action {
     ReorderProjects(Vec<i64>),
     RefreshGit(Vec<i64>),
     ListChanges(i64, bool),
+    ListHistory(Option<i64>, String),
+    ReopenSession(Option<Uuid>),
     AddProfile(String),
     UpdateProfile(i64, profile::Field, String),
     RemoveProfile(i64),
@@ -51,6 +53,7 @@ impl Action {
                 | Self::ConfirmRecovery(..)
                 | Self::RestartDaemon { .. }
                 | Self::CloseSession(..)
+                | Self::ReopenSession(..)
         )
     }
 }
@@ -85,6 +88,18 @@ impl Workspace {
 
     pub fn list_changes(&self, project: i64, cached_only: bool) -> Result<CommandId, Error> {
         self.submit(Action::ListChanges(project, cached_only))
+    }
+
+    pub fn list_history(
+        &self,
+        preferred_project: Option<i64>,
+        filter: String,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::ListHistory(preferred_project, filter))
+    }
+
+    pub fn reopen_session(&self, uuid: Option<Uuid>) -> Result<CommandId, Error> {
+        self.submit(Action::ReopenSession(uuid))
     }
 
     pub fn add_profile(&self, kind: String) -> Result<CommandId, Error> {
@@ -252,6 +267,16 @@ impl State {
                 self.list_changes(request, project, cached_only);
                 return;
             }
+            Action::ListHistory(project, filter) => {
+                match self.list_history(project, &filter) {
+                    Ok(sessions) => (self.events)(Event::History {
+                        request,
+                        sessions: &sessions,
+                    }),
+                    Err(error) => self.complete(request, Err(error)),
+                }
+                return;
+            }
             action => self.apply(action),
         };
         self.complete_user(request, result);
@@ -345,6 +370,7 @@ impl State {
                 s.visible = visible;
             }
             Action::CloseSession(uuid) => self.close_session(uuid)?,
+            Action::ReopenSession(uuid) => return self.reopen_session(uuid).map(Outcome::Session),
             Action::RenameSession(uuid, title) => {
                 let index = self.index(uuid)?;
                 let s = &mut self.sessions[index];
@@ -364,6 +390,7 @@ impl State {
             Action::AddProject(_)
             | Action::RefreshGit(_)
             | Action::ListChanges(..)
+            | Action::ListHistory(..)
             | Action::CreateSession(..)
             | Action::RestartDaemon { .. }
             | Action::Focus(..)
@@ -415,6 +442,7 @@ impl State {
             return Err(Error::ProjectInUse);
         }
         self.store.delete_project(id)?;
+        self.refresh_history();
         self.projects.retain(|p| p.id != id);
         for request in self.git_changes.remove(id) {
             self.complete(request, Err(Error::NotFound));
@@ -424,7 +452,7 @@ impl State {
                 return true;
             }
             if s.remote.is_some() {
-                let _ = self.runtime.close_remote(s.uuid);
+                let _ = self.runtime.close_remote(s.uuid, None);
             }
             if let Some(id) = s.core_id {
                 let _ = self.runtime.release(id);
@@ -547,7 +575,7 @@ impl State {
         )?;
         let mut session = Session::new(uuid, row);
         session.queued_launch = true;
-        self.sessions.push(session);
+        self.insert_ordered_session(session);
         Ok(())
     }
 
@@ -602,6 +630,7 @@ impl State {
                 .and_then(|kind| agents::data_directory(kind, &spec.env, &spec.cwd));
             self.store
                 .record_dispatch(&s.row.id, time, directory.as_deref())?;
+            s.uuid_released = false;
             s.row.dispatched_at = Some(time);
             s.row.vendor_data_dir = directory;
             match self
@@ -765,13 +794,19 @@ impl State {
     fn close_session(&mut self, uuid: Uuid) -> Result<(), Error> {
         let index = self.index(uuid)?;
         let s = &mut self.sessions[index];
-        if !self.inventory.known && s.remote.is_none() && !s.row.spawn_uncertain {
-            let error = if self.inventory.incompatible {
+        let dormant = s.lifecycle() == Lifecycle::Dormant && !self.inventory.incompatible;
+        if !s.row.closing
+            && !s.uuid_released
+            && !dormant
+            && !self.inventory.known
+            && s.remote.is_none()
+            && !s.row.spawn_uncertain
+        {
+            return Err(Error::Runtime(if self.inventory.incompatible {
                 RuntimeError::DaemonIncompatible
             } else {
                 RuntimeError::System
-            };
-            return Err(Error::Runtime(error));
+            }));
         }
         if !s.row.closing {
             self.store.set_session_closing(&s.row.id, true)?;
@@ -779,24 +814,16 @@ impl State {
             s.pending_auth = None;
             self.push.pending = true;
         }
-        if !s.row.spawn_uncertain && ((s.remote.is_none() && s.core_id.is_none()) || s.ended()) {
-            if s.remote.is_some() {
-                self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
+        // Reclaim the exit subscription if another client displaced our attachment.
+        if s.displaced && s.remote.is_some() {
+            if let Some(id) = s.core_id.take() {
+                let _ = self.runtime.release(id);
             }
-            self.archive(index)?;
-        } else {
-            // An explicit close can reclaim the exit subscription if another
-            // client displaced our previous attachment.
-            if s.displaced && s.remote.is_some() {
-                if let Some(id) = s.core_id.take() {
-                    let _ = self.runtime.release(id);
-                }
-                s.displaced = false;
-            }
-            self.close_or_attach(index)?;
-            self.schedule_list();
+            s.displaced = false;
         }
-        Ok(())
+        let result = self.close_or_attach(index);
+        let archive = self.try_archive_closed(index);
+        result.and(archive)
     }
 }
 

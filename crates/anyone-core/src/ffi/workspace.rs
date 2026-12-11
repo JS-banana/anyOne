@@ -342,6 +342,8 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         system_cpu_history_count: snapshot.system_cpu_history.len(),
         system_mem_used_bytes: snapshot.system_mem_used_bytes,
         system_mem_total_bytes: snapshot.system_mem_total_bytes,
+        has_archived_sessions: snapshot.has_archived_sessions,
+        history_revision: snapshot.history_revision,
     });
 }
 
@@ -378,6 +380,7 @@ impl ForeignCallback {
             subcall_log: ptr::null(),
             error_detail: optional(None),
             changes: ptr::null(),
+            history: ptr::null(),
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -441,6 +444,32 @@ impl ForeignCallback {
                     }
                     Err(error) => event.status = error.into(),
                 }
+            }
+            state::Event::History { request, sessions } => {
+                let rows: Vec<_> = sessions
+                    .iter()
+                    .map(|session| AnyoneArchivedSession {
+                        uuid: session.uuid.into(),
+                        project_id: session.project_id,
+                        project_name: AnyoneText::borrowed(&session.project_name),
+                        agent_kind: AnyoneText::borrowed(&session.agent_kind),
+                        title: optional(session.title.as_deref()),
+                        model: optional(session.model.as_deref()),
+                        effort: optional(session.effort.as_deref()),
+                        archived_at: session.archived_at,
+                        starts_new_conversation: session.starts_new_conversation,
+                    })
+                    .collect();
+                let list = AnyoneHistoryList {
+                    sessions: array(&rows),
+                    session_count: rows.len(),
+                };
+                event.kind = AnyoneWorkspaceCommand;
+                event.outcome = AnyoneWorkspaceHistory;
+                event.request = request;
+                event.history = &list;
+                send(&event);
+                return;
             }
             state::Event::Changes {
                 request,

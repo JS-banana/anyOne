@@ -86,6 +86,19 @@ struct CopiedChanges {
     entries: Vec<(Vec<u8>, AnyoneGitChangeKind, u64, u64, bool, bool)>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct CopiedHistoryRow {
+    id: AnyoneUuid,
+    project: i64,
+    project_name: String,
+    agent: String,
+    title: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    archived_at: i64,
+    starts_new: bool,
+}
+
 #[derive(Debug)]
 struct Session {
     id: AnyoneUuid,
@@ -123,6 +136,7 @@ enum Seen {
     ),
     Dirty(u64, bool),
     Changes(u64, i64, Option<CopiedChanges>),
+    History(u64, Vec<CopiedHistoryRow>),
     SubcallLog(u64, AnyoneSubcallStream, bool, String),
     Reentrant(String, [AnyoneStatus; 3], bool),
 }
@@ -256,6 +270,28 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                             .collect(),
                     }),
                 )
+            }
+            AnyoneWorkspaceEventKind::AnyoneWorkspaceCommand
+                if event.outcome == AnyoneWorkspaceOutcome::AnyoneWorkspaceHistory =>
+            {
+                assert_eq!(event.status, AnyoneStatus::AnyoneOk);
+                let history = &*event.history;
+                let rows = input(history.sessions, history.session_count)
+                    .unwrap()
+                    .iter()
+                    .map(|row| CopiedHistoryRow {
+                        id: row.uuid,
+                        project: row.project_id,
+                        project_name: read(row.project_name).unwrap(),
+                        agent: read(row.agent_kind).unwrap(),
+                        title: read(row.title),
+                        model: read(row.model),
+                        effort: read(row.effort),
+                        archived_at: row.archived_at,
+                        starts_new: row.starts_new_conversation,
+                    })
+                    .collect();
+                Seen::History(event.request, rows)
             }
             AnyoneWorkspaceEventKind::AnyoneWorkspaceCommand => Seen::Result(
                 event.request,
@@ -1043,6 +1079,123 @@ while [ ! -e finish ]; do /bin/sleep .025; done
 }
 
 #[test]
+fn history_commands_copy_rows_and_return_session_ids_and_status() {
+    let temp = temp();
+    let home = temp.path();
+    fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
+    let uuid = crate::io::new_uuid().unwrap();
+    let id = std::str::from_utf8(uuid.as_bytes()).unwrap();
+    let (mut store, _) = store::Store::open_at(home).unwrap();
+    let project = store
+        .insert_project(&store::ProjectFields {
+            key: "history".into(),
+            name: "项目".into(),
+            root_path: home.to_str().unwrap().into(),
+            git_common_dir: None,
+            sort_order: 0,
+            created_at: 1,
+        })
+        .unwrap();
+    store
+        .insert_session(&store::NewSession {
+            id,
+            project_id: project,
+            cwd: home.to_str().unwrap(),
+            launch: store::SessionLaunch::Profile(2),
+            status: store::SessionStatus {
+                state: "Exited",
+                unread: false,
+                last_active_at: 1,
+            },
+            created_at: 1,
+        })
+        .unwrap();
+    store
+        .set_session_title(id, Some("中文 Topic"), true)
+        .unwrap();
+    store.archive_session(id, 123).unwrap();
+    drop(store);
+    let mut client = Client::open(home).unwrap();
+
+    // SAFETY: the client owns the live handle, and all argument buffers live through each call.
+    unsafe {
+        let mut filter = String::from("中文 tOpIc");
+        let request = client.enqueue(|ws, out| {
+            anyone_workspace_list_history(ws, project, AnyoneText::borrowed(&filter), out)
+        });
+        filter.clear();
+        let Seen::History(_, rows) =
+            client.wait(|e| matches!(e, Seen::History(id, _) if *id == request))
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            rows,
+            [CopiedHistoryRow {
+                id: uuid.into(),
+                project,
+                project_name: "项目".into(),
+                agent: "codex".into(),
+                title: Some("中文 Topic".into()),
+                model: Some("gpt-6.2-sol".into()),
+                effort: Some("high".into()),
+                archived_at: 123,
+                starts_new: true,
+            }]
+        );
+        assert_eq!(
+            client.command(|ws, out| anyone_workspace_reopen_session(ws, ptr::null(), out)),
+            (
+                AnyoneWorkspaceOutcome::AnyoneWorkspaceSessionId,
+                0,
+                Some(uuid.into())
+            )
+        );
+        assert_eq!(
+            client.command(|ws, out| anyone_workspace_reopen_session(ws, &uuid.into(), out)),
+            (
+                AnyoneWorkspaceOutcome::AnyoneWorkspaceSessionId,
+                0,
+                Some(uuid.into())
+            )
+        );
+        let request =
+            client.enqueue(|ws, out| anyone_workspace_list_history(ws, 0, optional(None), out));
+        let Seen::History(_, rows) =
+            client.wait(|e| matches!(e, Seen::History(id, _) if *id == request))
+        else {
+            unreachable!()
+        };
+        assert!(rows.is_empty());
+        let request = client
+            .enqueue(|ws, out| anyone_workspace_reopen_session(ws, &AnyoneUuid::default(), out));
+        assert!(matches!(
+            client.wait(|e| matches!(e, Seen::Result(id, ..) if *id == request)),
+            Seen::Result(_, AnyoneStatus::AnyoneWorkspaceNotFound, _, _, None),
+        ));
+        let bad_filter = [0xff];
+        let mut out = 42;
+        assert_eq!(
+            anyone_workspace_list_history(
+                client.ws,
+                0,
+                AnyoneText {
+                    ptr: bad_filter.as_ptr(),
+                    len: 1
+                },
+                &mut out
+            ),
+            AnyoneStatus::AnyoneInvalidArgument
+        );
+        assert_eq!(out, 0);
+        assert_eq!(
+            AnyoneStatus::from(state::Error::DaemonUpdating),
+            AnyoneStatus::AnyoneDaemonUpdating
+        );
+    }
+}
+
+#[test]
 fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
     use std::io::Write;
     use std::mem::{offset_of, size_of};
@@ -1089,6 +1242,22 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
             observed_effort
         );
         layout!(AnyoneWorkspaceSnapshot, quotas, quota_count);
+        layout!(
+            AnyoneWorkspaceSnapshot,
+            has_archived_sessions,
+            history_revision
+        );
+        layout!(AnyoneWorkspaceEvent, changes, history);
+        layout!(AnyoneHistoryList, sessions, session_count);
+        layout!(
+            AnyoneArchivedSession,
+            uuid,
+            project_id,
+            project_name,
+            title,
+            archived_at,
+            starts_new_conversation
+        );
         drop(input);
         let result = compiler.wait_with_output().unwrap();
         assert!(
@@ -1157,6 +1326,8 @@ fn workspace_session_exposes_observed_usage_during_callback() {
         system_cpu_history: vec![11.0, 19.5],
         system_mem_used_bytes: 512,
         system_mem_total_bytes: 1024,
+        has_archived_sessions: true,
+        history_revision: 7,
         quotas: vec![
             state::QuotaSnapshot {
                 agent_kind: "claude".into(),
@@ -1183,6 +1354,8 @@ fn workspace_session_exposes_observed_usage_during_callback() {
         assert_eq!(snapshot.system_cpu_percent, 19.5);
         assert_eq!(snapshot.system_mem_used_bytes, 512);
         assert_eq!(snapshot.system_mem_total_bytes, 1024);
+        assert!(snapshot.has_archived_sessions);
+        assert_eq!(snapshot.history_revision, 7);
         // SAFETY: the array and all its text buffers are live during this callback.
         unsafe {
             let history = input(

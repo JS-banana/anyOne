@@ -25,15 +25,24 @@ pub(crate) struct CursorWrite<'a> {
 
 pub(super) fn load(
     tx: &Transaction<'_>,
+    id: Option<&str>,
 ) -> Result<HashMap<String, BTreeMap<String, SavedCursor>>, Error> {
     let mut saved = HashMap::<String, BTreeMap<_, _>>::new();
-    let mut query = tx.prepare(
+    let condition = if id.is_some() {
+        " AND session_id = ?1"
+    } else {
+        ""
+    };
+    let mut query = tx.prepare(&format!(
         "SELECT session_id, path, dev, inode, offset, dedupe_key, input, cache_read,
                 cache_write, output, reasoning, transcript_cursors.cost_usd, cost_scanned
          FROM transcript_cursors JOIN sessions ON sessions.id = session_id
-         WHERE archived_at IS NULL",
-    )?;
-    let mut rows = query.query([])?;
+         WHERE archived_at IS NULL{condition}",
+    ))?;
+    let mut rows = match id {
+        Some(id) => query.query([id])?,
+        None => query.query([])?,
+    };
     while let Some(row) = rows.next()? {
         saved.entry(row.get(0)?).or_default().insert(
             row.get(1)?,

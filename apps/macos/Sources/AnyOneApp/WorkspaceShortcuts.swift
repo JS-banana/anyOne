@@ -5,7 +5,7 @@ struct WorkspaceShortcut {
     case newSession, choosePreset
     case select(Int)
     case cycle(Int)
-    case close, addProject, sidebar, changes
+    case close, addProject, sidebar, changes, history, reopenLatest
   }
 
   let action: Action
@@ -17,6 +17,8 @@ struct WorkspaceShortcut {
     Self(action: .newSession, title: "新建会话", key: "n"),
     Self(action: .choosePreset, title: "用预设新建会话…", key: "n", modifiers: [.command, .shift]),
     Self(action: .close, title: "关闭会话", key: "w"),
+    Self(action: .history, title: "历史会话…", key: "y"),
+    Self(action: .reopenLatest, title: "重新打开最近关闭的会话", key: "t", modifiers: [.command, .shift]),
     Self(action: .cycle(1), title: "下一个会话", key: "]", modifiers: [.command, .shift]),
     Self(action: .cycle(-1), title: "上一个会话", key: "[", modifiers: [.command, .shift]),
   ]
@@ -51,10 +53,10 @@ struct WorkspaceShortcut {
 class WorkspaceWindow: NSWindow {
   var handleShortcut: ((WorkspaceShortcut.Action) -> Bool)?
   var handleLogEscape: (() -> Bool)?
-  var handleChangesKey: ((NSEvent) -> Bool)?
+  var handlePopoverKey: ((NSEvent) -> Bool)?
 
   override func sendEvent(_ event: NSEvent) {
-    if event.type == .keyDown, attachedSheet == nil, handleChangesKey?(event) == true { return }
+    if event.type == .keyDown, attachedSheet == nil, handlePopoverKey?(event) == true { return }
     if event.type == .keyDown, event.keyCode == 53, attachedSheet == nil,
       event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty,
       handleLogEscape?() == true
@@ -133,7 +135,10 @@ extension MainWindow: NSMenuItemValidation {
   }
 
   private func canPerform(_ action: WorkspaceShortcut.Action) -> Bool {
-    guard workspace != nil, window.isKeyWindow, window.attachedSheet == nil else { return false }
+    let historyShortcut = action == .history || action == .reopenLatest
+    guard workspace != nil, window.attachedSheet == nil,
+      window.isKeyWindow || (historyShortcut && historyHasKeyWindow)
+    else { return false }
     switch action {
     case .newSession: return currentProject != nil && defaultProfile != nil
     case .choosePreset: return currentProject != nil
@@ -143,6 +148,8 @@ extension MainWindow: NSMenuItemValidation {
     case .close:
       return selectedSession.map { WorkspacePresentation.canClose($0.lifecycle) } ?? false
     case .changes: return selectedGitProject != nil
+    case .reopenLatest: return canReopenLatest
+    case .history: return true
     case .addProject, .sidebar: return true
     }
   }
@@ -168,6 +175,8 @@ extension MainWindow: NSMenuItemValidation {
     case .close: closeSelectedSession(nil)
     case .changes:
       if let project = selectedGitProject { openChanges(project.id) }
+    case .history: openHistory()
+    case .reopenLatest: reopenSession(nil)
     case .addProject: addProject(nil)
     case .sidebar: toggleSidebar(nil)
     }

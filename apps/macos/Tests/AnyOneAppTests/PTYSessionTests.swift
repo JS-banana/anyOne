@@ -880,6 +880,46 @@ extension PTYSessionTests {
     }
   }
 
+  @Test @MainActor func reopenLatestShortcutIsEnabledOnlyWithHistoryAndFocusesTheSession()
+    async throws
+  {
+    _ = NSApplication.shared
+    let nativeWindow = VisibleKeyWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: nativeWindow) {
+      main, workspace, project, preset, cwd in
+      let menu = try #require(main.workspaceMenus().first?.submenu)
+      let history = try #require(menu.item(withTitle: "历史会话…"))
+      let reopen = try #require(menu.item(withTitle: "重新打开最近关闭的会话"))
+      #expect(history.keyEquivalent == "y" && history.keyEquivalentModifierMask == .command)
+      #expect(main.validateMenuItem(history))
+      #expect(!main.validateMenuItem(reopen))
+      #expect(
+        reopen.keyEquivalent == "t" && reopen.keyEquivalentModifierMask == [.command, .shift])
+      let created = try await submit(
+        .createSession(projectID: project.id, cwd: cwd.path, profileID: preset.id), to: workspace)
+      guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
+      let previous = try #require(workspace.snapshot?.sessions.first { $0.id == id }?.coreID)
+      _ = try await submit(.closeSession(id), to: workspace)
+      try await until { main.validateMenuItem(reopen) }
+      let key = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0,
+          windowNumber: nativeWindow.windowNumber, context: nil,
+          characters: "T", charactersIgnoringModifiers: "T", isARepeat: false, keyCode: 17))
+      #expect(nativeWindow.performKeyEquivalent(with: key))
+      try await until { main.selection == id && workspace.snapshot?.focused == id }
+      try await until {
+        workspace.snapshot?.sessions.contains {
+          $0.id == id && $0.coreID != nil && $0.coreID != previous
+        }
+          == true
+      }
+      #expect(!main.validateMenuItem(reopen))
+    }
+  }
+
   @Test @MainActor func switchingQueuesKeyReleaseAndFocusForTheCorrectSessions() async throws {
     try await withWorkspaceWindow { window, workspace, project, preset, cwd in
       let (first, second) = try await createPair(
