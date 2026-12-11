@@ -12,6 +12,11 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     case profile(WorkspaceSnapshot.Profile)
   }
 
+  private struct EditKey: Hashable {
+    let profile: Int64
+    let field: Field
+  }
+
   let window: WorkspaceWindow
   private let submit: Submit?
   private let table = NSTableView()
@@ -33,7 +38,13 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private var profiles: [WorkspaceSnapshot.Profile] = []
   private var selectingRow = false
   private var selection: WorkspaceSnapshot.Profile?
-  private var pendingEdits: [Field: (UUID, String)] = [:]
+  private var pendingEdits: [EditKey: (token: UUID, value: String)] = [:]
+  private var saveErrors: [EditKey: String] = [:]
+  private var draftErrors: [Field: String] = [:]
+  private var pendingCommands: [UUID: String] = [:]
+  private var finishing = false
+  private var drain: CheckedContinuation<[String], Never>?
+  private var drainTimeout: Task<Void, Never>?
   private var adding = false
 
   init(submit: Submit? = nil) {
@@ -67,9 +78,49 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
 
   func windowWillClose(_ notification: Notification) { select(nil) }
 
+  func finishEditingForTermination(timeout: Duration = .seconds(1)) async -> [String] {
+    // Resigning the field editor can synchronously submit the final edit.
+    window.makeFirstResponder(nil)
+    finishing = true
+    guard !pendingCommands.isEmpty else { return [] }
+    return await withCheckedContinuation { continuation in
+      drain = continuation
+      drainTimeout = Task { [weak self] in
+        do { try await Task.sleep(for: timeout) } catch { return }
+        guard let self else { return }
+        self.finishDrain(with: Set(self.pendingCommands.values).sorted())
+      }
+    }
+  }
+
+  private func finishDrain(with fields: [String]) {
+    guard let drain else { return }
+    self.drain = nil
+    drainTimeout?.cancel()
+    drainTimeout = nil
+    drain.resume(returning: fields)
+  }
+
+  private func submitPreset(
+    _ command: WorkspaceRuntime.Command, title: String,
+    completion: @escaping WorkspaceRuntime.Completion
+  ) {
+    guard let submit, !finishing else { return }
+    let token = UUID()
+    pendingCommands[token] = title
+    submit(command) { [weak self] result in
+      guard let self else { return }
+      completion(result)
+      self.pendingCommands.removeValue(forKey: token)
+      if self.pendingCommands.isEmpty { self.finishDrain(with: []) }
+    }
+  }
+
   func receive(_ profiles: [WorkspaceSnapshot.Profile]) {
     guard profiles != self.profiles else { return }
     self.profiles = profiles
+    let ids = Set(profiles.map(\.id))
+    saveErrors = saveErrors.filter { ids.contains($0.key.profile) }
     rows = AgentAppearance.kinds.flatMap { kind -> [Row] in
       let group = profiles.filter { $0.agentKind == kind }.sorted {
         ($0.sortOrder, $0.id) < ($1.sortOrder, $1.id)
@@ -103,60 +154,89 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     form.isHidden = profile == nil
     empty.isHidden = profile != nil
     if changed {
-      pendingEdits.removeAll()
+      draftErrors.removeAll()
       setCommandError(nil)
     }
     guard let profile else { return }
-    let saved = LaunchProfileForm(profile)
-    let validation = saved.validate(kind: profile.agentKind)
-    preview.stringValue = validation?.preview ?? "—"
-    preview.toolTip = validation?.preview
     if changed {
       let isShell = profile.agentKind == "shell"
       for field in Field.allCases {
         groups[field]?.isHidden = isShell && [.model, .effort, .extraArgs].contains(field)
-        setValue(saved[field], for: field)
-        setFieldError(validation?.errors[field], for: field)
       }
       effort.removeAllItems()
       effort.addItems(withObjectValues: Self.efforts(for: profile.agentKind))
-      effort.stringValue = saved.effort
       configureTabOrder()
     }
+    refreshFields(profile, changedSelection: changed)
     if focusName {
       window.makeFirstResponder(name)
       name.selectText(nil)
     }
   }
 
+  private func refreshFields(_ profile: WorkspaceSnapshot.Profile, changedSelection: Bool = false) {
+    let saved = LaunchProfileForm(profile)
+    let validation = saved.validate(kind: profile.agentKind)
+    preview.stringValue = validation?.preview ?? "—"
+    preview.toolTip = validation?.preview
+    for field in Field.allCases {
+      let key = EditKey(profile: profile.id, field: field)
+      let pending = pendingEdits[key]
+      if changedSelection || (!isEditing(field) && draftErrors[field] == nil) {
+        setValue(pending?.value ?? saved[field], for: field)
+      }
+      setFieldError(
+        draftErrors[field] ?? saveErrors[key] ?? (pending == nil ? validation?.errors[field] : nil),
+        for: field)
+    }
+  }
+
+  private func isEditing(_ field: Field) -> Bool {
+    switch field {
+    case .name: name.currentEditor() != nil
+    case .model: model.currentEditor() != nil
+    case .effort: effort.currentEditor() != nil
+    case .extraArgs: args.currentEditor() != nil
+    case .extraEnv: window.firstResponder === env
+    case .optionAsAlt: false
+    }
+  }
+
   // All native control events and the offscreen error fixture use this path.
   func commit(_ field: Field, value: String) {
-    guard let selection, !selectingRow else { return }
+    guard let selection, !selectingRow, !finishing,
+      profiles.contains(where: { $0.id == selection.id })
+    else { return }
+    let key = EditKey(profile: selection.id, field: field)
     let saved = LaunchProfileForm(selection)
     var candidate = saved
     candidate[field] = value
     guard let validation = candidate.validate(kind: selection.agentKind) else {
-      setFieldError("无法校验预设。", for: field)
+      let reason = "无法校验预设。"
+      draftErrors[field] = reason
+      setFieldError(reason, for: field)
       return
     }
     let reason = validation.errors[field] ?? validation.kindError
-    setFieldError(reason, for: field)
+    draftErrors[field] = reason
+    setFieldError(reason ?? saveErrors[key], for: field)
     guard reason == nil else { return }
     let normalized = validation.normalized[field]
     setValue(normalized, for: field)
-    guard let submit else { return }
-    if let pending = pendingEdits[field] {
-      guard pending.1 != normalized else { return }
-    } else {
-      guard saved[field] != normalized else { return }
-    }
+    guard submit != nil, (pendingEdits[key]?.value ?? saved[field]) != normalized else { return }
     let token = UUID()
-    pendingEdits[field] = (token, normalized)
-    submit(.updateProfile(selection.id, field, normalized)) { [weak self] result in
-      guard let self, self.pendingEdits[field]?.0 == token else { return }
-      self.pendingEdits.removeValue(forKey: field)
-      if case .failure(let error) = result, self.fieldError(field) == nil {
-        self.setFieldError(error.message, for: field)
+    pendingEdits[key] = (token, normalized)
+    saveErrors.removeValue(forKey: key)
+    setFieldError(nil, for: field)
+    submitPreset(.updateProfile(selection.id, field, normalized), title: field.title) {
+      [weak self] result in
+      guard let self, self.pendingEdits[key]?.token == token else { return }
+      self.pendingEdits.removeValue(forKey: key)
+      if case .failure(let error) = result {
+        self.saveErrors[key] = error.message
+        if self.selection?.id == key.profile, self.draftErrors[field] == nil {
+          self.setFieldError(error.message, for: field)
+        }
       }
     }
   }
@@ -185,6 +265,19 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     case .extraEnv: if env.string != value { env.string = value }
     case .optionAsAlt:
       alt.selectItem(at: LaunchProfileForm.options.firstIndex { $0.1 == value } ?? 0)
+    }
+  }
+
+  func value(for field: Field) -> String {
+    switch field {
+    case .name: name.stringValue
+    case .model: model.stringValue
+    case .effort: effort.stringValue
+    case .extraArgs: args.stringValue
+    case .extraEnv: env.string
+    case .optionAsAlt:
+      LaunchProfileForm.options.indices.contains(alt.indexOfSelectedItem)
+        ? LaunchProfileForm.options[alt.indexOfSelectedItem].1 : ""
     }
   }
 
@@ -502,14 +595,16 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   }
 
   @objc private func addProfile(_ item: NSMenuItem) {
-    guard let submit, let kind = item.representedObject as? String, !adding else { return }
+    guard submit != nil, let kind = item.representedObject as? String, !adding, !finishing else {
+      return
+    }
     window.makeFirstResponder(nil)
     setCommandError(nil)
     adding = true
-    submit(.addProfile(kind)) { [weak self] result in
+    submitPreset(.addProfile(kind), title: "新建预设") { [weak self] result in
       guard let self else { return }
       self.adding = false
-      guard self.window.isVisible else { return }
+      guard self.window.isVisible, !self.finishing else { return }
       switch result {
       case .success(.profile(let id)): self.select(id, focusName: true)
       case .failure(let error): self.setCommandError(error.message)
@@ -519,7 +614,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   }
 
   @objc private func confirmDelete() {
-    guard let selection, let submit, window.attachedSheet == nil else { return }
+    guard let selection, submit != nil, !finishing, window.attachedSheet == nil else { return }
     window.makeFirstResponder(nil)
     let alert = NSAlert()
     alert.alertStyle = .warning
@@ -530,16 +625,16 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     alert.beginSheetModal(for: window) { [weak self] response in
       guard response == .alertSecondButtonReturn else { return }
       self?.setCommandError(nil)
-      submit(.removeProfile(selection.id)) { [weak self] result in
+      self?.submitPreset(.removeProfile(selection.id), title: "删除预设") { [weak self] result in
         if case .failure(let error) = result { self?.setCommandError(error.message) }
       }
     }
   }
 
   @objc private func setDefault() {
-    guard let selection, let submit, !selection.isDefault else { return }
+    guard let selection, submit != nil, !selection.isDefault, !finishing else { return }
     setCommandError(nil)
-    submit(.setDefaultProfile(selection.id)) { [weak self] result in
+    submitPreset(.setDefaultProfile(selection.id), title: "默认预设") { [weak self] result in
       if case .failure(let error) = result { self?.setCommandError(error.message) }
     }
   }

@@ -1,6 +1,7 @@
 import AppKit
 import CAnyoneCore
 import QuartzCore
+import os
 
 @MainActor
 public enum AnyOneApplication {
@@ -323,6 +324,12 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     sleepAssertion.update(false)
     Task {
       await openingWorkspace?.value
+      let unfinished = await profileSettings?.finishEditingForTermination() ?? []
+      if !unfinished.isEmpty {
+        let fields = unfinished.joined(separator: "、")
+        Logger(subsystem: "anyOne", category: "ProfileSettings").warning(
+          "退出时等待预设命令超时（\(fields, privacy: .public)）")
+      }
       await mainWindow?.stop()
       await workspace?.shutdown()
       NSApp.reply(toApplicationShouldTerminate: true)
@@ -406,7 +413,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   @objc private func showProfileSettings() {
-    guard let workspace else { return }
+    guard !terminating, let workspace else { return }
     if profileSettings == nil {
       let settings = ProfileSettingsWindow { [weak workspace] command, completion in
         guard let workspace else {

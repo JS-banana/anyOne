@@ -40,7 +40,115 @@ struct ProfileSettingsTests {
     #expect(settings.fieldError(.name) == nil)
     #expect(settings.fieldError(.extraArgs) == nil)
     settings.select(1)
+    #expect(settings.fieldError(.name) == "核心拒绝了名称。")
     settings.commit(.extraArgs, value: "--no-daemon")
     #expect(submissions.count == 1)
+  }
+
+  @Test @MainActor func lateSnapshotsAndFailuresFollowTheEditedPreset() throws {
+    _ = NSApplication.shared
+    var commands: [WorkspaceRuntime.Command] = []
+    var replies: [WorkspaceRuntime.Completion] = []
+    let settings = ProfileSettingsWindow { command, reply in
+      commands.append(command)
+      if let reply { replies.append(reply) }
+    }
+    var first = profile(id: 1, env: "BASE=1")
+    var second = profile(id: 2, env: "OTHER=1")
+    settings.receive([first, second])
+
+    settings.commit(.extraEnv, value: "BASE=1\nNEW=2")
+    settings.select(2)
+    settings.select(1)
+    #expect(settings.value(for: .extraEnv) == "BASE=1\nNEW=2")
+    first.extraEnv = "BASE=1\nNEW=2"
+    first.extraArgs = "--no-daemon"
+    settings.receive([first, second])
+    let firstReply = try #require(replies.first)
+    firstReply(.success(.done))
+    #expect(settings.value(for: .extraEnv) == first.extraEnv)
+    #expect(settings.value(for: .extraArgs) == "--no-daemon")
+
+    settings.commit(.extraEnv, value: settings.value(for: .extraEnv) + "\nTHIRD=3")
+    if case .updateProfile(1, .extraEnv, "BASE=1\nNEW=2\nTHIRD=3")? = commands.last {
+      #expect(commands.count == 2)
+    } else {
+      Issue.record("更新应保留刚保存的环境变量")
+    }
+    settings.select(2)
+    let secondReply = try #require(replies.last)
+    secondReply(.failure(.init(status: AnyoneStoreError.rawValue)))
+    second.extraEnv = "OTHER=2"
+    settings.receive([first, second])
+    #expect(settings.fieldError(.extraEnv) == nil)
+    #expect(settings.value(for: .extraEnv) == "OTHER=2")
+    settings.select(1)
+    #expect(settings.fieldError(.extraEnv) == "无法读写工作区数据库")
+    #expect(settings.value(for: .extraEnv) == first.extraEnv)
+
+    settings.commit(.extraEnv, value: first.extraEnv + "\nRETRY=4")
+    settings.select(2)
+    settings.select(1)
+    #expect(settings.value(for: .extraEnv) == first.extraEnv + "\nRETRY=4")
+    let retryReply = try #require(replies.last)
+    retryReply(.failure(.stopped))
+    #expect(settings.fieldError(.extraEnv) == "工作区已关闭")
+  }
+
+  @Test @MainActor func terminationCommitsTheEditorAndWaitsForTheResult() async throws {
+    _ = NSApplication.shared
+    let (results, enqueue) = AsyncStream.makeStream(of: WorkspaceRuntime.Completion.self)
+    let settings = ProfileSettingsWindow { command, reply in
+      if case .updateProfile(1, .extraEnv, "BASE=1\nFINAL=2") = command, let reply {
+        enqueue.yield(reply)
+      }
+    }
+    settings.receive([profile(id: 1, env: "BASE=1")])
+    let root = try #require(settings.window.contentView)
+    let editor = try #require(environmentEditor(in: root))
+    #expect(settings.window.makeFirstResponder(editor))
+    editor.string = "BASE=1\nFINAL=2"
+
+    var drained = false
+    let draining = Task {
+      let result = await settings.finishEditingForTermination()
+      drained = true
+      return result
+    }
+    // Finish the stream when draining returns so a missing commit fails the test
+    // instead of leaving an iterator suspended.
+    let finish = Task {
+      let timedOut = await draining.value
+      enqueue.finish()
+      return timedOut
+    }
+    var iterator = results.makeAsyncIterator()
+    let reply = try #require(await iterator.next())
+    #expect(!drained)
+    reply(.success(.done))
+    #expect(await finish.value.isEmpty)
+  }
+
+  @Test @MainActor func terminationTimeoutReportsOnlyNamesOfPendingFields() async {
+    _ = NSApplication.shared
+    let settings = ProfileSettingsWindow { _, _ in }
+    settings.receive([profile(id: 1)])
+    settings.commit(.extraEnv, value: "KEY=fixture")
+    settings.commit(.name, value: "新名称")
+    let fields = await settings.finishEditingForTermination(timeout: .zero)
+    #expect(Set(fields) == ["名称", "环境变量"])
+  }
+
+  private func profile(id: Int64, env: String = "") -> WorkspaceSnapshot.Profile {
+    .init(
+      id: id, agentKind: "codex", name: "codex \(id)", model: nil, effort: nil,
+      optionAsAlt: AnyoneAltBoth.rawValue, isDefault: id == 1, extraEnv: env)
+  }
+
+  @MainActor private func environmentEditor(in view: NSView) -> NSTextView? {
+    if let editor = view as? NSTextView, editor.accessibilityLabel() == "环境变量" {
+      return editor
+    }
+    return view.subviews.lazy.compactMap { environmentEditor(in: $0) }.first
   }
 }
