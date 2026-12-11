@@ -79,7 +79,10 @@ final class WorkspaceTerminalPane: NSView {
     guard let drawer else { return }
     // The drawer is outside the stack that sizes the terminal and its banner.
     let area = convert(content.bounds, from: content)
-    let width = min(area.width, max(360, (area.width * 0.45).rounded()))
+    drawer.isHidden = area.isEmpty
+    guard !area.isEmpty else { return }
+    let width = min(
+      area.width, max(WorkspaceSubcallDrawer.minimumWidth, (area.width * 0.45).rounded()))
     drawer.frame = NSRect(x: area.maxX - width, y: area.minY, width: width, height: area.height)
   }
 

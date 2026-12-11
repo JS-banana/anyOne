@@ -41,6 +41,27 @@ struct WorkspaceTitleBarTests {
       memTotalBytes: 64 << 30)
   }
 
+  @Test func hiddenSystemMetricsKeepTheRenderedSampleUntilShown() throws {
+    let view = WorkspaceSystemMetricsView()
+    let cpu = try #require(view.subviews.first)
+    let graph = try #require(cpu.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+    view.update(system)
+    let oldPath = try #require(graph.path)
+
+    view.setDetail(.minimal)
+    let latest = WorkspaceSnapshot.SystemMetrics(
+      cpuPercent: 50, cpuHistory: [25, 50], memUsedBytes: 2 << 30, memTotalBytes: 64 << 30)
+    view.update(latest)
+    #expect(view.isHidden && view.metrics == latest)
+    #expect(graph.path == oldPath)
+    #expect(cpu.accessibilityLabel() == "系统 CPU 19%")
+
+    view.setDetail(.full)
+    #expect(!view.isHidden && graph.path != oldPath)
+    #expect(abs((graph.path?.currentPoint.y ?? 0) - 5.5) < 0.001)
+    #expect(cpu.accessibilityLabel() == "系统 CPU 50%")
+  }
+
   private var populatedSession: WorkspaceSnapshot.Session {
     var selected = session()
     selected.usage = .init(

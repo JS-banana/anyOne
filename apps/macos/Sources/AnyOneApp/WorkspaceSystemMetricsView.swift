@@ -57,12 +57,17 @@ final class WorkspaceSystemMetricsView: NSView {
     cpuLabels.removeAll(keepingCapacity: true)
     cpuText.contentsScale = scale
     memoryText.contentsScale = scale
-    updateLabels(previous: WorkspaceSnapshot.SystemMetrics())
+    if detail != .minimal { updateLabels(previous: WorkspaceSnapshot.SystemMetrics()) }
   }
 
   func setDetail(_ detail: WorkspaceTitleBarContent.Detail) {
     guard self.detail != detail else { return }
+    let wasHidden = self.detail == .minimal
     self.detail = detail
+    if wasHidden {
+      updateLabels(previous: WorkspaceSnapshot.SystemMetrics())
+      graph.path = Self.path(metrics.cpuHistory)
+    }
     updateVisibility()
   }
 
@@ -70,6 +75,7 @@ final class WorkspaceSystemMetricsView: NSView {
     guard self.metrics != metrics else { return }
     let old = self.metrics
     self.metrics = metrics
+    guard detail != .minimal else { return }
     updateLabels(previous: old)
     if old.cpuHistory != metrics.cpuHistory {
       graph.path = Self.path(metrics.cpuHistory)
