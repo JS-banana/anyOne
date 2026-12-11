@@ -330,6 +330,19 @@ mod tests {
             assert!(!result.errors[1].1.contains("fixture-secret"));
             assert_eq!(
                 anyone_profile_validate(
+                    text("pi"),
+                    form("test", "--api-key=fixture-secret", ""),
+                    Some(receive),
+                    context
+                ),
+                AnyoneInvalidArgument
+            );
+            assert!(result.preview.is_empty() && result.args.is_empty());
+            assert_eq!(result.errors[0].0, AnyoneProfileExtraArgs as u32);
+            assert!(result.errors[0].1.contains("--api-key"));
+            assert!(!result.errors[0].1.contains("fixture-secret"));
+            assert_eq!(
+                anyone_profile_validate(
                     text("unknown"),
                     form("test", "", ""),
                     Some(receive),

@@ -519,6 +519,29 @@ fn codex_recovery_keeps_the_saved_id_ahead_of_preset_positionals() {
 }
 
 #[test]
+fn legacy_pi_snapshot_does_not_launch_with_a_key_in_argv() {
+    let mut record = session(AgentKind::Pi, Path::new("/fixture"));
+    for json in [
+        r#"["--api-key","fixture-secret"]"#,
+        r#"["--api-key=fixture-secret"]"#,
+    ] {
+        record.launch.extra_args_json = json.into();
+        let error = build(
+            &record,
+            AgentKind::Pi,
+            &detected(),
+            (vec![], vec![]),
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error, LaunchError::InlineCredential("--api-key"));
+        assert!(!error.to_string().contains("fixture-secret"));
+    }
+}
+
+#[test]
 fn reserved_env_is_not_overridden_and_bad_snapshots_do_not_leak() {
     let temp = temp();
     let home = temp.path().join("h");

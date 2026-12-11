@@ -198,6 +198,7 @@ pub enum LaunchError {
     MissingCli(AgentKind),
     MissingNode,
     InvalidSnapshot,
+    InlineCredential(&'static str),
     CwdUnavailable,
     TranscriptAccess(io::ErrorKind),
     TranscriptDirectoryConflict,
@@ -210,6 +211,10 @@ impl fmt::Display for LaunchError {
             Self::MissingCli(kind) => write!(f, "找不到 {}", kind.as_str()),
             Self::MissingNode => f.write_str("找不到 node，无法启动 codex"),
             Self::InvalidSnapshot => f.write_str("会话启动快照无效"),
+            Self::InlineCredential(flag) => write!(
+                f,
+                "参数「{flag}」会把密钥放进启动命令，请通过提供方的环境变量设置密钥。"
+            ),
             Self::CwdUnavailable => f.write_str("会话原来的工作目录不可用"),
             Self::TranscriptDirectoryConflict => f.write_str("原转录与当前启动的数据目录不一致"),
             Self::TranscriptAccess(io::ErrorKind::PermissionDenied) => {
@@ -425,6 +430,9 @@ fn build(
     };
 
     let (options, extra) = launch_args(kind, &session.launch)?;
+    if let Some(flag) = crate::profile::inline_credential(kind, &extra) {
+        return Err(LaunchError::InlineCredential(flag));
+    }
     let mut argv = vec![executable.as_os_str().to_owned()];
     if kind == AgentKind::Codex
         && let Some(id) = resume

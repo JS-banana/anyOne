@@ -109,6 +109,14 @@ pub(crate) fn apply(
         }
         Field::ExtraArgs => {
             let args = parse_args(value).map_err(error)?;
+            if let Some(flag) = inline_credential(kind, &args) {
+                return Err(error(&format!(
+                    "参数「{flag}」会把密钥放进启动命令，请在「环境变量」中设置该提供方的密钥变量。"
+                )));
+            }
+            if let Some((flag, reason)) = unsupported_argument(kind, &args) {
+                return Err(error(&format!("参数「{flag}」{reason}")));
+            }
             if let Some(flag) = identity_argument(kind, &args) {
                 return Err(FieldError {
                     field,
@@ -118,7 +126,8 @@ pub(crate) fn apply(
             fields.launch.extra_args_json = serde_json::to_string(&args).unwrap();
         }
         Field::ExtraEnv => {
-            let vars = parse_environment(value).map_err(|reason| FieldError { field, reason })?;
+            let vars =
+                parse_environment(kind, value).map_err(|reason| FieldError { field, reason })?;
             fields.launch.extra_env_json = serde_json::to_string(&vars).unwrap();
         }
         Field::OptionAsAlt => {
@@ -211,8 +220,7 @@ fn format_args<'a>(args: impl IntoIterator<Item = &'a str>) -> String {
         .join(" ")
 }
 
-// Identity-related switches from each CLI's help. "--" would hide the
-// host-supplied identity arguments when this preset is used for recovery.
+// Identity-related switches from each CLI's help.
 const IDENTITY_FLAGS: &[(AgentKind, &[&str])] = &[
     (
         AgentKind::Claude,
@@ -225,7 +233,6 @@ const IDENTITY_FLAGS: &[(AgentKind, &[&str])] = &[
             "--fork-session",
             "--from-pr",
             "--teleport",
-            "--cloud",
             "--no-session-persistence",
         ],
     ),
@@ -244,9 +251,17 @@ const IDENTITY_FLAGS: &[(AgentKind, &[&str])] = &[
             "-c",
             "--fork",
             "--no-session",
-            "--session-dir",
         ],
     ),
+];
+
+const REMOTE_OPTIONS: &[(AgentKind, &[&str])] = &[
+    (AgentKind::Claude, &["--cloud", "--environment"]),
+    (
+        AgentKind::Codex,
+        &["--remote", "--remote-auth-token-env", "--cloud", "--env"],
+    ),
+    (AgentKind::Agy, &["--remote-agent"]),
 ];
 
 const CODEX_SUBCOMMANDS: &[&str] = &[
@@ -285,9 +300,6 @@ const CODEX_VALUE_OPTIONS: &[&str] = &[
     "--config",
     "--enable",
     "--disable",
-    "--remote",
-    "--remote-auth-token-env",
-    "--env",
     "-m",
     "--model",
     "--local-provider",
@@ -302,32 +314,88 @@ const CODEX_VALUE_OPTIONS: &[&str] = &[
     "--ask-for-approval",
 ];
 
-fn identity_argument(kind: AgentKind, args: &[String]) -> Option<&'static str> {
-    if args.iter().any(|arg| arg == "--") {
-        return Some("--");
+fn option_matches(kind: AgentKind, arg: &str, flag: &str) -> bool {
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    if kind == AgentKind::Agy {
+        name.starts_with('-') && name.trim_start_matches('-') == flag.trim_start_matches('-')
+    } else {
+        name == flag
     }
+}
+
+pub(crate) fn inline_credential(kind: AgentKind, args: &[String]) -> Option<&'static str> {
+    let flags: &[&str] = match kind {
+        AgentKind::Pi => &["--api-key"],
+        _ => &[],
+    };
+    flags.iter().copied().find(|flag| {
+        args.iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| option_matches(kind, arg, flag))
+    })
+}
+
+fn unsupported_argument(kind: AgentKind, args: &[String]) -> Option<(&'static str, &'static str)> {
+    let has_option = |flag| {
+        args.iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| option_matches(kind, arg, flag))
+    };
+    if let Some((_, flags)) = REMOTE_OPTIONS.iter().find(|(agent, _)| *agent == kind)
+        && let Some(flag) = flags.iter().copied().find(|flag| has_option(*flag))
+    {
+        return Some((flag, "用于远程会话，anyOne 目前只支持本机托管的会话。"));
+    }
+    match kind {
+        AgentKind::Claude => ["--bg", "--background"]
+            .into_iter()
+            .find(|flag| has_option(*flag))
+            .map(|flag| (flag, "会把会话移出 anyOne 托管的终端。")),
+        AgentKind::Pi if has_option("--agent-dir") => Some((
+            "--agent-dir",
+            "会更改 anyOne 查找转录的目录，请改在「环境变量」中设置 PI_CODING_AGENT_DIR。",
+        )),
+        AgentKind::Pi if has_option("--session-dir") => Some((
+            "--session-dir",
+            "会更改会话和转录的存放目录，anyOne 无法在该目录跟踪或恢复会话。",
+        )),
+        _ => None,
+    }
+}
+
+fn identity_argument(kind: AgentKind, args: &[String]) -> Option<&'static str> {
     if kind == AgentKind::Codex {
         let mut args = args.iter().map(String::as_str).peekable();
         while let Some(arg) = args.next() {
-            if arg == "--image" || arg.starts_with("--image=") || arg.starts_with("-i") {
-                // The image option consumes multiple values until the next option.
+            if arg == "--" {
+                break;
+            }
+            if matches!(arg, "--image" | "-i") {
+                // The spaced option consumes multiple values. An attached value
+                // (including --image=...) leaves the next token for parsing.
                 while args
                     .next_if(|word| !word.starts_with('-') || *word == "-")
                     .is_some()
                 {}
             } else if CODEX_VALUE_OPTIONS.contains(&arg) {
                 args.next();
-            } else if !arg.starts_with('-') || arg == "-" {
-                return CODEX_SUBCOMMANDS.iter().copied().find(|&name| name == arg);
+            } else if let Some(command) =
+                CODEX_SUBCOMMANDS.iter().copied().find(|&name| name == arg)
+            {
+                return Some(command);
             }
         }
         return None;
+    }
+    // These CLIs receive the host-supplied identity options after user args.
+    if args.iter().any(|arg| arg == "--") {
+        return Some("--");
     }
     let flags = IDENTITY_FLAGS.iter().find(|(agent, _)| *agent == kind)?.1;
     for arg in args {
         let name = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
         for &flag in flags {
-            if name == flag
+            if option_matches(kind, arg, flag)
                 || (kind == AgentKind::Claude
                     && flag.len() == 2
                     && name
@@ -341,7 +409,7 @@ fn identity_argument(kind: AgentKind, args: &[String]) -> Option<&'static str> {
     None
 }
 
-fn parse_environment(input: &str) -> Result<BTreeMap<&str, &str>, String> {
+fn parse_environment(kind: AgentKind, input: &str) -> Result<BTreeMap<&str, &str>, String> {
     let mut vars = BTreeMap::new();
     for (index, line) in input.lines().enumerate() {
         if line.trim().is_empty() {
@@ -364,6 +432,11 @@ fn parse_environment(input: &str) -> Result<BTreeMap<&str, &str>, String> {
         if reserved_environment_key(key) {
             return Err(format!(
                 "第 {n} 行的变量名 {key} 由 anyOne 管理，不能覆盖。"
+            ));
+        }
+        if kind == AgentKind::Pi && key == "PI_CODING_AGENT_SESSION_DIR" {
+            return Err(format!(
+                "第 {n} 行的变量名 {key} 会更改会话和转录的存放目录，anyOne 无法在该目录跟踪或恢复会话。"
             ));
         }
         if value.contains(['\r', '\0']) {
@@ -543,7 +616,8 @@ mod tests {
             "COLORTERM",
             "TERM_PROGRAM",
         ] {
-            let error = parse_environment(&format!("{key}=fixture-secret")).unwrap_err();
+            let error =
+                parse_environment(AgentKind::Claude, &format!("{key}=fixture-secret")).unwrap_err();
             assert!(error.contains(key) && !error.contains("fixture-secret"));
         }
         assert_eq!(preview(AgentKind::Shell, &fields.launch), "$SHELL -l");
@@ -570,18 +644,32 @@ mod tests {
                 Some(command)
             );
         }
-        for kind in KINDS.into_iter().filter(|&kind| kind != AgentKind::Shell) {
+        for kind in [AgentKind::Claude, AgentKind::Agy, AgentKind::Pi] {
             assert_eq!(identity_argument(kind, &["--".into()]), Some("--"));
+        }
+        for (raw, flag) in [
+            ("-conversation fixture", "--conversation"),
+            ("-resume=fixture", "--resume"),
+            ("--r fixture", "-r"),
+            ("--c=true", "-c"),
+        ] {
+            assert_eq!(
+                identity_argument(AgentKind::Agy, &parse_args(raw).unwrap()),
+                Some(flag)
+            );
         }
         for args in [
             "--model resume",
             "--config fork",
             "--model=resume",
-            "'prompt first' fork",
             "-c 'x=1' --no-daemon",
             "--model=other",
             "-m other",
             "--image file.png resume",
+            "--image file.png second.png resume",
+            "-i file.png second.png resume",
+            "-- -literal",
+            "-- fork",
         ] {
             assert_eq!(
                 identity_argument(AgentKind::Codex, &parse_args(args).unwrap()),
@@ -596,12 +684,78 @@ mod tests {
             identity_argument(AgentKind::Claude, &["-pr".into()]),
             Some("-r")
         );
-        assert_eq!(
-            identity_argument(
-                AgentKind::Codex,
-                &parse_args("--image=file.png second.png --no-daemon resume").unwrap()
-            ),
-            Some("resume")
-        );
+        for (raw, command) in [
+            ("'prompt first' fork", "fork"),
+            ("--image=fixture.png resume", "resume"),
+            ("-ifixture.png resume", "resume"),
+            ("--image=file.png second.png --no-daemon resume", "resume"),
+            ("--image file.png second.png --no-daemon resume", "resume"),
+        ] {
+            assert_eq!(
+                identity_argument(AgentKind::Codex, &parse_args(raw).unwrap()),
+                Some(command)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_untracked_storage_remote_sessions_and_inline_credentials() {
+        for &(kind, flags) in REMOTE_OPTIONS {
+            for &flag in flags {
+                let error = apply(
+                    kind,
+                    &mut blank(kind),
+                    Field::ExtraArgs,
+                    &format!("{flag}=fixture"),
+                )
+                .unwrap_err();
+                assert!(error.reason.contains(flag) && error.reason.contains("远程会话"));
+            }
+        }
+        for (kind, raw, hint) in [
+            (AgentKind::Claude, "--background", "移出"),
+            (AgentKind::Claude, "--bg", "移出"),
+            (AgentKind::Agy, "-remote-agent", "远程会话"),
+            (AgentKind::Pi, "--agent-dir /fixture", "PI_CODING_AGENT_DIR"),
+            (AgentKind::Pi, "--session-dir=/fixture", "存放目录"),
+            (AgentKind::Pi, "--api-key fixture-secret", "环境变量"),
+            (AgentKind::Pi, "--api-key=fixture-secret", "环境变量"),
+        ] {
+            let error = apply(kind, &mut blank(kind), Field::ExtraArgs, raw).unwrap_err();
+            assert!(error.reason.contains(hint) && !error.reason.contains("fixture-secret"));
+        }
+        let env = "PI_CODING_AGENT_SESSION_DIR=fixture-secret";
+        let error = apply(
+            AgentKind::Pi,
+            &mut blank(AgentKind::Pi),
+            Field::ExtraEnv,
+            env,
+        )
+        .unwrap_err();
+        assert!(error.reason.contains("存放目录") && !error.reason.contains("fixture-secret"));
+        for (kind, key) in [
+            (AgentKind::Pi, "PI_CODING_AGENT_DIR"),
+            (AgentKind::Claude, "CLAUDE_CONFIG_DIR"),
+            (AgentKind::Codex, "CODEX_HOME"),
+        ] {
+            assert!(
+                apply(
+                    kind,
+                    &mut blank(kind),
+                    Field::ExtraEnv,
+                    &format!("{key}=/fixture")
+                )
+                .is_ok()
+            );
+        }
+        for (kind, args) in [
+            (AgentKind::Claude, "--remote-control --model sonnet"),
+            (AgentKind::Agy, "--remote-control --project local"),
+            (AgentKind::Codex, "--sandbox read-only"),
+            (AgentKind::Codex, "-- --remote"),
+            (AgentKind::Pi, "--provider openai --no-tools"),
+        ] {
+            assert!(apply(kind, &mut blank(kind), Field::ExtraArgs, args).is_ok());
+        }
     }
 }
