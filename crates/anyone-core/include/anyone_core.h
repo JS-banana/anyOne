@@ -311,6 +311,25 @@ typedef enum AnyoneGitChangeKind AnyoneGitChangeKind;
 typedef uint32_t AnyoneGitChangeKind;
 #endif // __STDC_VERSION__ >= 202311L
 
+enum AnyoneProfileField
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneProfileAgentKind = 0,
+  AnyoneProfileName = 1,
+  AnyoneProfileModel = 2,
+  AnyoneProfileEffort = 3,
+  AnyoneProfileExtraArgs = 4,
+  AnyoneProfileExtraEnv = 5,
+  AnyoneProfileOptionAsAlt = 6,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneProfileField AnyoneProfileField;
+#else
+typedef uint32_t AnyoneProfileField;
+#endif // __STDC_VERSION__ >= 202311L
+
 enum AnyoneRenderResult
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
@@ -439,8 +458,14 @@ typedef struct {
   AnyoneText name;
   AnyoneText model;
   AnyoneText effort;
+  AnyoneText extra_args;
+  /**
+   * Preset overrides may contain secrets. Do not log.
+   */
+  AnyoneText extra_env;
   AnyoneOptionAsAlt option_as_alt;
   bool is_default;
+  int64_t sort_order;
 } AnyoneProfileSnapshot;
 
 /**
@@ -768,6 +793,36 @@ typedef struct {
   AnyoneText unmodified;
   bool composing;
 } AnyoneKeyEvent;
+
+typedef struct {
+  AnyoneText name;
+  AnyoneText model;
+  AnyoneText effort;
+  AnyoneText extra_args;
+  /**
+   * Preset overrides may contain secrets. Do not log.
+   */
+  AnyoneText extra_env;
+  AnyoneText option_as_alt;
+} AnyoneProfileForm;
+
+typedef struct {
+  AnyoneProfileField field;
+  AnyoneText reason;
+} AnyoneProfileError;
+
+typedef struct {
+  /**
+   * Valid fields are normalized even when another field fails validation.
+   */
+  AnyoneProfileForm normalized;
+  /**
+   * Empty if model, effort or extra arguments are invalid.
+   */
+  AnyoneText preview;
+  const AnyoneProfileError *errors;
+  size_t error_count;
+} AnyoneProfileValidation;
 
 /**
  * Dense row-major 16-byte cell. Colors are 0xAABBGGRR (RGBA bytes on macOS).
@@ -1269,6 +1324,64 @@ AnyoneStatus anyone_session_paste_paths_confirmed(const AnyoneRuntime *rt,
                                                   uint64_t id,
                                                   const AnyoneText *paths,
                                                   size_t count);
+
+/**
+ * Pure synchronous validation. Valid input returns AnyoneOk. Field errors
+ * return AnyoneInvalidArgument with details in the synchronous callback.
+ *
+ * # Safety
+ * All text ranges must be readable for the call. The callback must not unwind
+ * or keep pointers to the result or any of its fields after returning.
+ */
+AnyoneStatus anyone_profile_validate(AnyoneText kind,
+                                     AnyoneProfileForm form,
+                                     void (*callback)(void*, const AnyoneProfileValidation*),
+                                     void *ctx);
+
+/**
+ * Queues a new preset copied from the same kind's default, if present. Its
+ * row id is delivered via the AnyoneWorkspaceProfile outcome.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, readable kind and writable request output.
+ */
+AnyoneStatus anyone_workspace_add_profile(const AnyoneWorkspace *ws,
+                                          AnyoneText kind,
+                                          uint64_t *request);
+
+/**
+ * Queues an edit to one field of a preset. The state worker validates it
+ * against the preset's stored kind. Kind, default and ordering are immutable
+ * through this command.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, readable value and writable request output.
+ */
+AnyoneStatus anyone_workspace_update_profile(const AnyoneWorkspace *ws,
+                                             int64_t id,
+                                             uint32_t field,
+                                             AnyoneText value,
+                                             uint64_t *request);
+
+/**
+ * Queues preset deletion and promotes its successor if required.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_remove_profile(const AnyoneWorkspace *ws,
+                                             int64_t id,
+                                             uint64_t *request);
+
+/**
+ * Queues selection of the default preset for its kind.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_default_profile(const AnyoneWorkspace *ws,
+                                                  int64_t id,
+                                                  uint64_t *request);
 
 /**
  * Rebuild the runtime-wide glyph mapping. Returns the new generation, or 0

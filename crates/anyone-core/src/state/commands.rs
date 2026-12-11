@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     agents::{self, AgentKind, LaunchError},
-    observe,
+    observe, profile,
 };
 use std::{collections::HashSet, path::Path};
 
@@ -23,8 +23,8 @@ pub(super) enum Action {
     ReorderProjects(Vec<i64>),
     RefreshGit(Vec<i64>),
     ListChanges(i64, bool),
-    AddProfile(store::ProfileFields),
-    UpdateProfile(i64, store::ProfileFields),
+    AddProfile(String),
+    UpdateProfile(i64, profile::Field, String),
     RemoveProfile(i64),
     SetDefaultProfile(i64),
     CreateSession(Option<Uuid>, i64, PathBuf, i64),
@@ -87,16 +87,17 @@ impl Workspace {
         self.submit(Action::ListChanges(project, cached_only))
     }
 
-    pub fn add_profile(&self, profile: store::ProfileFields) -> Result<CommandId, Error> {
-        self.submit(Action::AddProfile(profile))
+    pub fn add_profile(&self, kind: String) -> Result<CommandId, Error> {
+        self.submit(Action::AddProfile(kind))
     }
 
     pub fn update_profile(
         &self,
         id: i64,
-        profile: store::ProfileFields,
+        field: profile::Field,
+        value: String,
     ) -> Result<CommandId, Error> {
-        self.submit(Action::UpdateProfile(id, profile))
+        self.submit(Action::UpdateProfile(id, field, value))
     }
 
     pub fn remove_profile(&self, id: i64) -> Result<CommandId, Error> {
@@ -289,25 +290,25 @@ impl State {
                     project.fields.sort_order = order as i64;
                 }
             }
-            Action::AddProfile(fields) => {
-                let id = self.store.insert_profile(&fields)?;
-                self.profiles.push(store::LaunchProfile { id, fields });
-                self.sort_profiles();
-                return Ok(Outcome::Profile(id));
-            }
-            Action::UpdateProfile(id, fields) => {
+            Action::AddProfile(kind) => return self.add_profile(&kind).map(Outcome::Profile),
+            Action::UpdateProfile(id, field, value) => {
                 let profile = self
                     .profiles
                     .iter_mut()
                     .find(|p| p.id == id)
                     .ok_or(Error::NotFound)?;
+                let mut fields = profile.fields.clone();
+                let kind = AgentKind::parse(&fields.agent_kind).ok_or(Error::Invalid)?;
+                profile::apply(kind, &mut fields, field, &value).map_err(Error::InvalidProfile)?;
                 self.store.update_profile(id, &fields)?;
                 profile.fields = fields;
-                self.sort_profiles();
             }
             Action::RemoveProfile(id) => {
-                self.store.delete_profile(id)?;
+                let promoted = self.store.delete_profile(id)?;
                 self.profiles.retain(|p| p.id != id);
+                if let Some(profile) = self.profiles.iter_mut().find(|p| Some(p.id) == promoted) {
+                    profile.fields.is_default = true;
+                }
                 for session in &mut self.sessions {
                     if session.row.profile_id == Some(id) {
                         session.row.profile_id = None;
@@ -373,8 +374,36 @@ impl State {
         Ok(Outcome::Done)
     }
 
-    fn sort_profiles(&mut self) {
+    fn add_profile(&mut self, kind: &str) -> Result<i64, Error> {
+        let agent = AgentKind::parse(kind).ok_or(Error::Invalid)?;
+        let same_kind = || self.profiles.iter().filter(|p| p.fields.agent_kind == kind);
+        let mut fields = same_kind()
+            .find(|p| p.fields.is_default)
+            .map_or_else(|| profile::blank(agent), |p| p.fields.clone());
+        let display_name = if agent == AgentKind::Shell {
+            "终端"
+        } else {
+            kind
+        };
+        let names: HashSet<_> = self
+            .profiles
+            .iter()
+            .map(|p| p.fields.name.as_str())
+            .collect();
+        fields.name = (1..)
+            .map(|n| format!("{display_name} 预设 {n}"))
+            .find(|name| !names.contains(name.as_str()))
+            .unwrap();
+        fields.is_default = same_kind().next().is_none();
+        fields.sort_order = same_kind().map(|p| p.fields.sort_order).max().map_or_else(
+            || profile::KINDS.iter().position(|&k| k == agent).unwrap() as i64,
+            |last| last.saturating_add(1),
+        );
+        profile::validate_copy(agent, &mut fields).map_err(Error::InvalidProfile)?;
+        let id = self.store.insert_profile(&fields)?;
+        self.profiles.push(store::LaunchProfile { id, fields });
         self.profiles.sort_by_key(|p| (p.fields.sort_order, p.id));
+        Ok(id)
     }
 
     fn remove_project(&mut self, id: i64) -> Result<(), Error> {

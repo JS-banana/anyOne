@@ -57,6 +57,7 @@ fn main() {
         "src/ffi.rs",
         "src/ffi/detect.rs",
         "src/ffi/input.rs",
+        "src/ffi/profile.rs",
         "src/ffi/render.rs",
         "src/ffi/runtime.rs",
         "src/ffi/session.rs",

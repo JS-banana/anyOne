@@ -1,7 +1,9 @@
-//! C entry points used by the macOS shell. Environment values never cross the ABI.
+//! C entry points used by the macOS shell. Preset editing exposes only the
+//! environment overrides saved in the preset, never the hydrated environment.
 
 mod detect;
 mod input;
+mod profile;
 mod render;
 mod runtime;
 mod session;
@@ -13,6 +15,7 @@ use std::{mem, slice};
 
 pub use detect::*;
 pub use input::*;
+pub use profile::*;
 pub use render::*;
 pub use runtime::*;
 pub use session::*;
@@ -242,8 +245,12 @@ pub struct AnyoneProfileSnapshot {
     pub name: AnyoneText,
     pub model: AnyoneText,
     pub effort: AnyoneText,
+    pub extra_args: AnyoneText,
+    /// Preset overrides may contain secrets. Do not log.
+    pub extra_env: AnyoneText,
     pub option_as_alt: AnyoneOptionAsAlt,
     pub is_default: bool,
+    pub sort_order: i64,
 }
 
 #[repr(C)]

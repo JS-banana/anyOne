@@ -129,4 +129,6 @@ $RUN codex "$WT" "$D/$WO-r2.md" gpt-6.2-sol xhigh --continue "$D/$WO.md"
 # 审查（codex astra，只读沙盒）：在被审 SHA 的 detached worktree 里
 git worktree add --detach "/tmp/anyone-review-$WO" <sha>
 $RUN codex "/tmp/anyone-review-$WO" "$D/$WO-review.md" gpt-6.2-astra xhigh -- --sandbox read-only
+# 第二轮：在原审查 worktree 里 git checkout --detach <修复 sha>，续接审查会话；exec resume 不接受 --sandbox，改传 -c
+$RUN codex "/tmp/anyone-review-$WO" "$D/$WO-review-r2.md" gpt-6.2-astra xhigh --continue "$D/$WO-review.md" -- -c 'sandbox_mode="read-only"'
 ```

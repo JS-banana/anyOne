@@ -1,6 +1,7 @@
 import AppKit
 import CAnyoneCore
 import QuartzCore
+import os
 
 @MainActor
 public enum AnyOneApplication {
@@ -80,6 +81,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private var mainWindow: MainWindow?
   private var terminal: TerminalView?
   private var workspace: WorkspaceRuntime?
+  private var profileSettings: ProfileSettingsWindow?
   private var openingWorkspace: Task<Void, Never>?
   private var welcomeObserver: UUID?
   private var terminating = false
@@ -105,6 +107,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     // Submit the first window as early as AppKit allows; do not await the core.
     let main = MainWindow(size: NSSize(width: 1080, height: 720), terminal: terminal)
     mainWindow = main
+    main.onOpenSettings = { [weak self] in self?.showProfileSettings() }
     main.window.contentMinSize = NSSize(width: 720, height: 440)
     main.window.animationBehavior = .none
     main.window.center()
@@ -300,6 +303,16 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     mainWindow?.updateWindowVisibility()
   }
 
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+    guard !terminating, let window = mainWindow?.window else { return false }
+    // Normal startup must still acquire the workspace lock before showing a window.
+    if case .window = mode, workspace == nil { return false }
+    guard !window.isVisible else { return true }
+    if window.isMiniaturized { window.deminiaturize(nil) }
+    showWindow()
+    return false
+  }
+
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -311,6 +324,12 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     sleepAssertion.update(false)
     Task {
       await openingWorkspace?.value
+      let unfinished = await profileSettings?.finishEditingForTermination() ?? []
+      if !unfinished.isEmpty {
+        let fields = unfinished.joined(separator: "、")
+        Logger(subsystem: "anyOne", category: "ProfileSettings").warning(
+          "退出时等待预设命令超时（\(fields, privacy: .public)）")
+      }
       await mainWindow?.stop()
       await workspace?.shutdown()
       NSApp.reply(toApplicationShouldTerminate: true)
@@ -393,10 +412,34 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
+  @objc private func showProfileSettings() {
+    guard !terminating, let workspace else { return }
+    if profileSettings == nil {
+      let settings = ProfileSettingsWindow { [weak workspace] command, completion in
+        guard let workspace else {
+          completion?(.failure(.stopped))
+          return
+        }
+        workspace.submit(command, completion: completion)
+      }
+      _ = workspace.observe { [weak settings] snapshot in settings?.receive(snapshot.profiles) }
+      if let snapshot = workspace.snapshot { settings.receive(snapshot.profiles) }
+      profileSettings = settings
+    }
+    profileSettings?.show()
+  }
+
   private func installMenu() {
     let menu = NSMenu()
     let appItem = NSMenuItem()
     appItem.submenu = NSMenu(title: "anyOne")
+    if workspace != nil {
+      let settings = NSMenuItem(
+        title: "设置…", action: #selector(showProfileSettings), keyEquivalent: ",")
+      settings.target = self
+      appItem.submenu?.addItem(settings)
+      appItem.submenu?.addItem(.separator())
+    }
     appItem.submenu?.addItem(
       withTitle: "退出 anyOne", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     menu.addItem(appItem)
