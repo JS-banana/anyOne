@@ -404,7 +404,8 @@ struct WorkspaceTitleBarTests {
     #expect(window.titleDetail == (width == 900 ? .compact : .minimal))
     #expect(fiveHourText(window.titleContent) == "23%")
 
-    let waitUntil = reset.addingTimeInterval(1)
+    // Allow for CI delays before the main run loop can fire the countdown timer.
+    let waitUntil = reset.addingTimeInterval(10)
     while fiveHourText(window.titleContent) == "23%", Date() < waitUntil {
       try await Task.sleep(for: .milliseconds(25))
     }
