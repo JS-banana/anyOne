@@ -80,13 +80,13 @@
 
 ## 5. 多 Agent 协作分工（本仓库的研发流程）
 
-> 2026-12-04 起（用户决定）：用户开通了 Codex Pro，开发与审查改走 **Codex**——`gpt-6.2-sol` 开发、`gpt-6.2-astra` 审查，两者搭配；**pi 暂停**，**agy（Neon、Carbon）暂无额度、不参与**。2026-11-30 至 12-04 期间开发走 pi、审查走 Neon、咨询走 Carbon。当前的派活计划见 [04 §执行计划](docs/04-roadmap.md)。
+> 2026-12-11 起（用户决定）：codex、pi、agy 都可以用，**主力开发用 codex 和 pi 的 GPT 模型**（`gpt-6.2-sol`；两者是不同账号，改动路径不重叠的单可以各派一家并行）；审查仍走 codex `gpt-6.2-astra`，界面单可再请 agy Neon 对照原型图。此前：2026-11-30 至 12-04 开发走 pi、审查走 Neon、咨询走 Carbon；12-04 至 12-10 开发与审查都走 codex，pi 暂停、agy 无额度。当前的派活计划见 [04 §执行计划](docs/04-roadmap.md)。
 
 | 角色 | 承担者 | 职责 |
 | :-- | :-- | :-- |
 | **主控** | Claude Code | 全局规划、方案定案、写派活单、验收（亲自跑验证命令、审阅 diff、看离屏渲染图）、维护文档和决策台账；亲自做 CLI 行为实测。**不直接写产品代码** |
-| **开发** | codex · `gpt-6.2-sol` | 按派活单实现代码和测试。思考档位默认 `high`；VT、IO、FFI、渲染、守护进程这类并发或性能敏感的切片用 `xhigh`；需要时改用 `gpt-6.2-astra` |
-| **审查** | codex · `gpt-6.2-astra`（只读沙盒） | 独立代码审查，同时审交互、界面（对照原型图）、文案和键位；与开发用不同的模型 |
+| **开发** | codex · `gpt-6.2-sol`；pi · `openai-codex/gpt-6.2-sol` | 按派活单实现代码和测试。思考档位默认 `high`；VT、IO、FFI、渲染、守护进程这类并发或性能敏感的切片用 `xhigh`；需要时改用 `gpt-6.2-astra` |
+| **审查** | codex · `gpt-6.2-astra`（只读沙盒）；界面可加 agy · `gemini-4-neon-high` | 独立代码审查，同时审交互、界面（对照原型图）、文案和键位；与开发用不同的模型 |
 | **方案讨论** | codex · `gpt-6.2-astra` | 出现架构分歧时，做独立评审或对抗式讨论 |
 | **界面实测** | codex computer use | 需要真实窗口的验证（前台、遮挡、切换 Space、界面操作）；屏幕解锁时才能用 |
 
@@ -115,16 +115,18 @@
 
 ```bash
 # 派活统一用 agent-dispatch 的脚本：stdin 传派活单、结果与日志分开、按进程退出判完成、错误关键字与停滞告警
+# 派活单放主检出的 .dispatch/（已被忽略），结果写在单子旁边：<slug>.<agent>.{result.md,log,session,exit}
 RUN=~/.claude/skills/agent-dispatch/scripts/run-agent.sh
-WO=m2-c; WT=../anyOne-wt/$WO; D=/tmp/anyone-wo
+WO=m4-a; WT=$PWD/../anyOne-wt/$WO; D=$PWD/.dispatch
 
-# 开发（codex sol）：一单一个 worktree
+# 开发（codex sol 或 pi sol）：一单一个 worktree
 git worktree add -b "wo/$WO" "$WT" main
-$RUN codex "$WT" "$D/$WO.md" "$D/$WO" gpt-6.2-sol xhigh
-# 返工：沿用同一个会话（thread_id 在 $D/$WO.log 开头）
-command codex exec resume <thread_id> - < "$D/$WO.rework-1.md"
+$RUN codex "$WT" "$D/$WO.md" gpt-6.2-sol xhigh --timeout 300
+$RUN pi "$WT" "$D/$WO.md" openai-codex/gpt-6.2-sol xhigh --timeout 300
+# 返工：续接同一个会话（脚本按上一轮的 .session 续接，要求同一工作目录）
+$RUN codex "$WT" "$D/$WO-r2.md" gpt-6.2-sol xhigh --continue "$D/$WO.md"
 
 # 审查（codex astra，只读沙盒）：在被审 SHA 的 detached worktree 里
 git worktree add --detach "/tmp/anyone-review-$WO" <sha>
-$RUN codex "/tmp/anyone-review-$WO" "$D/$WO.review.md" "$D/$WO.review" gpt-6.2-astra xhigh -- --sandbox read-only
+$RUN codex "/tmp/anyone-review-$WO" "$D/$WO-review.md" gpt-6.2-astra xhigh -- --sandbox read-only
 ```
