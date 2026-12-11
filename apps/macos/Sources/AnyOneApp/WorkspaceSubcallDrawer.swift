@@ -15,6 +15,7 @@ final class WorkspaceSubcallDrawer: NSView {
   private let cwd = NSTextField(labelWithString: "")
   private let status = NSTextField(labelWithString: "")
   private let warning = NSTextField(wrappingLabelWithString: "")
+  private let followNotice = NSTextField(labelWithString: "")
   private let streamPicker = NSSegmentedControl()
   private let closeButton = NSButton(
     image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭日志")!,
@@ -46,12 +47,15 @@ final class WorkspaceSubcallDrawer: NSView {
     closeButton.target = self
     closeButton.action = #selector(close)
 
-    for label in [cwd, status, warning, placeholder] {
+    for label in [cwd, status, warning, followNotice, placeholder] {
       label.font = .systemFont(ofSize: 11)
       label.textColor = .secondaryLabelColor
     }
     warning.maximumNumberOfLines = 3
     warning.lineBreakMode = .byTruncatingTail
+    followNotice.lineBreakMode = .byTruncatingTail
+    followNotice.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    followNotice.isHidden = true
 
     streamPicker.trackingMode = .selectOne
     streamPicker.segmentStyle = .rounded
@@ -65,7 +69,7 @@ final class WorkspaceSubcallDrawer: NSView {
     header.addView(closeButton, in: .trailing)
     header.alignment = .centerY
     header.spacing = 10
-    let details = NSStackView(views: [header, cwd, status, warning, streamPicker])
+    let details = NSStackView(views: [header, cwd, status, warning, followNotice, streamPicker])
     details.orientation = .vertical
     details.alignment = .leading
     details.spacing = 6
@@ -75,6 +79,7 @@ final class WorkspaceSubcallDrawer: NSView {
     header.widthAnchor.constraint(equalTo: details.widthAnchor, constant: -27).isActive = true
     cwd.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor).isActive = true
     warning.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor).isActive = true
+    followNotice.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor).isActive = true
 
     logView.isEditable = false
     logView.isSelectable = true
@@ -170,6 +175,9 @@ final class WorkspaceSubcallDrawer: NSView {
   func select(_ stream: WorkspaceSubcallStream?) {
     buffer.select(stream)
     followFailed = false
+    followNotice.isHidden = true
+    followNotice.stringValue = ""
+    followNotice.toolTip = nil
     streamPicker.selectedSegment = stream.flatMap { streams.firstIndex(of: $0) } ?? -1
     logView.string = ""
     placeholder.stringValue = stream == nil ? "没有可查看的日志文件" : "正在读取日志…"
@@ -198,6 +206,18 @@ final class WorkspaceSubcallDrawer: NSView {
     let atBottom = clip.bounds.maxY >= logView.bounds.maxY - 2
     var scrollY = origin.y
     switch edit {
+    case .stopped(let reason):
+      let message =
+        switch reason {
+        case .fileReplaced: "已停止跟随：日志文件已被替换，这个路径现在是另一个文件"
+        case .unknown: "已停止跟随"
+        }
+      followNotice.stringValue = message
+      followNotice.toolTip = message
+      followNotice.isHidden = false
+      if storage.length == 0 { placeholder.stringValue = message }
+      // The notice shrinks the viewport; scroll against its new bounds.
+      layoutSubtreeIfNeeded()
     case .replace(let text):
       storage.setAttributedString(attributed(text))
       logView.setSelectedRange(NSRange(location: 0, length: 0))

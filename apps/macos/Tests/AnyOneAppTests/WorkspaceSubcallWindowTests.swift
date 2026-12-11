@@ -53,6 +53,75 @@ struct WorkspaceSubcallWindowTests {
     #expect(commands == ["follow", "stop"])
   }
 
+  @Test(arguments: [true, false]) func replacedLogShowsNoticeUntilAnotherStreamOrCall(
+    hasText: Bool
+  ) throws {
+    _ = NSApplication.shared
+    var (snapshot, call) = fixture(stdoutPath: "/tmp/stdout")
+    let other = WorkspaceSnapshot.Subcall(
+      id: 2, session: call.session, pid: 43, agentKind: "codex", model: nil, effort: nil,
+      cwd: "/tmp", startedAt: call.startedAt, endedAt: nil, cpuNS: 0, stdinKind: 0,
+      stdoutPath: nil, stderrPath: "/tmp/other", resultPath: nil, warning: 0, warningLine: nil)
+    snapshot.subcallsBySession[call.session] = [call, other]
+    var commands: [WorkspaceSubcallStream] = []
+    let main = MainWindow(
+      size: NSSize(width: 900, height: 600),
+      submitSubcallCommand: { command, completed in
+        if case .followSubcallLog(_, let stream) = command { commands.append(stream) }
+        completed?(.success(.done))
+      })
+    defer { main.window.close() }
+    main.showSnapshot(snapshot, selected: call.session, collapsed: [], now: Date(), preview: nil)
+    main.openSubcall(call)
+    let root = try #require(main.window.contentView)
+    let drawer = try #require(subcallDrawer(in: root))
+    let details = try #require(drawer.subviews.compactMap { $0 as? NSStackView }.first)
+    let picker = try #require(
+      details.arrangedSubviews.compactMap { $0 as? NSSegmentedControl }.first)
+    let placeholder = try #require(drawer.subviews.compactMap { $0 as? NSTextField }.first)
+    let scroll = try #require(drawer.subviews.compactMap { $0 as? NSScrollView }.first)
+    let log = try #require(scroll.documentView as? NSTextView)
+    let previous = hasText ? "previous log\n" : ""
+    drawer.receive(.init(id: call.id, stream: .stderr, reset: true, text: previous))
+    drawer.receive(
+      .init(id: call.id, stream: .stderr, reset: false, text: "", stopReason: .fileReplaced))
+    drawer.receive(.init(id: call.id, stream: .stderr, reset: true, text: "late"))
+
+    let message = "已停止跟随：日志文件已被替换，这个路径现在是另一个文件"
+    let notice = try #require(
+      details.arrangedSubviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == message }
+    )
+    #expect(!notice.isHidden && notice.textColor == .secondaryLabelColor)
+    #expect(log.string == previous)
+    #expect(placeholder.isHidden == hasText)
+    if !hasText { #expect(placeholder.stringValue == message) }
+
+    #expect(picker.selectedSegment == 0)
+    try #require(picker.sendAction(picker.action, to: picker.target))
+    #expect(commands == [.stderr])
+    #expect(!notice.isHidden && notice.stringValue == message)
+
+    picker.selectedSegment = 1
+    try #require(picker.sendAction(picker.action, to: picker.target))
+    #expect(commands == [.stderr, .stdout])
+    #expect(notice.isHidden && notice.stringValue.isEmpty)
+    #expect(!placeholder.isHidden && placeholder.stringValue == "暂无输出")
+
+    drawer.receive(
+      .init(id: call.id, stream: .stdout, reset: false, text: "", stopReason: .fileReplaced))
+    #expect(!notice.isHidden)
+    #expect(!placeholder.isHidden && placeholder.stringValue == message)
+    main.openSubcall(other)
+    let newDrawer = try #require(subcallDrawer(in: root))
+    #expect(newDrawer.call.id == other.id && drawer.superview == nil)
+    let newDetails = try #require(newDrawer.subviews.compactMap { $0 as? NSStackView }.first)
+    #expect(
+      !newDetails.arrangedSubviews.compactMap { $0 as? NSTextField }.contains {
+        !$0.isHidden && $0.stringValue == message
+      })
+    #expect(commands == [.stderr, .stdout, .stderr])
+  }
+
   @Test(arguments: [true, false]) func removalOnlyReturnsFocusFromTheDrawer(drawerFocused: Bool)
     throws
   {
@@ -147,7 +216,8 @@ struct WorkspaceSubcallWindowTests {
     return view.subviews.lazy.compactMap { subcallDrawer(in: $0) }.first
   }
 
-  private func fixture() -> (WorkspaceSnapshot, WorkspaceSnapshot.Subcall) {
+  private func fixture(stdoutPath: String? = nil) -> (WorkspaceSnapshot, WorkspaceSnapshot.Subcall)
+  {
     let now = Date()
     let sessions = ["原会话", "目标会话"].map { title in
       WorkspaceSnapshot.Session(
@@ -160,7 +230,8 @@ struct WorkspaceSubcallWindowTests {
     let call = WorkspaceSnapshot.Subcall(
       id: 1, session: parent, pid: 42, agentKind: "codex", model: "sol", effort: "high",
       cwd: "/tmp", startedAt: now, endedAt: nil, cpuNS: 0, stdinKind: 0,
-      stdoutPath: nil, stderrPath: "/tmp/sample", resultPath: nil, warning: 0, warningLine: nil)
+      stdoutPath: stdoutPath, stderrPath: "/tmp/sample", resultPath: nil, warning: 0,
+      warningLine: nil)
     return (
       WorkspaceSnapshot(
         projects: [.init(id: 1, name: "样例", root: "/tmp")], profiles: [], sessions: sessions,

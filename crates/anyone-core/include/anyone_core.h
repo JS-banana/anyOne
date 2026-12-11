@@ -293,6 +293,20 @@ typedef enum AnyoneSubcallStream AnyoneSubcallStream;
 typedef uint32_t AnyoneSubcallStream;
 #endif // __STDC_VERSION__ >= 202311L
 
+enum AnyoneSubcallLogStopReason
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneSubcallLogFollowing = 0,
+  AnyoneSubcallLogFileReplaced = 1,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneSubcallLogStopReason AnyoneSubcallLogStopReason;
+#else
+typedef uint32_t AnyoneSubcallLogStopReason;
+#endif // __STDC_VERSION__ >= 202311L
+
 enum AnyoneGitChangeKind
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
@@ -658,14 +672,17 @@ typedef struct {
 } AnyoneWorkspaceSnapshot;
 
 /**
- * Borrowed until the callback returns. A reset replaces the previous text,
- * including when its text is empty. Otherwise append the text.
+ * Borrowed until the callback returns. When stop_reason is zero, a reset
+ * replaces the previous text (even if empty); otherwise append the text.
+ * A nonzero stop_reason marks the last event for this follow: text is empty
+ * and reset is false.
  */
 typedef struct {
   uint64_t id;
   AnyoneSubcallStream stream;
   bool reset;
   AnyoneText text;
+  AnyoneSubcallLogStopReason stop_reason;
 } AnyoneSubcallLog;
 
 typedef struct {

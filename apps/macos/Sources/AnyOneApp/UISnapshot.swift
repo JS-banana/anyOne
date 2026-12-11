@@ -104,6 +104,10 @@ struct UISnapshot: Sendable {
     else {
       throw Failure.window
     }
+    expanded.showSnapshotLog(
+      for: call, text: Self.stderrText.split(separator: "\n").suffix(4).joined(separator: "\n"),
+      stopped: true)
+    guard let stoppedDrawerPNG = expanded.snapshotPNG() else { throw Failure.window }
     let changes = Self.exampleChanges
     let gitExample = Self.example(
       at: now,
@@ -130,6 +134,7 @@ struct UISnapshot: Sendable {
         try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
         try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
+        try stoppedDrawerPNG.write(to: output(withSuffix: "subcall-log-stopped"), options: .atomic)
         try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)

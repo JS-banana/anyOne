@@ -30,23 +30,39 @@ enum WorkspaceSubcallStream: CaseIterable, Sendable {
 }
 
 struct WorkspaceSubcallLog: Sendable {
+  enum StopReason: Equatable, Sendable {
+    case fileReplaced, unknown
+  }
+
   let id: UInt64
   let stream: WorkspaceSubcallStream
   let reset: Bool
   let text: String
+  let stopReason: StopReason?
 
-  init(id: UInt64, stream: WorkspaceSubcallStream, reset: Bool, text: String) {
+  init(
+    id: UInt64, stream: WorkspaceSubcallStream, reset: Bool, text: String,
+    stopReason: StopReason? = nil
+  ) {
     self.id = id
     self.stream = stream
     self.reset = reset
     self.text = text
+    self.stopReason = stopReason
   }
 
   init?(_ borrowed: AnyoneSubcallLog) {
     guard let stream = WorkspaceSubcallStream.allCases.first(where: { $0.code == borrowed.stream })
     else { return nil }
+    let stopReason: StopReason? =
+      switch borrowed.stop_reason {
+      case AnyoneSubcallLogFollowing.rawValue: nil
+      case AnyoneSubcallLogFileReplaced.rawValue: .fileReplaced
+      default: .unknown
+      }
     self.init(
-      id: borrowed.id, stream: stream, reset: borrowed.reset, text: copy(borrowed.text) ?? "")
+      id: borrowed.id, stream: stream, reset: borrowed.reset, text: copy(borrowed.text) ?? "",
+      stopReason: stopReason)
   }
 }
 
@@ -54,24 +70,33 @@ struct WorkspaceSubcallLogBuffer {
   enum Edit: Equatable {
     case replace(String)
     case append(String, droppingUTF16: Int)
+    case stopped(WorkspaceSubcallLog.StopReason)
   }
+
+  private enum Reception { case pending, following, stopped }
 
   static let capacity = 256 * 1024
   let id: UInt64
   private(set) var stream: WorkspaceSubcallStream?
   private(set) var text = ""
-  private var accepting = false
+  private var reception = Reception.pending
 
   mutating func select(_ stream: WorkspaceSubcallStream?) {
     self.stream = stream
     text = ""
-    accepting = false
+    reception = .pending
   }
 
-  mutating func begin() { accepting = stream != nil }
+  mutating func begin() {
+    if reception == .pending, stream != nil { reception = .following }
+  }
 
   mutating func receive(_ event: WorkspaceSubcallLog) -> Edit? {
-    guard accepting, event.id == id, event.stream == stream else { return nil }
+    guard reception == .following, event.id == id, event.stream == stream else { return nil }
+    if let reason = event.stopReason {
+      reception = .stopped
+      return .stopped(reason)
+    }
     guard event.reset || !event.text.isEmpty else { return nil }
     let received = event.reset ? event.text : text + event.text
     let start = Self.tailStart(received)

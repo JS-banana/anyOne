@@ -520,6 +520,14 @@ impl ForeignCallback {
                     stream,
                     reset: log.reset,
                     text: AnyoneText::borrowed(log.text),
+                    stop_reason: match log.stop_reason {
+                        state::SubcallLogStopReason::Following => {
+                            AnyoneSubcallLogStopReason::AnyoneSubcallLogFollowing
+                        }
+                        state::SubcallLogStopReason::FileReplaced => {
+                            AnyoneSubcallLogStopReason::AnyoneSubcallLogFileReplaced
+                        }
+                    },
                 };
                 event.kind = AnyoneWorkspaceSubcallLog;
                 event.subcall_log = &log;

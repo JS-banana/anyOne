@@ -307,12 +307,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if let preview { terminalPane.install(preview) }
   }
 
-  func showSnapshotLog(for call: WorkspaceSnapshot.Subcall, text: String) {
+  func showSnapshotLog(for call: WorkspaceSnapshot.Subcall, text: String, stopped: Bool = false) {
     openSubcall(call)
     guard let drawer = subcallDrawer, let stream = drawer.stream else { return }
     window.contentView?.layoutSubtreeIfNeeded()
     drawer.followCompleted(.success(.done))
     drawer.receive(.init(id: call.id, stream: stream, reset: true, text: text))
+    if stopped {
+      drawer.receive(
+        .init(id: call.id, stream: stream, reset: false, text: "", stopReason: .fileReplaced))
+    }
   }
 
   func setVersion(_ version: String) {

@@ -34,9 +34,33 @@ struct WorkspaceSubcallLogTests {
     let copied = try #require(
       withTerminalText("copied from callback") {
         WorkspaceSubcallLog(
-          AnyoneSubcallLog(id: 7, stream: AnyoneSubcallStderr.rawValue, reset: false, text: $0))
+          AnyoneSubcallLog(
+            id: 7, stream: AnyoneSubcallStderr.rawValue, reset: false, text: $0,
+            stop_reason: AnyoneSubcallLogFollowing.rawValue))
       })
     #expect(buffer.receive(copied) == .append("copied from callback", droppingUTF16: 0))
+  }
+
+  @Test func stopEventPreservesTextAndRejectsLaterEventsUntilSelection() throws {
+    let stopped = try #require(
+      WorkspaceSubcallLog(
+        AnyoneSubcallLog(
+          id: 7, stream: AnyoneSubcallStderr.rawValue, reset: false,
+          text: AnyoneText(ptr: nil, len: 0), stop_reason: AnyoneSubcallLogFileReplaced.rawValue)))
+    var buffer = WorkspaceSubcallLogBuffer(id: 7)
+    buffer.select(.stderr)
+    #expect(buffer.receive(stopped) == nil)
+    buffer.begin()
+    #expect(buffer.receive(event("previous text", reset: true)) == .replace("previous text"))
+    #expect(buffer.receive(stopped) == .stopped(.fileReplaced))
+    #expect(buffer.receive(stopped) == nil)
+    #expect(buffer.receive(event("late reset", reset: true)) == nil)
+    buffer.begin()
+    #expect(buffer.receive(event("late append")) == nil)
+    #expect(buffer.text == "previous text")
+    buffer.select(.stderr)
+    buffer.begin()
+    #expect(buffer.receive(event("new follow", reset: true)) == .replace("new follow"))
   }
 
   @Test func retainsOnlyACompleteUTF8SuffixWithinTheByteLimit() {
@@ -113,6 +137,39 @@ struct WorkspaceSubcallLogTests {
     scroll.contentView.scroll(to: NSPoint(x: 0, y: 120))
     drawer.receive(event(String(repeating: "appended line\n", count: 20)))
     #expect(scroll.contentView.bounds.minY == 120)
+
+    let stopped = WorkspaceSubcallLog(
+      id: call.id, stream: .stderr, reset: false, text: "", stopReason: .fileReplaced)
+    let clip = scroll.contentView
+    let layout = try #require(text.layoutManager)
+    let container = try #require(text.textContainer)
+    func firstVisibleLine() -> NSRange {
+      let top = NSPoint(x: 0, y: clip.bounds.minY - text.textContainerOrigin.y)
+      let glyph = layout.glyphIndex(for: top, in: container)
+      var range = NSRange()
+      _ = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &range)
+      return range
+    }
+    let reviewing = clip.bounds
+    let firstLine = firstVisibleLine()
+    drawer.receive(stopped)
+    pane.layoutSubtreeIfNeeded()
+    #expect(clip.bounds.height < reviewing.height)
+    #expect(clip.bounds.origin == reviewing.origin)
+    #expect(firstVisibleLine() == firstLine)
+
+    drawer.select(.stderr)
+    drawer.followCompleted(.success(.done))
+    pane.layoutSubtreeIfNeeded()
+    drawer.receive(event(String(repeating: "stderr line\n", count: 100) + "last line", reset: true))
+    let following = clip.bounds
+    #expect(abs(following.maxY - text.bounds.maxY) <= 2)
+    drawer.receive(stopped)
+    pane.layoutSubtreeIfNeeded()
+    #expect(clip.bounds.height < following.height)
+    let last = layout.lineFragmentRect(forGlyphAt: layout.numberOfGlyphs - 1, effectiveRange: nil)
+    #expect(clip.bounds.maxY >= last.maxY + text.textContainerOrigin.y)
+    #expect(abs(clip.bounds.maxY - text.bounds.maxY) <= 2)
 
     pane.show(.init(text: "会话已退出"))
     pane.layoutSubtreeIfNeeded()

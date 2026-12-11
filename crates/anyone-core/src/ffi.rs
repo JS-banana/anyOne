@@ -446,14 +446,24 @@ pub enum AnyoneSubcallStream {
     AnyoneSubcallResult = 2,
 }
 
-/// Borrowed until the callback returns. A reset replaces the previous text,
-/// including when its text is empty. Otherwise append the text.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnyoneSubcallLogStopReason {
+    AnyoneSubcallLogFollowing = 0,
+    AnyoneSubcallLogFileReplaced = 1,
+}
+
+/// Borrowed until the callback returns. When stop_reason is zero, a reset
+/// replaces the previous text (even if empty); otherwise append the text.
+/// A nonzero stop_reason marks the last event for this follow: text is empty
+/// and reset is false.
 #[repr(C)]
 pub struct AnyoneSubcallLog {
     pub id: u64,
     pub stream: AnyoneSubcallStream,
     pub reset: bool,
     pub text: AnyoneText,
+    pub stop_reason: AnyoneSubcallLogStopReason,
 }
 
 #[repr(u32)]
