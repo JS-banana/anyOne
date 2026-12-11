@@ -77,23 +77,23 @@ fn user_changes_publish_before_results_and_keep_session_launch_snapshots() {
         .unwrap();
     assert!(matches!(client.result(invalid), Err(Error::Invalid)));
 
-    let mut profile = store::ProfileFields {
-        agent_kind: "claude".into(),
-        name: "added".into(),
-        is_default: false,
-        sort_order: 8,
-        launch: store::LaunchOptions {
-            model: Some("before".into()),
-            effort: Some("high".into()),
-            option_as_alt: "left".into(),
-            extra_args_json: "[]".into(),
-            extra_env_json: r#"{"M2_ENV":"snapshot-secret-9ea"}"#.into(),
-        },
-    };
-    let add = client.workspace.add_profile(profile.clone()).unwrap();
+    use crate::profile::Field;
+    let add = client.workspace.add_profile("claude".into()).unwrap();
     let Outcome::Profile(id) = client.result(add).unwrap() else {
         panic!("expected profile")
     };
+    for (field, value) in [
+        (Field::Model, "before"),
+        (Field::Effort, "high"),
+        (Field::OptionAsAlt, "left"),
+        (Field::ExtraEnv, "M2_ENV=snapshot-secret-9ea"),
+    ] {
+        let edit = client
+            .workspace
+            .update_profile(id, field, value.into())
+            .unwrap();
+        client.result(edit).unwrap();
+    }
     let default = client.workspace.set_default_profile(id).unwrap();
     client.result(default).unwrap();
     let (snapshot, _, _) =
@@ -108,12 +108,25 @@ fn user_changes_publish_before_results_and_keep_session_launch_snapshots() {
     );
     assert!(!format!("{snapshot:?}").contains("snapshot-secret-9ea"));
     let uuid = client.launch(&f.project, first, id);
-    profile.launch.model = Some("after".into());
-    profile.is_default = true;
-    let update = client.workspace.update_profile(id, profile).unwrap();
+    let update = client
+        .workspace
+        .update_profile(id, Field::Model, "after".into())
+        .unwrap();
     let remove = client.workspace.remove_profile(id).unwrap();
     client.result(update).unwrap();
     client.result(remove).unwrap();
+    let (snapshot, _, _) = client.snapshot(|s| {
+        s.profiles.iter().all(|p| p.id != id)
+            && s.profiles.iter().any(|p| p.id == 1 && p.is_default)
+    });
+    assert_eq!(
+        snapshot
+            .profiles
+            .iter()
+            .filter(|p| p.agent_kind == "claude")
+            .count(),
+        1
+    );
     let rename = client
         .workspace
         .rename_session(uuid, "manual".into())
@@ -143,4 +156,34 @@ fn user_changes_publish_before_results_and_keep_session_launch_snapshots() {
         loaded_store.load().unwrap().projects[0].fields.name,
         "renamed project"
     );
+}
+
+#[test]
+fn rejects_invalid_preset_updates_and_invalid_copies_before_writing() {
+    use crate::profile::Field;
+    let temp = temp();
+    let f = Fixture::new(temp.path());
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let mut claude = store.load().unwrap().profiles.remove(0);
+    claude.fields.launch.extra_env_json = r#"{"TERM":"fixture-secret"}"#.into();
+    store.update_profile(claude.id, &claude.fields).unwrap();
+    let mut client = f.open();
+    let add = client.workspace.add_profile("claude".into()).unwrap();
+    assert!(
+        matches!(client.result(add), Err(Error::InvalidProfile(e)) if e.field == Field::ExtraEnv
+        && !e.reason.contains("fixture-secret"))
+    );
+    let invalid_kind = client.workspace.add_profile("unknown".into()).unwrap();
+    assert!(matches!(client.result(invalid_kind), Err(Error::Invalid)));
+    let edit = client
+        .workspace
+        .update_profile(claude.id, Field::Model, "invalid model".into())
+        .unwrap();
+    assert!(
+        matches!(client.result(edit), Err(Error::InvalidProfile(e)) if e.field == Field::Model)
+    );
+    let saved = store.load().unwrap().profiles;
+    assert_eq!(saved.len(), 5);
+    assert!(saved[0].fields.agent_kind == "claude" && saved[0].fields.is_default);
+    assert!(saved[0].fields.launch == claude.fields.launch);
 }

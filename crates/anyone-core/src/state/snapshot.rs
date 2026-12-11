@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::quotas;
+use crate::{profile, store::quotas};
 use std::{collections::BTreeMap, time::Duration};
 
 const INTERVAL: Duration = Duration::from_millis(250);
@@ -57,15 +57,30 @@ pub enum ProjectGitSnapshot {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ProfileSnapshot {
     pub id: i64,
     pub agent_kind: String,
     pub name: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub extra_args: String,
+    pub extra_env: String,
     pub option_as_alt: String,
     pub is_default: bool,
+    pub sort_order: i64,
+}
+
+impl std::fmt::Debug for ProfileSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileSnapshot")
+            .field("id", &self.id)
+            .field("agent_kind", &self.agent_kind)
+            .field("name", &self.name)
+            .field("is_default", &self.is_default)
+            .field("sort_order", &self.sort_order)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -131,8 +146,6 @@ impl Push {
 
 impl State {
     pub(super) fn push_snapshot(&mut self) {
-        // The presentation types don't have environment fields. Never clone
-        // the persistence structs containing extra_env_json into a snapshot.
         let profiles = self
             .profiles
             .iter()
@@ -142,8 +155,11 @@ impl State {
                 name: p.fields.name.clone(),
                 model: p.fields.launch.model.clone(),
                 effort: p.fields.launch.effort.clone(),
+                extra_args: profile::args_text(&p.fields.launch).unwrap_or_default(),
+                extra_env: profile::env_text(&p.fields.launch).unwrap_or_default(),
                 option_as_alt: p.fields.launch.option_as_alt.clone(),
                 is_default: p.fields.is_default,
+                sort_order: p.fields.sort_order,
             })
             .collect();
         let mut running_count = 0;

@@ -55,6 +55,7 @@ pub enum Error {
     AlreadyRunning,
     NotFound,
     Invalid,
+    InvalidProfile(crate::profile::FieldError),
     ProjectInUse,
     AdoptionUnavailable(Uuid),
     ProcessWatchUnavailable(Uuid),

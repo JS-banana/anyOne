@@ -195,6 +195,19 @@ fn status_line_is_injected_on_fresh_and_resumed_launches() {
                 .position(|arg| arg == "--settings")
                 .unwrap();
             assert_eq!(spec.argv[settings + 2], "-p");
+            let end = spec.argv.len();
+            let identity = matches!(
+                spec.argv[end - 2].to_str(),
+                Some("--session-id" | "--resume" | "--conversation")
+            );
+            let mut actual = spec.argv[1..end - 2 * usize::from(identity)].to_vec();
+            actual.drain(settings - 1..settings + 1);
+            let preview = crate::profile::preview(kind, &session.launch);
+            let preview = crate::profile::parse_args(&preview).unwrap();
+            assert_eq!(
+                actual,
+                preview[1..].iter().map(OsString::from).collect::<Vec<_>>()
+            );
             let value: serde_json::Value =
                 serde_json::from_str(spec.argv[settings + 1].to_str().unwrap()).unwrap();
             assert_eq!(value.as_object().unwrap().len(), 1);
@@ -470,12 +483,39 @@ fn launch_argv_uses_snapshot_and_absolute_executables() {
         let mut record = session(kind, temp.path());
         let spec = launch(&record, &detection, &home).unwrap();
         assert_eq!(&spec.argv, full);
+        let preview = crate::profile::preview(kind, &record.launch);
+        let preview = crate::profile::parse_args(&preview).unwrap();
+        let identity_count = usize::from(matches!(kind, AgentKind::Claude | AgentKind::Pi)) * 2;
+        assert_eq!(preview[1..], full[1..full.len() - identity_count]);
         assert_eq!(spec.cwd, temp.path());
         record.launch.model = Some(String::new());
         record.launch.effort = None;
         record.launch.extra_args_json = "[]".into();
         assert_eq!(&launch(&record, &detection, &home).unwrap().argv, minimal);
     }
+}
+
+#[test]
+fn codex_recovery_keeps_the_saved_id_ahead_of_preset_positionals() {
+    let mut record = session(AgentKind::Codex, Path::new("/fixture"));
+    record.launch.extra_args_json = r#"["initial prompt","--image","example.png"]"#.into();
+    let restore = build(
+        &record,
+        AgentKind::Codex,
+        &detected(),
+        (vec![], vec![]),
+        Some(VENDOR),
+        None,
+    )
+    .unwrap();
+    assert_eq!(&restore.argv[1..3], ["resume", VENDOR]);
+    let preview =
+        crate::profile::parse_args(&crate::profile::preview(AgentKind::Codex, &record.launch))
+            .unwrap();
+    assert_eq!(
+        restore.argv[3..],
+        preview[1..].iter().map(OsString::from).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -604,13 +644,13 @@ fn recovery_selects_vendor_args_only_for_nonempty_transcripts() {
             AgentKind::Codex => vec![
                 "/fixture/bin/codex",
                 "resume",
+                VENDOR,
                 "-m",
                 "model",
                 "-c",
                 r#"model_reasoning_effort="high""#,
                 "--flag",
                 "literal single argument",
-                VENDOR,
             ],
             AgentKind::Agy => vec![
                 "/fixture/bin/agy",
