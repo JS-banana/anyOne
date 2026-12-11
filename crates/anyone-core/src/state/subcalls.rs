@@ -62,11 +62,18 @@ pub enum SubcallStream {
     Result,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubcallLogStopReason {
+    Following,
+    FileReplaced,
+}
+
 pub struct SubcallLog<'a> {
     pub id: u64,
     pub stream: SubcallStream,
     pub reset: bool,
     pub text: &'a str,
+    pub stop_reason: SubcallLogStopReason,
 }
 
 struct Retention {
@@ -699,8 +706,18 @@ impl Observer {
                 stream: follow.stream,
                 reset,
                 text: &text,
+                stop_reason: SubcallLogStopReason::Following,
             })),
-            Some(TailUpdate::Replaced) => self.following = None,
+            Some(TailUpdate::Replaced) => {
+                events(Event::SubcallLog(SubcallLog {
+                    id: follow.id,
+                    stream: follow.stream,
+                    reset: false,
+                    text: "",
+                    stop_reason: SubcallLogStopReason::FileReplaced,
+                }));
+                self.following = None;
+            }
             None => (),
         }
     }

@@ -45,7 +45,9 @@ use std::{
     thread::{self, JoinHandle},
     time::Instant,
 };
-pub use subcalls::{StdinKind, SubcallLog, SubcallSnapshot, SubcallStream, SubcallWarning};
+pub use subcalls::{
+    StdinKind, SubcallLog, SubcallLogStopReason, SubcallSnapshot, SubcallStream, SubcallWarning,
+};
 
 #[derive(Debug)]
 pub enum Error {

@@ -34,9 +34,33 @@ struct WorkspaceSubcallLogTests {
     let copied = try #require(
       withTerminalText("copied from callback") {
         WorkspaceSubcallLog(
-          AnyoneSubcallLog(id: 7, stream: AnyoneSubcallStderr.rawValue, reset: false, text: $0))
+          AnyoneSubcallLog(
+            id: 7, stream: AnyoneSubcallStderr.rawValue, reset: false, text: $0,
+            stop_reason: AnyoneSubcallLogFollowing.rawValue))
       })
     #expect(buffer.receive(copied) == .append("copied from callback", droppingUTF16: 0))
+  }
+
+  @Test func stopEventPreservesTextAndRejectsLaterEventsUntilSelection() throws {
+    let stopped = try #require(
+      WorkspaceSubcallLog(
+        AnyoneSubcallLog(
+          id: 7, stream: AnyoneSubcallStderr.rawValue, reset: false,
+          text: AnyoneText(ptr: nil, len: 0), stop_reason: AnyoneSubcallLogFileReplaced.rawValue)))
+    var buffer = WorkspaceSubcallLogBuffer(id: 7)
+    buffer.select(.stderr)
+    #expect(buffer.receive(stopped) == nil)
+    buffer.begin()
+    #expect(buffer.receive(event("previous text", reset: true)) == .replace("previous text"))
+    #expect(buffer.receive(stopped) == .stopped(.fileReplaced))
+    #expect(buffer.receive(stopped) == nil)
+    #expect(buffer.receive(event("late reset", reset: true)) == nil)
+    buffer.begin()
+    #expect(buffer.receive(event("late append")) == nil)
+    #expect(buffer.text == "previous text")
+    buffer.select(.stderr)
+    buffer.begin()
+    #expect(buffer.receive(event("new follow", reset: true)) == .replace("new follow"))
   }
 
   @Test func retainsOnlyACompleteUTF8SuffixWithinTheByteLimit() {

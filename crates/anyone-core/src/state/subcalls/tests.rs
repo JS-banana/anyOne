@@ -663,8 +663,10 @@ fn tail_resets_appends_rotates_and_stops() {
             stream,
             reset,
             text,
+            stop_reason,
         }) = event
         {
+            assert_eq!(stop_reason, SubcallLogStopReason::Following);
             sink.lock()
                 .unwrap()
                 .push((id, stream, reset, text.to_owned()));
@@ -714,6 +716,8 @@ fn tail_resets_appends_rotates_and_stops() {
     observer.calls[0].ended = Some((now, 1));
     assert!(observer.prune(now + observer.retention.ended));
     assert!(observer.following.is_none());
+    observer.tick_follow(now + observer.retention.ended, &capture);
+    assert_eq!(events.lock().unwrap().len(), 5);
 }
 
 #[test]
@@ -1117,13 +1121,50 @@ until [ -e finish ]; do /bin/sleep .01; done
     let sink = updates.clone();
     let capture = move |event: Event<'_>| {
         if let Event::SubcallLog(log) = event {
-            sink.lock().unwrap().push(log.text.to_owned());
+            sink.lock().unwrap().push((
+                log.id,
+                log.stream,
+                log.reset,
+                log.text.to_owned(),
+                log.stop_reason,
+            ));
         }
     };
     observer
         .follow(Some((id, SubcallStream::Result)), started)
         .unwrap();
     observer.tick_follow(started, &capture);
+    append(&dir.join("result"), b"appended\n");
+    observer.tick_follow(started + SCAN_INTERVAL, &capture);
+    fs::write(dir.join("result"), b"truncated\n").unwrap();
+    observer.tick_follow(started + SCAN_INTERVAL * 2, &capture);
+    assert_eq!(
+        updates.lock().unwrap().as_slice(),
+        [
+            (
+                id,
+                SubcallStream::Result,
+                true,
+                "original result\n".into(),
+                SubcallLogStopReason::Following
+            ),
+            (
+                id,
+                SubcallStream::Result,
+                false,
+                "appended\n".into(),
+                SubcallLogStopReason::Following
+            ),
+            (
+                id,
+                SubcallStream::Result,
+                true,
+                "truncated\n".into(),
+                SubcallLogStopReason::Following
+            ),
+        ]
+    );
+    updates.lock().unwrap().clear();
 
     fs::write(dir.join("close"), b"").unwrap();
     eventually(|| dir.join("closed").exists());
@@ -1135,29 +1176,55 @@ until [ -e finish ]; do /bin/sleep .01; done
         fs::rename(&replacement, dir.join(path)).unwrap();
     }
 
-    let now = started + SCAN_INTERVAL;
-    observer.scan(&roots, now, wall + 1000);
+    let now = started + SCAN_INTERVAL * 3;
+    observer.scan(&roots, now, wall + 3000);
     observer.tick_follow(now, &capture);
     assert!(observer.following.is_none());
+    let stopped = |stream| {
+        (
+            id,
+            stream,
+            false,
+            String::new(),
+            SubcallLogStopReason::FileReplaced,
+        )
+    };
+    let later = now + SCAN_INTERVAL;
+    observer.tick_follow(later, &capture);
+    assert_eq!(
+        updates.lock().unwrap().as_slice(),
+        [stopped(SubcallStream::Result)]
+    );
+
     for stream in [
         SubcallStream::Stdout,
         SubcallStream::Stderr,
         SubcallStream::Result,
     ] {
-        observer.follow(Some((id, stream)), now).unwrap();
-        observer.tick_follow(now, &capture);
+        updates.lock().unwrap().clear();
+        observer.follow(Some((id, stream)), later).unwrap();
+        observer.tick_follow(later, &capture);
         assert!(
             observer.following.is_none(),
             "{stream:?} must stop on a different vnode"
         );
+        observer.tick_follow(later + SCAN_INTERVAL, &capture);
+        assert_eq!(updates.lock().unwrap().as_slice(), [stopped(stream)]);
     }
-    assert_eq!(updates.lock().unwrap().as_slice(), ["original result\n"]);
+
+    updates.lock().unwrap().clear();
+    observer
+        .follow(Some((id, SubcallStream::Stderr)), later)
+        .unwrap();
+    observer.follow(None, later).unwrap();
+    observer.tick_follow(later, &capture);
+    assert!(updates.lock().unwrap().is_empty());
     assert_eq!(observer.calls[0].warning, SubcallWarning::None);
     assert!(!observer.calls[0].no_final_output());
 
     fs::write(dir.join("finish"), b"").unwrap();
     eventually(|| start_time(pid).unwrap().is_none());
-    observer.scan(&roots, now + SCAN_INTERVAL, wall + 2000);
+    observer.scan(&roots, later, wall + 4000);
     assert!(observer.calls[0].ended.is_some());
     assert_eq!(observer.calls[0].warning, SubcallWarning::None);
 }

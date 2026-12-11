@@ -137,7 +137,7 @@ enum Seen {
     Dirty(u64, bool),
     Changes(u64, i64, Option<CopiedChanges>),
     History(u64, Vec<CopiedHistoryRow>),
-    SubcallLog(u64, AnyoneSubcallStream, bool, String),
+    SubcallLog(u64, AnyoneSubcallStream, bool, String, u32),
     Reentrant(String, [AnyoneStatus; 3], bool),
 }
 
@@ -302,7 +302,13 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
             ),
             AnyoneWorkspaceEventKind::AnyoneWorkspaceSubcallLog => {
                 let log = &*event.subcall_log;
-                Seen::SubcallLog(log.id, log.stream, log.reset, read(log.text).unwrap())
+                Seen::SubcallLog(
+                    log.id,
+                    log.stream,
+                    log.reset,
+                    read(log.text).unwrap(),
+                    log.stop_reason as u32,
+                )
             }
             AnyoneWorkspaceEventKind::AnyoneWorkspaceIo => {
                 let io = &*event.io;
@@ -1053,16 +1059,17 @@ while [ ! -e finish ]; do /bin/sleep .025; done
             )
         });
         let log = client.wait(|e| matches!(e, Seen::SubcallLog(..)));
-        let Seen::SubcallLog(id, stream, reset, text) = log else {
+        let Seen::SubcallLog(id, stream, reset, text, stop_reason) = log else {
             unreachable!()
         };
         assert_eq!(
-            (id, stream, reset, text.as_str()),
+            (id, stream, reset, text.as_str(), stop_reason),
             (
                 call.id,
                 AnyoneSubcallStream::AnyoneSubcallResult,
                 true,
-                "first result\n"
+                "first result\n",
+                0,
             )
         );
         client.command(|ws, out| anyone_workspace_stop_subcall_log(ws, out));
@@ -1076,6 +1083,32 @@ while [ ! -e finish ]; do /bin/sleep .025; done
     });
     let ended = done.subcalls.iter().find(|c| c.id == call.id).unwrap();
     assert_eq!(ended.warning, AnyoneSubcallWarning::AnyoneSubcallWarningLog);
+}
+
+#[test]
+fn subcall_log_stop_reason_is_forwarded_without_text_or_reset() {
+    let (tx, rx) = mpsc::channel();
+    let mut ctx = Context {
+        tx,
+        handle: AtomicPtr::new(ptr::null_mut()),
+        home: PathBuf::new(),
+    };
+    let callback = ForeignCallback {
+        function: receive,
+        ctx: ptr::from_mut(&mut ctx).cast(),
+    };
+    callback.emit(state::Event::SubcallLog(state::SubcallLog {
+        id: 42,
+        stream: state::SubcallStream::Stderr,
+        reset: false,
+        text: "",
+        stop_reason: state::SubcallLogStopReason::FileReplaced,
+    }));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Seen::SubcallLog(42, AnyoneSubcallStream::AnyoneSubcallStderr, false, text, 1)
+            if text.is_empty()
+    ));
 }
 
 #[test]
