@@ -108,6 +108,8 @@ extension MainWindow: NSMenuItemValidation {
     switch menuItem.action {
     case #selector(createFromPreset(_:)):
       return isValidPresetItem(menuItem)
+    case #selector(openSettings):
+      return workspace != nil && onOpenSettings != nil
     case #selector(runShortcut(_:)):
       guard let action = menuItem.representedObject as? WorkspaceShortcut.Action else {
         return false
@@ -134,7 +136,7 @@ extension MainWindow: NSMenuItemValidation {
     guard workspace != nil, window.isKeyWindow, window.attachedSheet == nil else { return false }
     switch action {
     case .newSession: return currentProject != nil && defaultProfile != nil
-    case .choosePreset: return currentProject != nil && snapshotValue?.profiles.isEmpty == false
+    case .choosePreset: return currentProject != nil
     case .select(let number):
       return WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
     case .cycle: return !visibleSessionIDs.isEmpty

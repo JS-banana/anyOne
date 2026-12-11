@@ -17,6 +17,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private(set) var selection: UUID?
   private(set) var selectionRevision: UInt64 = 0
   private(set) var workspace: WorkspaceRuntime?
+  var onOpenSettings: (() -> Void)?
   var projectContext: Int64? {
     didSet {
       if projectContext != oldValue { updateTitle() }
@@ -211,6 +212,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.openSubcall = { [weak self] call in self?.openSubcall(call) }
     sidebarHost.rootView.openChanges = { [weak self] id in self?.openChanges(id) }
     sidebarHost.rootView.restartDaemon = { [weak self] in self?.confirmDaemonRestart() }
+    sidebarHost.rootView.openSettings = { [weak self] in self?.openSettings() }
     window.handleLogEscape = { [weak self] in self?.dismissFocusedSubcallDrawer() == true }
     window.handleChangesKey = { [weak self] event in
       self?.changesPopover?.state.handle(event) == true
@@ -267,20 +269,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func snapshotPNG() -> Data? {
     guard let view = window.contentView else { return nil }
-    view.layoutSubtreeIfNeeded()
-    let scale = UISnapshot.scale
-    guard
-      let bitmap = NSBitmapImageRep(
-        bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * scale),
-        pixelsHigh: Int(view.bounds.height * scale),
-        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-        colorSpaceName: .deviceRGB,
-        bytesPerRow: 0, bitsPerPixel: 0
-      )
-    else { return nil }
-    bitmap.size = view.bounds.size
-    view.cacheDisplay(in: view.bounds, to: bitmap)
-    return bitmap.representation(using: .png, properties: [:])
+    return UISnapshot.png(for: view)
   }
 
   func showSnapshot(

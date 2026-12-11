@@ -106,15 +106,19 @@ struct WorkspacePresentationTests {
         isDefault: true),
       .init(
         id: 3, agentKind: "codex", name: "日常", model: nil, effort: nil, optionAsAlt: 0,
-        isDefault: true),
+        isDefault: true, sortOrder: 5),
       .init(
         id: 4, agentKind: "shell", name: "终端", model: nil, effort: nil, optionAsAlt: 0,
-        isDefault: true),
+        isDefault: true, sortOrder: 3),
     ]
     #expect(WorkspacePresentation.defaultProfile(for: nil, profiles: profiles)?.id == 2)
     #expect(WorkspacePresentation.defaultProfile(for: "codex", profiles: profiles)?.id == 3)
     #expect(WorkspacePresentation.defaultProfile(for: "shell", profiles: profiles)?.id == 4)
-    #expect(WorkspacePresentation.defaultProfile(for: "pi", profiles: profiles) == nil)
+    #expect(WorkspacePresentation.defaultProfile(for: "pi", profiles: profiles)?.id == 2)
+    #expect(
+      WorkspacePresentation.defaultProfile(
+        for: "pi", profiles: profiles.filter { $0.agentKind != "claude" }
+      )?.id == 4)
     #expect(WorkspacePresentation.defaultProfile(for: "codex", profiles: [profiles[0]]) == nil)
   }
 

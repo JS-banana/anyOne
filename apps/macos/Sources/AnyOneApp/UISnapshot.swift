@@ -15,6 +15,20 @@ struct UISnapshot: Sendable {
     case terminal, window, write
   }
 
+  @MainActor static func png(for view: NSView) -> Data? {
+    view.layoutSubtreeIfNeeded()
+    guard
+      let bitmap = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * scale),
+        pixelsHigh: Int(view.bounds.height * scale),
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+    else { return nil }
+    bitmap.size = view.bounds.size
+    view.cacheDisplay(in: view.bounds, to: bitmap)
+    return bitmap.representation(using: .png, properties: [:])
+  }
+
   @MainActor func render() async throws {
     let (version, terminal, telemetryTerminal) = await onUtility {
       let image = try? TerminalFixture.image(
@@ -104,6 +118,8 @@ struct UISnapshot: Sendable {
       throw Failure.window
     }
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
+    let settings = try settingsPNG(error: false)
+    let settingsError = try settingsPNG(error: true)
     let written = await onUtility {
       do {
         try mainPNG.write(to: output, options: .atomic)
@@ -113,6 +129,8 @@ struct UISnapshot: Sendable {
         try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
         try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
+        try settings.write(to: output(withSuffix: "settings"), options: .atomic)
+        try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
         for (suffix, png) in telemetry {
           try png.write(to: output(withSuffix: suffix), options: .atomic)
         }
@@ -122,6 +140,30 @@ struct UISnapshot: Sendable {
       }
     }
     if !written { throw Failure.write }
+  }
+
+  @MainActor private func settingsPNG(error: Bool) throws -> Data {
+    let settings = ProfileSettingsWindow()
+    let presets = AgentAppearance.kinds.enumerated().map { index, kind in
+      WorkspaceSnapshot.Profile(
+        id: Int64(index + 1), agentKind: kind, name: AgentAppearance.name(kind),
+        model: kind == "codex" ? "gpt-6.2-sol" : nil,
+        effort: kind == "codex" ? "high" : nil, optionAsAlt: AnyoneAltBoth.rawValue,
+        isDefault: true, extraArgs: kind == "codex" ? "--no-daemon" : "",
+        extraEnv: kind == "codex" ? "RUST_LOG=warn\nTZ=Asia/Taipei" : "",
+        sortOrder: Int64(index))
+    }
+    settings.receive(presets)
+    settings.select(2)
+    if error {
+      let value = "--no-daemon '未闭合"
+      settings.setValue(value, for: .extraArgs)
+      settings.commit(.extraArgs, value: value)
+    }
+    guard let view = settings.window.contentView, let png = Self.png(for: view) else {
+      throw Failure.window
+    }
+    return png
   }
 
   @MainActor private func telemetryPNGs(at now: Date, terminal: CGImage) throws -> [(String, Data)]

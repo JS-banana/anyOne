@@ -80,6 +80,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private var mainWindow: MainWindow?
   private var terminal: TerminalView?
   private var workspace: WorkspaceRuntime?
+  private var profileSettings: ProfileSettingsWindow?
   private var openingWorkspace: Task<Void, Never>?
   private var welcomeObserver: UUID?
   private var terminating = false
@@ -105,6 +106,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     // Submit the first window as early as AppKit allows; do not await the core.
     let main = MainWindow(size: NSSize(width: 1080, height: 720), terminal: terminal)
     mainWindow = main
+    main.onOpenSettings = { [weak self] in self?.showProfileSettings() }
     main.window.contentMinSize = NSSize(width: 720, height: 440)
     main.window.animationBehavior = .none
     main.window.center()
@@ -393,10 +395,34 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
+  @objc private func showProfileSettings() {
+    guard let workspace else { return }
+    if profileSettings == nil {
+      let settings = ProfileSettingsWindow { [weak workspace] command, completion in
+        guard let workspace else {
+          completion?(.failure(.stopped))
+          return
+        }
+        workspace.submit(command, completion: completion)
+      }
+      _ = workspace.observe { [weak settings] snapshot in settings?.receive(snapshot.profiles) }
+      if let snapshot = workspace.snapshot { settings.receive(snapshot.profiles) }
+      profileSettings = settings
+    }
+    profileSettings?.show()
+  }
+
   private func installMenu() {
     let menu = NSMenu()
     let appItem = NSMenuItem()
     appItem.submenu = NSMenu(title: "anyOne")
+    if workspace != nil {
+      let settings = NSMenuItem(
+        title: "设置…", action: #selector(showProfileSettings), keyEquivalent: ",")
+      settings.target = self
+      appItem.submenu?.addItem(settings)
+      appItem.submenu?.addItem(.separator())
+    }
     appItem.submenu?.addItem(
       withTitle: "退出 anyOne", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     menu.addItem(appItem)
