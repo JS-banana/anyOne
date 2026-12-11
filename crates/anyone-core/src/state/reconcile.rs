@@ -1,4 +1,4 @@
-//! List is observational: only a successful compatible reply can prove absence.
+//! List observes the current daemon. A missing listener yields an empty inventory.
 use super::{
     commands::insert_session,
     daemon_update::DaemonReplacement,
@@ -111,7 +111,7 @@ impl State {
                 self.inventory.known = true;
                 self.inventory.incompatible = false;
                 self.inventory.retry_delay = Duration::ZERO;
-                let result = self.reconcile(sessions, true);
+                let result = self.reconcile(sessions);
                 self.subcalls.reconciled();
                 result
             }
@@ -206,17 +206,6 @@ impl State {
                 self.schedule_list();
                 (self.events)(Event::DaemonDisconnected);
             }
-            io::RemoteEvent::ListWithoutPeer => {
-                self.inventory.listing = false;
-                self.list_failed(&RuntimeError::System);
-                // Preserve the dormant UI and ordinary recovery behavior while
-                // an unreachable peer cannot confirm anything about its UUIDs.
-                if let Err(error) = self.reconcile(Vec::new(), false) {
-                    self.warn(error);
-                }
-                self.subcalls.reconciled();
-                self.close_list_finished(Instant::now());
-            }
             io::RemoteEvent::ProcessEnded(uuid) => {
                 if let Ok(index) = self.index(uuid) {
                     let s = &self.sessions[index];
@@ -234,11 +223,7 @@ impl State {
         }
     }
 
-    fn reconcile(
-        &mut self,
-        remotes: Vec<RemoteSession>,
-        confirms_absence: bool,
-    ) -> Result<(), Error> {
+    fn reconcile(&mut self, remotes: Vec<RemoteSession>) -> Result<(), Error> {
         let mut failure = None;
         let mut remotes: HashMap<_, _> = remotes.into_iter().map(|r| (r.uuid, r)).collect();
         // Iterate backwards: archive removes the row from the in-memory list.
@@ -246,7 +231,7 @@ impl State {
             let uuid = self.sessions[index].uuid;
             let result = match remotes.remove(&uuid) {
                 Some(remote) => self.reconcile_known(index, remote),
-                None => self.reconcile_missing(index, confirms_absence),
+                None => self.reconcile_missing(index),
             };
             if let Err(error) = result {
                 if failure.is_none() {
@@ -337,12 +322,8 @@ impl State {
         Ok(())
     }
 
-    fn reconcile_missing(&mut self, index: usize, confirms_absence: bool) -> Result<(), Error> {
-        if confirms_absence {
-            self.confirm_uuid_released(index);
-        } else {
-            self.sessions[index].remote = None;
-        }
+    fn reconcile_missing(&mut self, index: usize) -> Result<(), Error> {
+        self.confirm_uuid_released(index);
         let s = &mut self.sessions[index];
         let uuid = s.uuid;
         if s.row.closing {

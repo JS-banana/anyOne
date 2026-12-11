@@ -116,8 +116,8 @@ impl State {
 
     // A closing row needs current release evidence and a finished transcript.
     // A peer List or a wire UnknownSession from Attach/Close proves release
-    // until disconnect or replacement. Cold startup without a daemon starts
-    // with an empty inventory. Pending UUIDs keep their own List deadline.
+    // until disconnect or replacement. List with no listener yields a fresh
+    // empty inventory. Pending UUIDs keep their own List deadline.
     pub(super) fn try_archive_closed(&mut self, index: usize) -> Result<(), Error> {
         let s = &self.sessions[index];
         if !s.row.closing {

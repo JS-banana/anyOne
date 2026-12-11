@@ -125,7 +125,6 @@ struct Driver<'a> {
     restore_errors: u64,
     send_activity_watermark: bool,
     socket: Option<Socket>,
-    had_peer: bool,
     outdated_daemon: Option<(u64, OutdatedPeer)>,
     daemon_suspended: bool,
     home: Option<PathBuf>,
@@ -155,7 +154,6 @@ impl<'a> Driver<'a> {
             restore_errors: 0,
             send_activity_watermark: false,
             socket: None,
-            had_peer: false,
             outdated_daemon: None,
             daemon_suspended: false,
             home,
@@ -255,14 +253,12 @@ impl<'a> Driver<'a> {
                     self.socket =
                         Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
                     self.outdated_daemon = generation.zip(outdated);
-                    self.had_peer = true;
                     self.report_remote(RemoteEvent::DaemonConnected(generation));
                 }
                 Handshake::Absent => return Ok(false),
                 Handshake::ReplacementPending(error) => {
                     let generation = self.allocate_id()?;
                     self.outdated_daemon = None;
-                    self.had_peer = true;
                     self.report_remote(RemoteEvent::DaemonReplacementPending(generation));
                     return Err(daemon::connect_error(error));
                 }
@@ -320,20 +316,12 @@ impl<'a> Driver<'a> {
                 }
                 Err(error) => report_list(mode, self.remote_event.as_deref(), callback, Err(error)),
             },
-            // The cold empty inventory is useful at startup. Once a peer
-            // has been seen, a failed local connect cannot replace its List.
-            Ok(false) if self.had_peer && self.remote_event.is_some() => {
-                if mode.restart_stage().is_some() {
-                    report_list(
-                        mode,
-                        self.remote_event.as_deref(),
-                        callback,
-                        Err(Error::System),
-                    );
-                } else {
-                    self.report_remote(RemoteEvent::ListWithoutPeer);
-                }
-            }
+            Ok(false) if mode.restart_stage().is_some() => report_list(
+                mode,
+                self.remote_event.as_deref(),
+                callback,
+                Err(Error::System),
+            ),
             Ok(false) => report_list(mode, self.remote_event.as_deref(), callback, Ok(&[])),
             Err(error) => report_list(mode, self.remote_event.as_deref(), callback, Err(error)),
         }

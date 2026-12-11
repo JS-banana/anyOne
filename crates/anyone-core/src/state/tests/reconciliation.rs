@@ -1024,14 +1024,20 @@ fn a_local_attach_failure_after_disconnect_does_not_confirm_release() {
         .set_session_closing(model::uuid_text(&uuid), true)
         .unwrap();
     let saved = store.load().unwrap();
+    let listener = bind(&f.home);
     let (send, receive) = mpsc::channel();
+    let inventories = send.clone();
     let runtime = Arc::new(
         Runtime::start_with_remote(
-            Box::new(|_, _| {}),
+            Box::new(move |_, event| {
+                if let io::Event::Sessions(result) = event {
+                    let _ = inventories.send(Message::Sessions(result.map(<[_]>::to_vec)));
+                }
+            }),
             None,
             Some(f.home.clone()),
             Some(Box::new(move |event| {
-                let _ = send.send(event);
+                let _ = send.send(Message::Remote(event));
             })),
         )
         .unwrap(),
@@ -1044,20 +1050,83 @@ fn a_local_attach_failure_after_disconnect_does_not_confirm_release() {
         f.home.clone(),
         Arc::new(|_| {}),
     );
-    state.listed(Ok(vec![mock_live(uuid, 0)]));
-    state.remote_event(io::RemoteEvent::Disconnected);
+    let apply_list = |state: &mut model::State| {
+        state.list_sessions();
+        loop {
+            match receive.recv_timeout(WAIT).unwrap() {
+                Message::Sessions(result) => {
+                    state.listed(result);
+                    break;
+                }
+                Message::Remote(event @ io::RemoteEvent::DaemonConnected(_)) => {
+                    state.remote_event(event);
+                }
+                _ => panic!("expected inventory"),
+            }
+        }
+    };
+    let apply_disconnect = |state: &mut model::State| {
+        let Message::Remote(event @ io::RemoteEvent::Disconnected) =
+            receive.recv_timeout(WAIT).unwrap()
+        else {
+            panic!("expected disconnect")
+        };
+        state.remote_event(event);
+    };
+    let (disconnect, wait) = mpsc::channel();
+    let first_peer = thread::spawn(move || {
+        let mut peer = accepted(listener, protocol::VERSION, 1);
+        list(&mut peer, vec![mock_live(uuid, 0)]);
+        wait.recv_timeout(WAIT).unwrap();
+    });
+    apply_list(&mut state);
+    disconnect.send(()).unwrap();
+    first_peer.join().unwrap();
+    apply_disconnect(&mut state);
     state.tick_attach(true);
-    let result = receive.recv_timeout(WAIT).unwrap();
-    assert!(matches!(
-        result,
-        io::RemoteEvent::AttachResult(_, Err(io::AttachFailure::Connection(RuntimeError::Unknown)))
-    ));
+    let Message::Remote(
+        result @ io::RemoteEvent::AttachResult(
+            _,
+            Err(io::AttachFailure::Connection(RuntimeError::Unknown)),
+        ),
+    ) = receive.recv_timeout(WAIT).unwrap()
+    else {
+        panic!("expected local attach failure")
+    };
     state.remote_event(result);
     assert!(!state.sessions[0].uuid_released);
     assert!(row(&f.home, uuid).archived.is_none());
     assert!(state.list_deadline().is_some());
-    state.listed(Ok(vec![]));
+
+    let listener = replace_listener(&f.home);
+    let (disconnect, wait) = mpsc::channel();
+    let second_peer = thread::spawn(move || {
+        let mut peer = accepted(listener, protocol::VERSION, 1);
+        list(&mut peer, vec![mock_live(uuid, 0)]);
+        let Request::Close {
+            request_id,
+            uuid: target,
+        } = request(&mut peer).unwrap()
+        else {
+            panic!("expected Close after the occupied UUID was listed")
+        };
+        assert_eq!(uuid, target);
+        reply(&mut peer, Wire::Ok { request_id });
+        wait.recv_timeout(WAIT).unwrap();
+    });
+    apply_list(&mut state);
+    assert!(!state.sessions[0].uuid_released);
+    assert!(row(&f.home, uuid).archived.is_none());
+
+    fs::remove_file(f.home.join("run/anyoned.sock")).unwrap();
+    disconnect.send(()).unwrap();
+    second_peer.join().unwrap();
+    apply_disconnect(&mut state);
+    apply_list(&mut state);
     assert!(row(&f.home, uuid).archived.is_some());
+    assert!(state.inventory.known);
+    assert!(state.inventory.due.is_none());
+    assert!(state.list_deadline().is_none());
 }
 
 fn replace_listener(home: &Path) -> UnixListener {
@@ -1067,44 +1136,38 @@ fn replace_listener(home: &Path) -> UnixListener {
 }
 
 #[test]
-fn a_dormant_close_needs_new_release_evidence_after_disconnect() {
-    let home = temp();
-    let f = Fixture::new(home.path());
-    f.warm();
-    let uuid = insert_missing(&f.home, &f.project, "Dormant");
-    let listener = bind(&f.home);
-    let (disconnect, receive) = mpsc::channel();
-    let old_peer = thread::spawn(move || {
-        let mut peer = accepted(listener, protocol::VERSION, 0);
-        empty_list(&mut peer);
-        receive.recv_timeout(WAIT).unwrap();
-    });
-    let mut client = f.open();
-    client.snapshot(|s| {
-        s.daemon_alive_sessions_valid
-            && session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant)
-    });
-    disconnect.send(()).unwrap();
-    old_peer.join().unwrap();
-    client.wait(|event| matches!(event, Seen::DaemonDisconnected));
-    let close = client.workspace.close_session(uuid).unwrap();
-    assert_eq!(client.result(close).unwrap(), Outcome::Done);
-    client.workspace.runtime().list_sessions().unwrap();
-    client.workspace.runtime().io_barrier().unwrap();
-    let fence = client.workspace.set_app_active(true).unwrap();
-    client.result(fence).unwrap();
-    let pending = row(&f.home, uuid);
-    assert!(pending.closing && pending.archived.is_none());
-
-    let listener = replace_listener(&f.home);
-    let next_peer = thread::spawn(move || {
-        let mut peer = accepted(listener, protocol::VERSION, 0);
-        empty_list(&mut peer);
-        assert!(request(&mut peer).is_none());
-    });
-    client.snapshot(|s| s.history_revision == 1 && session(s, uuid).is_none());
-    drop(client);
-    next_peer.join().unwrap();
+fn a_dormant_close_archives_when_the_daemon_socket_has_no_listener() {
+    for unlink in [true, false] {
+        let home = temp();
+        let f = Fixture::new(home.path());
+        f.warm();
+        let uuid = insert_missing(&f.home, &f.project, "Dormant");
+        let listener = bind(&f.home);
+        let socket = f.home.join("run/anyoned.sock");
+        let (disconnect, receive) = mpsc::channel();
+        let old_peer = thread::spawn(move || {
+            let mut peer = accepted(listener, protocol::VERSION, 0);
+            empty_list(&mut peer);
+            receive.recv_timeout(WAIT).unwrap();
+            if unlink {
+                fs::remove_file(socket).unwrap();
+            }
+        });
+        let mut client = f.open();
+        client.snapshot(|s| {
+            s.daemon_alive_sessions_valid
+                && session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant)
+        });
+        disconnect.send(()).unwrap();
+        old_peer.join().unwrap();
+        client.wait(|event| matches!(event, Seen::DaemonDisconnected));
+        let close = client.workspace.close_session(uuid).unwrap();
+        assert_eq!(client.result(close).unwrap(), Outcome::Done);
+        client.snapshot(|s| {
+            s.history_revision == 1 && s.daemon_alive_sessions_valid && session(s, uuid).is_none()
+        });
+        assert!(row(&f.home, uuid).archived.is_some());
+    }
 }
 
 #[test]

@@ -168,7 +168,6 @@ pub(crate) enum RemoteEvent {
     DaemonRestartList(RestartList, Result<Vec<protocol::Session>, Error>),
     DaemonRestartReady(Result<Option<super::DaemonProcess>, Error>),
     Disconnected,
-    ListWithoutPeer,
     ProcessEnded(Uuid),
     WatchFailed(Uuid),
     AttachResult(u64, Result<u64, AttachFailure>),
