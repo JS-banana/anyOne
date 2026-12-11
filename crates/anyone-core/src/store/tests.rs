@@ -205,7 +205,7 @@ fn reopening_resets_process_state_and_keeps_the_launch_and_transcript() {
     assert!(!row.closing && !row.unread && !row.spawn_uncertain);
     assert_eq!(
         (row.archived_at, row.pid_started_at, row.pid, row.last_error),
-        (None, None, None, None)
+        (None, Some(84), Some(42), None)
     );
     assert_eq!(
         row.dispatched_at,

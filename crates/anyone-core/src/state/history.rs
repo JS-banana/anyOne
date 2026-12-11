@@ -49,6 +49,7 @@ impl State {
             )
         });
         let mut sessions = Vec::new();
+        let mut transcripts = agents::TranscriptLookup::default();
         let variables = self.hydrated.as_ref().map_or_else(
             || env::launch_environment(&self.home, ""),
             |hydrated| hydrated.for_session(""),
@@ -57,7 +58,7 @@ impl State {
             for row in rows {
                 let uuid = stored_uuid(&row.id)?;
                 let starts_new_conversation =
-                    agents::starts_new_conversation(&row, variables.clone());
+                    agents::starts_new_conversation(&row, variables.clone(), &mut transcripts);
                 sessions.push(ArchivedSession {
                     uuid,
                     project_id: project.id,
@@ -96,7 +97,7 @@ impl State {
         session
             .transcripts
             .restore(&session.row, reopened.transcripts);
-        self.sessions.push(session);
+        self.insert_ordered_session(session);
         self.refresh_history();
         Ok(uuid)
     }

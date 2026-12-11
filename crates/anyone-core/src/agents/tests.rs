@@ -594,6 +594,31 @@ fn missing_cli_node_and_invalid_extra_args() {
 }
 
 #[test]
+fn history_checks_unbound_claude_and_pi_rows_with_one_traversal_per_root() {
+    let temp = temp();
+    let directory = temp.path();
+    fixture(&directory.join("projects/one/present.jsonl"), b"saved");
+    fixture(&directory.join("projects/two/empty.jsonl"), b"");
+    fixture(&directory.join("sessions/one/2026_present.jsonl"), b"saved");
+    fixture(&directory.join("sessions/two/2026_empty.jsonl"), b"");
+    let variables = ["CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR"]
+        .map(|key| (key.into(), directory.as_os_str().to_owned()))
+        .to_vec();
+    let mut lookup = TranscriptLookup::default();
+    for (kind, traversals) in [(AgentKind::Claude, 1), (AgentKind::Pi, 2)] {
+        for (id, fresh) in [("present", false), ("empty", true), ("missing", true)] {
+            let mut row = session(kind, directory);
+            row.vendor_session_id = Some(id.into());
+            assert_eq!(
+                starts_new_conversation(&row, variables.clone(), &mut lookup),
+                fresh
+            );
+            assert_eq!(lookup.traversals, traversals);
+        }
+    }
+}
+
+#[test]
 fn recovery_selects_vendor_args_only_for_nonempty_transcripts() {
     let temp = temp();
     let home = temp.path().join("h");

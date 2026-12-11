@@ -1,4 +1,4 @@
-//! List is observational: only a successful compatible reply can prove absence.
+//! List observes the current daemon. A missing listener yields an empty inventory.
 use super::{
     commands::insert_session,
     daemon_update::DaemonReplacement,
@@ -95,6 +95,7 @@ impl State {
         if let Err(error) = self.apply_list(result) {
             self.warn(error);
         }
+        self.close_list_finished(Instant::now());
     }
 
     pub(super) fn apply_list(
@@ -115,26 +116,28 @@ impl State {
                 result
             }
             Err(error) => {
-                // Downgrade neither Live nor Closing on failed observation.
-                self.inventory.known = false;
-                if self.inventory.replacement.is_none()
-                    && self.daemon_restart.is_none()
-                    && self.inventory.daemon_alive_sessions.take().is_some()
-                {
-                    self.push.pending |= self.inventory.daemon_outdated();
-                }
-                self.inventory.incompatible = error == RuntimeError::DaemonIncompatible;
-                self.inventory.due =
-                    if self.inventory.incompatible || error == RuntimeError::Stopped {
-                        None
-                    } else {
-                        let delay = self.inventory.retry_delay.max(LIST_DELAY);
-                        self.inventory.retry_delay = (delay * 2).min(MAX_LIST_DELAY);
-                        Some(Instant::now() + delay)
-                    };
+                self.list_failed(&error);
                 Err(Error::Runtime(error))
             }
         }
+    }
+
+    fn list_failed(&mut self, error: &RuntimeError) {
+        self.inventory.known = false;
+        if self.inventory.replacement.is_none()
+            && self.daemon_restart.is_none()
+            && self.inventory.daemon_alive_sessions.take().is_some()
+        {
+            self.push.pending |= self.inventory.daemon_outdated();
+        }
+        self.inventory.incompatible = *error == RuntimeError::DaemonIncompatible;
+        self.inventory.due = if self.inventory.incompatible || *error == RuntimeError::Stopped {
+            None
+        } else {
+            let delay = self.inventory.retry_delay.max(LIST_DELAY);
+            self.inventory.retry_delay = (delay * 2).min(MAX_LIST_DELAY);
+            Some(Instant::now() + delay)
+        };
     }
 
     pub(super) fn ensure_live_sessions_adopted(
@@ -164,7 +167,16 @@ impl State {
 
     pub(super) fn remote_event(&mut self, event: io::RemoteEvent) {
         match event {
-            io::RemoteEvent::DaemonUpdateAvailable(generation) => {
+            io::RemoteEvent::DaemonConnected(generation)
+            | io::RemoteEvent::DaemonUpdateAvailable(generation) => {
+                if matches!(event, io::RemoteEvent::DaemonConnected(_)) {
+                    self.inventory.known = false;
+                    self.inventory.incompatible = false;
+                    self.invalidate_uuid_releases();
+                    if !self.listing() {
+                        self.schedule_list();
+                    }
+                }
                 self.inventory.replacement = None;
                 if self.inventory.daemon_generation != generation {
                     self.inventory.daemon_generation = generation;
@@ -190,6 +202,7 @@ impl State {
                     self.push.pending = true;
                 }
                 self.inventory.known = false;
+                self.invalidate_uuid_releases();
                 self.schedule_list();
                 (self.events)(Event::DaemonDisconnected);
             }
@@ -204,6 +217,7 @@ impl State {
             }
             io::RemoteEvent::WatchFailed(uuid) => self.warn(Error::ProcessWatchUnavailable(uuid)),
             io::RemoteEvent::AttachResult(ticket, result) => self.attach_result(ticket, result),
+            io::RemoteEvent::CloseUnknown(uuid, ticket) => self.close_unknown(uuid, ticket),
             io::RemoteEvent::ReplayProgress(id, at) => self.replay_progress(id, at),
             io::RemoteEvent::ActivityDelivered(at) => self.trim_foreground(at),
         }
@@ -238,14 +252,15 @@ impl State {
             if remote.exit.is_some() {
                 self.inventory.adopting.remove(&uuid);
                 self.inventory.orphan_rechecks.remove(&uuid);
-                if let Err(error) = self.runtime.close_remote(uuid) {
+                if let Err(error) = self.runtime.close_remote(uuid, None) {
                     self.warn(Error::Runtime(error));
                 }
             } else if !self.inventory.adopting.contains(&uuid) {
                 let action = match self.store.session_presence(uuid_text(&uuid)) {
-                    Ok(Some((true, true))) => {
-                        self.runtime.close_remote(uuid).map_err(Error::Runtime)
-                    }
+                    Ok(Some((true, true))) => self
+                        .runtime
+                        .close_remote(uuid, None)
+                        .map_err(Error::Runtime),
                     // A historical row still owns its UUID. Don't adopt it again.
                     Ok(Some(_)) => Ok(()),
                     Ok(None) => self.prepare_adoption(remote, observe::cwd),
@@ -259,7 +274,7 @@ impl State {
         if self
             .sessions
             .iter()
-            .any(|s| s.row.closing || self.inventory.ending.contains(&s.uuid))
+            .any(|s| !s.row.closing && self.inventory.ending.contains(&s.uuid))
         {
             self.schedule_list();
         }
@@ -270,18 +285,24 @@ impl State {
     fn reconcile_known(&mut self, index: usize, remote: RemoteSession) -> Result<(), Error> {
         let uuid = remote.uuid;
         self.sessions[index].remote = Some(remote.size);
+        self.sessions[index].uuid_released = false;
         if let Some(exit) = remote.exit {
-            if self.sessions[index].row.closing {
-                self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
-            }
             if self.sessions[index].row.reset_vendor_on_spawn {
                 // List proved this replacement started, even if it already quit.
                 self.mark_spawned(index, remote.pid)?;
             }
             self.exited(index, exit)?;
+            if self.sessions[index].row.closing {
+                self.send_close(index)?;
+            }
             self.inventory.ending.remove(&uuid);
         } else {
-            self.mark_spawned(index, remote.pid)?;
+            let s = &self.sessions[index];
+            if !s.row.closing
+                || (s.row.last_exit_code.is_none() && s.row.last_exit_signal.is_none())
+            {
+                self.mark_spawned(index, remote.pid)?;
+            }
             let s = &self.sessions[index];
             if (s.core_id.is_none() || s.displaced)
                 && !s.row.closing
@@ -292,6 +313,7 @@ impl State {
                     .map_err(Error::Runtime)?;
             }
             if self.sessions[index].row.closing {
+                self.try_archive_closed(index)?;
                 self.close_or_attach(index)?;
             } else {
                 self.queue_attach(index);
@@ -301,23 +323,13 @@ impl State {
     }
 
     fn reconcile_missing(&mut self, index: usize) -> Result<(), Error> {
+        self.confirm_uuid_released(index);
         let s = &mut self.sessions[index];
         let uuid = s.uuid;
-        let had_remote = s.remote.is_some();
-        s.remote = None;
-        if s.row.spawn_uncertain {
+        if s.row.closing {
+            self.try_archive_closed(index)?;
+        } else if s.row.spawn_uncertain {
             self.fail_launch(index, "连接中断后，守护进程未找到本次启动的会话".into())?;
-            if self.sessions[index].row.closing {
-                self.archive(index)?;
-            }
-        } else if s.row.closing {
-            // A List can overtake an already queued final summary, and its
-            // reconciliation runs before the deferred summary. Let the local
-            // attachment report the exit code before archiving on the next List.
-            if had_remote && s.core_id.is_some() && !s.displaced && !s.ended() {
-                return Ok(());
-            }
-            self.archive(index)?;
         } else if !s.queued_launch && !s.ended() && s.lifecycle() != Lifecycle::Dormant {
             let lifecycle = Lifecycle::Dormant.as_str();
             let time = now()?;
@@ -450,7 +462,7 @@ impl State {
             )?;
             let mut session = Session::new(remote.uuid, row);
             session.remote = Some(remote.size);
-            self.sessions.push(session);
+            let index = self.insert_ordered_session(session);
             if kind == AgentKind::Shell {
                 self.subcalls.request_scan();
             }
@@ -458,7 +470,7 @@ impl State {
             self.runtime
                 .watch_exit(remote.uuid, remote.pid)
                 .map_err(Error::Runtime)?;
-            self.queue_attach(self.sessions.len() - 1);
+            self.queue_attach(index);
             Ok(())
         })();
         if let Err(error) = adoption {

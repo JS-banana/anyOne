@@ -1014,6 +1014,318 @@ fn the_latest_focus_during_list_gets_the_first_replay_slot() {
 }
 
 #[test]
+fn a_local_attach_failure_after_disconnect_does_not_confirm_release() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let uuid = insert_missing(&f.home, &f.project, "Starting");
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    store
+        .set_session_closing(model::uuid_text(&uuid), true)
+        .unwrap();
+    let saved = store.load().unwrap();
+    let listener = bind(&f.home);
+    let (send, receive) = mpsc::channel();
+    let inventories = send.clone();
+    let runtime = Arc::new(
+        Runtime::start_with_remote(
+            Box::new(move |_, event| {
+                if let io::Event::Sessions(result) = event {
+                    let _ = inventories.send(Message::Sessions(result.map(<[_]>::to_vec)));
+                }
+            }),
+            None,
+            Some(f.home.clone()),
+            Some(Box::new(move |event| {
+                let _ = send.send(Message::Remote(event));
+            })),
+        )
+        .unwrap(),
+    );
+    let mut state = model::State::new(
+        store,
+        saved,
+        runtime,
+        Arc::default(),
+        f.home.clone(),
+        Arc::new(|_| {}),
+    );
+    let apply_list = |state: &mut model::State| {
+        state.list_sessions();
+        loop {
+            match receive.recv_timeout(WAIT).unwrap() {
+                Message::Sessions(result) => {
+                    state.listed(result);
+                    break;
+                }
+                Message::Remote(event @ io::RemoteEvent::DaemonConnected(_)) => {
+                    state.remote_event(event);
+                }
+                _ => panic!("expected inventory"),
+            }
+        }
+    };
+    let apply_disconnect = |state: &mut model::State| {
+        let Message::Remote(event @ io::RemoteEvent::Disconnected) =
+            receive.recv_timeout(WAIT).unwrap()
+        else {
+            panic!("expected disconnect")
+        };
+        state.remote_event(event);
+    };
+    let (disconnect, wait) = mpsc::channel();
+    let first_peer = thread::spawn(move || {
+        let mut peer = accepted(listener, protocol::VERSION, 1);
+        list(&mut peer, vec![mock_live(uuid, 0)]);
+        wait.recv_timeout(WAIT).unwrap();
+    });
+    apply_list(&mut state);
+    disconnect.send(()).unwrap();
+    first_peer.join().unwrap();
+    apply_disconnect(&mut state);
+    state.tick_attach(true);
+    let Message::Remote(
+        result @ io::RemoteEvent::AttachResult(
+            _,
+            Err(io::AttachFailure::Connection(RuntimeError::Unknown)),
+        ),
+    ) = receive.recv_timeout(WAIT).unwrap()
+    else {
+        panic!("expected local attach failure")
+    };
+    state.remote_event(result);
+    assert!(!state.sessions[0].uuid_released);
+    assert!(row(&f.home, uuid).archived.is_none());
+    assert!(state.list_deadline().is_some());
+
+    let listener = replace_listener(&f.home);
+    let (disconnect, wait) = mpsc::channel();
+    let second_peer = thread::spawn(move || {
+        let mut peer = accepted(listener, protocol::VERSION, 1);
+        list(&mut peer, vec![mock_live(uuid, 0)]);
+        let Request::Close {
+            request_id,
+            uuid: target,
+        } = request(&mut peer).unwrap()
+        else {
+            panic!("expected Close after the occupied UUID was listed")
+        };
+        assert_eq!(uuid, target);
+        reply(&mut peer, Wire::Ok { request_id });
+        wait.recv_timeout(WAIT).unwrap();
+    });
+    apply_list(&mut state);
+    assert!(!state.sessions[0].uuid_released);
+    assert!(row(&f.home, uuid).archived.is_none());
+
+    fs::remove_file(f.home.join("run/anyoned.sock")).unwrap();
+    disconnect.send(()).unwrap();
+    second_peer.join().unwrap();
+    apply_disconnect(&mut state);
+    apply_list(&mut state);
+    assert!(row(&f.home, uuid).archived.is_some());
+    assert!(state.inventory.known);
+    assert!(state.inventory.due.is_none());
+    assert!(state.list_deadline().is_none());
+}
+
+fn replace_listener(home: &Path) -> UnixListener {
+    let path = home.join("run/anyoned.sock");
+    fs::remove_file(&path).unwrap();
+    UnixListener::bind(path).unwrap()
+}
+
+#[test]
+fn a_dormant_close_archives_when_the_daemon_socket_has_no_listener() {
+    for unlink in [true, false] {
+        let home = temp();
+        let f = Fixture::new(home.path());
+        f.warm();
+        let uuid = insert_missing(&f.home, &f.project, "Dormant");
+        let listener = bind(&f.home);
+        let socket = f.home.join("run/anyoned.sock");
+        let (disconnect, receive) = mpsc::channel();
+        let old_peer = thread::spawn(move || {
+            let mut peer = accepted(listener, protocol::VERSION, 0);
+            empty_list(&mut peer);
+            receive.recv_timeout(WAIT).unwrap();
+            if unlink {
+                fs::remove_file(socket).unwrap();
+            }
+        });
+        let mut client = f.open();
+        client.snapshot(|s| {
+            s.daemon_alive_sessions_valid
+                && session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant)
+        });
+        disconnect.send(()).unwrap();
+        old_peer.join().unwrap();
+        client.wait(|event| matches!(event, Seen::DaemonDisconnected));
+        let close = client.workspace.close_session(uuid).unwrap();
+        assert_eq!(client.result(close).unwrap(), Outcome::Done);
+        client.snapshot(|s| {
+            s.history_revision == 1 && s.daemon_alive_sessions_valid && session(s, uuid).is_none()
+        });
+        assert!(row(&f.home, uuid).archived.is_some());
+    }
+}
+
+#[test]
+fn closing_attach_only_treats_unknown_session_as_released() {
+    for code in [ErrorCode::NotRunning, ErrorCode::UnknownSession] {
+        let home = temp();
+        let f = Fixture::new(home.path());
+        f.warm();
+        let uuid = insert_missing(&f.home, &f.project, "Starting");
+        let id = model::uuid_text(&uuid);
+        let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+        let transcript = f.home.join("closing.jsonl");
+        fs::write(&transcript, b"{}\n").unwrap();
+        store
+            .bind_vendor_session(id, Some(id), transcript.to_str())
+            .unwrap();
+        store.set_session_closing(id, true).unwrap();
+        drop(store);
+        let listener = bind(&f.home);
+        let (allow, release) = mpsc::channel();
+        let (seen, reply_sent) = mpsc::channel();
+        let wire = thread::spawn(move || {
+            let mut conn = accepted(listener, protocol::VERSION, 1);
+            list(&mut conn, vec![mock_live(uuid, 0)]);
+            let (request_id, target) = attachment(&mut conn);
+            assert_eq!(target, uuid);
+            reply(
+                &mut conn,
+                Wire::Error {
+                    request_id,
+                    code,
+                    message: String::new(),
+                },
+            );
+            if code == ErrorCode::NotRunning {
+                list(&mut conn, vec![mock_live(uuid, 0)]);
+                let Request::Close {
+                    request_id,
+                    uuid: target,
+                } = request(&mut conn).unwrap()
+                else {
+                    panic!("the exhausted attachment must not block Close")
+                };
+                assert_eq!(target, uuid);
+                reply(&mut conn, Wire::Ok { request_id });
+                let Request::List { request_id } = request(&mut conn).unwrap() else {
+                    panic!("only the closing inventory should be retried")
+                };
+                seen.send(()).unwrap();
+                release.recv_timeout(WAIT).unwrap();
+                reply(
+                    &mut conn,
+                    Wire::Sessions {
+                        request_id,
+                        sessions: vec![],
+                    },
+                );
+            }
+            assert!(
+                request(&mut conn).is_none(),
+                "close continued polling after release"
+            );
+        });
+        let mut client = f.open();
+        if code == ErrorCode::NotRunning {
+            reply_sent.recv_timeout(WAIT).unwrap();
+            assert!(row(&f.home, uuid).archived.is_none());
+            allow.send(()).unwrap();
+        }
+        let (archived, ..) = client.snapshot(|s| s.has_archived_sessions && s.sessions.is_empty());
+        assert_eq!(archived.history_revision, 1);
+        drop(client);
+        wire.join().unwrap();
+    }
+}
+
+#[test]
+fn ordinary_inventory_survives_the_last_close_resolving_by_attach_reply() {
+    for fail_first_list in [false, true] {
+        let home = temp();
+        let f = Fixture::new(home.path());
+        f.warm();
+        let a = insert_missing(&f.home, &f.project, "Starting");
+        let b = insert_missing(&f.home, &f.project, "Starting");
+        let listener = bind(&f.home);
+        let (attaching, first_attach) = mpsc::channel();
+        let (disconnect, drop_peer) = mpsc::channel();
+        let old_peer = thread::spawn(move || {
+            let mut peer = accepted(listener, protocol::VERSION, 2);
+            list(&mut peer, vec![mock_live(a, 0), mock_live(b, 0)]);
+            let (_, uuid) = attachment(&mut peer);
+            attaching.send(uuid).unwrap();
+            drop_peer.recv_timeout(WAIT).unwrap();
+        });
+        let mut client = f.open();
+        let other = first_attach.recv_timeout(WAIT).unwrap();
+        let closing = if other == a { b } else { a };
+        let listener = replace_listener(&f.home);
+        let fixture_home = f.home.clone();
+        let new_peer = thread::spawn(move || {
+            let mut peer = accepted(listener, protocol::VERSION, 0);
+            let (attach_id, uuid) = attachment(&mut peer);
+            assert_eq!(uuid, closing);
+            if fail_first_list {
+                let Request::List { request_id } = request(&mut peer).unwrap() else {
+                    panic!("expected List before releasing the pending Attach")
+                };
+                reply(
+                    &mut peer,
+                    Wire::Error {
+                        request_id,
+                        code: ErrorCode::System,
+                        message: "fixture List failure".into(),
+                    },
+                );
+            }
+            reply(
+                &mut peer,
+                Wire::Error {
+                    request_id: attach_id,
+                    code: ErrorCode::UnknownSession,
+                    message: String::new(),
+                },
+            );
+            let Request::List { request_id } = request(&mut peer).unwrap() else {
+                panic!("ordinary List was lost after the last close resolved")
+            };
+            eventually(|| row(&fixture_home, closing).archived.is_some());
+            reply(
+                &mut peer,
+                Wire::Sessions {
+                    request_id,
+                    sessions: vec![Remote {
+                        exit: Some(Exit::Code(19)),
+                        group_alive: false,
+                        ..mock_live(other, 0)
+                    }],
+                },
+            );
+            assert!(request(&mut peer).is_none());
+        });
+        let close = client.workspace.close_session(closing).unwrap();
+        assert_eq!(client.result(close).unwrap(), Outcome::Done);
+        disconnect.send(()).unwrap();
+        old_peer.join().unwrap();
+        client.wait(|event| matches!(event, Seen::DaemonDisconnected));
+        let (snapshot, ..) = client.snapshot(|s| {
+            s.history_revision == 1
+                && session(s, closing).is_none()
+                && session(s, other).is_some_and(|s| s.last_exit_code == Some(19))
+        });
+        assert!(snapshot.has_archived_sessions);
+        drop(client);
+        new_peer.join().unwrap();
+    }
+}
+
+#[test]
 fn repeated_stale_attach_errors_remain_bounded_across_inventory_refreshes() {
     let home = temp();
     let f = Fixture::new(home.path());

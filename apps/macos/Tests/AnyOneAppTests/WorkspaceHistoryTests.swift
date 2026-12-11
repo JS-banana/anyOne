@@ -74,6 +74,50 @@ struct WorkspaceHistoryTests {
     #expect(state.emptyMessage == "还没有关闭过的会话")
   }
 
+  @Test func fieldEditorSearchWaitsForChineseCompositionToCommit() async throws {
+    _ = NSApplication.shared
+    let state = WorkspaceHistoryState()
+    let content = WorkspaceHistoryContent(state: state)
+    let window = NSWindow(
+      contentRect: content.frame, styleMask: .titled, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = content
+    defer { window.close() }
+    content.searchField.stringValue = "原来"
+    content.searchField.selectText(nil)
+    let editor = try #require(content.searchField.currentEditor() as? NSTextView)
+    let original = row(1, title: "原来的结果")
+    let matching = row(2, title: "中文匹配")
+    var filters: [String] = []
+    state.onQuery = { filter, reply in
+      filters.append(filter)
+      reply(.success(.history(filter == "中文" ? [matching] : [original])))
+    }
+    state.search("原来")
+    let height = content.contentSize.height
+    let notFound = NSRange(location: NSNotFound, length: 0)
+    editor.setMarkedText(
+      "zhongwen", selectedRange: NSRange(location: 8, length: 0),
+      replacementRange: editor.selectedRange())
+    try #require(editor.hasMarkedText())
+    // Some field-editor changes do not post a control notification during
+    // composition. Exercise the delegate with the real marked editor too.
+    content.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(filters == ["原来"])
+    #expect(state.filter == "原来" && state.rows == [original])
+    #expect(content.contentSize.height == height)
+
+    editor.insertText("中文", replacementRange: notFound)
+    try #require(!editor.hasMarkedText())
+    let deadline = ContinuousClock.now + .seconds(3)
+    while state.rows != [matching] && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(filters == ["原来", "中文"])
+    #expect(state.filter == "中文" && state.rows == [matching])
+  }
+
   private func row(_ project: Int64, title: String?, fresh: Bool = false) -> WorkspaceHistoryRow {
     WorkspaceHistoryRow(
       id: UUID(), projectID: project, projectName: "项目 \(project)", agent: "codex",

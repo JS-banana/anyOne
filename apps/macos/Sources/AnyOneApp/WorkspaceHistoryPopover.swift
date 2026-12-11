@@ -311,6 +311,9 @@ final class WorkspaceHistoryContent: NSView, NSSearchFieldDelegate {
   }
 
   func controlTextDidChange(_ notification: Notification) {
+    guard (searchField.currentEditor() as? NSTextView)?.hasMarkedText() != true else {
+      return
+    }
     state.search(searchField.stringValue, debounce: true)
   }
 

@@ -452,7 +452,7 @@ impl State {
                 return true;
             }
             if s.remote.is_some() {
-                let _ = self.runtime.close_remote(s.uuid);
+                let _ = self.runtime.close_remote(s.uuid, None);
             }
             if let Some(id) = s.core_id {
                 let _ = self.runtime.release(id);
@@ -575,7 +575,7 @@ impl State {
         )?;
         let mut session = Session::new(uuid, row);
         session.queued_launch = true;
-        self.sessions.push(session);
+        self.insert_ordered_session(session);
         Ok(())
     }
 
@@ -630,6 +630,7 @@ impl State {
                 .and_then(|kind| agents::data_directory(kind, &spec.env, &spec.cwd));
             self.store
                 .record_dispatch(&s.row.id, time, directory.as_deref())?;
+            s.uuid_released = false;
             s.row.dispatched_at = Some(time);
             s.row.vendor_data_dir = directory;
             match self
@@ -793,13 +794,19 @@ impl State {
     fn close_session(&mut self, uuid: Uuid) -> Result<(), Error> {
         let index = self.index(uuid)?;
         let s = &mut self.sessions[index];
-        if !self.inventory.known && s.remote.is_none() && !s.row.spawn_uncertain {
-            let error = if self.inventory.incompatible {
+        let dormant = s.lifecycle() == Lifecycle::Dormant && !self.inventory.incompatible;
+        if !s.row.closing
+            && !s.uuid_released
+            && !dormant
+            && !self.inventory.known
+            && s.remote.is_none()
+            && !s.row.spawn_uncertain
+        {
+            return Err(Error::Runtime(if self.inventory.incompatible {
                 RuntimeError::DaemonIncompatible
             } else {
                 RuntimeError::System
-            };
-            return Err(Error::Runtime(error));
+            }));
         }
         if !s.row.closing {
             self.store.set_session_closing(&s.row.id, true)?;
@@ -807,24 +814,16 @@ impl State {
             s.pending_auth = None;
             self.push.pending = true;
         }
-        if !s.row.spawn_uncertain && ((s.remote.is_none() && s.core_id.is_none()) || s.ended()) {
-            if s.remote.is_some() {
-                self.runtime.close_remote(uuid).map_err(Error::Runtime)?;
+        // Reclaim the exit subscription if another client displaced our attachment.
+        if s.displaced && s.remote.is_some() {
+            if let Some(id) = s.core_id.take() {
+                let _ = self.runtime.release(id);
             }
-            self.archive(index)?;
-        } else {
-            // An explicit close can reclaim the exit subscription if another
-            // client displaced our previous attachment.
-            if s.displaced && s.remote.is_some() {
-                if let Some(id) = s.core_id.take() {
-                    let _ = self.runtime.release(id);
-                }
-                s.displaced = false;
-            }
-            self.close_or_attach(index)?;
-            self.schedule_list();
+            s.displaced = false;
         }
-        Ok(())
+        let result = self.close_or_attach(index);
+        let archive = self.try_archive_closed(index);
+        result.and(archive)
     }
 }
 
