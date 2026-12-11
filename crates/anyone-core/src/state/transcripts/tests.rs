@@ -606,7 +606,9 @@ fn tap_uses_state_boundaries_and_polls_only_while_active_even_without_a_transcri
     let probes = state.sessions[0].transcripts.tap.probes;
     state.tick_transcripts(Instant::now() + SAVE_INTERVAL);
     assert_eq!(state.sessions[0].transcripts.tap.probes, probes);
-    state.archive(0).unwrap();
+    let uuid = state.sessions[0].uuid;
+    state.listed(Ok(vec![]));
+    state.command(1, crate::state::Action::CloseSession(uuid));
     assert!(!path.exists());
     assert!(state.sessions.is_empty());
 }
@@ -1350,6 +1352,60 @@ fn replacing_or_clearing_a_binding_saves_old_dirty_usage_before_restart() {
 }
 
 #[test]
+fn a_dormant_close_archives_when_its_transcript_finishes_without_another_list() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Dormant, 1);
+    let path = fixture.path("dormant.jsonl");
+    append(&path, claude("final", 200));
+    bind(&mut state, &path);
+    let uuid = state.sessions[0].uuid;
+    drop(state);
+
+    let mut state = fixture.state();
+    state.listed(Ok(vec![]));
+    let s = &state.sessions[0];
+    assert!(s.transcripts.archive_pending(&s.row));
+    state.command(1, crate::state::Action::CloseSession(uuid));
+    assert!(state.sessions[0].row.closing);
+    assert!(state.list_deadline().is_none());
+    state.tick_transcripts(Instant::now());
+    assert!(state.sessions.is_empty());
+    assert_eq!(state.history_revision, 1);
+    let reopened = state
+        .store
+        .reopen_session(super::super::model::uuid_text(&uuid))
+        .unwrap();
+    assert_eq!(
+        reopened.transcripts[path.to_str().unwrap()].tokens.output,
+        200
+    );
+}
+
+#[test]
+fn an_archive_write_failure_retries_without_rechecking_a_released_uuid() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Dormant, 5);
+    let uuid = state.sessions[0].uuid;
+    state.listed(Ok(vec![]));
+    let db = rusqlite::Connection::open(fixture.home.join("anyone.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_archive BEFORE UPDATE OF archived_at ON sessions
+         BEGIN SELECT RAISE(ABORT, 'test archive failure'); END;",
+    )
+    .unwrap();
+    state.command(1, crate::state::Action::CloseSession(uuid));
+    assert_eq!(state.history_revision, 0);
+    assert!(state.sessions[0].row.closing);
+    assert!(state.list_deadline().is_none());
+    let retry = state.archive_retry_deadline().unwrap();
+    db.execute_batch("DROP TRIGGER fail_archive").unwrap();
+    state.retry_archives(retry);
+    assert!(state.sessions.is_empty());
+    assert_eq!(state.history_revision, 1);
+    assert!(state.archive_retry_deadline().is_none());
+}
+
+#[test]
 fn startup_finishes_a_closing_session_and_discovers_new_claude_subagents() {
     let fixture = Fixture::new();
     let mut state = fixture.create(Lifecycle::Running, 1);
@@ -1369,7 +1425,7 @@ fn startup_finishes_a_closing_session_and_discovers_new_claude_subagents() {
     drop(state);
 
     let mut state = fixture.state();
-    state.archive(0).unwrap();
+    state.listed(Ok(vec![]));
     assert_eq!(state.sessions.len(), 1);
     state.tick_transcripts(Instant::now());
     assert!(state.sessions.is_empty());

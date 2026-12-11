@@ -95,7 +95,7 @@ fn shutdown_finishes_a_partially_written_input_before_explicit_close() {
     // Force a partial write without relying on platform socket buffer sizes.
     socket.stream.write_all(&socket.sending[..11]).unwrap();
     socket.sent = 11;
-    socket.close(uuid);
+    socket.close(uuid, 0);
     socket.finish_closes(&queue);
     drop(socket);
     assert_eq!(

@@ -260,8 +260,16 @@ impl State {
             let resumed = self.runtime.unsuspend_daemon().map_err(Error::Runtime);
             let result = result.and(resumed).map(|()| Outcome::Done);
             self.mailbox.set_daemon_updating(false);
-            if !self.inventory.known && self.inventory.replacement.is_none() {
+            if !self.inventory.known
+                && self.inventory.replacement.is_none()
+                && !self.awaiting_uuid_release()
+            {
                 self.schedule_list();
+            }
+            for index in (0..self.sessions.len()).rev() {
+                if let Err(error) = self.try_archive_closed(index) {
+                    self.warn(error);
+                }
             }
             self.push_snapshot();
             self.complete(restart.request, result);

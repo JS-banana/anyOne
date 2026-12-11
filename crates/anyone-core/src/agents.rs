@@ -10,6 +10,7 @@ mod tap;
 mod tests;
 mod title;
 pub(crate) mod usage;
+pub(crate) use identity::TranscriptLookup;
 pub use identity::{VendorSession, probe_vendor_session, scan_vendor_session};
 pub(crate) use identity::{probe_vendor_in_directory, same_cwd, scan_vendor_in_directory};
 pub(crate) use tap::{TapInvocation, tap_executable};
@@ -303,7 +304,13 @@ pub(crate) fn recover_in_environment(
         return Err(LaunchError::CwdUnavailable);
     }
     let environment = merge_environment(session, variables)?;
-    let target = recovery_target(session, kind, &environment.0, dirs)?;
+    let target = recovery_target(
+        session,
+        kind,
+        &environment.0,
+        dirs,
+        &mut TranscriptLookup::default(),
+    )?;
     let mode = match target {
         Ok(_) => RecoveryMode::Resume,
         Err(reason) => RecoveryMode::New(reason),
@@ -315,6 +322,7 @@ pub(crate) fn recover_in_environment(
 pub(crate) fn starts_new_conversation(
     session: &Session,
     variables: Vec<(OsString, OsString)>,
+    transcripts: &mut TranscriptLookup,
 ) -> bool {
     let Some(kind) = AgentKind::parse(&session.agent_kind) else {
         return false;
@@ -322,7 +330,7 @@ pub(crate) fn starts_new_conversation(
     // An inaccessible transcript or conflicting directory blocks recovery.
     // Only mark rows for which recovery would actually choose a fresh launch.
     merge_environment(session, variables)
-        .and_then(|(variables, _)| recovery_target(session, kind, &variables, None))
+        .and_then(|(variables, _)| recovery_target(session, kind, &variables, None, transcripts))
         .is_ok_and(|target| target.is_err())
 }
 
@@ -331,6 +339,7 @@ fn recovery_target<'a>(
     kind: AgentKind,
     variables: &[(OsString, OsString)],
     dirs: Option<&DataDirectories>,
+    transcripts: &mut TranscriptLookup,
 ) -> Result<Result<&'a str, NewReason>, LaunchError> {
     if kind == AgentKind::Shell {
         return Ok(Err(NewReason::Shell));
@@ -356,7 +365,8 @@ fn recovery_target<'a>(
         discovered = match kind {
             AgentKind::Agy => agy_transcript(directory, id).ok_or(invalid)?,
             AgentKind::Claude | AgentKind::Pi => {
-                let Some(path) = identity::find_uuid_transcript(kind, id, directory)
+                let Some(path) = transcripts
+                    .find(kind, id, directory)
                     .map_err(|error| LaunchError::TranscriptAccess(error.kind()))?
                 else {
                     return Ok(Err(NewReason::TranscriptUnavailable));

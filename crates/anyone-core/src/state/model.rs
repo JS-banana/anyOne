@@ -39,6 +39,9 @@ pub(super) struct Session {
     pub core_id: Option<u64>,
     pub replaying: bool,
     pub remote: Option<Size>,
+    pub uuid_released: bool,
+    pub close_ticket: Option<u64>,
+    pub archive_retry_at: Option<Instant>,
     pub visible: bool,
     pub displaced: bool,
     pub queued_launch: bool,
@@ -60,6 +63,9 @@ impl Session {
             core_id: None,
             replaying: false,
             remote: None,
+            uuid_released: false,
+            close_ticket: None,
+            archive_retry_at: None,
             visible: false,
             displaced: false,
             queued_launch: false,
@@ -125,6 +131,7 @@ pub(super) struct State {
     pub git_pending: VecDeque<(GitJob, PathBuf)>,
     pub git_changes: git_changes::Changes,
     pub inventory: Inventory,
+    pub closing: super::closing::Closing,
     pub daemon_restart: Option<daemon_update::DaemonRestart>,
     pub attachments: attach::Attachments,
     pub recovery: Option<recovery::Recovery>,
@@ -185,6 +192,7 @@ impl State {
             git_pending: VecDeque::new(),
             git_changes: git_changes::Changes::default(),
             inventory: Inventory::default(),
+            closing: super::closing::Closing::default(),
             daemon_restart: None,
             attachments: attach::Attachments::default(),
             recovery: None,
@@ -289,6 +297,9 @@ impl State {
             if !self.listing() && self.transcript_deadline(now).is_some_and(|due| due <= now) {
                 self.tick_transcripts(now);
             }
+            if !self.listing() && self.archive_retry_deadline().is_some_and(|due| due <= now) {
+                self.retry_archives(now);
+            }
             if self.subcall_deadline(now).is_some_and(|due| due <= now) {
                 self.tick_subcalls(now);
             }
@@ -299,11 +310,9 @@ impl State {
             {
                 self.push_snapshot();
             }
-            if self.daemon_restart.is_none()
-                && self
-                    .inventory
-                    .list_deadline()
-                    .is_some_and(|due| Instant::now() >= due)
+            if self
+                .list_deadline()
+                .is_some_and(|due| Instant::now() >= due)
             {
                 self.list_sessions();
             }
@@ -313,10 +322,10 @@ impl State {
                 .into_iter()
                 .chain(self.daemon_restart_deadline())
                 .chain(self.system.deadline())
+                .chain(self.list_deadline())
                 .chain(
-                    self.daemon_restart
-                        .is_none()
-                        .then(|| self.inventory.list_deadline())
+                    (!self.listing())
+                        .then(|| self.archive_retry_deadline())
                         .flatten(),
                 )
                 .chain(self.attach_deadline(allow_attach))
@@ -371,9 +380,14 @@ impl State {
                 self.command(request, Action::SetWindowVisible(visible));
                 continue;
             }
-            // Don't apply commands/exits against a List snapshot taken before
-            // those mutations. Forwarded IO events never wait for this barrier.
+            // Keep final exits for closing sessions in socket order. The next
+            // List can already omit their UUID and allow the row to be archived.
+            let closing_exit = matches!(&message, Message::Summary(id, summary)
+                if !summary.io_error && summary.exit.is_some()
+                    && self.sessions.iter().any(|s| s.core_id == Some(*id) && s.row.closing));
+            // Other commands and summaries still wait for the List barrier.
             if self.listing()
+                && !closing_exit
                 && matches!(
                     message,
                     Message::Command(..)
@@ -449,6 +463,15 @@ impl State {
             .ok_or(Error::NotFound)
     }
 
+    pub(super) fn insert_ordered_session(&mut self, session: Session) -> usize {
+        let key = (session.row.created_at, session.uuid);
+        let index = self
+            .sessions
+            .partition_point(|s| (s.row.created_at, s.uuid) < key);
+        self.sessions.insert(index, session);
+        index
+    }
+
     fn summary(&mut self, id: u64, summary: &Summary) -> Result<(), Error> {
         let Some(index) = self.sessions.iter().position(|s| s.core_id == Some(id)) else {
             return Ok(());
@@ -458,12 +481,14 @@ impl State {
         }
         if summary.io_error {
             // A lost transport is not a process exit.
-            self.attach_interrupted(id);
             let _ = self.runtime.release(id);
             self.sessions[index].core_id = None;
             self.sessions[index].pending_auth = None;
             self.push.pending = true;
-            self.schedule_list();
+            if !self.sessions[index].row.closing {
+                self.schedule_list();
+            }
+            self.attach_interrupted(id);
         } else {
             self.update_terminal_title(index, &summary.title);
             if let Err(error) = self.apply_statuses(index, summary) {
@@ -508,6 +533,9 @@ impl State {
         if s.row.state != lifecycle.as_str()
             || s.row.last_error != error
             || (s.row.last_exit_code, s.row.last_exit_signal) != (code, signal)
+            || s.row.pid.is_some()
+            || s.row.pid_started_at.is_some()
+            || s.row.spawn_uncertain
         {
             let last_active_at = now()?;
             self.store.record_exit(
@@ -533,57 +561,16 @@ impl State {
             self.push.pending = true;
         }
         s.pending_auth = None;
+        let closing = s.row.closing;
         if newly_ended {
             self.git_changes
                 .request(s.row.project_id, None, Instant::now());
             self.transcript_exit(index, Instant::now());
         }
-        if self.sessions[index].row.closing {
-            self.archive(index)?;
-        }
-        if newly_ended && self.inventory.daemon_outdated() {
+        if newly_ended && !closing && self.inventory.daemon_outdated() {
             self.schedule_list();
         }
-        Ok(())
-    }
-
-    pub(super) fn archive(&mut self, index: usize) -> Result<(), Error> {
-        let session = &self.sessions[index];
-        // Exit can arrive before the daemon releases the UUID. An archive
-        // must be safe to reopen immediately under that same UUID.
-        if session.remote.is_some() {
-            self.schedule_list();
-            return Ok(());
-        }
-        if session.row.transcript_path.is_some() && session.transcripts.archive_pending() {
-            return Ok(());
-        }
-        self.read_session_tap(index);
-        self.save_transcript(index, Instant::now())?;
-        let s = &self.sessions[index];
-        self.store.archive_session(&s.row.id, now()?)?;
-        self.has_archived_sessions = true;
-        self.history_revision = self.history_revision.wrapping_add(1);
-        super::tap::remove(&self.home, s.uuid);
-        if let Some(id) = s.core_id {
-            let _ = self.runtime.release(id);
-        }
-        if self.focused == Some(s.uuid) {
-            self.focused = None;
-        }
-        let removed = self.sessions.remove(index);
-        self.subcalls.remove_session(removed.uuid);
-        self.remove_attach(removed.uuid);
-        self.record_foreground(Instant::now());
-        if self
-            .recovery
-            .as_ref()
-            .is_some_and(|job| job.uuid == removed.uuid)
-        {
-            self.cancel_recovery();
-        }
-        self.push.pending = true;
-        Ok(())
+        self.try_archive_closed(index)
     }
 }
 

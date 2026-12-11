@@ -219,12 +219,13 @@ impl Transcripts {
         });
     }
 
-    pub(super) fn archive_pending(&self) -> bool {
-        self.hydrate_pending
-            || self
-                .pass
-                .as_ref()
-                .is_some_and(|pass| matches!(pass.mode, Mode::Hydrate | Mode::Exit))
+    pub(super) fn archive_pending(&self, row: &crate::store::Session) -> bool {
+        // Without a binding the remaining tap can be read at archive time.
+        row.transcript_path.is_some()
+            && (self.hydrate_pending
+                || self.pass.as_ref().is_some_and(|pass| {
+                    matches!(pass.mode, Mode::Hydrate | Mode::Finish | Mode::Exit)
+                }))
     }
 
     fn due(&self, now: Instant, active: bool, hydrated: bool) -> Option<Instant> {
@@ -612,18 +613,13 @@ impl State {
                     self.warn(error.into());
                 }
             }
-            let s = &self.sessions[index];
-            if s.row.closing
-                && s.ended()
-                && !s.transcripts.archive_pending()
-                && !s.transcripts.dirty()
-            {
+            if self.sessions[index].row.closing {
                 archive.push(index);
             }
         }
         archive.sort_unstable_by(|a, b| b.cmp(a));
         for index in archive {
-            if let Err(error) = self.archive(index) {
+            if let Err(error) = self.try_archive_closed(index) {
                 self.warn(error);
             }
         }

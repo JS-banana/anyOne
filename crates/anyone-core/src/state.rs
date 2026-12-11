@@ -1,6 +1,7 @@
 //! Application-wide workspace. The state thread is the only SQLite owner.
 
 mod attach;
+mod closing;
 mod commands;
 mod daemon_update;
 mod git_changes;

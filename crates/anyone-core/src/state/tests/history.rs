@@ -1,5 +1,6 @@
 use super::*;
 use crate::agents::LaunchError;
+use crate::state::commands::insert_session;
 
 const VENDOR: &str = "01234567-89ab-4cde-8abc-0123456789ab";
 
@@ -268,4 +269,194 @@ fn latest_and_group_order_use_the_full_history_across_projects() {
     client.snapshot(|s| !s.has_archived_sessions && s.sessions.len() == 2);
     let reopen = client.workspace.reopen_session(None).unwrap();
     assert!(matches!(client.result(reopen), Err(Error::NotFound)));
+}
+
+#[test]
+fn close_dormant_after_startup_archives_immediately_with_no_daemon_or_an_empty_replacement() {
+    for replacement in [false, true] {
+        let home = temp();
+        let f = Fixture::new(home.path());
+        f.warm();
+        let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+        let project = add_project(&mut store, &f.project, "closed");
+        let uuid = io::new_uuid().unwrap();
+        insert_session(
+            &mut store,
+            uuid,
+            project,
+            &f.project,
+            store::SessionLaunch::Profile(5),
+            Lifecycle::Dormant,
+            None,
+        )
+        .unwrap();
+        drop(store);
+        let peer = replacement.then(|| {
+            let listener = bind(&f.home);
+            thread::spawn(move || {
+                let mut conn = accepted(listener, protocol::VERSION, 0);
+                empty_list(&mut conn);
+                assert!(
+                    request(&mut conn).is_none(),
+                    "the initial empty List is sufficient"
+                );
+            })
+        });
+        let mut client = f.open();
+        client.snapshot(|s| s.daemon_alive_sessions_valid);
+        let request = client.workspace.close_session(uuid).unwrap();
+        assert_eq!(client.result(request).unwrap(), Outcome::Done);
+        assert!(row(&f.home, uuid).archived.is_some());
+        drop(client);
+        if let Some(peer) = peer {
+            peer.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn reopened_sessions_keep_the_same_order_as_cold_start() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let project = add_project(&mut store, &f.project, "order");
+    let a = Uuid::new(*b"aaaaaaaa-bbbb-4ccc-8ddd-000000000001").unwrap();
+    let b = Uuid::new(*b"aaaaaaaa-bbbb-4ccc-8ddd-000000000002").unwrap();
+    for uuid in [b, a] {
+        store
+            .insert_session(&store::NewSession {
+                id: model::uuid_text(&uuid),
+                project_id: project,
+                cwd: f.project.to_str().unwrap(),
+                launch: store::SessionLaunch::Profile(5),
+                status: store::SessionStatus {
+                    state: "Dormant",
+                    unread: false,
+                    last_active_at: 1,
+                },
+                created_at: 1,
+            })
+            .unwrap();
+    }
+    drop(store);
+    let ids = |s: &WorkspaceSnapshot| s.sessions.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let mut client = f.open();
+    let (initial, ..) = client.snapshot(|s| s.sessions.len() == 2);
+    assert_eq!(ids(&initial), [a, b]);
+    let close = client.workspace.close_session(a).unwrap();
+    client.result(close).unwrap();
+    let reopen = client.workspace.reopen_session(Some(a)).unwrap();
+    client.result(reopen).unwrap();
+    let (current, ..) = client.snapshot(|s| s.history_revision == 2);
+    drop(client);
+    let mut client = f.open();
+    let (cold, ..) = client.snapshot(|s| s.sessions.len() == 2);
+    assert_eq!(ids(&current), ids(&cold));
+    assert_eq!(ids(&cold), [a, b]);
+}
+
+#[test]
+fn reopening_a_failed_launch_preserves_the_session_marker_check() {
+    use crate::{io::test_support::session_marker_child, observe::SessionProcess};
+    struct OldProcess(std::process::Child);
+    impl Drop for OldProcess {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut store = store::Store::open_at(&f.home).unwrap().0;
+    let project = add_project(&mut store, &f.project, "uncertain");
+    let uuid = io::new_uuid().unwrap();
+    let id = model::uuid_text(&uuid);
+    insert_session(
+        &mut store,
+        uuid,
+        project,
+        &f.project,
+        store::SessionLaunch::Profile(5),
+        Lifecycle::Starting,
+        None,
+    )
+    .unwrap();
+    store.record_dispatch(id, 1, None).unwrap();
+    store.mark_spawn_uncertain(id).unwrap();
+    store
+        .record_launch_failure(id, "lost Spawned reply", 2)
+        .unwrap();
+    store.archive_session(id, 3).unwrap();
+    let observed = exited(&mut store, project, &f.project, 5);
+    store
+        .archive_session(model::uuid_text(&observed), 4)
+        .unwrap();
+    let saved = store.load().unwrap();
+    let mut state = model::State::new(
+        store,
+        saved,
+        Arc::new(daemon.runtime(Box::new(|_, _| {}))),
+        Arc::default(),
+        f.home.clone(),
+        Arc::new(|_| {}),
+    );
+    let _old = OldProcess(session_marker_child(id));
+    eventually(|| {
+        matches!(
+            crate::observe::session_process(uuid.as_bytes()),
+            Ok(SessionProcess::Running)
+        )
+    });
+    state.reopen_session(Some(uuid)).unwrap();
+    let s = &state.sessions[0];
+    assert_eq!(s.row.dispatched_at, Some(1));
+    assert!(!s.row.spawn_uncertain);
+    state.command(1, Action::Focus(uuid, Instant::now()));
+    state.tick_recovery();
+    assert!(state.recovery.is_some() && remote_list(&f.home).is_empty());
+
+    state.scan_session = |_| panic!("an observed exit must not scan processes");
+    state.reopen_session(Some(observed)).unwrap();
+    state.command(2, Action::Focus(observed, Instant::now()));
+    state.tick_recovery();
+    assert_eq!(remote_list(&f.home)[0].uuid, observed);
+}
+
+#[test]
+fn reopening_checks_an_adopted_fingerprint_before_an_unavailable_cwd() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut store = store::Store::open_at(&f.home).unwrap().0;
+    let project = add_project(&mut store, &f.project, "adopted");
+    let uuid = io::new_uuid().unwrap();
+    let pid = std::process::id();
+    let started = crate::observe::start_time(pid as i32).unwrap().unwrap();
+    insert_session(
+        &mut store,
+        uuid,
+        project,
+        &f.project.join("gone"),
+        store::SessionLaunch::Profile(5),
+        Lifecycle::Dormant,
+        Some((pid, started)),
+    )
+    .unwrap();
+    let id = model::uuid_text(&uuid);
+    store.archive_session(id, 1).unwrap();
+    drop(store);
+    let mut client = f.open();
+    let reopen = client.workspace.reopen_session(Some(uuid)).unwrap();
+    assert_eq!(client.result(reopen).unwrap(), Outcome::Session(uuid));
+    let focus = client.workspace.focus(uuid).unwrap();
+    assert!(matches!(
+        client.result(focus),
+        Err(Error::OldProcessRunning)
+    ));
+    assert!(remote_list(&f.home).is_empty());
+    let saved = row(&f.home, uuid);
+    assert_eq!((saved.pid, saved.started), (Some(pid), Some(started)));
 }

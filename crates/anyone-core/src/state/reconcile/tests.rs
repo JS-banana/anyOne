@@ -121,6 +121,72 @@ fn successful_connection_advances_a_saturated_list_deadline_without_resetting_ba
 }
 
 #[test]
+fn closing_inventory_backoff_survives_occupied_uuid_errors_and_disconnect() {
+    let daemon = Embedded::new();
+    let mut state = model(&daemon);
+    let home = state.home.clone();
+    let uuid = io::new_uuid().unwrap();
+    let project = state
+        .store
+        .insert_project(&store::ProjectFields {
+            key: "closing".into(),
+            name: "Closing".into(),
+            root_path: home.to_str().unwrap().into(),
+            git_common_dir: None,
+            sort_order: 0,
+            created_at: 1,
+        })
+        .unwrap();
+    let saved = insert_session(
+        &mut state.store,
+        uuid,
+        project,
+        &home,
+        store::SessionLaunch::Profile(5),
+        Lifecycle::Dormant,
+        None,
+    )
+    .unwrap();
+    state.sessions.push(Session::new(uuid, saved));
+    state.inventory.known = true;
+    state.command(1, Action::CloseSession(uuid));
+    let deadline = |state: &State, expected: Duration| {
+        let due = state.list_deadline().unwrap();
+        let remaining = due.saturating_duration_since(Instant::now());
+        assert!(
+            (expected - Duration::from_millis(100)..=expected).contains(&remaining),
+            "{remaining:?}"
+        );
+        due
+    };
+    deadline(&state, Duration::from_millis(250));
+    let retained = RemoteSession {
+        uuid,
+        pid: std::process::id() as i32,
+        size: GRID,
+        head: 0,
+        tail: 0,
+        exit: Some(Exit::Code(0)),
+        group_alive: false,
+    };
+    state.listed(Ok(vec![retained.clone()]));
+    deadline(&state, Duration::from_millis(500));
+    state.listed(Err(RuntimeError::System));
+    let one_second = deadline(&state, Duration::from_secs(1));
+    state.remote_event(io::RemoteEvent::Disconnected);
+    assert_eq!(state.list_deadline(), Some(one_second));
+    for wait in [2, 4, 5, 5] {
+        state.listed(Ok(vec![retained.clone()]));
+        deadline(&state, Duration::from_secs(wait));
+        assert!(row(&home, uuid).archived.is_none());
+    }
+    state.listed(Ok(vec![]));
+    state.tick_transcripts(Instant::now());
+    assert!(state.list_deadline().is_none());
+    assert!(row(&home, uuid).archived.is_some());
+}
+
+#[test]
 fn closing_an_uncertain_spawn_waits_for_inventory_before_archiving() {
     let daemon = Embedded::new();
     let mut state = model(&daemon);
@@ -202,14 +268,8 @@ fn closing_an_uncertain_spawn_waits_for_inventory_before_archiving() {
                     .all(|remote| remote.uuid != uuid)
             });
             state.listed(Ok(remote_list(&state.home)));
-            if let Ok(index) = state.index(uuid) {
-                // The attached IO path receives Exit even when List has
-                // already dropped the closed ring.
-                state
-                    .exited(index, anyoned::protocol::Exit::Signal(libc::SIGHUP))
-                    .unwrap();
-            }
         }
+        state.tick_transcripts(Instant::now());
         let archived = row(&state.home, uuid);
         assert!(archived.archived.is_some());
         if !exists {

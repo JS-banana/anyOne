@@ -101,14 +101,9 @@ impl Socket {
         self.control.push_back(frame);
     }
 
-    pub fn close(&mut self, uuid: Uuid) {
+    pub fn close(&mut self, uuid: Uuid, request_id: u32) {
         self.forget_input(uuid);
-        if let Ok(frame) = (Request::Close {
-            request_id: 0,
-            uuid,
-        })
-        .encode()
-        {
+        if let Ok(frame) = (Request::Close { request_id, uuid }).encode() {
             self.closes.push_back(frame);
         }
     }

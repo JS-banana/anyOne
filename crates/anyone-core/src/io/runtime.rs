@@ -149,6 +149,7 @@ pub(crate) enum RemoteEvent {
     ProcessEnded(Uuid),
     WatchFailed(Uuid),
     AttachResult(u64, Result<u64, Error>),
+    CloseUnknown(Uuid, u64),
     ReplayProgress(u64, Instant),
     ActivityDelivered(Instant),
 }
@@ -224,7 +225,7 @@ pub(super) enum Command {
     Resize(u64, Size),
     Visible(u64, bool),
     Close(u64),
-    CloseRemote(Uuid),
+    CloseRemote(Uuid, Option<u64>),
     Release(u64),
     WatchExit(Uuid, libc::pid_t),
     #[cfg(test)]
@@ -664,9 +665,9 @@ impl Runtime {
     }
 
     /// Close by persisted UUID without attaching or discarding final exit events.
-    pub(crate) fn close_remote(&self, uuid: Uuid) -> Result<(), Error> {
+    pub(crate) fn close_remote(&self, uuid: Uuid, ticket: Option<u64>) -> Result<(), Error> {
         self.submit(|inbox| {
-            inbox.commands.push_back(Command::CloseRemote(uuid));
+            inbox.commands.push_back(Command::CloseRemote(uuid, ticket));
             Ok(())
         })
     }

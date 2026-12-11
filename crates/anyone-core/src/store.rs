@@ -807,14 +807,14 @@ impl Store {
 
     pub(crate) fn reopen_session(&mut self, id: &str) -> Result<ReopenedSession, Error> {
         let tx = self.conn.transaction()?;
-        // An observed exit needs no process scan on focus. Preserve the dispatch
-        // marker for archives whose original process might still be running.
+        // An exit code or signal proves the original process exited. Preserve
+        // fingerprints and uncertain dispatches for the ordinary recovery checks.
         tx.execute(
             "UPDATE sessions SET archived_at = NULL, state = 'Dormant',
-                closing = 0, pid = NULL, pid_started_at = NULL, spawn_uncertain = 0,
+                closing = 0, spawn_uncertain = 0,
                 unread = 0, last_error = NULL,
-                dispatched_at = CASE WHEN state = 'Exited' OR last_exit_code IS NOT NULL
-                    OR last_exit_signal IS NOT NULL THEN NULL ELSE dispatched_at END
+                dispatched_at = CASE WHEN NOT spawn_uncertain AND (last_exit_code IS NOT NULL
+                    OR last_exit_signal IS NOT NULL) THEN NULL ELSE dispatched_at END
              WHERE id = ?1 AND archived_at IS NOT NULL",
             [id],
         )?;

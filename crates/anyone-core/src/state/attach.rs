@@ -201,12 +201,16 @@ impl State {
             return;
         }
         s.core_id = Some(id);
+        s.uuid_released = false;
         s.replaying = true;
         self.push.pending = true;
         if s.visible {
             let _ = self.runtime.visible(id, true);
         }
         self.complete_attach_focus(uuid, Ok(Outcome::Done));
+        if let Err(error) = self.try_archive_closed(index) {
+            self.warn(error);
+        }
     }
 
     pub(super) fn replay_progress(&mut self, id: u64, at: Instant) {
@@ -229,10 +233,12 @@ impl State {
                 }
                 self.sessions[index].schedule_vendor_lookup(Instant::now());
                 self.schedule_title(index, Instant::now());
-                if self.sessions[index].row.closing
-                    && let Err(error) = self.close_or_attach(index)
-                {
-                    self.warn(error);
+                if self.sessions[index].row.closing {
+                    let result = self.close_or_attach(index);
+                    let archive = self.try_archive_closed(index);
+                    if let Err(error) = result.and(archive) {
+                        self.warn(error);
+                    }
                 }
             }
         }
@@ -274,9 +280,12 @@ impl State {
             let _ = self.runtime.cancel_attach(active.ticket);
         }
         let stale = matches!(error, RuntimeError::Unknown | RuntimeError::NotRunning);
+        let unknown = !cancel && active.id.is_none() && error == RuntimeError::Unknown;
         let mut retry = false;
+        let mut closing = false;
         if let Ok(index) = self.index(uuid) {
             let s = &mut self.sessions[index];
+            closing = s.row.closing;
             if active.id.is_some() && s.core_id == active.id {
                 s.core_id = None;
                 s.replaying = false;
@@ -286,7 +295,9 @@ impl State {
             if stale {
                 s.remote = None;
             }
-            if (s.remote.is_some() || stale) && !s.displaced {
+            if closing && stale {
+                self.attachments.exhausted.insert(uuid);
+            } else if (s.remote.is_some() || stale) && !s.displaced {
                 if active.job.attempts < MAX_ATTEMPTS {
                     active.job.ready = Instant::now()
                         + Duration::from_millis(250 * u64::from(active.job.attempts));
@@ -297,7 +308,7 @@ impl State {
                 }
             }
         }
-        if stale {
+        if stale && !closing {
             // Wait for List to revalidate the remote without resetting its
             // attempt count if the same UUID is still reported.
             self.schedule_list();
@@ -306,6 +317,14 @@ impl State {
             self.complete_attach_focus(uuid, Err(Error::Runtime(error.clone())));
         }
         self.warn(Error::Runtime(error));
+        if let Ok(index) = self.index(uuid) {
+            if unknown {
+                self.confirm_uuid_released(index);
+            }
+            if let Err(error) = self.try_archive_closed(index) {
+                self.warn(error);
+            }
+        }
     }
 
     fn complete_attach_focus(&mut self, uuid: Uuid, result: Result<Outcome, Error>) {
@@ -322,8 +341,11 @@ impl State {
     pub(super) fn close_or_attach(&mut self, index: usize) -> Result<(), Error> {
         let s = &self.sessions[index];
         if s.remote.is_some() {
-            if s.core_id.is_some() && !s.replaying && !s.displaced {
-                self.runtime.close_remote(s.uuid).map_err(Error::Runtime)?;
+            if s.ended()
+                || (s.core_id.is_some() && !s.replaying && !s.displaced)
+                || self.attachments.exhausted.contains(&s.uuid)
+            {
+                self.send_close(index)?;
             } else {
                 self.queue_attach(index);
             }

@@ -118,6 +118,7 @@ struct Driver<'a> {
     remote: HashMap<Uuid, u64>,
     spawning: HashMap<u32, PendingSpawn>,
     listing: HashMap<u32, PendingList>,
+    closing: HashMap<u32, (Uuid, u64, Instant)>,
     watches: HashMap<libc::pid_t, (Uuid, u64)>,
     remote_event: Option<Box<RemoteCallback>>,
     attaching: HashMap<u32, PendingAttach>,
@@ -146,6 +147,7 @@ impl<'a> Driver<'a> {
             remote: HashMap::new(),
             spawning: HashMap::new(),
             listing: HashMap::new(),
+            closing: HashMap::new(),
             watches: HashMap::new(),
             remote_event,
             attaching: HashMap::new(),
@@ -819,7 +821,11 @@ impl<'a> Driver<'a> {
             Message::Ok {
                 request_id: RESTORE_REQUEST,
             } => (),
-            Message::Ok { request_id } => self.redraw_reply(request_id, true),
+            Message::Ok { request_id } => {
+                if self.closing.remove(&request_id).is_none() {
+                    self.redraw_reply(request_id, true);
+                }
+            }
             Message::Error {
                 request_id: RESTORE_REQUEST,
                 ..
@@ -829,6 +835,12 @@ impl<'a> Driver<'a> {
             Message::Error {
                 request_id, code, ..
             } => {
+                if let Some((uuid, ticket, _)) = self.closing.remove(&request_id) {
+                    if code == ErrorCode::UnknownSession {
+                        self.report_remote(RemoteEvent::CloseUnknown(uuid, ticket));
+                    }
+                    return;
+                }
                 if request_id >= FIRST_INPUT_REQUEST {
                     if let Some((uuid, released)) = self
                         .socket
@@ -962,6 +974,7 @@ impl<'a> Driver<'a> {
                 Err(Error::System),
             );
         }
+        self.closing.clear();
         for (_, pending) in self.spawning.drain() {
             let _ = pending.reply.send(Err(SpawnError::Uncertain));
         }
@@ -1108,7 +1121,7 @@ impl<'a> Driver<'a> {
                 // Only deliver closes explicitly requested before shutdown.
                 for cmd in commands.drain(..) {
                     match cmd {
-                        Command::Close(_) | Command::CloseRemote(_) => self.command(cmd, callback),
+                        Command::Close(_) | Command::CloseRemote(..) => self.command(cmd, callback),
                         Command::ListSessions(mode) => {
                             report_list(
                                 mode,
@@ -1156,7 +1169,13 @@ impl<'a> Driver<'a> {
                     true
                 }
             });
-            let mut next = self.listing.values().map(|pending| pending.deadline).min();
+            self.closing.retain(|_, (_, _, deadline)| *deadline > now);
+            let mut next = self
+                .listing
+                .values()
+                .map(|pending| pending.deadline)
+                .chain(self.closing.values().map(|(_, _, deadline)| *deadline))
+                .min();
             let mut precise = false;
             let mut replay_pending = false;
             let mut control_queued = false;
@@ -1466,7 +1485,7 @@ impl<'a> Driver<'a> {
                 if let Some(uuid) = self.remove_session(id) {
                     if matches!(cmd, Command::Close(_)) {
                         if let Some(socket) = &mut self.socket {
-                            socket.close(uuid);
+                            socket.close(uuid, 0);
                         }
                     } else {
                         if let Some(socket) = &mut self.socket {
@@ -1480,16 +1499,24 @@ impl<'a> Driver<'a> {
                 }
             }
             Command::WatchExit(uuid, pid) => self.watch_exit(uuid, pid),
-            Command::CloseRemote(uuid) => {
+            Command::CloseRemote(uuid, ticket) => {
                 if let Some(&id) = self.remote.get(&uuid)
                     && let Some(s) = self.sessions.get_mut(&id)
                 {
                     s.end_writes(self.shared, id);
                 }
-                if self.connect_for_control(false, callback).is_ok()
-                    && let Some(socket) = &mut self.socket
-                {
-                    socket.close(uuid);
+                if self.connect_for_control(false, callback) == Ok(true) {
+                    let request_id = ticket
+                        .and_then(|ticket| {
+                            let request_id = self.request_id().ok()?;
+                            self.closing.insert(
+                                request_id,
+                                (uuid, ticket, Instant::now() + Duration::from_secs(2)),
+                            );
+                            Some(request_id)
+                        })
+                        .unwrap_or(0);
+                    self.socket.as_mut().unwrap().close(uuid, request_id);
                 }
             }
         }

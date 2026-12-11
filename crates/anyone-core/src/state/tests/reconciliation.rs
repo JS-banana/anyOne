@@ -1014,6 +1014,80 @@ fn the_latest_focus_during_list_gets_the_first_replay_slot() {
 }
 
 #[test]
+fn closing_attach_only_treats_unknown_session_as_released() {
+    for code in [ErrorCode::NotRunning, ErrorCode::UnknownSession] {
+        let home = temp();
+        let f = Fixture::new(home.path());
+        f.warm();
+        let uuid = insert_missing(&f.home, &f.project, "Starting");
+        let id = model::uuid_text(&uuid);
+        let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+        let transcript = f.home.join("closing.jsonl");
+        fs::write(&transcript, b"{}\n").unwrap();
+        store
+            .bind_vendor_session(id, Some(id), transcript.to_str())
+            .unwrap();
+        store.set_session_closing(id, true).unwrap();
+        drop(store);
+        let listener = bind(&f.home);
+        let (allow, release) = mpsc::channel();
+        let (seen, reply_sent) = mpsc::channel();
+        let wire = thread::spawn(move || {
+            let mut conn = accepted(listener, protocol::VERSION, 1);
+            list(&mut conn, vec![mock_live(uuid, 0)]);
+            let (request_id, target) = attachment(&mut conn);
+            assert_eq!(target, uuid);
+            reply(
+                &mut conn,
+                Wire::Error {
+                    request_id,
+                    code,
+                    message: String::new(),
+                },
+            );
+            if code == ErrorCode::NotRunning {
+                list(&mut conn, vec![mock_live(uuid, 0)]);
+                let Request::Close {
+                    request_id,
+                    uuid: target,
+                } = request(&mut conn).unwrap()
+                else {
+                    panic!("the exhausted attachment must not block Close")
+                };
+                assert_eq!(target, uuid);
+                reply(&mut conn, Wire::Ok { request_id });
+                let Request::List { request_id } = request(&mut conn).unwrap() else {
+                    panic!("only the closing inventory should be retried")
+                };
+                seen.send(()).unwrap();
+                release.recv_timeout(WAIT).unwrap();
+                reply(
+                    &mut conn,
+                    Wire::Sessions {
+                        request_id,
+                        sessions: vec![],
+                    },
+                );
+            }
+            assert!(
+                request(&mut conn).is_none(),
+                "close continued polling after release"
+            );
+        });
+        let mut client = f.open();
+        if code == ErrorCode::NotRunning {
+            reply_sent.recv_timeout(WAIT).unwrap();
+            assert!(row(&f.home, uuid).archived.is_none());
+            allow.send(()).unwrap();
+        }
+        let (archived, ..) = client.snapshot(|s| s.has_archived_sessions && s.sessions.is_empty());
+        assert_eq!(archived.history_revision, 1);
+        drop(client);
+        wire.join().unwrap();
+    }
+}
+
+#[test]
 fn repeated_stale_attach_errors_remain_bounded_across_inventory_refreshes() {
     let home = temp();
     let f = Fixture::new(home.path());

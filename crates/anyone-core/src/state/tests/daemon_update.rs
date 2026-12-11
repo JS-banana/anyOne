@@ -261,7 +261,7 @@ fn unavailable_replacement_keeps_an_idle_old_daemon_running() {
     let (old, new) = copies(&daemon);
     let (uuid, process, _) = start_old_with_sleep(&daemon, old);
     let runtime = Runtime::start(Box::new(|_, _| {}), None, Some(home.into())).unwrap();
-    runtime.close_remote(uuid).unwrap();
+    runtime.close_remote(uuid, None).unwrap();
     eventually(|| remote_list(home).is_empty());
 
     fs::remove_file(&new).unwrap();
@@ -594,6 +594,12 @@ fn stale_observation_cannot_answer_the_restart_preflight() {
     let home = temp();
     fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let uuid = reconciliation::insert_missing(home.path(), home.path(), "Exited");
+    let closing = reconciliation::insert_missing(home.path(), home.path(), "Exited");
+    let (mut store, _) = store::Store::open_at(home.path()).unwrap();
+    store
+        .set_session_closing(model::uuid_text(&closing), true)
+        .unwrap();
+    drop(store);
     let listener = bind(home.path());
     let (proceed, answer_preflight) = mpsc::channel();
     let worker = thread::spawn(move || {
@@ -608,7 +614,17 @@ fn stale_observation_cannot_answer_the_restart_preflight() {
             exit: Some(Exit::Code(0)),
             group_alive: true,
         };
-        list(&mut peer, vec![listed.clone()]);
+        let retained = Remote {
+            uuid: closing,
+            group_alive: false,
+            ..listed.clone()
+        };
+        list(&mut peer, vec![listed.clone(), retained.clone()]);
+        let Request::Close { request_id, uuid } = request(&mut peer).unwrap() else {
+            panic!("expected Close before restart")
+        };
+        assert_eq!(uuid, closing);
+        reply(&mut peer, Wire::Ok { request_id });
 
         let Some(Request::List {
             request_id: observation,
@@ -627,7 +643,7 @@ fn stale_observation_cannot_answer_the_restart_preflight() {
             &mut peer,
             Wire::Sessions {
                 request_id: observation,
-                sessions: vec![],
+                sessions: vec![retained],
             },
         );
         answer_preflight.recv_timeout(WAIT).unwrap();
@@ -639,14 +655,34 @@ fn stale_observation_cannot_answer_the_restart_preflight() {
             &mut peer,
             Wire::Sessions {
                 request_id: preflight,
-                sessions: vec![listed, extra],
+                sessions: vec![listed.clone(), extra],
             },
         );
+        loop {
+            match request(&mut peer).unwrap() {
+                Request::Close { request_id, uuid } => {
+                    assert_eq!(uuid, closing);
+                    reply(&mut peer, Wire::Ok { request_id });
+                }
+                Request::List { request_id } => {
+                    reply(
+                        &mut peer,
+                        Wire::Sessions {
+                            request_id,
+                            sessions: vec![listed],
+                        },
+                    );
+                    break;
+                }
+                other => panic!("unexpected request while resuming closing: {other:?}"),
+            }
+        }
         assert!(request(&mut peer).is_none());
     });
 
     let mut client = Client::open_inner(home.path(), None, Some("/usr/bin/true".into()));
     let (shown, ..) = client.snapshot(|s| s.daemon_outdated && s.daemon_alive_sessions == 1);
+    assert!(session(&shown, closing).is_some_and(|s| s.lifecycle == Lifecycle::Closing));
     client.workspace.runtime().list_sessions().unwrap();
     let request = restart(&client, &shown);
     client.snapshot(|s| {
@@ -658,6 +694,8 @@ fn stale_observation_cannot_answer_the_restart_preflight() {
         Err(Error::Runtime(RuntimeError::DaemonChanged))
     ));
     client.snapshot(|s| s.daemon_outdated && !s.daemon_updating && s.daemon_alive_sessions == 2);
+    client.snapshot(|s| s.history_revision == 1 && session(s, closing).is_none());
+    assert!(row(home.path(), closing).archived.is_some());
     drop(client);
     worker.join().unwrap();
 }
