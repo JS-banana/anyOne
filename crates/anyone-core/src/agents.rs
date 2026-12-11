@@ -309,7 +309,7 @@ pub(crate) fn recover_in_environment(
         kind,
         &environment.0,
         dirs,
-        &mut TranscriptLookup::default(),
+        identity::find_uuid_transcript,
     )?;
     let mode = match target {
         Ok(_) => RecoveryMode::Resume,
@@ -330,7 +330,11 @@ pub(crate) fn starts_new_conversation(
     // An inaccessible transcript or conflicting directory blocks recovery.
     // Only mark rows for which recovery would actually choose a fresh launch.
     merge_environment(session, variables)
-        .and_then(|(variables, _)| recovery_target(session, kind, &variables, None, transcripts))
+        .and_then(|(variables, _)| {
+            recovery_target(session, kind, &variables, None, |kind, id, directory| {
+                transcripts.find(kind, id, directory)
+            })
+        })
         .is_ok_and(|target| target.is_err())
 }
 
@@ -339,7 +343,7 @@ fn recovery_target<'a>(
     kind: AgentKind,
     variables: &[(OsString, OsString)],
     dirs: Option<&DataDirectories>,
-    transcripts: &mut TranscriptLookup,
+    find_transcript: impl FnOnce(AgentKind, &str, &Path) -> io::Result<Option<PathBuf>>,
 ) -> Result<Result<&'a str, NewReason>, LaunchError> {
     if kind == AgentKind::Shell {
         return Ok(Err(NewReason::Shell));
@@ -365,8 +369,7 @@ fn recovery_target<'a>(
         discovered = match kind {
             AgentKind::Agy => agy_transcript(directory, id).ok_or(invalid)?,
             AgentKind::Claude | AgentKind::Pi => {
-                let Some(path) = transcripts
-                    .find(kind, id, directory)
+                let Some(path) = find_transcript(kind, id, directory)
                     .map_err(|error| LaunchError::TranscriptAccess(error.kind()))?
                 else {
                     return Ok(Err(NewReason::TranscriptUnavailable));

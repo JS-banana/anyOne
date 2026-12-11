@@ -29,11 +29,11 @@ use runtime::{
     Access, AttachReply, Callback, Command, Input, ListMode, MOTION_QUEUE_LIMIT, Pointer,
     RemoteCallback, ResolvedSpawn, Screen, Shared, SpawnReply,
 };
-pub use runtime::{Error, Event, Runtime, Summary};
 pub(crate) use runtime::{
-    PASTE_TEXT_LIMIT, RemoteEvent, RestartList, Spawn, SpawnError, Spawned, StatusChange,
-    WRITE_LIMIT, utility_qos,
+    AttachFailure, PASTE_TEXT_LIMIT, RemoteEvent, RestartList, Spawn, SpawnError, Spawned,
+    StatusChange, WRITE_LIMIT, utility_qos,
 };
+pub use runtime::{Error, Event, Runtime, Summary};
 use session::{Catchup, DeferredInput, Redraw, Replay, Session};
 use std::{
     collections::{HashMap, VecDeque},
@@ -125,6 +125,7 @@ struct Driver<'a> {
     restore_errors: u64,
     send_activity_watermark: bool,
     socket: Option<Socket>,
+    had_peer: bool,
     outdated_daemon: Option<(u64, OutdatedPeer)>,
     daemon_suspended: bool,
     home: Option<PathBuf>,
@@ -154,6 +155,7 @@ impl<'a> Driver<'a> {
             restore_errors: 0,
             send_activity_watermark: false,
             socket: None,
+            had_peer: false,
             outdated_daemon: None,
             daemon_suspended: false,
             home,
@@ -253,12 +255,14 @@ impl<'a> Driver<'a> {
                     self.socket =
                         Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
                     self.outdated_daemon = generation.zip(outdated);
-                    self.report_remote(RemoteEvent::DaemonUpdateAvailable(generation));
+                    self.had_peer = true;
+                    self.report_remote(RemoteEvent::DaemonConnected(generation));
                 }
                 Handshake::Absent => return Ok(false),
                 Handshake::ReplacementPending(error) => {
                     let generation = self.allocate_id()?;
                     self.outdated_daemon = None;
+                    self.had_peer = true;
                     self.report_remote(RemoteEvent::DaemonReplacementPending(generation));
                     return Err(daemon::connect_error(error));
                 }
@@ -316,6 +320,20 @@ impl<'a> Driver<'a> {
                 }
                 Err(error) => report_list(mode, self.remote_event.as_deref(), callback, Err(error)),
             },
+            // The cold empty inventory is useful at startup. Once a peer
+            // has been seen, a failed local connect cannot replace its List.
+            Ok(false) if self.had_peer && self.remote_event.is_some() => {
+                if mode.restart_stage().is_some() {
+                    report_list(
+                        mode,
+                        self.remote_event.as_deref(),
+                        callback,
+                        Err(Error::System),
+                    );
+                } else {
+                    self.report_remote(RemoteEvent::ListWithoutPeer);
+                }
+            }
             Ok(false) => report_list(mode, self.remote_event.as_deref(), callback, Ok(&[])),
             Err(error) => report_list(mode, self.remote_event.as_deref(), callback, Err(error)),
         }
@@ -379,12 +397,15 @@ impl<'a> Driver<'a> {
             // The daemon does not send Detached when this same socket attaches
             // again. Keep one local handle per attachment.
             if self.remote.contains_key(&uuid) || self.attaching.values().any(|p| p.uuid == uuid) {
-                return Err(Error::Invalid);
+                return Err(Error::Invalid.into());
             }
-            if !self.connect_for_control(false, callback)? {
-                return Err(Error::Unknown);
+            if !self
+                .connect_for_control(false, callback)
+                .map_err(AttachFailure::Connection)?
+            {
+                return Err(AttachFailure::Connection(Error::Unknown));
             }
-            self.request_id()
+            self.request_id().map_err(AttachFailure::from)
         })();
         match result {
             Ok(request_id) => {
@@ -503,15 +524,15 @@ impl<'a> Driver<'a> {
                         uuid,
                     });
                 }
-                self.attach_failed(pending.kind, error);
+                self.attach_failed(pending.kind, error.into());
             }
         }
     }
 
-    fn reply_attach(&self, reply: AttachReply, result: Result<u64, Error>) {
+    fn reply_attach(&self, reply: AttachReply, result: Result<u64, AttachFailure>) {
         match reply {
             AttachReply::Blocking(reply) => {
-                let _ = reply.send(result);
+                let _ = reply.send(result.map_err(Error::from));
             }
             AttachReply::Workspace(ticket) => {
                 self.report_remote(RemoteEvent::AttachResult(ticket, result))
@@ -519,7 +540,7 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn attach_failed(&mut self, kind: AttachKind, error: Error) {
+    fn attach_failed(&mut self, kind: AttachKind, error: AttachFailure) {
         match kind {
             AttachKind::New { reply, .. } => self.reply_attach(reply, Err(error)),
             AttachKind::Recover(id) => self.disconnect_session(id),
@@ -877,7 +898,12 @@ impl<'a> Driver<'a> {
                     if error == Error::DaemonIncompatible {
                         callback(0, Event::DaemonIncompatible);
                     }
-                    self.attach_failed(pending.kind, error);
+                    let failure = if code == ErrorCode::UnknownSession {
+                        AttachFailure::UnknownSession
+                    } else {
+                        error.into()
+                    };
+                    self.attach_failed(pending.kind, failure);
                 }
             }
             message @ Message::Attached { .. } => self.attached(message, callback),
@@ -979,7 +1005,7 @@ impl<'a> Driver<'a> {
             let _ = pending.reply.send(Err(SpawnError::Uncertain));
         }
         for pending in mem::take(&mut self.attaching).into_values() {
-            self.attach_failed(pending.kind, Error::System);
+            self.attach_failed(pending.kind, AttachFailure::Connection(Error::System));
         }
         for id in mem::take(&mut self.remote).into_values() {
             self.disconnect_session(id);

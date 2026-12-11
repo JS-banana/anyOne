@@ -420,6 +420,7 @@ impl State {
                     self.inventory.listing = false;
                     self.inventory.due = None;
                     self.inventory.known = false;
+                    self.invalidate_uuid_releases();
                     self.finish_daemon_restart(Err(Error::Runtime(RuntimeError::System)));
                     self.warn(Error::Runtime(RuntimeError::System));
                 }

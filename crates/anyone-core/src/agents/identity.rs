@@ -136,7 +136,16 @@ pub(super) fn find_uuid_transcript(
     id: &str,
     directory: &Path,
 ) -> io::Result<Option<PathBuf>> {
-    TranscriptLookup::default().find(kind, id, directory)
+    let claude = kind == AgentKind::Claude;
+    let Some(root) = transcript_lookup_root(id, directory, claude)? else {
+        return Ok(None);
+    };
+    let suffix = transcript_suffix(id, claude);
+    let mut found = None;
+    visit_transcript_paths(&root, claude, |path| {
+        match_transcript(&path, &suffix, claude, &mut found)
+    })?;
+    Ok(found)
 }
 
 #[derive(Default)]
@@ -153,59 +162,90 @@ impl TranscriptLookup {
         id: &str,
         directory: &Path,
     ) -> io::Result<Option<PathBuf>> {
-        if !is_file_component(id) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
         let claude = kind == AgentKind::Claude;
-        let home = match directory.canonicalize() {
-            Ok(home) => home,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(root) = transcript_lookup_root(id, directory, claude)? else {
+            return Ok(None);
         };
-        let root = home.join(if claude { "projects" } else { "sessions" });
         let paths = self.roots.entry(root).or_insert_with_key(|root| {
             #[cfg(test)]
             {
                 self.traversals += 1;
             }
-            transcript_paths(root, claude)
+            let mut paths = Vec::new();
+            visit_transcript_paths(root, claude, |path| {
+                paths.push(path);
+                Ok(())
+            })?;
+            Ok(paths)
         });
         let paths = match paths {
             Ok(paths) => paths,
             Err(error) => return Err(error.kind().into()),
         };
-        let suffix = if claude {
-            format!("{id}.jsonl")
-        } else {
-            format!("_{id}.jsonl")
-        };
+        let suffix = transcript_suffix(id, claude);
         let mut found = None;
         for entry in paths {
-            let path = if claude {
-                let path = entry.join(&suffix);
-                match fs::symlink_metadata(&path) {
-                    Ok(_) => path,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
-                }
-            } else {
-                if !entry
-                    .file_name()
-                    .is_some_and(|name| name.as_encoded_bytes().ends_with(suffix.as_bytes()))
-                {
-                    continue;
-                }
-                entry.clone()
-            };
-            if found.replace(path).is_some() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
+            match_transcript(entry, &suffix, claude, &mut found)?;
         }
         Ok(found)
     }
 }
 
-fn transcript_paths(root: &Path, claude: bool) -> io::Result<Vec<PathBuf>> {
+fn transcript_lookup_root(id: &str, directory: &Path, claude: bool) -> io::Result<Option<PathBuf>> {
+    if !is_file_component(id) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    match directory.canonicalize() {
+        Ok(home) => Ok(Some(home.join(if claude {
+            "projects"
+        } else {
+            "sessions"
+        }))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn transcript_suffix(id: &str, claude: bool) -> String {
+    if claude {
+        format!("{id}.jsonl")
+    } else {
+        format!("_{id}.jsonl")
+    }
+}
+
+fn match_transcript(
+    entry: &Path,
+    suffix: &str,
+    claude: bool,
+    found: &mut Option<PathBuf>,
+) -> io::Result<()> {
+    let path = if claude {
+        let path = entry.join(suffix);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    } else if entry
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().ends_with(suffix.as_bytes()))
+    {
+        entry.to_owned()
+    } else {
+        return Ok(());
+    };
+    if found.replace(path).is_some() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+fn visit_transcript_paths(
+    root: &Path,
+    claude: bool,
+    mut visit: impl FnMut(PathBuf) -> io::Result<()>,
+) -> io::Result<()> {
     let projects = match fs::symlink_metadata(root).and_then(|metadata| {
         if !metadata.is_dir() {
             return Err(io::ErrorKind::InvalidData.into());
@@ -213,10 +253,9 @@ fn transcript_paths(root: &Path, claude: bool) -> io::Result<Vec<PathBuf>> {
         fs::read_dir(root)
     }) {
         Ok(projects) => projects,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let mut paths = Vec::new();
     for project in projects {
         let project = project?;
         if !project.file_type()?.is_dir() {
@@ -225,14 +264,14 @@ fn transcript_paths(root: &Path, claude: bool) -> io::Result<Vec<PathBuf>> {
         if claude {
             // Claude names transcripts by exact ID, so keep one list of
             // project directories and stat only the requested filenames.
-            paths.push(project.path());
+            visit(project.path())?;
         } else {
             for entry in fs::read_dir(project.path())? {
-                paths.push(entry?.path());
+                visit(entry?.path())?;
             }
         }
     }
-    Ok(paths)
+    Ok(())
 }
 
 // libproc reports real paths (including /private/tmp for /tmp). Canonicalize

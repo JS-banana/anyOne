@@ -84,6 +84,15 @@ impl State {
         }
     }
 
+    pub(super) fn invalidate_uuid_releases(&mut self) {
+        for session in &mut self.sessions {
+            session.uuid_released = false;
+        }
+        if self.awaiting_uuid_release() {
+            self.schedule_close_list();
+        }
+    }
+
     pub(super) fn archive_retry_deadline(&self) -> Option<Instant> {
         self.sessions
             .iter()
@@ -105,10 +114,10 @@ impl State {
         }
     }
 
-    // A closing row can enter history only after a List omits its UUID or the
-    // daemon answers Attach/Close with UnknownSession, and its final transcript
-    // reads and writes are done. All progress events use this same gate. A
-    // closing UUID that is still unconfirmed owns a backoff-driven List deadline.
+    // A closing row needs current release evidence and a finished transcript.
+    // A peer List or a wire UnknownSession from Attach/Close proves release
+    // until disconnect or replacement. Cold startup without a daemon starts
+    // with an empty inventory. Pending UUIDs keep their own List deadline.
     pub(super) fn try_archive_closed(&mut self, index: usize) -> Result<(), Error> {
         let s = &self.sessions[index];
         if !s.row.closing {

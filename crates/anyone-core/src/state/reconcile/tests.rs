@@ -56,7 +56,7 @@ fn disappearing_orphan_cwd_retries_boundedly_then_closes_the_exit_ring() {
             .iter()
             .any(|remote| remote.exit == Some(Exit::Code(0)))
     });
-    state.reconcile(remotes()).unwrap();
+    state.reconcile(remotes(), true).unwrap();
     eventually(|| remotes().is_empty());
     assert!(!state.inventory.orphan_rechecks.contains_key(&uuid));
     assert!(state.sessions.is_empty());
@@ -172,8 +172,12 @@ fn closing_inventory_backoff_survives_occupied_uuid_errors_and_disconnect() {
     state.listed(Ok(vec![retained.clone()]));
     deadline(&state, Duration::from_millis(500));
     state.listed(Err(RuntimeError::System));
+    let ordinary = deadline(&state, Duration::from_millis(250));
+    assert_eq!(state.inventory.due.take(), Some(ordinary));
     let one_second = deadline(&state, Duration::from_secs(1));
     state.remote_event(io::RemoteEvent::Disconnected);
+    let disconnected = deadline(&state, Duration::from_millis(250));
+    assert_eq!(state.inventory.due.take(), Some(disconnected));
     assert_eq!(state.list_deadline(), Some(one_second));
     for wait in [2, 4, 5, 5] {
         state.listed(Ok(vec![retained.clone()]));

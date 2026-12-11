@@ -794,8 +794,10 @@ impl State {
     fn close_session(&mut self, uuid: Uuid) -> Result<(), Error> {
         let index = self.index(uuid)?;
         let s = &mut self.sessions[index];
+        let dormant = s.lifecycle() == Lifecycle::Dormant && !self.inventory.incompatible;
         if !s.row.closing
             && !s.uuid_released
+            && !dormant
             && !self.inventory.known
             && s.remote.is_none()
             && !s.row.spawn_uncertain

@@ -218,6 +218,7 @@ impl State {
     pub(super) fn mark_replacement_ready(&mut self) {
         self.inventory.due = None;
         self.inventory.known = false;
+        self.invalidate_uuid_releases();
         self.inventory.replacement = Some(DaemonReplacement::ReadyToLaunch);
         // A confirmed exit proves that there are no remaining sessions to end,
         // even when the replacement could not start and return a list.
@@ -260,10 +261,7 @@ impl State {
             let resumed = self.runtime.unsuspend_daemon().map_err(Error::Runtime);
             let result = result.and(resumed).map(|()| Outcome::Done);
             self.mailbox.set_daemon_updating(false);
-            if !self.inventory.known
-                && self.inventory.replacement.is_none()
-                && !self.awaiting_uuid_release()
-            {
+            if !self.inventory.known && self.inventory.replacement.is_none() {
                 self.schedule_list();
             }
             for index in (0..self.sessions.len()).rev() {

@@ -57,6 +57,27 @@ pub enum Error {
     DaemonStartup(String),
 }
 
+pub(crate) enum AttachFailure {
+    UnknownSession,
+    Connection(Error),
+    Other(Error),
+}
+
+impl From<Error> for AttachFailure {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<AttachFailure> for Error {
+    fn from(failure: AttachFailure) -> Self {
+        match failure {
+            AttachFailure::UnknownSession => Self::Unknown,
+            AttachFailure::Connection(error) | AttachFailure::Other(error) => error,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum SpawnError {
     Runtime(Error),
@@ -141,14 +162,16 @@ pub enum Event<'a> {
 pub(super) type Callback = dyn Fn(u64, Event<'_>) + Send;
 
 pub(crate) enum RemoteEvent {
+    DaemonConnected(Option<u64>),
     DaemonUpdateAvailable(Option<u64>),
     DaemonReplacementPending(u64),
     DaemonRestartList(RestartList, Result<Vec<protocol::Session>, Error>),
     DaemonRestartReady(Result<Option<super::DaemonProcess>, Error>),
     Disconnected,
+    ListWithoutPeer,
     ProcessEnded(Uuid),
     WatchFailed(Uuid),
-    AttachResult(u64, Result<u64, Error>),
+    AttachResult(u64, Result<u64, AttachFailure>),
     CloseUnknown(Uuid, u64),
     ReplayProgress(u64, Instant),
     ActivityDelivered(Instant),

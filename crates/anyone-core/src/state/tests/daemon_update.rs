@@ -701,6 +701,89 @@ fn stale_observation_cannot_answer_the_restart_preflight() {
 }
 
 #[test]
+fn failed_restart_preflight_resumes_a_pending_close_without_an_in_flight_list() {
+    let home = temp();
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let listed = reconciliation::insert_missing(home.path(), home.path(), "Exited");
+    let closing = reconciliation::insert_missing(home.path(), home.path(), "Exited");
+    let (mut store, _) = store::Store::open_at(home.path()).unwrap();
+    store
+        .set_session_closing(model::uuid_text(&closing), true)
+        .unwrap();
+    drop(store);
+    let listener = bind(home.path());
+    let fixture_home = home.path().to_owned();
+    let (fail_preflight, permit_failure) = mpsc::channel();
+    let (received, preflight_received) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let mut peer = accepted_pid(listener, protocol::VERSION, 1, 1);
+        let listed = Remote {
+            uuid: listed,
+            pid: std::process::id() as i32,
+            size: SIZE,
+            head: 0,
+            tail: 0,
+            exit: Some(Exit::Code(0)),
+            group_alive: true,
+        };
+        let retained = Remote {
+            uuid: closing,
+            group_alive: false,
+            ..listed.clone()
+        };
+        list(&mut peer, vec![listed.clone(), retained.clone()]);
+        let Request::Close { request_id, uuid } = request(&mut peer).unwrap() else {
+            panic!("expected initial Close")
+        };
+        assert_eq!(uuid, closing);
+        reply(&mut peer, Wire::Ok { request_id });
+        let Request::List { request_id } = request(&mut peer).unwrap() else {
+            panic!("expected restart preflight")
+        };
+        received.send(()).unwrap();
+        permit_failure.recv_timeout(WAIT).unwrap();
+        assert!(row(&fixture_home, closing).archived.is_none());
+        reply(
+            &mut peer,
+            Wire::Sessions {
+                request_id,
+                sessions: vec![
+                    listed.clone(),
+                    retained,
+                    Remote {
+                        uuid: io::new_uuid().unwrap(),
+                        ..listed.clone()
+                    },
+                ],
+            },
+        );
+        // The client has submitted no ordinary List. Its only deadline
+        // before this successful reply is the resumed closing check.
+        list(&mut peer, vec![listed]);
+        assert!(request(&mut peer).is_none());
+    });
+    let mut client = Client::open_inner(home.path(), None, Some("/usr/bin/true".into()));
+    let (shown, ..) = client.snapshot(|s| {
+        s.daemon_outdated
+            && s.daemon_alive_sessions_valid
+            && s.daemon_alive_sessions == 1
+            && session(s, closing).is_some_and(|s| s.lifecycle == Lifecycle::Closing)
+    });
+    let restart = restart(&client, &shown);
+    preflight_received.recv_timeout(WAIT).unwrap();
+    client.snapshot(|s| s.daemon_updating);
+    fail_preflight.send(()).unwrap();
+    assert!(matches!(
+        client.result(restart),
+        Err(Error::Runtime(RuntimeError::DaemonChanged))
+    ));
+    client.snapshot(|s| s.history_revision == 1 && session(s, closing).is_none());
+    assert!(row(home.path(), closing).archived.is_some());
+    drop(client);
+    worker.join().unwrap();
+}
+
+#[test]
 fn restart_leaves_a_live_session_without_a_database_row_untouched() {
     let daemon = RealDaemon::new();
     let home = daemon.home();

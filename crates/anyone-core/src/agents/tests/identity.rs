@@ -117,6 +117,40 @@ fn claude_and_pi_resolve_known_uuid_only_at_the_expected_depth() {
 }
 
 #[test]
+fn pi_single_lookup_reports_the_first_error_in_traversal_order() {
+    use super::super::identity::find_uuid_transcript;
+    for duplicate_first in [true, false] {
+        let fixture_dir = temp();
+        let sessions = fixture_dir.path().join("sessions");
+        for name in ["one", "two"] {
+            fs::create_dir_all(sessions.join(name)).unwrap();
+        }
+        // Assign each role after observing the filesystem's enumeration order.
+        let children: Vec<_> = fs::read_dir(&sessions)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let duplicate = &children[usize::from(!duplicate_first)];
+        let unreadable = &children[usize::from(duplicate_first)];
+        for prefix in ["first", "second"] {
+            fixture(
+                &duplicate.join(format!("{prefix}_{UUID}.jsonl")),
+                "transcript",
+            );
+        }
+        fs::set_permissions(unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = find_uuid_transcript(AgentKind::Pi, UUID, fixture_dir.path());
+        fs::set_permissions(unreadable, fs::Permissions::from_mode(0o700)).unwrap();
+        let expected = if duplicate_first {
+            io::ErrorKind::InvalidData
+        } else {
+            io::ErrorKind::PermissionDenied
+        };
+        assert_eq!(result.unwrap_err().kind(), expected);
+    }
+}
+
+#[test]
 fn codex_root_pid_lookup_validates_first_line_and_home() {
     let root = temp();
     let dirs = dirs(root.path());

@@ -1014,6 +1014,100 @@ fn the_latest_focus_during_list_gets_the_first_replay_slot() {
 }
 
 #[test]
+fn a_local_attach_failure_after_disconnect_does_not_confirm_release() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let uuid = insert_missing(&f.home, &f.project, "Starting");
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    store
+        .set_session_closing(model::uuid_text(&uuid), true)
+        .unwrap();
+    let saved = store.load().unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Arc::new(
+        Runtime::start_with_remote(
+            Box::new(|_, _| {}),
+            None,
+            Some(f.home.clone()),
+            Some(Box::new(move |event| {
+                let _ = send.send(event);
+            })),
+        )
+        .unwrap(),
+    );
+    let mut state = model::State::new(
+        store,
+        saved,
+        runtime,
+        Arc::default(),
+        f.home.clone(),
+        Arc::new(|_| {}),
+    );
+    state.listed(Ok(vec![mock_live(uuid, 0)]));
+    state.remote_event(io::RemoteEvent::Disconnected);
+    state.tick_attach(true);
+    let result = receive.recv_timeout(WAIT).unwrap();
+    assert!(matches!(
+        result,
+        io::RemoteEvent::AttachResult(_, Err(io::AttachFailure::Connection(RuntimeError::Unknown)))
+    ));
+    state.remote_event(result);
+    assert!(!state.sessions[0].uuid_released);
+    assert!(row(&f.home, uuid).archived.is_none());
+    assert!(state.list_deadline().is_some());
+    state.listed(Ok(vec![]));
+    assert!(row(&f.home, uuid).archived.is_some());
+}
+
+fn replace_listener(home: &Path) -> UnixListener {
+    let path = home.join("run/anyoned.sock");
+    fs::remove_file(&path).unwrap();
+    UnixListener::bind(path).unwrap()
+}
+
+#[test]
+fn a_dormant_close_needs_new_release_evidence_after_disconnect() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let uuid = insert_missing(&f.home, &f.project, "Dormant");
+    let listener = bind(&f.home);
+    let (disconnect, receive) = mpsc::channel();
+    let old_peer = thread::spawn(move || {
+        let mut peer = accepted(listener, protocol::VERSION, 0);
+        empty_list(&mut peer);
+        receive.recv_timeout(WAIT).unwrap();
+    });
+    let mut client = f.open();
+    client.snapshot(|s| {
+        s.daemon_alive_sessions_valid
+            && session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant)
+    });
+    disconnect.send(()).unwrap();
+    old_peer.join().unwrap();
+    client.wait(|event| matches!(event, Seen::DaemonDisconnected));
+    let close = client.workspace.close_session(uuid).unwrap();
+    assert_eq!(client.result(close).unwrap(), Outcome::Done);
+    client.workspace.runtime().list_sessions().unwrap();
+    client.workspace.runtime().io_barrier().unwrap();
+    let fence = client.workspace.set_app_active(true).unwrap();
+    client.result(fence).unwrap();
+    let pending = row(&f.home, uuid);
+    assert!(pending.closing && pending.archived.is_none());
+
+    let listener = replace_listener(&f.home);
+    let next_peer = thread::spawn(move || {
+        let mut peer = accepted(listener, protocol::VERSION, 0);
+        empty_list(&mut peer);
+        assert!(request(&mut peer).is_none());
+    });
+    client.snapshot(|s| s.history_revision == 1 && session(s, uuid).is_none());
+    drop(client);
+    next_peer.join().unwrap();
+}
+
+#[test]
 fn closing_attach_only_treats_unknown_session_as_released() {
     for code in [ErrorCode::NotRunning, ErrorCode::UnknownSession] {
         let home = temp();
@@ -1084,6 +1178,87 @@ fn closing_attach_only_treats_unknown_session_as_released() {
         assert_eq!(archived.history_revision, 1);
         drop(client);
         wire.join().unwrap();
+    }
+}
+
+#[test]
+fn ordinary_inventory_survives_the_last_close_resolving_by_attach_reply() {
+    for fail_first_list in [false, true] {
+        let home = temp();
+        let f = Fixture::new(home.path());
+        f.warm();
+        let a = insert_missing(&f.home, &f.project, "Starting");
+        let b = insert_missing(&f.home, &f.project, "Starting");
+        let listener = bind(&f.home);
+        let (attaching, first_attach) = mpsc::channel();
+        let (disconnect, drop_peer) = mpsc::channel();
+        let old_peer = thread::spawn(move || {
+            let mut peer = accepted(listener, protocol::VERSION, 2);
+            list(&mut peer, vec![mock_live(a, 0), mock_live(b, 0)]);
+            let (_, uuid) = attachment(&mut peer);
+            attaching.send(uuid).unwrap();
+            drop_peer.recv_timeout(WAIT).unwrap();
+        });
+        let mut client = f.open();
+        let other = first_attach.recv_timeout(WAIT).unwrap();
+        let closing = if other == a { b } else { a };
+        let listener = replace_listener(&f.home);
+        let fixture_home = f.home.clone();
+        let new_peer = thread::spawn(move || {
+            let mut peer = accepted(listener, protocol::VERSION, 0);
+            let (attach_id, uuid) = attachment(&mut peer);
+            assert_eq!(uuid, closing);
+            if fail_first_list {
+                let Request::List { request_id } = request(&mut peer).unwrap() else {
+                    panic!("expected List before releasing the pending Attach")
+                };
+                reply(
+                    &mut peer,
+                    Wire::Error {
+                        request_id,
+                        code: ErrorCode::System,
+                        message: "fixture List failure".into(),
+                    },
+                );
+            }
+            reply(
+                &mut peer,
+                Wire::Error {
+                    request_id: attach_id,
+                    code: ErrorCode::UnknownSession,
+                    message: String::new(),
+                },
+            );
+            let Request::List { request_id } = request(&mut peer).unwrap() else {
+                panic!("ordinary List was lost after the last close resolved")
+            };
+            eventually(|| row(&fixture_home, closing).archived.is_some());
+            reply(
+                &mut peer,
+                Wire::Sessions {
+                    request_id,
+                    sessions: vec![Remote {
+                        exit: Some(Exit::Code(19)),
+                        group_alive: false,
+                        ..mock_live(other, 0)
+                    }],
+                },
+            );
+            assert!(request(&mut peer).is_none());
+        });
+        let close = client.workspace.close_session(closing).unwrap();
+        assert_eq!(client.result(close).unwrap(), Outcome::Done);
+        disconnect.send(()).unwrap();
+        old_peer.join().unwrap();
+        client.wait(|event| matches!(event, Seen::DaemonDisconnected));
+        let (snapshot, ..) = client.snapshot(|s| {
+            s.history_revision == 1
+                && session(s, closing).is_none()
+                && session(s, other).is_some_and(|s| s.last_exit_code == Some(19))
+        });
+        assert!(snapshot.has_archived_sessions);
+        drop(client);
+        new_peer.join().unwrap();
     }
 }
 
