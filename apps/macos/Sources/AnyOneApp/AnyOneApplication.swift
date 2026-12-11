@@ -302,6 +302,16 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     mainWindow?.updateWindowVisibility()
   }
 
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+    guard !terminating, let window = mainWindow?.window else { return false }
+    // Normal startup must still acquire the workspace lock before showing a window.
+    if case .window = mode, workspace == nil { return false }
+    guard !window.isVisible else { return true }
+    if window.isMiniaturized { window.deminiaturize(nil) }
+    showWindow()
+    return false
+  }
+
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
