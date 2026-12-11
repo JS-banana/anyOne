@@ -78,6 +78,7 @@ struct WorkspaceSidebar: View {
   var openSubcall: (WorkspaceSnapshot.Subcall) -> Void = { _ in }
   var openChanges: (Int64) -> Void = { _ in }
   var restartDaemon: () -> Void = {}
+  var openSettings: () -> Void = {}
   @FocusState private var focusedSession: UUID?
   @FocusState private var addProjectFocused: Bool
 
@@ -150,6 +151,16 @@ struct WorkspaceSidebar: View {
             .foregroundStyle(.secondary)
             .disabled(updating || !state.content.daemonAliveSessionsValid)
         }
+        Button(action: openSettings) {
+          Image(systemName: "gearshape")
+            .font(.system(size: 12))
+            .frame(width: 22, height: 24)
+            .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.borderless)
+        .help("设置（⌘,）")
+        .accessibilityLabel("设置")
+        .disabled(!state.canManage)
       }
       .padding(.horizontal, 15)
       .frame(height: 32)

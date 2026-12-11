@@ -34,6 +34,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (7, include_str!("store/migrations/007.sql")),
     (8, include_str!("store/migrations/008.sql")),
     (9, include_str!("store/migrations/009.sql")),
+    (10, include_str!("store/migrations/010.sql")),
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
 
@@ -342,7 +343,9 @@ impl Store {
         self.insert(
             "INSERT INTO launch_profiles (agent_kind, name, model, effort, extra_args_json,
                 extra_env_json, option_as_alt, is_default, sort_order)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 OR NOT EXISTS (
+                 SELECT 1 FROM launch_profiles WHERE agent_kind = ?1 AND is_default = 1
+             ), ?9)",
             params![
                 profile.agent_kind,
                 profile.name,
@@ -359,26 +362,47 @@ impl Store {
 
     pub fn update_profile(&mut self, id: i64, profile: &ProfileFields) -> Result<(), Error> {
         self.change(
-            "UPDATE launch_profiles SET agent_kind = ?2, name = ?3, model = ?4, effort = ?5,
-                extra_args_json = ?6, extra_env_json = ?7, option_as_alt = ?8, is_default = ?9,
-                sort_order = ?10 WHERE id = ?1",
+            "UPDATE launch_profiles SET name = ?2, model = ?3, effort = ?4, extra_args_json = ?5,
+                extra_env_json = ?6, option_as_alt = ?7 WHERE id = ?1",
             params![
                 id,
-                profile.agent_kind,
                 profile.name,
                 profile.launch.model,
                 profile.launch.effort,
                 profile.launch.extra_args_json,
                 profile.launch.extra_env_json,
-                profile.launch.option_as_alt,
-                profile.is_default,
-                profile.sort_order
+                profile.launch.option_as_alt
             ],
         )
     }
 
-    pub fn delete_profile(&mut self, id: i64) -> Result<(), Error> {
-        self.change("DELETE FROM launch_profiles WHERE id = ?1", [id])
+    pub fn delete_profile(&mut self, id: i64) -> Result<Option<i64>, Error> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (kind, was_default): (String, bool) = tx
+            .query_row(
+                "SELECT agent_kind, is_default FROM launch_profiles WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        require_record(tx.execute("DELETE FROM launch_profiles WHERE id = ?1", [id])?)?;
+        let promoted = if was_default {
+            tx.query_row(
+                "UPDATE launch_profiles SET is_default = 1 WHERE id = (
+                   SELECT id FROM launch_profiles WHERE agent_kind = ?1 ORDER BY sort_order, id LIMIT 1
+                 ) RETURNING id",
+                [kind],
+                |row| row.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(promoted)
     }
 
     pub fn set_default_profile(&mut self, id: i64) -> Result<(), Error> {

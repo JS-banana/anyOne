@@ -279,6 +279,9 @@ fn profile_edits_and_deletion_keep_the_session_snapshot() {
     assert!(inserted.launch == profile.launch);
 
     let mut changed = profile.clone();
+    changed.agent_kind = "shell".into();
+    changed.is_default = true;
+    changed.sort_order = -1;
     changed.launch = LaunchOptions {
         model: None,
         effort: None,
@@ -288,6 +291,15 @@ fn profile_edits_and_deletion_keep_the_session_snapshot() {
     };
     store.update_profile(profile_id, &changed).unwrap();
     let loaded = store.load().unwrap();
+    let edited = &loaded
+        .profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .unwrap()
+        .fields;
+    assert_eq!(edited.agent_kind, profile.agent_kind);
+    assert_eq!(edited.is_default, profile.is_default);
+    assert_eq!(edited.sort_order, profile.sort_order);
     assert!(
         loaded
             .profiles
@@ -304,6 +316,39 @@ fn profile_edits_and_deletion_keep_the_session_snapshot() {
     let session = store.load().unwrap().sessions.pop().unwrap();
     assert_eq!(session.profile_id, None);
     assert!(session.launch == profile.launch);
+}
+
+#[test]
+fn migrates_profile_groups_with_a_missing_default() {
+    let temp = temp();
+    let (mut legacy, _) = Store::open_at(temp.path()).unwrap();
+    let mut copy = sample_profile();
+    copy.sort_order = -1;
+    let first = legacy.insert_profile(&copy).unwrap();
+    let another = legacy.insert_profile(&copy).unwrap();
+    legacy
+        .conn
+        .execute(
+            "DELETE FROM launch_profiles WHERE agent_kind = 'pi' AND is_default = 1",
+            [],
+        )
+        .unwrap();
+    legacy.conn.pragma_update(None, "user_version", 9).unwrap();
+    drop(legacy);
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    assert_eq!(
+        store
+            .load()
+            .unwrap()
+            .profiles
+            .iter()
+            .filter(|p| p.fields.agent_kind == "pi" && p.fields.is_default)
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        vec![first]
+    );
+    assert_eq!(store.delete_profile(first).unwrap(), Some(another));
+    assert_eq!(store.delete_profile(another).unwrap(), None);
 }
 
 #[test]
@@ -640,7 +685,7 @@ fn v9_preserves_v8_telemetry_with_unknown_model_observation_times() {
     drop(legacy);
 
     let (mut store, _) = Store::open_at(temp.path()).unwrap();
-    assert_eq!(pragma::<i64>(&store.conn, "user_version"), 9);
+    assert_eq!(pragma::<i64>(&store.conn, "user_version"), SCHEMA_VERSION);
     let workspace = store.load().unwrap();
     let row = &workspace.sessions[0];
     assert_eq!(row.observed_model.as_deref(), Some("fixture"));

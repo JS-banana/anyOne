@@ -31,7 +31,10 @@ enum WorkspacePresentation {
   static func defaultProfile(
     for agent: String?, profiles: [WorkspaceSnapshot.Profile]
   ) -> WorkspaceSnapshot.Profile? {
-    profiles.first { $0.isDefault && $0.agentKind == (agent ?? "claude") }
+    let defaults = profiles.filter(\.isDefault)
+    return defaults.first { $0.agentKind == agent }
+      ?? defaults.first { $0.agentKind == "claude" }
+      ?? defaults.min { ($0.sortOrder, $0.id) < ($1.sortOrder, $1.id) }
   }
 
   static func numberedSession(_ number: Int, in sessions: [UUID]) -> UUID? {

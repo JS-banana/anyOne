@@ -424,61 +424,24 @@ fn build(
         path
     };
 
+    let (options, extra) = launch_args(kind, &session.launch)?;
     let mut argv = vec![executable.as_os_str().to_owned()];
-    if kind == AgentKind::Shell {
-        argv.push("-l".into());
-        if let Some(tap) = tap {
-            tap.add_settings(&mut argv, kind, &[], &env, Path::new(&session.cwd));
-        }
-    } else {
-        if kind == AgentKind::Codex && resume.is_some() {
-            argv.push("resume".into());
-        }
-        if let Some(model) = session.launch.model.as_deref().filter(|m| !m.is_empty()) {
-            argv.push(
-                if kind == AgentKind::Codex {
-                    "-m"
-                } else {
-                    "--model"
-                }
-                .into(),
-            );
-            argv.push(model.into());
-        }
-        if let Some(effort) = session.launch.effort.as_deref().filter(|e| !e.is_empty()) {
-            match kind {
-                AgentKind::Codex => {
-                    // JSON string escaping is also TOML basic-string escaping
-                    // for our input, except that TOML requires DEL to be escaped.
-                    let quoted = serde_json::to_string(effort)
-                        .map_err(|_| LaunchError::InvalidSnapshot)?
-                        .replace('\u{7f}', "\\u007f");
-                    argv.push("-c".into());
-                    argv.push(format!("model_reasoning_effort={quoted}").into());
-                }
-                _ => {
-                    argv.push(
-                        if kind == AgentKind::Pi {
-                            "--thinking"
-                        } else {
-                            "--effort"
-                        }
-                        .into(),
-                    );
-                    argv.push(effort.into());
-                }
-            }
-        }
-        let extra_args: Vec<String> = serde_json::from_str(&session.launch.extra_args_json)
-            .map_err(|_| LaunchError::InvalidSnapshot)?;
-        if let Some(tap) = tap {
-            tap.add_settings(&mut argv, kind, &extra_args, &env, Path::new(&session.cwd));
-        }
-        argv.extend(extra_args.into_iter().map(OsString::from));
+    if kind == AgentKind::Codex
+        && let Some(id) = resume
+    {
+        // Codex resume takes [SESSION_ID] [PROMPT]. A preset's optional
+        // prompt or variadic --image option must not consume the saved ID.
+        argv.extend(["resume".into(), id.into()]);
+    }
+    argv.extend(options.into_iter().map(OsString::from));
+    if let Some(tap) = tap {
+        tap.add_settings(&mut argv, kind, &extra, &env, Path::new(&session.cwd));
+    }
+    argv.extend(extra.into_iter().map(OsString::from));
+    if kind != AgentKind::Shell {
         match (kind, resume) {
             (AgentKind::Claude, Some(id)) => argv.extend(["--resume".into(), id.into()]),
             (AgentKind::Agy, Some(id)) => argv.extend(["--conversation".into(), id.into()]),
-            (AgentKind::Codex, Some(id)) => argv.push(id.into()),
             (AgentKind::Pi, Some(id)) => argv.extend(["--session-id".into(), id.into()]),
             (AgentKind::Claude | AgentKind::Pi, None) => {
                 argv.extend(["--session-id".into(), session.id.as_str().into()]);
@@ -495,18 +458,61 @@ fn build(
     })
 }
 
+/// Generated options and user arguments, in launch order. Tap injection, when
+/// enabled, goes between the two lists and sees the original user arguments.
+pub(crate) fn launch_args(
+    kind: AgentKind,
+    launch: &crate::store::LaunchOptions,
+) -> Result<(Vec<String>, Vec<String>), LaunchError> {
+    if kind == AgentKind::Shell {
+        return Ok((vec!["-l".into()], Vec::new()));
+    }
+    let mut options = Vec::new();
+    if let Some(model) = launch.model.as_ref().filter(|m| !m.is_empty()) {
+        let flag = if kind == AgentKind::Codex {
+            "-m"
+        } else {
+            "--model"
+        };
+        options.extend([flag.into(), model.clone()]);
+    }
+    if let Some(effort) = launch.effort.as_ref().filter(|e| !e.is_empty()) {
+        match kind {
+            AgentKind::Codex => {
+                // TOML basic strings also require DEL to be escaped.
+                let quoted = serde_json::to_string(effort)
+                    .map_err(|_| LaunchError::InvalidSnapshot)?
+                    .replace('\u{7f}', "\\u007f");
+                options.extend(["-c".into(), format!("model_reasoning_effort={quoted}")]);
+            }
+            _ => {
+                let flag = if kind == AgentKind::Pi {
+                    "--thinking"
+                } else {
+                    "--effort"
+                };
+                options.extend([flag.into(), effort.clone()]);
+            }
+        }
+    }
+    let extra =
+        serde_json::from_str(&launch.extra_args_json).map_err(|_| LaunchError::InvalidSnapshot)?;
+    Ok((options, extra))
+}
+
+pub(crate) fn reserved_environment_key(key: &str) -> bool {
+    key.starts_with("ANYONE_") || matches!(key, "TERM" | "COLORTERM" | "TERM_PROGRAM")
+}
+
 fn merge_environment(
     session: &Session,
     mut env: Vec<(OsString, OsString)>,
 ) -> Result<Environment, LaunchError> {
     let extra_env: BTreeMap<String, String> = serde_json::from_str(&session.launch.extra_env_json)
         .map_err(|_| LaunchError::InvalidSnapshot)?;
-    let (ignored_env, applied): (Vec<_>, Vec<_>) = extra_env.into_iter().partition(|(key, _)| {
-        matches!(
-            key.as_str(),
-            env::TAP_ACTIVE | "ANYONE_SESSION_ID" | "TERM" | "COLORTERM" | "TERM_PROGRAM"
-        )
-    });
+    let (ignored_env, applied): (Vec<_>, Vec<_>) = extra_env
+        .into_iter()
+        .partition(|(key, _)| reserved_environment_key(key));
     env.retain(|(key, _)| {
         key != env::TAP_ACTIVE && !applied.iter().any(|(name, _)| key == name.as_str())
     });

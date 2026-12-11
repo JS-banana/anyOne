@@ -14,7 +14,7 @@ impl From<state::Error> for AnyoneStatus {
             Stopped => Self::AnyoneStopped,
             AlreadyRunning => Self::AnyoneAlreadyRunning,
             NotFound => Self::AnyoneWorkspaceNotFound,
-            Invalid => Self::AnyoneInvalidArgument,
+            Invalid | InvalidProfile(_) => Self::AnyoneInvalidArgument,
             ProjectInUse => Self::AnyoneProjectInUse,
             AdoptionUnavailable(_) => Self::AnyoneAdoptionUnavailable,
             ProcessWatchUnavailable(_) => Self::AnyoneProcessWatchUnavailable,
@@ -244,8 +244,11 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
             name: AnyoneText::borrowed(&p.name),
             model: optional(p.model.as_deref()),
             effort: optional(p.effort.as_deref()),
+            extra_args: AnyoneText::borrowed(&p.extra_args),
+            extra_env: AnyoneText::borrowed(&p.extra_env),
             option_as_alt: p.option_as_alt.as_str().into(),
             is_default: p.is_default,
+            sort_order: p.sort_order,
         })
         .collect::<Vec<_>>();
     let sessions = snapshot
@@ -417,6 +420,12 @@ impl ForeignCallback {
                         event.outcome = AnyoneWorkspaceSessionId;
                         event.has_uuid = true;
                         event.uuid = uuid.into();
+                    }
+                    Err(state::Error::InvalidProfile(error)) => {
+                        event.status = AnyoneStatus::AnyoneInvalidArgument;
+                        event.error_detail = AnyoneText::borrowed(&error.reason);
+                        send(&event);
+                        return;
                     }
                     Err(state::Error::DaemonReconcile(detail)) => {
                         event.status = AnyoneStatus::AnyoneStoreError;

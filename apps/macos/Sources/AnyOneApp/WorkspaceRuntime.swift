@@ -10,7 +10,7 @@ struct WorkspaceError: Error, Equatable, Sendable {
 
   var message: String {
     switch status {
-    case AnyoneInvalidArgument.rawValue: "参数无效"
+    case AnyoneInvalidArgument.rawValue: detail ?? "参数无效"
     case AnyoneQueueFull.rawValue: "工作区忙，请重试"
     case AnyoneUnknownSession.rawValue, AnyoneWorkspaceNotFound.rawValue: "项目、预设或会话已不存在"
     case AnyoneProjectInUse.rawValue: "项目还有未关闭的会话"
@@ -217,6 +217,14 @@ final class WorkspaceHandle: @unchecked Sendable {
         }
       case .cachedChanges(let id): anyone_workspace_cached_changes(raw, id, &request)
       case .listChanges(let id): anyone_workspace_list_changes(raw, id, &request)
+      case .addProfile(let kind):
+        withTerminalText(kind) { anyone_workspace_add_profile(raw, $0, &request) }
+      case .updateProfile(let id, let field, let value):
+        withTerminalText(value) {
+          anyone_workspace_update_profile(raw, id, field.code, $0, &request)
+        }
+      case .removeProfile(let id): anyone_workspace_remove_profile(raw, id, &request)
+      case .setDefaultProfile(let id): anyone_workspace_set_default_profile(raw, id, &request)
       case .createSession(let project, let cwd, let profile):
         withTerminalText(cwd ?? "") {
           anyone_workspace_create_session(raw, project, $0, profile, &request)
@@ -255,6 +263,10 @@ final class WorkspaceRuntime {
     case refreshGit([Int64])
     case cachedChanges(Int64)
     case listChanges(Int64)
+    case addProfile(String)
+    case updateProfile(Int64, LaunchProfileForm.Field, String)
+    case removeProfile(Int64)
+    case setDefaultProfile(Int64)
     case createSession(projectID: Int64, cwd: String? = nil, profileID: Int64)
     case focus(UUID)
     case confirmRecovery(UUID)

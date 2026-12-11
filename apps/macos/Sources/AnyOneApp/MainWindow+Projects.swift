@@ -84,7 +84,7 @@ extension MainWindow {
 
   func profileMenu(for project: Int64, cwd: String?) -> NSMenu? {
     guard let snapshot = snapshotValue, snapshot.projects.contains(where: { $0.id == project }),
-      !snapshot.profiles.isEmpty, workspace != nil
+      workspace != nil
     else { return nil }
     let menu = NSMenu()
     let groups = Dictionary(grouping: snapshot.profiles, by: \.agentKind)
@@ -105,8 +105,14 @@ extension MainWindow {
         menu.addItem(item)
       }
     }
+    if !menu.items.isEmpty { menu.addItem(.separator()) }
+    let edit = NSMenuItem(title: "编辑预设…", action: #selector(openSettings), keyEquivalent: "")
+    edit.target = self
+    menu.addItem(edit)
     return menu
   }
+
+  @objc func openSettings() { onOpenSettings?() }
 
   func createSession(project: Int64, cwd: String? = nil, profile: Int64) {
     guard let workspace else { return }

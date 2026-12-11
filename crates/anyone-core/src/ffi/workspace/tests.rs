@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    io::test_support::{Embedded, eventually},
+    io::test_support::{Embedded, eventually, temp},
     store,
 };
 use std::{
@@ -49,13 +49,35 @@ fn daemon_startup_timeout_is_forwarded_as_a_command_error_detail() {
 struct Snapshot {
     projects: Vec<(i64, String, String)>,
     git: Vec<(i64, AnyoneGitState, Option<String>, usize, u64, u64)>,
-    profiles: Vec<(i64, Vec<Option<String>>, bool, AnyoneOptionAsAlt)>,
+    profiles: Vec<CopiedProfile>,
     sessions: Vec<Session>,
     subcalls: Vec<CopiedSubcall>,
     active: bool,
     system_memory: u64,
     running: usize,
     focused: Option<AnyoneUuid>,
+}
+
+struct CopiedProfile {
+    id: i64,
+    fields: Vec<Option<String>>,
+    is_default: bool,
+    alt: AnyoneOptionAsAlt,
+    args: String,
+    env: String,
+    order: i64,
+}
+
+impl std::fmt::Debug for CopiedProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopiedProfile")
+            .field("id", &self.id)
+            .field("fields", &self.fields)
+            .field("is_default", &self.is_default)
+            .field("alt", &self.alt)
+            .field("order", &self.order)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -144,18 +166,19 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                     profiles: input(s.profiles, s.profile_count)
                         .unwrap()
                         .iter()
-                        .map(|p| {
-                            (
-                                p.id,
-                                vec![
-                                    read(p.agent_kind),
-                                    read(p.name),
-                                    read(p.model),
-                                    read(p.effort),
-                                ],
-                                p.is_default,
-                                p.option_as_alt,
-                            )
+                        .map(|p| CopiedProfile {
+                            id: p.id,
+                            fields: vec![
+                                read(p.agent_kind),
+                                read(p.name),
+                                read(p.model),
+                                read(p.effort),
+                            ],
+                            is_default: p.is_default,
+                            alt: p.option_as_alt,
+                            args: read(p.extra_args).unwrap(),
+                            env: read(p.extra_env).unwrap(),
+                            order: p.sort_order,
                         })
                         .collect(),
                     sessions: input(s.sessions, s.session_count)
@@ -388,6 +411,142 @@ impl Drop for Client {
 const SECRET: &str = "environment-secret-b4";
 const EXTRA_ARG: &str = "--not-in-a-presentation-snapshot";
 
+#[test]
+fn profile_commands_copy_update_and_promote_presets() {
+    use AnyoneProfileField::*;
+    use AnyoneStatus::*;
+    use AnyoneWorkspaceOutcome::*;
+    let home = temp();
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut client = Client::open(home.path()).unwrap();
+    let kind = AnyoneText::borrowed("codex");
+    // SAFETY: client owns the workspace, and all values and outputs live through each call.
+    unsafe {
+        let builtin = client.snapshot(|s| s.profiles.len() == 5).profiles[1].id;
+        let (added_outcome, first, _) =
+            client.command(|ws, req| anyone_workspace_add_profile(ws, kind, req));
+        assert_eq!(added_outcome, AnyoneWorkspaceProfile);
+        let (_, second, _) = client.command(|ws, req| anyone_workspace_add_profile(ws, kind, req));
+        assert!(first > 0 && second > first);
+        let added = client.snapshot(|s| s.profiles.iter().any(|p| p.id == second));
+        let preset = added.profiles.iter().find(|p| p.id == second).unwrap();
+        assert_eq!(preset.fields[1].as_deref(), Some("codex 预设 2"));
+        assert_eq!(preset.fields[2].as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(preset.fields[3].as_deref(), Some("high"));
+        assert!(!preset.is_default);
+        assert_eq!(preset.args, "--no-daemon");
+        assert_eq!(preset.order, 3);
+
+        for (field, value) in [
+            (AnyoneProfileName, "  自定义  "),
+            (AnyoneProfileExtraArgs, "--no-daemon \"two words\""),
+            (AnyoneProfileExtraEnv, "Z=value\nA=one=two"),
+            (AnyoneProfileOptionAsAlt, "right"),
+        ] {
+            client.command(|ws, req| {
+                anyone_workspace_update_profile(
+                    ws,
+                    second,
+                    field as u32,
+                    AnyoneText::borrowed(value),
+                    req,
+                )
+            });
+        }
+        let edited = client.snapshot(|s| {
+            s.profiles
+                .iter()
+                .any(|p| p.id == second && p.alt == AnyoneOptionAsAlt::AnyoneAltRight)
+        });
+        let preset = edited.profiles.iter().find(|p| p.id == second).unwrap();
+        assert_eq!(preset.fields[0].as_deref(), Some("codex"));
+        assert_eq!(preset.fields[1].as_deref(), Some("自定义"));
+        assert!(!preset.is_default);
+        assert_eq!(preset.args, "--no-daemon 'two words'");
+        assert_eq!(preset.env, "A=one=two\nZ=value");
+        assert_eq!(preset.order, 3);
+        let mut request = u64::MAX;
+        assert_eq!(
+            anyone_workspace_update_profile(
+                client.ws,
+                second,
+                u32::MAX,
+                optional(None),
+                &mut request
+            ),
+            AnyoneInvalidArgument
+        );
+        assert_eq!(request, 0);
+        let bad = client.enqueue(|ws, req| {
+            anyone_workspace_update_profile(
+                ws,
+                second,
+                AnyoneProfileExtraArgs as u32,
+                AnyoneText::borrowed("'"),
+                req,
+            )
+        });
+        assert!(matches!(
+            client.wait(|event| matches!(event, Seen::Result(id, ..) if *id == bad)),
+            Seen::Result(_, AnyoneInvalidArgument, ..)
+        ));
+
+        client.command(|ws, req| anyone_workspace_set_default_profile(ws, second, req));
+        let _ = client.snapshot(|s| s.profiles.iter().any(|p| p.id == second && p.is_default));
+        for (removed, successor) in [
+            (second, Some(builtin)),
+            (builtin, Some(first)),
+            (first, None),
+        ] {
+            client.queued.clear();
+            client.command(|ws, req| anyone_workspace_remove_profile(ws, removed, req));
+            let saved = client
+                .queued
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    Seen::Snapshot(snapshot) => Some(snapshot),
+                    _ => None,
+                })
+                .expect("deletion must publish its snapshot before its result");
+            assert!(saved.profiles.iter().all(|p| p.id != removed));
+            let codex = saved
+                .profiles
+                .iter()
+                .filter(|p| p.fields[0].as_deref() == Some("codex"));
+            assert_eq!(
+                codex
+                    .filter(|p| p.is_default)
+                    .map(|p| p.id)
+                    .collect::<Vec<_>>(),
+                successor.into_iter().collect::<Vec<_>>()
+            );
+            if successor.is_none() {
+                assert!(
+                    saved
+                        .profiles
+                        .iter()
+                        .all(|p| p.fields[0].as_deref() != Some("codex"))
+                );
+            }
+        }
+        let missing =
+            client.enqueue(|ws, req| anyone_workspace_set_default_profile(ws, first, req));
+        assert!(matches!(
+            client.wait(|event| matches!(event, Seen::Result(id, ..) if *id == missing)),
+            Seen::Result(_, AnyoneWorkspaceNotFound, ..)
+        ));
+        let (_, recreated, _) =
+            client.command(|ws, req| anyone_workspace_add_profile(ws, kind, req));
+        let blank =
+            client.snapshot(|s| s.profiles.iter().any(|p| p.id == recreated && p.is_default));
+        let preset = blank.profiles.iter().find(|p| p.id == recreated).unwrap();
+        assert_eq!(preset.fields[1].as_deref(), Some("codex 预设 1"));
+        assert_eq!(preset.fields[2], None);
+        assert!(preset.args.is_empty() && preset.env.is_empty());
+    }
+}
+
 fn seed(home: &Path) -> i64 {
     let shell = home.join("test-shell");
     fs::write(&shell, format!(r#"#!/bin/sh
@@ -557,9 +716,9 @@ fn workspace_abi_snapshots_commands_and_borrowed_terminal() {
     assert!(matches!(Client::open(home), Err(AnyoneAlreadyRunning)));
     let s = client.snapshot(|_| true);
     assert!(s.projects.is_empty() && s.sessions.is_empty());
-    let shell = s.profiles.iter().find(|p| p.0 == profile).unwrap();
+    let shell = s.profiles.iter().find(|p| p.id == profile).unwrap();
     assert_eq!(
-        shell.1,
+        shell.fields,
         vec![
             Some("shell".into()),
             Some("终端".into()),
@@ -567,13 +726,16 @@ fn workspace_abi_snapshots_commands_and_borrowed_terminal() {
             None
         ]
     );
-    assert!(shell.2);
-    assert_eq!(shell.3, AnyoneOptionAsAlt::AnyoneAltRight);
+    assert!(shell.is_default);
+    assert_eq!(shell.alt, AnyoneOptionAsAlt::AnyoneAltRight);
+    assert_eq!(shell.args, EXTRA_ARG);
+    assert_eq!(shell.env, format!("M2_B4_SECRET={SECRET}"));
+    assert_eq!(shell.order, 4);
     for kind in ["claude", "codex", "agy", "pi", "shell"] {
         assert_eq!(
             s.profiles
                 .iter()
-                .filter(|p| p.2 && p.1[0].as_deref() == Some(kind))
+                .filter(|p| p.is_default && p.fields[0].as_deref() == Some(kind))
                 .count(),
             1
         );
