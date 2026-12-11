@@ -2,6 +2,7 @@ import AppKit
 
 @MainActor
 final class WorkspaceSubcallDrawer: NSView {
+  static let minimumWidth: CGFloat = 360
   private(set) var call: WorkspaceSnapshot.Subcall
   private var buffer: WorkspaceSubcallLogBuffer
   private(set) var streams: [WorkspaceSubcallStream] = []
@@ -26,7 +27,9 @@ final class WorkspaceSubcallDrawer: NSView {
   init(call: WorkspaceSnapshot.Subcall, now: Date) {
     self.call = call
     buffer = WorkspaceSubcallLogBuffer(id: call.id)
-    super.init(frame: .zero)
+    // The terminal pane assigns the final frame in layout(). AppKit can lay
+    // out the drawer's stacks before then, so start with room for the insets.
+    super.init(frame: NSRect(x: 0, y: 0, width: Self.minimumWidth, height: 180))
     wantsLayer = true
     layer?.backgroundColor = NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1).cgColor
     setAccessibilityRole(.group)
