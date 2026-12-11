@@ -110,6 +110,7 @@ struct WorkspaceSubcallWindowTests {
     drawer.receive(
       .init(id: call.id, stream: .stdout, reset: false, text: "", stopReason: .fileReplaced))
     #expect(!notice.isHidden)
+    #expect(!placeholder.isHidden && placeholder.stringValue == message)
     main.openSubcall(other)
     let newDrawer = try #require(subcallDrawer(in: root))
     #expect(newDrawer.call.id == other.id && drawer.superview == nil)

@@ -216,7 +216,8 @@ final class WorkspaceSubcallDrawer: NSView {
       followNotice.toolTip = message
       followNotice.isHidden = false
       if storage.length == 0 { placeholder.stringValue = message }
-      return
+      // The notice shrinks the viewport; scroll against its new bounds.
+      layoutSubtreeIfNeeded()
     case .replace(let text):
       storage.setAttributedString(attributed(text))
       logView.setSelectedRange(NSRange(location: 0, length: 0))

@@ -138,6 +138,39 @@ struct WorkspaceSubcallLogTests {
     drawer.receive(event(String(repeating: "appended line\n", count: 20)))
     #expect(scroll.contentView.bounds.minY == 120)
 
+    let stopped = WorkspaceSubcallLog(
+      id: call.id, stream: .stderr, reset: false, text: "", stopReason: .fileReplaced)
+    let clip = scroll.contentView
+    let layout = try #require(text.layoutManager)
+    let container = try #require(text.textContainer)
+    func firstVisibleLine() -> NSRange {
+      let top = NSPoint(x: 0, y: clip.bounds.minY - text.textContainerOrigin.y)
+      let glyph = layout.glyphIndex(for: top, in: container)
+      var range = NSRange()
+      _ = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &range)
+      return range
+    }
+    let reviewing = clip.bounds
+    let firstLine = firstVisibleLine()
+    drawer.receive(stopped)
+    pane.layoutSubtreeIfNeeded()
+    #expect(clip.bounds.height < reviewing.height)
+    #expect(clip.bounds.origin == reviewing.origin)
+    #expect(firstVisibleLine() == firstLine)
+
+    drawer.select(.stderr)
+    drawer.followCompleted(.success(.done))
+    pane.layoutSubtreeIfNeeded()
+    drawer.receive(event(String(repeating: "stderr line\n", count: 100) + "last line", reset: true))
+    let following = clip.bounds
+    #expect(abs(following.maxY - text.bounds.maxY) <= 2)
+    drawer.receive(stopped)
+    pane.layoutSubtreeIfNeeded()
+    #expect(clip.bounds.height < following.height)
+    let last = layout.lineFragmentRect(forGlyphAt: layout.numberOfGlyphs - 1, effectiveRange: nil)
+    #expect(clip.bounds.maxY >= last.maxY + text.textContainerOrigin.y)
+    #expect(abs(clip.bounds.maxY - text.bounds.maxY) <= 2)
+
     pane.show(.init(text: "会话已退出"))
     pane.layoutSubtreeIfNeeded()
     let content = pane.convert(terminal.bounds, from: terminal)
