@@ -174,11 +174,12 @@ struct WorkspaceTitleBar: View {
   private func identity(
     _ session: WorkspaceTitleBarContent.Session, showEffort: Bool
   ) -> some View {
-    HStack(spacing: 6) {
+    let model = session.displayedModel(showEffort: showEffort)
+    return HStack(spacing: 6) {
       AgentIcon(agent: session.agent, size: 16)
-      Text(session.model ?? AgentAppearance.name(session.agent))
+      Text(model ?? AgentAppearance.name(session.agent))
         .truncationMode(.middle)
-      if showEffort, let effort = session.effort {
+      if showEffort, let effort = session.effortBadge {
         Text(effort.uppercased())
           .font(.system(size: 9, weight: .bold, design: .monospaced))
           .padding(.horizontal, 5)
@@ -192,8 +193,8 @@ struct WorkspaceTitleBar: View {
     .accessibilityLabel(
       [
         AgentAppearance.name(session.agent),
-        session.model.map { "模型 \($0)" },
-        (showEffort ? session.effort : nil).map { "档位 \($0)" },
+        model.map { "模型 \($0)" },
+        (showEffort ? session.effortBadge : nil).map { "档位 \($0)" },
       ].compactMap { $0 }.joined(separator: "，"))
   }
 

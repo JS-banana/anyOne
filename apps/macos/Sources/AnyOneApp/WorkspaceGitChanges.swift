@@ -1,6 +1,13 @@
 import CAnyoneCore
 import Foundation
 
+private func lineChanges(added: UInt64, removed: UInt64) -> [String] {
+  [
+    added > 0 ? "增加 \(added) 行" : nil,
+    removed > 0 ? "删除 \(removed) 行" : nil,
+  ].compactMap { $0 }
+}
+
 struct WorkspaceGitSummary: Equatable, Sendable {
   var state: UInt32 = AnyoneGitUnknown.rawValue
   var branch: String? = nil
@@ -9,8 +16,10 @@ struct WorkspaceGitSummary: Equatable, Sendable {
   var removed: UInt64 = 0
 
   var isReady: Bool { state == AnyoneGitReady.rawValue }
+  var showsChanges: Bool { isReady && changedFiles > 0 }
   var accessibilityValue: String {
-    "\(changedFiles) 个文件改动，增加 \(added) 行，删除 \(removed) 行"
+    (["\(changedFiles) 个文件改动"] + lineChanges(added: added, removed: removed))
+      .joined(separator: "，")
   }
 }
 
@@ -61,7 +70,8 @@ struct WorkspaceGitChanges: Equatable, Sendable {
 
     var accessibilityLineCounts: String {
       if isUntracked { return "未统计行数" }
-      return binary ? "二进制文件" : "增加 \(added) 行，删除 \(removed) 行"
+      if binary { return "二进制文件" }
+      return lineChanges(added: added, removed: removed).joined(separator: "，")
     }
 
     func url(in root: String) -> URL {

@@ -50,6 +50,7 @@ struct WorkspaceSidebarSubcalls: View {
                 }
             }
           }
+          .transition(.opacity)
           .flowRail(
             .subcall, visible: state.showsFlow(reduceMotion: reduceMotion),
             selectedAt: state.callSelectedAt)
@@ -64,7 +65,8 @@ struct WorkspaceSidebarSubcalls: View {
     let ended = row.endedSubcalls
     return VStack(alignment: .leading, spacing: 3) {
       HStack(spacing: 5) {
-        Image(systemName: expanded == true ? "chevron.down" : "chevron.right")
+        Image(systemName: "chevron.right")
+          .rotationEffect(.degrees(expanded == true ? 90 : 0))
           .font(.system(size: 8, weight: .semibold))
           .opacity(expanded == nil ? 0 : 1)
           .frame(width: 10)
@@ -94,11 +96,31 @@ struct WorkspaceSidebarSubcalls: View {
     .padding(.vertical, 5)
     .padding(.leading, 37)
     .padding(.trailing, 6)
+    .overlay(alignment: .leading) {
+      if let expanded {
+        GeometryReader { proxy in
+          let center: CGFloat = 11
+          let x = SidebarTrack.Kind.subcall.inset + 0.5
+          Path { path in
+            path.move(to: CGPoint(x: x, y: -14))
+            path.addLine(to: CGPoint(x: x, y: center - 6))
+            if expanded {
+              path.move(to: CGPoint(x: x, y: center + 6))
+              path.addLine(to: CGPoint(x: x, y: proxy.size.height))
+            }
+          }
+          .stroke(SidebarAppearance.connector.opacity(contrast == .increased ? 1 : 0.64))
+        }
+        .allowsHitTesting(false)
+      }
+    }
     .contentShape(Rectangle())
   }
 
   private func toggle() {
-    if state.expandedSubcalls.remove(row.id) == nil { state.expandedSubcalls.insert(row.id) }
+    withAnimation(reduceMotion ? nil : SidebarAppearance.ease) {
+      if state.expandedSubcalls.remove(row.id) == nil { state.expandedSubcalls.insert(row.id) }
+    }
   }
 
   private func subcallRow(_ call: WorkspaceSnapshot.Subcall, now: Date) -> some View {
