@@ -808,8 +808,27 @@ fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
             Instant::now(),
         ))
     };
+    let dir = temp();
     let warn = |state: &mut State, warning: SubcallWarning| {
-        state.subcalls.calls.last_mut().unwrap().warning = warning;
+        let c = state.subcalls.calls.last_mut().unwrap();
+        if let SubcallWarning::Log(line) = &warning {
+            let path = dir.path().join(format!("{}.log", c.id));
+            fs::write(&path, format!("usage limit {line}\n")).unwrap();
+            let meta = path.metadata().unwrap();
+            c.stderr = Some(OutputFile {
+                path,
+                device: meta.dev(),
+                inode: meta.ino(),
+                len: meta.len(),
+            });
+        }
+        if matches!(warning, SubcallWarning::NoFinalOutput) {
+            c.details.output = Some(dir.path().join("missing"));
+        }
+        c.update_warning(
+            matches!(warning, SubcallWarning::WaitingStdin),
+            matches!(warning, SubcallWarning::NoFinalOutput),
+        );
         state.notify_subcall_alerts();
     };
     add(&mut state, 1);
@@ -856,6 +875,93 @@ fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
     state.command(2, Action::SetSubcallAlerts(false));
     warn(&mut state, SubcallWarning::NoFinalOutput);
     assert_eq!(notices.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn alerts_evaluate_the_real_log_and_final_output_even_after_a_retry() {
+    let daemon = Embedded::new();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let sink = observed.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| {
+            if let Event::Notification(_, note, Some(id)) = event {
+                sink.lock().unwrap().push((id, note.body.clone()));
+            }
+        }),
+    );
+    let owner = state.sessions[0].uuid;
+    state.sessions[0].core_id = Some(1);
+    state.inventory.known = true;
+    state.command(1, Action::SetSubcallAlerts(true));
+    let tmp = temp();
+    let dir = tmp.path();
+    for (id, log, confirmed) in [(1, true, true), (2, false, true), (3, false, false)] {
+        let marker = dir.join("ready");
+        let group = Group::shell(
+            dir,
+            if log {
+                "exec 2>log; echo 'usage limit: secret' >&2; echo ok > ready; exec /bin/sleep 15"
+            } else {
+                "echo ok >ready; exec /bin/sleep 15"
+            },
+        );
+        eventually(|| marker.exists());
+        let now = Instant::now();
+        let mut call = Call::new(
+            id,
+            owner,
+            group.root(),
+            Details {
+                agent: AgentKind::Codex,
+                model: None,
+                effort: None,
+                cwd: None,
+                output: Some(dir.join("empty")),
+            },
+            Tracking::new(1000, Vec::new()),
+            now,
+        );
+        call.sample(now, 1000, Duration::from_secs(45), None);
+        assert_eq!(matches!(call.warning, SubcallWarning::Log(_)), log);
+        state.subcalls.calls.push(call);
+        state.app_active = true;
+        state.notify_subcall_alerts();
+        state.app_active = false;
+        fs::remove_file(marker).unwrap();
+        drop(group);
+        if !log {
+            state
+                .subcalls
+                .refresh(now, 1001, false, |_| Liveness::Unconfirmed);
+        }
+        state
+            .subcalls
+            .refresh(now + Duration::from_secs(31), 32_000, false, |_| {
+                if confirmed {
+                    Liveness::Ended
+                } else {
+                    Liveness::Unconfirmed
+                }
+            });
+        state.notify_subcall_alerts();
+        state.notify_subcall_alerts();
+        assert_eq!(
+            matches!(
+                state.subcalls.calls.last().unwrap().warning,
+                SubcallWarning::Log(_)
+            ),
+            log
+        );
+    }
+    assert_eq!(
+        &*observed.lock().unwrap(),
+        &[
+            (1, "codex · 已结束，没有最终输出".to_string()),
+            (2, "codex · 已结束，没有最终输出".to_string()),
+        ]
+    );
 }
 
 #[test]

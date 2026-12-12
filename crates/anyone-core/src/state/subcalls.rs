@@ -47,6 +47,7 @@ pub struct SubcallSnapshot {
     pub stderr_path: Option<String>,
     pub result_path: Option<String>,
     pub warning: SubcallWarning,
+    pub timeline_candidate: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -111,10 +112,11 @@ struct Call {
     last_growth: Instant,
     logs: WarningLogs,
     warning: SubcallWarning,
+    detected: Alerts,
     announced: Alerts,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Alerts {
     waiting: bool,
     log: bool,
@@ -124,14 +126,13 @@ struct Alerts {
 impl Alerts {
     // Consume transitions even in the foreground and while disabled. Hiding
     // the App or enabling notifications must not replay an existing warning.
-    fn take(&mut self, warning: &SubcallWarning) -> Option<&'static str> {
-        let (sent, reason) = match warning {
-            SubcallWarning::None => return None,
-            SubcallWarning::WaitingStdin => (&mut self.waiting, "可能在等待标准输入"),
-            SubcallWarning::Log(_) => (&mut self.log, "日志中有告警"),
-            SubcallWarning::NoFinalOutput => (&mut self.missing, "已结束，没有最终输出"),
-        };
-        (!std::mem::replace(sent, true)).then_some(reason)
+    fn take(&mut self, detected: Self) -> [Option<&'static str>; 3] {
+        let old = std::mem::replace(self, detected);
+        [
+            (detected.waiting && !old.waiting).then_some("可能在等待标准输入"),
+            (detected.log && !old.log).then_some("日志中有告警"),
+            (detected.missing && !old.missing).then_some("已结束，没有最终输出"),
+        ]
     }
 }
 
@@ -162,6 +163,7 @@ impl Call {
             last_growth: now,
             logs: WarningLogs::default(),
             warning: SubcallWarning::None,
+            detected: Alerts::default(),
             announced: Alerts::default(),
         }
     }
@@ -300,6 +302,11 @@ impl Call {
     }
 
     fn update_warning(&mut self, waiting: bool, ended: bool) -> bool {
+        // The sidebar has room for one warning. Independently remember
+        // other categories even when a log alert has higher visual priority.
+        self.detected.waiting |= waiting;
+        let missing = ended && self.no_final_output();
+        self.detected.missing |= missing;
         if matches!(self.warning, SubcallWarning::Log(_)) {
             return false;
         }
@@ -307,11 +314,12 @@ impl Call {
             .logs
             .update(self.stdout.as_ref(), self.stderr.as_ref(), ended);
         let warning = if let Some(line) = line {
+            self.detected.log = true;
             self.logs = WarningLogs::default();
             SubcallWarning::Log(line)
         } else if waiting {
             SubcallWarning::WaitingStdin
-        } else if ended && self.no_final_output() {
+        } else if missing {
             SubcallWarning::NoFinalOutput
         } else {
             SubcallWarning::None
@@ -362,6 +370,10 @@ impl Call {
             stderr_path: path(SubcallStream::Stderr),
             result_path: path(SubcallStream::Result),
             warning: self.warning.clone(),
+            timeline_candidate: matches!(
+                self.rollout,
+                rollout::Link::Seeking(_) | rollout::Link::Bound(_)
+            ),
         }
     }
 }
@@ -704,7 +716,7 @@ impl Observer {
             .alerts_since
             .is_none_or(|since| process.started_at / 1000 <= since)
         {
-            call.announced.take(&call.warning);
+            call.announced = call.detected;
         }
         call.published_cpu.1 = call.cpu;
         self.calls.push(call);
@@ -808,9 +820,10 @@ impl State {
         let enabled =
             self.subcalls.alerts_since.is_some() && !self.app_active && self.inventory.known;
         for call in &mut self.subcalls.calls {
-            let Some(reason) = call.announced.take(&call.warning) else {
+            let reasons = call.announced.take(call.detected);
+            if reasons.iter().all(Option::is_none) {
                 continue;
-            };
+            }
             if !enabled
                 || !call.tracking.confirmed()
                 || !self.sessions.iter().any(|s| {
@@ -824,14 +837,16 @@ impl State {
             {
                 continue;
             }
-            (self.events)(Event::Notification(
-                call.session,
-                &Notification {
-                    title: "子调用提醒".into(),
-                    body: format!("{} · {reason}", call.details.agent.as_str()),
-                },
-                Some(call.id),
-            ));
+            for reason in reasons.into_iter().flatten() {
+                (self.events)(Event::Notification(
+                    call.session,
+                    &Notification {
+                        title: "子调用提醒".into(),
+                        body: format!("{} · {reason}", call.details.agent.as_str()),
+                    },
+                    Some(call.id),
+                ));
+            }
         }
     }
 

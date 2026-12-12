@@ -185,6 +185,7 @@ fn subcall_snapshot(call: &state::SubcallSnapshot) -> AnyoneSubcallSnapshot {
         result_path: optional(call.result_path.as_deref()),
         warning,
         warning_line: optional(line),
+        timeline_candidate: call.timeline_candidate,
     }
 }
 

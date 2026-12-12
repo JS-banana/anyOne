@@ -361,6 +361,8 @@ pub struct AnyoneSubcallSnapshot {
     pub result_path: AnyoneText,
     pub warning: AnyoneSubcallWarning,
     pub warning_line: AnyoneText,
+    /// A live or still-seeking source exists for automatic presentation.
+    pub timeline_candidate: bool,
 }
 
 /// Arrays and UTF-8 slices (NULL = absent; non-NULL with length zero = empty)

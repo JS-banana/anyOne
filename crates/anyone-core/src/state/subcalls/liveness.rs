@@ -44,7 +44,12 @@ impl Tracking {
                 self.retry = None;
                 None
             }
-            Liveness::Ended => Some(wall_ms),
+            Liveness::Ended => {
+                // An explicit exit resolves earlier uncertainty. Only expiry
+                // of an unconfirmed observation keeps the retry marker.
+                self.retry = None;
+                Some(wall_ms)
+            }
             Liveness::Unconfirmed => {
                 let retry = self.retry.get_or_insert(Retry {
                     until: now + UNCERTAINTY_LIMIT,

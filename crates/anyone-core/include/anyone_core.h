@@ -630,6 +630,10 @@ typedef struct {
   AnyoneText result_path;
   AnyoneSubcallWarning warning;
   AnyoneText warning_line;
+  /**
+   * A live or still-seeking source exists for automatic presentation.
+   */
+  bool timeline_candidate;
 } AnyoneSubcallSnapshot;
 
 typedef struct {
