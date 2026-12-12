@@ -11,7 +11,8 @@ final class SidebarState {
     }
   }
   @ObservationIgnored private(set) var sessionSelectedAt: CFTimeInterval?
-  @ObservationIgnored private(set) var callSelectedAt: CFTimeInterval?
+  // Finished calls have no clock. Their rail must observe selection directly.
+  private(set) var callSelectedAt: CFTimeInterval?
   var version = ""
   var now = Date()
   var subcallNow = Date()

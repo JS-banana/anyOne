@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import QuartzCore
 import SwiftUI
 import Testing
@@ -87,6 +88,21 @@ struct SidebarFlowTests {
     #expect(host.sublayers?.isEmpty != false)
     view.update(running: [], selected: SidebarSweep(y: 193, start: CACurrentMediaTime()))
     #expect(host.sublayers?.first?.animation(forKey: "flow") != nil)
+  }
+
+  @Test func finishedCallSelectionNotifiesItsRailWithoutAHeartbeat() {
+    let state = SidebarState()
+    #expect(state.subcallTimeRefresh == nil)
+    for id: UInt64? in [1, 2, nil] {
+      var notified = false
+      withObservationTracking {
+        _ = state.callSelectedAt
+      } onChange: {
+        MainActor.assumeIsolated { notified = true }
+      }
+      state.viewedSubcallID = id
+      #expect(notified)
+    }
   }
 
   @Test func eachListRoutesItsOwnVisibleActivityAndHonorsReducedMotion() async throws {
