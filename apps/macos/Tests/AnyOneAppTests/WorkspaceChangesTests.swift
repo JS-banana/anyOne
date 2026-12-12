@@ -104,6 +104,12 @@ struct WorkspaceChangesTests {
     #expect(!summary.showsChanges)
     summary.changedFiles = 1
     #expect(summary.showsChanges)
+    #expect(summary.accessibilityValue == "1 个文件改动")
+    summary.added = 1
+    #expect(summary.accessibilityValue == "1 个文件改动，增加 1 行")
+    let deleted = WorkspaceGitChanges.File(
+      path: [65], kind: AnyoneGitDeleted.rawValue, added: 0, removed: 2)
+    #expect(deleted.accessibilityLineCounts == "删除 2 行")
     summary.state = AnyoneGitUnknown.rawValue
     #expect(!summary.showsChanges)
   }

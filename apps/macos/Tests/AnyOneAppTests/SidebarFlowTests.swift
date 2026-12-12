@@ -82,12 +82,17 @@ struct SidebarFlowTests {
     let id = UUID()
     state.content = .init(selected: id)
     let selection = try #require(state.sessionSelectedAt)
+    #expect(state.revealRequest == 1)
     state.viewedSubcallID = 3
     let call = try #require(state.callSelectedAt)
     state.content = .init(collapsed: [1], selected: id)
     state.viewedSubcallID = 3
     #expect(state.sessionSelectedAt == selection)
     #expect(state.callSelectedAt == call)
+    #expect(state.revealRequest == 1)
+    state.revealSelection()
+    #expect(state.revealRequest == 2)
+    #expect(state.focusRequest == 0)
     state.viewedSubcallID = nil
     #expect(state.callSelectedAt == nil)
     #expect(state.sessionSelectedAt == selection)

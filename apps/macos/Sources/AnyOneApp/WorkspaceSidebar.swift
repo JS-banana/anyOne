@@ -7,6 +7,7 @@ final class SidebarState {
     didSet {
       if oldValue.selected != content.selected {
         sessionSelectedAt = content.selected == nil ? nil : CACurrentMediaTime()
+        revealSelection()
       }
     }
   }
@@ -19,6 +20,13 @@ final class SidebarState {
   private var tracksVisible = false
   var daemonRestartRequested = false
   var focusRequest = 0
+  private(set) var revealRequest = 0
+
+  // An explicit jump may target a selected row the user scrolled away from.
+  func revealSelection() {
+    if content.selected != nil { revealRequest &+= 1 }
+  }
+
   var expandedSubcalls: Set<UUID> = []
   var viewedSubcallID: UInt64? {
     didSet {
@@ -196,8 +204,8 @@ struct WorkspaceSidebar: View {
         .onChange(of: focusedSession) { _, id in
           if let id { scroll.scrollTo(id) }
         }
-        .onChange(of: state.content.selected) { _, id in
-          if let id {
+        .onChange(of: state.revealRequest) {
+          if let id = state.content.selected {
             withAnimation(reduceMotion ? nil : SidebarAppearance.ease) { scroll.scrollTo(id) }
           }
         }

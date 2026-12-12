@@ -707,6 +707,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       WorkspacePresentation.isLive(session), !session.displaced
     else { return }
     revealProject(session.projectID)
+    if selection == target { sidebarState.revealSelection() }
     selectSession(target)
   }
 
