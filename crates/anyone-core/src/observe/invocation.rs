@@ -11,6 +11,7 @@ pub(super) struct Invocation<'a> {
     pub cd: Option<&'a Path>,
     pub output: Option<&'a Path>,
     pub codex_run: Option<CodexRun>,
+    pub pi_json: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -420,6 +421,42 @@ pub(super) fn parse<'a>(
     has_one_shot_marker(agent, args).then(|| extract(agent, args))
 }
 
+// Only an unambiguous, observed option is sufficient. The rewritten
+// process title and the contents of a log cannot establish the output mode.
+fn pi_json(mut args: &[&OsStr]) -> bool {
+    let mut json = false;
+    while let Some((&raw, rest)) = args.split_first() {
+        args = rest;
+        let (name, inline) = split_option(raw);
+        if !name.starts_with(b"-") || raw == "-" {
+            continue;
+        }
+        let Some(shape) = arity(AgentKind::Pi, name) else {
+            return false;
+        };
+        // pi 1.10.0 only recognizes the separate "--mode json" spelling.
+        if inline.is_some() {
+            return false;
+        }
+        if matches!(shape, Arity::Flag) {
+            continue;
+        }
+        if !matches!(shape, Arity::Value) {
+            return false;
+        }
+        let Some(value) = take_value(shape, inline, &mut args) else {
+            return false;
+        };
+        if name == b"--mode" {
+            if json || value != "json" {
+                return false;
+            }
+            json = true;
+        }
+    }
+    json
+}
+
 // A process node can survive ambiguous flags. Reading a transcript requires
 // an unambiguous local exec or an explicit resume UUID. Never retain prompts.
 fn codex_run(mut args: &[&OsStr]) -> Option<CodexRun> {
@@ -462,6 +499,7 @@ fn extract<'arg>(agent: AgentKind, mut args: &[&'arg OsStr]) -> Invocation<'arg>
         effort: None,
         cd: None,
         output: None,
+        pi_json: agent == AgentKind::Pi && pi_json(args),
         codex_run: (agent == AgentKind::Codex)
             .then(|| codex_run(args))
             .flatten(),
@@ -526,6 +564,37 @@ mod tests {
         parse_with_stdout(args, executable, || {
             panic!("ordinary argv must not probe stdout")
         })
+    }
+
+    #[test]
+    fn pi_events_require_explicit_unambiguous_json_mode() {
+        let check = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(OsStr::new).collect();
+            parse_with_stdout(&args, Path::new("/bin/node"), || true)
+                .unwrap()
+                .pi_json
+        };
+        assert!(check(&[
+            "node",
+            "/bin/pi",
+            "--mode",
+            "json",
+            "--no-extensions",
+            "-p",
+            "run"
+        ]));
+        for args in [
+            &["pi", "-p", "run"][..],
+            &["pi", "", ""],
+            &["pi", "-p", "--", "--mode", "json"],
+            &["pi", "-p", "--mode", "text"],
+            &["pi", "-p", "--mode=json"],
+            &["pi", "-p", "--custom", "--mode", "json"],
+            &["pi", "-p", "--mode", "json", "--mode", "text"],
+            &["pi", "-p", "--model", "--mode", "json"],
+        ] {
+            assert!(!check(args));
+        }
     }
 
     #[test]

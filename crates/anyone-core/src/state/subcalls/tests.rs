@@ -457,7 +457,7 @@ fn capacity_prefers_live_calls_and_evicts_the_earliest_end() {
                 started_at: 1_000_000
             },
             Candidate {
-                verified_descendant: true,
+                pi_json: false,
                 rollout: None,
                 details: Details {
                     agent: AgentKind::Codex,
@@ -924,7 +924,7 @@ fn uncertain_pids_retry_without_full_scans_and_end_at_last_confirmation() {
         started_at: 1_000_000,
     };
     let candidate = || Candidate {
-        verified_descendant: true,
+        pi_json: false,
         rollout: None,
         details: Details {
             agent: AgentKind::Codex,

@@ -266,7 +266,7 @@ impl InvocationArgs {
         Ok(Some((
             uuid,
             Candidate {
-                verified_descendant: descendant,
+                pi_json: descendant && parsed.pi_json,
                 rollout,
                 details: Details {
                     agent: parsed.agent,
@@ -287,7 +287,7 @@ pub(crate) struct RolloutHint {
 }
 
 pub(crate) struct Candidate {
-    pub verified_descendant: bool,
+    pub pi_json: bool,
     pub rollout: Option<RolloutHint>,
     pub details: Details,
     // Reuse the fd 1 observation made during rewritten-title discovery.
@@ -390,22 +390,19 @@ const FWASWRITTEN: u32 = 0x0001_0000;
 
 /// A private, non-appending stdout entry at the end of the named regular file.
 /// Merely inheriting an already populated file isn't evidence of a write.
-pub(crate) fn written_stdout(process: Fingerprint, expected: &OutputFile) -> bool {
+pub(crate) fn pi_stdout(process: Fingerprint, expected: &OutputFile) -> Option<OutputFile> {
     const PROC_FP_SHARED: u32 = 1;
-    let Ok(Some(entry)) = vnode_entry(process.pid, 1) else {
-        return false;
-    };
-    let Some(file) = regular_output(&entry.info) else {
-        return false;
-    };
-    entry.open_flags & (FWRITE | FWASWRITTEN | libc::O_APPEND as u32) == FWRITE | FWASWRITTEN
+    let entry = vnode_entry(process.pid, 1).ok()??;
+    let file = regular_output(&entry.info)?;
+    (entry.open_flags & (FWRITE | libc::O_APPEND as u32) == FWRITE
+        && (entry.open_flags & FWASWRITTEN != 0) == (file.len > 0)
         && entry.status & PROC_FP_SHARED == 0
         && file.device == expected.device
         && file.inode == expected.inode
         && file.path == expected.path
-        && file.len == expected.len
         && u64::try_from(entry.offset).ok() == Some(file.len)
-        && process.is_current()
+        && process.is_current())
+    .then_some(file)
 }
 
 /// Use the kernel's vnode identity, not a second lookup of the path.

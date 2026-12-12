@@ -50,12 +50,28 @@ fn parse(rows: &[Value]) -> Option<Content> {
 #[test]
 fn resume_requires_a_fresh_user_message_and_a_complete_single_batch() {
     let rows = events();
-    let header =
-        |data: &[Value], start| live_header(&encode(data), Path::new("/work"), start, START + 10);
+    let header = |data: &[Value], start| {
+        live_header(
+            &encode(data),
+            Path::new("/work"),
+            start,
+            START + 10,
+            Instant::now() + Duration::from_secs(1),
+        )
+    };
     assert!(header(&rows[..4], START).is_none());
     assert!(header(&rows[..5], START).is_some());
     assert!(header(&rows, START + 4).is_none());
-    assert!(live_header(&encode(&rows), Path::new("/other"), START, START + 8).is_none());
+    assert!(
+        live_header(
+            &encode(&rows),
+            Path::new("/other"),
+            START,
+            START + 8,
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_none()
+    );
     let visible = parse(&rows).unwrap();
     assert_eq!(visible.tokens, Some(13));
     assert_eq!(visible.model.as_deref(), Some("sol"));
@@ -97,8 +113,8 @@ fn replacement_truncation_and_changes_before_open_never_reveal_another_run() {
         len: meta.len(),
     };
     let key = RandomState::new();
-    let mut log = PiLog::new(Instant::now());
-    log.started_ms = START;
+    let mut log = PiLog::new(Instant::now(), file.clone(), START);
+    log.ended = true;
     log.ended_ms = START + 10;
     log.anchor = Some(Anchor {
         file,
@@ -145,7 +161,7 @@ fn unverified_processes_shared_files_and_competing_ids_never_enable_event_logs()
     let session = Uuid::new(ID.as_bytes().try_into().unwrap()).unwrap();
     let add = |observer: &mut Observer, pid, verified, inode| {
         let candidate = Candidate {
-            verified_descendant: verified,
+            pi_json: verified,
             details: Details {
                 agent: AgentKind::Pi,
                 model: None,
@@ -169,7 +185,8 @@ fn unverified_processes_shared_files_and_competing_ids_never_enable_event_logs()
             len: 9,
         };
         call.stdout = Some(file.clone());
-        if let Some(log) = call.pi_log.as_mut() {
+        if verified {
+            let mut log = PiLog::new(now, file.clone(), START);
             log.anchor = Some(Anchor {
                 file,
                 session,
@@ -178,6 +195,7 @@ fn unverified_processes_shared_files_and_competing_ids_never_enable_event_logs()
                 length: 9,
                 seal: None,
             });
+            call.pi_log = Some(Box::new(log));
         }
     };
     let mut observer = Observer::default();
@@ -186,14 +204,99 @@ fn unverified_processes_shared_files_and_competing_ids_never_enable_event_logs()
     add(&mut observer, -101, true, 1);
     assert!(observer.calls[1].pi_log.is_some());
     observer.reject_shared_outputs(&HashSet::new());
-    assert!(observer.calls[1].pi_log.is_none());
+    assert!(observer.calls[1].pi_log.as_ref().unwrap().blocked);
+    observer.calls.clear();
     add(&mut observer, -102, true, 2);
     add(&mut observer, -103, true, 3);
     observer.reject_shared_outputs(&HashSet::new());
-    assert!(observer.calls.iter().all(|c| c.pi_log.is_none()));
+    assert!(
+        observer
+            .calls
+            .iter()
+            .all(|c| c.pi_log.as_ref().unwrap().blocked)
+    );
     add(&mut observer, -104, true, 4);
+    observer.reject_shared_outputs(&HashSet::new());
+    assert!(observer.calls[2].pi_log.as_ref().unwrap().blocked);
+    observer.calls.clear();
+    add(&mut observer, -105, true, 5);
     observer.reject_shared_outputs(&HashSet::from([session]));
-    assert!(observer.calls.iter().all(|c| c.pi_log.is_none()));
+    assert!(observer.calls[0].pi_log.as_ref().unwrap().blocked);
+}
+
+#[test]
+fn only_a_batch_seen_in_full_on_the_live_writer_can_be_opened() {
+    use crate::io::test_support::eventually;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    for observe_end in [false, true] {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = tmp.path().canonicalize().unwrap().join("pi-output");
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"while IFS= read -r row; do printf '%s\n' "$row"; done"#,
+            ])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(File::create(&path).unwrap())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let process = Fingerprint {
+            pid,
+            started_at: crate::observe::start_time(pid).unwrap().unwrap(),
+        };
+        let meta = fs::metadata(&path).unwrap();
+        let file = OutputFile {
+            path: path.clone(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            len: 0,
+        };
+        let now = Instant::now();
+        let mut log = PiLog::start(process, &file, now).unwrap();
+        log.started_ms = START;
+        let probe = |log: &mut PiLog| {
+            log.probe(
+                process,
+                Path::new("/work"),
+                now + INTERVAL,
+                START + 10,
+                &mut transcripts::ReadRound::new(),
+            )
+        };
+        let input = child.stdin.as_mut().unwrap();
+        let bytes = encode(&events());
+        let prefix = encode(&events()[..5]);
+        input.write_all(&prefix).unwrap();
+        eventually(|| fs::metadata(&path).unwrap().len() == prefix.len() as u64);
+        assert!(PiLog::start(process, &file, now).is_none());
+        probe(&mut log);
+        assert!(log.anchor.is_some() && !log.available());
+        if observe_end {
+            input.write_all(&bytes[prefix.len()..]).unwrap();
+            eventually(|| fs::metadata(&path).unwrap().len() == bytes.len() as u64);
+            probe(&mut log);
+            assert!(!log.available());
+        }
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        if !observe_end {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(&bytes[prefix.len()..])
+                .unwrap();
+        }
+        log.finish(Some(&file), process, true, START + 10);
+        assert_eq!(log.available(), observe_end);
+        assert_eq!(
+            log.read(&mut transcripts::ReadRound::new()).is_ok(),
+            observe_end
+        );
+    }
 }
 
 // A private CLI fixture writes a distinct regular output file per child.
@@ -241,17 +344,24 @@ fn live_pi_events() {
     let mut observer = Observer::default();
     let started = Instant::now();
     let mut anchored = HashSet::new();
+    let mut scan = started;
     loop {
         let now = Instant::now();
         assert!(started.elapsed().as_secs() < 120);
         let wall = model::now().unwrap();
-        observer.scan(&roots, now, wall);
-        observer.probe_turns(
-            now,
-            wall,
-            &HashSet::new(),
-            &mut transcripts::ReadRound::new(),
-        );
+        if now >= scan {
+            observer.scan(&roots, now, wall);
+            scan = now + Duration::from_secs(1);
+            observer.probe_turns(
+                now,
+                wall,
+                &HashSet::new(),
+                &mut transcripts::ReadRound::new(),
+            );
+        } else {
+            observer.probe_pi(now, wall, &mut transcripts::ReadRound::new());
+            observer.reject_shared_outputs(&HashSet::new());
+        }
         for call in &observer.calls {
             if let Some(a) = call.pi_log.as_ref().and_then(|log| log.anchor.as_ref()) {
                 assert!(expected.contains_key(&a.file.path));
@@ -273,7 +383,8 @@ fn live_pi_events() {
             parent.is_current() || observer.calls.len() == expected.len(),
             "missed a child"
         );
-        std::thread::sleep(SCAN_INTERVAL);
+        let next = observer.pi_deadline().map_or(scan, |t| t.min(scan));
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
     }
     let mut covered = HashSet::new();
     for call in &observer.calls {

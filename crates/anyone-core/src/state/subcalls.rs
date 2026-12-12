@@ -684,17 +684,30 @@ impl Observer {
         }
         self.next_id += 1;
         let Candidate {
-            verified_descendant,
+            pi_json,
             details,
             stdout,
             rollout,
         } = candidate;
         let mut call = Call::new(self.next_id, session, process, details, tracking, now);
-        if verified_descendant && call.details.agent == AgentKind::Pi {
-            call.pi_log = Some(Box::new(timeline::PiLog::new(now)));
+        call.sample(now, wall_ms, self.retention.idle, stdout);
+        if pi_json
+            && call.details.agent == AgentKind::Pi
+            && self
+                .calls
+                .iter()
+                .filter(|c| {
+                    c.pi_log
+                        .as_ref()
+                        .is_some_and(|log| log.deadline().is_some())
+                })
+                .count()
+                < 4
+            && let Some(file) = call.stdout.as_ref()
+        {
+            call.pi_log = timeline::PiLog::start(process, file, now).map(Box::new);
         }
         call.rollout = rollout::Link::new(rollout, now);
-        call.sample(now, wall_ms, self.retention.idle, stdout);
         call.published_cpu.1 = call.cpu;
         self.calls.push(call);
         true
@@ -793,6 +806,22 @@ impl State {
         })
     }
 
+    fn owned_threads(&self) -> HashSet<Uuid> {
+        self.sessions
+            .iter()
+            .filter_map(|s| {
+                Uuid::new(
+                    s.row
+                        .vendor_session_id
+                        .as_deref()?
+                        .as_bytes()
+                        .try_into()
+                        .ok()?,
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn subcall_deadline(&self, now: Instant) -> Option<Instant> {
         self.subcalls
             .scan_deadline(self.agent_active(), now)
@@ -800,6 +829,7 @@ impl State {
             .chain(self.subcalls.expiry_deadline())
             .chain(self.subcalls.retry_deadline())
             .chain(self.subcalls.detail_deadline())
+            .chain(self.subcalls.pi_deadline())
             .min()
     }
 
@@ -837,20 +867,7 @@ impl State {
                 })
                 .collect();
             self.push.pending |= self.subcalls.scan(&roots, now, wall_ms);
-            let owned = self
-                .sessions
-                .iter()
-                .filter_map(|s| {
-                    Uuid::new(
-                        s.row
-                            .vendor_session_id
-                            .as_deref()?
-                            .as_bytes()
-                            .try_into()
-                            .ok()?,
-                    )
-                })
-                .collect();
+            let owned = self.owned_threads();
             self.subcalls.probe_turns(
                 now,
                 wall_ms,
@@ -863,6 +880,16 @@ impl State {
             self.push.pending |= self.subcalls.refresh(now, wall_ms, true, |process| {
                 process.liveness(crate::observe::start_time(process.pid))
             });
+        }
+        if self.subcalls.pi_deadline().is_some_and(|t| t <= now)
+            && let Ok(wall_ms) = model::now()
+        {
+            self.subcalls.probe_pi(
+                now,
+                wall_ms,
+                reads.get_or_insert_with(transcripts::ReadRound::new),
+            );
+            self.subcalls.reject_shared_outputs(&self.owned_threads());
         }
         self.subcalls.tick_details(
             now,

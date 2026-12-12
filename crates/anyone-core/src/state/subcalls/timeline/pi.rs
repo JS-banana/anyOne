@@ -2,12 +2,11 @@
 //! interpret the JSON stream already redirected by the caller. A session ID
 //! in that stream never authorizes opening a different file.
 use super::{
-    Content, Observer, SCAN_INTERVAL, TimelineKind, TimelineStatus, display_text, message, rollout,
-    transcripts,
+    Content, Observer, TimelineKind, TimelineStatus, display_text, message, rollout, transcripts,
 };
 use crate::{
     agents::usage::iso_timestamp,
-    observe::processes::{Fingerprint, OutputFile, written_stdout},
+    observe::processes::{Fingerprint, OutputFile, pi_stdout},
 };
 use anyoned::protocol::Uuid;
 use serde_json::Value;
@@ -16,9 +15,9 @@ use std::{
     fs::{File, Metadata},
     hash::{BuildHasher, RandomState},
     io::Read,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::Path,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const PREFIX: u64 = 64 * 1024;
@@ -50,77 +49,160 @@ struct Anchor {
     seal: Option<Seal>,
 }
 
+// Check only a newly identified output descriptor. The process table and
+// workspace snapshot retain their normal cadence. No new worker or CLI.
+const INTERVAL: Duration = Duration::from_millis(100);
+const WATCH: Duration = Duration::from_secs(30);
 pub(in crate::state::subcalls) struct PiLog {
-    next: Instant,
-    attempts: u8,
-    inspected: u64,
+    file: OutputFile,
+    next: Option<Instant>,
+    expires: Instant,
+    blocked: bool,
+    ended: bool,
     anchor: Option<Anchor>,
     started_ms: i64,
     ended_ms: i64,
 }
 
 impl PiLog {
-    pub(in crate::state::subcalls) fn new(now: Instant) -> Self {
+    pub(in crate::state::subcalls) fn start(
+        process: Fingerprint,
+        file: &OutputFile,
+        now: Instant,
+    ) -> Option<Self> {
+        let file = pi_stdout(process, file)?;
+        // Must see this process before its first write. A preexisting cursor
+        // and FWASWRITTEN may have come from a different writer.
+        (file.len == 0).then(|| Self::new(now, file, process.started_at / 1000))
+    }
+
+    fn new(now: Instant, file: OutputFile, started_ms: i64) -> Self {
         Self {
-            next: now,
-            attempts: 8,
-            inspected: 0,
+            file,
+            next: Some(now + INTERVAL),
+            expires: now + WATCH,
+            blocked: false,
+            ended: false,
             anchor: None,
-            started_ms: 0,
+            started_ms,
             ended_ms: 0,
         }
     }
 
-    pub(in crate::state::subcalls) fn due(&self, now: Instant) -> bool {
-        self.anchor.is_none() && self.attempts > 0 && now >= self.next
+    pub(in crate::state::subcalls) fn deadline(&self) -> Option<Instant> {
+        self.next
     }
 
     pub(in crate::state::subcalls) fn available(&self) -> bool {
-        self.anchor.as_ref().is_some_and(|a| a.seal.is_some())
+        self.ended && !self.blocked && self.anchor.as_ref().is_some_and(|a| a.seal.is_some())
     }
 
-    pub(in crate::state::subcalls) fn probe(
+    fn reject(&mut self) {
+        // Keep the session claim until exit, even after a conflict.
+        self.next = None;
+        self.blocked = true;
+    }
+
+    fn probe(
         &mut self,
         process: Fingerprint,
-        cwd: Option<&Path>,
-        stdout: Option<&OutputFile>,
+        cwd: &Path,
         now: Instant,
         wall_ms: i64,
         round: &mut transcripts::ReadRound,
     ) {
-        self.next = now + SCAN_INTERVAL;
-        self.attempts = self.attempts.saturating_sub(1);
-        let (Some(file), Some(cwd)) = (stdout, cwd) else {
-            return;
-        };
-        let n = file.len.min(PREFIX);
-        if n <= self.inspected || file.len > LIMIT || !written_stdout(process, file) {
+        self.next = Some(now + INTERVAL);
+        if now >= self.expires {
+            self.reject();
             return;
         }
-        let Some(input) = rollout::checked_file(file) else {
+        let Some(file) = pi_stdout(process, &self.file) else {
+            self.reject();
             return;
+        };
+        if file.len > LIMIT || file.len < self.file.len {
+            self.reject();
+            return;
+        }
+        if file.len == self.file.len || round.full() {
+            return;
+        }
+        let Some(input) = rollout::checked_file(&file) else {
+            self.reject();
+            return;
+        };
+        let Some(path) = file.path.to_str() else {
+            self.reject();
+            return;
+        };
+        // Read the header once and otherwise only a small suffix on growth.
+        // The complete file is pinned only after a terminal event, while
+        // the live writer still owns the cursor at exactly this EOF.
+        let Some(complete) = settled(&input, file.len, path, round) else {
+            return;
+        };
+        if !complete && self.anchor.is_some() {
+            self.file.len = file.len;
+            return;
+        }
+        let n = if complete {
+            file.len
+        } else {
+            file.len.min(PREFIX)
         };
         let Ok(bytes) = bounded(input, &file.path, n, round) else {
             return;
         };
-        if !written_stdout(process, file) {
-            return;
-        }
-        self.inspected = n;
-        let start = process.started_at / 1000;
-        let Some(session) = live_header(&bytes, cwd, start, wall_ms) else {
+        let Some(session) = live_header(&bytes, cwd, self.started_ms, wall_ms, round.deadline)
+        else {
+            if !round.full() {
+                self.file.len = file.len;
+            }
             return;
         };
+        if let Some(a) = &self.anchor
+            && (a.session != session
+                || bytes
+                    .get(..a.length)
+                    .is_none_or(|p| a.key.hash_one(p) != a.prefix))
+        {
+            self.reject();
+            return;
+        }
+        let seal = if complete {
+            if completed(&bytes, self.started_ms, wall_ms, round.deadline).is_none() {
+                if !round.full() {
+                    self.reject();
+                }
+                return;
+            }
+            let Some(meta) = rollout::checked_file(&file).and_then(|f| f.metadata().ok()) else {
+                self.reject();
+                return;
+            };
+            if meta.len() != file.len {
+                return;
+            }
+            Some(Seal::from(meta))
+        } else {
+            None
+        };
+        if !pi_stdout(process, &file).is_some_and(|f| f.len == file.len) {
+            return;
+        }
+        self.file.len = file.len;
         let key = RandomState::new();
-        self.started_ms = start;
         self.anchor = Some(Anchor {
-            file: file.clone(),
+            file,
             session,
             prefix: key.hash_one(&bytes),
             length: bytes.len(),
             key,
-            seal: None,
+            seal,
         });
+        if complete {
+            self.next = None;
+        }
     }
 
     pub(in crate::state::subcalls) fn finish(
@@ -130,32 +212,23 @@ impl PiLog {
         confirmed: bool,
         wall_ms: i64,
     ) {
-        let Some(a) = self.anchor.as_mut() else {
-            return;
-        };
-        a.seal = None;
-        if !confirmed
-            || process.is_current()
-            || !stdout.is_some_and(|s| {
-                s.device == a.file.device
-                    && s.inode == a.file.inode
-                    && s.path == a.file.path
-                    && s.len >= a.file.len
-            })
-        {
-            return;
-        }
-        let Some(input) = rollout::checked_file(&a.file) else {
-            return;
-        };
-        let Ok(meta) = input.metadata() else {
-            return;
-        };
-        if meta.len() > LIMIT {
-            return;
-        }
-        a.seal = Some(meta.into());
+        self.next = None;
+        self.ended = true;
         self.ended_ms = wall_ms;
+        let verified = self.anchor.as_ref().is_some_and(|a| {
+            a.seal.is_some()
+                && a.file.len == a.length as u64
+                && stdout.is_some_and(|f| {
+                    f.device == a.file.device && f.inode == a.file.inode && f.path == a.file.path
+                })
+                && rollout::checked_file(&a.file)
+                    .and_then(|f| f.metadata().ok())
+                    .map(Seal::from)
+                    == a.seal
+        });
+        if !confirmed || process.is_current() || !verified {
+            self.reject();
+        }
     }
 
     pub(super) fn read(
@@ -163,6 +236,9 @@ impl PiLog {
         round: &mut transcripts::ReadRound,
     ) -> Result<Content, TimelineStatus> {
         use TimelineStatus::{Replaced, Unavailable};
+        if !self.available() {
+            return Err(Unavailable);
+        }
         let a = self.anchor.as_ref().ok_or(Unavailable)?;
         let seal = a.seal.as_ref().ok_or(Unavailable)?;
         let input = rollout::checked_file(&a.file).ok_or(Replaced)?;
@@ -195,6 +271,27 @@ impl PiLog {
     }
 }
 
+fn settled(
+    input: &File,
+    length: u64,
+    path: &str,
+    round: &mut transcripts::ReadRound,
+) -> Option<bool> {
+    let n = length.min(256);
+    if round.limit(path) < n || round.full() {
+        return None;
+    }
+    let mut tail = [0u8; 256];
+    let bytes = &mut tail[..n as usize];
+    round.consume(path, n);
+    input.read_exact_at(bytes, length - n).ok()?;
+    let Some(lines) = bytes.strip_suffix(b"\n") else {
+        return Some(false);
+    };
+    let last = lines.rsplit(|b| *b == b'\n').next()?;
+    Some(serde_json::from_slice::<Value>(last).is_ok_and(|r| r["type"] == "agent_settled"))
+}
+
 fn bounded(
     file: File,
     path: &Path,
@@ -215,6 +312,35 @@ fn bounded(
 }
 
 impl Observer {
+    pub(in crate::state::subcalls) fn pi_deadline(&self) -> Option<Instant> {
+        self.calls
+            .iter()
+            .filter(|c| c.ended.is_none() && c.tracking.confirmed())
+            .filter_map(|c| c.pi_log.as_ref()?.deadline())
+            .min()
+    }
+
+    pub(in crate::state::subcalls) fn probe_pi(
+        &mut self,
+        now: Instant,
+        wall_ms: i64,
+        round: &mut transcripts::ReadRound,
+    ) {
+        for call in &mut self.calls {
+            if call.ended.is_none()
+                && call.tracking.confirmed()
+                && let Some(log) = &mut call.pi_log
+                && log.deadline().is_some_and(|t| t <= now)
+            {
+                if let Some(cwd) = call.details.cwd.as_deref() {
+                    log.probe(call.process, cwd, now, wall_ms, round);
+                } else {
+                    log.reject();
+                }
+            }
+        }
+    }
+
     pub(in crate::state::subcalls) fn reject_shared_outputs(&mut self, owned: &HashSet<Uuid>) {
         if !self.calls.iter().any(|c| c.pi_log.is_some()) {
             return;
@@ -235,7 +361,7 @@ impl Observer {
             }
         }
         for call in &mut self.calls {
-            let Some(log) = &call.pi_log else {
+            let Some(log) = &mut call.pi_log else {
                 continue;
             };
             let shared = call
@@ -246,11 +372,15 @@ impl Observer {
                 owned.contains(&a.session)
                     || (call.ended.is_none() && sessions.get(&a.session).copied().unwrap_or(0) > 1)
                     || call.stdout.as_ref().is_none_or(|f| {
-                        f.inode != a.file.inode || f.device != a.file.device || f.len < a.file.len
+                        f.inode != a.file.inode
+                            || f.device != a.file.device
+                            || f.path != a.file.path
                     })
             });
-            if shared || conflict || (call.ended.is_none() && !self.extra.is_empty()) {
-                call.pi_log = None;
+            if !log.blocked
+                && (shared || conflict || (call.ended.is_none() && !self.extra.is_empty()))
+            {
+                log.reject();
                 if let Some(reader) = self.timeline.as_mut().filter(|r| r.id == call.id) {
                     reader.due = Some(Instant::now());
                 }
@@ -261,9 +391,9 @@ impl Observer {
 
 // A resumed session header may be old. Only the current user's completed
 // message in the observed write prefix can anchor this invocation.
-fn live_header(bytes: &[u8], cwd: &Path, start: i64, now: i64) -> Option<Uuid> {
+fn live_header(bytes: &[u8], cwd: &Path, start: i64, now: i64, deadline: Instant) -> Option<Uuid> {
     let mut rows = bytes.split_inclusive(|b| *b == b'\n').map(|line| {
-        line.ends_with(b"\n")
+        (Instant::now() < deadline && line.ends_with(b"\n"))
             .then(|| serde_json::from_slice::<Value>(line).ok())
             .flatten()
     });
@@ -332,17 +462,17 @@ fn completed(bytes: &[u8], start: i64, end: i64, deadline: Instant) -> Option<Co
     if !settled {
         return None;
     }
-    public_messages(&messages, start, end)
+    public_messages(&messages, start, end, deadline)
 }
 
-fn public_messages(messages: &[Value], start: i64, end: i64) -> Option<Content> {
+fn public_messages(messages: &[Value], start: i64, end: i64, deadline: Instant) -> Option<Content> {
     let mut result = Content::default();
     let mut total = Some(0u64);
     let mut tools = HashMap::new();
     let mut replies = HashSet::new();
     let mut final_reply = false;
     for m in messages {
-        if final_reply {
+        if final_reply || Instant::now() >= deadline {
             return None;
         }
         let role = m["role"].as_str()?;
