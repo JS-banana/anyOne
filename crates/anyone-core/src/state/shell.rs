@@ -146,6 +146,31 @@ impl Shell {
 }
 
 impl State {
+    // A one-shot doesn't report status. Open a short observation window
+    // even when the previous TUI disappeared without a clear report.
+    pub(super) fn shell_submitted(&mut self, core: u64) {
+        let Some(s) = self.sessions.iter_mut().find(|s| s.core_id == Some(core)) else {
+            return;
+        };
+        let Some(root) = s.shell_root() else {
+            return;
+        };
+        if s.shell.binding != Some(core) {
+            s.shell = Shell {
+                binding: Some(core),
+                ..Shell::default()
+            };
+        }
+        let now = Instant::now();
+        if s.shell.recheck(root, now) {
+            self.push.pending = true;
+            self.subcalls.request_scan();
+        }
+        if s.shell.active.is_none() {
+            s.shell.launch = Some((now, 0));
+        }
+    }
+
     pub(super) fn observe_shell(&mut self, index: usize, summary: &Summary) {
         let s = &mut self.sessions[index];
         if s.row.agent_kind != "shell" {
@@ -167,19 +192,6 @@ impl State {
         };
         s.shell.binding = s.core_id;
         let now = Instant::now();
-        // exec/-p doesn't report status. A submission opens a bounded window
-        // for the existing one-shot scanner, including background jobs.
-        if summary.submitted {
-            // The previous TUI may have exited without clear immediately
-            // before a new command at the same shell prompt.
-            if s.shell.recheck(root, now) {
-                self.push.pending = true;
-                self.subcalls.request_scan();
-            }
-        }
-        if summary.submitted && s.shell.active.is_none() {
-            s.shell.launch = Some((now, 0));
-        }
         let Some(at) = summary.program_report_at else {
             return;
         };

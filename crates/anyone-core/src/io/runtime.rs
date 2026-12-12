@@ -122,7 +122,6 @@ pub struct Summary {
     pub(crate) status_changes: Vec<StatusChange>,
     pub(crate) seen_program_status: bool,
     pub(crate) program_report_at: Option<Instant>,
-    pub(crate) submitted: bool,
     pub(crate) notifications: Vec<TerminalNotification>,
     pub title: String,
     pub bells: u32,
@@ -175,6 +174,7 @@ pub(crate) enum RemoteEvent {
     AttachResult(u64, Result<u64, AttachFailure>),
     CloseUnknown(Uuid, u64),
     ReplayProgress(u64, Instant),
+    InputSubmitted(u64),
     ActivityDelivered(Instant),
 }
 

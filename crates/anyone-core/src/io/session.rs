@@ -94,6 +94,7 @@ pub(super) struct Session {
     pub(super) summary: Summary,
     last_status_change: Option<ProgramStatus>,
     pub(super) last_summary: Option<Instant>,
+    last_submit_hint: Option<Instant>,
     summary_pending: bool,
     final_sent: bool,
     restore_pending: Option<RestoreCheck>,
@@ -132,6 +133,7 @@ impl Session {
             summary: Summary::default(),
             last_status_change: None,
             last_summary: None,
+            last_submit_hint: None,
             summary_pending: false,
             final_sent: false,
             restore_pending: None,
@@ -217,9 +219,15 @@ impl Session {
         self.summary.replay_baseline = false;
     }
 
-    pub(super) fn submitted(&mut self) {
-        self.summary.submitted = true;
-        self.summary_pending = true;
+    pub(super) fn take_submit_hint(&mut self, now: Instant) -> bool {
+        if self
+            .last_submit_hint
+            .is_some_and(|last| now.duration_since(last) < SUMMARY_INTERVAL)
+        {
+            return false;
+        }
+        self.last_submit_hint = Some(now);
+        true
     }
 
     pub(super) fn user_input(&mut self) {
@@ -574,7 +582,6 @@ impl Session {
         self.summary.bells = 0;
         self.summary.status_changes.clear();
         self.summary.program_report_at = None;
-        self.summary.submitted = false;
         self.summary.replay_saw_idle = false;
         self.summary.clipboard = None;
         self.summary.notifications.clear();

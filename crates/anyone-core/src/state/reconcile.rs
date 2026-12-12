@@ -219,6 +219,7 @@ impl State {
             io::RemoteEvent::AttachResult(ticket, result) => self.attach_result(ticket, result),
             io::RemoteEvent::CloseUnknown(uuid, ticket) => self.close_unknown(uuid, ticket),
             io::RemoteEvent::ReplayProgress(id, at) => self.replay_progress(id, at),
+            io::RemoteEvent::InputSubmitted(id) => self.shell_submitted(id),
             io::RemoteEvent::ActivityDelivered(at) => self.trim_foreground(at),
         }
     }
