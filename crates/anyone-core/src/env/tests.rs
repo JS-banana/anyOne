@@ -27,6 +27,33 @@ fn rejects_overrides_of_the_daily_home_including_ancestor_aliases() {
 }
 
 #[test]
+fn recognizes_apfs_firmlinks_before_and_after_creating_the_home() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let user = temp.path().canonicalize().unwrap();
+    let data = Path::new("/System/Volumes/Data").join(user.strip_prefix("/").unwrap());
+    if !data.exists() {
+        return; // Hosts without an APFS Data volume.
+    }
+    assert_eq!(directory_id(&data), directory_id(&user));
+    let alias = data.join(".anyone");
+    assert_eq!(
+        resolve_home(&user, Some(alias.clone())),
+        Err(Error::HomeConflict)
+    );
+    fs::create_dir(user.join(".anyone")).unwrap();
+    assert_eq!(resolve_home(&user, Some(alias)), Err(Error::HomeConflict));
+}
+
+#[test]
+fn relative_override_uses_the_current_directory_as_parent() {
+    let current = env::current_dir().unwrap();
+    assert_eq!(
+        resolve_home(&current, Some(".anyone".into())),
+        Err(Error::HomeConflict)
+    );
+}
+
+#[test]
 fn parses_only_marked_nul_records() {
     assert_eq!(parse(b"banner\0PATH=ignored\0"), Err(Error::NoMarker));
     let output = b"banner\nPATH=ignored\0junk\0anyOne-env-v1\0VALUE=a\nb=c\0EMPTY=\0RAW=\xff\0";

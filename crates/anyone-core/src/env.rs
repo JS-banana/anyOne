@@ -299,38 +299,35 @@ fn resolve_home(user: &Path, custom: Option<PathBuf>) -> Result<PathBuf, Error> 
     let Some(path) = custom else {
         return Ok(default);
     };
-    if path == default {
+    // On macOS a firmlink can give the same directory two different realpaths.
+    // Compare directory identities. For a new home, compare its parent before
+    // creating anything. absolute() also gives ".anyone" a nonempty parent.
+    let path = std::path::absolute(path).map_err(|_| Error::MissingHome)?;
+    let conflict = if let Some(id) = directory_id(&path)? {
+        directory_id(&default)? == Some(id)
+    } else {
+        if path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(Error::MissingHome);
+        }
+        path.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".anyone"))
+            && directory_id(path.parent().ok_or(Error::MissingHome)?)? == directory_id(user)?
+    };
+    if conflict {
         return Err(Error::HomeConflict);
     }
-
-    // An explicit override must never put a test badge on the daily workspace.
-    // Check ancestor aliases without following a final symlink on behalf of
-    // prepare_home, which must still reject such a directory.
-    let resolved = match path.canonicalize() {
-        Ok(existing) => existing,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if path
-                .components()
-                .any(|part| part == std::path::Component::ParentDir)
-            {
-                return Err(Error::MissingHome);
-            }
-            path.clone()
-        }
-        Err(_) => return Err(Error::MissingHome),
-    };
-    if resolved
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case(".anyone"))
-    {
-        let parent = resolved.parent().ok_or(Error::MissingHome)?;
-        if let Ok(parent) = parent.canonicalize()
-            && parent == user.canonicalize().map_err(|_| Error::MissingHome)?
-        {
-            return Err(Error::HomeConflict);
-        }
-    }
     Ok(path)
+}
+
+fn directory_id(path: &Path) -> Result<Option<(u64, u64)>, Error> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(Some((meta.dev(), meta.ino()))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        _ => Err(Error::MissingHome),
+    }
 }
 
 fn is_private_dir(home: &Path) -> bool {
