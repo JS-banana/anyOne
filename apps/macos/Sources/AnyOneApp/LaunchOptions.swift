@@ -20,7 +20,7 @@ struct LaunchOptions {
     用法：
       anyOne [--startup-report <path>]
       anyOne --snapshot-ui --out <png> [--size <width>x<height>]
-      anyOne --render-fixture <bytes> --cols <n> --rows <n> --out <png> [--scale <n>]
+      anyOne --render-fixture <bytes> --cols <n> --rows <n> --out <png> [--scale <n>] [--font-size <pt>]
       anyOne --run [--cwd <绝对路径>] <绝对程序路径> [参数…]
       anyOne --sessions
       anyOne --attach <uuid>
@@ -82,24 +82,37 @@ struct LaunchOptions {
       }
       mode = .attach(uuid.uuidString.lowercased())
     case "--render-fixture":
-      guard args.count == 8 || args.count == 10, !args[1].isEmpty, !args[7].isEmpty,
+      guard [8, 10, 12].contains(args.count), !args[1].isEmpty, !args[7].isEmpty,
         args[2] == "--cols", let cols = UInt16(args[3]), cols > 0,
         args[4] == "--rows", let rows = UInt16(args[5]), rows > 0, args[6] == "--out"
       else {
         throw InvalidArguments(reason: "--render-fixture 需要输入路径、正数 --cols 和 --rows，以及 --out <png>")
       }
-      var scale = 2.0
-      if args.count == 10 {
-        guard args[8] == "--scale", let value = Double(args[9]), (1...4).contains(value) else {
-          throw InvalidArguments(reason: "--scale 必须是 1 至 4 的数值")
+      var scale: Double?
+      var fontSize: TerminalFontSize?
+      for index in stride(from: 8, to: args.count, by: 2) {
+        let raw = args[index + 1]
+        switch args[index] {
+        case "--scale" where scale == nil:
+          guard let value = Double(raw), (1...4).contains(value) else {
+            throw InvalidArguments(reason: "--scale 必须是 1 至 4 的数值")
+          }
+          scale = value
+        case "--font-size" where fontSize == nil:
+          guard let value = Int(raw), TerminalFontSize.range.contains(value) else {
+            throw InvalidArguments(reason: "--font-size 必须是 9 至 32 的整数")
+          }
+          fontSize = TerminalFontSize(value)
+        default:
+          throw InvalidArguments(reason: "无效或重复的渲染选项")
         }
-        scale = value
       }
       mode = .fixture(
         TerminalFixture(
           source: URL(filePath: args[1], directoryHint: .notDirectory),
           output: URL(filePath: args[7], directoryHint: .notDirectory),
-          grid: TerminalGrid(cols: cols, rows: rows), scale: scale))
+          grid: TerminalGrid(cols: cols, rows: rows), scale: scale ?? 2,
+          fontSize: fontSize ?? .standard))
     case let argument?:
       throw InvalidArguments(reason: "无法识别的参数：\(argument)")
     }
