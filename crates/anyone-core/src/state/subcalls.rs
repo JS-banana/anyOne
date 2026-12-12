@@ -33,6 +33,7 @@ const MAX_DEPTH: usize = 64;
 #[derive(Clone, Debug)]
 pub struct SubcallSnapshot {
     pub id: u64,
+    pub parent_id: Option<u64>,
     pub session: Uuid,
     pub pid: i32,
     pub agent_kind: AgentKind,
@@ -95,6 +96,7 @@ impl Default for Retention {
 
 struct Call {
     id: u64,
+    parent_id: Option<u64>,
     session: Uuid,
     process: Fingerprint,
     details: Details,
@@ -124,6 +126,7 @@ impl Call {
     ) -> Self {
         Self {
             id,
+            parent_id: None,
             session,
             process,
             details,
@@ -140,6 +143,16 @@ impl Call {
             last_growth: now,
             logs: WarningLogs::default(),
             warning: SubcallWarning::None,
+        }
+    }
+
+    // Ancestors are fingerprints verified at discovery, nearest first. A
+    // wrapper may only become identifiable in a later scan. After a match,
+    // only a closer call can refine the edge, even after exit or eviction.
+    fn observe_parent(&mut self, process: Fingerprint, id: Option<u64>) {
+        if let Some(index) = self.tracking.ancestors.iter().position(|&p| p == process) {
+            self.tracking.ancestors.truncate(index);
+            self.parent_id = id;
         }
     }
 
@@ -319,6 +332,7 @@ impl Call {
         let path = |stream| self.path(stream).map(|p| p.to_string_lossy().into_owned());
         SubcallSnapshot {
             id: self.id,
+            parent_id: self.parent_id,
             session: self.session,
             pid: self.process.pid,
             agent_kind: self.details.agent,
@@ -347,7 +361,6 @@ impl Call {
 pub(super) struct Observer {
     calls: Vec<Call>,
     extra: HashMap<Fingerprint, Extra>,
-    suppressed: HashSet<Fingerprint>,
     next_id: u64,
     next_probe: usize,
     retention: Retention,
@@ -523,24 +536,19 @@ impl Observer {
         now: Instant,
         wall_ms: i64,
     ) -> bool {
-        // Nested records stay suppressed on reparenting. Confirmed exits can
-        // be pruned whenever there is already a process-table scan due.
-        self.suppressed
-            .retain(|&process| table.liveness(process) != Liveness::Ended);
         let mut changed = false;
         let mut visited = HashSet::new();
         let known = self
             .extra
-            .keys()
-            .copied()
-            .chain(self.suppressed.iter().copied())
+            .iter()
+            .map(|(&p, c)| (p, c.session))
             .chain(
                 self.calls
                     .iter()
                     .filter(|c| c.ended.is_none())
-                    .map(|c| c.process),
+                    .map(|c| (c.process, c.session)),
             )
-            .collect::<HashSet<_>>();
+            .collect::<HashMap<_, _>>();
         let root_ids = roots.values().flatten().copied().collect::<HashSet<_>>();
         let mut stack = Vec::new();
         for (&uuid, &fingerprint) in roots {
@@ -568,23 +576,31 @@ impl Observer {
                     || child.started_at < parent.started_at
                     || root_ids.contains(&child)
                     || !visited.insert(pid)
-                    || known.contains(&child)
-                    || self.suppressed.contains(&child)
                 {
                     continue;
                 }
-                match read(pid, Source::Descendant(uuid)) {
-                    Ok(Some((_, candidate))) => {
-                        if let Some(ancestors) =
-                            table.verified_ancestry(child, root, MAX_DEPTH, Process::read)
-                        {
-                            changed |= self.remove_nested(table, child);
+                // Already sampled calls are still traversal points. Keep the
+                // original session root for the full ancestry recheck.
+                if let Some(owner) = known.get(&child) {
+                    if *owner != uuid {
+                        continue;
+                    }
+                } else {
+                    match read(pid, Source::Descendant(uuid)) {
+                        Ok(Some((_, candidate))) => {
+                            let Some(ancestors) =
+                                table.verified_ancestry(child, root, MAX_DEPTH, Process::read)
+                            else {
+                                continue;
+                            };
                             changed |= self.insert(uuid, child, candidate, ancestors, now, wall_ms);
                         }
+                        Ok(None) => (),
+                        Err(_) => continue,
                     }
-                    Ok(None) if depth + 1 < MAX_DEPTH => stack.push((uuid, root, child, depth + 1)),
-                    // An unreadable ancestor may itself be a one-shot call.
-                    _ => (),
+                }
+                if depth + 1 < MAX_DEPTH {
+                    stack.push((uuid, root, child, depth + 1));
                 }
             }
         }
@@ -596,49 +612,20 @@ impl Observer {
                 process.orphan_candidate
                     && !process.traced
                     && !root_ids.contains(&process.fingerprint)
-                    && !known.contains(&process.fingerprint)
+                    && !known.contains_key(&process.fingerprint)
                     && !visited.contains(&pid)
             });
             for pid in candidates.take(MAX_ORPHANS) {
                 let child = table.processes[&pid].fingerprint;
-                if !self.suppressed.contains(&child)
-                    && let Ok(Some((uuid, candidate))) = read(pid, Source::Orphan(&sessions))
+                if let Ok(Some((uuid, candidate))) = read(pid, Source::Orphan(&sessions))
                     && Process::read(pid)
                         .is_some_and(|p| p.fingerprint == child && p.orphan_candidate)
                 {
-                    changed |= self.remove_nested(table, child);
                     changed |= self.insert(uuid, child, candidate, Vec::new(), now, wall_ms);
                 }
             }
         }
         changed
-    }
-
-    fn remove_nested(&mut self, table: &ProcessTable, outer: Fingerprint) -> bool {
-        let nested = |inner, tracking: &Tracking| {
-            inner != outer
-                && (tracking.ancestors.contains(&outer)
-                    || table
-                        .verified_ancestry(inner, outer, MAX_DEPTH, |pid| {
-                            table.processes.get(&pid).copied()
-                        })
-                        .is_some()
-                        && table
-                            .verified_ancestry(inner, outer, MAX_DEPTH, Process::read)
-                            .is_some())
-        };
-        let before = self.calls.len() + self.extra.len();
-        let suppressed = &mut self.suppressed;
-        let mut keep = |process, tracking: &Tracking| {
-            if nested(process, tracking) {
-                suppressed.insert(process);
-                return false;
-            }
-            true
-        };
-        self.calls.retain(|c| keep(c.process, &c.tracking));
-        self.extra.retain(|&process, c| keep(process, &c.tracking));
-        before != self.calls.len() + self.extra.len()
     }
 
     fn insert(
@@ -661,6 +648,9 @@ impl Observer {
             if let Some((index, _)) = oldest {
                 self.calls.remove(index);
             } else if self.extra.len() < MAX_VISITED {
+                for child in self.calls.iter_mut().filter(|c| c.session == session) {
+                    child.observe_parent(process, None);
+                }
                 self.extra.insert(process, Extra { session, tracking });
                 return true;
             } else {
@@ -674,6 +664,21 @@ impl Observer {
             rollout,
         } = candidate;
         let mut call = Call::new(self.next_id, session, process, details, tracking, now);
+        for existing in self.calls.iter_mut().filter(|c| c.session == session) {
+            call.observe_parent(existing.process, Some(existing.id));
+            existing.observe_parent(process, Some(call.id));
+        }
+        // An overflow parent has no visible row. Do not skip it and draw
+        // a direct edge to one of its ancestors.
+        if let Some(parent) = call
+            .tracking
+            .ancestors
+            .iter()
+            .copied()
+            .find(|fp| self.extra.get(fp).is_some_and(|c| c.session == session))
+        {
+            call.observe_parent(parent, None);
+        }
         call.rollout = rollout::Link::new(rollout, now);
         call.sample(now, wall_ms, self.retention.idle, stdout);
         call.published_cpu.1 = call.cpu;
@@ -682,7 +687,15 @@ impl Observer {
     }
 
     pub(super) fn snapshots(&mut self, now: Instant) -> Vec<SubcallSnapshot> {
-        self.calls.iter_mut().map(|c| c.snapshot(now)).collect()
+        let retained = self.calls.iter().map(|c| c.id).collect::<HashSet<_>>();
+        self.calls
+            .iter_mut()
+            .map(|c| {
+                let mut snapshot = c.snapshot(now);
+                snapshot.parent_id = snapshot.parent_id.filter(|id| retained.contains(id));
+                snapshot
+            })
+            .collect()
     }
 
     pub(super) fn overflow(&self) -> HashMap<Uuid, usize> {

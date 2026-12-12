@@ -606,6 +606,10 @@ typedef struct {
    * Nonzero, stable for this workspace lifetime.
    */
   uint64_t id;
+  /**
+   * Closest verified parent call in this session. Zero for a top-level row.
+   */
+  uint64_t parent_id;
   AnyoneUuid session;
   int32_t pid;
   AnyoneText agent_kind;

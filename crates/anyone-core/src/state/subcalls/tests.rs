@@ -201,7 +201,109 @@ fn real_process_pipes_growth_log_exit_and_expiry() {
 }
 
 #[test]
-fn blocks_unreadable_ancestors_and_replaces_an_existing_inner_call() {
+fn repeated_scans_find_new_children_and_parallel_calls_at_the_closest_level() {
+    let temp = temp();
+    let dir = temp.path();
+    script(
+        dir,
+        "claude",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > parent.pid
+until [ -e start ]; do /bin/sleep .025; done
+./codex exec nested &
+./codex exec sibling &
+wait
+"#,
+    );
+    script(
+        dir,
+        "codex",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > "$2.pid"
+if [ "$2" = nested ]; then
+  READY=leaf.pid KEEP=leaf.keep ./agy -p fixture &
+  wait
+else
+  while [ -e leaf.keep ]; do /bin/sleep .025; done
+fi
+"#,
+    );
+    script(dir, "agy", FAKE);
+    fs::write(dir.join("leaf.keep"), b"").unwrap();
+    let root = Group::shell(dir, "./claude -p fixture & wait");
+    let parent = ready(dir, "parent.pid");
+    let session = uuid();
+    let roots = HashMap::from([(session, Some(root.root()))]);
+    let mut observer = Observer::default();
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    assert_eq!(observer.calls.len(), 1);
+    let first_id = observer.calls[0].id;
+    fs::write(dir.join("start"), b"").unwrap();
+    let nested = ready(dir, "nested.pid");
+    let sibling = ready(dir, "sibling.pid");
+    let leaf = ready(dir, "leaf.pid");
+    for _ in 0..3 {
+        observer.scan(&roots, Instant::now(), model::now().unwrap());
+        let rows = observer.snapshots(Instant::now());
+        assert_eq!(rows.len(), 4);
+        let find = |pid| rows.iter().find(|r| r.pid == pid).unwrap();
+        assert_eq!(find(parent).id, first_id);
+        assert!(find(parent).parent_id.is_none());
+        assert_eq!(find(nested).parent_id, Some(first_id));
+        assert_eq!(find(sibling).parent_id, Some(first_id));
+        assert_eq!(find(leaf).parent_id, Some(find(nested).id));
+        assert_ne!(find(nested).id, find(sibling).id);
+        assert!(observer.overflow().is_empty());
+    }
+}
+
+#[test]
+fn pid_reuse_or_a_different_owner_cannot_supply_the_missing_parent() {
+    let at = Instant::now();
+    let a = uuid();
+    let b = uuid();
+    let child = Fingerprint {
+        pid: -10,
+        started_at: 3000,
+    };
+    let parent = Fingerprint {
+        pid: -20,
+        started_at: 2000,
+    };
+    let grandparent = Fingerprint {
+        pid: -30,
+        started_at: 1000,
+    };
+    let mut observer = Observer::default();
+    let mut add = |session, process, ancestors| {
+        let candidate = Candidate {
+            rollout: None,
+            stdout: None,
+            details: Details {
+                agent: AgentKind::Codex,
+                model: None,
+                effort: None,
+                cwd: None,
+                output: None,
+            },
+        };
+        assert!(observer.insert(session, process, candidate, ancestors, at, 5));
+    };
+    add(a, child, vec![parent, grandparent]);
+    add(b, parent, vec![]);
+    add(
+        a,
+        Fingerprint {
+            started_at: 4000,
+            ..parent
+        },
+        vec![],
+    );
+    assert!(observer.snapshots(at).iter().all(|c| c.parent_id.is_none()));
+}
+
+#[test]
+fn blocks_unreadable_ancestors_and_links_late_parents_without_losing_the_follow() {
     let temp = temp();
     let dir = temp.path();
     script(
@@ -267,7 +369,7 @@ fn blocks_unreadable_ancestors_and_replaces_an_existing_inner_call() {
     assert!(observer.calls.is_empty());
 
     // The outer PID may previously have had nonmatching argv (e.g. before
-    // exec). When it becomes a call, remove the previously observed inner PID.
+    // exec). Discovering its role later must preserve the original child ID.
     assert!(observer.discover(
         &table,
         &roots,
@@ -286,11 +388,13 @@ fn blocks_unreadable_ancestors_and_replaces_an_existing_inner_call() {
     observer
         .follow(Some((observer.calls[0].id, SubcallStream::Stdout)), now)
         .unwrap();
-    assert!(observer.scan(&roots, now, wall));
-    assert_eq!(observer.calls.len(), 1);
-    assert_eq!(observer.calls[0].process.pid, outer);
-    assert!(observer.following.is_none());
     let id = observer.calls[0].id;
+    assert!(observer.scan(&roots, now, wall));
+    assert_eq!(observer.calls.len(), 2);
+    assert_eq!(observer.calls[1].process.pid, outer);
+    let parent = observer.calls[1].id;
+    assert_eq!(observer.calls[0].parent_id, Some(parent));
+    assert_eq!(observer.following.as_ref().unwrap().id, id);
 
     fs::write(dir.join("release-root"), b"").unwrap();
     assert!(root.0.wait().unwrap().success());
@@ -306,9 +410,10 @@ fn blocks_unreadable_ancestors_and_replaces_an_existing_inner_call() {
         Instant::now(),
         model::now().unwrap(),
     );
-    assert_eq!(observer.calls.len(), 1);
+    assert_eq!(observer.calls.len(), 2);
     assert_eq!(observer.calls[0].session, session);
     assert_eq!(observer.calls[0].id, id);
+    assert_eq!(observer.calls[0].parent_id, Some(parent));
     assert!(observer.calls[0].ended.is_none());
 }
 
@@ -1233,7 +1338,7 @@ until [ -e finish ]; do /bin/sleep .01; done
 }
 
 #[test]
-fn suppressed_inner_call_stays_hidden_after_launchd_adoption() {
+fn linked_inner_call_survives_launchd_adoption_without_a_duplicate() {
     let temp = temp();
     let dir = temp.path();
     native_codex(dir);
@@ -1288,28 +1393,50 @@ until [ -e release-inner ]; do /bin/sleep .025; done
     assert_eq!(observer.calls[0].process, inner_process);
 
     assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
-    assert_eq!(observer.calls.len(), 1);
-    assert_eq!(observer.calls[0].process.pid, outer);
-    assert_eq!(observer.calls[0].details.agent, AgentKind::Claude);
-    assert!(observer.suppressed.contains(&inner_process));
+    assert_eq!(observer.calls.len(), 2);
+    let parent = observer.calls[1].id;
+    let child = observer.calls[0].id;
+    assert_eq!(observer.calls[1].process.pid, outer);
+    assert_eq!(observer.calls[1].details.agent, AgentKind::Claude);
+    assert_eq!(observer.calls[0].parent_id, Some(parent));
 
     fs::write(dir.join("release-inner"), b"").unwrap();
     eventually(|| Process::read(inner).is_some_and(|p| p.parent == 1 && p.orphan_candidate));
-    // This orphan really does carry the marker and would be admitted again
-    // without its suppression record.
+    // A second discovery through the inherited marker must not duplicate it.
     assert!(matches!(
         args.read(inner, Source::Orphan(&HashSet::from([session]))),
         Ok(Some((owner, _))) if owner == session
     ));
     observer.scan(&roots, Instant::now(), model::now().unwrap());
-    assert_eq!(observer.calls.len(), 1);
-    assert_eq!(observer.calls[0].process.pid, outer);
+    assert_eq!(observer.calls.len(), 2);
+    assert_eq!(observer.calls[0].id, child);
+    assert_eq!(observer.calls[0].parent_id, Some(parent));
     assert!(observer.calls[0].ended.is_none());
     assert!(observer.overflow().is_empty());
-    assert!(observer.suppressed.contains(&inner_process));
+
+    // A fresh observer cannot reconstruct the missing edge from the marker.
+    let mut reconnected = Observer::default();
+    reconnected.scan(&roots, Instant::now(), model::now().unwrap());
+    assert_eq!(reconnected.calls.len(), 2);
+    assert!(reconnected.calls.iter().all(|c| c.parent_id.is_none()));
+    assert!(reconnected.calls.iter().any(|c| c.process == inner_process));
+
+    fs::write(dir.join("finish-outer"), b"").unwrap();
+    eventually(|| start_time(outer).unwrap().is_none());
+    let ended = Instant::now();
+    observer.scan(&roots, ended, model::now().unwrap());
+    let retained = observer.snapshots(ended);
+    assert_eq!(retained.len(), 2);
+    assert_eq!(retained[0].parent_id, Some(parent));
+    assert_ne!(retained[1].ended_at_ms, 0);
+    assert!(observer.prune(ended + observer.retention.ended));
+    let remaining = observer.snapshots(ended);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, child);
+    assert!(remaining[0].parent_id.is_none());
 
     fs::remove_file(dir.join("orphan.keep")).unwrap();
     eventually(|| start_time(inner).unwrap().is_none());
     observer.scan(&roots, Instant::now(), model::now().unwrap());
-    assert!(!observer.suppressed.contains(&inner_process));
+    assert!(observer.calls[0].ended.is_some());
 }
