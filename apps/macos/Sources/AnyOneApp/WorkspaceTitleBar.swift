@@ -3,6 +3,7 @@ import SwiftUI
 struct WorkspaceTitleBar: View {
   typealias Detail = WorkspaceTitleBarContent.Detail
   typealias Quota = WorkspaceTitleBarContent.Quota
+  var instance: WorkspaceInstance = .standard
   var content = WorkspaceTitleBarContent()
   var onDetailChange: (Detail) -> Void = { _ in }
 
@@ -13,12 +14,19 @@ struct WorkspaceTitleBar: View {
   private let tokenColor = Color(red: 0.98, green: 0.77, blue: 0.60)
   private let speedColor = Color(red: 0.52, green: 0.86, blue: 0.88)
 
+  private let controlsWidth: CGFloat = 116
+  private let markerWidth: CGFloat = 108
+  private var projectLeading: CGFloat {
+    controlsWidth + (instance.marker == nil ? 0 : markerWidth + 8)
+  }
+
   var body: some View {
     GeometryReader { geometry in
       let width = geometry.size.width
       let systemReserve =
         WorkspaceSystemMetricsView.width + WorkspaceHistoryPopover.buttonWidth + 32
-      let reserve = min(width / 2, max(systemReserve, min(210, width * 0.25)))
+      let reserve = min(
+        width / 2, max(systemReserve, projectLeading + 8, min(210, width * 0.25)))
       ViewThatFits(in: .horizontal) {
         row(.full, sideReserve: reserve)
         row(.compact, sideReserve: reserve)
@@ -26,15 +34,33 @@ struct WorkspaceTitleBar: View {
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+    .overlay(alignment: .leading) {
+      if let marker = instance.marker {
+        Text(marker)
+          .font(.system(size: 11, weight: .bold).monospacedDigit())
+          .foregroundStyle(Color(red: 1, green: 0.79, blue: 0.41))
+          .lineLimit(1)
+          .frame(width: markerWidth, height: 23)
+          .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+          .padding(.leading, controlsWidth)
+      }
+    }
     .overlay(alignment: .bottom) {
       Rectangle().fill(.white.opacity(0.08)).frame(height: 1)
     }
   }
 
   private func row(_ detail: Detail, sideReserve: CGFloat) -> some View {
-    TitleRowLayout(sideReserve: sideReserve) {
+    TitleRowLayout(sideReserve: sideReserve, projectLeading: projectLeading) {
       projectName
-      projectBranch
+      if instance == .standard {
+        projectBranch
+      } else {
+        ViewThatFits(in: .horizontal) {
+          projectBranch
+          Color.clear.frame(width: 0, height: 0)
+        }
+      }
       if let session = content.session {
         capsule(session, detail: detail)
       } else {
@@ -191,6 +217,7 @@ struct WorkspaceTitleBar: View {
 // its left, and the fixed-width system view has a clear area on its right.
 private struct TitleRowLayout: Layout {
   let sideReserve: CGFloat
+  let projectLeading: CGFloat
 
   func sizeThatFits(
     proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
@@ -207,7 +234,7 @@ private struct TitleRowLayout: Layout {
       at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center,
       proposal: ProposedViewSize(width: centerWidth, height: bounds.height))
 
-    let left = bounds.minX + 116
+    let left = bounds.minX + projectLeading
     let gap: CGFloat = 6
     let available = max(0, bounds.midX - centerWidth / 2 - 8 - left)
     let branchWidth = min(idealWidth(subviews[1]), 120, available * 0.55)

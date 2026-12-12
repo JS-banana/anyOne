@@ -47,13 +47,14 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private var drainTimeout: Task<Void, Never>?
   private var adding = false
 
-  init(submit: Submit? = nil) {
+  init(instance: WorkspaceInstance = .standard, submit: Submit? = nil) {
     self.submit = submit
     window = WorkspaceWindow(
       contentRect: NSRect(x: 0, y: 0, width: 720, height: 532),
       styleMask: [.titled, .closable], backing: .buffered, defer: false)
     super.init()
-    window.title = "设置"
+    window.instance = instance
+    window.title = instance.title("设置")
     window.appearance = NSAppearance(named: .darkAqua)
     window.isReleasedWhenClosed = false
     window.delegate = self
@@ -296,7 +297,8 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1)
       .cgColor
 
-    let listTitle = Self.label("启动预设", size: 13, weight: .semibold)
+    let listTitle = Self.label(window.instance.title("启动预设"), size: 13, weight: .semibold)
+    if window.instance.marker != nil { listTitle.textColor = .systemOrange }
     let listBackground = NSView()
     listBackground.wantsLayer = true
     listBackground.layer?.backgroundColor =
@@ -618,7 +620,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     window.makeFirstResponder(nil)
     let alert = NSAlert()
     alert.alertStyle = .warning
-    alert.messageText = "删除预设「\(selection.name)」？"
+    alert.messageText = window.instance.title("删除预设「\(selection.name)」？")
     alert.informativeText = "已有会话不受影响。"
     alert.addButton(withTitle: "取消")
     alert.addButton(withTitle: "删除").hasDestructiveAction = true

@@ -283,10 +283,14 @@ impl Detection {
     }
 }
 
-pub(super) fn home() -> Result<PathBuf, Error> {
+pub(super) fn custom_home() -> Option<PathBuf> {
     env::var_os("ANYONE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+}
+
+pub(super) fn home() -> Result<PathBuf, Error> {
+    custom_home()
         .or_else(|| env::home_dir().map(|home| home.join(".anyone")))
         .ok_or(Error::MissingHome)
 }

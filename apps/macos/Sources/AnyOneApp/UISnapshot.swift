@@ -127,9 +127,28 @@ struct UISnapshot: Sendable {
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let settings = try settingsPNG(error: false)
     let settingsError = try settingsPNG(error: true)
+    let isolated = WorkspaceInstance.isolated(12345)
+    let testWindow = MainWindow(size: NSSize(width: 720, height: size.height), instance: isolated)
+    testWindow.showSnapshot(
+      populated, selected: focused, collapsed: [], now: now,
+      preview: SnapshotTerminal(image: terminal))
+    testWindow.toggleSidebar(nil)
+    let testSettings = try settingsPNG(error: false, instance: isolated)
+    let alert = MainWindow.daemonRestartAlert(aliveSessions: 3, instance: isolated)
+    alert.window.appearance = testWindow.window.appearance
+    alert.layout()
+    guard let testPNG = testWindow.snapshotPNG(), let alertView = alert.window.contentView
+    else { throw Failure.window }
+    // The sheet's backdrop is normally composited by the window server.
+    alertView.wantsLayer = true
+    alertView.layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
+    guard let confirmation = Self.png(for: alertView) else { throw Failure.window }
     let written = await onUtility {
       do {
         try mainPNG.write(to: output, options: .atomic)
+        try testPNG.write(to: output(withSuffix: "isolated"), options: .atomic)
+        try testSettings.write(to: output(withSuffix: "isolated-settings"), options: .atomic)
+        try confirmation.write(to: output(withSuffix: "isolated-confirmation"), options: .atomic)
         try emptyPNG.write(to: output(withSuffix: "empty"), options: .atomic)
         try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
@@ -151,8 +170,10 @@ struct UISnapshot: Sendable {
     if !written { throw Failure.write }
   }
 
-  @MainActor private func settingsPNG(error: Bool) throws -> Data {
-    let settings = ProfileSettingsWindow()
+  @MainActor private func settingsPNG(
+    error: Bool, instance: WorkspaceInstance = .standard
+  ) throws -> Data {
+    let settings = ProfileSettingsWindow(instance: instance)
     let presets = AgentAppearance.kinds.enumerated().map { index, kind in
       WorkspaceSnapshot.Profile(
         id: Int64(index + 1), agentKind: kind, name: AgentAppearance.name(kind),

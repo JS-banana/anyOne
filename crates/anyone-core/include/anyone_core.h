@@ -979,6 +979,17 @@ typedef struct {
 const AnyoneRuntime *anyone_workspace_runtime(const AnyoneWorkspace *ws);
 
 /**
+ * True for an explicit, nonempty ANYONE_HOME. No file or process queries.
+ */
+bool anyone_uses_custom_home(void);
+
+/**
+ * After AnyoneAlreadyRunning, check a candidate's open files against the
+ * instance lock. Blocking; call on a background thread.
+ */
+bool anyone_has_open_app_lock(int32_t pid);
+
+/**
  * Opens a workspace and takes the single-instance lock. Blocking; do not
  * call on main. From a workspace callback returns AnyoneWouldBlock.
  * Empty home follows ANYONE_HOME/~/.anyone.
