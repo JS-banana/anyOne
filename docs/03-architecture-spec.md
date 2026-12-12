@@ -136,7 +136,7 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 - **复制**：⌘C 在后台队列用引擎的 formatter 流式导出选区文本，再回主线程写剪贴板；上限 32 MiB，超出时不复制并发出提示音；⌘A 全选（含历史）。「编辑」菜单的「拷贝」「全选」与快捷键走同一个 responder 动作。点击与排队中的复制保持顺序。
 - **其他**：窗口失焦时停止光标闪烁。
 
-**应用与 Agent 图标**（D-33）。[矢量图标](../apps/macos/Sources/AnyOneApp/Marks.xcassets)随 SwiftPM 资源打包。主标同时生成 Dock 与 Finder 用的 `.icns`。Agent 的图形在侧栏、顶栏、历史和预设中一致，保留名称与状态的辅助功能标签。欢迎页列出本机工具，路径过长时从中间截断，悬停可看全。已添加项目但未选会话时，在当前项目下提供预设菜单和新建终端入口，沿用 ⇧⌘N、⌘T 的行为。
+**应用与 Agent 图标**（D-33）。[矢量图标](../apps/macos/Sources/AnyOneApp/Marks.xcassets)随 SwiftPM 资源打包。主标同时生成 Dock 与 Finder 用的 `.icns`。Agent 的图形在侧栏、顶栏、历史和预设中一致，保留名称与状态的辅助功能标签。欢迎页列出本机工具，路径过长时从中间截断，悬停可看全。已添加项目但未选会话时，在当前项目下提供启动选择器和新建终端入口，沿用 ⇧⌘N、⌘T 的行为。
 
 **侧栏活动**（D-32、D-35）。主干从项目展开控件接到各会话，子调用从对应会话向下分支。有实际改动时才列文件数和非零增删量。顶部波形随运行亮起，待处理时为橙色，点按先轮转到待输入会话，否则轮转到正在工作的会话（含活跃子调用）。只响应主动点按，跳过休眠和已让出的会话。侧栏、项目和子调用的开合尊重系统的“减少动态效果”。
 
@@ -194,6 +194,8 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 | pi | `--model openai-codex/gpt-6.2-sol --thinking high` |
 
 **在 App 里编辑**（M4-a，05 D-27）：`⌘,` 打开设置窗口。字段的解析、校验、规范化和"将运行"预览都在核心（`profile` 模块，纯函数，经 C ABI 同步调用）；state 线程写库前再校验一次。额外参数按 POSIX 引号规则分词（不做变量展开），存为 JSON 字符串数组；预览与真实拉起共用同一段参数拼装（`agents::launch_args`）。拒绝三类额外参数：会破坏会话身份的（各家恢复、续接、分叉与会话 ID 参数，codex 的子命令名）；会把会话或转录放到核心找不到的位置的（远程或云端会话、pi 的 `--agent-dir`/`--session-dir`）；直接传密钥的（pi 的 `--api-key`，改用环境变量）。环境变量拒绝 `ANYONE_*`、`TERM`、`COLORTERM`、`TERM_PROGRAM`、`PI_CODING_AGENT_SESSION_DIR`；数据目录的覆盖（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`PI_CODING_AGENT_DIR`）保留，核心按子进程的实际环境解析数据目录。这些清单按各家 `--help` 集中在 `profile` 模块，**CLI 升级后随本节 §9 一起复核**。Agent 类型创建后不可改；每个类型有预设时恰好一个默认（删掉默认时同类排序最前的接任，迁移 010 补齐旧库缺默认的分组）。
+
+**按次选择**（D-36）。项目行 `+`、`⇧⌘N` 和子调用详情共用选择器，点启动或按回车后才创建。预设列表按图标和名称逐行显示，同类有多份才标默认项。模型可从本机预设和常用建议中选，也可手填。思考档位随工具变化。核心核对预设版本，在副本上校验并写入新会话快照，恢复沿用该快照。额外参数已显式指定同一选项时提示先移除冲突。选择器不写预设，`⌘N` 和 `⌘T` 保留快捷路径。
 
 **一键终端**（M5-a）用项目行的终端按钮或 `⌘T`。选中会话属于目标项目时沿用记录的工作目录，否则取项目根目录。没有项目时先选目录，按该目录打开，不追踪 shell 后续的 `cd`。核心在处理创建命令时只取当时默认的 `shell` 预设。缺失时由用户明确选择“重建并打开”，确认时已有默认终端预设就用它。全程不走 `⌘N` 的跨类型回退。
 
@@ -412,6 +414,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 - **2026-12-12 补测（M5-d）** 在隔离目录运行 `-p`，两家各含同目录四并发和同一文件三轮，配置哈希逐次一致。证据见本机 `.tmp/coord/m5-d-evidence/{pi,agy}-proof.json`。
   - **pi 1.9.0** 写入的 9 次均能沿 `parentId` 从回复回溯本轮输入。228 次采样未见转录 fd，启动后约 0.2 秒的采样只见进程标题 `pi`。另 2 次 `--no-session` 均无转录，其中 `--mode json` 仍在首条 `session` 事件给出 ID 和 cwd。
   - **agy 1.5.28** 的 7 次调用均在运行期间持有对应 `conversations/<id>.db`，首次观测为启动后 3.67～4.28 秒。4 次 JSON 结果与 1 次流式初始化中的 ID 均匹配。转录没有 cwd，续跑样本保留原前缀。按 `step_index` 核对 `USER_INPUT` 和 `PLANNER_RESPONSE`，7/7 匹配。输入只取 `USER_REQUEST`，排除同一条中的 `ADDITIONAL_METADATA`。
+- **2026-12-13 启动选项**。建议仅供快捷选择，不探测账号权限。Claude 2.1.345 用 [模型别名](https://code.claude.com/docs/en/model-config)。agy 1.5.30 依[公开的模型列表](https://antigravity.google/docs/cli/headless/)选 Neon、Carbon、Hydrogen 的具体档位 ID，不叠加第二个 `--effort`。pi 1.10.0 的 `--help` 和内置 openai-codex 目录仍有 `--thinking`、Sol 和 Astra。隔离复核见本机 `.tmp/coord/launch/`、`.tmp/coord/visual/agy-recheck.*`。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。
