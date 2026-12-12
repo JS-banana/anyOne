@@ -74,61 +74,36 @@
   - 测试不能读写真实的 `~/.anyone` 或任何 CLI 配置，运行态目录用 `ANYONE_HOME` 指向临时目录；
   - macOS 的 socket 路径上限是 104 字节，所以测试目录要短；
   - 实测 CLI 前后，要对 CLI 配置目录做哈希比对。
-- **Git**：遵循 Conventional Commits（`<type>(<scope>): <subject>`），原子化提交，严禁 `--no-verify`。`main` 只通过 GitHub PR 合入；推送、开 PR、合并都由主控执行（用户已于 2026-11-30 授权），开发 Agent 只在自己的 `wo/*` 分支上本地提交，**不推送**。
+- **Git**：遵循 Conventional Commits（`<type>(<scope>): <subject>`），原子化提交，严禁 `--no-verify`。`main` 只通过 GitHub PR 合入；推送、开 PR 与合并的权限见 §5。
 
 ---
 
-## 5. 多 Agent 协作分工（本仓库的研发流程）
+## 5. 研发分工与合入
 
-> 2026-12-11 起（用户决定）：codex、pi、agy 都可以用，**主力开发用 codex 和 pi 的 GPT 模型**（`gpt-6.2-sol`；两者是不同账号，改动路径不重叠的单可以各派一家并行）；审查仍走 codex `gpt-6.2-astra`，界面单可再请 agy Neon 对照原型图。此前：2026-11-30 至 12-04 开发走 pi、审查走 Neon、咨询走 Carbon；12-04 至 12-10 开发与审查都走 codex，pi 暂停、agy 无额度。当前的派活计划见 [04 §执行计划](docs/04-roadmap.md)。
+2026-12-12 起由 **Codex 主控兼开发**，负责规划、实现、验收、文档和合入。按 [04 执行计划](docs/04-roadmap.md) 串行推进已批准的切片。方案有疑问可咨询 Claude。产品决定、红线或 ADR 变更、超出批准范围的事项交给用户。
 
-| 角色 | 承担者 | 职责 |
-| :-- | :-- | :-- |
-| **主控** | Claude Code | 全局规划、方案定案、写派活单、验收（亲自跑验证命令、审阅 diff、看离屏渲染图）、维护文档和决策台账；亲自做 CLI 行为实测。**不直接写产品代码** |
-| **开发** | codex · `gpt-6.2-sol`；pi · `openai-codex/gpt-6.2-sol` | 按派活单实现代码和测试。思考档位默认 `high`；VT、IO、FFI、渲染、守护进程这类并发或性能敏感的切片用 `xhigh`；需要时改用 `gpt-6.2-astra` |
-| **审查** | codex · `gpt-6.2-astra`（只读沙盒）；界面可加 agy · `gemini-4-neon-high` | 独立代码审查，同时审交互、界面（对照原型图）、文案和键位；与开发用不同的模型 |
-| **方案讨论** | codex · `gpt-6.2-astra` | 出现架构分歧时，做独立评审或对抗式讨论 |
-| **界面实测** | codex computer use | 需要真实窗口的验证（前台、遮挡、切换 Space、界面操作）；屏幕解锁时才能用 |
+### 每个切片
 
-协作规则：
+1. 从最新 `main` 建独立工作树 `../anyOne-wt/<slice>`，分支 `wo/<slice>`。在里面开发、测试和提交，保留主检出及其他人的改动。
+2. 主控亲自执行 §4 验证、核对 diff 与 CLI 配置哈希。实测前后用主检出的 `.tmp/coord/cfghash.sh` 比对，清单包括 `~/.claude.json`。涉及界面还要对照原型看离屏图，在独立的 `ANYONE_HOME` 做前台检查。只操作截图中有标识的测试窗口。结束前核对 PID 和 `ANYONE_HOME`，守护进程用 `lsof -t "$ANYONE_HOME/run/anyoned.sock"` 定位。禁止按进程名或 bundle ID 操作实例。真实 CLI 只在已信任的测试目录运行，输入前看清提示，不代答信任、升级或登录。
+3. 用**不同于开发者的模型**（优先 `gpt-6.2-astra`）在被审 SHA 的 detached worktree 独立只读审查，最多两轮。界面改动同时审离屏图、原型、交互、文案和键位。返工续接原会话，主控复核修复。同步文档，合入最新 `main` 后重跑 `scripts/check.sh`。提交变化要重验受影响项，审查覆盖最终提交。
+4. 记录目标、范围、验收、审查结论与剩余风险，按下列授权提 PR。合入后删除远端分支、同步本地 `main`，核实工作树干净再清理。更新本机 `.tmp/handover/CODEX-PROGRESS.md` 后继续下一片。
 
-1. **派活单必须自包含**：写明目标、引用的规范章节、范围（允许改动的路径）、验收命令和禁止事项，不能假设对方读过主控的对话。模板见[调用手册 §8](docs/research/agent-cli-invocation-playbook.md)。
-2. **一单一个 worktree**：每张派活单都在独立的 worktree `../anyOne-wt/<wo>`（分支 `wo/<wo>`）里完成，主检出不让开发 Agent 碰。
-3. **开发 Agent 不在沙盒里跑**（codex 的 `workspace-write` 沙盒不允许写 `/tmp` 和 `TMPDIR`，而测试需要；pi 本来就没有沙盒），所以靠下面三层约束：
-   - 派活单写明禁止事项：不写 worktree 以外的位置（构建缓存和临时目录除外）、不推送、不碰任何 CLI 配置、不全局安装软件；
-   - 主控在每张单结束后核查：主检出是否干净，CLI 配置文件哈希是否不变，改动是否越出范围；
-   - pi 运行时加 `--no-extensions --no-skills`，避开用户安装的扩展；派活单开头注明"不得转派"。
-4. **派活前先冒烟**：先用一条最小命令确认账号和模型可用（手册 §3.3）。后台运行时关闭 stdin，以进程退出作为完成的依据；在日志里匹配 `usage limit`（手册 §9）。开发单默认**串行执行**；改动路径互不重叠的单（例如只改 `anyoned` 与只改 Swift）可以并行，各用自己的 worktree。
-5. **审查**：
-   - 审查者（astra）在被审 SHA 的 detached worktree 中做只读审查（`--sandbox read-only`），**最多 2 轮**；问题越来越边缘时，由主控按风险决定是否收敛；
-   - 涉及界面的改动，把离屏 PNG 和[原型图](docs/assets/ui-prototype-reference.jpeg)一起交给审查者。
-6. **咨询双盲进行**：
-   - 只给中立的事实包，不给主控的结论；
-   - 主控先封存自己的草案，再读咨询结果；
-   - 归因合成写进咨询记录（例如 [2026-11-30 咨询](docs/research/consults/2026-11-30-native-arch.md) §1）。
-7. **验收与合流**：
-   - 主控亲自执行 §4 的验证命令，并审阅关键 diff；不通过的项写成返工单，同一个开发会话继续处理（codex 用 `exec resume <thread_id>`）；
-   - 通过后，主控推送 `wo/<wo>` 并开 PR（`gh pr create`），正文写明目标、验证结果和审查结论；用 merge commit 合并（`gh pr merge --merge --delete-branch`），然后同步本地 `main`；
-   - 开发 Agent 只在自己的分支上做本地提交，**不推送、不开 PR**。
+### 主控授权（含文档）
 
-参考调用（用 `command` 跳过 shell 里同名的函数和 alias）：
+仅 Codex 主控可以推送自己的 `wo/*`、开 PR。**禁止直推 `main`，授权不下放**。只有以下条件全部成立，主控才能用 **merge commit** 自行合并。
 
-```bash
-# 派活统一用 agent-dispatch 的脚本：stdin 传派活单、结果与日志分开、按进程退出判完成、错误关键字与停滞告警
-# 派活单放主检出的 .dispatch/（已被忽略），结果写在单子旁边：<slug>.<agent>.{result.md,log,session,exit}
-RUN=~/.claude/skills/agent-dispatch/scripts/run-agent.sh
-WO=m4-a; WT=$PWD/../anyOne-wt/$WO; D=$PWD/.dispatch
+- 范围属于用户已批准的切片。
+- 本地验收完整，含离屏图和涉及界面时的隔离前台检查。
+- 已按上文完成另一模型的独立只读审查，无未解决的阻断问题。
+- PR 的 CI `check` 和 `commits` 均通过。
+- PR 最新提交的 SHA 与验收版本一致。
 
-# 开发（codex sol 或 pi sol）：一单一个 worktree
-git worktree add -b "wo/$WO" "$WT" main
-$RUN codex "$WT" "$D/$WO.md" gpt-6.2-sol xhigh --timeout 300
-$RUN pi "$WT" "$D/$WO.md" openai-codex/gpt-6.2-sol xhigh --timeout 300
-# 返工：续接同一个会话（脚本按上一轮的 .session 续接，要求同一工作目录）
-$RUN codex "$WT" "$D/$WO-r2.md" gpt-6.2-sol xhigh --continue "$D/$WO.md"
+任一项不满足，停在 PR 并通知用户。可先做不依赖它的切片。CLI 配置哈希变化或可能影响日常实例时立即停下并报告。
 
-# 审查（codex astra，只读沙盒）：在被审 SHA 的 detached worktree 里
-git worktree add --detach "/tmp/anyone-review-$WO" <sha>
-$RUN codex "/tmp/anyone-review-$WO" "$D/$WO-review.md" gpt-6.2-astra xhigh -- --sandbox read-only
-# 第二轮：在原审查 worktree 里 git checkout --detach <修复 sha>，续接审查会话；exec resume 不接受 --sandbox，改传 -c
-$RUN codex "/tmp/anyone-review-$WO" "$D/$WO-review-r2.md" gpt-6.2-astra xhigh --continue "$D/$WO-review.md" -- -c 'sandbox_mode="read-only"'
-```
+### 委派与咨询
+
+- 需要委派时，派活单写明目标、规范、允许路径、验收命令、禁止事项和不得转派（[模板 §8](docs/research/agent-cli-invocation-playbook.md)）。开发子代理只在指定工作树内本地提交，不写外部文件（构建缓存和临时目录除外），不碰 CLI 配置，不全局安装软件，不推送、开 PR 或合并。主控核对主检出、配置哈希和变更范围。
+- CLI 派活前先冒烟。派活单放主检出 `.dispatch/`，用 `~/.claude/skills/agent-dispatch/scripts/run-agent.sh` 从 stdin 传单，后台关闭 stdin，检查 `usage limit`，按进程退出判定完成。续接在同一工作目录加 `--continue <原单>`。
+- CLI 开发单沿用非沙盒方式（测试需写临时目录），可用 Codex 或 pi 的 `gpt-6.2-sol`（通常 high，并发或性能敏感用 xhigh），pi 加 `--no-extensions --no-skills`。Codex CLI 审查加 `--sandbox read-only`，续审用 `-c 'sandbox_mode="read-only"'`。界面可加 agy Neon 对照原型，前台检查用 Computer Use。
+- 双盲咨询只给中立事实包，主控先封存草案再读回复，归因写进咨询记录（[示例](docs/research/consults/2026-11-30-native-arch.md)）。
