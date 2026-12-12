@@ -558,6 +558,40 @@ extension PTYSessionTests {
     }
   }
 
+  @Test @MainActor func subcallPresetOpensFreshSessionInItsDirectoryOnlyAfterChoice() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let outcome = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let parent) = outcome else { throw WorkspaceTestError.unexpectedOutcome }
+      var snapshot = try #require(workspace.snapshot)
+      let call = WorkspaceSnapshot.Subcall(
+        id: 9, session: parent, pid: 42, agentKind: "claude", model: nil, effort: nil,
+        cwd: cwd.path, startedAt: Date(), endedAt: nil, cpuNS: 0, stdinKind: 0,
+        stdoutPath: nil, stderrPath: nil, resultPath: nil, warning: 0, warningLine: nil)
+      snapshot.subcallsBySession[parent] = [call]
+      window.updateWorkspace(snapshot)
+      window.openSubcall(call)
+      let menu = try #require(window.profileMenu(for: call))
+      let index = try #require(menu.items.firstIndex { $0.title == "\(preset.name)（默认）" })
+      let item = try #require(menu.item(at: index))
+      #expect(menu.items.first?.title.contains("不带入") == true)
+      #expect(workspace.snapshot?.sessions.count == 1 && workspace.snapshot?.projects.count == 1)
+      window.updateWorkspace(try #require(workspace.snapshot))
+      #expect(!window.validateMenuItem(item))
+      window.updateWorkspace(snapshot)
+      window.openSubcall(call)
+      menu.update()
+      try #require(item.isEnabled)
+      menu.performActionForItem(at: index)
+      try await until { window.selectedSession?.cwd == cwd.path }
+      let session = try #require(window.selectedSession)
+      #expect(session.id != parent && session.profileID == preset.id)
+      #expect(session.agentKind == "shell" && session.title == nil)
+      #expect(workspace.snapshot?.sessions.count == 2)
+      #expect(window.subcallDrawer == nil)
+    }
+  }
+
   @Test @MainActor func presetMenuValidatesAndLaunchesItsChoice() async throws {
     try await withWorkspaceWindow { window, workspace, project, preset, cwd in
       let snapshot = try #require(workspace.snapshot)
@@ -832,7 +866,7 @@ extension PTYSessionTests {
       // The synthetic subcall only populates the UI. Keep the key sequence synchronous.
       @MainActor func openDrawer() throws -> WorkspaceSubcallDrawer {
         controller.openSubcall(call)
-        let responder = try #require(window.firstResponder as? NSTextView)
+        let responder = try #require(window.firstResponder as? NSView)
         return try #require(
           sequence(first: responder as NSView, next: { $0.superview })
             .compactMap { $0 as? WorkspaceSubcallDrawer }.first)

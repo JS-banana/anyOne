@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 @MainActor
 final class WorkspaceSubcallDrawer: NSView {
@@ -9,7 +10,11 @@ final class WorkspaceSubcallDrawer: NSView {
   private var followFailed = false
   var stream: WorkspaceSubcallStream? { buffer.stream }
   var onClose: (() -> Void)?
-  var onStream: ((WorkspaceSubcallStream) -> Void)?
+  var onStream: ((WorkspaceSubcallStream?) -> Void)?
+  var onTimeline: (() -> Void)?
+  var onNewSession: ((NSButton) -> Void)?
+  private(set) var timeline: WorkspaceSubcallTimeline?
+  private var timelineView: NSHostingView<SubcallTimelineView>?
 
   private let heading = NSTextField(labelWithString: "")
   private let cwd = NSTextField(labelWithString: "")
@@ -17,8 +22,11 @@ final class WorkspaceSubcallDrawer: NSView {
   private let warning = NSTextField(wrappingLabelWithString: "")
   private let followNotice = NSTextField(labelWithString: "")
   private let streamPicker = NSSegmentedControl()
+  private let pagePicker = NSSegmentedControl(
+    labels: ["时间线", "日志"], trackingMode: .selectOne, target: nil, action: nil)
+  private let newSession = NSButton(title: "在此目录新建会话", target: nil, action: nil)
   private let closeButton = NSButton(
-    image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭日志")!,
+    image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭调用详情")!,
     target: nil, action: nil)
   private let scrollView = NSScrollView()
   private let logView = NSTextView(usingTextLayoutManager: false)
@@ -34,7 +42,7 @@ final class WorkspaceSubcallDrawer: NSView {
     wantsLayer = true
     layer?.backgroundColor = NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1).cgColor
     setAccessibilityRole(.group)
-    setAccessibilityLabel("子调用日志")
+    setAccessibilityLabel("子调用详情")
 
     heading.font = .systemFont(ofSize: 14, weight: .semibold)
     heading.lineBreakMode = .byTruncatingTail
@@ -43,7 +51,7 @@ final class WorkspaceSubcallDrawer: NSView {
     cwd.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     closeButton.bezelStyle = .rounded
     closeButton.controlSize = .small
-    closeButton.toolTip = "关闭日志（Esc）"
+    closeButton.toolTip = "关闭调用详情（Esc）"
     closeButton.target = self
     closeButton.action = #selector(close)
 
@@ -64,12 +72,31 @@ final class WorkspaceSubcallDrawer: NSView {
     streamPicker.action = #selector(chooseStream)
     streamPicker.setAccessibilityLabel("日志流")
 
+    pagePicker.controlSize = .small
+    pagePicker.segmentStyle = .rounded
+    pagePicker.setAccessibilityLabel("调用详情")
+    pagePicker.target = self
+    pagePicker.action = #selector(choosePage)
+    pagePicker.isHidden = call.agentKind != "codex"
+
+    newSession.controlSize = .small
+    newSession.bezelStyle = .rounded
+    newSession.target = self
+    newSession.action = #selector(choosePreset)
+    let toolbar = NSStackView()
+    toolbar.addView(pagePicker, in: .leading)
+    toolbar.addView(newSession, in: .trailing)
+    toolbar.alignment = .centerY
+    toolbar.setHuggingPriority(.required, for: .vertical)
+
     let header = NSStackView()
     header.addView(heading, in: .leading)
     header.addView(closeButton, in: .trailing)
     header.alignment = .centerY
     header.spacing = 10
-    let details = NSStackView(views: [header, cwd, status, warning, followNotice, streamPicker])
+    let details = NSStackView(views: [
+      header, cwd, status, warning, toolbar, followNotice, streamPicker,
+    ])
     details.orientation = .vertical
     details.alignment = .leading
     details.spacing = 6
@@ -77,6 +104,7 @@ final class WorkspaceSubcallDrawer: NSView {
     details.setHuggingPriority(.required, for: .vertical)
     header.setHuggingPriority(.required, for: .vertical)
     header.widthAnchor.constraint(equalTo: details.widthAnchor, constant: -27).isActive = true
+    toolbar.widthAnchor.constraint(equalTo: header.widthAnchor).isActive = true
     cwd.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor).isActive = true
     warning.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor).isActive = true
     followNotice.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor).isActive = true
@@ -135,8 +163,10 @@ final class WorkspaceSubcallDrawer: NSView {
 
   func update(_ call: WorkspaceSnapshot.Subcall, now: Date) {
     self.call = call
-    heading.stringValue = WorkspacePresentation.subcallName(call)
-    heading.toolTip = heading.stringValue
+    updateHeading()
+    newSession.isEnabled = !call.cwd.isEmpty
+    newSession.toolTip = call.cwd.isEmpty ? "无法确认工作目录" : "选择预设，新会话不带入本次任务或回复"
+    newSession.setAccessibilityHelp(newSession.toolTip)
     cwd.stringValue = call.cwd
     cwd.toolTip = call.cwd
     cwd.isHidden = call.cwd.isEmpty
@@ -162,8 +192,18 @@ final class WorkspaceSubcallDrawer: NSView {
         streamPicker.setLabel(stream.label, forSegment: index)
       }
       streamPicker.selectedSegment = stream.flatMap { streams.firstIndex(of: $0) } ?? -1
+      if let timeline {
+        timelineView?.rootView = SubcallTimelineView(timeline: timeline, hasLog: !streams.isEmpty)
+      }
     }
-    streamPicker.isHidden = streams.isEmpty
+    streamPicker.isHidden = timeline != nil || streams.isEmpty
+  }
+
+  private func updateHeading() {
+    let title = [call.agentKind, timeline?.model ?? call.model, timeline?.effort ?? call.effort]
+      .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    heading.stringValue = title
+    heading.toolTip = title
   }
 
   func refreshTime(_ now: Date) {
@@ -173,6 +213,13 @@ final class WorkspaceSubcallDrawer: NSView {
   }
 
   func select(_ stream: WorkspaceSubcallStream?) {
+    timeline = nil
+    timelineView?.removeFromSuperview()
+    timelineView = nil
+    pagePicker.selectedSegment = 1
+    streamPicker.isHidden = streams.isEmpty
+    scrollView.isHidden = false
+    updateHeading()
     buffer.select(stream)
     followFailed = false
     followNotice.isHidden = true
@@ -184,11 +231,57 @@ final class WorkspaceSubcallDrawer: NSView {
     placeholder.isHidden = false
   }
 
+  func selectTimeline(subscription: UInt64) {
+    select(nil)
+    pagePicker.selectedSegment = 0
+    placeholder.isHidden = true
+    scrollView.isHidden = true
+    streamPicker.isHidden = true
+    let waiting = WorkspaceSubcallTimeline(
+      id: call.id, subscription: subscription, status: .waiting)
+    timeline = waiting
+    let view = NSHostingView(
+      rootView: SubcallTimelineView(timeline: waiting, hasLog: !streams.isEmpty))
+    view.sizingOptions = []
+    view.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(view)
+    NSLayoutConstraint.activate([
+      view.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor),
+      view.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor),
+      view.topAnchor.constraint(equalTo: scrollView.topAnchor),
+      view.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor),
+    ])
+    timelineView = view
+  }
+
+  func receive(_ view: WorkspaceSubcallTimeline) {
+    guard view.id == call.id, view.subscription == timeline?.subscription else { return }
+    timeline = view
+    updateHeading()
+    timelineView?.rootView = SubcallTimelineView(timeline: view, hasLog: !streams.isEmpty)
+  }
+
+  override var acceptsFirstResponder: Bool { true }
+
   func focus() {
-    window?.makeFirstResponder(stream == nil ? closeButton : logView)
+    if timeline != nil {
+      if window?.makeFirstResponder(pagePicker) == false { window?.makeFirstResponder(self) }
+    } else {
+      window?.makeFirstResponder(stream == nil ? closeButton : logView)
+    }
   }
 
   func followCompleted(_ result: Result<WorkspaceOutcome, WorkspaceError>) {
+    if timeline != nil {
+      if case .failure(let error) = result {
+        followFailed = true
+        timelineView?.isHidden = true
+        placeholder.stringValue = error.message
+        placeholder.isHidden = false
+        pagePicker.selectedSegment = -1
+      }
+      return
+    }
     switch result {
     case .success:
       buffer.begin()
@@ -273,6 +366,22 @@ final class WorkspaceSubcallDrawer: NSView {
   }
 
   @objc private func close() { onClose?() }
+
+  @objc private func choosePreset() {
+    guard newSession.isEnabled else { return }
+    onNewSession?(newSession)
+  }
+
+  @objc private func choosePage() {
+    if pagePicker.selectedSegment == 0 {
+      guard timeline == nil || followFailed else { return }
+      onTimeline?()
+    } else {
+      guard timeline != nil else { return }
+      onStream?(streams.first)
+    }
+    focus()
+  }
 
   @objc private func chooseStream() {
     let index = streamPicker.selectedSegment

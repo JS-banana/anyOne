@@ -69,6 +69,7 @@ final class WorkspaceCallbacks: Sendable {
     case systemMetrics(WorkspaceSnapshot.SystemMetrics)
     case result(UInt64, Result<WorkspaceOutcome, WorkspaceError>)
     case subcallLog(WorkspaceSubcallLog)
+    case subcallTimeline(WorkspaceSubcallTimeline)
     case diagnostic(WorkspaceDiagnostic)
     case notification(WorkspaceNotification)
   }
@@ -153,12 +154,16 @@ final class WorkspaceCallbacks: Sendable {
         return
       }
       copied = .subcallLog(log)
+    case UInt32(AnyoneWorkspaceSubcallTimeline.rawValue):
+      guard let view = borrowed.subcall_timeline.flatMap({ WorkspaceSubcallTimeline($0.pointee) })
+      else { return }
+      copied = .subcallTimeline(view)
     default: return
     }
     switch copied {
-    case .result, .subcallLog:
+    case .result, .subcallLog, .subcallTimeline:
       // A result can arrive inside the enqueue call. Let that call post
-      // registration first, and keep log events ordered after follow results.
+      // registration first, and keep detail events ordered after follow results.
       commands.async { DispatchQueue.main.async { self.update(copied) } }
     default:
       DispatchQueue.main.async { self.update(copied) }
@@ -257,6 +262,8 @@ final class WorkspaceHandle: @unchecked Sendable {
         anyone_workspace_set_app_active_at(raw, active, eventTime, &request)
       case .setWindowVisible(let visible):
         anyone_workspace_set_window_visible(raw, visible, &request)
+      case .followSubcallTimeline(let id, let subscription):
+        anyone_workspace_follow_subcall_timeline(raw, id, subscription, &request)
       case .followSubcallLog(let id, let stream):
         anyone_workspace_follow_subcall_log(raw, id, stream.code, &request)
       case .stopSubcallLog: anyone_workspace_stop_subcall_log(raw, &request)
@@ -294,6 +301,7 @@ final class WorkspaceRuntime {
     case setAppActive(Bool)
     case setWindowVisible(Bool)
     case followSubcallLog(UInt64, WorkspaceSubcallStream)
+    case followSubcallTimeline(UInt64, UInt64)
     case stopSubcallLog
   }
   typealias Completion = @MainActor @Sendable (Result<WorkspaceOutcome, WorkspaceError>) -> Void
@@ -312,6 +320,7 @@ final class WorkspaceRuntime {
   var onDiagnostic: ((WorkspaceDiagnostic) -> Void)?
   var onNotification: ((WorkspaceNotification) -> Void)?
   var onSubcallLog: ((WorkspaceSubcallLog) -> Void)?
+  var onSubcallTimeline: ((WorkspaceSubcallTimeline) -> Void)?
   var onSystemMetrics: ((WorkspaceSnapshot.SystemMetrics) -> Void)?
 
   private init() {}
@@ -411,6 +420,7 @@ final class WorkspaceRuntime {
     onDiagnostic = nil
     onNotification = nil
     onSubcallLog = nil
+    onSubcallTimeline = nil
     onSystemMetrics = nil
     let cancelled = pending
     pending.removeAll()
@@ -465,6 +475,7 @@ final class WorkspaceRuntime {
     case .diagnostic(let diagnostic): onDiagnostic?(diagnostic)
     case .notification(let notification): onNotification?(notification)
     case .subcallLog(let log): onSubcallLog?(log)
+    case .subcallTimeline(let view): onSubcallTimeline?(view)
     }
   }
 }

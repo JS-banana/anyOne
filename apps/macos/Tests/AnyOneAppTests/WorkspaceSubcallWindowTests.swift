@@ -7,6 +7,92 @@ import Testing
 
 @MainActor
 struct WorkspaceSubcallWindowTests {
+  @Test func codexTimelineAndLogReplaceEachOtherAndIgnoreOldSubscriptions() throws {
+    _ = NSApplication.shared
+    let (snapshot, call) = fixture(agent: "codex")
+    var follows: [UInt64] = []
+    var streams: [WorkspaceSubcallStream] = []
+    var stopped = 0
+    let main = MainWindow(
+      size: NSSize(width: 900, height: 600),
+      submitSubcallCommand: { command, completed in
+        switch command {
+        case .followSubcallTimeline(let id, let revision):
+          #expect(id == call.id)
+          follows.append(revision)
+        case .followSubcallLog(let id, let stream):
+          #expect(id == call.id)
+          streams.append(stream)
+        case .stopSubcallLog: stopped += 1
+        default: Issue.record("Unexpected command")
+        }
+        completed?(.success(.done))
+      })
+    defer { main.window.close() }
+    main.showSnapshot(snapshot, selected: call.session, collapsed: [], now: Date(), preview: nil)
+    main.openSubcall(call)
+    let drawer = try #require(main.subcallDrawer)
+    let details = try #require(drawer.subviews.compactMap { $0 as? NSStackView }.first)
+    let pages = try #require(
+      details.arrangedSubviews.compactMap { $0 as? NSStackView }
+        .flatMap(\.arrangedSubviews).compactMap { $0 as? NSSegmentedControl }.first)
+    let first = try #require(follows.first)
+    #expect(pages.selectedSegment == 0 && drawer.timeline?.status == .waiting)
+    let view = WorkspaceSubcallTimeline(
+      id: call.id, subscription: first, status: .reading, tokens: 12,
+      items: [.init(id: 1, kind: .task, text: "本轮")])
+    drawer.receive(view)
+    #expect(drawer.timeline == view && streams.isEmpty)
+    pages.selectedSegment = 1
+    try #require(pages.sendAction(pages.action, to: pages.target))
+    #expect(main.window.firstResponder is NSTextView)
+    drawer.receive(view)
+    #expect(drawer.timeline == nil && streams == [.stderr])
+    pages.selectedSegment = 0
+    try #require(pages.sendAction(pages.action, to: pages.target))
+    #expect(follows.count == 2 && follows.last != first)
+    drawer.receive(view)
+    #expect(drawer.timeline?.items.isEmpty == true)
+    let latest = try #require(follows.last)
+    drawer.receive(WorkspaceSubcallTimeline(id: 2, subscription: latest, status: .conflict))
+    #expect(drawer.timeline?.status == .waiting)
+    drawer.receive(
+      WorkspaceSubcallTimeline(id: call.id, subscription: latest, status: .unavailable))
+    #expect(drawer.timeline?.status == .unavailable && drawer.stream == nil)
+    main.selectSession(snapshot.sessions[1].id)
+    #expect(stopped == 1 && main.subcallDrawer == nil)
+  }
+
+  @Test func timelineCopiesTheBorrowedRowsAndPreservesMissingAndZeroValues() throws {
+    let raw = withTerminalText("echo 你好") { text in
+      var row = AnyoneTimelineItem()
+      row.sequence = 12
+      row.kind = AnyoneTimelineCommand.rawValue
+      row.text = text
+      row.has_exit_code = true
+      row.has_result = true
+      row.succeeded = true
+      return withUnsafePointer(to: &row) { ptr in
+        var snapshot = AnyoneSubcallTimeline()
+        snapshot.id = 7
+        snapshot.subscription = 17
+        snapshot.status = AnyoneTimelineComplete.rawValue
+        snapshot.has_tokens = true
+        snapshot.items = ptr
+        snapshot.item_count = 1
+        let copied = WorkspaceSubcallTimeline(snapshot)
+        snapshot.items = nil
+        #expect(WorkspaceSubcallTimeline(snapshot) == nil)
+        return copied
+      }
+    }
+    let view = try #require(raw)
+    #expect(view.id == 7 && view.subscription == 17 && view.status == .complete)
+    #expect(view.model == nil && view.effort == nil && view.tokens == 0)
+    #expect(
+      view.items == [.init(id: 12, kind: .command, text: "echo 你好", exitCode: 0, succeeded: true)])
+  }
+
   @Test func switchingSessionsClosesDrawerStopsFollowAndReturnsEscapeToTerminal() throws {
     _ = NSApplication.shared
     let (snapshot, call) = fixture()
@@ -59,7 +145,7 @@ struct WorkspaceSubcallWindowTests {
     _ = NSApplication.shared
     var (snapshot, call) = fixture(stdoutPath: "/tmp/stdout")
     let other = WorkspaceSnapshot.Subcall(
-      id: 2, session: call.session, pid: 43, agentKind: "codex", model: nil, effort: nil,
+      id: 2, session: call.session, pid: 43, agentKind: "claude", model: nil, effort: nil,
       cwd: "/tmp", startedAt: call.startedAt, endedAt: nil, cpuNS: 0, stdinKind: 0,
       stdoutPath: nil, stderrPath: "/tmp/other", resultPath: nil, warning: 0, warningLine: nil)
     snapshot.subcallsBySession[call.session] = [call, other]
@@ -216,8 +302,9 @@ struct WorkspaceSubcallWindowTests {
     return view.subviews.lazy.compactMap { subcallDrawer(in: $0) }.first
   }
 
-  private func fixture(stdoutPath: String? = nil) -> (WorkspaceSnapshot, WorkspaceSnapshot.Subcall)
-  {
+  private func fixture(agent: String = "claude", stdoutPath: String? = nil) -> (
+    WorkspaceSnapshot, WorkspaceSnapshot.Subcall
+  ) {
     let now = Date()
     let sessions = ["原会话", "目标会话"].map { title in
       WorkspaceSnapshot.Session(
@@ -228,7 +315,7 @@ struct WorkspaceSubcallWindowTests {
     }
     let parent = sessions[0].id
     let call = WorkspaceSnapshot.Subcall(
-      id: 1, session: parent, pid: 42, agentKind: "codex", model: "sol", effort: "high",
+      id: 1, session: parent, pid: 42, agentKind: agent, model: "sol", effort: "high",
       cwd: "/tmp", startedAt: now, endedAt: nil, cpuNS: 0, stdinKind: 0,
       stdoutPath: stdoutPath, stderrPath: "/tmp/sample", resultPath: nil, warning: 0,
       warningLine: nil)
