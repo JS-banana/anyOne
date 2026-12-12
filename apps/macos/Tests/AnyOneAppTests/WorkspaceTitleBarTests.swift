@@ -298,6 +298,41 @@ struct WorkspaceTitleBarTests {
     #expect(MainWindow.existingDirectory("file://something") == nil)
   }
 
+  @Test func anExistingWorkspacePathCanContainALineBreak() throws {
+    let folder = URL(filePath: "/tmp/anyone-\n\(UUID().uuidString)", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    #expect(MainWindow.existingDirectory(folder.path)?.path == folder.path)
+  }
+
+  @Test func compactMetricsLeaveTheTrailingEdgeOfTheTitleInteractive() throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: NSSize(width: 900, height: 440))
+    defer { main.window.close() }
+    let selected = populatedSession
+    var snapshot = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [selected], runningCount: 0,
+      preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil,
+      quotas: [quota("5h", 0), quota("7d", 21)])
+    snapshot.system = system
+    main.showSnapshot(snapshot, selected: selected.id, collapsed: [], now: now, preview: nil)
+    try #require(main.snapshotPNG() != nil)
+    try #require(main.titleDetail == .compact)
+    let root = try #require(main.window.contentView)
+    let metrics = try #require(
+      root.subviews.flatMap(\.subviews).compactMap { $0 as? WorkspaceSystemMetricsView }.first)
+    let bar = try #require(metrics.superview)
+    let title = try #require(bar.subviews.first { $0 is NSHostingView<WorkspaceTitleBar> })
+    let right = bar.bounds.maxX - WorkspaceToolbarLayout.trailing(.compact)
+    let edge = NSPoint(x: right - 3, y: bar.bounds.midY)
+    let hit = try #require(bar.hitTest(bar.convert(edge, to: root)))
+    #expect(hit === title || hit.isDescendant(of: title))
+    for metric in metrics.subviews {
+      let middle = NSPoint(x: metric.bounds.midX, y: metric.bounds.midY)
+      #expect(bar.hitTest(metric.convert(middle, to: root)) === metric)
+    }
+  }
+
   @Test func toolbarKeepsTheTestIdentityAndProjectReadableAtMinimumWidth() {
     for width in [720.0, 900, 1080, 1440] {
       for leading in [116.0, 232] {
