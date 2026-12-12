@@ -243,6 +243,10 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | L3 | 转录文件（只读） | 标题（第一条真实用户消息）在 M2；模型、token 在 M3 | M2/M3 |
 | L4 | 单会话注入（不写配置） | claude 和 agy 通过 `--settings` 挂一个 statusLine，指向 `anyone tap`，拿 5h/7d 配额、费用和上下文占用。`anyone tap` **必须串联调用用户自己配置的 statusLine 命令**（S2：`--settings` 和用户设置按顶层键合并，但注入的 statusLine 会把用户原有的整个替换掉），只读读取用户设置来找到它，并原样输出它的结果，不能让用户自己的状态栏消失。做法（M3-d，05 D-24）：启动与恢复命令加 `--settings '{"statusLine":{"type":"command","command":"<anyone> tap <kind> --home <ANYONE_HOME>", …用户原有 statusLine 的其余键}}'`；预设里已有 `--settings` 或 `--setting-sources` 时不注入（tap 读的是磁盘上的配置，无法知道 CLI 实际启用了哪些来源）。注入时只带上用户 statusLine 里校验合法的展示字段（claude `padding`/`refreshInterval`，agy `padding`/`enabled`/`stack_with_default`）；agy 用户没有自定义命令时设 `stack_with_default: true`，保住内置状态栏。tap 用环境变量 `ANYONE_TAP_ACTIVE` 防止嵌套调用自身（顶层会话的环境里会去掉它）；解析 stdin 逐字段容错（agy 的 `model` 是含 `id` 的对象）。`anyone` 打包在 `Contents/Helpers/anyone`（M3-d）。`anyone tap` 每次被调用时：读完 stdin，把白名单字段（配额、费用、模型、档位、厂商会话 ID；不含邮箱、账号、路径与正文）原子写到 `<ANYONE_HOME>/run/tap/<ANYONE_SESSION_ID>.json`（0600），再按用户配置的优先级解析出生效的 statusLine 命令，用 `/bin/sh -c` 以同样的 stdin 运行并透传输出与退出码；自身任何失败都只跳过写文件。核心在转录读取的同一节奏上读这些文件。codex 的配额从 rollout 读取（只取默认池：`limit_id` 缺失、为 `null` 或为 `codex`；Spark 等其他池忽略）；`-c notify=[…]` 原定作一轮结束的兜底信号，因 OSC 7501 已可靠覆盖，M3 先不做，出现漏报再加 | M3 |
 
+**订阅额度**（D-34）。复用上述本地来源和 D-24 的账号划分。面板按账号展示已用比例、来源、上报和重置时间。agy 的 Gemini 与第三方模型分开缓存，后者单列缓存来源 `agy:3p`，对外沿用同一账号。缺字段保留上一次观测，明确停用则立即撤下该窗口，记录停用时刻以拒绝晚到的旧值。没有重置时间时不推算，最近记录最多展示一个窗口跨度。已过期显示“—”。
+
+当前会话只展示匹配的额度，最窄时保留已用比例最高的有效窗口。右侧有空间时附上其他订阅的摘要（Codex、agy），同一家有多个账号时只在面板区分。额度显示不读取登录凭据，不额外启动 CLI 或轮询账号。
+
 - **禁止**：屏幕正则识别；写配置；为了"应答"Agent 的提示而合成按键。
 - **防串台**：状态只认会话自己 PTY 上的 OSC 7501。S2 已证实：claude 的 Bash 工具在没有控制终端的会话里运行，`/dev/tty` 打不开；四家的 `-p` / `exec` 即使在有控制终端的 shell 里运行，也不会往 TTY 写 7501。L4 事件要核对 `ANYONE_SESSION_ID` 和会话的根进程。
 - 某家 CLI 不应答探测时的兜底：agy 可以设置 `AGY_CLI_OSC7501=on`（跳过探测直接上报）；codex 本来就不需要探测。
@@ -346,7 +350,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 6. 转录文件按 `(inode, offset)` 增量读取，遇到超长行时跳过大字段。
 7. git 探测一律加 `--no-optional-locks`（否则会和 Agent 的提交争 `index.lock`），`git diff` 另加 `-c diff.autoRefreshIndex=false`（`--no-optional-locks` 不阻止它刷新索引），并设 `GIT_NO_LAZY_FETCH=1`、清掉继承的 `GIT_TRACE*`（部分克隆不联网取对象，跟踪日志不写文件）；按仓库冷却 3 秒，最多 2 个并发，2 秒超时，使用 utility QoS。**M3 不用 FSEvents**（05 D-23），改由事件触发：该项目下的会话一轮结束或退出、App 变为活跃、展开项目或打开改动列表、有会话运行中时每 30 秒；其余时候不采集。
 8. 后台线程使用 utility QoS；整个 App 不用 WebView。
-9. 顶栏的系统 CPU 与内存由核心在 `state` 线程上每 2 秒采样一次，只在主窗口可见时采（05 D-25）；倒计时按分钟刷新，只在顶栏有倒计时且窗口可见时运行（紧凑与最简布局只在显示中配额的重置时刻唤醒一次）。只有系统指标变化的快照，Swift 在后台回调里识别出来，主线程只更新右侧固定尺寸的指标视图，不重新布局顶栏、不重算左栏。M3-e 实测（空工作区、窗口可见）：整条顶栏随采样重新布局时 App 空闲 CPU 0.217%，拆开后 0.100%（不采样时 0.017%）。
+9. 顶栏的系统 CPU 与内存由核心在 `state` 线程上每 2 秒采样一次，只在主窗口可见时采（05 D-25）；倒计时按分钟刷新，只在顶栏有倒计时且窗口可见时运行（紧凑、最简和额度面板只需在可见记录到期时唤醒）。只有系统指标变化的快照，Swift 在后台回调里识别出来，主线程只更新右侧固定尺寸的指标视图，不重新布局顶栏、不重算左栏。M3-e 实测（空工作区、窗口可见）：整条顶栏随采样重新布局时 App 空闲 CPU 0.217%，拆开后 0.100%（不采样时 0.017%）。
 
 ### 8.2 预算【目标】
 
@@ -402,6 +406,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - **codex 0.177.0** 的 `exec` 在 stderr 头写会话 ID，`--json` 的首事件为 `thread.started`。rollout 以 `task_started` 到 `task_complete` 的同一 `turn_id` 为一轮。`event_msg.item_completed` 的 `item.type` 实测有 `UserMessage`、`CommandExecution`（含状态和退出码）、`AgentMessage`。6/6 本轮任务与最终回复核对一致。本轮 token 取同一 `turn_id` 最后一条 `token_usage_record` 的 `payload.turn_token_usage.total_tokens`，含命中缓存的输入。工具样本两次响应合计 34,395，最后一次只有 17,238。`thread_token_usage` 跨轮累计。禁用持久化用 `--ephemeral`。
   - **claude 2.1.345** 在 `-p --restricted` 下，`--session-id`、`--resume` 和 JSON 输出的 `session_id` 与对应文件名一致。5 次均能沿 `parentUuid` 从回复回溯到本次 `user.uuid`，中间可能隔着附件记录。禁用持久化用 `--no-session-persistence`。交互模式的 `!` 本地命令及输出会写成无 `origin` 的 `user` 记录，以 `<bash-input>`、`<bash-stdout>` 或 `<bash-stderr>` 开头，提取首问时跳过。样本结构见本机 `.tmp/coord/m5-b/claude-bash-shape.json`。
   - **shell 前台探测**沿用 S2 PTY 宿主，运行 `zsh -f -i`。同一 TTY 上，后台 sleep 也读到前台 TPGID，管道中两个进程同时满足 PGID = TPGID。识别须核对会话根、设备、前台组、祖先和交互形态。以上两家交互 CLI 都取得前台组，退出后归还。Codex 直接报 `idle → working → done`（两轮，第二次输入时先回 `idle`），`/exit` 报 `clear`。Claude 先探测，收到应答后报 `working → done`，SIGHUP 时发 `clear`。两家的 `clear` 都不带 app。同一 shell 下分别跑 `exec` 和 `-p` 都取得前台组，均未发 7501。
+- **2026-12-12 订阅额度复核**。Codex 0.177.0 确有只上报 10080 分钟窗口的情况。agy 1.5.28 启动后可从 [statusLine](https://antigravity.google/docs/cli/statusline/) 收到 `gemini-5h`、`gemini-weekly`、`3p-5h` 和 `3p-weekly` 的 `remaining_fraction`，样本中第三方组缺 `reset_time`。[手动 /usage](https://antigravity.google/docs/cli/commands/usage/) 会联网。取证见本机 `.tmp/coord/quota/README.md`。
 - **2026-12-12 补测（M5-d）** 在隔离目录运行 `-p`，两家各含同目录四并发和同一文件三轮，配置哈希逐次一致。证据见本机 `.tmp/coord/m5-d-evidence/{pi,agy}-proof.json`。
   - **pi 1.9.0** 写入的 9 次均能沿 `parentId` 从回复回溯本轮输入。228 次采样未见转录 fd，启动后约 0.2 秒的采样只见进程标题 `pi`。另 2 次 `--no-session` 均无转录，其中 `--mode json` 仍在首条 `session` 事件给出 ID 和 cwd。
   - **agy 1.5.28** 的 7 次调用均在运行期间持有对应 `conversations/<id>.db`，首次观测为启动后 3.67～4.28 秒。4 次 JSON 结果与 1 次流式初始化中的 ID 均匹配。转录没有 cwd，续跑样本保留原前缀。按 `step_index` 核对 `USER_INPUT` 和 `PLANNER_RESPONSE`，7/7 匹配。输入只取 `USER_REQUEST`，排除同一条中的 `ADDITIONAL_METADATA`。

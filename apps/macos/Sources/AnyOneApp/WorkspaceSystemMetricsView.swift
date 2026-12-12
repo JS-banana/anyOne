@@ -6,6 +6,7 @@ import QuartzCore
 @MainActor
 final class WorkspaceSystemMetricsView: NSView {
   static let width: CGFloat = 164
+  static let graphSpace: CGFloat = 37
   private let cpu = NSView()
   private let memory = NSView()
   private let cpuText = CALayer()
@@ -140,7 +141,7 @@ final class WorkspaceSystemMetricsView: NSView {
 
     // Both label slots are wide enough for their longest normal values.
     let memoryWidth: CGFloat = 62
-    let cpuWidth: CGFloat = showGraph ? 87 : 50
+    let cpuWidth: CGFloat = showGraph ? 50 + Self.graphSpace : 50
     let separator: CGFloat = 15
     let memoryLeft = Self.width - memoryWidth
     let cpuRight = showMemory ? memoryLeft - separator : Self.width

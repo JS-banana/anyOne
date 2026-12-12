@@ -1,5 +1,6 @@
 import AppKit
 import CAnyoneCore
+import SwiftUI
 
 struct UISnapshot: Sendable {
   static let scale: CGFloat = 2
@@ -165,6 +166,7 @@ struct UISnapshot: Sendable {
     guard let historyPNG = main.snapshotHistoryPNG(history, now: now) else { throw Failure.window }
     let sidebars = try sidebarPNGs(at: now, version: version)
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
+    let quotas = try quotaPNG(at: now)
     let settings = try settingsPNG(error: false)
     let settingsError = try settingsPNG(error: true)
     let settingsLong = try settingsPNG(
@@ -212,6 +214,7 @@ struct UISnapshot: Sendable {
         try conflictPNG.write(to: output(withSuffix: "subcall-conflict"), options: .atomic)
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
+        try quotas.write(to: output(withSuffix: "quotas"), options: .atomic)
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
         try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
@@ -287,6 +290,22 @@ struct UISnapshot: Sendable {
       throw Failure.window
     }
     return png
+  }
+
+  @MainActor private func quotaPNG(at now: Date) throws -> Data {
+    let sample = Self.example(at: now, telemetry: true)
+    let limits = sample.quotas.filter { $0.agentKind == "codex" || $0.agentKind == "agy" }
+    let content = WorkspaceQuotaContent(
+      session: sample.sessions.first { $0.agentKind == "codex" }, quotas: limits, now: now)
+    let view = NSHostingView(rootView: WorkspaceQuotaView(content: content))
+    let window = NSWindow(
+      contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless,
+      backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    window.contentView = view
+    guard let image = Self.png(for: view) else { throw Failure.window }
+    return image
   }
 
   @MainActor private func telemetryPNGs(at now: Date, terminal: CGImage) throws -> [(String, Data)]
@@ -491,7 +510,7 @@ struct UISnapshot: Sendable {
       system: telemetry ? Self.exampleSystem : .init())
   }
   private static func exampleQuotas(at now: Date, expired: Bool) -> [WorkspaceSnapshot.Quota] {
-    [
+    var limits: [WorkspaceSnapshot.Quota] = [
       .init(
         agentKind: "claude", accountID: 1, window: "5h", usedPercent: 0,
         resetsAt: now.addingTimeInterval(expired ? -1 : 4 * 3600 + 53 * 60), observedAt: now),
@@ -505,6 +524,15 @@ struct UISnapshot: Sendable {
         agentKind: "codex", accountID: 2, window: "7d", usedPercent: 93,
         resetsAt: nil, observedAt: now),
     ]
+    for (key, percent, seconds): (String, Double, TimeInterval?) in [
+      ("5h", 43, 9000), ("7d", 18, 289_800), ("3p-5h", 0, nil), ("3p-7d", 12, nil),
+    ] {
+      limits.append(
+        .init(
+          agentKind: "agy", accountID: 3, window: key, usedPercent: percent,
+          resetsAt: seconds.map(now.addingTimeInterval), observedAt: now.addingTimeInterval(-180)))
+    }
+    return limits
   }
 
   private static let exampleSystem = WorkspaceSnapshot.SystemMetrics(
