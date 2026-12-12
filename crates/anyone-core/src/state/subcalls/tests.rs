@@ -1028,7 +1028,8 @@ printf 'final answer\n'
 printf '%s\n' "$$" > ready
 until [ -e close ]; do /bin/sleep .01; done
 exec 1>&-
-: > closed
+# Create the marker in a child so the shell never reopens its stdout.
+/usr/bin/touch closed
 until [ -e finish ]; do /bin/sleep .01; done
 "#,
     );
@@ -1097,7 +1098,7 @@ printf 'original stderr\n' >&2
 printf '%s\n' "$$" > ready
 until [ -e close ]; do /bin/sleep .01; done
 exec 1>&- 2>&-
-: > closed
+/usr/bin/touch closed
 until [ -e finish ]; do /bin/sleep .01; done
 "#,
     );

@@ -222,17 +222,17 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 
 - **`Dormant`（休眠）**：守护进程里已经没有这个会话（机器重启、守护进程崩溃或被杀），等用户聚焦时再按需恢复（§6.2）。休眠不产生通知。
 - **退出**：退出码 0 → `Exited`；非 0、或被信号结束（用户关闭引起的除外）→ `Error`，原因写退出码或信号。OSC 7501 的 `error` 也进 `Error`，之后再报 `working` 就回到 `Running`。
-- **`shell` 会话**不发 OSC 7501：拉起后直接是 `Ready`，只靠进程退出变化。
-- **`clear`**（claude、pi 退出时发）：不改状态、不产生未读和通知，等随后的进程退出。
-- **一轮结束**：从 `Running` 进入 `Ready`，不论报的是 `done` 还是 `idle`（codex 一轮结束只报 `idle`）。
-- **启动噪声**：会话收到用户第一次输入之前的状态变化，只更新状态，不产生未读和通知（codex 启动时会自报一次 `idle → working → idle`；agy 启动时约 0.3 秒的 `blocked:auth` 另按 §5.2 处理）。挂接已有会话时，以回放结束时的状态为起点，之后的变化照常产生未读和通知。
+- **`shell` 会话**拉起后直接是 `Ready`，目前只按根进程退出变化。终端内的前台 Agent 可以上报 OSC 7501（§9），临时身份归属留给 M6-a。
+- **`clear`** 不改状态、不产生未读和通知，等随后的进程退出。各版本的退出信号见 §9。
+- **一轮结束**：从 `Running` 进入 `Ready`，不论报的是 `done` 还是 `idle`。
+- **启动噪声**：会话收到用户第一次输入之前的状态变化，只更新状态，不产生未读和通知（S2 中 codex 启动时曾自报一次 `idle → working → idle`；agy 启动时约 0.3 秒的 `blocked:auth` 另按 §5.2 处理）。挂接已有会话时，以回放结束时的状态为起点，之后的变化照常产生未读和通知。
 - **通知的条件**：会话不在历史回放中；会话在后台（App 不在前台，或者不是聚焦的会话）；发生 `Running → Ready`，或者从别的状态进入 `WaitingInput`。同一次跳变只通知一次；TUI 自己发的 OSC 9/777 通知在有 OSC 7501 状态的会话里不再单独弹出。
 
 ### 5.2 信号来源（按优先级）
 
 | 层 | 来源 | 内容 | 阶段 |
 | :-- | :-- | :-- | :-- |
-| L1 | **OSC 7501**（四家内置，§9） | 收到探测 `ESC ] 7501 ; ? ST` 时，引擎（`PROGRAM_STATUS` 回调，§2.2）按相同的终止符应答 `ESC ] 7501 ; ? : states=idle,working,done,blocked,error : kinds=permission,question,auth ST`。claude、agy、pi 先探测，**收不到应答就一帧都不发**；codex 不探测，直接上报。上报帧是冒号分隔的 `key=value`：`state=…:app=…[:kind=…][:msg=<base64 描述>]`，各家字段顺序不同，解析不能依赖顺序。映射：`working` → Running，`blocked` + kind → WaitingInput，`done`（一轮正常结束）→ Ready 并按 §5.1 置未读，`idle`（启动后或被中断后的空闲）→ Ready，`error` → Error，`clear`（claude 和 pi 退出时发，pi 收到 SIGHUP 也发；codex 和 agy 不发）→ 清除。agy 启动时会先报约 0.3 秒的 `blocked:auth` 再报 `idle`，所以首个 `idle` 之前 1 秒内的 `blocked:auth` 不算 WaitingInput。支持层级 `id`（S2 未观察到） | M2 |
+| L1 | **OSC 7501**（四家内置，§9） | 收到探测 `ESC ] 7501 ; ? ST` 时，引擎（`PROGRAM_STATUS` 回调，§2.2）按相同的终止符应答 `ESC ] 7501 ; ? : states=idle,working,done,blocked,error : kinds=permission,question,auth ST`。claude、agy、pi 先探测，**收不到应答就一帧都不发**；codex 不探测，直接上报。上报帧是冒号分隔的 `key=value`：`state=…:app=…[:kind=…][:msg=<base64 描述>]`，各家字段顺序不同，解析不能依赖顺序。映射：`working` → Running，`blocked` + kind → WaitingInput，`done`（一轮正常结束）→ Ready 并按 §5.1 置未读，`idle`（启动后或被中断后的空闲）→ Ready，`error` → Error，`clear` → 清除。agy 启动时会先报约 0.3 秒的 `blocked:auth` 再报 `idle`，所以首个 `idle` 之前 1 秒内的 `blocked:auth` 不算 WaitingInput。支持层级 `id`（S2 未观察到） | M2 |
 | L2 | 进程 | 守护进程上报的退出码 → Exited 或 Error | M2 |
 | L3 | 转录文件（只读） | 标题（第一条真实用户消息）在 M2；模型、token 在 M3 | M2/M3 |
 | L4 | 单会话注入（不写配置） | claude 和 agy 通过 `--settings` 挂一个 statusLine，指向 `anyone tap`，拿 5h/7d 配额、费用和上下文占用。`anyone tap` **必须串联调用用户自己配置的 statusLine 命令**（S2：`--settings` 和用户设置按顶层键合并，但注入的 statusLine 会把用户原有的整个替换掉），只读读取用户设置来找到它，并原样输出它的结果，不能让用户自己的状态栏消失。做法（M3-d，05 D-24）：启动与恢复命令加 `--settings '{"statusLine":{"type":"command","command":"<anyone> tap <kind> --home <ANYONE_HOME>", …用户原有 statusLine 的其余键}}'`；预设里已有 `--settings` 或 `--setting-sources` 时不注入（tap 读的是磁盘上的配置，无法知道 CLI 实际启用了哪些来源）。注入时只带上用户 statusLine 里校验合法的展示字段（claude `padding`/`refreshInterval`，agy `padding`/`enabled`/`stack_with_default`）；agy 用户没有自定义命令时设 `stack_with_default: true`，保住内置状态栏。tap 用环境变量 `ANYONE_TAP_ACTIVE` 防止嵌套调用自身（顶层会话的环境里会去掉它）；解析 stdin 逐字段容错（agy 的 `model` 是含 `id` 的对象）。`anyone` 打包在 `Contents/Helpers/anyone`（M3-d）。`anyone tap` 每次被调用时：读完 stdin，把白名单字段（配额、费用、模型、档位、厂商会话 ID；不含邮箱、账号、路径与正文）原子写到 `<ANYONE_HOME>/run/tap/<ANYONE_SESSION_ID>.json`（0600），再按用户配置的优先级解析出生效的 statusLine 命令，用 `/bin/sh -c` 以同样的 stdin 运行并透传输出与退出码；自身任何失败都只跳过写文件。核心在转录读取的同一节奏上读这些文件。codex 的配额从 rollout 读取（只取默认池：`limit_id` 缺失、为 `null` 或为 `codex`；Spark 等其他池忽略）；`-c notify=[…]` 原定作一轮结束的兜底信号，因 OSC 7501 已可靠覆盖，M3 先不做，出现漏报再加 | M3 |
@@ -301,7 +301,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 
 ---
 
-## 7. 跨 Agent 调用观察（M3，只看不管）
+## 7. 跨 Agent 调用观察（只看不管）
 
 - **进程形态**（2026-12-05 主控实测）：claude 的 Bash 工具命令是 claude 根进程的直接子进程（自成进程组、没有控制终端），codex 的工具进程同理（§4.3）；Agent 派出的一次性调用就在会话根进程的后代里。例如用户派活脚本里的 `printf … | codex exec … -o <结果> - > <日志> 2>&1 &`，祖先链是会话根 claude → zsh（Bash 工具）→ bash（脚本）→ bash（管道子 shell）→ codex；fd0 是管道，fd1、fd2 是日志文件。codex 的 Node 包装会 `execve` 成原生二进制，argv 仍是 `codex exec …`，它自己还会派生 `codex-code-mode-host`、`node_repl` 等辅助进程；pi 的入口是 sh 启动脚本，最终 exec 成 `node …/pi -p …`；claude 的可执行文件名是版本号（argv[0] 通常是 `claude`）。
 - **识别**：在 `state` 线程上扫描（不新建常驻线程）。只在有 Agent 会话处于运行中或等你处理、或者还有存活的子调用时每秒一次，另在状态切换、启动对账和后台挂接后各补扫一次；其余时候不扫，保证全部空闲时 CPU 为 0。一次扫描用 `proc_listallpids` 建一次进程表，从指纹（pid + 启动时间）一致的会话根进程向下找严格的后代，只对后代读 argv（`KERN_PROCARGS2`）。argv 先跳过解释器（`node`、`bun`、`sh`、`bash`、`zsh`、`env`），再按程序名认：`codex` 的第一个位置参数是 `exec` 或其别名 `e`；`claude`、`agy`、`pi` 带 `-p`/`--print`。**只认最外层**：子调用内部的进程不再单独计数。从 argv 解析模型（`-m`/`--model`）、档位（codex `-c model_reasoning_effort`、claude 与 agy `--effort`、pi `--thinking`）、工作目录（codex `-C`，否则进程 cwd）和结果文件（codex `-o`）。父进程退出后被 launchd 收养的子调用按 pid + 启动时间续命；新出现的孤儿候选，靠它继承的 `ANYONE_SESSION_ID` 归属回原会话。 **标题被改写的进程**：pi 1.8.0 设置 `process.title`，Node 在 macOS 上会覆盖整个 argv 区，`KERN_PROCARGS2` 只剩 `["pi", "", …]`（2026-12-06 主控实测）；第一个参数能认出是哪家、其余参数全空时，改看 fd 1：不是终端就按一次性调用计，模型与档位未知（M3-b-fix1）。
@@ -311,6 +311,15 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - 日志里出现 `usage limit`、`not supported`、`unauthorized`、`not logged in` → 标红，并显示命中的那一行（按 `(inode, offset)` 增量读取）；
   - 以进程退出作为完成的依据，不看输出文件是否非空；拿不到非子进程的退出码（`NOTE_EXITSTATUS` 只对子进程有效），所以只显示"已结束"。结束时结果文件（codex 有 `-o` 时是该文件，否则与其他三家一样是 stdout）不存在或为空，提示"结束但没有最终输出"。
 - **不做**：不在左栏为这类调用加会话行；不自动 kill（手动结束按钮见 04 推迟清单）；不改写命令；不建 worktree。argv 和 env 只在内存里解析出上面的字段，不记日志、不入库（agy 的 `-p` 后面就是提示词正文）。
+
+### 7.1 一次性调用的转录归属（M5-0，2026-12-12）
+
+在隔离数据目录用合成短标记实测（版本和字段见 §9）。用 `lsof` 采样已知 PID，再核对输入、输出和转录增量。11 次写入都能事后定位本轮，App 运行中的发现率和误绑数另验。
+
+- **Codex** 新建 4 次、续跑 2 次，6/6 从调用进程的 fd 找到 rollout，首次观测在启动后 0.32～2.25 秒。文件身份、文件名 ID、首行 `session_meta` 的 ID、`source=exec` 和 cwd 均相符。同目录四并发时四份都在变化，逐个 PID 核对才分得开。同一文件跨三轮，取首条任务会错两次。
+- **Claude** 新建 3 次、续跑 2 次，5/5 有转录，98 次 fd 采样均未捕获。显式 ID 或原调用已有的 JSON 结果可提供候选，普通文本且无 ID 时只保留进程和可读日志。两家关闭持久化各测一次，仍有 ID，均无转录。
+- **展示正文前**，用进程指纹、打开的 fd 或可核实的厂商 ID 确认调用归属，核对数据目录内的普通文件及设备号和 inode，再绑定本次唯一回合。目录、时间或日志中的 ID 都不能单独定案。证据不足、竞争未决或文件替换时退回日志或进程状态。正文只在内存中按需读取，误绑一例即关闭对应路径。
+- **扫描基线**取自 release `state::subcalls::tests::scan_latency`。926 个进程、6 个会话根、3 个子调用，5 轮各 101 次，单次扫描耗时的 P50、P95 各轮中位数为 1.64ms、3.77ms，不含转录定位。原始统计见本机 `.tmp/coord/m5-0/{verified.json,scan_latency.log}`。
 
 ---
 
@@ -378,6 +387,10 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 - **2026-12-06 补充（M3-c 审查时主控实测，只看 ID 与行长）**：claude 同一 `message.id` 的多行总是连续出现（89 个主转录、32 个子代理转录里交错为 0），所以跨重启只需记住最后一个 ID；各家**带用量的行**最长：claude assistant 行 173KB、pi assistant 行 165KB、codex 用量相关行 8.3KB、agy `PLANNER_RESPONSE` 行 37KB，超过 1MiB 的只有不带用量的工具结果、图片等行；codex 0.174 的 rollout 每行多了 `ordinal` 字段。
 - **2026-12-06 tap 串联实测（M3-d 合入后，`main` f795633）**：`anyone tap <claude|agy> --home <临时目录>` 喂与 statusLine 输入同结构的合成 JSON（含邮箱字段），与直接用 `/bin/sh -c` 运行用户配置的命令对比：claude-hud 输出 364 字节、agy-hud 输出 350 字节，都**逐字节一致**，退出码 0。投递文件 0600、目录 0700，只含白名单字段（无邮箱、转录路径、cwd）；agy 的 `model` 对象取到 `id` 与 `model.effort`。前后四家 CLI 配置哈希不变。未验证：真实会话里 claude 订阅配额在首个回复后出现、agy 真实输入的字段形状。
 - **2026-12-11 复核（M4-a，隔离的 `HOME` 下跑 `--help` 与参数解析探针，前后配置哈希不变）**：claude 2.1.345、codex 0.177.0、agy 1.5.28、pi 1.9.0。codex 0.177 的帮助把 `-c, --config` 标为 "Deprecated. Override a legacy configuration key"，但没有专门设思考档位的参数，`-c model_reasoning_effort="…"` 仍然生效，暂不改；以后出现专门参数再换。codex 的恢复命令改为 `codex resume <id> <预设参数>`：`resume` 的用法是 `[OPTIONS] [SESSION_ID] [PROMPT]`，ID 放在最后时，预设里的提示词或多值的 `--image` 会把 ID 吞掉；主控实测 ID 之后的选项仍按选项解析（未知选项会被 clap 拒绝，而不是并入提示词）。agy 的参数是 Go 风格，`-conversation`、`--conversation`、`--r`、`-r` 等价。各家的身份、远程与目录参数清单见 §4.2。
+- **2026-12-12 复核（M5-0）** 使用独立 HOME 和厂商目录，逐次配置哈希一致。本机 `.tmp/coord/m5-0/` 留有事件结构 `event-shapes.json`、协议记录 `*.osc.json` 和进程组快照 `*.groups`。
+  - **codex 0.177.0** 的 `exec` 在 stderr 头写会话 ID，`--json` 的首事件为 `thread.started`。rollout 以 `task_started` 到 `task_complete` 的同一 `turn_id` 为一轮。`event_msg.item_completed` 的 `item.type` 实测有 `UserMessage`、`CommandExecution`（含状态和退出码）、`AgentMessage`。6/6 本轮任务与最终回复核对一致。本轮 token 取同一 `turn_id` 最后一条 `token_usage_record` 的 `payload.turn_token_usage`。工具样本两次响应合计 34,395，最后一次只有 17,238。`thread_token_usage` 跨轮累计。禁用持久化用 `--ephemeral`。
+  - **claude 2.1.345** 在 `-p --restricted` 下，`--session-id`、`--resume` 和 JSON 输出的 `session_id` 与对应文件名一致。5 次均能沿 `parentUuid` 从回复回溯到本次 `user.uuid`，中间可能隔着附件记录。禁用持久化用 `--no-session-persistence`。
+  - **shell 前台探测**沿用 S2 PTY 宿主，运行 `zsh -f -i`。同一 TTY 上，后台 sleep 也读到前台 TPGID，管道中两个进程同时满足 PGID = TPGID。识别须核对会话根、设备、前台组、祖先和交互形态。以上两家交互 CLI 都取得前台组，退出后归还。Codex 直接报 `idle → working → done`（两轮，第二次输入时先回 `idle`），`/exit` 报 `clear`。Claude 先探测，收到应答后报 `working → done`，SIGHUP 时发 `clear`。两家的 `clear` 都不带 app。同一 shell 下分别跑 `exec` 和 `-p` 都取得前台组，均未发 7501。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。
