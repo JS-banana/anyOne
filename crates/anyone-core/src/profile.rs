@@ -83,6 +83,9 @@ pub(crate) fn apply(
             fields.name = name.into();
         }
         Field::Model | Field::Effort | Field::ExtraArgs if kind == AgentKind::Shell => (),
+        Field::Model | Field::Effort if value.starts_with('-') => {
+            return Err(error("模型和思考档位不能以连字符开头。"));
+        }
         Field::Model => {
             if value.len() > 128
                 || !value
@@ -466,6 +469,76 @@ fn format_environment(vars: BTreeMap<String, String>) -> String {
         .join("\n")
 }
 
+// agy encodes the level in each model ID. This list feeds both editors (§9).
+pub(crate) const AGY_VARIANTS: &[&str] = &[
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-carbon-low",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-high",
+    "gemini-4-hydrogen-low",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-xhigh",
+];
+
+fn variant(kind: AgentKind, model: &str) -> bool {
+    kind == AgentKind::Agy && AGY_VARIANTS.contains(&model)
+}
+
+fn extra_args(launch: &LaunchOptions) -> Result<Vec<String>, FieldError> {
+    serde_json::from_str(&launch.extra_args_json).map_err(|_| FieldError {
+        field: Field::ExtraArgs,
+        reason: "预设的额外参数格式无效。".into(),
+    })
+}
+
+/// Preset edits are atomic. Editing a level on a known variant changes the
+/// model ID instead of persisting a contradictory second launch flag.
+pub(crate) fn edit(
+    kind: AgentKind,
+    fields: &mut ProfileFields,
+    field: Field,
+    value: &str,
+) -> Result<(), FieldError> {
+    apply(kind, fields, field, value)?;
+    if !matches!(field, Field::Model | Field::Effort | Field::ExtraArgs) {
+        return Ok(());
+    }
+    let launch = &mut fields.launch;
+    let model = launch.model.as_deref().unwrap_or_default();
+    if !variant(kind, model) {
+        return Ok(());
+    }
+    let error = |reason: &str| FieldError {
+        field,
+        reason: reason.into(),
+    };
+    let args = extra_args(launch)?;
+    if overrides_field(kind, Field::Model, &args) {
+        return Err(error("模型已包含档位，请移除额外参数中的 --model。"));
+    }
+    if overrides_field(kind, Field::Effort, &args) {
+        return Err(error("模型已包含档位，请移除额外参数中的 --effort。"));
+    }
+    if field == Field::Effort && !value.is_empty() {
+        let Some((family, _)) = model.rsplit_once('-') else {
+            return Ok(());
+        };
+        let next = format!("{family}-{value}");
+        if !variant(kind, &next) {
+            return Err(error("此模型没有该思考档位，请从列表中选择。"));
+        }
+        launch.model = Some(next);
+    }
+    if field != Field::ExtraArgs {
+        launch.effort = None;
+    }
+    Ok(())
+}
+
 /// Resolve a one-off choice on a copy. Snapshot insertion and later recovery
 /// use the same arguments as a session created directly from a saved preset.
 pub(crate) fn for_session(
@@ -478,12 +551,35 @@ pub(crate) fn for_session(
         reason: "无法识别 Agent 类型。".into(),
     })?;
     let mut picked = preset.clone();
-    let launch = &preset.fields.launch;
-    for (field, current, value) in [
-        (Field::Model, launch.model.as_deref(), model),
-        (Field::Effort, launch.effort.as_deref(), effort),
+    apply_pick(kind, &mut picked.fields, model, effort)?;
+    Ok(picked)
+}
+
+/// Also used by the synchronous picker preview before submitting any command.
+pub(crate) fn apply_pick(
+    kind: AgentKind,
+    fields: &mut ProfileFields,
+    model: &str,
+    effort: &str,
+) -> Result<(), FieldError> {
+    let changed_model = fields.launch.model.as_deref().unwrap_or_default() != model;
+    let changed_effort = fields.launch.effort.as_deref().unwrap_or_default() != effort;
+    if !changed_model && !changed_effort {
+        return Ok(());
+    }
+    let args = extra_args(&fields.launch)?;
+    let encoded = variant(kind, model);
+    if encoded && !effort.is_empty() {
+        return Err(FieldError {
+            field: Field::Effort,
+            reason: "模型已包含档位，请直接选择该模型的思考档位。".into(),
+        });
+    }
+    for (field, changed, value) in [
+        (Field::Model, changed_model || encoded, model),
+        (Field::Effort, changed_effort || encoded, effort),
     ] {
-        if current.unwrap_or_default() == value {
+        if !changed {
             continue;
         }
         let error = |reason: &str| FieldError {
@@ -493,12 +589,7 @@ pub(crate) fn for_session(
         if kind == AgentKind::Shell {
             return Err(error("终端不接受模型和思考档位。"));
         }
-        if value.starts_with('-') {
-            return Err(error("模型和思考档位不能以连字符开头。"));
-        }
-        apply(kind, &mut picked.fields, field, value)?;
-        let args: Vec<String> = serde_json::from_str(&launch.extra_args_json)
-            .map_err(|_| error("预设的额外参数格式无效。"))?;
+        apply(kind, fields, field, value)?;
         if overrides_field(kind, field, &args) {
             return Err(error(if field == Field::Model {
                 "额外参数已指定模型，请先在设置中移除对应参数。"
@@ -507,7 +598,7 @@ pub(crate) fn for_session(
             }));
         }
     }
-    Ok(picked)
+    Ok(())
 }
 
 fn overrides_field(kind: AgentKind, field: Field, args: &[String]) -> bool {
@@ -594,6 +685,34 @@ pub(crate) fn validate_copy(kind: AgentKind, fields: &mut ProfileFields) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_agy_variants_use_just_the_model_argument() {
+        let kind = AgentKind::Agy;
+        let mut fields = blank(kind);
+        edit(kind, &mut fields, Field::Effort, "low").unwrap();
+        edit(kind, &mut fields, Field::Model, "gemini-4-neon-high").unwrap();
+        assert_eq!(
+            preview(kind, &fields.launch),
+            "agy --model gemini-4-neon-high"
+        );
+        edit(kind, &mut fields, Field::Effort, "xhigh").unwrap();
+        assert_eq!(
+            preview(kind, &fields.launch),
+            "agy --model gemini-4-neon-xhigh"
+        );
+        assert!(edit(kind, &mut fields.clone(), Field::ExtraArgs, "--effort low").is_err());
+        edit(kind, &mut fields, Field::Model, "gemini-4-carbon-high").unwrap();
+        assert!(edit(kind, &mut fields.clone(), Field::Effort, "xhigh").is_err());
+        assert!(apply_pick(kind, &mut fields.clone(), "gemini-4-neon-high", "low").is_err());
+        apply(kind, &mut fields, Field::ExtraArgs, "-effort=low").unwrap();
+        assert!(apply_pick(kind, &mut fields.clone(), "gemini-4-neon-high", "").is_err());
+        // Merely opening an older preset or editing its name must not migrate it.
+        let previous = fields.launch.clone();
+        edit(kind, &mut fields, Field::Name, "legacy").unwrap();
+        apply_pick(kind, &mut fields, "gemini-4-carbon-high", "").unwrap();
+        assert!(previous == fields.launch);
+    }
 
     #[test]
     fn one_time_choices_keep_original_options_and_reject_conflicting_flags() {

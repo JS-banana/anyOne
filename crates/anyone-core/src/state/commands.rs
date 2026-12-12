@@ -391,7 +391,7 @@ impl State {
                     .ok_or(Error::NotFound)?;
                 let mut fields = profile.fields.clone();
                 let kind = AgentKind::parse(&fields.agent_kind).ok_or(Error::Invalid)?;
-                profile::apply(kind, &mut fields, field, &value).map_err(Error::InvalidProfile)?;
+                profile::edit(kind, &mut fields, field, &value).map_err(Error::InvalidProfile)?;
                 self.store.update_profile(id, &fields)?;
                 profile.fields = fields;
                 self.profiles_revision += 1;

@@ -1521,6 +1521,12 @@ AnyoneStatus anyone_session_paste_paths_confirmed(const AnyoneRuntime *rt,
                                                   size_t count);
 
 /**
+ * One built-in agy model ID, borrowed for the lifetime of the process.
+ * Returns an empty string past the end of the list.
+ */
+AnyoneText anyone_profile_agy_variant(size_t index);
+
+/**
  * Pure synchronous validation. Valid input returns AnyoneOk. Field errors
  * return AnyoneInvalidArgument with details in the synchronous callback.
  *
@@ -1532,6 +1538,19 @@ AnyoneStatus anyone_profile_validate(AnyoneText kind,
                                      AnyoneProfileForm form,
                                      void (*callback)(void*, const AnyoneProfileValidation*),
                                      void *ctx);
+
+/**
+ * Validates the same one-off choice the workspace will apply to its copy.
+ *
+ * # Safety
+ * Same borrowing rules as anyone_profile_validate, including model and effort.
+ */
+AnyoneStatus anyone_profile_validate_pick(AnyoneText kind,
+                                          AnyoneProfileForm saved,
+                                          AnyoneText model,
+                                          AnyoneText effort,
+                                          void (*callback)(void*, const AnyoneProfileValidation*),
+                                          void *ctx);
 
 /**
  * Queues a new preset copied from the same kind's default, if present. Its
