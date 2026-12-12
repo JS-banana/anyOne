@@ -639,7 +639,7 @@ typedef struct {
    */
   uint32_t account_id;
   /**
-   * "5h" or "7d".
+   * "5h" or "7d" for the default pool. "3p-5h" or "3p-7d" for agy partner models.
    */
   AnyoneText window;
   double used_percent;

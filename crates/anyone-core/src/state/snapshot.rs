@@ -234,13 +234,17 @@ impl State {
         let quotas = self
             .quotas
             .iter()
-            .map(|(key, value)| QuotaSnapshot {
-                agent_kind: key.agent_kind.clone(),
-                account_id: self.push.account_id(&key.agent_kind, &key.account),
-                window: key.window.as_str(),
-                used_percent: value.used_percent,
-                resets_at_ms: value.resets_at_ms,
-                observed_at_ms: value.observed_at_ms,
+            .filter_map(|(key, value)| {
+                let used_percent = value.used_percent?;
+                let (agent, window) = key.source();
+                Some(QuotaSnapshot {
+                    agent_kind: agent.to_owned(),
+                    account_id: self.push.account_id(agent, &key.account),
+                    window,
+                    used_percent,
+                    resets_at_ms: value.resets_at_ms,
+                    observed_at_ms: value.observed_at_ms,
+                })
             })
             .collect();
         self.push.pending = false;
