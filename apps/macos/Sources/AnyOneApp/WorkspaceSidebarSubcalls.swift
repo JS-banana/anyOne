@@ -5,6 +5,7 @@ struct WorkspaceSidebarSubcalls: View {
   let row: WorkspaceSidebarContent.Row
   let openSubcall: (WorkspaceSnapshot.Subcall) -> Void
   let contrast: ColorSchemeContrast
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @FocusState private var focusedCall: UInt64?
 
   var body: some View {
@@ -37,20 +38,21 @@ struct WorkspaceSidebarSubcalls: View {
             .accessibilityLabel(summary.text)
         }
         if expanded {
-          ForEach(row.subcalls) { call in
-            subcallRow(call, now: now)
-              .overlay(alignment: .leading) {
-                SidebarBranch(last: call.id == row.subcalls.last?.id)
-                  .stroke(
-                    SidebarAppearance.connector.opacity(contrast == .increased ? 1 : 0.61),
-                    lineWidth: 1
-                  )
-                  .frame(width: 15)
-                  .padding(.leading, 42)
-                  .allowsHitTesting(false)
-                  .accessibilityHidden(true)
-              }
+          VStack(spacing: 0) {
+            ForEach(row.subcalls) { call in
+              let selected = state.viewedSubcallID == call.id
+              subcallRow(call, now: now)
+                .flowDestination(running: call.isRunning, selected: selected)
+                .overlay(alignment: .leading) {
+                  SidebarTrack(
+                    kind: .subcall, last: call.id == row.subcalls.last?.id,
+                    selected: selected, running: call.isRunning, contrast: contrast)
+                }
+            }
           }
+          .flowRail(
+            .subcall, visible: state.showsFlow(reduceMotion: reduceMotion),
+            selectedAt: state.callSelectedAt)
         }
       }
       .padding(.bottom, 4)
@@ -177,7 +179,7 @@ struct WorkspaceSidebarSubcalls: View {
     }
     .accessibilityLabel(details.joined(separator: "，"))
     .accessibilityAddTraits(selected ? .isSelected : [])
-    .accessibilityHint("打开日志")
+    .accessibilityHint("打开调用详情")
     .help(details.joined(separator: "\n"))
     .padding(.leading, 54)
     .padding(.trailing, 3)

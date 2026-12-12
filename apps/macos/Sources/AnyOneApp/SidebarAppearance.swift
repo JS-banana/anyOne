@@ -30,6 +30,70 @@ enum SidebarAppearance {
   }
 }
 
+struct SidebarMasthead: View {
+  let version: String
+
+  var body: some View {
+    VStack(spacing: 3) {
+      HStack(spacing: 7) {
+        ZStack {
+          Image(systemName: "chevron.right")
+            .font(.system(size: 21, weight: .heavy, design: .rounded))
+            .offset(x: -5)
+          Capsule().frame(width: 10, height: 4).offset(x: 7, y: 8)
+        }
+        .frame(width: 25)
+        .foregroundStyle(
+          LinearGradient(
+            colors: [SidebarAppearance.highlight, SidebarAppearance.color(0x769eff)],
+            startPoint: .topLeading, endPoint: .bottomTrailing)
+        )
+        .accessibilityHidden(true)
+        Text("One").font(.system(size: 29, weight: .bold, design: .rounded))
+      }
+      if !version.isEmpty {
+        Text("v\(version)")
+          .font(.system(size: 10, design: .monospaced))
+          .foregroundStyle(.secondary)
+      }
+    }
+    .frame(maxWidth: .infinity)
+    .frame(height: 88)
+    .background {
+      LinearGradient(
+        colors: [SidebarAppearance.color(0x252b42).opacity(0.7), .clear],
+        startPoint: .top, endPoint: .bottom)
+    }
+    .overlay(alignment: .bottom) {
+      Canvas { context, size in
+        let middle = size.width / 2
+        var path = Path()
+        path.move(to: CGPoint(x: 0, y: size.height))
+        path.addQuadCurve(
+          to: CGPoint(x: size.width, y: size.height), control: CGPoint(x: middle, y: -8))
+        context.stroke(
+          path,
+          with: .linearGradient(
+            Gradient(colors: [.clear, SidebarAppearance.color(0x8dbbfb).opacity(0.35), .clear]),
+            startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0)),
+          lineWidth: 1)
+        for i in -5...5 {
+          let t = CGFloat(i) / 6
+          let radius: CGFloat = i == 0 ? 2 : 1
+          let point = CGPoint(x: middle * (1 + t), y: 2 + 10 * t * t)
+          let dot = CGRect(origin: point, size: .zero).insetBy(dx: -radius, dy: -radius)
+          let color =
+            i == 0 ? SidebarAppearance.highlight : SidebarAppearance.connector.opacity(0.6)
+          context.fill(Path(ellipseIn: dot), with: .color(color))
+        }
+      }
+      .frame(height: 12)
+      .allowsHitTesting(false)
+      .accessibilityHidden(true)
+    }
+  }
+}
+
 struct SidebarAgentMark: View {
   let agent: String
   var compact = false
