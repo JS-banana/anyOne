@@ -11,6 +11,7 @@ struct WorkspaceError: Error, Equatable, Sendable {
   var message: String {
     switch status {
     case AnyoneInvalidArgument.rawValue: detail ?? "参数无效"
+    case AnyoneHomeConflict.rawValue: "测试目录与日常数据目录相同，请使用独立的 ANYONE_HOME。"
     case AnyoneQueueFull.rawValue: "工作区忙，请重试"
     case AnyoneUnknownSession.rawValue, AnyoneWorkspaceNotFound.rawValue: "项目、预设或会话已不存在"
     case AnyoneProjectInUse.rawValue: "项目还有未关闭的会话"

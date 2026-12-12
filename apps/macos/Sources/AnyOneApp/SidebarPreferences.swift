@@ -8,7 +8,8 @@ struct SidebarPreferences: Sendable {
   var width: CGFloat = 300
   var collapsed: Set<Int64> = []
 
-  static func load() -> Self {
+  static func load(for instance: WorkspaceInstance) -> Self {
+    guard instance == .standard else { return Self() }
     let defaults = UserDefaults.standard
     let savedWidth = defaults.double(forKey: widthKey)
     let ids = defaults.stringArray(forKey: collapsedKey) ?? []

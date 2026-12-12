@@ -30,7 +30,7 @@ extension MainWindow {
     guard let workspace, window.attachedSheet == nil,
       let project = snapshotValue?.projects.first(where: { $0.id == id })
     else { return }
-    let alert = Self.projectRemovalAlert(project.name)
+    let alert = Self.projectRemovalAlert(project.name, instance: window.instance)
     alert.beginSheetModal(for: window) { [weak self] response in
       guard response == .alertSecondButtonReturn else { return }
       workspace.submit(.removeProject(id)) { [weak self] result in
@@ -41,10 +41,12 @@ extension MainWindow {
     }
   }
 
-  static func projectRemovalAlert(_ name: String) -> NSAlert {
+  static func projectRemovalAlert(
+    _ name: String, instance: WorkspaceInstance = .standard
+  ) -> NSAlert {
     let alert = NSAlert()
     alert.alertStyle = .warning
-    alert.messageText = "移除「\(name)」？"
+    alert.messageText = instance.title("移除「\(name)」？")
     alert.informativeText = "移除会清除该项目的会话记录和保留的终端画面。"
     let cancel = alert.addButton(withTitle: "取消")
     cancel.keyEquivalent = "\r"
@@ -163,6 +165,7 @@ extension MainWindow {
     guard window.isVisible, window.attachedSheet == nil else { return }
     let panel = NSOpenPanel()
     panel.prompt = prompt
+    if let marker = window.instance.marker { panel.message = marker }
     panel.canChooseDirectories = true
     panel.canChooseFiles = false
     panel.canCreateDirectories = false
@@ -201,7 +204,7 @@ extension MainWindow {
   func showCommandError(_ title: String, _ reason: String) {
     guard window.isVisible else { return }
     let alert = NSAlert()
-    alert.messageText = title
+    alert.messageText = window.instance.title(title)
     alert.informativeText = reason
     alert.addButton(withTitle: "好")
     alert.beginSheetModal(for: window)

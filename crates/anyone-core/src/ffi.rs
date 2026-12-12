@@ -69,6 +69,7 @@ pub enum AnyoneStatus {
     AnyoneDaemonChanged = 27,
     AnyoneDaemonExecutableUnavailable = 28,
     AnyoneDaemonAdoptionPending = 29,
+    AnyoneHomeConflict = 30,
 }
 
 impl From<io::Error> for AnyoneStatus {
@@ -504,6 +505,21 @@ pub struct AnyoneWorkspaceEvent {
     pub changes: *const AnyoneGitChangeList,
     /// History outcome only. An empty history has a non-NULL list with zero rows.
     pub history: *const AnyoneHistoryList,
+}
+
+/// True for an explicit, nonempty ANYONE_HOME. No file or process queries.
+#[unsafe(no_mangle)]
+pub extern "C" fn anyone_uses_custom_home() -> bool {
+    boundary(true, || crate::env::custom_home().is_some())
+}
+
+/// After AnyoneAlreadyRunning, check a candidate's open files against the
+/// instance lock. Blocking; call on a background thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn anyone_has_open_app_lock(pid: i32) -> bool {
+    boundary(false, || {
+        crate::env::home().is_ok_and(|home| state::has_open_app_lock(&home, pid))
+    })
 }
 
 /// Opens a workspace and takes the single-instance lock. Blocking; do not

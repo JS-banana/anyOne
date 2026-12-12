@@ -34,6 +34,15 @@ impl Drop for InstanceLock {
     }
 }
 
+/// After a failed flock, match the exact home, including ancestor aliases
+/// such as /tmp. Never fall back to a different instance on a lookup error.
+pub(crate) fn has_open_app_lock(home: &Path, pid: i32) -> bool {
+    let Ok(path) = home.join("run/app.lock").canonicalize() else {
+        return false;
+    };
+    matches!(crate::observe::open_files(pid), Ok(Some(paths)) if paths.contains(&path))
+}
+
 /// The file is never unlinked: old and new contenders must flock the same inode.
 pub(super) fn acquire(home: &Path) -> Result<(InstanceLock, PathBuf), Error> {
     // SAFETY: no inputs and no memory preconditions.
