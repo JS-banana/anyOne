@@ -506,6 +506,31 @@ struct WorkspaceTitleBarTests {
     #expect(empty.nextExpiration == nil && !empty.accounts.contains(where: \.current))
   }
 
+  @Test func shellAgentChangesOnlyTheVisibleIdentityAndKeepsItsOwner() throws {
+    var owner = session("shell")
+    owner.shellAgent = .init(kind: "codex", status: AnyoneRunning.rawValue)
+    let limits = [quota("5h", 92, agent: "codex", remaining: 300)]
+    let initial = Content(session: owner, quotas: limits, now: now)
+    #expect(initial.session?.agent == "codex")
+    #expect(initial.session?.model == nil && initial.session?.effort == nil)
+    #expect(initial.overview.isEmpty && initial.session?.segments.isEmpty == true)
+    owner.usage = .init(observedModel: "gpt-6.2-sol", observedEffort: "high")
+    let active = Content(session: owner, quotas: limits, now: now)
+    #expect(active.session?.model == "gpt-6.2-sol" && active.session?.effort == "high")
+    let source = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [owner], runningCount: 1,
+      preventSleep: false, focused: owner.id, appActive: true, environmentRefresh: nil)
+    let sidebar = WorkspaceSidebarContent(snapshot: source)
+    let row = try #require(sidebar.groups.first?.sessions.first)
+    #expect(row.id == owner.id && row.agent == "codex")
+    #expect(row.title == "Codex" && row.status.running && row.inShell)
+    #expect(owner.agentKind == "shell" && owner.lifecycle == AnyoneReady.rawValue)
+    owner.shellAgent = nil
+    let returned = Content(session: owner, quotas: limits, now: now)
+    #expect(returned.session?.agent == "shell" && returned.session?.model == nil)
+    #expect(WorkspacePresentation.title(owner) == "终端")
+  }
+
   @Test func shellOverviewShowsOnlyUnambiguousActiveAccountsUntilTheirNextReset() throws {
     let records = [
       quota("7d", 80, agent: "codex", remaining: 360),

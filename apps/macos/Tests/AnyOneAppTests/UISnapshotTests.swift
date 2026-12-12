@@ -32,6 +32,7 @@ struct UISnapshotTests {
       "workspace-project-empty.png", "workspace-subcalls-expanded.png", "workspace-subcall-log.png",
       "workspace-subcall-log-stopped.png", "workspace-mixed.png",
       "workspace-subcall-timeline.png", "workspace-subcall-conflict.png",
+      "workspace-shell-agent.png", "workspace-shell-agent-narrow.png",
       "workspace-git-changes.png", "workspace-history.png", "workspace-telemetry-claude.png",
       "workspace-telemetry-agy.png", "workspace-telemetry-codex.png", "workspace-quotas.png",
       "workspace-telemetry-expired.png", "workspace-telemetry-terminal.png",
@@ -52,6 +53,11 @@ struct UISnapshotTests {
       if name.hasPrefix("workspace-settings") || name == "workspace-isolated-settings.png" {
         #expect(image.width == 720 * 2)
         #expect(image.height == 532 * 2)
+        continue
+      }
+      if name == "workspace-shell-agent-narrow.png" {
+        #expect(image.width == 240 * 2)
+        #expect(image.height == (900 - 40) * 2)
         continue
       }
       if name == "workspace-quotas.png" {

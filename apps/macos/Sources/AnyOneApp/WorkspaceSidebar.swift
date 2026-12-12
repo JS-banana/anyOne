@@ -451,6 +451,15 @@ struct WorkspaceSidebar: View {
               .font(.system(size: 13, weight: row.unread ? .bold : selected ? .semibold : .regular))
               .lineLimit(1)
               .frame(maxWidth: .infinity, alignment: .leading)
+            if row.inShell {
+              Text("终端内运行")
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(.white.opacity(0.07), in: Capsule())
+                .fixedSize()
+            }
             Text(relativeTime)
               .font(.system(size: 10))
               .foregroundStyle(.secondary)
@@ -512,7 +521,7 @@ struct WorkspaceSidebar: View {
     .accessibilityValue(
       [
         AgentAppearance.name(row.agent), row.status.text, row.unread ? "未读" : nil, row.model,
-        row.isDefault ? "默认预设" : nil,
+        row.inShell ? "终端内运行" : nil, row.isDefault ? "默认预设" : nil,
         relativeTime,
       ]
       .compactMap { $0 }.joined(separator: "，")
