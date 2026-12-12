@@ -159,7 +159,7 @@ struct WorkspaceSubcallTests {
       started_at_ms: 123_500, ended_at_ms: 0, cpu_ns: 715_000_000,
       stdin_kind: AnyoneSubcallStdinPipeOpen.rawValue,
       stdout_path: cwd, stderr_path: warning, result_path: model,
-      warning: AnyoneSubcallWarningLog.rawValue, warning_line: warning)
+      warning: AnyoneSubcallWarningLog.rawValue, warning_line: warning, timeline_candidate: false)
     var ended = call
     ended.id = 12
     ended.session = secondSession.uuid

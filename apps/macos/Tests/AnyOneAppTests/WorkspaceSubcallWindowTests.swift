@@ -263,7 +263,20 @@ struct WorkspaceSubcallWindowTests {
     let legacy = try #require(
       WorkspaceNotificationTarget(
         userInfo: ["session": call.session.uuidString], launch: launch))
-    #expect(legacy == fromEarlier)
+    #expect(!legacy.isSubcall && fromEarlier.isSubcall)
+    _ = NSApplication.shared
+    let window = MainWindow(size: .init(width: 940, height: 598))
+    defer { window.window.close() }
+    window.showSnapshot(snapshot, selected: call.session, collapsed: [], now: Date(), preview: nil)
+    window.revealNotification(opened)
+    #expect(window.subcallDrawer?.call.id == call.id)
+    window.revealNotification(legacy)
+    #expect(window.subcallDrawer?.call.id == call.id)
+    window.revealNotification(.init(session: call.session, subcall: 99))
+    #expect(window.subcallDrawer == nil && window.selection == call.session)
+    window.openSubcall(call)
+    window.revealNotification(fromEarlier)
+    #expect(window.subcallDrawer == nil && window.selection == call.session)
   }
 
   @Test func automaticDrawerReservesRoomForBothTheTerminalAndItsCursor() {
@@ -365,6 +378,27 @@ struct WorkspaceSubcallWindowTests {
     state.watchSubcalls(of: parent, now: before)
     state.observeSubcalls(in: snapshot, after: empty)
     #expect(state.expandedSubcalls == [parent.id])
+  }
+
+  @Test func automaticDetailsPreferTheFirstUsableCallInTheBatch() {
+    let (base, usable) = fixture(activeCore: 7)
+    let noFiles = WorkspaceSnapshot.Subcall(
+      id: 2, session: usable.session, pid: 80, agentKind: "codex", model: nil, effort: nil,
+      cwd: "/tmp", startedAt: usable.startedAt, endedAt: nil, cpuNS: 0, stdinKind: 0,
+      stdoutPath: nil, stderrPath: nil, resultPath: nil, warning: 0, warningLine: nil)
+    var empty = base
+    empty.subcallsBySession = [:]
+    let state = SidebarState()
+    state.watchSubcalls(of: base.sessions[0], now: usable.startedAt.addingTimeInterval(-1))
+    var batch = base
+    batch.subcallsBySession[usable.session] = [noFiles]
+    #expect(state.observeSubcalls(in: batch, after: empty) == nil)
+    batch.subcallsBySession[usable.session] = [noFiles, usable]
+    #expect(state.observeSubcalls(in: batch, after: empty)?.id == usable.id)
+    var seeking = noFiles
+    seeking.timelineCandidate = true
+    batch.subcallsBySession[usable.session] = [seeking, usable]
+    #expect(state.observeSubcalls(in: batch, after: empty)?.id == seeking.id)
   }
 
   @Test func anEndedCallOrAnInactiveWindowNeverExpands() {

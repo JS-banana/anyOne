@@ -98,6 +98,11 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let resultPath: String?
     let warning: UInt32
     let warningLine: String?
+    var timelineCandidate = false
+
+    var hasAutomaticDetails: Bool {
+      timelineCandidate || WorkspaceSubcallStream.allCases.contains { $0.path(in: self) != nil }
+    }
 
     var isRunning: Bool { endedAt == nil }
   }
@@ -178,7 +183,8 @@ extension WorkspaceSnapshot {
           ? nil : Date(timeIntervalSince1970: Double($0.ended_at_ms) / 1000),
         cpuNS: $0.cpu_ns, stdinKind: $0.stdin_kind, stdoutPath: copy($0.stdout_path),
         stderrPath: copy($0.stderr_path), resultPath: copy($0.result_path),
-        warning: $0.warning, warningLine: copy($0.warning_line))
+        warning: $0.warning, warningLine: copy($0.warning_line),
+        timelineCandidate: $0.timeline_candidate)
     }
     subcallsBySession = Dictionary(grouping: subcalls, by: \.session)
     quotas = UnsafeBufferPointer(start: snapshot.quotas, count: snapshot.quota_count).map {

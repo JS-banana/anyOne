@@ -77,7 +77,7 @@ final class TerminalView: NSView {
     quietAfter = submitted ? 0 : ProcessInfo.processInfo.systemUptime + 1
   }
 
-  private var acceptsAutomaticDetails: Bool {
+  var acceptsAutomaticDetails: Bool {
     inputFocused && hasUsableWorkspaceBinding && !hasMarkedText() && !confirmingPaste
       && !hasPendingInput && pressedKeys.isEmpty && queuedMousePresses.isEmpty
       && NSEvent.pressedMouseButtons == 0 && window?.firstResponder === self

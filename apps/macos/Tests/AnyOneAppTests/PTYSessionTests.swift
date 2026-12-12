@@ -915,7 +915,27 @@ extension PTYSessionTests {
       try #require(nativeWindow.makeFirstResponder(view))
       view.updateInputFocus()
       try await until { !view.hasPendingInput && view.inputFocused }
-      view.noteInteraction(submitted: true)
+      let send = view.sendInput
+      view.sendInput = { _ in }
+      @MainActor func enter(_ flags: NSEvent.ModifierFlags, code: UInt16 = 36) throws {
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+          let key = try #require(
+            NSEvent.keyEvent(
+              with: type, location: .zero, modifierFlags: flags, timestamp: 1,
+              windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+              isARepeat: false, keyCode: code))
+          if type == .keyDown { view.handleKeyDown(key) { _ in } } else { view.keyUp(with: key) }
+        }
+      }
+      for flags in [NSEvent.ModifierFlags.option, .control, .shift] {
+        try enter(flags)
+        #expect(!view.acceptsAutomaticDetails)
+      }
+      try enter(.numericPad, code: 76)
+      #expect(view.acceptsAutomaticDetails)
+      try enter([])
+      #expect(view.acceptsAutomaticDetails)
+      view.sendInput = send
       var offers: [String] = []
       view.whenSafeToPresentDetails { offers.append("interrupted") }
       view.noteInteraction()

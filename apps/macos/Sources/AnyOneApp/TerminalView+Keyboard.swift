@@ -114,7 +114,7 @@ extension TerminalView {
     let hasPreedit = hasMarkedText()
     noteInteraction(
       submitted: !hasPreedit && (event.keyCode == 36 || event.keyCode == 76)
-        && !event.modifierFlags.contains(.shift))
+        && event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty)
     let mapsToAlt = TerminalKey.optionMapsToAlt(event, policy: optionAsAlt)
     // With no composition to protect, an Alt shortcut must not become a
     // plain letter or punctuation event in the current input method.

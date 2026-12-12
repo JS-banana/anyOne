@@ -72,7 +72,7 @@ final class SidebarState {
     let fresh = calls.filter { call in
       call.isRunning && call.startedAt >= watching.since && !prior.contains { $0.id == call.id }
     }
-    guard let first = fresh.first else { return nil }
+    guard !fresh.isEmpty else { return nil }
     if let since = watching.listedSince, !expandedSubcalls.contains(parent),
       fresh.contains(where: { $0.startedAt >= since })
     {
@@ -88,7 +88,7 @@ final class SidebarState {
         $0.id == parent && $0.coreID == watching.core && !$0.displaced
       })
     else { return nil }
-    return first
+    return fresh.first(where: \.hasAutomaticDetails)
   }
 
   func updateTimeRefresh(windowVisible: Bool, sidebarVisible: Bool, runningDrawer: Bool) {

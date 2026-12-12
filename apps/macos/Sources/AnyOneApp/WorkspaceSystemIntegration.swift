@@ -5,10 +5,12 @@ import UserNotifications
 struct WorkspaceNotificationTarget: Equatable, Sendable {
   let session: UUID
   let subcall: UInt64?
+  let isSubcall: Bool
 
   init(session: UUID, subcall: UInt64?) {
     self.session = session
     self.subcall = subcall
+    isSubcall = subcall != nil
   }
 
   // Subcall numbers start over on launch. A stale notification can still
@@ -18,6 +20,7 @@ struct WorkspaceNotificationTarget: Equatable, Sendable {
       return nil
     }
     session = id
+    isSubcall = userInfo["subcall"] != nil
     if userInfo["launch"] as? String == launch.uuidString,
       let value = userInfo["subcall"] as? String, let number = UInt64(value), number > 0
     {

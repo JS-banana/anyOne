@@ -252,16 +252,12 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   private func selectNotifiedSession() {
     guard !terminating, let target = notificationSelection, let mainWindow,
-      let snapshot = mainWindow.snapshotValue
+      mainWindow.snapshotValue != nil
     else { return }
     notificationSelection = nil
     showWindow()
     NSApp.activate()
-    if let session = snapshot.sessions.first(where: { $0.id == target.session }) {
-      mainWindow.revealProject(session.projectID)
-      mainWindow.selectSession(session.id)
-      if let call = target.call(in: snapshot) { mainWindow.openSubcall(call) }
-    }
+    mainWindow.revealNotification(target)
   }
 
   private func loadWorkspaceWelcome(_ workspace: WorkspaceRuntime) async {

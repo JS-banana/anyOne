@@ -489,8 +489,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private func offerSubcallDetails(_ call: WorkspaceSnapshot.Subcall) {
     guard sidebarPreferences.subcalls.autoOpen, subcallDrawer == nil,
-      call.agentKind == "codex"
-        || WorkspaceSubcallStream.allCases.contains(where: { $0.path(in: call) != nil }),
       let terminal, terminal.inputSession?.id == selectedSession?.coreID
     else { return }
     let reading = logFollowRevision
@@ -504,12 +502,23 @@ final class MainWindow: NSObject, NSWindowDelegate {
         let current = self.snapshotValue?.subcallsBySession[call.session]?.first(where: {
           $0.id == call.id
         }),
-        current.isRunning, let terminal = self.terminal,
+        current.isRunning, current.hasAutomaticDetails, let terminal = self.terminal,
         terminal.inputSession?.id == self.selectedSession?.coreID,
         self.terminalPane.canShowAutomatically(cursor: terminal.cursor?.cellFromTop)
       else { return }
       self.presentSubcall(current, focus: false)
     }
+  }
+
+  func revealNotification(_ target: WorkspaceNotificationTarget) {
+    guard let snapshot = snapshotValue,
+      let session = snapshot.sessions.first(where: { $0.id == target.session })
+    else { return }
+    let call = target.call(in: snapshot)
+    if target.isSubcall && call == nil { closeSubcallDrawer(restoreFocus: false) }
+    revealProject(session.projectID)
+    selectSession(session.id)
+    if let call { openSubcall(call) }
   }
 
   func openSubcall(_ requested: WorkspaceSnapshot.Subcall) {
@@ -539,7 +548,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     subcallDrawer = drawer
     sidebarState.viewedSubcallID = call.id
     terminalPane.showDrawer(drawer)
-    if call.agentKind == "codex" {
+    if focus ? call.agentKind == "codex" : call.timelineCandidate {
       followSubcallTimeline()
     } else {
       followSubcallLog(drawer.streams.first)
