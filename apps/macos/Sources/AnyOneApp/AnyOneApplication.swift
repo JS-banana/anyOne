@@ -109,6 +109,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     let main = MainWindow(
       size: NSSize(width: 1080, height: 720), terminal: terminal, instance: instance)
     mainWindow = main
+    main.onTerminalFontSizeChanged = { [instance] in $0.save(for: instance) }
     main.onOpenSettings = { [weak self] in self?.showProfileSettings() }
     main.window.contentMinSize = NSSize(width: 720, height: 440)
     main.window.animationBehavior = .none
@@ -164,7 +165,12 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       return
     case .run, .attach:
       NSApp.activate(ignoringOtherApps: true)
-      installMenu()
+      Task {
+        let size = await onUtility { [instance] in TerminalFontSize.load(for: instance) }
+        guard !terminating else { return }
+        mainWindow?.configureStandaloneFont(size)
+        installMenu()
+      }
       DispatchQueue.global(qos: .utility).async {
         FileHandle.standardError.write(
           Data("窗口已打开；如果没看到，按 ⌘Tab 切换到 anyOne\n".utf8))
@@ -198,7 +204,6 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       openingWorkspace = nil
       guard !terminating else { return }
       mainWindow?.setSidebarPreferences(preferences, persist: true)
-      mainWindow?.onTerminalFontSizeChanged = { [instance] in $0.save(for: instance) }
       mainWindow?.connect(workspace, fontSize: fontSize)
       _ = workspace.observe { [weak self] snapshot in self?.updateSystemIntegration(snapshot) }
       if let snapshot = workspace.snapshot { updateSystemIntegration(snapshot) }
@@ -455,6 +460,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       file.submenu?.addItem(
         withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
       menu.addItem(file)
+      if let mainWindow, terminal != nil { menu.addItem(mainWindow.terminalViewMenu()) }
     }
     let edit = NSMenuItem()
     edit.submenu = NSMenu(title: "编辑")

@@ -79,6 +79,35 @@ struct TerminalPointerTests {
     }.value
   }
 
+  @Test func partialSelectionSurvivesANewSoftWrapInsideChineseText() async throws {
+    try await Task.detached {
+      let original = TerminalFonts(scale: 1)
+      let runtime = try TerminalRuntime()
+      let line = "prefix 一二三四五六七八九 end"
+      let id = try runtime.replay(
+        Data(line.utf8), grid: .init(cols: 36, rows: 4), metrics: original.metrics)
+      let input = TerminalInputSession(runtime: runtime, id: id)
+      let m = original.metrics
+      for (action, col) in [
+        (ANYONE_MOUSE_PRESS, 7), (ANYONE_MOUSE_MOTION, 22), (ANYONE_MOUSE_RELEASE, 22),
+      ] {
+        input.mouse(
+          AnyoneMouseEvent(
+            action: UInt32(action), button: UInt32(ANYONE_MOUSE_LEFT),
+            x_px: Double(col * m.width + 2), y_px: Double(m.height / 2), modifiers: 0,
+            click_count: 1))
+      }
+      let selection = try input.selectionSnapshot().get()
+      try #require(selection?.contains("二三四五六七") == true && selection?.contains("prefix") == false)
+      let metrics = TerminalFonts(scale: 2, size: .init(24)).metrics
+      let status = anyone_session_resize(
+        runtime.raw, id, 15, 4, UInt16(metrics.width), UInt16(metrics.height))
+      try #require(status == UInt32(AnyoneOk.rawValue))
+      #expect(try input.selectionSnapshot().get() == selection)
+      withExtendedLifetime(runtime) {}
+    }.value
+  }
+
   @Test func pointerStyleFollowsMouseReporting() {
     let reporting = TerminalMouseMode(reporting: true, motion: true)
     #expect(TerminalMouseMode().cursorStyle(shiftHeld: false) == .iBeam)

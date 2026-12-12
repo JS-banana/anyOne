@@ -368,6 +368,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateSidebar()
   }
 
+  func configureStandaloneFont(_ value: TerminalFontSize) {
+    guard workspace == nil, let terminal else { return }
+    terminalFontSize = value
+    terminal.setFontSize(value)
+    window.handleShortcut = { [weak self] action in
+      guard case .fontSize = action else { return false }
+      return self?.perform(action) == true
+    }
+  }
+
   func changeTerminalFontSize(_ change: TerminalFontSize.Change) {
     let next = terminalFontSize.applying(change)
     guard next != terminalFontSize else { return }

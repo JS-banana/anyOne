@@ -896,6 +896,66 @@ extension PTYSessionTests {
     return false
   }
 
+  @Test @MainActor func reopeningAtDefaultSizeResizesEvenUnselectedBackgroundPTYs() async throws {
+    try await withDaemonHome { home in
+      let fixtures = try await Task.detached {
+        let fixture = try Self.workspaceFixtures(in: home)
+        _ = try Self.makeExecutable(
+          #"""
+          #!/bin/sh
+          report() { /bin/stty size > grid; }
+          trap report WINCH
+          report
+          while :; do /bin/sleep .1; done
+          """#, in: home, name: "fake-shell")
+        return fixture
+      }.value
+      let (daemon, project, second) = fixtures
+      let surface = TerminalSurfaceSize(width: 882, height: 512, scale: 1)
+      for points in [22, 14] {
+        let workspace = try await WorkspaceRuntime.open(
+          home: home, daemonURL: daemon, refreshEnvironment: false)
+        let view = TerminalView(workspace: workspace)
+        let outcome: Result<Void, any Error>
+        do {
+          try await until { workspace.snapshot != nil }
+          if points == 22 {
+            let profile = try #require(
+              workspace.snapshot?.profiles.first { $0.agentKind == "shell" })
+            guard case .project(let id) = try await submit(.addProject(project.path), to: workspace)
+            else { throw WorkspaceTestError.unexpectedOutcome }
+            _ = try await createPair(workspace, project: id, preset: profile.id, cwd: second)
+          }
+          try await until { workspace.snapshot?.sessions.filter { $0.coreID != nil }.count == 2 }
+          view.setFontSize(TerminalFontSize(points))
+          view.updateSurface(surface, attached: true, showing: false)
+          let match = await onUtility {
+            let grid = surface.grid(TerminalFonts(scale: 1, size: .init(points)).metrics)
+            let limit = ContinuousClock.now + .seconds(4)
+            repeat {
+              if [project, second].allSatisfy({ dir in
+                let line = try? String(contentsOf: dir.appending(path: "grid"), encoding: .utf8)
+                return line?.split(whereSeparator: \.isWhitespace).compactMap { UInt16($0) }
+                  == [grid.rows, grid.cols]
+              }) {
+                return true
+              }
+              Thread.sleep(forTimeInterval: 0.02)
+            } while ContinuousClock.now < limit
+            return false
+          }
+          try #require(match, "PTY size on reattach at \(points) pt")
+          #expect(view.inputSession == nil && workspace.snapshot?.focused == nil)
+          #expect(workspace.snapshot?.sessions.allSatisfy { !$0.visible } == true)
+          outcome = .success(())
+        } catch { outcome = .failure(error) }
+        await withCheckedContinuation { done in view.stop { done.resume() } }
+        await workspace.shutdown()
+        try outcome.get()
+      }
+    }
+  }
+
   @Test @MainActor func terminalZoomUpdatesAllLiveGridsAndKeepsTheSameSessions() async throws {
     _ = NSApplication.shared
     let native = VisibleKeyWorkspaceWindow(

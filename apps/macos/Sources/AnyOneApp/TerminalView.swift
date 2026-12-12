@@ -33,7 +33,6 @@ final class TerminalView: NSView {
   private var reflowTask: Task<Void, Never>?
   private var reflowSize: TerminalSurfaceSize?
   private var reflowIDs: Set<UInt64> = []
-  private var hasZoomed = false
   private var visible = false
   private var ready = false
   private var rendering = false
@@ -209,7 +208,6 @@ final class TerminalView: NSView {
     zoomTask = nil
     guard !stopped, !failed, fontSize != requestedFont else { return }
     fontSize = requestedFont
-    hasZoomed = true
     if let surface { updateSurface(surface, attached: surfaceAttached, showing: visible) }
   }
 
@@ -331,8 +329,9 @@ final class TerminalView: NSView {
       reflowIDs = []
       return
     }
-    // An explicit reset while detached must also reach the other PTYs on reattach.
-    guard hasZoomed, let sessions = workspace.snapshot?.sessions else { return }
+    // A daemon can still have the previous launch's grid, even when the
+    // current launch uses the default size and no zoom key was pressed.
+    guard let sessions = workspace.snapshot?.sessions else { return }
     let ids = Set(
       sessions.compactMap {
         !$0.displaced && WorkspacePresentation.isLive($0) ? $0.coreID : nil

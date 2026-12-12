@@ -105,14 +105,19 @@ extension MainWindow: NSMenuItemValidation {
     let projects = NSMenu(title: "项目")
     for shortcut in WorkspaceShortcut.projectMenu { projects.addItem(makeItem(shortcut)) }
 
-    let view = NSMenu(title: "显示")
-    for shortcut in WorkspaceShortcut.viewMenu { view.addItem(makeItem(shortcut)) }
-
-    return [sessions, projects, view].map { menu in
+    return [sessions, projects].map { menu in
       let item = NSMenuItem()
       item.submenu = menu
       return item
-    }
+    } + [terminalViewMenu()]
+  }
+
+  func terminalViewMenu() -> NSMenuItem {
+    let view = NSMenu(title: "显示")
+    for shortcut in WorkspaceShortcut.viewMenu { view.addItem(makeItem(shortcut)) }
+    let item = NSMenuItem()
+    item.submenu = view
+    return item
   }
 
   private func makeItem(_ shortcut: WorkspaceShortcut) -> NSMenuItem {
@@ -159,11 +164,14 @@ extension MainWindow: NSMenuItemValidation {
 
   private func canPerform(_ action: WorkspaceShortcut.Action) -> Bool {
     let historyShortcut = action == .history || action == .reopenLatest
-    guard workspace != nil, window.attachedSheet == nil,
+    guard window.attachedSheet == nil,
       window.isKeyWindow || (historyShortcut && historyHasKeyWindow)
     else { return false }
+    guard workspace != nil || WorkspaceShortcut.viewMenu.contains(where: { $0.action == action })
+    else { return false }
     switch action {
-    case .fontSize(let change): return terminalFontSize.applying(change) != terminalFontSize
+    case .fontSize(let change):
+      return terminal != nil && terminalFontSize.applying(change) != terminalFontSize
     case .newSession: return currentProject != nil && defaultProfile != nil
     case .newTerminal: return snapshotValue != nil
     case .choosePreset: return currentProject != nil
