@@ -39,6 +39,8 @@ final class WorkspaceSubcallDrawer: NSView {
     heading.font = .systemFont(ofSize: 14, weight: .semibold)
     heading.lineBreakMode = .byTruncatingTail
     heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    status.lineBreakMode = .byTruncatingTail
+    status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     cwd.lineBreakMode = .byTruncatingMiddle
     cwd.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     closeButton.bezelStyle = .rounded
@@ -78,6 +80,7 @@ final class WorkspaceSubcallDrawer: NSView {
     header.setHuggingPriority(.required, for: .vertical)
     header.widthAnchor.constraint(equalTo: details.widthAnchor, constant: -27).isActive = true
     cwd.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor).isActive = true
+    status.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor).isActive = true
     warning.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor).isActive = true
     followNotice.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor).isActive = true
 
@@ -168,7 +171,11 @@ final class WorkspaceSubcallDrawer: NSView {
 
   func refreshTime(_ now: Date) {
     let text =
-      "\(WorkspacePresentation.subcallStatus(call)) · \(WorkspacePresentation.subcallDuration(call, now: now))"
+      [
+        WorkspacePresentation.subcallStatus(call),
+        WorkspacePresentation.subcallDuration(call, now: now),
+        WorkspacePresentation.subcallCPU(call),
+      ].joined(separator: " · ")
     if status.stringValue != text { status.stringValue = text }
   }
 

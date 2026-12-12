@@ -292,6 +292,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     return UISnapshot.png(for: view)
   }
 
+  func snapshotSidebarPNG(width: CGFloat, contrast: ColorSchemeContrast? = nil) -> Data? {
+    sidebarHost.rootView.previewContrast = contrast
+    sidebarPreferences.width = width
+    restoreSidebarWidth()
+    window.contentView?.layoutSubtreeIfNeeded()
+    return UISnapshot.png(for: sidebarHost.view)
+  }
+
   func showSnapshot(
     _ snapshot: WorkspaceSnapshot, selected: UUID?, collapsed: Set<Int64>, now: Date,
     expandedSubcalls: Set<UUID> = [], preview: NSView?
@@ -380,6 +388,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
       focusFailure = nil
       terminal?.bind(to: nil)
     }
+    let selected = selectedSession
+    let projectOpen = selected.map { !sidebarPreferences.collapsed.contains($0.projectID) } ?? false
+    sidebarState.observeSubcalls(
+      in: snapshot, after: previous, selected: selected,
+      visible: projectOpen && !sidebar.isCollapsed && window.isKeyWindow && isWindowVisible,
+      now: Date())
     updateWorkspacePresentation()
     if let history = historyPopover,
       previous?.historyRevision != snapshot.historyRevision

@@ -4,75 +4,95 @@ struct WorkspaceSidebarSubcalls: View {
   let state: SidebarState
   let row: WorkspaceSidebarContent.Row
   let openSubcall: (WorkspaceSnapshot.Subcall) -> Void
+  let contrast: ColorSchemeContrast
+  @FocusState private var focusedCall: UInt64?
 
   var body: some View {
-    // Only these views depend on the one-second clock.
+    // The one-second clock invalidates the call list, never the session rows.
     let now = row.subcalls.contains(where: \.isRunning) ? state.subcallNow : .distantPast
     if let summary = WorkspacePresentation.subcallSummary(
       row.subcalls, extraRunning: row.extraRunningSubcalls, now: now)
     {
       let expanded = summary.canExpand && state.expandedSubcalls.contains(row.id)
-      VStack(spacing: 1) {
+      VStack(spacing: 0) {
         if summary.canExpand {
-          summaryButton(summary, expanded: expanded)
+          Button(action: toggle) {
+            header(expanded: expanded)
+          }
+          .buttonStyle(.plain)
+          .focusable(interactions: .activate)
+          .onKeyPress(.return) {
+            toggle()
+            return .handled
+          }
+          .accessibilityLabel(summary.statusText)
+          .accessibilityValue(
+            ([expanded ? "已展开" : "已折叠", summary.accessibilityWarning].compactMap { $0 }
+              + row.alerts).joined(separator: "，")
+          )
+          .accessibilityHint(expanded ? "收起子调用" : "展开子调用")
+          .help(([summary.text] + row.alerts).joined(separator: "\n"))
         } else {
-          summaryLabel(summary, expanded: nil)
+          header(expanded: nil)
             .accessibilityLabel(summary.text)
         }
         if expanded {
           ForEach(row.subcalls) { call in
             subcallRow(call, now: now)
-              .padding(.leading, 36)
-              .padding(.trailing, 3)
+              .overlay(alignment: .leading) {
+                SidebarBranch(last: call.id == row.subcalls.last?.id)
+                  .stroke(
+                    SidebarAppearance.connector.opacity(contrast == .increased ? 1 : 0.61),
+                    lineWidth: 1
+                  )
+                  .frame(width: 15)
+                  .padding(.leading, 42)
+                  .allowsHitTesting(false)
+                  .accessibilityHidden(true)
+              }
           }
         }
       }
+      .padding(.bottom, 4)
     }
   }
 
-  private func summaryButton(
-    _ summary: WorkspacePresentation.SubcallSummary, expanded: Bool
-  ) -> some View {
-    let value = [expanded ? "已展开" : "已折叠", summary.accessibilityWarning]
-      .compactMap { $0 }.joined(separator: "，")
-    return Button(action: toggle) {
-      summaryLabel(summary, expanded: expanded)
-    }
-    .buttonStyle(.plain)
-    .focusable(interactions: .activate)
-    .onKeyPress(.return) {
-      toggle()
-      return .handled
-    }
-    .accessibilityLabel(summary.statusText)
-    .accessibilityValue(value)
-    .accessibilityHint(expanded ? "收起明细" : "展开查看")
-    .help(summary.text)
-  }
-
-  private func summaryLabel(
-    _ summary: WorkspacePresentation.SubcallSummary, expanded: Bool?
-  ) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 5) {
-      Text(summary.text)
-        .lineLimit(2)
-        .multilineTextAlignment(.leading)
-        .fontWidth(.condensed)
-        .minimumScaleFactor(0.9)
-        .truncationMode(.tail)
-        .frame(maxWidth: .infinity, alignment: .leading)
-      if let expanded {
-        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+  private func header(expanded: Bool?) -> some View {
+    let running = row.runningSubcalls
+    let ended = row.endedSubcalls
+    return VStack(alignment: .leading, spacing: 3) {
+      HStack(spacing: 5) {
+        Image(systemName: expanded == true ? "chevron.down" : "chevron.right")
           .font(.system(size: 8, weight: .semibold))
+          .opacity(expanded == nil ? 0 : 1)
+          .frame(width: 10)
           .accessibilityHidden(true)
+        Text("子调用")
+        if running > 0 {
+          Text("\(running) 运行中").foregroundStyle(SidebarAppearance.color(0x95c5fa))
+        }
+        if running > 0 && ended > 0 { Text("·").accessibilityHidden(true) }
+        if ended > 0 { Text("\(ended) 已结束") }
+        Spacer(minLength: 0)
+      }
+      if expanded != true, let warning = row.warning {
+        let alerts = row.alerts
+        let label = alerts.count == 1 ? alerts[0] : "\(alerts.count) 个子调用有告警"
+        Label(label, systemImage: "exclamationmark.triangle.fill")
+          .foregroundStyle(SidebarAppearance.color(warning.rgb))
+          .padding(.leading, 15)
+      }
+      if row.extraRunningSubcalls > 0 {
+        Text("其中 \(row.extraRunningSubcalls) 个未列出")
+          .padding(.leading, 15)
       }
     }
     .font(.system(size: 10, weight: .medium))
-    .foregroundStyle(subcallColor(summary.warning))
-    .padding(.vertical, 4)
+    .foregroundStyle(.secondary)
+    .padding(.vertical, 5)
+    .padding(.leading, 37)
+    .padding(.trailing, 6)
     .contentShape(Rectangle())
-    .padding(.leading, 40)
-    .padding(.trailing, 7)
   }
 
   private func toggle() {
@@ -84,45 +104,69 @@ struct WorkspaceSidebarSubcalls: View {
     let name = WorkspacePresentation.subcallName(call)
     let directory = (call.cwd as NSString).lastPathComponent
     let duration = WorkspacePresentation.subcallDuration(call, now: now)
-    let cpu = WorkspacePresentation.subcallCPU(call)
     let status = WorkspacePresentation.subcallStatus(call)
     let warning = WorkspacePresentation.subcallWarning(call)
-    let message = warning?.message(line: call.warningLine)
-    let details = [name, directory, duration, cpu, status, message].compactMap { $0 }
-      .filter { !$0.isEmpty }
-    let path = directory.isEmpty ? "" : " · …/\(directory)"
-    let metadata = Text("\(path) · \(duration) · \(cpu) · \(status)").foregroundColor(.secondary)
-    let shape = RoundedRectangle(cornerRadius: 5)
+    let details = [
+      name, call.cwd, duration, WorkspacePresentation.subcallCPU(call), status,
+      warning?.message(line: call.warningLine),
+    ].compactMap { $0 }.filter { !$0.isEmpty }
+    let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
 
     return Button {
       openSubcall(call)
     } label: {
-      HStack(spacing: 3) {
+      HStack(spacing: 6) {
+        SidebarAgentMark(agent: call.agentKind, compact: true)
         VStack(alignment: .leading, spacing: 3) {
-          Text("\(Text(name).foregroundColor(.primary))\(metadata)")
-            .lineLimit(1)
-            .fontWidth(.condensed)
-            .minimumScaleFactor(0.9)
-            .truncationMode(.middle)
-          if let message {
-            Text(warning == .log ? "⚠ \(message)" : message)
-              .foregroundStyle(subcallColor(warning))
-              .lineLimit(1)
+          HStack(spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+              Text(name).fixedSize()
+              Text(WorkspacePresentation.subcallName(call, includeEffort: false)).fixedSize()
+              Text(call.agentKind)
+            }
+            .font(.system(size: 11, weight: .medium))
+            Spacer(minLength: 0)
+            Text(duration)
+              .font(.system(size: 10, design: .monospaced))
+              .foregroundStyle(.secondary)
+              .fixedSize()
           }
+          HStack(spacing: 4) {
+            Text(status).fixedSize()
+            if let warning {
+              HStack(spacing: 3) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                Text(warning.shortReason)
+              }
+              .foregroundStyle(SidebarAppearance.color(warning.rgb))
+            } else if !directory.isEmpty {
+              Text("· \(directory)").truncationMode(.middle)
+            }
+          }
+          .font(.system(size: 10))
+          .foregroundStyle(.secondary)
         }
+        .lineLimit(1)
         .frame(maxWidth: .infinity, alignment: .leading)
         Image(systemName: "chevron.right")
-          .font(.system(size: 7, weight: .semibold))
+          .font(.system(size: 8, weight: .semibold))
           .foregroundStyle(.secondary)
       }
-      .font(.system(size: 10))
-      .padding(4)
-      .background(selected ? Color(red: 0.14, green: 0.18, blue: 0.25) : .clear, in: shape)
-      .overlay(shape.strokeBorder(selected ? Color(red: 0.29, green: 0.38, blue: 0.53) : .clear))
+      .padding(.horizontal, 5)
+      .padding(.vertical, 5)
+      .background(selected ? SidebarAppearance.color(0x293950) : .clear, in: shape)
+      .overlay {
+        if selected || focusedCall == call.id {
+          shape.strokeBorder(
+            focusedCall == call.id ? Color.accentColor : SidebarAppearance.connector,
+            lineWidth: focusedCall == call.id ? 2 : 1)
+        }
+      }
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .focusable(interactions: .activate)
+    .focused($focusedCall, equals: call.id)
     .onKeyPress(.return) {
       openSubcall(call)
       return .handled
@@ -131,13 +175,7 @@ struct WorkspaceSidebarSubcalls: View {
     .accessibilityAddTraits(selected ? .isSelected : [])
     .accessibilityHint("打开日志")
     .help(details.joined(separator: "\n"))
-  }
-
-  private func subcallColor(_ warning: WorkspacePresentation.SubcallWarning?) -> Color {
-    guard let rgb = warning?.rgb else { return .secondary }
-    return Color(
-      red: Double((rgb >> 16) & 0xff) / 255,
-      green: Double((rgb >> 8) & 0xff) / 255,
-      blue: Double(rgb & 0xff) / 255)
+    .padding(.leading, 54)
+    .padding(.trailing, 3)
   }
 }
