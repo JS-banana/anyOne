@@ -8,6 +8,7 @@ final class SidebarState {
   var now = Date()
   var subcallNow = Date()
   var canManage = false
+  private var tracksVisible = false
   var daemonRestartRequested = false
   var focusRequest = 0
   var expandedSubcalls: Set<UUID> = []
@@ -48,6 +49,8 @@ final class SidebarState {
   }
 
   func updateTimeRefresh(windowVisible: Bool, sidebarVisible: Bool, runningDrawer: Bool) {
+    let visible = windowVisible && sidebarVisible
+    if tracksVisible != visible { tracksVisible = visible }
     if windowVisible, sidebarVisible, !content.visibleSessions.isEmpty {
       if sessionTimeRefresh == nil {
         now = Date()
@@ -68,6 +71,8 @@ final class SidebarState {
       subcallTimeRefresh = nil
     }
   }
+
+  func showsFlow(reduceMotion: Bool) -> Bool { tracksVisible && !reduceMotion }
 
   func stopTimeRefresh() {
     updateTimeRefresh(windowVisible: false, sidebarVisible: false, runningDrawer: false)
@@ -111,6 +116,7 @@ struct WorkspaceSidebar: View {
   var restartDaemon: () -> Void = {}
   var openSettings: () -> Void = {}
   @Environment(\.colorSchemeContrast) private var systemContrast
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var previewContrast: ColorSchemeContrast?
   private var contrast: ColorSchemeContrast { previewContrast ?? systemContrast }
   @FocusState private var focusedSession: UUID?
@@ -118,34 +124,29 @@ struct WorkspaceSidebar: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      VStack(spacing: 3) {
-        HStack(spacing: 8) {
-          Image(systemName: "chevron.right.2")
-            .font(.system(size: 20, weight: .semibold))
-            .foregroundStyle(.blue)
-            .accessibilityHidden(true)
-          Text("One").font(.system(size: 30, weight: .semibold))
-        }
-        if !state.version.isEmpty {
-          Text("v\(state.version)")
-            .font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(.secondary)
-        }
-      }
-      .padding(.top, 21)
-      .padding(.bottom, 20)
+      SidebarMasthead(version: state.version)
 
-      HStack {
-        Text("当前项目 \(state.content.groups.count) · \(state.content.sessionCount) 会话")
+      HStack(spacing: 7) {
+        Text("当前项目")
           .font(.system(size: 12, weight: .semibold))
-          .foregroundStyle(.secondary)
           .accessibilityAddTraits(.isHeader)
+        Text("\(state.content.groups.count)")
+          .font(.system(size: 10, weight: .semibold, design: .rounded))
+          .monospacedDigit()
+          .padding(.horizontal, 5)
+          .frame(minWidth: 17, minHeight: 17)
+          .background(.white.opacity(0.075), in: Capsule())
+          .accessibilityLabel("\(state.content.groups.count) 个项目")
         Spacer(minLength: 4)
+        Text("\(state.content.sessionCount) 会话")
+          .font(.system(size: 11, weight: .medium))
+          .monospacedDigit()
         plus("添加项目", action: addProject)
           .disabled(!state.canManage)
           .focusable(interactions: .activate)
           .focused($addProjectFocused)
       }
+      .foregroundStyle(.secondary)
       .padding(.horizontal, 14)
       .padding(.bottom, 6)
 
@@ -307,36 +308,24 @@ struct WorkspaceSidebar: View {
         VStack(spacing: 0) {
           ForEach(group.sessions) { session in
             let selected = state.content.selected == session.id
+            let running = session.status.running || session.runningSubcalls > 0
             VStack(spacing: 0) {
               sessionRow(session)
                 .padding(.vertical, 2)
+                .flowDestination(running: running, selected: selected)
               if !session.subcalls.isEmpty || session.extraRunningSubcalls > 0 {
                 WorkspaceSidebarSubcalls(
                   state: state, row: session, openSubcall: openSubcall, contrast: contrast)
               }
             }
             .overlay(alignment: .leading) {
-              ZStack(alignment: .topLeading) {
-                SidebarBranch(
-                  last: session.id == group.sessions.last?.id,
-                  elbow: SidebarAppearance.sessionHeight / 2
-                )
-                .stroke(
-                  SidebarAppearance.connector.opacity(contrast == .increased ? 1 : 0.55),
-                  lineWidth: contrast == .increased ? 1.5 : 1)
-                if selected {
-                  SidebarBranch(last: true, elbow: SidebarAppearance.sessionHeight / 2)
-                    .stroke(SidebarAppearance.highlight, lineWidth: 1.5)
-                    .shadow(color: SidebarAppearance.highlight.opacity(0.6), radius: 3)
-                }
-              }
-              .frame(width: 18)
-              .padding(.leading, 11)
-              .allowsHitTesting(false)
-              .accessibilityHidden(true)
+              SidebarTrack(
+                kind: .session, last: session.id == group.sessions.last?.id,
+                selected: selected, running: running, contrast: contrast)
             }
           }
         }
+        .flowRail(.session, visible: state.showsFlow(reduceMotion: reduceMotion))
         .padding(.horizontal, 5)
         .padding(.bottom, 5)
       }
