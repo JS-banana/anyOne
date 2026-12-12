@@ -90,6 +90,7 @@ pub struct Detection {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Error {
     MissingHome,
+    HomeConflict,
     MissingShell,
     NoMarker,
     MalformedOutput,
@@ -290,9 +291,46 @@ pub(super) fn custom_home() -> Option<PathBuf> {
 }
 
 pub(super) fn home() -> Result<PathBuf, Error> {
-    custom_home()
-        .or_else(|| env::home_dir().map(|home| home.join(".anyone")))
-        .ok_or(Error::MissingHome)
+    resolve_home(&env::home_dir().ok_or(Error::MissingHome)?, custom_home())
+}
+
+fn resolve_home(user: &Path, custom: Option<PathBuf>) -> Result<PathBuf, Error> {
+    let default = user.join(".anyone");
+    let Some(path) = custom else {
+        return Ok(default);
+    };
+    if path == default {
+        return Err(Error::HomeConflict);
+    }
+
+    // An explicit override must never put a test badge on the daily workspace.
+    // Check ancestor aliases without following a final symlink on behalf of
+    // prepare_home, which must still reject such a directory.
+    let resolved = match path.canonicalize() {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            {
+                return Err(Error::MissingHome);
+            }
+            path.clone()
+        }
+        Err(_) => return Err(Error::MissingHome),
+    };
+    if resolved
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".anyone"))
+    {
+        let parent = resolved.parent().ok_or(Error::MissingHome)?;
+        if let Ok(parent) = parent.canonicalize()
+            && parent == user.canonicalize().map_err(|_| Error::MissingHome)?
+        {
+            return Err(Error::HomeConflict);
+        }
+    }
+    Ok(path)
 }
 
 fn is_private_dir(home: &Path) -> bool {

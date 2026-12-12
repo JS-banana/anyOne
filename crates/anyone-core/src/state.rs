@@ -59,6 +59,7 @@ pub enum Error {
     SpawnUncertain,
     Stopped,
     AlreadyRunning,
+    HomeConflict,
     NotFound,
     Invalid,
     InvalidProfile(crate::profile::FieldError),

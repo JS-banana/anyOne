@@ -110,6 +110,7 @@ enum AnyoneStatus
   AnyoneDaemonChanged = 27,
   AnyoneDaemonExecutableUnavailable = 28,
   AnyoneDaemonAdoptionPending = 29,
+  AnyoneHomeConflict = 30,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;

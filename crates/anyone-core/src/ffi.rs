@@ -69,6 +69,7 @@ pub enum AnyoneStatus {
     AnyoneDaemonChanged = 27,
     AnyoneDaemonExecutableUnavailable = 28,
     AnyoneDaemonAdoptionPending = 29,
+    AnyoneHomeConflict = 30,
 }
 
 impl From<io::Error> for AnyoneStatus {
