@@ -252,7 +252,8 @@ impl Transcripts {
 
     fn stage_quotas(
         &mut self,
-        row: &store::Session,
+        source: &str,
+        directory: Option<&Path>,
         current: &mut Quotas,
         windows: Windows,
     ) -> bool {
@@ -260,11 +261,13 @@ impl Transcripts {
         for (window, obs) in Window::ALL.into_iter().zip(windows) {
             let Some(obs) = obs else { continue };
             let key = Key {
-                agent_kind: row.agent_kind.clone(),
-                account: quotas::account(row.vendor_data_dir.as_deref()).into_owned(),
+                agent_kind: source.to_owned(),
+                account: quotas::account(directory).into_owned(),
                 window,
             };
-            if obs.newer_than(current.get(&key).copied()) {
+            if (0.0..=100.0).contains(&obs.used_percent)
+                && obs.newer_than(current.get(&key).copied())
+            {
                 current.insert(key.clone(), obs);
                 self.pending_quotas.insert(key, obs);
                 changed = true;
@@ -286,7 +289,13 @@ impl Transcripts {
         let (windows, changed) = self.tap.observe(home, uuid, row);
         self.tap_dirty |= changed;
         self.metadata_dirty |= changed;
-        self.stage_quotas(row, quotas, windows) || changed
+        let directory = row.vendor_data_dir.as_deref();
+        let mut updated = self.stage_quotas(&row.agent_kind, directory, quotas, windows.primary);
+        if row.agent_kind == "agy" {
+            updated |=
+                self.stage_quotas(quotas::AGY_PARTNER, directory, quotas, windows.agy_partner);
+        }
+        updated || changed
     }
 }
 
@@ -544,7 +553,12 @@ impl State {
                                 self.push.pending = true;
                             }
                             let windows = std::mem::take(&mut usage.quotas);
-                            self.push.pending |= t.stage_quotas(&s.row, &mut self.quotas, windows);
+                            self.push.pending |= t.stage_quotas(
+                                &s.row.agent_kind,
+                                s.row.vendor_data_dir.as_deref(),
+                                &mut self.quotas,
+                                windows,
+                            );
                         }
                         if kind == AgentKind::Pi {
                             let cost = t

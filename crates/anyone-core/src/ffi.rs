@@ -308,7 +308,7 @@ pub struct AnyoneQuotaSnapshot {
     pub agent_kind: AnyoneText,
     /// Nonzero, stable for this workspace lifetime.
     pub account_id: u32,
-    /// "5h" or "7d".
+    /// "5h" or "7d" for the default pool. "3p-5h" or "3p-7d" for agy partner models.
     pub window: AnyoneText,
     pub used_percent: f64,
     /// Unix epoch milliseconds. Zero when unknown.

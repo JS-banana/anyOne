@@ -18,7 +18,7 @@ use crate::{
         quotas::{Observation, Windows, seconds_to_ms},
     },
 };
-use payload::{AgyReset, ClaudeEffort, Delivery, Fields, VERSION};
+use payload::{AgyReset, AgyWindow, ClaudeEffort, Delivery, Fields, VERSION};
 use std::{
     fs::{self, File, Metadata},
     io::Read,
@@ -102,6 +102,12 @@ fn is_scratch(name: &str) -> bool {
 }
 
 #[derive(Default)]
+pub(super) struct TapQuotas {
+    pub primary: Windows,
+    pub agy_partner: Windows,
+}
+
+#[derive(Default)]
 pub(super) struct TapFile {
     modified: Option<SystemTime>,
     #[cfg(test)]
@@ -163,8 +169,8 @@ impl TapFile {
         home: &Path,
         uuid: Uuid,
         row: &mut store::Session,
-    ) -> (Windows, bool) {
-        let mut windows = Windows::default();
+    ) -> (TapQuotas, bool) {
+        let mut windows = TapQuotas::default();
         let Some(delivery) = self.read(home, uuid) else {
             return (windows, false);
         };
@@ -183,7 +189,7 @@ impl TapFile {
         let (model, effort, cost) = match (row.agent_kind.as_str(), delivery.fields) {
             ("claude", Fields::Claude(fields)) => {
                 if let Some(limits) = fields.rate_limits {
-                    windows = [limits.five_hour, limits.seven_day].map(|window| {
+                    windows.primary = [limits.five_hour, limits.seven_day].map(|window| {
                         let window = window?;
                         let used = window.used_percentage.filter(|percent| *percent >= 0.0)?;
                         Some(observation(used, window.resets_at.and_then(seconds_to_ms)))
@@ -200,7 +206,7 @@ impl TapFile {
             }
             ("agy", Fields::Agy(fields)) => {
                 if let Some(quota) = fields.quota {
-                    windows = [quota.five_hour, quota.seven_day].map(|window| {
+                    let read_window = |window: Option<AgyWindow>| {
                         let window = window?;
                         let remaining = window
                             .remaining_fraction
@@ -213,7 +219,10 @@ impl TapFile {
                             None => None,
                         };
                         Some(observation((1.0 - remaining) * 100.0, resets))
-                    });
+                    };
+                    windows.primary = [quota.five_hour, quota.seven_day].map(read_window);
+                    windows.agy_partner =
+                        [quota.partner_five_hour, quota.partner_seven_day].map(read_window);
                 }
                 (fields.model, fields.effort, None)
             }

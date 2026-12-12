@@ -440,6 +440,50 @@ fn documented_statusline_stdin_shapes_reach_snapshot_fields() {
 }
 
 #[test]
+fn agy_pools_share_an_account_but_never_overwrite_each_other() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 3);
+    let row = &mut state.sessions[0].row;
+    row.vendor_data_dir = Some(fixture.path("agy-private"));
+    let id = row.id.clone();
+    let snapshot = Arc::new(Mutex::new(None));
+    let output = snapshot.clone();
+    state.events = Arc::new(move |event| {
+        if let Event::Snapshot(snapshot) = event {
+            *output.lock().unwrap() = Some(snapshot.clone());
+        }
+    });
+    fs::create_dir_all(fixture.home.join("run")).unwrap();
+    let data = br#"{"model":{"id":"gemini-4-neon-high"},"quota":{
+        "gemini-5h":{"remaining_fraction":0.75},
+        "gemini-weekly":{"remaining_fraction":0.5},
+        "3p-5h":{"remaining_fraction":0},
+        "3p-weekly":{"remaining_fraction":1,"reset_time":"2026-07-06T07:50:32Z"}
+    }}"#;
+    tap::deliver_stdin(&fixture.home, &id, true, data, 10);
+    let now = Instant::now();
+    state.transcript_activity_changed(0, true, now);
+    state.tick_transcripts(now);
+    state.push_snapshot();
+    let guard = snapshot.lock().unwrap();
+    let snapshot = guard.as_ref().unwrap();
+    let account = snapshot.sessions[0].quota_account_id;
+    assert_ne!(account, 0);
+    assert_eq!(snapshot.quotas.len(), 4);
+    for (name, used) in [("5h", 25.0), ("7d", 50.0), ("3p-5h", 100.0), ("3p-7d", 0.0)] {
+        let row = snapshot.quotas.iter().find(|q| q.window == name).unwrap();
+        assert_eq!((&*row.agent_kind, row.account_id), ("agy", account));
+        assert_eq!(row.used_percent, used);
+        assert_eq!(row.observed_at_ms, 10);
+        assert_eq!(
+            row.resets_at_ms,
+            (name == "3p-7d").then_some(1_783_324_232_000)
+        );
+    }
+    assert_eq!(state.quotas, state.store.load().unwrap().quotas);
+}
+
+#[test]
 fn snapshot_model_uses_newest_observation_and_tap_model_change_clears_effort() {
     let fixture = Fixture::new();
     let mut state = fixture.create(Lifecycle::Ready, 1);
@@ -538,7 +582,7 @@ fn tap_uses_state_boundaries_and_polls_only_while_active_even_without_a_transcri
         r#"{"v":1,"kind":"claude","at_ms":800,"cost":{"total_cost_usd":99}}"#,
         1,
     );
-    let first = r#"{"v":1,"kind":"claude","at_ms":100,"cost":{"total_cost_usd":1.25},"effort":{"level":"high"},"rate_limits":{"five_hour":{"used_percentage":20,"resets_at":1700000000}}}"#;
+    let first = r#"{"v":1,"kind":"claude","at_ms":100,"cost":{"total_cost_usd":1.25},"effort":{"level":"high"},"rate_limits":{"five_hour":{"used_percentage":20,"resets_at":1700000000},"seven_day":{"used_percentage":201}}}"#;
     let path = write_tap(&fixture.home, &id, first, 1);
     let start = Instant::now();
     state.tick_transcripts(start);
@@ -555,6 +599,7 @@ fn tap_uses_state_boundaries_and_polls_only_while_active_even_without_a_transcri
         state.sessions[0].row.observed_effort.as_deref(),
         Some("high")
     );
+    assert_eq!(state.quotas.len(), 1); // Invalid percentages must not enter the account cache.
     let (key, quota) = state.quotas.first_key_value().unwrap();
     assert_eq!(key.window, Window::FiveHours);
     assert_eq!(key.account, "");

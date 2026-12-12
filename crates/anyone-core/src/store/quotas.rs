@@ -53,6 +53,20 @@ pub(crate) struct Key {
 
 pub(crate) type Quotas = BTreeMap<Key, Observation>;
 
+// A distinct source in the existing cache keeps the two sets of 5h/7d
+// observations independent. Never append a group name to a real directory.
+pub(crate) const AGY_PARTNER: &str = "agy:3p";
+
+impl Key {
+    pub fn source(&self) -> (&str, &'static str) {
+        match (self.agent_kind.as_str(), self.window) {
+            (AGY_PARTNER, Window::FiveHours) => ("agy", "3p-5h"),
+            (AGY_PARTNER, Window::SevenDays) => ("agy", "3p-7d"),
+            (kind, window) => (kind, window.as_str()),
+        }
+    }
+}
+
 pub(crate) fn account(directory: Option<&Path>) -> Cow<'_, str> {
     let Some(directory) = directory else {
         return Cow::Borrowed("");

@@ -14,9 +14,17 @@ pub(crate) fn fields(agy: bool, input: &Value) -> Option<Fields> {
         let quota = input.get("quota").and_then(|quota| {
             let five_hour = quota.get("gemini-5h").and_then(agy_window);
             let seven_day = quota.get("gemini-weekly").and_then(agy_window);
-            (five_hour.is_some() || seven_day.is_some()).then_some(AgyQuota {
+            let partner_five_hour = quota.get("3p-5h").and_then(agy_window);
+            let partner_seven_day = quota.get("3p-weekly").and_then(agy_window);
+            (five_hour.is_some()
+                || seven_day.is_some()
+                || partner_five_hour.is_some()
+                || partner_seven_day.is_some())
+            .then_some(AgyQuota {
                 five_hour,
                 seven_day,
+                partner_five_hour,
+                partner_seven_day,
             })
         });
         Some(Fields::Agy(Agy {
@@ -74,6 +82,12 @@ fn claude_window(window: &Value) -> Option<ClaudeWindow> {
 }
 
 fn agy_window(window: &Value) -> Option<AgyWindow> {
+    if window
+        .get("disabled")
+        .is_some_and(|value| value.as_bool() != Some(false))
+    {
+        return None;
+    }
     let remaining_fraction = window.get("remaining_fraction").and_then(Value::as_f64);
     let reset_time = window.get("reset_time").and_then(|value| {
         value

@@ -5,6 +5,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
+fn agy_partner_buckets_are_whitelisted_before_delivery() {
+    let input = json!({"email":"private@example.invalid","quota":{
+        "gemini-5h":{"disabled":true,"remaining_fraction":0.4},
+        "gemini-weekly":{"remaining_amount":25},
+        "3p-5h":{"remaining_fraction":0.75,"secret":"redacted"},
+        "3p-weekly":{"remaining_fraction":1,"reset_time":1796500000},
+        "unrelated":{"remaining_fraction":0.875}
+    }});
+    let output = super::ingest::fields(true, &input).unwrap();
+    assert_eq!(
+        serde_json::to_value(output).unwrap(),
+        json!({"kind":"agy","quota":{
+            "3p-5h":{"remaining_fraction":0.75},"3p-weekly":{"remaining_fraction":1.0,"reset_time":1796500000}
+        }})
+    );
+}
+
+#[test]
 fn claude_settings_first_defined_wins_and_directory_falls_back() {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let root = std::env::temp_dir().join(format!(

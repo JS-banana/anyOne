@@ -84,6 +84,10 @@ pub(crate) struct AgyQuota {
     pub five_hour: Option<AgyWindow>,
     #[serde(rename = "gemini-weekly", skip_serializing_if = "Option::is_none")]
     pub seven_day: Option<AgyWindow>,
+    #[serde(rename = "3p-5h", skip_serializing_if = "Option::is_none")]
+    pub partner_five_hour: Option<AgyWindow>,
+    #[serde(rename = "3p-weekly", skip_serializing_if = "Option::is_none")]
+    pub partner_seven_day: Option<AgyWindow>,
 }
 
 #[derive(Deserialize, Serialize)]
