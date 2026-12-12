@@ -268,14 +268,10 @@ impl InvocationArgs {
                 sessions: root.join("sessions"),
                 run,
             });
-        let agy = parsed
-            .agy_run
-            .zip(directory)
-            .map(|(run, directory)| AgyHint {
-                directory,
-                resume: run.resume,
-                request: run.prompt.map(RequestKey::new),
-            });
+        let agy = parsed.agy_run.map(|run| AgyHint {
+            resume: run.resume,
+            source: directory.zip(run.prompt.map(RequestKey::new)),
+        });
         Ok(Some((
             uuid,
             Candidate {
@@ -313,9 +309,8 @@ impl RequestKey {
 }
 
 pub(crate) struct AgyHint {
-    pub directory: PathBuf,
     pub resume: Option<Uuid>,
-    pub request: Option<RequestKey>,
+    pub source: Option<(PathBuf, RequestKey)>,
 }
 
 pub(crate) struct Candidate {
@@ -428,10 +423,15 @@ pub(crate) fn agy_handles(
     root: &Path,
     output: &OutputFile,
     deadline: std::time::Instant,
-) -> Option<AgyHandles> {
+) -> io::Result<AgyHandles> {
     const READ_WRITE: u32 = 0x3; // XNU f_flags, FREAD | FWRITE
-    if !process.is_current() || executable(process.pid).ok()??.file_name()? != "agy" {
-        return None;
+    if !process.is_current()
+        || executable(process.pid)?
+            .as_deref()
+            .and_then(Path::file_name)
+            != Some(OsStr::new("agy"))
+    {
+        return Err(io::ErrorKind::NotFound.into());
     }
     // agy can dup its original stdout before routing fd 1 to a CLI log.
     // Resolve only the exact original vnode, never guess the saved fd.
@@ -450,11 +450,14 @@ pub(crate) fn agy_handles(
         }
         let id = file.path.file_name()?.as_bytes().strip_suffix(b".db")?;
         Some((Uuid::new(id.try_into().ok()?)?, file))
-    })
-    .ok()??;
-    (!duplicate && process.is_current()).then_some(AgyHandles {
+    })?
+    .ok_or(io::ErrorKind::NotFound)?;
+    if duplicate || !process.is_current() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(AgyHandles {
         databases: found,
-        written: written?,
+        written: written.ok_or(io::ErrorKind::NotFound)?,
     })
 }
 

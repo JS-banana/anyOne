@@ -11,7 +11,7 @@ use crate::{
 use anyoned::protocol::Uuid;
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, Metadata},
     hash::{BuildHasher, RandomState},
     os::unix::fs::{FileExt, MetadataExt},
@@ -311,7 +311,13 @@ impl Watch {
             &self.output,
             deadline,
         )
-        .ok_or(Unavailable)?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                Waiting
+            } else {
+                Unavailable
+            }
+        })?;
         if let Some(expected) = &self.database
             && open
                 .databases
@@ -523,7 +529,7 @@ impl Watch {
 }
 
 pub(in crate::state::subcalls) struct AgyLog {
-    // A competing resume must remain visible to later arrivals until exit.
+    // Keep claims across the scan where one invocation ends and another appears.
     claim: Option<Uuid>,
     watch: Option<Watch>,
 }
@@ -536,11 +542,13 @@ impl AgyLog {
         now: Instant,
         slot: bool,
     ) -> Self {
-        let watch = hint
-            .request
-            .zip(stdout)
-            .filter(|_| slot)
-            .and_then(|(request, f)| Watch::start(hint.directory, request, f, process, now));
+        let watch =
+            hint.source
+                .zip(stdout)
+                .filter(|_| slot)
+                .and_then(|((directory, request), f)| {
+                    Watch::start(directory, request, f, process, now)
+                });
         Self {
             claim: hint.resume,
             watch,
@@ -567,6 +575,11 @@ impl AgyLog {
         {
             self.watch = None;
         }
+    }
+    pub(super) fn revoke(&mut self) -> bool {
+        let available = self.available();
+        self.watch = None;
+        available
     }
     pub(super) fn read(&self, round: &mut transcripts::ReadRound) -> Result<Content> {
         if !self.available() {
@@ -633,16 +646,21 @@ impl Observer {
     }
 
     fn reject_agy_conflicts(&mut self, owned: &HashSet<Uuid>) -> bool {
-        let mut claims = HashSet::new();
-        let mut conflicts = HashSet::new();
+        // End times are upper bounds sampled in milliseconds. Only allow
+        // serial reuse when a later launch is strictly past that boundary.
+        let mut claims: HashMap<Uuid, Vec<_>> = HashMap::new();
+        let span = |c: &super::Call| {
+            (
+                c.id,
+                c.process.started_at / 1000,
+                c.ended.map_or(i64::MAX, |(_, t)| t),
+            )
+        };
         let mut files = HashSet::new();
         let mut shared = HashSet::new();
         for c in &self.calls {
-            if c.ended.is_none()
-                && let Some(id) = c.agy_log.as_ref().and_then(|l| l.claim)
-                && !claims.insert(id)
-            {
-                conflicts.insert(id);
+            if let Some(id) = c.agy_log.as_ref().and_then(|l| l.claim) {
+                claims.entry(id).or_default().push(span(c));
             }
             let saved = c
                 .agy_log
@@ -661,15 +679,18 @@ impl Observer {
         }
         let mut changed = false;
         for c in &mut self.calls {
+            let (this, start, end) = span(c);
             let Some(log) = &mut c.agy_log else { continue };
             let Some(w) = &log.watch else { continue };
             if log.claim.is_some_and(|id| {
-                owned.contains(&id) || (c.ended.is_none() && conflicts.contains(&id))
+                owned.contains(&id)
+                    || claims[&id]
+                        .iter()
+                        .any(|&(other, from, to)| other != this && start <= to && from <= end)
             }) || (c.ended.is_none() && !self.extra.is_empty())
                 || shared.contains(&(w.output.device, w.output.inode))
             {
-                changed |= log.available();
-                log.watch = None;
+                changed |= log.revoke();
                 if let Some(r) = self.timeline.as_mut().filter(|r| r.id == c.id) {
                     r.due = Some(Instant::now());
                 }

@@ -419,23 +419,34 @@ impl Observer {
         now: Instant,
         events: &Events,
         round: &mut transcripts::ReadRound,
-    ) {
+    ) -> bool {
         let Some(reader) = &mut self.timeline else {
-            return;
+            return false;
         };
-        let Some(call) = self.calls.iter().find(|call| call.id == reader.id) else {
+        let Some(call) = self.calls.iter_mut().find(|call| call.id == reader.id) else {
             self.timeline = None;
-            return;
+            return false;
         };
         if reader.due.is_some_and(|t| t <= now)
             || matches!(call.rollout, Link::Conflict(_))
                 && reader.last_status != Some(TimelineStatus::Conflict)
         {
-            if round.full() && matches!(call.rollout, Link::Bound(_)) {
+            if round.full()
+                && (matches!(call.rollout, Link::Bound(_))
+                    || call.agy_log.as_deref().is_some_and(AgyLog::available))
+            {
                 reader.due = Some(Instant::now() + Duration::from_millis(10));
-                return;
+                return false;
             }
             reader.tick(call, now, events, round);
+            if matches!(
+                reader.last_status,
+                Some(TimelineStatus::Replaced | TimelineStatus::Unavailable)
+            ) && let Some(log) = &mut call.agy_log
+            {
+                return log.revoke();
+            }
         }
+        false
     }
 }

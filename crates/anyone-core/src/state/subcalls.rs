@@ -760,11 +760,17 @@ impl Observer {
             .or_else(|| self.timeline.as_ref()?.due)
     }
 
-    fn tick_details(&mut self, now: Instant, events: &Events, round: &mut transcripts::ReadRound) {
-        if !self.detail_hidden {
-            self.tick_follow(now, events);
-            self.tick_timeline(now, events, round);
+    fn tick_details(
+        &mut self,
+        now: Instant,
+        events: &Events,
+        round: &mut transcripts::ReadRound,
+    ) -> bool {
+        if self.detail_hidden {
+            return false;
         }
+        self.tick_follow(now, events);
+        self.tick_timeline(now, events, round)
     }
 
     fn tick_follow(&mut self, now: Instant, events: &Events) {
@@ -903,7 +909,7 @@ impl State {
                 reads.get_or_insert_with(transcripts::ReadRound::new),
             );
         }
-        self.subcalls.tick_details(
+        self.push.pending |= self.subcalls.tick_details(
             now,
             &*self.events,
             reads.get_or_insert_with(transcripts::ReadRound::new),

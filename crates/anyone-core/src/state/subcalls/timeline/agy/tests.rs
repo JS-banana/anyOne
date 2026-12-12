@@ -197,6 +197,61 @@ fn resume_pins_the_old_boundary_and_the_verified_interval() {
     symlink(path.with_extension("old"), &path).unwrap();
     assert!(ordinary(&path).is_none());
     assert!(matches!(watch.verify(id(), &mut round()), Err(Replaced)));
+    use crate::{
+        agents::AgentKind,
+        observe::processes::{Candidate, Details},
+    };
+    let mut reader = Observer::default();
+    assert!(reader.insert(
+        crate::io::new_uuid().unwrap(),
+        Fingerprint {
+            pid: -101,
+            started_at: 1
+        },
+        Candidate {
+            details: Details {
+                agent: AgentKind::Agy,
+                model: None,
+                effort: None,
+                cwd: Some("/work".into()),
+                output: None
+            },
+            stdout: None,
+            rollout: None,
+            agy: None
+        },
+        vec![],
+        now,
+        1
+    ));
+    let call = &mut reader.calls[0];
+    call.ended = Some((now, 1));
+    call.agy_log = Some(Box::new(AgyLog {
+        claim: Some(id()),
+        watch: Some(watch),
+    }));
+    assert!(call.snapshot(now).event_log);
+    reader.timeline = Some(super::super::Reader::new(call.id, 1, now));
+    let revoked = reader.tick_timeline(
+        now,
+        &|event| {
+            if let crate::state::Event::SubcallTimeline(view) = event {
+                assert_eq!(view.status, TimelineStatus::Replaced);
+                assert!(view.items.is_empty());
+            }
+        },
+        &mut round(),
+    );
+    assert!(revoked);
+    assert!(!reader.calls[0].snapshot(now).event_log);
+    assert!(
+        reader.calls[0]
+            .agy_log
+            .as_ref()
+            .unwrap()
+            .read(&mut round())
+            .is_err()
+    );
 }
 
 #[test]
@@ -251,6 +306,30 @@ fn shared_outputs_and_repeated_competing_resumes_keep_their_claims() {
             watch: Some(watch),
         }));
     };
+    // The previous process was first observed gone on the very scan
+    // which discovered the other one. The second may have started earlier.
+    for (start, overlap) in [(15_000, true), (20_999, true), (21_000, false)] {
+        observer.calls.clear();
+        add(&mut observer, id(), 1);
+        let first = &mut observer.calls[0];
+        first.ended = Some((now, 20));
+        first
+            .agy_log
+            .as_mut()
+            .unwrap()
+            .watch
+            .as_mut()
+            .unwrap()
+            .approved = true;
+        add(&mut observer, id(), 2);
+        observer.calls[1].process.started_at = start;
+        // The competing explicit resume is known even when its flags or
+        // output cannot authorize displaying that competitor's body.
+        observer.calls[1].agy_log.as_mut().unwrap().watch = None;
+        assert_eq!(observer.reject_agy_conflicts(&HashSet::new()), overlap);
+        assert_eq!(observer.calls[0].snapshot(now).event_log, !overlap);
+    }
+    observer.calls.clear();
     for inode in 1..=3 {
         add(&mut observer, id(), inode);
         observer.reject_agy_conflicts(&HashSet::new());
@@ -334,6 +413,7 @@ int main(int argc, char **argv) {
     let mut child = Command::new(exe)
         .arg(db)
         .arg(output().to_string())
+        .args(["--agent", "custom", "-p", "task", "--conversation", ID])
         .current_dir(&root)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -357,6 +437,27 @@ int main(int argc, char **argv) {
         started_at: crate::observe::start_time(pid).unwrap().unwrap(),
     };
     let now = Instant::now();
+    // Read the native competitor's arguments through the production path.
+    // These options reserve an ID without authorizing any event text.
+    use crate::observe::processes::{InvocationArgs, Source};
+    let owner = crate::io::new_uuid().unwrap();
+    let (_, candidate) = InvocationArgs::new()
+        .unwrap()
+        .read(pid, Source::Descendant(owner))
+        .unwrap()
+        .unwrap();
+    let mut competing = Observer::default();
+    assert!(competing.insert(
+        owner,
+        process,
+        candidate,
+        Vec::new(),
+        now,
+        model::now().unwrap()
+    ));
+    let other = competing.calls[0].agy_log.as_ref().unwrap();
+    assert_eq!(other.claim, Some(id()));
+    assert!(other.watch.is_none());
     let mut watch = Watch::start(
         root,
         RequestKey::new("only this task"),
@@ -378,6 +479,10 @@ int main(int argc, char **argv) {
         w.probe(claim, process, now, at + 2000, &mut round)
     };
     next(b'1');
+    assert!(matches!(
+        watch.handles(process, Instant::now() - Duration::from_millis(2)),
+        Err(Waiting)
+    ));
     fs::write(&path, encode(&rows[..2])).unwrap();
     sample(&mut watch, &mut claim).unwrap();
     assert_eq!(claim, Some(id()));

@@ -427,9 +427,36 @@ pub(super) struct AgyRun<'a> {
     pub prompt: Option<&'a str>,
 }
 
-// Restrict attribution to a single direct, local print invocation. Keep
-// explicit claims for conflict detection even if output isn't JSON.
-fn agy_run<'a>(mut args: &[&'a OsStr]) -> Option<AgyRun<'a>> {
+fn agy_run<'a>(args: &[&'a OsStr]) -> Option<AgyRun<'a>> {
+    // A command that cannot publish events can still be a competing
+    // writer. Reserve an explicit UUID independently of body authorization.
+    if let Some(run) = agy_print(args) {
+        return Some(run);
+    }
+    let mut rest = args;
+    let mut resume = None;
+    while let Some((&raw, tail)) = rest.split_first() {
+        rest = tail;
+        let (option, inline) = split_option(raw);
+        if matches!(option, b"--conversation" | b"-r" | b"--resume") {
+            let value = take_value(Arity::Value, inline, &mut rest)?;
+            let id = Uuid::new(value.as_bytes().try_into().ok()?)?;
+            if resume.replace(id).is_some() {
+                return None;
+            }
+        } else if let Some(shape) = arity(AgentKind::Agy, option) {
+            // Never scan a known flag's argument as a separate option.
+            take_value(shape, inline, &mut rest);
+        }
+    }
+    resume.map(|id| AgyRun {
+        resume: Some(id),
+        prompt: None,
+    })
+}
+
+// Restrict event attribution to a direct local print invocation.
+fn agy_print<'a>(mut args: &[&'a OsStr]) -> Option<AgyRun<'a>> {
     let mut resume = None;
     let mut prompt = None;
     let mut format = None;
@@ -609,6 +636,20 @@ mod tests {
         );
         for option in ["--conversation", "--resume", "-r"] {
             let uuid = Uuid::new(id.as_bytes().try_into().unwrap());
+            for flags in [
+                [
+                    "agy",
+                    "--dangerously-skip-permissions",
+                    option,
+                    id,
+                    "--output-format=json",
+                    "-p",
+                    "again",
+                ],
+                ["agy", option, id, "--agent", "custom", "-p", "again"],
+            ] {
+                assert_eq!(run(&flags), Some((uuid, None)));
+            }
             assert_eq!(
                 run(&["agy", option, id, "--output-format=json", "--prompt=go"]),
                 Some((uuid, Some("go".into())))
