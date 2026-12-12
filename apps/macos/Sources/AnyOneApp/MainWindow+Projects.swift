@@ -57,23 +57,21 @@ extension MainWindow {
 
   func projectPlus(_ id: Int64) {
     guard let project = snapshotValue?.projects.first(where: { $0.id == id }) else { return }
-    let event = NSApp.currentEvent
-    let point = menuPoint(event)
-    if event?.modifierFlags.contains(.option) == true {
+    if NSApp.currentEvent?.modifierFlags.contains(.option) == true {
       let root = URL(filePath: project.root, directoryHint: .isDirectory)
       chooseDirectory(prompt: "选择工作目录", directory: root) { [weak self] url in
         Task {
           let cwd = await onUtility { Self.subdirectory(url, of: root) }
           guard let self, self.window.isVisible else { return }
           if let cwd {
-            self.showProfiles(for: id, cwd: cwd, at: point)
+            self.showProfiles(for: id, cwd: cwd, fromProject: true)
           } else {
             self.showCommandError("无法使用此工作目录", "请选择项目根目录下的子目录或 worktree。")
           }
         }
       }
     } else {
-      showProfiles(for: id, cwd: nil, at: point)
+      showProfiles(for: id, fromProject: true)
     }
   }
 
@@ -133,17 +131,24 @@ extension MainWindow {
     return alert
   }
 
-  func showProfiles(for project: Int64, cwd: String? = nil, at point: NSPoint? = nil) {
+  func showProfiles(for project: Int64, cwd: String? = nil, fromProject: Bool = false) {
     guard let view = window.contentView, window.attachedSheet == nil,
       let picker = profilePicker(for: project, cwd: cwd)
     else { return }
-    if point == nil, selection == nil, let anchor = welcomePresetButton,
+    if !fromProject, selection == nil, let anchor = welcomePresetButton,
       anchor.window === window, !anchor.isHiddenOrHasHiddenAncestor, !anchor.visibleRect.isEmpty
     {
       showPicker(picker, at: anchor.visibleRect, in: anchor, edge: .minY)
+    } else if let anchor = visibleProjectAnchor(project) {
+      let bounds = anchor.bounds
+      let height = min(bounds.height, SidebarAppearance.projectHeader)
+      let y = anchor.isFlipped ? bounds.minY : bounds.maxY - height
+      let rect = NSRect(x: bounds.minX, y: y, width: bounds.width, height: height)
+      showPicker(picker, at: rect, in: anchor, edge: .maxX)
     } else {
-      let rect = NSRect(origin: point ?? menuPoint(nil), size: NSSize(width: 1, height: 1))
-      showPicker(picker, at: rect, in: view, edge: .maxX)
+      let y = view.isFlipped ? view.bounds.minY + 40 : view.bounds.maxY - 40
+      let rect = NSRect(x: view.bounds.midX, y: y, width: 1, height: 1)
+      showPicker(picker, at: rect, in: view, edge: .minY)
     }
   }
 
@@ -339,16 +344,6 @@ extension MainWindow {
     } catch {
       return nil
     }
-  }
-
-  private func menuPoint(_ event: NSEvent?) -> NSPoint {
-    guard let view = window.contentView else { return .zero }
-    if let event, event.window === window,
-      event.type == .leftMouseUp || event.type == .leftMouseDown
-    {
-      return view.convert(event.locationInWindow, from: nil)
-    }
-    return NSPoint(x: 116, y: view.bounds.maxY - 38)
   }
 
   func showCommandError(_ title: String, _ reason: String) {

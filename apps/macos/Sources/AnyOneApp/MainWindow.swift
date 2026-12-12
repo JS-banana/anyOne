@@ -233,7 +233,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.openChanges = { [weak self] id in self?.openChanges(id) }
     sidebarHost.rootView.restartDaemon = { [weak self] in self?.confirmDaemonRestart() }
     sidebarHost.rootView.openSettings = { [weak self] in self?.openSettings() }
-    window.handleLogEscape = { [weak self] in self?.dismissFocusedSubcallDrawer() == true }
+    window.handleLogEscape = { [weak self] in
+      guard let self, self.launchPopover == nil else { return false }
+      return self.dismissFocusedSubcallDrawer()
+    }
     window.handlePopoverKey = { [weak self] event in
       if let panel = self?.launchPopover { return panel.handle(event) }
       if let popover = self?.quotaPopover, event.keyCode == 53,
@@ -861,7 +864,7 @@ extension MainWindow {
       return
     }
     let visible = sidebarState.content.groups.filter {
-      !$0.collapsed && visibleGitAnchor($0.id) != nil
+      !$0.collapsed && visibleProjectAnchor($0.id) != nil
     }
     .map(\.id)
     if !visible.isEmpty { workspace.submit(.refreshGit(visible)) }
@@ -896,7 +899,7 @@ extension MainWindow {
       }
     }
 
-    if let anchor = visibleGitAnchor(id), !sidebar.isCollapsed {
+    if let anchor = visibleProjectAnchor(id) {
       let visible = anchor.visibleRect
       let row = NSRect(
         x: visible.minX, y: visible.minY, width: visible.width,
@@ -920,8 +923,9 @@ extension MainWindow {
     }
   }
 
-  private func visibleGitAnchor(_ id: Int64) -> NSView? {
-    guard let view = sidebarState.projectAnchors.object(forKey: NSNumber(value: id)),
+  func visibleProjectAnchor(_ id: Int64) -> NSView? {
+    guard !sidebar.isCollapsed,
+      let view = sidebarState.projectAnchors.object(forKey: NSNumber(value: id)),
       view.window === window, !view.visibleRect.isEmpty
     else { return nil }
     return view
@@ -1023,7 +1027,7 @@ extension MainWindow {
     view.layer?.shadowRadius = 10
     let height = WorkspaceChangesView.height(for: list)
     let y =
-      visibleGitAnchor(project).map { container.convert($0.bounds, from: $0).midY }
+      visibleProjectAnchor(project).map { container.convert($0.bounds, from: $0).midY }
       ?? container.bounds.maxY - 170
     view.frame = NSRect(
       x: sidebarHost.view.frame.width + 8, y: max(8, y - height / 2),

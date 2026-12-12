@@ -99,9 +99,15 @@ struct LaunchPicker: View {
       .frame(height: 34)
       .contentShape(Rectangle())
       .background(selection.fill(tint.opacity(selected ? 0.16 : 0)))
+      .overlay {
+        if focusedPreset == profile.id {
+          selection.strokeBorder(tint.opacity(0.65), lineWidth: 1.5)
+        }
+      }
     }
     .buttonStyle(SidebarRowStyle(radius: 8))
     .focusable()
+    .focusEffectDisabled()
     .focused($focusedPreset, equals: profile.id)
     .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { key in
       state.move(key.key == .downArrow ? 1 : -1)
@@ -264,19 +270,15 @@ final class LaunchPopover: NSObject, NSPopoverDelegate {
     popover.show(relativeTo: rect, of: view, preferredEdge: edge)
   }
 
-  // Events delivered to the workspace before the popover becomes key must
-  // not reach the previous terminal or the subcall log.
+  // AppKit forwards keyboard events through the owner window even while the
+  // field editor is active. Leave editing, IME and selection to the popover.
   func handle(_ event: NSEvent) -> Bool {
-    guard event.type == .keyDown,
-      event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+    guard event.keyCode == 53,
+      event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+      (popover.contentViewController?.view.window?.firstResponder as? NSTextView)?.hasMarkedText()
+        != true
     else { return false }
-    switch event.keyCode {
-    case 53: close()
-    case 125: state.move(1)
-    case 126: state.move(-1)
-    case 36, 76: state.start()
-    default: break
-    }
+    close()
     return true
   }
 
