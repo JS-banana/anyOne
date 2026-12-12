@@ -142,7 +142,7 @@ fn tick(observer: &mut Observer, now: Instant) -> Capture {
 }
 
 fn capture(observer: &mut Observer, now: Instant, round: &mut transcripts::ReadRound) -> Capture {
-    let expected_id = observer.calls[0].id;
+    let expected_id = observer.timeline.as_ref().expect("active subscription").id;
     let state = std::sync::Arc::new(Mutex::new(Capture::default()));
     let saved = state.clone();
     observer.tick_timeline(
@@ -567,10 +567,7 @@ fn late_open_large_resume_skips_history_and_limits_memory() {
 // Manual acceptance against a real, independently launched parent. The test
 // only observes a private temporary fixture. It never starts a CLI, supplies
 // credentials, sends input, or prints transcript text.
-#[test]
-#[ignore = "isolated ANYONE_HOME with parent.pid, parent.out and expected.txt"]
-fn live_codex_turn() {
-    use std::time::Duration;
+fn live_parent() -> (PathBuf, Fingerprint) {
     let home = PathBuf::from(std::env::var_os("ANYONE_HOME").unwrap())
         .canonicalize()
         .unwrap();
@@ -591,6 +588,14 @@ fn live_codex_turn() {
             .unwrap()
             .contains(&home.join("parent.out"))
     );
+    (home, parent)
+}
+
+#[test]
+#[ignore = "isolated ANYONE_HOME with parent.pid, parent.out and expected.txt"]
+fn live_codex_turn() {
+    use std::time::Duration;
+    let (home, parent) = live_parent();
     let marker = fs::read_to_string(home.join("expected.txt")).unwrap();
     let marker = marker.trim();
     let ephemeral = home.join("expect-ephemeral").exists();
@@ -703,4 +708,107 @@ fn live_codex_turn() {
             .any(|(k, s, _)| *k == TimelineKind::Reply && s.trim() == marker)
     );
     eprintln!("verified live and late opening, marker matched");
+}
+
+// The caller starts a root Agent whose middle invocation runs two overlapping
+// Codex commands. Identify each by its own -o destination, never its transcript.
+#[test]
+#[ignore = "private parent.pid/out, left/right.expected and corresponding -o result files"]
+fn live_nested_parallel_turns() {
+    let (home, parent) = live_parent();
+    let expected = ["left", "right"].map(|name| {
+        let marker = fs::read_to_string(home.join(format!("{name}.expected"))).unwrap();
+        let marker = marker.trim();
+        assert!(
+            marker.len() >= 8
+                && marker
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        );
+        (home.join(format!("{name}.result")), marker.to_owned())
+    });
+    assert!(expected[0].1 != expected[1].1);
+    let roots = std::collections::HashMap::from([(id(ID), Some(parent))]);
+    let mut observer = Observer::default();
+    let started = Instant::now();
+    let mut overlap = false;
+    let mut observed = HashSet::new();
+    loop {
+        let now = Instant::now();
+        assert!(started.elapsed().as_secs() < 120, "timed out");
+        let wall = crate::state::model::now().unwrap();
+        observer.scan(&roots, now, wall);
+        assert!(observer.calls.len() <= 3 && observer.overflow().is_empty());
+        for call in &observer.calls {
+            if let Link::Seeking(probe) = &call.rollout {
+                assert!(probe.hint.sessions.starts_with(&home));
+            }
+        }
+        observer.probe_turns(
+            now,
+            wall,
+            &HashSet::new(),
+            &mut transcripts::ReadRound::new(),
+        );
+        let rows = observer.snapshots(now);
+        if rows.len() == 3 {
+            let middle = rows
+                .iter()
+                .find(|row| row.parent_id.is_none())
+                .expect("middle");
+            assert_ne!(middle.agent_kind, AgentKind::Codex);
+            let done = rows.iter().all(|c| c.ended_at_ms != 0);
+            overlap |= rows.iter().all(|c| c.ended_at_ms == 0);
+            let mut ids = HashSet::new();
+            for (path, marker) in &expected {
+                let row = rows
+                    .iter()
+                    .find(|c| c.result_path.as_deref() == path.to_str())
+                    .expect("missing output");
+                assert_eq!(row.agent_kind, AgentKind::Codex);
+                assert_eq!(row.parent_id, Some(middle.id));
+                assert!(ids.insert(row.id));
+                observer.timeline = Some(Reader::new(row.id, 17, now));
+                let view = tick(&mut observer, now);
+                for (kind, text, _) in &view.rows {
+                    if *kind == TimelineKind::Task {
+                        assert!(text.contains(marker), "wrong task");
+                        if row.ended_at_ms == 0 {
+                            observed.insert(row.id);
+                        }
+                    }
+                    assert!(
+                        !expected
+                            .iter()
+                            .any(|(p, other)| p != path && text.contains(other)),
+                        "sibling contamination"
+                    );
+                }
+                if done {
+                    assert_eq!(view.status, Some(TimelineStatus::Complete));
+                    assert!(
+                        view.rows
+                            .iter()
+                            .any(|(k, text, _)| *k == TimelineKind::Reply && text.trim() == marker)
+                    );
+                    assert!(fs::read_to_string(path).unwrap().trim() == marker);
+                    assert!(observed.contains(&row.id));
+                    eprintln!(
+                        "verified parent={} child={} live + late + output",
+                        middle.pid, row.pid
+                    );
+                }
+            }
+            if done {
+                assert!(overlap);
+                break;
+            }
+        } else {
+            assert!(
+                parent.is_current(),
+                "parent exited before all calls were observed"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
