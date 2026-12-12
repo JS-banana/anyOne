@@ -38,8 +38,8 @@
 | **D-10** | 存储用 SQLite（`~/.anyone/anyone.db`，WAL 模式）；对话正文以各家转录文件为准，anyOne 只存索引 | [03 §6.3](03-architecture-spec.md) |
 | **D-11** | **核心优先**：按 S1~S4 → M0 → M1 → M2（自举）→ M3 推进；体验类功能进推迟清单 | [04](04-roadmap.md) |
 | **D-12** | **学习思路，不抄代码**：GPL、AGPL 和闭源代码（cmux、Zed 的 terminal、Alacritty 主程序、Otty）不复制 | [调研](research/terminal-landscape.md) |
-| **D-13** | 研发分工：Claude Code 主控（规划、写派活单、验收、实测，不写产品代码）；**pi（`openai-codex/gpt-6.2-sol`）开发**（2026-11-30 起，用户的 Codex 订阅到期）；agy Neon 做独立审查，Carbon 做方案咨询 | [AGENTS.md §5](../AGENTS.md) |
-| **D-14** | 代码托管：GitHub 公开仓库 `anyOne`，MIT 许可。`main` 只通过 PR 合入（仓库规则禁止直接推送）。推送、开 PR、合并都由主控执行，开发 Agent 不推送 | [AGENTS.md §5](../AGENTS.md)、[CONTRIBUTING §3](../CONTRIBUTING.md) |
+| **D-13** | **Codex 主控兼开发**，负责规划、实现和验收。由不同模型独立只读审查，方案问题可咨询 Claude | 用户 2026-12-12 确认，[AGENTS.md §5](../AGENTS.md) |
+| **D-14** | 代码托管：GitHub 公开仓库 `anyOne`，MIT 许可。`main` 只通过 PR 合入（仓库规则禁止直接推送）。主控权限见 D-30 | [AGENTS.md §5](../AGENTS.md)、[CONTRIBUTING §3](../CONTRIBUTING.md) |
 | **D-15** | macOS 外壳用 **SwiftPM 包 + 打包脚本**，不用 Xcode 工程；统一入口 `scripts/check.sh`。主控 2026-11-30 定（可回退） | [03 §2.1](03-architecture-spec.md) |
 | **D-16** | 终端效果（7501、查询应答、标题、通知、BEL、OSC 52、同步输出）**全部走 libghostty-vt 1.0.2 的回调**，不自写字节预扫描；03 原来的 `osc` 模块取消。Kitty 图形协议在渲染器支持前关闭。主控 2026-12-01 定（可回退：引擎回调不够用时再加预扫描） | [03 §2.2](03-architecture-spec.md)；实测：S2 四家 20 段录制回放与录制时间线逐条一致 |
 | **D-17** | **Option 键默认当 Alt 用**（Option-as-Alt = true）：claude 用 ⌥+Enter 换行，Agent CLI 的快捷键也依赖 Alt；代价是 ⌥ 组合键输入特殊字符（如 ©、´）会失效。启动预设可以改为只用左 Option、只用右 Option 或关闭（M2）。主控 2026-12-01 定（可回退） | [03 §3.1](03-architecture-spec.md) |
@@ -54,6 +54,9 @@
 | **D-26** | **守护进程由 LaunchServices 以后台辅助 App 启动**：打包为 `Contents/Helpers/anyoned.app`（`LSBackgroundOnly`），核心经 `/usr/bin/open -g -j -n` 启动，不再作为 App 的子进程。原因：用户试用中从 Dock 退出 App 后指示灯不灭，强制退出连带结束了守护进程与全部 Agent；实测表明只要 App 拉起的进程存活，LaunchServices 就把 App 视为仍在运行。不注册登录项或 LaunchAgent（不需要用户在系统设置里批准，也不随登录启动）。`anyone` 命令行工具同放 `Contents/Helpers/`（与主程序 `anyOne` 在大小写不敏感的卷上不能同在 `Contents/MacOS/`）。主控 2026-12-06 定（可回退：改回直接 `posix_spawn` 只涉及核心的拉起函数与打包脚本） | [03 §1](03-architecture-spec.md)；M3-v |
 | **D-27** | **启动预设在 App 里编辑**（兑现 Q-01）：`⌘,` 打开独立的"设置"窗口，只有"启动预设"一页；左栏底部齿轮与预设菜单末尾的"编辑预设…"也打开它。没有"保存"按钮：字段回车、失焦或选定后校验，合法立即生效，不合法在字段下方写明原因、不写库。校验、参数分词（POSIX 引号规则，不做变量展开）与"将运行"预览都在核心，预览与真实拉起共用同一段拼装逻辑。拒绝会破坏会话身份的额外参数（以各家 `--help` 为据集中成表）和会被忽略的环境变量（`ANYONE_*`、`TERM`、`COLORTERM`、`TERM_PROGRAM`）。Agent 类型创建后不可改；每个类型有预设时恰好一个默认，删掉默认时同类排序最前的另一份接任。修改只影响之后新建的会话（会话保存创建时的参数快照，03 §6.3）。⌘N 的预设：当前会话类型的默认 → claude 的默认 → 任一默认。主控 2026-12-11 定（可回退：口径都在核心的校验函数与设置窗口） | [03 §4.2](03-architecture-spec.md)；M4-a |
 | **D-28** | **历史会话**：关闭会话只是归档（库里保留厂商 ID、转录位置与参数快照），在顶栏右侧的历史入口（及菜单"会话 → 历史会话…"，`⌘Y`）按项目列出已归档的会话，"重新打开"即取消归档、转为休眠并选中，由现有的按需恢复接续原对话（零轮或转录已不存在时按 03 §6 的规则新开）；`⌘⇧T` 重新打开最近关闭的一个。列表经 state 线程异步查询，主线程不读库。不做：永久删除、导入在 anyOne 之外启动的会话、归档保留期限。主控 2026-12-11 定（可回退） | [03 §6](03-architecture-spec.md)；M4-b |
+| **D-29** | **M7 暂缓**。沿用 CLI 原生互调与只读观察。用户可在子调用详情主动选“在此目录新建会话”，核实目录后复用预设菜单，打开空白会话，不带入任务或回复、不接管原调用 | 用户 2026-12-12 确认，D-02、D-03 |
+| **D-30** | **有条件的合入权**。Codex 主控可推自己的 `wo/*`、开 PR，满足全部门槛才可自行 merge commit。授权不下放 | 用户 2026-12-12 确认，[AGENTS.md §5](../AGENTS.md) |
+| **D-31** | **全局终端字号**排在 Matrix 前。用 `⌘+`（含 `⌘=`）放大、`⌘-` 缩小、`⌘0` 复位，菜单同步。所有会话共用字号，休眠会话不唤醒 | 用户 2026-12-12 确认，[04 M6-b](04-roadmap.md) |
 
 ---
 

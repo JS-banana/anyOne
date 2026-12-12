@@ -37,7 +37,7 @@ scripts/check.sh   # M0 建立：以上三条 + swift format lint、swift build/
 
 ## 3. Git 分支与提交
 
-- `main` 始终保持可构建、校验通过。功能和修复分支命名为 `<type>/<topic>`，例如 `feat/pty-host`、`fix/ime-candidate`。
+- `main` 始终保持可构建、校验通过。每个切片从最新 `main` 拉出 `wo/<slice>`，在独立工作树中开发。
 - 提交信息遵循 Conventional Commits：
 
   ```text
@@ -55,10 +55,9 @@ scripts/check.sh   # M0 建立：以上三条 + swift format lint、swift build/
 
 仓库托管在 GitHub（公开，MIT 许可）。`main` 受仓库规则保护：只能通过 PR 合入，禁止强推和删除。
 
-1. 每张派活单一个分支 `wo/<wo>`，在独立的 worktree 里开发，开发 Agent 只做本地提交。
-2. 主控验收通过后，推送分支并开 PR。PR 正文写明目标、改动范围、验证命令的结果、审查结论和剩余风险。
-3. CI 的 `check` 是仓库规则要求的必需检查，不通过不能合并。用 merge commit 合并，保留原子提交；合并后删除分支，清理 worktree。
-4. 文档类改动也走 PR。
+1. 由 Codex 主控负责开发、验收和提 PR，文档同样走 PR。子代理只做本地提交。
+2. PR 正文写明目标、改动范围、验证结果、独立审查结论和剩余风险。
+3. 合入权限与条件见 [AGENTS.md §5](AGENTS.md)。主控核对批准范围、本地验收、另一模型的独立只读审查、CI 的 `check` 与 `commits` 以及 PR 最新提交后，才能用 merge commit 合并。缺项时保留 PR 并通知用户。
 
 ### Git hooks
 
