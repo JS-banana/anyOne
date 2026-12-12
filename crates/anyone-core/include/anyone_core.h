@@ -836,6 +836,10 @@ typedef struct {
    */
   const AnyoneHistoryList *history;
   const AnyoneSubcallTimeline *subcall_timeline;
+  /**
+   * A workspace-local subcall ID for a notification, zero for session-only delivery.
+   */
+  uint64_t notification_subcall_id;
 } AnyoneWorkspaceEvent;
 
 typedef struct {
@@ -1291,6 +1295,16 @@ AnyoneStatus anyone_workspace_rename_session(const AnyoneWorkspace *ws,
                                              AnyoneUuid uuid,
                                              AnyoneText title,
                                              uint64_t *request);
+
+/**
+ * Opt in to one background notification per subcall and warning category.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_subcall_alerts(const AnyoneWorkspace *ws,
+                                                 bool enabled,
+                                                 uint64_t *request);
 
 /**
  * Queues App foreground/background state.
@@ -1749,6 +1763,15 @@ AnyoneStatus anyone_session_close(const AnyoneRuntime *rt, uint64_t id);
  * Pass a live runtime or NULL.
  */
 AnyoneScreenText anyone_session_screen_text(const AnyoneRuntime *rt, uint64_t id);
+
+/**
+ * Checks the scroll position and selection without copying text. Off the
+ * main thread only, as this waits for earlier pointer and selection input.
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+bool anyone_session_at_live_edge_without_selection(const AnyoneRuntime *rt, uint64_t id);
 
 /**
  * Copies the current selection, or returns empty UTF-8 when nothing is

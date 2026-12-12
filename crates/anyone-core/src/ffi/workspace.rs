@@ -384,6 +384,7 @@ impl ForeignCallback {
             changes: ptr::null(),
             history: ptr::null(),
             subcall_timeline: ptr::null(),
+            notification_subcall_id: 0,
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -503,7 +504,8 @@ impl ForeignCallback {
             }
             state::Event::StoreRebuilt => event.kind = AnyoneWorkspaceStoreRebuilt,
             state::Event::DaemonDisconnected => event.kind = AnyoneWorkspaceDaemonDisconnected,
-            state::Event::Notification(uuid, notification) => {
+            state::Event::Notification(uuid, notification, subcall) => {
+                event.notification_subcall_id = subcall.unwrap_or_default();
                 event.kind = AnyoneWorkspaceNotification;
                 event.has_uuid = true;
                 event.uuid = uuid.into();

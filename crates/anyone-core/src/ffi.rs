@@ -558,6 +558,8 @@ pub struct AnyoneWorkspaceEvent {
     /// History outcome only. An empty history has a non-NULL list with zero rows.
     pub history: *const AnyoneHistoryList,
     pub subcall_timeline: *const AnyoneSubcallTimeline,
+    /// A workspace-local subcall ID for a notification, zero for session-only delivery.
+    pub notification_subcall_id: u64,
 }
 
 /// True for an explicit, nonempty ANYONE_HOME. No file or process queries.
@@ -962,6 +964,20 @@ pub unsafe extern "C" fn anyone_workspace_rename_session(
             ws.rename_session(uuid.into(), workspace::text(title)?.into())
         })
     }
+}
+
+/// Opt in to one background notification per subcall and warning category.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_set_subcall_alerts(
+    ws: *const AnyoneWorkspace,
+    enabled: bool,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller keeps both pointers live through this submission.
+    unsafe { workspace::submit(ws, request, |ws| ws.set_subcall_alerts(enabled)) }
 }
 
 /// Queues App foreground/background state.

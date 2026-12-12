@@ -45,6 +45,7 @@ pub(super) enum Action {
     CloseSession(Uuid),
     RenameSession(Uuid, String),
     SetAppActive(bool, Instant),
+    SetSubcallAlerts(bool),
     SetWindowVisible(bool),
     FollowSubcall(Option<(u64, SubcallStream)>),
     FollowTimeline(u64, u64),
@@ -207,6 +208,10 @@ impl Workspace {
 
     pub fn rename_session(&self, uuid: Uuid, title: String) -> Result<CommandId, Error> {
         self.submit(Action::RenameSession(uuid, title))
+    }
+
+    pub fn set_subcall_alerts(&self, enabled: bool) -> Result<CommandId, Error> {
+        self.submit(Action::SetSubcallAlerts(enabled))
     }
 
     pub fn set_app_active(&self, active: bool) -> Result<CommandId, Error> {
@@ -416,6 +421,9 @@ impl State {
                 s.row.title = Some(title);
                 s.row.title_is_manual = true;
                 s.title_scan = agents::TitleScan::default();
+            }
+            Action::SetSubcallAlerts(enabled) => {
+                self.subcalls.alerts_since = enabled.then(model::now).transpose()?;
             }
             Action::SetAppActive(active, at) => {
                 if active && let Some(index) = self.focused.and_then(|id| self.index(id).ok()) {

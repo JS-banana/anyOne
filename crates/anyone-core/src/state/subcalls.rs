@@ -111,6 +111,28 @@ struct Call {
     last_growth: Instant,
     logs: WarningLogs,
     warning: SubcallWarning,
+    announced: Alerts,
+}
+
+#[derive(Default)]
+struct Alerts {
+    waiting: bool,
+    log: bool,
+    missing: bool,
+}
+
+impl Alerts {
+    // Consume transitions even in the foreground and while disabled. Hiding
+    // the App or enabling notifications must not replay an existing warning.
+    fn take(&mut self, warning: &SubcallWarning) -> Option<&'static str> {
+        let (sent, reason) = match warning {
+            SubcallWarning::None => return None,
+            SubcallWarning::WaitingStdin => (&mut self.waiting, "可能在等待标准输入"),
+            SubcallWarning::Log(_) => (&mut self.log, "日志中有告警"),
+            SubcallWarning::NoFinalOutput => (&mut self.missing, "已结束，没有最终输出"),
+        };
+        (!std::mem::replace(sent, true)).then_some(reason)
+    }
 }
 
 impl Call {
@@ -140,6 +162,7 @@ impl Call {
             last_growth: now,
             logs: WarningLogs::default(),
             warning: SubcallWarning::None,
+            announced: Alerts::default(),
         }
     }
 
@@ -353,6 +376,7 @@ pub(super) struct Observer {
     retention: Retention,
     requested: bool,
     startup_reconciled: bool,
+    pub(super) alerts_since: Option<i64>,
     scan_due: Option<Instant>,
     following: Option<Follow>,
     pub(super) detail_hidden: bool,
@@ -676,6 +700,12 @@ impl Observer {
         let mut call = Call::new(self.next_id, session, process, details, tracking, now);
         call.rollout = rollout::Link::new(rollout, now);
         call.sample(now, wall_ms, self.retention.idle, stdout);
+        if self
+            .alerts_since
+            .is_none_or(|since| process.started_at / 1000 <= since)
+        {
+            call.announced.take(&call.warning);
+        }
         call.published_cpu.1 = call.cpu;
         self.calls.push(call);
         true
@@ -774,6 +804,37 @@ impl State {
         })
     }
 
+    fn notify_subcall_alerts(&mut self) {
+        let enabled =
+            self.subcalls.alerts_since.is_some() && !self.app_active && self.inventory.known;
+        for call in &mut self.subcalls.calls {
+            let Some(reason) = call.announced.take(&call.warning) else {
+                continue;
+            };
+            if !enabled
+                || !call.tracking.confirmed()
+                || !self.sessions.iter().any(|s| {
+                    s.uuid == call.session
+                        && s.core_id.is_some()
+                        && !s.replaying
+                        && !s.displaced
+                        && !s.row.closing
+                        && !s.ended()
+                })
+            {
+                continue;
+            }
+            (self.events)(Event::Notification(
+                call.session,
+                &Notification {
+                    title: "子调用提醒".into(),
+                    body: format!("{} · {reason}", call.details.agent.as_str()),
+                },
+                Some(call.id),
+            ));
+        }
+    }
+
     pub(super) fn subcall_deadline(&self, now: Instant) -> Option<Instant> {
         self.subcalls
             .scan_deadline(self.agent_active(), now)
@@ -818,6 +879,7 @@ impl State {
                 })
                 .collect();
             self.push.pending |= self.subcalls.scan(&roots, now, wall_ms);
+            self.notify_subcall_alerts();
             let owned = self
                 .sessions
                 .iter()
@@ -844,6 +906,7 @@ impl State {
             self.push.pending |= self.subcalls.refresh(now, wall_ms, true, |process| {
                 process.liveness(crate::observe::start_time(process.pid))
             });
+            self.notify_subcall_alerts();
         }
         self.subcalls.tick_details(
             now,

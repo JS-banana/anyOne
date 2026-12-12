@@ -721,21 +721,12 @@ fn tail_resets_appends_rotates_and_stops() {
     assert_eq!(events.lock().unwrap().len(), 5);
 }
 
-#[test]
-fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
-    let daemon = Embedded::new();
+fn ready_workspace(daemon: &Embedded, count: usize, events: Arc<Events>) -> State {
     let home = daemon.home.path();
     let (mut db, _) = store::Store::open_at(home).unwrap();
     let rows = db.load().unwrap();
     let runtime = Arc::new(daemon.runtime(Box::new(|_, _| {})));
-    let mut state = State::new(
-        db,
-        rows,
-        runtime,
-        Arc::default(),
-        home.into(),
-        Arc::new(|_| {}),
-    );
+    let mut state = State::new(db, rows, runtime, Arc::default(), home.into(), events);
     let path = home.to_str().unwrap();
     let project = state
         .store
@@ -755,7 +746,7 @@ fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
         .unwrap()
         .id;
     let now = model::now().unwrap();
-    for _ in 0..15 {
+    for _ in 0..count {
         let id = uuid();
         let row = state
             .store
@@ -774,6 +765,103 @@ fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
             .unwrap();
         state.sessions.push(model::Session::new(id, row));
     }
+    state
+}
+
+#[test]
+fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
+    let daemon = Embedded::new();
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let captured = notices.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| {
+            if let Event::Notification(owner, note, Some(id)) = event {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push((owner, id, note.title.clone(), note.body.clone()));
+            }
+        }),
+    );
+    let owner = state.sessions[0].uuid;
+    state.sessions[0].core_id = Some(7);
+    state.sessions[0].row.title = Some("private title".into());
+    state.inventory.known = true;
+    let add = |state: &mut State, id: u64| {
+        state.subcalls.calls.push(Call::new(
+            id,
+            owner,
+            Fingerprint {
+                pid: -(id as i32),
+                started_at: 1,
+            },
+            Details {
+                agent: AgentKind::Codex,
+                model: Some("private model".into()),
+                effort: None,
+                cwd: Some("/private/path".into()),
+                output: None,
+            },
+            Tracking::new(0, Vec::new()),
+            Instant::now(),
+        ))
+    };
+    let warn = |state: &mut State, warning: SubcallWarning| {
+        state.subcalls.calls.last_mut().unwrap().warning = warning;
+        state.notify_subcall_alerts();
+    };
+    add(&mut state, 1);
+    warn(&mut state, SubcallWarning::Log("secret prompt".into()));
+    state.command(1, Action::SetSubcallAlerts(true));
+    state.notify_subcall_alerts();
+    state.app_active = true;
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    state.app_active = false;
+    state.notify_subcall_alerts();
+    assert!(notices.lock().unwrap().is_empty());
+
+    add(&mut state, 2);
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    warn(&mut state, SubcallWarning::None);
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    warn(&mut state, SubcallWarning::Log("secret prompt".into()));
+    warn(&mut state, SubcallWarning::Log("secret result".into()));
+    add(&mut state, 3);
+    warn(&mut state, SubcallWarning::Log("private notes".into()));
+    assert_eq!(
+        &*notices.lock().unwrap(),
+        &[
+            (
+                owner,
+                2,
+                "子调用提醒".into(),
+                "codex · 可能在等待标准输入".into()
+            ),
+            (owner, 2, "子调用提醒".into(), "codex · 日志中有告警".into()),
+            (owner, 3, "子调用提醒".into(), "codex · 日志中有告警".into()),
+        ]
+    );
+    assert!(!state.sessions[0].row.unread);
+    state.sessions[0].replaying = true;
+    add(&mut state, 4);
+    warn(&mut state, SubcallWarning::Log("secret".into()));
+    state.sessions[0].replaying = false;
+    state.notify_subcall_alerts();
+    state.inventory.known = false;
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    state.inventory.known = true;
+    state.notify_subcall_alerts();
+    state.command(2, Action::SetSubcallAlerts(false));
+    warn(&mut state, SubcallWarning::NoFinalOutput);
+    assert_eq!(notices.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
+    let daemon = Embedded::new();
+    let mut state = ready_workspace(&daemon, 15, Arc::new(|_| {}));
     let start = Instant::now();
     state.subcalls.reconciled();
     state.tick_subcalls(start, None);
