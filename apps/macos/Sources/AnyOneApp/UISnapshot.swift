@@ -134,21 +134,30 @@ struct UISnapshot: Sendable {
       preview: SnapshotTerminal(image: terminal))
     testWindow.toggleSidebar(nil)
     let testSettings = try settingsPNG(error: false, instance: isolated)
-    let alert = MainWindow.daemonRestartAlert(aliveSessions: 3, instance: isolated)
-    alert.window.appearance = testWindow.window.appearance
-    alert.layout()
-    guard let testPNG = testWindow.snapshotPNG(), let alertView = alert.window.contentView
+    func sheetPNG(_ alert: NSAlert) throws -> Data {
+      alert.window.appearance = testWindow.window.appearance
+      alert.layout()
+      guard let view = alert.window.contentView else { throw Failure.window }
+      // The sheet's backdrop is normally composited by the window server.
+      view.wantsLayer = true
+      view.layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
+      guard let png = Self.png(for: view) else { throw Failure.window }
+      return png
+    }
+    guard let testPNG = testWindow.snapshotPNG(),
+      let prompt = MainWindow.isolatedDirectoryPrompt(
+        prompt: "添加项目", directory: nil, instance: isolated)
     else { throw Failure.window }
-    // The sheet's backdrop is normally composited by the window server.
-    alertView.wantsLayer = true
-    alertView.layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
-    guard let confirmation = Self.png(for: alertView) else { throw Failure.window }
+    let confirmation = try sheetPNG(
+      MainWindow.daemonRestartAlert(aliveSessions: 3, instance: isolated))
+    let directoryPrompt = try sheetPNG(prompt.alert)
     let written = await onUtility {
       do {
         try mainPNG.write(to: output, options: .atomic)
         try testPNG.write(to: output(withSuffix: "isolated"), options: .atomic)
         try testSettings.write(to: output(withSuffix: "isolated-settings"), options: .atomic)
         try confirmation.write(to: output(withSuffix: "isolated-confirmation"), options: .atomic)
+        try directoryPrompt.write(to: output(withSuffix: "isolated-directory"), options: .atomic)
         try emptyPNG.write(to: output(withSuffix: "empty"), options: .atomic)
         try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
