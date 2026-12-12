@@ -937,6 +937,10 @@ extension PTYSessionTests {
       native.setContentSize(NSSize(width: 720, height: 440))
       native.contentView?.layoutSubtreeIfNeeded()
       try await until { workspace.snapshot?.sessions.first?.visible == false }
+      // The fixture echoes bytes with tee. Move the cursor off the first line
+      // so a previously painted frame cannot satisfy the check after reveal.
+      let input = try #require(terminal.inputSession)
+      await onUtility { input.send(.text("\r\n\r\nrevealed")) }
       pane.showDrawer(nil)
       try await until { workspace.snapshot?.sessions.first?.visible == true }
       #expect(terminal.inputSession?.id == core && terminal.frame == original)
@@ -947,7 +951,18 @@ extension PTYSessionTests {
         height: Int(original.height * scale), mipmapped: false)
       descriptor.usage = .renderTarget
       let texture = try #require(device.makeTexture(descriptor: descriptor))
-      _ = try await firstPaint(terminal, texture: texture, requireText: true)
+      // This window has a display link. Either it or the offscreen draw can
+      // submit the frame, after which an unchanged terminal goes idle.
+      let target = OffscreenTexture(value: texture)
+      let deadline = ContinuousClock.now + .seconds(5)
+      repeat {
+        if let cell = terminal.cursor?.cellFromTop, cell.minY >= 2 * cell.height, cell.minX > 8 {
+          return
+        }
+        _ = await draw(terminal) { TerminalRenderer.Surface(texture: target.value) }
+        try await Task.sleep(for: .milliseconds(1))
+      } while ContinuousClock.now < deadline
+      Issue.record("The revealed PTY did not paint its new cursor position")
     }
   }
 
