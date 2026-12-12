@@ -389,9 +389,14 @@ pub(crate) fn writable_rollouts(
     root: &Path,
     deadline: std::time::Instant,
 ) -> io::Result<Option<Vec<(OutputFile, i64)>>> {
+    // XNU bsd/sys/fcntl.h: the kernel sets FWASWRITTEN on a file
+    // description after a write. Codex also reads on this append fd and
+    // seeks to the old EOF before its first write on resume.
     const FWRITE: u32 = 0x0000_0002;
+    const FWASWRITTEN: u32 = 0x0001_0000;
+    const APPENDER: u32 = FWRITE | libc::O_APPEND as u32 | FWASWRITTEN;
     collect_vnodes(pid, Some(deadline), |fd, entry| {
-        if fd < 3 || entry.open_flags & FWRITE == 0 {
+        if fd < 3 || entry.open_flags & APPENDER != APPENDER {
             return None;
         }
         let file = regular_output(&entry.info)?;

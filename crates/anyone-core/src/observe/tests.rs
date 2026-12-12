@@ -99,7 +99,16 @@ fn writable_rollout_requires_a_non_stdio_writer_in_the_actual_sessions_root() {
             .unwrap()
             .is_empty()
     );
-    let mut write = File::options().append(true).open(&path).unwrap();
+    // A read/write resume fd can be at EOF before it wrote a single byte.
+    use std::io::{Seek, SeekFrom};
+    let mut write = File::options().read(true).append(true).open(&path).unwrap();
+    assert_eq!(write.seek(SeekFrom::End(0)).unwrap(), 5);
+    assert!(
+        processes::writable_rollouts(pid, &root, deadline)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
     write.write_all(b"\n").unwrap();
     let files = processes::writable_rollouts(pid, &root, deadline)
         .unwrap()

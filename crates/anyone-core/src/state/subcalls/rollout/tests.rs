@@ -85,16 +85,23 @@ impl Fixture {
             due: Instant::now(),
             remaining: 1,
             cursor: None,
+            pending: None,
         }
     }
 
     fn inspect(&self, probe: &mut Probe) -> Option<Link> {
         let ms = iso_timestamp(START).unwrap();
-        probe.inspect(self.vnode(), ms * 1000 - 500, Path::new(CWD), ms + 100)
+        probe.inspect(
+            self.vnode(),
+            ms * 1000 - 500,
+            Path::new(CWD),
+            ms + 100,
+            Instant::now() + SCAN_INTERVAL,
+        )
     }
 
-    fn call(&self) -> Call {
-        let mut call = Call::new(
+    fn unbound_call(&self) -> Call {
+        Call::new(
             3,
             id(FIRST),
             Fingerprint {
@@ -110,7 +117,11 @@ impl Fixture {
             },
             Tracking::new(0, vec![]),
             Instant::now(),
-        );
+        )
+    }
+
+    fn call(&self) -> Call {
+        let mut call = self.unbound_call();
         call.rollout = self.inspect(&mut self.probe()).unwrap();
         assert!(matches!(call.rollout, Link::Bound(_)));
         call
@@ -244,7 +255,7 @@ fn explicit_uuid_cwd_origin_time_and_unique_start_are_all_required() {
     assert!(f.inspect(&mut probe).is_none());
     let mut fresh = header();
     fresh["timestamp"] = json!(START);
-    let new = Fixture::new(&[fresh, start(SECOND, START)]);
+    let new = Fixture::new(&[fresh, start(SECOND, START), context(SECOND)]);
     assert!(matches!(new.inspect(&mut probe), Some(Link::Bound(_))));
     f.append(&[start(SECOND, START)]);
     assert!(f.inspect(&mut f.probe()).is_none());
@@ -292,6 +303,100 @@ fn failed_identity_checks_do_not_expose_another_writer_or_parent() {
 }
 
 #[test]
+fn concurrent_writer_outside_workspace_never_supplies_another_process_turn() {
+    for lost_start in [false, true] {
+        let f = Fixture::new(&[header()]);
+        let mut a = File::options().append(true).open(&f.path).unwrap();
+        let mut b = File::options().append(true).open(&f.path).unwrap();
+        if lost_start {
+            for row in [
+                start(FIRST, START),
+                context(FIRST),
+                task(FIRST, "OWN"),
+                json!({"timestamp":START,"type":"response_item","payload":"x".repeat(300_000)}),
+            ] {
+                writeln!(a, "{row}").unwrap();
+            }
+        }
+        for row in [
+            start(SECOND, START),
+            context(SECOND),
+            task(SECOND, "OTHER"),
+            end(SECOND, "FOREIGN"),
+        ] {
+            writeln!(b, "{row}").unwrap();
+        }
+        // B need not be an observed child and may have already exited.
+        drop(b);
+        writeln!(
+            a,
+            "{}",
+            item(
+                FIRST,
+                json!({"type":"AgentMessage","content":[{"type":"Text","text":"OWN"}]})
+            )
+        )
+        .unwrap();
+        assert_eq!(a.stream_position().unwrap(), f.vnode().len);
+        let link = f.inspect(&mut f.probe());
+        assert!(
+            link.is_none(),
+            "reject both a missing prefix and a mismatched writer"
+        );
+        let mut call = f.unbound_call();
+        call.rollout = link.unwrap_or(Link::Conflict(Some(id(ID))));
+        let now = Instant::now();
+        let mut observer = viewing(call, now);
+        let live = tick(&mut observer, now);
+        assert_eq!(live.status, Some(TimelineStatus::Conflict));
+        assert!(live.rows.is_empty());
+        observer.calls[0].ended = Some((now, 42));
+        observer.timeline = Some(Reader::new(3, 17, now));
+        let late = tick(&mut observer, now);
+        assert_eq!(late.status, Some(TimelineStatus::Conflict));
+        assert!(late.rows.is_empty());
+    }
+}
+
+#[test]
+fn a_writer_needs_a_second_tagged_record_and_an_unexpired_read_slice() {
+    let f = Fixture::new(&[
+        header(),
+        start(SECOND, START),
+        json!({"type":"world_state","payload":{}}),
+    ]);
+    let mut probe = f.probe();
+    let ms = iso_timestamp(START).unwrap();
+    assert!(matches!(
+        probe.inspect(
+            f.vnode(),
+            ms * 1000 - 500,
+            Path::new(CWD),
+            ms + 100,
+            Instant::now()
+        ),
+        Some(Link::Unavailable)
+    ));
+    assert!(probe.cursor.is_none() && probe.pending.is_none());
+    assert!(matches!(f.inspect(&mut probe), Some(Link::Unavailable)));
+    assert_eq!(probe.pending.unwrap().0, id(SECOND));
+    let offset = probe.cursor.unwrap().0.offset;
+    f.append(&[context(SECOND), task(SECOND, "CURRENT")]);
+    assert!(matches!(
+        probe.inspect(
+            f.vnode(),
+            ms * 1000 - 500,
+            Path::new(CWD),
+            ms + 100,
+            Instant::now()
+        ),
+        Some(Link::Unavailable)
+    ));
+    assert_eq!(probe.cursor.unwrap().0.offset, offset);
+    assert!(matches!(f.inspect(&mut probe), Some(Link::Bound(_))));
+}
+
+#[test]
 fn only_bytes_present_at_the_observed_writer_offset_can_identify_a_turn() {
     let f = Fixture::new(&[header(), start(FIRST, EARLIER), end(FIRST, "OLD")]);
     let before = f.vnode();
@@ -299,7 +404,13 @@ fn only_bytes_present_at_the_observed_writer_offset_can_identify_a_turn() {
     let ms = iso_timestamp(START).unwrap();
     let mut probe = f.probe();
     assert!(matches!(
-        probe.inspect(before, ms * 1000 - 500, Path::new(CWD), ms + 100),
+        probe.inspect(
+            before,
+            ms * 1000 - 500,
+            Path::new(CWD),
+            ms + 100,
+            Instant::now() + SCAN_INTERVAL
+        ),
         Some(Link::Unavailable)
     ));
     assert!(matches!(f.inspect(&mut probe), Some(Link::Bound(_))));
@@ -421,6 +532,7 @@ fn late_open_large_resume_skips_history_and_limits_memory() {
     let f = Fixture::new(&[
         header(),
         json!({"type":"response_item","payload":"x".repeat(2_000_000)}),
+        json!({"timestamp":EARLIER,"type":"event_msg","payload":{"type":"task_complete","turn_id":FIRST}}),
         start(SECOND, START),
         context(SECOND),
         task(SECOND, "go"),
@@ -482,6 +594,7 @@ fn live_codex_turn() {
     let marker = fs::read_to_string(home.join("expected.txt")).unwrap();
     let marker = marker.trim();
     let ephemeral = home.join("expect-ephemeral").exists();
+    let competing = home.join("expect-conflict").exists();
     assert!(
         marker.len() >= 8
             && marker
@@ -530,12 +643,11 @@ fn live_codex_turn() {
                     view.rows.len(),
                     view.tokens.is_some()
                 );
-                if ephemeral {
+                if ephemeral || competing {
                     assert!(
                         view.rows.is_empty() && view.tokens.is_none(),
                         "unexpected body"
                     );
-                    assert_eq!(status, TimelineStatus::Unavailable);
                 }
                 if !view.rows.is_empty() {
                     assert!(
@@ -566,15 +678,24 @@ fn live_codex_turn() {
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    if ephemeral {
-        assert_eq!(last, Some(TimelineStatus::Unavailable));
-        assert!(!task_seen);
-        eprintln!("verified ephemeral invocation, no body");
+    observer.timeline = Some(Reader::new(1, 17, Instant::now()));
+    let late = tick(&mut observer, Instant::now());
+    if ephemeral || competing {
+        let expected = if competing {
+            TimelineStatus::Conflict
+        } else {
+            TimelineStatus::Unavailable
+        };
+        assert_eq!(last, Some(expected));
+        assert_eq!(late.status, Some(expected));
+        assert!(
+            late.rows.is_empty() && late.tokens.is_none(),
+            "unexpected body"
+        );
+        eprintln!("verified {expected:?}, no body in live or late view");
         return;
     }
     assert!(completed && task_seen, "no confirmed result: {last:?}");
-    observer.timeline = Some(Reader::new(1, 17, Instant::now()));
-    let late = tick(&mut observer, Instant::now());
     assert_eq!(late.status, Some(TimelineStatus::Complete));
     assert!(
         late.rows

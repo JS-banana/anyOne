@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::Path,
     time::Instant,
@@ -44,6 +44,7 @@ pub(super) struct Probe {
     due: Instant,
     remaining: u8,
     cursor: Option<(Position, Uuid)>,
+    pending: Option<(Uuid, u64)>,
 }
 
 impl Link {
@@ -54,6 +55,7 @@ impl Link {
                 due: now,
                 remaining: ATTEMPTS,
                 cursor: None,
+                pending: None,
             })),
             None => Self::Unavailable,
         }
@@ -102,6 +104,57 @@ pub(super) fn checked_file(vnode: &OutputFile) -> Option<File> {
         .then_some(file)
 }
 
+// Do not advance a cursor or publish a partial search when the shared time
+// slice expires. A later sample starts at the last verified whole line.
+fn read_span(file: &mut File, limit: u64, header: bool, deadline: Instant) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut buf = [0; 8192];
+    let size = usize::try_from(limit).ok()?;
+    while bytes.len() < size {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let chunk = buf.len().min(size - bytes.len());
+        file.read_exact(&mut buf[..chunk]).ok()?;
+        if header && let Some(end) = buf[..chunk].iter().position(|&c| c == b'\n') {
+            bytes.extend_from_slice(&buf[..=end]);
+            break;
+        }
+        bytes.extend_from_slice(&buf[..chunk]);
+    }
+    (Instant::now() < deadline).then_some(bytes)
+}
+
+// The record that ends exactly at this process's append descriptor offset
+// must name the same turn independently of the earlier start marker. An
+// untagged tail (or a partial line) cannot establish who wrote that marker.
+fn writer_confirms(row: &Value, thread: Uuid, turn: Uuid) -> Option<bool> {
+    let payload = &row["payload"];
+    let identity = match row["type"].as_str() {
+        Some("turn_context" | "token_usage_record") => payload,
+        Some("event_msg")
+            if matches!(
+                payload["type"].as_str(),
+                Some("item_completed" | "task_complete")
+            ) =>
+        {
+            payload
+        }
+        Some("response_item") => &payload["internal_chat_message_metadata_passthrough"],
+        Some("session_meta") => return None,
+        _ => return Some(false),
+    };
+    if let Some(found) = identity.get("thread_id")
+        && uuid(found)? != thread
+    {
+        return None;
+    }
+    match identity.get("turn_id") {
+        Some(value) => (uuid(value)? == turn).then_some(true),
+        None => Some(false),
+    }
+}
+
 impl Probe {
     /// None means invalid or ambiguous. An incomplete but plausible candidate
     /// can be sampled again, starting at the last whole line.
@@ -147,7 +200,7 @@ impl Probe {
             return Some(Link::Unavailable);
         }
         round.consume(path, HEADER + SEARCH);
-        let result = self.inspect(file, process.started_at, cwd, now_ms)?;
+        let result = self.inspect(file, process.started_at, cwd, now_ms, round.deadline)?;
         process.is_current().then_some(result)
     }
 
@@ -157,7 +210,11 @@ impl Probe {
         started_us: i64,
         cwd: &Path,
         now_ms: i64,
+        deadline: Instant,
     ) -> Option<Link> {
+        if Instant::now() >= deadline {
+            return Some(Link::Unavailable);
+        }
         let thread_id = agents::rollout_id(&file.path)?;
         let thread = Uuid::new(thread_id.as_bytes().try_into().ok()?)?;
         if matches!(self.hint.run, CodexRun::Resume(expected) if expected != thread) {
@@ -176,10 +233,9 @@ impl Probe {
             }
             cursor.offset
         } else {
-            let mut header = Vec::new();
-            BufReader::new((&mut input).take(HEADER.min(len)))
-                .read_until(b'\n', &mut header)
-                .ok()?;
+            let Some(header) = read_span(&mut input, HEADER.min(len), true, deadline) else {
+                return Some(Link::Unavailable);
+            };
             if !header.ends_with(b"\n") {
                 return (len < HEADER).then_some(Link::Unavailable);
             }
@@ -201,33 +257,60 @@ impl Probe {
             skip_partial = len.saturating_sub(after_header) > SEARCH;
             after_header.max(len.saturating_sub(SEARCH))
         };
-        let mut bytes = vec![0; usize::try_from(len.checked_sub(offset)?).ok()?];
         input.seek(SeekFrom::Start(offset)).ok()?;
-        input.read_exact(&mut bytes).ok()?;
-        let mut found = None;
+        let Some(bytes) = read_span(&mut input, len.checked_sub(offset)?, false, deadline) else {
+            return Some(Link::Unavailable);
+        };
+        let mut found = self.pending;
+        let mut confirmed = false;
+        // If the file is larger than the search window, establish that the
+        // window reaches back before this PID. Otherwise an earlier start by
+        // this same writer may have been skipped.
+        let mut covered = !skip_partial;
         for line in bytes.split_inclusive(|&b| b == b'\n') {
+            if Instant::now() >= deadline {
+                return Some(Link::Unavailable);
+            }
             if !line.ends_with(b"\n") {
                 break;
             }
             offset += line.len() as u64;
-            if std::mem::take(&mut skip_partial)
-                || !std::str::from_utf8(line).ok()?.contains("\"task_started\"")
-            {
+            if std::mem::take(&mut skip_partial) {
+                continue;
+            }
+            if !covered {
+                let row: Value = serde_json::from_slice(line).ok()?;
+                let at = iso_timestamp(row["timestamp"].as_str()?)?;
+                if at.saturating_mul(1000) >= started_us {
+                    return None;
+                }
+                covered = true;
+                continue;
+            }
+            let at_writer = offset == len && found.is_some();
+            if !at_writer && !std::str::from_utf8(line).ok()?.contains("\"task_started\"") {
                 continue;
             }
             let record: Value = serde_json::from_slice(line).ok()?;
             let event = &record["payload"];
-            if record["type"] != "event_msg" || event["type"] != "task_started" {
-                continue;
+            if record["type"] == "event_msg" && event["type"] == "task_started" {
+                let time = iso_timestamp(record["timestamp"].as_str()?)?;
+                if time.saturating_mul(1000) < started_us {
+                    continue;
+                }
+                let id = uuid(&event["turn_id"])?;
+                if time > now_ms || found.replace((id, offset)).is_some() {
+                    return None;
+                }
+            } else if at_writer {
+                confirmed = writer_confirms(&record, thread, found?.0)?;
             }
-            let time = iso_timestamp(record["timestamp"].as_str()?)?;
-            if time.saturating_mul(1000) < started_us {
-                continue;
-            }
-            let id = uuid(&event["turn_id"])?;
-            if time > now_ms || found.replace((id, offset)).is_some() {
-                return None;
-            }
+        }
+        if !covered {
+            return None;
+        }
+        if Instant::now() >= deadline {
+            return Some(Link::Unavailable);
         }
         let cursor = Position {
             dev: file.device,
@@ -235,7 +318,8 @@ impl Probe {
             offset,
         };
         self.cursor = Some((cursor, thread));
-        Some(match found {
+        self.pending = found;
+        Some(match found.filter(|_| confirmed) {
             Some((id, offset)) => Link::Bound(Turn {
                 file,
                 thread,
