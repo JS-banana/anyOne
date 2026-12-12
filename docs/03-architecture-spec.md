@@ -320,6 +320,8 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 - **展示正文前**，用进程指纹、打开的 fd 或可核实的厂商 ID 确认调用归属，核对数据目录内的普通文件及设备号和 inode，再绑定本次唯一回合。目录、时间或日志中的 ID 都不能单独定案。证据不足、竞争未决或文件替换时退回日志或进程状态。正文只在内存中按需读取，误绑一例即关闭对应路径。
 - **扫描基线**取自 release `state::subcalls::tests::scan_latency`。926 个进程、6 个会话根、3 个子调用，5 轮各 101 次，单次扫描耗时的 P50、P95 各轮中位数为 1.64ms、3.77ms，不含转录定位。原始统计见本机 `.tmp/coord/m5-0/{verified.json,scan_latency.log}`。
 
+**pi、agy 补测**（M5-d，详见 §9）。pi 改写进程标题后，常规扫描不能依赖 argv 里的会话 ID。agy 可从调用进程持有的会话数据库文件名取得候选 ID，不读数据库。两家都须再核对本轮归属，未核实前保留进程和日志。
+
 ---
 
 ## 8. 性能纪律与预算
@@ -390,6 +392,9 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - **codex 0.177.0** 的 `exec` 在 stderr 头写会话 ID，`--json` 的首事件为 `thread.started`。rollout 以 `task_started` 到 `task_complete` 的同一 `turn_id` 为一轮。`event_msg.item_completed` 的 `item.type` 实测有 `UserMessage`、`CommandExecution`（含状态和退出码）、`AgentMessage`。6/6 本轮任务与最终回复核对一致。本轮 token 取同一 `turn_id` 最后一条 `token_usage_record` 的 `payload.turn_token_usage`。工具样本两次响应合计 34,395，最后一次只有 17,238。`thread_token_usage` 跨轮累计。禁用持久化用 `--ephemeral`。
   - **claude 2.1.345** 在 `-p --restricted` 下，`--session-id`、`--resume` 和 JSON 输出的 `session_id` 与对应文件名一致。5 次均能沿 `parentUuid` 从回复回溯到本次 `user.uuid`，中间可能隔着附件记录。禁用持久化用 `--no-session-persistence`。
   - **shell 前台探测**沿用 S2 PTY 宿主，运行 `zsh -f -i`。同一 TTY 上，后台 sleep 也读到前台 TPGID，管道中两个进程同时满足 PGID = TPGID。识别须核对会话根、设备、前台组、祖先和交互形态。以上两家交互 CLI 都取得前台组，退出后归还。Codex 直接报 `idle → working → done`（两轮，第二次输入时先回 `idle`），`/exit` 报 `clear`。Claude 先探测，收到应答后报 `working → done`，SIGHUP 时发 `clear`。两家的 `clear` 都不带 app。同一 shell 下分别跑 `exec` 和 `-p` 都取得前台组，均未发 7501。
+- **2026-12-12 补测（M5-d）** 在隔离目录运行 `-p`，两家各含同目录四并发和同一文件三轮，配置哈希逐次一致。证据见本机 `.tmp/coord/m5-d-evidence/{pi,agy}-proof.json`。
+  - **pi 1.9.0** 写入的 9 次均能沿 `parentId` 从回复回溯本轮输入。228 次采样未见转录 fd，启动后约 0.2 秒的采样只见进程标题 `pi`。另 2 次 `--no-session` 均无转录，其中 `--mode json` 仍在首条 `session` 事件给出 ID 和 cwd。
+  - **agy 1.5.28** 的 7 次调用均在运行期间持有对应 `conversations/<id>.db`，首次观测为启动后 3.67～4.28 秒。4 次 JSON 结果与 1 次流式初始化中的 ID 均匹配。转录没有 cwd，续跑样本保留原前缀。按 `step_index` 核对 `USER_INPUT` 和 `PLANNER_RESPONSE`，7/7 匹配。输入只取 `USER_REQUEST`，排除同一条中的 `ADDITIONAL_METADATA`。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。
