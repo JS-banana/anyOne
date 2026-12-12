@@ -209,7 +209,7 @@ struct WorkspaceTitleBar: View {
         quotaMeter(quota, showCountdown: showCountdown)
       }
       .buttonStyle(.plain)
-      .help("订阅额度 · 已用 \(quota.percentText)，点按查看所有账号")
+      .help(quota.percent == nil ? "等待下一次额度更新" : "订阅额度 · 已用 \(quota.percentText)，点按查看所有账号")
     case .tokens(let tokens):
       Text(WorkspaceTitleBarContent.tokenCount(tokens.total))
         .foregroundStyle(tokenColor)

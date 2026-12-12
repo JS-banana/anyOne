@@ -67,7 +67,13 @@ struct WorkspaceTitleBarContent: Equatable {
       limits.max { ($0.percent ?? -1) < ($1.percent ?? -1) }
     }
 
-    var percentText: String { percent.map { String(format: "%.0f%%", $0) } ?? "—" }
+    var percentText: String {
+      guard let percent else { return "—" }
+      if percent == 0 { return "0%" }
+      if percent < 1 { return "<1%" }
+      if percent > 99 && percent < 100 { return ">99%" }
+      return String(format: "%.0f%%", percent)
+    }
 
     var severity: Severity {
       guard let percent else { return .normal }

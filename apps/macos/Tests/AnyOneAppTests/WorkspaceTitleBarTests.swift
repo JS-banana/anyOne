@@ -444,6 +444,12 @@ struct WorkspaceTitleBarTests {
       let value = Content.Quota(window: .fiveHours, quota: quota("5h", percent), now: now)
       #expect(value.percent == nil && value.expiresAt == nil)
     }
+    for (value, expected): (Double, String) in [
+      (0, "0%"), (0.2, "<1%"), (1, "1%"), (99, "99%"), (99.9, ">99%"), (100, "100%"),
+    ] {
+      let limit = Content.Quota(window: .fiveHours, quota: quota("5h", value), now: now)
+      #expect(limit.percentText == expected)
+    }
     let expired = Content.Quota(
       window: .sevenDays, quota: week, now: now.addingTimeInterval(7 * 86400))
     #expect(expired.percent == nil && expired.resetsAt == nil && expired.countdown == nil)
