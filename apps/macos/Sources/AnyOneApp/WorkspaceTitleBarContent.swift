@@ -149,22 +149,11 @@ struct WorkspaceTitleBarContent: Equatable {
     }
 
     var effortBadge: String? {
-      // agy also reports raw model IDs that include the selected effort.
-      if agent == "agy", let effort,
-        model?.lowercased().hasSuffix("-" + effort.lowercased()) == true
-      {
-        return nil
-      }
-      return effort
+      AgentAppearance.effortBadge(kind: agent, model: model, effort: effort)
     }
 
     func displayedModel(showEffort: Bool) -> String? {
-      guard showEffort, let model, let effort else { return model }
-      let suffix = " (\(effort))"
-      guard model.count > suffix.count,
-        model.suffix(suffix.count).caseInsensitiveCompare(suffix) == .orderedSame
-      else { return model }
-      return String(model.dropLast(suffix.count))
+      AgentAppearance.displayedModel(model, showing: showEffort ? effortBadge : nil)
     }
 
     func segments(for detail: Detail) -> [Segment] {

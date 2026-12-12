@@ -32,6 +32,7 @@ struct UISnapshotTests {
       "workspace-project-empty.png", "workspace-subcalls-expanded.png", "workspace-subcall-log.png",
       "workspace-subcall-log-stopped.png", "workspace-mixed.png",
       "workspace-subcall-timeline.png", "workspace-subcall-conflict.png",
+      "workspace-subcall-agy.png",
       "workspace-git-changes.png", "workspace-history.png", "workspace-telemetry-claude.png",
       "workspace-telemetry-agy.png", "workspace-telemetry-codex.png", "workspace-quotas.png",
       "workspace-telemetry-expired.png", "workspace-telemetry-terminal.png",

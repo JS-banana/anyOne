@@ -51,8 +51,10 @@ final class WorkspaceSubcallDrawer: NSView {
     status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     cwd.lineBreakMode = .byTruncatingMiddle
     cwd.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    closeButton.bezelStyle = .rounded
-    closeButton.controlSize = .small
+    closeButton.isBordered = false
+    closeButton.contentTintColor = .secondaryLabelColor
+    closeButton.widthAnchor.constraint(equalToConstant: 22).isActive = true
+    closeButton.heightAnchor.constraint(equalToConstant: 22).isActive = true
     closeButton.toolTip = "关闭调用详情（Esc）"
     closeButton.target = self
     closeButton.action = #selector(close)
@@ -74,14 +76,13 @@ final class WorkspaceSubcallDrawer: NSView {
     streamPicker.action = #selector(chooseStream)
     streamPicker.setAccessibilityLabel("日志流")
 
-    pagePicker.controlSize = .small
+    pagePicker.controlSize = .regular
     pagePicker.segmentStyle = .rounded
     pagePicker.setAccessibilityLabel("调用详情")
     pagePicker.target = self
     pagePicker.action = #selector(choosePage)
-    pagePicker.isHidden = call.agentKind != "codex"
 
-    newSession.controlSize = .small
+    newSession.controlSize = .regular
     newSession.bezelStyle = .rounded
     newSession.target = self
     newSession.action = #selector(choosePreset)
@@ -91,17 +92,21 @@ final class WorkspaceSubcallDrawer: NSView {
     toolbar.alignment = .centerY
     toolbar.setHuggingPriority(.required, for: .vertical)
 
+    let icon = NSImageView()
+    icon.image = AgentAppearance.menuImage(call.agentKind)
+    icon.setAccessibilityElement(false)
     let header = NSStackView()
+    header.addView(icon, in: .leading)
     header.addView(heading, in: .leading)
     header.addView(closeButton, in: .trailing)
     header.alignment = .centerY
-    header.spacing = 10
+    header.spacing = 7
     let details = NSStackView(views: [
       header, cwd, status, warning, toolbar, followNotice, streamPicker,
     ])
     details.orientation = .vertical
     details.alignment = .leading
-    details.spacing = 6
+    details.spacing = 7
     details.edgeInsets = NSEdgeInsets(top: 11, left: 14, bottom: 10, right: 13)
     details.setHuggingPriority(.required, for: .vertical)
     header.setHuggingPriority(.required, for: .vertical)
@@ -166,6 +171,17 @@ final class WorkspaceSubcallDrawer: NSView {
 
   func update(_ call: WorkspaceSnapshot.Subcall, now: Date) {
     self.call = call
+    // If attribution is revoked, clear the old payload without automatically
+    // revealing raw output or allowing a queued reply to restore the old view.
+    if !call.hasTimeline, let old = timeline {
+      let conflict = WorkspaceSubcallTimeline(
+        id: call.id, subscription: old.subscription, status: .conflict)
+      timeline = conflict
+      timelineView?.rootView = SubcallTimelineView(timeline: conflict, hasLog: !streams.isEmpty)
+    }
+    pagePicker.isHidden = !call.hasTimeline && timeline == nil
+    pagePicker.setLabel(call.agentKind == "agy" ? "本轮事件" : "时间线", forSegment: 0)
+    pagePicker.toolTip = call.eventLog ? "已核对 agy 本轮输入和最终回复" : nil
     updateHeading()
     newSession.isEnabled = !call.cwd.isEmpty
     newSession.toolTip = call.cwd.isEmpty ? "无法确认工作目录" : "选择预设，新会话不带入本次任务或回复"
@@ -174,7 +190,7 @@ final class WorkspaceSubcallDrawer: NSView {
     cwd.toolTip = call.cwd
     cwd.isHidden = call.cwd.isEmpty
     if let issue = WorkspacePresentation.subcallWarning(call) {
-      let message = issue.message(line: call.warningLine)
+      let message = issue.message(line: call.agentKind == "agy" ? nil : call.warningLine)
       let rgb = issue.rgb
       warning.stringValue = issue == .log ? "⚠ \(message)" : message
       warning.toolTip = message
@@ -203,8 +219,8 @@ final class WorkspaceSubcallDrawer: NSView {
   }
 
   private func updateHeading() {
-    let title = [call.agentKind, timeline?.model ?? call.model, timeline?.effort ?? call.effort]
-      .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    let title = WorkspacePresentation.subcallName(
+      call, observedModel: timeline?.model, observedEffort: timeline?.effort)
     heading.stringValue = title
     heading.toolTip = title
   }
@@ -223,6 +239,7 @@ final class WorkspaceSubcallDrawer: NSView {
     timeline = nil
     timelineView?.removeFromSuperview()
     timelineView = nil
+    pagePicker.isHidden = !call.hasTimeline
     pagePicker.selectedSegment = 1
     streamPicker.isHidden = streams.isEmpty
     scrollView.isHidden = false
@@ -262,7 +279,9 @@ final class WorkspaceSubcallDrawer: NSView {
   }
 
   func receive(_ view: WorkspaceSubcallTimeline) {
-    guard view.id == call.id, view.subscription == timeline?.subscription else { return }
+    guard call.hasTimeline, view.id == call.id, view.subscription == timeline?.subscription else {
+      return
+    }
     timeline = view
     updateHeading()
     timelineView?.rootView = SubcallTimelineView(timeline: view, hasLog: !streams.isEmpty)

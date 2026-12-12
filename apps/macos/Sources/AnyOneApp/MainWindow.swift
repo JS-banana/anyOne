@@ -503,7 +503,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     subcallDrawer = drawer
     sidebarState.viewedSubcallID = call.id
     terminalPane.showDrawer(drawer)
-    if call.agentKind == "codex" {
+    if call.hasTimeline {
       followSubcallTimeline()
     } else {
       followSubcallLog(drawer.streams.first)
@@ -513,7 +513,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func followSubcallTimeline() {
-    guard let drawer = subcallDrawer else { return }
+    guard let drawer = subcallDrawer, drawer.call.hasTimeline else { return }
     logFollowRevision &+= 1
     drawer.selectTimeline(subscription: logFollowRevision)
     startSubcallFollow(.followSubcallTimeline(drawer.call.id, logFollowRevision))
