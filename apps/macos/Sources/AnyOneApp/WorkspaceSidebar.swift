@@ -396,6 +396,7 @@ struct WorkspaceSidebar: View {
         VStack(alignment: .leading, spacing: 4) {
           HStack(spacing: 5) {
             Text(row.title)
+              .help(row.title)
               .font(.system(size: 13, weight: row.unread ? .bold : selected ? .semibold : .regular))
               .lineLimit(1)
               .frame(maxWidth: .infinity, alignment: .leading)
@@ -449,7 +450,7 @@ struct WorkspaceSidebar: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(SidebarRowStyle(radius: 8))
     .focusable(interactions: .activate)
     .focused($focusedSession, equals: row.id)
     .onKeyPress(.return) {

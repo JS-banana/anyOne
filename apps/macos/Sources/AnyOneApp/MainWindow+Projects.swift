@@ -170,6 +170,7 @@ extension MainWindow {
         let item = NSMenuItem(
           title: name, action: #selector(createFromPreset(_:)), keyEquivalent: "")
         item.target = self
+        item.image = AgentAppearance.menuImage(kind)
         item.representedObject = PresetChoice(destination: destination, profile: profile)
         menu.addItem(item)
       }

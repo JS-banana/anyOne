@@ -215,9 +215,7 @@ private struct WorkspaceHistoryView: View {
       state.select(item.id)
     } label: {
       HStack(spacing: Self.columnSpacing) {
-        Image(systemName: AgentAppearance.symbol(item.agent))
-          .font(.system(size: 12, weight: .medium))
-          .foregroundStyle(Color(red: 0.68, green: 0.79, blue: 0.92))
+        AgentIcon(agent: item.agent, size: 18)
           .frame(width: 25, height: 25)
           .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
           .accessibilityLabel(AgentAppearance.name(item.agent))

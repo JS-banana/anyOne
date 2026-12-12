@@ -27,7 +27,8 @@ struct UISnapshotTests {
     try #require(process.terminationStatus == EXIT_SUCCESS)
 
     for name in [
-      "workspace.png", "workspace-empty.png", "workspace-recovery.png",
+      "workspace.png", "workspace-empty.png", "workspace-empty-compact.png",
+      "workspace-recovery.png",
       "workspace-subcalls-expanded.png", "workspace-subcall-log.png",
       "workspace-subcall-log-stopped.png", "workspace-mixed.png",
       "workspace-subcall-timeline.png", "workspace-subcall-conflict.png",
@@ -51,6 +52,10 @@ struct UISnapshotTests {
       if name.hasPrefix("workspace-settings") || name == "workspace-isolated-settings.png" {
         #expect(image.width == 720 * 2)
         #expect(image.height == 532 * 2)
+        continue
+      }
+      if name == "workspace-empty-compact.png" {
+        #expect(image.width == 1440 && image.height == 880)
         continue
       }
       if name.hasPrefix("workspace-isolated-") {

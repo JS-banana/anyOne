@@ -97,6 +97,12 @@ struct UISnapshot: Sendable {
           Agent(kind: "pi", path: nil, nodeOK: false),
         ]))
     welcome.update(welcomeState)
+    let compact = MainWindow(size: NSSize(width: 720, height: 440))
+    compact.setVersion(version)
+    compact.showSnapshot(empty, selected: nil, collapsed: [], now: now, preview: nil)
+    compact.setSidebarPreferences(SidebarPreferences(width: 420), persist: false)
+    compact.update(welcomeState)
+    guard let compactPNG = compact.snapshotPNG() else { throw Failure.window }
 
     guard let mainPNG = main.snapshotPNG(), let emptyPNG = welcome.snapshotPNG(),
       let recoveryPNG = recovery.snapshotPNG(), let drawerPNG = expanded.snapshotPNG(),
@@ -189,6 +195,7 @@ struct UISnapshot: Sendable {
         try confirmation.write(to: output(withSuffix: "isolated-confirmation"), options: .atomic)
         try directoryPrompt.write(to: output(withSuffix: "isolated-directory"), options: .atomic)
         try emptyPNG.write(to: output(withSuffix: "empty"), options: .atomic)
+        try compactPNG.write(to: output(withSuffix: "empty-compact"), options: .atomic)
         try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
         try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
