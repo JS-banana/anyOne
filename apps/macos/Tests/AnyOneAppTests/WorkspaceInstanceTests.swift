@@ -31,6 +31,41 @@ struct WorkspaceInstanceTests {
     #expect(WorkspaceNotifications(instance: instance) { _ in } == nil)
   }
 
+  @MainActor @Test func directoryEntryUsesAMarkedSheetOnlyWhenIsolated() throws {
+    _ = NSApplication.shared
+    let root = URL(filePath: "/tmp/example", directoryHint: .isDirectory)
+    #expect(
+      MainWindow.isolatedDirectoryPrompt(
+        prompt: "添加项目", directory: root, instance: .standard) == nil)
+    let empty = try #require(
+      MainWindow.isolatedDirectoryPrompt(
+        prompt: "添加项目", directory: nil, instance: .isolated(12345)))
+    #expect(empty.alert.messageText == "测试实例 12345 · 添加项目")
+    #expect(empty.field.stringValue.isEmpty)
+    #expect(empty.alert.accessoryView === empty.field)
+    #expect(empty.alert.window.initialFirstResponder === empty.field)
+    #expect(empty.alert.buttons.last?.keyEquivalent == "\u{1b}")
+    let worktree = try #require(
+      MainWindow.isolatedDirectoryPrompt(
+        prompt: "选择工作目录", directory: root, instance: .isolated(12345)))
+    #expect(worktree.field.stringValue == root.path)
+    #expect(worktree.alert.buttons.first?.title == "选择工作目录")
+  }
+
+  @Test func isolatedDirectoryEntryRejectsFilesAndRelativePaths() throws {
+    let root = URL(filePath: "/tmp/目录 \(UUID().uuidString)", directoryHint: .isDirectory)
+    let file = root.appending(path: "sample")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try Data().write(to: file)
+    #expect(MainWindow.existingDirectory(root.path)?.path == root.path)
+    for path in [
+      "", "relative", "~/Documents", file.path, root.path + "/missing", root.path + "\0suffix",
+    ] {
+      #expect(MainWindow.existingDirectory(path) == nil)
+    }
+  }
+
   @MainActor @Test func markerUsesTheSamePIDAcrossWindowsAndDestructiveSheets() {
     _ = NSApplication.shared
     let instance = WorkspaceInstance.isolated(12345)
