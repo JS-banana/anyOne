@@ -31,7 +31,9 @@ int main(int argc, char** argv) {
     setvbuf(stdout,NULL,_IONBF,0);
     const char *app=strstr(argv[0],"claude")?"claude-code":"codex";
     if(argc>1 && !strcmp(argv[1],"wrong")) app="claude-code";
-    printf("\033]7501;state=working:app=%s\007",app);
+    if (argc==4 && !strcmp(argv[3],"quiet"))
+        printf("\033]2;replaced\007");
+    else printf("\033]7501;state=working:app=%s\007",app);
     if (argc>1 && (!strcmp(argv[1],"held") || !strcmp(argv[1],"wrong"))) {
         printf("\033]2;%s\007",argv[2]);
         usleep(800000);
@@ -41,6 +43,14 @@ int main(int argc, char** argv) {
     while (fgets(input,sizeof(input),stdin)) {
         switch (input[0]) {
         case 'q': return 0;
+        case 'm':
+            printf("\033]7501;state=working:app=pi\007\033]7501;state=working:app=codex\007"
+                   "\033]7501;state=done:app=pi\007\033]7501;state=clear\007");
+            break;
+        case 'e':
+            printf("\033]7501;state=working:app=codex\007");
+            execlp("codex","codex","-m","gpt-6.2-astra","quiet",(char*)0);
+            return 3;
         case 's': raise(SIGTSTP);printf("\033]7501;state=working:app=%s\007",app);break;
         case 'p': printf("\033]7501;state=blocked:kind=permission:app=%s\007",app);break;
         case 'd': printf("\033]7501;state=done:app=%s\007",app);break;
@@ -262,6 +272,87 @@ fn replay_cannot_relabel_a_shell_until_a_new_matching_report_arrives() {
     let active = session(&current, owner).unwrap();
     assert_eq!(active.title.as_deref(), Some("Manual"));
     assert!(active.title_is_manual && !active.unread && !current.prevent_sleep);
+    let close = client.workspace.close_session(owner).unwrap();
+    client.result(close).unwrap();
+}
+
+#[test]
+fn same_batch_uses_the_foreground_apps_report_before_an_unrelated_clear() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let (mut client, owner, id) = launch(&f);
+    let io = client.workspace.runtime();
+    io.write(id, b"codex\n").unwrap();
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.shell_agent == Some("codex")));
+    io.write(id, b"d\n").unwrap();
+    client
+        .snapshot(|s| session(s, owner).is_some_and(|r| r.shell_status == Some(Lifecycle::Ready)));
+    client.queued.clear();
+    io.write(id, b"m\n").unwrap();
+    client.snapshot(|s| {
+        session(s, owner).is_some_and(|r| r.shell_status == Some(Lifecycle::Running))
+    });
+    let close = client.workspace.close_session(owner).unwrap();
+    client.result(close).unwrap();
+}
+
+#[test]
+fn shell_exec_with_the_same_pid_cannot_reuse_an_old_image_report() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let (mut client, owner, id) = launch(&f);
+    let io = client.workspace.runtime();
+    io.write(id, b"codex -m gpt-6.2-sol\n").unwrap();
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.shell_agent == Some("codex")));
+    client.queued.clear();
+    io.write(id, b"e\n").unwrap();
+    client.snapshot(|s| {
+        session(s, owner)
+            .is_some_and(|r| r.title.as_deref() == Some("replaced") && r.shell_agent.is_none())
+    });
+    io.write(id, b"w\n").unwrap();
+    client.snapshot(|s| {
+        session(s, owner).is_some_and(|r| {
+            r.shell_agent == Some("codex") && r.observed_model.as_deref() == Some("gpt-6.2-astra")
+        })
+    });
+    let close = client.workspace.close_session(owner).unwrap();
+    client.result(close).unwrap();
+}
+
+#[test]
+fn shell_rejected_status_does_not_mute_an_ordinary_notification() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let (mut client, owner, id) = launch(&f);
+    let io = client.workspace.runtime();
+    io.write(id, b"printf '\\033]2;armed\\007'\n").unwrap();
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.title.as_deref() == Some("armed")));
+    io.write(id,b"printf '\\033]7501;state=working:app=codex\\007\\033]777;notify;terminal;ordinary\\007'\n").unwrap();
+    client.wait(
+        |e| matches!(e, Seen::Notification(who,note) if *who==owner && note.body=="ordinary"),
+    );
+    let close = client.workspace.close_session(owner).unwrap();
+    client.result(close).unwrap();
+}
+
+#[test]
+fn nested_interactive_shell_can_wait_outside_the_foreground_group() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let (mut client, owner, id) = launch(&f);
+    let io = client.workspace.runtime();
+    io.write(id, b"/bin/zsh -f -i\n").unwrap();
+    io.write(id, b"codex --model gpt-6.2-sol\n").unwrap();
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.shell_agent == Some("codex")));
+    client.queued.clear();
+    io.write(id, b"s\n").unwrap();
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.shell_agent.is_none()));
+    io.write(id, b"fg\n").unwrap();
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.shell_agent == Some("codex")));
+    client.queued.clear();
+    io.write(id, b"q\n").unwrap();
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.shell_agent.is_none()));
     let close = client.workspace.close_session(owner).unwrap();
     client.result(close).unwrap();
 }

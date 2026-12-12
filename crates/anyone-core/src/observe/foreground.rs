@@ -110,7 +110,9 @@ impl Member {
             if current == root {
                 return true;
             }
-            if current.job != root.job || current.group != root.job.foreground {
+            // Only the candidate must be in the foreground group. Nested
+            // shells wait in their own group on the same controlling TTY.
+            if current.job != root.job {
                 return false;
             }
             let Some(parent) = Self::read(current.parent) else {

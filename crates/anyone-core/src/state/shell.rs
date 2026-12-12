@@ -17,6 +17,7 @@ const LAUNCH: [u64; 3] = [180, 750, 2200];
 pub(super) struct Shell {
     binding: Option<u64>,
     active: Option<Foreground>,
+    retired: Option<(Fingerprint, Instant)>,
     launch: Option<(Instant, usize)>,
 }
 
@@ -132,6 +133,7 @@ impl Shell {
             return false;
         };
         if !active.actor.current(root) {
+            self.retired = Some((active.actor.image.process, now));
             self.active = None;
             return true;
         }
@@ -192,21 +194,45 @@ impl State {
         };
         s.shell.binding = s.core_id;
         let now = Instant::now();
-        let Some(at) = summary.program_report_at else {
+        if summary.live_reports.is_empty()
+            && summary.status_changes.is_empty()
+            && summary.notifications.is_empty()
+        {
             return;
+        }
+        let observed = if summary
+            .live_reports
+            .iter()
+            .any(|(report, _)| reported_agent(report).is_some())
+        {
+            foreground::identify(root).and_then(|actor| {
+                let (status, at) = summary
+                    .live_reports
+                    .iter()
+                    .find(|(status, _)| reported_agent(status) == Some(actor.agent))?;
+                // exec preserves PID and birth time. A report already in the
+                // mailbox cannot be attributed to the replacement image.
+                if s.shell.active.as_ref().is_some_and(|old| {
+                    old.actor.image.process == actor.image.process && old.actor.image != actor.image
+                }) || s
+                    .shell
+                    .retired
+                    .is_some_and(|(old, end)| old == actor.image.process && *at <= end)
+                {
+                    return None;
+                }
+                Foreground::from_report(actor, status, *at, report_time(*at)?)
+            })
+        } else {
+            None
         };
-        let observed = summary.status.as_ref().and_then(|status| {
-            reported_agent(status)?;
-            let received = report_time(at)?;
-            let actor = foreground::identify(root)?;
-            Foreground::from_report(actor, status, at, received)
-        });
         let changed = if let Some(observed) = observed {
             let changed = s
                 .shell
                 .active
                 .as_ref()
                 .is_none_or(|old| old.actor != observed.actor || old.status != observed.status);
+            s.shell.retired = None;
             s.shell.active = Some(observed);
             s.shell.launch = None;
             changed

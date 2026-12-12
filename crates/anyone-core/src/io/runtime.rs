@@ -121,7 +121,9 @@ pub struct Summary {
     pub(crate) replay_saw_idle: bool,
     pub(crate) status_changes: Vec<StatusChange>,
     pub(crate) seen_program_status: bool,
-    pub(crate) program_report_at: Option<Instant>,
+    // Last live report per sender in this batch, independent of the
+    // managed session's deduplicated lifecycle transitions.
+    pub(crate) live_reports: Vec<(ProgramStatus, Instant)>,
     pub(crate) notifications: Vec<TerminalNotification>,
     pub title: String,
     pub bells: u32,

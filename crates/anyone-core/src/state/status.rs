@@ -157,7 +157,7 @@ impl State {
         // An embedded Agent is display-only. Its reports must neither
         // mute the next shell command permanently nor produce notifications.
         let shell = s.row.agent_kind == "shell";
-        if shell && (s.foreground_agent().is_some() || summary.program_report_at.is_some()) {
+        if shell && s.foreground_agent().is_some() {
             return Ok(());
         }
         if !shell && summary.seen_program_status && !s.row.seen_program_status {

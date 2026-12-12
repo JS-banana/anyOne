@@ -319,10 +319,33 @@ impl Session {
         self.summary_pending |= changed;
         if let Some(status) = effects.status {
             s.seen_program_status = true;
-            s.program_report_at = effects.status_changes.last().map(|(_, at)| *at);
             s.status = status;
         }
         for (status, at) in effects.status_changes {
+            // Only keep the last non-clear status for each named app, even
+            // when a same-state report follows a replay. Bound untrusted
+            // identities and never copy the message into this projection.
+            if output && status.state != 5 && !status.app.is_empty() && status.app.len() <= 64 {
+                let reports = &mut s.live_reports;
+                if let Some((previous, time)) =
+                    reports.iter_mut().find(|(s, _)| s.app == status.app)
+                {
+                    previous.state = status.state;
+                    previous.kind = status.kind;
+                    *time = at;
+                } else if reports.len() < 8 {
+                    reports.push((
+                        ProgramStatus {
+                            state: status.state,
+                            kind: status.kind,
+                            app: status.app.clone(),
+                            progress: -1,
+                            message: String::new(),
+                        },
+                        at,
+                    ));
+                }
+            }
             s.replay_saw_idle |= !output && status.state == 0;
             // An agy auth report can outlast startup's one-second grace.
             if (status.state, status.kind) != (3, 3)
@@ -581,7 +604,7 @@ impl Session {
         self.summary_pending = false;
         self.summary.bells = 0;
         self.summary.status_changes.clear();
-        self.summary.program_report_at = None;
+        self.summary.live_reports.clear();
         self.summary.replay_saw_idle = false;
         self.summary.clipboard = None;
         self.summary.notifications.clear();
