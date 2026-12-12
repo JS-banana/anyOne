@@ -31,6 +31,9 @@ daemon=$app/Contents/Helpers/anyoned.app
 plist=$daemon/Contents/Info.plist
 step '11/13 Verify bundled helpers' test -x "$daemon/Contents/MacOS/anyoned"
 test -x "$app/Contents/Helpers/anyone"
+test "$(plutil -extract CFBundleIconFile raw -expect string "$app/Contents/Info.plist")" = anyOne.icns
+test -s "$app/Contents/Resources/anyOne.icns"
+test -s "$app/Contents/Resources/anyOne_AnyOneApp.bundle/Contents/Resources/Assets.car"
 test ! -e "$app/Contents/MacOS/anyoned"
 test "$(plutil -extract CFBundleExecutable raw -expect string "$plist")" = anyoned
 test "$(plutil -extract CFBundleIdentifier raw -expect string "$plist")" = dev.anyone.app.daemon
