@@ -234,6 +234,24 @@ struct UISnapshot: Sendable {
       let contrast = window.snapshotSidebarPNG(width: 300, contrast: .increased)
     else { throw Failure.window }
 
+    var tree = sample
+    tree.subcallsBySession[parent]?[1].parentID = 1
+    tree.subcallsBySession[parent]?[2].parentID = 3
+    for (id, owner): (UInt64, UInt64?) in [(4, 1), (5, nil)] {
+      let call = WorkspaceSnapshot.Subcall(
+        id: id, session: parent, pid: 18032 + Int32(id), agentKind: "codex", model: "sol",
+        effort: "high", cwd: "/projects/one-rust", startedAt: now.addingTimeInterval(-97),
+        endedAt: nil, cpuNS: 0, stdinKind: AnyoneSubcallStdinPipeClosed.rawValue,
+        stdoutPath: "/tmp/focus.stdout", stderrPath: nil, resultPath: nil,
+        warning: AnyoneSubcallNoWarning.rawValue, warningLine: nil, parentID: owner)
+      tree.subcallsBySession[parent]?.append(call)
+    }
+    window.showSnapshot(
+      tree, selected: parent, collapsed: [3], now: now, expandedSubcalls: [parent], preview: nil)
+    guard let deep = window.snapshotSidebarPNG(width: 420),
+      let deepNarrow = window.snapshotSidebarPNG(width: 240)
+    else { throw Failure.window }
+
     var overflow = Self.example(at: now, extraRunning: 2)
     guard let focused = overflow.focused, let first = overflow.subcallsBySession[focused]?.first
     else { throw Failure.window }
@@ -256,6 +274,7 @@ struct UISnapshot: Sendable {
     return [
       ("sidebar-narrow", narrow), ("sidebar-wide", wide), ("sidebar-overflow", many),
       ("sidebar-collapsed", collapsed), ("sidebar-contrast", contrast),
+      ("sidebar-deep", deep), ("sidebar-deep-narrow", deepNarrow),
     ]
   }
 

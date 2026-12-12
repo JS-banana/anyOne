@@ -19,6 +19,7 @@ final class WorkspaceSubcallDrawer: NSView {
   private let heading = NSTextField(labelWithString: "")
   private let cwd = NSTextField(labelWithString: "")
   private let status = NSTextField(labelWithString: "")
+  private var parentLabel: String?
   private let warning = NSTextField(wrappingLabelWithString: "")
   private let followNotice = NSTextField(labelWithString: "")
   private let streamPicker = NSSegmentedControl()
@@ -33,7 +34,7 @@ final class WorkspaceSubcallDrawer: NSView {
   private let placeholder = NSTextField(labelWithString: "")
   private let logFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
 
-  init(call: WorkspaceSnapshot.Subcall, now: Date) {
+  init(call: WorkspaceSnapshot.Subcall, now: Date, parentLabel: String? = nil) {
     self.call = call
     buffer = WorkspaceSubcallLogBuffer(id: call.id)
     // The terminal pane assigns the final frame in layout(). AppKit can lay
@@ -158,14 +159,15 @@ final class WorkspaceSubcallDrawer: NSView {
       edge.bottomAnchor.constraint(equalTo: bottomAnchor),
       edge.widthAnchor.constraint(equalToConstant: 1),
     ])
-    update(call, now: now)
+    update(call, now: now, parentLabel: parentLabel)
     select(nil)
   }
 
   required init?(coder: NSCoder) { nil }
 
-  func update(_ call: WorkspaceSnapshot.Subcall, now: Date) {
+  func update(_ call: WorkspaceSnapshot.Subcall, now: Date, parentLabel: String? = nil) {
     self.call = call
+    self.parentLabel = parentLabel
     updateHeading()
     newSession.isEnabled = !call.cwd.isEmpty
     newSession.toolTip = call.cwd.isEmpty ? "无法确认工作目录" : "选择预设，新会话不带入本次任务或回复"
@@ -203,8 +205,11 @@ final class WorkspaceSubcallDrawer: NSView {
   }
 
   private func updateHeading() {
-    let title = [call.agentKind, timeline?.model ?? call.model, timeline?.effort ?? call.effort]
-      .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    let title = [
+      call.agentKind, timeline?.model ?? call.model, timeline?.effort ?? call.effort,
+      "PID \(call.pid)",
+    ]
+    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     heading.stringValue = title
     heading.toolTip = title
   }
@@ -214,9 +219,12 @@ final class WorkspaceSubcallDrawer: NSView {
       [
         WorkspacePresentation.subcallStatus(call),
         WorkspacePresentation.subcallDuration(call, now: now),
-        WorkspacePresentation.subcallCPU(call),
-      ].joined(separator: " · ")
-    if status.stringValue != text { status.stringValue = text }
+        WorkspacePresentation.subcallCPU(call), parentLabel,
+      ].compactMap { $0 }.joined(separator: " · ")
+    if status.stringValue != text {
+      status.stringValue = text
+      status.toolTip = text
+    }
   }
 
   func select(_ stream: WorkspaceSubcallStream?) {

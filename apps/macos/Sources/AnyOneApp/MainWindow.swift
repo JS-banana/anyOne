@@ -435,7 +435,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
       return
     }
     guard call != drawer.call else { return }
-    drawer.update(call, now: sidebarState.subcallNow)
+    drawer.update(
+      call, now: sidebarState.subcallNow,
+      parentLabel: call.parentLabel(in: snapshot.subcallsBySession[call.session] ?? []))
     let stream =
       drawer.stream.flatMap { drawer.streams.contains($0) ? $0 : nil } ?? drawer.streams.first
     if drawer.timeline == nil, drawer.stream != stream { followSubcallLog(stream) }
@@ -490,7 +492,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
       subcallDrawer?.focus()
       return
     }
-    let drawer = WorkspaceSubcallDrawer(call: call, now: sidebarState.subcallNow)
+    let drawer = WorkspaceSubcallDrawer(
+      call: call, now: sidebarState.subcallNow,
+      parentLabel: call.parentLabel(in: snapshotValue?.subcallsBySession[call.session] ?? []))
     drawer.onClose = { [weak self] in self?.closeSubcallDrawer() }
     drawer.onStream = { [weak self] stream in self?.followSubcallLog(stream) }
     drawer.onTimeline = { [weak self] in self?.followSubcallTimeline() }

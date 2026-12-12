@@ -330,6 +330,38 @@ struct WorkspaceSubcallWindowTests {
     #expect(state.expandedSubcalls.isEmpty)
   }
 
+  @Test func nestedCallsPreserveSiblingOrderCountsAndSelectionWhenAParentArrivesLate() throws {
+    let (original, first) = fixture(agent: "claude")
+    func call(_ id: UInt64, _ parent: UInt64?) -> WorkspaceSnapshot.Subcall {
+      .init(
+        id: id, session: first.session, pid: Int32(id) + 41, agentKind: "codex",
+        model: "sol", effort: "high", cwd: first.cwd, startedAt: first.startedAt,
+        endedAt: nil, cpuNS: 0, stdinKind: 0, stdoutPath: nil, stderrPath: nil, resultPath: nil,
+        warning: AnyoneSubcallNoWarning.rawValue, warningLine: nil, parentID: parent)
+    }
+    var snapshot = original
+    let calls = [call(3, 2), first, call(2, 1), call(4, 1), call(5, nil)]
+    snapshot.subcallsBySession[first.session] = calls
+    let tree = SubcallBranch.forest(calls)
+    #expect(tree.map(\.id) == [1, 5])
+    let branch = try #require(tree.first)
+    #expect(branch.children.map(\.id) == [2, 4])
+    #expect(branch.children.first?.children.map(\.id) == [3])
+    let sidebar = WorkspaceSidebarContent(snapshot: snapshot, selected: first.session)
+    #expect(sidebar.visibleSessions == original.sessions.map(\.id))
+    #expect(sidebar.runningSubcalls == 5)
+    #expect(sidebar.activity.working == [first.session])
+    let row = try #require(sidebar.groups.first?.sessions.first)
+    #expect(row.callDetails(calls[0], now: Date()).contains("来自 Codex · PID 43"))
+    let state = SidebarState()
+    state.viewedSubcallID = 3
+    state.content = sidebar
+    snapshot.subcallsBySession[first.session] = [call(3, nil), call(5, nil)]
+    state.content = .init(snapshot: snapshot, selected: first.session)
+    #expect(state.viewedSubcallID == 3)
+    #expect(SubcallBranch.forest([call(3, 2)]).map(\.id) == [3])
+  }
+
   @Test func concurrentCallsKeepTheirIdentityWithoutDisclosingLogTextInTheSidebar() {
     let (original, first) = fixture(agent: "codex")
     var snapshot = original
