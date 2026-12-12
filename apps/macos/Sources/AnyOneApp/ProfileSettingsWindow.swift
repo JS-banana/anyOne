@@ -26,7 +26,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private let args = NSTextField()
   private let env = ProfileEnvironmentTextView()
   private let alt = NSPopUpButton()
-  private let preview = NSTextField(labelWithString: "")
+  private let preview = NSTextField(wrappingLabelWithString: "")
   private let defaultButton = NSButton(title: "设为默认", target: nil, action: nil)
   private let removeButton = NSButton()
   private let empty = NSTextField(labelWithString: "点击“+”新建启动预设。")
@@ -361,6 +361,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       control.delegate = self
       control.lineBreakMode = .byClipping
       control.usesSingleLineMode = true
+      control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
     args.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
     alt.addItems(withTitles: LaunchProfileForm.options.map { $0.0 })
@@ -398,9 +399,10 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     preview.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
     preview.textColor = .secondaryLabelColor
     preview.isSelectable = true
-    preview.usesSingleLineMode = true
+    preview.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    preview.maximumNumberOfLines = 3
+    preview.cell?.truncatesLastVisibleLine = true
     preview.setAccessibilityLabel("将运行")
-    preview.lineBreakMode = .byTruncatingTail
     let previewGroup = vertical(
       [Self.label("将运行", size: 12, weight: .medium), preview], spacing: 4)
     form.addArrangedSubview(previewGroup)

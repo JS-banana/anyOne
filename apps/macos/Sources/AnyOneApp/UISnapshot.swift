@@ -127,6 +127,8 @@ struct UISnapshot: Sendable {
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let settings = try settingsPNG(error: false)
     let settingsError = try settingsPNG(error: true)
+    let settingsLong = try settingsPNG(
+      error: false, args: "--no-daemon --sandbox read-only -c check_for_update_on_startup=false")
     let isolated = WorkspaceInstance.isolated(12345)
     let testWindow = MainWindow(size: NSSize(width: 720, height: size.height), instance: isolated)
     testWindow.showSnapshot(
@@ -168,6 +170,7 @@ struct UISnapshot: Sendable {
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
+        try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
         for (suffix, png) in telemetry {
           try png.write(to: output(withSuffix: suffix), options: .atomic)
         }
@@ -180,7 +183,7 @@ struct UISnapshot: Sendable {
   }
 
   @MainActor private func settingsPNG(
-    error: Bool, instance: WorkspaceInstance = .standard
+    error: Bool, args: String = "--no-daemon", instance: WorkspaceInstance = .standard
   ) throws -> Data {
     let settings = ProfileSettingsWindow(instance: instance)
     let presets = AgentAppearance.kinds.enumerated().map { index, kind in
@@ -188,7 +191,7 @@ struct UISnapshot: Sendable {
         id: Int64(index + 1), agentKind: kind, name: AgentAppearance.name(kind),
         model: kind == "codex" ? "gpt-6.2-sol" : nil,
         effort: kind == "codex" ? "high" : nil, optionAsAlt: AnyoneAltBoth.rawValue,
-        isDefault: true, extraArgs: kind == "codex" ? "--no-daemon" : "",
+        isDefault: true, extraArgs: kind == "codex" ? args : "",
         extraEnv: kind == "codex" ? "RUST_LOG=warn\nTZ=Asia/Taipei" : "",
         sortOrder: Int64(index))
     }
