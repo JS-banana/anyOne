@@ -2,7 +2,7 @@
 
 use crate::{
     agents::{AgentKind, launch_args, reserved_environment_key},
-    store::{LaunchOptions, ProfileFields},
+    store::{LaunchOptions, LaunchProfile, ProfileFields},
 };
 use std::collections::BTreeMap;
 
@@ -466,6 +466,93 @@ fn format_environment(vars: BTreeMap<String, String>) -> String {
         .join("\n")
 }
 
+/// Resolve a one-off choice on a copy. Snapshot insertion and later recovery
+/// use the same arguments as a session created directly from a saved preset.
+pub(crate) fn for_session(
+    preset: &LaunchProfile,
+    model: &str,
+    effort: &str,
+) -> Result<LaunchProfile, FieldError> {
+    let kind = AgentKind::parse(&preset.fields.agent_kind).ok_or_else(|| FieldError {
+        field: Field::Name,
+        reason: "无法识别 Agent 类型。".into(),
+    })?;
+    let mut picked = preset.clone();
+    let launch = &preset.fields.launch;
+    for (field, current, value) in [
+        (Field::Model, launch.model.as_deref(), model),
+        (Field::Effort, launch.effort.as_deref(), effort),
+    ] {
+        if current.unwrap_or_default() == value {
+            continue;
+        }
+        let error = |reason: &str| FieldError {
+            field,
+            reason: reason.into(),
+        };
+        if kind == AgentKind::Shell {
+            return Err(error("终端不接受模型和思考档位。"));
+        }
+        if value.starts_with('-') {
+            return Err(error("模型和思考档位不能以连字符开头。"));
+        }
+        apply(kind, &mut picked.fields, field, value)?;
+        let args: Vec<String> = serde_json::from_str(&launch.extra_args_json)
+            .map_err(|_| error("预设的额外参数格式无效。"))?;
+        if overrides_field(kind, field, &args) {
+            return Err(error(if field == Field::Model {
+                "额外参数已指定模型，请先在设置中移除对应参数。"
+            } else {
+                "额外参数已指定思考档位，请先在设置中移除对应参数。"
+            }));
+        }
+    }
+    Ok(picked)
+}
+
+fn overrides_field(kind: AgentKind, field: Field, args: &[String]) -> bool {
+    let mut args = args
+        .iter()
+        .map(String::as_str)
+        .take_while(|&arg| arg != "--");
+    while let Some(arg) = args.next() {
+        if kind == AgentKind::Codex {
+            let config = if matches!(arg, "-c" | "--config") {
+                args.next()
+            } else {
+                arg.strip_prefix("--config=")
+                    .or_else(|| arg.strip_prefix("-c").map(|v| v.trim_start_matches('=')))
+            };
+            if let Some(value) = config {
+                let key = if field == Field::Model {
+                    "model"
+                } else {
+                    "model_reasoning_effort"
+                };
+                if value
+                    .split_once('=')
+                    .is_some_and(|(name, _)| name.trim().trim_matches(['\'', '"']) == key)
+                {
+                    return true;
+                }
+                continue;
+            }
+            if field == Field::Model && arg.starts_with("-m") {
+                return true;
+            }
+        }
+        let flag = match (kind, field) {
+            (_, Field::Model) => "--model",
+            (AgentKind::Pi, _) => "--thinking",
+            _ => "--effort",
+        };
+        if option_matches(kind, arg, flag) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn validate_copy(kind: AgentKind, fields: &mut ProfileFields) -> Result<(), FieldError> {
     let launch = &fields.launch;
     let raw_args = args_text(launch).ok_or_else(|| FieldError {
@@ -507,6 +594,49 @@ pub(crate) fn validate_copy(kind: AgentKind, fields: &mut ProfileFields) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_time_choices_keep_original_options_and_reject_conflicting_flags() {
+        for (kind, args, field) in [
+            (
+                AgentKind::Codex,
+                "-c 'model_reasoning_effort = \"high\"'",
+                Field::Effort,
+            ),
+            (AgentKind::Codex, "--config=model=sol", Field::Model),
+            (AgentKind::Codex, "-mother", Field::Model),
+            (AgentKind::Claude, "--model=opus", Field::Model),
+            (AgentKind::Claude, "--effort high", Field::Effort),
+            (AgentKind::Agy, "-model=other", Field::Model),
+            (AgentKind::Pi, "--thinking minimal", Field::Effort),
+        ] {
+            let mut preset = LaunchProfile {
+                id: 3,
+                fields: blank(kind),
+            };
+            apply(kind, &mut preset.fields, Field::ExtraArgs, args).unwrap();
+            let unchanged = for_session(&preset, "", "").unwrap();
+            assert!(unchanged.fields.launch == preset.fields.launch);
+            assert_eq!(
+                for_session(&preset, "sol", "high").err().unwrap().field,
+                field
+            );
+            assert!(preset.fields.launch.model.is_none());
+        }
+        let shell = LaunchProfile {
+            id: 4,
+            fields: blank(AgentKind::Shell),
+        };
+        assert!(for_session(&shell, "", "").is_ok());
+        assert!(for_session(&shell, "opus", "").is_err());
+        let preset = LaunchProfile {
+            id: 1,
+            fields: blank(AgentKind::Codex),
+        };
+        for (model, effort) in [("--help", ""), ("a b", ""), ("", "high\n--help")] {
+            assert!(for_session(&preset, model, effort).is_err());
+        }
+    }
 
     #[test]
     fn posix_words_round_trip_without_expansion() {
