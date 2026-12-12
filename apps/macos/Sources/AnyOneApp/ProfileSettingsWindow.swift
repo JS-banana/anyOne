@@ -160,7 +160,12 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     // An immediate save must not reshuffle the menu under the pointer.
     let suggestions = LaunchSuggestions(
       kind: profile.agentKind, profiles: profiles.filter { $0.id != profile.id })
-    for (box, values) in [(model, suggestions.models), (effort, suggestions.efforts)] {
+    let family = LaunchSuggestions.family(kind: profile.agentKind, model: profile.model ?? "")
+    let level = family?.level(for: profile.model ?? "")
+    effort.placeholderString = level.map { "随模型 · \(LaunchSuggestions.effortTitle($0))" } ?? "默认档位"
+    for (box, values) in [
+      (model, suggestions.models), (effort, family?.levels ?? suggestions.efforts),
+    ] {
       guard changed || box.currentEditor() == nil, box.objectValues as? [String] != values else {
         continue
       }
@@ -237,6 +242,11 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
         if self.selection?.id == key.profile, self.draftErrors[field] == nil {
           self.setFieldError(error.message, for: field)
         }
+      } else if let current = self.selection, current.id == key.profile, current.agentKind == "agy",
+        field == .effort || field == .model
+      {
+        // The core can fold the effort into a concrete model ID atomically.
+        self.refreshFields(current)
       }
     }
   }

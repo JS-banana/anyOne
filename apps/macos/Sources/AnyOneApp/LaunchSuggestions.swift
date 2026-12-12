@@ -1,8 +1,14 @@
+import CAnyoneCore
 import Foundation
 
 extension WorkspaceSnapshot.Profile {
   var displayName: String {
     name == agentKind ? AgentAppearance.name(agentKind) : name
+  }
+
+  var spokenName: String {
+    let agent = AgentAppearance.name(agentKind)
+    return displayName == agent ? agent : "\(displayName)，\(agent)"
   }
 
   static func ordered(_ profiles: [Self]) -> [Self] {
@@ -23,9 +29,9 @@ extension WorkspaceSnapshot.Profile {
 /// See 03 §9 for the CLI versions and agy's model/effort combinations.
 struct LaunchSuggestions {
   struct Family {
-    let name: String
     let prefix: String
-    let levels: [String]
+    var levels: [String]
+    var name: String { prefix.replacingOccurrences(of: "-", with: " ").capitalized }
 
     func model(_ level: String) -> String { prefix + "-" + level }
 
@@ -34,14 +40,26 @@ struct LaunchSuggestions {
     }
   }
 
-  static let families = [
-    Family(
-      name: "Gemini 4 Neon", prefix: "gemini-4-neon", levels: ["low", "medium", "high", "xhigh"]),
-    Family(name: "Gemini 4 Carbon", prefix: "gemini-4-carbon", levels: ["low", "medium", "high"]),
-    Family(
-      name: "Gemini 4 Hydrogen", prefix: "gemini-4-hydrogen",
-      levels: ["low", "medium", "high", "xhigh"]),
-  ]
+  static let families: [Family] = {
+    var result: [Family] = []
+    var index = 0
+    while let id = copy(anyone_profile_agy_variant(index)), let separator = id.lastIndex(of: "-") {
+      let prefix = String(id[..<separator])
+      let level = String(id[id.index(after: separator)...])
+      if let existing = result.firstIndex(where: { $0.prefix == prefix }) {
+        result[existing].levels.append(level)
+      } else {
+        result.append(Family(prefix: prefix, levels: [level]))
+      }
+      index += 1
+    }
+    return result
+  }()
+
+  static func family(kind: String, model: String) -> Family? {
+    guard kind == "agy" else { return nil }
+    return families.first { $0.level(for: model) != nil }
+  }
 
   let models: [String]
   let efforts: [String]

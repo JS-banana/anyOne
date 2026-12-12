@@ -45,6 +45,9 @@ struct LaunchPicker: View {
     .environment(\.colorScheme, .dark)
     .onExitCommand(perform: state.onCancel)
     .onChange(of: state.presented) { focusedPreset = state.selected?.id }
+    .onChange(of: focusedPreset) { _, id in
+      if let id { state.select(id) }
+    }
   }
 
   private var presets: some View {
@@ -110,16 +113,18 @@ struct LaunchPicker: View {
     .focusEffectDisabled()
     .focused($focusedPreset, equals: profile.id)
     .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { key in
+      state.select(profile.id)
       state.move(key.key == .downArrow ? 1 : -1)
       focusedPreset = state.selected?.id
       return .handled
     }
     .onKeyPress(.return) {
+      state.select(profile.id)
       state.start()
       return .handled
     }
     .help(profile.name)
-    .accessibilityLabel(profile.displayName)
+    .accessibilityLabel(profile.spokenName)
     .accessibilityValue(profile.isDefault ? "默认预设" : "预设")
     .accessibilityAddTraits(selected ? .isSelected : [])
   }

@@ -31,7 +31,11 @@ final class LaunchPickerState {
   let directory: String
   let fromSubcall: Bool
   private(set) var selected: Profile?
-  var model = ""
+  var model = "" {
+    didSet {
+      if model != oldValue, family(for: model) != nil { effort = "" }
+    }
+  }
   private(set) var effort = ""
   var isCurrent = true
   var presented = false
@@ -69,8 +73,7 @@ final class LaunchPickerState {
   }
 
   private func family(for id: String) -> LaunchSuggestions.Family? {
-    guard selected?.agentKind == "agy" else { return nil }
-    return LaunchSuggestions.families.first { $0.level(for: id) != nil }
+    LaunchSuggestions.family(kind: selected?.agentKind ?? "", model: id)
   }
 
   var models: [Model] {
@@ -123,11 +126,14 @@ final class LaunchPickerState {
   var problem: String? {
     guard let selected else { return "请先创建启动预设" }
     guard isCurrent else { return "预设或目录已变更，请重新打开" }
-    var form = LaunchProfileForm(selected)
-    form.model = model
-    form.effort = effort
-    guard let result = form.validate(kind: selected.agentKind) else { return "无法检查启动选项" }
+    let saved = LaunchProfileForm(selected)
+    // Preserve an existing preset verbatim when the user makes no changes.
+    if saved.model == model && saved.effort == effort { return nil }
+    guard let result = saved.validate(kind: selected.agentKind, pick: (model, effort)) else {
+      return "无法检查启动选项"
+    }
     return result.kindError ?? result.errors[.model] ?? result.errors[.effort]
+      ?? result.errors[.extraArgs]
   }
 
   func start() {

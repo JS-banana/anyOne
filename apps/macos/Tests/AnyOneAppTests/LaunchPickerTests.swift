@@ -80,6 +80,44 @@ struct LaunchPickerTests {
     #expect(picker.model == "future-neon-custom" && picker.effort == "low")
   }
 
+  @Test func handTypedVariantsReplacePreviousLevelsAndPreflightRetainsInvalidDrafts() {
+    var saved = profile(3, "agy", model: "gemini-4-neon-high")
+    let state = LaunchPickerState(
+      profiles: [saved], preferred: "agy", directory: "/work", fromSubcall: false)
+    state.model = ""
+    state.setEffort("low")
+    state.model = "gemini-4-carbon-high"
+    #expect(state.selectedEffort == "high" && state.effort.isEmpty)
+    #expect(state.problem == nil)
+    saved.extraArgs = "--effort low"
+    let conflict = LaunchPickerState(
+      profiles: [saved], preferred: "agy", directory: "/work", fromSubcall: false)
+    #expect(conflict.problem == nil)
+    conflict.setEffort("xhigh")
+    #expect(conflict.problem?.contains("额外参数") == true)
+    conflict.onLaunch = { _ in Issue.record("额外参数有冲突，不得提交") }
+    conflict.start()
+    #expect(conflict.model == "gemini-4-neon-xhigh")
+
+    var custom = profile(2, "codex", name: "评审")
+    #expect(custom.spokenName == "评审，Codex")
+    #expect(profile(1, "claude", name: "评审").spokenName == "评审，Claude")
+    custom.extraArgs = "--model other"
+    let composer = LaunchPickerState(
+      profiles: [custom], preferred: "codex", directory: "/work", fromSubcall: true)
+    var calls = 0
+    composer.onLaunch = { _ in calls += 1 }
+    for invalid in ["--help", "gpt-6.2-sol"] {
+      composer.model = invalid
+      #expect(composer.problem != nil)
+      composer.start()
+      #expect(composer.model == invalid && calls == 0)
+    }
+    composer.model = ""
+    composer.start()
+    #expect(calls == 1)
+  }
+
   @Test func emptyListStillPermitsEditingAndShellNeverInheritsAnAgentDraft() {
     let empty = LaunchPickerState(profiles: [], preferred: nil, directory: "/", fromSubcall: false)
     var edited = false
