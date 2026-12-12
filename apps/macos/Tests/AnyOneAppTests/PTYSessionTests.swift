@@ -603,6 +603,10 @@ extension PTYSessionTests {
       let picker = try #require(window.profilePicker(for: project.id, cwd: cwd.path))
       picker.select(preset.id)
       #expect(!picker.fromSubcall && picker.canUse(preset))
+      var editID: Int64?
+      window.onOpenSettings = { editID = $0 }
+      picker.onEdit()
+      #expect(editID == preset.id)
       #expect(picker.directory == cwd.path)
       #expect(workspace.snapshot?.sessions.isEmpty == true)
 

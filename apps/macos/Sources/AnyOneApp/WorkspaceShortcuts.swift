@@ -135,6 +135,7 @@ extension MainWindow: NSMenuItemValidation {
   }
 
   private func canPerform(_ action: WorkspaceShortcut.Action) -> Bool {
+    if pickingProfile { return action == .close }
     let historyShortcut = action == .history || action == .reopenLatest
     guard workspace != nil, window.attachedSheet == nil,
       window.isKeyWindow || (historyShortcut && historyHasKeyWindow)
@@ -174,7 +175,8 @@ extension MainWindow: NSMenuItemValidation {
       if let id = WorkspacePresentation.cycle(visibleSessionIDs, from: selection, by: offset) {
         selectSession(id)
       }
-    case .close: closeSelectedSession(nil)
+    case .close:
+      if pickingProfile { closePicker() } else { closeSelectedSession(nil) }
     case .changes:
       if let project = selectedGitProject { openChanges(project.id) }
     case .history: openHistory()

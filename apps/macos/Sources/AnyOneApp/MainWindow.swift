@@ -18,7 +18,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private(set) var selection: UUID?
   private(set) var selectionRevision: UInt64 = 0
   private(set) var workspace: WorkspaceRuntime?
-  var onOpenSettings: (() -> Void)?
+  var onOpenSettings: ((Int64?) -> Void)?
   var projectContext: Int64? {
     didSet {
       if projectContext != oldValue {
@@ -232,7 +232,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.openSubcall = { [weak self] call in self?.openSubcall(call) }
     sidebarHost.rootView.openChanges = { [weak self] id in self?.openChanges(id) }
     sidebarHost.rootView.restartDaemon = { [weak self] in self?.confirmDaemonRestart() }
-    sidebarHost.rootView.openSettings = { [weak self] in self?.openSettings() }
+    sidebarHost.rootView.openSettings = { [weak self] in self?.onOpenSettings?(nil) }
     window.handleLogEscape = { [weak self] in
       guard let self, self.launchPopover == nil else { return false }
       return self.dismissFocusedSubcallDrawer()
@@ -290,6 +290,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     panel.show(at: rect, in: anchor, edge: edge)
   }
 
+  var pickingProfile: Bool { launchPopover != nil }
   func closePicker() { launchPopover?.close() }
 
   @objc func toggleQuotas() {

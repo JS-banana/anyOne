@@ -157,7 +157,9 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       agentName.stringValue = AgentAppearance.name(profile.agentKind)
     }
     configureTabOrder()
-    let suggestions = LaunchSuggestions(kind: profile.agentKind, profiles: profiles)
+    // An immediate save must not reshuffle the menu under the pointer.
+    let suggestions = LaunchSuggestions(
+      kind: profile.agentKind, profiles: profiles.filter { $0.id != profile.id })
     for (box, values) in [(model, suggestions.models), (effort, suggestions.efforts)] {
       guard changed || box.currentEditor() == nil, box.objectValues as? [String] != values else {
         continue

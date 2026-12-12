@@ -34,6 +34,7 @@ final class LaunchPickerState {
   var model = ""
   private(set) var effort = ""
   var isCurrent = true
+  var presented = false
   private var submitted = false
   var canUse: (Profile) -> Bool = { _ in true }
   var onLaunch: (Choice) -> Void = { _ in }

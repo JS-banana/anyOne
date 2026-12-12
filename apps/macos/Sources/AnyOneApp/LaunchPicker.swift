@@ -44,7 +44,7 @@ struct LaunchPicker: View {
     .background(SidebarAppearance.color(0x21232f))
     .environment(\.colorScheme, .dark)
     .onExitCommand(perform: state.onCancel)
-    .onAppear { focusedPreset = state.selected?.id }
+    .onChange(of: state.presented) { focusedPreset = state.selected?.id }
   }
 
   private var presets: some View {
@@ -221,18 +221,25 @@ struct LaunchPicker: View {
     let issue = state.problem
     let path = state.directory
     return HStack(spacing: 8) {
-      VStack(alignment: .leading, spacing: 3) {
-        Label((path as NSString).lastPathComponent, systemImage: "folder")
-          .lineLimit(1)
-          .truncationMode(.middle)
-          .font(.system(size: 12, weight: .medium))
-          .help(path)
-          .accessibilityLabel(path)
-        Text(issue ?? (state.fromSubcall ? "不带入任务或回复" : "选择仅用于本次会话"))
+      if let issue {
+        Text(issue)
           .font(.system(size: 11))
-          .foregroundStyle(issue == nil ? Color.secondary : .orange)
+          .foregroundStyle(.orange)
           .lineLimit(2)
-          .help(issue ?? path)
+          .fixedSize(horizontal: false, vertical: true)
+          .help(issue)
+      } else {
+        VStack(alignment: .leading, spacing: 3) {
+          Label((path as NSString).lastPathComponent, systemImage: "folder")
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .font(.system(size: 12, weight: .medium))
+            .help(path)
+            .accessibilityLabel(path)
+          Text(state.fromSubcall ? "不带入任务或回复" : "选择仅用于本次会话")
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+        }
       }
       Spacer(minLength: 4)
       Button(action: state.start) {
@@ -284,5 +291,6 @@ final class LaunchPopover: NSObject, NSPopoverDelegate {
 
   func close() { popover.close() }
 
+  func popoverDidShow(_ notification: Notification) { state.presented = true }
   func popoverDidClose(_ notification: Notification) { onDismiss() }
 }

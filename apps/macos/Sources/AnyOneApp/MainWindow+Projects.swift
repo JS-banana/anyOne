@@ -200,14 +200,16 @@ extension MainWindow {
       self?.closePicker()
       self?.createFromPreset(choice, destination: destination)
     }
-    picker.onEdit = { [weak self] in
+    picker.onEdit = { [weak self, weak picker] in
+      let selected = picker?.selected
       self?.closePicker()
-      self?.openSettings()
+      self?.onOpenSettings?(
+        selected.flatMap { profile in
+          self?.snapshotValue?.profiles.contains(profile) == true ? profile.id : nil
+        })
     }
     return picker
   }
-
-  @objc func openSettings() { onOpenSettings?() }
 
   func createSession(project: Int64, cwd: String? = nil, profile: Int64) {
     guard let workspace else { return }
