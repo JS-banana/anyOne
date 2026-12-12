@@ -1,0 +1,286 @@
+import AppKit
+import SwiftUI
+
+struct LaunchPicker: View {
+  @Bindable var state: LaunchPickerState
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @FocusState private var focusedPreset: Int64?
+  private let tint = SidebarAppearance.color(0x9cc9ff)
+  private let selection = RoundedRectangle(cornerRadius: 8, style: .continuous)
+
+  var body: some View {
+    HStack(spacing: 0) {
+      presets
+        .frame(width: 174)
+        .background(SidebarAppearance.color(0x191b24))
+      Divider()
+      VStack(alignment: .leading, spacing: 12) {
+        if let selected = state.selected {
+          if selected.agentKind == "shell" {
+            Spacer()
+            AgentIcon(agent: "shell", size: 34).frame(maxWidth: .infinity)
+            Text("在此目录打开终端")
+              .font(.headline)
+              .frame(maxWidth: .infinity)
+            Spacer()
+          } else {
+            modelField
+            models
+            levels
+          }
+        } else {
+          Spacer()
+          Text("还没有启动预设").frame(maxWidth: .infinity)
+          Spacer()
+        }
+        Divider()
+        actionRow
+      }
+      .padding(16)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: state.selected?.id)
+    }
+    .frame(width: 576, height: 332)
+    .background(SidebarAppearance.color(0x21232f))
+    .environment(\.colorScheme, .dark)
+    .onExitCommand(perform: state.onCancel)
+    .onAppear { focusedPreset = state.selected?.id }
+  }
+
+  private var presets: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("新建会话")
+        .font(.system(size: 13, weight: .semibold))
+        .padding(.leading, 8)
+        .padding(.top, 7)
+      ScrollViewReader { scroll in
+        ScrollView {
+          VStack(spacing: 3) {
+            ForEach(state.profiles) { profile in
+              presetRow(profile)
+            }
+          }
+        }
+        .onChange(of: state.selected?.id, initial: true) {
+          if let id = state.selected?.id { scroll.scrollTo(id) }
+        }
+      }
+      Button(action: state.onEdit) {
+        Label("编辑预设…", systemImage: "slider.horizontal.3")
+          .foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .frame(height: 30)
+          .padding(.horizontal, 9)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(SidebarRowStyle(radius: 7))
+    }
+    .padding(10)
+  }
+
+  private func presetRow(_ profile: WorkspaceSnapshot.Profile) -> some View {
+    let selected = profile.id == state.selected?.id
+    return Button {
+      state.select(profile.id)
+      focusedPreset = profile.id
+    } label: {
+      HStack(spacing: 9) {
+        AgentIcon(agent: profile.agentKind, size: 18)
+        Text(profile.displayName)
+          .font(.system(size: 13, weight: selected ? .semibold : .regular))
+          .lineLimit(1)
+        Spacer(minLength: 0)
+        if profile.isDefault && profile.hasAlternatives(in: state.profiles) {
+          Image(systemName: "checkmark").font(.caption).foregroundStyle(.secondary)
+            .help("该智能体的默认预设")
+        }
+      }
+      .padding(.horizontal, 9)
+      .frame(height: 34)
+      .contentShape(Rectangle())
+      .background(selection.fill(tint.opacity(selected ? 0.16 : 0)))
+    }
+    .buttonStyle(SidebarRowStyle(radius: 8))
+    .focusable()
+    .focused($focusedPreset, equals: profile.id)
+    .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { key in
+      state.move(key.key == .downArrow ? 1 : -1)
+      focusedPreset = state.selected?.id
+      return .handled
+    }
+    .onKeyPress(.return) {
+      state.start()
+      return .handled
+    }
+    .help(profile.name)
+    .accessibilityLabel(profile.displayName)
+    .accessibilityValue(profile.isDefault ? "默认预设" : "预设")
+    .accessibilityAddTraits(selected ? .isSelected : [])
+  }
+
+  private var modelField: some View {
+    HStack(spacing: 9) {
+      Text("模型").fontWeight(.medium)
+      TextField("输入模型 ID 或从下方选择", text: $state.model)
+        .textFieldStyle(.plain)
+        .font(.system(size: 12, design: .monospaced))
+        .accessibilityLabel("模型 ID")
+        .onSubmit { state.start() }
+      if !state.model.isEmpty {
+        Button {
+          state.model = ""
+        } label: {
+          Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("使用 CLI 默认模型")
+      }
+    }
+    .padding(.horizontal, 10)
+    .frame(height: 34)
+    .background(selection.fill(.white.opacity(0.055)))
+    .overlay(selection.strokeBorder(.white.opacity(0.09)))
+  }
+
+  private var models: some View {
+    ScrollViewReader { scroll in
+      let choices = state.models
+      ScrollView {
+        VStack(spacing: 1) {
+          ForEach(choices) { model in
+            let selected = model.matches(state.model)
+            Button {
+              state.choose(model)
+            } label: {
+              HStack {
+                Text(model.name)
+                  .lineLimit(1)
+                  .truncationMode(.middle)
+                Spacer(minLength: 3)
+                if selected {
+                  Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
+                }
+              }
+              .foregroundStyle(selected ? tint : .primary)
+              .padding(.horizontal, 10)
+              .frame(height: 27)
+              .background(selection.fill(tint.opacity(selected ? 0.1 : 0)))
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(SidebarRowStyle(radius: 7))
+            .help(model.id.isEmpty ? model.name : model.id)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+          }
+        }
+      }
+      .onChange(of: state.selected?.id, initial: true) {
+        scroll.scrollTo(choices.first { $0.matches(state.model) }?.id ?? "")
+      }
+    }
+  }
+
+  private var levels: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text("思考档位")
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(.secondary)
+      HStack(spacing: 1) {
+        ForEach(state.levels, id: \.self) { level in
+          let selected = state.selectedEffort == level
+          Button {
+            state.setEffort(level)
+          } label: {
+            Text(LaunchSuggestions.effortTitle(level))
+              .font(.system(size: 11, weight: .medium))
+              .lineLimit(1)
+              .foregroundStyle(selected ? .primary : .secondary)
+              .frame(maxWidth: .infinity)
+              .frame(height: 24)
+              .background(.white.opacity(selected ? 0.13 : 0), in: .rect(cornerRadius: 6))
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(SidebarRowStyle(radius: 6))
+          .help(level.isEmpty ? "使用 CLI 默认思考档位" : level)
+          .accessibilityLabel(level.isEmpty ? "默认" : level)
+          .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+      }
+      .padding(3)
+      .background(selection.fill(Color.black.opacity(0.16)))
+      .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: state.selectedEffort)
+    }
+  }
+
+  private var actionRow: some View {
+    let issue = state.problem
+    let path = state.directory
+    return HStack(spacing: 8) {
+      VStack(alignment: .leading, spacing: 3) {
+        Label((path as NSString).lastPathComponent, systemImage: "folder")
+          .lineLimit(1)
+          .truncationMode(.middle)
+          .font(.system(size: 12, weight: .medium))
+          .help(path)
+          .accessibilityLabel(path)
+        Text(issue ?? (state.fromSubcall ? "不带入任务或回复" : "选择仅用于本次会话"))
+          .font(.system(size: 11))
+          .foregroundStyle(issue == nil ? Color.secondary : .orange)
+          .lineLimit(2)
+          .help(issue ?? path)
+      }
+      Spacer(minLength: 4)
+      Button(action: state.start) {
+        HStack(spacing: 10) {
+          Text(state.selected?.agentKind == "shell" ? "打开终端" : "启动会话")
+          Image(systemName: "return").font(.caption)
+        }
+      }
+      .buttonStyle(.borderedProminent)
+      .controlSize(.large)
+      .keyboardShortcut(.defaultAction)
+      .disabled(issue != nil)
+    }
+    .frame(height: 36)
+  }
+}
+
+@MainActor
+final class LaunchPopover: NSObject, NSPopoverDelegate {
+  let state: LaunchPickerState
+  private let popover = NSPopover()
+  var onDismiss: () -> Void = {}
+
+  init(_ state: LaunchPickerState) {
+    self.state = state
+    super.init()
+    state.onCancel = { [weak self] in self?.close() }
+    popover.contentViewController = NSHostingController(rootView: LaunchPicker(state: state))
+    popover.behavior = .transient
+    popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    popover.delegate = self
+  }
+
+  func show(at rect: NSRect, in view: NSView, edge: NSRectEdge) {
+    popover.show(relativeTo: rect, of: view, preferredEdge: edge)
+  }
+
+  // Events delivered to the workspace before the popover becomes key must
+  // not reach the previous terminal or the subcall log.
+  func handle(_ event: NSEvent) -> Bool {
+    guard event.type == .keyDown,
+      event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+    else { return false }
+    switch event.keyCode {
+    case 53: close()
+    case 125: state.move(1)
+    case 126: state.move(-1)
+    case 36, 76: state.start()
+    default: break
+    }
+    return true
+  }
+
+  func close() { popover.close() }
+
+  func popoverDidClose(_ notification: Notification) { onDismiss() }
+}

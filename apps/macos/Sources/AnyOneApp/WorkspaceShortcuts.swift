@@ -110,10 +110,6 @@ extension MainWindow: NSMenuItemValidation {
 
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
     switch menuItem.action {
-    case #selector(createFromPreset(_:)):
-      return isValidPresetItem(menuItem)
-    case #selector(openSettings):
-      return workspace != nil && onOpenSettings != nil
     case #selector(runShortcut(_:)):
       guard let action = menuItem.representedObject as? WorkspaceShortcut.Action else {
         return false
