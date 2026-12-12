@@ -49,6 +49,7 @@ use std::{
 };
 pub use subcalls::{
     StdinKind, SubcallLog, SubcallLogStopReason, SubcallSnapshot, SubcallStream, SubcallWarning,
+    TimelineItem, TimelineKind, TimelineSnapshot, TimelineStatus,
 };
 
 #[derive(Debug)]
@@ -103,6 +104,7 @@ pub enum Event<'a> {
     DaemonDisconnected,
     Snapshot(&'a WorkspaceSnapshot),
     SubcallLog(SubcallLog<'a>),
+    SubcallTimeline(TimelineSnapshot<'a>),
     Notification(Uuid, &'a Notification),
     Command {
         request: CommandId,

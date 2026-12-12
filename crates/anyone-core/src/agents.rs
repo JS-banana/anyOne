@@ -12,7 +12,9 @@ mod title;
 pub(crate) mod usage;
 pub(crate) use identity::TranscriptLookup;
 pub use identity::{VendorSession, probe_vendor_session, scan_vendor_session};
-pub(crate) use identity::{probe_vendor_in_directory, same_cwd, scan_vendor_in_directory};
+pub(crate) use identity::{
+    probe_vendor_in_directory, rollout_id, same_cwd, scan_vendor_in_directory,
+};
 pub(crate) use tap::{TapInvocation, tap_executable};
 pub use title::TitleScan;
 pub(crate) use title::cleaned_title;
@@ -32,7 +34,7 @@ fn open_transcript(path: &Path) -> Option<File> {
     checked_transcript(path).ok()
 }
 
-fn checked_transcript(path: &Path) -> io::Result<File> {
+pub(crate) fn checked_transcript(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

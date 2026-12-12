@@ -1,5 +1,6 @@
 //! Process-table and descriptor observations for one-shot invocations.
 
+pub(crate) use super::invocation::CodexRun;
 use super::*;
 use crate::agents::AgentKind;
 use anyoned::protocol::Uuid;
@@ -201,10 +202,12 @@ impl InvocationArgs {
         if args.len() != count {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        let descendant = matches!(source, Source::Descendant(_));
         let uuid = match source {
             Source::Descendant(uuid) => uuid,
             Source::Orphan(sessions) => {
                 let Some(marker) = strings
+                    .by_ref()
                     .map_while(|entry| entry.strip_suffix(&[0]).filter(|entry| !entry.is_empty()))
                     .find_map(|entry| entry.strip_prefix(b"ANYONE_SESSION_ID="))
                 else {
@@ -239,9 +242,31 @@ impl InvocationArgs {
             Some(path) => absolute(path),
             None => process_cwd.clone(),
         };
+        let rollout = parsed.codex_run.filter(|_| descendant).and_then(|run| {
+            let vars = strings
+                .map_while(|e| e.strip_suffix(&[0]).filter(|e| !e.is_empty()))
+                .filter_map(|entry| {
+                    let split = entry.iter().position(|&b| b == b'=')?;
+                    let key = &entry[..split];
+                    matches!(key, b"HOME" | b"CODEX_HOME").then(|| {
+                        (
+                            OsString::from_vec(key.to_vec()),
+                            OsString::from_vec(entry[split + 1..].to_vec()),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            let root =
+                crate::agents::data_directory(AgentKind::Codex, &vars, process_cwd.as_deref()?)?;
+            Some(RolloutHint {
+                sessions: root.join("sessions"),
+                run,
+            })
+        });
         Ok(Some((
             uuid,
             Candidate {
+                rollout,
                 details: Details {
                     agent: parsed.agent,
                     model: parsed.model.map(str::to_owned),
@@ -255,7 +280,13 @@ impl InvocationArgs {
     }
 }
 
+pub(crate) struct RolloutHint {
+    pub sessions: PathBuf,
+    pub run: CodexRun,
+}
+
 pub(crate) struct Candidate {
+    pub rollout: Option<RolloutHint>,
     pub details: Details,
     // Reuse the fd 1 observation made during rewritten-title discovery.
     pub stdout: Option<Stdout>,
@@ -348,6 +379,37 @@ fn regular_output(vnode: &libc::vnode_info_path) -> Option<OutputFile> {
         device: u64::from(stat.vst_dev),
         inode: stat.vst_ino,
         len: stat.vst_size.try_into().ok()?,
+    })
+}
+
+/// Use the kernel's vnode identity, not a second lookup of the path.
+// Darwin sys/fcntl.h: fi_openflags contains kernel f_flags, not O_ACCMODE.
+pub(crate) fn writable_rollouts(
+    pid: i32,
+    root: &Path,
+    deadline: std::time::Instant,
+) -> io::Result<Option<Vec<(OutputFile, i64)>>> {
+    // XNU bsd/sys/fcntl.h: the kernel sets FWASWRITTEN on a file
+    // description after a write. Codex also reads on this append fd and
+    // seeks to the old EOF before its first write on resume.
+    const FWRITE: u32 = 0x0000_0002;
+    const FWASWRITTEN: u32 = 0x0001_0000;
+    const APPENDER: u32 = FWRITE | libc::O_APPEND as u32 | FWASWRITTEN;
+    collect_vnodes(pid, Some(deadline), |fd, entry| {
+        if fd < 3 || entry.open_flags & APPENDER != APPENDER {
+            return None;
+        }
+        let file = regular_output(&entry.info)?;
+        let relative = file.path.strip_prefix(root).ok()?;
+        let mut parts = relative.iter();
+        for width in [4, 2, 2] {
+            let field = parts.next()?.as_bytes();
+            if field.len() != width || !field.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+        }
+        (parts.count() == 1 && crate::agents::rollout_id(relative).is_some())
+            .then_some((file, entry.offset))
     })
 }
 

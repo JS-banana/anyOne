@@ -457,6 +457,7 @@ fn capacity_prefers_live_calls_and_evicts_the_earliest_end() {
                 started_at: 1_000_000
             },
             Candidate {
+                rollout: None,
                 details: Details {
                     agent: AgentKind::Codex,
                     model: None,
@@ -775,13 +776,13 @@ fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
     }
     let start = Instant::now();
     state.subcalls.reconciled();
-    state.tick_subcalls(start);
+    state.tick_subcalls(start, None);
     assert_eq!(state.subcalls.scans, 1, "mandatory startup scan");
     state.subcalls.scans = 0;
     for i in 0..60 {
         let now = start + SCAN_INTERVAL * i;
         assert_eq!(state.subcall_deadline(now), None);
-        state.tick_subcalls(now);
+        state.tick_subcalls(now, None);
     }
     assert_eq!(state.subcalls.scans, 0);
     let report = |state, kind| io::StatusChange {
@@ -804,7 +805,7 @@ fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
             },
         )
         .unwrap();
-    state.tick_subcalls(start + SCAN_INTERVAL);
+    state.tick_subcalls(start + SCAN_INTERVAL, None);
     assert_eq!(state.subcalls.scans, 1);
     assert_eq!(
         state.subcall_deadline(start + SCAN_INTERVAL),
@@ -819,7 +820,7 @@ fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
             },
         )
         .unwrap();
-    state.tick_subcalls(start + SCAN_INTERVAL);
+    state.tick_subcalls(start + SCAN_INTERVAL, None);
     assert_eq!(state.subcalls.scans, 2);
     assert_eq!(state.subcall_deadline(start + SCAN_INTERVAL), None);
     // A short round's Running and Ready may be delivered in the same summary.
@@ -832,7 +833,7 @@ fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
             },
         )
         .unwrap();
-    state.tick_subcalls(start + SCAN_INTERVAL);
+    state.tick_subcalls(start + SCAN_INTERVAL, None);
     assert_eq!(state.subcalls.scans, 3);
     assert_eq!(state.subcall_deadline(start + SCAN_INTERVAL), None);
 }
@@ -922,6 +923,7 @@ fn uncertain_pids_retry_without_full_scans_and_end_at_last_confirmation() {
         started_at: 1_000_000,
     };
     let candidate = || Candidate {
+        rollout: None,
         details: Details {
             agent: AgentKind::Codex,
             model: None,

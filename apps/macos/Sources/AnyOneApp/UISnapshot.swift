@@ -108,6 +108,33 @@ struct UISnapshot: Sendable {
       for: call, text: Self.stderrText.split(separator: "\n").suffix(4).joined(separator: "\n"),
       stopped: true)
     guard let stoppedDrawerPNG = expanded.snapshotPNG() else { throw Failure.window }
+    guard let example = mixedExample.subcallsBySession[mixedSession]?.first else {
+      throw Failure.window
+    }
+    mixed.openSubcall(example)
+    guard let drawer = mixed.subcallDrawer, let subscription = drawer.timeline?.subscription else {
+      throw Failure.window
+    }
+    drawer.receive(
+      WorkspaceSubcallTimeline(
+        id: example.id, subscription: subscription, status: .complete, model: "gpt-6.2-sol",
+        effort: "high", tokens: 34_395,
+        items: [
+          .init(id: 1, kind: .task, text: "检查切换终端会话时的焦点恢复，补一个回归测试。"),
+          .init(id: 2, kind: .message, text: "已定位到关闭详情时的焦点切换，正在验证快捷键行为。"),
+          .init(
+            id: 3, kind: .command, text: "swift test --filter FocusTests", exitCode: 1,
+            succeeded: false),
+          .init(id: 4, kind: .files, text: "Tests/FocusTests.swift", succeeded: true),
+          .init(
+            id: 5, kind: .command, text: "swift test --filter FocusTests", exitCode: 0,
+            succeeded: true),
+          .init(id: 6, kind: .reply, text: "修复了切换会话后的焦点恢复，相关测试已通过。"),
+        ]))
+    guard let timelinePNG = mixed.snapshotPNG() else { throw Failure.window }
+    drawer.receive(
+      WorkspaceSubcallTimeline(id: example.id, subscription: subscription, status: .conflict))
+    guard let conflictPNG = mixed.snapshotPNG() else { throw Failure.window }
     let changes = Self.exampleChanges
     let gitExample = Self.example(
       at: now,
@@ -167,6 +194,8 @@ struct UISnapshot: Sendable {
         try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
         try stoppedDrawerPNG.write(to: output(withSuffix: "subcall-log-stopped"), options: .atomic)
         try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
+        try timelinePNG.write(to: output(withSuffix: "subcall-timeline"), options: .atomic)
+        try conflictPNG.write(to: output(withSuffix: "subcall-conflict"), options: .atomic)
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)

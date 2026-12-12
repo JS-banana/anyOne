@@ -85,14 +85,14 @@ enum Mode {
     Title,
 }
 
-struct ReadRound {
-    deadline: Instant,
+pub(super) struct ReadRound {
+    pub(super) deadline: Instant,
     remaining: u64,
     read: BTreeMap<String, u64>,
 }
 
 impl ReadRound {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             deadline: Instant::now() + ROUND_TIME,
             remaining: ROUND_BYTES,
@@ -100,16 +100,16 @@ impl ReadRound {
         }
     }
 
-    fn full(&self) -> bool {
+    pub(super) fn full(&self) -> bool {
         self.remaining == 0 || Instant::now() >= self.deadline
     }
 
-    fn limit(&self, path: &str) -> u64 {
+    pub(super) fn limit(&self, path: &str) -> u64 {
         self.remaining
             .min(FILE_BYTES - self.read.get(path).copied().unwrap_or(0))
     }
 
-    fn consume(&mut self, path: &str, bytes: u64) {
+    pub(super) fn consume(&mut self, path: &str, bytes: u64) {
         debug_assert!(bytes <= self.limit(path));
         if bytes > 0 {
             self.remaining -= bytes;
@@ -465,13 +465,18 @@ impl State {
         );
     }
 
+    #[cfg(test)]
     pub(super) fn tick_transcripts(&mut self, now: Instant) -> u64 {
+        ROUND_BYTES - self.read_transcripts(now).remaining
+    }
+
+    pub(super) fn read_transcripts(&mut self, now: Instant) -> ReadRound {
         self.transcript_resume = None;
         let mut round = ReadRound::new();
         let hydrated = !self.hydrating();
         let len = self.sessions.len();
         if len == 0 {
-            return 0;
+            return round;
         }
         self.transcript_turn %= len;
         let mut archive = Vec::new();
@@ -625,7 +630,7 @@ impl State {
         }
         #[cfg(test)]
         assert!(round.read.values().all(|&bytes| bytes <= FILE_BYTES));
-        ROUND_BYTES - round.remaining
+        round
     }
 
     pub(super) fn save_transcript(

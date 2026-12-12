@@ -438,6 +438,7 @@ pub enum AnyoneWorkspaceEventKind {
     AnyoneWorkspaceDaemonDisconnected = 5,
     AnyoneWorkspaceNotification = 6,
     AnyoneWorkspaceSubcallLog = 7,
+    AnyoneWorkspaceSubcallTimeline = 8,
 }
 
 #[repr(u32)]
@@ -466,6 +467,56 @@ pub struct AnyoneSubcallLog {
     pub reset: bool,
     pub text: AnyoneText,
     pub stop_reason: AnyoneSubcallLogStopReason,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnyoneTimelineStatus {
+    AnyoneTimelineWaiting = 0,
+    AnyoneTimelineReading = 1,
+    AnyoneTimelineComplete = 2,
+    AnyoneTimelineIncomplete = 3,
+    AnyoneTimelineUnavailable = 4,
+    AnyoneTimelineConflict = 5,
+    AnyoneTimelineReplaced = 6,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnyoneTimelineKind {
+    AnyoneTimelineTask = 0,
+    AnyoneTimelineMessage = 1,
+    AnyoneTimelineCommand = 2,
+    AnyoneTimelineReply = 3,
+    AnyoneTimelineFiles = 4,
+    AnyoneTimelineTool = 5,
+}
+
+#[repr(C)]
+pub struct AnyoneTimelineItem {
+    pub sequence: u64,
+    pub kind: AnyoneTimelineKind,
+    pub text: AnyoneText,
+    pub has_exit_code: bool,
+    pub exit_code: i32,
+    pub has_result: bool,
+    pub succeeded: bool,
+}
+
+/// Replaces the previous view for this subscription. All storage is borrowed
+/// until callback return. Not part of the workspace snapshot or persistence.
+#[repr(C)]
+pub struct AnyoneSubcallTimeline {
+    pub id: u64,
+    pub subscription: u64,
+    pub status: AnyoneTimelineStatus,
+    pub model: AnyoneText,
+    pub effort: AnyoneText,
+    pub has_tokens: bool,
+    pub tokens: u64,
+    pub omitted: u64,
+    pub items: *const AnyoneTimelineItem,
+    pub item_count: usize,
 }
 
 #[repr(u32)]
@@ -506,6 +557,7 @@ pub struct AnyoneWorkspaceEvent {
     pub changes: *const AnyoneGitChangeList,
     /// History outcome only. An empty history has a non-NULL list with zero rows.
     pub history: *const AnyoneHistoryList,
+    pub subcall_timeline: *const AnyoneSubcallTimeline,
 }
 
 /// True for an explicit, nonempty ANYONE_HOME. No file or process queries.
@@ -981,7 +1033,27 @@ pub unsafe extern "C" fn anyone_workspace_follow_subcall_log(
     }
 }
 
-/// Queues stopping the workspace's current log follow, if any.
+/// Follow one Codex invocation's turn. Replaces the active log or timeline
+/// subscription. The caller's subscription number is echoed on each update.
+///
+/// # Safety
+/// Keep ws live for this call and lend exclusive writable request storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_follow_subcall_timeline(
+    ws: *const AnyoneWorkspace,
+    id: u64,
+    subscription: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: the caller keeps the handle live and request writable and exclusive.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.follow_subcall_timeline(id, subscription)
+        })
+    }
+}
+
+/// Queues stopping the workspace's current log or timeline follow, if any.
 ///
 /// # Safety
 /// Keep ws live for this call and lend exclusive writable request storage.

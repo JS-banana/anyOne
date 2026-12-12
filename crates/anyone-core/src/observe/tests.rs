@@ -81,6 +81,54 @@ fn opens_vnodes_and_grows_past_initial_capacity() {
 }
 
 #[test]
+fn writable_rollout_requires_a_non_stdio_writer_in_the_actual_sessions_root() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dir = root.join("2026/12/12");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rollout-2026-12-12T10-10-10-12345678-1234-1234-1234-123456789abc.jsonl");
+    std::fs::write(&path, b"probe").unwrap();
+    let pid = std::process::id() as i32;
+    let _read = File::open(&path).unwrap();
+    assert!(
+        processes::writable_rollouts(pid, &root, deadline)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    // A read/write resume fd can be at EOF before it wrote a single byte.
+    use std::io::{Seek, SeekFrom};
+    let mut write = File::options().read(true).append(true).open(&path).unwrap();
+    assert_eq!(write.seek(SeekFrom::End(0)).unwrap(), 5);
+    assert!(
+        processes::writable_rollouts(pid, &root, deadline)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    write.write_all(b"\n").unwrap();
+    let files = processes::writable_rollouts(pid, &root, deadline)
+        .unwrap()
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    let (file, offset) = &files[0];
+    assert_eq!(file.path, path);
+    assert_eq!(file.inode, write.metadata().unwrap().ino());
+    assert_eq!(file.device, write.metadata().unwrap().dev());
+    assert_eq!(*offset, 6);
+    assert_eq!(file.len, 6);
+    assert!(
+        processes::writable_rollouts(pid, &dir, deadline)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn observes_child_cwd_and_executable() {
     let temp = tempfile::Builder::new()
         .prefix("obs")

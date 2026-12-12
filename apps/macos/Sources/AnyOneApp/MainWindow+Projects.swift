@@ -141,10 +141,21 @@ extension MainWindow {
   }
 
   func profileMenu(for project: Int64, cwd: String?) -> NSMenu? {
-    guard let snapshot = snapshotValue, snapshot.projects.contains(where: { $0.id == project }),
-      workspace != nil
-    else { return nil }
+    guard snapshotValue?.projects.contains(where: { $0.id == project }) == true else { return nil }
+    return profileMenu(destination: .project(project, cwd))
+  }
+
+  func profileMenu(for call: WorkspaceSnapshot.Subcall) -> NSMenu? {
+    guard !call.cwd.isEmpty, subcallDrawer?.call.id == call.id else { return nil }
+    return profileMenu(destination: .subcall(call.id, call.cwd))
+  }
+
+  private func profileMenu(destination: PresetDestination) -> NSMenu? {
+    guard let snapshot = snapshotValue, workspace != nil else { return nil }
     let menu = NSMenu()
+    if case .subcall = destination {
+      menu.addItem(.sectionHeader(title: "新会话不带入本次任务或回复"))
+    }
     let groups = Dictionary(grouping: snapshot.profiles, by: \.agentKind)
     let kinds =
       AgentAppearance.kinds
@@ -159,7 +170,7 @@ extension MainWindow {
         let item = NSMenuItem(
           title: name, action: #selector(createFromPreset(_:)), keyEquivalent: "")
         item.target = self
-        item.representedObject = PresetChoice(project: project, cwd: cwd, profile: profile.id)
+        item.representedObject = PresetChoice(destination: destination, profile: profile)
         menu.addItem(item)
       }
     }
@@ -195,18 +206,29 @@ extension MainWindow {
     }
   }
 
+  private enum PresetDestination {
+    case project(Int64, String?)
+    case subcall(UInt64, String)
+  }
+
   private struct PresetChoice {
-    let project: Int64
-    let cwd: String?
-    let profile: Int64
+    let destination: PresetDestination
+    let profile: WorkspaceSnapshot.Profile
   }
 
   private func validPresetChoice(_ item: NSMenuItem) -> PresetChoice? {
     guard workspace != nil, let snapshot = snapshotValue,
       let choice = item.representedObject as? PresetChoice,
-      snapshot.projects.contains(where: { $0.id == choice.project }),
-      snapshot.profiles.contains(where: { $0.id == choice.profile })
+      snapshot.profiles.contains(choice.profile)
     else { return nil }
+    switch choice.destination {
+    case .project(let id, _):
+      guard snapshot.projects.contains(where: { $0.id == id }) else { return nil }
+    case .subcall(let id, let cwd):
+      guard let current = subcallDrawer?.call, current.id == id, current.cwd == cwd else {
+        return nil
+      }
+    }
     return choice
   }
 
@@ -214,7 +236,30 @@ extension MainWindow {
 
   @objc func createFromPreset(_ sender: NSMenuItem) {
     guard let choice = validPresetChoice(sender) else { return }
-    createSession(project: choice.project, cwd: choice.cwd, profile: choice.profile)
+    switch choice.destination {
+    case .project(let project, let cwd):
+      createSession(project: project, cwd: cwd, profile: choice.profile.id)
+    case .subcall(_, let cwd):
+      let revision = advanceSelectionRevision()
+      // The normal project resolver verifies the directory off the main thread
+      // and groups linked worktrees. Launch in the exact directory the user saw.
+      workspace?.submit(.addProject(cwd)) { [weak self] result in
+        guard let self, let workspace = self.workspace else { return }
+        switch result {
+        case .success(.project(let project)):
+          guard self.snapshotValue?.profiles.contains(choice.profile) == true else {
+            self.showCommandError("无法新建会话", "预设已更改，请重新选择。")
+            return
+          }
+          workspace.submit(
+            .createSession(projectID: project, cwd: cwd, profileID: choice.profile.id),
+            completion: self.trackSessionCreation(in: project, revision: revision))
+        case .failure:
+          self.showCommandError("无法使用此工作目录", "请确认目录仍存在且可以访问。")
+        default: break
+        }
+      }
+    }
   }
 
   private func chooseDirectory(

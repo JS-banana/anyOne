@@ -294,14 +294,14 @@ impl State {
                 self.push.pending = true;
             }
             self.tick_git_changes(now);
-            if !self.listing() && self.transcript_deadline(now).is_some_and(|due| due <= now) {
-                self.tick_transcripts(now);
-            }
+            let reads = (!self.listing()
+                && self.transcript_deadline(now).is_some_and(|due| due <= now))
+            .then(|| self.read_transcripts(now));
             if !self.listing() && self.archive_retry_deadline().is_some_and(|due| due <= now) {
                 self.retry_archives(now);
             }
             if self.subcall_deadline(now).is_some_and(|due| due <= now) {
-                self.tick_subcalls(now);
+                self.tick_subcalls(now, reads);
             }
             if self
                 .push

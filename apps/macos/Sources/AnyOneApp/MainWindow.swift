@@ -25,7 +25,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
   private(set) var terminal: TerminalView?
   private let terminalPane = WorkspaceTerminalPane()
-  private var subcallDrawer: WorkspaceSubcallDrawer?
+  private(set) var subcallDrawer: WorkspaceSubcallDrawer?
   private var changesPopover: WorkspaceChangesPopover?
   private var historyPopover: WorkspaceHistoryPopover?
   private var historyReopening = false
@@ -324,7 +324,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func showSnapshotLog(for call: WorkspaceSnapshot.Subcall, text: String, stopped: Bool = false) {
     openSubcall(call)
-    guard let drawer = subcallDrawer, let stream = drawer.stream else { return }
+    guard let drawer = subcallDrawer, let stream = drawer.streams.first else { return }
+    drawer.select(stream)
     window.contentView?.layoutSubtreeIfNeeded()
     drawer.followCompleted(.success(.done))
     drawer.receive(.init(id: call.id, stream: stream, reset: true, text: text))
@@ -363,6 +364,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     terminal.onWorkspaceStatusChanged = { [weak self] in self?.updateSessionBanner() }
     workspace.onDaemonCompatibilityChanged = { [weak self] in self?.updateSessionBanner() }
     workspace.onSubcallLog = { [weak self] log in self?.subcallDrawer?.receive(log) }
+    workspace.onSubcallTimeline = { [weak self] view in self?.subcallDrawer?.receive(view) }
     workspace.onSystemMetrics = { [weak self] metrics in self?.updateSystemMetrics(metrics) }
     _ = workspace.observe { [weak self] snapshot in self?.updateWorkspace(snapshot) }
     if let snapshot = workspace.snapshot {
@@ -416,7 +418,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     drawer.update(call, now: sidebarState.subcallNow)
     let stream =
       drawer.stream.flatMap { drawer.streams.contains($0) ? $0 : nil } ?? drawer.streams.first
-    if drawer.stream != stream { followSubcallLog(stream) }
+    if drawer.timeline == nil, drawer.stream != stream { followSubcallLog(stream) }
     updateTimeRefresh()
   }
 
@@ -471,24 +473,46 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let drawer = WorkspaceSubcallDrawer(call: call, now: sidebarState.subcallNow)
     drawer.onClose = { [weak self] in self?.closeSubcallDrawer() }
     drawer.onStream = { [weak self] stream in self?.followSubcallLog(stream) }
+    drawer.onTimeline = { [weak self] in self?.followSubcallTimeline() }
+    drawer.onNewSession = { [weak self] sender in
+      guard let self, self.window.attachedSheet == nil, let call = self.subcallDrawer?.call,
+        let menu = self.profileMenu(for: call)
+      else { return }
+      menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 3), in: sender)
+    }
     subcallDrawer = drawer
     sidebarState.viewedSubcallID = call.id
     terminalPane.showDrawer(drawer)
-    followSubcallLog(drawer.streams.first)
+    if call.agentKind == "codex" {
+      followSubcallTimeline()
+    } else {
+      followSubcallLog(drawer.streams.first)
+    }
     updateTimeRefresh()
     drawer.focus()
+  }
+
+  private func followSubcallTimeline() {
+    guard let drawer = subcallDrawer else { return }
+    logFollowRevision &+= 1
+    drawer.selectTimeline(subscription: logFollowRevision)
+    startSubcallFollow(.followSubcallTimeline(drawer.call.id, logFollowRevision))
   }
 
   private func followSubcallLog(_ stream: WorkspaceSubcallStream?) {
     guard let drawer = subcallDrawer else { return }
     logFollowRevision &+= 1
-    let revision = logFollowRevision
     drawer.select(stream)
     guard let stream else {
-      stopSubcallFollow(revision: revision)
+      stopSubcallFollow(revision: logFollowRevision)
       return
     }
-    logCommandSender?(.followSubcallLog(drawer.call.id, stream)) { [weak self] result in
+    startSubcallFollow(.followSubcallLog(drawer.call.id, stream))
+  }
+
+  private func startSubcallFollow(_ command: WorkspaceRuntime.Command) {
+    let revision = logFollowRevision
+    logCommandSender?(command) { [weak self] result in
       guard let self, self.logFollowRevision == revision else { return }
       self.subcallDrawer?.followCompleted(result)
       if case .failure = result { self.stopSubcallFollow(revision: revision) }

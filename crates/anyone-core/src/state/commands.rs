@@ -47,6 +47,7 @@ pub(super) enum Action {
     SetAppActive(bool, Instant),
     SetWindowVisible(bool),
     FollowSubcall(Option<(u64, SubcallStream)>),
+    FollowTimeline(u64, u64),
 }
 
 impl Action {
@@ -220,6 +221,10 @@ impl Workspace {
         self.submit(Action::SetWindowVisible(visible))
     }
 
+    pub fn follow_subcall_timeline(&self, id: u64, subscription: u64) -> Result<CommandId, Error> {
+        self.submit(Action::FollowTimeline(id, subscription))
+    }
+
     pub fn follow_subcall_log(
         &self,
         target: Option<(u64, SubcallStream)>,
@@ -269,7 +274,15 @@ impl State {
             }
             Action::SetWindowVisible(visible) => {
                 self.system.set_visible(visible, Instant::now());
+                self.subcalls.detail_hidden = !visible;
                 self.complete(request, Ok(Outcome::Done));
+                return;
+            }
+            Action::FollowTimeline(id, subscription) => {
+                let result = self
+                    .follow_timeline(id, subscription)
+                    .map(|()| Outcome::Done);
+                self.complete(request, result);
                 return;
             }
             Action::FollowSubcall(target) => {
@@ -420,7 +433,8 @@ impl State {
             | Action::Focus(..)
             | Action::ConfirmRecovery(..)
             | Action::SetWindowVisible(..)
-            | Action::FollowSubcall(..) => unreachable!(),
+            | Action::FollowSubcall(..)
+            | Action::FollowTimeline(..) => unreachable!(),
         }
         Ok(Outcome::Done)
     }

@@ -135,6 +135,32 @@ fn noise_is_silent_and_symlinks_are_not_followed() {
 }
 
 #[test]
+fn claude_shell_input_and_output_are_not_the_first_question() {
+    let temp = temp();
+    let path = temp.path().join("claude.jsonl");
+    fixture(&path, "");
+    let mut scan = TitleScan::default();
+    for text in [
+        "<bash-input>codex exec 'private task'</bash-input>",
+        "<bash-stdout>private result</bash-stdout><bash-stderr></bash-stderr>",
+        "<bash-stderr>private error</bash-stderr>",
+    ] {
+        let row = json!({"type": "user", "message": {"content": text}});
+        append(&path, format!("{row}\n"));
+        assert_eq!(scan.read(AgentKind::Claude, &path), None);
+    }
+    let human = json!({
+        "type": "user", "origin": {"kind": "human"},
+        "message": {"content": "<bash-input> 是什么？"}
+    });
+    append(&path, format!("{human}\n"));
+    assert_eq!(
+        scan.read(AgentKind::Claude, &path).as_deref(),
+        Some("<bash-input> 是什么？")
+    );
+}
+
+#[test]
 fn codex_accepts_user_message_events_after_skipping_context_and_images() {
     let temp = temp();
     let path = temp.path().join("rollout.jsonl");

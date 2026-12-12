@@ -93,9 +93,9 @@ impl Lines {
         budget: u64,
         line_limit: usize,
         deadline: Option<Instant>,
-        mut visit: impl FnMut(LineEvent<'_>) -> ControlFlow<B>,
+        visit: impl FnMut(LineEvent<'_>) -> ControlFlow<B>,
     ) -> Batch<B> {
-        let mut file = match checked_transcript(path) {
+        let file = match checked_transcript(path) {
             Ok(file) => file,
             Err(error) => {
                 return Batch {
@@ -104,6 +104,18 @@ impl Lines {
                 };
             }
         };
+        self.read_file(file, budget, line_limit, deadline, visit)
+    }
+
+    /// Read the exact descriptor whose identity the caller already verified.
+    pub(crate) fn read_file<B>(
+        &mut self,
+        mut file: fs::File,
+        budget: u64,
+        line_limit: usize,
+        deadline: Option<Instant>,
+        mut visit: impl FnMut(LineEvent<'_>) -> ControlFlow<B>,
+    ) -> Batch<B> {
         let Ok(metadata) = file.metadata() else {
             return Batch {
                 failed: true,

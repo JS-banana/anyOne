@@ -144,7 +144,14 @@ fn claude_text(record: &Value) -> Option<String> {
     if legacy
         && starts_with_any(
             &text,
-            &["<command-name>", "<local-command-", "<task-notification>"],
+            &[
+                "<command-name>",
+                "<local-command-",
+                "<task-notification>",
+                "<bash-input>",
+                "<bash-stdout>",
+                "<bash-stderr>",
+            ],
         )
     {
         return None;

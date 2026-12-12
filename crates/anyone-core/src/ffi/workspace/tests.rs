@@ -138,6 +138,7 @@ enum Seen {
     Changes(u64, i64, Option<CopiedChanges>),
     History(u64, Vec<CopiedHistoryRow>),
     SubcallLog(u64, AnyoneSubcallStream, bool, String, u32),
+    Timeline(u64, u64, AnyoneTimelineStatus, Vec<String>),
     Reentrant(String, [AnyoneStatus; 3], bool),
 }
 
@@ -300,6 +301,15 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                 event.row_id,
                 event.has_uuid.then_some(event.uuid),
             ),
+            AnyoneWorkspaceEventKind::AnyoneWorkspaceSubcallTimeline => {
+                let view = &*event.subcall_timeline;
+                let rows = input(view.items, view.item_count)
+                    .unwrap()
+                    .iter()
+                    .map(|i| read(i.text).unwrap())
+                    .collect();
+                Seen::Timeline(view.id, view.subscription, view.status, rows)
+            }
             AnyoneWorkspaceEventKind::AnyoneWorkspaceSubcallLog => {
                 let log = &*event.subcall_log;
                 Seen::SubcallLog(
@@ -945,7 +955,7 @@ while [ ! -e finish ]; do /bin/sleep .025; done
     let uuid = crate::io::new_uuid().unwrap();
     let spawned = runtime.spawn_resolved(uuid, crate::agents::LaunchSpec {
         argv: ["/bin/sh", "-c", r#"
-            ./codex exec -m gpt-sol -c model_reasoning_effort=high -o result </dev/null >stdout 2>stderr &
+            ./codex exec --ephemeral -m gpt-sol -c model_reasoning_effort=high -o result </dev/null >stdout 2>stderr &
             ./claude -p --resume --system-prompt '--model=SECRET' \
                 --resume --system-prompt '--model=gpt-SECRET' --from-pr --append-system-prompt '-m SECRET' \
                 --settings '--effort=SECRET' --mcp-config '--model=SECRET' \
@@ -1072,6 +1082,11 @@ while [ ! -e finish ]; do /bin/sleep .025; done
                 0,
             )
         );
+        client.command(|ws, out| anyone_workspace_follow_subcall_timeline(ws, call.id, 73, out));
+        let timeline = client.wait(|e| matches!(e, Seen::Timeline(..)));
+        assert!(matches!(timeline,
+            Seen::Timeline(id, 73, AnyoneTimelineStatus::AnyoneTimelineUnavailable, items)
+                if id == call.id && items.is_empty()));
         client.command(|ws, out| anyone_workspace_stop_subcall_log(ws, out));
     }
 
@@ -1083,6 +1098,49 @@ while [ ! -e finish ]; do /bin/sleep .025; done
     });
     let ended = done.subcalls.iter().find(|c| c.id == call.id).unwrap();
     assert_eq!(ended.warning, AnyoneSubcallWarning::AnyoneSubcallWarningLog);
+}
+
+#[test]
+fn timeline_rows_are_borrowed_only_for_the_callback() {
+    let (tx, rx) = mpsc::channel();
+    let mut ctx = Context {
+        tx,
+        handle: AtomicPtr::new(ptr::null_mut()),
+        home: PathBuf::new(),
+    };
+    let callback = ForeignCallback {
+        function: receive,
+        ctx: ptr::from_mut(&mut ctx).cast(),
+    };
+    callback.emit(state::Event::SubcallTimeline(state::TimelineSnapshot {
+        id: 19,
+        subscription: 3,
+        status: state::TimelineStatus::Complete,
+        model: Some("sol"),
+        effort: Some("high"),
+        tokens: Some(18),
+        omitted: 0,
+        items: &[
+            state::TimelineItem {
+                sequence: 1,
+                kind: state::TimelineKind::Command,
+                text: "command".to_owned(),
+                exit_code: Some(7),
+                succeeded: Some(false),
+            },
+            state::TimelineItem {
+                sequence: 2,
+                kind: state::TimelineKind::Reply,
+                text: "完成".to_owned(),
+                exit_code: None,
+                succeeded: None,
+            },
+        ]
+        .into(),
+    }));
+    assert!(matches!(rx.try_recv().unwrap(),
+        Seen::Timeline(19, 3, AnyoneTimelineStatus::AnyoneTimelineComplete, items)
+            if items == ["command", "完成"]));
 }
 
 #[test]
