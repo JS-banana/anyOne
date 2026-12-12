@@ -184,7 +184,7 @@ final class WorkspaceSubcallDrawer: NSView {
     cwd.toolTip = call.cwd
     cwd.isHidden = call.cwd.isEmpty
     if let issue = WorkspacePresentation.subcallWarning(call) {
-      let message = issue.message(line: call.warningLine)
+      let message = issue.message(line: call.agentKind == "pi" ? nil : call.warningLine)
       let rgb = issue.rgb
       warning.stringValue = issue == .log ? "⚠ \(message)" : message
       warning.toolTip = message
