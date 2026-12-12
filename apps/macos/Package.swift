@@ -12,7 +12,7 @@ let package = Package(
     .target(
       name: "AnyOneApp",
       dependencies: ["CAnyoneCore"],
-      resources: [.process("Terminal.metal")],
+      resources: [.process("Terminal.metal"), .process("Marks.xcassets")],
       linkerSettings: [.unsafeFlags([coreArchive]), .linkedLibrary("sqlite3")]
     ),
     .executableTarget(name: "anyOne", dependencies: ["AnyOneApp"]),

@@ -170,7 +170,7 @@ struct WorkspaceSidebarSubcalls: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(SidebarRowStyle(radius: 6))
     .focusable(interactions: .activate)
     .focused($focusedCall, equals: call.id)
     .onKeyPress(.return) {

@@ -34,29 +34,22 @@ struct SidebarMasthead: View {
   let version: String
 
   var body: some View {
-    VStack(spacing: 3) {
-      HStack(spacing: 7) {
-        ZStack {
-          Image(systemName: "chevron.right")
-            .font(.system(size: 21, weight: .heavy, design: .rounded))
-            .offset(x: -5)
-          Capsule().frame(width: 10, height: 4).offset(x: 7, y: 8)
-        }
-        .frame(width: 25)
-        .foregroundStyle(
-          LinearGradient(
-            colors: [SidebarAppearance.highlight, SidebarAppearance.color(0x769eff)],
-            startPoint: .topLeading, endPoint: .bottomTrailing)
-        )
+    HStack(spacing: 6) {
+      Image("AnyOneMark", bundle: .module)
+        .resizable().frame(width: 49, height: 49)
         .accessibilityHidden(true)
-        Text("One").font(.system(size: 29, weight: .bold, design: .rounded))
-      }
-      if !version.isEmpty {
-        Text("v\(version)")
-          .font(.system(size: 10, design: .monospaced))
-          .foregroundStyle(.secondary)
+      VStack(alignment: .leading, spacing: 1) {
+        Text("anyOne")
+          .font(.system(size: 24, weight: .bold, design: .rounded))
+          .tracking(-0.5)
+        if !version.isEmpty {
+          Text("v\(version)")
+            .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .foregroundStyle(.secondary)
+        }
       }
     }
+    .accessibilityElement(children: .combine)
     .frame(maxWidth: .infinity)
     .frame(height: 88)
     .background {
@@ -100,38 +93,30 @@ struct SidebarAgentMark: View {
 
   var body: some View {
     let tint = SidebarAppearance.tint(agent)
-    let shape = RoundedRectangle(cornerRadius: compact ? 5 : 7, style: .continuous)
-    let size: CGFloat = compact ? 19 : 26
-    Group {
-      switch agent {
-      case "agy":
-        let width: CGFloat = compact ? 12 : 16
-        Path { path in
-          path.move(to: CGPoint(x: 0, y: width * 0.72))
-          path.addCurve(
-            to: CGPoint(x: width, y: width * 0.72),
-            control1: CGPoint(x: width * 0.45, y: width * 0.68),
-            control2: CGPoint(x: width * 0.34, y: -width * 0.98))
-        }
-        .stroke(
-          LinearGradient(
-            colors: [SidebarAppearance.highlight, tint, .pink, .orange, tint],
-            startPoint: .leading, endPoint: .trailing),
-          style: StrokeStyle(lineWidth: compact ? 2.3 : 3, lineCap: .round)
-        )
-        .frame(width: width, height: width * 0.8)
-      case "pi":
-        Text("π").font(.system(size: compact ? 14 : 18, weight: .semibold, design: .rounded))
-      default:
-        Image(systemName: AgentAppearance.symbol(agent))
-          .font(.system(size: compact ? 10 : 13, weight: .semibold))
+    let shape = RoundedRectangle(cornerRadius: compact ? 5 : 8, style: .continuous)
+    let size: CGFloat = compact ? 20 : 28
+    AgentIcon(agent: agent, size: compact ? 15 : 21)
+      .frame(width: size, height: size)
+      .background(Color.black.opacity(0.13), in: shape)
+      .overlay(shape.strokeBorder(tint.opacity(0.18)))
+      .accessibilityHidden(true)
+  }
+}
+
+struct SidebarRowStyle: ButtonStyle {
+  let radius: CGFloat
+  @State private var hovering = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .background {
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
+          .fill(.white.opacity(configuration.isPressed ? 0.11 : hovering ? 0.055 : 0))
+          .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
       }
-    }
-    .foregroundStyle(tint)
-    .frame(width: size, height: size)
-    .background(tint.opacity(0.08), in: shape)
-    .overlay(shape.strokeBorder(tint.opacity(0.18)))
-    .accessibilityHidden(true)
+      .opacity(configuration.isPressed ? 0.82 : 1)
+      .onHover { hovering = $0 }
   }
 }
 

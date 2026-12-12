@@ -532,7 +532,12 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     case .group(let kind):
       let label = Self.label(AgentAppearance.name(kind), size: 11, weight: .semibold)
       label.textColor = .secondaryLabelColor
-      return label
+      let icon = NSImageView()
+      icon.image = AgentAppearance.menuImage(kind)
+      icon.setAccessibilityElement(false)
+      let heading = NSStackView(views: [icon, label])
+      heading.spacing = 6
+      return heading
     case .profile(let profile):
       let label = Self.label(profile.name, size: 13)
       label.lineBreakMode = .byTruncatingTail
@@ -590,6 +595,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     for kind in AgentAppearance.kinds {
       let item = NSMenuItem(
         title: AgentAppearance.name(kind), action: #selector(addProfile(_:)), keyEquivalent: "")
+      item.image = AgentAppearance.menuImage(kind)
       item.representedObject = kind
       item.target = self
       menu.addItem(item)

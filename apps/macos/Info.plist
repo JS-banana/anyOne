@@ -8,6 +8,8 @@
   <string>anyOne</string>
   <key>CFBundleExecutable</key>
   <string>anyOne</string>
+  <key>CFBundleIconFile</key>
+  <string>anyOne.icns</string>
   <key>CFBundleIdentifier</key>
   <string>dev.anyone.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
