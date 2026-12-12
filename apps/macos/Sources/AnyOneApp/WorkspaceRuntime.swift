@@ -54,6 +54,7 @@ enum WorkspaceDiagnostic: Sendable {
 
 struct WorkspaceNotification: Sendable {
   let session: UUID
+  let subcall: UInt64?
   let title: String
   let body: String
 }
@@ -151,7 +152,10 @@ final class WorkspaceCallbacks: Sendable {
         let body = copy(borrowed.notification_body)
       else { return }
       copied = .notification(
-        WorkspaceNotification(session: UUID(uuid: borrowed.uuid.bytes), title: title, body: body))
+        WorkspaceNotification(
+          session: UUID(uuid: borrowed.uuid.bytes),
+          subcall: borrowed.notification_subcall_id == 0 ? nil : borrowed.notification_subcall_id,
+          title: title, body: body))
     case UInt32(AnyoneWorkspaceSubcallLog.rawValue):
       guard let log = borrowed.subcall_log.flatMap({ WorkspaceSubcallLog($0.pointee) }) else {
         return
@@ -267,6 +271,8 @@ final class WorkspaceHandle: @unchecked Sendable {
         withTerminalText(title) { anyone_workspace_rename_session(raw, uuid(id), $0, &request) }
       case .setAppActive(let active):
         anyone_workspace_set_app_active_at(raw, active, eventTime, &request)
+      case .setSubcallAlerts(let enabled):
+        anyone_workspace_set_subcall_alerts(raw, enabled, &request)
       case .setWindowVisible(let visible):
         anyone_workspace_set_window_visible(raw, visible, &request)
       case .followSubcallTimeline(let id, let subscription):
@@ -307,6 +313,7 @@ final class WorkspaceRuntime {
     case closeSession(UUID)
     case renameSession(UUID, String)
     case setAppActive(Bool)
+    case setSubcallAlerts(Bool)
     case setWindowVisible(Bool)
     case followSubcallLog(UInt64, WorkspaceSubcallStream)
     case followSubcallTimeline(UInt64, UInt64)

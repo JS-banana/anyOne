@@ -67,11 +67,33 @@ final class WorkspaceTerminalPane: NSView {
   }
 
   func showDrawer(_ drawer: WorkspaceSubcallDrawer?) {
+    let opening = self.drawer == nil
     self.drawer?.removeFromSuperview()
     self.drawer = drawer
     if let drawer { addSubview(drawer, positioned: .above, relativeTo: nil) }
     needsLayout = true
     layoutSubtreeIfNeeded()
+    guard opening, let layer = drawer?.layer, window?.isVisible == true,
+      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    else { return }
+    // Only animate the overlay. Leave the terminal surface and PTY size alone.
+    let arrival = CABasicAnimation(keyPath: "transform.translation.x")
+    arrival.fromValue = 12
+    arrival.toValue = 0
+    arrival.duration = 0.18
+    arrival.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    layer.add(arrival, forKey: "subcall.arrival")
+  }
+
+  private func drawerWidth(_ width: CGFloat) -> CGFloat {
+    min(width, max(WorkspaceSubcallDrawer.minimumWidth, (width * 0.45).rounded()))
+  }
+
+  func canShowAutomatically(cursor: CGRect?) -> Bool {
+    let width = content.bounds.width
+    let remaining = width - drawerWidth(width)
+    guard remaining >= WorkspaceSubcallDrawer.minimumWidth else { return false }
+    return cursor.map { $0.maxX + 8 <= remaining } ?? true
   }
 
   override func layout() {
@@ -81,8 +103,7 @@ final class WorkspaceTerminalPane: NSView {
     let area = convert(content.bounds, from: content)
     drawer.isHidden = area.isEmpty
     guard !area.isEmpty else { return }
-    let width = min(
-      area.width, max(WorkspaceSubcallDrawer.minimumWidth, (area.width * 0.45).rounded()))
+    let width = drawerWidth(area.width)
     drawer.frame = NSRect(x: area.maxX - width, y: area.minY, width: width, height: area.height)
   }
 

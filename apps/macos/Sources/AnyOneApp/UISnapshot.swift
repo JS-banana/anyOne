@@ -263,6 +263,7 @@ struct UISnapshot: Sendable {
     error: Bool, args: String = "--no-daemon", instance: WorkspaceInstance = .standard
   ) throws -> Data {
     let settings = ProfileSettingsWindow(instance: instance)
+    if instance != .standard { settings.subcallPreferences.autoOpen = true }
     let presets = AgentAppearance.kinds.enumerated().map { index, kind in
       WorkspaceSnapshot.Profile(
         id: Int64(index + 1), agentKind: kind, name: AgentAppearance.name(kind),

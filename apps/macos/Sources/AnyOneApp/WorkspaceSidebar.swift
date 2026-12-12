@@ -39,35 +39,56 @@ final class SidebarState {
   @ObservationIgnored let projectAnchors = NSMapTable<NSNumber, NSView>.strongToWeakObjects()
   @ObservationIgnored private(set) var sessionTimeRefresh: Timer?
   @ObservationIgnored private(set) var subcallTimeRefresh: Timer?
-  @ObservationIgnored private var watching: (session: UUID, core: UInt64, since: Date)?
+  @ObservationIgnored private var watching:
+    (session: UUID, core: UInt64, since: Date, listedSince: Date?)?
 
   // Visibility changes between scans count too. Opening the list or returning
   // to this window starts a new interval for the current attachment.
-  func watchSubcalls(of session: WorkspaceSnapshot.Session?, now: Date = Date()) {
+  func watchSubcalls(
+    of session: WorkspaceSnapshot.Session?, listed: Bool = true, now: Date = Date()
+  ) {
     guard let session, let core = session.coreID, !session.displaced else {
       watching = nil
       return
     }
     if watching?.session != session.id || watching?.core != core {
-      watching = (session.id, core, now)
+      watching = (session.id, core, now, listed ? now : nil)
+    } else if listed != (watching?.listedSince != nil) {
+      watching?.listedSince = listed ? now : nil
     }
   }
 
-  func observeSubcalls(in snapshot: WorkspaceSnapshot, after previous: WorkspaceSnapshot?) {
+  @discardableResult
+  func observeSubcalls(in snapshot: WorkspaceSnapshot, after previous: WorkspaceSnapshot?)
+    -> WorkspaceSnapshot.Subcall?
+  {
     let retained = expandedSubcalls.filter { snapshot.subcallsBySession[$0]?.isEmpty == false }
     if retained != expandedSubcalls { expandedSubcalls = retained }
-    guard let previous, let watching, snapshot.appActive, snapshot.focused == watching.session
-    else { return }
+    guard let previous, let watching, snapshot.appActive, snapshot.focused == watching.session,
+      let calls = snapshot.subcallsBySession[watching.session]
+    else { return nil }
     let parent = watching.session
-    guard !expandedSubcalls.contains(parent),
-      let calls = snapshot.subcallsBySession[parent]
-    else { return }
     let prior = previous.subcallsBySession[parent] ?? []
-    if calls.contains(where: { call in
+    let fresh = calls.filter { call in
       call.isRunning && call.startedAt >= watching.since && !prior.contains { $0.id == call.id }
-    }) {
+    }
+    guard let first = fresh.first else { return nil }
+    if let since = watching.listedSince, !expandedSubcalls.contains(parent),
+      fresh.contains(where: { $0.startedAt >= since })
+    {
       expandedSubcalls.insert(parent)
     }
+    // An automatic detail needs a continuous, foreground attachment. A
+    // sidebar expansion alone never grants permission to switch readers.
+    guard previous.appActive, previous.focused == parent,
+      previous.sessions.contains(where: {
+        $0.id == parent && $0.coreID == watching.core && !$0.displaced
+      }),
+      snapshot.sessions.contains(where: {
+        $0.id == parent && $0.coreID == watching.core && !$0.displaced
+      })
+    else { return nil }
+    return first
   }
 
   func updateTimeRefresh(windowVisible: Bool, sidebarVisible: Bool, runningDrawer: Bool) {
