@@ -25,8 +25,8 @@ struct GitLineCounts: View {
 
   var body: some View {
     HStack(spacing: 5) {
-      Text(verbatim: "+\(added)").foregroundStyle(Self.addedColor)
-      Text(verbatim: "−\(removed)").foregroundStyle(Self.removedColor)
+      if added > 0 { Text(verbatim: "+\(added)").foregroundStyle(Self.addedColor) }
+      if removed > 0 { Text(verbatim: "−\(removed)").foregroundStyle(Self.removedColor) }
     }
     .font(.system(size: 10, weight: .medium, design: .monospaced))
     .fixedSize()
@@ -47,12 +47,7 @@ struct WorkspaceGitSummaryRow: View {
         Text("\(summary.changedFiles) 个文件")
           .lineLimit(1)
         Spacer(minLength: 2)
-        if summary.added > 0 {
-          Text(verbatim: "+\(summary.added)").foregroundStyle(GitLineCounts.addedColor)
-        }
-        if summary.removed > 0 {
-          Text(verbatim: "−\(summary.removed)").foregroundStyle(GitLineCounts.removedColor)
-        }
+        GitLineCounts(added: summary.added, removed: summary.removed)
       }
       .font(.system(size: 11, weight: .medium).monospacedDigit())
       .foregroundStyle(.secondary)

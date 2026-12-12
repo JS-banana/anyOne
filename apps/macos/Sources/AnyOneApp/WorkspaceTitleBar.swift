@@ -179,7 +179,7 @@ struct WorkspaceTitleBar: View {
       AgentIcon(agent: session.agent, size: 16)
       Text(model ?? AgentAppearance.name(session.agent))
         .truncationMode(.middle)
-      if showEffort, let effort = session.effort {
+      if showEffort, let effort = session.effortBadge {
         Text(effort.uppercased())
           .font(.system(size: 9, weight: .bold, design: .monospaced))
           .padding(.horizontal, 5)
@@ -194,7 +194,7 @@ struct WorkspaceTitleBar: View {
       [
         AgentAppearance.name(session.agent),
         model.map { "模型 \($0)" },
-        (showEffort ? session.effort : nil).map { "档位 \($0)" },
+        (showEffort ? session.effortBadge : nil).map { "档位 \($0)" },
       ].compactMap { $0 }.joined(separator: "，"))
   }
 
