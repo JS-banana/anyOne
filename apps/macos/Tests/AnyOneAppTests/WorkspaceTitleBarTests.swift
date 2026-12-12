@@ -472,6 +472,7 @@ struct WorkspaceTitleBarTests {
     #expect(first.primary.map(\.percentText) == ["91%"])
     #expect(first.partner.map(\.percentText) == ["0%", "68%"])
     #expect(first.partner.first?.resetsAt == nil)
+    #expect(panel.accounts[1].primaryGroup == "默认池")
     #expect(panel.accounts[1].primary.map(\.percentText) == ["24%"])
     #expect(panel.accounts[2].primary.map(\.percentText) == ["1%"])
     #expect(panel.nextExpiration == now.addingTimeInterval(1000))

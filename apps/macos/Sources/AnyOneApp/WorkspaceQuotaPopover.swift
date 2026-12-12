@@ -25,6 +25,14 @@ struct WorkspaceQuotaContent: Equatable {
       return date
     }
 
+    var primaryGroup: String? {
+      switch agent {
+      case "agy": "Gemini"
+      case "codex": "默认池"
+      default: nil
+      }
+    }
+
     var hint: String {
       switch agent {
       case "codex": "在 anyOne 里完成一轮 Codex 对话后查看。"
@@ -119,8 +127,7 @@ struct WorkspaceQuotaView: View {
           if account.primary.isEmpty && account.partner.isEmpty {
             Text(account.hint).font(.system(size: 11)).foregroundStyle(.secondary)
           } else {
-            group(
-              account.primary, name: account.agent == "agy" ? "Gemini" : nil, account: account)
+            group(account.primary, name: account.primaryGroup, account: account)
             group(account.partner, name: "第三方模型", account: account)
           }
         }

@@ -71,7 +71,7 @@ struct WorkspaceTitleBar: View {
 
   private func overviewItem(_ item: WorkspaceTitleBarContent.Overview) -> some View {
     let limit = item.limit
-    let pool = item.agent == "agy" ? (item.partner ? "第三方模型" : "Gemini") : "默认额度"
+    let pool = item.agent == "agy" ? (item.partner ? "第三方模型" : "Gemini") : "默认池"
     let label =
       "\(AgentAppearance.name(item.agent)) \(pool) · \(limit.window.spoken)已用 \(limit.percentText)"
     return Button(action: openQuotas) {
@@ -202,11 +202,13 @@ struct WorkspaceTitleBar: View {
   {
     switch segment {
     case .quota(let quota):
+      let label = content.session?.agent == "codex" ? "Codex 默认池" : "订阅额度"
       Button(action: openQuotas) {
         quotaMeter(quota, showCountdown: showCountdown)
       }
       .buttonStyle(.plain)
-      .help(quota.percent == nil ? "等待下一次额度更新" : "订阅额度 · 已用 \(quota.percentText)，点按查看所有账号")
+      .help(
+        quota.percent == nil ? "\(label) · 等待更新" : "\(label) · 已用 \(quota.percentText)，点按查看所有账号")
     case .tokens(let tokens):
       Text(WorkspaceTitleBarContent.tokenCount(tokens.total))
         .foregroundStyle(tokenColor)

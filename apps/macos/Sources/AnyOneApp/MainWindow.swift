@@ -280,11 +280,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
     quotaPopover = panel
     panel.onDismiss = { [weak self, weak panel] in
       guard let self, self.quotaPopover === panel else { return }
+      // The read-only popover never takes the workspace's first responder.
+      // An outside click can also have focused a different control already.
       self.quotaPopover = nil
       self.scheduleCountdown()
-      if let terminal = self.terminal, !terminal.isHidden, !terminal.failed {
-        self.window.makeFirstResponder(terminal)
-      }
     }
     panel.show(from: quotaButton)
     scheduleCountdown(now: now)
