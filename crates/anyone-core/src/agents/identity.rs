@@ -332,7 +332,7 @@ pub(crate) fn same_cwd(record: &str, cwd: &str) -> bool {
                 .is_ok_and(|path| std::fs::canonicalize(cwd).is_ok_and(|cwd| path == cwd)))
 }
 
-fn codex_binding(path: PathBuf, cwd: Option<&str>) -> Option<VendorSession> {
+pub(crate) fn rollout_id(path: &Path) -> Option<&str> {
     // Rollout IDs are UUIDs, not just the portion after the last hyphen.
     let name = path.file_name()?.to_str()?.strip_suffix(".jsonl")?;
     let (prefix, id) = name.split_at_checked(name.len().checked_sub(36)?)?;
@@ -340,6 +340,11 @@ fn codex_binding(path: PathBuf, cwd: Option<&str>) -> Option<VendorSession> {
     if timestamp.is_empty() || Uuid::new(id.as_bytes().try_into().ok()?).is_none() {
         return None;
     }
+    Some(id)
+}
+
+fn codex_binding(path: PathBuf, cwd: Option<&str>) -> Option<VendorSession> {
+    let id = rollout_id(&path)?;
     let meta = transcript_header(&path)?;
     if meta["type"].as_str()? != "session_meta"
         || meta["payload"]["id"].as_str()? != id

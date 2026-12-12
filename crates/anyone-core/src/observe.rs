@@ -345,6 +345,14 @@ pub(crate) fn session_process(uuid: &[u8]) -> io::Result<SessionProcess> {
 /// Vnode paths in a process's fd table. A closed/replaced fd may be skipped.
 /// Returns None if the process vanished or an error if the list exceeded its cap.
 pub fn open_files(pid: i32) -> io::Result<Option<Vec<PathBuf>>> {
+    collect_vnodes(pid, None, |_, entry| vnode_path(&entry.info))
+}
+
+fn collect_vnodes<T>(
+    pid: i32,
+    deadline: Option<std::time::Instant>,
+    mut select: impl FnMut(i32, &VnodeFdInfoWithPath) -> Option<T>,
+) -> io::Result<Option<Vec<T>>> {
     let pid = valid_pid(pid)?;
     let mut fds = Vec::<MaybeUninit<libc::proc_fdinfo>>::new();
     let mut capacity = 64;
@@ -386,9 +394,12 @@ pub fn open_files(pid: i32) -> io::Result<Option<Vec<PathBuf>>> {
         if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
             continue;
         }
-        match vnode_fd(pid, fd.proc_fd) {
+        if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match vnode_entry(pid, fd.proc_fd) {
             Ok(Some(info)) => {
-                paths.extend(vnode_path(&info));
+                paths.extend(select(fd.proc_fd, &info));
             }
             Ok(None) => return Ok(None),
             Err(error)
@@ -406,6 +417,10 @@ pub fn open_files(pid: i32) -> io::Result<Option<Vec<PathBuf>>> {
 }
 
 fn vnode_fd(pid: i32, fd: i32) -> io::Result<Option<libc::vnode_info_path>> {
+    Ok(vnode_entry(pid, fd)?.map(|entry| entry.info))
+}
+
+fn vnode_entry(pid: i32, fd: i32) -> io::Result<Option<VnodeFdInfoWithPath>> {
     let mut info = MaybeUninit::<VnodeFdInfoWithPath>::uninit();
     // SAFETY: the flavor writes one vnode_fdinfowithpath into the matching
     // repr(C) buffer and is given the buffer's exact size.
@@ -422,5 +437,5 @@ fn vnode_fd(pid: i32, fd: i32) -> io::Result<Option<libc::vnode_info_path>> {
         return Ok(None);
     }
     // SAFETY: libproc reported writing the complete record.
-    Ok(Some(unsafe { info.assume_init() }.info))
+    Ok(Some(unsafe { info.assume_init() }))
 }

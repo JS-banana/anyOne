@@ -130,6 +130,7 @@ enum AnyoneWorkspaceEventKind
   AnyoneWorkspaceDaemonDisconnected = 5,
   AnyoneWorkspaceNotification = 6,
   AnyoneWorkspaceSubcallLog = 7,
+  AnyoneWorkspaceSubcallTimeline = 8,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneWorkspaceEventKind AnyoneWorkspaceEventKind;
@@ -324,6 +325,43 @@ enum AnyoneGitChangeKind
 typedef enum AnyoneGitChangeKind AnyoneGitChangeKind;
 #else
 typedef uint32_t AnyoneGitChangeKind;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyoneTimelineStatus
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneTimelineWaiting = 0,
+  AnyoneTimelineReading = 1,
+  AnyoneTimelineComplete = 2,
+  AnyoneTimelineIncomplete = 3,
+  AnyoneTimelineUnavailable = 4,
+  AnyoneTimelineConflict = 5,
+  AnyoneTimelineReplaced = 6,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneTimelineStatus AnyoneTimelineStatus;
+#else
+typedef uint32_t AnyoneTimelineStatus;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyoneTimelineKind
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneTimelineTask = 0,
+  AnyoneTimelineMessage = 1,
+  AnyoneTimelineCommand = 2,
+  AnyoneTimelineReply = 3,
+  AnyoneTimelineFiles = 4,
+  AnyoneTimelineTool = 5,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneTimelineKind AnyoneTimelineKind;
+#else
+typedef uint32_t AnyoneTimelineKind;
 #endif // __STDC_VERSION__ >= 202311L
 
 enum AnyoneProfileField
@@ -727,6 +765,33 @@ typedef struct {
   size_t session_count;
 } AnyoneHistoryList;
 
+typedef struct {
+  uint64_t sequence;
+  AnyoneTimelineKind kind;
+  AnyoneText text;
+  bool has_exit_code;
+  int32_t exit_code;
+  bool has_result;
+  bool succeeded;
+} AnyoneTimelineItem;
+
+/**
+ * Replaces the previous view for this subscription. All storage is borrowed
+ * until callback return. Not part of the workspace snapshot or persistence.
+ */
+typedef struct {
+  uint64_t id;
+  uint64_t subscription;
+  AnyoneTimelineStatus status;
+  AnyoneText model;
+  AnyoneText effort;
+  bool has_tokens;
+  uint64_t tokens;
+  uint64_t omitted;
+  const AnyoneTimelineItem *items;
+  size_t item_count;
+} AnyoneSubcallTimeline;
+
 /**
  * All pointers are valid only for the callback. Inactive fields are zero/NULL.
  */
@@ -768,6 +833,7 @@ typedef struct {
    * History outcome only. An empty history has a non-NULL list with zero rows.
    */
   const AnyoneHistoryList *history;
+  const AnyoneSubcallTimeline *subcall_timeline;
 } AnyoneWorkspaceEvent;
 
 typedef struct {
@@ -1244,7 +1310,19 @@ AnyoneStatus anyone_workspace_follow_subcall_log(const AnyoneWorkspace *ws,
                                                  uint64_t *request);
 
 /**
- * Queues stopping the workspace's current log follow, if any.
+ * Follow one Codex invocation's turn. Replaces the active log or timeline
+ * subscription. The caller's subscription number is echoed on each update.
+ *
+ * # Safety
+ * Keep ws live for this call and lend exclusive writable request storage.
+ */
+AnyoneStatus anyone_workspace_follow_subcall_timeline(const AnyoneWorkspace *ws,
+                                                      uint64_t id,
+                                                      uint64_t subscription,
+                                                      uint64_t *request);
+
+/**
+ * Queues stopping the workspace's current log or timeline follow, if any.
  *
  * # Safety
  * Keep ws live for this call and lend exclusive writable request storage.

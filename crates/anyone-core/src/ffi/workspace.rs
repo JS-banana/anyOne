@@ -381,6 +381,7 @@ impl ForeignCallback {
             error_detail: optional(None),
             changes: ptr::null(),
             history: ptr::null(),
+            subcall_timeline: ptr::null(),
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -506,6 +507,70 @@ impl ForeignCallback {
                 event.uuid = uuid.into();
                 event.notification_title = AnyoneText::borrowed(&notification.title);
                 event.notification_body = AnyoneText::borrowed(&notification.body);
+                send(&event);
+                return;
+            }
+            state::Event::SubcallTimeline(snapshot) => {
+                let items: Vec<_> = snapshot
+                    .items
+                    .iter()
+                    .map(|item| AnyoneTimelineItem {
+                        sequence: item.sequence,
+                        kind: match item.kind {
+                            state::TimelineKind::Task => AnyoneTimelineKind::AnyoneTimelineTask,
+                            state::TimelineKind::Message => {
+                                AnyoneTimelineKind::AnyoneTimelineMessage
+                            }
+                            state::TimelineKind::Command => {
+                                AnyoneTimelineKind::AnyoneTimelineCommand
+                            }
+                            state::TimelineKind::Reply => AnyoneTimelineKind::AnyoneTimelineReply,
+                            state::TimelineKind::Files => AnyoneTimelineKind::AnyoneTimelineFiles,
+                            state::TimelineKind::Tool => AnyoneTimelineKind::AnyoneTimelineTool,
+                        },
+                        text: AnyoneText::borrowed(&item.text),
+                        has_exit_code: item.exit_code.is_some(),
+                        exit_code: item.exit_code.unwrap_or_default(),
+                        has_result: item.succeeded.is_some(),
+                        succeeded: item.succeeded.unwrap_or_default(),
+                    })
+                    .collect();
+                let timeline = AnyoneSubcallTimeline {
+                    id: snapshot.id,
+                    subscription: snapshot.subscription,
+                    status: match snapshot.status {
+                        state::TimelineStatus::Waiting => {
+                            AnyoneTimelineStatus::AnyoneTimelineWaiting
+                        }
+                        state::TimelineStatus::Reading => {
+                            AnyoneTimelineStatus::AnyoneTimelineReading
+                        }
+                        state::TimelineStatus::Complete => {
+                            AnyoneTimelineStatus::AnyoneTimelineComplete
+                        }
+                        state::TimelineStatus::Incomplete => {
+                            AnyoneTimelineStatus::AnyoneTimelineIncomplete
+                        }
+                        state::TimelineStatus::Unavailable => {
+                            AnyoneTimelineStatus::AnyoneTimelineUnavailable
+                        }
+                        state::TimelineStatus::Conflict => {
+                            AnyoneTimelineStatus::AnyoneTimelineConflict
+                        }
+                        state::TimelineStatus::Replaced => {
+                            AnyoneTimelineStatus::AnyoneTimelineReplaced
+                        }
+                    },
+                    model: optional(snapshot.model),
+                    effort: optional(snapshot.effort),
+                    has_tokens: snapshot.tokens.is_some(),
+                    tokens: snapshot.tokens.unwrap_or_default(),
+                    omitted: snapshot.omitted,
+                    items: array(&items),
+                    item_count: items.len(),
+                };
+                event.kind = AnyoneWorkspaceSubcallTimeline;
+                event.subcall_timeline = &timeline;
                 send(&event);
                 return;
             }

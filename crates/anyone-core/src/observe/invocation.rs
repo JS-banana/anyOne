@@ -1,6 +1,7 @@
-//! Extract only presentation fields from a one-shot invocation's arguments.
+//! Extract display fields and the minimum evidence for a one-shot invocation.
 
 use crate::agents::AgentKind;
+use anyoned::protocol::Uuid;
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
 pub(super) struct Invocation<'a> {
@@ -9,6 +10,13 @@ pub(super) struct Invocation<'a> {
     pub effort: Option<&'a str>,
     pub cd: Option<&'a Path>,
     pub output: Option<&'a Path>,
+    pub codex_run: Option<CodexRun>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexRun {
+    New,
+    Resume(Uuid),
 }
 
 fn claude_version(path: &Path) -> bool {
@@ -412,6 +420,41 @@ pub(super) fn parse<'a>(
     has_one_shot_marker(agent, args).then(|| extract(agent, args))
 }
 
+// A process node can survive ambiguous flags. Reading a transcript requires
+// an unambiguous local exec or an explicit resume UUID. Never retain prompts.
+fn codex_run(mut args: &[&OsStr]) -> Option<CodexRun> {
+    let mut positions = [None; 3];
+    let mut next = positions.iter_mut();
+    while let Some((&raw, rest)) = args.split_first() {
+        args = rest;
+        let (option, inline) = split_option(raw);
+        if !option.starts_with(b"-") || raw == "-" {
+            if let Some(slot) = next.next() {
+                *slot = Some(raw.as_bytes());
+            }
+            continue;
+        }
+        if matches!(
+            option,
+            b"--ephemeral" | b"--remote" | b"--cloud" | b"--last" | b"--worktree"
+        ) {
+            return None;
+        }
+        let arity = arity(AgentKind::Codex, option)?;
+        if !matches!(arity, Arity::Flag) {
+            take_value(arity, inline, &mut args)?;
+        }
+    }
+    if !codex_exec(positions[0]?) {
+        return None;
+    }
+    match positions[1] {
+        Some(b"resume") => Uuid::new(positions[2]?.try_into().ok()?).map(CodexRun::Resume),
+        Some(b"fork" | b"review") => None,
+        _ => Some(CodexRun::New),
+    }
+}
+
 fn extract<'arg>(agent: AgentKind, mut args: &[&'arg OsStr]) -> Invocation<'arg> {
     let mut invocation = Invocation {
         agent,
@@ -419,6 +462,9 @@ fn extract<'arg>(agent: AgentKind, mut args: &[&'arg OsStr]) -> Invocation<'arg>
         effort: None,
         cd: None,
         output: None,
+        codex_run: (agent == AgentKind::Codex)
+            .then(|| codex_run(args))
+            .flatten(),
     };
     let mut past_exec = false;
     let mut pi_model_effort = None;
@@ -480,6 +526,34 @@ mod tests {
         parse_with_stdout(args, executable, || {
             panic!("ordinary argv must not probe stdout")
         })
+    }
+
+    #[test]
+    fn rollout_reads_require_local_exec_or_explicit_resume() {
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let run = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(OsStr::new).collect();
+            parse(&args, Path::new("/usr/bin/codex")).unwrap().codex_run
+        };
+        assert_eq!(run(&["codex", "exec", "--json", "-"]), Some(CodexRun::New));
+        assert_eq!(
+            run(&["node", "/bin/codex", "exec", "resume", "-m", "sol", id, "-"]),
+            Some(CodexRun::Resume(
+                Uuid::new(id.as_bytes().try_into().unwrap()).unwrap()
+            ))
+        );
+        for option in [
+            "--ephemeral",
+            "--remote",
+            "fork",
+            "review",
+            "resume",
+            "--unknown",
+        ] {
+            assert_eq!(run(&["codex", "exec", option, "prompt"]), None);
+        }
+        assert_eq!(run(&["codex", "exec", "resume", "--last", "-"]), None);
+        assert_eq!(run(&["claude", "-p", "prompt"]), None);
     }
 
     #[test]

@@ -15,6 +15,9 @@ use std::{
 
 mod liveness;
 mod logs;
+mod rollout;
+mod timeline;
+pub use timeline::{TimelineItem, TimelineKind, TimelineSnapshot, TimelineStatus};
 #[cfg(test)]
 mod tests;
 
@@ -96,6 +99,7 @@ struct Call {
     process: Fingerprint,
     details: Details,
     tracking: Tracking,
+    rollout: rollout::Link,
     ended: Option<(Instant, i64)>,
     stdin: StdinKind,
     stdout: Option<OutputFile>,
@@ -124,6 +128,7 @@ impl Call {
             process,
             details,
             tracking,
+            rollout: rollout::Link::default(),
             ended: None,
             stdin: StdinKind::default(),
             stdout: None,
@@ -322,8 +327,10 @@ impl Call {
             cwd: self
                 .details
                 .cwd
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .filter(|s| s.chars().all(crate::text::is_display_char))
+                .map(str::to_owned),
             started_at_ms: self.process.started_at / 1000,
             ended_at_ms: self.ended.map_or(0, |(_, wall)| wall),
             cpu_ns: self.published_cpu.1,
@@ -342,11 +349,14 @@ pub(super) struct Observer {
     extra: HashMap<Fingerprint, Extra>,
     suppressed: HashSet<Fingerprint>,
     next_id: u64,
+    next_probe: usize,
     retention: Retention,
     requested: bool,
     startup_reconciled: bool,
     scan_due: Option<Instant>,
     following: Option<Follow>,
+    pub(super) detail_hidden: bool,
+    timeline: Option<timeline::Reader>,
     #[cfg(test)]
     scans: usize,
 }
@@ -417,6 +427,13 @@ impl Observer {
     }
 
     fn check_follow(&mut self) {
+        if self
+            .timeline
+            .as_ref()
+            .is_some_and(|reader| !self.calls.iter().any(|call| call.id == reader.id))
+        {
+            self.timeline = None;
+        }
         if self
             .following
             .as_ref()
@@ -651,8 +668,13 @@ impl Observer {
             }
         }
         self.next_id += 1;
-        let Candidate { details, stdout } = candidate;
+        let Candidate {
+            details,
+            stdout,
+            rollout,
+        } = candidate;
         let mut call = Call::new(self.next_id, session, process, details, tracking, now);
+        call.rollout = rollout::Link::new(rollout, now);
         call.sample(now, wall_ms, self.retention.idle, stdout);
         call.published_cpu.1 = call.cpu;
         self.calls.push(call);
@@ -686,7 +708,25 @@ impl Observer {
             }
             None => None,
         };
+        self.timeline = None;
         Ok(())
+    }
+
+    fn detail_deadline(&self) -> Option<Instant> {
+        if self.detail_hidden {
+            return None;
+        }
+        self.following
+            .as_ref()
+            .map(|f| f.due)
+            .or_else(|| self.timeline.as_ref()?.due)
+    }
+
+    fn tick_details(&mut self, now: Instant, events: &Events, round: &mut transcripts::ReadRound) {
+        if !self.detail_hidden {
+            self.tick_follow(now, events);
+            self.tick_timeline(now, events, round);
+        }
     }
 
     fn tick_follow(&mut self, now: Instant, events: &Events) {
@@ -740,11 +780,15 @@ impl State {
             .into_iter()
             .chain(self.subcalls.expiry_deadline())
             .chain(self.subcalls.retry_deadline())
-            .chain(self.subcalls.following.as_ref().map(|f| f.due))
+            .chain(self.subcalls.detail_deadline())
             .min()
     }
 
-    pub(super) fn tick_subcalls(&mut self, now: Instant) {
+    pub(super) fn tick_subcalls(
+        &mut self,
+        now: Instant,
+        mut reads: Option<transcripts::ReadRound>,
+    ) {
         if self
             .subcalls
             .expiry_deadline()
@@ -774,6 +818,26 @@ impl State {
                 })
                 .collect();
             self.push.pending |= self.subcalls.scan(&roots, now, wall_ms);
+            let owned = self
+                .sessions
+                .iter()
+                .filter_map(|s| {
+                    Uuid::new(
+                        s.row
+                            .vendor_session_id
+                            .as_deref()?
+                            .as_bytes()
+                            .try_into()
+                            .ok()?,
+                    )
+                })
+                .collect();
+            self.subcalls.probe_turns(
+                now,
+                wall_ms,
+                &owned,
+                reads.get_or_insert_with(transcripts::ReadRound::new),
+            );
         } else if self.subcalls.retry_deadline().is_some_and(|due| due <= now)
             && let Ok(wall_ms) = model::now()
         {
@@ -781,7 +845,25 @@ impl State {
                 process.liveness(crate::observe::start_time(process.pid))
             });
         }
-        self.subcalls.tick_follow(now, &*self.events);
+        self.subcalls.tick_details(
+            now,
+            &*self.events,
+            reads.get_or_insert_with(transcripts::ReadRound::new),
+        );
+    }
+
+    pub(super) fn follow_timeline(&mut self, id: u64, subscription: u64) -> Result<(), Error> {
+        if !self
+            .subcalls
+            .calls
+            .iter()
+            .any(|call| call.id == id && call.details.agent == AgentKind::Codex)
+        {
+            return Err(Error::NotFound);
+        }
+        self.subcalls.following = None;
+        self.subcalls.timeline = Some(timeline::Reader::new(id, subscription, Instant::now()));
+        Ok(())
     }
 
     pub(super) fn follow_subcall(
