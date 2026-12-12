@@ -1,16 +1,89 @@
 import SwiftUI
 
 struct WorkspaceWelcome: View {
+  struct Project: Equatable {
+    let id: Int64
+    let name: String
+    let hasSessions: Bool
+  }
+
   var state = WelcomeState()
+  var project: Project?
+  var start: (Int64, WorkspaceShortcut.Action) -> Void = { _, _ in }
   var canAdd = false
   var addProject: () -> Void = {}
 
   var body: some View {
     ViewThatFits(in: .vertical) {
-      panel.fixedSize(horizontal: false, vertical: true)
-      ScrollView { panel }
+      content.fixedSize(horizontal: false, vertical: true)
+      ScrollView { content }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
+  @ViewBuilder
+  private var content: some View {
+    if let project {
+      VStack(spacing: 0) {
+        Image(systemName: "folder.fill")
+          .font(.system(size: 33))
+          .foregroundStyle(SidebarAppearance.accent(project.id).gradient)
+          .accessibilityHidden(true)
+        Text(verbatim: project.name)
+          .font(.system(size: 22, weight: .semibold))
+          .lineLimit(1)
+          .truncationMode(.middle)
+          .accessibilityAddTraits(.isHeader)
+          .help(project.name)
+          .padding(.top, 10)
+        if project.hasSessions {
+          Text("从侧栏选择会话，或在这里新建。")
+            .font(.system(size: 12)).foregroundStyle(.secondary)
+            .padding(.top, 6)
+        }
+        VStack(spacing: 6) {
+          launchButton(project.id, .choosePreset, "用预设新建会话", "rectangle.stack.badge.plus", "⇧⌘N")
+          launchButton(project.id, .newTerminal, "新建终端", "terminal", "⌘T")
+        }
+        .padding(.top, 23)
+      }
+      .frame(maxWidth: 338)
+      .padding(20)
+    } else {
+      panel
+    }
+  }
+
+  private func launchButton(
+    _ id: Int64, _ action: WorkspaceShortcut.Action, _ title: String, _ symbol: String,
+    _ shortcut: String
+  ) -> some View {
+    Button {
+      start(id, action)
+    } label: {
+      HStack(spacing: 11) {
+        Image(systemName: symbol)
+          .frame(width: 18)
+          .foregroundStyle(SidebarAppearance.accent(id))
+          .accessibilityHidden(true)
+        Text(title).fontWeight(.medium)
+        Spacer(minLength: 3)
+        Text(shortcut)
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(.secondary)
+          .padding(.horizontal, 6).padding(.vertical, 3)
+          .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 5))
+          .accessibilityHidden(true)
+      }
+      .font(.system(size: 13))
+      .padding(.horizontal, 14)
+      .frame(height: 45)
+      .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
+      .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.08)))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(SidebarRowStyle(radius: 9))
+    .help("\(title)（\(shortcut)）")
   }
 
   private var panel: some View {

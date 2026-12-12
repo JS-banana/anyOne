@@ -1,4 +1,6 @@
+import AppKit
 import CAnyoneCore
+import SwiftUI
 import Testing
 
 @testable import AnyOneApp
@@ -47,6 +49,36 @@ struct WelcomeStateTests {
     state.finish(nil, ms: 10)
     #expect(state.phase.text == "环境刷新失败")
     #expect(state.rows.allSatisfy { $0 == "待识别" })
+  }
+
+  @MainActor
+  @Test func emptyProjectActionsTrackTheCurrentDirectory() throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: NSSize(width: 720, height: 440))
+    defer { main.window.close() }
+    func snapshot(_ ids: [Int64]) -> WorkspaceSnapshot {
+      .init(
+        projects: ids.map { .init(id: $0, name: "项目 \($0)", root: "/tmp/\($0)") },
+        profiles: [], sessions: [], runningCount: 0, preventSleep: false,
+        focused: nil, appActive: false, environmentRefresh: nil)
+    }
+    func find(in view: NSView) -> NSHostingView<WorkspaceWelcome>? {
+      if let welcome = view as? NSHostingView<WorkspaceWelcome> { return welcome }
+      for child in view.subviews {
+        if let match = find(in: child) { return match }
+      }
+      return nil
+    }
+    main.showSnapshot(snapshot([1, 2]), selected: nil, collapsed: [], now: Date(), preview: nil)
+    let root = try #require(main.window.contentView)
+    let welcome = try #require(find(in: root))
+    #expect(welcome.rootView.project?.id == 1)
+    main.projectContext = 2
+    #expect(welcome.rootView.project?.name == "项目 2")
+    main.updateWorkspace(snapshot([1]))
+    #expect(welcome.rootView.project?.id == 1)
+    main.updateWorkspace(snapshot([]))
+    #expect(welcome.rootView.project == nil && welcome.rootView.canAdd)
   }
 
   @Test func swiftAndGhosttyConnectThroughTheCModule() {

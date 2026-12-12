@@ -20,7 +20,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
   var onOpenSettings: (() -> Void)?
   var projectContext: Int64? {
     didSet {
-      if projectContext != oldValue { updateTitle() }
+      if projectContext != oldValue {
+        updateTitle()
+        updateWelcome()
+      }
     }
   }
   private(set) var terminal: TerminalView?
@@ -40,7 +43,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
   private var logFollowRevision: UInt64 = 0
   private let welcome = NSHostingView(rootView: WorkspaceWelcome())
-  private let sessionPrompt = NSTextField(labelWithString: "")
   private var focusFailure: WorkspaceError?
   private var savesSidebar = false
   var visibleSessionIDs: [UUID] { sidebarState.content.visibleSessions }
@@ -105,24 +107,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
     welcome.sizingOptions = []
     welcome.safeAreaRegions = []
     welcome.rootView.addProject = { [weak self] in self?.addProject(nil) }
+    welcome.rootView.start = { [weak self] id, action in
+      guard let self, self.selection == nil, self.currentProject?.id == id else { return }
+      self.perform(action)
+    }
     let controller = NSViewController()
     controller.view = terminalPane
     split.addSplitViewItem(NSSplitViewItem(viewController: controller))
     terminalPane.setCloseAction(target: self, action: #selector(closeSelectedSession(_:)))
     terminalPane.setRecoverAction(target: self, action: #selector(recoverSelectedSession(_:)))
     terminalPane.install(welcome)
-    sessionPrompt.font = .systemFont(ofSize: 14)
-    sessionPrompt.textColor = .secondaryLabelColor
-    sessionPrompt.alignment = .center
-    let prompt = NSView()
-    prompt.addSubview(sessionPrompt)
-    sessionPrompt.translatesAutoresizingMaskIntoConstraints = false
-    NSLayoutConstraint.activate([
-      sessionPrompt.centerXAnchor.constraint(equalTo: prompt.centerXAnchor),
-      sessionPrompt.centerYAnchor.constraint(equalTo: prompt.centerYAnchor),
-    ])
-    terminalPane.install(prompt)
-    prompt.isHidden = true
     if let terminal {
       terminalPane.install(terminal)
       welcome.isHidden = true
@@ -558,20 +552,23 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if sidebarPreferences.collapsed.contains(id) { toggleProject(id) }
   }
 
+  private func updateWelcome() {
+    let hidden = selectedSession != nil
+    if welcome.isHidden != hidden { welcome.isHidden = hidden }
+    guard !hidden else { return }
+    let project = currentProject.map {
+      WorkspaceWelcome.Project(
+        id: $0.id, name: $0.name, hasSessions: snapshotValue?.sessions.isEmpty == false)
+    }
+    if welcome.rootView.project != project { welcome.rootView.project = project }
+  }
+
   private func updateWorkspacePresentation() {
     let session = selectedSession
     updateTitle()
-    let hasProjects = snapshotValue?.projects.isEmpty == false
-    if welcome.isHidden != hasProjects { welcome.isHidden = hasProjects }
+    updateWelcome()
     let hideTerminal = session == nil
     if let terminal, terminal.isHidden != hideTerminal { terminal.isHidden = hideTerminal }
-    let hidePrompt = !hasProjects || session != nil
-    if let prompt = sessionPrompt.superview, prompt.isHidden != hidePrompt {
-      prompt.isHidden = hidePrompt
-    }
-    let prompt =
-      snapshotValue?.sessions.isEmpty == true ? "⌘T 新建终端，或点项目右侧的 + 选择预设" : "选择一个会话"
-    if sessionPrompt.stringValue != prompt { sessionPrompt.stringValue = prompt }
     updateSessionBanner()
     updateSidebar()
   }

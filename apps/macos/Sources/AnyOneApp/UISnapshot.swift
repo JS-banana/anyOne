@@ -103,6 +103,12 @@ struct UISnapshot: Sendable {
     compact.setSidebarPreferences(SidebarPreferences(width: 420), persist: false)
     compact.update(welcomeState)
     guard let compactPNG = compact.snapshotPNG() else { throw Failure.window }
+    let added = WorkspaceSnapshot(
+      projects: [.init(id: 1, name: "one-rust", root: "/projects/one-rust")],
+      profiles: [], sessions: [], runningCount: 0, preventSleep: false,
+      focused: nil, appActive: false, environmentRefresh: nil)
+    compact.updateWorkspace(added)
+    guard let projectPNG = compact.snapshotPNG() else { throw Failure.window }
 
     guard let mainPNG = main.snapshotPNG(), let emptyPNG = welcome.snapshotPNG(),
       let recoveryPNG = recovery.snapshotPNG(), let drawerPNG = expanded.snapshotPNG(),
@@ -196,6 +202,7 @@ struct UISnapshot: Sendable {
         try directoryPrompt.write(to: output(withSuffix: "isolated-directory"), options: .atomic)
         try emptyPNG.write(to: output(withSuffix: "empty"), options: .atomic)
         try compactPNG.write(to: output(withSuffix: "empty-compact"), options: .atomic)
+        try projectPNG.write(to: output(withSuffix: "project-empty"), options: .atomic)
         try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
         try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
