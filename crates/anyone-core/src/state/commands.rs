@@ -16,6 +16,11 @@ const INITIAL_SIZE: Size = Size {
     cell_h: 16,
 };
 
+pub(super) enum SessionProfile {
+    Id(i64),
+    DefaultShell { rebuild_if_missing: bool },
+}
+
 pub(super) enum Action {
     AddProject(PathBuf),
     RemoveProject(i64),
@@ -29,7 +34,7 @@ pub(super) enum Action {
     UpdateProfile(i64, profile::Field, String),
     RemoveProfile(i64),
     SetDefaultProfile(i64),
-    CreateSession(Option<Uuid>, i64, PathBuf, i64),
+    CreateSession(Option<Uuid>, i64, PathBuf, SessionProfile),
     RestartDaemon {
         generation: u64,
         alive_sessions: usize,
@@ -136,7 +141,7 @@ impl Workspace {
             Some(uuid),
             project_id,
             cwd,
-            profile_id,
+            SessionProfile::Id(profile_id),
         ))?;
         Ok((request, uuid))
     }
@@ -147,7 +152,26 @@ impl Workspace {
         cwd: PathBuf,
         profile_id: i64,
     ) -> Result<CommandId, Error> {
-        self.submit(Action::CreateSession(None, project_id, cwd, profile_id))
+        self.submit(Action::CreateSession(
+            None,
+            project_id,
+            cwd,
+            SessionProfile::Id(profile_id),
+        ))
+    }
+
+    pub(crate) fn queue_terminal(
+        &self,
+        project_id: i64,
+        cwd: PathBuf,
+        rebuild_if_missing: bool,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::CreateSession(
+            None,
+            project_id,
+            cwd,
+            SessionProfile::DefaultShell { rebuild_if_missing },
+        ))
     }
 
     pub fn focus(&self, uuid: Uuid) -> Result<CommandId, Error> {
@@ -221,7 +245,7 @@ impl State {
                 let created = uuid
                     .map_or_else(io::new_uuid, Ok)
                     .map_err(Error::Runtime)
-                    .and_then(|uuid| self.create(uuid, project, &cwd, profile).map(|()| uuid));
+                    .and_then(|uuid| self.create(uuid, project, cwd, profile).map(|()| uuid));
                 match created {
                     Ok(uuid) => {
                         self.push_snapshot();
@@ -557,8 +581,8 @@ impl State {
         &mut self,
         uuid: Uuid,
         project_id: i64,
-        cwd: &Path,
-        profile_id: i64,
+        cwd: PathBuf,
+        choice: SessionProfile,
     ) -> Result<(), Error> {
         let project = self
             .projects
@@ -566,13 +590,34 @@ impl State {
             .find(|p| p.id == project_id)
             .ok_or(Error::NotFound)?;
         let cwd = if cwd.as_os_str().is_empty() {
-            Path::new(&project.fields.root_path)
+            PathBuf::from(&project.fields.root_path)
         } else {
             cwd
         };
         if !cwd.is_absolute() {
             return Err(Error::Invalid);
         }
+        // A deleted ID can be reused for an agent. Resolve the shell kind here,
+        // including when the user confirms after another edit created a profile.
+        let profile_id = match choice {
+            SessionProfile::Id(id) => id,
+            SessionProfile::DefaultShell { rebuild_if_missing } => {
+                match self
+                    .profiles
+                    .iter()
+                    .find(|p| p.fields.agent_kind == "shell" && p.fields.is_default)
+                {
+                    Some(profile) => profile.id,
+                    None if rebuild_if_missing => {
+                        let id = self.add_profile("shell")?;
+                        // The preset is saved even if subsequent session creation fails.
+                        self.push_snapshot();
+                        id
+                    }
+                    None => return Err(Error::MissingTerminalProfile),
+                }
+            }
+        };
         let profile = self
             .profiles
             .iter()
@@ -582,7 +627,7 @@ impl State {
             &mut self.store,
             uuid,
             project_id,
-            cwd,
+            &cwd,
             store::SessionLaunch::Snapshot(profile),
             Lifecycle::Starting,
             None,

@@ -151,12 +151,43 @@ struct UISnapshot: Sendable {
     main.updateSystemMetrics(Self.exampleSystem)
     let history = Self.exampleHistory(at: now)
     guard let historyPNG = main.snapshotHistoryPNG(history, now: now) else { throw Failure.window }
+    let sidebars = try sidebarPNGs(at: now, version: version)
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let settings = try settingsPNG(error: false)
     let settingsError = try settingsPNG(error: true)
+    let settingsLong = try settingsPNG(
+      error: false, args: "--no-daemon --sandbox read-only -c check_for_update_on_startup=false")
+    let isolated = WorkspaceInstance.isolated(12345)
+    let testWindow = MainWindow(size: NSSize(width: 720, height: size.height), instance: isolated)
+    testWindow.showSnapshot(
+      populated, selected: focused, collapsed: [], now: now,
+      preview: SnapshotTerminal(image: terminal))
+    testWindow.toggleSidebar(nil)
+    let testSettings = try settingsPNG(error: false, instance: isolated)
+    func sheetPNG(_ alert: NSAlert) throws -> Data {
+      alert.window.appearance = testWindow.window.appearance
+      alert.layout()
+      guard let view = alert.window.contentView else { throw Failure.window }
+      // The sheet's backdrop is normally composited by the window server.
+      view.wantsLayer = true
+      view.layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
+      guard let png = Self.png(for: view) else { throw Failure.window }
+      return png
+    }
+    guard let testPNG = testWindow.snapshotPNG(),
+      let prompt = MainWindow.isolatedDirectoryPrompt(
+        prompt: "添加项目", directory: nil, instance: isolated)
+    else { throw Failure.window }
+    let confirmation = try sheetPNG(
+      MainWindow.daemonRestartAlert(aliveSessions: 3, instance: isolated))
+    let directoryPrompt = try sheetPNG(prompt.alert)
     let written = await onUtility {
       do {
         try mainPNG.write(to: output, options: .atomic)
+        try testPNG.write(to: output(withSuffix: "isolated"), options: .atomic)
+        try testSettings.write(to: output(withSuffix: "isolated-settings"), options: .atomic)
+        try confirmation.write(to: output(withSuffix: "isolated-confirmation"), options: .atomic)
+        try directoryPrompt.write(to: output(withSuffix: "isolated-directory"), options: .atomic)
         try emptyPNG.write(to: output(withSuffix: "empty"), options: .atomic)
         try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
@@ -169,7 +200,8 @@ struct UISnapshot: Sendable {
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
-        for (suffix, png) in telemetry {
+        try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
+        for (suffix, png) in telemetry + sidebars {
           try png.write(to: output(withSuffix: suffix), options: .atomic)
         }
         return true
@@ -180,14 +212,53 @@ struct UISnapshot: Sendable {
     if !written { throw Failure.write }
   }
 
-  @MainActor private func settingsPNG(error: Bool) throws -> Data {
-    let settings = ProfileSettingsWindow()
+  @MainActor private func sidebarPNGs(at now: Date, version: String) throws -> [(String, Data)] {
+    let window = MainWindow(size: NSSize(width: 1100, height: 910))
+    window.setVersion(version)
+    let sample = Self.example(at: now, mixed: true, longNames: true)
+    guard let parent = sample.focused else { throw Failure.window }
+    window.showSnapshot(
+      sample, selected: parent, collapsed: [3], now: now, expandedSubcalls: [parent], preview: nil)
+    guard let narrow = window.snapshotSidebarPNG(width: 240),
+      let wide = window.snapshotSidebarPNG(width: 420),
+      let contrast = window.snapshotSidebarPNG(width: 300, contrast: .increased)
+    else { throw Failure.window }
+
+    var overflow = Self.example(at: now, extraRunning: 2)
+    guard let focused = overflow.focused, let first = overflow.subcallsBySession[focused]?.first
+    else { throw Failure.window }
+    for i in 3...8 {
+      let call = WorkspaceSnapshot.Subcall(
+        id: UInt64(i), session: focused, pid: first.pid + Int32(i),
+        agentKind: i.isMultiple(of: 2) ? "claude" : "codex", model: nil, effort: nil,
+        cwd: "/projects/one-rust/task-\(i)", startedAt: now.addingTimeInterval(Double(-i)),
+        endedAt: nil, cpuNS: 0, stdinKind: AnyoneSubcallStdinPipeClosed.rawValue,
+        stdoutPath: nil, stderrPath: nil, resultPath: nil, warning: 0, warningLine: nil)
+      overflow.subcallsBySession[focused]?.append(call)
+    }
+    window.showSnapshot(
+      overflow, selected: focused, collapsed: [3], now: now, expandedSubcalls: [focused],
+      preview: nil)
+    guard let many = window.snapshotSidebarPNG(width: 300) else { throw Failure.window }
+    window.showSnapshot(
+      overflow, selected: nil, collapsed: [1, 3], now: now, preview: nil)
+    guard let collapsed = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
+    return [
+      ("sidebar-narrow", narrow), ("sidebar-wide", wide), ("sidebar-overflow", many),
+      ("sidebar-collapsed", collapsed), ("sidebar-contrast", contrast),
+    ]
+  }
+
+  @MainActor private func settingsPNG(
+    error: Bool, args: String = "--no-daemon", instance: WorkspaceInstance = .standard
+  ) throws -> Data {
+    let settings = ProfileSettingsWindow(instance: instance)
     let presets = AgentAppearance.kinds.enumerated().map { index, kind in
       WorkspaceSnapshot.Profile(
         id: Int64(index + 1), agentKind: kind, name: AgentAppearance.name(kind),
         model: kind == "codex" ? "gpt-6.2-sol" : nil,
         effort: kind == "codex" ? "high" : nil, optionAsAlt: AnyoneAltBoth.rawValue,
-        isDefault: true, extraArgs: kind == "codex" ? "--no-daemon" : "",
+        isDefault: true, extraArgs: kind == "codex" ? args : "",
         extraEnv: kind == "codex" ? "RUST_LOG=warn\nTZ=Asia/Taipei" : "",
         sortOrder: Int64(index))
     }
@@ -299,7 +370,7 @@ struct UISnapshot: Sendable {
 
   private static func example(
     at now: Date, mixed: Bool = false, telemetry: Bool = false, expired: Bool = false,
-    longNames: Bool = false,
+    longNames: Bool = false, extraRunning: Int = 0,
     git: WorkspaceGitSummary = .init(
       state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
   ) -> WorkspaceSnapshot {
@@ -319,7 +390,7 @@ struct UISnapshot: Sendable {
     ) -> WorkspaceSnapshot.Session {
       WorkspaceSnapshot.Session(
         id: UUID(), projectID: projects[project].id, cwd: projects[project].root,
-        agentKind: agent, profileID: nil, model: model, effort: effort,
+        agentKind: agent, profileID: agent == "claude" ? 1 : nil, model: model, effort: effort,
         optionAsAlt: AnyoneAltBoth.rawValue, title: title, lifecycle: lifecycle, unread: unread,
         coreID: nil,
         exitCode: exitCode, exitSignal: nil,
@@ -330,7 +401,9 @@ struct UISnapshot: Sendable {
     var sessions = [
       session(0, "claude", nil, AnyoneStarting.rawValue, age: 4),
       session(
-        0, "agy", "检查会话切换后的输入焦点", AnyoneRunning.rawValue, age: 185,
+        0, "agy",
+        longNames ? "检查多个工作目录之间切换后的中文输入焦点和历史记录" : "检查会话切换后的输入焦点",
+        AnyoneRunning.rawValue, age: 185,
         model: "gemini-4-neon-xhigh", effort: "xhigh"),
       session(
         0, "codex", "Review workspace startup behavior and session identity after a daemon restart",
@@ -360,8 +433,9 @@ struct UISnapshot: Sendable {
         tokens: .init(input: 821, cacheRead: 6480, output: 899, reasoning: 200, context: 7301),
         outputTokensPerSecond: 76.2, quotaAccountID: 2)
     }
+    sessions[1].extraRunningSubcalls = extraRunning
     let parent = sessions[1].id
-    let subcalls: [WorkspaceSnapshot.Subcall] = [
+    var subcalls: [WorkspaceSnapshot.Subcall] = [
       .init(
         id: 1, session: parent, pid: 3911, agentKind: "codex", model: "sol", effort: "high",
         cwd: "/projects/one-rust/worktrees/focus", startedAt: now.addingTimeInterval(-240),
@@ -380,8 +454,23 @@ struct UISnapshot: Sendable {
           ? AnyoneSubcallWarningLog.rawValue : AnyoneSubcallWarningWaitingStdin.rawValue,
         warningLine: mixed ? logWarning : nil),
     ]
+    if mixed {
+      subcalls.insert(
+        .init(
+          id: 3, session: parent, pid: 4021, agentKind: "claude", model: "opus", effort: "high",
+          cwd: "/projects/one-rust/worktrees/输入法与焦点回归验证", startedAt: now.addingTimeInterval(-76),
+          endedAt: nil, cpuNS: 690_000_000, stdinKind: AnyoneSubcallStdinPipeClosed.rawValue,
+          stdoutPath: nil, stderrPath: nil, resultPath: nil,
+          warning: AnyoneSubcallNoWarning.rawValue, warningLine: nil), at: 1)
+    }
     return WorkspaceSnapshot(
-      projects: projects, profiles: [], sessions: sessions, runningCount: 1, preventSleep: true,
+      projects: projects,
+      profiles: [
+        .init(
+          id: 1, agentKind: "claude", name: "claude", model: nil, effort: nil,
+          optionAsAlt: AnyoneAltBoth.rawValue, isDefault: true)
+      ],
+      sessions: sessions, runningCount: 1, preventSleep: true,
       focused: parent, appActive: false, environmentRefresh: nil,
       subcallsBySession: [parent: subcalls],
       quotas: telemetry ? Self.exampleQuotas(at: now, expired: expired) : [],

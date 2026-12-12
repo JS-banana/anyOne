@@ -13,7 +13,9 @@ impl From<state::Error> for AnyoneStatus {
             SpawnUncertain => Self::AnyoneSpawnUncertain,
             Stopped => Self::AnyoneStopped,
             AlreadyRunning => Self::AnyoneAlreadyRunning,
+            HomeConflict => Self::AnyoneHomeConflict,
             NotFound => Self::AnyoneWorkspaceNotFound,
+            MissingTerminalProfile => Self::AnyoneMissingTerminalProfile,
             Invalid | InvalidProfile(_) => Self::AnyoneInvalidArgument,
             ProjectInUse => Self::AnyoneProjectInUse,
             AdoptionUnavailable(_) => Self::AnyoneAdoptionUnavailable,
@@ -633,9 +635,10 @@ pub(super) unsafe fn open(
                 let (home, daemon) = unsafe { paths(home, daemon_path)? };
                 let home = match home {
                     Some(home) => home,
-                    None if refresh_environment => {
-                        env::home().map_err(|_| state::Error::Invalid)?
-                    }
+                    None if refresh_environment => env::home().map_err(|error| match error {
+                        env::Error::HomeConflict => state::Error::HomeConflict,
+                        _ => state::Error::Invalid,
+                    })?,
                     None => return Err(state::Error::Invalid),
                 };
                 let callback = callback.map(|function| ForeignCallback { function, ctx });

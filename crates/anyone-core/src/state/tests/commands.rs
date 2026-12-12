@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn app_lock_lookup_distinguishes_homes_and_follows_ancestor_aliases() {
+    let tmp = temp();
+    let home = tmp.path().join("first");
+    let other = tmp.path().join("second");
+    let pid = std::process::id() as i32;
+    let (lock, resolved) = instance::acquire(&home).unwrap();
+    let (unheld, _) = instance::acquire(&other).unwrap();
+    drop(unheld);
+    assert!(has_open_app_lock(&home, pid));
+    assert!(has_open_app_lock(&resolved, pid));
+    assert!(!has_open_app_lock(&other, pid));
+    assert!(!has_open_app_lock(&home, -1));
+    drop(lock);
+    assert!(!has_open_app_lock(&home, pid));
+}
+
+#[test]
 fn app_lock_survives_close_and_is_not_inherited() {
     let temp = temp();
     let f = Fixture::new(temp.path());
@@ -163,6 +180,102 @@ fn user_changes_publish_before_results_and_keep_session_launch_snapshots() {
         loaded_store.load().unwrap().projects[0].fields.name,
         "renamed project"
     );
+}
+
+#[test]
+fn terminal_uses_only_the_current_default_shell_even_after_profile_id_reuse() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let (initial, _, _) = client.snapshot(|s| !s.profiles.is_empty());
+    let shell = initial
+        .profiles
+        .iter()
+        .find(|p| p.agent_kind == "shell")
+        .unwrap()
+        .id;
+
+    let remove = client.workspace.remove_profile(shell).unwrap();
+    client.result(remove).unwrap();
+    let other = client.workspace.add_profile("claude".into()).unwrap();
+    assert_eq!(client.result(other).unwrap(), Outcome::Profile(shell));
+    let missing = client
+        .workspace
+        .queue_terminal(project, PathBuf::new(), false)
+        .unwrap();
+    assert!(matches!(
+        client.result(missing),
+        Err(Error::MissingTerminalProfile)
+    ));
+    let removed_project = client
+        .workspace
+        .queue_terminal(-1, PathBuf::new(), true)
+        .unwrap();
+    assert!(matches!(
+        client.result(removed_project),
+        Err(Error::NotFound)
+    ));
+    let unchanged: bool = db(&f.home)
+        .query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM sessions)
+            AND NOT EXISTS (SELECT 1 FROM launch_profiles WHERE agent_kind = 'shell')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(unchanged);
+
+    let request = client
+        .workspace
+        .queue_terminal(project, PathBuf::new(), true)
+        .unwrap();
+    let Outcome::Session(first) = client.result(request).unwrap() else {
+        panic!("expected terminal after explicit rebuild");
+    };
+    let (snapshot, _, _) = client.snapshot(|s| session(s, first).is_some());
+    let created = session(&snapshot, first).unwrap();
+    assert_eq!(created.agent_kind, "shell");
+    assert_eq!(Path::new(&created.cwd), f.project.canonicalize().unwrap());
+    assert!(
+        snapshot.profiles.iter().any(|p| {
+            Some(p.id) == created.profile_id && p.agent_kind == "shell" && p.is_default
+        })
+    );
+
+    // A confirmation based on a stale missing-preset alert must use the
+    // new default rather than copy it or silently resurrect old settings.
+    let add = client.workspace.add_profile("shell".into()).unwrap();
+    let Outcome::Profile(profile) = client.result(add).unwrap() else {
+        panic!("expected shell profile");
+    };
+    let change = client.workspace.set_default_profile(profile).unwrap();
+    client.result(change).unwrap();
+    let cwd = f.project.join("worktree");
+    fs::create_dir(&cwd).unwrap();
+    for rebuild in [true, false] {
+        let request = client
+            .workspace
+            .queue_terminal(project, cwd.clone(), rebuild)
+            .unwrap();
+        let Outcome::Session(id) = client.result(request).unwrap() else {
+            panic!("expected terminal session");
+        };
+        let (snapshot, _, _) = client.snapshot(|s| session(s, id).is_some());
+        let created = session(&snapshot, id).unwrap();
+        assert_eq!(created.agent_kind, "shell");
+        assert_eq!(created.profile_id, Some(profile));
+        assert_eq!(Path::new(&created.cwd), cwd);
+        assert_eq!(
+            snapshot
+                .profiles
+                .iter()
+                .filter(|p| p.agent_kind == "shell")
+                .count(),
+            2
+        );
+    }
 }
 
 #[test]

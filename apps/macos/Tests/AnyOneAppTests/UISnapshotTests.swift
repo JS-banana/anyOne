@@ -34,7 +34,13 @@ struct UISnapshotTests {
       "workspace-git-changes.png", "workspace-history.png", "workspace-telemetry-claude.png",
       "workspace-telemetry-codex.png",
       "workspace-telemetry-expired.png", "workspace-telemetry-terminal.png",
-      "workspace-telemetry-narrow.png", "workspace-telemetry-long.png",
+      "workspace-telemetry-narrow.png", "workspace-telemetry-long.png", "workspace-isolated.png",
+      "workspace-isolated-settings.png", "workspace-isolated-confirmation.png",
+      "workspace-isolated-directory.png", "workspace-settings.png", "workspace-settings-error.png",
+      "workspace-settings-long.png",
+      "workspace-sidebar-narrow.png", "workspace-sidebar-wide.png",
+      "workspace-sidebar-collapsed.png", "workspace-sidebar-overflow.png",
+      "workspace-sidebar-contrast.png",
     ] {
       let url = temporary.appending(path: name)
       let data = try Data(contentsOf: url)
@@ -42,14 +48,27 @@ struct UISnapshotTests {
       let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
       #expect(CGImageSourceGetType(source) as String? == UTType.png.identifier)
       let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+      if name.hasPrefix("workspace-settings") || name == "workspace-isolated-settings.png" {
+        #expect(image.width == 720 * 2)
+        #expect(image.height == 532 * 2)
+        continue
+      }
+      if name.hasPrefix("workspace-isolated-") {
+        #expect(image.width > 0 && image.height > 0)
+        continue
+      }
       let width =
         switch name {
         case "workspace-telemetry-narrow.png": 900
-        case "workspace-telemetry-long.png": 720
+        case "workspace-telemetry-long.png", "workspace-isolated.png": 720
+        case "workspace-sidebar-narrow.png", "workspace-sidebar-collapsed.png": 240
+        case "workspace-sidebar-wide.png": 420
+        case "workspace-sidebar-overflow.png", "workspace-sidebar-contrast.png": 300
         default: 1440
         }
       #expect(image.width == width * 2)
-      #expect(image.height == 900 * 2)
+      let height = name.hasPrefix("workspace-sidebar-") ? 870 : 900
+      #expect(image.height == height * 2)
     }
     #expect(!fm.fileExists(atPath: temporary.appending(path: "run").path))
   }

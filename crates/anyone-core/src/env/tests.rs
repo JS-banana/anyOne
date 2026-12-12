@@ -2,6 +2,58 @@ use super::*;
 use std::os::unix::fs::symlink;
 
 #[test]
+fn rejects_overrides_of_the_daily_home_including_ancestor_aliases() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let user = temp.path().join("user");
+    let default = user.join(".anyone");
+    let alias = temp.path().join("alias");
+    fs::create_dir(&user).unwrap();
+    symlink(&user, &alias).unwrap();
+    assert_eq!(resolve_home(&user, None), Ok(default.clone()));
+    for path in [default.clone(), alias.join(".anyone")] {
+        assert_eq!(resolve_home(&user, Some(path)), Err(Error::HomeConflict));
+    }
+    assert!(!default.exists());
+    fs::create_dir(&default).unwrap();
+    let leaf = temp.path().join("leaf");
+    symlink(&default, &leaf).unwrap();
+    for path in [alias.join(".anyone"), default.join("../.anyone"), leaf] {
+        assert_eq!(resolve_home(&user, Some(path)), Err(Error::HomeConflict));
+    }
+    let other = temp.path().join("other/.anyone");
+    fs::create_dir_all(&other).unwrap();
+    assert_eq!(resolve_home(&user, Some(other.clone())), Ok(other));
+    assert_eq!(fs::read_dir(default).unwrap().count(), 0);
+}
+
+#[test]
+fn recognizes_apfs_firmlinks_before_and_after_creating_the_home() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let user = temp.path().canonicalize().unwrap();
+    let data = Path::new("/System/Volumes/Data").join(user.strip_prefix("/").unwrap());
+    if !data.exists() {
+        return; // Hosts without an APFS Data volume.
+    }
+    assert_eq!(directory_id(&data), directory_id(&user));
+    let alias = data.join(".anyone");
+    assert_eq!(
+        resolve_home(&user, Some(alias.clone())),
+        Err(Error::HomeConflict)
+    );
+    fs::create_dir(user.join(".anyone")).unwrap();
+    assert_eq!(resolve_home(&user, Some(alias)), Err(Error::HomeConflict));
+}
+
+#[test]
+fn relative_override_uses_the_current_directory_as_parent() {
+    let current = env::current_dir().unwrap();
+    assert_eq!(
+        resolve_home(&current, Some(".anyone".into())),
+        Err(Error::HomeConflict)
+    );
+}
+
+#[test]
 fn parses_only_marked_nul_records() {
     assert_eq!(parse(b"banner\0PATH=ignored\0"), Err(Error::NoMarker));
     let output = b"banner\nPATH=ignored\0junk\0anyOne-env-v1\0VALUE=a\nb=c\0EMPTY=\0RAW=\xff\0";

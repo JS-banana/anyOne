@@ -202,6 +202,9 @@ struct WorkspacePresentationTests {
   }
 
   @Test func appShortcutsPreserveTerminalControlChords() {
+    #expect(WorkspaceShortcut.action(key: "t", modifiers: .command) == .newTerminal)
+    #expect(WorkspaceShortcut.action(key: "T", modifiers: [.command, .shift]) == .reopenLatest)
+    #expect(WorkspaceShortcut.action(key: "t", modifiers: .control) == nil)
     #expect(WorkspaceShortcut.action(key: "n", modifiers: .command) == .newSession)
     #expect(WorkspaceShortcut.action(key: "N", modifiers: [.command, .shift]) == .choosePreset)
     #expect(WorkspaceShortcut.action(key: "}", modifiers: [.command, .shift]) == .cycle(1))
@@ -210,6 +213,17 @@ struct WorkspacePresentationTests {
     #expect(WorkspaceShortcut.action(key: "s", modifiers: .control) == nil)
     #expect(WorkspaceShortcut.action(key: "\t", modifiers: .control) == nil)
     #expect(WorkspaceShortcut.action(key: "w", modifiers: [.command, .option]) == nil)
+  }
+
+  @Test @MainActor func missingTerminalRequiresAnExplicitRebuild() {
+    _ = NSApplication.shared
+    let alert = MainWindow.missingTerminalAlert()
+    #expect(alert.messageText == "终端预设已删除")
+    let isolated = MainWindow.missingTerminalAlert(instance: .isolated(12345))
+    #expect(isolated.messageText == "测试实例 12345 · 终端预设已删除")
+    #expect(alert.buttons.map(\.title) == ["取消", "重建并打开"])
+    #expect(alert.buttons.first?.keyEquivalent == "\r")
+    #expect(alert.buttons.last?.keyEquivalent != "\r")
   }
 
   @Test @MainActor func projectRemovalWarnsAboutHistoryAndDefaultsToCancel() {

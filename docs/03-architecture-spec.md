@@ -189,6 +189,8 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 
 **在 App 里编辑**（M4-a，05 D-27）：`⌘,` 打开设置窗口。字段的解析、校验、规范化和"将运行"预览都在核心（`profile` 模块，纯函数，经 C ABI 同步调用）；state 线程写库前再校验一次。额外参数按 POSIX 引号规则分词（不做变量展开），存为 JSON 字符串数组；预览与真实拉起共用同一段参数拼装（`agents::launch_args`）。拒绝三类额外参数：会破坏会话身份的（各家恢复、续接、分叉与会话 ID 参数，codex 的子命令名）；会把会话或转录放到核心找不到的位置的（远程或云端会话、pi 的 `--agent-dir`/`--session-dir`）；直接传密钥的（pi 的 `--api-key`，改用环境变量）。环境变量拒绝 `ANYONE_*`、`TERM`、`COLORTERM`、`TERM_PROGRAM`、`PI_CODING_AGENT_SESSION_DIR`；数据目录的覆盖（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`PI_CODING_AGENT_DIR`）保留，核心按子进程的实际环境解析数据目录。这些清单按各家 `--help` 集中在 `profile` 模块，**CLI 升级后随本节 §9 一起复核**。Agent 类型创建后不可改；每个类型有预设时恰好一个默认（删掉默认时同类排序最前的接任，迁移 010 补齐旧库缺默认的分组）。
 
+**一键终端**（M5-a）用项目行的终端按钮或 `⌘T`。选中会话属于目标项目时沿用记录的工作目录，否则取项目根目录。没有项目时先选目录，按该目录打开，不追踪 shell 后续的 `cd`。核心在处理创建命令时只取当时默认的 `shell` 预设。缺失时由用户明确选择“重建并打开”，确认时已有默认终端预设就用它。全程不走 `⌘N` 的跨类型回退。
+
 ### 4.3 拉起进程
 
 - **执行方式**：由 PTY 宿主直接 exec 可执行文件的绝对路径，**不先起交互式 shell 再敲命令**。这样会绕过用户 shell 里的 alias 和函数（例如 Otty 包的 `codex()`），参数完全由预设决定。
@@ -283,7 +285,8 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - 所有可能改变这两个条件的事件（关闭命令、退出、清单对账、挂接结果、转录轮次结束、守护进程更新结束）都走同一个判定入口；等释放期间，`state` 线程为这些会话自带一个清单复查截止时间（250ms 起翻倍、上限 5s），不依赖别的事件推动；普通清单的调度与它互相独立，一次 `list` 同时满足两边。
   - 重新打开 = 在一个事务里取消归档、转为休眠：清掉 `closing`、`unread`、`last_error`、`spawn_uncertain`；**保留** `pid`、`pid_started_at`（观察到退出时它们本来就已清空），以及没观察到退出时的派发时间——聚焦时照常执行上面"确认旧进程已退出"那一步。会话按冷启动的顺序 `(created_at, id)` 插回原项目，之后由按需恢复接续原对话（零轮按上面的规则新开）。
   - 历史列表经 `state` 线程异步查询（每个项目最近 50 条，可按标题过滤），"没有可接续的对话"的提示与恢复共用同一段零轮判定；一次查询对同一个厂商目录最多遍历一次。
-- **单实例**：同一个 `ANYONE_HOME` 只允许一个 App 实例，启动时对 `run/app.lock` 加非阻塞的 `flock`（0600，任何路径都不删除这个文件），拿不到就激活已有的实例并退出（离屏渲染等不开库的调试模式除外）。另外，收到不是自己发起的 `detached` 时，不自动重新挂接，只提示"已在别处打开"，避免两个客户端互相顶掉。
+- **单实例**：同一个 `ANYONE_HOME` 只允许一个 App 实例，启动时对 `run/app.lock` 加非阻塞的 `flock`（0600，任何路径都不删除这个文件），拿不到就退出（离屏渲染等不开库的调试模式除外）。默认实例退出前，只激活同 bundle ID 且打开了同一规范化锁文件的唯一候选，查不到或有歧义时不激活。收到不是自己发起的 `detached` 时，不自动重新挂接，只提示"已在别处打开"，避免两个客户端互相顶掉。
+- **隔离实例**（E4）：显式设置非空 `ANYONE_HOME` 时，拒绝与默认目录重合的路径（含别名）。顶栏、设置和确认框标明“测试实例”与进程 PID。侧栏偏好只留在内存。测试实例用带标识的路径输入框选择目录，后台校验，避免[系统文件面板](https://developer.apple.com/documentation/appkit/nssavepanel/identifier)读写日常实例的上次目录。默认实例仍用 `NSOpenPanel`。测试实例不接入系统通知，抢锁失败不激活其他窗口。CLI 自己的数据目录仍由其环境决定（§4.2）。
 
 ### 6.3 存储
 
@@ -304,10 +307,11 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 
 - **进程形态**（2026-12-05 主控实测）：claude 的 Bash 工具命令是 claude 根进程的直接子进程（自成进程组、没有控制终端），codex 的工具进程同理（§4.3）；Agent 派出的一次性调用就在会话根进程的后代里。例如用户派活脚本里的 `printf … | codex exec … -o <结果> - > <日志> 2>&1 &`，祖先链是会话根 claude → zsh（Bash 工具）→ bash（脚本）→ bash（管道子 shell）→ codex；fd0 是管道，fd1、fd2 是日志文件。codex 的 Node 包装会 `execve` 成原生二进制，argv 仍是 `codex exec …`，它自己还会派生 `codex-code-mode-host`、`node_repl` 等辅助进程；pi 的入口是 sh 启动脚本，最终 exec 成 `node …/pi -p …`；claude 的可执行文件名是版本号（argv[0] 通常是 `claude`）。
 - **识别**：在 `state` 线程上扫描（不新建常驻线程）。只在有 Agent 会话处于运行中或等你处理、或者还有存活的子调用时每秒一次，另在状态切换、启动对账和后台挂接后各补扫一次；其余时候不扫，保证全部空闲时 CPU 为 0。一次扫描用 `proc_listallpids` 建一次进程表，从指纹（pid + 启动时间）一致的会话根进程向下找严格的后代，只对后代读 argv（`KERN_PROCARGS2`）。argv 先跳过解释器（`node`、`bun`、`sh`、`bash`、`zsh`、`env`），再按程序名认：`codex` 的第一个位置参数是 `exec` 或其别名 `e`；`claude`、`agy`、`pi` 带 `-p`/`--print`。**只认最外层**：子调用内部的进程不再单独计数。从 argv 解析模型（`-m`/`--model`）、档位（codex `-c model_reasoning_effort`、claude 与 agy `--effort`、pi `--thinking`）、工作目录（codex `-C`，否则进程 cwd）和结果文件（codex `-o`）。父进程退出后被 launchd 收养的子调用按 pid + 启动时间续命；新出现的孤儿候选，靠它继承的 `ANYONE_SESSION_ID` 归属回原会话。 **标题被改写的进程**：pi 1.8.0 设置 `process.title`，Node 在 macOS 上会覆盖整个 argv 区，`KERN_PROCARGS2` 只剩 `["pi", "", …]`（2026-12-06 主控实测）；第一个参数能认出是哪家、其余参数全空时，改看 fd 1：不是终端就按一次性调用计，模型与档位未知（M3-b-fix1）。
-- **展示**：在父会话下显示紧凑的摘要行，例如 `↳ 2 个子调用运行中（codex · sol 4m，pi · sol 1m）`，包含模型、cwd、时长、CPU、存活状态。调用详情见 §7.1。日志页可跟随 fd1、fd2 重定向到的普通文件，或 `-o` 指定的结果文件。先给末尾 ≤ 64KB，之后每秒追加，去掉转义序列。尾随 fd1、fd2 时按文件身份（设备号 + inode）核对：路径已指向另一个文件（日志被轮转、删除后重建或被覆盖）时停止尾随，不读新文件，并在抽屉里写明"已停止跟随：日志文件已被替换"，已显示的内容保留（M4-z2；`-o` 结果文件不核对身份）。结束的子调用保留 10 分钟；每个会话最多 8 条；不入库，App 重启后运行中的靠扫描重新发现。
+- **侧栏**（M5-a）在父会话下展示一层调用，分列运行、结束和告警。当前台选中且连续挂接的会话出现新调用时自动展开，不移动焦点、替换正在看的详情或改变会话编号。首次扫描、切换、重连和后台发现不触发展开。同一会话下的同类调用用 PID 区分。折叠项目保留运行数和告警，侧栏及其辅助功能只显示告警类别。底栏的子调用数不计入会话运行数或防休眠判定。
+- **详情**见 §7.1。日志页可跟随 fd1、fd2 重定向到的普通文件，或 `-o` 指定的结果文件。先给末尾 ≤ 64KB，之后每秒追加，去掉转义序列。尾随 fd1、fd2 时按文件身份（设备号 + inode）核对：路径已指向另一个文件（日志被轮转、删除后重建或被覆盖）时停止尾随，不读新文件，并在抽屉里写明"已停止跟随：日志文件已被替换"，已显示的内容保留（M4-z2；`-o` 结果文件不核对身份）。结束的子调用最多保留 10 分钟，每个会话最多 8 条明细，超出的运行中调用只计数。记录不入库，App 重启后靠扫描重新发现。
 - **告警**（对应手册里踩过的坑）：
   - **疑似在等 stdin**：运行满 45 秒，fd0 是**写端仍开着**的管道，最近 45 秒输出文件没有增长、CPU 增量 < 0.2 秒。写端是否关闭用 `proc_pidfdinfo(PROC_PIDFDPIPEINFO)` 判断：实测写端关闭后 `pipe_status` 带 `0x80`、`pipe_peerhandle` 为 0。`printf … |` 这类早已写完的管道不会误报；
-  - 日志里出现 `usage limit`、`not supported`、`unauthorized`、`not logged in` → 标红，并显示命中的那一行（按 `(inode, offset)` 增量读取）；
+  - 日志里出现 `usage limit`、`not supported`、`unauthorized`、`not logged in` → 在对应调用上标红，详情显示命中行（按 `(inode, offset)` 增量读取）；
   - 以进程退出作为完成的依据，不看输出文件是否非空；拿不到非子进程的退出码（`NOTE_EXITSTATUS` 只对子进程有效），所以只显示"已结束"。结束时结果文件（codex 有 `-o` 时是该文件，否则与其他三家一样是 stdout）不存在或为空，提示"结束但没有最终输出"。
 - **不做**：不在左栏为这类调用加会话行；不自动 kill（手动结束按钮见 04 推迟清单）；不改写命令；不建 worktree。argv 和 env 只在内存里解析出上面的字段，不记日志、不入库（agy 的 `-p` 后面就是提示词正文）。
 
@@ -321,6 +325,8 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 - **Codex 本轮时间线**只接受已核实后代的本地 `exec` 新建或显式 UUID 续跑。每轮最多探测 4 个调用，每个每秒至多一次，共 10 次。核对进程的 sessions 目录、唯一已写入的追加句柄（[XNU `FWASWRITTEN`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h)）和 rollout 首行。最近 256 KiB 必须能覆盖进程启动后的全部回合起点，且该进程写入位置结尾的另一条完整记录必须印证唯一的回合 ID。确认后固定文件、线程、回合与游标。未确认的孤儿、争用、关闭持久化等情况只显示原因及可用日志。真实 Claude 直接或经派活脚本调用 Codex，新建、续跑和工具共 5/5 运行中与晚开均核对一致。`--ephemeral` 无正文，同一 UUID 的第二个写者被 CLI 拒绝。证据在本机 `.tmp/coord/m5-b/`。
 - **详情**手动打开，Codex 默认显示时间线，其他调用只显示日志。一次只跟随一页，隐藏暂停，关闭释放。转录和主会话共用单轮 12ms、2 MiB、每文件 512 KiB 预算。仅本轮公开条目走独立回调，至多 200 条、每条 8 KiB、合计 128 KiB，命令、工具和最终回复按需展开。文件操作只列工具报告的路径，回合结束不代表进程退出。用户可按 [05 D-29](05-open-decisions.md) 在此目录新建空白会话。
 - **扫描基线**取自 release `state::subcalls::tests::scan_latency`。926 个进程、6 个会话根、3 个子调用，5 轮各 101 次，单次扫描耗时的 P50、P95 各轮中位数为 1.64ms、3.77ms，不含转录定位。原始统计见本机 `.tmp/coord/m5-0/{verified.json,scan_latency.log}`。
+
+**pi、agy 补测**（M5-d，详见 §9）。pi 改写进程标题后，常规扫描不能依赖 argv 里的会话 ID。agy 可从调用进程持有的会话数据库文件名取得候选 ID，不读数据库。两家都须再核对本轮归属，未核实前保留进程和日志。
 
 ---
 
@@ -392,6 +398,9 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - **codex 0.177.0** 的 `exec` 在 stderr 头写会话 ID，`--json` 的首事件为 `thread.started`。rollout 以 `task_started` 到 `task_complete` 的同一 `turn_id` 为一轮。`event_msg.item_completed` 的 `item.type` 实测有 `UserMessage`、`CommandExecution`（含状态和退出码）、`AgentMessage`。6/6 本轮任务与最终回复核对一致。本轮 token 取同一 `turn_id` 最后一条 `token_usage_record` 的 `payload.turn_token_usage`。工具样本两次响应合计 34,395，最后一次只有 17,238。`thread_token_usage` 跨轮累计。禁用持久化用 `--ephemeral`。
   - **claude 2.1.345** 在 `-p --restricted` 下，`--session-id`、`--resume` 和 JSON 输出的 `session_id` 与对应文件名一致。5 次均能沿 `parentUuid` 从回复回溯到本次 `user.uuid`，中间可能隔着附件记录。禁用持久化用 `--no-session-persistence`。
   - **shell 前台探测**沿用 S2 PTY 宿主，运行 `zsh -f -i`。同一 TTY 上，后台 sleep 也读到前台 TPGID，管道中两个进程同时满足 PGID = TPGID。识别须核对会话根、设备、前台组、祖先和交互形态。以上两家交互 CLI 都取得前台组，退出后归还。Codex 直接报 `idle → working → done`（两轮，第二次输入时先回 `idle`），`/exit` 报 `clear`。Claude 先探测，收到应答后报 `working → done`，SIGHUP 时发 `clear`。两家的 `clear` 都不带 app。同一 shell 下分别跑 `exec` 和 `-p` 都取得前台组，均未发 7501。
+- **2026-12-12 补测（M5-d）** 在隔离目录运行 `-p`，两家各含同目录四并发和同一文件三轮，配置哈希逐次一致。证据见本机 `.tmp/coord/m5-d-evidence/{pi,agy}-proof.json`。
+  - **pi 1.9.0** 写入的 9 次均能沿 `parentId` 从回复回溯本轮输入。228 次采样未见转录 fd，启动后约 0.2 秒的采样只见进程标题 `pi`。另 2 次 `--no-session` 均无转录，其中 `--mode json` 仍在首条 `session` 事件给出 ID 和 cwd。
+  - **agy 1.5.28** 的 7 次调用均在运行期间持有对应 `conversations/<id>.db`，首次观测为启动后 3.67～4.28 秒。4 次 JSON 结果与 1 次流式初始化中的 ID 均匹配。转录没有 cwd，续跑样本保留原前缀。按 `step_index` 核对 `USER_INPUT` 和 `PLANNER_RESPONSE`，7/7 匹配。输入只取 `USER_REQUEST`，排除同一条中的 `ADDITIONAL_METADATA`。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。

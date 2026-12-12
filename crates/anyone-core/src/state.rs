@@ -32,6 +32,7 @@ pub use crate::{
 pub use anyoned::protocol::{Size, Uuid};
 use commands::Action;
 pub use history::ArchivedSession;
+pub(crate) use instance::has_open_app_lock;
 use model::State;
 pub use snapshot::{
     ProfileSnapshot, ProjectGitSnapshot, ProjectSnapshot, QuotaSnapshot, SessionSnapshot,
@@ -59,7 +60,9 @@ pub enum Error {
     SpawnUncertain,
     Stopped,
     AlreadyRunning,
+    HomeConflict,
     NotFound,
+    MissingTerminalProfile,
     Invalid,
     InvalidProfile(crate::profile::FieldError),
     ProjectInUse,

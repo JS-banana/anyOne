@@ -58,7 +58,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let status: NSTextField
 
   init(
-    size: NSSize, terminal: TerminalView? = nil, submitSubcallCommand: SubmitSubcallCommand? = nil,
+    size: NSSize, terminal: TerminalView? = nil, instance: WorkspaceInstance = .standard,
+    submitSubcallCommand: SubmitSubcallCommand? = nil,
     nativeWindow: WorkspaceWindow? = nil, titleClock: @escaping () -> Date = Date.init
   ) {
     window =
@@ -74,6 +75,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     self.titleClock = titleClock
     super.init()
     window.delegate = self
+    window.instance = instance
+    titleBar.rootView.instance = instance
     sidebarHost.sizingOptions = []
     titleBar.sizingOptions = []
     titleBar.safeAreaRegions = []
@@ -210,7 +213,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       split.view.trailingAnchor.constraint(equalTo: root.trailingAnchor),
     ])
 
-    window.title = "anyOne"
+    window.title = instance.title("anyOne")
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
     window.appearance = NSAppearance(named: .darkAqua)
@@ -223,6 +226,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.toggleProject = { [weak self] id in self?.toggleProject(id) }
     sidebarHost.rootView.addProject = { [weak self] in self?.addProject(nil) }
     sidebarHost.rootView.newSession = { [weak self] id in self?.projectPlus(id) }
+    sidebarHost.rootView.newTerminal = { [weak self] id in self?.newTerminal(in: id) }
     sidebarHost.rootView.removeProject = { [weak self] id in self?.removeProject(id) }
     sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
     sidebarHost.rootView.renameSession = { [weak self] id in self?.renameSession(id) }
@@ -241,7 +245,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
       self, selector: #selector(sidebarResized),
       name: NSSplitView.didResizeSubviewsNotification, object: split.splitView)
     sidebarCollapseObservation = sidebar.observe(\.isCollapsed) { [weak self] _, _ in
-      MainActor.assumeIsolated { self?.updateTimeRefresh() }
+      MainActor.assumeIsolated {
+        self?.updateSubcallObservation()
+        self?.updateTimeRefresh()
+      }
     }
     update(WelcomeState())
   }
@@ -291,6 +298,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     return UISnapshot.png(for: view)
   }
 
+  func snapshotSidebarPNG(width: CGFloat, contrast: ColorSchemeContrast? = nil) -> Data? {
+    sidebarHost.rootView.previewContrast = contrast
+    sidebarPreferences.width = width
+    restoreSidebarWidth()
+    window.contentView?.layoutSubtreeIfNeeded()
+    return UISnapshot.png(for: sidebarHost.view)
+  }
+
   func showSnapshot(
     _ snapshot: WorkspaceSnapshot, selected: UUID?, collapsed: Set<Int64>, now: Date,
     expandedSubcalls: Set<UUID> = [], preview: NSView?
@@ -326,7 +341,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func setSidebarPreferences(_ preferences: SidebarPreferences, persist: Bool) {
     sidebarPreferences = preferences
-    savesSidebar = persist
+    savesSidebar = persist && window.instance == .standard
     restoreSidebarWidth()
     updateSidebar()
   }
@@ -382,6 +397,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminal?.bind(to: nil)
     }
     updateWorkspacePresentation()
+    sidebarState.observeSubcalls(in: snapshot, after: previous)
     if let history = historyPopover,
       previous?.historyRevision != snapshot.historyRevision
         || previous?.projects.map(\.name) != snapshot.projects.map(\.name)
@@ -406,9 +422,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateTimeRefresh()
   }
 
-  static func daemonRestartAlert(aliveSessions: Int) -> NSAlert {
+  static func daemonRestartAlert(
+    aliveSessions: Int, instance: WorkspaceInstance = .standard
+  ) -> NSAlert {
     let alert = NSAlert()
-    alert.messageText = "更新守护进程？"
+    alert.messageText = instance.title("更新守护进程？")
     alert.informativeText = "将结束 \(aliveSessions) 个运行中的会话（Agent 进程会退出）。点开会话时会按原对话恢复。"
     alert.alertStyle = .warning
     let cancel = alert.addButton(withTitle: "取消")
@@ -424,7 +442,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
       !sidebarState.daemonRestartRequested, let workspace, window.attachedSheet == nil
     else { return }
 
-    let alert = Self.daemonRestartAlert(aliveSessions: snapshot.daemonAliveSessions)
+    let alert = Self.daemonRestartAlert(
+      aliveSessions: snapshot.daemonAliveSessions, instance: window.instance)
     alert.beginSheetModal(for: window) { [weak self] response in
       guard let self, response == .alertSecondButtonReturn else { return }
       self.sidebarState.daemonRestartRequested = true
@@ -585,7 +604,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       prompt.isHidden = hidePrompt
     }
     let prompt =
-      snapshotValue?.sessions.isEmpty == true ? "从项目右侧的 + 新建会话" : "选择一个会话"
+      snapshotValue?.sessions.isEmpty == true ? "⌘T 新建终端，或点项目右侧的 + 选择预设" : "选择一个会话"
     if sessionPrompt.stringValue != prompt { sessionPrompt.stringValue = prompt }
     updateSessionBanner()
     updateSidebar()
@@ -624,7 +643,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  func updateSubcallObservation() {
+    guard NSApp?.isActive == true, window.isKeyWindow, isWindowVisible, !sidebar.isCollapsed,
+      let selected = selectedSession, !sidebarPreferences.collapsed.contains(selected.projectID)
+    else {
+      sidebarState.watchSubcalls(of: nil)
+      return
+    }
+    sidebarState.watchSubcalls(of: selected)
+  }
+
   private func updateSidebar() {
+    updateSubcallObservation()
     let updated = WorkspaceSidebarContent(
       snapshot: snapshotValue, collapsed: sidebarPreferences.collapsed, selected: selection)
     if sidebarState.content != updated {
@@ -673,6 +703,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if savesSidebar { SidebarPreferences.save(width: width) }
   }
 
+  func windowDidBecomeKey(_ notification: Notification) { updateSubcallObservation() }
+  func windowDidResignKey(_ notification: Notification) { sidebarState.watchSubcalls(of: nil) }
   func windowDidChangeOcclusionState(_ notification: Notification) { updateWindowVisibility() }
   func windowDidMiniaturize(_ notification: Notification) { updateWindowVisibility() }
   func windowDidDeminiaturize(_ notification: Notification) { updateWindowVisibility() }
@@ -687,6 +719,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func updateWindowVisibility() {
     setWindowVisibility(isWindowVisible)
+    updateSubcallObservation()
     updateTimeRefresh()
   }
 

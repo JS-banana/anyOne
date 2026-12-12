@@ -69,6 +69,8 @@ pub enum AnyoneStatus {
     AnyoneDaemonChanged = 27,
     AnyoneDaemonExecutableUnavailable = 28,
     AnyoneDaemonAdoptionPending = 29,
+    AnyoneHomeConflict = 30,
+    AnyoneMissingTerminalProfile = 31,
 }
 
 impl From<io::Error> for AnyoneStatus {
@@ -558,6 +560,21 @@ pub struct AnyoneWorkspaceEvent {
     pub subcall_timeline: *const AnyoneSubcallTimeline,
 }
 
+/// True for an explicit, nonempty ANYONE_HOME. No file or process queries.
+#[unsafe(no_mangle)]
+pub extern "C" fn anyone_uses_custom_home() -> bool {
+    boundary(true, || crate::env::custom_home().is_some())
+}
+
+/// After AnyoneAlreadyRunning, check a candidate's open files against the
+/// instance lock. Blocking; call on a background thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn anyone_has_open_app_lock(pid: i32) -> bool {
+    boundary(false, || {
+        crate::env::home().is_ok_and(|home| state::has_open_app_lock(&home, pid))
+    })
+}
+
 /// Opens a workspace and takes the single-instance lock. Blocking; do not
 /// call on main. From a workspace callback returns AnyoneWouldBlock.
 /// Empty home follows ANYONE_HOME/~/.anyone.
@@ -785,6 +802,28 @@ pub unsafe extern "C" fn anyone_workspace_create_session(
     unsafe {
         workspace::submit(ws, request, |ws| {
             ws.queue_session(project_id, workspace::path(cwd)?, profile_id)
+        })
+    }
+}
+
+/// Queues a new session with the current default shell profile only.
+/// Empty cwd uses the project's root. Without a default shell, reports
+/// AnyoneMissingTerminalProfile unless the user explicitly requested a rebuild.
+///
+/// # Safety
+/// Pass a live workspace or NULL, writable request output and a readable cwd.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_create_terminal(
+    ws: *const AnyoneWorkspace,
+    project_id: i64,
+    cwd: AnyoneText,
+    rebuild_if_missing: bool,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle, request output and text for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.queue_terminal(project_id, workspace::path(cwd)?, rebuild_if_missing)
         })
     }
 }

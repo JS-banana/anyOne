@@ -234,6 +234,137 @@ struct WorkspaceSubcallWindowTests {
     #expect(main.window.firstResponder === (drawerFocused ? terminal : other))
   }
 
+  @Test func onlyANewLiveCallInTheContinuouslyFocusedAttachmentExpandsItsParent() {
+    let (snapshot, call) = fixture(activeCore: 5)
+    let parent = snapshot.sessions[0]
+    var empty = snapshot
+    empty.subcallsBySession = [:]
+    let before = call.startedAt.addingTimeInterval(-1)
+    let after = call.startedAt.addingTimeInterval(1)
+    let state = SidebarState()
+    state.viewedSubcallID = 73
+    state.watchSubcalls(of: parent, now: before)
+    state.observeSubcalls(in: empty, after: nil)
+    state.watchSubcalls(of: parent, now: after)
+    state.observeSubcalls(in: snapshot, after: empty)
+    #expect(state.expandedSubcalls == [parent.id])
+    #expect(state.viewedSubcallID == 73)
+    #expect(state.focusRequest == 0)
+    state.expandedSubcalls.remove(parent.id)
+    state.observeSubcalls(in: snapshot, after: snapshot)
+    #expect(state.expandedSubcalls.isEmpty)
+
+    var more = snapshot
+    let second = WorkspaceSnapshot.Subcall(
+      id: 2, session: parent.id, pid: 99, agentKind: "pi", model: nil, effort: nil, cwd: "/tmp",
+      startedAt: after, endedAt: nil, cpuNS: 0, stdinKind: 0, stdoutPath: nil, stderrPath: nil,
+      resultPath: nil, warning: 0, warningLine: nil)
+    more.subcallsBySession[parent.id]?.append(second)
+    state.observeSubcalls(in: more, after: snapshot)
+    #expect(state.expandedSubcalls == [parent.id])
+    state.observeSubcalls(in: empty, after: more)
+    #expect(state.expandedSubcalls.isEmpty)
+  }
+
+  @Test func visibilityChangesBetweenScansStartANewObservationInterval() {
+    let (snapshot, call) = fixture(activeCore: 8)
+    let parent = snapshot.sessions[0]
+    var empty = snapshot
+    empty.subcallsBySession = [:]
+    let before = call.startedAt.addingTimeInterval(-1)
+    let after = call.startedAt.addingTimeInterval(1)
+    let state = SidebarState()
+    state.watchSubcalls(of: parent, now: before)
+    state.observeSubcalls(in: snapshot, after: nil)
+    #expect(state.expandedSubcalls.isEmpty)
+
+    // Hide and reveal the sidebar (or switch away and back) before the
+    // first scan containing a process that started while hidden.
+    for other in [nil, snapshot.sessions[1]] {
+      state.watchSubcalls(of: other, now: before)
+      state.watchSubcalls(of: parent, now: after)
+      state.observeSubcalls(in: snapshot, after: empty)
+      #expect(state.expandedSubcalls.isEmpty)
+    }
+
+    // No snapshot is needed between becoming visible and a new call.
+    state.watchSubcalls(of: nil, now: before)
+    state.observeSubcalls(in: empty, after: empty)
+    state.watchSubcalls(of: parent, now: before)
+    state.observeSubcalls(in: snapshot, after: empty)
+    #expect(state.expandedSubcalls == [parent.id])
+  }
+
+  @Test func anEndedCallOrAnInactiveWindowNeverExpands() {
+    let (active, call) = fixture(activeCore: 7)
+    let parent = active.sessions[0]
+    var empty = active
+    empty.subcallsBySession = [:]
+    let state = SidebarState()
+    state.watchSubcalls(of: parent, now: call.startedAt.addingTimeInterval(-1))
+    var ended = empty
+    ended.subcallsBySession[call.session] = [
+      .init(
+        id: 12, session: call.session, pid: 7, agentKind: "pi", model: nil, effort: nil,
+        cwd: "/tmp", startedAt: call.startedAt, endedAt: call.startedAt, cpuNS: 0, stdinKind: 0,
+        stdoutPath: nil, stderrPath: nil, resultPath: nil, warning: 0, warningLine: nil)
+    ]
+    state.observeSubcalls(in: ended, after: empty)
+    #expect(state.expandedSubcalls.isEmpty)
+    let background = WorkspaceSnapshot(
+      projects: active.projects, profiles: active.profiles, sessions: active.sessions,
+      runningCount: 0, preventSleep: false, focused: parent.id, appActive: false,
+      environmentRefresh: nil, subcallsBySession: active.subcallsBySession)
+    state.observeSubcalls(in: background, after: ended)
+    #expect(state.expandedSubcalls.isEmpty)
+    state.observeSubcalls(in: active, after: background)
+    #expect(state.expandedSubcalls.isEmpty)
+  }
+
+  @Test func concurrentCallsKeepTheirIdentityWithoutDisclosingLogTextInTheSidebar() {
+    let (original, first) = fixture(agent: "codex")
+    var snapshot = original
+    let other = WorkspaceSnapshot.Subcall(
+      id: 2, session: first.session, pid: 47, agentKind: first.agentKind,
+      model: first.model, effort: first.effort, cwd: first.cwd, startedAt: first.startedAt,
+      endedAt: nil, cpuNS: 0, stdinKind: 0, stdoutPath: nil, stderrPath: nil, resultPath: nil,
+      warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit · PRIVATE")
+    snapshot.subcallsBySession[first.session]?.append(other)
+    let sidebar = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [1])
+    let row = sidebar.groups[0].sessions[0]
+    #expect(row.callName(first) == "codex · PID 42")
+    #expect(row.callName(other) == "codex · PID 47")
+    #expect(sidebar.groups[0].alerts == ["原会话 · codex · PID 47 · 运行中 · 日志告警"])
+    let details = row.callDetails(other, now: Date()).joined()
+    #expect(details.contains("PID 47") && details.contains("日志出现错误关键字"))
+    #expect(!details.contains("PRIVATE"))
+  }
+
+  @Test func collapsedProjectsKeepAlertAttributionAndOverflowOutsideSessionNumbering() {
+    let (snapshot, call) = fixture()
+    var sessions = snapshot.sessions
+    sessions[0].extraRunningSubcalls = 2
+    let warning = WorkspaceSnapshot.Subcall(
+      id: 3, session: call.session, pid: 99, agentKind: "pi", model: nil, effort: nil, cwd: "/tmp",
+      startedAt: call.startedAt, endedAt: call.startedAt, cpuNS: 0, stdinKind: 0, stdoutPath: nil,
+      stderrPath: nil, resultPath: nil, warning: AnyoneSubcallWarningLog.rawValue,
+      warningLine: "usage limit")
+    let mixed = WorkspaceSnapshot(
+      projects: snapshot.projects, profiles: [], sessions: sessions, runningCount: 0,
+      preventSleep: false, focused: call.session, appActive: false, environmentRefresh: nil,
+      subcallsBySession: [call.session: [call, warning]])
+    let visible = WorkspaceSidebarContent(snapshot: mixed, selected: call.session)
+    #expect(visible.visibleSessions == sessions.map(\.id))
+    #expect(WorkspacePresentation.numberedSession(2, in: visible.visibleSessions) == sessions[1].id)
+    #expect(visible.sessionCount == 2 && visible.runningCount == 0)
+    #expect(visible.groups[0].sessions[0].endedSubcalls == 1)
+    let hidden = WorkspaceSidebarContent(snapshot: mixed, collapsed: [1], selected: call.session)
+    #expect(hidden.runningSubcalls == 3 && hidden.groups[0].runningSubcalls == 3)
+    #expect(hidden.groups[0].alerts == ["原会话 · pi · 已结束 · 日志告警"])
+    #expect(hidden.groups[0].warning == .log)
+    #expect(hidden.visibleSessions.isEmpty && !hidden.hasVisibleRunningSubcalls)
+  }
+
   @Test func sidebarClocksRunIndependentlyAndRefreshWhenVisibleAgain() throws {
     let (snapshot, _) = fixture()
     var withoutCalls = snapshot
@@ -302,15 +433,15 @@ struct WorkspaceSubcallWindowTests {
     return view.subviews.lazy.compactMap { subcallDrawer(in: $0) }.first
   }
 
-  private func fixture(agent: String = "claude", stdoutPath: String? = nil) -> (
-    WorkspaceSnapshot, WorkspaceSnapshot.Subcall
-  ) {
+  private func fixture(
+    agent: String = "claude", stdoutPath: String? = nil, activeCore: UInt64? = nil
+  ) -> (WorkspaceSnapshot, WorkspaceSnapshot.Subcall) {
     let now = Date()
     let sessions = ["原会话", "目标会话"].map { title in
       WorkspaceSnapshot.Session(
         id: UUID(), projectID: 1, cwd: "/tmp", agentKind: "shell", profileID: nil,
         model: nil, effort: nil, optionAsAlt: 0, title: title, lifecycle: AnyoneReady.rawValue,
-        unread: false, coreID: nil, exitCode: nil, exitSignal: nil, lastError: nil,
+        unread: false, coreID: activeCore, exitCode: nil, exitSignal: nil, lastError: nil,
         visible: false, displaced: false, createdAt: now, lastActiveAt: now)
     }
     let parent = sessions[0].id
@@ -322,7 +453,7 @@ struct WorkspaceSubcallWindowTests {
     return (
       WorkspaceSnapshot(
         projects: [.init(id: 1, name: "样例", root: "/tmp")], profiles: [], sessions: sessions,
-        runningCount: 0, preventSleep: false, focused: parent, appActive: false,
+        runningCount: 0, preventSleep: false, focused: parent, appActive: activeCore != nil,
         environmentRefresh: nil, subcallsBySession: [parent: [call]]),
       call
     )
