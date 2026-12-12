@@ -263,6 +263,24 @@ struct WorkspaceTitleBarTests {
     #expect(limit.accessibilityLabel(showCountdown: false) == "5 小时用量 0%")
   }
 
+  @Test func effortIsOnlyRemovedFromTheModelWhenTheSameBadgeIsVisible() throws {
+    var source = session("agy")
+    source.usage = .init(observedModel: "Gemini 4 Neon (High)", observedEffort: "high")
+    let item = try #require(Content(session: source).session)
+    #expect(item.displayedModel(showEffort: true) == "Gemini 4 Neon")
+    #expect(item.effortBadge == "high")
+    #expect(item.displayedModel(showEffort: false) == "Gemini 4 Neon (High)")
+    source.usage.observedEffort = "xhigh"
+    #expect(
+      Content(session: source).session?.displayedModel(showEffort: true) == "Gemini 4 Neon (High)")
+    source.usage.observedModel = "gemini-4-neon-xhigh"
+    #expect(
+      Content(session: source).session?.displayedModel(showEffort: true) == "gemini-4-neon-xhigh")
+    #expect(Content(session: source).session?.effortBadge == nil)
+    source.usage.observedEffort = "high"
+    #expect(Content(session: source).session?.effortBadge == "high")
+  }
+
   @Test func viewThatFitsUsesFullCompactAndMinimalLayouts() throws {
     _ = NSApplication.shared
     let window = NSWindow(

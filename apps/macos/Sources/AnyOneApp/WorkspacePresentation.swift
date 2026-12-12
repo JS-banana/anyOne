@@ -6,9 +6,13 @@ struct WorkspaceSessionStatus: Equatable {
   let rgb: UInt32
   let hollow: Bool
   let running: Bool
+  let needsInput: Bool
 
   init(_ lifecycle: UInt32) {
     running = lifecycle == AnyoneRunning.rawValue
+    needsInput =
+      lifecycle == AnyoneWaitingPermission.rawValue
+      || lifecycle == AnyoneWaitingQuestion.rawValue || lifecycle == AnyoneWaitingAuth.rawValue
     let neutral: UInt32 = 0xa3b0c4
     let gray: UInt32 = 0x858c9c
     let orange: UInt32 = 0xf4ac65
@@ -316,6 +320,22 @@ struct WorkspaceSidebarContent: Equatable {
     }
   }
 
+  struct Activity: Equatable {
+    let waiting: [UUID]
+    let working: [UUID]
+    let selected: UUID?
+
+    var next: UUID? {
+      let targets = waiting.isEmpty ? working : waiting
+      return WorkspacePresentation.cycle(targets, from: selected, by: 1)
+    }
+
+    var label: String {
+      waiting.isEmpty ? "\(working.count) 运行中" : "\(waiting.count) 待处理"
+    }
+  }
+
+  let activity: Activity
   let groups: [Group]
   var runningSubcalls: Int { groups.reduce(0) { $0 + $1.runningSubcalls } }
   let selected: UUID?
@@ -333,22 +353,35 @@ struct WorkspaceSidebarContent: Equatable {
     daemonAliveSessionsValid = snapshot?.daemonAliveSessionsValid ?? false
     sessionCount = snapshot?.sessions.count ?? 0
     let rows = Dictionary(grouping: snapshot?.sessions ?? [], by: \.projectID)
+    var waiting: [UUID] = []
+    var working: [UUID] = []
     let defaults = Set((snapshot?.profiles ?? []).filter(\.isDefault).map(\.id))
     groups = (snapshot?.projects ?? []).map { project in
       Group(
         id: project.id, name: project.name, collapsed: collapsed.contains(project.id),
         git: project.git,
         sessions: (rows[project.id] ?? []).map { session in
-          Row(
+          let status = WorkspaceSessionStatus(session.lifecycle)
+          let calls = snapshot?.subcallsBySession[session.id] ?? []
+          if WorkspacePresentation.isLive(session), !session.displaced {
+            if status.needsInput { waiting.append(session.id) }
+            if status.running || session.extraRunningSubcalls > 0
+              || calls.contains(where: \.isRunning)
+            {
+              working.append(session.id)
+            }
+          }
+          return Row(
             id: session.id, title: WorkspacePresentation.title(session), agent: session.agentKind,
-            status: WorkspaceSessionStatus(session.lifecycle), unread: session.unread,
+            status: status, unread: session.unread,
             model: session.usage.observedModel ?? session.model,
             lastActive: session.lastActiveAt,
-            subcalls: snapshot?.subcallsBySession[session.id] ?? [],
+            subcalls: calls,
             extraRunningSubcalls: session.extraRunningSubcalls,
             isDefault: session.profileID.map(defaults.contains) == true)
         })
     }
+    activity = Activity(waiting: waiting, working: working, selected: selected)
   }
 
   var visibleSessions: [UUID] {

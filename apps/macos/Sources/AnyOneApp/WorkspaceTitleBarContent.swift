@@ -148,6 +148,25 @@ struct WorkspaceTitleBarContent: Equatable {
       self.segments = segments
     }
 
+    var effortBadge: String? {
+      // agy also reports raw model IDs that include the selected effort.
+      if agent == "agy", let effort,
+        model?.lowercased().hasSuffix("-" + effort.lowercased()) == true
+      {
+        return nil
+      }
+      return effort
+    }
+
+    func displayedModel(showEffort: Bool) -> String? {
+      guard showEffort, let model, let effort else { return model }
+      let suffix = " (\(effort))"
+      guard model.count > suffix.count,
+        model.suffix(suffix.count).caseInsensitiveCompare(suffix) == .orderedSame
+      else { return model }
+      return String(model.dropLast(suffix.count))
+    }
+
     func segments(for detail: Detail) -> [Segment] {
       switch detail {
       case .full: return segments

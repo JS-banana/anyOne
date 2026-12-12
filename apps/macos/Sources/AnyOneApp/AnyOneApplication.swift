@@ -132,12 +132,6 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
-    if mainWindow != nil {
-      Task {
-        let version = await onUtility { Core.version() }
-        mainWindow?.setVersion(version)
-      }
-    }
     switch mode {
     case .fixture(let fixture):
       Task {

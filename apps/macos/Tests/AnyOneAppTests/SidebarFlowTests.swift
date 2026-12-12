@@ -22,6 +22,19 @@ struct SidebarFlowTests {
     #expect(!state.showsFlow(reduceMotion: false))
   }
 
+  @Test func activityWaveIsPassiveAndStopsWhenHiddenOrWaiting() throws {
+    _ = NSApplication.shared
+    let view = SidebarSignalView(frame: NSRect(x: 0, y: 0, width: 42, height: 16))
+    let light = try #require(view.layer?.sublayers?.last as? CAShapeLayer)
+    #expect(view.hitTest(.zero) == nil)
+    view.update(working: true, waiting: true, animate: true)
+    #expect(light.animation(forKey: "flow")?.duration == SidebarFlowView.period)
+    view.update(working: true, waiting: false, animate: false)
+    #expect(light.isHidden && light.animationKeys()?.isEmpty != false)
+    view.update(working: false, waiting: true, animate: true)
+    #expect(light.isHidden && light.animationKeys()?.isEmpty != false)
+  }
+
   @Test func highlightsMoveTowardsTheRowAndStopWithTheLastJob() throws {
     _ = NSApplication.shared
     let view = SidebarFlowView(frame: NSRect(x: 0, y: 0, width: 23, height: 300))
@@ -69,12 +82,17 @@ struct SidebarFlowTests {
     let id = UUID()
     state.content = .init(selected: id)
     let selection = try #require(state.sessionSelectedAt)
+    #expect(state.revealRequest == 1)
     state.viewedSubcallID = 3
     let call = try #require(state.callSelectedAt)
     state.content = .init(collapsed: [1], selected: id)
     state.viewedSubcallID = 3
     #expect(state.sessionSelectedAt == selection)
     #expect(state.callSelectedAt == call)
+    #expect(state.revealRequest == 1)
+    state.revealSelection()
+    #expect(state.revealRequest == 2)
+    #expect(state.focusRequest == 0)
     state.viewedSubcallID = nil
     #expect(state.callSelectedAt == nil)
     #expect(state.sessionSelectedAt == selection)

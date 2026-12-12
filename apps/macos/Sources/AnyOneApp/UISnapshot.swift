@@ -31,14 +31,14 @@ struct UISnapshot: Sendable {
   }
 
   @MainActor func render() async throws {
-    let (version, terminal, telemetryTerminal) = await onUtility {
+    let (terminal, telemetryTerminal) = await onUtility {
       let image = try? TerminalFixture.image(
         Self.terminalBytes(heading: "Gemini 4 Neon (XHigh)"),
         grid: TerminalGrid(cols: 132, rows: 48), scale: Self.scale)
       let telemetryImage = try? TerminalFixture.image(
         Self.terminalBytes(heading: "anyOne"), grid: TerminalGrid(cols: 132, rows: 48),
         scale: Self.scale)
-      return (Core.version(), image, telemetryImage)
+      return (image, telemetryImage)
     }
     guard let terminal, let telemetryTerminal else { throw Failure.terminal }
     let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -51,7 +51,6 @@ struct UISnapshot: Sendable {
       environmentRefresh: nil)
 
     let main = MainWindow(size: size)
-    main.setVersion(version)
     var outdated = populated
     outdated.daemonOutdated = true
     outdated.daemonAliveSessions = 8
@@ -62,7 +61,6 @@ struct UISnapshot: Sendable {
       preview: SnapshotTerminal(image: terminal))
 
     let expanded = MainWindow(size: size)
-    expanded.setVersion(version)
     expanded.showSnapshot(
       populated, selected: focused, collapsed: [3], now: now, expandedSubcalls: [focused],
       preview: SnapshotTerminal(image: terminal))
@@ -72,20 +70,17 @@ struct UISnapshot: Sendable {
     let mixed = MainWindow(size: size)
     let mixedExample = Self.example(at: now, mixed: true)
     guard let mixedSession = mixedExample.focused else { throw Failure.window }
-    mixed.setVersion(version)
     mixed.showSnapshot(
       mixedExample, selected: mixedSession, collapsed: [3], now: now,
       expandedSubcalls: [mixedSession],
       preview: SnapshotTerminal(image: terminal))
 
     let recovery = MainWindow(size: size)
-    recovery.setVersion(version)
     recovery.showSnapshot(
       populated, selected: populated.sessions.first { $0.recoveryConfirmation }?.id,
       collapsed: [3], now: now, preview: nil)
 
     let welcome = MainWindow(size: size)
-    welcome.setVersion(version)
     welcome.showSnapshot(empty, selected: nil, collapsed: [], now: now, preview: nil)
     var welcomeState = WelcomeState()
     welcomeState.read(
@@ -99,7 +94,6 @@ struct UISnapshot: Sendable {
         ]))
     welcome.update(welcomeState)
     let compact = MainWindow(size: NSSize(width: 720, height: 440))
-    compact.setVersion(version)
     compact.showSnapshot(empty, selected: nil, collapsed: [], now: now, preview: nil)
     compact.setSidebarPreferences(SidebarPreferences(width: 420), persist: false)
     compact.update(welcomeState)
@@ -164,7 +158,7 @@ struct UISnapshot: Sendable {
     main.updateSystemMetrics(Self.exampleSystem)
     let history = Self.exampleHistory(at: now)
     guard let historyPNG = main.snapshotHistoryPNG(history, now: now) else { throw Failure.window }
-    let sidebars = try sidebarPNGs(at: now, version: version)
+    let sidebars = try sidebarPNGs(at: now)
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let quotas = try quotaPNG(at: now)
     let launch = try pickerPNG(kind: "codex")
@@ -235,9 +229,8 @@ struct UISnapshot: Sendable {
     if !written { throw Failure.write }
   }
 
-  @MainActor private func sidebarPNGs(at now: Date, version: String) throws -> [(String, Data)] {
+  @MainActor private func sidebarPNGs(at now: Date) throws -> [(String, Data)] {
     let window = MainWindow(size: NSSize(width: 1100, height: 910))
-    window.setVersion(version)
     let sample = Self.example(at: now, mixed: true, longNames: true)
     guard let parent = sample.focused else { throw Failure.window }
     window.showSnapshot(
@@ -351,6 +344,7 @@ struct UISnapshot: Sendable {
       ("telemetry-codex", full, sample, "codex", false),
       ("telemetry-expired", full, expired, "claude", false),
       ("telemetry-terminal", full, sample, "shell", false),
+      ("telemetry-agy", full, sample, "agy", false),
       ("telemetry-narrow", narrow, sample, "claude", true),
       ("telemetry-long", long, longNames, "claude", true),
     ].map { suffix, window, snapshot, kind, installPreview in
@@ -486,6 +480,8 @@ struct UISnapshot: Sendable {
           input: 123_000, cacheRead: 612_000, cacheWrite: 57_000, output: 37_000,
           reasoning: 14_000, context: 123_000),
         outputTokensPerSecond: 94.4, quotaAccountID: 1, costUSD: 0.53)
+      sessions[1].usage = .init(
+        observedModel: "Gemini 4 Neon (High)", observedEffort: "high")
       sessions[2].usage = .init(
         observedModel: "gpt-6.2-sol",
         tokens: .init(input: 821, cacheRead: 6480, output: 899, reasoning: 200, context: 7301),
