@@ -34,49 +34,37 @@ struct GitLineCounts: View {
 }
 
 struct WorkspaceGitSummaryRow: View {
-  static let height: CGFloat = 28
+  static let height: CGFloat = 25
   let summary: WorkspaceGitSummary
   let showsShortcut: Bool
   let open: () -> Void
 
   var body: some View {
     Button(action: open) {
-      HStack(spacing: 6) {
-        Text("Files & Diff")
+      HStack(spacing: 5) {
+        Image(systemName: "square.stack.3d.up")
+          .font(.system(size: 10, weight: .medium))
+        Text("\(summary.changedFiles) 个文件")
           .lineLimit(1)
-        Spacer(minLength: 3)
-        if summary.changedFiles == 0 {
-          Text("没有改动")
-        } else {
-          GitLineCounts(added: summary.added, removed: summary.removed)
-          Text(summary.changedFiles, format: .number.grouping(.never))
-            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-            .foregroundStyle(Color(red: 0.97, green: 0.86, blue: 0.66))
-            .padding(.horizontal, 4)
-            .padding(.vertical, 2)
-            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
-            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.white.opacity(0.24)))
+        Spacer(minLength: 2)
+        if summary.added > 0 {
+          Text(verbatim: "+\(summary.added)").foregroundStyle(GitLineCounts.addedColor)
         }
-        if showsShortcut {
-          Text("⌘O")
-            .font(.system(size: 10, design: .monospaced))
-            .fixedSize()
-            .padding(.horizontal, 4)
-            .padding(.vertical, 2)
-            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.white.opacity(0.13)))
-            .accessibilityHidden(true)
+        if summary.removed > 0 {
+          Text(verbatim: "−\(summary.removed)").foregroundStyle(GitLineCounts.removedColor)
         }
       }
-      .font(.system(size: 11))
+      .font(.system(size: 11, weight: .medium).monospacedDigit())
       .foregroundStyle(.secondary)
-      .padding(.horizontal, 10)
+      .padding(.leading, 33)
+      .padding(.trailing, 12)
       .frame(height: Self.height)
       .contentShape(Rectangle())
-      .background(.white.opacity(summary.changedFiles == 0 ? 0.02 : 0.045))
     }
-    .buttonStyle(.plain)
-    .accessibilityLabel("Files & Diff")
+    .buttonStyle(SidebarRowStyle(radius: 5))
+    .accessibilityLabel("查看改动")
     .accessibilityValue(summary.accessibilityValue)
+    .help(summary.accessibilityValue + (showsShortcut ? "（⌘O）" : ""))
   }
 }
 
@@ -142,7 +130,7 @@ struct WorkspaceChangesView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack {
-        Text("Files & Diff").font(.system(size: 13, weight: .semibold))
+        Text("文件改动").font(.system(size: 13, weight: .semibold))
         Text(state.name)
           .font(.system(size: 11))
           .foregroundStyle(.secondary)

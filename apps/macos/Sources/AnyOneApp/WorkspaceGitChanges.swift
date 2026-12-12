@@ -9,6 +9,7 @@ struct WorkspaceGitSummary: Equatable, Sendable {
   var removed: UInt64 = 0
 
   var isReady: Bool { state == AnyoneGitReady.rawValue }
+  var showsChanges: Bool { isReady && changedFiles > 0 }
   var accessibilityValue: String {
     "\(changedFiles) 个文件改动，增加 \(added) 行，删除 \(removed) 行"
   }

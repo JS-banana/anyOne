@@ -79,18 +79,19 @@ private struct FlowRail: ViewModifier {
   let kind: SidebarTrack.Kind
   let visible: Bool
   let selectedAt: CFTimeInterval?
+  let origin: CGPoint
 
   func body(content: Content) -> some View {
     content.overlayPreferenceValue(FlowTargets.self) { targets in
       if visible && !targets.isEmpty {
         GeometryReader { proxy in
-          let positions = targets.map { proxy[$0.bounds].midY }
+          let positions = targets.map { proxy[$0.bounds].midY - origin.y }
           let running = zip(positions, targets).compactMap { $1.running ? $0 : nil }
           let selected = zip(positions, targets).first { !$1.running }?.0
           let sweep = selected.flatMap { y in selectedAt.map { SidebarSweep(y: y, start: $0) } }
           FlowOverlay(positions: running, selected: sweep)
-            .frame(width: kind.width + 5, height: proxy.size.height)
-            .offset(x: kind.inset - 4)
+            .frame(width: kind.width + 5, height: max(0, proxy.size.height - origin.y))
+            .offset(x: origin.x + kind.inset - 4, y: origin.y)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -106,9 +107,10 @@ extension View {
     modifier(FlowDestination(running: running, selected: selected))
   }
 
-  func flowRail(_ kind: SidebarTrack.Kind, visible: Bool, selectedAt: CFTimeInterval?) -> some View
-  {
-    modifier(FlowRail(kind: kind, visible: visible, selectedAt: selectedAt))
+  func flowRail(
+    _ kind: SidebarTrack.Kind, visible: Bool, selectedAt: CFTimeInterval?, origin: CGPoint = .zero
+  ) -> some View {
+    modifier(FlowRail(kind: kind, visible: visible, selectedAt: selectedAt, origin: origin))
   }
 }
 
@@ -137,6 +139,7 @@ private struct FlowOverlay: NSViewRepresentable {
 /// Core Animation advances the light without a display link or a SwiftUI clock.
 @MainActor
 final class SidebarFlowView: NSView {
+  static let period: CFTimeInterval = 1.8
   private var running: [CGFloat] = []
   private var selected: SidebarSweep?
   private let pulse = CALayer()
@@ -197,7 +200,7 @@ final class SidebarFlowView: NSView {
     }
     host.frame = CGRect(x: 0, y: 0, width: bounds.width, height: track.height)
     let pitch: CGFloat = repeating ? 88 : bottom + bounds.width + 40
-    let duration = repeating ? 1.8 : SidebarSweep.duration
+    let duration = repeating ? Self.period : SidebarSweep.duration
     let now = CACurrentMediaTime()
     let start = selectionStart ?? (now - now.truncatingRemainder(dividingBy: duration))
 

@@ -12,6 +12,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var sidebar: NSSplitViewItem { split.splitViewItems[0] }
   private var sidebarPreferences = SidebarPreferences()
   private var restoringSidebar = false
+  private var sidebarTarget: Bool?
   private var sidebarCollapseObservation: NSKeyValueObservation?
   private(set) var snapshotValue: WorkspaceSnapshot?
   private(set) var selection: UUID?
@@ -197,6 +198,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.newTerminal = { [weak self] id in self?.newTerminal(in: id) }
     sidebarHost.rootView.removeProject = { [weak self] id in self?.removeProject(id) }
     sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
+    sidebarHost.rootView.jumpToActivity = { [weak self] in self?.jumpToActivity() }
     sidebarHost.rootView.renameSession = { [weak self] id in self?.renameSession(id) }
     sidebarHost.rootView.closeSession = { [weak self] id in self?.closeSession(id) }
     sidebarHost.rootView.openSubcall = { [weak self] call in self?.openSubcall(call) }
@@ -298,10 +300,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
       drawer.receive(
         .init(id: call.id, stream: stream, reset: false, text: "", stopReason: .fileReplaced))
     }
-  }
-
-  func setVersion(_ version: String) {
-    if sidebarState.version != version { sidebarState.version = version }
   }
 
   func setSidebarPreferences(_ preferences: SidebarPreferences, persist: Bool) {
@@ -646,9 +644,50 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateSidebar()
   }
 
+  func jumpToActivity() {
+    guard let target = sidebarState.content.activity.next,
+      let session = snapshotValue?.sessions.first(where: { $0.id == target }),
+      WorkspacePresentation.isLive(session), !session.displaced
+    else { return }
+    revealProject(session.projectID)
+    selectSession(target)
+  }
+
   @objc func toggleSidebar(_ sender: Any?) {
+    if let target = sidebarTarget {
+      sidebarTarget = !target
+      return
+    }
+    let target = !sidebar.isCollapsed
     restoringSidebar = true
-    sidebar.isCollapsed.toggle()
+    guard isWindowVisible, !window.inLiveResize,
+      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    else {
+      sidebar.isCollapsed = target
+      finishSidebarTransition()
+      return
+    }
+
+    sidebarTarget = target
+    NSAnimationContext.runAnimationGroup { context in
+      context.duration = 0.23
+      context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.74, 0.27, 1)
+      sidebar.animator().isCollapsed = target
+    } completionHandler: { [weak self] in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        let requested = self.sidebarTarget
+        self.sidebarTarget = nil
+        if requested != target && self.sidebar.isCollapsed == target {
+          self.toggleSidebar(nil)
+        } else {
+          self.finishSidebarTransition()
+        }
+      }
+    }
+  }
+
+  private func finishSidebarTransition() {
     if !sidebar.isCollapsed {
       restoreSidebarWidth()
       sidebarState.focusRequest &+= 1
@@ -664,7 +703,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   @objc private func sidebarResized() {
-    guard !restoringSidebar, !sidebar.isCollapsed, window.isVisible else { return }
+    guard !restoringSidebar, sidebarTarget == nil, !sidebar.isCollapsed, window.isVisible else {
+      return
+    }
     let width = sidebarHost.view.frame.width
     guard (240...420).contains(width), width != sidebarPreferences.width else { return }
     sidebarPreferences.width = width

@@ -99,6 +99,15 @@ struct WorkspaceChangesTests {
     #expect(main.selectedGitProject == nil)
   }
 
+  @Test func summaryNeedsAnActualChangeAndDoesNotRequireLineCounts() {
+    var summary = WorkspaceGitSummary(state: AnyoneGitReady.rawValue, branch: "main")
+    #expect(!summary.showsChanges)
+    summary.changedFiles = 1
+    #expect(summary.showsChanges)
+    summary.state = AnyoneGitUnknown.rawValue
+    #expect(!summary.showsChanges)
+  }
+
   @Test func lineCountsUseGreenForAddsAndRedForRemovals() throws {
     let added = try #require(NSColor(GitLineCounts.addedColor).usingColorSpace(.sRGB))
     let removed = try #require(NSColor(GitLineCounts.removedColor).usingColorSpace(.sRGB))

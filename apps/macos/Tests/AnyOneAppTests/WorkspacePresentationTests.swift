@@ -258,6 +258,33 @@ struct WorkspacePresentationTests {
     #expect(MainWindow.subdirectory(file, of: root) == nil)
   }
 
+  @MainActor @Test func activityPrioritizesWaitingSessionsWithoutWakingOtherWindows() {
+    _ = NSApplication.shared
+    let working = session(project: 1, lifecycle: AnyoneRunning.rawValue)
+    let first = session(project: 1, lifecycle: AnyoneWaitingPermission.rawValue)
+    let second = session(project: 2, lifecycle: AnyoneWaitingQuestion.rawValue)
+    let displaced = session(project: 1, lifecycle: AnyoneWaitingAuth.rawValue, displaced: true)
+    let sleeping = session(project: 2, lifecycle: AnyoneDormant.rawValue)
+    let snapshot = WorkspaceSnapshot(
+      projects: [1, 2].map { .init(id: $0, name: "项目 \($0)", root: "/tmp") },
+      profiles: [], sessions: [working, displaced, first, sleeping, second], runningCount: 1,
+      preventSleep: false, focused: working.id, appActive: true, environmentRefresh: nil)
+    let sidebar = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [2], selected: first.id)
+    #expect(sidebar.activity.working == [working.id])
+    #expect(sidebar.activity.waiting == [first.id, second.id])
+    #expect(sidebar.activity.label == "2 待处理")
+    #expect(sidebar.activity.next == second.id)
+    let main = MainWindow(size: NSSize(width: 800, height: 540))
+    defer { main.window.close() }
+    main.showSnapshot(snapshot, selected: first.id, collapsed: [2], now: Date(), preview: nil)
+    #expect(!main.visibleSessionIDs.contains(second.id))
+    main.jumpToActivity()
+    #expect(main.selection == second.id)
+    #expect(main.visibleSessionIDs == [working.id, displaced.id, first.id, sleeping.id, second.id])
+    main.jumpToActivity()
+    #expect(main.selection == first.id)
+  }
+
   private func session(
     project: Int64 = 1, kind: String = "claude", title: String? = nil,
     lifecycle: UInt32 = AnyoneReady.rawValue, exitCode: Int32? = nil, signal: Int32? = nil,

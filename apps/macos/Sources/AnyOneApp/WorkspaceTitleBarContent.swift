@@ -118,6 +118,15 @@ struct WorkspaceTitleBarContent: Equatable {
       self.segments = segments
     }
 
+    func displayedModel(showEffort: Bool) -> String? {
+      guard showEffort, let model, let effort else { return model }
+      let suffix = " (\(effort))"
+      guard model.count > suffix.count,
+        model.suffix(suffix.count).caseInsensitiveCompare(suffix) == .orderedSame
+      else { return model }
+      return String(model.dropLast(suffix.count))
+    }
+
     func segments(for detail: Detail) -> [Segment] {
       switch detail {
       case .full: segments

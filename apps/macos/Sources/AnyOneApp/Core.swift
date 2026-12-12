@@ -43,8 +43,6 @@ struct Selfcheck: Encodable, Equatable, Sendable {
 
 // All C-owned dynamic data is copied before free, on the calling thread.
 enum Core {
-  static func version() -> String { text(anyone_version()) }
-
   static func selfcheck() -> Selfcheck {
     let result = anyone_selfcheck()
     return Selfcheck(

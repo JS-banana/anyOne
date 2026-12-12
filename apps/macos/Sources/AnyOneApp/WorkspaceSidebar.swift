@@ -13,7 +13,6 @@ final class SidebarState {
   @ObservationIgnored private(set) var sessionSelectedAt: CFTimeInterval?
   // Finished calls have no clock. Their rail must observe selection directly.
   private(set) var callSelectedAt: CFTimeInterval?
-  var version = ""
   var now = Date()
   var subcallNow = Date()
   var canManage = false
@@ -124,6 +123,7 @@ struct WorkspaceSidebar: View {
   var newTerminal: (Int64) -> Void = { _ in }
   var removeProject: (Int64) -> Void = { _ in }
   var selectSession: (UUID) -> Void = { _ in }
+  var jumpToActivity: () -> Void = {}
   var renameSession: (UUID) -> Void = { _ in }
   var closeSession: (UUID) -> Void = { _ in }
   var openSubcall: (WorkspaceSnapshot.Subcall) -> Void = { _ in }
@@ -139,23 +139,41 @@ struct WorkspaceSidebar: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      SidebarMasthead(version: state.version)
-
       HStack(spacing: 7) {
-        Text("当前项目")
-          .font(.system(size: 12, weight: .semibold))
+        Text("项目")
+          .font(.system(size: 13, weight: .semibold))
           .accessibilityAddTraits(.isHeader)
-        Text("\(state.content.groups.count)")
-          .font(.system(size: 10, weight: .semibold, design: .rounded))
-          .monospacedDigit()
-          .padding(.horizontal, 5)
-          .frame(minWidth: 17, minHeight: 17)
-          .background(.white.opacity(0.075), in: Capsule())
-          .accessibilityLabel("\(state.content.groups.count) 个项目")
-        Spacer(minLength: 4)
-        Text("\(state.content.sessionCount) 会话")
-          .font(.system(size: 11, weight: .medium))
-          .monospacedDigit()
+        if !state.content.groups.isEmpty {
+          Text("\(state.content.groups.count)")
+            .font(.system(size: 12, weight: .medium).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("\(state.content.groups.count) 个项目")
+        }
+        Spacer(minLength: 2)
+        let activity = state.content.activity
+        if activity.next != nil {
+          Button(action: jumpToActivity) {
+            HStack(spacing: 6) {
+              SidebarSignal(
+                working: !activity.working.isEmpty, waiting: !activity.waiting.isEmpty,
+                animate: state.showsFlow(reduceMotion: reduceMotion)
+              )
+              .frame(width: 42, height: 16)
+              .allowsHitTesting(false)
+              .accessibilityHidden(true)
+              Text(activity.label)
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(activity.waiting.isEmpty ? SidebarAppearance.highlight : .orange)
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 26)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(SidebarRowStyle(radius: 7))
+          .help(activity.waiting.isEmpty ? "切换到下一个运行中的会话" : "切换到下一个需要处理的会话")
+          .accessibilityLabel(activity.label)
+          .accessibilityHint("按会话顺序切换，优先显示等待输入的会话")
+        }
         plus("添加项目", action: addProject)
           .disabled(!state.canManage)
           .focusable(interactions: .activate)
@@ -163,7 +181,7 @@ struct WorkspaceSidebar: View {
       }
       .foregroundStyle(.secondary)
       .padding(.horizontal, 14)
-      .padding(.bottom, 6)
+      .frame(height: 46)
 
       ScrollViewReader { scroll in
         ScrollView {
@@ -179,27 +197,32 @@ struct WorkspaceSidebar: View {
           if let id { scroll.scrollTo(id) }
         }
         .onChange(of: state.content.selected) { _, id in
-          if let id { scroll.scrollTo(id) }
+          if let id {
+            withAnimation(reduceMotion ? nil : SidebarAppearance.ease) { scroll.scrollTo(id) }
+          }
         }
       }
 
       Divider()
       HStack(spacing: 7) {
-        Circle()
-          .fill(state.content.runningCount > 0 ? Color.blue : Color.secondary)
-          .frame(width: 6, height: 6)
-          .accessibilityHidden(true)
-        let running = "\(state.content.runningCount) 运行中"
+        let total = state.content.sessionCount
+        let running = state.content.runningCount
         let calls = state.content.runningSubcalls
-        let counts = calls > 0 ? "\(running) · \(calls) 子调用" : running
-        ViewThatFits(in: .horizontal) {
-          Text(counts).fixedSize()
-          Text(running).fixedSize()
+        if total > 0 {
+          let summary = [
+            "\(total) 会话",
+            running > 0 ? "\(running) 运行中" : nil,
+            calls > 0 ? "\(calls) 子调用" : nil,
+          ].compactMap { $0 }.joined(separator: " · ")
+          ViewThatFits(in: .horizontal) {
+            Text(summary).fixedSize()
+            Text(running > 0 ? "\(running) 运行中" : "\(total) 会话").fixedSize()
+          }
+          .font(.system(size: 11).monospacedDigit())
+          .foregroundStyle(.secondary)
+          .accessibilityLabel(summary)
+          .help(summary)
         }
-        .font(.system(size: 11))
-        .foregroundStyle(.secondary)
-        .accessibilityLabel(counts)
-        .help(counts)
         Spacer()
         let updating = state.content.daemonUpdating || state.daemonRestartRequested
         if state.content.daemonOutdated || updating {
@@ -244,12 +267,13 @@ struct WorkspaceSidebar: View {
       VStack(spacing: 0) {
         HStack(spacing: 3) {
           Button {
-            toggleProject(group.id)
+            withAnimation(reduceMotion ? nil : SidebarAppearance.ease) { toggleProject(group.id) }
           } label: {
             HStack(spacing: 7) {
-              Image(systemName: group.collapsed ? "chevron.right" : "chevron.down")
-                .font(.system(size: 8, weight: .semibold))
-                .frame(width: 10)
+              Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .rotationEffect(.degrees(group.collapsed ? 0 : 90))
+                .frame(width: 13)
                 .foregroundStyle(.secondary)
               Image(systemName: "folder")
                 .font(.system(size: 12))
@@ -274,7 +298,7 @@ struct WorkspaceSidebar: View {
               }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 36)
+            .frame(height: SidebarAppearance.projectHeader)
             .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
@@ -299,10 +323,7 @@ struct WorkspaceSidebar: View {
             .help("新建会话（按住 ⌥ 选择工作目录）")
         }
         .padding(.horizontal, 10)
-        .background(accent.opacity(active ? 0.09 : 0.04))
-        .overlay(alignment: .leading) {
-          Capsule().fill(accent).frame(width: 3, height: 21).accessibilityHidden(true)
-        }
+        .background(accent.opacity(active ? 0.055 : 0.02))
         .contextMenu {
           Button("移除项目") { removeProject(group.id) }
         }
@@ -310,11 +331,23 @@ struct WorkspaceSidebar: View {
         if group.collapsed, group.runningSubcalls > 0 || group.warning != nil {
           collapsedActivity(group)
         }
-        if !group.collapsed, group.git.isReady {
+        if !group.collapsed, group.git.showsChanges {
           WorkspaceGitSummaryRow(
             summary: group.git,
             showsShortcut: active
           ) { openChanges(group.id) }
+          .transition(.opacity)
+        }
+      }
+      .overlay(alignment: .leading) {
+        if !group.collapsed, !group.sessions.isEmpty {
+          Rectangle()
+            .fill(SidebarAppearance.connector.opacity(contrast == .increased ? 1 : 0.64))
+            .frame(width: 1)
+            .padding(.leading, SidebarAppearance.trunkX)
+            .padding(.top, SidebarAppearance.trunkStart)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
       }
       .background {
@@ -344,19 +377,24 @@ struct WorkspaceSidebar: View {
             }
           }
         }
-        .flowRail(
-          .session, visible: state.showsFlow(reduceMotion: reduceMotion),
-          selectedAt: state.sessionSelectedAt
-        )
-        .padding(.horizontal, 5)
+        .padding(.horizontal, SidebarAppearance.sessionInset)
+        .transition(.opacity)
         .padding(.bottom, 5)
       }
     }
-    .background(.white.opacity(0.032))
+    .flowRail(
+      .session, visible: state.showsFlow(reduceMotion: reduceMotion),
+      selectedAt: state.sessionSelectedAt,
+      origin: CGPoint(x: SidebarAppearance.sessionInset, y: SidebarAppearance.trunkStart)
+    )
+    .animation(reduceMotion ? nil : SidebarAppearance.ease, value: group.git.showsChanges)
+    .background(.white.opacity(0.026))
     .clipShape(shape)
     .overlay(
       shape.strokeBorder(
-        active ? accent.opacity(0.53) : .white.opacity(contrast == .increased ? 0.34 : 0.11)
+        active
+          ? accent.opacity(contrast == .increased ? 0.8 : 0.28)
+          : .white.opacity(contrast == .increased ? 0.34 : 0.085)
       )
       .allowsHitTesting(false))
   }
@@ -400,6 +438,7 @@ struct WorkspaceSidebar: View {
         VStack(alignment: .leading, spacing: 4) {
           HStack(spacing: 5) {
             Text(row.title)
+              .truncationMode(row.agent == "shell" ? .middle : .tail)
               .help(row.title)
               .font(.system(size: 13, weight: row.unread ? .bold : selected ? .semibold : .regular))
               .lineLimit(1)
@@ -420,12 +459,6 @@ struct WorkspaceSidebar: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .help(model)
-            } else if row.isDefault {
-              Text("默认")
-                .font(.system(size: 9, weight: .medium))
-                .padding(.horizontal, 4)
-                .padding(.vertical, 1)
-                .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
             }
           }
           .font(.system(size: 10))
@@ -448,7 +481,9 @@ struct WorkspaceSidebar: View {
       .overlay {
         if focusedSession == row.id || selected {
           SidebarAppearance.row.strokeBorder(
-            focusedSession == row.id ? Color.accentColor : SidebarAppearance.color(0x7395bb),
+            focusedSession == row.id
+              ? Color.accentColor
+              : SidebarAppearance.color(0x7395bb).opacity(contrast == .increased ? 1 : 0.64),
             lineWidth: focusedSession == row.id || contrast == .increased ? 2 : 1)
         }
       }
