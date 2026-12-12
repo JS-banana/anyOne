@@ -13,6 +13,7 @@ final class TerminalView: NSView {
   private var focusRevision: UInt64 = 0
   private var focusFailed = false
   var onFocusFailure: ((UUID, WorkspaceError) -> Void)?
+  var onBecomeFirstResponder: (() -> Void)?
   var onWorkspaceStatusChanged: (() -> Void)?
   private(set) var sessionNotice: TerminalNotice?
   private(set) var workspaceFailure: String?

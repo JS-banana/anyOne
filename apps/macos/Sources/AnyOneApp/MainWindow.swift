@@ -573,7 +573,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     terminalPane.showDrawer(nil)
     logFollowRevision &+= 1
     stopSubcallFollow(revision: logFollowRevision)
-    if restoreFocus, let terminal, !terminal.isHidden, !terminal.failed {
+    if restoreFocus, let terminal, window.firstResponder !== terminal, !terminal.isHidden,
+      !terminal.failed
+    {
       window.makeFirstResponder(terminal)
     }
     updateTimeRefresh()
