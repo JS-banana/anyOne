@@ -73,6 +73,10 @@ struct WelcomeStateTests {
     let root = try #require(main.window.contentView)
     let welcome = try #require(find(in: root))
     #expect(welcome.rootView.project?.id == 1)
+    try #require(main.snapshotPNG() != nil)
+    let anchor = try #require(main.welcomePresetButton)
+    #expect(anchor.isDescendant(of: welcome))
+    #expect(anchor.visibleRect.width > 180 && anchor.visibleRect.height > 30)
     main.projectContext = 2
     #expect(welcome.rootView.project?.name == "项目 2")
     main.updateWorkspace(snapshot([1]))

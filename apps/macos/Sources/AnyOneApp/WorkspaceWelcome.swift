@@ -10,6 +10,7 @@ struct WorkspaceWelcome: View {
   var state = WelcomeState()
   var project: Project?
   var start: (Int64, WorkspaceShortcut.Action) -> Void = { _, _ in }
+  var registerPresetButton: (NSView) -> Void = { _ in }
   var canAdd = false
   var addProject: () -> Void = {}
 
@@ -43,6 +44,8 @@ struct WorkspaceWelcome: View {
         }
         VStack(spacing: 6) {
           launchButton(project.id, .choosePreset, "用预设新建会话", "rectangle.stack.badge.plus", "⇧⌘N")
+            .background(
+              WorkspaceControlAnchor(register: registerPresetButton).allowsHitTesting(false))
           launchButton(project.id, .newTerminal, "新建终端", "terminal", "⌘T")
         }
         .padding(.top, 23)

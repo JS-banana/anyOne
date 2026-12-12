@@ -2,14 +2,13 @@ import AppKit
 import Observation
 import SwiftUI
 
-struct WorkspaceProjectAnchor: NSViewRepresentable {
-  let id: Int64
-  let state: SidebarState
+struct WorkspaceControlAnchor: NSViewRepresentable {
+  let register: (NSView) -> Void
 
   func makeNSView(context: Context) -> NSView { NSView() }
 
   func updateNSView(_ view: NSView, context: Context) {
-    state.projectAnchors.setObject(view, forKey: NSNumber(value: id))
+    register(view)
   }
 }
 

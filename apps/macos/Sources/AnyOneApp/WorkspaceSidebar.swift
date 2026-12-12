@@ -317,7 +317,11 @@ struct WorkspaceSidebar: View {
           ) { openChanges(group.id) }
         }
       }
-      .background(WorkspaceProjectAnchor(id: group.id, state: state))
+      .background {
+        WorkspaceControlAnchor { view in
+          state.projectAnchors.setObject(view, forKey: NSNumber(value: group.id))
+        }
+      }
 
       if !group.collapsed, !group.sessions.isEmpty {
         VStack(spacing: 0) {

@@ -43,6 +43,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
   private var logFollowRevision: UInt64 = 0
   private let welcome = NSHostingView(rootView: WorkspaceWelcome())
+  private(set) weak var welcomePresetButton: NSView?
   private var focusFailure: WorkspaceError?
   private var savesSidebar = false
   var visibleSessionIDs: [UUID] { sidebarState.content.visibleSessions }
@@ -107,9 +108,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     welcome.sizingOptions = []
     welcome.safeAreaRegions = []
     welcome.rootView.addProject = { [weak self] in self?.addProject(nil) }
+    welcome.rootView.registerPresetButton = { [weak self] view in self?.welcomePresetButton = view }
     welcome.rootView.start = { [weak self] id, action in
-      guard let self, self.selection == nil, self.currentProject?.id == id else { return }
-      self.perform(action)
+      // Let the accessibility action return before NSMenu enters its tracking loop.
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.selection == nil, self.currentProject?.id == id else { return }
+        self.perform(action)
+      }
     }
     let controller = NSViewController()
     controller.view = terminalPane

@@ -137,7 +137,15 @@ extension MainWindow {
     guard let view = window.contentView, window.attachedSheet == nil,
       let menu = profileMenu(for: project, cwd: cwd)
     else { return }
-    menu.popUp(positioning: nil, at: point ?? menuPoint(NSApp.currentEvent), in: view)
+    if point == nil, selection == nil, let anchor = welcomePresetButton,
+      anchor.window === window, !anchor.isHiddenOrHasHiddenAncestor, !anchor.visibleRect.isEmpty
+    {
+      let bounds = anchor.visibleRect
+      let bottom = anchor.isFlipped ? bounds.maxY + 3 : bounds.minY - 3
+      menu.popUp(positioning: nil, at: NSPoint(x: bounds.minX, y: bottom), in: anchor)
+    } else {
+      menu.popUp(positioning: nil, at: point ?? menuPoint(nil), in: view)
+    }
   }
 
   func profileMenu(for project: Int64, cwd: String?) -> NSMenu? {
