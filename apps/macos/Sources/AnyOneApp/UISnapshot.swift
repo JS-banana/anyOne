@@ -142,6 +142,33 @@ struct UISnapshot: Sendable {
     drawer.receive(
       WorkspaceSubcallTimeline(id: example.id, subscription: subscription, status: .conflict))
     guard let conflictPNG = mixed.snapshotPNG() else { throw Failure.window }
+    var piExample = mixedExample
+    let pi = WorkspaceSnapshot.Subcall(
+      id: 4, session: mixedSession, pid: 4831, agentKind: "pi", model: "sol", effort: "low",
+      cwd: "/projects/one-rust/worktrees/sidebar", startedAt: now.addingTimeInterval(-24),
+      endedAt: now.addingTimeInterval(-6), cpuNS: 257_000_000,
+      stdinKind: AnyoneSubcallStdinDevNull.rawValue,
+      stdoutPath: "/tmp/sidebar.jsonl", stderrPath: nil, resultPath: nil,
+      warning: AnyoneSubcallNoWarning.rawValue, warningLine: nil, eventLog: true)
+    piExample.subcallsBySession[mixedSession] = [pi]
+    mixed.showSnapshot(
+      piExample, selected: mixedSession, collapsed: [3], now: now, expandedSubcalls: [mixedSession],
+      preview: SnapshotTerminal(image: terminal))
+    mixed.openSubcall(pi)
+    guard let piDrawer = mixed.subcallDrawer, let piToken = piDrawer.timeline?.subscription else {
+      throw Failure.window
+    }
+    piDrawer.receive(
+      WorkspaceSubcallTimeline(
+        id: pi.id, subscription: piToken, status: .complete, model: "gpt-6.2-sol", effort: "low",
+        tokens: 928,
+        items: [
+          .init(id: 1, kind: .task, text: "核对侧栏展开后键盘焦点的位置。"),
+          .init(
+            id: 2, kind: .command, text: "swift test --filter SidebarFlowTests", succeeded: true),
+          .init(id: 3, kind: .reply, text: "展开不改变焦点，相关用例全部通过。"),
+        ]))
+    guard let piPNG = mixed.snapshotPNG() else { throw Failure.window }
     let changes = Self.exampleChanges
     let gitExample = Self.example(
       at: now,
@@ -206,6 +233,7 @@ struct UISnapshot: Sendable {
         try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
         try timelinePNG.write(to: output(withSuffix: "subcall-timeline"), options: .atomic)
         try conflictPNG.write(to: output(withSuffix: "subcall-conflict"), options: .atomic)
+        try piPNG.write(to: output(withSuffix: "subcall-pi"), options: .atomic)
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try quotas.write(to: output(withSuffix: "quotas"), options: .atomic)
