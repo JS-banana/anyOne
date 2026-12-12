@@ -118,6 +118,8 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 ### 3.1 窗口与输入
 
 - 使用 AppKit：`NSSplitViewController`（左栏 | 终端），加一条顶栏。SwiftUI 只用在侧栏、顶栏、设置这类不受帧率约束的视图里。
+- 顶栏按宽度收起分支和次要指标，保留实例标识与项目名。文件夹在访达中显示选中会话的工作目录，无会话时用当前项目根目录。底栏和「帮助」菜单都能打开快捷键表（`⌘/`）。
+- 顶栏、侧栏和欢迎页使用静态渐变，增强对比度或减少透明度时用纯色。终端保持不透明，默认底色合成实验的两组 GPU 帧时中位数均上升，见本机 `.tmp/coord/m6-c/metal/stats.json`。
 - `TerminalView`：`NSView` + `CAMetalLayer`，实现 `NSTextInputClient`。
   - 中文输入法的预编辑文字绘制在光标处，候选窗跟随 `firstRect`；
   - `performKeyEquivalent` 先截取应用级快捷键，其余按键交给核心的键盘编码器。编码器每次先从终端同步当前模式（应用光标键、Kitty 键盘协议、modifyOtherKeys），再套用预设里的 Option-as-Alt（同步会把它清掉；默认值为 true，见 05 D-17），编码后写入 PTY。实测四家都会开启增强键盘：claude 和 agy 同时开 kitty flags=5 与 modifyOtherKeys=2，pi 和 codex 开 kitty flags=7（S2）。引擎在 legacy 模式下的 `Shift+Enter` 是 `CSI 27;2;13~`，不是 `\r`（S1），M1 用真实 CLI 验收；

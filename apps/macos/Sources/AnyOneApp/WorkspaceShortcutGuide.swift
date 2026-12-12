@@ -1,0 +1,132 @@
+import AppKit
+import SwiftUI
+
+extension WorkspaceShortcut {
+  static let guide = Self(action: .shortcuts, title: "键盘快捷键", key: "/")
+
+  var keyLabel: String {
+    var label = ""
+    if modifiers.contains(.control) { label += "⌃" }
+    if modifiers.contains(.option) { label += "⌥" }
+    if modifiers.contains(.shift) { label += "⇧" }
+    if modifiers.contains(.command) { label += "⌘" }
+    return label + key.uppercased()
+  }
+}
+
+struct WorkspaceShortcutGuide: View {
+  typealias Shortcut = WorkspaceShortcut
+
+  private struct Entry: Identifiable {
+    let title: String
+    let keys: String
+    var id: String { keys }
+
+    init(_ title: String, _ keys: String) {
+      self.title = title
+      self.keys = keys
+    }
+
+    init(_ shortcut: Shortcut) {
+      self.init(shortcut.title.replacingOccurrences(of: "…", with: ""), shortcut.keyLabel)
+    }
+  }
+
+  private var sessionRows: [Entry] {
+    Shortcut.sessionMenu.compactMap { item in
+      if case .cycle = item.action { return nil }
+      return Entry(item)
+    }
+  }
+
+  private var switchRows: [Entry] {
+    let cycles = Shortcut.sessionMenu.compactMap { item -> Entry? in
+      guard case .cycle = item.action else { return nil }
+      return Entry(item)
+    }
+    return [Entry("按顺序切到会话", "⌘1–9")] + cycles
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      HStack(spacing: 9) {
+        Image(systemName: "keyboard")
+          .font(.system(size: 16, weight: .medium))
+          .foregroundStyle(SidebarAppearance.color(0x91caff))
+        Text("键盘快捷键")
+          .font(.system(size: 15, weight: .semibold))
+          .accessibilityAddTraits(.isHeader)
+        Spacer()
+        keycap(Shortcut.guide.keyLabel)
+      }
+      Divider()
+      HStack(alignment: .top, spacing: 21) {
+        VStack(alignment: .leading, spacing: 18) {
+          section("会话", sessionRows)
+          section("切换", switchRows)
+        }
+        Divider()
+        VStack(alignment: .leading, spacing: 18) {
+          section("项目与窗口", Shortcut.projectMenu.map(Entry.init) + [Entry("设置", "⌘,")])
+          section("终端", [Entry("拷贝", "⌘C"), Entry("粘贴", "⌘V"), Entry("全选", "⌘A")])
+        }
+      }
+      .fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(.horizontal, 20)
+    .padding(.vertical, 18)
+    .frame(width: 498)
+    .background(WorkspaceBackdrop(area: .welcome))
+    .environment(\.colorScheme, .dark)
+  }
+
+  private func section(_ name: String, _ rows: [Entry]) -> some View {
+    VStack(alignment: .leading, spacing: 7) {
+      Text(name)
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(.secondary)
+        .accessibilityAddTraits(.isHeader)
+      ForEach(rows) { item in
+        HStack(spacing: 8) {
+          Text(item.title).font(.system(size: 12)).lineLimit(1)
+          Spacer(minLength: 4)
+          keycap(item.keys)
+        }
+        .frame(minHeight: 21)
+        .accessibilityElement(children: .combine)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private func keycap(_ keys: String) -> some View {
+    let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+    return Text(verbatim: keys)
+      .font(.system(size: 11, weight: .medium, design: .rounded))
+      .tracking(1)
+      .padding(.horizontal, 6)
+      .frame(minWidth: 35, minHeight: 20)
+      .background(.white.opacity(0.06), in: shape)
+      .overlay(shape.strokeBorder(.white.opacity(0.11)))
+      .fixedSize()
+  }
+}
+
+@MainActor
+final class WorkspaceShortcutPopover: NSObject, NSPopoverDelegate {
+  private let popover = NSPopover()
+  var onDismiss: () -> Void = {}
+
+  func show(from anchor: NSView, edge: NSRectEdge) {
+    let host = NSHostingController(rootView: WorkspaceShortcutGuide())
+    popover.contentViewController = host
+    popover.behavior = .transient
+    popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    popover.delegate = self
+    popover.contentSize = host.view.fittingSize
+    popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: edge)
+  }
+
+  func close() { popover.close() }
+  func popoverDidClose(_ notification: Notification) { onDismiss() }
+}

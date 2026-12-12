@@ -201,6 +201,18 @@ struct WorkspacePresentationTests {
         == .init(text: reason, canRecover: true, recoveryConfirmation: true))
   }
 
+  @Test func guideUsesTheSameKeysAsTheApplicationMenus() {
+    #expect(WorkspaceShortcut.action(key: "/", modifiers: .command) == .shortcuts)
+    #expect(WorkspaceShortcut.action(key: "/", modifiers: [.control, .command]) == nil)
+    #expect(WorkspaceShortcut.guide.keyLabel == "⌘/")
+    let all = WorkspaceShortcut.projectMenu + WorkspaceShortcut.sessionMenu + [.guide]
+    for item in all {
+      #expect(WorkspaceShortcut.action(key: item.key, modifiers: item.modifiers) == item.action)
+    }
+    #expect(all.first { $0.action == .sidebar }?.keyLabel == "⌃⌘S")
+    #expect(all.first { $0.action == .choosePreset }?.keyLabel == "⇧⌘N")
+  }
+
   @Test func appShortcutsPreserveTerminalControlChords() {
     #expect(WorkspaceShortcut.action(key: "t", modifiers: .command) == .newTerminal)
     #expect(WorkspaceShortcut.action(key: "T", modifiers: [.command, .shift]) == .reopenLatest)

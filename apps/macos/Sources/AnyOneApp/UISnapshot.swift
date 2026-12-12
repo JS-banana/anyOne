@@ -161,6 +161,7 @@ struct UISnapshot: Sendable {
     let sidebars = try sidebarPNGs(at: now)
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let quotas = try quotaPNG(at: now)
+    let shortcuts = try panelPNG(WorkspaceShortcutGuide())
     let settings = try settingsPNG(error: false)
     let settingsError = try settingsPNG(error: true)
     let settingsLong = try settingsPNG(
@@ -209,6 +210,7 @@ struct UISnapshot: Sendable {
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try quotas.write(to: output(withSuffix: "quotas"), options: .atomic)
+        try shortcuts.write(to: output(withSuffix: "shortcuts"), options: .atomic)
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
         try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
@@ -290,7 +292,11 @@ struct UISnapshot: Sendable {
     let limits = sample.quotas.filter { $0.agentKind == "codex" || $0.agentKind == "agy" }
     let content = WorkspaceQuotaContent(
       session: sample.sessions.first { $0.agentKind == "codex" }, quotas: limits, now: now)
-    let view = NSHostingView(rootView: WorkspaceQuotaView(content: content))
+    return try panelPNG(WorkspaceQuotaView(content: content))
+  }
+
+  @MainActor private func panelPNG(_ panel: some View) throws -> Data {
+    let view = NSHostingView(rootView: panel)
     let window = NSWindow(
       contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless,
       backing: .buffered, defer: false)

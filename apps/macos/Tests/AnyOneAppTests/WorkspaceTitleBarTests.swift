@@ -281,6 +281,43 @@ struct WorkspaceTitleBarTests {
     #expect(Content(session: source).session?.effortBadge == "high")
   }
 
+  @Test func folderUsesTheSelectedWorkingDirectoryAndFallsBackToTheProject() {
+    _ = NSApplication.shared
+    let main = MainWindow(size: NSSize(width: 720, height: 440))
+    defer { main.window.close() }
+    #expect(main.workingDirectory == nil)
+    let source = session("shell")
+    let other = WorkspaceSnapshot.Project(id: 1, name: "one-rust", root: "/checkout")
+    let content = WorkspaceSnapshot(
+      projects: [other], profiles: [], sessions: [source],
+      runningCount: 0, preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil)
+    main.updateWorkspace(content)
+    #expect(main.workingDirectory == "/checkout")
+    main.selectSession(source.id)
+    #expect(main.workingDirectory == source.cwd)
+    #expect(MainWindow.existingDirectory("file://something") == nil)
+  }
+
+  @Test func toolbarKeepsTheTestIdentityAndProjectReadableAtMinimumWidth() {
+    for width in [720.0, 900, 1080, 1440] {
+      for leading in [116.0, 232] {
+        for detail in [Content.Detail.minimal, .compact, .full] {
+          let trailing = WorkspaceToolbarLayout.trailing(detail)
+          let slots = WorkspaceTitleSlots(
+            width: width, leading: leading, trailing: trailing,
+            name: 56, branch: 123, capsule: 411, minimal: detail == .minimal)
+          #expect(slots.nameWidth == 56)
+          let end =
+            leading + slots.nameWidth
+            + (slots.branchWidth > 0 ? WorkspaceTitleSlots.gap + slots.branchWidth : 0)
+          #expect(slots.center.minX >= end + 9)
+          #expect(slots.center.maxX + trailing <= width)
+          #expect(slots.branchWidth == 0 || slots.branchWidth >= 60)
+        }
+      }
+    }
+  }
+
   @Test func viewThatFitsUsesFullCompactAndMinimalLayouts() throws {
     _ = NSApplication.shared
     let window = NSWindow(

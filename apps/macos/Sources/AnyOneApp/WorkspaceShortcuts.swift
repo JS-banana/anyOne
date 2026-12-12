@@ -5,7 +5,7 @@ struct WorkspaceShortcut {
     case newSession, newTerminal, choosePreset
     case select(Int)
     case cycle(Int)
-    case close, addProject, sidebar, changes, history, reopenLatest
+    case close, addProject, sidebar, changes, history, reopenLatest, shortcuts
   }
 
   let action: Action
@@ -34,7 +34,7 @@ struct WorkspaceShortcut {
     Self(action: .sidebar, title: "显示或隐藏边栏", key: "s", modifiers: [.command, .control]),
   ]
 
-  private static let all = sessionMenu + numbered + projectMenu
+  private static let all = sessionMenu + numbered + projectMenu + [guide]
 
   static func action(key: String, modifiers: NSEvent.ModifierFlags) -> Action? {
     let flags = modifiers.intersection([.command, .control, .shift, .option])
@@ -92,7 +92,9 @@ extension MainWindow: NSMenuItemValidation {
     let projects = NSMenu(title: "项目")
     for shortcut in WorkspaceShortcut.projectMenu { projects.addItem(makeItem(shortcut)) }
 
-    return [sessions, projects].map { menu in
+    let help = NSMenu(title: "帮助")
+    help.addItem(makeItem(.guide))
+    return [sessions, projects, help].map { menu in
       let item = NSMenuItem()
       item.submenu = menu
       return item
@@ -155,7 +157,7 @@ extension MainWindow: NSMenuItemValidation {
     case .changes: return selectedGitProject != nil
     case .reopenLatest: return canReopenLatest
     case .history: return true
-    case .addProject, .sidebar: return true
+    case .addProject, .sidebar, .shortcuts: return true
     }
   }
 
@@ -185,6 +187,7 @@ extension MainWindow: NSMenuItemValidation {
     case .reopenLatest: reopenSession(nil)
     case .addProject: addProject(nil)
     case .sidebar: toggleSidebar(nil)
+    case .shortcuts: toggleShortcutGuide()
     }
     return true
   }
