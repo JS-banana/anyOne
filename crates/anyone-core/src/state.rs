@@ -11,6 +11,7 @@ mod metadata;
 mod model;
 mod reconcile;
 mod recovery;
+mod shell;
 mod snapshot;
 mod status;
 mod subcalls;

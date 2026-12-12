@@ -599,6 +599,14 @@ typedef struct {
    * Effort reported by the agent. NULL when unknown.
    */
   AnyoneText observed_effort;
+  /**
+   * Verified foreground identity in a shell, or NULL. Display only.
+   */
+  AnyoneText shell_agent;
+  /**
+   * Valid only while shell_agent is present. lifecycle remains the shell's.
+   */
+  AnyoneLifecycle shell_status;
 } AnyoneWorkspaceSession;
 
 typedef struct {

@@ -1366,6 +1366,7 @@ impl<'a> Driver<'a> {
             let _ = reply.send(result.map(|bytes| self.queue_input(id, bytes, true)));
         } else if let Ok(s) = session {
             let user = matches!(&input, Input::Key(_) | Input::Text(_));
+            let submitted = matches!(&input,Input::Key(key) if key.action != 0 && !key.composing && matches!(key.key_code,36|76));
             let (bytes, changed) = {
                 let mut terminal = s.screen.lock().unwrap();
                 let changed = matches!(&input, Input::Text(_))
@@ -1394,6 +1395,9 @@ impl<'a> Driver<'a> {
             if let Ok(bytes) =
                 s.encoded_write(self.shared, id, reserved, bytes.ok_or(Error::System))
             {
+                if submitted && !bytes.is_empty() {
+                    s.submitted();
+                }
                 self.queue_input(id, bytes, user);
             }
         }
@@ -1559,6 +1563,11 @@ impl<'a> Driver<'a> {
     fn queue_input(&mut self, id: u64, bytes: Vec<u8>, user: bool) {
         if bytes.is_empty() {
             return;
+        }
+        // A bounded observation hint only. Never retain input or inspect
+        // terminal output to identify the program in a shell.
+        if user && (bytes.contains(&b'\r') || bytes.contains(&b'\n')) {
+            self.sessions.get_mut(&id).unwrap().submitted();
         }
         let s = &self.sessions[&id];
         let Some(uuid) = s.remote else {

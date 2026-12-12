@@ -121,6 +121,8 @@ pub struct Summary {
     pub(crate) replay_saw_idle: bool,
     pub(crate) status_changes: Vec<StatusChange>,
     pub(crate) seen_program_status: bool,
+    pub(crate) program_report_at: Option<Instant>,
+    pub(crate) submitted: bool,
     pub(crate) notifications: Vec<TerminalNotification>,
     pub title: String,
     pub bells: u32,

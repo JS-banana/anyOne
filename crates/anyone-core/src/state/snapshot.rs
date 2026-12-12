@@ -98,6 +98,8 @@ pub struct SessionSnapshot {
     pub title: Option<String>,
     pub title_is_manual: bool,
     pub lifecycle: Lifecycle,
+    pub shell_agent: Option<&'static str>,
+    pub shell_status: Option<Lifecycle>,
     pub unread: bool,
     pub core_id: Option<u64>,
     pub pid: Option<u32>,
@@ -165,6 +167,7 @@ impl State {
             })
             .collect();
         let mut running_count = 0;
+        let mut prevent_sleep = false;
         let overflow = self.subcalls.overflow();
         let sessions = self
             .sessions
@@ -173,7 +176,10 @@ impl State {
                 let row = &s.row;
                 let lifecycle = s.lifecycle();
                 let tokens = s.token_totals();
-                running_count += usize::from(lifecycle == Lifecycle::Running);
+                let shell = s.foreground_agent();
+                prevent_sleep |= lifecycle == Lifecycle::Running;
+                running_count +=
+                    usize::from(shell.map_or(lifecycle, |f| f.status) == Lifecycle::Running);
                 SessionSnapshot {
                     uuid: s.uuid,
                     project_id: row.project_id,
@@ -183,7 +189,13 @@ impl State {
                     model: row.launch.model.clone(),
                     effort: row.launch.effort.clone(),
                     option_as_alt: row.launch.option_as_alt.clone(),
-                    title: s.display_title().map(str::to_owned),
+                    title: if shell.is_some() {
+                        row.title.clone()
+                    } else {
+                        s.display_title().map(str::to_owned)
+                    },
+                    shell_agent: shell.map(|f| f.actor.agent.as_str()),
+                    shell_status: shell.map(|f| f.status),
                     title_is_manual: row.title_is_manual,
                     lifecycle,
                     unread: row.unread,
@@ -199,15 +211,18 @@ impl State {
                     created_at: row.created_at,
                     last_active_at: row.last_active_at,
                     extra_running_subcalls: overflow.get(&s.uuid).copied().unwrap_or(0),
-                    observed_model: row
-                        .tap_model
-                        .as_ref()
-                        .filter(|_| {
-                            row.observed_model.is_none()
-                                || row.tap_model_at_ms >= row.observed_model_at_ms
-                        })
-                        .or(row.observed_model.as_ref())
-                        .cloned(),
+                    observed_model: if let Some(f) = shell {
+                        f.actor.model.clone()
+                    } else {
+                        row.tap_model
+                            .as_ref()
+                            .filter(|_| {
+                                row.observed_model.is_none()
+                                    || row.tap_model_at_ms >= row.observed_model_at_ms
+                            })
+                            .or(row.observed_model.as_ref())
+                            .cloned()
+                    },
                     tokens_input: tokens.input,
                     tokens_cache_read: tokens.cache_read,
                     tokens_cache_write: tokens.cache_write,
@@ -227,7 +242,11 @@ impl State {
                         0
                     },
                     cost_usd: row.cost_usd,
-                    observed_effort: row.observed_effort.clone(),
+                    observed_effort: if let Some(f) = shell {
+                        f.actor.effort.clone()
+                    } else {
+                        row.observed_effort.clone()
+                    },
                 }
             })
             .collect();
@@ -274,7 +293,7 @@ impl State {
             daemon_alive_sessions: self.inventory.daemon_alive_sessions.unwrap_or_default(),
             daemon_generation: self.inventory.daemon_generation.unwrap_or_default(),
             daemon_alive_sessions_valid: self.inventory.daemon_alive_sessions.is_some(),
-            prevent_sleep: running_count != 0,
+            prevent_sleep,
             focused: self.focused,
             app_active: self.app_active,
             environment_refresh: self.environment_refresh,

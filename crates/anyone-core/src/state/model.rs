@@ -51,6 +51,7 @@ pub(super) struct Session {
     pub vendor_lookup: metadata::VendorLookup,
     pub title_scan: crate::agents::TitleScan,
     pub terminal_title: Option<String>,
+    pub shell: shell::Shell,
     pub transcripts: transcripts::Transcripts,
 }
 
@@ -75,6 +76,7 @@ impl Session {
             vendor_lookup: metadata::VendorLookup::default(),
             title_scan: crate::agents::TitleScan::default(),
             terminal_title: None,
+            shell: shell::Shell::default(),
             transcripts: transcripts::Transcripts::default(),
         }
     }
@@ -300,6 +302,9 @@ impl State {
             if !self.listing() && self.archive_retry_deadline().is_some_and(|due| due <= now) {
                 self.retry_archives(now);
             }
+            if self.shell_deadline().is_some_and(|due| due <= now) {
+                self.tick_shells(now);
+            }
             if self.subcall_deadline(now).is_some_and(|due| due <= now) {
                 self.tick_subcalls(now, reads);
             }
@@ -330,6 +335,7 @@ impl State {
                 )
                 .chain(self.attach_deadline(allow_attach))
                 .chain(self.git_changes.deadline(self.git_thread.is_some()))
+                .chain(self.shell_deadline())
                 .chain(self.subcall_deadline(Instant::now()))
                 .chain(
                     (!self.listing())
@@ -480,6 +486,7 @@ impl State {
         if summary.replay_baseline || summary.io_error || summary.exit.is_some() {
             self.sessions[index].replaying = false;
         }
+        self.observe_shell(index, summary);
         if summary.io_error {
             // A lost transport is not a process exit.
             let _ = self.runtime.release(id);

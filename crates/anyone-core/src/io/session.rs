@@ -217,6 +217,11 @@ impl Session {
         self.summary.replay_baseline = false;
     }
 
+    pub(super) fn submitted(&mut self) {
+        self.summary.submitted = true;
+        self.summary_pending = true;
+    }
+
     pub(super) fn user_input(&mut self) {
         self.summary.has_user_input = true;
     }
@@ -306,6 +311,7 @@ impl Session {
         self.summary_pending |= changed;
         if let Some(status) = effects.status {
             s.seen_program_status = true;
+            s.program_report_at = effects.status_changes.last().map(|(_, at)| *at);
             s.status = status;
         }
         for (status, at) in effects.status_changes {
@@ -567,6 +573,8 @@ impl Session {
         self.summary_pending = false;
         self.summary.bells = 0;
         self.summary.status_changes.clear();
+        self.summary.program_report_at = None;
+        self.summary.submitted = false;
         self.summary.replay_saw_idle = false;
         self.summary.clipboard = None;
         self.summary.notifications.clear();

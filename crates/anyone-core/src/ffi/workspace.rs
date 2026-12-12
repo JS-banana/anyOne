@@ -295,6 +295,8 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 quota_account_id: s.quota_account_id,
                 cost_usd: s.cost_usd.unwrap_or(-1.0),
                 observed_effort: optional(s.observed_effort.as_deref()),
+                shell_agent: optional(s.shell_agent),
+                shell_status: s.shell_status.unwrap_or(s.lifecycle).into(),
             }
         })
         .collect::<Vec<_>>();

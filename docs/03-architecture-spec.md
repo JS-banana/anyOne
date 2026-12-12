@@ -230,7 +230,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 
 - **`Dormant`（休眠）**：守护进程里已经没有这个会话（机器重启、守护进程崩溃或被杀），等用户聚焦时再按需恢复（§6.2）。休眠不产生通知。
 - **退出**：退出码 0 → `Exited`；非 0、或被信号结束（用户关闭引起的除外）→ `Error`，原因写退出码或信号。OSC 7501 的 `error` 也进 `Error`，之后再报 `working` 就回到 `Running`。
-- **`shell` 会话**拉起后直接是 `Ready`，目前只按根进程退出变化。终端内的前台 Agent 可以上报 OSC 7501（§9），临时身份归属留给 M6-a。
+- **终端内运行**。shell 启动即为 `Ready`。仅当新的 OSC 7501 报告与唯一的前台交互 Agent 相符时，临时显示其图标、状态和可核实的启动模型。核对同用户、同控制终端、前台进程组、祖先链与进程映像，每 500ms 复核已识别的任务。挂起、换组或退出时撤销，重连后等待新报告。报告不带发送者 PID，不能单独证明身份。临时状态只参与界面展示与子调用观察，不改变未读、通知、防休眠、预设或历史恢复身份。
 - **`clear`** 不改状态、不产生未读和通知，等随后的进程退出。各版本的退出信号见 §9。
 - **一轮结束**：从 `Running` 进入 `Ready`，不论报的是 `done` 还是 `idle`。
 - **启动噪声**：会话收到用户第一次输入之前的状态变化，只更新状态，不产生未读和通知（S2 中 codex 启动时曾自报一次 `idle → working → idle`；agy 启动时约 0.3 秒的 `blocked:auth` 另按 §5.2 处理）。挂接已有会话时，以回放结束时的状态为起点，之后的变化照常产生未读和通知。
@@ -317,6 +317,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 
 - **进程形态**（2026-12-05 主控实测）：claude 的 Bash 工具命令是 claude 根进程的直接子进程（自成进程组、没有控制终端），codex 的工具进程同理（§4.3）；Agent 派出的一次性调用就在会话根进程的后代里。例如用户派活脚本里的 `printf … | codex exec … -o <结果> - > <日志> 2>&1 &`，祖先链是会话根 claude → zsh（Bash 工具）→ bash（脚本）→ bash（管道子 shell）→ codex；fd0 是管道，fd1、fd2 是日志文件。codex 的 Node 包装会 `execve` 成原生二进制，argv 仍是 `codex exec …`，它自己还会派生 `codex-code-mode-host`、`node_repl` 等辅助进程；pi 的入口是 sh 启动脚本，最终 exec 成 `node …/pi -p …`；claude 的可执行文件名是版本号（argv[0] 通常是 `claude`）。
 - **识别**：在 `state` 线程上扫描（不新建常驻线程）。只在有 Agent 会话处于运行中或等你处理、或者还有存活的子调用时每秒一次，另在状态切换、启动对账和后台挂接后各补扫一次；其余时候不扫，保证全部空闲时 CPU 为 0。一次扫描用 `proc_listallpids` 建一次进程表，从指纹（pid + 启动时间）一致的会话根进程向下找严格的后代，只对后代读 argv（`KERN_PROCARGS2`）。argv 先跳过解释器（`node`、`bun`、`sh`、`bash`、`zsh`、`env`），再按程序名认：`codex` 的第一个位置参数是 `exec` 或其别名 `e`；`claude`、`agy`、`pi` 带 `-p`/`--print`。**只认最外层**：子调用内部的进程不再单独计数。从 argv 解析模型（`-m`/`--model`）、档位（codex `-c model_reasoning_effort`、claude 与 agy `--effort`、pi `--thinking`）、工作目录（codex `-C`，否则进程 cwd）和结果文件（codex `-o`）。父进程退出后被 launchd 收养的子调用按 pid + 启动时间续命；新出现的孤儿候选，靠它继承的 `ANYONE_SESSION_ID` 归属回原会话。 **标题被改写的进程**：pi 1.8.0 设置 `process.title`，Node 在 macOS 上会覆盖整个 argv 区，`KERN_PROCARGS2` 只剩 `["pi", "", …]`（2026-12-06 主控实测）；第一个参数能认出是哪家、其余参数全空时，改看 fd 1：不是终端就按一次性调用计，模型与档位未知（M3-b-fix1）。
+- **shell** 中已确认的前台 Agent 作为该会话的子调用扫描根。普通 shell 提交输入后在 180ms、750ms 和 2.2s 补扫，兼顾不发状态报告的一次性调用。空闲 shell 不常驻轮询。极短调用或延迟派出的任务仍可能漏掉。
 - **侧栏**（M5-a）在父会话下展示一层调用，分列运行、结束和告警。当前台选中且连续挂接的会话出现新调用时自动展开，不移动焦点、替换正在看的详情或改变会话编号。首次扫描、切换、重连和后台发现不触发展开。同一会话下的同类调用用 PID 区分。折叠项目保留运行数和告警，侧栏及其辅助功能只显示告警类别。底栏的子调用数不计入会话运行数或防休眠判定。
 - **详情**见 §7.1。日志页可跟随 fd1、fd2 重定向到的普通文件，或 `-o` 指定的结果文件。先给末尾 ≤ 64KB，之后每秒追加，去掉转义序列。尾随 fd1、fd2 时按文件身份（设备号 + inode）核对：路径已指向另一个文件（日志被轮转、删除后重建或被覆盖）时停止尾随，不读新文件，并在抽屉里写明"已停止跟随：日志文件已被替换"，已显示的内容保留（M4-z2；`-o` 结果文件不核对身份）。结束的子调用最多保留 10 分钟，每个会话最多 8 条明细，超出的运行中调用只计数。记录不入库，App 重启后靠扫描重新发现。
 - **告警**（对应手册里踩过的坑）：
@@ -408,6 +409,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - **codex 0.177.0** 的 `exec` 在 stderr 头写会话 ID，`--json` 的首事件为 `thread.started`。rollout 以 `task_started` 到 `task_complete` 的同一 `turn_id` 为一轮。`event_msg.item_completed` 的 `item.type` 实测有 `UserMessage`、`CommandExecution`（含状态和退出码）、`AgentMessage`。6/6 本轮任务与最终回复核对一致。本轮 token 取同一 `turn_id` 最后一条 `token_usage_record` 的 `payload.turn_token_usage.total_tokens`，含命中缓存的输入。工具样本两次响应合计 34,395，最后一次只有 17,238。`thread_token_usage` 跨轮累计。禁用持久化用 `--ephemeral`。
   - **claude 2.1.345** 在 `-p --restricted` 下，`--session-id`、`--resume` 和 JSON 输出的 `session_id` 与对应文件名一致。5 次均能沿 `parentUuid` 从回复回溯到本次 `user.uuid`，中间可能隔着附件记录。禁用持久化用 `--no-session-persistence`。交互模式的 `!` 本地命令及输出会写成无 `origin` 的 `user` 记录，以 `<bash-input>`、`<bash-stdout>` 或 `<bash-stderr>` 开头，提取首问时跳过。样本结构见本机 `.tmp/coord/m5-b/claude-bash-shape.json`。
   - **shell 前台探测**沿用 S2 PTY 宿主，运行 `zsh -f -i`。同一 TTY 上，后台 sleep 也读到前台 TPGID，管道中两个进程同时满足 PGID = TPGID。识别须核对会话根、设备、前台组、祖先和交互形态。以上两家交互 CLI 都取得前台组，退出后归还。Codex 直接报 `idle → working → done`（两轮，第二次输入时先回 `idle`），`/exit` 报 `clear`。Claude 先探测，收到应答后报 `working → done`，SIGHUP 时发 `clear`。两家的 `clear` 都不带 app。同一 shell 下分别跑 `exec` 和 `-p` 都取得前台组，均未发 7501。
+- **2026-12-13 终端内运行**。用 [Darwin 前台进程组](https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/wrappers/libproc/libproc.c)及 PTY 设备复核。Codex 0.177.0、Claude 2.1.345、pi 1.10.0 均确认前台与完成、退出，pi 改写 argv 后不显示模型。agy 1.5.30 的 stdout、stderr 已改指内部日志，另有两个同设备可写 TTY 句柄，只验证到引导等待及退出。详见本机 `.tmp/coord/m6-a/foreground.md`。
 - **2026-12-12 订阅额度复核**。Codex 0.177.0 确有只上报 10080 分钟窗口的情况。agy 1.5.28 启动后可从 [statusLine](https://antigravity.google/docs/cli/statusline/) 收到 `gemini-5h`、`gemini-weekly`、`3p-5h` 和 `3p-weekly` 的 `remaining_fraction`，样本中第三方组缺 `reset_time`。[手动 /usage](https://antigravity.google/docs/cli/commands/usage/) 会联网。取证见本机 `.tmp/coord/quota/README.md`。
 - **2026-12-12 补测（M5-d）** 在隔离目录运行 `-p`，两家各含同目录四并发和同一文件三轮，配置哈希逐次一致。证据见本机 `.tmp/coord/m5-d-evidence/{pi,agy}-proof.json`。
   - **pi 1.9.0** 写入的 9 次均能沿 `parentId` 从回复回溯本轮输入。228 次采样未见转录 fd，启动后约 0.2 秒的采样只见进程标题 `pi`。另 2 次 `--no-session` 均无转录，其中 `--mode json` 仍在首条 `session` 事件给出 ID 和 cwd。

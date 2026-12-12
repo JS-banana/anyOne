@@ -1,0 +1,242 @@
+//! Temporary, display-only identity of an interactive Agent inside a shell.
+//! No vendor binding, launch profile, history, unread or sleep state changes.
+use super::{Lifecycle, ProgramStatus, State, Summary, WaitingKind, model::Session};
+use crate::{
+    agents::AgentKind,
+    observe::{
+        foreground::{self, Actor},
+        processes::Fingerprint,
+    },
+};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const CHECK: Duration = Duration::from_millis(500);
+const LAUNCH: [u64; 3] = [180, 750, 2200];
+
+#[derive(Default)]
+pub(super) struct Shell {
+    binding: Option<u64>,
+    active: Option<Foreground>,
+    launch: Option<(Instant, usize)>,
+}
+
+pub(super) struct Foreground {
+    pub actor: Actor,
+    pub status: Lifecycle,
+    next: Instant,
+    auth: Option<Instant>,
+}
+
+fn reported_agent(report: &ProgramStatus) -> Option<AgentKind> {
+    match report.app.as_str() {
+        "codex" => Some(AgentKind::Codex),
+        "claude-code" => Some(AgentKind::Claude),
+        "antigravity" => Some(AgentKind::Agy),
+        "pi" => Some(AgentKind::Pi),
+        _ => None,
+    }
+}
+
+fn report_time(at: Instant) -> Option<i64> {
+    let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    wall.checked_sub(at.elapsed())?.as_micros().try_into().ok()
+}
+
+impl Foreground {
+    fn from_report(
+        actor: Actor,
+        report: &ProgramStatus,
+        at: Instant,
+        received: i64,
+    ) -> Option<Self> {
+        let age = received.checked_sub(actor.image.process.started_at)?;
+        if age < 0 || reported_agent(report)? != actor.agent {
+            return None;
+        }
+        let mut status = Lifecycle::from_program(report)?;
+        let auth = if actor.agent == AgentKind::Agy
+            && status == Lifecycle::WaitingInput(WaitingKind::Auth)
+            && age < 1_000_000
+        {
+            status = Lifecycle::Starting;
+            Some(at + Duration::from_micros((1_000_000 - age) as u64))
+        } else {
+            None
+        };
+        Some(Self {
+            actor,
+            status,
+            auth,
+            next: Instant::now() + CHECK,
+        })
+    }
+
+    fn deadline(&self) -> Instant {
+        self.auth.map_or(self.next, |auth| self.next.min(auth))
+    }
+}
+
+impl Session {
+    fn shell_root(&self) -> Option<Fingerprint> {
+        if self.row.agent_kind != "shell"
+            || self.core_id.is_none()
+            || self.replaying
+            || self.displaced
+            || self.row.closing
+            || self.ended()
+        {
+            return None;
+        }
+        Some(Fingerprint {
+            pid: self.row.pid?.try_into().ok()?,
+            started_at: self.row.pid_started_at?,
+        })
+    }
+    pub(super) fn foreground_agent(&self) -> Option<&Foreground> {
+        self.shell_root()?;
+        (self.shell.binding == self.core_id)
+            .then_some(self.shell.active.as_ref())
+            .flatten()
+    }
+}
+
+impl Shell {
+    fn deadline(&self) -> Option<Instant> {
+        self.active
+            .as_ref()
+            .map(Foreground::deadline)
+            .into_iter()
+            .chain(
+                self.launch
+                    .map(|(at, step)| at + Duration::from_millis(LAUNCH[step])),
+            )
+            .min()
+    }
+
+    fn scan_due(&mut self, now: Instant) -> bool {
+        let Some((at, mut i)) = self.launch else {
+            return false;
+        };
+        if at + Duration::from_millis(LAUNCH[i]) > now {
+            return false;
+        }
+        while i < LAUNCH.len() && at + Duration::from_millis(LAUNCH[i]) <= now {
+            i += 1;
+        }
+        self.launch = (i < LAUNCH.len()).then_some((at, i));
+        true
+    }
+
+    fn recheck(&mut self, root: Fingerprint, now: Instant) -> bool {
+        let Some(active) = &mut self.active else {
+            return false;
+        };
+        if !active.actor.current(root) {
+            self.active = None;
+            return true;
+        }
+        active.next = now + CHECK;
+        if active.auth.is_some_and(|at| at <= now) {
+            active.status = Lifecycle::WaitingInput(WaitingKind::Auth);
+            active.auth = None;
+            return true;
+        }
+        false
+    }
+}
+
+impl State {
+    pub(super) fn observe_shell(&mut self, index: usize, summary: &Summary) {
+        let s = &mut self.sessions[index];
+        if s.row.agent_kind != "shell" {
+            return;
+        }
+        if summary.io_error
+            || summary.exit.is_some()
+            || summary.replay_baseline
+            || s.shell.binding != s.core_id
+        {
+            self.push.pending |= s.shell.active.is_some();
+            s.shell = Shell::default();
+        }
+        if summary.io_error || summary.exit.is_some() || summary.replay_baseline {
+            return;
+        }
+        let Some(root) = s.shell_root() else {
+            return;
+        };
+        s.shell.binding = s.core_id;
+        let now = Instant::now();
+        // exec/-p doesn't report status. A submission opens a bounded window
+        // for the existing one-shot scanner, including background jobs.
+        if summary.submitted {
+            // The previous TUI may have exited without clear immediately
+            // before a new command at the same shell prompt.
+            if s.shell.recheck(root, now) {
+                self.push.pending = true;
+                self.subcalls.request_scan();
+            }
+        }
+        if summary.submitted && s.shell.active.is_none() {
+            s.shell.launch = Some((now, 0));
+        }
+        let Some(at) = summary.program_report_at else {
+            return;
+        };
+        let observed = summary.status.as_ref().and_then(|status| {
+            reported_agent(status)?;
+            let received = report_time(at)?;
+            let actor = foreground::identify(root)?;
+            Foreground::from_report(actor, status, at, received)
+        });
+        let changed = if let Some(observed) = observed {
+            let changed = s
+                .shell
+                .active
+                .as_ref()
+                .is_none_or(|old| old.actor != observed.actor || old.status != observed.status);
+            s.shell.active = Some(observed);
+            s.shell.launch = None;
+            changed
+        } else {
+            // A mismatched app or senderless clear is not permission to
+            // overwrite the current foreground job.
+            s.shell.recheck(root, now)
+        };
+        if changed {
+            self.push.pending = true;
+            self.subcalls.request_scan();
+        }
+    }
+
+    pub(super) fn shell_deadline(&self) -> Option<Instant> {
+        self.sessions
+            .iter()
+            .filter_map(|s| s.shell.deadline())
+            .min()
+    }
+
+    pub(super) fn tick_shells(&mut self, now: Instant) {
+        let mut scan = false;
+        for s in &mut self.sessions {
+            if !s.shell.deadline().is_some_and(|due| due <= now) {
+                continue;
+            }
+            let Some(root) = s.shell_root().filter(|_| s.shell.binding == s.core_id) else {
+                self.push.pending |= s.shell.active.is_some();
+                s.shell = Shell::default();
+                continue;
+            };
+            scan |= s.shell.scan_due(now);
+            if s.shell.active.as_ref().is_some_and(|a| a.deadline() <= now)
+                && s.shell.recheck(root, now)
+            {
+                self.push.pending = true;
+                scan = true;
+            }
+        }
+        if scan {
+            self.subcalls.request_scan();
+        }
+    }
+}

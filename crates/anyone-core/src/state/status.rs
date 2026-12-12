@@ -66,7 +66,7 @@ impl Lifecycle {
         }
     }
 
-    fn from_program(status: &ProgramStatus) -> Option<Self> {
+    pub(super) fn from_program(status: &ProgramStatus) -> Option<Self> {
         Some(match (status.state, status.kind) {
             (0 | 2, _) => Self::Ready,
             (1, _) => Self::Running,
@@ -154,11 +154,21 @@ impl State {
         summary: &Summary,
     ) -> Result<(), Error> {
         let s = &mut self.sessions[index];
-        if summary.seen_program_status && !s.row.seen_program_status {
+        // An embedded Agent is display-only. Its reports must neither
+        // mute the next shell command permanently nor produce notifications.
+        let shell = s.row.agent_kind == "shell";
+        if shell && (s.foreground_agent().is_some() || summary.program_report_at.is_some()) {
+            return Ok(());
+        }
+        if !shell && summary.seen_program_status && !s.row.seen_program_status {
             s.row.seen_program_status = true;
             self.store.mark_program_status_seen(&s.row.id)?;
         }
-        if !s.row.seen_program_status && !summary.replay_baseline && !s.row.closing && !s.ended() {
+        if (shell || !s.row.seen_program_status)
+            && !summary.replay_baseline
+            && !s.row.closing
+            && !s.ended()
+        {
             for notification in &summary.notifications {
                 if notification.has_user_input
                     && foreground_at(&self.foreground, notification.at) != Some(s.uuid)
