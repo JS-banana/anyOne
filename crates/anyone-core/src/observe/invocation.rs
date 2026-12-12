@@ -11,6 +11,7 @@ pub(super) struct Invocation<'a> {
     pub cd: Option<&'a Path>,
     pub output: Option<&'a Path>,
     pub codex_run: Option<CodexRun>,
+    pub agy_run: Option<AgyRun<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,7 +185,7 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"--exclude-dynamic-system-prompt-sections",
         ) => Flag,
         (Agy, b"--sandbox" | b"--remote-agent" | b"--new-project" | b"--remote-control") => Flag,
-        (Agy, b"-p" | b"--print") => Value,
+        (Agy, b"-p" | b"--print" | b"--prompt" | b"-r" | b"--resume") => Value,
         (Claude | Pi, b"-p" | b"--print") => Flag,
         (Pi, b"--list-models") => Optional,
         (
@@ -374,7 +375,8 @@ fn has_one_shot_marker(agent: AgentKind, mut args: &[&OsStr]) -> bool {
                 }
             }
         } else if agent != AgentKind::Codex
-            && matches!(option, b"-p" | b"--print")
+            && (matches!(option, b"-p" | b"--print")
+                || (agent == AgentKind::Agy && option == b"--prompt"))
             && (agent == AgentKind::Agy || inline.is_none())
         {
             return true;
@@ -420,6 +422,58 @@ pub(super) fn parse<'a>(
     has_one_shot_marker(agent, args).then(|| extract(agent, args))
 }
 
+pub(super) struct AgyRun<'a> {
+    pub resume: Option<Uuid>,
+    pub prompt: Option<&'a str>,
+}
+
+// Restrict attribution to a single direct, local print invocation. Keep
+// explicit claims for conflict detection even if output isn't JSON.
+fn agy_run<'a>(mut args: &[&'a OsStr]) -> Option<AgyRun<'a>> {
+    let mut resume = None;
+    let mut prompt = None;
+    let mut format = None;
+    while let Some((&raw, rest)) = args.split_first() {
+        args = rest;
+        let (option, inline) = split_option(raw);
+        match option {
+            b"--sandbox" | b"--disable-slash-commands" | b"--verbose" if inline.is_none() => {
+                continue;
+            }
+            b"-p" | b"--print" | b"--prompt" | b"--conversation" | b"-r" | b"--resume"
+            | b"--output-format" | b"--print-timeout" | b"--model" | b"--effort"
+            | b"--settings" | b"--mode" | b"--input-format" | b"--add-dir" => (),
+            _ => return None,
+        }
+        let value = take_value(Arity::Value, inline, &mut args)?.to_str()?;
+        if value.is_empty() || (inline.is_none() && value.starts_with('-')) {
+            return None;
+        }
+        match option {
+            b"-p" | b"--print" | b"--prompt" => {
+                if prompt.replace(value).is_some()
+                    || value.trim().is_empty()
+                    || value.len() > 64 * 1024
+                    || value.contains("</USER_REQUEST>")
+                {
+                    return None;
+                }
+            }
+            b"--conversation" | b"-r" | b"--resume" => {
+                let id = Uuid::new(value.as_bytes().try_into().ok()?)?;
+                if resume.replace(id).is_some() {
+                    return None;
+                }
+            }
+            b"--input-format" if value != "text" => return None,
+            b"--output-format" if format.replace(value).is_some() => return None,
+            _ => (),
+        }
+    }
+    let prompt = prompt.filter(|_| format == Some("json"));
+    (resume.is_some() || prompt.is_some()).then_some(AgyRun { resume, prompt })
+}
+
 // A process node can survive ambiguous flags. Reading a transcript requires
 // an unambiguous local exec or an explicit resume UUID. Never retain prompts.
 fn codex_run(mut args: &[&OsStr]) -> Option<CodexRun> {
@@ -462,6 +516,7 @@ fn extract<'arg>(agent: AgentKind, mut args: &[&'arg OsStr]) -> Invocation<'arg>
         effort: None,
         cd: None,
         output: None,
+        agy_run: (agent == AgentKind::Agy).then(|| agy_run(args)).flatten(),
         codex_run: (agent == AgentKind::Codex)
             .then(|| codex_run(args))
             .flatten(),
@@ -526,6 +581,62 @@ mod tests {
         parse_with_stdout(args, executable, || {
             panic!("ordinary argv must not probe stdout")
         })
+    }
+
+    #[test]
+    fn agy_single_print_requires_an_unambiguous_local_json_request() {
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let run = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(OsStr::new).collect();
+            let p = parse(&args, Path::new("/bin/agy"))?;
+            let request = p.agy_run?;
+            Some((request.resume, request.prompt.map(str::to_owned)))
+        };
+        assert_eq!(
+            run(&[
+                "agy",
+                "--sandbox",
+                "--settings",
+                "{}",
+                "--model",
+                "gemini-4-neon-high",
+                "--output-format",
+                "json",
+                "-p",
+                "hi"
+            ]),
+            Some((None, Some("hi".into())))
+        );
+        for option in ["--conversation", "--resume", "-r"] {
+            let uuid = Uuid::new(id.as_bytes().try_into().unwrap());
+            assert_eq!(
+                run(&["agy", option, id, "--output-format=json", "--prompt=go"]),
+                Some((uuid, Some("go".into())))
+            );
+            assert_eq!(
+                run(&["agy", "--print", "hi", option, id]),
+                Some((uuid, None))
+            );
+        }
+        for tail in [
+            &["--continue"][..],
+            &["--project", "x"],
+            &["--remote-agent"],
+            &["--input-format", "stream-json"],
+            &["--conversation", "unknown"],
+            &["--resume", id, "-r", id],
+            &["--output-format", "text"],
+            &["-p", "another"],
+            &["--weird"],
+            &["other"],
+        ] {
+            let mut args = vec!["agy", "--output-format", "json", "-p", "go"];
+            args.extend_from_slice(tail);
+            assert_eq!(run(&args), None);
+        }
+        assert!(run(&["agy", "--output-format", "json", "-p", "-"]).is_none());
+        assert!(run(&["agy", "--output-format", "json", "-p", "</USER_REQUEST>"]).is_none());
+        assert!(run(&["agy", "--output-format", "json", "--", "-p", "anything"]).is_none());
     }
 
     #[test]

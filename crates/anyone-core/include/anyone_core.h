@@ -630,6 +630,10 @@ typedef struct {
   AnyoneText result_path;
   AnyoneSubcallWarning warning;
   AnyoneText warning_line;
+  /**
+   * An independently verified native event log can be opened after exit.
+   */
+  bool event_log;
 } AnyoneSubcallSnapshot;
 
 typedef struct {

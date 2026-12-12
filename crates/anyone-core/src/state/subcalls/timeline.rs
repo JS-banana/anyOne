@@ -19,6 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod agy;
+pub(super) use agy::AgyLog;
+
 const MAX_ITEMS: usize = 200;
 const MAX_TEXT: usize = 8192;
 const MAX_TOTAL: usize = 128 * 1024;
@@ -352,24 +355,40 @@ impl Reader {
             self.content.tokens,
         );
         self.due = None;
-        let status = match &call.rollout {
-            Link::Bound(turn) => self.read(
-                turn,
-                call.details
-                    .cwd
-                    .as_deref()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default(),
-                call.ended.is_some(),
-                now,
-                round,
-            ),
-            Link::Seeking(_) if call.ended.is_none() => {
-                self.due = Some(now + SCAN_INTERVAL);
-                Waiting
+        let status = if let Some(output) = call.agy_log.as_deref() {
+            match output.read(round) {
+                Ok(content) => {
+                    self.content = content;
+                    Complete
+                }
+                Err(Waiting) if self.final_reads < 2 => {
+                    self.final_reads += 1;
+                    self.due = Some(now + Duration::from_millis(250));
+                    Waiting
+                }
+                Err(Waiting) => Unavailable,
+                Err(status) => status,
             }
-            Link::Conflict(_) => Conflict,
-            Link::Unavailable | Link::Seeking(_) => Unavailable,
+        } else {
+            match &call.rollout {
+                Link::Bound(turn) => self.read(
+                    turn,
+                    call.details
+                        .cwd
+                        .as_deref()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default(),
+                    call.ended.is_some(),
+                    now,
+                    round,
+                ),
+                Link::Seeking(_) if call.ended.is_none() => {
+                    self.due = Some(now + SCAN_INTERVAL);
+                    Waiting
+                }
+                Link::Conflict(_) => Conflict,
+                Link::Unavailable | Link::Seeking(_) => Unavailable,
+            }
         };
         if matches!(status, Conflict | Replaced | Unavailable) {
             self.content = Content::default();
