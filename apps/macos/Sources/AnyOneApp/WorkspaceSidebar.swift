@@ -3,7 +3,15 @@ import SwiftUI
 
 @Observable @MainActor
 final class SidebarState {
-  var content = WorkspaceSidebarContent()
+  var content = WorkspaceSidebarContent() {
+    didSet {
+      if oldValue.selected != content.selected {
+        sessionSelectedAt = content.selected == nil ? nil : CACurrentMediaTime()
+      }
+    }
+  }
+  @ObservationIgnored private(set) var sessionSelectedAt: CFTimeInterval?
+  @ObservationIgnored private(set) var callSelectedAt: CFTimeInterval?
   var version = ""
   var now = Date()
   var subcallNow = Date()
@@ -12,7 +20,13 @@ final class SidebarState {
   var daemonRestartRequested = false
   var focusRequest = 0
   var expandedSubcalls: Set<UUID> = []
-  var viewedSubcallID: UInt64?
+  var viewedSubcallID: UInt64? {
+    didSet {
+      if oldValue != viewedSubcallID {
+        callSelectedAt = viewedSubcallID == nil ? nil : CACurrentMediaTime()
+      }
+    }
+  }
   @ObservationIgnored var onSubcallTick: ((Date) -> Void)?
   @ObservationIgnored let projectAnchors = NSMapTable<NSNumber, NSView>.strongToWeakObjects()
   @ObservationIgnored private(set) var sessionTimeRefresh: Timer?
@@ -325,7 +339,10 @@ struct WorkspaceSidebar: View {
             }
           }
         }
-        .flowRail(.session, visible: state.showsFlow(reduceMotion: reduceMotion))
+        .flowRail(
+          .session, visible: state.showsFlow(reduceMotion: reduceMotion),
+          selectedAt: state.sessionSelectedAt
+        )
         .padding(.horizontal, 5)
         .padding(.bottom, 5)
       }

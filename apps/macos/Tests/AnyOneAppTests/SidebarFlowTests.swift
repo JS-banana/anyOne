@@ -47,16 +47,46 @@ struct SidebarFlowTests {
     }
 
     // A heartbeat or a change of selection must not restart a live branch.
-    view.update(running: [28, 184], selected: 84)
+    let event = SidebarSweep(y: 84, start: CACurrentMediaTime())
+    view.update(running: [28, 184], selected: event)
     #expect(strokes().first === first)
     let sweep = try #require(strokes().last)
     #expect(sweep.animation(forKey: "flow")?.repeatCount == 1)
     #expect(sweep.path?.currentPoint.y == 84)
-    view.update(running: [], selected: 84)
+    view.update(running: [], selected: event)
     #expect(first.superlayer == nil)
     #expect(strokes().last === sweep)
     view.update(running: [], selected: nil)
     #expect(strokes().isEmpty)
+  }
+
+  @Test func sameSelectionDoesNotReplayWhenRowsMoveOrReturnOnScreen() throws {
+    _ = NSApplication.shared
+    let view = SidebarFlowView(frame: NSRect(x: 0, y: 0, width: 23, height: 310))
+    let host = try #require(view.layer?.sublayers?.last)
+    let state = SidebarState()
+    let id = UUID()
+    state.content = .init(selected: id)
+    let selection = try #require(state.sessionSelectedAt)
+    state.viewedSubcallID = 3
+    let call = try #require(state.callSelectedAt)
+    state.content = .init(collapsed: [1], selected: id)
+    state.viewedSubcallID = 3
+    #expect(state.sessionSelectedAt == selection)
+    #expect(state.callSelectedAt == call)
+    state.viewedSubcallID = nil
+    #expect(state.callSelectedAt == nil)
+    #expect(state.sessionSelectedAt == selection)
+
+    let past = CACurrentMediaTime() - SidebarSweep.duration - 1
+    view.update(running: [], selected: SidebarSweep(y: 84, start: past))
+    view.update(running: [], selected: SidebarSweep(y: 193, start: past))
+    #expect(host.sublayers?.isEmpty != false)
+    view.update(running: [], selected: nil)
+    view.update(running: [], selected: SidebarSweep(y: 193, start: past))
+    #expect(host.sublayers?.isEmpty != false)
+    view.update(running: [], selected: SidebarSweep(y: 193, start: CACurrentMediaTime()))
+    #expect(host.sublayers?.first?.animation(forKey: "flow") != nil)
   }
 
   @Test func eachListRoutesItsOwnVisibleActivityAndHonorsReducedMotion() async throws {
@@ -71,11 +101,11 @@ struct SidebarFlowTests {
           VStack(spacing: 0) {
             Color.clear.frame(height: 40).flowDestination(running: true, selected: false)
           }
-          .flowRail(.subcall, visible: enabled)
+          .flowRail(.subcall, visible: enabled, selectedAt: nil)
           Color.clear.frame(height: 200)
           Color.clear.frame(height: 56).flowDestination(running: true, selected: false)
         }
-        .flowRail(.session, visible: enabled)
+        .flowRail(.session, visible: enabled, selectedAt: nil)
       }
       .frame(width: 300, height: 168)
     }

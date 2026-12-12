@@ -50,7 +50,9 @@ struct WorkspaceSidebarSubcalls: View {
                 }
             }
           }
-          .flowRail(.subcall, visible: state.showsFlow(reduceMotion: reduceMotion))
+          .flowRail(
+            .subcall, visible: state.showsFlow(reduceMotion: reduceMotion),
+            selectedAt: state.callSelectedAt)
         }
       }
       .padding(.bottom, 4)

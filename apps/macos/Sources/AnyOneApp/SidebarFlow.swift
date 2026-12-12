@@ -78,6 +78,7 @@ private struct FlowDestination: ViewModifier {
 private struct FlowRail: ViewModifier {
   let kind: SidebarTrack.Kind
   let visible: Bool
+  let selectedAt: CFTimeInterval?
 
   func body(content: Content) -> some View {
     content.overlayPreferenceValue(FlowTargets.self) { targets in
@@ -86,7 +87,8 @@ private struct FlowRail: ViewModifier {
           let positions = targets.map { proxy[$0.bounds].midY }
           let running = zip(positions, targets).compactMap { $1.running ? $0 : nil }
           let selected = zip(positions, targets).first { !$1.running }?.0
-          FlowOverlay(positions: running, selected: selected)
+          let sweep = selected.flatMap { y in selectedAt.map { SidebarSweep(y: y, start: $0) } }
+          FlowOverlay(positions: running, selected: sweep)
             .frame(width: kind.width + 5, height: proxy.size.height)
             .offset(x: kind.inset - 4)
         }
@@ -104,14 +106,22 @@ extension View {
     modifier(FlowDestination(running: running, selected: selected))
   }
 
-  func flowRail(_ kind: SidebarTrack.Kind, visible: Bool) -> some View {
-    modifier(FlowRail(kind: kind, visible: visible))
+  func flowRail(_ kind: SidebarTrack.Kind, visible: Bool, selectedAt: CFTimeInterval?) -> some View
+  {
+    modifier(FlowRail(kind: kind, visible: visible, selectedAt: selectedAt))
   }
+}
+
+/// Moving or remounting a row must not restart the selection animation.
+struct SidebarSweep: Equatable {
+  let y: CGFloat
+  let start: CFTimeInterval
+  static let duration: CFTimeInterval = 0.48
 }
 
 private struct FlowOverlay: NSViewRepresentable {
   let positions: [CGFloat]
-  let selected: CGFloat?
+  let selected: SidebarSweep?
 
   func makeNSView(context: Context) -> SidebarFlowView { SidebarFlowView() }
 
@@ -128,7 +138,7 @@ private struct FlowOverlay: NSViewRepresentable {
 @MainActor
 final class SidebarFlowView: NSView {
   private var running: [CGFloat] = []
-  private var selected: CGFloat?
+  private var selected: SidebarSweep?
   private let pulse = CALayer()
   private let sweep = CALayer()
   private var lastWidth: CGFloat = 0
@@ -151,7 +161,7 @@ final class SidebarFlowView: NSView {
     if lastWidth != bounds.width { redraw(runningChanged: true, selectionChanged: true) }
   }
 
-  func update(running: [CGFloat], selected: CGFloat?) {
+  func update(running: [CGFloat], selected: SidebarSweep?) {
     let runningChanged = running != self.running
     let selectionChanged = selected != self.selected
     guard runningChanged || selectionChanged else { return }
@@ -165,11 +175,19 @@ final class SidebarFlowView: NSView {
     CATransaction.begin()
     defer { CATransaction.commit() }
     CATransaction.setDisableActions(true)
-    if runningChanged { draw(pulse, to: running, repeating: true) }
-    if selectionChanged { draw(sweep, to: selected.map { [$0] } ?? [], repeating: false) }
+    if runningChanged { draw(pulse, to: running) }
+    if selectionChanged {
+      sweep.sublayers = nil
+      if let selected, CACurrentMediaTime() < selected.start + SidebarSweep.duration {
+        draw(sweep, to: [selected.y], start: selected.start)
+      }
+    }
   }
 
-  private func draw(_ host: CALayer, to ends: [CGFloat], repeating: Bool) {
+  private func draw(
+    _ host: CALayer, to ends: [CGFloat], start selectionStart: CFTimeInterval? = nil
+  ) {
+    let repeating = selectionStart == nil
     host.sublayers = nil
     guard let bottom = ends.max(), bottom >= 7, bounds.width > 5 else { return }
     let track = CGRect(x: 4, y: 0, width: bounds.width - 5, height: bottom + 4)
@@ -179,9 +197,9 @@ final class SidebarFlowView: NSView {
     }
     host.frame = CGRect(x: 0, y: 0, width: bounds.width, height: track.height)
     let pitch: CGFloat = repeating ? 88 : bottom + bounds.width + 40
-    let duration = repeating ? 1.8 : min(0.68, 0.26 + bottom / 850)
+    let duration = repeating ? 1.8 : SidebarSweep.duration
     let now = CACurrentMediaTime()
-    let start = repeating ? now - now.truncatingRemainder(dividingBy: duration) : now
+    let start = selectionStart ?? (now - now.truncatingRemainder(dividingBy: duration))
 
     // Align the tips of the soft trail and its bright leading edge.
     for (length, width, alpha) in [(18.0, 3.0, 0.24), (9.0, 2.0, 0.72), (1.0, 3.0, 1.0)] {
