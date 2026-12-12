@@ -28,6 +28,8 @@ struct WorkspaceInstanceTests {
     let preferences = SidebarPreferences.load(for: instance)
     #expect(preferences.width == SidebarPreferences().width)
     #expect(preferences.collapsed.isEmpty)
+    TerminalFontSize(18).save(for: instance)
+    #expect(TerminalFontSize.load(for: instance) == .standard)
     #expect(WorkspaceNotifications(instance: instance) { _ in } == nil)
   }
 

@@ -192,11 +192,14 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         if let self, !self.terminating { self.notifications?.deliver(notification) }
       })
       self.workspace = workspace
-      let preferences = await onUtility { [instance] in SidebarPreferences.load(for: instance) }
+      let (preferences, fontSize) = await onUtility { [instance] in
+        (SidebarPreferences.load(for: instance), TerminalFontSize.load(for: instance))
+      }
       openingWorkspace = nil
       guard !terminating else { return }
       mainWindow?.setSidebarPreferences(preferences, persist: true)
-      mainWindow?.connect(workspace)
+      mainWindow?.onTerminalFontSizeChanged = { [instance] in $0.save(for: instance) }
+      mainWindow?.connect(workspace, fontSize: fontSize)
       _ = workspace.observe { [weak self] snapshot in self?.updateSystemIntegration(snapshot) }
       if let snapshot = workspace.snapshot { updateSystemIntegration(snapshot) }
       showWindow()

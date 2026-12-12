@@ -896,6 +896,96 @@ extension PTYSessionTests {
     return false
   }
 
+  @Test @MainActor func terminalZoomUpdatesAllLiveGridsAndKeepsTheSameSessions() async throws {
+    _ = NSApplication.shared
+    let native = VisibleKeyWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1080, height: 660),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { main, workspace, project, profile, cwd in
+      let (one, two) = try await createPair(
+        workspace, project: project.id, preset: profile.id, cwd: cwd)
+      let runtime = try #require(workspace.terminalRuntime)
+      let view = try #require(main.terminal)
+      main.selectSession(one)
+      native.contentView?.layoutSubtreeIfNeeded()
+      let surface = TerminalSurfaceSize(width: 780, height: 600, scale: 1)
+      view.updateSurface(surface, attached: true, showing: true)
+      let a = try await waitForBinding(one, view: view, workspace: workspace)
+      let b = try #require(workspace.snapshot?.sessions.first { $0.id == two }?.coreID)
+      try await waitForTerminalModes(
+        runtime, readyText: [(a, project.name), (b, cwd.lastPathComponent)])
+      for id in [a, b] {
+        TerminalInputSession(runtime: runtime, id: id).send(
+          .text("\r\n" + String(repeating: "x", count: 240) + "\r\n"))
+      }
+      let initialRenderer = try #require(await view.renderIdentity())
+      let menu = try #require(
+        main.workspaceMenus().compactMap(\.submenu).first { $0.title == "显示" })
+      let reset = try #require(menu.items.first { $0.keyEquivalent == "0" })
+      #expect(!main.validateMenuItem(reset))
+      @MainActor func zoom(_ code: UInt16, _ text: String, shift: Bool = false) throws {
+        let event = try #require(
+          NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: shift ? [.command, .shift] : .command,
+            timestamp: 1, windowNumber: native.windowNumber, context: nil, characters: text,
+            charactersIgnoringModifiers: text, isARepeat: false, keyCode: code))
+        try #require(native.performKeyEquivalent(with: event))
+      }
+      @MainActor func waitForGrids(_ points: Int, surface: TerminalSurfaceSize) async throws {
+        try await until { view.fontSize.points == points }
+        let measured = await onUtility {
+          let metrics = TerminalFonts(scale: surface.scale, size: TerminalFontSize(points)).metrics
+          let grid = surface.grid(metrics)
+          let limit = ContinuousClock.now + .seconds(4)
+          repeat {
+            if [a, b].allSatisfy({ id in
+              // Observe VT geometry without requesting a background render frame.
+              let text = anyone_session_screen_text(runtime.raw, id)
+              defer { anyone_screen_text_free(text) }
+              let rows = String(
+                decoding: UnsafeBufferPointer(
+                  start: text.text.ptr, count: text.text.len), as: UTF8.self
+              )
+              .split(separator: "\n", omittingEmptySubsequences: false)
+              return rows.count == Int(grid.rows)
+                && rows.contains {
+                  $0.utf8.count == Int(grid.cols) && $0.allSatisfy { $0 == "x" }
+                }
+            }) {
+              return true
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+          } while ContinuousClock.now < limit
+          return false
+        }
+        try #require(
+          measured, "Both terminal grids should reflect \(points) pt at \(surface.scale)×")
+      }
+      try zoom(24, "=")
+      try zoom(24, "+", shift: true)
+      try zoom(24, "+")
+      #expect(main.terminalFontSize.points == 17)
+      #expect(main.validateMenuItem(reset))
+      try await waitForGrids(17, surface: surface)
+      main.selectSession(two)
+      _ = try await waitForBinding(two, view: view, workspace: workspace)
+      try zoom(27, "-")
+      let retina = TerminalSurfaceSize(width: 1560, height: 1200, scale: 2)
+      view.updateSurface(retina, attached: true, showing: true)
+      try await waitForGrids(16, surface: retina)
+      view.updateSurface(retina, attached: false, showing: false)
+      try zoom(29, "0")
+      try await until { view.fontSize == .standard }
+      view.updateSurface(retina, attached: true, showing: true)
+      _ = try await waitForBinding(two, view: view, workspace: workspace)
+      try await waitForGrids(14, surface: retina)
+      #expect(!main.validateMenuItem(reset))
+      #expect(main.selection == two && view.inputSession?.id == b)
+      #expect(workspace.snapshot?.sessions.first(where: { $0.id == one })?.coreID == a)
+      #expect(await view.renderIdentity()?.0 == initialRenderer.0)
+    }
+  }
+
   @Test @MainActor func escapeAndNumberedShortcutsFollowTheFocusedView() async throws {
     _ = NSApplication.shared
     let nativeWindow = VisibleKeyWorkspaceWindow(
