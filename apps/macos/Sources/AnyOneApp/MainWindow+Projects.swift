@@ -30,7 +30,7 @@ extension MainWindow {
     guard let workspace, window.attachedSheet == nil,
       let project = snapshotValue?.projects.first(where: { $0.id == id })
     else { return }
-    let alert = Self.projectRemovalAlert(project.name)
+    let alert = Self.projectRemovalAlert(project.name, instance: window.instance)
     alert.beginSheetModal(for: window) { [weak self] response in
       guard response == .alertSecondButtonReturn else { return }
       workspace.submit(.removeProject(id)) { [weak self] result in
@@ -41,10 +41,12 @@ extension MainWindow {
     }
   }
 
-  static func projectRemovalAlert(_ name: String) -> NSAlert {
+  static func projectRemovalAlert(
+    _ name: String, instance: WorkspaceInstance = .standard
+  ) -> NSAlert {
     let alert = NSAlert()
     alert.alertStyle = .warning
-    alert.messageText = "移除「\(name)」？"
+    alert.messageText = instance.title("移除「\(name)」？")
     alert.informativeText = "移除会清除该项目的会话记录和保留的终端画面。"
     let cancel = alert.addButton(withTitle: "取消")
     cancel.keyEquivalent = "\r"
@@ -114,7 +116,7 @@ extension MainWindow {
       guard let self, self.selectionRevision == revision, self.window.isVisible,
         self.window.attachedSheet == nil
       else { return }
-      let alert = Self.missingTerminalAlert()
+      let alert = Self.missingTerminalAlert(instance: self.window.instance)
       alert.beginSheetModal(for: self.window) { [weak self] response in
         guard response == .alertSecondButtonReturn else { return }
         self?.openTerminal(in: project, cwd: cwd, revision: revision, rebuildIfMissing: true)
@@ -122,9 +124,9 @@ extension MainWindow {
     }
   }
 
-  static func missingTerminalAlert() -> NSAlert {
+  static func missingTerminalAlert(instance: WorkspaceInstance = .standard) -> NSAlert {
     let alert = NSAlert()
-    alert.messageText = "终端预设已删除"
+    alert.messageText = instance.title("终端预设已删除")
     alert.informativeText = "将用默认设置重建预设并打开终端，原来的自定义选项不会恢复。"
     alert.addButton(withTitle: "取消").keyEquivalent = "\r"
     alert.addButton(withTitle: "重建并打开")
@@ -219,6 +221,28 @@ extension MainWindow {
     prompt: String, directory: URL?, completion: @escaping (URL) -> Void
   ) {
     guard window.isVisible, window.attachedSheet == nil else { return }
+    // NSOpenPanel reads and persists the last directory in the app domain,
+    // even when the workspace has a different HOME. Keep the standard picker
+    // unchanged and never construct it for an isolated instance.
+    if let sheet = Self.isolatedDirectoryPrompt(
+      prompt: prompt, directory: directory, instance: window.instance)
+    {
+      let field = sheet.field
+      sheet.alert.beginSheetModal(for: window) { [weak self] response in
+        guard response == .alertFirstButtonReturn else { return }
+        let path = field.stringValue
+        Task {
+          let selected = await onUtility { Self.existingDirectory(path) }
+          guard let self, self.window.isVisible else { return }
+          guard let selected else {
+            self.showCommandError("无法使用此目录", "请输入可访问的文件夹完整路径。")
+            return
+          }
+          completion(selected)
+        }
+      }
+      return
+    }
     let panel = NSOpenPanel()
     panel.prompt = prompt
     panel.canChooseDirectories = true
@@ -228,6 +252,37 @@ extension MainWindow {
     panel.beginSheetModal(for: window) { result in
       if result == .OK, let url = panel.url { completion(url) }
     }
+  }
+
+  static func isolatedDirectoryPrompt(
+    prompt: String, directory: URL?, instance: WorkspaceInstance
+  ) -> (alert: NSAlert, field: NSTextField)? {
+    guard case .isolated = instance else { return nil }
+    let alert = NSAlert()
+    alert.messageText = instance.title(prompt)
+    alert.informativeText = "输入文件夹的完整路径。测试实例不会记住上次选择的目录。"
+    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 378, height: 24))
+    field.setAccessibilityLabel("文件夹路径")
+    field.placeholderString = "/Users/…"
+    field.stringValue = directory?.path ?? ""
+    field.usesSingleLineMode = true
+    field.cell?.isScrollable = true
+    alert.accessoryView = field
+    alert.window.initialFirstResponder = field
+    alert.addButton(withTitle: prompt)
+    alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+    return (alert, field)
+  }
+
+  nonisolated static func existingDirectory(_ path: String) -> URL? {
+    guard path.hasPrefix("/"), !path.contains("\0"), !path.contains(where: \.isNewline) else {
+      return nil
+    }
+    let url = URL(filePath: path, directoryHint: .isDirectory)
+    guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+      return nil
+    }
+    return url
   }
 
   nonisolated static func subdirectory(_ url: URL, of root: URL) -> String? {
@@ -259,7 +314,7 @@ extension MainWindow {
   func showCommandError(_ title: String, _ reason: String) {
     guard window.isVisible else { return }
     let alert = NSAlert()
-    alert.messageText = title
+    alert.messageText = window.instance.title(title)
     alert.informativeText = reason
     alert.addButton(withTitle: "好")
     alert.beginSheetModal(for: window)

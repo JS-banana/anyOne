@@ -8,8 +8,10 @@ final class WorkspaceNotifications: NSObject, UNUserNotificationCenterDelegate {
   private let select: @MainActor (UUID) -> Void
   private var authorization: Task<Bool, Never>?
 
-  init?(select: @escaping @MainActor (UUID) -> Void) {
-    guard Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil else {
+  init?(instance: WorkspaceInstance, select: @escaping @MainActor (UUID) -> Void) {
+    guard instance == .standard, Bundle.main.bundleURL.pathExtension == "app",
+      Bundle.main.bundleIdentifier != nil
+    else {
       return nil
     }
     self.select = select

@@ -1,21 +1,89 @@
-import Foundation
+import AppKit
 import Testing
 
 @testable import AnyOneApp
 
 struct WorkspaceInstanceTests {
-  @Test func selectsAnExistingProcessWithTheSameBundleID() {
-    let id = "com.example.anyone"
-    let now = Date(timeIntervalSince1970: 10)
-    #expect(existingInstance(bundleID: id, ownPID: 42, candidates: [(42, id, now)]) == nil)
-    let candidates: [(pid_t, String?, Date?)] = [
-      (2, nil, .distantPast),
-      (10, "com.example.other", .distantPast),
-      (42, id, now),
-      (100, id, nil),
-      (55, id, now.addingTimeInterval(-1)),
-      (36, id, now.addingTimeInterval(-2)),
+  @Test func onlyTheUniqueMatchingInstanceCanBeActivated() {
+    let instance = WorkspaceInstance.standard
+    let pids: [pid_t] = [42, -1, 20, 36]
+    #expect(instance.activationTarget(ownPID: 42, candidates: pids) { $0 == 36 } == 36)
+    #expect(instance.activationTarget(ownPID: 42, candidates: pids) { $0 <= 0 || $0 == 42 } == nil)
+    #expect(instance.activationTarget(ownPID: 42, candidates: pids) { _ in true } == nil)
+    #expect(instance.activationTarget(ownPID: 42, candidates: pids) { _ in false } == nil)
+  }
+
+  @Test func isolatedLaunchDoesNotInspectOtherProcesses() {
+    var inspected: [pid_t] = []
+    let target = WorkspaceInstance.isolated(100).activationTarget(ownPID: 100, candidates: [2, 4]) {
+      inspected.append($0)
+      return true
+    }
+    #expect(target == nil)
+    #expect(inspected.isEmpty)
+  }
+
+  @MainActor @Test func isolatedStartupUsesFreshPreferencesAndSkipsNotifications() {
+    let instance = WorkspaceInstance.isolated(12345)
+    let preferences = SidebarPreferences.load(for: instance)
+    #expect(preferences.width == SidebarPreferences().width)
+    #expect(preferences.collapsed.isEmpty)
+    #expect(WorkspaceNotifications(instance: instance) { _ in } == nil)
+  }
+
+  @MainActor @Test func directoryEntryUsesAMarkedSheetOnlyWhenIsolated() throws {
+    _ = NSApplication.shared
+    let root = URL(filePath: "/tmp/example", directoryHint: .isDirectory)
+    #expect(
+      MainWindow.isolatedDirectoryPrompt(
+        prompt: "添加项目", directory: root, instance: .standard) == nil)
+    let empty = try #require(
+      MainWindow.isolatedDirectoryPrompt(
+        prompt: "添加项目", directory: nil, instance: .isolated(12345)))
+    #expect(empty.alert.messageText == "测试实例 12345 · 添加项目")
+    #expect(empty.field.stringValue.isEmpty)
+    #expect(empty.alert.accessoryView === empty.field)
+    #expect(empty.alert.window.initialFirstResponder === empty.field)
+    #expect(empty.alert.buttons.last?.keyEquivalent == "\u{1b}")
+    let worktree = try #require(
+      MainWindow.isolatedDirectoryPrompt(
+        prompt: "选择工作目录", directory: root, instance: .isolated(12345)))
+    #expect(worktree.field.stringValue == root.path)
+    #expect(worktree.alert.buttons.first?.title == "选择工作目录")
+  }
+
+  @Test func isolatedDirectoryEntryRejectsFilesAndRelativePaths() throws {
+    let root = URL(filePath: "/tmp/目录 \(UUID().uuidString)", directoryHint: .isDirectory)
+    let file = root.appending(path: "sample")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try Data().write(to: file)
+    #expect(MainWindow.existingDirectory(root.path)?.path == root.path)
+    for path in [
+      "", "relative", "~/Documents", file.path, root.path + "/missing", root.path + "\0suffix",
+    ] {
+      #expect(MainWindow.existingDirectory(path) == nil)
+    }
+  }
+
+  @MainActor @Test func markerUsesTheSamePIDAcrossWindowsAndDestructiveSheets() {
+    _ = NSApplication.shared
+    let instance = WorkspaceInstance.isolated(12345)
+    let main = MainWindow(size: NSSize(width: 720, height: 440), instance: instance)
+    let settings = ProfileSettingsWindow(instance: instance)
+    #expect(main.window.title == "测试实例 12345 · anyOne")
+    #expect(settings.window.title == "测试实例 12345 · 设置")
+    let alerts = [
+      MainWindow.daemonRestartAlert(aliveSessions: 1, instance: instance),
+      MainWindow.projectRemovalAlert("项目", instance: instance),
     ]
-    #expect(existingInstance(bundleID: id, ownPID: 42, candidates: candidates) == 36)
+    for alert in alerts {
+      #expect(alert.messageText.hasPrefix("测试实例 12345 · "))
+      #expect(alert.buttons.first?.title == "取消")
+      #expect(alert.buttons.last?.hasDestructiveAction == true)
+    }
+    #expect(WorkspaceInstance.standard.marker == nil)
+    #expect(WorkspaceInstance.standard.title("anyOne") == "anyOne")
+    #expect(ProfileSettingsWindow().window.title == "设置")
   }
 }

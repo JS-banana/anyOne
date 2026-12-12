@@ -218,6 +218,9 @@ struct WorkspacePresentationTests {
   @Test @MainActor func missingTerminalRequiresAnExplicitRebuild() {
     _ = NSApplication.shared
     let alert = MainWindow.missingTerminalAlert()
+    #expect(alert.messageText == "终端预设已删除")
+    let isolated = MainWindow.missingTerminalAlert(instance: .isolated(12345))
+    #expect(isolated.messageText == "测试实例 12345 · 终端预设已删除")
     #expect(alert.buttons.map(\.title) == ["取消", "重建并打开"])
     #expect(alert.buttons.first?.keyEquivalent == "\r")
     #expect(alert.buttons.last?.keyEquivalent != "\r")

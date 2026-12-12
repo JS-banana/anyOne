@@ -45,6 +45,53 @@ struct ProfileSettingsTests {
     #expect(submissions.count == 1)
   }
 
+  @Test @MainActor func longArgumentsKeepTheEntireCommandInTheFixedWidthForm() throws {
+    _ = NSApplication.shared
+    let settings = ProfileSettingsWindow()
+    let view = try #require(settings.window.contentView)
+    var first = WorkspaceSnapshot.Profile(
+      id: 1, agentKind: "codex", name: "codex", model: "gpt-6.2-astra", effort: "low",
+      optionAsAlt: AnyoneAltBoth.rawValue, isDefault: true, extraArgs: "--no-daemon")
+    let second = profile(id: 2)
+    settings.receive([first, second])
+    view.layoutSubtreeIfNeeded()
+    let originalWidth = view.bounds.width
+    let preview = try #require(
+      control(NSTextField.self, labeled: "将运行", in: view))
+    let lineHeight = preview.frame.height
+    let args = try #require(control(NSTextField.self, labeled: "额外参数", in: view))
+    #expect(args.cell?.isScrollable == true)
+
+    first.extraArgs += " --sandbox read-only -c check_for_update_on_startup=false"
+    settings.receive([first, second])
+    view.layoutSubtreeIfNeeded()
+    #expect(view.bounds.width == originalWidth)
+    #expect(preview.frame.height > lineHeight)
+    #expect(preview.stringValue.hasSuffix(first.extraArgs))
+    #expect(preview.toolTip == preview.stringValue)
+    #expect(preview.isSelectable)
+
+    first.extraArgs +=
+      " -c project_doc_max_bytes=4096 --add-dir /tmp/" + String(repeating: "a", count: 200)
+    settings.receive([first, second])
+    view.layoutSubtreeIfNeeded()
+    #expect(view.bounds.width == originalWidth)
+    #expect(preview.frame.height <= 3 * lineHeight)
+    #expect(preview.stringValue.hasSuffix(first.extraArgs))
+    #expect(preview.toolTip == preview.stringValue)
+
+    let invalid = first.extraArgs + " '"
+    settings.setValue(invalid, for: .extraArgs)
+    settings.commit(.extraArgs, value: invalid)
+    view.layoutSubtreeIfNeeded()
+    #expect(settings.fieldError(.extraArgs) == "单引号未闭合。")
+    #expect(view.bounds.width == originalWidth)
+    settings.select(2)
+    view.layoutSubtreeIfNeeded()
+    #expect(preview.frame.height == lineHeight)
+    #expect(view.bounds.width == originalWidth)
+  }
+
   @Test @MainActor func lateSnapshotsAndFailuresFollowTheEditedPreset() throws {
     _ = NSApplication.shared
     var commands: [WorkspaceRuntime.Command] = []
@@ -105,7 +152,7 @@ struct ProfileSettingsTests {
     }
     settings.receive([profile(id: 1, env: "BASE=1")])
     let root = try #require(settings.window.contentView)
-    let editor = try #require(environmentEditor(in: root))
+    let editor = try #require(control(NSTextView.self, labeled: "环境变量", in: root))
     #expect(settings.window.makeFirstResponder(editor))
     editor.string = "BASE=1\nFINAL=2"
 
@@ -145,10 +192,10 @@ struct ProfileSettingsTests {
       optionAsAlt: AnyoneAltBoth.rawValue, isDefault: id == 1, extraEnv: env)
   }
 
-  @MainActor private func environmentEditor(in view: NSView) -> NSTextView? {
-    if let editor = view as? NSTextView, editor.accessibilityLabel() == "环境变量" {
-      return editor
-    }
-    return view.subviews.lazy.compactMap { environmentEditor(in: $0) }.first
+  @MainActor private func control<T: NSView>(
+    _ type: T.Type, labeled label: String, in view: NSView
+  ) -> T? {
+    if let field = view as? T, field.accessibilityLabel() == label { return field }
+    return view.subviews.lazy.compactMap { control(type, labeled: label, in: $0) }.first
   }
 }

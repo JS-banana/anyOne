@@ -75,7 +75,8 @@ extension TerminalView {
     confirmingPaste = true
     let alert = NSAlert()
     alert.alertStyle = .warning
-    alert.messageText = "粘贴内容包含换行或控制字符，确认粘贴到终端？"
+    let instance = (window as? WorkspaceWindow)?.instance ?? .current
+    alert.messageText = instance.title("粘贴内容包含换行或控制字符，确认粘贴到终端？")
     alert.informativeText = "确认后，其中的控制字符会被替换为空格。"
     alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
     alert.addButton(withTitle: "粘贴")

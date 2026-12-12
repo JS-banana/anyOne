@@ -26,7 +26,7 @@ extension MainWindow {
     }
     if WorkspacePresentation.isLive(session) {
       let alert = NSAlert()
-      alert.messageText = "关闭「\(WorkspacePresentation.title(session))」？"
+      alert.messageText = window.instance.title("关闭「\(WorkspacePresentation.title(session))」？")
       alert.informativeText =
         session.agentKind == "shell" ? "关闭后终端进程会结束。" : "关闭后 Agent 进程会结束。"
       alert.alertStyle = .warning
@@ -47,7 +47,7 @@ extension MainWindow {
       let workspace, window.attachedSheet == nil
     else { return }
     let alert = NSAlert()
-    alert.messageText = "改名"
+    alert.messageText = window.instance.title("改名")
     let name = NSTextField(frame: NSRect(x: 0, y: 0, width: 270, height: 24))
     name.stringValue = session.title ?? ""
     name.placeholderString = WorkspacePresentation.title(session)

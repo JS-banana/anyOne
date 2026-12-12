@@ -128,9 +128,39 @@ struct UISnapshot: Sendable {
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let settings = try settingsPNG(error: false)
     let settingsError = try settingsPNG(error: true)
+    let settingsLong = try settingsPNG(
+      error: false, args: "--no-daemon --sandbox read-only -c check_for_update_on_startup=false")
+    let isolated = WorkspaceInstance.isolated(12345)
+    let testWindow = MainWindow(size: NSSize(width: 720, height: size.height), instance: isolated)
+    testWindow.showSnapshot(
+      populated, selected: focused, collapsed: [], now: now,
+      preview: SnapshotTerminal(image: terminal))
+    testWindow.toggleSidebar(nil)
+    let testSettings = try settingsPNG(error: false, instance: isolated)
+    func sheetPNG(_ alert: NSAlert) throws -> Data {
+      alert.window.appearance = testWindow.window.appearance
+      alert.layout()
+      guard let view = alert.window.contentView else { throw Failure.window }
+      // The sheet's backdrop is normally composited by the window server.
+      view.wantsLayer = true
+      view.layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
+      guard let png = Self.png(for: view) else { throw Failure.window }
+      return png
+    }
+    guard let testPNG = testWindow.snapshotPNG(),
+      let prompt = MainWindow.isolatedDirectoryPrompt(
+        prompt: "添加项目", directory: nil, instance: isolated)
+    else { throw Failure.window }
+    let confirmation = try sheetPNG(
+      MainWindow.daemonRestartAlert(aliveSessions: 3, instance: isolated))
+    let directoryPrompt = try sheetPNG(prompt.alert)
     let written = await onUtility {
       do {
         try mainPNG.write(to: output, options: .atomic)
+        try testPNG.write(to: output(withSuffix: "isolated"), options: .atomic)
+        try testSettings.write(to: output(withSuffix: "isolated-settings"), options: .atomic)
+        try confirmation.write(to: output(withSuffix: "isolated-confirmation"), options: .atomic)
+        try directoryPrompt.write(to: output(withSuffix: "isolated-directory"), options: .atomic)
         try emptyPNG.write(to: output(withSuffix: "empty"), options: .atomic)
         try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
@@ -141,6 +171,7 @@ struct UISnapshot: Sendable {
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
+        try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
         for (suffix, png) in telemetry + sidebars {
           try png.write(to: output(withSuffix: suffix), options: .atomic)
         }
@@ -189,14 +220,16 @@ struct UISnapshot: Sendable {
     ]
   }
 
-  @MainActor private func settingsPNG(error: Bool) throws -> Data {
-    let settings = ProfileSettingsWindow()
+  @MainActor private func settingsPNG(
+    error: Bool, args: String = "--no-daemon", instance: WorkspaceInstance = .standard
+  ) throws -> Data {
+    let settings = ProfileSettingsWindow(instance: instance)
     let presets = AgentAppearance.kinds.enumerated().map { index, kind in
       WorkspaceSnapshot.Profile(
         id: Int64(index + 1), agentKind: kind, name: AgentAppearance.name(kind),
         model: kind == "codex" ? "gpt-6.2-sol" : nil,
         effort: kind == "codex" ? "high" : nil, optionAsAlt: AnyoneAltBoth.rawValue,
-        isDefault: true, extraArgs: kind == "codex" ? "--no-daemon" : "",
+        isDefault: true, extraArgs: kind == "codex" ? args : "",
         extraEnv: kind == "codex" ? "RUST_LOG=warn\nTZ=Asia/Taipei" : "",
         sortOrder: Int64(index))
     }

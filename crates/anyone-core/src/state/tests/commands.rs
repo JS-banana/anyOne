@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn app_lock_lookup_distinguishes_homes_and_follows_ancestor_aliases() {
+    let tmp = temp();
+    let home = tmp.path().join("first");
+    let other = tmp.path().join("second");
+    let pid = std::process::id() as i32;
+    let (lock, resolved) = instance::acquire(&home).unwrap();
+    let (unheld, _) = instance::acquire(&other).unwrap();
+    drop(unheld);
+    assert!(has_open_app_lock(&home, pid));
+    assert!(has_open_app_lock(&resolved, pid));
+    assert!(!has_open_app_lock(&other, pid));
+    assert!(!has_open_app_lock(&home, -1));
+    drop(lock);
+    assert!(!has_open_app_lock(&home, pid));
+}
+
+#[test]
 fn app_lock_survives_close_and_is_not_inherited() {
     let temp = temp();
     let f = Fixture::new(temp.path());

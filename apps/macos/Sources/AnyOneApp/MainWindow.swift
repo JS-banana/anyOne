@@ -58,7 +58,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let status: NSTextField
 
   init(
-    size: NSSize, terminal: TerminalView? = nil, submitSubcallCommand: SubmitSubcallCommand? = nil,
+    size: NSSize, terminal: TerminalView? = nil, instance: WorkspaceInstance = .standard,
+    submitSubcallCommand: SubmitSubcallCommand? = nil,
     nativeWindow: WorkspaceWindow? = nil, titleClock: @escaping () -> Date = Date.init
   ) {
     window =
@@ -74,6 +75,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     self.titleClock = titleClock
     super.init()
     window.delegate = self
+    window.instance = instance
+    titleBar.rootView.instance = instance
     sidebarHost.sizingOptions = []
     titleBar.sizingOptions = []
     titleBar.safeAreaRegions = []
@@ -210,7 +213,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       split.view.trailingAnchor.constraint(equalTo: root.trailingAnchor),
     ])
 
-    window.title = "anyOne"
+    window.title = instance.title("anyOne")
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
     window.appearance = NSAppearance(named: .darkAqua)
@@ -337,7 +340,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func setSidebarPreferences(_ preferences: SidebarPreferences, persist: Bool) {
     sidebarPreferences = preferences
-    savesSidebar = persist
+    savesSidebar = persist && window.instance == .standard
     restoreSidebarWidth()
     updateSidebar()
   }
@@ -417,9 +420,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateTimeRefresh()
   }
 
-  static func daemonRestartAlert(aliveSessions: Int) -> NSAlert {
+  static func daemonRestartAlert(
+    aliveSessions: Int, instance: WorkspaceInstance = .standard
+  ) -> NSAlert {
     let alert = NSAlert()
-    alert.messageText = "更新守护进程？"
+    alert.messageText = instance.title("更新守护进程？")
     alert.informativeText = "将结束 \(aliveSessions) 个运行中的会话（Agent 进程会退出）。点开会话时会按原对话恢复。"
     alert.alertStyle = .warning
     let cancel = alert.addButton(withTitle: "取消")
@@ -435,7 +440,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
       !sidebarState.daemonRestartRequested, let workspace, window.attachedSheet == nil
     else { return }
 
-    let alert = Self.daemonRestartAlert(aliveSessions: snapshot.daemonAliveSessions)
+    let alert = Self.daemonRestartAlert(
+      aliveSessions: snapshot.daemonAliveSessions, instance: window.instance)
     alert.beginSheetModal(for: window) { [weak self] response in
       guard let self, response == .alertSecondButtonReturn else { return }
       self.sidebarState.daemonRestartRequested = true

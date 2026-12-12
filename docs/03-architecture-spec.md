@@ -285,7 +285,8 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - 所有可能改变这两个条件的事件（关闭命令、退出、清单对账、挂接结果、转录轮次结束、守护进程更新结束）都走同一个判定入口；等释放期间，`state` 线程为这些会话自带一个清单复查截止时间（250ms 起翻倍、上限 5s），不依赖别的事件推动；普通清单的调度与它互相独立，一次 `list` 同时满足两边。
   - 重新打开 = 在一个事务里取消归档、转为休眠：清掉 `closing`、`unread`、`last_error`、`spawn_uncertain`；**保留** `pid`、`pid_started_at`（观察到退出时它们本来就已清空），以及没观察到退出时的派发时间——聚焦时照常执行上面"确认旧进程已退出"那一步。会话按冷启动的顺序 `(created_at, id)` 插回原项目，之后由按需恢复接续原对话（零轮按上面的规则新开）。
   - 历史列表经 `state` 线程异步查询（每个项目最近 50 条，可按标题过滤），"没有可接续的对话"的提示与恢复共用同一段零轮判定；一次查询对同一个厂商目录最多遍历一次。
-- **单实例**：同一个 `ANYONE_HOME` 只允许一个 App 实例，启动时对 `run/app.lock` 加非阻塞的 `flock`（0600，任何路径都不删除这个文件），拿不到就激活已有的实例并退出（离屏渲染等不开库的调试模式除外）。另外，收到不是自己发起的 `detached` 时，不自动重新挂接，只提示"已在别处打开"，避免两个客户端互相顶掉。
+- **单实例**：同一个 `ANYONE_HOME` 只允许一个 App 实例，启动时对 `run/app.lock` 加非阻塞的 `flock`（0600，任何路径都不删除这个文件），拿不到就退出（离屏渲染等不开库的调试模式除外）。默认实例退出前，只激活同 bundle ID 且打开了同一规范化锁文件的唯一候选，查不到或有歧义时不激活。收到不是自己发起的 `detached` 时，不自动重新挂接，只提示"已在别处打开"，避免两个客户端互相顶掉。
+- **隔离实例**（E4）：显式设置非空 `ANYONE_HOME` 时，拒绝与默认目录重合的路径（含别名）。顶栏、设置和确认框标明“测试实例”与进程 PID。侧栏偏好只留在内存。测试实例用带标识的路径输入框选择目录，后台校验，避免[系统文件面板](https://developer.apple.com/documentation/appkit/nssavepanel/identifier)读写日常实例的上次目录。默认实例仍用 `NSOpenPanel`。测试实例不接入系统通知，抢锁失败不激活其他窗口。CLI 自己的数据目录仍由其环境决定（§4.2）。
 
 ### 6.3 存储
 
@@ -322,6 +323,8 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 - **Claude** 新建 3 次、续跑 2 次，5/5 有转录，98 次 fd 采样均未捕获。显式 ID 或原调用已有的 JSON 结果可提供候选，普通文本且无 ID 时只保留进程和可读日志。两家关闭持久化各测一次，仍有 ID，均无转录。
 - **展示正文前**，用进程指纹、打开的 fd 或可核实的厂商 ID 确认调用归属，核对数据目录内的普通文件及设备号和 inode，再绑定本次唯一回合。目录、时间或日志中的 ID 都不能单独定案。证据不足、竞争未决或文件替换时退回日志或进程状态。正文只在内存中按需读取，误绑一例即关闭对应路径。
 - **扫描基线**取自 release `state::subcalls::tests::scan_latency`。926 个进程、6 个会话根、3 个子调用，5 轮各 101 次，单次扫描耗时的 P50、P95 各轮中位数为 1.64ms、3.77ms，不含转录定位。原始统计见本机 `.tmp/coord/m5-0/{verified.json,scan_latency.log}`。
+
+**pi、agy 补测**（M5-d，详见 §9）。pi 改写进程标题后，常规扫描不能依赖 argv 里的会话 ID。agy 可从调用进程持有的会话数据库文件名取得候选 ID，不读数据库。两家都须再核对本轮归属，未核实前保留进程和日志。
 
 ---
 
@@ -393,6 +396,9 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - **codex 0.177.0** 的 `exec` 在 stderr 头写会话 ID，`--json` 的首事件为 `thread.started`。rollout 以 `task_started` 到 `task_complete` 的同一 `turn_id` 为一轮。`event_msg.item_completed` 的 `item.type` 实测有 `UserMessage`、`CommandExecution`（含状态和退出码）、`AgentMessage`。6/6 本轮任务与最终回复核对一致。本轮 token 取同一 `turn_id` 最后一条 `token_usage_record` 的 `payload.turn_token_usage`。工具样本两次响应合计 34,395，最后一次只有 17,238。`thread_token_usage` 跨轮累计。禁用持久化用 `--ephemeral`。
   - **claude 2.1.345** 在 `-p --restricted` 下，`--session-id`、`--resume` 和 JSON 输出的 `session_id` 与对应文件名一致。5 次均能沿 `parentUuid` 从回复回溯到本次 `user.uuid`，中间可能隔着附件记录。禁用持久化用 `--no-session-persistence`。
   - **shell 前台探测**沿用 S2 PTY 宿主，运行 `zsh -f -i`。同一 TTY 上，后台 sleep 也读到前台 TPGID，管道中两个进程同时满足 PGID = TPGID。识别须核对会话根、设备、前台组、祖先和交互形态。以上两家交互 CLI 都取得前台组，退出后归还。Codex 直接报 `idle → working → done`（两轮，第二次输入时先回 `idle`），`/exit` 报 `clear`。Claude 先探测，收到应答后报 `working → done`，SIGHUP 时发 `clear`。两家的 `clear` 都不带 app。同一 shell 下分别跑 `exec` 和 `-p` 都取得前台组，均未发 7501。
+- **2026-12-12 补测（M5-d）** 在隔离目录运行 `-p`，两家各含同目录四并发和同一文件三轮，配置哈希逐次一致。证据见本机 `.tmp/coord/m5-d-evidence/{pi,agy}-proof.json`。
+  - **pi 1.9.0** 写入的 9 次均能沿 `parentId` 从回复回溯本轮输入。228 次采样未见转录 fd，启动后约 0.2 秒的采样只见进程标题 `pi`。另 2 次 `--no-session` 均无转录，其中 `--mode json` 仍在首条 `session` 事件给出 ID 和 cwd。
+  - **agy 1.5.28** 的 7 次调用均在运行期间持有对应 `conversations/<id>.db`，首次观测为启动后 3.67～4.28 秒。4 次 JSON 结果与 1 次流式初始化中的 ID 均匹配。转录没有 cwd，续跑样本保留原前缀。按 `step_index` 核对 `USER_INPUT` 和 `PLANNER_RESPONSE`，7/7 匹配。输入只取 `USER_REQUEST`，排除同一条中的 `ADDITIONAL_METADATA`。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。

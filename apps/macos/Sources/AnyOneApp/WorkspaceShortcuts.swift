@@ -52,6 +52,7 @@ struct WorkspaceShortcut {
 
 @MainActor
 class WorkspaceWindow: NSWindow {
+  var instance: WorkspaceInstance = .standard
   var handleShortcut: ((WorkspaceShortcut.Action) -> Bool)?
   var handleLogEscape: (() -> Bool)?
   var handlePopoverKey: ((NSEvent) -> Bool)?

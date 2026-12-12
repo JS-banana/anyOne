@@ -78,6 +78,7 @@ public enum AnyOneApplication {
 @MainActor
 private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private let mode: LaunchOptions.Mode
+  private let instance = WorkspaceInstance.current
   private var mainWindow: MainWindow?
   private var terminal: TerminalView?
   private var workspace: WorkspaceRuntime?
@@ -105,7 +106,8 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     default: break
     }
     // Submit the first window as early as AppKit allows; do not await the core.
-    let main = MainWindow(size: NSSize(width: 1080, height: 720), terminal: terminal)
+    let main = MainWindow(
+      size: NSSize(width: 1080, height: 720), terminal: terminal, instance: instance)
     mainWindow = main
     main.onOpenSettings = { [weak self] in self?.showProfileSettings() }
     main.window.contentMinSize = NSSize(width: 720, height: 440)
@@ -113,7 +115,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     main.window.center()
     // Don't order or activate a second normal window while checking the lock.
     if case .window = mode {
-      notifications = WorkspaceNotifications { [weak self] id in
+      notifications = WorkspaceNotifications(instance: instance) { [weak self] id in
         guard let self, !self.terminating else { return }
         self.notificationSelection = id
         self.selectNotifiedSession()
@@ -196,7 +198,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         if let self, !self.terminating { self.notifications?.deliver(notification) }
       })
       self.workspace = workspace
-      let preferences = await onUtility { SidebarPreferences.load() }
+      let preferences = await onUtility { [instance] in SidebarPreferences.load(for: instance) }
       openingWorkspace = nil
       guard !terminating else { return }
       mainWindow?.setSidebarPreferences(preferences, persist: true)
@@ -212,15 +214,17 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       openingWorkspace = nil
       guard !terminating else { return }
       if error == .alreadyRunning {
-        if let bundleID = Bundle.main.bundleIdentifier {
+        if instance == .standard, let bundleID = Bundle.main.bundleIdentifier {
           let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             .filter { !$0.isTerminated }
-          let target = existingInstance(
-            bundleID: bundleID, ownPID: getpid(),
-            candidates: candidates.map {
-              ($0.processIdentifier, $0.bundleIdentifier, $0.launchDate)
-            })
-          if let existing = candidates.first(where: { $0.processIdentifier == target }) {
+          let pids = candidates.map(\.processIdentifier)
+          let target = await onUtility { [instance] in
+            instance.activationTarget(
+              ownPID: getpid(), candidates: pids, hasOpenLock: anyone_has_open_app_lock)
+          }
+          if let existing = candidates.first(where: { $0.processIdentifier == target }),
+            !existing.isTerminated
+          {
             // Hand off LaunchServices' activation without ordering this window.
             NSApp.yieldActivation(to: existing)
             existing.activate(from: .current, options: [])
@@ -231,7 +235,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate()
         let alert = NSAlert()
         alert.alertStyle = .critical
-        alert.messageText = "无法打开工作区"
+        alert.messageText = instance.title("无法打开工作区")
         alert.informativeText = "\(error.message)（状态码 \(error.status)）"
         alert.addButton(withTitle: "退出")
         alert.runModal()
@@ -417,7 +421,8 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   @objc private func showProfileSettings() {
     guard !terminating, let workspace else { return }
     if profileSettings == nil {
-      let settings = ProfileSettingsWindow { [weak workspace] command, completion in
+      let settings = ProfileSettingsWindow(instance: instance) {
+        [weak workspace] command, completion in
         guard let workspace else {
           completion?(.failure(.stopped))
           return
@@ -465,15 +470,6 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     menu.addItem(edit)
     NSApp.mainMenu = menu
   }
-}
-
-func existingInstance(
-  bundleID: String, ownPID: pid_t, candidates: [(pid_t, String?, Date?)]
-) -> pid_t? {
-  candidates.filter { $0.0 != ownPID && $0.1 == bundleID }
-    .min { lhs, rhs in
-      (lhs.2 ?? .distantFuture, lhs.0) < (rhs.2 ?? .distantFuture, rhs.0)
-    }?.0
 }
 
 func onUtility<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
