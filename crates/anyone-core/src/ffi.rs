@@ -737,6 +737,26 @@ pub unsafe extern "C" fn anyone_workspace_create_session(
     }
 }
 
+/// Queues a new session with the current default shell profile only.
+/// Empty cwd uses the project's root. A missing profile returns AnyoneWorkspaceNotFound.
+///
+/// # Safety
+/// Pass a live workspace or NULL, writable request output and a readable cwd.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_create_terminal(
+    ws: *const AnyoneWorkspace,
+    project_id: i64,
+    cwd: AnyoneText,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle, request output and text for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.queue_terminal(project_id, workspace::path(cwd)?)
+        })
+    }
+}
+
 /// Queues focus and on-demand attachment.
 ///
 /// # Safety

@@ -223,6 +223,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.toggleProject = { [weak self] id in self?.toggleProject(id) }
     sidebarHost.rootView.addProject = { [weak self] in self?.addProject(nil) }
     sidebarHost.rootView.newSession = { [weak self] id in self?.projectPlus(id) }
+    sidebarHost.rootView.newTerminal = { [weak self] id in self?.newTerminal(in: id) }
     sidebarHost.rootView.removeProject = { [weak self] id in self?.removeProject(id) }
     sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
     sidebarHost.rootView.renameSession = { [weak self] id in self?.renameSession(id) }
@@ -561,7 +562,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       prompt.isHidden = hidePrompt
     }
     let prompt =
-      snapshotValue?.sessions.isEmpty == true ? "从项目右侧的 + 新建会话" : "选择一个会话"
+      snapshotValue?.sessions.isEmpty == true ? "⌘T 新建终端，或点项目右侧的 + 选择预设" : "选择一个会话"
     if sessionPrompt.stringValue != prompt { sessionPrompt.stringValue = prompt }
     updateSessionBanner()
     updateSidebar()

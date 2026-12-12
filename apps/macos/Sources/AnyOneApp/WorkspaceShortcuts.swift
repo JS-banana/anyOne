@@ -2,7 +2,7 @@ import AppKit
 
 struct WorkspaceShortcut {
   enum Action: Equatable {
-    case newSession, choosePreset
+    case newSession, newTerminal, choosePreset
     case select(Int)
     case cycle(Int)
     case close, addProject, sidebar, changes, history, reopenLatest
@@ -15,6 +15,7 @@ struct WorkspaceShortcut {
 
   static let sessionMenu = [
     Self(action: .newSession, title: "新建会话", key: "n"),
+    Self(action: .newTerminal, title: "新建终端", key: "t"),
     Self(action: .choosePreset, title: "用预设新建会话…", key: "n", modifiers: [.command, .shift]),
     Self(action: .close, title: "关闭会话", key: "w"),
     Self(action: .history, title: "历史会话…", key: "y"),
@@ -118,6 +119,8 @@ extension MainWindow: NSMenuItemValidation {
       }
       if action == .newSession {
         menuItem.title = currentProject.map { "在「\($0.name)」新建会话" } ?? "新建会话"
+      } else if action == .newTerminal {
+        menuItem.title = currentProject.map { "在「\($0.name)」新建终端" } ?? "选择目录并新建终端…"
       }
       return canPerform(action)
     default:
@@ -141,6 +144,7 @@ extension MainWindow: NSMenuItemValidation {
     else { return false }
     switch action {
     case .newSession: return currentProject != nil && defaultProfile != nil
+    case .newTerminal: return snapshotValue != nil
     case .choosePreset: return currentProject != nil
     case .select(let number):
       return WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
@@ -162,6 +166,7 @@ extension MainWindow: NSMenuItemValidation {
       if let project = currentProject, let profile = defaultProfile {
         createSession(project: project.id, profile: profile.id)
       }
+    case .newTerminal: newTerminal(in: currentProject?.id)
     case .choosePreset:
       if let project = currentProject { showProfiles(for: project.id) }
     case .select(let number):

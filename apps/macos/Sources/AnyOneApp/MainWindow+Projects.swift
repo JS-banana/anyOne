@@ -75,6 +75,72 @@ extension MainWindow {
     }
   }
 
+  func newTerminal(in project: Int64?) {
+    guard let workspace, let snapshotValue, window.attachedSheet == nil else { return }
+    if let project {
+      guard snapshotValue.projects.contains(where: { $0.id == project }) else { return }
+      let session = selectedSession
+      let cwd = session?.projectID == project ? session?.cwd : nil
+      openTerminal(in: project, cwd: cwd, revision: advanceSelectionRevision())
+      return
+    }
+
+    chooseDirectory(prompt: "在此打开终端", directory: nil) { [weak self] url in
+      guard let self else { return }
+      let revision = self.advanceSelectionRevision()
+      workspace.submit(.addProject(url.path)) { [weak self] result in
+        switch result {
+        case .success(.project(let id)):
+          // Project discovery can fold a worktree into its repository.
+          self?.openTerminal(in: id, cwd: url.path, revision: revision)
+        case .failure(let error): self?.showCommandError("无法添加项目", error.message)
+        default: break
+        }
+      }
+    }
+  }
+
+  private func openTerminal(in project: Int64, cwd: String?, revision: UInt64) {
+    guard let workspace else { return }
+    let completion = trackSessionCreation(in: project, revision: revision)
+    let launch = { @MainActor in
+      workspace.submit(.createTerminal(projectID: project, cwd: cwd), completion: completion)
+    }
+    if hasTerminalProfile {
+      launch()
+      return
+    }
+    guard selectionRevision == revision, window.attachedSheet == nil else { return }
+    let alert = Self.missingTerminalAlert()
+    alert.beginSheetModal(for: window) { [weak self] response in
+      guard let self, response == .alertSecondButtonReturn else { return }
+      if self.hasTerminalProfile {
+        launch()
+        return
+      }
+      workspace.submit(.addProfile("shell")) { [weak self] result in
+        switch result {
+        case .success(.profile): launch()
+        case .failure(let error): self?.showCommandError("无法重建终端预设", error.message)
+        default: break
+        }
+      }
+    }
+  }
+
+  private var hasTerminalProfile: Bool {
+    snapshotValue?.profiles.contains { $0.agentKind == "shell" && $0.isDefault } == true
+  }
+
+  static func missingTerminalAlert() -> NSAlert {
+    let alert = NSAlert()
+    alert.messageText = "终端预设已删除"
+    alert.informativeText = "将用默认设置重建预设并打开终端，原来的自定义选项不会恢复。"
+    alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+    alert.addButton(withTitle: "重建并打开")
+    return alert
+  }
+
   func showProfiles(for project: Int64, cwd: String? = nil, at point: NSPoint? = nil) {
     guard let view = window.contentView, window.attachedSheet == nil,
       let menu = profileMenu(for: project, cwd: cwd)
@@ -121,8 +187,10 @@ extension MainWindow {
       completion: trackSessionCreation(in: project))
   }
 
-  func trackSessionCreation(in project: Int64) -> WorkspaceRuntime.Completion {
-    let revision = advanceSelectionRevision()
+  func trackSessionCreation(in project: Int64, revision: UInt64? = nil)
+    -> WorkspaceRuntime.Completion
+  {
+    let revision = revision ?? advanceSelectionRevision()
     return { [weak self] result in
       switch result {
       case .success(.session(let id)):

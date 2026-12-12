@@ -244,6 +244,8 @@ final class WorkspaceHandle: @unchecked Sendable {
         withTerminalText(cwd ?? "") {
           anyone_workspace_create_session(raw, project, $0, profile, &request)
         }
+      case .createTerminal(let project, let cwd):
+        withTerminalText(cwd ?? "") { anyone_workspace_create_terminal(raw, project, $0, &request) }
       case .focus(let id): anyone_workspace_focus_at(raw, uuid(id), eventTime, &request)
       case .confirmRecovery(let id): anyone_workspace_confirm_recovery(raw, uuid(id), &request)
       case .restartDaemon(let generation, let aliveSessions):
@@ -285,6 +287,7 @@ final class WorkspaceRuntime {
     case removeProfile(Int64)
     case setDefaultProfile(Int64)
     case createSession(projectID: Int64, cwd: String? = nil, profileID: Int64)
+    case createTerminal(projectID: Int64, cwd: String?)
     case focus(UUID)
     case confirmRecovery(UUID)
     case restartDaemon(generation: UInt64, aliveSessions: Int)

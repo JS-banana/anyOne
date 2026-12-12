@@ -16,6 +16,11 @@ const INITIAL_SIZE: Size = Size {
     cell_h: 16,
 };
 
+pub(super) enum SessionProfile {
+    Id(i64),
+    DefaultShell,
+}
+
 pub(super) enum Action {
     AddProject(PathBuf),
     RemoveProject(i64),
@@ -29,7 +34,7 @@ pub(super) enum Action {
     UpdateProfile(i64, profile::Field, String),
     RemoveProfile(i64),
     SetDefaultProfile(i64),
-    CreateSession(Option<Uuid>, i64, PathBuf, i64),
+    CreateSession(Option<Uuid>, i64, PathBuf, SessionProfile),
     RestartDaemon {
         generation: u64,
         alive_sessions: usize,
@@ -135,7 +140,7 @@ impl Workspace {
             Some(uuid),
             project_id,
             cwd,
-            profile_id,
+            SessionProfile::Id(profile_id),
         ))?;
         Ok((request, uuid))
     }
@@ -146,7 +151,21 @@ impl Workspace {
         cwd: PathBuf,
         profile_id: i64,
     ) -> Result<CommandId, Error> {
-        self.submit(Action::CreateSession(None, project_id, cwd, profile_id))
+        self.submit(Action::CreateSession(
+            None,
+            project_id,
+            cwd,
+            SessionProfile::Id(profile_id),
+        ))
+    }
+
+    pub(crate) fn queue_terminal(&self, project_id: i64, cwd: PathBuf) -> Result<CommandId, Error> {
+        self.submit(Action::CreateSession(
+            None,
+            project_id,
+            cwd,
+            SessionProfile::DefaultShell,
+        ))
     }
 
     pub fn focus(&self, uuid: Uuid) -> Result<CommandId, Error> {
@@ -544,7 +563,7 @@ impl State {
         uuid: Uuid,
         project_id: i64,
         cwd: &Path,
-        profile_id: i64,
+        choice: SessionProfile,
     ) -> Result<(), Error> {
         let project = self
             .projects
@@ -559,10 +578,17 @@ impl State {
         if !cwd.is_absolute() {
             return Err(Error::Invalid);
         }
+        // Resolve on the state thread: a deleted profile ID can be reused by
+        // another agent before a command from an older snapshot is handled.
         let profile = self
             .profiles
             .iter()
-            .find(|p| p.id == profile_id)
+            .find(|p| match choice {
+                SessionProfile::Id(id) => p.id == id,
+                SessionProfile::DefaultShell => {
+                    p.fields.agent_kind == "shell" && p.fields.is_default
+                }
+            })
             .ok_or(Error::NotFound)?;
         let row = insert_session(
             &mut self.store,

@@ -597,6 +597,38 @@ extension PTYSessionTests {
     }
   }
 
+  @Test @MainActor func terminalButtonAndShortcutUseTheProjectOrSelectedWorkingDirectory()
+    async throws
+  {
+    _ = NSApplication.shared
+    let native = VisibleKeyWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { window, workspace, project, preset, cwd in
+      window.newTerminal(in: project.id)
+      try await until { window.selection != nil }
+      let atRoot = try #require(window.selectedSession)
+      #expect(atRoot.cwd == project.root)
+      #expect(atRoot.agentKind == "shell" && atRoot.profileID == preset.id)
+
+      let result = try await submit(
+        .createSession(projectID: project.id, cwd: cwd.path, profileID: preset.id), to: workspace)
+      guard case .session(let id) = result else { throw WorkspaceTestError.unexpectedOutcome }
+      window.selectSession(id)
+      let shortcut = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+          windowNumber: native.windowNumber, context: nil, characters: "t",
+          charactersIgnoringModifiers: "t", isARepeat: false, keyCode: 17))
+      #expect(native.performKeyEquivalent(with: shortcut))
+      try await until { window.selection != id }
+      let next = try #require(window.selectedSession)
+      #expect(next.agentKind == "shell" && next.profileID == preset.id)
+      #expect(next.cwd == cwd.path && next.projectID == project.id)
+      #expect(workspace.snapshot?.sessions.count == 3)
+    }
+  }
+
   @Test @MainActor func finishingCreationPreservesALaterSessionSelection() async throws {
     try await withWorkspaceWindow { window, workspace, project, preset, cwd in
       let first = try await submit(

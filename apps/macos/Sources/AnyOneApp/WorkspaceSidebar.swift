@@ -71,6 +71,7 @@ struct WorkspaceSidebar: View {
   var addProject: () -> Void = {}
   var toggleProject: (Int64) -> Void = { _ in }
   var newSession: (Int64) -> Void = { _ in }
+  var newTerminal: (Int64) -> Void = { _ in }
   var removeProject: (Int64) -> Void = { _ in }
   var selectSession: (UUID) -> Void = { _ in }
   var renameSession: (UUID) -> Void = { _ in }
@@ -216,6 +217,18 @@ struct WorkspaceSidebar: View {
           .buttonStyle(.plain)
           .accessibilityLabel(group.name)
           .accessibilityValue(projectAccessibility(group))
+          Button {
+            newTerminal(group.id)
+          } label: {
+            Image(systemName: "terminal")
+              .font(.system(size: 12, weight: .medium))
+              .frame(width: 24, height: 24)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .focusable(interactions: .activate)
+          .help("新建终端（⌘T）")
+          .accessibilityLabel("在\(group.name)新建终端")
           plus("在\(group.name)新建会话") { newSession(group.id) }
             .help("新建会话（按住 ⌥ 选择工作目录）")
         }

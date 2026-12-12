@@ -1123,6 +1123,18 @@ AnyoneStatus anyone_workspace_create_session(const AnyoneWorkspace *ws,
                                              uint64_t *request);
 
 /**
+ * Queues a new session with the current default shell profile only.
+ * Empty cwd uses the project's root. A missing profile returns AnyoneWorkspaceNotFound.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, writable request output and a readable cwd.
+ */
+AnyoneStatus anyone_workspace_create_terminal(const AnyoneWorkspace *ws,
+                                              int64_t project_id,
+                                              AnyoneText cwd,
+                                              uint64_t *request);
+
+/**
  * Queues focus and on-demand attachment.
  *
  * # Safety

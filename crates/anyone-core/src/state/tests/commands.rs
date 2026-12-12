@@ -166,6 +166,73 @@ fn user_changes_publish_before_results_and_keep_session_launch_snapshots() {
 }
 
 #[test]
+fn terminal_uses_only_the_current_default_shell_even_after_profile_id_reuse() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let (initial, _, _) = client.snapshot(|s| !s.profiles.is_empty());
+    let shell = initial
+        .profiles
+        .iter()
+        .find(|p| p.agent_kind == "shell")
+        .unwrap()
+        .id;
+
+    let remove = client.workspace.remove_profile(shell).unwrap();
+    client.result(remove).unwrap();
+    let other = client.workspace.add_profile("claude".into()).unwrap();
+    assert_eq!(client.result(other).unwrap(), Outcome::Profile(shell));
+    let missing = client
+        .workspace
+        .queue_terminal(project, PathBuf::new())
+        .unwrap();
+    assert!(matches!(client.result(missing), Err(Error::NotFound)));
+    let unchanged: bool = db(&f.home)
+        .query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM sessions)
+            AND NOT EXISTS (SELECT 1 FROM launch_profiles WHERE agent_kind = 'shell')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(unchanged);
+
+    for (index, cwd) in [PathBuf::new(), f.project.join("worktree")]
+        .into_iter()
+        .enumerate()
+    {
+        let add = client.workspace.add_profile("shell".into()).unwrap();
+        let Outcome::Profile(profile) = client.result(add).unwrap() else {
+            panic!("expected shell profile");
+        };
+        if index == 1 {
+            fs::create_dir(&cwd).unwrap();
+            let change = client.workspace.set_default_profile(profile).unwrap();
+            client.result(change).unwrap();
+        }
+        let request = client
+            .workspace
+            .queue_terminal(project, cwd.clone())
+            .unwrap();
+        let Outcome::Session(id) = client.result(request).unwrap() else {
+            panic!("expected terminal session");
+        };
+        let (snapshot, _, _) = client.snapshot(|s| session(s, id).is_some());
+        let created = session(&snapshot, id).unwrap();
+        assert_eq!(created.agent_kind, "shell");
+        assert_eq!(created.profile_id, Some(profile));
+        let expected = if index == 0 {
+            f.project.canonicalize().unwrap()
+        } else {
+            cwd
+        };
+        assert_eq!(Path::new(&created.cwd), expected);
+    }
+}
+
+#[test]
 fn rejects_invalid_preset_updates_and_invalid_copies_before_writing() {
     use crate::profile::Field;
     let temp = temp();
