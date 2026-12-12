@@ -47,6 +47,7 @@ pub struct SubcallSnapshot {
     pub stderr_path: Option<String>,
     pub result_path: Option<String>,
     pub warning: SubcallWarning,
+    pub event_log: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -100,6 +101,7 @@ struct Call {
     details: Details,
     tracking: Tracking,
     rollout: rollout::Link,
+    pi_log: Option<Box<timeline::PiLog>>,
     ended: Option<(Instant, i64)>,
     stdin: StdinKind,
     stdout: Option<OutputFile>,
@@ -129,6 +131,7 @@ impl Call {
             details,
             tracking,
             rollout: rollout::Link::default(),
+            pi_log: None,
             ended: None,
             stdin: StdinKind::default(),
             stdout: None,
@@ -207,6 +210,14 @@ impl Call {
 
     fn finish(&mut self, now: Instant, wall_ms: i64) {
         self.ended = Some((now, wall_ms));
+        if let Some(log) = &mut self.pi_log {
+            log.finish(
+                self.stdout.as_ref(),
+                self.process,
+                self.tracking.confirmed(),
+                wall_ms,
+            );
+        }
         self.update_warning(false, true);
         self.cpu_window = VecDeque::new();
         self.logs = WarningLogs::default();
@@ -339,6 +350,10 @@ impl Call {
             stderr_path: path(SubcallStream::Stderr),
             result_path: path(SubcallStream::Result),
             warning: self.warning.clone(),
+            event_log: self
+                .pi_log
+                .as_deref()
+                .is_some_and(timeline::PiLog::available),
         }
     }
 }
@@ -669,11 +684,15 @@ impl Observer {
         }
         self.next_id += 1;
         let Candidate {
+            verified_descendant,
             details,
             stdout,
             rollout,
         } = candidate;
         let mut call = Call::new(self.next_id, session, process, details, tracking, now);
+        if verified_descendant && call.details.agent == AgentKind::Pi {
+            call.pi_log = Some(Box::new(timeline::PiLog::new(now)));
+        }
         call.rollout = rollout::Link::new(rollout, now);
         call.sample(now, wall_ms, self.retention.idle, stdout);
         call.published_cpu.1 = call.cpu;
@@ -853,12 +872,14 @@ impl State {
     }
 
     pub(super) fn follow_timeline(&mut self, id: u64, subscription: u64) -> Result<(), Error> {
-        if !self
-            .subcalls
-            .calls
-            .iter()
-            .any(|call| call.id == id && call.details.agent == AgentKind::Codex)
-        {
+        if !self.subcalls.calls.iter().any(|call| {
+            call.id == id
+                && (call.details.agent == AgentKind::Codex
+                    || call
+                        .pi_log
+                        .as_deref()
+                        .is_some_and(timeline::PiLog::available))
+        }) {
             return Err(Error::NotFound);
         }
         self.subcalls.following = None;

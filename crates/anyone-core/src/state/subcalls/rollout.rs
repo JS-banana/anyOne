@@ -374,10 +374,25 @@ impl Observer {
             {
                 attempts -= 1;
                 call.probe_turn(now, wall_ms, round);
+            } else if call.ended.is_none()
+                && call.tracking.confirmed()
+                && let Some(log) = &mut call.pi_log
+                && log.due(now)
+            {
+                attempts -= 1;
+                log.probe(
+                    call.process,
+                    call.details.cwd.as_deref(),
+                    call.stdout.as_ref(),
+                    now,
+                    wall_ms,
+                    round,
+                );
             }
         }
 
         self.reject_conflicts(owned);
+        self.reject_shared_outputs(owned);
     }
 
     fn reject_conflicts(&mut self, owned: &HashSet<Uuid>) {
