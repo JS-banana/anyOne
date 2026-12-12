@@ -18,7 +18,7 @@ const INITIAL_SIZE: Size = Size {
 
 pub(super) enum SessionProfile {
     Id(i64),
-    DefaultShell,
+    DefaultShell { rebuild_if_missing: bool },
 }
 
 pub(super) enum Action {
@@ -159,12 +159,17 @@ impl Workspace {
         ))
     }
 
-    pub(crate) fn queue_terminal(&self, project_id: i64, cwd: PathBuf) -> Result<CommandId, Error> {
+    pub(crate) fn queue_terminal(
+        &self,
+        project_id: i64,
+        cwd: PathBuf,
+        rebuild_if_missing: bool,
+    ) -> Result<CommandId, Error> {
         self.submit(Action::CreateSession(
             None,
             project_id,
             cwd,
-            SessionProfile::DefaultShell,
+            SessionProfile::DefaultShell { rebuild_if_missing },
         ))
     }
 
@@ -235,7 +240,7 @@ impl State {
                 let created = uuid
                     .map_or_else(io::new_uuid, Ok)
                     .map_err(Error::Runtime)
-                    .and_then(|uuid| self.create(uuid, project, &cwd, profile).map(|()| uuid));
+                    .and_then(|uuid| self.create(uuid, project, cwd, profile).map(|()| uuid));
                 match created {
                     Ok(uuid) => {
                         self.push_snapshot();
@@ -562,7 +567,7 @@ impl State {
         &mut self,
         uuid: Uuid,
         project_id: i64,
-        cwd: &Path,
+        cwd: PathBuf,
         choice: SessionProfile,
     ) -> Result<(), Error> {
         let project = self
@@ -571,30 +576,44 @@ impl State {
             .find(|p| p.id == project_id)
             .ok_or(Error::NotFound)?;
         let cwd = if cwd.as_os_str().is_empty() {
-            Path::new(&project.fields.root_path)
+            PathBuf::from(&project.fields.root_path)
         } else {
             cwd
         };
         if !cwd.is_absolute() {
             return Err(Error::Invalid);
         }
-        // Resolve on the state thread: a deleted profile ID can be reused by
-        // another agent before a command from an older snapshot is handled.
+        // A deleted ID can be reused for an agent. Resolve the shell kind here,
+        // including when the user confirms after another edit created a profile.
+        let profile_id = match choice {
+            SessionProfile::Id(id) => id,
+            SessionProfile::DefaultShell { rebuild_if_missing } => {
+                match self
+                    .profiles
+                    .iter()
+                    .find(|p| p.fields.agent_kind == "shell" && p.fields.is_default)
+                {
+                    Some(profile) => profile.id,
+                    None if rebuild_if_missing => {
+                        let id = self.add_profile("shell")?;
+                        // The preset is saved even if subsequent session creation fails.
+                        self.push_snapshot();
+                        id
+                    }
+                    None => return Err(Error::MissingTerminalProfile),
+                }
+            }
+        };
         let profile = self
             .profiles
             .iter()
-            .find(|p| match choice {
-                SessionProfile::Id(id) => p.id == id,
-                SessionProfile::DefaultShell => {
-                    p.fields.agent_kind == "shell" && p.fields.is_default
-                }
-            })
+            .find(|p| p.id == profile_id)
             .ok_or(Error::NotFound)?;
         let row = insert_session(
             &mut self.store,
             uuid,
             project_id,
-            cwd,
+            &cwd,
             store::SessionLaunch::Snapshot(profile),
             Lifecycle::Starting,
             None,

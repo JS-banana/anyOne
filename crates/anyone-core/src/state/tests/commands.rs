@@ -186,9 +186,20 @@ fn terminal_uses_only_the_current_default_shell_even_after_profile_id_reuse() {
     assert_eq!(client.result(other).unwrap(), Outcome::Profile(shell));
     let missing = client
         .workspace
-        .queue_terminal(project, PathBuf::new())
+        .queue_terminal(project, PathBuf::new(), false)
         .unwrap();
-    assert!(matches!(client.result(missing), Err(Error::NotFound)));
+    assert!(matches!(
+        client.result(missing),
+        Err(Error::MissingTerminalProfile)
+    ));
+    let removed_project = client
+        .workspace
+        .queue_terminal(-1, PathBuf::new(), true)
+        .unwrap();
+    assert!(matches!(
+        client.result(removed_project),
+        Err(Error::NotFound)
+    ));
     let unchanged: bool = db(&f.home)
         .query_row(
             "SELECT NOT EXISTS (SELECT 1 FROM sessions)
@@ -199,22 +210,37 @@ fn terminal_uses_only_the_current_default_shell_even_after_profile_id_reuse() {
         .unwrap();
     assert!(unchanged);
 
-    for (index, cwd) in [PathBuf::new(), f.project.join("worktree")]
-        .into_iter()
-        .enumerate()
-    {
-        let add = client.workspace.add_profile("shell".into()).unwrap();
-        let Outcome::Profile(profile) = client.result(add).unwrap() else {
-            panic!("expected shell profile");
-        };
-        if index == 1 {
-            fs::create_dir(&cwd).unwrap();
-            let change = client.workspace.set_default_profile(profile).unwrap();
-            client.result(change).unwrap();
-        }
+    let request = client
+        .workspace
+        .queue_terminal(project, PathBuf::new(), true)
+        .unwrap();
+    let Outcome::Session(first) = client.result(request).unwrap() else {
+        panic!("expected terminal after explicit rebuild");
+    };
+    let (snapshot, _, _) = client.snapshot(|s| session(s, first).is_some());
+    let created = session(&snapshot, first).unwrap();
+    assert_eq!(created.agent_kind, "shell");
+    assert_eq!(Path::new(&created.cwd), f.project.canonicalize().unwrap());
+    assert!(
+        snapshot.profiles.iter().any(|p| {
+            Some(p.id) == created.profile_id && p.agent_kind == "shell" && p.is_default
+        })
+    );
+
+    // A confirmation based on a stale missing-preset alert must use the
+    // new default rather than copy it or silently resurrect old settings.
+    let add = client.workspace.add_profile("shell".into()).unwrap();
+    let Outcome::Profile(profile) = client.result(add).unwrap() else {
+        panic!("expected shell profile");
+    };
+    let change = client.workspace.set_default_profile(profile).unwrap();
+    client.result(change).unwrap();
+    let cwd = f.project.join("worktree");
+    fs::create_dir(&cwd).unwrap();
+    for rebuild in [true, false] {
         let request = client
             .workspace
-            .queue_terminal(project, cwd.clone())
+            .queue_terminal(project, cwd.clone(), rebuild)
             .unwrap();
         let Outcome::Session(id) = client.result(request).unwrap() else {
             panic!("expected terminal session");
@@ -223,12 +249,15 @@ fn terminal_uses_only_the_current_default_shell_even_after_profile_id_reuse() {
         let created = session(&snapshot, id).unwrap();
         assert_eq!(created.agent_kind, "shell");
         assert_eq!(created.profile_id, Some(profile));
-        let expected = if index == 0 {
-            f.project.canonicalize().unwrap()
-        } else {
-            cwd
-        };
-        assert_eq!(Path::new(&created.cwd), expected);
+        assert_eq!(Path::new(&created.cwd), cwd);
+        assert_eq!(
+            snapshot
+                .profiles
+                .iter()
+                .filter(|p| p.agent_kind == "shell")
+                .count(),
+            2
+        );
     }
 }
 

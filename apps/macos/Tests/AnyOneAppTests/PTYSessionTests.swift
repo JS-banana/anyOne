@@ -629,6 +629,30 @@ extension PTYSessionTests {
     }
   }
 
+  @Test @MainActor func terminalCreationReportsMissingPresetAndOnlyRebuildsOnConfirmation()
+    async throws
+  {
+    try await withWorkspaceWindow { _, workspace, project, preset, cwd in
+      _ = try await submit(.removeProfile(preset.id), to: workspace)
+      do {
+        _ = try await submit(.createTerminal(projectID: project.id, cwd: nil), to: workspace)
+        Issue.record("A missing shell must not fall back to an agent")
+      } catch let error as WorkspaceError {
+        #expect(error == .missingTerminal)
+      }
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
+      #expect(workspace.snapshot?.profiles.contains { $0.agentKind == "shell" } == false)
+      let result = try await submit(
+        .createTerminal(projectID: project.id, cwd: cwd.path, rebuildIfMissing: true), to: workspace
+      )
+      guard case .session(let id) = result else { throw WorkspaceTestError.unexpectedOutcome }
+      let session = try #require(workspace.snapshot?.sessions.first { $0.id == id })
+      #expect(session.cwd == cwd.path && session.agentKind == "shell")
+      let shells = try #require(workspace.snapshot?.profiles.filter { $0.agentKind == "shell" })
+      #expect(shells.count == 1 && shells[0].isDefault && shells[0].id == session.profileID)
+    }
+  }
+
   @Test @MainActor func finishingCreationPreservesALaterSessionSelection() async throws {
     try await withWorkspaceWindow { window, workspace, project, preset, cwd in
       let first = try await submit(

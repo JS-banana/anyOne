@@ -100,36 +100,26 @@ extension MainWindow {
     }
   }
 
-  private func openTerminal(in project: Int64, cwd: String?, revision: UInt64) {
-    guard let workspace else { return }
+  private func openTerminal(
+    in project: Int64, cwd: String?, revision: UInt64, rebuildIfMissing: Bool = false
+  ) {
     let completion = trackSessionCreation(in: project, revision: revision)
-    let launch = { @MainActor in
-      workspace.submit(.createTerminal(projectID: project, cwd: cwd), completion: completion)
-    }
-    if hasTerminalProfile {
-      launch()
-      return
-    }
-    guard selectionRevision == revision, window.attachedSheet == nil else { return }
-    let alert = Self.missingTerminalAlert()
-    alert.beginSheetModal(for: window) { [weak self] response in
-      guard let self, response == .alertSecondButtonReturn else { return }
-      if self.hasTerminalProfile {
-        launch()
+    workspace?.submit(
+      .createTerminal(projectID: project, cwd: cwd, rebuildIfMissing: rebuildIfMissing)
+    ) { [weak self] result in
+      guard !rebuildIfMissing, case .failure(.missingTerminal) = result else {
+        completion(result)
         return
       }
-      workspace.submit(.addProfile("shell")) { [weak self] result in
-        switch result {
-        case .success(.profile): launch()
-        case .failure(let error): self?.showCommandError("无法重建终端预设", error.message)
-        default: break
-        }
+      guard let self, self.selectionRevision == revision, self.window.isVisible,
+        self.window.attachedSheet == nil
+      else { return }
+      let alert = Self.missingTerminalAlert()
+      alert.beginSheetModal(for: self.window) { [weak self] response in
+        guard response == .alertSecondButtonReturn else { return }
+        self?.openTerminal(in: project, cwd: cwd, revision: revision, rebuildIfMissing: true)
       }
     }
-  }
-
-  private var hasTerminalProfile: Bool {
-    snapshotValue?.profiles.contains { $0.agentKind == "shell" && $0.isDefault } == true
   }
 
   static func missingTerminalAlert() -> NSAlert {

@@ -110,6 +110,7 @@ enum AnyoneStatus
   AnyoneDaemonChanged = 27,
   AnyoneDaemonExecutableUnavailable = 28,
   AnyoneDaemonAdoptionPending = 29,
+  AnyoneMissingTerminalProfile = 31,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;
@@ -1124,7 +1125,8 @@ AnyoneStatus anyone_workspace_create_session(const AnyoneWorkspace *ws,
 
 /**
  * Queues a new session with the current default shell profile only.
- * Empty cwd uses the project's root. A missing profile returns AnyoneWorkspaceNotFound.
+ * Empty cwd uses the project's root. Without a default shell, reports
+ * AnyoneMissingTerminalProfile unless the user explicitly requested a rebuild.
  *
  * # Safety
  * Pass a live workspace or NULL, writable request output and a readable cwd.
@@ -1132,6 +1134,7 @@ AnyoneStatus anyone_workspace_create_session(const AnyoneWorkspace *ws,
 AnyoneStatus anyone_workspace_create_terminal(const AnyoneWorkspace *ws,
                                               int64_t project_id,
                                               AnyoneText cwd,
+                                              bool rebuild_if_missing,
                                               uint64_t *request);
 
 /**

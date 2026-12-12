@@ -14,6 +14,7 @@ impl From<state::Error> for AnyoneStatus {
             Stopped => Self::AnyoneStopped,
             AlreadyRunning => Self::AnyoneAlreadyRunning,
             NotFound => Self::AnyoneWorkspaceNotFound,
+            MissingTerminalProfile => Self::AnyoneMissingTerminalProfile,
             Invalid | InvalidProfile(_) => Self::AnyoneInvalidArgument,
             ProjectInUse => Self::AnyoneProjectInUse,
             AdoptionUnavailable(_) => Self::AnyoneAdoptionUnavailable,
