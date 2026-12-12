@@ -226,6 +226,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.toggleProject = { [weak self] id in self?.toggleProject(id) }
     sidebarHost.rootView.addProject = { [weak self] in self?.addProject(nil) }
     sidebarHost.rootView.newSession = { [weak self] id in self?.projectPlus(id) }
+    sidebarHost.rootView.newTerminal = { [weak self] id in self?.newTerminal(in: id) }
     sidebarHost.rootView.removeProject = { [weak self] id in self?.removeProject(id) }
     sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
     sidebarHost.rootView.renameSession = { [weak self] id in self?.renameSession(id) }
@@ -244,7 +245,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
       self, selector: #selector(sidebarResized),
       name: NSSplitView.didResizeSubviewsNotification, object: split.splitView)
     sidebarCollapseObservation = sidebar.observe(\.isCollapsed) { [weak self] _, _ in
-      MainActor.assumeIsolated { self?.updateTimeRefresh() }
+      MainActor.assumeIsolated {
+        self?.updateSubcallObservation()
+        self?.updateTimeRefresh()
+      }
     }
     update(WelcomeState())
   }
@@ -292,6 +296,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func snapshotPNG() -> Data? {
     guard let view = window.contentView else { return nil }
     return UISnapshot.png(for: view)
+  }
+
+  func snapshotSidebarPNG(width: CGFloat, contrast: ColorSchemeContrast? = nil) -> Data? {
+    sidebarHost.rootView.previewContrast = contrast
+    sidebarPreferences.width = width
+    restoreSidebarWidth()
+    window.contentView?.layoutSubtreeIfNeeded()
+    return UISnapshot.png(for: sidebarHost.view)
   }
 
   func showSnapshot(
@@ -383,6 +395,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminal?.bind(to: nil)
     }
     updateWorkspacePresentation()
+    sidebarState.observeSubcalls(in: snapshot, after: previous)
     if let history = historyPopover,
       previous?.historyRevision != snapshot.historyRevision
         || previous?.projects.map(\.name) != snapshot.projects.map(\.name)
@@ -567,7 +580,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       prompt.isHidden = hidePrompt
     }
     let prompt =
-      snapshotValue?.sessions.isEmpty == true ? "从项目右侧的 + 新建会话" : "选择一个会话"
+      snapshotValue?.sessions.isEmpty == true ? "⌘T 新建终端，或点项目右侧的 + 选择预设" : "选择一个会话"
     if sessionPrompt.stringValue != prompt { sessionPrompt.stringValue = prompt }
     updateSessionBanner()
     updateSidebar()
@@ -606,7 +619,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  func updateSubcallObservation() {
+    guard NSApp?.isActive == true, window.isKeyWindow, isWindowVisible, !sidebar.isCollapsed,
+      let selected = selectedSession, !sidebarPreferences.collapsed.contains(selected.projectID)
+    else {
+      sidebarState.watchSubcalls(of: nil)
+      return
+    }
+    sidebarState.watchSubcalls(of: selected)
+  }
+
   private func updateSidebar() {
+    updateSubcallObservation()
     let updated = WorkspaceSidebarContent(
       snapshot: snapshotValue, collapsed: sidebarPreferences.collapsed, selected: selection)
     if sidebarState.content != updated {
@@ -655,6 +679,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if savesSidebar { SidebarPreferences.save(width: width) }
   }
 
+  func windowDidBecomeKey(_ notification: Notification) { updateSubcallObservation() }
+  func windowDidResignKey(_ notification: Notification) { sidebarState.watchSubcalls(of: nil) }
   func windowDidChangeOcclusionState(_ notification: Notification) { updateWindowVisibility() }
   func windowDidMiniaturize(_ notification: Notification) { updateWindowVisibility() }
   func windowDidDeminiaturize(_ notification: Notification) { updateWindowVisibility() }
@@ -669,6 +695,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func updateWindowVisibility() {
     setWindowVisibility(isWindowVisible)
+    updateSubcallObservation()
     updateTimeRefresh()
   }
 

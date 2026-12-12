@@ -7,6 +7,7 @@ struct WorkspaceError: Error, Equatable, Sendable {
   var detail: String? = nil
   static let alreadyRunning = Self(status: UInt32(AnyoneAlreadyRunning.rawValue))
   static let stopped = Self(status: UInt32(AnyoneStopped.rawValue))
+  static let missingTerminal = Self(status: UInt32(AnyoneMissingTerminalProfile.rawValue))
 
   var message: String {
     switch status {
@@ -14,6 +15,7 @@ struct WorkspaceError: Error, Equatable, Sendable {
     case AnyoneHomeConflict.rawValue: "测试目录与日常数据目录相同，请使用独立的 ANYONE_HOME。"
     case AnyoneQueueFull.rawValue: "工作区忙，请重试"
     case AnyoneUnknownSession.rawValue, AnyoneWorkspaceNotFound.rawValue: "项目、预设或会话已不存在"
+    case AnyoneMissingTerminalProfile.rawValue: "没有终端预设"
     case AnyoneProjectInUse.rawValue: "项目还有未关闭的会话"
     case AnyoneOldProcessRunning.rawValue: "原进程正在收尾，稍后再试"
     case AnyoneOldProcessUnavailable.rawValue: "无法确认原进程已退出，稍后再试"
@@ -245,6 +247,10 @@ final class WorkspaceHandle: @unchecked Sendable {
         withTerminalText(cwd ?? "") {
           anyone_workspace_create_session(raw, project, $0, profile, &request)
         }
+      case .createTerminal(let project, let cwd, let rebuild):
+        withTerminalText(cwd ?? "") {
+          anyone_workspace_create_terminal(raw, project, $0, rebuild, &request)
+        }
       case .focus(let id): anyone_workspace_focus_at(raw, uuid(id), eventTime, &request)
       case .confirmRecovery(let id): anyone_workspace_confirm_recovery(raw, uuid(id), &request)
       case .restartDaemon(let generation, let aliveSessions):
@@ -286,6 +292,7 @@ final class WorkspaceRuntime {
     case removeProfile(Int64)
     case setDefaultProfile(Int64)
     case createSession(projectID: Int64, cwd: String? = nil, profileID: Int64)
+    case createTerminal(projectID: Int64, cwd: String?, rebuildIfMissing: Bool = false)
     case focus(UUID)
     case confirmRecovery(UUID)
     case restartDaemon(generation: UInt64, aliveSessions: Int)

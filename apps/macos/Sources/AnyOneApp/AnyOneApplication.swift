@@ -292,11 +292,13 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func applicationDidBecomeActive(_ notification: Notification) {
     workspace?.submit(.setAppActive(true))
+    mainWindow?.updateSubcallObservation()
     mainWindow?.refreshVisibleGitProjects()
   }
 
   func applicationDidResignActive(_ notification: Notification) {
     workspace?.submit(.setAppActive(false))
+    mainWindow?.updateSubcallObservation()
   }
 
   func applicationDidHide(_ notification: Notification) {

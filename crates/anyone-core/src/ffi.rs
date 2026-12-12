@@ -70,6 +70,7 @@ pub enum AnyoneStatus {
     AnyoneDaemonExecutableUnavailable = 28,
     AnyoneDaemonAdoptionPending = 29,
     AnyoneHomeConflict = 30,
+    AnyoneMissingTerminalProfile = 31,
 }
 
 impl From<io::Error> for AnyoneStatus {
@@ -749,6 +750,28 @@ pub unsafe extern "C" fn anyone_workspace_create_session(
     unsafe {
         workspace::submit(ws, request, |ws| {
             ws.queue_session(project_id, workspace::path(cwd)?, profile_id)
+        })
+    }
+}
+
+/// Queues a new session with the current default shell profile only.
+/// Empty cwd uses the project's root. Without a default shell, reports
+/// AnyoneMissingTerminalProfile unless the user explicitly requested a rebuild.
+///
+/// # Safety
+/// Pass a live workspace or NULL, writable request output and a readable cwd.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_create_terminal(
+    ws: *const AnyoneWorkspace,
+    project_id: i64,
+    cwd: AnyoneText,
+    rebuild_if_missing: bool,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle, request output and text for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.queue_terminal(project_id, workspace::path(cwd)?, rebuild_if_missing)
         })
     }
 }

@@ -5,8 +5,10 @@ struct WorkspaceSessionStatus: Equatable {
   let text: String
   let rgb: UInt32
   let hollow: Bool
+  let running: Bool
 
   init(_ lifecycle: UInt32) {
+    running = lifecycle == AnyoneRunning.rawValue
     let neutral: UInt32 = 0xa3b0c4
     let gray: UInt32 = 0x858c9c
     let orange: UInt32 = 0xf4ac65
@@ -148,6 +150,14 @@ enum WorkspacePresentation {
       }
     }
 
+    var shortReason: String {
+      switch self {
+      case .log: "日志告警"
+      case .waitingStdin: "疑似等 stdin"
+      case .noFinalOutput: "无最终输出"
+      }
+    }
+
     var summaryReason: String {
       switch self {
       case .log: "日志出现错误关键字"
@@ -251,6 +261,18 @@ struct WorkspaceSidebarContent: Equatable {
     let collapsed: Bool
     let git: WorkspaceGitSummary
     let sessions: [Row]
+
+    var runningSubcalls: Int { sessions.reduce(0) { $0 + $1.runningSubcalls } }
+
+    var alerts: [String] {
+      sessions.flatMap { row in
+        row.alerts.map { "\(row.title) · \($0)" }
+      }
+    }
+
+    var warning: WorkspacePresentation.SubcallWarning? {
+      sessions.compactMap(\.warning).max()
+    }
   }
 
   struct Row: Equatable, Identifiable {
@@ -263,9 +285,39 @@ struct WorkspaceSidebarContent: Equatable {
     let lastActive: Date
     let subcalls: [WorkspaceSnapshot.Subcall]
     let extraRunningSubcalls: Int
+    let isDefault: Bool
+
+    var runningSubcalls: Int { subcalls.filter(\.isRunning).count + extraRunningSubcalls }
+    var endedSubcalls: Int { subcalls.count + extraRunningSubcalls - runningSubcalls }
+    var warning: WorkspacePresentation.SubcallWarning? {
+      subcalls.compactMap(WorkspacePresentation.subcallWarning).max()
+    }
+
+    func callName(_ call: WorkspaceSnapshot.Subcall) -> String {
+      let repeated = subcalls.contains { $0.id != call.id && $0.agentKind == call.agentKind }
+      return repeated ? "\(call.agentKind) · PID \(call.pid)" : call.agentKind
+    }
+
+    func callDetails(_ call: WorkspaceSnapshot.Subcall, now: Date) -> [String] {
+      [
+        WorkspacePresentation.subcallName(call), "PID \(call.pid)", call.cwd,
+        WorkspacePresentation.subcallDuration(call, now: now),
+        WorkspacePresentation.subcallCPU(call), WorkspacePresentation.subcallStatus(call),
+        WorkspacePresentation.subcallWarning(call)?.summaryReason,
+      ].compactMap { $0 }.filter { !$0.isEmpty }
+    }
+
+    var alerts: [String] {
+      subcalls.compactMap { call in
+        guard let warning = WorkspacePresentation.subcallWarning(call) else { return nil }
+        return
+          "\(callName(call)) · \(WorkspacePresentation.subcallStatus(call)) · \(warning.shortReason)"
+      }
+    }
   }
 
   let groups: [Group]
+  var runningSubcalls: Int { groups.reduce(0) { $0 + $1.runningSubcalls } }
   let selected: UUID?
   let runningCount: Int
   let daemonOutdated: Bool
@@ -281,6 +333,7 @@ struct WorkspaceSidebarContent: Equatable {
     daemonAliveSessionsValid = snapshot?.daemonAliveSessionsValid ?? false
     sessionCount = snapshot?.sessions.count ?? 0
     let rows = Dictionary(grouping: snapshot?.sessions ?? [], by: \.projectID)
+    let defaults = Set((snapshot?.profiles ?? []).filter(\.isDefault).map(\.id))
     groups = (snapshot?.projects ?? []).map { project in
       Group(
         id: project.id, name: project.name, collapsed: collapsed.contains(project.id),
@@ -289,10 +342,11 @@ struct WorkspaceSidebarContent: Equatable {
           Row(
             id: session.id, title: WorkspacePresentation.title(session), agent: session.agentKind,
             status: WorkspaceSessionStatus(session.lifecycle), unread: session.unread,
-            model: session.model,
+            model: session.usage.observedModel ?? session.model,
             lastActive: session.lastActiveAt,
             subcalls: snapshot?.subcallsBySession[session.id] ?? [],
-            extraRunningSubcalls: session.extraRunningSubcalls)
+            extraRunningSubcalls: session.extraRunningSubcalls,
+            isDefault: session.profileID.map(defaults.contains) == true)
         })
     }
   }

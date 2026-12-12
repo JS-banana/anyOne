@@ -61,6 +61,7 @@ pub enum Error {
     AlreadyRunning,
     HomeConflict,
     NotFound,
+    MissingTerminalProfile,
     Invalid,
     InvalidProfile(crate::profile::FieldError),
     ProjectInUse,

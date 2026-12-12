@@ -16,6 +16,36 @@ final class SidebarState {
   @ObservationIgnored let projectAnchors = NSMapTable<NSNumber, NSView>.strongToWeakObjects()
   @ObservationIgnored private(set) var sessionTimeRefresh: Timer?
   @ObservationIgnored private(set) var subcallTimeRefresh: Timer?
+  @ObservationIgnored private var watching: (session: UUID, core: UInt64, since: Date)?
+
+  // Visibility changes between scans count too. Opening the list or returning
+  // to this window starts a new interval for the current attachment.
+  func watchSubcalls(of session: WorkspaceSnapshot.Session?, now: Date = Date()) {
+    guard let session, let core = session.coreID, !session.displaced else {
+      watching = nil
+      return
+    }
+    if watching?.session != session.id || watching?.core != core {
+      watching = (session.id, core, now)
+    }
+  }
+
+  func observeSubcalls(in snapshot: WorkspaceSnapshot, after previous: WorkspaceSnapshot?) {
+    let retained = expandedSubcalls.filter { snapshot.subcallsBySession[$0]?.isEmpty == false }
+    if retained != expandedSubcalls { expandedSubcalls = retained }
+    guard let previous, let watching, snapshot.appActive, snapshot.focused == watching.session
+    else { return }
+    let parent = watching.session
+    guard !expandedSubcalls.contains(parent),
+      let calls = snapshot.subcallsBySession[parent]
+    else { return }
+    let prior = previous.subcallsBySession[parent] ?? []
+    if calls.contains(where: { call in
+      call.isRunning && call.startedAt >= watching.since && !prior.contains { $0.id == call.id }
+    }) {
+      expandedSubcalls.insert(parent)
+    }
+  }
 
   func updateTimeRefresh(windowVisible: Bool, sidebarVisible: Bool, runningDrawer: Bool) {
     if windowVisible, sidebarVisible, !content.visibleSessions.isEmpty {
@@ -71,6 +101,7 @@ struct WorkspaceSidebar: View {
   var addProject: () -> Void = {}
   var toggleProject: (Int64) -> Void = { _ in }
   var newSession: (Int64) -> Void = { _ in }
+  var newTerminal: (Int64) -> Void = { _ in }
   var removeProject: (Int64) -> Void = { _ in }
   var selectSession: (UUID) -> Void = { _ in }
   var renameSession: (UUID) -> Void = { _ in }
@@ -79,6 +110,9 @@ struct WorkspaceSidebar: View {
   var openChanges: (Int64) -> Void = { _ in }
   var restartDaemon: () -> Void = {}
   var openSettings: () -> Void = {}
+  @Environment(\.colorSchemeContrast) private var systemContrast
+  var previewContrast: ColorSchemeContrast?
+  private var contrast: ColorSchemeContrast { previewContrast ?? systemContrast }
   @FocusState private var focusedSession: UUID?
   @FocusState private var addProjectFocused: Bool
 
@@ -139,9 +173,17 @@ struct WorkspaceSidebar: View {
           .fill(state.content.runningCount > 0 ? Color.blue : Color.secondary)
           .frame(width: 6, height: 6)
           .accessibilityHidden(true)
-        Text("\(state.content.runningCount) 运行中")
-          .font(.system(size: 11))
-          .foregroundStyle(.secondary)
+        let running = "\(state.content.runningCount) 运行中"
+        let calls = state.content.runningSubcalls
+        let counts = calls > 0 ? "\(running) · \(calls) 子调用" : running
+        ViewThatFits(in: .horizontal) {
+          Text(counts).fixedSize()
+          Text(running).fixedSize()
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
+        .accessibilityLabel(counts)
+        .help(counts)
         Spacer()
         let updating = state.content.daemonUpdating || state.daemonRestartRequested
         if state.content.daemonOutdated || updating {
@@ -179,7 +221,10 @@ struct WorkspaceSidebar: View {
   }
 
   private func projectGroup(_ group: WorkspaceSidebarContent.Group) -> some View {
-    VStack(spacing: 0) {
+    let accent = SidebarAppearance.accent(group.id)
+    let active = group.sessions.contains { $0.id == state.content.selected }
+    let shape = SidebarAppearance.card
+    return VStack(spacing: 0) {
       VStack(spacing: 0) {
         HStack(spacing: 3) {
           Button {
@@ -192,10 +237,13 @@ struct WorkspaceSidebar: View {
                 .foregroundStyle(.secondary)
               Image(systemName: "folder")
                 .font(.system(size: 12))
-                .foregroundStyle(Color(red: 0.60, green: 0.75, blue: 0.89))
+                .foregroundStyle(accent)
               Text(group.name)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .lineLimit(1)
+                .truncationMode(.middle)
+                .layoutPriority(1)
+                .help(group.name)
               if group.git.isReady, let branch = group.git.branch {
                 Text(branch)
                   .font(.system(size: 10, weight: .medium, design: .monospaced))
@@ -205,42 +253,87 @@ struct WorkspaceSidebar: View {
                   .padding(.horizontal, 5)
                   .padding(.vertical, 2)
                   .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
-                  .frame(maxWidth: 100, alignment: .leading)
+                  .frame(minWidth: 36, maxWidth: 96, alignment: .leading)
                   .help(branch)
               }
-              Spacer(minLength: 0)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 36)
             .contentShape(Rectangle())
-            .frame(height: 32)
           }
           .buttonStyle(.plain)
           .accessibilityLabel(group.name)
           .accessibilityValue(projectAccessibility(group))
+          Button {
+            newTerminal(group.id)
+          } label: {
+            Image(systemName: "terminal")
+              .font(.system(size: 12, weight: .medium))
+              .frame(width: 22, height: 22)
+              .background(accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
+              .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(accent.opacity(0.3)))
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .focusable(interactions: .activate)
+          .foregroundStyle(accent)
+          .help("新建终端（⌘T）")
+          .accessibilityLabel("在\(group.name)新建终端")
           plus("在\(group.name)新建会话") { newSession(group.id) }
             .help("新建会话（按住 ⌥ 选择工作目录）")
         }
-        .padding(.horizontal, 9)
+        .padding(.horizontal, 10)
+        .background(accent.opacity(active ? 0.09 : 0.04))
+        .overlay(alignment: .leading) {
+          Capsule().fill(accent).frame(width: 3, height: 21).accessibilityHidden(true)
+        }
         .contextMenu {
           Button("移除项目") { removeProject(group.id) }
         }
 
+        if group.collapsed, group.runningSubcalls > 0 || group.warning != nil {
+          collapsedActivity(group)
+        }
         if !group.collapsed, group.git.isReady {
           WorkspaceGitSummaryRow(
             summary: group.git,
-            showsShortcut: group.sessions.contains { $0.id == state.content.selected }
+            showsShortcut: active
           ) { openChanges(group.id) }
         }
       }
       .background(WorkspaceProjectAnchor(id: group.id, state: state))
 
       if !group.collapsed, !group.sessions.isEmpty {
-        VStack(spacing: 2) {
+        VStack(spacing: 0) {
           ForEach(group.sessions) { session in
-            VStack(spacing: 1) {
+            let selected = state.content.selected == session.id
+            VStack(spacing: 0) {
               sessionRow(session)
+                .padding(.vertical, 2)
               if !session.subcalls.isEmpty || session.extraRunningSubcalls > 0 {
-                WorkspaceSidebarSubcalls(state: state, row: session, openSubcall: openSubcall)
+                WorkspaceSidebarSubcalls(
+                  state: state, row: session, openSubcall: openSubcall, contrast: contrast)
               }
+            }
+            .overlay(alignment: .leading) {
+              ZStack(alignment: .topLeading) {
+                SidebarBranch(
+                  last: session.id == group.sessions.last?.id,
+                  elbow: SidebarAppearance.sessionHeight / 2
+                )
+                .stroke(
+                  SidebarAppearance.connector.opacity(contrast == .increased ? 1 : 0.55),
+                  lineWidth: contrast == .increased ? 1.5 : 1)
+                if selected {
+                  SidebarBranch(last: true, elbow: SidebarAppearance.sessionHeight / 2)
+                    .stroke(SidebarAppearance.highlight, lineWidth: 1.5)
+                    .shadow(color: SidebarAppearance.highlight.opacity(0.6), radius: 3)
+                }
+              }
+              .frame(width: 18)
+              .padding(.leading, 11)
+              .allowsHitTesting(false)
+              .accessibilityHidden(true)
             }
           }
         }
@@ -248,8 +341,36 @@ struct WorkspaceSidebar: View {
         .padding(.bottom, 5)
       }
     }
-    .background(.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
-    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.09)))
+    .background(.white.opacity(0.032))
+    .clipShape(shape)
+    .overlay(
+      shape.strokeBorder(
+        active ? accent.opacity(0.53) : .white.opacity(contrast == .increased ? 0.34 : 0.11)
+      )
+      .allowsHitTesting(false))
+  }
+
+  private func collapsedActivity(_ group: WorkspaceSidebarContent.Group) -> some View {
+    let count = group.runningSubcalls
+    let alerts = group.alerts
+    let details = ([count > 0 ? "\(count) 个子调用运行中" : nil].compactMap { $0 } + alerts)
+      .joined(separator: "\n")
+    return HStack(spacing: 6) {
+      if count > 0 {
+        Text("\(count) 个子调用运行中").foregroundStyle(.secondary)
+      }
+      if let warning = group.warning {
+        Label("\(alerts.count) 个告警", systemImage: "exclamationmark.triangle.fill")
+          .foregroundStyle(SidebarAppearance.color(warning.rgb))
+      }
+      Spacer(minLength: 0)
+    }
+    .font(.system(size: 10, weight: .medium))
+    .padding(.horizontal, 12)
+    .padding(.vertical, 6)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(details)
+    .help(details)
   }
 
   private func projectAccessibility(_ group: WorkspaceSidebarContent.Group) -> String {
@@ -264,16 +385,11 @@ struct WorkspaceSidebar: View {
       selectSession(row.id)
     } label: {
       HStack(spacing: 8) {
-        Image(systemName: AgentAppearance.symbol(row.agent))
-          .font(.system(size: 12, weight: .medium))
-          .foregroundStyle(Color(red: 0.68, green: 0.79, blue: 0.92))
-          .frame(width: 25, height: 25)
-          .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
-          .accessibilityHidden(true)
+        SidebarAgentMark(agent: row.agent)
         VStack(alignment: .leading, spacing: 4) {
           HStack(spacing: 5) {
             Text(row.title)
-              .font(.system(size: 12, weight: row.unread ? .bold : selected ? .semibold : .regular))
+              .font(.system(size: 13, weight: row.unread ? .bold : selected ? .semibold : .regular))
               .lineLimit(1)
               .frame(maxWidth: .infinity, alignment: .leading)
             Text(relativeTime)
@@ -287,26 +403,43 @@ struct WorkspaceSidebar: View {
               .fixedSize()
             if let model = row.model, !model.isEmpty {
               Text("·").accessibilityHidden(true)
-              Text(model).fontDesign(.monospaced).lineLimit(1)
+              Text(model)
+                .fontDesign(.monospaced)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(model)
+            } else if row.isDefault {
+              Text("默认")
+                .font(.system(size: 9, weight: .medium))
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
             }
           }
           .font(.system(size: 10))
           .foregroundStyle(.secondary)
         }
       }
-      .padding(.horizontal, 7)
-      .frame(height: 47)
-      .background(
-        selected ? Color(red: 0.17, green: 0.22, blue: 0.31) : .clear,
-        in: RoundedRectangle(cornerRadius: 7)
-      )
-      .overlay(
-        RoundedRectangle(cornerRadius: 7)
-          .strokeBorder(
-            focusedSession == row.id
-              ? .accentColor
-              : selected ? Color(red: 0.39, green: 0.51, blue: 0.69) : .clear)
-      )
+      .padding(.leading, 29)
+      .padding(.trailing, 9)
+      .frame(height: SidebarAppearance.sessionHeight - 4)
+      .background {
+        if selected {
+          SidebarAppearance.row.fill(
+            LinearGradient(
+              colors: [SidebarAppearance.color(0x324562), SidebarAppearance.color(0x29344b)],
+              startPoint: .topLeading, endPoint: .bottomTrailing)
+          )
+          .shadow(color: SidebarAppearance.highlight.opacity(0.13), radius: 5)
+        }
+      }
+      .overlay {
+        if focusedSession == row.id || selected {
+          SidebarAppearance.row.strokeBorder(
+            focusedSession == row.id ? Color.accentColor : SidebarAppearance.color(0x7395bb),
+            lineWidth: focusedSession == row.id || contrast == .increased ? 2 : 1)
+        }
+      }
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -324,6 +457,7 @@ struct WorkspaceSidebar: View {
     .accessibilityValue(
       [
         AgentAppearance.name(row.agent), row.status.text, row.unread ? "未读" : nil, row.model,
+        row.isDefault ? "默认预设" : nil,
         relativeTime,
       ]
       .compactMap { $0 }.joined(separator: "，")
@@ -343,16 +477,20 @@ struct WorkspaceSidebar: View {
     return sessions[index + offset]
   }
 
+  @ViewBuilder
   private func statusDot(_ status: WorkspaceSessionStatus) -> some View {
-    let color = Color(
-      red: Double((status.rgb >> 16) & 0xff) / 255,
-      green: Double((status.rgb >> 8) & 0xff) / 255,
-      blue: Double(status.rgb & 0xff) / 255)
-    return Circle()
-      .fill(status.hollow ? .clear : color)
-      .overlay(Circle().strokeBorder(color, lineWidth: 1))
-      .frame(width: 6, height: 6)
-      .accessibilityHidden(true)
+    let color = SidebarAppearance.color(status.rgb)
+    if status.running {
+      Image(systemName: "square.grid.2x2.fill").font(.system(size: 8))
+        .foregroundStyle(color)
+        .accessibilityHidden(true)
+    } else {
+      Circle()
+        .fill(status.hollow ? .clear : color)
+        .overlay(Circle().strokeBorder(color, lineWidth: 1))
+        .frame(width: 7, height: 7)
+        .accessibilityHidden(true)
+    }
   }
 
   private func plus(_ label: String, action: @escaping () -> Void) -> some View {
