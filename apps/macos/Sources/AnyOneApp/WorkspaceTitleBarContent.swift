@@ -24,16 +24,23 @@ struct WorkspaceTitleBarContent: Equatable {
 
     let window: QuotaWindow
     let percent: Double?
+    let observedAt: Date
     let resetsAt: Date?
+    let expiresAt: Date?
     let countdown: String?
     let spokenCountdown: String?
 
     init(window: QuotaWindow, quota: WorkspaceSnapshot.Quota, now: Date) {
       self.window = window
-      let remaining = quota.resetsAt?.timeIntervalSince(now)
-      percent = remaining.map { $0 <= 0 } == true ? nil : quota.usedPercent
-      resetsAt = percent == nil ? nil : quota.resetsAt
-      if let remaining, remaining > 0 {
+      observedAt = quota.observedAt
+      // A window with no reset time is a dated observation, never a predicted reset.
+      let horizon: TimeInterval = window == .fiveHours ? 5 * 3600 : 7 * 86400
+      let expires = quota.resetsAt ?? observedAt.addingTimeInterval(horizon)
+      let valid = expires > now && (0...100).contains(quota.usedPercent)
+      percent = valid ? quota.usedPercent : nil
+      resetsAt = valid ? quota.resetsAt : nil
+      expiresAt = valid ? expires : nil
+      if let remaining = resetsAt?.timeIntervalSince(now) {
         let duration = WorkspaceTitleBarContent.countdown(remaining)
         countdown = duration.short
         spokenCountdown = duration.spoken
@@ -43,7 +50,30 @@ struct WorkspaceTitleBarContent: Equatable {
       }
     }
 
-    var percentText: String { percent.map { String(format: "%.0f%%", $0) } ?? "—" }
+    static func limits(
+      in quotas: [WorkspaceSnapshot.Quota], agent: String, account: UInt32,
+      partner: Bool = false, now: Date
+    ) -> [Quota] {
+      guard account != 0 else { return [] }
+      return QuotaWindow.allCases.compactMap { window in
+        let key = partner ? "3p-" + window.rawValue : window.rawValue
+        return quotas.first {
+          $0.agentKind == agent && $0.accountID == account && $0.window == key
+        }.map { Quota(window: window, quota: $0, now: now) }
+      }
+    }
+
+    static func tightest(in limits: [Quota]) -> Quota? {
+      limits.max { ($0.percent ?? -1) < ($1.percent ?? -1) }
+    }
+
+    var percentText: String {
+      guard let percent else { return "—" }
+      if percent == 0 { return "0%" }
+      if percent < 1 { return "<1%" }
+      if percent > 99 && percent < 100 { return ">99%" }
+      return String(format: "%.0f%%", percent)
+    }
 
     var severity: Severity {
       guard let percent else { return .normal }
@@ -100,15 +130,15 @@ struct WorkspaceTitleBarContent: Equatable {
       model = Self.preferred(usage.observedModel, session.model)
       effort = Self.preferred(usage.observedEffort, session.effort)
       var segments: [Segment] = []
-      if usage.quotaAccountID != 0 {
-        for window in QuotaWindow.allCases {
-          if let quota = quotas.first(where: {
-            $0.agentKind == session.agentKind && $0.accountID == usage.quotaAccountID
-              && $0.window == window.rawValue
-          }) {
-            segments.append(.quota(Quota(window: window, quota: quota, now: now)))
-          }
-        }
+      // An unknown agy model must not inherit another pool's usage.
+      let modelID = model?.lowercased() ?? ""
+      let partner = agent == "agy" && modelID.hasPrefix("3p-")
+      let gemini =
+        modelID == "gemini" || modelID.hasPrefix("gemini-") || modelID.hasPrefix("gemini ")
+      if agent != "agy" || gemini || partner {
+        segments = Quota.limits(
+          in: quotas, agent: agent, account: usage.quotaAccountID, partner: partner, now: now
+        ).map(Segment.quota)
       }
       if usage.tokens.hasValues { segments.append(.tokens(usage.tokens)) }
       if let cost = usage.costUSD, cost.isFinite, cost >= 0 { segments.append(.cost(cost)) }
@@ -120,16 +150,25 @@ struct WorkspaceTitleBarContent: Equatable {
 
     func segments(for detail: Detail) -> [Segment] {
       switch detail {
-      case .full: segments
-      case .compact: segments.filter { $0.id != .speed }
-      case .minimal: segments.filter { $0.id == .quota(.fiveHours) }
+      case .full: return segments
+      case .compact: return segments.filter { $0.id != .speed }
+      case .minimal:
+        let limits = segments.compactMap { segment -> Quota? in
+          if case .quota(let limit) = segment { return limit }
+          return nil
+        }
+        guard let tightest = Quota.tightest(in: limits) else { return [] }
+        return [.quota(tightest)]
       }
     }
 
-    func nextReset(for detail: Detail) -> Date? {
-      segments(for: detail).compactMap { segment in
-        if case .quota(let quota) = segment { return quota.resetsAt }
-        return nil
+    func nextRefresh(for detail: Detail, now: Date) -> Date? {
+      segments(for: detail).compactMap { segment -> Date? in
+        guard case .quota(let quota) = segment else { return nil }
+        if detail == .full, let reset = quota.resetsAt {
+          return WorkspaceTitleBarContent.nextCountdownRefresh(now: now, nextReset: reset)
+        }
+        return quota.expiresAt
       }.min()
     }
 
@@ -138,6 +177,25 @@ struct WorkspaceTitleBarContent: Equatable {
     }
   }
 
+  struct Overview: Equatable, Identifiable {
+    let agent: String
+    let partner: Bool
+    let limit: Quota
+    var id: String { agent }
+
+    init?(_ account: WorkspaceQuotaContent.Account) {
+      // The top bar has no room to disambiguate multiple account directories.
+      guard account.number == nil, ["codex", "agy"].contains(account.agent),
+        let tightest = Quota.tightest(in: account.primary + account.partner),
+        tightest.percent != nil
+      else { return nil }
+      agent = account.agent
+      partner = !account.primary.contains(tightest)
+      limit = tightest
+    }
+  }
+
+  let overview: [Overview]
   let project: String?
   let branch: String?
   let session: Session?
@@ -155,6 +213,19 @@ struct WorkspaceTitleBarContent: Equatable {
       branch = nil
     }
     self.session = session.map { Session($0, quotas: quotas, now: now) }
+    if !quotas.isEmpty {
+      overview = WorkspaceQuotaContent(session: nil, quotas: quotas, now: now)
+        .accounts.filter { $0.agent != session?.agentKind }.compactMap(Overview.init)
+    } else {
+      overview = []
+    }
+  }
+
+  func nextRefresh(for detail: Detail, now: Date) -> Date? {
+    let next = session?.nextRefresh(for: detail, now: now)
+    guard detail == .full, let expires = overview.compactMap({ $0.limit.expiresAt }).min()
+    else { return next }
+    return min(next ?? expires, expires)
   }
 
   static func nextCountdownRefresh(now: Date, nextReset: Date) -> Date {
@@ -165,6 +236,7 @@ struct WorkspaceTitleBarContent: Equatable {
 
   static func countdown(_ seconds: TimeInterval) -> (short: String, spoken: String) {
     // Quota resets are carried as signed millisecond timestamps over the ABI.
+    if seconds < 60 { return ("<1m", "不到 1 分钟") }
     let minutes = Int(seconds / 60)
     if minutes >= 24 * 60 {
       let (days, hours) = (minutes / (24 * 60), minutes / 60 % 24)

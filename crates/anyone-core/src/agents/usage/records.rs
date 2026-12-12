@@ -222,9 +222,9 @@ fn codex_quotas(limits: Option<serde_json::Value>, at: Option<i64>) -> Windows {
                 continue;
             }
         };
-        if window.used_percent >= 0.0 && quotas[key as usize].is_none() {
+        if (0.0..=100.0).contains(&window.used_percent) && quotas[key as usize].is_none() {
             quotas[key as usize] = Some(Observation {
-                used_percent: window.used_percent,
+                used_percent: Some(window.used_percent),
                 resets_at_ms: window.resets_at.and_then(seconds_to_ms),
                 observed_at_ms: at,
             });
