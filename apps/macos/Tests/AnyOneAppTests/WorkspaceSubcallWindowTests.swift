@@ -63,6 +63,15 @@ struct WorkspaceSubcallWindowTests {
     #expect(stopped == 1 && main.subcallDrawer == nil)
   }
 
+  @Test func timelinePreviewMarksTruncationAndPreservesTheFullText() {
+    let prefix = String(repeating: "甲", count: 95) + "👩🏽‍💻"
+    let exact = WorkspaceSubcallTimeline.Entry(id: 1, kind: .task, text: prefix)
+    let longer = WorkspaceSubcallTimeline.Entry(id: 2, kind: .message, text: prefix + "尾")
+    #expect(exact.preview == prefix)
+    #expect(longer.preview == prefix + "…")
+    #expect(longer.text == prefix + "尾")
+  }
+
   @Test func timelineCopiesTheBorrowedRowsAndPreservesMissingAndZeroValues() throws {
     let raw = withTerminalText("echo 你好") { text in
       var row = AnyoneTimelineItem()

@@ -51,6 +51,11 @@ struct WorkspaceSubcallTimeline: Sendable, Equatable {
     var exitCode: Int32?
     var succeeded: Bool?
 
+    var preview: String {
+      let prefix = text.prefix(96)
+      return prefix.endIndex == text.endIndex ? text : String(prefix) + "…"
+    }
+
     var result: String? {
       if let exitCode { return exitCode == 0 ? "成功" : "退出码 \(exitCode)" }
       return succeeded.map { $0 ? "成功" : "未完成" }
@@ -119,6 +124,7 @@ struct SubcallTimelineView: View {
           Spacer()
           if let tokens = timeline.tokens {
             Text("\(tokens.formatted()) tokens").monospacedDigit()
+              .help("本轮输入和输出合计，包含命中缓存的输入。")
           }
         }
         .font(.system(size: 11, weight: .medium))
@@ -182,7 +188,7 @@ private struct TimelineRow: View {
       .accessibilityValue(expanded ? "已展开" : "已收起")
       .help(expanded ? "收起" : "展开查看完整记录")
       if preview || expanded {
-        Text(verbatim: expanded ? item.text : String(item.text.prefix(96)))
+        Text(verbatim: expanded ? item.text : item.preview)
           .font(.system(size: 12, design: item.kind == .command ? .monospaced : .default))
           .lineLimit(expanded ? nil : 2)
           .fixedSize(horizontal: false, vertical: true)
