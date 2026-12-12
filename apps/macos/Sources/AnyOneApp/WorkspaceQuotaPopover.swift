@@ -14,7 +14,7 @@ struct WorkspaceQuotaContent: Equatable {
 
     var id: String { "\(agent)-\(accountID)" }
     var name: String {
-      let label = agent == "agy" ? "agy" : agent.capitalized
+      let label = AgentAppearance.name(agent)
       return number.map { "\(label) · 账号 \($0)" } ?? label
     }
 
@@ -99,9 +99,7 @@ struct WorkspaceQuotaView: View {
       ForEach(content.accounts) { account in
         VStack(alignment: .leading, spacing: 8) {
           HStack(spacing: 6) {
-            Image(systemName: AgentAppearance.symbol(account.agent))
-              .foregroundStyle(tint(account.agent))
-              .frame(width: 17)
+            AgentIcon(agent: account.agent, size: 17)
               .accessibilityHidden(true)
             Text(account.name).font(.system(size: 13, weight: .semibold))
             if account.current {

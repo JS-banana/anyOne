@@ -20,7 +20,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
   var onOpenSettings: (() -> Void)?
   var projectContext: Int64? {
     didSet {
-      if projectContext != oldValue { updateTitle() }
+      if projectContext != oldValue {
+        updateTitle()
+        updateWelcome()
+      }
     }
   }
   private(set) var terminal: TerminalView?
@@ -45,10 +48,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     submitSubcallCommand ?? workspace?.submit(_:completion:)
   }
   private var logFollowRevision: UInt64 = 0
-  private let welcome = NSView()
-  private let sessionPrompt = NSTextField(labelWithString: "")
+  private let welcome = NSHostingView(rootView: WorkspaceWelcome())
+  private(set) weak var welcomePresetButton: NSView?
   private var focusFailure: WorkspaceError?
-  private let addButton = NSButton(title: "添加项目", target: nil, action: nil)
   private var savesSidebar = false
   var visibleSessionIDs: [UUID] { sidebarState.content.visibleSessions }
   private let titleBar = NSHostingView(rootView: WorkspaceTitleBar())
@@ -60,8 +62,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var mainWindowVisible = false
   private var snapshotTitleNow: Date?
   private let titleClock: () -> Date
-  private let rowLabels: [NSTextField]
-  private let status: NSTextField
 
   init(
     size: NSSize, terminal: TerminalView? = nil, instance: WorkspaceInstance = .standard,
@@ -74,8 +74,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
         contentRect: NSRect(origin: .zero, size: size),
         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
         backing: .buffered, defer: false)
-    status = Self.label("", size: 13, color: .secondaryLabelColor)
-    rowLabels = WelcomeState.kinds.map { _ in Self.label("", size: 14) }
     self.terminal = terminal
     self.submitSubcallCommand = submitSubcallCommand
     self.titleClock = titleClock
@@ -119,53 +117,23 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebar.preferredThicknessFraction = 300 / size.width
     split.addSplitViewItem(sidebar)
 
-    let rows = zip(WelcomeState.kinds, rowLabels).map { kind, value in
-      let name = Self.label(kind, size: 14, weight: .semibold)
-      name.widthAnchor.constraint(equalToConstant: 72).isActive = true
-      value.lineBreakMode = .byTruncatingMiddle
-      value.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-      let row = NSStackView(views: [name, value])
-      row.alignment = .firstBaseline
-      row.spacing = 12
-      return row
+    welcome.sizingOptions = []
+    welcome.safeAreaRegions = []
+    welcome.rootView.addProject = { [weak self] in self?.addProject(nil) }
+    welcome.rootView.registerPresetButton = { [weak self] view in self?.welcomePresetButton = view }
+    welcome.rootView.start = { [weak self] id, action in
+      // Let the accessibility action return before NSMenu enters its tracking loop.
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.selection == nil, self.currentProject?.id == id else { return }
+        self.perform(action)
+      }
     }
-    let heading = Self.label("欢迎使用 anyOne", size: 28, weight: .semibold)
-    let subheading = Self.label("Agent 命令行工具", size: 14, color: .secondaryLabelColor)
-    addButton.target = self
-    addButton.action = #selector(addProject(_:))
-    addButton.bezelStyle = .rounded
-    addButton.isHidden = true
-    let panel = Self.stack([heading, addButton, subheading] + rows + [status], spacing: 12)
-    panel.setCustomSpacing(24, after: addButton)
-    if let last = rows.last {
-      panel.setCustomSpacing(24, after: last)
-    }
-    welcome.addSubview(panel)
-    NSLayoutConstraint.activate(
-      [
-        panel.topAnchor.constraint(equalTo: welcome.topAnchor, constant: 48),
-        panel.leadingAnchor.constraint(equalTo: welcome.leadingAnchor, constant: 36),
-        panel.trailingAnchor.constraint(equalTo: welcome.trailingAnchor, constant: -36),
-        // Let all rows use the available width so long paths truncate rather than disappear.
-      ] + rows.map { $0.widthAnchor.constraint(equalTo: panel.widthAnchor) })
     let controller = NSViewController()
     controller.view = terminalPane
     split.addSplitViewItem(NSSplitViewItem(viewController: controller))
     terminalPane.setCloseAction(target: self, action: #selector(closeSelectedSession(_:)))
     terminalPane.setRecoverAction(target: self, action: #selector(recoverSelectedSession(_:)))
     terminalPane.install(welcome)
-    sessionPrompt.font = .systemFont(ofSize: 14)
-    sessionPrompt.textColor = .secondaryLabelColor
-    sessionPrompt.alignment = .center
-    let prompt = NSView()
-    prompt.addSubview(sessionPrompt)
-    sessionPrompt.translatesAutoresizingMaskIntoConstraints = false
-    NSLayoutConstraint.activate([
-      sessionPrompt.centerXAnchor.constraint(equalTo: prompt.centerXAnchor),
-      sessionPrompt.centerYAnchor.constraint(equalTo: prompt.centerYAnchor),
-    ])
-    terminalPane.install(prompt)
-    prompt.isHidden = true
     if let terminal {
       terminalPane.install(terminal)
       welcome.isHidden = true
@@ -345,10 +313,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func update(_ state: WelcomeState) {
-    for (label, text) in zip(rowLabels, state.rows) {
-      label.stringValue = text
-    }
-    status.stringValue = state.phase.text
+    welcome.rootView.state = state
   }
 
   func snapshotPNG() -> Data? {
@@ -374,7 +339,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarState.subcallNow = now
     snapshotTitleNow = now
     sidebarState.expandedSubcalls = expandedSubcalls
-    addButton.isHidden = false
+    welcome.rootView.canAdd = true
     selection = selected
     updateWorkspace(snapshot)
     if let preview { terminalPane.install(preview) }
@@ -409,7 +374,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if mainWindowVisible { workspace.submit(.setWindowVisible(true)) }
     window.handleShortcut = { [weak self] action in self?.perform(action) == true }
     sidebarState.canManage = true
-    addButton.isHidden = false
+    welcome.rootView.canAdd = true
     let terminal = TerminalView(workspace: workspace)
     terminal.isHidden = true
     terminalPane.install(terminal)
@@ -650,20 +615,23 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if sidebarPreferences.collapsed.contains(id) { toggleProject(id) }
   }
 
+  private func updateWelcome() {
+    let hidden = selectedSession != nil
+    if welcome.isHidden != hidden { welcome.isHidden = hidden }
+    guard !hidden else { return }
+    let project = currentProject.map {
+      WorkspaceWelcome.Project(
+        id: $0.id, name: $0.name, hasSessions: snapshotValue?.sessions.isEmpty == false)
+    }
+    if welcome.rootView.project != project { welcome.rootView.project = project }
+  }
+
   private func updateWorkspacePresentation() {
     let session = selectedSession
     updateTitle()
-    let hasProjects = snapshotValue?.projects.isEmpty == false
-    if welcome.isHidden != hasProjects { welcome.isHidden = hasProjects }
+    updateWelcome()
     let hideTerminal = session == nil
     if let terminal, terminal.isHidden != hideTerminal { terminal.isHidden = hideTerminal }
-    let hidePrompt = !hasProjects || session != nil
-    if let prompt = sessionPrompt.superview, prompt.isHidden != hidePrompt {
-      prompt.isHidden = hidePrompt
-    }
-    let prompt =
-      snapshotValue?.sessions.isEmpty == true ? "⌘T 新建终端，或点项目右侧的 + 选择预设" : "选择一个会话"
-    if sessionPrompt.stringValue != prompt { sessionPrompt.stringValue = prompt }
     updateSessionBanner()
     updateSidebar()
   }
@@ -812,23 +780,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
     return view
   }
 
-  private static func label(
-    _ text: String, size: CGFloat, weight: NSFont.Weight = .regular, color: NSColor = .labelColor
-  ) -> NSTextField {
-    let label = NSTextField(labelWithString: text)
-    label.font = .systemFont(ofSize: size, weight: weight)
-    label.textColor = color
-    return label
-  }
-
-  private static func stack(_ views: [NSView], spacing: CGFloat) -> NSStackView {
-    let stack = NSStackView(views: views)
-    stack.orientation = .vertical
-    stack.alignment = .leading
-    stack.spacing = spacing
-    stack.translatesAutoresizingMaskIntoConstraints = false
-    return stack
-  }
 }
 
 extension MainWindow {

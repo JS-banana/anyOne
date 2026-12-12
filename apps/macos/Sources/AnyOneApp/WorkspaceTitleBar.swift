@@ -76,7 +76,7 @@ struct WorkspaceTitleBar: View {
       "\(AgentAppearance.name(item.agent)) \(pool) · \(limit.window.spoken)已用 \(limit.percentText)"
     return Button(action: openQuotas) {
       HStack(spacing: 5) {
-        Image(systemName: AgentAppearance.symbol(item.agent)).frame(width: 15)
+        AgentIcon(agent: item.agent, size: 15)
         Text((item.partner ? "3P " : "") + limit.window.rawValue)
           .foregroundStyle(.secondary)
         Text(limit.percentText).foregroundStyle(usageColor(limit))
@@ -175,10 +175,7 @@ struct WorkspaceTitleBar: View {
     _ session: WorkspaceTitleBarContent.Session, showEffort: Bool
   ) -> some View {
     HStack(spacing: 6) {
-      if session.agent != "shell" {
-        Image(systemName: AgentAppearance.symbol(session.agent))
-          .fixedSize()
-      }
+      AgentIcon(agent: session.agent, size: 16)
       Text(session.model ?? AgentAppearance.name(session.agent))
         .truncationMode(.middle)
       if showEffort, let effort = session.effort {
@@ -299,20 +296,4 @@ private struct TitleRowLayout: Layout {
   private func idealWidth(_ view: LayoutSubview) -> CGFloat {
     view.sizeThatFits(.unspecified).width
   }
-}
-
-enum AgentAppearance {
-  static let kinds = ["claude", "codex", "agy", "pi", "shell"]
-
-  static func symbol(_ kind: String) -> String {
-    switch kind {
-    case "claude": "asterisk"
-    case "codex": "chevron.left.forwardslash.chevron.right"
-    case "agy": "triangle"
-    case "pi": "circle.hexagongrid"
-    default: "terminal"
-    }
-  }
-
-  static func name(_ kind: String) -> String { kind == "shell" ? "终端" : kind }
 }

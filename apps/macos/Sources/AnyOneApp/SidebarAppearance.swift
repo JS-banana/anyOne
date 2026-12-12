@@ -30,44 +30,93 @@ enum SidebarAppearance {
   }
 }
 
+struct SidebarMasthead: View {
+  let version: String
+
+  var body: some View {
+    HStack(spacing: 6) {
+      Image("AnyOneMark", bundle: .module)
+        .resizable().frame(width: 49, height: 49)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 1) {
+        Text("anyOne")
+          .font(.system(size: 24, weight: .bold, design: .rounded))
+          .tracking(-0.5)
+        if !version.isEmpty {
+          Text("v\(version)")
+            .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .foregroundStyle(.secondary)
+        }
+      }
+    }
+    .accessibilityElement(children: .combine)
+    .frame(maxWidth: .infinity)
+    .frame(height: 88)
+    .background {
+      LinearGradient(
+        colors: [SidebarAppearance.color(0x252b42).opacity(0.7), .clear],
+        startPoint: .top, endPoint: .bottom)
+    }
+    .overlay(alignment: .bottom) {
+      Canvas { context, size in
+        let middle = size.width / 2
+        var path = Path()
+        path.move(to: CGPoint(x: 0, y: size.height))
+        path.addQuadCurve(
+          to: CGPoint(x: size.width, y: size.height), control: CGPoint(x: middle, y: -8))
+        context.stroke(
+          path,
+          with: .linearGradient(
+            Gradient(colors: [.clear, SidebarAppearance.color(0x8dbbfb).opacity(0.35), .clear]),
+            startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0)),
+          lineWidth: 1)
+        for i in -5...5 {
+          let t = CGFloat(i) / 6
+          let radius: CGFloat = i == 0 ? 2 : 1
+          let point = CGPoint(x: middle * (1 + t), y: 2 + 10 * t * t)
+          let dot = CGRect(origin: point, size: .zero).insetBy(dx: -radius, dy: -radius)
+          let color =
+            i == 0 ? SidebarAppearance.highlight : SidebarAppearance.connector.opacity(0.6)
+          context.fill(Path(ellipseIn: dot), with: .color(color))
+        }
+      }
+      .frame(height: 12)
+      .allowsHitTesting(false)
+      .accessibilityHidden(true)
+    }
+  }
+}
+
 struct SidebarAgentMark: View {
   let agent: String
   var compact = false
 
   var body: some View {
     let tint = SidebarAppearance.tint(agent)
-    let shape = RoundedRectangle(cornerRadius: compact ? 5 : 7, style: .continuous)
-    let size: CGFloat = compact ? 19 : 26
-    Group {
-      switch agent {
-      case "agy":
-        let width: CGFloat = compact ? 12 : 16
-        Path { path in
-          path.move(to: CGPoint(x: 0, y: width * 0.72))
-          path.addCurve(
-            to: CGPoint(x: width, y: width * 0.72),
-            control1: CGPoint(x: width * 0.45, y: width * 0.68),
-            control2: CGPoint(x: width * 0.34, y: -width * 0.98))
-        }
-        .stroke(
-          LinearGradient(
-            colors: [SidebarAppearance.highlight, tint, .pink, .orange, tint],
-            startPoint: .leading, endPoint: .trailing),
-          style: StrokeStyle(lineWidth: compact ? 2.3 : 3, lineCap: .round)
-        )
-        .frame(width: width, height: width * 0.8)
-      case "pi":
-        Text("π").font(.system(size: compact ? 14 : 18, weight: .semibold, design: .rounded))
-      default:
-        Image(systemName: AgentAppearance.symbol(agent))
-          .font(.system(size: compact ? 10 : 13, weight: .semibold))
+    let shape = RoundedRectangle(cornerRadius: compact ? 5 : 8, style: .continuous)
+    let size: CGFloat = compact ? 20 : 28
+    AgentIcon(agent: agent, size: compact ? 15 : 21)
+      .frame(width: size, height: size)
+      .background(Color.black.opacity(0.13), in: shape)
+      .overlay(shape.strokeBorder(tint.opacity(0.18)))
+      .accessibilityHidden(true)
+  }
+}
+
+struct SidebarRowStyle: ButtonStyle {
+  let radius: CGFloat
+  @State private var hovering = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .background {
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
+          .fill(.white.opacity(configuration.isPressed ? 0.11 : hovering ? 0.055 : 0))
+          .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
       }
-    }
-    .foregroundStyle(tint)
-    .frame(width: size, height: size)
-    .background(tint.opacity(0.08), in: shape)
-    .overlay(shape.strokeBorder(tint.opacity(0.18)))
-    .accessibilityHidden(true)
+      .opacity(configuration.isPressed ? 0.82 : 1)
+      .onHover { hovering = $0 }
   }
 }
 

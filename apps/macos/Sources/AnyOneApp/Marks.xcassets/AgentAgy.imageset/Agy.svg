@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <defs>
+    <linearGradient id="ribbon" x1="0" y1="0" x2="1" y2=".13">
+      <stop stop-color="#32acff"/><stop offset=".27" stop-color="#8dd759"/><stop offset=".43" stop-color="#ffd23e"/>
+      <stop offset=".55" stop-color="#ff8745"/><stop offset=".75" stop-color="#ff6779"/><stop offset="1" stop-color="#7754fe"/>
+    </linearGradient>
+    <linearGradient id="tips" x1="0" y1=".49" x2="0" y2="1">
+      <stop stop-color="#3d90ff" stop-opacity="0"/><stop offset="1" stop-color="#3d90ff"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#ribbon)" d="M1.75 17.12C4.66 15.74 5.85 12.85 7.25 8C8.4 4.15 9.8 2.65 12.08 2.65C14.9 2.65 16.17 5.38 17.1 8.53C18.37 12.89 19.92 15.82 22.31 17.13C24.35 18.02 23.29 21.68 21.03 20.86C17.34 19.55 15.68 16.9 13.54 12.68C12.55 10.76 11.49 10.69 10.48 12.73C8.6 16.59 6.8 19.7 2.94 20.94C.57 21.73-.37 18.07 1.75 17.12Z"/>
+  <path fill="url(#tips)" d="M1.75 17.12C4.66 15.74 5.85 12.85 7.25 8C8.4 4.15 9.8 2.65 12.08 2.65C14.9 2.65 16.17 5.38 17.1 8.53C18.37 12.89 19.92 15.82 22.31 17.13C24.35 18.02 23.29 21.68 21.03 20.86C17.34 19.55 15.68 16.9 13.54 12.68C12.55 10.76 11.49 10.69 10.48 12.73C8.6 16.59 6.8 19.7 2.94 20.94C.57 21.73-.37 18.07 1.75 17.12Z"/>
+</svg>
