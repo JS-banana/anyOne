@@ -17,6 +17,7 @@ fn agy_partner_buckets_are_whitelisted_before_delivery() {
     assert_eq!(
         serde_json::to_value(output).unwrap(),
         json!({"kind":"agy","quota":{
+            "gemini-5h":{"disabled":true},
             "3p-5h":{"remaining_fraction":0.75},"3p-weekly":{"remaining_fraction":1.0,"reset_time":1796500000}
         }})
     );

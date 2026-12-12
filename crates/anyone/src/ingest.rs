@@ -82,11 +82,16 @@ fn claude_window(window: &Value) -> Option<ClaudeWindow> {
 }
 
 fn agy_window(window: &Value) -> Option<AgyWindow> {
-    if window
-        .get("disabled")
-        .is_some_and(|value| value.as_bool() != Some(false))
-    {
-        return None;
+    match window.get("disabled") {
+        Some(Value::Bool(true)) => {
+            return Some(AgyWindow {
+                disabled: true,
+                remaining_fraction: None,
+                reset_time: None,
+            });
+        }
+        None | Some(Value::Bool(false)) => {}
+        _ => return None,
     }
     let remaining_fraction = window.get("remaining_fraction").and_then(Value::as_f64);
     let reset_time = window.get("reset_time").and_then(|value| {
@@ -96,6 +101,7 @@ fn agy_window(window: &Value) -> Option<AgyWindow> {
             .or_else(|| text(Some(value)).map(AgyReset::Iso8601))
     });
     (remaining_fraction.is_some() || reset_time.is_some()).then_some(AgyWindow {
+        disabled: false,
         remaining_fraction,
         reset_time,
     })

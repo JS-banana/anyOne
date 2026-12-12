@@ -243,7 +243,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 | L3 | 转录文件（只读） | 标题（第一条真实用户消息）在 M2；模型、token 在 M3 | M2/M3 |
 | L4 | 单会话注入（不写配置） | claude 和 agy 通过 `--settings` 挂一个 statusLine，指向 `anyone tap`，拿 5h/7d 配额、费用和上下文占用。`anyone tap` **必须串联调用用户自己配置的 statusLine 命令**（S2：`--settings` 和用户设置按顶层键合并，但注入的 statusLine 会把用户原有的整个替换掉），只读读取用户设置来找到它，并原样输出它的结果，不能让用户自己的状态栏消失。做法（M3-d，05 D-24）：启动与恢复命令加 `--settings '{"statusLine":{"type":"command","command":"<anyone> tap <kind> --home <ANYONE_HOME>", …用户原有 statusLine 的其余键}}'`；预设里已有 `--settings` 或 `--setting-sources` 时不注入（tap 读的是磁盘上的配置，无法知道 CLI 实际启用了哪些来源）。注入时只带上用户 statusLine 里校验合法的展示字段（claude `padding`/`refreshInterval`，agy `padding`/`enabled`/`stack_with_default`）；agy 用户没有自定义命令时设 `stack_with_default: true`，保住内置状态栏。tap 用环境变量 `ANYONE_TAP_ACTIVE` 防止嵌套调用自身（顶层会话的环境里会去掉它）；解析 stdin 逐字段容错（agy 的 `model` 是含 `id` 的对象）。`anyone` 打包在 `Contents/Helpers/anyone`（M3-d）。`anyone tap` 每次被调用时：读完 stdin，把白名单字段（配额、费用、模型、档位、厂商会话 ID；不含邮箱、账号、路径与正文）原子写到 `<ANYONE_HOME>/run/tap/<ANYONE_SESSION_ID>.json`（0600），再按用户配置的优先级解析出生效的 statusLine 命令，用 `/bin/sh -c` 以同样的 stdin 运行并透传输出与退出码；自身任何失败都只跳过写文件。核心在转录读取的同一节奏上读这些文件。codex 的配额从 rollout 读取（只取默认池：`limit_id` 缺失、为 `null` 或为 `codex`；Spark 等其他池忽略）；`-c notify=[…]` 原定作一轮结束的兜底信号，因 OSC 7501 已可靠覆盖，M3 先不做，出现漏报再加 | M3 |
 
-**订阅额度**（D-34）。复用上述本地来源和 D-24 的账号划分。面板按账号展示已用比例、来源、上报和重置时间。agy 的 Gemini 与第三方模型分开缓存，后者单列缓存来源 `agy:3p`，对外沿用同一账号。没有重置时间时不推算，最近记录最多展示一个窗口跨度。已过期显示“—”。
+**订阅额度**（D-34）。复用上述本地来源和 D-24 的账号划分。面板按账号展示已用比例、来源、上报和重置时间。agy 的 Gemini 与第三方模型分开缓存，后者单列缓存来源 `agy:3p`，对外沿用同一账号。缺字段保留上一次观测，明确停用则立即撤下该窗口，记录停用时刻以拒绝晚到的旧值。没有重置时间时不推算，最近记录最多展示一个窗口跨度。已过期显示“—”。
 
 当前会话只展示匹配的额度，最窄时保留已用比例最高的有效窗口。右侧有空间时附上其他订阅的摘要（Codex、agy），同一家有多个账号时只在面板区分。额度显示不读取登录凭据，不额外启动 CLI 或轮询账号。
 

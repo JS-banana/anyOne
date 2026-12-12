@@ -265,9 +265,7 @@ impl Transcripts {
                 account: quotas::account(directory).into_owned(),
                 window,
             };
-            if (0.0..=100.0).contains(&obs.used_percent)
-                && obs.newer_than(current.get(&key).copied())
-            {
+            if obs.newer_than(current.get(&key).copied()) {
                 current.insert(key.clone(), obs);
                 self.pending_quotas.insert(key, obs);
                 changed = true;

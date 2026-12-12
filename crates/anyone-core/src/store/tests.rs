@@ -887,7 +887,7 @@ fn v8_preserves_v7_session_and_cursor_state_and_upserts_only_newer_quotas() {
         window: Window::SevenDays,
     };
     let update = |used_percent, observed_at_ms, resets_at_ms| Observation {
-        used_percent,
+        used_percent: Some(used_percent),
         observed_at_ms,
         resets_at_ms,
     };

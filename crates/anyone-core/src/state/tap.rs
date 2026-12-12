@@ -191,8 +191,13 @@ impl TapFile {
                 if let Some(limits) = fields.rate_limits {
                     windows.primary = [limits.five_hour, limits.seven_day].map(|window| {
                         let window = window?;
-                        let used = window.used_percentage.filter(|percent| *percent >= 0.0)?;
-                        Some(observation(used, window.resets_at.and_then(seconds_to_ms)))
+                        let used = window
+                            .used_percentage
+                            .filter(|percent| (0.0..=100.0).contains(percent))?;
+                        Some(observation(
+                            Some(used),
+                            window.resets_at.and_then(seconds_to_ms),
+                        ))
                     });
                 }
                 let cost = fields
@@ -208,6 +213,9 @@ impl TapFile {
                 if let Some(quota) = fields.quota {
                     let read_window = |window: Option<AgyWindow>| {
                         let window = window?;
+                        if window.disabled {
+                            return Some(observation(None, None));
+                        }
                         let remaining = window
                             .remaining_fraction
                             .filter(|fraction| (0.0..=1.0).contains(fraction))?;
@@ -218,7 +226,7 @@ impl TapFile {
                             }
                             None => None,
                         };
-                        Some(observation((1.0 - remaining) * 100.0, resets))
+                        Some(observation(Some((1.0 - remaining) * 100.0), resets))
                     };
                     windows.primary = [quota.five_hour, quota.seven_day].map(read_window);
                     windows.agy_partner =

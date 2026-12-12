@@ -484,6 +484,60 @@ fn agy_pools_share_an_account_but_never_overwrite_each_other() {
 }
 
 #[test]
+fn disabled_agy_window_stays_hidden_across_restart_and_late_reports() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 3);
+    let id = state.sessions[0].row.id.clone();
+    let report = |state: &mut State, at: u64, quota: serde_json::Value| {
+        let data = serde_json::json!({"v":1, "kind":"agy", "at_ms":at, "quota":quota});
+        write_tap(&fixture.home, &id, &data.to_string(), at);
+        let now = Instant::now();
+        state.transcript_activity_changed(0, true, now);
+        state.tick_transcripts(now);
+    };
+    let visible = |state: &mut State| {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let output = captured.clone();
+        state.events = Arc::new(move |event| {
+            if let Event::Snapshot(snapshot) = event {
+                *output.lock().unwrap() = snapshot
+                    .quotas
+                    .iter()
+                    .map(|row| (row.window, row.used_percent))
+                    .collect();
+            }
+        });
+        state.push_snapshot();
+        captured.lock().unwrap().clone()
+    };
+    let old = serde_json::json!({"3p-weekly":{"remaining_fraction":0.1}});
+    report(&mut state, 10, old.clone());
+    report(
+        &mut state,
+        20,
+        serde_json::json!({"gemini-5h":{"remaining_fraction":0.75}}),
+    );
+    assert_eq!(visible(&mut state), [("5h", 25.0), ("3p-7d", 90.0)]);
+    report(
+        &mut state,
+        30,
+        serde_json::json!({"3p-weekly":{"disabled":true,"remaining_fraction":0.1}}),
+    );
+    assert_eq!(visible(&mut state), [("5h", 25.0)]);
+    drop(state);
+    let mut state = fixture.state();
+    assert_eq!(visible(&mut state), [("5h", 25.0)]);
+    report(&mut state, 25, old);
+    assert_eq!(visible(&mut state), [("5h", 25.0)]);
+    report(
+        &mut state,
+        40,
+        serde_json::json!({"3p-weekly":{"remaining_fraction":1}}),
+    );
+    assert_eq!(visible(&mut state), [("5h", 25.0), ("3p-7d", 0.0)]);
+}
+
+#[test]
 fn snapshot_model_uses_newest_observation_and_tap_model_change_clears_effort() {
     let fixture = Fixture::new();
     let mut state = fixture.create(Lifecycle::Ready, 1);
@@ -865,9 +919,9 @@ fn agy_quota_uses_its_vendor_directory_and_keeps_newer_windows() {
         five.0.account,
         fixture.path("agy.account").to_str().unwrap()
     );
-    assert_eq!(five.1.used_percent, 25.0);
+    assert_eq!(five.1.used_percent, Some(25.0));
     assert_eq!(five.1.resets_at_ms, Some(1_796_515_200_000));
-    assert_eq!(seven.1.used_percent, 50.0);
+    assert_eq!(seven.1.used_percent, Some(50.0));
     assert_eq!(seven.1.resets_at_ms, None);
     for (n, at) in [(1, 90), (2, 99), (3, 100)] {
         write_tap(
@@ -884,7 +938,7 @@ fn agy_quota_uses_its_vendor_directory_and_keeps_newer_windows() {
         let expected = if n == 3 { 50.0 } else { 25.0 };
         assert_eq!(
             state.quotas.first_key_value().unwrap().1.used_percent,
-            expected
+            Some(expected)
         );
     }
     assert_eq!(state.quotas, state.store.load().unwrap().quotas);
@@ -910,7 +964,7 @@ fn quota_snapshot_ids_stay_stable_when_another_vendor_directory_appears() {
         window: Window::SevenDays,
     };
     let observation = Observation {
-        used_percent: 1.0,
+        used_percent: Some(1.0),
         resets_at_ms: None,
         observed_at_ms: 10,
     };

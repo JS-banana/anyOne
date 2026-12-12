@@ -9,9 +9,9 @@ fn codex_quota_windows_are_classified_by_duration_even_on_quota_only_rows() {
     let seven = usage.quotas[Window::SevenDays as usize].unwrap();
     assert_eq!(
         (five.used_percent, five.resets_at_ms),
-        (6.5, Some(1_796_515_200_000))
+        (Some(6.5), Some(1_796_515_200_000))
     );
-    assert_eq!((seven.used_percent, seven.resets_at_ms), (21.5, None));
+    assert_eq!((seven.used_percent, seven.resets_at_ms), (Some(21.5), None));
     assert_eq!(five.observed_at_ms, 1_796_515_200_120);
     usage.observe(AgentKind::Codex, br#"{"type":"event_msg","timestamp":"2026-12-05T23:00:00Z","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":51,"window_minutes":10080},"secondary":null}}}"#, true);
     usage.observe(AgentKind::Codex, br#"{"type":"event_msg","timestamp":"2026-12-06T01:00:00Z","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":51,"window_minutes":60},"secondary":null}}}"#, true);
@@ -42,7 +42,7 @@ fn codex_uses_default_or_legacy_quota_pool_when_pools_interleave() {
             usage.quotas[Window::FiveHours as usize]
                 .unwrap()
                 .used_percent,
-            expected
+            Some(expected)
         );
         assert_eq!(usage.tokens.output, used);
     }
