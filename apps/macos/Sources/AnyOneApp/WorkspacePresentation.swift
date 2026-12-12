@@ -293,11 +293,25 @@ struct WorkspaceSidebarContent: Equatable {
       subcalls.compactMap(WorkspacePresentation.subcallWarning).max()
     }
 
+    func callName(_ call: WorkspaceSnapshot.Subcall) -> String {
+      let repeated = subcalls.contains { $0.id != call.id && $0.agentKind == call.agentKind }
+      return repeated ? "\(call.agentKind) · PID \(call.pid)" : call.agentKind
+    }
+
+    func callDetails(_ call: WorkspaceSnapshot.Subcall, now: Date) -> [String] {
+      [
+        WorkspacePresentation.subcallName(call), "PID \(call.pid)", call.cwd,
+        WorkspacePresentation.subcallDuration(call, now: now),
+        WorkspacePresentation.subcallCPU(call), WorkspacePresentation.subcallStatus(call),
+        WorkspacePresentation.subcallWarning(call)?.summaryReason,
+      ].compactMap { $0 }.filter { !$0.isEmpty }
+    }
+
     var alerts: [String] {
       subcalls.compactMap { call in
         guard let warning = WorkspacePresentation.subcallWarning(call) else { return nil }
         return
-          "\(call.agentKind) · \(WorkspacePresentation.subcallStatus(call)) · \(warning.shortReason)"
+          "\(callName(call)) · \(WorkspacePresentation.subcallStatus(call)) · \(warning.shortReason)"
       }
     }
   }

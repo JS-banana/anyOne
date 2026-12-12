@@ -102,14 +102,12 @@ struct WorkspaceSidebarSubcalls: View {
   private func subcallRow(_ call: WorkspaceSnapshot.Subcall, now: Date) -> some View {
     let selected = state.viewedSubcallID == call.id
     let name = WorkspacePresentation.subcallName(call)
+    let identity = row.callName(call)
     let directory = (call.cwd as NSString).lastPathComponent
     let duration = WorkspacePresentation.subcallDuration(call, now: now)
     let status = WorkspacePresentation.subcallStatus(call)
     let warning = WorkspacePresentation.subcallWarning(call)
-    let details = [
-      name, call.cwd, duration, WorkspacePresentation.subcallCPU(call), status,
-      warning?.message(line: call.warningLine),
-    ].compactMap { $0 }.filter { !$0.isEmpty }
+    let details = row.callDetails(call, now: now)
     let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
 
     return Button {
@@ -120,9 +118,15 @@ struct WorkspaceSidebarSubcalls: View {
         VStack(alignment: .leading, spacing: 3) {
           HStack(spacing: 4) {
             ViewThatFits(in: .horizontal) {
-              Text(name).fixedSize()
-              Text(WorkspacePresentation.subcallName(call, includeEffort: false)).fixedSize()
-              Text(call.agentKind)
+              if identity == call.agentKind {
+                Text(name).fixedSize()
+                Text(WorkspacePresentation.subcallName(call, includeEffort: false)).fixedSize()
+              } else {
+                Text(verbatim: "\(name) · PID \(call.pid)").fixedSize()
+                let shortName = WorkspacePresentation.subcallName(call, includeEffort: false)
+                Text(verbatim: "\(shortName) · PID \(call.pid)").fixedSize()
+              }
+              Text(identity).monospacedDigit().truncationMode(.middle)
             }
             .font(.system(size: 11, weight: .medium))
             Spacer(minLength: 0)

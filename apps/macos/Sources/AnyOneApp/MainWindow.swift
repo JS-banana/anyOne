@@ -242,7 +242,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
       self, selector: #selector(sidebarResized),
       name: NSSplitView.didResizeSubviewsNotification, object: split.splitView)
     sidebarCollapseObservation = sidebar.observe(\.isCollapsed) { [weak self] _, _ in
-      MainActor.assumeIsolated { self?.updateTimeRefresh() }
+      MainActor.assumeIsolated {
+        self?.updateSubcallObservation()
+        self?.updateTimeRefresh()
+      }
     }
     update(WelcomeState())
   }
@@ -388,13 +391,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
       focusFailure = nil
       terminal?.bind(to: nil)
     }
-    let selected = selectedSession
-    let projectOpen = selected.map { !sidebarPreferences.collapsed.contains($0.projectID) } ?? false
-    sidebarState.observeSubcalls(
-      in: snapshot, after: previous, selected: selected,
-      visible: projectOpen && !sidebar.isCollapsed && window.isKeyWindow && isWindowVisible,
-      now: Date())
     updateWorkspacePresentation()
+    sidebarState.observeSubcalls(in: snapshot, after: previous)
     if let history = historyPopover,
       previous?.historyRevision != snapshot.historyRevision
         || previous?.projects.map(\.name) != snapshot.projects.map(\.name)
@@ -615,7 +613,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  func updateSubcallObservation() {
+    guard NSApp?.isActive == true, window.isKeyWindow, isWindowVisible, !sidebar.isCollapsed,
+      let selected = selectedSession, !sidebarPreferences.collapsed.contains(selected.projectID)
+    else {
+      sidebarState.watchSubcalls(of: nil)
+      return
+    }
+    sidebarState.watchSubcalls(of: selected)
+  }
+
   private func updateSidebar() {
+    updateSubcallObservation()
     let updated = WorkspaceSidebarContent(
       snapshot: snapshotValue, collapsed: sidebarPreferences.collapsed, selected: selection)
     if sidebarState.content != updated {
@@ -664,6 +673,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if savesSidebar { SidebarPreferences.save(width: width) }
   }
 
+  func windowDidBecomeKey(_ notification: Notification) { updateSubcallObservation() }
+  func windowDidResignKey(_ notification: Notification) { sidebarState.watchSubcalls(of: nil) }
   func windowDidChangeOcclusionState(_ notification: Notification) { updateWindowVisibility() }
   func windowDidMiniaturize(_ notification: Notification) { updateWindowVisibility() }
   func windowDidDeminiaturize(_ notification: Notification) { updateWindowVisibility() }
@@ -678,6 +689,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func updateWindowVisibility() {
     setWindowVisibility(isWindowVisible)
+    updateSubcallObservation()
     updateTimeRefresh()
   }
 

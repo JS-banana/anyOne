@@ -157,14 +157,15 @@ struct WorkspaceSubcallWindowTests {
     let after = call.startedAt.addingTimeInterval(1)
     let state = SidebarState()
     state.viewedSubcallID = 73
-    state.observeSubcalls(in: empty, after: nil, selected: parent, visible: true, now: before)
-    state.observeSubcalls(in: snapshot, after: empty, selected: parent, visible: true, now: after)
+    state.watchSubcalls(of: parent, now: before)
+    state.observeSubcalls(in: empty, after: nil)
+    state.watchSubcalls(of: parent, now: after)
+    state.observeSubcalls(in: snapshot, after: empty)
     #expect(state.expandedSubcalls == [parent.id])
     #expect(state.viewedSubcallID == 73)
     #expect(state.focusRequest == 0)
     state.expandedSubcalls.remove(parent.id)
-    state.observeSubcalls(
-      in: snapshot, after: snapshot, selected: parent, visible: true, now: after)
+    state.observeSubcalls(in: snapshot, after: snapshot)
     #expect(state.expandedSubcalls.isEmpty)
 
     var more = snapshot
@@ -173,13 +174,13 @@ struct WorkspaceSubcallWindowTests {
       startedAt: after, endedAt: nil, cpuNS: 0, stdinKind: 0, stdoutPath: nil, stderrPath: nil,
       resultPath: nil, warning: 0, warningLine: nil)
     more.subcallsBySession[parent.id]?.append(second)
-    state.observeSubcalls(in: more, after: snapshot, selected: parent, visible: true, now: after)
+    state.observeSubcalls(in: more, after: snapshot)
     #expect(state.expandedSubcalls == [parent.id])
-    state.observeSubcalls(in: empty, after: more, selected: parent, visible: true, now: after)
+    state.observeSubcalls(in: empty, after: more)
     #expect(state.expandedSubcalls.isEmpty)
   }
 
-  @Test func initialInventoryAndHiddenOrBackgroundCallsDoNotAutoExpand() {
+  @Test func visibilityChangesBetweenScansStartANewObservationInterval() {
     let (snapshot, call) = fixture(activeCore: 8)
     let parent = snapshot.sessions[0]
     var empty = snapshot
@@ -187,20 +188,25 @@ struct WorkspaceSubcallWindowTests {
     let before = call.startedAt.addingTimeInterval(-1)
     let after = call.startedAt.addingTimeInterval(1)
     let state = SidebarState()
-    state.observeSubcalls(in: snapshot, after: nil, selected: parent, visible: true, now: after)
+    state.watchSubcalls(of: parent, now: before)
+    state.observeSubcalls(in: snapshot, after: nil)
     #expect(state.expandedSubcalls.isEmpty)
-    // An older process discovered only after the first scan is not a new call.
-    state.observeSubcalls(in: snapshot, after: empty, selected: parent, visible: true, now: after)
-    #expect(state.expandedSubcalls.isEmpty)
-    for (selected, visible) in [(parent, false), (snapshot.sessions[1], true)] {
-      let state = SidebarState()
-      state.observeSubcalls(in: empty, after: nil, selected: parent, visible: true, now: before)
-      state.observeSubcalls(
-        in: snapshot, after: empty, selected: selected, visible: visible, now: after)
-      state.observeSubcalls(
-        in: snapshot, after: snapshot, selected: parent, visible: true, now: after)
+
+    // Hide and reveal the sidebar (or switch away and back) before the
+    // first scan containing a process that started while hidden.
+    for other in [nil, snapshot.sessions[1]] {
+      state.watchSubcalls(of: other, now: before)
+      state.watchSubcalls(of: parent, now: after)
+      state.observeSubcalls(in: snapshot, after: empty)
       #expect(state.expandedSubcalls.isEmpty)
     }
+
+    // No snapshot is needed between becoming visible and a new call.
+    state.watchSubcalls(of: nil, now: before)
+    state.observeSubcalls(in: empty, after: empty)
+    state.watchSubcalls(of: parent, now: before)
+    state.observeSubcalls(in: snapshot, after: empty)
+    #expect(state.expandedSubcalls == [parent.id])
   }
 
   @Test func anEndedCallOrAnInactiveWindowNeverExpands() {
@@ -209,30 +215,43 @@ struct WorkspaceSubcallWindowTests {
     var empty = active
     empty.subcallsBySession = [:]
     let state = SidebarState()
-    state.observeSubcalls(
-      in: empty, after: nil, selected: parent, visible: true,
-      now: call.startedAt.addingTimeInterval(-1))
+    state.watchSubcalls(of: parent, now: call.startedAt.addingTimeInterval(-1))
     var ended = empty
     ended.subcallsBySession[call.session] = [
       .init(
         id: 12, session: call.session, pid: 7, agentKind: "pi", model: nil, effort: nil,
-        cwd: "/tmp",
-        startedAt: call.startedAt, endedAt: call.startedAt, cpuNS: 0, stdinKind: 0,
+        cwd: "/tmp", startedAt: call.startedAt, endedAt: call.startedAt, cpuNS: 0, stdinKind: 0,
         stdoutPath: nil, stderrPath: nil, resultPath: nil, warning: 0, warningLine: nil)
     ]
-    state.observeSubcalls(
-      in: ended, after: empty, selected: parent, visible: true, now: call.startedAt)
+    state.observeSubcalls(in: ended, after: empty)
     #expect(state.expandedSubcalls.isEmpty)
     let background = WorkspaceSnapshot(
       projects: active.projects, profiles: active.profiles, sessions: active.sessions,
       runningCount: 0, preventSleep: false, focused: parent.id, appActive: false,
       environmentRefresh: nil, subcallsBySession: active.subcallsBySession)
-    state.observeSubcalls(
-      in: background, after: ended, selected: parent, visible: true, now: call.startedAt)
+    state.observeSubcalls(in: background, after: ended)
     #expect(state.expandedSubcalls.isEmpty)
-    state.observeSubcalls(
-      in: active, after: background, selected: parent, visible: true, now: call.startedAt)
+    state.observeSubcalls(in: active, after: background)
     #expect(state.expandedSubcalls.isEmpty)
+  }
+
+  @Test func concurrentCallsKeepTheirIdentityWithoutDisclosingLogTextInTheSidebar() {
+    let (original, first) = fixture()
+    var snapshot = original
+    let other = WorkspaceSnapshot.Subcall(
+      id: 2, session: first.session, pid: 47, agentKind: first.agentKind,
+      model: first.model, effort: first.effort, cwd: first.cwd, startedAt: first.startedAt,
+      endedAt: nil, cpuNS: 0, stdinKind: 0, stdoutPath: nil, stderrPath: nil, resultPath: nil,
+      warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit · PRIVATE")
+    snapshot.subcallsBySession[first.session]?.append(other)
+    let sidebar = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [1])
+    let row = sidebar.groups[0].sessions[0]
+    #expect(row.callName(first) == "codex · PID 42")
+    #expect(row.callName(other) == "codex · PID 47")
+    #expect(sidebar.groups[0].alerts == ["原会话 · codex · PID 47 · 运行中 · 日志告警"])
+    let details = row.callDetails(other, now: Date()).joined()
+    #expect(details.contains("PID 47") && details.contains("日志出现错误关键字"))
+    #expect(!details.contains("PRIVATE"))
   }
 
   @Test func collapsedProjectsKeepAlertAttributionAndOverflowOutsideSessionNumbering() {

@@ -18,25 +18,24 @@ final class SidebarState {
   @ObservationIgnored private(set) var subcallTimeRefresh: Timer?
   @ObservationIgnored private var watching: (session: UUID, core: UInt64, since: Date)?
 
-  // Track only continuous foreground use of this attachment. A switch,
-  // reconnect or initial inventory must not reopen a manually collapsed list.
-  func observeSubcalls(
-    in snapshot: WorkspaceSnapshot, after previous: WorkspaceSnapshot?,
-    selected: WorkspaceSnapshot.Session?, visible: Bool, now: Date
-  ) {
-    let retained = expandedSubcalls.filter { snapshot.subcallsBySession[$0]?.isEmpty == false }
-    if retained != expandedSubcalls { expandedSubcalls = retained }
-    guard visible, snapshot.appActive, let selected, snapshot.focused == selected.id,
-      let core = selected.coreID, !selected.displaced
-    else {
+  // Visibility changes between scans count too. Opening the list or returning
+  // to this window starts a new interval for the current attachment.
+  func watchSubcalls(of session: WorkspaceSnapshot.Session?, now: Date = Date()) {
+    guard let session, let core = session.coreID, !session.displaced else {
       watching = nil
       return
     }
-    let parent = selected.id
-    guard let watching, watching.session == parent, watching.core == core, let previous else {
-      self.watching = (parent, core, now)
-      return
+    if watching?.session != session.id || watching?.core != core {
+      watching = (session.id, core, now)
     }
+  }
+
+  func observeSubcalls(in snapshot: WorkspaceSnapshot, after previous: WorkspaceSnapshot?) {
+    let retained = expandedSubcalls.filter { snapshot.subcallsBySession[$0]?.isEmpty == false }
+    if retained != expandedSubcalls { expandedSubcalls = retained }
+    guard let previous, let watching, snapshot.appActive, snapshot.focused == watching.session
+    else { return }
+    let parent = watching.session
     guard !expandedSubcalls.contains(parent),
       let calls = snapshot.subcallsBySession[parent]
     else { return }
