@@ -324,7 +324,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private func scheduleCountdown(now: Date? = nil) {
     let display = titleDetail ?? .full
-    let titleRefresh = titleContent.session?.nextRefresh(for: display, now: now ?? titleClock())
+    let titleRefresh = titleContent.nextRefresh(for: display, now: now ?? titleClock())
     guard snapshotTitleNow == nil, mainWindowVisible,
       let refresh = [titleRefresh, quotaPopover?.nextExpiration].compactMap({ $0 }).min()
     else {

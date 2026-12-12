@@ -63,6 +63,10 @@ struct WorkspaceTitleBarContent: Equatable {
       }
     }
 
+    static func tightest(in limits: [Quota]) -> Quota? {
+      limits.max { ($0.percent ?? -1) < ($1.percent ?? -1) }
+    }
+
     var percentText: String { percent.map { String(format: "%.0f%%", $0) } ?? "—" }
 
     var severity: Severity {
@@ -147,8 +151,7 @@ struct WorkspaceTitleBarContent: Equatable {
           if case .quota(let limit) = segment { return limit }
           return nil
         }
-        guard let tightest = limits.max(by: { ($0.percent ?? -1) < ($1.percent ?? -1) })
-        else { return [] }
+        guard let tightest = Quota.tightest(in: limits) else { return [] }
         return [.quota(tightest)]
       }
     }
@@ -168,6 +171,25 @@ struct WorkspaceTitleBarContent: Equatable {
     }
   }
 
+  struct Overview: Equatable, Identifiable {
+    let agent: String
+    let partner: Bool
+    let limit: Quota
+    var id: String { agent }
+
+    init?(_ account: WorkspaceQuotaContent.Account) {
+      // The top bar has no room to disambiguate multiple account directories.
+      guard account.number == nil, ["codex", "agy"].contains(account.agent),
+        let tightest = Quota.tightest(in: account.primary + account.partner),
+        tightest.percent != nil
+      else { return nil }
+      agent = account.agent
+      partner = !account.primary.contains(tightest)
+      limit = tightest
+    }
+  }
+
+  let overview: [Overview]
   let project: String?
   let branch: String?
   let session: Session?
@@ -185,6 +207,19 @@ struct WorkspaceTitleBarContent: Equatable {
       branch = nil
     }
     self.session = session.map { Session($0, quotas: quotas, now: now) }
+    if !quotas.isEmpty && (session == nil || session?.agentKind == "shell") {
+      overview = WorkspaceQuotaContent(session: nil, quotas: quotas, now: now)
+        .accounts.compactMap(Overview.init)
+    } else {
+      overview = []
+    }
+  }
+
+  func nextRefresh(for detail: Detail, now: Date) -> Date? {
+    if detail == .full, !overview.isEmpty {
+      return overview.compactMap { $0.limit.expiresAt }.min()
+    }
+    return session?.nextRefresh(for: detail, now: now)
   }
 
   static func nextCountdownRefresh(now: Date, nextReset: Date) -> Date {

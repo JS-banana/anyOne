@@ -280,19 +280,16 @@ struct UISnapshot: Sendable {
 
   @MainActor private func quotaPNG(at now: Date) throws -> Data {
     let sample = Self.example(at: now, telemetry: true)
-    var limits = sample.quotas.filter { $0.agentKind == "codex" }
-    for (key, percent, seconds): (String, Double, TimeInterval?) in [
-      ("5h", 43, 9000), ("7d", 18, 289_800), ("3p-5h", 0, nil), ("3p-7d", 12, nil),
-    ] {
-      limits.append(
-        .init(
-          agentKind: "agy", accountID: 3, window: key, usedPercent: percent,
-          resetsAt: seconds.map(now.addingTimeInterval), observedAt: now.addingTimeInterval(-180)))
-    }
+    let limits = sample.quotas.filter { $0.agentKind == "codex" || $0.agentKind == "agy" }
     let content = WorkspaceQuotaContent(
       session: sample.sessions.first { $0.agentKind == "codex" }, quotas: limits, now: now)
     let view = NSHostingView(rootView: WorkspaceQuotaView(content: content))
-    view.setFrameSize(view.fittingSize)
+    let window = NSWindow(
+      contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless,
+      backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    window.contentView = view
     guard let image = Self.png(for: view) else { throw Failure.window }
     return image
   }
@@ -499,7 +496,7 @@ struct UISnapshot: Sendable {
       system: telemetry ? Self.exampleSystem : .init())
   }
   private static func exampleQuotas(at now: Date, expired: Bool) -> [WorkspaceSnapshot.Quota] {
-    [
+    var limits: [WorkspaceSnapshot.Quota] = [
       .init(
         agentKind: "claude", accountID: 1, window: "5h", usedPercent: 0,
         resetsAt: now.addingTimeInterval(expired ? -1 : 4 * 3600 + 53 * 60), observedAt: now),
@@ -513,6 +510,15 @@ struct UISnapshot: Sendable {
         agentKind: "codex", accountID: 2, window: "7d", usedPercent: 93,
         resetsAt: nil, observedAt: now),
     ]
+    for (key, percent, seconds): (String, Double, TimeInterval?) in [
+      ("5h", 43, 9000), ("7d", 18, 289_800), ("3p-5h", 0, nil), ("3p-7d", 12, nil),
+    ] {
+      limits.append(
+        .init(
+          agentKind: "agy", accountID: 3, window: key, usedPercent: percent,
+          resetsAt: seconds.map(now.addingTimeInterval), observedAt: now.addingTimeInterval(-180)))
+    }
+    return limits
   }
 
   private static let exampleSystem = WorkspaceSnapshot.SystemMetrics(

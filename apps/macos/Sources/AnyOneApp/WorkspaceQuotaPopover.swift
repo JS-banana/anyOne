@@ -28,7 +28,7 @@ struct WorkspaceQuotaContent: Equatable {
     var hint: String {
       switch agent {
       case "codex": "在 anyOne 里完成一轮 Codex 对话后查看。"
-      case "agy": "打开 agy 会话，或在会话中输入 /usage 查看。"
+      case "agy": "打开 agy 会话后，从状态栏获取额度。"
       default: "等待 Claude 状态栏上报订阅额度。"
       }
     }
@@ -84,7 +84,7 @@ struct WorkspaceQuotaView: View {
         ScrollView { cards }
       }
       .frame(maxHeight: 462)
-      Text("仅显示本地记录，可在 agy 中用 /usage 核对。")
+      Text("随本地记录更新。可在 agy 中用 /usage 联网核对。")
         .font(.system(size: 11))
         .foregroundStyle(.secondary)
     }

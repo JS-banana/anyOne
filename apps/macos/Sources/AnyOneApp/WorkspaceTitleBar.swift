@@ -29,7 +29,16 @@ struct WorkspaceTitleBar: View {
       let reserve = min(
         width / 2, max(systemReserve, projectLeading + 8, min(210, width * 0.25)))
       ViewThatFits(in: .horizontal) {
-        row(.full, sideReserve: reserve + WorkspaceQuotaPopover.buttonWidth + 4)
+        let tools = systemReserve + WorkspaceQuotaPopover.buttonWidth + 4
+        row(.full, sideReserve: max(reserve, tools + overviewWidth))
+          .overlay(alignment: .trailing) {
+            if !content.overview.isEmpty {
+              HStack(spacing: 0) {
+                ForEach(content.overview) { overviewItem($0) }
+              }
+              .padding(.trailing, tools)
+            }
+          }
         row(.compact, sideReserve: reserve)
         row(.minimal, sideReserve: max(reserve, width / 3))
       }
@@ -49,6 +58,36 @@ struct WorkspaceTitleBar: View {
     .overlay(alignment: .bottom) {
       Rectangle().fill(.white.opacity(0.08)).frame(height: 1)
     }
+  }
+
+  private var overviewWidth: CGFloat {
+    content.overview.reduce(0) { $0 + overviewWidth(for: $1) }
+  }
+
+  private func overviewWidth(for item: WorkspaceTitleBarContent.Overview) -> CGFloat {
+    item.partner ? 106 : 82
+  }
+
+  private func overviewItem(_ item: WorkspaceTitleBarContent.Overview) -> some View {
+    let limit = item.limit
+    let pool = item.agent == "agy" ? (item.partner ? "第三方模型" : "Gemini") : "默认额度"
+    let label =
+      "\(AgentAppearance.name(item.agent)) \(pool) · \(limit.window.spoken)已用 \(limit.percentText)"
+    return Button(action: openQuotas) {
+      HStack(spacing: 5) {
+        Image(systemName: AgentAppearance.symbol(item.agent)).frame(width: 15)
+        Text((item.partner ? "3P " : "") + limit.window.rawValue)
+          .foregroundStyle(.secondary)
+        Text(limit.percentText).foregroundStyle(usageColor(limit))
+      }
+      .font(.system(size: 11, weight: .medium, design: .monospaced))
+      .lineLimit(1)
+      .frame(width: overviewWidth(for: item), height: 26)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help(label + "，点按查看订阅额度")
+    .accessibilityLabel(label)
   }
 
   private func row(_ detail: Detail, sideReserve: CGFloat) -> some View {
@@ -188,13 +227,16 @@ struct WorkspaceTitleBar: View {
     }
   }
 
+  private func usageColor(_ quota: Quota) -> Color {
+    switch quota.severity {
+    case .normal: usedColor
+    case .amber: .orange
+    case .red: Color(red: 1, green: 0.42, blue: 0.44)
+    }
+  }
+
   private func quotaMeter(_ quota: Quota, showCountdown: Bool) -> some View {
-    let color: Color =
-      switch quota.severity {
-      case .normal: usedColor
-      case .amber: .orange
-      case .red: Color(red: 1, green: 0.42, blue: 0.44)
-      }
+    let color = usageColor(quota)
     return HStack(spacing: 5) {
       if let percent = quota.percent {
         ZStack {

@@ -481,6 +481,29 @@ struct WorkspaceTitleBarTests {
     #expect(empty.nextExpiration == nil && !empty.accounts.contains(where: \.current))
   }
 
+  @Test func shellOverviewShowsOnlyUnambiguousActiveAccountsUntilTheirNextReset() throws {
+    let records = [
+      quota("7d", 80, agent: "codex", remaining: 360),
+      quota("5h", 40, agent: "agy", remaining: 400),
+      quota("3p-5h", 44, agent: "agy", remaining: 5),
+      quota("3p-7d", 78, agent: "agy", remaining: -1),
+    ]
+    let title = Content(session: session("shell"), quotas: records, now: now)
+    #expect(title.overview.map(\.agent) == ["codex", "agy"])
+    #expect(title.overview.map(\.partner) == [false, true])
+    #expect(title.overview.map(\.limit.percentText) == ["80%", "44%"])
+    #expect(title.nextRefresh(for: .full, now: now) == now.addingTimeInterval(5))
+    #expect(title.nextRefresh(for: .compact, now: now) == nil)
+    #expect(Content(quotas: records, now: now).overview == title.overview)
+    #expect(Content(session: session(), quotas: records, now: now).overview.isEmpty)
+    let ambiguous = Content(
+      quotas: records + [quota("5h", 76, agent: "codex", account: 8)],
+      now: now.addingTimeInterval(5))
+    #expect(ambiguous.overview.map(\.agent) == ["agy"])
+    #expect(ambiguous.overview.first?.partner == false)
+    #expect(ambiguous.overview.first?.limit.percentText == "40%")
+  }
+
   @Test func quotaPanelCapsItsHeightAndKeepsSeparateReportTimes() throws {
     _ = NSApplication.shared
     let later = WorkspaceSnapshot.Quota(
