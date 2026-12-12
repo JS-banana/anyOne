@@ -345,6 +345,128 @@ fn pid_reuse_or_a_different_owner_cannot_supply_the_missing_parent() {
 }
 
 #[test]
+fn a_verified_launcher_exec_can_still_gain_new_children() {
+    let tmp = temp();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("bin")).unwrap();
+    script(
+        dir,
+        "pi",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > initial.pid
+until [ -e ready ]; do /bin/sleep .02; done
+exec ./bin/pi -p fixture
+"#,
+    );
+    script(
+        dir,
+        "bin/pi",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > replaced.pid
+KEEP=child.keep READY=child.pid ./codex exec nested &
+wait
+"#,
+    );
+    script(dir, "codex", FAKE);
+    fs::write(dir.join("child.keep"), b"").unwrap();
+    let root = Group::shell(dir, "./pi -p fixture & wait");
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    let pid = ready(dir, "initial.pid");
+    let mut observer = Observer::default();
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    let original = observer.calls[0].id;
+    let image = observer.calls[0].tracking.image.unwrap();
+    fs::write(dir.join("ready"), b"").unwrap();
+    assert_eq!(ready(dir, "replaced.pid"), pid);
+    let child = ready(dir, "child.pid");
+    assert!(!image.is_current());
+    observer.scan(&roots, Instant::now(), model::now().unwrap());
+    let rows = observer.snapshots(Instant::now());
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, original);
+    assert_eq!(rows[1].pid, child);
+    assert_eq!(rows[1].parent_id, Some(original));
+}
+
+#[test]
+fn exec_after_a_child_exits_cannot_claim_that_child() {
+    let tmp = temp();
+    let dir = tmp.path();
+    script(dir, "codex", FAKE);
+    script(dir, "claude", FAKE);
+    script(
+        dir,
+        "wrapper",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > wrapper.pid
+KEEP=child.keep READY=child.pid ./codex exec completed
+until [ -e replace ]; do /bin/sleep .02; done
+export KEEP=parent.keep READY=parent.pid
+exec ./claude -p new
+"#,
+    );
+    for name in ["child.keep", "parent.keep"] {
+        fs::write(dir.join(name), b"").unwrap();
+    }
+    let root = Group::shell(dir, "./wrapper & wait");
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    let wrapper = fingerprint(ready(dir, "wrapper.pid"));
+    let child = ready(dir, "child.pid");
+    let mut observer = Observer::default();
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    assert_eq!(observer.calls.len(), 1);
+    fs::remove_file(dir.join("child.keep")).unwrap();
+    eventually(|| start_time(child).unwrap().is_none());
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    assert!(observer.calls[0].ended.is_some());
+    fs::write(dir.join("replace"), b"").unwrap();
+    assert_eq!(fingerprint(ready(dir, "parent.pid")), wrapper);
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    assert_eq!(observer.calls.len(), 2);
+    assert!(observer.calls.iter().all(|call| call.parent_id.is_none()));
+}
+
+#[test]
+fn timed_out_call_recovers_its_id_before_a_child_is_discovered() {
+    let tmp = temp();
+    let dir = tmp.path();
+    script(dir, "codex", FAKE);
+    script(
+        dir,
+        "claude",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > middle.pid
+until [ -e child ]; do /bin/sleep .02; done
+KEEP=keep READY=leaf.pid ./codex exec child &
+wait
+"#,
+    );
+    fs::write(dir.join("keep"), b"").unwrap();
+    let root = Group::shell(dir, "./claude -p fixture & wait");
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    let middle = ready(dir, "middle.pid");
+    let mut observer = Observer::default();
+    let now = Instant::now();
+    let wall = model::now().unwrap();
+    assert!(observer.scan(&roots, now, wall));
+    let id = observer.calls[0].id;
+    observer.refresh(now, wall, false, |_| Liveness::Unconfirmed);
+    let later = now + Duration::from_secs(31);
+    assert!(observer.refresh(later, wall + 31000, true, |_| Liveness::Unconfirmed));
+    assert!(observer.calls[0].ended.is_some());
+    fs::write(dir.join("child"), b"").unwrap();
+    let leaf = ready(dir, "leaf.pid");
+    observer.scan(&roots, later, wall + 31000);
+    let rows = observer.snapshots(later);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].pid, middle);
+    assert_eq!(rows[0].ended_at_ms, 0);
+    assert_eq!(rows[1].pid, leaf);
+    assert_eq!(rows[1].parent_id, Some(id));
+}
+
+#[test]
 fn blocks_unreadable_ancestors_and_links_late_parents_without_losing_the_follow() {
     let temp = temp();
     let dir = temp.path();
@@ -472,6 +594,14 @@ int main(void) {
     if (!ready) return 1;
     fprintf(ready, "%d\n", getpid());
     fclose(ready);
+    if (access("child-mode", F_OK) == 0) {
+        while (access("start-child", F_OK) != 0 && access("orphan.keep", F_OK) == 0) usleep(10000);
+        if (access("orphan.keep", F_OK) != 0) return 0;
+        if (fork() == 0) {
+            execl("./leaf/codex", "codex", "exec", "fixture", (char*)0);
+            _exit(1);
+        }
+    }
     while (access("orphan.keep", F_OK) == 0) usleep(20000);
     return 0;
 }
@@ -489,6 +619,58 @@ int main(void) {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
+}
+
+#[test]
+fn adopted_parent_can_gain_children_before_and_after_reconnect_without_rollout_claims() {
+    let tmp = temp();
+    let dir = tmp.path();
+    native_codex(dir);
+    fs::create_dir(dir.join("leaf")).unwrap();
+    script(
+        dir,
+        "leaf/codex",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > leaf.pid
+while [ -e orphan.keep ]; do /bin/sleep .02; done
+"#,
+    );
+    for name in ["orphan.keep", "child-mode"] {
+        fs::write(dir.join(name), b"").unwrap();
+    }
+    let session = uuid();
+    let root = Group::shell(
+        dir,
+        &format!(
+            "export ANYONE_SESSION_ID={} CODEX_HOME=$PWD; (./codex exec middle & :) ; while [ -e orphan.keep ]; do /bin/sleep .03; done",
+            model::uuid_text(&session)
+        ),
+    );
+    let parent = ready(dir, "orphan.pid");
+    eventually(|| Process::read(parent).is_some_and(|p| p.parent == 1));
+    let roots = HashMap::from([(session, Some(root.root()))]);
+    let mut before = Observer::default();
+    assert!(before.scan(&roots, Instant::now(), model::now().unwrap()));
+    assert_eq!(before.calls.len(), 1);
+    fs::write(dir.join("start-child"), b"").unwrap();
+    let child = ready(dir, "leaf.pid");
+    let mut after = Observer::default();
+    for observer in [&mut before, &mut after] {
+        observer.scan(&roots, Instant::now(), model::now().unwrap());
+        observer.scan(&roots, Instant::now(), model::now().unwrap());
+        assert_eq!(observer.calls.len(), 2);
+        assert_eq!(observer.calls[0].process.pid, parent);
+        assert_eq!(observer.calls[1].process.pid, child);
+        assert_eq!(observer.calls[1].details.agent, AgentKind::Codex);
+        assert_eq!(observer.calls[1].parent_id, Some(observer.calls[0].id));
+        assert!(
+            observer
+                .calls
+                .iter()
+                .all(|c| c.session == session && matches!(c.rollout, rollout::Link::Unavailable))
+        );
+    }
+    fs::remove_file(dir.join("orphan.keep")).unwrap();
 }
 
 #[test]
@@ -581,7 +763,7 @@ fn cpu_window_and_publication_are_independent() {
             cwd: None,
             output: None,
         },
-        Tracking::new(1, Vec::new()),
+        Tracking::new(1, None, Vec::new()),
         now,
     );
     assert!(!c.sample_cpu(now, idle, Some(10)));
@@ -747,7 +929,7 @@ fn codex_result_uses_stdout_unless_an_explicit_file_is_set() {
                 cwd: None,
                 output: explicit_text.map(|_| output.clone()),
             },
-            Tracking::new(1, Vec::new()),
+            Tracking::new(1, None, Vec::new()),
             now,
         );
         call.stdout = Some(OutputFile {
@@ -800,7 +982,7 @@ fn tail_resets_appends_rotates_and_stops() {
             cwd: None,
             output: Some(log.clone()),
         },
-        Tracking::new(1, Vec::new()),
+        Tracking::new(1, None, Vec::new()),
         now,
     );
     observer.calls.push(call);

@@ -115,7 +115,7 @@ impl Fixture {
                 cwd: Some(CWD.into()),
                 output: None,
             },
-            Tracking::new(0, vec![]),
+            Tracking::new(0, None, vec![]),
             Instant::now(),
         )
     }

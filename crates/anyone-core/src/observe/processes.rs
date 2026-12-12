@@ -30,6 +30,87 @@ impl Fingerprint {
     }
 }
 
+/// Darwin's PID version changes on exec even though the process start time
+/// does not. Original parent versions prevent a later image claiming a child.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct Image {
+    pub process: Fingerprint,
+    unique: u64,
+    version: i32,
+}
+
+// XNU bsd/sys/proc_info_private.h, proc_uniqidentifierinfo (flavor 17).
+// This layout isn't exposed by libc. Failure only loses nested edges.
+#[repr(C)]
+struct Identity {
+    executable: [u8; 16],
+    unique: u64,
+    parent_unique: u64,
+    version: i32,
+    original_parent_version: i32,
+    reserved: [u64; 2],
+}
+
+const _: () = assert!(size_of::<Identity>() == 56);
+
+impl Image {
+    fn read(process: Fingerprint) -> Option<(Self, Identity)> {
+        const PROC_PIDUNIQIDENTIFIERINFO: i32 = 17;
+        let pid = valid_pid(process.pid).ok()?;
+        let mut raw = MaybeUninit::<Identity>::uninit();
+        // SAFETY: the fixed-size buffer matches the selected proc_pidinfo flavor.
+        let size = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                PROC_PIDUNIQIDENTIFIERINFO,
+                0,
+                raw.as_mut_ptr().cast(),
+                size_of::<Identity>() as c_int,
+            )
+        };
+        if size != size_of::<Identity>() as c_int || !process.is_current() {
+            return None;
+        }
+        // SAFETY: libproc wrote exactly one complete record of integers.
+        let raw = unsafe { raw.assume_init() };
+        if raw.unique == 0 || raw.version == 0 {
+            return None;
+        }
+        Some((
+            Self {
+                process,
+                unique: raw.unique,
+                version: raw.version,
+            },
+            raw,
+        ))
+    }
+
+    pub fn is_current(self) -> bool {
+        Self::read(self.process).is_some_and(|(current, _)| current == self)
+    }
+
+    pub fn lineage(process: Fingerprint, ancestors: &[Fingerprint]) -> (Option<Self>, Vec<Self>) {
+        let Some((image, mut child)) = Self::read(process) else {
+            return (None, Vec::new());
+        };
+        let mut chain = Vec::new();
+        for &parent in ancestors {
+            let Some((ancestor, raw)) = Self::read(parent) else {
+                break;
+            };
+            if child.parent_unique != ancestor.unique
+                || child.original_parent_version != ancestor.version
+            {
+                break;
+            }
+            chain.push(ancestor);
+            child = raw;
+        }
+        (Some(image), chain)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Liveness {
     Alive,
@@ -182,6 +263,8 @@ impl ProcessTable {
 
 pub(crate) enum Source<'a> {
     Descendant(Uuid),
+    // Verified below an adopted call, without a live chain to the workspace root.
+    Adopted(Uuid),
     Orphan(&'a HashSet<Uuid>),
 }
 
@@ -207,7 +290,7 @@ impl InvocationArgs {
         }
         let descendant = matches!(source, Source::Descendant(_));
         let uuid = match source {
-            Source::Descendant(uuid) => uuid,
+            Source::Descendant(uuid) | Source::Adopted(uuid) => uuid,
             Source::Orphan(sessions) => {
                 let Some(marker) = strings
                     .by_ref()
