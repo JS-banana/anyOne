@@ -52,9 +52,10 @@ struct WelcomeStateTests {
   }
 
   @MainActor
-  @Test func emptyProjectActionsTrackTheCurrentDirectory() throws {
+  @Test(arguments: [720.0, 1080.0])
+  func emptyProjectActionsTrackTheCurrentDirectory(width: Double) throws {
     _ = NSApplication.shared
-    let main = MainWindow(size: NSSize(width: 720, height: 440))
+    let main = MainWindow(size: NSSize(width: width, height: 440))
     defer { main.window.close() }
     func snapshot(_ ids: [Int64]) -> WorkspaceSnapshot {
       .init(
@@ -76,7 +77,12 @@ struct WelcomeStateTests {
     try #require(main.snapshotPNG() != nil)
     let anchor = try #require(main.welcomePresetButton)
     #expect(anchor.isDescendant(of: welcome))
-    #expect(anchor.visibleRect.width > 180 && anchor.visibleRect.height > 30)
+    #expect(anchor.visibleRect == anchor.bounds)
+    let local = welcome.convert(anchor.visibleRect, from: anchor)
+    #expect(local.width > 180 && local.width <= 339)
+    #expect(abs(local.height - 45) < 1)
+    #expect(abs(local.midX - welcome.bounds.midX) < 1)
+    #expect(local.maxY < welcome.bounds.maxY)
     main.projectContext = 2
     #expect(welcome.rootView.project?.name == "项目 2")
     main.updateWorkspace(snapshot([1]))
