@@ -201,6 +201,48 @@ fn real_process_pipes_growth_log_exit_and_expiry() {
 }
 
 #[test]
+fn forked_shell_keeps_the_parent_argv_but_only_execs_are_calls() {
+    let temp = temp();
+    let dir = temp.path();
+    fs::write(dir.join("keep"), b"").unwrap();
+    script(
+        dir,
+        "codex",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > outer.pid
+(
+    KEEP=keep READY=leaf.pid ./claude -p fixture
+    :
+) &
+printf '%s\n' "$!" > fork.pid
+wait
+"#,
+    );
+    script(dir, "claude", FAKE);
+    let root = Group::shell(dir, "./codex exec fixture & wait");
+    let outer = ready(dir, "outer.pid");
+    let fork = ready(dir, "fork.pid");
+    let leaf = ready(dir, "leaf.pid");
+    let processes = ProcessTable::read().unwrap().processes;
+    assert!(processes[&outer].executed && processes[&leaf].executed);
+    assert!(!processes[&fork].executed);
+    assert_eq!(processes[&leaf].parent, fork);
+    let mut observer = Observer::default();
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    let calls = observer.snapshots(Instant::now());
+    assert_eq!(
+        calls.len(),
+        2,
+        "extra fork: {}",
+        calls.iter().any(|c| c.pid == fork)
+    );
+    assert_eq!(calls[0].pid, outer);
+    assert_eq!(calls[1].pid, leaf);
+    assert_eq!(calls[1].parent_id, Some(calls[0].id));
+}
+
+#[test]
 fn repeated_scans_find_new_children_and_parallel_calls_at_the_closest_level() {
     let temp = temp();
     let dir = temp.path();
@@ -486,6 +528,7 @@ fn attributes_an_orphan_even_after_the_descendant_budget_is_exhausted() {
         parent,
         _group: 0,
         same_user: true,
+        executed: true,
         traced: false,
         orphan_candidate: false,
     };

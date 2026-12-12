@@ -44,6 +44,7 @@ pub(crate) struct Process {
     // Record the group without using it for attribution. Descendants can setsid.
     pub _group: i32,
     pub same_user: bool,
+    pub executed: bool,
     pub traced: bool,
     pub orphan_candidate: bool,
 }
@@ -51,6 +52,7 @@ pub(crate) struct Process {
 impl Process {
     fn from_bsd(pid: i32, info: libc::proc_bsdinfo, uid: u32) -> io::Result<Self> {
         const PROC_FLAG_TRACED: u32 = 2;
+        const PROC_FLAG_EXEC: u32 = 0x4000;
         let parent = info.pbi_ppid as i32;
         let same_user = info.pbi_uid == uid;
         let traced = info.pbi_flags & PROC_FLAG_TRACED != 0;
@@ -67,6 +69,7 @@ impl Process {
             parent,
             _group: info.pbi_pgid as i32,
             same_user,
+            executed: info.pbi_flags & PROC_FLAG_EXEC != 0,
             traced,
             orphan_candidate,
         })
@@ -524,6 +527,7 @@ mod tests {
             parent,
             _group: 0,
             same_user: true,
+            executed: true,
             traced: false,
             orphan_candidate: false,
         };

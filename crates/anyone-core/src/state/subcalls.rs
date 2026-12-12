@@ -585,7 +585,9 @@ impl Observer {
                     if *owner != uuid {
                         continue;
                     }
-                } else {
+                } else if process.executed {
+                    // fork without exec still carries the parent's argv. Traverse
+                    // that wrapper below, but don't count it as a fresh command.
                     match read(pid, Source::Descendant(uuid)) {
                         Ok(Some((_, candidate))) => {
                             let Some(ancestors) =
@@ -610,6 +612,7 @@ impl Observer {
             let candidates = orphans.iter().copied().filter(|&pid| {
                 let process = &table.processes[&pid];
                 process.orphan_candidate
+                    && process.executed
                     && !process.traced
                     && !root_ids.contains(&process.fingerprint)
                     && !known.contains_key(&process.fingerprint)
