@@ -30,15 +30,16 @@ struct WorkspaceTitleBar: View {
         width / 2, max(systemReserve, projectLeading + 8, min(210, width * 0.25)))
       ViewThatFits(in: .horizontal) {
         let tools = systemReserve + WorkspaceQuotaPopover.buttonWidth + 4
-        row(.full, sideReserve: max(reserve, tools + overviewWidth))
-          .overlay(alignment: .trailing) {
-            if !content.overview.isEmpty {
+        if !content.overview.isEmpty {
+          row(.full, sideReserve: max(reserve, tools + overviewWidth))
+            .overlay(alignment: .trailing) {
               HStack(spacing: 0) {
                 ForEach(content.overview) { overviewItem($0) }
               }
               .padding(.trailing, tools)
             }
-          }
+        }
+        row(.full, sideReserve: max(reserve, tools))
         row(.compact, sideReserve: reserve)
         row(.minimal, sideReserve: max(reserve, width / 3))
       }

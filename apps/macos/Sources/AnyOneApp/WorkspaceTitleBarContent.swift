@@ -207,19 +207,19 @@ struct WorkspaceTitleBarContent: Equatable {
       branch = nil
     }
     self.session = session.map { Session($0, quotas: quotas, now: now) }
-    if !quotas.isEmpty && (session == nil || session?.agentKind == "shell") {
+    if !quotas.isEmpty {
       overview = WorkspaceQuotaContent(session: nil, quotas: quotas, now: now)
-        .accounts.compactMap(Overview.init)
+        .accounts.filter { $0.agent != session?.agentKind }.compactMap(Overview.init)
     } else {
       overview = []
     }
   }
 
   func nextRefresh(for detail: Detail, now: Date) -> Date? {
-    if detail == .full, !overview.isEmpty {
-      return overview.compactMap { $0.limit.expiresAt }.min()
-    }
-    return session?.nextRefresh(for: detail, now: now)
+    let next = session?.nextRefresh(for: detail, now: now)
+    guard detail == .full, let expires = overview.compactMap({ $0.limit.expiresAt }).min()
+    else { return next }
+    return min(next ?? expires, expires)
   }
 
   static func nextCountdownRefresh(now: Date, nextReset: Date) -> Date {

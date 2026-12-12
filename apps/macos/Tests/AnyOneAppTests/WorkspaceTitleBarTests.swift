@@ -495,7 +495,17 @@ struct WorkspaceTitleBarTests {
     #expect(title.nextRefresh(for: .full, now: now) == now.addingTimeInterval(5))
     #expect(title.nextRefresh(for: .compact, now: now) == nil)
     #expect(Content(quotas: records, now: now).overview == title.overview)
-    #expect(Content(session: session(), quotas: records, now: now).overview.isEmpty)
+    let other = Content(session: session(), quotas: records, now: now)
+    #expect(other.overview == title.overview && other.session?.segments.isEmpty == true)
+    var active = session("codex")
+    active.usage.quotaAccountID = 7
+    let combined = Content(session: active, quotas: records, now: now)
+    #expect(combined.overview.map(\.agent) == ["agy"])
+    #expect(combined.session?.segments.map(\.id) == [.quota(.sevenDays)])
+    #expect(combined.nextRefresh(for: .full, now: now) == now.addingTimeInterval(5))
+    let sooner = Content(
+      session: active, quotas: records + [quota("5h", 22, agent: "codex", remaining: 2)], now: now)
+    #expect(sooner.nextRefresh(for: .full, now: now) == now.addingTimeInterval(2))
     let ambiguous = Content(
       quotas: records + [quota("5h", 76, agent: "codex", account: 8)],
       now: now.addingTimeInterval(5))
