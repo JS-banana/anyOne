@@ -5,6 +5,7 @@ struct WorkspaceTitleBar: View {
   typealias Quota = WorkspaceTitleBarContent.Quota
   var instance: WorkspaceInstance = .standard
   var content = WorkspaceTitleBarContent()
+  var openQuotas: () -> Void = {}
   var onDetailChange: (Detail) -> Void = { _ in }
 
   private let projectColor = Color(red: 0.70, green: 0.86, blue: 0.72)
@@ -28,7 +29,7 @@ struct WorkspaceTitleBar: View {
       let reserve = min(
         width / 2, max(systemReserve, projectLeading + 8, min(210, width * 0.25)))
       ViewThatFits(in: .horizontal) {
-        row(.full, sideReserve: reserve)
+        row(.full, sideReserve: reserve + WorkspaceQuotaPopover.buttonWidth + 4)
         row(.compact, sideReserve: reserve)
         row(.minimal, sideReserve: max(reserve, width / 3))
       }
@@ -164,7 +165,11 @@ struct WorkspaceTitleBar: View {
   {
     switch segment {
     case .quota(let quota):
-      quotaMeter(quota, showCountdown: showCountdown)
+      Button(action: openQuotas) {
+        quotaMeter(quota, showCountdown: showCountdown)
+      }
+      .buttonStyle(.plain)
+      .help("订阅额度 · 已用 \(quota.percentText)，点按查看所有账号")
     case .tokens(let tokens):
       Text(WorkspaceTitleBarContent.tokenCount(tokens.total))
         .foregroundStyle(tokenColor)

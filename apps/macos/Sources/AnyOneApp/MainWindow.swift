@@ -27,6 +27,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let terminalPane = WorkspaceTerminalPane()
   private(set) var subcallDrawer: WorkspaceSubcallDrawer?
   private var changesPopover: WorkspaceChangesPopover?
+  private var quotaPopover: WorkspaceQuotaPopover?
+  private let quotaButton = NSButton(title: "额度", target: nil, action: nil)
+  private lazy var quotaWidth = quotaButton.widthAnchor.constraint(
+    equalToConstant: WorkspaceQuotaPopover.buttonWidth)
+  private lazy var historyTrailing = historyButton.trailingAnchor.constraint(
+    equalTo: systemMetricsView.leadingAnchor, constant: -8)
   private var historyPopover: WorkspaceHistoryPopover?
   private var historyReopening = false
   private let historyButton = NSButton(
@@ -80,16 +86,22 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.sizingOptions = []
     titleBar.sizingOptions = []
     titleBar.safeAreaRegions = []
+    titleBar.rootView.openQuotas = { [weak self] in self?.toggleQuotas() }
     titleBar.rootView.onDetailChange = { [weak self] detail in
       guard let self, self.titleDetail != detail else { return }
       // Refreshing the host can report the same layout again.
       self.titleDetail = detail
       self.systemMetricsView.setDetail(detail)
-      if detail == .full {
-        self.updateTitle()
-      } else {
-        self.scheduleCountdown()
-      }
+      // Use the graph's vacated space in compact mode.
+      self.historyTrailing.constant =
+        switch detail {
+        case .full: -8
+        case .compact: WorkspaceSystemMetricsView.graphSpace - 8
+        case .minimal: WorkspaceSystemMetricsView.width
+        }
+      self.quotaWidth.constant = detail == .compact ? 28 : WorkspaceQuotaPopover.buttonWidth
+      self.quotaButton.imagePosition = detail == .compact ? .imageOnly : .imageLeading
+      self.updateTitle()
     }
     let content = NSViewController()
     let root = Self.pane(color: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.14, alpha: 1))
@@ -166,6 +178,17 @@ final class MainWindow: NSObject, NSWindowDelegate {
     toggle.isBordered = false
     toggle.contentTintColor = .secondaryLabelColor
     toggle.toolTip = "显示或隐藏边栏"
+    quotaButton.target = self
+    quotaButton.action = #selector(toggleQuotas)
+    quotaButton.image = NSImage(
+      systemSymbolName: "gauge.with.dots.needle.67percent", accessibilityDescription: nil)
+    quotaButton.imagePosition = .imageLeading
+    quotaButton.font = .systemFont(ofSize: 11, weight: .medium)
+    quotaButton.isBordered = false
+    quotaButton.contentTintColor = .secondaryLabelColor
+    quotaButton.toolTip = "订阅额度"
+    quotaButton.setAccessibilityLabel("订阅额度")
+    quotaButton.translatesAutoresizingMaskIntoConstraints = false
     historyButton.target = self
     historyButton.action = #selector(openHistory)
     historyButton.isBordered = false
@@ -179,6 +202,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     topBar.addSubview(titleBar)
     topBar.addSubview(systemMetricsView)
     topBar.addSubview(toggle)
+    topBar.addSubview(quotaButton)
     topBar.addSubview(historyButton)
     content.addChild(split)
     root.addSubview(topBar)
@@ -202,8 +226,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
       systemMetricsView.topAnchor.constraint(equalTo: topBar.topAnchor),
       systemMetricsView.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
       systemMetricsView.widthAnchor.constraint(equalToConstant: WorkspaceSystemMetricsView.width),
-      historyButton.trailingAnchor.constraint(
-        equalTo: systemMetricsView.leadingAnchor, constant: -8),
+      quotaButton.trailingAnchor.constraint(equalTo: historyButton.leadingAnchor, constant: -4),
+      quotaButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+      quotaWidth,
+      quotaButton.heightAnchor.constraint(equalToConstant: 26),
+      historyTrailing,
       historyButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
       historyButton.widthAnchor.constraint(equalToConstant: WorkspaceHistoryPopover.buttonWidth),
       historyButton.heightAnchor.constraint(equalToConstant: 26),
@@ -237,6 +264,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.openSettings = { [weak self] in self?.openSettings() }
     window.handleLogEscape = { [weak self] in self?.dismissFocusedSubcallDrawer() == true }
     window.handlePopoverKey = { [weak self] event in
+      if let popover = self?.quotaPopover, event.keyCode == 53,
+        event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+      {
+        popover.close()
+        return true
+      }
       if let history = self?.historyPopover { return history.handle(event) }
       return self?.changesPopover?.state.handle(event) == true
     }
@@ -259,21 +292,46 @@ final class MainWindow: NSObject, NSWindowDelegate {
       project: currentProject, session: selectedSession,
       quotas: snapshotValue?.quotas ?? [], now: now)
     if titleBar.rootView.content != content { titleBar.rootView.content = content }
+    quotaPopover?.receive(quotaContent(now: now))
+    scheduleCountdown(now: now)
+  }
+
+  private func quotaContent(now: Date) -> WorkspaceQuotaContent {
+    WorkspaceQuotaContent(session: selectedSession, quotas: snapshotValue?.quotas ?? [], now: now)
+  }
+
+  @objc func toggleQuotas() {
+    if let quotaPopover {
+      quotaPopover.close()
+      return
+    }
+    historyPopover?.close()
+    changesPopover?.close()
+    let now = snapshotTitleNow ?? titleClock()
+    let panel = WorkspaceQuotaPopover(quotaContent(now: now))
+    quotaPopover = panel
+    panel.onDismiss = { [weak self, weak panel] in
+      guard let self, self.quotaPopover === panel else { return }
+      self.quotaPopover = nil
+      self.scheduleCountdown()
+      if let terminal = self.terminal, !terminal.isHidden, !terminal.failed {
+        self.window.makeFirstResponder(terminal)
+      }
+    }
+    panel.show(from: quotaButton)
     scheduleCountdown(now: now)
   }
 
   private func scheduleCountdown(now: Date? = nil) {
-    guard snapshotTitleNow == nil, mainWindowVisible, let titleDetail,
-      let reset = titleContent.session?.nextReset(for: titleDetail)
+    let display = titleDetail ?? .full
+    let titleRefresh = titleContent.session?.nextRefresh(for: display, now: now ?? titleClock())
+    guard snapshotTitleNow == nil, mainWindowVisible,
+      let refresh = [titleRefresh, quotaPopover?.nextExpiration].compactMap({ $0 }).min()
     else {
       countdownTimer?.invalidate()
       countdownTimer = nil
       return
     }
-    let refresh =
-      titleDetail == .full
-      ? WorkspaceTitleBarContent.nextCountdownRefresh(now: now ?? titleClock(), nextReset: reset)
-      : reset
     if countdownTimer?.fireDate == refresh { return }
     countdownTimer?.invalidate()
     let timer = Timer(fire: refresh, interval: 0, repeats: false) { [weak self] _ in
@@ -711,6 +769,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func windowWillClose(_ notification: Notification) {
     setWindowVisibility(false)
+    quotaPopover?.close()
     changesPopover?.close()
     historyPopover?.close()
     closeSubcallDrawer(restoreFocus: false)
@@ -797,6 +856,7 @@ extension MainWindow {
       project.git.state != AnyoneGitNotRepository.rawValue
     else { return }
     if changesPopover?.state.project == id { return }
+    quotaPopover?.close()
     historyPopover?.close()
     changesPopover?.close()
     let changes = WorkspaceChangesPopover(project: id, name: project.name)
@@ -859,6 +919,7 @@ extension MainWindow {
       return
     }
     changesPopover?.close()
+    quotaPopover?.close()
     let history = WorkspaceHistoryPopover()
     historyPopover = history
     history.onDismiss = { [weak self, weak history] in
