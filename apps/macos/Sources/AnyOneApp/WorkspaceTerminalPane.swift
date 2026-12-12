@@ -62,6 +62,7 @@ final class WorkspaceTerminalPane: NSView {
       content.addSubview(view)
     }
     if let terminal = view as? TerminalView {
+      content.terminal = terminal
       terminal.onBecomeFirstResponder = { [weak content] in content?.revealCoveredInput() }
     }
     NSLayoutConstraint.activate([
@@ -106,17 +107,22 @@ final class WorkspaceTerminalPane: NSView {
 // Position the overlay in the content view, using its current bounds.
 private final class TerminalContent: NSView {
   var drawer: WorkspaceSubcallDrawer?
+  weak var terminal: TerminalView?
 
   override func layout() {
     super.layout()
-    guard let drawer else { return }
-    drawer.isHidden = bounds.isEmpty
-    guard !bounds.isEmpty else { return }
+    guard let drawer, !bounds.isEmpty else {
+      drawer?.isHidden = true
+      terminal?.coveredByDetails = false
+      return
+    }
+    drawer.isHidden = false
     // A thin strip of clipped lines isn't useful beside the details.
     let regular = max(WorkspaceSubcallDrawer.minimumWidth, (bounds.width * 0.45).rounded())
     let width = bounds.width - regular < 180 ? bounds.width : regular
     drawer.frame = NSRect(
       x: bounds.maxX - width, y: bounds.minY, width: width, height: bounds.height)
+    terminal?.coveredByDetails = width == bounds.width
     if window?.firstResponder is TerminalView { revealCoveredInput() }
   }
 

@@ -573,11 +573,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     terminalPane.showDrawer(nil)
     logFollowRevision &+= 1
     stopSubcallFollow(revision: logFollowRevision)
-    if restoreFocus, let terminal, window.firstResponder !== terminal, !terminal.isHidden,
-      !terminal.failed
-    {
-      window.makeFirstResponder(terminal)
-    }
+    if restoreFocus { restoreTerminalFocusIfNeeded() }
     updateTimeRefresh()
   }
 
@@ -844,6 +840,15 @@ extension MainWindow {
     if !visible.isEmpty { workspace.submit(.refreshGit(visible)) }
   }
 
+  func restoreTerminalFocusIfNeeded() {
+    // A transient panel has its own responder. Keep the underlying reader
+    // and selection intact until the user explicitly returns to the terminal.
+    guard subcallDrawer == nil, let terminal, window.firstResponder !== terminal,
+      !terminal.isHidden, !terminal.failed
+    else { return }
+    window.makeFirstResponder(terminal)
+  }
+
   func openChanges(_ id: Int64) {
     guard let workspace, let container = window.contentView,
       let project = snapshotValue?.projects.first(where: { $0.id == id }),
@@ -858,9 +863,7 @@ extension MainWindow {
     changes.onDismiss = { [weak self, weak changes] in
       guard let self, self.changesPopover === changes else { return }
       self.changesPopover = nil
-      if let terminal = self.terminal, !terminal.isHidden, !terminal.failed {
-        self.window.makeFirstResponder(terminal)
-      }
+      self.restoreTerminalFocusIfNeeded()
     }
     changes.state.onOpen = { [weak self, weak changes] file in
       changes?.close()
@@ -919,9 +922,7 @@ extension MainWindow {
     history.onDismiss = { [weak self, weak history] in
       guard let self, self.historyPopover === history else { return }
       self.historyPopover = nil
-      if let terminal = self.terminal, !terminal.isHidden, !terminal.failed {
-        self.window.makeFirstResponder(terminal)
-      }
+      self.restoreTerminalFocusIfNeeded()
     }
     history.state.onQuery = { [weak self, weak workspace] filter, completion in
       workspace?.submit(

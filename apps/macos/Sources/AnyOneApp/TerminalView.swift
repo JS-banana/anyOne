@@ -29,6 +29,9 @@ final class TerminalView: NSView {
   private var timer: Timer?
   private var surface: TerminalSurfaceSize?
   private var visible = false
+  var coveredByDetails = false {
+    didSet { if coveredByDetails != oldValue { refreshSurface() } }
+  }
   private var ready = false
   private var rendering = false
   private(set) var wantsFrame = false
@@ -190,7 +193,8 @@ final class TerminalView: NSView {
       scale: scale)
     let attached = window != nil && size.width > 0 && size.height > 0
     let showing =
-      attached && window?.occlusionState.contains(.visible) == true && !isHiddenOrHasHiddenAncestor
+      attached && !coveredByDetails && window?.occlusionState.contains(.visible) == true
+      && !isHiddenOrHasHiddenAncestor
     updateSurface(size, attached: attached, showing: showing)
   }
 
