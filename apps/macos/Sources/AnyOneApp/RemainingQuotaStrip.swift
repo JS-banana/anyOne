@@ -65,7 +65,6 @@ struct RemainingQuotaStrip: View {
     }
     .buttonStyle(.plain)
     .help((compact ? "显示各额度池中最低的剩余比例\n" : "") + summary + "\n点按查看全部额度与重置时间")
-    .accessibilityElement(children: .ignore)
     .accessibilityLabel("订阅剩余额度，" + summary)
     .accessibilityHint("打开全部额度与重置时间")
   }
