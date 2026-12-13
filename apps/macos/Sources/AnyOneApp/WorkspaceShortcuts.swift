@@ -55,9 +55,18 @@ class WorkspaceWindow: NSWindow {
   var instance: WorkspaceInstance = .standard
   var handleShortcut: ((WorkspaceShortcut.Action) -> Bool)?
   var handleLogEscape: (() -> Bool)?
+  var dismissGuide: (() -> Void)?
+  private(set) var lastTerminalInput = -Double.infinity
   var handlePopoverKey: ((NSEvent) -> Bool)?
 
   override func sendEvent(_ event: NSEvent) {
+    if event.type == .keyDown, firstResponder is TerminalView {
+      lastTerminalInput = CACurrentMediaTime()
+    }
+    switch event.type {
+    case .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel: dismissGuide?()
+    default: break
+    }
     if event.type == .keyDown, attachedSheet == nil, handlePopoverKey?(event) == true { return }
     if event.type == .keyDown, event.keyCode == 53, attachedSheet == nil,
       event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty,

@@ -640,6 +640,22 @@ extension PTYSessionTests {
     }
   }
 
+  @Test @MainActor func aFolderDroppedFromFinderAddsAProjectWithoutStartingASession() async throws {
+    _ = NSApplication.shared
+    let native = VisibleKeyWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 920, height: 610), styleMask: [.titled],
+      backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { window, workspace, parent, _, cwd in
+      // Build from the core's canonical parent. Foundation can spell /private/tmp as /tmp.
+      let expected = URL(filePath: parent.root, directoryHint: .isDirectory)
+        .appending(path: cwd.lastPathComponent, directoryHint: .isDirectory).path
+      window.addDroppedProject(cwd)
+      try await until { window.currentProject?.root == expected }
+      #expect(workspace.snapshot?.projects.count == 2)
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
+    }
+  }
+
   @Test @MainActor func terminalButtonAndShortcutUseTheProjectOrSelectedWorkingDirectory()
     async throws
   {

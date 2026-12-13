@@ -28,6 +28,7 @@ struct WorkspaceInstanceTests {
     let preferences = SidebarPreferences.load(for: instance)
     #expect(preferences.width == SidebarPreferences().width)
     #expect(preferences.collapsed.isEmpty)
+    #expect(preferences.companionMotion)
     #expect(WorkspaceNotifications(instance: instance) { _ in } == nil)
   }
 
