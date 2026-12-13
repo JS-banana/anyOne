@@ -350,7 +350,7 @@ impl Watch {
 
     fn probe(
         &mut self,
-        claim: &mut Option<Uuid>,
+        claims: &mut Vec<Uuid>,
         process: Fingerprint,
         now: Instant,
         wall_ms: i64,
@@ -364,28 +364,27 @@ impl Watch {
             return Err(Waiting);
         }
         if self.database.is_none() {
-            if let Some(id) = *claim
-                && self.cursor.is_none()
-            {
+            if !claims.is_empty() && self.cursor.is_none() {
                 self.cursor = Some(Cursor::previous(
                     &self.root,
-                    id,
+                    single_id(claims)?,
                     self.started,
                     &self.key,
                     round,
                 )?);
             }
             let (id, db) = self.database(process, round.deadline)?;
-            if claim.is_some_and(|v| v != id) {
+            if claims.is_empty() {
+                claims.push(id);
+            } else if single_id(claims)? != id {
                 return Err(Unavailable);
             }
-            *claim = Some(id);
             self.database = Some(db);
         }
         // Only stat the already identified path between scans. Read the
         // bounded interval and recheck the live DB owner when it grows.
         self.next = Some(now + INTERVAL);
-        let id = claim.ok_or(Unavailable)?;
+        let id = single_id(claims)?;
         let path = transcript(&self.root, id).ok_or(Unavailable)?;
         let Some((file, meta)) = ordinary(&path) else {
             return if self.cursor.is_some() || self.seen.is_some() {
@@ -528,9 +527,16 @@ impl Watch {
     }
 }
 
+fn single_id(claims: &[Uuid]) -> Result<Uuid> {
+    match claims {
+        [id] => Ok(*id),
+        _ => Err(Unavailable),
+    }
+}
+
 pub(in crate::state::subcalls) struct AgyLog {
     // Keep claims across the scan where one invocation ends and another appears.
-    claim: Option<Uuid>,
+    claims: Vec<Uuid>,
     watch: Option<Watch>,
 }
 
@@ -550,7 +556,7 @@ impl AgyLog {
                     Watch::start(directory, request, f, process, now)
                 });
         Self {
-            claim: hint.resume,
+            claims: hint.claims,
             watch,
         }
     }
@@ -588,7 +594,7 @@ impl AgyLog {
         self.watch
             .as_ref()
             .ok_or(Unavailable)?
-            .verify(self.claim.ok_or(Unavailable)?, round)
+            .verify(single_id(&self.claims)?, round)
     }
 }
 
@@ -622,15 +628,14 @@ impl Observer {
             };
             let result = if c.ended.is_some() {
                 w.next = None;
-                log.claim
-                    .ok_or(Unavailable)
+                single_id(&log.claims)
                     .and_then(|id| w.verify(id, round))
                     .map(|_| {
                         w.approved = true;
                         changed = true;
                     })
             } else {
-                w.probe(&mut log.claim, c.process, now, wall_ms, round)
+                w.probe(&mut log.claims, c.process, now, wall_ms, round)
             };
             match result {
                 Ok(()) => (),
@@ -659,8 +664,10 @@ impl Observer {
         let mut files = HashSet::new();
         let mut shared = HashSet::new();
         for c in &self.calls {
-            if let Some(id) = c.agy_log.as_ref().and_then(|l| l.claim) {
-                claims.entry(id).or_default().push(span(c));
+            if let Some(log) = &c.agy_log {
+                for &id in &log.claims {
+                    claims.entry(id).or_default().push(span(c));
+                }
             }
             let saved = c
                 .agy_log
@@ -682,9 +689,9 @@ impl Observer {
             let (this, start, end) = span(c);
             let Some(log) = &mut c.agy_log else { continue };
             let Some(w) = &log.watch else { continue };
-            if log.claim.is_some_and(|id| {
-                owned.contains(&id)
-                    || claims[&id]
+            if log.claims.iter().any(|id| {
+                owned.contains(id)
+                    || claims[id]
                         .iter()
                         .any(|&(other, from, to)| other != this && start <= to && from <= end)
             }) || (c.ended.is_none() && !self.extra.is_empty())

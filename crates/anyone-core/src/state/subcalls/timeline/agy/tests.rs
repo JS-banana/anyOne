@@ -190,13 +190,7 @@ fn resume_pins_the_old_boundary_and_the_verified_interval() {
     )
     .unwrap();
     assert!(matches!(watch.verify(id(), &mut round()), Err(Replaced)));
-    fs::rename(&path, path.with_extension("old")).unwrap();
     fs::write(&path, [before.as_slice(), &bytes].concat()).unwrap();
-    assert!(matches!(watch.verify(id(), &mut round()), Err(Replaced)));
-    fs::remove_file(&path).unwrap();
-    symlink(path.with_extension("old"), &path).unwrap();
-    assert!(ordinary(&path).is_none());
-    assert!(matches!(watch.verify(id(), &mut round()), Err(Replaced)));
     use crate::{
         agents::AgentKind,
         observe::processes::{Candidate, Details},
@@ -227,11 +221,47 @@ fn resume_pins_the_old_boundary_and_the_verified_interval() {
     let call = &mut reader.calls[0];
     call.ended = Some((now, 1));
     call.agy_log = Some(Box::new(AgyLog {
-        claim: Some(id()),
+        claims: vec![id()],
         watch: Some(watch),
     }));
     assert!(call.snapshot(now).event_log);
-    reader.timeline = Some(super::super::Reader::new(call.id, 1, now));
+    let call_id = call.id;
+    reader.timeline = Some(super::super::Reader::new(call_id, 1, now));
+    // Running out of the shared file budget must not invalidate an
+    // otherwise verified receipt. Reopening starts a fresh verification.
+    for attempt in 0..3 {
+        let mut budget = round();
+        budget.consume(name, budget.limit(name));
+        assert!(!reader.tick_timeline(
+            now + Duration::from_secs(attempt),
+            &|event| {
+                if let crate::state::Event::SubcallTimeline(view) = event {
+                    assert!(view.items.is_empty());
+                }
+            },
+            &mut budget
+        ));
+    }
+    assert_eq!(
+        reader.timeline.as_ref().unwrap().last_status,
+        Some(Unavailable)
+    );
+    assert!(reader.calls[0].snapshot(now).event_log);
+    reader.timeline = Some(super::super::Reader::new(call_id, 2, now));
+    assert!(!reader.tick_timeline(now, &|_| {}, &mut round()));
+    assert_eq!(
+        reader.timeline.as_ref().unwrap().last_status,
+        Some(TimelineStatus::Complete)
+    );
+
+    fs::rename(&path, path.with_extension("old")).unwrap();
+    fs::write(&path, [before.as_slice(), &bytes].concat()).unwrap();
+    let log = reader.calls[0].agy_log.as_ref().unwrap();
+    assert!(matches!(log.read(&mut round()), Err(Replaced)));
+    fs::remove_file(&path).unwrap();
+    symlink(path.with_extension("old"), &path).unwrap();
+    assert!(ordinary(&path).is_none());
+    reader.timeline = Some(super::super::Reader::new(call_id, 3, now));
     let revoked = reader.tick_timeline(
         now,
         &|event| {
@@ -302,7 +332,7 @@ fn shared_outputs_and_repeated_competing_resumes_keep_their_claims() {
             approved: false,
         };
         c.agy_log = Some(Box::new(AgyLog {
-            claim: Some(claim),
+            claims: vec![claim],
             watch: Some(watch),
         }));
     };
@@ -325,7 +355,11 @@ fn shared_outputs_and_repeated_competing_resumes_keep_their_claims() {
         observer.calls[1].process.started_at = start;
         // The competing explicit resume is known even when its flags or
         // output cannot authorize displaying that competitor's body.
-        observer.calls[1].agy_log.as_mut().unwrap().watch = None;
+        let log = observer.calls[1].agy_log.as_mut().unwrap();
+        log.watch = None;
+        // Also cover conflicting repeated ID flags. The first explicit
+        // ID must still count even when another follows it.
+        log.claims.push(crate::io::new_uuid().unwrap());
         assert_eq!(observer.reject_agy_conflicts(&HashSet::new()), overlap);
         assert_eq!(observer.calls[0].snapshot(now).event_log, !overlap);
     }
@@ -337,7 +371,7 @@ fn shared_outputs_and_repeated_competing_resumes_keep_their_claims() {
             assert!(observer.calls.iter().all(|c| {
                 c.agy_log
                     .as_ref()
-                    .is_some_and(|log| log.claim == Some(id()) && log.watch.is_none())
+                    .is_some_and(|log| log.claims == [id()] && log.watch.is_none())
             }));
         }
     }
@@ -433,7 +467,7 @@ int main(int argc, char **argv) {
     let mut child = Command::new(exe)
         .arg(db)
         .arg(output().to_string())
-        .args(["--agent", "custom", "-p", "task", "--conversation", ID])
+        .args(["--agent", "custom", "-print", "task", "--r", ID])
         .current_dir(&root)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -476,7 +510,7 @@ int main(int argc, char **argv) {
         model::now().unwrap()
     ));
     let other = competing.calls[0].agy_log.as_ref().unwrap();
-    assert_eq!(other.claim, Some(id()));
+    assert_eq!(other.claims, [id()]);
     assert!(other.watch.is_none());
     let mut watch = Watch::start(
         root,
@@ -488,12 +522,12 @@ int main(int argc, char **argv) {
     .unwrap();
     let at = iso_timestamp(DATE).unwrap();
     watch.started = at * 1000;
-    let mut claim = None;
+    let mut claim = Vec::new();
     let mut rows = rows();
     for (n, r) in rows.iter_mut().enumerate() {
         r["step_index"] = json!(n);
     }
-    let sample = |w: &mut Watch, claim: &mut Option<Uuid>| {
+    let sample = |w: &mut Watch, claim: &mut Vec<Uuid>| {
         let mut round = transcripts::ReadRound::new();
         round.deadline = Instant::now() + Duration::from_secs(1);
         w.probe(claim, process, now, at + 2000, &mut round)
@@ -505,7 +539,7 @@ int main(int argc, char **argv) {
     ));
     fs::write(&path, encode(&rows[..2])).unwrap();
     sample(&mut watch, &mut claim).unwrap();
-    assert_eq!(claim, Some(id()));
+    assert_eq!(claim, [id()]);
     assert!(watch.seen.as_ref().unwrap().receipt.is_none());
     next(b'2');
     fs::OpenOptions::new()

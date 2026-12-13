@@ -341,21 +341,23 @@ impl Reader {
         if self.content.task { Reading } else { Waiting }
     }
 
+    // Return whether the call row lost its verified events entry.
     fn tick(
         &mut self,
-        call: &Call,
+        call: &mut Call,
         now: Instant,
         events: &Events,
         round: &mut transcripts::ReadRound,
-    ) {
+    ) -> bool {
         use TimelineStatus::*;
+        let mut revoked = false;
         let old = (
             self.content.sequence,
             self.content.omitted,
             self.content.tokens,
         );
         self.due = None;
-        let status = if let Some(output) = call.agy_log.as_deref() {
+        let status = if let Some(output) = call.agy_log.as_deref_mut() {
             match output.read(round) {
                 Ok(content) => {
                     self.content = content;
@@ -366,8 +368,13 @@ impl Reader {
                     self.due = Some(now + Duration::from_millis(250));
                     Waiting
                 }
+                // A busy read round ends this subscription, but the
+                // user can reopen it to verify the original receipt again.
                 Err(Waiting) => Unavailable,
-                Err(status) => status,
+                Err(status) => {
+                    revoked = output.revoke();
+                    status
+                }
             }
         } else {
             match &call.rollout {
@@ -397,7 +404,7 @@ impl Reader {
         if self.last_status == Some(status)
             && old == (content.sequence, content.omitted, content.tokens)
         {
-            return;
+            return revoked;
         }
         self.last_status = Some(status);
         events(Event::SubcallTimeline(TimelineSnapshot {
@@ -410,6 +417,7 @@ impl Reader {
             omitted: content.omitted,
             items: &content.items,
         }));
+        revoked
     }
 }
 
@@ -438,14 +446,7 @@ impl Observer {
                 reader.due = Some(Instant::now() + Duration::from_millis(10));
                 return false;
             }
-            reader.tick(call, now, events, round);
-            if matches!(
-                reader.last_status,
-                Some(TimelineStatus::Replaced | TimelineStatus::Unavailable)
-            ) && let Some(log) = &mut call.agy_log
-            {
-                return log.revoke();
-            }
+            return reader.tick(call, now, events, round);
         }
         false
     }

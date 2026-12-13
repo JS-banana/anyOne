@@ -333,7 +333,9 @@ impl InvocationArgs {
             Some(path) => absolute(path),
             None => process_cwd.clone(),
         };
-        let directory = (descendant && (parsed.codex_run.is_some() || parsed.agy_run.is_some()))
+        let needs_data = parsed.codex_run.is_some()
+            || parsed.agy_run.as_ref().is_some_and(|r| r.prompt.is_some());
+        let directory = (descendant && needs_data)
             .then(|| {
                 let vars = strings
                     .map_while(|e| e.strip_suffix(&[0]).filter(|e| !e.is_empty()))
@@ -359,7 +361,7 @@ impl InvocationArgs {
                 run,
             });
         let agy = parsed.agy_run.map(|run| AgyHint {
-            resume: run.resume,
+            claims: run.claims,
             source: directory.zip(run.prompt.map(RequestKey::new)),
         });
         Ok(Some((
@@ -399,7 +401,7 @@ impl RequestKey {
 }
 
 pub(crate) struct AgyHint {
-    pub resume: Option<Uuid>,
+    pub claims: Vec<Uuid>,
     pub source: Option<(PathBuf, RequestKey)>,
 }
 

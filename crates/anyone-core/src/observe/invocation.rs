@@ -41,11 +41,68 @@ enum Arity {
     List,
 }
 
+// agy accepts one or two dashes for a named flag. Use this only to
+// discover calls, skip their operands, and account for competing writers.
+fn agy_flag(option: &[u8]) -> &[u8] {
+    option
+        .strip_prefix(b"--")
+        .or_else(|| option.strip_prefix(b"-"))
+        .unwrap_or_default()
+}
+
 // Startup flags from the CLI references and the captured --help facts in
 // docs/03-architecture-spec.md §9. The lists model consumption, not display.
 fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
     use AgentKind::*;
     use Arity::*;
+    if agent == Agy {
+        return Some(match agy_flag(option) {
+            b"c"
+            | b"continue"
+            | b"dangerously-skip-permissions"
+            | b"disable-slash-commands"
+            | b"verbose"
+            | b"sandbox"
+            | b"remote-agent"
+            | b"new-project"
+            | b"remote-control" => Flag,
+            b"p"
+            | b"print"
+            | b"prompt"
+            | b"r"
+            | b"resume"
+            | b"conversation"
+            | b"i"
+            | b"prompt-interactive"
+            | b"print-timeout"
+            | b"project"
+            | b"log-file"
+            | b"m"
+            | b"model"
+            | b"effort"
+            | b"agent"
+            | b"add-dir"
+            | b"settings"
+            | b"mode"
+            | b"input-format"
+            | b"output-format"
+            | b"json-schema"
+            | b"mcp-config"
+            | b"allowedTools"
+            | b"allowed-tools"
+            | b"disallowedTools"
+            | b"disallowed-tools"
+            | b"tools"
+            | b"agents"
+            | b"fallback-model"
+            | b"system-prompt"
+            | b"append-system-prompt"
+            | b"system-prompt-file"
+            | b"append-system-prompt-file"
+            | b"session-id" => Value,
+            _ => return None,
+        });
+    }
     Some(match (agent, option) {
         (_, b"-m" | b"--model") => Value,
         (
@@ -109,7 +166,7 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"--setting-sources",
         ) => List,
         (
-            Claude | Agy | Pi,
+            Claude | Pi,
             b"--system-prompt"
             | b"--append-system-prompt"
             | b"--system-prompt-file"
@@ -121,7 +178,7 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"--output-format"
             | b"--json-schema",
         ) => Value,
-        (Claude | Agy, b"--effort" | b"--agent" | b"--agents" | b"--fallback-model") => Value,
+        (Claude, b"--effort" | b"--agent" | b"--agents" | b"--fallback-model") => Value,
         (Claude, b"-r" | b"--resume" | b"--from-pr" | b"--remote-control" | b"--rc") => Optional,
         (
             Claude,
@@ -141,23 +198,7 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"--remote-control-session-name",
         ) => Value,
         (
-            Agy,
-            b"--add-dir"
-            | b"--mcp-config"
-            | b"--allowedTools"
-            | b"--allowed-tools"
-            | b"--disallowedTools"
-            | b"--disallowed-tools"
-            | b"--tools"
-            | b"--conversation"
-            | b"-i"
-            | b"--prompt-interactive"
-            | b"--print-timeout"
-            | b"--project"
-            | b"--log-file",
-        ) => Value,
-        (
-            Claude | Agy,
+            Claude,
             b"-c"
             | b"--continue"
             | b"--dangerously-skip-permissions"
@@ -184,8 +225,6 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"--replay-user-messages"
             | b"--exclude-dynamic-system-prompt-sections",
         ) => Flag,
-        (Agy, b"--sandbox" | b"--remote-agent" | b"--new-project" | b"--remote-control") => Flag,
-        (Agy, b"-p" | b"--print" | b"--prompt" | b"-r" | b"--resume") => Value,
         (Claude | Pi, b"-p" | b"--print") => Flag,
         (Pi, b"--list-models") => Optional,
         (
@@ -374,11 +413,15 @@ fn has_one_shot_marker(agent: AgentKind, mut args: &[&OsStr]) -> bool {
                     return false;
                 }
             }
-        } else if agent != AgentKind::Codex
-            && (matches!(option, b"-p" | b"--print")
-                || (agent == AgentKind::Agy && option == b"--prompt"))
-            && (agent == AgentKind::Agy || inline.is_none())
-        {
+        } else if option == b"--" {
+            return false;
+        } else if match agent {
+            AgentKind::Agy => matches!(agy_flag(option), b"p" | b"print" | b"prompt"),
+            AgentKind::Claude | AgentKind::Pi => {
+                matches!(option, b"-p" | b"--print") && inline.is_none()
+            }
+            _ => false,
+        } {
             return true;
         } else if let Some(arity) = arity(agent, option) {
             take_value(arity, inline, &mut args);
@@ -414,16 +457,18 @@ pub(super) fn parse<'a>(
         _ if claude_version(program) || claude_version(executable) => AgentKind::Claude,
         _ => return None,
     };
-    let end = args
-        .iter()
-        .position(|&arg| arg == "--")
-        .unwrap_or(args.len());
-    let args = &args[..end];
+    // agy can take "--" as a flag value. Its scans consume operands
+    // before recognizing an end-of-options marker.
+    let args = if agent == AgentKind::Agy {
+        args
+    } else {
+        args.split(|&arg| arg == "--").next()?
+    };
     has_one_shot_marker(agent, args).then(|| extract(agent, args))
 }
 
 pub(super) struct AgyRun<'a> {
-    pub resume: Option<Uuid>,
+    pub claims: Vec<Uuid>,
     pub prompt: Option<&'a str>,
 }
 
@@ -434,23 +479,29 @@ fn agy_run<'a>(args: &[&'a OsStr]) -> Option<AgyRun<'a>> {
         return Some(run);
     }
     let mut rest = args;
-    let mut resume = None;
+    let mut claims = Vec::new();
     while let Some((&raw, tail)) = rest.split_first() {
         rest = tail;
+        if raw == "--" {
+            break;
+        }
         let (option, inline) = split_option(raw);
-        if matches!(option, b"--conversation" | b"-r" | b"--resume") {
-            let value = take_value(Arity::Value, inline, &mut rest)?;
-            let id = Uuid::new(value.as_bytes().try_into().ok()?)?;
-            if resume.replace(id).is_some() {
-                return None;
-            }
-        } else if let Some(shape) = arity(AgentKind::Agy, option) {
-            // Never scan a known flag's argument as a separate option.
-            take_value(shape, inline, &mut rest);
+        let Some(shape) = arity(AgentKind::Agy, option) else {
+            continue;
+        };
+        if let Some(value) = take_value(shape, inline, &mut rest)
+            && matches!(agy_flag(option), b"r" | b"resume" | b"conversation")
+            && let Ok(raw) = value.as_bytes().try_into()
+            && let Some(id) = Uuid::new(raw)
+        {
+            claims.push(id);
         }
     }
-    resume.map(|id| AgyRun {
-        resume: Some(id),
+    // Multiple spellings may be combined. Don't guess which one wins.
+    claims.sort_unstable();
+    claims.dedup();
+    (!claims.is_empty()).then_some(AgyRun {
+        claims,
         prompt: None,
     })
 }
@@ -498,7 +549,10 @@ fn agy_print<'a>(mut args: &[&'a OsStr]) -> Option<AgyRun<'a>> {
         }
     }
     let prompt = prompt.filter(|_| format == Some("json"));
-    (resume.is_some() || prompt.is_some()).then_some(AgyRun { resume, prompt })
+    (resume.is_some() || prompt.is_some()).then(|| AgyRun {
+        claims: resume.into_iter().collect(),
+        prompt,
+    })
 }
 
 // A process node can survive ambiguous flags. Reading a transcript requires
@@ -611,13 +665,55 @@ mod tests {
     }
 
     #[test]
+    fn agy_equivalent_flags_reserve_the_uuid_without_authorizing_events() {
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let claim = |flags: &[&str]| {
+            let argv: Vec<_> = flags.iter().map(OsStr::new).collect();
+            let run = parse(&argv, Path::new("/bin/agy"))?.agy_run?;
+            assert!(run.prompt.is_none(), "noncanonical flags must be log-only");
+            Some(run.claims)
+        };
+        let expected = Uuid::new(id.as_bytes().try_into().unwrap()).unwrap();
+        for flags in [
+            &["agy", "-conversation", id, "-p", "go"][..],
+            &["agy", &format!("--r={id}"), "-p", "go"],
+            &["agy", "-resume", id, "-prompt", "go"],
+            &["agy", "--conversation", id, "--p=go"],
+            &["agy", &format!("-conversation={id}"), "-print", "go"],
+            &["agy", "--resume", id, "-r", id, "-p", "go"],
+            &["agy", "-p", "--", "--r", id],
+        ] {
+            let mut args = flags.to_vec();
+            args.push("--output-format=json");
+            assert_eq!(claim(&args), Some(vec![expected]), "{args:?}");
+        }
+        let other = "23456789-1234-1234-1234-123456789abc";
+        assert_eq!(
+            claim(&["agy", "-r", other, "-conversation", id, "--p=go"]),
+            Some(vec![
+                expected,
+                Uuid::new(other.as_bytes().try_into().unwrap()).unwrap()
+            ])
+        );
+        let operand = format!("-conversation={id}");
+        assert_eq!(claim(&["agy", "-settings", &operand, "-p", "go"]), None);
+        assert_eq!(claim(&["agy", "--p", &operand]), None);
+        assert_eq!(claim(&["agy", "-p", "go", "--", &operand]), None);
+        assert_eq!(claim(&["agy", "---r", id, "-p", "go"]), None);
+    }
+
+    #[test]
     fn agy_single_print_requires_an_unambiguous_local_json_request() {
         let id = "12345678-1234-1234-1234-123456789abc";
         let run = |args: &[&str]| {
             let args: Vec<_> = args.iter().map(OsStr::new).collect();
             let p = parse(&args, Path::new("/bin/agy"))?;
             let request = p.agy_run?;
-            Some((request.resume, request.prompt.map(str::to_owned)))
+            assert!(request.claims.len() <= 1);
+            Some((
+                request.claims.first().copied(),
+                request.prompt.map(str::to_owned),
+            ))
         };
         assert_eq!(
             run(&[
@@ -665,7 +761,6 @@ mod tests {
             &["--remote-agent"],
             &["--input-format", "stream-json"],
             &["--conversation", "unknown"],
-            &["--resume", id, "-r", id],
             &["--output-format", "text"],
             &["-p", "another"],
             &["--weird"],
