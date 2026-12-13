@@ -193,6 +193,10 @@ struct UISnapshot: Sendable {
     else { throw Failure.window }
     let confirmation = try sheetPNG(
       MainWindow.daemonRestartAlert(aliveSessions: 3, instance: isolated))
+    guard let active = populated.sessions.first(where: { $0.id == focused }) else {
+      throw Failure.window
+    }
+    let closing = try sheetPNG(MainWindow.closeAlert(for: active, instance: isolated))
     let directoryPrompt = try sheetPNG(prompt.alert)
     let written = await onUtility {
       do {
@@ -200,6 +204,7 @@ struct UISnapshot: Sendable {
         try testPNG.write(to: output(withSuffix: "isolated"), options: .atomic)
         try testSettings.write(to: output(withSuffix: "isolated-settings"), options: .atomic)
         try confirmation.write(to: output(withSuffix: "isolated-confirmation"), options: .atomic)
+        try closing.write(to: output(withSuffix: "isolated-close"), options: .atomic)
         try directoryPrompt.write(to: output(withSuffix: "isolated-directory"), options: .atomic)
         try emptyPNG.write(to: output(withSuffix: "empty"), options: .atomic)
         try compactPNG.write(to: output(withSuffix: "empty-compact"), options: .atomic)

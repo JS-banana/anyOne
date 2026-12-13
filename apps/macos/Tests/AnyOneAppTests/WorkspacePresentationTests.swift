@@ -135,10 +135,31 @@ struct WorkspacePresentationTests {
   }
 
   @Test func absentTitlesUseAgentAndTerminalDefaults() {
-    #expect(WorkspacePresentation.title(session()) == "新会话")
+    let untitled = session()
+    #expect(WorkspacePresentation.title(untitled).hasPrefix("Claude · "))
+    #expect(WorkspacePresentation.title(session(kind: "codex")).hasPrefix("Codex · "))
     #expect(WorkspacePresentation.title(session(kind: "shell", title: "")) == "终端")
-    #expect(WorkspacePresentation.title(session(title: "   ")) == "新会话")
+    #expect(
+      WorkspacePresentation.title(session(title: "   ")) == WorkspacePresentation.title(untitled))
     #expect(WorkspacePresentation.title(session(title: "项目的会话")) == "项目的会话")
+  }
+
+  @MainActor @Test func closingExplainsTheProcessAndKeepsCancelAsDefault() {
+    _ = NSApplication.shared
+    for kind in ["shell", "claude"] {
+      let live = session(kind: kind, title: "检查输入", lifecycle: AnyoneRunning.rawValue)
+      #expect(WorkspacePresentation.closeTitle(live) == "关闭会话…")
+      let alert = MainWindow.closeAlert(for: live, instance: .isolated(12345))
+      #expect(alert.messageText == "测试实例 12345 · 关闭「检查输入」？")
+      #expect(alert.informativeText.contains(kind == "shell" ? "新终端" : "Claude 进程"))
+      #expect(alert.buttons.map(\.title) == ["取消", "结束并关闭"])
+      #expect(alert.buttons.first?.keyEquivalent == "\r")
+      #expect(alert.buttons.last?.hasDestructiveAction == true)
+    }
+    let ended = session(lifecycle: AnyoneError.rawValue, exitCode: 1)
+    #expect(WorkspacePresentation.closeTitle(ended) == "移入历史")
+    #expect(WorkspacePresentation.closeTitle(session(lifecycle: AnyoneDormant.rawValue)) == "移入历史")
+    #expect(WorkspacePresentation.closeTitle(session(lifecycle: AnyoneClosing.rawValue)) == nil)
   }
 
   @Test func closeConfirmationProtectsLiveAndStartingProcesses() {
@@ -202,6 +223,9 @@ struct WorkspacePresentationTests {
   }
 
   @Test func appShortcutsPreserveTerminalControlChords() {
+    #expect(WorkspaceShortcut.action(key: "J", modifiers: [.command, .shift]) == .activity)
+    #expect(WorkspaceShortcut.action(key: "j", modifiers: .control) == nil)
+    #expect(WorkspaceShortcut.action(key: "j", modifiers: .command) == nil)
     #expect(WorkspaceShortcut.action(key: "t", modifiers: .command) == .newTerminal)
     #expect(WorkspaceShortcut.action(key: "T", modifiers: [.command, .shift]) == .reopenLatest)
     #expect(WorkspaceShortcut.action(key: "t", modifiers: .control) == nil)

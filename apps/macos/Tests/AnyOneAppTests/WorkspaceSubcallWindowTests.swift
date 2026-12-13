@@ -7,6 +7,18 @@ import Testing
 
 @MainActor
 struct WorkspaceSubcallWindowTests {
+  @Test func turnCompletionAndProcessExitHaveSeparateLabels() {
+    let done = WorkspaceSubcallTimeline(id: 1, subscription: 1, status: .complete)
+    let ongoing = SubcallTimelineView(timeline: done, hasLog: true, processRunning: true)
+    let exited = SubcallTimelineView(timeline: done, hasLog: true, processRunning: false)
+    #expect(ongoing.statusText == "本轮已结束，进程仍在运行")
+    #expect(exited.statusText == "本轮已结束")
+    let unbound = WorkspaceSubcallTimeline(id: 2, subscription: 4, status: .conflict)
+    #expect(
+      SubcallTimelineView(timeline: unbound, hasLog: false, processRunning: true).statusText
+        == unbound.status.label)
+  }
+
   @Test func codexTimelineAndLogReplaceEachOtherAndIgnoreOldSubscriptions() throws {
     _ = NSApplication.shared
     let (snapshot, call) = fixture(agent: "codex")

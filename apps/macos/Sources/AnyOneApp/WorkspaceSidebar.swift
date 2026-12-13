@@ -198,7 +198,7 @@ struct WorkspaceSidebar: View {
                 .contentShape(Rectangle())
               }
               .buttonStyle(SidebarRowStyle(radius: 10))
-              .help("定位下一个会话，优先显示等待输入的会话")
+              .help("前往活动会话（⇧⌘J），优先处理等待输入的会话")
               .accessibilityLabel(activity.label)
               .accessibilityHint("按会话顺序切换，优先显示等待输入的会话")
             }
@@ -611,7 +611,9 @@ struct WorkspaceSidebar: View {
     .accessibilityAddTraits(selected ? .isSelected : [])
     .contextMenu {
       Button("改名") { renameSession(row.id) }
-      Button("关闭") { closeSession(row.id) }
+      Divider()
+      Button(row.closeTitle ?? "关闭中") { closeSession(row.id) }
+        .disabled(row.closeTitle == nil)
     }
     .background {
       WorkspaceControlAnchor { view in

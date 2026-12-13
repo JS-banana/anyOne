@@ -3,6 +3,7 @@ import AppKit
 struct WorkspaceShortcut {
   enum Action: Equatable {
     case newSession, newTerminal, choosePreset
+    case activity
     case select(Int)
     case cycle(Int)
     case close, addProject, sidebar, changes, history, reopenLatest
@@ -20,6 +21,7 @@ struct WorkspaceShortcut {
     Self(action: .close, title: "关闭会话", key: "w"),
     Self(action: .history, title: "历史会话…", key: "y"),
     Self(action: .reopenLatest, title: "重新打开最近关闭的会话", key: "t", modifiers: [.command, .shift]),
+    Self(action: .activity, title: "前往活动会话", key: "j", modifiers: [.command, .shift]),
     Self(action: .cycle(1), title: "下一个会话", key: "]", modifiers: [.command, .shift]),
     Self(action: .cycle(-1), title: "上一个会话", key: "[", modifiers: [.command, .shift]),
   ]
@@ -125,6 +127,10 @@ extension MainWindow: NSMenuItemValidation {
       }
       if action == .newSession {
         menuItem.title = currentProject.map { "在「\($0.name)」新建会话" } ?? "新建会话"
+      } else if action == .close {
+        menuItem.title =
+          pickingProfile
+          ? "关闭启动面板" : selectedSession.flatMap(WorkspacePresentation.closeTitle) ?? "关闭会话"
       } else if action == .newTerminal {
         menuItem.title = currentProject.map { "在「\($0.name)」新建终端" } ?? "选择目录并新建终端…"
       }
@@ -155,6 +161,7 @@ extension MainWindow: NSMenuItemValidation {
     case .choosePreset: return currentProject != nil
     case .select(let number):
       return WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
+    case .activity: return nextActivity != nil
     case .cycle: return !visibleSessionIDs.isEmpty
     case .close:
       return selectedSession.map { WorkspacePresentation.canClose($0.lifecycle) } ?? false
@@ -180,6 +187,7 @@ extension MainWindow: NSMenuItemValidation {
       if let id = WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) {
         selectSession(id)
       }
+    case .activity: jumpToActivity()
     case .cycle(let offset):
       if let id = WorkspacePresentation.cycle(visibleSessionIDs, from: selection, by: offset) {
         selectSession(id)

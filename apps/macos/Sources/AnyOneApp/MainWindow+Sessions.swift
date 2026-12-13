@@ -25,21 +25,30 @@ extension MainWindow {
       }
     }
     if WorkspacePresentation.isLive(session) {
-      let alert = NSAlert()
-      alert.messageText = window.instance.title("关闭「\(WorkspacePresentation.title(session))」？")
-      alert.informativeText =
-        session.agentKind == "shell" ? "关闭后终端进程会结束。" : "关闭后 Agent 进程会结束。"
-      alert.alertStyle = .warning
-      let cancel = alert.addButton(withTitle: "取消")
-      cancel.keyEquivalent = "\r"
-      let confirm = alert.addButton(withTitle: "关闭")
-      confirm.hasDestructiveAction = true
+      let alert = Self.closeAlert(for: session, instance: window.instance)
       alert.beginSheetModal(for: window) { response in
         if response == .alertSecondButtonReturn { close() }
       }
     } else {
       close()
     }
+  }
+
+  static func closeAlert(for session: WorkspaceSnapshot.Session, instance: WorkspaceInstance)
+    -> NSAlert
+  {
+    let alert = NSAlert()
+    alert.messageText = instance.title("关闭「\(WorkspacePresentation.title(session))」？")
+    if session.agentKind == "shell" {
+      alert.informativeText = "终端和其中运行的任务将结束。以后从历史打开时，会在原目录启动新终端。"
+    } else {
+      let name = AgentAppearance.name(session.agentKind)
+      alert.informativeText = "\(name) 进程将结束，会话移入历史。按 ⌘Y 可查看历史会话。"
+    }
+    alert.alertStyle = .warning
+    alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+    alert.addButton(withTitle: "结束并关闭").hasDestructiveAction = true
+    return alert
   }
 
   func renameSession(_ id: UUID) {

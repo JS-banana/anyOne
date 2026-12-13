@@ -794,8 +794,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     return snapshotPNG()
   }
 
+  var nextActivity: UUID? {
+    terminal?.hasMarkedText() == true ? nil : sidebarState.content.activity.next
+  }
+
   func jumpToActivity() {
-    guard let target = sidebarState.content.activity.next,
+    guard let target = nextActivity,
       let session = snapshotValue?.sessions.first(where: { $0.id == target }),
       WorkspacePresentation.isLive(session), !session.displaced
     else { return }

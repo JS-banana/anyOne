@@ -171,9 +171,14 @@ struct WorkspaceWelcome: View {
         } else {
           Text("未找到").font(.system(size: 11)).foregroundStyle(.secondary)
         }
-        let ready = cli.found && (kind != "codex" || cli.nodeOK)
-        Image(systemName: ready ? "checkmark.circle.fill" : "exclamationmark.circle")
-          .foregroundStyle(ready ? Color(red: 0.46, green: 0.83, blue: 0.70) : .orange)
+        if !cli.found {
+          Image(systemName: "minus.circle").foregroundStyle(.secondary)
+        } else if kind == "codex" && !cli.nodeOK {
+          Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+        } else {
+          Image(systemName: "checkmark.circle.fill")
+            .foregroundStyle(Color(red: 0.46, green: 0.83, blue: 0.70))
+        }
       } else {
         Text(summary).font(.system(size: 11)).foregroundStyle(.secondary)
       }

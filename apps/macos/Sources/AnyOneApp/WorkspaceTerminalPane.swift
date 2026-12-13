@@ -4,7 +4,7 @@ import AppKit
 final class WorkspaceTerminalPane: NSView {
   private let content = NSView()
   private let message = NSTextField(wrappingLabelWithString: "")
-  private let close = NSButton(title: "关闭", target: nil, action: nil)
+  private let close = NSButton(title: "移入历史", target: nil, action: nil)
   private let recover = NSButton(title: "恢复", target: nil, action: nil)
   private let banner = NSStackView()
   private var currentNotice: WorkspacePresentation.Banner?
@@ -24,6 +24,7 @@ final class WorkspaceTerminalPane: NSView {
     message.lineBreakMode = .byTruncatingTail
     message.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     close.bezelStyle = .rounded
+    close.toolTip = "移入历史后，按 ⌘Y 可重新打开"
     close.controlSize = .small
     recover.bezelStyle = .rounded
     recover.controlSize = .small

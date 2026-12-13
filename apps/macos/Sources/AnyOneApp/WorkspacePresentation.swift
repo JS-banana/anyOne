@@ -59,6 +59,11 @@ enum WorkspacePresentation {
 
   static func canClose(_ lifecycle: UInt32) -> Bool { lifecycle != AnyoneClosing.rawValue }
 
+  static func closeTitle(_ session: WorkspaceSnapshot.Session) -> String? {
+    guard canClose(session.lifecycle) else { return nil }
+    return isLive(session) ? "关闭会话…" : "移入历史"
+  }
+
   static func isExited(_ session: WorkspaceSnapshot.Session) -> Bool {
     session.lifecycle == AnyoneExited.rawValue
       || (session.lifecycle == AnyoneError.rawValue
@@ -128,7 +133,11 @@ enum WorkspacePresentation {
     if let title = session.title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       return title
     }
-    return session.agentKind == "shell" ? "终端" : "新会话"
+    let name = AgentAppearance.name(session.agentKind)
+    guard session.agentKind != "shell" else { return name }
+    let time = Calendar.current.dateComponents([.hour, .minute], from: session.createdAt)
+    guard let hour = time.hour, let minute = time.minute else { return name }
+    return name + String(format: " · %02d:%02d", hour, minute)
   }
 
   static func relativeTime(since date: Date, now: Date) -> String {
@@ -306,6 +315,7 @@ struct WorkspaceSidebarContent: Equatable {
     let title: String
     let agent: String
     let status: WorkspaceSessionStatus
+    let closeTitle: String?
     let unread: Bool
     let model: String?
     let lastActive: Date
@@ -403,7 +413,8 @@ struct WorkspaceSidebarContent: Equatable {
           }
           return Row(
             id: session.id, title: WorkspacePresentation.title(session), agent: session.agentKind,
-            status: status, unread: session.unread,
+            status: status, closeTitle: WorkspacePresentation.closeTitle(session),
+            unread: session.unread,
             model: session.usage.observedModel ?? session.model,
             lastActive: session.lastActiveAt,
             subcalls: calls,
