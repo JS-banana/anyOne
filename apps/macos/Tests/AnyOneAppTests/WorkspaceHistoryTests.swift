@@ -84,6 +84,7 @@ struct WorkspaceHistoryTests {
     _ = NSApplication.shared
     let state = WorkspaceHistoryState()
     let content = WorkspaceHistoryContent(state: state)
+    #expect(content.layer?.backgroundColor?.alpha == 1)
     let window = NSWindow(
       contentRect: content.frame, styleMask: .titled, backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false

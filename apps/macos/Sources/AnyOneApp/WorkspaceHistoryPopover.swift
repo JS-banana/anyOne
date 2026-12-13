@@ -253,7 +253,7 @@ private struct WorkspaceHistoryView: View {
       .background(selected ? Color.accentColor.opacity(0.22) : .clear, in: .rect(cornerRadius: 6))
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(SidebarRowStyle(radius: 6))
     .simultaneousGesture(TapGesture(count: 2).onEnded { state.open(item.id) })
     .accessibilityAddTraits(selected ? .isSelected : [])
     .accessibilityAction(named: "重新打开") { state.open(item.id) }
@@ -279,6 +279,7 @@ final class WorkspaceHistoryContent: NSView, NSSearchFieldDelegate {
   init(state: WorkspaceHistoryState) {
     self.state = state
     super.init(frame: NSRect(origin: .zero, size: Self.contentSize(for: state)))
+    SidebarAppearance.setListBackground(self)
     let placeholder = "搜索项目、标题、Agent 或模型"
     searchField.placeholderString = placeholder
     searchField.setAccessibilityLabel(placeholder)

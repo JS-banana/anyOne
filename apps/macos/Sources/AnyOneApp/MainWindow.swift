@@ -1144,8 +1144,6 @@ extension MainWindow {
     let state = WorkspaceHistoryState(now: now)
     state.receive(rows)
     let view = WorkspaceHistoryContent(state: state)
-    view.wantsLayer = true
-    view.layer?.backgroundColor = NSColor(srgbRed: 0.15, green: 0.16, blue: 0.20, alpha: 1).cgColor
     view.layer?.borderWidth = 1
     view.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
     view.layer?.cornerRadius = 10
@@ -1169,9 +1167,7 @@ extension MainWindow {
     else { return nil }
     let state = WorkspaceChangesState(project: project, name: name)
     state.receive(list, finished: true)
-    let view = NSHostingView(rootView: WorkspaceChangesView(state: state))
-    view.wantsLayer = true
-    view.layer?.backgroundColor = NSColor(srgbRed: 0.15, green: 0.16, blue: 0.20, alpha: 1).cgColor
+    let view = WorkspaceChangesHostingView(state: state)
     view.layer?.borderWidth = 1
     view.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
     view.layer?.cornerRadius = 10

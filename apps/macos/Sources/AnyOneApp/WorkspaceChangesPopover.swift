@@ -198,6 +198,11 @@ struct WorkspaceChangesView: View {
 
 @MainActor
 final class WorkspaceChangesHostingView: NSHostingView<WorkspaceChangesView> {
+  convenience init(state: WorkspaceChangesState) {
+    self.init(rootView: WorkspaceChangesView(state: state))
+    SidebarAppearance.setListBackground(self)
+  }
+
   override var acceptsFirstResponder: Bool { true }
 
   override func keyDown(with event: NSEvent) {
@@ -214,7 +219,7 @@ final class WorkspaceChangesPopover: NSObject, NSPopoverDelegate {
 
   init(project: Int64, name: String) {
     state = WorkspaceChangesState(project: project, name: name)
-    hosting = WorkspaceChangesHostingView(rootView: WorkspaceChangesView(state: state))
+    hosting = WorkspaceChangesHostingView(state: state)
     super.init()
     let controller = NSViewController()
     controller.view = hosting
