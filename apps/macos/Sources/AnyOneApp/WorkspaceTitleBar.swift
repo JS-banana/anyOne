@@ -283,22 +283,23 @@ private struct TitleRowLayout: Layout {
     // With no selection, use the space freed by the hidden metrics to
     // preserve both the project and the remaining balances at minimum width.
     let start = left + min(72, idealWidth(subviews[0])) + 10
-    let end = bounds.maxX - (balanceTrailing ?? 0)
-    let compactBalances = balanceTrailing != nil
-    let capacity = compactBalances ? end - start : bounds.width - 2 * sideReserve
+    let end = bounds.maxX - (balanceTrailing ?? sideReserve)
+    let capacity = balanceTrailing != nil ? end - start : bounds.width - 2 * sideReserve
     let centerWidth = min(idealWidth(center), max(0, capacity))
     let centered = bounds.midX - centerWidth / 2
-    let x = compactBalances ? min(end - centerWidth, max(start, centered)) : centered
+    let x = min(end - centerWidth, max(start, centered))
     center.place(
       at: CGPoint(x: x + centerWidth / 2, y: bounds.midY), anchor: .center,
       proposal: ProposedViewSize(width: centerWidth, height: bounds.height))
 
     let gap: CGFloat = 6
     let available = max(0, x - 8 - left)
-    let branchWidth =
-      compactBalances && available < 130 ? 0 : min(idealWidth(subviews[1]), 120, available * 0.55)
-    let nameWidth = min(
-      idealWidth(subviews[0]), max(0, available - branchWidth - (branchWidth > 0 ? gap : 0)))
+    // Never leave just the branch icon or a clipped first character.
+    let name = idealWidth(subviews[0])
+    let branch = idealWidth(subviews[1])
+    let spare = max(0, available - min(72, name) - gap)
+    let branchWidth = spare >= min(60, branch) ? min(branch, 120, spare) : 0
+    let nameWidth = min(name, max(0, available - branchWidth - (branchWidth > 0 ? gap : 0)))
     subviews[0].place(
       at: CGPoint(x: left, y: bounds.midY), anchor: .leading,
       proposal: ProposedViewSize(width: nameWidth, height: bounds.height))
