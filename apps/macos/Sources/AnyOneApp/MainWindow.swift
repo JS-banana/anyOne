@@ -849,7 +849,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func snapshotCompanionPNG() -> Data? {
     guard
       let session = snapshotValue?.sessions.first(where: {
-        WorkspaceSessionStatus($0.lifecycle).needsInput
+        WorkspaceSessionStatus($0.displayedStatus).needsInput
       })
     else { return nil }
     window.contentView?.layoutSubtreeIfNeeded()

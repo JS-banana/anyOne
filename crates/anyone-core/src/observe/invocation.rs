@@ -213,6 +213,7 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"-d"
             | b"--no-chrome"
             | b"--chrome"
+            | b"--restricted"
             | b"--no-session-persistence"
             | b"--strict-mcp-config"
             | b"--fork-session"
@@ -553,6 +554,101 @@ fn agy_print<'a>(mut args: &[&'a OsStr]) -> Option<AgyRun<'a>> {
         claims: resume.into_iter().collect(),
         prompt,
     })
+}
+
+// Only the actual foreground executable and a matching live protocol
+// report may authorize a temporary identity. Never use argv[0] alone.
+pub(super) fn interactive<'a>(args: &[&'a OsStr], executable: &Path) -> Option<Invocation<'a>> {
+    let (argv0, rest) = args.split_first()?;
+    let name = Path::new(argv0).file_name()?.to_str()?;
+    let program = executable.file_name()?.to_str()?;
+    let (agent, args) = match program {
+        "codex" | "agy" | "pi" | "claude" if name == program => (AgentKind::parse(program)?, rest),
+        _ if claude_version(executable) && (name == "claude" || name == program) => {
+            (AgentKind::Claude, rest)
+        }
+        "node" | "bun" if name == "pi" && rest.iter().all(|arg| arg.is_empty()) => {
+            (AgentKind::Pi, rest)
+        }
+        "node" | "bun" if name == program => {
+            let (script, params) = rest.split_first()?;
+            if Path::new(script).file_name()? != "pi" {
+                return None;
+            }
+            (AgentKind::Pi, params)
+        }
+        _ => return None,
+    };
+    let end = args.iter().position(|&a| a == "--").unwrap_or(args.len());
+    let args = &args[..end];
+    if has_one_shot_marker(agent, args) {
+        return None;
+    }
+    let mut tail = args;
+    let mut first = true;
+    while let Some((&arg, rest)) = tail.split_first() {
+        tail = rest;
+        let (name, inline) = split_option(arg);
+        if !name.starts_with(b"-") {
+            if first
+                && match agent {
+                    AgentKind::Codex => matches!(
+                        name,
+                        b"exec"
+                            | b"e"
+                            | b"app-server"
+                            | b"exec-server"
+                            | b"mcp"
+                            | b"mcp-server"
+                            | b"login"
+                            | b"logout"
+                            | b"review"
+                            | b"app"
+                            | b"cloud"
+                            | b"completion"
+                            | b"debug"
+                            | b"sandbox"
+                    ),
+                    AgentKind::Claude => matches!(
+                        name,
+                        b"mcp" | b"doctor" | b"auth" | b"plugin" | b"install" | b"update"
+                    ),
+                    AgentKind::Agy => matches!(
+                        name,
+                        b"models" | b"usage" | b"conversations" | b"help" | b"install"
+                    ),
+                    AgentKind::Pi => matches!(name, b"install" | b"remove" | b"update" | b"list"),
+                    AgentKind::Shell => true,
+                }
+            {
+                return None;
+            }
+            first = false;
+            continue;
+        }
+        if matches!(
+            name,
+            b"--help"
+                | b"-h"
+                | b"--version"
+                | b"--remote"
+                | b"--remote-agent"
+                | b"--remote-control"
+                | b"--print"
+                | b"--output-format"
+                | b"--input-format"
+                | b"--list-models"
+                | b"--export"
+        ) || (agent == AgentKind::Agy && name == b"--prompt")
+            || (agent == AgentKind::Pi && name == b"--mode")
+        {
+            return None;
+        }
+        if let Some(shape) = arity(agent, name) {
+            take_value(shape, inline, &mut tail);
+        }
+    }
+    Some(extract(agent, args))
 }
 
 // A process node can survive ambiguous flags. Reading a transcript requires

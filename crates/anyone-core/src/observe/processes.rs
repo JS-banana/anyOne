@@ -41,7 +41,7 @@ pub(crate) struct Image {
 }
 
 // XNU bsd/sys/proc_info_private.h, proc_uniqidentifierinfo (flavor 17).
-// This layout isn't exposed by libc. Failure only loses nested edges.
+// An unavailable identity prevents both nesting and foreground attribution.
 #[repr(C)]
 struct Identity {
     executable: [u8; 16],
@@ -113,6 +113,10 @@ impl Image {
             child = raw;
         }
         (Some(image), chain)
+    }
+
+    pub(super) fn capture(process: Fingerprint) -> Option<Self> {
+        Self::read(process).map(|p| p.0)
     }
 }
 

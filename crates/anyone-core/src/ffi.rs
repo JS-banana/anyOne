@@ -303,6 +303,10 @@ pub struct AnyoneWorkspaceSession {
     pub cost_usd: f64,
     /// Effort reported by the agent. NULL when unknown.
     pub observed_effort: AnyoneText,
+    /// Verified foreground identity in a shell, or NULL. Display only.
+    pub shell_agent: AnyoneText,
+    /// Valid only while shell_agent is present. lifecycle remains the shell's.
+    pub shell_status: AnyoneLifecycle,
 }
 
 #[repr(C)]

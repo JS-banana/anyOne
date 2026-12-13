@@ -121,8 +121,13 @@ pub struct Summary {
     pub(crate) replay_saw_idle: bool,
     pub(crate) status_changes: Vec<StatusChange>,
     pub(crate) seen_program_status: bool,
+    // Last live report per sender in this batch, independent of the
+    // managed session's deduplicated lifecycle transitions.
+    pub(crate) live_reports: Vec<(ProgramStatus, Instant)>,
     pub(crate) notifications: Vec<TerminalNotification>,
     pub title: String,
+    // The title changed in this batch, not just a repeat of the cached OSC value.
+    pub(crate) title_updated: bool,
     pub bells: u32,
     pub clipboard: Option<String>,
     pub exit: Option<Exit>,
@@ -173,6 +178,7 @@ pub(crate) enum RemoteEvent {
     AttachResult(u64, Result<u64, AttachFailure>),
     CloseUnknown(Uuid, u64),
     ReplayProgress(u64, Instant),
+    InputSubmitted(u64),
     ActivityDelivered(Instant),
 }
 

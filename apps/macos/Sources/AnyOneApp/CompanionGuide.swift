@@ -16,19 +16,21 @@ struct CompanionCue: Equatable {
     var finished: Self?
     var waiting = false
     for session in snapshot.sessions where !session.displaced && session.coreID != nil {
-      let status = WorkspaceSessionStatus(session.lifecycle)
+      let status = WorkspaceSessionStatus(session.displayedStatus)
       waiting = waiting || status.needsInput
       guard let old = prior[session.id], old.coreID == session.coreID, !old.displaced else {
         continue
       }
-      if status.needsInput && !WorkspaceSessionStatus(old.lifecycle).needsInput {
+      if status.needsInput && !WorkspaceSessionStatus(old.displayedStatus).needsInput {
         return Self(id: session.id, project: session.projectID, mood: .waiting)
       }
       // A complete turn can fit between two published snapshots.
-      if finished == nil, session.lifecycle == AnyoneReady.rawValue, session.unread,
+      if finished == nil, session.agentKind != "shell",
+        session.displayedStatus == AnyoneReady.rawValue,
+        session.unread,
         snapshot.focused != session.id,
-        old.lifecycle == AnyoneRunning.rawValue
-          || (old.lifecycle == AnyoneReady.rawValue && !old.unread)
+        old.displayedStatus == AnyoneRunning.rawValue
+          || (old.displayedStatus == AnyoneReady.rawValue && !old.unread)
       {
         finished = Self(id: session.id, project: session.projectID, mood: .finished)
       }
