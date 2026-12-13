@@ -674,6 +674,95 @@ while [ -e orphan.keep ]; do /bin/sleep .02; done
 }
 
 #[test]
+fn a_launcher_that_execs_before_adoption_can_gain_children_only_for_its_verified_owner() {
+    let tmp = temp();
+    let dir = tmp.path();
+    native_codex(dir);
+    for path in ["bin", "leaf"] {
+        fs::create_dir(dir.join(path)).unwrap();
+    }
+    script(
+        dir,
+        "bin/codex",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > initial.pid
+until [ -e replace ]; do /bin/sleep .02; done
+exec ./codex exec middle
+"#,
+    );
+    script(dir, "leaf/codex", FAKE);
+    for path in ["orphan.keep", "child-mode"] {
+        fs::write(dir.join(path), b"").unwrap();
+    }
+    let owner = uuid();
+    let other = uuid();
+    let root = Group::shell(
+        dir,
+        &format!(
+            r#"
+export ANYONE_SESSION_ID={} CODEX_HOME=$PWD READY=leaf.pid KEEP=orphan.keep
+(./bin/codex exec middle & while [ ! -e orphan.pid ]; do /bin/sleep .02; done)
+while [ -e orphan.keep ]; do /bin/sleep .03; done
+"#,
+            model::uuid_text(&owner)
+        ),
+    );
+    let pid = ready(dir, "initial.pid");
+    let roots = HashMap::from([(owner, Some(root.root())), (other, None)]);
+    let mut observer = Observer::default();
+    let scan =
+        |observer: &mut Observer| observer.scan(&roots, Instant::now(), model::now().unwrap());
+    assert!(scan(&mut observer));
+    assert_eq!(observer.calls.len(), 1);
+    let id = observer.calls[0].id;
+    let old = observer.calls[0].tracking.image.unwrap();
+
+    fs::write(dir.join("replace"), b"").unwrap();
+    assert_eq!(ready(dir, "orphan.pid"), pid);
+    eventually(|| Process::read(pid).is_some_and(|p| p.parent == 1 && p.orphan_candidate));
+    assert!(!old.is_current());
+    fs::write(dir.join("start-child"), b"").unwrap();
+    let child = ready(dir, "leaf.pid");
+    let table = ProcessTable::read().unwrap();
+    let mut args = InvocationArgs::new().unwrap();
+    // Neither another live session's marker nor an unknown working directory
+    // can renew the old launcher's identity.
+    for claimed in [other, owner] {
+        observer.discover(
+            &table,
+            &roots,
+            |observed, source| {
+                let Some((uuid, mut candidate)) = args.read(observed, source)? else {
+                    return Ok(None);
+                };
+                if observed != pid {
+                    return Ok(Some((uuid, candidate)));
+                }
+                if claimed == owner {
+                    candidate.details.cwd = None;
+                }
+                Ok(Some((claimed, candidate)))
+            },
+            Instant::now(),
+            model::now().unwrap(),
+        );
+        assert_eq!(observer.calls.len(), 1);
+        assert!(observer.calls[0].tracking.image == Some(old));
+    }
+    for _ in 0..2 {
+        scan(&mut observer);
+        assert_eq!(observer.calls.len(), 2);
+        assert_eq!(observer.calls[0].id, id);
+        let leaf = &observer.calls[1];
+        assert_eq!(leaf.process.pid, child);
+        assert_eq!(leaf.session, owner);
+        assert_eq!(leaf.parent_id, Some(id));
+        assert!(matches!(leaf.rollout, rollout::Link::Unavailable));
+    }
+    fs::remove_file(dir.join("orphan.keep")).unwrap();
+}
+
+#[test]
 fn attributes_an_orphan_even_after_the_descendant_budget_is_exhausted() {
     let temp = temp();
     let dir = temp.path();

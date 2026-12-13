@@ -173,12 +173,19 @@ impl Call {
         else {
             return;
         };
-        if current.details.agent == self.details.agent
-            && current.details.cwd == self.details.cwd
-            && ancestor.is_current()
+        self.confirm_image(ancestor, &current.details);
+    }
+
+    fn confirm_image(&mut self, image: Image, details: &Details) -> bool {
+        if details.agent != self.details.agent
+            || details.cwd.is_none()
+            || details.cwd != self.details.cwd
+            || !image.is_current()
         {
-            self.tracking.image = Some(ancestor);
+            return false;
         }
+        self.tracking.image = Some(image);
+        true
     }
 
     fn log_source(&self, stream: SubcallStream) -> Option<LogSource<'_>> {
@@ -611,9 +618,33 @@ impl Observer {
                     continue;
                 }
                 if let Some(&(uuid, image)) = known.get(&child) {
-                    if roots.contains_key(&uuid) && image.is_some_and(Image::is_current) {
-                        stack.push((uuid, child, child, 0, true));
+                    if !roots.contains_key(&uuid) {
+                        continue;
                     }
+                    let Some(current) = Image::current(child) else {
+                        continue;
+                    };
+                    // A wrapper may exec just before adoption. Revalidate the
+                    // new image before walking it, even if it has no child yet.
+                    if image != Some(current) {
+                        if remaining == 0 {
+                            continue;
+                        }
+                        remaining -= 1;
+                        let Ok(Some((owner, candidate))) = read(pid, Source::Orphan(&sessions))
+                        else {
+                            continue;
+                        };
+                        if owner != uuid
+                            || !Process::read(pid).is_some_and(|p| {
+                                p.fingerprint == child && p.parent == 1 && p.same_user && !p.traced
+                            })
+                            || !self.confirm_adopted(current, &candidate.details)
+                        {
+                            continue;
+                        }
+                    }
+                    stack.push((uuid, child, child, 0, true));
                     continue;
                 }
                 if !process.orphan_candidate || remaining == 0 {
@@ -692,6 +723,22 @@ impl Observer {
         }
 
         changed
+    }
+
+    fn confirm_adopted(&mut self, image: Image, details: &Details) -> bool {
+        if let Some(extra) = self.extra.get_mut(&image.process) {
+            // No visible identity to preserve. The marker and the current
+            // invocation suffice for a process-only anchor, as for a new orphan.
+            if !image.is_current() {
+                return false;
+            }
+            extra.tracking.image = Some(image);
+            return true;
+        }
+        self.calls
+            .iter_mut()
+            .find(|c| c.process == image.process && c.ended.is_none())
+            .is_some_and(|c| c.confirm_image(image, details))
     }
 
     fn insert(

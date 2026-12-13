@@ -86,8 +86,12 @@ impl Image {
         ))
     }
 
+    pub fn current(process: Fingerprint) -> Option<Self> {
+        Self::read(process).map(|(image, _)| image)
+    }
+
     pub fn is_current(self) -> bool {
-        Self::read(self.process).is_some_and(|(current, _)| current == self)
+        Self::current(self.process) == Some(self)
     }
 
     pub fn lineage(process: Fingerprint, ancestors: &[Fingerprint]) -> (Option<Self>, Vec<Self>) {
