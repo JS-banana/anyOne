@@ -235,8 +235,15 @@ enum WorkspacePresentation {
     return sources.joined(separator: "；")
   }
 
-  static func subcallName(_ call: WorkspaceSnapshot.Subcall, includeEffort: Bool = true) -> String {
-    [call.agentKind, call.model, includeEffort ? call.effort : nil]
+  static func subcallName(
+    _ call: WorkspaceSnapshot.Subcall, includeEffort: Bool = true,
+    observedModel: String? = nil, observedEffort: String? = nil
+  ) -> String {
+    let model = observedModel ?? call.model
+    let effort = AgentAppearance.effortBadge(
+      kind: call.agentKind, model: model,
+      effort: includeEffort ? observedEffort ?? call.effort : nil)
+    return [call.agentKind, AgentAppearance.displayedModel(model, showing: effort), effort]
       .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
   }
 

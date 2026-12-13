@@ -365,6 +365,8 @@ pub struct AnyoneSubcallSnapshot {
     pub result_path: AnyoneText,
     pub warning: AnyoneSubcallWarning,
     pub warning_line: AnyoneText,
+    /// An independently verified native event log can be opened after exit.
+    pub event_log: bool,
 }
 
 /// Arrays and UTF-8 slices (NULL = absent; non-NULL with length zero = empty)

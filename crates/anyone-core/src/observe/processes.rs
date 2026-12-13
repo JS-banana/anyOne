@@ -6,6 +6,7 @@ use crate::agents::AgentKind;
 use anyoned::protocol::Uuid;
 use std::{
     collections::{HashMap, HashSet},
+    hash::{BuildHasher, RandomState},
     path::Path,
     sync::OnceLock,
 };
@@ -332,30 +333,41 @@ impl InvocationArgs {
             Some(path) => absolute(path),
             None => process_cwd.clone(),
         };
-        let rollout = parsed.codex_run.filter(|_| descendant).and_then(|run| {
-            let vars = strings
-                .map_while(|e| e.strip_suffix(&[0]).filter(|e| !e.is_empty()))
-                .filter_map(|entry| {
-                    let split = entry.iter().position(|&b| b == b'=')?;
-                    let key = &entry[..split];
-                    matches!(key, b"HOME" | b"CODEX_HOME").then(|| {
-                        (
-                            OsString::from_vec(key.to_vec()),
-                            OsString::from_vec(entry[split + 1..].to_vec()),
-                        )
+        let needs_data = parsed.codex_run.is_some()
+            || parsed.agy_run.as_ref().is_some_and(|r| r.prompt.is_some());
+        let directory = (descendant && needs_data)
+            .then(|| {
+                let vars = strings
+                    .map_while(|e| e.strip_suffix(&[0]).filter(|e| !e.is_empty()))
+                    .filter_map(|entry| {
+                        let split = entry.iter().position(|&b| b == b'=')?;
+                        let key = &entry[..split];
+                        matches!(key, b"HOME" | b"CODEX_HOME").then(|| {
+                            (
+                                OsString::from_vec(key.to_vec()),
+                                OsString::from_vec(entry[split + 1..].to_vec()),
+                            )
+                        })
                     })
-                })
-                .collect::<Vec<_>>();
-            let root =
-                crate::agents::data_directory(AgentKind::Codex, &vars, process_cwd.as_deref()?)?;
-            Some(RolloutHint {
+                    .collect::<Vec<_>>();
+                crate::agents::data_directory(parsed.agent, &vars, process_cwd.as_deref()?)
+            })
+            .flatten();
+        let rollout = parsed
+            .codex_run
+            .zip(directory.as_ref())
+            .map(|(run, root)| RolloutHint {
                 sessions: root.join("sessions"),
                 run,
-            })
+            });
+        let agy = parsed.agy_run.map(|run| AgyHint {
+            claims: run.claims,
+            source: directory.zip(run.prompt.map(RequestKey::new)),
         });
         Ok(Some((
             uuid,
             Candidate {
+                agy,
                 rollout,
                 details: Details {
                     agent: parsed.agent,
@@ -375,7 +387,26 @@ pub(crate) struct RolloutHint {
     pub run: CodexRun,
 }
 
+// Only a keyed fingerprint of the direct request crosses the argv parser.
+pub(crate) struct RequestKey(RandomState, u64);
+impl RequestKey {
+    pub(crate) fn new(text: &str) -> Self {
+        let key = RandomState::new();
+        let hash = key.hash_one(text);
+        Self(key, hash)
+    }
+    pub(crate) fn matches(&self, text: &str) -> bool {
+        self.0.hash_one(text) == self.1
+    }
+}
+
+pub(crate) struct AgyHint {
+    pub claims: Vec<Uuid>,
+    pub source: Option<(PathBuf, RequestKey)>,
+}
+
 pub(crate) struct Candidate {
+    pub agy: Option<AgyHint>,
     pub rollout: Option<RolloutHint>,
     pub details: Details,
     // Reuse the fd 1 observation made during rewritten-title discovery.
@@ -470,6 +501,85 @@ fn regular_output(vnode: &libc::vnode_info_path) -> Option<OutputFile> {
         inode: stat.vst_ino,
         len: stat.vst_size.try_into().ok()?,
     })
+}
+
+pub(crate) struct AgyHandles {
+    pub databases: Vec<(Uuid, OutputFile)>,
+    pub written: u64,
+}
+
+/// Inspect the CLI's open handles, never the contents of the database.
+/// Ignore sidecar files and read-only connections.
+pub(crate) fn agy_handles(
+    process: Fingerprint,
+    root: &Path,
+    output: &OutputFile,
+    deadline: std::time::Instant,
+) -> io::Result<AgyHandles> {
+    const READ_WRITE: u32 = 0x3; // XNU f_flags, FREAD | FWRITE
+    if !process.is_current()
+        || executable(process.pid)?
+            .as_deref()
+            .and_then(Path::file_name)
+            != Some(OsStr::new("agy"))
+    {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    // agy can dup its original stdout before routing fd 1 to a CLI log.
+    // Resolve only the exact original vnode, never guess the saved fd.
+    let mut written = None;
+    let mut duplicate = false;
+    let found = collect_vnodes(process.pid, Some(deadline), |fd, entry| {
+        if fd != 0 && fd != 2 && agy_output(entry, output) {
+            duplicate |= written.replace(entry.offset as u64).is_some();
+        }
+        if fd < 3 || entry.open_flags & READ_WRITE != READ_WRITE {
+            return None;
+        }
+        let file = regular_output(&entry.info)?;
+        if file.path.parent()? != root {
+            return None;
+        }
+        let id = file.path.file_name()?.as_bytes().strip_suffix(b".db")?;
+        Some((Uuid::new(id.try_into().ok()?)?, file))
+    })?
+    .ok_or(io::ErrorKind::NotFound)?;
+    if duplicate || !process.is_current() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(AgyHandles {
+        databases: found,
+        written: written.ok_or(io::ErrorKind::NotFound)?,
+    })
+}
+
+pub(crate) fn empty_agy_stdout(process: Fingerprint, file: &OutputFile) -> bool {
+    let Some(entry) = vnode_entry(process.pid, 1).ok().flatten() else {
+        return false;
+    };
+    entry.offset == 0
+        && agy_output(&entry, file)
+        && executable(process.pid)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.file_name() == Some(OsStr::new("agy")))
+        && process.is_current()
+}
+
+fn agy_output(entry: &VnodeFdInfoWithPath, file: &OutputFile) -> bool {
+    let Some(current) = regular_output(&entry.info) else {
+        return false;
+    };
+    const FWRITE: u32 = 2;
+    const FWASWRITTEN: u32 = 0x0001_0000;
+    const PROC_FP_SHARED: u32 = 1;
+    entry.open_flags & (FWRITE | libc::O_APPEND as u32) == FWRITE
+        && (entry.open_flags & FWASWRITTEN != 0) == (current.len > 0)
+        && u64::try_from(entry.offset).ok() == Some(current.len)
+        && entry.status & PROC_FP_SHARED == 0
+        && current.device == file.device
+        && current.inode == file.inode
+        && current.path == file.path
 }
 
 /// Use the kernel's vnode identity, not a second lookup of the path.

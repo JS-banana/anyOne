@@ -340,7 +340,8 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 - **Claude** 新建 3 次、续跑 2 次，5/5 有转录，98 次 fd 采样均未捕获。显式 ID 或原调用已有的 JSON 结果可提供候选，普通文本且无 ID 时只保留进程和可读日志。两家关闭持久化各测一次，仍有 ID，均无转录。
 - **展示正文前**，用进程指纹、打开的 fd 或可核实的厂商 ID 确认调用归属，核对数据目录内的普通文件及设备号和 inode，再绑定本次唯一回合。目录、时间或日志中的 ID 都不能单独定案。证据不足、竞争未决或文件替换时退回日志或进程状态。正文只在内存中按需读取，误绑一例即关闭对应路径。
 - **Codex 本轮时间线**只接受已核实后代的本地 `exec` 新建或显式 UUID 续跑。每轮最多探测 4 个调用，每个每秒至多一次，共 10 次。核对进程的 sessions 目录、唯一已写入的追加句柄（[XNU `FWASWRITTEN`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h)）和 rollout 首行。最近 256 KiB 必须能覆盖进程启动后的全部回合起点，且该进程写入位置结尾的另一条完整记录必须印证唯一的回合 ID。确认后固定文件、线程、回合与游标。未确认的孤儿、争用、关闭持久化等情况只显示原因及可用日志。真实 Claude 直接或经派活脚本调用 Codex，新建、续跑和工具共 5/5 运行中与晚开均核对一致。`--ephemeral` 无正文，同一 UUID 的第二个写者被 CLI 拒绝。证据在本机 `.tmp/coord/m5-b/`。
-- **详情**手动打开，Codex 默认显示时间线，其他调用只显示日志。一次只跟随一页，隐藏暂停，关闭释放。转录和主会话共用单轮 12ms、2 MiB、每文件 512 KiB 预算。仅本轮公开条目走独立回调，至多 200 条、每条 8 KiB、合计 128 KiB，命令、工具和最终回复按需展开。文件操作只列工具报告的路径，回合结束不代表进程退出。用户可按 [05 D-29](05-open-decisions.md) 在此目录新建空白会话。
+- **agy 本轮事件**限本地单次 `--output-format json` 新建或显式 ID 续跑。只认早期捕获的空 stdout，重定向后仍按原文件身份核对。用活进程的唯一会话数据库句柄、参数指纹和连续步骤确认本次输入，续跑先固定旧末尾。公开回复须与同一活进程写完的成功结果一致。退出复核后才展示，不读数据库内容。最多 4 路，每秒定位，绑定后每 150ms 看转录有无增长，60 秒或单份 128 KiB 截止。错过窗口、竞争或多轮只留日志。
+- **详情**手动打开，Codex 默认显示时间线，agy 经核实可在结束后查看本轮事件，其他调用保留日志。一次只跟随一页，隐藏暂停，关闭释放。转录和主会话共用单轮 12ms、2 MiB、每文件 512 KiB 预算。仅本轮公开条目走独立回调，至多 200 条、每条 8 KiB、合计 128 KiB，命令、工具和最终回复按需展开。文件操作只列工具报告的路径，回合结束不代表进程退出。用户可按 [05 D-29](05-open-decisions.md) 在此目录新建空白会话。
 - **嵌套并发实测**。pi 1.10.0 调用另一个 pi，再由后者在同目录并行启动两个 Codex 0.177.0。两个 PID 均挂到中间调用，运行中的任务和退出后重开看到的回复与各自结果逐一相符。见本机 `.tmp/coord/m5-c/nested01-*`。
 - **扫描基线**取自 release `state::subcalls::tests::scan_latency`。926 个进程、6 个会话根、3 个子调用，5 轮各 101 次，单次扫描耗时的 P50、P95 各轮中位数为 1.64ms、3.77ms，不含转录定位。原始统计见本机 `.tmp/coord/m5-0/{verified.json,scan_latency.log}`。
 
@@ -422,6 +423,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - **pi 1.9.0** 写入的 9 次均能沿 `parentId` 从回复回溯本轮输入。228 次采样未见转录 fd，启动后约 0.2 秒的采样只见进程标题 `pi`。另 2 次 `--no-session` 均无转录，其中 `--mode json` 仍在首条 `session` 事件给出 ID 和 cwd。
   - **agy 1.5.28** 的 7 次调用均在运行期间持有对应 `conversations/<id>.db`，首次观测为启动后 3.67～4.28 秒。4 次 JSON 结果与 1 次流式初始化中的 ID 均匹配。转录没有 cwd，续跑样本保留原前缀。按 `step_index` 核对 `USER_INPUT` 和 `PLANNER_RESPONSE`，7/7 匹配。输入只取 `USER_REQUEST`，排除同一条中的 `ADDITIONAL_METADATA`。
 - **2026-12-13 启动选项**。建议仅供快捷选择，不探测账号权限。Claude 2.1.345 用 [模型别名](https://code.claude.com/docs/en/model-config)。agy 1.5.30 的 Neon、Carbon、Hydrogen 使用[带档位的模型 ID](https://antigravity.google/docs/cli/headless/)。在设置或启动器中切档都只改该 ID，旧预设未编辑时照原样启动。pi 1.10.0 的 `--help` 和内置 openai-codex 目录仍有 `--thinking`、Sol 和 Astra。隔离复核见本机 `.tmp/coord/launch/`、`.tmp/coord/visual/agy-recheck.*`。
+- **2026-12-13 agy 1.5.30** 的 [JSON 结果](https://antigravity.google/docs/cli/headless/)由保留的原 stdout 输出。实测 fd 1 已改指内部日志，输出时会话数据库可能已关闭。首写前开始观察，`-p` 新建和 `--conversation` 续跑各一轮，任务和回复 2/2 吻合。续跑结果的用量为累计值，只取新增回复的输入和输出。实测 `-conversation`、`--r` 等写法也能通过参数解析，按显式 ID 排查并发冲突，不据此开放正文。见本机 `.tmp/coord/m5-d-agy/` 的 `agy-receipts-*.json` 和 `agy-alias-checked.log`。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。

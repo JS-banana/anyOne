@@ -171,6 +171,7 @@ fn subcall_snapshot(call: &state::SubcallSnapshot) -> AnyoneSubcallSnapshot {
     AnyoneSubcallSnapshot {
         id: call.id,
         parent_id: call.parent_id.unwrap_or_default(),
+        event_log: call.event_log,
         session: call.session.into(),
         pid: call.pid,
         agent_kind: AnyoneText::borrowed(call.agent_kind.as_str()),

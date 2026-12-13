@@ -88,6 +88,67 @@ struct WorkspaceSubcallWindowTests {
     #expect(pages.isHidden)
   }
 
+  @Test func agyOnlyOffersVerifiedEventsAndKeepsRawWarningsOnTheLogPage() throws {
+    _ = NSApplication.shared
+    var (_, pi) = fixture(agent: "pi")
+    pi.eventLog = true
+    #expect(!pi.hasTimeline)
+    let now = Date()
+    let call = WorkspaceSnapshot.Subcall(
+      id: 3, session: UUID(), pid: 32, agentKind: "agy", model: nil, effort: nil,
+      cwd: "/tmp", startedAt: now, endedAt: now, cpuNS: 0, stdinKind: 0, stdoutPath: "/tmp/log",
+      stderrPath: nil, resultPath: nil, warning: AnyoneSubcallWarningLog.rawValue,
+      warningLine: "usage limit – private", eventLog: true)
+    let drawer = WorkspaceSubcallDrawer(call: call, now: now)
+    drawer.select(.stdout)
+    let details = try #require(drawer.subviews.compactMap { $0 as? NSStackView }.first)
+    let warning = try #require(
+      details.arrangedSubviews.compactMap { $0 as? NSTextField }.first {
+        $0.stringValue.contains("usage limit – private")
+      })
+    drawer.selectTimeline(subscription: 5)
+    #expect(!warning.stringValue.contains("private"))
+    #expect(warning.toolTip?.contains("private") == false)
+    drawer.select(.stdout)
+    #expect(warning.stringValue.contains("usage limit – private"))
+  }
+
+  @Test func anAttributedAgyLogAddsEventsWithoutSwitchingTheCurrentReader() throws {
+    _ = NSApplication.shared
+    var (snapshot, call) = fixture(agent: "agy", stdoutPath: "/tmp/output.json")
+    var subscriptions = 0
+    let main = MainWindow(
+      size: NSSize(width: 900, height: 600),
+      submitSubcallCommand: {
+        command, completed in
+        if case .followSubcallTimeline = command { subscriptions += 1 }
+        completed?(.success(.done))
+      })
+    defer { main.window.close() }
+    main.showSnapshot(snapshot, selected: call.session, collapsed: [], now: Date(), preview: nil)
+    main.openSubcall(call)
+    let drawer = try #require(main.subcallDrawer)
+    #expect(drawer.timeline == nil && subscriptions == 0)
+    let oldStream = drawer.stream
+    call.eventLog = true
+    snapshot.subcallsBySession[call.session] = [call]
+    main.updateWorkspace(snapshot)
+    #expect(drawer.stream == oldStream && subscriptions == 0)
+    drawer.onTimeline?()
+    #expect(subscriptions == 1 && drawer.timeline?.id == call.id)
+    call.eventLog = false
+    snapshot.subcallsBySession[call.session] = [call]
+    main.updateWorkspace(snapshot)
+    #expect(drawer.timeline?.status == .conflict && drawer.stream == nil)
+    drawer.receive(
+      .init(
+        id: call.id, subscription: try #require(drawer.timeline?.subscription),
+        status: .complete, items: [.init(id: 1, kind: .reply, text: "stale")]))
+    #expect(drawer.timeline?.items.isEmpty == true)
+    drawer.onStream?(oldStream)
+    #expect(drawer.stream == oldStream && drawer.timeline == nil)
+  }
+
   @Test func timelinePreviewMarksTruncationAndPreservesTheFullText() {
     let prefix = String(repeating: "甲", count: 95) + "👩🏽‍💻"
     let exact = WorkspaceSubcallTimeline.Entry(id: 1, kind: .task, text: prefix)

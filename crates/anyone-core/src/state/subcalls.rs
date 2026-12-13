@@ -48,6 +48,7 @@ pub struct SubcallSnapshot {
     pub stderr_path: Option<String>,
     pub result_path: Option<String>,
     pub warning: SubcallWarning,
+    pub event_log: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -102,6 +103,7 @@ struct Call {
     details: Details,
     tracking: Tracking,
     rollout: rollout::Link,
+    agy_log: Option<Box<timeline::AgyLog>>,
     ended: Option<(Instant, i64)>,
     stdin: StdinKind,
     stdout: Option<OutputFile>,
@@ -132,6 +134,7 @@ impl Call {
             details,
             tracking,
             rollout: rollout::Link::default(),
+            agy_log: None,
             ended: None,
             stdin: StdinKind::default(),
             stdout: None,
@@ -252,6 +255,17 @@ impl Call {
 
     fn finish(&mut self, now: Instant, wall_ms: i64) {
         self.ended = Some((now, wall_ms));
+        if let Some(log) = &mut self.agy_log {
+            log.finish(
+                now,
+                wall_ms,
+                self.tracking.confirmed()
+                    && self
+                        .process
+                        .liveness(crate::observe::start_time(self.process.pid))
+                        == Liveness::Ended,
+            );
+        }
         self.update_warning(false, true);
         self.cpu_window = VecDeque::new();
         self.logs = WarningLogs::default();
@@ -385,6 +399,10 @@ impl Call {
             stderr_path: path(SubcallStream::Stderr),
             result_path: path(SubcallStream::Result),
             warning: self.warning.clone(),
+            event_log: self
+                .agy_log
+                .as_deref()
+                .is_some_and(timeline::AgyLog::available),
         }
     }
 }
@@ -776,6 +794,7 @@ impl Observer {
         }
         self.next_id += 1;
         let Candidate {
+            agy,
             details,
             stdout,
             rollout,
@@ -804,6 +823,25 @@ impl Observer {
         }
         call.rollout = rollout::Link::new(rollout, now);
         call.sample(now, wall_ms, self.retention.idle, stdout);
+        if let Some(hint) = agy {
+            let slot = self
+                .calls
+                .iter()
+                .filter(|c| {
+                    c.agy_log
+                        .as_ref()
+                        .is_some_and(|log| log.deadline().is_some())
+                })
+                .count()
+                < 4;
+            call.agy_log = Some(Box::new(timeline::AgyLog::new(
+                hint,
+                call.stdout.as_ref(),
+                process,
+                now,
+                slot,
+            )));
+        }
         call.published_cpu.1 = call.cpu;
         self.calls.push(call);
         true
@@ -858,11 +896,17 @@ impl Observer {
             .or_else(|| self.timeline.as_ref()?.due)
     }
 
-    fn tick_details(&mut self, now: Instant, events: &Events, round: &mut transcripts::ReadRound) {
-        if !self.detail_hidden {
-            self.tick_follow(now, events);
-            self.tick_timeline(now, events, round);
+    fn tick_details(
+        &mut self,
+        now: Instant,
+        events: &Events,
+        round: &mut transcripts::ReadRound,
+    ) -> bool {
+        if self.detail_hidden {
+            return false;
         }
+        self.tick_follow(now, events);
+        self.tick_timeline(now, events, round)
     }
 
     fn tick_follow(&mut self, now: Instant, events: &Events) {
@@ -910,6 +954,22 @@ impl State {
         })
     }
 
+    fn owned_threads(&self) -> HashSet<Uuid> {
+        self.sessions
+            .iter()
+            .filter_map(|s| {
+                Uuid::new(
+                    s.row
+                        .vendor_session_id
+                        .as_deref()?
+                        .as_bytes()
+                        .try_into()
+                        .ok()?,
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn subcall_deadline(&self, now: Instant) -> Option<Instant> {
         self.subcalls
             .scan_deadline(self.agent_active(), now)
@@ -917,6 +977,7 @@ impl State {
             .chain(self.subcalls.expiry_deadline())
             .chain(self.subcalls.retry_deadline())
             .chain(self.subcalls.detail_deadline())
+            .chain(self.subcalls.agy_deadline())
             .min()
     }
 
@@ -954,20 +1015,13 @@ impl State {
                 })
                 .collect();
             self.push.pending |= self.subcalls.scan(&roots, now, wall_ms);
-            let owned = self
-                .sessions
-                .iter()
-                .filter_map(|s| {
-                    Uuid::new(
-                        s.row
-                            .vendor_session_id
-                            .as_deref()?
-                            .as_bytes()
-                            .try_into()
-                            .ok()?,
-                    )
-                })
-                .collect();
+            let owned = self.owned_threads();
+            self.push.pending |= self.subcalls.probe_agy(
+                now,
+                wall_ms,
+                &owned,
+                reads.get_or_insert_with(transcripts::ReadRound::new),
+            );
             self.subcalls.probe_turns(
                 now,
                 wall_ms,
@@ -981,7 +1035,17 @@ impl State {
                 process.liveness(crate::observe::start_time(process.pid))
             });
         }
-        self.subcalls.tick_details(
+        if self.subcalls.agy_deadline().is_some_and(|t| t <= now)
+            && let Ok(wall_ms) = model::now()
+        {
+            self.push.pending |= self.subcalls.probe_agy(
+                now,
+                wall_ms,
+                &self.owned_threads(),
+                reads.get_or_insert_with(transcripts::ReadRound::new),
+            );
+        }
+        self.push.pending |= self.subcalls.tick_details(
             now,
             &*self.events,
             reads.get_or_insert_with(transcripts::ReadRound::new),
@@ -989,12 +1053,14 @@ impl State {
     }
 
     pub(super) fn follow_timeline(&mut self, id: u64, subscription: u64) -> Result<(), Error> {
-        if !self
-            .subcalls
-            .calls
-            .iter()
-            .any(|call| call.id == id && call.details.agent == AgentKind::Codex)
-        {
+        if !self.subcalls.calls.iter().any(|call| {
+            call.id == id
+                && (call.details.agent == AgentKind::Codex
+                    || call
+                        .agy_log
+                        .as_deref()
+                        .is_some_and(timeline::AgyLog::available))
+        }) {
             return Err(Error::NotFound);
         }
         self.subcalls.following = None;

@@ -143,6 +143,35 @@ struct UISnapshot: Sendable {
     drawer.receive(
       WorkspaceSubcallTimeline(id: example.id, subscription: subscription, status: .conflict))
     guard let conflictPNG = mixed.snapshotPNG() else { throw Failure.window }
+    var agyExample = mixedExample
+    let agy = WorkspaceSnapshot.Subcall(
+      id: 5, session: mixedSession, pid: 4832, agentKind: "agy", model: "gemini-4-neon-high",
+      effort: "high",
+      cwd: "/projects/one-rust/worktrees/sidebar", startedAt: now.addingTimeInterval(-24),
+      endedAt: now.addingTimeInterval(-6), cpuNS: 257_000_000,
+      stdinKind: AnyoneSubcallStdinDevNull.rawValue,
+      stdoutPath: "/tmp/sidebar.json", stderrPath: nil, resultPath: nil,
+      warning: AnyoneSubcallNoWarning.rawValue, warningLine: nil, eventLog: true)
+    agyExample.subcallsBySession[mixedSession] = [agy]
+    mixed.showSnapshot(
+      agyExample, selected: mixedSession, collapsed: [3], now: now,
+      expandedSubcalls: [mixedSession],
+      preview: SnapshotTerminal(image: terminal))
+    mixed.openSubcall(agy)
+    guard let agyDrawer = mixed.subcallDrawer, let agyToken = agyDrawer.timeline?.subscription
+    else {
+      throw Failure.window
+    }
+    agyDrawer.receive(
+      WorkspaceSubcallTimeline(
+        id: agy.id, subscription: agyToken, status: .complete, model: "gemini-4-neon-high",
+        effort: "high",
+        tokens: 928,
+        items: [
+          .init(id: 1, kind: .task, text: "核对侧栏展开后键盘焦点的位置。"),
+          .init(id: 2, kind: .reply, text: "展开不改变焦点，相关用例全部通过。"),
+        ]))
+    guard let agyPNG = mixed.snapshotPNG() else { throw Failure.window }
     let changes = Self.exampleChanges
     let gitExample = Self.example(
       at: now,
@@ -212,6 +241,7 @@ struct UISnapshot: Sendable {
         try companionPNG.write(to: output(withSuffix: "companion"), options: .atomic)
         try timelinePNG.write(to: output(withSuffix: "subcall-timeline"), options: .atomic)
         try conflictPNG.write(to: output(withSuffix: "subcall-conflict"), options: .atomic)
+        try agyPNG.write(to: output(withSuffix: "subcall-agy"), options: .atomic)
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try quotas.write(to: output(withSuffix: "quotas"), options: .atomic)
