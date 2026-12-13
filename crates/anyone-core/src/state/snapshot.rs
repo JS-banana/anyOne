@@ -62,6 +62,7 @@ pub enum ProjectGitSnapshot {
 #[derive(Clone)]
 pub struct ProfileSnapshot {
     pub id: i64,
+    pub revision: u64,
     pub agent_kind: String,
     pub name: String,
     pub model: Option<String>,
@@ -153,6 +154,7 @@ impl State {
             .iter()
             .map(|p| ProfileSnapshot {
                 id: p.id,
+                revision: self.profiles_revision,
                 agent_kind: p.fields.agent_kind.clone(),
                 name: p.fields.name.clone(),
                 model: p.fields.launch.model.clone(),

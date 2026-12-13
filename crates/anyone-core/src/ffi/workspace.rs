@@ -243,6 +243,7 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         .iter()
         .map(|p| AnyoneProfileSnapshot {
             id: p.id,
+            revision: p.revision,
             agent_kind: AnyoneText::borrowed(&p.agent_kind),
             name: AnyoneText::borrowed(&p.name),
             model: optional(p.model.as_deref()),

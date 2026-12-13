@@ -20,6 +20,7 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     var extraArgs = ""
     var extraEnv = ""
     var sortOrder: Int64 = 0
+    var revision: UInt64 = 0
   }
 
   struct Session: Equatable, Sendable, Identifiable {
@@ -150,7 +151,7 @@ extension WorkspaceSnapshot {
         id: $0.id, agentKind: copy($0.agent_kind) ?? "", name: copy($0.name) ?? "",
         model: copy($0.model), effort: copy($0.effort), optionAsAlt: $0.option_as_alt,
         isDefault: $0.is_default, extraArgs: copy($0.extra_args) ?? "",
-        extraEnv: copy($0.extra_env) ?? "", sortOrder: $0.sort_order)
+        extraEnv: copy($0.extra_env) ?? "", sortOrder: $0.sort_order, revision: $0.revision)
     }
     sessions = UnsafeBufferPointer(start: snapshot.sessions, count: snapshot.session_count).map {
       Session(

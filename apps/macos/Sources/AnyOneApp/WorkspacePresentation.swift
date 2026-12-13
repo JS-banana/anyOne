@@ -346,15 +346,18 @@ struct WorkspaceSidebarContent: Equatable {
   struct Activity: Equatable {
     let waiting: [UUID]
     let working: [UUID]
+    let completed: [UUID]
     let selected: UUID?
 
     var next: UUID? {
-      let targets = waiting.isEmpty ? working : waiting
+      let targets = !waiting.isEmpty ? waiting : completed.isEmpty ? working : completed
       return WorkspacePresentation.cycle(targets, from: selected, by: 1)
     }
 
     var label: String {
-      waiting.isEmpty ? "\(working.count) 运行中" : "\(waiting.count) 待处理"
+      if !waiting.isEmpty { return "\(waiting.count) 待处理" }
+      if !completed.isEmpty { return "\(completed.count) 未读" }
+      return "\(working.count) 运行中"
     }
   }
 
@@ -378,6 +381,7 @@ struct WorkspaceSidebarContent: Equatable {
     let rows = Dictionary(grouping: snapshot?.sessions ?? [], by: \.projectID)
     var waiting: [UUID] = []
     var working: [UUID] = []
+    var completed: [UUID] = []
     let defaults = Set((snapshot?.profiles ?? []).filter(\.isDefault).map(\.id))
     groups = (snapshot?.projects ?? []).map { project in
       Group(
@@ -393,6 +397,9 @@ struct WorkspaceSidebarContent: Equatable {
             {
               working.append(session.id)
             }
+            if session.unread && session.lifecycle == AnyoneReady.rawValue {
+              completed.append(session.id)
+            }
           }
           return Row(
             id: session.id, title: WorkspacePresentation.title(session), agent: session.agentKind,
@@ -404,7 +411,8 @@ struct WorkspaceSidebarContent: Equatable {
             isDefault: session.profileID.map(defaults.contains) == true)
         })
     }
-    activity = Activity(waiting: waiting, working: working, selected: selected)
+    activity = Activity(
+      waiting: waiting, working: working, completed: completed, selected: selected)
   }
 
   var visibleSessions: [UUID] {

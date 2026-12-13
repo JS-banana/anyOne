@@ -6,6 +6,7 @@ import QuartzCore
 
 struct TerminalCursorGeometry: Equatable, Sendable {
   let cellFromTop: CGRect
+  let visible: Bool
   let foreground: UInt32
   let background: UInt32
   let metrics: CellMetrics
@@ -18,6 +19,7 @@ struct TerminalCursorGeometry: Equatable, Sendable {
     self.metrics = metrics
     self.scale = scale
     let cursor = frame.cursor
+    visible = cursor.visible
     let col = cursor.wide_tail && cursor.x > 0 ? cursor.x - 1 : cursor.x
     cellFromTop = CGRect(
       x: CGFloat(metrics.inset.x + Int(col) * metrics.width) / scale,

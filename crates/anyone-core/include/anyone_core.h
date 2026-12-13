@@ -509,6 +509,10 @@ typedef struct {
 
 typedef struct {
   int64_t id;
+  /**
+   * Workspace-local version of the preset list, for the session picker only.
+   */
+  uint64_t revision;
   AnyoneText agent_kind;
   AnyoneText name;
   AnyoneText model;
@@ -1206,6 +1210,22 @@ AnyoneStatus anyone_workspace_create_session(const AnyoneWorkspace *ws,
                                              uint64_t *request);
 
 /**
+ * Queues a session using the previewed preset plus one-time model and effort.
+ * Empty values request CLI defaults. This never edits the preset.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, writable request output and readable text ranges.
+ */
+AnyoneStatus anyone_workspace_create_picked_session(const AnyoneWorkspace *ws,
+                                                    int64_t project_id,
+                                                    AnyoneText cwd,
+                                                    int64_t profile_id,
+                                                    uint64_t revision,
+                                                    AnyoneText model,
+                                                    AnyoneText effort,
+                                                    uint64_t *request);
+
+/**
  * Queues a new session with the current default shell profile only.
  * Empty cwd uses the project's root. Without a default shell, reports
  * AnyoneMissingTerminalProfile unless the user explicitly requested a rebuild.
@@ -1505,6 +1525,12 @@ AnyoneStatus anyone_session_paste_paths_confirmed(const AnyoneRuntime *rt,
                                                   size_t count);
 
 /**
+ * One built-in agy model ID, borrowed for the lifetime of the process.
+ * Returns an empty string past the end of the list.
+ */
+AnyoneText anyone_profile_agy_variant(size_t index);
+
+/**
  * Pure synchronous validation. Valid input returns AnyoneOk. Field errors
  * return AnyoneInvalidArgument with details in the synchronous callback.
  *
@@ -1516,6 +1542,19 @@ AnyoneStatus anyone_profile_validate(AnyoneText kind,
                                      AnyoneProfileForm form,
                                      void (*callback)(void*, const AnyoneProfileValidation*),
                                      void *ctx);
+
+/**
+ * Validates the same one-off choice the workspace will apply to its copy.
+ *
+ * # Safety
+ * Same borrowing rules as anyone_profile_validate, including model and effort.
+ */
+AnyoneStatus anyone_profile_validate_pick(AnyoneText kind,
+                                          AnyoneProfileForm saved,
+                                          AnyoneText model,
+                                          AnyoneText effort,
+                                          void (*callback)(void*, const AnyoneProfileValidation*),
+                                          void *ctx);
 
 /**
  * Queues a new preset copied from the same kind's default, if present. Its
