@@ -921,6 +921,76 @@ extension PTYSessionTests {
     return false
   }
 
+  @Test @MainActor func subcallOfferRespectsMarkedTextSelectionAndInterveningInput() async throws {
+    _ = NSApplication.shared
+    let nativeWindow = VisibleKeyWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1080, height: 640),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: nativeWindow) {
+      controller, workspace, project, preset, cwd in
+      let (first, _) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(controller.terminal)
+      controller.selectSession(first)
+      view.updateSurface(
+        TerminalSurfaceSize(width: 780, height: 560, scale: 1), attached: true, showing: true)
+      let id = try await waitForBinding(first, view: view, workspace: workspace)
+      try await waitForTerminalModes(
+        try #require(workspace.terminalRuntime), readyText: [(id, project.name)])
+      try #require(nativeWindow.makeFirstResponder(view))
+      view.updateInputFocus()
+      try await until { !view.hasPendingInput && view.inputFocused }
+      let send = view.sendInput
+      view.sendInput = { _ in }
+      @MainActor func enter(_ flags: NSEvent.ModifierFlags, code: UInt16 = 36) throws {
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+          let key = try #require(
+            NSEvent.keyEvent(
+              with: type, location: .zero, modifierFlags: flags, timestamp: 1,
+              windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+              isARepeat: false, keyCode: code))
+          if type == .keyDown { view.handleKeyDown(key) { _ in } } else { view.keyUp(with: key) }
+        }
+      }
+      for flags in [NSEvent.ModifierFlags.option, .control, .shift] {
+        try enter(flags)
+        #expect(!view.acceptsAutomaticDetails)
+      }
+      try enter(.numericPad, code: 76)
+      #expect(view.acceptsAutomaticDetails)
+      try enter([])
+      #expect(view.acceptsAutomaticDetails)
+      view.sendInput = send
+      var offers: [String] = []
+      view.whenSafeToPresentDetails { offers.append("interrupted") }
+      view.noteInteraction()
+      view.whenSafeToPresentDetails { offers.append("typing") }
+      view.setMarkedText(
+        "zhong", selectedRange: .init(location: 5, length: 0), replacementRange: .init())
+      view.noteInteraction(submitted: true)
+      view.whenSafeToPresentDetails { offers.append("composing") }
+      #expect(view.hasMarkedText())
+      view.unmarkText()
+      view.whenSafeToPresentDetails { offers.append("idle") }
+      try await until { offers.contains("idle") }
+      #expect(offers == ["idle"])
+      view.selectAll(nil)
+      try await until { !view.hasPendingInput }
+      let input = try #require(view.inputSession)
+      let (ready, text) = await onUtility {
+        (input.atLiveEdgeWithoutSelection(), try? input.selectionSnapshot().get())
+      }
+      #expect(text?.contains(project.name) == true)
+      #expect(!ready)
+      view.noteInteraction(submitted: true)
+      view.whenSafeToPresentDetails { offers.append("selected") }
+      view.enqueueInput {}
+      try await until { !view.hasPendingInput }
+      #expect(offers == ["idle"])
+      #expect(nativeWindow.firstResponder === view)
+    }
+  }
+
   @Test @MainActor func escapeAndNumberedShortcutsFollowTheFocusedView() async throws {
     _ = NSApplication.shared
     let nativeWindow = VisibleKeyWorkspaceWindow(

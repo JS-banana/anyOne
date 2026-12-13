@@ -395,6 +395,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  func setSubcallPreferences(_ value: SubcallPreferences) {
+    sidebarPreferences.subcalls = value
+    updateSubcallObservation()
+  }
+
   func setSidebarPreferences(_ preferences: SidebarPreferences, persist: Bool) {
     sidebarPreferences = preferences
     savesSidebar = persist && window.instance == .standard
@@ -454,13 +459,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminal?.bind(to: nil)
     }
     updateWorkspacePresentation()
-    sidebarState.observeSubcalls(in: snapshot, after: previous)
     companion.update(
       snapshot: snapshot, previous: previous, window: window, sidebar: sidebarState,
       terminal: terminal, selected: selection,
       canPresent: window.isKeyWindow && isWindowVisible && !sidebar.isCollapsed
         && sidebarTarget == nil && launchPopover == nil && changesPopover == nil
         && historyPopover == nil && quotaPopover == nil)
+    if let call = sidebarState.observeSubcalls(in: snapshot, after: previous) {
+      offerSubcallDetails(call)
+    }
     if let history = historyPopover,
       previous?.historyRevision != snapshot.historyRevision
         || previous?.projects.map(\.name) != snapshot.projects.map(\.name)
@@ -528,14 +535,52 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  private func offerSubcallDetails(_ call: WorkspaceSnapshot.Subcall) {
+    guard sidebarPreferences.subcalls.autoOpen, subcallDrawer == nil,
+      let terminal, terminal.inputSession?.id == selectedSession?.coreID
+    else { return }
+    let reading = logFollowRevision
+    let selected = selectionRevision
+    terminal.whenSafeToPresentDetails { [weak self] in
+      guard let self, self.logFollowRevision == reading, self.selectionRevision == selected,
+        self.sidebarPreferences.subcalls.autoOpen, self.subcallDrawer == nil,
+        self.window.isKeyWindow, self.isWindowVisible, self.window.attachedSheet == nil,
+        !self.window.inLiveResize, self.snapshotValue?.appActive == true,
+        self.snapshotValue?.focused == call.session, self.selection == call.session,
+        let current = self.snapshotValue?.subcallsBySession[call.session]?.first(where: {
+          $0.id == call.id
+        }),
+        current.isRunning, current.hasAutomaticDetails, let terminal = self.terminal,
+        terminal.inputSession?.id == self.selectedSession?.coreID,
+        self.terminalPane.canShowAutomatically(cursor: terminal.cursor?.cellFromTop)
+      else { return }
+      self.presentSubcall(current, focus: false)
+    }
+  }
+
+  func revealNotification(_ target: WorkspaceNotificationTarget) {
+    guard let snapshot = snapshotValue,
+      let session = snapshot.sessions.first(where: { $0.id == target.session })
+    else { return }
+    let call = target.call(in: snapshot)
+    if target.isSubcall && call == nil { closeSubcallDrawer(restoreFocus: false) }
+    revealProject(session.projectID)
+    selectSession(session.id)
+    if let call { openSubcall(call) }
+  }
+
   func openSubcall(_ requested: WorkspaceSnapshot.Subcall) {
+    presentSubcall(requested, focus: true)
+  }
+
+  private func presentSubcall(_ requested: WorkspaceSnapshot.Subcall, focus: Bool) {
     guard
       let call = snapshotValue?.subcallsBySession[requested.session]?.first(where: {
         $0.id == requested.id
       })
     else { return }
     if subcallDrawer?.call.id == call.id {
-      subcallDrawer?.focus()
+      if focus { subcallDrawer?.focus() }
       return
     }
     let drawer = WorkspaceSubcallDrawer(
@@ -553,13 +598,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     subcallDrawer = drawer
     sidebarState.viewedSubcallID = call.id
     terminalPane.showDrawer(drawer)
-    if call.hasTimeline {
+    if focus ? call.hasTimeline : call.timelineCandidate {
       followSubcallTimeline()
     } else {
-      followSubcallLog(drawer.streams.first)
+      followSubcallLog(focus ? drawer.streams.first : call.automaticLog)
     }
     updateTimeRefresh()
-    drawer.focus()
+    if focus { drawer.focus() }
   }
 
   private func followSubcallTimeline() {
@@ -721,13 +766,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func updateSubcallObservation() {
-    guard NSApp?.isActive == true, window.isKeyWindow, isWindowVisible, !sidebar.isCollapsed,
-      let selected = selectedSession, !sidebarPreferences.collapsed.contains(selected.projectID)
+    guard NSApp?.isActive == true, window.isKeyWindow, isWindowVisible,
+      let selected = selectedSession
     else {
       sidebarState.watchSubcalls(of: nil)
       return
     }
-    sidebarState.watchSubcalls(of: selected)
+    let listed = !sidebar.isCollapsed && !sidebarPreferences.collapsed.contains(selected.projectID)
+    sidebarState.watchSubcalls(of: selected, listed: listed)
   }
 
   private func updateSidebar() {

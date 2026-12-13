@@ -187,6 +187,20 @@ fn subcall_snapshot(call: &state::SubcallSnapshot) -> AnyoneSubcallSnapshot {
         result_path: optional(call.result_path.as_deref()),
         warning,
         warning_line: optional(line),
+        timeline_candidate: call.timeline_candidate,
+        automatic_log: call
+            .automatic_log
+            .map_or(AnyoneSubcallStream::AnyoneSubcallNoStream, Into::into),
+    }
+}
+
+impl From<state::SubcallStream> for AnyoneSubcallStream {
+    fn from(stream: state::SubcallStream) -> Self {
+        match stream {
+            state::SubcallStream::Stdout => Self::AnyoneSubcallStdout,
+            state::SubcallStream::Stderr => Self::AnyoneSubcallStderr,
+            state::SubcallStream::Result => Self::AnyoneSubcallResult,
+        }
     }
 }
 
@@ -387,6 +401,7 @@ impl ForeignCallback {
             changes: ptr::null(),
             history: ptr::null(),
             subcall_timeline: ptr::null(),
+            notification_subcall_id: 0,
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -506,7 +521,8 @@ impl ForeignCallback {
             }
             state::Event::StoreRebuilt => event.kind = AnyoneWorkspaceStoreRebuilt,
             state::Event::DaemonDisconnected => event.kind = AnyoneWorkspaceDaemonDisconnected,
-            state::Event::Notification(uuid, notification) => {
+            state::Event::Notification(uuid, notification, subcall) => {
+                event.notification_subcall_id = subcall.unwrap_or_default();
                 event.kind = AnyoneWorkspaceNotification;
                 event.has_uuid = true;
                 event.uuid = uuid.into();
@@ -580,14 +596,9 @@ impl ForeignCallback {
                 return;
             }
             state::Event::SubcallLog(log) => {
-                let stream = match log.stream {
-                    state::SubcallStream::Stdout => AnyoneSubcallStream::AnyoneSubcallStdout,
-                    state::SubcallStream::Stderr => AnyoneSubcallStream::AnyoneSubcallStderr,
-                    state::SubcallStream::Result => AnyoneSubcallStream::AnyoneSubcallResult,
-                };
                 let log = AnyoneSubcallLog {
                     id: log.id,
-                    stream,
+                    stream: log.stream.into(),
                     reset: log.reset,
                     text: AnyoneText::borrowed(log.text),
                     stop_reason: match log.stop_reason {

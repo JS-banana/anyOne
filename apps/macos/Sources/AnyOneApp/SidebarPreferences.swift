@@ -1,7 +1,14 @@
 import Foundation
 
+struct SubcallPreferences: Equatable, Sendable {
+  var autoOpen = false
+  var alerts = false
+}
+
 struct SidebarPreferences: Sendable {
   private static let motionKey = "workspaceCompanionMotion"
+  private static let autoOpenKey = "workspaceSubcallAutoOpen"
+  private static let alertsKey = "workspaceSubcallAlerts"
   private static let widthKey = "workspaceSidebarWidth"
   private static let collapsedKey = "workspaceCollapsedProjects"
   private static let queue = DispatchQueue(label: "anyone.sidebar-preferences", qos: .utility)
@@ -9,6 +16,7 @@ struct SidebarPreferences: Sendable {
   var width: CGFloat = 300
   var companionMotion = true
   var collapsed: Set<Int64> = []
+  var subcalls = SubcallPreferences()
 
   static func load(for instance: WorkspaceInstance) -> Self {
     guard instance == .standard else { return Self() }
@@ -18,7 +26,17 @@ struct SidebarPreferences: Sendable {
     return Self(
       width: (240...420).contains(savedWidth) ? savedWidth : 300,
       companionMotion: defaults.object(forKey: motionKey) as? Bool ?? true,
-      collapsed: Set(ids.compactMap { Int64($0) }))
+      collapsed: Set(ids.compactMap { Int64($0) }),
+      subcalls: .init(
+        autoOpen: defaults.bool(forKey: autoOpenKey), alerts: defaults.bool(forKey: alertsKey)))
+  }
+
+  static func save(subcalls: SubcallPreferences, for instance: WorkspaceInstance) {
+    guard instance == .standard else { return }
+    queue.async {
+      UserDefaults.standard.set(subcalls.autoOpen, forKey: autoOpenKey)
+      UserDefaults.standard.set(subcalls.alerts, forKey: alertsKey)
+    }
   }
 
   static func save(companionMotion: Bool) {

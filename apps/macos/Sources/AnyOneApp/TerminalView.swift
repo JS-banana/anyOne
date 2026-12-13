@@ -69,6 +69,37 @@ final class TerminalView: NSView {
     label: "anyone.paste", qos: .utility, autoreleaseFrequency: .workItem)
   private var pendingInput = 0
   var hasPendingInput: Bool { pendingInput != 0 }
+  private var interactionRevision: UInt64 = 0
+  private var quietAfter: TimeInterval = 0
+
+  func noteInteraction(submitted: Bool = false) {
+    interactionRevision &+= 1
+    quietAfter = submitted ? 0 : ProcessInfo.processInfo.systemUptime + 1
+  }
+
+  var acceptsAutomaticDetails: Bool {
+    inputFocused && hasUsableWorkspaceBinding && !hasMarkedText() && !confirmingPaste
+      && !hasPendingInput && pressedKeys.isEmpty && queuedMousePresses.isEmpty
+      && NSEvent.pressedMouseButtons == 0 && window?.firstResponder === self
+      && !isHiddenOrHasHiddenAncestor && ProcessInfo.processInfo.systemUptime >= quietAfter
+  }
+
+  // Order the live-edge and selection query after queued input. A new key,
+  // gesture or binding between submission and delivery cancels this offer.
+  func whenSafeToPresentDetails(_ action: @escaping @MainActor @Sendable () -> Void) {
+    guard acceptsAutomaticDetails, let input = inputSession else { return }
+    let current = bindingRevision
+    let revision = interactionRevision
+    pasteQueue.async { [weak self] in
+      guard input.atLiveEdgeWithoutSelection() else { return }
+      DispatchQueue.main.async {
+        guard let self, self.bindingRevision == current, self.interactionRevision == revision,
+          self.inputSession?.id == input.id, self.acceptsAutomaticDetails
+        else { return }
+        action()
+      }
+    }
+  }
   var confirmingPaste = false
   var sendInput: (TerminalInputEvent) -> Void = { _ in }
   var preeditVisible: Bool { !preedit.isHidden }

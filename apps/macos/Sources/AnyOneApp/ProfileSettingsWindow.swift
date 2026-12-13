@@ -26,6 +26,15 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private let preview = NSTextField(wrappingLabelWithString: "")
   private let defaultButton = NSButton(title: "设为默认", target: nil, action: nil)
   private let removeButton = NSButton()
+  private let autoOpen = NSSwitch()
+  private let alertSwitch = NSSwitch()
+  var onSubcallsChanged: ((SubcallPreferences) -> Void)?
+  var subcallPreferences = SubcallPreferences() {
+    didSet {
+      autoOpen.state = subcallPreferences.autoOpen ? .on : .off
+      alertSwitch.state = subcallPreferences.alerts ? .on : .off
+    }
+  }
   private let empty = NSTextField(labelWithString: "点击“+”新建启动预设。")
   private let commandError = NSTextField(wrappingLabelWithString: "")
   private let form = NSStackView()
@@ -60,6 +69,8 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       return true
     }
     buildContent()
+    // Resolve the reduced list height before scrolling to the first preset.
+    window.contentView?.layoutSubtreeIfNeeded()
     window.center()
   }
 
@@ -329,6 +340,18 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     let listActions = NSStackView(views: [add, removeButton])
     listActions.spacing = 3
 
+    let subcallDivider = NSBox()
+    subcallDivider.boxType = .separator
+    let subcallTitle = Self.label("子调用", size: 11, weight: .semibold)
+    subcallTitle.textColor = .secondaryLabelColor
+    let detailsRow = switchRow(autoOpen, "自动显示详情", help: "前台会话出现新调用时，显示时间线或日志。输入、选取文本或回看历史时不打断。")
+    let alertsRow = switchRow(alertSwitch, "后台告警通知", help: "仅在应用位于后台时提醒，不附带任务或日志正文。")
+    let subcalls = vertical([subcallTitle, detailsRow, alertsRow], spacing: 7)
+    subcalls.setHuggingPriority(.required, for: .vertical)
+    for row in [detailsRow, alertsRow] {
+      row.widthAnchor.constraint(equalTo: subcalls.widthAnchor).isActive = true
+    }
+
     name.placeholderString = "预设名称"
     model.placeholderString = "选择或输入模型，留空沿用 CLI"
     effort.placeholderString = "默认档位"
@@ -454,7 +477,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     commandError.textColor = .systemRed
     commandError.isHidden = true
     let footer = Self.label(
-      "仅影响新建会话。已有会话和历史记录保留原来的启动参数。", size: 11)
+      "预设仅影响新建会话。已有会话和历史记录保留原来的启动参数。", size: 11)
     footer.textColor = .secondaryLabelColor
     let bottom = vertical([commandError, footer], spacing: 6)
     let separator = NSBox()
@@ -464,7 +487,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       view.translatesAutoresizingMaskIntoConstraints = false
       content.addSubview(view)
     }
-    for view in [listTitle, listScroll, listActions] {
+    for view in [listTitle, listScroll, listActions, subcallDivider, subcalls] {
       view.translatesAutoresizingMaskIntoConstraints = false
       listBackground.addSubview(view)
     }
@@ -480,7 +503,14 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       listScroll.trailingAnchor.constraint(equalTo: listBackground.trailingAnchor, constant: -8),
       listScroll.bottomAnchor.constraint(equalTo: listActions.topAnchor, constant: -5),
       listActions.leadingAnchor.constraint(equalTo: listTitle.leadingAnchor, constant: -3),
-      listActions.bottomAnchor.constraint(equalTo: listBackground.bottomAnchor, constant: -9),
+      listActions.bottomAnchor.constraint(equalTo: subcallDivider.topAnchor, constant: -9),
+      subcallDivider.leadingAnchor.constraint(equalTo: listTitle.leadingAnchor),
+      subcallDivider.trailingAnchor.constraint(equalTo: subcalls.trailingAnchor),
+      subcallDivider.heightAnchor.constraint(equalToConstant: 1),
+      subcalls.topAnchor.constraint(equalTo: subcallDivider.bottomAnchor, constant: 12),
+      subcalls.leadingAnchor.constraint(equalTo: listTitle.leadingAnchor),
+      subcalls.trailingAnchor.constraint(equalTo: listBackground.trailingAnchor, constant: -15),
+      subcalls.bottomAnchor.constraint(equalTo: listBackground.bottomAnchor, constant: -15),
       form.leadingAnchor.constraint(equalTo: listBackground.trailingAnchor, constant: 22),
       form.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -22),
       form.topAnchor.constraint(equalTo: content.topAnchor, constant: 17),
@@ -510,8 +540,29 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     ]
     let fields = candidates.filter { groups[$0.0]?.isHidden == false }.map(\.1)
     let loop: [NSView] =
-      [removeButton] + (defaultButton.isHidden ? [] : [defaultButton]) + fields + [table]
+      [removeButton, autoOpen, alertSwitch] + (defaultButton.isHidden ? [] : [defaultButton])
+      + fields + [table]
     for (from, to) in zip(loop, loop.dropFirst()) { from.nextKeyView = to }
+  }
+
+  private func switchRow(_ control: NSSwitch, _ title: String, help: String) -> NSStackView {
+    control.controlSize = .small
+    control.target = self
+    control.action = #selector(changeSubcalls)
+    control.setAccessibilityLabel("子调用" + title)
+    control.toolTip = help
+    let row = NSStackView()
+    row.alignment = .centerY
+    row.addView(Self.label(title, size: 12), in: .leading)
+    row.addView(control, in: .trailing)
+    row.toolTip = help
+    return row
+  }
+
+  @objc private func changeSubcalls() {
+    subcallPreferences = SubcallPreferences(
+      autoOpen: autoOpen.state == .on, alerts: alertSwitch.state == .on)
+    onSubcallsChanged?(subcallPreferences)
   }
 
   private func configureListButton(

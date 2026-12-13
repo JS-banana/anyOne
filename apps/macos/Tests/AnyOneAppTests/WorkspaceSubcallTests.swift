@@ -137,9 +137,11 @@ struct WorkspaceSubcallTests {
           cwd: "/work/tree", startedAt: Date(timeIntervalSince1970: 123.5), endedAt: nil,
           cpuNS: 715_000_000, stdinKind: AnyoneSubcallStdinPipeOpen.rawValue,
           stdoutPath: "/work/tree", stderrPath: "usage limit", resultPath: "sol",
-          warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit"))
+          warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit",
+          automaticLog: .stderr))
     #expect(snapshot.subcallsBySession[second]?.first?.endedAt == Date(timeIntervalSince1970: 125))
     #expect(snapshot.subcallsBySession[second]?.first?.resultPath == nil)
+    #expect(snapshot.subcallsBySession[second]?.first?.automaticLog == nil)
     #expect(snapshot.subcallsBySession[first]?.first?.parentID == nil)
     #expect(snapshot.subcallsBySession[first]?.last?.parentID == 11)
     #expect(snapshot.subcallsBySession[second]?.first?.eventLog == true)
@@ -178,12 +180,14 @@ struct WorkspaceSubcallTests {
       started_at_ms: 123_500, ended_at_ms: 0, cpu_ns: 715_000_000,
       stdin_kind: AnyoneSubcallStdinPipeOpen.rawValue,
       stdout_path: cwd, stderr_path: warning, result_path: model,
-      warning: AnyoneSubcallWarningLog.rawValue, warning_line: warning, event_log: false)
+      warning: AnyoneSubcallWarningLog.rawValue, warning_line: warning, event_log: false,
+      timeline_candidate: false, automatic_log: AnyoneSubcallStderr.rawValue)
     var ended = call
     ended.id = 12
     ended.session = secondSession.uuid
     ended.ended_at_ms = 125_000
     ended.result_path = AnyoneText()
+    ended.automatic_log = AnyoneSubcallNoStream.rawValue
     ended.event_log = true
     var third = call
     third.id = 13

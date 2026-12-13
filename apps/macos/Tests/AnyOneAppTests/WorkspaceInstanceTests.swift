@@ -29,6 +29,9 @@ struct WorkspaceInstanceTests {
     #expect(preferences.width == SidebarPreferences().width)
     #expect(preferences.collapsed.isEmpty)
     #expect(preferences.companionMotion)
+    #expect(preferences.subcalls == .init(autoOpen: false, alerts: false))
+    SidebarPreferences.save(subcalls: .init(autoOpen: true, alerts: true), for: instance)
+    #expect(SidebarPreferences.load(for: instance).subcalls == SubcallPreferences())
     #expect(WorkspaceNotifications(instance: instance) { _ in } == nil)
   }
 

@@ -344,6 +344,30 @@ fn formatter_joins_soft_wrap_and_copies_history_and_live_content() {
 }
 
 #[test]
+fn presenting_details_never_clears_a_selection_or_returns_to_the_live_edge() {
+    let mut t = Terminal::new(12, 2).unwrap();
+    t.write(b"A\r\nB\r\nC");
+    assert!(t.at_live_edge_without_selection());
+    assert!(t.select_all());
+    assert!(!t.at_live_edge_without_selection());
+    assert_eq!(t.selection_text().unwrap(), "A\nB\nC");
+    t.reset_input_view();
+    t.scroll(
+        Scroll {
+            lines: 1.0,
+            x_px: 0.0,
+            y_px: 0.0,
+            modifiers: 0,
+        },
+        true,
+    );
+    assert!(!t.at_live_edge_without_selection());
+    assert_eq!(t.screen_text().unwrap(), "A\nB");
+    t.reset_input_view();
+    assert!(t.at_live_edge_without_selection());
+}
+
+#[test]
 fn scroll_discards_fractions_on_reversal_and_at_both_viewport_edges() {
     let mut t = Terminal::new(8, 2).unwrap();
     t.write(b"A\r\nB\r\nC\r\nD\r\nE\r\nF");

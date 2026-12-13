@@ -42,6 +42,28 @@ struct ProfileSettingsTests {
     #expect(settings.value(for: .model) == "custom:model")
   }
 
+  @Test @MainActor func subcallSwitchesAreIndependentAndLoadingDoesNotWriteBack() throws {
+    _ = NSApplication.shared
+    let settings = ProfileSettingsWindow(instance: .isolated(42))
+    var changes: [SubcallPreferences] = []
+    settings.onSubcallsChanged = { changes.append($0) }
+    func switches(_ view: NSView) -> [NSSwitch] {
+      view.subviews.compactMap { $0 as? NSSwitch } + view.subviews.flatMap(switches)
+    }
+    let controls = switches(try #require(settings.window.contentView))
+    let automatic = try #require(controls.first { $0.accessibilityLabel() == "子调用自动显示详情" })
+    let alerts = try #require(controls.first { $0.accessibilityLabel() == "子调用后台告警通知" })
+    #expect(automatic.state == .off && alerts.state == .off)
+    settings.subcallPreferences = .init(autoOpen: true, alerts: false)
+    #expect(automatic.state == .on && changes.isEmpty)
+    alerts.state = .on
+    alerts.sendAction(alerts.action, to: alerts.target)
+    #expect(changes == [.init(autoOpen: true, alerts: true)])
+    automatic.state = .off
+    automatic.sendAction(automatic.action, to: automatic.target)
+    #expect(changes.last == .init(autoOpen: false, alerts: true))
+  }
+
   @Test @MainActor func validatesBeforeSavingAndDisplaysCoreErrorsInTheField() {
     _ = NSApplication.shared
     var submissions: [WorkspaceRuntime.Command] = []

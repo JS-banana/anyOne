@@ -349,6 +349,7 @@ struct UISnapshot: Sendable {
     error: Bool, args: String = "--no-daemon", instance: WorkspaceInstance = .standard
   ) throws -> Data {
     let settings = ProfileSettingsWindow(instance: instance)
+    if instance != .standard { settings.subcallPreferences.autoOpen = true }
     let presets = Self.presets(args: args)
     settings.receive(presets)
     settings.select(2)
