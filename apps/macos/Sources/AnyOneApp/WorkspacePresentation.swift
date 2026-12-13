@@ -157,24 +157,24 @@ enum WorkspacePresentation {
 
     func message(line: String?) -> String {
       switch self {
-      case .log: line ?? "日志出现错误"
-      case .waitingStdin: "疑似在等 stdin：管道没关，45 秒没有输出"
-      case .noFinalOutput: "结束但没有最终输出"
+      case .log: line ?? summaryReason
+      case .waitingStdin: "管道未关闭，45 秒无输出，可能在等输入"
+      case .noFinalOutput: summaryReason
       }
     }
 
     var shortReason: String {
       switch self {
       case .log: "日志告警"
-      case .waitingStdin: "疑似等 stdin"
+      case .waitingStdin: "可能在等输入"
       case .noFinalOutput: "无最终输出"
       }
     }
 
     var summaryReason: String {
       switch self {
-      case .log: "日志出现错误关键字"
-      case .waitingStdin: "疑似在等 stdin"
+      case .log: "日志含告警关键词"
+      case .waitingStdin: "可能在等待标准输入"
       case .noFinalOutput: "结束但没有最终输出"
       }
     }

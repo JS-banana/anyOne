@@ -389,7 +389,7 @@ struct WorkspaceSubcallWindowTests {
     #expect(row.callName(other) == "codex · PID 47")
     #expect(sidebar.groups[0].alerts == ["原会话 · codex · PID 47 · 运行中 · 日志告警"])
     let details = row.callDetails(other, now: Date()).joined()
-    #expect(details.contains("PID 47") && details.contains("日志出现错误关键字"))
+    #expect(details.contains("PID 47") && details.contains("日志含告警关键词"))
     #expect(!details.contains("PRIVATE"))
   }
 

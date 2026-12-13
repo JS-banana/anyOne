@@ -48,7 +48,7 @@ struct WorkspaceSubcallTests {
       warningLine: "usage limit")
     let mixed = WorkspacePresentation.subcallSummary([running, ended], extraRunning: 0, now: now)
     #expect(mixed?.text == "⚠ ↳ 1 个子调用运行中（codex · sol 4m）；已结束的 pi 有告警")
-    #expect(mixed?.accessibilityWarning == "告警：日志出现错误关键字；已结束的 pi 有告警")
+    #expect(mixed?.accessibilityWarning == "告警：日志含告警关键词；已结束的 pi 有告警")
   }
 
   @Test func summaryCountsUnlistedRunningWarningsOfTheHighestSeverity() {
@@ -59,7 +59,7 @@ struct WorkspaceSubcallTests {
     let many = WorkspacePresentation.subcallSummary(
       [codex, pi, log, waiting], extraRunning: 1, now: now)
     #expect(many?.text == "⚠ ↳ 5 个子调用运行中（codex · sol 4m，pi · sol 1m，…，等 1 个）；另有 1 个调用有告警")
-    #expect(many?.accessibilityWarning == "告警：日志出现错误关键字；另有 1 个调用有告警")
+    #expect(many?.accessibilityWarning == "告警：日志含告警关键词；另有 1 个调用有告警")
   }
 
   @Test func logWarningTakesPriorityOverYellowWarnings() {
@@ -70,18 +70,20 @@ struct WorkspaceSubcallTests {
     let yellow = WorkspacePresentation.subcallSummary(
       [noOutput, waiting], extraRunning: 0, now: now)
     #expect(yellow?.warning == .waitingStdin)
-    #expect(yellow?.accessibilityWarning == "告警：疑似在等 stdin")
+    #expect(yellow?.accessibilityWarning == "告警：可能在等待标准输入")
     #expect(yellow?.warning?.rgb == 0xf2cd77)
     #expect(WorkspacePresentation.subcallWarning(noOutput)?.rgb == 0xf2cd77)
     #expect(yellow?.text.hasPrefix("↳") == true)
     let red = WorkspacePresentation.subcallSummary(
       [noOutput, waiting, log], extraRunning: 0, now: now)
     #expect(red?.warning == .log)
-    #expect(red?.accessibilityWarning == "告警：日志出现错误关键字")
+    #expect(red?.accessibilityWarning == "告警：日志含告警关键词")
     #expect(red?.warning?.rgb == 0xf38b89)
     #expect(red?.text.hasPrefix("⚠") == true)
     #expect(red?.warning?.message(line: log.warningLine) == rawLine)
-    #expect(yellow?.warning?.message(line: nil) == "疑似在等 stdin：管道没关，45 秒没有输出")
+    #expect(red?.warning?.message(line: nil) == "日志含告警关键词")
+    #expect(yellow?.warning?.shortReason == "可能在等输入")
+    #expect(yellow?.warning?.message(line: nil) == "管道未关闭，45 秒无输出，可能在等输入")
   }
 
   @Test func durationClampsFutureStartsAndStopsAtEnd() {
