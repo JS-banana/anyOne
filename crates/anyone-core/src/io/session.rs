@@ -368,7 +368,11 @@ impl Session {
                 has_user_input: s.has_user_input,
             });
         }
-        if let Some(title) = effects.title {
+        // A tool can resend its last title just after clearing its status.
+        // A duplicate must neither relabel the shell nor erase a pending change.
+        if let Some(title) = effects.title
+            && title != s.title
+        {
             s.title = title;
             s.title_updated = true;
         }

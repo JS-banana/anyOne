@@ -49,10 +49,13 @@ int main(int argc, char** argv) {
         switch (input[0]) {
         case 'q': return 0;
         case 't':
-            printf("\033]2;temporary title\007\033]7501;state=done:app=%s\007",app);
+            printf("\033]0;temporary title\007\033]7501;state=done:app=%s\007",app);
             break;
         case 'c':
             printf("\033]7501;state=clear\007");
+            // pi 1.10 re-sends its previous OSC 0 just after clear.
+            usleep(5000);
+            printf("\033]0;temporary title\007");
             return 0;
         case 'm':
             printf("\033]7501;state=working:app=pi\007\033]7501;state=working:app=codex\007"
