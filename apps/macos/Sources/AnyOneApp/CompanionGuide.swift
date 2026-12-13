@@ -24,8 +24,11 @@ struct CompanionCue: Equatable {
       if status.needsInput && !WorkspaceSessionStatus(old.lifecycle).needsInput {
         return Self(id: session.id, project: session.projectID, mood: .waiting)
       }
-      if finished == nil, old.lifecycle == AnyoneRunning.rawValue,
-        session.lifecycle == AnyoneReady.rawValue, session.unread, snapshot.focused != session.id
+      // A complete turn can fit between two published snapshots.
+      if finished == nil, session.lifecycle == AnyoneReady.rawValue, session.unread,
+        snapshot.focused != session.id,
+        old.lifecycle == AnyoneRunning.rawValue
+          || (old.lifecycle == AnyoneReady.rawValue && !old.unread)
       {
         finished = Self(id: session.id, project: session.projectID, mood: .finished)
       }
@@ -80,18 +83,23 @@ final class CompanionGuide {
     present(cue, in: window, sidebar: sidebar, terminal: terminal, selected: selected)
   }
 
+  @discardableResult
   func present(
     _ cue: CompanionCue, in window: NSWindow, sidebar: SidebarState, terminal: TerminalView?,
     selected: UUID?, preview: Bool = false
-  ) {
+  ) -> Bool {
     guard let host = window.contentView, let dock = sidebar.companion, dock.window === window,
       !dock.isHiddenOrHasHiddenAncestor, !dock.visibleRect.isEmpty
-    else { return }
+    else { return false }
     let view = CompanionFlight(frame: host.bounds)
-    let anchor =
-      sidebar.content.groups.first { $0.id == cue.project }?.collapsed == true
-      ? sidebar.projectAnchors.object(forKey: NSNumber(value: cue.project))
-      : sidebar.sessionAnchors.object(forKey: cue.id as NSUUID)
+    let anchor: NSView?
+    if sidebar.content.groups.first(where: { $0.id == cue.project })?.collapsed == true {
+      // SwiftUI may still hold the previous row while the project is collapsing.
+      anchor =
+        cue.locateInput ? nil : sidebar.projectAnchors.object(forKey: NSNumber(value: cue.project))
+    } else {
+      anchor = sidebar.sessionAnchors.object(forKey: cue.id as NSUUID)
+    }
     let origin = view.convertFromHost(dock, in: host)
     let destination: CGPoint
     let bend: CGPoint
@@ -116,7 +124,7 @@ final class CompanionGuide {
       destination = CGPoint(x: 22, y: row.y + 3)
       bend = CGPoint(x: 20, y: origin.y + (row.y - origin.y) * 0.43)
     } else {
-      return
+      return false
     }
 
     cancel()
@@ -127,11 +135,12 @@ final class CompanionGuide {
     dock.away = true
     host.addSubview(view, positioned: .above, relativeTo: nil)
     view.show(cue.mood, origin: origin, via: bend, destination: destination, preview: preview)
-    guard !preview else { return }
+    guard !preview else { return true }
     dismiss = Task { @MainActor [weak self] in
       do { try await Task.sleep(for: .seconds(CompanionFigure.duration)) } catch { return }
       self?.cancel()
     }
+    return true
   }
 }
 

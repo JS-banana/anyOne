@@ -751,20 +751,24 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateSidebar()
   }
 
-  private func showCompanion() {
+  func showCompanion() {
     let animate =
       sidebarState.companionMotion && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    if let selected = selectedSession, animate, window.attachedSheet == nil,
-      subcallDrawer == nil, terminal?.hasMarkedText() == false
-    {
-      companion.present(
-        .init(id: selected.id, project: selected.projectID, mood: .resting, locateInput: true),
-        in: window, sidebar: sidebarState, terminal: terminal, selected: selected.id)
-    } else if sidebarState.content.activity.next != nil {
-      jumpToActivity()
-    } else if let selected = selectedSession {
+    if let selected = selectedSession {
+      // Locating this session must not redirect input to another one.
+      if animate, window.attachedSheet == nil, subcallDrawer == nil,
+        terminal?.hasMarkedText() == false,
+        companion.present(
+          .init(id: selected.id, project: selected.projectID, mood: .resting, locateInput: true),
+          in: window, sidebar: sidebarState, terminal: terminal, selected: selected.id)
+      {
+        return
+      }
+      companion.cancel()
       revealProject(selected.projectID)
       sidebarState.revealSelection()
+    } else if sidebarState.content.activity.next != nil {
+      jumpToActivity()
     } else if animate {
       sidebarState.companion?.figure.greet()
     } else {

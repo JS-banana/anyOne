@@ -51,6 +51,44 @@ struct CompanionTests {
     #expect(active.activity.next == b)
   }
 
+  @Test func manualLocationKeepsTheSelectedSessionEvenWhenAnotherNeedsInput() {
+    _ = NSApplication.shared
+    let main = MainWindow(size: NSSize(width: 800, height: 540), terminal: TerminalView(argv: []))
+    defer { main.window.close() }
+    let source = snapshot(
+      [row(a, AnyoneReady.rawValue), row(b, AnyoneWaitingPermission.rawValue, core: 20)],
+      focused: a)
+    main.showSnapshot(source, selected: a, collapsed: [1], now: Date(), preview: nil)
+    for enabled in [false, true] {
+      main.setSidebarPreferences(
+        .init(companionMotion: enabled, collapsed: [1]), persist: false)
+      let revision = main.selectionRevision
+      main.showCompanion()
+      #expect(main.selection == a)
+      #expect(main.selectionRevision == revision)
+      #expect(main.visibleSessionIDs.contains(a))
+    }
+    main.jumpToActivity()
+    #expect(main.selection == b)
+  }
+
+  @Test func aNewUnreadResultCanShareTheRailWithAnActiveChild() {
+    let prior = snapshot([row(a, AnyoneReady.rawValue)])
+    var parent = row(a, AnyoneReady.rawValue, unread: true)
+    parent.extraRunningSubcalls = 1
+    let result = snapshot([parent])
+    let activity = WorkspaceSidebarContent(snapshot: result).activity
+    #expect(activity.working == [a])
+    #expect(activity.completed == [a])
+    #expect(activity.label == "1 未读" && activity.next == a)
+    // A short turn can start and finish between two sidebar snapshots.
+    let cue = CompanionCue.next(in: result, after: prior)
+    #expect(cue?.id == a && cue?.mood == .finished)
+    #expect(CompanionCue.next(in: result, after: result) == nil)
+    #expect(CompanionCue.next(in: result, after: nil) == nil)
+    #expect(CompanionCue.next(in: snapshot([parent], focused: a), after: prior) == nil)
+  }
+
   @Test func aDifferentAttachmentOrDisplacedSessionCannotSendTheCompanion() {
     let old = snapshot([row(a, AnyoneRunning.rawValue)])
     for session in [

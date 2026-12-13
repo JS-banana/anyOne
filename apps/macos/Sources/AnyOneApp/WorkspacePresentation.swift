@@ -373,7 +373,8 @@ struct WorkspaceSidebarContent: Equatable {
               || calls.contains(where: \.isRunning)
             {
               working.append(session.id)
-            } else if session.unread && session.lifecycle == AnyoneReady.rawValue {
+            }
+            if session.unread && session.lifecycle == AnyoneReady.rawValue {
               completed.append(session.id)
             }
           }
