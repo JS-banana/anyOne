@@ -345,7 +345,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 - **嵌套并发实测**。pi 1.10.0 调用另一个 pi，再由后者在同目录并行启动两个 Codex 0.177.0。两个 PID 均挂到中间调用，运行中的任务和退出后重开看到的回复与各自结果逐一相符。见本机 `.tmp/coord/m5-c/nested01-*`。
 - **扫描基线**取自 release `state::subcalls::tests::scan_latency`。926 个进程、6 个会话根、3 个子调用，5 轮各 101 次，单次扫描耗时的 P50、P95 各轮中位数为 1.64ms、3.77ms，不含转录定位。原始统计见本机 `.tmp/coord/m5-0/{verified.json,scan_latency.log}`。
 
-**pi、agy 补测**（M5-d，详见 §9）。pi 改写进程标题后，常规扫描不能依赖 argv 里的会话 ID。agy 可从调用进程持有的会话数据库文件名取得候选 ID，不读数据库。两家都须再核对本轮归属，未核实前保留进程和日志。
+**pi、agy 补测**（M5-d，详见 §9）。pi 只显示进程和可读日志，保留原有告警。重定向的 JSON 不能证明本轮归属，不据此展示时间线。agy 可从调用进程持有的会话数据库文件名取得候选 ID，不读数据库，未核实前保留进程和日志。
 
 ---
 
@@ -418,6 +418,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - **claude 2.1.345** 在 `-p --restricted` 下，`--session-id`、`--resume` 和 JSON 输出的 `session_id` 与对应文件名一致。5 次均能沿 `parentUuid` 从回复回溯到本次 `user.uuid`，中间可能隔着附件记录。禁用持久化用 `--no-session-persistence`。交互模式的 `!` 本地命令及输出会写成无 `origin` 的 `user` 记录，以 `<bash-input>`、`<bash-stdout>` 或 `<bash-stderr>` 开头，提取首问时跳过。样本结构见本机 `.tmp/coord/m5-b/claude-bash-shape.json`。
   - **shell 前台探测**沿用 S2 PTY 宿主，运行 `zsh -f -i`。同一 TTY 上，后台 sleep 也读到前台 TPGID，管道中两个进程同时满足 PGID = TPGID。识别须核对会话根、设备、前台组、祖先和交互形态。以上两家交互 CLI 都取得前台组，退出后归还。Codex 直接报 `idle → working → done`（两轮，第二次输入时先回 `idle`），`/exit` 报 `clear`。Claude 先探测，收到应答后报 `working → done`，SIGHUP 时发 `clear`。两家的 `clear` 都不带 app。同一 shell 下分别跑 `exec` 和 `-p` 都取得前台组，均未发 7501。
 - **2026-12-12 订阅额度复核**。Codex 0.177.0 确有只上报 10080 分钟窗口的情况。agy 1.5.28 启动后可从 [statusLine](https://antigravity.google/docs/cli/statusline/) 收到 `gemini-5h`、`gemini-weekly`、`3p-5h` 和 `3p-weekly` 的 `remaining_fraction`，样本中第三方组缺 `reset_time`。[手动 /usage](https://antigravity.google/docs/cli/commands/usage/) 会联网。取证见本机 `.tmp/coord/quota/README.md`。
+- **2026-12-13 pi 1.10.0**。改写进程标题后，常规扫描不能依赖 argv 中的会话 ID。即使从空文件开始观察 `--mode json`，其他写入者独立打开同一文件也能在最终核对前等长替换回复。隔离反例误归属一次，按 §7.1 关闭此路径。证据见本机 `.tmp/coord/m5-d-pi/foreground.md`。
 - **2026-12-12 补测（M5-d）** 在隔离目录运行 `-p`，两家各含同目录四并发和同一文件三轮，配置哈希逐次一致。证据见本机 `.tmp/coord/m5-d-evidence/{pi,agy}-proof.json`。
   - **pi 1.9.0** 写入的 9 次均能沿 `parentId` 从回复回溯本轮输入。228 次采样未见转录 fd，启动后约 0.2 秒的采样只见进程标题 `pi`。另 2 次 `--no-session` 均无转录，其中 `--mode json` 仍在首条 `session` 事件给出 ID 和 cwd。
   - **agy 1.5.28** 的 7 次调用均在运行期间持有对应 `conversations/<id>.db`，首次观测为启动后 3.67～4.28 秒。4 次 JSON 结果与 1 次流式初始化中的 ID 均匹配。转录没有 cwd，续跑样本保留原前缀。按 `step_index` 核对 `USER_INPUT` 和 `PLANNER_RESPONSE`，7/7 匹配。输入只取 `USER_REQUEST`，排除同一条中的 `ADDITIONAL_METADATA`。
