@@ -65,6 +65,18 @@ pub struct AnyoneProfileValidation {
     pub error_count: usize,
 }
 
+/// One built-in agy model ID, borrowed for the lifetime of the process.
+/// Returns an empty string past the end of the list.
+#[unsafe(no_mangle)]
+pub extern "C" fn anyone_profile_agy_variant(index: usize) -> AnyoneText {
+    AnyoneText::borrowed(
+        profile::AGY_VARIANTS
+            .get(index)
+            .copied()
+            .unwrap_or_default(),
+    )
+}
+
 /// Pure synchronous validation. Valid input returns AnyoneOk. Field errors
 /// return AnyoneInvalidArgument with details in the synchronous callback.
 ///
@@ -75,6 +87,34 @@ pub struct AnyoneProfileValidation {
 pub unsafe extern "C" fn anyone_profile_validate(
     kind: AnyoneText,
     form: AnyoneProfileForm,
+    callback: Option<unsafe extern "C" fn(*mut c_void, *const AnyoneProfileValidation)>,
+    ctx: *mut c_void,
+) -> AnyoneStatus {
+    // SAFETY: caller lends text and callback until the synchronous return.
+    unsafe { validate_form(kind, form, None, callback, ctx) }
+}
+
+/// Validates the same one-off choice the workspace will apply to its copy.
+///
+/// # Safety
+/// Same borrowing rules as anyone_profile_validate, including model and effort.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_profile_validate_pick(
+    kind: AnyoneText,
+    saved: AnyoneProfileForm,
+    model: AnyoneText,
+    effort: AnyoneText,
+    callback: Option<unsafe extern "C" fn(*mut c_void, *const AnyoneProfileValidation)>,
+    ctx: *mut c_void,
+) -> AnyoneStatus {
+    // SAFETY: caller lends text and callback until the synchronous return.
+    unsafe { validate_form(kind, saved, Some((model, effort)), callback, ctx) }
+}
+
+unsafe fn validate_form(
+    kind: AnyoneText,
+    form: AnyoneProfileForm,
+    pick: Option<(AnyoneText, AnyoneText)>,
     callback: Option<unsafe extern "C" fn(*mut c_void, *const AnyoneProfileValidation)>,
     ctx: *mut c_void,
 ) -> AnyoneStatus {
@@ -122,10 +162,18 @@ pub unsafe extern "C" fn anyone_profile_validate(
             return AnyoneInvalidArgument;
         };
         let values = [name, model, effort, args, env, alt];
-        let (fields, errors) = profile::validate(
+        let (mut fields, mut errors) = profile::validate(
             kind,
             std::array::from_fn(|i| (EDITABLE_FIELDS[i].1, values[i])),
         );
+        if let Some((model, effort)) = pick {
+            let (Ok(model), Ok(effort)) = (read(model), read(effort)) else {
+                return AnyoneInvalidArgument;
+            };
+            if let Err(error) = profile::apply_pick(kind, &mut fields, model, effort) {
+                errors.push(error);
+            }
+        }
         let launch = &fields.launch;
         let args = profile::args_text(launch).unwrap_or_default();
         let env = profile::env_text(launch).unwrap_or_default();

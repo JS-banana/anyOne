@@ -7,11 +7,6 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   typealias Field = LaunchProfileForm.Field
   typealias Submit = (WorkspaceRuntime.Command, WorkspaceRuntime.Completion?) -> Void
 
-  private enum Row {
-    case group(String)
-    case profile(WorkspaceSnapshot.Profile)
-  }
-
   private struct EditKey: Hashable {
     let profile: Int64
     let field: Field
@@ -21,7 +16,9 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private let submit: Submit?
   private let table = NSTableView()
   private let name = NSTextField()
-  private let model = NSTextField()
+  private let model = NSComboBox()
+  private let agentImage = NSImageView()
+  private let agentName = NSTextField(labelWithString: "")
   private let effort = NSComboBox()
   private let args = NSTextField()
   private let env = ProfileEnvironmentTextView()
@@ -34,7 +31,6 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private let form = NSStackView()
   private var groups: [Field: NSStackView] = [:]
   private var errors: [Field: NSTextField] = [:]
-  private var rows: [Row] = []
   private var profiles: [WorkspaceSnapshot.Profile] = []
   private var selectingRow = false
   private var selection: WorkspaceSnapshot.Profile?
@@ -118,20 +114,15 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   }
 
   func receive(_ profiles: [WorkspaceSnapshot.Profile]) {
-    guard profiles != self.profiles else { return }
-    self.profiles = profiles
-    let ids = Set(profiles.map(\.id))
+    let ordered = WorkspaceSnapshot.Profile.ordered(profiles)
+    guard ordered != self.profiles else { return }
+    self.profiles = ordered
+    let ids = Set(ordered.map(\.id))
     saveErrors = saveErrors.filter { ids.contains($0.key.profile) }
-    rows = AgentAppearance.kinds.flatMap { kind -> [Row] in
-      let group = profiles.filter { $0.agentKind == kind }.sorted {
-        ($0.sortOrder, $0.id) < ($1.sortOrder, $1.id)
-      }
-      return group.isEmpty ? [] : [.group(kind)] + group.map(Row.profile)
-    }
     selectingRow = true
     table.reloadData()
     selectingRow = false
-    select(profiles.first { $0.id == selection?.id }?.id ?? profiles.first?.id)
+    select(ordered.first { $0.id == selection?.id }?.id ?? ordered.first?.id)
   }
 
   func select(_ id: Int64?, focusName: Bool = false) {
@@ -141,16 +132,14 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     defer { selectingRow = false }
     selectingRow = true
     selection = profile
-    if let index = rows.firstIndex(where: { row in
-      guard case .profile(let profile) = row else { return false }
-      return profile.id == id
-    }) {
+    if let index = profiles.firstIndex(where: { $0.id == id }) {
       table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
       if changed { table.scrollRowToVisible(index) }
     } else {
       table.deselectAll(nil)
     }
-    defaultButton.isEnabled = profile?.isDefault == false
+    defaultButton.isHidden =
+      profile?.isDefault != false || profile?.hasAlternatives(in: profiles) != true
     removeButton.isEnabled = profile != nil
     form.isHidden = profile == nil
     empty.isHidden = profile != nil
@@ -164,9 +153,24 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       for field in Field.allCases {
         groups[field]?.isHidden = isShell && [.model, .effort, .extraArgs].contains(field)
       }
-      effort.removeAllItems()
-      effort.addItems(withObjectValues: Self.efforts(for: profile.agentKind))
-      configureTabOrder()
+      agentImage.image = AgentAppearance.menuImage(profile.agentKind)
+      agentName.stringValue = AgentAppearance.name(profile.agentKind)
+    }
+    configureTabOrder()
+    // An immediate save must not reshuffle the menu under the pointer.
+    let suggestions = LaunchSuggestions(
+      kind: profile.agentKind, profiles: profiles.filter { $0.id != profile.id })
+    let family = LaunchSuggestions.family(kind: profile.agentKind, model: profile.model ?? "")
+    let level = family?.level(for: profile.model ?? "")
+    effort.placeholderString = level.map { "随模型 · \(LaunchSuggestions.effortTitle($0))" } ?? "默认档位"
+    for (box, values) in [
+      (model, suggestions.models), (effort, family?.levels ?? suggestions.efforts),
+    ] {
+      guard changed || box.currentEditor() == nil, box.objectValues as? [String] != values else {
+        continue
+      }
+      box.removeAllItems()
+      box.addItems(withObjectValues: values)
     }
     refreshFields(profile, changedSelection: changed)
     if focusName {
@@ -220,15 +224,15 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     }
     let reason = validation.errors[field] ?? validation.kindError
     draftErrors[field] = reason
-    setFieldError(reason ?? saveErrors[key], for: field)
+    setFieldError(reason, for: field)
     guard reason == nil else { return }
+    // Reverting to the stored value completes the edit without a save callback.
+    saveErrors.removeValue(forKey: key)
     let normalized = validation.normalized[field]
     setValue(normalized, for: field)
     guard submit != nil, (pendingEdits[key]?.value ?? saved[field]) != normalized else { return }
     let token = UUID()
     pendingEdits[key] = (token, normalized)
-    saveErrors.removeValue(forKey: key)
-    setFieldError(nil, for: field)
     submitPreset(.updateProfile(selection.id, field, normalized), title: field.title) {
       [weak self] result in
       guard let self, self.pendingEdits[key]?.token == token else { return }
@@ -238,6 +242,11 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
         if self.selection?.id == key.profile, self.draftErrors[field] == nil {
           self.setFieldError(error.message, for: field)
         }
+      } else if let current = self.selection, current.id == key.profile, current.agentKind == "agy",
+        field == .effort || field == .model
+      {
+        // The core can fold the effort into a concrete model ID atomically.
+        self.refreshFields(current)
       }
     }
   }
@@ -282,14 +291,6 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     }
   }
 
-  private static func efforts(for kind: String) -> [String] {
-    switch kind {
-    case "pi": ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-    case "codex": ["low", "medium", "high", "xhigh", "max", "ultra"]
-    default: ["low", "medium", "high", "xhigh", "max"]
-    }
-  }
-
   private func buildContent() {
     guard let content = window.contentView else { return }
     content.wantsLayer = true
@@ -309,9 +310,9 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     table.addTableColumn(column)
     table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
     table.headerView = nil
-    table.rowHeight = 24
-    table.intercellSpacing.height = 2
-    table.floatsGroupRows = false
+    table.rowHeight = 36
+    table.style = .plain
+    table.intercellSpacing.height = 3
     table.backgroundColor = .clear
     table.dataSource = self
     table.delegate = self
@@ -329,8 +330,10 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     listActions.spacing = 3
 
     name.placeholderString = "预设名称"
-    model.placeholderString = "留空使用 CLI 默认模型"
-    effort.placeholderString = "留空使用 CLI 默认档位"
+    model.placeholderString = "选择或输入模型，留空沿用 CLI"
+    effort.placeholderString = "默认档位"
+    model.numberOfVisibleItems = 8
+    effort.numberOfVisibleItems = 8
     args.placeholderString = "例如 --no-daemon"
     env.setAccessibilityLabel(Field.extraEnv.title)
     env.toolTip = "每行一个 KEY=VALUE，⌘↩ 提交"
@@ -340,9 +343,8 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     env.isAutomaticDashSubstitutionEnabled = false
     env.isAutomaticSpellingCorrectionEnabled = false
     env.isContinuousSpellCheckingEnabled = false
-    env.drawsBackground = true
-    env.backgroundColor = .textBackgroundColor
-    env.textContainerInset = NSSize(width: 3, height: 4)
+    env.drawsBackground = false
+    env.textContainerInset = NSSize(width: 6, height: 7)
     env.textContainer?.widthTracksTextView = true
     env.isVerticallyResizable = true
     env.autoresizingMask = [.width]
@@ -352,7 +354,14 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     }
     let envScroll = NSScrollView()
     envScroll.documentView = env
-    envScroll.borderType = .bezelBorder
+    envScroll.drawsBackground = true
+    envScroll.backgroundColor = NSColor(srgbRed: 0.195, green: 0.203, blue: 0.245, alpha: 1)
+    envScroll.borderType = .noBorder
+    envScroll.wantsLayer = true
+    envScroll.layer?.borderColor = NSColor.white.withAlphaComponent(0.09).cgColor
+    envScroll.layer?.borderWidth = 1
+    envScroll.layer?.cornerRadius = 7
+    envScroll.layer?.masksToBounds = true
     envScroll.hasVerticalScroller = true
     envScroll.heightAnchor.constraint(equalToConstant: 70).isActive = true
 
@@ -363,6 +372,10 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       control.usesSingleLineMode = true
       control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
+    for field in [name, args] {
+      field.bezelStyle = .roundedBezel
+      field.isBezeled = true
+    }
     args.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
     alt.addItems(withTitles: LaunchProfileForm.options.map { $0.0 })
     alt.target = self
@@ -370,29 +383,55 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     alt.setAccessibilityLabel(Field.optionAsAlt.title)
     defaultButton.target = self
     defaultButton.action = #selector(setDefault)
-    let options = NSStackView(views: [alt, NSView(), defaultButton])
-    options.distribution = .fill
-    options.spacing = 8
+    agentImage.imageScaling = .scaleProportionallyUpOrDown
+    agentImage.setAccessibilityElement(false)
+    agentImage.widthAnchor.constraint(equalToConstant: 22).isActive = true
+    agentImage.heightAnchor.constraint(equalToConstant: 22).isActive = true
+    agentName.font = .systemFont(ofSize: 17, weight: .semibold)
+    let header = NSStackView(views: [agentImage, agentName, NSView(), defaultButton])
+    header.distribution = .fill
+    header.spacing = 9
+    header.heightAnchor.constraint(greaterThanOrEqualToConstant: 27).isActive = true
 
+    let options = NSStackView(views: [alt, NSView()])
+    options.distribution = .fill
     form.orientation = .vertical
     form.alignment = .leading
-    form.spacing = 10
+    form.spacing = 16
+    form.addArrangedSubview(header)
+    header.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
+
+    let basic = panel(inset: 14)
+    let extra = panel(inset: 14)
     for (field, control) in [
-      (Field.name, name), (.model, model), (.effort, effort), (.extraArgs, args),
-      (.extraEnv, envScroll), (.optionAsAlt, options),
+      (Field.name, name), (.model, model), (.effort, effort), (.optionAsAlt, options),
+      (.extraArgs, args), (.extraEnv, envScroll),
     ] as [(Field, NSView)] {
+      let section = [.extraArgs, .extraEnv].contains(field) ? extra : basic
       let label = Self.label(field.title, size: 12, weight: .medium)
+      let caption = vertical([label], spacing: 0)
+      caption.edgeInsets = NSEdgeInsets(
+        top: field == .extraEnv ? 7 : 3, left: 0, bottom: 3, right: 0)
+      caption.widthAnchor.constraint(equalToConstant: 98).isActive = true
       let error = Self.errorLabel()
       if let textField = control as? NSTextField {
         textField.setAccessibilityLabel(field.title)
         textField.cell?.isScrollable = true
       }
-      let group = vertical([label, control, error], spacing: 4)
-      control.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
-      error.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
+      let column = vertical([control, error], spacing: 4)
+      column.setContentHuggingPriority(.defaultLow, for: .horizontal)
+      control.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+      error.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
       error.isHidden = true
-      form.addArrangedSubview(group)
-      group.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
+      let group = NSStackView(views: [caption, column])
+      group.alignment = .top
+      group.distribution = .fill
+      group.spacing = 8
+      section.addArrangedSubview(group)
+      let inset = section.edgeInsets
+      group.widthAnchor.constraint(
+        equalTo: section.widthAnchor, constant: -inset.left - inset.right
+      ).isActive = true
       groups[field] = group
       errors[field] = error
     }
@@ -403,8 +442,9 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     preview.maximumNumberOfLines = 3
     preview.cell?.truncatesLastVisibleLine = true
     preview.setAccessibilityLabel("将运行")
-    let previewGroup = vertical(
-      [Self.label("将运行", size: 12, weight: .medium), preview], spacing: 4)
+    let caption = Self.label("将运行", size: 11, weight: .medium)
+    caption.textColor = .secondaryLabelColor
+    let previewGroup = vertical([caption, preview], spacing: 7)
     form.addArrangedSubview(previewGroup)
     previewGroup.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
     preview.widthAnchor.constraint(equalTo: previewGroup.widthAnchor).isActive = true
@@ -414,7 +454,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     commandError.textColor = .systemRed
     commandError.isHidden = true
     let footer = Self.label(
-      "修改只影响之后新建的会话，已有会话（包括休眠后恢复）沿用创建时的参数。", size: 11)
+      "仅影响新建会话。已有会话和历史记录保留原来的启动参数。", size: 11)
     footer.textColor = .secondaryLabelColor
     let bottom = vertical([commandError, footer], spacing: 6)
     let separator = NSBox()
@@ -465,11 +505,12 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
 
   private func configureTabOrder() {
     let candidates: [(Field, NSView)] = [
-      (.name, name), (.model, model), (.effort, effort), (.extraArgs, args), (.extraEnv, env),
-      (.optionAsAlt, alt),
+      (.name, name), (.model, model), (.effort, effort), (.optionAsAlt, alt),
+      (.extraArgs, args), (.extraEnv, env),
     ]
     let fields = candidates.filter { groups[$0.0]?.isHidden == false }.map(\.1)
-    let loop: [NSView] = [removeButton] + fields + [defaultButton, table]
+    let loop: [NSView] =
+      [removeButton] + (defaultButton.isHidden ? [] : [defaultButton]) + fields + [table]
     for (from, to) in zip(loop, loop.dropFirst()) { from.nextKeyView = to }
   }
 
@@ -510,16 +551,20 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     return stack
   }
 
-  func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
-
-  func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool {
-    if case .group = rows[row] { return true }
-    return false
+  private func panel(inset: CGFloat) -> NSStackView {
+    let panel = vertical([], spacing: 13)
+    panel.edgeInsets = NSEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
+    panel.wantsLayer = true
+    panel.layer?.cornerRadius = 11
+    panel.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.04).cgColor
+    panel.layer?.borderWidth = 1
+    panel.layer?.borderColor = NSColor.white.withAlphaComponent(0.06).cgColor
+    form.addArrangedSubview(panel)
+    panel.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
+    return panel
   }
 
-  func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
-    !self.tableView(tableView, isGroupRow: row)
-  }
+  func numberOfRows(in tableView: NSTableView) -> Int { profiles.count }
 
   func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
     PresetTableRow()
@@ -528,35 +573,32 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   func tableView(
     _ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int
   ) -> NSView? {
-    switch rows[row] {
-    case .group(let kind):
-      let label = Self.label(AgentAppearance.name(kind), size: 11, weight: .semibold)
-      label.textColor = .secondaryLabelColor
-      let icon = NSImageView()
-      icon.image = AgentAppearance.menuImage(kind)
-      icon.setAccessibilityElement(false)
-      let heading = NSStackView(views: [icon, label])
-      heading.spacing = 6
-      return heading
-    case .profile(let profile):
-      let label = Self.label(profile.name, size: 13)
-      label.lineBreakMode = .byTruncatingTail
-      label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-      let badge = Self.label(profile.isDefault ? "默认" : "", size: 10)
-      badge.textColor = .secondaryLabelColor
-      badge.setContentHuggingPriority(.required, for: .horizontal)
-      let row = NSStackView(views: [label, badge])
-      row.spacing = 5
-      row.edgeInsets = NSEdgeInsets(top: 0, left: 7, bottom: 0, right: 6)
-      return row
+    let profile = profiles[row]
+    let icon = NSImageView()
+    icon.image = AgentAppearance.menuImage(profile.agentKind)
+    icon.imageScaling = .scaleProportionallyUpOrDown
+    icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
+    icon.setAccessibilityLabel(AgentAppearance.name(profile.agentKind))
+    let label = Self.label(profile.displayName, size: 13, weight: .medium)
+    label.lineBreakMode = .byTruncatingTail
+    label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    let line = NSStackView(views: [icon, label, NSView()])
+    line.distribution = .fill
+    line.spacing = 9
+    line.edgeInsets = NSEdgeInsets(top: 0, left: 9, bottom: 0, right: 10)
+    if profile.isDefault && profile.hasAlternatives(in: profiles) {
+      let check = NSImageView()
+      check.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "默认预设")
+      check.contentTintColor = .secondaryLabelColor
+      line.addArrangedSubview(check)
     }
+    line.toolTip = profile.name
+    return line
   }
 
   func tableViewSelectionDidChange(_ notification: Notification) {
-    guard !selectingRow, rows.indices.contains(table.selectedRow),
-      case .profile(let profile) = rows[table.selectedRow]
-    else { return }
-    select(profile.id)
+    guard !selectingRow, profiles.indices.contains(table.selectedRow) else { return }
+    select(profiles[table.selectedRow].id)
   }
 
   func controlTextDidEndEditing(_ notification: Notification) {
@@ -580,8 +622,10 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   }
 
   func comboBoxSelectionDidChange(_ notification: Notification) {
-    guard let choice = effort.objectValueOfSelectedItem as? String else { return }
-    commit(.effort, value: choice)
+    guard !selectingRow, let box = notification.object as? NSComboBox,
+      let choice = box.objectValueOfSelectedItem as? String
+    else { return }
+    commit(box === model ? .model : .effort, value: choice)
   }
 
   @objc private func changeAlt() {
@@ -653,8 +697,8 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
 @MainActor
 private final class PresetTableRow: NSTableRowView {
   override func drawSelection(in dirtyRect: NSRect) {
-    NSColor(srgbRed: 0.18, green: 0.29, blue: 0.44, alpha: 1).setFill()
-    NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 4, yRadius: 4).fill()
+    NSColor(srgbRed: 0.19, green: 0.22, blue: 0.29, alpha: 1).setFill()
+    NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
   }
 }
 

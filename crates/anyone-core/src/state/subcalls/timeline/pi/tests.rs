@@ -149,6 +149,38 @@ fn replacement_truncation_and_changes_before_open_never_reveal_another_run() {
         log.read(&mut transcripts::ReadRound::new()),
         Err(TimelineStatus::Replaced)
     ));
+    // A failed late read revokes the capability published to the drawer.
+    use crate::{
+        agents::AgentKind,
+        observe::processes::Details,
+        state::subcalls::{Call, Tracking},
+    };
+    let now = Instant::now();
+    let mut observer = Observer::default();
+    let mut call = Call::new(
+        1,
+        crate::io::new_uuid().unwrap(),
+        Fingerprint {
+            pid: -100,
+            started_at: START * 1000,
+        },
+        Details {
+            agent: AgentKind::Pi,
+            model: None,
+            effort: None,
+            cwd: None,
+            output: None,
+        },
+        Tracking::new(START, None, vec![]),
+        now,
+    );
+    call.ended = Some((now, START + 10));
+    call.pi_log = Some(Box::new(log));
+    assert!(call.snapshot(now).event_log);
+    observer.calls.push(call);
+    observer.timeline = Some(super::super::Reader::new(1, 1, now));
+    assert!(observer.tick_timeline(now, &|_| {}, &mut transcripts::ReadRound::new()));
+    assert!(!observer.calls[0].snapshot(now).event_log);
 }
 
 #[test]
@@ -218,6 +250,18 @@ fn unverified_processes_shared_files_and_competing_ids_never_enable_event_logs()
     add(&mut observer, -104, true, 4);
     observer.reject_shared_outputs(&HashSet::new());
     assert!(observer.calls[2].pi_log.as_ref().unwrap().blocked);
+    observer.calls.clear();
+    // Detect overlap even when the first call exited on this scan.
+    for (gap, blocked) in [(0, true), (1, false)] {
+        observer.calls.clear();
+        add(&mut observer, -110, true, 10);
+        observer.calls[0].ended = Some((now, START + 100));
+        add(&mut observer, -111, true, 11);
+        observer.calls[1].process.started_at = (START + 100 + gap) * 1000;
+        observer.reject_shared_outputs(&HashSet::new());
+        assert_eq!(observer.calls[0].pi_log.as_ref().unwrap().blocked, blocked);
+        assert_eq!(observer.calls[1].pi_log.as_ref().unwrap().blocked, blocked);
+    }
     observer.calls.clear();
     add(&mut observer, -105, true, 5);
     observer.reject_shared_outputs(&HashSet::from([session]));

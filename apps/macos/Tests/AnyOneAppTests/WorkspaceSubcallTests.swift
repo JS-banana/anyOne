@@ -125,6 +125,8 @@ struct WorkspaceSubcallTests {
           warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit"))
     #expect(snapshot.subcallsBySession[second]?.first?.endedAt == Date(timeIntervalSince1970: 125))
     #expect(snapshot.subcallsBySession[second]?.first?.resultPath == nil)
+    #expect(snapshot.subcallsBySession[first]?.first?.parentID == nil)
+    #expect(snapshot.subcallsBySession[first]?.last?.parentID == 11)
     #expect(snapshot.subcallsBySession[second]?.first?.eventLog == true)
   }
 
@@ -155,7 +157,8 @@ struct WorkspaceSubcallTests {
     var secondSession = AnyoneWorkspaceSession()
     secondSession.uuid = AnyoneUuid(bytes: second.uuid)
     let call = AnyoneSubcallSnapshot(
-      id: 11, session: session.uuid, pid: 42, agent_kind: agent, model: model, effort: effort,
+      id: 11, parent_id: 0, session: session.uuid, pid: 42, agent_kind: agent, model: model,
+      effort: effort,
       cwd: cwd,
       started_at_ms: 123_500, ended_at_ms: 0, cpu_ns: 715_000_000,
       stdin_kind: AnyoneSubcallStdinPipeOpen.rawValue,
@@ -169,6 +172,7 @@ struct WorkspaceSubcallTests {
     ended.event_log = true
     var third = call
     third.id = 13
+    third.parent_id = 11
     var subcalls = [call, ended, third]
     let copied = [session, secondSession].withUnsafeBufferPointer { sessions in
       subcalls.withUnsafeMutableBufferPointer { calls in

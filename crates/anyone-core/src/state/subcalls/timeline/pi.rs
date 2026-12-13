@@ -97,6 +97,12 @@ impl PiLog {
         self.ended && !self.blocked && self.anchor.as_ref().is_some_and(|a| a.seal.is_some())
     }
 
+    pub(super) fn revoke(&mut self) -> bool {
+        let changed = self.available();
+        self.reject();
+        changed
+    }
+
     fn reject(&mut self) {
         // Keep the session claim until exit, even after a conflict.
         self.next = None;
@@ -341,12 +347,16 @@ impl Observer {
         }
     }
 
-    pub(in crate::state::subcalls) fn reject_shared_outputs(&mut self, owned: &HashSet<Uuid>) {
+    pub(in crate::state::subcalls) fn reject_shared_outputs(
+        &mut self,
+        owned: &HashSet<Uuid>,
+    ) -> bool {
         if !self.calls.iter().any(|c| c.pi_log.is_some()) {
-            return;
+            return false;
         }
+        let mut changed = false;
         let mut writers = HashMap::new();
-        let mut sessions = HashMap::new();
+        let mut sessions: HashMap<Uuid, Vec<_>> = HashMap::new();
         for call in &self.calls {
             for file in [call.stdout.as_ref(), call.stderr.as_ref()]
                 .into_iter()
@@ -354,13 +364,15 @@ impl Observer {
             {
                 *writers.entry((file.device, file.inode)).or_insert(0usize) += 1;
             }
-            if call.ended.is_none()
-                && let Some(a) = call.pi_log.as_ref().and_then(|p| p.anchor.as_ref())
-            {
-                *sessions.entry(a.session).or_insert(0usize) += 1;
+            if let Some(a) = call.pi_log.as_ref().and_then(|p| p.anchor.as_ref()) {
+                sessions
+                    .entry(a.session)
+                    .or_default()
+                    .push(call.observed_span());
             }
         }
         for call in &mut self.calls {
+            let (id, start, end) = call.observed_span();
             let Some(log) = &mut call.pi_log else {
                 continue;
             };
@@ -370,7 +382,9 @@ impl Observer {
                 .is_some_and(|f| writers[&(f.device, f.inode)] > 1);
             let conflict = log.anchor.as_ref().is_some_and(|a| {
                 owned.contains(&a.session)
-                    || (call.ended.is_none() && sessions.get(&a.session).copied().unwrap_or(0) > 1)
+                    || sessions[&a.session]
+                        .iter()
+                        .any(|&(other, from, to)| id != other && start <= to && from <= end)
                     || call.stdout.as_ref().is_none_or(|f| {
                         f.inode != a.file.inode
                             || f.device != a.file.device
@@ -380,12 +394,13 @@ impl Observer {
             if !log.blocked
                 && (shared || conflict || (call.ended.is_none() && !self.extra.is_empty()))
             {
-                log.reject();
+                changed |= log.revoke();
                 if let Some(reader) = self.timeline.as_mut().filter(|r| r.id == call.id) {
                     reader.due = Some(Instant::now());
                 }
             }
         }
+        changed
     }
 }
 

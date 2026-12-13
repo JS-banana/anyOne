@@ -519,7 +519,8 @@ struct WorkspaceTitleBarTests {
     #expect(title.overview.map(\.limit.percentText) == ["80%", "44%"])
     #expect(title.nextRefresh(for: .full, now: now) == now.addingTimeInterval(5))
     #expect(title.nextRefresh(for: .compact, now: now) == nil)
-    #expect(Content(quotas: records, now: now).overview == title.overview)
+    #expect(Content(quotas: records, now: now).overview.isEmpty)
+    #expect(title.remaining.isEmpty)
     let other = Content(session: session(), quotas: records, now: now)
     #expect(other.overview == title.overview && other.session?.segments.isEmpty == true)
     var active = session("codex")
@@ -532,11 +533,61 @@ struct WorkspaceTitleBarTests {
       session: active, quotas: records + [quota("5h", 22, agent: "codex", remaining: 2)], now: now)
     #expect(sooner.nextRefresh(for: .full, now: now) == now.addingTimeInterval(2))
     let ambiguous = Content(
-      quotas: records + [quota("5h", 76, agent: "codex", account: 8)],
+      session: session("shell"), quotas: records + [quota("5h", 76, agent: "codex", account: 8)],
       now: now.addingTimeInterval(5))
     #expect(ambiguous.overview.map(\.agent) == ["agy"])
     #expect(ambiguous.overview.first?.partner == false)
     #expect(ambiguous.overview.first?.limit.percentText == "40%")
+  }
+
+  @Test func unselectedWorkspaceShowsRemainingWindowsAcrossPoolsAndAccounts() throws {
+    let records = [
+      quota("5h", 75, agent: "codex", account: 11, remaining: 80),
+      quota("7d", 93, agent: "codex", account: 11, remaining: 40),
+      quota("5h", 3, agent: "codex", account: 12, remaining: 60),
+      quota("5h", 43, agent: "agy", account: 11, remaining: 70),
+      quota("3p-7d", 12, agent: "agy", account: 11, remaining: 20),
+      quota("5h", 0, remaining: 85),
+      quota("7d", 21, remaining: 100),
+      quota("5h", 88, agent: "codex", account: 0, remaining: 10),
+    ]
+    let title = Content(quotas: records, now: now)
+    #expect(title.session == nil && title.overview.isEmpty)
+    #expect(title.remaining.map(\.agent) == ["codex", "agy", "claude", "codex", "agy"])
+    #expect(Set(title.remaining.map(\.id)).count == 5)
+    #expect(title.remaining.map(\.number) == [1, nil, nil, 2, nil])
+    #expect(title.remaining[0].limits.map(\.remainingText) == ["25%", "7%"])
+    #expect(title.remaining[0].limits.last?.severity == .red)
+    #expect(title.remaining[1].limits.first?.remainingText == "57%")
+    #expect(title.remaining[2].limits.map(\.remainingText) == ["100%", "79%"])
+    #expect(title.remaining[3].limits.first?.remainingText == "97%")
+    #expect(title.remaining[4].partner && title.remaining[4].spoken.contains("7 天剩余 88%"))
+    for detail in [Content.Detail.full, .compact, .minimal] {
+      #expect(title.nextRefresh(for: detail, now: now) == now.addingTimeInterval(20))
+    }
+    let later = Content(quotas: records, now: now.addingTimeInterval(20))
+    #expect(later.remaining.count == 4 && !later.remaining.contains(where: \.partner))
+    #expect(
+      later.nextRefresh(for: .minimal, now: now.addingTimeInterval(20))
+        == now.addingTimeInterval(40))
+    #expect(WorkspaceQuotaContent(session: nil, quotas: records, now: now).showsRemaining)
+    #expect(!WorkspaceQuotaContent(session: session(), quotas: records, now: now).showsRemaining)
+  }
+
+  @Test func unknownDoesNotBecomeFullAndRoundingKeepsVerySmallBalancesDistinct() {
+    let inputs: [(Double, String)] = [(0, "100%"), (0.2, ">99%"), (99.8, "<1%"), (100, "0%")]
+    for (used, expected) in inputs {
+      let data = Content(quotas: [quota("5h", used)], now: now)
+      #expect(data.remaining.first?.limits.first?.remainingText == expected)
+    }
+    let invalid = [
+      quota("5h", .nan), quota("7d", 120, agent: "codex"), quota("5h", -1, agent: "agy"),
+      quota("3p-7d", 30, agent: "agy", remaining: 0),
+    ]
+    let unknown = Content(quotas: invalid, now: now)
+    #expect(unknown.remaining.isEmpty)
+    #expect(unknown.nextRefresh(for: .full, now: now) == nil)
+    #expect(Content.Quota(window: .fiveHours, quota: invalid[0], now: now).remainingText == "—")
   }
 
   @Test func quotaPanelCapsItsHeightAndKeepsSeparateReportTimes() throws {
