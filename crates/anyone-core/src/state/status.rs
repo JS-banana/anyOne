@@ -173,7 +173,7 @@ impl State {
                 if notification.has_user_input
                     && foreground_at(&self.foreground, notification.at) != Some(s.uuid)
                 {
-                    (self.events)(Event::Notification(s.uuid, &notification.note));
+                    (self.events)(Event::Notification(s.uuid, &notification.note, None));
                 }
             }
         }
@@ -313,6 +313,7 @@ impl State {
                     title: title.to_owned(),
                     body: format!("{} · {body}", s.row.agent_kind),
                 },
+                None,
             ));
         }
         Ok(())

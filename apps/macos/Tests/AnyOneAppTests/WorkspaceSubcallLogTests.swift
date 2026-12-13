@@ -176,6 +176,11 @@ struct WorkspaceSubcallLogTests {
     let content = pane.convert(terminal.bounds, from: terminal)
     #expect(drawer.frame.height == content.height)
     #expect(drawer.frame.minY == content.minY)
+    pane.frame.size = NSSize(width: 300, height: 400)
+    pane.layoutSubtreeIfNeeded()
+    #expect(drawer.frame == terminal.frame)
+    #expect(drawer.frame.width == 300 && drawer.frame.height < pane.bounds.height)
+    pane.frame.size = terminalFrame.size
     pane.show(nil)
     pane.layoutSubtreeIfNeeded()
 

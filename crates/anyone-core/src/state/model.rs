@@ -117,6 +117,8 @@ pub(super) struct State {
     pub events: Arc<Events>,
     pub projects: Vec<store::Project>,
     pub profiles: Vec<store::LaunchProfile>,
+    // Reject a picker opened before an edit or a delete/recreate with the same ID.
+    pub profiles_revision: u64,
     pub sessions: Vec<Session>,
     pub has_archived_sessions: bool,
     pub history_revision: u64,
@@ -169,6 +171,7 @@ impl State {
             awaiting_hydration: VecDeque::new(),
             projects: model.projects,
             profiles: model.profiles,
+            profiles_revision: 1,
             sessions: model
                 .sessions
                 .into_iter()

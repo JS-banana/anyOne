@@ -117,7 +117,8 @@ struct UISnapshot: Sendable {
 
     guard let mainPNG = main.snapshotPNG(), let emptyPNG = welcome.snapshotPNG(),
       let recoveryPNG = recovery.snapshotPNG(), let drawerPNG = expanded.snapshotPNG(),
-      let mixedPNG = mixed.snapshotPNG()
+      let mixedPNG = mixed.snapshotPNG(),
+      let companionPNG = mixed.snapshotCompanionPNG()
     else {
       throw Failure.window
     }
@@ -152,6 +153,35 @@ struct UISnapshot: Sendable {
     drawer.receive(
       WorkspaceSubcallTimeline(id: example.id, subscription: subscription, status: .conflict))
     guard let conflictPNG = mixed.snapshotPNG() else { throw Failure.window }
+    var agyExample = mixedExample
+    let agy = WorkspaceSnapshot.Subcall(
+      id: 5, session: mixedSession, pid: 4832, agentKind: "agy", model: "gemini-4-neon-high",
+      effort: "high",
+      cwd: "/projects/one-rust/worktrees/sidebar", startedAt: now.addingTimeInterval(-24),
+      endedAt: now.addingTimeInterval(-6), cpuNS: 257_000_000,
+      stdinKind: AnyoneSubcallStdinDevNull.rawValue,
+      stdoutPath: "/tmp/sidebar.json", stderrPath: nil, resultPath: nil,
+      warning: AnyoneSubcallNoWarning.rawValue, warningLine: nil, eventLog: true)
+    agyExample.subcallsBySession[mixedSession] = [agy]
+    mixed.showSnapshot(
+      agyExample, selected: mixedSession, collapsed: [3], now: now,
+      expandedSubcalls: [mixedSession],
+      preview: SnapshotTerminal(image: terminal))
+    mixed.openSubcall(agy)
+    guard let agyDrawer = mixed.subcallDrawer, let agyToken = agyDrawer.timeline?.subscription
+    else {
+      throw Failure.window
+    }
+    agyDrawer.receive(
+      WorkspaceSubcallTimeline(
+        id: agy.id, subscription: agyToken, status: .complete, model: "gemini-4-neon-high",
+        effort: "high",
+        tokens: 928,
+        items: [
+          .init(id: 1, kind: .task, text: "核对侧栏展开后键盘焦点的位置。"),
+          .init(id: 2, kind: .reply, text: "展开不改变焦点，相关用例全部通过。"),
+        ]))
+    guard let agyPNG = mixed.snapshotPNG() else { throw Failure.window }
     let changes = Self.exampleChanges
     let gitExample = Self.example(
       at: now,
@@ -171,6 +201,10 @@ struct UISnapshot: Sendable {
     let sidebars = try sidebarPNGs(at: now)
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let quotas = try quotaPNG(at: now)
+    let balances = try quotaPNG(at: now, selected: false)
+    let launch = try pickerPNG(kind: "codex")
+    let launchClaude = try pickerPNG(kind: "claude")
+    let launchAgy = try pickerPNG(kind: "agy")
     let settings = try settingsPNG(error: false)
     let settingsError = try settingsPNG(error: true)
     let settingsLong = try settingsPNG(
@@ -216,11 +250,17 @@ struct UISnapshot: Sendable {
         try shellPNG.write(to: output(withSuffix: "shell-agent"), options: .atomic)
         try shellNarrowPNG.write(to: output(withSuffix: "shell-agent-narrow"), options: .atomic)
         try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
+        try companionPNG.write(to: output(withSuffix: "companion"), options: .atomic)
         try timelinePNG.write(to: output(withSuffix: "subcall-timeline"), options: .atomic)
         try conflictPNG.write(to: output(withSuffix: "subcall-conflict"), options: .atomic)
+        try agyPNG.write(to: output(withSuffix: "subcall-agy"), options: .atomic)
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try quotas.write(to: output(withSuffix: "quotas"), options: .atomic)
+        try balances.write(to: output(withSuffix: "remaining-details"), options: .atomic)
+        try launch.write(to: output(withSuffix: "launch"), options: .atomic)
+        try launchClaude.write(to: output(withSuffix: "launch-claude"), options: .atomic)
+        try launchAgy.write(to: output(withSuffix: "launch-agy"), options: .atomic)
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
         try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
@@ -246,6 +286,24 @@ struct UISnapshot: Sendable {
       let contrast = window.snapshotSidebarPNG(width: 300, contrast: .increased)
     else { throw Failure.window }
 
+    var tree = sample
+    tree.subcallsBySession[parent]?[1].parentID = 1
+    tree.subcallsBySession[parent]?[2].parentID = 3
+    for (id, owner): (UInt64, UInt64?) in [(4, 1), (5, nil)] {
+      let call = WorkspaceSnapshot.Subcall(
+        id: id, session: parent, pid: 18032 + Int32(id), agentKind: "codex", model: "sol",
+        effort: "high", cwd: "/projects/one-rust", startedAt: now.addingTimeInterval(-97),
+        endedAt: nil, cpuNS: 0, stdinKind: AnyoneSubcallStdinPipeClosed.rawValue,
+        stdoutPath: "/tmp/focus.stdout", stderrPath: nil, resultPath: nil,
+        warning: AnyoneSubcallNoWarning.rawValue, warningLine: nil, parentID: owner)
+      tree.subcallsBySession[parent]?.append(call)
+    }
+    window.showSnapshot(
+      tree, selected: parent, collapsed: [3], now: now, expandedSubcalls: [parent], preview: nil)
+    guard let deep = window.snapshotSidebarPNG(width: 420),
+      let deepNarrow = window.snapshotSidebarPNG(width: 240)
+    else { throw Failure.window }
+
     var overflow = Self.example(at: now, extraRunning: 2)
     guard let focused = overflow.focused, let first = overflow.subcallsBySession[focused]?.first
     else { throw Failure.window }
@@ -268,22 +326,43 @@ struct UISnapshot: Sendable {
     return [
       ("sidebar-narrow", narrow), ("sidebar-wide", wide), ("sidebar-overflow", many),
       ("sidebar-collapsed", collapsed), ("sidebar-contrast", contrast),
+      ("sidebar-deep", deep), ("sidebar-deep-narrow", deepNarrow),
     ]
+  }
+
+  @MainActor private func pickerPNG(kind: String) throws -> Data {
+    let state = LaunchPickerState(
+      profiles: Self.presets(), preferred: kind, directory: "/projects/one-rust",
+      fromSubcall: kind == "agy")
+    let view = NSHostingView(rootView: LaunchPicker(state: state))
+    let window = NSWindow(
+      contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless,
+      backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    window.contentView = view
+    guard let image = Self.png(for: view) else { throw Failure.window }
+    return image
+  }
+
+  private static func presets(args: String = "--no-daemon") -> [WorkspaceSnapshot.Profile] {
+    AgentAppearance.kinds.enumerated().map { index, kind in
+      WorkspaceSnapshot.Profile(
+        id: Int64(index + 1), agentKind: kind, name: AgentAppearance.name(kind),
+        model: kind == "codex" ? "gpt-6.2-sol" : kind == "agy" ? "gemini-4-neon-high" : nil,
+        effort: kind == "codex" ? "high" : nil, optionAsAlt: AnyoneAltBoth.rawValue,
+        isDefault: true, extraArgs: kind == "codex" ? args : "",
+        extraEnv: kind == "codex" ? "RUST_LOG=warn\nTZ=Asia/Taipei" : "",
+        sortOrder: Int64(index))
+    }
   }
 
   @MainActor private func settingsPNG(
     error: Bool, args: String = "--no-daemon", instance: WorkspaceInstance = .standard
   ) throws -> Data {
     let settings = ProfileSettingsWindow(instance: instance)
-    let presets = AgentAppearance.kinds.enumerated().map { index, kind in
-      WorkspaceSnapshot.Profile(
-        id: Int64(index + 1), agentKind: kind, name: AgentAppearance.name(kind),
-        model: kind == "codex" ? "gpt-6.2-sol" : nil,
-        effort: kind == "codex" ? "high" : nil, optionAsAlt: AnyoneAltBoth.rawValue,
-        isDefault: true, extraArgs: kind == "codex" ? args : "",
-        extraEnv: kind == "codex" ? "RUST_LOG=warn\nTZ=Asia/Taipei" : "",
-        sortOrder: Int64(index))
-    }
+    if instance != .standard { settings.subcallPreferences.autoOpen = true }
+    let presets = Self.presets(args: args)
     settings.receive(presets)
     settings.select(2)
     if error {
@@ -297,11 +376,12 @@ struct UISnapshot: Sendable {
     return png
   }
 
-  @MainActor private func quotaPNG(at now: Date) throws -> Data {
+  @MainActor private func quotaPNG(at now: Date, selected: Bool = true) throws -> Data {
     let sample = Self.example(at: now, telemetry: true)
     let limits = sample.quotas.filter { $0.agentKind == "codex" || $0.agentKind == "agy" }
     let content = WorkspaceQuotaContent(
-      session: sample.sessions.first { $0.agentKind == "codex" }, quotas: limits, now: now)
+      session: selected ? sample.sessions.first { $0.agentKind == "codex" } : nil,
+      quotas: selected ? limits : sample.quotas, now: now)
     let view = NSHostingView(rootView: WorkspaceQuotaView(content: content))
     let window = NSWindow(
       contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless,
@@ -317,6 +397,9 @@ struct UISnapshot: Sendable {
   {
     let full = MainWindow(size: size)
     let narrow = MainWindow(size: NSSize(width: 900, height: size.height))
+    let overview = MainWindow(size: size)
+    let overviewNarrow = MainWindow(size: NSSize(width: 720, height: size.height))
+    let overviewCompact = MainWindow(size: NSSize(width: 940, height: size.height))
     let long = MainWindow(size: NSSize(width: 720, height: size.height))
     let longNames = Self.example(
       at: now, telemetry: true, longNames: true,
@@ -325,8 +408,21 @@ struct UISnapshot: Sendable {
         changedFiles: 12))
     let sample = Self.example(at: now, telemetry: true)
     let expired = Self.example(at: now, telemetry: true, expired: true)
+    let multiAccount = MainWindow(
+      size: NSSize(width: 720, height: size.height), instance: .isolated(12345))
+    var many = longNames
+    for agent in ["claude", "agy", "codex"] {
+      many.quotas.append(
+        .init(
+          agentKind: agent, accountID: 12, window: "5h", usedPercent: 2.5,
+          resetsAt: now.addingTimeInterval(60), observedAt: now))
+    }
 
     return try [
+      ("remaining", overview, sample, "", false),
+      ("remaining-compact", overviewCompact, sample, "", false),
+      ("remaining-narrow", overviewNarrow, longNames, "", false),
+      ("remaining-accounts", multiAccount, many, "", false),
       ("telemetry-claude", full, sample, "claude", true),
       ("telemetry-codex", full, sample, "codex", false),
       ("telemetry-expired", full, expired, "claude", false),

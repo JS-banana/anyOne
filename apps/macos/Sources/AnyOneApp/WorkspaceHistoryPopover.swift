@@ -59,7 +59,7 @@ final class WorkspaceHistoryState {
   @ObservationIgnored var onClose: () -> Void = {}
   @ObservationIgnored var onResize: () -> Void = {}
   @ObservationIgnored private var queryRevision: UInt64 = 0
-  @ObservationIgnored private var searchTask: Task<Void, Never>?
+  @ObservationIgnored private(set) var searchTask: Task<Void, Never>?
 
   init(now: Date = Date()) { self.now = now }
 

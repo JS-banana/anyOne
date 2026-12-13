@@ -18,7 +18,15 @@ const INITIAL_SIZE: Size = Size {
 
 pub(super) enum SessionProfile {
     Id(i64),
-    DefaultShell { rebuild_if_missing: bool },
+    Picked {
+        id: i64,
+        revision: u64,
+        model: String,
+        effort: String,
+    },
+    DefaultShell {
+        rebuild_if_missing: bool,
+    },
 }
 
 pub(super) enum Action {
@@ -45,6 +53,7 @@ pub(super) enum Action {
     CloseSession(Uuid),
     RenameSession(Uuid, String),
     SetAppActive(bool, Instant),
+    SetSubcallAlerts(bool),
     SetWindowVisible(bool),
     FollowSubcall(Option<(u64, SubcallStream)>),
     FollowTimeline(u64, u64),
@@ -160,6 +169,28 @@ impl Workspace {
         ))
     }
 
+    pub(crate) fn queue_picked_session(
+        &self,
+        project_id: i64,
+        cwd: PathBuf,
+        id: i64,
+        revision: u64,
+        model: String,
+        effort: String,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::CreateSession(
+            None,
+            project_id,
+            cwd,
+            SessionProfile::Picked {
+                id,
+                revision,
+                model,
+                effort,
+            },
+        ))
+    }
+
     pub(crate) fn queue_terminal(
         &self,
         project_id: i64,
@@ -207,6 +238,10 @@ impl Workspace {
 
     pub fn rename_session(&self, uuid: Uuid, title: String) -> Result<CommandId, Error> {
         self.submit(Action::RenameSession(uuid, title))
+    }
+
+    pub fn set_subcall_alerts(&self, enabled: bool) -> Result<CommandId, Error> {
+        self.submit(Action::SetSubcallAlerts(enabled))
     }
 
     pub fn set_app_active(&self, active: bool) -> Result<CommandId, Error> {
@@ -361,13 +396,15 @@ impl State {
                     .ok_or(Error::NotFound)?;
                 let mut fields = profile.fields.clone();
                 let kind = AgentKind::parse(&fields.agent_kind).ok_or(Error::Invalid)?;
-                profile::apply(kind, &mut fields, field, &value).map_err(Error::InvalidProfile)?;
+                profile::edit(kind, &mut fields, field, &value).map_err(Error::InvalidProfile)?;
                 self.store.update_profile(id, &fields)?;
                 profile.fields = fields;
+                self.profiles_revision += 1;
             }
             Action::RemoveProfile(id) => {
                 let promoted = self.store.delete_profile(id)?;
                 self.profiles.retain(|p| p.id != id);
+                self.profiles_revision += 1;
                 if let Some(profile) = self.profiles.iter_mut().find(|p| Some(p.id) == promoted) {
                     profile.fields.is_default = true;
                 }
@@ -387,6 +424,7 @@ impl State {
                     .agent_kind
                     .clone();
                 self.store.set_default_profile(id)?;
+                self.profiles_revision += 1;
                 for profile in self
                     .profiles
                     .iter_mut()
@@ -416,6 +454,9 @@ impl State {
                 s.row.title = Some(title);
                 s.row.title_is_manual = true;
                 s.title_scan = agents::TitleScan::default();
+            }
+            Action::SetSubcallAlerts(enabled) => {
+                self.subcalls.alerts_since = enabled.then(model::now).transpose()?;
             }
             Action::SetAppActive(active, at) => {
                 if active && let Some(index) = self.focused.and_then(|id| self.index(id).ok()) {
@@ -467,6 +508,7 @@ impl State {
         profile::validate_copy(agent, &mut fields).map_err(Error::InvalidProfile)?;
         let id = self.store.insert_profile(&fields)?;
         self.profiles.push(store::LaunchProfile { id, fields });
+        self.profiles_revision += 1;
         self.profiles.sort_by_key(|p| (p.fields.sort_order, p.id));
         Ok(id)
     }
@@ -599,8 +641,8 @@ impl State {
         }
         // A deleted ID can be reused for an agent. Resolve the shell kind here,
         // including when the user confirms after another edit created a profile.
-        let profile_id = match choice {
-            SessionProfile::Id(id) => id,
+        let profile_id = match &choice {
+            SessionProfile::Id(id) | SessionProfile::Picked { id, .. } => *id,
             SessionProfile::DefaultShell { rebuild_if_missing } => {
                 match self
                     .profiles
@@ -608,7 +650,7 @@ impl State {
                     .find(|p| p.fields.agent_kind == "shell" && p.fields.is_default)
                 {
                     Some(profile) => profile.id,
-                    None if rebuild_if_missing => {
+                    None if *rebuild_if_missing => {
                         let id = self.add_profile("shell")?;
                         // The preset is saved even if subsequent session creation fails.
                         self.push_snapshot();
@@ -623,6 +665,26 @@ impl State {
             .iter()
             .find(|p| p.id == profile_id)
             .ok_or(Error::NotFound)?;
+        let customized;
+        let profile = if let SessionProfile::Picked {
+            revision,
+            model,
+            effort,
+            ..
+        } = choice
+        {
+            if revision != self.profiles_revision {
+                return Err(Error::InvalidProfile(profile::FieldError {
+                    field: profile::Field::Name,
+                    reason: "预设已更改，请重新选择。".into(),
+                }));
+            }
+            customized =
+                profile::for_session(profile, &model, &effort).map_err(Error::InvalidProfile)?;
+            &customized
+        } else {
+            profile
+        };
         let row = insert_session(
             &mut self.store,
             uuid,

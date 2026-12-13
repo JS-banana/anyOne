@@ -87,7 +87,8 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private var welcomeObserver: UUID?
   private var terminating = false
   private var notifications: WorkspaceNotifications?
-  private var notificationSelection: UUID?
+  private var notificationSelection: WorkspaceNotificationTarget?
+  private var subcallPreferences = SubcallPreferences()
   private let sleepAssertion = WorkspaceSleepAssertion()
   private var state = WelcomeState()
   private var displayLink: CADisplayLink?
@@ -109,7 +110,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     let main = MainWindow(
       size: NSSize(width: 1080, height: 720), terminal: terminal, instance: instance)
     mainWindow = main
-    main.onOpenSettings = { [weak self] in self?.showProfileSettings() }
+    main.onOpenSettings = { [weak self] id in self?.presentProfileSettings(selecting: id) }
     main.window.contentMinSize = NSSize(width: 720, height: 440)
     main.window.animationBehavior = .none
     main.window.center()
@@ -195,6 +196,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       let preferences = await onUtility { [instance] in SidebarPreferences.load(for: instance) }
       openingWorkspace = nil
       guard !terminating else { return }
+      subcallPreferences = preferences.subcalls
       mainWindow?.setSidebarPreferences(preferences, persist: true)
       mainWindow?.connect(workspace)
       _ = workspace.observe { [weak self] snapshot in self?.updateSystemIntegration(snapshot) }
@@ -203,6 +205,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       NSApp.activate()
       installMenu()
       workspace.submit(.setAppActive(NSApp.isActive))
+      if subcallPreferences.alerts { workspace.submit(.setSubcallAlerts(true)) }
       await loadWorkspaceWelcome(workspace)
     } catch {
       openingWorkspace = nil
@@ -248,15 +251,13 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func selectNotifiedSession() {
-    guard !terminating, let id = notificationSelection, let snapshot = mainWindow?.snapshotValue
+    guard !terminating, let target = notificationSelection, let mainWindow,
+      mainWindow.snapshotValue != nil
     else { return }
     notificationSelection = nil
-    if let session = snapshot.sessions.first(where: { $0.id == id }) {
-      mainWindow?.revealProject(session.projectID)
-      mainWindow?.selectSession(id)
-    }
     showWindow()
     NSApp.activate()
+    mainWindow.revealNotification(target)
   }
 
   private func loadWorkspaceWelcome(_ workspace: WorkspaceRuntime) async {
@@ -412,7 +413,9 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  @objc private func showProfileSettings() {
+  @objc private func showProfileSettings() { presentProfileSettings(selecting: nil) }
+
+  private func presentProfileSettings(selecting id: Int64?) {
     guard !terminating, let workspace else { return }
     if profileSettings == nil {
       let settings = ProfileSettingsWindow(instance: instance) {
@@ -423,9 +426,22 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         workspace.submit(command, completion: completion)
       }
+      settings.subcallPreferences = subcallPreferences
+      settings.onSubcallsChanged = { [weak self] value in
+        guard let self, !self.terminating, let workspace = self.workspace else { return }
+        if value.alerts != self.subcallPreferences.alerts {
+          workspace.submit(.setSubcallAlerts(value.alerts))
+        }
+        self.subcallPreferences = value
+        self.mainWindow?.setSubcallPreferences(value)
+        SidebarPreferences.save(subcalls: value, for: self.instance)
+      }
       _ = workspace.observe { [weak settings] snapshot in settings?.receive(snapshot.profiles) }
       if let snapshot = workspace.snapshot { settings.receive(snapshot.profiles) }
       profileSettings = settings
+    }
+    if let id, workspace.snapshot?.profiles.contains(where: { $0.id == id }) == true {
+      profileSettings?.select(id)
     }
     profileSettings?.show()
   }

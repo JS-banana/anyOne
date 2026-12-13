@@ -739,7 +739,7 @@ impl Runtime {
             .ok_or(Error::System)
     }
 
-    pub fn selection_text(&self, id: u64) -> Result<String, Error> {
+    fn after_selection_commands(&self, id: u64) -> Result<Screen, Error> {
         if !self.on_worker() {
             // A copy immediately after ⌘A or a drag must see the earlier
             // mailbox commands. Only fence here; format on the caller, not IO.
@@ -753,7 +753,19 @@ impl Runtime {
             })?;
             applied.recv().map_err(|_| Error::Stopped)?;
         }
-        self.screen(id)?
+        self.screen(id)
+    }
+
+    pub(crate) fn at_live_edge_without_selection(&self, id: u64) -> Result<bool, Error> {
+        Ok(self
+            .after_selection_commands(id)?
+            .lock()
+            .unwrap()
+            .at_live_edge_without_selection())
+    }
+
+    pub fn selection_text(&self, id: u64) -> Result<String, Error> {
+        self.after_selection_commands(id)?
             .lock()
             .unwrap()
             .selection_text()
