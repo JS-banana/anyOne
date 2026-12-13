@@ -263,6 +263,25 @@ typedef enum AnyoneSubcallWarning AnyoneSubcallWarning;
 typedef uint32_t AnyoneSubcallWarning;
 #endif // __STDC_VERSION__ >= 202311L
 
+enum AnyoneSubcallStream
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneSubcallStdout = 0,
+  AnyoneSubcallStderr = 1,
+  AnyoneSubcallResult = 2,
+  /**
+   * No automatic candidate. Not a valid follow request.
+   */
+  AnyoneSubcallNoStream = 3,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneSubcallStream AnyoneSubcallStream;
+#else
+typedef uint32_t AnyoneSubcallStream;
+#endif // __STDC_VERSION__ >= 202311L
+
 enum AnyoneWorkspaceOutcome
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
@@ -279,21 +298,6 @@ enum AnyoneWorkspaceOutcome
 typedef enum AnyoneWorkspaceOutcome AnyoneWorkspaceOutcome;
 #else
 typedef uint32_t AnyoneWorkspaceOutcome;
-#endif // __STDC_VERSION__ >= 202311L
-
-enum AnyoneSubcallStream
-#if __STDC_VERSION__ >= 202311L
-  : uint32_t
-#endif // __STDC_VERSION__ >= 202311L
- {
-  AnyoneSubcallStdout = 0,
-  AnyoneSubcallStderr = 1,
-  AnyoneSubcallResult = 2,
-};
-#if __STDC_VERSION__ >= 202311L
-typedef enum AnyoneSubcallStream AnyoneSubcallStream;
-#else
-typedef uint32_t AnyoneSubcallStream;
 #endif // __STDC_VERSION__ >= 202311L
 
 enum AnyoneSubcallLogStopReason
@@ -603,6 +607,14 @@ typedef struct {
    * Effort reported by the agent. NULL when unknown.
    */
   AnyoneText observed_effort;
+  /**
+   * Verified foreground identity in a shell, or NULL. Display only.
+   */
+  AnyoneText shell_agent;
+  /**
+   * Valid only while shell_agent is present. lifecycle remains the shell's.
+   */
+  AnyoneLifecycle shell_status;
 } AnyoneWorkspaceSession;
 
 typedef struct {
@@ -638,6 +650,18 @@ typedef struct {
   AnyoneText result_path;
   AnyoneSubcallWarning warning;
   AnyoneText warning_line;
+  /**
+   * An independently verified native event log can be opened after exit.
+   */
+  bool event_log;
+  /**
+   * A live or still-seeking source exists for automatic presentation.
+   */
+  bool timeline_candidate;
+  /**
+   * Preferred sampled file for automatic details. Manual paths stay independent.
+   */
+  AnyoneSubcallStream automatic_log;
 } AnyoneSubcallSnapshot;
 
 typedef struct {
@@ -844,6 +868,10 @@ typedef struct {
    */
   const AnyoneHistoryList *history;
   const AnyoneSubcallTimeline *subcall_timeline;
+  /**
+   * A workspace-local subcall ID for a notification, zero for session-only delivery.
+   */
+  uint64_t notification_subcall_id;
 } AnyoneWorkspaceEvent;
 
 typedef struct {
@@ -1316,6 +1344,16 @@ AnyoneStatus anyone_workspace_rename_session(const AnyoneWorkspace *ws,
                                              AnyoneUuid uuid,
                                              AnyoneText title,
                                              uint64_t *request);
+
+/**
+ * Opt in to one background notification per subcall and warning category.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_subcall_alerts(const AnyoneWorkspace *ws,
+                                                 bool enabled,
+                                                 uint64_t *request);
 
 /**
  * Queues App foreground/background state.
@@ -1793,6 +1831,15 @@ AnyoneStatus anyone_session_close(const AnyoneRuntime *rt, uint64_t id);
  * Pass a live runtime or NULL.
  */
 AnyoneScreenText anyone_session_screen_text(const AnyoneRuntime *rt, uint64_t id);
+
+/**
+ * Checks the scroll position and selection without copying text. Off the
+ * main thread only, as this waits for earlier pointer and selection input.
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+bool anyone_session_at_live_edge_without_selection(const AnyoneRuntime *rt, uint64_t id);
 
 /**
  * Copies the current selection, or returns empty UTF-8 when nothing is

@@ -19,6 +19,21 @@ struct WorkspaceSubcallTests {
     #expect(summary([]) == nil)
   }
 
+  @Test func subcallEffortAppearsOnlyOnceWhenTheModelAlreadyNamesIt() {
+    let item = call(agent: "agy", model: "gemini-4-neon-high")
+    #expect(WorkspacePresentation.subcallName(item) == "agy · gemini-4-neon-high")
+    #expect(
+      WorkspacePresentation.subcallName(item, observedModel: "Gemini 4 Neon (High)")
+        == "agy · Gemini 4 Neon · high")
+    #expect(
+      WorkspacePresentation.subcallName(item, observedEffort: "max")
+        == "agy · gemini-4-neon-high · max")
+    #expect(
+      WorkspacePresentation.subcallName(
+        item, includeEffort: false, observedModel: "Gemini 4 Neon (High)")
+        == "agy · Gemini 4 Neon (High)")
+  }
+
   @Test func mixedSummaryOnlyListsRunningCalls() {
     let running = call(agent: "codex", model: "sol", age: 240)
     let ended = call(agent: "pi", model: "sol", age: 90, endedAgo: 30)
@@ -124,11 +139,14 @@ struct WorkspaceSubcallTests {
           cwd: "/work/tree", startedAt: Date(timeIntervalSince1970: 123.5), endedAt: nil,
           cpuNS: 715_000_000, stdinKind: AnyoneSubcallStdinPipeOpen.rawValue,
           stdoutPath: "/work/tree", stderrPath: "usage limit", resultPath: "sol",
-          warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit"))
+          warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit",
+          automaticLog: .stderr))
     #expect(snapshot.subcallsBySession[second]?.first?.endedAt == Date(timeIntervalSince1970: 125))
     #expect(snapshot.subcallsBySession[second]?.first?.resultPath == nil)
+    #expect(snapshot.subcallsBySession[second]?.first?.automaticLog == nil)
     #expect(snapshot.subcallsBySession[first]?.first?.parentID == nil)
     #expect(snapshot.subcallsBySession[first]?.last?.parentID == 11)
+    #expect(snapshot.subcallsBySession[second]?.first?.eventLog == true)
   }
 
   private func summary(_ calls: [WorkspaceSnapshot.Subcall], extra: Int = 0) -> String? {
@@ -164,12 +182,15 @@ struct WorkspaceSubcallTests {
       started_at_ms: 123_500, ended_at_ms: 0, cpu_ns: 715_000_000,
       stdin_kind: AnyoneSubcallStdinPipeOpen.rawValue,
       stdout_path: cwd, stderr_path: warning, result_path: model,
-      warning: AnyoneSubcallWarningLog.rawValue, warning_line: warning)
+      warning: AnyoneSubcallWarningLog.rawValue, warning_line: warning, event_log: false,
+      timeline_candidate: false, automatic_log: AnyoneSubcallStderr.rawValue)
     var ended = call
     ended.id = 12
     ended.session = secondSession.uuid
     ended.ended_at_ms = 125_000
     ended.result_path = AnyoneText()
+    ended.automatic_log = AnyoneSubcallNoStream.rawValue
+    ended.event_log = true
     var third = call
     third.id = 13
     third.parent_id = 11

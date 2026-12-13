@@ -222,6 +222,25 @@ struct WorkspacePresentationTests {
         == .init(text: reason, canRecover: true, recoveryConfirmation: true))
   }
 
+  @Test func terminalZoomHandlesBothPlusSpellingsWithoutTakingOtherChords() {
+    for key in ["=", "+"] {
+      #expect(WorkspaceShortcut.action(key: key, modifiers: .command) == .fontSize(.larger))
+      #expect(
+        WorkspaceShortcut.action(key: key, modifiers: [.command, .shift]) == .fontSize(.larger))
+      #expect(WorkspaceShortcut.action(key: key, modifiers: [.command, .control]) == nil)
+    }
+    #expect(
+      WorkspaceShortcut.action(key: "-", modifiers: [.command, .numericPad]) == .fontSize(.smaller))
+    #expect(WorkspaceShortcut.action(key: "0", modifiers: .command) == .fontSize(.reset))
+    #expect(WorkspaceShortcut.action(key: "0", modifiers: [.option, .command]) == nil)
+    #expect(WorkspaceShortcut.action(key: "1", modifiers: .command) == .select(1))
+    #expect(WorkspaceShortcut.action(key: "o", modifiers: .command) == .changes)
+    #expect(TerminalFontSize(9).applying(.smaller).points == 9)
+    #expect(TerminalFontSize(32).applying(.larger).points == 32)
+    #expect(TerminalFontSize(22).applying(.reset) == .standard)
+    #expect(TerminalFontSize.standard.points == 14)
+  }
+
   @Test func appShortcutsPreserveTerminalControlChords() {
     #expect(WorkspaceShortcut.action(key: "J", modifiers: [.command, .shift]) == .activity)
     #expect(WorkspaceShortcut.action(key: "j", modifiers: .control) == nil)

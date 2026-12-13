@@ -48,6 +48,9 @@ pub struct SubcallSnapshot {
     pub stderr_path: Option<String>,
     pub result_path: Option<String>,
     pub warning: SubcallWarning,
+    pub event_log: bool,
+    pub timeline_candidate: bool,
+    pub automatic_log: Option<SubcallStream>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -65,6 +68,14 @@ pub enum SubcallStream {
     Stderr,
     Result,
 }
+
+// Follow the same preference as the manual log picker, but only offer
+// streams verified by this sample. A declared -o path need not be a file.
+const LOG_STREAMS: [SubcallStream; 3] = [
+    SubcallStream::Stderr,
+    SubcallStream::Stdout,
+    SubcallStream::Result,
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SubcallLogStopReason {
@@ -102,6 +113,7 @@ struct Call {
     details: Details,
     tracking: Tracking,
     rollout: rollout::Link,
+    agy_log: Option<Box<timeline::AgyLog>>,
     ended: Option<(Instant, i64)>,
     stdin: StdinKind,
     stdout: Option<OutputFile>,
@@ -109,10 +121,32 @@ struct Call {
     cpu: u64,
     published_cpu: (Instant, u64),
     cpu_window: VecDeque<(Instant, u64)>,
-    output_stamps: [Option<FileStamp>; 3],
+    output_stamps: [Option<FileStamp>; LOG_STREAMS.len()],
     last_growth: Instant,
     logs: WarningLogs,
     warning: SubcallWarning,
+    detected: Alerts,
+    announced: Alerts,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Alerts {
+    waiting: bool,
+    log: bool,
+    missing: bool,
+}
+
+impl Alerts {
+    // Consume transitions even in the foreground and while disabled. Hiding
+    // the App or enabling notifications must not replay an existing warning.
+    fn take(&mut self, detected: Self) -> [Option<&'static str>; 3] {
+        let old = std::mem::replace(self, detected);
+        [
+            (detected.waiting && !old.waiting).then_some("可能在等待标准输入"),
+            (detected.log && !old.log).then_some("日志中有告警"),
+            (detected.missing && !old.missing).then_some("已结束，没有最终输出"),
+        ]
+    }
 }
 
 impl Call {
@@ -132,6 +166,7 @@ impl Call {
             details,
             tracking,
             rollout: rollout::Link::default(),
+            agy_log: None,
             ended: None,
             stdin: StdinKind::default(),
             stdout: None,
@@ -139,10 +174,12 @@ impl Call {
             cpu: 0,
             published_cpu: (now, 0),
             cpu_window: VecDeque::new(),
-            output_stamps: [None; 3],
+            output_stamps: [None; LOG_STREAMS.len()],
             last_growth: now,
             logs: WarningLogs::default(),
             warning: SubcallWarning::None,
+            detected: Alerts::default(),
+            announced: Alerts::default(),
         }
     }
 
@@ -252,6 +289,17 @@ impl Call {
 
     fn finish(&mut self, now: Instant, wall_ms: i64) {
         self.ended = Some((now, wall_ms));
+        if let Some(log) = &mut self.agy_log {
+            log.finish(
+                now,
+                wall_ms,
+                self.tracking.confirmed()
+                    && self
+                        .process
+                        .liveness(crate::observe::start_time(self.process.pid))
+                        == Liveness::Ended,
+            );
+        }
         self.update_warning(false, true);
         self.cpu_window = VecDeque::new();
         self.logs = WarningLogs::default();
@@ -281,14 +329,7 @@ impl Call {
     }
 
     fn sample_output(&mut self, now: Instant, idle: Duration) -> bool {
-        for (i, stream) in [
-            SubcallStream::Stdout,
-            SubcallStream::Stderr,
-            SubcallStream::Result,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, stream) in LOG_STREAMS.into_iter().enumerate() {
             // A Result backed by stdout was already sampled above.
             let source = self.log_source(stream).filter(|source| {
                 stream != SubcallStream::Result || matches!(source, LogSource::Explicit(_))
@@ -322,6 +363,13 @@ impl Call {
     }
 
     fn update_warning(&mut self, waiting: bool, ended: bool) -> bool {
+        // The sidebar has room for one warning. Independently remember
+        // other categories even when a log alert has higher visual priority.
+        self.detected.waiting |= waiting;
+        // A timeout can be reversed by re-identifying the same live
+        // process. Don't consume the exit alert before an actual exit.
+        let missing = ended && self.tracking.confirmed() && self.no_final_output();
+        self.detected.missing |= missing;
         if matches!(self.warning, SubcallWarning::Log(_)) {
             return false;
         }
@@ -329,11 +377,12 @@ impl Call {
             .logs
             .update(self.stdout.as_ref(), self.stderr.as_ref(), ended);
         let warning = if let Some(line) = line {
+            self.detected.log = true;
             self.logs = WarningLogs::default();
             SubcallWarning::Log(line)
         } else if waiting {
             SubcallWarning::WaitingStdin
-        } else if ended && self.no_final_output() {
+        } else if missing {
             SubcallWarning::NoFinalOutput
         } else {
             SubcallWarning::None
@@ -385,6 +434,19 @@ impl Call {
             stderr_path: path(SubcallStream::Stderr),
             result_path: path(SubcallStream::Result),
             warning: self.warning.clone(),
+            event_log: self
+                .agy_log
+                .as_deref()
+                .is_some_and(timeline::AgyLog::available),
+            timeline_candidate: matches!(
+                self.rollout,
+                rollout::Link::Seeking(_) | rollout::Link::Bound(_)
+            ),
+            automatic_log: self
+                .output_stamps
+                .iter()
+                .position(Option::is_some)
+                .map(|i| LOG_STREAMS[i]),
         }
     }
 }
@@ -398,6 +460,7 @@ pub(super) struct Observer {
     retention: Retention,
     requested: bool,
     startup_reconciled: bool,
+    pub(super) alerts_since: Option<i64>,
     scan_due: Option<Instant>,
     following: Option<Follow>,
     pub(super) detail_hidden: bool,
@@ -776,6 +839,7 @@ impl Observer {
         }
         self.next_id += 1;
         let Candidate {
+            agy,
             details,
             stdout,
             rollout,
@@ -804,6 +868,31 @@ impl Observer {
         }
         call.rollout = rollout::Link::new(rollout, now);
         call.sample(now, wall_ms, self.retention.idle, stdout);
+        if let Some(hint) = agy {
+            let slot = self
+                .calls
+                .iter()
+                .filter(|c| {
+                    c.agy_log
+                        .as_ref()
+                        .is_some_and(|log| log.deadline().is_some())
+                })
+                .count()
+                < 4;
+            call.agy_log = Some(Box::new(timeline::AgyLog::new(
+                hint,
+                call.stdout.as_ref(),
+                process,
+                now,
+                slot,
+            )));
+        }
+        if self
+            .alerts_since
+            .is_none_or(|since| process.started_at / 1000 <= since)
+        {
+            call.announced = call.detected;
+        }
         call.published_cpu.1 = call.cpu;
         self.calls.push(call);
         true
@@ -858,11 +947,17 @@ impl Observer {
             .or_else(|| self.timeline.as_ref()?.due)
     }
 
-    fn tick_details(&mut self, now: Instant, events: &Events, round: &mut transcripts::ReadRound) {
-        if !self.detail_hidden {
-            self.tick_follow(now, events);
-            self.tick_timeline(now, events, round);
+    fn tick_details(
+        &mut self,
+        now: Instant,
+        events: &Events,
+        round: &mut transcripts::ReadRound,
+    ) -> bool {
+        if self.detail_hidden {
+            return false;
         }
+        self.tick_follow(now, events);
+        self.tick_timeline(now, events, round)
     }
 
     fn tick_follow(&mut self, now: Instant, events: &Events) {
@@ -902,12 +997,66 @@ impl Observer {
 impl State {
     fn agent_active(&self) -> bool {
         self.sessions.iter().any(|s| {
-            s.row.agent_kind != "shell"
-                && matches!(
-                    s.lifecycle(),
-                    Lifecycle::Running | Lifecycle::WaitingInput(_)
-                )
+            let status = if s.row.agent_kind == "shell" {
+                s.foreground_agent().map(|a| a.status)
+            } else {
+                Some(s.lifecycle())
+            };
+            matches!(
+                status,
+                Some(Lifecycle::Running | Lifecycle::WaitingInput(_))
+            )
         })
+    }
+
+    fn owned_threads(&self) -> HashSet<Uuid> {
+        self.sessions
+            .iter()
+            .filter_map(|s| {
+                Uuid::new(
+                    s.row
+                        .vendor_session_id
+                        .as_deref()?
+                        .as_bytes()
+                        .try_into()
+                        .ok()?,
+                )
+            })
+            .collect()
+    }
+
+    fn notify_subcall_alerts(&mut self) {
+        let enabled =
+            self.subcalls.alerts_since.is_some() && !self.app_active && self.inventory.known;
+        for call in &mut self.subcalls.calls {
+            let reasons = call.announced.take(call.detected);
+            if reasons.iter().all(Option::is_none) {
+                continue;
+            }
+            if !enabled
+                || !call.tracking.confirmed()
+                || !self.sessions.iter().any(|s| {
+                    s.uuid == call.session
+                        && s.core_id.is_some()
+                        && !s.replaying
+                        && !s.displaced
+                        && !s.row.closing
+                        && !s.ended()
+                })
+            {
+                continue;
+            }
+            for reason in reasons.into_iter().flatten() {
+                (self.events)(Event::Notification(
+                    call.session,
+                    &Notification {
+                        title: "子调用提醒".into(),
+                        body: format!("{} · {reason}", call.details.agent.as_str()),
+                    },
+                    Some(call.id),
+                ));
+            }
+        }
     }
 
     pub(super) fn subcall_deadline(&self, now: Instant) -> Option<Instant> {
@@ -917,6 +1066,7 @@ impl State {
             .chain(self.subcalls.expiry_deadline())
             .chain(self.subcalls.retry_deadline())
             .chain(self.subcalls.detail_deadline())
+            .chain(self.subcalls.agy_deadline())
             .min()
     }
 
@@ -950,24 +1100,19 @@ impl State {
                             pid: pid as i32,
                             started_at,
                         });
+                    let root = s.foreground_agent().map(|a| a.actor.image.process).or(root);
                     (s.uuid, root)
                 })
                 .collect();
             self.push.pending |= self.subcalls.scan(&roots, now, wall_ms);
-            let owned = self
-                .sessions
-                .iter()
-                .filter_map(|s| {
-                    Uuid::new(
-                        s.row
-                            .vendor_session_id
-                            .as_deref()?
-                            .as_bytes()
-                            .try_into()
-                            .ok()?,
-                    )
-                })
-                .collect();
+            self.notify_subcall_alerts();
+            let owned = self.owned_threads();
+            self.push.pending |= self.subcalls.probe_agy(
+                now,
+                wall_ms,
+                &owned,
+                reads.get_or_insert_with(transcripts::ReadRound::new),
+            );
             self.subcalls.probe_turns(
                 now,
                 wall_ms,
@@ -980,8 +1125,19 @@ impl State {
             self.push.pending |= self.subcalls.refresh(now, wall_ms, true, |process| {
                 process.liveness(crate::observe::start_time(process.pid))
             });
+            self.notify_subcall_alerts();
         }
-        self.subcalls.tick_details(
+        if self.subcalls.agy_deadline().is_some_and(|t| t <= now)
+            && let Ok(wall_ms) = model::now()
+        {
+            self.push.pending |= self.subcalls.probe_agy(
+                now,
+                wall_ms,
+                &self.owned_threads(),
+                reads.get_or_insert_with(transcripts::ReadRound::new),
+            );
+        }
+        self.push.pending |= self.subcalls.tick_details(
             now,
             &*self.events,
             reads.get_or_insert_with(transcripts::ReadRound::new),
@@ -989,12 +1145,14 @@ impl State {
     }
 
     pub(super) fn follow_timeline(&mut self, id: u64, subscription: u64) -> Result<(), Error> {
-        if !self
-            .subcalls
-            .calls
-            .iter()
-            .any(|call| call.id == id && call.details.agent == AgentKind::Codex)
-        {
+        if !self.subcalls.calls.iter().any(|call| {
+            call.id == id
+                && (call.details.agent == AgentKind::Codex
+                    || call
+                        .agy_log
+                        .as_deref()
+                        .is_some_and(timeline::AgyLog::available))
+        }) {
             return Err(Error::NotFound);
         }
         self.subcalls.following = None;

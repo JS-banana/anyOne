@@ -319,6 +319,7 @@ fn pid_reuse_or_a_different_owner_cannot_supply_the_missing_parent() {
     let mut observer = Observer::default();
     let mut add = |session, process, ancestors| {
         let candidate = Candidate {
+            agy: None,
             rollout: None,
             stdout: None,
             details: Details {
@@ -876,6 +877,7 @@ fn capacity_prefers_live_calls_and_evicts_the_earliest_end() {
                 started_at: 1_000_000
             },
             Candidate {
+                agy: None,
                 rollout: None,
                 details: Details {
                     agent: AgentKind::Codex,
@@ -1141,20 +1143,81 @@ fn tail_resets_appends_rotates_and_stops() {
 }
 
 #[test]
-fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
+fn redirected_pi_output_can_be_followed_but_never_authorizes_a_turn() {
     let daemon = Embedded::new();
     let home = daemon.home.path();
     let (mut db, _) = store::Store::open_at(home).unwrap();
     let rows = db.load().unwrap();
-    let runtime = Arc::new(daemon.runtime(Box::new(|_, _| {})));
     let mut state = State::new(
         db,
         rows,
-        runtime,
+        Arc::new(daemon.runtime(Box::new(|_, _| {}))),
         Arc::default(),
         home.into(),
         Arc::new(|_| {}),
     );
+    script(
+        home,
+        "pi",
+        r#"#!/bin/sh
+printf '%s\n' '{"reply":"one"}'
+printf '%s\n' 'usage limit' >&2
+printf '%s\n' "$$" > ready
+while [ -e keep ]; do /bin/sleep .02; done
+"#,
+    );
+    fs::write(home.join("keep"), b"").unwrap();
+    let root = Group::shell(
+        home,
+        "./pi --mode json -p fixture > events 2> warning & wait",
+    );
+    let pid = ready(home, "ready");
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    let scan = |state: &mut State| {
+        state
+            .subcalls
+            .scan(&roots, Instant::now(), model::now().unwrap());
+    };
+    scan(&mut state);
+    assert_eq!(state.subcalls.calls.len(), 1);
+    let call = &state.subcalls.calls[0];
+    assert_eq!(call.process.pid, pid);
+    assert_eq!(call.details.agent, AgentKind::Pi);
+    let id = call.id;
+    let path = home.join("events");
+    let inode = fs::metadata(&path).unwrap().ino();
+
+    // A separate file description can overwrite the same bytes without
+    // changing the observed process's descriptor position or the file size.
+    use std::os::unix::fs::FileExt;
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(b"two", b"{\"reply\":\"".len() as u64)
+        .unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{\"reply\":\"two\"}\n");
+    fs::remove_file(home.join("keep")).unwrap();
+    eventually(|| start_time(pid).unwrap().is_none());
+    scan(&mut state);
+    let rows = state.subcalls.snapshots(Instant::now());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].warning, SubcallWarning::Log("usage limit".into()));
+    state
+        .follow_subcall(Some((id, SubcallStream::Stdout)))
+        .unwrap();
+    assert!(matches!(state.follow_timeline(id, 1), Err(Error::NotFound)));
+    assert!(state.subcalls.timeline.is_none());
+    assert_eq!(state.subcalls.following.as_ref().unwrap().id, id);
+}
+
+fn ready_workspace(daemon: &Embedded, count: usize, events: Arc<Events>) -> State {
+    let home = daemon.home.path();
+    let (mut db, _) = store::Store::open_at(home).unwrap();
+    let rows = db.load().unwrap();
+    let runtime = Arc::new(daemon.runtime(Box::new(|_, _| {})));
+    let mut state = State::new(db, rows, runtime, Arc::default(), home.into(), events);
     let path = home.to_str().unwrap();
     let project = state
         .store
@@ -1174,7 +1237,7 @@ fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
         .unwrap()
         .id;
     let now = model::now().unwrap();
-    for _ in 0..15 {
+    for _ in 0..count {
         let id = uuid();
         let row = state
             .store
@@ -1193,6 +1256,321 @@ fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
             .unwrap();
         state.sessions.push(model::Session::new(id, row));
     }
+    state
+}
+
+#[test]
+fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
+    let daemon = Embedded::new();
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let captured = notices.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| {
+            if let Event::Notification(owner, note, Some(id)) = event {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push((owner, id, note.title.clone(), note.body.clone()));
+            }
+        }),
+    );
+    let owner = state.sessions[0].uuid;
+    state.sessions[0].core_id = Some(7);
+    state.sessions[0].row.title = Some("private title".into());
+    state.inventory.known = true;
+    let add = |state: &mut State, id: u64| {
+        state.subcalls.calls.push(Call::new(
+            id,
+            owner,
+            Fingerprint {
+                pid: -(id as i32),
+                started_at: 1,
+            },
+            Details {
+                agent: AgentKind::Codex,
+                model: Some("private model".into()),
+                effort: None,
+                cwd: Some("/private/path".into()),
+                output: None,
+            },
+            Tracking::new(0, None, Vec::new()),
+            Instant::now(),
+        ))
+    };
+    let dir = temp();
+    let warn = |state: &mut State, warning: SubcallWarning| {
+        let c = state.subcalls.calls.last_mut().unwrap();
+        if let SubcallWarning::Log(line) = &warning {
+            let path = dir.path().join(format!("{}.log", c.id));
+            fs::write(&path, format!("usage limit {line}\n")).unwrap();
+            let meta = path.metadata().unwrap();
+            c.stderr = Some(OutputFile {
+                path,
+                device: meta.dev(),
+                inode: meta.ino(),
+                len: meta.len(),
+            });
+        }
+        if matches!(warning, SubcallWarning::NoFinalOutput) {
+            c.details.output = Some(dir.path().join("missing"));
+        }
+        c.update_warning(
+            matches!(warning, SubcallWarning::WaitingStdin),
+            matches!(warning, SubcallWarning::NoFinalOutput),
+        );
+        state.notify_subcall_alerts();
+    };
+    add(&mut state, 1);
+    warn(&mut state, SubcallWarning::Log("secret prompt".into()));
+    state.command(1, Action::SetSubcallAlerts(true));
+    state.notify_subcall_alerts();
+    state.app_active = true;
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    state.app_active = false;
+    state.notify_subcall_alerts();
+    assert!(notices.lock().unwrap().is_empty());
+
+    add(&mut state, 2);
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    warn(&mut state, SubcallWarning::None);
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    warn(&mut state, SubcallWarning::Log("secret prompt".into()));
+    warn(&mut state, SubcallWarning::Log("secret result".into()));
+    add(&mut state, 3);
+    warn(&mut state, SubcallWarning::Log("private notes".into()));
+    assert_eq!(
+        &*notices.lock().unwrap(),
+        &[
+            (
+                owner,
+                2,
+                "子调用提醒".into(),
+                "codex · 可能在等待标准输入".into()
+            ),
+            (owner, 2, "子调用提醒".into(), "codex · 日志中有告警".into()),
+            (owner, 3, "子调用提醒".into(), "codex · 日志中有告警".into()),
+        ]
+    );
+    assert!(!state.sessions[0].row.unread);
+    state.sessions[0].replaying = true;
+    add(&mut state, 4);
+    warn(&mut state, SubcallWarning::Log("secret".into()));
+    state.sessions[0].replaying = false;
+    state.notify_subcall_alerts();
+    state.inventory.known = false;
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    state.inventory.known = true;
+    state.notify_subcall_alerts();
+    state.command(2, Action::SetSubcallAlerts(false));
+    warn(&mut state, SubcallWarning::NoFinalOutput);
+    assert_eq!(notices.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn automatic_details_require_a_sampled_file_not_a_declared_path() {
+    let tmp = temp();
+    let dir = tmp.path();
+    script(dir, "codex", FAKE);
+    fs::write(dir.join("keep"), b"").unwrap();
+    let group = Group::shell(
+        dir,
+        r#"
+        KEEP=keep READY=null.pid ./codex exec --ephemeral -o /dev/null task &
+        KEEP=keep READY=file.pid ./codex exec --ephemeral -o output task &
+        wait
+    "#,
+    );
+    let null = ready(dir, "null.pid");
+    let file = ready(dir, "file.pid");
+    let mut observer = Observer::default();
+    let roots = HashMap::from([(uuid(), Some(group.root()))]);
+    let now = Instant::now();
+    let wall = model::now().unwrap();
+    assert!(observer.scan(&roots, now, wall));
+    let rows = observer.snapshots(now);
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        // Keep paths for manual following, including not-yet-created targets.
+        assert!(row.result_path.is_some());
+        assert!(!row.timeline_candidate);
+        assert_eq!(row.automatic_log, None);
+    }
+
+    fs::write(dir.join("output"), b"").unwrap();
+    let later = now + SCAN_INTERVAL;
+    observer.scan(&roots, later, wall + 1000);
+    let rows = observer.snapshots(later);
+    let stream = |pid| rows.iter().find(|c| c.pid == pid).unwrap().automatic_log;
+    assert_eq!(stream(null), None);
+    assert_eq!(stream(file), Some(SubcallStream::Result));
+}
+
+#[test]
+fn alerts_evaluate_the_real_log_and_final_output_even_after_a_retry() {
+    let daemon = Embedded::new();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let sink = observed.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| {
+            if let Event::Notification(_, note, Some(id)) = event {
+                sink.lock().unwrap().push((id, note.body.clone()));
+            }
+        }),
+    );
+    let owner = state.sessions[0].uuid;
+    state.sessions[0].core_id = Some(1);
+    state.inventory.known = true;
+    state.command(1, Action::SetSubcallAlerts(true));
+    let tmp = temp();
+    let dir = tmp.path();
+    for (id, log, confirmed) in [(1, true, true), (2, false, true), (3, false, false)] {
+        let marker = dir.join("ready");
+        let group = Group::shell(
+            dir,
+            if log {
+                "exec 2>log; echo 'usage limit: secret' >&2; echo ok > ready; exec /bin/sleep 15"
+            } else {
+                "echo ok >ready; exec /bin/sleep 15"
+            },
+        );
+        eventually(|| marker.exists());
+        let now = Instant::now();
+        let mut call = Call::new(
+            id,
+            owner,
+            group.root(),
+            Details {
+                agent: AgentKind::Codex,
+                model: None,
+                effort: None,
+                cwd: None,
+                output: Some(dir.join("empty")),
+            },
+            Tracking::new(1000, None, Vec::new()),
+            now,
+        );
+        call.sample(now, 1000, Duration::from_secs(45), None);
+        assert_eq!(matches!(call.warning, SubcallWarning::Log(_)), log);
+        state.subcalls.calls.push(call);
+        state.app_active = true;
+        state.notify_subcall_alerts();
+        state.app_active = false;
+        fs::remove_file(marker).unwrap();
+        drop(group);
+        if !log {
+            state
+                .subcalls
+                .refresh(now, 1001, false, |_| Liveness::Unconfirmed);
+        }
+        state
+            .subcalls
+            .refresh(now + Duration::from_secs(31), 32_000, false, |_| {
+                if confirmed {
+                    Liveness::Ended
+                } else {
+                    Liveness::Unconfirmed
+                }
+            });
+        state.notify_subcall_alerts();
+        state.notify_subcall_alerts();
+        assert_eq!(
+            matches!(
+                state.subcalls.calls.last().unwrap().warning,
+                SubcallWarning::Log(_)
+            ),
+            log
+        );
+    }
+    assert_eq!(
+        &*observed.lock().unwrap(),
+        &[
+            (1, "codex · 已结束，没有最终输出".to_string()),
+            (2, "codex · 已结束，没有最终输出".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn recovered_call_reports_missing_output_only_on_confirmed_exit() {
+    let daemon = Embedded::new();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let sink = observed.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| {
+            if let Event::Notification(_, note, Some(id)) = event {
+                sink.lock().unwrap().push((id, note.body.clone()));
+            }
+        }),
+    );
+    state.app_active = false;
+    state.sessions[0].core_id = Some(1);
+    state.inventory.known = true;
+    state.command(1, Action::SetSubcallAlerts(true));
+
+    let tmp = temp();
+    let dir = tmp.path();
+    script(dir, "codex", FAKE);
+    fs::write(dir.join("keep"), b"").unwrap();
+    let root = Group::shell(
+        dir,
+        "KEEP=keep READY=started ./codex exec -o result task & wait",
+    );
+    let roots = HashMap::from([(state.sessions[0].uuid, Some(root.root()))]);
+    let pid = ready(dir, "started");
+    let now = Instant::now();
+    let wall = model::now().unwrap();
+    assert!(state.subcalls.scan(&roots, now, wall));
+    let id = state.subcalls.calls[0].id;
+    assert_eq!(state.subcalls.calls[0].process.pid, pid);
+    state
+        .subcalls
+        .refresh(now, wall, false, |_| Liveness::Unconfirmed);
+    let later = now + Duration::from_secs(31);
+    assert!(
+        state
+            .subcalls
+            .refresh(later, wall + 31000, true, |_| Liveness::Unconfirmed)
+    );
+    assert!(state.subcalls.calls[0].ended.is_some());
+    assert_ne!(
+        state.subcalls.calls[0].warning,
+        SubcallWarning::NoFinalOutput
+    );
+    state.notify_subcall_alerts();
+    assert!(observed.lock().unwrap().is_empty());
+
+    state.subcalls.scan(&roots, later, wall + 31000);
+    assert_eq!(state.subcalls.calls.len(), 1);
+    assert_eq!(state.subcalls.calls[0].id, id);
+    assert!(state.subcalls.calls[0].ended.is_none());
+    state.notify_subcall_alerts();
+    assert!(observed.lock().unwrap().is_empty());
+
+    fs::remove_file(dir.join("keep")).unwrap();
+    eventually(|| start_time(pid).unwrap().is_none());
+    state
+        .subcalls
+        .refresh(later + SCAN_INTERVAL, wall + 32000, false, |process| {
+            process.liveness(start_time(process.pid))
+        });
+    state.notify_subcall_alerts();
+    state.notify_subcall_alerts();
+    assert_eq!(
+        &*observed.lock().unwrap(),
+        &[(id, "codex · 已结束，没有最终输出".to_string())]
+    );
+}
+
+#[test]
+fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
+    let daemon = Embedded::new();
+    let mut state = ready_workspace(&daemon, 15, Arc::new(|_| {}));
     let start = Instant::now();
     state.subcalls.reconciled();
     state.tick_subcalls(start, None);
@@ -1342,6 +1720,7 @@ fn uncertain_pids_retry_without_full_scans_and_end_at_last_confirmation() {
         started_at: 1_000_000,
     };
     let candidate = || Candidate {
+        agy: None,
         rollout: None,
         details: Details {
             agent: AgentKind::Codex,

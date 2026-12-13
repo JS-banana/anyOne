@@ -11,6 +11,7 @@ pub(super) struct Invocation<'a> {
     pub cd: Option<&'a Path>,
     pub output: Option<&'a Path>,
     pub codex_run: Option<CodexRun>,
+    pub agy_run: Option<AgyRun<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,11 +41,68 @@ enum Arity {
     List,
 }
 
+// agy accepts one or two dashes for a named flag. Use this only to
+// discover calls, skip their operands, and account for competing writers.
+fn agy_flag(option: &[u8]) -> &[u8] {
+    option
+        .strip_prefix(b"--")
+        .or_else(|| option.strip_prefix(b"-"))
+        .unwrap_or_default()
+}
+
 // Startup flags from the CLI references and the captured --help facts in
 // docs/03-architecture-spec.md §9. The lists model consumption, not display.
 fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
     use AgentKind::*;
     use Arity::*;
+    if agent == Agy {
+        return Some(match agy_flag(option) {
+            b"c"
+            | b"continue"
+            | b"dangerously-skip-permissions"
+            | b"disable-slash-commands"
+            | b"verbose"
+            | b"sandbox"
+            | b"remote-agent"
+            | b"new-project"
+            | b"remote-control" => Flag,
+            b"p"
+            | b"print"
+            | b"prompt"
+            | b"r"
+            | b"resume"
+            | b"conversation"
+            | b"i"
+            | b"prompt-interactive"
+            | b"print-timeout"
+            | b"project"
+            | b"log-file"
+            | b"m"
+            | b"model"
+            | b"effort"
+            | b"agent"
+            | b"add-dir"
+            | b"settings"
+            | b"mode"
+            | b"input-format"
+            | b"output-format"
+            | b"json-schema"
+            | b"mcp-config"
+            | b"allowedTools"
+            | b"allowed-tools"
+            | b"disallowedTools"
+            | b"disallowed-tools"
+            | b"tools"
+            | b"agents"
+            | b"fallback-model"
+            | b"system-prompt"
+            | b"append-system-prompt"
+            | b"system-prompt-file"
+            | b"append-system-prompt-file"
+            | b"session-id" => Value,
+            _ => return None,
+        });
+    }
     Some(match (agent, option) {
         (_, b"-m" | b"--model") => Value,
         (
@@ -108,7 +166,7 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"--setting-sources",
         ) => List,
         (
-            Claude | Agy | Pi,
+            Claude | Pi,
             b"--system-prompt"
             | b"--append-system-prompt"
             | b"--system-prompt-file"
@@ -120,7 +178,7 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"--output-format"
             | b"--json-schema",
         ) => Value,
-        (Claude | Agy, b"--effort" | b"--agent" | b"--agents" | b"--fallback-model") => Value,
+        (Claude, b"--effort" | b"--agent" | b"--agents" | b"--fallback-model") => Value,
         (Claude, b"-r" | b"--resume" | b"--from-pr" | b"--remote-control" | b"--rc") => Optional,
         (
             Claude,
@@ -140,23 +198,7 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"--remote-control-session-name",
         ) => Value,
         (
-            Agy,
-            b"--add-dir"
-            | b"--mcp-config"
-            | b"--allowedTools"
-            | b"--allowed-tools"
-            | b"--disallowedTools"
-            | b"--disallowed-tools"
-            | b"--tools"
-            | b"--conversation"
-            | b"-i"
-            | b"--prompt-interactive"
-            | b"--print-timeout"
-            | b"--project"
-            | b"--log-file",
-        ) => Value,
-        (
-            Claude | Agy,
+            Claude,
             b"-c"
             | b"--continue"
             | b"--dangerously-skip-permissions"
@@ -171,6 +213,7 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"-d"
             | b"--no-chrome"
             | b"--chrome"
+            | b"--restricted"
             | b"--no-session-persistence"
             | b"--strict-mcp-config"
             | b"--fork-session"
@@ -183,8 +226,6 @@ fn arity(agent: AgentKind, option: &[u8]) -> Option<Arity> {
             | b"--replay-user-messages"
             | b"--exclude-dynamic-system-prompt-sections",
         ) => Flag,
-        (Agy, b"--sandbox" | b"--remote-agent" | b"--new-project" | b"--remote-control") => Flag,
-        (Agy, b"-p" | b"--print") => Value,
         (Claude | Pi, b"-p" | b"--print") => Flag,
         (Pi, b"--list-models") => Optional,
         (
@@ -373,10 +414,15 @@ fn has_one_shot_marker(agent: AgentKind, mut args: &[&OsStr]) -> bool {
                     return false;
                 }
             }
-        } else if agent != AgentKind::Codex
-            && matches!(option, b"-p" | b"--print")
-            && (agent == AgentKind::Agy || inline.is_none())
-        {
+        } else if option == b"--" {
+            return false;
+        } else if match agent {
+            AgentKind::Agy => matches!(agy_flag(option), b"p" | b"print" | b"prompt"),
+            AgentKind::Claude | AgentKind::Pi => {
+                matches!(option, b"-p" | b"--print") && inline.is_none()
+            }
+            _ => false,
+        } {
             return true;
         } else if let Some(arity) = arity(agent, option) {
             take_value(arity, inline, &mut args);
@@ -412,12 +458,197 @@ pub(super) fn parse<'a>(
         _ if claude_version(program) || claude_version(executable) => AgentKind::Claude,
         _ => return None,
     };
-    let end = args
-        .iter()
-        .position(|&arg| arg == "--")
-        .unwrap_or(args.len());
-    let args = &args[..end];
+    // agy can take "--" as a flag value. Its scans consume operands
+    // before recognizing an end-of-options marker.
+    let args = if agent == AgentKind::Agy {
+        args
+    } else {
+        args.split(|&arg| arg == "--").next()?
+    };
     has_one_shot_marker(agent, args).then(|| extract(agent, args))
+}
+
+pub(super) struct AgyRun<'a> {
+    pub claims: Vec<Uuid>,
+    pub prompt: Option<&'a str>,
+}
+
+fn agy_run<'a>(args: &[&'a OsStr]) -> Option<AgyRun<'a>> {
+    // A command that cannot publish events can still be a competing
+    // writer. Reserve an explicit UUID independently of body authorization.
+    if let Some(run) = agy_print(args) {
+        return Some(run);
+    }
+    let mut rest = args;
+    let mut claims = Vec::new();
+    while let Some((&raw, tail)) = rest.split_first() {
+        rest = tail;
+        if raw == "--" {
+            break;
+        }
+        let (option, inline) = split_option(raw);
+        let Some(shape) = arity(AgentKind::Agy, option) else {
+            continue;
+        };
+        if let Some(value) = take_value(shape, inline, &mut rest)
+            && matches!(agy_flag(option), b"r" | b"resume" | b"conversation")
+            && let Ok(raw) = value.as_bytes().try_into()
+            && let Some(id) = Uuid::new(raw)
+        {
+            claims.push(id);
+        }
+    }
+    // Multiple spellings may be combined. Don't guess which one wins.
+    claims.sort_unstable();
+    claims.dedup();
+    (!claims.is_empty()).then_some(AgyRun {
+        claims,
+        prompt: None,
+    })
+}
+
+// Restrict event attribution to a direct local print invocation.
+fn agy_print<'a>(mut args: &[&'a OsStr]) -> Option<AgyRun<'a>> {
+    let mut resume = None;
+    let mut prompt = None;
+    let mut format = None;
+    while let Some((&raw, rest)) = args.split_first() {
+        args = rest;
+        let (option, inline) = split_option(raw);
+        match option {
+            b"--sandbox" | b"--disable-slash-commands" | b"--verbose" if inline.is_none() => {
+                continue;
+            }
+            b"-p" | b"--print" | b"--prompt" | b"--conversation" | b"-r" | b"--resume"
+            | b"--output-format" | b"--print-timeout" | b"--model" | b"--effort"
+            | b"--settings" | b"--mode" | b"--input-format" | b"--add-dir" => (),
+            _ => return None,
+        }
+        let value = take_value(Arity::Value, inline, &mut args)?.to_str()?;
+        if value.is_empty() || (inline.is_none() && value.starts_with('-')) {
+            return None;
+        }
+        match option {
+            b"-p" | b"--print" | b"--prompt" => {
+                if prompt.replace(value).is_some()
+                    || value.trim().is_empty()
+                    || value.len() > 64 * 1024
+                    || value.contains("</USER_REQUEST>")
+                {
+                    return None;
+                }
+            }
+            b"--conversation" | b"-r" | b"--resume" => {
+                let id = Uuid::new(value.as_bytes().try_into().ok()?)?;
+                if resume.replace(id).is_some() {
+                    return None;
+                }
+            }
+            b"--input-format" if value != "text" => return None,
+            b"--output-format" if format.replace(value).is_some() => return None,
+            _ => (),
+        }
+    }
+    let prompt = prompt.filter(|_| format == Some("json"));
+    (resume.is_some() || prompt.is_some()).then(|| AgyRun {
+        claims: resume.into_iter().collect(),
+        prompt,
+    })
+}
+
+// Only the actual foreground executable and a matching live protocol
+// report may authorize a temporary identity. Never use argv[0] alone.
+pub(super) fn interactive<'a>(args: &[&'a OsStr], executable: &Path) -> Option<Invocation<'a>> {
+    let (argv0, rest) = args.split_first()?;
+    let name = Path::new(argv0).file_name()?.to_str()?;
+    let program = executable.file_name()?.to_str()?;
+    let (agent, args) = match program {
+        "codex" | "agy" | "pi" | "claude" if name == program => (AgentKind::parse(program)?, rest),
+        _ if claude_version(executable) && (name == "claude" || name == program) => {
+            (AgentKind::Claude, rest)
+        }
+        "node" | "bun" if name == "pi" && rest.iter().all(|arg| arg.is_empty()) => {
+            (AgentKind::Pi, rest)
+        }
+        "node" | "bun" if name == program => {
+            let (script, params) = rest.split_first()?;
+            if Path::new(script).file_name()? != "pi" {
+                return None;
+            }
+            (AgentKind::Pi, params)
+        }
+        _ => return None,
+    };
+    let end = args.iter().position(|&a| a == "--").unwrap_or(args.len());
+    let args = &args[..end];
+    if has_one_shot_marker(agent, args) {
+        return None;
+    }
+    let mut tail = args;
+    let mut first = true;
+    while let Some((&arg, rest)) = tail.split_first() {
+        tail = rest;
+        let (name, inline) = split_option(arg);
+        if !name.starts_with(b"-") {
+            if first
+                && match agent {
+                    AgentKind::Codex => matches!(
+                        name,
+                        b"exec"
+                            | b"e"
+                            | b"app-server"
+                            | b"exec-server"
+                            | b"mcp"
+                            | b"mcp-server"
+                            | b"login"
+                            | b"logout"
+                            | b"review"
+                            | b"app"
+                            | b"cloud"
+                            | b"completion"
+                            | b"debug"
+                            | b"sandbox"
+                    ),
+                    AgentKind::Claude => matches!(
+                        name,
+                        b"mcp" | b"doctor" | b"auth" | b"plugin" | b"install" | b"update"
+                    ),
+                    AgentKind::Agy => matches!(
+                        name,
+                        b"models" | b"usage" | b"conversations" | b"help" | b"install"
+                    ),
+                    AgentKind::Pi => matches!(name, b"install" | b"remove" | b"update" | b"list"),
+                    AgentKind::Shell => true,
+                }
+            {
+                return None;
+            }
+            first = false;
+            continue;
+        }
+        if matches!(
+            name,
+            b"--help"
+                | b"-h"
+                | b"--version"
+                | b"--remote"
+                | b"--remote-agent"
+                | b"--remote-control"
+                | b"--print"
+                | b"--output-format"
+                | b"--input-format"
+                | b"--list-models"
+                | b"--export"
+        ) || (agent == AgentKind::Agy && name == b"--prompt")
+            || (agent == AgentKind::Pi && name == b"--mode")
+        {
+            return None;
+        }
+        if let Some(shape) = arity(agent, name) {
+            take_value(shape, inline, &mut tail);
+        }
+    }
+    Some(extract(agent, args))
 }
 
 // A process node can survive ambiguous flags. Reading a transcript requires
@@ -462,6 +693,7 @@ fn extract<'arg>(agent: AgentKind, mut args: &[&'arg OsStr]) -> Invocation<'arg>
         effort: None,
         cd: None,
         output: None,
+        agy_run: (agent == AgentKind::Agy).then(|| agy_run(args)).flatten(),
         codex_run: (agent == AgentKind::Codex)
             .then(|| codex_run(args))
             .flatten(),
@@ -526,6 +758,117 @@ mod tests {
         parse_with_stdout(args, executable, || {
             panic!("ordinary argv must not probe stdout")
         })
+    }
+
+    #[test]
+    fn agy_equivalent_flags_reserve_the_uuid_without_authorizing_events() {
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let claim = |flags: &[&str]| {
+            let argv: Vec<_> = flags.iter().map(OsStr::new).collect();
+            let run = parse(&argv, Path::new("/bin/agy"))?.agy_run?;
+            assert!(run.prompt.is_none(), "noncanonical flags must be log-only");
+            Some(run.claims)
+        };
+        let expected = Uuid::new(id.as_bytes().try_into().unwrap()).unwrap();
+        for flags in [
+            &["agy", "-conversation", id, "-p", "go"][..],
+            &["agy", &format!("--r={id}"), "-p", "go"],
+            &["agy", "-resume", id, "-prompt", "go"],
+            &["agy", "--conversation", id, "--p=go"],
+            &["agy", &format!("-conversation={id}"), "-print", "go"],
+            &["agy", "--resume", id, "-r", id, "-p", "go"],
+            &["agy", "-p", "--", "--r", id],
+        ] {
+            let mut args = flags.to_vec();
+            args.push("--output-format=json");
+            assert_eq!(claim(&args), Some(vec![expected]), "{args:?}");
+        }
+        let other = "23456789-1234-1234-1234-123456789abc";
+        assert_eq!(
+            claim(&["agy", "-r", other, "-conversation", id, "--p=go"]),
+            Some(vec![
+                expected,
+                Uuid::new(other.as_bytes().try_into().unwrap()).unwrap()
+            ])
+        );
+        let operand = format!("-conversation={id}");
+        assert_eq!(claim(&["agy", "-settings", &operand, "-p", "go"]), None);
+        assert_eq!(claim(&["agy", "--p", &operand]), None);
+        assert_eq!(claim(&["agy", "-p", "go", "--", &operand]), None);
+        assert_eq!(claim(&["agy", "---r", id, "-p", "go"]), None);
+    }
+
+    #[test]
+    fn agy_single_print_requires_an_unambiguous_local_json_request() {
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let run = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(OsStr::new).collect();
+            let p = parse(&args, Path::new("/bin/agy"))?;
+            let request = p.agy_run?;
+            assert!(request.claims.len() <= 1);
+            Some((
+                request.claims.first().copied(),
+                request.prompt.map(str::to_owned),
+            ))
+        };
+        assert_eq!(
+            run(&[
+                "agy",
+                "--sandbox",
+                "--settings",
+                "{}",
+                "--model",
+                "gemini-4-neon-high",
+                "--output-format",
+                "json",
+                "-p",
+                "hi"
+            ]),
+            Some((None, Some("hi".into())))
+        );
+        for option in ["--conversation", "--resume", "-r"] {
+            let uuid = Uuid::new(id.as_bytes().try_into().unwrap());
+            for flags in [
+                [
+                    "agy",
+                    "--dangerously-skip-permissions",
+                    option,
+                    id,
+                    "--output-format=json",
+                    "-p",
+                    "again",
+                ],
+                ["agy", option, id, "--agent", "custom", "-p", "again"],
+            ] {
+                assert_eq!(run(&flags), Some((uuid, None)));
+            }
+            assert_eq!(
+                run(&["agy", option, id, "--output-format=json", "--prompt=go"]),
+                Some((uuid, Some("go".into())))
+            );
+            assert_eq!(
+                run(&["agy", "--print", "hi", option, id]),
+                Some((uuid, None))
+            );
+        }
+        for tail in [
+            &["--continue"][..],
+            &["--project", "x"],
+            &["--remote-agent"],
+            &["--input-format", "stream-json"],
+            &["--conversation", "unknown"],
+            &["--output-format", "text"],
+            &["-p", "another"],
+            &["--weird"],
+            &["other"],
+        ] {
+            let mut args = vec!["agy", "--output-format", "json", "-p", "go"];
+            args.extend_from_slice(tail);
+            assert_eq!(run(&args), None);
+        }
+        assert!(run(&["agy", "--output-format", "json", "-p", "-"]).is_none());
+        assert!(run(&["agy", "--output-format", "json", "-p", "</USER_REQUEST>"]).is_none());
+        assert!(run(&["agy", "--output-format", "json", "--", "-p", "anything"]).is_none());
     }
 
     #[test]

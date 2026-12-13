@@ -12,6 +12,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     rootView: WorkspaceSidebar(state: sidebarState))
   private var sidebar: NSSplitViewItem { split.splitViewItems[0] }
   private var sidebarPreferences = SidebarPreferences()
+  private(set) var terminalFontSize = TerminalFontSize.standard
+  var onTerminalFontSizeChanged: ((TerminalFontSize) -> Void)?
   private var restoringSidebar = false
   private var sidebarTarget: Bool?
   private var sidebarCollapseObservation: NSKeyValueObservation?
@@ -395,6 +397,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  func setSubcallPreferences(_ value: SubcallPreferences) {
+    sidebarPreferences.subcalls = value
+    updateSubcallObservation()
+  }
+
   func setSidebarPreferences(_ preferences: SidebarPreferences, persist: Bool) {
     sidebarPreferences = preferences
     savesSidebar = persist && window.instance == .standard
@@ -403,13 +410,33 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateSidebar()
   }
 
-  func connect(_ workspace: WorkspaceRuntime) {
+  func configureStandaloneFont(_ value: TerminalFontSize) {
+    guard workspace == nil, let terminal else { return }
+    terminalFontSize = value
+    terminal.setFontSize(value)
+    window.handleShortcut = { [weak self] action in
+      guard case .fontSize = action else { return false }
+      return self?.perform(action) == true
+    }
+  }
+
+  func changeTerminalFontSize(_ change: TerminalFontSize.Change) {
+    let next = terminalFontSize.applying(change)
+    guard next != terminalFontSize else { return }
+    terminalFontSize = next
+    terminal?.setFontSize(next)
+    onTerminalFontSizeChanged?(next)
+  }
+
+  func connect(_ workspace: WorkspaceRuntime, fontSize: TerminalFontSize = .standard) {
+    terminalFontSize = fontSize
     self.workspace = workspace
     if mainWindowVisible { workspace.submit(.setWindowVisible(true)) }
     window.handleShortcut = { [weak self] action in self?.perform(action) == true }
     sidebarState.canManage = true
     welcome.rootView.canAdd = true
     let terminal = TerminalView(workspace: workspace)
+    terminal.setFontSize(fontSize)
     terminal.isHidden = true
     terminalPane.install(terminal)
     self.terminal = terminal
@@ -454,13 +481,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminal?.bind(to: nil)
     }
     updateWorkspacePresentation()
-    sidebarState.observeSubcalls(in: snapshot, after: previous)
     companion.update(
       snapshot: snapshot, previous: previous, window: window, sidebar: sidebarState,
       terminal: terminal, selected: selection,
       canPresent: window.isKeyWindow && isWindowVisible && !sidebar.isCollapsed
         && sidebarTarget == nil && launchPopover == nil && changesPopover == nil
         && historyPopover == nil && quotaPopover == nil)
+    if let call = sidebarState.observeSubcalls(in: snapshot, after: previous) {
+      offerSubcallDetails(call)
+    }
     if let history = historyPopover,
       previous?.historyRevision != snapshot.historyRevision
         || previous?.projects.map(\.name) != snapshot.projects.map(\.name)
@@ -528,14 +557,52 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  private func offerSubcallDetails(_ call: WorkspaceSnapshot.Subcall) {
+    guard sidebarPreferences.subcalls.autoOpen, subcallDrawer == nil,
+      let terminal, terminal.inputSession?.id == selectedSession?.coreID
+    else { return }
+    let reading = logFollowRevision
+    let selected = selectionRevision
+    terminal.whenSafeToPresentDetails { [weak self] in
+      guard let self, self.logFollowRevision == reading, self.selectionRevision == selected,
+        self.sidebarPreferences.subcalls.autoOpen, self.subcallDrawer == nil,
+        self.window.isKeyWindow, self.isWindowVisible, self.window.attachedSheet == nil,
+        !self.window.inLiveResize, self.snapshotValue?.appActive == true,
+        self.snapshotValue?.focused == call.session, self.selection == call.session,
+        let current = self.snapshotValue?.subcallsBySession[call.session]?.first(where: {
+          $0.id == call.id
+        }),
+        current.isRunning, current.hasAutomaticDetails, let terminal = self.terminal,
+        terminal.inputSession?.id == self.selectedSession?.coreID,
+        self.terminalPane.canShowAutomatically(cursor: terminal.cursor?.cellFromTop)
+      else { return }
+      self.presentSubcall(current, focus: false)
+    }
+  }
+
+  func revealNotification(_ target: WorkspaceNotificationTarget) {
+    guard let snapshot = snapshotValue,
+      let session = snapshot.sessions.first(where: { $0.id == target.session })
+    else { return }
+    let call = target.call(in: snapshot)
+    if target.isSubcall && call == nil { closeSubcallDrawer(restoreFocus: false) }
+    revealProject(session.projectID)
+    selectSession(session.id)
+    if let call { openSubcall(call) }
+  }
+
   func openSubcall(_ requested: WorkspaceSnapshot.Subcall) {
+    presentSubcall(requested, focus: true)
+  }
+
+  private func presentSubcall(_ requested: WorkspaceSnapshot.Subcall, focus: Bool) {
     guard
       let call = snapshotValue?.subcallsBySession[requested.session]?.first(where: {
         $0.id == requested.id
       })
     else { return }
     if subcallDrawer?.call.id == call.id {
-      subcallDrawer?.focus()
+      if focus { subcallDrawer?.focus() }
       return
     }
     let drawer = WorkspaceSubcallDrawer(
@@ -553,17 +620,17 @@ final class MainWindow: NSObject, NSWindowDelegate {
     subcallDrawer = drawer
     sidebarState.viewedSubcallID = call.id
     terminalPane.showDrawer(drawer)
-    if call.agentKind == "codex" {
+    if focus ? call.hasTimeline : call.timelineCandidate {
       followSubcallTimeline()
     } else {
-      followSubcallLog(drawer.streams.first)
+      followSubcallLog(focus ? drawer.streams.first : call.automaticLog)
     }
     updateTimeRefresh()
-    drawer.focus()
+    if focus { drawer.focus() }
   }
 
   private func followSubcallTimeline() {
-    guard let drawer = subcallDrawer else { return }
+    guard let drawer = subcallDrawer, drawer.call.hasTimeline else { return }
     logFollowRevision &+= 1
     drawer.selectTimeline(subscription: logFollowRevision)
     startSubcallFollow(.followSubcallTimeline(drawer.call.id, logFollowRevision))
@@ -624,9 +691,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     terminalPane.showDrawer(nil)
     logFollowRevision &+= 1
     stopSubcallFollow(revision: logFollowRevision)
-    if restoreFocus, let terminal, !terminal.isHidden, !terminal.failed {
-      window.makeFirstResponder(terminal)
-    }
+    if restoreFocus { restoreTerminalFocusIfNeeded() }
     updateTimeRefresh()
   }
 
@@ -721,13 +786,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func updateSubcallObservation() {
-    guard NSApp?.isActive == true, window.isKeyWindow, isWindowVisible, !sidebar.isCollapsed,
-      let selected = selectedSession, !sidebarPreferences.collapsed.contains(selected.projectID)
+    guard NSApp?.isActive == true, window.isKeyWindow, isWindowVisible,
+      let selected = selectedSession
     else {
       sidebarState.watchSubcalls(of: nil)
       return
     }
-    sidebarState.watchSubcalls(of: selected)
+    let listed = !sidebar.isCollapsed && !sidebarPreferences.collapsed.contains(selected.projectID)
+    sidebarState.watchSubcalls(of: selected, listed: listed)
   }
 
   private func updateSidebar() {
@@ -783,7 +849,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func snapshotCompanionPNG() -> Data? {
     guard
       let session = snapshotValue?.sessions.first(where: {
-        WorkspaceSessionStatus($0.lifecycle).needsInput
+        WorkspaceSessionStatus($0.displayedStatus).needsInput
       })
     else { return nil }
     window.contentView?.layoutSubtreeIfNeeded()
@@ -947,6 +1013,15 @@ extension MainWindow {
     if !visible.isEmpty { workspace.submit(.refreshGit(visible)) }
   }
 
+  func restoreTerminalFocusIfNeeded() {
+    // A transient panel has its own responder. Keep the underlying reader
+    // and selection intact until the user explicitly returns to the terminal.
+    guard subcallDrawer == nil, let terminal, window.firstResponder !== terminal,
+      !terminal.isHidden, !terminal.failed
+    else { return }
+    window.makeFirstResponder(terminal)
+  }
+
   func openChanges(_ id: Int64) {
     guard let workspace, let container = window.contentView,
       let project = snapshotValue?.projects.first(where: { $0.id == id }),
@@ -962,9 +1037,7 @@ extension MainWindow {
     changes.onDismiss = { [weak self, weak changes] in
       guard let self, self.changesPopover === changes else { return }
       self.changesPopover = nil
-      if let terminal = self.terminal, !terminal.isHidden, !terminal.failed {
-        self.window.makeFirstResponder(terminal)
-      }
+      self.restoreTerminalFocusIfNeeded()
     }
     changes.state.onOpen = { [weak self, weak changes] file in
       changes?.close()
@@ -1025,9 +1098,7 @@ extension MainWindow {
     history.onDismiss = { [weak self, weak history] in
       guard let self, self.historyPopover === history else { return }
       self.historyPopover = nil
-      if let terminal = self.terminal, !terminal.isHidden, !terminal.failed {
-        self.window.makeFirstResponder(terminal)
-      }
+      self.restoreTerminalFocusIfNeeded()
     }
     history.state.onQuery = { [weak self, weak workspace] filter, completion in
       workspace?.submit(

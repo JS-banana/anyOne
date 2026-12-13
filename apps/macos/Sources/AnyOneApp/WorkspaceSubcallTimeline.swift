@@ -13,7 +13,7 @@ struct WorkspaceSubcallTimeline: Sendable, Equatable {
       case .incomplete: "本轮记录不完整"
       case .unavailable: "未找到可核实的本轮记录"
       case .conflict: "无法唯一确认这次调用"
-      case .replaced: "转录文件已更换或不可读"
+      case .replaced: "记录已更换或不可读"
       }
     }
   }

@@ -87,7 +87,8 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private var welcomeObserver: UUID?
   private var terminating = false
   private var notifications: WorkspaceNotifications?
-  private var notificationSelection: UUID?
+  private var notificationSelection: WorkspaceNotificationTarget?
+  private var subcallPreferences = SubcallPreferences()
   private let sleepAssertion = WorkspaceSleepAssertion()
   private var state = WelcomeState()
   private var displayLink: CADisplayLink?
@@ -109,6 +110,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     let main = MainWindow(
       size: NSSize(width: 1080, height: 720), terminal: terminal, instance: instance)
     mainWindow = main
+    main.onTerminalFontSizeChanged = { [instance] in $0.save(for: instance) }
     main.onOpenSettings = { [weak self] id in self?.presentProfileSettings(selecting: id) }
     main.window.contentMinSize = NSSize(width: 720, height: 440)
     main.window.animationBehavior = .none
@@ -164,7 +166,12 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       return
     case .run, .attach:
       NSApp.activate(ignoringOtherApps: true)
-      installMenu()
+      Task {
+        let size = await onUtility { [instance] in TerminalFontSize.load(for: instance) }
+        guard !terminating else { return }
+        mainWindow?.configureStandaloneFont(size)
+        installMenu()
+      }
       DispatchQueue.global(qos: .utility).async {
         FileHandle.standardError.write(
           Data("窗口已打开；如果没看到，按 ⌘Tab 切换到 anyOne\n".utf8))
@@ -192,17 +199,21 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         if let self, !self.terminating { self.notifications?.deliver(notification) }
       })
       self.workspace = workspace
-      let preferences = await onUtility { [instance] in SidebarPreferences.load(for: instance) }
+      let (preferences, fontSize) = await onUtility { [instance] in
+        (SidebarPreferences.load(for: instance), TerminalFontSize.load(for: instance))
+      }
       openingWorkspace = nil
       guard !terminating else { return }
+      subcallPreferences = preferences.subcalls
       mainWindow?.setSidebarPreferences(preferences, persist: true)
-      mainWindow?.connect(workspace)
+      mainWindow?.connect(workspace, fontSize: fontSize)
       _ = workspace.observe { [weak self] snapshot in self?.updateSystemIntegration(snapshot) }
       if let snapshot = workspace.snapshot { updateSystemIntegration(snapshot) }
       showWindow()
       NSApp.activate()
       installMenu()
       workspace.submit(.setAppActive(NSApp.isActive))
+      if subcallPreferences.alerts { workspace.submit(.setSubcallAlerts(true)) }
       await loadWorkspaceWelcome(workspace)
     } catch {
       openingWorkspace = nil
@@ -248,15 +259,13 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func selectNotifiedSession() {
-    guard !terminating, let id = notificationSelection, let snapshot = mainWindow?.snapshotValue
+    guard !terminating, let target = notificationSelection, let mainWindow,
+      mainWindow.snapshotValue != nil
     else { return }
     notificationSelection = nil
-    if let session = snapshot.sessions.first(where: { $0.id == id }) {
-      mainWindow?.revealProject(session.projectID)
-      mainWindow?.selectSession(id)
-    }
     showWindow()
     NSApp.activate()
+    mainWindow.revealNotification(target)
   }
 
   private func loadWorkspaceWelcome(_ workspace: WorkspaceRuntime) async {
@@ -425,6 +434,16 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         workspace.submit(command, completion: completion)
       }
+      settings.subcallPreferences = subcallPreferences
+      settings.onSubcallsChanged = { [weak self] value in
+        guard let self, !self.terminating, let workspace = self.workspace else { return }
+        if value.alerts != self.subcallPreferences.alerts {
+          workspace.submit(.setSubcallAlerts(value.alerts))
+        }
+        self.subcallPreferences = value
+        self.mainWindow?.setSubcallPreferences(value)
+        SidebarPreferences.save(subcalls: value, for: self.instance)
+      }
       _ = workspace.observe { [weak settings] snapshot in settings?.receive(snapshot.profiles) }
       if let snapshot = workspace.snapshot { settings.receive(snapshot.profiles) }
       profileSettings = settings
@@ -471,6 +490,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       file.submenu?.addItem(
         withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
       menu.addItem(file)
+      if let mainWindow, terminal != nil { menu.addItem(mainWindow.terminalViewMenu()) }
     }
     let edit = NSMenuItem()
     edit.submenu = NSMenu(title: "编辑")

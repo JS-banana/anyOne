@@ -3,7 +3,6 @@ import CoreText
 
 @MainActor
 final class TerminalPreedit: NSView {
-  private lazy var font = TerminalFonts.regularFont()
   private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
   private var content: (line: CTLine, selection: NSRange, cursor: TerminalCursorGeometry)?
 
@@ -17,7 +16,7 @@ final class TerminalPreedit: NSView {
       NSAttributedString(
         string: text,
         attributes: [
-          .font: font,
+          .font: cursor.textFace.regular,
           NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true,
         ]))
     let scale = cursor.scale

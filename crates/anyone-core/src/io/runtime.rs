@@ -121,8 +121,13 @@ pub struct Summary {
     pub(crate) replay_saw_idle: bool,
     pub(crate) status_changes: Vec<StatusChange>,
     pub(crate) seen_program_status: bool,
+    // Last live report per sender in this batch, independent of the
+    // managed session's deduplicated lifecycle transitions.
+    pub(crate) live_reports: Vec<(ProgramStatus, Instant)>,
     pub(crate) notifications: Vec<TerminalNotification>,
     pub title: String,
+    // The title changed in this batch, not just a repeat of the cached OSC value.
+    pub(crate) title_updated: bool,
     pub bells: u32,
     pub clipboard: Option<String>,
     pub exit: Option<Exit>,
@@ -173,6 +178,7 @@ pub(crate) enum RemoteEvent {
     AttachResult(u64, Result<u64, AttachFailure>),
     CloseUnknown(Uuid, u64),
     ReplayProgress(u64, Instant),
+    InputSubmitted(u64),
     ActivityDelivered(Instant),
 }
 
@@ -735,7 +741,7 @@ impl Runtime {
             .ok_or(Error::System)
     }
 
-    pub fn selection_text(&self, id: u64) -> Result<String, Error> {
+    fn after_selection_commands(&self, id: u64) -> Result<Screen, Error> {
         if !self.on_worker() {
             // A copy immediately after ⌘A or a drag must see the earlier
             // mailbox commands. Only fence here; format on the caller, not IO.
@@ -749,7 +755,19 @@ impl Runtime {
             })?;
             applied.recv().map_err(|_| Error::Stopped)?;
         }
-        self.screen(id)?
+        self.screen(id)
+    }
+
+    pub(crate) fn at_live_edge_without_selection(&self, id: u64) -> Result<bool, Error> {
+        Ok(self
+            .after_selection_commands(id)?
+            .lock()
+            .unwrap()
+            .at_live_edge_without_selection())
+    }
+
+    pub fn selection_text(&self, id: u64) -> Result<String, Error> {
+        self.after_selection_commands(id)?
             .lock()
             .unwrap()
             .selection_text()

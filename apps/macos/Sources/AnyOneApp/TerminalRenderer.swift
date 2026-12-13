@@ -7,17 +7,19 @@ import QuartzCore
 struct TerminalCursorGeometry: Equatable, Sendable {
   let cellFromTop: CGRect
   let visible: Bool
+  let textFace: TerminalFonts.TextFace
   let foreground: UInt32
   let background: UInt32
   let metrics: CellMetrics
   let scale: CGFloat
 
   init(
-    frame: AnyoneFrame, metrics: CellMetrics, scale: CGFloat,
+    frame: AnyoneFrame, metrics: CellMetrics, scale: CGFloat, textFace: TerminalFonts.TextFace,
     cells: UnsafeBufferPointer<AnyoneRenderCell> = .init(start: nil, count: 0)
   ) {
     self.metrics = metrics
     self.scale = scale
+    self.textFace = textFace
     let cursor = frame.cursor
     visible = cursor.visible
     let col = cursor.wide_tail && cursor.x > 0 ? cursor.x - 1 : cursor.x
@@ -247,7 +249,8 @@ final class TerminalRenderer {
         start: drawingSlot.cells!.contents().assumingMemoryBound(to: AnyoneRenderCell.self),
         count: Int(info.cols) * Int(info.rows))
       let cursor = TerminalCursorGeometry(
-        frame: info, metrics: fonts.metrics, scale: fonts.scale, cells: cells)
+        frame: info, metrics: fonts.metrics, scale: fonts.scale, textFace: fonts.textFace,
+        cells: cells)
       let command = try encode(
         target, info: info, slot: drawingSlot, showCursor: showCursor, atlas: atlas!)
       lastCommand = command

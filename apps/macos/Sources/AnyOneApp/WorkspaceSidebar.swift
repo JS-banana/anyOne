@@ -42,35 +42,56 @@ final class SidebarState {
   @ObservationIgnored let projectAnchors = NSMapTable<NSNumber, NSView>.strongToWeakObjects()
   @ObservationIgnored private(set) var sessionTimeRefresh: Timer?
   @ObservationIgnored private(set) var subcallTimeRefresh: Timer?
-  @ObservationIgnored private var watching: (session: UUID, core: UInt64, since: Date)?
+  @ObservationIgnored private var watching:
+    (session: UUID, core: UInt64, since: Date, listedSince: Date?)?
 
   // Visibility changes between scans count too. Opening the list or returning
   // to this window starts a new interval for the current attachment.
-  func watchSubcalls(of session: WorkspaceSnapshot.Session?, now: Date = Date()) {
+  func watchSubcalls(
+    of session: WorkspaceSnapshot.Session?, listed: Bool = true, now: Date = Date()
+  ) {
     guard let session, let core = session.coreID, !session.displaced else {
       watching = nil
       return
     }
     if watching?.session != session.id || watching?.core != core {
-      watching = (session.id, core, now)
+      watching = (session.id, core, now, listed ? now : nil)
+    } else if listed != (watching?.listedSince != nil) {
+      watching?.listedSince = listed ? now : nil
     }
   }
 
-  func observeSubcalls(in snapshot: WorkspaceSnapshot, after previous: WorkspaceSnapshot?) {
+  @discardableResult
+  func observeSubcalls(in snapshot: WorkspaceSnapshot, after previous: WorkspaceSnapshot?)
+    -> WorkspaceSnapshot.Subcall?
+  {
     let retained = expandedSubcalls.filter { snapshot.subcallsBySession[$0]?.isEmpty == false }
     if retained != expandedSubcalls { expandedSubcalls = retained }
-    guard let previous, let watching, snapshot.appActive, snapshot.focused == watching.session
-    else { return }
+    guard let previous, let watching, snapshot.appActive, snapshot.focused == watching.session,
+      let calls = snapshot.subcallsBySession[watching.session]
+    else { return nil }
     let parent = watching.session
-    guard !expandedSubcalls.contains(parent),
-      let calls = snapshot.subcallsBySession[parent]
-    else { return }
     let prior = previous.subcallsBySession[parent] ?? []
-    if calls.contains(where: { call in
+    let fresh = calls.filter { call in
       call.isRunning && call.startedAt >= watching.since && !prior.contains { $0.id == call.id }
-    }) {
+    }
+    guard !fresh.isEmpty else { return nil }
+    if let since = watching.listedSince, !expandedSubcalls.contains(parent),
+      fresh.contains(where: { $0.startedAt >= since })
+    {
       expandedSubcalls.insert(parent)
     }
+    // An automatic detail needs a continuous, foreground attachment. A
+    // sidebar expansion alone never grants permission to switch readers.
+    guard previous.appActive, previous.focused == parent,
+      previous.sessions.contains(where: {
+        $0.id == parent && $0.coreID == watching.core && !$0.displaced
+      }),
+      snapshot.sessions.contains(where: {
+        $0.id == parent && $0.coreID == watching.core && !$0.displaced
+      })
+    else { return nil }
+    return fresh.first(where: \.hasAutomaticDetails)
   }
 
   func updateTimeRefresh(windowVisible: Bool, sidebarVisible: Bool, runningDrawer: Bool) {
@@ -542,6 +563,15 @@ struct WorkspaceSidebar: View {
               .font(.system(size: 13, weight: row.unread ? .bold : selected ? .semibold : .regular))
               .lineLimit(1)
               .frame(maxWidth: .infinity, alignment: .leading)
+            if row.inShell {
+              Text("终端内运行")
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(.white.opacity(0.07), in: Capsule())
+                .fixedSize()
+            }
             Text(relativeTime)
               .font(.system(size: 10))
               .foregroundStyle(.secondary)
@@ -603,7 +633,7 @@ struct WorkspaceSidebar: View {
     .accessibilityValue(
       [
         AgentAppearance.name(row.agent), row.status.text, row.unread ? "未读" : nil, row.model,
-        row.isDefault ? "默认预设" : nil,
+        row.inShell ? "终端内运行" : nil, row.isDefault ? "默认预设" : nil,
         relativeTime,
       ]
       .compactMap { $0 }.joined(separator: "，")

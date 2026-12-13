@@ -39,6 +39,75 @@ struct TerminalPointerTests {
     #expect(geometry.wheel(at: point, deltaY: -9999, precise: true, flags: []).lines == -256)
   }
 
+  @Test func reflowPreservesSelectedTextAndUsesTheNewPixelGridForPicking() async throws {
+    try await Task.detached {
+      let runtime = try TerminalRuntime()
+      let original = TerminalFonts(scale: 1)
+      let text = "alpha 中文 🌱\r\nsecond row"
+      let id = try runtime.replay(
+        Data(text.utf8), grid: .init(cols: 40, rows: 4), metrics: original.metrics)
+      let input = TerminalInputSession(runtime: runtime, id: id)
+      input.send(.selectAll)
+      let initial = try input.selectionSnapshot().get()
+      #expect(initial?.contains("中文 🌱") == true)
+      for (points, scale): (Int, CGFloat) in [(24, 2), (9, 1), (14, 2)] {
+        let font = TerminalFonts(scale: scale, size: .init(points))
+        let metrics = font.metrics
+        let bounds = CGRect(x: 0, y: 0, width: 560, height: 160)
+        let grid = metrics.grid(
+          pixelWidth: Int(bounds.width * scale), pixelHeight: Int(bounds.height * scale))
+        let status = anyone_session_resize(
+          runtime.raw, id, grid.cols, grid.rows,
+          UInt16(metrics.width), UInt16(metrics.height))
+        try #require(status == UInt32(AnyoneOk.rawValue))
+        #expect(try input.selectionSnapshot().get() == initial)
+        let geometry = TerminalPointerGeometry(
+          bounds: bounds, flipped: true, metrics: metrics, scale: scale)
+        let second = CGPoint(
+          x: CGFloat(metrics.inset.x + 3 * metrics.width) / scale,
+          y: CGFloat(metrics.inset.y + metrics.height + metrics.height / 2) / scale)
+        for action in [ANYONE_MOUSE_PRESS, ANYONE_MOUSE_RELEASE] {
+          input.mouse(
+            geometry.mouse(
+              at: second, action: UInt32(action), button: UInt32(ANYONE_MOUSE_LEFT),
+              flags: [], clickCount: 2))
+        }
+        #expect(try input.selectionSnapshot().get() == "second")
+        input.send(.selectAll)
+      }
+      withExtendedLifetime(runtime) {}
+    }.value
+  }
+
+  @Test func partialSelectionSurvivesANewSoftWrapInsideChineseText() async throws {
+    try await Task.detached {
+      let original = TerminalFonts(scale: 1)
+      let runtime = try TerminalRuntime()
+      let line = "prefix 一二三四五六七八九 end"
+      let id = try runtime.replay(
+        Data(line.utf8), grid: .init(cols: 36, rows: 4), metrics: original.metrics)
+      let input = TerminalInputSession(runtime: runtime, id: id)
+      let m = original.metrics
+      for (action, col) in [
+        (ANYONE_MOUSE_PRESS, 7), (ANYONE_MOUSE_MOTION, 22), (ANYONE_MOUSE_RELEASE, 22),
+      ] {
+        input.mouse(
+          AnyoneMouseEvent(
+            action: UInt32(action), button: UInt32(ANYONE_MOUSE_LEFT),
+            x_px: Double(col * m.width + 2), y_px: Double(m.height / 2), modifiers: 0,
+            click_count: 1))
+      }
+      let selection = try input.selectionSnapshot().get()
+      try #require(selection?.contains("二三四五六七") == true && selection?.contains("prefix") == false)
+      let metrics = TerminalFonts(scale: 2, size: .init(24)).metrics
+      let status = anyone_session_resize(
+        runtime.raw, id, 15, 4, UInt16(metrics.width), UInt16(metrics.height))
+      try #require(status == UInt32(AnyoneOk.rawValue))
+      #expect(try input.selectionSnapshot().get() == selection)
+      withExtendedLifetime(runtime) {}
+    }.value
+  }
+
   @Test func pointerStyleFollowsMouseReporting() {
     let reporting = TerminalMouseMode(reporting: true, motion: true)
     #expect(TerminalMouseMode().cursorStyle(shiftHeld: false) == .iBeam)
@@ -118,7 +187,9 @@ struct TerminalPointerTests {
     let view = TerminalView(argv: [])
     view.bindInput(TerminalInputSession(runtime: runtime, id: id))
     view.updateInputGeometry(
-      TerminalCursorGeometry(frame: AnyoneFrame(), metrics: metrics, scale: 1))
+      TerminalCursorGeometry(
+        frame: AnyoneFrame(), metrics: metrics, scale: 1, textFace: TerminalFonts(scale: 1).textFace
+      ))
     let key = try #require(
       NSEvent.keyEvent(
         with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,

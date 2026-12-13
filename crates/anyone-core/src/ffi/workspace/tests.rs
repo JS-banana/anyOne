@@ -1337,7 +1337,9 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
             AnyoneWorkspaceSession,
             quota_account_id,
             cost_usd,
-            observed_effort
+            observed_effort,
+            shell_agent,
+            shell_status
         );
         layout!(AnyoneWorkspaceSnapshot, quotas, quota_count);
         layout!(
@@ -1383,6 +1385,8 @@ fn workspace_session_exposes_observed_usage_during_callback() {
             option_as_alt: "none".into(),
             title: None,
             title_is_manual: false,
+            shell_agent: None,
+            shell_status: None,
             lifecycle: state::Lifecycle::Ready,
             unread: false,
             core_id: None,

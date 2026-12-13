@@ -11,6 +11,7 @@ mod metadata;
 mod model;
 mod reconcile;
 mod recovery;
+mod shell;
 mod snapshot;
 mod status;
 mod subcalls;
@@ -105,7 +106,7 @@ pub enum Event<'a> {
     Snapshot(&'a WorkspaceSnapshot),
     SubcallLog(SubcallLog<'a>),
     SubcallTimeline(TimelineSnapshot<'a>),
-    Notification(Uuid, &'a Notification),
+    Notification(Uuid, &'a Notification, Option<u64>),
     Command {
         request: CommandId,
         result: Result<Outcome, Error>,

@@ -13,6 +13,25 @@ enum AgentAppearance {
     }
   }
 
+  static func effortBadge(kind: String, model: String?, effort: String?) -> String? {
+    // Some agy IDs already carry the selected effort as a suffix.
+    if kind == "agy", let effort,
+      model?.lowercased().hasSuffix("-" + effort.lowercased()) == true
+    {
+      return nil
+    }
+    return effort
+  }
+
+  static func displayedModel(_ model: String?, showing effort: String?) -> String? {
+    guard let model, let effort else { return model }
+    let suffix = " (\(effort))"
+    guard model.count > suffix.count,
+      model.suffix(suffix.count).caseInsensitiveCompare(suffix) == .orderedSame
+    else { return model }
+    return String(model.dropLast(suffix.count))
+  }
+
   static func asset(_ kind: String) -> String {
     switch kind {
     case "claude": "AgentClaude"

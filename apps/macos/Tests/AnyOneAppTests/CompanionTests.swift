@@ -11,10 +11,11 @@ struct CompanionTests {
   private let b = UUID()
 
   private func row(
-    _ id: UUID, _ phase: UInt32, core: UInt64? = 10, unread: Bool = false, displaced: Bool = false
+    _ id: UUID, _ phase: UInt32, core: UInt64? = 10, unread: Bool = false, displaced: Bool = false,
+    agent: String = "pi"
   ) -> WorkspaceSnapshot.Session {
     .init(
-      id: id, projectID: 1, cwd: "/tmp", agentKind: "pi", profileID: nil,
+      id: id, projectID: 1, cwd: "/tmp", agentKind: agent, profileID: nil,
       model: nil, effort: nil, optionAsAlt: 0, title: nil, lifecycle: phase,
       unread: unread, coreID: core, exitCode: nil, exitSignal: nil, lastError: nil,
       visible: false, displaced: displaced, createdAt: .distantPast, lastActiveAt: .distantPast)
@@ -110,6 +111,23 @@ struct CompanionTests {
     #expect(CompanionCue.next(in: snapshot([parent], focused: a), after: prior) == nil)
   }
 
+  @Test func shellFeedbackFollowsItsForegroundAgentWithoutClaimingUnreadResults() {
+    let base = row(a, AnyoneReady.rawValue, agent: "shell")
+    var shell = base
+    shell.shellAgent = .init(kind: "pi", status: AnyoneRunning.rawValue)
+    let running = snapshot([shell])
+    #expect(WorkspaceSidebarContent(snapshot: running).activity.working == [a])
+    shell.shellAgent = .init(kind: "pi", status: AnyoneWaitingPermission.rawValue)
+    let prompt = snapshot([shell])
+    #expect(WorkspaceSidebarContent(snapshot: prompt).activity.waiting == [a])
+    #expect(CompanionCue.next(in: prompt, after: running)?.mood == .waiting)
+    #expect(CompanionCue.next(in: prompt, after: prompt) == nil)
+    let returned = snapshot([base])
+    #expect(WorkspaceSidebarContent(snapshot: returned).activity.next == nil)
+    #expect(CompanionCue.next(in: returned, after: running) == nil)
+    #expect(CompanionCue.next(in: returned, after: prompt) == nil)
+  }
+
   @Test func aDifferentAttachmentOrDisplacedSessionCannotSendTheCompanion() {
     let old = snapshot([row(a, AnyoneRunning.rawValue)])
     for session in [
@@ -146,7 +164,8 @@ struct CompanionTests {
     let metrics = CellMetrics(
       advance: 8.1, pointSize: 14, ascent: 10.5, descent: 2.2, leading: 1,
       underlinePosition: -1.5, underlineThickness: 0.7, xHeight: 7, scale: 2)
-    let cursor = TerminalCursorGeometry(frame: frame, metrics: metrics, scale: 2)
+    let cursor = TerminalCursorGeometry(
+      frame: frame, metrics: metrics, scale: 2, textFace: TerminalFonts(scale: 2).textFace)
     terminal.updateInputGeometry(cursor)
     let sidebar = SidebarState()
     sidebar.companion = dock

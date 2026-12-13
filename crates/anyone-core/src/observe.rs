@@ -8,6 +8,7 @@ use std::mem::{MaybeUninit, size_of, size_of_val};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
+pub(crate) mod foreground;
 mod invocation;
 pub(crate) mod processes;
 pub(crate) mod system;

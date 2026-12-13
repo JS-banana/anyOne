@@ -67,6 +67,16 @@ struct UISnapshot: Sendable {
     guard let expandedPNG = expanded.snapshotPNG() else { throw Failure.window }
     expanded.showSnapshotLog(for: call, text: Self.stderrText)
 
+    let embedded = Self.example(at: now, mixed: true, shellAgent: true)
+    guard let owner = embedded.focused else { throw Failure.window }
+    let shellWindow = MainWindow(size: size)
+    shellWindow.showSnapshot(
+      embedded, selected: owner, collapsed: [3], now: now, expandedSubcalls: [owner],
+      preview: SnapshotTerminal(image: telemetryTerminal))
+    guard let shellPNG = shellWindow.snapshotPNG(),
+      let shellNarrowPNG = shellWindow.snapshotSidebarPNG(width: 240)
+    else { throw Failure.window }
+
     let mixed = MainWindow(size: size)
     let mixedExample = Self.example(at: now, mixed: true)
     guard let mixedSession = mixedExample.focused else { throw Failure.window }
@@ -143,6 +153,35 @@ struct UISnapshot: Sendable {
     drawer.receive(
       WorkspaceSubcallTimeline(id: example.id, subscription: subscription, status: .conflict))
     guard let conflictPNG = mixed.snapshotPNG() else { throw Failure.window }
+    var agyExample = mixedExample
+    let agy = WorkspaceSnapshot.Subcall(
+      id: 5, session: mixedSession, pid: 4832, agentKind: "agy", model: "gemini-4-neon-high",
+      effort: "high",
+      cwd: "/projects/one-rust/worktrees/sidebar", startedAt: now.addingTimeInterval(-24),
+      endedAt: now.addingTimeInterval(-6), cpuNS: 257_000_000,
+      stdinKind: AnyoneSubcallStdinDevNull.rawValue,
+      stdoutPath: "/tmp/sidebar.json", stderrPath: nil, resultPath: nil,
+      warning: AnyoneSubcallNoWarning.rawValue, warningLine: nil, eventLog: true)
+    agyExample.subcallsBySession[mixedSession] = [agy]
+    mixed.showSnapshot(
+      agyExample, selected: mixedSession, collapsed: [3], now: now,
+      expandedSubcalls: [mixedSession],
+      preview: SnapshotTerminal(image: terminal))
+    mixed.openSubcall(agy)
+    guard let agyDrawer = mixed.subcallDrawer, let agyToken = agyDrawer.timeline?.subscription
+    else {
+      throw Failure.window
+    }
+    agyDrawer.receive(
+      WorkspaceSubcallTimeline(
+        id: agy.id, subscription: agyToken, status: .complete, model: "gemini-4-neon-high",
+        effort: "high",
+        tokens: 928,
+        items: [
+          .init(id: 1, kind: .task, text: "核对侧栏展开后键盘焦点的位置。"),
+          .init(id: 2, kind: .reply, text: "展开不改变焦点，相关用例全部通过。"),
+        ]))
+    guard let agyPNG = mixed.snapshotPNG() else { throw Failure.window }
     let changes = Self.exampleChanges
     let gitExample = Self.example(
       at: now,
@@ -215,10 +254,13 @@ struct UISnapshot: Sendable {
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
         try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
         try stoppedDrawerPNG.write(to: output(withSuffix: "subcall-log-stopped"), options: .atomic)
+        try shellPNG.write(to: output(withSuffix: "shell-agent"), options: .atomic)
+        try shellNarrowPNG.write(to: output(withSuffix: "shell-agent-narrow"), options: .atomic)
         try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
         try companionPNG.write(to: output(withSuffix: "companion"), options: .atomic)
         try timelinePNG.write(to: output(withSuffix: "subcall-timeline"), options: .atomic)
         try conflictPNG.write(to: output(withSuffix: "subcall-conflict"), options: .atomic)
+        try agyPNG.write(to: output(withSuffix: "subcall-agy"), options: .atomic)
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try quotas.write(to: output(withSuffix: "quotas"), options: .atomic)
@@ -326,6 +368,7 @@ struct UISnapshot: Sendable {
     error: Bool, args: String = "--no-daemon", instance: WorkspaceInstance = .standard
   ) throws -> Data {
     let settings = ProfileSettingsWindow(instance: instance)
+    if instance != .standard { settings.subcallPreferences.autoOpen = true }
     let presets = Self.presets(args: args)
     settings.receive(presets)
     settings.select(2)
@@ -469,7 +512,7 @@ struct UISnapshot: Sendable {
 
   private static func example(
     at now: Date, mixed: Bool = false, telemetry: Bool = false, expired: Bool = false,
-    longNames: Bool = false, extraRunning: Int = 0,
+    longNames: Bool = false, extraRunning: Int = 0, shellAgent: Bool = false,
     git: WorkspaceGitSummary = .init(
       state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
   ) -> WorkspaceSnapshot {
@@ -534,6 +577,11 @@ struct UISnapshot: Sendable {
         tokens: .init(input: 821, cacheRead: 6480, output: 899, reasoning: 200, context: 7301),
         outputTokensPerSecond: 76.2, quotaAccountID: 2)
     }
+    if shellAgent {
+      sessions[1] = session(0, "shell", nil, AnyoneReady.rawValue, age: 180)
+      sessions[1].shellAgent = .init(kind: "codex", status: AnyoneRunning.rawValue)
+      sessions[1].usage = .init(observedModel: "gpt-6.2-sol", observedEffort: "high")
+    }
     sessions[1].extraRunningSubcalls = extraRunning
     let parent = sessions[1].id
     var subcalls: [WorkspaceSnapshot.Subcall] = [
@@ -571,7 +619,7 @@ struct UISnapshot: Sendable {
           id: 1, agentKind: "claude", name: "claude", model: nil, effort: nil,
           optionAsAlt: AnyoneAltBoth.rawValue, isDefault: true)
       ],
-      sessions: sessions, runningCount: 1, preventSleep: true,
+      sessions: sessions, runningCount: 1, preventSleep: !shellAgent,
       focused: parent, appActive: false, environmentRefresh: nil,
       subcallsBySession: [parent: subcalls],
       quotas: telemetry ? Self.exampleQuotas(at: now, expired: expired) : [],

@@ -54,6 +54,14 @@ impl Terminal {
         bar
     }
 
+    /// A failed query is also a reason to leave the current view alone.
+    pub(crate) fn at_live_edge_without_selection(&self) -> bool {
+        let bar = self.scrollbar();
+        bar.len > 0
+            && bar.offset >= bar.total.saturating_sub(bar.len)
+            && matches!(self.selection(), Ok(None))
+    }
+
     #[cfg(test)]
     pub(crate) fn history_rows(&self) -> u64 {
         let bar = self.scrollbar();

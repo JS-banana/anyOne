@@ -133,6 +133,7 @@ enum WorkspacePresentation {
     if let title = session.title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       return title
     }
+    if let agent = session.shellAgent { return AgentAppearance.name(agent.kind) }
     let name = AgentAppearance.name(session.agentKind)
     guard session.agentKind != "shell" else { return name }
     let time = Calendar.current.dateComponents([.hour, .minute], from: session.createdAt)
@@ -244,8 +245,15 @@ enum WorkspacePresentation {
     return sources.joined(separator: "；")
   }
 
-  static func subcallName(_ call: WorkspaceSnapshot.Subcall, includeEffort: Bool = true) -> String {
-    [call.agentKind, call.model, includeEffort ? call.effort : nil]
+  static func subcallName(
+    _ call: WorkspaceSnapshot.Subcall, includeEffort: Bool = true,
+    observedModel: String? = nil, observedEffort: String? = nil
+  ) -> String {
+    let model = observedModel ?? call.model
+    let effort = AgentAppearance.effortBadge(
+      kind: call.agentKind, model: model,
+      effort: includeEffort ? observedEffort ?? call.effort : nil)
+    return [call.agentKind, AgentAppearance.displayedModel(model, showing: effort), effort]
       .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
   }
 
@@ -322,6 +330,7 @@ struct WorkspaceSidebarContent: Equatable {
     let subcalls: [WorkspaceSnapshot.Subcall]
     let extraRunningSubcalls: Int
     let isDefault: Bool
+    var inShell = false
 
     var runningSubcalls: Int { subcalls.filter(\.isRunning).count + extraRunningSubcalls }
     var endedSubcalls: Int { subcalls.count + extraRunningSubcalls - runningSubcalls }
@@ -398,7 +407,7 @@ struct WorkspaceSidebarContent: Equatable {
         id: project.id, name: project.name, collapsed: collapsed.contains(project.id),
         git: project.git,
         sessions: (rows[project.id] ?? []).map { session in
-          let status = WorkspaceSessionStatus(session.lifecycle)
+          let status = WorkspaceSessionStatus(session.displayedStatus)
           let calls = snapshot?.subcallsBySession[session.id] ?? []
           if WorkspacePresentation.isLive(session), !session.displaced {
             if status.needsInput { waiting.append(session.id) }
@@ -407,19 +416,22 @@ struct WorkspaceSidebarContent: Equatable {
             {
               working.append(session.id)
             }
-            if session.unread && session.lifecycle == AnyoneReady.rawValue {
+            if session.unread && session.displayedStatus == AnyoneReady.rawValue {
               completed.append(session.id)
             }
           }
           return Row(
-            id: session.id, title: WorkspacePresentation.title(session), agent: session.agentKind,
+            id: session.id, title: WorkspacePresentation.title(session),
+            agent: session.displayedAgent,
             status: status, closeTitle: WorkspacePresentation.closeTitle(session),
             unread: session.unread,
-            model: session.usage.observedModel ?? session.model,
+            model: session.usage.observedModel ?? (session.shellAgent == nil ? session.model : nil),
             lastActive: session.lastActiveAt,
             subcalls: calls,
             extraRunningSubcalls: session.extraRunningSubcalls,
-            isDefault: session.profileID.map(defaults.contains) == true)
+            isDefault: session.shellAgent == nil
+              && session.profileID.map(defaults.contains) == true,
+            inShell: session.shellAgent != nil)
         })
     }
     activity = Activity(

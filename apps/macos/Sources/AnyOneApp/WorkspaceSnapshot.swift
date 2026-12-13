@@ -46,6 +46,15 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let lastActiveAt: Date
     var extraRunningSubcalls = 0
     var usage = SessionUsage()
+    var shellAgent: ShellAgent?
+
+    var displayedAgent: String { shellAgent?.kind ?? agentKind }
+    var displayedStatus: UInt32 { shellAgent?.status ?? lifecycle }
+  }
+
+  struct ShellAgent: Equatable, Sendable {
+    let kind: String
+    let status: UInt32
   }
 
   struct SessionUsage: Equatable, Sendable {
@@ -100,6 +109,13 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let warning: UInt32
     let warningLine: String?
     var parentID: UInt64? = nil
+    var eventLog = false
+    var timelineCandidate = false
+    var automaticLog: WorkspaceSubcallStream?
+
+    var hasAutomaticDetails: Bool {
+      timelineCandidate || automaticLog?.path(in: self)?.isEmpty == false
+    }
 
     func parentLabel(in calls: [Subcall]) -> String? {
       guard let parentID,
@@ -108,6 +124,7 @@ struct WorkspaceSnapshot: Equatable, Sendable {
       return "来自 \(AgentAppearance.name(parent.agentKind)) · PID \(parent.pid)"
     }
 
+    var hasTimeline: Bool { agentKind == "codex" || (agentKind == "agy" && eventLog) }
     var isRunning: Bool { endedAt == nil }
   }
 
@@ -154,7 +171,8 @@ extension WorkspaceSnapshot {
         extraEnv: copy($0.extra_env) ?? "", sortOrder: $0.sort_order, revision: $0.revision)
     }
     sessions = UnsafeBufferPointer(start: snapshot.sessions, count: snapshot.session_count).map {
-      Session(
+      let status = $0.shell_status
+      return Session(
         id: UUID(uuid: $0.uuid.bytes), projectID: $0.project_id, cwd: copy($0.cwd) ?? "",
         agentKind: copy($0.agent_kind) ?? "", profileID: $0.profile_id == 0 ? nil : $0.profile_id,
         model: copy($0.model), effort: copy($0.effort), optionAsAlt: $0.option_as_alt,
@@ -174,7 +192,8 @@ extension WorkspaceSnapshot {
             cacheWrite: $0.tokens_cache_write,
             output: $0.tokens_output, reasoning: $0.tokens_reasoning, context: $0.context_tokens),
           outputTokensPerSecond: $0.output_tokens_per_second, quotaAccountID: $0.quota_account_id,
-          costUSD: $0.cost_usd >= 0 ? $0.cost_usd : nil))
+          costUSD: $0.cost_usd >= 0 ? $0.cost_usd : nil),
+        shellAgent: copy($0.shell_agent).map { kind in ShellAgent(kind: kind, status: status) })
     }
     let subcalls = UnsafeBufferPointer(start: snapshot.subcalls, count: snapshot.subcall_count).map
     {
@@ -188,7 +207,9 @@ extension WorkspaceSnapshot {
         cpuNS: $0.cpu_ns, stdinKind: $0.stdin_kind, stdoutPath: copy($0.stdout_path),
         stderrPath: copy($0.stderr_path), resultPath: copy($0.result_path),
         warning: $0.warning, warningLine: copy($0.warning_line),
-        parentID: $0.parent_id == 0 ? nil : $0.parent_id)
+        parentID: $0.parent_id == 0 ? nil : $0.parent_id, eventLog: $0.event_log,
+        timelineCandidate: $0.timeline_candidate,
+        automaticLog: WorkspaceSubcallStream(code: $0.automatic_log))
     }
     subcallsBySession = Dictionary(grouping: subcalls, by: \.session)
     quotas = UnsafeBufferPointer(start: snapshot.quotas, count: snapshot.quota_count).map {
