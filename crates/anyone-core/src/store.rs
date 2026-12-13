@@ -767,11 +767,11 @@ impl Store {
     pub(crate) fn archived_sessions(
         &self,
         project: i64,
-        title: &str,
+        filter: &str,
         offset: usize,
         limit: usize,
     ) -> Result<Vec<Session>, Error> {
-        let title = title.to_lowercase();
+        let filter = filter.to_lowercase();
         let mut query = self.conn.prepare(&format!(
             "{SELECT_SESSION} WHERE project_id = ?1 AND archived_at IS NOT NULL
              ORDER BY archived_at DESC, id DESC"
@@ -782,11 +782,7 @@ impl Store {
         // Match before paginating. SQLite's built-in case conversion is ASCII-only.
         while sessions.len() < limit {
             let Some(row) = rows.next()? else { break };
-            if !title.is_empty()
-                && !row
-                    .get::<_, Option<String>>("title")?
-                    .is_some_and(|value| value.to_lowercase().contains(&title))
-            {
+            if !filter.is_empty() && !history_matches(row, &filter)? {
                 continue;
             }
             if skipped < offset {
@@ -923,6 +919,22 @@ fn read_profile(row: &Row<'_>) -> rusqlite::Result<LaunchProfile> {
             sort_order: row.get(9)?,
         },
     })
+}
+
+fn history_matches(row: &Row<'_>, filter: &str) -> rusqlite::Result<bool> {
+    let kind: String = row.get("agent_kind")?;
+    if kind.contains(filter) || (kind == "shell" && "终端".contains(filter)) {
+        return Ok(true);
+    }
+    for column in ["title", "model"] {
+        if row
+            .get::<_, Option<String>>(column)?
+            .is_some_and(|text| text.to_lowercase().contains(filter))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {

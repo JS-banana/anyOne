@@ -141,6 +141,20 @@ fn history_pages_matching_archives_in_each_project() {
             .unwrap()
             .is_empty()
     );
+    for filter in ["PI", "Sample MoDEL"] {
+        assert_eq!(
+            times(store.archived_sessions(first, filter, 50, 3).unwrap()),
+            [3, 2, 1]
+        );
+    }
+    for hidden in ["fixture-secret", "--sample", "subdir"] {
+        assert!(
+            store
+                .archived_sessions(first, hidden, 0, 50)
+                .unwrap()
+                .is_empty()
+        );
+    }
     assert_eq!(store.latest_archived(None).unwrap().unwrap().1, 54);
     store.delete_project(second).unwrap();
     assert_eq!(store.latest_archived(None).unwrap().unwrap().1, 53);

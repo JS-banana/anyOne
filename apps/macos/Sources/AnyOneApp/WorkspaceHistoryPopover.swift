@@ -16,7 +16,12 @@ struct WorkspaceHistoryRow: Equatable, Sendable, Identifiable {
 
   var displayTitle: String {
     if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return title }
-    return "新会话"
+    return AgentAppearance.name(agent)
+  }
+
+  var reopenHint: String? {
+    if agent == "shell" { return "将在原目录启动新终端" }
+    return startsNewConversation ? "没有可接续的记录，将新开对话" : nil
   }
 
   var modelAndEffort: String {
@@ -164,7 +169,7 @@ private struct WorkspaceHistoryView: View {
   }
 
   private static func rowHeight(_ item: WorkspaceHistoryRow) -> CGFloat {
-    item.startsNewConversation ? 61 : 45
+    item.reopenHint == nil ? 45 : 61
   }
 
   var body: some View {
@@ -236,8 +241,8 @@ private struct WorkspaceHistoryView: View {
               .foregroundStyle(.secondary)
               .lineLimit(1)
           }
-          if item.startsNewConversation {
-            Text("没有可接续的对话，将新开")
+          if let hint = item.reopenHint {
+            Text(hint)
               .font(.system(size: 11))
               .foregroundStyle(.secondary)
           }
@@ -274,8 +279,9 @@ final class WorkspaceHistoryContent: NSView, NSSearchFieldDelegate {
   init(state: WorkspaceHistoryState) {
     self.state = state
     super.init(frame: NSRect(origin: .zero, size: Self.contentSize(for: state)))
-    searchField.placeholderString = "按标题过滤"
-    searchField.setAccessibilityLabel("按标题过滤")
+    let placeholder = "搜索项目、标题、Agent 或模型"
+    searchField.placeholderString = placeholder
+    searchField.setAccessibilityLabel(placeholder)
     searchField.delegate = self
     let list = WorkspaceHistoryHostingView(rootView: WorkspaceHistoryView(state: state))
     list.sizingOptions = []

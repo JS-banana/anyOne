@@ -27,7 +27,14 @@ impl State {
         filter: &str,
     ) -> Result<Vec<ArchivedSession>, Error> {
         let mut groups = Vec::new();
+        let query = filter.to_lowercase();
         for project in &self.projects {
+            let filter = if !query.is_empty() && project.fields.name.to_lowercase().contains(&query)
+            {
+                ""
+            } else {
+                &query
+            };
             let rows = self
                 .store
                 .archived_sessions(project.id, filter, 0, PROJECT_LIMIT)?;

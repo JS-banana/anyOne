@@ -1175,7 +1175,8 @@ AnyoneStatus anyone_workspace_cached_changes(const AnyoneWorkspace *ws,
                                              uint64_t *request);
 
 /**
- * Queues a title search of archived sessions. A zero preferred project
+ * Searches archived sessions by project, title, agent or launch model.
+ * A zero preferred project
  * leaves the groups in most recently closed order.
  *
  * # Safety

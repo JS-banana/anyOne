@@ -18,7 +18,13 @@ struct WorkspaceHistoryTests {
     state.receive([first, second, third])
     #expect(state.groups.map(\.id) == [1, 2])
     #expect(state.groups.map { $0.rows.map(\.id) } == [[first.id, second.id], [third.id]])
-    #expect(second.displayTitle == "新会话")
+    #expect(second.displayTitle == "Codex")
+    #expect(second.reopenHint == "没有可接续的记录，将新开对话")
+    #expect(first.reopenHint == nil)
+    let shell = WorkspaceHistoryRow(
+      id: UUID(), projectID: 1, projectName: "项目", agent: "shell", title: nil,
+      model: nil, effort: nil, archivedAt: state.now, startsNewConversation: true)
+    #expect(shell.displayTitle == "终端" && shell.reopenHint == "将在原目录启动新终端")
     #expect(second.modelAndEffort == "gpt-6.2-sol · high")
     #expect(WorkspacePresentation.relativeTime(since: second.archivedAt, now: state.now) == "6 分钟")
     #expect(state.selected == first.id)
