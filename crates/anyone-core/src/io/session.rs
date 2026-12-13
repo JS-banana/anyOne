@@ -94,6 +94,7 @@ pub(super) struct Session {
     pub(super) summary: Summary,
     last_status_change: Option<ProgramStatus>,
     pub(super) last_summary: Option<Instant>,
+    last_submit_hint: Option<Instant>,
     summary_pending: bool,
     final_sent: bool,
     restore_pending: Option<RestoreCheck>,
@@ -132,6 +133,7 @@ impl Session {
             summary: Summary::default(),
             last_status_change: None,
             last_summary: None,
+            last_submit_hint: None,
             summary_pending: false,
             final_sent: false,
             restore_pending: None,
@@ -215,6 +217,17 @@ impl Session {
         self.summary.replay_baseline = true;
         self.publish_summary(id, callback);
         self.summary.replay_baseline = false;
+    }
+
+    pub(super) fn take_submit_hint(&mut self, now: Instant) -> bool {
+        if self
+            .last_submit_hint
+            .is_some_and(|last| now.duration_since(last) < SUMMARY_INTERVAL)
+        {
+            return false;
+        }
+        self.last_submit_hint = Some(now);
+        true
     }
 
     pub(super) fn user_input(&mut self) {
@@ -309,6 +322,30 @@ impl Session {
             s.status = status;
         }
         for (status, at) in effects.status_changes {
+            // Only keep the last non-clear status for each named app, even
+            // when a same-state report follows a replay. Bound untrusted
+            // identities and never copy the message into this projection.
+            if output && status.state != 5 && !status.app.is_empty() && status.app.len() <= 64 {
+                let reports = &mut s.live_reports;
+                if let Some((previous, time)) =
+                    reports.iter_mut().find(|(s, _)| s.app == status.app)
+                {
+                    previous.state = status.state;
+                    previous.kind = status.kind;
+                    *time = at;
+                } else if reports.len() < 8 {
+                    reports.push((
+                        ProgramStatus {
+                            state: status.state,
+                            kind: status.kind,
+                            app: status.app.clone(),
+                            progress: -1,
+                            message: String::new(),
+                        },
+                        at,
+                    ));
+                }
+            }
             s.replay_saw_idle |= !output && status.state == 0;
             // An agy auth report can outlast startup's one-second grace.
             if (status.state, status.kind) != (3, 3)
@@ -331,8 +368,13 @@ impl Session {
                 has_user_input: s.has_user_input,
             });
         }
-        if let Some(title) = effects.title {
+        // A tool can resend its last title just after clearing its status.
+        // A duplicate must neither relabel the shell nor erase a pending change.
+        if let Some(title) = effects.title
+            && title != s.title
+        {
             s.title = title;
+            s.title_updated = true;
         }
         s.bells = s.bells.saturating_add(effects.bells);
         if output {
@@ -567,6 +609,8 @@ impl Session {
         self.summary_pending = false;
         self.summary.bells = 0;
         self.summary.status_changes.clear();
+        self.summary.live_reports.clear();
+        self.summary.title_updated = false;
         self.summary.replay_saw_idle = false;
         self.summary.clipboard = None;
         self.summary.notifications.clear();

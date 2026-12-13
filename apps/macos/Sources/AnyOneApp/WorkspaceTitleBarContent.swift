@@ -124,10 +124,11 @@ struct WorkspaceTitleBarContent: Equatable {
     let segments: [Segment]
 
     init(_ session: WorkspaceSnapshot.Session, quotas: [WorkspaceSnapshot.Quota], now: Date) {
-      agent = session.agentKind
-      guard agent != "shell" else {
-        model = nil
-        effort = nil
+      agent = session.displayedAgent
+      guard session.agentKind != "shell" else {
+        // A shell never owns the CLI's vendor ID, account or usage history.
+        model = session.shellAgent == nil ? nil : session.usage.observedModel
+        effort = session.shellAgent == nil ? nil : session.usage.observedEffort
         segments = []
         return
       }
@@ -257,7 +258,7 @@ struct WorkspaceTitleBarContent: Equatable {
     if !quotas.isEmpty {
       let accounts = WorkspaceQuotaContent(session: nil, quotas: quotas, now: now).accounts
       if let session {
-        overview = accounts.filter { $0.agent != session.agentKind }.compactMap(Overview.init)
+        overview = accounts.filter { $0.agent != session.displayedAgent }.compactMap(Overview.init)
         remaining = []
       } else {
         overview = []

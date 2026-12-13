@@ -255,7 +255,7 @@ extern "C" fn program_status(_: Handle, data: *mut c_void, report: *const Status
         if r.effects
             .status_changes
             .last()
-            .is_none_or(|(last, _)| !last.same_state(&status))
+            .is_none_or(|(last, _)| last.app != status.app || !last.same_state(&status))
         {
             r.effects
                 .status_changes

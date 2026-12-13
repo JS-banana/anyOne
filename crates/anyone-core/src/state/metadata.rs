@@ -46,13 +46,27 @@ impl Session {
 }
 
 impl State {
-    pub(super) fn update_terminal_title(&mut self, index: usize, raw: &str) {
+    pub(super) fn update_terminal_title(&mut self, index: usize, summary: &Summary) {
         let s = &mut self.sessions[index];
+        let raw = summary.title.as_str();
         if !s.uses_terminal_title()
             || s.row.title.is_some()
             || s.terminal_title.as_deref() == Some(raw)
         {
             return;
+        }
+        if s.row.agent_kind == "shell" {
+            // Replay has only the final title, not its owner. Keep the
+            // previous prompt (or the default) if a program reported status.
+            // Live summaries may also repeat the cached title after exit.
+            let accept = if summary.replay_baseline {
+                !summary.seen_program_status
+            } else {
+                summary.title_updated && s.foreground_agent().is_none()
+            };
+            if !accept {
+                return;
+            }
         }
         let title = agents::cleaned_title(raw);
         if s.terminal_title != title {

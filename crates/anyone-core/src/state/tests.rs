@@ -5,6 +5,7 @@ mod history;
 mod metadata;
 mod reconciliation;
 mod recovery;
+mod shell;
 mod status;
 
 use super::*;

@@ -997,11 +997,15 @@ impl Observer {
 impl State {
     fn agent_active(&self) -> bool {
         self.sessions.iter().any(|s| {
-            s.row.agent_kind != "shell"
-                && matches!(
-                    s.lifecycle(),
-                    Lifecycle::Running | Lifecycle::WaitingInput(_)
-                )
+            let status = if s.row.agent_kind == "shell" {
+                s.foreground_agent().map(|a| a.status)
+            } else {
+                Some(s.lifecycle())
+            };
+            matches!(
+                status,
+                Some(Lifecycle::Running | Lifecycle::WaitingInput(_))
+            )
         })
     }
 
@@ -1096,6 +1100,7 @@ impl State {
                             pid: pid as i32,
                             started_at,
                         });
+                    let root = s.foreground_agent().map(|a| a.actor.image.process).or(root);
                     (s.uuid, root)
                 })
                 .collect();

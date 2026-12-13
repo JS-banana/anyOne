@@ -1319,7 +1319,7 @@ impl<'a> Driver<'a> {
             if let Some(catchup) = &mut s.catchup {
                 catchup.inputs.push(DeferredInput::Write(bytes, user));
             } else {
-                self.queue_input(id, bytes, user);
+                self.queue_input(id, bytes, user, false);
             }
         }
     }
@@ -1363,9 +1363,13 @@ impl<'a> Driver<'a> {
                 }
                 s.encoded_write(self.shared, id, reserved, bytes)
             });
-            let _ = reply.send(result.map(|bytes| self.queue_input(id, bytes, true)));
+            let _ = reply.send(result.map(|bytes| self.queue_input(id, bytes, true, false)));
         } else if let Ok(s) = session {
             let user = matches!(&input, Input::Key(_) | Input::Text(_));
+            let submitted = matches!(
+                &input, Input::Key(key)
+                    if key.action != 0 && !key.composing && matches!(key.key_code, 36 | 76)
+            );
             let (bytes, changed) = {
                 let mut terminal = s.screen.lock().unwrap();
                 let changed = matches!(&input, Input::Text(_))
@@ -1394,7 +1398,7 @@ impl<'a> Driver<'a> {
             if let Ok(bytes) =
                 s.encoded_write(self.shared, id, reserved, bytes.ok_or(Error::System))
             {
-                self.queue_input(id, bytes, user);
+                self.queue_input(id, bytes, user, submitted);
             }
         }
     }
@@ -1422,7 +1426,7 @@ impl<'a> Driver<'a> {
         if !s.write_closed
             && let Ok(bytes) = s.encoded_write(self.shared, id, reserved, Ok(bytes))
         {
-            self.queue_input(id, bytes, false);
+            self.queue_input(id, bytes, false, false);
         }
     }
 
@@ -1556,9 +1560,22 @@ impl<'a> Driver<'a> {
         queue_control(&mut self.socket, request);
     }
 
-    fn queue_input(&mut self, id: u64, bytes: Vec<u8>, user: bool) {
+    fn queue_input(&mut self, id: u64, bytes: Vec<u8>, user: bool, enter: bool) {
         if bytes.is_empty() {
             return;
+        }
+        // Keep this workspace-only hint off the 4Hz summary clock. An
+        // input must never delay the next status, title or exit callback.
+        if user
+            && self.remote_event.is_some()
+            && (enter || matches!(bytes.last(), Some(b'\r' | b'\n')))
+            && self
+                .sessions
+                .get_mut(&id)
+                .unwrap()
+                .take_submit_hint(Instant::now())
+        {
+            self.report_remote(RemoteEvent::InputSubmitted(id));
         }
         let s = &self.sessions[&id];
         let Some(uuid) = s.remote else {
