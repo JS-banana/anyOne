@@ -38,22 +38,13 @@ struct WorkspaceSidebarSubcalls: View {
             .accessibilityLabel(summary.text)
         }
         if expanded {
-          VStack(spacing: 0) {
-            ForEach(row.subcalls) { call in
-              let selected = state.viewedSubcallID == call.id
-              subcallRow(call, now: now)
-                .flowDestination(running: call.isRunning, selected: selected)
-                .overlay(alignment: .leading) {
-                  SidebarTrack(
-                    kind: .subcall, last: call.id == row.subcalls.last?.id,
-                    selected: selected, running: call.isRunning, contrast: contrast)
-                }
-            }
+          SubcallLevel(
+            branches: SubcallBranch.forest(row.subcalls), state: state,
+            contrast: contrast, depth: 0, animate: state.showsFlow(reduceMotion: reduceMotion)
+          ) { call, depth in
+            subcallRow(call, now: now, depth: depth)
           }
           .transition(.opacity)
-          .flowRail(
-            .subcall, visible: state.showsFlow(reduceMotion: reduceMotion),
-            selectedAt: state.callSelectedAt)
         }
       }
       .padding(.bottom, 4)
@@ -123,7 +114,7 @@ struct WorkspaceSidebarSubcalls: View {
     }
   }
 
-  private func subcallRow(_ call: WorkspaceSnapshot.Subcall, now: Date) -> some View {
+  private func subcallRow(_ call: WorkspaceSnapshot.Subcall, now: Date, depth: Int) -> some View {
     let selected = state.viewedSubcallID == call.id
     let name = WorkspacePresentation.subcallName(call)
     let identity = row.callName(call)
@@ -140,6 +131,9 @@ struct WorkspaceSidebarSubcalls: View {
       HStack(spacing: 6) {
         SidebarAgentMark(agent: call.agentKind, compact: true)
         VStack(alignment: .leading, spacing: 3) {
+          if depth > 2, let parent = call.parentLabel(in: row.subcalls) {
+            Text(parent).font(.system(size: 9)).foregroundStyle(.secondary).truncationMode(.middle)
+          }
           HStack(spacing: 4) {
             ViewThatFits(in: .horizontal) {
               if identity == call.agentKind {
@@ -149,6 +143,8 @@ struct WorkspaceSidebarSubcalls: View {
                 Text(verbatim: "\(name) · PID \(call.pid)").fixedSize()
                 let shortName = WorkspacePresentation.subcallName(call, includeEffort: false)
                 Text(verbatim: "\(shortName) · PID \(call.pid)").fixedSize()
+                Text(verbatim: "\(call.agentKind) #\(call.pid)").fixedSize()
+                Text(verbatim: "#\(call.pid)").monospacedDigit().fixedSize()
               }
               Text(identity).monospacedDigit().truncationMode(.middle)
             }
@@ -160,15 +156,22 @@ struct WorkspaceSidebarSubcalls: View {
               .fixedSize()
           }
           HStack(spacing: 4) {
-            Text(status).fixedSize()
             if let warning {
-              HStack(spacing: 3) {
+              let indicator = HStack(spacing: 3) {
                 Image(systemName: "exclamationmark.triangle.fill")
                 Text(warning.shortReason)
+              }.foregroundStyle(SidebarAppearance.color(warning.rgb))
+              ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                  Text(status)
+                  indicator
+                }.fixedSize()
+                indicator.fixedSize()
+                Text(warning.shortReason).foregroundStyle(SidebarAppearance.color(warning.rgb))
               }
-              .foregroundStyle(SidebarAppearance.color(warning.rgb))
-            } else if !directory.isEmpty {
-              Text("· \(directory)").truncationMode(.middle)
+            } else {
+              Text(status).fixedSize()
+              if !directory.isEmpty { Text("· \(directory)").truncationMode(.middle) }
             }
           }
           .font(.system(size: 10))
@@ -176,9 +179,11 @@ struct WorkspaceSidebarSubcalls: View {
         }
         .lineLimit(1)
         .frame(maxWidth: .infinity, alignment: .leading)
-        Image(systemName: "chevron.right")
-          .font(.system(size: 8, weight: .semibold))
-          .foregroundStyle(.secondary)
+        if depth == 0 {
+          Image(systemName: "chevron.right")
+            .font(.system(size: 8, weight: .semibold))
+            .foregroundStyle(.secondary)
+        }
       }
       .padding(.horizontal, 5)
       .padding(.vertical, 5)
@@ -205,5 +210,61 @@ struct WorkspaceSidebarSubcalls: View {
     .help(details.joined(separator: "\n"))
     .padding(.leading, 54)
     .padding(.trailing, 3)
+  }
+}
+
+/// Keep one independent flow rail per set of siblings. The continuation
+/// under a nested group belongs to the enclosing list, not its first child.
+private struct SubcallLevel<Label: View>: View {
+  let branches: [SubcallBranch]
+  let state: SidebarState
+  let contrast: ColorSchemeContrast
+  let depth: Int
+  let animate: Bool
+  let label: (WorkspaceSnapshot.Subcall, Int) -> Label
+
+  var body: some View {
+    VStack(spacing: 0) {
+      ForEach(branches) { branch in
+        let selected = state.viewedSubcallID == branch.id
+        let last = branch.id == branches.last?.id
+        label(branch.call, depth)
+          .flowDestination(running: branch.call.isRunning, selected: selected)
+          .overlay(alignment: .leading) {
+            SidebarTrack(
+              kind: .subcall, last: last, selected: selected,
+              running: branch.call.isRunning, contrast: contrast)
+          }
+        if !branch.children.isEmpty {
+          // Align the next rail with the center of the parent icon. Beyond
+          // two indents the row names the parent to keep narrow columns usable.
+          let indent: CGFloat = depth < 2 ? 26.5 : 0
+          Self(
+            branches: branch.children, state: state, contrast: contrast, depth: depth + 1,
+            animate: animate, label: label
+          )
+          .padding(.leading, indent)
+          .overlay(alignment: .leading) {
+            GeometryReader { proxy in
+              let x = SidebarTrack.Kind.subcall.inset + 0.5
+              Path { path in
+                if !last {
+                  path.move(to: CGPoint(x: x, y: 0))
+                  path.addLine(to: CGPoint(x: x, y: proxy.size.height))
+                }
+                if indent > 0 {
+                  path.move(to: CGPoint(x: x + indent, y: -10))
+                  path.addLine(to: CGPoint(x: x + indent, y: 0))
+                }
+              }
+              .stroke(SidebarAppearance.connector.opacity(contrast == .increased ? 1 : 0.58))
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+          }
+        }
+      }
+    }
+    .flowRail(.subcall, visible: animate, selectedAt: state.callSelectedAt)
   }
 }

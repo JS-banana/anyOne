@@ -99,6 +99,14 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let resultPath: String?
     let warning: UInt32
     let warningLine: String?
+    var parentID: UInt64? = nil
+
+    func parentLabel(in calls: [Subcall]) -> String? {
+      guard let parentID,
+        let parent = calls.first(where: { $0.id == parentID && $0.session == session })
+      else { return nil }
+      return "来自 \(AgentAppearance.name(parent.agentKind)) · PID \(parent.pid)"
+    }
 
     var isRunning: Bool { endedAt == nil }
   }
@@ -179,7 +187,8 @@ extension WorkspaceSnapshot {
           ? nil : Date(timeIntervalSince1970: Double($0.ended_at_ms) / 1000),
         cpuNS: $0.cpu_ns, stdinKind: $0.stdin_kind, stdoutPath: copy($0.stdout_path),
         stderrPath: copy($0.stderr_path), resultPath: copy($0.result_path),
-        warning: $0.warning, warningLine: copy($0.warning_line))
+        warning: $0.warning, warningLine: copy($0.warning_line),
+        parentID: $0.parent_id == 0 ? nil : $0.parent_id)
     }
     subcallsBySession = Dictionary(grouping: subcalls, by: \.session)
     quotas = UnsafeBufferPointer(start: snapshot.quotas, count: snapshot.quota_count).map {

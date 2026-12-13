@@ -258,6 +258,28 @@ enum WorkspacePresentation {
   }
 }
 
+/// The core supplies the verified edges. Keep siblings in discovery order,
+/// even when their parent first appeared after them in a later snapshot.
+struct SubcallBranch: Identifiable {
+  let call: WorkspaceSnapshot.Subcall
+  let children: [Self]
+  var id: UInt64 { call.id }
+
+  static func forest(_ calls: [WorkspaceSnapshot.Subcall]) -> [Self] {
+    let children = Dictionary(grouping: calls, by: \.parentID)
+    var seen = Set<UInt64>()
+    func group(_ members: [WorkspaceSnapshot.Subcall]) -> [Self] {
+      members.compactMap { call in
+        guard seen.insert(call.id).inserted else { return nil }
+        let nested = children[call.id]?.filter { $0.session == call.session } ?? []
+        return Self(call: call, children: group(nested))
+      }
+    }
+    let roots = group(children[nil] ?? [])
+    return roots + group(calls)
+  }
+}
+
 struct WorkspaceSidebarContent: Equatable {
   struct Group: Equatable, Identifiable {
     let id: Int64
@@ -304,7 +326,8 @@ struct WorkspaceSidebarContent: Equatable {
 
     func callDetails(_ call: WorkspaceSnapshot.Subcall, now: Date) -> [String] {
       [
-        WorkspacePresentation.subcallName(call), "PID \(call.pid)", call.cwd,
+        WorkspacePresentation.subcallName(call), "PID \(call.pid)", call.parentLabel(in: subcalls),
+        call.cwd,
         WorkspacePresentation.subcallDuration(call, now: now),
         WorkspacePresentation.subcallCPU(call), WorkspacePresentation.subcallStatus(call),
         WorkspacePresentation.subcallWarning(call)?.summaryReason,

@@ -345,6 +345,8 @@ pub enum AnyoneSubcallWarning {
 pub struct AnyoneSubcallSnapshot {
     /// Nonzero, stable for this workspace lifetime.
     pub id: u64,
+    /// Closest verified parent call in this session. Zero for a top-level row.
+    pub parent_id: u64,
     pub session: AnyoneUuid,
     pub pid: i32,
     pub agent_kind: AnyoneText,
