@@ -140,6 +140,15 @@ extension MainWindow: NSMenuItemValidation {
     return item
   }
 
+  // The workspace owns ⌘W in the menu. When a separate window is key,
+  // leave closing to that window and its delegate, never the terminal.
+  func auxiliaryCloseTarget(_ key: NSWindow?) -> NSWindow? {
+    guard let key, key !== window, key.styleMask.contains(.closable),
+      key.parent == nil, key.sheetParent == nil, key.attachedSheet == nil
+    else { return nil }
+    return key
+  }
+
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
     switch menuItem.action {
     case #selector(runShortcut(_:)):
@@ -149,6 +158,10 @@ extension MainWindow: NSMenuItemValidation {
       if action == .newSession {
         menuItem.title = currentProject.map { "在「\($0.name)」新建会话" } ?? "新建会话"
       } else if action == .close {
+        if auxiliaryCloseTarget(NSApp.keyWindow) != nil {
+          menuItem.title = "关闭窗口"
+          return true
+        }
         menuItem.title =
           pickingProfile
           ? "关闭启动面板" : selectedSession.flatMap(WorkspacePresentation.closeTitle) ?? "关闭会话"
@@ -165,7 +178,12 @@ extension MainWindow: NSMenuItemValidation {
   }
 
   @objc private func runShortcut(_ sender: NSMenuItem) {
-    if let action = sender.representedObject as? WorkspaceShortcut.Action { _ = perform(action) }
+    guard let action = sender.representedObject as? WorkspaceShortcut.Action else { return }
+    if action == .close, let target = auxiliaryCloseTarget(NSApp.keyWindow) {
+      target.performClose(sender)
+      return
+    }
+    perform(action)
   }
 
   private var defaultProfile: WorkspaceSnapshot.Profile? {

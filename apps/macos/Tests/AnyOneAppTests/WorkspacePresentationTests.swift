@@ -204,6 +204,24 @@ struct WorkspacePresentationTests {
     #expect(WorkspacePresentation.closeTitle(session(lifecycle: AnyoneClosing.rawValue)) == nil)
   }
 
+  @MainActor @Test func closeWindowOnlyTargetsAnIndependentClosableWindow() {
+    _ = NSApplication.shared
+    let main = MainWindow(size: NSSize(width: 720, height: 440))
+    let panel = NSPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 250, height: 160),
+      styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    panel.isReleasedWhenClosed = false
+    defer {
+      panel.close()
+      main.window.close()
+    }
+    #expect(main.auxiliaryCloseTarget(nil) == nil)
+    #expect(main.auxiliaryCloseTarget(main.window) == nil)
+    #expect(main.auxiliaryCloseTarget(panel) === panel)
+    panel.styleMask.remove(.closable)
+    #expect(main.auxiliaryCloseTarget(panel) == nil)
+  }
+
   @Test func closeConfirmationProtectsLiveAndStartingProcesses() {
     #expect(WorkspacePresentation.isLive(session(lifecycle: AnyoneRunning.rawValue)))
     #expect(WorkspacePresentation.isLive(session(lifecycle: AnyoneStarting.rawValue)))
