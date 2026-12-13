@@ -67,8 +67,13 @@ struct WorkspaceTitleBarContent: Equatable {
       limits.max { ($0.percent ?? -1) < ($1.percent ?? -1) }
     }
 
-    var percentText: String {
-      guard let percent else { return "—" }
+    var remaining: Double? { percent.map { 100 - $0 } }
+
+    var percentText: String { Self.format(percent) }
+    var remainingText: String { Self.format(remaining) }
+
+    private static func format(_ value: Double?) -> String {
+      guard let percent = value else { return "—" }
       if percent == 0 { return "0%" }
       if percent < 1 { return "<1%" }
       if percent > 99 && percent < 100 { return ">99%" }
@@ -203,6 +208,34 @@ struct WorkspaceTitleBarContent: Equatable {
     }
   }
 
+  /// For an unselected workspace, keep accounts and agy's two pools distinct.
+  struct RemainingPool: Equatable, Identifiable {
+    let agent: String
+    let number: Int?
+    let partner: Bool
+    let label: String
+    let limits: [Quota]
+    let id: String
+
+    init?(_ account: WorkspaceQuotaContent.Account, partner: Bool) {
+      let fresh = (partner ? account.partner : account.primary).filter { $0.percent != nil }
+      guard !fresh.isEmpty else { return nil }
+      agent = account.agent
+      number = account.number
+      self.partner = partner
+      let pool = partner ? "第三方模型" : account.primaryGroup
+      label = [account.name, pool].compactMap { $0 }.joined(separator: " · ")
+      limits = fresh
+      id = account.id + (partner ? "-partner" : "-primary")
+    }
+
+    var spoken: String {
+      label + "，"
+        + limits.map { $0.window.spoken + "剩余 " + $0.remainingText }.joined(separator: "，")
+    }
+  }
+
+  let remaining: [RemainingPool]
   let overview: [Overview]
   let project: String?
   let branch: String?
@@ -222,14 +255,34 @@ struct WorkspaceTitleBarContent: Equatable {
     }
     self.session = session.map { Session($0, quotas: quotas, now: now) }
     if !quotas.isEmpty {
-      overview = WorkspaceQuotaContent(session: nil, quotas: quotas, now: now)
-        .accounts.filter { $0.agent != session?.agentKind }.compactMap(Overview.init)
+      let accounts = WorkspaceQuotaContent(session: nil, quotas: quotas, now: now).accounts
+      if let session {
+        overview = accounts.filter { $0.agent != session.agentKind }.compactMap(Overview.init)
+        remaining = []
+      } else {
+        overview = []
+        // Put the first account of each provider ahead of additional pools.
+        let pools = accounts.flatMap { account in
+          [false, true].compactMap { RemainingPool(account, partner: $0) }
+        }
+        var shown = Set<String>()
+        var first: [RemainingPool] = []
+        var extra: [RemainingPool] = []
+        for pool in pools {
+          if shown.insert(pool.agent).inserted { first.append(pool) } else { extra.append(pool) }
+        }
+        remaining = first + extra
+      }
     } else {
       overview = []
+      remaining = []
     }
   }
 
   func nextRefresh(for detail: Detail, now: Date) -> Date? {
+    if session == nil {
+      return remaining.flatMap(\.limits).compactMap(\.expiresAt).min()
+    }
     let next = session?.nextRefresh(for: detail, now: now)
     guard detail == .full, let expires = overview.compactMap({ $0.limit.expiresAt }).min()
     else { return next }

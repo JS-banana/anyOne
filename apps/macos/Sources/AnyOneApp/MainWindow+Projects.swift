@@ -14,14 +14,31 @@ extension MainWindow {
   @objc func addProject(_ sender: Any?) {
     guard workspace != nil else { return }
     chooseDirectory(prompt: "添加项目", directory: nil) { [weak self] url in
-      self?.workspace?.submit(.addProject(url.path)) { [weak self] result in
-        switch result {
-        case .success(.project(let id)):
-          self?.projectContext = id
-          self?.revealProject(id)
-        case .failure(let error): self?.showCommandError("无法添加项目", error.message)
-        default: break
-        }
+      self?.submitProject(url)
+    }
+  }
+
+  func addDroppedProject(_ url: URL) {
+    guard workspace != nil, window.attachedSheet == nil else { return }
+    Task { [weak self] in
+      let directory = await onUtility { Self.existingDirectory(url.path) }
+      guard let self, self.window.isVisible, self.window.attachedSheet == nil else { return }
+      guard let directory else {
+        self.showCommandError("无法添加项目", "请从访达拖入一个可访问的文件夹。")
+        return
+      }
+      self.submitProject(directory)
+    }
+  }
+
+  private func submitProject(_ url: URL) {
+    workspace?.submit(.addProject(url.path)) { [weak self] result in
+      switch result {
+      case .success(.project(let id)):
+        self?.projectContext = id
+        self?.revealProject(id)
+      case .failure(let error): self?.showCommandError("无法添加项目", error.message)
+      default: break
       }
     }
   }
@@ -57,23 +74,21 @@ extension MainWindow {
 
   func projectPlus(_ id: Int64) {
     guard let project = snapshotValue?.projects.first(where: { $0.id == id }) else { return }
-    let event = NSApp.currentEvent
-    let point = menuPoint(event)
-    if event?.modifierFlags.contains(.option) == true {
+    if NSApp.currentEvent?.modifierFlags.contains(.option) == true {
       let root = URL(filePath: project.root, directoryHint: .isDirectory)
       chooseDirectory(prompt: "选择工作目录", directory: root) { [weak self] url in
         Task {
           let cwd = await onUtility { Self.subdirectory(url, of: root) }
           guard let self, self.window.isVisible else { return }
           if let cwd {
-            self.showProfiles(for: id, cwd: cwd, at: point)
+            self.showProfiles(for: id, cwd: cwd, fromProject: true)
           } else {
             self.showCommandError("无法使用此工作目录", "请选择项目根目录下的子目录或 worktree。")
           }
         }
       }
     } else {
-      showProfiles(for: id, cwd: nil, at: point)
+      showProfiles(for: id, fromProject: true)
     }
   }
 
@@ -133,64 +148,85 @@ extension MainWindow {
     return alert
   }
 
-  func showProfiles(for project: Int64, cwd: String? = nil, at point: NSPoint? = nil) {
+  func showProfiles(for project: Int64, cwd: String? = nil, fromProject: Bool = false) {
     guard let view = window.contentView, window.attachedSheet == nil,
-      let menu = profileMenu(for: project, cwd: cwd)
+      let picker = profilePicker(for: project, cwd: cwd)
     else { return }
-    if point == nil, selection == nil, let anchor = welcomePresetButton,
+    if !fromProject, selection == nil, let anchor = welcomePresetButton,
       anchor.window === window, !anchor.isHiddenOrHasHiddenAncestor, !anchor.visibleRect.isEmpty
     {
-      let bounds = anchor.visibleRect
-      let bottom = anchor.isFlipped ? bounds.maxY + 3 : bounds.minY - 3
-      menu.popUp(positioning: nil, at: NSPoint(x: bounds.minX, y: bottom), in: anchor)
+      showPicker(picker, at: anchor.visibleRect, in: anchor, edge: .minY)
+    } else if let anchor = visibleProjectAnchor(project) {
+      let bounds = anchor.bounds
+      let height = min(bounds.height, SidebarAppearance.projectHeader)
+      let y = anchor.isFlipped ? bounds.minY : bounds.maxY - height
+      let rect = NSRect(x: bounds.minX, y: y, width: bounds.width, height: height)
+      showPicker(picker, at: rect, in: anchor, edge: .maxX)
     } else {
-      menu.popUp(positioning: nil, at: point ?? menuPoint(nil), in: view)
+      let y = view.isFlipped ? view.bounds.minY + 40 : view.bounds.maxY - 40
+      let rect = NSRect(x: view.bounds.midX, y: y, width: 1, height: 1)
+      showPicker(picker, at: rect, in: view, edge: .minY)
     }
   }
 
-  func profileMenu(for project: Int64, cwd: String?) -> NSMenu? {
-    guard snapshotValue?.projects.contains(where: { $0.id == project }) == true else { return nil }
-    return profileMenu(destination: .project(project, cwd))
+  func profilePicker(for project: Int64, cwd: String?) -> LaunchPickerState? {
+    guard let root = snapshotValue?.projects.first(where: { $0.id == project })?.root else {
+      return nil
+    }
+    return profilePicker(destination: .project(project, root, cwd), directory: cwd ?? root)
   }
 
-  func profileMenu(for call: WorkspaceSnapshot.Subcall) -> NSMenu? {
+  func profilePicker(for call: WorkspaceSnapshot.Subcall) -> LaunchPickerState? {
     guard !call.cwd.isEmpty, subcallDrawer?.call.id == call.id else { return nil }
-    return profileMenu(destination: .subcall(call.id, call.cwd))
+    return profilePicker(
+      destination: .subcall(call.session, call.id, call.cwd), directory: call.cwd)
   }
 
-  private func profileMenu(destination: PresetDestination) -> NSMenu? {
+  private enum PresetDestination {
+    case project(Int64, String, String?)
+    case subcall(UUID, UInt64, String)
+  }
+
+  private func profilePicker(destination: PresetDestination, directory: String)
+    -> LaunchPickerState?
+  {
     guard let snapshot = snapshotValue, workspace != nil else { return nil }
-    let menu = NSMenu()
-    if case .subcall = destination {
-      menu.addItem(.sectionHeader(title: "新会话不带入本次任务或回复"))
+    let fromSubcall: Bool
+    switch destination {
+    case .project: fromSubcall = false
+    case .subcall: fromSubcall = true
     }
-    let groups = Dictionary(grouping: snapshot.profiles, by: \.agentKind)
-    let kinds =
-      AgentAppearance.kinds
-      + groups.keys.filter { !AgentAppearance.kinds.contains($0) }
-      .sorted()
-    for kind in kinds {
-      guard let profiles = groups[kind] else { continue }
-      if !menu.items.isEmpty { menu.addItem(.separator()) }
-      menu.addItem(.sectionHeader(title: AgentAppearance.name(kind)))
-      for profile in profiles {
-        let name = profile.isDefault ? "\(profile.name)（默认）" : profile.name
-        let item = NSMenuItem(
-          title: name, action: #selector(createFromPreset(_:)), keyEquivalent: "")
-        item.target = self
-        item.image = AgentAppearance.menuImage(kind)
-        item.representedObject = PresetChoice(destination: destination, profile: profile)
-        menu.addItem(item)
+    let picker = LaunchPickerState(
+      profiles: snapshot.profiles, preferred: selectedSession?.agentKind, directory: directory,
+      fromSubcall: fromSubcall)
+    picker.canUse = { [weak self] profile in
+      guard let self, self.workspace != nil, let current = self.snapshotValue,
+        current.profiles.contains(profile)
+      else { return false }
+      switch destination {
+      case .project(let id, let root, _):
+        return current.projects.contains { $0.id == id && $0.root == root }
+      case .subcall(let session, let id, let cwd):
+        guard let drawer = self.subcallDrawer, drawer.call.id == id, drawer.call.session == session,
+          drawer.call.cwd == cwd
+        else { return false }
+        return current.subcallsBySession[session]?.contains { $0.id == id && $0.cwd == cwd } == true
       }
     }
-    if !menu.items.isEmpty { menu.addItem(.separator()) }
-    let edit = NSMenuItem(title: "编辑预设…", action: #selector(openSettings), keyEquivalent: "")
-    edit.target = self
-    menu.addItem(edit)
-    return menu
+    picker.onLaunch = { [weak self] choice in
+      self?.closePicker()
+      self?.createFromPreset(choice, destination: destination)
+    }
+    picker.onEdit = { [weak self, weak picker] in
+      let selected = picker?.selected
+      self?.closePicker()
+      self?.onOpenSettings?(
+        selected.flatMap { profile in
+          self?.snapshotValue?.profiles.contains(profile) == true ? profile.id : nil
+        })
+    }
+    return picker
   }
-
-  @objc func openSettings() { onOpenSettings?() }
 
   func createSession(project: Int64, cwd: String? = nil, profile: Int64) {
     guard let workspace else { return }
@@ -215,40 +251,14 @@ extension MainWindow {
     }
   }
 
-  private enum PresetDestination {
-    case project(Int64, String?)
-    case subcall(UInt64, String)
-  }
-
-  private struct PresetChoice {
-    let destination: PresetDestination
-    let profile: WorkspaceSnapshot.Profile
-  }
-
-  private func validPresetChoice(_ item: NSMenuItem) -> PresetChoice? {
-    guard workspace != nil, let snapshot = snapshotValue,
-      let choice = item.representedObject as? PresetChoice,
-      snapshot.profiles.contains(choice.profile)
-    else { return nil }
-    switch choice.destination {
-    case .project(let id, _):
-      guard snapshot.projects.contains(where: { $0.id == id }) else { return nil }
-    case .subcall(let id, let cwd):
-      guard let current = subcallDrawer?.call, current.id == id, current.cwd == cwd else {
-        return nil
-      }
-    }
-    return choice
-  }
-
-  func isValidPresetItem(_ item: NSMenuItem) -> Bool { validPresetChoice(item) != nil }
-
-  @objc func createFromPreset(_ sender: NSMenuItem) {
-    guard let choice = validPresetChoice(sender) else { return }
-    switch choice.destination {
-    case .project(let project, let cwd):
-      createSession(project: project, cwd: cwd, profile: choice.profile.id)
-    case .subcall(_, let cwd):
+  private func createFromPreset(_ choice: LaunchPickerState.Choice, destination: PresetDestination)
+  {
+    switch destination {
+    case .project(let project, _, let cwd):
+      workspace?.submit(
+        choice.command(project: project, cwd: cwd),
+        completion: trackSessionCreation(in: project))
+    case .subcall(_, _, let cwd):
       let revision = advanceSelectionRevision()
       // The normal project resolver verifies the directory off the main thread
       // and groups linked worktrees. Launch in the exact directory the user saw.
@@ -261,7 +271,7 @@ extension MainWindow {
             return
           }
           workspace.submit(
-            .createSession(projectID: project, cwd: cwd, profileID: choice.profile.id),
+            choice.command(project: project, cwd: cwd),
             completion: self.trackSessionCreation(in: project, revision: revision))
         case .failure:
           self.showCommandError("无法使用此工作目录", "请确认目录仍存在且可以访问。")
@@ -314,7 +324,10 @@ extension MainWindow {
     guard case .isolated = instance else { return nil }
     let alert = NSAlert()
     alert.messageText = instance.title(prompt)
-    alert.informativeText = "输入文件夹的完整路径。测试实例不会记住上次选择的目录。"
+    alert.informativeText =
+      prompt == "添加项目"
+      ? "也可取消后把文件夹拖到侧栏。测试实例不记住上次选择的目录。"
+      : "输入文件夹的完整路径。测试实例不会记住上次选择的目录。"
     let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 378, height: 24))
     field.setAccessibilityLabel("文件夹路径")
     field.placeholderString = "/Users/…"
@@ -353,16 +366,6 @@ extension MainWindow {
     } catch {
       return nil
     }
-  }
-
-  private func menuPoint(_ event: NSEvent?) -> NSPoint {
-    guard let view = window.contentView else { return .zero }
-    if let event, event.window === window,
-      event.type == .leftMouseUp || event.type == .leftMouseDown
-    {
-      return view.convert(event.locationInWindow, from: nil)
-    }
-    return NSPoint(x: 116, y: view.bounds.maxY - 38)
   }
 
   func showCommandError(_ title: String, _ reason: String) {

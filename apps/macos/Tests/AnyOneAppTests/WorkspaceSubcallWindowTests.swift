@@ -63,6 +63,31 @@ struct WorkspaceSubcallWindowTests {
     #expect(stopped == 1 && main.subcallDrawer == nil)
   }
 
+  @Test func agyOnlyOffersVerifiedEventsAndKeepsRawWarningsOnTheLogPage() throws {
+    _ = NSApplication.shared
+    var (_, pi) = fixture(agent: "pi")
+    pi.eventLog = true
+    #expect(!pi.hasTimeline)
+    let now = Date()
+    let call = WorkspaceSnapshot.Subcall(
+      id: 3, session: UUID(), pid: 32, agentKind: "agy", model: nil, effort: nil,
+      cwd: "/tmp", startedAt: now, endedAt: now, cpuNS: 0, stdinKind: 0, stdoutPath: "/tmp/log",
+      stderrPath: nil, resultPath: nil, warning: AnyoneSubcallWarningLog.rawValue,
+      warningLine: "usage limit – private", eventLog: true)
+    let drawer = WorkspaceSubcallDrawer(call: call, now: now)
+    drawer.select(.stdout)
+    let details = try #require(drawer.subviews.compactMap { $0 as? NSStackView }.first)
+    let warning = try #require(
+      details.arrangedSubviews.compactMap { $0 as? NSTextField }.first {
+        $0.stringValue.contains("usage limit – private")
+      })
+    drawer.selectTimeline(subscription: 5)
+    #expect(!warning.stringValue.contains("private"))
+    #expect(warning.toolTip?.contains("private") == false)
+    drawer.select(.stdout)
+    #expect(warning.stringValue.contains("usage limit – private"))
+  }
+
   @Test func anAttributedAgyLogAddsEventsWithoutSwitchingTheCurrentReader() throws {
     _ = NSApplication.shared
     var (snapshot, call) = fixture(agent: "agy", stdoutPath: "/tmp/output.json")
@@ -364,6 +389,38 @@ struct WorkspaceSubcallWindowTests {
     #expect(state.expandedSubcalls.isEmpty)
     state.observeSubcalls(in: active, after: background)
     #expect(state.expandedSubcalls.isEmpty)
+  }
+
+  @Test func nestedCallsPreserveSiblingOrderCountsAndSelectionWhenAParentArrivesLate() throws {
+    let (original, first) = fixture(agent: "claude")
+    func call(_ id: UInt64, _ parent: UInt64?) -> WorkspaceSnapshot.Subcall {
+      .init(
+        id: id, session: first.session, pid: Int32(id) + 41, agentKind: "codex",
+        model: "sol", effort: "high", cwd: first.cwd, startedAt: first.startedAt,
+        endedAt: nil, cpuNS: 0, stdinKind: 0, stdoutPath: nil, stderrPath: nil, resultPath: nil,
+        warning: AnyoneSubcallNoWarning.rawValue, warningLine: nil, parentID: parent)
+    }
+    var snapshot = original
+    let calls = [call(3, 2), first, call(2, 1), call(4, 1), call(5, nil)]
+    snapshot.subcallsBySession[first.session] = calls
+    let tree = SubcallBranch.forest(calls)
+    #expect(tree.map(\.id) == [1, 5])
+    let branch = try #require(tree.first)
+    #expect(branch.children.map(\.id) == [2, 4])
+    #expect(branch.children.first?.children.map(\.id) == [3])
+    let sidebar = WorkspaceSidebarContent(snapshot: snapshot, selected: first.session)
+    #expect(sidebar.visibleSessions == original.sessions.map(\.id))
+    #expect(sidebar.runningSubcalls == 5)
+    #expect(sidebar.activity.working == [first.session])
+    let row = try #require(sidebar.groups.first?.sessions.first)
+    #expect(row.callDetails(calls[0], now: Date()).contains("来自 Codex · PID 43"))
+    let state = SidebarState()
+    state.viewedSubcallID = 3
+    state.content = sidebar
+    snapshot.subcallsBySession[first.session] = [call(3, nil), call(5, nil)]
+    state.content = .init(snapshot: snapshot, selected: first.session)
+    #expect(state.viewedSubcallID == 3)
+    #expect(SubcallBranch.forest([call(3, 2)]).map(\.id) == [3])
   }
 
   @Test func concurrentCallsKeepTheirIdentityWithoutDisclosingLogTextInTheSidebar() {

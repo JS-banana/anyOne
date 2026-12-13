@@ -351,6 +351,26 @@ fn shared_outputs_and_repeated_competing_resumes_keep_their_claims() {
             .iter()
             .all(|c| c.agy_log.as_ref().unwrap().watch.is_none())
     );
+    // A log-only invocation can still share the original output after agy
+    // changes fd 1. It must not have to request events to block the claim.
+    observer.calls.clear();
+    add(&mut observer, id(), 1);
+    let output = observer.calls[0]
+        .agy_log
+        .as_ref()
+        .unwrap()
+        .watch
+        .as_ref()
+        .unwrap()
+        .output
+        .clone();
+    add(&mut observer, crate::io::new_uuid().unwrap(), 2);
+    observer.calls[1].agy_log = None;
+    observer.calls[1].details.agent = AgentKind::Pi;
+    observer.calls[1].stdout = Some(output);
+    observer.reject_agy_conflicts(&HashSet::new());
+    assert!(observer.calls[0].agy_log.as_ref().unwrap().watch.is_none());
+
     observer.calls.clear();
     add(&mut observer, id(), 1);
     observer.reject_agy_conflicts(&HashSet::from([id()]));

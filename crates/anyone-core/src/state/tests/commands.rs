@@ -183,6 +183,91 @@ fn user_changes_publish_before_results_and_keep_session_launch_snapshots() {
 }
 
 #[test]
+fn picker_persists_only_the_session_and_rejects_a_stale_choice() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let (snapshot, _, _) = client.snapshot(|s| !s.profiles.is_empty());
+    let saved = snapshot
+        .profiles
+        .iter()
+        .find(|p| p.agent_kind == "codex")
+        .unwrap();
+    let picked = |ws: &Workspace, model: &str, effort: &str| {
+        ws.queue_picked_session(
+            project,
+            PathBuf::new(),
+            saved.id,
+            saved.revision,
+            model.into(),
+            effort.into(),
+        )
+        .unwrap()
+    };
+    let invalid = picked(&client.workspace, "two words", "");
+    assert!(matches!(
+        client.result(invalid),
+        Err(Error::InvalidProfile(_))
+    ));
+    let request = picked(&client.workspace, "chosen-model", "xhigh");
+    let Outcome::Session(uuid) = client.result(request).unwrap() else {
+        panic!("expected session")
+    };
+    let clear = picked(&client.workspace, "", "");
+    let Outcome::Session(cleared) = client.result(clear).unwrap() else {
+        panic!("expected session")
+    };
+    let model = store::Store::open_at(&f.home).unwrap().0.load().unwrap();
+    let preset = model.profiles.iter().find(|p| p.id == saved.id).unwrap();
+    assert_eq!(preset.fields.launch.model, saved.model);
+    assert_eq!(preset.fields.launch.effort, saved.effort);
+    assert_eq!(model.sessions.len(), 2);
+    for (id, model_name, effort) in [
+        (uuid, Some("chosen-model"), Some("xhigh")),
+        (cleared, None, None),
+    ] {
+        let row = model
+            .sessions
+            .iter()
+            .find(|s| s.id == model::uuid_text(&id))
+            .unwrap();
+        assert_eq!(row.profile_id, Some(saved.id));
+        let mut expected = preset.fields.launch.clone();
+        expected.model = model_name.map(String::from);
+        expected.effort = effort.map(String::from);
+        assert!(row.launch == expected);
+    }
+
+    // The click can be queued before the preset edit's snapshot reaches the UI.
+    let edit = client
+        .workspace
+        .update_profile(
+            saved.id,
+            crate::profile::Field::ExtraArgs,
+            "--no-daemon --sandbox read-only".into(),
+        )
+        .unwrap();
+    let stale = picked(&client.workspace, "stale", "high");
+    client.result(edit).unwrap();
+    assert!(matches!(
+        client.result(stale),
+        Err(Error::InvalidProfile(_))
+    ));
+    assert_eq!(
+        store::Store::open_at(&f.home)
+            .unwrap()
+            .0
+            .load()
+            .unwrap()
+            .sessions
+            .len(),
+        2
+    );
+}
+
+#[test]
 fn terminal_uses_only_the_current_default_shell_even_after_profile_id_reuse() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());

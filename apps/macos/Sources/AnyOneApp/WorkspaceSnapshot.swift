@@ -20,6 +20,7 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     var extraArgs = ""
     var extraEnv = ""
     var sortOrder: Int64 = 0
+    var revision: UInt64 = 0
   }
 
   struct Session: Equatable, Sendable, Identifiable {
@@ -98,9 +99,17 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let resultPath: String?
     let warning: UInt32
     let warningLine: String?
+    var parentID: UInt64? = nil
     var eventLog = false
 
-    var hasTimeline: Bool { agentKind == "codex" || eventLog }
+    func parentLabel(in calls: [Subcall]) -> String? {
+      guard let parentID,
+        let parent = calls.first(where: { $0.id == parentID && $0.session == session })
+      else { return nil }
+      return "来自 \(AgentAppearance.name(parent.agentKind)) · PID \(parent.pid)"
+    }
+
+    var hasTimeline: Bool { agentKind == "codex" || (agentKind == "agy" && eventLog) }
     var isRunning: Bool { endedAt == nil }
   }
 
@@ -144,7 +153,7 @@ extension WorkspaceSnapshot {
         id: $0.id, agentKind: copy($0.agent_kind) ?? "", name: copy($0.name) ?? "",
         model: copy($0.model), effort: copy($0.effort), optionAsAlt: $0.option_as_alt,
         isDefault: $0.is_default, extraArgs: copy($0.extra_args) ?? "",
-        extraEnv: copy($0.extra_env) ?? "", sortOrder: $0.sort_order)
+        extraEnv: copy($0.extra_env) ?? "", sortOrder: $0.sort_order, revision: $0.revision)
     }
     sessions = UnsafeBufferPointer(start: snapshot.sessions, count: snapshot.session_count).map {
       Session(
@@ -180,7 +189,8 @@ extension WorkspaceSnapshot {
           ? nil : Date(timeIntervalSince1970: Double($0.ended_at_ms) / 1000),
         cpuNS: $0.cpu_ns, stdinKind: $0.stdin_kind, stdoutPath: copy($0.stdout_path),
         stderrPath: copy($0.stderr_path), resultPath: copy($0.result_path),
-        warning: $0.warning, warningLine: copy($0.warning_line), eventLog: $0.event_log)
+        warning: $0.warning, warningLine: copy($0.warning_line),
+        parentID: $0.parent_id == 0 ? nil : $0.parent_id, eventLog: $0.event_log)
     }
     subcallsBySession = Dictionary(grouping: subcalls, by: \.session)
     quotas = UnsafeBufferPointer(start: snapshot.quotas, count: snapshot.quota_count).map {

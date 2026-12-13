@@ -1,10 +1,11 @@
-use crate::observe::processes::{Fingerprint, Liveness};
+use crate::observe::processes::{Image, Liveness};
 use std::time::{Duration, Instant};
 
 const UNCERTAINTY_LIMIT: Duration = Duration::from_secs(30);
 
 pub(super) struct Tracking {
-    pub ancestors: Vec<Fingerprint>,
+    pub image: Option<Image>,
+    pub ancestors: Vec<Image>,
     last_alive_ms: i64,
     retry: Option<Retry>,
 }
@@ -16,8 +17,9 @@ struct Retry {
 }
 
 impl Tracking {
-    pub fn new(wall_ms: i64, ancestors: Vec<Fingerprint>) -> Self {
+    pub fn new(wall_ms: i64, image: Option<Image>, ancestors: Vec<Image>) -> Self {
         Self {
+            image,
             ancestors,
             last_alive_ms: wall_ms,
             retry: None,
@@ -44,7 +46,10 @@ impl Tracking {
                 self.retry = None;
                 None
             }
-            Liveness::Ended => Some(wall_ms),
+            Liveness::Ended => {
+                self.retry = None;
+                Some(wall_ms)
+            }
             Liveness::Unconfirmed => {
                 let retry = self.retry.get_or_insert(Retry {
                     until: now + UNCERTAINTY_LIMIT,

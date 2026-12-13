@@ -19,6 +19,7 @@ final class WorkspaceSubcallDrawer: NSView {
   private let heading = NSTextField(labelWithString: "")
   private let cwd = NSTextField(labelWithString: "")
   private let status = NSTextField(labelWithString: "")
+  private var parentLabel: String?
   private let warning = NSTextField(wrappingLabelWithString: "")
   private let followNotice = NSTextField(labelWithString: "")
   private let streamPicker = NSSegmentedControl()
@@ -33,7 +34,7 @@ final class WorkspaceSubcallDrawer: NSView {
   private let placeholder = NSTextField(labelWithString: "")
   private let logFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
 
-  init(call: WorkspaceSnapshot.Subcall, now: Date) {
+  init(call: WorkspaceSnapshot.Subcall, now: Date, parentLabel: String? = nil) {
     self.call = call
     buffer = WorkspaceSubcallLogBuffer(id: call.id)
     // The terminal pane assigns the final frame in layout(). AppKit can lay
@@ -163,14 +164,15 @@ final class WorkspaceSubcallDrawer: NSView {
       edge.bottomAnchor.constraint(equalTo: bottomAnchor),
       edge.widthAnchor.constraint(equalToConstant: 1),
     ])
-    update(call, now: now)
+    update(call, now: now, parentLabel: parentLabel)
     select(nil)
   }
 
   required init?(coder: NSCoder) { nil }
 
-  func update(_ call: WorkspaceSnapshot.Subcall, now: Date) {
+  func update(_ call: WorkspaceSnapshot.Subcall, now: Date, parentLabel: String? = nil) {
     self.call = call
+    self.parentLabel = parentLabel
     // If attribution is revoked, clear the old payload without automatically
     // revealing raw output or allowing a queued reply to restore the old view.
     if !call.hasTimeline, let old = timeline {
@@ -189,18 +191,6 @@ final class WorkspaceSubcallDrawer: NSView {
     cwd.stringValue = call.cwd
     cwd.toolTip = call.cwd
     cwd.isHidden = call.cwd.isEmpty
-    if let issue = WorkspacePresentation.subcallWarning(call) {
-      let message = issue.message(line: call.agentKind == "agy" ? nil : call.warningLine)
-      let rgb = issue.rgb
-      warning.stringValue = issue == .log ? "⚠ \(message)" : message
-      warning.toolTip = message
-      warning.textColor = NSColor(
-        srgbRed: CGFloat((rgb >> 16) & 0xff) / 255,
-        green: CGFloat((rgb >> 8) & 0xff) / 255, blue: CGFloat(rgb & 0xff) / 255, alpha: 1)
-      warning.isHidden = false
-    } else {
-      warning.isHidden = true
-    }
     refreshTime(now)
 
     let available = WorkspaceSubcallStream.allCases.filter { $0.path(in: call)?.isEmpty == false }
@@ -219,8 +209,24 @@ final class WorkspaceSubcallDrawer: NSView {
   }
 
   private func updateHeading() {
-    let title = WorkspacePresentation.subcallName(
-      call, observedModel: timeline?.model, observedEffort: timeline?.effort)
+    if let issue = WorkspacePresentation.subcallWarning(call) {
+      let message = issue.message(
+        line: call.agentKind == "agy" && timeline != nil ? nil : call.warningLine)
+      let rgb = issue.rgb
+      warning.stringValue = issue == .log ? "⚠ \(message)" : message
+      warning.toolTip = message
+      warning.textColor = NSColor(
+        srgbRed: CGFloat((rgb >> 16) & 0xff) / 255,
+        green: CGFloat((rgb >> 8) & 0xff) / 255, blue: CGFloat(rgb & 0xff) / 255, alpha: 1)
+      warning.isHidden = false
+    } else {
+      warning.isHidden = true
+    }
+
+    let title =
+      WorkspacePresentation.subcallName(
+        call, observedModel: timeline?.model, observedEffort: timeline?.effort)
+      + " · PID \(call.pid)"
     heading.stringValue = title
     heading.toolTip = title
   }
@@ -230,9 +236,12 @@ final class WorkspaceSubcallDrawer: NSView {
       [
         WorkspacePresentation.subcallStatus(call),
         WorkspacePresentation.subcallDuration(call, now: now),
-        WorkspacePresentation.subcallCPU(call),
-      ].joined(separator: " · ")
-    if status.stringValue != text { status.stringValue = text }
+        WorkspacePresentation.subcallCPU(call), parentLabel,
+      ].compactMap { $0 }.joined(separator: " · ")
+    if status.stringValue != text {
+      status.stringValue = text
+      status.toolTip = text
+    }
   }
 
   func select(_ stream: WorkspaceSubcallStream?) {
@@ -256,6 +265,7 @@ final class WorkspaceSubcallDrawer: NSView {
   }
 
   func selectTimeline(subscription: UInt64) {
+    guard call.hasTimeline else { return }
     select(nil)
     pagePicker.selectedSegment = 0
     placeholder.isHidden = true
@@ -264,6 +274,7 @@ final class WorkspaceSubcallDrawer: NSView {
     let waiting = WorkspaceSubcallTimeline(
       id: call.id, subscription: subscription, status: .waiting)
     timeline = waiting
+    updateHeading()
     let view = NSHostingView(
       rootView: SubcallTimelineView(timeline: waiting, hasLog: !streams.isEmpty))
     view.sizingOptions = []
