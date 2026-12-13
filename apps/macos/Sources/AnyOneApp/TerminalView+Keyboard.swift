@@ -54,6 +54,7 @@ extension TerminalView {
   override func becomeFirstResponder() -> Bool {
     guard super.becomeFirstResponder() else { return false }
     updateInputFocus(firstResponder: true)
+    onBecomeFirstResponder?()
     return true
   }
 

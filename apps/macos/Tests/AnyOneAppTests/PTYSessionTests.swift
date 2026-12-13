@@ -991,6 +991,76 @@ extension PTYSessionTests {
     }
   }
 
+  @Test @MainActor func fullWidthDetailsPauseFramesWithoutDetachingTheLivePTY() async throws {
+    _ = NSApplication.shared
+    let native = VisibleKeyWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 720, height: 440),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) {
+      controller, workspace, project, preset, cwd in
+      let outcome = try await submit(
+        .createSession(projectID: project.id, cwd: cwd.path, profileID: preset.id), to: workspace)
+      guard case .session(let id) = outcome else { throw WorkspaceTestError.unexpectedOutcome }
+      let terminal = try #require(controller.terminal)
+      let pane = try #require(
+        sequence(first: terminal as NSView, next: { $0.superview })
+          .compactMap { $0 as? WorkspaceTerminalPane }.first)
+      native.setContentSize(NSSize(width: 720, height: 440))
+      controller.selectSession(id)
+      native.contentView?.layoutSubtreeIfNeeded()
+      let core = try await waitForBinding(id, view: terminal, workspace: workspace)
+      try await until { workspace.snapshot?.sessions.first?.visible == true }
+      let original = terminal.frame
+      let call = WorkspaceSnapshot.Subcall(
+        id: 1, session: id, pid: 42, agentKind: "pi", model: nil, effort: nil,
+        cwd: cwd.path, startedAt: Date(), endedAt: nil, cpuNS: 0, stdinKind: 0,
+        stdoutPath: nil, stderrPath: "/tmp/output", resultPath: nil, warning: 0, warningLine: nil)
+      let drawer = WorkspaceSubcallDrawer(call: call, now: Date())
+      pane.showDrawer(drawer)
+      drawer.focus()
+      try #require(drawer.frame == original)
+      try await until { workspace.snapshot?.sessions.first?.visible == false }
+      #expect(terminal.inputSession?.id == core && terminal.frame == original)
+      terminal.wake(force: true)
+      let hidden = await draw(terminal) { nil }
+      #expect(hidden == nil)
+
+      native.setContentSize(NSSize(width: 1100, height: 600))
+      native.contentView?.layoutSubtreeIfNeeded()
+      try await until { workspace.snapshot?.sessions.first?.visible == true }
+      #expect(drawer.frame.width < terminal.frame.width && terminal.inputSession?.id == core)
+      native.setContentSize(NSSize(width: 720, height: 440))
+      native.contentView?.layoutSubtreeIfNeeded()
+      try await until { workspace.snapshot?.sessions.first?.visible == false }
+      // The fixture echoes bytes with tee. Move the cursor off the first line
+      // so a previously painted frame cannot satisfy the check after reveal.
+      let input = try #require(terminal.inputSession)
+      await onUtility { input.send(.text("\r\n\r\nrevealed")) }
+      pane.showDrawer(nil)
+      try await until { workspace.snapshot?.sessions.first?.visible == true }
+      #expect(terminal.inputSession?.id == core && terminal.frame == original)
+      let scale = native.backingScaleFactor
+      let device = try #require(MTLCreateSystemDefaultDevice())
+      let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: TerminalRenderer.pixelFormat, width: Int(original.width * scale),
+        height: Int(original.height * scale), mipmapped: false)
+      descriptor.usage = .renderTarget
+      let texture = try #require(device.makeTexture(descriptor: descriptor))
+      // This window has a display link. Either it or the offscreen draw can
+      // submit the frame, after which an unchanged terminal goes idle.
+      let target = OffscreenTexture(value: texture)
+      let deadline = ContinuousClock.now + .seconds(5)
+      repeat {
+        if let cell = terminal.cursor?.cellFromTop, cell.minY >= 2 * cell.height, cell.minX > 8 {
+          return
+        }
+        _ = await draw(terminal) { TerminalRenderer.Surface(texture: target.value) }
+        try await Task.sleep(for: .milliseconds(1))
+      } while ContinuousClock.now < deadline
+      Issue.record("The revealed PTY did not paint its new cursor position")
+    }
+  }
+
   @Test @MainActor func escapeAndNumberedShortcutsFollowTheFocusedView() async throws {
     _ = NSApplication.shared
     let nativeWindow = VisibleKeyWorkspaceWindow(
@@ -1043,6 +1113,9 @@ extension PTYSessionTests {
       terminal.sendInput = { input.append($0) }
 
       let clicked = try openDrawer()
+      let reader = try #require(window.firstResponder)
+      controller.restoreTerminalFocusIfNeeded()
+      #expect(window.firstResponder === reader)
       try #require(window.makeFirstResponder(terminal))
       window.sendEvent(escape)
       #expect(input.last == terminalEscape)

@@ -188,6 +188,67 @@ struct WorkspaceSubcallWindowTests {
       view.items == [.init(id: 12, kind: .command, text: "echo 你好", exitCode: 0, succeeded: true)])
   }
 
+  @Test func compactDetailsCoverThePaneAndYieldToTheTerminalWithoutResizingIt() async throws {
+    _ = NSApplication.shared
+    let (snapshot, call) = fixture()
+    let terminal = TerminalView(argv: [])
+    var stops = 0
+    let main = MainWindow(
+      size: NSSize(width: 720, height: 440), terminal: terminal,
+      submitSubcallCommand: { command, completed in
+        if case .stopSubcallLog = command { stops += 1 }
+        completed?(.success(.done))
+      })
+    defer { main.window.close() }
+    func settle() async {
+      main.window.contentView?.layoutSubtreeIfNeeded()
+      await withCheckedContinuation { done in
+        DispatchQueue.main.async { done.resume() }
+      }
+    }
+    main.showSnapshot(snapshot, selected: call.session, collapsed: [], now: Date(), preview: nil)
+    await settle()
+    let size = terminal.frame.size
+    try #require(size.width > WorkspaceSubcallDrawer.minimumWidth && size.width < 500)
+    try #require(main.window.makeFirstResponder(terminal))
+    main.openSubcall(call)
+    await settle()
+    let drawer = try #require(main.subcallDrawer)
+    #expect(drawer.frame.width == size.width)
+    #expect(terminal.frame.size == size)
+    #expect(main.window.firstResponder is NSTextView)
+
+    main.window.setContentSize(NSSize(width: 1100, height: 600))
+    await settle()
+    #expect(main.subcallDrawer === drawer)
+    #expect(drawer.frame.width < terminal.frame.width)
+    #expect(drawer.frame.maxX == terminal.frame.maxX)
+    #expect(drawer.frame.height == terminal.frame.height)
+    try #require(main.window.makeFirstResponder(terminal))
+    await settle()
+    #expect(main.subcallDrawer === drawer)
+    main.window.setContentSize(NSSize(width: 720, height: 440))
+    await settle()
+    #expect(main.subcallDrawer == nil)
+    #expect(terminal.frame.size == size)
+    #expect(main.window.firstResponder === terminal)
+    #expect(stops == 1)
+
+    main.openSubcall(call)
+    await settle()
+    let reopened = try #require(main.subcallDrawer)
+    try #require(main.window.makeFirstResponder(terminal))
+    main.openSubcall(call)
+    await settle()
+    #expect(main.subcallDrawer === reopened)
+    #expect(stops == 1)
+    try #require(main.window.makeFirstResponder(terminal))
+    await settle()
+    #expect(main.subcallDrawer == nil)
+    #expect(main.window.firstResponder === terminal)
+    #expect(stops == 2)
+  }
+
   @Test func switchingSessionsClosesDrawerStopsFollowAndReturnsEscapeToTerminal() throws {
     _ = NSApplication.shared
     let (snapshot, call) = fixture()

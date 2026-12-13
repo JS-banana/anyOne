@@ -2,13 +2,12 @@ import AppKit
 
 @MainActor
 final class WorkspaceTerminalPane: NSView {
-  private let content = NSView()
+  private let content = TerminalContent()
   private let message = NSTextField(wrappingLabelWithString: "")
   private let close = NSButton(title: "关闭", target: nil, action: nil)
   private let recover = NSButton(title: "恢复", target: nil, action: nil)
   private let banner = NSStackView()
   private var currentNotice: WorkspacePresentation.Banner?
-  private var drawer: WorkspaceSubcallDrawer?
 
   init() {
     super.init(frame: .zero)
@@ -57,7 +56,15 @@ final class WorkspaceTerminalPane: NSView {
 
   func install(_ view: NSView) {
     view.translatesAutoresizingMaskIntoConstraints = false
-    content.addSubview(view)
+    if let drawer = content.drawer {
+      content.addSubview(view, positioned: .below, relativeTo: drawer)
+    } else {
+      content.addSubview(view)
+    }
+    if let terminal = view as? TerminalView {
+      content.terminal = terminal
+      terminal.onBecomeFirstResponder = { [weak content] in content?.revealCoveredInput() }
+    }
     NSLayoutConstraint.activate([
       view.leadingAnchor.constraint(equalTo: content.leadingAnchor),
       view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
@@ -67,11 +74,11 @@ final class WorkspaceTerminalPane: NSView {
   }
 
   func showDrawer(_ drawer: WorkspaceSubcallDrawer?) {
-    let opening = self.drawer == nil
-    self.drawer?.removeFromSuperview()
-    self.drawer = drawer
-    if let drawer { addSubview(drawer, positioned: .above, relativeTo: nil) }
-    needsLayout = true
+    let opening = content.drawer == nil
+    content.drawer?.removeFromSuperview()
+    content.drawer = drawer
+    if let drawer { content.addSubview(drawer, positioned: .above, relativeTo: nil) }
+    content.needsLayout = true
     layoutSubtreeIfNeeded()
     guard opening, let layer = drawer?.layer, window?.isVisible == true,
       !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -85,26 +92,10 @@ final class WorkspaceTerminalPane: NSView {
     layer.add(arrival, forKey: "subcall.arrival")
   }
 
-  private func drawerWidth(_ width: CGFloat) -> CGFloat {
-    min(width, max(WorkspaceSubcallDrawer.minimumWidth, (width * 0.45).rounded()))
-  }
-
   func canShowAutomatically(cursor: CGRect?) -> Bool {
-    let width = content.bounds.width
-    let remaining = width - drawerWidth(width)
+    let remaining = content.bounds.width - content.drawerWidth
     guard remaining >= WorkspaceSubcallDrawer.minimumWidth else { return false }
     return cursor.map { $0.maxX + 8 <= remaining } ?? true
-  }
-
-  override func layout() {
-    super.layout()
-    guard let drawer else { return }
-    // The drawer is outside the stack that sizes the terminal and its banner.
-    let area = convert(content.bounds, from: content)
-    drawer.isHidden = area.isEmpty
-    guard !area.isEmpty else { return }
-    let width = drawerWidth(area.width)
-    drawer.frame = NSRect(x: area.maxX - width, y: area.minY, width: width, height: area.height)
   }
 
   func setCloseAction(target: AnyObject, action: Selector) {
@@ -126,6 +117,47 @@ final class WorkspaceTerminalPane: NSView {
     recover.isHidden = notice?.canRecover != true
     recover.title = notice?.recoveryConfirmation == true ? "仍然恢复" : "恢复"
     banner.isHidden = notice == nil
-    if drawer != nil { needsLayout = true }
+  }
+}
+
+// The split pane lays out before its stack has resized the terminal.
+// Position the overlay in the content view, using its current bounds.
+private final class TerminalContent: NSView {
+  var drawer: WorkspaceSubcallDrawer?
+  weak var terminal: TerminalView?
+
+  var drawerWidth: CGFloat {
+    // A thin strip of clipped lines isn't useful beside the details.
+    let regular = max(WorkspaceSubcallDrawer.minimumWidth, (bounds.width * 0.45).rounded())
+    return bounds.width - regular < 180 ? bounds.width : regular
+  }
+
+  override func layout() {
+    super.layout()
+    guard let drawer, !bounds.isEmpty else {
+      drawer?.isHidden = true
+      terminal?.coveredByDetails = false
+      return
+    }
+    drawer.isHidden = false
+    let width = drawerWidth
+    drawer.frame = NSRect(
+      x: bounds.maxX - width, y: bounds.minY, width: width, height: bounds.height)
+    terminal?.coveredByDetails = width == bounds.width
+    if window?.firstResponder is TerminalView { revealCoveredInput() }
+  }
+
+  func revealCoveredInput() {
+    guard let drawer, drawer.frame.width == bounds.width else { return }
+    // Layout precedes the focus handoff on open. Recheck both the reader
+    // and the responder after it finishes, including during a live resize.
+    DispatchQueue.main.async { [weak self, weak drawer] in
+      guard let self, let drawer, self.drawer === drawer,
+        drawer.frame.width == self.bounds.width,
+        let terminal = self.window?.firstResponder as? TerminalView,
+        terminal.isDescendant(of: self)
+      else { return }
+      drawer.onClose?()
+    }
   }
 }
