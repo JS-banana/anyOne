@@ -426,7 +426,7 @@ fn delayed_focus_commands_use_the_event_clock_between_frames() {
         Arc::default(),
         f.home.clone(),
         Arc::new(move |event| {
-            if let Event::Notification(_, note) = event {
+            if let Event::Notification(_, note, _) = event {
                 observed.lock().unwrap().push(note.body.clone());
             }
         }),
@@ -733,7 +733,7 @@ fn activity_watermark_preserves_delayed_auth_and_checks_each_terminal_notificati
         Arc::default(),
         f.home.clone(),
         Arc::new(move |event| {
-            if let Event::Notification(_, note) = event {
+            if let Event::Notification(_, note, _) = event {
                 captured.lock().unwrap().push(note.body.clone());
             }
         }),

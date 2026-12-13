@@ -2,8 +2,7 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-/// The wave belongs to the activity button. Its highlight uses the same clock
-/// as the running branches, without asking the terminal for another frame.
+/// A quiet baseline when idle, with a pulse driven by the same clock as the branches.
 struct SidebarSignal: NSViewRepresentable {
   let working: Bool
   let waiting: Bool
@@ -24,6 +23,9 @@ struct SidebarSignal: NSViewRepresentable {
 final class SidebarSignalView: NSView {
   private let rail = CAShapeLayer()
   private let light = CAShapeLayer()
+  private let stops = CAShapeLayer()
+  private var working = false
+  private var waiting = false
 
   override var isFlipped: Bool { true }
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -32,28 +34,18 @@ final class SidebarSignalView: NSView {
     super.init(frame: frameRect)
     wantsLayer = true
     setAccessibilityElement(false)
-    let path = CGMutablePath()
-    path.move(to: CGPoint(x: 1, y: 8))
-    path.addLine(to: CGPoint(x: 8, y: 8))
-    path.addCurve(
-      to: CGPoint(x: 16, y: 2), control1: CGPoint(x: 13, y: 8), control2: CGPoint(x: 13, y: 2))
-    path.addCurve(
-      to: CGPoint(x: 24, y: 14), control1: CGPoint(x: 19, y: 2), control2: CGPoint(x: 20, y: 14))
-    path.addCurve(
-      to: CGPoint(x: 33, y: 8), control1: CGPoint(x: 28, y: 14), control2: CGPoint(x: 28, y: 8))
-    path.addLine(to: CGPoint(x: 41, y: 8))
-    for stroke in [rail, light] {
-      stroke.frame = CGRect(x: 0, y: 0, width: 42, height: 16)
-      stroke.path = path
+    for stroke in [rail, stops, light] {
       stroke.contentsScale = 2
       stroke.fillColor = nil
       stroke.lineCap = .round
       layer?.addSublayer(stroke)
     }
-    rail.lineWidth = 1.5
+    rail.lineWidth = 1
+    stops.fillColor = NSColor.white.withAlphaComponent(0.46).cgColor
     light.lineWidth = 2
-    light.lineDashPattern = [8, 56]
-    light.strokeColor = NSColor.white.cgColor
+    light.shadowRadius = 4
+    light.shadowOpacity = 0.75
+    light.shadowOffset = .zero
     light.isHidden = true
   }
 
@@ -63,8 +55,17 @@ final class SidebarSignalView: NSView {
     CATransaction.begin()
     defer { CATransaction.commit() }
     CATransaction.setDisableActions(true)
+    let tint = waiting ? NSColor.systemOrange : NSColor(SidebarAppearance.highlight)
+    if self.working != working || self.waiting != waiting {
+      self.working = working
+      self.waiting = waiting
+      needsLayout = true
+    }
     rail.strokeColor =
-      waiting ? NSColor.systemOrange.cgColor : NSColor(SidebarAppearance.highlight).cgColor
+      (working || waiting ? tint : NSColor(SidebarAppearance.connector))
+      .withAlphaComponent(working || waiting ? 0.60 : 0.53).cgColor
+    light.strokeColor = tint.cgColor
+    light.shadowColor = tint.cgColor
     guard working && animate else {
       light.removeAnimation(forKey: "flow")
       light.isHidden = true
@@ -73,8 +74,8 @@ final class SidebarSignalView: NSView {
     guard light.isHidden else { return }
     light.isHidden = false
     let flow = CABasicAnimation(keyPath: "lineDashPhase")
-    flow.fromValue = 10
-    flow.toValue = -54
+    flow.fromValue = 14
+    flow.toValue = -480
     flow.duration = SidebarFlowView.period
     flow.repeatCount = .infinity
     let now = CACurrentMediaTime()
@@ -82,5 +83,34 @@ final class SidebarSignalView: NSView {
       now - now.truncatingRemainder(dividingBy: flow.duration), from: nil)
     flow.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
     light.add(flow, forKey: "flow")
+  }
+
+  override func layout() {
+    super.layout()
+    let width = bounds.width
+    guard width > 0 else { return }
+    let path = CGMutablePath()
+    let dots = CGMutablePath()
+    let center = bounds.midY
+    for sample in 0...120 {
+      let t = CGFloat(sample) / 120
+      let x = t * width
+      let wave = (working || waiting) ? 5.5 * sin(t * .pi * 12) * exp(-pow((t - 0.5) * 9, 2)) : 0
+      let y = center - 3.6 * sin(t * .pi) + wave
+      let vertex = CGPoint(x: x, y: y)
+      if sample == 0 { path.move(to: vertex) } else { path.addLine(to: vertex) }
+      if sample % 10 == 0 && sample > 0 && sample < 120 {
+        let r: CGFloat = sample == 60 ? 2.1 : 1
+        dots.addEllipse(in: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
+      }
+    }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    for shape in [rail, stops, light] { shape.frame = bounds }
+    rail.path = path
+    stops.path = dots
+    light.path = path
+    light.lineDashPattern = [14, 480]
+    CATransaction.commit()
   }
 }

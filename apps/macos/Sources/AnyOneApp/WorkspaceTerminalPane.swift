@@ -74,11 +74,28 @@ final class WorkspaceTerminalPane: NSView {
   }
 
   func showDrawer(_ drawer: WorkspaceSubcallDrawer?) {
+    let opening = content.drawer == nil
     content.drawer?.removeFromSuperview()
     content.drawer = drawer
     if let drawer { content.addSubview(drawer, positioned: .above, relativeTo: nil) }
     content.needsLayout = true
     layoutSubtreeIfNeeded()
+    guard opening, let layer = drawer?.layer, window?.isVisible == true,
+      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    else { return }
+    // Only animate the overlay. Leave the terminal surface and PTY size alone.
+    let arrival = CABasicAnimation(keyPath: "transform.translation.x")
+    arrival.fromValue = 12
+    arrival.toValue = 0
+    arrival.duration = 0.18
+    arrival.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    layer.add(arrival, forKey: "subcall.arrival")
+  }
+
+  func canShowAutomatically(cursor: CGRect?) -> Bool {
+    let remaining = content.bounds.width - content.drawerWidth
+    guard remaining >= WorkspaceSubcallDrawer.minimumWidth else { return false }
+    return cursor.map { $0.maxX + 8 <= remaining } ?? true
   }
 
   func setCloseAction(target: AnyObject, action: Selector) {
@@ -109,6 +126,12 @@ private final class TerminalContent: NSView {
   var drawer: WorkspaceSubcallDrawer?
   weak var terminal: TerminalView?
 
+  var drawerWidth: CGFloat {
+    // A thin strip of clipped lines isn't useful beside the details.
+    let regular = max(WorkspaceSubcallDrawer.minimumWidth, (bounds.width * 0.45).rounded())
+    return bounds.width - regular < 180 ? bounds.width : regular
+  }
+
   override func layout() {
     super.layout()
     guard let drawer, !bounds.isEmpty else {
@@ -117,9 +140,7 @@ private final class TerminalContent: NSView {
       return
     }
     drawer.isHidden = false
-    // A thin strip of clipped lines isn't useful beside the details.
-    let regular = max(WorkspaceSubcallDrawer.minimumWidth, (bounds.width * 0.45).rounded())
-    let width = bounds.width - regular < 180 ? bounds.width : regular
+    let width = drawerWidth
     drawer.frame = NSRect(
       x: bounds.maxX - width, y: bounds.minY, width: width, height: bounds.height)
     terminal?.coveredByDetails = width == bounds.width

@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     agents::AgentKind,
     observe::processes::{
-        Candidate, Descriptors, Details, Fingerprint, InvocationArgs, Liveness, OutputFile,
+        Candidate, Descriptors, Details, Fingerprint, Image, InvocationArgs, Liveness, OutputFile,
         Process, ProcessTable, Source, Stdout, cpu_ns,
     },
 };
@@ -33,6 +33,7 @@ const MAX_DEPTH: usize = 64;
 #[derive(Clone, Debug)]
 pub struct SubcallSnapshot {
     pub id: u64,
+    pub parent_id: Option<u64>,
     pub session: Uuid,
     pub pid: i32,
     pub agent_kind: AgentKind,
@@ -47,6 +48,9 @@ pub struct SubcallSnapshot {
     pub stderr_path: Option<String>,
     pub result_path: Option<String>,
     pub warning: SubcallWarning,
+    pub event_log: bool,
+    pub timeline_candidate: bool,
+    pub automatic_log: Option<SubcallStream>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -64,6 +68,14 @@ pub enum SubcallStream {
     Stderr,
     Result,
 }
+
+// Follow the same preference as the manual log picker, but only offer
+// streams verified by this sample. A declared -o path need not be a file.
+const LOG_STREAMS: [SubcallStream; 3] = [
+    SubcallStream::Stderr,
+    SubcallStream::Stdout,
+    SubcallStream::Result,
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SubcallLogStopReason {
@@ -95,11 +107,13 @@ impl Default for Retention {
 
 struct Call {
     id: u64,
+    parent_id: Option<u64>,
     session: Uuid,
     process: Fingerprint,
     details: Details,
     tracking: Tracking,
     rollout: rollout::Link,
+    agy_log: Option<Box<timeline::AgyLog>>,
     ended: Option<(Instant, i64)>,
     stdin: StdinKind,
     stdout: Option<OutputFile>,
@@ -107,10 +121,32 @@ struct Call {
     cpu: u64,
     published_cpu: (Instant, u64),
     cpu_window: VecDeque<(Instant, u64)>,
-    output_stamps: [Option<FileStamp>; 3],
+    output_stamps: [Option<FileStamp>; LOG_STREAMS.len()],
     last_growth: Instant,
     logs: WarningLogs,
     warning: SubcallWarning,
+    detected: Alerts,
+    announced: Alerts,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Alerts {
+    waiting: bool,
+    log: bool,
+    missing: bool,
+}
+
+impl Alerts {
+    // Consume transitions even in the foreground and while disabled. Hiding
+    // the App or enabling notifications must not replay an existing warning.
+    fn take(&mut self, detected: Self) -> [Option<&'static str>; 3] {
+        let old = std::mem::replace(self, detected);
+        [
+            (detected.waiting && !old.waiting).then_some("可能在等待标准输入"),
+            (detected.log && !old.log).then_some("日志中有告警"),
+            (detected.missing && !old.missing).then_some("已结束，没有最终输出"),
+        ]
+    }
 }
 
 impl Call {
@@ -124,11 +160,13 @@ impl Call {
     ) -> Self {
         Self {
             id,
+            parent_id: None,
             session,
             process,
             details,
             tracking,
             rollout: rollout::Link::default(),
+            agy_log: None,
             ended: None,
             stdin: StdinKind::default(),
             stdout: None,
@@ -136,11 +174,55 @@ impl Call {
             cpu: 0,
             published_cpu: (now, 0),
             cpu_window: VecDeque::new(),
-            output_stamps: [None; 3],
+            output_stamps: [None; LOG_STREAMS.len()],
             last_growth: now,
             logs: WarningLogs::default(),
             warning: SubcallWarning::None,
+            detected: Alerts::default(),
+            announced: Alerts::default(),
         }
+    }
+
+    // Ancestors are program images verified at discovery, nearest first. A
+    // wrapper may only become identifiable in a later scan. After a match,
+    // only a closer call can refine the edge, even after exit or eviction.
+    fn observe_parent(&mut self, image: Option<Image>, id: Option<u64>) {
+        if let Some(image) = image
+            && let Some(index) = self.tracking.ancestors.iter().position(|&p| p == image)
+        {
+            self.tracking.ancestors.truncate(index);
+            self.parent_id = id;
+        }
+    }
+
+    // A launcher such as pi can exec its runtime after we first saw -p.
+    // Only a child discovered under that new image can trigger this check.
+    // Never use the new image to supply a missing edge on an older child.
+    fn confirm_launcher(&mut self, ancestor: Image) {
+        if self.ended.is_some()
+            || self.tracking.image == Some(ancestor)
+            || self.process != ancestor.process
+        {
+            return;
+        }
+        let Ok(Some((_, current))) = InvocationArgs::new()
+            .and_then(|mut args| args.read(self.process.pid, Source::Adopted(self.session)))
+        else {
+            return;
+        };
+        self.confirm_image(ancestor, &current.details);
+    }
+
+    fn confirm_image(&mut self, image: Image, details: &Details) -> bool {
+        if details.agent != self.details.agent
+            || details.cwd.is_none()
+            || details.cwd != self.details.cwd
+            || !image.is_current()
+        {
+            return false;
+        }
+        self.tracking.image = Some(image);
+        true
     }
 
     fn log_source(&self, stream: SubcallStream) -> Option<LogSource<'_>> {
@@ -207,6 +289,17 @@ impl Call {
 
     fn finish(&mut self, now: Instant, wall_ms: i64) {
         self.ended = Some((now, wall_ms));
+        if let Some(log) = &mut self.agy_log {
+            log.finish(
+                now,
+                wall_ms,
+                self.tracking.confirmed()
+                    && self
+                        .process
+                        .liveness(crate::observe::start_time(self.process.pid))
+                        == Liveness::Ended,
+            );
+        }
         self.update_warning(false, true);
         self.cpu_window = VecDeque::new();
         self.logs = WarningLogs::default();
@@ -236,14 +329,7 @@ impl Call {
     }
 
     fn sample_output(&mut self, now: Instant, idle: Duration) -> bool {
-        for (i, stream) in [
-            SubcallStream::Stdout,
-            SubcallStream::Stderr,
-            SubcallStream::Result,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, stream) in LOG_STREAMS.into_iter().enumerate() {
             // A Result backed by stdout was already sampled above.
             let source = self.log_source(stream).filter(|source| {
                 stream != SubcallStream::Result || matches!(source, LogSource::Explicit(_))
@@ -277,6 +363,13 @@ impl Call {
     }
 
     fn update_warning(&mut self, waiting: bool, ended: bool) -> bool {
+        // The sidebar has room for one warning. Independently remember
+        // other categories even when a log alert has higher visual priority.
+        self.detected.waiting |= waiting;
+        // A timeout can be reversed by re-identifying the same live
+        // process. Don't consume the exit alert before an actual exit.
+        let missing = ended && self.tracking.confirmed() && self.no_final_output();
+        self.detected.missing |= missing;
         if matches!(self.warning, SubcallWarning::Log(_)) {
             return false;
         }
@@ -284,11 +377,12 @@ impl Call {
             .logs
             .update(self.stdout.as_ref(), self.stderr.as_ref(), ended);
         let warning = if let Some(line) = line {
+            self.detected.log = true;
             self.logs = WarningLogs::default();
             SubcallWarning::Log(line)
         } else if waiting {
             SubcallWarning::WaitingStdin
-        } else if ended && self.no_final_output() {
+        } else if missing {
             SubcallWarning::NoFinalOutput
         } else {
             SubcallWarning::None
@@ -319,6 +413,7 @@ impl Call {
         let path = |stream| self.path(stream).map(|p| p.to_string_lossy().into_owned());
         SubcallSnapshot {
             id: self.id,
+            parent_id: self.parent_id,
             session: self.session,
             pid: self.process.pid,
             agent_kind: self.details.agent,
@@ -339,6 +434,19 @@ impl Call {
             stderr_path: path(SubcallStream::Stderr),
             result_path: path(SubcallStream::Result),
             warning: self.warning.clone(),
+            event_log: self
+                .agy_log
+                .as_deref()
+                .is_some_and(timeline::AgyLog::available),
+            timeline_candidate: matches!(
+                self.rollout,
+                rollout::Link::Seeking(_) | rollout::Link::Bound(_)
+            ),
+            automatic_log: self
+                .output_stamps
+                .iter()
+                .position(Option::is_some)
+                .map(|i| LOG_STREAMS[i]),
         }
     }
 }
@@ -347,12 +455,12 @@ impl Call {
 pub(super) struct Observer {
     calls: Vec<Call>,
     extra: HashMap<Fingerprint, Extra>,
-    suppressed: HashSet<Fingerprint>,
     next_id: u64,
     next_probe: usize,
     retention: Retention,
     requested: bool,
     startup_reconciled: bool,
+    pub(super) alerts_since: Option<i64>,
     scan_due: Option<Instant>,
     following: Option<Follow>,
     pub(super) detail_hidden: bool,
@@ -497,11 +605,29 @@ impl Observer {
                 || track.update(query(process), now, wall_ms).is_none()
         });
         let mut changed = before != self.extra.len();
-        for call in self.calls.iter_mut().filter(|c| c.ended.is_none()) {
-            if !call.tracking.should_check(now, retry_only) {
+        for call in &mut self.calls {
+            let status = if call.ended.is_some() {
+                // Only observation timeouts are reversible, and only for the
+                // very same process image. Don't schedule extra scans to retry.
+                if retry_only
+                    || call.tracking.confirmed()
+                    || query(call.process) != Liveness::Alive
+                    || !call.tracking.image.is_some_and(Image::is_current)
+                {
+                    continue;
+                }
+                call.ended = None;
+                call.last_growth = now;
+                if let Some(reader) = self.timeline.as_mut().filter(|r| r.id == call.id) {
+                    reader.due = Some(now);
+                }
+                changed = true;
+                Liveness::Alive
+            } else if call.tracking.should_check(now, retry_only) {
+                query(call.process)
+            } else {
                 continue;
-            }
-            let status = query(call.process);
+            };
             if let Some(end) = call.tracking.update(status, now, wall_ms) {
                 call.finish(now, end);
                 changed = true;
@@ -523,26 +649,81 @@ impl Observer {
         now: Instant,
         wall_ms: i64,
     ) -> bool {
-        // Nested records stay suppressed on reparenting. Confirmed exits can
-        // be pruned whenever there is already a process-table scan due.
-        self.suppressed
-            .retain(|&process| table.liveness(process) != Liveness::Ended);
         let mut changed = false;
         let mut visited = HashSet::new();
         let known = self
             .extra
-            .keys()
-            .copied()
-            .chain(self.suppressed.iter().copied())
+            .iter()
+            .map(|(&p, c)| (p, (c.session, c.tracking.image)))
             .chain(
                 self.calls
                     .iter()
                     .filter(|c| c.ended.is_none())
-                    .map(|c| c.process),
+                    .map(|c| (c.process, (c.session, c.tracking.image))),
             )
-            .collect::<HashSet<_>>();
+            .collect::<HashMap<_, _>>();
         let root_ids = roots.values().flatten().copied().collect::<HashSet<_>>();
         let mut stack = Vec::new();
+        // An earlier verified call can outlive its launcher. New anchors
+        // require the same session marker checks as before. Only descend
+        // from a confirmed owner and never grant transcript access this way.
+        if let Some(orphans) = table.children.get(&1) {
+            let sessions = roots.keys().copied().collect();
+            let mut remaining = MAX_ORPHANS;
+            for &pid in orphans {
+                let process = &table.processes[&pid];
+                let child = process.fingerprint;
+                if !process.executed
+                    || !process.same_user
+                    || process.traced
+                    || root_ids.contains(&child)
+                {
+                    continue;
+                }
+                if let Some(&(uuid, image)) = known.get(&child) {
+                    if !roots.contains_key(&uuid) {
+                        continue;
+                    }
+                    let Some(current) = Image::current(child) else {
+                        continue;
+                    };
+                    // A wrapper may exec just before adoption. Revalidate the
+                    // new image before walking it, even if it has no child yet.
+                    if image != Some(current) {
+                        if remaining == 0 {
+                            continue;
+                        }
+                        remaining -= 1;
+                        let Ok(Some((owner, candidate))) = read(pid, Source::Orphan(&sessions))
+                        else {
+                            continue;
+                        };
+                        if owner != uuid
+                            || !Process::read(pid).is_some_and(|p| {
+                                p.fingerprint == child && p.parent == 1 && p.same_user && !p.traced
+                            })
+                            || !self.confirm_adopted(current, &candidate.details)
+                        {
+                            continue;
+                        }
+                    }
+                    stack.push((uuid, child, child, 0, true));
+                    continue;
+                }
+                if !process.orphan_candidate || remaining == 0 {
+                    continue;
+                }
+                remaining -= 1;
+                if let Ok(Some((uuid, candidate))) = read(pid, Source::Orphan(&sessions))
+                    && Process::read(pid)
+                        .is_some_and(|p| p.fingerprint == child && p.orphan_candidate)
+                    && self.insert(uuid, child, candidate, Vec::new(), now, wall_ms)
+                {
+                    changed = true;
+                    stack.push((uuid, child, child, 0, true));
+                }
+            }
+        }
         for (&uuid, &fingerprint) in roots {
             if let Some(root) = fingerprint
                 && table
@@ -550,10 +731,10 @@ impl Observer {
                     .get(&root.pid)
                     .is_some_and(|p| p.fingerprint == root && p.same_user && !p.traced)
             {
-                stack.push((uuid, root, root, 0));
+                stack.push((uuid, root, root, 0, false));
             }
         }
-        while let Some((uuid, root, parent, depth)) = stack.pop() {
+        while let Some((uuid, root, parent, depth, adopted)) = stack.pop() {
             let Some(children) = table.children.get(&parent.pid) else {
                 continue;
             };
@@ -568,77 +749,59 @@ impl Observer {
                     || child.started_at < parent.started_at
                     || root_ids.contains(&child)
                     || !visited.insert(pid)
-                    || known.contains(&child)
-                    || self.suppressed.contains(&child)
                 {
                     continue;
                 }
-                match read(pid, Source::Descendant(uuid)) {
-                    Ok(Some((_, candidate))) => {
-                        if let Some(ancestors) =
-                            table.verified_ancestry(child, root, MAX_DEPTH, Process::read)
-                        {
-                            changed |= self.remove_nested(table, child);
+                // Already sampled calls are still traversal points. Keep the
+                // original session root for the full ancestry recheck.
+                if let Some((owner, _)) = known.get(&child) {
+                    if *owner != uuid {
+                        continue;
+                    }
+                } else if process.executed {
+                    // fork without exec still carries the parent's argv. Traverse
+                    // that wrapper below, but don't count it as a fresh command.
+                    let source = if adopted {
+                        Source::Adopted(uuid)
+                    } else {
+                        Source::Descendant(uuid)
+                    };
+                    match read(pid, source) {
+                        Ok(Some((_, candidate))) => {
+                            let Some(ancestors) =
+                                table.verified_ancestry(child, root, MAX_DEPTH, Process::read)
+                            else {
+                                continue;
+                            };
                             changed |= self.insert(uuid, child, candidate, ancestors, now, wall_ms);
                         }
+                        Ok(None) => (),
+                        Err(_) => continue,
                     }
-                    Ok(None) if depth + 1 < MAX_DEPTH => stack.push((uuid, root, child, depth + 1)),
-                    // An unreadable ancestor may itself be a one-shot call.
-                    _ => (),
+                }
+                if depth + 1 < MAX_DEPTH {
+                    stack.push((uuid, root, child, depth + 1, adopted));
                 }
             }
         }
 
-        if let Some(orphans) = table.children.get(&1) {
-            let sessions = roots.keys().copied().collect();
-            let candidates = orphans.iter().copied().filter(|&pid| {
-                let process = &table.processes[&pid];
-                process.orphan_candidate
-                    && !process.traced
-                    && !root_ids.contains(&process.fingerprint)
-                    && !known.contains(&process.fingerprint)
-                    && !visited.contains(&pid)
-            });
-            for pid in candidates.take(MAX_ORPHANS) {
-                let child = table.processes[&pid].fingerprint;
-                if !self.suppressed.contains(&child)
-                    && let Ok(Some((uuid, candidate))) = read(pid, Source::Orphan(&sessions))
-                    && Process::read(pid)
-                        .is_some_and(|p| p.fingerprint == child && p.orphan_candidate)
-                {
-                    changed |= self.remove_nested(table, child);
-                    changed |= self.insert(uuid, child, candidate, Vec::new(), now, wall_ms);
-                }
-            }
-        }
         changed
     }
 
-    fn remove_nested(&mut self, table: &ProcessTable, outer: Fingerprint) -> bool {
-        let nested = |inner, tracking: &Tracking| {
-            inner != outer
-                && (tracking.ancestors.contains(&outer)
-                    || table
-                        .verified_ancestry(inner, outer, MAX_DEPTH, |pid| {
-                            table.processes.get(&pid).copied()
-                        })
-                        .is_some()
-                        && table
-                            .verified_ancestry(inner, outer, MAX_DEPTH, Process::read)
-                            .is_some())
-        };
-        let before = self.calls.len() + self.extra.len();
-        let suppressed = &mut self.suppressed;
-        let mut keep = |process, tracking: &Tracking| {
-            if nested(process, tracking) {
-                suppressed.insert(process);
+    fn confirm_adopted(&mut self, image: Image, details: &Details) -> bool {
+        if let Some(extra) = self.extra.get_mut(&image.process) {
+            // No visible identity to preserve. The marker and the current
+            // invocation suffice for a process-only anchor, as for a new orphan.
+            if !image.is_current() {
                 return false;
             }
-            true
-        };
-        self.calls.retain(|c| keep(c.process, &c.tracking));
-        self.extra.retain(|&process, c| keep(process, &c.tracking));
-        before != self.calls.len() + self.extra.len()
+            extra.tracking.image = Some(image);
+            return true;
+        }
+        self.calls
+            .iter_mut()
+            .find(|c| c.process == image.process && c.ended.is_none())
+            .is_some_and(|c| c.confirm_image(image, details))
     }
 
     fn insert(
@@ -650,7 +813,11 @@ impl Observer {
         now: Instant,
         wall_ms: i64,
     ) -> bool {
-        let tracking = Tracking::new(wall_ms, ancestors);
+        if self.calls.iter().any(|c| c.process == process) {
+            return false;
+        }
+        let (image, chain) = Image::lineage(process, &ancestors);
+        let tracking = Tracking::new(wall_ms, image, chain);
         if self.calls.iter().filter(|c| c.session == session).count() == MAX_PER_SESSION {
             let oldest = self
                 .calls
@@ -661,6 +828,9 @@ impl Observer {
             if let Some((index, _)) = oldest {
                 self.calls.remove(index);
             } else if self.extra.len() < MAX_VISITED {
+                for child in self.calls.iter_mut().filter(|c| c.session == session) {
+                    child.observe_parent(image, None);
+                }
                 self.extra.insert(process, Extra { session, tracking });
                 return true;
             } else {
@@ -669,20 +839,75 @@ impl Observer {
         }
         self.next_id += 1;
         let Candidate {
+            agy,
             details,
             stdout,
             rollout,
         } = candidate;
         let mut call = Call::new(self.next_id, session, process, details, tracking, now);
+        for existing in self.calls.iter_mut().filter(|c| c.session == session) {
+            if let Some(&ancestor) = call
+                .tracking
+                .ancestors
+                .iter()
+                .find(|p| p.process == existing.process)
+            {
+                existing.confirm_launcher(ancestor);
+            }
+            call.observe_parent(existing.tracking.image, Some(existing.id));
+            existing.observe_parent(image, Some(call.id));
+        }
+        // An overflow parent has no visible row. Do not skip it and draw
+        // a direct edge to one of its ancestors.
+        if let Some(parent) = call.tracking.ancestors.iter().copied().find(|p| {
+            self.extra
+                .get(&p.process)
+                .is_some_and(|c| c.session == session && c.tracking.image == Some(*p))
+        }) {
+            call.observe_parent(Some(parent), None);
+        }
         call.rollout = rollout::Link::new(rollout, now);
         call.sample(now, wall_ms, self.retention.idle, stdout);
+        if let Some(hint) = agy {
+            let slot = self
+                .calls
+                .iter()
+                .filter(|c| {
+                    c.agy_log
+                        .as_ref()
+                        .is_some_and(|log| log.deadline().is_some())
+                })
+                .count()
+                < 4;
+            call.agy_log = Some(Box::new(timeline::AgyLog::new(
+                hint,
+                call.stdout.as_ref(),
+                process,
+                now,
+                slot,
+            )));
+        }
+        if self
+            .alerts_since
+            .is_none_or(|since| process.started_at / 1000 <= since)
+        {
+            call.announced = call.detected;
+        }
         call.published_cpu.1 = call.cpu;
         self.calls.push(call);
         true
     }
 
     pub(super) fn snapshots(&mut self, now: Instant) -> Vec<SubcallSnapshot> {
-        self.calls.iter_mut().map(|c| c.snapshot(now)).collect()
+        let retained = self.calls.iter().map(|c| c.id).collect::<HashSet<_>>();
+        self.calls
+            .iter_mut()
+            .map(|c| {
+                let mut snapshot = c.snapshot(now);
+                snapshot.parent_id = snapshot.parent_id.filter(|id| retained.contains(id));
+                snapshot
+            })
+            .collect()
     }
 
     pub(super) fn overflow(&self) -> HashMap<Uuid, usize> {
@@ -722,11 +947,17 @@ impl Observer {
             .or_else(|| self.timeline.as_ref()?.due)
     }
 
-    fn tick_details(&mut self, now: Instant, events: &Events, round: &mut transcripts::ReadRound) {
-        if !self.detail_hidden {
-            self.tick_follow(now, events);
-            self.tick_timeline(now, events, round);
+    fn tick_details(
+        &mut self,
+        now: Instant,
+        events: &Events,
+        round: &mut transcripts::ReadRound,
+    ) -> bool {
+        if self.detail_hidden {
+            return false;
         }
+        self.tick_follow(now, events);
+        self.tick_timeline(now, events, round)
     }
 
     fn tick_follow(&mut self, now: Instant, events: &Events) {
@@ -774,6 +1005,56 @@ impl State {
         })
     }
 
+    fn owned_threads(&self) -> HashSet<Uuid> {
+        self.sessions
+            .iter()
+            .filter_map(|s| {
+                Uuid::new(
+                    s.row
+                        .vendor_session_id
+                        .as_deref()?
+                        .as_bytes()
+                        .try_into()
+                        .ok()?,
+                )
+            })
+            .collect()
+    }
+
+    fn notify_subcall_alerts(&mut self) {
+        let enabled =
+            self.subcalls.alerts_since.is_some() && !self.app_active && self.inventory.known;
+        for call in &mut self.subcalls.calls {
+            let reasons = call.announced.take(call.detected);
+            if reasons.iter().all(Option::is_none) {
+                continue;
+            }
+            if !enabled
+                || !call.tracking.confirmed()
+                || !self.sessions.iter().any(|s| {
+                    s.uuid == call.session
+                        && s.core_id.is_some()
+                        && !s.replaying
+                        && !s.displaced
+                        && !s.row.closing
+                        && !s.ended()
+                })
+            {
+                continue;
+            }
+            for reason in reasons.into_iter().flatten() {
+                (self.events)(Event::Notification(
+                    call.session,
+                    &Notification {
+                        title: "子调用提醒".into(),
+                        body: format!("{} · {reason}", call.details.agent.as_str()),
+                    },
+                    Some(call.id),
+                ));
+            }
+        }
+    }
+
     pub(super) fn subcall_deadline(&self, now: Instant) -> Option<Instant> {
         self.subcalls
             .scan_deadline(self.agent_active(), now)
@@ -781,6 +1062,7 @@ impl State {
             .chain(self.subcalls.expiry_deadline())
             .chain(self.subcalls.retry_deadline())
             .chain(self.subcalls.detail_deadline())
+            .chain(self.subcalls.agy_deadline())
             .min()
     }
 
@@ -818,20 +1100,14 @@ impl State {
                 })
                 .collect();
             self.push.pending |= self.subcalls.scan(&roots, now, wall_ms);
-            let owned = self
-                .sessions
-                .iter()
-                .filter_map(|s| {
-                    Uuid::new(
-                        s.row
-                            .vendor_session_id
-                            .as_deref()?
-                            .as_bytes()
-                            .try_into()
-                            .ok()?,
-                    )
-                })
-                .collect();
+            self.notify_subcall_alerts();
+            let owned = self.owned_threads();
+            self.push.pending |= self.subcalls.probe_agy(
+                now,
+                wall_ms,
+                &owned,
+                reads.get_or_insert_with(transcripts::ReadRound::new),
+            );
             self.subcalls.probe_turns(
                 now,
                 wall_ms,
@@ -844,8 +1120,19 @@ impl State {
             self.push.pending |= self.subcalls.refresh(now, wall_ms, true, |process| {
                 process.liveness(crate::observe::start_time(process.pid))
             });
+            self.notify_subcall_alerts();
         }
-        self.subcalls.tick_details(
+        if self.subcalls.agy_deadline().is_some_and(|t| t <= now)
+            && let Ok(wall_ms) = model::now()
+        {
+            self.push.pending |= self.subcalls.probe_agy(
+                now,
+                wall_ms,
+                &self.owned_threads(),
+                reads.get_or_insert_with(transcripts::ReadRound::new),
+            );
+        }
+        self.push.pending |= self.subcalls.tick_details(
             now,
             &*self.events,
             reads.get_or_insert_with(transcripts::ReadRound::new),
@@ -853,12 +1140,14 @@ impl State {
     }
 
     pub(super) fn follow_timeline(&mut self, id: u64, subscription: u64) -> Result<(), Error> {
-        if !self
-            .subcalls
-            .calls
-            .iter()
-            .any(|call| call.id == id && call.details.agent == AgentKind::Codex)
-        {
+        if !self.subcalls.calls.iter().any(|call| {
+            call.id == id
+                && (call.details.agent == AgentKind::Codex
+                    || call
+                        .agy_log
+                        .as_deref()
+                        .is_some_and(timeline::AgyLog::available))
+        }) {
             return Err(Error::NotFound);
         }
         self.subcalls.following = None;

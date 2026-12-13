@@ -200,7 +200,7 @@ impl Client {
                     Event::Warning(error) => Seen::Warning(error),
                     Event::StoreRebuilt => Seen::Rebuilt,
                     Event::DaemonDisconnected => Seen::DaemonDisconnected,
-                    Event::Notification(uuid, note) => Seen::Notification(uuid, note.clone()),
+                    Event::Notification(uuid, note, _) => Seen::Notification(uuid, note.clone()),
                     Event::Io {
                         id,
                         event: IoEvent::Summary(s),

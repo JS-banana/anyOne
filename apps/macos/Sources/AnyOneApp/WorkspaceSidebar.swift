@@ -17,6 +17,7 @@ final class SidebarState {
   var now = Date()
   var subcallNow = Date()
   var canManage = false
+  var companionMotion = true
   private var tracksVisible = false
   var daemonRestartRequested = false
   var focusRequest = 0
@@ -36,38 +37,61 @@ final class SidebarState {
     }
   }
   @ObservationIgnored var onSubcallTick: ((Date) -> Void)?
+  @ObservationIgnored weak var companion: CompanionView?
+  @ObservationIgnored let sessionAnchors = NSMapTable<NSUUID, NSView>.strongToWeakObjects()
   @ObservationIgnored let projectAnchors = NSMapTable<NSNumber, NSView>.strongToWeakObjects()
   @ObservationIgnored private(set) var sessionTimeRefresh: Timer?
   @ObservationIgnored private(set) var subcallTimeRefresh: Timer?
-  @ObservationIgnored private var watching: (session: UUID, core: UInt64, since: Date)?
+  @ObservationIgnored private var watching:
+    (session: UUID, core: UInt64, since: Date, listedSince: Date?)?
 
   // Visibility changes between scans count too. Opening the list or returning
   // to this window starts a new interval for the current attachment.
-  func watchSubcalls(of session: WorkspaceSnapshot.Session?, now: Date = Date()) {
+  func watchSubcalls(
+    of session: WorkspaceSnapshot.Session?, listed: Bool = true, now: Date = Date()
+  ) {
     guard let session, let core = session.coreID, !session.displaced else {
       watching = nil
       return
     }
     if watching?.session != session.id || watching?.core != core {
-      watching = (session.id, core, now)
+      watching = (session.id, core, now, listed ? now : nil)
+    } else if listed != (watching?.listedSince != nil) {
+      watching?.listedSince = listed ? now : nil
     }
   }
 
-  func observeSubcalls(in snapshot: WorkspaceSnapshot, after previous: WorkspaceSnapshot?) {
+  @discardableResult
+  func observeSubcalls(in snapshot: WorkspaceSnapshot, after previous: WorkspaceSnapshot?)
+    -> WorkspaceSnapshot.Subcall?
+  {
     let retained = expandedSubcalls.filter { snapshot.subcallsBySession[$0]?.isEmpty == false }
     if retained != expandedSubcalls { expandedSubcalls = retained }
-    guard let previous, let watching, snapshot.appActive, snapshot.focused == watching.session
-    else { return }
+    guard let previous, let watching, snapshot.appActive, snapshot.focused == watching.session,
+      let calls = snapshot.subcallsBySession[watching.session]
+    else { return nil }
     let parent = watching.session
-    guard !expandedSubcalls.contains(parent),
-      let calls = snapshot.subcallsBySession[parent]
-    else { return }
     let prior = previous.subcallsBySession[parent] ?? []
-    if calls.contains(where: { call in
+    let fresh = calls.filter { call in
       call.isRunning && call.startedAt >= watching.since && !prior.contains { $0.id == call.id }
-    }) {
+    }
+    guard !fresh.isEmpty else { return nil }
+    if let since = watching.listedSince, !expandedSubcalls.contains(parent),
+      fresh.contains(where: { $0.startedAt >= since })
+    {
       expandedSubcalls.insert(parent)
     }
+    // An automatic detail needs a continuous, foreground attachment. A
+    // sidebar expansion alone never grants permission to switch readers.
+    guard previous.appActive, previous.focused == parent,
+      previous.sessions.contains(where: {
+        $0.id == parent && $0.coreID == watching.core && !$0.displaced
+      }),
+      snapshot.sessions.contains(where: {
+        $0.id == parent && $0.coreID == watching.core && !$0.displaced
+      })
+    else { return nil }
+    return fresh.first(where: \.hasAutomaticDetails)
   }
 
   func updateTimeRefresh(windowVisible: Bool, sidebarVisible: Bool, runningDrawer: Bool) {
@@ -126,12 +150,17 @@ final class SidebarState {
 struct WorkspaceSidebar: View {
   let state: SidebarState
   var addProject: () -> Void = {}
+  var dropProject: (URL) -> Void = { _ in }
+  @State private var targetingFolder = false
   var toggleProject: (Int64) -> Void = { _ in }
   var newSession: (Int64) -> Void = { _ in }
   var newTerminal: (Int64) -> Void = { _ in }
   var removeProject: (Int64) -> Void = { _ in }
   var selectSession: (UUID) -> Void = { _ in }
   var jumpToActivity: () -> Void = {}
+  var showCompanion: () -> Void = {}
+  var setCompanionMotion: @MainActor @Sendable (Bool) -> Void = { _ in }
+  var cancelGuide: () -> Void = {}
   var renameSession: (UUID) -> Void = { _ in }
   var closeSession: (UUID) -> Void = { _ in }
   var openSubcall: (WorkspaceSnapshot.Subcall) -> Void = { _ in }
@@ -145,51 +174,114 @@ struct WorkspaceSidebar: View {
   @FocusState private var focusedSession: UUID?
   @FocusState private var addProjectFocused: Bool
 
+  private var header: some View {
+    let activity = state.content.activity
+    let empty = state.content.groups.isEmpty
+    let mood: CompanionMood =
+      !activity.waiting.isEmpty
+      ? .waiting
+      : !activity.completed.isEmpty ? .finished : !activity.working.isEmpty ? .working : .resting
+    let color = SidebarAppearance.color(mood.tint)
+    return VStack(spacing: 0) {
+      ZStack(alignment: .bottom) {
+        SidebarSignal(
+          working: !activity.working.isEmpty, waiting: !activity.waiting.isEmpty,
+          animate: state.showsFlow(reduceMotion: reduceMotion)
+        )
+        .frame(height: 21)
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+
+        VStack(spacing: 0) {
+          HStack(spacing: 7) {
+            if !empty { badge(mood, size: 46) }
+            Text("项目")
+              .font(.system(size: 13, weight: .semibold))
+              .accessibilityAddTraits(.isHeader)
+            if !empty {
+              Text("\(state.content.groups.count)")
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                .accessibilityLabel("\(state.content.groups.count) 个项目")
+            }
+            Spacer(minLength: 1)
+            if activity.next != nil {
+              Button(action: jumpToActivity) {
+                HStack(spacing: 4) {
+                  Circle().fill(color).frame(width: 5, height: 5)
+                  Text(activity.label)
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(color)
+                    .lineLimit(1).minimumScaleFactor(0.85)
+                }
+                .padding(.horizontal, 6)
+                .frame(height: 24)
+                .background(color.opacity(0.085), in: Capsule())
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(SidebarRowStyle(radius: 10))
+              .help("定位下一个会话，优先显示等待输入的会话")
+              .accessibilityLabel(activity.label)
+              .accessibilityHint("按会话顺序切换，优先显示等待输入的会话")
+            }
+            plus("添加项目", action: addProject)
+              .disabled(!state.canManage)
+              .focusable(interactions: .activate)
+              .focused($addProjectFocused)
+          }
+          .foregroundStyle(.secondary)
+          .padding(.leading, empty ? 15 : 9)
+          .padding(.trailing, 14)
+          .frame(height: empty ? 45 : 58)
+          if empty {
+            badge(mood, size: 94)
+              .padding(.top, 7)
+              .padding(.bottom, 2)
+          }
+        }
+        .padding(.bottom, empty ? 4 : 8)
+      }
+      if empty {
+        Text("把项目文件夹拖到这里")
+          .font(.system(size: 12))
+          .foregroundStyle(.secondary)
+          .padding(.top, 8)
+      }
+    }
+    .padding(.bottom, 5)
+    .background(
+      RadialGradient(
+        colors: [color.opacity(0.09), .clear], center: empty ? .center : .leading,
+        startRadius: 0, endRadius: empty ? 125 : 104)
+    )
+  }
+
+  private func badge(_ mood: CompanionMood, size: CGFloat) -> some View {
+    let empty = state.content.groups.isEmpty
+    let active = state.content.activity.next != nil
+    let title =
+      empty
+      ? "选择项目文件夹"
+      : state.content.selected != nil
+        ? "指向当前会话或输入位置"
+        : active ? "定位活动会话" : state.companionMotion && !reduceMotion ? "和伙伴打招呼" : "选择启动预设"
+    return Button(action: empty ? addProject : showCompanion) {
+      CompanionBadge(mood: mood) { state.companion = $0 }
+        .frame(width: size, height: size)
+        .allowsHitTesting(false)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .disabled(!state.canManage)
+    .help(title)
+    .accessibilityLabel(title)
+    .contextMenu {
+      Toggle("伙伴动效", isOn: Binding(get: { state.companionMotion }, set: setCompanionMotion))
+    }
+  }
+
   var body: some View {
     VStack(spacing: 0) {
-      HStack(spacing: 7) {
-        Text("项目")
-          .font(.system(size: 13, weight: .semibold))
-          .accessibilityAddTraits(.isHeader)
-        if !state.content.groups.isEmpty {
-          Text("\(state.content.groups.count)")
-            .font(.system(size: 12, weight: .medium).monospacedDigit())
-            .foregroundStyle(.secondary)
-            .accessibilityLabel("\(state.content.groups.count) 个项目")
-        }
-        Spacer(minLength: 2)
-        let activity = state.content.activity
-        if activity.next != nil {
-          Button(action: jumpToActivity) {
-            HStack(spacing: 6) {
-              SidebarSignal(
-                working: !activity.working.isEmpty, waiting: !activity.waiting.isEmpty,
-                animate: state.showsFlow(reduceMotion: reduceMotion)
-              )
-              .frame(width: 42, height: 16)
-              .allowsHitTesting(false)
-              .accessibilityHidden(true)
-              Text(activity.label)
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                .foregroundStyle(activity.waiting.isEmpty ? SidebarAppearance.highlight : .orange)
-            }
-            .padding(.horizontal, 6)
-            .frame(height: 26)
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(SidebarRowStyle(radius: 7))
-          .help(activity.waiting.isEmpty ? "切换到下一个运行中的会话" : "切换到下一个需要处理的会话")
-          .accessibilityLabel(activity.label)
-          .accessibilityHint("按会话顺序切换，优先显示等待输入的会话")
-        }
-        plus("添加项目", action: addProject)
-          .disabled(!state.canManage)
-          .focusable(interactions: .activate)
-          .focused($addProjectFocused)
-      }
-      .foregroundStyle(.secondary)
-      .padding(.horizontal, 14)
-      .frame(height: 46)
+      header
 
       ScrollViewReader { scroll in
         ScrollView {
@@ -255,6 +347,26 @@ struct WorkspaceSidebar: View {
       .frame(height: 32)
     }
     .background(Color(red: 0.098, green: 0.103, blue: 0.14))
+    .overlay {
+      if targetingFolder {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+          .fill(SidebarAppearance.highlight.opacity(0.06))
+          .strokeBorder(
+            SidebarAppearance.highlight, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
+          )
+          .padding(6).allowsHitTesting(false).accessibilityHidden(true)
+      }
+    }
+    .dropDestination(for: URL.self) { urls, _ in
+      guard state.canManage, urls.count == 1, let folder = urls.first, folder.isFileURL,
+        folder.host?.isEmpty != false || folder.host == "localhost"
+      else { return false }
+      dropProject(folder)
+      return true
+    } isTargeted: {
+      targetingFolder = $0
+    }
+    .onChange(of: reduceMotion) { cancelGuide() }
     .onChange(of: state.focusRequest) {
       let visible = state.content.visibleSessions
       if let selected = state.content.selected, visible.contains(selected) {
@@ -521,6 +633,11 @@ struct WorkspaceSidebar: View {
     .contextMenu {
       Button("改名") { renameSession(row.id) }
       Button("关闭") { closeSession(row.id) }
+    }
+    .background {
+      WorkspaceControlAnchor { view in
+        state.sessionAnchors.setObject(view, forKey: row.id as NSUUID)
+      }.allowsHitTesting(false)
     }
     .id(row.id)
   }

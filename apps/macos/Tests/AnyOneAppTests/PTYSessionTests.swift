@@ -571,18 +571,23 @@ extension PTYSessionTests {
       snapshot.subcallsBySession[parent] = [call]
       window.updateWorkspace(snapshot)
       window.openSubcall(call)
-      let menu = try #require(window.profileMenu(for: call))
-      let index = try #require(menu.items.firstIndex { $0.title == "\(preset.name)（默认）" })
-      let item = try #require(menu.item(at: index))
-      #expect(menu.items.first?.title.contains("不带入") == true)
+      let picker = try #require(window.profilePicker(for: call))
+      picker.select(preset.id)
+      #expect(picker.fromSubcall)
+      #expect(picker.directory == cwd.path)
+      #expect(picker.canUse(preset))
       #expect(workspace.snapshot?.sessions.count == 1 && workspace.snapshot?.projects.count == 1)
       window.updateWorkspace(try #require(workspace.snapshot))
-      #expect(!window.validateMenuItem(item))
+      #expect(!picker.canUse(preset))
+      picker.start()
+      #expect(!picker.isCurrent)
+      #expect(workspace.snapshot?.sessions.count == 1)
       window.updateWorkspace(snapshot)
       window.openSubcall(call)
-      menu.update()
-      try #require(item.isEnabled)
-      menu.performActionForItem(at: index)
+      let current = try #require(window.profilePicker(for: call))
+      current.select(preset.id)
+      try #require(current.canUse(preset))
+      current.start()
       try await until { window.selectedSession?.cwd == cwd.path }
       let session = try #require(window.selectedSession)
       #expect(session.id != parent && session.profileID == preset.id)
@@ -592,14 +597,18 @@ extension PTYSessionTests {
     }
   }
 
-  @Test @MainActor func presetMenuValidatesAndLaunchesItsChoice() async throws {
+  @Test @MainActor func presetPickerValidatesAndLaunchesItsChoice() async throws {
     try await withWorkspaceWindow { window, workspace, project, preset, cwd in
       let snapshot = try #require(workspace.snapshot)
-      let menu = try #require(window.profileMenu(for: project.id, cwd: cwd.path))
-      let index = try #require(menu.items.firstIndex { $0.title == "\(preset.name)（默认）" })
-      let item = try #require(menu.item(at: index))
-      menu.update()
-      #expect(item.isEnabled)
+      let picker = try #require(window.profilePicker(for: project.id, cwd: cwd.path))
+      picker.select(preset.id)
+      #expect(!picker.fromSubcall && picker.canUse(preset))
+      var editID: Int64?
+      window.onOpenSettings = { editID = $0 }
+      picker.onEdit()
+      #expect(editID == preset.id)
+      #expect(picker.directory == cwd.path)
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
 
       for (projects, profiles) in [
         (snapshot.projects, snapshot.profiles.filter { $0.id != preset.id }),
@@ -610,8 +619,7 @@ extension PTYSessionTests {
             projects: projects, profiles: profiles, sessions: [], runningCount: 0,
             preventSleep: false,
             focused: nil, appActive: false, environmentRefresh: nil))
-        menu.update()
-        #expect(!item.isEnabled)
+        #expect(!picker.canUse(preset))
       }
 
       window.updateWorkspace(snapshot)
@@ -620,14 +628,31 @@ extension PTYSessionTests {
       shortcuts.update()
       #expect(newItem.title == "在「\(project.name)」新建会话")
 
-      menu.update()
-      try #require(item.isEnabled)
-      menu.performActionForItem(at: index)
+      try #require(picker.canUse(preset))
+      picker.start()
+      picker.start()
       try await until { window.selection != nil }
+      #expect(workspace.snapshot?.sessions.count == 1)
       let session = try #require(window.selectedSession)
       #expect(session.projectID == project.id)
       #expect(session.profileID == preset.id)
       #expect(session.cwd == cwd.path)
+    }
+  }
+
+  @Test @MainActor func aFolderDroppedFromFinderAddsAProjectWithoutStartingASession() async throws {
+    _ = NSApplication.shared
+    let native = VisibleKeyWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 920, height: 610), styleMask: [.titled],
+      backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { window, workspace, parent, _, cwd in
+      // Build from the core's canonical parent. Foundation can spell /private/tmp as /tmp.
+      let expected = URL(filePath: parent.root, directoryHint: .isDirectory)
+        .appending(path: cwd.lastPathComponent, directoryHint: .isDirectory).path
+      window.addDroppedProject(cwd)
+      try await until { window.currentProject?.root == expected }
+      #expect(workspace.snapshot?.projects.count == 2)
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
     }
   }
 
@@ -894,6 +919,76 @@ extension PTYSessionTests {
       if isFixturePeer(fd) { return Darwin.shutdown(fd, SHUT_RDWR) == 0 }
     }
     return false
+  }
+
+  @Test @MainActor func subcallOfferRespectsMarkedTextSelectionAndInterveningInput() async throws {
+    _ = NSApplication.shared
+    let nativeWindow = VisibleKeyWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1080, height: 640),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: nativeWindow) {
+      controller, workspace, project, preset, cwd in
+      let (first, _) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(controller.terminal)
+      controller.selectSession(first)
+      view.updateSurface(
+        TerminalSurfaceSize(width: 780, height: 560, scale: 1), attached: true, showing: true)
+      let id = try await waitForBinding(first, view: view, workspace: workspace)
+      try await waitForTerminalModes(
+        try #require(workspace.terminalRuntime), readyText: [(id, project.name)])
+      try #require(nativeWindow.makeFirstResponder(view))
+      view.updateInputFocus()
+      try await until { !view.hasPendingInput && view.inputFocused }
+      let send = view.sendInput
+      view.sendInput = { _ in }
+      @MainActor func enter(_ flags: NSEvent.ModifierFlags, code: UInt16 = 36) throws {
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+          let key = try #require(
+            NSEvent.keyEvent(
+              with: type, location: .zero, modifierFlags: flags, timestamp: 1,
+              windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+              isARepeat: false, keyCode: code))
+          if type == .keyDown { view.handleKeyDown(key) { _ in } } else { view.keyUp(with: key) }
+        }
+      }
+      for flags in [NSEvent.ModifierFlags.option, .control, .shift] {
+        try enter(flags)
+        #expect(!view.acceptsAutomaticDetails)
+      }
+      try enter(.numericPad, code: 76)
+      #expect(view.acceptsAutomaticDetails)
+      try enter([])
+      #expect(view.acceptsAutomaticDetails)
+      view.sendInput = send
+      var offers: [String] = []
+      view.whenSafeToPresentDetails { offers.append("interrupted") }
+      view.noteInteraction()
+      view.whenSafeToPresentDetails { offers.append("typing") }
+      view.setMarkedText(
+        "zhong", selectedRange: .init(location: 5, length: 0), replacementRange: .init())
+      view.noteInteraction(submitted: true)
+      view.whenSafeToPresentDetails { offers.append("composing") }
+      #expect(view.hasMarkedText())
+      view.unmarkText()
+      view.whenSafeToPresentDetails { offers.append("idle") }
+      try await until { offers.contains("idle") }
+      #expect(offers == ["idle"])
+      view.selectAll(nil)
+      try await until { !view.hasPendingInput }
+      let input = try #require(view.inputSession)
+      let (ready, text) = await onUtility {
+        (input.atLiveEdgeWithoutSelection(), try? input.selectionSnapshot().get())
+      }
+      #expect(text?.contains(project.name) == true)
+      #expect(!ready)
+      view.noteInteraction(submitted: true)
+      view.whenSafeToPresentDetails { offers.append("selected") }
+      view.enqueueInput {}
+      try await until { !view.hasPendingInput }
+      #expect(offers == ["idle"])
+      #expect(nativeWindow.firstResponder === view)
+    }
   }
 
   @Test @MainActor func fullWidthDetailsPauseFramesWithoutDetachingTheLivePTY() async throws {

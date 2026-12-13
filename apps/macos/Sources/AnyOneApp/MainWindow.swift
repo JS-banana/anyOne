@@ -7,6 +7,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   let window: WorkspaceWindow
   private let split = NSSplitViewController()
   private let sidebarState = SidebarState()
+  private let companion = CompanionGuide()
   private lazy var sidebarHost = NSHostingController(
     rootView: WorkspaceSidebar(state: sidebarState))
   private var sidebar: NSSplitViewItem { split.splitViewItems[0] }
@@ -18,7 +19,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private(set) var selection: UUID?
   private(set) var selectionRevision: UInt64 = 0
   private(set) var workspace: WorkspaceRuntime?
-  var onOpenSettings: (() -> Void)?
+  var onOpenSettings: ((Int64?) -> Void)?
   var projectContext: Int64? {
     didSet {
       if projectContext != oldValue {
@@ -31,6 +32,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let terminalPane = WorkspaceTerminalPane()
   private(set) var subcallDrawer: WorkspaceSubcallDrawer?
   private var changesPopover: WorkspaceChangesPopover?
+  private var launchPopover: LaunchPopover?
   private var quotaPopover: WorkspaceQuotaPopover?
   private let quotaButton = NSButton(title: "额度", target: nil, action: nil)
   private lazy var quotaWidth = quotaButton.widthAnchor.constraint(
@@ -123,7 +125,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     welcome.rootView.addProject = { [weak self] in self?.addProject(nil) }
     welcome.rootView.registerPresetButton = { [weak self] view in self?.welcomePresetButton = view }
     welcome.rootView.start = { [weak self] id, action in
-      // Let the accessibility action return before NSMenu enters its tracking loop.
+      // Let the accessibility action finish before transferring focus to the picker.
       DispatchQueue.main.async { [weak self] in
         guard let self, self.selection == nil, self.currentProject?.id == id else { return }
         self.perform(action)
@@ -221,19 +223,34 @@ final class MainWindow: NSObject, NSWindowDelegate {
     split.splitView.setPosition(sidebarPreferences.width, ofDividerAt: 0)
     sidebarHost.rootView.toggleProject = { [weak self] id in self?.toggleProject(id) }
     sidebarHost.rootView.addProject = { [weak self] in self?.addProject(nil) }
+    sidebarHost.rootView.dropProject = { [weak self] url in self?.addDroppedProject(url) }
     sidebarHost.rootView.newSession = { [weak self] id in self?.projectPlus(id) }
     sidebarHost.rootView.newTerminal = { [weak self] id in self?.newTerminal(in: id) }
     sidebarHost.rootView.removeProject = { [weak self] id in self?.removeProject(id) }
     sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
     sidebarHost.rootView.jumpToActivity = { [weak self] in self?.jumpToActivity() }
+    sidebarHost.rootView.showCompanion = { [weak self] in self?.showCompanion() }
+    sidebarHost.rootView.setCompanionMotion = { [weak self] enabled in
+      guard let self else { return }
+      self.companion.cancel()
+      self.sidebarState.companionMotion = enabled
+      self.sidebarPreferences.companionMotion = enabled
+      if self.savesSidebar { SidebarPreferences.save(companionMotion: enabled) }
+    }
+    window.dismissGuide = { [weak self] in self?.companion.cancel() }
+    sidebarHost.rootView.cancelGuide = window.dismissGuide ?? {}
     sidebarHost.rootView.renameSession = { [weak self] id in self?.renameSession(id) }
     sidebarHost.rootView.closeSession = { [weak self] id in self?.closeSession(id) }
     sidebarHost.rootView.openSubcall = { [weak self] call in self?.openSubcall(call) }
     sidebarHost.rootView.openChanges = { [weak self] id in self?.openChanges(id) }
     sidebarHost.rootView.restartDaemon = { [weak self] in self?.confirmDaemonRestart() }
-    sidebarHost.rootView.openSettings = { [weak self] in self?.openSettings() }
-    window.handleLogEscape = { [weak self] in self?.dismissFocusedSubcallDrawer() == true }
+    sidebarHost.rootView.openSettings = { [weak self] in self?.onOpenSettings?(nil) }
+    window.handleLogEscape = { [weak self] in
+      guard let self, self.launchPopover == nil else { return false }
+      return self.dismissFocusedSubcallDrawer()
+    }
     window.handlePopoverKey = { [weak self] event in
+      if let panel = self?.launchPopover { return panel.handle(event) }
       if let popover = self?.quotaPopover, event.keyCode == 53,
         event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
       {
@@ -270,7 +287,26 @@ final class MainWindow: NSObject, NSWindowDelegate {
     WorkspaceQuotaContent(session: selectedSession, quotas: snapshotValue?.quotas ?? [], now: now)
   }
 
+  func showPicker(_ picker: LaunchPickerState, at rect: NSRect, in anchor: NSView, edge: NSRectEdge)
+  {
+    launchPopover?.close()
+    quotaPopover?.close()
+    historyPopover?.close()
+    changesPopover?.close()
+    let panel = LaunchPopover(picker)
+    launchPopover = panel
+    panel.onDismiss = { [weak self, weak panel] in
+      guard let self, self.launchPopover === panel else { return }
+      self.launchPopover = nil
+    }
+    panel.show(at: rect, in: anchor, edge: edge)
+  }
+
+  var pickingProfile: Bool { launchPopover != nil }
+  func closePicker() { launchPopover?.close() }
+
   @objc func toggleQuotas() {
+    closePicker()
     if let quotaPopover {
       quotaPopover.close()
       return
@@ -359,9 +395,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  func setSubcallPreferences(_ value: SubcallPreferences) {
+    sidebarPreferences.subcalls = value
+    updateSubcallObservation()
+  }
+
   func setSidebarPreferences(_ preferences: SidebarPreferences, persist: Bool) {
     sidebarPreferences = preferences
     savesSidebar = persist && window.instance == .standard
+    sidebarState.companionMotion = preferences.companionMotion
     restoreSidebarWidth()
     updateSidebar()
   }
@@ -417,13 +459,24 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminal?.bind(to: nil)
     }
     updateWorkspacePresentation()
-    sidebarState.observeSubcalls(in: snapshot, after: previous)
+    companion.update(
+      snapshot: snapshot, previous: previous, window: window, sidebar: sidebarState,
+      terminal: terminal, selected: selection,
+      canPresent: window.isKeyWindow && isWindowVisible && !sidebar.isCollapsed
+        && sidebarTarget == nil && launchPopover == nil && changesPopover == nil
+        && historyPopover == nil && quotaPopover == nil)
+    if let call = sidebarState.observeSubcalls(in: snapshot, after: previous) {
+      offerSubcallDetails(call)
+    }
     if let history = historyPopover,
       previous?.historyRevision != snapshot.historyRevision
         || previous?.projects.map(\.name) != snapshot.projects.map(\.name)
         || preferredProject != selectedSession?.projectID
     {
       history.state.search(history.state.filter)
+    }
+    if let panel = launchPopover, let profile = panel.state.selected, !panel.state.canUse(profile) {
+      panel.state.isCurrent = false
     }
     guard let drawer = subcallDrawer else { return }
     guard
@@ -435,7 +488,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
       return
     }
     guard call != drawer.call else { return }
-    drawer.update(call, now: sidebarState.subcallNow)
+    drawer.update(
+      call, now: sidebarState.subcallNow,
+      parentLabel: call.parentLabel(in: snapshot.subcallsBySession[call.session] ?? []))
     let stream =
       drawer.stream.flatMap { drawer.streams.contains($0) ? $0 : nil } ?? drawer.streams.first
     if drawer.timeline == nil, drawer.stream != stream { followSubcallLog(stream) }
@@ -480,40 +535,80 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  private func offerSubcallDetails(_ call: WorkspaceSnapshot.Subcall) {
+    guard sidebarPreferences.subcalls.autoOpen, subcallDrawer == nil,
+      let terminal, terminal.inputSession?.id == selectedSession?.coreID
+    else { return }
+    let reading = logFollowRevision
+    let selected = selectionRevision
+    terminal.whenSafeToPresentDetails { [weak self] in
+      guard let self, self.logFollowRevision == reading, self.selectionRevision == selected,
+        self.sidebarPreferences.subcalls.autoOpen, self.subcallDrawer == nil,
+        self.window.isKeyWindow, self.isWindowVisible, self.window.attachedSheet == nil,
+        !self.window.inLiveResize, self.snapshotValue?.appActive == true,
+        self.snapshotValue?.focused == call.session, self.selection == call.session,
+        let current = self.snapshotValue?.subcallsBySession[call.session]?.first(where: {
+          $0.id == call.id
+        }),
+        current.isRunning, current.hasAutomaticDetails, let terminal = self.terminal,
+        terminal.inputSession?.id == self.selectedSession?.coreID,
+        self.terminalPane.canShowAutomatically(cursor: terminal.cursor?.cellFromTop)
+      else { return }
+      self.presentSubcall(current, focus: false)
+    }
+  }
+
+  func revealNotification(_ target: WorkspaceNotificationTarget) {
+    guard let snapshot = snapshotValue,
+      let session = snapshot.sessions.first(where: { $0.id == target.session })
+    else { return }
+    let call = target.call(in: snapshot)
+    if target.isSubcall && call == nil { closeSubcallDrawer(restoreFocus: false) }
+    revealProject(session.projectID)
+    selectSession(session.id)
+    if let call { openSubcall(call) }
+  }
+
   func openSubcall(_ requested: WorkspaceSnapshot.Subcall) {
+    presentSubcall(requested, focus: true)
+  }
+
+  private func presentSubcall(_ requested: WorkspaceSnapshot.Subcall, focus: Bool) {
     guard
       let call = snapshotValue?.subcallsBySession[requested.session]?.first(where: {
         $0.id == requested.id
       })
     else { return }
     if subcallDrawer?.call.id == call.id {
-      subcallDrawer?.focus()
+      if focus { subcallDrawer?.focus() }
       return
     }
-    let drawer = WorkspaceSubcallDrawer(call: call, now: sidebarState.subcallNow)
+    let drawer = WorkspaceSubcallDrawer(
+      call: call, now: sidebarState.subcallNow,
+      parentLabel: call.parentLabel(in: snapshotValue?.subcallsBySession[call.session] ?? []))
     drawer.onClose = { [weak self] in self?.closeSubcallDrawer() }
     drawer.onStream = { [weak self] stream in self?.followSubcallLog(stream) }
     drawer.onTimeline = { [weak self] in self?.followSubcallTimeline() }
     drawer.onNewSession = { [weak self] sender in
       guard let self, self.window.attachedSheet == nil, let call = self.subcallDrawer?.call,
-        let menu = self.profileMenu(for: call)
+        let picker = self.profilePicker(for: call)
       else { return }
-      menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 3), in: sender)
+      self.showPicker(picker, at: sender.bounds, in: sender, edge: .minY)
     }
     subcallDrawer = drawer
     sidebarState.viewedSubcallID = call.id
     terminalPane.showDrawer(drawer)
-    if call.agentKind == "codex" {
+    if focus ? call.hasTimeline : call.timelineCandidate {
       followSubcallTimeline()
     } else {
-      followSubcallLog(drawer.streams.first)
+      followSubcallLog(focus ? drawer.streams.first : call.automaticLog)
     }
     updateTimeRefresh()
-    drawer.focus()
+    if focus { drawer.focus() }
   }
 
   private func followSubcallTimeline() {
-    guard let drawer = subcallDrawer else { return }
+    guard let drawer = subcallDrawer, drawer.call.hasTimeline else { return }
     logFollowRevision &+= 1
     drawer.selectTimeline(subscription: logFollowRevision)
     startSubcallFollow(.followSubcallTimeline(drawer.call.id, logFollowRevision))
@@ -568,6 +663,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private func closeSubcallDrawer(restoreFocus: Bool = true) {
     guard subcallDrawer != nil else { return }
+    if launchPopover?.state.fromSubcall == true { closePicker() }
     subcallDrawer = nil
     sidebarState.viewedSubcallID = nil
     terminalPane.showDrawer(nil)
@@ -587,7 +683,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
     guard let session = snapshotValue?.sessions.first(where: { $0.id == id }) else { return }
     let previousProject = selectedSession?.projectID
     if userInitiated { advanceSelectionRevision() }
-    if selection != id { closeSubcallDrawer(restoreFocus: false) }
+    if selection != id {
+      companion.cancel()
+      closeSubcallDrawer(restoreFocus: false)
+    }
     let retry =
       terminal?.hasUsableWorkspaceBinding == false
       && WorkspacePresentation.canReattach(session)
@@ -665,13 +764,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func updateSubcallObservation() {
-    guard NSApp?.isActive == true, window.isKeyWindow, isWindowVisible, !sidebar.isCollapsed,
-      let selected = selectedSession, !sidebarPreferences.collapsed.contains(selected.projectID)
+    guard NSApp?.isActive == true, window.isKeyWindow, isWindowVisible,
+      let selected = selectedSession
     else {
       sidebarState.watchSubcalls(of: nil)
       return
     }
-    sidebarState.watchSubcalls(of: selected)
+    let listed = !sidebar.isCollapsed && !sidebarPreferences.collapsed.contains(selected.projectID)
+    sidebarState.watchSubcalls(of: selected, listed: listed)
   }
 
   private func updateSidebar() {
@@ -699,6 +799,45 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateSidebar()
   }
 
+  func showCompanion() {
+    let animate =
+      sidebarState.companionMotion && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    if let selected = selectedSession {
+      // Locating this session must not redirect input to another one.
+      if animate, window.attachedSheet == nil, subcallDrawer == nil,
+        terminal?.hasMarkedText() == false,
+        companion.present(
+          .init(id: selected.id, project: selected.projectID, mood: .resting, locateInput: true),
+          in: window, sidebar: sidebarState, terminal: terminal, selected: selected.id)
+      {
+        return
+      }
+      companion.cancel()
+      revealProject(selected.projectID)
+      sidebarState.revealSelection()
+    } else if sidebarState.content.activity.next != nil {
+      jumpToActivity()
+    } else if animate {
+      sidebarState.companion?.figure.greet()
+    } else {
+      if let project = currentProject { showProfiles(for: project.id) }
+    }
+  }
+
+  func snapshotCompanionPNG() -> Data? {
+    guard
+      let session = snapshotValue?.sessions.first(where: {
+        WorkspaceSessionStatus($0.lifecycle).needsInput
+      })
+    else { return nil }
+    window.contentView?.layoutSubtreeIfNeeded()
+    companion.present(
+      .init(id: session.id, project: session.projectID, mood: .waiting),
+      in: window, sidebar: sidebarState, terminal: nil, selected: selection, preview: true)
+    defer { companion.cancel() }
+    return snapshotPNG()
+  }
+
   func jumpToActivity() {
     guard let target = sidebarState.content.activity.next,
       let session = snapshotValue?.sessions.first(where: { $0.id == target }),
@@ -710,6 +849,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   @objc func toggleSidebar(_ sender: Any?) {
+    companion.cancel()
     if let target = sidebarTarget {
       sidebarTarget = !target
       return
@@ -759,6 +899,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   @objc private func sidebarResized() {
+    companion.cancel()
     guard !restoringSidebar, sidebarTarget == nil, !sidebar.isCollapsed, window.isVisible else {
       return
     }
@@ -769,13 +910,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func windowDidBecomeKey(_ notification: Notification) { updateSubcallObservation() }
-  func windowDidResignKey(_ notification: Notification) { sidebarState.watchSubcalls(of: nil) }
+  func windowDidResignKey(_ notification: Notification) {
+    companion.cancel()
+    sidebarState.watchSubcalls(of: nil)
+  }
   func windowDidChangeOcclusionState(_ notification: Notification) { updateWindowVisibility() }
   func windowDidMiniaturize(_ notification: Notification) { updateWindowVisibility() }
   func windowDidDeminiaturize(_ notification: Notification) { updateWindowVisibility() }
 
   func windowWillClose(_ notification: Notification) {
+    companion.cancel()
     setWindowVisibility(false)
+    closePicker()
     quotaPopover?.close()
     changesPopover?.close()
     historyPopover?.close()
@@ -784,6 +930,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func updateWindowVisibility() {
+    if !isWindowVisible { companion.cancel() }
     setWindowVisibility(isWindowVisible)
     updateSubcallObservation()
     updateTimeRefresh()
@@ -834,7 +981,7 @@ extension MainWindow {
       return
     }
     let visible = sidebarState.content.groups.filter {
-      !$0.collapsed && visibleGitAnchor($0.id) != nil
+      !$0.collapsed && visibleProjectAnchor($0.id) != nil
     }
     .map(\.id)
     if !visible.isEmpty { workspace.submit(.refreshGit(visible)) }
@@ -855,6 +1002,7 @@ extension MainWindow {
       project.git.state != AnyoneGitNotRepository.rawValue
     else { return }
     if changesPopover?.state.project == id { return }
+    closePicker()
     quotaPopover?.close()
     historyPopover?.close()
     changesPopover?.close()
@@ -875,7 +1023,7 @@ extension MainWindow {
       }
     }
 
-    if let anchor = visibleGitAnchor(id), !sidebar.isCollapsed {
+    if let anchor = visibleProjectAnchor(id) {
       let visible = anchor.visibleRect
       let row = NSRect(
         x: visible.minX, y: visible.minY, width: visible.width,
@@ -899,8 +1047,9 @@ extension MainWindow {
     }
   }
 
-  private func visibleGitAnchor(_ id: Int64) -> NSView? {
-    guard let view = sidebarState.projectAnchors.object(forKey: NSNumber(value: id)),
+  func visibleProjectAnchor(_ id: Int64) -> NSView? {
+    guard !sidebar.isCollapsed,
+      let view = sidebarState.projectAnchors.object(forKey: NSNumber(value: id)),
       view.window === window, !view.visibleRect.isEmpty
     else { return nil }
     return view
@@ -911,6 +1060,7 @@ extension MainWindow {
 
   @objc func openHistory() {
     guard let workspace else { return }
+    closePicker()
     if let historyPopover {
       historyPopover.focusSearch()
       return
@@ -999,7 +1149,7 @@ extension MainWindow {
     view.layer?.shadowRadius = 10
     let height = WorkspaceChangesView.height(for: list)
     let y =
-      visibleGitAnchor(project).map { container.convert($0.bounds, from: $0).midY }
+      visibleProjectAnchor(project).map { container.convert($0.bounds, from: $0).midY }
       ?? container.bounds.maxY - 170
     view.frame = NSRect(
       x: sidebarHost.view.frame.width + 8, y: max(8, y - height / 2),

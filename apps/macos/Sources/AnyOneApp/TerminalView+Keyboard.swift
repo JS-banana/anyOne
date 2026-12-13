@@ -66,7 +66,10 @@ extension TerminalView {
 
   @objc func copy(_ sender: Any?) { copySelection() }
 
-  @objc override func selectAll(_ sender: Any?) { sendInput(.selectAll) }
+  @objc override func selectAll(_ sender: Any?) {
+    noteInteraction()
+    sendInput(.selectAll)
+  }
 
   func copySelection(
     to pasteboard: @escaping @MainActor @Sendable () -> NSPasteboard = { .general }
@@ -91,6 +94,7 @@ extension TerminalView {
   func setInputFocused(_ focused: Bool) {
     guard focused != inputFocused else { return }
     inputFocused = focused
+    if !focused { noteInteraction() }
     setPointerShift(focused && window != nil && NSEvent.modifierFlags.contains(.shift))
     if focused {
       reportTerminalFocus()
@@ -109,6 +113,9 @@ extension TerminalView {
   func handleKeyDown(_ event: NSEvent, interpret: (NSEvent) -> Void) {
     guard acceptsWrites, !event.modifierFlags.contains(.command) else { return }
     let hasPreedit = hasMarkedText()
+    noteInteraction(
+      submitted: !hasPreedit && (event.keyCode == 36 || event.keyCode == 76)
+        && event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty)
     let mapsToAlt = TerminalKey.optionMapsToAlt(event, policy: optionAsAlt)
     // With no composition to protect, an Alt shortcut must not become a
     // plain letter or punctuation event in the current input method.
@@ -177,6 +184,7 @@ extension TerminalView: @preconcurrency NSTextInputClient {
   func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
 
   func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+    noteInteraction()
     guard acceptsWrites, let text = Self.inputString(string) else { return }
     if text.isEmpty {
       clearMarkedText()
@@ -210,6 +218,7 @@ extension TerminalView: @preconcurrency NSTextInputClient {
     if interpreting != nil {
       interpreting?.commits.append(text)
     } else {
+      noteInteraction()
       sendInput(.text(text))
     }
   }
