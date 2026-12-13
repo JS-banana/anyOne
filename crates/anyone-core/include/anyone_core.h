@@ -263,6 +263,25 @@ typedef enum AnyoneSubcallWarning AnyoneSubcallWarning;
 typedef uint32_t AnyoneSubcallWarning;
 #endif // __STDC_VERSION__ >= 202311L
 
+enum AnyoneSubcallStream
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneSubcallStdout = 0,
+  AnyoneSubcallStderr = 1,
+  AnyoneSubcallResult = 2,
+  /**
+   * No automatic candidate. Not a valid follow request.
+   */
+  AnyoneSubcallNoStream = 3,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneSubcallStream AnyoneSubcallStream;
+#else
+typedef uint32_t AnyoneSubcallStream;
+#endif // __STDC_VERSION__ >= 202311L
+
 enum AnyoneWorkspaceOutcome
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
@@ -279,21 +298,6 @@ enum AnyoneWorkspaceOutcome
 typedef enum AnyoneWorkspaceOutcome AnyoneWorkspaceOutcome;
 #else
 typedef uint32_t AnyoneWorkspaceOutcome;
-#endif // __STDC_VERSION__ >= 202311L
-
-enum AnyoneSubcallStream
-#if __STDC_VERSION__ >= 202311L
-  : uint32_t
-#endif // __STDC_VERSION__ >= 202311L
- {
-  AnyoneSubcallStdout = 0,
-  AnyoneSubcallStderr = 1,
-  AnyoneSubcallResult = 2,
-};
-#if __STDC_VERSION__ >= 202311L
-typedef enum AnyoneSubcallStream AnyoneSubcallStream;
-#else
-typedef uint32_t AnyoneSubcallStream;
 #endif // __STDC_VERSION__ >= 202311L
 
 enum AnyoneSubcallLogStopReason
@@ -509,6 +513,10 @@ typedef struct {
 
 typedef struct {
   int64_t id;
+  /**
+   * Workspace-local version of the preset list, for the session picker only.
+   */
+  uint64_t revision;
   AnyoneText agent_kind;
   AnyoneText name;
   AnyoneText model;
@@ -599,6 +607,14 @@ typedef struct {
    * Effort reported by the agent. NULL when unknown.
    */
   AnyoneText observed_effort;
+  /**
+   * Verified foreground identity in a shell, or NULL. Display only.
+   */
+  AnyoneText shell_agent;
+  /**
+   * Valid only while shell_agent is present. lifecycle remains the shell's.
+   */
+  AnyoneLifecycle shell_status;
 } AnyoneWorkspaceSession;
 
 typedef struct {
@@ -606,6 +622,10 @@ typedef struct {
    * Nonzero, stable for this workspace lifetime.
    */
   uint64_t id;
+  /**
+   * Closest verified parent call in this session. Zero for a top-level row.
+   */
+  uint64_t parent_id;
   AnyoneUuid session;
   int32_t pid;
   AnyoneText agent_kind;
@@ -630,6 +650,18 @@ typedef struct {
   AnyoneText result_path;
   AnyoneSubcallWarning warning;
   AnyoneText warning_line;
+  /**
+   * An independently verified native event log can be opened after exit.
+   */
+  bool event_log;
+  /**
+   * A live or still-seeking source exists for automatic presentation.
+   */
+  bool timeline_candidate;
+  /**
+   * Preferred sampled file for automatic details. Manual paths stay independent.
+   */
+  AnyoneSubcallStream automatic_log;
 } AnyoneSubcallSnapshot;
 
 typedef struct {
@@ -836,6 +868,10 @@ typedef struct {
    */
   const AnyoneHistoryList *history;
   const AnyoneSubcallTimeline *subcall_timeline;
+  /**
+   * A workspace-local subcall ID for a notification, zero for session-only delivery.
+   */
+  uint64_t notification_subcall_id;
 } AnyoneWorkspaceEvent;
 
 typedef struct {
@@ -1202,6 +1238,22 @@ AnyoneStatus anyone_workspace_create_session(const AnyoneWorkspace *ws,
                                              uint64_t *request);
 
 /**
+ * Queues a session using the previewed preset plus one-time model and effort.
+ * Empty values request CLI defaults. This never edits the preset.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, writable request output and readable text ranges.
+ */
+AnyoneStatus anyone_workspace_create_picked_session(const AnyoneWorkspace *ws,
+                                                    int64_t project_id,
+                                                    AnyoneText cwd,
+                                                    int64_t profile_id,
+                                                    uint64_t revision,
+                                                    AnyoneText model,
+                                                    AnyoneText effort,
+                                                    uint64_t *request);
+
+/**
  * Queues a new session with the current default shell profile only.
  * Empty cwd uses the project's root. Without a default shell, reports
  * AnyoneMissingTerminalProfile unless the user explicitly requested a rebuild.
@@ -1291,6 +1343,16 @@ AnyoneStatus anyone_workspace_rename_session(const AnyoneWorkspace *ws,
                                              AnyoneUuid uuid,
                                              AnyoneText title,
                                              uint64_t *request);
+
+/**
+ * Opt in to one background notification per subcall and warning category.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_subcall_alerts(const AnyoneWorkspace *ws,
+                                                 bool enabled,
+                                                 uint64_t *request);
 
 /**
  * Queues App foreground/background state.
@@ -1501,6 +1563,12 @@ AnyoneStatus anyone_session_paste_paths_confirmed(const AnyoneRuntime *rt,
                                                   size_t count);
 
 /**
+ * One built-in agy model ID, borrowed for the lifetime of the process.
+ * Returns an empty string past the end of the list.
+ */
+AnyoneText anyone_profile_agy_variant(size_t index);
+
+/**
  * Pure synchronous validation. Valid input returns AnyoneOk. Field errors
  * return AnyoneInvalidArgument with details in the synchronous callback.
  *
@@ -1512,6 +1580,19 @@ AnyoneStatus anyone_profile_validate(AnyoneText kind,
                                      AnyoneProfileForm form,
                                      void (*callback)(void*, const AnyoneProfileValidation*),
                                      void *ctx);
+
+/**
+ * Validates the same one-off choice the workspace will apply to its copy.
+ *
+ * # Safety
+ * Same borrowing rules as anyone_profile_validate, including model and effort.
+ */
+AnyoneStatus anyone_profile_validate_pick(AnyoneText kind,
+                                          AnyoneProfileForm saved,
+                                          AnyoneText model,
+                                          AnyoneText effort,
+                                          void (*callback)(void*, const AnyoneProfileValidation*),
+                                          void *ctx);
 
 /**
  * Queues a new preset copied from the same kind's default, if present. Its
@@ -1749,6 +1830,15 @@ AnyoneStatus anyone_session_close(const AnyoneRuntime *rt, uint64_t id);
  * Pass a live runtime or NULL.
  */
 AnyoneScreenText anyone_session_screen_text(const AnyoneRuntime *rt, uint64_t id);
+
+/**
+ * Checks the scroll position and selection without copying text. Off the
+ * main thread only, as this waits for earlier pointer and selection input.
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+bool anyone_session_at_live_edge_without_selection(const AnyoneRuntime *rt, uint64_t id);
 
 /**
  * Copies the current selection, or returns empty UTF-8 when nothing is

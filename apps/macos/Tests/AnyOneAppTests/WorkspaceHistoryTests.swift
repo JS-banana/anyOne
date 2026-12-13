@@ -6,9 +6,6 @@ import Testing
 
 @MainActor
 struct WorkspaceHistoryTests {
-  // Offscreen rendering in other tests can delay the debounced query on the main actor.
-  private let searchTimeout: Duration = .seconds(10)
-
   @Test func presentsGroupedHistoryAndHandlesKeysAndReopenFailure() throws {
     _ = NSApplication.shared
     let state = WorkspaceHistoryState()
@@ -64,10 +61,10 @@ struct WorkspaceHistoryTests {
         submitted()
       }
       content.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
-      let deadline = ContinuousClock.now + searchTimeout
-      while state.loading && ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(20))
-      }
+      // Other AppKit suites can hold the main actor through a wall-clock
+      // deadline. Wait for the exact debounce that the delegate scheduled.
+      let submittedQuery = try #require(state.searchTask)
+      await submittedQuery.value
     }
     #expect(state.rows == [matching] && state.selected == matching.id)
     state.receive([])
@@ -113,10 +110,8 @@ struct WorkspaceHistoryTests {
 
     editor.insertText("中文", replacementRange: notFound)
     try #require(!editor.hasMarkedText())
-    let deadline = ContinuousClock.now + searchTimeout
-    while state.rows != [matching] && ContinuousClock.now < deadline {
-      try await Task.sleep(for: .milliseconds(20))
-    }
+    let committedQuery = try #require(state.searchTask)
+    await committedQuery.value
     #expect(filters == ["原来", "中文"])
     #expect(state.filter == "中文" && state.rows == [matching])
   }

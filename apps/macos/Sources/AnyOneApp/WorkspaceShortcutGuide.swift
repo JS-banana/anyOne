@@ -10,7 +10,8 @@ extension WorkspaceShortcut {
     if modifiers.contains(.option) { label += "⌥" }
     if modifiers.contains(.shift) { label += "⇧" }
     if modifiers.contains(.command) { label += "⌘" }
-    return label + key.uppercased()
+    let canonical = label + key.uppercased()
+    return action == .fontSize(.larger) ? canonical + " / ⌘=" : canonical
   }
 }
 
@@ -68,7 +69,10 @@ struct WorkspaceShortcutGuide: View {
         Divider()
         VStack(alignment: .leading, spacing: 18) {
           section("项目与窗口", Shortcut.projectMenu.map(Entry.init) + [Entry("设置", "⌘,")])
-          section("终端", [Entry("拷贝", "⌘C"), Entry("粘贴", "⌘V"), Entry("全选", "⌘A")])
+          section(
+            "终端",
+            Shortcut.viewMenu.map(Entry.init)
+              + [Entry("拷贝", "⌘C"), Entry("粘贴", "⌘V"), Entry("全选", "⌘A")])
         }
       }
       .fixedSize(horizontal: false, vertical: true)

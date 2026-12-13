@@ -129,6 +129,8 @@ struct WorkspaceTitleBar: View {
         .clipped()
       if let session = content.session {
         capsule(session, detail: detail)
+      } else if !content.remaining.isEmpty {
+        RemainingQuotaStrip(pools: content.remaining, detail: detail, open: openQuotas)
       } else {
         Color.clear.frame(width: 0, height: 0)
       }

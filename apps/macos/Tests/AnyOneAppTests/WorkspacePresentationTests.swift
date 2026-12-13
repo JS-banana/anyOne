@@ -201,11 +201,34 @@ struct WorkspacePresentationTests {
         == .init(text: reason, canRecover: true, recoveryConfirmation: true))
   }
 
+  @Test func terminalZoomHandlesBothPlusSpellingsWithoutTakingOtherChords() {
+    for key in ["=", "+"] {
+      #expect(WorkspaceShortcut.action(key: key, modifiers: .command) == .fontSize(.larger))
+      #expect(
+        WorkspaceShortcut.action(key: key, modifiers: [.command, .shift]) == .fontSize(.larger))
+      #expect(WorkspaceShortcut.action(key: key, modifiers: [.command, .control]) == nil)
+    }
+    #expect(
+      WorkspaceShortcut.action(key: "-", modifiers: [.command, .numericPad]) == .fontSize(.smaller))
+    #expect(WorkspaceShortcut.action(key: "0", modifiers: .command) == .fontSize(.reset))
+    #expect(WorkspaceShortcut.action(key: "0", modifiers: [.option, .command]) == nil)
+    #expect(WorkspaceShortcut.action(key: "1", modifiers: .command) == .select(1))
+    #expect(WorkspaceShortcut.action(key: "o", modifiers: .command) == .changes)
+    #expect(TerminalFontSize(9).applying(.smaller).points == 9)
+    #expect(TerminalFontSize(32).applying(.larger).points == 32)
+    #expect(TerminalFontSize(22).applying(.reset) == .standard)
+    #expect(TerminalFontSize.standard.points == 14)
+  }
+
   @Test func guideUsesTheSameKeysAsTheApplicationMenus() {
     #expect(WorkspaceShortcut.action(key: "/", modifiers: .command) == .shortcuts)
     #expect(WorkspaceShortcut.action(key: "/", modifiers: [.control, .command]) == nil)
     #expect(WorkspaceShortcut.guide.keyLabel == "⌘/")
-    let all = WorkspaceShortcut.projectMenu + WorkspaceShortcut.sessionMenu + [.guide]
+    #expect(WorkspaceShortcut.viewMenu.map(\.keyLabel) == ["⌘+ / ⌘=", "⌘-", "⌘0"])
+    let all =
+      WorkspaceShortcut.projectMenu + WorkspaceShortcut.sessionMenu + WorkspaceShortcut.viewMenu + [
+        .guide
+      ]
     for item in all {
       #expect(WorkspaceShortcut.action(key: item.key, modifiers: item.modifiers) == item.action)
     }

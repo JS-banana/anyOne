@@ -155,6 +155,7 @@ extension TerminalView {
   }
 
   func sendMouse(_ mouse: AnyoneMouseEvent) {
+    if mouse.action != UInt32(ANYONE_MOUSE_MOTION) { noteInteraction() }
     // Keep the local selection path on retained screens. The core disables
     // terminal reports before notifying the view of the disconnection.
     guard let input = inputSession else { return }
@@ -240,6 +241,7 @@ extension TerminalView {
   }
 
   func sendWheel(_ wheel: TerminalWheel) {
+    noteInteraction()
     guard let input = inputSession else { return }
     if hasPendingInput {
       enqueueInput { input.scroll(wheel) }

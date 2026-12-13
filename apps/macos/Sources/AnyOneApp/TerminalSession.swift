@@ -282,6 +282,14 @@ struct TerminalInputSession: Sendable {
     }
   }
 
+  // Queries after earlier selection and wheel input. Never copy the text.
+  func atLiveEdgeWithoutSelection() -> Bool {
+    guard let runtime else { return false }
+    return withExtendedLifetime(runtime) {
+      anyone_session_at_live_edge_without_selection(runtime.raw, id)
+    }
+  }
+
   // The formatter can traverse the full scrollback. Call on the paste queue.
   func selectionSnapshot() -> Result<String?, TerminalCopyError> {
     guard let runtime else { return .success(nil) }

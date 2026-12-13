@@ -3,6 +3,7 @@ import AppKit
 struct WorkspaceShortcut {
   enum Action: Equatable {
     case newSession, newTerminal, choosePreset
+    case fontSize(TerminalFontSize.Change)
     case select(Int)
     case cycle(Int)
     case close, addProject, sidebar, changes, history, reopenLatest, shortcuts
@@ -34,11 +35,23 @@ struct WorkspaceShortcut {
     Self(action: .sidebar, title: "显示或隐藏边栏", key: "s", modifiers: [.command, .control]),
   ]
 
-  private static let all = sessionMenu + numbered + projectMenu + [guide]
+  static let viewMenu = [
+    Self(action: .fontSize(.larger), title: "放大终端文字", key: "+"),
+    Self(action: .fontSize(.smaller), title: "缩小终端文字", key: "-"),
+    Self(action: .fontSize(.reset), title: "恢复默认字号", key: "0"),
+  ]
+
+  private static let all = sessionMenu + numbered + projectMenu + viewMenu + [guide]
 
   static func action(key: String, modifiers: NSEvent.ModifierFlags) -> Action? {
     let flags = modifiers.intersection([.command, .control, .shift, .option])
     guard flags.contains(.command) else { return nil }
+    // Both the shifted plus and the unshifted key are conventional zoom-in
+    // commands. Keypad operators are reported without the shift modifier.
+    if (key == "+" || key == "=") && (flags == .command || flags == [.command, .shift]) {
+      return .fontSize(.larger)
+    }
+    if key == "−" && flags == .command { return .fontSize(.smaller) }
     // Shift can already be reflected in charactersIgnoringModifiers.
     let base =
       switch key {
@@ -55,9 +68,18 @@ class WorkspaceWindow: NSWindow {
   var instance: WorkspaceInstance = .standard
   var handleShortcut: ((WorkspaceShortcut.Action) -> Bool)?
   var handleLogEscape: (() -> Bool)?
+  var dismissGuide: (() -> Void)?
+  private(set) var lastTerminalInput = -Double.infinity
   var handlePopoverKey: ((NSEvent) -> Bool)?
 
   override func sendEvent(_ event: NSEvent) {
+    if event.type == .keyDown, firstResponder is TerminalView {
+      lastTerminalInput = CACurrentMediaTime()
+    }
+    switch event.type {
+    case .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel: dismissGuide?()
+    default: break
+    }
     if event.type == .keyDown, attachedSheet == nil, handlePopoverKey?(event) == true { return }
     if event.type == .keyDown, event.keyCode == 53, attachedSheet == nil,
       event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty,
@@ -94,11 +116,19 @@ extension MainWindow: NSMenuItemValidation {
 
     let help = NSMenu(title: "帮助")
     help.addItem(makeItem(.guide))
-    return [sessions, projects, help].map { menu in
-      let item = NSMenuItem()
-      item.submenu = menu
-      return item
-    }
+    return [menuItem(sessions), menuItem(projects), terminalViewMenu(), menuItem(help)]
+  }
+
+  private func menuItem(_ menu: NSMenu) -> NSMenuItem {
+    let item = NSMenuItem()
+    item.submenu = menu
+    return item
+  }
+
+  func terminalViewMenu() -> NSMenuItem {
+    let view = NSMenu(title: "显示")
+    for shortcut in WorkspaceShortcut.viewMenu { view.addItem(makeItem(shortcut)) }
+    return menuItem(view)
   }
 
   private func makeItem(_ shortcut: WorkspaceShortcut) -> NSMenuItem {
@@ -112,10 +142,6 @@ extension MainWindow: NSMenuItemValidation {
 
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
     switch menuItem.action {
-    case #selector(createFromPreset(_:)):
-      return isValidPresetItem(menuItem)
-    case #selector(openSettings):
-      return workspace != nil && onOpenSettings != nil
     case #selector(runShortcut(_:)):
       guard let action = menuItem.representedObject as? WorkspaceShortcut.Action else {
         return false
@@ -124,6 +150,9 @@ extension MainWindow: NSMenuItemValidation {
         menuItem.title = currentProject.map { "在「\($0.name)」新建会话" } ?? "新建会话"
       } else if action == .newTerminal {
         menuItem.title = currentProject.map { "在「\($0.name)」新建终端" } ?? "选择目录并新建终端…"
+      }
+      if case .fontSize(.reset) = action {
+        menuItem.title = "恢复默认字号（\(TerminalFontSize.standard.points) 磅）"
       }
       return canPerform(action)
     default:
@@ -141,11 +170,16 @@ extension MainWindow: NSMenuItemValidation {
   }
 
   private func canPerform(_ action: WorkspaceShortcut.Action) -> Bool {
+    if pickingProfile { return action == .close }
     let historyShortcut = action == .history || action == .reopenLatest
-    guard workspace != nil, window.attachedSheet == nil,
+    guard window.attachedSheet == nil,
       window.isKeyWindow || (historyShortcut && historyHasKeyWindow)
     else { return false }
+    guard workspace != nil || WorkspaceShortcut.viewMenu.contains(where: { $0.action == action })
+    else { return false }
     switch action {
+    case .fontSize(let change):
+      return terminal != nil && terminalFontSize.applying(change) != terminalFontSize
     case .newSession: return currentProject != nil && defaultProfile != nil
     case .newTerminal: return snapshotValue != nil
     case .choosePreset: return currentProject != nil
@@ -169,6 +203,7 @@ extension MainWindow: NSMenuItemValidation {
       if let project = currentProject, let profile = defaultProfile {
         createSession(project: project.id, profile: profile.id)
       }
+    case .fontSize(let change): changeTerminalFontSize(change)
     case .newTerminal: newTerminal(in: currentProject?.id)
     case .choosePreset:
       if let project = currentProject { showProfiles(for: project.id) }
@@ -180,7 +215,8 @@ extension MainWindow: NSMenuItemValidation {
       if let id = WorkspacePresentation.cycle(visibleSessionIDs, from: selection, by: offset) {
         selectSession(id)
       }
-    case .close: closeSelectedSession(nil)
+    case .close:
+      if pickingProfile { closePicker() } else { closeSelectedSession(nil) }
     case .changes:
       if let project = selectedGitProject { openChanges(project.id) }
     case .history: openHistory()

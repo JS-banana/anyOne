@@ -2,6 +2,7 @@ import CAnyoneCore
 import CoreText
 import Foundation
 import Metal
+import os
 
 struct TerminalGrid: Equatable, Sendable {
   let cols: UInt16
@@ -10,6 +11,7 @@ struct TerminalGrid: Equatable, Sendable {
 
 struct CellMetrics: Equatable, Sendable {
   static let insetPoints = SIMD2<Int>(8, 6)
+  let pointSize: CGFloat
   let width: Int
   let height: Int
   let baseline: Int  // from the bottom, in pixels
@@ -22,6 +24,7 @@ struct CellMetrics: Equatable, Sendable {
     advance: CGFloat, pointSize: CGFloat, ascent: CGFloat, descent: CGFloat, leading: CGFloat,
     underlinePosition: CGFloat, underlineThickness: CGFloat, xHeight: CGFloat, scale: CGFloat
   ) {
+    self.pointSize = pointSize
     width = max(1, Int(ceil(advance * scale)))
     let naturalHeight = Int(ceil((ascent + descent + leading) * scale))
     height = max(1, naturalHeight, Int((pointSize * 1.3 * scale).rounded()))
@@ -53,8 +56,15 @@ struct CellMetrics: Equatable, Sendable {
   }
 }
 
-struct TerminalFonts {
-  private static let pointSize: CGFloat = 14
+struct TerminalFonts: Sendable {
+  let size: TerminalFontSize
+  private let faces: FontFaces
+  // Only this immutable CTFont travels with a presented cursor. A preedit
+  // never needs to recreate fonts on main or retain the old glyph cascade.
+  struct TextFace: @unchecked Sendable, Equatable {
+    let regular: CTFont
+  }
+  var textFace: TextFace { TextFace(regular: faces.styled[0]) }
   // Core Text font objects are immutable and can be shared across threads.
   // Only the cascade cache is mutable, and all its accesses hold queryLock.
   private final class FontFaces: @unchecked Sendable {
@@ -94,7 +104,9 @@ struct TerminalFonts {
   let scale: CGFloat
   let metrics: CellMetrics
 
-  private static func monospaced(_ type: CTFontUIFontType, fallback: String) -> CTFont {
+  private static func monospaced(
+    _ type: CTFontUIFontType, size pointSize: CGFloat, fallback: String
+  ) -> CTFont {
     if let ui = CTFontCreateUIFontForLanguage(type, pointSize, nil),
       let mono = CTFontCreateCopyWithSymbolicTraits(ui, 0, nil, .traitMonoSpace, .traitMonoSpace)
     {
@@ -103,11 +115,23 @@ struct TerminalFonts {
     return CTFontCreateWithName(fallback as CFString, pointSize, nil)
   }
 
-  // A single lazy initializer keeps concurrent renderer starts from issuing
-  // simultaneous synchronous fontd requests. Font faces are independent of scale.
-  private static let faces: FontFaces = {
-    let regular = monospaced(.system, fallback: "Menlo-Regular")
-    let bold = monospaced(.emphasizedSystem, fallback: "Menlo-Bold")
+  // Core Text may synchronously contact fontd. Serialize creation and
+  // retain just the current size, including its bounded fallback cache.
+  private static let current = OSAllocatedUnfairLock<(TerminalFontSize, FontFaces)?>(
+    initialState: nil)
+
+  private static func faces(for size: TerminalFontSize) -> FontFaces {
+    current.withLock { item in
+      if let item, item.0 == size { return item.1 }
+      let faces = makeFaces(pointSize: size.value)
+      item = (size, faces)
+      return faces
+    }
+  }
+
+  private static func makeFaces(pointSize: CGFloat) -> FontFaces {
+    let regular = monospaced(.system, size: pointSize, fallback: "Menlo-Regular")
+    let bold = monospaced(.emphasizedSystem, size: pointSize, fallback: "Menlo-Bold")
     func italic(_ font: CTFont) -> CTFont {
       CTFontCreateCopyWithSymbolicTraits(font, 0, nil, .italicTrait, .italicTrait) ?? font
     }
@@ -115,25 +139,25 @@ struct TerminalFonts {
       "Menlo", "STIX Two Math", "Apple Symbols", "Zapf Dingbats", "Hiragino Sans",
       "Arial Unicode MS",
     ].compactMap { name in
-      let font = CTFontCreateWithName(name as CFString, Self.pointSize, nil)
+      let font = CTFontCreateWithName(name as CFString, pointSize, nil)
       // CTFontCreateWithName substitutes a system font for missing names.
       return CTFontCopyFamilyName(font) as String == name ? font : nil
     }
     return FontFaces(
       styled: [regular, bold, italic(regular), italic(bold)], textFallbacks: textFallbacks)
-  }()
+  }
 
-  static func regularFont() -> CTFont { faces.styled[0] }
-
-  init(scale: CGFloat) {
+  init(scale: CGFloat, size: TerminalFontSize = .standard) {
     self.scale = scale
-    let regular = Self.regularFont()
+    self.size = size
+    faces = Self.faces(for: size)
+    let regular = faces.styled[0]
     var character: UniChar = 0x4d  // M
     var glyph: CGGlyph = 0
     _ = CTFontGetGlyphsForCharacters(regular, &character, &glyph, 1)
     let advance = CTFontGetAdvancesForGlyphs(regular, .horizontal, &glyph, nil, 1)
     metrics = CellMetrics(
-      advance: advance, pointSize: Self.pointSize,
+      advance: advance, pointSize: size.value,
       ascent: CTFontGetAscent(regular), descent: CTFontGetDescent(regular),
       leading: CTFontGetLeading(regular), underlinePosition: CTFontGetUnderlinePosition(regular),
       underlineThickness: CTFontGetUnderlineThickness(regular), xHeight: CTFontGetXHeight(regular),
@@ -142,7 +166,6 @@ struct TerminalFonts {
 
   func draw(_ text: String, flags: UInt16, in context: CGContext, pixelWidth: Int) -> Bool {
     let choice = Int(flags) & (Int(ANYONE_CELL_BOLD) | Int(ANYONE_CELL_ITALIC))
-    let faces = Self.faces
     let font = faces.styled[choice]
     let scalars = text.unicodeScalars
     let emojiPresentation =

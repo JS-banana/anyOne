@@ -201,7 +201,274 @@ fn real_process_pipes_growth_log_exit_and_expiry() {
 }
 
 #[test]
-fn blocks_unreadable_ancestors_and_replaces_an_existing_inner_call() {
+fn forked_shell_keeps_the_parent_argv_but_only_execs_are_calls() {
+    let temp = temp();
+    let dir = temp.path();
+    fs::write(dir.join("keep"), b"").unwrap();
+    script(
+        dir,
+        "codex",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > outer.pid
+(
+    KEEP=keep READY=leaf.pid ./claude -p fixture
+    :
+) &
+printf '%s\n' "$!" > fork.pid
+wait
+"#,
+    );
+    script(dir, "claude", FAKE);
+    let root = Group::shell(dir, "./codex exec fixture & wait");
+    let outer = ready(dir, "outer.pid");
+    let fork = ready(dir, "fork.pid");
+    let leaf = ready(dir, "leaf.pid");
+    let processes = ProcessTable::read().unwrap().processes;
+    assert!(processes[&outer].executed && processes[&leaf].executed);
+    assert!(!processes[&fork].executed);
+    assert_eq!(processes[&leaf].parent, fork);
+    let mut observer = Observer::default();
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    let calls = observer.snapshots(Instant::now());
+    assert_eq!(
+        calls.len(),
+        2,
+        "extra fork: {}",
+        calls.iter().any(|c| c.pid == fork)
+    );
+    assert_eq!(calls[0].pid, outer);
+    assert_eq!(calls[1].pid, leaf);
+    assert_eq!(calls[1].parent_id, Some(calls[0].id));
+}
+
+#[test]
+fn repeated_scans_find_new_children_and_parallel_calls_at_the_closest_level() {
+    let temp = temp();
+    let dir = temp.path();
+    script(
+        dir,
+        "claude",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > parent.pid
+until [ -e start ]; do /bin/sleep .025; done
+./codex exec nested &
+./codex exec sibling &
+wait
+"#,
+    );
+    script(
+        dir,
+        "codex",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > "$2.pid"
+if [ "$2" = nested ]; then
+  READY=leaf.pid KEEP=leaf.keep ./agy -p fixture &
+  wait
+else
+  while [ -e leaf.keep ]; do /bin/sleep .025; done
+fi
+"#,
+    );
+    script(dir, "agy", FAKE);
+    fs::write(dir.join("leaf.keep"), b"").unwrap();
+    let root = Group::shell(dir, "./claude -p fixture & wait");
+    let parent = ready(dir, "parent.pid");
+    let session = uuid();
+    let roots = HashMap::from([(session, Some(root.root()))]);
+    let mut observer = Observer::default();
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    assert_eq!(observer.calls.len(), 1);
+    let first_id = observer.calls[0].id;
+    fs::write(dir.join("start"), b"").unwrap();
+    let nested = ready(dir, "nested.pid");
+    let sibling = ready(dir, "sibling.pid");
+    let leaf = ready(dir, "leaf.pid");
+    for _ in 0..3 {
+        observer.scan(&roots, Instant::now(), model::now().unwrap());
+        let rows = observer.snapshots(Instant::now());
+        assert_eq!(rows.len(), 4);
+        let find = |pid| rows.iter().find(|r| r.pid == pid).unwrap();
+        assert_eq!(find(parent).id, first_id);
+        assert!(find(parent).parent_id.is_none());
+        assert_eq!(find(nested).parent_id, Some(first_id));
+        assert_eq!(find(sibling).parent_id, Some(first_id));
+        assert_eq!(find(leaf).parent_id, Some(find(nested).id));
+        assert_ne!(find(nested).id, find(sibling).id);
+        assert!(observer.overflow().is_empty());
+    }
+}
+
+#[test]
+fn pid_reuse_or_a_different_owner_cannot_supply_the_missing_parent() {
+    let at = Instant::now();
+    let a = uuid();
+    let b = uuid();
+    let child = Fingerprint {
+        pid: -10,
+        started_at: 3000,
+    };
+    let parent = Fingerprint {
+        pid: -20,
+        started_at: 2000,
+    };
+    let grandparent = Fingerprint {
+        pid: -30,
+        started_at: 1000,
+    };
+    let mut observer = Observer::default();
+    let mut add = |session, process, ancestors| {
+        let candidate = Candidate {
+            agy: None,
+            rollout: None,
+            stdout: None,
+            details: Details {
+                agent: AgentKind::Codex,
+                model: None,
+                effort: None,
+                cwd: None,
+                output: None,
+            },
+        };
+        assert!(observer.insert(session, process, candidate, ancestors, at, 5));
+    };
+    add(a, child, vec![parent, grandparent]);
+    add(b, parent, vec![]);
+    add(
+        a,
+        Fingerprint {
+            started_at: 4000,
+            ..parent
+        },
+        vec![],
+    );
+    assert!(observer.snapshots(at).iter().all(|c| c.parent_id.is_none()));
+}
+
+#[test]
+fn a_verified_launcher_exec_can_still_gain_new_children() {
+    let tmp = temp();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("bin")).unwrap();
+    script(
+        dir,
+        "pi",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > initial.pid
+until [ -e ready ]; do /bin/sleep .02; done
+exec ./bin/pi -p fixture
+"#,
+    );
+    script(
+        dir,
+        "bin/pi",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > replaced.pid
+KEEP=child.keep READY=child.pid ./codex exec nested &
+wait
+"#,
+    );
+    script(dir, "codex", FAKE);
+    fs::write(dir.join("child.keep"), b"").unwrap();
+    let root = Group::shell(dir, "./pi -p fixture & wait");
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    let pid = ready(dir, "initial.pid");
+    let mut observer = Observer::default();
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    let original = observer.calls[0].id;
+    let image = observer.calls[0].tracking.image.unwrap();
+    fs::write(dir.join("ready"), b"").unwrap();
+    assert_eq!(ready(dir, "replaced.pid"), pid);
+    let child = ready(dir, "child.pid");
+    assert!(!image.is_current());
+    observer.scan(&roots, Instant::now(), model::now().unwrap());
+    let rows = observer.snapshots(Instant::now());
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, original);
+    assert_eq!(rows[1].pid, child);
+    assert_eq!(rows[1].parent_id, Some(original));
+}
+
+#[test]
+fn exec_after_a_child_exits_cannot_claim_that_child() {
+    let tmp = temp();
+    let dir = tmp.path();
+    script(dir, "codex", FAKE);
+    script(dir, "claude", FAKE);
+    script(
+        dir,
+        "wrapper",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > wrapper.pid
+KEEP=child.keep READY=child.pid ./codex exec completed
+until [ -e replace ]; do /bin/sleep .02; done
+export KEEP=parent.keep READY=parent.pid
+exec ./claude -p new
+"#,
+    );
+    for name in ["child.keep", "parent.keep"] {
+        fs::write(dir.join(name), b"").unwrap();
+    }
+    let root = Group::shell(dir, "./wrapper & wait");
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    let wrapper = fingerprint(ready(dir, "wrapper.pid"));
+    let child = ready(dir, "child.pid");
+    let mut observer = Observer::default();
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    assert_eq!(observer.calls.len(), 1);
+    fs::remove_file(dir.join("child.keep")).unwrap();
+    eventually(|| start_time(child).unwrap().is_none());
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    assert!(observer.calls[0].ended.is_some());
+    fs::write(dir.join("replace"), b"").unwrap();
+    assert_eq!(fingerprint(ready(dir, "parent.pid")), wrapper);
+    assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
+    assert_eq!(observer.calls.len(), 2);
+    assert!(observer.calls.iter().all(|call| call.parent_id.is_none()));
+}
+
+#[test]
+fn timed_out_call_recovers_its_id_before_a_child_is_discovered() {
+    let tmp = temp();
+    let dir = tmp.path();
+    script(dir, "codex", FAKE);
+    script(
+        dir,
+        "claude",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > middle.pid
+until [ -e child ]; do /bin/sleep .02; done
+KEEP=keep READY=leaf.pid ./codex exec child &
+wait
+"#,
+    );
+    fs::write(dir.join("keep"), b"").unwrap();
+    let root = Group::shell(dir, "./claude -p fixture & wait");
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    let middle = ready(dir, "middle.pid");
+    let mut observer = Observer::default();
+    let now = Instant::now();
+    let wall = model::now().unwrap();
+    assert!(observer.scan(&roots, now, wall));
+    let id = observer.calls[0].id;
+    observer.refresh(now, wall, false, |_| Liveness::Unconfirmed);
+    let later = now + Duration::from_secs(31);
+    assert!(observer.refresh(later, wall + 31000, true, |_| Liveness::Unconfirmed));
+    assert!(observer.calls[0].ended.is_some());
+    fs::write(dir.join("child"), b"").unwrap();
+    let leaf = ready(dir, "leaf.pid");
+    observer.scan(&roots, later, wall + 31000);
+    let rows = observer.snapshots(later);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].pid, middle);
+    assert_eq!(rows[0].ended_at_ms, 0);
+    assert_eq!(rows[1].pid, leaf);
+    assert_eq!(rows[1].parent_id, Some(id));
+}
+
+#[test]
+fn blocks_unreadable_ancestors_and_links_late_parents_without_losing_the_follow() {
     let temp = temp();
     let dir = temp.path();
     script(
@@ -267,7 +534,7 @@ fn blocks_unreadable_ancestors_and_replaces_an_existing_inner_call() {
     assert!(observer.calls.is_empty());
 
     // The outer PID may previously have had nonmatching argv (e.g. before
-    // exec). When it becomes a call, remove the previously observed inner PID.
+    // exec). Discovering its role later must preserve the original child ID.
     assert!(observer.discover(
         &table,
         &roots,
@@ -286,11 +553,13 @@ fn blocks_unreadable_ancestors_and_replaces_an_existing_inner_call() {
     observer
         .follow(Some((observer.calls[0].id, SubcallStream::Stdout)), now)
         .unwrap();
-    assert!(observer.scan(&roots, now, wall));
-    assert_eq!(observer.calls.len(), 1);
-    assert_eq!(observer.calls[0].process.pid, outer);
-    assert!(observer.following.is_none());
     let id = observer.calls[0].id;
+    assert!(observer.scan(&roots, now, wall));
+    assert_eq!(observer.calls.len(), 2);
+    assert_eq!(observer.calls[1].process.pid, outer);
+    let parent = observer.calls[1].id;
+    assert_eq!(observer.calls[0].parent_id, Some(parent));
+    assert_eq!(observer.following.as_ref().unwrap().id, id);
 
     fs::write(dir.join("release-root"), b"").unwrap();
     assert!(root.0.wait().unwrap().success());
@@ -306,9 +575,10 @@ fn blocks_unreadable_ancestors_and_replaces_an_existing_inner_call() {
         Instant::now(),
         model::now().unwrap(),
     );
-    assert_eq!(observer.calls.len(), 1);
+    assert_eq!(observer.calls.len(), 2);
     assert_eq!(observer.calls[0].session, session);
     assert_eq!(observer.calls[0].id, id);
+    assert_eq!(observer.calls[0].parent_id, Some(parent));
     assert!(observer.calls[0].ended.is_none());
 }
 
@@ -325,6 +595,14 @@ int main(void) {
     if (!ready) return 1;
     fprintf(ready, "%d\n", getpid());
     fclose(ready);
+    if (access("child-mode", F_OK) == 0) {
+        while (access("start-child", F_OK) != 0 && access("orphan.keep", F_OK) == 0) usleep(10000);
+        if (access("orphan.keep", F_OK) != 0) return 0;
+        if (fork() == 0) {
+            execl("./leaf/codex", "codex", "exec", "fixture", (char*)0);
+            _exit(1);
+        }
+    }
     while (access("orphan.keep", F_OK) == 0) usleep(20000);
     return 0;
 }
@@ -342,6 +620,147 @@ int main(void) {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
+}
+
+#[test]
+fn adopted_parent_can_gain_children_before_and_after_reconnect_without_rollout_claims() {
+    let tmp = temp();
+    let dir = tmp.path();
+    native_codex(dir);
+    fs::create_dir(dir.join("leaf")).unwrap();
+    script(
+        dir,
+        "leaf/codex",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > leaf.pid
+while [ -e orphan.keep ]; do /bin/sleep .02; done
+"#,
+    );
+    for name in ["orphan.keep", "child-mode"] {
+        fs::write(dir.join(name), b"").unwrap();
+    }
+    let session = uuid();
+    let root = Group::shell(
+        dir,
+        &format!(
+            "export ANYONE_SESSION_ID={} CODEX_HOME=$PWD; (./codex exec middle & :) ; while [ -e orphan.keep ]; do /bin/sleep .03; done",
+            model::uuid_text(&session)
+        ),
+    );
+    let parent = ready(dir, "orphan.pid");
+    eventually(|| Process::read(parent).is_some_and(|p| p.parent == 1));
+    let roots = HashMap::from([(session, Some(root.root()))]);
+    let mut before = Observer::default();
+    assert!(before.scan(&roots, Instant::now(), model::now().unwrap()));
+    assert_eq!(before.calls.len(), 1);
+    fs::write(dir.join("start-child"), b"").unwrap();
+    let child = ready(dir, "leaf.pid");
+    let mut after = Observer::default();
+    for observer in [&mut before, &mut after] {
+        observer.scan(&roots, Instant::now(), model::now().unwrap());
+        observer.scan(&roots, Instant::now(), model::now().unwrap());
+        assert_eq!(observer.calls.len(), 2);
+        assert_eq!(observer.calls[0].process.pid, parent);
+        assert_eq!(observer.calls[1].process.pid, child);
+        assert_eq!(observer.calls[1].details.agent, AgentKind::Codex);
+        assert_eq!(observer.calls[1].parent_id, Some(observer.calls[0].id));
+        assert!(
+            observer
+                .calls
+                .iter()
+                .all(|c| c.session == session && matches!(c.rollout, rollout::Link::Unavailable))
+        );
+    }
+    fs::remove_file(dir.join("orphan.keep")).unwrap();
+}
+
+#[test]
+fn a_launcher_that_execs_before_adoption_can_gain_children_only_for_its_verified_owner() {
+    let tmp = temp();
+    let dir = tmp.path();
+    native_codex(dir);
+    for path in ["bin", "leaf"] {
+        fs::create_dir(dir.join(path)).unwrap();
+    }
+    script(
+        dir,
+        "bin/codex",
+        r#"#!/bin/sh
+printf '%s\n' "$$" > initial.pid
+until [ -e replace ]; do /bin/sleep .02; done
+exec ./codex exec middle
+"#,
+    );
+    script(dir, "leaf/codex", FAKE);
+    for path in ["orphan.keep", "child-mode"] {
+        fs::write(dir.join(path), b"").unwrap();
+    }
+    let owner = uuid();
+    let other = uuid();
+    let root = Group::shell(
+        dir,
+        &format!(
+            r#"
+export ANYONE_SESSION_ID={} CODEX_HOME=$PWD READY=leaf.pid KEEP=orphan.keep
+(./bin/codex exec middle & while [ ! -e orphan.pid ]; do /bin/sleep .02; done)
+while [ -e orphan.keep ]; do /bin/sleep .03; done
+"#,
+            model::uuid_text(&owner)
+        ),
+    );
+    let pid = ready(dir, "initial.pid");
+    let roots = HashMap::from([(owner, Some(root.root())), (other, None)]);
+    let mut observer = Observer::default();
+    let scan =
+        |observer: &mut Observer| observer.scan(&roots, Instant::now(), model::now().unwrap());
+    assert!(scan(&mut observer));
+    assert_eq!(observer.calls.len(), 1);
+    let id = observer.calls[0].id;
+    let old = observer.calls[0].tracking.image.unwrap();
+
+    fs::write(dir.join("replace"), b"").unwrap();
+    assert_eq!(ready(dir, "orphan.pid"), pid);
+    eventually(|| Process::read(pid).is_some_and(|p| p.parent == 1 && p.orphan_candidate));
+    assert!(!old.is_current());
+    fs::write(dir.join("start-child"), b"").unwrap();
+    let child = ready(dir, "leaf.pid");
+    let table = ProcessTable::read().unwrap();
+    let mut args = InvocationArgs::new().unwrap();
+    // Neither another live session's marker nor an unknown working directory
+    // can renew the old launcher's identity.
+    for claimed in [other, owner] {
+        observer.discover(
+            &table,
+            &roots,
+            |observed, source| {
+                let Some((uuid, mut candidate)) = args.read(observed, source)? else {
+                    return Ok(None);
+                };
+                if observed != pid {
+                    return Ok(Some((uuid, candidate)));
+                }
+                if claimed == owner {
+                    candidate.details.cwd = None;
+                }
+                Ok(Some((claimed, candidate)))
+            },
+            Instant::now(),
+            model::now().unwrap(),
+        );
+        assert_eq!(observer.calls.len(), 1);
+        assert!(observer.calls[0].tracking.image == Some(old));
+    }
+    for _ in 0..2 {
+        scan(&mut observer);
+        assert_eq!(observer.calls.len(), 2);
+        assert_eq!(observer.calls[0].id, id);
+        let leaf = &observer.calls[1];
+        assert_eq!(leaf.process.pid, child);
+        assert_eq!(leaf.session, owner);
+        assert_eq!(leaf.parent_id, Some(id));
+        assert!(matches!(leaf.rollout, rollout::Link::Unavailable));
+    }
+    fs::remove_file(dir.join("orphan.keep")).unwrap();
 }
 
 #[test]
@@ -381,6 +800,7 @@ fn attributes_an_orphan_even_after_the_descendant_budget_is_exhausted() {
         parent,
         _group: 0,
         same_user: true,
+        executed: true,
         traced: false,
         orphan_candidate: false,
     };
@@ -433,7 +853,7 @@ fn cpu_window_and_publication_are_independent() {
             cwd: None,
             output: None,
         },
-        Tracking::new(1, Vec::new()),
+        Tracking::new(1, None, Vec::new()),
         now,
     );
     assert!(!c.sample_cpu(now, idle, Some(10)));
@@ -457,6 +877,7 @@ fn capacity_prefers_live_calls_and_evicts_the_earliest_end() {
                 started_at: 1_000_000
             },
             Candidate {
+                agy: None,
                 rollout: None,
                 details: Details {
                     agent: AgentKind::Codex,
@@ -599,7 +1020,7 @@ fn codex_result_uses_stdout_unless_an_explicit_file_is_set() {
                 cwd: None,
                 output: explicit_text.map(|_| output.clone()),
             },
-            Tracking::new(1, Vec::new()),
+            Tracking::new(1, None, Vec::new()),
             now,
         );
         call.stdout = Some(OutputFile {
@@ -652,7 +1073,7 @@ fn tail_resets_appends_rotates_and_stops() {
             cwd: None,
             output: Some(log.clone()),
         },
-        Tracking::new(1, Vec::new()),
+        Tracking::new(1, None, Vec::new()),
         now,
     );
     observer.calls.push(call);
@@ -722,20 +1143,81 @@ fn tail_resets_appends_rotates_and_stops() {
 }
 
 #[test]
-fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
+fn redirected_pi_output_can_be_followed_but_never_authorizes_a_turn() {
     let daemon = Embedded::new();
     let home = daemon.home.path();
     let (mut db, _) = store::Store::open_at(home).unwrap();
     let rows = db.load().unwrap();
-    let runtime = Arc::new(daemon.runtime(Box::new(|_, _| {})));
     let mut state = State::new(
         db,
         rows,
-        runtime,
+        Arc::new(daemon.runtime(Box::new(|_, _| {}))),
         Arc::default(),
         home.into(),
         Arc::new(|_| {}),
     );
+    script(
+        home,
+        "pi",
+        r#"#!/bin/sh
+printf '%s\n' '{"reply":"one"}'
+printf '%s\n' 'usage limit' >&2
+printf '%s\n' "$$" > ready
+while [ -e keep ]; do /bin/sleep .02; done
+"#,
+    );
+    fs::write(home.join("keep"), b"").unwrap();
+    let root = Group::shell(
+        home,
+        "./pi --mode json -p fixture > events 2> warning & wait",
+    );
+    let pid = ready(home, "ready");
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    let scan = |state: &mut State| {
+        state
+            .subcalls
+            .scan(&roots, Instant::now(), model::now().unwrap());
+    };
+    scan(&mut state);
+    assert_eq!(state.subcalls.calls.len(), 1);
+    let call = &state.subcalls.calls[0];
+    assert_eq!(call.process.pid, pid);
+    assert_eq!(call.details.agent, AgentKind::Pi);
+    let id = call.id;
+    let path = home.join("events");
+    let inode = fs::metadata(&path).unwrap().ino();
+
+    // A separate file description can overwrite the same bytes without
+    // changing the observed process's descriptor position or the file size.
+    use std::os::unix::fs::FileExt;
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(b"two", b"{\"reply\":\"".len() as u64)
+        .unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{\"reply\":\"two\"}\n");
+    fs::remove_file(home.join("keep")).unwrap();
+    eventually(|| start_time(pid).unwrap().is_none());
+    scan(&mut state);
+    let rows = state.subcalls.snapshots(Instant::now());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].warning, SubcallWarning::Log("usage limit".into()));
+    state
+        .follow_subcall(Some((id, SubcallStream::Stdout)))
+        .unwrap();
+    assert!(matches!(state.follow_timeline(id, 1), Err(Error::NotFound)));
+    assert!(state.subcalls.timeline.is_none());
+    assert_eq!(state.subcalls.following.as_ref().unwrap().id, id);
+}
+
+fn ready_workspace(daemon: &Embedded, count: usize, events: Arc<Events>) -> State {
+    let home = daemon.home.path();
+    let (mut db, _) = store::Store::open_at(home).unwrap();
+    let rows = db.load().unwrap();
+    let runtime = Arc::new(daemon.runtime(Box::new(|_, _| {})));
+    let mut state = State::new(db, rows, runtime, Arc::default(), home.into(), events);
     let path = home.to_str().unwrap();
     let project = state
         .store
@@ -755,7 +1237,7 @@ fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
         .unwrap()
         .id;
     let now = model::now().unwrap();
-    for _ in 0..15 {
+    for _ in 0..count {
         let id = uuid();
         let row = state
             .store
@@ -774,6 +1256,321 @@ fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
             .unwrap();
         state.sessions.push(model::Session::new(id, row));
     }
+    state
+}
+
+#[test]
+fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
+    let daemon = Embedded::new();
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let captured = notices.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| {
+            if let Event::Notification(owner, note, Some(id)) = event {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push((owner, id, note.title.clone(), note.body.clone()));
+            }
+        }),
+    );
+    let owner = state.sessions[0].uuid;
+    state.sessions[0].core_id = Some(7);
+    state.sessions[0].row.title = Some("private title".into());
+    state.inventory.known = true;
+    let add = |state: &mut State, id: u64| {
+        state.subcalls.calls.push(Call::new(
+            id,
+            owner,
+            Fingerprint {
+                pid: -(id as i32),
+                started_at: 1,
+            },
+            Details {
+                agent: AgentKind::Codex,
+                model: Some("private model".into()),
+                effort: None,
+                cwd: Some("/private/path".into()),
+                output: None,
+            },
+            Tracking::new(0, None, Vec::new()),
+            Instant::now(),
+        ))
+    };
+    let dir = temp();
+    let warn = |state: &mut State, warning: SubcallWarning| {
+        let c = state.subcalls.calls.last_mut().unwrap();
+        if let SubcallWarning::Log(line) = &warning {
+            let path = dir.path().join(format!("{}.log", c.id));
+            fs::write(&path, format!("usage limit {line}\n")).unwrap();
+            let meta = path.metadata().unwrap();
+            c.stderr = Some(OutputFile {
+                path,
+                device: meta.dev(),
+                inode: meta.ino(),
+                len: meta.len(),
+            });
+        }
+        if matches!(warning, SubcallWarning::NoFinalOutput) {
+            c.details.output = Some(dir.path().join("missing"));
+        }
+        c.update_warning(
+            matches!(warning, SubcallWarning::WaitingStdin),
+            matches!(warning, SubcallWarning::NoFinalOutput),
+        );
+        state.notify_subcall_alerts();
+    };
+    add(&mut state, 1);
+    warn(&mut state, SubcallWarning::Log("secret prompt".into()));
+    state.command(1, Action::SetSubcallAlerts(true));
+    state.notify_subcall_alerts();
+    state.app_active = true;
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    state.app_active = false;
+    state.notify_subcall_alerts();
+    assert!(notices.lock().unwrap().is_empty());
+
+    add(&mut state, 2);
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    warn(&mut state, SubcallWarning::None);
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    warn(&mut state, SubcallWarning::Log("secret prompt".into()));
+    warn(&mut state, SubcallWarning::Log("secret result".into()));
+    add(&mut state, 3);
+    warn(&mut state, SubcallWarning::Log("private notes".into()));
+    assert_eq!(
+        &*notices.lock().unwrap(),
+        &[
+            (
+                owner,
+                2,
+                "子调用提醒".into(),
+                "codex · 可能在等待标准输入".into()
+            ),
+            (owner, 2, "子调用提醒".into(), "codex · 日志中有告警".into()),
+            (owner, 3, "子调用提醒".into(), "codex · 日志中有告警".into()),
+        ]
+    );
+    assert!(!state.sessions[0].row.unread);
+    state.sessions[0].replaying = true;
+    add(&mut state, 4);
+    warn(&mut state, SubcallWarning::Log("secret".into()));
+    state.sessions[0].replaying = false;
+    state.notify_subcall_alerts();
+    state.inventory.known = false;
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    state.inventory.known = true;
+    state.notify_subcall_alerts();
+    state.command(2, Action::SetSubcallAlerts(false));
+    warn(&mut state, SubcallWarning::NoFinalOutput);
+    assert_eq!(notices.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn automatic_details_require_a_sampled_file_not_a_declared_path() {
+    let tmp = temp();
+    let dir = tmp.path();
+    script(dir, "codex", FAKE);
+    fs::write(dir.join("keep"), b"").unwrap();
+    let group = Group::shell(
+        dir,
+        r#"
+        KEEP=keep READY=null.pid ./codex exec --ephemeral -o /dev/null task &
+        KEEP=keep READY=file.pid ./codex exec --ephemeral -o output task &
+        wait
+    "#,
+    );
+    let null = ready(dir, "null.pid");
+    let file = ready(dir, "file.pid");
+    let mut observer = Observer::default();
+    let roots = HashMap::from([(uuid(), Some(group.root()))]);
+    let now = Instant::now();
+    let wall = model::now().unwrap();
+    assert!(observer.scan(&roots, now, wall));
+    let rows = observer.snapshots(now);
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        // Keep paths for manual following, including not-yet-created targets.
+        assert!(row.result_path.is_some());
+        assert!(!row.timeline_candidate);
+        assert_eq!(row.automatic_log, None);
+    }
+
+    fs::write(dir.join("output"), b"").unwrap();
+    let later = now + SCAN_INTERVAL;
+    observer.scan(&roots, later, wall + 1000);
+    let rows = observer.snapshots(later);
+    let stream = |pid| rows.iter().find(|c| c.pid == pid).unwrap().automatic_log;
+    assert_eq!(stream(null), None);
+    assert_eq!(stream(file), Some(SubcallStream::Result));
+}
+
+#[test]
+fn alerts_evaluate_the_real_log_and_final_output_even_after_a_retry() {
+    let daemon = Embedded::new();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let sink = observed.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| {
+            if let Event::Notification(_, note, Some(id)) = event {
+                sink.lock().unwrap().push((id, note.body.clone()));
+            }
+        }),
+    );
+    let owner = state.sessions[0].uuid;
+    state.sessions[0].core_id = Some(1);
+    state.inventory.known = true;
+    state.command(1, Action::SetSubcallAlerts(true));
+    let tmp = temp();
+    let dir = tmp.path();
+    for (id, log, confirmed) in [(1, true, true), (2, false, true), (3, false, false)] {
+        let marker = dir.join("ready");
+        let group = Group::shell(
+            dir,
+            if log {
+                "exec 2>log; echo 'usage limit: secret' >&2; echo ok > ready; exec /bin/sleep 15"
+            } else {
+                "echo ok >ready; exec /bin/sleep 15"
+            },
+        );
+        eventually(|| marker.exists());
+        let now = Instant::now();
+        let mut call = Call::new(
+            id,
+            owner,
+            group.root(),
+            Details {
+                agent: AgentKind::Codex,
+                model: None,
+                effort: None,
+                cwd: None,
+                output: Some(dir.join("empty")),
+            },
+            Tracking::new(1000, None, Vec::new()),
+            now,
+        );
+        call.sample(now, 1000, Duration::from_secs(45), None);
+        assert_eq!(matches!(call.warning, SubcallWarning::Log(_)), log);
+        state.subcalls.calls.push(call);
+        state.app_active = true;
+        state.notify_subcall_alerts();
+        state.app_active = false;
+        fs::remove_file(marker).unwrap();
+        drop(group);
+        if !log {
+            state
+                .subcalls
+                .refresh(now, 1001, false, |_| Liveness::Unconfirmed);
+        }
+        state
+            .subcalls
+            .refresh(now + Duration::from_secs(31), 32_000, false, |_| {
+                if confirmed {
+                    Liveness::Ended
+                } else {
+                    Liveness::Unconfirmed
+                }
+            });
+        state.notify_subcall_alerts();
+        state.notify_subcall_alerts();
+        assert_eq!(
+            matches!(
+                state.subcalls.calls.last().unwrap().warning,
+                SubcallWarning::Log(_)
+            ),
+            log
+        );
+    }
+    assert_eq!(
+        &*observed.lock().unwrap(),
+        &[
+            (1, "codex · 已结束，没有最终输出".to_string()),
+            (2, "codex · 已结束，没有最终输出".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn recovered_call_reports_missing_output_only_on_confirmed_exit() {
+    let daemon = Embedded::new();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let sink = observed.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| {
+            if let Event::Notification(_, note, Some(id)) = event {
+                sink.lock().unwrap().push((id, note.body.clone()));
+            }
+        }),
+    );
+    state.app_active = false;
+    state.sessions[0].core_id = Some(1);
+    state.inventory.known = true;
+    state.command(1, Action::SetSubcallAlerts(true));
+
+    let tmp = temp();
+    let dir = tmp.path();
+    script(dir, "codex", FAKE);
+    fs::write(dir.join("keep"), b"").unwrap();
+    let root = Group::shell(
+        dir,
+        "KEEP=keep READY=started ./codex exec -o result task & wait",
+    );
+    let roots = HashMap::from([(state.sessions[0].uuid, Some(root.root()))]);
+    let pid = ready(dir, "started");
+    let now = Instant::now();
+    let wall = model::now().unwrap();
+    assert!(state.subcalls.scan(&roots, now, wall));
+    let id = state.subcalls.calls[0].id;
+    assert_eq!(state.subcalls.calls[0].process.pid, pid);
+    state
+        .subcalls
+        .refresh(now, wall, false, |_| Liveness::Unconfirmed);
+    let later = now + Duration::from_secs(31);
+    assert!(
+        state
+            .subcalls
+            .refresh(later, wall + 31000, true, |_| Liveness::Unconfirmed)
+    );
+    assert!(state.subcalls.calls[0].ended.is_some());
+    assert_ne!(
+        state.subcalls.calls[0].warning,
+        SubcallWarning::NoFinalOutput
+    );
+    state.notify_subcall_alerts();
+    assert!(observed.lock().unwrap().is_empty());
+
+    state.subcalls.scan(&roots, later, wall + 31000);
+    assert_eq!(state.subcalls.calls.len(), 1);
+    assert_eq!(state.subcalls.calls[0].id, id);
+    assert!(state.subcalls.calls[0].ended.is_none());
+    state.notify_subcall_alerts();
+    assert!(observed.lock().unwrap().is_empty());
+
+    fs::remove_file(dir.join("keep")).unwrap();
+    eventually(|| start_time(pid).unwrap().is_none());
+    state
+        .subcalls
+        .refresh(later + SCAN_INTERVAL, wall + 32000, false, |process| {
+            process.liveness(start_time(process.pid))
+        });
+    state.notify_subcall_alerts();
+    state.notify_subcall_alerts();
+    assert_eq!(
+        &*observed.lock().unwrap(),
+        &[(id, "codex · 已结束，没有最终输出".to_string())]
+    );
+}
+
+#[test]
+fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
+    let daemon = Embedded::new();
+    let mut state = ready_workspace(&daemon, 15, Arc::new(|_| {}));
     let start = Instant::now();
     state.subcalls.reconciled();
     state.tick_subcalls(start, None);
@@ -923,6 +1720,7 @@ fn uncertain_pids_retry_without_full_scans_and_end_at_last_confirmation() {
         started_at: 1_000_000,
     };
     let candidate = || Candidate {
+        agy: None,
         rollout: None,
         details: Details {
             agent: AgentKind::Codex,
@@ -1233,7 +2031,7 @@ until [ -e finish ]; do /bin/sleep .01; done
 }
 
 #[test]
-fn suppressed_inner_call_stays_hidden_after_launchd_adoption() {
+fn linked_inner_call_survives_launchd_adoption_without_a_duplicate() {
     let temp = temp();
     let dir = temp.path();
     native_codex(dir);
@@ -1288,28 +2086,50 @@ until [ -e release-inner ]; do /bin/sleep .025; done
     assert_eq!(observer.calls[0].process, inner_process);
 
     assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
-    assert_eq!(observer.calls.len(), 1);
-    assert_eq!(observer.calls[0].process.pid, outer);
-    assert_eq!(observer.calls[0].details.agent, AgentKind::Claude);
-    assert!(observer.suppressed.contains(&inner_process));
+    assert_eq!(observer.calls.len(), 2);
+    let parent = observer.calls[1].id;
+    let child = observer.calls[0].id;
+    assert_eq!(observer.calls[1].process.pid, outer);
+    assert_eq!(observer.calls[1].details.agent, AgentKind::Claude);
+    assert_eq!(observer.calls[0].parent_id, Some(parent));
 
     fs::write(dir.join("release-inner"), b"").unwrap();
     eventually(|| Process::read(inner).is_some_and(|p| p.parent == 1 && p.orphan_candidate));
-    // This orphan really does carry the marker and would be admitted again
-    // without its suppression record.
+    // A second discovery through the inherited marker must not duplicate it.
     assert!(matches!(
         args.read(inner, Source::Orphan(&HashSet::from([session]))),
         Ok(Some((owner, _))) if owner == session
     ));
     observer.scan(&roots, Instant::now(), model::now().unwrap());
-    assert_eq!(observer.calls.len(), 1);
-    assert_eq!(observer.calls[0].process.pid, outer);
+    assert_eq!(observer.calls.len(), 2);
+    assert_eq!(observer.calls[0].id, child);
+    assert_eq!(observer.calls[0].parent_id, Some(parent));
     assert!(observer.calls[0].ended.is_none());
     assert!(observer.overflow().is_empty());
-    assert!(observer.suppressed.contains(&inner_process));
+
+    // A fresh observer cannot reconstruct the missing edge from the marker.
+    let mut reconnected = Observer::default();
+    reconnected.scan(&roots, Instant::now(), model::now().unwrap());
+    assert_eq!(reconnected.calls.len(), 2);
+    assert!(reconnected.calls.iter().all(|c| c.parent_id.is_none()));
+    assert!(reconnected.calls.iter().any(|c| c.process == inner_process));
+
+    fs::write(dir.join("finish-outer"), b"").unwrap();
+    eventually(|| start_time(outer).unwrap().is_none());
+    let ended = Instant::now();
+    observer.scan(&roots, ended, model::now().unwrap());
+    let retained = observer.snapshots(ended);
+    assert_eq!(retained.len(), 2);
+    assert_eq!(retained[0].parent_id, Some(parent));
+    assert_ne!(retained[1].ended_at_ms, 0);
+    assert!(observer.prune(ended + observer.retention.ended));
+    let remaining = observer.snapshots(ended);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, child);
+    assert!(remaining[0].parent_id.is_none());
 
     fs::remove_file(dir.join("orphan.keep")).unwrap();
     eventually(|| start_time(inner).unwrap().is_none());
     observer.scan(&roots, Instant::now(), model::now().unwrap());
-    assert!(!observer.suppressed.contains(&inner_process));
+    assert!(observer.calls[0].ended.is_some());
 }

@@ -217,6 +217,92 @@ struct TerminalRenderTests {
     }.value
   }
 
+  @Test func fontChangesReplaceTheAtlasEvenAtTheSameDisplayScale() async throws {
+    try await Task.detached {
+      let runtime = try TerminalRuntime()
+      let renderer = try TerminalRenderer()
+      var prior: UInt64 = 0
+      for points in [14, 9, 18, 32, 14] {
+        let size = TerminalFontSize(points)
+        let fonts = TerminalFonts(scale: 2, size: size)
+        let grid = TerminalGrid(cols: 30, rows: 3)
+        let surface = fonts.metrics.surfaceSize(grid)
+        let id = try runtime.replay(
+          Data("A 字符 🌱 👩🏽‍💻\r\n\u{1B}[1;3mBold 中文\u{1B}[0m".utf8), grid: grid, metrics: fonts.metrics)
+        let image = try renderer.image(runtime: runtime.raw, id: id, grid: grid, fonts: fonts)
+        #expect(image.width == surface.x && image.height == surface.y)
+        #expect(renderer.generation > prior)
+        prior = renderer.generation
+        try renderer.configure(runtime: runtime.raw, fonts: fonts)
+        #expect(renderer.generation == prior)
+      }
+    }.value
+  }
+
+  @Test(.enabled(if: ProcessInfo.processInfo.environment["ANYONE_BENCH_ZOOM"] == "1"))
+  func zoomFootprintAfterRepeatedAtlasReplacement() async throws {
+    try await Task.detached {
+      let runtime = try TerminalRuntime()
+      let renderer = try TerminalRenderer()
+      let bytes = Data(String(repeating: "Latin · 中英混排 · café · 👩🏽‍💻 ☀️\r\n", count: 16).utf8)
+      func memory() throws -> (UInt64, Int) {
+        var usage = rusage_info_v4()
+        let status = withUnsafeMutablePointer(to: &usage) { pointer in
+          pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+            proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0)
+          }
+        }
+        try #require(status == 0)
+        return (usage.ri_phys_footprint, renderer.device.currentAllocatedSize)
+      }
+      func step(_ size: Int) throws {
+        try autoreleasepool {
+          let fonts = TerminalFonts(scale: 2, size: TerminalFontSize(size))
+          let grid = fonts.metrics.grid(pixelWidth: 1800, pixelHeight: 1050)
+          let id = try runtime.replay(bytes, grid: grid, metrics: fonts.metrics)
+          defer { _ = anyone_session_close(runtime.raw, id) }
+          _ = try renderer.image(runtime: runtime.raw, id: id, grid: grid, fonts: fonts)
+        }
+      }
+      let cycle = [9, 13, 18, 24, 32, 22, 17, 14]
+      for size in cycle { try step(size) }
+      let initial = try memory()
+      print("zoom warm, footprint \(initial.0), Metal \(initial.1) B")
+      var largest = initial.0
+      for i in 1...12 {
+        for size in cycle {
+          try step(size)
+          largest = max(largest, try memory().0)
+        }
+        if i.isMultiple(of: 4) {
+          let current = try memory()
+          print("zoom \(i * cycle.count), footprint \(current.0), Metal \(current.1) B")
+        }
+      }
+      try await Task.sleep(for: .milliseconds(250))
+      let final = try memory()
+      print("zoom settled, footprint \(final.0), Metal \(final.1) B, max sample \(largest) B")
+      #expect(final.1 <= initial.1 + 2 * 1024 * 1024)
+    }.value
+  }
+
+  @Test func offscreenFontSizeValidationIsIndependentOfScreenScale() throws {
+    let base = ["--render-fixture", "a", "--cols", "40", "--rows", "10", "--out", "b"]
+    for args in [["--font-size", "19", "--scale", "1"], ["--scale", "1", "--font-size", "19"]] {
+      guard case .fixture(let spec) = try LaunchOptions(base + args).mode else {
+        Issue.record("fixture expected")
+        return
+      }
+      #expect(spec.fontSize.points == 19 && spec.scale == 1)
+    }
+    for args in [
+      ["--font-size", "0"], ["--font-size", "33"], ["--font-size", "12.5"],
+      ["--scale", "1", "--scale", "1"], ["--font-size", "9", "--font-size", "11"],
+    ] {
+      #expect(throws: LaunchOptions.InvalidArguments.self) { try LaunchOptions(base + args) }
+    }
+  }
+
   @Test func glyphAtlasDistinguishesTextAndEmojiPresentation() async throws {
     try await Task.detached {
       let device = try #require(MTLCreateSystemDefaultDevice())

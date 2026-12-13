@@ -43,9 +43,11 @@ struct WorkspaceQuotaContent: Equatable {
   }
 
   let accounts: [Account]
+  let showsRemaining: Bool
   let nextExpiration: Date?
 
   init(session: WorkspaceSnapshot.Session?, quotas: [WorkspaceSnapshot.Quota], now: Date) {
+    showsRemaining = session == nil
     var accounts: [Account] = []
     for agent in ["codex", "agy", "claude"] {
       let selected = session?.agentKind == agent ? session?.usage.quotaAccountID ?? 0 : 0
@@ -84,7 +86,8 @@ struct WorkspaceQuotaView: View {
         Image(systemName: "gauge.with.dots.needle.67percent").accessibilityHidden(true)
         Text("订阅额度").font(.system(size: 14, weight: .semibold))
         Spacer()
-        Text("已用比例").font(.system(size: 11)).foregroundStyle(.secondary)
+        Text(content.showsRemaining ? "剩余比例" : "已用比例").font(.system(size: 11)).foregroundStyle(
+          .secondary)
       }
       .accessibilityAddTraits(.isHeader)
       ViewThatFits(in: .vertical) {
@@ -165,20 +168,25 @@ struct WorkspaceQuotaView: View {
     let reset =
       limit.percent == nil
       ? "等待更新" : limit.resetsAt.map { Self.stamp($0) + " 重置" } ?? "未提供重置时间"
+    let percent = content.showsRemaining ? limit.remaining : limit.percent
+    let text = content.showsRemaining ? limit.remainingText : limit.percentText
+    let spoken =
+      content.showsRemaining && percent != nil
+      ? limit.window.spoken + "剩余 " + text : limit.accessibilityLabel(showCountdown: false)
     let updated = Self.stamp(limit.observedAt) + " 更新"
     return HStack(spacing: 12) {
       VStack(spacing: 5) {
         HStack {
           Text(limit.window.spoken)
           Spacer()
-          Text(limit.percentText).font(.system(size: 13, weight: .semibold).monospacedDigit())
+          Text(text).font(.system(size: 13, weight: .semibold).monospacedDigit())
             .foregroundStyle(color)
         }
         Capsule().fill(.white.opacity(0.11)).frame(height: 4)
           .overlay(alignment: .leading) {
             GeometryReader { geometry in
               Capsule().fill(color)
-                .frame(width: geometry.size.width * CGFloat(limit.percent ?? 0) / 100)
+                .frame(width: geometry.size.width * CGFloat(percent ?? 0) / 100)
             }
           }
       }
@@ -191,7 +199,7 @@ struct WorkspaceQuotaView: View {
     }
     .font(.system(size: 11, weight: .medium))
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel("\(limit.accessibilityLabel(showCountdown: false))，\(reset)，\(updated)")
+    .accessibilityLabel("\(spoken)，\(reset)，\(updated)")
   }
 
   private static func stamp(_ date: Date) -> String {

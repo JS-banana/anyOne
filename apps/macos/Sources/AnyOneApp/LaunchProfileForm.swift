@@ -82,7 +82,7 @@ struct LaunchProfileForm: Equatable, Sendable {
     let kindError: String?
   }
 
-  func validate(kind: String) -> Validation? {
+  func validate(kind: String, pick: (model: String, effort: String)? = nil) -> Validation? {
     var result: Validation?
     withUnsafeMutablePointer(to: &result) { context in
       withTerminalText(kind) { kind in
@@ -92,12 +92,20 @@ struct LaunchProfileForm: Equatable, Sendable {
               withTerminalText(extraArgs) { args in
                 withTerminalText(extraEnv) { env in
                   withTerminalText(optionAsAlt) { alt in
-                    _ = anyone_profile_validate(
-                      kind,
-                      AnyoneProfileForm(
-                        name: name, model: model, effort: effort,
-                        extra_args: args, extra_env: env, option_as_alt: alt),
-                      receiveProfileValidation, context)
+                    let form = AnyoneProfileForm(
+                      name: name, model: model, effort: effort,
+                      extra_args: args, extra_env: env, option_as_alt: alt)
+                    if let pick {
+                      withTerminalText(pick.model) { chosenModel in
+                        withTerminalText(pick.effort) { chosenEffort in
+                          _ = anyone_profile_validate_pick(
+                            kind, form, chosenModel, chosenEffort, receiveProfileValidation, context
+                          )
+                        }
+                      }
+                    } else {
+                      _ = anyone_profile_validate(kind, form, receiveProfileValidation, context)
+                    }
                   }
                 }
               }
