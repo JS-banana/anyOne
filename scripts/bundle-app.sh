@@ -37,6 +37,14 @@ iconutil -c icns -o "$iconset/anyOne.icns" "$iconset/anyOne.iconset"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$daemon/Contents/MacOS"
 cp "$package/Info.plist" "$app/Contents/Info.plist"
+# Include the source revision when building from a checkout. Source archives
+# still use the version from Info.plist. The app never runs git for this.
+if [ -e "$root/.git" ] &&
+  revision=$(git --no-optional-locks -C "$root" rev-parse --verify --short=10 HEAD 2>/dev/null) &&
+  changes=$(git --no-optional-locks -C "$root" status --porcelain --untracked-files=normal 2>/dev/null); then
+  if [ -n "$changes" ]; then revision="$revision · 本地改动"; fi
+  plutil -insert AnyOneSourceRevision -string "$revision" "$app/Contents/Info.plist"
+fi
 cp "$package/AnyOned-Info.plist" "$daemon/Contents/Info.plist"
 cp -R "$resources" "$app/Contents/Resources/"
 cp "$iconset/anyOne.icns" "$app/Contents/Resources/anyOne.icns"
