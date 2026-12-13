@@ -130,15 +130,12 @@ enum WorkspacePresentation {
   }
 
   static func title(_ session: WorkspaceSnapshot.Session) -> String {
-    if let title = session.title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      return title
-    }
-    if let agent = session.shellAgent { return AgentAppearance.name(agent.kind) }
-    let name = AgentAppearance.name(session.agentKind)
-    guard session.agentKind != "shell" else { return name }
-    let time = Calendar.current.dateComponents([.hour, .minute], from: session.createdAt)
-    guard let hour = time.hour, let minute = time.minute else { return name }
-    return name + String(format: " · %02d:%02d", hour, minute)
+    title(session.title, agent: session.displayedAgent)
+  }
+
+  static func title(_ title: String?, agent: String) -> String {
+    if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return title }
+    return AgentAppearance.name(agent)
   }
 
   static func relativeTime(since date: Date, now: Date) -> String {

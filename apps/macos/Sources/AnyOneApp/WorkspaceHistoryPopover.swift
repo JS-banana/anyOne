@@ -15,8 +15,7 @@ struct WorkspaceHistoryRow: Equatable, Sendable, Identifiable {
   let startsNewConversation: Bool
 
   var displayTitle: String {
-    if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return title }
-    return AgentAppearance.name(agent)
+    WorkspacePresentation.title(title, agent: agent)
   }
 
   var reopenHint: String? {
@@ -254,6 +253,9 @@ private struct WorkspaceHistoryView: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(SidebarRowStyle(radius: 6))
+    .help(
+      "\(item.displayTitle)\n关闭于 \(item.archivedAt.formatted(date: .abbreviated, time: .standard))"
+    )
     .simultaneousGesture(TapGesture(count: 2).onEnded { state.open(item.id) })
     .accessibilityAddTraits(selected ? .isSelected : [])
     .accessibilityAction(named: "重新打开") { state.open(item.id) }

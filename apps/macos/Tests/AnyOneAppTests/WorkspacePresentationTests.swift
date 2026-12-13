@@ -178,8 +178,8 @@ struct WorkspacePresentationTests {
 
   @Test func absentTitlesUseAgentAndTerminalDefaults() {
     let untitled = session()
-    #expect(WorkspacePresentation.title(untitled).hasPrefix("Claude · "))
-    #expect(WorkspacePresentation.title(session(kind: "codex")).hasPrefix("Codex · "))
+    #expect(WorkspacePresentation.title(untitled) == "Claude")
+    #expect(WorkspacePresentation.title(session(kind: "codex")) == "Codex")
     #expect(WorkspacePresentation.title(session(kind: "shell", title: "")) == "终端")
     #expect(
       WorkspacePresentation.title(session(title: "   ")) == WorkspacePresentation.title(untitled))
