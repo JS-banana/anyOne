@@ -370,6 +370,7 @@ impl Session {
         }
         if let Some(title) = effects.title {
             s.title = title;
+            s.title_updated = true;
         }
         s.bells = s.bells.saturating_add(effects.bells);
         if output {
@@ -605,6 +606,7 @@ impl Session {
         self.summary.bells = 0;
         self.summary.status_changes.clear();
         self.summary.live_reports.clear();
+        self.summary.title_updated = false;
         self.summary.replay_saw_idle = false;
         self.summary.clipboard = None;
         self.summary.notifications.clear();

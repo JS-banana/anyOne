@@ -31,6 +31,10 @@ int main(int argc, char** argv) {
     setvbuf(stdout,NULL,_IONBF,0);
     const char *app=strstr(argv[0],"claude")?"claude-code":"codex";
     if(argc>1 && !strcmp(argv[1],"wrong")) app="claude-code";
+    if (argc>1 && !strcmp(argv[1],"early")) {
+        printf("\033]2;early tool title\007");
+        usleep(600000);
+    }
     if (argc==4 && !strcmp(argv[3],"quiet"))
         printf("\033]2;replaced\007");
     else printf("\033]7501;state=working:app=%s\007",app);
@@ -43,6 +47,12 @@ int main(int argc, char** argv) {
     while (fgets(input,sizeof(input),stdin)) {
         switch (input[0]) {
         case 'q': return 0;
+        case 't':
+            printf("\033]2;temporary title\007\033]7501;state=done:app=%s\007",app);
+            break;
+        case 'c':
+            printf("\033]7501;state=clear\007");
+            return 0;
         case 'm':
             printf("\033]7501;state=working:app=pi\007\033]7501;state=working:app=codex\007"
                    "\033]7501;state=done:app=pi\007\033]7501;state=clear\007");
@@ -168,6 +178,68 @@ fn foreground_reports_drive_only_a_temporary_identity_and_its_own_calls() {
             .queued
             .iter()
             .any(|e| matches!(e, Seen::Notification(..)))
+    );
+    let close = client.workspace.close_session(owner).unwrap();
+    client.result(close).unwrap();
+}
+
+#[test]
+fn an_agent_title_does_not_replace_the_shell_prompt_on_return() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let (mut client, owner, id) = launch(&f);
+    let io = client.workspace.runtime();
+    let send = |line: &[u8]| io.write(id, line).unwrap();
+    send(b"printf '\\033]2;before\\007'\n");
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.title.as_deref() == Some("before")));
+
+    // Accept a title before or after the status that identifies the
+    // foreground job. Returning to zsh works with or without a clear.
+    for (start, finish) in [("codex\n", "c\n"), ("codex early\n", "q\n")] {
+        send(start.as_bytes());
+        client.snapshot(|s| session(s, owner).is_some_and(|r| r.shell_agent == Some("codex")));
+        send(b"t\n");
+        client.snapshot(|s| {
+            session(s, owner).is_some_and(|r| r.shell_status == Some(Lifecycle::Ready))
+        });
+        client.queued.clear();
+        send(finish.as_bytes());
+        let returned = client
+            .snapshot(|s| session(s, owner).is_some_and(|r| r.shell_agent.is_none()))
+            .0;
+        assert_eq!(
+            session(&returned, owner).unwrap().title.as_deref(),
+            Some("before")
+        );
+    }
+
+    // Bells still carry the most recent title in the summary.
+    client.queued.clear();
+    send(b"printf '\\007'\n");
+    client.wait(|e| matches!(e, Seen::ProgramReport {id: core, ..} if *core==id));
+    let request = client.workspace.set_app_active(true).unwrap();
+    client.result(request).unwrap();
+    let refreshed = client.snapshot(|s| s.app_active).0;
+    assert_eq!(
+        session(&refreshed, owner).unwrap().title.as_deref(),
+        Some("before")
+    );
+    send(b"printf '\\033]2;after\\007'\n");
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.title.as_deref() == Some("after")));
+    let request = client
+        .workspace
+        .rename_session(owner, "Manual".into())
+        .unwrap();
+    client.result(request).unwrap();
+    client.queued.clear();
+    send(b"printf '\\033]2;ignored\\007'\n");
+    client.wait(|e| matches!(e, Seen::ProgramReport {id: core, ..} if *core==id));
+    let request = client.workspace.set_app_active(false).unwrap();
+    client.result(request).unwrap();
+    let renamed = client.snapshot(|s| !s.app_active).0;
+    assert_eq!(
+        session(&renamed, owner).unwrap().title.as_deref(),
+        Some("Manual")
     );
     let close = client.workspace.close_session(owner).unwrap();
     client.result(close).unwrap();

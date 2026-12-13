@@ -501,7 +501,15 @@ impl State {
             }
             self.attach_interrupted(id);
         } else {
-            self.update_terminal_title(index, &summary.title);
+            // OSC titles from a verified foreground tool must not be
+            // re-applied to the shell when a later status clears its identity.
+            let session = &self.sessions[index];
+            if session.row.agent_kind != "shell"
+                || (session.foreground_agent().is_none()
+                    && (summary.title_updated || summary.replay_baseline))
+            {
+                self.update_terminal_title(index, &summary.title);
+            }
             if let Err(error) = self.apply_statuses(index, summary) {
                 self.warn(error);
             }

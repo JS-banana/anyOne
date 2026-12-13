@@ -5,7 +5,7 @@ use crate::{
     agents::AgentKind,
     observe::{
         foreground::{self, Actor},
-        processes::Fingerprint,
+        processes::{Fingerprint, Image},
     },
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,6 +18,8 @@ pub(super) struct Shell {
     binding: Option<u64>,
     active: Option<Foreground>,
     retired: Option<(Fingerprint, Instant)>,
+    // A CLI may set OSC 2 before it sends its first status report.
+    provisional_title: Option<(Image, Option<String>)>,
     launch: Option<(Instant, usize)>,
 }
 
@@ -197,36 +199,45 @@ impl State {
         if summary.live_reports.is_empty()
             && summary.status_changes.is_empty()
             && summary.notifications.is_empty()
+            && !summary.title_updated
         {
             return;
         }
-        let observed = if summary
+        let reporting = summary
             .live_reports
             .iter()
-            .any(|(report, _)| reported_agent(report).is_some())
-        {
-            foreground::identify(root).and_then(|actor| {
-                let (status, at) = summary
-                    .live_reports
-                    .iter()
-                    .find(|(status, _)| reported_agent(status) == Some(actor.agent))?;
-                // exec preserves PID and birth time. A report already in the
-                // mailbox cannot be attributed to the replacement image.
-                if s.shell.active.as_ref().is_some_and(|old| {
-                    old.actor.image.process == actor.image.process && old.actor.image != actor.image
-                }) || s
-                    .shell
-                    .retired
-                    .is_some_and(|(old, end)| old == actor.image.process && *at <= end)
-                {
-                    return None;
-                }
-                Foreground::from_report(actor, status, *at, report_time(*at)?)
-            })
+            .any(|(report, _)| reported_agent(report).is_some());
+        let new_title = summary.title_updated && s.shell.active.is_none() && s.row.title.is_none();
+        let candidate = if reporting || new_title {
+            foreground::identify(root)
         } else {
             None
         };
+        let image = candidate.as_ref().map(|actor| actor.image);
+        let observed = candidate.and_then(|actor| {
+            let (status, at) = summary
+                .live_reports
+                .iter()
+                .find(|(status, _)| reported_agent(status) == Some(actor.agent))?;
+            // exec preserves PID and birth time. A report already in the
+            // mailbox cannot be attributed to the replacement image.
+            if s.shell.active.as_ref().is_some_and(|old| {
+                old.actor.image.process == actor.image.process && old.actor.image != actor.image
+            }) || s
+                .shell
+                .retired
+                .is_some_and(|(old, end)| old == actor.image.process && *at <= end)
+            {
+                return None;
+            }
+            Foreground::from_report(actor, status, *at, report_time(*at)?)
+        });
         let changed = if let Some(observed) = observed {
+            if let Some((image, prior)) = s.shell.provisional_title.take()
+                && image == observed.actor.image
+            {
+                s.terminal_title = prior;
+            }
             let changed = s
                 .shell
                 .active
@@ -237,6 +248,11 @@ impl State {
             s.shell.launch = None;
             changed
         } else {
+            // A title alone cannot activate an Agent. Keep the previous
+            // prompt once per image in case its first report arrives later.
+            if new_title && s.shell.provisional_title.as_ref().map(|p| p.0) != image {
+                s.shell.provisional_title = image.map(|image| (image, s.terminal_title.clone()));
+            }
             // A mismatched app or senderless clear is not permission to
             // overwrite the current foreground job.
             s.shell.recheck(root, now)

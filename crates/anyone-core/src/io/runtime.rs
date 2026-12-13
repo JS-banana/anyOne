@@ -126,6 +126,8 @@ pub struct Summary {
     pub(crate) live_reports: Vec<(ProgramStatus, Instant)>,
     pub(crate) notifications: Vec<TerminalNotification>,
     pub title: String,
+    // A status or bell can repeat the cached title without a new OSC title.
+    pub(crate) title_updated: bool,
     pub bells: u32,
     pub clipboard: Option<String>,
     pub exit: Option<Exit>,
