@@ -21,6 +21,7 @@ fi
 #include <stdio.h>
 #include <string.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <stdlib.h>
 int main(int argc, char** argv) {
@@ -65,6 +66,21 @@ int main(int argc, char** argv) {
         case 'p': printf("\033]7501;state=blocked:kind=permission:app=%s\007",app);break;
         case 'd': printf("\033]7501;state=done:app=%s\007",app);break;
         case 'w': printf("\033]7501;state=working:app=%s\007",app);break;
+        case 'f': {
+            // Keep the fork visible through a foreground check before
+            // it becomes an identifiable one-shot command.
+            pid_t child = fork();
+            if (child < 0) return 4;
+            if (!child) {
+                usleep(950000);
+                if (!freopen("result","w",stdout)) _exit(5);
+                execlp("codex","codex","exec","child",(char*)0);
+                _exit(6);
+            }
+            printf("\033]7501;state=working:app=%s\007",app);
+            waitpid(child, NULL, 0);
+            break;
+        }
         case 'a': system("codex exec child > result");break;
         }
     }
@@ -179,6 +195,49 @@ fn foreground_reports_drive_only_a_temporary_identity_and_its_own_calls() {
             .iter()
             .any(|e| matches!(e, Seen::Notification(..)))
     );
+    let close = client.workspace.close_session(owner).unwrap();
+    client.result(close).unwrap();
+}
+
+#[test]
+fn shell_observes_a_child_that_execs_after_a_foreground_group_change() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let (mut client, owner, id) = launch(&f);
+    let io = client.workspace.runtime();
+    io.write(id, b"codex\n").unwrap();
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.shell_agent == Some("codex")));
+    io.write(id, b"p\n").unwrap();
+    client.snapshot(|s| {
+        session(s, owner).is_some_and(|r| {
+            r.shell_status == Some(Lifecycle::WaitingInput(WaitingKind::Permission))
+        })
+    });
+    io.write(id, b"f\n").unwrap();
+    let snapshot = client
+        .snapshot(|s| {
+            s.subcalls
+                .iter()
+                .any(|c| c.session == owner && c.ended_at_ms == 0)
+        })
+        .0;
+    assert_eq!(snapshot.subcalls.len(), 1);
+    assert_eq!(
+        snapshot.subcalls[0].agent_kind,
+        crate::agents::AgentKind::Codex
+    );
+    // New evidence can identify the foreground again. Discovery alone
+    // must not replay the old permission request.
+    assert_ne!(
+        session(&snapshot, owner).unwrap().shell_status,
+        Some(Lifecycle::WaitingInput(WaitingKind::Permission))
+    );
+    io.write(id, b"d\n").unwrap();
+    client.snapshot(|s| {
+        session(s, owner).is_some_and(|r| {
+            r.shell_agent == Some("codex") && r.shell_status == Some(Lifecycle::Ready)
+        })
+    });
     let close = client.workspace.close_session(owner).unwrap();
     client.result(close).unwrap();
 }

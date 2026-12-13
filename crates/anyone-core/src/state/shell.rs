@@ -135,6 +135,12 @@ impl Shell {
             return false;
         };
         if !active.actor.current(root) {
+            // A fork can change group membership before exec makes the
+            // child discoverable. Drop the unverified label immediately,
+            // but give the same live image the usual bounded launch scans.
+            if active.actor.image.is_current() {
+                self.launch = Some((now, 0));
+            }
             self.retired = Some((active.actor.image.process, now));
             self.active = None;
             return true;
