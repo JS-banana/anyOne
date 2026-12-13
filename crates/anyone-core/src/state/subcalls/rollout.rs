@@ -358,7 +358,7 @@ impl Observer {
         wall_ms: i64,
         owned: &HashSet<Uuid>,
         round: &mut transcripts::ReadRound,
-    ) -> bool {
+    ) {
         let mut attempts = 4;
         let n = self.calls.len();
         for _ in 0..n {
@@ -377,9 +377,7 @@ impl Observer {
             }
         }
 
-        self.probe_pi(now, wall_ms, round);
         self.reject_conflicts(owned);
-        self.reject_shared_outputs(owned)
     }
 
     fn reject_conflicts(&mut self, owned: &HashSet<Uuid>) {

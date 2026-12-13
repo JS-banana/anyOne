@@ -356,7 +356,6 @@ impl InvocationArgs {
         Ok(Some((
             uuid,
             Candidate {
-                pi_json: descendant && parsed.pi_json,
                 rollout,
                 details: Details {
                     agent: parsed.agent,
@@ -377,7 +376,6 @@ pub(crate) struct RolloutHint {
 }
 
 pub(crate) struct Candidate {
-    pub pi_json: bool,
     pub rollout: Option<RolloutHint>,
     pub details: Details,
     // Reuse the fd 1 observation made during rewritten-title discovery.
@@ -474,27 +472,6 @@ fn regular_output(vnode: &libc::vnode_info_path) -> Option<OutputFile> {
     })
 }
 
-// XNU bsd/sys/fcntl.h and sys/proc_info.h. These are kernel f_flags.
-const FWRITE: u32 = 0x0000_0002;
-const FWASWRITTEN: u32 = 0x0001_0000;
-
-/// A private, non-appending stdout entry at the end of the named regular file.
-/// Merely inheriting an already populated file isn't evidence of a write.
-pub(crate) fn pi_stdout(process: Fingerprint, expected: &OutputFile) -> Option<OutputFile> {
-    const PROC_FP_SHARED: u32 = 1;
-    let entry = vnode_entry(process.pid, 1).ok()??;
-    let file = regular_output(&entry.info)?;
-    (entry.open_flags & (FWRITE | libc::O_APPEND as u32) == FWRITE
-        && (entry.open_flags & FWASWRITTEN != 0) == (file.len > 0)
-        && entry.status & PROC_FP_SHARED == 0
-        && file.device == expected.device
-        && file.inode == expected.inode
-        && file.path == expected.path
-        && u64::try_from(entry.offset).ok() == Some(file.len)
-        && process.is_current())
-    .then_some(file)
-}
-
 /// Use the kernel's vnode identity, not a second lookup of the path.
 // Darwin sys/fcntl.h: fi_openflags contains kernel f_flags, not O_ACCMODE.
 pub(crate) fn writable_rollouts(
@@ -505,6 +482,8 @@ pub(crate) fn writable_rollouts(
     // XNU bsd/sys/fcntl.h: the kernel sets FWASWRITTEN on a file
     // description after a write. Codex also reads on this append fd and
     // seeks to the old EOF before its first write on resume.
+    const FWRITE: u32 = 0x0000_0002;
+    const FWASWRITTEN: u32 = 0x0001_0000;
     const APPENDER: u32 = FWRITE | libc::O_APPEND as u32 | FWASWRITTEN;
     collect_vnodes(pid, Some(deadline), |fd, entry| {
         if fd < 3 || entry.open_flags & APPENDER != APPENDER {

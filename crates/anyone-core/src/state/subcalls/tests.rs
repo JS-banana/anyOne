@@ -319,7 +319,6 @@ fn pid_reuse_or_a_different_owner_cannot_supply_the_missing_parent() {
     let mut observer = Observer::default();
     let mut add = |session, process, ancestors| {
         let candidate = Candidate {
-            pi_json: false,
             rollout: None,
             stdout: None,
             details: Details {
@@ -877,7 +876,6 @@ fn capacity_prefers_live_calls_and_evicts_the_earliest_end() {
                 started_at: 1_000_000
             },
             Candidate {
-                pi_json: false,
                 rollout: None,
                 details: Details {
                     agent: AgentKind::Codex,
@@ -1344,7 +1342,6 @@ fn uncertain_pids_retry_without_full_scans_and_end_at_last_confirmation() {
         started_at: 1_000_000,
     };
     let candidate = || Candidate {
-        pi_json: false,
         rollout: None,
         details: Details {
             agent: AgentKind::Codex,

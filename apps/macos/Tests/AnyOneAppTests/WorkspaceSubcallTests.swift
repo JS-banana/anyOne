@@ -127,7 +127,6 @@ struct WorkspaceSubcallTests {
     #expect(snapshot.subcallsBySession[second]?.first?.resultPath == nil)
     #expect(snapshot.subcallsBySession[first]?.first?.parentID == nil)
     #expect(snapshot.subcallsBySession[first]?.last?.parentID == 11)
-    #expect(snapshot.subcallsBySession[second]?.first?.eventLog == true)
   }
 
   private func summary(_ calls: [WorkspaceSnapshot.Subcall], extra: Int = 0) -> String? {
@@ -163,13 +162,12 @@ struct WorkspaceSubcallTests {
       started_at_ms: 123_500, ended_at_ms: 0, cpu_ns: 715_000_000,
       stdin_kind: AnyoneSubcallStdinPipeOpen.rawValue,
       stdout_path: cwd, stderr_path: warning, result_path: model,
-      warning: AnyoneSubcallWarningLog.rawValue, warning_line: warning, event_log: false)
+      warning: AnyoneSubcallWarningLog.rawValue, warning_line: warning)
     var ended = call
     ended.id = 12
     ended.session = secondSession.uuid
     ended.ended_at_ms = 125_000
     ended.result_path = AnyoneText()
-    ended.event_log = true
     var third = call
     third.id = 13
     third.parent_id = 11

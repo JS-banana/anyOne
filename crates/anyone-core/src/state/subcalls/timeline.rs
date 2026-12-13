@@ -19,9 +19,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod pi;
-pub(super) use pi::PiLog;
-
 const MAX_ITEMS: usize = 200;
 const MAX_TEXT: usize = 8192;
 const MAX_TOTAL: usize = 128 * 1024;
@@ -355,40 +352,24 @@ impl Reader {
             self.content.tokens,
         );
         self.due = None;
-        let status = if let Some(output) = call.pi_log.as_deref() {
-            match output.read(round) {
-                Ok(content) => {
-                    self.content = content;
-                    Complete
-                }
-                Err(Waiting) if self.final_reads < 2 => {
-                    self.final_reads += 1;
-                    self.due = Some(now + Duration::from_millis(250));
-                    Waiting
-                }
-                Err(Waiting) => Unavailable,
-                Err(status) => status,
+        let status = match &call.rollout {
+            Link::Bound(turn) => self.read(
+                turn,
+                call.details
+                    .cwd
+                    .as_deref()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default(),
+                call.ended.is_some(),
+                now,
+                round,
+            ),
+            Link::Seeking(_) if call.ended.is_none() => {
+                self.due = Some(now + SCAN_INTERVAL);
+                Waiting
             }
-        } else {
-            match &call.rollout {
-                Link::Bound(turn) => self.read(
-                    turn,
-                    call.details
-                        .cwd
-                        .as_deref()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default(),
-                    call.ended.is_some(),
-                    now,
-                    round,
-                ),
-                Link::Seeking(_) if call.ended.is_none() => {
-                    self.due = Some(now + SCAN_INTERVAL);
-                    Waiting
-                }
-                Link::Conflict(_) => Conflict,
-                Link::Unavailable | Link::Seeking(_) => Unavailable,
-            }
+            Link::Conflict(_) => Conflict,
+            Link::Unavailable | Link::Seeking(_) => Unavailable,
         };
         if matches!(status, Conflict | Replaced | Unavailable) {
             self.content = Content::default();
@@ -419,34 +400,23 @@ impl Observer {
         now: Instant,
         events: &Events,
         round: &mut transcripts::ReadRound,
-    ) -> bool {
+    ) {
         let Some(reader) = &mut self.timeline else {
-            return false;
+            return;
         };
-        let Some(call) = self.calls.iter_mut().find(|call| call.id == reader.id) else {
+        let Some(call) = self.calls.iter().find(|call| call.id == reader.id) else {
             self.timeline = None;
-            return false;
+            return;
         };
         if reader.due.is_some_and(|t| t <= now)
             || matches!(call.rollout, Link::Conflict(_))
                 && reader.last_status != Some(TimelineStatus::Conflict)
         {
-            if round.full()
-                && (matches!(call.rollout, Link::Bound(_))
-                    || call.pi_log.as_deref().is_some_and(PiLog::available))
-            {
+            if round.full() && matches!(call.rollout, Link::Bound(_)) {
                 reader.due = Some(Instant::now() + Duration::from_millis(10));
-                return false;
+                return;
             }
             reader.tick(call, now, events, round);
-            if matches!(
-                reader.last_status,
-                Some(TimelineStatus::Replaced | TimelineStatus::Unavailable)
-            ) && let Some(log) = &mut call.pi_log
-            {
-                return log.revoke();
-            }
         }
-        false
     }
 }

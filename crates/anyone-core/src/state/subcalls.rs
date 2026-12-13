@@ -48,7 +48,6 @@ pub struct SubcallSnapshot {
     pub stderr_path: Option<String>,
     pub result_path: Option<String>,
     pub warning: SubcallWarning,
-    pub event_log: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -103,7 +102,6 @@ struct Call {
     details: Details,
     tracking: Tracking,
     rollout: rollout::Link,
-    pi_log: Option<Box<timeline::PiLog>>,
     ended: Option<(Instant, i64)>,
     stdin: StdinKind,
     stdout: Option<OutputFile>,
@@ -134,7 +132,6 @@ impl Call {
             details,
             tracking,
             rollout: rollout::Link::default(),
-            pi_log: None,
             ended: None,
             stdin: StdinKind::default(),
             stdout: None,
@@ -255,14 +252,6 @@ impl Call {
 
     fn finish(&mut self, now: Instant, wall_ms: i64) {
         self.ended = Some((now, wall_ms));
-        if let Some(log) = &mut self.pi_log {
-            log.finish(
-                self.stdout.as_ref(),
-                self.process,
-                self.tracking.confirmed(),
-                wall_ms,
-            );
-        }
         self.update_warning(false, true);
         self.cpu_window = VecDeque::new();
         self.logs = WarningLogs::default();
@@ -368,16 +357,6 @@ impl Call {
             })
     }
 
-    // End times are sampled upper bounds. A new invocation is definitely
-    // sequential only if it starts after this bound.
-    fn observed_span(&self) -> (u64, i64, i64) {
-        (
-            self.id,
-            self.process.started_at / 1000,
-            self.ended.map_or(i64::MAX, |(_, wall)| wall),
-        )
-    }
-
     fn snapshot(&mut self, now: Instant) -> SubcallSnapshot {
         if now.duration_since(self.published_cpu.0) >= CPU_REFRESH {
             self.published_cpu = (now, self.cpu);
@@ -406,10 +385,6 @@ impl Call {
             stderr_path: path(SubcallStream::Stderr),
             result_path: path(SubcallStream::Result),
             warning: self.warning.clone(),
-            event_log: self
-                .pi_log
-                .as_deref()
-                .is_some_and(timeline::PiLog::available),
         }
     }
 }
@@ -801,7 +776,6 @@ impl Observer {
         }
         self.next_id += 1;
         let Candidate {
-            pi_json,
             details,
             stdout,
             rollout,
@@ -828,24 +802,8 @@ impl Observer {
         }) {
             call.observe_parent(Some(parent), None);
         }
-        call.sample(now, wall_ms, self.retention.idle, stdout);
-        if pi_json
-            && call.details.agent == AgentKind::Pi
-            && self
-                .calls
-                .iter()
-                .filter(|c| {
-                    c.pi_log
-                        .as_ref()
-                        .is_some_and(|log| log.deadline().is_some())
-                })
-                .count()
-                < 4
-            && let Some(file) = call.stdout.as_ref()
-        {
-            call.pi_log = timeline::PiLog::start(process, file, now).map(Box::new);
-        }
         call.rollout = rollout::Link::new(rollout, now);
+        call.sample(now, wall_ms, self.retention.idle, stdout);
         call.published_cpu.1 = call.cpu;
         self.calls.push(call);
         true
@@ -900,17 +858,11 @@ impl Observer {
             .or_else(|| self.timeline.as_ref()?.due)
     }
 
-    fn tick_details(
-        &mut self,
-        now: Instant,
-        events: &Events,
-        round: &mut transcripts::ReadRound,
-    ) -> bool {
-        if self.detail_hidden {
-            return false;
+    fn tick_details(&mut self, now: Instant, events: &Events, round: &mut transcripts::ReadRound) {
+        if !self.detail_hidden {
+            self.tick_follow(now, events);
+            self.tick_timeline(now, events, round);
         }
-        self.tick_follow(now, events);
-        self.tick_timeline(now, events, round)
     }
 
     fn tick_follow(&mut self, now: Instant, events: &Events) {
@@ -958,22 +910,6 @@ impl State {
         })
     }
 
-    fn owned_threads(&self) -> HashSet<Uuid> {
-        self.sessions
-            .iter()
-            .filter_map(|s| {
-                Uuid::new(
-                    s.row
-                        .vendor_session_id
-                        .as_deref()?
-                        .as_bytes()
-                        .try_into()
-                        .ok()?,
-                )
-            })
-            .collect()
-    }
-
     pub(super) fn subcall_deadline(&self, now: Instant) -> Option<Instant> {
         self.subcalls
             .scan_deadline(self.agent_active(), now)
@@ -981,7 +917,6 @@ impl State {
             .chain(self.subcalls.expiry_deadline())
             .chain(self.subcalls.retry_deadline())
             .chain(self.subcalls.detail_deadline())
-            .chain(self.subcalls.pi_deadline())
             .min()
     }
 
@@ -1019,8 +954,21 @@ impl State {
                 })
                 .collect();
             self.push.pending |= self.subcalls.scan(&roots, now, wall_ms);
-            let owned = self.owned_threads();
-            self.push.pending |= self.subcalls.probe_turns(
+            let owned = self
+                .sessions
+                .iter()
+                .filter_map(|s| {
+                    Uuid::new(
+                        s.row
+                            .vendor_session_id
+                            .as_deref()?
+                            .as_bytes()
+                            .try_into()
+                            .ok()?,
+                    )
+                })
+                .collect();
+            self.subcalls.probe_turns(
                 now,
                 wall_ms,
                 &owned,
@@ -1033,17 +981,7 @@ impl State {
                 process.liveness(crate::observe::start_time(process.pid))
             });
         }
-        if self.subcalls.pi_deadline().is_some_and(|t| t <= now)
-            && let Ok(wall_ms) = model::now()
-        {
-            self.subcalls.probe_pi(
-                now,
-                wall_ms,
-                reads.get_or_insert_with(transcripts::ReadRound::new),
-            );
-            self.push.pending |= self.subcalls.reject_shared_outputs(&self.owned_threads());
-        }
-        self.push.pending |= self.subcalls.tick_details(
+        self.subcalls.tick_details(
             now,
             &*self.events,
             reads.get_or_insert_with(transcripts::ReadRound::new),
@@ -1051,14 +989,12 @@ impl State {
     }
 
     pub(super) fn follow_timeline(&mut self, id: u64, subscription: u64) -> Result<(), Error> {
-        if !self.subcalls.calls.iter().any(|call| {
-            call.id == id
-                && (call.details.agent == AgentKind::Codex
-                    || call
-                        .pi_log
-                        .as_deref()
-                        .is_some_and(timeline::PiLog::available))
-        }) {
+        if !self
+            .subcalls
+            .calls
+            .iter()
+            .any(|call| call.id == id && call.details.agent == AgentKind::Codex)
+        {
             return Err(Error::NotFound);
         }
         self.subcalls.following = None;
