@@ -18,7 +18,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private(set) var selection: UUID?
   private(set) var selectionRevision: UInt64 = 0
   private(set) var workspace: WorkspaceRuntime?
-  var onOpenSettings: (() -> Void)?
+  var onOpenSettings: ((Int64?) -> Void)?
   var projectContext: Int64? {
     didSet {
       if projectContext != oldValue {
@@ -31,6 +31,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let terminalPane = WorkspaceTerminalPane()
   private(set) var subcallDrawer: WorkspaceSubcallDrawer?
   private var changesPopover: WorkspaceChangesPopover?
+  private var launchPopover: LaunchPopover?
   private var quotaPopover: WorkspaceQuotaPopover?
   private let quotaButton = NSButton(title: "额度", target: nil, action: nil)
   private lazy var quotaWidth = quotaButton.widthAnchor.constraint(
@@ -123,7 +124,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     welcome.rootView.addProject = { [weak self] in self?.addProject(nil) }
     welcome.rootView.registerPresetButton = { [weak self] view in self?.welcomePresetButton = view }
     welcome.rootView.start = { [weak self] id, action in
-      // Let the accessibility action return before NSMenu enters its tracking loop.
+      // Let the accessibility action finish before transferring focus to the picker.
       DispatchQueue.main.async { [weak self] in
         guard let self, self.selection == nil, self.currentProject?.id == id else { return }
         self.perform(action)
@@ -231,9 +232,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.openSubcall = { [weak self] call in self?.openSubcall(call) }
     sidebarHost.rootView.openChanges = { [weak self] id in self?.openChanges(id) }
     sidebarHost.rootView.restartDaemon = { [weak self] in self?.confirmDaemonRestart() }
-    sidebarHost.rootView.openSettings = { [weak self] in self?.openSettings() }
-    window.handleLogEscape = { [weak self] in self?.dismissFocusedSubcallDrawer() == true }
+    sidebarHost.rootView.openSettings = { [weak self] in self?.onOpenSettings?(nil) }
+    window.handleLogEscape = { [weak self] in
+      guard let self, self.launchPopover == nil else { return false }
+      return self.dismissFocusedSubcallDrawer()
+    }
     window.handlePopoverKey = { [weak self] event in
+      if let panel = self?.launchPopover { return panel.handle(event) }
       if let popover = self?.quotaPopover, event.keyCode == 53,
         event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
       {
@@ -270,7 +275,26 @@ final class MainWindow: NSObject, NSWindowDelegate {
     WorkspaceQuotaContent(session: selectedSession, quotas: snapshotValue?.quotas ?? [], now: now)
   }
 
+  func showPicker(_ picker: LaunchPickerState, at rect: NSRect, in anchor: NSView, edge: NSRectEdge)
+  {
+    launchPopover?.close()
+    quotaPopover?.close()
+    historyPopover?.close()
+    changesPopover?.close()
+    let panel = LaunchPopover(picker)
+    launchPopover = panel
+    panel.onDismiss = { [weak self, weak panel] in
+      guard let self, self.launchPopover === panel else { return }
+      self.launchPopover = nil
+    }
+    panel.show(at: rect, in: anchor, edge: edge)
+  }
+
+  var pickingProfile: Bool { launchPopover != nil }
+  func closePicker() { launchPopover?.close() }
+
   @objc func toggleQuotas() {
+    closePicker()
     if let quotaPopover {
       quotaPopover.close()
       return
@@ -425,6 +449,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     {
       history.state.search(history.state.filter)
     }
+    if let panel = launchPopover, let profile = panel.state.selected, !panel.state.canUse(profile) {
+      panel.state.isCurrent = false
+    }
     guard let drawer = subcallDrawer else { return }
     guard
       let call = snapshot.subcallsBySession[drawer.call.session]?.first(where: {
@@ -496,9 +523,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     drawer.onTimeline = { [weak self] in self?.followSubcallTimeline() }
     drawer.onNewSession = { [weak self] sender in
       guard let self, self.window.attachedSheet == nil, let call = self.subcallDrawer?.call,
-        let menu = self.profileMenu(for: call)
+        let picker = self.profilePicker(for: call)
       else { return }
-      menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 3), in: sender)
+      self.showPicker(picker, at: sender.bounds, in: sender, edge: .minY)
     }
     subcallDrawer = drawer
     sidebarState.viewedSubcallID = call.id
@@ -568,6 +595,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private func closeSubcallDrawer(restoreFocus: Bool = true) {
     guard subcallDrawer != nil else { return }
+    if launchPopover?.state.fromSubcall == true { closePicker() }
     subcallDrawer = nil
     sidebarState.viewedSubcallID = nil
     terminalPane.showDrawer(nil)
@@ -778,6 +806,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func windowWillClose(_ notification: Notification) {
     setWindowVisibility(false)
+    closePicker()
     quotaPopover?.close()
     changesPopover?.close()
     historyPopover?.close()
@@ -836,7 +865,7 @@ extension MainWindow {
       return
     }
     let visible = sidebarState.content.groups.filter {
-      !$0.collapsed && visibleGitAnchor($0.id) != nil
+      !$0.collapsed && visibleProjectAnchor($0.id) != nil
     }
     .map(\.id)
     if !visible.isEmpty { workspace.submit(.refreshGit(visible)) }
@@ -848,6 +877,7 @@ extension MainWindow {
       project.git.state != AnyoneGitNotRepository.rawValue
     else { return }
     if changesPopover?.state.project == id { return }
+    closePicker()
     quotaPopover?.close()
     historyPopover?.close()
     changesPopover?.close()
@@ -870,7 +900,7 @@ extension MainWindow {
       }
     }
 
-    if let anchor = visibleGitAnchor(id), !sidebar.isCollapsed {
+    if let anchor = visibleProjectAnchor(id) {
       let visible = anchor.visibleRect
       let row = NSRect(
         x: visible.minX, y: visible.minY, width: visible.width,
@@ -894,8 +924,9 @@ extension MainWindow {
     }
   }
 
-  private func visibleGitAnchor(_ id: Int64) -> NSView? {
-    guard let view = sidebarState.projectAnchors.object(forKey: NSNumber(value: id)),
+  func visibleProjectAnchor(_ id: Int64) -> NSView? {
+    guard !sidebar.isCollapsed,
+      let view = sidebarState.projectAnchors.object(forKey: NSNumber(value: id)),
       view.window === window, !view.visibleRect.isEmpty
     else { return nil }
     return view
@@ -906,6 +937,7 @@ extension MainWindow {
 
   @objc func openHistory() {
     guard let workspace else { return }
+    closePicker()
     if let historyPopover {
       historyPopover.focusSearch()
       return
@@ -996,7 +1028,7 @@ extension MainWindow {
     view.layer?.shadowRadius = 10
     let height = WorkspaceChangesView.height(for: list)
     let y =
-      visibleGitAnchor(project).map { container.convert($0.bounds, from: $0).midY }
+      visibleProjectAnchor(project).map { container.convert($0.bounds, from: $0).midY }
       ?? container.bounds.maxY - 170
     view.frame = NSRect(
       x: sidebarHost.view.frame.width + 8, y: max(8, y - height / 2),
