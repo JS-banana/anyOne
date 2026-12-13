@@ -34,6 +34,9 @@ struct UISnapshotTests {
       "workspace-subcall-timeline.png", "workspace-subcall-conflict.png",
       "workspace-git-changes.png", "workspace-history.png", "workspace-telemetry-claude.png",
       "workspace-telemetry-agy.png", "workspace-telemetry-codex.png", "workspace-quotas.png",
+      "workspace-remaining-details.png", "workspace-remaining.png",
+      "workspace-remaining-compact.png",
+      "workspace-remaining-narrow.png", "workspace-remaining-accounts.png",
       "workspace-telemetry-expired.png", "workspace-telemetry-terminal.png",
       "workspace-telemetry-narrow.png", "workspace-telemetry-long.png", "workspace-isolated.png",
       "workspace-isolated-settings.png", "workspace-isolated-confirmation.png",
@@ -59,7 +62,7 @@ struct UISnapshotTests {
         #expect(image.height == 532 * 2)
         continue
       }
-      if name == "workspace-quotas.png" {
+      if name == "workspace-quotas.png" || name == "workspace-remaining-details.png" {
         #expect(image.width == 368 * 2 && (500...1150).contains(image.height))
         continue
       }
@@ -73,6 +76,8 @@ struct UISnapshotTests {
       }
       let width =
         switch name {
+        case "workspace-remaining-compact.png": 940
+        case "workspace-remaining-narrow.png", "workspace-remaining-accounts.png": 720
         case "workspace-telemetry-narrow.png": 900
         case "workspace-telemetry-long.png", "workspace-isolated.png": 720
         case "workspace-sidebar-narrow.png", "workspace-sidebar-collapsed.png": 240

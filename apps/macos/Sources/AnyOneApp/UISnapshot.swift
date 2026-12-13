@@ -161,6 +161,7 @@ struct UISnapshot: Sendable {
     let sidebars = try sidebarPNGs(at: now)
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let quotas = try quotaPNG(at: now)
+    let balances = try quotaPNG(at: now, selected: false)
     let launch = try pickerPNG(kind: "codex")
     let launchClaude = try pickerPNG(kind: "claude")
     let launchAgy = try pickerPNG(kind: "agy")
@@ -212,6 +213,7 @@ struct UISnapshot: Sendable {
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try quotas.write(to: output(withSuffix: "quotas"), options: .atomic)
+        try balances.write(to: output(withSuffix: "remaining-details"), options: .atomic)
         try launch.write(to: output(withSuffix: "launch"), options: .atomic)
         try launchClaude.write(to: output(withSuffix: "launch-claude"), options: .atomic)
         try launchAgy.write(to: output(withSuffix: "launch-agy"), options: .atomic)
@@ -310,11 +312,12 @@ struct UISnapshot: Sendable {
     return png
   }
 
-  @MainActor private func quotaPNG(at now: Date) throws -> Data {
+  @MainActor private func quotaPNG(at now: Date, selected: Bool = true) throws -> Data {
     let sample = Self.example(at: now, telemetry: true)
     let limits = sample.quotas.filter { $0.agentKind == "codex" || $0.agentKind == "agy" }
     let content = WorkspaceQuotaContent(
-      session: sample.sessions.first { $0.agentKind == "codex" }, quotas: limits, now: now)
+      session: selected ? sample.sessions.first { $0.agentKind == "codex" } : nil,
+      quotas: selected ? limits : sample.quotas, now: now)
     let view = NSHostingView(rootView: WorkspaceQuotaView(content: content))
     let window = NSWindow(
       contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless,
@@ -330,6 +333,9 @@ struct UISnapshot: Sendable {
   {
     let full = MainWindow(size: size)
     let narrow = MainWindow(size: NSSize(width: 900, height: size.height))
+    let overview = MainWindow(size: size)
+    let overviewNarrow = MainWindow(size: NSSize(width: 720, height: size.height))
+    let overviewCompact = MainWindow(size: NSSize(width: 940, height: size.height))
     let long = MainWindow(size: NSSize(width: 720, height: size.height))
     let longNames = Self.example(
       at: now, telemetry: true, longNames: true,
@@ -338,8 +344,21 @@ struct UISnapshot: Sendable {
         changedFiles: 12))
     let sample = Self.example(at: now, telemetry: true)
     let expired = Self.example(at: now, telemetry: true, expired: true)
+    let multiAccount = MainWindow(
+      size: NSSize(width: 720, height: size.height), instance: .isolated(12345))
+    var many = longNames
+    for agent in ["claude", "agy", "codex"] {
+      many.quotas.append(
+        .init(
+          agentKind: agent, accountID: 12, window: "5h", usedPercent: 2.5,
+          resetsAt: now.addingTimeInterval(60), observedAt: now))
+    }
 
     return try [
+      ("remaining", overview, sample, "", false),
+      ("remaining-compact", overviewCompact, sample, "", false),
+      ("remaining-narrow", overviewNarrow, longNames, "", false),
+      ("remaining-accounts", multiAccount, many, "", false),
       ("telemetry-claude", full, sample, "claude", true),
       ("telemetry-codex", full, sample, "codex", false),
       ("telemetry-expired", full, expired, "claude", false),
