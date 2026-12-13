@@ -164,7 +164,7 @@ extension MainWindow: NSMenuItemValidation {
         }
         menuItem.title =
           pickingProfile
-          ? "关闭启动面板" : selectedSession.flatMap(WorkspacePresentation.closeTitle) ?? "关闭会话"
+          ? "关闭启动面板" : selectedSession.flatMap { closeAction(for: $0) }?.title ?? "关闭会话"
       } else if action == .newTerminal {
         menuItem.title = currentProject.map { "在「\($0.name)」新建终端" } ?? "选择目录并新建终端…"
       }
@@ -210,7 +210,7 @@ extension MainWindow: NSMenuItemValidation {
     case .activity: return nextActivity != nil
     case .cycle: return !visibleSessionIDs.isEmpty
     case .close:
-      return selectedSession.map { WorkspacePresentation.canClose($0.lifecycle) } ?? false
+      return selectedSession.flatMap { closeAction(for: $0) } != nil
     case .changes: return selectedGitProject != nil
     case .reopenLatest: return canReopenLatest
     case .history: return true

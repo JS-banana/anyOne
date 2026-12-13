@@ -4,7 +4,7 @@ import AppKit
 final class WorkspaceTerminalPane: NSView {
   private let content = TerminalContent()
   private let message = NSTextField(wrappingLabelWithString: "")
-  private let close = NSButton(title: "移入历史", target: nil, action: nil)
+  private let close = NSButton(title: "", target: nil, action: nil)
   private let recover = NSButton(title: "恢复", target: nil, action: nil)
   private let banner = NSStackView()
   private var currentNotice: WorkspacePresentation.Banner?
@@ -23,7 +23,6 @@ final class WorkspaceTerminalPane: NSView {
     message.lineBreakMode = .byTruncatingTail
     message.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     close.bezelStyle = .rounded
-    close.toolTip = "移入历史后，按 ⌘Y 可重新打开"
     close.controlSize = .small
     recover.bezelStyle = .rounded
     recover.controlSize = .small
@@ -114,7 +113,14 @@ final class WorkspaceTerminalPane: NSView {
     currentNotice = notice
     message.stringValue = notice?.text ?? ""
     message.toolTip = notice?.text
-    close.isHidden = notice?.canClose != true
+    close.isHidden = notice?.closeAction == nil
+    if let action = notice?.closeAction {
+      close.title = action.title
+      switch action {
+      case .archive: close.toolTip = "移入历史后，按 ⌘Y 可重新打开"
+      case .confirm(let running): close.toolTip = "仍有 \(running) 个子调用在运行，关闭前需要确认"
+      }
+    }
     recover.isHidden = notice?.canRecover != true
     recover.title = notice?.recoveryConfirmation == true ? "仍然恢复" : "恢复"
     banner.isHidden = notice == nil

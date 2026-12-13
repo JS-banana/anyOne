@@ -57,11 +57,29 @@ enum WorkspacePresentation {
     return sessions[(index + offset % count + count) % count]
   }
 
-  static func canClose(_ lifecycle: UInt32) -> Bool { lifecycle != AnyoneClosing.rawValue }
+  enum CloseAction: Equatable {
+    case archive
+    case confirm(running: Int)
 
-  static func closeTitle(_ session: WorkspaceSnapshot.Session) -> String? {
-    guard canClose(session.lifecycle) else { return nil }
-    return isLive(session) ? "关闭会话…" : "移入历史"
+    var title: String {
+      switch self {
+      case .archive: "移入历史"
+      case .confirm: "关闭会话…"
+      }
+    }
+  }
+
+  static func runningSubcalls(_ calls: [WorkspaceSnapshot.Subcall], extra: Int) -> Int {
+    calls.lazy.filter(\.isRunning).count + extra
+  }
+
+  static func closeAction(
+    for session: WorkspaceSnapshot.Session, calls: [WorkspaceSnapshot.Subcall]
+  ) -> CloseAction? {
+    guard session.lifecycle != AnyoneClosing.rawValue else { return nil }
+    // A child can outlive the leader and still receive the group's close signals.
+    let running = runningSubcalls(calls, extra: session.extraRunningSubcalls)
+    return isLive(session) || running > 0 ? .confirm(running: running) : .archive
   }
 
   static func isExited(_ session: WorkspaceSnapshot.Session) -> Bool {
@@ -82,6 +100,10 @@ enum WorkspacePresentation {
     }
   }
 
+  static func canVisitActivity(_ session: WorkspaceSnapshot.Session) -> Bool {
+    !session.displaced && (isLive(session) || isExited(session))
+  }
+
   static func canReattach(_ session: WorkspaceSnapshot.Session) -> Bool {
     !session.displaced
       && (isLive(session) || session.exitCode != nil || session.exitSignal != nil
@@ -90,26 +112,28 @@ enum WorkspacePresentation {
 
   struct Banner: Equatable {
     let text: String
-    var canClose = false
+    var closeAction: CloseAction?
     var canRecover = false
     var recoveryConfirmation = false
   }
 
   static func banner(
-    for session: WorkspaceSnapshot.Session?, failure: WorkspaceError? = nil,
+    for session: WorkspaceSnapshot.Session?, calls: [WorkspaceSnapshot.Subcall] = [],
+    workspaceFailure: String? = nil, failure: WorkspaceError? = nil,
     notice: TerminalNotice? = nil
   ) -> Banner? {
+    let action = session.flatMap { isExited($0) ? closeAction(for: $0, calls: calls) : nil }
+    if let workspaceFailure { return Banner(text: workspaceFailure, closeAction: action) }
     guard let session else { return nil }
     if session.lifecycle == AnyoneDormant.rawValue {
       return Banner(
         text: session.lastError ?? failure?.message ?? "守护进程重启过，这个会话需要恢复",
         canRecover: true, recoveryConfirmation: session.recoveryConfirmation)
     }
-    let exited = isExited(session)
     if let error = session.lastError, !error.isEmpty {
-      return Banner(text: error, canClose: exited)
+      return Banner(text: error, closeAction: action)
     }
-    if exited {
+    if isExited(session) {
       let exit: String
       if let signal = session.exitSignal {
         exit = "已退出 · 信号 \(signal)"
@@ -119,7 +143,7 @@ enum WorkspacePresentation {
         exit = "会话已退出"
       }
       let text = failure.map { "\(exit) · 无法回看：\($0.message)" } ?? exit
-      return Banner(text: text, canClose: true)
+      return Banner(text: text, closeAction: action)
     }
     if session.displaced || notice == .detached {
       return Banner(text: TerminalNotice.detached.rawValue)
@@ -329,7 +353,9 @@ struct WorkspaceSidebarContent: Equatable {
     let isDefault: Bool
     var inShell = false
 
-    var runningSubcalls: Int { subcalls.filter(\.isRunning).count + extraRunningSubcalls }
+    var runningSubcalls: Int {
+      WorkspacePresentation.runningSubcalls(subcalls, extra: extraRunningSubcalls)
+    }
     var endedSubcalls: Int { subcalls.count + extraRunningSubcalls - runningSubcalls }
     var warning: WorkspacePresentation.SubcallWarning? {
       subcalls.compactMap(WorkspacePresentation.subcallWarning).max()
@@ -408,7 +434,7 @@ struct WorkspaceSidebarContent: Equatable {
         sessions: (rows[project.id] ?? []).map { session in
           let status = WorkspaceSessionStatus(session.displayedStatus)
           let calls = snapshot?.subcallsBySession[session.id] ?? []
-          if WorkspacePresentation.isLive(session), !session.displaced {
+          if WorkspacePresentation.canVisitActivity(session) {
             if status.needsInput { waiting.append(session.id) }
             if status.running || session.extraRunningSubcalls > 0
               || calls.contains(where: \.isRunning)
@@ -422,7 +448,8 @@ struct WorkspaceSidebarContent: Equatable {
           return Row(
             id: session.id, title: WorkspacePresentation.title(session),
             agent: session.displayedAgent,
-            status: status, closeTitle: WorkspacePresentation.closeTitle(session),
+            status: status,
+            closeTitle: WorkspacePresentation.closeAction(for: session, calls: calls)?.title,
             unread: session.unread,
             model: session.usage.observedModel ?? (session.shellAgent == nil ? session.model : nil),
             lastActive: session.lastActiveAt,
@@ -449,6 +476,16 @@ struct WorkspaceSidebarContent: Equatable {
     }
     visibleSessions = visible
     duplicatePositions = repeated
+  }
+
+  func closeContext(for id: UUID) -> String {
+    if let number = duplicatePositions[id] { return "第 \(number) 个会话" }
+    for group in groups where group.collapsed {
+      if let index = group.sessions.firstIndex(where: { $0.id == id }) {
+        return "「\(group.name)」中的第 \(index + 1) 个会话"
+      }
+    }
+    return ""
   }
 
   func positionHint(for id: UUID) -> (label: String, help: String)? {

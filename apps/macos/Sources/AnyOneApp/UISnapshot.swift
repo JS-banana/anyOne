@@ -232,12 +232,13 @@ struct UISnapshot: Sendable {
     else { throw Failure.window }
     let confirmation = try sheetPNG(
       MainWindow.daemonRestartAlert(aliveSessions: 3, instance: isolated))
-    guard let active = populated.sessions.first(where: { $0.id == focused }) else {
-      throw Failure.window
-    }
+    guard let active = populated.sessions.first(where: { $0.id == focused }),
+      case .confirm(let running) = testWindow.closeAction(for: active)
+    else { throw Failure.window }
     let closing = try sheetPNG(
       MainWindow.closeAlert(
-        for: active, instance: isolated, calls: populated.subcallsBySession[active.id] ?? []))
+        for: active, instance: isolated, running: running,
+        context: testWindow.closeContext(for: active.id)))
     let directoryPrompt = try sheetPNG(prompt.alert)
     let written = await onUtility {
       do {

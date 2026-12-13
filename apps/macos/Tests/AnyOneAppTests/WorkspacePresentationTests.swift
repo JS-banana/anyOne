@@ -166,14 +166,20 @@ struct WorkspacePresentationTests {
     defer { main.window.close() }
     main.updateWorkspace(snapshot)
     let item = list[9]
-    let position = try #require(main.duplicatePosition(for: item.id))
-    #expect(position == 10)
+    let context = main.closeContext(for: item.id)
+    #expect(context == "第 10 个会话")
     let hint = try #require(WorkspaceSidebarContent(snapshot: snapshot).positionHint(for: item.id))
     #expect(hint.label == "#10" && !hint.help.contains("⌘"))
-    let alert = MainWindow.closeAlert(for: item, instance: .isolated(824), position: position)
+    let alert = MainWindow.closeAlert(
+      for: item, instance: .isolated(824), running: 0, context: context)
     #expect(alert.messageText == "测试实例 824 · 关闭第 10 个会话「构建」？")
     #expect(alert.buttons.first?.keyEquivalent == "\r")
     #expect(item.title == "构建")
+    main.showSnapshot(snapshot, selected: item.id, collapsed: [1], now: Date(), preview: nil)
+    #expect(main.visibleSessionIDs.isEmpty && main.selection == item.id)
+    let collapsed = MainWindow.closeAlert(
+      for: item, instance: .isolated(824), running: 0, context: main.closeContext(for: item.id))
+    #expect(collapsed.messageText == "测试实例 824 · 关闭「项目」中的第 10 个会话「构建」？")
   }
 
   @Test func absentTitlesUseAgentAndTerminalDefaults() {
@@ -190,18 +196,24 @@ struct WorkspacePresentationTests {
     _ = NSApplication.shared
     for kind in ["shell", "claude"] {
       let live = session(kind: kind, title: "检查输入", lifecycle: AnyoneRunning.rawValue)
-      #expect(WorkspacePresentation.closeTitle(live) == "关闭会话…")
-      let alert = MainWindow.closeAlert(for: live, instance: .isolated(12345))
+      #expect(WorkspacePresentation.closeAction(for: live, calls: []) == .confirm(running: 0))
+      let alert = MainWindow.closeAlert(for: live, instance: .isolated(12345), running: 0)
       #expect(alert.messageText == "测试实例 12345 · 关闭「检查输入」？")
       #expect(alert.informativeText.contains(kind == "shell" ? "新终端" : "Claude 进程"))
       #expect(alert.buttons.map(\.title) == ["取消", "结束并关闭"])
       #expect(alert.buttons.first?.keyEquivalent == "\r")
       #expect(alert.buttons.last?.hasDestructiveAction == true)
     }
-    let ended = session(lifecycle: AnyoneError.rawValue, exitCode: 1)
-    #expect(WorkspacePresentation.closeTitle(ended) == "移入历史")
-    #expect(WorkspacePresentation.closeTitle(session(lifecycle: AnyoneDormant.rawValue)) == "移入历史")
-    #expect(WorkspacePresentation.closeTitle(session(lifecycle: AnyoneClosing.rawValue)) == nil)
+    var ended = session(lifecycle: AnyoneError.rawValue, exitCode: 1)
+    #expect(WorkspacePresentation.closeAction(for: ended, calls: []) == .archive)
+    ended.extraRunningSubcalls = 2
+    #expect(WorkspacePresentation.closeAction(for: ended, calls: []) == .confirm(running: 2))
+    #expect(WorkspacePresentation.banner(for: ended)?.closeAction == .confirm(running: 2))
+    let dormant = session(lifecycle: AnyoneDormant.rawValue)
+    #expect(WorkspacePresentation.closeAction(for: dormant, calls: []) == .archive)
+    var closing = session(lifecycle: AnyoneClosing.rawValue)
+    closing.extraRunningSubcalls = 1
+    #expect(WorkspacePresentation.closeAction(for: closing, calls: []) == nil)
   }
 
   @MainActor @Test func closeWindowOnlyTargetsAnIndependentClosableWindow() {
@@ -229,7 +241,6 @@ struct WorkspacePresentationTests {
     #expect(!WorkspacePresentation.isLive(session(lifecycle: AnyoneError.rawValue, exitCode: 1)))
     #expect(!WorkspacePresentation.isLive(session(lifecycle: AnyoneExited.rawValue)))
     #expect(!WorkspacePresentation.isLive(session(lifecycle: AnyoneDormant.rawValue)))
-    #expect(!WorkspacePresentation.canClose(AnyoneClosing.rawValue))
   }
 
   @Test func bannersRetainExitDetailsAndReportUnavailableSessions() {
@@ -239,7 +250,9 @@ struct WorkspacePresentationTests {
     let dormant = session(lifecycle: AnyoneDormant.rawValue)
     let displaced = session(lifecycle: AnyoneReady.rawValue, displaced: true)
     let error = WorkspaceError(status: AnyoneDaemonIncompatible.rawValue)
-    #expect(WorkspacePresentation.banner(for: exited) == .init(text: "已退出 · 退出码 7", canClose: true))
+    #expect(
+      WorkspacePresentation.banner(for: exited) == .init(text: "已退出 · 退出码 7", closeAction: .archive)
+    )
     #expect(WorkspacePresentation.banner(for: signalled)?.text == "已退出 · 信号 15")
     #expect(WorkspacePresentation.banner(for: failure)?.text == "未找到 CLI")
     #expect(WorkspacePresentation.banner(for: dormant)?.text == "守护进程重启过，这个会话需要恢复")
@@ -257,7 +270,7 @@ struct WorkspacePresentationTests {
     let error = WorkspaceError(status: AnyoneWorkspaceNotFound.rawValue)
     #expect(
       WorkspacePresentation.banner(for: exited, failure: error, notice: .detached)
-        == .init(text: "已退出 · 退出码 7 · 无法回看：\(error.message)", canClose: true))
+        == .init(text: "已退出 · 退出码 7 · 无法回看：\(error.message)", closeAction: .archive))
   }
 
   @Test func terminalLifecycleSupersedesAStaleDetachedNotice() {
@@ -267,7 +280,7 @@ struct WorkspacePresentationTests {
     #expect(WorkspacePresentation.banner(for: displaced)?.text == TerminalNotice.detached.rawValue)
     #expect(
       WorkspacePresentation.banner(for: exited, notice: .detached)
-        == .init(text: "已退出 · 退出码 7", canClose: true))
+        == .init(text: "已退出 · 退出码 7", closeAction: .archive))
     #expect(
       WorkspacePresentation.banner(for: dormant, notice: .detached)
         == .init(text: "守护进程重启过，这个会话需要恢复", canRecover: true))
@@ -367,7 +380,8 @@ struct WorkspacePresentationTests {
     let first = session(project: 1, lifecycle: AnyoneWaitingPermission.rawValue)
     let second = session(project: 2, lifecycle: AnyoneWaitingQuestion.rawValue)
     let displaced = session(project: 1, lifecycle: AnyoneWaitingAuth.rawValue, displaced: true)
-    let sleeping = session(project: 2, lifecycle: AnyoneDormant.rawValue)
+    var sleeping = session(project: 2, lifecycle: AnyoneDormant.rawValue)
+    sleeping.extraRunningSubcalls = 1
     let snapshot = WorkspaceSnapshot(
       projects: [1, 2].map { .init(id: $0, name: "项目 \($0)", root: "/tmp") },
       profiles: [], sessions: [working, displaced, first, sleeping, second], runningCount: 1,
