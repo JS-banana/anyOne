@@ -82,6 +82,34 @@ struct ProfileSettingsTests {
     #expect(submissions.count == 1)
   }
 
+  @Test @MainActor func revertingAFailedEditClearsOnlyThatFieldWithoutSavingAgain() {
+    _ = NSApplication.shared
+    var writes = 0
+    let settings = ProfileSettingsWindow { _, reply in
+      writes += 1
+      reply?(.failure(.init(status: AnyoneInvalidArgument.rawValue, detail: "保存失败。")))
+    }
+    let first = profile(id: 1)
+    let second = profile(id: 2)
+    settings.receive([first, second])
+    settings.commit(.name, value: "新名字")
+    settings.commit(.effort, value: "high")
+    #expect(settings.fieldError(.name) == "保存失败。")
+    #expect(settings.fieldError(.effort) == "保存失败。")
+    settings.select(second.id)
+    settings.commit(.effort, value: "high")
+    settings.select(first.id)
+    settings.commit(.effort, value: "")
+    #expect(settings.value(for: .effort).isEmpty)
+    #expect(settings.fieldError(.effort) == nil)
+    #expect(settings.fieldError(.name) == "保存失败。")
+    settings.select(second.id)
+    #expect(settings.fieldError(.effort) == "保存失败。")
+    settings.select(first.id)
+    #expect(settings.fieldError(.effort) == nil)
+    #expect(writes == 3)
+  }
+
   @Test @MainActor func longArgumentsKeepTheEntireCommandInTheFixedWidthForm() throws {
     _ = NSApplication.shared
     let settings = ProfileSettingsWindow()

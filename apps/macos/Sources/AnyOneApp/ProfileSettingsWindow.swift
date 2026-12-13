@@ -224,15 +224,15 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     }
     let reason = validation.errors[field] ?? validation.kindError
     draftErrors[field] = reason
-    setFieldError(reason ?? saveErrors[key], for: field)
+    setFieldError(reason, for: field)
     guard reason == nil else { return }
+    // Reverting to the stored value completes the edit without a save callback.
+    saveErrors.removeValue(forKey: key)
     let normalized = validation.normalized[field]
     setValue(normalized, for: field)
     guard submit != nil, (pendingEdits[key]?.value ?? saved[field]) != normalized else { return }
     let token = UUID()
     pendingEdits[key] = (token, normalized)
-    saveErrors.removeValue(forKey: key)
-    setFieldError(nil, for: field)
     submitPreset(.updateProfile(selection.id, field, normalized), title: field.title) {
       [weak self] result in
       guard let self, self.pendingEdits[key]?.token == token else { return }
