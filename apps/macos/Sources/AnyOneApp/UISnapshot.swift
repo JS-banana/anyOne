@@ -330,10 +330,16 @@ struct UISnapshot: Sendable {
     window.showSnapshot(
       overflow, selected: nil, collapsed: [1, 3], now: now, preview: nil)
     guard let collapsed = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
+
+    let repeated = Self.example(at: now, repeatedTitles: true)
+    window.showSnapshot(
+      repeated, selected: repeated.sessions.last?.id, collapsed: [2, 3], now: now, preview: nil)
+    guard let repeatedPNG = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
     return [
       ("sidebar-narrow", narrow), ("sidebar-wide", wide), ("sidebar-overflow", many),
       ("sidebar-collapsed", collapsed), ("sidebar-contrast", contrast),
       ("sidebar-deep", deep), ("sidebar-deep-narrow", deepNarrow),
+      ("sidebar-repeated", repeatedPNG),
     ]
   }
 
@@ -513,6 +519,7 @@ struct UISnapshot: Sendable {
   private static func example(
     at now: Date, mixed: Bool = false, telemetry: Bool = false, expired: Bool = false,
     longNames: Bool = false, extraRunning: Int = 0, shellAgent: Bool = false,
+    repeatedTitles: Bool = false,
     git: WorkspaceGitSummary = .init(
       state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
   ) -> WorkspaceSnapshot {
@@ -561,6 +568,16 @@ struct UISnapshot: Sendable {
       session(1, "codex", "检查渲染夹具", AnyoneClosing.rawValue, age: 25, model: "gpt-6.2-sol"),
       session(2, "shell", "终端", AnyoneReady.rawValue, age: 600),
     ]
+    if repeatedTitles {
+      for _ in 0..<2 {
+        sessions.append(session(0, "shell", "dev@workstation", AnyoneReady.rawValue, age: 120))
+        sessions.append(
+          session(
+            0, "pi", "检查工作区会话切换", AnyoneReady.rawValue, age: 20,
+            model: "openai-codex/gpt-6.2-sol"))
+      }
+      sessions.append(session(0, "shell", nil, AnyoneReady.rawValue, age: 3))
+    }
     if telemetry {
       sessions[0].usage = .init(
         observedModel: longNames

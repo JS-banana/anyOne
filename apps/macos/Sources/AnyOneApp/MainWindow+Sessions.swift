@@ -26,7 +26,8 @@ extension MainWindow {
     }
     if WorkspacePresentation.isLive(session) {
       let alert = Self.closeAlert(
-        for: session, instance: window.instance, calls: snapshotValue?.subcallsBySession[id] ?? [])
+        for: session, instance: window.instance, position: duplicatePosition(for: id),
+        calls: snapshotValue?.subcallsBySession[id] ?? [])
       alert.beginSheetModal(for: window) { response in
         if response == .alertSecondButtonReturn { close() }
       }
@@ -36,11 +37,12 @@ extension MainWindow {
   }
 
   static func closeAlert(
-    for session: WorkspaceSnapshot.Session, instance: WorkspaceInstance,
+    for session: WorkspaceSnapshot.Session, instance: WorkspaceInstance, position: Int? = nil,
     calls: [WorkspaceSnapshot.Subcall] = []
   ) -> NSAlert {
     let alert = NSAlert()
-    alert.messageText = instance.title("关闭「\(WorkspacePresentation.title(session))」？")
+    let prefix = position.map { "关闭第 \($0) 个会话" } ?? "关闭"
+    alert.messageText = instance.title("\(prefix)「\(WorkspacePresentation.title(session))」？")
     let running = calls.lazy.filter(\.isRunning).count + session.extraRunningSubcalls
     let impact = running > 0 ? "\n\(running) 个子调用可能一并中断。" : ""
     if session.agentKind == "shell" {

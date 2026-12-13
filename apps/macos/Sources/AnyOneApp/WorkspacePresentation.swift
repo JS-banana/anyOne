@@ -382,6 +382,8 @@ struct WorkspaceSidebarContent: Equatable {
 
   let activity: Activity
   let groups: [Group]
+  let visibleSessions: [UUID]
+  let duplicatePositions: [UUID: Int]
   var runningSubcalls: Int { groups.reduce(0) { $0 + $1.runningSubcalls } }
   let selected: UUID?
   let runningCount: Int
@@ -436,10 +438,30 @@ struct WorkspaceSidebarContent: Equatable {
     }
     activity = Activity(
       waiting: waiting, working: working, completed: completed, selected: selected)
+
+    // Only identical titles within a project need a hint. Its position is
+    // the one used by the window's shortcuts, never part of the saved name.
+    var visible: [UUID] = []
+    var repeated: [UUID: Int] = [:]
+    for group in groups where !group.collapsed {
+      let counts = Dictionary(group.sessions.map { ($0.title, 1) }, uniquingKeysWith: +)
+      for row in group.sessions {
+        visible.append(row.id)
+        if counts[row.title, default: 0] > 1 { repeated[row.id] = visible.count }
+      }
+    }
+    visibleSessions = visible
+    duplicatePositions = repeated
   }
 
-  var visibleSessions: [UUID] {
-    groups.filter { !$0.collapsed }.flatMap { $0.sessions.map(\.id) }
+  func positionHint(for id: UUID) -> (label: String, help: String)? {
+    guard let number = duplicatePositions[id] else { return nil }
+    let position = "第 \(number) 个可见会话"
+    guard WorkspacePresentation.numberedSession(number, in: visibleSessions) == id else {
+      return ("#\(number)", position)
+    }
+    let key = "⌘\(number)"
+    return (key, "\(position)，按 \(key) 切换")
   }
 
   var hasVisibleRunningSubcalls: Bool {

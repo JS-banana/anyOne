@@ -134,6 +134,48 @@ struct WorkspacePresentationTests {
         == text)
   }
 
+  @Test func repeatsUseOnlyTheCurrentVisibleSessionOrder() {
+    let other = session(project: 2, kind: "shell")
+    let label = session(kind: "shell", title: "构建")
+    let same = (1...8).map { _ in session(kind: "shell") }
+    let snapshot = WorkspaceSnapshot(
+      projects: [2, 1].map { .init(id: $0, name: "项目 \($0)", root: "/tmp") },
+      profiles: [], sessions: same + [label, other], runningCount: 0, preventSleep: false,
+      focused: nil, appActive: false, environmentRefresh: nil)
+    let all = WorkspaceSidebarContent(snapshot: snapshot)
+    #expect(all.visibleSessions == [other.id] + same.map(\.id) + [label.id])
+    #expect(all.positionHint(for: other.id) == nil)
+    #expect(all.positionHint(for: label.id) == nil)
+    #expect(all.positionHint(for: same[0].id)?.label == "⌘2")
+    #expect(all.positionHint(for: same[7].id)?.label == "⌘9")
+    #expect(all.groups[1].sessions[0].title == "终端")
+    let hidden = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [2])
+    #expect(hidden.positionHint(for: same[0].id)?.label == "⌘1")
+    #expect(hidden.positionHint(for: same[7].id)?.label == "⌘8")
+    #expect(hidden.positionHint(for: other.id) == nil)
+    #expect(WorkspaceSidebarContent(snapshot: snapshot, collapsed: [1]).duplicatePositions.isEmpty)
+  }
+
+  @MainActor @Test func aRepeatedNameBeyondNineGetsNoInventedShortcut() throws {
+    _ = NSApplication.shared
+    let list = (1...10).map { _ in session(kind: "shell", title: "构建") }
+    let snapshot = WorkspaceSnapshot(
+      projects: [.init(id: 1, name: "项目", root: "/tmp")], profiles: [], sessions: list,
+      runningCount: 0, preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil)
+    let main = MainWindow(size: NSSize(width: 720, height: 440))
+    defer { main.window.close() }
+    main.updateWorkspace(snapshot)
+    let item = list[9]
+    let position = try #require(main.duplicatePosition(for: item.id))
+    #expect(position == 10)
+    let hint = try #require(WorkspaceSidebarContent(snapshot: snapshot).positionHint(for: item.id))
+    #expect(hint.label == "#10" && !hint.help.contains("⌘"))
+    let alert = MainWindow.closeAlert(for: item, instance: .isolated(824), position: position)
+    #expect(alert.messageText == "测试实例 824 · 关闭第 10 个会话「构建」？")
+    #expect(alert.buttons.first?.keyEquivalent == "\r")
+    #expect(item.title == "构建")
+  }
+
   @Test func absentTitlesUseAgentAndTerminalDefaults() {
     let untitled = session()
     #expect(WorkspacePresentation.title(untitled).hasPrefix("Claude · "))

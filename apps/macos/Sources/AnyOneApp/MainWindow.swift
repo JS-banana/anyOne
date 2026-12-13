@@ -860,6 +860,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
     return snapshotPNG()
   }
 
+  func duplicatePosition(for id: UUID) -> Int? {
+    sidebarState.content.duplicatePositions[id]
+  }
+
   var nextActivity: UUID? {
     terminal?.hasMarkedText() == true ? nil : sidebarState.content.activity.next
   }
