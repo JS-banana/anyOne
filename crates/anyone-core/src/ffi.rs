@@ -243,6 +243,8 @@ pub struct AnyoneGitChangeList {
 #[repr(C)]
 pub struct AnyoneProfileSnapshot {
     pub id: i64,
+    /// Workspace-local version of the preset list, for the session picker only.
+    pub revision: u64,
     pub agent_kind: AnyoneText,
     pub name: AnyoneText,
     pub model: AnyoneText,
@@ -343,6 +345,8 @@ pub enum AnyoneSubcallWarning {
 pub struct AnyoneSubcallSnapshot {
     /// Nonzero, stable for this workspace lifetime.
     pub id: u64,
+    /// Closest verified parent call in this session. Zero for a top-level row.
+    pub parent_id: u64,
     pub session: AnyoneUuid,
     pub pid: i32,
     pub agent_kind: AnyoneText,
@@ -361,6 +365,12 @@ pub struct AnyoneSubcallSnapshot {
     pub result_path: AnyoneText,
     pub warning: AnyoneSubcallWarning,
     pub warning_line: AnyoneText,
+    /// An independently verified native event log can be opened after exit.
+    pub event_log: bool,
+    /// A live or still-seeking source exists for automatic presentation.
+    pub timeline_candidate: bool,
+    /// Preferred sampled file for automatic details. Manual paths stay independent.
+    pub automatic_log: AnyoneSubcallStream,
 }
 
 /// Arrays and UTF-8 slices (NULL = absent; non-NULL with length zero = empty)
@@ -447,6 +457,8 @@ pub enum AnyoneSubcallStream {
     AnyoneSubcallStdout = 0,
     AnyoneSubcallStderr = 1,
     AnyoneSubcallResult = 2,
+    /// No automatic candidate. Not a valid follow request.
+    AnyoneSubcallNoStream = 3,
 }
 
 #[repr(u32)]
@@ -558,6 +570,8 @@ pub struct AnyoneWorkspaceEvent {
     /// History outcome only. An empty history has a non-NULL list with zero rows.
     pub history: *const AnyoneHistoryList,
     pub subcall_timeline: *const AnyoneSubcallTimeline,
+    /// A workspace-local subcall ID for a notification, zero for session-only delivery.
+    pub notification_subcall_id: u64,
 }
 
 /// True for an explicit, nonempty ANYONE_HOME. No file or process queries.
@@ -806,6 +820,37 @@ pub unsafe extern "C" fn anyone_workspace_create_session(
     }
 }
 
+/// Queues a session using the previewed preset plus one-time model and effort.
+/// Empty values request CLI defaults. This never edits the preset.
+///
+/// # Safety
+/// Pass a live workspace or NULL, writable request output and readable text ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_create_picked_session(
+    ws: *const AnyoneWorkspace,
+    project_id: i64,
+    cwd: AnyoneText,
+    profile_id: i64,
+    revision: u64,
+    model: AnyoneText,
+    effort: AnyoneText,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: the inputs are borrowed only until the command owns its data.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.queue_picked_session(
+                project_id,
+                workspace::path(cwd)?,
+                profile_id,
+                revision,
+                workspace::text(model)?.to_owned(),
+                workspace::text(effort)?.to_owned(),
+            )
+        })
+    }
+}
+
 /// Queues a new session with the current default shell profile only.
 /// Empty cwd uses the project's root. Without a default shell, reports
 /// AnyoneMissingTerminalProfile unless the user explicitly requested a rebuild.
@@ -962,6 +1007,20 @@ pub unsafe extern "C" fn anyone_workspace_rename_session(
             ws.rename_session(uuid.into(), workspace::text(title)?.into())
         })
     }
+}
+
+/// Opt in to one background notification per subcall and warning category.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_set_subcall_alerts(
+    ws: *const AnyoneWorkspace,
+    enabled: bool,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller keeps both pointers live through this submission.
+    unsafe { workspace::submit(ws, request, |ws| ws.set_subcall_alerts(enabled)) }
 }
 
 /// Queues App foreground/background state.

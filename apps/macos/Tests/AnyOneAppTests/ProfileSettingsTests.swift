@@ -5,6 +5,65 @@ import Testing
 @testable import AnyOneApp
 
 struct ProfileSettingsTests {
+  @Test @MainActor func settingsListUsesActualPresetRowsAndBothPickersKeepCustomValues() throws {
+    _ = NSApplication.shared
+    var commands: [WorkspaceRuntime.Command] = []
+    let settings = ProfileSettingsWindow { command, _ in commands.append(command) }
+    let root = try #require(settings.window.contentView)
+    let codex = profile(id: 2)
+    let shell = WorkspaceSnapshot.Profile(
+      id: 5, agentKind: "shell", name: "终端", model: nil, effort: nil,
+      optionAsAlt: AnyoneAltBoth.rawValue, isDefault: true)
+    settings.receive([codex, shell])
+    settings.select(codex.id)
+    root.layoutSubtreeIfNeeded()
+    let table = try #require(control(NSTableView.self, labeled: "启动预设列表", in: root))
+    #expect(table.numberOfRows == 2)
+    #expect(table.selectedRow == 0)
+    let model = try #require(control(NSComboBox.self, labeled: "模型", in: root))
+    let effort = try #require(control(NSComboBox.self, labeled: "思考档位", in: root))
+    #expect(model.isEditable && effort.isEditable)
+    #expect(model.frame.width > 200 && effort.frame.width > 200)
+    #expect((model.objectValues as? [String])?.contains("gpt-6.2-sol") == true)
+    #expect((effort.objectValues as? [String])?.contains("xhigh") == true)
+    model.selectItem(withObjectValue: "gpt-6.2-sol")
+    effort.selectItem(withObjectValue: "xhigh")
+    #expect(commands.count == 2)
+    guard case .updateProfile(2, .model, "gpt-6.2-sol")? = commands.first,
+      case .updateProfile(2, .effort, "xhigh")? = commands.last
+    else {
+      Issue.record("模型和思考档位应独立提交")
+      return
+    }
+    settings.select(shell.id)
+    #expect(table.selectedRow == 1)
+    settings.select(codex.id)
+    settings.commit(.model, value: "custom:model")
+    #expect(settings.value(for: .model) == "custom:model")
+  }
+
+  @Test @MainActor func subcallSwitchesAreIndependentAndLoadingDoesNotWriteBack() throws {
+    _ = NSApplication.shared
+    let settings = ProfileSettingsWindow(instance: .isolated(42))
+    var changes: [SubcallPreferences] = []
+    settings.onSubcallsChanged = { changes.append($0) }
+    func switches(_ view: NSView) -> [NSSwitch] {
+      view.subviews.compactMap { $0 as? NSSwitch } + view.subviews.flatMap(switches)
+    }
+    let controls = switches(try #require(settings.window.contentView))
+    let automatic = try #require(controls.first { $0.accessibilityLabel() == "子调用自动显示详情" })
+    let alerts = try #require(controls.first { $0.accessibilityLabel() == "子调用后台告警通知" })
+    #expect(automatic.state == .off && alerts.state == .off)
+    settings.subcallPreferences = .init(autoOpen: true, alerts: false)
+    #expect(automatic.state == .on && changes.isEmpty)
+    alerts.state = .on
+    alerts.sendAction(alerts.action, to: alerts.target)
+    #expect(changes == [.init(autoOpen: true, alerts: true)])
+    automatic.state = .off
+    automatic.sendAction(automatic.action, to: automatic.target)
+    #expect(changes.last == .init(autoOpen: false, alerts: true))
+  }
+
   @Test @MainActor func validatesBeforeSavingAndDisplaysCoreErrorsInTheField() {
     _ = NSApplication.shared
     var submissions: [WorkspaceRuntime.Command] = []
@@ -43,6 +102,34 @@ struct ProfileSettingsTests {
     #expect(settings.fieldError(.name) == "核心拒绝了名称。")
     settings.commit(.extraArgs, value: "--no-daemon")
     #expect(submissions.count == 1)
+  }
+
+  @Test @MainActor func revertingAFailedEditClearsOnlyThatFieldWithoutSavingAgain() {
+    _ = NSApplication.shared
+    var writes = 0
+    let settings = ProfileSettingsWindow { _, reply in
+      writes += 1
+      reply?(.failure(.init(status: AnyoneInvalidArgument.rawValue, detail: "保存失败。")))
+    }
+    let first = profile(id: 1)
+    let second = profile(id: 2)
+    settings.receive([first, second])
+    settings.commit(.name, value: "新名字")
+    settings.commit(.effort, value: "high")
+    #expect(settings.fieldError(.name) == "保存失败。")
+    #expect(settings.fieldError(.effort) == "保存失败。")
+    settings.select(second.id)
+    settings.commit(.effort, value: "high")
+    settings.select(first.id)
+    settings.commit(.effort, value: "")
+    #expect(settings.value(for: .effort).isEmpty)
+    #expect(settings.fieldError(.effort) == nil)
+    #expect(settings.fieldError(.name) == "保存失败。")
+    settings.select(second.id)
+    #expect(settings.fieldError(.effort) == "保存失败。")
+    settings.select(first.id)
+    #expect(settings.fieldError(.effort) == nil)
+    #expect(writes == 3)
   }
 
   @Test @MainActor func longArgumentsKeepTheEntireCommandInTheFixedWidthForm() throws {

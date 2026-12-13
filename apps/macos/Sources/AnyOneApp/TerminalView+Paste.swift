@@ -41,6 +41,7 @@ extension TerminalView {
     allowUnsafe: Bool = false, payload read: @escaping @Sendable () -> TerminalPaste?
   ) {
     guard acceptsWrites, let input = inputSession else { return }
+    noteInteraction()
     let revision = bindingRevision
     enqueueInput { [weak self] in
       guard let payload = read() else { return }

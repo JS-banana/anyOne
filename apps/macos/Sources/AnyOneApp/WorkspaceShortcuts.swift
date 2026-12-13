@@ -68,9 +68,18 @@ class WorkspaceWindow: NSWindow {
   var instance: WorkspaceInstance = .standard
   var handleShortcut: ((WorkspaceShortcut.Action) -> Bool)?
   var handleLogEscape: (() -> Bool)?
+  var dismissGuide: (() -> Void)?
+  private(set) var lastTerminalInput = -Double.infinity
   var handlePopoverKey: ((NSEvent) -> Bool)?
 
   override func sendEvent(_ event: NSEvent) {
+    if event.type == .keyDown, firstResponder is TerminalView {
+      lastTerminalInput = CACurrentMediaTime()
+    }
+    switch event.type {
+    case .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel: dismissGuide?()
+    default: break
+    }
     if event.type == .keyDown, attachedSheet == nil, handlePopoverKey?(event) == true { return }
     if event.type == .keyDown, event.keyCode == 53, attachedSheet == nil,
       event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty,
@@ -131,10 +140,6 @@ extension MainWindow: NSMenuItemValidation {
 
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
     switch menuItem.action {
-    case #selector(createFromPreset(_:)):
-      return isValidPresetItem(menuItem)
-    case #selector(openSettings):
-      return workspace != nil && onOpenSettings != nil
     case #selector(runShortcut(_:)):
       guard let action = menuItem.representedObject as? WorkspaceShortcut.Action else {
         return false
@@ -163,6 +168,7 @@ extension MainWindow: NSMenuItemValidation {
   }
 
   private func canPerform(_ action: WorkspaceShortcut.Action) -> Bool {
+    if pickingProfile { return action == .close }
     let historyShortcut = action == .history || action == .reopenLatest
     guard window.attachedSheet == nil,
       window.isKeyWindow || (historyShortcut && historyHasKeyWindow)
@@ -207,7 +213,8 @@ extension MainWindow: NSMenuItemValidation {
       if let id = WorkspacePresentation.cycle(visibleSessionIDs, from: selection, by: offset) {
         selectSession(id)
       }
-    case .close: closeSelectedSession(nil)
+    case .close:
+      if pickingProfile { closePicker() } else { closeSelectedSession(nil) }
     case .changes:
       if let project = selectedGitProject { openChanges(project.id) }
     case .history: openHistory()

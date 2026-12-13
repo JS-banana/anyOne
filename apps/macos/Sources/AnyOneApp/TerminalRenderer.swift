@@ -6,6 +6,7 @@ import QuartzCore
 
 struct TerminalCursorGeometry: Equatable, Sendable {
   let cellFromTop: CGRect
+  let visible: Bool
   let textFace: TerminalFonts.TextFace
   let foreground: UInt32
   let background: UInt32
@@ -20,6 +21,7 @@ struct TerminalCursorGeometry: Equatable, Sendable {
     self.scale = scale
     self.textFace = textFace
     let cursor = frame.cursor
+    visible = cursor.visible
     let col = cursor.wide_tail && cursor.x > 0 ? cursor.x - 1 : cursor.x
     cellFromTop = CGRect(
       x: CGFloat(metrics.inset.x + Int(col) * metrics.width) / scale,

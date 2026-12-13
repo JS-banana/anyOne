@@ -12,6 +12,11 @@ enum WorkspaceSubcallStream: CaseIterable, Sendable {
     }
   }
 
+  init?(code: UInt32) {
+    guard let stream = Self.allCases.first(where: { $0.code == code }) else { return nil }
+    self = stream
+  }
+
   var label: String {
     switch self {
     case .stderr: "stderr"
@@ -52,8 +57,7 @@ struct WorkspaceSubcallLog: Sendable {
   }
 
   init?(_ borrowed: AnyoneSubcallLog) {
-    guard let stream = WorkspaceSubcallStream.allCases.first(where: { $0.code == borrowed.stream })
-    else { return nil }
+    guard let stream = WorkspaceSubcallStream(code: borrowed.stream) else { return nil }
     let stopReason: StopReason? =
       switch borrowed.stop_reason {
       case AnyoneSubcallLogFollowing.rawValue: nil
