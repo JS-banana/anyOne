@@ -5,6 +5,43 @@ import Testing
 @testable import AnyOneApp
 
 struct ProfileSettingsTests {
+  @Test @MainActor func settingsListUsesActualPresetRowsAndBothPickersKeepCustomValues() throws {
+    _ = NSApplication.shared
+    var commands: [WorkspaceRuntime.Command] = []
+    let settings = ProfileSettingsWindow { command, _ in commands.append(command) }
+    let root = try #require(settings.window.contentView)
+    let codex = profile(id: 2)
+    let shell = WorkspaceSnapshot.Profile(
+      id: 5, agentKind: "shell", name: "终端", model: nil, effort: nil,
+      optionAsAlt: AnyoneAltBoth.rawValue, isDefault: true)
+    settings.receive([codex, shell])
+    settings.select(codex.id)
+    root.layoutSubtreeIfNeeded()
+    let table = try #require(control(NSTableView.self, labeled: "启动预设列表", in: root))
+    #expect(table.numberOfRows == 2)
+    #expect(table.selectedRow == 0)
+    let model = try #require(control(NSComboBox.self, labeled: "模型", in: root))
+    let effort = try #require(control(NSComboBox.self, labeled: "思考档位", in: root))
+    #expect(model.isEditable && effort.isEditable)
+    #expect(model.frame.width > 200 && effort.frame.width > 200)
+    #expect((model.objectValues as? [String])?.contains("gpt-6.2-sol") == true)
+    #expect((effort.objectValues as? [String])?.contains("xhigh") == true)
+    model.selectItem(withObjectValue: "gpt-6.2-sol")
+    effort.selectItem(withObjectValue: "xhigh")
+    #expect(commands.count == 2)
+    guard case .updateProfile(2, .model, "gpt-6.2-sol")? = commands.first,
+      case .updateProfile(2, .effort, "xhigh")? = commands.last
+    else {
+      Issue.record("模型和思考档位应独立提交")
+      return
+    }
+    settings.select(shell.id)
+    #expect(table.selectedRow == 1)
+    settings.select(codex.id)
+    settings.commit(.model, value: "custom:model")
+    #expect(settings.value(for: .model) == "custom:model")
+  }
+
   @Test @MainActor func validatesBeforeSavingAndDisplaysCoreErrorsInTheField() {
     _ = NSApplication.shared
     var submissions: [WorkspaceRuntime.Command] = []
