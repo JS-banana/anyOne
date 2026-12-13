@@ -14,14 +14,31 @@ extension MainWindow {
   @objc func addProject(_ sender: Any?) {
     guard workspace != nil else { return }
     chooseDirectory(prompt: "添加项目", directory: nil) { [weak self] url in
-      self?.workspace?.submit(.addProject(url.path)) { [weak self] result in
-        switch result {
-        case .success(.project(let id)):
-          self?.projectContext = id
-          self?.revealProject(id)
-        case .failure(let error): self?.showCommandError("无法添加项目", error.message)
-        default: break
-        }
+      self?.submitProject(url)
+    }
+  }
+
+  func addDroppedProject(_ url: URL) {
+    guard workspace != nil, window.attachedSheet == nil else { return }
+    Task { [weak self] in
+      let directory = await onUtility { Self.existingDirectory(url.path) }
+      guard let self, self.window.isVisible, self.window.attachedSheet == nil else { return }
+      guard let directory else {
+        self.showCommandError("无法添加项目", "请从访达拖入一个可访问的文件夹。")
+        return
+      }
+      self.submitProject(directory)
+    }
+  }
+
+  private func submitProject(_ url: URL) {
+    workspace?.submit(.addProject(url.path)) { [weak self] result in
+      switch result {
+      case .success(.project(let id)):
+        self?.projectContext = id
+        self?.revealProject(id)
+      case .failure(let error): self?.showCommandError("无法添加项目", error.message)
+      default: break
       }
     }
   }
@@ -307,7 +324,10 @@ extension MainWindow {
     guard case .isolated = instance else { return nil }
     let alert = NSAlert()
     alert.messageText = instance.title(prompt)
-    alert.informativeText = "输入文件夹的完整路径。测试实例不会记住上次选择的目录。"
+    alert.informativeText =
+      prompt == "添加项目"
+      ? "也可取消后把文件夹拖到侧栏。测试实例不记住上次选择的目录。"
+      : "输入文件夹的完整路径。测试实例不会记住上次选择的目录。"
     let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 378, height: 24))
     field.setAccessibilityLabel("文件夹路径")
     field.placeholderString = "/Users/…"

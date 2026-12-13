@@ -107,7 +107,8 @@ struct UISnapshot: Sendable {
 
     guard let mainPNG = main.snapshotPNG(), let emptyPNG = welcome.snapshotPNG(),
       let recoveryPNG = recovery.snapshotPNG(), let drawerPNG = expanded.snapshotPNG(),
-      let mixedPNG = mixed.snapshotPNG()
+      let mixedPNG = mixed.snapshotPNG(),
+      let companionPNG = mixed.snapshotCompanionPNG()
     else {
       throw Failure.window
     }
@@ -208,6 +209,7 @@ struct UISnapshot: Sendable {
         try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
         try stoppedDrawerPNG.write(to: output(withSuffix: "subcall-log-stopped"), options: .atomic)
         try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
+        try companionPNG.write(to: output(withSuffix: "companion"), options: .atomic)
         try timelinePNG.write(to: output(withSuffix: "subcall-timeline"), options: .atomic)
         try conflictPNG.write(to: output(withSuffix: "subcall-conflict"), options: .atomic)
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
