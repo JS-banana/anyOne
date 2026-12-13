@@ -372,6 +372,60 @@ fn suspension_resume_and_exec_replacement_keep_the_shell_owner() {
 }
 
 #[test]
+fn replayed_agent_title_is_not_a_shell_title_after_live_exit() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let (mut client, owner, id) = launch(&f);
+    client
+        .workspace
+        .runtime()
+        .write(id, b"printf '\\033]2;before\\007'\n")
+        .unwrap();
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.title.as_deref() == Some("before")));
+    drop(client);
+
+    // A plain shell with no Agent reports still restores its title.
+    let mut client = f.open();
+    let restored = client
+        .snapshot(|s| {
+            session(s, owner)
+                .is_some_and(|r| r.title.as_deref() == Some("before") && r.core_id.is_some())
+        })
+        .0;
+    let id = session(&restored, owner).unwrap().core_id.unwrap();
+    client.workspace.runtime().write(id, b"codex\n").unwrap();
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.shell_agent == Some("codex")));
+    client.workspace.runtime().write(id, b"t\n").unwrap();
+    client
+        .snapshot(|s| session(s, owner).is_some_and(|r| r.shell_status == Some(Lifecycle::Ready)));
+    drop(client);
+
+    // Reconnect while the Agent's title is the last one in the replay.
+    let mut client = f.open();
+    let attached = client
+        .snapshot(|s| session(s, owner).is_some_and(|r| r.core_id.is_some()))
+        .0;
+    let id = session(&attached, owner).unwrap().core_id.unwrap();
+    client.wait(|event| matches!(event, Seen::ProgramReport{id: core,replay:true,..} if *core==id));
+    client.workspace.runtime().write(id, b"w\n").unwrap();
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.shell_agent == Some("codex")));
+    client.queued.clear();
+    client.workspace.runtime().write(id, b"c\n").unwrap();
+    let snapshot = client
+        .snapshot(|s| session(s, owner).is_some_and(|r| r.shell_agent.is_none()))
+        .0;
+    assert_eq!(session(&snapshot, owner).unwrap().title.as_deref(), None);
+    client
+        .workspace
+        .runtime()
+        .write(id, b"printf '\\033]2;fresh\\007'\n")
+        .unwrap();
+    client.snapshot(|s| session(s, owner).is_some_and(|r| r.title.as_deref() == Some("fresh")));
+    let close = client.workspace.close_session(owner).unwrap();
+    client.result(close).unwrap();
+}
+
+#[test]
 fn replay_cannot_relabel_a_shell_until_a_new_matching_report_arrives() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
