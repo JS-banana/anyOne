@@ -114,6 +114,7 @@ struct Session {
 #[derive(Debug, PartialEq, Eq)]
 struct CopiedSubcall {
     id: u64,
+    parent_id: u64,
     session: AnyoneUuid,
     pid: i32,
     started_at_ms: i64,
@@ -222,6 +223,7 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                         .iter()
                         .map(|c| CopiedSubcall {
                             id: c.id,
+                            parent_id: c.parent_id,
                             session: c.session,
                             pid: c.pid,
                             started_at_ms: c.started_at_ms,
@@ -932,6 +934,7 @@ fn workspace_abi_copies_real_subcall_and_follows_its_log() {
     fs::write(
         &fake,
         r#"#!/bin/sh
+./agy --add-dir '-p' -p '--model=SECRET' --effort=SECRET &
 printf 'first result\n' > result
 printf 'ERROR: not logged in.\n' >&2
 printf '%s\n' "$$" > ready
@@ -960,7 +963,6 @@ while [ ! -e finish ]; do /bin/sleep .025; done
                 --resume --system-prompt '--model=gpt-SECRET' --from-pr --append-system-prompt '-m SECRET' \
                 --settings '--effort=SECRET' --mcp-config '--model=SECRET' \
                 -- 'literal --model=SECRET -m SECRET --effort=SECRET' &
-            ./agy --add-dir '-p' -p '--model=SECRET' --effort=SECRET &
             wait
         "#]
             .map(Into::into).to_vec(),
@@ -1028,6 +1030,11 @@ while [ ! -e finish ]; do /bin/sleep .025; done
     }
     let call = snapshot.subcalls.iter().find(|c| c.pid == pid).unwrap();
     assert_ne!(call.id, 0);
+    assert_eq!(call.parent_id, 0);
+    for other in &snapshot.subcalls {
+        let nested = other.strings[0].as_deref() == Some("agy");
+        assert_eq!(other.parent_id, if nested { call.id } else { 0 });
+    }
     assert_eq!(call.session, uuid.into());
     assert_eq!(call.pid, pid);
     assert_eq!(

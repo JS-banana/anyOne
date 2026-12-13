@@ -170,6 +170,8 @@ fn subcall_snapshot(call: &state::SubcallSnapshot) -> AnyoneSubcallSnapshot {
     };
     AnyoneSubcallSnapshot {
         id: call.id,
+        parent_id: call.parent_id.unwrap_or_default(),
+        event_log: call.event_log,
         session: call.session.into(),
         pid: call.pid,
         agent_kind: AnyoneText::borrowed(call.agent_kind.as_str()),
@@ -243,6 +245,7 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         .iter()
         .map(|p| AnyoneProfileSnapshot {
             id: p.id,
+            revision: p.revision,
             agent_kind: AnyoneText::borrowed(&p.agent_kind),
             name: AnyoneText::borrowed(&p.name),
             model: optional(p.model.as_deref()),

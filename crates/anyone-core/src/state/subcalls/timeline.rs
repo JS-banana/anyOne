@@ -19,6 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod agy;
+pub(super) use agy::AgyLog;
+
 const MAX_ITEMS: usize = 200;
 const MAX_TEXT: usize = 8192;
 const MAX_TOTAL: usize = 128 * 1024;
@@ -338,38 +341,61 @@ impl Reader {
         if self.content.task { Reading } else { Waiting }
     }
 
+    // Return whether the call row lost its verified events entry.
     fn tick(
         &mut self,
-        call: &Call,
+        call: &mut Call,
         now: Instant,
         events: &Events,
         round: &mut transcripts::ReadRound,
-    ) {
+    ) -> bool {
         use TimelineStatus::*;
+        let mut revoked = false;
         let old = (
             self.content.sequence,
             self.content.omitted,
             self.content.tokens,
         );
         self.due = None;
-        let status = match &call.rollout {
-            Link::Bound(turn) => self.read(
-                turn,
-                call.details
-                    .cwd
-                    .as_deref()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default(),
-                call.ended.is_some(),
-                now,
-                round,
-            ),
-            Link::Seeking(_) if call.ended.is_none() => {
-                self.due = Some(now + SCAN_INTERVAL);
-                Waiting
+        let status = if let Some(output) = call.agy_log.as_deref_mut() {
+            match output.read(round) {
+                Ok(content) => {
+                    self.content = content;
+                    Complete
+                }
+                Err(Waiting) if self.final_reads < 2 => {
+                    self.final_reads += 1;
+                    self.due = Some(now + Duration::from_millis(250));
+                    Waiting
+                }
+                // A busy read round ends this subscription, but the
+                // user can reopen it to verify the original receipt again.
+                Err(Waiting) => Unavailable,
+                Err(status) => {
+                    revoked = output.revoke();
+                    status
+                }
             }
-            Link::Conflict(_) => Conflict,
-            Link::Unavailable | Link::Seeking(_) => Unavailable,
+        } else {
+            match &call.rollout {
+                Link::Bound(turn) => self.read(
+                    turn,
+                    call.details
+                        .cwd
+                        .as_deref()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default(),
+                    call.ended.is_some(),
+                    now,
+                    round,
+                ),
+                Link::Seeking(_) if call.ended.is_none() => {
+                    self.due = Some(now + SCAN_INTERVAL);
+                    Waiting
+                }
+                Link::Conflict(_) => Conflict,
+                Link::Unavailable | Link::Seeking(_) => Unavailable,
+            }
         };
         if matches!(status, Conflict | Replaced | Unavailable) {
             self.content = Content::default();
@@ -378,7 +404,7 @@ impl Reader {
         if self.last_status == Some(status)
             && old == (content.sequence, content.omitted, content.tokens)
         {
-            return;
+            return revoked;
         }
         self.last_status = Some(status);
         events(Event::SubcallTimeline(TimelineSnapshot {
@@ -391,6 +417,7 @@ impl Reader {
             omitted: content.omitted,
             items: &content.items,
         }));
+        revoked
     }
 }
 
@@ -400,23 +427,27 @@ impl Observer {
         now: Instant,
         events: &Events,
         round: &mut transcripts::ReadRound,
-    ) {
+    ) -> bool {
         let Some(reader) = &mut self.timeline else {
-            return;
+            return false;
         };
-        let Some(call) = self.calls.iter().find(|call| call.id == reader.id) else {
+        let Some(call) = self.calls.iter_mut().find(|call| call.id == reader.id) else {
             self.timeline = None;
-            return;
+            return false;
         };
         if reader.due.is_some_and(|t| t <= now)
             || matches!(call.rollout, Link::Conflict(_))
                 && reader.last_status != Some(TimelineStatus::Conflict)
         {
-            if round.full() && matches!(call.rollout, Link::Bound(_)) {
+            if round.full()
+                && (matches!(call.rollout, Link::Bound(_))
+                    || call.agy_log.as_deref().is_some_and(AgyLog::available))
+            {
                 reader.due = Some(Instant::now() + Duration::from_millis(10));
-                return;
+                return false;
             }
-            reader.tick(call, now, events, round);
+            return reader.tick(call, now, events, round);
         }
+        false
     }
 }

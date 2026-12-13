@@ -174,7 +174,7 @@ pub(crate) fn data_directory(
     }
 }
 
-fn agy_transcript(directory: &Path, id: &str) -> Option<PathBuf> {
+pub(crate) fn agy_transcript(directory: &Path, id: &str) -> Option<PathBuf> {
     is_file_component(id).then(|| {
         directory
             .join("brain")

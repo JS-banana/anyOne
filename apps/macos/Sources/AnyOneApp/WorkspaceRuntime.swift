@@ -256,6 +256,16 @@ final class WorkspaceHandle: @unchecked Sendable {
         withTerminalText(cwd ?? "") {
           anyone_workspace_create_session(raw, project, $0, profile, &request)
         }
+      case .createPickedSession(
+        let project, let cwd, let profile, let revision, let model, let effort):
+        withTerminalText(cwd ?? "") { cwd in
+          withTerminalText(model) { model in
+            withTerminalText(effort) { effort in
+              anyone_workspace_create_picked_session(
+                raw, project, cwd, profile, revision, model, effort, &request)
+            }
+          }
+        }
       case .createTerminal(let project, let cwd, let rebuild):
         withTerminalText(cwd ?? "") {
           anyone_workspace_create_terminal(raw, project, $0, rebuild, &request)
@@ -305,6 +315,9 @@ final class WorkspaceRuntime {
     case removeProfile(Int64)
     case setDefaultProfile(Int64)
     case createSession(projectID: Int64, cwd: String? = nil, profileID: Int64)
+    case createPickedSession(
+      projectID: Int64, cwd: String?, profileID: Int64, revision: UInt64, model: String,
+      effort: String)
     case createTerminal(projectID: Int64, cwd: String?, rebuildIfMissing: Bool = false)
     case focus(UUID)
     case confirmRecovery(UUID)

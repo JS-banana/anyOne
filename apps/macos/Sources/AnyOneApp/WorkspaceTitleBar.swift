@@ -92,18 +92,19 @@ struct WorkspaceTitleBar: View {
   }
 
   private func row(_ detail: Detail, sideReserve: CGFloat) -> some View {
-    TitleRowLayout(sideReserve: sideReserve, projectLeading: projectLeading) {
+    TitleRowLayout(
+      sideReserve: sideReserve, projectLeading: projectLeading,
+      balanceTrailing: detail == .minimal && !content.remaining.isEmpty
+        ? WorkspaceHistoryPopover.buttonWidth + WorkspaceQuotaPopover.buttonWidth + 30 : nil
+    ) {
       projectName
-      if instance == .standard {
-        projectBranch
-      } else {
-        ViewThatFits(in: .horizontal) {
-          projectBranch
-          Color.clear.frame(width: 0, height: 0)
-        }
-      }
+      projectBranch
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .clipped()
       if let session = content.session {
         capsule(session, detail: detail)
+      } else if !content.remaining.isEmpty {
+        RemainingQuotaStrip(pools: content.remaining, detail: detail, open: openQuotas)
       } else {
         Color.clear.frame(width: 0, height: 0)
       }
@@ -119,7 +120,7 @@ struct WorkspaceTitleBar: View {
         .foregroundStyle(projectColor)
         .lineLimit(1)
         .truncationMode(.middle)
-        .help(name)
+        .help([name, content.branch].compactMap { $0 }.joined(separator: " · "))
         .accessibilityLabel("项目 \(name)")
     } else {
       Color.clear.frame(width: 0, height: 0)
@@ -266,6 +267,7 @@ struct WorkspaceTitleBar: View {
 private struct TitleRowLayout: Layout {
   let sideReserve: CGFloat
   let projectLeading: CGFloat
+  let balanceTrailing: CGFloat?
 
   func sizeThatFits(
     proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
@@ -277,17 +279,27 @@ private struct TitleRowLayout: Layout {
     in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
   ) {
     let center = subviews[2]
-    let centerWidth = min(idealWidth(center), max(0, bounds.width - 2 * sideReserve))
+    let left = bounds.minX + projectLeading
+    // With no selection, use the space freed by the hidden metrics to
+    // preserve both the project and the remaining balances at minimum width.
+    let start = left + min(72, idealWidth(subviews[0])) + 10
+    let end = bounds.maxX - (balanceTrailing ?? sideReserve)
+    let capacity = balanceTrailing != nil ? end - start : bounds.width - 2 * sideReserve
+    let centerWidth = min(idealWidth(center), max(0, capacity))
+    let centered = bounds.midX - centerWidth / 2
+    let x = min(end - centerWidth, max(start, centered))
     center.place(
-      at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center,
+      at: CGPoint(x: x + centerWidth / 2, y: bounds.midY), anchor: .center,
       proposal: ProposedViewSize(width: centerWidth, height: bounds.height))
 
-    let left = bounds.minX + projectLeading
     let gap: CGFloat = 6
-    let available = max(0, bounds.midX - centerWidth / 2 - 8 - left)
-    let branchWidth = min(idealWidth(subviews[1]), 120, available * 0.55)
-    let nameWidth = min(
-      idealWidth(subviews[0]), max(0, available - branchWidth - (branchWidth > 0 ? gap : 0)))
+    let available = max(0, x - 8 - left)
+    // Never leave just the branch icon or a clipped first character.
+    let name = idealWidth(subviews[0])
+    let branch = idealWidth(subviews[1])
+    let spare = max(0, available - min(72, name) - gap)
+    let branchWidth = spare >= min(60, branch) ? min(branch, 120, spare) : 0
+    let nameWidth = min(name, max(0, available - branchWidth - (branchWidth > 0 ? gap : 0)))
     subviews[0].place(
       at: CGPoint(x: left, y: bounds.midY), anchor: .leading,
       proposal: ProposedViewSize(width: nameWidth, height: bounds.height))

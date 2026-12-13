@@ -110,7 +110,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     let main = MainWindow(
       size: NSSize(width: 1080, height: 720), terminal: terminal, instance: instance)
     mainWindow = main
-    main.onOpenSettings = { [weak self] in self?.showProfileSettings() }
+    main.onOpenSettings = { [weak self] id in self?.presentProfileSettings(selecting: id) }
     main.window.contentMinSize = NSSize(width: 720, height: 440)
     main.window.animationBehavior = .none
     main.window.center()
@@ -413,7 +413,9 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  @objc private func showProfileSettings() {
+  @objc private func showProfileSettings() { presentProfileSettings(selecting: nil) }
+
+  private func presentProfileSettings(selecting id: Int64?) {
     guard !terminating, let workspace else { return }
     if profileSettings == nil {
       let settings = ProfileSettingsWindow(instance: instance) {
@@ -437,6 +439,9 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       _ = workspace.observe { [weak settings] snapshot in settings?.receive(snapshot.profiles) }
       if let snapshot = workspace.snapshot { settings.receive(snapshot.profiles) }
       profileSettings = settings
+    }
+    if let id, workspace.snapshot?.profiles.contains(where: { $0.id == id }) == true {
+      profileSettings?.select(id)
     }
     profileSettings?.show()
   }
