@@ -63,6 +63,31 @@ struct WorkspaceSubcallWindowTests {
     #expect(stopped == 1 && main.subcallDrawer == nil)
   }
 
+  @Test func piLogKeepsItsWarningAndCannotBePromotedByALateTimeline() throws {
+    _ = NSApplication.shared
+    let now = Date()
+    let call = WorkspaceSnapshot.Subcall(
+      id: 4, session: UUID(), pid: 17, agentKind: "pi", model: nil, effort: nil,
+      cwd: "/tmp", startedAt: now, endedAt: now, cpuNS: 0, stdinKind: 0,
+      stdoutPath: "/tmp/events.jsonl", stderrPath: "/tmp/warning", resultPath: nil,
+      warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit – fixture")
+    let drawer = WorkspaceSubcallDrawer(call: call, now: now)
+    drawer.select(.stdout)
+    drawer.receive(
+      WorkspaceSubcallTimeline(
+        id: call.id, subscription: 1, status: .complete,
+        items: [.init(id: 1, kind: .reply, text: "different run")]))
+    #expect(drawer.timeline == nil && drawer.stream == .stdout)
+    let details = try #require(drawer.subviews.compactMap { $0 as? NSStackView }.first)
+    let warning = details.arrangedSubviews.compactMap { $0 as? NSTextField }
+      .first { $0.stringValue.contains("usage limit – fixture") }
+    #expect(warning?.isHidden == false)
+    let pages = try #require(
+      details.arrangedSubviews.compactMap { $0 as? NSStackView }
+        .flatMap(\.arrangedSubviews).compactMap { $0 as? NSSegmentedControl }.first)
+    #expect(pages.isHidden)
+  }
+
   @Test func timelinePreviewMarksTruncationAndPreservesTheFullText() {
     let prefix = String(repeating: "甲", count: 95) + "👩🏽‍💻"
     let exact = WorkspaceSubcallTimeline.Entry(id: 1, kind: .task, text: prefix)
