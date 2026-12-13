@@ -243,6 +243,8 @@ pub struct AnyoneGitChangeList {
 #[repr(C)]
 pub struct AnyoneProfileSnapshot {
     pub id: i64,
+    /// Workspace-local version of the preset list, for the session picker only.
+    pub revision: u64,
     pub agent_kind: AnyoneText,
     pub name: AnyoneText,
     pub model: AnyoneText,
@@ -802,6 +804,37 @@ pub unsafe extern "C" fn anyone_workspace_create_session(
     unsafe {
         workspace::submit(ws, request, |ws| {
             ws.queue_session(project_id, workspace::path(cwd)?, profile_id)
+        })
+    }
+}
+
+/// Queues a session using the previewed preset plus one-time model and effort.
+/// Empty values request CLI defaults. This never edits the preset.
+///
+/// # Safety
+/// Pass a live workspace or NULL, writable request output and readable text ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_create_picked_session(
+    ws: *const AnyoneWorkspace,
+    project_id: i64,
+    cwd: AnyoneText,
+    profile_id: i64,
+    revision: u64,
+    model: AnyoneText,
+    effort: AnyoneText,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: the inputs are borrowed only until the command owns its data.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.queue_picked_session(
+                project_id,
+                workspace::path(cwd)?,
+                profile_id,
+                revision,
+                workspace::text(model)?.to_owned(),
+                workspace::text(effort)?.to_owned(),
+            )
         })
     }
 }

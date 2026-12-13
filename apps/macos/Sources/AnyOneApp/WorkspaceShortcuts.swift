@@ -110,10 +110,6 @@ extension MainWindow: NSMenuItemValidation {
 
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
     switch menuItem.action {
-    case #selector(createFromPreset(_:)):
-      return isValidPresetItem(menuItem)
-    case #selector(openSettings):
-      return workspace != nil && onOpenSettings != nil
     case #selector(runShortcut(_:)):
       guard let action = menuItem.representedObject as? WorkspaceShortcut.Action else {
         return false
@@ -139,6 +135,7 @@ extension MainWindow: NSMenuItemValidation {
   }
 
   private func canPerform(_ action: WorkspaceShortcut.Action) -> Bool {
+    if pickingProfile { return action == .close }
     let historyShortcut = action == .history || action == .reopenLatest
     guard workspace != nil, window.attachedSheet == nil,
       window.isKeyWindow || (historyShortcut && historyHasKeyWindow)
@@ -178,7 +175,8 @@ extension MainWindow: NSMenuItemValidation {
       if let id = WorkspacePresentation.cycle(visibleSessionIDs, from: selection, by: offset) {
         selectSession(id)
       }
-    case .close: closeSelectedSession(nil)
+    case .close:
+      if pickingProfile { closePicker() } else { closeSelectedSession(nil) }
     case .changes:
       if let project = selectedGitProject { openChanges(project.id) }
     case .history: openHistory()
