@@ -1,15 +1,16 @@
 # 2026-12-13 工作区评议
 
-主控先封存草案，Claude Opus（xhigh）和 agy Carbon（high）再分别看同一组八张合成界面，从多终端使用、Mac 交互、性能和无障碍三个角度评议。两份回复互不可见。截图取自不同切片，意见须结合代码和前台核验。
+主控先封存草案，Claude Opus（xhigh）和 agy Carbon（high）分别从多终端使用、Mac 交互、性能与无障碍三个角度评议，互相看不到回复。第一组是八张分支截图，第二组是同一整合版的十个场景。图片只用合成数据。第二组 Carbon 首次超时，缩小相同图片、缩短回答后重试成功。
 
-| 来源 | 建议与取舍 |
+| 来源 | 采纳与取舍 |
 | --- | --- |
-| 主控 | 优先让用户看到输入目标、下一项待处理任务和关闭的后果。保留跨项目总览，调用上下文交给发起方 |
-| Claude | 采纳快捷定位、区分进程和本轮、写明重开的结果。会话紧凑度先从命名和去重复信息入手 |
-| Carbon | 采纳主会话编号与子调用分离、动作和确认文案一致、区分终端与临时 Agent。保持额度来源与时效可查 |
+| 主控 | 优先说明输入目标、下一项待处理任务和关闭的后果。保留跨项目列表，调用上下文交给发起方 |
+| Claude | 采纳活动定位、区分进程与本轮结束、重开前说明结果。保留未读入口，组字时不取消输入 |
+| Carbon | 采纳主会话与子调用分层、关闭提示与实际动作一致、区分终端和临时 Agent。上报过期时不推测额度 |
+| 整合复评 | 两家都指出父子双重高亮、关闭时未说明涉及的子调用。按 [03 §3.1](../../03-architecture-spec.md) 区分选中与查看，确认前说明影响范围 |
 
-单项目视图和全屏切换器都要牺牲一部分跨项目可见性。沿用用户指定的伙伴、流线和顶栏额度，提供静态反馈与主动定位。子调用不占主会话序号，详情浮层不改终端列宽，历史已有方向键和回车。这些以实测为准。
+窄窗里，改变网格会让终端重新折行，另开窗口又增加焦点切换。保留手动覆盖和 Esc 返回，自动详情仅在空间和输入状态允许时出现。静态截图不能证明焦点和持续绘制行为，按真实终端和性能记录判断。
 
-交互细节参考 Apple 对[侧栏层级](https://developer.apple.com/design/human-interface-guidelines/sidebars)、[反馈动效](https://developer.apple.com/design/human-interface-guidelines/motion)与[应用快捷键](https://developer.apple.com/design/human-interface-guidelines/keyboards)的建议。只给高频动作增加按键，深层调用按需展开，提醒可以静止。
+交互参考 Apple 的[侧栏层级](https://developer.apple.com/design/human-interface-guidelines/sidebars)、[反馈动效](https://developer.apple.com/design/human-interface-guidelines/motion)和[应用快捷键](https://developer.apple.com/design/human-interface-guidelines/keyboards)。
 
-本机材料在 `.tmp/coord/companion/product-findings.md` 和 `.dispatch/product-20261213-1155.*.result.md`。
+本机取证见 `.tmp/coord/companion/product-findings.md` 和 `.tmp/coord/session-clarity/workspace-findings.md`。

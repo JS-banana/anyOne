@@ -196,7 +196,9 @@ struct UISnapshot: Sendable {
     guard let active = populated.sessions.first(where: { $0.id == focused }) else {
       throw Failure.window
     }
-    let closing = try sheetPNG(MainWindow.closeAlert(for: active, instance: isolated))
+    let closing = try sheetPNG(
+      MainWindow.closeAlert(
+        for: active, instance: isolated, calls: populated.subcallsBySession[active.id] ?? []))
     let directoryPrompt = try sheetPNG(prompt.alert)
     let written = await onUtility {
       do {

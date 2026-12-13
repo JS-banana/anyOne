@@ -19,6 +19,24 @@ struct WorkspaceSubcallWindowTests {
         == unbound.status.label)
   }
 
+  @Test func closeNamesOnlyLiveCallsIncludingThoseNotListed() {
+    _ = NSApplication.shared
+    let (snapshot, running) = fixture()
+    var session = snapshot.sessions[0]
+    let ended = WorkspaceSnapshot.Subcall(
+      id: 2, session: session.id, pid: 8, agentKind: "pi", model: nil, effort: nil,
+      cwd: "/tmp", startedAt: running.startedAt, endedAt: running.startedAt, cpuNS: 0,
+      stdinKind: 0, stdoutPath: nil, stderrPath: nil, resultPath: nil, warning: 0, warningLine: nil)
+    let idle = MainWindow.closeAlert(for: session, instance: .standard, calls: [ended])
+    #expect(!idle.informativeText.contains("子调用"))
+    session.extraRunningSubcalls = 2
+    let live = MainWindow.closeAlert(
+      for: session, instance: .isolated(12345), calls: [running, ended])
+    #expect(live.informativeText.contains("3 个子调用"))
+    #expect(live.informativeText.contains("中断"))
+    #expect(live.buttons.first?.keyEquivalent == "\r")
+  }
+
   @Test func codexTimelineAndLogReplaceEachOtherAndIgnoreOldSubscriptions() throws {
     _ = NSApplication.shared
     let (snapshot, call) = fixture(agent: "codex")

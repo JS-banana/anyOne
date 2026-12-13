@@ -25,7 +25,8 @@ extension MainWindow {
       }
     }
     if WorkspacePresentation.isLive(session) {
-      let alert = Self.closeAlert(for: session, instance: window.instance)
+      let alert = Self.closeAlert(
+        for: session, instance: window.instance, calls: snapshotValue?.subcallsBySession[id] ?? [])
       alert.beginSheetModal(for: window) { response in
         if response == .alertSecondButtonReturn { close() }
       }
@@ -34,16 +35,19 @@ extension MainWindow {
     }
   }
 
-  static func closeAlert(for session: WorkspaceSnapshot.Session, instance: WorkspaceInstance)
-    -> NSAlert
-  {
+  static func closeAlert(
+    for session: WorkspaceSnapshot.Session, instance: WorkspaceInstance,
+    calls: [WorkspaceSnapshot.Subcall] = []
+  ) -> NSAlert {
     let alert = NSAlert()
     alert.messageText = instance.title("关闭「\(WorkspacePresentation.title(session))」？")
+    let running = calls.lazy.filter(\.isRunning).count + session.extraRunningSubcalls
+    let impact = running > 0 ? "\n\(running) 个子调用可能一并中断。" : ""
     if session.agentKind == "shell" {
-      alert.informativeText = "终端和其中运行的任务将结束。以后从历史打开时，会在原目录启动新终端。"
+      alert.informativeText = "终端和其中的任务将结束。\(impact)\n重开时在原目录启动新终端。"
     } else {
       let name = AgentAppearance.name(session.agentKind)
-      alert.informativeText = "\(name) 进程将结束，会话移入历史。按 ⌘Y 可查看历史会话。"
+      alert.informativeText = "\(name) 进程将结束。\(impact)\n会话将移入历史（⌘Y）。"
     }
     alert.alertStyle = .warning
     alert.addButton(withTitle: "取消").keyEquivalent = "\r"

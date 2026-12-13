@@ -115,7 +115,7 @@ struct WorkspaceSidebarSubcalls: View {
   }
 
   private func subcallRow(_ call: WorkspaceSnapshot.Subcall, now: Date, depth: Int) -> some View {
-    let selected = state.viewedSubcallID == call.id
+    let viewed = state.viewedSubcallID == call.id
     let name = WorkspacePresentation.subcallName(call)
     let identity = row.callName(call)
     let directory = (call.cwd as NSString).lastPathComponent
@@ -179,20 +179,22 @@ struct WorkspaceSidebarSubcalls: View {
         }
         .lineLimit(1)
         .frame(maxWidth: .infinity, alignment: .leading)
-        if depth == 0 {
-          Image(systemName: "chevron.right")
-            .font(.system(size: 8, weight: .semibold))
-            .foregroundStyle(.secondary)
+        if depth == 0 || viewed {
+          Image(systemName: viewed ? "eye" : "chevron.right")
+            .font(.system(size: viewed ? 10 : 8, weight: .semibold))
+            .frame(width: 13)
+            .foregroundStyle(viewed ? Color.primary : .secondary)
+            .accessibilityHidden(true)
         }
       }
       .padding(.horizontal, 5)
       .padding(.vertical, 5)
-      .background(selected ? SidebarAppearance.color(0x293950) : .clear, in: shape)
+      .background(
+        viewed ? Color.primary.opacity(contrast == .increased ? 0.16 : 0.07) : .clear, in: shape
+      )
       .overlay {
-        if selected || focusedCall == call.id {
-          shape.strokeBorder(
-            focusedCall == call.id ? Color.accentColor : SidebarAppearance.connector,
-            lineWidth: focusedCall == call.id ? 2 : 1)
+        if focusedCall == call.id {
+          shape.strokeBorder(Color.accentColor, lineWidth: 2)
         }
       }
       .contentShape(Rectangle())
@@ -205,8 +207,8 @@ struct WorkspaceSidebarSubcalls: View {
       return .handled
     }
     .accessibilityLabel(details.joined(separator: "，"))
-    .accessibilityAddTraits(selected ? .isSelected : [])
-    .accessibilityHint("打开调用详情")
+    .accessibilityValue(viewed ? "正在查看详情" : "")
+    .accessibilityHint(viewed ? "将焦点移到调用详情" : "打开调用详情")
     .help(details.joined(separator: "\n"))
     .padding(.leading, 54)
     .padding(.trailing, 3)
