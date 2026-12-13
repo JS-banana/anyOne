@@ -601,7 +601,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if focus ? call.hasTimeline : call.timelineCandidate {
       followSubcallTimeline()
     } else {
-      followSubcallLog(drawer.streams.first)
+      followSubcallLog(focus ? drawer.streams.first : call.automaticLog)
     }
     updateTimeRefresh()
     if focus { drawer.focus() }

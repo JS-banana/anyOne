@@ -1369,6 +1369,45 @@ fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
 }
 
 #[test]
+fn automatic_details_require_a_sampled_file_not_a_declared_path() {
+    let tmp = temp();
+    let dir = tmp.path();
+    script(dir, "codex", FAKE);
+    fs::write(dir.join("keep"), b"").unwrap();
+    let group = Group::shell(
+        dir,
+        r#"
+        KEEP=keep READY=null.pid ./codex exec --ephemeral -o /dev/null task &
+        KEEP=keep READY=file.pid ./codex exec --ephemeral -o output task &
+        wait
+    "#,
+    );
+    let null = ready(dir, "null.pid");
+    let file = ready(dir, "file.pid");
+    let mut observer = Observer::default();
+    let roots = HashMap::from([(uuid(), Some(group.root()))]);
+    let now = Instant::now();
+    let wall = model::now().unwrap();
+    assert!(observer.scan(&roots, now, wall));
+    let rows = observer.snapshots(now);
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        // Keep paths for manual following, including not-yet-created targets.
+        assert!(row.result_path.is_some());
+        assert!(!row.timeline_candidate);
+        assert_eq!(row.automatic_log, None);
+    }
+
+    fs::write(dir.join("output"), b"").unwrap();
+    let later = now + SCAN_INTERVAL;
+    observer.scan(&roots, later, wall + 1000);
+    let rows = observer.snapshots(later);
+    let stream = |pid| rows.iter().find(|c| c.pid == pid).unwrap().automatic_log;
+    assert_eq!(stream(null), None);
+    assert_eq!(stream(file), Some(SubcallStream::Result));
+}
+
+#[test]
 fn alerts_evaluate_the_real_log_and_final_output_even_after_a_retry() {
     let daemon = Embedded::new();
     let observed = Arc::new(Mutex::new(Vec::new()));
@@ -1452,6 +1491,79 @@ fn alerts_evaluate_the_real_log_and_final_output_even_after_a_retry() {
             (1, "codex · 已结束，没有最终输出".to_string()),
             (2, "codex · 已结束，没有最终输出".to_string()),
         ]
+    );
+}
+
+#[test]
+fn recovered_call_reports_missing_output_only_on_confirmed_exit() {
+    let daemon = Embedded::new();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let sink = observed.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| {
+            if let Event::Notification(_, note, Some(id)) = event {
+                sink.lock().unwrap().push((id, note.body.clone()));
+            }
+        }),
+    );
+    state.app_active = false;
+    state.sessions[0].core_id = Some(1);
+    state.inventory.known = true;
+    state.command(1, Action::SetSubcallAlerts(true));
+
+    let tmp = temp();
+    let dir = tmp.path();
+    script(dir, "codex", FAKE);
+    fs::write(dir.join("keep"), b"").unwrap();
+    let root = Group::shell(
+        dir,
+        "KEEP=keep READY=started ./codex exec -o result task & wait",
+    );
+    let roots = HashMap::from([(state.sessions[0].uuid, Some(root.root()))]);
+    let pid = ready(dir, "started");
+    let now = Instant::now();
+    let wall = model::now().unwrap();
+    assert!(state.subcalls.scan(&roots, now, wall));
+    let id = state.subcalls.calls[0].id;
+    assert_eq!(state.subcalls.calls[0].process.pid, pid);
+    state
+        .subcalls
+        .refresh(now, wall, false, |_| Liveness::Unconfirmed);
+    let later = now + Duration::from_secs(31);
+    assert!(
+        state
+            .subcalls
+            .refresh(later, wall + 31000, true, |_| Liveness::Unconfirmed)
+    );
+    assert!(state.subcalls.calls[0].ended.is_some());
+    assert_ne!(
+        state.subcalls.calls[0].warning,
+        SubcallWarning::NoFinalOutput
+    );
+    state.notify_subcall_alerts();
+    assert!(observed.lock().unwrap().is_empty());
+
+    state.subcalls.scan(&roots, later, wall + 31000);
+    assert_eq!(state.subcalls.calls.len(), 1);
+    assert_eq!(state.subcalls.calls[0].id, id);
+    assert!(state.subcalls.calls[0].ended.is_none());
+    state.notify_subcall_alerts();
+    assert!(observed.lock().unwrap().is_empty());
+
+    fs::remove_file(dir.join("keep")).unwrap();
+    eventually(|| start_time(pid).unwrap().is_none());
+    state
+        .subcalls
+        .refresh(later + SCAN_INTERVAL, wall + 32000, false, |process| {
+            process.liveness(start_time(process.pid))
+        });
+    state.notify_subcall_alerts();
+    state.notify_subcall_alerts();
+    assert_eq!(
+        &*observed.lock().unwrap(),
+        &[(id, "codex · 已结束，没有最终输出".to_string())]
     );
 }
 

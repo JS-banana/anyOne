@@ -481,6 +481,19 @@ struct WorkspaceSubcallWindowTests {
     #expect(state.observeSubcalls(in: batch, after: empty) == nil)
     batch.subcallsBySession[usable.session] = [noFiles, usable]
     #expect(state.observeSubcalls(in: batch, after: empty)?.id == usable.id)
+    let pathOnly = WorkspaceSnapshot.Subcall(
+      id: 3, session: usable.session, pid: 81, agentKind: "codex", model: nil, effort: nil,
+      cwd: "/tmp", startedAt: usable.startedAt, endedAt: nil, cpuNS: 0, stdinKind: 0,
+      stdoutPath: nil, stderrPath: nil, resultPath: "/tmp/pending", warning: 0, warningLine: nil)
+    #expect(WorkspaceSubcallStream.result.path(in: pathOnly) == "/tmp/pending")
+    batch.subcallsBySession[usable.session] = [pathOnly, usable]
+    #expect(state.observeSubcalls(in: batch, after: empty)?.id == usable.id)
+    let firstSeen = batch
+    var regular = pathOnly
+    regular.automaticLog = .result
+    batch.subcallsBySession[usable.session] = [regular, usable]
+    #expect(state.observeSubcalls(in: batch, after: empty)?.id == regular.id)
+    #expect(state.observeSubcalls(in: batch, after: firstSeen) == nil)
     var seeking = noFiles
     seeking.timelineCandidate = true
     batch.subcallsBySession[usable.session] = [seeking, usable]
@@ -673,7 +686,7 @@ struct WorkspaceSubcallWindowTests {
       id: 1, session: parent, pid: 42, agentKind: agent, model: "sol", effort: "high",
       cwd: "/tmp", startedAt: now, endedAt: nil, cpuNS: 0, stdinKind: 0,
       stdoutPath: stdoutPath, stderrPath: "/tmp/sample", resultPath: nil, warning: 0,
-      warningLine: nil)
+      warningLine: nil, automaticLog: .stderr)
     return (
       WorkspaceSnapshot(
         projects: [.init(id: 1, name: "样例", root: "/tmp")], profiles: [], sessions: sessions,

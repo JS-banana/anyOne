@@ -50,6 +50,7 @@ pub struct SubcallSnapshot {
     pub warning: SubcallWarning,
     pub event_log: bool,
     pub timeline_candidate: bool,
+    pub automatic_log: Option<SubcallStream>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -67,6 +68,14 @@ pub enum SubcallStream {
     Stderr,
     Result,
 }
+
+// Follow the same preference as the manual log picker, but only offer
+// streams verified by this sample. A declared -o path need not be a file.
+const LOG_STREAMS: [SubcallStream; 3] = [
+    SubcallStream::Stderr,
+    SubcallStream::Stdout,
+    SubcallStream::Result,
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SubcallLogStopReason {
@@ -112,7 +121,7 @@ struct Call {
     cpu: u64,
     published_cpu: (Instant, u64),
     cpu_window: VecDeque<(Instant, u64)>,
-    output_stamps: [Option<FileStamp>; 3],
+    output_stamps: [Option<FileStamp>; LOG_STREAMS.len()],
     last_growth: Instant,
     logs: WarningLogs,
     warning: SubcallWarning,
@@ -165,7 +174,7 @@ impl Call {
             cpu: 0,
             published_cpu: (now, 0),
             cpu_window: VecDeque::new(),
-            output_stamps: [None; 3],
+            output_stamps: [None; LOG_STREAMS.len()],
             last_growth: now,
             logs: WarningLogs::default(),
             warning: SubcallWarning::None,
@@ -320,14 +329,7 @@ impl Call {
     }
 
     fn sample_output(&mut self, now: Instant, idle: Duration) -> bool {
-        for (i, stream) in [
-            SubcallStream::Stdout,
-            SubcallStream::Stderr,
-            SubcallStream::Result,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, stream) in LOG_STREAMS.into_iter().enumerate() {
             // A Result backed by stdout was already sampled above.
             let source = self.log_source(stream).filter(|source| {
                 stream != SubcallStream::Result || matches!(source, LogSource::Explicit(_))
@@ -364,7 +366,9 @@ impl Call {
         // The sidebar has room for one warning. Independently remember
         // other categories even when a log alert has higher visual priority.
         self.detected.waiting |= waiting;
-        let missing = ended && self.no_final_output();
+        // A timeout can be reversed by re-identifying the same live
+        // process. Don't consume the exit alert before an actual exit.
+        let missing = ended && self.tracking.confirmed() && self.no_final_output();
         self.detected.missing |= missing;
         if matches!(self.warning, SubcallWarning::Log(_)) {
             return false;
@@ -438,6 +442,11 @@ impl Call {
                 self.rollout,
                 rollout::Link::Seeking(_) | rollout::Link::Bound(_)
             ),
+            automatic_log: self
+                .output_stamps
+                .iter()
+                .position(Option::is_some)
+                .map(|i| LOG_STREAMS[i]),
         }
     }
 }

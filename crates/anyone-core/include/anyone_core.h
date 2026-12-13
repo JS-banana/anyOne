@@ -263,6 +263,25 @@ typedef enum AnyoneSubcallWarning AnyoneSubcallWarning;
 typedef uint32_t AnyoneSubcallWarning;
 #endif // __STDC_VERSION__ >= 202311L
 
+enum AnyoneSubcallStream
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneSubcallStdout = 0,
+  AnyoneSubcallStderr = 1,
+  AnyoneSubcallResult = 2,
+  /**
+   * No automatic candidate. Not a valid follow request.
+   */
+  AnyoneSubcallNoStream = 3,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneSubcallStream AnyoneSubcallStream;
+#else
+typedef uint32_t AnyoneSubcallStream;
+#endif // __STDC_VERSION__ >= 202311L
+
 enum AnyoneWorkspaceOutcome
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
@@ -279,21 +298,6 @@ enum AnyoneWorkspaceOutcome
 typedef enum AnyoneWorkspaceOutcome AnyoneWorkspaceOutcome;
 #else
 typedef uint32_t AnyoneWorkspaceOutcome;
-#endif // __STDC_VERSION__ >= 202311L
-
-enum AnyoneSubcallStream
-#if __STDC_VERSION__ >= 202311L
-  : uint32_t
-#endif // __STDC_VERSION__ >= 202311L
- {
-  AnyoneSubcallStdout = 0,
-  AnyoneSubcallStderr = 1,
-  AnyoneSubcallResult = 2,
-};
-#if __STDC_VERSION__ >= 202311L
-typedef enum AnyoneSubcallStream AnyoneSubcallStream;
-#else
-typedef uint32_t AnyoneSubcallStream;
 #endif // __STDC_VERSION__ >= 202311L
 
 enum AnyoneSubcallLogStopReason
@@ -646,6 +650,10 @@ typedef struct {
    * A live or still-seeking source exists for automatic presentation.
    */
   bool timeline_candidate;
+  /**
+   * Preferred sampled file for automatic details. Manual paths stay independent.
+   */
+  AnyoneSubcallStream automatic_log;
 } AnyoneSubcallSnapshot;
 
 typedef struct {

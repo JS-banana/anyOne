@@ -102,9 +102,10 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     var parentID: UInt64? = nil
     var eventLog = false
     var timelineCandidate = false
+    var automaticLog: WorkspaceSubcallStream?
 
     var hasAutomaticDetails: Bool {
-      timelineCandidate || WorkspaceSubcallStream.allCases.contains { $0.path(in: self) != nil }
+      timelineCandidate || automaticLog?.path(in: self)?.isEmpty == false
     }
 
     func parentLabel(in calls: [Subcall]) -> String? {
@@ -196,7 +197,8 @@ extension WorkspaceSnapshot {
         stderrPath: copy($0.stderr_path), resultPath: copy($0.result_path),
         warning: $0.warning, warningLine: copy($0.warning_line),
         parentID: $0.parent_id == 0 ? nil : $0.parent_id, eventLog: $0.event_log,
-        timelineCandidate: $0.timeline_candidate)
+        timelineCandidate: $0.timeline_candidate,
+        automaticLog: WorkspaceSubcallStream(code: $0.automatic_log))
     }
     subcallsBySession = Dictionary(grouping: subcalls, by: \.session)
     quotas = UnsafeBufferPointer(start: snapshot.quotas, count: snapshot.quota_count).map {

@@ -369,6 +369,8 @@ pub struct AnyoneSubcallSnapshot {
     pub event_log: bool,
     /// A live or still-seeking source exists for automatic presentation.
     pub timeline_candidate: bool,
+    /// Preferred sampled file for automatic details. Manual paths stay independent.
+    pub automatic_log: AnyoneSubcallStream,
 }
 
 /// Arrays and UTF-8 slices (NULL = absent; non-NULL with length zero = empty)
@@ -455,6 +457,8 @@ pub enum AnyoneSubcallStream {
     AnyoneSubcallStdout = 0,
     AnyoneSubcallStderr = 1,
     AnyoneSubcallResult = 2,
+    /// No automatic candidate. Not a valid follow request.
+    AnyoneSubcallNoStream = 3,
 }
 
 #[repr(u32)]
