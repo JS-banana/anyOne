@@ -1141,6 +1141,76 @@ fn tail_resets_appends_rotates_and_stops() {
 }
 
 #[test]
+fn redirected_pi_output_can_be_followed_but_never_authorizes_a_turn() {
+    let daemon = Embedded::new();
+    let home = daemon.home.path();
+    let (mut db, _) = store::Store::open_at(home).unwrap();
+    let rows = db.load().unwrap();
+    let mut state = State::new(
+        db,
+        rows,
+        Arc::new(daemon.runtime(Box::new(|_, _| {}))),
+        Arc::default(),
+        home.into(),
+        Arc::new(|_| {}),
+    );
+    script(
+        home,
+        "pi",
+        r#"#!/bin/sh
+printf '%s\n' '{"reply":"one"}'
+printf '%s\n' 'usage limit' >&2
+printf '%s\n' "$$" > ready
+while [ -e keep ]; do /bin/sleep .02; done
+"#,
+    );
+    fs::write(home.join("keep"), b"").unwrap();
+    let root = Group::shell(
+        home,
+        "./pi --mode json -p fixture > events 2> warning & wait",
+    );
+    let pid = ready(home, "ready");
+    let roots = HashMap::from([(uuid(), Some(root.root()))]);
+    let scan = |state: &mut State| {
+        state
+            .subcalls
+            .scan(&roots, Instant::now(), model::now().unwrap());
+    };
+    scan(&mut state);
+    assert_eq!(state.subcalls.calls.len(), 1);
+    let call = &state.subcalls.calls[0];
+    assert_eq!(call.process.pid, pid);
+    assert_eq!(call.details.agent, AgentKind::Pi);
+    let id = call.id;
+    let path = home.join("events");
+    let inode = fs::metadata(&path).unwrap().ino();
+
+    // A separate file description can overwrite the same bytes without
+    // changing the observed process's descriptor position or the file size.
+    use std::os::unix::fs::FileExt;
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(b"two", b"{\"reply\":\"".len() as u64)
+        .unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{\"reply\":\"two\"}\n");
+    fs::remove_file(home.join("keep")).unwrap();
+    eventually(|| start_time(pid).unwrap().is_none());
+    scan(&mut state);
+    let rows = state.subcalls.snapshots(Instant::now());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].warning, SubcallWarning::Log("usage limit".into()));
+    state
+        .follow_subcall(Some((id, SubcallStream::Stdout)))
+        .unwrap();
+    assert!(matches!(state.follow_timeline(id, 1), Err(Error::NotFound)));
+    assert!(state.subcalls.timeline.is_none());
+    assert_eq!(state.subcalls.following.as_ref().unwrap().id, id);
+}
+
+#[test]
 fn ready_workspace_has_zero_periodic_scans_with_fifteen_sessions() {
     let daemon = Embedded::new();
     let home = daemon.home.path();
