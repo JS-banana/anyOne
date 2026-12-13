@@ -161,6 +161,49 @@ fn history_pages_matching_archives_in_each_project() {
 }
 
 #[test]
+fn history_search_keeps_the_start_clock_of_unnamed_agents() {
+    let temp = temp();
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let project = store.insert_project(&sample_project()).unwrap();
+    let profile = store.insert_profile(&sample_profile()).unwrap();
+    let mut entry = new_session(project, SessionLaunch::Profile(profile));
+    // Use a local wall time away from DST transitions. Creation and archive
+    // deliberately differ to catch accidental filtering by the latter.
+    entry.created_at = store
+        .conn
+        .query_row(
+            "SELECT unixepoch('2026-04-20 13:07:12', 'utc') * 1000 + 987",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    store.insert_session(&entry).unwrap();
+    store
+        .archive_session(entry.id, entry.created_at + 3_600_000)
+        .unwrap();
+    for filter in ["13:07", "PI · 13:07", "i · 13"] {
+        let rows = store.archived_sessions(project, filter, 0, 1).unwrap();
+        assert_eq!(rows.len(), 1, "{filter}");
+        assert_eq!(rows[0].title, None);
+    }
+    assert!(
+        store
+            .archived_sessions(project, "14:07", 0, 1)
+            .unwrap()
+            .is_empty()
+    );
+    store
+        .set_session_title(entry.id, Some("归档前的名称"), true)
+        .unwrap();
+    assert!(
+        store
+            .archived_sessions(project, "13:07", 0, 1)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn reopening_resets_process_state_and_keeps_the_launch_and_transcript() {
     let temp = temp();
     let (mut store, _) = Store::open_at(temp.path()).unwrap();

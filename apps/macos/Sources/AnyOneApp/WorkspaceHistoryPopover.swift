@@ -11,11 +11,12 @@ struct WorkspaceHistoryRow: Equatable, Sendable, Identifiable {
   let title: String?
   let model: String?
   let effort: String?
+  let createdAt: Date
   let archivedAt: Date
   let startsNewConversation: Bool
 
   var displayTitle: String {
-    WorkspacePresentation.title(title, agent: agent)
+    WorkspacePresentation.title(title, agent: agent, createdAt: createdAt)
   }
 
   var reopenHint: String? {
@@ -35,6 +36,7 @@ extension WorkspaceHistoryRow {
       id: UUID(uuid: row.uuid.bytes), projectID: row.project_id,
       projectName: copy(row.project_name) ?? "", agent: copy(row.agent_kind) ?? "",
       title: copy(row.title), model: copy(row.model), effort: copy(row.effort),
+      createdAt: Date(timeIntervalSince1970: Double(row.created_at) / 1000),
       archivedAt: Date(timeIntervalSince1970: Double(row.archived_at) / 1000),
       startsNewConversation: row.starts_new_conversation)
   }

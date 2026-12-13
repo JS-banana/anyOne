@@ -505,15 +505,18 @@ struct UISnapshot: Sendable {
       .init(
         id: UUID(), projectID: 1, projectName: "one-rust", agent: "codex",
         title: "检查终端恢复后的输入焦点", model: "gpt-6.2-sol", effort: "high",
-        archivedAt: now.addingTimeInterval(-360), startsNewConversation: false),
+        createdAt: now.addingTimeInterval(-4_800), archivedAt: now.addingTimeInterval(-360),
+        startsNewConversation: false),
       .init(
         id: UUID(), projectID: 1, projectName: "one-rust", agent: "claude",
         title: nil, model: "claude-opus-4-8", effort: "medium",
-        archivedAt: now.addingTimeInterval(-7_200), startsNewConversation: true),
+        createdAt: now.addingTimeInterval(-10_800), archivedAt: now.addingTimeInterval(-7_200),
+        startsNewConversation: true),
       .init(
         id: UUID(), projectID: 2, projectName: "js-motion", agent: "pi",
         title: "回看动画帧率", model: "gpt-6.2-sol", effort: "low",
-        archivedAt: now.addingTimeInterval(-40), startsNewConversation: false),
+        createdAt: now.addingTimeInterval(-2_160), archivedAt: now.addingTimeInterval(-40),
+        startsNewConversation: false),
     ]
   }
 

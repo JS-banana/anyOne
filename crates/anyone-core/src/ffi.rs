@@ -429,6 +429,7 @@ pub struct AnyoneArchivedSession {
     pub title: AnyoneText,
     pub model: AnyoneText,
     pub effort: AnyoneText,
+    pub created_at: i64,
     pub archived_at: i64,
     pub starts_new_conversation: bool,
 }

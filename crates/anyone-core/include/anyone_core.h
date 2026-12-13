@@ -787,6 +787,7 @@ typedef struct {
   AnyoneText title;
   AnyoneText model;
   AnyoneText effort;
+  int64_t created_at;
   int64_t archived_at;
   bool starts_new_conversation;
 } AnyoneArchivedSession;

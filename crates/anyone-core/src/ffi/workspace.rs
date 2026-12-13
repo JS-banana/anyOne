@@ -479,6 +479,7 @@ impl ForeignCallback {
                         title: optional(session.title.as_deref()),
                         model: optional(session.model.as_deref()),
                         effort: optional(session.effort.as_deref()),
+                        created_at: session.created_at,
                         archived_at: session.archived_at,
                         starts_new_conversation: session.starts_new_conversation,
                     })

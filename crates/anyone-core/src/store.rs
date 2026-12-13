@@ -773,10 +773,15 @@ impl Store {
     ) -> Result<Vec<Session>, Error> {
         let filter = filter.to_lowercase();
         let mut query = self.conn.prepare(&format!(
-            "{SELECT_SESSION} WHERE project_id = ?1 AND archived_at IS NOT NULL
+            "SELECT s.*,
+                 CASE WHEN ?2 AND s.agent_kind != 'shell'
+                      THEN strftime('%H:%M', s.created_at / 1000, 'unixepoch', 'localtime')
+                 END AS start_clock
+             FROM ({SELECT_SESSION}) AS s
+             WHERE project_id = ?1 AND archived_at IS NOT NULL
              ORDER BY archived_at DESC, id DESC"
         ))?;
-        let mut rows = query.query([project])?;
+        let mut rows = query.query(params![project, !filter.is_empty()])?;
         let mut skipped = 0;
         let mut sessions = Vec::new();
         // Match before paginating. SQLite's built-in case conversion is ASCII-only.
@@ -926,15 +931,18 @@ fn history_matches(row: &Row<'_>, filter: &str) -> rusqlite::Result<bool> {
     if kind.contains(filter) || (kind == "shell" && "终端".contains(filter)) {
         return Ok(true);
     }
-    for column in ["title", "model"] {
-        if row
-            .get::<_, Option<String>>(column)?
-            .is_some_and(|text| text.to_lowercase().contains(filter))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let title = row.get::<_, Option<String>>("title")?;
+    // The UI shows a local start time only for unnamed agent sessions.
+    let title = match title {
+        Some(title) if !title.trim().is_empty() => Some(title),
+        _ => row
+            .get::<_, Option<String>>("start_clock")?
+            .map(|time| format!("{kind} · {time}")),
+    };
+    Ok(title.is_some_and(|s| s.to_lowercase().contains(filter))
+        || row
+            .get::<_, Option<String>>("model")?
+            .is_some_and(|s| s.to_lowercase().contains(filter)))
 }
 
 fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {

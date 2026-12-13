@@ -95,6 +95,7 @@ struct CopiedHistoryRow {
     title: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    created_at: i64,
     archived_at: i64,
     starts_new: bool,
 }
@@ -290,6 +291,7 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                         title: read(row.title),
                         model: read(row.model),
                         effort: read(row.effort),
+                        created_at: row.created_at,
                         archived_at: row.archived_at,
                         starts_new: row.starts_new_conversation,
                     })
@@ -1237,6 +1239,7 @@ fn history_commands_copy_rows_and_return_session_ids_and_status() {
                 title: Some("中文 Topic".into()),
                 model: Some("gpt-6.2-sol".into()),
                 effort: Some("high".into()),
+                created_at: 1,
                 archived_at: 123,
                 starts_new: true,
             }]
@@ -1355,6 +1358,7 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
             project_id,
             project_name,
             title,
+            created_at,
             archived_at,
             starts_new_conversation
         );

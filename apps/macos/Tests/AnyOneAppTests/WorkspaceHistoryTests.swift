@@ -18,12 +18,13 @@ struct WorkspaceHistoryTests {
     state.receive([first, second, third])
     #expect(state.groups.map(\.id) == [1, 2])
     #expect(state.groups.map { $0.rows.map(\.id) } == [[first.id, second.id], [third.id]])
-    #expect(second.displayTitle == "Codex")
+    #expect(second.displayTitle == "Codex · 13:07")
     #expect(second.reopenHint == "没有可接续的记录，将新开对话")
     #expect(first.reopenHint == nil)
     let shell = WorkspaceHistoryRow(
       id: UUID(), projectID: 1, projectName: "项目", agent: "shell", title: nil,
-      model: nil, effort: nil, archivedAt: state.now, startsNewConversation: true)
+      model: nil, effort: nil, createdAt: state.now, archivedAt: state.now,
+      startsNewConversation: true)
     #expect(shell.displayTitle == "终端" && shell.reopenHint == "将在原目录启动新终端")
     #expect(second.modelAndEffort == "gpt-6.2-sol · high")
     #expect(WorkspacePresentation.relativeTime(since: second.archivedAt, now: state.now) == "6 分钟")
@@ -44,6 +45,23 @@ struct WorkspaceHistoryTests {
     #expect(state.reopenError == "正在更新守护进程")
     #expect(state.selected == second.id && content.contentSize.height > height)
     #expect(content.handle(try key(53)) && closed)
+  }
+
+  @Test func anUntitledAgentKeepsItsDisplayedStartTimeAcrossTheHistoryBridge() {
+    let archived = withTerminalText("claude") { agent in
+      var raw = AnyoneArchivedSession()
+      raw.agent_kind = agent
+      raw.created_at = 1_800_000_000_000
+      raw.archived_at = raw.created_at + 3_600_000
+      return WorkspaceHistoryRow(raw)
+    }
+    let started = Date(timeIntervalSince1970: 1_800_000_000)
+    #expect(archived.createdAt == started)
+    #expect(archived.archivedAt == started.addingTimeInterval(3_600))
+    #expect(
+      archived.displayTitle == WorkspacePresentation.title(nil, agent: "claude", createdAt: started)
+    )
+    #expect(archived.title == nil)
   }
 
   @Test func nativeSearchFieldForwardsTextAndIgnoresSupersededResults() async throws {
@@ -127,6 +145,8 @@ struct WorkspaceHistoryTests {
     WorkspaceHistoryRow(
       id: UUID(), projectID: project, projectName: "项目 \(project)", agent: "codex",
       title: title, model: "gpt-6.2-sol", effort: "high",
+      createdAt: Calendar.current.date(
+        from: DateComponents(year: 2026, month: 4, day: 20, hour: 13, minute: 7))!,
       archivedAt: Date(timeIntervalSinceNow: -380), startsNewConversation: fresh)
   }
 
