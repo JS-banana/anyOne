@@ -143,7 +143,8 @@ struct CompanionTests {
     let metrics = CellMetrics(
       advance: 8.1, pointSize: 14, ascent: 10.5, descent: 2.2, leading: 1,
       underlinePosition: -1.5, underlineThickness: 0.7, xHeight: 7, scale: 2)
-    let cursor = TerminalCursorGeometry(frame: frame, metrics: metrics, scale: 2)
+    let cursor = TerminalCursorGeometry(
+      frame: frame, metrics: metrics, scale: 2, textFace: TerminalFonts(scale: 2).textFace)
     terminal.updateInputGeometry(cursor)
     let sidebar = SidebarState()
     sidebar.companion = dock

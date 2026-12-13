@@ -28,6 +28,12 @@ final class TerminalView: NSView {
   private var link: CADisplayLink?
   private var timer: Timer?
   private var surface: TerminalSurfaceSize?
+  private(set) var fontSize = TerminalFontSize.standard
+  private var requestedFont = TerminalFontSize.standard
+  private var zoomTask: Task<Void, Never>?
+  private var reflowTask: Task<Void, Never>?
+  private var reflowSize: TerminalSurfaceSize?
+  private var reflowIDs: Set<UInt64> = []
   private var visible = false
   var coveredByDetails = false {
     didSet { if coveredByDetails != oldValue { refreshSurface() } }
@@ -216,6 +222,30 @@ final class TerminalView: NSView {
     if notification.name != NSWindow.didChangeOcclusionStateNotification { updateInputFocus() }
   }
 
+  // Merge fast key repeats into a single visible update per interval. A
+  // reset within that interval can cancel an unnecessary atlas rebuild.
+  func setFontSize(_ value: TerminalFontSize) {
+    guard !stopped, !failed, value != requestedFont else { return }
+    requestedFont = value
+    if worker == nil {
+      applyFontSize()
+      return
+    }
+    guard zoomTask == nil else { return }
+    zoomTask = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(40))
+      guard !Task.isCancelled else { return }
+      self?.applyFontSize()
+    }
+  }
+
+  private func applyFontSize() {
+    zoomTask = nil
+    guard !stopped, !failed, fontSize != requestedFont else { return }
+    fontSize = requestedFont
+    if let surface { updateSurface(surface, attached: surfaceAttached, showing: visible) }
+  }
+
   private func refreshSurface() {
     guard !stopped, !failed else { return }
     let scale = window?.backingScaleFactor ?? 1
@@ -229,8 +259,10 @@ final class TerminalView: NSView {
     updateSurface(size, attached: attached, showing: showing)
   }
 
-  func updateSurface(_ size: TerminalSurfaceSize, attached: Bool, showing: Bool) {
+  func updateSurface(_ viewport: TerminalSurfaceSize, attached: Bool, showing: Bool) {
     guard !stopped, !failed else { return }
+    var size = viewport
+    size.fontSize = fontSize
     guard surface != size || visible != showing || surfaceAttached != attached else { return }
     surfaceAttached = attached
     surface = size
@@ -322,8 +354,59 @@ final class TerminalView: NSView {
     }
   }
 
+  // Only attached sessions have runtime IDs. A zoom never sends focus or
+  // attach requests. Delay the background work until the key burst settles,
+  // then enqueue one resize at a time without allocating any renderers.
+  private func updateBackgroundGrids(_ workspace: WorkspaceRuntime) {
+    guard let size = surface, surfaceAttached, size.width > 0, size.height > 0 else {
+      reflowTask?.cancel()
+      reflowTask = nil
+      reflowSize = nil
+      reflowIDs = []
+      return
+    }
+    // A daemon can still have the previous launch's grid, even when the
+    // current launch uses the default size and no zoom key was pressed.
+    guard let sessions = workspace.snapshot?.sessions else { return }
+    let ids = Set(
+      sessions.compactMap {
+        !$0.displaced && WorkspacePresentation.isLive($0) ? $0.coreID : nil
+      })
+    let layoutChanged = reflowSize?.fontSize != size.fontSize || reflowSize?.scale != size.scale
+    let resizing = reflowTask != nil && reflowSize != size
+    guard layoutChanged || resizing || ids != reflowIDs else { return }
+    reflowTask?.cancel()
+    reflowTask = nil
+    reflowIDs = ids
+    reflowSize = size
+    guard !ids.isEmpty else { return }
+    reflowTask = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(150))
+      guard !Task.isCancelled else { return }
+      let metrics = await onUtility {
+        TerminalFonts(scale: size.scale, size: size.fontSize).metrics
+      }
+      let grid = size.grid(metrics)
+      for id in ids.sorted() {
+        guard !Task.isCancelled, let self, !self.stopped, !self.failed,
+          let runtime = self.workspace?.terminalRuntime
+        else { return }
+        if id == self.boundCoreID { continue }
+        // The C entry point only enqueues. The renderer owns the selected
+        // ID, including a selection that changed while this task slept.
+        withExtendedLifetime(runtime) {
+          _ = anyone_session_resize(
+            runtime.raw, id, grid.cols, grid.rows, UInt16(metrics.width), UInt16(metrics.height))
+        }
+        try? await Task.sleep(for: .milliseconds(24))
+      }
+      if !Task.isCancelled { self?.reflowTask = nil }
+    }
+  }
+
   private func updateWorkspaceBinding() {
     guard let workspace, !stopped, !failed else { return }
+    updateBackgroundGrids(workspace)
     let session = workspace.snapshot?.sessions.first { $0.id == workspaceSelection }
     let previousCoreID = selectedSnapshotCoreID
     selectedSnapshotCoreID = session?.coreID
@@ -429,6 +512,7 @@ final class TerminalView: NSView {
     let phase = Int(CACurrentMediaTime() / Self.blinkHalfPeriod)
     let source = DrawableSource(layer: metalLayer)
     let revision = bindingRevision
+    let submittedSurface = self.surface
     worker.draw(
       surface: surface ?? { source.acquire() }, focused: inputFocused,
       blinkPhase: phase % 2 == 0, suppressCursor: hasMarkedText(), force: force
@@ -438,7 +522,7 @@ final class TerminalView: NSView {
         completed?(nil)
         return
       }
-      if revision == self.bindingRevision {
+      if revision == self.bindingRevision, submittedSurface == self.surface {
         self.didDraw(result, phase: phase)
         completed?(result)
       } else {
@@ -504,6 +588,8 @@ final class TerminalView: NSView {
   @objc private func timerFired(_ timer: Timer) { wake() }
 
   private func stopCallbacks() {
+    zoomTask?.cancel()
+    reflowTask?.cancel()
     link?.invalidate()
     link = nil
     timer?.invalidate()

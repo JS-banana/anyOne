@@ -7,6 +7,7 @@ struct TerminalSurfaceSize: Equatable, Sendable {
   let width: Int
   let height: Int
   let scale: CGFloat
+  var fontSize: TerminalFontSize = .standard
 
   func grid(_ metrics: CellMetrics) -> TerminalGrid {
     metrics.grid(pixelWidth: width, pixelHeight: height)
@@ -80,7 +81,7 @@ final class LiveTerminal: @unchecked Sendable {
       let ready: Result<((any MTLDevice), TerminalInputSession), any Error>
       do {
         let renderer = try TerminalRenderer(atlasLimits: atlasLimits)
-        let fonts = TerminalFonts(scale: size.scale)
+        let fonts = TerminalFonts(scale: size.scale, size: size.fontSize)
         let grid = size.grid(fonts.metrics)
         let runtime: TerminalRuntime
         let id: UInt64
@@ -146,7 +147,9 @@ final class LiveTerminal: @unchecked Sendable {
       guard var state = self.state else { return }
       if size.width > 0, size.height > 0 {
         let metrics = state.fonts.metrics
-        if state.fonts.scale != size.scale { state.fonts = TerminalFonts(scale: size.scale) }
+        if state.fonts.scale != size.scale || state.fonts.size != size.fontSize {
+          state.fonts = TerminalFonts(scale: size.scale, size: size.fontSize)
+        }
         let newMetrics = state.fonts.metrics
         let grid = size.grid(newMetrics)
         if grid != state.grid || newMetrics != metrics {

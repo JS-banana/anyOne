@@ -12,6 +12,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     rootView: WorkspaceSidebar(state: sidebarState))
   private var sidebar: NSSplitViewItem { split.splitViewItems[0] }
   private var sidebarPreferences = SidebarPreferences()
+  private(set) var terminalFontSize = TerminalFontSize.standard
+  var onTerminalFontSizeChanged: ((TerminalFontSize) -> Void)?
   private var restoringSidebar = false
   private var sidebarTarget: Bool?
   private var sidebarCollapseObservation: NSKeyValueObservation?
@@ -408,13 +410,33 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateSidebar()
   }
 
-  func connect(_ workspace: WorkspaceRuntime) {
+  func configureStandaloneFont(_ value: TerminalFontSize) {
+    guard workspace == nil, let terminal else { return }
+    terminalFontSize = value
+    terminal.setFontSize(value)
+    window.handleShortcut = { [weak self] action in
+      guard case .fontSize = action else { return false }
+      return self?.perform(action) == true
+    }
+  }
+
+  func changeTerminalFontSize(_ change: TerminalFontSize.Change) {
+    let next = terminalFontSize.applying(change)
+    guard next != terminalFontSize else { return }
+    terminalFontSize = next
+    terminal?.setFontSize(next)
+    onTerminalFontSizeChanged?(next)
+  }
+
+  func connect(_ workspace: WorkspaceRuntime, fontSize: TerminalFontSize = .standard) {
+    terminalFontSize = fontSize
     self.workspace = workspace
     if mainWindowVisible { workspace.submit(.setWindowVisible(true)) }
     window.handleShortcut = { [weak self] action in self?.perform(action) == true }
     sidebarState.canManage = true
     welcome.rootView.canAdd = true
     let terminal = TerminalView(workspace: workspace)
+    terminal.setFontSize(fontSize)
     terminal.isHidden = true
     terminalPane.install(terminal)
     self.terminal = terminal

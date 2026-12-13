@@ -239,7 +239,8 @@ struct TerminalInputTests {
     frame.cursor.y = 3
     frame.foreground = 0x00ff_ffff
     frame.background = 0x0022_1b18
-    return TerminalCursorGeometry(frame: frame, metrics: metrics, scale: 2)
+    return TerminalCursorGeometry(
+      frame: frame, metrics: metrics, scale: 2, textFace: TerminalFonts(scale: 2).textFace)
   }
 
   @Test func inputClientShowsMarkAndCommitsExactlyOnce() throws {
@@ -336,6 +337,39 @@ struct TerminalInputTests {
       cursor.rect(in: view.bounds, flipped: true) == NSRect(x: 25, y: 60, width: 8.5, height: 18))
   }
 
+  @Test func zoomMovesTheIMEAnchorAndScalesTheUncommittedText() throws {
+    let view = TerminalView(argv: [])
+    view.frame = NSRect(x: 0, y: 0, width: 720, height: 448)
+    var frame = AnyoneFrame()
+    frame.cursor.x = 3
+    frame.cursor.y = 2
+    let text = "zhong 中"
+    var commits: [TerminalInputEvent] = []
+    view.sendInput = { commits.append($0) }
+    var width: CGFloat = 0
+    for (points, scale): (Int, CGFloat) in [(12, 1), (22, 2), (30, 1)] {
+      let fonts = TerminalFonts(scale: scale, size: .init(points))
+      let cursor = TerminalCursorGeometry(
+        frame: frame, metrics: fonts.metrics, scale: scale, textFace: fonts.textFace)
+      view.updateInputGeometry(cursor)
+      if !view.hasMarkedText() {
+        view.setMarkedText(
+          text, selectedRange: NSRange(location: 1, length: 2), replacementRange: notFound)
+      }
+      let overlay = try #require(view.subviews.first as? TerminalPreedit)
+      #expect(overlay.frame.width > width)
+      #expect(overlay.frame.height == CGFloat(fonts.metrics.height) / scale)
+      #expect(
+        view.firstRect(forCharacterRange: notFound, actualRange: nil)
+          == cursor.rect(in: view.bounds, flipped: view.isFlipped))
+      #expect(view.marked.string == text && view.selectedRange() == NSRange(location: 1, length: 2))
+      #expect(commits.isEmpty)
+      width = overlay.frame.width
+    }
+    view.insertText("中", replacementRange: notFound)
+    #expect(commits == [.text("中")])
+  }
+
   @Test func preeditShiftsLeftBeforeClippingAndKeepsItsCursorAnchor() throws {
     let view = TerminalView(argv: [])
     view.frame = NSRect(x: 0, y: 0, width: 300, height: 200)
@@ -349,7 +383,9 @@ struct TerminalInputTests {
     var frame = AnyoneFrame()
     frame.cursor.x = 30
     frame.cursor.y = 3
-    view.updateInputGeometry(TerminalCursorGeometry(frame: frame, metrics: fonts.metrics, scale: 2))
+    view.updateInputGeometry(
+      TerminalCursorGeometry(
+        frame: frame, metrics: fonts.metrics, scale: 2, textFace: fonts.textFace))
     let anchor = view.firstRect(forCharacterRange: notFound, actualRange: nil)
     #expect(overlay.frame.width == width)
     #expect(overlay.frame.minX < anchor.minX && overlay.frame.contains(anchor))
