@@ -1,42 +1,48 @@
 # anyOne
 
 > **Any Agent, One Window.**
-> macOS 原生的多 Agent 终端工作台：直接运行 `claude`、`codex`、`agy`、`pi` 的原生界面，让每家模型在自家 Agent 里发挥全部能力；anyOne 负责组织会话、显示状态、恢复会话和汇总遥测。
 
----
+在一个 macOS 窗口里按项目管理 Claude、Codex、agy、pi 和普通终端。主区运行各家 CLI 的原生界面，侧栏显示谁在工作、谁需要你处理。启动预设保存在 anyOne 里，不改这些工具的配置。
 
-## 核心定位
+![同一项目里的多个会话，以及一次子调用的本轮时间线](docs/assets/workspace.png)
 
-- **原生 TUI，零损耗**：主区直接运行各家 CLI 的原生界面（PTY + 自写 Metal 渲染），它们的新能力零成本可用。
-- **只托管，不编排**：Agent 之间的协作由它们自己用命令行完成（例如 Claude 调用 `codex exec`）；anyOne 只观察，不干预。
-- **项目 → 会话**：按启动预设一键新建会话；每个会话的运行中、等你处理、就绪状态一目了然，后台会话有变化就通知。
-- **不中断、可恢复**：薄 PTY 守护进程让 App 重启时 Agent 不中断；机器重启后点开会话即可接续。
-- **零配置写入**：通过终端协议（OSC 7501）和单会话启动参数接入，不碰 `~/.claude`、`~/.codex`、`~/.gemini`。
-- **技术栈**：Swift（AppKit）外壳 + Rust 核心 + Metal 渲染；不用 WebView。
+*图为真实界面，使用内置示例数据。*
 
-界面基准见[原型参考图](docs/assets/ui-prototype-reference.jpeg)。
+## 开始使用
 
-## 当前状态
+按[构建说明](CONTRIBUTING.md)准备 Rust、Xcode 和 Metal 工具链。检查会重建 `build/anyOne.app`，请用单独一份代码构建，避免覆盖正在使用的应用。通过后从访达打开这个应用包。
 
-M1（单会话原生终端）已完成：VT 核心、Metal 渲染器、键盘与中文输入法、粘贴、鼠标选区与滚动都已合入，并通过用户前台试用。正在进行 M2（守护进程与多会话，达成后用 anyOne 开发 anyOne），见[路线图](docs/04-roadmap.md)。开发期可用 `anyOne --run --cwd <目录> "$(whence -p claude)"` 在主区直接运行一个 CLI（左栏的新建入口在 M2-c）。CLI 由后台的守护进程 `anyoned` 托管：关闭窗口只断开 App，CLI 仍在后台运行（重新挂接在 M2-a3）；调试结束前请在 CLI 里正常退出。
+```sh
+work=$(mktemp -d /tmp/ah.XXXX) &&
+  ANYONE_HOME="$work" scripts/check.sh
+```
 
-## 文档地图
+顶栏标有「测试实例」的窗口使用独立的数据目录，日常项目和会话不会出现在这里。在「anyOne → 关于 anyOne」查看版本。从 Git 仓库打包时，这里也会显示提交号。
 
-| 文档 | 内容 |
-| :-- | :-- |
-| [01-product-vision.md](docs/01-product-vision.md) | 问题、服务的工作方式、产品形态、核心能力与不做的事 |
-| [03-architecture-spec.md](docs/03-architecture-spec.md) | **架构与实现约束的权威规范**：进程拓扑、Rust 核心、Swift 渲染、会话与启动、状态感知、恢复、子调用观察、性能、CLI 接入事实 |
-| [04-roadmap.md](docs/04-roadmap.md) | 开工前验证、M0~M3 里程碑与验收标准、推迟清单 |
-| [05-open-decisions.md](docs/05-open-decisions.md) | 已锁定的决策与待你确认的事项 |
-| [ADR-0005](docs/adr/0005-native-terminal-host-and-cli-native-delegation.md) | 做原生终端宿主，跨 Agent 调用交给 CLI 自己 |
-| [ADR-0006](docs/adr/0006-swift-shell-rust-core-and-pty-host.md) | Swift 外壳 + Rust 核心 + 薄 PTY 守护进程 |
-| [terminal-landscape.md](docs/research/terminal-landscape.md) | Otty 拆包、cmux、Herdr、Orca 与终端库调研 |
-| [agent-cli-invocation-playbook.md](docs/research/agent-cli-invocation-playbook.md) | Agent 之间用命令行互相调用的实战手册 |
-| [consults/](docs/research/consults/) | 双盲咨询记录（非权威） |
-| [AGENTS.md](AGENTS.md) | AI Agent 研发的红线与协作流程 |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | 目录、工具链、提交规范 |
+1. 点「添加项目」选文件夹，或把文件夹拖到侧栏。
+2. 按 **⌘N** 快速新建会话，或按 **⌘T** 打开终端。用 **⇧⌘N** 为本次启动选择 Agent、模型和思考档位。按 **⌘,** 编辑常用预设。
+3. 点侧栏顶部的活动计数或按 **⇧⌘J**，优先前往等你输入的会话。已选中会话时，点小伙伴能定位会话行或输入位置。
+4. 用 **⌘+**、**⌘-** 调整所有终端的字号，**⌘0** 复位。按 **⌘/** 查看快捷键。
 
-> 数字 02 已空缺：原有的 02 审查报告属于 v0.6 方案，已经删除。
+未选会话时，顶栏汇总已取得的**剩余额度**。选中会话后，额度面板显示**已用比例**。数据来自 CLI 已有的本地记录，点开可查更新时间和重置时间。anyOne 不额外轮询账号。
+
+## 怎样离开和接续
+
+- **退出应用**后，后台的 `anyoned` 继续托管存活的会话。重新打开应用即可接回。
+- 直接启动的 Agent 正常退出后，最后一屏仍可回看。在终端里手动启动 Agent 时，侧栏会在确认前台身份后显示对应图标。退出 Agent 通常会回到原来的 shell。
+- 按 **⌘W** 或从右键菜单**关闭会话**。仍有进程在运行时会先确认，同时提示可能受影响的子调用数。关闭后按 **⌘Y** 查看历史，或按 **⇧⌘T** 打开最近关闭的会话。有可恢复记录时由原 CLI 接续，普通终端会在原目录重新启动。
+
+## 当 Agent 互相调用
+
+例如 Claude 通过 `codex exec` 发起任务，侧栏会在父会话下显示子调用。有可读日志时，点开即可查看。能核实归属时，还能看到 Codex 的本轮时间线或 agy 的本轮事件。调用结束后，条目通常保留 10 分钟。可在设置里单独开启自动显示详情和后台告警。
+
+是否复用已有对话由调用方决定，上下文和缓存由原 CLI 与模型服务管理。详情中的「在此目录新建会话」只沿用工作目录，不传入任务或上文。详见[子调用观察](docs/03-architecture-spec.md#7-跨-agent-调用观察只看不管)和[调用手册](docs/research/agent-cli-invocation-playbook.md)。
+
+## 项目文档
+
+- [产品定位](docs/01-product-vision.md) · [路线图](docs/04-roadmap.md) · [决策台账](docs/05-open-decisions.md)
+- [架构规范](docs/03-architecture-spec.md) · [原生终端与 CLI 互调](docs/adr/0005-native-terminal-host-and-cli-native-delegation.md) · [Swift 外壳与 Rust 核心](docs/adr/0006-swift-shell-rust-core-and-pty-host.md)
+- [同类产品调研](docs/research/terminal-landscape.md) · [设计评议](docs/research/consults/) · [协作规范](AGENTS.md) · [贡献指南](CONTRIBUTING.md)
 
 ## 许可证
 
