@@ -281,6 +281,78 @@ struct WorkspaceTitleBarTests {
     #expect(Content(session: source).session?.effortBadge == "high")
   }
 
+  @Test func folderUsesTheSelectedWorkingDirectoryAndFallsBackToTheProject() {
+    _ = NSApplication.shared
+    let main = MainWindow(size: NSSize(width: 720, height: 440))
+    defer { main.window.close() }
+    #expect(main.workingDirectory == nil)
+    let source = session("shell")
+    let other = WorkspaceSnapshot.Project(id: 1, name: "one-rust", root: "/checkout")
+    let content = WorkspaceSnapshot(
+      projects: [other], profiles: [], sessions: [source],
+      runningCount: 0, preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil)
+    main.updateWorkspace(content)
+    #expect(main.workingDirectory == "/checkout")
+    main.selectSession(source.id)
+    #expect(main.workingDirectory == source.cwd)
+    #expect(MainWindow.existingDirectory("file://something") == nil)
+  }
+
+  @Test func anExistingWorkspacePathCanContainALineBreak() throws {
+    let folder = URL(filePath: "/tmp/anyone-\n\(UUID().uuidString)", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    #expect(MainWindow.existingDirectory(folder.path)?.path == folder.path)
+  }
+
+  @Test func compactMetricsLeaveTheTrailingEdgeOfTheTitleInteractive() throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: NSSize(width: 900, height: 440))
+    defer { main.window.close() }
+    let selected = populatedSession
+    var snapshot = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [selected], runningCount: 0,
+      preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil,
+      quotas: [quota("5h", 0), quota("7d", 21)])
+    snapshot.system = system
+    main.showSnapshot(snapshot, selected: selected.id, collapsed: [], now: now, preview: nil)
+    try #require(main.snapshotPNG() != nil)
+    try #require(main.titleDetail == .compact)
+    let root = try #require(main.window.contentView)
+    let metrics = try #require(
+      root.subviews.flatMap(\.subviews).compactMap { $0 as? WorkspaceSystemMetricsView }.first)
+    let bar = try #require(metrics.superview)
+    let title = try #require(bar.subviews.first { $0 is NSHostingView<WorkspaceTitleBar> })
+    let right = bar.bounds.maxX - WorkspaceToolbarLayout.trailing(.compact)
+    let edge = NSPoint(x: right - 3, y: bar.bounds.midY)
+    let hit = try #require(bar.hitTest(bar.convert(edge, to: root)))
+    #expect(hit === title || hit.isDescendant(of: title))
+    for metric in metrics.subviews {
+      let middle = NSPoint(x: metric.bounds.midX, y: metric.bounds.midY)
+      #expect(bar.hitTest(metric.convert(middle, to: root)) === metric)
+    }
+  }
+
+  @Test func toolbarKeepsTheTestIdentityAndProjectReadableAtMinimumWidth() {
+    for width in [720.0, 900, 1080, 1440] {
+      for leading in [116.0, 232] {
+        for detail in [Content.Detail.minimal, .compact, .full] {
+          let trailing = WorkspaceToolbarLayout.trailing(detail)
+          let slots = WorkspaceTitleSlots(
+            width: width, leading: leading, trailing: trailing,
+            name: 56, branch: 123, capsule: 411, minimal: detail == .minimal)
+          #expect(slots.nameWidth == 56)
+          let end =
+            leading + slots.nameWidth
+            + (slots.branchWidth > 0 ? WorkspaceTitleSlots.gap + slots.branchWidth : 0)
+          #expect(slots.center.minX >= end + 9)
+          #expect(slots.center.maxX + trailing <= width)
+          #expect(slots.branchWidth == 0 || slots.branchWidth >= 60)
+        }
+      }
+    }
+  }
+
   @Test func viewThatFitsUsesFullCompactAndMinimalLayouts() throws {
     _ = NSApplication.shared
     let window = NSWindow(

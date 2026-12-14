@@ -7,7 +7,7 @@ struct WorkspaceShortcut {
     case activity
     case select(Int)
     case cycle(Int)
-    case close, addProject, sidebar, changes, history, reopenLatest
+    case close, addProject, sidebar, changes, history, reopenLatest, shortcuts
   }
 
   let action: Action
@@ -43,7 +43,7 @@ struct WorkspaceShortcut {
     Self(action: .fontSize(.reset), title: "恢复默认字号", key: "0"),
   ]
 
-  private static let all = sessionMenu + numbered + projectMenu + viewMenu
+  private static let all = sessionMenu + numbered + projectMenu + viewMenu + [guide]
 
   static func action(key: String, modifiers: NSEvent.ModifierFlags) -> Action? {
     let flags = modifiers.intersection([.command, .control, .shift, .option])
@@ -116,19 +116,21 @@ extension MainWindow: NSMenuItemValidation {
     let projects = NSMenu(title: "项目")
     for shortcut in WorkspaceShortcut.projectMenu { projects.addItem(makeItem(shortcut)) }
 
-    return [sessions, projects].map { menu in
-      let item = NSMenuItem()
-      item.submenu = menu
-      return item
-    } + [terminalViewMenu()]
+    let help = NSMenu(title: "帮助")
+    help.addItem(makeItem(.guide))
+    return [menuItem(sessions), menuItem(projects), terminalViewMenu(), menuItem(help)]
+  }
+
+  private func menuItem(_ menu: NSMenu) -> NSMenuItem {
+    let item = NSMenuItem()
+    item.submenu = menu
+    return item
   }
 
   func terminalViewMenu() -> NSMenuItem {
     let view = NSMenu(title: "显示")
     for shortcut in WorkspaceShortcut.viewMenu { view.addItem(makeItem(shortcut)) }
-    let item = NSMenuItem()
-    item.submenu = view
-    return item
+    return menuItem(view)
   }
 
   private func makeItem(_ shortcut: WorkspaceShortcut) -> NSMenuItem {
@@ -214,7 +216,7 @@ extension MainWindow: NSMenuItemValidation {
     case .changes: return selectedGitProject != nil
     case .reopenLatest: return canReopenLatest
     case .history: return true
-    case .addProject, .sidebar: return true
+    case .addProject, .sidebar, .shortcuts: return true
     }
   }
 
@@ -247,6 +249,7 @@ extension MainWindow: NSMenuItemValidation {
     case .reopenLatest: reopenSession(nil)
     case .addProject: addProject(nil)
     case .sidebar: toggleSidebar(nil)
+    case .shortcuts: toggleShortcutGuide()
     }
     return true
   }

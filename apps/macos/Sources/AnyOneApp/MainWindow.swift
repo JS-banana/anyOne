@@ -39,9 +39,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let quotaButton = NSButton(title: "额度", target: nil, action: nil)
   private lazy var quotaWidth = quotaButton.widthAnchor.constraint(
     equalToConstant: WorkspaceQuotaPopover.buttonWidth)
-  private lazy var historyTrailing = historyButton.trailingAnchor.constraint(
-    equalTo: systemMetricsView.leadingAnchor, constant: -8)
+  private let folderButton = NSButton(
+    image: NSImage(systemSymbolName: "folder", accessibilityDescription: "在访达中显示工作目录")!,
+    target: nil, action: nil)
+  private lazy var folderWidth = folderButton.widthAnchor.constraint(equalToConstant: 0)
+  private let toggle = NSButton(
+    image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "显示或隐藏边栏")!,
+    target: nil, action: nil)
   private var historyPopover: WorkspaceHistoryPopover?
+  private var shortcutGuide: WorkspaceShortcutPopover?
+  private weak var guideButton: NSView?
   private var historyReopening = false
   private let historyButton = NSButton(
     image: NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: "历史会话")!,
@@ -95,15 +102,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
       // Refreshing the host can report the same layout again.
       self.titleDetail = detail
       self.systemMetricsView.setDetail(detail)
-      // Use the graph's vacated space in compact mode.
-      self.historyTrailing.constant =
-        switch detail {
-        case .full: -8
-        case .compact: WorkspaceSystemMetricsView.graphSpace - 8
-        case .minimal: WorkspaceSystemMetricsView.width
-        }
-      self.quotaWidth.constant = detail == .compact ? 28 : WorkspaceQuotaPopover.buttonWidth
-      self.quotaButton.imagePosition = detail == .compact ? .imageOnly : .imageLeading
+      self.quotaWidth.constant = WorkspaceToolbarLayout.quotaWidth(detail)
+      self.quotaButton.imagePosition = detail == .full ? .imageLeading : .imageOnly
       self.updateTitle()
     }
     let content = NSViewController()
@@ -145,12 +145,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     let topBar = Self.pane(color: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1))
-    let toggle = NSButton(
-      image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "显示或隐藏边栏")!,
-      target: self, action: #selector(toggleSidebar(_:)))
+    toggle.target = self
+    toggle.action = #selector(toggleSidebar(_:))
     toggle.isBordered = false
     toggle.contentTintColor = .secondaryLabelColor
-    toggle.toolTip = "显示或隐藏边栏"
+    toggle.toolTip = "显示或隐藏边栏（⌃⌘S）"
     quotaButton.target = self
     quotaButton.action = #selector(toggleQuotas)
     quotaButton.image = NSImage(
@@ -162,6 +161,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     quotaButton.toolTip = "订阅额度"
     quotaButton.setAccessibilityLabel("订阅额度")
     quotaButton.translatesAutoresizingMaskIntoConstraints = false
+    folderButton.target = self
+    folderButton.action = #selector(revealWorkingDirectory)
+    folderButton.isBordered = false
+    folderButton.contentTintColor = .secondaryLabelColor
+    folderButton.setAccessibilityLabel("在访达中显示工作目录")
+    folderButton.translatesAutoresizingMaskIntoConstraints = false
+    folderButton.isHidden = true
     historyButton.target = self
     historyButton.action = #selector(openHistory)
     historyButton.isBordered = false
@@ -176,6 +182,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     topBar.addSubview(systemMetricsView)
     topBar.addSubview(toggle)
     topBar.addSubview(quotaButton)
+    topBar.addSubview(folderButton)
     topBar.addSubview(historyButton)
     content.addChild(split)
     root.addSubview(topBar)
@@ -195,15 +202,23 @@ final class MainWindow: NSObject, NSWindowDelegate {
       titleBar.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
       titleBar.leadingAnchor.constraint(equalTo: topBar.leadingAnchor),
       titleBar.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
-      systemMetricsView.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -16),
+      systemMetricsView.trailingAnchor.constraint(
+        equalTo: quotaButton.leadingAnchor, constant: -WorkspaceToolbarLayout.metricsGap),
       systemMetricsView.topAnchor.constraint(equalTo: topBar.topAnchor),
       systemMetricsView.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
       systemMetricsView.widthAnchor.constraint(equalToConstant: WorkspaceSystemMetricsView.width),
-      quotaButton.trailingAnchor.constraint(equalTo: historyButton.leadingAnchor, constant: -4),
+      quotaButton.trailingAnchor.constraint(
+        equalTo: folderButton.leadingAnchor, constant: -WorkspaceToolbarLayout.gap),
       quotaButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
       quotaWidth,
       quotaButton.heightAnchor.constraint(equalToConstant: 26),
-      historyTrailing,
+      folderButton.trailingAnchor.constraint(
+        equalTo: historyButton.leadingAnchor, constant: -WorkspaceToolbarLayout.gap),
+      folderButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+      folderButton.heightAnchor.constraint(equalToConstant: 26),
+      folderWidth,
+      historyButton.trailingAnchor.constraint(
+        equalTo: topBar.trailingAnchor, constant: -WorkspaceToolbarLayout.inset),
       historyButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
       historyButton.widthAnchor.constraint(equalToConstant: WorkspaceHistoryPopover.buttonWidth),
       historyButton.heightAnchor.constraint(equalToConstant: 26),
@@ -246,13 +261,25 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.openSubcall = { [weak self] call in self?.openSubcall(call) }
     sidebarHost.rootView.openChanges = { [weak self] id in self?.openChanges(id) }
     sidebarHost.rootView.restartDaemon = { [weak self] in self?.confirmDaemonRestart() }
-    sidebarHost.rootView.openSettings = { [weak self] in self?.onOpenSettings?(nil) }
+    sidebarHost.rootView.openSettings = { [weak self] in
+      self?.shortcutGuide?.close()
+      self?.onOpenSettings?(nil)
+    }
+    sidebarHost.rootView.showShortcuts = { [weak self] in self?.toggleShortcutGuide() }
+    sidebarHost.rootView.toggleSidebar = { [weak self] in self?.toggleSidebar(nil) }
+    sidebarHost.rootView.registerShortcuts = { [weak self] in self?.guideButton = $0 }
     window.handleLogEscape = { [weak self] in
       guard let self, self.launchPopover == nil else { return false }
       return self.dismissFocusedSubcallDrawer()
     }
     window.handlePopoverKey = { [weak self] event in
       if let panel = self?.launchPopover { return panel.handle(event) }
+      if let guide = self?.shortcutGuide, event.keyCode == 53,
+        event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+      {
+        guide.close()
+        return true
+      }
       if let popover = self?.quotaPopover, event.keyCode == 53,
         event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
       {
@@ -275,7 +302,36 @@ final class MainWindow: NSObject, NSWindowDelegate {
     update(WelcomeState())
   }
 
+  var workingDirectory: String? {
+    let path = selectedSession?.cwd ?? currentProject?.root
+    guard let path, path.hasPrefix("/") else { return nil }
+    return path
+  }
+
+  @objc private func revealWorkingDirectory() {
+    guard let path = workingDirectory, window.attachedSheet == nil else { return }
+    Task { [weak self] in
+      let url = await onUtility { Self.existingDirectory(path) }
+      guard let self, self.workingDirectory == path, self.window.isVisible,
+        self.window.attachedSheet == nil
+      else { return }
+      guard let url else {
+        self.showCommandError("无法显示工作目录", "目录已移动或不可访问。")
+        return
+      }
+      NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+  }
+
   private func updateTitle() {
+    let path = workingDirectory
+    let hint = path.map { "在访达中显示工作目录\n" + $0 }
+    if folderButton.toolTip != hint {
+      folderButton.isHidden = path == nil
+      folderWidth.constant = path == nil ? 0 : WorkspaceToolbarLayout.icon
+      folderButton.toolTip = hint
+      folderButton.setAccessibilityHelp(hint)
+    }
     let now = snapshotTitleNow ?? titleClock()
     let content = WorkspaceTitleBarContent(
       project: currentProject, session: selectedSession,
@@ -292,6 +348,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func showPicker(_ picker: LaunchPickerState, at rect: NSRect, in anchor: NSView, edge: NSRectEdge)
   {
     launchPopover?.close()
+    shortcutGuide?.close()
     quotaPopover?.close()
     historyPopover?.close()
     changesPopover?.close()
@@ -307,8 +364,33 @@ final class MainWindow: NSObject, NSWindowDelegate {
   var pickingProfile: Bool { launchPopover != nil }
   func closePicker() { launchPopover?.close() }
 
+  func toggleShortcutGuide() {
+    if let shortcutGuide {
+      shortcutGuide.close()
+      return
+    }
+    guard workspace != nil, isWindowVisible, window.attachedSheet == nil else { return }
+    closePicker()
+    historyPopover?.close()
+    changesPopover?.close()
+    quotaPopover?.close()
+    let guide = WorkspaceShortcutPopover()
+    guide.onDismiss = { [weak self, weak guide] in
+      if self?.shortcutGuide === guide { self?.shortcutGuide = nil }
+    }
+    shortcutGuide = guide
+    if let guideButton, guideButton.window === window, !sidebar.isCollapsed,
+      !guideButton.isHiddenOrHasHiddenAncestor, !guideButton.visibleRect.isEmpty
+    {
+      guide.show(from: guideButton, edge: .maxX)
+    } else {
+      guide.show(from: toggle, edge: .minY)
+    }
+  }
+
   @objc func toggleQuotas() {
     closePicker()
+    shortcutGuide?.close()
     if let quotaPopover {
       quotaPopover.close()
       return
@@ -486,7 +568,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminal: terminal, selected: selection,
       canPresent: window.isKeyWindow && isWindowVisible && !sidebar.isCollapsed
         && sidebarTarget == nil && launchPopover == nil && changesPopover == nil
-        && historyPopover == nil && quotaPopover == nil)
+        && historyPopover == nil && quotaPopover == nil && shortcutGuide == nil)
     if let call = sidebarState.observeSubcalls(in: snapshot, after: previous) {
       offerSubcallDetails(call)
     }
@@ -876,6 +958,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   @objc func toggleSidebar(_ sender: Any?) {
     companion.cancel()
+    shortcutGuide?.close()
     if let target = sidebarTarget {
       sidebarTarget = !target
       return
@@ -948,6 +1031,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     companion.cancel()
     setWindowVisibility(false)
     closePicker()
+    shortcutGuide?.close()
     quotaPopover?.close()
     changesPopover?.close()
     historyPopover?.close()
@@ -1029,6 +1113,7 @@ extension MainWindow {
     else { return }
     if changesPopover?.state.project == id { return }
     closePicker()
+    shortcutGuide?.close()
     quotaPopover?.close()
     historyPopover?.close()
     changesPopover?.close()
@@ -1087,6 +1172,7 @@ extension MainWindow {
   @objc func openHistory() {
     guard let workspace else { return }
     closePicker()
+    shortcutGuide?.close()
     if let historyPopover {
       historyPopover.focusSearch()
       return

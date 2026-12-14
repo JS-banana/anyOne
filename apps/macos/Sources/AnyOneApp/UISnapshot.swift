@@ -205,6 +205,7 @@ struct UISnapshot: Sendable {
     let launch = try pickerPNG(kind: "codex")
     let launchClaude = try pickerPNG(kind: "claude")
     let launchAgy = try pickerPNG(kind: "agy")
+    let shortcuts = try panelPNG(WorkspaceShortcutGuide())
     let settings = try settingsPNG(error: false)
     let settingsError = try settingsPNG(error: true)
     let settingsLong = try settingsPNG(
@@ -269,6 +270,7 @@ struct UISnapshot: Sendable {
         try launch.write(to: output(withSuffix: "launch"), options: .atomic)
         try launchClaude.write(to: output(withSuffix: "launch-claude"), options: .atomic)
         try launchAgy.write(to: output(withSuffix: "launch-agy"), options: .atomic)
+        try shortcuts.write(to: output(withSuffix: "shortcuts"), options: .atomic)
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
         try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
@@ -396,7 +398,11 @@ struct UISnapshot: Sendable {
     let content = WorkspaceQuotaContent(
       session: selected ? sample.sessions.first { $0.agentKind == "codex" } : nil,
       quotas: selected ? limits : sample.quotas, now: now)
-    let view = NSHostingView(rootView: WorkspaceQuotaView(content: content))
+    return try panelPNG(WorkspaceQuotaView(content: content))
+  }
+
+  @MainActor private func panelPNG(_ panel: some View) throws -> Data {
+    let view = NSHostingView(rootView: panel)
     let window = NSWindow(
       contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless,
       backing: .buffered, defer: false)

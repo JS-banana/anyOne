@@ -296,7 +296,9 @@ extension MainWindow {
         guard response == .alertFirstButtonReturn else { return }
         let path = field.stringValue
         Task {
-          let selected = await onUtility { Self.existingDirectory(path) }
+          let selected = await onUtility {
+            path.contains(where: \.isNewline) ? nil : Self.existingDirectory(path)
+          }
           guard let self, self.window.isVisible else { return }
           guard let selected else {
             self.showCommandError("无法使用此目录", "请输入可访问的文件夹完整路径。")
@@ -342,7 +344,7 @@ extension MainWindow {
   }
 
   nonisolated static func existingDirectory(_ path: String) -> URL? {
-    guard path.hasPrefix("/"), !path.contains("\0"), !path.contains(where: \.isNewline) else {
+    guard path.hasPrefix("/"), !path.contains("\0") else {
       return nil
     }
     let url = URL(filePath: path, directoryHint: .isDirectory)

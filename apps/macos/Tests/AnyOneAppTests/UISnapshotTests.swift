@@ -39,6 +39,7 @@ struct UISnapshotTests {
       "workspace-remaining-details.png", "workspace-remaining.png",
       "workspace-remaining-compact.png",
       "workspace-remaining-narrow.png", "workspace-remaining-accounts.png",
+      "workspace-shortcuts.png",
       "workspace-telemetry-expired.png", "workspace-telemetry-terminal.png",
       "workspace-telemetry-narrow.png", "workspace-telemetry-long.png", "workspace-isolated.png",
       "workspace-isolated-settings.png", "workspace-isolated-confirmation.png",
@@ -69,6 +70,10 @@ struct UISnapshotTests {
       if name == "workspace-shell-agent-narrow.png" {
         #expect(image.width == 240 * 2)
         #expect(image.height == (900 - 40) * 2)
+        continue
+      }
+      if name == "workspace-shortcuts.png" {
+        #expect(image.width == 498 * 2 && (480...960).contains(image.height))
         continue
       }
       if name == "workspace-quotas.png" || name == "workspace-remaining-details.png" {

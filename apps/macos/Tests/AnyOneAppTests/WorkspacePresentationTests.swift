@@ -314,6 +314,23 @@ struct WorkspacePresentationTests {
     #expect(TerminalFontSize.standard.points == 14)
   }
 
+  @Test func guideUsesTheSameKeysAsTheApplicationMenus() {
+    #expect(WorkspaceShortcut.action(key: "/", modifiers: .command) == .shortcuts)
+    #expect(WorkspaceShortcut.action(key: "/", modifiers: [.control, .command]) == nil)
+    #expect(WorkspaceShortcut.guide.keyLabel == "⌘/")
+    #expect(WorkspaceShortcut.sessionMenu.first { $0.action == .activity }?.keyLabel == "⇧⌘J")
+    #expect(WorkspaceShortcut.viewMenu.map(\.keyLabel) == ["⌘+ / ⌘=", "⌘-", "⌘0"])
+    let all =
+      WorkspaceShortcut.projectMenu + WorkspaceShortcut.sessionMenu + WorkspaceShortcut.viewMenu + [
+        .guide
+      ]
+    for item in all {
+      #expect(WorkspaceShortcut.action(key: item.key, modifiers: item.modifiers) == item.action)
+    }
+    #expect(all.first { $0.action == .sidebar }?.keyLabel == "⌃⌘S")
+    #expect(all.first { $0.action == .choosePreset }?.keyLabel == "⇧⌘N")
+  }
+
   @Test func appShortcutsPreserveTerminalControlChords() {
     #expect(WorkspaceShortcut.action(key: "J", modifiers: [.command, .shift]) == .activity)
     #expect(WorkspaceShortcut.action(key: "j", modifiers: .control) == nil)

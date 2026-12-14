@@ -50,6 +50,13 @@ final class WorkspaceSystemMetricsView: NSView {
 
   required init?(coder: NSCoder) { nil }
 
+  // The compact title borrows the graph's space. Keep only the visible
+  // metric labels in the hit path so the underlying quotas remain clickable.
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    let hit = super.hitTest(point)
+    return hit === self ? nil : hit
+  }
+
   override func viewDidChangeBackingProperties() {
     super.viewDidChangeBackingProperties()
     let scale = window?.backingScaleFactor ?? 2
