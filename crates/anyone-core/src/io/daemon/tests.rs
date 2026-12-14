@@ -87,7 +87,7 @@ fn hello_selects_compatible_replace_or_incompatible() {
                 panic!("first request must be hello");
             };
             assert_eq!(protocol, protocol::VERSION);
-            assert_eq!(client_version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(client_version, env!("ANYONE_VERSION"));
             let reply = Message::Hello {
                 request_id,
                 protocol: version,

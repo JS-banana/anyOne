@@ -9,6 +9,7 @@ node_modules/
 .bun/
 
 # Build Outputs & Caches
+__pycache__/
 dist/
 build/
 out/

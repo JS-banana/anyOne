@@ -217,7 +217,7 @@ fn terminal_environment_and_signals(cwd: &Path) {
         printf '\033]2;ready\007'
         exec /bin/sleep 8
     "#,
-        env!("CARGO_PKG_VERSION")
+        env!("ANYONE_VERSION")
     );
     let cwd = cwd.canonicalize().unwrap();
     let result = rt.shell_in(&script, cwd.to_str().unwrap(), 120, 32);

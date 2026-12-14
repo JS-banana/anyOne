@@ -148,7 +148,7 @@ fn queries_sizes_and_sanitizes_effects() {
     );
     assert_eq!(
         query(&mut vt, b"\x1b[>q"),
-        concat!("\x1bP>|anyOne ", env!("CARGO_PKG_VERSION"), "\x1b\\").as_bytes()
+        concat!("\x1bP>|anyOne ", env!("ANYONE_VERSION"), "\x1b\\").as_bytes()
     );
     assert_eq!(
         query(&mut vt, b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\"),

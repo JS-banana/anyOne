@@ -4,6 +4,15 @@ import Testing
 @testable import AnyOneApp
 
 struct WorkspaceInstanceTests {
+  @MainActor @Test func isolatedWorkspaceOnlyOffersReleaseHistory() {
+    _ = NSApplication.shared
+    let menu = NSMenu()
+    let updates = UpdateMenu()
+    updates.install(in: menu, instance: .isolated(12345))
+    #expect(menu.items.map(\.title) == ["版本记录…"])
+    #expect(menu.items.first?.target === updates)
+  }
+
   @Test func onlyTheUniqueMatchingInstanceCanBeActivated() {
     let instance = WorkspaceInstance.standard
     let pids: [pid_t] = [42, -1, 20, 36]
