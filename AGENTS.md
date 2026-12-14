@@ -11,7 +11,7 @@
 1. **架构规范**：[03-architecture-spec.md](docs/03-architecture-spec.md)（v1.0）。接入或启动任何 CLI 前**必读 §9**；改 IO、渲染、git 探测前**必读 §8**。
 2. **路线图**：[04-roadmap.md](docs/04-roadmap.md)。只实现当前里程碑明确要求的能力。
 3. **决策台账**：[05-open-decisions.md](docs/05-open-decisions.md)。还没确认的事项按推荐默认值推进，但不要写成不可回退的实现。
-4. **产品与界面基准**：[01-product-vision.md](docs/01-product-vision.md)、[原型参考图](docs/assets/ui-prototype-reference.jpeg)。侧栏、伙伴、顶栏、设置和外观以 [2026-12-14 界面评议](docs/research/consults/2026-12-14-ui-review.md)的效果图为准。
+4. **产品与界面基准**：[01-product-vision.md](docs/01-product-vision.md)、[原型参考图](docs/assets/ui-prototype-reference.jpeg)。侧栏、伙伴、顶栏、结束页、设置和外观参考 [2026-12-14 界面评议](docs/research/consults/2026-12-14-ui-review.md)的效果图，尺寸、行为与文案以 03 为准。
 5. **背景**：[ADR-0005](docs/adr/0005-native-terminal-host-and-cli-native-delegation.md)、[ADR-0006](docs/adr/0006-swift-shell-rust-core-and-pty-host.md)、[同类产品与终端技术栈调研](docs/research/terminal-landscape.md)、[Agent CLI 调用手册](docs/research/agent-cli-invocation-playbook.md)。`docs/research/consults/` 下是咨询记录，不是权威规范。
 6. **工程规范**：[CONTRIBUTING.md](CONTRIBUTING.md)。
 
