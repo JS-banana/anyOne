@@ -692,7 +692,7 @@ struct WorkspaceSubcallWindowTests {
     #expect(branch.children.first?.children.map(\.id) == [3])
     let sidebar = WorkspaceSidebarContent(snapshot: snapshot, selected: first.session)
     #expect(sidebar.visibleSessions == original.sessions.map(\.id))
-    #expect(sidebar.runningSubcalls == 5)
+    #expect(sidebar.groups[0].runningSubcalls == 5)
     #expect(sidebar.activity.working == [first.session])
     let row = try #require(sidebar.groups.first?.sessions.first)
     #expect(row.callDetails(calls[0], now: Date()).contains("来自 Codex · PID 43"))
@@ -740,16 +740,15 @@ struct WorkspaceSubcallWindowTests {
     let visible = WorkspaceSidebarContent(snapshot: mixed, selected: call.session)
     #expect(visible.visibleSessions == sessions.map(\.id))
     #expect(WorkspacePresentation.numberedSession(2, in: visible.visibleSessions) == sessions[1].id)
-    #expect(visible.sessionCount == 2 && visible.runningCount == 0)
     #expect(visible.groups[0].sessions[0].endedSubcalls == 1)
     let hidden = WorkspaceSidebarContent(snapshot: mixed, collapsed: [1], selected: call.session)
-    #expect(hidden.runningSubcalls == 3 && hidden.groups[0].runningSubcalls == 3)
+    #expect(hidden.groups[0].runningSubcalls == 3)
     #expect(hidden.groups[0].alerts == ["原会话 · pi · 已结束 · 日志告警"])
     #expect(hidden.groups[0].warning == .log)
     #expect(hidden.visibleSessions.isEmpty && !hidden.hasVisibleRunningSubcalls)
   }
 
-  @Test func sidebarClocksRunIndependentlyAndRefreshWhenVisibleAgain() throws {
+  @Test func sidebarClockRunsOnlyForActiveSubcallsAndRefreshesOnReveal() throws {
     let (snapshot, _) = fixture()
     var withoutCalls = snapshot
     withoutCalls.subcallsBySession = [:]
@@ -757,22 +756,16 @@ struct WorkspaceSubcallWindowTests {
     defer { state.stopTimeRefresh() }
     state.content = WorkspaceSidebarContent(snapshot: withoutCalls)
     state.updateTimeRefresh(windowVisible: true, sidebarVisible: true, runningDrawer: false)
-    let sessionTimer = try #require(state.sessionTimeRefresh)
-    #expect(sessionTimer.timeInterval == 60)
     #expect(state.subcallTimeRefresh == nil)
-    state.now = .distantPast
-    sessionTimer.fire()
-    #expect(state.now != .distantPast)
 
     state.content = WorkspaceSidebarContent(snapshot: snapshot)
     state.updateTimeRefresh(windowVisible: true, sidebarVisible: true, runningDrawer: false)
     let subcallTimer = try #require(state.subcallTimeRefresh)
     #expect(subcallTimer.timeInterval == 1)
-    #expect(state.sessionTimeRefresh === sessionTimer)
 
     let observation = ClockObservation()
     withObservationTracking {
-      _ = state.now
+      _ = state.content.visibleSessions
     } onChange: {
       MainActor.assumeIsolated { observation.sessionChanged = true }
     }
@@ -789,22 +782,20 @@ struct WorkspaceSubcallWindowTests {
     #expect(state.subcallTimeRefresh == nil && !subcallTimer.isValid)
     state.updateTimeRefresh(windowVisible: true, sidebarVisible: false, runningDrawer: true)
     #expect(state.subcallTimeRefresh?.isValid == true)
-    #expect(state.sessionTimeRefresh == nil)
 
     state.content = WorkspaceSidebarContent(snapshot: snapshot)
     state.updateTimeRefresh(windowVisible: false, sidebarVisible: true, runningDrawer: true)
-    #expect(state.sessionTimeRefresh == nil && state.subcallTimeRefresh == nil)
-    state.now = .distantPast
+    #expect(state.subcallTimeRefresh == nil)
     state.subcallNow = .distantPast
     state.updateTimeRefresh(windowVisible: true, sidebarVisible: true, runningDrawer: true)
-    let refreshed = (state.now, state.subcallNow)
-    #expect(refreshed.0 != .distantPast && refreshed.1 != .distantPast)
+    let refreshed = state.subcallNow
+    #expect(refreshed != .distantPast)
     state.updateTimeRefresh(windowVisible: true, sidebarVisible: true, runningDrawer: true)
-    #expect(state.now == refreshed.0 && state.subcallNow == refreshed.1)
+    #expect(state.subcallNow == refreshed)
 
     state.content = WorkspaceSidebarContent(snapshot: withoutCalls)
     state.updateTimeRefresh(windowVisible: true, sidebarVisible: true, runningDrawer: false)
-    #expect(state.sessionTimeRefresh?.isValid == true && state.subcallTimeRefresh == nil)
+    #expect(state.subcallTimeRefresh == nil)
   }
 
   @MainActor private final class ClockObservation {

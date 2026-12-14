@@ -55,6 +55,7 @@ pub(super) enum Action {
     SetAppActive(bool, Instant),
     SetSubcallAlerts(bool),
     SetWindowVisible(bool),
+    SetSystemMetrics(bool),
     FollowSubcall(Option<(u64, SubcallStream)>),
     FollowTimeline(u64, u64),
 }
@@ -256,6 +257,10 @@ impl Workspace {
         self.submit(Action::SetWindowVisible(visible))
     }
 
+    pub fn set_system_metrics(&self, enabled: bool) -> Result<CommandId, Error> {
+        self.submit(Action::SetSystemMetrics(enabled))
+    }
+
     pub fn follow_subcall_timeline(&self, id: u64, subscription: u64) -> Result<CommandId, Error> {
         self.submit(Action::FollowTimeline(id, subscription))
     }
@@ -305,6 +310,11 @@ impl State {
                 if let Err(error) = self.start_daemon_restart(request, generation, alive_sessions) {
                     self.complete(request, Err(error));
                 }
+                return;
+            }
+            Action::SetSystemMetrics(enabled) => {
+                self.system.set_enabled(enabled, Instant::now());
+                self.complete(request, Ok(Outcome::Done));
                 return;
             }
             Action::SetWindowVisible(visible) => {
@@ -474,6 +484,7 @@ impl State {
             | Action::Focus(..)
             | Action::ConfirmRecovery(..)
             | Action::SetWindowVisible(..)
+            | Action::SetSystemMetrics(..)
             | Action::FollowSubcall(..)
             | Action::FollowTimeline(..) => unreachable!(),
         }

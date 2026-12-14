@@ -43,13 +43,12 @@ struct WorkspaceQuotaContent: Equatable {
   }
 
   let accounts: [Account]
-  let showsRemaining: Bool
+  static let providers = ["codex", "agy", "claude"]
   let nextExpiration: Date?
 
   init(session: WorkspaceSnapshot.Session?, quotas: [WorkspaceSnapshot.Quota], now: Date) {
-    showsRemaining = session == nil
     var accounts: [Account] = []
-    for agent in ["codex", "agy", "claude"] {
+    for agent in Self.providers {
       let selected = session?.agentKind == agent ? session?.usage.quotaAccountID ?? 0 : 0
       let records = quotas.filter { $0.agentKind == agent && $0.accountID != 0 }
       var ids = Set(records.map(\.accountID))
@@ -86,7 +85,7 @@ struct WorkspaceQuotaView: View {
         Image(systemName: "gauge.with.dots.needle.67percent").accessibilityHidden(true)
         Text("订阅额度").font(.system(size: 14, weight: .semibold))
         Spacer()
-        Text(content.showsRemaining ? "剩余比例" : "已用比例").font(.system(size: 11)).foregroundStyle(
+        Text("剩余比例").font(.system(size: 11)).foregroundStyle(
           .secondary)
       }
       .accessibilityAddTraits(.isHeader)
@@ -128,7 +127,7 @@ struct WorkspaceQuotaView: View {
           }
           .accessibilityElement(children: .combine)
           if account.primary.isEmpty && account.partner.isEmpty {
-            Text(account.hint).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text("暂无数据。\(account.hint)").font(.system(size: 11)).foregroundStyle(.secondary)
           } else {
             group(account.primary, name: account.primaryGroup, account: account)
             group(account.partner, name: "第三方模型", account: account)
@@ -165,14 +164,10 @@ struct WorkspaceQuotaView: View {
       case .amber: .orange
       case .red: Color(red: 1, green: 0.47, blue: 0.48)
       }
-    let reset =
-      limit.percent == nil
-      ? "等待更新" : limit.resetsAt.map { Self.stamp($0) + " 重置" } ?? "未提供重置时间"
-    let percent = content.showsRemaining ? limit.remaining : limit.percent
-    let text = content.showsRemaining ? limit.remainingText : limit.percentText
-    let spoken =
-      content.showsRemaining && percent != nil
-      ? limit.window.spoken + "剩余 " + text : limit.accessibilityLabel(showCountdown: false)
+    let reset = limit.resetsAt.map { Self.stamp($0) + " 重置" } ?? "未提供重置时间"
+    let percent = limit.remaining
+    let text = limit.remainingText
+    let spoken = limit.accessibilityLabel
     let updated = Self.stamp(limit.observedAt) + " 更新"
     return HStack(spacing: 12) {
       VStack(spacing: 5) {
@@ -191,7 +186,7 @@ struct WorkspaceQuotaView: View {
           }
       }
       VStack(alignment: .trailing, spacing: 2) {
-        Text(reset)
+        if percent != nil { Text(reset) }
         if showDate { Text(updated).foregroundStyle(.secondary) }
       }
       .font(.system(size: 11).monospacedDigit())
@@ -199,7 +194,8 @@ struct WorkspaceQuotaView: View {
     }
     .font(.system(size: 11, weight: .medium))
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel("\(spoken)，\(reset)，\(updated)")
+    .accessibilityLabel(
+      [spoken, percent == nil ? nil : reset, updated].compactMap { $0 }.joined(separator: "，"))
   }
 
   private static func stamp(_ date: Date) -> String {
@@ -220,7 +216,6 @@ struct WorkspaceQuotaView: View {
 
 @MainActor
 final class WorkspaceQuotaPopover: NSObject, NSPopoverDelegate {
-  static let buttonWidth: CGFloat = 56
   private let popover = NSPopover()
   private let hosting: NSHostingView<WorkspaceQuotaView>
   var onDismiss: () -> Void = {}

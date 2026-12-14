@@ -32,6 +32,12 @@ enum AgentAppearance {
     return String(model.dropLast(suffix.count))
   }
 
+  static func sidebarSize(_ kind: String, compact: Bool) -> CGFloat {
+    // Solid marks fill more of the same square than the thin ribbon and spokes.
+    let solid = kind == "codex" || kind == "pi"
+    return compact ? (solid ? 13 : 14) : (solid ? 18 : 20)
+  }
+
   static func asset(_ kind: String) -> String {
     switch kind {
     case "claude": "AgentClaude"

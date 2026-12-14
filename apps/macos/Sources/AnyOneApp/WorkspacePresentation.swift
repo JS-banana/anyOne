@@ -33,6 +33,24 @@ struct WorkspaceSessionStatus: Equatable {
   }
 }
 
+extension WorkspaceSnapshot.Session {
+  var activeModel: String? {
+    if agentKind == "shell" && shellAgent == nil { return nil }
+    if let model = usage.observedModel, !model.isEmpty { return model }
+    return agentKind == "shell" ? nil : model
+  }
+
+  var modelSummary: String? {
+    guard agentKind != "shell" || shellAgent != nil else { return nil }
+    let level = [usage.observedEffort, agentKind == "shell" ? nil : effort]
+      .compactMap { $0 }.first { !$0.isEmpty }
+    let badge = AgentAppearance.effortBadge(kind: displayedAgent, model: activeModel, effort: level)
+    let name = AgentAppearance.displayedModel(activeModel, showing: badge)
+    let parts = [name, badge].compactMap { $0 }.filter { !$0.isEmpty }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+  }
+}
+
 enum WorkspacePresentation {
   static func defaultProfile(
     for agent: String?, profiles: [WorkspaceSnapshot.Profile]
@@ -163,9 +181,12 @@ enum WorkspacePresentation {
     if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return title }
     let name = AgentAppearance.name(agent)
     guard agent != "shell", let createdAt else { return name }
-    let clock = Calendar.current.dateComponents([.hour, .minute], from: createdAt)
-    guard let hour = clock.hour, let minute = clock.minute else { return name }
-    return name + String(format: " · %02d:%02d", hour, minute)
+    return name + " · " + localTime(createdAt)
+  }
+
+  static func localTime(_ date: Date) -> String {
+    let clock = Calendar.current.dateComponents([.hour, .minute], from: date)
+    return String(format: "%02d:%02d", clock.hour ?? 0, clock.minute ?? 0)
   }
 
   static func relativeTime(since date: Date, now: Date) -> String {
@@ -413,21 +434,16 @@ struct WorkspaceSidebarContent: Equatable {
   let groups: [Group]
   let visibleSessions: [UUID]
   let duplicatePositions: [UUID: Int]
-  var runningSubcalls: Int { groups.reduce(0) { $0 + $1.runningSubcalls } }
   let selected: UUID?
-  let runningCount: Int
   let daemonOutdated: Bool
   let daemonUpdating: Bool
   let daemonAliveSessionsValid: Bool
-  let sessionCount: Int
 
   init(snapshot: WorkspaceSnapshot? = nil, collapsed: Set<Int64> = [], selected: UUID? = nil) {
     self.selected = selected
-    runningCount = snapshot?.runningCount ?? 0
     daemonOutdated = snapshot?.daemonOutdated ?? false
     daemonUpdating = snapshot?.daemonUpdating ?? false
     daemonAliveSessionsValid = snapshot?.daemonAliveSessionsValid ?? false
-    sessionCount = snapshot?.sessions.count ?? 0
     let rows = Dictionary(grouping: snapshot?.sessions ?? [], by: \.projectID)
     var waiting: [UUID] = []
     var working: [UUID] = []
@@ -457,7 +473,7 @@ struct WorkspaceSidebarContent: Equatable {
             status: status,
             closeTitle: WorkspacePresentation.closeAction(for: session, calls: calls)?.title,
             unread: session.unread,
-            model: session.usage.observedModel ?? (session.shellAgent == nil ? session.model : nil),
+            model: session.modelSummary,
             lastActive: session.lastActiveAt,
             subcalls: calls,
             extraRunningSubcalls: session.extraRunningSubcalls,

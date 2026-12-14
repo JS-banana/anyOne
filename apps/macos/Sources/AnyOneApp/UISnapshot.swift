@@ -292,9 +292,16 @@ struct UISnapshot: Sendable {
     window.showSnapshot(
       sample, selected: parent, collapsed: [3], now: now, expandedSubcalls: [parent], preview: nil)
     guard let narrow = window.snapshotSidebarPNG(width: 240),
+      let standard = window.snapshotSidebarPNG(width: 300),
       let wide = window.snapshotSidebarPNG(width: 420),
       let contrast = window.snapshotSidebarPNG(width: 300, contrast: .increased)
     else { throw Failure.window }
+
+    let idle = sample.sessions.first { $0.lifecycle == AnyoneReady.rawValue }
+    window.showSnapshot(
+      sample, selected: idle?.id, collapsed: [3], now: now, expandedSubcalls: [parent], preview: nil
+    )
+    guard let idlePNG = window.snapshotSidebarPNG(width: 300) else { throw Failure.window }
 
     var tree = sample
     tree.subcallsBySession[parent]?[1].parentID = 1
@@ -339,7 +346,8 @@ struct UISnapshot: Sendable {
       repeated, selected: repeated.sessions.last?.id, collapsed: [2, 3], now: now, preview: nil)
     guard let repeatedPNG = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
     return [
-      ("sidebar-narrow", narrow), ("sidebar-wide", wide), ("sidebar-overflow", many),
+      ("sidebar-narrow", narrow), ("sidebar-standard", standard), ("sidebar-wide", wide),
+      ("sidebar-idle", idlePNG), ("sidebar-overflow", many),
       ("sidebar-collapsed", collapsed), ("sidebar-contrast", contrast),
       ("sidebar-deep", deep), ("sidebar-deep-narrow", deepNarrow),
       ("sidebar-repeated", repeatedPNG),
@@ -448,12 +456,16 @@ struct UISnapshot: Sendable {
       ("telemetry-expired", full, expired, "claude", false),
       ("telemetry-terminal", full, sample, "shell", false),
       ("telemetry-agy", full, sample, "agy", false),
+      ("telemetry-system", full, sample, "claude", false),
       ("telemetry-narrow", narrow, sample, "claude", true),
       ("telemetry-long", long, longNames, "claude", true),
     ].map { suffix, window, snapshot, kind, installPreview in
       window.showSnapshot(
         snapshot, selected: snapshot.sessions.first { $0.agentKind == kind }?.id,
         collapsed: [3], now: now, preview: installPreview ? SnapshotTerminal(image: terminal) : nil)
+      if suffix == "telemetry-system" || suffix == "telemetry-narrow" {
+        window.setSystemMetrics(true)
+      }
       guard let png = window.snapshotPNG() else { throw Failure.window }
       return (suffix, png)
     }
@@ -598,7 +610,7 @@ struct UISnapshot: Sendable {
           reasoning: 14_000, context: 123_000),
         outputTokensPerSecond: 94.4, quotaAccountID: 1, costUSD: 0.53)
       sessions[1].usage = .init(
-        observedModel: "Gemini 4 Neon (High)", observedEffort: "high")
+        observedModel: "Gemini 4 Neon (High)", observedEffort: "high", quotaAccountID: 3)
       sessions[2].usage = .init(
         observedModel: "gpt-6.2-sol",
         tokens: .init(input: 821, cacheRead: 6480, output: 899, reasoning: 200, context: 7301),

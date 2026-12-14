@@ -1,15 +1,15 @@
 import SwiftUI
 
 enum SidebarAppearance {
-  static let card = RoundedRectangle(cornerRadius: 10, style: .continuous)
   static let row = RoundedRectangle(cornerRadius: 8, style: .continuous)
   static let sessionHeight: CGFloat = 56
   static let projectHeader: CGFloat = 38
   static let sessionInset: CGFloat = 5
-  static let trunkStart: CGFloat = projectHeader / 2 + 7
+  static let trunkStart: CGFloat = projectHeader / 2 + 13
   static let trunkX: CGFloat = sessionInset + SidebarTrack.Kind.session.inset
   static let ease = Animation.easeInOut(duration: 0.19)
   static let connector = Color(red: 0.40, green: 0.54, blue: 0.71)
+  static let amber = color(0xf4ac65)
   static let highlight = Color(red: 0.43, green: 0.86, blue: 0.87)
   private static let accents: [UInt32] = [0x9bdcc5, 0x88c8fa, 0xe9aecf, 0xbca7fb, 0xf2bd92]
 
@@ -46,13 +46,9 @@ struct SidebarAgentMark: View {
   var compact = false
 
   var body: some View {
-    let tint = SidebarAppearance.tint(agent)
-    let shape = RoundedRectangle(cornerRadius: compact ? 5 : 8, style: .continuous)
-    let size: CGFloat = compact ? 20 : 28
-    AgentIcon(agent: agent, size: compact ? 15 : 21)
-      .frame(width: size, height: size)
-      .background(Color.black.opacity(0.13), in: shape)
-      .overlay(shape.strokeBorder(tint.opacity(0.18)))
+    let box: CGFloat = compact ? 18 : 26
+    AgentIcon(agent: agent, size: AgentAppearance.sidebarSize(agent, compact: compact))
+      .frame(width: box, height: box)
       .accessibilityHidden(true)
   }
 }

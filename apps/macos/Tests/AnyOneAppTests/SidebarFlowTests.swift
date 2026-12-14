@@ -1,5 +1,5 @@
 import AppKit
-import Observation
+import CAnyoneCore
 import QuartzCore
 import SwiftUI
 import Testing
@@ -45,7 +45,7 @@ struct SidebarFlowTests {
     #expect(view.hitTest(NSPoint(x: 4, y: 16)) == nil)
     #expect(strokes().isEmpty)
 
-    view.update(running: [28, 184], selected: nil)
+    view.update(running: [28, 184])
     let first = try #require(strokes().first)
     let path = try #require(first.path)
     #expect(path.currentPoint == CGPoint(x: 22, y: 184))
@@ -60,67 +60,34 @@ struct SidebarFlowTests {
       #expect(from.doubleValue - to.doubleValue == pitch)
     }
 
-    // A heartbeat or a change of selection must not restart a live branch.
-    let event = SidebarSweep(y: 84, start: CACurrentMediaTime())
-    view.update(running: [28, 184], selected: event)
+    // Re-rendering an unchanged list must not restart the flow.
+    view.update(running: [28, 184])
     #expect(strokes().first === first)
-    let sweep = try #require(strokes().last)
-    #expect(sweep.animation(forKey: "flow")?.repeatCount == 1)
-    #expect(sweep.path?.currentPoint.y == 84)
-    view.update(running: [], selected: event)
+    view.update(running: [])
     #expect(first.superlayer == nil)
-    #expect(strokes().last === sweep)
-    view.update(running: [], selected: nil)
     #expect(strokes().isEmpty)
   }
 
-  @Test func sameSelectionDoesNotReplayWhenRowsMoveOrReturnOnScreen() throws {
-    _ = NSApplication.shared
-    let view = SidebarFlowView(frame: NSRect(x: 0, y: 0, width: 23, height: 310))
-    let host = try #require(view.layer?.sublayers?.last)
+  @Test func onlyRunningRowsHaveFlowAndSelectionStillRevealsTheRow() {
     let state = SidebarState()
     let id = UUID()
     state.content = .init(selected: id)
-    let selection = try #require(state.sessionSelectedAt)
     #expect(state.revealRequest == 1)
     state.viewedSubcallID = 3
-    let call = try #require(state.callSelectedAt)
     state.content = .init(collapsed: [1], selected: id)
-    state.viewedSubcallID = 3
-    #expect(state.sessionSelectedAt == selection)
-    #expect(state.callSelectedAt == call)
     #expect(state.revealRequest == 1)
     state.revealSelection()
     #expect(state.revealRequest == 2)
     #expect(state.focusRequest == 0)
-    state.viewedSubcallID = nil
-    #expect(state.callSelectedAt == nil)
-    #expect(state.sessionSelectedAt == selection)
-
-    let past = CACurrentMediaTime() - SidebarSweep.duration - 1
-    view.update(running: [], selected: SidebarSweep(y: 84, start: past))
-    view.update(running: [], selected: SidebarSweep(y: 193, start: past))
-    #expect(host.sublayers?.isEmpty != false)
-    view.update(running: [], selected: nil)
-    view.update(running: [], selected: SidebarSweep(y: 193, start: past))
-    #expect(host.sublayers?.isEmpty != false)
-    view.update(running: [], selected: SidebarSweep(y: 193, start: CACurrentMediaTime()))
-    #expect(host.sublayers?.first?.animation(forKey: "flow") != nil)
-  }
-
-  @Test func finishedCallSelectionNotifiesItsRailWithoutAHeartbeat() {
-    let state = SidebarState()
-    #expect(state.subcallTimeRefresh == nil)
-    for id: UInt64? in [1, 2, nil] {
-      var notified = false
-      withObservationTracking {
-        _ = state.callSelectedAt
-      } onChange: {
-        MainActor.assumeIsolated { notified = true }
-      }
-      state.viewedSubcallID = id
-      #expect(notified)
+    for value in [
+      AnyoneStarting, AnyoneReady, AnyoneDormant, AnyoneError, AnyoneExited, AnyoneClosing,
+    ] {
+      #expect(SidebarTrack.State(.init(value.rawValue)) == .idle)
     }
+    for value in [AnyoneWaitingPermission, AnyoneWaitingQuestion, AnyoneWaitingAuth] {
+      #expect(SidebarTrack.State(.init(value.rawValue)) == .waiting)
+    }
+    #expect(SidebarTrack.State(.init(AnyoneRunning.rawValue)) == .running)
   }
 
   @Test func eachListRoutesItsOwnVisibleActivityAndHonorsReducedMotion() async throws {
@@ -131,15 +98,16 @@ struct SidebarFlowTests {
       let enabled = state.showsFlow(reduceMotion: reduced)
       return ScrollView {
         VStack(spacing: 0) {
-          Color.clear.frame(height: 56).flowDestination(running: true, selected: true)
+          Color.clear.frame(height: 56).flowDestination(running: true)
           VStack(spacing: 0) {
-            Color.clear.frame(height: 40).flowDestination(running: true, selected: false)
+            Color.clear.frame(height: 40).flowDestination(running: true)
           }
-          .flowRail(.subcall, visible: enabled, selectedAt: nil)
-          Color.clear.frame(height: 200)
-          Color.clear.frame(height: 56).flowDestination(running: true, selected: false)
+          .flowRail(.subcall, visible: enabled)
+          Color.clear.frame(height: 40).flowDestination(running: false)
+          Color.clear.frame(height: 160)
+          Color.clear.frame(height: 56).flowDestination(running: true)
         }
-        .flowRail(.session, visible: enabled, selectedAt: nil)
+        .flowRail(.session, visible: enabled)
       }
       .frame(width: 300, height: 168)
     }

@@ -155,79 +155,53 @@ struct WorkspaceTitleBarTests {
       quota("5h", 88, remaining: -1), quota("7d", 21), quota("other", 12),
       quota("7d", 42, account: 0),
     ]
-    let title = try #require(Content(session: selected, quotas: quotas, now: now).session)
-    #expect(title.segments.map(\.id) == [.quota(.fiveHours), .quota(.sevenDays)])
-    guard case .quota(let expired) = title.segments[0],
-      case .quota(let weekly) = title.segments[1]
-    else {
-      Issue.record("Expected quota segments")
-      return
-    }
-    #expect(expired.percent == nil)
-    #expect(expired.percentText == "—")
-    #expect(expired.countdown == nil)
-    #expect(expired.accessibilityLabel(showCountdown: true) == "5 小时用量未知")
-    #expect(weekly.percentText == "21%")
-    #expect(weekly.countdown == nil)
+    let title = Content(session: selected, quotas: quotas, now: now)
+    #expect(title.pools.count == 1)
+    #expect(title.pools.first?.limits.map(\.window) == [.sevenDays])
+    let weekly = try #require(title.pools.first?.limits.first)
+    #expect(weekly.remainingText == "79%")
     #expect(weekly.resetsAt == nil)
-    #expect(title.nextRefresh(for: .full, now: now) == now.addingTimeInterval(7 * 86400))
+    #expect(title.nextExpiration == now.addingTimeInterval(7 * 86400))
+    let panel = WorkspaceQuotaContent(session: selected, quotas: quotas, now: now)
+    let expired = try #require(panel.accounts.first?.primary.first)
+    #expect(expired.percent == nil)
+    #expect(expired.remainingText == "暂无数据")
+    #expect(expired.accessibilityLabel.contains("暂无数据"))
 
     selected.usage.quotaAccountID = 0
-    #expect(Content(session: selected, quotas: quotas, now: now).session?.segments == [])
+    #expect(Content(session: selected, quotas: quotas, now: now).pools.isEmpty)
   }
 
-  @Test func showsObservedIdentityAndOnlyAvailableSegments() throws {
+  @Test func pathAndHelpUseSessionTitleAndObservedIdentity() {
     let ready = populated
     #expect(ready.branch == "main*")
-    let title = try #require(ready.session)
-    #expect(title.model == "claude-opus-4-8")
-    #expect(title.effort == "xhigh")
-    #expect(
-      title.segments(for: .full).map(\.id) == [
-        .quota(.fiveHours), .quota(.sevenDays), .tokens, .cost, .speed,
-      ])
-    #expect(
-      title.segments(for: .compact).map(\.id) == [
-        .quota(.fiveHours), .quota(.sevenDays), .tokens, .cost,
-      ])
-    #expect(title.segments(for: .minimal).map(\.id) == [.quota(.sevenDays)])
+    #expect(ready.path.hasPrefix("one-rust › main* › Claude · "))
+    #expect(ready.model == "claude-opus-4-8 · xhigh")
+    #expect(ready.pools.map(\.agent) == ["claude"])
+    #expect(ready.pools.first?.limits.map(\.remainingText) == ["100%", "79%"])
+    #expect(ready.metricsHelp?.contains("829k token") == true)
+    #expect(ready.metricsHelp?.contains("$0.53") == true)
+    #expect(ready.metricsHelp?.contains("94.4 t/s") == true)
 
     var pending = project
     pending.git.state = AnyoneGitUnknown.rawValue
     #expect(Content(project: pending).branch == nil)
     pending.git.state = AnyoneGitNotRepository.rawValue
     #expect(Content(project: pending).branch == nil)
-
     var selected = session("codex")
     selected.usage.observedModel = ""
-    let fallback = try #require(Content(session: selected, now: now).session)
-    #expect(fallback.model == selected.model && fallback.effort == selected.effort)
-    #expect(fallback.segments.isEmpty)
+    let fallback = Content(session: selected, now: now)
+    #expect(fallback.model == "claude-opus-default · high")
+    #expect(fallback.pools.isEmpty && fallback.metricsHelp == nil)
     selected.usage.costUSD = 0
-    #expect(Content(session: selected, now: now).session?.segments == [.cost(0)])
+    #expect(Content(session: selected, now: now).metricsHelp == "费用 $0.00")
     selected.usage.costUSD = -1
-    #expect(Content(session: selected, now: now).session?.segments == [])
-    let shell = try #require(Content(session: session("shell")).session)
-    #expect(
-      shell.agent == "shell" && shell.model == nil && shell.effort == nil && shell.segments.isEmpty)
-    #expect(Content(project: project).session == nil)
+    #expect(Content(session: selected, now: now).metricsHelp == nil)
+    #expect(Content(session: session("shell")).title == "终端")
+    #expect(Content(project: project).title == nil)
   }
 
-  @Test func formatsCountdownTokensCostAndSystemValuesAtBoundaries() {
-    #expect(Content.countdown(59).short == "<1m")
-    #expect(Content.countdown(59 * 60 + 59).short == "59m")
-    #expect(Content.countdown(60 * 60).short == "1h0m")
-    #expect(Content.countdown(24 * 3600 - 1).short == "23h59m")
-    #expect(Content.countdown(24 * 3600).short == "1d0h")
-    #expect(Content.countdown(4 * 86_400 + 17 * 3600).short == "4d17h")
-    #expect(
-      Content.nextCountdownRefresh(
-        now: now.addingTimeInterval(13), nextReset: now.addingTimeInterval(95))
-        == now.addingTimeInterval(60))
-    #expect(
-      Content.nextCountdownRefresh(
-        now: now.addingTimeInterval(13), nextReset: now.addingTimeInterval(21))
-        == now.addingTimeInterval(21))
+  @Test func formatsTokensCostAndSystemValuesAtBoundaries() {
     #expect(Content.tokenCount(999) == "999")
     #expect(Content.tokenCount(1000) == "1.0k")
     #expect(Content.tokenCount(8200) == "8.2k")
@@ -250,7 +224,7 @@ struct WorkspaceTitleBarTests {
     #expect(WorkspaceSystemMetricsView.memoryUnits(system.memTotalBytes, multiplier: 1) == 64)
   }
 
-  @Test func quotaColorsUseRawPercentAndAccessibilityIncludesVisibleCountdown() {
+  @Test func quotaColorsUseRawPercentAndAccessibilityDescribesRemaining() {
     for (value, severity): (Double, Content.Quota.Severity) in [
       (69.999, .normal), (70, .amber), (89.999, .amber), (90, .red), (100, .red),
     ] {
@@ -259,26 +233,19 @@ struct WorkspaceTitleBarTests {
     }
     let limit = Content.Quota(
       window: .fiveHours, quota: quota("5h", 0, remaining: 4 * 3600 + 53 * 60), now: now)
-    #expect(limit.accessibilityLabel(showCountdown: true) == "5 小时用量 0%，4 小时 53 分后重置")
-    #expect(limit.accessibilityLabel(showCountdown: false) == "5 小时用量 0%")
+    #expect(limit.accessibilityLabel == "5 小时剩余 100%")
   }
 
-  @Test func effortIsOnlyRemovedFromTheModelWhenTheSameBadgeIsVisible() throws {
+  @Test func sidebarAndQuotaHelpUseTheSameModelAndEffortWithoutRepeatingIt() {
     var source = session("agy")
     source.usage = .init(observedModel: "Gemini 4 Neon (High)", observedEffort: "high")
-    let item = try #require(Content(session: source).session)
-    #expect(item.displayedModel(showEffort: true) == "Gemini 4 Neon")
-    #expect(item.effortBadge == "high")
-    #expect(item.displayedModel(showEffort: false) == "Gemini 4 Neon (High)")
+    #expect(source.modelSummary == "Gemini 4 Neon · high")
     source.usage.observedEffort = "xhigh"
-    #expect(
-      Content(session: source).session?.displayedModel(showEffort: true) == "Gemini 4 Neon (High)")
+    #expect(Content(session: source).model == "Gemini 4 Neon (High) · xhigh")
     source.usage.observedModel = "gemini-4-neon-xhigh"
-    #expect(
-      Content(session: source).session?.displayedModel(showEffort: true) == "gemini-4-neon-xhigh")
-    #expect(Content(session: source).session?.effortBadge == nil)
+    #expect(Content(session: source).model == "gemini-4-neon-xhigh")
     source.usage.observedEffort = "high"
-    #expect(Content(session: source).session?.effortBadge == "high")
+    #expect(Content(session: source).model == "gemini-4-neon-xhigh · high")
   }
 
   @Test func folderUsesTheSelectedWorkingDirectoryAndFallsBackToTheProject() {
@@ -307,7 +274,7 @@ struct WorkspaceTitleBarTests {
 
   @Test func compactMetricsLeaveTheTrailingEdgeOfTheTitleInteractive() throws {
     _ = NSApplication.shared
-    let main = MainWindow(size: NSSize(width: 900, height: 440))
+    let main = MainWindow(size: NSSize(width: 720, height: 440))
     defer { main.window.close() }
     let selected = populatedSession
     var snapshot = WorkspaceSnapshot(
@@ -316,6 +283,7 @@ struct WorkspaceTitleBarTests {
       quotas: [quota("5h", 0), quota("7d", 21)])
     snapshot.system = system
     main.showSnapshot(snapshot, selected: selected.id, collapsed: [], now: now, preview: nil)
+    main.setSystemMetrics(true)
     try #require(main.snapshotPNG() != nil)
     try #require(main.titleDetail == .compact)
     let root = try #require(main.window.contentView)
@@ -333,44 +301,49 @@ struct WorkspaceTitleBarTests {
     }
   }
 
-  @Test func toolbarKeepsTheTestIdentityAndProjectReadableAtMinimumWidth() {
+  @Test func toolbarReservesTheMarkerProjectAndHistoryBeforeAddingMetrics() {
     for width in [720.0, 900, 1080, 1440] {
-      for leading in [116.0, 232] {
-        for detail in [Content.Detail.minimal, .compact, .full] {
-          let trailing = WorkspaceToolbarLayout.trailing(detail)
-          let slots = WorkspaceTitleSlots(
-            width: width, leading: leading, trailing: trailing,
-            name: 56, branch: 123, capsule: 411, minimal: detail == .minimal)
-          #expect(slots.nameWidth == 56)
-          let end =
-            leading + slots.nameWidth
-            + (slots.branchWidth > 0 ? WorkspaceTitleSlots.gap + slots.branchWidth : 0)
-          #expect(slots.center.minX >= end + 9)
-          #expect(slots.center.maxX + trailing <= width)
-          #expect(slots.branchWidth == 0 || slots.branchWidth >= 60)
+      for marked in [false, true] {
+        for metrics in [false, true] {
+          let slots = WorkspaceToolbarLayout(
+            width: width, marked: marked, quotas: true, metrics: metrics)
+          #expect(slots.leading == (marked ? 232 : 116))
+          #expect(slots.pathWidth >= 76)
+          let half = WorkspaceToolbarLayout.quotaWidth / 2
+          #expect(slots.quotaX - half >= slots.leading + slots.pathWidth + 11)
+          #expect(slots.quotaX + half + WorkspaceToolbarLayout.trailing(slots.detail) <= width)
+          if !metrics { #expect(slots.detail == .minimal) }
         }
       }
     }
   }
 
-  @Test func viewThatFitsUsesFullCompactAndMinimalLayouts() throws {
+  @Test func togglingMetricsAndResizingAVisibleTitleDoesNotChangeTheQuotas() throws {
     _ = NSApplication.shared
-    let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 1440, height: 40), styleMask: .borderless,
-      backing: .buffered, defer: false)
-    var layout: Content.Detail?
-    let hosting = NSHostingView(
-      rootView: WorkspaceTitleBar(content: populated, onDetailChange: { layout = $0 }))
-    window.contentView = hosting
+    let main = MainWindow(size: NSSize(width: 1080, height: 440), instance: .isolated(12345))
+    defer { main.window.close() }
+    let selected = populatedSession
+    let snapshot = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [selected], runningCount: 0,
+      preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil,
+      quotas: [quota("5h", 2), quota("7d", 21)], system: system)
+    main.showSnapshot(snapshot, selected: selected.id, collapsed: [], now: now, preview: nil)
+    #expect(!main.showsSystemMetrics)
+    #expect(main.titleDetail == .minimal)
+    let content = main.titleContent
+    main.setSystemMetrics(true)
     for (width, expected): (CGFloat, Content.Detail) in [
-      (1440, .full), (900, .compact), (720, .minimal), (1440, .full),
+      (1080, .full), (900, .compact), (720, .minimal), (1080, .full),
     ] {
-      window.setContentSize(NSSize(width: width, height: 40))
-      hosting.layoutSubtreeIfNeeded()
-      let image = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
-      hosting.cacheDisplay(in: hosting.bounds, to: image)
-      #expect(layout == expected)
+      main.window.setContentSize(NSSize(width: width, height: 440))
+      try #require(main.snapshotPNG() != nil)
+      #expect(main.titleDetail == expected)
+      #expect(main.titleContent == content)
     }
+    main.setSystemMetrics(false)
+    try #require(main.snapshotPNG() != nil)
+    #expect(main.titleDetail == .minimal)
+    #expect(!SidebarPreferences.load(for: .isolated(12345)).systemMetrics)
   }
 
   @Test func systemOnlySnapshotUpdatesOnlyTheSystemView() async {
@@ -430,40 +403,6 @@ struct WorkspaceTitleBarTests {
     }
   }
 
-  @Test func wideningRefreshesCountdownWithoutANewSnapshot() throws {
-    _ = NSApplication.shared
-    var clock = now
-    let window = MainWindow(size: NSSize(width: 900, height: 440), titleClock: { clock })
-    let selected = populatedSession
-    let snapshot = WorkspaceSnapshot(
-      projects: [project], profiles: [], sessions: [selected], runningCount: 0,
-      preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil,
-      quotas: [
-        quota("5h", 23, remaining: 4 * 3600 + 53 * 60),
-        quota("7d", 45, remaining: 406_800),
-      ])
-    window.updateWorkspace(snapshot)
-    window.selectSession(selected.id)
-    try #require(window.snapshotPNG() != nil)
-    try #require(window.titleDetail == .compact)
-    guard case .quota(let before) = window.titleContent.session?.segments.first else {
-      Issue.record("Expected a 5h quota")
-      return
-    }
-    #expect(before.countdown == "4h53m")
-
-    clock = now.addingTimeInterval(30 * 60)
-    window.window.setContentSize(NSSize(width: 1440, height: 440))
-    try #require(window.snapshotPNG() != nil)
-    #expect(window.titleDetail == .full)
-    guard case .quota(let after) = window.titleContent.session?.segments.first else {
-      Issue.record("Expected a 5h quota after widening")
-      return
-    }
-    #expect(after.countdown == "4h23m")
-    #expect(window.snapshotValue == snapshot)
-  }
-
   @Test(arguments: [900.0, 720.0])
   func quotaExpiresWithoutANewSnapshot(width: Double) async throws {
     _ = NSApplication.shared
@@ -492,57 +431,32 @@ struct WorkspaceTitleBarTests {
     window.selectSession(selected.id)
     window.updateWindowVisibility()
     try #require(window.snapshotPNG() != nil)
-    #expect(window.titleDetail == (width == 900 ? .compact : .minimal))
-    #expect(fiveHourText(window.titleContent) == "23%")
-    #expect(window.titleContent.session?.segments(for: .minimal).first?.id == .quota(.fiveHours))
-
-    // Allow for CI delays before the main run loop can fire the countdown timer.
+    #expect(window.titleDetail == .minimal)
+    #expect(fiveHourText(window.titleContent) == "77%")
+    #expect(window.titleContent.nextExpiration == reset)
+    // An expiration deadline is enough. No periodic countdown is displayed.
     let waitUntil = reset.addingTimeInterval(10)
-    while fiveHourText(window.titleContent) == "23%", Date() < waitUntil {
+    while fiveHourText(window.titleContent) == "77%", Date() < waitUntil {
       try await Task.sleep(for: .milliseconds(25))
     }
-    #expect(fiveHourText(window.titleContent) == "—")
-    #expect(window.titleContent.session?.segments(for: .minimal).first?.id == .quota(.sevenDays))
+    #expect(fiveHourText(window.titleContent) == nil)
+    #expect(window.titleContent.pools.first?.limits.map(\.window) == [.sevenDays])
     #expect(window.snapshotValue == snapshot)
-  }
-
-  @Test func minimalLayoutSchedulesOnlyItsVisibleQuota() throws {
-    let selected = populatedSession
-    let title = try #require(
-      Content(
-        session: selected, quotas: [quota("7d", 91, remaining: 10), quota("5h", 4, remaining: 20)],
-        now: now
-      ).session)
-    #expect(title.nextRefresh(for: .full, now: now) == now.addingTimeInterval(10))
-    #expect(title.nextRefresh(for: .compact, now: now) == now.addingTimeInterval(10))
-    #expect(title.nextRefresh(for: .minimal, now: now) == now.addingTimeInterval(10))
-    let other = try #require(
-      Content(
-        session: selected, quotas: [quota("7d", 4, remaining: 10), quota("5h", 91, remaining: 20)],
-        now: now
-      ).session)
-    #expect(other.nextRefresh(for: .minimal, now: now) == now.addingTimeInterval(20))
   }
 
   @Test func weekOnlyAndUnavailableObservationsDoNotInventValues() throws {
     var codex = session("codex")
     codex.usage.quotaAccountID = 7
     let week = quota("7d", 51, agent: "codex")
-    let content = try #require(Content(session: codex, quotas: [week], now: now).session)
-    #expect(content.segments(for: .minimal).map(\.id) == [.quota(.sevenDays)])
+    let content = Content(session: codex, quotas: [week], now: now)
+    #expect(content.pools.first?.limits.map(\.window) == [.sevenDays])
     for percent in [Double.nan, -.infinity, .infinity, -1, 101] {
       let value = Content.Quota(window: .fiveHours, quota: quota("5h", percent), now: now)
       #expect(value.percent == nil && value.expiresAt == nil)
     }
-    for (value, expected): (Double, String) in [
-      (0, "0%"), (0.2, "<1%"), (1, "1%"), (99, "99%"), (99.9, ">99%"), (100, "100%"),
-    ] {
-      let limit = Content.Quota(window: .fiveHours, quota: quota("5h", value), now: now)
-      #expect(limit.percentText == expected)
-    }
     let expired = Content.Quota(
       window: .sevenDays, quota: week, now: now.addingTimeInterval(7 * 86400))
-    #expect(expired.percent == nil && expired.resetsAt == nil && expired.countdown == nil)
+    #expect(expired.percent == nil && expired.resetsAt == nil && expired.expiresAt == nil)
   }
 
   @Test func quotaPanelSeparatesDirectoriesAndAgyPools() throws {
@@ -559,18 +473,20 @@ struct WorkspaceTitleBarTests {
     #expect(panel.accounts.map(\.name) == ["agy · 账号 2", "Codex", "agy · 账号 1"])
     let first = try #require(panel.accounts.first)
     #expect(first.current && panel.accounts.filter(\.current).count == 1)
-    #expect(first.primary.map(\.percentText) == ["91%"])
-    #expect(first.partner.map(\.percentText) == ["0%", "68%"])
+    #expect(first.primary.map(\.remainingText) == ["9%"])
+    #expect(first.partner.map(\.remainingText) == ["100%", "32%"])
     #expect(first.partner.first?.resetsAt == nil)
     #expect(panel.accounts[1].primaryGroup == "默认池")
-    #expect(panel.accounts[1].primary.map(\.percentText) == ["24%"])
-    #expect(panel.accounts[2].primary.map(\.percentText) == ["1%"])
+    #expect(panel.accounts[1].primary.map(\.remainingText) == ["76%"])
+    #expect(panel.accounts[2].primary.map(\.remainingText) == ["99%"])
     #expect(panel.nextExpiration == now.addingTimeInterval(1000))
-    #expect(fiveHourText(Content(session: selected, quotas: limits, now: now)) == "91%")
+    #expect(fiveHourText(Content(session: selected, quotas: limits, now: now)) == "9%")
     selected.usage.observedModel = "Gemini 4 Argon (Medium)"
-    #expect(fiveHourText(Content(session: selected, quotas: limits, now: now)) == "91%")
+    #expect(fiveHourText(Content(session: selected, quotas: limits, now: now)) == "9%")
+    selected.usage.observedModel = "3p-other"
+    #expect(fiveHourText(Content(session: selected, quotas: limits, now: now)) == "100%")
     selected.usage.observedModel = "unknown"
-    #expect(Content(session: selected, quotas: limits, now: now).session?.segments == [])
+    #expect(Content(session: selected, quotas: limits, now: now).pools.isEmpty)
     let shell = WorkspaceQuotaContent(session: session("shell"), quotas: limits, now: now)
     #expect(shell.accounts.count == 3 && !shell.accounts.contains(where: \.current))
     let empty = WorkspaceQuotaContent(session: nil, quotas: [], now: now)
@@ -583,12 +499,11 @@ struct WorkspaceTitleBarTests {
     owner.shellAgent = .init(kind: "codex", status: AnyoneRunning.rawValue)
     let limits = [quota("5h", 92, agent: "codex", remaining: 300)]
     let initial = Content(session: owner, quotas: limits, now: now)
-    #expect(initial.session?.agent == "codex")
-    #expect(initial.session?.model == nil && initial.session?.effort == nil)
-    #expect(initial.overview.isEmpty && initial.session?.segments.isEmpty == true)
+    #expect(initial.model == nil && initial.title == "Codex")
+    #expect(initial.pools.map(\.agent) == ["codex"])
     owner.usage = .init(observedModel: "gpt-6.2-sol", observedEffort: "high")
     let active = Content(session: owner, quotas: limits, now: now)
-    #expect(active.session?.model == "gpt-6.2-sol" && active.session?.effort == "high")
+    #expect(active.model == nil && active.pools == initial.pools)
     let source = WorkspaceSnapshot(
       projects: [project], profiles: [], sessions: [owner], runningCount: 1,
       preventSleep: false, focused: owner.id, appActive: true, environmentRefresh: nil)
@@ -596,14 +511,15 @@ struct WorkspaceTitleBarTests {
     let row = try #require(sidebar.groups.first?.sessions.first)
     #expect(row.id == owner.id && row.agent == "codex")
     #expect(row.title == "Codex" && row.status.running && row.inShell)
+    #expect(row.model == "gpt-6.2-sol · high")
     #expect(owner.agentKind == "shell" && owner.lifecycle == AnyoneReady.rawValue)
     owner.shellAgent = nil
     let returned = Content(session: owner, quotas: limits, now: now)
-    #expect(returned.session?.agent == "shell" && returned.session?.model == nil)
+    #expect(returned.model == nil && returned.pools == active.pools)
     #expect(WorkspacePresentation.title(owner) == "终端")
   }
 
-  @Test func shellOverviewShowsOnlyUnambiguousActiveAccountsUntilTheirNextReset() throws {
+  @Test func summaryTracksTheTightestActivePoolAcrossAccountsWithoutLeakingIntoAnAgent() throws {
     let records = [
       quota("7d", 80, agent: "codex", remaining: 360),
       quota("5h", 40, agent: "agy", remaining: 400),
@@ -611,30 +527,24 @@ struct WorkspaceTitleBarTests {
       quota("3p-7d", 78, agent: "agy", remaining: -1),
     ]
     let title = Content(session: session("shell"), quotas: records, now: now)
-    #expect(title.overview.map(\.agent) == ["codex", "agy"])
-    #expect(title.overview.map(\.partner) == [false, true])
-    #expect(title.overview.map(\.limit.percentText) == ["80%", "44%"])
-    #expect(title.nextRefresh(for: .full, now: now) == now.addingTimeInterval(5))
-    #expect(title.nextRefresh(for: .compact, now: now) == nil)
-    #expect(Content(quotas: records, now: now).overview.isEmpty)
-    #expect(title.remaining.isEmpty)
+    #expect(title.pools.map(\.agent) == ["codex", "agy"])
+    #expect(title.pools.map(\.partner) == [false, true])
+    #expect(title.pools.flatMap(\.limits).map(\.remainingText) == ["20%", "56%"])
+    #expect(title.nextExpiration == now.addingTimeInterval(5))
+    #expect(Content(quotas: records, now: now).pools == title.pools)
     let other = Content(session: session(), quotas: records, now: now)
-    #expect(other.overview == title.overview && other.session?.segments.isEmpty == true)
+    #expect(other.pools.isEmpty && other.nextExpiration == nil)
     var active = session("codex")
     active.usage.quotaAccountID = 7
     let combined = Content(session: active, quotas: records, now: now)
-    #expect(combined.overview.map(\.agent) == ["agy"])
-    #expect(combined.session?.segments.map(\.id) == [.quota(.sevenDays)])
-    #expect(combined.nextRefresh(for: .full, now: now) == now.addingTimeInterval(5))
-    let sooner = Content(
-      session: active, quotas: records + [quota("5h", 22, agent: "codex", remaining: 2)], now: now)
-    #expect(sooner.nextRefresh(for: .full, now: now) == now.addingTimeInterval(2))
-    let ambiguous = Content(
-      session: session("shell"), quotas: records + [quota("5h", 76, agent: "codex", account: 8)],
+    #expect(combined.pools.map(\.agent) == ["codex"])
+    #expect(combined.nextExpiration == now.addingTimeInterval(360))
+    let multiple = Content(
+      session: session("shell"), quotas: records + [quota("5h", 96, agent: "codex", account: 8)],
       now: now.addingTimeInterval(5))
-    #expect(ambiguous.overview.map(\.agent) == ["agy"])
-    #expect(ambiguous.overview.first?.partner == false)
-    #expect(ambiguous.overview.first?.limit.percentText == "40%")
+    #expect(multiple.pools.map(\.agent) == ["codex", "agy"])
+    #expect(multiple.pools.map(\.partner) == [false, false])
+    #expect(multiple.pools.flatMap(\.limits).map(\.remainingText) == ["4%", "60%"])
   }
 
   @Test func unselectedWorkspaceShowsRemainingWindowsAcrossPoolsAndAccounts() throws {
@@ -649,42 +559,32 @@ struct WorkspaceTitleBarTests {
       quota("5h", 88, agent: "codex", account: 0, remaining: 10),
     ]
     let title = Content(quotas: records, now: now)
-    #expect(title.session == nil && title.overview.isEmpty)
-    #expect(title.remaining.map(\.agent) == ["codex", "agy", "claude", "codex", "agy"])
-    #expect(Set(title.remaining.map(\.id)).count == 5)
-    #expect(title.remaining.map(\.number) == [1, nil, nil, 2, nil])
-    #expect(title.remaining[0].limits.map(\.remainingText) == ["25%", "7%"])
-    #expect(title.remaining[0].limits.last?.severity == .red)
-    #expect(title.remaining[1].limits.first?.remainingText == "57%")
-    #expect(title.remaining[2].limits.map(\.remainingText) == ["100%", "79%"])
-    #expect(title.remaining[3].limits.first?.remainingText == "97%")
-    #expect(title.remaining[4].partner && title.remaining[4].spoken.contains("7 天剩余 88%"))
-    for detail in [Content.Detail.full, .compact, .minimal] {
-      #expect(title.nextRefresh(for: detail, now: now) == now.addingTimeInterval(20))
-    }
-    let later = Content(quotas: records, now: now.addingTimeInterval(20))
-    #expect(later.remaining.count == 4 && !later.remaining.contains(where: \.partner))
-    #expect(
-      later.nextRefresh(for: .minimal, now: now.addingTimeInterval(20))
-        == now.addingTimeInterval(40))
-    #expect(WorkspaceQuotaContent(session: nil, quotas: records, now: now).showsRemaining)
-    #expect(!WorkspaceQuotaContent(session: session(), quotas: records, now: now).showsRemaining)
+    #expect(title.title == nil)
+    #expect(title.pools.map(\.agent) == ["codex", "agy", "claude"])
+    #expect(title.pools.flatMap(\.limits).map(\.remainingText) == ["7%", "57%", "79%"])
+    #expect(title.pools[0].limits.last?.severity == .red)
+    #expect(!title.pools.contains { $0.spoken.contains("账号") })
+    // Hidden records expiring earlier cannot change the current minimum.
+    #expect(title.nextExpiration == now.addingTimeInterval(40))
+    let later = Content(quotas: records, now: now.addingTimeInterval(40))
+    #expect(later.pools[0].limits.map(\.remainingText) == ["25%"])
+    #expect(later.nextExpiration == now.addingTimeInterval(70))
   }
 
   @Test func unknownDoesNotBecomeFullAndRoundingKeepsVerySmallBalancesDistinct() {
     let inputs: [(Double, String)] = [(0, "100%"), (0.2, ">99%"), (99.8, "<1%"), (100, "0%")]
     for (used, expected) in inputs {
       let data = Content(quotas: [quota("5h", used)], now: now)
-      #expect(data.remaining.first?.limits.first?.remainingText == expected)
+      #expect(data.pools.first?.limits.first?.remainingText == expected)
     }
     let invalid = [
       quota("5h", .nan), quota("7d", 120, agent: "codex"), quota("5h", -1, agent: "agy"),
       quota("3p-7d", 30, agent: "agy", remaining: 0),
     ]
     let unknown = Content(quotas: invalid, now: now)
-    #expect(unknown.remaining.isEmpty)
-    #expect(unknown.nextRefresh(for: .full, now: now) == nil)
-    #expect(Content.Quota(window: .fiveHours, quota: invalid[0], now: now).remainingText == "—")
+    #expect(unknown.pools.isEmpty)
+    #expect(unknown.nextExpiration == nil)
+    #expect(Content.Quota(window: .fiveHours, quota: invalid[0], now: now).remainingText == "暂无数据")
   }
 
   @Test func quotaPanelCapsItsHeightAndKeepsSeparateReportTimes() throws {
@@ -705,10 +605,7 @@ struct WorkspaceTitleBarTests {
   }
 
   private func fiveHourText(_ content: Content) -> String? {
-    guard let first = content.session?.segments.first, case .quota(let quota) = first,
-      quota.window == .fiveHours
-    else { return nil }
-    return quota.percentText
+    content.pools.first?.limits.first { $0.window == .fiveHours }?.remainingText
   }
 
   private final class VisibleWindow: WorkspaceWindow {
