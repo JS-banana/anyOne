@@ -1,0 +1,138 @@
+"""Offline release contract tests. No GitHub writes or access to a signing account."""
+import base64
+import json
+from pathlib import Path
+import plistlib
+import re
+import tempfile
+import unittest
+from unittest.mock import patch
+import xml.etree.ElementTree as ET
+import zipfile
+
+import github_release as remote
+import release
+import sparkle
+
+
+KEY = base64.b64encode(bytes(range(32))).decode()
+SHA = "a" * 40
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_local_doc_links_and_images_exist(self):
+        for name in ("README.md", "CONTRIBUTING.md", "docs/releasing.md"):
+            doc = release.ROOT / name
+            for link in re.findall(r"\]\(([^)]+)\)", doc.read_text()):
+                path = link.split("#")[0]
+                if path and "://" not in path:
+                    self.assertTrue((doc.parent / path).exists(), f"{name}: {link}")
+
+    def test_changelog_and_patch_order(self):
+        release.changes((release.ROOT / "CHANGELOG.md").read_text())
+        for text in ["## 1.2.3\n", "## 01.2.3\nx", "## 1.0.0\nx\n## 2.0.0\ny",
+                     "## 1.0.0\nx\n## 1.0.0\ny"]:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                release.changes(text)
+        self.assertEqual(remote.next_version("0.1.0", []), "0.1.0")
+        self.assertEqual(remote.next_version("0.1.0", ["0.1.9", "0.1.10"]), "0.1.11")
+        self.assertEqual(remote.next_version("1.0.0", ["0.1.9"]), "1.0.0")
+        with self.assertRaises(ValueError):
+            release.filenames("../bad")
+
+    def test_rerun_preserves_draft_and_superseded_head_is_skipped(self):
+        with patch.object(remote, "api") as api, patch.object(remote, "git") as git, \
+                patch.object(remote, "find_release") as find, patch.object(remote, "validate_draft") as verify, \
+                patch.object(remote, "report"):
+            api.return_value = {"object": {"sha": "b" * 40}}
+            remote.plan(SHA)
+            git.assert_not_called()
+            api.return_value = {"object": {"sha": SHA}}
+            git.return_value = "v0.1.0"
+            find.return_value = {"draft": True, "html_url": "existing"}
+            remote.plan(SHA)
+            verify.assert_called_once_with(find.return_value, "0.1.0", SHA)
+
+    def test_signed_settings_are_mandatory(self):
+        manifest = dict(version="1.2.3", build="4", publicKey=KEY, minimumSystemVersion="14.0")
+        info = dict(sparkle.settings(KEY), CFBundleIdentifier=sparkle.BUNDLE,
+                    CFBundleExecutable="anyOne", CFBundleShortVersionString="1.2.3",
+                    CFBundleVersion="4", LSMinimumSystemVersion="14.0")
+        release.verify_info(info, manifest)
+        for name in info:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                release.verify_info({**info, name: None}, manifest)
+        for malformed in ["", "A" * 44, "not a key"]:
+            with self.assertRaises(ValueError):
+                sparkle.settings(malformed)
+
+    def test_signed_notes_are_bound_to_the_download(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            archive, dmg = (directory / name for name in release.filenames("1.0.2"))
+            info = dict(sparkle.settings(KEY), CFBundleIdentifier=sparkle.BUNDLE,
+                        CFBundleExecutable="anyOne", CFBundleShortVersionString="1.0.2",
+                        CFBundleVersion="42", LSMinimumSystemVersion="14.0")
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("anyOne.app/Contents/Info.plist", plistlib.dumps(info))
+            dmg.write_bytes(b"sample")
+            manifest = dict(sourceCommit=SHA, version="1.0.2", build="42", publicKey=KEY,
+                            minimumSystemVersion="14.0", notes="会话 & <script>")
+            feed = directory / sparkle.FEED
+            feed.write_bytes(sparkle.appcast(archive, manifest, base64.b64encode(bytes(64)).decode()))
+            item = ET.parse(feed).find("channel/item")
+            self.assertEqual(item.find("description").get(sparkle.SP + "format"), "plain-text")
+            self.assertEqual(item.findtext("description"), manifest["notes"])
+            self.assertEqual(item.find("enclosure").get("url"),
+                             f"{sparkle.RELEASES}/download/v1.0.2/{archive.name}")
+            manifest["assets"] = {p.name: sparkle.digest(p) for p in (archive, dmg, feed)}
+            (directory / release.MANIFEST).write_text(json.dumps(manifest))
+            (directory / release.SUMS).write_text(release.checksums(directory))
+
+            def verify():
+                return release.verify(directory, SHA, "1.0.2", KEY, sealed=True)
+
+            self.assertEqual(verify(), manifest)
+            for path in (archive, dmg, feed, directory / release.SUMS):
+                original = path.read_bytes()
+                path.write_bytes(original + b"x")
+                with self.subTest(name=path.name), self.assertRaises(ValueError):
+                    verify()
+                path.write_bytes(original)
+
+    def test_publish_rejects_changed_remote_or_lower_version(self):
+        tag = "v1.0.2"
+        draft = dict(id=20, tag_name=tag, draft=True, assets=[
+            dict(id=1, name="manifest", state="uploaded", digest="original", download_count=0)])
+        with patch.object(remote, "find_release", return_value=draft), \
+                patch.object(remote, "git", return_value=SHA), \
+                patch.object(remote, "validate_draft"), patch.object(remote, "gh") as gh, \
+                patch.object(remote, "api") as api:
+            gh.return_value = json.dumps([[dict(draft=False, prerelease=False, tag_name="v1.0.3")]])
+            with self.assertRaisesRegex(ValueError, "roll back"):
+                remote.publish("1.0.2", "0" * 64)
+            api.assert_not_called()
+            gh.return_value = "[]"
+            api.return_value = dict(draft, assets=[dict(draft["assets"][0], id=2)])
+            with self.assertRaisesRegex(ValueError, "changed"):
+                remote.publish("1.0.2", "0" * 64)
+            api.side_effect = [dict(draft, assets=[dict(draft["assets"][0], download_count=1)]),
+                               dict(object=dict(sha=SHA)), {}, {"id": 20}]
+            remote.publish("1.0.2", "0" * 64)
+            api.assert_any_call("releases/20", "PATCH", draft=False, prerelease=False, make_latest="true")
+
+    def test_publish_needs_the_tested_digest_and_matching_ref(self):
+        draft = dict(id=1, tag_name="v1.0.0", draft=True)
+        with patch.object(remote, "api") as api, patch.object(remote, "gh") as gh:
+            api.return_value = dict(object=dict(sha="b" * 40))
+            with self.assertRaisesRegex(ValueError, "moved"):
+                remote.validate_draft(draft, "1.0.0", SHA, "a" * 64)
+            gh.assert_not_called()
+            api.return_value = dict(object=dict(sha=SHA))
+            gh.side_effect = lambda *args: (Path(args[-1]) / release.MANIFEST).write_text("modified")
+            with self.assertRaisesRegex(ValueError, "Unaccepted"):
+                remote.validate_draft(draft, "1.0.0", SHA, "a" * 64)
+
+
+if __name__ == "__main__":
+    unittest.main()
