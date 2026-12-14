@@ -55,7 +55,7 @@ final class SidebarSignalView: NSView {
     CATransaction.begin()
     defer { CATransaction.commit() }
     CATransaction.setDisableActions(true)
-    let tint = waiting ? NSColor.systemOrange : NSColor(SidebarAppearance.highlight)
+    let tint = NSColor(working ? SidebarAppearance.highlight : SidebarAppearance.amber)
     if self.working != working || self.waiting != waiting {
       self.working = working
       self.waiting = waiting

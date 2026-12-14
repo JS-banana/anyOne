@@ -5,16 +5,9 @@ import SwiftUI
 final class SidebarState {
   var content = WorkspaceSidebarContent() {
     didSet {
-      if oldValue.selected != content.selected {
-        sessionSelectedAt = content.selected == nil ? nil : CACurrentMediaTime()
-        revealSelection()
-      }
+      if oldValue.selected != content.selected { revealSelection() }
     }
   }
-  @ObservationIgnored private(set) var sessionSelectedAt: CFTimeInterval?
-  // Finished calls have no clock. Their rail must observe selection directly.
-  private(set) var callSelectedAt: CFTimeInterval?
-  var now = Date()
   var subcallNow = Date()
   var canManage = false
   var companionMotion = true
@@ -29,18 +22,11 @@ final class SidebarState {
   }
 
   var expandedSubcalls: Set<UUID> = []
-  var viewedSubcallID: UInt64? {
-    didSet {
-      if oldValue != viewedSubcallID {
-        callSelectedAt = viewedSubcallID == nil ? nil : CACurrentMediaTime()
-      }
-    }
-  }
+  var viewedSubcallID: UInt64?
   @ObservationIgnored var onSubcallTick: ((Date) -> Void)?
   @ObservationIgnored weak var companion: CompanionView?
   @ObservationIgnored let sessionAnchors = NSMapTable<NSUUID, NSView>.strongToWeakObjects()
   @ObservationIgnored let projectAnchors = NSMapTable<NSNumber, NSView>.strongToWeakObjects()
-  @ObservationIgnored private(set) var sessionTimeRefresh: Timer?
   @ObservationIgnored private(set) var subcallTimeRefresh: Timer?
   @ObservationIgnored private var watching:
     (session: UUID, core: UInt64, since: Date, listedSince: Date?)?
@@ -97,20 +83,10 @@ final class SidebarState {
   func updateTimeRefresh(windowVisible: Bool, sidebarVisible: Bool, runningDrawer: Bool) {
     let visible = windowVisible && sidebarVisible
     if tracksVisible != visible { tracksVisible = visible }
-    if windowVisible, sidebarVisible, !content.visibleSessions.isEmpty {
-      if sessionTimeRefresh == nil {
-        now = Date()
-        sessionTimeRefresh = timer(every: 60, tolerance: 5) { $0.now = Date() }
-      }
-    } else {
-      sessionTimeRefresh?.invalidate()
-      sessionTimeRefresh = nil
-    }
-
     if windowVisible, runningDrawer || (sidebarVisible && content.hasVisibleRunningSubcalls) {
       if subcallTimeRefresh == nil {
         refreshSubcallTime()
-        subcallTimeRefresh = timer(every: 1, tolerance: 0.1) { $0.refreshSubcallTime() }
+        subcallTimeRefresh = subcallTimer()
       }
     } else {
       subcallTimeRefresh?.invalidate()
@@ -130,18 +106,15 @@ final class SidebarState {
     onSubcallTick?(now)
   }
 
-  private func timer(
-    every interval: TimeInterval, tolerance: TimeInterval,
-    tick: @escaping @MainActor @Sendable (SidebarState) -> Void
-  ) -> Timer {
-    let timer = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
+  private func subcallTimer() -> Timer {
+    let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
       guard let self else {
         timer.invalidate()
         return
       }
-      MainActor.assumeIsolated { tick(self) }
+      MainActor.assumeIsolated { self.refreshSubcallTime() }
     }
-    timer.tolerance = tolerance
+    timer.tolerance = 0.1
     RunLoop.main.add(timer, forMode: .common)
     return timer
   }
@@ -169,7 +142,6 @@ struct WorkspaceSidebar: View {
   var openSettings: () -> Void = {}
   var showShortcuts: () -> Void = {}
   var registerShortcuts: (NSView) -> Void = { _ in }
-  var toggleSidebar: () -> Void = {}
   @Environment(\.colorSchemeContrast) private var systemContrast
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var previewContrast: ColorSchemeContrast?
@@ -201,11 +173,6 @@ struct WorkspaceSidebar: View {
             Text("项目")
               .font(.system(size: 13, weight: .semibold))
               .accessibilityAddTraits(.isHeader)
-            if !empty {
-              Text("\(state.content.groups.count)")
-                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                .accessibilityLabel("\(state.content.groups.count) 个项目")
-            }
             Spacer(minLength: 1)
             if activity.next != nil {
               Button(action: jumpToActivity) {
@@ -214,7 +181,7 @@ struct WorkspaceSidebar: View {
                   Text(activity.label)
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(color)
-                    .lineLimit(1).minimumScaleFactor(0.85)
+                    .lineLimit(1)
                 }
                 .padding(.horizontal, 6)
                 .frame(height: 24)
@@ -226,9 +193,8 @@ struct WorkspaceSidebar: View {
               .accessibilityLabel(activity.label)
               .accessibilityHint("按会话顺序切换，优先显示等待输入的会话")
             }
-            plus("添加项目", action: addProject)
+            projectButton("plus", "添加项目", action: addProject)
               .disabled(!state.canManage)
-              .focusable(interactions: .activate)
               .focused($addProjectFocused)
           }
           .foregroundStyle(.secondary)
@@ -343,45 +309,21 @@ struct WorkspaceSidebar: View {
   }
 
   private var footer: some View {
-    let total = state.content.sessionCount
-    let running = state.content.runningCount
-    let calls = state.content.runningSubcalls
     let updating = state.content.daemonUpdating || state.daemonRestartRequested
-    let summary = [
-      "\(total) 会话",
-      running > 0 ? "\(running) 运行中" : nil,
-      calls > 0 ? "\(calls) 子调用" : nil,
-    ].compactMap { $0 }.joined(separator: " · ")
-
-    return HStack(spacing: 3) {
+    return HStack(spacing: 5) {
+      footerButton("gearshape", "设置", "⌘,", action: openSettings)
+      footerButton("keyboard", "键盘快捷键", "⌘/", action: showShortcuts)
+        .background(WorkspaceControlAnchor(register: registerShortcuts).allowsHitTesting(false))
+      Spacer(minLength: 3)
       if state.content.daemonOutdated || updating {
         Button(updating ? "正在更新…" : "守护进程待更新", action: restartDaemon)
           .buttonStyle(.bordered)
           .controlSize(.small)
           .disabled(updating || !state.content.daemonAliveSessionsValid)
-      } else if total > 0 {
-        Circle()
-          .fill(running + calls > 0 ? SidebarAppearance.highlight : .secondary.opacity(0.7))
-          .frame(width: 5, height: 5)
-          .padding(.trailing, 4)
-          .accessibilityHidden(true)
-        ViewThatFits(in: .horizontal) {
-          Text(summary).fixedSize()
-          Text(running > 0 ? "\(running) 运行中" : "\(total) 会话").fixedSize()
-        }
-        .font(.system(size: 11, weight: .medium).monospacedDigit())
-        .accessibilityLabel(summary)
-        .help(summary)
       }
-      Spacer(minLength: 3)
-      footerButton("command", "键盘快捷键", "⌘/", action: showShortcuts)
-        .background(WorkspaceControlAnchor(register: registerShortcuts).allowsHitTesting(false))
-      footerButton("sidebar.left", "收起边栏", "⌃⌘S", action: toggleSidebar)
-      footerButton("gearshape", "设置", "⌘,", action: openSettings)
     }
     .foregroundStyle(.secondary)
-    .padding(.leading, 15)
-    .padding(.trailing, 9)
+    .padding(.horizontal, 11)
     .frame(height: 38)
     .background(.black.opacity(0.06))
   }
@@ -405,7 +347,7 @@ struct WorkspaceSidebar: View {
   private func projectGroup(_ group: WorkspaceSidebarContent.Group) -> some View {
     let accent = SidebarAppearance.accent(group.id)
     let active = group.sessions.contains { $0.id == state.content.selected }
-    let shape = SidebarAppearance.card
+    let trunk = SidebarTrack.State.trunk(group.sessions)
     return VStack(spacing: 0) {
       VStack(spacing: 0) {
         HStack(spacing: 3) {
@@ -413,14 +355,12 @@ struct WorkspaceSidebar: View {
             withAnimation(reduceMotion ? nil : SidebarAppearance.ease) { toggleProject(group.id) }
           } label: {
             HStack(spacing: 7) {
-              Image(systemName: "chevron.right")
-                .font(.system(size: 9, weight: .semibold))
-                .rotationEffect(.degrees(group.collapsed ? 0 : 90))
-                .frame(width: 13)
-                .foregroundStyle(.secondary)
-              Image(systemName: "folder")
-                .font(.system(size: 12))
-                .foregroundStyle(accent)
+              Text(group.name.prefix(1).uppercased())
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(SidebarAppearance.color(0x182031))
+                .frame(width: 22, height: 22)
+                .background(accent, in: RoundedRectangle(cornerRadius: 6))
+                .accessibilityHidden(true)
               Text(group.name)
                 .font(.system(size: 14, weight: .semibold))
                 .lineLimit(1)
@@ -429,7 +369,7 @@ struct WorkspaceSidebar: View {
                 .help(group.name)
               if group.git.isReady, let branch = group.git.branch {
                 Text(branch)
-                  .font(.system(size: 10, weight: .medium, design: .monospaced))
+                  .font(.system(size: 11, weight: .medium, design: .monospaced))
                   .foregroundStyle(Color(red: 0.88, green: 0.67, blue: 0.77))
                   .lineLimit(1)
                   .truncationMode(.middle)
@@ -439,6 +379,12 @@ struct WorkspaceSidebar: View {
                   .frame(minWidth: 36, maxWidth: 96, alignment: .leading)
                   .help(branch)
               }
+              Spacer(minLength: 0)
+              Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .rotationEffect(.degrees(group.collapsed ? 0 : 90))
+                .frame(width: 13)
+                .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: SidebarAppearance.projectHeader)
@@ -447,26 +393,13 @@ struct WorkspaceSidebar: View {
           .buttonStyle(.plain)
           .accessibilityLabel(group.name)
           .accessibilityValue(projectAccessibility(group))
-          Button {
-            newTerminal(group.id)
-          } label: {
-            Image(systemName: "terminal")
-              .font(.system(size: 12, weight: .medium))
-              .frame(width: 22, height: 22)
-              .background(accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
-              .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(accent.opacity(0.3)))
-              .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .focusable(interactions: .activate)
-          .foregroundStyle(accent)
-          .help("新建终端（⌘T）")
-          .accessibilityLabel("在\(group.name)新建终端")
-          plus("在\(group.name)新建会话") { newSession(group.id) }
+          projectButton("terminal", "在\(group.name)新建终端") { newTerminal(group.id) }
+            .help("新建终端（⌘T）")
+          projectButton("plus", "在\(group.name)新建会话") { newSession(group.id) }
             .help("新建会话（按住 ⌥ 选择工作目录）")
         }
-        .padding(.horizontal, 10)
-        .background(accent.opacity(active ? 0.055 : 0.02))
+        .padding(.leading, 5)
+        .padding(.trailing, 3)
         .contextMenu {
           Button("移除项目") { removeProject(group.id) }
         }
@@ -485,7 +418,9 @@ struct WorkspaceSidebar: View {
       .overlay(alignment: .leading) {
         if !group.collapsed, !group.sessions.isEmpty {
           Rectangle()
-            .fill(SidebarAppearance.connector.opacity(contrast == .increased ? 1 : 0.64))
+            .fill(
+              (trunk.tint ?? SidebarAppearance.connector).opacity(contrast == .increased ? 1 : 0.64)
+            )
             .frame(width: 1)
             .padding(.leading, SidebarAppearance.trunkX)
             .padding(.top, SidebarAppearance.trunkStart)
@@ -502,12 +437,11 @@ struct WorkspaceSidebar: View {
       if !group.collapsed, !group.sessions.isEmpty {
         VStack(spacing: 0) {
           ForEach(group.sessions) { session in
-            let selected = state.content.selected == session.id
-            let running = session.status.running || session.runningSubcalls > 0
+            let track = SidebarTrack.State(session.status)
             VStack(spacing: 0) {
               sessionRow(session)
                 .padding(.vertical, 2)
-                .flowDestination(running: running, selected: selected)
+                .flowDestination(running: track == .running)
               if !session.subcalls.isEmpty || session.extraRunningSubcalls > 0 {
                 WorkspaceSidebarSubcalls(
                   state: state, row: session, openSubcall: openSubcall, contrast: contrast)
@@ -516,7 +450,7 @@ struct WorkspaceSidebar: View {
             .overlay(alignment: .leading) {
               SidebarTrack(
                 kind: .session, last: session.id == group.sessions.last?.id,
-                selected: selected, running: running, contrast: contrast)
+                state: track, contrast: contrast)
             }
           }
         }
@@ -527,19 +461,9 @@ struct WorkspaceSidebar: View {
     }
     .flowRail(
       .session, visible: state.showsFlow(reduceMotion: reduceMotion),
-      selectedAt: state.sessionSelectedAt,
       origin: CGPoint(x: SidebarAppearance.sessionInset, y: SidebarAppearance.trunkStart)
     )
     .animation(reduceMotion ? nil : SidebarAppearance.ease, value: group.git.showsChanges)
-    .background(.white.opacity(0.026))
-    .clipShape(shape)
-    .overlay(
-      shape.strokeBorder(
-        active
-          ? accent.opacity(contrast == .increased ? 0.8 : 0.28)
-          : .white.opacity(contrast == .increased ? 0.34 : 0.085)
-      )
-      .allowsHitTesting(false))
   }
 
   private func collapsedActivity(_ group: WorkspaceSidebarContent.Group) -> some View {
@@ -557,7 +481,7 @@ struct WorkspaceSidebar: View {
       }
       Spacer(minLength: 0)
     }
-    .font(.system(size: 10, weight: .medium))
+    .font(.system(size: 11, weight: .medium))
     .padding(.horizontal, 12)
     .padding(.vertical, 6)
     .accessibilityElement(children: .ignore)
@@ -573,7 +497,8 @@ struct WorkspaceSidebar: View {
   private func sessionRow(_ row: WorkspaceSidebarContent.Row) -> some View {
     let selected = state.content.selected == row.id
     let hint = state.content.positionHint(for: row.id)
-    let relativeTime = WorkspacePresentation.relativeTime(since: row.lastActive, now: state.now)
+    // A fixed timestamp needs no recurring refresh while the sidebar is idle.
+    let timestamp = row.lastActive.formatted(date: .abbreviated, time: .shortened)
     return Button {
       selectSession(row.id)
     } label: {
@@ -584,20 +509,25 @@ struct WorkspaceSidebar: View {
             Text(row.title)
               .truncationMode(row.agent == "shell" ? .middle : .tail)
               .help(row.title)
-              .font(.system(size: 13, weight: row.unread ? .bold : selected ? .semibold : .regular))
+              .font(.system(size: 13, weight: row.unread ? .bold : .regular))
               .lineLimit(1)
-              .frame(maxWidth: .infinity, alignment: .leading)
+              .frame(minWidth: row.inShell ? 44 : 0, maxWidth: .infinity, alignment: .leading)
             if row.inShell {
-              Text("终端内运行")
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(.white.opacity(0.07), in: Capsule())
-                .fixedSize()
+              ViewThatFits(in: .horizontal) {
+                Text("终端内运行").fixedSize()
+                Text("终端内").fixedSize()
+              }
+              .font(.system(size: 11, weight: .medium))
+              .help("终端内运行")
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 5)
+              .padding(.vertical, 2)
+              .background(.white.opacity(0.07), in: Capsule())
             }
-            Text(relativeTime)
-              .font(.system(size: 10))
+            Text(WorkspacePresentation.localTime(row.lastActive))
+              .monospacedDigit()
+              .help(timestamp)
+              .font(.system(size: 11))
               .foregroundStyle(.secondary)
               .fixedSize()
           }
@@ -616,36 +546,27 @@ struct WorkspaceSidebar: View {
             if let hint {
               Spacer(minLength: 0)
               Text(verbatim: hint.label)
-                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .font(.system(size: 11, weight: .medium, design: .rounded))
                 .monospacedDigit()
                 .fixedSize()
                 .help(hint.help)
             }
           }
-          .font(.system(size: 10))
+          .font(.system(size: 11))
           .foregroundStyle(.secondary)
         }
       }
-      .padding(.leading, 29)
+      .padding(.leading, 6)
       .padding(.trailing, 9)
       .frame(height: SidebarAppearance.sessionHeight - 4)
       .background {
         if selected {
-          SidebarAppearance.row.fill(
-            LinearGradient(
-              colors: [SidebarAppearance.color(0x324562), SidebarAppearance.color(0x29344b)],
-              startPoint: .topLeading, endPoint: .bottomTrailing)
-          )
-          .shadow(color: SidebarAppearance.highlight.opacity(0.13), radius: 5)
+          SidebarAppearance.row.fill(SidebarAppearance.color(0x324562).opacity(0.78))
         }
       }
       .overlay {
-        if focusedSession == row.id || selected {
-          SidebarAppearance.row.strokeBorder(
-            focusedSession == row.id
-              ? Color.accentColor
-              : SidebarAppearance.color(0x7395bb).opacity(contrast == .increased ? 1 : 0.64),
-            lineWidth: focusedSession == row.id || contrast == .increased ? 2 : 1)
+        if focusedSession == row.id {
+          SidebarAppearance.row.strokeBorder(Color.accentColor, lineWidth: 2)
         }
       }
       .contentShape(Rectangle())
@@ -661,12 +582,13 @@ struct WorkspaceSidebar: View {
       focusedSession = adjacent(to: row.id, offset: press.key == .upArrow ? -1 : 1)
       return .handled
     }
+    .padding(.leading, 24)
     .accessibilityLabel(row.title)
     .accessibilityValue(
       [
         AgentAppearance.name(row.agent), row.status.text, row.unread ? "未读" : nil, row.model,
         row.inShell ? "终端内运行" : nil, row.isDefault ? "默认预设" : nil,
-        relativeTime, hint?.help,
+        timestamp, hint?.help,
       ]
       .compactMap { $0 }.joined(separator: "，")
     )
@@ -694,29 +616,26 @@ struct WorkspaceSidebar: View {
 
   @ViewBuilder
   private func statusDot(_ status: WorkspaceSessionStatus) -> some View {
-    let color = SidebarAppearance.color(status.rgb)
-    if status.running {
-      Image(systemName: "square.grid.2x2.fill").font(.system(size: 8))
-        .foregroundStyle(color)
-        .accessibilityHidden(true)
-    } else {
-      Circle()
-        .fill(status.hollow ? .clear : color)
-        .overlay(Circle().strokeBorder(color, lineWidth: 1))
-        .frame(width: 7, height: 7)
-        .accessibilityHidden(true)
-    }
+    let color = status.running ? SidebarAppearance.highlight : SidebarAppearance.color(status.rgb)
+    Circle()
+      .fill(status.hollow ? .clear : color)
+      .overlay(Circle().strokeBorder(color, lineWidth: 1))
+      .frame(width: 7, height: 7)
+      .accessibilityHidden(true)
   }
 
-  private func plus(_ label: String, action: @escaping () -> Void) -> some View {
+  private func projectButton(_ symbol: String, _ label: String, action: @escaping () -> Void)
+    -> some View
+  {
     Button(action: action) {
-      Image(systemName: "plus")
-        .font(.system(size: 11, weight: .semibold))
-        .frame(width: 22, height: 22)
-        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
+      Image(systemName: symbol)
+        .font(.system(size: 13, weight: .medium))
+        .frame(width: 24, height: 24)
         .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(SidebarRowStyle(radius: 5))
+    .focusable(interactions: .activate)
+    .foregroundStyle(.secondary)
     .accessibilityLabel(label)
     .help(label)
   }

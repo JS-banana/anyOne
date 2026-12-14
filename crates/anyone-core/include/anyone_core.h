@@ -1378,14 +1378,24 @@ AnyoneStatus anyone_workspace_set_app_active_at(const AnyoneWorkspace *ws,
                                                 uint64_t *request);
 
 /**
- * Queues main-window visibility for system telemetry. Reports completion as
- * an AnyoneWorkspaceCommand event and samples only while visible.
+ * Queues main-window visibility for subcall details and system telemetry.
  *
  * # Safety
  * Pass a live workspace or NULL and writable request output.
  */
 AnyoneStatus anyone_workspace_set_window_visible(const AnyoneWorkspace *ws,
                                                  bool visible,
+                                                 uint64_t *request);
+
+/**
+ * Enables the system sampler only while its metrics are shown. Disabled by
+ * default. This setting never pauses subcall details in a visible window.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_system_metrics(const AnyoneWorkspace *ws,
+                                                 bool enabled,
                                                  uint64_t *request);
 
 /**

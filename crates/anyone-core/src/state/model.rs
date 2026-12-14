@@ -385,8 +385,12 @@ impl State {
             }
             // Window telemetry is independent of the daemon inventory. Stop
             // sampling promptly even while waiting for a List reply.
-            if let Message::Command(request, Action::SetWindowVisible(visible)) = message {
-                self.command(request, Action::SetWindowVisible(visible));
+            if let Message::Command(
+                request,
+                action @ (Action::SetWindowVisible(_) | Action::SetSystemMetrics(_)),
+            ) = message
+            {
+                self.command(request, action);
                 continue;
             }
             // Keep final exits for closing sessions in socket order. The next

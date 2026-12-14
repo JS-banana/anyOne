@@ -12,8 +12,27 @@ struct SidebarTrack: View {
   }
   let kind: Kind
   let last: Bool
-  let selected: Bool
-  let running: Bool
+  enum State {
+    case idle, waiting, running
+
+    init(_ status: WorkspaceSessionStatus) {
+      self = status.needsInput ? .waiting : status.running ? .running : .idle
+    }
+
+    static func trunk(_ rows: [WorkspaceSidebarContent.Row]) -> Self {
+      if rows.contains(where: { $0.status.running }) { return .running }
+      return rows.contains(where: { $0.status.needsInput }) ? .waiting : .idle
+    }
+
+    var tint: Color? {
+      switch self {
+      case .idle: nil
+      case .waiting: SidebarAppearance.amber
+      case .running: SidebarAppearance.highlight
+      }
+    }
+  }
+  let state: State
   let contrast: ColorSchemeContrast
   private var elbow: CGFloat? { kind == .session ? SidebarAppearance.sessionHeight / 2 : nil }
 
@@ -23,17 +42,18 @@ struct SidebarTrack: View {
         .stroke(
           SidebarAppearance.connector.opacity(contrast == .increased ? 1 : 0.58),
           lineWidth: contrast == .increased ? 1.5 : 1)
-      if selected || running {
-        let active = running ? SidebarAppearance.highlight : SidebarAppearance.color(0x86b5ec)
+      if let tint = state.tint {
         SidebarBranch(last: true, elbow: elbow)
-          .stroke(active.opacity(selected ? 1 : 0.82), lineWidth: selected ? 1.8 : 1.4)
-          .shadow(color: active.opacity(0.48), radius: 3)
-        GeometryReader { proxy in
-          Circle()
-            .fill(active)
-            .frame(width: 4, height: 4)
-            .shadow(color: active.opacity(0.8), radius: 3)
-            .position(x: 0.5, y: (elbow ?? proxy.size.height / 2) - 7)
+          .stroke(tint.opacity(0.9), lineWidth: 1.5)
+          .shadow(color: tint.opacity(state == .running ? 0.38 : 0), radius: 3)
+        if state == .running {
+          GeometryReader { proxy in
+            Circle()
+              .fill(tint)
+              .frame(width: 4, height: 4)
+              .shadow(color: tint.opacity(0.7), radius: 3)
+              .position(x: kind.width - 1, y: elbow ?? proxy.size.height / 2)
+          }
         }
       }
     }
@@ -45,11 +65,7 @@ struct SidebarTrack: View {
 }
 
 private struct FlowTargets: PreferenceKey {
-  struct Target {
-    let bounds: Anchor<CGRect>
-    let running: Bool
-  }
-
+  typealias Target = Anchor<CGRect>
   static let defaultValue: [Target] = []
   static func reduce(value: inout [Target], nextValue: () -> [Target]) {
     value.append(contentsOf: nextValue())
@@ -58,7 +74,6 @@ private struct FlowTargets: PreferenceKey {
 
 private struct FlowDestination: ViewModifier {
   let running: Bool
-  let selected: Bool
   @State private var visible = false
 
   func body(content: Content) -> some View {
@@ -70,7 +85,7 @@ private struct FlowDestination: ViewModifier {
         visible = $0
       }
       .anchorPreference(key: FlowTargets.self, value: .bounds) {
-        visible && (running || selected) ? [.init(bounds: $0, running: running)] : []
+        visible && running ? [$0] : []
       }
   }
 }
@@ -78,18 +93,13 @@ private struct FlowDestination: ViewModifier {
 private struct FlowRail: ViewModifier {
   let kind: SidebarTrack.Kind
   let visible: Bool
-  let selectedAt: CFTimeInterval?
   let origin: CGPoint
 
   func body(content: Content) -> some View {
     content.overlayPreferenceValue(FlowTargets.self) { targets in
       if visible && !targets.isEmpty {
         GeometryReader { proxy in
-          let positions = targets.map { proxy[$0.bounds].midY - origin.y }
-          let running = zip(positions, targets).compactMap { $1.running ? $0 : nil }
-          let selected = zip(positions, targets).first { !$1.running }?.0
-          let sweep = selected.flatMap { y in selectedAt.map { SidebarSweep(y: y, start: $0) } }
-          FlowOverlay(positions: running, selected: sweep)
+          FlowOverlay(positions: targets.map { proxy[$0].midY - origin.y })
             .frame(width: kind.width + 5, height: max(0, proxy.size.height - origin.y))
             .offset(x: origin.x + kind.inset - 4, y: origin.y)
         }
@@ -103,36 +113,28 @@ private struct FlowRail: ViewModifier {
 }
 
 extension View {
-  func flowDestination(running: Bool, selected: Bool) -> some View {
-    modifier(FlowDestination(running: running, selected: selected))
+  func flowDestination(running: Bool) -> some View {
+    modifier(FlowDestination(running: running))
   }
 
   func flowRail(
-    _ kind: SidebarTrack.Kind, visible: Bool, selectedAt: CFTimeInterval?, origin: CGPoint = .zero
+    _ kind: SidebarTrack.Kind, visible: Bool, origin: CGPoint = .zero
   ) -> some View {
-    modifier(FlowRail(kind: kind, visible: visible, selectedAt: selectedAt, origin: origin))
+    modifier(FlowRail(kind: kind, visible: visible, origin: origin))
   }
-}
-
-/// Moving or remounting a row must not restart the selection animation.
-struct SidebarSweep: Equatable {
-  let y: CGFloat
-  let start: CFTimeInterval
-  static let duration: CFTimeInterval = 0.48
 }
 
 private struct FlowOverlay: NSViewRepresentable {
   let positions: [CGFloat]
-  let selected: SidebarSweep?
 
   func makeNSView(context: Context) -> SidebarFlowView { SidebarFlowView() }
 
   func updateNSView(_ view: SidebarFlowView, context: Context) {
-    view.update(running: positions, selected: selected)
+    view.update(running: positions)
   }
 
   static func dismantleNSView(_ view: SidebarFlowView, coordinator: ()) {
-    view.update(running: [], selected: nil)
+    view.update(running: [])
   }
 }
 
@@ -141,9 +143,7 @@ private struct FlowOverlay: NSViewRepresentable {
 final class SidebarFlowView: NSView {
   static let period: CFTimeInterval = 1.8
   private var running: [CGFloat] = []
-  private var selected: SidebarSweep?
   private let pulse = CALayer()
-  private let sweep = CALayer()
   private var lastWidth: CGFloat = 0
 
   override var isFlipped: Bool { true }
@@ -154,60 +154,42 @@ final class SidebarFlowView: NSView {
     wantsLayer = true
     setAccessibilityElement(false)
     layer?.addSublayer(pulse)
-    layer?.addSublayer(sweep)
   }
 
   required init?(coder: NSCoder) { nil }
 
   override func layout() {
     super.layout()
-    if lastWidth != bounds.width { redraw(runningChanged: true, selectionChanged: true) }
+    if lastWidth != bounds.width { redraw() }
   }
 
-  func update(running: [CGFloat], selected: SidebarSweep?) {
-    let runningChanged = running != self.running
-    let selectionChanged = selected != self.selected
-    guard runningChanged || selectionChanged else { return }
+  func update(running: [CGFloat]) {
+    guard running != self.running else { return }
     self.running = running
-    self.selected = selected
-    redraw(runningChanged: runningChanged, selectionChanged: selectionChanged)
+    redraw()
   }
 
-  private func redraw(runningChanged: Bool, selectionChanged: Bool) {
+  private func redraw() {
     lastWidth = bounds.width
     CATransaction.begin()
     defer { CATransaction.commit() }
     CATransaction.setDisableActions(true)
-    if runningChanged { draw(pulse, to: running) }
-    if selectionChanged {
-      sweep.sublayers = nil
-      if let selected, CACurrentMediaTime() < selected.start + SidebarSweep.duration {
-        draw(sweep, to: [selected.y], start: selected.start)
-      }
-    }
-  }
-
-  private func draw(
-    _ host: CALayer, to ends: [CGFloat], start selectionStart: CFTimeInterval? = nil
-  ) {
-    let repeating = selectionStart == nil
-    host.sublayers = nil
-    guard let bottom = ends.max(), bottom >= 7, bounds.width > 5 else { return }
+    pulse.sublayers = nil
+    guard let bottom = running.max(), bottom >= 7, bounds.width > 5 else { return }
     let track = CGRect(x: 4, y: 0, width: bounds.width - 5, height: bottom + 4)
     let path = CGMutablePath()
-    for y in ends {
+    for y in running {
       path.addPath(SidebarBranch(last: true, elbow: y).path(in: track).cgPath)
     }
-    host.frame = CGRect(x: 0, y: 0, width: bounds.width, height: track.height)
-    let pitch: CGFloat = repeating ? 88 : bottom + bounds.width + 40
-    let duration = repeating ? Self.period : SidebarSweep.duration
+    pulse.frame = CGRect(x: 0, y: 0, width: bounds.width, height: track.height)
+    let pitch: CGFloat = 88
     let now = CACurrentMediaTime()
-    let start = selectionStart ?? (now - now.truncatingRemainder(dividingBy: duration))
+    let start = now - now.truncatingRemainder(dividingBy: Self.period)
 
     // Align the tips of the soft trail and its bright leading edge.
     for (length, width, alpha) in [(18.0, 3.0, 0.24), (9.0, 2.0, 0.72), (1.0, 3.0, 1.0)] {
       let ink = CAShapeLayer()
-      ink.frame = host.bounds
+      ink.frame = pulse.bounds
       ink.contentsScale = window?.backingScaleFactor ?? 2
       ink.path = path
       ink.fillColor = nil
@@ -219,14 +201,14 @@ final class SidebarFlowView: NSView {
       ink.lineCap = .round
       ink.lineDashPattern = [NSNumber(value: length), NSNumber(value: pitch - length)]
       ink.lineDashPhase = length + 3
-      host.addSublayer(ink)
+      pulse.addSublayer(ink)
       let travel = CABasicAnimation(keyPath: "lineDashPhase")
       travel.fromValue = length + 3
       travel.toValue = length + 3 - pitch
-      travel.duration = duration
-      travel.repeatCount = repeating ? .infinity : 1
+      travel.duration = Self.period
+      travel.repeatCount = .infinity
       travel.beginTime = ink.convertTime(start, from: nil)
-      travel.timingFunction = CAMediaTimingFunction(name: repeating ? .linear : .easeOut)
+      travel.timingFunction = CAMediaTimingFunction(name: .linear)
       ink.add(travel, forKey: "flow")
     }
   }

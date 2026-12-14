@@ -5,6 +5,18 @@ import Testing
 @testable import AnyOneApp
 
 struct WorkspacePresentationTests {
+  @Test func fixedActivityTimesKeepMorningAndAfternoonDistinct() throws {
+    let today = Calendar.current.startOfDay(for: Date())
+    for (hour, expected) in [(6, "06:24"), (18, "18:24")] {
+      let date = try #require(
+        Calendar.current.date(bySettingHour: hour, minute: 24, second: 0, of: today))
+      #expect(WorkspacePresentation.localTime(date) == expected)
+      #expect(
+        WorkspacePresentation.title(nil, agent: "claude", createdAt: date) == "Claude · " + expected
+      )
+    }
+  }
+
   @Test func copiesDaemonUpdateFieldsFromCore() {
     var raw = AnyoneWorkspaceSnapshot()
     #expect(!WorkspaceSnapshot(raw).daemonOutdated)
@@ -404,6 +416,9 @@ struct WorkspacePresentationTests {
       profiles: [], sessions: [working, displaced, first, sleeping, second], runningCount: 1,
       preventSleep: false, focused: working.id, appActive: true, environmentRefresh: nil)
     let sidebar = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [2], selected: first.id)
+    #expect(SidebarTrack.State.trunk(sidebar.groups[0].sessions) == .running)
+    #expect(SidebarTrack.State.trunk(sidebar.groups[1].sessions) == .waiting)
+    #expect(SidebarTrack.State.trunk([]) == .idle)
     #expect(sidebar.activity.working == [working.id])
     #expect(sidebar.activity.waiting == [first.id, second.id])
     #expect(sidebar.activity.label == "2 待处理")

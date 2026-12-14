@@ -9,6 +9,8 @@ const HISTORY_LIMIT: usize = 30;
 
 #[derive(Default)]
 pub(super) struct Telemetry {
+    window_visible: bool,
+    enabled: bool,
     next_sample: Option<Instant>,
     sampler: SystemSampler,
     pub sample: SystemSample,
@@ -19,12 +21,23 @@ pub(super) struct Telemetry {
 
 impl Telemetry {
     pub fn set_visible(&mut self, visible: bool, now: Instant) {
-        if visible == self.next_sample.is_some() {
+        self.window_visible = visible;
+        self.update_sampling(now);
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool, now: Instant) {
+        self.enabled = enabled;
+        self.update_sampling(now);
+    }
+
+    fn update_sampling(&mut self, now: Instant) {
+        let sampling = self.window_visible && self.enabled;
+        if sampling == self.next_sample.is_some() {
             return;
         }
-        self.next_sample = visible.then_some(now);
+        self.next_sample = sampling.then_some(now);
         self.sampler.reset_cpu();
-        if !visible {
+        if !sampling {
             self.cpu_history.clear();
         }
     }
@@ -63,6 +76,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sampling_requires_both_the_preference_and_a_visible_window() {
+        let now = Instant::now();
+        let later = now + INTERVAL;
+        let mut telemetry = Telemetry::default();
+        telemetry.set_visible(true, now);
+        assert_eq!(telemetry.deadline(), None);
+        assert!(!telemetry.tick(later));
+        telemetry.set_enabled(true, later);
+        assert!(telemetry.tick(later));
+        telemetry.set_enabled(true, later);
+        assert_eq!(telemetry.deadline(), Some(later + INTERVAL));
+        telemetry.set_enabled(false, later);
+        assert_eq!(telemetry.deadline(), None);
+        assert!(!telemetry.tick(later + INTERVAL));
+        telemetry.set_visible(false, later);
+        telemetry.set_enabled(true, later);
+        assert_eq!(telemetry.deadline(), None);
+        assert_eq!(telemetry.samples, 1);
+    }
+
+    #[test]
     fn samples_only_when_visible_and_immediately_on_each_reveal() {
         let now = Instant::now();
         let next = now + INTERVAL;
@@ -71,6 +105,7 @@ mod tests {
         assert_eq!(telemetry.deadline(), None);
         assert!(!telemetry.tick(now));
         assert_eq!(telemetry.samples, 0);
+        telemetry.set_enabled(true, now);
 
         telemetry.set_visible(true, now);
         assert_eq!(telemetry.deadline(), Some(now));
@@ -95,6 +130,7 @@ mod tests {
     fn history_starts_over_after_hiding() {
         let now = Instant::now();
         let mut telemetry = Telemetry::default();
+        telemetry.set_enabled(true, now);
         telemetry.set_visible(true, now);
         assert!(telemetry.tick(now));
         telemetry.record(SystemSample {

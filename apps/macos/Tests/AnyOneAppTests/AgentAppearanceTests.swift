@@ -5,6 +5,14 @@ import Testing
 
 @MainActor
 struct AgentAppearanceTests {
+  @Test func sidebarBalancesSolidMarksWithinTheirHierarchy() {
+    for kind in AgentAppearance.kinds {
+      let solid = kind == "codex" || kind == "pi"
+      #expect(AgentAppearance.sidebarSize(kind, compact: false) == (solid ? 18 : 20))
+      #expect(AgentAppearance.sidebarSize(kind, compact: true) == (solid ? 13 : 14))
+    }
+  }
+
   @Test func bundledArtworkIsDistinctAndMenuSizingLeavesTheCatalogUntouched() throws {
     _ = NSApplication.shared
     let names = AgentAppearance.kinds.map(AgentAppearance.asset)

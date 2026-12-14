@@ -118,8 +118,19 @@ extension MainWindow: NSMenuItemValidation {
 
     let help = NSMenu(title: "帮助")
     help.addItem(makeItem(.guide))
-    return [menuItem(sessions), menuItem(projects), terminalViewMenu(), menuItem(help)]
+    let display = terminalViewMenu()
+    display.submenu?.addItem(.separator())
+    let quotas = NSMenuItem(title: "订阅额度…", action: #selector(toggleQuotas), keyEquivalent: "")
+    quotas.target = self
+    display.submenu?.addItem(quotas)
+    let metrics = NSMenuItem(
+      title: "显示系统 CPU 与内存", action: #selector(toggleSystemMetrics), keyEquivalent: "")
+    metrics.target = self
+    display.submenu?.addItem(metrics)
+    return [menuItem(sessions), menuItem(projects), display, menuItem(help)]
   }
+
+  @objc private func toggleSystemMetrics() { setSystemMetrics(!showsSystemMetrics) }
 
   private func menuItem(_ menu: NSMenu) -> NSMenuItem {
     let item = NSMenuItem()
@@ -153,6 +164,11 @@ extension MainWindow: NSMenuItemValidation {
 
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
     switch menuItem.action {
+    case #selector(toggleQuotas):
+      return window.attachedSheet == nil && window.isKeyWindow
+    case #selector(toggleSystemMetrics):
+      menuItem.state = showsSystemMetrics ? .on : .off
+      return window.attachedSheet == nil && window.isKeyWindow
     case #selector(runShortcut(_:)):
       guard let action = menuItem.representedObject as? WorkspaceShortcut.Action else {
         return false

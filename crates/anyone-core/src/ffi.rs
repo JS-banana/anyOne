@@ -1062,8 +1062,7 @@ pub unsafe extern "C" fn anyone_workspace_set_app_active_at(
     }
 }
 
-/// Queues main-window visibility for system telemetry. Reports completion as
-/// an AnyoneWorkspaceCommand event and samples only while visible.
+/// Queues main-window visibility for subcall details and system telemetry.
 ///
 /// # Safety
 /// Pass a live workspace or NULL and writable request output.
@@ -1075,6 +1074,21 @@ pub unsafe extern "C" fn anyone_workspace_set_window_visible(
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle and request output for this call.
     unsafe { workspace::submit(ws, request, |ws| ws.set_window_visible(visible)) }
+}
+
+/// Enables the system sampler only while its metrics are shown. Disabled by
+/// default. This setting never pauses subcall details in a visible window.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_set_system_metrics(
+    ws: *const AnyoneWorkspace,
+    enabled: bool,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.set_system_metrics(enabled)) }
 }
 
 /// Queues following a log stream (AnyoneSubcallStream value). Replaces any

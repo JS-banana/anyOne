@@ -41,13 +41,15 @@ struct UISnapshotTests {
       "workspace-remaining-narrow.png", "workspace-remaining-accounts.png",
       "workspace-shortcuts.png",
       "workspace-telemetry-expired.png", "workspace-telemetry-terminal.png",
-      "workspace-telemetry-narrow.png", "workspace-telemetry-long.png", "workspace-isolated.png",
+      "workspace-telemetry-system.png", "workspace-telemetry-narrow.png",
+      "workspace-telemetry-long.png", "workspace-isolated.png",
       "workspace-isolated-settings.png", "workspace-isolated-confirmation.png",
       "workspace-isolated-close.png",
       "workspace-isolated-directory.png", "workspace-settings.png", "workspace-settings-error.png",
       "workspace-settings-long.png", "workspace-launch.png", "workspace-launch-claude.png",
       "workspace-launch-agy.png",
       "workspace-sidebar-narrow.png", "workspace-sidebar-wide.png",
+      "workspace-sidebar-standard.png", "workspace-sidebar-idle.png",
       "workspace-sidebar-collapsed.png", "workspace-sidebar-overflow.png",
       "workspace-sidebar-contrast.png", "workspace-sidebar-deep.png",
       "workspace-sidebar-deep-narrow.png", "workspace-sidebar-repeated.png",
@@ -98,7 +100,9 @@ struct UISnapshotTests {
           "workspace-sidebar-deep-narrow.png", "workspace-sidebar-repeated.png":
           240
         case "workspace-sidebar-wide.png", "workspace-sidebar-deep.png": 420
-        case "workspace-sidebar-overflow.png", "workspace-sidebar-contrast.png": 300
+        case "workspace-sidebar-standard.png", "workspace-sidebar-idle.png",
+          "workspace-sidebar-overflow.png", "workspace-sidebar-contrast.png":
+          300
         default: 1440
         }
       #expect(image.width == width * 2)

@@ -1534,7 +1534,7 @@ fn workspace_session_exposes_observed_usage_during_callback() {
 }
 
 #[test]
-fn window_visibility_command_enables_system_sampling_without_app_activation() {
+fn visible_window_can_opt_into_system_sampling_without_app_activation() {
     let daemon = Embedded::new();
     let mut client = Client::open(daemon.home.path()).unwrap();
     assert_eq!(client.snapshot(|_| true).system_memory, 0);
@@ -1546,7 +1546,19 @@ fn window_visibility_command_enables_system_sampling_without_app_activation() {
                 .0,
             AnyoneWorkspaceOutcome::AnyoneWorkspaceDone
         );
+        assert_eq!(
+            client
+                .command(|ws, out| anyone_workspace_set_system_metrics(ws, true, out))
+                .0,
+            AnyoneWorkspaceOutcome::AnyoneWorkspaceDone
+        );
         assert!(!client.snapshot(|s| s.system_memory > 0).active);
+        assert_eq!(
+            client
+                .command(|ws, out| anyone_workspace_set_system_metrics(ws, false, out))
+                .0,
+            AnyoneWorkspaceOutcome::AnyoneWorkspaceDone
+        );
         assert_eq!(
             client
                 .command(|ws, out| anyone_workspace_set_window_visible(ws, false, out))

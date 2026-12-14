@@ -39,7 +39,7 @@ struct WorkspaceSidebarSubcalls: View {
         }
         if expanded {
           SubcallLevel(
-            branches: SubcallBranch.forest(row.subcalls), state: state,
+            branches: SubcallBranch.forest(row.subcalls),
             contrast: contrast, depth: 0, animate: state.showsFlow(reduceMotion: reduceMotion)
           ) { call, depth in
             subcallRow(call, now: now, depth: depth)
@@ -82,7 +82,7 @@ struct WorkspaceSidebarSubcalls: View {
           .padding(.leading, 15)
       }
     }
-    .font(.system(size: 10, weight: .medium))
+    .font(.system(size: 11, weight: .medium))
     .foregroundStyle(.secondary)
     .padding(.vertical, 5)
     .padding(.leading, 37)
@@ -132,7 +132,7 @@ struct WorkspaceSidebarSubcalls: View {
         SidebarAgentMark(agent: call.agentKind, compact: true)
         VStack(alignment: .leading, spacing: 3) {
           if depth > 2, let parent = call.parentLabel(in: row.subcalls) {
-            Text(parent).font(.system(size: 9)).foregroundStyle(.secondary).truncationMode(.middle)
+            Text(parent).font(.system(size: 11)).foregroundStyle(.secondary).truncationMode(.middle)
           }
           HStack(spacing: 4) {
             ViewThatFits(in: .horizontal) {
@@ -151,7 +151,7 @@ struct WorkspaceSidebarSubcalls: View {
             .font(.system(size: 11, weight: .medium))
             Spacer(minLength: 0)
             Text(duration)
-              .font(.system(size: 10, design: .monospaced))
+              .font(.system(size: 11, design: .monospaced))
               .foregroundStyle(.secondary)
               .fixedSize()
           }
@@ -166,15 +166,19 @@ struct WorkspaceSidebarSubcalls: View {
                   Text(status)
                   indicator
                 }.fixedSize()
+                HStack(spacing: 3) {
+                  Text(status)
+                  Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(SidebarAppearance.color(warning.rgb))
+                }.fixedSize()
                 indicator.fixedSize()
-                Text(warning.shortReason).foregroundStyle(SidebarAppearance.color(warning.rgb))
               }
             } else {
               Text(status).fixedSize()
               if !directory.isEmpty { Text("· \(directory)").truncationMode(.middle) }
             }
           }
-          .font(.system(size: 10))
+          .font(.system(size: 11))
           .foregroundStyle(.secondary)
         }
         .lineLimit(1)
@@ -219,7 +223,6 @@ struct WorkspaceSidebarSubcalls: View {
 /// under a nested group belongs to the enclosing list, not its first child.
 private struct SubcallLevel<Label: View>: View {
   let branches: [SubcallBranch]
-  let state: SidebarState
   let contrast: ColorSchemeContrast
   let depth: Int
   let animate: Bool
@@ -228,21 +231,20 @@ private struct SubcallLevel<Label: View>: View {
   var body: some View {
     VStack(spacing: 0) {
       ForEach(branches) { branch in
-        let selected = state.viewedSubcallID == branch.id
         let last = branch.id == branches.last?.id
         label(branch.call, depth)
-          .flowDestination(running: branch.call.isRunning, selected: selected)
+          .flowDestination(running: branch.call.isRunning)
           .overlay(alignment: .leading) {
             SidebarTrack(
-              kind: .subcall, last: last, selected: selected,
-              running: branch.call.isRunning, contrast: contrast)
+              kind: .subcall, last: last,
+              state: branch.call.isRunning ? .running : .idle, contrast: contrast)
           }
         if !branch.children.isEmpty {
           // Align the next rail with the center of the parent icon. Beyond
           // two indents the row names the parent to keep narrow columns usable.
-          let indent: CGFloat = depth < 2 ? 26.5 : 0
+          let indent: CGFloat = depth < 2 ? 25.5 : 0
           Self(
-            branches: branch.children, state: state, contrast: contrast, depth: depth + 1,
+            branches: branch.children, contrast: contrast, depth: depth + 1,
             animate: animate, label: label
           )
           .padding(.leading, indent)
@@ -267,6 +269,6 @@ private struct SubcallLevel<Label: View>: View {
         }
       }
     }
-    .flowRail(.subcall, visible: animate, selectedAt: state.callSelectedAt)
+    .flowRail(.subcall, visible: animate)
   }
 }

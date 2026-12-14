@@ -1,84 +1,63 @@
 import SwiftUI
 
-/// The unselected workspace uses remaining percentages exclusively.
-/// Keep the same window and pool labels in the accessible description.
 struct RemainingQuotaStrip: View {
   typealias Content = WorkspaceTitleBarContent
-  let pools: [Content.RemainingPool]
-  let detail: Content.Detail
+  let content: Content
   let open: () -> Void
 
-  private var capacity: Int {
-    switch detail {
-    case .full: pools.count
-    case .compact: min(pools.count, 4)
-    case .minimal:
-      pools.count == 4 && pools.allSatisfy({ $0.number == nil }) ? 4 : min(pools.count, 3)
-    }
-  }
-
   var body: some View {
-    let compact = detail == .minimal
-    let summary = pools.map(\.spoken).joined(separator: "\n")
-    return Button(action: open) {
-      HStack(spacing: compact ? 6 : 9) {
-        Text(compact ? "最低余量" : "剩余")
-          .font(.system(size: compact ? 10 : 11, weight: .medium))
-          .foregroundStyle(.secondary)
-        ForEach(pools.prefix(capacity)) { pool in
-          if !compact { Rectangle().fill(.white.opacity(0.16)).frame(width: 1, height: 14) }
-          HStack(spacing: compact ? 3 : 5) {
-            AgentIcon(agent: pool.agent, size: compact ? 14 : 16)
-            if let number = pool.number {
-              Text("#\(number)").font(.system(size: 9)).foregroundStyle(.secondary)
-            }
-            if pool.partner {
-              Text("3P").font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(.secondary)
-            }
-            switch detail {
-            case .full:
-              ForEach(pool.limits, id: \.window) { value($0) }
-            case .compact:
-              VStack(alignment: .leading, spacing: 0) {
-                ForEach(pool.limits, id: \.window) { value($0) }
-              }
-            case .minimal:
-              if let limit = Content.Quota.tightest(in: pool.limits) {
-                value(limit)
-              }
-            }
+    let dense = content.pools.count > 2
+    let summary = content.pools.map(\.spoken).joined(separator: "\n")
+    let help = [content.model, summary, content.metricsHelp, "点按查看全部额度与重置时间"]
+      .compactMap { $0 }.joined(separator: "\n")
+    Button(action: open) {
+      HStack(spacing: dense ? 5 : 12) {
+        ForEach(content.pools) { pool in
+          if pool.id != content.pools.first?.id { rule }
+          AgentIcon(agent: pool.agent, size: dense ? 15 : 18)
+          ForEach(pool.limits, id: \.window) { limit in
+            if limit.window != pool.limits.first?.window { rule }
+            meter(limit, dense: dense)
           }
         }
-        if pools.count > capacity {
-          Text("+\(pools.count - capacity)").foregroundStyle(.secondary)
-        }
       }
-      .font(.system(size: detail == .full ? 11 : 10, weight: .medium, design: .monospaced))
+      .font(.system(size: dense ? 11 : 12, weight: .medium).monospacedDigit())
       .lineLimit(1)
-      .fixedSize(horizontal: true, vertical: true)
-      .padding(.horizontal, compact ? 7 : 10)
-      .frame(height: detail == .compact ? 32 : 27)
-      .background(Color.white.opacity(0.045), in: Capsule())
-      .overlay(Capsule().strokeBorder(.white.opacity(0.13)))
-      .contentShape(Rectangle())
+      .frame(width: WorkspaceToolbarLayout.quotaWidth, height: 28)
+      .background(Color.white.opacity(0.055), in: Capsule())
+      .overlay(Capsule().strokeBorder(.white.opacity(0.10)))
+      .contentShape(Capsule())
     }
     .buttonStyle(.plain)
-    .help((compact ? "显示各额度池中最低的剩余比例\n" : "") + summary + "\n点按查看全部额度与重置时间")
     .accessibilityLabel("订阅剩余额度，" + summary)
-    .accessibilityHint("打开全部额度与重置时间")
+    .accessibilityValue(
+      [content.model, content.metricsValue].compactMap { $0 }.joined(separator: "，")
+    )
+    .help(help)
   }
 
-  private func value(_ limit: Content.Quota) -> some View {
+  private var rule: some View {
+    Rectangle().fill(.white.opacity(0.20)).frame(width: 1, height: 13)
+  }
+
+  private func meter(_ limit: Content.Quota, dense: Bool) -> some View {
     let color: Color =
       switch limit.severity {
-      case .normal: Color(red: 0.64, green: 0.88, blue: 0.78)
-      case .amber: Color(red: 1, green: 0.76, blue: 0.42)
-      case .red: Color(red: 1, green: 0.52, blue: 0.55)
+      case .normal:
+        limit.window == .fiveHours ? SidebarAppearance.highlight : SidebarAppearance.color(0x78dbaf)
+      case .amber: SidebarAppearance.amber
+      case .red: SidebarAppearance.color(0xff858c)
       }
-    return HStack(spacing: 3) {
-      if detail != .minimal { Text(limit.window.rawValue).foregroundStyle(.secondary) }
-      Text(limit.remainingText).foregroundStyle(color)
+    return HStack(spacing: dense ? 4 : 8) {
+      Text(limit.window.rawValue).foregroundStyle(.secondary)
+      ZStack {
+        Circle().stroke(.white.opacity(0.15), lineWidth: 2.5)
+        Circle().trim(from: 0, to: (limit.remaining ?? 0) / 100)
+          .stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+          .rotationEffect(.degrees(-90))
+      }
+      .frame(width: dense ? 12 : 15, height: dense ? 12 : 15)
+      Text(limit.remainingText).foregroundStyle(limit.severity == .normal ? Color.primary : color)
     }
   }
 }

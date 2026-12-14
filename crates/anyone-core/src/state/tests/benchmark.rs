@@ -302,6 +302,9 @@ impl WorkspaceLoad {
         self.client.result(request).unwrap();
         let request = self.client.workspace.set_visible(id, true).unwrap();
         self.client.result(request).unwrap();
+        // Keep the original benchmark load, including the opt-in system sampler.
+        let request = self.client.workspace.set_system_metrics(true).unwrap();
+        self.client.result(request).unwrap();
         self.window(true);
     }
 
@@ -653,19 +656,25 @@ fn bench_workspace_streaming_cpu() {
 }
 
 #[test]
-#[ignore = "release workspace idle CPU and wakeups; 60 seconds visible and hidden"]
+#[ignore = "release workspace idle CPU and wakeups; 60 seconds per visibility and sampling mode"]
 fn bench_workspace_idle_cpu() {
     let mut load = WorkspaceLoad::new(true);
     let fake_agents = ["pi", "claude", "codex", "agy"];
     let ids = load.launch(fake_agents.into_iter().cycle().take(15));
     load.visible(ids[0].0);
     load.client.snapshot(|s| s.system_mem_total_bytes > 0);
-    for (visible, name) in [(true, "idle visible"), (false, "idle hidden")] {
+    for (visible, metrics, name) in [
+        (true, true, "idle visible with metrics"),
+        (true, false, "idle visible without metrics"),
+        (false, true, "idle hidden"),
+    ] {
         if !visible {
             let request = load.client.workspace.set_visible(ids[0].0, false).unwrap();
             load.client.result(request).unwrap();
             load.window(false);
         }
+        let request = load.client.workspace.set_system_metrics(metrics).unwrap();
+        load.client.result(request).unwrap();
         load.probe.quiet.store(true, Ordering::Relaxed);
         thread::sleep(Duration::from_secs(10));
         let before = Sample::take(&load);
@@ -677,16 +686,15 @@ fn bench_workspace_idle_cpu() {
         after.print_memory(name);
         assert_eq!(interval.disk_written, [0, 0]);
         assert_eq!(interval.logical_writes, [0, 0]);
-        if visible {
-            load.probe.quiet.store(false, Ordering::Relaxed);
-        } else {
+        load.probe.quiet.store(false, Ordering::Relaxed);
+        if !visible || !metrics {
             assert_eq!(
                 interval.state_timeouts, 0,
-                "hidden state thread has a deadline"
+                "idle state thread has a deadline with sampling off"
             );
             assert_eq!(
                 interval.state_receives, 0,
-                "hidden state thread handled work"
+                "idle state thread handled work with sampling off"
             );
         }
         load.healthy();
