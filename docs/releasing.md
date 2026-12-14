@@ -16,12 +16,12 @@
 [CI](../.github/workflows/ci.yml) 对 PR 和主线运行[统一检查](../scripts/check.sh)。PR、开发机和测试使用一次性密钥，不需要正式私钥。只有本仓库主线通过检查后才进入草稿任务。也可以在 Actions 手动对当前 `main` 运行 CI。
 
 1. 在 [CHANGELOG.md](../CHANGELOG.md) 顶部添加 `## X.Y.Z`，按版本倒序，不重复。优先写升级前的注意事项，再列用户可见变化和操作。使用短段落和列表。签名清单采用[纯文本说明](https://sparkle-project.org/documentation/publishing/)，安装包和更新窗口都不执行日志中的标记。
-2. 首个候选使用最新的记录版本。后续候选在最高 `vX.Y.Z` 标签上递增补丁号，更新记录给出的版本更高时采用该版本。普通 PR 无需改版本。没有对应段落时，自动补丁版使用合入的 PR 标题或提交摘要。正式发版前核对更新窗口将展示的文字。修改草稿正文不会修改签名摘要。
+2. 首个候选使用最新的记录版本。后续候选从现有草稿和标签的最高版本递增补丁号，更新记录给出的版本更高时采用该版本。普通 PR 无需改版本。没有对应段落时，自动补丁版使用合入的 PR 标题或提交摘要。正式发版前核对更新窗口将展示的文字。修改草稿正文不会修改签名摘要。
 3. 构建号来自该提交在 `main` 上沿第一父提交回溯的提交数。主应用、内嵌守护应用和更新清单共享打包版本与构建号。核心版本查询和终端报告也使用打包版本。协议兼容性仍由协议号决定。
 4. 生成 ZIP，解压后验签并检查资源、架构、版本和静态 VT 链接。每次运行两次隔离会话查询。GitHub 托管的 Mac 还运行两次启动报告，检查 VT 往返及第二次启动的缓存。由同一份解压结果生成 DMG。正式密钥只在签名步骤使用。
-5. 上传前再次核对 `main`。主线已推进则跳过，交给新提交的检查处理。版本标签固定到候选提交。草稿预设为预发布，**不会自动公开**。在任务摘要查看草稿链接和 manifest SHA-256。
+5. 上传前再次核对 `main`。主线已推进则跳过，交给新提交的检查处理。草稿以完整 SHA 绑定源码，使用草稿 ID 上传，预设为预发布。**不创建公开标签，也不公开文件**。在任务摘要查看草稿链接和 manifest SHA-256。
 
-同一提交重跑复用已验收资产，不覆盖已有草稿或正式版。若上传中断导致草稿不完整，流程会停止。确认未公开、无人正在验收且没有手改内容需要保留后，维护者可只删除残缺草稿，保留标签，在该提交仍是主线最新时重跑 CI。已公开的版本通过新版本修复。
+同一提交重跑复核已有草稿的资产，不覆盖已有草稿或正式版。若上传中断导致草稿不完整，流程会停止。确认未公开、无人正在验收且没有手改内容需要保留后，维护者可删除残缺草稿，在该提交仍是主线最新时重跑 CI。已公开的版本通过新版本修复。
 
 ## 验收与公开
 
@@ -38,13 +38,17 @@ shasum -a 256 release-manifest.json
 - 用相同测试公钥的两个连续构建做升级演练，核对默认开关、手动检查、中文说明、取消、安装、重启和新版本。错误密钥及改动过的 ZIP 或清单必须失败。测试清单和密钥不得进入正式渠道。
 - 在草稿正文补充实际验收结果。不要重建、重签或替换已验收资产。首次公开之前不存在可供用户检查的线上清单。
 
-**推荐从 Actions 发布。** 在 `main` 运行 [Publish accepted Mac draft](../.github/workflows/publish.yml)，填写不带 v 的版本号及验收记录中的 manifest SHA-256。流程复核原草稿、标签、主线祖先、版本顺序、提交、说明、资产身份和散列，再将同一份草稿设为正式 Latest。任何一项不符时先排查原因，切勿仅把输入改成新的散列。
+**公开前**请在仓库设置核对 [不可变发行版](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)。建议首次公开前启用。开启后，未来已发布的文件和标签受 GitHub 保护。若未开启，有写权限的人仍能在发布后替换下载文件。发布检查只能证明核对时的内容，不能阻止之后修改。
 
-也可以在 GitHub 网页人工核对后公开草稿。保留预发布可供预览，只有正式 Latest 才是更新来源。网页操作绕过上述自动复核。发布后核对 [Latest 清单](https://github.com/JS-banana/anyOne/releases/latest/download/appcast.xml) 与已验收文件的散列，并从旧版实测检查更新。[GitHub 的 Latest 资产地址](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)直接指向发行资产，无需另推清单分支。
+**推荐从 Actions 发布。** 在 `main` 运行 [Publish accepted Mac draft](../.github/workflows/publish.yml)，填写不带 v 的版本号及验收记录中的 manifest SHA-256。流程要求标签尚未被占用，复核原草稿、主线祖先、版本顺序、提交、说明、资产身份和散列。通过后才在原提交创建标签并将同一份草稿设为正式 Latest。发布后还会比对 Latest 的资产 ID、摘要和标签提交，检查发行版的冻结状态。任何一项不符时先排查原因，切勿仅把输入改成新的散列。
+
+网页直接公开会绕过自动复核，尤其要防止将草稿的目标提交改成当前分支。只有正式 Latest 才是更新来源。发布后核对 [Latest 清单](https://github.com/JS-banana/anyOne/releases/latest/download/appcast.xml) 与已验收文件的散列，并从旧版实测检查更新。[GitHub 的 Latest 资产地址](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)直接指向发行资产，无需另推清单分支。
 
 ## 密钥与本机验证
 
-[固定版本及校验值](../scripts/sparkle.py)来自 [Sparkle 正式发行包](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.0)。维护者在登录钥匙串用专用账户 `dev.anyone.app` 保存 Ed25519 密钥。仓库 Actions 变量为 `SPARKLE_PUBLIC_ED_KEY`，Secret 为 `SPARKLE_PRIVATE_ED_KEY`。首次配置使用 [Sparkle 的 generate_keys](https://sparkle-project.org/documentation/) 和单独账户，将公钥设为变量，通过标准输入导入私钥，独立安全备份。不要将私钥放入参数、源码、日志或 artifact。
+[固定版本及校验值](../scripts/sparkle.py)来自 [Sparkle 正式发行包](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.0)。维护者在登录钥匙串用专用账户 `dev.anyone.app` 保存 Ed25519 密钥。用仓库 Actions 变量 `SPARKLE_PUBLIC_ED_KEY` 保存公钥。私钥只存入 [GitHub 环境](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) `mac-signing` 的 Secret `SPARKLE_PRIVATE_ED_KEY`。在添加密钥前将该环境的部署来源设为指定分支，唯一规则为分支 `main`，不授权同名标签。发布任务不读取私钥。
+
+首次配置使用 [Sparkle 的 generate_keys](https://sparkle-project.org/documentation/) 和单独账户，将公钥设为变量，通过标准输入导入私钥，独立安全备份。不要将私钥放入参数、源码、日志或 artifact。
 
 [更新安全设置](https://sparkle-project.org/documentation/customization/)要求清单签名、应用标识匹配及解压前验签。关闭签名失效宽限和自动安装。丢失密钥或直接更换公钥可能让旧版无法升级，须另行规划手动迁移。
 

@@ -1,6 +1,7 @@
 """Offline release contract tests. No GitHub writes or access to a signing account."""
 import base64
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -42,16 +43,18 @@ class ReleaseTests(unittest.TestCase):
 
     def test_rerun_preserves_draft_and_superseded_head_is_skipped(self):
         with patch.object(remote, "api") as api, patch.object(remote, "git") as git, \
-                patch.object(remote, "find_release") as find, patch.object(remote, "validate_draft") as verify, \
+                patch.object(remote, "releases") as find, patch.object(remote, "validate_draft") as verify, \
                 patch.object(remote, "report"):
             api.return_value = {"object": {"sha": "b" * 40}}
             remote.plan(SHA)
             git.assert_not_called()
             api.return_value = {"object": {"sha": SHA}}
-            git.return_value = "v0.1.0"
-            find.return_value = {"draft": True, "html_url": "existing"}
+            git.return_value = ""
+            draft = dict(draft=True, html_url="existing", target_commitish=SHA,
+                         tag_name="untagged-012abc", name="anyOne v0.1.0")
+            find.return_value = [draft]
             remote.plan(SHA)
-            verify.assert_called_once_with(find.return_value, "0.1.0", SHA)
+            verify.assert_called_once_with(draft, "0.1.0", SHA)
 
     def test_signed_settings_are_mandatory(self):
         manifest = dict(version="1.2.3", build="4", publicKey=KEY, minimumSystemVersion="14.0")
@@ -100,36 +103,75 @@ class ReleaseTests(unittest.TestCase):
                     verify()
                 path.write_bytes(original)
 
+    def test_plan_reserves_versions_from_private_drafts_and_public_tags(self):
+        items = [dict(tag_name="untagged-99", name="anyOne v0.1.2", draft=True, target_commitish="b" * 40)]
+        with tempfile.TemporaryDirectory() as work, patch.object(remote, "git") as git, \
+                patch.object(remote, "api", return_value={"object": {"sha": SHA}}) as api, \
+                patch.object(remote, "releases", return_value=items):
+            git.side_effect = ["", "v0.1.1", "## 0.1.0\n- Notes", "42"]
+            output = Path(work) / "output"
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
+                remote.plan(SHA)
+            self.assertEqual(output.read_text(), "version=0.1.3\nbuild=42\n")
+            api.assert_called_once_with("git/ref/heads/main")
+
+    def test_candidate_upload_uses_only_the_draft_id_without_creating_a_tag(self):
+        draft = dict(draft=True, target_commitish=SHA, tag_name="v1.0.2", id=11)
+        manifest = dict(notes="changes", minimumSystemVersion="14.0", build="42")
+        with tempfile.TemporaryDirectory() as work, patch.object(remote, "DIST", Path(work)), \
+                patch.object(remote, "verify", return_value=manifest), patch.object(remote, "receipt"), \
+                patch.object(remote, "notes", return_value="changes"), patch.object(remote, "api") as api, \
+                patch.object(remote, "releases", return_value=[]), patch.object(remote, "check_assets"), \
+                patch.object(remote.subprocess, "run") as upload, patch.dict(os.environ, SPARKLE_PUBLIC_ED_KEY=KEY):
+            (Path(work) / "sample.zip").touch()
+            api.side_effect = [dict(object=dict(sha=SHA)), [], draft, draft, []]
+            remote.draft(SHA, "1.0.2")
+            self.assertEqual([call.args for call in api.call_args_list if len(call.args) > 1],
+                             [("releases", "POST")])
+            payload = api.call_args_list[2].kwargs
+            self.assertTrue(payload["draft"])
+            self.assertEqual(payload["target_commitish"], SHA)
+            self.assertIn("/releases/11/assets?name=sample.zip", upload.call_args.args[0][2])
+
     def test_publish_rejects_changed_remote_or_lower_version(self):
         tag = "v1.0.2"
-        draft = dict(id=20, tag_name=tag, draft=True, assets=[
+        draft = dict(id=20, tag_name=tag, draft=True, target_commitish=SHA, assets=[
             dict(id=1, name="manifest", state="uploaded", digest="original", download_count=0)])
-        with patch.object(remote, "find_release", return_value=draft), \
-                patch.object(remote, "git", return_value=SHA), \
-                patch.object(remote, "validate_draft"), patch.object(remote, "gh") as gh, \
-                patch.object(remote, "api") as api:
-            gh.return_value = json.dumps([[dict(draft=False, prerelease=False, tag_name="v1.0.3")]])
+        with patch.object(remote, "releases") as releases, patch.object(remote, "git"), \
+                patch.object(remote, "report") as report, \
+                patch.object(remote, "validate_draft"), patch.object(remote, "api") as api:
+            releases.return_value = [draft, dict(draft=False, prerelease=False, tag_name="v1.0.3")]
             with self.assertRaisesRegex(ValueError, "roll back"):
                 remote.publish("1.0.2", "0" * 64)
             api.assert_not_called()
-            gh.return_value = "[]"
+            releases.return_value = [draft]
             api.return_value = dict(draft, assets=[dict(draft["assets"][0], id=2)])
             with self.assertRaisesRegex(ValueError, "changed"):
                 remote.publish("1.0.2", "0" * 64)
+            public = dict(draft, prerelease=False, draft=False, immutable=True)
             api.side_effect = [dict(draft, assets=[dict(draft["assets"][0], download_count=1)]),
-                               dict(object=dict(sha=SHA)), {}, {"id": 20}]
+                               [], {}, public, {"sha": SHA}]
             remote.publish("1.0.2", "0" * 64)
-            api.assert_any_call("releases/20", "PATCH", draft=False, prerelease=False, make_latest="true")
+            api.assert_any_call("releases/20", "PATCH", tag_name=tag, target_commitish=SHA,
+                                draft=False, prerelease=False, make_latest="true")
+            self.assertIn("immutable release", report.call_args.args[0])
+            api.side_effect = [draft, [], {}, dict(public, immutable=False), {"sha": SHA}]
+            remote.publish("1.0.2", "0" * 64)
+            self.assertIn("::warning::", report.call_args.args[0])
+            api.side_effect = [draft, [], {}, dict(public, assets=[])]
+            with self.assertRaisesRegex(ValueError, "Published release mismatch"):
+                remote.publish("1.0.2", "0" * 64)
 
-    def test_publish_needs_the_tested_digest_and_matching_ref(self):
-        draft = dict(id=1, tag_name="v1.0.0", draft=True)
-        with patch.object(remote, "api") as api, patch.object(remote, "gh") as gh:
-            api.return_value = dict(object=dict(sha="b" * 40))
-            with self.assertRaisesRegex(ValueError, "moved"):
+    def test_publish_needs_the_tested_digest_and_unused_tag(self):
+        names = [*release.filenames("1.0.0"), sparkle.FEED, release.SUMS, release.MANIFEST]
+        draft = dict(id=1, tag_name="v1.0.0", draft=True, target_commitish=SHA,
+                     assets=[dict(name=name, id=i) for i, name in enumerate(names)])
+        with patch.object(remote, "api") as api, patch.object(remote.subprocess, "run") as download:
+            api.return_value = [dict(ref="refs/tags/v1.0.0")]
+            with self.assertRaisesRegex(ValueError, "existing tag"):
                 remote.validate_draft(draft, "1.0.0", SHA, "a" * 64)
-            gh.assert_not_called()
-            api.return_value = dict(object=dict(sha=SHA))
-            gh.side_effect = lambda *args: (Path(args[-1]) / release.MANIFEST).write_text("modified")
+            download.assert_not_called()
+            api.return_value = []
             with self.assertRaisesRegex(ValueError, "Unaccepted"):
                 remote.validate_draft(draft, "1.0.0", SHA, "a" * 64)
 

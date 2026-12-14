@@ -41,6 +41,7 @@ jobs:
       github.repository == 'JS-banana/anyOne' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: check
+    environment: mac-signing
     runs-on: xcode-27
     timeout-minutes: 30
     concurrency: mac-release
