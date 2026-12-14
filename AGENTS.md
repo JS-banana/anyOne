@@ -11,7 +11,7 @@
 1. **架构规范**：[03-architecture-spec.md](docs/03-architecture-spec.md)（v1.0）。接入或启动任何 CLI 前**必读 §9**；改 IO、渲染、git 探测前**必读 §8**。
 2. **路线图**：[04-roadmap.md](docs/04-roadmap.md)。只实现当前里程碑明确要求的能力。
 3. **决策台账**：[05-open-decisions.md](docs/05-open-decisions.md)。还没确认的事项按推荐默认值推进，但不要写成不可回退的实现。
-4. **产品与界面基准**：[01-product-vision.md](docs/01-product-vision.md)，以及[原型参考图](docs/assets/ui-prototype-reference.jpeg)。
+4. **产品与界面基准**：[01-product-vision.md](docs/01-product-vision.md)、[原型参考图](docs/assets/ui-prototype-reference.jpeg)。侧栏、伙伴、顶栏、设置和外观以 [2026-12-14 界面评议](docs/research/consults/2026-12-14-ui-review.md)的效果图为准。
 5. **背景**：[ADR-0005](docs/adr/0005-native-terminal-host-and-cli-native-delegation.md)、[ADR-0006](docs/adr/0006-swift-shell-rust-core-and-pty-host.md)、[同类产品与终端技术栈调研](docs/research/terminal-landscape.md)、[Agent CLI 调用手册](docs/research/agent-cli-invocation-playbook.md)。`docs/research/consults/` 下是咨询记录，不是权威规范。
 6. **工程规范**：[CONTRIBUTING.md](CONTRIBUTING.md)。
 
@@ -86,7 +86,7 @@
 
 1. 从最新 `main` 建独立工作树 `../anyOne-wt/<slice>`，分支 `wo/<slice>`。在里面开发、测试和提交，保留主检出及其他人的改动。
 2. 主控亲自执行 §4 验证、核对 diff 与 CLI 配置哈希。实测前后用主检出的 `.tmp/coord/cfghash.sh` 比对，清单包括 `~/.claude.json`。涉及界面还要对照原型看离屏图，在独立的 `ANYONE_HOME` 做前台检查。只操作截图中有标识的测试窗口。结束前核对 PID 和 `ANYONE_HOME`，守护进程用 `lsof -t "$ANYONE_HOME/run/anyoned.sock"` 定位。禁止按进程名或 bundle ID 操作实例。真实 CLI 只在已信任的测试目录运行，输入前看清提示，不代答信任、升级或登录。
-3. 用**不同于开发者的模型**（优先 `gpt-6.2-astra`）在被审 SHA 的 detached worktree 独立只读审查，最多两轮。界面改动同时审离屏图、原型、交互、文案和键位。返工续接原会话，主控复核修复。同步文档，合入最新 `main` 后重跑 `scripts/check.sh`。提交变化要重验受影响项，审查覆盖最终提交。
+3. 用**不同于开发者的模型**（优先 `gpt-6.3-astra`，开发者用它时改用 `gpt-6.2-sol`）在被审 SHA 的 detached worktree 独立只读审查，最多两轮。界面改动同时审离屏图、原型与效果图、交互、文案和键位。返工续接原会话，主控复核修复。同步文档，合入最新 `main` 后重跑 `scripts/check.sh`。提交变化要重验受影响项，审查覆盖最终提交。
 4. 记录目标、范围、验收、审查结论与剩余风险，按下列授权提 PR。合入后删除远端分支、同步本地 `main`，核实工作树干净再清理。更新本机 `.tmp/handover/CODEX-PROGRESS.md` 后继续下一片。
 
 ### 主控授权（含文档）
