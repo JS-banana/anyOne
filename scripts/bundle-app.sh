@@ -19,7 +19,25 @@ case "${1:-}" in
   *) echo "Usage: $0 [--check | --distribution]" >&2; exit 2 ;;
 esac
 mkdir -p "$out"
+# Serialize SwiftPM output and bundle replacement. The kernel releases this lock
+# even on interruption, without a stale lock file or a PID reuse check.
+exec 9<"$root/build"
+lockf -t 0 9
 destination=$out/anyOne.app
+# An old anyoned may still own PTYs after the app exits. Never replace its bundle.
+check_destination() {
+  if [ ! -e "$destination" ] && [ ! -L "$destination" ]; then return; fi
+  # On macOS +D can list an open executable but still return 1 when
+  # other files were not matched. Treat diagnostics as a reason to stop too.
+  if [ -n "$sdk" ] || [ -L "$destination" ] || [ ! -f "$destination/Contents/MacOS/anyOne" ] ||
+    [ "$(plutil -extract CFBundleIdentifier raw "$destination/Contents/Info.plist")" != dev.anyone.app ] ||
+    [ -n "$(lsof -nP -Fp +D "$destination" 2>&1 || :)" ]; then
+    echo "Refusing to replace an unexpected or in-use bundle: $destination" >&2
+    exit 1
+  fi
+}
+check_destination
+
 stage=$(mktemp -d "$out/.bundle.XXXXXX")
 cleanup() {
   if [ -d "$stage/previous.app" ] && [ ! -e "$destination" ]; then
@@ -91,14 +109,8 @@ codesign --force --sign - "$app/Contents/Helpers/anyone"
 codesign --force --sign - "$app"
 scripts/verify-app.sh "$app"
 
-# An old anyoned may still own PTYs after the app exits. Never replace its bundle.
-if [ -e "$destination" ] || [ -L "$destination" ]; then
-  if [ -n "$sdk" ] || [ -L "$destination" ] || [ ! -f "$destination/Contents/MacOS/anyOne" ] ||
-    [ "$(plutil -extract CFBundleIdentifier raw "$destination/Contents/Info.plist")" != dev.anyone.app ] ||
-    lsof -nt +D "$destination" >/dev/null; then
-    echo "Refusing to replace an unexpected or in-use bundle: $destination" >&2
-    exit 1
-  fi
+check_destination
+if [ -e "$destination" ]; then
   mv "$destination" "$stage/previous.app"
 fi
 mv "$app" "$destination"

@@ -3,7 +3,7 @@ set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 cd "$root"
-unset ANYONE_APP_VERSION ANYONE_RUST_TARGET
+unset ANYONE_APP_VERSION ANYONE_RUST_TARGET SPARKLE_PRIVATE_ED_KEY
 # Do not depend on callers exporting an isolated home.
 ANYONE_HOME=$(mktemp -d /tmp/ac.XXXXXX)
 export ANYONE_HOME
@@ -32,8 +32,15 @@ step '9/13 Swift tests' swift test --package-path apps/macos
 step '10/13 Bundle and verify the development app' scripts/bundle-app.sh --check
 step '11/13 LaunchServices lifecycle' cargo test --locked -p anyone-core --lib \
   io::daemon::launch_services_tests::launch_services_lifecycle -- --ignored --exact --nocapture
-step '12/13 Launch the development binary without Sparkle' test ! -e build/check/anyOne.app/Contents/Frameworks/Sparkle.framework
-sessions=$(build/check/anyOne.app/Contents/MacOS/anyOne --sessions)
+app=build/check/anyOne.app
+step '12/13 Launch the development app and protect an in-use bundle' test ! -e "$app/Contents/Frameworks/Sparkle.framework"
+# Hold the helper open like a daemon that outlives the main window.
+if scripts/bundle-app.sh --check 8<"$app/Contents/Helpers/anyoned.app/Contents/MacOS/anyoned" >"$ANYONE_HOME/busy.log" 2>&1; then
+  echo "Replaced an in-use app" >&2
+  exit 1
+fi
+grep -q 'Refusing to replace' "$ANYONE_HOME/busy.log" || { cat "$ANYONE_HOME/busy.log" >&2; exit 1; }
+sessions=$("$app/Contents/MacOS/anyOne" --sessions)
 test "$sessions" = '[]'
 step '13/13 Signed distribution smoke test' python3 -B scripts/release.py test
 printf '\nAll checks passed.\n'

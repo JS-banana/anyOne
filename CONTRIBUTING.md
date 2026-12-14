@@ -31,7 +31,7 @@ anyOne/
 scripts/check.sh
 ```
 
-脚本自建短路径的临时 `ANYONE_HOME`。完成后可从访达打开 `build/check/anyOne.app`。它和日常构建 `build/anyOne.app` 分开。需要手动试用独立实例时运行以下命令，窗口标题会带 PID。
+脚本自建短路径的临时 `ANYONE_HOME`，退出时清理。检查包 `build/check/anyOne.app` 和日常构建 `build/anyOne.app` 分开。试用请用以下命令单独指定目录，确认窗口标题带有测试 PID。从访达直接打开检查包会进入日常工作区。
 
 ```sh
 work=$(mktemp -d /tmp/ah.XXXX) &&
