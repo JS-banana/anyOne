@@ -20,6 +20,7 @@ struct WorkspaceWelcome: View {
       ScrollView { content }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(WorkspaceBackdrop(area: .welcome))
   }
 
   @ViewBuilder

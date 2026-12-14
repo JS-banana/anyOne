@@ -1,5 +1,29 @@
 import SwiftUI
 
+// AppKit places the tools using these same widths. Sampling CPU and memory
+// changes only the metrics layers and never recomputes the title layout.
+@MainActor enum WorkspaceToolbarLayout {
+  static let inset: CGFloat = 10
+  static let gap: CGFloat = 3
+  static let metricsGap: CGFloat = 12
+  static let icon: CGFloat = 28
+
+  static func quotaWidth(_ detail: WorkspaceTitleBarContent.Detail) -> CGFloat {
+    detail == .full ? WorkspaceQuotaPopover.buttonWidth : icon
+  }
+
+  static func trailing(_ detail: WorkspaceTitleBarContent.Detail) -> CGFloat {
+    let controls = inset + WorkspaceHistoryPopover.buttonWidth + icon + 2 * gap + quotaWidth(detail)
+    switch detail {
+    case .full: return controls + metricsGap + WorkspaceSystemMetricsView.width + 12
+    case .compact:
+      return controls + metricsGap + WorkspaceSystemMetricsView.width
+        - WorkspaceSystemMetricsView.graphSpace + 12
+    case .minimal: return controls + 12
+    }
+  }
+}
+
 struct WorkspaceTitleBar: View {
   typealias Detail = WorkspaceTitleBarContent.Detail
   typealias Quota = WorkspaceTitleBarContent.Quota
@@ -23,15 +47,10 @@ struct WorkspaceTitleBar: View {
 
   var body: some View {
     GeometryReader { geometry in
-      let width = geometry.size.width
-      let systemReserve =
-        WorkspaceSystemMetricsView.width + WorkspaceHistoryPopover.buttonWidth + 32
-      let reserve = min(
-        width / 2, max(systemReserve, projectLeading + 8, min(210, width * 0.25)))
+      let tools = WorkspaceToolbarLayout.trailing(.full)
       ViewThatFits(in: .horizontal) {
-        let tools = systemReserve + WorkspaceQuotaPopover.buttonWidth + 4
         if !content.overview.isEmpty {
-          row(.full, sideReserve: max(reserve, tools + overviewWidth))
+          row(.full, sideReserve: tools + overviewWidth)
             .overlay(alignment: .trailing) {
               HStack(spacing: 0) {
                 ForEach(content.overview) { overviewItem($0) }
@@ -39,12 +58,13 @@ struct WorkspaceTitleBar: View {
               .padding(.trailing, tools)
             }
         }
-        row(.full, sideReserve: max(reserve, tools))
-        row(.compact, sideReserve: reserve)
-        row(.minimal, sideReserve: max(reserve, width / 3))
+        row(.full, sideReserve: tools)
+        row(.compact, sideReserve: WorkspaceToolbarLayout.trailing(.compact))
+        row(.minimal, sideReserve: WorkspaceToolbarLayout.trailing(.minimal))
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .frame(width: geometry.size.width, height: geometry.size.height)
     }
+    .background(WorkspaceBackdrop(area: .toolbar))
     .overlay(alignment: .leading) {
       if let marker = instance.marker {
         Text(marker)
@@ -57,7 +77,15 @@ struct WorkspaceTitleBar: View {
       }
     }
     .overlay(alignment: .bottom) {
-      Rectangle().fill(.white.opacity(0.08)).frame(height: 1)
+      LinearGradient(
+        colors: [
+          .white.opacity(0.075), SidebarAppearance.highlight.opacity(0.32),
+          .white.opacity(0.075), modelColor.opacity(0.23), .white.opacity(0.08),
+        ],
+        startPoint: .leading, endPoint: .trailing
+      )
+      .frame(height: 1)
+      .accessibilityHidden(true)
     }
   }
 
@@ -93,9 +121,7 @@ struct WorkspaceTitleBar: View {
 
   private func row(_ detail: Detail, sideReserve: CGFloat) -> some View {
     TitleRowLayout(
-      sideReserve: sideReserve, projectLeading: projectLeading,
-      balanceTrailing: detail == .minimal && !content.remaining.isEmpty
-        ? WorkspaceHistoryPopover.buttonWidth + WorkspaceQuotaPopover.buttonWidth + 30 : nil
+      sideReserve: sideReserve, projectLeading: projectLeading, minimal: detail == .minimal
     ) {
       projectName
       projectBranch
@@ -262,50 +288,62 @@ struct WorkspaceTitleBar: View {
 
 }
 
-// Keep the capsule centered. The project and branch use the actual space to
-// its left, and the fixed-width system view has a clear area on its right.
+// Prefer the project name to a fragment of a branch. Shift the capsule
+// only if centering it would crowd the test marker or the trailing buttons.
+struct WorkspaceTitleSlots {
+  static let gap: CGFloat = 6
+  let nameWidth: CGFloat
+  let branchWidth: CGFloat
+  let center: CGRect
+
+  init(
+    width: CGFloat, leading: CGFloat, trailing: CGFloat, name: CGFloat, branch: CGFloat,
+    capsule: CGFloat, minimal: Bool
+  ) {
+    let end = max(0, width - trailing)
+    let start = min(end, leading + min(72, name) + 10)
+    let maxCapsule = minimal ? max(240, width / 3) : width
+    let w = max(0, min(capsule, end - start, maxCapsule))
+    let x = min(end - w, max(start, (width - w) / 2))
+    center = CGRect(x: x, y: 0, width: w, height: 40)
+    let available = max(0, x - leading - 10)
+    let branchFits = available >= min(80, name) + Self.gap + min(60, branch)
+    branchWidth = branchFits ? min(branch, 120, max(0, available - min(80, name) - Self.gap)) : 0
+    nameWidth = min(name, max(0, available - branchWidth - (branchWidth > 0 ? Self.gap : 0)))
+  }
+}
+
 private struct TitleRowLayout: Layout {
   let sideReserve: CGFloat
   let projectLeading: CGFloat
-  let balanceTrailing: CGFloat?
+  let minimal: Bool
 
   func sizeThatFits(
     proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
   ) -> CGSize {
-    CGSize(width: proposal.width ?? 2 * sideReserve + idealWidth(subviews[2]), height: 40)
+    let left = projectLeading + min(72, idealWidth(subviews[0])) + 10
+    let balanced = max(left + sideReserve, 2 * max(left, sideReserve) - 72)
+    return CGSize(width: proposal.width ?? balanced + idealWidth(subviews[2]), height: 40)
   }
 
   func placeSubviews(
     in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
   ) {
-    let center = subviews[2]
+    let slots = WorkspaceTitleSlots(
+      width: bounds.width, leading: projectLeading, trailing: sideReserve,
+      name: idealWidth(subviews[0]), branch: idealWidth(subviews[1]),
+      capsule: idealWidth(subviews[2]), minimal: minimal)
+    subviews[2].place(
+      at: CGPoint(x: bounds.minX + slots.center.midX, y: bounds.midY), anchor: .center,
+      proposal: ProposedViewSize(width: slots.center.width, height: bounds.height))
     let left = bounds.minX + projectLeading
-    // With no selection, use the space freed by the hidden metrics to
-    // preserve both the project and the remaining balances at minimum width.
-    let start = left + min(72, idealWidth(subviews[0])) + 10
-    let end = bounds.maxX - (balanceTrailing ?? sideReserve)
-    let capacity = balanceTrailing != nil ? end - start : bounds.width - 2 * sideReserve
-    let centerWidth = min(idealWidth(center), max(0, capacity))
-    let centered = bounds.midX - centerWidth / 2
-    let x = min(end - centerWidth, max(start, centered))
-    center.place(
-      at: CGPoint(x: x + centerWidth / 2, y: bounds.midY), anchor: .center,
-      proposal: ProposedViewSize(width: centerWidth, height: bounds.height))
-
-    let gap: CGFloat = 6
-    let available = max(0, x - 8 - left)
-    // Never leave just the branch icon or a clipped first character.
-    let name = idealWidth(subviews[0])
-    let branch = idealWidth(subviews[1])
-    let spare = max(0, available - min(72, name) - gap)
-    let branchWidth = spare >= min(60, branch) ? min(branch, 120, spare) : 0
-    let nameWidth = min(name, max(0, available - branchWidth - (branchWidth > 0 ? gap : 0)))
     subviews[0].place(
       at: CGPoint(x: left, y: bounds.midY), anchor: .leading,
-      proposal: ProposedViewSize(width: nameWidth, height: bounds.height))
+      proposal: ProposedViewSize(width: slots.nameWidth, height: bounds.height))
     subviews[1].place(
-      at: CGPoint(x: left + nameWidth + gap, y: bounds.midY), anchor: .leading,
-      proposal: ProposedViewSize(width: branchWidth, height: bounds.height))
+      at: CGPoint(x: left + slots.nameWidth + WorkspaceTitleSlots.gap, y: bounds.midY),
+      anchor: .leading,
+      proposal: ProposedViewSize(width: slots.branchWidth, height: bounds.height))
   }
 
   private func idealWidth(_ view: LayoutSubview) -> CGFloat {

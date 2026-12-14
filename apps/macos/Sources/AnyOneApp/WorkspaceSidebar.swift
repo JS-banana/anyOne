@@ -167,6 +167,9 @@ struct WorkspaceSidebar: View {
   var openChanges: (Int64) -> Void = { _ in }
   var restartDaemon: () -> Void = {}
   var openSettings: () -> Void = {}
+  var showShortcuts: () -> Void = {}
+  var registerShortcuts: (NSView) -> Void = { _ in }
+  var toggleSidebar: () -> Void = {}
   @Environment(\.colorSchemeContrast) private var systemContrast
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var previewContrast: ColorSchemeContrast?
@@ -304,49 +307,9 @@ struct WorkspaceSidebar: View {
       }
 
       Divider()
-      HStack(spacing: 7) {
-        let total = state.content.sessionCount
-        let running = state.content.runningCount
-        let calls = state.content.runningSubcalls
-        if total > 0 {
-          let summary = [
-            "\(total) 会话",
-            running > 0 ? "\(running) 运行中" : nil,
-            calls > 0 ? "\(calls) 子调用" : nil,
-          ].compactMap { $0 }.joined(separator: " · ")
-          ViewThatFits(in: .horizontal) {
-            Text(summary).fixedSize()
-            Text(running > 0 ? "\(running) 运行中" : "\(total) 会话").fixedSize()
-          }
-          .font(.system(size: 11).monospacedDigit())
-          .foregroundStyle(.secondary)
-          .accessibilityLabel(summary)
-          .help(summary)
-        }
-        Spacer()
-        let updating = state.content.daemonUpdating || state.daemonRestartRequested
-        if state.content.daemonOutdated || updating {
-          Button(updating ? "正在更新…" : "守护进程待更新", action: restartDaemon)
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-            .foregroundStyle(.secondary)
-            .disabled(updating || !state.content.daemonAliveSessionsValid)
-        }
-        Button(action: openSettings) {
-          Image(systemName: "gearshape")
-            .font(.system(size: 12))
-            .frame(width: 22, height: 24)
-            .foregroundStyle(.secondary)
-        }
-        .buttonStyle(.borderless)
-        .help("设置（⌘,）")
-        .accessibilityLabel("设置")
-        .disabled(!state.canManage)
-      }
-      .padding(.horizontal, 15)
-      .frame(height: 32)
+      footer
     }
-    .background(Color(red: 0.098, green: 0.103, blue: 0.14))
+    .background(WorkspaceBackdrop(area: .sidebar, highContrast: contrast == .increased))
     .overlay {
       if targetingFolder {
         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -377,6 +340,66 @@ struct WorkspaceSidebar: View {
         addProjectFocused = true
       }
     }
+  }
+
+  private var footer: some View {
+    let total = state.content.sessionCount
+    let running = state.content.runningCount
+    let calls = state.content.runningSubcalls
+    let updating = state.content.daemonUpdating || state.daemonRestartRequested
+    let summary = [
+      "\(total) 会话",
+      running > 0 ? "\(running) 运行中" : nil,
+      calls > 0 ? "\(calls) 子调用" : nil,
+    ].compactMap { $0 }.joined(separator: " · ")
+
+    return HStack(spacing: 3) {
+      if state.content.daemonOutdated || updating {
+        Button(updating ? "正在更新…" : "守护进程待更新", action: restartDaemon)
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          .disabled(updating || !state.content.daemonAliveSessionsValid)
+      } else if total > 0 {
+        Circle()
+          .fill(running + calls > 0 ? SidebarAppearance.highlight : .secondary.opacity(0.7))
+          .frame(width: 5, height: 5)
+          .padding(.trailing, 4)
+          .accessibilityHidden(true)
+        ViewThatFits(in: .horizontal) {
+          Text(summary).fixedSize()
+          Text(running > 0 ? "\(running) 运行中" : "\(total) 会话").fixedSize()
+        }
+        .font(.system(size: 11, weight: .medium).monospacedDigit())
+        .accessibilityLabel(summary)
+        .help(summary)
+      }
+      Spacer(minLength: 3)
+      footerButton("command", "键盘快捷键", "⌘/", action: showShortcuts)
+        .background(WorkspaceControlAnchor(register: registerShortcuts).allowsHitTesting(false))
+      footerButton("sidebar.left", "收起边栏", "⌃⌘S", action: toggleSidebar)
+      footerButton("gearshape", "设置", "⌘,", action: openSettings)
+    }
+    .foregroundStyle(.secondary)
+    .padding(.leading, 15)
+    .padding(.trailing, 9)
+    .frame(height: 38)
+    .background(.black.opacity(0.06))
+  }
+
+  private func footerButton(
+    _ symbol: String, _ title: String, _ shortcut: String, action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol)
+        .font(.system(size: 13, weight: .medium))
+        .frame(width: 27, height: 26)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(SidebarRowStyle(radius: 6))
+    .help("\(title)（\(shortcut)）")
+    .accessibilityLabel(title)
+    .accessibilityHint(shortcut)
+    .disabled(!state.canManage)
   }
 
   private func projectGroup(_ group: WorkspaceSidebarContent.Group) -> some View {
