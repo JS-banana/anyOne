@@ -787,6 +787,7 @@ typedef struct {
   AnyoneText title;
   AnyoneText model;
   AnyoneText effort;
+  int64_t created_at;
   int64_t archived_at;
   bool starts_new_conversation;
 } AnyoneArchivedSession;
@@ -1203,7 +1204,8 @@ AnyoneStatus anyone_workspace_cached_changes(const AnyoneWorkspace *ws,
                                              uint64_t *request);
 
 /**
- * Queues a title search of archived sessions. A zero preferred project
+ * Searches archived sessions by project, title, agent or launch model.
+ * A zero preferred project
  * leaves the groups in most recently closed order.
  *
  * # Safety

@@ -4,6 +4,13 @@ import SwiftUI
 extension WorkspaceShortcut {
   static let guide = Self(action: .shortcuts, title: "键盘快捷键", key: "/")
 
+  fileprivate var navigatesSessions: Bool {
+    switch action {
+    case .activity, .cycle: true
+    default: false
+    }
+  }
+
   var keyLabel: String {
     var label = ""
     if modifiers.contains(.control) { label += "⌃" }
@@ -34,18 +41,12 @@ struct WorkspaceShortcutGuide: View {
   }
 
   private var sessionRows: [Entry] {
-    Shortcut.sessionMenu.compactMap { item in
-      if case .cycle = item.action { return nil }
-      return Entry(item)
-    }
+    Shortcut.sessionMenu.filter { !$0.navigatesSessions }.map(Entry.init)
   }
 
   private var switchRows: [Entry] {
-    let cycles = Shortcut.sessionMenu.compactMap { item -> Entry? in
-      guard case .cycle = item.action else { return nil }
-      return Entry(item)
-    }
-    return [Entry("按顺序切到会话", "⌘1–9")] + cycles
+    [Entry("按顺序切到会话", "⌘1–9")]
+      + Shortcut.sessionMenu.filter(\.navigatesSessions).map(Entry.init)
   }
 
   var body: some View {

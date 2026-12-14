@@ -454,10 +454,24 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     profileSettings?.show()
   }
 
+  @objc private func showAbout() {
+    var options: [NSApplication.AboutPanelOptionKey: Any] = [
+      .applicationName: instance.title("anyOne")
+    ]
+    if let revision = Bundle.main.object(forInfoDictionaryKey: "AnyOneSourceRevision") as? String {
+      options[.version] = revision
+    }
+    NSApp.orderFrontStandardAboutPanel(options: options)
+  }
+
   private func installMenu() {
     let menu = NSMenu()
     let appItem = NSMenuItem()
     appItem.submenu = NSMenu(title: "anyOne")
+    let about = NSMenuItem(title: "关于 anyOne", action: #selector(showAbout), keyEquivalent: "")
+    about.target = self
+    appItem.submenu?.addItem(about)
+    appItem.submenu?.addItem(.separator())
     if workspace != nil {
       let settings = NSMenuItem(
         title: "设置…", action: #selector(showProfileSettings), keyEquivalent: ",")

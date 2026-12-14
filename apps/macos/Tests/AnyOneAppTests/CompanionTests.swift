@@ -73,6 +73,27 @@ struct CompanionTests {
     #expect(main.selection == b)
   }
 
+  @Test func jumpLeavesAnInProgressCompositionAndSelectionAlone() throws {
+    _ = NSApplication.shared
+    let input = TerminalView(argv: [])
+    let main = MainWindow(size: NSSize(width: 800, height: 540), terminal: input)
+    defer { main.window.close() }
+    let source = snapshot(
+      [row(a, AnyoneReady.rawValue), row(b, AnyoneWaitingQuestion.rawValue, core: 20)], focused: a)
+    main.showSnapshot(source, selected: a, collapsed: [], now: Date(), preview: nil)
+    #expect(main.nextActivity == b)
+    input.setMarkedText(
+      "zhong", selectedRange: .init(location: 5, length: 0), replacementRange: .init())
+    try #require(input.hasMarkedText())
+    let revision = main.selectionRevision
+    main.jumpToActivity()
+    #expect(main.selection == a && main.selectionRevision == revision)
+    #expect(input.hasMarkedText() && main.nextActivity == nil)
+    input.unmarkText()
+    main.jumpToActivity()
+    #expect(main.selection == b)
+  }
+
   @Test func aNewUnreadResultCanShareTheRailWithAnActiveChild() {
     let prior = snapshot([row(a, AnyoneReady.rawValue)])
     var parent = row(a, AnyoneReady.rawValue, unread: true)

@@ -7,6 +7,92 @@ import Testing
 
 @MainActor
 struct WorkspaceSubcallWindowTests {
+  @Test func turnCompletionAndProcessExitHaveSeparateLabels() {
+    let done = WorkspaceSubcallTimeline(id: 1, subscription: 1, status: .complete)
+    let ongoing = SubcallTimelineView(timeline: done, hasLog: true, processRunning: true)
+    let exited = SubcallTimelineView(timeline: done, hasLog: true, processRunning: false)
+    #expect(ongoing.statusText == "本轮已结束，进程仍在运行")
+    #expect(exited.statusText == "本轮已结束")
+    let unbound = WorkspaceSubcallTimeline(id: 2, subscription: 4, status: .conflict)
+    #expect(
+      SubcallTimelineView(timeline: unbound, hasLog: false, processRunning: true).statusText
+        == unbound.status.label)
+  }
+
+  @Test func closingAnExitedParentTracksItsLastRunningChild() throws {
+    _ = NSApplication.shared
+    let (source, child) = fixture(parentStatus: AnyoneExited.rawValue)
+    let main = MainWindow(size: NSSize(width: 900, height: 600))
+    defer { main.window.close() }
+    main.showSnapshot(source, selected: child.session, collapsed: [1], now: Date(), preview: nil)
+    let menu = try #require(
+      main.workspaceMenus().first?.submenu?.items.first { $0.keyEquivalent == "w" })
+    func findCloseButton(in view: NSView) -> NSButton? {
+      if let button = view as? NSButton,
+        button.action == #selector(MainWindow.closeSelectedSession(_:))
+      {
+        return button
+      }
+      return view.subviews.lazy.compactMap { findCloseButton(in: $0) }.first
+    }
+    let content = try #require(main.window.contentView)
+    let button = try #require(findCloseButton(in: content))
+    func check(_ snapshot: WorkspaceSnapshot, title: String) {
+      main.updateWorkspace(snapshot)
+      let sidebar = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [1])
+      #expect(sidebar.groups[0].sessions[0].closeTitle == title)
+      _ = main.validateMenuItem(menu)
+      #expect(menu.title == title)
+      #expect(!button.isHidden && button.title == title)
+    }
+    check(source, title: "关闭会话…")
+    #expect(main.nextActivity == child.session)
+    main.selectSession(source.sessions[1].id)
+    main.jumpToActivity()
+    try #require(main.selection == child.session && main.visibleSessionIDs.contains(child.session))
+    #expect(button.toolTip?.contains("1 个子调用") == true)
+    let session = source.sessions[0]
+    guard case .confirm(let running) = main.closeAction(for: session) else {
+      Issue.record("An exited parent still has a running child")
+      return
+    }
+    let alert = MainWindow.closeAlert(for: session, instance: .standard, running: running)
+    #expect(alert.informativeText.contains("1 个子调用在运行"))
+    #expect(!alert.informativeText.contains("终端和其中的任务将结束"))
+    #expect(alert.buttons.first?.keyEquivalent == "\r")
+    var finished = source
+    finished.subcallsBySession = [:]
+    check(finished, title: "移入历史")
+    #expect(main.closeAction(for: session) == .archive)
+    #expect(main.nextActivity == nil)
+    #expect(button.toolTip?.contains("⌘Y") == true)
+  }
+
+  @Test func closeNamesOnlyLiveCallsIncludingThoseNotListed() {
+    _ = NSApplication.shared
+    let (snapshot, running) = fixture()
+    var session = snapshot.sessions[0]
+    let ended = WorkspaceSnapshot.Subcall(
+      id: 2, session: session.id, pid: 8, agentKind: "pi", model: nil, effort: nil,
+      cwd: "/tmp", startedAt: running.startedAt, endedAt: running.startedAt, cpuNS: 0,
+      stdinKind: 0, stdoutPath: nil, stderrPath: nil, resultPath: nil, warning: 0, warningLine: nil)
+    #expect(WorkspacePresentation.closeAction(for: session, calls: [ended]) == .confirm(running: 0))
+    let idle = MainWindow.closeAlert(for: session, instance: .standard, running: 0)
+    #expect(!idle.informativeText.contains("子调用"))
+    session.extraRunningSubcalls = 2
+    guard
+      case .confirm(let count) = WorkspacePresentation.closeAction(
+        for: session, calls: [running, ended])
+    else {
+      Issue.record("Expected a confirmation")
+      return
+    }
+    let live = MainWindow.closeAlert(for: session, instance: .isolated(12345), running: count)
+    #expect(live.informativeText.contains("3 个子调用"))
+    #expect(live.informativeText.contains("中断"))
+    #expect(live.buttons.first?.keyEquivalent == "\r")
+  }
+
   @Test func codexTimelineAndLogReplaceEachOtherAndIgnoreOldSubscriptions() throws {
     _ = NSApplication.shared
     let (snapshot, call) = fixture(agent: "codex")
@@ -634,7 +720,7 @@ struct WorkspaceSubcallWindowTests {
     #expect(row.callName(other) == "codex · PID 47")
     #expect(sidebar.groups[0].alerts == ["原会话 · codex · PID 47 · 运行中 · 日志告警"])
     let details = row.callDetails(other, now: Date()).joined()
-    #expect(details.contains("PID 47") && details.contains("日志出现错误关键字"))
+    #expect(details.contains("PID 47") && details.contains("日志含告警关键词"))
     #expect(!details.contains("PRIVATE"))
   }
 
@@ -732,13 +818,15 @@ struct WorkspaceSubcallWindowTests {
   }
 
   private func fixture(
-    agent: String = "claude", stdoutPath: String? = nil, activeCore: UInt64? = nil
+    agent: String = "claude", stdoutPath: String? = nil, activeCore: UInt64? = nil,
+    parentStatus: UInt32 = AnyoneReady.rawValue
   ) -> (WorkspaceSnapshot, WorkspaceSnapshot.Subcall) {
     let now = Date()
-    let sessions = ["原会话", "目标会话"].map { title in
+    let sessions = [("原会话", parentStatus), ("目标会话", AnyoneReady.rawValue)].map { title, status in
       WorkspaceSnapshot.Session(
         id: UUID(), projectID: 1, cwd: "/tmp", agentKind: "shell", profileID: nil,
-        model: nil, effort: nil, optionAsAlt: 0, title: title, lifecycle: AnyoneReady.rawValue,
+        model: nil, effort: nil, optionAsAlt: 0, title: title,
+        lifecycle: status,
         unread: false, coreID: activeCore, exitCode: nil, exitSignal: nil, lastError: nil,
         visible: false, displaced: false, createdAt: now, lastActiveAt: now)
     }

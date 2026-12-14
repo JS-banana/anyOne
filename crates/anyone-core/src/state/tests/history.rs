@@ -249,6 +249,11 @@ fn latest_and_group_order_use_the_full_history_across_projects() {
         projects(history(&mut client, None, "中文")),
         [third, first, second]
     );
+    assert_eq!(projects(history(&mut client, None, "一组")), [first, first]);
+    assert_eq!(
+        projects(history(&mut client, Some(second), "cLaUdE")),
+        [second, third, first, first]
+    );
     assert_eq!(
         projects(history(&mut client, Some(second), "")),
         [second, third, first, first]

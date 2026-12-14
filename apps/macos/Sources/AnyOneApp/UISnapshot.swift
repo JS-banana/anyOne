@@ -233,6 +233,13 @@ struct UISnapshot: Sendable {
     else { throw Failure.window }
     let confirmation = try sheetPNG(
       MainWindow.daemonRestartAlert(aliveSessions: 3, instance: isolated))
+    guard let active = populated.sessions.first(where: { $0.id == focused }),
+      case .confirm(let running) = testWindow.closeAction(for: active)
+    else { throw Failure.window }
+    let closing = try sheetPNG(
+      MainWindow.closeAlert(
+        for: active, instance: isolated, running: running,
+        context: testWindow.closeContext(for: active.id)))
     let directoryPrompt = try sheetPNG(prompt.alert)
     let written = await onUtility {
       do {
@@ -240,6 +247,7 @@ struct UISnapshot: Sendable {
         try testPNG.write(to: output(withSuffix: "isolated"), options: .atomic)
         try testSettings.write(to: output(withSuffix: "isolated-settings"), options: .atomic)
         try confirmation.write(to: output(withSuffix: "isolated-confirmation"), options: .atomic)
+        try closing.write(to: output(withSuffix: "isolated-close"), options: .atomic)
         try directoryPrompt.write(to: output(withSuffix: "isolated-directory"), options: .atomic)
         try emptyPNG.write(to: output(withSuffix: "empty"), options: .atomic)
         try compactPNG.write(to: output(withSuffix: "empty-compact"), options: .atomic)
@@ -325,10 +333,16 @@ struct UISnapshot: Sendable {
     window.showSnapshot(
       overflow, selected: nil, collapsed: [1, 3], now: now, preview: nil)
     guard let collapsed = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
+
+    let repeated = Self.example(at: now, repeatedTitles: true)
+    window.showSnapshot(
+      repeated, selected: repeated.sessions.last?.id, collapsed: [2, 3], now: now, preview: nil)
+    guard let repeatedPNG = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
     return [
       ("sidebar-narrow", narrow), ("sidebar-wide", wide), ("sidebar-overflow", many),
       ("sidebar-collapsed", collapsed), ("sidebar-contrast", contrast),
       ("sidebar-deep", deep), ("sidebar-deep-narrow", deepNarrow),
+      ("sidebar-repeated", repeatedPNG),
     ]
   }
 
@@ -497,21 +511,25 @@ struct UISnapshot: Sendable {
       .init(
         id: UUID(), projectID: 1, projectName: "one-rust", agent: "codex",
         title: "检查终端恢复后的输入焦点", model: "gpt-6.2-sol", effort: "high",
-        archivedAt: now.addingTimeInterval(-360), startsNewConversation: false),
+        createdAt: now.addingTimeInterval(-4_800), archivedAt: now.addingTimeInterval(-360),
+        startsNewConversation: false),
       .init(
         id: UUID(), projectID: 1, projectName: "one-rust", agent: "claude",
         title: nil, model: "claude-opus-4-8", effort: "medium",
-        archivedAt: now.addingTimeInterval(-7_200), startsNewConversation: true),
+        createdAt: now.addingTimeInterval(-10_800), archivedAt: now.addingTimeInterval(-7_200),
+        startsNewConversation: true),
       .init(
         id: UUID(), projectID: 2, projectName: "js-motion", agent: "pi",
         title: "回看动画帧率", model: "gpt-6.2-sol", effort: "low",
-        archivedAt: now.addingTimeInterval(-40), startsNewConversation: false),
+        createdAt: now.addingTimeInterval(-2_160), archivedAt: now.addingTimeInterval(-40),
+        startsNewConversation: false),
     ]
   }
 
   private static func example(
     at now: Date, mixed: Bool = false, telemetry: Bool = false, expired: Bool = false,
     longNames: Bool = false, extraRunning: Int = 0, shellAgent: Bool = false,
+    repeatedTitles: Bool = false,
     git: WorkspaceGitSummary = .init(
       state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
   ) -> WorkspaceSnapshot {
@@ -560,6 +578,16 @@ struct UISnapshot: Sendable {
       session(1, "codex", "检查渲染夹具", AnyoneClosing.rawValue, age: 25, model: "gpt-6.2-sol"),
       session(2, "shell", "终端", AnyoneReady.rawValue, age: 600),
     ]
+    if repeatedTitles {
+      for _ in 0..<2 {
+        sessions.append(session(0, "shell", "dev@workstation", AnyoneReady.rawValue, age: 120))
+        sessions.append(
+          session(
+            0, "pi", "检查工作区会话切换", AnyoneReady.rawValue, age: 20,
+            model: "openai-codex/gpt-6.2-sol"))
+      }
+      sessions.append(session(0, "shell", nil, AnyoneReady.rawValue, age: 3))
+    }
     if telemetry {
       sessions[0].usage = .init(
         observedModel: longNames

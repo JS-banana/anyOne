@@ -4,6 +4,7 @@ struct WorkspaceShortcut {
   enum Action: Equatable {
     case newSession, newTerminal, choosePreset
     case fontSize(TerminalFontSize.Change)
+    case activity
     case select(Int)
     case cycle(Int)
     case close, addProject, sidebar, changes, history, reopenLatest, shortcuts
@@ -21,6 +22,7 @@ struct WorkspaceShortcut {
     Self(action: .close, title: "关闭会话", key: "w"),
     Self(action: .history, title: "历史会话…", key: "y"),
     Self(action: .reopenLatest, title: "重新打开最近关闭的会话", key: "t", modifiers: [.command, .shift]),
+    Self(action: .activity, title: "前往活动会话", key: "j", modifiers: [.command, .shift]),
     Self(action: .cycle(1), title: "下一个会话", key: "]", modifiers: [.command, .shift]),
     Self(action: .cycle(-1), title: "上一个会话", key: "[", modifiers: [.command, .shift]),
   ]
@@ -140,6 +142,15 @@ extension MainWindow: NSMenuItemValidation {
     return item
   }
 
+  // The workspace owns ⌘W in the menu. When a separate window is key,
+  // leave closing to that window and its delegate, never the terminal.
+  func auxiliaryCloseTarget(_ key: NSWindow?) -> NSWindow? {
+    guard let key, key !== window, key.styleMask.contains(.closable),
+      key.parent == nil, key.sheetParent == nil, key.attachedSheet == nil
+    else { return nil }
+    return key
+  }
+
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
     switch menuItem.action {
     case #selector(runShortcut(_:)):
@@ -148,6 +159,14 @@ extension MainWindow: NSMenuItemValidation {
       }
       if action == .newSession {
         menuItem.title = currentProject.map { "在「\($0.name)」新建会话" } ?? "新建会话"
+      } else if action == .close {
+        if auxiliaryCloseTarget(NSApp.keyWindow) != nil {
+          menuItem.title = "关闭窗口"
+          return true
+        }
+        menuItem.title =
+          pickingProfile
+          ? "关闭启动面板" : selectedSession.flatMap { closeAction(for: $0) }?.title ?? "关闭会话"
       } else if action == .newTerminal {
         menuItem.title = currentProject.map { "在「\($0.name)」新建终端" } ?? "选择目录并新建终端…"
       }
@@ -161,7 +180,12 @@ extension MainWindow: NSMenuItemValidation {
   }
 
   @objc private func runShortcut(_ sender: NSMenuItem) {
-    if let action = sender.representedObject as? WorkspaceShortcut.Action { _ = perform(action) }
+    guard let action = sender.representedObject as? WorkspaceShortcut.Action else { return }
+    if action == .close, let target = auxiliaryCloseTarget(NSApp.keyWindow) {
+      target.performClose(sender)
+      return
+    }
+    perform(action)
   }
 
   private var defaultProfile: WorkspaceSnapshot.Profile? {
@@ -185,9 +209,10 @@ extension MainWindow: NSMenuItemValidation {
     case .choosePreset: return currentProject != nil
     case .select(let number):
       return WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
+    case .activity: return nextActivity != nil
     case .cycle: return !visibleSessionIDs.isEmpty
     case .close:
-      return selectedSession.map { WorkspacePresentation.canClose($0.lifecycle) } ?? false
+      return selectedSession.flatMap { closeAction(for: $0) } != nil
     case .changes: return selectedGitProject != nil
     case .reopenLatest: return canReopenLatest
     case .history: return true
@@ -211,6 +236,7 @@ extension MainWindow: NSMenuItemValidation {
       if let id = WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) {
         selectSession(id)
       }
+    case .activity: jumpToActivity()
     case .cycle(let offset):
       if let id = WorkspacePresentation.cycle(visibleSessionIDs, from: selection, by: offset) {
         selectSession(id)

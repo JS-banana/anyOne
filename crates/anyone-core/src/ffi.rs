@@ -429,6 +429,7 @@ pub struct AnyoneArchivedSession {
     pub title: AnyoneText,
     pub model: AnyoneText,
     pub effort: AnyoneText,
+    pub created_at: i64,
     pub archived_at: i64,
     pub starts_new_conversation: bool,
 }
@@ -762,7 +763,8 @@ pub unsafe extern "C" fn anyone_workspace_cached_changes(
     unsafe { workspace::submit(ws, request, |ws| ws.list_changes(project_id, true)) }
 }
 
-/// Queues a title search of archived sessions. A zero preferred project
+/// Searches archived sessions by project, title, agent or launch model.
+/// A zero preferred project
 /// leaves the groups in most recently closed order.
 ///
 /// # Safety

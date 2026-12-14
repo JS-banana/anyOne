@@ -307,30 +307,77 @@ fn agy_first_auth_report_is_exempt_until_the_first_idle() {
     "#,
     );
     f.warm();
-    let mut client = f.open();
-    let project = client.project(&f.project);
-    let uuid = client.launch(&f.project, project, 3);
-    let (snapshot, ..) = client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
-    let id = session(&snapshot, uuid).unwrap().core_id.unwrap();
-    client.wait(|event| {
-        matches!(event, Seen::ProgramReport {
-        id: core, state: Some((3, 3)), replay: false, had_input: false
-    } if *core == id)
-    });
-    app_active(&mut client, false);
-    assert_eq!(row(&f.home, uuid).state, "Starting");
-    client.workspace.runtime().write(id, b"\n").unwrap();
-    let (_, s) = status_after(&mut client, uuid, 0, Lifecycle::Ready);
-    assert!(s.unread);
-    assert_no_notices(&mut client);
-    client.workspace.runtime().write(id, b"\n").unwrap();
-    status_after(
-        &mut client,
-        uuid,
-        s.last_active_at,
-        Lifecycle::WaitingInput(WaitingKind::Auth),
+    // Let the normal PTY produce each report. Drive the state synchronously
+    // so a delayed test reader can't turn "before idle" into the timeout case.
+    let (send, reports) = mpsc::channel();
+    let runtime = daemon.runtime(Box::new(move |id, event| {
+        if let IoEvent::Summary(summary) = event
+            && !summary.status_changes.is_empty()
+        {
+            let _ = send.send((id, summary.clone()));
+        }
+    }));
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let saved = store.load().unwrap();
+    let (notify, notices) = mpsc::channel();
+    let mut state = State::new(
+        store,
+        saved,
+        Arc::new(runtime),
+        Arc::default(),
+        f.home.clone(),
+        Arc::new(move |event| {
+            if let Event::Notification(id, note, _) = event {
+                notify.send((id, note.body.clone())).unwrap();
+            }
+        }),
     );
-    notice(&mut client, uuid, "agy · 等你登录");
+    let project = state
+        .insert_project(git::discover_project(&f.project, &f.vars(None)).unwrap())
+        .unwrap();
+    let uuid = io::new_uuid().unwrap();
+    state.command(
+        1,
+        Action::CreateSession(
+            Some(uuid),
+            project,
+            f.project.clone(),
+            crate::state::commands::SessionProfile::Id(3),
+        ),
+    );
+    let before_launch = Instant::now();
+    state.launch(uuid).unwrap();
+    let launch_window = before_launch..=Instant::now();
+    let index = state.index(uuid).unwrap();
+    let id = state.sessions[index].core_id.unwrap();
+    let started = state.sessions[index].agy_auth_grace.unwrap() - Duration::from_secs(1);
+    assert!(launch_window.contains(&started));
+    let apply = |state: &mut State, elapsed| {
+        let (core, mut summary) = reports.recv_timeout(WAIT).unwrap();
+        assert_eq!(core, id);
+        assert!(!summary.replay_baseline);
+        assert_eq!(summary.status_changes.len(), 1);
+        summary.status_changes[0].at = started + Duration::from_millis(elapsed);
+        state.apply_statuses(index, &summary).unwrap();
+    };
+
+    apply(&mut state, 100);
+    let (first, _) = state.sessions[index].pending_auth.as_ref().unwrap();
+    assert!(!first.has_user_input);
+    assert_eq!(row(&f.home, uuid).state, "Starting");
+    state.runtime.write(id, b"\n").unwrap();
+    apply(&mut state, 300);
+    assert_eq!(row(&f.home, uuid).state, "Ready");
+    assert!(state.sessions[index].row.unread);
+    assert!(state.sessions[index].pending_auth.is_none());
+    assert!(notices.try_recv().is_err());
+
+    // Still within the original second, but the first idle ended the grace.
+    state.runtime.write(id, b"\n").unwrap();
+    apply(&mut state, 500);
+    assert_eq!(row(&f.home, uuid).state, "WaitingAuth");
+    assert_eq!(notices.try_recv().unwrap(), (uuid, "agy · 等你登录".into()));
+    assert!(notices.try_recv().is_err());
 }
 
 #[test]

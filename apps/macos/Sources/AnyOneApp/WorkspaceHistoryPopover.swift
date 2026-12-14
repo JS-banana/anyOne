@@ -11,12 +11,17 @@ struct WorkspaceHistoryRow: Equatable, Sendable, Identifiable {
   let title: String?
   let model: String?
   let effort: String?
+  let createdAt: Date
   let archivedAt: Date
   let startsNewConversation: Bool
 
   var displayTitle: String {
-    if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return title }
-    return "新会话"
+    WorkspacePresentation.title(title, agent: agent, createdAt: createdAt)
+  }
+
+  var reopenHint: String? {
+    if agent == "shell" { return "将在原目录启动新终端" }
+    return startsNewConversation ? "没有可接续的记录，将新开对话" : nil
   }
 
   var modelAndEffort: String {
@@ -31,6 +36,7 @@ extension WorkspaceHistoryRow {
       id: UUID(uuid: row.uuid.bytes), projectID: row.project_id,
       projectName: copy(row.project_name) ?? "", agent: copy(row.agent_kind) ?? "",
       title: copy(row.title), model: copy(row.model), effort: copy(row.effort),
+      createdAt: Date(timeIntervalSince1970: Double(row.created_at) / 1000),
       archivedAt: Date(timeIntervalSince1970: Double(row.archived_at) / 1000),
       startsNewConversation: row.starts_new_conversation)
   }
@@ -164,7 +170,7 @@ private struct WorkspaceHistoryView: View {
   }
 
   private static func rowHeight(_ item: WorkspaceHistoryRow) -> CGFloat {
-    item.startsNewConversation ? 61 : 45
+    item.reopenHint == nil ? 45 : 61
   }
 
   var body: some View {
@@ -236,8 +242,8 @@ private struct WorkspaceHistoryView: View {
               .foregroundStyle(.secondary)
               .lineLimit(1)
           }
-          if item.startsNewConversation {
-            Text("没有可接续的对话，将新开")
+          if let hint = item.reopenHint {
+            Text(hint)
               .font(.system(size: 11))
               .foregroundStyle(.secondary)
           }
@@ -248,7 +254,10 @@ private struct WorkspaceHistoryView: View {
       .background(selected ? Color.accentColor.opacity(0.22) : .clear, in: .rect(cornerRadius: 6))
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(SidebarRowStyle(radius: 6))
+    .help(
+      "\(item.displayTitle)\n关闭于 \(item.archivedAt.formatted(date: .abbreviated, time: .standard))"
+    )
     .simultaneousGesture(TapGesture(count: 2).onEnded { state.open(item.id) })
     .accessibilityAddTraits(selected ? .isSelected : [])
     .accessibilityAction(named: "重新打开") { state.open(item.id) }
@@ -274,8 +283,10 @@ final class WorkspaceHistoryContent: NSView, NSSearchFieldDelegate {
   init(state: WorkspaceHistoryState) {
     self.state = state
     super.init(frame: NSRect(origin: .zero, size: Self.contentSize(for: state)))
-    searchField.placeholderString = "按标题过滤"
-    searchField.setAccessibilityLabel("按标题过滤")
+    SidebarAppearance.setListBackground(self)
+    let placeholder = "搜索项目、标题、Agent 或模型"
+    searchField.placeholderString = placeholder
+    searchField.setAccessibilityLabel(placeholder)
     searchField.delegate = self
     let list = WorkspaceHistoryHostingView(rootView: WorkspaceHistoryView(state: state))
     list.sizingOptions = []

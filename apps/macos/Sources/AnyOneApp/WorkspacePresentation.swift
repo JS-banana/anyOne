@@ -57,7 +57,30 @@ enum WorkspacePresentation {
     return sessions[(index + offset % count + count) % count]
   }
 
-  static func canClose(_ lifecycle: UInt32) -> Bool { lifecycle != AnyoneClosing.rawValue }
+  enum CloseAction: Equatable {
+    case archive
+    case confirm(running: Int)
+
+    var title: String {
+      switch self {
+      case .archive: "移入历史"
+      case .confirm: "关闭会话…"
+      }
+    }
+  }
+
+  static func runningSubcalls(_ calls: [WorkspaceSnapshot.Subcall], extra: Int) -> Int {
+    calls.lazy.filter(\.isRunning).count + extra
+  }
+
+  static func closeAction(
+    for session: WorkspaceSnapshot.Session, calls: [WorkspaceSnapshot.Subcall]
+  ) -> CloseAction? {
+    guard session.lifecycle != AnyoneClosing.rawValue else { return nil }
+    // A child can outlive the leader and still receive the group's close signals.
+    let running = runningSubcalls(calls, extra: session.extraRunningSubcalls)
+    return isLive(session) || running > 0 ? .confirm(running: running) : .archive
+  }
 
   static func isExited(_ session: WorkspaceSnapshot.Session) -> Bool {
     session.lifecycle == AnyoneExited.rawValue
@@ -77,6 +100,10 @@ enum WorkspacePresentation {
     }
   }
 
+  static func canVisitActivity(_ session: WorkspaceSnapshot.Session) -> Bool {
+    !session.displaced && (isLive(session) || isExited(session))
+  }
+
   static func canReattach(_ session: WorkspaceSnapshot.Session) -> Bool {
     !session.displaced
       && (isLive(session) || session.exitCode != nil || session.exitSignal != nil
@@ -85,26 +112,28 @@ enum WorkspacePresentation {
 
   struct Banner: Equatable {
     let text: String
-    var canClose = false
+    var closeAction: CloseAction?
     var canRecover = false
     var recoveryConfirmation = false
   }
 
   static func banner(
-    for session: WorkspaceSnapshot.Session?, failure: WorkspaceError? = nil,
+    for session: WorkspaceSnapshot.Session?, calls: [WorkspaceSnapshot.Subcall] = [],
+    workspaceFailure: String? = nil, failure: WorkspaceError? = nil,
     notice: TerminalNotice? = nil
   ) -> Banner? {
+    let action = session.flatMap { isExited($0) ? closeAction(for: $0, calls: calls) : nil }
+    if let workspaceFailure { return Banner(text: workspaceFailure, closeAction: action) }
     guard let session else { return nil }
     if session.lifecycle == AnyoneDormant.rawValue {
       return Banner(
         text: session.lastError ?? failure?.message ?? "守护进程重启过，这个会话需要恢复",
         canRecover: true, recoveryConfirmation: session.recoveryConfirmation)
     }
-    let exited = isExited(session)
     if let error = session.lastError, !error.isEmpty {
-      return Banner(text: error, canClose: exited)
+      return Banner(text: error, closeAction: action)
     }
-    if exited {
+    if isExited(session) {
       let exit: String
       if let signal = session.exitSignal {
         exit = "已退出 · 信号 \(signal)"
@@ -114,7 +143,7 @@ enum WorkspacePresentation {
         exit = "会话已退出"
       }
       let text = failure.map { "\(exit) · 无法回看：\($0.message)" } ?? exit
-      return Banner(text: text, canClose: true)
+      return Banner(text: text, closeAction: action)
     }
     if session.displaced || notice == .detached {
       return Banner(text: TerminalNotice.detached.rawValue)
@@ -125,11 +154,18 @@ enum WorkspacePresentation {
   }
 
   static func title(_ session: WorkspaceSnapshot.Session) -> String {
-    if let title = session.title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      return title
-    }
-    if let agent = session.shellAgent { return AgentAppearance.name(agent.kind) }
-    return session.agentKind == "shell" ? "终端" : "新会话"
+    title(
+      session.title, agent: session.displayedAgent,
+      createdAt: session.shellAgent == nil ? session.createdAt : nil)
+  }
+
+  static func title(_ title: String?, agent: String, createdAt: Date?) -> String {
+    if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return title }
+    let name = AgentAppearance.name(agent)
+    guard agent != "shell", let createdAt else { return name }
+    let clock = Calendar.current.dateComponents([.hour, .minute], from: createdAt)
+    guard let hour = clock.hour, let minute = clock.minute else { return name }
+    return name + String(format: " · %02d:%02d", hour, minute)
   }
 
   static func relativeTime(since date: Date, now: Date) -> String {
@@ -149,24 +185,24 @@ enum WorkspacePresentation {
 
     func message(line: String?) -> String {
       switch self {
-      case .log: line ?? "日志出现错误"
-      case .waitingStdin: "疑似在等 stdin：管道没关，45 秒没有输出"
-      case .noFinalOutput: "结束但没有最终输出"
+      case .log: line ?? summaryReason
+      case .waitingStdin: "管道未关闭，45 秒无输出，可能在等输入"
+      case .noFinalOutput: summaryReason
       }
     }
 
     var shortReason: String {
       switch self {
       case .log: "日志告警"
-      case .waitingStdin: "疑似等 stdin"
+      case .waitingStdin: "可能在等输入"
       case .noFinalOutput: "无最终输出"
       }
     }
 
     var summaryReason: String {
       switch self {
-      case .log: "日志出现错误关键字"
-      case .waitingStdin: "疑似在等 stdin"
+      case .log: "日志含告警关键词"
+      case .waitingStdin: "可能在等待标准输入"
       case .noFinalOutput: "结束但没有最终输出"
       }
     }
@@ -314,6 +350,7 @@ struct WorkspaceSidebarContent: Equatable {
     let title: String
     let agent: String
     let status: WorkspaceSessionStatus
+    let closeTitle: String?
     let unread: Bool
     let model: String?
     let lastActive: Date
@@ -322,7 +359,9 @@ struct WorkspaceSidebarContent: Equatable {
     let isDefault: Bool
     var inShell = false
 
-    var runningSubcalls: Int { subcalls.filter(\.isRunning).count + extraRunningSubcalls }
+    var runningSubcalls: Int {
+      WorkspacePresentation.runningSubcalls(subcalls, extra: extraRunningSubcalls)
+    }
     var endedSubcalls: Int { subcalls.count + extraRunningSubcalls - runningSubcalls }
     var warning: WorkspacePresentation.SubcallWarning? {
       subcalls.compactMap(WorkspacePresentation.subcallWarning).max()
@@ -372,6 +411,8 @@ struct WorkspaceSidebarContent: Equatable {
 
   let activity: Activity
   let groups: [Group]
+  let visibleSessions: [UUID]
+  let duplicatePositions: [UUID: Int]
   var runningSubcalls: Int { groups.reduce(0) { $0 + $1.runningSubcalls } }
   let selected: UUID?
   let runningCount: Int
@@ -399,7 +440,7 @@ struct WorkspaceSidebarContent: Equatable {
         sessions: (rows[project.id] ?? []).map { session in
           let status = WorkspaceSessionStatus(session.displayedStatus)
           let calls = snapshot?.subcallsBySession[session.id] ?? []
-          if WorkspacePresentation.isLive(session), !session.displaced {
+          if WorkspacePresentation.canVisitActivity(session) {
             if status.needsInput { waiting.append(session.id) }
             if status.running || session.extraRunningSubcalls > 0
               || calls.contains(where: \.isRunning)
@@ -413,7 +454,9 @@ struct WorkspaceSidebarContent: Equatable {
           return Row(
             id: session.id, title: WorkspacePresentation.title(session),
             agent: session.displayedAgent,
-            status: status, unread: session.unread,
+            status: status,
+            closeTitle: WorkspacePresentation.closeAction(for: session, calls: calls)?.title,
+            unread: session.unread,
             model: session.usage.observedModel ?? (session.shellAgent == nil ? session.model : nil),
             lastActive: session.lastActiveAt,
             subcalls: calls,
@@ -425,10 +468,40 @@ struct WorkspaceSidebarContent: Equatable {
     }
     activity = Activity(
       waiting: waiting, working: working, completed: completed, selected: selected)
+
+    // Only identical titles within a project need a hint. Its position is
+    // the one used by the window's shortcuts, never part of the saved name.
+    var visible: [UUID] = []
+    var repeated: [UUID: Int] = [:]
+    for group in groups where !group.collapsed {
+      let counts = Dictionary(group.sessions.map { ($0.title, 1) }, uniquingKeysWith: +)
+      for row in group.sessions {
+        visible.append(row.id)
+        if counts[row.title, default: 0] > 1 { repeated[row.id] = visible.count }
+      }
+    }
+    visibleSessions = visible
+    duplicatePositions = repeated
   }
 
-  var visibleSessions: [UUID] {
-    groups.filter { !$0.collapsed }.flatMap { $0.sessions.map(\.id) }
+  func closeContext(for id: UUID) -> String {
+    if let number = duplicatePositions[id] { return "第 \(number) 个会话" }
+    for group in groups where group.collapsed {
+      if let index = group.sessions.firstIndex(where: { $0.id == id }) {
+        return "「\(group.name)」中的第 \(index + 1) 个会话"
+      }
+    }
+    return ""
+  }
+
+  func positionHint(for id: UUID) -> (label: String, help: String)? {
+    guard let number = duplicatePositions[id] else { return nil }
+    let position = "第 \(number) 个可见会话"
+    guard WorkspacePresentation.numberedSession(number, in: visibleSessions) == id else {
+      return ("#\(number)", position)
+    }
+    let key = "⌘\(number)"
+    return (key, "\(position)，按 \(key) 切换")
   }
 
   var hasVisibleRunningSubcalls: Bool {

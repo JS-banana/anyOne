@@ -241,7 +241,7 @@ struct LaunchPicker: View {
             .font(.system(size: 12, weight: .medium))
             .help(path)
             .accessibilityLabel(path)
-          Text(state.fromSubcall ? "不带入任务或回复" : "选择仅用于本次会话")
+          Text(state.fromSubcall ? "仅沿用目录，不带入任务" : "仅本次生效，不改预设")
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
         }

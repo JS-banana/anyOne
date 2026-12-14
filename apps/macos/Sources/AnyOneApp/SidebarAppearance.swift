@@ -13,6 +13,12 @@ enum SidebarAppearance {
   static let highlight = Color(red: 0.43, green: 0.86, blue: 0.87)
   private static let accents: [UInt32] = [0x9bdcc5, 0x88c8fa, 0xe9aecf, 0xbca7fb, 0xf2bd92]
 
+  // AppKit's popover material can be much lighter than the workspace.
+  @MainActor static func setListBackground(_ view: NSView) {
+    view.wantsLayer = true
+    view.layer?.backgroundColor = NSColor(srgbRed: 0.15, green: 0.16, blue: 0.20, alpha: 1).cgColor
+  }
+
   static func color(_ rgb: UInt32) -> Color {
     Color(
       red: Double((rgb >> 16) & 0xff) / 255,

@@ -171,6 +171,7 @@ final class WorkspaceSubcallDrawer: NSView {
   required init?(coder: NSCoder) { nil }
 
   func update(_ call: WorkspaceSnapshot.Subcall, now: Date, parentLabel: String? = nil) {
+    let changedProcessState = self.call.isRunning != call.isRunning
     self.call = call
     self.parentLabel = parentLabel
     // If attribution is revoked, clear the old payload without automatically
@@ -179,14 +180,14 @@ final class WorkspaceSubcallDrawer: NSView {
       let conflict = WorkspaceSubcallTimeline(
         id: call.id, subscription: old.subscription, status: .conflict)
       timeline = conflict
-      timelineView?.rootView = SubcallTimelineView(timeline: conflict, hasLog: !streams.isEmpty)
+      timelineView?.rootView = timelineContent(conflict)
     }
     pagePicker.isHidden = !call.hasTimeline && timeline == nil
     pagePicker.setLabel(call.agentKind == "agy" ? "本轮事件" : "时间线", forSegment: 0)
     pagePicker.toolTip = call.eventLog ? "已核对 agy 本轮输入和最终回复" : nil
     updateHeading()
     newSession.isEnabled = !call.cwd.isEmpty
-    newSession.toolTip = call.cwd.isEmpty ? "无法确认工作目录" : "选择预设，新会话不带入本次任务或回复"
+    newSession.toolTip = call.cwd.isEmpty ? "无法确认工作目录" : "只沿用工作目录，不带入本次任务、回复或上下文"
     newSession.setAccessibilityHelp(newSession.toolTip)
     cwd.stringValue = call.cwd
     cwd.toolTip = call.cwd
@@ -194,18 +195,23 @@ final class WorkspaceSubcallDrawer: NSView {
     refreshTime(now)
 
     let available = WorkspaceSubcallStream.allCases.filter { $0.path(in: call)?.isEmpty == false }
-    if available != streams {
+    let changedStreams = available != streams
+    if changedStreams {
       streams = available
       streamPicker.segmentCount = streams.count
       for (index, stream) in streams.enumerated() {
         streamPicker.setLabel(stream.label, forSegment: index)
       }
       streamPicker.selectedSegment = stream.flatMap { streams.firstIndex(of: $0) } ?? -1
-      if let timeline {
-        timelineView?.rootView = SubcallTimelineView(timeline: timeline, hasLog: !streams.isEmpty)
-      }
+    }
+    if let timeline, changedStreams || changedProcessState {
+      timelineView?.rootView = timelineContent(timeline)
     }
     streamPicker.isHidden = timeline != nil || streams.isEmpty
+  }
+
+  private func timelineContent(_ value: WorkspaceSubcallTimeline) -> SubcallTimelineView {
+    SubcallTimelineView(timeline: value, hasLog: !streams.isEmpty, processRunning: call.isRunning)
   }
 
   private func updateHeading() {
@@ -276,7 +282,7 @@ final class WorkspaceSubcallDrawer: NSView {
     timeline = waiting
     updateHeading()
     let view = NSHostingView(
-      rootView: SubcallTimelineView(timeline: waiting, hasLog: !streams.isEmpty))
+      rootView: timelineContent(waiting))
     view.sizingOptions = []
     view.translatesAutoresizingMaskIntoConstraints = false
     addSubview(view)
@@ -295,7 +301,7 @@ final class WorkspaceSubcallDrawer: NSView {
     }
     timeline = view
     updateHeading()
-    timelineView?.rootView = SubcallTimelineView(timeline: view, hasLog: !streams.isEmpty)
+    timelineView?.rootView = timelineContent(view)
   }
 
   override var acceptsFirstResponder: Bool { true }

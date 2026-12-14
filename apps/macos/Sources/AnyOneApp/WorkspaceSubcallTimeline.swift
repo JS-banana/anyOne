@@ -9,7 +9,7 @@ struct WorkspaceSubcallTimeline: Sendable, Equatable {
       switch self {
       case .waiting: "正在确认本轮记录…"
       case .reading: "本轮进展"
-      case .complete: "本轮记录已结束"
+      case .complete: "本轮已结束"
       case .incomplete: "本轮记录不完整"
       case .unavailable: "未找到可核实的本轮记录"
       case .conflict: "无法唯一确认这次调用"
@@ -115,12 +115,18 @@ extension WorkspaceSubcallTimeline {
 struct SubcallTimelineView: View {
   let timeline: WorkspaceSubcallTimeline
   let hasLog: Bool
+  let processRunning: Bool
+
+  var statusText: String {
+    if timeline.status == .complete && processRunning { return "本轮已结束，进程仍在运行" }
+    return timeline.status.label
+  }
 
   var body: some View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 0) {
         HStack {
-          Text(timeline.status.label)
+          Text(statusText).fixedSize(horizontal: false, vertical: true)
           Spacer()
           if let tokens = timeline.tokens {
             Text("\(tokens.formatted()) tokens").monospacedDigit()

@@ -12,10 +12,15 @@ extension MainWindow {
     }
   }
 
+  func closeAction(for session: WorkspaceSnapshot.Session) -> WorkspacePresentation.CloseAction? {
+    WorkspacePresentation.closeAction(
+      for: session, calls: snapshotValue?.subcallsBySession[session.id] ?? [])
+  }
+
   func closeSession(_ id: UUID) {
     guard let session = snapshotValue?.sessions.first(where: { $0.id == id }),
       let workspace, window.attachedSheet == nil,
-      WorkspacePresentation.canClose(session.lifecycle)
+      let action = closeAction(for: session)
     else { return }
     let close: () -> Void = { [weak self] in
       workspace.submit(.closeSession(id)) { [weak self] result in
@@ -24,22 +29,39 @@ extension MainWindow {
         }
       }
     }
-    if WorkspacePresentation.isLive(session) {
-      let alert = NSAlert()
-      alert.messageText = window.instance.title("关闭「\(WorkspacePresentation.title(session))」？")
-      alert.informativeText =
-        session.agentKind == "shell" ? "关闭后终端进程会结束。" : "关闭后 Agent 进程会结束。"
-      alert.alertStyle = .warning
-      let cancel = alert.addButton(withTitle: "取消")
-      cancel.keyEquivalent = "\r"
-      let confirm = alert.addButton(withTitle: "关闭")
-      confirm.hasDestructiveAction = true
+    switch action {
+    case .archive:
+      close()
+    case .confirm(let running):
+      let alert = Self.closeAlert(
+        for: session, instance: window.instance, running: running, context: closeContext(for: id))
       alert.beginSheetModal(for: window) { response in
         if response == .alertSecondButtonReturn { close() }
       }
-    } else {
-      close()
     }
+  }
+
+  static func closeAlert(
+    for session: WorkspaceSnapshot.Session, instance: WorkspaceInstance, running: Int,
+    context: String = ""
+  ) -> NSAlert {
+    let alert = NSAlert()
+    alert.messageText = instance.title("关闭\(context)「\(WorkspacePresentation.title(session))」？")
+    let terminal = session.agentKind == "shell"
+    let effect: String
+    if WorkspacePresentation.isLive(session) {
+      let name = AgentAppearance.name(session.agentKind)
+      let root = terminal ? "终端和其中的任务将结束。" : "\(name) 进程将结束。"
+      effect = running > 0 ? "\(root)\n\(running) 个子调用可能一并中断。" : root
+    } else {
+      effect = "仍有 \(running) 个子调用在运行，关闭后可能中断。"
+    }
+    let next = terminal ? "重开时在原目录启动新终端。" : "会话将移入历史（⌘Y）。"
+    alert.informativeText = "\(effect)\n\(next)"
+    alert.alertStyle = .warning
+    alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+    alert.addButton(withTitle: "结束并关闭").hasDestructiveAction = true
+    return alert
   }
 
   func renameSession(_ id: UUID) {

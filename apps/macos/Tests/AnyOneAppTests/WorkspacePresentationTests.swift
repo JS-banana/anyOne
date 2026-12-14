@@ -134,11 +134,104 @@ struct WorkspacePresentationTests {
         == text)
   }
 
+  @Test func repeatsUseOnlyTheCurrentVisibleSessionOrder() {
+    let other = session(project: 2, kind: "shell")
+    let label = session(kind: "shell", title: "构建")
+    let same = (1...8).map { _ in session(kind: "shell") }
+    let snapshot = WorkspaceSnapshot(
+      projects: [2, 1].map { .init(id: $0, name: "项目 \($0)", root: "/tmp") },
+      profiles: [], sessions: same + [label, other], runningCount: 0, preventSleep: false,
+      focused: nil, appActive: false, environmentRefresh: nil)
+    let all = WorkspaceSidebarContent(snapshot: snapshot)
+    #expect(all.visibleSessions == [other.id] + same.map(\.id) + [label.id])
+    #expect(all.positionHint(for: other.id) == nil)
+    #expect(all.positionHint(for: label.id) == nil)
+    #expect(all.positionHint(for: same[0].id)?.label == "⌘2")
+    #expect(all.positionHint(for: same[7].id)?.label == "⌘9")
+    #expect(all.groups[1].sessions[0].title == "终端")
+    let hidden = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [2])
+    #expect(hidden.positionHint(for: same[0].id)?.label == "⌘1")
+    #expect(hidden.positionHint(for: same[7].id)?.label == "⌘8")
+    #expect(hidden.positionHint(for: other.id) == nil)
+    #expect(WorkspaceSidebarContent(snapshot: snapshot, collapsed: [1]).duplicatePositions.isEmpty)
+  }
+
+  @MainActor @Test func aRepeatedNameBeyondNineGetsNoInventedShortcut() throws {
+    _ = NSApplication.shared
+    let list = (1...10).map { _ in session(kind: "shell", title: "构建") }
+    let snapshot = WorkspaceSnapshot(
+      projects: [.init(id: 1, name: "项目", root: "/tmp")], profiles: [], sessions: list,
+      runningCount: 0, preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil)
+    let main = MainWindow(size: NSSize(width: 720, height: 440))
+    defer { main.window.close() }
+    main.updateWorkspace(snapshot)
+    let item = list[9]
+    let context = main.closeContext(for: item.id)
+    #expect(context == "第 10 个会话")
+    let hint = try #require(WorkspaceSidebarContent(snapshot: snapshot).positionHint(for: item.id))
+    #expect(hint.label == "#10" && !hint.help.contains("⌘"))
+    let alert = MainWindow.closeAlert(
+      for: item, instance: .isolated(824), running: 0, context: context)
+    #expect(alert.messageText == "测试实例 824 · 关闭第 10 个会话「构建」？")
+    #expect(alert.buttons.first?.keyEquivalent == "\r")
+    #expect(item.title == "构建")
+    main.showSnapshot(snapshot, selected: item.id, collapsed: [1], now: Date(), preview: nil)
+    #expect(main.visibleSessionIDs.isEmpty && main.selection == item.id)
+    let collapsed = MainWindow.closeAlert(
+      for: item, instance: .isolated(824), running: 0, context: main.closeContext(for: item.id))
+    #expect(collapsed.messageText == "测试实例 824 · 关闭「项目」中的第 10 个会话「构建」？")
+  }
+
   @Test func absentTitlesUseAgentAndTerminalDefaults() {
-    #expect(WorkspacePresentation.title(session()) == "新会话")
+    let untitled = session()
+    #expect(WorkspacePresentation.title(untitled).hasPrefix("Claude · "))
+    #expect(WorkspacePresentation.title(session(kind: "codex")).hasPrefix("Codex · "))
     #expect(WorkspacePresentation.title(session(kind: "shell", title: "")) == "终端")
-    #expect(WorkspacePresentation.title(session(title: "   ")) == "新会话")
+    #expect(
+      WorkspacePresentation.title(session(title: "   ")) == WorkspacePresentation.title(untitled))
     #expect(WorkspacePresentation.title(session(title: "项目的会话")) == "项目的会话")
+  }
+
+  @MainActor @Test func closingExplainsTheProcessAndKeepsCancelAsDefault() {
+    _ = NSApplication.shared
+    for kind in ["shell", "claude"] {
+      let live = session(kind: kind, title: "检查输入", lifecycle: AnyoneRunning.rawValue)
+      #expect(WorkspacePresentation.closeAction(for: live, calls: []) == .confirm(running: 0))
+      let alert = MainWindow.closeAlert(for: live, instance: .isolated(12345), running: 0)
+      #expect(alert.messageText == "测试实例 12345 · 关闭「检查输入」？")
+      #expect(alert.informativeText.contains(kind == "shell" ? "新终端" : "Claude 进程"))
+      #expect(alert.buttons.map(\.title) == ["取消", "结束并关闭"])
+      #expect(alert.buttons.first?.keyEquivalent == "\r")
+      #expect(alert.buttons.last?.hasDestructiveAction == true)
+    }
+    var ended = session(lifecycle: AnyoneError.rawValue, exitCode: 1)
+    #expect(WorkspacePresentation.closeAction(for: ended, calls: []) == .archive)
+    ended.extraRunningSubcalls = 2
+    #expect(WorkspacePresentation.closeAction(for: ended, calls: []) == .confirm(running: 2))
+    #expect(WorkspacePresentation.banner(for: ended)?.closeAction == .confirm(running: 2))
+    let dormant = session(lifecycle: AnyoneDormant.rawValue)
+    #expect(WorkspacePresentation.closeAction(for: dormant, calls: []) == .archive)
+    var closing = session(lifecycle: AnyoneClosing.rawValue)
+    closing.extraRunningSubcalls = 1
+    #expect(WorkspacePresentation.closeAction(for: closing, calls: []) == nil)
+  }
+
+  @MainActor @Test func closeWindowOnlyTargetsAnIndependentClosableWindow() {
+    _ = NSApplication.shared
+    let main = MainWindow(size: NSSize(width: 720, height: 440))
+    let panel = NSPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 250, height: 160),
+      styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    panel.isReleasedWhenClosed = false
+    defer {
+      panel.close()
+      main.window.close()
+    }
+    #expect(main.auxiliaryCloseTarget(nil) == nil)
+    #expect(main.auxiliaryCloseTarget(main.window) == nil)
+    #expect(main.auxiliaryCloseTarget(panel) === panel)
+    panel.styleMask.remove(.closable)
+    #expect(main.auxiliaryCloseTarget(panel) == nil)
   }
 
   @Test func closeConfirmationProtectsLiveAndStartingProcesses() {
@@ -148,7 +241,6 @@ struct WorkspacePresentationTests {
     #expect(!WorkspacePresentation.isLive(session(lifecycle: AnyoneError.rawValue, exitCode: 1)))
     #expect(!WorkspacePresentation.isLive(session(lifecycle: AnyoneExited.rawValue)))
     #expect(!WorkspacePresentation.isLive(session(lifecycle: AnyoneDormant.rawValue)))
-    #expect(!WorkspacePresentation.canClose(AnyoneClosing.rawValue))
   }
 
   @Test func bannersRetainExitDetailsAndReportUnavailableSessions() {
@@ -158,7 +250,9 @@ struct WorkspacePresentationTests {
     let dormant = session(lifecycle: AnyoneDormant.rawValue)
     let displaced = session(lifecycle: AnyoneReady.rawValue, displaced: true)
     let error = WorkspaceError(status: AnyoneDaemonIncompatible.rawValue)
-    #expect(WorkspacePresentation.banner(for: exited) == .init(text: "已退出 · 退出码 7", canClose: true))
+    #expect(
+      WorkspacePresentation.banner(for: exited) == .init(text: "已退出 · 退出码 7", closeAction: .archive)
+    )
     #expect(WorkspacePresentation.banner(for: signalled)?.text == "已退出 · 信号 15")
     #expect(WorkspacePresentation.banner(for: failure)?.text == "未找到 CLI")
     #expect(WorkspacePresentation.banner(for: dormant)?.text == "守护进程重启过，这个会话需要恢复")
@@ -176,7 +270,7 @@ struct WorkspacePresentationTests {
     let error = WorkspaceError(status: AnyoneWorkspaceNotFound.rawValue)
     #expect(
       WorkspacePresentation.banner(for: exited, failure: error, notice: .detached)
-        == .init(text: "已退出 · 退出码 7 · 无法回看：\(error.message)", canClose: true))
+        == .init(text: "已退出 · 退出码 7 · 无法回看：\(error.message)", closeAction: .archive))
   }
 
   @Test func terminalLifecycleSupersedesAStaleDetachedNotice() {
@@ -186,7 +280,7 @@ struct WorkspacePresentationTests {
     #expect(WorkspacePresentation.banner(for: displaced)?.text == TerminalNotice.detached.rawValue)
     #expect(
       WorkspacePresentation.banner(for: exited, notice: .detached)
-        == .init(text: "已退出 · 退出码 7", canClose: true))
+        == .init(text: "已退出 · 退出码 7", closeAction: .archive))
     #expect(
       WorkspacePresentation.banner(for: dormant, notice: .detached)
         == .init(text: "守护进程重启过，这个会话需要恢复", canRecover: true))
@@ -224,6 +318,7 @@ struct WorkspacePresentationTests {
     #expect(WorkspaceShortcut.action(key: "/", modifiers: .command) == .shortcuts)
     #expect(WorkspaceShortcut.action(key: "/", modifiers: [.control, .command]) == nil)
     #expect(WorkspaceShortcut.guide.keyLabel == "⌘/")
+    #expect(WorkspaceShortcut.sessionMenu.first { $0.action == .activity }?.keyLabel == "⇧⌘J")
     #expect(WorkspaceShortcut.viewMenu.map(\.keyLabel) == ["⌘+ / ⌘=", "⌘-", "⌘0"])
     let all =
       WorkspaceShortcut.projectMenu + WorkspaceShortcut.sessionMenu + WorkspaceShortcut.viewMenu + [
@@ -237,6 +332,9 @@ struct WorkspacePresentationTests {
   }
 
   @Test func appShortcutsPreserveTerminalControlChords() {
+    #expect(WorkspaceShortcut.action(key: "J", modifiers: [.command, .shift]) == .activity)
+    #expect(WorkspaceShortcut.action(key: "j", modifiers: .control) == nil)
+    #expect(WorkspaceShortcut.action(key: "j", modifiers: .command) == nil)
     #expect(WorkspaceShortcut.action(key: "t", modifiers: .command) == .newTerminal)
     #expect(WorkspaceShortcut.action(key: "T", modifiers: [.command, .shift]) == .reopenLatest)
     #expect(WorkspaceShortcut.action(key: "t", modifiers: .control) == nil)
@@ -299,7 +397,8 @@ struct WorkspacePresentationTests {
     let first = session(project: 1, lifecycle: AnyoneWaitingPermission.rawValue)
     let second = session(project: 2, lifecycle: AnyoneWaitingQuestion.rawValue)
     let displaced = session(project: 1, lifecycle: AnyoneWaitingAuth.rawValue, displaced: true)
-    let sleeping = session(project: 2, lifecycle: AnyoneDormant.rawValue)
+    var sleeping = session(project: 2, lifecycle: AnyoneDormant.rawValue)
+    sleeping.extraRunningSubcalls = 1
     let snapshot = WorkspaceSnapshot(
       projects: [1, 2].map { .init(id: $0, name: "项目 \($0)", root: "/tmp") },
       profiles: [], sessions: [working, displaced, first, sleeping, second], runningCount: 1,

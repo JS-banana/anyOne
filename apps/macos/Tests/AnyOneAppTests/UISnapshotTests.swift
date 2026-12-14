@@ -43,13 +43,14 @@ struct UISnapshotTests {
       "workspace-telemetry-expired.png", "workspace-telemetry-terminal.png",
       "workspace-telemetry-narrow.png", "workspace-telemetry-long.png", "workspace-isolated.png",
       "workspace-isolated-settings.png", "workspace-isolated-confirmation.png",
+      "workspace-isolated-close.png",
       "workspace-isolated-directory.png", "workspace-settings.png", "workspace-settings-error.png",
       "workspace-settings-long.png", "workspace-launch.png", "workspace-launch-claude.png",
       "workspace-launch-agy.png",
       "workspace-sidebar-narrow.png", "workspace-sidebar-wide.png",
       "workspace-sidebar-collapsed.png", "workspace-sidebar-overflow.png",
       "workspace-sidebar-contrast.png", "workspace-sidebar-deep.png",
-      "workspace-sidebar-deep-narrow.png",
+      "workspace-sidebar-deep-narrow.png", "workspace-sidebar-repeated.png",
     ] {
       let url = temporary.appending(path: name)
       let data = try Data(contentsOf: url)
@@ -94,7 +95,7 @@ struct UISnapshotTests {
         case "workspace-telemetry-narrow.png": 900
         case "workspace-telemetry-long.png", "workspace-isolated.png": 720
         case "workspace-sidebar-narrow.png", "workspace-sidebar-collapsed.png",
-          "workspace-sidebar-deep-narrow.png":
+          "workspace-sidebar-deep-narrow.png", "workspace-sidebar-repeated.png":
           240
         case "workspace-sidebar-wide.png", "workspace-sidebar-deep.png": 420
         case "workspace-sidebar-overflow.png", "workspace-sidebar-contrast.png": 300

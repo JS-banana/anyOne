@@ -836,23 +836,19 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private func updateSessionBanner() {
     let session = selectedSession
-    let banner =
-      if let failure = terminal?.workspaceFailure {
-        WorkspacePresentation.Banner(
-          text: failure, canClose: session.map(WorkspacePresentation.isExited) == true)
-      } else {
-        WorkspacePresentation.banner(
-          for: session,
-          failure: workspace?.daemonIncompatible == true
-            && focusFailure?.status == AnyoneDaemonIncompatible.rawValue ? nil : focusFailure,
-          notice: terminal?.sessionNotice)
-      }
+    let banner = WorkspacePresentation.banner(
+      for: session, calls: session.flatMap { snapshotValue?.subcallsBySession[$0.id] } ?? [],
+      workspaceFailure: terminal?.workspaceFailure,
+      failure: workspace?.daemonIncompatible == true
+        && focusFailure?.status == AnyoneDaemonIncompatible.rawValue ? nil : focusFailure,
+      notice: terminal?.sessionNotice)
     if workspace?.daemonIncompatible == true {
       let message = "守护进程版本不兼容。结束旧会话或重启机器后重试。"
       terminalPane.show(
         WorkspacePresentation.Banner(
           text: banner.map { "\($0.text) · \(message)" } ?? message,
-          canClose: banner?.canClose ?? false, canRecover: banner?.canRecover ?? false))
+          closeAction: banner?.closeAction, canRecover: banner?.canRecover ?? false,
+          recoveryConfirmation: banner?.recoveryConfirmation ?? false))
     } else {
       terminalPane.show(banner)
     }
@@ -942,10 +938,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
     return snapshotPNG()
   }
 
+  func closeContext(for id: UUID) -> String {
+    sidebarState.content.closeContext(for: id)
+  }
+
+  var nextActivity: UUID? {
+    terminal?.hasMarkedText() == true ? nil : sidebarState.content.activity.next
+  }
+
   func jumpToActivity() {
-    guard let target = sidebarState.content.activity.next,
+    guard let target = nextActivity,
       let session = snapshotValue?.sessions.first(where: { $0.id == target }),
-      WorkspacePresentation.isLive(session), !session.displaced
+      WorkspacePresentation.canVisitActivity(session)
     else { return }
     revealProject(session.projectID)
     if selection == target { sidebarState.revealSelection() }
@@ -1222,8 +1226,6 @@ extension MainWindow {
     let state = WorkspaceHistoryState(now: now)
     state.receive(rows)
     let view = WorkspaceHistoryContent(state: state)
-    view.wantsLayer = true
-    view.layer?.backgroundColor = NSColor(srgbRed: 0.15, green: 0.16, blue: 0.20, alpha: 1).cgColor
     view.layer?.borderWidth = 1
     view.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
     view.layer?.cornerRadius = 10
@@ -1247,9 +1249,7 @@ extension MainWindow {
     else { return nil }
     let state = WorkspaceChangesState(project: project, name: name)
     state.receive(list, finished: true)
-    let view = NSHostingView(rootView: WorkspaceChangesView(state: state))
-    view.wantsLayer = true
-    view.layer?.backgroundColor = NSColor(srgbRed: 0.15, green: 0.16, blue: 0.20, alpha: 1).cgColor
+    let view = WorkspaceChangesHostingView(state: state)
     view.layer?.borderWidth = 1
     view.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
     view.layer?.cornerRadius = 10

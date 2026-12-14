@@ -222,7 +222,7 @@ struct WorkspaceSidebar: View {
                 .contentShape(Rectangle())
               }
               .buttonStyle(SidebarRowStyle(radius: 10))
-              .help("定位下一个会话，优先显示等待输入的会话")
+              .help("前往活动会话（⇧⌘J），优先处理等待输入的会话")
               .accessibilityLabel(activity.label)
               .accessibilityHint("按会话顺序切换，优先显示等待输入的会话")
             }
@@ -572,6 +572,7 @@ struct WorkspaceSidebar: View {
 
   private func sessionRow(_ row: WorkspaceSidebarContent.Row) -> some View {
     let selected = state.content.selected == row.id
+    let hint = state.content.positionHint(for: row.id)
     let relativeTime = WorkspacePresentation.relativeTime(since: row.lastActive, now: state.now)
     return Button {
       selectSession(row.id)
@@ -611,6 +612,14 @@ struct WorkspaceSidebar: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .help(model)
+            }
+            if let hint {
+              Spacer(minLength: 0)
+              Text(verbatim: hint.label)
+                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .monospacedDigit()
+                .fixedSize()
+                .help(hint.help)
             }
           }
           .font(.system(size: 10))
@@ -657,14 +666,16 @@ struct WorkspaceSidebar: View {
       [
         AgentAppearance.name(row.agent), row.status.text, row.unread ? "未读" : nil, row.model,
         row.inShell ? "终端内运行" : nil, row.isDefault ? "默认预设" : nil,
-        relativeTime,
+        relativeTime, hint?.help,
       ]
       .compactMap { $0 }.joined(separator: "，")
     )
     .accessibilityAddTraits(selected ? .isSelected : [])
     .contextMenu {
       Button("改名") { renameSession(row.id) }
-      Button("关闭") { closeSession(row.id) }
+      Divider()
+      Button(row.closeTitle ?? "关闭中") { closeSession(row.id) }
+        .disabled(row.closeTitle == nil)
     }
     .background {
       WorkspaceControlAnchor { view in
