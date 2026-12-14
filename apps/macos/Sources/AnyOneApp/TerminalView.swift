@@ -71,10 +71,14 @@ final class TerminalView: NSView {
   var queuedMousePresses: [UInt32: QueuedMousePress] = [:]
   var inputFocused = false
   var inputSession: TerminalInputSession?
+  private var retainedAgentOutput = false
   var acceptsWrites: Bool {
-    !disconnected && !stopped && !failed && (workspace == nil || inputSession != nil)
+    !retainedAgentOutput && !disconnected && !stopped && !failed
+      && (workspace == nil || inputSession != nil)
   }
-  var hasUsableWorkspaceBinding: Bool { inputSession != nil && acceptsWrites }
+  var hasUsableWorkspaceBinding: Bool {
+    inputSession != nil && !disconnected && !stopped && !failed
+  }
   private let pasteQueue = DispatchQueue(
     label: "anyone.paste", qos: .utility, autoreleaseFrequency: .workItem)
   private var pendingInput = 0
@@ -423,10 +427,20 @@ final class TerminalView: NSView {
       if let shown { workspace.submit(.setVisible(shown, true)) }
       workspaceVisible = shown
     }
-    guard coreID != boundCoreID else { return }
+    let retained = session.map { $0.agentKind != "shell" && $0.finishedRunUS > 0 } ?? false
+    guard coreID != boundCoreID else {
+      if retainedAgentOutput != retained {
+        retainedAgentOutput = retained
+        if retained { resetInputState() }
+        // Restore the primary grid once. Scrolling and selection stay local.
+        wake(force: true)
+      }
+      return
+    }
     frameCover?.isHidden = false
     releaseTerminalFocus(reportBlur: inputFocused)
     stopInput()
+    retainedAgentOutput = retained
     cursor = nil
     let displaced = session?.displaced == true
     disconnected = displaced || (coreID == nil && sessionNotice == .disconnected)
@@ -515,7 +529,8 @@ final class TerminalView: NSView {
     let submittedSurface = self.surface
     worker.draw(
       surface: surface ?? { source.acquire() }, focused: inputFocused,
-      blinkPhase: phase % 2 == 0, suppressCursor: hasMarkedText(), force: force
+      blinkPhase: phase % 2 == 0, suppressCursor: retainedAgentOutput || hasMarkedText(),
+      force: force
     ) {
       [weak self] result in
       guard let self else {

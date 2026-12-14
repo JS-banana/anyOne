@@ -569,6 +569,14 @@ typedef struct {
   int64_t created_at;
   int64_t last_active_at;
   /**
+   * Dispatch time in Unix microseconds. Zero unless the process ended.
+   */
+  int64_t finished_run_us;
+  /**
+   * Presentation only. Never a lifecycle or readiness signal.
+   */
+  bool exit_screen_empty;
+  /**
    * Running calls beyond the eight retained entries for this session.
    */
   size_t extra_running_subcalls;
@@ -874,6 +882,14 @@ typedef struct {
    */
   uint64_t notification_subcall_id;
 } AnyoneWorkspaceEvent;
+
+typedef struct {
+  AnyoneUuid uuid;
+  /**
+   * Identity from the last exit snapshot, in Unix microseconds.
+   */
+  int64_t started_us;
+} AnyoneFinishedRun;
 
 typedef struct {
   AnyoneText version;
@@ -1333,6 +1349,20 @@ AnyoneStatus anyone_workspace_set_visible(const AnyoneWorkspace *ws,
  */
 AnyoneStatus anyone_workspace_close_session(const AnyoneWorkspace *ws,
                                             AnyoneUuid uuid,
+                                            uint64_t *request);
+
+/**
+ * Archive the confirmed, finished runs in a single project. With reopen,
+ * accept only one direct agent and reply after it is dormant again.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, an initialized array of count runs, and
+ * writable request output. The array is copied during this call.
+ */
+AnyoneStatus anyone_workspace_finish_exited(const AnyoneWorkspace *ws,
+                                            const AnyoneFinishedRun *runs,
+                                            size_t count,
+                                            bool reopen,
                                             uint64_t *request);
 
 /**

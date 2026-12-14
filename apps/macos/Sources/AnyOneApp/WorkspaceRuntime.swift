@@ -276,6 +276,11 @@ final class WorkspaceHandle: @unchecked Sendable {
         anyone_workspace_restart_daemon(raw, generation, aliveSessions, &request)
       case .setVisible(let id, let visible):
         anyone_workspace_set_visible(raw, uuid(id), visible, &request)
+      case .finishExited(let runs, let reopen):
+        runs.map { AnyoneFinishedRun(uuid: uuid($0.id), started_us: $0.startedUS) }
+          .withUnsafeBufferPointer {
+            anyone_workspace_finish_exited(raw, $0.baseAddress, $0.count, reopen, &request)
+          }
       case .closeSession(let id): anyone_workspace_close_session(raw, uuid(id), &request)
       case .renameSession(let id, let title):
         withTerminalText(title) { anyone_workspace_rename_session(raw, uuid(id), $0, &request) }
@@ -325,6 +330,7 @@ final class WorkspaceRuntime {
     case confirmRecovery(UUID)
     case restartDaemon(generation: UInt64, aliveSessions: Int)
     case setVisible(UUID, Bool)
+    case finishExited([WorkspaceSnapshot.FinishedRun], reopen: Bool)
     case closeSession(UUID)
     case renameSession(UUID, String)
     case setAppActive(Bool)

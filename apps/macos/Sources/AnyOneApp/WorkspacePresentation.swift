@@ -353,6 +353,8 @@ struct WorkspaceSidebarContent: Equatable {
     let git: WorkspaceGitSummary
     let sessions: [Row]
 
+    var finishedRuns: [WorkspaceSnapshot.FinishedRun] { sessions.compactMap(\.archivableRun) }
+
     var runningSubcalls: Int { sessions.reduce(0) { $0 + $1.runningSubcalls } }
 
     var alerts: [String] {
@@ -379,6 +381,8 @@ struct WorkspaceSidebarContent: Equatable {
     let extraRunningSubcalls: Int
     let isDefault: Bool
     var inShell = false
+    var hasExited = false
+    var archivableRun: WorkspaceSnapshot.FinishedRun?
 
     var runningSubcalls: Int {
       WorkspacePresentation.runningSubcalls(subcalls, extra: extraRunningSubcalls)
@@ -467,11 +471,12 @@ struct WorkspaceSidebarContent: Equatable {
               completed.append(session.id)
             }
           }
+          let close = WorkspacePresentation.closeAction(for: session, calls: calls)
           return Row(
             id: session.id, title: WorkspacePresentation.title(session),
             agent: session.displayedAgent,
             status: status,
-            closeTitle: WorkspacePresentation.closeAction(for: session, calls: calls)?.title,
+            closeTitle: close?.title,
             unread: session.unread,
             model: session.modelSummary,
             lastActive: session.lastActiveAt,
@@ -479,7 +484,8 @@ struct WorkspaceSidebarContent: Equatable {
             extraRunningSubcalls: session.extraRunningSubcalls,
             isDefault: session.shellAgent == nil
               && session.profileID.map(defaults.contains) == true,
-            inShell: session.shellAgent != nil)
+            inShell: session.shellAgent != nil, hasExited: session.finishedRunUS > 0,
+            archivableRun: close == .archive ? session.finishedRun : nil)
         })
     }
     activity = Activity(

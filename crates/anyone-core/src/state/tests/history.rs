@@ -465,3 +465,155 @@ fn reopening_checks_an_adopted_fingerprint_before_an_unavailable_cwd() {
     let saved = row(&f.home, uuid);
     assert_eq!((saved.pid, saved.started), (Some(pid), Some(started)));
 }
+
+#[test]
+fn continue_exited_waits_for_release_and_only_focus_resumes_the_same_conversation() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    // A real PTY and daemon with a small, fully isolated executable fixture.
+    script(
+        &f.bin.join("claude"),
+        r#"
+        if [ "$1" = "--resume" ]; then
+            printf '%s' "$2" > "$HOME/resumed"
+            printf 'continued'
+            exit 6
+        fi
+        dir="$HOME/.claude/projects/$(printf '%s' "$PWD" | /usr/bin/sed 's/[^a-zA-Z0-9]/-/g')"
+        /bin/mkdir -p "$dir"
+        printf '{}\n' > "$dir/$ANYONE_SESSION_ID.jsonl"
+        printf '\033[?1049hworking'
+        exit 0
+    "#,
+    );
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let id = client.launch(&f.project, project, 1);
+    let (first, ..) =
+        client.snapshot(|s| session(s, id).is_some_and(|s| s.last_exit_code == Some(0)));
+    let ended = session(&first, id).unwrap();
+    assert!(ended.exit_screen_empty);
+    let run = ended.finished_run.unwrap();
+    assert!(run > 0 && run / 1000 <= ended.last_active_at);
+    let request = client
+        .workspace
+        .finish_exited(vec![(id, run)], true)
+        .unwrap();
+    assert_eq!(client.result(request).unwrap(), Outcome::Session(id));
+    assert!(remote_list(&f.home).iter().all(|s| s.uuid != id));
+    assert_eq!(row(&f.home, id).state, "Dormant");
+    assert!(!f.home.join("resumed").exists());
+    let focus = client.workspace.focus(id).unwrap();
+    assert_eq!(client.result(focus).unwrap(), Outcome::Done);
+    let (second, ..) =
+        client.snapshot(|s| session(s, id).is_some_and(|s| s.last_exit_code == Some(6)));
+    let continued = session(&second, id).unwrap();
+    assert_eq!(
+        fs::read_to_string(f.home.join("resumed")).unwrap(),
+        model::uuid_text(&id)
+    );
+    assert_ne!(continued.finished_run, Some(run));
+    assert!(!continued.exit_screen_empty);
+    assert!(
+        client
+            .workspace
+            .runtime()
+            .screen_text(continued.core_id.unwrap())
+            .unwrap()
+            .contains("continued")
+    );
+    let stale = client
+        .workspace
+        .finish_exited(vec![(id, run)], false)
+        .unwrap();
+    assert!(matches!(client.result(stale), Err(Error::Invalid)));
+    assert!(!row(&f.home, id).closing);
+}
+
+#[test]
+fn batch_archive_requires_a_matching_project_and_only_observed_finished_runs() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut store = store::Store::open_at(&f.home).unwrap().0;
+    let p = add_project(&mut store, &f.project, "Atlas");
+    let other = add_project(&mut store, &f.home, "Other");
+    let first = exited(&mut store, p, &f.project, 1);
+    let shell = exited(&mut store, p, &f.project, 5);
+    let second = exited(&mut store, other, &f.home, 2);
+    drop(store);
+    let mut client = f.open();
+    client.snapshot(|s| s.daemon_alive_sessions_valid);
+    let live = client.launch(&f.project, p, 2);
+    for (targets, reopen) in [
+        (vec![], false),
+        (vec![(first, 1), (live, 1)], false),
+        (vec![(first, 1), (second, 1)], false),
+        (vec![(first, 1), (first, 1)], false),
+        (vec![(first, 1), (shell, 1)], true),
+        (vec![(shell, 1)], true),
+        (vec![(first, 2)], true),
+    ] {
+        let request = client.workspace.finish_exited(targets, reopen).unwrap();
+        assert!(matches!(client.result(request), Err(Error::Invalid)));
+        assert!(!row(&f.home, first).closing);
+    }
+    let request = client
+        .workspace
+        .finish_exited(vec![(first, 1), (shell, 1)], false)
+        .unwrap();
+    assert_eq!(client.result(request).unwrap(), Outcome::Done);
+    assert_eq!(history(&mut client, Some(p), "").len(), 2);
+    assert!(row(&f.home, live).pid.is_some());
+    assert!(!row(&f.home, second).closing);
+    let request = client
+        .workspace
+        .finish_exited(vec![(second, 1)], true)
+        .unwrap();
+    assert_eq!(client.result(request).unwrap(), Outcome::Session(second));
+    assert_eq!(row(&f.home, second).state, "Dormant");
+}
+
+#[test]
+fn final_frame_uses_process_exit_not_program_error_or_the_current_viewport() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    script(
+        &f.bin.join("codex"),
+        r#"
+        printf 'primary result\033[?1049h\033]7501;state=error:app=codex\007'
+        IFS= read -r done
+        kill -TERM "$$"
+    "#,
+    );
+    f.warm();
+    let mut client = f.open();
+    let p = client.project(&f.project);
+    let id = client.launch(&f.project, p, 2);
+    let (running, ..) = client.snapshot(|s| {
+        session(s, id).is_some_and(|s| s.lifecycle == Lifecycle::Error && s.pid.is_some())
+    });
+    let current = session(&running, id).unwrap();
+    assert_eq!(current.finished_run, None);
+    let stale = client.workspace.finish_exited(vec![(id, 1)], true).unwrap();
+    assert!(matches!(client.result(stale), Err(Error::Invalid)));
+    client
+        .workspace
+        .runtime()
+        .write(current.core_id.unwrap(), b"\n")
+        .unwrap();
+    let (ended, ..) = client
+        .snapshot(|s| session(s, id).is_some_and(|s| s.last_exit_signal == Some(libc::SIGTERM)));
+    let last = session(&ended, id).unwrap();
+    assert!(last.finished_run.is_some());
+    assert!(!last.exit_screen_empty);
+    assert!(
+        client
+            .workspace
+            .runtime()
+            .screen_text(last.core_id.unwrap())
+            .unwrap()
+            .contains("primary result")
+    );
+}

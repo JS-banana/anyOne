@@ -52,6 +52,27 @@ fn feeds_and_reads_a_cell() {
 }
 
 #[test]
+fn exit_presentation_uses_the_primary_grid_and_preserves_scrollback() {
+    let mut t = Terminal::new(12, 3).unwrap();
+    assert!(t.exit_screen_empty());
+    t.write(b"    \x1b[41m \x1b[0m\x1b[?1049hworking");
+    assert!(t.alternate_screen());
+    assert!(t.exit_screen_empty());
+    assert!(!t.alternate_screen());
+    t.write("结果".as_bytes());
+    t.write(b"\x1b[?1049hworking\x1b[?10");
+    assert!(!t.exit_screen_empty());
+    assert!(t.screen_text().unwrap().contains("结果"));
+    t.write(b"\r\n\r\n\r\n\x1b[2J");
+    assert!(t.history_rows() > 0);
+    assert!(!t.exit_screen_empty());
+    t.write(b"\x1b[3J\x1b[2J");
+    assert!(t.exit_screen_empty());
+    t.write(b"\x1b[3;12HX");
+    assert!(!t.exit_screen_empty());
+}
+
+#[test]
 fn fixtures_match_recording_under_random_and_single_byte_chunks() {
     let expected: BTreeMap<String, Expected> =
         serde_json::from_str(include_str!("../../tests/fixtures/expect.json")).unwrap();

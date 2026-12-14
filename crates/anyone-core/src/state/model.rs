@@ -42,6 +42,8 @@ pub(super) struct Session {
     pub uuid_released: bool,
     pub close_ticket: Option<u64>,
     pub archive_retry_at: Option<Instant>,
+    pub reopen_request: Option<CommandId>,
+    pub exit_screen_empty: bool,
     pub visible: bool,
     pub displaced: bool,
     pub queued_launch: bool,
@@ -67,6 +69,8 @@ impl Session {
             uuid_released: false,
             close_ticket: None,
             archive_retry_at: None,
+            reopen_request: None,
+            exit_screen_empty: false,
             visible: false,
             displaced: false,
             queued_launch: false,
@@ -100,6 +104,27 @@ impl Session {
             return Lifecycle::Closing;
         }
         Lifecycle::from_row(&self.row)
+    }
+
+    /// A session UUID can be reused by recovery. Bind an exit action to
+    /// the dispatch the user actually saw, never to a later process.
+    pub(super) fn finished_run(&self) -> Option<i64> {
+        let row = &self.row;
+        if !self.ended()
+            || row.closing
+            || row.pid.is_some()
+            || row.spawn_uncertain
+            || (row.last_error.is_some()
+                && row.last_exit_code.is_none()
+                && row.last_exit_signal.is_none())
+        {
+            return None;
+        }
+        Some(
+            row.dispatched_at
+                .unwrap_or_else(|| row.created_at.saturating_mul(1000))
+                .max(1),
+        )
     }
 
     pub(super) fn ended(&self) -> bool {
@@ -513,6 +538,21 @@ impl State {
                 self.warn(error);
             }
             if let Some(exit) = summary.exit {
+                // Only the ordered exit summary follows the final PTY bytes.
+                // A List result alone may precede attachment and replay.
+                let s = &mut self.sessions[index];
+                if !s.row.closing && s.row.agent_kind != "shell" {
+                    s.exit_screen_empty = self.runtime.exit_screen_empty(id).unwrap_or(false);
+                    if s.ended() && s.visible && !s.exit_screen_empty {
+                        // List may have published this exit before replay. With
+                        // no status change, the restored grid still needs a draw.
+                        (self.events)(Event::Io {
+                            id,
+                            event: IoEvent::Dirty,
+                        });
+                    }
+                    self.push.pending = true;
+                }
                 self.exited(index, exit)?;
             }
             if summary.replay_baseline || summary.exit.is_some() {

@@ -32,6 +32,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
   private(set) var terminal: TerminalView?
   private let terminalPane = WorkspaceTerminalPane()
+  var agentEnd: AgentEnd? { terminalPane.agentEnd }
+  var pendingContinuations = Set<WorkspaceSnapshot.FinishedRun>()
   private(set) var subcallDrawer: WorkspaceSubcallDrawer?
   private var changesPopover: WorkspaceChangesPopover?
   private var launchPopover: LaunchPopover?
@@ -138,6 +140,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     split.addSplitViewItem(NSSplitViewItem(viewController: controller))
     terminalPane.setCloseAction(target: self, action: #selector(closeSelectedSession(_:)))
     terminalPane.setRecoverAction(target: self, action: #selector(recoverSelectedSession(_:)))
+    terminalPane.onEndAction = { [weak self] run, action in
+      self?.performEndAction(action, for: run)
+    }
     terminalPane.install(welcome)
     if let terminal {
       terminalPane.install(terminal)
@@ -213,6 +218,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.dropProject = { [weak self] url in self?.addDroppedProject(url) }
     sidebarHost.rootView.newSession = { [weak self] id in self?.projectPlus(id) }
     sidebarHost.rootView.newTerminal = { [weak self] id in self?.newTerminal(in: id) }
+    sidebarHost.rootView.archiveFinished = { [weak self] group in self?.archiveFinished(group) }
     sidebarHost.rootView.removeProject = { [weak self] id in self?.removeProject(id) }
     sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
     sidebarHost.rootView.jumpToActivity = { [weak self] in self?.jumpToActivity() }
@@ -256,7 +262,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
         return true
       }
       if let history = self?.historyPopover { return history.handle(event) }
-      return self?.changesPopover?.state.handle(event) == true
+      if let changes = self?.changesPopover { return changes.state.handle(event) }
+      return self?.handleEndReturn(event) == true
     }
     sidebarState.onSubcallTick = { [weak self] now in self?.subcallDrawer?.refreshTime(now) }
     NotificationCenter.default.addObserver(
@@ -269,6 +276,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
       }
     }
     update(WelcomeState())
+  }
+
+  private func handleEndReturn(_ event: NSEvent) -> Bool {
+    guard event.keyCode == 36 || event.keyCode == 76, !event.isARepeat,
+      event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+      let end = agentEnd, end.canResume, window.isKeyWindow, window.attachedSheet == nil,
+      shortcutGuide == nil, quotaPopover == nil, subcallDrawer == nil,
+      terminal?.hasMarkedText() != true, terminal?.confirmingPaste != true,
+      window.firstResponder === terminal || window.firstResponder === window
+    else { return false }
+    performEndAction(.resume, for: end.run)
+    return true
   }
 
   var workingDirectory: String? { titleContent.directory }
@@ -790,7 +809,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
         history.state.search(history.state.filter)
       }
     }
-    if let terminal, !terminal.failed { window.makeFirstResponder(terminal) }
+    if let terminal, !terminal.failed {
+      window.makeFirstResponder(terminal.isHidden ? window : terminal)
+    }
   }
 
   func revealProject(_ id: Int64) {
@@ -809,23 +830,35 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func updateWorkspacePresentation() {
-    let session = selectedSession
     updateTitle()
     updateWelcome()
-    let hideTerminal = session == nil
-    if let terminal, terminal.isHidden != hideTerminal { terminal.isHidden = hideTerminal }
     updateSessionBanner()
     updateSidebar()
   }
 
   private func updateSessionBanner() {
     let session = selectedSession
-    let banner = WorkspacePresentation.banner(
-      for: session, calls: session.flatMap { snapshotValue?.subcallsBySession[$0.id] } ?? [],
-      workspaceFailure: terminal?.workspaceFailure,
-      failure: workspace?.daemonIncompatible == true
-        && focusFailure?.status == AnyoneDaemonIncompatible.rawValue ? nil : focusFailure,
-      notice: terminal?.sessionNotice)
+    let calls = session.flatMap { snapshotValue?.subcallsBySession[$0.id] } ?? []
+    let end = session.flatMap { AgentEnd($0, calls: calls) }
+    let hideTerminal = session == nil || end?.showsPage == true
+    if let terminal, terminal.isHidden != hideTerminal {
+      if hideTerminal, window.firstResponder === terminal { window.makeFirstResponder(window) }
+      terminal.isHidden = hideTerminal
+    }
+    terminalPane.showEnd(end)
+    let failure =
+      workspace?.daemonIncompatible == true
+        && focusFailure?.status == AnyoneDaemonIncompatible.rawValue ? nil : focusFailure
+    let banner: WorkspacePresentation.Banner?
+    if end != nil {
+      // The card or output header already owns the exit status and actions.
+      let issue = terminal?.workspaceFailure ?? failure.map { "无法回看：\($0.message)" }
+      banner = issue.map { .init(text: $0) }
+    } else {
+      banner = WorkspacePresentation.banner(
+        for: session, calls: calls, workspaceFailure: terminal?.workspaceFailure,
+        failure: failure, notice: terminal?.sessionNotice)
+    }
     if workspace?.daemonIncompatible == true {
       let message = "守护进程版本不兼容。结束旧会话或重启机器后重试。"
       terminalPane.show(

@@ -176,6 +176,15 @@ impl State {
             self.cancel_recovery();
         }
         self.push.pending = true;
+        if let Some(request) = removed.reopen_request {
+            // Reuse history's transaction and recovery safeguards. Only a
+            // subsequent, still-current foreground selection may start the CLI.
+            let result = self
+                .reopen_session(Some(removed.uuid))
+                .map(Outcome::Session);
+            self.push_snapshot();
+            self.complete(request, result);
+        }
         Ok(())
     }
 }

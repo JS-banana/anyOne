@@ -807,6 +807,20 @@ fn workspace_abi_snapshots_commands_and_borrowed_terminal() {
             AnyoneInvalidArgument
         );
         assert_eq!(request, 0);
+        for count in [0, 1, usize::MAX] {
+            request = u64::MAX;
+            assert_eq!(
+                anyone_workspace_finish_exited(
+                    client.ws,
+                    std::ptr::null(),
+                    count,
+                    false,
+                    &mut request
+                ),
+                AnyoneInvalidArgument
+            );
+            assert_eq!(request, 0);
+        }
         let (outcome, project, _) = client.command(|ws, out| {
             anyone_workspace_add_project(ws, AnyoneText::borrowed(project.to_str().unwrap()), out)
         });
@@ -1396,6 +1410,8 @@ fn workspace_session_exposes_observed_usage_during_callback() {
             core_id: None,
             pid: None,
             pid_started_at: None,
+            finished_run: None,
+            exit_screen_empty: false,
             last_exit_code: None,
             last_exit_signal: None,
             last_error: None,

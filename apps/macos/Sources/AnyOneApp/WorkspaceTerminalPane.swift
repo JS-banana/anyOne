@@ -1,8 +1,13 @@
 import AppKit
+import SwiftUI
 
 @MainActor
 final class WorkspaceTerminalPane: NSView {
   private let content = TerminalContent()
+  private let stack = NSStackView()
+  private var endHost: NSHostingView<AgentEndView>?
+  var onEndAction: ((WorkspaceSnapshot.FinishedRun, AgentEnd.Action) -> Void)?
+  var agentEnd: AgentEnd? { endHost?.rootView.end }
   private let message = NSTextField(wrappingLabelWithString: "")
   private let close = NSButton(title: "", target: nil, action: nil)
   private let recover = NSButton(title: "恢复", target: nil, action: nil)
@@ -36,7 +41,8 @@ final class WorkspaceTerminalPane: NSView {
     for view in [icon, message, close, recover] { banner.addArrangedSubview(view) }
     banner.isHidden = true
 
-    let stack = NSStackView(views: [banner, content])
+    stack.addArrangedSubview(banner)
+    stack.addArrangedSubview(content)
     stack.orientation = .vertical
     stack.alignment = .leading
     stack.spacing = 0
@@ -56,8 +62,8 @@ final class WorkspaceTerminalPane: NSView {
 
   func install(_ view: NSView) {
     view.translatesAutoresizingMaskIntoConstraints = false
-    if let drawer = content.drawer {
-      content.addSubview(view, positioned: .below, relativeTo: drawer)
+    if let cover = (agentEnd?.showsPage == true ? endHost : nil) ?? content.drawer {
+      content.addSubview(view, positioned: .below, relativeTo: cover)
     } else {
       content.addSubview(view)
     }
@@ -71,6 +77,39 @@ final class WorkspaceTerminalPane: NSView {
       view.topAnchor.constraint(equalTo: content.topAnchor),
       view.bottomAnchor.constraint(equalTo: content.bottomAnchor),
     ])
+  }
+
+  func showEnd(_ end: AgentEnd?) {
+    guard agentEnd != end else { return }
+    if let host = endHost {
+      if host.superview === stack { stack.removeArrangedSubview(host) }
+      host.removeFromSuperview()
+      endHost = nil
+    }
+    guard let end else { return }
+    let host = NSHostingView(
+      rootView: AgentEndView(end: end) { [weak self] action in
+        self?.onEndAction?(end.run, action)
+      })
+    endHost = host
+    host.translatesAutoresizingMaskIntoConstraints = false
+    if end.showsPage {
+      host.sizingOptions = []
+      content.addSubview(
+        host, positioned: content.drawer == nil ? .above : .below, relativeTo: content.drawer)
+      NSLayoutConstraint.activate([
+        host.topAnchor.constraint(equalTo: content.topAnchor),
+        host.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+        host.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+        host.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+      ])
+    } else {
+      host.sizingOptions = [.intrinsicContentSize]
+      stack.insertArrangedSubview(host, at: 1)
+      host.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+      host.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      host.setContentHuggingPriority(.required, for: .vertical)
+    }
   }
 
   func showDrawer(_ drawer: WorkspaceSubcallDrawer?) {

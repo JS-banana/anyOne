@@ -1260,6 +1260,75 @@ fn ready_workspace(daemon: &Embedded, count: usize, events: Arc<Events>) -> Stat
 }
 
 #[test]
+fn finished_actions_recheck_live_calls_and_keep_pending_reopen_in_its_project() {
+    let daemon = Embedded::new();
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let captured = errors.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| {
+            if let Event::Command { request, result } = event {
+                captured.lock().unwrap().push((request, result));
+            }
+        }),
+    );
+    state.inventory.known = true;
+    let session = &mut state.sessions[0];
+    let owner = session.uuid;
+    let project = session.row.project_id;
+    session.row.state = "Exited".into();
+    session.row.last_exit_code = Some(0);
+    let runs = vec![(owner, session.finished_run().unwrap())];
+    let process = Fingerprint {
+        pid: -1,
+        started_at: 1,
+    };
+    state.subcalls.calls.push(Call::new(
+        1,
+        owner,
+        process,
+        Details {
+            agent: AgentKind::Pi,
+            model: None,
+            effort: None,
+            cwd: None,
+            output: None,
+        },
+        Tracking::new(0, None, Vec::new()),
+        Instant::now(),
+    ));
+    state.command(1, Action::FinishExited(runs.clone(), true));
+    state.subcalls.calls.clear();
+    state.subcalls.extra.insert(
+        process,
+        Extra {
+            session: owner,
+            tracking: Tracking::new(0, None, Vec::new()),
+        },
+    );
+    state.command(2, Action::FinishExited(runs.clone(), false));
+    assert!(!state.sessions[0].row.closing);
+    state.subcalls.extra.clear();
+    state.command(3, Action::FinishExited(runs, true));
+    assert_eq!(state.sessions[0].reopen_request, Some(3));
+    state.command(4, Action::RemoveProject(project));
+    assert!(matches!(
+        errors.lock().unwrap().as_slice(),
+        [
+            (1, Err(Error::Invalid)),
+            (2, Err(Error::Invalid)),
+            (4, Err(Error::ProjectInUse))
+        ]
+    ));
+    state.confirm_uuid_released(0);
+    state.try_archive_closed(0).unwrap();
+    assert!(
+        matches!(errors.lock().unwrap().last(), Some((3, Ok(Outcome::Session(id)))) if *id == owner)
+    );
+}
+
+#[test]
 fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
     let daemon = Embedded::new();
     let notices = Arc::new(Mutex::new(Vec::new()));

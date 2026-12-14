@@ -246,6 +246,39 @@ struct WorkspacePresentationTests {
     #expect(main.auxiliaryCloseTarget(panel) == nil)
   }
 
+  @Test @MainActor func exitPageRequiresAnObservedDirectAgentExit() throws {
+    let live = session(lifecycle: AnyoneError.rawValue, error: "请求失败")
+    let launchFailure = session(lifecycle: AnyoneExited.rawValue, error: "启动失败")
+    var shell = session(kind: "shell", lifecycle: AnyoneExited.rawValue, exitCode: 0)
+    shell.finishedRunUS = 1
+    shell.exitScreenEmpty = true
+    for value in [live, launchFailure, shell] {
+      #expect(AgentEnd(value, calls: []) == nil)
+    }
+    var ended = session(title: "重构 IO 线程", lifecycle: AnyoneError.rawValue, signal: 15)
+    ended.finishedRunUS = 99
+    ended.usage.observedModel = "opus"
+    let retained = try #require(AgentEnd(ended, calls: []))
+    #expect(!retained.showsPage && retained.canResume)
+    #expect(retained.reason == "信号 15" && retained.model == "opus")
+    ended.exitScreenEmpty = true
+    ended.extraRunningSubcalls = 1
+    let page = try #require(AgentEnd(ended, calls: []))
+    #expect(page.showsPage && !page.canResume)
+    #expect(page.close == .confirm(running: 1))
+    let snap = WorkspaceSnapshot(
+      projects: [.init(id: 1, name: "Atlas", root: "/tmp")], profiles: [],
+      sessions: [shell, live, ended, launchFailure, session(lifecycle: AnyoneDormant.rawValue)],
+      runningCount: 0, preventSleep: false, focused: nil, appActive: true, environmentRefresh: nil)
+    let group = try #require(WorkspaceSidebarContent(snapshot: snap, collapsed: [1]).groups.first)
+    #expect(group.finishedRuns.map(\.id) == [shell.id])
+    #expect(group.sessions.filter(\.hasExited).map(\.id) == [shell.id, ended.id])
+    let alert = MainWindow.archiveAlert("Atlas", count: 1, instance: .isolated(4567))
+    #expect(alert.messageText.contains("测试实例 4567") && alert.messageText.contains("1 个已结束"))
+    #expect(alert.buttons.first?.title == "取消" && alert.buttons.first?.keyEquivalent == "\r")
+    #expect(alert.informativeText.contains("没有运行中子调用"))
+  }
+
   @Test func closeConfirmationProtectsLiveAndStartingProcesses() {
     #expect(WorkspacePresentation.isLive(session(lifecycle: AnyoneRunning.rawValue)))
     #expect(WorkspacePresentation.isLive(session(lifecycle: AnyoneStarting.rawValue)))

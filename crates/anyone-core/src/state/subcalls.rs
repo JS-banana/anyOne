@@ -910,6 +910,13 @@ impl Observer {
             .collect()
     }
 
+    pub(super) fn has_running(&self, uuid: Uuid) -> bool {
+        self.calls
+            .iter()
+            .any(|call| call.session == uuid && call.ended.is_none())
+            || self.extra.values().any(|call| call.session == uuid)
+    }
+
     pub(super) fn overflow(&self) -> HashMap<Uuid, usize> {
         let mut counts = HashMap::new();
         for extra in self.extra.values() {

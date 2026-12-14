@@ -733,6 +733,10 @@ impl Runtime {
             .last_program_report
     }
 
+    pub(crate) fn exit_screen_empty(&self, id: u64) -> Result<bool, Error> {
+        Ok(self.screen(id)?.lock().unwrap().exit_screen_empty())
+    }
+
     pub fn screen_text(&self, id: u64) -> Result<String, Error> {
         self.screen(id)?
             .lock()

@@ -258,6 +258,13 @@ pub struct AnyoneProfileSnapshot {
 }
 
 #[repr(C)]
+pub struct AnyoneFinishedRun {
+    pub uuid: AnyoneUuid,
+    /// Identity from the last exit snapshot, in Unix microseconds.
+    pub started_us: i64,
+}
+
+#[repr(C)]
 pub struct AnyoneWorkspaceSession {
     pub uuid: AnyoneUuid,
     pub project_id: i64,
@@ -282,6 +289,10 @@ pub struct AnyoneWorkspaceSession {
     /// Unix epoch milliseconds.
     pub created_at: i64,
     pub last_active_at: i64,
+    /// Dispatch time in Unix microseconds. Zero unless the process ended.
+    pub finished_run_us: i64,
+    /// Presentation only. Never a lifecycle or readiness signal.
+    pub exit_screen_empty: bool,
     /// Running calls beyond the eight retained entries for this session.
     pub extra_running_subcalls: usize,
     /// Model reported by the main transcript. Empty when unknown.
@@ -994,6 +1005,40 @@ pub unsafe extern "C" fn anyone_workspace_close_session(
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle and request output for this call.
     unsafe { workspace::submit(ws, request, |ws| ws.close_session(uuid.into())) }
+}
+
+/// Archive the confirmed, finished runs in a single project. With reopen,
+/// accept only one direct agent and reply after it is dormant again.
+///
+/// # Safety
+/// Pass a live workspace or NULL, an initialized array of count runs, and
+/// writable request output. The array is copied during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_finish_exited(
+    ws: *const AnyoneWorkspace,
+    runs: *const AnyoneFinishedRun,
+    count: usize,
+    reopen: bool,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: the caller lends the handle, array and output for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            if count == 0
+                || (reopen && count != 1)
+                || runs.is_null()
+                || !runs.is_aligned()
+                || count > isize::MAX as usize / std::mem::size_of::<AnyoneFinishedRun>()
+            {
+                return Err(state::Error::Invalid);
+            }
+            let runs = std::slice::from_raw_parts(runs, count)
+                .iter()
+                .map(|run| (run.uuid.into(), run.started_us))
+                .collect();
+            ws.finish_exited(runs, reopen)
+        })
+    }
 }
 
 /// Queues a manual session title update.

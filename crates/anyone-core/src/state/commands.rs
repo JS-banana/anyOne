@@ -51,6 +51,7 @@ pub(super) enum Action {
     ConfirmRecovery(Uuid),
     SetVisible(Uuid, bool),
     CloseSession(Uuid),
+    FinishExited(Vec<(Uuid, i64)>, bool),
     RenameSession(Uuid, String),
     SetAppActive(bool, Instant),
     SetSubcallAlerts(bool),
@@ -69,6 +70,7 @@ impl Action {
                 | Self::ConfirmRecovery(..)
                 | Self::RestartDaemon { .. }
                 | Self::CloseSession(..)
+                | Self::FinishExited(..)
                 | Self::ReopenSession(..)
         )
     }
@@ -237,6 +239,10 @@ impl Workspace {
         self.submit(Action::CloseSession(uuid))
     }
 
+    pub fn finish_exited(&self, runs: Vec<(Uuid, i64)>, reopen: bool) -> Result<CommandId, Error> {
+        self.submit(Action::FinishExited(runs, reopen))
+    }
+
     pub fn rename_session(&self, uuid: Uuid, title: String) -> Result<CommandId, Error> {
         self.submit(Action::RenameSession(uuid, title))
     }
@@ -309,6 +315,16 @@ impl State {
             } => {
                 if let Err(error) = self.start_daemon_restart(request, generation, alive_sessions) {
                     self.complete(request, Err(error));
+                }
+                return;
+            }
+            Action::FinishExited(runs, reopen) => {
+                let result = self.finish_exited(request, &runs, reopen);
+                self.push_snapshot();
+                match result {
+                    Ok(None) => (), // The release and transcript barriers are still pending.
+                    Ok(Some(outcome)) => self.complete(request, Ok(outcome)),
+                    Err(error) => self.complete(request, Err(error)),
                 }
                 return;
             }
@@ -483,6 +499,7 @@ impl State {
             | Action::RestartDaemon { .. }
             | Action::Focus(..)
             | Action::ConfirmRecovery(..)
+            | Action::FinishExited(..)
             | Action::SetWindowVisible(..)
             | Action::SetSystemMetrics(..)
             | Action::FollowSubcall(..)
@@ -528,7 +545,7 @@ impl State {
         if self
             .sessions
             .iter()
-            .any(|s| s.row.project_id == id && !s.ended())
+            .any(|s| s.row.project_id == id && (!s.ended() || s.reopen_request.is_some()))
         {
             return Err(Error::ProjectInUse);
         }
@@ -904,6 +921,7 @@ impl State {
             s.title_scan = agents::TitleScan::default();
             s.row.reset_vendor_on_spawn = false;
         }
+        s.exit_screen_empty = false;
         s.row.state = state.as_str().into();
         s.row.last_active_at = time;
         s.row.pid = Some(pid_unsigned);
@@ -921,6 +939,45 @@ impl State {
         }
         self.push.pending = true;
         Ok(())
+    }
+
+    // Validate every confirmed run before closing any. Never apply an old
+    // sheet to a new process or interrupt a child on behalf of a bulk action.
+    fn finish_exited(
+        &mut self,
+        request: CommandId,
+        runs: &[(Uuid, i64)],
+        reopen: bool,
+    ) -> Result<Option<Outcome>, Error> {
+        let [(first, _), ..] = runs else {
+            return Err(Error::Invalid);
+        };
+        let project = self.sessions[self.index(*first)?].row.project_id;
+        let mut seen = HashSet::new();
+        for &(uuid, run) in runs {
+            let session = &self.sessions[self.index(uuid)?];
+            if !seen.insert(uuid)
+                || session.row.project_id != project
+                || session.finished_run() != Some(run)
+                || session.displaced
+                || self.subcalls.has_running(uuid)
+                || (reopen && (runs.len() != 1 || session.row.agent_kind == "shell"))
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        for &(uuid, _) in runs {
+            self.close_session(uuid)?;
+        }
+        if !reopen {
+            return Ok(Some(Outcome::Done));
+        }
+        if let Ok(index) = self.index(*first) {
+            self.sessions[index].reopen_request = Some(request);
+            return Ok(None);
+        }
+        self.reopen_session(Some(*first))
+            .map(|id| Some(Outcome::Session(id)))
     }
 
     fn close_session(&mut self, uuid: Uuid) -> Result<(), Error> {

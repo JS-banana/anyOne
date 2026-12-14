@@ -300,6 +300,8 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 displaced: s.displaced,
                 created_at: s.created_at,
                 last_active_at: s.last_active_at,
+                finished_run_us: s.finished_run.unwrap_or(0),
+                exit_screen_empty: s.exit_screen_empty,
                 extra_running_subcalls: s.extra_running_subcalls,
                 observed_model: optional(s.observed_model.as_deref()),
                 tokens_input: s.tokens_input,

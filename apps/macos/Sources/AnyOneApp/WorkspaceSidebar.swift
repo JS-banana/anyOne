@@ -129,6 +129,7 @@ struct WorkspaceSidebar: View {
   var newSession: (Int64) -> Void = { _ in }
   var newTerminal: (Int64) -> Void = { _ in }
   var removeProject: (Int64) -> Void = { _ in }
+  var archiveFinished: (WorkspaceSidebarContent.Group) -> Void = { _ in }
   var selectSession: (UUID) -> Void = { _ in }
   var jumpToActivity: () -> Void = {}
   var showCompanion: () -> Void = {}
@@ -401,6 +402,9 @@ struct WorkspaceSidebar: View {
         .padding(.leading, 5)
         .padding(.trailing, 3)
         .contextMenu {
+          Button("将已结束的会话移入历史…") { archiveFinished(group) }
+            .disabled(group.finishedRuns.isEmpty)
+          Divider()
           Button("移除项目") { removeProject(group.id) }
         }
 
@@ -556,6 +560,7 @@ struct WorkspaceSidebar: View {
           .foregroundStyle(.secondary)
         }
       }
+      .opacity(row.hasExited ? (contrast == .increased ? 0.82 : 0.65) : 1)
       .padding(.leading, 6)
       .padding(.trailing, 9)
       .frame(height: SidebarAppearance.sessionHeight - 4)

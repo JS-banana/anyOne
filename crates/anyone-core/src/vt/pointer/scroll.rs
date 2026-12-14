@@ -62,6 +62,11 @@ impl Terminal {
             && matches!(self.selection(), Ok(None))
     }
 
+    pub(crate) fn viewport_covers_screen(&self) -> bool {
+        let bar = self.scrollbar();
+        bar.len > 0 && bar.offset == 0 && bar.total == bar.len
+    }
+
     #[cfg(test)]
     pub(crate) fn history_rows(&self) -> u64 {
         let bar = self.scrollbar();

@@ -31,7 +31,11 @@ extension MainWindow {
     }
     switch action {
     case .archive:
-      close()
+      if let run = session.finishedRun {
+        archive([run])
+      } else {
+        close()
+      }
     case .confirm(let running):
       let alert = Self.closeAlert(
         for: session, instance: window.instance, running: running, context: closeContext(for: id))
@@ -39,6 +43,65 @@ extension MainWindow {
         if response == .alertSecondButtonReturn { close() }
       }
     }
+  }
+
+  func performEndAction(_ action: AgentEnd.Action, for run: WorkspaceSnapshot.FinishedRun) {
+    guard let session = selectedSession, session.finishedRun == run,
+      let end = agentEnd, end.run == run, let workspace,
+      window.isVisible, window.attachedSheet == nil, !pendingContinuations.contains(run)
+    else { return }
+    switch action {
+    case .terminal: newTerminal(in: session.projectID)
+    case .archive: closeSession(run.id)
+    case .resume:
+      guard end.canResume else { return }
+      pendingContinuations.insert(run)
+      let revision = advanceSelectionRevision()
+      workspace.submit(.finishExited([run], reopen: true)) { [weak self] result in
+        guard let self else { return }
+        self.pendingContinuations.remove(run)
+        guard self.window.isVisible, self.selectionRevision == revision else { return }
+        switch result {
+        case .success(.session(let id)) where id == run.id:
+          self.revealProject(session.projectID)
+          self.selectSession(id)
+        case .failure(let error):
+          self.showCommandError("无法继续对话", Self.finishedError(error))
+        default: break
+        }
+      }
+    }
+  }
+
+  func archiveFinished(_ group: WorkspaceSidebarContent.Group) {
+    let runs = group.finishedRuns
+    guard !runs.isEmpty, workspace != nil, window.attachedSheet == nil else { return }
+    let alert = Self.archiveAlert(group.name, count: runs.count, instance: window.instance)
+    alert.beginSheetModal(for: window) { [weak self] response in
+      if response == .alertSecondButtonReturn { self?.archive(runs) }
+    }
+  }
+
+  static func archiveAlert(_ project: String, count: Int, instance: WorkspaceInstance) -> NSAlert {
+    let alert = NSAlert()
+    alert.messageText = instance.title("将「\(project)」中 \(count) 个已结束的会话移入历史？")
+    alert.informativeText = "只移动已退出且没有运行中子调用的会话。按 ⌘Y 可以重新打开。"
+    alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+    alert.addButton(withTitle: "移入历史")
+    return alert
+  }
+
+  private func archive(_ runs: [WorkspaceSnapshot.FinishedRun]) {
+    workspace?.submit(.finishExited(runs, reopen: false)) { [weak self] result in
+      if case .failure(let error) = result {
+        self?.showCommandError("无法移入历史", Self.finishedError(error))
+      }
+    }
+  }
+
+  private static func finishedError(_ error: WorkspaceError) -> String {
+    error.status == AnyoneInvalidArgument.rawValue
+      ? "会话或子调用状态已变化，请重新确认。" : error.message
   }
 
   static func closeAlert(

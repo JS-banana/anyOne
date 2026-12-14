@@ -198,6 +198,7 @@ struct UISnapshot: Sendable {
     main.updateSystemMetrics(Self.exampleSystem)
     let history = Self.exampleHistory(at: now)
     guard let historyPNG = main.snapshotHistoryPNG(history, now: now) else { throw Failure.window }
+    let endings = try endPNGs(at: now, terminal: telemetryTerminal)
     let sidebars = try sidebarPNGs(at: now)
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let quotas = try quotaPNG(at: now)
@@ -274,7 +275,7 @@ struct UISnapshot: Sendable {
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
         try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
-        for (suffix, png) in telemetry + sidebars {
+        for (suffix, png) in telemetry + sidebars + endings {
           try png.write(to: output(withSuffix: suffix), options: .atomic)
         }
         return true
@@ -283,6 +284,41 @@ struct UISnapshot: Sendable {
       }
     }
     if !written { throw Failure.write }
+  }
+
+  @MainActor private func endPNGs(at now: Date, terminal: CGImage) throws -> [(String, Data)] {
+    var result: [(String, Data)] = []
+    for (suffix, empty, compact, signal) in [
+      ("ended", true, false, false), ("ended-narrow", true, true, true),
+      ("ended-output", false, false, true), ("ended-output-narrow", false, true, false),
+    ] {
+      let sample = Self.example(at: now, telemetry: true)
+      let id = UUID()
+      let session = WorkspaceSnapshot.Session(
+        id: id, projectID: 1, cwd: "/projects/one-rust", agentKind: "codex", profileID: 2,
+        model: "gpt-6.2-sol", effort: "high", optionAsAlt: AnyoneAltBoth.rawValue,
+        title: compact ? "检查多个工作目录之间切换后的中文输入焦点和历史记录" : "重构 IO 线程",
+        lifecycle: signal ? AnyoneError.rawValue : AnyoneExited.rawValue,
+        unread: false, coreID: nil, exitCode: signal ? nil : 0, exitSignal: signal ? 15 : nil,
+        lastError: signal ? "信号 15" : nil, visible: false, displaced: false,
+        createdAt: now.addingTimeInterval(-7200), lastActiveAt: now,
+        finishedRunUS: Int64((now.timeIntervalSince1970 - 2520) * 1_000_000),
+        exitScreenEmpty: empty, usage: .init(quotaAccountID: 2))
+      var rows = sample.sessions
+      rows[2] = session
+      let snapshot = WorkspaceSnapshot(
+        projects: sample.projects, profiles: sample.profiles, sessions: rows,
+        runningCount: sample.runningCount, preventSleep: sample.preventSleep,
+        focused: id, appActive: false, environmentRefresh: nil, quotas: sample.quotas)
+      let main = MainWindow(size: compact ? NSSize(width: 720, height: 440) : size)
+      main.showSnapshot(
+        snapshot, selected: id, collapsed: [3], now: now,
+        preview: empty ? nil : SnapshotTerminal(image: terminal))
+      if compact { main.setSidebarPreferences(.init(width: 420), persist: false) }
+      guard let png = main.snapshotPNG() else { throw Failure.window }
+      result.append((suffix, png))
+    }
+    return result
   }
 
   @MainActor private func sidebarPNGs(at now: Date) throws -> [(String, Data)] {
@@ -567,7 +603,9 @@ struct UISnapshot: Sendable {
         exitCode: exitCode, exitSignal: nil,
         lastError: recoveryConfirmation ? "无法确认上次启动的进程已经退出" : nil,
         recoveryConfirmation: recoveryConfirmation, visible: false, displaced: false,
-        createdAt: now.addingTimeInterval(-3 * 86_400), lastActiveAt: now.addingTimeInterval(-age))
+        createdAt: now.addingTimeInterval(-3 * 86_400), lastActiveAt: now.addingTimeInterval(-age),
+        finishedRunUS: exitCode == nil
+          ? 0 : Int64((now.timeIntervalSince1970 - age - 180) * 1_000_000))
     }
     var sessions = [
       session(0, "claude", nil, AnyoneStarting.rawValue, age: 4),
