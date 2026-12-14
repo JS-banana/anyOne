@@ -375,7 +375,7 @@ extern "C" fn render_hold(_: Handle, data: *mut c_void, held: bool) {
 
 extern "C" fn xtversion(_: Handle, data: *mut c_void) -> Text {
     callback(data, Text::EMPTY, |_| {
-        Text::borrowed(concat!("anyOne ", env!("CARGO_PKG_VERSION")).as_bytes())
+        Text::borrowed(concat!("anyOne ", env!("ANYONE_VERSION")).as_bytes())
     })
 }
 

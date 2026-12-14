@@ -1,6 +1,14 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=ANYONE_APP_VERSION");
+    let version =
+        env::var("ANYONE_APP_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").into());
+    assert!(
+        version.split('.').count() == 3 && version.split('.').all(|n| n.parse::<u32>().is_ok()),
+        "expected a numeric X.Y.Z app version"
+    );
+    println!("cargo:rustc-env=ANYONE_VERSION={version}");
     for key in [
         "GHOSTTY_VT_PREFIX",
         "ANYONE_DEPS_DIR",

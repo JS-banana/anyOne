@@ -82,6 +82,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private var mainWindow: MainWindow?
   private var terminal: TerminalView?
   private var workspace: WorkspaceRuntime?
+  private let updates = UpdateMenu()
   private var profileSettings: ProfileSettingsWindow?
   private var openingWorkspace: Task<Void, Never>?
   private var welcomeObserver: UUID?
@@ -459,7 +460,12 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       .applicationName: instance.title("anyOne")
     ]
     if let revision = Bundle.main.object(forInfoDictionaryKey: "AnyOneSourceRevision") as? String {
-      options[.version] = revision
+      #if ANYONE_DISTRIBUTION
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        options[.version] = [build, revision].compactMap { $0 }.joined(separator: " · ")
+      #else
+        options[.version] = revision
+      #endif
     }
     NSApp.orderFrontStandardAboutPanel(options: options)
   }
@@ -467,19 +473,21 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private func installMenu() {
     let menu = NSMenu()
     let appItem = NSMenuItem()
-    appItem.submenu = NSMenu(title: "anyOne")
+    let appMenu = NSMenu(title: "anyOne")
+    appItem.submenu = appMenu
     let about = NSMenuItem(title: "关于 anyOne", action: #selector(showAbout), keyEquivalent: "")
     about.target = self
-    appItem.submenu?.addItem(about)
-    appItem.submenu?.addItem(.separator())
+    appMenu.addItem(about)
     if workspace != nil {
+      updates.install(in: appMenu, instance: instance)
+      appMenu.addItem(.separator())
       let settings = NSMenuItem(
         title: "设置…", action: #selector(showProfileSettings), keyEquivalent: ",")
       settings.target = self
-      appItem.submenu?.addItem(settings)
-      appItem.submenu?.addItem(.separator())
+      appMenu.addItem(settings)
     }
-    appItem.submenu?.addItem(
+    appMenu.addItem(.separator())
+    appMenu.addItem(
       withTitle: "退出 anyOne", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     menu.addItem(appItem)
     if let mainWindow, workspace != nil {

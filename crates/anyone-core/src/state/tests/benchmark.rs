@@ -555,20 +555,26 @@ fn stream(duration: Duration, soak: Option<&Path>) -> bool {
         }
         print_latency("combined", &mut delays);
     } else if let Some(steady) = steady.filter(|_| minute > 10) {
-        let growth = 100.0 * (after.total_memory() as f64 / steady.total_memory() as f64 - 1.0);
-        println!(
-            "soak growth minute 10 -> {minute}: {:+.3}% ({})",
-            growth,
-            if growth < 5.0 {
-                "PASS < 5%"
-            } else {
-                "FAIL >= 5%"
-            }
-        );
+        return soak_within_budget(steady.total_memory(), after.total_memory(), minute);
     } else {
         println!("soak growth: need a sample after minute 10 to evaluate < 5%");
     }
     true
+}
+
+fn soak_within_budget(start: u64, end: u64, minute: u32) -> bool {
+    let pass = u128::from(end) * 100 < u128::from(start) * 105;
+    let growth = 100.0 * (end as f64 / start as f64 - 1.0);
+    let result = if pass { "PASS < 5%" } else { "FAIL >= 5%" };
+    println!("soak growth minute 10 -> {minute}: {growth:+.3}% ({result})");
+    pass
+}
+
+#[test]
+fn soak_fails_at_the_limit_even_if_the_workload_completed() {
+    assert!(soak_within_budget(10_000, 10_499, 240));
+    assert!(!soak_within_budget(10_000, 10_500, 240));
+    assert!(!soak_within_budget(29_672_384, 31_785_920, 240));
 }
 
 fn pair(line: &str) -> (&str, &str) {

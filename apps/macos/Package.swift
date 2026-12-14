@@ -2,7 +2,9 @@
 
 import PackageDescription
 
-let coreArchive = Context.packageDirectory + "/../../target/release/libanyone_core.a"
+let rustTarget =
+  Context.environment["ANYONE_RUST_TARGET"] ?? Context.packageDirectory + "/../../target"
+let coreArchive = rustTarget + "/release/libanyone_core.a"
 
 let package = Package(
   name: "anyOne",

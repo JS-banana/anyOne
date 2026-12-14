@@ -78,7 +78,7 @@ impl OwnedDetection {
 /// Statically borrowed UTF-8; do not free.
 #[unsafe(no_mangle)]
 pub extern "C" fn anyone_version() -> AnyoneText {
-    AnyoneText::borrowed(env!("CARGO_PKG_VERSION"))
+    AnyoneText::borrowed(env!("ANYONE_VERSION"))
 }
 
 /// Runs an in-memory VT round trip. The version string is statically borrowed.
@@ -148,7 +148,7 @@ mod tests {
             // SAFETY: anyone_selfcheck returns the pointer and byte length
             // of the static, immutable version string.
             unsafe { std::slice::from_raw_parts(result.version.ptr, result.version.len) },
-            env!("CARGO_PKG_VERSION").as_bytes()
+            env!("ANYONE_VERSION").as_bytes()
         );
     }
 

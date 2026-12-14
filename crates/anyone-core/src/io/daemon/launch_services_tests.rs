@@ -22,10 +22,10 @@ const DAEMON_ID: &str = "dev.anyone.app.daemon";
 const UUID: [u8; 36] = *b"8c9f7d03-dd42-499d-8f42-7c245c3e95e8";
 
 #[test]
-#[ignore = "requires the signed App bundle from scripts/bundle-app.sh"]
+#[ignore = "requires the signed App bundle from scripts/bundle-app.sh --check"]
 fn launch_services_lifecycle() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let app = root.canonicalize().unwrap().join("build/anyOne.app");
+    let app = root.canonicalize().unwrap().join("build/check/anyOne.app");
     let daemon_app = app.join("Contents/Helpers/anyoned.app");
     let binary = daemon_app.join("Contents/MacOS/anyoned");
     if let Some(home) = env::var_os(HOST_HOME) {
@@ -37,7 +37,7 @@ fn launch_services_lifecycle() {
         return;
     }
 
-    assert!(binary.is_file(), "run scripts/bundle-app.sh first");
+    assert!(binary.is_file(), "run scripts/bundle-app.sh --check first");
     let tap = tap_executable(&binary);
     assert_eq!(tap, app.join("Contents/Helpers/anyone"));
     assert!(replacement_version(&tap).is_ok());

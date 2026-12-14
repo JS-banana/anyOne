@@ -4,36 +4,83 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# A new push to a PR supersedes its running check; every commit on main is checked.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  ANYONE_DEPS_DIR: ${{ github.workspace }}/build/anyone-deps
+  RUST_TEST_THREADS: 2
+
 jobs:
   check:
     runs-on: xcode-27
-    # A normal run takes 3-5 minutes; a hung PTY test must not hold a runner for 6 hours.
-    timeout-minutes: 30
-    env:
-      ANYONE_DEPS_DIR: ${{ github.workspace }}/build/anyone-deps
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: ${{ env.ANYONE_DEPS_DIR }}
-          key: ${{ runner.os }}-${{ runner.arch }}-ghostty-vt-1.0.2
-      - run: xcodebuild -version
-      - name: Install Metal toolchain
-        run: |
-          if ! xcodebuild -showComponent metaltoolchain | grep -q 'Status: installed'; then
-            xcodebuild -downloadComponent metaltoolchain
-          fi
-          xcrun --find metal
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
       - run: scripts/check.sh
+      - name: Retain only package check results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-check-${{ github.run_attempt }}
+          path: build/check/report.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  draft:
+    if: >-
+      github.repository == 'JS-banana/anyOne' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: check
+    environment: mac-signing
+    runs-on: xcode-27
+    timeout-minutes: 30
+    concurrency: mac-release
+    permissions:
+      contents: write
+    env:
+      SPARKLE_PUBLIC_ED_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        name: Reserve a candidate version for the current main tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/github_release.py plan
+      - if: steps.plan.outputs.version != ''
+        uses: ./.github/actions/toolchain
+      - name: Build, verify and launch the candidate
+        if: steps.plan.outputs.version != ''
+        env:
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE_BUILD: ${{ steps.plan.outputs.build }}
+        run: |
+          scripts/fetch-ghostty-vt.sh
+          python3 -B scripts/release.py build
+      - name: Sign the tested ZIP and the stable appcast
+        if: steps.plan.outputs.version != ''
+        env:
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+          SPARKLE_PRIVATE_ED_KEY: ${{ secrets.SPARKLE_PRIVATE_ED_KEY }}
+        run: python3 -B scripts/release.py seal
+      - name: Upload and verify a private draft
+        if: steps.plan.outputs.version != ''
+        env:
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/github_release.py draft
 
   commits:
     # The commit-msg hook only runs locally; check every commit a PR brings in.
@@ -41,9 +88,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Verify commit messages
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

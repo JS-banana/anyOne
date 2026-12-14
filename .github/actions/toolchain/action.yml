@@ -1,0 +1,21 @@
+name: Mac build tools
+description: Check the Apple Silicon toolchain and cache verified archives only
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ env.ANYONE_DEPS_DIR }}/*.xcframework.zip
+          ${{ env.ANYONE_DEPS_DIR }}/*.tar.xz
+        key: ${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-ghostty-vt.sh', 'scripts/sparkle.py') }}
+    - shell: bash
+      run: |
+        test "$(uname -m)" = arm64
+        xcodebuild -version
+        if ! xcodebuild -showComponent metaltoolchain | grep 'Status: installed'; then
+          xcodebuild -downloadComponent metaltoolchain
+        fi
+        xcrun --find metal
+        rustc --version
+        python3 --version

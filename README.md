@@ -10,14 +10,9 @@
 
 ## 开始使用
 
-按[构建说明](CONTRIBUTING.md)准备 Rust、Xcode 和 Metal 工具链。检查会重建 `build/anyOne.app`，请用单独一份代码构建，避免覆盖正在使用的应用。通过后从访达打开这个应用包。
+适用于 Apple 芯片、macOS 14 及以上。到 [GitHub Releases](https://github.com/JS-banana/anyOne/releases) 下载正式版 DMG，将 anyOne 拖入「应用程序」。首次安装和系统提示见[安装与更新](docs/releasing.md)。没有正式版时可按[构建说明](CONTRIBUTING.md#2-工具链与格式)从源码运行。
 
-```sh
-work=$(mktemp -d /tmp/ah.XXXX) &&
-  ANYONE_HOME="$work" scripts/check.sh
-```
-
-顶栏标有「测试实例」的窗口使用独立的数据目录，日常项目和会话不会出现在这里。在「anyOne → 关于 anyOne」查看版本。从 Git 仓库打包时，这里也会显示提交号。
+打开 **anyOne → 检查更新…** 查看新版和更新说明。需要定期提醒时勾选「自动检查更新」，默认关闭。安装前会请你确认。开发版及标有「测试实例」的窗口只提供「版本记录…」，不检查更新。测试实例使用独立数据目录。
 
 1. 点「添加项目」用系统选择器打开文件夹，或把文件夹拖到侧栏。测试实例可用拖放或输入路径添加项目。
 2. 按 **⌘N** 快速新建会话，或按 **⌘T** 打开终端。用 **⇧⌘N** 为本次启动选择 Agent、模型和思考档位。按 **⌘,** 编辑常用预设。
@@ -40,6 +35,7 @@ work=$(mktemp -d /tmp/ah.XXXX) &&
 
 ## 项目文档
 
+- [更新记录](CHANGELOG.md) · [安装、验收与发版](docs/releasing.md)
 - [产品定位](docs/01-product-vision.md) · [路线图](docs/04-roadmap.md) · [决策台账](docs/05-open-decisions.md)
 - [架构规范](docs/03-architecture-spec.md) · [原生终端与 CLI 互调](docs/adr/0005-native-terminal-host-and-cli-native-delegation.md) · [Swift 外壳与 Rust 核心](docs/adr/0006-swift-shell-rust-core-and-pty-host.md)
 - [同类产品调研](docs/research/terminal-landscape.md) · [设计评议](docs/research/consults/) · [协作规范](AGENTS.md) · [贡献指南](CONTRIBUTING.md)

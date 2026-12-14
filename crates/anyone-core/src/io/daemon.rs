@@ -233,7 +233,7 @@ fn handshake(
         Request::Hello {
             request_id: 1,
             protocol: protocol::VERSION,
-            client_version: env!("CARGO_PKG_VERSION").into(),
+            client_version: env!("ANYONE_VERSION").into(),
         },
         attempt,
     )?;

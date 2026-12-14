@@ -422,7 +422,7 @@ fn for_session(variables: Variables, session_uuid: &str) -> Variables {
         ("TERM", "xterm-256color"),
         ("COLORTERM", "truecolor"),
         ("TERM_PROGRAM", "anyOne"),
-        ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+        ("TERM_PROGRAM_VERSION", env!("ANYONE_VERSION")),
         ("ANYONE_SESSION_ID", session_uuid),
     ];
     vars.retain(|(key, _)| key != TAP_ACTIVE && !overrides.iter().any(|(name, _)| key == *name));
