@@ -232,9 +232,11 @@ final class WorkspaceQuotaPopover: NSObject, NSPopoverDelegate {
     popover.delegate = self
   }
 
-  func show(from anchor: NSView) {
+  func show(in bar: NSView, button: NSView?) {
+    // The button may disappear as records expire. The menu also works with an empty bar.
+    let rect = button.flatMap { $0.window === bar.window ? $0.convert($0.bounds, to: bar) : nil }
     popover.contentSize = hosting.fittingSize
-    popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+    popover.show(relativeTo: rect ?? bar.bounds, of: bar, preferredEdge: .minY)
   }
 
   func receive(_ content: WorkspaceQuotaContent) {

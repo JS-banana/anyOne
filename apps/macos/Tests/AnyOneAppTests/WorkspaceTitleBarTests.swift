@@ -182,6 +182,12 @@ struct WorkspaceTitleBarTests {
     #expect(ready.metricsHelp?.contains("829k token") == true)
     #expect(ready.metricsHelp?.contains("$0.53") == true)
     #expect(ready.metricsHelp?.contains("94.4 t/s") == true)
+    let withoutQuota = Content(project: project, session: populatedSession, now: now)
+    #expect(withoutQuota.pools.isEmpty)
+    #expect(withoutQuota.metricsValue == ready.metricsValue)
+    #expect(ready.metricsValue?.contains("82.9 万 token") == true)
+    #expect(ready.metricsValue?.contains("费用 0.53 美元") == true)
+    #expect(ready.metricsValue?.contains("输出速度每秒 94.4 token") == true)
 
     var pending = project
     pending.git.state = AnyoneGitUnknown.rawValue
@@ -246,6 +252,32 @@ struct WorkspaceTitleBarTests {
     #expect(Content(session: source).model == "gemini-4-neon-xhigh")
     source.usage.observedEffort = "high"
     #expect(Content(session: source).model == "gemini-4-neon-xhigh · high")
+  }
+
+  @Test func subscriptionMenuRemainsAvailableWithoutAVisibleQuotaAndWithNoSelection() throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 720, height: 440)
+    let window = VisibleWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let main = MainWindow(size: frame.size, instance: .isolated(12345), nativeWindow: window)
+    defer { main.window.close() }
+    let view = try #require(main.workspaceMenus().compactMap(\.submenu).first { $0.title == "显示" })
+    let item = try #require(view.items.first { $0.title == "订阅额度…" })
+    #expect(item.target === main)
+    #expect(item.action == #selector(MainWindow.toggleQuotas))
+    #expect(main.titleContent.pools.isEmpty)
+    #expect(main.validateMenuItem(item))
+    let pi = session("pi")
+    let snapshot = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [pi], runningCount: 0,
+      preventSleep: false, focused: pi.id, appActive: false, environmentRefresh: nil,
+      quotas: [quota("5h", 15, agent: "codex")])
+    main.showSnapshot(snapshot, selected: pi.id, collapsed: [], now: now, preview: nil)
+    #expect(main.titleContent.pools.isEmpty)
+    #expect(main.validateMenuItem(item))
+    #expect(
+      WorkspaceQuotaContent(session: pi, quotas: snapshot.quotas, now: now)
+        .accounts.first?.primary.first?.remainingText == "85%")
   }
 
   @Test func folderUsesTheSelectedWorkingDirectoryAndFallsBackToTheProject() {
@@ -610,6 +642,7 @@ struct WorkspaceTitleBarTests {
 
   private final class VisibleWindow: WorkspaceWindow {
     override var isVisible: Bool { true }
+    override var isKeyWindow: Bool { true }
     override var occlusionState: NSWindow.OcclusionState { .visible }
   }
 }

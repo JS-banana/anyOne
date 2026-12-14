@@ -29,15 +29,11 @@ struct RemainingQuotaStrip: View {
       .contentShape(Capsule())
     }
     .buttonStyle(.plain)
-    .help(help)
     .accessibilityLabel("订阅剩余额度，" + summary)
     .accessibilityValue(
-      [
-        content.model,
-        content.usage.flatMap { $0.tokens.hasValues ? "本会话 \($0.tokens.spoken) token" : nil },
-      ].compactMap { $0 }.joined(separator: "，")
+      [content.model, content.metricsValue].compactMap { $0 }.joined(separator: "，")
     )
-    .accessibilityHint("打开全部额度与重置时间")
+    .help(help)
   }
 
   private var rule: some View {

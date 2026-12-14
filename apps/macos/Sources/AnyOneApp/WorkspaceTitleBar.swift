@@ -111,6 +111,7 @@ struct WorkspaceTitleBar: View {
     .buttonStyle(.plain)
     .disabled(content.directory == nil)
     .accessibilityLabel(content.path)
+    .accessibilityValue(content.pools.isEmpty ? content.metricsValue ?? "" : "")
     .accessibilityHint("打开路径菜单，在访达中显示工作目录")
     .help(help)
     .background(WorkspaceControlAnchor(register: registerPath).allowsHitTesting(false))

@@ -158,16 +158,27 @@ struct WorkspaceTitleBarContent: Equatable {
     }
   }
 
-  var metricsHelp: String? {
+  var metricsHelp: String? { describeMetrics(spoken: false) }
+  var metricsValue: String? { describeMetrics(spoken: true) }
+
+  private func describeMetrics(spoken: Bool) -> String? {
     guard let usage else { return nil }
     var items: [String] = []
     if usage.tokens.hasValues {
-      items.append("本会话 \(Self.tokenCount(usage.tokens.total)) token\n" + usage.tokens.help)
+      let tokens = spoken ? usage.tokens.spoken : Self.tokenCount(usage.tokens.total)
+      items.append("本会话 \(tokens) token")
+      if !spoken { items.append(usage.tokens.help) }
     }
-    if let cost = usage.costUSD, cost.isFinite, cost >= 0 { items.append("费用 \(Self.cost(cost))") }
+    if let cost = usage.costUSD, cost.isFinite, cost >= 0 {
+      let amount = Self.cost(cost)
+      items.append(spoken ? "费用 \(amount.dropFirst()) 美元" : "费用 \(amount)")
+    }
     let speed = usage.outputTokensPerSecond
-    if speed.isFinite, speed > 0 { items.append("输出速度 \(Self.speed(speed)) t/s") }
-    return items.isEmpty ? nil : items.joined(separator: "\n")
+    if speed.isFinite, speed > 0 {
+      let value = Self.speed(speed)
+      items.append(spoken ? "输出速度每秒 \(value) token" : "输出速度 \(value) t/s")
+    }
+    return items.isEmpty ? nil : items.joined(separator: spoken ? "，" : "\n")
   }
 
   static func tokenCount(_ count: UInt64) -> String {

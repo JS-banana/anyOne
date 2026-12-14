@@ -509,7 +509,7 @@ struct WorkspaceSidebar: View {
             Text(row.title)
               .truncationMode(row.agent == "shell" ? .middle : .tail)
               .help(row.title)
-              .font(.system(size: 13, weight: row.unread ? .bold : selected ? .semibold : .regular))
+              .font(.system(size: 13, weight: row.unread ? .bold : .regular))
               .lineLimit(1)
               .frame(minWidth: row.inShell ? 44 : 0, maxWidth: .infinity, alignment: .leading)
             if row.inShell {

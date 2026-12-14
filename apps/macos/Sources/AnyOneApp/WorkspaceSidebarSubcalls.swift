@@ -166,8 +166,12 @@ struct WorkspaceSidebarSubcalls: View {
                   Text(status)
                   indicator
                 }.fixedSize()
+                HStack(spacing: 3) {
+                  Text(status)
+                  Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(SidebarAppearance.color(warning.rgb))
+                }.fixedSize()
                 indicator.fixedSize()
-                Text(warning.shortReason).foregroundStyle(SidebarAppearance.color(warning.rgb))
               }
             } else {
               Text(status).fixedSize()

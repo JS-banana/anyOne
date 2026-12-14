@@ -379,9 +379,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     historyPopover?.close()
     changesPopover?.close()
     let now = snapshotTitleNow ?? titleClock()
-    guard let quotaAnchor, quotaAnchor.window === window, !titleContent.pools.isEmpty else {
-      return
-    }
+    guard window.attachedSheet == nil, isWindowVisible else { return }
     let panel = WorkspaceQuotaPopover(quotaContent(now: now))
     quotaPopover = panel
     panel.onDismiss = { [weak self, weak panel] in
@@ -391,7 +389,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       self.quotaPopover = nil
       self.scheduleExpiration()
     }
-    panel.show(from: quotaAnchor)
+    panel.show(in: titleBar, button: quotaAnchor)
     scheduleExpiration()
   }
 
