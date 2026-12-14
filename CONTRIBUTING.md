@@ -2,13 +2,12 @@
 
 ## 1. 目录结构
 
-> 代码目录在 M0 建立（见 [04](docs/04-roadmap.md)）。只在进入对应阶段时才创建目录，不留空壳。
-
 ```text
 anyOne/
 ├── crates/
 │   ├── anyone-core/     # Rust 核心：会话、VT、IO、状态、存储、FFI（lib + staticlib）
-│   └── anyoned/         # （M2）薄 PTY 宿主守护进程（bin + lib，lib 含协议、pty、服务循环，见 03 §2.1），不依赖 anyone-core
+│   ├── anyoned/         # 薄 PTY 宿主与协议，不依赖 anyone-core
+│   └── anyone/          # statusLine 串联工具
 ├── apps/macos/          # Swift 外壳（SwiftPM 包）：窗口、输入、Metal 渲染
 ├── scripts/             # 构建脚本、仓库脚本（提交信息校验等）
 ├── docs/                # 权威文档（单一真相源）
@@ -26,14 +25,22 @@ anyOne/
 - **libghostty-vt**：使用官方预编译 xcframework 里的静态库，版本和 sha256 在 M0 的获取脚本里锁定，日常构建不需要 Zig。只有要从源码复核时才用 Zig（1.0.x 要求 0.17.x）。
 - **通用**：UTF-8，LF 换行（见 `.editorconfig` 和 `.gitattributes`）；Rust 缩进 4 个空格，其余 2 个空格。
 
-常用命令（M0 之后可用，以实际脚本为准）：
+首次构建先安装完整工具链。全量检查会使用 Python 3 标准库、macOS 自带工具和一次性更新密钥。开发包不需要安装 Sparkle 或配置签名密钥。
 
-```bash
-cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-scripts/check.sh   # M0 建立：以上三条 + swift format lint、swift build/test、打包 anyOne.app
+```sh
+scripts/check.sh
 ```
+
+脚本自建短路径的临时 `ANYONE_HOME`。完成后可从访达打开 `build/check/anyOne.app`。它和日常构建 `build/anyOne.app` 分开。需要手动试用独立实例时运行以下命令，窗口标题会带 PID。
+
+```sh
+work=$(mktemp -d /tmp/ah.XXXX) &&
+  ANYONE_HOME="$work" build/check/anyOne.app/Contents/MacOS/anyOne
+```
+
+只构建日常开发版可运行 `scripts/fetch-ghostty-vt.sh && scripts/bundle-app.sh`。打包前先校验生成头、签名和资源。目标仍有进程在使用时不覆盖，保留原包和会话。应用退出后，`anyoned` 仍可能持有会话。
+
+本地和 CI 共用 `scripts/check.sh`。发布元数据测试可单跑 `python3 -B scripts/test_release.py`。涉及分发和更新时，按[发布说明](docs/releasing.md)验证候选和升级路径。里程碑另跑 `scripts/soak.sh --out <独立文件>`，默认四小时，增长达到 5% 即失败。十分钟以内的短跑只能验证负载和采样，不能得出稳态结论。
 
 ## 3. Git 分支与提交
 

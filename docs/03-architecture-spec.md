@@ -177,6 +177,10 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 
 ### 3.3 系统集成
 
+**应用更新（D-38）**。仅分发版在日常工作区取得实例锁、显示窗口后，由 AppKit 菜单接入 [Sparkle](https://sparkle-project.org/documentation/)。检查、下载、验签、替换和重新启动交给框架。默认关闭定期检查，禁止自动下载安装，更新说明使用签名清单中的纯文本。开发包不链接框架，指定 `ANYONE_HOME`、离屏、独立终端和命令模式均不启动更新。构建和验收见[发布说明](releasing.md)。
+
+安装走正常退出路径，保留已有的编辑收尾和工作区断开流程。更新器不调用停服、关闭会话或恢复命令。重新启动后仍由核心按 §1 判断守护进程版本、协议和存活会话。不可用的更新不阻止工作区打开。
+
 - 后台会话变为"等你处理"，或者从"运行中"变为"就绪"时，发 `UNUserNotificationCenter` 通知。
 - 只要有会话在运行，就持有 `IOPMAssertion`（`PreventUserIdleSystemSleep`），防止系统空闲休眠打断长任务；全部空闲后立即释放。
 - **分层**（M2-b，2026-12-02 评审）：是否通知、通知的内容、是否需要防休眠，全部由核心判断（Swift 只把 App 是否在前台告诉核心）；Swift 只做投递和持有系统断言，不做判断。防休眠时同时用 `ProcessInfo.beginActivity` 避免 App Nap 推迟后台事件。`anyoned` 不参与：它不解析 VT，分不清 Agent 在运行还是空闲，也没有 App 身份去发通知。只有作为 `.app` 运行时才访问 `UNUserNotificationCenter`（`swift test` 和离屏模式下没有 bundle，访问会崩溃）。
