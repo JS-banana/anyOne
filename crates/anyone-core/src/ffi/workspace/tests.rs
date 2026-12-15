@@ -340,6 +340,7 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                 let status = anyone_workspace_open(
                     AnyoneText::borrowed(ctx.home.to_str().unwrap()),
                     optional(None),
+                    false,
                     None,
                     ptr::null_mut(),
                     &mut opened,
@@ -380,6 +381,7 @@ impl Client {
             anyone_workspace_open_cached(
                 AnyoneText::borrowed(home.to_str().unwrap()),
                 optional(None),
+                false,
                 Some(receive),
                 ptr::from_ref(&*ctx).cast_mut().cast(),
                 &mut ws,

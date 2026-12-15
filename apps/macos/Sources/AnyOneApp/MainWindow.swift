@@ -635,7 +635,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func connect(_ workspace: WorkspaceRuntime, fontSize: TerminalFont = .standard) {
     terminalFont = fontSize
     self.workspace = workspace
-    if autoArchive { workspace.submit(.setAutoArchive(true)) }
     if showsCompanion { syncCompanion() }
     if titleDetail != .minimal { workspace.submit(.setSystemMetrics(true)) }
     if mainWindowVisible { workspace.submit(.setWindowVisible(true)) }

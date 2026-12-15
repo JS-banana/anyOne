@@ -22,6 +22,16 @@ enum FinishAction {
     Cancelled,
 }
 
+impl FinishAction {
+    fn manual(request: CommandId, reopen: bool) -> Self {
+        if reopen {
+            Self::Reopen(request)
+        } else {
+            Self::Archive(request)
+        }
+    }
+}
+
 struct Finish {
     action: FinishAction,
     runs: Vec<(Uuid, i64)>,
@@ -62,6 +72,35 @@ impl Closing {
                 runs: vec![(session.uuid, start)],
             });
         }
+    }
+
+    fn withdraw_automatic(&mut self, runs: &[(Uuid, i64)]) {
+        self.waiting
+            .retain(|job| job.request().is_some() || !runs.contains(&job.runs[0]));
+    }
+
+    // Accept user intent before deferring commands behind List. The same
+    // dispatch can reuse its in-flight reservation. A larger batch needs
+    // its own all-or-nothing check after cancelling the single reservation.
+    pub(super) fn claim_automatic(
+        &mut self,
+        request: CommandId,
+        runs: &[(Uuid, i64)],
+        reopen: bool,
+    ) -> bool {
+        self.withdraw_automatic(runs);
+        let Some(job) = &mut self.releasing else {
+            return false;
+        };
+        if !matches!(job.action, FinishAction::Automatic) || !runs.contains(&job.runs[0]) {
+            return false;
+        }
+        if job.runs == runs {
+            job.action = FinishAction::manual(request, reopen);
+            return true;
+        }
+        job.action = FinishAction::Cancelled;
+        false
     }
 
     pub(super) fn finishing(&self, uuid: Uuid) -> bool {
@@ -359,11 +398,7 @@ impl State {
         reopen: bool,
     ) {
         let job = Finish {
-            action: if reopen {
-                FinishAction::Reopen(request)
-            } else {
-                FinishAction::Archive(request)
-            },
+            action: FinishAction::manual(request, reopen),
             runs,
         };
         if job.runs.iter().any(|(id, _)| self.closing.finishing(*id)) {
@@ -372,9 +407,7 @@ impl State {
         if let Err(error) = self.validate_finish(&job) {
             return self.complete(request, Err(error));
         }
-        self.closing
-            .waiting
-            .retain(|queued| queued.request().is_some() || !job.runs.contains(&queued.runs[0]));
+        self.closing.withdraw_automatic(&job.runs);
         self.closing.waiting.push_back(job);
     }
 

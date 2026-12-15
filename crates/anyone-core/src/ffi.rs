@@ -644,6 +644,7 @@ pub extern "C" fn anyone_has_open_app_lock(pid: i32) -> bool {
 /// call on main. From a workspace callback returns AnyoneWouldBlock.
 /// Empty home follows ANYONE_HOME/~/.anyone.
 /// Nonempty paths are absolute. Empty daemon_path disables daemon launching.
+/// auto_archive applies before the first inventory, not to earlier recorded exits.
 /// A NULL callback is allowed. Callbacks may start before open returns and
 /// run concurrently on the IO and state threads. Copy event data and return
 /// promptly; do not unwind, wait for a worker, or close/free from a callback.
@@ -656,6 +657,7 @@ pub extern "C" fn anyone_has_open_app_lock(pid: i32) -> bool {
 pub unsafe extern "C" fn anyone_workspace_open(
     home: AnyoneText,
     daemon_path: AnyoneText,
+    auto_archive: bool,
     callback: Option<
         unsafe extern "C" fn(ctx: *mut std::ffi::c_void, event: *const AnyoneWorkspaceEvent),
     >,
@@ -663,7 +665,7 @@ pub unsafe extern "C" fn anyone_workspace_open(
     out: *mut *mut AnyoneWorkspace,
 ) -> AnyoneStatus {
     // SAFETY: caller lends both paths and writable storage for this call.
-    unsafe { workspace::open(home, daemon_path, callback, ctx, out, true) }
+    unsafe { workspace::open(home, daemon_path, callback, ctx, out, true, auto_archive) }
 }
 
 /// Like anyone_workspace_open, but uses only the preloaded environment cache;
@@ -675,6 +677,7 @@ pub unsafe extern "C" fn anyone_workspace_open(
 pub unsafe extern "C" fn anyone_workspace_open_cached(
     home: AnyoneText,
     daemon_path: AnyoneText,
+    auto_archive: bool,
     callback: Option<
         unsafe extern "C" fn(ctx: *mut std::ffi::c_void, event: *const AnyoneWorkspaceEvent),
     >,
@@ -682,7 +685,7 @@ pub unsafe extern "C" fn anyone_workspace_open_cached(
     out: *mut *mut AnyoneWorkspace,
 ) -> AnyoneStatus {
     // SAFETY: caller lends both paths and writable storage for this call.
-    unsafe { workspace::open(home, daemon_path, callback, ctx, out, false) }
+    unsafe { workspace::open(home, daemon_path, callback, ctx, out, false, auto_archive) }
 }
 
 /// Disconnects and joins both workers without closing any daemon session.

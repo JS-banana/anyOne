@@ -202,7 +202,8 @@ final class WorkspaceHandle: @unchecked Sendable {
   let events: WorkspaceCallbacks
 
   fileprivate init(
-    home: URL?, daemonURL: URL?, refreshEnvironment: Bool, events: WorkspaceCallbacks
+    home: URL?, daemonURL: URL?, refreshEnvironment: Bool, autoArchive: Bool,
+    events: WorkspaceCallbacks
   )
     throws(WorkspaceError)
   {
@@ -213,7 +214,8 @@ final class WorkspaceHandle: @unchecked Sendable {
       withTerminalText(executable?.path ?? "") { daemon in
         let open = refreshEnvironment ? anyone_workspace_open : anyone_workspace_open_cached
         return open(
-          home, daemon, onWorkspaceEvent, Unmanaged.passUnretained(events).toOpaque(), &handle)
+          home, daemon, autoArchive, onWorkspaceEvent, Unmanaged.passUnretained(events).toOpaque(),
+          &handle)
       }
     }
     guard let handle else { throw WorkspaceError(status: status) }
@@ -374,7 +376,7 @@ final class WorkspaceRuntime {
 
   static func open(
     home: URL? = nil, daemonURL: URL? = nil, refreshEnvironment: Bool = true,
-    terminalStyle: TerminalStyle = TerminalStyle(),
+    autoArchive: Bool = false, terminalStyle: TerminalStyle = TerminalStyle(),
     onDiagnostic: ((WorkspaceDiagnostic) -> Void)? = nil,
     onNotification: ((WorkspaceNotification) -> Void)? = nil
   ) async throws(WorkspaceError) -> WorkspaceRuntime {
@@ -395,7 +397,8 @@ final class WorkspaceRuntime {
     let opened: Result<(WorkspaceHandle, TerminalRuntime?), WorkspaceError> = await onUtility {
       do throws(WorkspaceError) {
         let handle = try WorkspaceHandle(
-          home: home, daemonURL: daemonURL, refreshEnvironment: refreshEnvironment, events: events)
+          home: home, daemonURL: daemonURL, refreshEnvironment: refreshEnvironment,
+          autoArchive: autoArchive, events: events)
         let terminal = anyone_workspace_runtime(handle.raw).map {
           TerminalRuntime(borrowing: $0, workspace: handle)
         }

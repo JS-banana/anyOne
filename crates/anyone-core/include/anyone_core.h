@@ -1177,6 +1177,7 @@ bool anyone_has_open_app_lock(int32_t pid);
  * call on main. From a workspace callback returns AnyoneWouldBlock.
  * Empty home follows ANYONE_HOME/~/.anyone.
  * Nonempty paths are absolute. Empty daemon_path disables daemon launching.
+ * auto_archive applies before the first inventory, not to earlier recorded exits.
  * A NULL callback is allowed. Callbacks may start before open returns and
  * run concurrently on the IO and state threads. Copy event data and return
  * promptly; do not unwind, wait for a worker, or close/free from a callback.
@@ -1188,6 +1189,7 @@ bool anyone_has_open_app_lock(int32_t pid);
  */
 AnyoneStatus anyone_workspace_open(AnyoneText home,
                                    AnyoneText daemon_path,
+                                   bool auto_archive,
                                    void (*callback)(void *ctx, const AnyoneWorkspaceEvent *event),
                                    void *ctx,
                                    AnyoneWorkspace **out);
@@ -1201,6 +1203,7 @@ AnyoneStatus anyone_workspace_open(AnyoneText home,
  */
 AnyoneStatus anyone_workspace_open_cached(AnyoneText home,
                                           AnyoneText daemon_path,
+                                          bool auto_archive,
                                           void (*callback)(void *ctx,
                                                            const AnyoneWorkspaceEvent *event),
                                           void *ctx,

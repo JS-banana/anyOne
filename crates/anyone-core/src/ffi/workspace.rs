@@ -677,6 +677,7 @@ pub(super) unsafe fn open(
     ctx: *mut c_void,
     out: *mut *mut AnyoneWorkspace,
     refresh_environment: bool,
+    auto_archive: bool,
 ) -> AnyoneStatus {
     use AnyoneStatus::*;
     // No workspace escapes until it has opened successfully.
@@ -708,11 +709,13 @@ pub(super) unsafe fn open(
                         callback.emit(event);
                     }
                 };
-                if refresh_environment {
-                    state::Workspace::open(home, daemon, forward)
-                } else {
-                    state::Workspace::open_inner(home, daemon, forward, None)
-                }
+                state::Workspace::open_configured(
+                    home,
+                    daemon,
+                    forward,
+                    refresh_environment,
+                    auto_archive,
+                )
             })();
             match result {
                 Ok(workspace) => {

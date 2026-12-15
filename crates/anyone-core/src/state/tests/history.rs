@@ -936,6 +936,42 @@ fn automatic_archive_only_applies_to_new_direct_agent_exits() {
 }
 
 #[test]
+fn saved_auto_archive_applies_to_the_first_inventory_but_not_previously_recorded_exits() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    script(&f.bin.join("pi"), "printf 'previous result'");
+    script(
+        &f.bin.join("claude"),
+        r#"
+        while [ ! -e "$HOME/finish" ]; do /bin/sleep .03; done
+        printf 'finished offline'
+    "#,
+    );
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let previous = client.launch(&f.project, project, 4);
+    client.snapshot(|s| session(s, previous).is_some_and(|s| s.finished_run.is_some()));
+    let offline = client.launch(&f.project, project, 1);
+    client.workspace.close();
+    fs::write(f.home.join("finish"), []).unwrap();
+    eventually(|| {
+        remote_list(&f.home)
+            .iter()
+            .any(|s| s.uuid == offline && s.exit.is_some() && !s.group_alive)
+    });
+    assert!(row(&f.home, offline).archived.is_none());
+    let mut reopened =
+        Workspace::open_configured(f.home.clone(), None, |_| {}, false, true).unwrap();
+    eventually(|| row(&f.home, offline).archived.is_some());
+    assert!(!row(&f.home, offline).closing);
+    assert!(row(&f.home, previous).archived.is_none());
+    eventually(|| remote_list(&f.home).iter().all(|s| s.uuid != offline));
+    assert!(remote_list(&f.home).iter().any(|s| s.uuid == previous));
+    reopened.close();
+}
+
+#[test]
 fn automatic_archive_waits_for_the_worker_and_can_be_disabled_while_waiting() {
     for cancel in [true, false] {
         let daemon = Embedded::new();
@@ -1001,13 +1037,38 @@ fn automatic_archive_waits_for_the_worker_and_can_be_disabled_while_waiting() {
 
 #[test]
 fn disabling_while_reserving_cancels_only_the_pending_automatic_archive() {
+    while_reserving(Decision::Disable);
+}
+
+#[test]
+fn manual_resume_takes_precedence_over_the_same_automatic_archive() {
+    while_reserving(Decision::Resume);
+}
+
+#[test]
+fn manual_batch_preempts_an_overlapping_automatic_archive_as_a_whole() {
+    while_reserving(Decision::Batch);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Decision {
+    Disable,
+    Resume,
+    Batch,
+}
+
+fn while_reserving(decision: Decision) {
     let home = temp();
     let f = Fixture::new(home.path());
     f.warm();
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let project = add_project(&mut store, &f.project, "Automatic");
+    let local = exited(&mut store, project, &f.project, 1);
+    drop(store);
     let listener = bind(&f.home);
     let (observed, reserved) = mpsc::channel();
     let (advance, proceed) = mpsc::channel();
-    let (cancelled, acknowledged) = mpsc::channel();
+    let (resolved, acknowledged) = mpsc::channel();
     let peer = thread::spawn(move || {
         let mut conn = accepted_version(
             listener,
@@ -1049,20 +1110,32 @@ fn disabling_while_reserving_cancels_only_the_pending_automatic_archive() {
             group_alive: false,
         };
         let mut reservation = None;
+        let mut released = false;
+        let mut first = true;
         while let Some(req) = request(&mut conn) {
             match req {
                 Request::List { request_id } => reply(
                     &mut conn,
                     Wire::Sessions {
                         request_id,
-                        sessions: vec![retained.clone()],
+                        sessions: if released {
+                            vec![]
+                        } else {
+                            vec![retained.clone()]
+                        },
                     },
                 ),
                 Request::ReserveExited { request_id, uuids } => {
                     assert!(reservation.replace(request_id).is_none());
-                    assert_eq!(uuids, [uuid]);
-                    observed.send(()).unwrap();
-                    proceed.recv_timeout(WAIT).unwrap();
+                    if first {
+                        assert_eq!(uuids, [uuid]);
+                        observed.send(()).unwrap();
+                        proceed.recv_timeout(WAIT).unwrap();
+                        first = false;
+                    } else {
+                        assert!(matches!(decision, Decision::Batch));
+                        assert_eq!(uuids, [uuid, local]);
+                    }
                     reply(
                         &mut conn,
                         Wire::Sessions {
@@ -1073,11 +1146,12 @@ fn disabling_while_reserving_cancels_only_the_pending_automatic_archive() {
                 }
                 Request::ResolveExited {
                     reservation: token,
-                    commit: false,
+                    commit,
                     ..
                 } => {
-                    assert_eq!(Some(token), reservation);
-                    cancelled.send(()).unwrap();
+                    assert_eq!(Some(token), reservation.take());
+                    released = commit;
+                    resolved.send(commit).unwrap();
                 }
                 Request::Restore { .. } | Request::Detach { .. } => (),
                 other => panic!("unexpected {other:?}"),
@@ -1085,18 +1159,60 @@ fn disabling_while_reserving_cancels_only_the_pending_automatic_archive() {
         }
     });
     let mut client = f.open();
-    let project = client.project(&f.project);
     let on = client.workspace.set_auto_archive(true).unwrap();
     client.result(on).unwrap();
     let id = client.launch(&f.project, project, 1);
     reserved.recv_timeout(WAIT).unwrap();
-    for enabled in [false, true] {
-        let req = client.workspace.set_auto_archive(enabled).unwrap();
-        client.result(req).unwrap();
-    }
+    let (shown, ..) = client.snapshot(|s| {
+        session(s, id).is_some_and(|r| r.finished_run.is_some() && !r.verifying_exit)
+    });
+    let run = (id, session(&shown, id).unwrap().finished_run.unwrap());
+    let manual = match decision {
+        Decision::Disable => {
+            for enabled in [false, true] {
+                let req = client.workspace.set_auto_archive(enabled).unwrap();
+                client.result(req).unwrap();
+            }
+            None
+        }
+        Decision::Resume => Some(client.workspace.finish_exited(vec![run], true).unwrap()),
+        Decision::Batch => Some(
+            client
+                .workspace
+                .finish_exited(vec![run, (local, 1)], false)
+                .unwrap(),
+        ),
+    };
+    // This independent command is a fence: the state thread has consumed
+    // the user's decision before the delayed reservation reply arrives.
+    let fence = client.workspace.set_system_metrics(false).unwrap();
+    client.result(fence).unwrap();
     advance.send(()).unwrap();
-    acknowledged.recv_timeout(WAIT).unwrap();
-    assert!(row(&f.home, id).archived.is_none());
+    let result = manual.map(|r| client.result(r));
+    let committed = acknowledged.recv_timeout(WAIT).unwrap();
+    match decision {
+        Decision::Disable => {
+            assert!(!committed);
+            assert!(row(&f.home, id).archived.is_none());
+        }
+        Decision::Resume => {
+            assert!(
+                matches!(result,Some(Ok(Outcome::Session(reopened))) if reopened == id),
+                "{result:?}"
+            );
+            assert!(committed);
+            let saved = row(&f.home, id);
+            assert_eq!(saved.state, "Dormant");
+            assert!(saved.archived.is_none() && row(&f.home, local).archived.is_none());
+        }
+        Decision::Batch => {
+            assert!(matches!(result, Some(Ok(Outcome::Done))), "{result:?}");
+            assert!(!committed);
+            assert!(acknowledged.recv_timeout(WAIT).unwrap());
+            let saved = row(&f.home, id).archived;
+            assert!(saved.is_some() && saved == row(&f.home, local).archived);
+        }
+    }
     assert!(!row(&f.home, id).closing);
     client.workspace.close();
     peer.join().unwrap();

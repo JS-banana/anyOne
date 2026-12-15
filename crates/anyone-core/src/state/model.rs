@@ -439,6 +439,12 @@ impl State {
                 self.command(request, action);
                 continue;
             }
+            if self.listing()
+                && let Message::Command(request, Action::FinishExited(ref runs, reopen)) = message
+                && self.closing.claim_automatic(request, runs, reopen)
+            {
+                continue;
+            }
             // Keep final exits for closing sessions in socket order. The next
             // List can already omit their UUID and allow the row to be archived.
             let closing_exit = matches!(&message, Message::Summary(id, summary)
