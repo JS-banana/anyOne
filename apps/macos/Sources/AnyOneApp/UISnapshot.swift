@@ -206,9 +206,18 @@ struct UISnapshot: Sendable {
     let launchClaude = try pickerPNG(kind: "claude")
     let launchAgy = try pickerPNG(kind: "agy")
     let shortcuts = try panelPNG(WorkspaceShortcutGuide())
-    let settings = try settingsPNG(error: false)
-    let settingsError = try settingsPNG(error: true)
-    let settingsLong = try settingsPNG(
+    let settings = try await settingsPNG(error: false)
+    let settingsError = try await settingsPNG(error: true)
+    var pages: [(String, Data)] = []
+    for page in SettingsPage.allCases where page != .profiles {
+      let png = try await settingsPNG(error: false, page: page)
+      pages.append(("settings-" + String(describing: page), png))
+    }
+    pages.append(
+      ("settings-quotas-narrow", try await settingsPNG(error: false, page: .quotas, compact: true)))
+    pages.append(("settings-profiles-narrow", try await settingsPNG(error: true, compact: true)))
+    let settingsPages = pages
+    let settingsLong = try await settingsPNG(
       error: false, args: "--no-daemon --sandbox read-only -c check_for_update_on_startup=false")
     let isolated = WorkspaceInstance.isolated(12345)
     let testWindow = MainWindow(size: NSSize(width: 720, height: size.height), instance: isolated)
@@ -216,7 +225,7 @@ struct UISnapshot: Sendable {
       populated, selected: focused, collapsed: [], now: now,
       preview: SnapshotTerminal(image: terminal))
     testWindow.toggleSidebar(nil)
-    let testSettings = try settingsPNG(error: false, instance: isolated)
+    let testSettings = try await settingsPNG(error: false, instance: isolated)
     func sheetPNG(_ alert: NSAlert) throws -> Data {
       alert.window.appearance = testWindow.window.appearance
       alert.layout()
@@ -274,7 +283,7 @@ struct UISnapshot: Sendable {
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
         try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
-        for (suffix, png) in telemetry + sidebars {
+        for (suffix, png) in telemetry + sidebars + settingsPages {
           try png.write(to: output(withSuffix: suffix), options: .atomic)
         }
         return true
@@ -382,9 +391,17 @@ struct UISnapshot: Sendable {
   }
 
   @MainActor private func settingsPNG(
-    error: Bool, args: String = "--no-daemon", instance: WorkspaceInstance = .standard
-  ) throws -> Data {
-    let settings = ProfileSettingsWindow(instance: instance)
+    error: Bool, args: String = "--no-daemon", instance: WorkspaceInstance = .standard,
+    page: SettingsPage = .profiles, compact: Bool = false
+  ) async throws -> Data {
+    let settings = ProfileSettingsWindow(instance: instance, page: page)
+    defer { settings.window.close() }
+    if compact {
+      settings.window.setContentSize(settings.window.contentMinSize)
+      settings.state.quotas.style = .bar
+      settings.state.quotas.value = .used
+      settings.state.metrics = true
+    }
     if instance != .standard { settings.subcallPreferences.autoOpen = true }
     let presets = Self.presets(args: args)
     settings.receive(presets)
@@ -394,6 +411,10 @@ struct UISnapshot: Sendable {
       settings.setValue(value, for: .extraArgs)
       settings.commit(.extraArgs, value: value)
     }
+    settings.window.contentView?.layoutSubtreeIfNeeded()
+    // The table creates its visible rows on the next main-actor turn after reloadData.
+    if page == .profiles { await Task.yield() }
+    settings.window.displayIfNeeded()
     guard let view = settings.window.contentView, let png = Self.png(for: view) else {
       throw Failure.window
     }
@@ -451,6 +472,9 @@ struct UISnapshot: Sendable {
       ("remaining-compact", overviewCompact, sample, "", false),
       ("remaining-narrow", overviewNarrow, longNames, "", false),
       ("remaining-accounts", multiAccount, many, "", false),
+      ("quota-used-bar", full, sample, "codex", true),
+      ("quota-used-bar-narrow", overviewNarrow, longNames, "", false),
+      ("quota-text", full, sample, "claude", false),
       ("telemetry-claude", full, sample, "claude", true),
       ("telemetry-codex", full, sample, "codex", false),
       ("telemetry-expired", full, expired, "claude", false),
@@ -463,6 +487,11 @@ struct UISnapshot: Sendable {
       window.showSnapshot(
         snapshot, selected: snapshot.sessions.first { $0.agentKind == kind }?.id,
         collapsed: [3], now: now, preview: installPreview ? SnapshotTerminal(image: terminal) : nil)
+      if suffix.hasPrefix("quota-used-bar") {
+        window.setQuotaPreferences(.init(value: .used, style: .bar))
+      } else if suffix == "quota-text" {
+        window.setQuotaPreferences(.init(window: .automatic, style: .text))
+      }
       if suffix == "telemetry-system" || suffix == "telemetry-narrow" {
         window.setSystemMetrics(true)
       }

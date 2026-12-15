@@ -111,8 +111,16 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     let main = MainWindow(
       size: NSSize(width: 1080, height: 720), terminal: terminal, instance: instance)
     mainWindow = main
-    main.onTerminalFontSizeChanged = { [instance] in $0.save(for: instance) }
-    main.onOpenSettings = { [weak self] id in self?.presentProfileSettings(selecting: id) }
+    main.onTerminalFontSizeChanged = { [weak self, instance] size in
+      size.save(for: instance)
+      if let state = self?.profileSettings?.state, state.fontSize != size { state.fontSize = size }
+    }
+    main.onCompanionMotionChanged = { [weak self] enabled in
+      if let state = self?.profileSettings?.state, state.motion != enabled {
+        state.motion = enabled
+      }
+    }
+    main.onOpenSettings = { [weak self] in self?.presentSettings($0) }
     main.window.contentMinSize = NSSize(width: 720, height: 440)
     main.window.animationBehavior = .none
     main.window.center()
@@ -422,12 +430,14 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  @objc private func showProfileSettings() { presentProfileSettings(selecting: nil) }
+  @objc private func showProfileSettings() { presentSettings(.lastPage) }
 
-  private func presentProfileSettings(selecting id: Int64?) {
+  private func presentSettings(_ destination: SettingsDestination) {
     guard !terminating, let workspace else { return }
     if profileSettings == nil {
-      let settings = ProfileSettingsWindow(instance: instance) {
+      let settings = ProfileSettingsWindow(
+        instance: instance, page: destination == .lastPage ? .general : .profiles
+      ) {
         [weak workspace] command, completion in
         guard let workspace else {
           completion?(.failure(.stopped))
@@ -435,6 +445,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         workspace.submit(command, completion: completion)
       }
+      if let mainWindow { settings.state.connect(to: mainWindow) }
       settings.subcallPreferences = subcallPreferences
       settings.onSubcallsChanged = { [weak self] value in
         guard let self, !self.terminating, let workspace = self.workspace else { return }
@@ -449,8 +460,11 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       if let snapshot = workspace.snapshot { settings.receive(snapshot.profiles) }
       profileSettings = settings
     }
-    if let id, workspace.snapshot?.profiles.contains(where: { $0.id == id }) == true {
-      profileSettings?.select(id)
+    if case .profiles(let id) = destination {
+      profileSettings?.state.page = .profiles
+      if let id, workspace.snapshot?.profiles.contains(where: { $0.id == id }) == true {
+        profileSettings?.select(id)
+      }
     }
     profileSettings?.show()
   }

@@ -17,7 +17,7 @@ struct RemainingQuotaStrip: View {
           AgentIcon(agent: pool.agent, size: dense ? 15 : 18)
           ForEach(pool.limits, id: \.window) { limit in
             if limit.window != pool.limits.first?.window { rule }
-            meter(limit, dense: dense)
+            QuotaReading(limit: limit, style: content.display.style, dense: dense)
           }
         }
       }
@@ -29,7 +29,7 @@ struct RemainingQuotaStrip: View {
       .contentShape(Capsule())
     }
     .buttonStyle(.plain)
-    .accessibilityLabel("订阅剩余额度，" + summary)
+    .accessibilityLabel("订阅" + content.display.value.rawValue + "额度，" + summary)
     .accessibilityValue(
       [content.model, content.metricsValue].compactMap { $0 }.joined(separator: "，")
     )
@@ -40,7 +40,16 @@ struct RemainingQuotaStrip: View {
     Rectangle().fill(.white.opacity(0.20)).frame(width: 1, height: 13)
   }
 
-  private func meter(_ limit: Content.Quota, dense: Bool) -> some View {
+}
+
+// The settings sample is drawn by the same meter as the title bar.
+struct QuotaReading: View {
+  let limit: WorkspaceTitleBarContent.Quota
+  let style: QuotaPreferences.Style
+  var dense = false
+  var showWindow = true
+
+  var body: some View {
     let color: Color =
       switch limit.severity {
       case .normal:
@@ -48,16 +57,35 @@ struct RemainingQuotaStrip: View {
       case .amber: SidebarAppearance.amber
       case .red: SidebarAppearance.color(0xff858c)
       }
-    return HStack(spacing: dense ? 4 : 8) {
-      Text(limit.window.rawValue).foregroundStyle(.secondary)
-      ZStack {
-        Circle().stroke(.white.opacity(0.15), lineWidth: 2.5)
-        Circle().trim(from: 0, to: (limit.remaining ?? 0) / 100)
-          .stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-          .rotationEffect(.degrees(-90))
+    let fraction = CGFloat(limit.displayPercent ?? 0) / 100
+    HStack(spacing: dense ? 4 : 7) {
+      if showWindow { Text(limit.window.rawValue).foregroundStyle(.secondary) }
+      switch style {
+      case .ring:
+        ZStack {
+          Circle().stroke(.primary.opacity(0.13), lineWidth: 2.5)
+          Circle().trim(from: 0, to: fraction)
+            .stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+            .rotationEffect(.degrees(-90))
+        }
+        .frame(width: dense ? 12 : 16, height: dense ? 12 : 16)
+      case .bar:
+        Capsule().fill(.primary.opacity(0.14))
+          .overlay(alignment: .leading) {
+            GeometryReader { geometry in
+              Capsule().fill(color).frame(width: geometry.size.width * fraction)
+            }
+          }
+          .frame(width: dense ? 17 : (showWindow ? 32 : 66), height: showWindow ? 4 : 6)
+      case .text: EmptyView()
       }
-      .frame(width: dense ? 12 : 15, height: dense ? 12 : 15)
-      Text(limit.remainingText).foregroundStyle(limit.severity == .normal ? Color.primary : color)
+      if showWindow || style != .bar {
+        Text(limit.displayText)
+          .foregroundStyle(limit.severity == .normal ? Color.primary : color)
+      }
     }
+    .fixedSize()
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(limit.accessibilityLabel)
   }
 }

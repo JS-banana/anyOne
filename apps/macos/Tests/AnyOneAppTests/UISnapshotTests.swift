@@ -39,14 +39,23 @@ struct UISnapshotTests {
       "workspace-remaining-details.png", "workspace-remaining.png",
       "workspace-remaining-compact.png",
       "workspace-remaining-narrow.png", "workspace-remaining-accounts.png",
-      "workspace-shortcuts.png",
+      "workspace-shortcuts.png", "workspace-quota-used-bar.png",
+      "workspace-quota-used-bar-narrow.png",
+      "workspace-quota-text.png",
       "workspace-telemetry-expired.png", "workspace-telemetry-terminal.png",
       "workspace-telemetry-system.png", "workspace-telemetry-narrow.png",
       "workspace-telemetry-long.png", "workspace-isolated.png",
       "workspace-isolated-settings.png", "workspace-isolated-confirmation.png",
       "workspace-isolated-close.png",
       "workspace-isolated-directory.png", "workspace-settings.png", "workspace-settings-error.png",
-      "workspace-settings-long.png", "workspace-launch.png", "workspace-launch-claude.png",
+      "workspace-settings-long.png", "workspace-settings-general.png",
+      "workspace-settings-appearance.png",
+      "workspace-settings-terminal.png", "workspace-settings-companion.png",
+      "workspace-settings-shortcuts.png",
+      "workspace-settings-subcalls.png", "workspace-settings-about.png",
+      "workspace-settings-quotas.png",
+      "workspace-settings-quotas-narrow.png", "workspace-settings-profiles-narrow.png",
+      "workspace-launch.png", "workspace-launch-claude.png",
       "workspace-launch-agy.png",
       "workspace-sidebar-narrow.png", "workspace-sidebar-wide.png",
       "workspace-sidebar-standard.png", "workspace-sidebar-idle.png",
@@ -65,8 +74,9 @@ struct UISnapshotTests {
         continue
       }
       if name.hasPrefix("workspace-settings") || name == "workspace-isolated-settings.png" {
-        #expect(image.width == 720 * 2)
-        #expect(image.height == 532 * 2)
+        let compact = name.hasSuffix("-narrow.png")
+        #expect(image.width == (compact ? 760 : 900) * 2)
+        #expect(image.height == (compact ? 568 : 606) * 2)
         continue
       }
       if name == "workspace-shell-agent-narrow.png" {
@@ -93,7 +103,9 @@ struct UISnapshotTests {
       let width =
         switch name {
         case "workspace-remaining-compact.png": 940
-        case "workspace-remaining-narrow.png", "workspace-remaining-accounts.png": 720
+        case "workspace-quota-used-bar-narrow.png", "workspace-remaining-narrow.png",
+          "workspace-remaining-accounts.png":
+          720
         case "workspace-telemetry-narrow.png": 900
         case "workspace-telemetry-long.png", "workspace-isolated.png": 720
         case "workspace-sidebar-narrow.png", "workspace-sidebar-collapsed.png",
