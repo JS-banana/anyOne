@@ -388,11 +388,6 @@ extern "C" fn size(_: Handle, data: *mut c_void, out: *mut Size) -> bool {
 }
 
 pub(super) unsafe fn install(terminal: Handle, receiver: *mut Receiver) -> bool {
-    let colors: [(i32, [u8; 3]); 3] = [
-        (12, [0xcd, 0xd3, 0xde]),
-        (13, [0x1b, 0x1d, 0x2b]),
-        (14, [0xf2, 0xd5, 0xcf]),
-    ];
     let options = [
         (1, receiver.cast_const().cast()),
         (2, write_pty as *const c_void),
@@ -412,16 +407,13 @@ pub(super) unsafe fn install(terminal: Handle, receiver: *mut Receiver) -> bool 
         (42, render_hold as *const c_void),
         (47, program_status as *const c_void),
     ];
-    options
-        .into_iter()
-        .chain(colors.iter().map(|(opt, rgb)| (*opt, rgb.as_ptr().cast())))
-        .all(|(opt, value)| {
-            // SAFETY: caller has exclusive access to the live terminal and
-            // keeps userdata alive through free. The option numbers and
-            // callback signatures match GhosttyTerminalOption; live scalar
-            // and RGB storage is copied synchronously by set.
-            unsafe { ghostty_terminal_set(terminal, opt, value) == SUCCESS }
-        })
+    options.into_iter().all(|(opt, value)| {
+        // SAFETY: caller has exclusive access to the live terminal and
+        // keeps userdata alive through free. The option numbers and
+        // callback signatures match GhosttyTerminalOption; live scalar
+        // storage is copied synchronously by set.
+        unsafe { ghostty_terminal_set(terminal, opt, value) == SUCCESS }
+    })
 }
 
 #[cfg(test)]

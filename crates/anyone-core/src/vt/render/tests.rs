@@ -174,6 +174,64 @@ fn frame_protocol_tracks_cursor_size_theme_and_dirty_cells() {
 }
 
 #[test]
+fn live_theme_rebuilds_idle_rows_and_preserves_truecolor_and_selection() {
+    let mut term = Terminal::new(8, 2).unwrap();
+    let mut atlas = atlas();
+    let mut cells = [MaybeUninit::uninit(); 16];
+    let mut info = AnyoneFrame::default();
+    term.write(b"A\x1b[31mB\x1b[38;2;17;34;51mC\x1b[m");
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut info),
+        AnyoneDrawn
+    );
+    let earlier = initialized(&cells);
+    let mut colors = AnyoneTerminalTheme {
+        foreground: 0x242734,
+        background: 0xfcfcfe,
+        cursor: 0x1d212e,
+        selection: 0xc4dcff,
+        ..AnyoneTerminalTheme::default()
+    };
+    colors.ansi[1] = 0xb52542;
+    info = AnyoneFrame::default();
+    assert!(term.set_theme(&colors));
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut info),
+        AnyoneDrawn
+    );
+    let updated = initialized(&cells);
+    assert_eq!(info.foreground, rgba([36, 39, 52]));
+    assert_eq!(info.background, rgba([252, 252, 254]));
+    assert_eq!(info.cursor.color, rgba([29, 33, 46]));
+    assert_eq!(info.selection_background, rgba([196, 220, 255]));
+    assert_eq!(updated[0].foreground, info.foreground);
+    assert_eq!(updated[1].foreground, rgba([181, 37, 66]));
+    assert_eq!(earlier[2], updated[2]);
+    assert_eq!(info.missing_count, 0);
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut info),
+        AnyoneUnchanged
+    );
+    colors.ansi[1] = 0xdadaef;
+    assert!(term.set_theme(&colors));
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut info),
+        AnyoneDrawn
+    );
+    assert_eq!(initialized(&cells)[1].foreground, rgba([218, 218, 239]));
+    assert!(term.select_all());
+    colors.selection = 0xdddcff;
+    assert!(term.set_theme(&colors));
+    assert_eq!(
+        term.render_frame(&mut atlas, &mut cells, &mut info),
+        AnyoneDrawn
+    );
+    assert_eq!(info.selection_background, rgba([221, 220, 255]));
+    assert_eq!(initialized(&cells)[1].foreground, info.foreground);
+    assert_eq!(term.selection_text().unwrap(), "ABC");
+}
+
+#[test]
 fn selection_marks_cells_and_invalidates_the_frame_without_output() {
     let mut term = Terminal::new(8, 2).unwrap();
     term.write("a中文 b".as_bytes());

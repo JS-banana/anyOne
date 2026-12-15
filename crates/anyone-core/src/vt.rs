@@ -15,6 +15,7 @@ pub use render::{
     ANYONE_CELL_OVERLINE, ANYONE_CELL_SELECTED, ANYONE_CELL_SPACER, ANYONE_CELL_STRIKE,
     ANYONE_CELL_UNDERLINE_MASK, ANYONE_CELL_UNDERLINE_SHIFT, ANYONE_CELL_WIDE, AnyoneFrame,
     AnyoneMissingGlyph, AnyoneRenderCell, AnyoneRenderCursor, AnyoneRenderResult,
+    AnyoneTerminalTheme,
 };
 pub(crate) use render::{Atlas, HOLD_LIMIT};
 pub(crate) use restore::RestoreError;
@@ -93,6 +94,7 @@ pub(crate) struct Terminal {
     receiver: NonNull<Receiver>,
     size: Size,
     render: Option<render::Render>,
+    selection_background: u32,
     gesture: Option<selection::Gesture>,
     pub(crate) render_paused: bool,
     selection_screens: u8, // A selection may exist on the primary/alternate screen (bits 0 and 1).
@@ -109,6 +111,10 @@ unsafe impl Send for Terminal {}
 
 impl Terminal {
     pub(super) fn new(cols: u16, rows: u16) -> Option<Self> {
+        Self::with_theme(cols, rows, &AnyoneTerminalTheme::default())
+    }
+
+    pub(crate) fn with_theme(cols: u16, rows: u16, theme: &AnyoneTerminalTheme) -> Option<Self> {
         if cols == 0 || rows == 0 {
             return None;
         }
@@ -131,6 +137,7 @@ impl Terminal {
             receiver,
             size,
             render: None,
+            selection_background: 0,
             gesture: None,
             render_paused: false,
             selection_screens: 0,
@@ -141,6 +148,7 @@ impl Terminal {
         };
         // SAFETY: the terminal owns both allocations, freeing the engine first.
         unsafe { effects::install(handle.as_ptr(), receiver.as_ptr()) }.then_some(())?;
+        terminal.set_theme(theme).then_some(())?;
         terminal
             .resize(cols, rows, size.w, size.h)
             .then_some(terminal)
