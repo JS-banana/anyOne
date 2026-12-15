@@ -372,6 +372,19 @@ struct WorkspaceTitleBarTests {
     }
   }
 
+  @Test func resolvingAnAliasUpdatesTheBranchWithoutRetargetingPathActions() throws {
+    let source = session(cwd: "/alias")
+    let pending = Content(project: project, session: source)
+    let verified = Content(project: project, session: source, rootAliases: [source.id])
+    #expect(pending.branch == nil && verified.branch == "main*")
+    let destination = try #require(pending.directory)
+    #expect(verified.directory != destination)
+    #expect(verified.directory?.hasSameDestination(as: destination) == true)
+    #expect(verified.directory?.path == "/alias")
+    let other = Content(project: project, session: session(cwd: "/other"))
+    #expect(other.directory?.hasSameDestination(as: destination) == false)
+  }
+
   @Test func sidebarAndPathMenuUseTheSameDirectoryWithoutRenamingSessions() throws {
     _ = NSApplication.shared
     let main = MainWindow(size: NSSize(width: 900, height: 600))

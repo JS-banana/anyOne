@@ -81,10 +81,10 @@ struct WorkspaceActivityView: View {
                       Text(item.title).font(.system(size: 13, weight: .medium))
                       HStack(spacing: 6) {
                         Text(item.project).foregroundStyle(.secondary).truncationMode(.middle)
-                        if let directory = item.directory, !directory.isRoot {
+                        if let label = item.directory?.label {
                           HStack(spacing: 3) {
                             Image(systemName: "folder")
-                            Text(verbatim: directory.folder).truncationMode(.middle)
+                            Text(verbatim: label).truncationMode(.head)
                           }.foregroundStyle(.secondary)
                         }
                         Text(item.detail).foregroundStyle(item.kind.tint.color).fixedSize()

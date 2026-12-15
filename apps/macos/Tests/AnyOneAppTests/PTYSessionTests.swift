@@ -665,6 +665,29 @@ extension PTYSessionTests {
     }
   }
 
+  @Test @MainActor func aProjectRootAliasKeepsItsLaunchPathAndShowsProjectContext() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let root = URL(filePath: project.root, directoryHint: .isDirectory)
+      let alias = root.deletingLastPathComponent().appendingPathComponent("alias")
+      try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+      window.createSession(project: project.id, cwd: alias.path, profile: preset.id)
+      try await until {
+        window.titleContent.directory?.path == alias.path
+          && window.titleContent.directory?.isRoot == true
+      }
+      let source = try #require(window.selection)
+      #expect(window.selectedSession?.cwd == alias.path)
+      #expect(window.titleContent.directory?.label == nil)
+      #expect(window.pathMenu()?.item(withTitle: "在此目录新建会话…")?.toolTip == alias.path)
+      window.createSession(project: project.id, cwd: cwd.path, profile: preset.id)
+      try await until { window.selectedSession?.cwd == cwd.path }
+      #expect(window.titleContent.directory?.isRoot == false)
+      window.selectSession(source)
+      #expect(window.titleContent.directory?.isRoot == true)
+      #expect(workspace.snapshot?.sessions.count == 2)
+    }
+  }
+
   @Test @MainActor func terminalButtonAndShortcutUseTheProjectOrSelectedWorkingDirectory()
     async throws
   {

@@ -26,6 +26,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var sidebarTarget: Bool?
   private var sidebarCollapseObservation: NSKeyValueObservation?
   private(set) var snapshotValue: WorkspaceSnapshot?
+  private var directoryChecks: [UUID: WorkspaceDirectory] = [:]
+  private var rootAliases: Set<UUID> = []
   private(set) var selection: UUID?
   private(set) var selectionRevision: UInt64 = 0
   private(set) var workspace: WorkspaceRuntime?
@@ -418,7 +420,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   @objc private func runPathAction(_ sender: NSMenuItem) {
     guard let (directory, action) = sender.representedObject as? (WorkspaceDirectory, PathAction),
-      titleContent.directory == directory, window.isVisible,
+      titleContent.directory?.hasSameDestination(as: directory) == true, window.isVisible,
       window.attachedSheet == nil
     else { return }
     let path = directory.path
@@ -436,7 +438,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     Task { [weak self] in
       let url = await onUtility { Self.existingDirectory(path) }
-      guard let self, self.titleContent.directory == directory, self.window.isVisible,
+      guard let self, self.titleContent.directory?.hasSameDestination(as: directory) == true,
+        self.window.isVisible,
         self.window.attachedSheet == nil
       else { return }
       guard let url else {
@@ -452,7 +455,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let project = currentProject
     if sidebarState.currentProjectID != project?.id { sidebarState.currentProjectID = project?.id }
     let content = WorkspaceTitleBarContent(
-      project: project, session: selectedSession,
+      project: project, session: selectedSession, rootAliases: rootAliases,
       quotas: snapshotValue?.quotas ?? [], now: now, display: quotaPreferences)
     if titleBar.rootView.content != content { titleBar.rootView.content = content }
     quotaPopover?.receive(quotaContent(now: now))
@@ -721,6 +724,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let previous = snapshotValue
     let preferredProject = selectedSession?.projectID
     snapshotValue = snapshot
+    if workspace != nil { checkDirectoryAliases(in: snapshot) }
     updateSystemMetrics(snapshot.system)
     if let changes = changesPopover, !changes.state.matchesProject(in: snapshot) {
       changesPopover?.close()
@@ -994,6 +998,35 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if welcome.rootView.project != project { welcome.rootView.project = project }
   }
 
+  // The core canonicalizes projects but keeps the actual launch path. Only
+  // compare new pairs, and never let a delayed result relabel a reused row.
+  private func checkDirectoryAliases(in snapshot: WorkspaceSnapshot) {
+    let projects = Dictionary(uniqueKeysWithValues: snapshot.projects.map { ($0.id, $0) })
+    var checks: [UUID: WorkspaceDirectory] = [:]
+    for session in snapshot.sessions {
+      guard let project = projects[session.projectID],
+        let directory = WorkspaceDirectory(project: project, session: session),
+        !directory.isRoot
+      else { continue }
+      checks[session.id] = directory
+    }
+    guard checks != directoryChecks else { return }
+    let pending = checks.filter { directoryChecks[$0.key] != $0.value }
+    directoryChecks = checks
+    rootAliases.formIntersection(checks.keys)
+    rootAliases.subtract(pending.keys)
+    guard !pending.isEmpty else { return }
+    Task { [weak self] in
+      let aliases = await onUtility { pending.filter { $0.value.refersToRoot() } }
+      guard let self, !aliases.isEmpty else { return }
+      let verified = aliases.filter { self.directoryChecks[$0.key] == $0.value }
+      guard !verified.isEmpty else { return }
+      self.rootAliases.formUnion(verified.keys)
+      self.updateSidebar()
+      self.updateTitle()
+    }
+  }
+
   private func updateWorkspacePresentation() {
     updateSidebar()
     updateTitle()
@@ -1062,7 +1095,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateSubcallObservation()
     let updated = WorkspaceSidebarContent(
       snapshot: snapshotValue, collapsed: sidebarPreferences.collapsed, selected: selection,
-      showCompanion: showsCompanion)
+      showCompanion: showsCompanion, rootAliases: rootAliases)
     if sidebarState.content != updated {
       sidebarState.content = updated
       updateActivity()

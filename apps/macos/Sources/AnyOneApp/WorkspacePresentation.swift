@@ -53,21 +53,39 @@ extension WorkspaceSnapshot.Session {
 
 // Git summaries are collected at the project root. The snapshot knows the
 // launch directory, not the branch of another checkout or a shell's later cd.
-struct WorkspaceDirectory: Equatable {
+struct WorkspaceDirectory: Equatable, Sendable {
   let projectID: Int64
   let root: String
   let path: String
+  let isRoot: Bool
 
-  init?(project: WorkspaceSnapshot.Project, session: WorkspaceSnapshot.Session?) {
+  init?(
+    project: WorkspaceSnapshot.Project, session: WorkspaceSnapshot.Session?,
+    rootAliases: Set<UUID> = []
+  ) {
     if let session, session.projectID != project.id { return nil }
     let path = session?.cwd ?? project.root
     guard path.hasPrefix("/"), !path.contains("\0") else { return nil }
     projectID = project.id
     root = project.root
     self.path = path
+    isRoot =
+      path.utf8.elementsEqual(root.utf8) || session.map { rootAliases.contains($0.id) } == true
   }
 
-  var isRoot: Bool { path.utf8.elementsEqual(root.utf8) }
+  // Called on a utility queue only. Keep the original spelling for actions.
+  func refersToRoot() -> Bool {
+    let project = URL(filePath: root, directoryHint: .isDirectory).resolvingSymlinksInPath()
+    let directory = URL(filePath: path, directoryHint: .isDirectory).resolvingSymlinksInPath()
+    var relationship = FileManager.URLRelationship.other
+    do {
+      try FileManager.default.getRelationship(
+        &relationship, ofDirectoryAt: project, toItemAt: directory)
+      return relationship == .same
+    } catch {
+      return false
+    }
+  }
 
   var description: String {
     (isRoot ? "项目根目录 " : "会话启动目录 ") + Self.display(path)
@@ -86,9 +104,15 @@ struct WorkspaceDirectory: Equatable {
     return Self.display(parts.count > 2 ? "…/" + parts.suffix(2).joined(separator: "/") : path)
   }
 
+  // A root alias can be confirmed while the menu is tracking. Its commands
+  // are still valid if the exact project and original path haven't changed.
+  func hasSameDestination(as other: Self) -> Bool {
+    projectID == other.projectID && root.utf8.elementsEqual(other.root.utf8)
+      && path.utf8.elementsEqual(other.path.utf8)
+  }
+
   static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.projectID == rhs.projectID && lhs.root.utf8.elementsEqual(rhs.root.utf8)
-      && lhs.path.utf8.elementsEqual(rhs.path.utf8)
+    lhs.isRoot == rhs.isRoot && lhs.hasSameDestination(as: rhs)
   }
 
   static func display(_ path: String) -> String {
@@ -538,7 +562,7 @@ struct WorkspaceSidebarContent: Equatable {
 
   init(
     snapshot: WorkspaceSnapshot? = nil, collapsed: Set<Int64> = [], selected: UUID? = nil,
-    showCompanion: Bool = true
+    showCompanion: Bool = true, rootAliases: Set<UUID> = []
   ) {
     self.selected = selected
     daemonOutdated = snapshot?.daemonOutdated ?? false
@@ -598,7 +622,8 @@ struct WorkspaceSidebarContent: Equatable {
             activity: category,
             inShell: session.shellAgent != nil, hasExited: session.finishedRunUS > 0,
             archivableRun: close == .archive ? session.finishedRun : nil,
-            directory: WorkspaceDirectory(project: project, session: session))
+            directory: WorkspaceDirectory(
+              project: project, session: session, rootAliases: rootAliases))
         })
     }
     bridge = points
