@@ -93,14 +93,16 @@ impl State {
 
     pub(super) fn listed(&mut self, result: Result<Vec<RemoteSession>, RuntimeError>) {
         self.inventory.listing = false;
-        match self.apply_list(result) {
-            Ok(()) => self.finish_listed(),
-            Err(error) => {
-                self.finish_list_failed();
-                self.warn(error);
-            }
+        if self.finish_reservation(&result) {
+            // This is a projected inventory. It must never invalidate the
+            // original attachment before the storage transaction succeeds.
+            return;
+        }
+        if let Err(error) = self.apply_list(result) {
+            self.warn(error);
         }
         self.close_list_finished(Instant::now());
+        self.confirm_finish();
     }
 
     pub(super) fn apply_list(
@@ -117,6 +119,7 @@ impl State {
                 self.inventory.incompatible = false;
                 self.inventory.retry_delay = Duration::ZERO;
                 let result = self.reconcile(sessions);
+                self.check_exited_workers();
                 self.subcalls.reconciled();
                 result
             }
@@ -299,6 +302,9 @@ impl State {
                 self.mark_spawned(index, remote.pid)?;
             }
             let s = &mut self.sessions[index];
+            // Each PTY leader calls setsid before exec. Retain this in memory
+            // even after record_exit clears the old process fingerprint.
+            s.terminal_sid = (remote.pid > 1).then_some(remote.pid);
             let remaining = remote.group_alive && !s.row.closing;
             if s.remaining_processes != remaining {
                 s.remaining_processes = remaining;

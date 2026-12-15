@@ -43,6 +43,8 @@ pub(super) struct Session {
     pub close_ticket: Option<u64>,
     pub archive_retry_at: Option<Instant>,
     pub remaining_processes: bool,
+    pub workers: Option<Vec<crate::observe::processes::Fingerprint>>,
+    pub terminal_sid: Option<i32>,
     pub exit_screen_empty: bool,
     pub check_exit_screen: bool,
     pub visible: bool,
@@ -71,6 +73,8 @@ impl Session {
             close_ticket: None,
             archive_retry_at: None,
             remaining_processes: false,
+            workers: None,
+            terminal_sid: None,
             exit_screen_empty: false,
             check_exit_screen: false,
             visible: false,
@@ -127,6 +131,14 @@ impl Session {
                 .unwrap_or_else(|| row.created_at.saturating_mul(1000))
                 .max(1),
         )
+    }
+
+    pub(super) fn has_background_work(&self) -> bool {
+        self.remaining_processes
+            || self
+                .workers
+                .as_ref()
+                .is_some_and(|workers| !workers.is_empty())
     }
 
     pub(super) fn ended(&self) -> bool {

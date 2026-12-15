@@ -240,6 +240,7 @@ impl ListMode {
 pub(super) enum Command {
     Spawn(Spawn, Option<ResolvedSpawn>, SpawnReply),
     ListSessions(ListMode, Vec<Uuid>),
+    ResolveExited(bool),
     SuspendDaemon(u64),
     UnsuspendDaemon,
     Attach(Uuid, Size, AnyoneOptionAsAlt, AttachReply),
@@ -464,7 +465,11 @@ impl Runtime {
         self.daemon_command(Command::ListSessions(ListMode::Observe, Vec::new()))
     }
 
-    pub(crate) fn release_exited(&self, uuids: Vec<Uuid>) -> Result<(), Error> {
+    pub(crate) fn resolve_exited(&self, commit: bool) -> Result<(), Error> {
+        self.daemon_command(Command::ResolveExited(commit))
+    }
+
+    pub(crate) fn reserve_exited(&self, uuids: Vec<Uuid>) -> Result<(), Error> {
         self.daemon_command(Command::ListSessions(ListMode::Observe, uuids))
     }
 

@@ -361,17 +361,71 @@ fn reopened_sessions_keep_the_same_order_as_cold_start() {
     assert_eq!(ids(&cold), [a, b]);
 }
 
+struct OldProcess(std::process::Child);
+impl Drop for OldProcess {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+#[test]
+fn a_verified_session_marker_blocks_archive_and_dormant_recovery_without_a_pty() {
+    use crate::io::test_support::session_marker_child;
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut store = store::Store::open_at(&f.home).unwrap().0;
+    let p = add_project(&mut store, &f.project, "Independent");
+    let id = exited(&mut store, p, &f.project, 1);
+    let other = exited(&mut store, p, &f.project, 4);
+    drop(store);
+    let mut client = f.open();
+    client.snapshot(|s| {
+        s.daemon_alive_sessions_valid && session(s, id).is_some_and(|s| !s.remaining_processes)
+    });
+    // The tool becomes visible only *after* a user could have opened the sheet.
+    let child = OldProcess(session_marker_child(model::uuid_text(&id)));
+    eventually(|| {
+        matches!(
+            crate::observe::session_process(id.as_bytes()),
+            Ok(crate::observe::SessionProcess::Running)
+        )
+    });
+    let req = client
+        .workspace
+        .finish_exited(vec![(other, 1), (id, 1)], false)
+        .unwrap();
+    assert!(matches!(client.result(req), Err(Error::OldProcessRunning)));
+    assert!(row(&f.home, other).archived.is_none());
+    let req = client.workspace.finish_exited(vec![(id, 1)], true).unwrap();
+    assert!(matches!(client.result(req), Err(Error::OldProcessRunning)));
+    assert!(row(&f.home, id).archived.is_none());
+    client.snapshot(|s| session(s, id).is_some_and(|s| s.remaining_processes));
+    client.queued.clear();
+    drop(child);
+    client.snapshot(|s| session(s, id).is_some_and(|s| !s.remaining_processes));
+    let req = client.workspace.finish_exited(vec![(id, 1)], true).unwrap();
+    assert_eq!(client.result(req).unwrap(), Outcome::Session(id));
+    // Even a completed archive is not permission to race a newly visible tool.
+    let _child = OldProcess(session_marker_child(model::uuid_text(&id)));
+    eventually(|| {
+        matches!(
+            crate::observe::session_process(id.as_bytes()),
+            Ok(crate::observe::SessionProcess::Running)
+        )
+    });
+    let focus = client.workspace.focus(id).unwrap();
+    assert!(matches!(
+        client.result(focus),
+        Err(Error::OldProcessRunning)
+    ));
+    assert!(remote_list(&f.home).is_empty());
+}
+
 #[test]
 fn reopening_a_failed_launch_preserves_the_session_marker_check() {
     use crate::{io::test_support::session_marker_child, observe::SessionProcess};
-    struct OldProcess(std::process::Child);
-    impl Drop for OldProcess {
-        fn drop(&mut self) {
-            drop(self.0.stdin.take());
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
     f.warm();
@@ -709,37 +763,139 @@ fn unobserved_child_keeps_its_pty_across_exit_archive_reopen_and_reattach() {
 }
 
 #[test]
-fn archive_failure_rolls_back_the_entire_batch_without_scheduling_a_close() {
-    let home = temp();
-    let f = Fixture::new(home.path());
+fn failed_archive_and_reopen_preserve_both_output_rings_across_app_restart() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    script(&f.bin.join("claude"), "printf 'first screen'");
+    script(&f.bin.join("pi"), "printf 'second screen'");
     f.warm();
-    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
-    let project = add_project(&mut store, &f.project, "Rollback");
-    let first = exited(&mut store, project, &f.project, 1);
-    let second = exited(&mut store, project, &f.project, 5);
-    drop(store);
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let first = client.launch(&f.project, project, 1);
+    let second = client.launch(&f.project, project, 4);
+    let (snap, ..) = client.snapshot(|s| {
+        [first, second].iter().all(|id| {
+            session(s, *id).is_some_and(|s| {
+                s.finished_run.is_some() && !s.verifying_exit && !s.remaining_processes
+            })
+        })
+    });
+    let runs = [first, second].map(|id| (id, session(&snap, id).unwrap().finished_run.unwrap()));
     let connection = Connection::open(f.home.join("anyone.db")).unwrap();
     connection
         .execute_batch(&format!(
             "CREATE TRIGGER fail_last BEFORE UPDATE OF archived_at ON sessions
-         WHEN OLD.id='{}' BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+         WHEN OLD.id='{}' BEGIN SELECT RAISE(ABORT,'fixture'); END;
+         CREATE TRIGGER fail_reopen BEFORE UPDATE OF state ON sessions
+         WHEN NEW.state='Dormant' BEGIN SELECT RAISE(ABORT,'fixture'); END;",
             model::uuid_text(&second)
         ))
         .unwrap();
+    for (targets, reopen) in [(runs.to_vec(), false), (vec![runs[0]], true)] {
+        let request = client.workspace.finish_exited(targets, reopen).unwrap();
+        assert!(matches!(client.result(request), Err(Error::Store(_))));
+        for id in [first, second] {
+            let r = row(&f.home, id);
+            assert!(!r.closing && r.archived.is_none());
+        }
+        assert_eq!(remote_list(&f.home).len(), 2);
+        assert!(history(&mut client, None, "").is_empty());
+    }
+    connection
+        .execute_batch("DROP TRIGGER fail_last; DROP TRIGGER fail_reopen")
+        .unwrap();
+    drop(connection);
+    client.workspace.close();
     let mut client = f.open();
     client.snapshot(|s| s.daemon_alive_sessions_valid);
-    let runs = vec![(first, 1), (second, 1)];
-    let req = client.workspace.finish_exited(runs.clone(), false).unwrap();
-    assert!(matches!(client.result(req), Err(Error::Store(_))));
-    for id in [first, second] {
-        let r = row(&f.home, id);
-        assert!(!r.closing && r.archived.is_none());
+    for (id, text) in [(first, "first screen"), (second, "second screen")] {
+        let focus = client.workspace.focus(id).unwrap();
+        client.result(focus).unwrap();
+        let (snapshot, ..) =
+            client.snapshot(|s| session(s, id).is_some_and(|s| s.core_id.is_some()));
+        let core = session(&snapshot, id).unwrap().core_id.unwrap();
+        eventually(|| {
+            client
+                .workspace
+                .runtime()
+                .screen_text(core)
+                .is_ok_and(|s| s.contains(text))
+        });
     }
-    assert!(history(&mut client, None, "").is_empty());
-    connection.execute_batch("DROP TRIGGER fail_last").unwrap();
-    let req = client.workspace.finish_exited(runs, false).unwrap();
+    let req = client
+        .workspace
+        .finish_exited(runs.to_vec(), false)
+        .unwrap();
     assert_eq!(client.result(req).unwrap(), Outcome::Done);
     assert_eq!(history(&mut client, None, "").len(), 2);
+    eventually(|| remote_list(&f.home).is_empty());
+}
+
+#[test]
+fn a_marked_tool_in_a_new_group_blocks_both_actions_until_it_exits() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    // No inherited PTY descriptor or Agent invocation. macOS can hide
+    // /bin/sh's environment, but its session ID still identifies the owner.
+    script(
+        &f.bin.join("claude"),
+        r#"
+        /usr/bin/perl -MPOSIX -e '
+            if (fork() == 0) {
+                POSIX::setpgid(0,0) == 0 or die;
+                open(STDIN,"<","/dev/null") or die;
+                open(STDOUT,">","/dev/null") or die;
+                open(STDERR,">","/dev/null") or die;
+                exec "/bin/sh","-c",q{
+                    echo "$$" > "$HOME/worker"
+                    i=0
+                    while [ ! -e "$HOME/finish" ] && [ -d "$HOME" ] && [ "$i" -lt 1000 ]; do
+                        i=$((i+1))
+                        /bin/sleep .025
+                    done
+                };
+            }
+        '
+        while [ ! -s "$HOME/worker" ]; do /bin/sleep .02; done
+        printf 'leader ended'
+    "#,
+    );
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let id = client.launch(&f.project, project, 1);
+    let (busy, ..) = client.snapshot(|s| session(s, id).is_some_and(|s| s.remaining_processes));
+    let run = (id, session(&busy, id).unwrap().finished_run.unwrap());
+    let pid: i32 = fs::read_to_string(f.home.join("worker"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: getpgid only queries the process's current group.
+    assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+    let remote = remote_list(&f.home).pop().unwrap();
+    assert_eq!(remote.exit, Some(Exit::Code(0)));
+    assert_ne!(remote.pid, pid);
+    // SAFETY: read-only session query against the isolated fixture.
+    assert_eq!(unsafe { libc::getsid(pid) }, remote.pid);
+    assert!(!remote.group_alive);
+    client.workspace.close();
+    let mut client = f.open();
+    client.snapshot(|s| session(s, id).is_some_and(|s| s.remaining_processes));
+    for reopen in [false, true] {
+        let req = client.workspace.finish_exited(vec![run], reopen).unwrap();
+        assert!(matches!(client.result(req), Err(Error::OldProcessRunning)));
+        assert!(row(&f.home, id).archived.is_none());
+        assert_eq!(remote_list(&f.home).len(), 1);
+    }
+    fs::write(f.home.join("finish"), []).unwrap();
+    client.snapshot(|s| {
+        session(s, id).is_some_and(|s| !s.remaining_processes && s.finished_run == Some(run.1))
+    });
+    eventually(|| crate::observe::start_time(pid).is_ok_and(|p| p.is_none()));
+    let req = client.workspace.finish_exited(vec![run], true).unwrap();
+    assert_eq!(client.result(req).unwrap(), Outcome::Session(id));
+    assert_eq!(row(&f.home, id).state, "Dormant");
 }
 
 #[test]
@@ -772,7 +928,7 @@ fn loss_of_release_reply_and_an_old_peer_never_authorize_close() {
             format!("fixture{}", protocol::RELEASE_SUFFIX),
         );
         list(&mut conn, vec![retained.clone()]);
-        let Some(Request::ReleaseExited { uuids, .. }) = request(&mut conn) else {
+        let Some(Request::ReserveExited { uuids, .. }) = request(&mut conn) else {
             panic!("expected a conditional batch")
         };
         assert_eq!(uuids, [local, id]);

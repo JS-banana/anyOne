@@ -209,11 +209,11 @@ impl State {
                     pid: row.pid,
                     pid_started_at: row.pid_started_at,
                     finished_run: s.finished_run(),
-                    remaining_processes: s.remaining_processes,
+                    remaining_processes: s.has_background_work(),
                     verifying_exit: s.check_exit_screen
                         && !s.remaining_processes
                         && s.core_id.is_some(),
-                    exit_screen_empty: !s.remaining_processes
+                    exit_screen_empty: !s.has_background_work()
                         && s.ended()
                         && (s.exit_screen_empty || (s.core_id.is_none() && s.remote.is_none())),
                     last_exit_code: row.last_exit_code,

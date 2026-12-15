@@ -11,6 +11,7 @@ pub(super) struct Closing {
     next_ticket: u64,
     waiting: VecDeque<Finish>,
     releasing: Option<Finish>,
+    confirming: Option<(CommandId, Outcome)>,
 }
 
 struct Finish {
@@ -36,7 +37,82 @@ impl State {
     }
 
     fn awaiting_release_or_output(&self) -> bool {
-        self.awaiting_uuid_release() || self.sessions.iter().any(|s| s.remaining_processes)
+        self.awaiting_uuid_release() || self.sessions.iter().any(|s| s.has_background_work())
+    }
+
+    // Recheck only newly ended sessions and ones known to have workers.
+    // A settled, idle workspace does not poll process environments.
+    pub(super) fn check_exited_workers(&mut self) {
+        let targets = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.finished_run().is_some()
+                    && !s.remaining_processes
+                    && s.workers.as_ref().is_none_or(|workers| !workers.is_empty())
+            })
+            .map(|s| s.uuid)
+            .collect();
+        if let Err(error) = self.refresh_workers(&targets) {
+            self.warn(error);
+        }
+    }
+
+    fn refresh_workers(&mut self, targets: &HashSet<Uuid>) -> Result<(), Error> {
+        use crate::observe::{self, OldProcess};
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let mut terminals = std::collections::HashMap::new();
+        for s in &self.sessions {
+            // A recycled leader PID must never identify a new session.
+            if targets.contains(&s.uuid)
+                && let Some(sid) = s.terminal_sid
+                && observe::start_time(sid)
+                    .map_err(|_| Error::OldProcessUnavailable)?
+                    .is_none()
+            {
+                terminals.insert(sid, s.uuid);
+            }
+        }
+        let mut found = observe::session_workers(targets, &terminals)
+            .map_err(|_| Error::OldProcessUnavailable)?;
+        for s in &mut self.sessions {
+            if !targets.contains(&s.uuid) {
+                continue;
+            }
+            let was_busy = s.has_background_work();
+            let mut workers = found.remove(&s.uuid).unwrap_or_default();
+            // Once attributed, keep an exec'd or temporarily unreadable worker
+            // until its original PID/start-time fingerprint has actually gone.
+            for old in s.workers.take().into_iter().flatten() {
+                if !workers.contains(&old)
+                    && !matches!(
+                        observe::confirm_old_process(old.pid, old.started_at),
+                        Ok(OldProcess::Gone)
+                    )
+                {
+                    workers.push(old);
+                }
+            }
+            s.workers = Some(workers);
+            self.push.pending |= s.has_background_work() != was_busy;
+        }
+        Ok(())
+    }
+
+    fn check_batch_workers(&mut self, job: &Finish) -> Result<(), Error> {
+        let targets = job.runs.iter().map(|(id, _)| *id).collect();
+        self.refresh_workers(&targets)?;
+        if self
+            .sessions
+            .iter()
+            .any(|s| targets.contains(&s.uuid) && s.has_background_work())
+        {
+            self.schedule_close_list();
+            return Err(Error::OldProcessRunning);
+        }
+        Ok(())
     }
 
     fn schedule_close_list(&mut self) {
@@ -223,7 +299,7 @@ impl State {
             {
                 return Err(Error::Invalid);
             }
-            if s.remaining_processes {
+            if s.has_background_work() {
                 return Err(Error::OldProcessRunning);
             }
         }
@@ -281,34 +357,92 @@ impl State {
             self.read_session_tap(index);
             self.save_transcript(index, Instant::now())?;
         }
+        self.check_batch_workers(job)?;
         let ids = job.runs.iter().map(|&(id, _)| id).collect();
-        self.runtime.release_exited(ids).map_err(Error::Runtime)?;
+        self.runtime.reserve_exited(ids).map_err(Error::Runtime)?;
         Ok(true)
     }
 
     pub(super) fn finish_list_failed(&mut self) {
+        if let Some((request, _)) = self.closing.confirming.take() {
+            self.complete(request, Err(Error::Runtime(RuntimeError::System)));
+        }
         if let Some(job) = self.closing.releasing.take() {
+            let _ = self.runtime.resolve_exited(false);
             self.complete(job.request, Err(Error::Runtime(RuntimeError::System)));
         }
     }
 
-    pub(super) fn finish_listed(&mut self) {
+    pub(super) fn finish_reservation(
+        &mut self,
+        reply: &Result<Vec<anyoned::protocol::Session>, RuntimeError>,
+    ) -> bool {
         let Some(job) = self.closing.releasing.take() else {
-            return;
+            return false;
         };
-        let result = self.commit_finish(&job);
+        let result = match reply {
+            Err(error) => Err(Error::Runtime(error.clone())),
+            Ok(rows) => self.commit_finish(&job, rows),
+        };
+        // The socket command is ordered before any subsequent focus/launch.
+        // On a lost connection the daemon cancels its reservation instead.
+        if let Err(error) = self.runtime.resolve_exited(result.is_ok()) {
+            self.warn(Error::Runtime(error));
+        }
+        if let Ok(outcome) = result
+            && self.inventory.release_exited
+        {
+            // A projected List does not prove that a UUID can be reused.
+            // Keep subsequent actions behind the ordinary List barrier until
+            // the owner has processed the commit, even across reconnection.
+            self.closing.confirming = Some((job.request, outcome));
+            self.list_sessions();
+            return true;
+        }
+        let projected = reply.as_ref().is_ok_and(|rows| {
+            !rows
+                .iter()
+                .any(|r| job.runs.iter().any(|(id, _)| r.uuid == *id))
+        });
         self.push_snapshot();
         self.complete(job.request, result);
+        projected
     }
 
-    fn commit_finish(&mut self, job: &Finish) -> Result<Outcome, Error> {
+    pub(super) fn confirm_finish(&mut self) {
+        let Some((request, outcome)) = self.closing.confirming.take() else {
+            return;
+        };
+        let result = match outcome {
+            Outcome::Session(id)
+                if !self.inventory.known
+                    || !self.index(id).is_ok_and(|i| {
+                        self.sessions[i].uuid_released
+                            && self.sessions[i].lifecycle() == Lifecycle::Dormant
+                    }) =>
+            {
+                Err(Error::OldProcessUnavailable)
+            }
+            _ => Ok(outcome),
+        };
+        self.push_snapshot();
+        self.complete(request, result);
+    }
+
+    fn commit_finish(
+        &mut self,
+        job: &Finish,
+        rows: &[anyoned::protocol::Session],
+    ) -> Result<Outcome, Error> {
         self.validate_finish(job)?;
         let mut indices = Vec::with_capacity(job.runs.len());
         for &(uuid, _) in &job.runs {
             let index = self.index(uuid)?;
             let s = &self.sessions[index];
-            if !s.uuid_released {
-                return Err(if self.inventory.release_exited {
+            if let Some(remote) = rows.iter().find(|r| r.uuid == uuid) {
+                return Err(if remote.group_alive {
+                    Error::OldProcessRunning
+                } else if self.inventory.release_exited {
                     Error::Invalid
                 } else {
                     Error::Runtime(RuntimeError::DaemonChanged)
@@ -319,17 +453,20 @@ impl State {
             }
             indices.push(index);
         }
-        self.store
-            .archive_finished(job.runs.iter().map(|(id, _)| model::uuid_text(id)), now()?)?;
+        self.check_batch_workers(job)?;
+        let (first, _) = &job.runs[0];
+        let reopened = self.store.archive_finished(
+            job.runs.iter().map(|(id, _)| model::uuid_text(id)),
+            now()?,
+            job.reopen.then(|| model::uuid_text(first)),
+        )?;
         indices.sort_unstable();
         for index in indices.into_iter().rev() {
             self.remove_archived(index);
         }
-        if job.reopen {
-            // Reuse history's transaction. Only an explicit and still-current
-            // foreground selection can launch the CLI.
-            self.reopen_session(Some(job.runs[0].0))
-                .map(Outcome::Session)
+        if let Some(row) = reopened {
+            self.restore_reopened(*first, row);
+            Ok(Outcome::Session(*first))
         } else {
             Ok(Outcome::Done)
         }

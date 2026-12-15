@@ -102,13 +102,17 @@ impl State {
                     store::Error::NotFound => Error::NotFound,
                     error => error.into(),
                 })?;
+        self.restore_reopened(uuid, reopened);
+        Ok(uuid)
+    }
+
+    pub(super) fn restore_reopened(&mut self, uuid: Uuid, reopened: store::ReopenedSession) {
         let mut session = Session::new(uuid, reopened.row);
         session
             .transcripts
             .restore(&session.row, reopened.transcripts);
         self.insert_ordered_session(session);
         self.refresh_history();
-        Ok(uuid)
     }
 
     pub(super) fn refresh_history(&mut self) {

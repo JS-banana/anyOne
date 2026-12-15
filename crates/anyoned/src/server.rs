@@ -102,6 +102,9 @@ pub struct Server {
     clients: HashMap<usize, Client>,
     sessions: BTreeMap<Uuid, Session>,
     session_ids: HashMap<usize, Uuid>,
+    // Uncommitted retirements retain their entire PTY ring. A lost reply
+    // cannot turn a subsequent reconnect into a blank terminal.
+    reservations: HashMap<Uuid, (usize, u32)>,
     reap_only: Vec<libc::pid_t>,
     next_id: usize,
     stopping: bool,
@@ -149,6 +152,7 @@ impl Server {
             clients: HashMap::new(),
             sessions: BTreeMap::new(),
             session_ids: HashMap::new(),
+            reservations: HashMap::new(),
             reap_only: Vec::new(),
             next_id: 1,
             stopping: false,
@@ -456,6 +460,7 @@ impl Server {
     }
 
     fn release(&mut self, id: usize, client: Client) {
+        self.reservations.retain(|_, (owner, _)| *owner != id);
         for cursor in client.cursors {
             if let Some(s) = self.sessions.get_mut(&cursor.uuid)
                 && s.owner == Some(id)
@@ -655,7 +660,7 @@ impl Server {
                 return;
             }
             (Request::Shutdown { .. }, _) => {
-                if self.sessions.values_mut().any(Session::alive) {
+                if !self.reservations.is_empty() || self.sessions.values_mut().any(Session::alive) {
                     Err(ErrorCode::Busy)
                 } else {
                     self.stopping = true;
@@ -739,6 +744,9 @@ impl Server {
                 }));
             }
             Request::Attach { uuid, from, .. } => {
+                if self.reservations.contains_key(&uuid) {
+                    return Err(ErrorCode::Busy);
+                }
                 let s = self
                     .sessions
                     .get_mut(&uuid)
@@ -821,9 +829,28 @@ impl Server {
                 }
             }
             Request::Close { uuid, .. } => {
+                if self.reservations.contains_key(&uuid) {
+                    return Err(ErrorCode::Busy);
+                }
                 self.session(uuid)?.start_close(Instant::now());
             }
-            Request::List { .. } | Request::ReleaseExited { .. } => {
+            Request::ResolveExited {
+                reservation,
+                commit,
+                ..
+            } => {
+                self.reservations.retain(|uuid, key| {
+                    if *key != (id, reservation) {
+                        return true;
+                    }
+                    if commit && let Some(session) = self.sessions.remove(uuid) {
+                        client.detach(*uuid);
+                        self.session_ids.remove(&session.id);
+                    }
+                    false
+                });
+            }
+            Request::List { .. } | Request::ReserveExited { .. } => {
                 // Validate the entire batch on the PTY owner thread. A busy
                 // target leaves *all* rings intact. Missing UUIDs are already
                 // released and make retry after a lost reply idempotent.
@@ -835,14 +862,16 @@ impl Server {
                     })
                 };
                 let release = match request {
-                    Request::ReleaseExited { uuids, .. }
-                        if uuids.iter().all(|uuid| {
-                            self.sessions.get_mut(uuid).is_none_or(|s| {
-                                s.owner.is_none_or(|owner| owner == id)
-                                    && !unread(*uuid, s.ring.tail())
-                                    && s.can_release()
-                            })
-                        }) =>
+                    Request::ReserveExited { uuids, .. }
+                        if !self.reservations.values().any(|(peer, _)| *peer == id)
+                            && uuids.iter().all(|uuid| {
+                                self.sessions.get_mut(uuid).is_none_or(|s| {
+                                    !self.reservations.contains_key(uuid)
+                                        && s.owner.is_none_or(|owner| owner == id)
+                                        && !unread(*uuid, s.ring.tail())
+                                        && s.can_release()
+                                })
+                            }) =>
                     {
                         uuids.into_iter().collect::<std::collections::HashSet<_>>()
                     }
@@ -864,11 +893,11 @@ impl Server {
                 }
                 .encode()
                 .map_err(|_| ErrorCode::TooLarge)?;
-                // Do not discard a retained screen if encoding List failed.
+                // Only this reply projects the post-retirement inventory.
+                // Keep both the ring and UUID until this peer commits.
                 for uuid in release {
-                    if let Some(session) = self.sessions.remove(&uuid) {
-                        client.detach(uuid);
-                        self.session_ids.remove(&session.id);
+                    if self.sessions.contains_key(&uuid) {
+                        self.reservations.insert(uuid, (id, request_id));
                     }
                 }
                 client.enqueue_encoded(bytes);

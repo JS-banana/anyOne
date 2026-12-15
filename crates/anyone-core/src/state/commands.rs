@@ -539,7 +539,7 @@ impl State {
         if self.sessions.iter().any(|s| {
             s.row.project_id == id
                 && (!s.ended()
-                    || s.remaining_processes
+                    || s.has_background_work()
                     || s.check_exit_screen
                     || s.displaced
                     || self.subcalls.has_running(s.uuid)
@@ -921,6 +921,8 @@ impl State {
         }
         s.exit_screen_empty = false;
         s.remaining_processes = false;
+        s.workers = None;
+        s.terminal_sid = Some(pid);
         s.check_exit_screen = false;
         s.row.state = state.as_str().into();
         s.row.last_active_at = time;

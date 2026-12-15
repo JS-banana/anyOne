@@ -126,6 +126,9 @@ struct Driver<'a> {
     send_activity_watermark: bool,
     socket: Option<Socket>,
     release_exited: bool,
+    // At most one reservation under the workspace inventory barrier.
+    // Request IDs have meaning only on the socket that issued them.
+    reservation: Option<u32>,
     outdated_daemon: Option<(u64, OutdatedPeer)>,
     daemon_suspended: bool,
     home: Option<PathBuf>,
@@ -156,6 +159,7 @@ impl<'a> Driver<'a> {
             send_activity_watermark: false,
             socket: None,
             release_exited: false,
+            reservation: None,
             outdated_daemon: None,
             daemon_suspended: false,
             home,
@@ -317,14 +321,15 @@ impl<'a> Driver<'a> {
                     );
                     // Never substitute Close: an older peer may still own
                     // live groups. Its ordinary List can prove absence only.
-                    self.control(if self.release_exited && !release.is_empty() {
-                        Request::ReleaseExited {
+                    if self.release_exited && !release.is_empty() {
+                        self.reservation = Some(request_id);
+                        self.control(Request::ReserveExited {
                             request_id,
                             uuids: release,
-                        }
+                        });
                     } else {
-                        Request::List { request_id }
-                    });
+                        self.control(Request::List { request_id });
+                    }
                 }
                 Err(error) => report_list(mode, self.remote_event.as_deref(), callback, Err(error)),
             },
@@ -988,6 +993,7 @@ impl<'a> Driver<'a> {
     }
 
     fn disconnect(&mut self, callback: &Callback) {
+        self.reservation = None;
         if self.socket.take().is_some() {
             // Invalidate the workspace inventory before waking request waiters.
             self.report_remote(RemoteEvent::Disconnected);
@@ -1526,6 +1532,15 @@ impl<'a> Driver<'a> {
                             uuid,
                         });
                     }
+                }
+            }
+            Command::ResolveExited(commit) => {
+                if let Some(reservation) = self.reservation.take() {
+                    self.control(Request::ResolveExited {
+                        request_id: 0,
+                        reservation,
+                        commit,
+                    });
                 }
             }
             Command::WatchExit(uuid, pid) => self.watch_exit(uuid, pid),

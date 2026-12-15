@@ -1251,7 +1251,7 @@ fn conditional_release_rechecks_every_group_before_retiring_any_ring() {
         let release = |peer: &mut UnixStream, request_id| {
             send(
                 peer,
-                Request::ReleaseExited {
+                Request::ReserveExited {
                     request_id,
                     uuids: vec![spare, busy],
                 },
@@ -1291,7 +1291,95 @@ fn conditional_release_rechecks_every_group_before_retiring_any_ring() {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(release(&mut peer, 5).is_empty());
-        assert!(release(&mut peer, 6).is_empty());
+        send(
+            &mut peer,
+            Request::ResolveExited {
+                request_id: 6,
+                reservation: 5,
+                commit: false,
+            },
+        );
+        assert!(matches!(recv(&mut peer), Message::Ok { request_id: 6 }));
+        send(&mut peer, Request::List { request_id: 7 });
+        assert!(matches!(recv(&mut peer), Message::Sessions{sessions,..} if sessions.len()==2));
+        assert!(release(&mut peer, 8).is_empty());
+        send(
+            &mut peer,
+            Request::ResolveExited {
+                request_id: 9,
+                reservation: 8,
+                commit: true,
+            },
+        );
+        assert!(matches!(recv(&mut peer), Message::Ok { request_id: 9 }));
+        send(&mut peer, Request::List { request_id: 10 });
+        assert!(matches!(recv(&mut peer), Message::Sessions{sessions,..} if sessions.is_empty()));
+        stop.request().unwrap();
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn abandoning_a_reservation_releases_ownership_without_discarding_output() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let mut server = Server::open(Config::new(home.path())).unwrap();
+    let uuid = uuid(1);
+    let (_, mut first) = add_session(&mut server, home.path(), uuid, "printf 'recover me'");
+    let (second_id, second, mut next) = client_pair(&mut server);
+    server.clients.insert(second_id, second);
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| server.serve(Some(&stop)).unwrap());
+        let _guard = StopOnDrop(&stop);
+        until(&mut first, |msg| matches!(msg, Message::Exit { .. }));
+        send(
+            &mut first,
+            Request::ReserveExited {
+                request_id: 2,
+                uuids: vec![uuid],
+            },
+        );
+        assert!(matches!(recv(&mut first),Message::Sessions{sessions,..} if sessions.is_empty()));
+        // A second connection cannot commit the reservation or displace it.
+        send(
+            &mut next,
+            Request::ResolveExited {
+                request_id: 3,
+                reservation: 2,
+                commit: true,
+            },
+        );
+        assert!(matches!(recv(&mut next), Message::Ok { request_id: 3 }));
+        let attach = || Request::Attach {
+            request_id: 4,
+            uuid,
+            from: 0,
+        };
+        send(&mut next, attach());
+        assert!(matches!(
+            recv(&mut next),
+            Message::Error {
+                code: ErrorCode::Busy,
+                ..
+            }
+        ));
+        drop(first);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            send(&mut next, attach());
+            match recv(&mut next) {
+                Message::Attached {
+                    exit: Some(Exit::Code(0)),
+                    ..
+                } => break,
+                Message::Error {
+                    code: ErrorCode::Busy,
+                    ..
+                } if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                other => panic!("failed to reattach: {other:?}"),
+            }
+        }
+        assert!(matches!(recv(&mut next),Message::Output{bytes,..} if bytes==b"recover me"));
         stop.request().unwrap();
         worker.join().unwrap();
     });

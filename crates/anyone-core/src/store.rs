@@ -764,13 +764,14 @@ impl Store {
         )
     }
 
-    /// Conditional retirement has already released these UUIDs. Never leave
+    /// The daemon is retaining the output until this transaction commits. Never leave
     /// an instruction to terminate processes for the next app instance.
     pub(crate) fn archive_finished<'a>(
         &mut self,
         ids: impl Iterator<Item = &'a str>,
         archived_at: i64,
-    ) -> Result<(), Error> {
+        reopen: Option<&str>,
+    ) -> Result<Option<ReopenedSession>, Error> {
         let tx = self.conn.transaction()?;
         for id in ids {
             require_record(tx.execute(
@@ -780,8 +781,9 @@ impl Store {
                 params![id, archived_at],
             )?)?;
         }
+        let reopened = reopen.map(|id| Self::reopen_in(&tx, id)).transpose()?;
         tx.commit()?;
-        Ok(())
+        Ok(reopened)
     }
 
     pub(crate) fn archived_sessions(
@@ -828,6 +830,12 @@ impl Store {
 
     pub(crate) fn reopen_session(&mut self, id: &str) -> Result<ReopenedSession, Error> {
         let tx = self.conn.transaction()?;
+        let row = Self::reopen_in(&tx, id)?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    fn reopen_in(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<ReopenedSession, Error> {
         // An exit code or signal proves the original process exited. Preserve
         // fingerprints and uncertain dispatches for the ordinary recovery checks.
         tx.execute(
@@ -847,10 +855,9 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::NotFound)?;
-        let transcripts = transcripts::load(&tx, Some(id))?
+        let transcripts = transcripts::load(tx, Some(id))?
             .remove(id)
             .unwrap_or_default();
-        tx.commit()?;
         Ok(ReopenedSession { row, transcripts })
     }
 
