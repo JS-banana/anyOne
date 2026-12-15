@@ -9,6 +9,7 @@ import SwiftUI
   static let controls: CGFloat = 116
   static let markerWidth: CGFloat = 108
   static let quotaWidth: CGFloat = 308
+  let activityWidth: CGFloat
   let leading: CGFloat
   let pathWidth: CGFloat
   let quotaX: CGFloat
@@ -25,9 +26,12 @@ import SwiftUI
     }
   }
 
-  init(width: CGFloat, marked: Bool, quotas: Bool, metrics: Bool) {
-    leading = Self.controls + (marked ? Self.markerWidth + 8 : 0)
+  init(width: CGFloat, marked: Bool, quotas: Bool, metrics: Bool, activity: Bool = false) {
     let capsule = quotas ? Self.quotaWidth : 0
+    let base = Self.controls + (marked ? Self.markerWidth + 8 : 0)
+    let available = width - base - 76 - 12 - capsule - Self.trailing(.minimal)
+    activityWidth = activity ? (available >= 92 ? 92 : 36) : 0
+    leading = base + activityWidth
     let minimum = leading + 76 + 12 + capsule
     if metrics && width >= minimum + Self.trailing(.full) + 68 {
       detail = .full
@@ -50,6 +54,9 @@ struct WorkspaceTitleBar: View {
   var content = WorkspaceTitleBarContent()
   var showSystemMetrics = false
   var notice: CompanionNotice?
+  var activity: WorkspaceSidebarContent.Activity.Badge?
+  var openActivity: () -> Void = {}
+  var registerActivity: (NSView) -> Void = { _ in }
   var companionX: CGFloat = 150
   var openNotice: () -> Void = {}
   var openPath: () -> Void = {}
@@ -62,7 +69,7 @@ struct WorkspaceTitleBar: View {
     GeometryReader { geometry in
       let slots = Layout(
         width: geometry.size.width, marked: instance.marker != nil,
-        quotas: !content.pools.isEmpty, metrics: showSystemMetrics)
+        quotas: !content.pools.isEmpty, metrics: showSystemMetrics, activity: activity != nil)
       ZStack(alignment: .leading) {
         if let marker = instance.marker {
           Text(marker)
@@ -71,7 +78,32 @@ struct WorkspaceTitleBar: View {
             .lineLimit(1)
             .frame(width: Layout.markerWidth, height: 23)
             .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
-            .padding(.leading, Layout.controls)
+            .padding(.leading, Layout.controls + slots.activityWidth)
+        }
+        if let activity {
+          let color = activity.kind.tint.color
+          Button(action: openActivity) {
+            HStack(spacing: 4) {
+              if slots.activityWidth > 36 {
+                Text(verbatim: activity.text)
+                  .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                  .lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+              } else {
+                Image(systemName: "list.bullet.circle").font(.system(size: 15))
+              }
+            }
+            .foregroundStyle(color)
+            .frame(width: slots.activityWidth - 8, height: 24)
+            .background(color.opacity(0.105), in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(SidebarRowStyle(radius: 7))
+          .accessibilityLabel("活动会话")
+          .accessibilityValue(activity.label)
+          .help("查看活动会话（⇧⌘J 直接定位）")
+          .background(WorkspaceControlAnchor(register: registerActivity).allowsHitTesting(false))
+          .padding(.leading, Layout.controls)
         }
         if let notice {
           CompanionBubble(

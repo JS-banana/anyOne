@@ -88,7 +88,6 @@ final class CompanionGuide {
         if let scroll = target.enclosingScrollView {
           top = max(top, frame(scroll.contentView).minY)
         }
-        top = max(top, frame(dock).minY + WorkspaceSidebar.headerHeight)
         guard y > top else { return false }
         let track = CGRect(
           x: bounds.minX + SidebarTrack.Kind.session.inset,

@@ -272,7 +272,12 @@ final class WorkspaceHandle: @unchecked Sendable {
         withTerminalText(cwd ?? "") {
           anyone_workspace_create_terminal(raw, project, $0, rebuild, &request)
         }
-      case .focus(let id): anyone_workspace_focus_at(raw, uuid(id), eventTime, &request)
+      case .focus(let id, let recover):
+        if recover {
+          anyone_workspace_focus_at(raw, uuid(id), eventTime, &request)
+        } else {
+          anyone_workspace_focus_existing_at(raw, uuid(id), eventTime, &request)
+        }
       case .confirmRecovery(let id): anyone_workspace_confirm_recovery(raw, uuid(id), &request)
       case .restartDaemon(let generation, let aliveSessions):
         anyone_workspace_restart_daemon(raw, generation, aliveSessions, &request)
@@ -335,7 +340,7 @@ final class WorkspaceRuntime {
       projectID: Int64, cwd: String?, profileID: Int64, revision: UInt64, model: String,
       effort: String)
     case createTerminal(projectID: Int64, cwd: String?, rebuildIfMissing: Bool = false)
-    case focus(UUID)
+    case focus(UUID, recoverIfDormant: Bool)
     case confirmRecovery(UUID)
     case restartDaemon(generation: UInt64, aliveSessions: Int)
     case setVisible(UUID, Bool)

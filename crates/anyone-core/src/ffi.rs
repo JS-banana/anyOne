@@ -983,6 +983,26 @@ pub unsafe extern "C" fn anyone_workspace_focus_at(
     }
 }
 
+/// Focuses an existing session without launching a dormant one. The timestamp
+/// must come from anyone_workspace_event_time.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_focus_existing_at(
+    ws: *const AnyoneWorkspace,
+    uuid: AnyoneUuid,
+    event_time: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.focus_existing_at(uuid.into(), workspace_event_time(event_time)?)
+        })
+    }
+}
+
 /// Confirms the displayed recovery prompt for the currently focused session.
 ///
 /// # Safety

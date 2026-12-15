@@ -39,6 +39,7 @@ struct UISnapshotTests {
       "workspace-subcall-agy.png",
       "workspace-shell-agent.png", "workspace-shell-agent-narrow.png",
       "workspace-git-changes.png", "workspace-history.png", "workspace-telemetry-claude.png",
+      "workspace-activity.png", "workspace-activity-toolbar.png", "workspace-activity-empty.png",
       "workspace-telemetry-agy.png", "workspace-telemetry-codex.png", "workspace-quotas.png",
       "workspace-remaining-details.png", "workspace-remaining.png",
       "workspace-remaining-compact.png",
@@ -65,6 +66,7 @@ struct UISnapshotTests {
       "workspace-launch-agy.png",
       "workspace-sidebar-narrow.png", "workspace-sidebar-wide.png",
       "workspace-sidebar-bridge-dense.png", "workspace-sidebar-bridge-grouped.png",
+      "workspace-sidebar-bridge-individual.png",
       "workspace-sidebar-bridge-hidden.png",
       "workspace-sidebar-standard.png", "workspace-sidebar-idle.png",
       "workspace-sidebar-collapsed.png", "workspace-sidebar-overflow.png",
@@ -79,6 +81,14 @@ struct UISnapshotTests {
       let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
       if name == "workspace-companion-now.png" {
         #expect(image.width == 306 * 2 && (336...800).contains(image.height))
+        continue
+      }
+      if name == "workspace-activity.png" {
+        #expect(image.width == 336 * 2 && (480...680).contains(image.height))
+        continue
+      }
+      if name == "workspace-activity-empty.png" {
+        #expect(image.width == 336 * 2 && (160...215).contains(image.height))
         continue
       }
       if name == "workspace-companion-art.png" {
@@ -133,7 +143,9 @@ struct UISnapshotTests {
           "workspace-sidebar-narrow.png", "workspace-sidebar-collapsed.png",
           "workspace-sidebar-deep-narrow.png", "workspace-sidebar-repeated.png":
           240
-        case "workspace-sidebar-wide.png", "workspace-sidebar-deep.png": 420
+        case "workspace-sidebar-wide.png", "workspace-sidebar-deep.png",
+          "workspace-sidebar-bridge-individual.png":
+          420
         case "workspace-sidebar-bridge-hidden.png", "workspace-sidebar-standard.png",
           "workspace-sidebar-idle.png",
           "workspace-sidebar-overflow.png", "workspace-sidebar-contrast.png":

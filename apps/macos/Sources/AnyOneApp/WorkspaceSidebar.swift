@@ -9,6 +9,7 @@ final class SidebarState {
     }
   }
   var subcallNow = Date()
+  var currentProjectID: Int64?
   var canManage = false
   var companionMotion = true
   var showsCompanion = true
@@ -125,7 +126,9 @@ final class SidebarState {
 }
 
 struct WorkspaceSidebar: View {
-  static let headerHeight: CGFloat = 76
+  static let headerHeight: CGFloat = 112
+  static let badgeSize: CGFloat = 48
+  static let badgeInset: CGFloat = 7
   let state: SidebarState
   var addProject: () -> Void = {}
   var dropProject: (URL) -> Void = { _ in }
@@ -136,7 +139,7 @@ struct WorkspaceSidebar: View {
   var removeProject: (Int64) -> Void = { _ in }
   var archiveFinished: (WorkspaceSidebarContent.Group) -> Void = { _ in }
   var selectSession: (UUID) -> Void = { _ in }
-  var jumpToActivity: () -> Void = {}
+  var jumpToActivity: (WorkspaceSidebarContent.Activity.Kind) -> Void = { _ in }
   var visitBridge: (BridgePoint) -> Void = { _ in }
   var showCompanion: () -> Void = {}
   var setCompanionMotion: @MainActor @Sendable (Bool) -> Void = { _ in }
@@ -156,66 +159,70 @@ struct WorkspaceSidebar: View {
   @FocusState private var focusedSession: UUID?
   @FocusState private var addProjectFocused: Bool
 
-  private var header: some View {
-    let activity = state.content.activity
+  private func header(width: CGFloat) -> some View {
+    let badges = state.content.activity.badges
     let empty = state.content.groups.isEmpty
     let mood: CompanionArtwork.Pose =
-      !activity.waiting.isEmpty
-      ? .waiting
-      : !activity.completed.isEmpty
-        ? .finished
-        : !activity.working.isEmpty
-          ? .working
-          : !empty && state.content.bridge.isEmpty
-            && state.content.groups.contains(where: {
-              $0.sessions.contains { $0.status.hollow }
-            }) ? .sleeping : .idle
-    let color =
-      mood == .waiting
-      ? Theme.amber.color : mood == .finished ? Theme.success.color : Theme.highlight.color
+      switch badges.first?.kind {
+      case .waiting: .waiting
+      case .completed: .finished
+      case .working: .working
+      case nil:
+        state.content.bridge.isEmpty
+          && state.content.groups.contains(where: {
+            $0.sessions.contains { $0.status.hollow }
+          }) ? .sleeping : .idle
+      }
     return VStack(spacing: 0) {
       if state.showsCompanion {
         ZStack(alignment: .top) {
           badge(state.noticePose ?? mood)
+            .padding(.top, Self.badgeInset)
           SidebarSignal(
-            points: state.content.bridge, selected: state.content.selected,
+            members: state.content.bridge, selected: state.content.selected,
             animate: state.animateBridge && !reduceMotion, visit: visitBridge
           )
           .disabled(!state.canManage)
         }
         .frame(height: Self.headerHeight - 24)
       }
-      HStack(spacing: 6) {
-        if activity.next != nil {
-          Button(action: jumpToActivity) {
-            HStack(spacing: 4) {
-              Circle().fill(color).frame(width: 5, height: 5)
-              Text(activity.label)
+      HStack(spacing: 4) {
+        if !badges.isEmpty {
+          ForEach(badges, id: \.kind) { badge in
+            let color = badge.kind.tint.color
+            Button {
+              jumpToActivity(badge.kind)
+            } label: {
+              Text(verbatim: badge.text)
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
                 .foregroundStyle(color)
-                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, width < 280 ? 3 : width < 320 ? 4 : 7)
+                .frame(height: 24)
+                .background(color.opacity(0.105), in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 8)
-            .frame(height: 21)
-            .background(color.opacity(0.105), in: Capsule())
-            .contentShape(Rectangle())
+            .buttonStyle(SidebarRowStyle(radius: 7))
+            .disabled(!state.canManage)
+            .accessibilityLabel(badge.label)
+            .accessibilityHint("按会话顺序循环定位")
+            .help("前往下一个\(badge.kind.rawValue)的会话（共 \(badge.count) 个）")
           }
-          .buttonStyle(SidebarRowStyle(radius: 10))
-          .help("前往活动会话（⇧⌘J），优先处理等待输入的会话")
-          .accessibilityLabel(activity.label)
-          .accessibilityHint("按会话顺序切换，优先显示等待输入的会话")
         } else {
-          Text(empty ? "拖入文件夹添加项目" : "项目")
+          Text(empty ? "拖入文件夹添加项目" : "暂无活动")
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(.secondary)
+            .lineLimit(1)
             .accessibilityAddTraits(.isHeader)
         }
-        Spacer(minLength: 1)
-        projectButton("plus", "添加项目", action: addProject)
-          .disabled(!state.canManage)
-          .focused($addProjectFocused)
+        Spacer(minLength: 0)
+        projectButton(
+          "folder.badge.plus", "添加项目", text: width >= 300 ? "添加项目" : nil, action: addProject
+        )
+        .help("添加项目（⇧⌘O）")
+        .focused($addProjectFocused)
       }
-      .padding(.horizontal, 13)
+      .padding(.horizontal, 10)
       .frame(height: state.showsCompanion ? 24 : 38)
     }
   }
@@ -224,7 +231,7 @@ struct WorkspaceSidebar: View {
     let title = "查看此刻"
     return Button(action: showCompanion) {
       CompanionBadge(mood: mood) { state.companion = $0 }
-        .frame(width: 36, height: 36)
+        .frame(width: Self.badgeSize, height: Self.badgeSize)
         .allowsHitTesting(false)
         .contentShape(Rectangle())
     }
@@ -239,31 +246,34 @@ struct WorkspaceSidebar: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
-      header
+    GeometryReader { geometry in
+      VStack(spacing: 0) {
+        header(width: geometry.size.width)
 
-      ScrollViewReader { scroll in
-        ScrollView {
-          VStack(spacing: 8) {
-            ForEach(state.content.groups) { group in
-              projectGroup(group)
+        ScrollViewReader { scroll in
+          ScrollView {
+            VStack(spacing: 8) {
+              ForEach(state.content.groups) { group in
+                projectGroup(group, width: geometry.size.width)
+              }
+            }
+            .padding(.top, 6)
+            .padding(.horizontal, 9)
+            .padding(.bottom, 9)
+          }
+          .onChange(of: focusedSession) { _, id in
+            if let id { scroll.scrollTo(id) }
+          }
+          .onChange(of: state.revealRequest) {
+            if let id = state.content.selected {
+              withAnimation(reduceMotion ? nil : SidebarAppearance.ease) { scroll.scrollTo(id) }
             }
           }
-          .padding(.horizontal, 9)
-          .padding(.bottom, 9)
         }
-        .onChange(of: focusedSession) { _, id in
-          if let id { scroll.scrollTo(id) }
-        }
-        .onChange(of: state.revealRequest) {
-          if let id = state.content.selected {
-            withAnimation(reduceMotion ? nil : SidebarAppearance.ease) { scroll.scrollTo(id) }
-          }
-        }
-      }
 
-      Divider()
-      footer
+        Divider()
+        footer
+      }
     }
     .background(WorkspaceBackdrop(area: .sidebar, highContrast: contrast == .increased))
     .overlay {
@@ -334,9 +344,10 @@ struct WorkspaceSidebar: View {
     .disabled(!state.canManage)
   }
 
-  private func projectGroup(_ group: WorkspaceSidebarContent.Group) -> some View {
+  private func projectGroup(_ group: WorkspaceSidebarContent.Group, width: CGFloat) -> some View {
     let accent = SidebarAppearance.accent(group.id)
     let active = group.sessions.contains { $0.id == state.content.selected }
+    let folded = group.foldedActivity
     let trunk = SidebarTrack.State.trunk(group.sessions)
     return VStack(spacing: 0) {
       VStack(spacing: 0) {
@@ -344,7 +355,7 @@ struct WorkspaceSidebar: View {
           Button {
             withAnimation(reduceMotion ? nil : SidebarAppearance.ease) { toggleProject(group.id) }
           } label: {
-            HStack(spacing: 7) {
+            HStack(spacing: width < 280 ? 5 : 7) {
               Text(group.name.prefix(1).uppercased())
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(Theme.projectLetter)
@@ -357,7 +368,12 @@ struct WorkspaceSidebar: View {
                 .truncationMode(.middle)
                 .layoutPriority(1)
                 .help(group.name)
-              if group.git.isReady, let branch = group.git.branch {
+              if let folded {
+                Text(verbatim: folded.text)
+                  .font(.system(size: 11, weight: .medium).monospacedDigit())
+                  .foregroundStyle(folded.kind.tint.color)
+                  .fixedSize()
+              } else if width >= 280, group.git.isReady, let branch = group.git.branch {
                 Text(branch)
                   .font(.system(size: 11, weight: .medium, design: .monospaced))
                   .foregroundStyle(Theme.branch.color)
@@ -382,14 +398,23 @@ struct WorkspaceSidebar: View {
           }
           .buttonStyle(.plain)
           .accessibilityLabel(group.name)
-          .accessibilityValue(projectAccessibility(group))
+          .accessibilityValue(
+            [projectAccessibility(group), folded?.label].compactMap { $0 }.joined(separator: "，")
+          )
+          .help([group.name, group.git.branch].compactMap { $0 }.joined(separator: " · "))
           projectButton("terminal", "在\(group.name)新建终端") { newTerminal(group.id) }
             .help("新建终端（⌘T）")
-          projectButton("plus", "在\(group.name)新建会话") { newSession(group.id) }
-            .help("新建会话（按住 ⌥ 选择工作目录）")
+          projectButton("plus", "在\(group.name)新建会话", text: width >= 360 ? "会话" : nil) {
+            newSession(group.id)
+          }
+          .help("新建会话（按住 ⌥ 选择工作目录）")
         }
         .padding(.leading, 5)
         .padding(.trailing, 3)
+        .background(
+          state.currentProjectID == group.id ? accent.opacity(0.08) : .clear,
+          in: SidebarAppearance.row
+        )
         .contextMenu {
           Button("将已结束的会话移入历史…") { archiveFinished(group) }
             .disabled(group.finishedRuns.isEmpty)
@@ -526,7 +551,14 @@ struct WorkspaceSidebar: View {
           }
           HStack(spacing: 5) {
             statusDot(row.status)
-            Text(row.status.text)
+            Text(row.status.unreadResult ? "未读" : row.status.text)
+              .help(row.status.text)
+              .foregroundStyle(
+                row.status.running
+                  ? Theme.highlight.color
+                  : row.status.needsInput || row.status.unreadResult
+                    ? row.status.tone.color : Color.secondary
+              )
               .fixedSize()
             if let model = row.model, !model.isEmpty {
               Text("·").accessibilityHidden(true)
@@ -580,7 +612,8 @@ struct WorkspaceSidebar: View {
     .accessibilityLabel(row.title)
     .accessibilityValue(
       [
-        AgentAppearance.name(row.agent), row.status.text, row.unread ? "未读" : nil, row.model,
+        AgentAppearance.name(row.agent), row.status.text,
+        row.unread && !row.status.unreadResult ? "未读" : nil, row.model,
         row.inShell ? "终端内运行" : nil, row.isDefault ? "默认预设" : nil,
         timestamp, hint?.help,
       ]
@@ -618,19 +651,24 @@ struct WorkspaceSidebar: View {
       .accessibilityHidden(true)
   }
 
-  private func projectButton(_ symbol: String, _ label: String, action: @escaping () -> Void)
-    -> some View
-  {
+  private func projectButton(
+    _ symbol: String, _ label: String, text: String? = nil, action: @escaping () -> Void
+  ) -> some View {
     Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: 13, weight: .medium))
-        .frame(width: 24, height: 24)
-        .contentShape(Rectangle())
+      HStack(spacing: 3) {
+        Image(systemName: symbol).font(.system(size: 13, weight: .medium))
+        if let text { Text(text).font(.system(size: 11, weight: .medium)) }
+      }
+      .fixedSize()
+      .padding(.horizontal, text == nil ? 0 : 4)
+      .frame(minWidth: 24, minHeight: 24)
+      .contentShape(Rectangle())
     }
     .buttonStyle(SidebarRowStyle(radius: 5))
     .focusable(interactions: .activate)
-    .foregroundStyle(.secondary)
+    .foregroundStyle(symbol == "plus" ? Theme.link.color : Color.secondary)
     .accessibilityLabel(label)
     .help(label)
+    .disabled(!state.canManage)
   }
 }

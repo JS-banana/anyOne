@@ -48,6 +48,7 @@ pub(super) enum Action {
         alive_sessions: usize,
     },
     Focus(Uuid, Instant),
+    FocusExisting(Uuid, Instant),
     ConfirmRecovery(Uuid),
     SetVisible(Uuid, bool),
     CloseSession(Uuid),
@@ -70,6 +71,7 @@ impl Action {
             self,
             Self::CreateSession(..)
                 | Self::Focus(..)
+                | Self::FocusExisting(..)
                 | Self::ConfirmRecovery(..)
                 | Self::RestartDaemon { .. }
                 | Self::CloseSession(..)
@@ -219,6 +221,10 @@ impl Workspace {
         self.submit(Action::Focus(uuid, at))
     }
 
+    pub(crate) fn focus_existing_at(&self, uuid: Uuid, at: Instant) -> Result<CommandId, Error> {
+        self.submit(Action::FocusExisting(uuid, at))
+    }
+
     pub fn confirm_recovery(&self, uuid: Uuid) -> Result<CommandId, Error> {
         self.submit(Action::ConfirmRecovery(uuid))
     }
@@ -316,8 +322,8 @@ impl State {
                     Err(error) => Err(error),
                 }
             }
-            Action::Focus(uuid, at) => {
-                self.request_focus(request, uuid, at);
+            Action::Focus(uuid, at) | Action::FocusExisting(uuid, at) => {
+                self.request_focus(request, uuid, at, matches!(action, Action::Focus(..)));
                 return;
             }
             Action::ConfirmRecovery(uuid) => {
@@ -517,6 +523,7 @@ impl State {
             | Action::CreateSession(..)
             | Action::RestartDaemon { .. }
             | Action::Focus(..)
+            | Action::FocusExisting(..)
             | Action::ConfirmRecovery(..)
             | Action::FinishExited(..)
             | Action::SetWindowVisible(..)

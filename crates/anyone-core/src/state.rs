@@ -152,7 +152,10 @@ enum Message {
 
 impl Message {
     fn is_focus(&self) -> bool {
-        matches!(self, Self::Command(_, Action::Focus(..)))
+        matches!(
+            self,
+            Self::Command(_, Action::Focus(..) | Action::FocusExisting(..))
+        )
     }
 }
 

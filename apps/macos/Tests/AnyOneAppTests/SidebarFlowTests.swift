@@ -23,12 +23,27 @@ struct SidebarFlowTests {
     #expect(!state.showsFlow(reduceMotion: false))
   }
 
-  @Test func bridgePointsFitTheSmallestSidebarAndRespectLowPower() {
-    let arch = SidebarArch(width: 240)
-    #expect(arch.point(at: 0.5).y == 38)
-    #expect(arch.point(at: 0).y == arch.point(at: 1).y)
-    let spacing = arch.hitWidth(count: 16)
-    #expect(spacing >= 11 && spacing < 13)
+  @Test func bridgeTargetsStayBetweenTheCompanionAndActivityButtons() {
+    for (width, capacity) in [(240.0, 9), (300, 12), (420, 16)] {
+      let arch = SidebarArch(width: width)
+      #expect(arch.capacity == capacity)
+      #expect(arch.point(at: 0.5).y == 68)
+      #expect(arch.point(at: 0).y == arch.point(at: 1).y)
+      for count in 1...capacity {
+        var edge: CGFloat = 0
+        for index in 0..<count {
+          let target = arch.target(index: index, count: count)
+          #expect(target.width >= 22 && target.height >= 22)
+          #expect(target.minX >= edge - 0.001 && target.maxX <= width)
+          #expect(target.minY >= WorkspaceSidebar.badgeInset + WorkspaceSidebar.badgeSize + 2)
+          #expect(target.maxY <= WorkspaceSidebar.headerHeight - 24)
+          edge = target.maxX
+        }
+      }
+    }
+  }
+
+  @Test func bridgeRespectsLowPower() {
     let state = SidebarState()
     state.updateTimeRefresh(windowVisible: true, sidebarVisible: true, runningDrawer: false)
     state.lowPower = true
@@ -39,7 +54,7 @@ struct SidebarFlowTests {
 
   @Test func activityWaveIsPassiveAndStopsWhenHiddenOrWaiting() throws {
     _ = NSApplication.shared
-    let view = SidebarSignalView(frame: NSRect(x: 0, y: 0, width: 240, height: 52))
+    let view = SidebarSignalView(frame: NSRect(x: 0, y: 0, width: 240, height: 88))
     let light = try #require(view.layer?.sublayers?.last as? CAShapeLayer)
     #expect(view.hitTest(.zero) == nil)
     view.update(working: true, waiting: true, animate: true)

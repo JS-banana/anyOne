@@ -210,6 +210,13 @@ struct UISnapshot: Sendable {
     main.updateSystemMetrics(Self.exampleSystem)
     let history = Self.exampleHistory(at: now)
     guard let historyPNG = main.snapshotHistoryPNG(history, now: now) else { throw Failure.window }
+    main.toggleSidebar(nil)
+    guard let collapsedPNG = main.snapshotPNG() else { throw Failure.window }
+    let activityPNG = try panelPNG(
+      WorkspaceActivityView(
+        WorkspaceSidebarContent(
+          snapshot: gitExample, collapsed: [2, 3], selected: gitExample.focused)))
+    let quietActivity = try panelPNG(WorkspaceActivityView(.init()))
     let endings = try endPNGs(at: now, terminal: telemetryTerminal)
     let sidebars = try sidebarPNGs(at: now)
     let moments = try companionPNGs(at: now, terminal: terminal)
@@ -239,8 +246,9 @@ struct UISnapshot: Sendable {
       error: false, args: "--no-daemon --sandbox read-only -c check_for_update_on_startup=false")
     let isolated = WorkspaceInstance.isolated(12345)
     let testWindow = MainWindow(size: NSSize(width: 720, height: size.height), instance: isolated)
+    let isolatedSample = Self.example(at: now, telemetry: true)
     testWindow.showSnapshot(
-      populated, selected: focused, collapsed: [], now: now,
+      isolatedSample, selected: isolatedSample.focused, collapsed: [], now: now,
       preview: SnapshotTerminal(image: terminal))
     testWindow.toggleSidebar(nil)
     let testSettings = try await settingsPNG(error: false, instance: isolated)
@@ -260,7 +268,7 @@ struct UISnapshot: Sendable {
     else { throw Failure.window }
     let confirmation = try sheetPNG(
       MainWindow.daemonRestartAlert(aliveSessions: 3, instance: isolated))
-    guard let active = populated.sessions.first(where: { $0.id == focused }),
+    guard let active = isolatedSample.sessions.first(where: { $0.id == isolatedSample.focused }),
       case .confirm(let running) = testWindow.closeAction(for: active)
     else { throw Failure.window }
     let closing = try sheetPNG(
@@ -295,6 +303,9 @@ struct UISnapshot: Sendable {
         try agyPNG.write(to: output(withSuffix: "subcall-agy"), options: .atomic)
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
+        try collapsedPNG.write(to: output(withSuffix: "activity-toolbar"), options: .atomic)
+        try activityPNG.write(to: output(withSuffix: "activity"), options: .atomic)
+        try quietActivity.write(to: output(withSuffix: "activity-empty"), options: .atomic)
         try quotas.write(to: output(withSuffix: "quotas"), options: .atomic)
         try balances.write(to: output(withSuffix: "remaining-details"), options: .atomic)
         try launch.write(to: output(withSuffix: "launch"), options: .atomic)
@@ -413,7 +424,9 @@ struct UISnapshot: Sendable {
     let sixteen = Self.example(at: now, extraAgents: 10)
     window.showSnapshot(
       sixteen, selected: sixteen.focused, collapsed: [2, 3], now: now, preview: nil)
-    guard let dense = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
+    guard let dense = window.snapshotSidebarPNG(width: 240),
+      let individual = window.snapshotSidebarPNG(width: 420)
+    else { throw Failure.window }
     let grouped = Self.example(at: now, extraAgents: 19)
     window.showSnapshot(
       grouped, selected: grouped.focused, collapsed: [2, 3], now: now, preview: nil)
@@ -422,6 +435,7 @@ struct UISnapshot: Sendable {
     guard let hidden = window.snapshotSidebarPNG(width: 300) else { throw Failure.window }
     return [
       ("sidebar-bridge-dense", dense), ("sidebar-bridge-grouped", buckets),
+      ("sidebar-bridge-individual", individual),
       ("sidebar-bridge-hidden", hidden),
       ("sidebar-narrow", narrow), ("sidebar-standard", standard), ("sidebar-wide", wide),
       ("sidebar-idle", idlePNG), ("sidebar-overflow", many),

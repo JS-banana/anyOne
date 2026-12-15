@@ -1375,6 +1375,18 @@ AnyoneStatus anyone_workspace_focus_at(const AnyoneWorkspace *ws,
                                        uint64_t *request);
 
 /**
+ * Focuses an existing session without launching a dormant one. The timestamp
+ * must come from anyone_workspace_event_time.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_focus_existing_at(const AnyoneWorkspace *ws,
+                                                AnyoneUuid uuid,
+                                                uint64_t event_time,
+                                                uint64_t *request);
+
+/**
  * Confirms the displayed recovery prompt for the currently focused session.
  *
  * # Safety
