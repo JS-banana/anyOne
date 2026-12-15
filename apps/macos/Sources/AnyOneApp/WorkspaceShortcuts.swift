@@ -72,11 +72,18 @@ class WorkspaceWindow: NSWindow {
   var handleLogEscape: (() -> Bool)?
   var dismissGuide: (() -> Void)?
   private(set) var lastTerminalInput = -Double.infinity
+  var onWorkspaceInteraction: (() -> Void)?
+  func noteWorkspaceInteraction() {
+    lastTerminalInput = CACurrentMediaTime()
+    onWorkspaceInteraction?()
+  }
   var handlePopoverKey: ((NSEvent) -> Bool)?
 
   override func sendEvent(_ event: NSEvent) {
-    if event.type == .keyDown, firstResponder is TerminalView {
-      lastTerminalInput = CACurrentMediaTime()
+    if event.type == .scrollWheel || event.type == .leftMouseDragged
+      || (event.type == .keyDown && firstResponder is TerminalView)
+    {
+      noteWorkspaceInteraction()
     }
     switch event.type {
     case .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel: dismissGuide?()

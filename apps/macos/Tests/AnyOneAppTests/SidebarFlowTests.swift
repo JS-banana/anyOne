@@ -10,6 +10,7 @@ import Testing
 struct SidebarFlowTests {
   @Test func tracksRunOnlyWhileTheSidebarAndWindowAreVisible() {
     let state = SidebarState()
+    state.lowPower = false
     defer { state.stopTimeRefresh() }
     #expect(!state.showsFlow(reduceMotion: false))
     for (window, sidebar) in [(true, true), (true, false), (false, true), (false, false)] {
@@ -22,9 +23,23 @@ struct SidebarFlowTests {
     #expect(!state.showsFlow(reduceMotion: false))
   }
 
+  @Test func bridgePointsFitTheSmallestSidebarAndRespectLowPower() {
+    let arch = SidebarArch(width: 240)
+    #expect(arch.point(at: 0.5).y == 38)
+    #expect(arch.point(at: 0).y == arch.point(at: 1).y)
+    let spacing = arch.hitWidth(count: 16)
+    #expect(spacing >= 11 && spacing < 13)
+    let state = SidebarState()
+    state.updateTimeRefresh(windowVisible: true, sidebarVisible: true, runningDrawer: false)
+    state.lowPower = true
+    #expect(!state.showsFlow(reduceMotion: false))
+    state.lowPower = false
+    #expect(state.showsFlow(reduceMotion: false))
+  }
+
   @Test func activityWaveIsPassiveAndStopsWhenHiddenOrWaiting() throws {
     _ = NSApplication.shared
-    let view = SidebarSignalView(frame: NSRect(x: 0, y: 0, width: 42, height: 16))
+    let view = SidebarSignalView(frame: NSRect(x: 0, y: 0, width: 240, height: 52))
     let light = try #require(view.layer?.sublayers?.last as? CAShapeLayer)
     #expect(view.hitTest(.zero) == nil)
     view.update(working: true, waiting: true, animate: true)
@@ -93,6 +108,7 @@ struct SidebarFlowTests {
   @Test func eachListRoutesItsOwnVisibleActivityAndHonorsReducedMotion() async throws {
     _ = NSApplication.shared
     let state = SidebarState()
+    state.lowPower = false
     func content(reduced: Bool, visible: Bool) -> some View {
       state.updateTimeRefresh(windowVisible: true, sidebarVisible: visible, runningDrawer: false)
       let enabled = state.showsFlow(reduceMotion: reduced)

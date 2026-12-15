@@ -50,6 +50,9 @@ final class SettingsState: ObservableObject {
   @Published var metrics = false {
     didSet { main?.setSystemMetrics(metrics) }
   }
+  @Published var showsCompanion = true {
+    didSet { main?.setCompanionVisible(showsCompanion) }
+  }
   @Published var motion = true {
     didSet { main?.setCompanionMotion(motion) }
   }
@@ -67,6 +70,7 @@ final class SettingsState: ObservableObject {
     appearance = window.appearancePreferences
     quotas = window.quotaPreferences
     metrics = window.showsSystemMetrics
+    showsCompanion = window.showsCompanion
     motion = window.companionMotion
     fontSize = window.terminalFont
     main = window
@@ -227,9 +231,12 @@ struct WorkspaceSettings: View {
       }
     case .companion:
       Section {
+        Toggle(isOn: $state.showsCompanion) {
+          SettingCaption("显示伙伴", "在侧栏拱桥上显示 a 精灵和存活的 Agent 会话。")
+        }.toggleStyle(.switch).accessibilityLabel("显示伙伴")
         Toggle(isOn: $state.motion) {
-          SettingCaption("伙伴动效", "系统开启「减少动态效果」时，伙伴保持静止。")
-        }.toggleStyle(.switch).accessibilityLabel("伙伴动效")
+          SettingCaption("伙伴动效", "输入、滚动、低电量模式或开启「减少动态效果」时保持静止。")
+        }.toggleStyle(.switch).accessibilityLabel("伙伴动效").disabled(!state.showsCompanion)
       }
     case .subcalls:
       Section {

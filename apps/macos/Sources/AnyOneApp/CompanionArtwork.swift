@@ -15,6 +15,7 @@ final class CompanionArtwork {
   }
 
   let root = CALayer()
+  let face = CALayer()
   private let figure = CALayer()
   private let pose: Pose
   private let dark: Bool
@@ -192,7 +193,6 @@ final class CompanionArtwork {
   }
 
   private func drawFace() {
-    let face = CALayer()
     face.name = "face"
     face.frame = figure.bounds
     if pose == .waiting { face.position.y -= 6 }

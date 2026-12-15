@@ -60,6 +60,8 @@ struct UISnapshotTests {
       "workspace-launch.png", "workspace-launch-claude.png",
       "workspace-launch-agy.png",
       "workspace-sidebar-narrow.png", "workspace-sidebar-wide.png",
+      "workspace-sidebar-bridge-dense.png", "workspace-sidebar-bridge-grouped.png",
+      "workspace-sidebar-bridge-hidden.png",
       "workspace-sidebar-standard.png", "workspace-sidebar-idle.png",
       "workspace-sidebar-collapsed.png", "workspace-sidebar-overflow.png",
       "workspace-sidebar-contrast.png", "workspace-sidebar-deep.png",
@@ -114,11 +116,13 @@ struct UISnapshotTests {
           720
         case "workspace-telemetry-narrow.png": 900
         case "workspace-telemetry-long.png", "workspace-isolated.png": 720
-        case "workspace-sidebar-narrow.png", "workspace-sidebar-collapsed.png",
+        case "workspace-sidebar-bridge-dense.png", "workspace-sidebar-bridge-grouped.png",
+          "workspace-sidebar-narrow.png", "workspace-sidebar-collapsed.png",
           "workspace-sidebar-deep-narrow.png", "workspace-sidebar-repeated.png":
           240
         case "workspace-sidebar-wide.png", "workspace-sidebar-deep.png": 420
-        case "workspace-sidebar-standard.png", "workspace-sidebar-idle.png",
+        case "workspace-sidebar-bridge-hidden.png", "workspace-sidebar-standard.png",
+          "workspace-sidebar-idle.png",
           "workspace-sidebar-overflow.png", "workspace-sidebar-contrast.png":
           300
         default: 1440

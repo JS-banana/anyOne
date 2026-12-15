@@ -370,7 +370,19 @@ struct UISnapshot: Sendable {
     window.showSnapshot(
       repeated, selected: repeated.sessions.last?.id, collapsed: [2, 3], now: now, preview: nil)
     guard let repeatedPNG = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
+    let sixteen = Self.example(at: now, extraAgents: 10)
+    window.showSnapshot(
+      sixteen, selected: sixteen.focused, collapsed: [2, 3], now: now, preview: nil)
+    guard let dense = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
+    let grouped = Self.example(at: now, extraAgents: 19)
+    window.showSnapshot(
+      grouped, selected: grouped.focused, collapsed: [2, 3], now: now, preview: nil)
+    guard let buckets = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
+    window.setCompanionVisible(false)
+    guard let hidden = window.snapshotSidebarPNG(width: 300) else { throw Failure.window }
     return [
+      ("sidebar-bridge-dense", dense), ("sidebar-bridge-grouped", buckets),
+      ("sidebar-bridge-hidden", hidden),
       ("sidebar-narrow", narrow), ("sidebar-standard", standard), ("sidebar-wide", wide),
       ("sidebar-idle", idlePNG), ("sidebar-overflow", many),
       ("sidebar-collapsed", collapsed), ("sidebar-contrast", contrast),
@@ -587,7 +599,7 @@ struct UISnapshot: Sendable {
   private static func example(
     at now: Date, mixed: Bool = false, telemetry: Bool = false, expired: Bool = false,
     longNames: Bool = false, extraRunning: Int = 0, shellAgent: Bool = false,
-    repeatedTitles: Bool = false,
+    repeatedTitles: Bool = false, extraAgents: Int = 0,
     git: WorkspaceGitSummary = .init(
       state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
   ) -> WorkspaceSnapshot {
@@ -636,6 +648,10 @@ struct UISnapshot: Sendable {
       session(1, "codex", "检查渲染夹具", AnyoneClosing.rawValue, age: 25, model: "gpt-6.2-sol"),
       session(2, "shell", "终端", AnyoneReady.rawValue, age: 600),
     ]
+    for index in 0..<extraAgents {
+      let status = [AnyoneRunning, AnyoneReady, AnyoneWaitingQuestion][index % 3]
+      sessions.append(session(1, "codex", "Review \(index+1)", status.rawValue, age: 20))
+    }
     if repeatedTitles {
       for _ in 0..<2 {
         sessions.append(session(0, "shell", "dev@workstation", AnyoneReady.rawValue, age: 120))

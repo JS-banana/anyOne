@@ -205,6 +205,7 @@ extension TerminalView: @preconcurrency NSTextInputClient {
 
   private func clearMarkedText() {
     guard hasMarkedText() else { return }
+    (window as? WorkspaceWindow)?.noteWorkspaceInteraction()
     marked = NSAttributedString(string: "")
     markedSelection = NSRange(location: 0, length: 0)
     preedit.isHidden = true

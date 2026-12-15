@@ -84,6 +84,7 @@ final class TerminalView: NSView {
   private var quietAfter: TimeInterval = 0
 
   func noteInteraction(submitted: Bool = false) {
+    (window as? WorkspaceWindow)?.noteWorkspaceInteraction()
     interactionRevision &+= 1
     quietAfter = submitted ? 0 : ProcessInfo.processInfo.systemUptime + 1
   }

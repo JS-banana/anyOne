@@ -428,6 +428,7 @@ struct WorkspaceSidebarContent: Equatable {
   }
 
   let activity: Activity
+  let bridge: [BridgePoint]
   let groups: [Group]
   let visibleSessions: [UUID]
   let duplicatePositions: [UUID: Int]
@@ -436,12 +437,16 @@ struct WorkspaceSidebarContent: Equatable {
   let daemonUpdating: Bool
   let daemonAliveSessionsValid: Bool
 
-  init(snapshot: WorkspaceSnapshot? = nil, collapsed: Set<Int64> = [], selected: UUID? = nil) {
+  init(
+    snapshot: WorkspaceSnapshot? = nil, collapsed: Set<Int64> = [], selected: UUID? = nil,
+    showCompanion: Bool = true
+  ) {
     self.selected = selected
     daemonOutdated = snapshot?.daemonOutdated ?? false
     daemonUpdating = snapshot?.daemonUpdating ?? false
     daemonAliveSessionsValid = snapshot?.daemonAliveSessionsValid ?? false
     let rows = Dictionary(grouping: snapshot?.sessions ?? [], by: \.projectID)
+    var points: [BridgePoint.Member] = []
     var waiting: [UUID] = []
     var working: [UUID] = []
     var completed: [UUID] = []
@@ -450,7 +455,7 @@ struct WorkspaceSidebarContent: Equatable {
       Group(
         id: project.id, name: project.name, collapsed: collapsed.contains(project.id),
         git: project.git,
-        sessions: (rows[project.id] ?? []).map { session in
+        sessions: (rows[project.id] ?? []).enumerated().map { index, session in
           let status = WorkspaceSessionStatus(session.displayedStatus)
           let calls = snapshot?.subcallsBySession[session.id] ?? []
           if WorkspacePresentation.canVisitActivity(session) {
@@ -464,8 +469,15 @@ struct WorkspaceSidebarContent: Equatable {
               completed.append(session.id)
             }
           }
+          let title = WorkspacePresentation.title(session)
+          if showCompanion,
+            let point = BridgePoint.Member(
+              session: session, project: project.name, index: index, title: title, status: status)
+          {
+            points.append(point)
+          }
           return Row(
-            id: session.id, title: WorkspacePresentation.title(session),
+            id: session.id, title: title,
             agent: session.displayedAgent,
             status: status,
             closeTitle: WorkspacePresentation.closeAction(for: session, calls: calls)?.title,
@@ -479,6 +491,7 @@ struct WorkspaceSidebarContent: Equatable {
             inShell: session.shellAgent != nil)
         })
     }
+    bridge = BridgePoint.group(points)
     activity = Activity(
       waiting: waiting, working: working, completed: completed, selected: selected)
 

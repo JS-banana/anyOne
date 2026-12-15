@@ -1,19 +1,166 @@
 import AppKit
+import CAnyoneCore
 import QuartzCore
 import SwiftUI
 
-/// A quiet baseline when idle, with a pulse driven by the same clock as the branches.
-struct SidebarSignal: NSViewRepresentable {
+/// Apply the same ordering as the project list, including collapsed projects.
+/// A grouped point cycles through its members in that order.
+struct BridgePoint: Equatable, Identifiable {
+  enum Status: Hashable {
+    case quiet, working, waiting, completed, error
+
+    var color: Color {
+      switch self {
+      case .quiet: Theme.muted.color
+      case .working: Theme.highlight.color
+      case .waiting: Theme.amber.color
+      case .completed: Theme.success.color
+      case .error: Theme.error.color
+      }
+    }
+  }
+
+  struct Member: Equatable {
+    let id: UUID
+    let name: String
+    let status: Status
+  }
+
+  static let individualLimit = 16
+  let status: Status
+  let members: [Member]
+  var id: UUID { members[0].id }
+  var help: String { members.map(\.name).joined(separator: "\n") }
+
+  private init(_ members: [Member]) {
+    status = members[0].status
+    self.members = members
+  }
+
+  static func group(_ members: [Member]) -> [Self] {
+    if members.count <= individualLimit { return members.map { Self([$0]) } }
+    let groups = Dictionary(grouping: members, by: \.status)
+    var seen = Set<Status>()
+    return members.compactMap { member in
+      guard seen.insert(member.status).inserted, let matches = groups[member.status] else {
+        return nil
+      }
+      return Self(matches)
+    }
+  }
+
+  func target(after selected: UUID?) -> UUID? {
+    WorkspacePresentation.cycle(members.map(\.id), from: selected, by: 1)
+  }
+}
+
+extension BridgePoint.Member {
+  init?(
+    session: WorkspaceSnapshot.Session, project: String, index: Int, title: String,
+    status: WorkspaceSessionStatus
+  ) {
+    guard session.displayedAgent != "shell", !session.displaced,
+      WorkspacePresentation.isLive(session)
+    else { return nil }
+    id = session.id
+    name = [project, title, status.text, "项目内第 \(index + 1) 项"].joined(separator: " · ")
+    if status.needsInput {
+      self.status = .waiting
+    } else if status.running {
+      self.status = .working
+    } else if session.displayedStatus == AnyoneError.rawValue {
+      self.status = .error
+    } else if session.unread && session.displayedStatus == AnyoneReady.rawValue {
+      self.status = .completed
+    } else {
+      self.status = .quiet
+    }
+  }
+}
+
+struct SidebarArch {
+  let width: CGFloat
+  private var margin: CGFloat { min(24, max(0, width / 10)) }
+  private var span: CGFloat { max(0, width - margin * 2) }
+
+  func point(at t: CGFloat) -> CGPoint {
+    let distance = 2 * t - 1
+    return CGPoint(x: margin + span * t, y: 38 + 8 * distance * distance)
+  }
+
+  var path: CGPath {
+    let path = CGMutablePath()
+    path.move(to: point(at: 0))
+    path.addQuadCurve(to: point(at: 1), control: CGPoint(x: width / 2, y: 30))
+    return path
+  }
+
+  func hitWidth(count: Int) -> CGFloat { min(34, span / CGFloat(count + 1)) }
+}
+
+struct SidebarSignal: View {
+  let points: [BridgePoint]
+  let selected: UUID?
+  let animate: Bool
+  let visit: (BridgePoint) -> Void
+
+  var body: some View {
+    GeometryReader { proxy in
+      let arch = SidebarArch(width: proxy.size.width)
+      let count = points.count
+      ZStack(alignment: .topLeading) {
+        ArchView(
+          working: points.contains { $0.status == .working },
+          waiting: points.contains { $0.status == .waiting }, animate: animate
+        )
+        .allowsHitTesting(false).accessibilityHidden(true)
+        ForEach(Array(points.enumerated()), id: \.element.id) { index, point in
+          let position = arch.point(at: CGFloat(index + 1) / CGFloat(count + 1))
+          let active = point.members.contains { $0.id == selected }
+          let amount = point.members.count
+          let color = point.status.color
+          Button {
+            visit(point)
+          } label: {
+            Group {
+              if amount == 1 {
+                Circle().fill(color)
+                  .frame(width: 6.5, height: 6.5)
+                  .overlay { if active { Circle().stroke(color, lineWidth: 1).padding(-2) } }
+                  .shadow(color: point.status == .working ? color.opacity(0.7) : .clear, radius: 3)
+              } else {
+                Text(amount > 99 ? "99+" : String(amount))
+                  .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                  .foregroundStyle(color)
+                  .padding(.horizontal, 4).frame(minWidth: 15, minHeight: 14)
+                  .background(Theme.panel.color, in: Capsule())
+                  .overlay(Capsule().strokeBorder(color.opacity(active ? 1 : 0.6)))
+              }
+            }
+            .frame(width: arch.hitWidth(count: count), height: 14)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel(point.help)
+          .help(amount == 1 ? point.help : "点按依次定位 \(amount) 个会话\n\(point.help)")
+          .accessibilityAddTraits(active ? .isSelected : [])
+          .position(position)
+        }
+      }
+      .frame(width: proxy.size.width, height: proxy.size.height)
+    }
+  }
+}
+
+private struct ArchView: NSViewRepresentable {
   let working: Bool
   let waiting: Bool
   let animate: Bool
 
   func makeNSView(context: Context) -> SidebarSignalView { SidebarSignalView() }
-
   func updateNSView(_ view: SidebarSignalView, context: Context) {
     view.update(working: working, waiting: waiting, animate: animate)
   }
-
   static func dismantleNSView(_ view: SidebarSignalView, coordinator: ()) {
     view.update(working: false, waiting: false, animate: false)
   }
@@ -23,7 +170,6 @@ struct SidebarSignal: NSViewRepresentable {
 final class SidebarSignalView: NSView {
   private let rail = CAShapeLayer()
   private let light = CAShapeLayer()
-  private let stops = CAShapeLayer()
   private var working = false
   private var waiting = false
 
@@ -34,18 +180,18 @@ final class SidebarSignalView: NSView {
     super.init(frame: frameRect)
     wantsLayer = true
     setAccessibilityElement(false)
-    for stroke in [rail, stops, light] {
+    for stroke in [rail, light] {
       stroke.contentsScale = 2
       stroke.fillColor = nil
       stroke.lineCap = .round
       layer?.addSublayer(stroke)
     }
     rail.lineWidth = 1
-    stops.fillColor = NSColor.labelColor.withAlphaComponent(0.46).cgColor
-    light.lineWidth = 2
-    light.shadowRadius = 4
-    light.shadowOpacity = 0.75
+    light.lineWidth = 1.5
+    light.shadowRadius = 2
+    light.shadowOpacity = 0.6
     light.shadowOffset = .zero
+    light.lineDashPattern = [12, 120]
     light.isHidden = true
   }
 
@@ -54,7 +200,6 @@ final class SidebarSignalView: NSView {
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
     effectiveAppearance.performAsCurrentDrawingAppearance {
-      stops.fillColor = NSColor.labelColor.withAlphaComponent(0.46).cgColor
       update(working: working, waiting: waiting, animate: !light.isHidden)
     }
   }
@@ -63,17 +208,12 @@ final class SidebarSignalView: NSView {
     CATransaction.begin()
     defer { CATransaction.commit() }
     CATransaction.setDisableActions(true)
-    let tint = NSColor(working ? SidebarAppearance.highlight : SidebarAppearance.amber)
-    if self.working != working || self.waiting != waiting {
-      self.working = working
-      self.waiting = waiting
-      needsLayout = true
-    }
-    rail.strokeColor =
-      (working || waiting ? tint : NSColor(SidebarAppearance.connector))
-      .withAlphaComponent(working || waiting ? 0.60 : 0.53).cgColor
-    light.strokeColor = tint.cgColor
-    light.shadowColor = tint.cgColor
+    self.working = working
+    self.waiting = waiting
+    let tint = working ? Theme.highlight : waiting ? Theme.amber : Theme.connector
+    rail.strokeColor = tint.native.withAlphaComponent(working || waiting ? 0.72 : 0.6).cgColor
+    light.strokeColor = Theme.highlight.native.cgColor
+    light.shadowColor = light.strokeColor
     guard working && animate else {
       light.removeAnimation(forKey: "flow")
       light.isHidden = true
@@ -82,43 +222,24 @@ final class SidebarSignalView: NSView {
     guard light.isHidden else { return }
     light.isHidden = false
     let flow = CABasicAnimation(keyPath: "lineDashPhase")
-    flow.fromValue = 14
-    flow.toValue = -480
+    flow.fromValue = 0
+    flow.toValue = -132
     flow.duration = SidebarFlowView.period
+    flow.preferredFrameRateRange = SidebarFlowView.ambientRate
     flow.repeatCount = .infinity
-    let now = CACurrentMediaTime()
-    flow.beginTime = light.convertTime(
-      now - now.truncatingRemainder(dividingBy: flow.duration), from: nil)
-    flow.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+    flow.timingFunction = CAMediaTimingFunction(name: .linear)
     light.add(flow, forKey: "flow")
   }
 
   override func layout() {
     super.layout()
-    let width = bounds.width
-    guard width > 0 else { return }
-    let path = CGMutablePath()
-    let dots = CGMutablePath()
-    let center = bounds.midY
-    for sample in 0...120 {
-      let t = CGFloat(sample) / 120
-      let x = t * width
-      let wave = (working || waiting) ? 5.5 * sin(t * .pi * 12) * exp(-pow((t - 0.5) * 9, 2)) : 0
-      let y = center - 3.6 * sin(t * .pi) + wave
-      let vertex = CGPoint(x: x, y: y)
-      if sample == 0 { path.move(to: vertex) } else { path.addLine(to: vertex) }
-      if sample % 10 == 0 && sample > 0 && sample < 120 {
-        let r: CGFloat = sample == 60 ? 2.1 : 1
-        dots.addEllipse(in: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
-      }
-    }
     CATransaction.begin()
+    defer { CATransaction.commit() }
     CATransaction.setDisableActions(true)
-    for shape in [rail, stops, light] { shape.frame = bounds }
-    rail.path = path
-    stops.path = dots
-    light.path = path
-    light.lineDashPattern = [14, 480]
-    CATransaction.commit()
+    let path = SidebarArch(width: bounds.width).path
+    for stroke in [rail, light] {
+      stroke.frame = bounds
+      stroke.path = path
+    }
   }
 }
