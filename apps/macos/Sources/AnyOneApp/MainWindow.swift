@@ -21,7 +21,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private(set) var selection: UUID?
   private(set) var selectionRevision: UInt64 = 0
   private(set) var workspace: WorkspaceRuntime?
-  var onOpenSettings: ((Int64?) -> Void)?
+  var onOpenSettings: ((SettingsDestination) -> Void)?
   var projectContext: Int64? {
     didSet {
       if projectContext != oldValue {
@@ -232,7 +232,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.restartDaemon = { [weak self] in self?.confirmDaemonRestart() }
     sidebarHost.rootView.openSettings = { [weak self] in
       self?.shortcutGuide?.close()
-      self?.onOpenSettings?(nil)
+      self?.onOpenSettings?(.lastPage)
     }
     sidebarHost.rootView.showShortcuts = { [weak self] in self?.toggleShortcutGuide() }
     sidebarHost.rootView.registerShortcuts = { [weak self] in self?.guideButton = $0 }

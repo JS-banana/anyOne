@@ -1,6 +1,11 @@
 import AppKit
 import SwiftUI
 
+enum SettingsDestination: Equatable {
+  case lastPage
+  case profiles(Int64?)
+}
+
 enum SettingsPage: String, CaseIterable, Identifiable {
   case general = "通用"
   case appearance = "外观"
@@ -88,7 +93,7 @@ struct WorkspaceSettings: View {
   @ObservedObject var state: SettingsState
   let instance: WorkspaceInstance
   let editor: NSView
-  @FocusState private var focusedPage: SettingsPage?
+  @FocusState private var navigationFocused: Bool
 
   var body: some View {
     NavigationSplitView {
@@ -104,7 +109,7 @@ struct WorkspaceSettings: View {
             let selected = state.page == page
             Button {
               state.page = page
-              focusedPage = page
+              navigationFocused = true
             } label: {
               HStack(spacing: 11) {
                 Image(systemName: page.symbol)
@@ -124,23 +129,25 @@ struct WorkspaceSettings: View {
               .contentShape(Rectangle())
             }
             .buttonStyle(SidebarRowStyle(radius: 8))
-            .focused($focusedPage, equals: page)
+            .focusable(false)
             .accessibilityAddTraits(selected ? .isSelected : [])
           }
         }
         .padding(.horizontal, 11)
+        .focusable()
+        .focused($navigationFocused)
         .onMoveCommand { direction in
           guard direction == .up || direction == .down,
-            let index = SettingsPage.allCases.firstIndex(of: focusedPage ?? state.page)
+            let index = SettingsPage.allCases.firstIndex(of: state.page)
           else { return }
           let next = index + (direction == .up ? -1 : 1)
           guard SettingsPage.allCases.indices.contains(next) else { return }
           state.page = SettingsPage.allCases[next]
-          focusedPage = state.page
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("设置分类")
-        .onAppear { if state.page != .profiles { focusedPage = state.page } }
+        .accessibilityValue(state.page.rawValue)
+        .onAppear { navigationFocused = state.page != .profiles }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       .background(SidebarAppearance.color(0x161825))
@@ -192,10 +199,10 @@ struct WorkspaceSettings: View {
     switch state.page {
     case .general:
       Section("会话") {
-        LabeledContent {
-          Button("管理预设") { state.page = .profiles }
-        } label: {
+        HStack {
           SettingCaption("新建会话", "⌘N 使用默认预设，⇧⌘N 可临时选择。")
+          Spacer()
+          Button("管理预设") { state.page = .profiles }
         }
         LabeledContent {
           Text("保留最后画面").foregroundStyle(.secondary)
@@ -204,10 +211,10 @@ struct WorkspaceSettings: View {
         }
       }
       Section("工作区") {
-        LabeledContent {
-          Button("查看快捷键") { state.page = .shortcuts }
-        } label: {
+        HStack {
           SettingCaption("键盘操作", "在主窗口按 ⌘/ 也可以查看。")
+          Spacer()
+          Button("查看快捷键") { state.page = .shortcuts }
         }
       }
     case .appearance:
@@ -216,7 +223,9 @@ struct WorkspaceSettings: View {
       }
     case .terminal:
       Section {
-        LabeledContent {
+        HStack {
+          SettingCaption("终端字号", "适用于所有会话。按 ⌘0 恢复默认字号。")
+          Spacer(minLength: 8)
           Stepper(
             value: Binding(
               get: { state.fontSize.points }, set: { state.fontSize = TerminalFontSize($0) }
@@ -225,8 +234,7 @@ struct WorkspaceSettings: View {
             Text("\(state.fontSize.points) 磅").monospacedDigit()
           }
           .fixedSize().accessibilityLabel("终端字号")
-        } label: {
-          SettingCaption("终端字号", "适用于所有会话。按 ⌘0 恢复默认字号。")
+          .accessibilityValue("\(state.fontSize.points) 磅")
         }
         Text("anyOne  $  echo '你好，终端'").font(
           .system(size: state.fontSize.value, design: .monospaced)
@@ -238,7 +246,7 @@ struct WorkspaceSettings: View {
       Section {
         Toggle(isOn: $state.motion) {
           SettingCaption("伙伴动效", "系统开启「减少动态效果」时，伙伴保持静止。")
-        }.toggleStyle(.switch)
+        }.toggleStyle(.switch).accessibilityLabel("伙伴动效")
       }
     case .subcalls:
       Section {

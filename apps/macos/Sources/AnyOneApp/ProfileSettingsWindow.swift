@@ -69,9 +69,15 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     window.appearance = NSAppearance(named: .darkAqua)
     window.isReleasedWhenClosed = false
     window.delegate = self
-    window.handleShortcut = { [weak window] action in
-      guard action == .close, let window, window.attachedSheet == nil else { return false }
-      window.performClose(nil)
+    window.autorecalculatesKeyViewLoop = true
+    window.handleShortcut = { [weak window, weak state] action in
+      guard let window, window.attachedSheet == nil, let state else { return false }
+      switch action {
+      case .close: window.performClose(nil)
+      case .fontSize(let change) where state.page == .terminal:
+        state.fontSize = state.fontSize.applying(change)
+      default: return false
+      }
       return true
     }
     buildPresetEditor()
@@ -185,7 +191,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       agentImage.image = AgentAppearance.menuImage(profile.agentKind)
       agentName.stringValue = AgentAppearance.name(profile.agentKind)
     }
-    configureTabOrder()
+    if changed { window.recalculateKeyViewLoop() }
     // An immediate save must not reshuffle the menu under the pointer.
     let suggestions = LaunchSuggestions(
       kind: profile.agentKind, profiles: profiles.filter { $0.id != profile.id })
@@ -519,23 +525,8 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       commandError.widthAnchor.constraint(equalTo: bottom.widthAnchor),
     ])
 
-    // The native field editor and the multiline editor share the same key loop.
+    // AppKit includes the SwiftUI category list in the window's key loop.
     if state.page == .profiles { window.initialFirstResponder = table }
-    table.nextKeyView = add
-    add.nextKeyView = removeButton
-    configureTabOrder()
-  }
-
-  private func configureTabOrder() {
-    let candidates: [(Field, NSView)] = [
-      (.name, name), (.model, model), (.effort, effort), (.optionAsAlt, alt),
-      (.extraArgs, args), (.extraEnv, env),
-    ]
-    let fields = candidates.filter { groups[$0.0]?.isHidden == false }.map(\.1)
-    let loop: [NSView] =
-      [removeButton] + (defaultButton.isHidden ? [] : [defaultButton])
-      + fields + [table]
-    for (from, to) in zip(loop, loop.dropFirst()) { from.nextKeyView = to }
   }
 
   private func configureListButton(

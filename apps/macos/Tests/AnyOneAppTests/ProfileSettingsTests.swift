@@ -43,6 +43,20 @@ struct ProfileSettingsTests {
     #expect(settings.value(for: .model) == "custom:model")
   }
 
+  @Test @MainActor func onlyTheTerminalSettingsPageAcceptsFontShortcuts() throws {
+    _ = NSApplication.shared
+    let settings = ProfileSettingsWindow(instance: .isolated(42), page: .terminal)
+    defer { settings.window.close() }
+    let handle = try #require(settings.window.handleShortcut)
+    #expect(handle(.fontSize(.larger)))
+    #expect(settings.state.fontSize == TerminalFontSize.standard.applying(.larger))
+    #expect(handle(.fontSize(.reset)))
+    #expect(settings.state.fontSize == .standard)
+    settings.state.page = .profiles
+    #expect(!handle(.fontSize(.smaller)))
+    #expect(settings.state.fontSize == .standard)
+  }
+
   @Test @MainActor func subcallSwitchesAreIndependentAndLoadingDoesNotWriteBack() throws {
     _ = NSApplication.shared
     let settings = ProfileSettingsWindow(instance: .isolated(42))

@@ -120,7 +120,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         state.motion = enabled
       }
     }
-    main.onOpenSettings = { [weak self] id in self?.presentProfileSettings(selecting: id) }
+    main.onOpenSettings = { [weak self] in self?.presentSettings($0) }
     main.window.contentMinSize = NSSize(width: 720, height: 440)
     main.window.animationBehavior = .none
     main.window.center()
@@ -430,13 +430,13 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  @objc private func showProfileSettings() { presentProfileSettings(selecting: nil) }
+  @objc private func showProfileSettings() { presentSettings(.lastPage) }
 
-  private func presentProfileSettings(selecting id: Int64?) {
+  private func presentSettings(_ destination: SettingsDestination) {
     guard !terminating, let workspace else { return }
     if profileSettings == nil {
       let settings = ProfileSettingsWindow(
-        instance: instance, page: id == nil ? .general : .profiles
+        instance: instance, page: destination == .lastPage ? .general : .profiles
       ) {
         [weak workspace] command, completion in
         guard let workspace else {
@@ -460,9 +460,11 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       if let snapshot = workspace.snapshot { settings.receive(snapshot.profiles) }
       profileSettings = settings
     }
-    if let id, workspace.snapshot?.profiles.contains(where: { $0.id == id }) == true {
+    if case .profiles(let id) = destination {
       profileSettings?.state.page = .profiles
-      profileSettings?.select(id)
+      if let id, workspace.snapshot?.profiles.contains(where: { $0.id == id }) == true {
+        profileSettings?.select(id)
+      }
     }
     profileSettings?.show()
   }
