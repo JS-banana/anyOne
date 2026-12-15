@@ -1356,6 +1356,34 @@ extension PTYSessionTests {
     }
   }
 
+  @Test @MainActor func staleActivityOnlyFocusesUntilAnExplicitDormantSelection() async throws {
+    try await withWorkspaceWindow { main, workspace, project, preset, _ in
+      let created = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
+      var old = try #require(workspace.snapshot?.sessions.first { $0.id == id })
+      old.extraRunningSubcalls = 1
+      _ = try await submit(.closeSession(id), to: workspace)
+      try await until { workspace.snapshot?.hasArchivedSessions == true }
+      _ = try await submit(.reopenSession(id), to: workspace)
+      try await until { main.snapshotValue?.sessions.first?.lifecycle == AnyoneDormant.rawValue }
+
+      // Only the UI has the earlier list. The real state thread sees a dormant row.
+      main.updateWorkspace(
+        .init(
+          projects: [project], profiles: [preset], sessions: [old], runningCount: 0,
+          preventSleep: false, focused: nil, appActive: true, environmentRefresh: nil))
+      main.jumpToActivity(.working)
+      try await until { workspace.snapshot?.focused == id }
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(main.selection == id && main.selectedSession?.lifecycle == AnyoneDormant.rawValue)
+      #expect(main.selectedSession?.coreID == nil)
+      main.recoverSelectedSession(nil)
+      try await until { main.selectedSession?.coreID != nil }
+      #expect(main.selectedSession?.coreID != old.coreID)
+    }
+  }
+
   @Test @MainActor func reopenLatestShortcutIsEnabledOnlyWithHistoryAndFocusesTheSession()
     async throws
   {

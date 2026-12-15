@@ -33,13 +33,25 @@ enum RecoveryStep {
 }
 
 impl State {
-    pub(super) fn request_focus(&mut self, request: CommandId, uuid: Uuid, at: Instant) {
-        if let Err(error) = self.focus(request, uuid, at) {
+    pub(super) fn request_focus(
+        &mut self,
+        request: CommandId,
+        uuid: Uuid,
+        at: Instant,
+        recover: bool,
+    ) {
+        if let Err(error) = self.focus(request, uuid, at, recover) {
             self.complete(request, Err(error));
         }
     }
 
-    fn focus(&mut self, request: CommandId, uuid: Uuid, at: Instant) -> Result<(), Error> {
+    fn focus(
+        &mut self,
+        request: CommandId,
+        uuid: Uuid,
+        at: Instant,
+        recover: bool,
+    ) -> Result<(), Error> {
         let index = self.index(uuid)?;
         if let Some(job) = &mut self.recovery {
             if job.uuid == uuid {
@@ -58,10 +70,14 @@ impl State {
         self.focused = Some(uuid);
         self.record_foreground(at);
         self.push_snapshot();
-        if dormant {
+        if !dormant {
+            self.attach_focus(index, request)?;
+        } else if recover {
             self.queue_recovery(request, uuid, false);
         } else {
-            self.attach_focus(index, request)?;
+            // The daemon can disappear after the UI took its snapshot.
+            // Keep focus and the recovery prompt, but never start a process here.
+            self.complete(request, Ok(Outcome::Done));
         }
         Ok(())
     }

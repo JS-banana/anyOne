@@ -930,7 +930,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
       selection = id
       projectContext = session.projectID
       focusFailure = nil
-      terminal?.bind(to: id, confirmRecovery: confirmRecovery)
+      // Only a selection made while the session was visibly dormant may relaunch it.
+      let recovery: TerminalView.Recovery =
+        confirmRecovery
+        ? .confirmed : session.lifecycle == AnyoneDormant.rawValue ? .ifNeeded : .never
+      terminal?.bind(to: id, recovery: recovery)
       updateWorkspacePresentation()
       if let history = historyPopover, previousProject != session.projectID {
         history.state.search(history.state.filter)

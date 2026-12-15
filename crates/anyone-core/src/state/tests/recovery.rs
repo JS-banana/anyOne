@@ -39,6 +39,30 @@ fn dormant_record(
 }
 
 #[test]
+fn activity_focus_after_reconciliation_does_not_start_a_dormant_session() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let uuid = dormant_record(&f, &f.project, 1, None, None);
+    let mut client = f.open();
+    client.snapshot(|s| session(s, uuid).is_some_and(|r| r.lifecycle == Lifecycle::Dormant));
+    let focus = client
+        .workspace
+        .focus_existing_at(uuid, Instant::now())
+        .unwrap();
+    assert_eq!(client.result(focus).unwrap(), Outcome::Done);
+    client.snapshot(|s| {
+        s.focused == Some(uuid) && session(s, uuid).unwrap().lifecycle == Lifecycle::Dormant
+    });
+    assert!(remote_list(&f.home).is_empty());
+    assert!(row(&f.home, uuid).pid.is_none());
+
+    let resume = client.workspace.focus(uuid).unwrap();
+    assert_eq!(client.result(resume).unwrap(), Outcome::Done);
+    assert_eq!(remote_list(&f.home)[0].uuid, uuid);
+}
+
+#[test]
 fn focus_waits_without_signalling_the_original_process_and_retries_after_exit() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
