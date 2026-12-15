@@ -57,6 +57,7 @@ struct UISnapshotTests {
       "workspace-settings-terminal.png", "workspace-settings-companion.png",
       "workspace-settings-shortcuts.png",
       "workspace-settings-subcalls.png", "workspace-settings-about.png",
+      "workspace-settings-about-narrow.png",
       "workspace-settings-quotas.png",
       "workspace-settings-appearance-narrow.png", "workspace-settings-terminal-narrow.png",
       "workspace-settings-quotas-narrow.png", "workspace-settings-profiles-narrow.png",

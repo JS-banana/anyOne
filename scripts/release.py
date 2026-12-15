@@ -103,6 +103,7 @@ def verify(directory, commit, version, key, *, sealed):
         require(len(base64.b64decode(signature, validate=True)) == 64, "Invalid update signature")
         expected_xml = ET.fromstring(sparkle.appcast(archive, manifest, signature))
         require(ET.tostring(xml) == ET.tostring(expected_xml), "Feed does not describe this candidate")
+        sparkle.verify_signatures(archive, key, signature)
     return manifest
 
 
@@ -204,6 +205,7 @@ def test():
         sparkle.extract(sdk)
         other = base64.b64encode(secrets.token_bytes(32)).decode()
         for path, args in ((feed, ()), (archive, (signature,))):
+            original = path.read_bytes()
             expect_rejection(sdk, other, path, *args)
             # A trailing byte after Sparkle's XML signature comment is outside
             # the signed body. Change the actual version without changing length.
@@ -213,6 +215,13 @@ def test():
                 with path.open("ab") as stream:
                     stream.write(b"changed")
             expect_rejection(sdk, seed, path, *args)
+            try:
+                sparkle.verify_signatures(archive, key, signature)
+            except ValueError:
+                pass
+            else:
+                raise ValueError(f"Public-key verification accepted a modified {path.name}")
+            path.write_bytes(original)
         summary = dict(sourceCommit=commit, arch=platform.machine(), macOS=platform.mac_ver()[0],
                        manifestSHA256=digest(directory / MANIFEST), signingKey="disposable",
                        verified=["bundle", "zip", "dmg", "appcast", "wrongKey", "tamper"],

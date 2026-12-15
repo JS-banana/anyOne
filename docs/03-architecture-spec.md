@@ -192,7 +192,7 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 
 ### 3.3 系统集成
 
-**应用更新（D-38）**。仅分发版在日常工作区取得实例锁、显示窗口后，由 AppKit 菜单接入 [Sparkle](https://sparkle-project.org/documentation/)。检查、下载、验签、替换和重新启动交给框架。默认关闭定期检查，禁止自动下载安装，更新说明使用签名清单中的纯文本。开发包不链接框架，指定 `ANYONE_HOME`、离屏、独立终端和命令模式均不启动更新。构建和验收见[发布说明](releasing.md)。
+**应用更新（D-38）**。仅分发版在日常工作区取得实例锁、显示窗口后启动 [Sparkle](https://sparkle-project.org/documentation/)。应用菜单和「设置 → 关于」共用同一个更新器，观察[检查可用性、自动检查偏好和上次检查时间](https://sparkle-project.org/documentation/api-reference/Classes/SPUUpdater.html)。偏好与调度由框架管理。默认关闭定期检查，禁止自动下载安装。框架从 GitHub 正式 Latest 读取已签名的纯文本更新说明，负责下载、验签、替换和重新启动。开发包不链接框架，指定 `ANYONE_HOME`、离屏、独立终端和命令模式均不启动更新。构建和验收见[发布说明](releasing.md)。
 
 安装走正常退出路径，保留已有的编辑收尾和工作区断开流程。更新器不调用停服、关闭会话或恢复命令。重新启动后仍由核心按 §1 判断守护进程版本、协议和存活会话。不可用的更新不阻止工作区打开。
 

@@ -6,10 +6,11 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 from release import (DIST, MANIFEST, SUMS, VERSION, changes, digest, filenames, git, notes,
                      parts, require, verify)
-from sparkle import FEED, REPO
+from sparkle import FEED, FEED_URL, RELEASES, REPO
 
 API = f"repos/{REPO}"
 
@@ -66,7 +67,7 @@ def plan(commit):
         require(len(existing) == 1 and version_of(existing[0]), "Ambiguous release for this commit")
         release = existing[0]
         if release["draft"]:
-            validate_draft(release, version_of(release), commit)
+            validate_assets(release, version_of(release), commit)
         report(f"Existing release for {commit}: {release['html_url']}")
         return
     tags = git("tag", "--list", "v*").splitlines()
@@ -74,6 +75,8 @@ def plan(commit):
     versions.update(v for r in items if (v := version_of(r)))
     floor = next(iter(changes(git("show", "HEAD:CHANGELOG.md"))))
     version = next_version(floor, versions)
+    if version != floor:
+        report(f"v{version} has no CHANGELOG entry. Review the commit title used as signed update notes.")
     number = git("rev-list", "--count", "--first-parent", "HEAD")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
         print(f"version={version}\nbuild={number}", file=stream)
@@ -103,22 +106,44 @@ def asset_identity(release):
 def receipt(release, directory, commit):
     report(f"[anyOne v{version_of(release)}]({release['html_url']}) · {commit}\n\n"
            f"Manifest SHA256 {digest(directory / MANIFEST)}")
+    if release["draft"]:
+        report(f"Private candidate only. [Verify or publish](https://github.com/{REPO}/actions/"
+               "workflows/publish.yml) after testing these assets. Installed apps only see Latest.")
 
 
-def validate_draft(release, version, commit, accepted=None):
-    require(release["draft"] and version_of(release) == version
-            and release["target_commitish"] == commit, "Wrong draft or target")
-    require_unused_tag(version)
+def download_public(asset, version, path):
+    # Use the same anonymous URLs as installed apps, including the Latest redirect.
+    url = FEED_URL if path.name == FEED else f"{RELEASES}/download/v{version}/{path.name}"
+    for delay in (0, 3, 10, 20):
+        if delay:
+            time.sleep(delay)
+        result = subprocess.run(["curl", "-q", "-fsSL", "--proto", "=https", "--proto-redir",
+                                 "=https", "--max-time", "45", "--output", path, url],
+                                env={"PATH": os.environ["PATH"]})
+        if result.returncode == 0 and "sha256:" + digest(path) == asset["digest"]:
+            return
+    raise ValueError(f"Published download unavailable or stale: {url}. Re-run verification only.")
+
+
+def validate_assets(release, version, commit, accepted=None):
+    require(version_of(release) == version and release["target_commitish"] == commit,
+            "Wrong release or target")
+    if release["draft"]:
+        require_unused_tag(version)
     assets = release["assets"]
     expected = set(filenames(version)) | {FEED, SUMS, MANIFEST}
     require(len(assets) == len(expected) and {a["name"] for a in assets} == expected,
-            "Incomplete draft or unexpected asset")
+            "Incomplete release or unexpected asset")
     with tempfile.TemporaryDirectory() as work:
         directory = Path(work)
         for asset in assets:
-            with (directory / asset["name"]).open("xb") as output:
-                subprocess.run(["gh", "api", f"{API}/releases/assets/{asset['id']}",
-                                "-H", "Accept: application/octet-stream"], stdout=output, check=True)
+            path = directory / asset["name"]
+            if release["draft"]:
+                with path.open("xb") as output:
+                    subprocess.run(["gh", "api", f"{API}/releases/assets/{asset['id']}",
+                                    "-H", "Accept: application/octet-stream"], stdout=output, check=True)
+            else:
+                download_public(asset, version, path)
         if accepted:
             require(digest(directory / MANIFEST) == accepted, "Unaccepted manifest")
         check_assets(release, directory)
@@ -126,6 +151,7 @@ def validate_draft(release, version, commit, accepted=None):
         require(manifest["build"] == git("rev-list", "--count", "--first-parent", commit)
                 and manifest["notes"] == notes(version, commit), "Wrong source or build")
         receipt(release, directory, commit)
+        return int(manifest["build"])
 
 
 def draft(commit, version):
@@ -159,30 +185,47 @@ def draft(commit, version):
     receipt(remote, DIST, commit)
 
 
-def publish(version, accepted):
+def publish(version, accepted, *, confirm):
     require(re.fullmatch("[0-9a-f]{64}", accepted), "Enter the accepted manifest SHA256")
     matches = [r for r in releases() if version_of(r) == version]
-    require(len(matches) == 1 and matches[0]["draft"], "Expected one draft for this version")
+    require(len(matches) == 1, "Expected exactly one release for this version")
     release = matches[0]
     commit = release["target_commitish"]
     require(re.fullmatch("[0-9a-f]{40}", commit), "Expected an exact commit")
     git("merge-base", "--is-ancestor", commit, "HEAD")
-    validate_draft(release, version, commit, accepted)
+    if not release["draft"]:
+        # A previous run may have published successfully but lost the response.
+        verify_latest(release, version, commit, accepted)
+        return
+    build = validate_assets(release, version, commit, accepted)
     for item in (r for r in releases() if not r["draft"] and not r["prerelease"]):
         previous = version_of(item)
         require(previous and parts(version) > parts(previous), "Refusing to roll back Latest")
         git("merge-base", "--is-ancestor", f"refs/tags/v{previous}", commit)
+        require(build > int(git("rev-list", "--count", "--first-parent", f"refs/tags/v{previous}")),
+                "Sparkle requires a higher build number")
     path = f"releases/{release['id']}"
     current = api(path)
     require(current["draft"] and current["target_commitish"] == commit and version_of(current) == version
             and asset_identity(current) == asset_identity(release), "Draft changed during acceptance")
     require_unused_tag(version)
+    if not confirm:
+        report(f"Verified private draft v{version} ({build}). No tag or release was published.")
+        return
     tag = f"v{version}"
     api(path, "PATCH", tag_name=tag, target_commitish=commit, draft=False, prerelease=False, make_latest="true")
+    verify_latest(release, version, commit, accepted)
+
+
+def verify_latest(release, version, commit, accepted):
+    tag = f"v{version}"
     latest = api("releases/latest")
-    require(latest["id"] == release["id"] and latest["tag_name"] == tag and not latest["prerelease"]
+    require(latest["id"] == release["id"] and latest["tag_name"] == tag
+            and not latest["draft"] and not latest["prerelease"]
             and asset_identity(latest) == asset_identity(release)
             and api(f"commits/{tag}")["sha"] == commit, "Published release mismatch. Inspect immediately.")
+    validate_assets(latest, version, commit, accepted)
+    report(f"Verified the [public update feed]({FEED_URL}) and downloads for {tag}.")
     if not latest.get("immutable"):
         report("::warning::Published assets are not frozen. Review repository release settings.")
     else:
@@ -202,7 +245,7 @@ if __name__ == "__main__":
         require(VERSION.fullmatch(version), "Expected version X.Y.Z")
         if command == "draft":
             draft(head, version)
-        elif command == "publish" and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
-            publish(version, os.environ["MANIFEST_SHA256"])
+        elif command in ("verify", "publish") and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+            publish(version, os.environ["MANIFEST_SHA256"], confirm=command == "publish")
         else:
             raise ValueError("Invalid release operation")
