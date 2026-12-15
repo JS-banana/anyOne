@@ -64,7 +64,7 @@ struct WorkspaceTitleBar: View {
         if let marker = instance.marker {
           Text(marker)
             .font(.system(size: 11, weight: .bold).monospacedDigit())
-            .foregroundStyle(Color(red: 1, green: 0.79, blue: 0.41))
+            .foregroundStyle(Theme.testMarker.color)
             .lineLimit(1)
             .frame(width: Layout.markerWidth, height: 23)
             .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))

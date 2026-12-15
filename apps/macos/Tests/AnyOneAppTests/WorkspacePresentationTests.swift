@@ -77,7 +77,7 @@ struct WorkspacePresentationTests {
   func lifecyclePresentation(lifecycle: UInt32, text: String, rgb: UInt32, hollow: Bool) {
     let status = WorkspaceSessionStatus(lifecycle)
     #expect(status.text == text)
-    #expect(status.rgb == rgb)
+    #expect(status.tone.dark == rgb)
     #expect(status.hollow == hollow)
   }
 

@@ -8,35 +8,21 @@ enum SidebarAppearance {
   static let trunkStart: CGFloat = projectHeader / 2 + 13
   static let trunkX: CGFloat = sessionInset + SidebarTrack.Kind.session.inset
   static let ease = Animation.easeInOut(duration: 0.19)
-  static let connector = Color(red: 0.40, green: 0.54, blue: 0.71)
-  static let amber = color(0xf4ac65)
-  static let highlight = Color(red: 0.43, green: 0.86, blue: 0.87)
-  private static let accents: [UInt32] = [0x9bdcc5, 0x88c8fa, 0xe9aecf, 0xbca7fb, 0xf2bd92]
-
-  // AppKit's popover material can be much lighter than the workspace.
-  @MainActor static func setListBackground(_ view: NSView) {
-    view.wantsLayer = true
-    view.layer?.backgroundColor = NSColor(srgbRed: 0.15, green: 0.16, blue: 0.20, alpha: 1).cgColor
-  }
-
-  static func color(_ rgb: UInt32) -> Color {
-    Color(
-      red: Double((rgb >> 16) & 0xff) / 255,
-      green: Double((rgb >> 8) & 0xff) / 255,
-      blue: Double(rgb & 0xff) / 255)
-  }
+  static let connector = Theme.connector.color
+  static let amber = Theme.amber.color
+  static let highlight = Theme.highlight.color
 
   static func accent(_ project: Int64) -> Color {
-    color(accents[Int(project.magnitude % UInt64(accents.count))])
+    Theme.projectAccents[Int(project.magnitude % UInt64(Theme.projectAccents.count))]
   }
 
   static func tint(_ agent: String) -> Color {
     switch agent {
-    case "claude": color(0xf69b76)
-    case "codex": color(0x8bddc6)
-    case "agy": color(0x8abaff)
-    case "pi": color(0xc6aaff)
-    default: color(0xbac6d9)
+    case "claude": Theme.claude.color
+    case "codex": Theme.codex.color
+    case "agy": Theme.agy.color
+    case "pi": Theme.pi.color
+    default: Theme.shell.color
     }
   }
 }
@@ -62,7 +48,7 @@ struct SidebarRowStyle: ButtonStyle {
     configuration.label
       .background {
         RoundedRectangle(cornerRadius: radius, style: .continuous)
-          .fill(.white.opacity(configuration.isPressed ? 0.11 : hovering ? 0.055 : 0))
+          .fill(.primary.opacity(configuration.isPressed ? 0.11 : hovering ? 0.055 : 0))
           .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
       }
       .opacity(configuration.isPressed ? 0.82 : 1)

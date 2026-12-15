@@ -54,6 +54,7 @@ enum AgentAppearance {
     guard let icon = Bundle.module.image(forResource: asset(kind))?.copy() as? NSImage else {
       return nil
     }
+    if kind == "shell" { icon.isTemplate = true }
     icon.size = NSSize(width: 16, height: 16)
     return icon
   }
@@ -65,9 +66,10 @@ struct AgentIcon: View {
 
   var body: some View {
     Image(AgentAppearance.asset(agent), bundle: .module)
-      .renderingMode(.original)
+      .renderingMode(agent == "shell" || agent == "pi" ? .template : .original)
       .resizable()
       .scaledToFit()
+      .foregroundStyle(SidebarAppearance.tint(agent))
       .frame(width: size, height: size)
       .accessibilityLabel(AgentAppearance.name(agent))
   }

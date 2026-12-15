@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor
-final class WorkspaceTerminalPane: NSView {
+final class WorkspaceTerminalPane: ThemePane {
   private let content = TerminalContent()
   private let message = NSTextField(wrappingLabelWithString: "")
   private let close = NSButton(title: "", target: nil, action: nil)
@@ -10,9 +10,7 @@ final class WorkspaceTerminalPane: NSView {
   private var currentNotice: WorkspacePresentation.Banner?
 
   init() {
-    super.init(frame: .zero)
-    wantsLayer = true
-    layer?.backgroundColor = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.13, alpha: 1).cgColor
+    super.init(Theme.surface)
 
     let icon = NSImageView(
       image: NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)!)
@@ -31,8 +29,7 @@ final class WorkspaceTerminalPane: NSView {
     banner.alignment = .centerY
     banner.edgeInsets = NSEdgeInsets(top: 4, left: 12, bottom: 4, right: 12)
     banner.wantsLayer = true
-    banner.layer?.backgroundColor =
-      NSColor(srgbRed: 0.15, green: 0.17, blue: 0.22, alpha: 1).cgColor
+    refreshBanner()
     for view in [icon, message, close, recover] { banner.addArrangedSubview(view) }
     banner.isHidden = true
 
@@ -53,6 +50,17 @@ final class WorkspaceTerminalPane: NSView {
   }
 
   required init?(coder: NSCoder) { nil }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    refreshBanner()
+  }
+
+  private func refreshBanner() {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      banner.layer?.backgroundColor = Theme.banner.native.cgColor
+    }
+  }
 
   func install(_ view: NSView) {
     view.translatesAutoresizingMaskIntoConstraints = false

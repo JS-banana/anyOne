@@ -41,7 +41,7 @@ final class SidebarSignalView: NSView {
       layer?.addSublayer(stroke)
     }
     rail.lineWidth = 1
-    stops.fillColor = NSColor.white.withAlphaComponent(0.46).cgColor
+    stops.fillColor = NSColor.labelColor.withAlphaComponent(0.46).cgColor
     light.lineWidth = 2
     light.shadowRadius = 4
     light.shadowOpacity = 0.75
@@ -50,6 +50,14 @@ final class SidebarSignalView: NSView {
   }
 
   required init?(coder: NSCoder) { nil }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      stops.fillColor = NSColor.labelColor.withAlphaComponent(0.46).cgColor
+      update(working: working, waiting: waiting, animate: !light.isHidden)
+    }
+  }
 
   func update(working: Bool, waiting: Bool, animate: Bool) {
     CATransaction.begin()

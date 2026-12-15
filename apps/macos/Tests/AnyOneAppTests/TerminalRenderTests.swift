@@ -286,6 +286,60 @@ struct TerminalRenderTests {
     }.value
   }
 
+  @Test func fontFamilyAndScaleAreIndependentAtlasKeys() async throws {
+    try await Task.detached {
+      let faces = TerminalFonts.availableFamilies()
+      let family = try #require(faces.first { $0 == "Menlo" } ?? faces.first)
+      #expect(TerminalFonts.installedFamily("not-an-installed-face-984789") == nil)
+      #expect(TerminalFonts.installedFamily("Helvetica") == nil)
+      let chosen = TerminalFontSize(14, family: family)
+      #expect(chosen.applying(.larger).applying(.reset) == chosen)
+      let runtime = try TerminalRuntime()
+      let renderer = try TerminalRenderer()
+      let defaults = TerminalFonts(scale: 2)
+      let custom = TerminalFonts(scale: 2, size: chosen)
+      try renderer.configure(runtime: runtime.raw, fonts: defaults)
+      let before = renderer.generation
+      try renderer.configure(runtime: runtime.raw, fonts: custom)
+      #expect(renderer.generation > before)
+      let after = renderer.generation
+      try renderer.configure(runtime: runtime.raw, fonts: custom)
+      #expect(renderer.generation == after)
+    }.value
+  }
+
+  @Test func appearanceModesSelectMatchingTerminalColorsAndRejectMalformedOptions() throws {
+    let fixture = ["--render-fixture", "a", "--cols", "80", "--rows", "24", "--out", "b"]
+    let snapshot = ["--snapshot-ui", "--out", "b"]
+    for mode in SnapshotAppearance.allCases {
+      let args = ["--appearance", mode.rawValue]
+      guard case .fixture(let sample) = try LaunchOptions(fixture + args).mode,
+        case .snapshot(let window) = try LaunchOptions(snapshot + args + ["--size", "900x600"]).mode
+      else {
+        Issue.record("Expected two offscreen fixtures")
+        return
+      }
+      #expect(sample.style == mode.terminal && window.appearance == mode)
+      #expect(sample.style.colors.background != sample.style.colors.foreground)
+    }
+    for base in [fixture, snapshot] {
+      for invalid in [
+        ["--appearance"], ["--appearance", "blue"],
+        ["--appearance", "light", "--appearance", "dark"],
+      ] {
+        #expect(throws: LaunchOptions.InvalidArguments.self) { try LaunchOptions(base + invalid) }
+      }
+    }
+    var settings = AppearancePreferences(mode: .system)
+    settings.darkPalette = .ocean
+    #expect(settings.style(dark: false, contrast: false).palette == .paper)
+    #expect(settings.style(dark: true, contrast: false).palette == .ocean)
+    settings.terminal = .dark
+    #expect(settings.style(dark: false, contrast: true).palette == .ocean)
+    settings.save(for: .isolated(4))
+    #expect(AppearancePreferences.load(for: .isolated(4)) == AppearancePreferences())
+  }
+
   @Test func offscreenFontSizeValidationIsIndependentOfScreenScale() throws {
     let base = ["--render-fixture", "a", "--cols", "40", "--rows", "10", "--out", "b"]
     for args in [["--font-size", "19", "--scale", "1"], ["--scale", "1", "--font-size", "19"]] {

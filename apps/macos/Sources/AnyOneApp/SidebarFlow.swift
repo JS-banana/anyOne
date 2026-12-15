@@ -169,6 +169,11 @@ final class SidebarFlowView: NSView {
     redraw()
   }
 
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    effectiveAppearance.performAsCurrentDrawingAppearance { redraw() }
+  }
+
   private func redraw() {
     lastWidth = bounds.width
     CATransaction.begin()
@@ -194,9 +199,8 @@ final class SidebarFlowView: NSView {
       ink.path = path
       ink.fillColor = nil
       ink.strokeColor =
-        NSColor(
-          srgbRed: length == 1 ? 0.91 : 0.39, green: 1, blue: 0.98, alpha: alpha
-        ).cgColor
+        (length == 1 ? Theme.tip : Theme.trail).native
+        .withAlphaComponent(alpha).cgColor
       ink.lineWidth = width
       ink.lineCap = .round
       ink.lineDashPattern = [NSNumber(value: length), NSNumber(value: pitch - length)]

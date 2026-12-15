@@ -107,6 +107,7 @@ final class TerminalRenderer {
   private var lastCommand: (any MTLCommandBuffer)?
   private var atlas: TerminalGlyphAtlas?
   private var atlasScale: CGFloat?
+  private var atlasFont: TerminalFontSize?
   private(set) var generation: UInt64 = 0
 
   init(atlasLimits: AtlasLimits = .standard) throws {
@@ -141,9 +142,12 @@ final class TerminalRenderer {
   }
 
   func configure(runtime: OpaquePointer, fonts: TerminalFonts) throws {
-    guard atlas?.slots.metrics != fonts.metrics || atlasScale != fonts.scale else { return }
+    guard
+      atlas?.slots.metrics != fonts.metrics || atlasScale != fonts.scale || atlasFont != fonts.size
+    else { return }
     try replaceAtlas(runtime: runtime, metrics: fonts.metrics, edge: atlasLimits.initial)
     atlasScale = fonts.scale
+    atlasFont = fonts.size
   }
 
   private func replaceAtlas(runtime: OpaquePointer, metrics: CellMetrics, edge: Int) throws {

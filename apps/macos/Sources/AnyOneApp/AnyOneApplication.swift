@@ -102,11 +102,12 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     switch mode {
-    case .sessions, .fixture, .snapshot: return
-    case .run(let argv, let cwd): terminal = TerminalView(launch: .spawn(argv, cwd: cwd))
-    case .attach(let uuid): terminal = TerminalView(launch: .attach(uuid))
-    default: break
+    case .sessions, .fixture, .snapshot, .run, .attach: return
+    case .window, .report: makeWindow()
     }
+  }
+
+  private func makeWindow() {
     // Submit the first window as early as AppKit allows; do not await the core.
     let main = MainWindow(
       size: NSSize(width: 1080, height: 720), terminal: terminal, instance: instance)
@@ -174,16 +175,29 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       }
       return
     case .run, .attach:
-      NSApp.activate(ignoringOtherApps: true)
       Task {
-        let size = await onUtility { [instance] in TerminalFontSize.load(for: instance) }
+        let (size, appearance) = await onUtility { [instance] in
+          (TerminalFontSize.load(for: instance), AppearancePreferences.load(for: instance))
+        }
         guard !terminating else { return }
+        NSApp.appearance = appearance.mode.native
+        switch mode {
+        case .run(let argv, let cwd): terminal = TerminalView(launch: .spawn(argv, cwd: cwd))
+        case .attach(let uuid): terminal = TerminalView(launch: .attach(uuid))
+        default: return
+        }
+        // Set defaults before attachment can trigger the first PTY query.
+        terminal?.setFontSize(size)
+        terminal?.setTerminalStyle(appearance.style(for: NSApp.effectiveAppearance))
+        makeWindow()
+        mainWindow?.setAppearance(appearance, persist: false)
         mainWindow?.configureStandaloneFont(size)
+        NSApp.activate(ignoringOtherApps: true)
         installMenu()
-      }
-      DispatchQueue.global(qos: .utility).async {
-        FileHandle.standardError.write(
-          Data("窗口已打开；如果没看到，按 ⌘Tab 切换到 anyOne\n".utf8))
+        await onUtility {
+          FileHandle.standardError.write(
+            Data("窗口已打开；如果没看到，按 ⌘Tab 切换到 anyOne\n".utf8))
+        }
       }
       return
     case .window:
@@ -204,13 +218,19 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   private func openWorkspace() async {
     do {
-      let workspace = try await WorkspaceRuntime.open(onNotification: { [weak self] notification in
-        if let self, !self.terminating { self.notifications?.deliver(notification) }
-      })
-      self.workspace = workspace
-      let (preferences, fontSize) = await onUtility { [instance] in
-        (SidebarPreferences.load(for: instance), TerminalFontSize.load(for: instance))
+      let (preferences, fontSize, appearance) = await onUtility { [instance] in
+        (
+          SidebarPreferences.load(for: instance), TerminalFontSize.load(for: instance),
+          AppearancePreferences.load(for: instance)
+        )
       }
+      mainWindow?.setAppearance(appearance, persist: false)
+      let workspace = try await WorkspaceRuntime.open(
+        terminalStyle: appearance.style(for: NSApp.effectiveAppearance),
+        onNotification: { [weak self] notification in
+          if let self, !self.terminating { self.notifications?.deliver(notification) }
+        })
+      self.workspace = workspace
       openingWorkspace = nil
       guard !terminating else { return }
       subcallPreferences = preferences.subcalls

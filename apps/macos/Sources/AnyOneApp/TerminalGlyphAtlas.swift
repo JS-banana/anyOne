@@ -123,15 +123,42 @@ struct TerminalFonts: Sendable {
   private static func faces(for size: TerminalFontSize) -> FontFaces {
     current.withLock { item in
       if let item, item.0 == size { return item.1 }
-      let faces = makeFaces(pointSize: size.value)
+      let faces = makeFaces(size)
       item = (size, faces)
       return faces
     }
   }
 
-  private static func makeFaces(pointSize: CGFloat) -> FontFaces {
-    let regular = monospaced(.system, size: pointSize, fallback: "Menlo-Regular")
-    let bold = monospaced(.emphasizedSystem, size: pointSize, fallback: "Menlo-Bold")
+  private static func installedFont(_ family: String, points: CGFloat) -> CTFont? {
+    guard !family.isEmpty, family.utf8.count <= 256 else { return nil }
+    let font = CTFontCreateWithName(family as CFString, points, nil)
+    guard CTFontCopyFamilyName(font) as String == family,
+      CTFontGetSymbolicTraits(font).contains(.traitMonoSpace),
+      !isColorFont(font)
+    else { return nil }
+    return font
+  }
+
+  static func installedFamily(_ family: String) -> String? {
+    installedFont(family, points: 14) == nil ? nil : family
+  }
+
+  // Called from the utility queue when the font picker is first shown.
+  static func availableFamilies() -> [String] {
+    let names = CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? []
+    return names.compactMap { installedFamily($0) }
+  }
+
+  private static func makeFaces(_ size: TerminalFontSize) -> FontFaces {
+    let pointSize = size.value
+    let custom = size.family.flatMap { installedFont($0, points: pointSize) }
+    let regular = custom ?? monospaced(.system, size: pointSize, fallback: "Menlo-Regular")
+    let bold: CTFont
+    if let custom {
+      bold = CTFontCreateCopyWithSymbolicTraits(custom, 0, nil, .boldTrait, .boldTrait) ?? custom
+    } else {
+      bold = monospaced(.emphasizedSystem, size: pointSize, fallback: "Menlo-Bold")
+    }
     func italic(_ font: CTFont) -> CTFont {
       CTFontCreateCopyWithSymbolicTraits(font, 0, nil, .italicTrait, .italicTrait) ?? font
     }

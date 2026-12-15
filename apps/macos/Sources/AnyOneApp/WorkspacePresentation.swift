@@ -3,7 +3,7 @@ import Foundation
 
 struct WorkspaceSessionStatus: Equatable {
   let text: String
-  let rgb: UInt32
+  let tone: Theme.Tone
   let hollow: Bool
   let running: Bool
   let needsInput: Bool
@@ -13,22 +13,19 @@ struct WorkspaceSessionStatus: Equatable {
     needsInput =
       lifecycle == AnyoneWaitingPermission.rawValue
       || lifecycle == AnyoneWaitingQuestion.rawValue || lifecycle == AnyoneWaitingAuth.rawValue
-    let neutral: UInt32 = 0xa3b0c4
-    let gray: UInt32 = 0x858c9c
-    let orange: UInt32 = 0xf4ac65
-    (text, rgb, hollow) =
+    (text, tone, hollow) =
       switch lifecycle {
-      case AnyoneStarting.rawValue: ("启动中", neutral, false)
-      case AnyoneRunning.rawValue: ("运行中", 0x78aaff, false)
-      case AnyoneWaitingPermission.rawValue: ("等你确认权限", orange, false)
-      case AnyoneWaitingQuestion.rawValue: ("等你回答提问", orange, false)
-      case AnyoneWaitingAuth.rawValue: ("等你登录", orange, false)
-      case AnyoneReady.rawValue: ("就绪", 0x9acb84, false)
-      case AnyoneError.rawValue: ("错误", 0xf38b89, false)
-      case AnyoneExited.rawValue: ("已退出", gray, false)
-      case AnyoneDormant.rawValue: ("休眠", gray, true)
-      case AnyoneClosing.rawValue: ("关闭中", neutral, false)
-      default: ("未知状态", gray, false)
+      case AnyoneStarting.rawValue: ("启动中", Theme.neutral, false)
+      case AnyoneRunning.rawValue: ("运行中", Theme.running, false)
+      case AnyoneWaitingPermission.rawValue: ("等你确认权限", Theme.amber, false)
+      case AnyoneWaitingQuestion.rawValue: ("等你回答提问", Theme.amber, false)
+      case AnyoneWaitingAuth.rawValue: ("等你登录", Theme.amber, false)
+      case AnyoneReady.rawValue: ("就绪", Theme.ready, false)
+      case AnyoneError.rawValue: ("错误", Theme.error, false)
+      case AnyoneExited.rawValue: ("已退出", Theme.muted, false)
+      case AnyoneDormant.rawValue: ("休眠", Theme.muted, true)
+      case AnyoneClosing.rawValue: ("关闭中", Theme.neutral, false)
+      default: ("未知状态", Theme.muted, false)
       }
   }
 }
@@ -202,7 +199,7 @@ enum WorkspacePresentation {
 
     static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 
-    var rgb: UInt32 { self == .log ? 0xf38b89 : 0xf2cd77 }
+    var tone: Theme.Tone { self == .log ? Theme.error : Theme.warning }
 
     func message(line: String?) -> String {
       switch self {

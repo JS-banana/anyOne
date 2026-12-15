@@ -28,6 +28,7 @@ final class TerminalView: NSView {
   private var link: CADisplayLink?
   private var timer: Timer?
   private var surface: TerminalSurfaceSize?
+  private(set) var terminalStyle: TerminalStyle?
   private(set) var fontSize = TerminalFontSize.standard
   private var requestedFont = TerminalFontSize.standard
   private var zoomTask: Task<Void, Never>?
@@ -154,7 +155,7 @@ final class TerminalView: NSView {
       frameCover.frame = bounds
       frameCover.autoresizingMask = [.width, .height]
       frameCover.wantsLayer = true
-      frameCover.layer?.backgroundColor = NSColor.black.cgColor
+      frameCover.layer?.backgroundColor = Theme.solid(TerminalStyle().colors.background).cgColor
       addSubview(frameCover)
     }
     registerForDraggedTypes(TerminalPaste.dragTypes)
@@ -220,6 +221,19 @@ final class TerminalView: NSView {
   @objc private func windowChanged(_ notification: Notification) {
     refreshSurface()
     if notification.name != NSWindow.didChangeOcclusionStateNotification { updateInputFocus() }
+  }
+
+  func setTerminalStyle(_ style: TerminalStyle) {
+    guard !stopped, !failed, terminalStyle != style else { return }
+    terminalStyle = style
+    frameCover?.layer?.backgroundColor = Theme.solid(style.colors.background).cgColor
+    if let runtime = workspace?.terminalRuntime {
+      // Queued once per workspace, including hidden sessions and a window
+      // with no selected terminal. The worker signals dirty only for visible cells.
+      style.apply(to: runtime)
+    } else {
+      worker?.applyStandaloneStyle(style)
+    }
   }
 
   // Merge fast key repeats into a single visible update per interval. A
@@ -291,7 +305,7 @@ final class TerminalView: NSView {
     self.worker = worker
     let revision = bindingRevision
     worker.start(
-      launch, size: size, visible: visible,
+      launch, size: size, visible: visible, style: terminalStyle ?? TerminalStyle(),
       events: TerminalEvents(
         dirty: { [weak self] in self?.wake() },
         mouseMode: { [weak self] _, mode in

@@ -71,6 +71,7 @@ final class LiveTerminal: @unchecked Sendable {
 
   func start(
     _ launch: TerminalLaunch, size: TerminalSurfaceSize, visible: Bool,
+    style: TerminalStyle = TerminalStyle(),
     events: TerminalEvents, daemonURL: URL?, home: URL? = nil,
     atlasLimits: TerminalRenderer.AtlasLimits,
     done:
@@ -94,6 +95,7 @@ final class LiveTerminal: @unchecked Sendable {
           inWorkspace = true
         } else {
           runtime = try TerminalRuntime(events: events, daemonURL: daemonURL, home: home)
+          guard style.apply(to: runtime) else { throw TerminalSessionError.runtime }
           let mayStart = self.startup.withLock {
             guard !$0.stopping else { return false }
             $0.runtime = runtime
@@ -139,6 +141,13 @@ final class LiveTerminal: @unchecked Sendable {
       self.state = state
       let input = id.map { TerminalInputSession(runtime: state.runtime, id: $0) }
       DispatchQueue.main.async { done(input) }
+    }
+  }
+
+  func applyStandaloneStyle(_ style: TerminalStyle) {
+    queue.async {
+      guard let state = self.state, !state.inWorkspace else { return }
+      style.apply(to: state.runtime)
     }
   }
 

@@ -116,7 +116,7 @@ struct WorkspaceSettings: View {
                   .font(.system(size: 15))
                   .frame(width: 20)
                   .foregroundStyle(
-                    selected ? SidebarAppearance.color(0x9ad6ff) : Color.primary.opacity(0.86)
+                    selected ? Theme.link.color : Color.primary.opacity(0.86)
                   )
                   .accessibilityHidden(true)
                 Text(page.rawValue).font(.system(size: 14, weight: .medium)).fixedSize()
@@ -124,7 +124,7 @@ struct WorkspaceSettings: View {
               }
               .frame(height: 36).padding(.horizontal, 11)
               .background(
-                selected ? SidebarAppearance.color(0x3a455f) : .clear, in: SidebarAppearance.row
+                selected ? Theme.settingsSelection.color : .clear, in: SidebarAppearance.row
               )
               .contentShape(Rectangle())
             }
@@ -150,7 +150,7 @@ struct WorkspaceSettings: View {
         .onAppear { navigationFocused = state.page != .profiles }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .background(SidebarAppearance.color(0x161825))
+      .background(Theme.settingsSide.color)
       .navigationSplitViewColumnWidth(min: 178, ideal: 184, max: 184)
       .toolbar(removing: .sidebarToggle)
     } detail: {
@@ -168,10 +168,10 @@ struct WorkspaceSettings: View {
         detail
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .background(SidebarAppearance.color(0x1c1e2b))
+      .background(Theme.settingsBody.color)
     }
     .navigationSplitViewStyle(.balanced)
-    .tint(SidebarAppearance.color(0x77bbff))
+    .tint(Theme.link.color)
   }
 
   @ViewBuilder private var detail: some View {

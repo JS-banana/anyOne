@@ -66,7 +66,6 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     super.init()
     window.instance = instance
     window.title = instance.title("设置")
-    window.appearance = NSAppearance(named: .darkAqua)
     window.isReleasedWhenClosed = false
     window.delegate = self
     window.autorecalculatesKeyViewLoop = true
@@ -91,7 +90,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     window.titlebarAppearsTransparent = true
     window.contentMinSize = NSSize(width: 760, height: 568)
     window.setContentSize(NSSize(width: 900, height: 606))
-    window.backgroundColor = NSColor(srgbRed: 0.11, green: 0.12, blue: 0.17, alpha: 1)
+    window.backgroundColor = Theme.settingsBody.native
     window.contentView?.layoutSubtreeIfNeeded()
     window.center()
   }
@@ -330,10 +329,9 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     let content = editor
     let listTitle = Self.label("我的预设", size: 12, weight: .semibold)
     listTitle.textColor = .secondaryLabelColor
-    let listBackground = NSView()
+    let listBackground = ThemePane(Theme.settingsCard)
     listBackground.wantsLayer = true
     listBackground.layer?.cornerRadius = 10
-    listBackground.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.04).cgColor
     let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("preset"))
     column.resizingMask = .autoresizingMask
     table.addTableColumn(column)
@@ -385,7 +383,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     let envScroll = NSScrollView()
     envScroll.documentView = env
     envScroll.drawsBackground = true
-    envScroll.backgroundColor = NSColor(srgbRed: 0.195, green: 0.203, blue: 0.245, alpha: 1)
+    envScroll.backgroundColor = Theme.settingsField.native
     envScroll.borderType = .noBorder
     envScroll.wantsLayer = true
     envScroll.layer?.cornerRadius = 7
@@ -571,7 +569,11 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     panel.edgeInsets = NSEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
     panel.wantsLayer = true
     panel.layer?.cornerRadius = 11
-    panel.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.04).cgColor
+    let surface = ThemePane(Theme.settingsCard)
+    surface.frame = panel.bounds
+    surface.autoresizingMask = [.width, .height]
+    surface.layer?.cornerRadius = 11
+    panel.addSubview(surface, positioned: .below, relativeTo: nil)
     form.addArrangedSubview(panel)
     panel.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
     return panel
@@ -710,7 +712,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
 @MainActor
 private final class PresetTableRow: NSTableRowView {
   override func drawSelection(in dirtyRect: NSRect) {
-    NSColor(srgbRed: 0.19, green: 0.22, blue: 0.29, alpha: 1).setFill()
+    Theme.settingsSelection.native.setFill()
     NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
   }
 }

@@ -76,14 +76,14 @@ struct WorkspaceWelcome: View {
           .font(.system(size: 11, weight: .medium))
           .foregroundStyle(.secondary)
           .padding(.horizontal, 6).padding(.vertical, 3)
-          .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 5))
+          .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 5))
           .accessibilityHidden(true)
       }
       .font(.system(size: 13))
       .padding(.horizontal, 14)
       .frame(height: 45)
-      .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
-      .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.08)))
+      .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
+      .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.primary.opacity(0.08)))
       .contentShape(Rectangle())
     }
     .buttonStyle(SidebarRowStyle(radius: 9))
@@ -109,7 +109,7 @@ struct WorkspaceWelcome: View {
             Label("添加项目", systemImage: "folder.badge.plus")
               .font(.system(size: 13, weight: .medium))
             Text("⇧⌘O")
-              .foregroundStyle(.white.opacity(0.76))
+              .foregroundStyle(.primary.opacity(0.76))
               .font(.system(size: 11, weight: .medium))
               .accessibilityHidden(true)
           }
@@ -138,8 +138,8 @@ struct WorkspaceWelcome: View {
       }
       .padding(.horizontal, 14)
       .padding(.vertical, 3)
-      .background(.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
-      .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.09)))
+      .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+      .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.09)))
     }
     .frame(maxWidth: 474)
     .padding(.horizontal, 22)
@@ -166,7 +166,7 @@ struct WorkspaceWelcome: View {
               .font(.system(size: 10, weight: .medium))
               .padding(.horizontal, 5)
               .padding(.vertical, 2)
-              .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+              .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
               .fixedSize()
           }
         } else {
@@ -175,10 +175,10 @@ struct WorkspaceWelcome: View {
         if !cli.found {
           Image(systemName: "minus.circle").foregroundStyle(.secondary)
         } else if kind == "codex" && !cli.nodeOK {
-          Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+          Image(systemName: "exclamationmark.circle").foregroundStyle(Theme.amber.color)
         } else {
           Image(systemName: "checkmark.circle.fill")
-            .foregroundStyle(Color(red: 0.46, green: 0.83, blue: 0.70))
+            .foregroundStyle(Theme.success.color)
         }
       } else {
         Text(summary).font(.system(size: 11)).foregroundStyle(.secondary)

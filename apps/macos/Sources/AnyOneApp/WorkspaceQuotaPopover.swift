@@ -107,8 +107,7 @@ struct WorkspaceQuotaView: View {
     }
     .padding(16)
     .frame(width: Self.width)
-    .background(Color(red: 0.105, green: 0.115, blue: 0.14))
-    .environment(\.colorScheme, .dark)
+    .background(Theme.surface.color)
   }
 
   private var cards: some View {
@@ -141,8 +140,8 @@ struct WorkspaceQuotaView: View {
           }
         }
         .padding(12)
-        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.08)))
+        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.08)))
       }
     }
   }
@@ -153,7 +152,7 @@ struct WorkspaceQuotaView: View {
       if let name {
         HStack(spacing: 7) {
           Text(name).font(.system(size: 11, weight: .medium))
-          Rectangle().fill(.white.opacity(0.1)).frame(height: 1)
+          Rectangle().fill(.primary.opacity(0.1)).frame(height: 1)
         }
         .foregroundStyle(.secondary)
         .accessibilityAddTraits(.isHeader)
@@ -168,8 +167,8 @@ struct WorkspaceQuotaView: View {
     let color: Color =
       switch limit.severity {
       case .normal: limit.percent == nil ? .secondary : accent
-      case .amber: .orange
-      case .red: Color(red: 1, green: 0.47, blue: 0.48)
+      case .amber: Theme.amber.color
+      case .red: Theme.error.color
       }
     let reset = limit.resetsAt.map { Self.stamp($0) + " 重置" } ?? "未提供重置时间"
     let percent = limit.displayPercent
@@ -184,7 +183,7 @@ struct WorkspaceQuotaView: View {
           Text(text).font(.system(size: 13, weight: .semibold).monospacedDigit())
             .foregroundStyle(color)
         }
-        Capsule().fill(.white.opacity(0.11)).frame(height: 4)
+        Capsule().fill(.primary.opacity(0.11)).frame(height: 4)
           .overlay(alignment: .leading) {
             GeometryReader { geometry in
               Capsule().fill(color)
@@ -214,9 +213,9 @@ struct WorkspaceQuotaView: View {
 
   private func tint(_ agent: String) -> Color {
     switch agent {
-    case "codex": Color(red: 0.42, green: 0.86, blue: 0.78)
-    case "agy": Color(red: 0.60, green: 0.76, blue: 1)
-    default: Color(red: 0.98, green: 0.68, blue: 0.51)
+    case "codex": Theme.codex.color
+    case "agy": Theme.agy.color
+    default: Theme.claude.color
     }
   }
 }
