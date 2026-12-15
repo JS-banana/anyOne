@@ -73,6 +73,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   var titleContent: WorkspaceTitleBarContent { titleBar.rootView.content }
   var displayedSystemMetrics: WorkspaceSnapshot.SystemMetrics { systemMetricsView.metrics }
   private(set) var titleDetail: WorkspaceTitleBarContent.Detail = .minimal
+  var autoArchive: Bool { sidebarPreferences.autoArchive }
   var showsSystemMetrics: Bool { sidebarPreferences.systemMetrics }
   var quotaPreferences: QuotaPreferences { sidebarPreferences.quotas }
   var showsCompanion: Bool { sidebarPreferences.showsCompanion }
@@ -317,7 +318,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     guard event.keyCode == 36 || event.keyCode == 76, !event.isARepeat,
       event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
       let end = agentEnd, end.canResume, window.isKeyWindow, window.attachedSheet == nil,
-      shortcutGuide == nil, quotaPopover == nil, subcallDrawer == nil,
+      shortcutGuide == nil, quotaPopover == nil, companionPopover == nil, subcallDrawer == nil,
       terminal?.hasMarkedText() != true, terminal?.confirmingPaste != true,
       window.firstResponder === terminal || window.firstResponder === window
         || terminalPane.containsEndControl(window.firstResponder)
@@ -327,6 +328,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   var workingDirectory: String? { titleContent.directory }
+
+  func setAutoArchive(_ enabled: Bool) {
+    guard autoArchive != enabled else { return }
+    sidebarPreferences.autoArchive = enabled
+    workspace?.submit(.setAutoArchive(enabled))
+    if savesSidebar { SidebarPreferences.save(autoArchive: enabled, for: window.instance) }
+  }
 
   func setQuotaPreferences(_ value: QuotaPreferences) {
     guard quotaPreferences != value else { return }
@@ -627,6 +635,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func connect(_ workspace: WorkspaceRuntime, fontSize: TerminalFont = .standard) {
     terminalFont = fontSize
     self.workspace = workspace
+    if autoArchive { workspace.submit(.setAutoArchive(true)) }
     if showsCompanion { syncCompanion() }
     if titleDetail != .minimal { workspace.submit(.setSystemMetrics(true)) }
     if mainWindowVisible { workspace.submit(.setWindowVisible(true)) }

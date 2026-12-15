@@ -276,6 +276,8 @@ final class WorkspaceHandle: @unchecked Sendable {
         anyone_workspace_restart_daemon(raw, generation, aliveSessions, &request)
       case .setVisible(let id, let visible):
         anyone_workspace_set_visible(raw, uuid(id), visible, &request)
+      case .setAutoArchive(let enabled):
+        anyone_workspace_set_auto_archive(raw, enabled, &request)
       case .finishExited(let runs, let reopen):
         runs.map { AnyoneFinishedRun(uuid: uuid($0.id), started_us: $0.startedUS) }
           .withUnsafeBufferPointer {
@@ -335,6 +337,7 @@ final class WorkspaceRuntime {
     case confirmRecovery(UUID)
     case restartDaemon(generation: UInt64, aliveSessions: Int)
     case setVisible(UUID, Bool)
+    case setAutoArchive(Bool)
     case finishExited([WorkspaceSnapshot.FinishedRun], reopen: Bool)
     case closeSession(UUID)
     case renameSession(UUID, String)

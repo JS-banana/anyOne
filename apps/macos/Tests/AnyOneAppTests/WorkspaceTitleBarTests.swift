@@ -281,6 +281,11 @@ struct WorkspaceTitleBarTests {
     settings.connect(to: main)
     settings.quotas = .init(window: .sevenDays, value: .used, style: .text, threshold: 20)
     settings.metrics = true
+    #expect(!settings.autoArchive && !main.autoArchive)
+    settings.autoArchive = true
+    #expect(main.autoArchive)
+    settings.autoArchive = false
+    #expect(!main.autoArchive)
     settings.motion = false
     settings.reminders = .init(breaks: true, recap: true)
     #expect(main.companionReminders == settings.reminders)

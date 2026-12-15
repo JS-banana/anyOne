@@ -101,8 +101,8 @@ struct AgentEndView: View {
     }
     .padding(compact ? 16 : 32)
     .frame(maxWidth: 490)
-    .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
-    .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.12)))
+    .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
+    .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.12)))
   }
 
   private var summary: some View {
@@ -138,7 +138,7 @@ struct AgentEndView: View {
     .padding(.horizontal, 12)
     .padding(.vertical, 8)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(.white.opacity(0.055))
+    .background(Theme.banner.color)
   }
 
   private func resumeButton(inBanner: Bool) -> some View {

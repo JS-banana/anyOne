@@ -47,6 +47,9 @@ final class SettingsState: ObservableObject {
   @Published var quotas = QuotaPreferences() {
     didSet { main?.setQuotaPreferences(quotas) }
   }
+  @Published var autoArchive = false {
+    didSet { main?.setAutoArchive(autoArchive) }
+  }
   @Published var metrics = false {
     didSet { main?.setSystemMetrics(metrics) }
   }
@@ -72,6 +75,7 @@ final class SettingsState: ObservableObject {
   func connect(to window: MainWindow) {
     appearance = window.appearancePreferences
     quotas = window.quotaPreferences
+    autoArchive = window.autoArchive
     metrics = window.showsSystemMetrics
     showsCompanion = window.showsCompanion
     motion = window.companionMotion
@@ -220,10 +224,18 @@ struct WorkspaceSettings: View {
           Spacer()
           Button("管理预设") { state.page = .profiles }
         }
-        LabeledContent {
-          Text("保留最后画面").foregroundStyle(.secondary)
-        } label: {
-          SettingCaption("Agent 退出后", "按 ⌘W 移入历史，按 ⌘Y 查看。")
+        HStack {
+          SettingCaption(
+            "Agent 退出后",
+            state.autoArchive
+              ? "后续退出的 Agent 会在后台任务结束后移入历史。按 ⌘Y 可重新打开。"
+              : "主屏有内容时保留最后画面。按 ⌘W 移入历史。")
+          Spacer(minLength: 8)
+          Picker("Agent 退出后", selection: $state.autoArchive) {
+            Text("显示结束页").tag(false)
+            Text("自动移入历史").tag(true)
+          }
+          .labelsHidden().pickerStyle(.segmented).frame(width: 202)
         }
       }
       Section("工作区") {

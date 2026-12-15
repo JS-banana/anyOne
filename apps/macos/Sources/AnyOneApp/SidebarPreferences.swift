@@ -11,6 +11,7 @@ struct CompanionReminders: Equatable, Sendable {
 }
 
 struct SidebarPreferences: Sendable {
+  private static let autoArchiveKey = "workspaceAutoArchiveAgents"
   private static let metricsKey = "workspaceSystemMetrics"
   private static let companionKey = "workspaceShowsCompanion"
   private static let breaksKey = "workspaceCompanionBreaks"
@@ -23,6 +24,7 @@ struct SidebarPreferences: Sendable {
   private static let queue = DispatchQueue(label: "anyone.sidebar-preferences", qos: .utility)
 
   var width: CGFloat = 300
+  var autoArchive = false
   var systemMetrics = false
   var quotas = QuotaPreferences()
   var showsCompanion = true
@@ -38,6 +40,7 @@ struct SidebarPreferences: Sendable {
     let ids = defaults.stringArray(forKey: collapsedKey) ?? []
     return Self(
       width: (240...420).contains(savedWidth) ? savedWidth : 300,
+      autoArchive: defaults.bool(forKey: autoArchiveKey),
       systemMetrics: defaults.bool(forKey: metricsKey),
       quotas: QuotaPreferences.load(for: instance),
       showsCompanion: defaults.object(forKey: companionKey) as? Bool ?? true,
@@ -55,6 +58,11 @@ struct SidebarPreferences: Sendable {
       UserDefaults.standard.set(subcalls.autoOpen, forKey: autoOpenKey)
       UserDefaults.standard.set(subcalls.alerts, forKey: alertsKey)
     }
+  }
+
+  static func save(autoArchive: Bool, for instance: WorkspaceInstance) {
+    guard instance == .standard else { return }
+    queue.async { UserDefaults.standard.set(autoArchive, forKey: autoArchiveKey) }
   }
 
   static func save(systemMetrics: Bool, for instance: WorkspaceInstance) {
