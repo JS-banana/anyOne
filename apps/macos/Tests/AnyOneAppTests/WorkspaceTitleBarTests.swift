@@ -282,6 +282,8 @@ struct WorkspaceTitleBarTests {
     settings.quotas = .init(window: .sevenDays, value: .used, style: .text, threshold: 20)
     settings.metrics = true
     settings.motion = false
+    settings.reminders = .init(breaks: true, recap: true)
+    #expect(main.companionReminders == settings.reminders)
     settings.fontSize = .init(19)
     #expect(main.quotaPreferences == settings.quotas)
     #expect(main.titleContent.display.style == .text)
@@ -369,6 +371,53 @@ struct WorkspaceTitleBarTests {
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: folder) }
     #expect(MainWindow.existingDirectory(folder.path)?.path == folder.path)
+  }
+
+  @Test func companionBubbleOpensTheCurrentTargetAndWithdrawsOnInputAndHide() async throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 720, height: 440)
+    let native = VisibleWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let main = MainWindow(
+      size: frame.size, instance: .isolated(124), nativeWindow: native)
+    defer { native.close() }
+    let target = WorkspaceSnapshot.Session(
+      id: UUID(), projectID: 1, cwd: "/private/directory", agentKind: "claude", profileID: nil,
+      model: nil, effort: nil, optionAsAlt: 0, title: "private prompt",
+      lifecycle: AnyoneWaitingPermission.rawValue,
+      unread: true, coreID: 71, exitCode: nil, exitSignal: nil, lastError: nil, visible: false,
+      displaced: false, createdAt: now, lastActiveAt: now)
+    var snapshot = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [target],
+      runningCount: 0, preventSleep: false, focused: nil, appActive: true, environmentRefresh: nil)
+    main.showSnapshot(snapshot, selected: nil, collapsed: [1], now: now, preview: nil)
+    main.setCompanionMotion(false)
+    try #require(main.snapshotPNG() != nil)
+    let root = try #require(native.contentView)
+    let bar = try #require(
+      root.subviews.flatMap(\.subviews).compactMap { $0 as? NSHostingView<WorkspaceTitleBar> }.first
+    )
+    snapshot.companionEvent = .waiting(target.id)
+    try #require(main.hasVisibleCompanion && native.isKeyWindow)
+    main.updateWorkspace(snapshot)
+    let deadline = ContinuousClock.now + .seconds(10)
+    while bar.rootView.notice == nil && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(bar.rootView.notice?.message == "Claude 等你确认权限")
+    #expect(main.selection == nil)
+    bar.rootView.openNotice()
+    #expect(main.selection == target.id && main.visibleSessionIDs == [target.id])
+    #expect(bar.rootView.notice == nil)
+    main.updateWorkspace(snapshot)
+    native.noteWorkspaceInteraction()
+    await Task.yield()
+    #expect(bar.rootView.notice == nil)
+    main.updateWorkspace(snapshot)
+    main.setCompanionVisible(false)
+    main.updateWorkspace(snapshot)
+    await Task.yield()
+    #expect(bar.rootView.notice == nil)
   }
 
   @Test func compactMetricsLeaveTheTrailingEdgeOfTheTitleInteractive() throws {

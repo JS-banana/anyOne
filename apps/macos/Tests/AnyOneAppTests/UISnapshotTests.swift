@@ -31,7 +31,9 @@ struct UISnapshotTests {
       "workspace-recovery.png",
       "workspace-project-empty.png", "workspace-subcalls-expanded.png", "workspace-subcall-log.png",
       "workspace-subcall-log-stopped.png", "workspace-mixed.png", "workspace-companion.png",
-      "workspace-companion-art.png",
+      "workspace-companion-art.png", "workspace-companion-now.png", "workspace-companion-done.png",
+      "workspace-companion-quota.png", "workspace-companion-stalled.png",
+      "workspace-companion-rest.png", "workspace-companion-recap.png",
       "workspace-subcall-timeline.png", "workspace-subcall-conflict.png",
       "workspace-subcall-agy.png",
       "workspace-shell-agent.png", "workspace-shell-agent-narrow.png",
@@ -73,6 +75,10 @@ struct UISnapshotTests {
       let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
       #expect(CGImageSourceGetType(source) as String? == UTType.png.identifier)
       let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+      if name == "workspace-companion-now.png" {
+        #expect(image.width == 306 * 2 && (336...800).contains(image.height))
+        continue
+      }
       if name == "workspace-companion-art.png" {
         #expect(image.width == 1120 * 2 && image.height == 828 * 2)
         continue
@@ -115,7 +121,9 @@ struct UISnapshotTests {
           "workspace-remaining-accounts.png":
           720
         case "workspace-telemetry-narrow.png": 900
-        case "workspace-telemetry-long.png", "workspace-isolated.png": 720
+        case "workspace-telemetry-long.png", "workspace-isolated.png",
+          "workspace-companion-quota.png":
+          720
         case "workspace-sidebar-bridge-dense.png", "workspace-sidebar-bridge-grouped.png",
           "workspace-sidebar-narrow.png", "workspace-sidebar-collapsed.png",
           "workspace-sidebar-deep-narrow.png", "workspace-sidebar-repeated.png":

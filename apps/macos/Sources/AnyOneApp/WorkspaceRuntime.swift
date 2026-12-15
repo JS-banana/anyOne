@@ -283,6 +283,9 @@ final class WorkspaceHandle: @unchecked Sendable {
         anyone_workspace_set_app_active_at(raw, active, eventTime, &request)
       case .setSubcallAlerts(let enabled):
         anyone_workspace_set_subcall_alerts(raw, enabled, &request)
+      case .setCompanion(let enabled, let threshold, let reminders):
+        anyone_workspace_set_companion(
+          raw, enabled, threshold, reminders.breaks, reminders.recap, &request)
       case .setSystemMetrics(let enabled):
         anyone_workspace_set_system_metrics(raw, enabled, &request)
       case .setWindowVisible(let visible):
@@ -330,6 +333,7 @@ final class WorkspaceRuntime {
     case setAppActive(Bool)
     case setSubcallAlerts(Bool)
     case setWindowVisible(Bool)
+    case setCompanion(Bool, UInt8, CompanionReminders)
     case setSystemMetrics(Bool)
     case followSubcallLog(UInt64, WorkspaceSubcallStream)
     case followSubcallTimeline(UInt64, UInt64)

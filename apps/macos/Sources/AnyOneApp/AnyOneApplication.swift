@@ -132,6 +132,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         self.notificationSelection = id
         self.selectNotifiedSession()
       }
+      notifications?.companionVisible = { [weak main] in main?.hasVisibleCompanion == true }
       return
     }
     showWindow()

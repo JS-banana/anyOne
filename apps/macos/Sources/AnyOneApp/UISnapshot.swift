@@ -127,7 +127,10 @@ struct UISnapshot: Sendable {
     guard let mainPNG = main.snapshotPNG(), let emptyPNG = welcome.snapshotPNG(),
       let recoveryPNG = recovery.snapshotPNG(), let drawerPNG = expanded.snapshotPNG(),
       let mixedPNG = mixed.snapshotPNG(),
-      let companionPNG = mixed.snapshotCompanionPNG()
+      let waiting = mixedExample.sessions.first(where: {
+        WorkspaceSessionStatus($0.displayedStatus).needsInput
+      }),
+      let companionPNG = mixed.snapshotCompanionPNG(.waiting(waiting.id))
     else {
       throw Failure.window
     }
@@ -208,6 +211,7 @@ struct UISnapshot: Sendable {
     let history = Self.exampleHistory(at: now)
     guard let historyPNG = main.snapshotHistoryPNG(history, now: now) else { throw Failure.window }
     let sidebars = try sidebarPNGs(at: now)
+    let moments = try companionPNGs(at: now, terminal: terminal)
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let quotas = try quotaPNG(at: now)
     let balances = try quotaPNG(at: now, selected: false)
@@ -299,7 +303,7 @@ struct UISnapshot: Sendable {
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
         try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
-        for (suffix, png) in telemetry + sidebars + settingsPages {
+        for (suffix, png) in telemetry + sidebars + settingsPages + moments {
           try png.write(to: output(withSuffix: suffix), options: .atomic)
         }
         return true
@@ -448,6 +452,46 @@ struct UISnapshot: Sendable {
       throw Failure.window
     }
     return png
+  }
+
+  @MainActor private func companionPNGs(at now: Date, terminal: CGImage) throws -> [(String, Data)]
+  {
+    var sample = Self.example(at: now, telemetry: true, pending: false)
+    sample.completedToday = 12
+    sample.completedYesterday = 8
+    var active = Self.example(at: now, telemetry: true)
+    active.completedToday = sample.completedToday
+    active.completedYesterday = sample.completedYesterday
+    let panel = CompanionOverview(
+      activity: WorkspaceSidebarContent(snapshot: active, selected: active.focused).activity,
+      snapshot: active, display: .init(), recap: true, now: now)
+    let window = MainWindow(size: size)
+    let narrow = MainWindow(size: NSSize(width: 720, height: size.height))
+    guard let parent = sample.focused,
+      let done = sample.sessions.first(where: { $0.unread && $0.lifecycle == AnyoneReady.rawValue }
+      ),
+      let call = sample.subcallsBySession[parent]?.first(where: {
+        $0.warning == AnyoneSubcallWarningWaitingStdin.rawValue
+      }),
+      let limit = sample.quotas.first(where: { $0.usedPercent == 75 })
+    else { throw Failure.window }
+    for (main, width) in [(window, 420), (narrow, 240)] {
+      main.showSnapshot(
+        sample, selected: parent, collapsed: [3], now: now, expandedSubcalls: [parent],
+        preview: SnapshotTerminal(image: terminal))
+      main.setSidebarPreferences(.init(width: CGFloat(width), collapsed: [3]), persist: false)
+    }
+    guard let donePNG = window.snapshotCompanionPNG(.finished(done.id, 720)),
+      let stalled = window.snapshotCompanionPNG(.stalled(parent, call.id)),
+      let rest = window.snapshotCompanionPNG(.rest),
+      let recap = window.snapshotCompanionPNG(.recap),
+      let quota = narrow.snapshotCompanionPNG(.low(limit))
+    else { throw Failure.window }
+    return [
+      ("companion-now", try panelPNG(CompanionOverviewView(content: panel))),
+      ("companion-done", donePNG), ("companion-stalled", stalled), ("companion-quota", quota),
+      ("companion-rest", rest), ("companion-recap", recap),
+    ]
   }
 
   @MainActor private func quotaPNG(at now: Date, selected: Bool = true) throws -> Data {
@@ -599,7 +643,7 @@ struct UISnapshot: Sendable {
   private static func example(
     at now: Date, mixed: Bool = false, telemetry: Bool = false, expired: Bool = false,
     longNames: Bool = false, extraRunning: Int = 0, shellAgent: Bool = false,
-    repeatedTitles: Bool = false, extraAgents: Int = 0,
+    repeatedTitles: Bool = false, extraAgents: Int = 0, pending: Bool = true,
     git: WorkspaceGitSummary = .init(
       state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
   ) -> WorkspaceSnapshot {
@@ -612,16 +656,18 @@ struct UISnapshot: Sendable {
         git: .init(state: AnyoneGitReady.rawValue, branch: "feature/sidebar-keyboard-navigation")),
       .init(id: 3, name: "rust-tui", root: "/projects/rust-tui"),
     ]
+    var nextID: UInt64 = 0
     func session(
       _ project: Int, _ agent: String, _ title: String?, _ lifecycle: UInt32,
       age: TimeInterval, model: String? = nil, effort: String? = nil, exitCode: Int32? = nil,
       unread: Bool = false, recoveryConfirmation: Bool = false
     ) -> WorkspaceSnapshot.Session {
-      WorkspaceSnapshot.Session(
+      nextID += 1
+      return WorkspaceSnapshot.Session(
         id: UUID(), projectID: projects[project].id, cwd: projects[project].root,
         agentKind: agent, profileID: agent == "claude" ? 1 : nil, model: model, effort: effort,
         optionAsAlt: AnyoneAltBoth.rawValue, title: title, lifecycle: lifecycle, unread: unread,
-        coreID: nil,
+        coreID: lifecycle == AnyoneDormant.rawValue || exitCode != nil ? nil : nextID,
         exitCode: exitCode, exitSignal: nil,
         lastError: recoveryConfirmation ? "无法确认上次启动的进程已经退出" : nil,
         recoveryConfirmation: recoveryConfirmation, visible: false, displaced: false,
@@ -683,6 +729,7 @@ struct UISnapshot: Sendable {
       sessions[1].shellAgent = .init(kind: "codex", status: AnyoneRunning.rawValue)
       sessions[1].usage = .init(observedModel: "gpt-6.2-sol", observedEffort: "high")
     }
+    if !pending { sessions.removeAll { WorkspaceSessionStatus($0.displayedStatus).needsInput } }
     sessions[1].extraRunningSubcalls = extraRunning
     let parent = sessions[1].id
     var subcalls: [WorkspaceSnapshot.Subcall] = [
