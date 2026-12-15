@@ -7,9 +7,11 @@ struct WorkspaceSessionStatus: Equatable {
   let hollow: Bool
   let running: Bool
   let needsInput: Bool
+  let unreadResult: Bool
 
-  init(_ lifecycle: UInt32) {
+  init(_ lifecycle: UInt32, unread: Bool = false) {
     running = lifecycle == AnyoneRunning.rawValue
+    unreadResult = unread && lifecycle == AnyoneReady.rawValue
     needsInput =
       lifecycle == AnyoneWaitingPermission.rawValue
       || lifecycle == AnyoneWaitingQuestion.rawValue || lifecycle == AnyoneWaitingAuth.rawValue
@@ -20,7 +22,8 @@ struct WorkspaceSessionStatus: Equatable {
       case AnyoneWaitingPermission.rawValue: ("等你确认权限", Theme.amber, false)
       case AnyoneWaitingQuestion.rawValue: ("等你回答提问", Theme.amber, false)
       case AnyoneWaitingAuth.rawValue: ("等你登录", Theme.amber, false)
-      case AnyoneReady.rawValue: ("就绪", Theme.ready, false)
+      case AnyoneReady.rawValue:
+        unreadResult ? ("已完成 · 未读", Theme.success, false) : ("就绪", Theme.ready, false)
       case AnyoneError.rawValue: ("错误", Theme.error, false)
       case AnyoneExited.rawValue: ("已退出", Theme.muted, false)
       case AnyoneDormant.rawValue: ("休眠", Theme.muted, true)
@@ -357,6 +360,15 @@ struct WorkspaceSidebarContent: Equatable {
 
     var runningSubcalls: Int { sessions.reduce(0) { $0 + $1.runningSubcalls } }
 
+    var foldedActivity: Activity.Badge? {
+      guard collapsed else { return nil }
+      for kind in Activity.Kind.allCases {
+        let count = sessions.lazy.filter { $0.activity == kind }.count
+        if count > 0 { return .init(kind: kind, count: count) }
+      }
+      return nil
+    }
+
     var alerts: [String] {
       sessions.flatMap { row in
         row.alerts.map { "\(row.title) · \($0)" }
@@ -380,6 +392,7 @@ struct WorkspaceSidebarContent: Equatable {
     let subcalls: [WorkspaceSnapshot.Subcall]
     let extraRunningSubcalls: Int
     let isDefault: Bool
+    var activity: Activity.Kind?
     var inShell = false
     var hasExited = false
     var archivableRun: WorkspaceSnapshot.FinishedRun?
@@ -417,25 +430,55 @@ struct WorkspaceSidebarContent: Equatable {
   }
 
   struct Activity: Equatable {
+    struct Badge: Equatable {
+      let kind: Kind
+      let count: Int
+      var label: String { "\(count) \(kind.rawValue)" }
+      var text: String { count > 99 ? "99+ \(kind.rawValue)" : label }
+    }
+
+    enum Kind: String, CaseIterable {
+      case waiting = "待处理"
+      case completed = "未读"
+      case working = "运行中"
+
+      var tint: Theme.Tone {
+        switch self {
+        case .waiting: Theme.amber
+        case .completed: Theme.success
+        case .working: Theme.highlight
+        }
+      }
+    }
+
     let waiting: [UUID]
     let working: [UUID]
     let completed: [UUID]
     let selected: UUID?
 
-    var next: UUID? {
-      let targets = !waiting.isEmpty ? waiting : completed.isEmpty ? working : completed
-      return WorkspacePresentation.cycle(targets, from: selected, by: 1)
+    subscript(kind: Kind) -> [UUID] {
+      switch kind {
+      case .waiting: waiting
+      case .completed: completed
+      case .working: working
+      }
     }
 
-    var label: String {
-      if !waiting.isEmpty { return "\(waiting.count) 待处理" }
-      if !completed.isEmpty { return "\(completed.count) 未读" }
-      return "\(working.count) 运行中"
+    var badges: [Badge] {
+      Kind.allCases.compactMap { kind in
+        self[kind].isEmpty ? nil : Badge(kind: kind, count: self[kind].count)
+      }
+    }
+
+    var next: UUID? { badges.first.flatMap { next(in: $0.kind) } }
+
+    func next(in kind: Kind) -> UUID? {
+      WorkspacePresentation.cycle(self[kind], from: selected, by: 1)
     }
   }
 
   let activity: Activity
-  let bridge: [BridgePoint]
+  let bridge: [BridgePoint.Member]
   let groups: [Group]
   let visibleSessions: [UUID]
   let duplicatePositions: [UUID: Int]
@@ -463,17 +506,24 @@ struct WorkspaceSidebarContent: Equatable {
         id: project.id, name: project.name, collapsed: collapsed.contains(project.id),
         git: project.git,
         sessions: (rows[project.id] ?? []).enumerated().map { index, session in
-          let status = WorkspaceSessionStatus(session.displayedStatus)
+          let status = WorkspaceSessionStatus(session.displayedStatus, unread: session.unread)
           let calls = snapshot?.subcallsBySession[session.id] ?? []
+          var category: Activity.Kind?
           if WorkspacePresentation.canVisitActivity(session) {
-            if status.needsInput { waiting.append(session.id) }
+            // A running child can coexist with a request or unread result.
+            // Chips count both, but the list shows the parent only once.
             if status.running || session.extraRunningSubcalls > 0
               || calls.contains(where: \.isRunning)
             {
               working.append(session.id)
+              category = .working
             }
-            if session.unread && session.displayedStatus == AnyoneReady.rawValue {
+            if status.needsInput {
+              waiting.append(session.id)
+              category = .waiting
+            } else if status.unreadResult {
               completed.append(session.id)
+              category = .completed
             }
           }
           let close = WorkspacePresentation.closeAction(for: session, calls: calls)
@@ -496,11 +546,12 @@ struct WorkspaceSidebarContent: Equatable {
             extraRunningSubcalls: session.extraRunningSubcalls,
             isDefault: session.shellAgent == nil
               && session.profileID.map(defaults.contains) == true,
+            activity: category,
             inShell: session.shellAgent != nil, hasExited: session.finishedRunUS > 0,
             archivableRun: close == .archive ? session.finishedRun : nil)
         })
     }
-    bridge = BridgePoint.group(points)
+    bridge = points
     activity = Activity(
       waiting: waiting, working: working, completed: completed, selected: selected)
 

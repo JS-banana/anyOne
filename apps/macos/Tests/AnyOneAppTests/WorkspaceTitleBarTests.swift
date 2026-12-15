@@ -507,6 +507,22 @@ struct WorkspaceTitleBarTests {
     }
   }
 
+  @Test func activityEntryReservesRoomForProjectQuotasAndInstanceMarker() {
+    for width in [720.0, 800, 900, 1080, 1440] {
+      for marked in [false, true] {
+        for metrics in [false, true] {
+          let slots = WorkspaceToolbarLayout(
+            width: width, marked: marked, quotas: true, metrics: metrics, activity: true)
+          #expect(slots.activityWidth == (marked && width == 720 ? 36 : 92))
+          #expect(slots.leading == (marked ? 232 : 116) + slots.activityWidth)
+          #expect(slots.pathWidth >= 76)
+          let right = slots.quotaX + WorkspaceToolbarLayout.quotaWidth / 2
+          #expect(right + WorkspaceToolbarLayout.trailing(slots.detail) <= width)
+        }
+      }
+    }
+  }
+
   @Test func togglingMetricsAndResizingAVisibleTitleDoesNotChangeTheQuotas() throws {
     _ = NSApplication.shared
     let main = MainWindow(size: NSSize(width: 1080, height: 440), instance: .isolated(12345))

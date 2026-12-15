@@ -26,7 +26,6 @@ struct BridgePoint: Equatable, Identifiable {
     let status: Status
   }
 
-  static let individualLimit = 16
   let status: Status
   let members: [Member]
   var id: UUID { members[0].id }
@@ -37,8 +36,8 @@ struct BridgePoint: Equatable, Identifiable {
     self.members = members
   }
 
-  static func group(_ members: [Member]) -> [Self] {
-    if members.count <= individualLimit { return members.map { Self([$0]) } }
+  static func group(_ members: [Member], capacity: Int) -> [Self] {
+    if members.count <= capacity { return members.map { Self([$0]) } }
     let groups = Dictionary(grouping: members, by: \.status)
     var seen = Set<Status>()
     return members.compactMap { member in
@@ -70,7 +69,7 @@ extension BridgePoint.Member {
       self.status = .working
     } else if session.displayedStatus == AnyoneError.rawValue {
       self.status = .error
-    } else if session.unread && session.displayedStatus == AnyoneReady.rawValue {
+    } else if status.unreadResult {
       self.status = .completed
     } else {
       self.status = .quiet
@@ -79,27 +78,35 @@ extension BridgePoint.Member {
 }
 
 struct SidebarArch {
+  static let targetSize: CGFloat = 22
   let width: CGFloat
-  private var margin: CGFloat { min(24, max(0, width / 10)) }
+  private let margin: CGFloat = 16
   private var span: CGFloat { max(0, width - margin * 2) }
+  var capacity: Int { min(16, Int(span / Self.targetSize)) }
 
   func point(at t: CGFloat) -> CGPoint {
     let distance = 2 * t - 1
-    return CGPoint(x: margin + span * t, y: 38 + 8 * distance * distance)
+    return CGPoint(x: margin + span * t, y: 68 + 8 * distance * distance)
   }
 
   var path: CGPath {
     let path = CGMutablePath()
     path.move(to: point(at: 0))
-    path.addQuadCurve(to: point(at: 1), control: CGPoint(x: width / 2, y: 30))
+    path.addQuadCurve(to: point(at: 1), control: CGPoint(x: width / 2, y: 60))
     return path
   }
 
-  func hitWidth(count: Int) -> CGFloat { min(34, span / CGFloat(count + 1)) }
+  func target(index: Int, count: Int) -> CGRect {
+    let center = point(at: (CGFloat(index) + 0.5) / CGFloat(count))
+    let width = min(34, span / CGFloat(count))
+    return CGRect(
+      x: center.x - width / 2, y: center.y - Self.targetSize / 2,
+      width: width, height: Self.targetSize)
+  }
 }
 
 struct SidebarSignal: View {
-  let points: [BridgePoint]
+  let members: [BridgePoint.Member]
   let selected: UUID?
   let animate: Bool
   let visit: (BridgePoint) -> Void
@@ -107,6 +114,7 @@ struct SidebarSignal: View {
   var body: some View {
     GeometryReader { proxy in
       let arch = SidebarArch(width: proxy.size.width)
+      let points = BridgePoint.group(members, capacity: arch.capacity)
       let count = points.count
       ZStack(alignment: .topLeading) {
         ArchView(
@@ -115,7 +123,7 @@ struct SidebarSignal: View {
         )
         .allowsHitTesting(false).accessibilityHidden(true)
         ForEach(Array(points.enumerated()), id: \.element.id) { index, point in
-          let position = arch.point(at: CGFloat(index + 1) / CGFloat(count + 1))
+          let target = arch.target(index: index, count: count)
           let active = point.members.contains { $0.id == selected }
           let amount = point.members.count
           let color = point.status.color
@@ -125,19 +133,19 @@ struct SidebarSignal: View {
             Group {
               if amount == 1 {
                 Circle().fill(color)
-                  .frame(width: 6.5, height: 6.5)
+                  .frame(width: 7, height: 7)
                   .overlay { if active { Circle().stroke(color, lineWidth: 1).padding(-2) } }
                   .shadow(color: point.status == .working ? color.opacity(0.7) : .clear, radius: 3)
               } else {
                 Text(amount > 99 ? "99+" : String(amount))
                   .font(.system(size: 11, weight: .semibold).monospacedDigit())
                   .foregroundStyle(color)
-                  .padding(.horizontal, 4).frame(minWidth: 15, minHeight: 14)
+                  .padding(.horizontal, 4).frame(minWidth: 19, minHeight: 17)
                   .background(Theme.panel.color, in: Capsule())
                   .overlay(Capsule().strokeBorder(color.opacity(active ? 1 : 0.6)))
               }
             }
-            .frame(width: arch.hitWidth(count: count), height: 14)
+            .frame(width: target.width, height: target.height)
             .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
@@ -145,7 +153,7 @@ struct SidebarSignal: View {
           .accessibilityHint(amount == 1 ? "定位会话" : "点按可循环定位这 \(amount) 个会话")
           .help(amount == 1 ? point.help : "点按依次定位 \(amount) 个会话\n\(point.help)")
           .accessibilityAddTraits(active ? .isSelected : [])
-          .position(position)
+          .position(x: target.midX, y: target.midY)
         }
       }
       .frame(width: proxy.size.width, height: proxy.size.height)

@@ -465,7 +465,7 @@ struct WorkspacePresentationTests {
     #expect(SidebarTrack.State.trunk([]) == .idle)
     #expect(sidebar.activity.working == [working.id])
     #expect(sidebar.activity.waiting == [first.id, second.id])
-    #expect(sidebar.activity.label == "2 待处理")
+    #expect(sidebar.activity.badges.map(\.label) == ["2 待处理", "1 运行中"])
     #expect(sidebar.activity.next == second.id)
     let main = MainWindow(size: NSSize(width: 800, height: 540))
     defer { main.window.close() }
