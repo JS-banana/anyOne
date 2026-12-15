@@ -102,7 +102,7 @@ fn launch_services_lifecycle() {
     println!("Daemon after host exit: {}", ps(daemon_pid));
     println!("Sleep after host exit:  {}", ps(sleep_pid));
 
-    let Handshake::Ready(socket, None) = connect(home, Some(&binary), false, || false).unwrap()
+    let Handshake::Ready(socket, None, _) = connect(home, Some(&binary), false, || false).unwrap()
     else {
         panic!("expected to reconnect to the same daemon");
     };
@@ -214,7 +214,7 @@ fn start(home: &Path, binary: &Path) -> (UnixStream, i32, Duration) {
         panic!("{error}\n{log}");
     });
     let elapsed = start.elapsed();
-    let Handshake::Ready(socket, None) = state else {
+    let Handshake::Ready(socket, None, _) = state else {
         let log = fs::read_to_string(home.join("run/anyoned.start.log")).unwrap_or_default();
         panic!("expected matching daemon identity, got {state:?}\n{log}");
     };
@@ -451,7 +451,7 @@ impl Cleanup {
         };
         loop {
             match connect_existing(home, || false) {
-                Ok(Handshake::Ready(socket, _)) => {
+                Ok(Handshake::Ready(socket, _, _)) => {
                     let pid = peer_pid(&socket)?;
                     let asn = daemon_registration(pid)?.map(|(asn, _)| asn);
                     stop_and_wait(socket, asn.as_deref(), &attempt)?;

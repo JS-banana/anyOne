@@ -210,12 +210,40 @@ impl Terminal {
     }
 
     pub(crate) fn alternate_screen(&self) -> bool {
+        self.active_screen() == Some(1)
+    }
+
+    fn active_screen(&self) -> Option<i32> {
         let mut screen = 0i32;
         // SAFETY: DATA_ACTIVE_SCREEN (6) writes its C enum to writable storage.
         let status = unsafe {
             ghostty_terminal_get(self.handle.as_ptr(), 6, ptr::from_mut(&mut screen).cast())
         };
-        status == SUCCESS && screen == 1
+        (status == SUCCESS).then_some(screen)
+    }
+
+    /// Only for the presentation of an already exited, directly launched agent.
+    /// If it died on the alternate screen, restore the local primary grid. No
+    /// input, replies or side effects are forwarded to a PTY or to the daemon.
+    pub(crate) fn exit_screen_empty(&mut self) -> bool {
+        if self.alternate_screen() {
+            // Cancel a partially received escape sequence before the local reset.
+            self.write_replay(b"\x18\x1b[?1049l");
+            self.drain();
+            self.release_render_hold();
+            self.request_frame_copy();
+        }
+        // With any scrollback, keep the terminal available for reading. With
+        // none, the viewport covers the primary grid. A failed read is not blank.
+        if self.active_screen() != Some(0) || !self.viewport_covers_screen() {
+            return false;
+        }
+        (0..u32::from(self.size.rows)).all(|y| {
+            (0..self.size.cols).all(|x| {
+                self.cell(x, y)
+                    .is_some_and(|c| c == '\0' || c.is_whitespace())
+            })
+        })
     }
 
     pub(crate) fn screen_text(&self) -> Option<String> {

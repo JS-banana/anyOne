@@ -1220,3 +1220,167 @@ fn measure_concurrent_pty_service_during_streaming_close() {
         Duration::from_nanos(counters.2.load(Ordering::Relaxed))
     );
 }
+
+#[test]
+fn conditional_release_rechecks_every_group_before_retiring_any_ring() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let mut server = Server::open(Config::new(home.path())).unwrap();
+    let (owner, mut client, mut peer) = client_pair(&mut server);
+    let spare = uuid(1);
+    let busy = uuid(2);
+    let holder = r#"
+        (trap '' HUP; : >ready; while [ ! -e finish ]; do /bin/sleep .02; done) &
+        while [ ! -e ready ]; do /bin/sleep .02; done
+        exit 7
+    "#;
+    for (id, script) in [(spare, "printf done"), (busy, holder)] {
+        server.request(
+            owner,
+            &mut client,
+            spawn_request(home.path(), id, &["/bin/sh", "-c", script]),
+        );
+    }
+    server.clients.insert(owner, client);
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| server.serve(Some(&stop)).unwrap());
+        let _stop_on_failure = StopOnDrop(&stop);
+        for _ in 0..2 {
+            until(&mut peer, |message| matches!(message, Message::Exit { .. }));
+        }
+        let release = |peer: &mut UnixStream, request_id| {
+            send(
+                peer,
+                Request::ReserveExited {
+                    request_id,
+                    uuids: vec![spare, busy],
+                },
+            );
+            let Message::Sessions { sessions, .. } = until(
+                peer,
+                |message| matches!(message,Message::Sessions{request_id: id,..} if *id==request_id),
+            ) else {
+                unreachable!()
+            };
+            sessions
+        };
+        let retained = release(&mut peer, 3);
+        assert_eq!(retained.len(), 2);
+        assert!(
+            retained
+                .iter()
+                .any(|s| s.uuid == spare && s.tail == 4 && !s.group_alive)
+        );
+        assert!(
+            retained
+                .iter()
+                .any(|s| s.uuid == busy && s.exit == Some(Exit::Code(7)) && s.group_alive)
+        );
+        std::fs::write(home.path().join("finish"), []).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            send(&mut peer, Request::List { request_id: 4 });
+            let Message::Sessions { sessions, .. } = recv(&mut peer) else {
+                panic!("release must not detach a busy session")
+            };
+            assert_eq!(sessions.len(), 2);
+            if sessions.iter().all(|s| !s.group_alive) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(release(&mut peer, 5).is_empty());
+        send(
+            &mut peer,
+            Request::ResolveExited {
+                request_id: 6,
+                reservation: 5,
+                commit: false,
+            },
+        );
+        assert!(matches!(recv(&mut peer), Message::Ok { request_id: 6 }));
+        send(&mut peer, Request::List { request_id: 7 });
+        assert!(matches!(recv(&mut peer), Message::Sessions{sessions,..} if sessions.len()==2));
+        assert!(release(&mut peer, 8).is_empty());
+        send(
+            &mut peer,
+            Request::ResolveExited {
+                request_id: 9,
+                reservation: 8,
+                commit: true,
+            },
+        );
+        assert!(matches!(recv(&mut peer), Message::Ok { request_id: 9 }));
+        send(&mut peer, Request::List { request_id: 10 });
+        assert!(matches!(recv(&mut peer), Message::Sessions{sessions,..} if sessions.is_empty()));
+        stop.request().unwrap();
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn abandoning_a_reservation_releases_ownership_without_discarding_output() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let mut server = Server::open(Config::new(home.path())).unwrap();
+    let uuid = uuid(1);
+    let (_, mut first) = add_session(&mut server, home.path(), uuid, "printf 'recover me'");
+    let (second_id, second, mut next) = client_pair(&mut server);
+    server.clients.insert(second_id, second);
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| server.serve(Some(&stop)).unwrap());
+        let _guard = StopOnDrop(&stop);
+        until(&mut first, |msg| matches!(msg, Message::Exit { .. }));
+        send(
+            &mut first,
+            Request::ReserveExited {
+                request_id: 2,
+                uuids: vec![uuid],
+            },
+        );
+        assert!(matches!(recv(&mut first),Message::Sessions{sessions,..} if sessions.is_empty()));
+        // A second connection cannot commit the reservation or displace it.
+        send(
+            &mut next,
+            Request::ResolveExited {
+                request_id: 3,
+                reservation: 2,
+                commit: true,
+            },
+        );
+        assert!(matches!(recv(&mut next), Message::Ok { request_id: 3 }));
+        let attach = || Request::Attach {
+            request_id: 4,
+            uuid,
+            from: 0,
+        };
+        send(&mut next, attach());
+        assert!(matches!(
+            recv(&mut next),
+            Message::Error {
+                code: ErrorCode::Busy,
+                ..
+            }
+        ));
+        drop(first);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            send(&mut next, attach());
+            match recv(&mut next) {
+                Message::Attached {
+                    exit: Some(Exit::Code(0)),
+                    ..
+                } => break,
+                Message::Error {
+                    code: ErrorCode::Busy,
+                    ..
+                } if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                other => panic!("failed to reattach: {other:?}"),
+            }
+        }
+        assert!(matches!(recv(&mut next),Message::Output{bytes,..} if bytes==b"recover me"));
+        stop.request().unwrap();
+        worker.join().unwrap();
+    });
+}

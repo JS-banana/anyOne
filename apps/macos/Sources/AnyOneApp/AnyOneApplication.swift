@@ -227,6 +227,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       }
       mainWindow?.setAppearance(appearance, persist: false)
       let workspace = try await WorkspaceRuntime.open(
+        autoArchive: preferences.autoArchive,
         terminalStyle: appearance.style(for: NSApp.effectiveAppearance),
         onNotification: { [weak self] notification in
           if let self, !self.terminating { self.notifications?.deliver(notification) }

@@ -91,10 +91,13 @@ enum WorkspacePresentation {
   static func closeAction(
     for session: WorkspaceSnapshot.Session, calls: [WorkspaceSnapshot.Subcall]
   ) -> CloseAction? {
-    guard session.lifecycle != AnyoneClosing.rawValue else { return nil }
+    guard !session.verifyingExit, session.lifecycle != AnyoneClosing.rawValue,
+      !(session.displaced && session.finishedRunUS > 0)
+    else { return nil }
     // A child can outlive the leader and still receive the group's close signals.
     let running = runningSubcalls(calls, extra: session.extraRunningSubcalls)
-    return isLive(session) || running > 0 ? .confirm(running: running) : .archive
+    return isLive(session) || session.remainingProcesses || running > 0
+      ? .confirm(running: running) : .archive
   }
 
   static func isExited(_ session: WorkspaceSnapshot.Session) -> Bool {
@@ -139,7 +142,7 @@ enum WorkspacePresentation {
   ) -> Banner? {
     let action = session.flatMap { isExited($0) ? closeAction(for: $0, calls: calls) : nil }
     if let workspaceFailure { return Banner(text: workspaceFailure, closeAction: action) }
-    guard let session else { return nil }
+    guard let session, !session.verifyingExit else { return nil }
     if session.lifecycle == AnyoneDormant.rawValue {
       return Banner(
         text: session.lastError ?? failure?.message ?? "守护进程重启过，这个会话需要恢复",
@@ -350,6 +353,8 @@ struct WorkspaceSidebarContent: Equatable {
     let git: WorkspaceGitSummary
     let sessions: [Row]
 
+    var finishedRuns: [WorkspaceSnapshot.FinishedRun] { sessions.compactMap(\.archivableRun) }
+
     var runningSubcalls: Int { sessions.reduce(0) { $0 + $1.runningSubcalls } }
 
     var alerts: [String] {
@@ -376,6 +381,8 @@ struct WorkspaceSidebarContent: Equatable {
     let extraRunningSubcalls: Int
     let isDefault: Bool
     var inShell = false
+    var hasExited = false
+    var archivableRun: WorkspaceSnapshot.FinishedRun?
 
     var runningSubcalls: Int {
       WorkspacePresentation.runningSubcalls(subcalls, extra: extraRunningSubcalls)
@@ -469,6 +476,7 @@ struct WorkspaceSidebarContent: Equatable {
               completed.append(session.id)
             }
           }
+          let close = WorkspacePresentation.closeAction(for: session, calls: calls)
           let title = WorkspacePresentation.title(session)
           if showCompanion,
             let point = BridgePoint.Member(
@@ -480,7 +488,7 @@ struct WorkspaceSidebarContent: Equatable {
             id: session.id, title: title,
             agent: session.displayedAgent,
             status: status,
-            closeTitle: WorkspacePresentation.closeAction(for: session, calls: calls)?.title,
+            closeTitle: close?.title,
             unread: session.unread,
             model: session.modelSummary,
             lastActive: session.lastActiveAt,
@@ -488,7 +496,8 @@ struct WorkspaceSidebarContent: Equatable {
             extraRunningSubcalls: session.extraRunningSubcalls,
             isDefault: session.shellAgent == nil
               && session.profileID.map(defaults.contains) == true,
-            inShell: session.shellAgent != nil)
+            inShell: session.shellAgent != nil, hasExited: session.finishedRunUS > 0,
+            archivableRun: close == .archive ? session.finishedRun : nil)
         })
     }
     bridge = BridgePoint.group(points)

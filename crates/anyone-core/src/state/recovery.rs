@@ -176,6 +176,13 @@ impl State {
                 }
                 _ => false,
             }
+        } else if s.row.last_exit_code.is_some() || s.row.last_exit_signal.is_some() {
+            // A confirmed leader exit alone does not rule out a helper in
+            // another process group. Never signal it or start a duplicate.
+            let targets = std::collections::HashSet::from([s.uuid]);
+            !observe::session_workers(&targets, &Default::default())
+                .map_err(|_| Error::OldProcessUnavailable)?
+                .is_empty()
         } else {
             false
         };

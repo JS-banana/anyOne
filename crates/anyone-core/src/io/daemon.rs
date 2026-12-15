@@ -21,7 +21,7 @@ const APP_START_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub(super) enum Handshake {
-    Ready(UnixStream, Option<OutdatedPeer>),
+    Ready(UnixStream, Option<OutdatedPeer>, bool),
     Absent,
     Replace(libc::pid_t),
     ReplacementPending(io::Error),
@@ -76,7 +76,7 @@ pub(super) fn connect_existing(home: &Path, stopping: impl Fn() -> bool) -> io::
     attempt.check_stopping()?;
     match UnixStream::connect(home.join("run/anyoned.sock")) {
         Ok(socket) => handshake(socket, &attempt, None, false),
-        Err(error) if absent(&error) => Ok(Handshake::Absent),
+        Err(error) if absent(&error) => confirm_absence(home),
         Err(error) => Err(error),
     }
 }
@@ -112,7 +112,7 @@ pub(super) fn connect(
                     )
                 }
                 Err(error) if !launch_if_absent && started.is_none() && absent(&error) => {
-                    Ok(Handshake::Absent)
+                    confirm_absence(home)
                 }
                 Err(error) => Err(error),
             };
@@ -197,6 +197,28 @@ fn wait_for_exit(pid: libc::pid_t, attempt: &Attempt<'_>) -> io::Result<()> {
     }
 }
 
+// The listener can disappear while Endpoint still owns its exclusive flock
+// and all its sessions. Only a missing or unlocked guard permits a synthetic
+// empty List. A busy or unreadable guard follows the existing List backoff.
+fn confirm_absence(home: &Path) -> io::Result<Handshake> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(home.join("run/anyoned.lock"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Handshake::Absent),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    file.try_lock_shared()?;
+    file.unlock()?;
+    Ok(Handshake::Absent)
+}
+
 fn absent(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -233,7 +255,7 @@ fn handshake(
         Request::Hello {
             request_id: 1,
             protocol: protocol::VERSION,
-            client_version: env!("ANYONE_VERSION").into(),
+            client_version: format!("{}{}", env!("ANYONE_VERSION"), protocol::RELEASE_SUFFIX),
         },
         attempt,
     )?;
@@ -247,6 +269,9 @@ fn handshake(
     else {
         return Err(invalid_handshake());
     };
+    let suffix = daemon_version.strip_suffix(protocol::RELEASE_SUFFIX);
+    let release_exited = suffix.is_some();
+    let daemon_version = suffix.map(str::to_owned).unwrap_or(daemon_version);
     let compatible = protocol == protocol::VERSION;
     let expected = executable.map(replacement_version);
     let outdated = compatible
@@ -283,7 +308,7 @@ fn handshake(
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
     stream.set_nonblocking(true)?;
-    Ok(Handshake::Ready(stream, peer))
+    Ok(Handshake::Ready(stream, peer, release_exited))
 }
 
 pub(super) fn peer_process(stream: &UnixStream, pid: libc::pid_t) -> Option<DaemonProcess> {

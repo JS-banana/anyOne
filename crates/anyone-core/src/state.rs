@@ -246,14 +246,24 @@ impl Workspace {
         anyoned_path: Option<PathBuf>,
         events: impl for<'a> Fn(Event<'a>) + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        Self::open_inner(
-            home,
-            anyoned_path,
-            events,
+        Self::open_configured(home, anyoned_path, events, true, false)
+    }
+
+    pub(crate) fn open_configured(
+        home: PathBuf,
+        anyoned_path: Option<PathBuf>,
+        events: impl for<'a> Fn(Event<'a>) + Send + Sync + 'static,
+        refresh_environment: bool,
+        auto_archive: bool,
+    ) -> Result<Self, Error> {
+        let hydrate: Option<Box<Hydrate>> = if refresh_environment {
             Some(Box::new(|home, cancelled| {
                 env::refresh_at(home, None, cancelled)
-            })),
-        )
+            }))
+        } else {
+            None
+        };
+        Self::open_inner(home, anyoned_path, events, hydrate, auto_archive)
     }
 
     pub(crate) fn open_inner(
@@ -261,6 +271,7 @@ impl Workspace {
         anyoned_path: Option<PathBuf>,
         events: impl for<'a> Fn(Event<'a>) + Send + Sync + 'static,
         hydrate: Option<Box<Hydrate>>,
+        auto_archive: bool,
     ) -> Result<Self, Error> {
         let events: Arc<Events> = Arc::new(events);
         let tap_executable = anyoned_path.as_deref().map(crate::agents::tap_executable);
@@ -325,6 +336,9 @@ impl Workspace {
                         events,
                     );
                     state.tap_executable = tap_executable;
+                    // The very first List can report a new exit from while the
+                    // App was away. Previously ended rows stay untouched.
+                    state.closing.set_auto_archive(auto_archive);
                     state.run(hydrate);
                 }
                 drop(end);

@@ -28,7 +28,8 @@ struct UISnapshotTests {
 
     for name in [
       "workspace.png", "workspace-empty.png", "workspace-empty-compact.png",
-      "workspace-recovery.png",
+      "workspace-recovery.png", "workspace-ended.png", "workspace-ended-narrow.png",
+      "workspace-ended-output.png", "workspace-ended-output-narrow.png",
       "workspace-project-empty.png", "workspace-subcalls-expanded.png", "workspace-subcall-log.png",
       "workspace-subcall-log-stopped.png", "workspace-mixed.png", "workspace-companion.png",
       "workspace-companion-art.png", "workspace-companion-now.png", "workspace-companion-done.png",
@@ -106,7 +107,10 @@ struct UISnapshotTests {
         #expect(image.width == 368 * 2 && (500...1150).contains(image.height))
         continue
       }
-      if name == "workspace-empty-compact.png" || name == "workspace-project-empty.png" {
+      if [
+        "workspace-empty-compact.png", "workspace-project-empty.png",
+        "workspace-ended-narrow.png", "workspace-ended-output-narrow.png",
+      ].contains(name) {
         #expect(image.width == 1440 && image.height == 880)
         continue
       }

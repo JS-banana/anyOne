@@ -1,4 +1,4 @@
-//! List observes the current daemon. A missing listener yields an empty inventory.
+//! Only an absent daemon, not a temporarily missing listener, means an empty inventory.
 use super::{
     commands::insert_session,
     daemon_update::DaemonReplacement,
@@ -22,6 +22,7 @@ const ORPHAN_RECHECKS: u8 = 3;
 #[derive(Default)]
 pub(super) struct Inventory {
     pub listing: bool,
+    pub release_exited: bool,
     pub known: bool,
     pub incompatible: bool,
     pub daemon_generation: Option<u64>,
@@ -92,10 +93,16 @@ impl State {
 
     pub(super) fn listed(&mut self, result: Result<Vec<RemoteSession>, RuntimeError>) {
         self.inventory.listing = false;
+        if self.finish_reservation(&result) {
+            // This is a projected inventory. It must never invalidate the
+            // original attachment before the storage transaction succeeds.
+            return;
+        }
         if let Err(error) = self.apply_list(result) {
             self.warn(error);
         }
         self.close_list_finished(Instant::now());
+        self.confirm_finish();
     }
 
     pub(super) fn apply_list(
@@ -112,6 +119,7 @@ impl State {
                 self.inventory.incompatible = false;
                 self.inventory.retry_delay = Duration::ZERO;
                 let result = self.reconcile(sessions);
+                self.check_exited_workers();
                 self.subcalls.reconciled();
                 result
             }
@@ -167,9 +175,10 @@ impl State {
 
     pub(super) fn remote_event(&mut self, event: io::RemoteEvent) {
         match event {
-            io::RemoteEvent::DaemonConnected(generation)
+            io::RemoteEvent::DaemonConnected(generation, _)
             | io::RemoteEvent::DaemonUpdateAvailable(generation) => {
-                if matches!(event, io::RemoteEvent::DaemonConnected(_)) {
+                if let io::RemoteEvent::DaemonConnected(_, release_exited) = event {
+                    self.inventory.release_exited = release_exited;
                     self.inventory.known = false;
                     self.inventory.incompatible = false;
                     self.invalidate_uuid_releases();
@@ -252,8 +261,15 @@ impl State {
             let uuid = remote.uuid;
             if remote.exit.is_some() {
                 self.inventory.adopting.remove(&uuid);
+                if remote.group_alive {
+                    // An exited root is not permission to terminate its group.
+                    self.recheck_orphan(uuid);
+                    continue;
+                }
                 self.inventory.orphan_rechecks.remove(&uuid);
-                if let Err(error) = self.runtime.close_remote(uuid, None) {
+                // A SQLite commit can outlive its connection's reservation.
+                // Recheck on the owner thread, without ever starting Closing.
+                if let Err(error) = self.runtime.retire_exited(uuid) {
                     self.warn(Error::Runtime(error));
                 }
             } else if !self.inventory.adopting.contains(&uuid) {
@@ -292,6 +308,16 @@ impl State {
                 // List proved this replacement started, even if it already quit.
                 self.mark_spawned(index, remote.pid)?;
             }
+            let s = &mut self.sessions[index];
+            // Each PTY leader calls setsid before exec. Retain this in memory
+            // even after record_exit clears the old process fingerprint.
+            s.terminal_sid = (remote.pid > 1).then_some(remote.pid);
+            let remaining = remote.group_alive && !s.row.closing;
+            if s.remaining_processes != remaining {
+                s.remaining_processes = remaining;
+                self.push.pending = true;
+            }
+            self.finish_exit_screen(index);
             self.exited(index, exit)?;
             if self.sessions[index].row.closing {
                 self.send_close(index)?;
@@ -325,6 +351,10 @@ impl State {
 
     fn reconcile_missing(&mut self, index: usize) -> Result<(), Error> {
         self.confirm_uuid_released(index);
+        if std::mem::take(&mut self.sessions[index].remaining_processes) {
+            self.push.pending = true;
+        }
+        self.finish_exit_screen(index);
         let s = &mut self.sessions[index];
         let uuid = s.uuid;
         if s.row.closing {

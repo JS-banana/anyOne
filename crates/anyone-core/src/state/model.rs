@@ -42,6 +42,11 @@ pub(super) struct Session {
     pub uuid_released: bool,
     pub close_ticket: Option<u64>,
     pub archive_retry_at: Option<Instant>,
+    pub remaining_processes: bool,
+    pub workers: Option<Vec<crate::observe::processes::Fingerprint>>,
+    pub terminal_sid: Option<i32>,
+    pub exit_screen_empty: bool,
+    pub check_exit_screen: bool,
     pub visible: bool,
     pub displaced: bool,
     pub queued_launch: bool,
@@ -67,6 +72,11 @@ impl Session {
             uuid_released: false,
             close_ticket: None,
             archive_retry_at: None,
+            remaining_processes: false,
+            workers: None,
+            terminal_sid: None,
+            exit_screen_empty: false,
+            check_exit_screen: false,
             visible: false,
             displaced: false,
             queued_launch: false,
@@ -100,6 +110,35 @@ impl Session {
             return Lifecycle::Closing;
         }
         Lifecycle::from_row(&self.row)
+    }
+
+    /// A session UUID can be reused by recovery. Bind an exit action to
+    /// the dispatch the user actually saw, never to a later process.
+    pub(super) fn finished_run(&self) -> Option<i64> {
+        let row = &self.row;
+        if !self.ended()
+            || row.closing
+            || row.pid.is_some()
+            || row.spawn_uncertain
+            || (row.last_error.is_some()
+                && row.last_exit_code.is_none()
+                && row.last_exit_signal.is_none())
+        {
+            return None;
+        }
+        Some(
+            row.dispatched_at
+                .unwrap_or_else(|| row.created_at.saturating_mul(1000))
+                .max(1),
+        )
+    }
+
+    pub(super) fn has_background_work(&self) -> bool {
+        self.remaining_processes
+            || self
+                .workers
+                .as_ref()
+                .is_some_and(|workers| !workers.is_empty())
     }
 
     pub(super) fn ended(&self) -> bool {
@@ -313,6 +352,9 @@ impl State {
             if self.subcall_deadline(now).is_some_and(|due| due <= now) {
                 self.tick_subcalls(now, reads);
             }
+            if !self.listing() && self.daemon_restart.is_none() {
+                self.tick_finish();
+            }
             if self
                 .push
                 .deadline()
@@ -385,14 +427,22 @@ impl State {
                     _ => (),
                 }
             }
-            // Window telemetry is independent of the daemon inventory. Stop
-            // sampling promptly even while waiting for a List reply.
+            // Preferences must be able to stop sampling or withdraw an
+            // automatic archive while the daemon is preparing its List.
             if let Message::Command(
                 request,
-                action @ (Action::SetWindowVisible(_) | Action::SetSystemMetrics(_)),
+                action @ (Action::SetWindowVisible(_)
+                | Action::SetSystemMetrics(_)
+                | Action::SetAutoArchive(_)),
             ) = message
             {
                 self.command(request, action);
+                continue;
+            }
+            if self.listing()
+                && let Message::Command(request, Action::FinishExited(ref runs, reopen)) = message
+                && self.closing.claim_automatic(request, runs, reopen)
+            {
                 continue;
             }
             // Keep final exits for closing sessions in socket order. The next
@@ -433,6 +483,7 @@ impl State {
                 Message::Remote(event) => self.remote_event(event),
                 Message::RuntimeFailed => {
                     self.inventory.listing = false;
+                    self.finish_list_failed();
                     self.inventory.due = None;
                     self.inventory.known = false;
                     self.invalidate_uuid_releases();
@@ -515,6 +566,18 @@ impl State {
                 self.warn(error);
             }
             if let Some(exit) = summary.exit {
+                // List can precede attachment. Only an ordered exit after
+                // replay may inspect the grid. A writer may still own the
+                // slave, so leave its active screen untouched until drained.
+                let s = &mut self.sessions[index];
+                s.check_exit_screen = !s.row.closing && s.row.agent_kind != "shell";
+                if !s.row.closing
+                    && (self.inventory.release_exited || self.inventory.daemon_outdated())
+                {
+                    self.inventory.due = Some(Instant::now());
+                } else {
+                    self.finish_exit_screen(index);
+                }
                 self.exited(index, exit)?;
             }
             if summary.replay_baseline || summary.exit.is_some() {
@@ -522,6 +585,23 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn finish_exit_screen(&mut self, index: usize) {
+        let s = &mut self.sessions[index];
+        if s.remaining_processes || !s.check_exit_screen {
+            return;
+        }
+        let Some(id) = s.core_id else { return };
+        s.check_exit_screen = false;
+        s.exit_screen_empty = self.runtime.exit_screen_empty(id).unwrap_or(false);
+        if s.visible && !s.exit_screen_empty {
+            (self.events)(Event::Io {
+                id,
+                event: IoEvent::Dirty,
+            });
+        }
+        self.push.pending = true;
     }
 
     pub(super) fn exited(&mut self, index: usize, exit: Exit) -> Result<(), Error> {
@@ -580,6 +660,7 @@ impl State {
         s.pending_auth = None;
         let closing = s.row.closing;
         if newly_ended {
+            self.closing.observe_agent_exit(s);
             self.git_changes
                 .request(s.row.project_id, None, Instant::now());
             self.transcript_exit(index, Instant::now());

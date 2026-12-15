@@ -339,6 +339,10 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 displaced: s.displaced,
                 created_at: s.created_at,
                 last_active_at: s.last_active_at,
+                finished_run_us: s.finished_run.unwrap_or(0),
+                exit_screen_empty: s.exit_screen_empty,
+                remaining_processes: s.remaining_processes,
+                verifying_exit: s.verifying_exit,
                 extra_running_subcalls: s.extra_running_subcalls,
                 observed_model: optional(s.observed_model.as_deref()),
                 tokens_input: s.tokens_input,
@@ -673,6 +677,7 @@ pub(super) unsafe fn open(
     ctx: *mut c_void,
     out: *mut *mut AnyoneWorkspace,
     refresh_environment: bool,
+    auto_archive: bool,
 ) -> AnyoneStatus {
     use AnyoneStatus::*;
     // No workspace escapes until it has opened successfully.
@@ -704,11 +709,13 @@ pub(super) unsafe fn open(
                         callback.emit(event);
                     }
                 };
-                if refresh_environment {
-                    state::Workspace::open(home, daemon, forward)
-                } else {
-                    state::Workspace::open_inner(home, daemon, forward, None)
-                }
+                state::Workspace::open_configured(
+                    home,
+                    daemon,
+                    forward,
+                    refresh_environment,
+                    auto_archive,
+                )
             })();
             match result {
                 Ok(workspace) => {

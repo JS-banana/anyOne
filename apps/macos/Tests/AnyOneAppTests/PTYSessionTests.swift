@@ -1297,6 +1297,65 @@ extension PTYSessionTests {
     }
   }
 
+  @Test @MainActor func endedAgentDefaultsToContinuationAndKeepsTheOriginalDirectory() async throws
+  {
+    let fixture = #"""
+      #!/bin/sh
+      if [ -f "$HOME/first" ]; then
+        printf 'retained main screen\n'
+        exit 7
+      fi
+      : > "$HOME/first"
+      printf '\033[?1049hwork\033[?1049l'
+      """#
+    _ = NSApplication.shared
+    let native = VisibleKeyWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(claude: fixture, nativeWindow: native) {
+      main, workspace, project, _, cwd in
+      let agent = try #require(workspace.snapshot?.profiles.first { $0.agentKind == "claude" })
+      let created = try await submit(
+        .createSession(projectID: project.id, cwd: cwd.path, profileID: agent.id), to: workspace)
+      guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
+      main.selectSession(id)
+      try await until { main.agentEnd?.showsPage == true }
+      let first = try #require(main.agentEnd)
+      #expect(first.reason.contains("退出码 0"))
+      #expect(main.terminal?.isHidden == true)
+      let enter = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [],
+          timestamp: 0, windowNumber: native.windowNumber, context: nil,
+          characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+      native.sendEvent(enter)
+      try await until { main.agentEnd?.reason == "退出码 7" }
+      let second = try #require(main.agentEnd)
+      #expect(!second.showsPage && second.run != first.run)
+      #expect(main.selectedSession?.id == id && main.selectedSession?.cwd == cwd.path)
+      #expect(main.terminal?.isHidden == false)
+      let terminal = try #require(main.terminal)
+      _ = try await waitForBinding(id, view: terminal, workspace: workspace)
+      #expect(!terminal.acceptsWrites)
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally() }
+      let name = board.name.rawValue
+      terminal.selectAll(nil)
+      terminal.copySelection(to: { NSPasteboard(name: .init(name)) })
+      try await until { board.string(forType: .string)?.contains("retained main screen") == true }
+      #expect(main.agentEnd == second)
+      main.performEndAction(.archive, for: first.run)
+      main.performEndAction(.terminal, for: second.run)
+      try await until { main.selectedSession?.agentKind == "shell" }
+      #expect(main.selectedSession?.cwd == cwd.path && main.agentEnd == nil)
+      main.selectSession(id)
+      #expect(main.agentEnd == second)
+      #expect(main.perform(.close))
+      try await until { main.canReopenLatest && main.selection == nil }
+      #expect(workspace.snapshot?.sessions.count == 1)
+    }
+  }
+
   @Test @MainActor func reopenLatestShortcutIsEnabledOnlyWithHistoryAndFocusesTheSession()
     async throws
   {
@@ -1471,7 +1530,9 @@ extension PTYSessionTests {
     return (a, b)
   }
 
-  private static func workspaceFixtures(in home: URL) throws -> (URL, URL, URL) {
+  private static func workspaceFixtures(in home: URL, claude: String? = nil) throws -> (
+    URL, URL, URL
+  ) {
     let daemon = try Self.copyDaemonExecutable(into: home)
     let shell = try Self.makeExecutable(
       #"""
@@ -1480,8 +1541,9 @@ extension PTYSessionTests {
       printf '\033[?1004;1003;1006h\033[>10u%s' "${PWD##*/}"
       exec /usr/bin/tee "$PWD/input-log"
       """#, in: home, name: "fake-shell")
+    if let claude { _ = try makeExecutable(claude, in: home, name: "claude") }
     let variables = [
-      ["PATH", "/usr/bin:/bin"], ["HOME", home.path], ["SHELL", shell.path],
+      ["PATH", home.path + ":/usr/bin:/bin"], ["HOME", home.path], ["SHELL", shell.path],
       ["GIT_CONFIG_GLOBAL", "/dev/null"], ["GIT_CONFIG_NOSYSTEM", "1"],
     ]
     // Match env.rs's Vec<(OsString, OsString)> cache representation.
@@ -1500,13 +1562,16 @@ extension PTYSessionTests {
 
   @MainActor private func withWorkspaceWindow(
     connectWindow: Bool = true,
+    claude: String? = nil,
     nativeWindow: WorkspaceWindow? = nil,
     _ run: (
       MainWindow, WorkspaceRuntime, WorkspaceSnapshot.Project, WorkspaceSnapshot.Profile, URL
     ) async throws -> Void
   ) async throws {
     try await withDaemonHome { home in
-      let fixtures = await onUtility { Result { try Self.workspaceFixtures(in: home) } }
+      let fixtures = await onUtility {
+        Result { try Self.workspaceFixtures(in: home, claude: claude) }
+      }
       let (daemon, directory, cwd) = try fixtures.get()
       let workspace = try await WorkspaceRuntime.open(
         home: home, daemonURL: daemon, refreshEnvironment: false)

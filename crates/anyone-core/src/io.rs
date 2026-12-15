@@ -125,6 +125,10 @@ struct Driver<'a> {
     restore_errors: u64,
     send_activity_watermark: bool,
     socket: Option<Socket>,
+    release_exited: bool,
+    // At most one reservation under the workspace inventory barrier.
+    // Request IDs have meaning only on the socket that issued them.
+    reservation: Option<u32>,
     outdated_daemon: Option<(u64, OutdatedPeer)>,
     daemon_suspended: bool,
     home: Option<PathBuf>,
@@ -155,6 +159,8 @@ impl<'a> Driver<'a> {
             restore_errors: 0,
             send_activity_watermark: false,
             socket: None,
+            release_exited: false,
+            reservation: None,
             outdated_daemon: None,
             daemon_suspended: false,
             home,
@@ -250,12 +256,13 @@ impl<'a> Driver<'a> {
                 }
             })?;
             match handshake {
-                Handshake::Ready(stream, outdated) => {
+                Handshake::Ready(stream, outdated, release_exited) => {
                     let generation = outdated.as_ref().map(|_| self.allocate_id()).transpose()?;
                     self.socket =
                         Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
                     self.outdated_daemon = generation.zip(outdated);
-                    self.report_remote(RemoteEvent::DaemonConnected(generation));
+                    self.release_exited = release_exited;
+                    self.report_remote(RemoteEvent::DaemonConnected(generation, release_exited));
                 }
                 Handshake::Absent => return Ok(false),
                 Handshake::ReplacementPending(error) => {
@@ -287,7 +294,7 @@ impl<'a> Driver<'a> {
         result
     }
 
-    fn list_sessions(&mut self, mode: ListMode, callback: &Callback) {
+    fn list_sessions(&mut self, mode: ListMode, release: Vec<Uuid>, callback: &Callback) {
         let connected = match mode {
             ListMode::Observe => self.connect_for_control(false, callback),
             ListMode::BeforeRestart(_) if self.socket.is_none() => Err(Error::DaemonChanged),
@@ -314,7 +321,17 @@ impl<'a> Driver<'a> {
                             deadline: Instant::now() + Duration::from_secs(2),
                         },
                     );
-                    self.control(Request::List { request_id });
+                    // Never substitute Close: an older peer may still own
+                    // live groups. Its ordinary List can prove absence only.
+                    if self.release_exited && !release.is_empty() {
+                        self.reservation = Some(request_id);
+                        self.control(Request::ReserveExited {
+                            request_id,
+                            uuids: release,
+                        });
+                    } else {
+                        self.control(Request::List { request_id });
+                    }
                 }
                 Err(error) => report_list(mode, self.remote_event.as_deref(), callback, Err(error)),
             },
@@ -978,6 +995,7 @@ impl<'a> Driver<'a> {
     }
 
     fn disconnect(&mut self, callback: &Callback) {
+        self.reservation = None;
         if self.socket.take().is_some() {
             // Invalidate the workspace inventory before waking request waiters.
             self.report_remote(RemoteEvent::Disconnected);
@@ -1138,7 +1156,7 @@ impl<'a> Driver<'a> {
                 for cmd in commands.drain(..) {
                     match cmd {
                         Command::Close(_) | Command::CloseRemote(..) => self.command(cmd, callback),
-                        Command::ListSessions(mode) => {
+                        Command::ListSessions(mode, _) => {
                             report_list(
                                 mode,
                                 self.remote_event.as_deref(),
@@ -1478,7 +1496,7 @@ impl<'a> Driver<'a> {
     fn command(&mut self, cmd: Command, callback: &Callback) {
         match cmd {
             Command::Spawn(spec, resolved, reply) => self.spawn(spec, resolved, reply, callback),
-            Command::ListSessions(mode) => self.list_sessions(mode, callback),
+            Command::ListSessions(mode, release) => self.list_sessions(mode, release, callback),
             Command::SuspendDaemon(generation) => self.suspend_daemon(generation, callback),
             Command::UnsuspendDaemon => self.daemon_suspended = false,
             Command::Attach(uuid, size, option, reply) => {
@@ -1539,6 +1557,35 @@ impl<'a> Driver<'a> {
                             uuid,
                         });
                     }
+                }
+            }
+            Command::RetireExited(uuid) => {
+                // These orphaned records are already absent from the live
+                // model. Queue both frames on this connection only. A failed
+                // reservation makes its matching commit a no-op. Never send
+                // Close, or reconnect a stale cleanup to another daemon.
+                if self.release_exited
+                    && self.socket.is_some()
+                    && let Ok(request_id) = self.request_id()
+                {
+                    self.control(Request::ReserveExited {
+                        request_id,
+                        uuids: vec![uuid],
+                    });
+                    self.control(Request::ResolveExited {
+                        request_id: 0,
+                        reservation: request_id,
+                        commit: true,
+                    });
+                }
+            }
+            Command::ResolveExited(commit) => {
+                if let Some(reservation) = self.reservation.take() {
+                    self.control(Request::ResolveExited {
+                        request_id: 0,
+                        reservation,
+                        commit,
+                    });
                 }
             }
             Command::WatchExit(uuid, pid) => self.watch_exit(uuid, pid),

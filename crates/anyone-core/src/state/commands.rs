@@ -51,6 +51,8 @@ pub(super) enum Action {
     ConfirmRecovery(Uuid),
     SetVisible(Uuid, bool),
     CloseSession(Uuid),
+    FinishExited(Vec<(Uuid, i64)>, bool),
+    SetAutoArchive(bool),
     RenameSession(Uuid, String),
     SetAppActive(bool, Instant),
     SetSubcallAlerts(bool),
@@ -71,6 +73,7 @@ impl Action {
                 | Self::ConfirmRecovery(..)
                 | Self::RestartDaemon { .. }
                 | Self::CloseSession(..)
+                | Self::FinishExited(..)
                 | Self::ReopenSession(..)
         )
     }
@@ -239,6 +242,14 @@ impl Workspace {
         self.submit(Action::CloseSession(uuid))
     }
 
+    pub fn set_auto_archive(&self, enabled: bool) -> Result<CommandId, Error> {
+        self.submit(Action::SetAutoArchive(enabled))
+    }
+
+    pub fn finish_exited(&self, runs: Vec<(Uuid, i64)>, reopen: bool) -> Result<CommandId, Error> {
+        self.submit(Action::FinishExited(runs, reopen))
+    }
+
     pub fn rename_session(&self, uuid: Uuid, title: String) -> Result<CommandId, Error> {
         self.submit(Action::RenameSession(uuid, title))
     }
@@ -320,6 +331,15 @@ impl State {
                 if let Err(error) = self.start_daemon_restart(request, generation, alive_sessions) {
                     self.complete(request, Err(error));
                 }
+                return;
+            }
+            Action::FinishExited(runs, reopen) => {
+                self.request_finish(request, runs, reopen);
+                return;
+            }
+            Action::SetAutoArchive(enabled) => {
+                self.closing.set_auto_archive(enabled);
+                self.complete(request, Ok(Outcome::Done));
                 return;
             }
             Action::SetSystemMetrics(enabled) => {
@@ -498,8 +518,10 @@ impl State {
             | Action::RestartDaemon { .. }
             | Action::Focus(..)
             | Action::ConfirmRecovery(..)
+            | Action::FinishExited(..)
             | Action::SetWindowVisible(..)
             | Action::SetSystemMetrics(..)
+            | Action::SetAutoArchive(..)
             | Action::FollowSubcall(..)
             | Action::FollowTimeline(..) => unreachable!(),
         }
@@ -540,11 +562,16 @@ impl State {
     }
 
     fn remove_project(&mut self, id: i64) -> Result<(), Error> {
-        if self
-            .sessions
-            .iter()
-            .any(|s| s.row.project_id == id && !s.ended())
-        {
+        if self.sessions.iter().any(|s| {
+            s.row.project_id == id
+                && (!self.inventory.known
+                    || !s.ended()
+                    || s.has_background_work()
+                    || s.check_exit_screen
+                    || s.displaced
+                    || self.subcalls.has_running(s.uuid)
+                    || self.closing.finishing(s.uuid))
+        }) {
             return Err(Error::ProjectInUse);
         }
         self.store.delete_project(id)?;
@@ -558,7 +585,7 @@ impl State {
                 return true;
             }
             if s.remote.is_some() {
-                let _ = self.runtime.close_remote(s.uuid, None);
+                let _ = self.runtime.retire_exited(s.uuid);
             }
             if let Some(id) = s.core_id {
                 let _ = self.runtime.release(id);
@@ -919,6 +946,11 @@ impl State {
             s.title_scan = agents::TitleScan::default();
             s.row.reset_vendor_on_spawn = false;
         }
+        s.exit_screen_empty = false;
+        s.remaining_processes = false;
+        s.workers = None;
+        s.terminal_sid = Some(pid);
+        s.check_exit_screen = false;
         s.row.state = state.as_str().into();
         s.row.last_active_at = time;
         s.row.pid = Some(pid_unsigned);
@@ -939,6 +971,9 @@ impl State {
     }
 
     fn close_session(&mut self, uuid: Uuid) -> Result<(), Error> {
+        if self.closing.finishing(uuid) {
+            return Err(Error::Invalid);
+        }
         let index = self.index(uuid)?;
         let s = &mut self.sessions[index];
         let dormant = s.lifecycle() == Lifecycle::Dormant && !self.inventory.incompatible;

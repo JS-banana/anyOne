@@ -230,6 +230,7 @@ impl Client {
                 let _ = tx.send(event);
             },
             hydrate,
+            false,
         )
         .unwrap();
         Self {

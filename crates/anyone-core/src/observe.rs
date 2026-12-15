@@ -1,7 +1,9 @@
 //! Read-only Darwin process snapshots. Call on a background thread, not on
 //! the main or PTY I/O thread. These observations do not pin a PID or signal it.
 
+use anyoned::protocol::Uuid;
 use libc::c_int;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::mem::{MaybeUninit, size_of, size_of_val};
@@ -259,6 +261,10 @@ pub(crate) enum SessionProcess {
 }
 
 fn session_marker(bytes: &[u8], uuid: &[u8]) -> SessionProcess {
+    match_marker(bytes, |value| value == uuid)
+}
+
+fn match_marker(bytes: &[u8], mut matches: impl FnMut(&[u8]) -> bool) -> SessionProcess {
     let Some((count, mut strings)) = argument_strings(bytes) else {
         return SessionProcess::Incomplete;
     };
@@ -279,7 +285,10 @@ fn session_marker(bytes: &[u8], uuid: &[u8]) -> SessionProcess {
         if entry.is_empty() {
             break;
         }
-        if entry.strip_prefix(b"ANYONE_SESSION_ID=") == Some(uuid) {
+        if entry
+            .strip_prefix(b"ANYONE_SESSION_ID=")
+            .is_some_and(&mut matches)
+        {
             return SessionProcess::Running;
         }
         complete |= entry.contains(&b'=');
@@ -294,6 +303,26 @@ fn session_marker(bytes: &[u8], uuid: &[u8]) -> SessionProcess {
 /// Check only the current user's processes and retain only the existence of
 /// an exact session marker. Processes can disappear during the scan.
 pub(crate) fn session_process(uuid: &[u8]) -> io::Result<SessionProcess> {
+    let mut bytes = argument_buffer()?;
+    let mut result = SessionProcess::Gone;
+    for pid in user_pids()? {
+        match process_strings(pid, &mut bytes) {
+            Ok(Some(bytes)) => match session_marker(bytes, uuid) {
+                SessionProcess::Running => return Ok(SessionProcess::Running),
+                SessionProcess::Incomplete => result = SessionProcess::Incomplete,
+                SessionProcess::Gone => (),
+            },
+            // EINVAL can also mean the process vanished during the scan.
+            Err(_) if !matches!(start_time(pid), Ok(None)) => {
+                result = SessionProcess::Incomplete;
+            }
+            _ => (),
+        }
+    }
+    Ok(result)
+}
+
+fn user_pids() -> io::Result<impl Iterator<Item = i32>> {
     const PROC_UID_ONLY: u32 = 4; // Darwin sys/proc_info.h
     // SAFETY: geteuid has no inputs or memory effects on the Rust side.
     let uid = unsafe { libc::geteuid() };
@@ -324,23 +353,53 @@ pub(crate) fn session_process(uuid: &[u8]) -> io::Result<SessionProcess> {
         }
         pids.resize(pids.len() * 2, 0);
     };
+    Ok(pids.into_iter().take(count).filter(|&pid| pid > 0))
+}
+
+/// A tool can leave its group and redirect all descriptors. It can still
+/// belong to the original POSIX session, or explicitly carry our exact marker.
+/// Never infer membership from argv, a shared path or another user's PID.
+pub(crate) fn session_workers(
+    targets: &HashSet<Uuid>,
+    terminals: &HashMap<i32, Uuid>,
+) -> io::Result<HashMap<Uuid, Vec<processes::Fingerprint>>> {
+    let mut found = HashMap::new();
+    if targets.is_empty() {
+        return Ok(found);
+    }
     let mut bytes = argument_buffer()?;
-    let mut result = SessionProcess::Gone;
-    for pid in pids.into_iter().take(count).filter(|&pid| pid > 0) {
-        match process_strings(pid, &mut bytes) {
-            Ok(Some(bytes)) => match session_marker(bytes, uuid) {
-                SessionProcess::Running => return Ok(SessionProcess::Running),
-                SessionProcess::Incomplete => result = SessionProcess::Incomplete,
-                SessionProcess::Gone => (),
-            },
-            // EINVAL can also mean the process vanished during the scan.
-            Err(_) if !matches!(start_time(pid), Ok(None)) => {
-                result = SessionProcess::Incomplete;
-            }
-            _ => (),
+    for pid in user_pids()? {
+        let mut owner = None;
+        if !terminals.is_empty() {
+            // SAFETY: getsid only queries this positive PID's session ID.
+            let sid = unsafe { libc::getsid(pid) };
+            owner = terminals.get(&sid).copied();
+        }
+        // Protected programs may not expose an environment. An unrelated
+        // unreadable process is not evidence of a live tool. The uncertain
+        // launch recovery path above still uses its stricter Incomplete result.
+        if owner.is_none()
+            && let Ok(Some(data)) = process_strings(pid, &mut bytes)
+        {
+            match_marker(data, |value| {
+                owner = value
+                    .try_into()
+                    .ok()
+                    .and_then(Uuid::new)
+                    .filter(|id| id.as_bytes() == value && targets.contains(id));
+                owner.is_some()
+            });
+        }
+        if let Some(id) = owner
+            && let Some(started_at) = start_time(pid)?
+        {
+            found
+                .entry(id)
+                .or_insert_with(Vec::new)
+                .push(processes::Fingerprint { pid, started_at });
         }
     }
-    Ok(result)
+    Ok(found)
 }
 
 /// Vnode paths in a process's fd table. A closed/replaced fd may be skipped.

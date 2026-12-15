@@ -1260,6 +1260,76 @@ fn ready_workspace(daemon: &Embedded, count: usize, events: Arc<Events>) -> Stat
 }
 
 #[test]
+fn finished_actions_recheck_live_calls_and_keep_pending_reopen_in_its_project() {
+    let daemon = Embedded::new();
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let captured = errors.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| {
+            if let Event::Command { request, result } = event {
+                captured.lock().unwrap().push((request, result));
+            }
+        }),
+    );
+    state.inventory.known = true;
+    let session = &mut state.sessions[0];
+    let owner = session.uuid;
+    let project = session.row.project_id;
+    state.exited(0, anyoned::protocol::Exit::Code(0)).unwrap();
+    let session = &state.sessions[0];
+    let runs = vec![(owner, session.finished_run().unwrap())];
+    let process = Fingerprint {
+        pid: -1,
+        started_at: 1,
+    };
+    state.subcalls.calls.push(Call::new(
+        1,
+        owner,
+        process,
+        Details {
+            agent: AgentKind::Pi,
+            model: None,
+            effort: None,
+            cwd: None,
+            output: None,
+        },
+        Tracking::new(0, None, Vec::new()),
+        Instant::now(),
+    ));
+    state.command(1, Action::FinishExited(runs.clone(), true));
+    state.subcalls.calls.clear();
+    state.subcalls.extra.insert(
+        process,
+        Extra {
+            session: owner,
+            tracking: Tracking::new(0, None, Vec::new()),
+        },
+    );
+    state.command(2, Action::FinishExited(runs.clone(), false));
+    assert!(!state.sessions[0].row.closing);
+    state.subcalls.extra.clear();
+    state.command(3, Action::FinishExited(runs, true));
+    assert!(state.closing.finishing(owner));
+    state.command(4, Action::RemoveProject(project));
+    assert!(matches!(
+        errors.lock().unwrap().as_slice(),
+        [
+            (1, Err(Error::Invalid)),
+            (2, Err(Error::Invalid)),
+            (4, Err(Error::ProjectInUse))
+        ]
+    ));
+    state.tick_finish();
+    assert!(state.inventory.listing);
+    state.listed(Ok(vec![]));
+    assert!(
+        matches!(errors.lock().unwrap().last(), Some((3, Ok(Outcome::Session(id)))) if *id == owner)
+    );
+}
+
+#[test]
 fn companion_stall_uses_the_existing_alert_edge_and_never_replays_it() {
     let daemon = Embedded::new();
     let hints = Arc::new(Mutex::new(Vec::new()));

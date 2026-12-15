@@ -202,7 +202,8 @@ final class WorkspaceHandle: @unchecked Sendable {
   let events: WorkspaceCallbacks
 
   fileprivate init(
-    home: URL?, daemonURL: URL?, refreshEnvironment: Bool, events: WorkspaceCallbacks
+    home: URL?, daemonURL: URL?, refreshEnvironment: Bool, autoArchive: Bool,
+    events: WorkspaceCallbacks
   )
     throws(WorkspaceError)
   {
@@ -213,7 +214,8 @@ final class WorkspaceHandle: @unchecked Sendable {
       withTerminalText(executable?.path ?? "") { daemon in
         let open = refreshEnvironment ? anyone_workspace_open : anyone_workspace_open_cached
         return open(
-          home, daemon, onWorkspaceEvent, Unmanaged.passUnretained(events).toOpaque(), &handle)
+          home, daemon, autoArchive, onWorkspaceEvent, Unmanaged.passUnretained(events).toOpaque(),
+          &handle)
       }
     }
     guard let handle else { throw WorkspaceError(status: status) }
@@ -276,6 +278,13 @@ final class WorkspaceHandle: @unchecked Sendable {
         anyone_workspace_restart_daemon(raw, generation, aliveSessions, &request)
       case .setVisible(let id, let visible):
         anyone_workspace_set_visible(raw, uuid(id), visible, &request)
+      case .setAutoArchive(let enabled):
+        anyone_workspace_set_auto_archive(raw, enabled, &request)
+      case .finishExited(let runs, let reopen):
+        runs.map { AnyoneFinishedRun(uuid: uuid($0.id), started_us: $0.startedUS) }
+          .withUnsafeBufferPointer {
+            anyone_workspace_finish_exited(raw, $0.baseAddress, $0.count, reopen, &request)
+          }
       case .closeSession(let id): anyone_workspace_close_session(raw, uuid(id), &request)
       case .renameSession(let id, let title):
         withTerminalText(title) { anyone_workspace_rename_session(raw, uuid(id), $0, &request) }
@@ -330,6 +339,8 @@ final class WorkspaceRuntime {
     case confirmRecovery(UUID)
     case restartDaemon(generation: UInt64, aliveSessions: Int)
     case setVisible(UUID, Bool)
+    case setAutoArchive(Bool)
+    case finishExited([WorkspaceSnapshot.FinishedRun], reopen: Bool)
     case closeSession(UUID)
     case renameSession(UUID, String)
     case setAppActive(Bool)
@@ -365,7 +376,7 @@ final class WorkspaceRuntime {
 
   static func open(
     home: URL? = nil, daemonURL: URL? = nil, refreshEnvironment: Bool = true,
-    terminalStyle: TerminalStyle = TerminalStyle(),
+    autoArchive: Bool = false, terminalStyle: TerminalStyle = TerminalStyle(),
     onDiagnostic: ((WorkspaceDiagnostic) -> Void)? = nil,
     onNotification: ((WorkspaceNotification) -> Void)? = nil
   ) async throws(WorkspaceError) -> WorkspaceRuntime {
@@ -386,7 +397,8 @@ final class WorkspaceRuntime {
     let opened: Result<(WorkspaceHandle, TerminalRuntime?), WorkspaceError> = await onUtility {
       do throws(WorkspaceError) {
         let handle = try WorkspaceHandle(
-          home: home, daemonURL: daemonURL, refreshEnvironment: refreshEnvironment, events: events)
+          home: home, daemonURL: daemonURL, refreshEnvironment: refreshEnvironment,
+          autoArchive: autoArchive, events: events)
         let terminal = anyone_workspace_runtime(handle.raw).map {
           TerminalRuntime(borrowing: $0, workspace: handle)
         }
