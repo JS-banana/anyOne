@@ -24,6 +24,7 @@ extension WorkspaceShortcut {
 
 struct WorkspaceShortcutGuide: View {
   typealias Shortcut = WorkspaceShortcut
+  var inSettings = false
 
   private struct Entry: Identifiable {
     let title: String
@@ -51,17 +52,19 @@ struct WorkspaceShortcutGuide: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
-      HStack(spacing: 9) {
-        Image(systemName: "keyboard")
-          .font(.system(size: 16, weight: .medium))
-          .foregroundStyle(SidebarAppearance.color(0x91caff))
-        Text("键盘快捷键")
-          .font(.system(size: 15, weight: .semibold))
-          .accessibilityAddTraits(.isHeader)
-        Spacer()
-        keycap(Shortcut.guide.keyLabel)
+      if !inSettings {
+        HStack(spacing: 9) {
+          Image(systemName: "keyboard")
+            .font(.system(size: 16, weight: .medium))
+            .foregroundStyle(SidebarAppearance.color(0x91caff))
+          Text("键盘快捷键")
+            .font(.system(size: 15, weight: .semibold))
+            .accessibilityAddTraits(.isHeader)
+          Spacer()
+          keycap(Shortcut.guide.keyLabel)
+        }
+        Divider()
       }
-      Divider()
       HStack(alignment: .top, spacing: 21) {
         VStack(alignment: .leading, spacing: 18) {
           section("会话", sessionRows)
@@ -69,7 +72,10 @@ struct WorkspaceShortcutGuide: View {
         }
         Divider()
         VStack(alignment: .leading, spacing: 18) {
-          section("项目与窗口", Shortcut.projectMenu.map(Entry.init) + [Entry("设置", "⌘,")])
+          section(
+            "项目与窗口",
+            Shortcut.projectMenu.map(Entry.init) + [Entry("设置", "⌘,")]
+              + (inSettings ? [Entry(Shortcut.guide)] : []))
           section(
             "终端",
             Shortcut.viewMenu.map(Entry.init)
@@ -81,7 +87,7 @@ struct WorkspaceShortcutGuide: View {
     .padding(.horizontal, 20)
     .padding(.vertical, 18)
     .frame(width: 498)
-    .background(WorkspaceBackdrop(area: .welcome))
+    .background { if !inSettings { WorkspaceBackdrop(area: .welcome) } }
     .environment(\.colorScheme, .dark)
   }
 

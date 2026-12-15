@@ -1,0 +1,132 @@
+import SwiftUI
+
+struct QuotaPreview: View {
+  let preferences: QuotaPreferences
+
+  static func sample(
+    _ window: WorkspaceTitleBarContent.QuotaWindow, _ preferences: QuotaPreferences
+  ) -> WorkspaceTitleBarContent.Quota {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    return .init(
+      window: window,
+      quota: .init(
+        agentKind: "codex", accountID: 1, window: window.rawValue,
+        usedPercent: window == .fiveHours ? 38 : 20, resetsAt: nil, observedAt: now
+      ), now: now, display: preferences)
+  }
+
+  var body: some View {
+    let limits = preferences.selectedLimits([
+      Self.sample(.fiveHours, preferences), Self.sample(.sevenDays, preferences),
+    ])
+    HStack(spacing: 12) {
+      ViewThatFits(in: .horizontal) {
+        Text("实时预览").font(.system(size: 12)).foregroundStyle(.secondary).fixedSize()
+        Color.clear.frame(width: 0, height: 0)
+      }
+      HStack(spacing: 11) {
+        AgentIcon(agent: "codex", size: 18)
+        ForEach(limits, id: \.window) { limit in
+          if limit.window != limits.first?.window { Divider().frame(height: 14) }
+          QuotaReading(limit: limit, style: preferences.style)
+        }
+      }
+      .font(.system(size: 12, weight: .medium).monospacedDigit()).fixedSize()
+      .padding(.horizontal, 12)
+      .frame(height: 30)
+      .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+    }
+    .help("使用示例额度预览顶栏样式，不会查询账号。")
+  }
+}
+
+struct QuotaSettings: View {
+  @ObservedObject var state: SettingsState
+
+  var body: some View {
+    Form {
+      Section("顶栏额度") {
+        LabeledContent {
+          Picker("显示窗口", selection: $state.quotas.window) {
+            ForEach(QuotaPreferences.Window.allCases, id: \.self) { Text($0.rawValue) }
+          }
+          .labelsHidden().pickerStyle(.segmented).frame(width: 220)
+        } label: {
+          SettingCaption("显示窗口", "选「自动」时显示剩余比例最低的一项。")
+        }
+        LabeledContent("数值") {
+          Picker("数值", selection: $state.quotas.value) {
+            ForEach(QuotaPreferences.Value.allCases, id: \.self) { Text($0.rawValue) }
+          }
+          .labelsHidden().pickerStyle(.segmented).frame(width: 178)
+        }
+        HStack {
+          Text("样式")
+          Spacer(minLength: 8)
+          HStack(spacing: 9) {
+            ForEach(QuotaPreferences.Style.allCases, id: \.self) { style in
+              styleButton(style)
+            }
+          }
+          .padding(.vertical, 4)
+        }
+        HStack {
+          SettingCaption("低额度着色", "剩余额度达到或低于阈值时改变颜色。")
+          Spacer(minLength: 8)
+          HStack(spacing: 14) {
+            Picker("低额度阈值", selection: $state.quotas.threshold) {
+              ForEach(QuotaPreferences.thresholds, id: \.self) { amount in
+                Text("\(amount)%").tag(amount)
+              }
+            }
+            .labelsHidden().frame(width: 96)
+            .disabled(!state.quotas.colorsLowBalance)
+            Toggle("低额度着色", isOn: $state.quotas.colorsLowBalance)
+              .labelsHidden().toggleStyle(.switch)
+          }
+        }
+      }
+      Section("指标") {
+        Toggle("显示系统 CPU 与内存", isOn: $state.metrics)
+        Toggle(isOn: $state.quotas.showsUsage) {
+          SettingCaption("显示 token 与费用", "悬停在顶栏额度上查看本次用量。没有额度时，悬停在路径上查看。")
+        }.accessibilityLabel("显示 token 与费用")
+      }.toggleStyle(.switch)
+    }
+    .font(.system(size: 14))
+    .formStyle(.grouped)
+    .scrollContentBackground(.hidden)
+  }
+
+  private func styleButton(_ style: QuotaPreferences.Style) -> some View {
+    let selected = state.quotas.style == style
+    return Button {
+      state.quotas.style = style
+    } label: {
+      VStack(spacing: 7) {
+        QuotaReading(
+          limit: QuotaPreview.sample(.fiveHours, state.quotas), style: style, showWindow: false
+        )
+        .font(.system(size: 14, weight: .semibold).monospacedDigit())
+        .frame(height: 21)
+        Text(style.rawValue).font(.system(size: 12)).foregroundStyle(.secondary)
+      }
+      .frame(width: 104, height: 66)
+      .background(
+        selected ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.045),
+        in: RoundedRectangle(cornerRadius: 9)
+      )
+      .overlay(alignment: .topTrailing) {
+        if selected {
+          Image(systemName: "checkmark.circle.fill").foregroundStyle(.tint)
+            .font(.system(size: 14)).padding(5)
+        }
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(style.rawValue)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+  }
+}

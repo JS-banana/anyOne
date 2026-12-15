@@ -16,6 +16,7 @@ struct SidebarPreferences: Sendable {
 
   var width: CGFloat = 300
   var systemMetrics = false
+  var quotas = QuotaPreferences()
   var companionMotion = true
   var collapsed: Set<Int64> = []
   var subcalls = SubcallPreferences()
@@ -28,6 +29,7 @@ struct SidebarPreferences: Sendable {
     return Self(
       width: (240...420).contains(savedWidth) ? savedWidth : 300,
       systemMetrics: defaults.bool(forKey: metricsKey),
+      quotas: QuotaPreferences.load(for: instance),
       companionMotion: defaults.object(forKey: motionKey) as? Bool ?? true,
       collapsed: Set(ids.compactMap { Int64($0) }),
       subcalls: .init(

@@ -230,6 +230,73 @@ struct WorkspaceTitleBarTests {
     #expect(WorkspaceSystemMetricsView.memoryUnits(system.memTotalBytes, multiplier: 1) == 64)
   }
 
+  @Test func quotaChoicesFilterOnlyTheSelectedAccountAndKeepRiskBasedOnRemaining() throws {
+    var active = session("codex")
+    active.usage.quotaAccountID = 7
+    active.usage.costUSD = 1.25
+    active.usage.tokens.input = 530
+    let records = [
+      quota("5h", 29, agent: "codex", remaining: 30),
+      quota("7d", 85, agent: "codex", remaining: 15),
+      quota("5h", 97, agent: "codex", account: 8, remaining: 55),
+    ]
+    var preferences = QuotaPreferences(window: .automatic, value: .used, style: .bar, threshold: 15)
+    func title(_ target: WorkspaceSnapshot.Session?) -> Content {
+      Content(session: target, quotas: records, now: now, display: preferences)
+    }
+    let current = title(active)
+    let limit = try #require(current.pools.first?.limits.first)
+    #expect(current.pools.first?.limits.count == 1)
+    #expect(limit.displayText == "85%" && limit.severity == .amber)
+    #expect(limit.accessibilityLabel == "7 天已用 85%")
+    #expect(current.metricsHelp?.contains("$1.25") == true)
+    #expect(current.nextExpiration == now.addingTimeInterval(15))
+    preferences.window = .fiveHours
+    preferences.showsUsage = false
+    #expect(title(active).pools.first?.limits.map(\.displayText) == ["29%"])
+    #expect(title(active).nextExpiration == now.addingTimeInterval(30))
+    #expect(title(active).metricsHelp == nil && title(active).metricsValue == nil)
+    preferences.window = .sevenDays
+    preferences.colorsLowBalance = false
+    #expect(title(active).pools.first?.limits.first?.severity == .normal)
+    #expect(title(nil).pools.first?.limits.map(\.displayText) == ["97%"])
+    #expect(title(session("shell")).pools == title(nil).pools)
+    let expired = Content(
+      session: active, quotas: records, now: now.addingTimeInterval(20), display: preferences)
+    #expect(expired.pools.isEmpty && expired.nextExpiration == nil)
+    let panel = WorkspaceQuotaContent(
+      session: active, quotas: records, now: now, display: preferences)
+    #expect(panel.accounts.first?.primary.map(\.displayText) == ["29%", "85%"])
+    preferences.window = .both
+    preferences.value = .remaining
+    #expect(title(active).pools.first?.limits.map(\.displayText) == ["71%", "15%"])
+  }
+
+  @Test func settingsReflectInTheWindowAndStayPrivateInTestInstances() throws {
+    _ = NSApplication.shared
+    let instance = WorkspaceInstance.isolated(834)
+    let main = MainWindow(size: .init(width: 1080, height: 560), instance: instance)
+    let settings = SettingsState(page: .quotas)
+    defer { main.window.close() }
+    settings.connect(to: main)
+    settings.quotas = .init(window: .sevenDays, value: .used, style: .text, threshold: 20)
+    settings.metrics = true
+    settings.motion = false
+    settings.fontSize = .init(19)
+    #expect(main.quotaPreferences == settings.quotas)
+    #expect(main.titleContent.display.style == .text)
+    #expect(main.showsSystemMetrics && !main.companionMotion)
+    #expect(main.terminalFontSize.points == 19)
+    settings.quotas.save(for: instance)
+    #expect(QuotaPreferences.load(for: instance) == .init())
+    let encoded = try JSONEncoder().encode(settings.quotas)
+    #expect(QuotaPreferences.decode(encoded) == settings.quotas)
+    var malformed = settings.quotas
+    malformed.threshold = -1
+    #expect(try QuotaPreferences.decode(JSONEncoder().encode(malformed)) == .init())
+    #expect(QuotaPreferences.decode(Data("bad".utf8)) == .init())
+  }
+
   @Test func quotaColorsUseRawPercentAndAccessibilityDescribesRemaining() {
     for (value, severity): (Double, Content.Quota.Severity) in [
       (69.999, .normal), (70, .amber), (89.999, .amber), (90, .red), (100, .red),

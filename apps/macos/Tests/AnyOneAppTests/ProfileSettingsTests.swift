@@ -19,6 +19,7 @@ struct ProfileSettingsTests {
     root.layoutSubtreeIfNeeded()
     let table = try #require(control(NSTableView.self, labeled: "启动预设列表", in: root))
     #expect(table.numberOfRows == 2)
+    #expect(table.rows(in: table.visibleRect).length == 2)
     #expect(table.selectedRow == 0)
     let model = try #require(control(NSComboBox.self, labeled: "模型", in: root))
     let effort = try #require(control(NSComboBox.self, labeled: "思考档位", in: root))
@@ -47,20 +48,15 @@ struct ProfileSettingsTests {
     let settings = ProfileSettingsWindow(instance: .isolated(42))
     var changes: [SubcallPreferences] = []
     settings.onSubcallsChanged = { changes.append($0) }
-    func switches(_ view: NSView) -> [NSSwitch] {
-      view.subviews.compactMap { $0 as? NSSwitch } + view.subviews.flatMap(switches)
-    }
-    let controls = switches(try #require(settings.window.contentView))
-    let automatic = try #require(controls.first { $0.accessibilityLabel() == "子调用自动显示详情" })
-    let alerts = try #require(controls.first { $0.accessibilityLabel() == "子调用后台告警通知" })
-    #expect(automatic.state == .off && alerts.state == .off)
+    settings.state.page = .subcalls
+    let automatic = settings.state.subcall(\.autoOpen)
+    let alerts = settings.state.subcall(\.alerts)
+    #expect(!automatic.wrappedValue && !alerts.wrappedValue)
     settings.subcallPreferences = .init(autoOpen: true, alerts: false)
-    #expect(automatic.state == .on && changes.isEmpty)
-    alerts.state = .on
-    alerts.sendAction(alerts.action, to: alerts.target)
+    #expect(automatic.wrappedValue && changes.isEmpty)
+    alerts.wrappedValue = true
     #expect(changes == [.init(autoOpen: true, alerts: true)])
-    automatic.state = .off
-    automatic.sendAction(automatic.action, to: automatic.target)
+    automatic.wrappedValue = false
     #expect(changes.last == .init(autoOpen: false, alerts: true))
   }
 

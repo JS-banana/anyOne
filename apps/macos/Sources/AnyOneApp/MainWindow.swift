@@ -66,6 +66,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
   var displayedSystemMetrics: WorkspaceSnapshot.SystemMetrics { systemMetricsView.metrics }
   private(set) var titleDetail: WorkspaceTitleBarContent.Detail = .minimal
   var showsSystemMetrics: Bool { sidebarPreferences.systemMetrics }
+  var quotaPreferences: QuotaPreferences { sidebarPreferences.quotas }
+  var companionMotion: Bool { sidebarPreferences.companionMotion }
+  var onCompanionMotionChanged: ((Bool) -> Void)?
   private var expirationTimer: Timer?
   private var mainWindowVisible = false
   private var snapshotTitleNow: Date?
@@ -218,11 +221,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.jumpToActivity = { [weak self] in self?.jumpToActivity() }
     sidebarHost.rootView.showCompanion = { [weak self] in self?.showCompanion() }
     sidebarHost.rootView.setCompanionMotion = { [weak self] enabled in
-      guard let self else { return }
-      self.companion.cancel()
-      self.sidebarState.companionMotion = enabled
-      self.sidebarPreferences.companionMotion = enabled
-      if self.savesSidebar { SidebarPreferences.save(companionMotion: enabled) }
+      self?.setCompanionMotion(enabled)
     }
     window.dismissGuide = { [weak self] in self?.companion.cancel() }
     sidebarHost.rootView.cancelGuide = window.dismissGuide ?? {}
@@ -273,6 +272,22 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   var workingDirectory: String? { titleContent.directory }
 
+  func setQuotaPreferences(_ value: QuotaPreferences) {
+    guard quotaPreferences != value else { return }
+    sidebarPreferences.quotas = value
+    updateTitle()
+    if savesSidebar { value.save(for: window.instance) }
+  }
+
+  func setCompanionMotion(_ enabled: Bool) {
+    guard enabled != companionMotion else { return }
+    companion.cancel()
+    sidebarState.companionMotion = enabled
+    sidebarPreferences.companionMotion = enabled
+    if savesSidebar { SidebarPreferences.save(companionMotion: enabled) }
+    onCompanionMotionChanged?(enabled)
+  }
+
   func setSystemMetrics(_ enabled: Bool) {
     guard showsSystemMetrics != enabled else { return }
     sidebarPreferences.systemMetrics = enabled
@@ -316,14 +331,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let now = snapshotTitleNow ?? titleClock()
     let content = WorkspaceTitleBarContent(
       project: currentProject, session: selectedSession,
-      quotas: snapshotValue?.quotas ?? [], now: now)
+      quotas: snapshotValue?.quotas ?? [], now: now, display: quotaPreferences)
     if titleBar.rootView.content != content { titleBar.rootView.content = content }
     quotaPopover?.receive(quotaContent(now: now))
     scheduleExpiration()
   }
 
   private func quotaContent(now: Date) -> WorkspaceQuotaContent {
-    WorkspaceQuotaContent(session: selectedSession, quotas: snapshotValue?.quotas ?? [], now: now)
+    WorkspaceQuotaContent(
+      session: selectedSession, quotas: snapshotValue?.quotas ?? [], now: now,
+      display: quotaPreferences)
   }
 
   func showPicker(_ picker: LaunchPickerState, at rect: NSRect, in anchor: NSView, edge: NSRectEdge)
@@ -472,6 +489,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       titleBar.rootView.showSystemMetrics = preferences.systemMetrics
     }
     restoreSidebarWidth()
+    updateTitle()
     updateSidebar()
   }
 
@@ -486,7 +504,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func changeTerminalFontSize(_ change: TerminalFontSize.Change) {
-    let next = terminalFontSize.applying(change)
+    setTerminalFontSize(terminalFontSize.applying(change))
+  }
+
+  func setTerminalFontSize(_ next: TerminalFontSize) {
     guard next != terminalFontSize else { return }
     terminalFontSize = next
     terminal?.setFontSize(next)
