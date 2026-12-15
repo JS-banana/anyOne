@@ -42,8 +42,9 @@ pub(super) struct Session {
     pub uuid_released: bool,
     pub close_ticket: Option<u64>,
     pub archive_retry_at: Option<Instant>,
-    pub reopen_request: Option<CommandId>,
+    pub remaining_processes: bool,
     pub exit_screen_empty: bool,
+    pub check_exit_screen: bool,
     pub visible: bool,
     pub displaced: bool,
     pub queued_launch: bool,
@@ -69,8 +70,9 @@ impl Session {
             uuid_released: false,
             close_ticket: None,
             archive_retry_at: None,
-            reopen_request: None,
+            remaining_processes: false,
             exit_screen_empty: false,
+            check_exit_screen: false,
             visible: false,
             displaced: false,
             queued_launch: false,
@@ -330,6 +332,9 @@ impl State {
             if !self.listing() && self.archive_retry_deadline().is_some_and(|due| due <= now) {
                 self.retry_archives(now);
             }
+            if !self.listing() && self.daemon_restart.is_none() {
+                self.tick_finish();
+            }
             if self.shell_deadline().is_some_and(|due| due <= now) {
                 self.tick_shells(now);
             }
@@ -456,6 +461,7 @@ impl State {
                 Message::Remote(event) => self.remote_event(event),
                 Message::RuntimeFailed => {
                     self.inventory.listing = false;
+                    self.finish_list_failed();
                     self.inventory.due = None;
                     self.inventory.known = false;
                     self.invalidate_uuid_releases();
@@ -538,20 +544,17 @@ impl State {
                 self.warn(error);
             }
             if let Some(exit) = summary.exit {
-                // Only the ordered exit summary follows the final PTY bytes.
-                // A List result alone may precede attachment and replay.
+                // List can precede attachment. Only an ordered exit after
+                // replay may inspect the grid. A writer may still own the
+                // slave, so leave its active screen untouched until drained.
                 let s = &mut self.sessions[index];
-                if !s.row.closing && s.row.agent_kind != "shell" {
-                    s.exit_screen_empty = self.runtime.exit_screen_empty(id).unwrap_or(false);
-                    if s.ended() && s.visible && !s.exit_screen_empty {
-                        // List may have published this exit before replay. With
-                        // no status change, the restored grid still needs a draw.
-                        (self.events)(Event::Io {
-                            id,
-                            event: IoEvent::Dirty,
-                        });
-                    }
-                    self.push.pending = true;
+                s.check_exit_screen = !s.row.closing && s.row.agent_kind != "shell";
+                if !s.row.closing
+                    && (self.inventory.release_exited || self.inventory.daemon_outdated())
+                {
+                    self.inventory.due = Some(Instant::now());
+                } else {
+                    self.finish_exit_screen(index);
                 }
                 self.exited(index, exit)?;
             }
@@ -560,6 +563,23 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn finish_exit_screen(&mut self, index: usize) {
+        let s = &mut self.sessions[index];
+        if s.remaining_processes || !s.check_exit_screen {
+            return;
+        }
+        let Some(id) = s.core_id else { return };
+        s.check_exit_screen = false;
+        s.exit_screen_empty = self.runtime.exit_screen_empty(id).unwrap_or(false);
+        if s.visible && !s.exit_screen_empty {
+            (self.events)(Event::Io {
+                id,
+                event: IoEvent::Dirty,
+            });
+        }
+        self.push.pending = true;
     }
 
     pub(super) fn exited(&mut self, index: usize, exit: Exit) -> Result<(), Error> {

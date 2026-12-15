@@ -94,10 +94,13 @@ enum WorkspacePresentation {
   static func closeAction(
     for session: WorkspaceSnapshot.Session, calls: [WorkspaceSnapshot.Subcall]
   ) -> CloseAction? {
-    guard session.lifecycle != AnyoneClosing.rawValue else { return nil }
+    guard !session.verifyingExit, session.lifecycle != AnyoneClosing.rawValue,
+      !(session.displaced && session.finishedRunUS > 0)
+    else { return nil }
     // A child can outlive the leader and still receive the group's close signals.
     let running = runningSubcalls(calls, extra: session.extraRunningSubcalls)
-    return isLive(session) || running > 0 ? .confirm(running: running) : .archive
+    return isLive(session) || session.remainingProcesses || running > 0
+      ? .confirm(running: running) : .archive
   }
 
   static func isExited(_ session: WorkspaceSnapshot.Session) -> Bool {
@@ -142,7 +145,7 @@ enum WorkspacePresentation {
   ) -> Banner? {
     let action = session.flatMap { isExited($0) ? closeAction(for: $0, calls: calls) : nil }
     if let workspaceFailure { return Banner(text: workspaceFailure, closeAction: action) }
-    guard let session else { return nil }
+    guard let session, !session.verifyingExit else { return nil }
     if session.lifecycle == AnyoneDormant.rawValue {
       return Banner(
         text: session.lastError ?? failure?.message ?? "守护进程重启过，这个会话需要恢复",

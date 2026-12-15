@@ -293,6 +293,10 @@ pub struct AnyoneWorkspaceSession {
     pub finished_run_us: i64,
     /// Presentation only. Never a lifecycle or readiness signal.
     pub exit_screen_empty: bool,
+    /// An exited leader still has a live group or a writer on its PTY.
+    pub remaining_processes: bool,
+    /// A first exit snapshot may precede the drain/ownership check.
+    pub verifying_exit: bool,
     /// Running calls beyond the eight retained entries for this session.
     pub extra_running_subcalls: usize,
     /// Model reported by the main transcript. Empty when unknown.

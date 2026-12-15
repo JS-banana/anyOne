@@ -1,5 +1,5 @@
 use super::{model::now, *};
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 const CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -9,6 +9,23 @@ const COMMIT_RETRY: Duration = Duration::from_secs(1);
 pub(super) struct Closing {
     list: Option<(Instant, Duration)>,
     next_ticket: u64,
+    waiting: VecDeque<Finish>,
+    releasing: Option<Finish>,
+}
+
+struct Finish {
+    request: CommandId,
+    runs: Vec<(Uuid, i64)>,
+    reopen: bool,
+}
+
+impl Closing {
+    pub(super) fn finishing(&self, uuid: Uuid) -> bool {
+        self.waiting
+            .iter()
+            .chain(&self.releasing)
+            .any(|job| job.runs.iter().any(|(id, _)| *id == uuid))
+    }
 }
 
 impl State {
@@ -18,6 +35,10 @@ impl State {
             .any(|s| s.row.closing && !s.uuid_released)
     }
 
+    fn awaiting_release_or_output(&self) -> bool {
+        self.awaiting_uuid_release() || self.sessions.iter().any(|s| s.remaining_processes)
+    }
+
     fn schedule_close_list(&mut self) {
         self.closing
             .list
@@ -25,7 +46,7 @@ impl State {
     }
 
     pub(super) fn close_list_finished(&mut self, now: Instant) {
-        self.closing.list = self.awaiting_uuid_release().then(|| {
+        self.closing.list = self.awaiting_release_or_output().then(|| {
             let interval = self.closing.list.map_or(CHECK_INTERVAL, |(_, interval)| {
                 (interval * 2).min(MAX_CHECK_INTERVAL)
             });
@@ -43,7 +64,7 @@ impl State {
             .chain(
                 self.closing
                     .list
-                    .filter(|_| self.awaiting_uuid_release())
+                    .filter(|_| self.awaiting_release_or_output())
                     .map(|(at, _)| at),
             )
             .min()
@@ -127,7 +148,7 @@ impl State {
             self.schedule_close_list();
             return Ok(());
         }
-        if self.closing.list.is_some() && !self.awaiting_uuid_release() {
+        if self.closing.list.is_some() && !self.awaiting_release_or_output() {
             self.closing.list = None;
         }
         if s.archive_retry_at.is_some() {
@@ -155,6 +176,11 @@ impl State {
             }
             Ok(true) => (),
         }
+        self.remove_archived(index);
+        Ok(())
+    }
+
+    fn remove_archived(&mut self, index: usize) {
         self.has_archived_sessions = true;
         self.history_revision = self.history_revision.wrapping_add(1);
         let removed = self.sessions.remove(index);
@@ -176,15 +202,136 @@ impl State {
             self.cancel_recovery();
         }
         self.push.pending = true;
-        if let Some(request) = removed.reopen_request {
-            // Reuse history's transaction and recovery safeguards. Only a
-            // subsequent, still-current foreground selection may start the CLI.
-            let result = self
-                .reopen_session(Some(removed.uuid))
-                .map(Outcome::Session);
-            self.push_snapshot();
-            self.complete(request, result);
+    }
+
+    // A user's decision refers to the exact exits they saw. Neither a new
+    // process with the same UUID nor another project may inherit it.
+    fn validate_finish(&self, job: &Finish) -> Result<(), Error> {
+        let [(first, _), ..] = job.runs.as_slice() else {
+            return Err(Error::Invalid);
+        };
+        let project = self.sessions[self.index(*first)?].row.project_id;
+        let mut seen = HashSet::new();
+        for &(uuid, start) in &job.runs {
+            let s = &self.sessions[self.index(uuid)?];
+            if !seen.insert(uuid)
+                || s.row.project_id != project
+                || s.finished_run() != Some(start)
+                || s.displaced
+                || self.subcalls.has_running(uuid)
+                || (job.reopen && (job.runs.len() != 1 || s.row.agent_kind == "shell"))
+            {
+                return Err(Error::Invalid);
+            }
+            if s.remaining_processes {
+                return Err(Error::OldProcessRunning);
+            }
         }
         Ok(())
+    }
+
+    pub(super) fn request_finish(
+        &mut self,
+        request: CommandId,
+        runs: Vec<(Uuid, i64)>,
+        reopen: bool,
+    ) {
+        let job = Finish {
+            request,
+            runs,
+            reopen,
+        };
+        if job.runs.iter().any(|(id, _)| self.closing.finishing(*id)) {
+            return self.complete(request, Err(Error::Invalid));
+        }
+        if let Err(error) = self.validate_finish(&job) {
+            return self.complete(request, Err(error));
+        }
+        self.closing.waiting.push_back(job);
+    }
+
+    // Let transcript completion drive this, without a polling timer. After
+    // submission List's existing ordering barrier serializes release and
+    // reconciliation with all other commands, including daemon replacement.
+    pub(super) fn tick_finish(&mut self) {
+        for _ in 0..self.closing.waiting.len() {
+            let Some(job) = self.closing.waiting.pop_front() else {
+                break;
+            };
+            match self.prepare_finish(&job) {
+                Ok(false) => self.closing.waiting.push_back(job),
+                Ok(true) => {
+                    self.closing.releasing = Some(job);
+                    self.inventory.listing = true;
+                    return;
+                }
+                Err(error) => self.complete(job.request, Err(error)),
+            }
+        }
+    }
+
+    fn prepare_finish(&mut self, job: &Finish) -> Result<bool, Error> {
+        self.validate_finish(job)?;
+        for &(uuid, _) in &job.runs {
+            let index = self.index(uuid)?;
+            let s = &self.sessions[index];
+            if s.transcripts.archive_pending(&s.row) {
+                return Ok(false);
+            }
+            self.read_session_tap(index);
+            self.save_transcript(index, Instant::now())?;
+        }
+        let ids = job.runs.iter().map(|&(id, _)| id).collect();
+        self.runtime.release_exited(ids).map_err(Error::Runtime)?;
+        Ok(true)
+    }
+
+    pub(super) fn finish_list_failed(&mut self) {
+        if let Some(job) = self.closing.releasing.take() {
+            self.complete(job.request, Err(Error::Runtime(RuntimeError::System)));
+        }
+    }
+
+    pub(super) fn finish_listed(&mut self) {
+        let Some(job) = self.closing.releasing.take() else {
+            return;
+        };
+        let result = self.commit_finish(&job);
+        self.push_snapshot();
+        self.complete(job.request, result);
+    }
+
+    fn commit_finish(&mut self, job: &Finish) -> Result<Outcome, Error> {
+        self.validate_finish(job)?;
+        let mut indices = Vec::with_capacity(job.runs.len());
+        for &(uuid, _) in &job.runs {
+            let index = self.index(uuid)?;
+            let s = &self.sessions[index];
+            if !s.uuid_released {
+                return Err(if self.inventory.release_exited {
+                    Error::Invalid
+                } else {
+                    Error::Runtime(RuntimeError::DaemonChanged)
+                });
+            }
+            if s.transcripts.archive_pending(&s.row) {
+                return Err(Error::Invalid);
+            }
+            indices.push(index);
+        }
+        self.store
+            .archive_finished(job.runs.iter().map(|(id, _)| model::uuid_text(id)), now()?)?;
+        indices.sort_unstable();
+        for index in indices.into_iter().rev() {
+            self.remove_archived(index);
+        }
+        if job.reopen {
+            // Reuse history's transaction. Only an explicit and still-current
+            // foreground selection can launch the CLI.
+            self.reopen_session(Some(job.runs[0].0))
+                .map(Outcome::Session)
+        } else {
+            Ok(Outcome::Done)
+        }
     }
 }

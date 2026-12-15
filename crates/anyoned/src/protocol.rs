@@ -4,6 +4,9 @@
 use std::{fmt, io};
 
 pub const VERSION: u32 = 1;
+/// Echoed only when both peers offer conditional retirement. The v1 Hello
+/// framing and executable identity stay unchanged for older clients.
+pub const RELEASE_SUFFIX: &str = ";release-exited";
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const MAX_DATA: usize = 64 * 1024;
 pub const MAX_RESTORE: usize = 32 * 1024;
@@ -135,6 +138,7 @@ frames! { Request, |tag| tag == 0x01;
     0x08 => Close { request_id: u32, uuid: Uuid } = 0x08,
     0x09 => List { request_id: u32 } = 0x09,
     0x0a => Shutdown { request_id: u32 } = 0x0a,
+    0x0b => ReleaseExited { request_id: u32, uuids: Vec<Uuid> } = 0x0b,
 }
 
 frames! { Message, |tag| tag == 0x81;
@@ -164,6 +168,7 @@ impl Request {
             | Self::Resize { request_id, .. }
             | Self::Restore { request_id, .. }
             | Self::Close { request_id, .. }
+            | Self::ReleaseExited { request_id, .. }
             | Self::List { request_id }
             | Self::Shutdown { request_id } => request_id,
         }
@@ -199,6 +204,7 @@ impl fmt::Debug for Request {
             Self::Resize { .. } => "Resize",
             Self::Restore { .. } => "Restore",
             Self::Close { .. } => "Close",
+            Self::ReleaseExited { .. } => "ReleaseExited",
             Self::List { .. } => "List",
             Self::Shutdown { .. } => "Shutdown",
         };

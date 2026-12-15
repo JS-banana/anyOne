@@ -39,8 +39,14 @@ extension MainWindow {
     case .confirm(let running):
       let alert = Self.closeAlert(
         for: session, instance: window.instance, running: running, context: closeContext(for: id))
-      alert.beginSheetModal(for: window) { response in
-        if response == .alertSecondButtonReturn { close() }
+      alert.beginSheetModal(for: window) { [weak self] response in
+        guard response == .alertSecondButtonReturn else { return }
+        if let run = session.finishedRun,
+          self?.snapshotValue?.sessions.first(where: { $0.id == id })?.finishedRun != run
+        {
+          return
+        }
+        close()
       }
     }
   }
@@ -85,7 +91,7 @@ extension MainWindow {
   static func archiveAlert(_ project: String, count: Int, instance: WorkspaceInstance) -> NSAlert {
     let alert = NSAlert()
     alert.messageText = instance.title("将「\(project)」中 \(count) 个已结束的会话移入历史？")
-    alert.informativeText = "只移动已退出且没有运行中子调用的会话。按 ⌘Y 可以重新打开。"
+    alert.informativeText = "只移动已退出且没有运行中子调用或后台进程的会话。按 ⌘Y 可以重新打开。"
     alert.addButton(withTitle: "取消").keyEquivalent = "\r"
     alert.addButton(withTitle: "移入历史")
     return alert
@@ -100,8 +106,12 @@ extension MainWindow {
   }
 
   private static func finishedError(_ error: WorkspaceError) -> String {
-    error.status == AnyoneInvalidArgument.rawValue
-      ? "会话或子调用状态已变化，请重新确认。" : error.message
+    switch error.status {
+    case AnyoneInvalidArgument.rawValue: "会话或子调用状态已变化，请重新确认。"
+    case AnyoneOldProcessRunning.rawValue: "后台任务仍在运行，已保留会话。请等它结束后再试。"
+    case AnyoneDaemonChanged.rawValue: "旧守护进程无法安全释放这次会话。请等所有任务结束后重新打开 App。"
+    default: error.message
+    }
   }
 
   static func closeAlert(
@@ -116,6 +126,8 @@ extension MainWindow {
       let name = AgentAppearance.name(session.agentKind)
       let root = terminal ? "终端和其中的任务将结束。" : "\(name) 进程将结束。"
       effect = running > 0 ? "\(root)\n\(running) 个子调用可能一并中断。" : root
+    } else if session.remainingProcesses {
+      effect = "主进程已退出，后台任务还在运行。结束并关闭可能中断这些任务。"
     } else {
       effect = "仍有 \(running) 个子调用在运行，关闭后可能中断。"
     }

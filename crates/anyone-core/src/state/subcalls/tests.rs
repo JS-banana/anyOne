@@ -1277,8 +1277,8 @@ fn finished_actions_recheck_live_calls_and_keep_pending_reopen_in_its_project() 
     let session = &mut state.sessions[0];
     let owner = session.uuid;
     let project = session.row.project_id;
-    session.row.state = "Exited".into();
-    session.row.last_exit_code = Some(0);
+    state.exited(0, anyoned::protocol::Exit::Code(0)).unwrap();
+    let session = &state.sessions[0];
     let runs = vec![(owner, session.finished_run().unwrap())];
     let process = Fingerprint {
         pid: -1,
@@ -1311,7 +1311,7 @@ fn finished_actions_recheck_live_calls_and_keep_pending_reopen_in_its_project() 
     assert!(!state.sessions[0].row.closing);
     state.subcalls.extra.clear();
     state.command(3, Action::FinishExited(runs, true));
-    assert_eq!(state.sessions[0].reopen_request, Some(3));
+    assert!(state.closing.finishing(owner));
     state.command(4, Action::RemoveProject(project));
     assert!(matches!(
         errors.lock().unwrap().as_slice(),
@@ -1321,8 +1321,9 @@ fn finished_actions_recheck_live_calls_and_keep_pending_reopen_in_its_project() 
             (4, Err(Error::ProjectInUse))
         ]
     ));
-    state.confirm_uuid_released(0);
-    state.try_archive_closed(0).unwrap();
+    state.tick_finish();
+    assert!(state.inventory.listing);
+    state.listed(Ok(vec![]));
     assert!(
         matches!(errors.lock().unwrap().last(), Some((3, Ok(Outcome::Session(id)))) if *id == owner)
     );

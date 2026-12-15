@@ -285,6 +285,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       shortcutGuide == nil, quotaPopover == nil, subcallDrawer == nil,
       terminal?.hasMarkedText() != true, terminal?.confirmingPaste != true,
       window.firstResponder === terminal || window.firstResponder === window
+        || terminalPane.containsEndControl(window.firstResponder)
     else { return false }
     performEndAction(.resume, for: end.run)
     return true

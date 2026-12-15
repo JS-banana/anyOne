@@ -764,6 +764,26 @@ impl Store {
         )
     }
 
+    /// Conditional retirement has already released these UUIDs. Never leave
+    /// an instruction to terminate processes for the next app instance.
+    pub(crate) fn archive_finished<'a>(
+        &mut self,
+        ids: impl Iterator<Item = &'a str>,
+        archived_at: i64,
+    ) -> Result<(), Error> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            require_record(tx.execute(
+                "UPDATE sessions SET archived_at = ?2
+                 WHERE id = ?1 AND archived_at IS NULL AND closing = 0 AND pid IS NULL
+                   AND spawn_uncertain = 0 AND state IN ('Exited', 'Error')",
+                params![id, archived_at],
+            )?)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn archived_sessions(
         &self,
         project: i64,

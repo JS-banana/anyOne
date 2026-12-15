@@ -107,6 +107,8 @@ pub struct SessionSnapshot {
     pub pid_started_at: Option<i64>,
     pub finished_run: Option<i64>,
     pub exit_screen_empty: bool,
+    pub remaining_processes: bool,
+    pub verifying_exit: bool,
     pub last_exit_code: Option<i32>,
     pub last_exit_signal: Option<i32>,
     pub last_error: Option<String>,
@@ -207,7 +209,12 @@ impl State {
                     pid: row.pid,
                     pid_started_at: row.pid_started_at,
                     finished_run: s.finished_run(),
-                    exit_screen_empty: s.ended()
+                    remaining_processes: s.remaining_processes,
+                    verifying_exit: s.check_exit_screen
+                        && !s.remaining_processes
+                        && s.core_id.is_some(),
+                    exit_screen_empty: !s.remaining_processes
+                        && s.ended()
                         && (s.exit_screen_empty || (s.core_id.is_none() && s.remote.is_none())),
                     last_exit_code: row.last_exit_code,
                     last_exit_signal: row.last_exit_signal,

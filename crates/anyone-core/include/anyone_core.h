@@ -577,6 +577,14 @@ typedef struct {
    */
   bool exit_screen_empty;
   /**
+   * An exited leader still has a live group or a writer on its PTY.
+   */
+  bool remaining_processes;
+  /**
+   * A first exit snapshot may precede the drain/ownership check.
+   */
+  bool verifying_exit;
+  /**
    * Running calls beyond the eight retained entries for this session.
    */
   size_t extra_running_subcalls;

@@ -1412,6 +1412,8 @@ fn workspace_session_exposes_observed_usage_during_callback() {
             pid_started_at: None,
             finished_run: None,
             exit_screen_empty: false,
+            remaining_processes: false,
+            verifying_exit: false,
             last_exit_code: None,
             last_exit_signal: None,
             last_error: None,

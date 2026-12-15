@@ -21,7 +21,7 @@ const APP_START_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub(super) enum Handshake {
-    Ready(UnixStream, Option<OutdatedPeer>),
+    Ready(UnixStream, Option<OutdatedPeer>, bool),
     Absent,
     Replace(libc::pid_t),
     ReplacementPending(io::Error),
@@ -233,7 +233,7 @@ fn handshake(
         Request::Hello {
             request_id: 1,
             protocol: protocol::VERSION,
-            client_version: env!("ANYONE_VERSION").into(),
+            client_version: format!("{}{}", env!("ANYONE_VERSION"), protocol::RELEASE_SUFFIX),
         },
         attempt,
     )?;
@@ -247,6 +247,9 @@ fn handshake(
     else {
         return Err(invalid_handshake());
     };
+    let suffix = daemon_version.strip_suffix(protocol::RELEASE_SUFFIX);
+    let release_exited = suffix.is_some();
+    let daemon_version = suffix.map(str::to_owned).unwrap_or(daemon_version);
     let compatible = protocol == protocol::VERSION;
     let expected = executable.map(replacement_version);
     let outdated = compatible
@@ -283,7 +286,7 @@ fn handshake(
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
     stream.set_nonblocking(true)?;
-    Ok(Handshake::Ready(stream, peer))
+    Ok(Handshake::Ready(stream, peer, release_exited))
 }
 
 pub(super) fn peer_process(stream: &UnixStream, pid: libc::pid_t) -> Option<DaemonProcess> {

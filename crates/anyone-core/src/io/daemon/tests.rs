@@ -42,6 +42,7 @@ fn receive(socket: &mut UnixStream) -> Request {
 fn hello_selects_compatible_replace_or_incompatible() {
     let installed = Path::new("/usr/bin/true");
     let installed_version = replacement_version(installed).unwrap();
+    let advertised = format!("{installed_version}{}", protocol::RELEASE_SUFFIX);
     let pid = std::process::id() as i32;
     let v1 = protocol::VERSION;
     let v2 = v1 + 1;
@@ -49,6 +50,14 @@ fn hello_selects_compatible_replace_or_incompatible() {
         (
             v1,
             installed_version.as_str(),
+            Some(installed),
+            0,
+            None,
+            Some(false),
+        ),
+        (
+            v1,
+            advertised.as_str(),
             Some(installed),
             0,
             None,
@@ -76,6 +85,7 @@ fn hello_selects_compatible_replace_or_incompatible() {
         let client = UnixStream::connect(home.path().join("run/anyoned.sock")).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let supports_release = build.ends_with(protocol::RELEASE_SUFFIX);
         let build = build.to_owned();
         let worker = std::thread::spawn(move || {
             let Request::Hello {
@@ -87,7 +97,10 @@ fn hello_selects_compatible_replace_or_incompatible() {
                 panic!("first request must be hello");
             };
             assert_eq!(protocol, protocol::VERSION);
-            assert_eq!(client_version, env!("ANYONE_VERSION"));
+            assert_eq!(
+                client_version.strip_suffix(protocol::RELEASE_SUFFIX),
+                Some(env!("ANYONE_VERSION"))
+            );
             let reply = Message::Hello {
                 request_id,
                 protocol: version,
@@ -126,7 +139,8 @@ fn hello_selects_compatible_replace_or_incompatible() {
         };
         let handshake = handshake(client, &attempt, expected, expected.is_some()).unwrap();
         match (result, shutdown, handshake) {
-            (Some(expected), _, Handshake::Ready(socket, actual)) => {
+            (Some(expected), _, Handshake::Ready(socket, actual, guarded)) => {
+                assert_eq!(guarded, supports_release);
                 if expected {
                     let Some(OutdatedPeer {
                         process: Some(process),
@@ -302,7 +316,7 @@ fn incompatible_live_sessions_report_once_and_reject_future_spawns() {
 fn idle_replacement_starts_the_requested_non_main_executable_directly() {
     let daemon = RealDaemon::new();
     let home = daemon.home();
-    let Handshake::Ready(old, None) =
+    let Handshake::Ready(old, None, _) =
         connect(home, Some(daemon.executable()), true, || false).unwrap()
     else {
         panic!("expected the original daemon");
@@ -321,7 +335,8 @@ fn idle_replacement_starts_the_requested_non_main_executable_directly() {
     .unwrap();
     let binary = bundle.join("MacOS/anyoned");
     fs::copy(daemon.executable(), &binary).unwrap();
-    let Handshake::Ready(new, None) = connect(home, Some(&binary), true, || false).unwrap() else {
+    let Handshake::Ready(new, None, _) = connect(home, Some(&binary), true, || false).unwrap()
+    else {
         panic!("expected the requested executable's identity after replacement");
     };
     assert_ne!(peer_pid(&new).unwrap(), old_pid);
@@ -383,11 +398,11 @@ fn bench_daemon_cold_start() {
         let result = connect(home, Some(&binary.path), true, || false);
         let duration = start.elapsed();
         let (connection, error) = match result {
-            Ok(Handshake::Ready(socket, None)) => (Some(socket), None),
+            Ok(Handshake::Ready(socket, None, _)) => (Some(socket), None),
             Ok(state) => panic!("expected a fresh daemon, got {state:?}"),
             Err(error) => {
                 let connection = match connect_existing(home, || false) {
-                    Ok(Handshake::Ready(socket, _)) => Some(socket),
+                    Ok(Handshake::Ready(socket, _, _)) => Some(socket),
                     _ => None,
                 };
                 (connection, Some(error))

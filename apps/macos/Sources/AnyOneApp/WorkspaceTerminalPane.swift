@@ -8,6 +8,12 @@ final class WorkspaceTerminalPane: NSView {
   private var endHost: NSHostingView<AgentEndView>?
   var onEndAction: ((WorkspaceSnapshot.FinishedRun, AgentEnd.Action) -> Void)?
   var agentEnd: AgentEnd? { endHost?.rootView.end }
+
+  func containsEndControl(_ responder: NSResponder?) -> Bool {
+    guard let endHost, let view = responder as? NSView else { return false }
+    return view === endHost || view.isDescendant(of: endHost)
+  }
+
   private let message = NSTextField(wrappingLabelWithString: "")
   private let close = NSButton(title: "", target: nil, action: nil)
   private let recover = NSButton(title: "恢复", target: nil, action: nil)
@@ -157,6 +163,7 @@ final class WorkspaceTerminalPane: NSView {
       close.title = action.title
       switch action {
       case .archive: close.toolTip = "移入历史后，按 ⌘Y 可重新打开"
+      case .confirm(0): close.toolTip = "仍有后台任务，关闭前需要确认"
       case .confirm(let running): close.toolTip = "仍有 \(running) 个子调用在运行，关闭前需要确认"
       }
     }

@@ -1058,7 +1058,7 @@ fn a_local_attach_failure_after_disconnect_does_not_confirm_release() {
                     state.listed(result);
                     break;
                 }
-                Message::Remote(event @ io::RemoteEvent::DaemonConnected(_)) => {
+                Message::Remote(event @ io::RemoteEvent::DaemonConnected(..)) => {
                     state.remote_event(event);
                 }
                 _ => panic!("expected inventory"),

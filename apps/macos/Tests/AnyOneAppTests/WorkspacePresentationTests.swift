@@ -262,6 +262,17 @@ struct WorkspacePresentationTests {
     #expect(!retained.showsPage && retained.canResume)
     #expect(retained.reason == "信号 15" && retained.model == "opus")
     ended.exitScreenEmpty = true
+    ended.verifyingExit = true
+    #expect(AgentEnd(ended, calls: []) == nil)
+    #expect(WorkspacePresentation.closeAction(for: ended, calls: []) == nil)
+    #expect(WorkspacePresentation.banner(for: ended) == nil)
+    ended.verifyingExit = false
+    ended.remainingProcesses = true
+    let busy = try #require(AgentEnd(ended, calls: []))
+    #expect(!busy.showsPage && !busy.canResume && busy.close == .confirm(running: 0))
+    let warning = MainWindow.closeAlert(for: ended, instance: .isolated(4567), running: 0)
+    #expect(warning.informativeText.contains("后台任务") && !warning.informativeText.contains("0 个"))
+    ended.remainingProcesses = false
     ended.extraRunningSubcalls = 1
     let page = try #require(AgentEnd(ended, calls: []))
     #expect(page.showsPage && !page.canResume)

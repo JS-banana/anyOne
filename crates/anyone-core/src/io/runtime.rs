@@ -167,7 +167,7 @@ pub enum Event<'a> {
 pub(super) type Callback = dyn Fn(u64, Event<'_>) + Send;
 
 pub(crate) enum RemoteEvent {
-    DaemonConnected(Option<u64>),
+    DaemonConnected(Option<u64>, bool),
     DaemonUpdateAvailable(Option<u64>),
     DaemonReplacementPending(u64),
     DaemonRestartList(RestartList, Result<Vec<protocol::Session>, Error>),
@@ -239,7 +239,7 @@ impl ListMode {
 
 pub(super) enum Command {
     Spawn(Spawn, Option<ResolvedSpawn>, SpawnReply),
-    ListSessions(ListMode),
+    ListSessions(ListMode, Vec<Uuid>),
     SuspendDaemon(u64),
     UnsuspendDaemon,
     Attach(Uuid, Size, AnyoneOptionAsAlt, AttachReply),
@@ -461,15 +461,22 @@ impl Runtime {
     }
 
     pub(crate) fn list_sessions(&self) -> Result<(), Error> {
-        self.daemon_command(Command::ListSessions(ListMode::Observe))
+        self.daemon_command(Command::ListSessions(ListMode::Observe, Vec::new()))
+    }
+
+    pub(crate) fn release_exited(&self, uuids: Vec<Uuid>) -> Result<(), Error> {
+        self.daemon_command(Command::ListSessions(ListMode::Observe, uuids))
     }
 
     pub(crate) fn list_before_daemon_restart(&self, generation: u64) -> Result<(), Error> {
-        self.daemon_command(Command::ListSessions(ListMode::BeforeRestart(generation)))
+        self.daemon_command(Command::ListSessions(
+            ListMode::BeforeRestart(generation),
+            Vec::new(),
+        ))
     }
 
     pub(crate) fn list_restarted_daemon(&self) -> Result<(), Error> {
-        self.daemon_command(Command::ListSessions(ListMode::AfterRestart))
+        self.daemon_command(Command::ListSessions(ListMode::AfterRestart, Vec::new()))
     }
 
     pub(crate) fn suspend_daemon(&self, generation: u64) -> Result<(), Error> {

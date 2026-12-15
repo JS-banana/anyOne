@@ -51,6 +51,8 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let lastActiveAt: Date
     var finishedRunUS: Int64 = 0
     var exitScreenEmpty = false
+    var remainingProcesses = false
+    var verifyingExit = false
     var extraRunningSubcalls = 0
     var usage = SessionUsage()
     var shellAgent: ShellAgent?
@@ -197,6 +199,7 @@ extension WorkspaceSnapshot {
         createdAt: Date(timeIntervalSince1970: Double($0.created_at) / 1000),
         lastActiveAt: Date(timeIntervalSince1970: Double($0.last_active_at) / 1000),
         finishedRunUS: $0.finished_run_us, exitScreenEmpty: $0.exit_screen_empty,
+        remainingProcesses: $0.remaining_processes, verifyingExit: $0.verifying_exit,
         extraRunningSubcalls: $0.extra_running_subcalls,
         usage: SessionUsage(
           observedModel: copy($0.observed_model), observedEffort: copy($0.observed_effort),

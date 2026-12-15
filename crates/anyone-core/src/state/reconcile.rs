@@ -22,6 +22,7 @@ const ORPHAN_RECHECKS: u8 = 3;
 #[derive(Default)]
 pub(super) struct Inventory {
     pub listing: bool,
+    pub release_exited: bool,
     pub known: bool,
     pub incompatible: bool,
     pub daemon_generation: Option<u64>,
@@ -92,8 +93,12 @@ impl State {
 
     pub(super) fn listed(&mut self, result: Result<Vec<RemoteSession>, RuntimeError>) {
         self.inventory.listing = false;
-        if let Err(error) = self.apply_list(result) {
-            self.warn(error);
+        match self.apply_list(result) {
+            Ok(()) => self.finish_listed(),
+            Err(error) => {
+                self.finish_list_failed();
+                self.warn(error);
+            }
         }
         self.close_list_finished(Instant::now());
     }
@@ -167,9 +172,10 @@ impl State {
 
     pub(super) fn remote_event(&mut self, event: io::RemoteEvent) {
         match event {
-            io::RemoteEvent::DaemonConnected(generation)
+            io::RemoteEvent::DaemonConnected(generation, _)
             | io::RemoteEvent::DaemonUpdateAvailable(generation) => {
-                if matches!(event, io::RemoteEvent::DaemonConnected(_)) {
+                if let io::RemoteEvent::DaemonConnected(_, release_exited) = event {
+                    self.inventory.release_exited = release_exited;
                     self.inventory.known = false;
                     self.inventory.incompatible = false;
                     self.invalidate_uuid_releases();
@@ -292,6 +298,13 @@ impl State {
                 // List proved this replacement started, even if it already quit.
                 self.mark_spawned(index, remote.pid)?;
             }
+            let s = &mut self.sessions[index];
+            let remaining = remote.group_alive && !s.row.closing;
+            if s.remaining_processes != remaining {
+                s.remaining_processes = remaining;
+                self.push.pending = true;
+            }
+            self.finish_exit_screen(index);
             self.exited(index, exit)?;
             if self.sessions[index].row.closing {
                 self.send_close(index)?;
@@ -325,6 +338,10 @@ impl State {
 
     fn reconcile_missing(&mut self, index: usize) -> Result<(), Error> {
         self.confirm_uuid_released(index);
+        if std::mem::take(&mut self.sessions[index].remaining_processes) {
+            self.push.pending = true;
+        }
+        self.finish_exit_screen(index);
         let s = &mut self.sessions[index];
         let uuid = s.uuid;
         if s.row.closing {

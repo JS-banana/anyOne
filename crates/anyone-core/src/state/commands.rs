@@ -319,13 +319,7 @@ impl State {
                 return;
             }
             Action::FinishExited(runs, reopen) => {
-                let result = self.finish_exited(request, &runs, reopen);
-                self.push_snapshot();
-                match result {
-                    Ok(None) => (), // The release and transcript barriers are still pending.
-                    Ok(Some(outcome)) => self.complete(request, Ok(outcome)),
-                    Err(error) => self.complete(request, Err(error)),
-                }
+                self.request_finish(request, runs, reopen);
                 return;
             }
             Action::SetSystemMetrics(enabled) => {
@@ -542,11 +536,15 @@ impl State {
     }
 
     fn remove_project(&mut self, id: i64) -> Result<(), Error> {
-        if self
-            .sessions
-            .iter()
-            .any(|s| s.row.project_id == id && (!s.ended() || s.reopen_request.is_some()))
-        {
+        if self.sessions.iter().any(|s| {
+            s.row.project_id == id
+                && (!s.ended()
+                    || s.remaining_processes
+                    || s.check_exit_screen
+                    || s.displaced
+                    || self.subcalls.has_running(s.uuid)
+                    || self.closing.finishing(s.uuid))
+        }) {
             return Err(Error::ProjectInUse);
         }
         self.store.delete_project(id)?;
@@ -922,6 +920,8 @@ impl State {
             s.row.reset_vendor_on_spawn = false;
         }
         s.exit_screen_empty = false;
+        s.remaining_processes = false;
+        s.check_exit_screen = false;
         s.row.state = state.as_str().into();
         s.row.last_active_at = time;
         s.row.pid = Some(pid_unsigned);
@@ -941,46 +941,10 @@ impl State {
         Ok(())
     }
 
-    // Validate every confirmed run before closing any. Never apply an old
-    // sheet to a new process or interrupt a child on behalf of a bulk action.
-    fn finish_exited(
-        &mut self,
-        request: CommandId,
-        runs: &[(Uuid, i64)],
-        reopen: bool,
-    ) -> Result<Option<Outcome>, Error> {
-        let [(first, _), ..] = runs else {
-            return Err(Error::Invalid);
-        };
-        let project = self.sessions[self.index(*first)?].row.project_id;
-        let mut seen = HashSet::new();
-        for &(uuid, run) in runs {
-            let session = &self.sessions[self.index(uuid)?];
-            if !seen.insert(uuid)
-                || session.row.project_id != project
-                || session.finished_run() != Some(run)
-                || session.displaced
-                || self.subcalls.has_running(uuid)
-                || (reopen && (runs.len() != 1 || session.row.agent_kind == "shell"))
-            {
-                return Err(Error::Invalid);
-            }
-        }
-        for &(uuid, _) in runs {
-            self.close_session(uuid)?;
-        }
-        if !reopen {
-            return Ok(Some(Outcome::Done));
-        }
-        if let Ok(index) = self.index(*first) {
-            self.sessions[index].reopen_request = Some(request);
-            return Ok(None);
-        }
-        self.reopen_session(Some(*first))
-            .map(|id| Some(Outcome::Session(id)))
-    }
-
     fn close_session(&mut self, uuid: Uuid) -> Result<(), Error> {
+        if self.closing.finishing(uuid) {
+            return Err(Error::Invalid);
+        }
         let index = self.index(uuid)?;
         let s = &mut self.sessions[index];
         let dormant = s.lifecycle() == Lifecycle::Dormant && !self.inventory.incompatible;

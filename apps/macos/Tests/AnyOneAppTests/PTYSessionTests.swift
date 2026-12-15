@@ -1325,7 +1325,16 @@ extension PTYSessionTests {
       #expect(!second.showsPage && second.run != first.run)
       #expect(main.selectedSession?.id == id && main.selectedSession?.cwd == cwd.path)
       #expect(main.terminal?.isHidden == false)
-      #expect(main.terminal?.acceptsWrites == false)
+      let terminal = try #require(main.terminal)
+      _ = try await waitForBinding(id, view: terminal, workspace: workspace)
+      #expect(!terminal.acceptsWrites)
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally() }
+      let name = board.name.rawValue
+      terminal.selectAll(nil)
+      terminal.copySelection(to: { NSPasteboard(name: .init(name)) })
+      try await until { board.string(forType: .string)?.contains("retained main screen") == true }
+      #expect(main.agentEnd == second)
       main.performEndAction(.archive, for: first.run)
       main.performEndAction(.terminal, for: second.run)
       try await until { main.selectedSession?.agentKind == "shell" }

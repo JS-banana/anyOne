@@ -125,6 +125,7 @@ struct Driver<'a> {
     restore_errors: u64,
     send_activity_watermark: bool,
     socket: Option<Socket>,
+    release_exited: bool,
     outdated_daemon: Option<(u64, OutdatedPeer)>,
     daemon_suspended: bool,
     home: Option<PathBuf>,
@@ -154,6 +155,7 @@ impl<'a> Driver<'a> {
             restore_errors: 0,
             send_activity_watermark: false,
             socket: None,
+            release_exited: false,
             outdated_daemon: None,
             daemon_suspended: false,
             home,
@@ -248,12 +250,13 @@ impl<'a> Driver<'a> {
                 }
             })?;
             match handshake {
-                Handshake::Ready(stream, outdated) => {
+                Handshake::Ready(stream, outdated, release_exited) => {
                     let generation = outdated.as_ref().map(|_| self.allocate_id()).transpose()?;
                     self.socket =
                         Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
                     self.outdated_daemon = generation.zip(outdated);
-                    self.report_remote(RemoteEvent::DaemonConnected(generation));
+                    self.release_exited = release_exited;
+                    self.report_remote(RemoteEvent::DaemonConnected(generation, release_exited));
                 }
                 Handshake::Absent => return Ok(false),
                 Handshake::ReplacementPending(error) => {
@@ -285,7 +288,7 @@ impl<'a> Driver<'a> {
         result
     }
 
-    fn list_sessions(&mut self, mode: ListMode, callback: &Callback) {
+    fn list_sessions(&mut self, mode: ListMode, release: Vec<Uuid>, callback: &Callback) {
         let connected = match mode {
             ListMode::Observe => self.connect_for_control(false, callback),
             ListMode::BeforeRestart(_) if self.socket.is_none() => Err(Error::DaemonChanged),
@@ -312,7 +315,16 @@ impl<'a> Driver<'a> {
                             deadline: Instant::now() + Duration::from_secs(2),
                         },
                     );
-                    self.control(Request::List { request_id });
+                    // Never substitute Close: an older peer may still own
+                    // live groups. Its ordinary List can prove absence only.
+                    self.control(if self.release_exited && !release.is_empty() {
+                        Request::ReleaseExited {
+                            request_id,
+                            uuids: release,
+                        }
+                    } else {
+                        Request::List { request_id }
+                    });
                 }
                 Err(error) => report_list(mode, self.remote_event.as_deref(), callback, Err(error)),
             },
@@ -1136,7 +1148,7 @@ impl<'a> Driver<'a> {
                 for cmd in commands.drain(..) {
                     match cmd {
                         Command::Close(_) | Command::CloseRemote(..) => self.command(cmd, callback),
-                        Command::ListSessions(mode) => {
+                        Command::ListSessions(mode, _) => {
                             report_list(
                                 mode,
                                 self.remote_event.as_deref(),
@@ -1454,7 +1466,7 @@ impl<'a> Driver<'a> {
     fn command(&mut self, cmd: Command, callback: &Callback) {
         match cmd {
             Command::Spawn(spec, resolved, reply) => self.spawn(spec, resolved, reply, callback),
-            Command::ListSessions(mode) => self.list_sessions(mode, callback),
+            Command::ListSessions(mode, release) => self.list_sessions(mode, release, callback),
             Command::SuspendDaemon(generation) => self.suspend_daemon(generation, callback),
             Command::UnsuspendDaemon => self.daemon_suspended = false,
             Command::Attach(uuid, size, option, reply) => {

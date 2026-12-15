@@ -22,7 +22,7 @@ struct AgentEnd: Equatable {
     agent = session.agentKind
     title = WorkspacePresentation.title(session)
     model = session.activeModel
-    showsPage = session.exitScreenEmpty
+    showsPage = session.exitScreenEmpty && !session.remainingProcesses
     if let signal = session.exitSignal {
       reason = "信号 \(signal)"
     } else if let code = session.exitCode {
@@ -165,11 +165,11 @@ struct AgentEndView: View {
   }
 
   private var resumeHint: String {
-    end.canResume ? "按回车继续对话。没有可恢复记录时会使用原预设新建对话。" : "子调用结束后可继续对话"
+    end.canResume ? "按回车继续对话。没有可恢复记录时会使用原预设新建对话。" : "后台任务结束后可继续对话"
   }
 
   private var childHint: some View {
-    Text("子调用仍在运行，结束后可继续对话。")
+    Text("后台任务仍在运行，结束后可继续对话。")
       .font(.system(size: 11)).foregroundStyle(.secondary)
   }
 
@@ -186,6 +186,6 @@ struct AgentEndView: View {
     .buttonStyle(.plain)
     .foregroundStyle(.secondary)
     .padding(.vertical, 4)
-    .help(end.close == .archive ? "移入历史后，按 ⌘Y 可重新打开" : "关闭前会确认对子调用的影响")
+    .help(end.close == .archive ? "移入历史后，按 ⌘Y 可重新打开" : "关闭前会确认对后台任务的影响")
   }
 }

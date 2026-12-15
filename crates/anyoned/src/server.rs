@@ -620,7 +620,14 @@ impl Server {
     fn request(&mut self, id: usize, client: &mut Client, request: Request) {
         let request_id = request.request_id();
         let reply = match (&request, client.handshake) {
-            (Request::Hello { protocol, .. }, Handshake::Pending) => {
+            (
+                Request::Hello {
+                    protocol,
+                    client_version,
+                    ..
+                },
+                Handshake::Pending,
+            ) => {
                 client.handshake = if *protocol == protocol::VERSION {
                     Handshake::Compatible
                 } else {
@@ -634,7 +641,11 @@ impl Server {
                 Ok(Some(Message::Hello {
                     request_id,
                     protocol: protocol::VERSION,
-                    daemon_version: self.version.clone(),
+                    daemon_version: if client_version.ends_with(protocol::RELEASE_SUFFIX) {
+                        format!("{}{}", self.version, protocol::RELEASE_SUFFIX)
+                    } else {
+                        self.version.clone()
+                    },
                     pid: std::process::id() as i32,
                     alive_sessions,
                 }))
@@ -812,11 +823,40 @@ impl Server {
             Request::Close { uuid, .. } => {
                 self.session(uuid)?.start_close(Instant::now());
             }
-            Request::List { .. } => {
+            Request::List { .. } | Request::ReleaseExited { .. } => {
+                // Validate the entire batch on the PTY owner thread. A busy
+                // target leaves *all* rings intact. Missing UUIDs are already
+                // released and make retry after a lost reply idempotent.
+                // List travels in the control queue. Do not claim that a
+                // stream is drained while its last frame is still behind it.
+                let unread = |uuid, tail| {
+                    client.cursors.iter().any(|cursor| {
+                        cursor.uuid == uuid && (cursor.next != tail || client.transmitting(uuid))
+                    })
+                };
+                let release = match request {
+                    Request::ReleaseExited { uuids, .. }
+                        if uuids.iter().all(|uuid| {
+                            self.sessions.get_mut(uuid).is_none_or(|s| {
+                                s.owner.is_none_or(|owner| owner == id)
+                                    && !unread(*uuid, s.ring.tail())
+                                    && s.can_release()
+                            })
+                        }) =>
+                    {
+                        uuids.into_iter().collect::<std::collections::HashSet<_>>()
+                    }
+                    _ => Default::default(),
+                };
                 let sessions = self
                     .sessions
                     .iter_mut()
-                    .map(|(&uuid, s)| s.snapshot(uuid))
+                    .filter(|(uuid, _)| !release.contains(*uuid))
+                    .map(|(&uuid, s)| {
+                        let mut row = s.snapshot(uuid);
+                        row.group_alive |= row.exit.is_some() && unread(uuid, row.tail);
+                        row
+                    })
                     .collect();
                 let bytes = Message::Sessions {
                     request_id,
@@ -824,6 +864,13 @@ impl Server {
                 }
                 .encode()
                 .map_err(|_| ErrorCode::TooLarge)?;
+                // Do not discard a retained screen if encoding List failed.
+                for uuid in release {
+                    if let Some(session) = self.sessions.remove(&uuid) {
+                        client.detach(uuid);
+                        self.session_ids.remove(&session.id);
+                    }
+                }
                 client.enqueue_encoded(bytes);
                 return Ok(None);
             }

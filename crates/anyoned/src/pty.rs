@@ -282,6 +282,16 @@ impl Pty {
         !self.root_operation(signal).done()
     }
 
+    /// A stale or unverifiable identity is enough to forbid sending a
+    /// signal. Only positive evidence that the group is gone allows release.
+    pub(crate) fn group_empty(&mut self) -> bool {
+        if self.exit.is_some() && signal_process_group(self.pid, 0, false) == GroupStatus::Gone {
+            self.group_gone = true;
+            return true;
+        }
+        false
+    }
+
     fn refresh_close(&mut self) -> bool {
         #[cfg(test)]
         if self.failed_scans > 0 {

@@ -138,7 +138,12 @@ impl Session {
     pub fn alive(&mut self) -> bool {
         // A pending close can still be retrying an incomplete process scan,
         // even after the root group has gone.
-        self.close_due.is_some() || self.root_group_alive()
+        self.close_due.is_some()
+            || if self.exit.is_some() && !self.is_closing() {
+                !self.can_release()
+            } else {
+                self.root_group_alive()
+            }
     }
 
     fn root_group_alive(&mut self) -> bool {
@@ -169,6 +174,12 @@ impl Session {
         !self.is_closing() && self.root_exit.is_none() && !self.eof
     }
 
+    /// The root may have exited before a final writer on the slave.
+    /// This never starts Closing or sends a termination signal.
+    pub fn can_release(&mut self) -> bool {
+        self.exit.is_some() && !self.is_closing() && self.eof && self.pty.group_empty()
+    }
+
     pub fn snapshot(&mut self, uuid: Uuid) -> crate::protocol::Session {
         crate::protocol::Session {
             uuid,
@@ -177,7 +188,7 @@ impl Session {
             head: self.ring.head(),
             tail: self.ring.tail(),
             exit: self.exit,
-            group_alive: self.root_group_alive(),
+            group_alive: self.alive(),
         }
     }
 

@@ -490,10 +490,12 @@ fn continue_exited_waits_for_release_and_only_focus_resumes_the_same_conversatio
     let mut client = f.open();
     let project = client.project(&f.project);
     let id = client.launch(&f.project, project, 1);
-    let (first, ..) =
-        client.snapshot(|s| session(s, id).is_some_and(|s| s.last_exit_code == Some(0)));
+    // The process exit and proof that no writer remains are independent.
+    let (first, ..) = client.snapshot(|s| {
+        session(s, id).is_some_and(|s| s.last_exit_code == Some(0) && s.exit_screen_empty)
+    });
     let ended = session(&first, id).unwrap();
-    assert!(ended.exit_screen_empty);
+    assert!(!ended.remaining_processes);
     let run = ended.finished_run.unwrap();
     assert!(run > 0 && run / 1000 <= ended.last_active_at);
     let request = client
@@ -608,12 +610,306 @@ fn final_frame_uses_process_exit_not_program_error_or_the_current_viewport() {
     let last = session(&ended, id).unwrap();
     assert!(last.finished_run.is_some());
     assert!(!last.exit_screen_empty);
-    assert!(
+    eventually(|| {
         client
             .workspace
             .runtime()
             .screen_text(last.core_id.unwrap())
-            .unwrap()
-            .contains("primary result")
+            .is_ok_and(|text| text.contains("primary result"))
+    });
+}
+
+#[test]
+fn unobserved_child_keeps_its_pty_across_exit_archive_reopen_and_reattach() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    script(
+        &f.bin.join("claude"),
+        r#"
+        (
+            trap '' HUP
+            trap 'touch "$HOME/interrupted"' TERM
+            touch "$HOME/holder"
+            while [ ! -e "$HOME/write" ]; do /bin/sleep .025; done
+            : > "$HOME/sent"
+            while [ ! -e "$HOME/finish" ]; do /bin/sleep .025; done
+        ) &
+        while [ ! -e "$HOME/holder" ]; do /bin/sleep .025; done
+        printf 'retained output\r\n'
+        exit 0
+    "#,
     );
+    script(&f.bin.join("pi"), "exit 0");
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let spare = client.launch(&f.project, project, 4);
+    let id = client.launch(&f.project, project, 1);
+    let (snap, ..) = client.snapshot(|s| {
+        session(s, spare).is_some_and(|s| s.finished_run.is_some())
+            && session(s, id).is_some_and(|s| s.remaining_processes && s.last_exit_code == Some(0))
+    });
+    let child = session(&snap, id).unwrap();
+    let run = (id, child.finished_run.unwrap());
+    let spare_run = (spare, session(&snap, spare).unwrap().finished_run.unwrap());
+    assert!(!child.exit_screen_empty);
+    for (runs, reopen) in [(vec![spare_run, run], false), (vec![run], true)] {
+        let req = client.workspace.finish_exited(runs, reopen).unwrap();
+        assert!(matches!(client.result(req), Err(Error::OldProcessRunning)));
+    }
+    let req = client.workspace.remove_project(project).unwrap();
+    assert!(matches!(client.result(req), Err(Error::ProjectInUse)));
+    assert_eq!(remote_list(&f.home).len(), 2);
+    assert!(!row(&f.home, id).closing && !row(&f.home, spare).closing);
+    fs::write(f.home.join("write"), []).unwrap();
+    let core = child.core_id.unwrap();
+    eventually(|| f.home.join("sent").exists());
+    assert!(
+        client
+            .workspace
+            .runtime()
+            .screen_text(core)
+            .unwrap()
+            .contains("retained output")
+    );
+    client.workspace.close();
+    let mut client = f.open();
+    client.snapshot(|s| {
+        session(s, id).is_some_and(|s| s.remaining_processes && !s.exit_screen_empty)
+    });
+    let req = client.workspace.focus(id).unwrap();
+    client.result(req).unwrap();
+    let (replayed, ..) = client
+        .snapshot(|s| session(s, id).is_some_and(|s| s.core_id.is_some() && s.remaining_processes));
+    let core = session(&replayed, id).unwrap().core_id.unwrap();
+    eventually(|| {
+        client
+            .workspace
+            .runtime()
+            .screen_text(core)
+            .is_ok_and(|text| text.contains("retained output"))
+    });
+    let req = client.workspace.finish_exited(vec![run], true).unwrap();
+    assert!(matches!(client.result(req), Err(Error::OldProcessRunning)));
+    assert!(!f.home.join("interrupted").exists());
+    fs::write(f.home.join("finish"), []).unwrap();
+    let (drained, ..) = client.snapshot(|s| {
+        session(s, id).is_some_and(|s| {
+            s.core_id == Some(core) && !s.remaining_processes && s.finished_run == Some(run.1)
+        })
+    });
+    assert!(!session(&drained, id).unwrap().exit_screen_empty);
+    let req = client
+        .workspace
+        .finish_exited(vec![spare_run, run], false)
+        .unwrap();
+    assert_eq!(client.result(req).unwrap(), Outcome::Done);
+    assert_eq!(history(&mut client, Some(project), "").len(), 2);
+    assert!(remote_list(&f.home).is_empty());
+}
+
+#[test]
+fn archive_failure_rolls_back_the_entire_batch_without_scheduling_a_close() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let project = add_project(&mut store, &f.project, "Rollback");
+    let first = exited(&mut store, project, &f.project, 1);
+    let second = exited(&mut store, project, &f.project, 5);
+    drop(store);
+    let connection = Connection::open(f.home.join("anyone.db")).unwrap();
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_last BEFORE UPDATE OF archived_at ON sessions
+         WHEN OLD.id='{}' BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+            model::uuid_text(&second)
+        ))
+        .unwrap();
+    let mut client = f.open();
+    client.snapshot(|s| s.daemon_alive_sessions_valid);
+    let runs = vec![(first, 1), (second, 1)];
+    let req = client.workspace.finish_exited(runs.clone(), false).unwrap();
+    assert!(matches!(client.result(req), Err(Error::Store(_))));
+    for id in [first, second] {
+        let r = row(&f.home, id);
+        assert!(!r.closing && r.archived.is_none());
+    }
+    assert!(history(&mut client, None, "").is_empty());
+    connection.execute_batch("DROP TRIGGER fail_last").unwrap();
+    let req = client.workspace.finish_exited(runs, false).unwrap();
+    assert_eq!(client.result(req).unwrap(), Outcome::Done);
+    assert_eq!(history(&mut client, None, "").len(), 2);
+}
+
+#[test]
+fn loss_of_release_reply_and_an_old_peer_never_authorize_close() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let project = add_project(&mut store, &f.project, "Reconnect");
+    let local = exited(&mut store, project, &f.project, 1);
+    let id = exited(&mut store, project, &f.project, 2);
+    drop(store);
+    let listener = bind(&f.home);
+    let ready = listener.try_clone().unwrap();
+    let thread = thread::spawn(move || {
+        let retained = Remote {
+            uuid: id,
+            pid: 42,
+            size: SIZE,
+            head: 0,
+            tail: 0,
+            exit: Some(Exit::Code(0)),
+            group_alive: false,
+        };
+        let mut conn = accepted_version(
+            ready,
+            protocol::VERSION,
+            0,
+            42,
+            format!("fixture{}", protocol::RELEASE_SUFFIX),
+        );
+        list(&mut conn, vec![retained.clone()]);
+        let Some(Request::ReleaseExited { uuids, .. }) = request(&mut conn) else {
+            panic!("expected a conditional batch")
+        };
+        assert_eq!(uuids, [local, id]);
+        drop(conn);
+        let mut old = accepted(listener, protocol::VERSION, 0);
+        while let Some(req) = request(&mut old) {
+            let Request::List { request_id } = req else {
+                panic!("an old peer must only be queried, got {req:?}")
+            };
+            reply(
+                &mut old,
+                Wire::Sessions {
+                    request_id,
+                    sessions: vec![retained.clone()],
+                },
+            );
+        }
+    });
+    let mut client = f.open();
+    client.snapshot(|s| s.daemon_alive_sessions_valid);
+    let req = client
+        .workspace
+        .finish_exited(vec![(local, 1), (id, 1)], false)
+        .unwrap();
+    assert!(client.result(req).is_err());
+    client.wait(|event| matches!(event, Seen::DaemonDisconnected));
+    let req = client.workspace.finish_exited(vec![(id, 1)], true).unwrap();
+    assert!(matches!(
+        client.result(req),
+        Err(Error::Runtime(RuntimeError::DaemonChanged))
+    ));
+    for uuid in [local, id] {
+        let r = row(&f.home, uuid);
+        assert!(!r.closing && r.archived.is_none());
+    }
+    client.workspace.close();
+    thread.join().unwrap();
+}
+
+#[test]
+fn bytes_delivered_after_root_exit_are_visible_before_and_after_drain() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let listener = bind(&f.home);
+    let (write, ready) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let mut conn = accepted_version(
+            listener,
+            protocol::VERSION,
+            0,
+            42,
+            format!("fixture{}", protocol::RELEASE_SUFFIX),
+        );
+        empty_list(&mut conn);
+        let Some(Request::Spawn {
+            uuid, request_id, ..
+        }) = request(&mut conn)
+        else {
+            panic!("expected spawn")
+        };
+        let pid = std::process::id() as i32;
+        reply(
+            &mut conn,
+            Wire::Spawned {
+                request_id,
+                uuid,
+                pid,
+            },
+        );
+        reply(
+            &mut conn,
+            Wire::Exit {
+                uuid,
+                exit: Exit::Code(0),
+            },
+        );
+        let mut retained = Remote {
+            uuid,
+            pid,
+            size: SIZE,
+            head: 0,
+            tail: 0,
+            exit: Some(Exit::Code(0)),
+            group_alive: true,
+        };
+        let late = b"from background";
+        while let Some(req) = request(&mut conn) {
+            match req {
+                Request::List { request_id } => {
+                    reply(
+                        &mut conn,
+                        Wire::Sessions {
+                            request_id,
+                            sessions: vec![retained.clone()],
+                        },
+                    );
+                    if retained.group_alive {
+                        ready.recv_timeout(WAIT).unwrap();
+                        reply(
+                            &mut conn,
+                            Wire::Output {
+                                uuid,
+                                offset: 0,
+                                bytes: late.to_vec(),
+                            },
+                        );
+                        retained.tail = late.len() as u64;
+                        retained.group_alive = false;
+                    }
+                }
+                Request::Restore { .. } | Request::Detach { .. } => (),
+                other => panic!("unexpected request {other:?}"),
+            }
+        }
+    });
+    let mut client = f.open();
+    let p = client.project(&f.project);
+    let id = client.launch(&f.project, p, 1);
+    let (waiting, ..) = client.snapshot(|s| session(s, id).is_some_and(|s| s.remaining_processes));
+    let row = session(&waiting, id).unwrap();
+    assert!(!row.exit_screen_empty);
+    write.send(()).unwrap();
+    client.queued.clear();
+    let (finished, ..) = client.snapshot(|s| {
+        session(s, id).is_some_and(|s| s.finished_run.is_some() && !s.remaining_processes)
+    });
+    let after = session(&finished, id).unwrap();
+    assert!(!after.exit_screen_empty);
+    assert!(
+        client
+            .workspace
+            .runtime()
+            .screen_text(after.core_id.unwrap())
+            .unwrap()
+            .contains("from background")
+    );
+    client.workspace.close();
+    peer.join().unwrap();
 }
