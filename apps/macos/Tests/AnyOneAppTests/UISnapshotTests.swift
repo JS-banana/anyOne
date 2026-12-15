@@ -32,6 +32,9 @@ struct UISnapshotTests {
       "workspace-ended-output.png", "workspace-ended-output-narrow.png",
       "workspace-project-empty.png", "workspace-subcalls-expanded.png", "workspace-subcall-log.png",
       "workspace-subcall-log-stopped.png", "workspace-mixed.png", "workspace-companion.png",
+      "workspace-companion-art.png", "workspace-companion-now.png", "workspace-companion-done.png",
+      "workspace-companion-quota.png", "workspace-companion-stalled.png",
+      "workspace-companion-rest.png", "workspace-companion-recap.png",
       "workspace-subcall-timeline.png", "workspace-subcall-conflict.png",
       "workspace-subcall-agy.png",
       "workspace-shell-agent.png", "workspace-shell-agent-narrow.png",
@@ -40,16 +43,28 @@ struct UISnapshotTests {
       "workspace-remaining-details.png", "workspace-remaining.png",
       "workspace-remaining-compact.png",
       "workspace-remaining-narrow.png", "workspace-remaining-accounts.png",
-      "workspace-shortcuts.png",
+      "workspace-shortcuts.png", "workspace-quota-used-bar.png",
+      "workspace-quota-used-bar-narrow.png",
+      "workspace-quota-text.png",
       "workspace-telemetry-expired.png", "workspace-telemetry-terminal.png",
       "workspace-telemetry-system.png", "workspace-telemetry-narrow.png",
       "workspace-telemetry-long.png", "workspace-isolated.png",
       "workspace-isolated-settings.png", "workspace-isolated-confirmation.png",
       "workspace-isolated-close.png",
       "workspace-isolated-directory.png", "workspace-settings.png", "workspace-settings-error.png",
-      "workspace-settings-long.png", "workspace-launch.png", "workspace-launch-claude.png",
+      "workspace-settings-long.png", "workspace-settings-general.png",
+      "workspace-settings-appearance.png",
+      "workspace-settings-terminal.png", "workspace-settings-companion.png",
+      "workspace-settings-shortcuts.png",
+      "workspace-settings-subcalls.png", "workspace-settings-about.png",
+      "workspace-settings-quotas.png",
+      "workspace-settings-appearance-narrow.png", "workspace-settings-terminal-narrow.png",
+      "workspace-settings-quotas-narrow.png", "workspace-settings-profiles-narrow.png",
+      "workspace-launch.png", "workspace-launch-claude.png",
       "workspace-launch-agy.png",
       "workspace-sidebar-narrow.png", "workspace-sidebar-wide.png",
+      "workspace-sidebar-bridge-dense.png", "workspace-sidebar-bridge-grouped.png",
+      "workspace-sidebar-bridge-hidden.png",
       "workspace-sidebar-standard.png", "workspace-sidebar-idle.png",
       "workspace-sidebar-collapsed.png", "workspace-sidebar-overflow.png",
       "workspace-sidebar-contrast.png", "workspace-sidebar-deep.png",
@@ -61,13 +76,22 @@ struct UISnapshotTests {
       let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
       #expect(CGImageSourceGetType(source) as String? == UTType.png.identifier)
       let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+      if name == "workspace-companion-now.png" {
+        #expect(image.width == 306 * 2 && (336...800).contains(image.height))
+        continue
+      }
+      if name == "workspace-companion-art.png" {
+        #expect(image.width == 1120 * 2 && image.height == 828 * 2)
+        continue
+      }
       if name.hasPrefix("workspace-launch") {
         #expect(image.width == 576 * 2 && image.height == 332 * 2)
         continue
       }
       if name.hasPrefix("workspace-settings") || name == "workspace-isolated-settings.png" {
-        #expect(image.width == 720 * 2)
-        #expect(image.height == 532 * 2)
+        let compact = name.hasSuffix("-narrow.png")
+        #expect(image.width == (compact ? 760 : 900) * 2)
+        #expect(image.height == (compact ? 568 : 606) * 2)
         continue
       }
       if name == "workspace-shell-agent-narrow.png" {
@@ -97,14 +121,20 @@ struct UISnapshotTests {
       let width =
         switch name {
         case "workspace-remaining-compact.png": 940
-        case "workspace-remaining-narrow.png", "workspace-remaining-accounts.png": 720
+        case "workspace-quota-used-bar-narrow.png", "workspace-remaining-narrow.png",
+          "workspace-remaining-accounts.png":
+          720
         case "workspace-telemetry-narrow.png": 900
-        case "workspace-telemetry-long.png", "workspace-isolated.png": 720
-        case "workspace-sidebar-narrow.png", "workspace-sidebar-collapsed.png",
+        case "workspace-telemetry-long.png", "workspace-isolated.png",
+          "workspace-companion-quota.png":
+          720
+        case "workspace-sidebar-bridge-dense.png", "workspace-sidebar-bridge-grouped.png",
+          "workspace-sidebar-narrow.png", "workspace-sidebar-collapsed.png",
           "workspace-sidebar-deep-narrow.png", "workspace-sidebar-repeated.png":
           240
         case "workspace-sidebar-wide.png", "workspace-sidebar-deep.png": 420
-        case "workspace-sidebar-standard.png", "workspace-sidebar-idle.png",
+        case "workspace-sidebar-bridge-hidden.png", "workspace-sidebar-standard.png",
+          "workspace-sidebar-idle.png",
           "workspace-sidebar-overflow.png", "workspace-sidebar-contrast.png":
           300
         default: 1440

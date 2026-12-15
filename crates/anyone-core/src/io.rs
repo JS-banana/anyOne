@@ -16,7 +16,7 @@ mod tests;
 use crate::{
     env,
     vt::{
-        Terminal,
+        AnyoneTerminalTheme, Terminal,
         input::{KeyEncoder, PasteError},
     },
 };
@@ -136,6 +136,7 @@ struct Driver<'a> {
     incompatible: bool,
     next_id: u64,
     keys: Option<KeyEncoder>,
+    theme: AnyoneTerminalTheme,
 }
 
 impl<'a> Driver<'a> {
@@ -167,6 +168,7 @@ impl<'a> Driver<'a> {
             incompatible: false,
             next_id: 3,
             keys: KeyEncoder::new(),
+            theme: AnyoneTerminalTheme::default(),
         }
     }
 
@@ -184,8 +186,8 @@ impl<'a> Driver<'a> {
         Ok(id as u32)
     }
 
-    fn terminal(size: Size) -> Result<Terminal, Error> {
-        let mut screen = Terminal::new(size.cols, size.rows).ok_or(Error::System)?;
+    fn terminal(size: Size, theme: &AnyoneTerminalTheme) -> Result<Terminal, Error> {
+        let mut screen = Terminal::with_theme(size.cols, size.rows, theme).ok_or(Error::System)?;
         screen
             .resize(size.cols, size.rows, size.cell_w.into(), size.cell_h.into())
             .then_some(screen)
@@ -232,7 +234,7 @@ impl<'a> Driver<'a> {
         }
         .encode()
         .map_err(|_| Error::Invalid)?;
-        let screen = Arc::new(Mutex::new(Self::terminal(spec.size)?));
+        let screen = Arc::new(Mutex::new(Self::terminal(spec.size, &self.theme)?));
         self.connect(&home, true)?;
         Ok((id, uuid, screen, frame))
     }
@@ -465,7 +467,7 @@ impl<'a> Driver<'a> {
                     option_as_alt,
                     reply,
                 } => {
-                    let mut terminal = Self::terminal(size)?;
+                    let mut terminal = Self::terminal(size, &self.theme)?;
                     terminal.render_paused = true;
                     let mut session =
                         Session::new(Some(uuid), Arc::new(Mutex::new(terminal)), *target);
@@ -586,7 +588,7 @@ impl<'a> Driver<'a> {
             return;
         };
         let prepared = self.request_id().and_then(|request_id| {
-            let mut terminal = Self::terminal(self.sessions[&id].target)?;
+            let mut terminal = Self::terminal(self.sessions[&id].target, &self.theme)?;
             terminal.render_paused = true;
             Ok((request_id, Arc::new(Mutex::new(terminal))))
         });
@@ -1114,7 +1116,7 @@ impl<'a> Driver<'a> {
 
     fn replay(&mut self, bytes: Vec<u8>, size: Size) -> Result<u64, Error> {
         let id = self.allocate_id()?;
-        let screen = Arc::new(Mutex::new(Self::terminal(size)?));
+        let screen = Arc::new(Mutex::new(Self::terminal(size, &self.theme)?));
         let mut session = Session::new(None, screen, size);
         session.replay = Some(Replay { bytes, offset: 0 });
         self.register(id, session);
@@ -1448,6 +1450,28 @@ impl<'a> Driver<'a> {
         }
     }
 
+    fn set_theme(&mut self, theme: AnyoneTerminalTheme) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme;
+        // Spawn allocates the terminal before the daemon acknowledges the
+        // child. Attach and lag recovery allocate with the current theme.
+        for pending in self.spawning.values() {
+            if !pending.screen.lock().unwrap().set_theme(&theme) {
+                eprintln!("anyone: failed to apply terminal colors before spawn");
+            }
+        }
+        let now = Instant::now();
+        for session in self.sessions.values_mut() {
+            if session.screen.lock().unwrap().set_theme(&theme) {
+                session.visual_change(now);
+            } else {
+                eprintln!("anyone: failed to update terminal colors");
+            }
+        }
+    }
+
     fn resize(&mut self, id: u64, size: Size) {
         if let Some(s) = self.sessions.get_mut(&id) {
             s.target = size;
@@ -1489,6 +1513,7 @@ impl<'a> Driver<'a> {
             Command::SelectionBarrier(ready) => {
                 let _ = ready.send(());
             }
+            Command::Theme(theme) => self.set_theme(theme),
             Command::Resize(id, size) => {
                 // A host rebind repeats the window size. Internal replay/redraw
                 // calls still force resize: the PTY can be at a different size

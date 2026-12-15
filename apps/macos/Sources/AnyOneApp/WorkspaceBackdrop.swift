@@ -10,30 +10,29 @@ struct WorkspaceBackdrop: View {
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
   var body: some View {
-    let color = SidebarAppearance.color
     ZStack {
-      if highContrast || contrast == .increased || reduceTransparency {
-        color(area == .sidebar ? 0x151720 : 0x1a1c27)
+      if highContrast || Theme.contrast(contrast) == .increased || reduceTransparency {
+        (area == .sidebar ? Theme.flatSidebar : Theme.flatContent).color
       } else {
         switch area {
         case .toolbar:
           LinearGradient(
-            colors: [color(0x222736), color(0x1e2130), color(0x222333)],
+            colors: Theme.toolbar,
             startPoint: .leading, endPoint: .trailing)
         case .sidebar:
           LinearGradient(
-            colors: [color(0x1b2030), color(0x171924), color(0x181823)],
+            colors: Theme.sidebar,
             startPoint: .top, endPoint: .bottom)
           RadialGradient(
-            colors: [color(0x759aff).opacity(0.085), .clear],
+            colors: [Theme.sidebarGlow.color.opacity(0.085), .clear],
             center: .topLeading, startRadius: 0, endRadius: 320)
         case .welcome:
-          color(0x181a25)
+          Theme.welcome.color
           RadialGradient(
-            colors: [color(0x637fee).opacity(0.14), .clear],
+            colors: [Theme.welcomeGlow.color.opacity(0.14), .clear],
             center: UnitPoint(x: 0.45, y: 0.12), startRadius: 0, endRadius: 430)
           RadialGradient(
-            colors: [color(0x764fcf).opacity(0.07), .clear],
+            colors: [Theme.cornerGlow.color.opacity(0.07), .clear],
             center: .bottomTrailing, startRadius: 0, endRadius: 410)
         }
       }

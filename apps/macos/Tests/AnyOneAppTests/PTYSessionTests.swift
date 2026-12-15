@@ -116,7 +116,8 @@ struct PTYSessionTests {
         try await until { !received.isEmpty }
         #expect(!loaded)
         #expect(received.count == 1 && received.first?.session == id)
-        #expect(received.first?.body == "First live message")
+        #expect(received.first?.title == "会话提醒")
+        #expect(received.first?.body == "终端 · 有新通知")
       } catch {
         releasePreferences.signal()
         await preferences.value
@@ -603,12 +604,20 @@ extension PTYSessionTests {
       let picker = try #require(window.profilePicker(for: project.id, cwd: cwd.path))
       picker.select(preset.id)
       #expect(!picker.fromSubcall && picker.canUse(preset))
-      var editID: Int64?
-      window.onOpenSettings = { editID = $0 }
+      var destination: SettingsDestination?
+      window.onOpenSettings = { destination = $0 }
       picker.onEdit()
-      #expect(editID == preset.id)
+      #expect(destination == .profiles(preset.id))
       #expect(picker.directory == cwd.path)
       #expect(workspace.snapshot?.sessions.isEmpty == true)
+
+      window.updateWorkspace(
+        WorkspaceSnapshot(
+          projects: snapshot.projects, profiles: [], sessions: [], runningCount: 0,
+          preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil))
+      let empty = try #require(window.profilePicker(for: project.id, cwd: nil))
+      empty.onEdit()
+      #expect(destination == .profiles(nil))
 
       for (projects, profiles) in [
         (snapshot.projects, snapshot.profiles.filter { $0.id != preset.id }),
@@ -962,16 +971,16 @@ extension PTYSessionTests {
       #expect(view.acceptsAutomaticDetails)
       view.sendInput = send
       var offers: [String] = []
-      view.whenSafeToPresentDetails { offers.append("interrupted") }
+      view.whenSafeToPresent { offers.append("interrupted") }
       view.noteInteraction()
-      view.whenSafeToPresentDetails { offers.append("typing") }
+      view.whenSafeToPresent { offers.append("typing") }
       view.setMarkedText(
         "zhong", selectedRange: .init(location: 5, length: 0), replacementRange: .init())
       view.noteInteraction(submitted: true)
-      view.whenSafeToPresentDetails { offers.append("composing") }
+      view.whenSafeToPresent { offers.append("composing") }
       #expect(view.hasMarkedText())
       view.unmarkText()
-      view.whenSafeToPresentDetails { offers.append("idle") }
+      view.whenSafeToPresent { offers.append("idle") }
       try await until { offers.contains("idle") }
       #expect(offers == ["idle"])
       view.selectAll(nil)
@@ -983,7 +992,7 @@ extension PTYSessionTests {
       #expect(text?.contains(project.name) == true)
       #expect(!ready)
       view.noteInteraction(submitted: true)
-      view.whenSafeToPresentDetails { offers.append("selected") }
+      view.whenSafeToPresent { offers.append("selected") }
       view.enqueueInput {}
       try await until { !view.hasPendingInput }
       #expect(offers == ["idle"])
@@ -1022,7 +1031,7 @@ extension PTYSessionTests {
             _ = try await createPair(workspace, project: id, preset: profile.id, cwd: second)
           }
           try await until { workspace.snapshot?.sessions.filter { $0.coreID != nil }.count == 2 }
-          view.setFontSize(TerminalFontSize(points))
+          view.setFontSize(TerminalFont(points))
           view.updateSurface(surface, attached: true, showing: false)
           let match = await onUtility {
             let grid = surface.grid(TerminalFonts(scale: 1, size: .init(points)).metrics)
@@ -1089,7 +1098,7 @@ extension PTYSessionTests {
       @MainActor func waitForGrids(_ points: Int, surface: TerminalSurfaceSize) async throws {
         try await until { view.fontSize.points == points }
         let measured = await onUtility {
-          let metrics = TerminalFonts(scale: surface.scale, size: TerminalFontSize(points)).metrics
+          let metrics = TerminalFonts(scale: surface.scale, size: TerminalFont(points)).metrics
           let grid = surface.grid(metrics)
           let limit = ContinuousClock.now + .seconds(4)
           repeat {
@@ -1119,7 +1128,7 @@ extension PTYSessionTests {
       try zoom(24, "=")
       try zoom(24, "+", shift: true)
       try zoom(24, "+")
-      #expect(main.terminalFontSize.points == 17)
+      #expect(main.terminalFont.points == 17)
       #expect(main.validateMenuItem(reset))
       try await waitForGrids(17, surface: surface)
       main.selectSession(two)

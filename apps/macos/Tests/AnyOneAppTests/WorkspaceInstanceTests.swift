@@ -37,12 +37,15 @@ struct WorkspaceInstanceTests {
     let preferences = SidebarPreferences.load(for: instance)
     #expect(preferences.width == SidebarPreferences().width)
     #expect(preferences.collapsed.isEmpty)
-    #expect(preferences.companionMotion)
+    #expect(preferences.showsCompanion && preferences.companionMotion)
+    #expect(!preferences.reminders.breaks && !preferences.reminders.recap)
+    SidebarPreferences.save(reminders: .init(breaks: true, recap: true), for: instance)
+    #expect(SidebarPreferences.load(for: instance).reminders == CompanionReminders())
     #expect(preferences.subcalls == .init(autoOpen: false, alerts: false))
     SidebarPreferences.save(subcalls: .init(autoOpen: true, alerts: true), for: instance)
     #expect(SidebarPreferences.load(for: instance).subcalls == SubcallPreferences())
-    TerminalFontSize(18).save(for: instance)
-    #expect(TerminalFontSize.load(for: instance) == .standard)
+    TerminalFont(18).save(for: instance)
+    #expect(TerminalFont.load(for: instance) == .standard)
     #expect(WorkspaceNotifications(instance: instance) { _ in } == nil)
   }
 

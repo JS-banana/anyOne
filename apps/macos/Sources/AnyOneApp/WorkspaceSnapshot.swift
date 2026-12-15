@@ -162,6 +162,9 @@ struct WorkspaceSnapshot: Equatable, Sendable {
   var daemonGeneration: UInt64 = 0
   var daemonAliveSessionsValid = false
   var quotas: [Quota] = []
+  var completedToday: UInt32 = 0
+  var completedYesterday: UInt32 = 0
+  var companionEvent: CompanionEvent?
   var system = SystemMetrics()
   var hasArchivedSessions = false
   var historyRevision: UInt64 = 0
@@ -236,6 +239,9 @@ extension WorkspaceSnapshot {
           ? nil : Date(timeIntervalSince1970: Double($0.resets_at_ms) / 1000),
         observedAt: Date(timeIntervalSince1970: Double($0.observed_at_ms) / 1000))
     }
+    completedToday = snapshot.companion.today
+    completedYesterday = snapshot.companion.yesterday
+    companionEvent = CompanionEvent(snapshot.companion, quotas: quotas)
     system = SystemMetrics(
       cpuPercent: snapshot.system_cpu_percent >= 0 ? snapshot.system_cpu_percent : nil,
       cpuHistory: Array(

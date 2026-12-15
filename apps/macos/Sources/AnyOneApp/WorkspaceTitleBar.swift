@@ -49,6 +49,9 @@ struct WorkspaceTitleBar: View {
   var instance: WorkspaceInstance = .standard
   var content = WorkspaceTitleBarContent()
   var showSystemMetrics = false
+  var notice: CompanionNotice?
+  var companionX: CGFloat = 150
+  var openNotice: () -> Void = {}
   var openPath: () -> Void = {}
   var registerPath: (NSView) -> Void = { _ in }
   var openQuotas: () -> Void = {}
@@ -64,13 +67,20 @@ struct WorkspaceTitleBar: View {
         if let marker = instance.marker {
           Text(marker)
             .font(.system(size: 11, weight: .bold).monospacedDigit())
-            .foregroundStyle(Color(red: 1, green: 0.79, blue: 0.41))
+            .foregroundStyle(Theme.testMarker.color)
             .lineLimit(1)
             .frame(width: Layout.markerWidth, height: 23)
             .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
             .padding(.leading, Layout.controls)
         }
-        if let name = content.project {
+        if let notice {
+          CompanionBubble(
+            notice: notice, tip: min(slots.pathWidth - 20, companionX - slots.leading),
+            open: openNotice
+          )
+          .frame(maxWidth: slots.pathWidth, alignment: .leading)
+          .padding(.leading, slots.leading)
+        } else if let name = content.project {
           path(name, width: slots.pathWidth)
             .padding(.leading, slots.leading)
         }

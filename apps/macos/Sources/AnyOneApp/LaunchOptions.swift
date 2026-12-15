@@ -19,8 +19,9 @@ struct LaunchOptions {
   static let usage = #"""
     用法：
       anyOne [--startup-report <path>]
-      anyOne --snapshot-ui --out <png> [--size <width>x<height>]
-      anyOne --render-fixture <bytes> --cols <n> --rows <n> --out <png> [--scale <n>] [--font-size <pt>]
+      anyOne --snapshot-ui --out <png> [--size <width>x<height>] [--appearance <模式>]
+      anyOne --render-fixture <bytes> --cols <n> --rows <n> --out <png> [--scale <n>] [--font-size <pt>] [--appearance <模式>]
+      模式可选 dark、light、dark-contrast、light-contrast
       anyOne --run [--cwd <绝对路径>] <绝对程序路径> [参数…]
       anyOne --sessions
       anyOne --attach <uuid>
@@ -28,6 +29,13 @@ struct LaunchOptions {
     """#
 
   let mode: Mode
+
+  private static func appearance(_ raw: String) throws(InvalidArguments) -> SnapshotAppearance {
+    guard let mode = SnapshotAppearance(rawValue: raw) else {
+      throw InvalidArguments(reason: "--appearance 需要 dark、light、dark-contrast 或 light-contrast")
+    }
+    return mode
+  }
 
   init(_ args: [String]) throws(InvalidArguments) {
     switch args.first {
@@ -39,20 +47,29 @@ struct LaunchOptions {
       }
       mode = .report(URL(filePath: args[1], directoryHint: .notDirectory))
     case "--snapshot-ui":
-      guard args.count == 3 || args.count == 5, args[1] == "--out", !args[2].isEmpty else {
-        throw InvalidArguments(reason: "--snapshot-ui 需要 --out <png>，可附加 --size")
+      guard [3, 5, 7].contains(args.count), args[1] == "--out", !args[2].isEmpty else {
+        throw InvalidArguments(reason: "--snapshot-ui 需要 --out <png>，可附加 --size 和 --appearance")
       }
-      var size = NSSize(width: 1440, height: 900)
-      if args.count == 5 {
-        let parts = args[4].split(separator: "x", omittingEmptySubsequences: false)
-        guard args[3] == "--size", parts.count == 2,
-          let width = Int(parts[0]), let height = Int(parts[1]),
-          (1...4096).contains(width), (1...4096).contains(height)
-        else { throw InvalidArguments(reason: "--size 需要 1 至 4096 的宽和高，格式为 widthxheight") }
-        size = NSSize(width: width, height: height)
+      var size: NSSize?
+      var appearance: SnapshotAppearance?
+      for index in stride(from: 3, to: args.count, by: 2) {
+        let raw = args[index + 1]
+        switch args[index] {
+        case "--size" where size == nil:
+          let parts = raw.split(separator: "x", omittingEmptySubsequences: false)
+          guard parts.count == 2, let width = Int(parts[0]), let height = Int(parts[1]),
+            (1...4096).contains(width), (1...4096).contains(height)
+          else { throw InvalidArguments(reason: "--size 需要 1 至 4096 的宽和高，格式为 widthxheight") }
+          size = NSSize(width: width, height: height)
+        case "--appearance" where appearance == nil:
+          appearance = try Self.appearance(raw)
+        default: throw InvalidArguments(reason: "无效或重复的界面截图选项")
+        }
       }
       mode = .snapshot(
-        UISnapshot(output: URL(filePath: args[2], directoryHint: .notDirectory), size: size))
+        UISnapshot(
+          output: URL(filePath: args[2], directoryHint: .notDirectory),
+          size: size ?? NSSize(width: 1440, height: 900), appearance: appearance ?? .dark))
     case "--run":
       var argv = args.dropFirst()
       var cwd: String?
@@ -82,27 +99,30 @@ struct LaunchOptions {
       }
       mode = .attach(uuid.uuidString.lowercased())
     case "--render-fixture":
-      guard [8, 10, 12].contains(args.count), !args[1].isEmpty, !args[7].isEmpty,
+      guard [8, 10, 12, 14].contains(args.count), !args[1].isEmpty, !args[7].isEmpty,
         args[2] == "--cols", let cols = UInt16(args[3]), cols > 0,
         args[4] == "--rows", let rows = UInt16(args[5]), rows > 0, args[6] == "--out"
       else {
         throw InvalidArguments(reason: "--render-fixture 需要输入路径、正数 --cols 和 --rows，以及 --out <png>")
       }
       var scale: Double?
-      var fontSize: TerminalFontSize?
+      var fontSize: TerminalFont?
+      var appearance: SnapshotAppearance?
       for index in stride(from: 8, to: args.count, by: 2) {
         let raw = args[index + 1]
         switch args[index] {
+        case "--appearance" where appearance == nil:
+          appearance = try Self.appearance(raw)
         case "--scale" where scale == nil:
           guard let value = Double(raw), (1...4).contains(value) else {
             throw InvalidArguments(reason: "--scale 必须是 1 至 4 的数值")
           }
           scale = value
         case "--font-size" where fontSize == nil:
-          guard let value = Int(raw), TerminalFontSize.range.contains(value) else {
+          guard let value = Int(raw), TerminalFont.range.contains(value) else {
             throw InvalidArguments(reason: "--font-size 必须是 9 至 32 的整数")
           }
-          fontSize = TerminalFontSize(value)
+          fontSize = TerminalFont(value)
         default:
           throw InvalidArguments(reason: "无效或重复的渲染选项")
         }
@@ -112,7 +132,7 @@ struct LaunchOptions {
           source: URL(filePath: args[1], directoryHint: .notDirectory),
           output: URL(filePath: args[7], directoryHint: .notDirectory),
           grid: TerminalGrid(cols: cols, rows: rows), scale: scale ?? 2,
-          fontSize: fontSize ?? .standard))
+          fontSize: fontSize ?? .standard, style: (appearance ?? .dark).terminal))
     case let argument?:
       throw InvalidArguments(reason: "无法识别的参数：\(argument)")
     }

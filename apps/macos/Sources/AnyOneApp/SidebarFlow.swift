@@ -142,6 +142,9 @@ private struct FlowOverlay: NSViewRepresentable {
 @MainActor
 final class SidebarFlowView: NSView {
   static let period: CFTimeInterval = 1.8
+  static let hintDuration: CFTimeInterval = 1.05
+  static let ambientRate = CAFrameRateRange(minimum: 12, maximum: 30, preferred: 24)
+  private(set) var destination: CGPoint?
   private var running: [CGFloat] = []
   private let pulse = CALayer()
   private var lastWidth: CGFloat = 0
@@ -160,13 +163,78 @@ final class SidebarFlowView: NSView {
 
   override func layout() {
     super.layout()
-    if lastWidth != bounds.width { redraw() }
+    if destination == nil && lastWidth != bounds.width { redraw() }
   }
 
   func update(running: [CGFloat]) {
     guard running != self.running else { return }
     self.running = running
     redraw()
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    if destination == nil {
+      effectiveAppearance.performAsCurrentDrawingAppearance { redraw() }
+    }
+  }
+
+  // One pass along a connector or the empty margin beside the terminal.
+  // This view never changes the underlying track or receives events.
+  func point(along path: CGPath, color: NSColor, preview: Bool) {
+    CATransaction.begin()
+    defer { CATransaction.commit() }
+    CATransaction.setDisableActions(true)
+    destination = path.currentPoint
+    pulse.frame = bounds
+    let ink = CAShapeLayer()
+    ink.path = path
+    ink.strokeColor = color.cgColor
+    ink.fillColor = nil
+    ink.lineCap = .round
+    ink.lineWidth = 2.5
+    let extent = max(1, path.boundingBox.height)
+    ink.strokeStart = max(0, 1 - 24 / extent)
+    let head = CAShapeLayer()
+    head.bounds = CGRect(x: 0, y: 0, width: 6, height: 6)
+    head.path = CGPath(ellipseIn: head.bounds, transform: nil)
+    head.position = path.currentPoint
+    head.fillColor = color.cgColor
+    head.strokeColor = NSColor.textBackgroundColor.cgColor
+    head.lineWidth = 0.8
+    for part in [ink, head] {
+      part.contentsScale = window?.backingScaleFactor ?? 2
+      part.shadowOffset = .zero
+      part.shadowOpacity = 0.8
+      part.shadowRadius = 3
+      part.shadowColor = color.cgColor
+      pulse.addSublayer(part)
+    }
+    guard !preview else { return }
+    let motion = CAKeyframeAnimation(keyPath: "position")
+    motion.path = path
+    motion.calculationMode = .paced
+    let start = CAKeyframeAnimation(keyPath: "strokeStart")
+    start.values = [0, 0, ink.strokeStart]
+    start.keyTimes = [0, NSNumber(value: min(0.8, 1 - Double(ink.strokeStart))), 1]
+    let end = CABasicAnimation(keyPath: "strokeEnd")
+    end.fromValue = 0
+    end.toValue = 1
+    for (layer, animation) in [(head, motion), (ink, start), (ink, end)]
+      as [(CALayer, CAPropertyAnimation)]
+    {
+      animation.duration = Self.hintDuration * 0.69
+      animation.preferredFrameRateRange = Self.ambientRate
+      animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+      layer.add(animation, forKey: animation.keyPath)
+    }
+    let fade = CAKeyframeAnimation(keyPath: "opacity")
+    fade.values = [0, 1, 1, 0]
+    fade.keyTimes = [0, 0.11, 0.79, 1]
+    fade.duration = Self.hintDuration
+    fade.preferredFrameRateRange = Self.ambientRate
+    pulse.opacity = 0
+    pulse.add(fade, forKey: "hint")
   }
 
   private func redraw() {
@@ -194,9 +262,8 @@ final class SidebarFlowView: NSView {
       ink.path = path
       ink.fillColor = nil
       ink.strokeColor =
-        NSColor(
-          srgbRed: length == 1 ? 0.91 : 0.39, green: 1, blue: 0.98, alpha: alpha
-        ).cgColor
+        (length == 1 ? Theme.tip : Theme.trail).native
+        .withAlphaComponent(alpha).cgColor
       ink.lineWidth = width
       ink.lineCap = .round
       ink.lineDashPattern = [NSNumber(value: length), NSNumber(value: pitch - length)]
@@ -206,6 +273,7 @@ final class SidebarFlowView: NSView {
       travel.fromValue = length + 3
       travel.toValue = length + 3 - pitch
       travel.duration = Self.period
+      travel.preferredFrameRateRange = Self.ambientRate
       travel.repeatCount = .infinity
       travel.beginTime = ink.convertTime(start, from: nil)
       travel.timingFunction = CAMediaTimingFunction(name: .linear)

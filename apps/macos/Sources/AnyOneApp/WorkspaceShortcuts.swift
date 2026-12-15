@@ -3,7 +3,7 @@ import AppKit
 struct WorkspaceShortcut {
   enum Action: Equatable {
     case newSession, newTerminal, choosePreset
-    case fontSize(TerminalFontSize.Change)
+    case fontSize(TerminalFont.Change)
     case activity
     case select(Int)
     case cycle(Int)
@@ -72,11 +72,18 @@ class WorkspaceWindow: NSWindow {
   var handleLogEscape: (() -> Bool)?
   var dismissGuide: (() -> Void)?
   private(set) var lastTerminalInput = -Double.infinity
+  var onWorkspaceInteraction: (() -> Void)?
+  func noteWorkspaceInteraction() {
+    lastTerminalInput = CACurrentMediaTime()
+    onWorkspaceInteraction?()
+  }
   var handlePopoverKey: ((NSEvent) -> Bool)?
 
   override func sendEvent(_ event: NSEvent) {
-    if event.type == .keyDown, firstResponder is TerminalView {
-      lastTerminalInput = CACurrentMediaTime()
+    if event.type == .scrollWheel || event.type == .leftMouseDragged
+      || (event.type == .keyDown && firstResponder is TerminalView)
+    {
+      noteWorkspaceInteraction()
     }
     switch event.type {
     case .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel: dismissGuide?()
@@ -123,14 +130,8 @@ extension MainWindow: NSMenuItemValidation {
     let quotas = NSMenuItem(title: "订阅额度…", action: #selector(toggleQuotas), keyEquivalent: "")
     quotas.target = self
     display.submenu?.addItem(quotas)
-    let metrics = NSMenuItem(
-      title: "显示系统 CPU 与内存", action: #selector(toggleSystemMetrics), keyEquivalent: "")
-    metrics.target = self
-    display.submenu?.addItem(metrics)
     return [menuItem(sessions), menuItem(projects), display, menuItem(help)]
   }
-
-  @objc private func toggleSystemMetrics() { setSystemMetrics(!showsSystemMetrics) }
 
   private func menuItem(_ menu: NSMenu) -> NSMenuItem {
     let item = NSMenuItem()
@@ -166,9 +167,6 @@ extension MainWindow: NSMenuItemValidation {
     switch menuItem.action {
     case #selector(toggleQuotas):
       return window.attachedSheet == nil && window.isKeyWindow
-    case #selector(toggleSystemMetrics):
-      menuItem.state = showsSystemMetrics ? .on : .off
-      return window.attachedSheet == nil && window.isKeyWindow
     case #selector(runShortcut(_:)):
       guard let action = menuItem.representedObject as? WorkspaceShortcut.Action else {
         return false
@@ -187,7 +185,7 @@ extension MainWindow: NSMenuItemValidation {
         menuItem.title = currentProject.map { "在「\($0.name)」新建终端" } ?? "选择目录并新建终端…"
       }
       if case .fontSize(.reset) = action {
-        menuItem.title = "恢复默认字号（\(TerminalFontSize.standard.points) 磅）"
+        menuItem.title = "恢复默认字号（\(TerminalFont.standard.points) 磅）"
       }
       return canPerform(action)
     default:
@@ -219,7 +217,7 @@ extension MainWindow: NSMenuItemValidation {
     else { return false }
     switch action {
     case .fontSize(let change):
-      return terminal != nil && terminalFontSize.applying(change) != terminalFontSize
+      return terminal != nil && terminalFont.applying(change) != terminalFont
     case .newSession: return currentProject != nil && defaultProfile != nil
     case .newTerminal: return snapshotValue != nil
     case .choosePreset: return currentProject != nil

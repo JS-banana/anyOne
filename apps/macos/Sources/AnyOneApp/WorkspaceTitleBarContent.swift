@@ -27,8 +27,13 @@ struct WorkspaceTitleBarContent: Equatable {
     let observedAt: Date
     let resetsAt: Date?
     let expiresAt: Date?
+    let display: QuotaPreferences
 
-    init(window: QuotaWindow, quota: WorkspaceSnapshot.Quota, now: Date) {
+    init(
+      window: QuotaWindow, quota: WorkspaceSnapshot.Quota, now: Date,
+      display: QuotaPreferences = .init()
+    ) {
+      self.display = display
       self.window = window
       observedAt = quota.observedAt
       // A window with no reset time is a dated observation, never a predicted reset.
@@ -42,14 +47,14 @@ struct WorkspaceTitleBarContent: Equatable {
 
     static func limits(
       in quotas: [WorkspaceSnapshot.Quota], agent: String, account: UInt32,
-      partner: Bool = false, now: Date
+      partner: Bool = false, now: Date, display: QuotaPreferences = .init()
     ) -> [Quota] {
       guard account != 0 else { return [] }
       return QuotaWindow.allCases.compactMap { window in
         let key = partner ? "3p-" + window.rawValue : window.rawValue
         return quotas.first {
           $0.agentKind == agent && $0.accountID == account && $0.window == key
-        }.map { Quota(window: window, quota: $0, now: now) }
+        }.map { Quota(window: window, quota: $0, now: now, display: display) }
       }
     }
 
@@ -60,6 +65,8 @@ struct WorkspaceTitleBarContent: Equatable {
     var remaining: Double? { percent.map { 100 - $0 } }
 
     var remainingText: String { Self.format(remaining) }
+    var displayPercent: Double? { display.value == .remaining ? remaining : percent }
+    var displayText: String { Self.format(displayPercent) }
 
     private static func format(_ value: Double?) -> String {
       guard let percent = value else { return "暂无数据" }
@@ -70,13 +77,15 @@ struct WorkspaceTitleBarContent: Equatable {
     }
 
     var severity: Severity {
-      guard let percent else { return .normal }
-      if percent >= 90 { return .red }
-      return percent >= 70 ? .amber : .normal
+      guard display.colorsLowBalance, let remaining,
+        remaining <= Double(display.threshold)
+      else { return .normal }
+      return remaining <= 10 ? .red : .amber
     }
 
     var accessibilityLabel: String {
-      remaining == nil ? "\(window.spoken)暂无数据" : "\(window.spoken)剩余 \(remainingText)"
+      displayPercent == nil
+        ? "\(window.spoken)暂无数据" : "\(window.spoken)\(display.value.rawValue) \(displayText)"
     }
   }
 
@@ -94,6 +103,7 @@ struct WorkspaceTitleBarContent: Equatable {
     }
   }
 
+  let display: QuotaPreferences
   let project: String?
   let branch: String?
   let title: String?
@@ -107,8 +117,10 @@ struct WorkspaceTitleBarContent: Equatable {
 
   init(
     project: WorkspaceSnapshot.Project? = nil, session: WorkspaceSnapshot.Session? = nil,
-    quotas: [WorkspaceSnapshot.Quota] = [], now: Date = .distantPast
+    quotas: [WorkspaceSnapshot.Quota] = [], now: Date = .distantPast,
+    display: QuotaPreferences = .init()
   ) {
+    self.display = display
     self.project = project?.name
     if let git = project?.git, git.state == AnyoneGitReady.rawValue,
       let name = git.branch, !name.isEmpty
@@ -124,7 +136,7 @@ struct WorkspaceTitleBarContent: Equatable {
     // A temporary foreground identity does not give a shell its own account.
     if let session, session.agentKind != "shell" {
       model = session.modelSummary
-      usage = session.usage
+      usage = display.showsUsage ? session.usage : nil
       let agent = session.agentKind
       let modelID = session.activeModel?.lowercased() ?? ""
       let partner = agent == "agy" && modelID.hasPrefix("3p-")
@@ -134,20 +146,25 @@ struct WorkspaceTitleBarContent: Equatable {
         pools = []
         return
       }
-      let limits = Quota.limits(
-        in: quotas, agent: agent, account: session.usage.quotaAccountID, partner: partner, now: now
-      ).filter { $0.percent != nil }
+      let limits = display.selectedLimits(
+        Quota.limits(
+          in: quotas, agent: agent, account: session.usage.quotaAccountID, partner: partner,
+          now: now,
+          display: display))
       pools = limits.isEmpty ? [] : [Pool(agent: agent, partner: partner, limits: limits)]
     } else {
       model = nil
       usage = nil
-      pools = Self.summary(quotas, now: now)
+      pools = Self.summary(quotas, now: now, display: display)
     }
   }
 
-  private static func summary(_ quotas: [WorkspaceSnapshot.Quota], now: Date) -> [Pool] {
+  private static func summary(
+    _ quotas: [WorkspaceSnapshot.Quota], now: Date, display: QuotaPreferences
+  ) -> [Pool] {
     guard !quotas.isEmpty else { return [] }
-    let accounts = WorkspaceQuotaContent(session: nil, quotas: quotas, now: now).accounts
+    let accounts = WorkspaceQuotaContent(session: nil, quotas: quotas, now: now, display: display)
+      .accounts
     return WorkspaceQuotaContent.providers.compactMap { agent in
       let provider = accounts.filter { $0.agent == agent }
       let primary = provider.flatMap(\.primary)

@@ -22,6 +22,41 @@ fn screen() -> Terminal {
 }
 
 #[test]
+fn theme_changes_order_with_new_terminals_and_keep_program_color_overrides() {
+    let rt = Runtime::new(Box::new(|_, _| {}), None).unwrap();
+    let id = rt.replay(b"", SIZE).unwrap();
+    let screen = rt.screen(id).unwrap();
+    screen.lock().unwrap().write(b"kept\x1b]11;#102030\x07");
+    let mut colors = AnyoneTerminalTheme {
+        foreground: 0x242734,
+        background: 0xfcfcfe,
+        cursor: 0x1d212e,
+        ..AnyoneTerminalTheme::default()
+    };
+    colors.ansi[1] = 0xb52542;
+    rt.set_theme(colors).unwrap();
+    // A new replay waits for commands enqueued before it, including the change.
+    let new = rt.replay(b"", SIZE).unwrap();
+    let query = |id| {
+        let session = rt.screen(id).unwrap();
+        let mut term = session.lock().unwrap();
+        term.write(b"\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]12;?\x07\x1b]4;1;?\x07\x1b]4;196;?\x07");
+        term.drain().replies.concat()
+    };
+    assert!(
+        query(id).starts_with(b"\x1b]10;rgb:2424/2727/3434\x07\x1b]11;rgb:1010/2020/3030\x1b\\")
+    );
+    screen.lock().unwrap().write(b"\x1b]111\x07");
+    let expected = b"\x1b]10;rgb:2424/2727/3434\x07\x1b]11;rgb:fcfc/fcfc/fefe\x1b\\\x1b]12;rgb:1d1d/2121/2e2e\x07\x1b]4;1;rgb:b5b5/2525/4242\x07\x1b]4;196;rgb:ffff/0000/0000\x07";
+    assert_eq!(query(id), expected);
+    assert_eq!(query(new), expected);
+    assert_eq!(screen.lock().unwrap().cell(0, 0), Some('k'));
+    colors.ansi[15] = 0x1000000;
+    assert_eq!(rt.set_theme(colors), Err(Error::Invalid));
+    rt.shutdown().unwrap();
+}
+
+#[test]
 fn concurrent_close_leaves_the_published_glyphs_readable() {
     let rt = Runtime::new(Box::new(|_, _| {}), None).unwrap();
     let id = rt.replay(b"", SIZE).unwrap();

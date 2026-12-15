@@ -11,6 +11,10 @@ final class SidebarState {
   var subcallNow = Date()
   var canManage = false
   var companionMotion = true
+  var showsCompanion = true
+  var animateBridge = false
+  var noticePose: CompanionArtwork.Pose?
+  var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
   private var tracksVisible = false
   var daemonRestartRequested = false
   var focusRequest = 0
@@ -94,7 +98,7 @@ final class SidebarState {
     }
   }
 
-  func showsFlow(reduceMotion: Bool) -> Bool { tracksVisible && !reduceMotion }
+  func showsFlow(reduceMotion: Bool) -> Bool { tracksVisible && !reduceMotion && !lowPower }
 
   func stopTimeRefresh() {
     updateTimeRefresh(windowVisible: false, sidebarVisible: false, runningDrawer: false)
@@ -121,6 +125,7 @@ final class SidebarState {
 }
 
 struct WorkspaceSidebar: View {
+  static let headerHeight: CGFloat = 76
   let state: SidebarState
   var addProject: () -> Void = {}
   var dropProject: (URL) -> Void = { _ in }
@@ -132,6 +137,7 @@ struct WorkspaceSidebar: View {
   var archiveFinished: (WorkspaceSidebarContent.Group) -> Void = { _ in }
   var selectSession: (UUID) -> Void = { _ in }
   var jumpToActivity: () -> Void = {}
+  var visitBridge: (BridgePoint) -> Void = { _ in }
   var showCompanion: () -> Void = {}
   var setCompanionMotion: @MainActor @Sendable (Bool) -> Void = { _ in }
   var cancelGuide: () -> Void = {}
@@ -146,104 +152,87 @@ struct WorkspaceSidebar: View {
   @Environment(\.colorSchemeContrast) private var systemContrast
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var previewContrast: ColorSchemeContrast?
-  private var contrast: ColorSchemeContrast { previewContrast ?? systemContrast }
+  private var contrast: ColorSchemeContrast { previewContrast ?? Theme.contrast(systemContrast) }
   @FocusState private var focusedSession: UUID?
   @FocusState private var addProjectFocused: Bool
 
   private var header: some View {
     let activity = state.content.activity
     let empty = state.content.groups.isEmpty
-    let mood: CompanionMood =
+    let mood: CompanionArtwork.Pose =
       !activity.waiting.isEmpty
       ? .waiting
-      : !activity.completed.isEmpty ? .finished : !activity.working.isEmpty ? .working : .resting
-    let color = SidebarAppearance.color(mood.tint)
+      : !activity.completed.isEmpty
+        ? .finished
+        : !activity.working.isEmpty
+          ? .working
+          : !empty && state.content.bridge.isEmpty
+            && state.content.groups.contains(where: {
+              $0.sessions.contains { $0.status.hollow }
+            }) ? .sleeping : .idle
+    let color =
+      mood == .waiting
+      ? Theme.amber.color : mood == .finished ? Theme.success.color : Theme.highlight.color
     return VStack(spacing: 0) {
-      ZStack(alignment: .bottom) {
-        SidebarSignal(
-          working: !activity.working.isEmpty, waiting: !activity.waiting.isEmpty,
-          animate: state.showsFlow(reduceMotion: reduceMotion)
-        )
-        .frame(height: 21)
-        .accessibilityHidden(true)
-        .allowsHitTesting(false)
-
-        VStack(spacing: 0) {
-          HStack(spacing: 7) {
-            if !empty { badge(mood, size: 46) }
-            Text("项目")
-              .font(.system(size: 13, weight: .semibold))
-              .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 1)
-            if activity.next != nil {
-              Button(action: jumpToActivity) {
-                HStack(spacing: 4) {
-                  Circle().fill(color).frame(width: 5, height: 5)
-                  Text(activity.label)
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(color)
-                    .lineLimit(1)
-                }
-                .padding(.horizontal, 6)
-                .frame(height: 24)
-                .background(color.opacity(0.085), in: Capsule())
-                .contentShape(Rectangle())
-              }
-              .buttonStyle(SidebarRowStyle(radius: 10))
-              .help("前往活动会话（⇧⌘J），优先处理等待输入的会话")
-              .accessibilityLabel(activity.label)
-              .accessibilityHint("按会话顺序切换，优先显示等待输入的会话")
-            }
-            projectButton("plus", "添加项目", action: addProject)
-              .disabled(!state.canManage)
-              .focused($addProjectFocused)
-          }
-          .foregroundStyle(.secondary)
-          .padding(.leading, empty ? 15 : 9)
-          .padding(.trailing, 14)
-          .frame(height: empty ? 45 : 58)
-          if empty {
-            badge(mood, size: 94)
-              .padding(.top, 7)
-              .padding(.bottom, 2)
-          }
+      if state.showsCompanion {
+        ZStack(alignment: .top) {
+          badge(state.noticePose ?? mood)
+          SidebarSignal(
+            points: state.content.bridge, selected: state.content.selected,
+            animate: state.animateBridge && !reduceMotion, visit: visitBridge
+          )
+          .disabled(!state.canManage)
         }
-        .padding(.bottom, empty ? 4 : 8)
+        .frame(height: Self.headerHeight - 24)
       }
-      if empty {
-        Text("把项目文件夹拖到这里")
-          .font(.system(size: 12))
-          .foregroundStyle(.secondary)
-          .padding(.top, 8)
+      HStack(spacing: 6) {
+        if activity.next != nil {
+          Button(action: jumpToActivity) {
+            HStack(spacing: 4) {
+              Circle().fill(color).frame(width: 5, height: 5)
+              Text(activity.label)
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(color)
+                .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 21)
+            .background(color.opacity(0.105), in: Capsule())
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(SidebarRowStyle(radius: 10))
+          .help("前往活动会话（⇧⌘J），优先处理等待输入的会话")
+          .accessibilityLabel(activity.label)
+          .accessibilityHint("按会话顺序切换，优先显示等待输入的会话")
+        } else {
+          Text(empty ? "拖入文件夹添加项目" : "项目")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
+            .accessibilityAddTraits(.isHeader)
+        }
+        Spacer(minLength: 1)
+        projectButton("plus", "添加项目", action: addProject)
+          .disabled(!state.canManage)
+          .focused($addProjectFocused)
       }
+      .padding(.horizontal, 13)
+      .frame(height: state.showsCompanion ? 24 : 38)
     }
-    .padding(.bottom, 5)
-    .background(
-      RadialGradient(
-        colors: [color.opacity(0.09), .clear], center: empty ? .center : .leading,
-        startRadius: 0, endRadius: empty ? 125 : 104)
-    )
   }
 
-  private func badge(_ mood: CompanionMood, size: CGFloat) -> some View {
-    let empty = state.content.groups.isEmpty
-    let active = state.content.activity.next != nil
-    let title =
-      empty
-      ? "选择项目文件夹"
-      : state.content.selected != nil
-        ? "指向当前会话或输入位置"
-        : active ? "定位活动会话" : state.companionMotion && !reduceMotion ? "和伙伴打招呼" : "选择启动预设"
-    return Button(action: empty ? addProject : showCompanion) {
+  private func badge(_ mood: CompanionArtwork.Pose) -> some View {
+    let title = "查看此刻"
+    return Button(action: showCompanion) {
       CompanionBadge(mood: mood) { state.companion = $0 }
-        .frame(width: size, height: size)
+        .frame(width: 36, height: 36)
         .allowsHitTesting(false)
         .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .disabled(!state.canManage)
     .help(title)
-    .accessibilityLabel(title)
+    .accessibilityLabel("a 精灵，" + title)
+    .accessibilityValue(mood.rawValue)
     .contextMenu {
       Toggle("伙伴动效", isOn: Binding(get: { state.companionMotion }, set: setCompanionMotion))
     }
@@ -326,7 +315,7 @@ struct WorkspaceSidebar: View {
     .foregroundStyle(.secondary)
     .padding(.horizontal, 11)
     .frame(height: 38)
-    .background(.black.opacity(0.06))
+    .background(.primary.opacity(0.025))
   }
 
   private func footerButton(
@@ -358,7 +347,7 @@ struct WorkspaceSidebar: View {
             HStack(spacing: 7) {
               Text(group.name.prefix(1).uppercased())
                 .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(SidebarAppearance.color(0x182031))
+                .foregroundStyle(Theme.projectLetter)
                 .frame(width: 22, height: 22)
                 .background(accent, in: RoundedRectangle(cornerRadius: 6))
                 .accessibilityHidden(true)
@@ -371,12 +360,12 @@ struct WorkspaceSidebar: View {
               if group.git.isReady, let branch = group.git.branch {
                 Text(branch)
                   .font(.system(size: 11, weight: .medium, design: .monospaced))
-                  .foregroundStyle(Color(red: 0.88, green: 0.67, blue: 0.77))
+                  .foregroundStyle(Theme.branch.color)
                   .lineLimit(1)
                   .truncationMode(.middle)
                   .padding(.horizontal, 5)
                   .padding(.vertical, 2)
-                  .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+                  .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
                   .frame(minWidth: 36, maxWidth: 96, alignment: .leading)
                   .help(branch)
               }
@@ -481,7 +470,7 @@ struct WorkspaceSidebar: View {
       }
       if let warning = group.warning {
         Label("\(alerts.count) 个告警", systemImage: "exclamationmark.triangle.fill")
-          .foregroundStyle(SidebarAppearance.color(warning.rgb))
+          .foregroundStyle(warning.tone.color)
       }
       Spacer(minLength: 0)
     }
@@ -526,7 +515,7 @@ struct WorkspaceSidebar: View {
               .foregroundStyle(.secondary)
               .padding(.horizontal, 5)
               .padding(.vertical, 2)
-              .background(.white.opacity(0.07), in: Capsule())
+              .background(.primary.opacity(0.07), in: Capsule())
             }
             Text(WorkspacePresentation.localTime(row.lastActive))
               .monospacedDigit()
@@ -566,7 +555,7 @@ struct WorkspaceSidebar: View {
       .frame(height: SidebarAppearance.sessionHeight - 4)
       .background {
         if selected {
-          SidebarAppearance.row.fill(SidebarAppearance.color(0x324562).opacity(0.78))
+          SidebarAppearance.row.fill(Theme.rowSelection.color.opacity(0.78))
         }
       }
       .overlay {
@@ -621,7 +610,7 @@ struct WorkspaceSidebar: View {
 
   @ViewBuilder
   private func statusDot(_ status: WorkspaceSessionStatus) -> some View {
-    let color = status.running ? SidebarAppearance.highlight : SidebarAppearance.color(status.rgb)
+    let color = status.running ? SidebarAppearance.highlight : status.tone.color
     Circle()
       .fill(status.hollow ? .clear : color)
       .overlay(Circle().strokeBorder(color, lineWidth: 1))

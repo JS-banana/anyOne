@@ -102,17 +102,26 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     switch mode {
-    case .sessions, .fixture, .snapshot: return
-    case .run(let argv, let cwd): terminal = TerminalView(launch: .spawn(argv, cwd: cwd))
-    case .attach(let uuid): terminal = TerminalView(launch: .attach(uuid))
-    default: break
+    case .sessions, .fixture, .snapshot, .run, .attach: return
+    case .window, .report: makeWindow()
     }
+  }
+
+  private func makeWindow() {
     // Submit the first window as early as AppKit allows; do not await the core.
     let main = MainWindow(
       size: NSSize(width: 1080, height: 720), terminal: terminal, instance: instance)
     mainWindow = main
-    main.onTerminalFontSizeChanged = { [instance] in $0.save(for: instance) }
-    main.onOpenSettings = { [weak self] id in self?.presentProfileSettings(selecting: id) }
+    main.onTerminalFontChanged = { [weak self, instance] size in
+      size.save(for: instance)
+      if let state = self?.profileSettings?.state, state.fontSize != size { state.fontSize = size }
+    }
+    main.onCompanionMotionChanged = { [weak self] enabled in
+      if let state = self?.profileSettings?.state, state.motion != enabled {
+        state.motion = enabled
+      }
+    }
+    main.onOpenSettings = { [weak self] in self?.presentSettings($0) }
     main.window.contentMinSize = NSSize(width: 720, height: 440)
     main.window.animationBehavior = .none
     main.window.center()
@@ -123,6 +132,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         self.notificationSelection = id
         self.selectNotifiedSession()
       }
+      notifications?.companionVisible = { [weak main] in main?.hasVisibleCompanion == true }
       return
     }
     showWindow()
@@ -166,16 +176,29 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       }
       return
     case .run, .attach:
-      NSApp.activate(ignoringOtherApps: true)
       Task {
-        let size = await onUtility { [instance] in TerminalFontSize.load(for: instance) }
+        let (size, appearance) = await onUtility { [instance] in
+          (TerminalFont.load(for: instance), AppearancePreferences.load(for: instance))
+        }
         guard !terminating else { return }
+        NSApp.appearance = appearance.mode.native
+        switch mode {
+        case .run(let argv, let cwd): terminal = TerminalView(launch: .spawn(argv, cwd: cwd))
+        case .attach(let uuid): terminal = TerminalView(launch: .attach(uuid))
+        default: return
+        }
+        // Set defaults before attachment can trigger the first PTY query.
+        terminal?.setFontSize(size)
+        terminal?.setTerminalStyle(appearance.style(for: NSApp.effectiveAppearance))
+        makeWindow()
+        mainWindow?.setAppearance(appearance, persist: false)
         mainWindow?.configureStandaloneFont(size)
+        NSApp.activate(ignoringOtherApps: true)
         installMenu()
-      }
-      DispatchQueue.global(qos: .utility).async {
-        FileHandle.standardError.write(
-          Data("窗口已打开；如果没看到，按 ⌘Tab 切换到 anyOne\n".utf8))
+        await onUtility {
+          FileHandle.standardError.write(
+            Data("窗口已打开；如果没看到，按 ⌘Tab 切换到 anyOne\n".utf8))
+        }
       }
       return
     case .window:
@@ -196,13 +219,19 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   private func openWorkspace() async {
     do {
-      let workspace = try await WorkspaceRuntime.open(onNotification: { [weak self] notification in
-        if let self, !self.terminating { self.notifications?.deliver(notification) }
-      })
-      self.workspace = workspace
-      let (preferences, fontSize) = await onUtility { [instance] in
-        (SidebarPreferences.load(for: instance), TerminalFontSize.load(for: instance))
+      let (preferences, fontSize, appearance) = await onUtility { [instance] in
+        (
+          SidebarPreferences.load(for: instance), TerminalFont.load(for: instance),
+          AppearancePreferences.load(for: instance)
+        )
       }
+      mainWindow?.setAppearance(appearance, persist: false)
+      let workspace = try await WorkspaceRuntime.open(
+        terminalStyle: appearance.style(for: NSApp.effectiveAppearance),
+        onNotification: { [weak self] notification in
+          if let self, !self.terminating { self.notifications?.deliver(notification) }
+        })
+      self.workspace = workspace
       openingWorkspace = nil
       guard !terminating else { return }
       subcallPreferences = preferences.subcalls
@@ -422,12 +451,14 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  @objc private func showProfileSettings() { presentProfileSettings(selecting: nil) }
+  @objc private func showProfileSettings() { presentSettings(.lastPage) }
 
-  private func presentProfileSettings(selecting id: Int64?) {
+  private func presentSettings(_ destination: SettingsDestination) {
     guard !terminating, let workspace else { return }
     if profileSettings == nil {
-      let settings = ProfileSettingsWindow(instance: instance) {
+      let settings = ProfileSettingsWindow(
+        instance: instance, page: destination == .lastPage ? .general : .profiles
+      ) {
         [weak workspace] command, completion in
         guard let workspace else {
           completion?(.failure(.stopped))
@@ -435,6 +466,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         workspace.submit(command, completion: completion)
       }
+      if let mainWindow { settings.state.connect(to: mainWindow) }
       settings.subcallPreferences = subcallPreferences
       settings.onSubcallsChanged = { [weak self] value in
         guard let self, !self.terminating, let workspace = self.workspace else { return }
@@ -449,8 +481,11 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       if let snapshot = workspace.snapshot { settings.receive(snapshot.profiles) }
       profileSettings = settings
     }
-    if let id, workspace.snapshot?.profiles.contains(where: { $0.id == id }) == true {
-      profileSettings?.select(id)
+    if case .profiles(let id) = destination {
+      profileSettings?.state.page = .profiles
+      if let id, workspace.snapshot?.profiles.contains(where: { $0.id == id }) == true {
+        profileSettings?.select(id)
+      }
     }
     profileSettings?.show()
   }

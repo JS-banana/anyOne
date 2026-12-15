@@ -3,8 +3,8 @@ use super::{Driver, kqueue::Queue};
 use crate::{
     ffi::{ANYONE_MOUSE_MOTION, AnyoneMouseEvent, AnyoneOptionAsAlt},
     vt::{
-        AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, Atlas, Notification, ProgramStatus,
-        SelectionError, Terminal,
+        AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, AnyoneTerminalTheme, Atlas,
+        Notification, ProgramStatus, SelectionError, Terminal,
         input::{KEY_RESERVATION, KeyEvent, PASTE_FRAMING},
         pointer::{MOUSE_RESERVATION, MouseMode, Scroll},
     },
@@ -251,6 +251,7 @@ pub(super) enum Command {
     Input(u64, Input),
     Pointer(u64, Pointer, usize),
     SelectionBarrier(mpsc::SyncSender<()>),
+    Theme(AnyoneTerminalTheme),
     Resize(u64, Size),
     Visible(u64, bool),
     Close(u64),
@@ -670,6 +671,22 @@ impl Runtime {
             if reserve != 0 {
                 access.pending = access.pending.saturating_add(reserve);
                 inbox.commands.push_back(cmd);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn set_theme(&self, theme: AnyoneTerminalTheme) -> Result<(), Error> {
+        if !theme.valid() {
+            return Err(Error::Invalid);
+        }
+        self.submit(|inbox| {
+            // Only coalesce adjacent changes. A queued spawn or replay must
+            // already see the defaults in effect when it was requested.
+            if let Some(Command::Theme(pending)) = inbox.commands.back_mut() {
+                *pending = theme;
+            } else {
+                inbox.commands.push_back(Command::Theme(theme));
             }
             Ok(())
         })

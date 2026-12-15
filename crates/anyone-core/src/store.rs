@@ -1,6 +1,7 @@
 //! SQLite persistence. Open and use the store on the state thread, not on the
 //! main or PTY I/O thread. The caller owns the in-memory model and schedules writes.
 
+pub(crate) mod companion;
 pub(crate) mod quotas;
 mod transcripts;
 use crate::agents::usage::Tokens;

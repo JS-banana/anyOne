@@ -392,6 +392,36 @@ pub struct AnyoneSubcallSnapshot {
     pub automatic_log: AnyoneSubcallStream,
 }
 
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnyoneCompanionKind {
+    #[default]
+    AnyoneCompanionNone = 0,
+    AnyoneCompanionWaiting = 1,
+    AnyoneCompanionFinished = 2,
+    AnyoneCompanionStalled = 3,
+    AnyoneCompanionLowQuota = 4,
+    AnyoneCompanionBreak = 5,
+    AnyoneCompanionRecap = 6,
+}
+
+/// Counts are durable. A hint is an edge, consumed with this snapshot only.
+/// No terminal text, titles, paths, or account names cross this boundary.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct AnyoneCompanionSnapshot {
+    pub today: u32,
+    pub yesterday: u32,
+    pub kind: AnyoneCompanionKind,
+    /// Local calendar day of the recap offer. Echo only after presentation.
+    pub recap_day: u32,
+    pub session: AnyoneUuid,
+    pub elapsed_seconds: u64,
+    pub subcall_id: u64,
+    /// Valid only for AnyoneCompanionLowQuota, relative to the enclosing snapshot.
+    pub quota_index: usize,
+}
+
 /// Arrays and UTF-8 slices (NULL = absent; non-NULL with length zero = empty)
 /// are owned by the core and only valid until the callback returns.
 #[repr(C)]
@@ -433,6 +463,7 @@ pub struct AnyoneWorkspaceSnapshot {
     pub has_archived_sessions: bool,
     /// Changes when sessions enter or leave history.
     pub history_revision: u64,
+    pub companion: AnyoneCompanionSnapshot,
 }
 
 #[repr(C)]
@@ -1138,6 +1169,49 @@ pub unsafe extern "C" fn anyone_workspace_set_system_metrics(
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle and request output for this call.
     unsafe { workspace::submit(ws, request, |ws| ws.set_system_metrics(enabled)) }
+}
+
+/// Enable or drop the companion observer. A remaining-percent threshold of
+/// zero disables quota reminders. No extra worker or polling is involved.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_set_companion(
+    ws: *const AnyoneWorkspace,
+    enabled: bool,
+    threshold: u8,
+    breaks: bool,
+    recap: bool,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            if threshold > 100 {
+                return Err(state::Error::Invalid);
+            }
+            ws.set_companion(enabled.then_some(state::CompanionSettings {
+                threshold,
+                breaks,
+                recap,
+            }))
+        })
+    }
+}
+
+/// Acknowledge a visible recap. Stale or repeated confirmations are ignored.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_companion_recap_shown(
+    ws: *const AnyoneWorkspace,
+    day: u32,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.companion_recap_shown(day)) }
 }
 
 /// Queues following a log stream (AnyoneSubcallStream value). Replaces any

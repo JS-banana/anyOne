@@ -1033,14 +1033,15 @@ impl State {
     }
 
     fn notify_subcall_alerts(&mut self) {
-        let enabled =
-            self.subcalls.alerts_since.is_some() && !self.app_active && self.inventory.known;
+        let background = self.subcalls.alerts_since.is_some() && !self.app_active;
+        let foreground = self.app_active && self.system.window_visible && self.companion.is_some();
         for call in &mut self.subcalls.calls {
             let reasons = call.announced.take(call.detected);
             if reasons.iter().all(Option::is_none) {
                 continue;
             }
-            if !enabled
+            if (!foreground && !background)
+                || !self.inventory.known
                 || !call.tracking.confirmed()
                 || !self.sessions.iter().any(|s| {
                     s.uuid == call.session
@@ -1051,6 +1052,15 @@ impl State {
                         && !s.ended()
                 })
             {
+                continue;
+            }
+            if foreground {
+                let [waiting, ..] = reasons;
+                if waiting.is_some()
+                    && let Some(observer) = &mut self.companion
+                {
+                    observer.stalled.get_or_insert((call.session, call.id));
+                }
                 continue;
             }
             for reason in reasons.into_iter().flatten() {

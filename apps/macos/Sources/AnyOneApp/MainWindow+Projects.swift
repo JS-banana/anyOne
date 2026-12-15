@@ -220,10 +220,10 @@ extension MainWindow {
     picker.onEdit = { [weak self, weak picker] in
       let selected = picker?.selected
       self?.closePicker()
-      self?.onOpenSettings?(
-        selected.flatMap { profile in
-          self?.snapshotValue?.profiles.contains(profile) == true ? profile.id : nil
-        })
+      let id = selected.flatMap { profile in
+        self?.snapshotValue?.profiles.contains(profile) == true ? profile.id : nil
+      }
+      self?.onOpenSettings?(.profiles(id))
     }
     return picker
   }

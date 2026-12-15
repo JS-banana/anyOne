@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 const INTERVAL: Duration = Duration::from_millis(250);
 
+#[cfg_attr(test, derive(Default))]
 #[derive(Clone, Debug)]
 pub struct WorkspaceSnapshot {
     pub projects: Vec<ProjectSnapshot>,
@@ -27,6 +28,7 @@ pub struct WorkspaceSnapshot {
     pub system_mem_total_bytes: u64,
     pub has_archived_sessions: bool,
     pub history_revision: u64,
+    pub companion: CompanionSnapshot,
 }
 
 #[derive(Clone, Debug)]
@@ -288,7 +290,7 @@ impl State {
                 .map(|s| s.row.project_id),
             Instant::now(),
         );
-        (self.events)(Event::Snapshot(&WorkspaceSnapshot {
+        let mut snapshot = WorkspaceSnapshot {
             projects: self
                 .projects
                 .iter()
@@ -318,7 +320,10 @@ impl State {
             system_mem_total_bytes: self.system.sample.mem_total_bytes,
             has_archived_sessions: self.has_archived_sessions,
             history_revision: self.history_revision,
-        }));
+            companion: CompanionSnapshot::default(),
+        };
+        snapshot.companion = self.companion_snapshot(&snapshot);
+        (self.events)(Event::Snapshot(&snapshot));
         self.push.last = Some(Instant::now());
     }
 }

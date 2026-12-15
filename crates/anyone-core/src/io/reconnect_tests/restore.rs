@@ -105,7 +105,9 @@ fn restore_waits_for_ground_and_times_out_a_synchronized_frame() {
     for partial in [b"\x1b[?20".as_slice(), b"\x1b]2;incomplete", b"\xe4\xb8"] {
         let mut s = Session::new(
             Some(uuid),
-            Arc::new(Mutex::new(Driver::terminal(SIZE).unwrap())),
+            Arc::new(Mutex::new(
+                Driver::terminal(SIZE, &Default::default()).unwrap(),
+            )),
             SIZE,
         );
         // A visible session has no competing compression deadline.
@@ -130,7 +132,9 @@ fn restore_waits_for_ground_and_times_out_a_synchronized_frame() {
     for end_early in [false, true] {
         let mut s = Session::new(
             Some(uuid),
-            Arc::new(Mutex::new(Driver::terminal(SIZE).unwrap())),
+            Arc::new(Mutex::new(
+                Driver::terminal(SIZE, &Default::default()).unwrap(),
+            )),
             SIZE,
         );
         let effects = s.feed(b"\x1b[?2026h\x1b[?25l");

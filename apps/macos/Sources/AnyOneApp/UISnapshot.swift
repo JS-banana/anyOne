@@ -6,6 +6,7 @@ struct UISnapshot: Sendable {
   static let scale: CGFloat = 2
   let output: URL
   let size: NSSize
+  var appearance: SnapshotAppearance = .dark
 
   private func output(withSuffix suffix: String) -> URL {
     output.deletingLastPathComponent().appendingPathComponent(
@@ -31,13 +32,21 @@ struct UISnapshot: Sendable {
   }
 
   @MainActor func render() async throws {
+    let original = NSApp.appearance
+    let originalContrast = Theme.previewContrast
+    NSApp.appearance = appearance.native
+    Theme.previewContrast = appearance.terminal.increasedContrast ? .increased : .standard
+    defer {
+      Theme.previewContrast = originalContrast
+      NSApp.appearance = original
+    }
     let (terminal, telemetryTerminal) = await onUtility {
       let image = try? TerminalFixture.image(
         Self.terminalBytes(heading: "Gemini 4 Neon (XHigh)"),
-        grid: TerminalGrid(cols: 132, rows: 48), scale: Self.scale)
+        grid: TerminalGrid(cols: 132, rows: 48), scale: Self.scale, style: appearance.terminal)
       let telemetryImage = try? TerminalFixture.image(
         Self.terminalBytes(heading: "anyOne"), grid: TerminalGrid(cols: 132, rows: 48),
-        scale: Self.scale)
+        scale: Self.scale, style: appearance.terminal)
       return (image, telemetryImage)
     }
     guard let terminal, let telemetryTerminal else { throw Failure.terminal }
@@ -118,7 +127,10 @@ struct UISnapshot: Sendable {
     guard let mainPNG = main.snapshotPNG(), let emptyPNG = welcome.snapshotPNG(),
       let recoveryPNG = recovery.snapshotPNG(), let drawerPNG = expanded.snapshotPNG(),
       let mixedPNG = mixed.snapshotPNG(),
-      let companionPNG = mixed.snapshotCompanionPNG()
+      let waiting = mixedExample.sessions.first(where: {
+        WorkspaceSessionStatus($0.displayedStatus).needsInput
+      }),
+      let companionPNG = mixed.snapshotCompanionPNG(.waiting(waiting.id))
     else {
       throw Failure.window
     }
@@ -200,6 +212,7 @@ struct UISnapshot: Sendable {
     guard let historyPNG = main.snapshotHistoryPNG(history, now: now) else { throw Failure.window }
     let endings = try endPNGs(at: now, terminal: telemetryTerminal)
     let sidebars = try sidebarPNGs(at: now)
+    let moments = try companionPNGs(at: now, terminal: terminal)
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let quotas = try quotaPNG(at: now)
     let balances = try quotaPNG(at: now, selected: false)
@@ -207,9 +220,22 @@ struct UISnapshot: Sendable {
     let launchClaude = try pickerPNG(kind: "claude")
     let launchAgy = try pickerPNG(kind: "agy")
     let shortcuts = try panelPNG(WorkspaceShortcutGuide())
-    let settings = try settingsPNG(error: false)
-    let settingsError = try settingsPNG(error: true)
-    let settingsLong = try settingsPNG(
+    let settings = try await settingsPNG(error: false)
+    let settingsError = try await settingsPNG(error: true)
+    var pages: [(String, Data)] = []
+    for page in SettingsPage.allCases where page != .profiles {
+      let png = try await settingsPNG(error: false, page: page)
+      pages.append(("settings-" + String(describing: page), png))
+    }
+    pages.append(
+      ("settings-quotas-narrow", try await settingsPNG(error: false, page: .quotas, compact: true)))
+    pages.append(("settings-profiles-narrow", try await settingsPNG(error: true, compact: true)))
+    for page in [SettingsPage.appearance, .terminal] {
+      let png = try await settingsPNG(error: false, page: page, compact: true)
+      pages.append(("settings-" + String(describing: page) + "-narrow", png))
+    }
+    let settingsPages = pages
+    let settingsLong = try await settingsPNG(
       error: false, args: "--no-daemon --sandbox read-only -c check_for_update_on_startup=false")
     let isolated = WorkspaceInstance.isolated(12345)
     let testWindow = MainWindow(size: NSSize(width: 720, height: size.height), instance: isolated)
@@ -217,14 +243,14 @@ struct UISnapshot: Sendable {
       populated, selected: focused, collapsed: [], now: now,
       preview: SnapshotTerminal(image: terminal))
     testWindow.toggleSidebar(nil)
-    let testSettings = try settingsPNG(error: false, instance: isolated)
+    let testSettings = try await settingsPNG(error: false, instance: isolated)
     func sheetPNG(_ alert: NSAlert) throws -> Data {
       alert.window.appearance = testWindow.window.appearance
       alert.layout()
       guard let view = alert.window.contentView else { throw Failure.window }
       // The sheet's backdrop is normally composited by the window server.
       view.wantsLayer = true
-      view.layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
+      view.layer?.backgroundColor = Theme.popover.native.cgColor
       guard let png = Self.png(for: view) else { throw Failure.window }
       return png
     }
@@ -242,6 +268,8 @@ struct UISnapshot: Sendable {
         for: active, instance: isolated, running: running,
         context: testWindow.closeContext(for: active.id)))
     let directoryPrompt = try sheetPNG(prompt.alert)
+    let sheet = CompanionArtSheet(frame: NSRect(origin: .zero, size: CompanionArtSheet.size))
+    guard let artwork = Self.png(for: sheet) else { throw Failure.window }
     let written = await onUtility {
       do {
         try mainPNG.write(to: output, options: .atomic)
@@ -261,6 +289,7 @@ struct UISnapshot: Sendable {
         try shellNarrowPNG.write(to: output(withSuffix: "shell-agent-narrow"), options: .atomic)
         try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
         try companionPNG.write(to: output(withSuffix: "companion"), options: .atomic)
+        try artwork.write(to: output(withSuffix: "companion-art"), options: .atomic)
         try timelinePNG.write(to: output(withSuffix: "subcall-timeline"), options: .atomic)
         try conflictPNG.write(to: output(withSuffix: "subcall-conflict"), options: .atomic)
         try agyPNG.write(to: output(withSuffix: "subcall-agy"), options: .atomic)
@@ -275,7 +304,7 @@ struct UISnapshot: Sendable {
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
         try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
-        for (suffix, png) in telemetry + sidebars + endings {
+        for (suffix, png) in telemetry + sidebars + endings + settingsPages + moments {
           try png.write(to: output(withSuffix: suffix), options: .atomic)
         }
         return true
@@ -381,7 +410,19 @@ struct UISnapshot: Sendable {
     window.showSnapshot(
       repeated, selected: repeated.sessions.last?.id, collapsed: [2, 3], now: now, preview: nil)
     guard let repeatedPNG = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
+    let sixteen = Self.example(at: now, extraAgents: 10)
+    window.showSnapshot(
+      sixteen, selected: sixteen.focused, collapsed: [2, 3], now: now, preview: nil)
+    guard let dense = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
+    let grouped = Self.example(at: now, extraAgents: 19)
+    window.showSnapshot(
+      grouped, selected: grouped.focused, collapsed: [2, 3], now: now, preview: nil)
+    guard let buckets = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
+    window.setCompanionVisible(false)
+    guard let hidden = window.snapshotSidebarPNG(width: 300) else { throw Failure.window }
     return [
+      ("sidebar-bridge-dense", dense), ("sidebar-bridge-grouped", buckets),
+      ("sidebar-bridge-hidden", hidden),
       ("sidebar-narrow", narrow), ("sidebar-standard", standard), ("sidebar-wide", wide),
       ("sidebar-idle", idlePNG), ("sidebar-overflow", many),
       ("sidebar-collapsed", collapsed), ("sidebar-contrast", contrast),
@@ -418,9 +459,18 @@ struct UISnapshot: Sendable {
   }
 
   @MainActor private func settingsPNG(
-    error: Bool, args: String = "--no-daemon", instance: WorkspaceInstance = .standard
-  ) throws -> Data {
-    let settings = ProfileSettingsWindow(instance: instance)
+    error: Bool, args: String = "--no-daemon", instance: WorkspaceInstance = .standard,
+    page: SettingsPage = .profiles, compact: Bool = false
+  ) async throws -> Data {
+    let settings = ProfileSettingsWindow(instance: instance, page: page)
+    defer { settings.window.close() }
+    settings.state.appearance.mode = appearance.terminal.palette == .paper ? .light : .dark
+    if compact {
+      settings.window.setContentSize(settings.window.contentMinSize)
+      settings.state.quotas.style = .bar
+      settings.state.quotas.value = .used
+      settings.state.metrics = true
+    }
     if instance != .standard { settings.subcallPreferences.autoOpen = true }
     let presets = Self.presets(args: args)
     settings.receive(presets)
@@ -430,10 +480,54 @@ struct UISnapshot: Sendable {
       settings.setValue(value, for: .extraArgs)
       settings.commit(.extraArgs, value: value)
     }
+    settings.window.contentView?.layoutSubtreeIfNeeded()
+    // The table creates its visible rows on the next main-actor turn after reloadData.
+    if page == .profiles { await Task.yield() }
+    settings.window.displayIfNeeded()
     guard let view = settings.window.contentView, let png = Self.png(for: view) else {
       throw Failure.window
     }
     return png
+  }
+
+  @MainActor private func companionPNGs(at now: Date, terminal: CGImage) throws -> [(String, Data)]
+  {
+    var sample = Self.example(at: now, telemetry: true, pending: false)
+    sample.completedToday = 12
+    sample.completedYesterday = 8
+    var active = Self.example(at: now, telemetry: true)
+    active.completedToday = sample.completedToday
+    active.completedYesterday = sample.completedYesterday
+    let panel = CompanionOverview(
+      activity: WorkspaceSidebarContent(snapshot: active, selected: active.focused).activity,
+      snapshot: active, display: .init(), recap: true, now: now)
+    let window = MainWindow(size: size)
+    let narrow = MainWindow(size: NSSize(width: 720, height: size.height))
+    guard let parent = sample.focused,
+      let done = sample.sessions.first(where: { $0.unread && $0.lifecycle == AnyoneReady.rawValue }
+      ),
+      let call = sample.subcallsBySession[parent]?.first(where: {
+        $0.warning == AnyoneSubcallWarningWaitingStdin.rawValue
+      }),
+      let limit = sample.quotas.first(where: { $0.usedPercent == 75 })
+    else { throw Failure.window }
+    for (main, width) in [(window, 420), (narrow, 240)] {
+      main.showSnapshot(
+        sample, selected: parent, collapsed: [3], now: now, expandedSubcalls: [parent],
+        preview: SnapshotTerminal(image: terminal))
+      main.setSidebarPreferences(.init(width: CGFloat(width), collapsed: [3]), persist: false)
+    }
+    guard let donePNG = window.snapshotCompanionPNG(.finished(done.id, 720)),
+      let stalled = window.snapshotCompanionPNG(.stalled(parent, call.id)),
+      let rest = window.snapshotCompanionPNG(.rest),
+      let recap = window.snapshotCompanionPNG(.recap(20_261_215)),
+      let quota = narrow.snapshotCompanionPNG(.low(limit))
+    else { throw Failure.window }
+    return [
+      ("companion-now", try panelPNG(CompanionOverviewView(content: panel))),
+      ("companion-done", donePNG), ("companion-stalled", stalled), ("companion-quota", quota),
+      ("companion-rest", rest), ("companion-recap", recap),
+    ]
   }
 
   @MainActor private func quotaPNG(at now: Date, selected: Bool = true) throws -> Data {
@@ -487,6 +581,9 @@ struct UISnapshot: Sendable {
       ("remaining-compact", overviewCompact, sample, "", false),
       ("remaining-narrow", overviewNarrow, longNames, "", false),
       ("remaining-accounts", multiAccount, many, "", false),
+      ("quota-used-bar", full, sample, "codex", true),
+      ("quota-used-bar-narrow", overviewNarrow, longNames, "", false),
+      ("quota-text", full, sample, "claude", false),
       ("telemetry-claude", full, sample, "claude", true),
       ("telemetry-codex", full, sample, "codex", false),
       ("telemetry-expired", full, expired, "claude", false),
@@ -499,6 +596,11 @@ struct UISnapshot: Sendable {
       window.showSnapshot(
         snapshot, selected: snapshot.sessions.first { $0.agentKind == kind }?.id,
         collapsed: [3], now: now, preview: installPreview ? SnapshotTerminal(image: terminal) : nil)
+      if suffix.hasPrefix("quota-used-bar") {
+        window.setQuotaPreferences(.init(value: .used, style: .bar))
+      } else if suffix == "quota-text" {
+        window.setQuotaPreferences(.init(window: .automatic, style: .text))
+      }
       if suffix == "telemetry-system" || suffix == "telemetry-narrow" {
         window.setSystemMetrics(true)
       }
@@ -521,15 +623,15 @@ struct UISnapshot: Sendable {
   private static func terminalBytes(heading: String) -> Data {
     Data(
       """
-      \u{1b}[38;5;111m◆  \(heading)\u{1b}[0m
+      \u{1b}[34m◆  \(heading)\u{1b}[0m
       \u{1b}[2m   ~/projects/one-rust\u{1b}[0m
 
-      \u{1b}[38;5;111m›\u{1b}[0m 检查会话切换后的输入焦点
+      \u{1b}[34m›\u{1b}[0m 检查会话切换后的输入焦点
 
-      \u{1b}[38;5;150m●\u{1b}[0m 已确认终端视图复用同一个渲染器。
+      \u{1b}[32m●\u{1b}[0m 已确认终端视图复用同一个渲染器。
         切换时，新会话在首帧就绪后接收输入。
 
-      \u{1b}[38;5;111m›\u{1b}[0m \u{1b}[?25l
+      \u{1b}[34m›\u{1b}[0m \u{1b}[?25l
       """.replacingOccurrences(of: "\n", with: "\r\n").utf8)
   }
 
@@ -577,7 +679,7 @@ struct UISnapshot: Sendable {
   private static func example(
     at now: Date, mixed: Bool = false, telemetry: Bool = false, expired: Bool = false,
     longNames: Bool = false, extraRunning: Int = 0, shellAgent: Bool = false,
-    repeatedTitles: Bool = false,
+    repeatedTitles: Bool = false, extraAgents: Int = 0, pending: Bool = true,
     git: WorkspaceGitSummary = .init(
       state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
   ) -> WorkspaceSnapshot {
@@ -590,16 +692,18 @@ struct UISnapshot: Sendable {
         git: .init(state: AnyoneGitReady.rawValue, branch: "feature/sidebar-keyboard-navigation")),
       .init(id: 3, name: "rust-tui", root: "/projects/rust-tui"),
     ]
+    var nextID: UInt64 = 0
     func session(
       _ project: Int, _ agent: String, _ title: String?, _ lifecycle: UInt32,
       age: TimeInterval, model: String? = nil, effort: String? = nil, exitCode: Int32? = nil,
       unread: Bool = false, recoveryConfirmation: Bool = false
     ) -> WorkspaceSnapshot.Session {
-      WorkspaceSnapshot.Session(
+      nextID += 1
+      return WorkspaceSnapshot.Session(
         id: UUID(), projectID: projects[project].id, cwd: projects[project].root,
         agentKind: agent, profileID: agent == "claude" ? 1 : nil, model: model, effort: effort,
         optionAsAlt: AnyoneAltBoth.rawValue, title: title, lifecycle: lifecycle, unread: unread,
-        coreID: nil,
+        coreID: lifecycle == AnyoneDormant.rawValue || exitCode != nil ? nil : nextID,
         exitCode: exitCode, exitSignal: nil,
         lastError: recoveryConfirmation ? "无法确认上次启动的进程已经退出" : nil,
         recoveryConfirmation: recoveryConfirmation, visible: false, displaced: false,
@@ -628,6 +732,10 @@ struct UISnapshot: Sendable {
       session(1, "codex", "检查渲染夹具", AnyoneClosing.rawValue, age: 25, model: "gpt-6.2-sol"),
       session(2, "shell", "终端", AnyoneReady.rawValue, age: 600),
     ]
+    for index in 0..<extraAgents {
+      let status = [AnyoneRunning, AnyoneReady, AnyoneWaitingQuestion][index % 3]
+      sessions.append(session(1, "codex", "Review \(index+1)", status.rawValue, age: 20))
+    }
     if repeatedTitles {
       for _ in 0..<2 {
         sessions.append(session(0, "shell", "dev@workstation", AnyoneReady.rawValue, age: 120))
@@ -659,6 +767,7 @@ struct UISnapshot: Sendable {
       sessions[1].shellAgent = .init(kind: "codex", status: AnyoneRunning.rawValue)
       sessions[1].usage = .init(observedModel: "gpt-6.2-sol", observedEffort: "high")
     }
+    if !pending { sessions.removeAll { WorkspaceSessionStatus($0.displayedStatus).needsInput } }
     sessions[1].extraRunningSubcalls = extraRunning
     let parent = sessions[1].id
     var subcalls: [WorkspaceSnapshot.Subcall] = [
@@ -749,7 +858,7 @@ private final class SnapshotTerminal: NSImageView {
     imageScaling = .scaleNone
     imageAlignment = .alignTopLeft
     wantsLayer = true
-    layer?.backgroundColor = NSColor(srgbRed: 0.10, green: 0.106, blue: 0.16, alpha: 1).cgColor
+    layer?.backgroundColor = Theme.surface.native.cgColor
   }
 
   override var intrinsicContentSize: NSSize {

@@ -230,6 +230,75 @@ struct WorkspaceTitleBarTests {
     #expect(WorkspaceSystemMetricsView.memoryUnits(system.memTotalBytes, multiplier: 1) == 64)
   }
 
+  @Test func quotaChoicesFilterOnlyTheSelectedAccountAndKeepRiskBasedOnRemaining() throws {
+    var active = session("codex")
+    active.usage.quotaAccountID = 7
+    active.usage.costUSD = 1.25
+    active.usage.tokens.input = 530
+    let records = [
+      quota("5h", 29, agent: "codex", remaining: 30),
+      quota("7d", 85, agent: "codex", remaining: 15),
+      quota("5h", 97, agent: "codex", account: 8, remaining: 55),
+    ]
+    var preferences = QuotaPreferences(window: .automatic, value: .used, style: .bar, threshold: 15)
+    func title(_ target: WorkspaceSnapshot.Session?) -> Content {
+      Content(session: target, quotas: records, now: now, display: preferences)
+    }
+    let current = title(active)
+    let limit = try #require(current.pools.first?.limits.first)
+    #expect(current.pools.first?.limits.count == 1)
+    #expect(limit.displayText == "85%" && limit.severity == .amber)
+    #expect(limit.accessibilityLabel == "7 天已用 85%")
+    #expect(current.metricsHelp?.contains("$1.25") == true)
+    #expect(current.nextExpiration == now.addingTimeInterval(15))
+    preferences.window = .fiveHours
+    preferences.showsUsage = false
+    #expect(title(active).pools.first?.limits.map(\.displayText) == ["29%"])
+    #expect(title(active).nextExpiration == now.addingTimeInterval(30))
+    #expect(title(active).metricsHelp == nil && title(active).metricsValue == nil)
+    preferences.window = .sevenDays
+    preferences.colorsLowBalance = false
+    #expect(title(active).pools.first?.limits.first?.severity == .normal)
+    #expect(title(nil).pools.first?.limits.map(\.displayText) == ["97%"])
+    #expect(title(session("shell")).pools == title(nil).pools)
+    let expired = Content(
+      session: active, quotas: records, now: now.addingTimeInterval(20), display: preferences)
+    #expect(expired.pools.isEmpty && expired.nextExpiration == nil)
+    let panel = WorkspaceQuotaContent(
+      session: active, quotas: records, now: now, display: preferences)
+    #expect(panel.accounts.first?.primary.map(\.displayText) == ["29%", "85%"])
+    preferences.window = .both
+    preferences.value = .remaining
+    #expect(title(active).pools.first?.limits.map(\.displayText) == ["71%", "15%"])
+  }
+
+  @Test func settingsReflectInTheWindowAndStayPrivateInTestInstances() throws {
+    _ = NSApplication.shared
+    let instance = WorkspaceInstance.isolated(834)
+    let main = MainWindow(size: .init(width: 1080, height: 560), instance: instance)
+    let settings = SettingsState(page: .quotas)
+    defer { main.window.close() }
+    settings.connect(to: main)
+    settings.quotas = .init(window: .sevenDays, value: .used, style: .text, threshold: 20)
+    settings.metrics = true
+    settings.motion = false
+    settings.reminders = .init(breaks: true, recap: true)
+    #expect(main.companionReminders == settings.reminders)
+    settings.fontSize = .init(19)
+    #expect(main.quotaPreferences == settings.quotas)
+    #expect(main.titleContent.display.style == .text)
+    #expect(main.showsSystemMetrics && !main.companionMotion)
+    #expect(main.terminalFont.points == 19)
+    settings.quotas.save(for: instance)
+    #expect(QuotaPreferences.load(for: instance) == .init())
+    let encoded = try JSONEncoder().encode(settings.quotas)
+    #expect(QuotaPreferences.decode(encoded) == settings.quotas)
+    var malformed = settings.quotas
+    malformed.threshold = -1
+    #expect(try QuotaPreferences.decode(JSONEncoder().encode(malformed)) == .init())
+    #expect(QuotaPreferences.decode(Data("bad".utf8)) == .init())
+  }
+
   @Test func quotaColorsUseRawPercentAndAccessibilityDescribesRemaining() {
     for (value, severity): (Double, Content.Quota.Severity) in [
       (69.999, .normal), (70, .amber), (89.999, .amber), (90, .red), (100, .red),
@@ -302,6 +371,89 @@ struct WorkspaceTitleBarTests {
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: folder) }
     #expect(MainWindow.existingDirectory(folder.path)?.path == folder.path)
+  }
+
+  @Test func companionBubbleOpensTheCurrentTargetAndWithdrawsOnInputAndHide() async throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 720, height: 440)
+    let native = VisibleWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let main = MainWindow(
+      size: frame.size, instance: .isolated(124), nativeWindow: native)
+    defer { native.close() }
+    let target = WorkspaceSnapshot.Session(
+      id: UUID(), projectID: 1, cwd: "/private/directory", agentKind: "claude", profileID: nil,
+      model: nil, effort: nil, optionAsAlt: 0, title: "private prompt",
+      lifecycle: AnyoneWaitingPermission.rawValue,
+      unread: true, coreID: 71, exitCode: nil, exitSignal: nil, lastError: nil, visible: false,
+      displaced: false, createdAt: now, lastActiveAt: now)
+    var snapshot = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [target],
+      runningCount: 0, preventSleep: false, focused: nil, appActive: true, environmentRefresh: nil)
+    main.showSnapshot(snapshot, selected: nil, collapsed: [1], now: now, preview: nil)
+    main.setCompanionMotion(false)
+    try #require(main.snapshotPNG() != nil)
+    let root = try #require(native.contentView)
+    let bar = try #require(
+      root.subviews.flatMap(\.subviews).compactMap { $0 as? NSHostingView<WorkspaceTitleBar> }.first
+    )
+    snapshot.companionEvent = .waiting(target.id)
+    try #require(main.hasVisibleCompanion && native.isKeyWindow)
+    main.updateWorkspace(snapshot)
+    let deadline = ContinuousClock.now + .seconds(10)
+    while bar.rootView.notice == nil && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(bar.rootView.notice?.message == "Claude 等你确认权限")
+    #expect(main.selection == nil)
+    bar.rootView.openNotice()
+    #expect(main.selection == target.id && main.visibleSessionIDs == [target.id])
+    #expect(bar.rootView.notice == nil)
+    main.updateWorkspace(snapshot)
+    native.noteWorkspaceInteraction()
+    await Task.yield()
+    #expect(bar.rootView.notice == nil)
+    main.updateWorkspace(snapshot)
+    main.setCompanionVisible(false)
+    main.updateWorkspace(snapshot)
+    await Task.yield()
+    #expect(bar.rootView.notice == nil)
+  }
+
+  @Test func recapWaitsForTheWorkspaceToBecomeKeyAndDoesNotRepeat() async throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 800, height: 480)
+    let native = VisibleWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let main = MainWindow(size: frame.size, instance: .isolated(311), nativeWindow: native)
+    defer { native.close() }
+    var source = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [], runningCount: 0,
+      preventSleep: false, focused: nil, appActive: true, environmentRefresh: nil)
+    main.showSnapshot(source, selected: nil, collapsed: [], now: now, preview: nil)
+    try #require(main.snapshotPNG() != nil)
+    let bar = try #require(
+      native.contentView?.subviews.flatMap(\.subviews)
+        .compactMap { $0 as? NSHostingView<WorkspaceTitleBar> }.first)
+    native.key = false
+    main.setCompanionReminders(.init(recap: true))
+    source.completedYesterday = 8
+    source.companionEvent = .recap(20_261_215)
+    main.updateWorkspace(source)
+    await Task.yield()
+    #expect(bar.rootView.notice == nil)
+    native.key = true
+    main.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+    let deadline = ContinuousClock.now + .seconds(10)
+    while bar.rootView.notice == nil && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(bar.rootView.notice?.message == "昨日完成 8 轮")
+    main.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+    main.updateWorkspace(source)
+    main.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+    try await Task.sleep(for: .milliseconds(20))
+    #expect(bar.rootView.notice == nil)
   }
 
   @Test func compactMetricsLeaveTheTrailingEdgeOfTheTitleInteractive() throws {
@@ -642,7 +794,8 @@ struct WorkspaceTitleBarTests {
 
   private final class VisibleWindow: WorkspaceWindow {
     override var isVisible: Bool { true }
-    override var isKeyWindow: Bool { true }
+    var key = true
+    override var isKeyWindow: Bool { key }
     override var occlusionState: NSWindow.OcclusionState { .visible }
   }
 }

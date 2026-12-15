@@ -6,7 +6,30 @@ pub use crate::vt::{
     ANYONE_CELL_OVERLINE, ANYONE_CELL_SELECTED, ANYONE_CELL_SPACER, ANYONE_CELL_STRIKE,
     ANYONE_CELL_UNDERLINE_MASK, ANYONE_CELL_UNDERLINE_SHIFT, ANYONE_CELL_WIDE, AnyoneFrame,
     AnyoneMissingGlyph, AnyoneRenderCell, AnyoneRenderCursor, AnyoneRenderResult,
+    AnyoneTerminalTheme,
 };
+
+/// Original dark terminal defaults.
+#[unsafe(no_mangle)]
+pub extern "C" fn anyone_terminal_default_theme() -> AnyoneTerminalTheme {
+    AnyoneTerminalTheme::default()
+}
+
+/// Queue a palette change for all live, pending and future terminals.
+/// The IO worker updates defaults in order with spawn, attach and replay.
+///
+/// # Safety
+/// Pass a live runtime or NULL. The colors are copied by value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_runtime_set_theme(
+    rt: *const AnyoneRuntime,
+    theme: AnyoneTerminalTheme,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: caller keeps the runtime live.
+        result_status(unsafe { runtime(rt) }.and_then(|rt| rt.set_theme(theme)))
+    })
+}
 
 /// Rebuild the runtime-wide glyph mapping. Returns the new generation, or 0
 /// on invalid dimensions/error. Call once before the first render.

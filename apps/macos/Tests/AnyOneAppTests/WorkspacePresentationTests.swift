@@ -77,7 +77,7 @@ struct WorkspacePresentationTests {
   func lifecyclePresentation(lifecycle: UInt32, text: String, rgb: UInt32, hollow: Bool) {
     let status = WorkspaceSessionStatus(lifecycle)
     #expect(status.text == text)
-    #expect(status.rgb == rgb)
+    #expect(status.tone.dark == rgb)
     #expect(status.hollow == hollow)
   }
 
@@ -364,10 +364,10 @@ struct WorkspacePresentationTests {
     #expect(WorkspaceShortcut.action(key: "0", modifiers: [.option, .command]) == nil)
     #expect(WorkspaceShortcut.action(key: "1", modifiers: .command) == .select(1))
     #expect(WorkspaceShortcut.action(key: "o", modifiers: .command) == .changes)
-    #expect(TerminalFontSize(9).applying(.smaller).points == 9)
-    #expect(TerminalFontSize(32).applying(.larger).points == 32)
-    #expect(TerminalFontSize(22).applying(.reset) == .standard)
-    #expect(TerminalFontSize.standard.points == 14)
+    #expect(TerminalFont(9).applying(.smaller).points == 9)
+    #expect(TerminalFont(32).applying(.larger).points == 32)
+    #expect(TerminalFont(22).applying(.reset) == .standard)
+    #expect(TerminalFont.standard.points == 14)
   }
 
   @Test func guideUsesTheSameKeysAsTheApplicationMenus() {

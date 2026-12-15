@@ -288,6 +288,11 @@ final class WorkspaceHandle: @unchecked Sendable {
         anyone_workspace_set_app_active_at(raw, active, eventTime, &request)
       case .setSubcallAlerts(let enabled):
         anyone_workspace_set_subcall_alerts(raw, enabled, &request)
+      case .setCompanion(let enabled, let threshold, let reminders):
+        anyone_workspace_set_companion(
+          raw, enabled, threshold, reminders.breaks, reminders.recap, &request)
+      case .companionRecapShown(let day):
+        anyone_workspace_companion_recap_shown(raw, day, &request)
       case .setSystemMetrics(let enabled):
         anyone_workspace_set_system_metrics(raw, enabled, &request)
       case .setWindowVisible(let visible):
@@ -336,6 +341,8 @@ final class WorkspaceRuntime {
     case setAppActive(Bool)
     case setSubcallAlerts(Bool)
     case setWindowVisible(Bool)
+    case setCompanion(Bool, UInt8, CompanionReminders)
+    case companionRecapShown(UInt32)
     case setSystemMetrics(Bool)
     case followSubcallLog(UInt64, WorkspaceSubcallStream)
     case followSubcallTimeline(UInt64, UInt64)
@@ -364,6 +371,7 @@ final class WorkspaceRuntime {
 
   static func open(
     home: URL? = nil, daemonURL: URL? = nil, refreshEnvironment: Bool = true,
+    terminalStyle: TerminalStyle = TerminalStyle(),
     onDiagnostic: ((WorkspaceDiagnostic) -> Void)? = nil,
     onNotification: ((WorkspaceNotification) -> Void)? = nil
   ) async throws(WorkspaceError) -> WorkspaceRuntime {
@@ -387,6 +395,9 @@ final class WorkspaceRuntime {
           home: home, daemonURL: daemonURL, refreshEnvironment: refreshEnvironment, events: events)
         let terminal = anyone_workspace_runtime(handle.raw).map {
           TerminalRuntime(borrowing: $0, workspace: handle)
+        }
+        if let terminal, !terminalStyle.apply(to: terminal) {
+          return .failure(WorkspaceError(status: AnyoneSystemError.rawValue, detail: "无法设置终端配色。"))
         }
         return .success((handle, terminal))
       } catch {
