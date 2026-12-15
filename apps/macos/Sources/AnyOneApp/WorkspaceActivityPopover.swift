@@ -80,11 +80,13 @@ struct WorkspaceActivityView: View {
                     VStack(alignment: .leading, spacing: 4) {
                       Text(item.title).font(.system(size: 13, weight: .medium))
                       HStack(spacing: 6) {
-                        Text(
-                          verbatim: [item.project, item.directory?.label].compactMap { $0 }.joined(
-                            separator: " · ")
-                        )
-                        .foregroundStyle(.secondary).truncationMode(.middle)
+                        Text(item.project).foregroundStyle(.secondary).truncationMode(.middle)
+                        if let directory = item.directory, !directory.isRoot {
+                          HStack(spacing: 3) {
+                            Image(systemName: "folder")
+                            Text(verbatim: directory.folder).truncationMode(.middle)
+                          }.foregroundStyle(.secondary)
+                        }
                         Text(item.detail).foregroundStyle(item.kind.tint.color).fixedSize()
                       }
                       .font(.system(size: 11))

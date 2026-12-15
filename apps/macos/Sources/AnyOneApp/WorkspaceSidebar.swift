@@ -567,19 +567,11 @@ struct WorkspaceSidebar: View {
                 Image(systemName: "folder")
                 ViewThatFits(in: .horizontal) {
                   if let model = row.model {
-                    HStack(spacing: 5) {
-                      Text(verbatim: label)
-                      Text("·")
-                      Text(model).fontDesign(.monospaced)
-                    }
-                    .fixedSize()
+                    directoryAndModel(label, model: model)
+                    directoryAndModel(directory.folder, model: model)
                   }
                   Text(verbatim: label).fixedSize()
-                  Text(
-                    verbatim: WorkspaceDirectory.display(
-                      (directory.path as NSString).lastPathComponent)
-                  )
-                  .lineLimit(1).truncationMode(.middle)
+                  Text(verbatim: directory.folder).lineLimit(1).truncationMode(.middle)
                 }
               }
               .help([directory.description, row.model].compactMap { $0 }.joined(separator: "\n"))
@@ -662,6 +654,14 @@ struct WorkspaceSidebar: View {
     guard let index = sessions.firstIndex(of: id), sessions.indices.contains(index + offset)
     else { return id }
     return sessions[index + offset]
+  }
+
+  private func directoryAndModel(_ label: String, model: String) -> some View {
+    HStack(spacing: 5) {
+      Text(verbatim: label)
+      Text("·")
+      Text(model).fontDesign(.monospaced)
+    }.fixedSize()
   }
 
   @ViewBuilder

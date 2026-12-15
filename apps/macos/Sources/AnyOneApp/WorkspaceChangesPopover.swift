@@ -2,6 +2,12 @@ import AppKit
 import Observation
 import SwiftUI
 
+@MainActor
+func copyWorkspacePath(_ path: String, to board: NSPasteboard = .general) {
+  board.clearContents()
+  if !board.setString(path, forType: .string) { NSSound.beep() }
+}
+
 struct WorkspaceControlAnchor: NSViewRepresentable {
   let register: (NSView) -> Void
 
@@ -131,6 +137,18 @@ final class WorkspaceChangesState {
     }
   }
 
+  func copyPath(
+    of file: WorkspaceGitChanges.File, relative: Bool, to board: NSPasteboard = .general
+  ) {
+    // Use the clicked row's original bytes. Display text can contain escapes
+    // or replacement characters and is never a filesystem path.
+    guard list?.files.contains(where: { $0.id == file.id && $0.available }) == true,
+      let path = String(bytes: file.path, encoding: .utf8)
+    else { return }
+    let prefix = project.root.hasSuffix("/") ? project.root : project.root + "/"
+    copyWorkspacePath(relative ? path : prefix + path, to: board)
+  }
+
   private func move(_ step: Int) {
     let selectable = list?.files.filter(\.available) ?? []
     guard !selectable.isEmpty else { return }
@@ -158,6 +176,9 @@ struct WorkspaceChangesView: View {
             .font(.system(size: 12)).foregroundStyle(.secondary)
             .lineLimit(1).truncationMode(.middle)
           Spacer(minLength: 0)
+          if state.selected != nil {
+            Text("右键拷贝路径").font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
+          }
         }
         let root = WorkspaceDirectory.display(state.project.root)
         Text(verbatim: root)
@@ -223,6 +244,15 @@ struct WorkspaceChangesView: View {
     }
     .buttonStyle(.plain)
     .disabled(!file.available)
+    .contextMenu {
+      if file.available {
+        let canCopy = String(bytes: file.path, encoding: .utf8) != nil
+        Button("拷贝项目相对路径") { state.copyPath(of: file, relative: true) }
+          .disabled(!canCopy)
+        Button("拷贝完整路径") { state.copyPath(of: file, relative: false) }
+          .disabled(!canCopy)
+      }
+    }
     .help(file.displayPath)
     .accessibilityLabel("\(file.displayPath)，\(file.status.accessibility)")
     .accessibilityValue(file.accessibilityLineCounts)

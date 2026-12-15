@@ -73,6 +73,8 @@ struct WorkspaceDirectory: Equatable {
     (isRoot ? "项目根目录 " : "会话启动目录 ") + Self.display(path)
   }
 
+  var folder: String { Self.display((path as NSString).lastPathComponent) }
+
   var label: String? {
     guard !isRoot else { return nil }
     let prefix = root == "/" ? "/" : root + "/"

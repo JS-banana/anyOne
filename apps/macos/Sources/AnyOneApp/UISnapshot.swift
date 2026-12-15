@@ -639,7 +639,7 @@ struct UISnapshot: Sendable {
     Data(
       """
       \u{1b}[34m◆  \(heading)\u{1b}[0m
-      \u{1b}[2m   ~/projects/one-rust\u{1b}[0m
+      \u{1b}[2m   one-rust\u{1b}[0m
 
       \u{1b}[34m›\u{1b}[0m 检查会话切换后的输入焦点
 

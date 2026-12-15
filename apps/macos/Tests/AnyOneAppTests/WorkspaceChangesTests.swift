@@ -78,6 +78,30 @@ struct WorkspaceChangesTests {
     #expect(closed)
   }
 
+  @Test func copiesTheClickedPathRelativeToTheProjectOrInFullWithoutEscapingIt() {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let state = WorkspaceChangesState(project: .init(id: 1, name: "demo", root: "/repo with space"))
+    let first = file("first.swift", AnyoneGitAdded.rawValue)
+    let path = "目录/# 100%\\file\nname.swift"
+    let clicked = file(path, AnyoneGitModified.rawValue)
+    let deleted = file("gone", AnyoneGitDeleted.rawValue, available: false)
+    let invalid = WorkspaceGitChanges.File(
+      path: [0xFF], kind: AnyoneGitModified.rawValue, added: 1, removed: 0)
+    state.receive(.init(files: [first, clicked, deleted, invalid], total: 4), finished: false)
+    state.copyPath(of: clicked, relative: true, to: board)
+    #expect(state.selected == first.id)
+    #expect(board.string(forType: .string) == path)
+    state.copyPath(of: clicked, relative: false, to: board)
+    #expect(board.string(forType: .string) == "/repo with space/" + path)
+    let marker = board.changeCount
+    state.copyPath(of: deleted, relative: true, to: board)
+    state.copyPath(of: invalid, relative: false, to: board)
+    state.receive(.init(files: [first], total: 1), finished: true)
+    state.copyPath(of: clicked, relative: false, to: board)
+    #expect(board.changeCount == marker)
+  }
+
   @Test func refreshingChangesDoesNotRedirectReturnOrOpenStaleRows() throws {
     let old = file("old.swift", AnyoneGitModified.rawValue)
     let other = file("other.swift", AnyoneGitAdded.rawValue)

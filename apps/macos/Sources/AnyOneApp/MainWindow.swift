@@ -424,9 +424,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let path = directory.path
     switch action {
     case .copy:
-      let board = NSPasteboard.general
-      board.clearContents()
-      board.setString(path, forType: .string)
+      copyWorkspacePath(path)
       return
     case .launch:
       showProfiles(for: directory.projectID, cwd: path)
