@@ -76,7 +76,7 @@ pub(super) fn connect_existing(home: &Path, stopping: impl Fn() -> bool) -> io::
     attempt.check_stopping()?;
     match UnixStream::connect(home.join("run/anyoned.sock")) {
         Ok(socket) => handshake(socket, &attempt, None, false),
-        Err(error) if absent(&error) => Ok(Handshake::Absent),
+        Err(error) if absent(&error) => confirm_absence(home),
         Err(error) => Err(error),
     }
 }
@@ -112,7 +112,7 @@ pub(super) fn connect(
                     )
                 }
                 Err(error) if !launch_if_absent && started.is_none() && absent(&error) => {
-                    Ok(Handshake::Absent)
+                    confirm_absence(home)
                 }
                 Err(error) => Err(error),
             };
@@ -195,6 +195,28 @@ fn wait_for_exit(pid: libc::pid_t, attempt: &Attempt<'_>) -> io::Result<()> {
         }
         std::thread::sleep(delay);
     }
+}
+
+// The listener can disappear while Endpoint still owns its exclusive flock
+// and all its sessions. Only a missing or unlocked guard permits a synthetic
+// empty List. A busy or unreadable guard follows the existing List backoff.
+fn confirm_absence(home: &Path) -> io::Result<Handshake> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(home.join("run/anyoned.lock"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Handshake::Absent),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    file.try_lock_shared()?;
+    file.unlock()?;
+    Ok(Handshake::Absent)
 }
 
 fn absent(error: &io::Error) -> bool {

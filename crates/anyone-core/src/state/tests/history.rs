@@ -899,6 +899,402 @@ fn a_marked_tool_in_a_new_group_blocks_both_actions_until_it_exits() {
 }
 
 #[test]
+fn automatic_archive_only_applies_to_new_direct_agent_exits() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let hydrate = fs::read_to_string(&f.shell).unwrap();
+    script(
+        &f.shell,
+        &format!("if [ \"$1\" = -l ]; then exit 7; fi\n{hydrate}"),
+    );
+    script(&f.bin.join("pi"), "printf 'last screen'; exit 9");
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let old = client.launch(&f.project, project, 4);
+    client.snapshot(|s| session(s, old).is_some_and(|r| r.last_exit_code == Some(9)));
+    let settings = client.workspace.set_auto_archive(true).unwrap();
+    client.result(settings).unwrap();
+    let shell = client.launch(&f.project, project, 5);
+    client.snapshot(|s| session(s, shell).is_some_and(|r| r.last_exit_code == Some(7)));
+    let new = client.launch(&f.project, project, 4);
+    client.snapshot(|s| {
+        s.history_revision == 1
+            && session(s, new).is_none()
+            && [old, shell]
+                .iter()
+                .all(|id| session(s, *id).is_some_and(|r| r.finished_run.is_some()))
+    });
+    assert!(!row(&f.home, new).closing);
+    assert_eq!(history(&mut client, None, "")[0].uuid, new);
+    eventually(|| remote_list(&f.home).iter().all(|s| s.uuid != new));
+    assert!(
+        [old, shell]
+            .iter()
+            .all(|id| row(&f.home, *id).archived.is_none())
+    );
+}
+
+#[test]
+fn automatic_archive_waits_for_the_worker_and_can_be_disabled_while_waiting() {
+    for cancel in [true, false] {
+        let daemon = Embedded::new();
+        let f = Fixture::new(daemon.home.path());
+        script(
+            &f.bin.join("claude"),
+            r#"
+            (
+                trap '' HUP
+                trap 'touch "$HOME/interrupted"; exit 2' TERM
+                touch "$HOME/holder"
+                while [ -d "$HOME" ] && [ ! -e "$HOME/finish" ]; do /bin/sleep .03; done
+                : > "$HOME/finished"
+            ) &
+            while [ ! -e "$HOME/holder" ]; do /bin/sleep .02; done
+            printf 'retained'
+            exit 0
+        "#,
+        );
+        f.warm();
+        let mut client = f.open();
+        let project = client.project(&f.project);
+        let settings = client.workspace.set_auto_archive(true).unwrap();
+        client.result(settings).unwrap();
+        let id = client.launch(&f.project, project, 1);
+        let (busy, ..) = client.snapshot(|s| {
+            session(s, id).is_some_and(|s| s.remaining_processes && s.finished_run.is_some())
+        });
+        assert!(row(&f.home, id).archived.is_none() && !row(&f.home, id).closing);
+        assert_eq!(remote_list(&f.home).len(), 1);
+        if cancel {
+            let disable = client.workspace.set_auto_archive(false).unwrap();
+            client.result(disable).unwrap();
+        }
+        fs::write(f.home.join("finish"), []).unwrap();
+        if cancel {
+            let core = session(&busy, id).unwrap().core_id.unwrap();
+            client.queued.clear();
+            client.snapshot(|s| {
+                session(s, id).is_some_and(|r| !r.remaining_processes && r.finished_run.is_some())
+            });
+            // Darwin can revoke the slave on leader exit. The independent
+            // worker marker proves it ran to completion, the grid must keep
+            // the original output. Late protocol frames are tested separately.
+            assert!(
+                client
+                    .workspace
+                    .runtime()
+                    .screen_text(core)
+                    .is_ok_and(|s| s.contains("retained"))
+            );
+            assert!(row(&f.home, id).archived.is_none());
+        } else {
+            client.snapshot(|s| s.history_revision == 1 && session(s, id).is_none());
+            assert!(row(&f.home, id).archived.is_some());
+            eventually(|| remote_list(&f.home).is_empty());
+        }
+        assert!(f.home.join("finished").exists());
+        assert!(!f.home.join("interrupted").exists());
+        assert!(!row(&f.home, id).closing);
+    }
+}
+
+#[test]
+fn disabling_while_reserving_cancels_only_the_pending_automatic_archive() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let listener = bind(&f.home);
+    let (observed, reserved) = mpsc::channel();
+    let (advance, proceed) = mpsc::channel();
+    let (cancelled, acknowledged) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let mut conn = accepted_version(
+            listener,
+            protocol::VERSION,
+            0,
+            42,
+            format!("fixture{}", protocol::RELEASE_SUFFIX),
+        );
+        empty_list(&mut conn);
+        let Some(Request::Spawn {
+            uuid, request_id, ..
+        }) = request(&mut conn)
+        else {
+            panic!("expected spawn")
+        };
+        let pid = std::process::id() as i32;
+        reply(
+            &mut conn,
+            Wire::Spawned {
+                request_id,
+                uuid,
+                pid,
+            },
+        );
+        reply(
+            &mut conn,
+            Wire::Exit {
+                uuid,
+                exit: Exit::Code(0),
+            },
+        );
+        let retained = Remote {
+            uuid,
+            pid,
+            size: SIZE,
+            head: 0,
+            tail: 0,
+            exit: Some(Exit::Code(0)),
+            group_alive: false,
+        };
+        let mut reservation = None;
+        while let Some(req) = request(&mut conn) {
+            match req {
+                Request::List { request_id } => reply(
+                    &mut conn,
+                    Wire::Sessions {
+                        request_id,
+                        sessions: vec![retained.clone()],
+                    },
+                ),
+                Request::ReserveExited { request_id, uuids } => {
+                    assert!(reservation.replace(request_id).is_none());
+                    assert_eq!(uuids, [uuid]);
+                    observed.send(()).unwrap();
+                    proceed.recv_timeout(WAIT).unwrap();
+                    reply(
+                        &mut conn,
+                        Wire::Sessions {
+                            request_id,
+                            sessions: vec![],
+                        },
+                    );
+                }
+                Request::ResolveExited {
+                    reservation: token,
+                    commit: false,
+                    ..
+                } => {
+                    assert_eq!(Some(token), reservation);
+                    cancelled.send(()).unwrap();
+                }
+                Request::Restore { .. } | Request::Detach { .. } => (),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    });
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let on = client.workspace.set_auto_archive(true).unwrap();
+    client.result(on).unwrap();
+    let id = client.launch(&f.project, project, 1);
+    reserved.recv_timeout(WAIT).unwrap();
+    for enabled in [false, true] {
+        let req = client.workspace.set_auto_archive(enabled).unwrap();
+        client.result(req).unwrap();
+    }
+    advance.send(()).unwrap();
+    acknowledged.recv_timeout(WAIT).unwrap();
+    assert!(row(&f.home, id).archived.is_none());
+    assert!(!row(&f.home, id).closing);
+    client.workspace.close();
+    peer.join().unwrap();
+}
+
+#[test]
+fn reconnect_after_archive_commit_only_retires_an_orphan_when_drained() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let project = add_project(&mut store, &f.project, "Committed history");
+    let id = exited(&mut store, project, &f.project, 1);
+    // Simulate a dropped connection after SQLite commit but before Resolve.
+    store
+        .archive_finished(std::iter::once(model::uuid_text(&id)), 42, None)
+        .unwrap();
+    drop(store);
+    let listener = bind(&f.home);
+    let (done, received) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let mut conn = accepted_version(
+            listener,
+            protocol::VERSION,
+            1,
+            42,
+            format!("fixture{}", protocol::RELEASE_SUFFIX),
+        );
+        let mut retained = Remote {
+            uuid: id,
+            pid: 42,
+            size: SIZE,
+            head: 0,
+            tail: 5,
+            exit: Some(Exit::Code(0)),
+            group_alive: true,
+        };
+        list(&mut conn, vec![retained.clone()]);
+        // A still-running group must receive neither Close nor a release.
+        retained.group_alive = false;
+        list(&mut conn, vec![retained]);
+        let Some(Request::ReserveExited { request_id, uuids }) = request(&mut conn) else {
+            panic!("expected conditional retirement")
+        };
+        assert_eq!(uuids, [id]);
+        reply(
+            &mut conn,
+            Wire::Sessions {
+                request_id,
+                sessions: vec![],
+            },
+        );
+        let Some(Request::ResolveExited {
+            reservation,
+            commit: true,
+            ..
+        }) = request(&mut conn)
+        else {
+            panic!("expected commit")
+        };
+        assert_eq!(reservation, request_id);
+        done.send(()).unwrap();
+        assert!(request(&mut conn).is_none());
+    });
+    let mut client = f.open();
+    received.recv_timeout(WAIT).unwrap();
+    client.workspace.close();
+    peer.join().unwrap();
+    let saved = row(&f.home, id);
+    assert_eq!(saved.archived, Some(42));
+    assert!(!saved.closing);
+}
+
+#[test]
+fn a_locked_daemon_without_a_listener_cannot_release_exited_sessions() {
+    for unlink in [true, false] {
+        let home = temp();
+        let f = Fixture::new(home.path());
+        f.warm();
+        let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+        let project = add_project(&mut store, &f.project, "Listener recovery");
+        let id = exited(&mut store, project, &f.project, 1);
+        drop(store);
+        // Model endpoint recovery with both ENOENT and ECONNREFUSED.
+        drop(bind(&f.home));
+        let socket = f.home.join("run/anyoned.sock");
+        if unlink {
+            fs::remove_file(&socket).unwrap();
+        }
+        let lock = fs::File::create(f.home.join("run/anyoned.lock")).unwrap();
+        lock.lock().unwrap();
+        let mut client = f.open();
+        client.snapshot(|s| session(s, id).is_some());
+        for reopen in [false, true] {
+            let request = client
+                .workspace
+                .finish_exited(vec![(id, 1)], reopen)
+                .unwrap();
+            let result = client.result(request);
+            let current = row(&f.home, id);
+            assert!(
+                result.is_err()
+                    && current.archived.is_none()
+                    && !current.closing
+                    && current.state == "Exited",
+                "listener absent while locked: {result:?}, archived={:?}",
+                current.archived
+            );
+        }
+        if !unlink {
+            fs::remove_file(&socket).unwrap();
+        }
+        let listener = UnixListener::bind(socket).unwrap();
+        let tail = b"retained final output";
+        let peer = thread::spawn(move || {
+            let mut conn = accepted_version(
+                listener,
+                protocol::VERSION,
+                1,
+                42,
+                format!("fixture{}", protocol::RELEASE_SUFFIX),
+            );
+            while let Some(req) = request(&mut conn) {
+                match req {
+                    Request::List { request_id } => reply(
+                        &mut conn,
+                        Wire::Sessions {
+                            request_id,
+                            sessions: vec![Remote {
+                                uuid: id,
+                                pid: 42,
+                                size: SIZE,
+                                head: 0,
+                                tail: tail.len() as u64,
+                                exit: Some(Exit::Code(0)),
+                                group_alive: true,
+                            }],
+                        },
+                    ),
+                    Request::Attach {
+                        request_id, uuid, ..
+                    } => {
+                        assert_eq!(uuid, id);
+                        reply(
+                            &mut conn,
+                            Wire::Attached {
+                                request_id,
+                                uuid,
+                                pid: 42,
+                                size: SIZE,
+                                start: 0,
+                                end: tail.len() as u64,
+                                truncated: false,
+                                restore: vec![],
+                                exit: Some(Exit::Code(0)),
+                            },
+                        );
+                        reply(
+                            &mut conn,
+                            Wire::Output {
+                                uuid,
+                                offset: 0,
+                                bytes: tail.to_vec(),
+                            },
+                        );
+                    }
+                    Request::Restore { .. } | Request::Detach { .. } => (),
+                    other => panic!("must not close or replace a live group: {other:?}"),
+                }
+            }
+        });
+        client.snapshot(|s| {
+            s.daemon_alive_sessions_valid
+                && session(s, id)
+                    .is_some_and(|r| r.remaining_processes && r.finished_run == Some(1))
+        });
+        let req = client.workspace.focus(id).unwrap();
+        assert_eq!(client.result(req).unwrap(), Outcome::Done);
+        let (snap, ..) = client.snapshot(|s| session(s, id).is_some_and(|r| r.core_id.is_some()));
+        let core = session(&snap, id).unwrap().core_id.unwrap();
+        eventually(|| {
+            client
+                .workspace
+                .runtime()
+                .screen_text(core)
+                .is_ok_and(|s| s.contains("retained final output"))
+        });
+        let req = client
+            .workspace
+            .finish_exited(vec![(id, 1)], false)
+            .unwrap();
+        assert!(matches!(client.result(req), Err(Error::OldProcessRunning)));
+        client.workspace.close();
+        peer.join().unwrap();
+    }
+}
+
+#[test]
 fn loss_of_release_reply_and_an_old_peer_never_authorize_close() {
     let home = temp();
     let f = Fixture::new(home.path());

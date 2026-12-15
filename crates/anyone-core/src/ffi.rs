@@ -1042,6 +1042,21 @@ pub unsafe extern "C" fn anyone_workspace_close_session(
     unsafe { workspace::submit(ws, request, |ws| ws.close_session(uuid.into())) }
 }
 
+/// Apply only to future direct Agent exits. Disabling cancels queued
+/// automatic requests without changing user-initiated actions.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_set_auto_archive(
+    ws: *const AnyoneWorkspace,
+    enabled: bool,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.set_auto_archive(enabled)) }
+}
+
 /// Archive the confirmed, finished runs in a single project. With reopen,
 /// accept only one direct agent and reply after it is dormant again.
 ///

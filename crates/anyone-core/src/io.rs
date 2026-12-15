@@ -1559,6 +1559,26 @@ impl<'a> Driver<'a> {
                     }
                 }
             }
+            Command::RetireExited(uuid) => {
+                // These orphaned records are already absent from the live
+                // model. Queue both frames on this connection only. A failed
+                // reservation makes its matching commit a no-op. Never send
+                // Close, or reconnect a stale cleanup to another daemon.
+                if self.release_exited
+                    && self.socket.is_some()
+                    && let Ok(request_id) = self.request_id()
+                {
+                    self.control(Request::ReserveExited {
+                        request_id,
+                        uuids: vec![uuid],
+                    });
+                    self.control(Request::ResolveExited {
+                        request_id: 0,
+                        reservation: request_id,
+                        commit: true,
+                    });
+                }
+            }
             Command::ResolveExited(commit) => {
                 if let Some(reservation) = self.reservation.take() {
                     self.control(Request::ResolveExited {

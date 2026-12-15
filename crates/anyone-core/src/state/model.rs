@@ -346,14 +346,14 @@ impl State {
             if !self.listing() && self.archive_retry_deadline().is_some_and(|due| due <= now) {
                 self.retry_archives(now);
             }
-            if !self.listing() && self.daemon_restart.is_none() {
-                self.tick_finish();
-            }
             if self.shell_deadline().is_some_and(|due| due <= now) {
                 self.tick_shells(now);
             }
             if self.subcall_deadline(now).is_some_and(|due| due <= now) {
                 self.tick_subcalls(now, reads);
+            }
+            if !self.listing() && self.daemon_restart.is_none() {
+                self.tick_finish();
             }
             if self
                 .push
@@ -427,11 +427,13 @@ impl State {
                     _ => (),
                 }
             }
-            // Window telemetry is independent of the daemon inventory. Stop
-            // sampling promptly even while waiting for a List reply.
+            // Preferences must be able to stop sampling or withdraw an
+            // automatic archive while the daemon is preparing its List.
             if let Message::Command(
                 request,
-                action @ (Action::SetWindowVisible(_) | Action::SetSystemMetrics(_)),
+                action @ (Action::SetWindowVisible(_)
+                | Action::SetSystemMetrics(_)
+                | Action::SetAutoArchive(_)),
             ) = message
             {
                 self.command(request, action);
@@ -652,6 +654,7 @@ impl State {
         s.pending_auth = None;
         let closing = s.row.closing;
         if newly_ended {
+            self.closing.observe_agent_exit(s);
             self.git_changes
                 .request(s.row.project_id, None, Instant::now());
             self.transcript_exit(index, Instant::now());

@@ -1414,6 +1414,17 @@ AnyoneStatus anyone_workspace_close_session(const AnyoneWorkspace *ws,
                                             uint64_t *request);
 
 /**
+ * Apply only to future direct Agent exits. Disabling cancels queued
+ * automatic requests without changing user-initiated actions.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_auto_archive(const AnyoneWorkspace *ws,
+                                               bool enabled,
+                                               uint64_t *request);
+
+/**
  * Archive the confirmed, finished runs in a single project. With reopen,
  * accept only one direct agent and reply after it is dormant again.
  *

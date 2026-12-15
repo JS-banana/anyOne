@@ -9,21 +9,66 @@ const COMMIT_RETRY: Duration = Duration::from_secs(1);
 pub(super) struct Closing {
     list: Option<(Instant, Duration)>,
     next_ticket: u64,
+    auto_archive: bool,
     waiting: VecDeque<Finish>,
     releasing: Option<Finish>,
     confirming: Option<(CommandId, Outcome)>,
 }
 
+enum FinishAction {
+    Archive(CommandId),
+    Reopen(CommandId),
+    Automatic,
+    Cancelled,
+}
+
 struct Finish {
-    request: CommandId,
+    action: FinishAction,
     runs: Vec<(Uuid, i64)>,
-    reopen: bool,
+}
+
+impl Finish {
+    fn request(&self) -> Option<CommandId> {
+        match self.action {
+            FinishAction::Archive(id) | FinishAction::Reopen(id) => Some(id),
+            FinishAction::Automatic | FinishAction::Cancelled => None,
+        }
+    }
 }
 
 impl Closing {
+    pub(super) fn set_auto_archive(&mut self, enabled: bool) {
+        self.auto_archive = enabled;
+        if !enabled {
+            self.waiting.retain(|job| job.request().is_some());
+            // Keep the List barrier until we can cancel the matching reservation.
+            // Turning the preference back on must not revive this dispatch.
+            if let Some(job) = &mut self.releasing
+                && matches!(job.action, FinishAction::Automatic)
+            {
+                job.action = FinishAction::Cancelled;
+            }
+        }
+    }
+
+    pub(super) fn observe_agent_exit(&mut self, session: &model::Session) {
+        if self.auto_archive
+            && session.row.agent_kind != "shell"
+            && !session.displaced
+            && let Some(start) = session.finished_run()
+        {
+            self.waiting.push_back(Finish {
+                action: FinishAction::Automatic,
+                runs: vec![(session.uuid, start)],
+            });
+        }
+    }
+
     pub(super) fn finishing(&self, uuid: Uuid) -> bool {
         self.waiting
             .iter()
+            // A pending auto archive never blocks an explicit user decision.
+            .filter(|job| job.request().is_some())
             .chain(&self.releasing)
             .any(|job| job.runs.iter().any(|(id, _)| *id == uuid))
     }
@@ -213,8 +258,8 @@ impl State {
 
     // A closing row needs current release evidence and a finished transcript.
     // A peer List or a wire UnknownSession from Attach/Close proves release
-    // until disconnect or replacement. List with no listener yields a fresh
-    // empty inventory. Pending UUIDs keep their own List deadline.
+    // until disconnect or replacement. A missing listener alone does not
+    // prove absence. Pending UUIDs keep their own List deadline.
     pub(super) fn try_archive_closed(&mut self, index: usize) -> Result<(), Error> {
         let s = &self.sessions[index];
         if !s.row.closing {
@@ -295,7 +340,8 @@ impl State {
                 || s.finished_run() != Some(start)
                 || s.displaced
                 || self.subcalls.has_running(uuid)
-                || (job.reopen && (job.runs.len() != 1 || s.row.agent_kind == "shell"))
+                || (matches!(job.action, FinishAction::Reopen(_))
+                    && (job.runs.len() != 1 || s.row.agent_kind == "shell"))
             {
                 return Err(Error::Invalid);
             }
@@ -313,9 +359,12 @@ impl State {
         reopen: bool,
     ) {
         let job = Finish {
-            request,
+            action: if reopen {
+                FinishAction::Reopen(request)
+            } else {
+                FinishAction::Archive(request)
+            },
             runs,
-            reopen,
         };
         if job.runs.iter().any(|(id, _)| self.closing.finishing(*id)) {
             return self.complete(request, Err(Error::Invalid));
@@ -323,7 +372,24 @@ impl State {
         if let Err(error) = self.validate_finish(&job) {
             return self.complete(request, Err(error));
         }
+        self.closing
+            .waiting
+            .retain(|queued| queued.request().is_some() || !job.runs.contains(&queued.runs[0]));
         self.closing.waiting.push_back(job);
+    }
+
+    fn finish_result(&mut self, job: Finish, result: Result<Outcome, Error>) {
+        if matches!(job.action, FinishAction::Cancelled) {
+            return;
+        }
+        if let Some(request) = job.request() {
+            self.complete(request, result);
+        } else if matches!(result, Err(Error::OldProcessRunning)) {
+            // Worker and group tracking already arrange the next List.
+            self.closing.waiting.push_back(job);
+        } else if let Err(error) = result {
+            self.warn(error);
+        }
     }
 
     // Let transcript completion drive this, without a polling timer. After
@@ -334,6 +400,24 @@ impl State {
             let Some(job) = self.closing.waiting.pop_front() else {
                 break;
             };
+            if job.request().is_none() {
+                let (id, started) = job.runs[0];
+                let Ok(index) = self.index(id) else { continue };
+                let session = &self.sessions[index];
+                if session.finished_run() != Some(started) || session.displaced {
+                    continue;
+                }
+                // Only reconsider these on existing inventory, child or
+                // transcript events. There is no automatic-archive timer.
+                if !self.inventory.known
+                    || session.has_background_work()
+                    || (session.check_exit_screen && session.core_id.is_some())
+                    || self.subcalls.has_running(id)
+                {
+                    self.closing.waiting.push_back(job);
+                    continue;
+                }
+            }
             match self.prepare_finish(&job) {
                 Ok(false) => self.closing.waiting.push_back(job),
                 Ok(true) => {
@@ -341,7 +425,7 @@ impl State {
                     self.inventory.listing = true;
                     return;
                 }
-                Err(error) => self.complete(job.request, Err(error)),
+                Err(error) => self.finish_result(job, Err(error)),
             }
         }
     }
@@ -369,7 +453,7 @@ impl State {
         }
         if let Some(job) = self.closing.releasing.take() {
             let _ = self.runtime.resolve_exited(false);
-            self.complete(job.request, Err(Error::Runtime(RuntimeError::System)));
+            self.finish_result(job, Err(Error::Runtime(RuntimeError::System)));
         }
     }
 
@@ -382,6 +466,7 @@ impl State {
         };
         let result = match reply {
             Err(error) => Err(Error::Runtime(error.clone())),
+            Ok(_) if matches!(job.action, FinishAction::Cancelled) => Err(Error::Invalid),
             Ok(rows) => self.commit_finish(&job, rows),
         };
         // The socket command is ordered before any subsequent focus/launch.
@@ -395,7 +480,7 @@ impl State {
             // A projected List does not prove that a UUID can be reused.
             // Keep subsequent actions behind the ordinary List barrier until
             // the owner has processed the commit, even across reconnection.
-            self.closing.confirming = Some((job.request, outcome));
+            self.closing.confirming = job.request().map(|request| (request, outcome));
             self.list_sessions();
             return true;
         }
@@ -405,7 +490,7 @@ impl State {
                 .any(|r| job.runs.iter().any(|(id, _)| r.uuid == *id))
         });
         self.push_snapshot();
-        self.complete(job.request, result);
+        self.finish_result(job, result);
         projected
     }
 
@@ -458,7 +543,7 @@ impl State {
         let reopened = self.store.archive_finished(
             job.runs.iter().map(|(id, _)| model::uuid_text(id)),
             now()?,
-            job.reopen.then(|| model::uuid_text(first)),
+            matches!(job.action, FinishAction::Reopen(_)).then(|| model::uuid_text(first)),
         )?;
         indices.sort_unstable();
         for index in indices.into_iter().rev() {

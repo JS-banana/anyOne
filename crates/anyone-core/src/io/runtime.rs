@@ -241,6 +241,7 @@ pub(super) enum Command {
     Spawn(Spawn, Option<ResolvedSpawn>, SpawnReply),
     ListSessions(ListMode, Vec<Uuid>),
     ResolveExited(bool),
+    RetireExited(Uuid),
     SuspendDaemon(u64),
     UnsuspendDaemon,
     Attach(Uuid, Size, AnyoneOptionAsAlt, AttachReply),
@@ -464,6 +465,10 @@ impl Runtime {
 
     pub(crate) fn list_sessions(&self) -> Result<(), Error> {
         self.daemon_command(Command::ListSessions(ListMode::Observe, Vec::new()))
+    }
+
+    pub(crate) fn retire_exited(&self, uuid: Uuid) -> Result<(), Error> {
+        self.daemon_command(Command::RetireExited(uuid))
     }
 
     pub(crate) fn resolve_exited(&self, commit: bool) -> Result<(), Error> {

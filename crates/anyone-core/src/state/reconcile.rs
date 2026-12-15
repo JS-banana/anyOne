@@ -1,4 +1,4 @@
-//! List observes the current daemon. A missing listener yields an empty inventory.
+//! Only an absent daemon, not a temporarily missing listener, means an empty inventory.
 use super::{
     commands::insert_session,
     daemon_update::DaemonReplacement,
@@ -261,8 +261,15 @@ impl State {
             let uuid = remote.uuid;
             if remote.exit.is_some() {
                 self.inventory.adopting.remove(&uuid);
+                if remote.group_alive {
+                    // An exited root is not permission to terminate its group.
+                    self.recheck_orphan(uuid);
+                    continue;
+                }
                 self.inventory.orphan_rechecks.remove(&uuid);
-                if let Err(error) = self.runtime.close_remote(uuid, None) {
+                // A SQLite commit can outlive its connection's reservation.
+                // Recheck on the owner thread, without ever starting Closing.
+                if let Err(error) = self.runtime.retire_exited(uuid) {
                     self.warn(Error::Runtime(error));
                 }
             } else if !self.inventory.adopting.contains(&uuid) {
