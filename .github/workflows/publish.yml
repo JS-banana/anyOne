@@ -24,7 +24,8 @@ jobs:
     if: github.repository == 'JS-banana/anyOne' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    concurrency: mac-release
+    # A dry run must never cancel a queued draft or publication.
+    concurrency: ${{ inputs.publish && 'mac-release' || format('mac-verify-{0}', github.run_id) }}
     permissions:
       contents: write
     steps:
