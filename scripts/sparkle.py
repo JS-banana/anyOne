@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -60,7 +61,24 @@ def settings(key):
                 SUAllowsPackageUpdates=False)
 
 
+def runpaths(binary):
+    commands = subprocess.check_output(["otool", "-l", binary], text=True)
+    paths = re.findall(r"^\s*cmd LC_RPATH\n\s*cmdsize \d+\n\s*path (.+) \(offset \d+\)$",
+                       commands, re.MULTILINE)
+    if len(paths) != commands.count("cmd LC_RPATH") or "@executable_path/../Frameworks" not in paths:
+        raise ValueError("Cannot verify the bundled Sparkle search path")
+    return paths
+
+
 def configure(app):
+    # SwiftPM adds the build machine's Xcode and Metal toolchains ahead of the
+    # bundled framework. Edit only the staged executable, before codesigning it.
+    binary = app / "Contents/MacOS/anyOne"
+    toolchains = [p for p in runpaths(binary) if p.startswith("/") and ".xctoolchain/" in p]
+    if toolchains:
+        options = [arg for p in toolchains for arg in ("-delete_rpath", p)]
+        subprocess.run(["xcrun", "install_name_tool", *options, binary], check=True)
+
     path = app / "Contents/Info.plist"
     info = plistlib.loads(path.read_bytes())
     info.update(settings(os.environ["SPARKLE_PUBLIC_ED_KEY"]))

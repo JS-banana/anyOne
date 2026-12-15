@@ -56,6 +56,31 @@ class ReleaseTests(unittest.TestCase):
             remote.plan(SHA)
             verify.assert_called_once_with(draft, "0.1.0", SHA)
 
+    def test_staged_app_drops_toolchain_runpaths_before_signing(self):
+        local = "@executable_path/../Frameworks"
+        xcode = "/Applications/Xcode 27.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift"
+        metal = "/var/run/com.apple.security.cryptexd/mnt/Metal.xctoolchain/usr/lib/swift-6.2/macosx"
+        paths = ["/usr/lib/swift", "@loader_path", metal, xcode, local]
+        listing = "".join(f"      cmd LC_RPATH\n  cmdsize 128\n     path {p} (offset 12)\n" for p in paths)
+        with tempfile.TemporaryDirectory() as temporary, patch.object(sparkle.subprocess, "check_output") as read, \
+                patch.object(sparkle.subprocess, "run") as edit, \
+                patch.dict(os.environ, SPARKLE_PUBLIC_ED_KEY=KEY, RELEASE_VERSION="1.0.0", RELEASE_BUILD="1"):
+            app = Path(temporary) / "anyOne.app"
+            binary = app / "Contents/MacOS/anyOne"
+            (app / "Contents").mkdir(parents=True)
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps({}))
+            read.return_value = listing
+            sparkle.configure(app)
+            edit.assert_called_once_with(["xcrun", "install_name_tool", "-delete_rpath", metal,
+                                          "-delete_rpath", xcode, binary], check=True)
+            read.return_value = listing.replace(metal, "@loader_path").replace(xcode, "/usr/lib/swift")
+            sparkle.configure(app)
+            for invalid in (listing.replace(local, "@loader_path"), listing + "      cmd LC_RPATH\n"):
+                read.return_value = invalid
+                with self.assertRaisesRegex(ValueError, "search path"):
+                    sparkle.configure(app)
+            self.assertEqual(edit.call_count, 1)
+
     def test_signed_settings_are_mandatory(self):
         manifest = dict(version="1.2.3", build="4", publicKey=KEY, minimumSystemVersion="14.0")
         info = dict(sparkle.settings(KEY), CFBundleIdentifier=sparkle.BUNDLE,
