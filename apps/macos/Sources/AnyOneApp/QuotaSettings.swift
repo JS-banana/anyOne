@@ -71,7 +71,7 @@ struct QuotaSettings: View {
           .padding(.vertical, 4)
         }
         HStack {
-          SettingCaption("低额度着色", "剩余额度达到或低于阈值时改变颜色。")
+          SettingCaption("低额度提醒", "剩余额度达到或低于阈值时着色。伙伴会提示新出现的低额度。")
           Spacer(minLength: 8)
           HStack(spacing: 14) {
             Picker("低额度阈值", selection: $state.quotas.threshold) {
@@ -81,7 +81,7 @@ struct QuotaSettings: View {
             }
             .labelsHidden().frame(width: 96)
             .disabled(!state.quotas.colorsLowBalance)
-            Toggle("低额度着色", isOn: $state.quotas.colorsLowBalance)
+            Toggle("低额度提醒", isOn: $state.quotas.colorsLowBalance)
               .labelsHidden().toggleStyle(.switch)
           }
         }

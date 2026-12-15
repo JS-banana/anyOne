@@ -51,6 +51,7 @@ final class WorkspaceNotifications: NSObject, UNUserNotificationCenterDelegate {
   private let select: @MainActor (WorkspaceNotificationTarget) -> Void
   private let launch = UUID()
   private var authorization: Task<Bool, Never>?
+  var companionVisible: () -> Bool = { false }
 
   init?(
     instance: WorkspaceInstance, select: @escaping @MainActor (WorkspaceNotificationTarget) -> Void
@@ -93,7 +94,9 @@ final class WorkspaceNotifications: NSObject, UNUserNotificationCenterDelegate {
     // The App may have returned to the foreground while macOS was asking
     // for notification permission. Don't interrupt its active terminal.
     if notification.request.content.userInfo["subcall"] != nil { return [] }
-    return [.banner, .list]
+    // The system still records background-session notifications. While the
+    // companion is visible it owns the transient UI, including quiet input.
+    return await MainActor.run { companionVisible() ? [.list] : [.banner, .list] }
   }
 
   nonisolated func userNotificationCenter(

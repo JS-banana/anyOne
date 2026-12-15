@@ -99,7 +99,7 @@ final class TerminalView: NSView {
 
   // Order the live-edge and selection query after queued input. A new key,
   // gesture or binding between submission and delivery cancels this offer.
-  func whenSafeToPresentDetails(_ action: @escaping @MainActor @Sendable () -> Void) {
+  func whenSafeToPresent(_ action: @escaping @MainActor @Sendable () -> Void) {
     guard acceptsAutomaticDetails, let input = inputSession else { return }
     let current = bindingRevision
     let revision = interactionRevision

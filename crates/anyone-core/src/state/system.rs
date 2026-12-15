@@ -9,7 +9,7 @@ const HISTORY_LIMIT: usize = 30;
 
 #[derive(Default)]
 pub(super) struct Telemetry {
-    window_visible: bool,
+    pub(super) window_visible: bool,
     enabled: bool,
     next_sample: Option<Instant>,
     sampler: SystemSampler,

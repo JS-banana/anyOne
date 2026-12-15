@@ -282,6 +282,25 @@ typedef enum AnyoneSubcallStream AnyoneSubcallStream;
 typedef uint32_t AnyoneSubcallStream;
 #endif // __STDC_VERSION__ >= 202311L
 
+enum AnyoneCompanionKind
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneCompanionNone = 0,
+  AnyoneCompanionWaiting = 1,
+  AnyoneCompanionFinished = 2,
+  AnyoneCompanionStalled = 3,
+  AnyoneCompanionLowQuota = 4,
+  AnyoneCompanionBreak = 5,
+  AnyoneCompanionRecap = 6,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneCompanionKind AnyoneCompanionKind;
+#else
+typedef uint32_t AnyoneCompanionKind;
+#endif // __STDC_VERSION__ >= 202311L
+
 enum AnyoneWorkspaceOutcome
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
@@ -686,6 +705,27 @@ typedef struct {
 } AnyoneQuotaSnapshot;
 
 /**
+ * Counts are durable. A hint is an edge, consumed with this snapshot only.
+ * No terminal text, titles, paths, or account names cross this boundary.
+ */
+typedef struct {
+  uint32_t today;
+  uint32_t yesterday;
+  AnyoneCompanionKind kind;
+  /**
+   * Local calendar day of the recap offer. Echo only after presentation.
+   */
+  uint32_t recap_day;
+  AnyoneUuid session;
+  uint64_t elapsed_seconds;
+  uint64_t subcall_id;
+  /**
+   * Valid only for AnyoneCompanionLowQuota, relative to the enclosing snapshot.
+   */
+  size_t quota_index;
+} AnyoneCompanionSnapshot;
+
+/**
  * Arrays and UTF-8 slices (NULL = absent; non-NULL with length zero = empty)
  * are owned by the core and only valid until the callback returns.
  */
@@ -741,6 +781,7 @@ typedef struct {
    * Changes when sessions enter or leave history.
    */
   uint64_t history_revision;
+  AnyoneCompanionSnapshot companion;
 } AnyoneWorkspaceSnapshot;
 
 /**
@@ -1410,6 +1451,30 @@ AnyoneStatus anyone_workspace_set_window_visible(const AnyoneWorkspace *ws,
 AnyoneStatus anyone_workspace_set_system_metrics(const AnyoneWorkspace *ws,
                                                  bool enabled,
                                                  uint64_t *request);
+
+/**
+ * Enable or drop the companion observer. A remaining-percent threshold of
+ * zero disables quota reminders. No extra worker or polling is involved.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_companion(const AnyoneWorkspace *ws,
+                                            bool enabled,
+                                            uint8_t threshold,
+                                            bool breaks,
+                                            bool recap,
+                                            uint64_t *request);
+
+/**
+ * Acknowledge a visible recap. Stale or repeated confirmations are ignored.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_companion_recap_shown(const AnyoneWorkspace *ws,
+                                                    uint32_t day,
+                                                    uint64_t *request);
 
 /**
  * Queues following a log stream (AnyoneSubcallStream value). Replaces any

@@ -53,6 +53,9 @@ final class SettingsState: ObservableObject {
   @Published var showsCompanion = true {
     didSet { main?.setCompanionVisible(showsCompanion) }
   }
+  @Published var reminders = CompanionReminders() {
+    didSet { main?.setCompanionReminders(reminders) }
+  }
   @Published var motion = true {
     didSet { main?.setCompanionMotion(motion) }
   }
@@ -72,6 +75,7 @@ final class SettingsState: ObservableObject {
     metrics = window.showsSystemMetrics
     showsCompanion = window.showsCompanion
     motion = window.companionMotion
+    reminders = window.companionReminders
     fontSize = window.terminalFont
     main = window
   }
@@ -232,12 +236,20 @@ struct WorkspaceSettings: View {
     case .companion:
       Section {
         Toggle(isOn: $state.showsCompanion) {
-          SettingCaption("显示伙伴", "在侧栏拱桥上显示 a 精灵和存活的 Agent 会话。")
+          SettingCaption("显示伙伴", "点 a 精灵查看「此刻」。隐藏后暂停伙伴提醒和完成计数。")
         }.toggleStyle(.switch).accessibilityLabel("显示伙伴")
         Toggle(isOn: $state.motion) {
           SettingCaption("伙伴动效", "输入、滚动、低电量模式或开启「减少动态效果」时保持静止。")
         }.toggleStyle(.switch).accessibilityLabel("伙伴动效").disabled(!state.showsCompanion)
       }
+      Section("可选提醒") {
+        Toggle(isOn: $state.reminders.breaks) {
+          SettingCaption("作息提醒", "窗口连续在前台 3 小时后，下一次工作区更新时提醒休息。")
+        }.accessibilityLabel("作息提醒")
+        Toggle(isOn: $state.reminders.recap) {
+          SettingCaption("昨日回顾", "昨天有完成记录时，今天首次打开工作区会看到完成轮数。")
+        }.accessibilityLabel("昨日回顾")
+      }.toggleStyle(.switch).disabled(!state.showsCompanion)
     case .subcalls:
       Section {
         Toggle(isOn: state.subcall(\.autoOpen)) {

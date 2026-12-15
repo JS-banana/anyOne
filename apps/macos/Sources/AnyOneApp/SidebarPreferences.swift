@@ -5,9 +5,16 @@ struct SubcallPreferences: Equatable, Sendable {
   var alerts = false
 }
 
+struct CompanionReminders: Equatable, Sendable {
+  var breaks = false
+  var recap = false
+}
+
 struct SidebarPreferences: Sendable {
   private static let metricsKey = "workspaceSystemMetrics"
   private static let companionKey = "workspaceShowsCompanion"
+  private static let breaksKey = "workspaceCompanionBreaks"
+  private static let recapKey = "workspaceCompanionRecap"
   private static let motionKey = "workspaceCompanionMotion"
   private static let autoOpenKey = "workspaceSubcallAutoOpen"
   private static let alertsKey = "workspaceSubcallAlerts"
@@ -20,6 +27,7 @@ struct SidebarPreferences: Sendable {
   var quotas = QuotaPreferences()
   var showsCompanion = true
   var companionMotion = true
+  var reminders = CompanionReminders()
   var collapsed: Set<Int64> = []
   var subcalls = SubcallPreferences()
 
@@ -34,6 +42,8 @@ struct SidebarPreferences: Sendable {
       quotas: QuotaPreferences.load(for: instance),
       showsCompanion: defaults.object(forKey: companionKey) as? Bool ?? true,
       companionMotion: defaults.object(forKey: motionKey) as? Bool ?? true,
+      reminders: .init(
+        breaks: defaults.bool(forKey: breaksKey), recap: defaults.bool(forKey: recapKey)),
       collapsed: Set(ids.compactMap { Int64($0) }),
       subcalls: .init(
         autoOpen: defaults.bool(forKey: autoOpenKey), alerts: defaults.bool(forKey: alertsKey)))
@@ -50,6 +60,14 @@ struct SidebarPreferences: Sendable {
   static func save(systemMetrics: Bool, for instance: WorkspaceInstance) {
     guard instance == .standard else { return }
     queue.async { UserDefaults.standard.set(systemMetrics, forKey: metricsKey) }
+  }
+
+  static func save(reminders: CompanionReminders, for instance: WorkspaceInstance) {
+    guard instance == .standard else { return }
+    queue.async {
+      UserDefaults.standard.set(reminders.breaks, forKey: breaksKey)
+      UserDefaults.standard.set(reminders.recap, forKey: recapKey)
+    }
   }
 
   static func save(showsCompanion: Bool) {

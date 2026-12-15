@@ -3,6 +3,7 @@
 mod attach;
 mod closing;
 mod commands;
+mod companion;
 mod daemon_update;
 mod git_changes;
 mod history;
@@ -32,6 +33,7 @@ pub use crate::{
 };
 pub use anyoned::protocol::{Size, Uuid};
 use commands::Action;
+pub use companion::{CompanionEvent, CompanionSettings, CompanionSnapshot};
 pub use history::ArchivedSession;
 pub(crate) use instance::has_open_app_lock;
 use model::State;

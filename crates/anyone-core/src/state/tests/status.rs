@@ -218,7 +218,7 @@ fn codex_reports_drive_lifecycle_unread_notifications_and_sleep() {
     assert!(stored_unread());
     assert_eq!(
         notice(&mut client, uuid, "codex · 已完成").title,
-        "Terminal prompt"
+        "会话提醒"
     );
     send(&client, b"round\n");
     let (_, ready) = status_after(&mut client, uuid, ready.last_active_at, Lifecycle::Ready);
@@ -441,9 +441,15 @@ fn terminal_notifications_fall_back_only_until_a_root_program_report() {
         client.snapshot(|s| session(s, uuid).is_some_and(|s| s.title.as_deref() == Some(command)));
     };
     send(&mut client, "nine");
-    notice(&mut client, uuid, "fallback nine");
+    assert_eq!(
+        notice(&mut client, uuid, "codex · 有新通知").title,
+        "会话提醒"
+    );
     send(&mut client, "seven");
-    notice(&mut client, uuid, "fallback 777");
+    assert_eq!(
+        notice(&mut client, uuid, "codex · 有新通知").title,
+        "会话提醒"
+    );
     send(&mut client, "root");
     assert_no_notices(&mut client);
     let seen = db(&f.home)
@@ -839,7 +845,7 @@ fn activity_watermark_preserves_delayed_auth_and_checks_each_terminal_notificati
         .unwrap();
     assert_eq!(
         &*notices.lock().unwrap(),
-        &["background", "background again"]
+        &["claude · 有新通知", "claude · 有新通知"]
     );
     state.sessions[0].pending_auth = None;
     state.trim_foreground(at(35));

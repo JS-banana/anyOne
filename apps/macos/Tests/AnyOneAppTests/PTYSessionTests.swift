@@ -116,7 +116,8 @@ struct PTYSessionTests {
         try await until { !received.isEmpty }
         #expect(!loaded)
         #expect(received.count == 1 && received.first?.session == id)
-        #expect(received.first?.body == "First live message")
+        #expect(received.first?.title == "会话提醒")
+        #expect(received.first?.body == "终端 · 有新通知")
       } catch {
         releasePreferences.signal()
         await preferences.value
@@ -970,16 +971,16 @@ extension PTYSessionTests {
       #expect(view.acceptsAutomaticDetails)
       view.sendInput = send
       var offers: [String] = []
-      view.whenSafeToPresentDetails { offers.append("interrupted") }
+      view.whenSafeToPresent { offers.append("interrupted") }
       view.noteInteraction()
-      view.whenSafeToPresentDetails { offers.append("typing") }
+      view.whenSafeToPresent { offers.append("typing") }
       view.setMarkedText(
         "zhong", selectedRange: .init(location: 5, length: 0), replacementRange: .init())
       view.noteInteraction(submitted: true)
-      view.whenSafeToPresentDetails { offers.append("composing") }
+      view.whenSafeToPresent { offers.append("composing") }
       #expect(view.hasMarkedText())
       view.unmarkText()
-      view.whenSafeToPresentDetails { offers.append("idle") }
+      view.whenSafeToPresent { offers.append("idle") }
       try await until { offers.contains("idle") }
       #expect(offers == ["idle"])
       view.selectAll(nil)
@@ -991,7 +992,7 @@ extension PTYSessionTests {
       #expect(text?.contains(project.name) == true)
       #expect(!ready)
       view.noteInteraction(submitted: true)
-      view.whenSafeToPresentDetails { offers.append("selected") }
+      view.whenSafeToPresent { offers.append("selected") }
       view.enqueueInput {}
       try await until { !view.hasPendingInput }
       #expect(offers == ["idle"])

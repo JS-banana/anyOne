@@ -518,7 +518,7 @@ fn shell_rejected_status_does_not_mute_an_ordinary_notification() {
     client.snapshot(|s| session(s, owner).is_some_and(|r| r.title.as_deref() == Some("armed")));
     io.write(id,b"printf '\\033]7501;state=working:app=codex\\007\\033]777;notify;terminal;ordinary\\007'\n").unwrap();
     client.wait(
-        |e| matches!(e, Seen::Notification(who,note) if *who==owner && note.body=="ordinary"),
+        |e| matches!(e, Seen::Notification(who,note) if *who==owner && note.body=="终端 · 有新通知" && note.title=="会话提醒"),
     );
     let close = client.workspace.close_session(owner).unwrap();
     client.result(close).unwrap();

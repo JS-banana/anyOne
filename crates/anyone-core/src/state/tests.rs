@@ -1,5 +1,6 @@
 pub(super) mod benchmark;
 mod commands;
+mod companion;
 mod daemon_update;
 mod history;
 mod metadata;
@@ -118,7 +119,7 @@ impl Fixture {
 #[derive(Debug)]
 enum Seen {
     VendorRoundDrained(Uuid),
-    Snapshot(WorkspaceSnapshot, Instant, libc::mach_port_t),
+    Snapshot(Box<WorkspaceSnapshot>, Instant, libc::mach_port_t),
     Command(CommandId, Result<Outcome, Error>),
     History(CommandId, Vec<ArchivedSession>),
     Warning(Error),
@@ -191,7 +192,7 @@ impl Client {
                         assert_eq!(thread::current().name(), Some("anyone-state"));
                         // SAFETY: the returned port names this live worker's Mach thread.
                         let port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
-                        Seen::Snapshot(s.clone(), Instant::now(), port)
+                        Seen::Snapshot(Box::new(s.clone()), Instant::now(), port)
                     }
                     Event::Command { request, result } => Seen::Command(request, result),
                     Event::Changes { .. } => return,
@@ -268,7 +269,7 @@ impl Client {
         match self
             .wait(|event| matches!(event, Seen::Snapshot(snapshot, ..) if predicate(snapshot)))
         {
-            Seen::Snapshot(snapshot, time, thread) => (snapshot, time, thread),
+            Seen::Snapshot(snapshot, time, thread) => (*snapshot, time, thread),
             _ => unreachable!(),
         }
     }

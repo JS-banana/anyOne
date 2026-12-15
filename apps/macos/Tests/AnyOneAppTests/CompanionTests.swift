@@ -30,22 +30,21 @@ struct CompanionTests {
       environmentRefresh: nil)
   }
 
-  @Test func aNewRequestWinsOverACompletionAndIsNotRepeated() {
-    let previous = snapshot([
-      row(a, AnyoneRunning.rawValue), row(b, AnyoneRunning.rawValue, core: 20),
-    ])
+  @Test func noticesShowOnlyAllowedLabelsAndAreBoundToTheOriginalAttachment() throws {
     let done = row(a, AnyoneReady.rawValue, unread: true)
     let waiting = row(b, AnyoneWaitingPermission.rawValue, core: 20)
     let batch = snapshot([done, waiting])
-    let cue = CompanionCue.next(in: batch, after: previous)
-    #expect(cue?.id == b && cue?.mood == .waiting)
-    #expect(CompanionCue.next(in: batch, after: batch) == nil)
-    #expect(CompanionCue.next(in: batch, after: nil) == nil)
-    #expect(CompanionCue.next(in: batch, after: snapshot(previous.sessions, active: false)) == nil)
-    #expect(
-      CompanionCue.next(in: snapshot([done, waiting], active: false), after: previous) == nil)
-    #expect(CompanionCue.next(in: snapshot([done], focused: a), after: previous) == nil)
-    #expect(CompanionCue.next(in: snapshot([done]), after: previous)?.mood == .finished)
+    let now = Date()
+    let notice = try #require(CompanionNotice(.waiting(b), in: batch, now: now))
+    #expect(notice.cue?.id == b && notice.pose == .waiting)
+    #expect(notice.message == "pi 等你确认权限")
+    let finished = try #require(CompanionNotice(.finished(a, 720), in: batch, now: now))
+    #expect(finished.message == "pi 已完成 · 12 分钟" && finished.pose == .finished)
+    #expect(CompanionNotice(.finished(a, 720), in: snapshot([done], focused: a), now: now) == nil)
+    let replaced = row(b, AnyoneWaitingPermission.rawValue, core: 21)
+    #expect(CompanionNotice(.waiting(b), in: snapshot([replaced]), now: now) != notice)
+    let invalid = row(b, AnyoneWaitingAuth.rawValue, agent: "do not display /path")
+    #expect(CompanionNotice(.waiting(b), in: snapshot([invalid]), now: now) == nil)
     let pending = WorkspaceSidebarContent(snapshot: snapshot([done]))
     #expect(pending.activity.next == a && pending.activity.label == "1 未读")
     let active = WorkspaceSidebarContent(snapshot: batch)
@@ -64,7 +63,7 @@ struct CompanionTests {
       main.setSidebarPreferences(
         .init(companionMotion: enabled, collapsed: [1]), persist: false)
       let revision = main.selectionRevision
-      main.showCompanion()
+      main.performCompanionAction(.locate)
       #expect(main.selection == a)
       #expect(main.selectionRevision == revision)
       #expect(main.visibleSessionIDs.contains(a))
@@ -88,6 +87,8 @@ struct CompanionTests {
     let revision = main.selectionRevision
     let other = try #require(WorkspaceSidebarContent(snapshot: source).bridge.last)
     main.visitBridge(other)
+    main.performCompanionAction(.waiting)
+    main.performCompanionAction(.locate)
     #expect(main.selection == a && input.hasMarkedText())
     main.jumpToActivity()
     #expect(main.selection == a && main.selectionRevision == revision)
@@ -98,7 +99,6 @@ struct CompanionTests {
   }
 
   @Test func aNewUnreadResultCanShareTheRailWithAnActiveChild() {
-    let prior = snapshot([row(a, AnyoneReady.rawValue)])
     var parent = row(a, AnyoneReady.rawValue, unread: true)
     parent.extraRunningSubcalls = 1
     let result = snapshot([parent])
@@ -106,12 +106,8 @@ struct CompanionTests {
     #expect(activity.working == [a])
     #expect(activity.completed == [a])
     #expect(activity.label == "1 未读" && activity.next == a)
-    // A short turn can start and finish between two sidebar snapshots.
-    let cue = CompanionCue.next(in: result, after: prior)
+    let cue = CompanionNotice(.finished(a, 130), in: result, now: Date())?.cue
     #expect(cue?.id == a && cue?.mood == .finished)
-    #expect(CompanionCue.next(in: result, after: result) == nil)
-    #expect(CompanionCue.next(in: result, after: nil) == nil)
-    #expect(CompanionCue.next(in: snapshot([parent], focused: a), after: prior) == nil)
   }
 
   @Test func shellFeedbackFollowsItsForegroundAgentWithoutClaimingUnreadResults() {
@@ -123,28 +119,64 @@ struct CompanionTests {
     shell.shellAgent = .init(kind: "pi", status: AnyoneWaitingPermission.rawValue)
     let prompt = snapshot([shell])
     #expect(WorkspaceSidebarContent(snapshot: prompt).activity.waiting == [a])
-    #expect(CompanionCue.next(in: prompt, after: running)?.mood == .waiting)
-    #expect(CompanionCue.next(in: prompt, after: prompt) == nil)
+    #expect(CompanionNotice(.waiting(a), in: prompt, now: Date())?.message == "pi 等你确认权限")
     let returned = snapshot([base])
     #expect(WorkspaceSidebarContent(snapshot: returned).activity.next == nil)
-    #expect(CompanionCue.next(in: returned, after: running) == nil)
-    #expect(CompanionCue.next(in: returned, after: prompt) == nil)
+    #expect(CompanionNotice(.waiting(a), in: returned, now: Date()) == nil)
   }
 
-  @Test func aDifferentAttachmentOrDisplacedSessionCannotSendTheCompanion() {
-    let old = snapshot([row(a, AnyoneRunning.rawValue)])
+  @Test func staleAndDisplacedTargetsCannotBeRevealed() {
     for session in [
       row(a, AnyoneWaitingQuestion.rawValue, core: nil),
-      row(a, AnyoneWaitingAuth.rawValue, core: 19),
       row(a, AnyoneWaitingQuestion.rawValue, displaced: true), row(a, AnyoneReady.rawValue),
       row(a, AnyoneDormant.rawValue, unread: true), row(b, AnyoneWaitingPermission.rawValue),
     ] {
-      #expect(CompanionCue.next(in: snapshot([session]), after: old) == nil)
+      #expect(CompanionNotice(.waiting(a), in: snapshot([session]), now: Date()) == nil)
     }
-    let displaced = snapshot([row(a, AnyoneRunning.rawValue, displaced: true)])
-    #expect(
-      CompanionCue.next(in: snapshot([row(a, AnyoneWaitingQuestion.rawValue)]), after: displaced)
-        == nil)
+  }
+
+  @Test func quotaNoticeIsCopiedBeforeAnotherSnapshotAndNeverIdentifiesTheAccount() throws {
+    let now = Date()
+    var sample = snapshot([])
+    let limit = WorkspaceSnapshot.Quota(
+      agentKind: "agy", accountID: 9402, window: "3p-5h",
+      usedPercent: 89, resetsAt: now.addingTimeInterval(7200), observedAt: now)
+    sample.quotas = [limit]
+    var raw = AnyoneCompanionSnapshot()
+    raw.kind = AnyoneCompanionLowQuota.rawValue
+    let event = try #require(CompanionEvent(raw, quotas: sample.quotas))
+    let notice = try #require(CompanionNotice(event, in: sample, now: now))
+    #expect(notice.headline == "agy 第三方 5h 剩 11%" && notice.pose == .low)
+    #expect(notice.detail.contains("重置") && !notice.message.contains("9402"))
+    raw.quota_index = 8
+    #expect(CompanionEvent(raw, quotas: sample.quotas) == nil)
+    #expect(CompanionNotice(event, in: sample, now: now.addingTimeInterval(7200)) == nil)
+    sample.quotas = []
+    #expect(CompanionNotice(event, in: sample, now: now) == nil)
+  }
+
+  @Test func overviewKeepsCountersIndependentOfCollapsedRows() {
+    _ = NSApplication.shared
+    var sample = snapshot([
+      row(a, AnyoneRunning.rawValue), row(b, AnyoneWaitingQuestion.rawValue, core: 20),
+    ])
+    sample.completedToday = 7
+    sample.completedYesterday = 4
+    let sidebar = WorkspaceSidebarContent(snapshot: sample, collapsed: [1])
+    let panel = CompanionOverview(
+      activity: sidebar.activity, snapshot: sample, display: .init(), recap: false, now: Date())
+    #expect(panel.today == 7 && panel.yesterday == nil && panel.pools.isEmpty)
+    #expect(panel.activity.waiting == [b] && panel.activity.working == [a])
+    let main = MainWindow(size: .init(width: 840, height: 580))
+    defer { main.window.close() }
+    main.showSnapshot(sample, selected: a, collapsed: [1], now: Date(), preview: nil)
+    main.performCompanionAction(.waiting)
+    #expect(main.selection == b && main.visibleSessionIDs.contains(b))
+    main.performCompanionAction(.running)
+    #expect(main.selection == a)
+    main.setCompanionVisible(false)
+    main.performCompanionAction(.waiting)
+    #expect(main.selection == a)
   }
 
   @Test func bridgeKeepsProjectOrderAndExcludesUnavailableSessions() throws {
@@ -339,9 +371,8 @@ struct CompanionTests {
     dock.display(.finished)
     #expect(dock.artwork?.face.animation(forKey: "look")?.beginTime == start)
     sidebar.companionMotion = false
-    guide.update(
-      snapshot: source, previous: nil, window: window, sidebar: sidebar, terminal: nil,
-      selected: nil, canPresent: true)
+    guide.cancel()
+    #expect(!guide.present(cue, in: window, sidebar: sidebar, terminal: nil, selected: nil))
     #expect(light.superview == nil && guide.current == nil && !dock.isHidden)
     #expect(dock.artwork?.face.animationKeys()?.isEmpty != false)
     #expect(window.firstResponder === text && dock.hitTest(.zero) == nil)

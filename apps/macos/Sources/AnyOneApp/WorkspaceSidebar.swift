@@ -13,6 +13,7 @@ final class SidebarState {
   var companionMotion = true
   var showsCompanion = true
   var animateBridge = false
+  var noticePose: CompanionArtwork.Pose?
   var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
   private var tracksVisible = false
   var daemonRestartRequested = false
@@ -174,7 +175,7 @@ struct WorkspaceSidebar: View {
     return VStack(spacing: 0) {
       if state.showsCompanion {
         ZStack(alignment: .top) {
-          badge(mood)
+          badge(state.noticePose ?? mood)
           SidebarSignal(
             points: state.content.bridge, selected: state.content.selected,
             animate: state.animateBridge && !reduceMotion, visit: visitBridge
@@ -219,14 +220,8 @@ struct WorkspaceSidebar: View {
   }
 
   private func badge(_ mood: CompanionArtwork.Pose) -> some View {
-    let empty = state.content.groups.isEmpty
-    let active = state.content.activity.next != nil
-    let title =
-      empty
-      ? "选择项目文件夹"
-      : state.content.selected != nil
-        ? "指向光标行或当前会话" : active ? "定位活动会话" : "选择启动预设"
-    return Button(action: empty ? addProject : showCompanion) {
+    let title = "查看此刻"
+    return Button(action: showCompanion) {
       CompanionBadge(mood: mood) { state.companion = $0 }
         .frame(width: 36, height: 36)
         .allowsHitTesting(false)

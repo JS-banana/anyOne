@@ -79,6 +79,20 @@ impl Lifecycle {
     }
 }
 
+// Both the title and OSC 9/777 payload can contain prompts or paths. Keep
+// terminal protocol data inside the terminal, including for the fallback.
+fn session_notification(agent: &str, status: &str) -> Notification {
+    use crate::agents::AgentKind;
+    let label = match AgentKind::parse(agent) {
+        None | Some(AgentKind::Shell) => "终端",
+        Some(kind) => kind.as_str(),
+    };
+    Notification {
+        title: "会话提醒".into(),
+        body: format!("{label} · {status}"),
+    }
+}
+
 impl State {
     pub(super) fn record_foreground(&mut self, at: Instant) {
         let focused = if self.app_active { self.focused } else { None };
@@ -173,7 +187,11 @@ impl State {
                 if notification.has_user_input
                     && foreground_at(&self.foreground, notification.at) != Some(s.uuid)
                 {
-                    (self.events)(Event::Notification(s.uuid, &notification.note, None));
+                    (self.events)(Event::Notification(
+                        s.uuid,
+                        &session_notification(&s.row.agent_kind, "有新通知"),
+                        None,
+                    ));
                 }
             }
         }
@@ -195,6 +213,7 @@ impl State {
         let mut notifications = Vec::new();
         let mut changed = false;
         let mut running_since = Vec::new();
+        let mut reactions = Vec::new();
         let mut read_title = false;
         let mut scan_subcalls = false;
         let mut transcript_boundary = false;
@@ -237,6 +256,13 @@ impl State {
                 if next == Lifecycle::Running && !summary.replay_baseline && summary.exit.is_none()
                 {
                     running_since.push(change.at);
+                }
+                if self.companion.is_some()
+                    && !s.displaced
+                    && !summary.replay_baseline
+                    && change.has_user_input
+                {
+                    reactions.push((lifecycle, next, change.at));
                 }
                 if !summary.replay_baseline
                     && change.has_user_input
@@ -285,6 +311,18 @@ impl State {
             s.row.last_active_at = time;
             self.push.pending = true;
         }
+        if !reactions.is_empty()
+            && let (Some(observer), Some(core)) = (&mut self.companion, s.core_id)
+        {
+            let wall = model::now()?;
+            let completions = observer.record(core, &reactions, wall);
+            if !completions.is_empty() {
+                match self.store.companion_totals(wall, &completions) {
+                    Ok(totals) => observer.totals = totals,
+                    Err(error) => (self.events)(Event::Warning(error.into())),
+                }
+            }
+        }
         for since in running_since {
             s.schedule_vendor_lookup(since);
         }
@@ -303,16 +341,9 @@ impl State {
         }
         let s = &self.sessions[index];
         for body in notifications {
-            let title = s
-                .display_title()
-                .filter(|title| !title.trim().is_empty())
-                .unwrap_or("新会话");
             (self.events)(Event::Notification(
                 s.uuid,
-                &Notification {
-                    title: title.to_owned(),
-                    body: format!("{} · {body}", s.row.agent_kind),
-                },
+                &session_notification(&s.row.agent_kind, body),
                 None,
             ));
         }
