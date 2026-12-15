@@ -223,7 +223,7 @@ private struct WorkspaceHistoryView: View {
       HStack(spacing: Self.columnSpacing) {
         AgentIcon(agent: item.agent, size: 18)
           .frame(width: 25, height: 25)
-          .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+          .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
           .accessibilityLabel(AgentAppearance.name(item.agent))
         VStack(alignment: .leading, spacing: 3) {
           HStack(spacing: Self.columnSpacing) {
@@ -272,7 +272,7 @@ private final class WorkspaceHistoryHostingView: NSHostingView<WorkspaceHistoryV
 }
 
 @MainActor
-final class WorkspaceHistoryContent: NSView, NSSearchFieldDelegate {
+final class WorkspaceHistoryContent: ThemePane, NSSearchFieldDelegate {
   static let width: CGFloat = 400
   private static let inset: CGFloat = 12
   private static let searchHeight: CGFloat = 24
@@ -282,8 +282,7 @@ final class WorkspaceHistoryContent: NSView, NSSearchFieldDelegate {
 
   init(state: WorkspaceHistoryState) {
     self.state = state
-    super.init(frame: NSRect(origin: .zero, size: Self.contentSize(for: state)))
-    SidebarAppearance.setListBackground(self)
+    super.init(Theme.popover, frame: NSRect(origin: .zero, size: Self.contentSize(for: state)))
     let placeholder = "搜索项目、标题、Agent 或模型"
     searchField.placeholderString = placeholder
     searchField.setAccessibilityLabel(placeholder)

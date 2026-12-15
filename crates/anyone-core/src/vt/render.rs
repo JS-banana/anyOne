@@ -228,8 +228,92 @@ struct Cursor {
     style: c_int,
 }
 
-// Host theme accent, alongside the foreground/background resolved by the VT.
-const SELECTION_BACKGROUND: u32 = u32::from_le_bytes([46, 67, 110, 255]);
+/// Terminal defaults, in 0xRRGGBB (without alpha). ANSI entries 0–7 are the
+/// standard colors and 8–15 are the bright colors. Explicit OSC overrides
+/// stay in effect until the program resets them.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnyoneTerminalTheme {
+    pub foreground: u32,
+    pub background: u32,
+    pub cursor: u32,
+    pub selection: u32,
+    pub ansi: [u32; 16],
+}
+
+impl Default for AnyoneTerminalTheme {
+    fn default() -> Self {
+        Self {
+            foreground: 0xcdd3de,
+            background: 0x1b1d2b,
+            cursor: 0xf2d5cf,
+            selection: 0x2e436e,
+            // Match the 16 defaults of the pinned VT engine.
+            ansi: [
+                0x1d1f21, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6,
+                0x666666, 0xd54e53, 0xb9ca4a, 0xe7c547, 0x7aa6da, 0xc397d8, 0x70c0b1, 0xeaeaea,
+            ],
+        }
+    }
+}
+
+impl AnyoneTerminalTheme {
+    pub(crate) fn valid(&self) -> bool {
+        [
+            self.foreground,
+            self.background,
+            self.cursor,
+            self.selection,
+        ]
+        .into_iter()
+        .chain(self.ansi)
+        .all(|color| color <= 0xffffff)
+    }
+}
+
+fn rgb(color: u32) -> [u8; 3] {
+    let [_, r, g, b] = color.to_be_bytes();
+    [r, g, b]
+}
+
+impl Terminal {
+    pub(crate) fn set_theme(&mut self, theme: &AnyoneTerminalTheme) -> bool {
+        let handle = self.handle.as_ptr();
+        let mut palette = [[0u8; 3]; 256];
+        // SAFETY: exclusive, live handle. terminal.h data 25 copies 256
+        // default RGBs (not the effective palette with program overrides).
+        // Options 12–15 copy the RGBs synchronously. Keep 16–255 unchanged.
+        unsafe {
+            if super::ghostty_terminal_get(handle, 25, ptr::from_mut(&mut palette).cast())
+                != SUCCESS
+            {
+                return false;
+            }
+            for (entry, color) in palette.iter_mut().zip(theme.ansi) {
+                *entry = rgb(color);
+            }
+            for (opt, color) in [
+                (12, theme.foreground),
+                (13, theme.background),
+                (14, theme.cursor),
+            ] {
+                if super::ghostty_terminal_set(handle, opt, rgb(color).as_ptr().cast()) != SUCCESS {
+                    return false;
+                }
+            }
+            if super::ghostty_terminal_set(handle, 15, palette.as_ptr().cast()) != SUCCESS {
+                return false;
+            }
+        }
+        self.selection_background = rgba(rgb(theme.selection));
+        // Even a palette-only or selection-only change invalidates flattened
+        // rows. Keep the shared glyphs and any outstanding frame borrow.
+        if let Some(render) = &mut self.render {
+            render.last = None;
+        }
+        true
+    }
+}
 
 #[repr(C)]
 struct Colors {
@@ -440,7 +524,6 @@ impl Render {
         out.cursor = key.cursor;
         out.foreground = key.fg;
         out.background = key.bg;
-        out.selection_background = SELECTION_BACKGROUND;
         out.generation = key.generation;
         if dirty == 0 && last == Some(key) && !self.copy_next {
             self.last = last;
@@ -504,7 +587,7 @@ impl Render {
                         };
                         selected.start -= usize::from(is_wide_tail(selected.start));
                         selected.end += usize::from(is_wide_tail(selected.end));
-                        let bg = luminance(SELECTION_BACKGROUND);
+                        let bg = luminance(out.selection_background);
                         for cell in &mut cached[selected] {
                             cell.flags |= ANYONE_CELL_SELECTED;
                             if cell.foreground != key.fg {
@@ -711,6 +794,7 @@ impl Terminal {
         }
         let checkpoint = (atlas.next, atlas.pending.len());
         let has_selection = self.has_render_selection();
+        out.selection_background = self.selection_background;
         let result = self
             .render
             .as_mut()

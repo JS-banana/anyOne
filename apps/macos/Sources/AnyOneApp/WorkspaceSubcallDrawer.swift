@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class WorkspaceSubcallDrawer: NSView {
+final class WorkspaceSubcallDrawer: ThemePane {
   static let minimumWidth: CGFloat = 360
   private(set) var call: WorkspaceSnapshot.Subcall
   private var buffer: WorkspaceSubcallLogBuffer
@@ -39,9 +39,7 @@ final class WorkspaceSubcallDrawer: NSView {
     buffer = WorkspaceSubcallLogBuffer(id: call.id)
     // The terminal pane assigns the final frame in layout(). AppKit can lay
     // out the drawer's stacks before then, so start with room for the insets.
-    super.init(frame: NSRect(x: 0, y: 0, width: Self.minimumWidth, height: 180))
-    wantsLayer = true
-    layer?.backgroundColor = NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1).cgColor
+    super.init(Theme.panel, frame: NSRect(x: 0, y: 0, width: Self.minimumWidth, height: 180))
     setAccessibilityRole(.group)
     setAccessibilityLabel("子调用详情")
 
@@ -138,9 +136,7 @@ final class WorkspaceSubcallDrawer: NSView {
 
     let separator = NSBox()
     separator.boxType = .separator
-    let edge = NSView()
-    edge.wantsLayer = true
-    edge.layer?.backgroundColor = NSColor(srgbRed: 0.31, green: 0.35, blue: 0.42, alpha: 1).cgColor
+    let edge = ThemePane(Theme.separator)
     for view in [details, separator, scrollView, placeholder, edge] {
       view.translatesAutoresizingMaskIntoConstraints = false
       addSubview(view)
@@ -218,12 +214,9 @@ final class WorkspaceSubcallDrawer: NSView {
     if let issue = WorkspacePresentation.subcallWarning(call) {
       let message = issue.message(
         line: call.agentKind == "agy" && timeline != nil ? nil : call.warningLine)
-      let rgb = issue.rgb
       warning.stringValue = issue == .log ? "⚠ \(message)" : message
       warning.toolTip = message
-      warning.textColor = NSColor(
-        srgbRed: CGFloat((rgb >> 16) & 0xff) / 255,
-        green: CGFloat((rgb >> 8) & 0xff) / 255, blue: CGFloat(rgb & 0xff) / 255, alpha: 1)
+      warning.textColor = issue.tone.native
       warning.isHidden = false
     } else {
       warning.isHidden = true

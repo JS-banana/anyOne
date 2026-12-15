@@ -1030,7 +1030,7 @@ extension PTYSessionTests {
             _ = try await createPair(workspace, project: id, preset: profile.id, cwd: second)
           }
           try await until { workspace.snapshot?.sessions.filter { $0.coreID != nil }.count == 2 }
-          view.setFontSize(TerminalFontSize(points))
+          view.setFontSize(TerminalFont(points))
           view.updateSurface(surface, attached: true, showing: false)
           let match = await onUtility {
             let grid = surface.grid(TerminalFonts(scale: 1, size: .init(points)).metrics)
@@ -1097,7 +1097,7 @@ extension PTYSessionTests {
       @MainActor func waitForGrids(_ points: Int, surface: TerminalSurfaceSize) async throws {
         try await until { view.fontSize.points == points }
         let measured = await onUtility {
-          let metrics = TerminalFonts(scale: surface.scale, size: TerminalFontSize(points)).metrics
+          let metrics = TerminalFonts(scale: surface.scale, size: TerminalFont(points)).metrics
           let grid = surface.grid(metrics)
           let limit = ContinuousClock.now + .seconds(4)
           repeat {
@@ -1127,7 +1127,7 @@ extension PTYSessionTests {
       try zoom(24, "=")
       try zoom(24, "+", shift: true)
       try zoom(24, "+")
-      #expect(main.terminalFontSize.points == 17)
+      #expect(main.terminalFont.points == 17)
       #expect(main.validateMenuItem(reset))
       try await waitForGrids(17, surface: surface)
       main.selectSession(two)

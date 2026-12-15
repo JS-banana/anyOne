@@ -24,8 +24,8 @@ struct RemainingQuotaStrip: View {
       .font(.system(size: dense ? 11 : 12, weight: .medium).monospacedDigit())
       .lineLimit(1)
       .frame(width: WorkspaceToolbarLayout.quotaWidth, height: 28)
-      .background(Color.white.opacity(0.055), in: Capsule())
-      .overlay(Capsule().strokeBorder(.white.opacity(0.10)))
+      .background(Color.primary.opacity(0.055), in: Capsule())
+      .overlay(Capsule().strokeBorder(.primary.opacity(0.10)))
       .contentShape(Capsule())
     }
     .buttonStyle(.plain)
@@ -37,7 +37,7 @@ struct RemainingQuotaStrip: View {
   }
 
   private var rule: some View {
-    Rectangle().fill(.white.opacity(0.20)).frame(width: 1, height: 13)
+    Rectangle().fill(.primary.opacity(0.20)).frame(width: 1, height: 13)
   }
 
 }
@@ -53,9 +53,9 @@ struct QuotaReading: View {
     let color: Color =
       switch limit.severity {
       case .normal:
-        limit.window == .fiveHours ? SidebarAppearance.highlight : SidebarAppearance.color(0x78dbaf)
+        limit.window == .fiveHours ? SidebarAppearance.highlight : Theme.success.color
       case .amber: SidebarAppearance.amber
-      case .red: SidebarAppearance.color(0xff858c)
+      case .red: Theme.error.color
       }
     let fraction = CGFloat(limit.displayPercent ?? 0) / 100
     HStack(spacing: dense ? 4 : 7) {

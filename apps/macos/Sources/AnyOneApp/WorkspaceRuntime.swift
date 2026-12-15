@@ -358,6 +358,7 @@ final class WorkspaceRuntime {
 
   static func open(
     home: URL? = nil, daemonURL: URL? = nil, refreshEnvironment: Bool = true,
+    terminalStyle: TerminalStyle = TerminalStyle(),
     onDiagnostic: ((WorkspaceDiagnostic) -> Void)? = nil,
     onNotification: ((WorkspaceNotification) -> Void)? = nil
   ) async throws(WorkspaceError) -> WorkspaceRuntime {
@@ -381,6 +382,9 @@ final class WorkspaceRuntime {
           home: home, daemonURL: daemonURL, refreshEnvironment: refreshEnvironment, events: events)
         let terminal = anyone_workspace_runtime(handle.raw).map {
           TerminalRuntime(borrowing: $0, workspace: handle)
+        }
+        if let terminal, !terminalStyle.apply(to: terminal) {
+          return .failure(WorkspaceError(status: AnyoneSystemError.rawValue, detail: "无法设置终端配色。"))
         }
         return .success((handle, terminal))
       } catch {

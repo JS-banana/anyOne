@@ -12,8 +12,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     rootView: WorkspaceSidebar(state: sidebarState))
   private var sidebar: NSSplitViewItem { split.splitViewItems[0] }
   private var sidebarPreferences = SidebarPreferences()
-  private(set) var terminalFontSize = TerminalFontSize.standard
-  var onTerminalFontSizeChanged: ((TerminalFontSize) -> Void)?
+  private(set) var appearancePreferences = AppearancePreferences()
+  private(set) var terminalFont = TerminalFont.standard
+  var onTerminalFontChanged: ((TerminalFont) -> Void)?
   private var restoringSidebar = false
   private var sidebarTarget: Bool?
   private var sidebarCollapseObservation: NSKeyValueObservation?
@@ -110,7 +111,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       }
     }
     let content = NSViewController()
-    let root = Self.pane(color: NSColor(srgbRed: 0.10, green: 0.11, blue: 0.14, alpha: 1))
+    let root = ThemePane(Theme.surface)
     content.view = root
 
     split.splitView.isVertical = true
@@ -147,7 +148,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       welcome.isHidden = true
     }
 
-    let topBar = Self.pane(color: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.17, alpha: 1))
+    let topBar = ThemePane(Theme.panel)
     toggle.target = self
     toggle.action = #selector(toggleSidebar(_:))
     toggle.isBordered = false
@@ -204,9 +205,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     window.title = instance.title("anyOne")
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
-    window.appearance = NSAppearance(named: .darkAqua)
     window.isReleasedWhenClosed = false
     window.contentViewController = content
+    root.appearanceChanged = { [weak self] in self?.refreshTerminalStyle() }
     if let terminal { window.initialFirstResponder = terminal }
     window.setContentSize(size)
     root.layoutSubtreeIfNeeded()
@@ -258,6 +259,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
       return self?.changesPopover?.state.handle(event) == true
     }
     sidebarState.onSubcallTick = { [weak self] now in self?.subcallDrawer?.refreshTime(now) }
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(refreshTerminalStyle),
+      name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     NotificationCenter.default.addObserver(
       self, selector: #selector(sidebarResized),
       name: NSSplitView.didResizeSubviewsNotification, object: split.splitView)
@@ -493,9 +497,24 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateSidebar()
   }
 
-  func configureStandaloneFont(_ value: TerminalFontSize) {
+  func setAppearance(_ value: AppearancePreferences, persist: Bool = true) {
+    let changed = appearancePreferences != value
+    appearancePreferences = value
+    if NSApp.appearance?.name != value.mode.native?.name {
+      NSApp.appearance = value.mode.native
+    }
+    refreshTerminalStyle()
+    if persist && changed { value.save(for: window.instance) }
+  }
+
+  @objc private func refreshTerminalStyle() {
+    guard let terminal else { return }
+    terminal.setTerminalStyle(appearancePreferences.style(for: window.effectiveAppearance))
+  }
+
+  func configureStandaloneFont(_ value: TerminalFont) {
     guard workspace == nil, let terminal else { return }
-    terminalFontSize = value
+    terminalFont = value
     terminal.setFontSize(value)
     window.handleShortcut = { [weak self] action in
       guard case .fontSize = action else { return false }
@@ -503,19 +522,19 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
-  func changeTerminalFontSize(_ change: TerminalFontSize.Change) {
-    setTerminalFontSize(terminalFontSize.applying(change))
+  func changeTerminalFontSize(_ change: TerminalFont.Change) {
+    setTerminalFont(terminalFont.applying(change))
   }
 
-  func setTerminalFontSize(_ next: TerminalFontSize) {
-    guard next != terminalFontSize else { return }
-    terminalFontSize = next
+  func setTerminalFont(_ next: TerminalFont) {
+    guard next != terminalFont else { return }
+    terminalFont = next
     terminal?.setFontSize(next)
-    onTerminalFontSizeChanged?(next)
+    onTerminalFontChanged?(next)
   }
 
-  func connect(_ workspace: WorkspaceRuntime, fontSize: TerminalFontSize = .standard) {
-    terminalFontSize = fontSize
+  func connect(_ workspace: WorkspaceRuntime, fontSize: TerminalFont = .standard) {
+    terminalFont = fontSize
     self.workspace = workspace
     if titleDetail != .minimal { workspace.submit(.setSystemMetrics(true)) }
     if mainWindowVisible { workspace.submit(.setWindowVisible(true)) }
@@ -527,6 +546,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     terminal.isHidden = true
     terminalPane.install(terminal)
     self.terminal = terminal
+    refreshTerminalStyle()
     terminal.onFocusFailure = { [weak self] id, error in
       guard let self, self.selection == id else { return }
       self.focusFailure = error
@@ -1074,13 +1094,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
       && window.occlusionState.contains(.visible)
   }
 
-  private static func pane(color: NSColor) -> NSView {
-    let view = NSView()
-    view.wantsLayer = true
-    view.layer?.backgroundColor = color.cgColor
-    return view
-  }
-
 }
 
 extension MainWindow {
@@ -1232,7 +1245,7 @@ extension MainWindow {
     state.receive(rows)
     let view = WorkspaceHistoryContent(state: state)
     view.layer?.borderWidth = 1
-    view.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+    view.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.16).cgColor
     view.layer?.cornerRadius = 10
     view.layer?.shadowOpacity = 0.4
     view.layer?.shadowRadius = 10
@@ -1256,7 +1269,7 @@ extension MainWindow {
     state.receive(list, finished: true)
     let view = WorkspaceChangesHostingView(state: state)
     view.layer?.borderWidth = 1
-    view.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+    view.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.16).cgColor
     view.layer?.cornerRadius = 10
     view.layer?.shadowOpacity = 0.4
     view.layer?.shadowRadius = 10

@@ -18,9 +18,9 @@ final class WorkspaceSystemMetricsView: NSView {
   private let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .medium) as CTFont
   private var textScale: CGFloat = 2
   private var cpuLabels: [Int: CGImage] = [:]
-  private let cpuColor = NSColor(srgbRed: 0.67, green: 0.81, blue: 1, alpha: 1)
-  private let memoryColor = NSColor(srgbRed: 0.82, green: 0.71, blue: 0.94, alpha: 1)
-  private let labelColor = NSColor(srgbRed: 0.62, green: 0.64, blue: 0.69, alpha: 1)
+  private let cpuColor = Theme.cpu.native
+  private let memoryColor = Theme.memory.native
+  private let labelColor = Theme.metricsLabel.native
 
   init() {
     super.init(frame: .zero)
@@ -43,7 +43,7 @@ final class WorkspaceSystemMetricsView: NSView {
     graph.frame = CGRect(x: 55, y: 14, width: 32, height: 12)
     cpu.layer?.addSublayer(graph)
     divider.actions = ["hidden": NSNull()]
-    divider.backgroundColor = NSColor(white: 1, alpha: 0.13).cgColor
+    divider.backgroundColor = NSColor.labelColor.withAlphaComponent(0.13).cgColor
     layer?.addSublayer(divider)
     updateVisibility()
   }
@@ -55,6 +55,16 @@ final class WorkspaceSystemMetricsView: NSView {
   override func hitTest(_ point: NSPoint) -> NSView? {
     let hit = super.hitTest(point)
     return hit === self ? nil : hit
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      graph.strokeColor = cpuColor.cgColor
+      divider.backgroundColor = NSColor.labelColor.withAlphaComponent(0.13).cgColor
+      cpuLabels.removeAll(keepingCapacity: true)
+      if detail != .minimal { updateLabels(previous: WorkspaceSnapshot.SystemMetrics()) }
+    }
   }
 
   override func viewDidChangeBackingProperties() {

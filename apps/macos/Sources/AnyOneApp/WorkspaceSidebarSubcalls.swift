@@ -64,7 +64,7 @@ struct WorkspaceSidebarSubcalls: View {
           .accessibilityHidden(true)
         Text("子调用")
         if running > 0 {
-          Text("\(running) 运行中").foregroundStyle(SidebarAppearance.color(0x95c5fa))
+          Text("\(running) 运行中").foregroundStyle(Theme.link.color)
         }
         if running > 0 && ended > 0 { Text("·").accessibilityHidden(true) }
         if ended > 0 { Text("\(ended) 已结束") }
@@ -74,7 +74,7 @@ struct WorkspaceSidebarSubcalls: View {
         let alerts = row.alerts
         let label = alerts.count == 1 ? alerts[0] : "\(alerts.count) 个子调用有告警"
         Label(label, systemImage: "exclamationmark.triangle.fill")
-          .foregroundStyle(SidebarAppearance.color(warning.rgb))
+          .foregroundStyle(warning.tone.color)
           .padding(.leading, 15)
       }
       if row.extraRunningSubcalls > 0 {
@@ -160,7 +160,7 @@ struct WorkspaceSidebarSubcalls: View {
               let indicator = HStack(spacing: 3) {
                 Image(systemName: "exclamationmark.triangle.fill")
                 Text(warning.shortReason)
-              }.foregroundStyle(SidebarAppearance.color(warning.rgb))
+              }.foregroundStyle(warning.tone.color)
               ViewThatFits(in: .horizontal) {
                 HStack(spacing: 4) {
                   Text(status)
@@ -169,7 +169,7 @@ struct WorkspaceSidebarSubcalls: View {
                 HStack(spacing: 3) {
                   Text(status)
                   Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(SidebarAppearance.color(warning.rgb))
+                    .foregroundStyle(warning.tone.color)
                 }.fixedSize()
                 indicator.fixedSize()
               }

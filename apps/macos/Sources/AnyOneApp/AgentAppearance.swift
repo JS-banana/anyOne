@@ -55,7 +55,16 @@ enum AgentAppearance {
       return nil
     }
     icon.size = NSSize(width: 16, height: 16)
-    return icon
+    guard kind == "pi" || kind == "shell" else { return icon }
+    let ink = kind == "pi" ? Theme.pi.native : Theme.shell.native
+    let colored = NSImage(size: icon.size, flipped: false) { rect in
+      icon.draw(in: rect)
+      ink.setFill()
+      rect.fill(using: .sourceIn)
+      return true
+    }
+    colored.cacheMode = .never
+    return colored
   }
 }
 
@@ -65,9 +74,10 @@ struct AgentIcon: View {
 
   var body: some View {
     Image(AgentAppearance.asset(agent), bundle: .module)
-      .renderingMode(.original)
+      .renderingMode(agent == "shell" || agent == "pi" ? .template : .original)
       .resizable()
       .scaledToFit()
+      .foregroundStyle(SidebarAppearance.tint(agent))
       .frame(width: size, height: size)
       .accessibilityLabel(AgentAppearance.name(agent))
   }

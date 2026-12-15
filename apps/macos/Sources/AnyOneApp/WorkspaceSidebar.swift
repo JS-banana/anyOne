@@ -143,9 +143,10 @@ struct WorkspaceSidebar: View {
   var showShortcuts: () -> Void = {}
   var registerShortcuts: (NSView) -> Void = { _ in }
   @Environment(\.colorSchemeContrast) private var systemContrast
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var previewContrast: ColorSchemeContrast?
-  private var contrast: ColorSchemeContrast { previewContrast ?? systemContrast }
+  private var contrast: ColorSchemeContrast { previewContrast ?? Theme.contrast(systemContrast) }
   @FocusState private var focusedSession: UUID?
   @FocusState private var addProjectFocused: Bool
 
@@ -156,7 +157,13 @@ struct WorkspaceSidebar: View {
       !activity.waiting.isEmpty
       ? .waiting
       : !activity.completed.isEmpty ? .finished : !activity.working.isEmpty ? .working : .resting
-    let color = SidebarAppearance.color(mood.tint)
+    let color: Color =
+      switch mood {
+      case .working: Theme.highlight.color
+      case .waiting: Theme.amber.color
+      case .finished: Theme.success.color
+      case .resting: Theme.link.color
+      }
     return VStack(spacing: 0) {
       ZStack(alignment: .bottom) {
         SidebarSignal(
@@ -217,11 +224,13 @@ struct WorkspaceSidebar: View {
       }
     }
     .padding(.bottom, 5)
-    .background(
-      RadialGradient(
-        colors: [color.opacity(0.09), .clear], center: empty ? .center : .leading,
-        startRadius: 0, endRadius: empty ? 125 : 104)
-    )
+    .background {
+      if contrast != .increased && !reduceTransparency {
+        RadialGradient(
+          colors: [color.opacity(0.09), .clear], center: empty ? .center : .leading,
+          startRadius: 0, endRadius: empty ? 125 : 104)
+      }
+    }
   }
 
   private func badge(_ mood: CompanionMood, size: CGFloat) -> some View {
@@ -325,7 +334,7 @@ struct WorkspaceSidebar: View {
     .foregroundStyle(.secondary)
     .padding(.horizontal, 11)
     .frame(height: 38)
-    .background(.black.opacity(0.06))
+    .background(.primary.opacity(0.025))
   }
 
   private func footerButton(
@@ -357,7 +366,7 @@ struct WorkspaceSidebar: View {
             HStack(spacing: 7) {
               Text(group.name.prefix(1).uppercased())
                 .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(SidebarAppearance.color(0x182031))
+                .foregroundStyle(Theme.projectLetter)
                 .frame(width: 22, height: 22)
                 .background(accent, in: RoundedRectangle(cornerRadius: 6))
                 .accessibilityHidden(true)
@@ -370,12 +379,12 @@ struct WorkspaceSidebar: View {
               if group.git.isReady, let branch = group.git.branch {
                 Text(branch)
                   .font(.system(size: 11, weight: .medium, design: .monospaced))
-                  .foregroundStyle(Color(red: 0.88, green: 0.67, blue: 0.77))
+                  .foregroundStyle(Theme.branch.color)
                   .lineLimit(1)
                   .truncationMode(.middle)
                   .padding(.horizontal, 5)
                   .padding(.vertical, 2)
-                  .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+                  .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
                   .frame(minWidth: 36, maxWidth: 96, alignment: .leading)
                   .help(branch)
               }
@@ -477,7 +486,7 @@ struct WorkspaceSidebar: View {
       }
       if let warning = group.warning {
         Label("\(alerts.count) 个告警", systemImage: "exclamationmark.triangle.fill")
-          .foregroundStyle(SidebarAppearance.color(warning.rgb))
+          .foregroundStyle(warning.tone.color)
       }
       Spacer(minLength: 0)
     }
@@ -522,7 +531,7 @@ struct WorkspaceSidebar: View {
               .foregroundStyle(.secondary)
               .padding(.horizontal, 5)
               .padding(.vertical, 2)
-              .background(.white.opacity(0.07), in: Capsule())
+              .background(.primary.opacity(0.07), in: Capsule())
             }
             Text(WorkspacePresentation.localTime(row.lastActive))
               .monospacedDigit()
@@ -561,7 +570,7 @@ struct WorkspaceSidebar: View {
       .frame(height: SidebarAppearance.sessionHeight - 4)
       .background {
         if selected {
-          SidebarAppearance.row.fill(SidebarAppearance.color(0x324562).opacity(0.78))
+          SidebarAppearance.row.fill(Theme.rowSelection.color.opacity(0.78))
         }
       }
       .overlay {
@@ -616,7 +625,7 @@ struct WorkspaceSidebar: View {
 
   @ViewBuilder
   private func statusDot(_ status: WorkspaceSessionStatus) -> some View {
-    let color = status.running ? SidebarAppearance.highlight : SidebarAppearance.color(status.rgb)
+    let color = status.running ? SidebarAppearance.highlight : status.tone.color
     Circle()
       .fill(status.hollow ? .clear : color)
       .overlay(Circle().strokeBorder(color, lineWidth: 1))

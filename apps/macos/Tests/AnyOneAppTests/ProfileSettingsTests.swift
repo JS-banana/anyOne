@@ -49,7 +49,7 @@ struct ProfileSettingsTests {
     defer { settings.window.close() }
     let handle = try #require(settings.window.handleShortcut)
     #expect(handle(.fontSize(.larger)))
-    #expect(settings.state.fontSize == TerminalFontSize.standard.applying(.larger))
+    #expect(settings.state.fontSize == TerminalFont.standard.applying(.larger))
     #expect(handle(.fontSize(.reset)))
     #expect(settings.state.fontSize == .standard)
     settings.state.page = .profiles

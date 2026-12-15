@@ -167,8 +167,8 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
   4. Swift 用 CoreText 光栅化缺失的字形，补进**一张 RGBA8 图集**。图集按格子大小切成槽位，宽字符占同一行里相邻的两个槽位；每个槽位另有一个"彩色"标志：普通字形按前景色着色，emoji 原样使用。字体或缩放变化、图集用满时，Swift 让核心重置映射，代数加 1（2026-12-01 主控定，取代原来的两张图集，更简单）。
   5. 两次实例化绘制完成整帧：第一次画背景和选区，第二次画字形、光标和装饰线。
 - **字体**默认用系统等宽字体 SF Mono，中文回退（PingFang SC）、Nerd Font 图标及 Apple Color Emoji。宽字符占两格，适配 Retina。[全局字号](05-open-decisions.md)默认 14 磅，范围 9–32 磅，每次 1 磅。标准实例保存偏好，隔离实例只保存在内存。
-  - **字体与配色可更换**（D-43）。终端配色可跟随外观，也可始终深色。用户可选已安装的等宽字体。核心按当前主题设置默认前景、背景、光标、选区色和 16 色调色板，新会话和存活会话都生效。回应 CLI 的颜色查询（OSC 10/11）时也必须用这组颜色；引擎的应答是否取自这些设置，实现前先实测核实。CLI 大多在启动时按背景选主题，切换配色后，运行中的 Agent 可能要重启才会协调。
-  - 连续操作在 40ms 内合并。前台同步更新字形图集、网格和输入法预编辑，后台已挂接的存活会话在操作停止 150ms 后每 24ms 依次提交窗口尺寸。重连备用屏遵守 §1 的首次可见重绘规则，休眠会话不唤醒。
+  - **字体与配色可更换**（D-43）。终端配色可跟随外观，也可始终深色。用户可选已安装的等宽字体。核心按当前主题设置默认前景、背景、光标、选区色和 16 色调色板，新会话和存活会话都生效。设置通过 `anyone_runtime_set_theme` 在 IO 线程与新建、挂接、回放按顺序生效，包括等待守护进程确认的终端。只使旧的格子颜色缓存失效，不重建字形图集。默认保留原有深色外观，另可选浅色或跟随系统。CLI 自己指定的真彩色和 OSC 覆盖仍然有效，某些 CLI 需要重启或在其内部选择配色，见 §9。
+  - 字体列表在打开终端设置时于后台查询，限当前系统可见的等宽字体。已保存的字体不可用时回到系统等宽字体。切换字体即使格宽相同也重建图集，`⌘0` 只恢复字号。连续操作在 40ms 内合并。前台同步更新字形图集、网格和输入法预编辑，后台已挂接的存活会话在操作停止 150ms 后每 24ms 依次提交窗口尺寸。重连备用屏遵守 §1 的首次可见重绘规则，休眠会话不唤醒。
   - **呈现方式**：簇里有 VS16，或者首个字符的 Emoji_Presentation 为是并且没有 VS15，才按彩色 emoji 处理；其余一律按文字处理，回退时跳过彩色字体（顺序：Menlo → STIX Two Math → Apple Symbols → Zapf Dingbats → Hiragino Sans → Arial Unicode MS），只有彩色字体有这个字形时，取它的 alpha 按前景色着色。原因：claude 用 `⏺` 的颜色表示状态，而系统等宽字体的回退顺序会先选中 Apple Color Emoji（M1-b 实测）。
   - **排版**（M1-b 主控定，对照原型图）：
     - 行高取字体自身行高与 1.3 倍字号中较大的一个，多出来的空间上下平分；
@@ -443,6 +443,8 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
   - **agy 1.5.28** 的 7 次调用均在运行期间持有对应 `conversations/<id>.db`，首次观测为启动后 3.67～4.28 秒。4 次 JSON 结果与 1 次流式初始化中的 ID 均匹配。转录没有 cwd，续跑样本保留原前缀。按 `step_index` 核对 `USER_INPUT` 和 `PLANNER_RESPONSE`，7/7 匹配。输入只取 `USER_REQUEST`，排除同一条中的 `ADDITIONAL_METADATA`。
 - **2026-12-13 启动选项**。建议仅供快捷选择，不探测账号权限。Claude 2.1.345 用 [模型别名](https://code.claude.com/docs/en/model-config)。agy 1.5.30 的 Neon、Carbon、Hydrogen 使用[带档位的模型 ID](https://antigravity.google/docs/cli/headless/)。在设置或启动器中切档都只改该 ID，旧预设未编辑时照原样启动。pi 1.10.0 的 `--help` 和内置 openai-codex 目录仍有 `--thinking`、Sol 和 Astra。隔离复核见本机 `.tmp/coord/launch/`、`.tmp/coord/visual/agy-recheck.*`。
 - **2026-12-13 agy 1.5.30** 的 [JSON 结果](https://antigravity.google/docs/cli/headless/)由保留的原 stdout 输出。实测 fd 1 已改指内部日志，输出时会话数据库可能已关闭。首写前开始观察，`-p` 新建和 `--conversation` 续跑各一轮，任务和回复 2/2 吻合。续跑结果的用量为累计值，只取新增回复的输入和输出。实测 `-conversation`、`--r` 等写法也能通过参数解析，按显式 ID 排查并发冲突，不据此开放正文。见本机 `.tmp/coord/m5-d-agy/` 的 `agy-receipts-*.json` 和 `agy-alias-checked.log`。
+- **2026-12-15 终端颜色**（10f，独立 S2 目录）。直接对固定的 libghostty-vt 1.0.2 写入 OSC 10、11、12 和 4 查询。同一个终端从深色切到浅色，前景、背景、光标由 `cdd3de / 1b1d2b / f2d5cf` 变为 `242734 / fcfcfe / 1d212e`。索引 1 改成 `b52542`，196 保持原值。引擎按请求保留 BEL 或 ST。外部程序覆盖的颜色优先，重置后恢复当前主题。回归用例见 `io/tests.rs` 与 `vt/render/tests.rs`。
+  - 以浅色应答进行 S2 实测。Codex 0.177.4 查询 10、11，agy 1.5.31 的首次配色页两次查询 11，pi 1.10.0 查询 10、11 和调色板 0～15。Claude 2.1.346 在本次受限启动和一轮文本回复中未查询 10、11，不能假定每家都会按终端背景换色。agy 从 1.5.30 升级后 `--help` 逐字节一致。浅色差异样例分别使用 Claude 和 Codex 的短回复、agy 内置预览、pi 用 `--session` 离线打开的合成会话。四家版本、帮助及交互运行前后逐次比对十项配置哈希，均未变。
 - **终端能力探测**（S2，M1 要应答的查询）：四家启动时会发 XTVERSION（`CSI > q`）、DA1、kitty 查询（`CSI ? u`）、DECRQM（2026、2027、1016、1007）、`CSI 16t`、DSR（`CSI 6 n`），以及 OSC 10/11（pi 还会逐个查 OSC 4 调色板）；用到的模式有 1049、2004、2026、1004、2031，以及鼠标 1000/1002/1003/1006。
 - **print / exec 模式**：`claude -p`、`codex exec`、`agy -p`、`pi -p` 都不会往控制终端写 7501（S2）。agy 的 `-p` 会把紧跟它的下一个参数当成 prompt，所以 `--model` 要写在 `-p` 前面。
 - **kimi 2.0.2**（以后再接）：据 Carbon 的 strings 核查，没有 OSC 7501（主控未复核）；有 `kimi session list --json`。

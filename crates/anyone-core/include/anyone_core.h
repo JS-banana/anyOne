@@ -977,6 +977,19 @@ typedef struct {
 } AnyoneProfileValidation;
 
 /**
+ * Terminal defaults, in 0xRRGGBB (without alpha). ANSI entries 0–7 are the
+ * standard colors and 8–15 are the bright colors. Explicit OSC overrides
+ * stay in effect until the program resets them.
+ */
+typedef struct {
+  uint32_t foreground;
+  uint32_t background;
+  uint32_t cursor;
+  uint32_t selection;
+  uint32_t ansi[16];
+} AnyoneTerminalTheme;
+
+/**
  * Dense row-major 16-byte cell. Colors are 0xAABBGGRR (RGBA bytes on macOS).
  * A zero background alpha means use the frame's default background.
  */
@@ -1650,6 +1663,20 @@ AnyoneStatus anyone_workspace_remove_profile(const AnyoneWorkspace *ws,
 AnyoneStatus anyone_workspace_set_default_profile(const AnyoneWorkspace *ws,
                                                   int64_t id,
                                                   uint64_t *request);
+
+/**
+ * Original dark terminal defaults.
+ */
+AnyoneTerminalTheme anyone_terminal_default_theme(void);
+
+/**
+ * Queue a palette change for all live, pending and future terminals.
+ * The IO worker updates defaults in order with spawn, attach and replay.
+ *
+ * # Safety
+ * Pass a live runtime or NULL. The colors are copied by value.
+ */
+AnyoneStatus anyone_runtime_set_theme(const AnyoneRuntime *rt, AnyoneTerminalTheme theme);
 
 /**
  * Rebuild the runtime-wide glyph mapping. Returns the new generation, or 0

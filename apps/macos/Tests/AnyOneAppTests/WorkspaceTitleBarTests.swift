@@ -286,7 +286,7 @@ struct WorkspaceTitleBarTests {
     #expect(main.quotaPreferences == settings.quotas)
     #expect(main.titleContent.display.style == .text)
     #expect(main.showsSystemMetrics && !main.companionMotion)
-    #expect(main.terminalFontSize.points == 19)
+    #expect(main.terminalFont.points == 19)
     settings.quotas.save(for: instance)
     #expect(QuotaPreferences.load(for: instance) == .init())
     let encoded = try JSONEncoder().encode(settings.quotas)

@@ -18,8 +18,8 @@ struct WorkspaceControlAnchor: NSViewRepresentable {
 }
 
 struct GitLineCounts: View {
-  static let addedColor = Color(red: 0.61, green: 0.81, blue: 0.54)
-  static let removedColor = Color(red: 0.97, green: 0.56, blue: 0.66)
+  static let addedColor = Theme.ready.color
+  static let removedColor = Theme.removal.color
   let added: UInt64
   let removed: UInt64
 
@@ -200,7 +200,19 @@ struct WorkspaceChangesView: View {
 final class WorkspaceChangesHostingView: NSHostingView<WorkspaceChangesView> {
   convenience init(state: WorkspaceChangesState) {
     self.init(rootView: WorkspaceChangesView(state: state))
-    SidebarAppearance.setListBackground(self)
+    wantsLayer = true
+    refreshBackground()
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    refreshBackground()
+  }
+
+  private func refreshBackground() {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      layer?.backgroundColor = Theme.popover.native.cgColor
+    }
   }
 
   override var acceptsFirstResponder: Bool { true }

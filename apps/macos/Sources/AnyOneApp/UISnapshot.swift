@@ -6,6 +6,7 @@ struct UISnapshot: Sendable {
   static let scale: CGFloat = 2
   let output: URL
   let size: NSSize
+  var appearance: SnapshotAppearance = .dark
 
   private func output(withSuffix suffix: String) -> URL {
     output.deletingLastPathComponent().appendingPathComponent(
@@ -31,13 +32,21 @@ struct UISnapshot: Sendable {
   }
 
   @MainActor func render() async throws {
+    let original = NSApp.appearance
+    let originalContrast = Theme.previewContrast
+    NSApp.appearance = appearance.native
+    Theme.previewContrast = appearance.terminal.increasedContrast ? .increased : .standard
+    defer {
+      Theme.previewContrast = originalContrast
+      NSApp.appearance = original
+    }
     let (terminal, telemetryTerminal) = await onUtility {
       let image = try? TerminalFixture.image(
         Self.terminalBytes(heading: "Gemini 4 Neon (XHigh)"),
-        grid: TerminalGrid(cols: 132, rows: 48), scale: Self.scale)
+        grid: TerminalGrid(cols: 132, rows: 48), scale: Self.scale, style: appearance.terminal)
       let telemetryImage = try? TerminalFixture.image(
         Self.terminalBytes(heading: "anyOne"), grid: TerminalGrid(cols: 132, rows: 48),
-        scale: Self.scale)
+        scale: Self.scale, style: appearance.terminal)
       return (image, telemetryImage)
     }
     guard let terminal, let telemetryTerminal else { throw Failure.terminal }
@@ -216,6 +225,10 @@ struct UISnapshot: Sendable {
     pages.append(
       ("settings-quotas-narrow", try await settingsPNG(error: false, page: .quotas, compact: true)))
     pages.append(("settings-profiles-narrow", try await settingsPNG(error: true, compact: true)))
+    for page in [SettingsPage.appearance, .terminal] {
+      let png = try await settingsPNG(error: false, page: page, compact: true)
+      pages.append(("settings-" + String(describing: page) + "-narrow", png))
+    }
     let settingsPages = pages
     let settingsLong = try await settingsPNG(
       error: false, args: "--no-daemon --sandbox read-only -c check_for_update_on_startup=false")
@@ -232,7 +245,7 @@ struct UISnapshot: Sendable {
       guard let view = alert.window.contentView else { throw Failure.window }
       // The sheet's backdrop is normally composited by the window server.
       view.wantsLayer = true
-      view.layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
+      view.layer?.backgroundColor = Theme.popover.native.cgColor
       guard let png = Self.png(for: view) else { throw Failure.window }
       return png
     }
@@ -396,6 +409,7 @@ struct UISnapshot: Sendable {
   ) async throws -> Data {
     let settings = ProfileSettingsWindow(instance: instance, page: page)
     defer { settings.window.close() }
+    settings.state.appearance.mode = appearance.terminal.palette == .paper ? .light : .dark
     if compact {
       settings.window.setContentSize(settings.window.contentMinSize)
       settings.state.quotas.style = .bar
@@ -514,15 +528,15 @@ struct UISnapshot: Sendable {
   private static func terminalBytes(heading: String) -> Data {
     Data(
       """
-      \u{1b}[38;5;111m◆  \(heading)\u{1b}[0m
+      \u{1b}[34m◆  \(heading)\u{1b}[0m
       \u{1b}[2m   ~/projects/one-rust\u{1b}[0m
 
-      \u{1b}[38;5;111m›\u{1b}[0m 检查会话切换后的输入焦点
+      \u{1b}[34m›\u{1b}[0m 检查会话切换后的输入焦点
 
-      \u{1b}[38;5;150m●\u{1b}[0m 已确认终端视图复用同一个渲染器。
+      \u{1b}[32m●\u{1b}[0m 已确认终端视图复用同一个渲染器。
         切换时，新会话在首帧就绪后接收输入。
 
-      \u{1b}[38;5;111m›\u{1b}[0m \u{1b}[?25l
+      \u{1b}[34m›\u{1b}[0m \u{1b}[?25l
       """.replacingOccurrences(of: "\n", with: "\r\n").utf8)
   }
 
@@ -740,7 +754,7 @@ private final class SnapshotTerminal: NSImageView {
     imageScaling = .scaleNone
     imageAlignment = .alignTopLeft
     wantsLayer = true
-    layer?.backgroundColor = NSColor(srgbRed: 0.10, green: 0.106, blue: 0.16, alpha: 1).cgColor
+    layer?.backgroundColor = Theme.surface.native.cgColor
   }
 
   override var intrinsicContentSize: NSSize {

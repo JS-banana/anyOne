@@ -57,7 +57,7 @@ struct CellMetrics: Equatable, Sendable {
 }
 
 struct TerminalFonts: Sendable {
-  let size: TerminalFontSize
+  let size: TerminalFont
   private let faces: FontFaces
   // Only this immutable CTFont travels with a presented cursor. A preedit
   // never needs to recreate fonts on main or retain the old glyph cascade.
@@ -117,21 +117,52 @@ struct TerminalFonts: Sendable {
 
   // Core Text may synchronously contact fontd. Serialize creation and
   // retain just the current size, including its bounded fallback cache.
-  private static let current = OSAllocatedUnfairLock<(TerminalFontSize, FontFaces)?>(
+  private static let current = OSAllocatedUnfairLock<(TerminalFont, FontFaces)?>(
     initialState: nil)
 
-  private static func faces(for size: TerminalFontSize) -> FontFaces {
+  private static func faces(for size: TerminalFont) -> FontFaces {
     current.withLock { item in
       if let item, item.0 == size { return item.1 }
-      let faces = makeFaces(pointSize: size.value)
+      let faces = makeFaces(size)
       item = (size, faces)
       return faces
     }
   }
 
-  private static func makeFaces(pointSize: CGFloat) -> FontFaces {
-    let regular = monospaced(.system, size: pointSize, fallback: "Menlo-Regular")
-    let bold = monospaced(.emphasizedSystem, size: pointSize, fallback: "Menlo-Bold")
+  // Called only inside current.withLock, including from makeFaces.
+  private static func installedFont(_ family: String, points: CGFloat) -> CTFont? {
+    guard !family.isEmpty, family.utf8.count <= 256 else { return nil }
+    let font = CTFontCreateWithName(family as CFString, points, nil)
+    guard CTFontCopyFamilyName(font) as String == family,
+      CTFontGetSymbolicTraits(font).contains(.traitMonoSpace),
+      !isColorFont(font)
+    else { return nil }
+    return font
+  }
+
+  static func installedFamily(_ family: String) -> String? {
+    current.withLock { _ in installedFont(family, points: 14) == nil ? nil : family }
+  }
+
+  // Called from the utility queue when the font picker is first shown.
+  static func availableFamilies() -> [String] {
+    // Release the lock between families so a visible terminal can reflow.
+    let names = current.withLock { _ in
+      CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? []
+    }
+    return names.compactMap { installedFamily($0) }
+  }
+
+  private static func makeFaces(_ size: TerminalFont) -> FontFaces {
+    let pointSize = size.value
+    let custom = size.family.flatMap { installedFont($0, points: pointSize) }
+    let regular = custom ?? monospaced(.system, size: pointSize, fallback: "Menlo-Regular")
+    let bold: CTFont
+    if let custom {
+      bold = CTFontCreateCopyWithSymbolicTraits(custom, 0, nil, .boldTrait, .boldTrait) ?? custom
+    } else {
+      bold = monospaced(.emphasizedSystem, size: pointSize, fallback: "Menlo-Bold")
+    }
     func italic(_ font: CTFont) -> CTFont {
       CTFontCreateCopyWithSymbolicTraits(font, 0, nil, .italicTrait, .italicTrait) ?? font
     }
@@ -147,7 +178,7 @@ struct TerminalFonts: Sendable {
       styled: [regular, bold, italic(regular), italic(bold)], textFallbacks: textFallbacks)
   }
 
-  init(scale: CGFloat, size: TerminalFontSize = .standard) {
+  init(scale: CGFloat, size: TerminalFont = .standard) {
     self.scale = scale
     self.size = size
     faces = Self.faces(for: size)

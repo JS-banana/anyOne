@@ -172,16 +172,16 @@ private struct TimelineRow: View {
         HStack(spacing: 8) {
           Image(systemName: item.kind.symbol)
             .frame(width: 16)
-            .foregroundStyle(reply ? Color.mint : Color.secondary)
+            .foregroundStyle(reply ? Theme.success.color : Color.secondary)
             .accessibilityHidden(true)
           Text(item.kind.label)
             .fontWeight(.semibold)
-            .foregroundStyle(reply ? Color.mint : Color.primary)
+            .foregroundStyle(reply ? Theme.success.color : Color.primary)
           Spacer()
           if let result = item.result {
             Text(result)
               .font(.system(size: 11))
-              .foregroundStyle(item.succeeded == false ? Color.orange : Color.secondary)
+              .foregroundStyle(item.succeeded == false ? Theme.amber.color : Color.secondary)
           }
           Image(systemName: expanded ? "chevron.up" : "chevron.down")
             .font(.system(size: 10, weight: .medium))

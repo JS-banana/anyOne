@@ -3,7 +3,7 @@ import AppKit
 struct WorkspaceShortcut {
   enum Action: Equatable {
     case newSession, newTerminal, choosePreset
-    case fontSize(TerminalFontSize.Change)
+    case fontSize(TerminalFont.Change)
     case activity
     case select(Int)
     case cycle(Int)
@@ -178,7 +178,7 @@ extension MainWindow: NSMenuItemValidation {
         menuItem.title = currentProject.map { "在「\($0.name)」新建终端" } ?? "选择目录并新建终端…"
       }
       if case .fontSize(.reset) = action {
-        menuItem.title = "恢复默认字号（\(TerminalFontSize.standard.points) 磅）"
+        menuItem.title = "恢复默认字号（\(TerminalFont.standard.points) 磅）"
       }
       return canPerform(action)
     default:
@@ -210,7 +210,7 @@ extension MainWindow: NSMenuItemValidation {
     else { return false }
     switch action {
     case .fontSize(let change):
-      return terminal != nil && terminalFontSize.applying(change) != terminalFontSize
+      return terminal != nil && terminalFont.applying(change) != terminalFont
     case .newSession: return currentProject != nil && defaultProfile != nil
     case .newTerminal: return snapshotValue != nil
     case .choosePreset: return currentProject != nil

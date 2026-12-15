@@ -38,6 +38,8 @@ work=$(mktemp -d /tmp/ah.XXXX) &&
   ANYONE_HOME="$work" build/check/anyOne.app/Contents/MacOS/anyOne
 ```
 
+用 `--snapshot-ui` 和 `--render-fixture` 对照外观时，两种命令都可附加 `--appearance dark|light|dark-contrast|light-contrast`（四选一，默认 `dark`）。离屏图使用给定的配色，不写入日常实例的设置。终端夹具会保留程序指定的真彩色，因此应同时核对按浅色环境启动的 CLI 样本。
+
 只构建日常开发版可运行 `scripts/fetch-ghostty-vt.sh && scripts/bundle-app.sh`。打包前先校验生成头、签名和资源。目标仍有进程在使用时不覆盖，保留原包和会话。应用退出后，`anyoned` 仍可能持有会话。
 
 本地和 CI 共用 `scripts/check.sh`。发布元数据测试可单跑 `python3 -B scripts/test_release.py`。涉及分发和更新时，按[发布说明](docs/releasing.md)验证候选和升级路径。里程碑另跑 `scripts/soak.sh --out <独立文件>`，默认四小时，增长达到 5% 即失败。十分钟以内的短跑只能验证负载和采样，不能得出稳态结论。

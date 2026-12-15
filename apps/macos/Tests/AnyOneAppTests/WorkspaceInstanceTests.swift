@@ -41,8 +41,8 @@ struct WorkspaceInstanceTests {
     #expect(preferences.subcalls == .init(autoOpen: false, alerts: false))
     SidebarPreferences.save(subcalls: .init(autoOpen: true, alerts: true), for: instance)
     #expect(SidebarPreferences.load(for: instance).subcalls == SubcallPreferences())
-    TerminalFontSize(18).save(for: instance)
-    #expect(TerminalFontSize.load(for: instance) == .standard)
+    TerminalFont(18).save(for: instance)
+    #expect(TerminalFont.load(for: instance) == .standard)
     #expect(WorkspaceNotifications(instance: instance) { _ in } == nil)
   }
 

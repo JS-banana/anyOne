@@ -56,7 +56,7 @@ struct WorkspaceShortcutGuide: View {
         HStack(spacing: 9) {
           Image(systemName: "keyboard")
             .font(.system(size: 16, weight: .medium))
-            .foregroundStyle(SidebarAppearance.color(0x91caff))
+            .foregroundStyle(Theme.link.color)
           Text("键盘快捷键")
             .font(.system(size: 15, weight: .semibold))
             .accessibilityAddTraits(.isHeader)
@@ -88,7 +88,6 @@ struct WorkspaceShortcutGuide: View {
     .padding(.vertical, 18)
     .frame(width: 498)
     .background { if !inSettings { WorkspaceBackdrop(area: .welcome) } }
-    .environment(\.colorScheme, .dark)
   }
 
   private func section(_ name: String, _ rows: [Entry]) -> some View {
@@ -117,8 +116,8 @@ struct WorkspaceShortcutGuide: View {
       .tracking(1)
       .padding(.horizontal, 6)
       .frame(minWidth: 35, minHeight: 20)
-      .background(.white.opacity(0.06), in: shape)
-      .overlay(shape.strokeBorder(.white.opacity(0.11)))
+      .background(.primary.opacity(0.06), in: shape)
+      .overlay(shape.strokeBorder(.primary.opacity(0.11)))
       .fixedSize()
   }
 }

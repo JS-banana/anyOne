@@ -5,14 +5,14 @@ struct LaunchPicker: View {
   @Bindable var state: LaunchPickerState
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @FocusState private var focusedPreset: Int64?
-  private let tint = SidebarAppearance.color(0x9cc9ff)
+  private let tint = Theme.link.color
   private let selection = RoundedRectangle(cornerRadius: 8, style: .continuous)
 
   var body: some View {
     HStack(spacing: 0) {
       presets
         .frame(width: 174)
-        .background(SidebarAppearance.color(0x191b24))
+        .background(Theme.pickerSide.color)
       Divider()
       VStack(alignment: .leading, spacing: 12) {
         if let selected = state.selected {
@@ -41,8 +41,7 @@ struct LaunchPicker: View {
       .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: state.selected?.id)
     }
     .frame(width: 576, height: 332)
-    .background(SidebarAppearance.color(0x21232f))
-    .environment(\.colorScheme, .dark)
+    .background(Theme.pickerBody.color)
     .onExitCommand(perform: state.onCancel)
     .onChange(of: state.presented) { focusedPreset = state.selected?.id }
     .onChange(of: focusedPreset) { _, id in
@@ -149,8 +148,8 @@ struct LaunchPicker: View {
     }
     .padding(.horizontal, 10)
     .frame(height: 34)
-    .background(selection.fill(.white.opacity(0.055)))
-    .overlay(selection.strokeBorder(.white.opacity(0.09)))
+    .background(selection.fill(.primary.opacity(0.055)))
+    .overlay(selection.strokeBorder(.primary.opacity(0.09)))
   }
 
   private var models: some View {
@@ -207,7 +206,7 @@ struct LaunchPicker: View {
               .foregroundStyle(selected ? .primary : .secondary)
               .frame(maxWidth: .infinity)
               .frame(height: 24)
-              .background(.white.opacity(selected ? 0.13 : 0), in: .rect(cornerRadius: 6))
+              .background(.primary.opacity(selected ? 0.13 : 0), in: .rect(cornerRadius: 6))
               .contentShape(Rectangle())
           }
           .buttonStyle(SidebarRowStyle(radius: 6))
@@ -217,7 +216,7 @@ struct LaunchPicker: View {
         }
       }
       .padding(3)
-      .background(selection.fill(Color.black.opacity(0.16)))
+      .background(selection.fill(Color.primary.opacity(0.07)))
       .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: state.selectedEffort)
     }
   }
