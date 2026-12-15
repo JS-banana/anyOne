@@ -26,8 +26,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var sidebarTarget: Bool?
   private var sidebarCollapseObservation: NSKeyValueObservation?
   private(set) var snapshotValue: WorkspaceSnapshot?
-  private var directoryChecks: [UUID: WorkspaceDirectory] = [:]
-  private var rootAliases: Set<UUID> = []
+  private var directoryChecks = WorkspaceDirectoryChecks()
   private(set) var selection: UUID?
   private(set) var selectionRevision: UInt64 = 0
   private(set) var workspace: WorkspaceRuntime?
@@ -455,7 +454,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let project = currentProject
     if sidebarState.currentProjectID != project?.id { sidebarState.currentProjectID = project?.id }
     let content = WorkspaceTitleBarContent(
-      project: project, session: selectedSession, rootAliases: rootAliases,
+      project: project, session: selectedSession, rootAliases: directoryChecks.rootAliases,
       quotas: snapshotValue?.quotas ?? [], now: now, display: quotaPreferences)
     if titleBar.rootView.content != content { titleBar.rootView.content = content }
     quotaPopover?.receive(quotaContent(now: now))
@@ -998,30 +997,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if welcome.rootView.project != project { welcome.rootView.project = project }
   }
 
-  // The core canonicalizes projects but keeps the actual launch path. Only
-  // compare new pairs, and never let a delayed result relabel a reused row.
   private func checkDirectoryAliases(in snapshot: WorkspaceSnapshot) {
-    let projects = Dictionary(uniqueKeysWithValues: snapshot.projects.map { ($0.id, $0) })
-    var checks: [UUID: WorkspaceDirectory] = [:]
-    for session in snapshot.sessions {
-      guard let project = projects[session.projectID],
-        let directory = WorkspaceDirectory(project: project, session: session),
-        !directory.isRoot
-      else { continue }
-      checks[session.id] = directory
-    }
-    guard checks != directoryChecks else { return }
-    let pending = checks.filter { directoryChecks[$0.key] != $0.value }
-    directoryChecks = checks
-    rootAliases.formIntersection(checks.keys)
-    rootAliases.subtract(pending.keys)
+    let pending = directoryChecks.update(snapshot)
     guard !pending.isEmpty else { return }
     Task { [weak self] in
-      let aliases = await onUtility { pending.filter { $0.value.refersToRoot() } }
-      guard let self, !aliases.isEmpty else { return }
-      let verified = aliases.filter { self.directoryChecks[$0.key] == $0.value }
-      guard !verified.isEmpty else { return }
-      self.rootAliases.formUnion(verified.keys)
+      let aliases = await onUtility { pending.filter { $0.value.directory.refersToRoot() } }
+      guard let self, self.directoryChecks.accept(aliases) else { return }
       self.updateSidebar()
       self.updateTitle()
     }
@@ -1095,7 +1076,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateSubcallObservation()
     let updated = WorkspaceSidebarContent(
       snapshot: snapshotValue, collapsed: sidebarPreferences.collapsed, selected: selection,
-      showCompanion: showsCompanion, rootAliases: rootAliases)
+      showCompanion: showsCompanion, rootAliases: directoryChecks.rootAliases)
     if sidebarState.content != updated {
       sidebarState.content = updated
       updateActivity()

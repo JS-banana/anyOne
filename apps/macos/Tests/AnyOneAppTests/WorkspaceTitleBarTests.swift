@@ -372,6 +372,31 @@ struct WorkspaceTitleBarTests {
     }
   }
 
+  @Test func aDelayedAliasCheckCannotRelabelAReopenedSession() {
+    let source = session(cwd: "/alias")
+    func snapshot(_ sessions: [WorkspaceSnapshot.Session]) -> WorkspaceSnapshot {
+      WorkspaceSnapshot(
+        projects: [project], profiles: [], sessions: sessions, runningCount: 0,
+        preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil)
+    }
+    var checks = WorkspaceDirectoryChecks()
+    let first = checks.update(snapshot([source]))
+    #expect(first.count == 1)
+    let unchanged = checks.update(snapshot([source]))
+    #expect(unchanged.isEmpty)
+    _ = checks.update(snapshot([]))
+    let reopened = checks.update(snapshot([source]))
+    #expect(reopened.count == 1)
+    let acceptedOld = checks.accept(first)
+    #expect(!acceptedOld)
+    #expect(checks.rootAliases.isEmpty)
+    let acceptedNew = checks.accept(reopened)
+    #expect(acceptedNew)
+    #expect(checks.rootAliases == [source.id])
+    _ = checks.update(snapshot([]))
+    #expect(checks.rootAliases.isEmpty)
+  }
+
   @Test func resolvingAnAliasUpdatesTheBranchWithoutRetargetingPathActions() throws {
     let source = session(cwd: "/alias")
     let pending = Content(project: project, session: source)

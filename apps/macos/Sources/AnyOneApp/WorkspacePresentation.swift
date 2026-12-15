@@ -91,8 +91,6 @@ struct WorkspaceDirectory: Equatable, Sendable {
     (isRoot ? "项目根目录 " : "会话启动目录 ") + Self.display(path)
   }
 
-  var folder: String { Self.display((path as NSString).lastPathComponent) }
-
   var label: String? {
     guard !isRoot else { return nil }
     let prefix = root == "/" ? "/" : root + "/"
@@ -120,6 +118,47 @@ struct WorkspaceDirectory: Equatable, Sendable {
       .replacingOccurrences(of: "\n", with: "\\n")
       .replacingOccurrences(of: "\r", with: "\\r")
       .replacingOccurrences(of: "\t", with: "\\t")
+  }
+}
+
+// Reopening from history can reuse both UUID and path after a symlink
+// changed. Only the check issued for the current row may confirm an alias.
+struct WorkspaceDirectoryChecks {
+  struct Request: Sendable {
+    let directory: WorkspaceDirectory
+    let token = UUID()
+  }
+
+  private var current: [UUID: Request] = [:]
+  private(set) var rootAliases: Set<UUID> = []
+
+  mutating func update(_ snapshot: WorkspaceSnapshot) -> [UUID: Request] {
+    let projects = Dictionary(uniqueKeysWithValues: snapshot.projects.map { ($0.id, $0) })
+    var checks: [UUID: Request] = [:]
+    var pending: [UUID: Request] = [:]
+    for session in snapshot.sessions {
+      guard let project = projects[session.projectID],
+        let directory = WorkspaceDirectory(project: project, session: session),
+        !directory.isRoot
+      else { continue }
+      if let previous = current[session.id], previous.directory == directory {
+        checks[session.id] = previous
+      } else {
+        let request = Request(directory: directory)
+        checks[session.id] = request
+        pending[session.id] = request
+        rootAliases.remove(session.id)
+      }
+    }
+    current = checks
+    rootAliases.formIntersection(checks.keys)
+    return pending
+  }
+
+  mutating func accept(_ aliases: [UUID: Request]) -> Bool {
+    let verified = aliases.filter { current[$0.key]?.token == $0.value.token }
+    rootAliases.formUnion(verified.keys)
+    return !verified.isEmpty
   }
 }
 

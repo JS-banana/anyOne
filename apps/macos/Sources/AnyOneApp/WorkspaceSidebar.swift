@@ -574,8 +574,7 @@ struct WorkspaceSidebar: View {
                     }
                     .fixedSize()
                   }
-                  Text(verbatim: label).fixedSize()
-                  Text(verbatim: directory.folder).lineLimit(1).truncationMode(.middle)
+                  Text(verbatim: label).lineLimit(1).truncationMode(.head)
                 }
               }
               .help([directory.description, row.model].compactMap { $0 }.joined(separator: "\n"))
