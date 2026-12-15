@@ -119,6 +119,9 @@ def smoke(archive, directory, manifest):
     binary = app / "Contents/MacOS/anyOne"
     linked = subprocess.check_output(["otool", "-L", binary], text=True)
     require("@rpath/Sparkle.framework/" in linked, "Missing Sparkle linkage")
+    unexpected = set(sparkle.runpaths(binary)) - {
+        "/usr/lib/swift", "@loader_path", "@executable_path/../Frameworks"}
+    require(not unexpected, f"Unexpected framework search paths in distribution: {sorted(unexpected)}")
     verify_info(plistlib.loads((app / "Contents/Info.plist").read_bytes()), manifest)
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="au.") as home:
         env = dict(HOME=home, ANYONE_HOME=home, ZDOTDIR=home, SHELL="/bin/zsh",
@@ -224,7 +227,7 @@ def test():
             path.write_bytes(original)
         summary = dict(sourceCommit=commit, arch=platform.machine(), macOS=platform.mac_ver()[0],
                        manifestSHA256=digest(directory / MANIFEST), signingKey="disposable",
-                       verified=["bundle", "zip", "dmg", "appcast", "wrongKey", "tamper"],
+                       verified=["bundle", "runpaths", "zip", "dmg", "appcast", "wrongKey", "tamper"],
                        sessionQueries=2, startupReports=2 if HOSTED else 0)
         report = ROOT / "build/check/report.json"
         report.parent.mkdir(exist_ok=True)
