@@ -8,6 +8,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let split = NSSplitViewController()
   private let sidebarState = SidebarState()
   private let companion = CompanionGuide()
+  private var resumeBridge: Task<Void, Never>?
   private lazy var sidebarHost = NSHostingController(
     rootView: WorkspaceSidebar(state: sidebarState))
   private var sidebar: NSSplitViewItem { split.splitViewItems[0] }
@@ -68,6 +69,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private(set) var titleDetail: WorkspaceTitleBarContent.Detail = .minimal
   var showsSystemMetrics: Bool { sidebarPreferences.systemMetrics }
   var quotaPreferences: QuotaPreferences { sidebarPreferences.quotas }
+  var showsCompanion: Bool { sidebarPreferences.showsCompanion }
   var companionMotion: Bool { sidebarPreferences.companionMotion }
   var onCompanionMotionChanged: ((Bool) -> Void)?
   private var expirationTimer: Timer?
@@ -220,11 +222,21 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.removeProject = { [weak self] id in self?.removeProject(id) }
     sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
     sidebarHost.rootView.jumpToActivity = { [weak self] in self?.jumpToActivity() }
+    sidebarHost.rootView.visitBridge = { [weak self] in self?.visitBridge($0) }
     sidebarHost.rootView.showCompanion = { [weak self] in self?.showCompanion() }
     sidebarHost.rootView.setCompanionMotion = { [weak self] enabled in
       self?.setCompanionMotion(enabled)
     }
     window.dismissGuide = { [weak self] in self?.companion.cancel() }
+    window.onWorkspaceInteraction = { [weak self] in
+      guard let self, showsCompanion else { return }
+      companion.cancel()
+      if resumeBridge == nil
+        && sidebarState.content.bridge.contains(where: { $0.status == .working })
+      {
+        updateBridgeMotion()
+      }
+    }
     sidebarHost.rootView.cancelGuide = window.dismissGuide ?? {}
     sidebarHost.rootView.renameSession = { [weak self] id in self?.renameSession(id) }
     sidebarHost.rootView.closeSession = { [weak self] id in self?.closeSession(id) }
@@ -260,13 +272,17 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     sidebarState.onSubcallTick = { [weak self] now in self?.subcallDrawer?.refreshTime(now) }
     NSWorkspace.shared.notificationCenter.addObserver(
-      self, selector: #selector(refreshTerminalStyle),
+      self, selector: #selector(accessibilityChanged),
       name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(powerChanged),
+      name: .NSProcessInfoPowerStateDidChange, object: nil)
     NotificationCenter.default.addObserver(
       self, selector: #selector(sidebarResized),
       name: NSSplitView.didResizeSubviewsNotification, object: split.splitView)
     sidebarCollapseObservation = sidebar.observe(\.isCollapsed) { [weak self] _, _ in
       MainActor.assumeIsolated {
+        self?.companion.cancel()
         self?.updateSubcallObservation()
         self?.updateTimeRefresh()
       }
@@ -283,6 +299,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if savesSidebar { value.save(for: window.instance) }
   }
 
+  func setCompanionVisible(_ enabled: Bool) {
+    guard showsCompanion != enabled else { return }
+    companion.cancel()
+    sidebarPreferences.showsCompanion = enabled
+    sidebarState.showsCompanion = enabled
+    if savesSidebar { SidebarPreferences.save(showsCompanion: enabled) }
+    updateSidebar()
+    updateBridgeMotion()
+  }
+
   func setCompanionMotion(_ enabled: Bool) {
     guard enabled != companionMotion else { return }
     companion.cancel()
@@ -290,6 +316,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarPreferences.companionMotion = enabled
     if savesSidebar { SidebarPreferences.save(companionMotion: enabled) }
     onCompanionMotionChanged?(enabled)
+    updateBridgeMotion()
   }
 
   func setSystemMetrics(_ enabled: Bool) {
@@ -488,6 +515,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func setSidebarPreferences(_ preferences: SidebarPreferences, persist: Bool) {
     sidebarPreferences = preferences
     savesSidebar = persist && window.instance == .standard
+    sidebarState.showsCompanion = preferences.showsCompanion
     sidebarState.companionMotion = preferences.companionMotion
     if titleBar.rootView.showSystemMetrics != preferences.systemMetrics {
       titleBar.rootView.showSystemMetrics = preferences.systemMetrics
@@ -507,7 +535,22 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if persist && changed { value.save(for: window.instance) }
   }
 
-  @objc private func refreshTerminalStyle() {
+  @objc private func accessibilityChanged() {
+    refreshTerminalStyle()
+    companion.cancel()
+    updateBridgeMotion()
+  }
+
+  @objc nonisolated private func powerChanged() {
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      sidebarState.lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+      companion.cancel()
+      updateBridgeMotion()
+    }
+  }
+
+  private func refreshTerminalStyle() {
     guard let terminal else { return }
     terminal.setTerminalStyle(appearancePreferences.style(for: window.effectiveAppearance))
   }
@@ -588,11 +631,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminal?.bind(to: nil)
     }
     updateWorkspacePresentation()
+    updateBridgeMotion()
     companion.update(
       snapshot: snapshot, previous: previous, window: window, sidebar: sidebarState,
       terminal: terminal, selected: selection,
-      canPresent: window.isKeyWindow && isWindowVisible && !sidebar.isCollapsed
-        && sidebarTarget == nil && launchPopover == nil && changesPopover == nil
+      canPresent: allowsCompanionMotion && launchPopover == nil && changesPopover == nil
         && historyPopover == nil && quotaPopover == nil && shortcutGuide == nil)
     if let call = sidebarState.observeSubcalls(in: snapshot, after: previous) {
       offerSubcallDetails(call)
@@ -880,6 +923,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func stop() async {
+    companion.cancel()
+    stopBridgeMotion()
     setWindowVisibility(false)
     closeSubcallDrawer(restoreFocus: false)
     sidebarState.stopTimeRefresh()
@@ -902,7 +947,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private func updateSidebar() {
     updateSubcallObservation()
     let updated = WorkspaceSidebarContent(
-      snapshot: snapshotValue, collapsed: sidebarPreferences.collapsed, selected: selection)
+      snapshot: snapshotValue, collapsed: sidebarPreferences.collapsed, selected: selection,
+      showCompanion: showsCompanion)
     if sidebarState.content != updated {
       sidebarState.content = updated
       updateTimeRefresh()
@@ -916,6 +962,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func toggleProject(_ id: Int64) {
+    companion.cancel()
     if selectedSession == nil { projectContext = id }
     if sidebarPreferences.collapsed.remove(id) == nil {
       sidebarPreferences.collapsed.insert(id)
@@ -924,16 +971,70 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateSidebar()
   }
 
+  func visitBridge(_ point: BridgePoint) {
+    guard showsCompanion, terminal?.hasMarkedText() != true,
+      let current = sidebarState.content.bridge.first(where: { $0 == point }),
+      let target = current.target(after: selection),
+      let session = snapshotValue?.sessions.first(where: { $0.id == target }),
+      !session.displaced, WorkspacePresentation.isLive(session), session.displayedAgent != "shell"
+    else { return }
+    revealProject(session.projectID)
+    if target == selection { sidebarState.revealSelection() }
+    selectSession(target)
+  }
+
+  private var allowsCompanionMotion: Bool {
+    showsCompanion && companionMotion && !sidebarState.lowPower && window.isKeyWindow
+      && isWindowVisible && !sidebar.isCollapsed && sidebarTarget == nil
+      && !window.inLiveResize && window.attachedSheet == nil && snapshotValue?.appActive == true
+      && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+  }
+
+  private func stopBridgeMotion() {
+    resumeBridge?.cancel()
+    resumeBridge = nil
+    terminal?.onInputDrained = nil
+    if sidebarState.animateBridge { sidebarState.animateBridge = false }
+  }
+
+  // Only a running agent needs an ambient light. Resume it once after a
+  // burst of input or scrolling, never from an idle polling timer.
+  private func updateBridgeMotion() {
+    guard allowsCompanionMotion,
+      sidebarState.content.bridge.contains(where: { $0.status == .working })
+    else {
+      stopBridgeMotion()
+      return
+    }
+    let wait = window.lastTerminalInput + 1 - CACurrentMediaTime()
+    if wait > 0 && resumeBridge == nil {
+      resumeBridge = Task { @MainActor [weak self] in
+        do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+        self?.resumeBridge = nil
+        self?.updateBridgeMotion()
+      }
+    }
+    // A large paste can outlast the quiet period. Wait for the last queued
+    // event, even if the agent never emits another snapshot.
+    if wait <= 0, let terminal, terminal.hasPendingInput {
+      terminal.onInputDrained = { [weak self] in self?.updateBridgeMotion() }
+    }
+    let enabled =
+      wait <= 0 && terminal?.hasMarkedText() != true && terminal?.hasPendingInput != true
+    if sidebarState.animateBridge != enabled { sidebarState.animateBridge = enabled }
+  }
+
   func showCompanion() {
-    let animate =
-      sidebarState.companionMotion && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    guard showsCompanion, terminal?.hasMarkedText() != true,
+      terminal?.hasPendingInput != true
+    else { return }
     if let selected = selectedSession {
-      // Locating this session must not redirect input to another one.
-      if animate, window.attachedSheet == nil, subcallDrawer == nil,
-        terminal?.hasMarkedText() == false,
+      if allowsCompanionMotion,
+        CACurrentMediaTime() - window.lastTerminalInput > 1,
         companion.present(
-          .init(id: selected.id, project: selected.projectID, mood: .resting, locateInput: true),
-          in: window, sidebar: sidebarState, terminal: terminal, selected: selected.id)
+          .init(id: selected.id, project: selected.projectID, mood: .idle, locateInput: true),
+          in: window, sidebar: sidebarState, terminal: terminal, selected: selected.id,
+          drawer: subcallDrawer)
       {
         return
       }
@@ -942,10 +1043,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
       sidebarState.revealSelection()
     } else if sidebarState.content.activity.next != nil {
       jumpToActivity()
-    } else if animate {
-      sidebarState.companion?.figure.greet()
-    } else {
-      if let project = currentProject { showProfiles(for: project.id) }
+    } else if let project = currentProject {
+      showProfiles(for: project.id)
     }
   }
 
@@ -983,6 +1082,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   @objc func toggleSidebar(_ sender: Any?) {
     companion.cancel()
+    stopBridgeMotion()
     shortcutGuide?.close()
     if let target = sidebarTarget {
       sidebarTarget = !target
@@ -1023,6 +1123,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       sidebarState.focusRequest &+= 1
     }
     restoringSidebar = false
+    updateBridgeMotion()
   }
 
   private func restoreSidebarWidth() {
@@ -1043,9 +1144,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if savesSidebar { SidebarPreferences.save(width: width) }
   }
 
-  func windowDidBecomeKey(_ notification: Notification) { updateSubcallObservation() }
+  func windowDidBecomeKey(_ notification: Notification) {
+    updateSubcallObservation()
+    updateBridgeMotion()
+  }
   func windowDidResignKey(_ notification: Notification) {
     companion.cancel()
+    stopBridgeMotion()
     sidebarState.watchSubcalls(of: nil)
   }
   func windowDidChangeOcclusionState(_ notification: Notification) { updateWindowVisibility() }
@@ -1054,6 +1159,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func windowWillClose(_ notification: Notification) {
     companion.cancel()
+    stopBridgeMotion()
     setWindowVisibility(false)
     closePicker()
     shortcutGuide?.close()
@@ -1084,6 +1190,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func updateTimeRefresh() {
+    updateBridgeMotion()
     sidebarState.updateTimeRefresh(
       windowVisible: isWindowVisible, sidebarVisible: !sidebar.isCollapsed,
       runningDrawer: subcallDrawer?.call.isRunning == true)

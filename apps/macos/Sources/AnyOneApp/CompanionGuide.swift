@@ -7,7 +7,7 @@ import QuartzCore
 struct CompanionCue: Equatable {
   let id: UUID
   let project: Int64
-  let mood: CompanionMood
+  let mood: CompanionArtwork.Pose
   var locateInput = false
 
   static func next(in snapshot: WorkspaceSnapshot, after previous: WorkspaceSnapshot?) -> Self? {
@@ -41,18 +41,18 @@ struct CompanionCue: Equatable {
 
 @MainActor
 final class CompanionGuide {
-  private var flight: CompanionFlight?
+  private var light: SidebarFlowView?
   private var dismiss: Task<Void, Never>?
   private weak var home: CompanionView?
-  private var lastTrip: CFTimeInterval?
+  private var lastCue: CFTimeInterval?
   private(set) var current: CompanionCue?
 
   func cancel() {
     dismiss?.cancel()
     dismiss = nil
-    flight?.removeFromSuperview()
-    flight = nil
-    home?.away = false
+    light?.removeFromSuperview()
+    light = nil
+    home?.stop()
     home = nil
     current = nil
   }
@@ -61,9 +61,9 @@ final class CompanionGuide {
     snapshot: WorkspaceSnapshot, previous: WorkspaceSnapshot?, window: WorkspaceWindow,
     sidebar: SidebarState, terminal: TerminalView?, selected: UUID?, canPresent: Bool
   ) {
-    guard canPresent, snapshot.appActive, sidebar.companionMotion,
-      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-      terminal?.hasMarkedText() != true, !window.inLiveResize, window.attachedSheet == nil
+    guard canPresent, snapshot.appActive, sidebar.showsCompanion, sidebar.companionMotion,
+      !sidebar.lowPower,
+      terminal?.hasMarkedText() != true, terminal?.hasPendingInput != true
     else {
       cancel()
       return
@@ -79,7 +79,7 @@ final class CompanionGuide {
     guard let cue = CompanionCue.next(in: snapshot, after: previous) else { return }
     let now = CACurrentMediaTime()
     guard now - window.lastTerminalInput > 1,
-      now - (lastTrip ?? -.infinity) >= 3 || current?.locateInput == true
+      now - (lastCue ?? -.infinity) >= 3 || current?.locateInput == true
         || (current?.mood == .finished && cue.mood == .waiting)
     else { return }
     present(cue, in: window, sidebar: sidebar, terminal: terminal, selected: selected)
@@ -88,97 +88,88 @@ final class CompanionGuide {
   @discardableResult
   func present(
     _ cue: CompanionCue, in window: NSWindow, sidebar: SidebarState, terminal: TerminalView?,
-    selected: UUID?, preview: Bool = false
+    selected: UUID?, drawer: NSView? = nil, preview: Bool = false
   ) -> Bool {
-    guard let host = window.contentView, let dock = sidebar.companion, dock.window === window,
+    guard sidebar.showsCompanion, sidebar.companionMotion, !sidebar.lowPower || preview,
+      terminal?.hasMarkedText() != true, let host = window.contentView,
+      let dock = sidebar.companion, dock.window === window,
       !dock.isHiddenOrHasHiddenAncestor, !dock.visibleRect.isEmpty
     else { return false }
-    let view = CompanionFlight(frame: host.bounds)
-    let anchor: NSView?
-    if sidebar.content.groups.first(where: { $0.id == cue.project })?.collapsed == true {
-      // SwiftUI may still hold the previous row while the project is collapsing.
-      anchor =
-        cue.locateInput ? nil : sidebar.projectAnchors.object(forKey: NSNumber(value: cue.project))
-    } else {
-      anchor = sidebar.sessionAnchors.object(forKey: cue.id as NSUUID)
-    }
-    let origin = view.convertFromHost(dock, in: host)
-    let destination: CGPoint
-    let bend: CGPoint
-    if selected == cue.id, let terminal, terminal.window === window,
-      !terminal.isWorkspaceFrameCovered, terminal.acceptsWrites,
-      !terminal.isHiddenOrHasHiddenAncestor, let cursor = terminal.cursor, cursor.visible
-    {
-      // Only a deliberate click may send the figure across the terminal.
-      // Automatic notifications stay just outside the left edge of the grid.
-      let cell = cursor.rect(in: terminal.bounds, flipped: terminal.isFlipped)
-      let position = view.convertFromHost(
-        terminal, in: host, local: CGPoint(x: cue.locateInput ? cell.minX : 0, y: cell.midY))
-      destination = CGPoint(
-        x: position.x - 20, y: max(54, min(host.bounds.height - 18, position.y)))
-      bend = CGPoint(
-        x: cue.locateInput ? origin.x + (destination.x - origin.x) * 0.53 : destination.x,
-        y: origin.y + 24)
-    } else if let anchor, anchor.window === window, !anchor.isHiddenOrHasHiddenAncestor,
-      anchor.visibleRect.contains(CGPoint(x: anchor.bounds.midX, y: anchor.bounds.midY))
-    {
-      let row = view.convertFromHost(anchor, in: host)
-      destination = CGPoint(x: 22, y: row.y + 3)
-      bend = CGPoint(x: 20, y: origin.y + (row.y - origin.y) * 0.43)
-    } else {
-      return false
-    }
 
+    func frame(_ view: NSView, _ rect: CGRect? = nil) -> CGRect {
+      let bounds = view.convert(rect ?? view.bounds, to: host)
+      let top = host.isFlipped ? bounds.minY - host.bounds.minY : host.bounds.maxY - bounds.maxY
+      return CGRect(
+        x: bounds.minX - host.bounds.minX, y: top, width: bounds.width, height: bounds.height)
+    }
+    let path = CGMutablePath()
+    if cue.locateInput, selected == cue.id, let terminal, terminal.window === window,
+      !terminal.isWorkspaceFrameCovered, !terminal.coveredByDetails, terminal.acceptsWrites,
+      !terminal.isHiddenOrHasHiddenAncestor, let cursor = terminal.cursor, cursor.visible,
+      terminal.visibleRect.intersects(
+        cursor.rect(in: terminal.bounds, flipped: terminal.isFlipped)),
+      drawer.map({
+        $0.isHidden || cursor.cellFromTop.maxX <= $0.convert($0.bounds, to: terminal).minX
+      }) ?? true
+    {
+      let cell = frame(terminal, cursor.rect(in: terminal.bounds, flipped: terminal.isFlipped))
+      let pane = frame(terminal)
+      // Stay inside the eight-point gutter, independent of the cursor column.
+      let x = pane.minX + 3.5
+      let y = cell.midY
+      let start = y - pane.minY < 32 ? min(pane.maxY - 4, y + 64) : pane.minY + 4
+      path.move(to: CGPoint(x: x, y: start))
+      path.addLine(to: CGPoint(x: x, y: y))
+    } else {
+      let collapsed = sidebar.content.groups.first { $0.id == cue.project }?.collapsed == true
+      let project = sidebar.projectAnchors.object(forKey: NSNumber(value: cue.project))
+      if cue.locateInput && collapsed { return false }
+      guard
+        let target = collapsed ? project : sidebar.sessionAnchors.object(forKey: cue.id as NSUUID),
+        target.window === window, !target.isHiddenOrHasHiddenAncestor
+      else { return false }
+      let bounds = frame(target)
+      let y = collapsed ? bounds.minY + SidebarAppearance.projectHeader / 2 : bounds.midY
+      let visible = frame(target, target.visibleRect)
+      guard !visible.isEmpty, visible.minY <= y, y <= visible.maxY else { return false }
+      if collapsed {
+        let x = bounds.minX + 1
+        path.move(to: CGPoint(x: x, y: max(visible.minY, y - 17)))
+        path.addLine(to: CGPoint(x: x, y: y))
+      } else {
+        var top = bounds.minY
+        if let project, project.window === window {
+          top = frame(project).minY + SidebarAppearance.trunkStart
+        }
+        if let scroll = target.enclosingScrollView {
+          top = max(top, frame(scroll.contentView).minY)
+        }
+        top = max(top, frame(dock).minY + WorkspaceSidebar.headerHeight)
+        guard y > top else { return false }
+        let track = CGRect(
+          x: bounds.minX + SidebarTrack.Kind.session.inset,
+          y: top, width: SidebarTrack.Kind.session.width - 3, height: y - top)
+        path.addPath(SidebarBranch(last: true, elbow: y).path(in: track).cgPath)
+      }
+    }
     cancel()
+    let overlay = SidebarFlowView(frame: host.bounds)
     home = dock
     current = cue
-    if !cue.locateInput { lastTrip = CACurrentMediaTime() }
-    flight = view
-    dock.away = true
-    host.addSubview(view, positioned: .above, relativeTo: nil)
-    view.show(cue.mood, origin: origin, via: bend, destination: destination, preview: preview)
+    if !cue.locateInput { lastCue = CACurrentMediaTime() }
+    light = overlay
+    host.addSubview(overlay, positioned: .above, relativeTo: nil)
+    let tint =
+      cue.mood == .waiting ? Theme.amber : cue.mood == .finished ? Theme.success : Theme.highlight
+    host.effectiveAppearance.performAsCurrentDrawingAppearance {
+      overlay.point(along: path, color: tint.native, preview: preview)
+    }
     guard !preview else { return true }
+    dock.turn(right: path.currentPoint.x > frame(dock).midX)
     dismiss = Task { @MainActor [weak self] in
-      do { try await Task.sleep(for: .seconds(CompanionFigure.duration)) } catch { return }
+      do { try await Task.sleep(for: .seconds(SidebarFlowView.hintDuration)) } catch { return }
       self?.cancel()
     }
     return true
-  }
-}
-
-@MainActor
-final class CompanionFlight: NSView {
-  private let figure = CompanionFigure()
-  override var isFlipped: Bool { true }
-  override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-  override init(frame: CGRect) {
-    super.init(frame: frame)
-    wantsLayer = true
-    setAccessibilityElement(false)
-    layer?.addSublayer(figure.root)
-  }
-
-  required init?(coder: NSCoder) { nil }
-
-  func convertFromHost(_ view: NSView, in host: NSView, local: CGPoint? = nil) -> CGPoint {
-    let p = local ?? CGPoint(x: view.bounds.midX, y: view.bounds.midY)
-    let position = view.convert(p, to: host)
-    return CGPoint(
-      x: position.x - host.bounds.minX,
-      y: host.isFlipped ? position.y : host.bounds.maxY - position.y)
-  }
-
-  func show(
-    _ mood: CompanionMood, origin: CGPoint, via bend: CGPoint, destination: CGPoint, preview: Bool
-  ) {
-    CATransaction.begin()
-    defer { CATransaction.commit() }
-    CATransaction.setDisableActions(true)
-    let scale: CGFloat = preview ? 0.41 : 0.575
-    figure.update(mood, pointing: preview)
-    figure.root.position = preview ? destination : origin
-    figure.root.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale))
-    if !preview { figure.run(from: origin, via: bend, to: destination) }
   }
 }

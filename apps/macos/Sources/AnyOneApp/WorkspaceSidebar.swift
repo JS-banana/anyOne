@@ -11,6 +11,9 @@ final class SidebarState {
   var subcallNow = Date()
   var canManage = false
   var companionMotion = true
+  var showsCompanion = true
+  var animateBridge = false
+  var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
   private var tracksVisible = false
   var daemonRestartRequested = false
   var focusRequest = 0
@@ -94,7 +97,7 @@ final class SidebarState {
     }
   }
 
-  func showsFlow(reduceMotion: Bool) -> Bool { tracksVisible && !reduceMotion }
+  func showsFlow(reduceMotion: Bool) -> Bool { tracksVisible && !reduceMotion && !lowPower }
 
   func stopTimeRefresh() {
     updateTimeRefresh(windowVisible: false, sidebarVisible: false, runningDrawer: false)
@@ -121,6 +124,7 @@ final class SidebarState {
 }
 
 struct WorkspaceSidebar: View {
+  static let headerHeight: CGFloat = 76
   let state: SidebarState
   var addProject: () -> Void = {}
   var dropProject: (URL) -> Void = { _ in }
@@ -131,6 +135,7 @@ struct WorkspaceSidebar: View {
   var removeProject: (Int64) -> Void = { _ in }
   var selectSession: (UUID) -> Void = { _ in }
   var jumpToActivity: () -> Void = {}
+  var visitBridge: (BridgePoint) -> Void = { _ in }
   var showCompanion: () -> Void = {}
   var setCompanionMotion: @MainActor @Sendable (Bool) -> Void = { _ in }
   var cancelGuide: () -> Void = {}
@@ -143,7 +148,6 @@ struct WorkspaceSidebar: View {
   var showShortcuts: () -> Void = {}
   var registerShortcuts: (NSView) -> Void = { _ in }
   @Environment(\.colorSchemeContrast) private var systemContrast
-  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var previewContrast: ColorSchemeContrast?
   private var contrast: ColorSchemeContrast { previewContrast ?? Theme.contrast(systemContrast) }
@@ -153,105 +157,86 @@ struct WorkspaceSidebar: View {
   private var header: some View {
     let activity = state.content.activity
     let empty = state.content.groups.isEmpty
-    let mood: CompanionMood =
+    let mood: CompanionArtwork.Pose =
       !activity.waiting.isEmpty
       ? .waiting
-      : !activity.completed.isEmpty ? .finished : !activity.working.isEmpty ? .working : .resting
-    let color: Color =
-      switch mood {
-      case .working: Theme.highlight.color
-      case .waiting: Theme.amber.color
-      case .finished: Theme.success.color
-      case .resting: Theme.link.color
-      }
+      : !activity.completed.isEmpty
+        ? .finished
+        : !activity.working.isEmpty
+          ? .working
+          : !empty && state.content.bridge.isEmpty
+            && state.content.groups.contains(where: {
+              $0.sessions.contains { $0.status.hollow }
+            }) ? .sleeping : .idle
+    let color =
+      mood == .waiting
+      ? Theme.amber.color : mood == .finished ? Theme.success.color : Theme.highlight.color
     return VStack(spacing: 0) {
-      ZStack(alignment: .bottom) {
-        SidebarSignal(
-          working: !activity.working.isEmpty, waiting: !activity.waiting.isEmpty,
-          animate: state.showsFlow(reduceMotion: reduceMotion)
-        )
-        .frame(height: 21)
-        .accessibilityHidden(true)
-        .allowsHitTesting(false)
-
-        VStack(spacing: 0) {
-          HStack(spacing: 7) {
-            if !empty { badge(mood, size: 46) }
-            Text("项目")
-              .font(.system(size: 13, weight: .semibold))
-              .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 1)
-            if activity.next != nil {
-              Button(action: jumpToActivity) {
-                HStack(spacing: 4) {
-                  Circle().fill(color).frame(width: 5, height: 5)
-                  Text(activity.label)
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(color)
-                    .lineLimit(1)
-                }
-                .padding(.horizontal, 6)
-                .frame(height: 24)
-                .background(color.opacity(0.085), in: Capsule())
-                .contentShape(Rectangle())
-              }
-              .buttonStyle(SidebarRowStyle(radius: 10))
-              .help("前往活动会话（⇧⌘J），优先处理等待输入的会话")
-              .accessibilityLabel(activity.label)
-              .accessibilityHint("按会话顺序切换，优先显示等待输入的会话")
-            }
-            projectButton("plus", "添加项目", action: addProject)
-              .disabled(!state.canManage)
-              .focused($addProjectFocused)
-          }
-          .foregroundStyle(.secondary)
-          .padding(.leading, empty ? 15 : 9)
-          .padding(.trailing, 14)
-          .frame(height: empty ? 45 : 58)
-          if empty {
-            badge(mood, size: 94)
-              .padding(.top, 7)
-              .padding(.bottom, 2)
-          }
+      if state.showsCompanion {
+        ZStack(alignment: .top) {
+          badge(mood)
+          SidebarSignal(
+            points: state.content.bridge, selected: state.content.selected,
+            animate: state.animateBridge && !reduceMotion, visit: visitBridge
+          )
+          .disabled(!state.canManage)
         }
-        .padding(.bottom, empty ? 4 : 8)
+        .frame(height: Self.headerHeight - 24)
       }
-      if empty {
-        Text("把项目文件夹拖到这里")
-          .font(.system(size: 12))
-          .foregroundStyle(.secondary)
-          .padding(.top, 8)
+      HStack(spacing: 6) {
+        if activity.next != nil {
+          Button(action: jumpToActivity) {
+            HStack(spacing: 4) {
+              Circle().fill(color).frame(width: 5, height: 5)
+              Text(activity.label)
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(color)
+                .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 21)
+            .background(color.opacity(0.105), in: Capsule())
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(SidebarRowStyle(radius: 10))
+          .help("前往活动会话（⇧⌘J），优先处理等待输入的会话")
+          .accessibilityLabel(activity.label)
+          .accessibilityHint("按会话顺序切换，优先显示等待输入的会话")
+        } else {
+          Text(empty ? "拖入文件夹添加项目" : "项目")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
+            .accessibilityAddTraits(.isHeader)
+        }
+        Spacer(minLength: 1)
+        projectButton("plus", "添加项目", action: addProject)
+          .disabled(!state.canManage)
+          .focused($addProjectFocused)
       }
-    }
-    .padding(.bottom, 5)
-    .background {
-      if contrast != .increased && !reduceTransparency {
-        RadialGradient(
-          colors: [color.opacity(0.09), .clear], center: empty ? .center : .leading,
-          startRadius: 0, endRadius: empty ? 125 : 104)
-      }
+      .padding(.horizontal, 13)
+      .frame(height: state.showsCompanion ? 24 : 38)
     }
   }
 
-  private func badge(_ mood: CompanionMood, size: CGFloat) -> some View {
+  private func badge(_ mood: CompanionArtwork.Pose) -> some View {
     let empty = state.content.groups.isEmpty
     let active = state.content.activity.next != nil
     let title =
       empty
       ? "选择项目文件夹"
       : state.content.selected != nil
-        ? "指向当前会话或输入位置"
-        : active ? "定位活动会话" : state.companionMotion && !reduceMotion ? "和伙伴打招呼" : "选择启动预设"
+        ? "指向光标行或当前会话" : active ? "定位活动会话" : "选择启动预设"
     return Button(action: empty ? addProject : showCompanion) {
       CompanionBadge(mood: mood) { state.companion = $0 }
-        .frame(width: size, height: size)
+        .frame(width: 36, height: 36)
         .allowsHitTesting(false)
         .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .disabled(!state.canManage)
     .help(title)
-    .accessibilityLabel(title)
+    .accessibilityLabel("a 精灵，" + title)
+    .accessibilityValue(mood.rawValue)
     .contextMenu {
       Toggle("伙伴动效", isOn: Binding(get: { state.companionMotion }, set: setCompanionMotion))
     }
