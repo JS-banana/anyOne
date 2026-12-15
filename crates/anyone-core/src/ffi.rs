@@ -398,6 +398,8 @@ pub struct AnyoneCompanionSnapshot {
     pub today: u32,
     pub yesterday: u32,
     pub kind: AnyoneCompanionKind,
+    /// Local calendar day of the recap offer. Echo only after presentation.
+    pub recap_day: u32,
     pub session: AnyoneUuid,
     pub elapsed_seconds: u64,
     pub subcall_id: u64,
@@ -1147,6 +1149,20 @@ pub unsafe extern "C" fn anyone_workspace_set_companion(
             }))
         })
     }
+}
+
+/// Acknowledge a visible recap. Stale or repeated confirmations are ignored.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_companion_recap_shown(
+    ws: *const AnyoneWorkspace,
+    day: u32,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.companion_recap_shown(day)) }
 }
 
 /// Queues following a log stream (AnyoneSubcallStream value). Replaces any

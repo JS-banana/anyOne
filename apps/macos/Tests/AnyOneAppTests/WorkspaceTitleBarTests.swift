@@ -420,6 +420,42 @@ struct WorkspaceTitleBarTests {
     #expect(bar.rootView.notice == nil)
   }
 
+  @Test func recapWaitsForTheWorkspaceToBecomeKeyAndDoesNotRepeat() async throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 800, height: 480)
+    let native = VisibleWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let main = MainWindow(size: frame.size, instance: .isolated(311), nativeWindow: native)
+    defer { native.close() }
+    var source = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [], runningCount: 0,
+      preventSleep: false, focused: nil, appActive: true, environmentRefresh: nil)
+    main.showSnapshot(source, selected: nil, collapsed: [], now: now, preview: nil)
+    try #require(main.snapshotPNG() != nil)
+    let bar = try #require(
+      native.contentView?.subviews.flatMap(\.subviews)
+        .compactMap { $0 as? NSHostingView<WorkspaceTitleBar> }.first)
+    native.key = false
+    main.setCompanionReminders(.init(recap: true))
+    source.completedYesterday = 8
+    source.companionEvent = .recap(20_261_215)
+    main.updateWorkspace(source)
+    await Task.yield()
+    #expect(bar.rootView.notice == nil)
+    native.key = true
+    main.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+    let deadline = ContinuousClock.now + .seconds(10)
+    while bar.rootView.notice == nil && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(bar.rootView.notice?.message == "昨日完成 8 轮")
+    main.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+    main.updateWorkspace(source)
+    main.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+    try await Task.sleep(for: .milliseconds(20))
+    #expect(bar.rootView.notice == nil)
+  }
+
   @Test func compactMetricsLeaveTheTrailingEdgeOfTheTitleInteractive() throws {
     _ = NSApplication.shared
     let main = MainWindow(size: NSSize(width: 720, height: 440))
@@ -758,7 +794,8 @@ struct WorkspaceTitleBarTests {
 
   private final class VisibleWindow: WorkspaceWindow {
     override var isVisible: Bool { true }
-    override var isKeyWindow: Bool { true }
+    var key = true
+    override var isKeyWindow: Bool { key }
     override var occlusionState: NSWindow.OcclusionState { .visible }
   }
 }

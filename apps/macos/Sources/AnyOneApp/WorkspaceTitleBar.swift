@@ -74,9 +74,12 @@ struct WorkspaceTitleBar: View {
             .padding(.leading, Layout.controls)
         }
         if let notice {
-          CompanionBubble(notice: notice, tip: companionX - slots.leading, open: openNotice)
-            .frame(maxWidth: slots.pathWidth, alignment: .leading)
-            .padding(.leading, slots.leading)
+          CompanionBubble(
+            notice: notice, tip: min(slots.pathWidth - 20, companionX - slots.leading),
+            open: openNotice
+          )
+          .frame(maxWidth: slots.pathWidth, alignment: .leading)
+          .padding(.leading, slots.leading)
         } else if let name = content.project {
           path(name, width: slots.pathWidth)
             .padding(.leading, slots.leading)

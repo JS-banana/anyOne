@@ -248,7 +248,10 @@ impl From<state::CompanionSnapshot> for AnyoneCompanionSnapshot {
                 AnyoneCompanionLowQuota
             }
             Some(Break) => AnyoneCompanionBreak,
-            Some(Recap) => AnyoneCompanionRecap,
+            Some(Recap(day)) => {
+                hint.recap_day = day;
+                AnyoneCompanionRecap
+            }
             None => AnyoneCompanionNone,
         };
         hint

@@ -23,7 +23,7 @@ pub enum CompanionEvent {
     /// Index into the quotas of this snapshot only.
     LowQuota(usize),
     Break,
-    Recap,
+    Recap(u32),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,9 +57,15 @@ pub(super) struct Companion {
 impl Companion {
     /// Preserve turns shorter than a single publication interval. Called
     /// only after a successful state update, for live reports after user input.
-    pub fn record(&mut self, core: u64, changes: &[(Lifecycle, Lifecycle, Instant)]) -> u32 {
+    pub fn record(
+        &mut self,
+        core: u64,
+        changes: &[(Lifecycle, Lifecycle, Instant)],
+        wall: i64,
+    ) -> Vec<i64> {
         let turn = self.turns.entry(core).or_default();
-        let mut count = 0;
+        let now = Instant::now();
+        let mut completions = Vec::new();
         for &(old, next, at) in changes {
             // Delayed IO can arrive after App activation. Preserve the day
             // count without replaying a background notification in the UI.
@@ -67,7 +73,8 @@ impl Companion {
             turn.waiting = current && matches!(next, Lifecycle::WaitingInput(_));
             turn.finished = None;
             if (old, next) == (Lifecycle::Running, Lifecycle::Ready) {
-                count += 1;
+                let age = now.saturating_duration_since(at).as_millis();
+                completions.push(wall.saturating_sub(age.try_into().unwrap_or(i64::MAX)));
                 turn.finished = turn
                     .started
                     .map(|start| at.saturating_duration_since(start))
@@ -76,7 +83,7 @@ impl Companion {
             }
             turn.started = (next == Lifecycle::Running).then_some(at);
         }
-        count
+        completions
     }
 
     fn observe(
@@ -183,7 +190,9 @@ impl Companion {
             && self.totals.yesterday != 0
             && !self.totals.reviewed
         {
-            event = Some(CompanionEvent::Recap);
+            // A non-key window or an IME can defer delivery. Keep this
+            // offer stable until the UI confirms it actually became visible.
+            return Some(CompanionEvent::Recap(self.totals.day));
         }
         if event.is_none()
             && self.settings.breaks
@@ -250,7 +259,7 @@ impl State {
         if value.threshold > 100 {
             return Err(Error::Invalid);
         }
-        let totals = self.store.companion_totals(model::now()?, 0, false)?;
+        let totals = self.store.companion_totals(model::now()?, &[])?;
         let observer = self.companion.get_or_insert_with(Companion::default);
         if observer.settings.threshold != value.threshold {
             // Recoloring cached quotas is not a new observation.
@@ -258,6 +267,20 @@ impl State {
         }
         observer.settings = value;
         observer.totals = totals;
+        Ok(())
+    }
+
+    pub(super) fn recap_shown(&mut self, day: u32) -> Result<(), Error> {
+        if let Some(observer) = &mut self.companion
+            && observer.totals.day == day
+            && !observer.totals.reviewed
+            && observer.settings.recap
+            && observer.totals.yesterday > 0
+        {
+            self.store.mark_companion_recap(day)?;
+            observer.totals.reviewed = true;
+            observer.last_notice = Some(Instant::now());
+        }
         Ok(())
     }
 
@@ -270,12 +293,6 @@ impl State {
         };
         let event = observer.observe(snapshot, self.system.window_visible, Instant::now(), wall);
         let totals = observer.totals;
-        if event == Some(CompanionEvent::Recap) {
-            observer.totals.reviewed = true;
-            if let Err(error) = self.store.companion_totals(wall, 0, true) {
-                self.warn(error.into());
-            }
-        }
         CompanionSnapshot {
             today: totals.today,
             yesterday: totals.yesterday,
@@ -372,7 +389,7 @@ mod tests {
         assert!(c.observe(&source, false, start, 0).is_none());
         assert_eq!(
             c.observe(&source, true, start, 0),
-            Some(CompanionEvent::Recap)
+            Some(CompanionEvent::Recap(c.totals.day))
         );
         c.totals.reviewed = true;
         assert!(

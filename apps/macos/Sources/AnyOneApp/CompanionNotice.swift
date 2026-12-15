@@ -9,7 +9,7 @@ enum CompanionEvent: Equatable, Sendable {
   case stalled(UUID, UInt64)
   case low(WorkspaceSnapshot.Quota)
   case rest
-  case recap
+  case recap(UInt32)
 
   init?(_ raw: AnyoneCompanionSnapshot, quotas: [WorkspaceSnapshot.Quota]) {
     let id = UUID(uuid: raw.session.bytes)
@@ -20,7 +20,7 @@ enum CompanionEvent: Equatable, Sendable {
     case AnyoneCompanionLowQuota.rawValue where quotas.indices.contains(raw.quota_index):
       self = .low(quotas[raw.quota_index])
     case AnyoneCompanionBreak.rawValue: self = .rest
-    case AnyoneCompanionRecap.rawValue: self = .recap
+    case AnyoneCompanionRecap.rawValue: self = .recap(raw.recap_day)
     default: return nil
     }
   }
@@ -125,7 +125,7 @@ struct CompanionBubble: View {
       }
       .font(.system(size: 11, weight: .medium).monospacedDigit())
       .lineLimit(1)
-      .frame(minHeight: 24)
+      .frame(minWidth: max(0, tip), minHeight: 24)
       .padding(.horizontal, 9)
       .background {
         GeometryReader { geometry in

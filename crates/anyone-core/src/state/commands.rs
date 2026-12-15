@@ -57,6 +57,7 @@ pub(super) enum Action {
     SetWindowVisible(bool),
     SetSystemMetrics(bool),
     SetCompanion(Option<CompanionSettings>),
+    RecapShown(u32),
     FollowSubcall(Option<(u64, SubcallStream)>),
     FollowTimeline(u64, u64),
 }
@@ -260,6 +261,10 @@ impl Workspace {
 
     pub fn set_companion(&self, settings: Option<CompanionSettings>) -> Result<CommandId, Error> {
         self.submit(Action::SetCompanion(settings))
+    }
+
+    pub fn companion_recap_shown(&self, day: u32) -> Result<CommandId, Error> {
+        self.submit(Action::RecapShown(day))
     }
 
     pub fn set_system_metrics(&self, enabled: bool) -> Result<CommandId, Error> {
@@ -474,6 +479,7 @@ impl State {
                 s.title_scan = agents::TitleScan::default();
             }
             Action::SetCompanion(settings) => self.set_companion(settings)?,
+            Action::RecapShown(day) => self.recap_shown(day)?,
             Action::SetSubcallAlerts(enabled) => {
                 self.subcalls.alerts_since = enabled.then(model::now).transpose()?;
             }

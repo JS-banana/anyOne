@@ -484,7 +484,7 @@ struct UISnapshot: Sendable {
     guard let donePNG = window.snapshotCompanionPNG(.finished(done.id, 720)),
       let stalled = window.snapshotCompanionPNG(.stalled(parent, call.id)),
       let rest = window.snapshotCompanionPNG(.rest),
-      let recap = window.snapshotCompanionPNG(.recap),
+      let recap = window.snapshotCompanionPNG(.recap(20_261_215)),
       let quota = narrow.snapshotCompanionPNG(.low(limit))
     else { throw Failure.window }
     return [

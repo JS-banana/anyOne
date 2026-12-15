@@ -142,21 +142,26 @@ fn local_day_totals_and_recaps_survive_reopening_without_saving_session_data() {
     let yesterday = today - 86_400_000;
     let (mut store, _) = store::Store::open_at(home.path()).unwrap();
     assert_eq!(
-        store.companion_totals(yesterday, 3, false).unwrap().today,
-        3
+        store
+            .companion_totals(yesterday, &[yesterday; 2])
+            .unwrap()
+            .today,
+        2
     );
-    let day = store.companion_totals(today, 2, false).unwrap();
+    let day = store
+        .companion_totals(today, &[yesterday, today, today])
+        .unwrap();
     assert_eq!((day.today, day.yesterday, day.reviewed), (2, 3, false));
-    store.companion_totals(today, 0, true).unwrap();
+    store.mark_companion_recap(day.day).unwrap();
     drop(store);
     let (mut store, _) = store::Store::open_at(home.path()).unwrap();
-    let restored = store.companion_totals(today, 1, false).unwrap();
+    let restored = store.companion_totals(today, &[today]).unwrap();
     assert_eq!(
         (restored.today, restored.yesterday, restored.reviewed),
         (3, 3, true)
     );
     let next = store
-        .companion_totals(today + 86_400_000, 1, false)
+        .companion_totals(today + 86_400_000, &[today + 86_400_000])
         .unwrap();
     assert_eq!((next.today, next.yesterday, next.reviewed), (1, 3, false));
     let count: i64 = db(home.path())
@@ -167,4 +172,57 @@ fn local_day_totals_and_recaps_survive_reopening_without_saving_session_data() {
         )
         .unwrap();
     assert_eq!(count, 2);
+}
+
+#[test]
+fn recap_is_offered_until_the_displayed_day_is_confirmed() {
+    let daemon = Embedded::new();
+    let home = daemon.home.path();
+    let (mut store, _) = store::Store::open_at(home).unwrap();
+    let model = store.load().unwrap();
+    let wall = model::now().unwrap();
+    let previous: i64 = db(home)
+        .query_row(
+            "SELECT unixepoch('now','localtime','start of day','-12 hours','utc')*1000",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let day = store.companion_totals(wall, &[previous]).unwrap().day;
+    let event = Arc::new(Mutex::new(None));
+    let latest = Arc::clone(&event);
+    let mut state = State::new(
+        store,
+        model,
+        Arc::new(daemon.runtime(Box::new(|_, _| {}))),
+        Arc::default(),
+        home.to_owned(),
+        Arc::new(move |e| {
+            if let Event::Snapshot(snapshot) = e {
+                *latest.lock().unwrap() = snapshot.companion.event;
+            }
+        }),
+    );
+    state.app_active = true;
+    let on = CompanionSettings {
+        recap: true,
+        ..Default::default()
+    };
+    state.command(1, Action::SetCompanion(Some(on)));
+    assert!(event.lock().unwrap().is_none());
+    state.command(2, Action::SetWindowVisible(true));
+    state.push_snapshot();
+    assert_eq!(*event.lock().unwrap(), Some(CompanionEvent::Recap(day)));
+    assert!(!state.store.companion_totals(wall, &[]).unwrap().reviewed);
+    state.command(3, Action::RecapShown(day - 1));
+    assert_eq!(*event.lock().unwrap(), Some(CompanionEvent::Recap(day)));
+    state.command(4, Action::SetCompanion(None));
+    state.command(5, Action::SetCompanion(Some(on)));
+    assert_eq!(*event.lock().unwrap(), Some(CompanionEvent::Recap(day)));
+    state.command(6, Action::RecapShown(day));
+    assert!(event.lock().unwrap().is_none());
+    state.command(7, Action::SetCompanion(None));
+    state.command(8, Action::SetCompanion(Some(on)));
+    assert!(state.store.companion_totals(wall, &[]).unwrap().reviewed);
+    assert!(event.lock().unwrap().is_none());
 }

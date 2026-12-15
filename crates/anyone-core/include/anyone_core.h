@@ -712,6 +712,10 @@ typedef struct {
   uint32_t today;
   uint32_t yesterday;
   AnyoneCompanionKind kind;
+  /**
+   * Local calendar day of the recap offer. Echo only after presentation.
+   */
+  uint32_t recap_day;
   AnyoneUuid session;
   uint64_t elapsed_seconds;
   uint64_t subcall_id;
@@ -1461,6 +1465,16 @@ AnyoneStatus anyone_workspace_set_companion(const AnyoneWorkspace *ws,
                                             bool breaks,
                                             bool recap,
                                             uint64_t *request);
+
+/**
+ * Acknowledge a visible recap. Stale or repeated confirmations are ignored.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_companion_recap_shown(const AnyoneWorkspace *ws,
+                                                    uint32_t day,
+                                                    uint64_t *request);
 
 /**
  * Queues following a log stream (AnyoneSubcallStream value). Replaces any

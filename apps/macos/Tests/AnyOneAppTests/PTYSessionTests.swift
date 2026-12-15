@@ -116,7 +116,8 @@ struct PTYSessionTests {
         try await until { !received.isEmpty }
         #expect(!loaded)
         #expect(received.count == 1 && received.first?.session == id)
-        #expect(received.first?.body == "First live message")
+        #expect(received.first?.title == "会话提醒")
+        #expect(received.first?.body == "终端 · 有新通知")
       } catch {
         releasePreferences.signal()
         await preferences.value

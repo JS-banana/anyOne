@@ -314,12 +314,10 @@ impl State {
         if !reactions.is_empty()
             && let (Some(observer), Some(core)) = (&mut self.companion, s.core_id)
         {
-            let count = observer.record(core, &reactions);
-            if count != 0 {
-                match self
-                    .store
-                    .companion_totals(s.row.last_active_at, count, false)
-                {
+            let wall = model::now()?;
+            let completions = observer.record(core, &reactions, wall);
+            if !completions.is_empty() {
+                match self.store.companion_totals(wall, &completions) {
                     Ok(totals) => observer.totals = totals,
                     Err(error) => (self.events)(Event::Warning(error.into())),
                 }

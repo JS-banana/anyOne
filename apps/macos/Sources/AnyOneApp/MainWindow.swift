@@ -11,6 +11,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var companionPopover: CompanionPopover?
   private var noticeTask: Task<Void, Never>?
   private var noticeRevision: UInt64 = 0
+  private var displayedRecapDay: UInt32?
   private var resumeBridge: Task<Void, Never>?
   private lazy var sidebarHost = NSHostingController(
     rootView: WorkspaceSidebar(state: sidebarState))
@@ -235,6 +236,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     window.onWorkspaceInteraction = { [weak self] in
       guard let self, showsCompanion else { return }
       dismissCompanionNotice()
+      retryRecap()
       if resumeBridge == nil
         && sidebarState.content.bridge.contains(where: { $0.status == .working })
       {
@@ -1095,6 +1097,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     companion.cancel()
   }
 
+  // Only a recap is retryable. Other notices belong to their original event.
+  private func retryRecap() {
+    guard showsCompanion, companionReminders.recap, let snapshot = snapshotValue,
+      case .recap(let day) = snapshot.companionEvent, displayedRecapDay != day
+    else { return }
+    updateCompanion(snapshot)
+  }
+
   private func updateCompanion(_ snapshot: WorkspaceSnapshot) {
     guard showsCompanion else { return }
     if let notice = titleBar.rootView.notice,
@@ -1102,9 +1112,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
     {
       dismissCompanionNotice()
     }
-    guard let event = snapshot.companionEvent, permitsNotice,
-      let notice = CompanionNotice(event, in: snapshot, now: titleClock())
-    else { return }
+    guard let event = snapshot.companionEvent else { return }
+    if case .recap(let day) = event {
+      guard companionReminders.recap, displayedRecapDay != day, hasVisibleCompanion,
+        window.isKeyWindow, sidebarTarget == nil
+      else { return }
+    } else if !permitsNotice {
+      return
+    }
+    guard let notice = CompanionNotice(event, in: snapshot, now: titleClock()) else { return }
     dismissCompanionNotice()
     let revision = noticeRevision
     // Allow the key that submitted a turn to finish. Any further interaction
@@ -1114,12 +1130,21 @@ final class MainWindow: NSObject, NSWindowDelegate {
       if delay > 0 {
         do { try await Task.sleep(for: .seconds(delay)) } catch { return }
       }
-      guard let self, self.noticeRevision == revision, self.permitsNotice else { return }
+      guard let self, self.noticeRevision == revision else { return }
+      if case .recap = event, let terminal = self.terminal, terminal.hasPendingInput {
+        terminal.onInputDrained = { [weak self] in
+          self?.updateBridgeMotion()
+          self?.retryRecap()
+        }
+        return
+      }
+      guard self.permitsNotice else { return }
       let show: @MainActor @Sendable () -> Void = { [weak self] in
         guard let self, self.noticeRevision == revision, self.permitsNotice,
           let latest = self.snapshotValue,
           CompanionNotice(event, in: latest, now: self.titleClock()) == notice
         else { return }
+        if case .recap = event, latest.companionEvent != event { return }
         self.presentNotice(notice)
       }
       if let terminal = self.terminal, terminal.hasUsableWorkspaceBinding {
@@ -1140,6 +1165,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
         preview: preview)
     }
     guard !preview else { return }
+    if case .recap(let day) = notice.event {
+      // Do not consume a recap while Settings is key or preedit is active.
+      displayedRecapDay = day
+      workspace?.submit(.companionRecapShown(day))
+    }
     noticeTask = Task { @MainActor [weak self] in
       do { try await Task.sleep(for: .seconds(5)) } catch { return }
       self?.dismissCompanionNotice()
@@ -1308,6 +1338,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     restoringSidebar = false
     updateBridgeMotion()
+    retryRecap()
   }
 
   private func restoreSidebarWidth() {
@@ -1331,6 +1362,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func windowDidBecomeKey(_ notification: Notification) {
     updateSubcallObservation()
     updateBridgeMotion()
+    retryRecap()
   }
   func windowDidResignKey(_ notification: Notification) {
     dismissCompanionNotice()
@@ -1358,6 +1390,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func updateWindowVisibility() {
     if !isWindowVisible { dismissCompanionNotice() }
     setWindowVisibility(isWindowVisible)
+    if isWindowVisible { retryRecap() }
     updateSubcallObservation()
     updateTimeRefresh()
   }
