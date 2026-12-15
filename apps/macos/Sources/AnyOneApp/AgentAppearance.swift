@@ -54,9 +54,17 @@ enum AgentAppearance {
     guard let icon = Bundle.module.image(forResource: asset(kind))?.copy() as? NSImage else {
       return nil
     }
-    if kind == "shell" || kind == "pi" { icon.isTemplate = true }
     icon.size = NSSize(width: 16, height: 16)
-    return icon
+    guard kind == "pi" || kind == "shell" else { return icon }
+    let ink = kind == "pi" ? Theme.pi.native : Theme.shell.native
+    let colored = NSImage(size: icon.size, flipped: false) { rect in
+      icon.draw(in: rect)
+      ink.setFill()
+      rect.fill(using: .sourceIn)
+      return true
+    }
+    colored.cacheMode = .never
+    return colored
   }
 }
 

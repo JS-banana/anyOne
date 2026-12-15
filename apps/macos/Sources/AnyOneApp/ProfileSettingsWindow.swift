@@ -192,7 +192,6 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
         groups[field]?.isHidden = isShell && [.model, .effort, .extraArgs].contains(field)
       }
       agentImage.image = AgentAppearance.menuImage(profile.agentKind)
-      agentImage.contentTintColor = NSColor(SidebarAppearance.tint(profile.agentKind))
       agentName.stringValue = AgentAppearance.name(profile.agentKind)
     }
     if changed { window.recalculateKeyViewLoop() }
@@ -593,7 +592,6 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     let profile = profiles[row]
     let icon = NSImageView()
     icon.image = AgentAppearance.menuImage(profile.agentKind)
-    icon.contentTintColor = NSColor(SidebarAppearance.tint(profile.agentKind))
     icon.imageScaling = .scaleProportionallyUpOrDown
     icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
     icon.setAccessibilityLabel(AgentAppearance.name(profile.agentKind))

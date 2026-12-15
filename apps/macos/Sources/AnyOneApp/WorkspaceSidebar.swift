@@ -143,6 +143,7 @@ struct WorkspaceSidebar: View {
   var showShortcuts: () -> Void = {}
   var registerShortcuts: (NSView) -> Void = { _ in }
   @Environment(\.colorSchemeContrast) private var systemContrast
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var previewContrast: ColorSchemeContrast?
   private var contrast: ColorSchemeContrast { previewContrast ?? Theme.contrast(systemContrast) }
@@ -223,11 +224,13 @@ struct WorkspaceSidebar: View {
       }
     }
     .padding(.bottom, 5)
-    .background(
-      RadialGradient(
-        colors: [color.opacity(0.09), .clear], center: empty ? .center : .leading,
-        startRadius: 0, endRadius: empty ? 125 : 104)
-    )
+    .background {
+      if contrast != .increased && !reduceTransparency {
+        RadialGradient(
+          colors: [color.opacity(0.09), .clear], center: empty ? .center : .leading,
+          startRadius: 0, endRadius: empty ? 125 : 104)
+      }
+    }
   }
 
   private func badge(_ mood: CompanionMood, size: CGFloat) -> some View {

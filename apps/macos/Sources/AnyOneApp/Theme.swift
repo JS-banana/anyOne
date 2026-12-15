@@ -32,13 +32,12 @@ enum Theme {
     appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
   }
 
-  // Explicit high-contrast appearances in an offscreen window need not
-  // change the desktop-wide SwiftUI accessibility setting.
+  // Offscreen AppKit normalizes the high-contrast appearance names to
+  // Aqua/Dark Aqua. Only the snapshot process overrides contrast.
+  @MainActor static var previewContrast: ColorSchemeContrast?
+
   @MainActor static func contrast(_ environment: ColorSchemeContrast) -> ColorSchemeContrast {
-    switch NSApp?.appearance?.name {
-    case .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua: .increased
-    default: environment
-    }
+    previewContrast ?? environment
   }
 
   static let surface = Tone(0x1a1c24, 0xfcfcfe)

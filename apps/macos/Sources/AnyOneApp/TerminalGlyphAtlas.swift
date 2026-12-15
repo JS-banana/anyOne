@@ -129,6 +129,7 @@ struct TerminalFonts: Sendable {
     }
   }
 
+  // Called only inside current.withLock, including from makeFaces.
   private static func installedFont(_ family: String, points: CGFloat) -> CTFont? {
     guard !family.isEmpty, family.utf8.count <= 256 else { return nil }
     let font = CTFontCreateWithName(family as CFString, points, nil)
@@ -140,12 +141,15 @@ struct TerminalFonts: Sendable {
   }
 
   static func installedFamily(_ family: String) -> String? {
-    installedFont(family, points: 14) == nil ? nil : family
+    current.withLock { _ in installedFont(family, points: 14) == nil ? nil : family }
   }
 
   // Called from the utility queue when the font picker is first shown.
   static func availableFamilies() -> [String] {
-    let names = CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? []
+    // Release the lock between families so a visible terminal can reflow.
+    let names = current.withLock { _ in
+      CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? []
+    }
     return names.compactMap { installedFamily($0) }
   }
 

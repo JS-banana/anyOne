@@ -33,8 +33,13 @@ struct UISnapshot: Sendable {
 
   @MainActor func render() async throws {
     let original = NSApp.appearance
+    let originalContrast = Theme.previewContrast
     NSApp.appearance = appearance.native
-    defer { NSApp.appearance = original }
+    Theme.previewContrast = appearance.terminal.increasedContrast ? .increased : .standard
+    defer {
+      Theme.previewContrast = originalContrast
+      NSApp.appearance = original
+    }
     let (terminal, telemetryTerminal) = await onUtility {
       let image = try? TerminalFixture.image(
         Self.terminalBytes(heading: "Gemini 4 Neon (XHigh)"),

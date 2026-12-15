@@ -40,7 +40,7 @@ struct AppearanceSettings: View {
       }
       Section {
         HStack {
-          SettingCaption("终端配色", "会话不中断。部分 CLI 需重启后才会跟随。")
+          SettingCaption("终端配色", "会话不中断。部分 CLI 需重启或在自身设置里换色。")
           Spacer(minLength: 8)
           Picker("终端配色", selection: $state.appearance.terminal) {
             ForEach(AppearancePreferences.Terminal.allCases, id: \.self) { Text($0.rawValue) }

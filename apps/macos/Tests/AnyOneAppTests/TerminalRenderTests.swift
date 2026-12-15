@@ -21,6 +21,9 @@ struct TerminalRenderTests {
           Thread.detachNewThread {
             ready.signal()
             start.wait()
+            // The first font picker and preference lookup can race a live reflow.
+            if i == 0 { _ = TerminalFonts.availableFamilies() }
+            if i == 1 { _ = TerminalFonts.installedFamily("Menlo") }
             _ = TerminalFonts(scale: i.isMultiple(of: 2) ? 1 : 2)
             done.leave()
           }
@@ -375,6 +378,34 @@ struct TerminalRenderTests {
         }
         #expect(flags[slot] == expected, "Unexpected color flag for \(text.debugDescription)")
         #expect(flags[slot + 1] == expected)
+      }
+    }.value
+  }
+
+  @Test func lightPaletteKeepsWhiteANSITextLegibleAndExplicitRGBIntact() async throws {
+    try await Task.detached {
+      let bytes = Data("\u{1b}[?25l\u{1b}[37m█\u{1b}[97m█\u{1b}[38;2;234;235;236m█".utf8)
+      let image = try TerminalFixture.image(
+        bytes, grid: TerminalGrid(cols: 4, rows: 1), scale: 2, style: .init(palette: .paper))
+      let data = try #require(image.dataProvider?.data) as Data
+      let m = TerminalFonts(scale: 2).metrics
+      func center(_ cell: Int) -> [UInt8] {
+        let x = m.inset.x + cell * m.width + m.width / 2
+        let offset = (m.inset.y + m.height / 2) * image.bytesPerRow + x * 4
+        return [data[offset + 2], data[offset + 1], data[offset]]
+      }
+      func luminance(_ rgb: [UInt8]) -> Double {
+        let channels = rgb.map { value -> Double in
+          let c = Double(value) / 255
+          return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+      }
+      #expect(center(2) == [234, 235, 236])
+      let background = luminance(center(3))
+      for col in [0, 1] {
+        let ratio = (background + 0.05) / (luminance(center(col)) + 0.05)
+        #expect(ratio >= 4.5)
       }
     }.value
   }
