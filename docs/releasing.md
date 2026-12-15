@@ -6,10 +6,10 @@
 
 分发包采用 ad hoc 完整性签名，未经 Apple 公证。首次打开前核对来源和下载文件散列。系统提示无法验证开发者时，参阅 [Apple 安全打开应用说明](https://support.apple.com/zh-cn/102445)。遇到文件损坏、来源不明或校验失败请停止安装。
 
-- **anyOne → 关于 anyOne** 显示版本。分发版还显示构建号和源码提交。
-- **检查更新…** 显示新版说明，由你决定是否下载安装。**自动检查更新** 默认关闭，开启后定期检查，仍需确认安装。**版本记录…** 打开 GitHub Releases。
+- **anyOne 菜单**和 **设置 → 关于** 都有「检查更新…」和「自动检查更新」。开关默认关闭，两处同步，重启后保留。开启后定期检查，找到新版时由你决定是否下载安装。「关于」还显示版本、构建号、源码提交、上次检查时间和版本记录。上次检查时间只记录尝试时间，不能证明下载成功。
 - 安装前保存未提交的输入。应用重启后会尝试接回后台会话。若侧栏提醒旧版守护进程仍在运行，可等任务结束再更新它。手动确认重启守护进程会结束其正在托管的进程。
-- 查不到更新时先确认安装的是分发版，且 GitHub 有正式 Latest。开发包和测试实例不会启动更新。网络或签名验证失败时保留当前应用，稍后重试。不要删除工作区、替换验签公钥或关闭系统保护。
+- 看不到检查入口时，先确认当前打开的应用。开发包和标有「测试实例」的窗口只提供版本记录。旧分发版可在 anyOne 菜单里检查。
+- 检查失败时先看 [GitHub 正式版](https://github.com/JS-banana/anyOne/releases/latest)和[更新清单](https://github.com/JS-banana/anyOne/releases/latest/download/appcast.xml)。只有草稿或预发布版时，首次公开前清单地址会返回 404。网络或验签失败时保留当前应用，稍后重试。不要删除工作区、替换验签公钥或关闭系统保护。
 
 ## 准备候选
 
@@ -38,11 +38,15 @@ shasum -a 256 release-manifest.json
 - 用相同测试公钥的两个连续构建做升级演练，核对默认开关、手动检查、中文说明、取消、安装、重启和新版本。错误密钥及改动过的 ZIP 或清单必须失败。测试清单和密钥不得进入正式渠道。
 - 在草稿正文补充实际验收结果。不要重建、重签或替换已验收资产。首次公开之前不存在可供用户检查的线上清单。
 
-**公开前**请在仓库设置核对 [不可变发行版](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)。建议首次公开前启用。开启后，未来已发布的文件和标签受 GitHub 保护。若未开启，有写权限的人仍能在发布后替换下载文件。发布检查只能证明核对时的内容，不能阻止之后修改。
+## 验证和发布工作流
 
-**推荐从 Actions 发布。** 在 `main` 运行 [Publish accepted Mac draft](../.github/workflows/publish.yml)，填写不带 v 的版本号及验收记录中的 manifest SHA-256。流程要求标签尚未被占用，复核原草稿、主线祖先、版本顺序、提交、说明、资产身份和散列。通过后才在原提交创建标签并将同一份草稿设为正式 Latest。发布后还会比对 Latest 的资产 ID、摘要和标签提交，检查发行版的冻结状态。任何一项不符时先排查原因，切勿仅把输入改成新的散列。
+在 [Verify or publish Mac release](https://github.com/JS-banana/anyOne/actions/workflows/publish.yml) 选择 `main`，填写不带 v 的版本号和验收记录中的 manifest SHA-256。[工作流](../.github/workflows/publish.yml)只在明确勾选 `publish` 时公开草稿。
 
-网页直接公开会绕过自动复核，尤其要防止将草稿的目标提交改成当前分支。只有正式 Latest 才是更新来源。发布后核对 [Latest 清单](https://github.com/JS-banana/anyOne/releases/latest/download/appcast.xml) 与已验收文件的散列，并从旧版实测检查更新。[GitHub 的 Latest 资产地址](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)直接指向发行资产，无需另推清单分支。
+1. **只验证**。保留默认选项运行。流程重新下载五份资产，核对主线祖先、源码、版本、构建号、更新说明、资产身份与散列，用应用内公钥[独立验证清单和 ZIP 的 Ed25519 签名](../scripts/verify-update.mjs)。版本号和构建号都须高于历次正式版。此时不会创建标签或公开文件。
+2. **公开**。核对仓库的[不可变发行版](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes)设置，确认人工验收已完成。用相同输入勾选 `publish`。工作流再次复核，确认草稿未变且标签仍未占用，才在原提交创建标签、将同一份草稿设为正式 Latest。直接在 Releases 页面公开会绕过这些检查。
+3. **核实用户下载路径**。发布后工作流比对 Latest 的资产 ID、摘要和标签提交，匿名访问应用使用的 [Latest 清单](https://github.com/JS-banana/anyOne/releases/latest/download/appcast.xml)和对应版本下载地址，重验文件与签名，报告冻结状态。最后从旧版实测检查更新。[GitHub 的 Latest 资产地址](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)直接指向发行资产，无需另推清单分支。
+
+发布后的下载检查失败时，版本可能已经公开。先核对 Latest 和标签，用相同版本与散列**取消勾选**再运行。对已公开的 Latest 只会复核，不会重发或覆盖。若签名或散列不符，先查明原因，切勿仅把输入改成新的散列。
 
 ## 密钥与本机验证
 

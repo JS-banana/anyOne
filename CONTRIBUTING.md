@@ -25,7 +25,7 @@ anyOne/
 - **libghostty-vt**：使用官方预编译 xcframework 里的静态库，版本和 sha256 在 M0 的获取脚本里锁定，日常构建不需要 Zig。只有要从源码复核时才用 Zig（1.0.x 要求 0.17.x）。
 - **通用**：UTF-8，LF 换行（见 `.editorconfig` 和 `.gitattributes`）；Rust 缩进 4 个空格，其余 2 个空格。
 
-首次构建先安装完整工具链。全量检查会使用 Python 3 标准库、macOS 自带工具和一次性更新密钥。开发包不需要安装 Sparkle 或配置签名密钥。
+首次构建先安装完整工具链。全量检查使用 Python 3 标准库、macOS 自带工具和一次性更新密钥。[更新验签](scripts/verify-update.mjs)复用提交钩子所需的 Node.js 或 Bun，使用内置的 Ed25519 支持。开发包无需安装 Sparkle 或配置签名密钥。
 
 ```sh
 scripts/check.sh

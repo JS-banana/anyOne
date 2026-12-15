@@ -1,9 +1,11 @@
 """Pinned macOS updater, distribution settings and Ed25519 appcast."""
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
@@ -15,6 +17,7 @@ BUNDLE = "dev.anyone.app"
 REPO = "JS-banana/anyOne"
 RELEASES = f"https://github.com/{REPO}/releases"
 FEED = "appcast.xml"
+FEED_URL = f"{RELEASES}/latest/download/{FEED}"
 NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 ET.register_namespace("sparkle", NS)
 SP = "{" + NS + "}"
@@ -50,7 +53,7 @@ def settings(key):
     raw = base64.b64decode(key, validate=True)
     if len(raw) != 32 or base64.b64encode(raw).decode() != key:
         raise ValueError("Expected an Ed25519 public key")
-    return dict(SUPublicEDKey=key, SUFeedURL=f"{RELEASES}/latest/download/{FEED}",
+    return dict(SUPublicEDKey=key, SUFeedURL=FEED_URL,
                 SUEnableAutomaticChecks=False, SUAllowsAutomaticUpdates=False,
                 SURequireSignedFeed=True, SURequireFeedBundleIdentifier=True,
                 SUVerifyUpdateBeforeExtraction=True, SUSignedFeedFailureExpirationInterval=0,
@@ -124,3 +127,12 @@ def sign(sdk, seed, archive, manifest):
     feed.write_bytes(appcast(archive, manifest, signature))
     sign_tool(sdk, seed, feed)
     sign_tool(sdk, seed, "--verify", feed)
+
+
+def verify_signatures(archive, key, signature):
+    result = subprocess.run([shutil.which("node") or "bun", ROOT / "scripts/verify-update.mjs",
+                             archive.parent / FEED, archive],
+                            input=json.dumps([key, signature]), text=True, capture_output=True,
+                            env={"PATH": os.environ["PATH"]})
+    if result.returncode:
+        raise ValueError("Invalid Sparkle feed or archive signature: " + result.stderr.strip())
