@@ -40,10 +40,13 @@ final class CompanionView: NSView {
       pose = value
       dark = night
       small = side <= 32
+      // SwiftUI may deliver a new pose just after the guide starts.
+      let turn = artwork?.face.animation(forKey: "look")
       artwork?.root.removeFromSuperlayer()
       let parts = CompanionArtwork(pose, dark: night, size: side)
       artwork = parts
       layer?.addSublayer(parts.root)
+      if let turn { parts.face.add(turn, forKey: "look") }
     }
     guard let root = artwork?.root else { return }
     root.position = CGPoint(x: bounds.midX, y: bounds.midY)
@@ -57,6 +60,7 @@ final class CompanionView: NSView {
     let distance: CGFloat = right ? 3.5 : -3.5
     look.values = [0, distance, distance, 0]
     look.keyTimes = [0, 0.19, 0.76, 1]
+    look.beginTime = face.convertTime(CACurrentMediaTime(), from: nil)
     look.duration = SidebarFlowView.hintDuration
     look.preferredFrameRateRange = SidebarFlowView.ambientRate
     face.add(look, forKey: "look")

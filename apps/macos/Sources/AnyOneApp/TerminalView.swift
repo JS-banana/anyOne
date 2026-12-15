@@ -80,6 +80,7 @@ final class TerminalView: NSView {
     label: "anyone.paste", qos: .utility, autoreleaseFrequency: .workItem)
   private var pendingInput = 0
   var hasPendingInput: Bool { pendingInput != 0 }
+  var onInputDrained: (() -> Void)?
   private var interactionRevision: UInt64 = 0
   private var quietAfter: TimeInterval = 0
 
@@ -757,7 +758,14 @@ final class TerminalView: NSView {
     pendingInput += 1
     pasteQueue.async { [weak self] in
       work()
-      DispatchQueue.main.async { self?.pendingInput -= 1 }
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.pendingInput -= 1
+        if self.pendingInput == 0, let notify = self.onInputDrained {
+          self.onInputDrained = nil
+          notify()
+        }
+      }
     }
   }
 }

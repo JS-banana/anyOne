@@ -88,7 +88,7 @@ final class CompanionGuide {
   @discardableResult
   func present(
     _ cue: CompanionCue, in window: NSWindow, sidebar: SidebarState, terminal: TerminalView?,
-    selected: UUID?, preview: Bool = false
+    selected: UUID?, drawer: NSView? = nil, preview: Bool = false
   ) -> Bool {
     guard sidebar.showsCompanion, sidebar.companionMotion, !sidebar.lowPower || preview,
       terminal?.hasMarkedText() != true, let host = window.contentView,
@@ -104,9 +104,13 @@ final class CompanionGuide {
     }
     let path = CGMutablePath()
     if cue.locateInput, selected == cue.id, let terminal, terminal.window === window,
-      !terminal.isWorkspaceFrameCovered, terminal.acceptsWrites,
+      !terminal.isWorkspaceFrameCovered, !terminal.coveredByDetails, terminal.acceptsWrites,
       !terminal.isHiddenOrHasHiddenAncestor, let cursor = terminal.cursor, cursor.visible,
-      terminal.visibleRect.intersects(cursor.rect(in: terminal.bounds, flipped: terminal.isFlipped))
+      terminal.visibleRect.intersects(
+        cursor.rect(in: terminal.bounds, flipped: terminal.isFlipped)),
+      drawer.map({
+        $0.isHidden || cursor.cellFromTop.maxX <= $0.convert($0.bounds, to: terminal).minX
+      }) ?? true
     {
       let cell = frame(terminal, cursor.rect(in: terminal.bounds, flipped: terminal.isFlipped))
       let pane = frame(terminal)

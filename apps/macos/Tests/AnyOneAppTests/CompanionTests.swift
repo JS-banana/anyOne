@@ -260,9 +260,10 @@ struct CompanionTests {
     sidebar.sessionAnchors.setObject(row, forKey: a as NSUUID)
     let guide = CompanionGuide()
     var cue = CompanionCue(id: a, project: 1, mood: .waiting)
-    func point() throws -> CGPoint {
+    func point(drawer: NSView? = nil) throws -> CGPoint {
       guide.present(
-        cue, in: window, sidebar: sidebar, terminal: terminal, selected: a, preview: true)
+        cue, in: window, sidebar: sidebar, terminal: terminal, selected: a, drawer: drawer,
+        preview: true)
       let view = try #require(host.subviews.last as? SidebarFlowView)
       return try #require(view.destination)
     }
@@ -274,8 +275,32 @@ struct CompanionTests {
     #expect(manual.x < terminal.frame.minX + CGFloat(metrics.inset.x) / 2)
     #expect(manual.y == host.bounds.height - terminal.frame.maxY + cursor.cellFromTop.midY)
     #expect(automatic.y == host.bounds.height - row.frame.midY)
+    let drawer = NSView(frame: NSRect(x: 850, y: 0, width: 100, height: 460))
+    host.addSubview(drawer)
+    #expect(try point(drawer: drawer) == manual)
+    drawer.frame = NSRect(x: 400, y: 0, width: 550, height: 460)
+    #expect(try point(drawer: drawer) == automatic)
+    #expect(drawer.superview === host && !drawer.isHidden)
     guide.cancel()
     #expect(guide.current == nil && !dock.isHidden)
+  }
+
+  @Test func theLastQueuedInputResumesTheBridgeOnceWithoutANewSnapshot() async throws {
+    _ = NSApplication.shared
+    let terminal = TerminalView(argv: [])
+    terminal.enqueueInput {}
+    terminal.enqueueInput {}
+    #expect(terminal.hasPendingInput)
+    var resumed = 0
+    terminal.onInputDrained = {
+      #expect(!terminal.hasPendingInput)
+      resumed += 1
+    }
+    let deadline = ContinuousClock.now + .seconds(3)
+    while terminal.hasPendingInput && .now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(resumed == 1 && terminal.onInputDrained == nil)
   }
 
   @Test func journeyStaysInTheRailAndDoesNotTakeFocusOrEvents() throws {
@@ -310,7 +335,9 @@ struct CompanionTests {
     #expect(animation.repeatCount == 0 && animation.duration == SidebarFlowView.hintDuration)
     #expect(animation.preferredFrameRateRange.maximum <= 30)
     #expect(dock.artwork?.root.animationKeys()?.isEmpty != false)
-    #expect(dock.artwork?.face.animation(forKey: "look") != nil)
+    let start = try #require(dock.artwork?.face.animation(forKey: "look")?.beginTime)
+    dock.display(.finished)
+    #expect(dock.artwork?.face.animation(forKey: "look")?.beginTime == start)
     sidebar.companionMotion = false
     guide.update(
       snapshot: source, previous: nil, window: window, sidebar: sidebar, terminal: nil,

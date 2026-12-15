@@ -993,6 +993,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private func stopBridgeMotion() {
     resumeBridge?.cancel()
     resumeBridge = nil
+    terminal?.onInputDrained = nil
     if sidebarState.animateBridge { sidebarState.animateBridge = false }
   }
 
@@ -1013,6 +1014,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
         self?.updateBridgeMotion()
       }
     }
+    // A large paste can outlast the quiet period. Wait for the last queued
+    // event, even if the agent never emits another snapshot.
+    if wait <= 0, let terminal, terminal.hasPendingInput {
+      terminal.onInputDrained = { [weak self] in self?.updateBridgeMotion() }
+    }
     let enabled =
       wait <= 0 && terminal?.hasMarkedText() != true && terminal?.hasPendingInput != true
     if sidebarState.animateBridge != enabled { sidebarState.animateBridge = enabled }
@@ -1023,11 +1029,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminal?.hasPendingInput != true
     else { return }
     if let selected = selectedSession {
-      if allowsCompanionMotion, subcallDrawer == nil,
+      if allowsCompanionMotion,
         CACurrentMediaTime() - window.lastTerminalInput > 1,
         companion.present(
           .init(id: selected.id, project: selected.projectID, mood: .idle, locateInput: true),
-          in: window, sidebar: sidebarState, terminal: terminal, selected: selected.id)
+          in: window, sidebar: sidebarState, terminal: terminal, selected: selected.id,
+          drawer: subcallDrawer)
       {
         return
       }

@@ -130,7 +130,7 @@ struct SidebarSignal: View {
                   .shadow(color: point.status == .working ? color.opacity(0.7) : .clear, radius: 3)
               } else {
                 Text(amount > 99 ? "99+" : String(amount))
-                  .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                  .font(.system(size: 11, weight: .semibold).monospacedDigit())
                   .foregroundStyle(color)
                   .padding(.horizontal, 4).frame(minWidth: 15, minHeight: 14)
                   .background(Theme.panel.color, in: Capsule())
@@ -142,6 +142,7 @@ struct SidebarSignal: View {
           }
           .buttonStyle(.plain)
           .accessibilityLabel(point.help)
+          .accessibilityHint(amount == 1 ? "定位会话" : "点按可循环定位这 \(amount) 个会话")
           .help(amount == 1 ? point.help : "点按依次定位 \(amount) 个会话\n\(point.help)")
           .accessibilityAddTraits(active ? .isSelected : [])
           .position(position)
