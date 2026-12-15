@@ -13,8 +13,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var sidebar: NSSplitViewItem { split.splitViewItems[0] }
   private var sidebarPreferences = SidebarPreferences()
   private(set) var appearancePreferences = AppearancePreferences()
-  private(set) var terminalFontSize = TerminalFontSize.standard
-  var onTerminalFontSizeChanged: ((TerminalFontSize) -> Void)?
+  private(set) var terminalFont = TerminalFont.standard
+  var onTerminalFontChanged: ((TerminalFont) -> Void)?
   private var restoringSidebar = false
   private var sidebarTarget: Bool?
   private var sidebarCollapseObservation: NSKeyValueObservation?
@@ -259,6 +259,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
       return self?.changesPopover?.state.handle(event) == true
     }
     sidebarState.onSubcallTick = { [weak self] now in self?.subcallDrawer?.refreshTime(now) }
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(refreshTerminalStyle),
+      name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     NotificationCenter.default.addObserver(
       self, selector: #selector(sidebarResized),
       name: NSSplitView.didResizeSubviewsNotification, object: split.splitView)
@@ -504,14 +507,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if persist && changed { value.save(for: window.instance) }
   }
 
-  private func refreshTerminalStyle() {
+  @objc private func refreshTerminalStyle() {
     guard let terminal else { return }
     terminal.setTerminalStyle(appearancePreferences.style(for: window.effectiveAppearance))
   }
 
-  func configureStandaloneFont(_ value: TerminalFontSize) {
+  func configureStandaloneFont(_ value: TerminalFont) {
     guard workspace == nil, let terminal else { return }
-    terminalFontSize = value
+    terminalFont = value
     terminal.setFontSize(value)
     window.handleShortcut = { [weak self] action in
       guard case .fontSize = action else { return false }
@@ -519,19 +522,19 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
-  func changeTerminalFontSize(_ change: TerminalFontSize.Change) {
-    setTerminalFontSize(terminalFontSize.applying(change))
+  func changeTerminalFontSize(_ change: TerminalFont.Change) {
+    setTerminalFont(terminalFont.applying(change))
   }
 
-  func setTerminalFontSize(_ next: TerminalFontSize) {
-    guard next != terminalFontSize else { return }
-    terminalFontSize = next
+  func setTerminalFont(_ next: TerminalFont) {
+    guard next != terminalFont else { return }
+    terminalFont = next
     terminal?.setFontSize(next)
-    onTerminalFontSizeChanged?(next)
+    onTerminalFontChanged?(next)
   }
 
-  func connect(_ workspace: WorkspaceRuntime, fontSize: TerminalFontSize = .standard) {
-    terminalFontSize = fontSize
+  func connect(_ workspace: WorkspaceRuntime, fontSize: TerminalFont = .standard) {
+    terminalFont = fontSize
     self.workspace = workspace
     if titleDetail != .minimal { workspace.submit(.setSystemMetrics(true)) }
     if mainWindowVisible { workspace.submit(.setWindowVisible(true)) }

@@ -106,7 +106,7 @@ struct LaunchOptions {
         throw InvalidArguments(reason: "--render-fixture 需要输入路径、正数 --cols 和 --rows，以及 --out <png>")
       }
       var scale: Double?
-      var fontSize: TerminalFontSize?
+      var fontSize: TerminalFont?
       var appearance: SnapshotAppearance?
       for index in stride(from: 8, to: args.count, by: 2) {
         let raw = args[index + 1]
@@ -119,10 +119,10 @@ struct LaunchOptions {
           }
           scale = value
         case "--font-size" where fontSize == nil:
-          guard let value = Int(raw), TerminalFontSize.range.contains(value) else {
+          guard let value = Int(raw), TerminalFont.range.contains(value) else {
             throw InvalidArguments(reason: "--font-size 必须是 9 至 32 的整数")
           }
-          fontSize = TerminalFontSize(value)
+          fontSize = TerminalFont(value)
         default:
           throw InvalidArguments(reason: "无效或重复的渲染选项")
         }

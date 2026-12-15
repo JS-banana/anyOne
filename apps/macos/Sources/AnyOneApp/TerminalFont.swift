@@ -1,8 +1,8 @@
 import Foundation
 
-struct TerminalFontSize: Equatable, Sendable {
+struct TerminalFont: Equatable, Sendable {
   static let range = 9...32
-  static let standard = TerminalFontSize(14)
+  static let standard = TerminalFont(14)
 
   let points: Int
   let family: String?

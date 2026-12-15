@@ -57,7 +57,7 @@ struct CellMetrics: Equatable, Sendable {
 }
 
 struct TerminalFonts: Sendable {
-  let size: TerminalFontSize
+  let size: TerminalFont
   private let faces: FontFaces
   // Only this immutable CTFont travels with a presented cursor. A preedit
   // never needs to recreate fonts on main or retain the old glyph cascade.
@@ -117,10 +117,10 @@ struct TerminalFonts: Sendable {
 
   // Core Text may synchronously contact fontd. Serialize creation and
   // retain just the current size, including its bounded fallback cache.
-  private static let current = OSAllocatedUnfairLock<(TerminalFontSize, FontFaces)?>(
+  private static let current = OSAllocatedUnfairLock<(TerminalFont, FontFaces)?>(
     initialState: nil)
 
-  private static func faces(for size: TerminalFontSize) -> FontFaces {
+  private static func faces(for size: TerminalFont) -> FontFaces {
     current.withLock { item in
       if let item, item.0 == size { return item.1 }
       let faces = makeFaces(size)
@@ -149,7 +149,7 @@ struct TerminalFonts: Sendable {
     return names.compactMap { installedFamily($0) }
   }
 
-  private static func makeFaces(_ size: TerminalFontSize) -> FontFaces {
+  private static func makeFaces(_ size: TerminalFont) -> FontFaces {
     let pointSize = size.value
     let custom = size.family.flatMap { installedFont($0, points: pointSize) }
     let regular = custom ?? monospaced(.system, size: pointSize, fallback: "Menlo-Regular")
@@ -174,7 +174,7 @@ struct TerminalFonts: Sendable {
       styled: [regular, bold, italic(regular), italic(bold)], textFallbacks: textFallbacks)
   }
 
-  init(scale: CGFloat, size: TerminalFontSize = .standard) {
+  init(scale: CGFloat, size: TerminalFont = .standard) {
     self.scale = scale
     self.size = size
     faces = Self.faces(for: size)

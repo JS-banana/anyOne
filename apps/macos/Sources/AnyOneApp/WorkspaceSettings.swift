@@ -41,6 +41,9 @@ final class SettingsState: ObservableObject {
       if page == .profiles && newValue != page { finishEditing?() }
     }
   }
+  @Published var appearance = AppearancePreferences() {
+    didSet { main?.setAppearance(appearance) }
+  }
   @Published var quotas = QuotaPreferences() {
     didSet { main?.setQuotaPreferences(quotas) }
   }
@@ -50,8 +53,8 @@ final class SettingsState: ObservableObject {
   @Published var motion = true {
     didSet { main?.setCompanionMotion(motion) }
   }
-  @Published var fontSize = TerminalFontSize.standard {
-    didSet { main?.setTerminalFontSize(fontSize) }
+  @Published var fontSize = TerminalFont.standard {
+    didSet { main?.setTerminalFont(fontSize) }
   }
   @Published private(set) var subcalls = SubcallPreferences()
   weak var main: MainWindow?
@@ -61,10 +64,11 @@ final class SettingsState: ObservableObject {
   init(page: SettingsPage) { self.page = page }
 
   func connect(to window: MainWindow) {
+    appearance = window.appearancePreferences
     quotas = window.quotaPreferences
     metrics = window.showsSystemMetrics
     motion = window.companionMotion
-    fontSize = window.terminalFontSize
+    fontSize = window.terminalFont
     main = window
   }
 
@@ -102,7 +106,7 @@ struct WorkspaceSettings: View {
           .padding(.horizontal, 21).padding(.top, 9).padding(.bottom, 18)
         if let marker = instance.marker {
           Text(marker).font(.system(size: 11, weight: .semibold)).monospacedDigit()
-            .foregroundStyle(.orange).padding(.horizontal, 21).padding(.bottom, 8)
+            .foregroundStyle(Theme.testMarker.color).padding(.horizontal, 21).padding(.bottom, 8)
         }
         VStack(spacing: 4) {
           ForEach(SettingsPage.allCases) { page in
@@ -180,6 +184,10 @@ struct WorkspaceSettings: View {
       PresetEditor(view: editor)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.horizontal, 22).padding(.bottom, 14)
+    case .appearance:
+      AppearanceSettings(state: state)
+    case .terminal:
+      TerminalSettings(state: state)
     case .quotas:
       QuotaSettings(state: state)
     case .shortcuts:
@@ -216,31 +224,6 @@ struct WorkspaceSettings: View {
           Spacer()
           Button("查看快捷键") { state.page = .shortcuts }
         }
-      }
-    case .appearance:
-      Section {
-        LabeledContent("外观") { Label("深色", systemImage: "moon.fill") }
-      }
-    case .terminal:
-      Section {
-        HStack {
-          SettingCaption("终端字号", "适用于所有会话。按 ⌘0 恢复默认字号。")
-          Spacer(minLength: 8)
-          Stepper(
-            value: Binding(
-              get: { state.fontSize.points }, set: { state.fontSize = TerminalFontSize($0) }
-            ), in: TerminalFontSize.range
-          ) {
-            Text("\(state.fontSize.points) 磅").monospacedDigit()
-          }
-          .fixedSize().accessibilityLabel("终端字号")
-          .accessibilityValue("\(state.fontSize.points) 磅")
-        }
-        Text("anyOne  $  echo '你好，终端'").font(
-          .system(size: state.fontSize.value, design: .monospaced)
-        )
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 12).textSelection(.enabled)
       }
     case .companion:
       Section {

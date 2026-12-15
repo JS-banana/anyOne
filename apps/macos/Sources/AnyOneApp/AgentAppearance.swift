@@ -54,7 +54,7 @@ enum AgentAppearance {
     guard let icon = Bundle.module.image(forResource: asset(kind))?.copy() as? NSImage else {
       return nil
     }
-    if kind == "shell" { icon.isTemplate = true }
+    if kind == "shell" || kind == "pi" { icon.isTemplate = true }
     icon.size = NSSize(width: 16, height: 16)
     return icon
   }

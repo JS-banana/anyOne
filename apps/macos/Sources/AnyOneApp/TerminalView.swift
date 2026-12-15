@@ -29,8 +29,8 @@ final class TerminalView: NSView {
   private var timer: Timer?
   private var surface: TerminalSurfaceSize?
   private(set) var terminalStyle: TerminalStyle?
-  private(set) var fontSize = TerminalFontSize.standard
-  private var requestedFont = TerminalFontSize.standard
+  private(set) var fontSize = TerminalFont.standard
+  private var requestedFont = TerminalFont.standard
   private var zoomTask: Task<Void, Never>?
   private var reflowTask: Task<Void, Never>?
   private var reflowSize: TerminalSurfaceSize?
@@ -238,7 +238,7 @@ final class TerminalView: NSView {
 
   // Merge fast key repeats into a single visible update per interval. A
   // reset within that interval can cancel an unnecessary atlas rebuild.
-  func setFontSize(_ value: TerminalFontSize) {
+  func setFontSize(_ value: TerminalFont) {
     guard !stopped, !failed, value != requestedFont else { return }
     requestedFont = value
     if worker == nil {

@@ -145,7 +145,7 @@ struct WorkspaceSidebar: View {
   @Environment(\.colorSchemeContrast) private var systemContrast
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var previewContrast: ColorSchemeContrast?
-  private var contrast: ColorSchemeContrast { previewContrast ?? systemContrast }
+  private var contrast: ColorSchemeContrast { previewContrast ?? Theme.contrast(systemContrast) }
   @FocusState private var focusedSession: UUID?
   @FocusState private var addProjectFocused: Bool
 

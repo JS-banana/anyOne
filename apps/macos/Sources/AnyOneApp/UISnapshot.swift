@@ -220,6 +220,10 @@ struct UISnapshot: Sendable {
     pages.append(
       ("settings-quotas-narrow", try await settingsPNG(error: false, page: .quotas, compact: true)))
     pages.append(("settings-profiles-narrow", try await settingsPNG(error: true, compact: true)))
+    for page in [SettingsPage.appearance, .terminal] {
+      let png = try await settingsPNG(error: false, page: page, compact: true)
+      pages.append(("settings-" + String(describing: page) + "-narrow", png))
+    }
     let settingsPages = pages
     let settingsLong = try await settingsPNG(
       error: false, args: "--no-daemon --sandbox read-only -c check_for_update_on_startup=false")
@@ -400,6 +404,7 @@ struct UISnapshot: Sendable {
   ) async throws -> Data {
     let settings = ProfileSettingsWindow(instance: instance, page: page)
     defer { settings.window.close() }
+    settings.state.appearance.mode = appearance.terminal.palette == .paper ? .light : .dark
     if compact {
       settings.window.setContentSize(settings.window.contentMinSize)
       settings.state.quotas.style = .bar

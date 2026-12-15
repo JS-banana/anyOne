@@ -80,7 +80,11 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       return true
     }
     buildPresetEditor()
-    state.finishEditing = { [weak window] in window?.makeFirstResponder(nil) }
+    state.finishEditing = { [weak self] in
+      // Leave keyboard focus on the category list when arrowing past presets.
+      guard let self, Field.allCases.contains(where: isEditing) else { return }
+      window.makeFirstResponder(nil)
+    }
     let host = NSHostingView(
       rootView: WorkspaceSettings(state: state, instance: instance, editor: editor))
     host.sizingOptions = []
@@ -188,6 +192,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
         groups[field]?.isHidden = isShell && [.model, .effort, .extraArgs].contains(field)
       }
       agentImage.image = AgentAppearance.menuImage(profile.agentKind)
+      agentImage.contentTintColor = NSColor(SidebarAppearance.tint(profile.agentKind))
       agentName.stringValue = AgentAppearance.name(profile.agentKind)
     }
     if changed { window.recalculateKeyViewLoop() }
@@ -330,7 +335,6 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     let listTitle = Self.label("我的预设", size: 12, weight: .semibold)
     listTitle.textColor = .secondaryLabelColor
     let listBackground = ThemePane(Theme.settingsCard)
-    listBackground.wantsLayer = true
     listBackground.layer?.cornerRadius = 10
     let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("preset"))
     column.resizingMask = .autoresizingMask
@@ -567,8 +571,6 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private func panel(inset: CGFloat) -> NSStackView {
     let panel = vertical([], spacing: 13)
     panel.edgeInsets = NSEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
-    panel.wantsLayer = true
-    panel.layer?.cornerRadius = 11
     let surface = ThemePane(Theme.settingsCard)
     surface.frame = panel.bounds
     surface.autoresizingMask = [.width, .height]
@@ -591,6 +593,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     let profile = profiles[row]
     let icon = NSImageView()
     icon.image = AgentAppearance.menuImage(profile.agentKind)
+    icon.contentTintColor = NSColor(SidebarAppearance.tint(profile.agentKind))
     icon.imageScaling = .scaleProportionallyUpOrDown
     icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
     icon.setAccessibilityLabel(AgentAppearance.name(profile.agentKind))

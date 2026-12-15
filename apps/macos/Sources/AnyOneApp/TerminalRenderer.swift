@@ -107,7 +107,7 @@ final class TerminalRenderer {
   private var lastCommand: (any MTLCommandBuffer)?
   private var atlas: TerminalGlyphAtlas?
   private var atlasScale: CGFloat?
-  private var atlasFont: TerminalFontSize?
+  private var atlasFont: TerminalFont?
   private(set) var generation: UInt64 = 0
 
   init(atlasLimits: AtlasLimits = .standard) throws {

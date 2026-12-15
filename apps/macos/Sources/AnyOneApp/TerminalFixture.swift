@@ -8,7 +8,7 @@ struct TerminalFixture: Sendable {
   let output: URL
   let grid: TerminalGrid
   let scale: CGFloat
-  var fontSize: TerminalFontSize = .standard
+  var fontSize: TerminalFont = .standard
   var style = TerminalStyle()
 
   // Called on a utility thread; fixture output never requires a window.
@@ -24,7 +24,7 @@ struct TerminalFixture: Sendable {
   }
 
   static func image(
-    _ bytes: Data, grid: TerminalGrid, scale: CGFloat, fontSize: TerminalFontSize = .standard,
+    _ bytes: Data, grid: TerminalGrid, scale: CGFloat, fontSize: TerminalFont = .standard,
     style: TerminalStyle = TerminalStyle()
   ) throws -> CGImage {
     let fonts = TerminalFonts(scale: scale, size: fontSize)

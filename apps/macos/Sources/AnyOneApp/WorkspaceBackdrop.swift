@@ -11,7 +11,7 @@ struct WorkspaceBackdrop: View {
 
   var body: some View {
     ZStack {
-      if highContrast || contrast == .increased || reduceTransparency {
+      if highContrast || Theme.contrast(contrast) == .increased || reduceTransparency {
         (area == .sidebar ? Theme.flatSidebar : Theme.flatContent).color
       } else {
         switch area {

@@ -223,7 +223,7 @@ struct TerminalRenderTests {
       let renderer = try TerminalRenderer()
       var prior: UInt64 = 0
       for points in [14, 9, 18, 32, 14] {
-        let size = TerminalFontSize(points)
+        let size = TerminalFont(points)
         let fonts = TerminalFonts(scale: 2, size: size)
         let grid = TerminalGrid(cols: 30, rows: 3)
         let surface = fonts.metrics.surfaceSize(grid)
@@ -257,7 +257,7 @@ struct TerminalRenderTests {
       }
       func step(_ size: Int) throws {
         try autoreleasepool {
-          let fonts = TerminalFonts(scale: 2, size: TerminalFontSize(size))
+          let fonts = TerminalFonts(scale: 2, size: TerminalFont(size))
           let grid = fonts.metrics.grid(pixelWidth: 1800, pixelHeight: 1050)
           let id = try runtime.replay(bytes, grid: grid, metrics: fonts.metrics)
           defer { _ = anyone_session_close(runtime.raw, id) }
@@ -292,7 +292,7 @@ struct TerminalRenderTests {
       let family = try #require(faces.first { $0 == "Menlo" } ?? faces.first)
       #expect(TerminalFonts.installedFamily("not-an-installed-face-984789") == nil)
       #expect(TerminalFonts.installedFamily("Helvetica") == nil)
-      let chosen = TerminalFontSize(14, family: family)
+      let chosen = TerminalFont(14, family: family)
       #expect(chosen.applying(.larger).applying(.reset) == chosen)
       let runtime = try TerminalRuntime()
       let renderer = try TerminalRenderer()

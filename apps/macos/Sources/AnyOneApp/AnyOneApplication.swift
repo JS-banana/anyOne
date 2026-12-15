@@ -112,7 +112,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     let main = MainWindow(
       size: NSSize(width: 1080, height: 720), terminal: terminal, instance: instance)
     mainWindow = main
-    main.onTerminalFontSizeChanged = { [weak self, instance] size in
+    main.onTerminalFontChanged = { [weak self, instance] size in
       size.save(for: instance)
       if let state = self?.profileSettings?.state, state.fontSize != size { state.fontSize = size }
     }
@@ -177,7 +177,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     case .run, .attach:
       Task {
         let (size, appearance) = await onUtility { [instance] in
-          (TerminalFontSize.load(for: instance), AppearancePreferences.load(for: instance))
+          (TerminalFont.load(for: instance), AppearancePreferences.load(for: instance))
         }
         guard !terminating else { return }
         NSApp.appearance = appearance.mode.native
@@ -220,7 +220,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     do {
       let (preferences, fontSize, appearance) = await onUtility { [instance] in
         (
-          SidebarPreferences.load(for: instance), TerminalFontSize.load(for: instance),
+          SidebarPreferences.load(for: instance), TerminalFont.load(for: instance),
           AppearancePreferences.load(for: instance)
         )
       }

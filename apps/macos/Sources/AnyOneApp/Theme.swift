@@ -32,6 +32,15 @@ enum Theme {
     appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
   }
 
+  // Explicit high-contrast appearances in an offscreen window need not
+  // change the desktop-wide SwiftUI accessibility setting.
+  @MainActor static func contrast(_ environment: ColorSchemeContrast) -> ColorSchemeContrast {
+    switch NSApp?.appearance?.name {
+    case .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua: .increased
+    default: environment
+    }
+  }
+
   static let surface = Tone(0x1a1c24, 0xfcfcfe)
   static let panel = Tone(0x1f212b, 0xfafafd)
   static let banner = Tone(0x262b38, 0xe9eef8)
