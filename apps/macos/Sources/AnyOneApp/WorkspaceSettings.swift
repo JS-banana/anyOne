@@ -323,8 +323,7 @@ struct WorkspaceSettings: View {
         SettingCaption(
           "上次检查", updates.lastCheck?.formatted(date: .abbreviated, time: .shortened) ?? "尚未检查")
         Spacer()
-        Button(updates.canCheck ? "检查更新…" : "正在检查…", action: updates.check)
-          .disabled(!updates.canCheck)
+        Button("检查更新…", action: updates.check).disabled(!updates.canCheck)
       }
       Toggle(isOn: Binding(get: { updates.automatic }, set: updates.setAutomatic)) {
         SettingCaption("自动检查更新", "定期检查新版本。安装和重启前会请你确认。")
