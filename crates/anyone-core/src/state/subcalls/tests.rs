@@ -1260,6 +1260,51 @@ fn ready_workspace(daemon: &Embedded, count: usize, events: Arc<Events>) -> Stat
 }
 
 #[test]
+fn companion_stall_uses_the_existing_alert_edge_and_never_replays_it() {
+    let daemon = Embedded::new();
+    let hints = Arc::new(Mutex::new(Vec::new()));
+    let read = hints.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| match event {
+            Event::Snapshot(s) => read.lock().unwrap().extend(s.companion.event),
+            Event::Notification(..) => panic!("unexpected system notification"),
+            _ => (),
+        }),
+    );
+    let owner = state.sessions[0].uuid;
+    state.sessions[0].core_id = Some(7);
+    state.inventory.known = true;
+    state.app_active = true;
+    state.system.set_visible(true, Instant::now());
+    state.command(1, Action::SetCompanion(Some(CompanionSettings::default())));
+    state.subcalls.calls.push(Call::new(
+        42,
+        owner,
+        Fingerprint {
+            pid: -1,
+            started_at: 1,
+        },
+        Details {
+            agent: AgentKind::Codex,
+            model: None,
+            effort: None,
+            cwd: None,
+            output: None,
+        },
+        Tracking::new(0, None, Vec::new()),
+        Instant::now(),
+    ));
+    for wait in [true, true, false, true] {
+        state.subcalls.calls[0].update_warning(wait, false);
+        state.notify_subcall_alerts();
+        state.push_snapshot();
+    }
+    assert_eq!(*hints.lock().unwrap(), [CompanionEvent::Stalled(owner, 42)]);
+}
+
+#[test]
 fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
     let daemon = Embedded::new();
     let notices = Arc::new(Mutex::new(Vec::new()));

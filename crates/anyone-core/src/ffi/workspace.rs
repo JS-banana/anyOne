@@ -219,6 +219,42 @@ pub(super) fn subcall_stream(raw: u32) -> Result<state::SubcallStream, state::Er
     }
 }
 
+impl From<state::CompanionSnapshot> for AnyoneCompanionSnapshot {
+    fn from(value: state::CompanionSnapshot) -> Self {
+        use AnyoneCompanionKind::*;
+        use state::CompanionEvent::*;
+        let mut hint = Self {
+            today: value.today,
+            yesterday: value.yesterday,
+            ..Self::default()
+        };
+        hint.kind = match value.event {
+            Some(Waiting(id)) => {
+                hint.session = id.into();
+                AnyoneCompanionWaiting
+            }
+            Some(Finished(id, seconds)) => {
+                hint.session = id.into();
+                hint.elapsed_seconds = seconds;
+                AnyoneCompanionFinished
+            }
+            Some(Stalled(id, call)) => {
+                hint.session = id.into();
+                hint.subcall_id = call;
+                AnyoneCompanionStalled
+            }
+            Some(LowQuota(index)) => {
+                hint.quota_index = index;
+                AnyoneCompanionLowQuota
+            }
+            Some(Break) => AnyoneCompanionBreak,
+            Some(Recap) => AnyoneCompanionRecap,
+            None => AnyoneCompanionNone,
+        };
+        hint
+    }
+}
+
 fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneWorkspaceSnapshot)) {
     let projects = snapshot
         .projects
@@ -365,6 +401,7 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         system_mem_total_bytes: snapshot.system_mem_total_bytes,
         has_archived_sessions: snapshot.has_archived_sessions,
         history_revision: snapshot.history_revision,
+        companion: snapshot.companion.into(),
     });
 }
 

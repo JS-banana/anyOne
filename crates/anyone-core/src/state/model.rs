@@ -141,6 +141,7 @@ pub(super) struct State {
     pub recovery: Option<recovery::Recovery>,
     pub subcalls: subcalls::Observer,
     pub system: system::Telemetry,
+    pub companion: Option<super::companion::Companion>,
     #[cfg(test)]
     pub scan_session: fn(&[u8]) -> std::io::Result<crate::observe::SessionProcess>,
     pub push: Push,
@@ -203,6 +204,7 @@ impl State {
             recovery: None,
             subcalls: subcalls::Observer::default(),
             system: system::Telemetry::default(),
+            companion: None,
             #[cfg(test)]
             scan_session: crate::observe::session_process,
             push: Push::default(),

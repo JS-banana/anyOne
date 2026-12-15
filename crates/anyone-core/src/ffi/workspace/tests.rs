@@ -1376,6 +1376,11 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
 fn workspace_session_exposes_observed_usage_during_callback() {
     let uuid = crate::io::new_uuid().unwrap();
     let mut snapshot = state::WorkspaceSnapshot {
+        companion: state::CompanionSnapshot {
+            today: 12,
+            yesterday: 4,
+            event: Some(state::CompanionEvent::Finished(uuid, 720)),
+        },
         projects: Vec::new(),
         profiles: Vec::new(),
         sessions: vec![state::SessionSnapshot {
@@ -1462,6 +1467,11 @@ fn workspace_session_exposes_observed_usage_during_callback() {
         assert_eq!(snapshot.system_mem_total_bytes, 1024);
         assert!(snapshot.has_archived_sessions);
         assert_eq!(snapshot.history_revision, 7);
+        let hint = snapshot.companion;
+        assert_eq!((hint.today, hint.yesterday), (12, 4));
+        assert_eq!(hint.kind, AnyoneCompanionKind::AnyoneCompanionFinished);
+        assert_eq!(hint.session, uuid.into());
+        assert_eq!(hint.elapsed_seconds, 720);
         // SAFETY: the array and all its text buffers are live during this callback.
         unsafe {
             let history = input(
