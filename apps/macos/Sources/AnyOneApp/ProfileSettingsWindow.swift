@@ -55,7 +55,8 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private var adding = false
 
   init(
-    instance: WorkspaceInstance = .standard, page: SettingsPage = .profiles, submit: Submit? = nil
+    instance: WorkspaceInstance = .standard, page: SettingsPage = .profiles,
+    updates: UpdateMenu = UpdateMenu(), submit: Submit? = nil
   ) {
     state = SettingsState(page: page)
     self.submit = submit
@@ -86,7 +87,8 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       window.makeFirstResponder(nil)
     }
     let host = NSHostingView(
-      rootView: WorkspaceSettings(state: state, instance: instance, editor: editor))
+      rootView: WorkspaceSettings(
+        state: state, instance: instance, editor: editor, updates: updates))
     host.sizingOptions = []
     host.safeAreaRegions = []
     window.contentView = host

@@ -109,6 +109,7 @@ struct WorkspaceSettings: View {
   @ObservedObject var state: SettingsState
   let instance: WorkspaceInstance
   let editor: NSView
+  let updates: UpdateMenu
   @FocusState private var navigationFocused: Bool
 
   var body: some View {
@@ -283,16 +284,54 @@ struct WorkspaceSettings: View {
         }.padding(.vertical, 10)
         let info = Bundle.main.infoDictionary
         if let version = info?["CFBundleShortVersionString"] as? String {
-          LabeledContent("版本", value: version)
+          #if ANYONE_DISTRIBUTION
+            let build = (info?["CFBundleVersion"] as? String).map { "（构建 \($0)）" } ?? ""
+            LabeledContent("版本", value: version + build)
+          #else
+            LabeledContent("版本", value: version)
+          #endif
         }
         if let revision = info?["AnyOneSourceRevision"] as? String {
           LabeledContent("构建提交") { Text(revision).monospaced().textSelection(.enabled) }
+        }
+      }
+      Section("软件更新") {
+        if instance != .standard {
+          Text("测试实例不检查更新。").foregroundStyle(.secondary)
+        } else {
+          #if ANYONE_DISTRIBUTION
+            UpdateControls(updates: updates)
+          #else
+            Text("开发版不支持应用内更新。请从 GitHub 下载正式版。").foregroundStyle(.secondary)
+          #endif
+        }
+        LabeledContent("版本记录") {
+          Button("在 GitHub 查看…", action: updates.showReleases)
         }
       }
     default: EmptyView()
     }
   }
 }
+
+#if ANYONE_DISTRIBUTION
+  private struct UpdateControls: View {
+    @ObservedObject var updates: UpdateMenu
+
+    var body: some View {
+      HStack {
+        SettingCaption(
+          "上次检查", updates.lastCheck?.formatted(date: .abbreviated, time: .shortened) ?? "尚未检查")
+        Spacer()
+        Button(updates.canCheck ? "检查更新…" : "正在检查…", action: updates.check)
+          .disabled(!updates.canCheck)
+      }
+      Toggle(isOn: Binding(get: { updates.automatic }, set: updates.setAutomatic)) {
+        SettingCaption("自动检查更新", "定期检查新版本。安装和重启前会请你确认。")
+      }.toggleStyle(.switch).accessibilityLabel("自动检查更新")
+    }
+  }
+#endif
 
 struct SettingCaption: View {
   let title: String

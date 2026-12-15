@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 #if ANYONE_DISTRIBUTION
   import Sparkle
@@ -6,9 +7,12 @@ import AppKit
 
 /// Owned by the workspace, never by a terminal or a background session.
 @MainActor
-final class UpdateMenu: NSObject {
+final class UpdateMenu: NSObject, ObservableObject {
   #if ANYONE_DISTRIBUTION
     private var controller: SPUStandardUpdaterController?
+    @Published private(set) var canCheck = true
+    @Published private(set) var lastCheck: Date?
+    @Published private(set) var automatic = false
   #endif
 
   func install(in menu: NSMenu, instance: WorkspaceInstance) {
@@ -23,10 +27,18 @@ final class UpdateMenu: NSObject {
           withTitle: "检查更新…",
           action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: ""
         ).target = controller
-        let automatic = menu.addItem(
+        let item = menu.addItem(
           withTitle: "自动检查更新", action: #selector(toggleChecks(_:)), keyEquivalent: "")
-        automatic.target = self
-        automatic.state = controller.updater.automaticallyChecksForUpdates ? .on : .off
+        item.target = self
+        // Sparkle owns the preference and the background check schedule.
+        let updater = controller.updater
+        updater.publisher(for: \.automaticallyChecksForUpdates)
+          .handleEvents(receiveOutput: { [weak item] enabled in
+            item?.state = enabled ? .on : .off
+          })
+          .assign(to: &$automatic)
+        updater.publisher(for: \.canCheckForUpdates).assign(to: &$canCheck)
+        updater.publisher(for: \.lastUpdateCheckDate).assign(to: &$lastCheck)
       }
     #endif
     menu.addItem(
@@ -35,14 +47,19 @@ final class UpdateMenu: NSObject {
   }
 
   #if ANYONE_DISTRIBUTION
-    @objc private func toggleChecks(_ sender: NSMenuItem) {
-      guard let updater = controller?.updater else { return }
-      updater.automaticallyChecksForUpdates.toggle()
-      sender.state = updater.automaticallyChecksForUpdates ? .on : .off
+    func check() {
+      guard let controller, controller.updater.canCheckForUpdates else { return }
+      controller.checkForUpdates(nil)
     }
+
+    func setAutomatic(_ enabled: Bool) {
+      controller?.updater.automaticallyChecksForUpdates = enabled
+    }
+
+    @objc private func toggleChecks(_ sender: NSMenuItem) { setAutomatic(!automatic) }
   #endif
 
-  @objc private func showReleases() {
+  @objc func showReleases() {
     guard let url = URL(string: "https://github.com/JS-banana/anyOne/releases") else { return }
     DispatchQueue.global(qos: .userInitiated).async { NSWorkspace.shared.open(url) }
   }

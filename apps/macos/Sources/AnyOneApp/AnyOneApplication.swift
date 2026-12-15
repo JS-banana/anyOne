@@ -458,7 +458,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     guard !terminating, let workspace else { return }
     if profileSettings == nil {
       let settings = ProfileSettingsWindow(
-        instance: instance, page: destination == .lastPage ? .general : .profiles
+        instance: instance, page: destination == .lastPage ? .general : .profiles, updates: updates
       ) {
         [weak workspace] command, completion in
         guard let workspace else {
