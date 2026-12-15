@@ -31,6 +31,7 @@ struct UISnapshotTests {
       "workspace-recovery.png",
       "workspace-project-empty.png", "workspace-subcalls-expanded.png", "workspace-subcall-log.png",
       "workspace-subcall-log-stopped.png", "workspace-mixed.png", "workspace-companion.png",
+      "workspace-companion-art.png",
       "workspace-subcall-timeline.png", "workspace-subcall-conflict.png",
       "workspace-subcall-agy.png",
       "workspace-shell-agent.png", "workspace-shell-agent-narrow.png",
@@ -70,6 +71,10 @@ struct UISnapshotTests {
       let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
       #expect(CGImageSourceGetType(source) as String? == UTType.png.identifier)
       let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+      if name == "workspace-companion-art.png" {
+        #expect(image.width == 1120 * 2 && image.height == 828 * 2)
+        continue
+      }
       if name.hasPrefix("workspace-launch") {
         #expect(image.width == 576 * 2 && image.height == 332 * 2)
         continue

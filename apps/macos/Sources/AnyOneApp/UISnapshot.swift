@@ -263,6 +263,8 @@ struct UISnapshot: Sendable {
         for: active, instance: isolated, running: running,
         context: testWindow.closeContext(for: active.id)))
     let directoryPrompt = try sheetPNG(prompt.alert)
+    let sheet = CompanionArtSheet(frame: NSRect(origin: .zero, size: CompanionArtSheet.size))
+    guard let artwork = Self.png(for: sheet) else { throw Failure.window }
     let written = await onUtility {
       do {
         try mainPNG.write(to: output, options: .atomic)
@@ -282,6 +284,7 @@ struct UISnapshot: Sendable {
         try shellNarrowPNG.write(to: output(withSuffix: "shell-agent-narrow"), options: .atomic)
         try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
         try companionPNG.write(to: output(withSuffix: "companion"), options: .atomic)
+        try artwork.write(to: output(withSuffix: "companion-art"), options: .atomic)
         try timelinePNG.write(to: output(withSuffix: "subcall-timeline"), options: .atomic)
         try conflictPNG.write(to: output(withSuffix: "subcall-conflict"), options: .atomic)
         try agyPNG.write(to: output(withSuffix: "subcall-agy"), options: .atomic)
