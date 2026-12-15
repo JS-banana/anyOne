@@ -196,7 +196,7 @@ struct UISnapshot: Sendable {
     guard let agyPNG = mixed.snapshotPNG() else { throw Failure.window }
     let changes = Self.exampleChanges
     let gitExample = Self.example(
-      at: now,
+      at: now, worktree: "/projects/one-rust-wt/focus",
       git: .init(
         state: AnyoneGitReady.rawValue, branch: "main", changedFiles: changes.total,
         added: changes.files.reduce(0) { $0 + $1.added },
@@ -363,7 +363,8 @@ struct UISnapshot: Sendable {
 
   @MainActor private func sidebarPNGs(at now: Date) throws -> [(String, Data)] {
     let window = MainWindow(size: NSSize(width: 1100, height: 910))
-    let sample = Self.example(at: now, mixed: true, longNames: true)
+    let sample = Self.example(
+      at: now, mixed: true, longNames: true, worktree: "/projects/one-rust-wt/focus")
     guard let parent = sample.focused else { throw Failure.window }
     window.showSnapshot(
       sample, selected: parent, collapsed: [3], now: now, expandedSubcalls: [parent], preview: nil)
@@ -694,6 +695,7 @@ struct UISnapshot: Sendable {
     at now: Date, mixed: Bool = false, telemetry: Bool = false, expired: Bool = false,
     longNames: Bool = false, extraRunning: Int = 0, shellAgent: Bool = false,
     repeatedTitles: Bool = false, extraAgents: Int = 0, pending: Bool = true,
+    worktree: String? = nil,
     git: WorkspaceGitSummary = .init(
       state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
   ) -> WorkspaceSnapshot {
@@ -710,11 +712,11 @@ struct UISnapshot: Sendable {
     func session(
       _ project: Int, _ agent: String, _ title: String?, _ lifecycle: UInt32,
       age: TimeInterval, model: String? = nil, effort: String? = nil, exitCode: Int32? = nil,
-      unread: Bool = false, recoveryConfirmation: Bool = false
+      unread: Bool = false, recoveryConfirmation: Bool = false, cwd: String? = nil
     ) -> WorkspaceSnapshot.Session {
       nextID += 1
       return WorkspaceSnapshot.Session(
-        id: UUID(), projectID: projects[project].id, cwd: projects[project].root,
+        id: UUID(), projectID: projects[project].id, cwd: cwd ?? projects[project].root,
         agentKind: agent, profileID: agent == "claude" ? 1 : nil, model: model, effort: effort,
         optionAsAlt: AnyoneAltBoth.rawValue, title: title, lifecycle: lifecycle, unread: unread,
         coreID: lifecycle == AnyoneDormant.rawValue || exitCode != nil ? nil : nextID,
@@ -731,11 +733,13 @@ struct UISnapshot: Sendable {
         0, "agy",
         longNames ? "检查多个工作目录之间切换后的中文输入焦点和历史记录" : "检查会话切换后的输入焦点",
         AnyoneRunning.rawValue, age: 185,
-        model: "gemini-4-neon-xhigh", effort: "xhigh"),
+        model: "gemini-4-neon-xhigh", effort: "xhigh", cwd: worktree),
       session(
         0, "codex", "Review workspace startup behavior and session identity after a daemon restart",
         AnyoneReady.rawValue, age: 55_000, model: "gpt-6.2-sol", effort: "high", unread: true),
-      session(0, "claude", "检查测试权限", AnyoneWaitingPermission.rawValue, age: 120, unread: true),
+      session(
+        0, "claude", "检查测试权限", AnyoneWaitingPermission.rawValue, age: 120, unread: true,
+        cwd: "/projects/one-rust/apps/macos"),
       session(0, "shell", nil, AnyoneExited.rawValue, age: 178_000, exitCode: 0),
       session(
         1, "pi", "回看动画帧率", AnyoneDormant.rawValue, age: 63, model: "openai-codex/gpt-6.2-sol",

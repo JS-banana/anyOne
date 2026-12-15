@@ -5,6 +5,7 @@ struct WorkspaceActivityItem: Equatable, Identifiable {
   let id: UUID
   let title: String
   let project: String
+  let directory: WorkspaceDirectory?
   let agent: String
   let kind: WorkspaceSidebarContent.Activity.Kind
   let detail: String
@@ -21,7 +22,7 @@ extension WorkspaceSidebarContent {
         items[kind, default: []].append(
           WorkspaceActivityItem(
             id: row.id, title: row.title, project: "\(group.name) · 第 \(index + 1) 项",
-            agent: row.agent, kind: kind, detail: detail))
+            directory: row.directory, agent: row.agent, kind: kind, detail: detail))
       }
     }
     return Activity.Kind.allCases.flatMap { items[$0] ?? [] }
@@ -79,7 +80,11 @@ struct WorkspaceActivityView: View {
                     VStack(alignment: .leading, spacing: 4) {
                       Text(item.title).font(.system(size: 13, weight: .medium))
                       HStack(spacing: 6) {
-                        Text(item.project).foregroundStyle(.secondary).truncationMode(.middle)
+                        Text(
+                          verbatim: [item.project, item.directory?.label].compactMap { $0 }.joined(
+                            separator: " · ")
+                        )
+                        .foregroundStyle(.secondary).truncationMode(.middle)
                         Text(item.detail).foregroundStyle(item.kind.tint.color).fixedSize()
                       }
                       .font(.system(size: 11))
@@ -101,12 +106,15 @@ struct WorkspaceActivityView: View {
                 .accessibilityLabel(item.title)
                 .accessibilityValue(
                   [
-                    item.project, AgentAppearance.name(item.agent), item.detail,
+                    item.project, item.directory?.description, AgentAppearance.name(item.agent),
+                    item.detail,
                     current == item.id ? "当前会话" : nil,
                   ].compactMap { $0 }.joined(separator: "，")
                 )
                 .accessibilityAddTraits(cursor == item.id ? .isSelected : [])
-                .help(item.title + "\n" + item.project)
+                .help(
+                  [item.title, item.project, item.directory?.description].compactMap { $0 }.joined(
+                    separator: "\n"))
               }
             }
           }

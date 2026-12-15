@@ -54,7 +54,7 @@ struct WorkspaceChangesTests {
       String(repeating: "long segment/", count: 20) + "one.swift", AnyoneGitAdded.rawValue)
     let deleted = file("deleted.swift", AnyoneGitDeleted.rawValue, available: false)
     let modified = file("last.swift", AnyoneGitModified.rawValue)
-    let state = WorkspaceChangesState(project: 5, name: "项目")
+    let state = WorkspaceChangesState(project: .init(id: 5, name: "项目", root: "/tmp/项目"))
     let hosting = WorkspaceChangesHostingView(state: state)
     #expect(hosting.layer?.backgroundColor?.alpha == 1)
     state.receive(.init(files: [added, deleted, modified], total: 3), finished: false)
@@ -76,6 +76,29 @@ struct WorkspaceChangesTests {
     #expect(opened == [modified.id])
     hosting.keyDown(with: try key(53))
     #expect(closed)
+  }
+
+  @Test func refreshingChangesDoesNotRedirectReturnOrOpenStaleRows() throws {
+    let old = file("old.swift", AnyoneGitModified.rawValue)
+    let other = file("other.swift", AnyoneGitAdded.rawValue)
+    let state = WorkspaceChangesState(project: .init(id: 1, name: "demo", root: "/repo"))
+    var opened: [String] = []
+    state.onOpen = { opened.append($0.displayPath) }
+    let cached = WorkspaceGitChanges(files: [old, other], total: 2)
+    state.receive(cached, finished: false)
+    #expect(state.selected == old.id)
+    state.receive(.init(files: [other], total: 1), finished: true)
+    state.receive(cached, finished: false)
+    #expect(state.selected == nil)
+    state.open(old)
+    #expect(try state.handle(key(36)))
+    #expect(opened.isEmpty)
+    #expect(try state.handle(key(125)))
+    #expect(state.selected == other.id)
+    #expect(try state.handle(key(36, repeating: true)))
+    #expect(opened.isEmpty)
+    #expect(try state.handle(key(76)))
+    #expect(opened == ["other.swift"])
   }
 
   @Test func commandOUsesSessionProjectEvenWhenAnotherProjectHasContext() throws {
@@ -143,11 +166,11 @@ struct WorkspaceChangesTests {
       path: Array(path.utf8), kind: kind, added: 1, removed: 2, available: available)
   }
 
-  private func key(_ code: UInt16) throws -> NSEvent {
+  private func key(_ code: UInt16, repeating: Bool = false) throws -> NSEvent {
     try #require(
       NSEvent.keyEvent(
         with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
-        context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false,
+        context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: repeating,
         keyCode: code))
   }
 

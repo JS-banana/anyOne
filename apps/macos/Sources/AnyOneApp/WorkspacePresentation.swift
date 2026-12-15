@@ -51,6 +51,52 @@ extension WorkspaceSnapshot.Session {
   }
 }
 
+// Git summaries are collected at the project root. The snapshot knows the
+// launch directory, not the branch of another checkout or a shell's later cd.
+struct WorkspaceDirectory: Equatable {
+  let projectID: Int64
+  let root: String
+  let path: String
+
+  init?(project: WorkspaceSnapshot.Project, session: WorkspaceSnapshot.Session?) {
+    if let session, session.projectID != project.id { return nil }
+    let path = session?.cwd ?? project.root
+    guard path.hasPrefix("/"), !path.contains("\0") else { return nil }
+    projectID = project.id
+    root = project.root
+    self.path = path
+  }
+
+  var isRoot: Bool { path.utf8.elementsEqual(root.utf8) }
+
+  var description: String {
+    (isRoot ? "项目根目录 " : "会话启动目录 ") + Self.display(path)
+  }
+
+  var label: String? {
+    guard !isRoot else { return nil }
+    let prefix = root == "/" ? "/" : root + "/"
+    if path.utf8.starts(with: prefix.utf8), path.utf8.count > prefix.utf8.count {
+      return Self.display(String(decoding: path.utf8.dropFirst(prefix.utf8.count), as: UTF8.self))
+    }
+    // Sibling checkouts often share a leaf name. Keep its parent as well.
+    let parts = path.split(separator: "/")
+    return Self.display(parts.count > 2 ? "…/" + parts.suffix(2).joined(separator: "/") : path)
+  }
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.projectID == rhs.projectID && lhs.root.utf8.elementsEqual(rhs.root.utf8)
+      && lhs.path.utf8.elementsEqual(rhs.path.utf8)
+  }
+
+  static func display(_ path: String) -> String {
+    path.replacingOccurrences(of: "\\", with: "\\\\")
+      .replacingOccurrences(of: "\n", with: "\\n")
+      .replacingOccurrences(of: "\r", with: "\\r")
+      .replacingOccurrences(of: "\t", with: "\\t")
+  }
+}
+
 enum WorkspacePresentation {
   static func defaultProfile(
     for agent: String?, profiles: [WorkspaceSnapshot.Profile]
@@ -396,6 +442,7 @@ struct WorkspaceSidebarContent: Equatable {
     var inShell = false
     var hasExited = false
     var archivableRun: WorkspaceSnapshot.FinishedRun?
+    var directory: WorkspaceDirectory?
 
     var runningSubcalls: Int {
       WorkspacePresentation.runningSubcalls(subcalls, extra: extraRunningSubcalls)
@@ -548,7 +595,8 @@ struct WorkspaceSidebarContent: Equatable {
               && session.profileID.map(defaults.contains) == true,
             activity: category,
             inShell: session.shellAgent != nil, hasExited: session.finishedRunUS > 0,
-            archivableRun: close == .archive ? session.finishedRun : nil)
+            archivableRun: close == .archive ? session.finishedRun : nil,
+            directory: WorkspaceDirectory(project: project, session: session))
         })
     }
     bridge = points

@@ -35,5 +35,5 @@ anyOne 已有三种独立反馈。底色表示选中，运行时青色亮段沿�
 ## 后续验证
 
 - 通过现有 `--snapshot-ui` 检查 `sidebar-narrow`、`sidebar-standard`、`sidebar-wide`、`sidebar-bridge-*`、`activity-toolbar`、`activity` 和 `isolated`。前台分别验证输入法组字、滚动、同名会话、活动消失、连续按键、遮挡和低电量。静态图不能证明焦点、帧率或能耗。
-- 文件详情进入下一阶段前，先确认 Git 摘要范围。[采集](../../crates/anyone-core/src/state/git_changes.rs)使用项目根目录，[顶栏](../../apps/macos/Sources/AnyOneApp/WorkspaceTitleBarContent.swift)的分支取自项目，而访达路径优先取会话工作目录。多 worktree 时需明确区分，避免把目录名或项目根分支当成当前工作树的实际分支。
+- One 演示中，打开文件列表后仍能看到项目。anyOne 在列表内直接标明[采集使用的根目录](../../crates/anyone-core/src/state/git_changes.rs)。同仓库有多棵工作树时，切换会话只改变启动目录提示。目录菜单和文件列表的范围见 [03 §4.1](../03-architecture-spec.md)。如需显示每棵工作树的实际分支，要另行验证核心的探测成本和更新时机。
 - 统计趋势和多终端预览按[路线图](../04-roadmap.md)单独评估。预览不应唤醒休眠会话。四小时内存增长仍按原口径独立跟踪。远程控制和代答审批不在本次范围。

@@ -132,20 +132,25 @@ struct WorkspaceTitleBar: View {
   }
 
   private func path(_ name: String, width: CGFloat) -> some View {
-    let help = [content.path, content.directory, content.pools.isEmpty ? content.metricsHelp : nil]
+    let location = content.directory?.description
+    let help = [content.path, location, content.pools.isEmpty ? content.metricsHelp : nil]
       .compactMap { $0 }.joined(separator: "\n")
     return Button(action: openPath) {
-      ViewThatFits(in: .horizontal) {
-        if content.title != nil {
-          components(name, branch: content.branch, title: content.title)
-            .fixedSize(horizontal: true, vertical: false)
+      HStack(spacing: 5) {
+        ViewThatFits(in: .horizontal) {
+          if content.title != nil {
+            components(name, title: content.title)
+              .fixedSize(horizontal: true, vertical: false)
+          }
+          if content.branch != nil || content.directory?.label != nil {
+            components(name, title: nil)
+              .fixedSize(horizontal: true, vertical: false)
+          }
+          Text(name).font(.system(size: 12, weight: .semibold))
+            .lineLimit(1).truncationMode(.middle)
         }
-        if content.branch != nil {
-          components(name, branch: content.branch, title: nil)
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        Text(name).font(.system(size: 12, weight: .semibold))
-          .lineLimit(1).truncationMode(.middle)
+        Image(systemName: "chevron.down")
+          .font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
       }
       .frame(height: 28)
       .contentShape(Rectangle())
@@ -153,23 +158,26 @@ struct WorkspaceTitleBar: View {
     .buttonStyle(.plain)
     .disabled(content.directory == nil)
     .accessibilityLabel(content.path)
-    .accessibilityValue(content.pools.isEmpty ? content.metricsValue ?? "" : "")
-    .accessibilityHint("打开路径菜单，在访达中显示工作目录")
+    .accessibilityValue(
+      [location, content.pools.isEmpty ? content.metricsValue : nil].compactMap { $0 }
+        .joined(separator: "，")
+    )
+    .accessibilityHint("打开目录菜单，可在访达中显示或在此新建会话")
     .help(help)
     .background(WorkspaceControlAnchor(register: registerPath).allowsHitTesting(false))
     .frame(maxWidth: width, alignment: .leading)
   }
 
-  private func components(_ name: String, branch: String?, title: String?) -> some View {
+  private func components(_ name: String, title: String?) -> some View {
     HStack(spacing: 8) {
       Text(name).fontWeight(.semibold).frame(maxWidth: 144, alignment: .leading)
-      if let branch {
+      if let detail = content.branch ?? content.directory?.label {
         HStack(spacing: 4) {
-          Image(systemName: "arrow.triangle.branch")
-          Text(branch)
+          Image(systemName: content.branch == nil ? "folder" : "arrow.triangle.branch")
+          Text(verbatim: detail).truncationMode(content.branch == nil ? .head : .middle)
         }
         .foregroundStyle(.secondary)
-        .frame(maxWidth: 126, alignment: .leading)
+        .frame(maxWidth: content.branch == nil ? 170 : 126, alignment: .leading)
       }
       if let title {
         Image(systemName: "chevron.right")

@@ -13,10 +13,10 @@ struct CompanionTests {
 
   private func row(
     _ id: UUID, _ phase: UInt32, core: UInt64? = 10, unread: Bool = false, displaced: Bool = false,
-    agent: String = "pi"
+    agent: String = "pi", cwd: String = "/tmp"
   ) -> WorkspaceSnapshot.Session {
     .init(
-      id: id, projectID: 1, cwd: "/tmp", agentKind: agent, profileID: nil,
+      id: id, projectID: 1, cwd: cwd, agentKind: agent, profileID: nil,
       model: nil, effort: nil, optionAsAlt: 0, title: nil, lifecycle: phase,
       unread: unread, coreID: core, exitCode: nil, exitSignal: nil, lastError: nil,
       visible: false, displaced: displaced, createdAt: .distantPast, lastActiveAt: .distantPast)
@@ -150,7 +150,7 @@ struct CompanionTests {
 
   @Test func activityPanelKeepsTheKeyboardTargetByIdentityWithoutSelectingOnPreview() throws {
     _ = NSApplication.shared
-    var waiting = row(a, AnyoneWaitingPermission.rawValue)
+    var waiting = row(a, AnyoneWaitingPermission.rawValue, cwd: "/tmp/apps/mac")
     waiting.extraRunningSubcalls = 1
     let done = row(b, AnyoneReady.rawValue, core: 20, unread: true)
     var child = row(UUID(), AnyoneReady.rawValue, core: 30)
@@ -166,6 +166,7 @@ struct CompanionTests {
     let panel = WorkspaceActivityPopover(content: content, owner: owner)
     let items = content.activityItems
     #expect(items.map(\.id) == [a, b, child.id])
+    #expect(items.map { $0.directory?.label } == ["apps/mac", nil, nil])
     #expect(items.map(\.detail) == ["等你确认权限", "已完成 · 未读", "子调用运行中"])
     #expect(content.activity.working == [child.id, a])
     #expect(content.groups[0].foldedActivity?.label == "1 待处理")

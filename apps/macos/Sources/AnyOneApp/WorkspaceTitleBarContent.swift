@@ -107,12 +107,15 @@ struct WorkspaceTitleBarContent: Equatable {
   let project: String?
   let branch: String?
   let title: String?
-  let directory: String?
+  let directory: WorkspaceDirectory?
   let pools: [Pool]
   let model: String?
   let usage: WorkspaceSnapshot.SessionUsage?
 
-  var path: String { [project, branch, title].compactMap { $0 }.joined(separator: " › ") }
+  var path: String {
+    [project, branch ?? directory?.label.map { "目录 \($0)" }, title]
+      .compactMap { $0 }.joined(separator: " › ")
+  }
   var nextExpiration: Date? { pools.flatMap(\.limits).compactMap(\.expiresAt).min() }
 
   init(
@@ -122,7 +125,8 @@ struct WorkspaceTitleBarContent: Equatable {
   ) {
     self.display = display
     self.project = project?.name
-    if let git = project?.git, git.state == AnyoneGitReady.rawValue,
+    directory = project.flatMap { WorkspaceDirectory(project: $0, session: session) }
+    if directory?.isRoot == true, let git = project?.git, git.isReady,
       let name = git.branch, !name.isEmpty
     {
       branch = git.changedFiles > 0 ? "\(name)*" : name
@@ -130,8 +134,6 @@ struct WorkspaceTitleBarContent: Equatable {
       branch = nil
     }
     title = session.map(WorkspacePresentation.title)
-    let path = session?.cwd ?? project?.root
-    directory = path?.hasPrefix("/") == true ? path : nil
 
     // A temporary foreground identity does not give a shell its own account.
     if let session, session.agentKind != "shell" {

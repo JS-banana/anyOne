@@ -383,7 +383,7 @@ struct WorkspaceSidebar: View {
                   .padding(.vertical, 2)
                   .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
                   .frame(minWidth: 36, maxWidth: 96, alignment: .leading)
-                  .help(branch)
+                  .help("项目根目录分支 " + branch)
               }
               Spacer(minLength: 0)
               Image(systemName: "chevron.right")
@@ -401,7 +401,9 @@ struct WorkspaceSidebar: View {
           .accessibilityValue(
             [projectAccessibility(group), folded?.label].compactMap { $0 }.joined(separator: "，")
           )
-          .help([group.name, group.git.branch].compactMap { $0 }.joined(separator: " · "))
+          .help(
+            [group.name, group.git.branch.map { "项目根目录分支 " + $0 }]
+              .compactMap { $0 }.joined(separator: " · "))
           projectButton("terminal", "在\(group.name)新建终端") { newTerminal(group.id) }
             .help("新建终端（⌘T）")
           projectButton("plus", "在\(group.name)新建会话", text: width >= 360 ? "会话" : nil) {
@@ -509,7 +511,7 @@ struct WorkspaceSidebar: View {
 
   private func projectAccessibility(_ group: WorkspaceSidebarContent.Group) -> String {
     let expanded = group.collapsed ? "已折叠" : "已展开"
-    return group.git.branch.map { "\(expanded)，分支 \($0)" } ?? expanded
+    return group.git.branch.map { "\(expanded)，项目根目录分支 \($0)" } ?? expanded
   }
 
   private func sessionRow(_ row: WorkspaceSidebarContent.Row) -> some View {
@@ -560,7 +562,28 @@ struct WorkspaceSidebar: View {
                     ? row.status.tone.color : Color.secondary
               )
               .fixedSize()
-            if let model = row.model, !model.isEmpty {
+            if let directory = row.directory, let label = directory.label {
+              HStack(spacing: 4) {
+                Image(systemName: "folder")
+                ViewThatFits(in: .horizontal) {
+                  if let model = row.model {
+                    HStack(spacing: 5) {
+                      Text(verbatim: label)
+                      Text("·")
+                      Text(model).fontDesign(.monospaced)
+                    }
+                    .fixedSize()
+                  }
+                  Text(verbatim: label).fixedSize()
+                  Text(
+                    verbatim: WorkspaceDirectory.display(
+                      (directory.path as NSString).lastPathComponent)
+                  )
+                  .lineLimit(1).truncationMode(.middle)
+                }
+              }
+              .help([directory.description, row.model].compactMap { $0 }.joined(separator: "\n"))
+            } else if let model = row.model, !model.isEmpty {
               Text("·").accessibilityHidden(true)
               Text(model)
                 .fontDesign(.monospaced)
@@ -615,7 +638,7 @@ struct WorkspaceSidebar: View {
         AgentAppearance.name(row.agent), row.status.text,
         row.unread && !row.status.unreadResult ? "未读" : nil, row.model,
         row.inShell ? "终端内运行" : nil, row.isDefault ? "默认预设" : nil,
-        timestamp, hint?.help,
+        row.directory?.description, timestamp, hint?.help,
       ]
       .compactMap { $0 }.joined(separator: "，")
     )
