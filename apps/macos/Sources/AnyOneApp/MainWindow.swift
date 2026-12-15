@@ -415,8 +415,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private func updateTitle() {
     let now = snapshotTitleNow ?? titleClock()
+    let project = currentProject
+    if sidebarState.currentProjectID != project?.id { sidebarState.currentProjectID = project?.id }
     let content = WorkspaceTitleBarContent(
-      project: currentProject, session: selectedSession,
+      project: project, session: selectedSession,
       quotas: snapshotValue?.quotas ?? [], now: now, display: quotaPreferences)
     if titleBar.rootView.content != content { titleBar.rootView.content = content }
     quotaPopover?.receive(quotaContent(now: now))
@@ -1336,7 +1338,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let content = sidebarState.content
     let activity = sidebar.isCollapsed ? content.activity.badges.first : nil
     if titleBar.rootView.activity != activity { titleBar.rootView.activity = activity }
-    if activity != nil {
+    if sidebar.isCollapsed {
       activityPopover?.receive(content)
     } else {
       activityPopover?.close()
@@ -1357,18 +1359,20 @@ final class MainWindow: NSObject, NSWindowDelegate {
     changesPopover?.close()
     quotaPopover?.close()
     shortcutGuide?.close()
-    let panel = WorkspaceActivityPopover(content: sidebarState.content)
+    let panel = WorkspaceActivityPopover(content: sidebarState.content, owner: window)
     activityPopover = panel
     panel.onDismiss = { [weak self, weak panel] in
       if self?.activityPopover === panel { self?.activityPopover = nil }
     }
     panel.onVisit = { [weak self, weak panel] id in
-      guard let self, let panel, self.activityPopover === panel else { return }
+      // Closing can enqueue a terminal focus report. Check pending input first.
+      guard let self, let panel, self.activityPopover === panel, self.sidebar.isCollapsed,
+        self.terminal?.hasPendingInput != true, self.terminal?.hasMarkedText() != true
+      else { return }
       panel.close()
-      guard self.sidebar.isCollapsed, self.terminal?.hasPendingInput != true else { return }
       self.visitActivity(id)
     }
-    panel.show(from: anchor)
+    panel.show(in: titleBar, from: anchor)
   }
 
   func jumpToActivity(_ kind: WorkspaceSidebarContent.Activity.Kind? = nil) {

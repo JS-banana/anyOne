@@ -158,7 +158,12 @@ struct CompanionTests {
     let unavailable = row(UUID(), AnyoneWaitingQuestion.rawValue, displaced: true)
     let source = snapshot([child, done, unavailable, waiting])
     let content = WorkspaceSidebarContent(snapshot: source, collapsed: [1], selected: child.id)
-    let panel = WorkspaceActivityPopover(content: content)
+    let owner = WorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: 720, height: 440),
+      styleMask: .titled, backing: .buffered, defer: false)
+    owner.isReleasedWhenClosed = false
+    defer { owner.close() }
+    let panel = WorkspaceActivityPopover(content: content, owner: owner)
     let items = content.activityItems
     #expect(items.map(\.id) == [a, b, child.id])
     #expect(items.map(\.detail) == ["等你确认权限", "已完成 · 未读", "子调用运行中"])
@@ -186,8 +191,52 @@ struct CompanionTests {
     #expect(try panel.handle(key(126)))
     #expect(try panel.handle(key(76)))
     #expect(visited == [b, child.id])
+    panel.receive(.init())
+    #expect(try panel.handle(key(36)))
+    #expect(visited == [b, child.id])
     #expect(try panel.handle(key(53)))
     #expect(try !panel.handle(key(0)))
+  }
+
+  @Test func activityConfirmationKeepsHeldReturnOutOfTheTerminal() throws {
+    _ = NSApplication.shared
+    let owner = WorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: 720, height: 440),
+      styleMask: .titled, backing: .buffered, defer: false)
+    owner.isReleasedWhenClosed = false
+    defer { owner.close() }
+    let terminal = TerminalView(argv: [])
+    owner.contentView?.addSubview(terminal)
+    try #require(owner.makeFirstResponder(terminal))
+    let content = WorkspaceSidebarContent(snapshot: snapshot([row(a, AnyoneRunning.rawValue)]))
+    let panel = WorkspaceActivityPopover(content: content, owner: owner)
+    var received: [TerminalInputEvent] = []
+    terminal.sendInput = { received.append($0) }
+    var visits = 0
+    panel.onVisit = { [weak owner] _ in
+      visits += 1
+      owner?.handlePopoverKey = nil
+    }
+    for code: UInt16 in [36, 76] {
+      func key(_ type: NSEvent.EventType, repeating: Bool = false) throws -> NSEvent {
+        try #require(
+          NSEvent.keyEvent(
+            with: type, location: .zero, modifierFlags: [], timestamp: 1,
+            windowNumber: owner.windowNumber, context: nil, characters: "\r",
+            charactersIgnoringModifiers: "\r", isARepeat: repeating, keyCode: code))
+      }
+      received.removeAll()
+      owner.handlePopoverKey = panel.handle
+      owner.sendEvent(try key(.keyDown))
+      #expect(owner.handlePopoverKey == nil)
+      owner.sendEvent(try key(.keyDown, repeating: true))
+      owner.sendEvent(try key(.keyUp))
+      #expect(received.isEmpty)
+      owner.sendEvent(try key(.keyDown))
+      owner.sendEvent(try key(.keyUp))
+      #expect(received.count == 2)
+    }
+    #expect(visits == 2)
   }
 
   @Test func collapsedTitleUsesTheHighestPriorityWithoutChangingSelectionOrUnreadState() throws {

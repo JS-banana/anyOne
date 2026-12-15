@@ -59,54 +59,63 @@ struct WorkspaceActivityView: View {
       HStack {
         Text("活动会话").font(.system(size: 13, weight: .semibold)).accessibilityAddTraits(.isHeader)
         Spacer()
-        Text("↑ ↓ 选择　↩ 前往").font(.system(size: 11)).foregroundStyle(.secondary)
+        Text(items.isEmpty ? "Esc 关闭" : "↑ ↓ 选择　↩ 前往").font(.system(size: 11)).foregroundStyle(
+          .secondary)
       }
       .padding(.horizontal, 6)
-      ScrollViewReader { scroll in
-        ScrollView {
-          LazyVStack(spacing: 0) {
-            ForEach(items) { item in
-              Button {
-                visit(item.id)
-              } label: {
-                HStack(spacing: 9) {
-                  SidebarAgentMark(agent: item.agent)
-                  VStack(alignment: .leading, spacing: 4) {
-                    Text(item.title).font(.system(size: 13, weight: .medium))
-                    HStack(spacing: 6) {
-                      Text(item.project).foregroundStyle(.secondary).truncationMode(.middle)
-                      Text(item.detail).foregroundStyle(item.kind.tint.color).fixedSize()
+      if items.isEmpty {
+        Text("暂无活动").font(.system(size: 12)).foregroundStyle(.secondary)
+          .padding(.horizontal, 6).frame(height: 48)
+      } else {
+        ScrollViewReader { scroll in
+          ScrollView {
+            LazyVStack(spacing: 0) {
+              ForEach(items) { item in
+                Button {
+                  visit(item.id)
+                } label: {
+                  HStack(spacing: 9) {
+                    SidebarAgentMark(agent: item.agent)
+                    VStack(alignment: .leading, spacing: 4) {
+                      Text(item.title).font(.system(size: 13, weight: .medium))
+                      HStack(spacing: 6) {
+                        Text(item.project).foregroundStyle(.secondary).truncationMode(.middle)
+                        Text(item.detail).foregroundStyle(item.kind.tint.color).fixedSize()
+                      }
+                      .font(.system(size: 11))
                     }
-                    .font(.system(size: 11))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if current == item.id {
+                      Image(systemName: "checkmark").foregroundStyle(.secondary)
+                    }
                   }
-                  .lineLimit(1)
-                  .frame(maxWidth: .infinity, alignment: .leading)
-                  if current == item.id {
-                    Image(systemName: "checkmark").foregroundStyle(.secondary)
-                  }
+                  .padding(.horizontal, 8)
+                  .frame(height: 48)
+                  .contentShape(Rectangle())
+                  .background(
+                    cursor == item.id ? Theme.rowSelection.color : .clear, in: SidebarAppearance.row
+                  )
                 }
-                .padding(.horizontal, 8)
-                .frame(height: 48)
-                .contentShape(Rectangle())
-                .background(
-                  cursor == item.id ? Theme.rowSelection.color : .clear, in: SidebarAppearance.row)
+                .buttonStyle(SidebarRowStyle(radius: 8))
+                .accessibilityLabel(item.title)
+                .accessibilityValue(
+                  [
+                    item.project, AgentAppearance.name(item.agent), item.detail,
+                    current == item.id ? "当前会话" : nil,
+                  ].compactMap { $0 }.joined(separator: "，")
+                )
+                .accessibilityAddTraits(cursor == item.id ? .isSelected : [])
+                .help(item.title + "\n" + item.project)
               }
-              .buttonStyle(SidebarRowStyle(radius: 8))
-              .accessibilityLabel(item.title)
-              .accessibilityValue(
-                [
-                  item.project, AgentAppearance.name(item.agent), item.detail,
-                  current == item.id ? "当前会话" : nil,
-                ].compactMap { $0 }.joined(separator: "，")
-              )
-              .accessibilityAddTraits(cursor == item.id ? .isSelected : [])
-              .help(item.title + "\n" + item.project)
             }
           }
+          .frame(height: CGFloat(min(items.count, 6)) * 48)
+          .onChange(of: items.map(\.id), initial: true) {
+            if let cursor { scroll.scrollTo(cursor) }
+          }
+          .onChange(of: cursor) { if let cursor { scroll.scrollTo(cursor) } }
         }
-        .frame(height: CGFloat(min(items.count, 6)) * 48)
-        .onChange(of: items.map(\.id), initial: true) { if let cursor { scroll.scrollTo(cursor) } }
-        .onChange(of: cursor) { if let cursor { scroll.scrollTo(cursor) } }
       }
     }
     .padding(10)
@@ -122,9 +131,10 @@ final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate {
   var onDismiss: () -> Void = {}
   var onVisit: (UUID) -> Void = { _ in }
 
-  init(content: WorkspaceSidebarContent) {
+  init(content: WorkspaceSidebarContent, owner: WorkspaceWindow) {
     hosting = ActivityHostingView(rootView: WorkspaceActivityView(content))
     super.init()
+    hosting.owner = owner
     hosting.rootView.visit = { [weak self] in self?.onVisit($0) }
     hosting.rootView.close = { [weak self] in self?.close() }
     let controller = NSViewController()
@@ -143,9 +153,12 @@ final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate {
     if previous.items.count != items.count { popover.contentSize = hosting.fittingSize }
   }
 
-  func show(from anchor: NSView) {
+  func show(in titleBar: NSView, from anchor: NSView) {
+    // The button goes away with the last activity. Keep the list open
+    // until dismissed, so a pending Return cannot land in the terminal.
     popover.contentSize = hosting.fittingSize
-    popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+    popover.show(
+      relativeTo: anchor.convert(anchor.bounds, to: titleBar), of: titleBar, preferredEdge: .minY)
   }
 
   func handle(_ event: NSEvent) -> Bool { hosting.handle(event) }
@@ -155,6 +168,7 @@ final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate {
 }
 
 private final class ActivityHostingView: NSHostingView<WorkspaceActivityView> {
+  weak var owner: WorkspaceWindow?
   override var acceptsFirstResponder: Bool { true }
 
   override func keyDown(with event: NSEvent) {
@@ -169,8 +183,11 @@ private final class ActivityHostingView: NSHostingView<WorkspaceActivityView> {
     case 125: rootView.move(by: 1)
     case 126: rootView.move(by: -1)
     case 36, 76:
+      owner?.holdPopoverKey(event.keyCode)
       if !event.isARepeat, let id = rootView.cursor { rootView.visit(id) }
-    case 53: rootView.close()
+    case 53:
+      owner?.holdPopoverKey(event.keyCode)
+      rootView.close()
     default: return false
     }
     return true

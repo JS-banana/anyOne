@@ -216,6 +216,7 @@ struct UISnapshot: Sendable {
       WorkspaceActivityView(
         WorkspaceSidebarContent(
           snapshot: gitExample, collapsed: [2, 3], selected: gitExample.focused)))
+    let quietActivity = try panelPNG(WorkspaceActivityView(.init()))
     let endings = try endPNGs(at: now, terminal: telemetryTerminal)
     let sidebars = try sidebarPNGs(at: now)
     let moments = try companionPNGs(at: now, terminal: terminal)
@@ -304,6 +305,7 @@ struct UISnapshot: Sendable {
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try collapsedPNG.write(to: output(withSuffix: "activity-toolbar"), options: .atomic)
         try activityPNG.write(to: output(withSuffix: "activity"), options: .atomic)
+        try quietActivity.write(to: output(withSuffix: "activity-empty"), options: .atomic)
         try quotas.write(to: output(withSuffix: "quotas"), options: .atomic)
         try balances.write(to: output(withSuffix: "remaining-details"), options: .atomic)
         try launch.write(to: output(withSuffix: "launch"), options: .atomic)

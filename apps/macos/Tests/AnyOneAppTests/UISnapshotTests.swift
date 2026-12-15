@@ -39,7 +39,7 @@ struct UISnapshotTests {
       "workspace-subcall-agy.png",
       "workspace-shell-agent.png", "workspace-shell-agent-narrow.png",
       "workspace-git-changes.png", "workspace-history.png", "workspace-telemetry-claude.png",
-      "workspace-activity.png", "workspace-activity-toolbar.png",
+      "workspace-activity.png", "workspace-activity-toolbar.png", "workspace-activity-empty.png",
       "workspace-telemetry-agy.png", "workspace-telemetry-codex.png", "workspace-quotas.png",
       "workspace-remaining-details.png", "workspace-remaining.png",
       "workspace-remaining-compact.png",
@@ -85,6 +85,10 @@ struct UISnapshotTests {
       }
       if name == "workspace-activity.png" {
         #expect(image.width == 336 * 2 && (480...680).contains(image.height))
+        continue
+      }
+      if name == "workspace-activity-empty.png" {
+        #expect(image.width == 336 * 2 && (160...215).contains(image.height))
         continue
       }
       if name == "workspace-companion-art.png" {

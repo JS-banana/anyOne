@@ -9,6 +9,7 @@ final class SidebarState {
     }
   }
   var subcallNow = Date()
+  var currentProjectID: Int64?
   var canManage = false
   var companionMotion = true
   var showsCompanion = true
@@ -410,7 +411,10 @@ struct WorkspaceSidebar: View {
         }
         .padding(.leading, 5)
         .padding(.trailing, 3)
-        .background(active ? accent.opacity(0.08) : .clear, in: SidebarAppearance.row)
+        .background(
+          state.currentProjectID == group.id ? accent.opacity(0.08) : .clear,
+          in: SidebarAppearance.row
+        )
         .contextMenu {
           Button("将已结束的会话移入历史…") { archiveFinished(group) }
             .disabled(group.finishedRuns.isEmpty)
