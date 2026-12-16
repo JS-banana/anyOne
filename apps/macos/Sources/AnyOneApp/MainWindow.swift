@@ -11,6 +11,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var companionPopover: CompanionPopover?
   private var activityPopover: WorkspaceActivityPopover?
   private weak var activityAnchor: NSView?
+  private weak var sidebarActivityAnchor: NSView?
+  private var activityOrigin: (id: UUID, core: UInt64)?
   private var noticeTask: Task<Void, Never>?
   private var noticeRevision: UInt64 = 0
   private var displayedRecapDay: UInt32?
@@ -109,6 +111,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     titleBar.safeAreaRegions = []
     titleBar.rootView.openNotice = { [weak self] in self?.openNotice() }
     titleBar.rootView.openActivity = { [weak self] in self?.toggleActivity() }
+    titleBar.rootView.goBack = { [weak self] in self?.returnFromActivity() }
     titleBar.rootView.registerActivity = { [weak self] in self?.activityAnchor = $0 }
     titleBar.rootView.openPath = { [weak self] in self?.showPathMenu() }
     titleBar.rootView.registerPath = { [weak self] in self?.pathAnchor = $0 }
@@ -142,7 +145,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
     welcome.sizingOptions = []
     welcome.safeAreaRegions = []
-    welcome.rootView.addProject = { [weak self] in self?.addProject(nil) }
     welcome.rootView.registerPresetButton = { [weak self] view in self?.welcomePresetButton = view }
     welcome.rootView.start = { [weak self] id, action in
       // Let the accessibility action finish before transferring focus to the picker.
@@ -234,9 +236,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.dropProject = { [weak self] url in self?.addDroppedProject(url) }
     sidebarHost.rootView.newSession = { [weak self] id in self?.projectPlus(id) }
     sidebarHost.rootView.newTerminal = { [weak self] id in self?.newTerminal(in: id) }
+    sidebarHost.rootView.openActivity = { [weak self] in self?.toggleActivity() }
+    sidebarHost.rootView.registerActivity = { [weak self] in self?.sidebarActivityAnchor = $0 }
     sidebarHost.rootView.archiveFinished = { [weak self] group in self?.archiveFinished(group) }
     sidebarHost.rootView.removeProject = { [weak self] id in self?.removeProject(id) }
-    sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
+    sidebarHost.rootView.selectSession = { [weak self] id in
+      guard let self else { return }
+      if sidebarState.content.activity.contains(id) {
+        visitActivity(id)
+      } else {
+        selectSession(id)
+      }
+    }
     sidebarHost.rootView.jumpToActivity = { [weak self] in self?.jumpToActivity($0) }
     sidebarHost.rootView.visitBridge = { [weak self] in self?.visitBridge($0) }
     sidebarHost.rootView.showCompanion = { [weak self] in self?.showCompanion() }
@@ -312,6 +323,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarCollapseObservation = sidebar.observe(\.isCollapsed) { [weak self] _, _ in
       MainActor.assumeIsolated {
         self?.dismissCompanionNotice()
+        self?.activityPopover?.close()
         self?.updateActivity()
         self?.updateSubcallObservation()
         self?.updateTimeRefresh()
@@ -421,6 +433,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
       project: project, session: selectedSession,
       quotas: snapshotValue?.quotas ?? [], now: now, display: quotaPreferences)
     if titleBar.rootView.content != content { titleBar.rootView.content = content }
+    let back = returnSession.map { session in
+      let name = snapshotValue?.projects.first(where: { $0.id == session.projectID })?.name
+      return [name, WorkspacePresentation.title(session)].compactMap { $0 }.joined(separator: " › ")
+    }
+    if titleBar.rootView.backTitle != back { titleBar.rootView.backTitle = back }
     quotaPopover?.receive(quotaContent(now: now))
     if let companionPopover, let snapshotValue {
       companionPopover.receive(overview(snapshotValue, now: now))
@@ -687,6 +704,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let previous = snapshotValue
     let preferredProject = selectedSession?.projectID
     snapshotValue = snapshot
+    if returnSession == nil { activityOrigin = nil }
     updateSystemMetrics(snapshot.system)
     if let project = changesPopover?.state.project,
       !snapshot.projects.contains(where: { $0.id == project })
@@ -795,13 +813,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func revealNotification(_ target: WorkspaceNotificationTarget) {
-    guard let snapshot = snapshotValue,
-      let session = snapshot.sessions.first(where: { $0.id == target.session })
+    guard terminal?.hasMarkedText() != true, let snapshot = snapshotValue,
+      let session = snapshot.sessions.first(where: { $0.id == target.session }),
+      WorkspacePresentation.canVisitActivity(session)
     else { return }
     let call = target.call(in: snapshot)
     if target.isSubcall && call == nil { closeSubcallDrawer(restoreFocus: false) }
     revealProject(session.projectID)
-    selectSession(session.id)
+    selectSession(session.id, viaActivity: true)
     if let call { openSubcall(call) }
   }
 
@@ -915,11 +934,37 @@ final class MainWindow: NSObject, NSWindowDelegate {
     return selectionRevision
   }
 
-  func selectSession(_ id: UUID, userInitiated: Bool = true, confirmRecovery: Bool = false) {
+  var returnSession: WorkspaceSnapshot.Session? {
+    guard let origin = activityOrigin, selection != origin.id,
+      let session = snapshotValue?.sessions.first(where: { $0.id == origin.id }),
+      session.coreID == origin.core, WorkspacePresentation.canVisitActivity(session)
+    else { return nil }
+    return session
+  }
+
+  func returnFromActivity() {
+    guard let session = returnSession, terminal?.hasMarkedText() != true,
+      terminal?.hasPendingInput != true, window.attachedSheet == nil
+    else { return }
+    revealProject(session.projectID)
+    selectSession(session.id)
+  }
+
+  func selectSession(
+    _ id: UUID, userInitiated: Bool = true, confirmRecovery: Bool = false, viaActivity: Bool = false
+  ) {
     guard let session = snapshotValue?.sessions.first(where: { $0.id == id }) else { return }
     let previousProject = selectedSession?.projectID
     if userInitiated { advanceSelectionRevision() }
     if selection != id {
+      // Visiting several alerts in succession keeps a single way back to the original terminal.
+      if !viaActivity || id == activityOrigin?.id {
+        activityOrigin = nil
+      } else if activityOrigin == nil, let current = selectedSession, let core = current.coreID,
+        WorkspacePresentation.canVisitActivity(current)
+      {
+        activityOrigin = (current.id, core)
+      }
       dismissCompanionNotice()
       closeSubcallDrawer(restoreFocus: false)
     }
@@ -956,8 +1001,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if welcome.isHidden != hidden { welcome.isHidden = hidden }
     guard !hidden else { return }
     let project = currentProject.map {
-      WorkspaceWelcome.Project(
-        id: $0.id, name: $0.name, hasSessions: snapshotValue?.sessions.isEmpty == false)
+      WorkspaceWelcome.Project(id: $0.id, name: $0.name)
     }
     if welcome.rootView.project != project { welcome.rootView.project = project }
   }
@@ -1064,7 +1108,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     else { return }
     revealProject(session.projectID)
     if target == selection { sidebarState.revealSelection() }
-    selectSession(target)
+    selectSession(target, viaActivity: true)
   }
 
   private var allowsCompanionMotion: Bool {
@@ -1338,11 +1382,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let content = sidebarState.content
     let activity = sidebar.isCollapsed ? content.activity.badges.first : nil
     if titleBar.rootView.activity != activity { titleBar.rootView.activity = activity }
-    if sidebar.isCollapsed {
-      activityPopover?.receive(content)
-    } else {
-      activityPopover?.close()
-    }
+    activityPopover?.receive(content)
   }
 
   private func toggleActivity() {
@@ -1350,8 +1390,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
       activityPopover.close()
       return
     }
-    guard sidebar.isCollapsed, sidebarTarget == nil, isWindowVisible,
-      let anchor = activityAnchor, anchor.window === window, window.attachedSheet == nil,
+    guard sidebarTarget == nil, isWindowVisible,
+      let anchor = sidebar.isCollapsed ? activityAnchor : sidebarActivityAnchor,
+      anchor.window === window, window.attachedSheet == nil,
       nextActivity != nil, terminal?.hasPendingInput != true
     else { return }
     closePicker()
@@ -1366,13 +1407,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     panel.onVisit = { [weak self, weak panel] id in
       // Closing can enqueue a terminal focus report. Check pending input first.
-      guard let self, let panel, self.activityPopover === panel, self.sidebar.isCollapsed,
+      guard let self, let panel, self.activityPopover === panel, self.sidebarTarget == nil,
         self.terminal?.hasPendingInput != true, self.terminal?.hasMarkedText() != true
       else { return }
       panel.close()
       self.visitActivity(id)
     }
-    panel.show(in: titleBar, from: anchor)
+    panel.show(in: sidebar.isCollapsed ? titleBar : sidebarHost.view, from: anchor)
   }
 
   func jumpToActivity(_ kind: WorkspaceSidebarContent.Activity.Kind? = nil) {
@@ -1388,15 +1429,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func visitActivity(_ target: UUID) {
     let activity = sidebarState.content.activity
     guard terminal?.hasMarkedText() != true, window.attachedSheet == nil,
-      WorkspaceSidebarContent.Activity.Kind.allCases.contains(where: {
-        activity[$0].contains(target)
-      }),
+      activity.contains(target),
       let session = snapshotValue?.sessions.first(where: { $0.id == target }),
       WorkspacePresentation.canVisitActivity(session)
     else { return }
     revealProject(session.projectID)
     if selection == target { sidebarState.revealSelection() }
-    selectSession(target)
+    selectSession(target, viaActivity: true)
   }
 
   @objc func toggleSidebar(_ sender: Any?) {

@@ -44,7 +44,7 @@ struct WorkspaceGitSummaryRow: View {
       HStack(spacing: 5) {
         Image(systemName: "square.stack.3d.up")
           .font(.system(size: 10, weight: .medium))
-        Text("\(summary.changedFiles) 个文件")
+        Text("根目录 · \(summary.changedFiles) 文件")
           .lineLimit(1)
         Spacer(minLength: 2)
         GitLineCounts(added: summary.added, removed: summary.removed)
@@ -57,9 +57,9 @@ struct WorkspaceGitSummaryRow: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(SidebarRowStyle(radius: 5))
-    .accessibilityLabel("查看改动")
+    .accessibilityLabel("查看项目根目录改动")
     .accessibilityValue(summary.accessibilityValue)
-    .help(summary.accessibilityValue + (showsShortcut ? "（⌘O）" : ""))
+    .help("项目根目录 · " + summary.accessibilityValue + (showsShortcut ? "（⌘O）" : ""))
   }
 }
 

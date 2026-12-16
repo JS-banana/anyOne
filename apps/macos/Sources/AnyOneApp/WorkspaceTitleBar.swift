@@ -56,6 +56,8 @@ struct WorkspaceTitleBar: View {
   var notice: CompanionNotice?
   var activity: WorkspaceSidebarContent.Activity.Badge?
   var openActivity: () -> Void = {}
+  var backTitle: String?
+  var goBack: () -> Void = {}
   var registerActivity: (NSView) -> Void = { _ in }
   var companionX: CGFloat = 150
   var openNotice: () -> Void = {}
@@ -70,6 +72,9 @@ struct WorkspaceTitleBar: View {
       let slots = Layout(
         width: geometry.size.width, marked: instance.marker != nil,
         quotas: !content.pools.isEmpty, metrics: showSystemMetrics, activity: activity != nil)
+      let standaloneSpeed =
+        content.pools.isEmpty && slots.pathWidth > 380 && notice == nil ? content.outputSpeed : nil
+      let pathWidth = slots.pathWidth - (standaloneSpeed == nil ? 0 : 100)
       ZStack(alignment: .leading) {
         if let marker = instance.marker {
           Text(marker)
@@ -113,13 +118,45 @@ struct WorkspaceTitleBar: View {
           .frame(maxWidth: slots.pathWidth, alignment: .leading)
           .padding(.leading, slots.leading)
         } else if let name = content.project {
-          path(name, width: slots.pathWidth)
-            .padding(.leading, slots.leading)
+          HStack(spacing: 6) {
+            if let backTitle {
+              let expanded = pathWidth >= 260
+              Button(action: goBack) {
+                HStack(spacing: 5) {
+                  Image(systemName: "arrow.uturn.backward")
+                  if expanded {
+                    Text(verbatim: backTitle).lineLimit(1).truncationMode(.middle)
+                  }
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.link.color)
+                .padding(.horizontal, 6)
+                .frame(maxWidth: expanded ? 126 : 28, minHeight: 25)
+                .background(Theme.link.color.opacity(0.09), in: SidebarAppearance.row)
+              }
+              .buttonStyle(SidebarRowStyle(radius: 8))
+              .accessibilityLabel("返回 \(backTitle)")
+              .help("返回 \(backTitle)（⌘[）")
+            }
+            path(name)
+          }
+          .frame(width: pathWidth, alignment: .leading)
+          .padding(.leading, slots.leading)
         }
         if !content.pools.isEmpty {
           RemainingQuotaStrip(content: content, open: openQuotas)
             .background(WorkspaceControlAnchor(register: registerQuotas).allowsHitTesting(false))
             .position(x: slots.quotaX, y: geometry.size.height / 2)
+        } else if let speed = standaloneSpeed {
+          Text(speed)
+            .font(.system(size: 12, weight: .medium).monospacedDigit())
+            .foregroundStyle(Theme.highlight.color)
+            .help(content.speedHelp)
+            .lineLimit(1)
+            .frame(maxWidth: 92, alignment: .trailing)
+            .padding(.trailing, 8)
+            .frame(width: slots.pathWidth, alignment: .trailing)
+            .padding(.leading, slots.leading)
         }
       }
       .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
@@ -131,7 +168,7 @@ struct WorkspaceTitleBar: View {
     }
   }
 
-  private func path(_ name: String, width: CGFloat) -> some View {
+  private func path(_ name: String) -> some View {
     let help = [content.path, content.directory, content.pools.isEmpty ? content.metricsHelp : nil]
       .compactMap { $0 }.joined(separator: "\n")
     return Button(action: openPath) {
@@ -140,7 +177,7 @@ struct WorkspaceTitleBar: View {
           components(name, branch: content.branch, title: content.title)
             .fixedSize(horizontal: true, vertical: false)
         }
-        if content.branch != nil {
+        if content.branch != nil || content.folder != nil {
           components(name, branch: content.branch, title: nil)
             .fixedSize(horizontal: true, vertical: false)
         }
@@ -157,13 +194,20 @@ struct WorkspaceTitleBar: View {
     .accessibilityHint("打开路径菜单，在访达中显示工作目录")
     .help(help)
     .background(WorkspaceControlAnchor(register: registerPath).allowsHitTesting(false))
-    .frame(maxWidth: width, alignment: .leading)
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private func components(_ name: String, branch: String?, title: String?) -> some View {
     HStack(spacing: 8) {
       Text(name).fontWeight(.semibold).frame(maxWidth: 144, alignment: .leading)
-      if let branch {
+      if let folder = content.folder {
+        HStack(spacing: 4) {
+          Image(systemName: "folder")
+          Text(verbatim: folder)
+        }
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: 155, alignment: .leading)
+      } else if let branch {
         HStack(spacing: 4) {
           Image(systemName: "arrow.triangle.branch")
           Text(branch)

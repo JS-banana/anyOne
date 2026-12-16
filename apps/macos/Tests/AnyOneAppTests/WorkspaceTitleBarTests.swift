@@ -11,9 +11,11 @@ struct WorkspaceTitleBarTests {
   private typealias Content = WorkspaceTitleBarContent
   private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
-  private func session(_ kind: String = "claude") -> WorkspaceSnapshot.Session {
+  private func session(_ kind: String = "claude", cwd: String = "/project")
+    -> WorkspaceSnapshot.Session
+  {
     .init(
-      id: UUID(), projectID: 1, cwd: "/project", agentKind: kind, profileID: nil,
+      id: UUID(), projectID: 1, cwd: cwd, agentKind: kind, profileID: nil,
       model: "claude-opus-default", effort: "high", optionAsAlt: AnyoneAltBoth.rawValue,
       title: nil, lifecycle: AnyoneReady.rawValue, unread: false, coreID: nil,
       exitCode: nil, exitSignal: nil, lastError: nil, visible: false, displaced: false,
@@ -205,6 +207,30 @@ struct WorkspaceTitleBarTests {
     #expect(Content(session: selected, now: now).metricsHelp == nil)
     #expect(Content(session: session("shell")).title == "终端")
     #expect(Content(project: project).title == nil)
+  }
+
+  @Test func directoriesAndRatesFollowTheActiveSessionOnly() {
+    let client = session("shell", cwd: "/project/client/Studio")
+    let archive = session("shell", cwd: "/project-wt/archive/Studio")
+    let first = Content(project: project, session: client)
+    let second = Content(project: project, session: archive)
+    #expect(first.folder == "client/Studio" && second.folder == "archive/Studio")
+    #expect(first.branch == nil && second.branch == nil)
+    let sidebar = WorkspaceSidebarContent(
+      snapshot: .init(
+        projects: [project], profiles: [], sessions: [client, archive], runningCount: 0,
+        preventSleep: false, focused: client.id, appActive: true, environmentRefresh: nil))
+    #expect(sidebar.groups.first?.sessions.map(\.directory) == [first.folder, second.folder])
+    #expect(populated.outputSpeed == "94.4 t/s")
+    #expect(first.outputSpeed == nil && second.outputSpeed == nil)
+    var noSpeed = populatedSession
+    noSpeed.usage.outputTokensPerSecond = .infinity
+    #expect(Content(session: noSpeed).outputSpeed == nil)
+    noSpeed.usage.outputTokensPerSecond = 0
+    #expect(Content(session: noSpeed).outputSpeed == nil)
+    var hidden = QuotaPreferences()
+    hidden.showsUsage = false
+    #expect(Content(session: populatedSession, display: hidden).outputSpeed == nil)
   }
 
   @Test func formatsTokensCostAndSystemValuesAtBoundaries() {

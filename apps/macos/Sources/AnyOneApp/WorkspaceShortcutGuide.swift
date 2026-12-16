@@ -6,7 +6,7 @@ extension WorkspaceShortcut {
 
   fileprivate var navigatesSessions: Bool {
     switch action {
-    case .activity, .cycle: true
+    case .activity, .returnFromActivity, .cycle: true
     default: false
     }
   }

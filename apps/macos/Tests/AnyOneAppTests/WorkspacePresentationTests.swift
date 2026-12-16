@@ -388,6 +388,8 @@ struct WorkspacePresentationTests {
   }
 
   @Test func appShortcutsPreserveTerminalControlChords() {
+    #expect(WorkspaceShortcut.action(key: "[", modifiers: .command) == .returnFromActivity)
+    #expect(WorkspaceShortcut.action(key: "[", modifiers: .control) == nil)
     #expect(WorkspaceShortcut.action(key: "J", modifiers: [.command, .shift]) == .activity)
     #expect(WorkspaceShortcut.action(key: "j", modifiers: .control) == nil)
     #expect(WorkspaceShortcut.action(key: "j", modifiers: .command) == nil)

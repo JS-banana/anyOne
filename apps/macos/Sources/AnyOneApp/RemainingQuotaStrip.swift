@@ -6,10 +6,15 @@ struct RemainingQuotaStrip: View {
   let open: () -> Void
 
   var body: some View {
-    let dense = content.pools.count > 2
+    let dense =
+      content.pools.count > 2
+      || (content.outputSpeed != nil && content.pools.first?.limits.count == 2)
     let summary = content.pools.map(\.spoken).joined(separator: "\n")
-    let help = [content.model, summary, content.metricsHelp, "点按查看全部额度与重置时间"]
-      .compactMap { $0 }.joined(separator: "\n")
+    let help = [
+      content.model, summary, content.metricsHelp,
+      content.outputSpeed == nil ? nil : content.speedHelp, "点按查看全部额度与重置时间",
+    ]
+    .compactMap { $0 }.joined(separator: "\n")
     Button(action: open) {
       HStack(spacing: dense ? 5 : 12) {
         ForEach(content.pools) { pool in
@@ -19,6 +24,10 @@ struct RemainingQuotaStrip: View {
             if limit.window != pool.limits.first?.window { rule }
             QuotaReading(limit: limit, style: content.display.style, dense: dense)
           }
+        }
+        if let speed = content.outputSpeed {
+          rule
+          Text(speed).foregroundStyle(Theme.highlight.color).minimumScaleFactor(0.85)
         }
       }
       .font(.system(size: dense ? 11 : 12, weight: .medium).monospacedDigit())

@@ -34,6 +34,16 @@ struct WorkspaceSessionStatus: Equatable {
 }
 
 extension WorkspaceSnapshot.Session {
+  // The launch directory is recorded. A later cd in a shell is not.
+  func directoryLabel(root: String) -> String? {
+    guard cwd.hasPrefix("/") else { return nil }
+    if cwd == "/" { return "/" }
+    if cwd == root { return String(cwd.split(separator: "/").last ?? "/") }
+    let prefix = root == "/" ? root : root + "/"
+    if cwd.hasPrefix(prefix) { return String(cwd.dropFirst(prefix.count)) }
+    return cwd.split(separator: "/").suffix(2).joined(separator: "/")
+  }
+
   var activeModel: String? {
     if agentKind == "shell" && shellAgent == nil { return nil }
     if let model = usage.observedModel, !model.isEmpty { return model }
@@ -388,6 +398,8 @@ struct WorkspaceSidebarContent: Equatable {
     let closeTitle: String?
     let unread: Bool
     let model: String?
+    let cwd: String
+    let directory: String?
     let lastActive: Date
     let subcalls: [WorkspaceSnapshot.Subcall]
     let extraRunningSubcalls: Int
@@ -472,6 +484,10 @@ struct WorkspaceSidebarContent: Equatable {
 
     var next: UUID? { badges.first.flatMap { next(in: $0.kind) } }
 
+    func contains(_ id: UUID) -> Bool {
+      Kind.allCases.contains { self[$0].contains(id) }
+    }
+
     func next(in kind: Kind) -> UUID? {
       WorkspacePresentation.cycle(self[kind], from: selected, by: 1)
     }
@@ -541,6 +557,9 @@ struct WorkspaceSidebarContent: Equatable {
             closeTitle: close?.title,
             unread: session.unread,
             model: session.modelSummary,
+            cwd: session.cwd,
+            directory: session.displayedAgent == "shell" || session.cwd != project.root
+              ? session.directoryLabel(root: project.root) : nil,
             lastActive: session.lastActiveAt,
             subcalls: calls,
             extraRunningSubcalls: session.extraRunningSubcalls,

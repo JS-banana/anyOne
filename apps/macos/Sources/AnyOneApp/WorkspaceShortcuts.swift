@@ -4,7 +4,7 @@ struct WorkspaceShortcut {
   enum Action: Equatable {
     case newSession, newTerminal, choosePreset
     case fontSize(TerminalFont.Change)
-    case activity
+    case activity, returnFromActivity
     case select(Int)
     case cycle(Int)
     case close, addProject, sidebar, changes, history, reopenLatest, shortcuts
@@ -23,6 +23,7 @@ struct WorkspaceShortcut {
     Self(action: .history, title: "历史会话…", key: "y"),
     Self(action: .reopenLatest, title: "重新打开最近关闭的会话", key: "t", modifiers: [.command, .shift]),
     Self(action: .activity, title: "前往活动会话", key: "j", modifiers: [.command, .shift]),
+    Self(action: .returnFromActivity, title: "从活动会话返回", key: "["),
     Self(action: .cycle(1), title: "下一个会话", key: "]", modifiers: [.command, .shift]),
     Self(action: .cycle(-1), title: "上一个会话", key: "[", modifiers: [.command, .shift]),
   ]
@@ -235,6 +236,7 @@ extension MainWindow: NSMenuItemValidation {
     case .select(let number):
       return WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
     case .activity: return nextActivity != nil
+    case .returnFromActivity: return returnSession != nil && terminal?.hasMarkedText() != true
     case .cycle: return !visibleSessionIDs.isEmpty
     case .close:
       return selectedSession.flatMap { closeAction(for: $0) } != nil
@@ -262,6 +264,7 @@ extension MainWindow: NSMenuItemValidation {
         selectSession(id)
       }
     case .activity: jumpToActivity()
+    case .returnFromActivity: returnFromActivity()
     case .cycle(let offset):
       if let id = WorkspacePresentation.cycle(visibleSessionIDs, from: selection, by: offset) {
         selectSession(id)
