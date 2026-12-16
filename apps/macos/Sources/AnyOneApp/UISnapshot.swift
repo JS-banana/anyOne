@@ -937,7 +937,8 @@ struct UISnapshot: Sendable {
       17, 16, 19, 36, 38, 33, 42, 37, 30, 25, 28, 23, 18, 19, 27,
       23, 21, 17, 32, 54, 43, 28, 23, 29, 24, 21, 16, 19, 24, 19,
     ],
-    memUsedBytes: 54_653_458_842, memTotalBytes: 64 << 30)
+    memUsedBytes: 54_653_458_842, memTotalBytes: 64 << 30,
+    network: .init(down: 1_205_003, up: 318_202))
 
 }
 

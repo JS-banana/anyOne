@@ -19,9 +19,7 @@ import SwiftUI
     let tools = inset + WorkspaceHistoryPopover.buttonWidth + 12
     switch detail {
     case .full: return tools + metricsGap + WorkspaceSystemMetricsView.width
-    case .compact:
-      return tools + metricsGap + WorkspaceSystemMetricsView.width
-        - WorkspaceSystemMetricsView.graphSpace
+    case .compact: return tools + metricsGap + WorkspaceSystemMetricsView.compactWidth
     case .minimal: return tools
     }
   }

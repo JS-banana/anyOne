@@ -510,10 +510,32 @@ struct WorkspaceTitleBarTests {
     let edge = NSPoint(x: right - 3, y: bar.bounds.midY)
     let hit = try #require(bar.hitTest(bar.convert(edge, to: root)))
     #expect(hit === title || hit.isDescendant(of: title))
-    for metric in metrics.subviews {
+    for metric in metrics.subviews where !metric.isHidden {
       let middle = NSPoint(x: metric.bounds.midX, y: metric.bounds.midY)
       #expect(bar.hitTest(metric.convert(middle, to: root)) === metric)
     }
+  }
+
+  @Test func networkRatesAreBoundToTheFullWidthSystemReadout() {
+    let view = WorkspaceSystemMetricsView()
+    var raw = AnyoneWorkspaceSnapshot()
+    raw.system_network = (1_205_003, 318_202)
+    #expect(WorkspaceSnapshot(raw).system.network == nil)
+    raw.system_network_valid = true
+    let metrics = WorkspaceSnapshot(raw).system
+    view.update(metrics)
+    #expect(view.subviews.contains { $0.accessibilityLabel() == "下载 1.2MB/s" && !$0.isHidden })
+    #expect(view.subviews.contains { $0.accessibilityLabel() == "上传 318KB/s" && !$0.isHidden })
+    view.setDetail(.compact)
+    #expect(!view.subviews.contains { $0.toolTip?.contains("en 接口") == true && !$0.isHidden })
+    var next = metrics
+    next.network = .init(down: 0, up: 999_999)
+    view.update(next)
+    view.setDetail(.full)
+    #expect(view.subviews.contains { $0.accessibilityLabel() == "下载 0B/s" && !$0.isHidden })
+    #expect(view.subviews.contains { $0.accessibilityLabel() == "上传 1.0MB/s" && !$0.isHidden })
+    view.update(.init())
+    #expect(view.subviews.allSatisfy { $0.isHidden })
   }
 
   @Test func toolbarReservesTheMarkerProjectAndHistoryBeforeAddingMetrics() {

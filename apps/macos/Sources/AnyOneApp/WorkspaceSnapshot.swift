@@ -99,10 +99,16 @@ struct WorkspaceSnapshot: Equatable, Sendable {
   }
 
   struct SystemMetrics: Sendable, Equatable {
+    struct Network: Sendable, Equatable {
+      let down: UInt64
+      let up: UInt64
+    }
+
     var cpuPercent: Float?
     var cpuHistory: [Float] = []
     var memUsedBytes: UInt64 = 0
     var memTotalBytes: UInt64 = 0
+    var network: Network?
   }
 
   struct Subcall: Sendable, Equatable, Identifiable {
@@ -247,7 +253,9 @@ extension WorkspaceSnapshot {
       cpuHistory: Array(
         UnsafeBufferPointer(
           start: snapshot.system_cpu_history, count: snapshot.system_cpu_history_count)),
-      memUsedBytes: snapshot.system_mem_used_bytes, memTotalBytes: snapshot.system_mem_total_bytes)
+      memUsedBytes: snapshot.system_mem_used_bytes, memTotalBytes: snapshot.system_mem_total_bytes,
+      network: snapshot.system_network_valid
+        ? .init(down: snapshot.system_network.0, up: snapshot.system_network.1) : nil)
     runningCount = snapshot.running_count
     daemonOutdated = snapshot.daemon_outdated
     daemonUpdating = snapshot.daemon_updating

@@ -464,6 +464,9 @@ pub struct AnyoneWorkspaceSnapshot {
     /// Changes when sessions enter or leave history.
     pub history_revision: u64,
     pub companion: AnyoneCompanionSnapshot,
+    /// Receive and transmit bytes per second on this Mac's enN interfaces.
+    pub system_network: [u64; 2],
+    pub system_network_valid: bool,
 }
 
 #[repr(C)]

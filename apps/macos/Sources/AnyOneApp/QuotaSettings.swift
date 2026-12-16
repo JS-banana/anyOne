@@ -87,7 +87,8 @@ struct QuotaSettings: View {
         }
       }
       Section("指标") {
-        Toggle("显示系统 CPU 与内存", isOn: $state.metrics)
+        Toggle("显示 CPU、内存与网速", isOn: $state.metrics)
+          .help("网速统计本机 en 接口的上下行流量。窗口较窄时隐藏。")
         Toggle(isOn: $state.quotas.showsUsage) {
           Text("显示输出速度、token 与费用")
         }.help("悬停在顶栏额度或路径上查看本次用量。")

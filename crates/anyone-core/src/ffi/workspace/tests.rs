@@ -1457,6 +1457,7 @@ fn workspace_session_exposes_observed_usage_during_callback() {
         system_cpu_history: vec![11.0, 19.5],
         system_mem_used_bytes: 512,
         system_mem_total_bytes: 1024,
+        system_network: Some([5_200, 180]),
         has_archived_sessions: true,
         history_revision: 7,
         quotas: vec![
@@ -1485,6 +1486,8 @@ fn workspace_session_exposes_observed_usage_during_callback() {
         assert_eq!(snapshot.system_cpu_percent, 19.5);
         assert_eq!(snapshot.system_mem_used_bytes, 512);
         assert_eq!(snapshot.system_mem_total_bytes, 1024);
+        assert!(snapshot.system_network_valid);
+        assert_eq!(snapshot.system_network, [5_200, 180]);
         assert!(snapshot.has_archived_sessions);
         assert_eq!(snapshot.history_revision, 7);
         let hint = snapshot.companion;

@@ -806,6 +806,11 @@ typedef struct {
    */
   uint64_t history_revision;
   AnyoneCompanionSnapshot companion;
+  /**
+   * Receive and transmit bytes per second on this Mac's enN interfaces.
+   */
+  uint64_t system_network[2];
+  bool system_network_valid;
 } AnyoneWorkspaceSnapshot;
 
 /**

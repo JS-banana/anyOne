@@ -5,12 +5,18 @@ import QuartzCore
 /// A fixed-size sibling of the title-bar host. Sampling changes only its layers.
 @MainActor
 final class WorkspaceSystemMetricsView: NSView {
-  static let width: CGFloat = 164
-  static let graphSpace: CGFloat = 37
+  static let compactWidth: CGFloat = 127
+  private static let graphSpace: CGFloat = 37
+  private static let rateWidth: CGFloat = 68
+  static let width = compactWidth + graphSpace + rateWidth * 2
   private let cpu = NSView()
   private let memory = NSView()
+  private let download = NSView()
+  private let upload = NSView()
   private let cpuText = CALayer()
   private let memoryText = CALayer()
+  private let downText = CALayer()
+  private let upText = CALayer()
   private let graph = CAShapeLayer()
   private let divider = CALayer()
   private(set) var metrics = WorkspaceSnapshot.SystemMetrics()
@@ -25,7 +31,9 @@ final class WorkspaceSystemMetricsView: NSView {
   init() {
     super.init(frame: .zero)
     wantsLayer = true
-    for (view, text) in [(cpu, cpuText), (memory, memoryText)] {
+    for (view, text) in [
+      (cpu, cpuText), (memory, memoryText), (download, downText), (upload, upText),
+    ] {
       view.wantsLayer = true
       view.setAccessibilityElement(true)
       view.setAccessibilityRole(.staticText)
@@ -75,6 +83,8 @@ final class WorkspaceSystemMetricsView: NSView {
     cpuLabels.removeAll(keepingCapacity: true)
     cpuText.contentsScale = scale
     memoryText.contentsScale = scale
+    downText.contentsScale = scale
+    upText.contentsScale = scale
     if detail != .minimal { updateLabels(previous: WorkspaceSnapshot.SystemMetrics()) }
   }
 
@@ -82,7 +92,7 @@ final class WorkspaceSystemMetricsView: NSView {
     guard self.detail != detail else { return }
     let wasHidden = self.detail == .minimal
     self.detail = detail
-    if wasHidden {
+    if wasHidden || detail == .full {
       updateLabels(previous: WorkspaceSnapshot.SystemMetrics())
       graph.path = Self.path(metrics.cpuHistory)
     }
@@ -100,6 +110,7 @@ final class WorkspaceSystemMetricsView: NSView {
     }
     if (old.cpuPercent == nil) != (metrics.cpuPercent == nil)
       || (old.memUsedBytes == 0) != (metrics.memUsedBytes == 0)
+      || (old.network == nil) != (metrics.network == nil)
     {
       updateVisibility()
     }
@@ -136,6 +147,27 @@ final class WorkspaceSystemMetricsView: NSView {
       memory.setAccessibilityLabel(
         hasTotal ? "内存已用 \(text) GB，共 \(total) GB" : "内存已用 \(text) GB")
     }
+    if detail == .full, let rates = metrics.network, rates != previous.network {
+      let down = Self.rate(rates.down)
+      let up = Self.rate(rates.up)
+      downText.contents = labelImage("↓", value: down, color: cpuColor, width: Self.rateWidth)
+      upText.contents = labelImage("↑", value: up, color: memoryColor, width: Self.rateWidth)
+      download.setAccessibilityLabel("下载 \(down)")
+      upload.setAccessibilityLabel("上传 \(up)")
+      download.toolTip = "本机 en 接口 · 下载 \(down) · 上传 \(up)"
+      upload.toolTip = download.toolTip
+    }
+  }
+
+  static func rate(_ bytes: UInt64) -> String {
+    if bytes < 1000 { return "\(bytes)B/s" }
+    var value = Double(bytes) / 1000
+    var unit = "K"
+    for next in ["M", "G", "T"] where value >= 999.5 {
+      value /= 1000
+      unit = next
+    }
+    return String(format: value < 99.95 ? "%.1f" : "%.0f", value) + unit + "B/s"
   }
 
   private static func roundedPercent(_ percent: Float) -> Int {
@@ -153,6 +185,8 @@ final class WorkspaceSystemMetricsView: NSView {
     isHidden = detail == .minimal
     cpu.isHidden = !showCPU
     memory.isHidden = !showMemory
+    download.isHidden = !showGraph || metrics.network == nil
+    upload.isHidden = download.isHidden
     graph.isHidden = !showGraph
     divider.isHidden = !showCPU || !showMemory
 
@@ -160,12 +194,17 @@ final class WorkspaceSystemMetricsView: NSView {
     let memoryWidth: CGFloat = 62
     let cpuWidth: CGFloat = showGraph ? 50 + Self.graphSpace : 50
     let separator: CGFloat = 15
-    let memoryLeft = Self.width - memoryWidth
-    let cpuRight = showMemory ? memoryLeft - separator : Self.width
+    let right = showGraph ? Self.width - Self.rateWidth * 2 : Self.width
+    let memoryLeft = right - memoryWidth
+    let cpuRight = showMemory ? memoryLeft - separator : right
     memory.frame = CGRect(x: memoryLeft, y: 0, width: memoryWidth, height: 40)
     cpu.frame = CGRect(x: cpuRight - cpuWidth, y: 0, width: cpuWidth, height: 40)
     memoryText.frame = CGRect(x: 0, y: 12, width: memoryWidth, height: 15)
     cpuText.frame = CGRect(x: 0, y: 12, width: 50, height: 15)
+    download.frame = CGRect(x: right, y: 0, width: Self.rateWidth, height: 40)
+    upload.frame = download.frame.offsetBy(dx: Self.rateWidth, dy: 0)
+    downText.frame = CGRect(x: 0, y: 12, width: Self.rateWidth, height: 15)
+    upText.frame = downText.frame
     divider.frame = CGRect(x: memoryLeft - 8, y: 13.5, width: 1, height: 13)
   }
 

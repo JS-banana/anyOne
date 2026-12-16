@@ -40,6 +40,7 @@ struct UISnapshotTests {
       "workspace-shell-agent.png", "workspace-shell-agent-narrow.png",
       "workspace-git-changes.png", "workspace-history.png", "workspace-telemetry-claude.png",
       "workspace-activity.png", "workspace-activity-toolbar.png", "workspace-activity-empty.png",
+      "workspace-terminal-find.png", "workspace-activity-return.png",
       "workspace-telemetry-agy.png", "workspace-telemetry-codex.png", "workspace-quotas.png",
       "workspace-remaining-details.png", "workspace-remaining.png",
       "workspace-remaining-compact.png",
