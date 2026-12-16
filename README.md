@@ -22,28 +22,34 @@
 
 ## Why anyOne
 
-- **Use the CLI’s own interface.** Run agents and login shells in a Metal-accelerated terminal built with Swift, Rust, and `libghostty-vt`. It supports CJK input methods and pasting images from the clipboard, without a WebView or a replacement chat interface.
+- **Use the CLI’s own interface.** Run agents and login shells in a Metal-accelerated terminal built with Swift, Rust, and `libghostty-vt`. Use CJK input methods and paste images into programs that support them. There’s no WebView or replacement chat interface.
 - **Zero config mutation.** Never writes to `~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`, or files in your repositories. Reusable launch presets—agent, model, thinking level, extra flags, and environment variables—live inside anyOne.
-- **Host, don't orchestrate.** Tracks live session states (running, waiting for input, ready, exited) through terminal protocol handshakes (`OSC 7501`), process lifecycle, and read-only transcripts—never screen-scraping, synthetic keystrokes, or intercepted approval prompts.
+- **Host, don’t orchestrate.** anyOne tracks session status through terminal signals, process events, and read-only transcripts. It doesn’t read the screen to infer status or answer approval prompts for you. Check each preset’s launch flags before use, especially agy (see below).
 - **One project, multiple worktrees.** Sessions from linked Git worktrees appear under the same project in the sidebar. The branch and change summary refer to the project root. anyOne doesn’t merge branches or modify your working trees.
-- **Quit without ending sessions.** The background daemon (`anyoned`) keeps live sessions running when you quit. Reopen anyOne to reconnect. Closing an individual session instead moves it to history, with a warning if work is still running.
+- **Quit without ending sessions.** The background daemon (`anyoned`) keeps live sessions running when you quit. Reopen anyOne to reconnect. By contrast, confirming `⌘W` on a live session ends its process and may interrupt running tasks. Reopening it from history starts a new process.
 - **Quotas and sub-calls.** See remaining subscription quotas when the CLI reports them, without extra account polling. Token, cost, CPU, and memory readouts are optional. When one agent calls another (for example, Claude running `codex exec`), the sidebar groups detected calls under the parent session. Open a call for available logs and, when verified, a Codex or agy turn timeline.
 
 ## Getting Started
 
 Requires **macOS 14 (Sonoma) or later** on **Apple Silicon**. You can use a shell without installing an agent. To run an agent, install its CLI separately.
 
-Download the latest DMG (`anyOne-*-macos-arm64.dmg`) from [GitHub Releases](https://github.com/JS-banana/anyOne/releases/latest), drag **anyOne** into **Applications**, and open it from there. Release builds are ad-hoc signed rather than Apple-notarized—verify `SHA256SUMS` before opening, and see [Apple's guide to opening apps safely](https://support.apple.com/en-us/102445) if macOS prompts on first launch.
+Download the DMG and `SHA256SUMS` from the same [GitHub release](https://github.com/JS-banana/anyOne/releases/latest). Run `shasum -a 256` followed by the path to the DMG. Check that the digest matches the entry for that filename in `SHA256SUMS` before opening it.
+
+Drag **anyOne** into **Applications** and open it from there. Releases are ad-hoc signed, not notarized by Apple. If macOS prompts on first launch, see [Apple’s guide to opening apps safely](https://support.apple.com/en-us/102445).
 
 Automatic update checks are off by default. Check manually or opt in from the **anyOne** menu or **Settings → About (设置 → 关于)**; anyOne always asks before installing and restarting ([Install & Updates](docs/releasing.md#安装与更新), in Chinese).
 
-Once open:
+> **Before using agy:** The built-in agy preset includes `--dangerously-skip-permissions`, which skips permission prompts. To keep permission checks, open **Settings → Launch Presets (设置 → 启动预设)** with `⌘,` and remove that flag from agy’s **Extra Arguments (额外参数)** before launching it.
 
 1. **Add a project** by dropping a folder onto the sidebar or pressing `⇧⌘O`.
-2. **Start a session** with `⌘N` (default preset), `⇧⌘N` (choose agent, model, and thinking level), or `⌘T` (plain shell). Edit reusable presets in **Settings (设置)** (`⌘,`).
+2. **Start a session** with `⌘N` (default preset) or `⇧⌘N` (choose a preset). Both start at the project root, which can differ from a linked worktree you dropped. For a plain shell, press `⌘T`; it reuses the selected session’s launch directory in that project, or the project root otherwise.
 3. **Switch and reopen sessions.** Press `⇧⌘J` to jump to an active session, prioritizing requests for input. Close with `⌘W`, browse history with `⌘Y`, or reopen the last closed session with `⇧⌘T`. Press `⌘/` for shortcuts.
 
-When an agent launched directly from anyOne exits and its background tasks finish, press **Return** on the exit screen to continue. The CLI resumes the conversation if it has a recovery record. Otherwise, it starts a new conversation with the original preset. Reopening a plain shell starts a new shell in its launch directory.
+### Continuing a conversation
+
+Once a directly launched agent and its background tasks finish, press **Return** on the exit screen. If automatic archiving moved the session to history, open it with `⌘Y` instead.
+
+The CLI can resume a conversation using its session ID and transcript. A missing ID or a missing or empty transcript starts a new conversation with the original preset. A deleted working directory, unreadable transcript, or conflicting CLI data directory can prevent recovery. Reopening a plain shell starts a new shell in its launch directory.
 
 Prefer building from source? See [Toolchain & Build](CONTRIBUTING.md#2-工具链与格式) *(in Chinese)*—requires Rust and Xcode 27+ with the Metal toolchain.
 
