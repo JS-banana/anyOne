@@ -1,54 +1,67 @@
-# anyOne
+<div align="center">
+  <img src="apps/macos/Sources/AnyOneApp/Marks.xcassets/AnyOneMark.imageset/anyOne.svg" width="76" height="76" alt="anyOne app icon">
+  <h1>anyOne</h1>
+  <p><strong>Any Agent, One Window.</strong></p>
+  <p>
+    A native macOS workspace for Claude Code, Codex, Antigravity CLI (agy), pi, and plain shells—organized by project, without touching your CLI configs.
+  </p>
+  <p>
+    <a href="https://github.com/JS-banana/anyOne/releases/latest"><strong>Download for macOS</strong></a>
+    ·
+    <a href="CHANGELOG.md">Changelog</a>
+    ·
+    <strong>English</strong>
+    ·
+    <a href="README.zh.md">中文</a>
+  </p>
+</div>
 
-> **Any Agent, One Window.**
+![anyOne workspace showing multiple agent sessions under one project, live sidebar status, and a Codex sub-call timeline](docs/assets/workspace.png)
 
-在一个 macOS 窗口里按项目管理 Claude、Codex、agy、pi 和普通终端。主区运行各家 CLI 的原生界面，侧栏显示谁在工作、谁需要你处理。启动预设保存在 anyOne 里，不改这些工具的配置。
+<p align="center"><sub>Captured from the native app using built-in sample data. The current interface is in Simplified Chinese.</sub></p>
 
-![同一项目里的多个会话，以及一次子调用的本轮时间线](docs/assets/workspace.png)
+## Why anyOne
 
-*图为真实界面，使用内置示例数据。*
+- **Use the CLI’s own interface.** Run agents and login shells in a Metal-accelerated terminal built with Swift, Rust, and `libghostty-vt`. Use CJK input methods and paste images into programs that support them. If the clipboard contains both text and an image, text takes priority. There’s no WebView or replacement chat interface.
+- **Zero config mutation.** Never writes to `~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`, or files in your repositories. Reusable launch presets—agent, model, thinking level, extra flags, and environment variables—live inside anyOne.
+- **Host, don’t orchestrate.** anyOne tracks session status through terminal signals, process events, and read-only transcripts. It doesn’t read the screen to infer status or answer approval prompts for you. Check each preset’s launch flags before use, especially agy (see below).
+- **One project, multiple worktrees.** Sessions from linked Git worktrees appear under the same project in the sidebar. The branch and change summary refer to the project root. anyOne doesn’t merge branches or modify your working trees.
+- **Quit without ending sessions.** The background daemon (`anyoned`) keeps live sessions running when you quit. Reopen anyOne to reconnect. By contrast, confirming `⌘W` on a live session ends its process and may interrupt running tasks. Reopening it from history starts a new process.
+- **Quotas and sub-calls.** See remaining subscription quotas when the CLI reports them, without extra account polling. Token, cost, CPU, and memory readouts are optional. When one agent calls another (for example, Claude running `codex exec`), the sidebar groups detected calls under the parent session. Open a call for available logs and, when verified, a Codex or agy turn timeline.
 
-## 开始使用
+## Getting Started
 
-适用于 Apple 芯片、macOS 14 及以上。到 [GitHub Releases](https://github.com/JS-banana/anyOne/releases) 下载正式版 DMG，将 anyOne 拖入「应用程序」。首次安装和系统提示见[安装与更新](docs/releasing.md)。没有正式版时可按[构建说明](CONTRIBUTING.md#2-工具链与格式)从源码运行。
+Requires **macOS 14 (Sonoma) or later** on **Apple Silicon**. You can use a shell without installing an agent. To run an agent, install its CLI separately.
 
-在 **anyOne 菜单**或 **设置 → 关于** 里点「检查更新…」，查看 GitHub 上的最新正式版。「自动检查更新」默认关闭，开启后会定期检查，安装和重启前会请你确认。「关于」还显示上次检查时间和版本记录。开发版和标有「测试实例」的窗口只提供版本记录。
+Download the DMG and `SHA256SUMS` from the same [GitHub release](https://github.com/JS-banana/anyOne/releases/latest). Run `shasum -a 256` followed by the path to the DMG. Check that the digest matches the entry for that filename in `SHA256SUMS` before opening it.
 
-1. 点「添加项目」用系统选择器打开文件夹，或把文件夹拖到侧栏。测试实例可用拖放或输入路径添加项目。
-2. 按 **⌘N** 快速新建会话，或按 **⌘T** 打开终端。用 **⇧⌘N** 为本次启动选择 Agent、模型和思考档位。按 **⌘,** 打开设置，在「启动预设」里编辑常用预设。
-3. 点侧栏顶部的活动计数或按 **⇧⌘J**，优先前往等你输入的会话。拱桥上的点按侧栏顺序排列，悬停看名称，点按定位。超过 16 个时按状态合并，反复点同一组可依次查看。点「a 精灵」打开「此刻」，查看待处理和运行中的会话数、今日完成轮数和额度。点数字可以切换会话，点「定位当前会话」可以找到光标行。
-4. 用 **⌘+**、**⌘-** 调整所有终端的字号，**⌘0** 复位。按 **⌘/** 查看快捷键。
+Drag **anyOne** into **Applications** and open it from there. Releases are ad-hoc signed, not notarized by Apple. If macOS prompts on first launch, see [Apple’s guide to opening apps safely](https://support.apple.com/en-us/102445).
 
-有新请求、后台长任务完成、子调用疑似等待输入或额度偏低时，点拱桥上方的气泡可直达对应会话、子调用或额度面板。气泡不显示提问、路径或账号。到「设置 → 伙伴」可单独关闭动效，或隐藏伙伴并暂停统计。作息提醒和昨日回顾默认关闭。
+Automatic update checks are off by default. Check manually or opt in from the **anyOne** menu or **Settings → About (设置 → 关于)**; anyOne always asks before installing and restarting ([Install & Updates](docs/releasing.md#安装与更新), in Chinese).
 
-「设置 → 外观」可以跟随系统或固定为浅色、深色。终端能跟随窗口，也能始终用深色。「设置 → 终端」里可以预览和选择已安装的等宽字体。切换配色不会重启会话，部分 CLI 需要重新启动才会调整自己的颜色。
+> **Before using agy:** The built-in agy preset includes `--dangerously-skip-permissions`, which skips permission prompts. To keep permission checks, open **Settings → Launch Presets (设置 → 启动预设)** with `⌘,` and remove that flag from agy’s **Extra Arguments (额外参数)** before launching it.
 
-顶栏默认显示当前 Agent 账号的**剩余额度**。选中终端或未选会话时，每家显示剩余比例最低的一项。没有有效数据时隐藏。点击额度或选择「显示 → 订阅额度…」可查看各账号的更新时间和重置时间。数据来自 CLI 已有的本地记录，anyOne 不额外轮询账号。
+1. **Add a project** by dropping a folder onto the sidebar or pressing `⇧⌘O`.
+2. **Start a session** with `⌘N` (default preset) or `⇧⌘N` (choose a preset). Both start at the project root, which can differ from a linked worktree you dropped. For a plain shell, press `⌘T`; it reuses the selected session’s launch directory in that project, or the project root otherwise.
+3. **Switch and reopen sessions.** Press `⇧⌘J` to jump to an active session, prioritizing requests for input. Close with `⌘W`, browse history with `⌘Y`, or reopen the last closed session with `⇧⌘T`. Press `⌘/` for shortcuts.
 
-在「设置 → 额度与指标」里，可以切换剩余或已用比例，预览圆环、进度条和纯文字，调整低额度着色和提醒的阈值。这里也可以开关系统 CPU 与内存、会话 token 与费用。点顶栏左侧的路径菜单，可在访达中显示当前工作目录。
+### Continuing a conversation
 
-## 怎样离开和接续
+Once a directly launched agent and its background tasks finish, press **Return** on the exit screen. If automatic archiving moved the session to history, open it with `⌘Y` instead.
 
-- **退出应用**后，后台的 `anyoned` 继续托管存活的会话。重新打开应用即可接回。
-- 直接启动的 Agent 退出后，结束页会显示退出原因。主屏还有输出时，这些操作显示在最后一屏上方。按 **回车** 继续对话，或在原目录打开终端。没有可恢复记录时，原 CLI 会按原预设新开对话。
-- 在「设置 → 通用 → Agent 退出后」中可以选择「自动移入历史」。开启后，直接启动的 Agent 退出且后台任务结束时才会移入历史。应用关闭期间结束的任务会在下次打开时核对。已有的结束页保留。手动选择「继续对话」优先，关闭选项会取消尚未提交的自动归档。
-- 在终端里手动启动 Agent 时，侧栏会在确认前台身份后显示对应图标。退出 Agent 通常会回到原来的 shell。普通终端不参与自动归档。
-- 右键点项目，选择「将已结束的会话移入历史…」可批量整理。确认框显示移入数量。仍有后台任务时，会话和输出会保留，等任务结束后可继续对话或移入历史。
-- 按 **⌘W** 或从右键菜单**关闭会话**。主进程或 anyOne 观察到的子调用仍在运行时，会先提示影响范围，请你确认。关闭后按 **⌘Y** 查看历史，或按 **⇧⌘T** 打开最近关闭的会话。有可恢复记录时由原 CLI 接续，普通终端会在原目录重新启动。
+The CLI can resume a conversation using its session ID and transcript. A missing ID or a missing or empty transcript starts a new conversation with the original preset. A deleted working directory, unreadable transcript, or conflicting CLI data directory can prevent recovery. Reopening a plain shell starts a new shell in its launch directory.
 
-## 当 Agent 互相调用
+Prefer building from source? See [Toolchain & Build](CONTRIBUTING.md#2-工具链与格式) *(in Chinese)*—requires Rust and Xcode 27+ with the Metal toolchain.
 
-例如 Claude 通过 `codex exec` 发起任务，侧栏会在父会话下显示子调用。有可读日志时，点开即可查看。能核实归属时，还能看到 Codex 的本轮时间线或 agy 的本轮事件。调用结束后，条目通常保留 10 分钟。可在「设置 → 子调用」里单独开启自动显示详情和后台告警。
+## Documentation
 
-是否复用已有对话由调用方决定，上下文和缓存由原 CLI 与模型服务管理。详情中的「在此目录新建会话」只沿用工作目录，不传入任务或上文。详见[子调用观察](docs/03-architecture-spec.md#7-跨-agent-调用观察只看不管)和[调用手册](docs/research/agent-cli-invocation-playbook.md)。
+*Project documentation is currently maintained in Simplified Chinese.*
 
-## 项目文档
+- **Releases & Updates:** [Changelog](CHANGELOG.md) · [Install, Verification & Release Guide](docs/releasing.md)
+- **Product & Planning:** [Product Vision](docs/01-product-vision.md) · [Roadmap](docs/04-roadmap.md) · [Open Decisions](docs/05-open-decisions.md)
+- **Architecture & ADRs:** [Architecture Spec](docs/03-architecture-spec.md) · [Native Terminal & CLI Delegation (ADR-0005)](docs/adr/0005-native-terminal-host-and-cli-native-delegation.md) · [Swift Shell, Rust Core & PTY Host (ADR-0006)](docs/adr/0006-swift-shell-rust-core-and-pty-host.md)
+- **Research & Contributing:** [Terminal Landscape](docs/research/terminal-landscape.md) · [Agent CLI Invocation Playbook](docs/research/agent-cli-invocation-playbook.md) · [Design Reviews](docs/research/consults/) · [Contributing](CONTRIBUTING.md) · [Agent Guidelines](AGENTS.md)
 
-- [更新记录](CHANGELOG.md) · [安装、验收与发版](docs/releasing.md)
-- [产品定位](docs/01-product-vision.md) · [路线图](docs/04-roadmap.md) · [决策台账](docs/05-open-decisions.md)
-- [架构规范](docs/03-architecture-spec.md) · [原生终端与 CLI 互调](docs/adr/0005-native-terminal-host-and-cli-native-delegation.md) · [Swift 外壳与 Rust 核心](docs/adr/0006-swift-shell-rust-core-and-pty-host.md)
-- [同类产品调研](docs/research/terminal-landscape.md) · [设计评议](docs/research/consults/) · [协作规范](AGENTS.md) · [贡献指南](CONTRIBUTING.md)
-
-## 许可证
+## License
 
 [MIT](LICENSE)
