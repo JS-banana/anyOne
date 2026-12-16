@@ -2,6 +2,8 @@
 
 2026-12-15，macOS Apple Silicon。对照 One 0.2.0（构建 8）和 anyOne 0.1.10（构建 109）。本文记录观察和判断。实现约束见 [03 §3.1、§8](../03-architecture-spec.md)，开发顺序见 [04](../04-roadmap.md)。
 
+从普通 Shell、分屏和多 Agent 共同设计整窗时，先看[终端工作区设计参考](terminal-workspace-design.md)。下文保留侧栏取舍与测量证据。
+
 ## 从一次切换看侧栏
 
 用户正在看一段终端输出。另一个项目的 Agent 等待确认，还有两个任务在跑。此时最有用的三个信息是当前会话、等待原因、其他任务是否还在继续。只显示一个最紧急的数字，会把其余活动藏起来。为此展开所有项目，又容易丢失刚才阅读的位置。
@@ -35,5 +37,5 @@ anyOne 已有三种独立反馈。底色表示选中，运行时青色亮段沿�
 ## 后续验证
 
 - 通过现有 `--snapshot-ui` 检查 `sidebar-narrow`、`sidebar-standard`、`sidebar-wide`、`sidebar-bridge-*`、`activity-toolbar`、`activity` 和 `isolated`。前台分别验证输入法组字、滚动、同名会话、活动消失、连续按键、遮挡和低电量。静态图不能证明焦点、帧率或能耗。
-- 文件详情进入下一阶段前，先确认 Git 摘要范围。[采集](../../crates/anyone-core/src/state/git_changes.rs)使用项目根目录，[顶栏](../../apps/macos/Sources/AnyOneApp/WorkspaceTitleBarContent.swift)的分支取自项目，而访达路径优先取会话工作目录。多 worktree 时需明确区分，避免把目录名或项目根分支当成当前工作树的实际分支。
+- #109 已区分项目根与会话启动目录。[Git 摘要](../../crates/anyone-core/src/state/git_changes.rs)仍取项目根。启动目录与项目根不同时，[顶栏](../../apps/macos/Sources/AnyOneApp/WorkspaceTitleBarContent.swift)用目录短名替换分支。多工作树试用时，检查同名目录能否区分，不把目录名当作分支名。
 - 统计趋势和多终端预览按[路线图](../04-roadmap.md)单独评估。预览不应唤醒休眠会话。四小时内存增长仍按原口径独立跟踪。远程控制和代答审批不在本次范围。
