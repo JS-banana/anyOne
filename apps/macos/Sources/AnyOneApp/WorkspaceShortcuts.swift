@@ -4,7 +4,7 @@ struct WorkspaceShortcut {
   enum Action: Equatable {
     case newSession, newTerminal, choosePreset
     case fontSize(TerminalFont.Change)
-    case activity, returnFromActivity
+    case activity, returnFromActivity, find, bottom
     case select(Int)
     case cycle(Int)
     case close, addProject, sidebar, changes, history, reopenLatest, shortcuts
@@ -42,6 +42,8 @@ struct WorkspaceShortcut {
     Self(action: .fontSize(.larger), title: "放大终端文字", key: "+"),
     Self(action: .fontSize(.smaller), title: "缩小终端文字", key: "-"),
     Self(action: .fontSize(.reset), title: "恢复默认字号", key: "0"),
+    Self(action: .find, title: "查找当前终端…", key: "f"),
+    Self(action: .bottom, title: "回到终端底部", key: "\u{F701}"),
   ]
 
   private static let all = sessionMenu + numbered + projectMenu + viewMenu + [guide]
@@ -228,6 +230,7 @@ extension MainWindow: NSMenuItemValidation {
     guard workspace != nil || WorkspaceShortcut.viewMenu.contains(where: { $0.action == action })
     else { return false }
     switch action {
+    case .find, .bottom: return canFind
     case .fontSize(let change):
       return terminal != nil && terminalFont.applying(change) != terminalFont
     case .newSession: return currentProject != nil && defaultProfile != nil
@@ -251,6 +254,10 @@ extension MainWindow: NSMenuItemValidation {
   func perform(_ action: WorkspaceShortcut.Action) -> Bool {
     guard canPerform(action) else { return false }
     switch action {
+    case .find: openFind()
+    case .bottom:
+      findBar.dismiss(restoreFocus: true)
+      terminal?.scrollToBottom()
     case .newSession:
       if let project = currentProject, let profile = defaultProfile {
         createSession(project: project.id, profile: profile.id)

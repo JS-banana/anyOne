@@ -58,6 +58,8 @@ struct WorkspaceTitleBar: View {
   var openActivity: () -> Void = {}
   var backTitle: String?
   var goBack: () -> Void = {}
+  var searching = false
+  var openFind: () -> Void = {}
   var registerActivity: (NSView) -> Void = { _ in }
   var companionX: CGFloat = 150
   var openNotice: () -> Void = {}
@@ -71,9 +73,11 @@ struct WorkspaceTitleBar: View {
     GeometryReader { geometry in
       let slots = Layout(
         width: geometry.size.width, marked: instance.marker != nil,
-        quotas: !content.pools.isEmpty, metrics: showSystemMetrics, activity: activity != nil)
+        quotas: searching || !content.pools.isEmpty, metrics: showSystemMetrics && !searching,
+        activity: activity != nil)
       let standaloneSpeed =
-        content.pools.isEmpty && slots.pathWidth > 380 && notice == nil ? content.outputSpeed : nil
+        !searching && content.pools.isEmpty && slots.pathWidth > 380 && notice == nil
+        ? content.outputSpeed : nil
       let pathWidth = slots.pathWidth - (standaloneSpeed == nil ? 0 : 100)
       ZStack(alignment: .leading) {
         if let marker = instance.marker {
@@ -139,11 +143,23 @@ struct WorkspaceTitleBar: View {
               .help("返回 \(backTitle)（⌘[）")
             }
             path(name)
+            if content.title != nil && !searching && pathWidth >= 160 {
+              Button(action: openFind) {
+                Image(systemName: "magnifyingglass")
+                  .font(.system(size: 13, weight: .medium))
+                  .foregroundStyle(.secondary)
+                  .frame(width: 26, height: 26)
+                  .contentShape(Rectangle())
+              }
+              .buttonStyle(SidebarRowStyle(radius: 6))
+              .accessibilityLabel("查找当前终端")
+              .help("查找当前终端（⌘F）")
+            }
           }
           .frame(width: pathWidth, alignment: .leading)
           .padding(.leading, slots.leading)
         }
-        if !content.pools.isEmpty {
+        if !searching && !content.pools.isEmpty {
           RemainingQuotaStrip(content: content, open: openQuotas)
             .background(WorkspaceControlAnchor(register: registerQuotas).allowsHitTesting(false))
             .position(x: slots.quotaX, y: geometry.size.height / 2)

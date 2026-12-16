@@ -8,10 +8,12 @@ struct WorkspaceSessionStatus: Equatable {
   let running: Bool
   let needsInput: Bool
   let unreadResult: Bool
+  let ready: Bool
 
   init(_ lifecycle: UInt32, unread: Bool = false) {
     running = lifecycle == AnyoneRunning.rawValue
     unreadResult = unread && lifecycle == AnyoneReady.rawValue
+    ready = !unread && lifecycle == AnyoneReady.rawValue
     needsInput =
       lifecycle == AnyoneWaitingPermission.rawValue
       || lifecycle == AnyoneWaitingQuestion.rawValue || lifecycle == AnyoneWaitingAuth.rawValue

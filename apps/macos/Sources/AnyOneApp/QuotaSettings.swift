@@ -89,8 +89,8 @@ struct QuotaSettings: View {
       Section("指标") {
         Toggle("显示系统 CPU 与内存", isOn: $state.metrics)
         Toggle(isOn: $state.quotas.showsUsage) {
-          SettingCaption("显示 token 与费用", "悬停在顶栏额度上查看本次用量。没有额度时，悬停在路径上查看。")
-        }.accessibilityLabel("显示 token 与费用")
+          Text("显示输出速度、token 与费用")
+        }.help("悬停在顶栏额度或路径上查看本次用量。")
       }.toggleStyle(.switch)
     }
     .font(.system(size: 14))

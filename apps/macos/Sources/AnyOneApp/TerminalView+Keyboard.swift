@@ -53,6 +53,7 @@ extension TerminalView {
 
   override func becomeFirstResponder() -> Bool {
     guard super.becomeFirstResponder() else { return false }
+    findBar?.dismiss(restoreFocus: false)
     updateInputFocus(firstResponder: true)
     onBecomeFirstResponder?()
     return true

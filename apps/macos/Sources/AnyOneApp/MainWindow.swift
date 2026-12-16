@@ -73,6 +73,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var savesSidebar = false
   var visibleSessionIDs: [UUID] { sidebarState.content.visibleSessions }
   private let titleBar = NSHostingView(rootView: WorkspaceTitleBar())
+  let findBar = TerminalFindBar()
   private let systemMetricsView = WorkspaceSystemMetricsView()
   var titleContent: WorkspaceTitleBarContent { titleBar.rootView.content }
   var displayedSystemMetrics: WorkspaceSnapshot.SystemMetrics { systemMetricsView.metrics }
@@ -112,6 +113,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     titleBar.rootView.openNotice = { [weak self] in self?.openNotice() }
     titleBar.rootView.openActivity = { [weak self] in self?.toggleActivity() }
     titleBar.rootView.goBack = { [weak self] in self?.returnFromActivity() }
+    titleBar.rootView.openFind = { [weak self] in self?.openFind() }
+    findBar.onDismiss = { [weak self] in self?.titleBar.rootView.searching = false }
     titleBar.rootView.registerActivity = { [weak self] in self?.activityAnchor = $0 }
     titleBar.rootView.openPath = { [weak self] in self?.showPathMenu() }
     titleBar.rootView.registerPath = { [weak self] in self?.pathAnchor = $0 }
@@ -183,10 +186,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     systemMetricsView.translatesAutoresizingMaskIntoConstraints = false
     toggle.translatesAutoresizingMaskIntoConstraints = false
     historyButton.translatesAutoresizingMaskIntoConstraints = false
+    findBar.translatesAutoresizingMaskIntoConstraints = false
     topBar.addSubview(titleBar)
     topBar.addSubview(systemMetricsView)
     topBar.addSubview(toggle)
     topBar.addSubview(historyButton)
+    topBar.addSubview(findBar)
     content.addChild(split)
     root.addSubview(topBar)
     root.addSubview(split.view)
@@ -215,6 +220,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
       historyButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
       historyButton.widthAnchor.constraint(equalToConstant: WorkspaceHistoryPopover.buttonWidth),
       historyButton.heightAnchor.constraint(equalToConstant: 26),
+      findBar.trailingAnchor.constraint(equalTo: historyButton.leadingAnchor, constant: -12),
+      findBar.widthAnchor.constraint(equalToConstant: WorkspaceToolbarLayout.quotaWidth),
+      findBar.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+      findBar.heightAnchor.constraint(equalToConstant: 28),
       split.view.topAnchor.constraint(equalTo: topBar.bottomAnchor),
       split.view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
       split.view.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -304,6 +313,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       }
       if let history = self?.historyPopover { return history.handle(event) }
       if let changes = self?.changesPopover { return changes.state.handle(event) }
+      if self?.findBar.handle(event) == true { return true }
       return self?.handleEndReturn(event) == true
     }
     sidebarState.onSubcallTick = { [weak self] now in self?.subcallDrawer?.refreshTime(now) }
@@ -346,6 +356,26 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   var workingDirectory: String? { titleContent.directory }
+
+  var canFind: Bool {
+    guard let terminal else { return false }
+    return !terminal.isHidden && terminal.hasUsableWorkspaceBinding && !terminal.hasMarkedText()
+      && !terminal.confirmingPaste && !findBar.composing && window.attachedSheet == nil
+  }
+
+  func openFind() {
+    guard canFind, let terminal else { return }
+    activityPopover?.close()
+    historyPopover?.close()
+    changesPopover?.close()
+    quotaPopover?.close()
+    shortcutGuide?.close()
+    companionPopover?.close()
+    dismissCompanionNotice()
+    closeSubcallDrawer(restoreFocus: false)
+    titleBar.rootView.searching = true
+    findBar.show(for: terminal)
+  }
 
   func setAutoArchive(_ enabled: Bool) {
     guard autoArchive != enabled else { return }
@@ -565,7 +595,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func showSnapshot(
     _ snapshot: WorkspaceSnapshot, selected: UUID?, collapsed: Set<Int64>, now: Date,
-    expandedSubcalls: Set<UUID> = [], preview: NSView?
+    expandedSubcalls: Set<UUID> = [], preview: NSView?,
+    find: (text: String, index: Int, total: Int)? = nil
   ) {
     setSidebarPreferences(SidebarPreferences(collapsed: collapsed), persist: false)
     sidebarState.canManage = true
@@ -576,6 +607,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     selection = selected
     updateWorkspace(snapshot)
     if let preview { terminalPane.install(preview) }
+    if let find {
+      titleBar.rootView.searching = true
+      findBar.isHidden = false
+      findBar.field.stringValue = find.text
+      findBar.count.stringValue = "\(find.index)/\(find.total)"
+    }
   }
 
   func showSnapshotLog(for call: WorkspaceSnapshot.Subcall, text: String, stopped: Bool = false) {
@@ -644,7 +681,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     terminalFont = value
     terminal.setFontSize(value)
     window.handleShortcut = { [weak self] action in
-      guard case .fontSize = action else { return false }
+      guard WorkspaceShortcut.viewMenu.contains(where: { $0.action == action }) else {
+        return false
+      }
       return self?.perform(action) == true
     }
   }
@@ -813,7 +852,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func revealNotification(_ target: WorkspaceNotificationTarget) {
-    guard terminal?.hasMarkedText() != true, let snapshot = snapshotValue,
+    guard terminal?.hasMarkedText() != true, !findBar.composing, let snapshot = snapshotValue,
       let session = snapshot.sessions.first(where: { $0.id == target.session }),
       WorkspacePresentation.canVisitActivity(session)
     else { return }
@@ -834,6 +873,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
         $0.id == requested.id
       })
     else { return }
+    guard !findBar.composing else { return }
+    findBar.dismiss(restoreFocus: false)
     if subcallDrawer?.call.id == call.id {
       if focus { subcallDrawer?.focus() }
       return
@@ -943,7 +984,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func returnFromActivity() {
-    guard let session = returnSession, terminal?.hasMarkedText() != true,
+    guard let session = returnSession, terminal?.hasMarkedText() != true, !findBar.composing,
       terminal?.hasPendingInput != true, window.attachedSheet == nil
     else { return }
     revealProject(session.projectID)
@@ -953,7 +994,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func selectSession(
     _ id: UUID, userInitiated: Bool = true, confirmRecovery: Bool = false, viaActivity: Bool = false
   ) {
-    guard let session = snapshotValue?.sessions.first(where: { $0.id == id }) else { return }
+    guard !findBar.composing,
+      let session = snapshotValue?.sessions.first(where: { $0.id == id })
+    else { return }
+    findBar.dismiss(restoreFocus: false)
     let previousProject = selectedSession?.projectID
     if userInitiated { advanceSelectionRevision() }
     if selection != id {
@@ -1018,6 +1062,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let calls = session.flatMap { snapshotValue?.subcallsBySession[$0.id] } ?? []
     let end = session.flatMap { AgentEnd($0, calls: calls) }
     let hideTerminal = session == nil || end?.showsPage == true
+    if hideTerminal { findBar.dismiss(restoreFocus: false) }
     if let terminal, terminal.isHidden != hideTerminal {
       if hideTerminal, window.firstResponder === terminal { window.makeFirstResponder(window) }
       terminal.isHidden = hideTerminal
@@ -1100,7 +1145,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func visitBridge(_ point: BridgePoint) {
     let arch = SidebarArch(width: sidebarHost.view.bounds.width)
-    guard showsCompanion, terminal?.hasMarkedText() != true,
+    guard showsCompanion, terminal?.hasMarkedText() != true, !findBar.composing,
       BridgePoint.group(sidebarState.content.bridge, capacity: arch.capacity).contains(point),
       let target = point.target(after: selection),
       let session = snapshotValue?.sessions.first(where: { $0.id == target }),
@@ -1185,7 +1230,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       && sidebarTarget == nil && !window.inLiveResize && window.attachedSheet == nil
       && snapshotValue?.appActive == true && launchPopover == nil && historyPopover == nil
       && changesPopover == nil && quotaPopover == nil && shortcutGuide == nil
-      && companionPopover == nil && terminal?.hasMarkedText() != true
+      && companionPopover == nil && terminal?.hasMarkedText() != true && findBar.isHidden
       && terminal?.hasPendingInput != true && terminal?.confirmingPaste != true
   }
 
@@ -1375,7 +1420,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   var nextActivity: UUID? {
-    terminal?.hasMarkedText() == true ? nil : sidebarState.content.activity.next
+    terminal?.hasMarkedText() == true || findBar.composing
+      ? nil : sidebarState.content.activity.next
   }
 
   private func updateActivity() {
@@ -1428,7 +1474,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func visitActivity(_ target: UUID) {
     let activity = sidebarState.content.activity
-    guard terminal?.hasMarkedText() != true, window.attachedSheet == nil,
+    guard terminal?.hasMarkedText() != true, !findBar.composing, window.attachedSheet == nil,
       activity.contains(target),
       let session = snapshotValue?.sessions.first(where: { $0.id == target }),
       WorkspacePresentation.canVisitActivity(session)
@@ -1521,6 +1567,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func windowDidDeminiaturize(_ notification: Notification) { updateWindowVisibility() }
 
   func windowWillClose(_ notification: Notification) {
+    findBar.dismiss(restoreFocus: false)
     activityPopover?.close()
     dismissCompanionNotice()
     stopBridgeMotion()
@@ -1591,7 +1638,7 @@ extension MainWindow {
   func restoreTerminalFocusIfNeeded() {
     // A transient panel has its own responder. Keep the underlying reader
     // and selection intact until the user explicitly returns to the terminal.
-    guard subcallDrawer == nil, let terminal, window.firstResponder !== terminal,
+    guard subcallDrawer == nil, findBar.isHidden, let terminal, window.firstResponder !== terminal,
       !terminal.isHidden, !terminal.failed
     else { return }
     window.makeFirstResponder(terminal)

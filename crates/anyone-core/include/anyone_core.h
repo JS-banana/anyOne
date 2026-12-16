@@ -53,6 +53,14 @@
 
 #define ANYONE_MOD_LEFT_OPTION (1 << 9)
 
+#define ANYONE_FIND_FIRST 0
+
+#define ANYONE_FIND_OLDER 1
+
+#define ANYONE_FIND_NEWER 2
+
+#define ANYONE_FIND_REFRESH 3
+
 #define ANYONE_CELL_BOLD (1 << 0)
 
 #define ANYONE_CELL_ITALIC (1 << 1)
@@ -1142,6 +1150,15 @@ typedef struct {
 typedef struct {
   AnyoneStatus status;
   /**
+   * One-based index from newest to oldest. Zero means no selected match.
+   */
+  size_t index;
+  size_t total;
+} AnyoneFindResult;
+
+typedef struct {
+  AnyoneStatus status;
+  /**
    * UTF-8 owned by Rust. Release this result with anyone_screen_text_free.
    */
   AnyoneText text;
@@ -1990,6 +2007,29 @@ AnyoneStatus anyone_session_set_visible(const AnyoneRuntime *rt, uint64_t id, bo
  * Pass a live runtime or NULL.
  */
 AnyoneStatus anyone_session_close(const AnyoneRuntime *rt, uint64_t id);
+
+/**
+ * Clear the selection and scroll to the live edge without writing to the PTY.
+ * Call off the main thread, in order with other input, then request a frame.
+ *
+ * # Safety
+ * Pass a live runtime or NULL.
+ */
+AnyoneStatus anyone_session_scroll_to_bottom(const AnyoneRuntime *rt, uint64_t id);
+
+/**
+ * Search the active screen and its retained history. FIRST restarts,
+ * OLDER/NEWER wrap, REFRESH updates counts without selecting or scrolling.
+ * Empty text releases search state and leaves the current selection intact.
+ * Serialize searches per session off the main thread, in input order.
+ *
+ * # Safety
+ * Pass a live runtime or NULL and at most 4096 readable UTF-8 bytes for the call.
+ */
+AnyoneFindResult anyone_session_find(const AnyoneRuntime *rt,
+                                     uint64_t id,
+                                     AnyoneText text,
+                                     uint32_t action);
 
 /**
  * Copies visible screen text under the session lock; no terminal I/O.

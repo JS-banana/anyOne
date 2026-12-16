@@ -72,6 +72,7 @@ final class TerminalView: NSView {
   var queuedMousePresses: [UInt32: QueuedMousePress] = [:]
   var inputFocused = false
   var inputSession: TerminalInputSession?
+  weak var findBar: TerminalFindBar?
   private var retainedAgentOutput = false
   var acceptsWrites: Bool {
     !retainedAgentOutput && !disconnected && !stopped && !failed
@@ -313,7 +314,10 @@ final class TerminalView: NSView {
     worker.start(
       launch, size: size, visible: visible, style: terminalStyle ?? TerminalStyle(),
       events: TerminalEvents(
-        dirty: { [weak self] in self?.wake() },
+        dirty: { [weak self] in
+          self?.findBar?.outputChanged()
+          self?.wake()
+        },
         mouseMode: { [weak self] _, mode in
           guard let self, !self.stopped, !self.failed, !self.disconnected else { return }
           self.setMouseMode(mode)
@@ -505,7 +509,9 @@ final class TerminalView: NSView {
   private func receiveWorkspaceIO(_ event: WorkspaceIO.Event) {
     guard !stopped, !failed else { return }
     switch event {
-    case .dirty: wake()
+    case .dirty:
+      findBar?.outputChanged()
+      wake()
     case .mouseMode(let id, let mode):
       if id == boundCoreID && !disconnected { setMouseMode(mode) }
     case .notice(let id, let notice):
@@ -521,6 +527,20 @@ final class TerminalView: NSView {
     timer?.invalidate()
     timer = nil
     if ready, visible, !rendering { link?.isPaused = false }
+  }
+
+  func scrollToBottom() {
+    guard let input = inputSession else { return }
+    enqueueInput { [weak self] in
+      guard let runtime = input.runtime else { return }
+      withExtendedLifetime(runtime) {
+        _ = anyone_session_scroll_to_bottom(runtime.raw, input.id)
+      }
+      DispatchQueue.main.async {
+        guard let self, self.inputSession?.id == input.id else { return }
+        self.wake(force: true)
+      }
+    }
   }
 
   private static let blinkHalfPeriod: CFTimeInterval = 0.5
@@ -761,6 +781,7 @@ final class TerminalView: NSView {
   }
 
   private func stopInput() {
+    findBar?.dismiss(restoreFocus: false)
     inputSession = nil
     sendInput = { _ in }
     resetInputState()

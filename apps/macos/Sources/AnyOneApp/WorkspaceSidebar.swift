@@ -556,16 +556,18 @@ struct WorkspaceSidebar: View {
               .fixedSize()
           }
           HStack(spacing: 5) {
-            statusDot(row.status)
-            Text(row.status.unreadResult ? "未读" : row.status.text)
-              .help(row.status.text)
-              .foregroundStyle(
-                row.status.running
-                  ? Theme.highlight.color
-                  : row.status.needsInput || row.status.unreadResult
-                    ? row.status.tone.color : Color.secondary
-              )
-              .fixedSize()
+            if row.agent != "shell" || !row.status.ready || row.directory == nil {
+              statusDot(row.status)
+              Text(row.status.unreadResult ? "未读" : row.status.text)
+                .help(row.status.text)
+                .foregroundStyle(
+                  row.status.running
+                    ? Theme.highlight.color
+                    : row.status.needsInput || row.status.unreadResult
+                      ? row.status.tone.color : Color.secondary
+                )
+                .fixedSize()
+            }
             if let directory = row.directory {
               Image(systemName: "folder")
                 .accessibilityHidden(true)

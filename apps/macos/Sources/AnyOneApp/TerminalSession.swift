@@ -290,6 +290,15 @@ struct TerminalInputSession: Sendable {
     }
   }
 
+  // Ordered on the terminal's input queue. Results contain no screen contents.
+  func find(_ text: String, action: UInt32) -> (index: Int, total: Int)? {
+    guard let runtime else { return nil }
+    defer { withExtendedLifetime(runtime) {} }
+    let result = withTerminalText(text) { anyone_session_find(runtime.raw, id, $0, action) }
+    guard result.status == UInt32(AnyoneOk.rawValue) else { return nil }
+    return (result.index, result.total)
+  }
+
   // The formatter can traverse the full scrollback. Call on the paste queue.
   func selectionSnapshot() -> Result<String?, TerminalCopyError> {
     guard let runtime else { return .success(nil) }

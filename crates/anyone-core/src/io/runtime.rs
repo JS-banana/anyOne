@@ -804,6 +804,38 @@ impl Runtime {
             .at_live_edge_without_selection())
     }
 
+    pub(crate) fn scroll_to_bottom(&self, id: u64) -> Result<(), Error> {
+        self.after_selection_commands(id)?
+            .lock()
+            .unwrap()
+            .reset_input_view();
+        Ok(())
+    }
+
+    pub(crate) fn find(&self, id: u64, needle: &str, action: u32) -> Result<(usize, usize), Error> {
+        let screen = self.after_selection_commands(id)?;
+        screen
+            .lock()
+            .unwrap()
+            .start_find(needle, action == crate::ffi::ANYONE_FIND_FIRST)
+            .map_err(|()| Error::System)?;
+        if needle.is_empty() {
+            return Ok((0, 0));
+        }
+        loop {
+            // No inbox lock and no IO-thread search. Allow input, output and
+            // rendering to use the terminal between bounded engine steps.
+            let step = screen
+                .lock()
+                .unwrap()
+                .find_step(action)
+                .map_err(|()| Error::System)?;
+            if let Some(result) = step {
+                return Ok(result);
+            }
+        }
+    }
+
     pub fn selection_text(&self, id: u64) -> Result<String, Error> {
         self.after_selection_commands(id)?
             .lock()
