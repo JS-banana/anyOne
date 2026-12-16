@@ -125,7 +125,8 @@ struct WorkspaceChangesTests {
     #expect(opened == ["other.swift"])
   }
 
-  @Test func closingChangesKeepsTheWholeKeyPressOutOfTheTerminal() throws {
+  @Test(arguments: [false, true])
+  func closingDirectoryPanelsKeepsTheWholeKeyPressOutOfTheTerminal(picker: Bool) throws {
     _ = NSApplication.shared
     let owner = WorkspaceWindow(
       contentRect: .init(x: 0, y: 0, width: 720, height: 440),
@@ -138,13 +139,26 @@ struct WorkspaceChangesTests {
     var received: [TerminalInputEvent] = []
     terminal.sendInput = { received.append($0) }
     for code: UInt16 in [53, 36, 76] {
-      let panel = WorkspaceChangesPopover(
-        project: .init(id: 1, name: "demo", root: "/repo"), owner: owner)
-      let changed = file("changed.swift", AnyoneGitModified.rawValue)
-      panel.receive(.init(files: [changed], total: 1), finished: true)
-      panel.state.onClose = { [weak owner] in owner?.handlePopoverKey = nil }
-      panel.state.onOpen = { [weak owner] _ in owner?.handlePopoverKey = nil }
-      owner.handlePopoverKey = panel.state.handle
+      if picker {
+        let state = LaunchPickerState(
+          profiles: [], preferred: nil, directory: "/repo", fromSubcall: false)
+        let panel = LaunchPopover(state, owner: owner)
+        owner.handlePopoverKey = { [weak owner] event in
+          defer { owner?.handlePopoverKey = nil }
+          if code == 53 { return panel.handle(event) }
+          // Simulate SwiftUI submitting the focused preset on Return.
+          panel.close(trigger: event)
+          return true
+        }
+      } else {
+        let panel = WorkspaceChangesPopover(
+          project: .init(id: 1, name: "demo", root: "/repo"), owner: owner)
+        let changed = file("changed.swift", AnyoneGitModified.rawValue)
+        panel.receive(.init(files: [changed], total: 1), finished: true)
+        panel.state.onClose = { [weak owner] in owner?.handlePopoverKey = nil }
+        panel.state.onOpen = { [weak owner] _ in owner?.handlePopoverKey = nil }
+        owner.handlePopoverKey = panel.state.handle
+      }
       func send(_ type: NSEvent.EventType, repeatKey: Bool = false) throws {
         let text = code == 53 ? "\u{1b}" : "\r"
         let event = try #require(

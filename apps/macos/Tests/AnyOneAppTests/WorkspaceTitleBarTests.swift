@@ -417,6 +417,20 @@ struct WorkspaceTitleBarTests {
     let acceptedNew = checks.accept(reopened)
     #expect(acceptedNew)
     #expect(checks.rootAliases == [source.id])
+
+    // Continue can replace an exited run without an intervening empty snapshot.
+    var exited = source
+    exited.finishedRunUS = 123
+    let finished = checks.update(snapshot([exited]))
+    let acceptedFinished = checks.accept(finished)
+    #expect(acceptedFinished)
+    let continued = checks.update(snapshot([source]))
+    #expect(continued.count == 1)
+    #expect(checks.rootAliases.isEmpty)
+    let stale = checks.accept(finished)
+    #expect(!stale)
+    let acceptedContinued = checks.accept(continued)
+    #expect(acceptedContinued)
     _ = checks.update(snapshot([]))
     #expect(checks.rootAliases.isEmpty)
   }

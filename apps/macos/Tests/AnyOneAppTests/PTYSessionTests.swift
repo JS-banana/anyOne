@@ -1003,7 +1003,9 @@ extension PTYSessionTests {
       view.noteInteraction(submitted: true)
       view.whenSafeToPresent { offers.append("composing") }
       #expect(view.hasMarkedText())
+      #expect(!controller.canOpenDirectoryPanel)
       view.unmarkText()
+      #expect(controller.canOpenDirectoryPanel)
       view.whenSafeToPresent { offers.append("idle") }
       try await until { offers.contains("idle") }
       #expect(offers == ["idle"])
@@ -1380,6 +1382,10 @@ extension PTYSessionTests {
         "拼", selectedRange: NSRange(location: 1, length: 0),
         replacementRange: NSRange(location: NSNotFound, length: 0))
       try #require(bar.composing)
+      #expect(!main.canOpenDirectoryPanel)
+      #expect(main.pathMenu()?.item(withTitle: "在此目录新建会话…")?.isEnabled == false)
+      main.openChanges(project.id)
+      #expect(bar.composing)
       main.jumpToActivity()
       #expect(main.selection == first)
       window.sendEvent(try key(36, "\r"))

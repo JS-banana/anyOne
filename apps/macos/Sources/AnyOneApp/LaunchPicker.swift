@@ -265,10 +265,12 @@ struct LaunchPicker: View {
 final class LaunchPopover: NSObject, NSPopoverDelegate {
   let state: LaunchPickerState
   private let popover = NSPopover()
+  private weak var owner: WorkspaceWindow?
   var onDismiss: () -> Void = {}
 
-  init(_ state: LaunchPickerState) {
+  init(_ state: LaunchPickerState, owner: WorkspaceWindow) {
     self.state = state
+    self.owner = owner
     super.init()
     state.onCancel = { [weak self] in self?.close() }
     popover.contentViewController = NSHostingController(rootView: LaunchPicker(state: state))
@@ -289,11 +291,18 @@ final class LaunchPopover: NSObject, NSPopoverDelegate {
       (popover.contentViewController?.view.window?.firstResponder as? NSTextView)?.hasMarkedText()
         != true
     else { return false }
-    close()
+    close(trigger: event)
     return true
   }
 
-  func close() { popover.close() }
+  func close(trigger event: NSEvent? = NSApp.currentEvent) {
+    // SwiftUI handles Return in the focused preset or model field. Claim the
+    // rest of the gesture only when it actually dismisses the picker.
+    if let event, event.type == .keyDown, [36, 76, 53].contains(event.keyCode) {
+      owner?.holdPopoverKey(event.keyCode)
+    }
+    popover.close()
+  }
 
   func popoverDidShow(_ notification: Notification) { state.presented = true }
   func popoverDidClose(_ notification: Notification) { onDismiss() }

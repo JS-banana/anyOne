@@ -263,7 +263,7 @@ extension MainWindow: NSMenuItemValidation {
     case .cycle: return !visibleSessionIDs.isEmpty
     case .close:
       return selectedSession.flatMap { closeAction(for: $0) } != nil
-    case .changes: return selectedGitProject != nil
+    case .changes: return canOpenDirectoryPanel && selectedGitProject != nil
     case .reopenLatest: return canReopenLatest
     case .history: return true
     case .addProject, .sidebar, .shortcuts: return true

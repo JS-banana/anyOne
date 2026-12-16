@@ -123,11 +123,13 @@ struct WorkspaceDirectory: Equatable, Sendable {
   }
 }
 
-// Reopening from history can reuse both UUID and path after a symlink
-// changed. Only the check issued for the current row may confirm an alias.
+// Continuing a conversation can replace the run without removing the row.
+// Only a check for this binding and run may confirm a root alias.
 struct WorkspaceDirectoryChecks {
   struct Request: Sendable {
     let directory: WorkspaceDirectory
+    let coreID: UInt64?
+    let finishedRunUS: Int64
     let token = UUID()
   }
 
@@ -143,10 +145,13 @@ struct WorkspaceDirectoryChecks {
         let directory = WorkspaceDirectory(project: project, session: session),
         !directory.isRoot
       else { continue }
-      if let previous = current[session.id], previous.directory == directory {
+      if let previous = current[session.id], previous.directory == directory,
+        previous.coreID == session.coreID, previous.finishedRunUS == session.finishedRunUS
+      {
         checks[session.id] = previous
       } else {
-        let request = Request(directory: directory)
+        let request = Request(
+          directory: directory, coreID: session.coreID, finishedRunUS: session.finishedRunUS)
         checks[session.id] = request
         pending[session.id] = request
         rootAliases.remove(session.id)

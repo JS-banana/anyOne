@@ -432,6 +432,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private enum PathAction { case reveal, copy, launch, changes }
 
+  var canOpenDirectoryPanel: Bool {
+    !findBar.composing && terminal?.hasMarkedText() != true && window.attachedSheet == nil
+  }
+
   func pathMenu() -> NSMenu? {
     guard let directory = titleContent.directory else { return nil }
     let menu = NSMenu()
@@ -442,6 +446,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
       item.target = self
       item.representedObject = (directory, action)
+      if action == .launch || action == .changes { item.isEnabled = canOpenDirectoryPanel }
       item.toolTip = WorkspaceDirectory.display(
         action == .changes ? directory.root : directory.path)
     }
@@ -470,7 +475,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       copyWorkspacePath(path)
       return
     case .launch:
-      guard !findBar.composing, terminal?.hasMarkedText() != true else { return }
+      guard canOpenDirectoryPanel else { return }
       showProfiles(for: directory.projectID, cwd: path)
       return
     case .changes:
@@ -527,7 +532,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     quotaPopover?.close()
     historyPopover?.close()
     changesPopover?.close()
-    let panel = LaunchPopover(picker)
+    let panel = LaunchPopover(picker, owner: window)
     launchPopover = panel
     panel.onDismiss = { [weak self, weak panel] in
       guard let self, self.launchPopover === panel else { return }
@@ -1696,6 +1701,7 @@ extension MainWindow {
   }
 
   func openChanges(_ id: Int64) {
+    guard canOpenDirectoryPanel else { return }
     activityPopover?.close()
     guard let workspace, let container = window.contentView,
       let project = snapshotValue?.projects.first(where: { $0.id == id }),
