@@ -22,7 +22,7 @@
 
 ## Why anyOne
 
-- **Use the CLI’s own interface.** Run agents and login shells in a Metal-accelerated terminal built with Swift, Rust, and `libghostty-vt`. Use CJK input methods and paste images into programs that support them. There’s no WebView or replacement chat interface.
+- **Use the CLI’s own interface.** Run agents and login shells in a Metal-accelerated terminal built with Swift, Rust, and `libghostty-vt`. Use CJK input methods and paste images into programs that support them. If the clipboard contains both text and an image, text takes priority. There’s no WebView or replacement chat interface.
 - **Zero config mutation.** Never writes to `~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`, or files in your repositories. Reusable launch presets—agent, model, thinking level, extra flags, and environment variables—live inside anyOne.
 - **Host, don’t orchestrate.** anyOne tracks session status through terminal signals, process events, and read-only transcripts. It doesn’t read the screen to infer status or answer approval prompts for you. Check each preset’s launch flags before use, especially agy (see below).
 - **One project, multiple worktrees.** Sessions from linked Git worktrees appear under the same project in the sidebar. The branch and change summary refer to the project root. anyOne doesn’t merge branches or modify your working trees.
