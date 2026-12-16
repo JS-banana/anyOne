@@ -36,7 +36,8 @@ impl Telemetry {
             return;
         }
         self.next_sample = sampling.then_some(now);
-        self.sampler.reset_cpu();
+        self.sampler.reset_baselines();
+        self.sample.network = None;
         if !sampling {
             self.cpu_history.clear();
         }

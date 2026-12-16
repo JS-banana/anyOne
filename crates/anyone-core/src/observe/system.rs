@@ -1,6 +1,6 @@
-//! System load from Mach counters, sampled on the state thread.
+//! System load from Mach and interface counters, sampled on the state thread.
 
-use std::{ffi::c_int, mem, ptr, slice};
+use std::{ffi::c_int, mem, ptr, slice, time::Instant};
 
 const CPU_STATES: usize = libc::CPU_STATE_MAX as usize;
 type Ticks = [u32; CPU_STATES];
@@ -17,17 +17,20 @@ pub(crate) struct SystemSample {
     pub cpu_percent: Option<f32>,
     pub mem_used_bytes: u64,
     pub mem_total_bytes: u64,
+    pub network: Option<[u64; 2]>,
 }
 
 #[derive(Default)]
 pub(crate) struct SystemSampler {
     previous_ticks: Vec<Ticks>,
     mem_total_bytes: u64,
+    previous_network: Option<(Instant, Interfaces)>,
 }
 
 impl SystemSampler {
-    pub fn reset_cpu(&mut self) {
+    pub fn reset_baselines(&mut self) {
         self.previous_ticks.clear();
+        self.previous_network = None;
     }
 
     pub fn sample(&mut self) -> SystemSample {
@@ -42,7 +45,7 @@ impl SystemSampler {
             percent
         });
         if ticks.is_none() {
-            self.reset_cpu();
+            self.previous_ticks.clear();
         }
         let mem_used_bytes = memory_used(host).unwrap_or(0);
         // SAFETY: release the host send right acquired above.
@@ -50,12 +53,126 @@ impl SystemSampler {
         if self.mem_total_bytes == 0 {
             self.mem_total_bytes = memory_total().unwrap_or(0);
         }
+        let current = interface_counters().map(|links| (Instant::now(), links));
+        let network = self
+            .previous_network
+            .as_ref()
+            .zip(current.as_ref())
+            .and_then(|((then, old), (now, new))| {
+                network_rate(old, new, now.duration_since(*then).as_secs_f64())
+            });
+        self.previous_network = current;
         SystemSample {
             cpu_percent: ticks.flatten(),
             mem_used_bytes,
             mem_total_bytes: self.mem_total_bytes,
+            network,
         }
     }
+}
+
+// Interface index, received and sent bytes. Count enN links once, not their
+// loopback, bridge, VPN or peer-to-peer overlays. Never retain addresses.
+type Interfaces = Vec<(u16, u64, u64)>;
+
+fn interface_counters() -> Option<Interfaces> {
+    let mut mib = [
+        libc::CTL_NET,
+        libc::PF_ROUTE,
+        0,
+        libc::AF_LINK,
+        libc::NET_RT_IFLIST2,
+        0,
+    ];
+    let mut len = 0usize;
+    // SAFETY: query the size, then give sysctl a buffer of exactly that size.
+    // An interface appearing between calls may invalidate this sample.
+    let bytes = unsafe {
+        if libc::sysctl(
+            mib.as_mut_ptr(),
+            6,
+            ptr::null_mut(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        ) != 0
+            || len == 0
+            || len > 16 * 1024 * 1024
+        {
+            return None;
+        }
+        let mut buffer = vec![0u8; len];
+        if libc::sysctl(
+            mib.as_mut_ptr(),
+            6,
+            buffer.as_mut_ptr().cast(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        ) != 0
+        {
+            return None;
+        }
+        buffer
+    };
+    parse_interfaces(bytes.get(..len)?)
+}
+
+fn parse_interfaces(mut messages: &[u8]) -> Option<Interfaces> {
+    let mut links = Vec::new();
+    while !messages.is_empty() {
+        let size = usize::from(u16::from_ne_bytes(messages.get(..2)?.try_into().ok()?));
+        if size < 4 {
+            return None;
+        }
+        let (msg, rest) = messages.split_at_checked(size)?;
+        messages = rest;
+        if c_int::from(msg[2]) != libc::RTM_VERSION || c_int::from(msg[3]) != libc::RTM_IFINFO2 {
+            continue;
+        }
+        let (header, addr) = msg.split_at_checked(size_of::<libc::if_msghdr2>())?;
+        // SAFETY: Darwin net/if.h defines the header using only integer fields.
+        // Its full size was checked above and the message need not be aligned.
+        let info = unsafe { header.as_ptr().cast::<libc::if_msghdr2>().read_unaligned() };
+        // RTA_IFP alone puts the interface sockaddr immediately after if_msghdr2.
+        if info.ifm_flags & libc::IFF_UP == 0 || info.ifm_addrs != 0x10 {
+            continue;
+        }
+        let n = usize::from(*addr.get(mem::offset_of!(libc::sockaddr_dl, sdl_nlen))?);
+        let name = addr
+            .get(mem::offset_of!(libc::sockaddr_dl, sdl_data)..)?
+            .get(..n)?;
+        if name
+            .strip_prefix(b"en")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.iter().all(u8::is_ascii_digit))
+        {
+            links.push((
+                info.ifm_index,
+                info.ifm_data.ifi_ibytes,
+                info.ifm_data.ifi_obytes,
+            ));
+        }
+    }
+    Some(links)
+}
+
+fn network_rate(
+    old: &[(u16, u64, u64)],
+    new: &[(u16, u64, u64)],
+    seconds: f64,
+) -> Option<[u64; 2]> {
+    if old.is_empty() || old.len() != new.len() || seconds <= 0.0 || seconds > 10.0 {
+        return None;
+    }
+    let (mut down, mut up) = (0_u64, 0_u64);
+    for (&(previous, rx, tx), &(current, received, sent)) in old.iter().zip(new) {
+        if previous != current {
+            return None;
+        }
+        down = down.checked_add(received.checked_sub(rx)?)?;
+        up = up.checked_add(sent.checked_sub(tx)?)?;
+    }
+    Some([down, up].map(|bytes| (bytes as f64 / seconds).round() as u64))
 }
 
 fn processor_ticks<T>(

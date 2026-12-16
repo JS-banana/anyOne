@@ -106,13 +106,23 @@ struct WorkspaceTitleBarContent: Equatable {
   let display: QuotaPreferences
   let project: String?
   let branch: String?
+  let folder: String?
   let title: String?
   let directory: String?
   let pools: [Pool]
   let model: String?
   let usage: WorkspaceSnapshot.SessionUsage?
 
-  var path: String { [project, branch, title].compactMap { $0 }.joined(separator: " › ") }
+  var path: String {
+    [project, folder ?? branch, title].compactMap { $0 }.joined(separator: " › ")
+  }
+  var outputSpeed: String? {
+    guard let speed = usage?.outputTokensPerSecond, speed.isFinite, speed > 0 else { return nil }
+    return Self.speed(speed) + " t/s"
+  }
+  var speedHelp: String {
+    "本会话近期输出速度，含首个 token 等待。统计最近最多 5 次输出不少于 200 token 的响应。"
+  }
   var nextExpiration: Date? { pools.flatMap(\.limits).compactMap(\.expiresAt).min() }
 
   init(
@@ -122,11 +132,16 @@ struct WorkspaceTitleBarContent: Equatable {
   ) {
     self.display = display
     self.project = project?.name
-    if let git = project?.git, git.state == AnyoneGitReady.rawValue,
+    if let project, let session, session.cwd != project.root {
+      folder = session.directoryLabel(root: project.root)
+      branch = nil
+    } else if let git = project?.git, git.state == AnyoneGitReady.rawValue,
       let name = git.branch, !name.isEmpty
     {
+      folder = nil
       branch = git.changedFiles > 0 ? "\(name)*" : name
     } else {
+      folder = nil
       branch = nil
     }
     title = session.map(WorkspacePresentation.title)

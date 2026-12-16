@@ -409,6 +409,8 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         has_archived_sessions: snapshot.has_archived_sessions,
         history_revision: snapshot.history_revision,
         companion: snapshot.companion.into(),
+        system_network: snapshot.system_network.unwrap_or_default(),
+        system_network_valid: snapshot.system_network.is_some(),
     });
 }
 

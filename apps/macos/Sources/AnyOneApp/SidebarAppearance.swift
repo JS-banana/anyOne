@@ -2,7 +2,7 @@ import SwiftUI
 
 enum SidebarAppearance {
   static let row = RoundedRectangle(cornerRadius: 8, style: .continuous)
-  static let sessionHeight: CGFloat = 56
+  static let sessionHeight: CGFloat = 58
   static let projectHeader: CGFloat = 38
   static let sessionInset: CGFloat = 5
   static let trunkStart: CGFloat = projectHeader / 2 + 13

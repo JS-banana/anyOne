@@ -307,7 +307,7 @@ impl Terminal {
         }
     }
 
-    fn update_selection(&mut self, selection: Option<Selection>) -> bool {
+    pub(super) fn update_selection(&mut self, selection: Option<Selection>) -> bool {
         if self.selection_screens == 0 && selection.is_none() {
             return false;
         }

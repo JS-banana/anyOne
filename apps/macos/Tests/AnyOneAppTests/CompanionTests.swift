@@ -148,6 +148,44 @@ struct CompanionTests {
     #expect(main.selection == a && main.selectionRevision == revision)
   }
 
+  @Test func activityReturnKeepsTheOriginalAttachmentAcrossMultipleVisits() {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 900, height: 560), instance: .isolated(51))
+    defer { main.window.close() }
+    let log = row(a, AnyoneReady.rawValue, agent: "shell")
+    let first = row(b, AnyoneWaitingPermission.rawValue, core: 20)
+    let second = row(UUID(), AnyoneWaitingQuestion.rawValue, core: 30)
+    let source = snapshot([log, first, second], focused: a)
+    main.showSnapshot(source, selected: a, collapsed: [], now: Date(), preview: nil)
+    main.jumpToActivity()
+    #expect(main.selection == b && main.returnSession?.id == a)
+    main.jumpToActivity()
+    #expect(main.selection == second.id && main.returnSession?.id == a)
+    main.returnFromActivity()
+    #expect(main.selection == a && main.returnSession == nil)
+    main.revealNotification(.init(session: b, subcall: nil))
+    #expect(main.returnSession?.id == a)
+    main.selectSession(second.id)
+    #expect(main.returnSession == nil)
+
+    for unavailable in [
+      row(a, AnyoneDormant.rawValue, core: nil), row(a, AnyoneReady.rawValue, core: 40),
+      row(a, AnyoneReady.rawValue, displaced: true),
+    ] {
+      main.showSnapshot(source, selected: a, collapsed: [], now: Date(), preview: nil)
+      main.jumpToActivity()
+      main.updateWorkspace(snapshot([unavailable, first, second]))
+      #expect(main.returnSession == nil)
+      if !WorkspacePresentation.canVisitActivity(unavailable) {
+        main.revealNotification(.init(session: a, subcall: nil))
+        #expect(main.selection == b)
+      }
+      main.updateWorkspace(source)
+      main.returnFromActivity()
+      #expect(main.selection == b && main.returnSession == nil)
+    }
+  }
+
   @Test func activityPanelKeepsTheKeyboardTargetByIdentityWithoutSelectingOnPreview() throws {
     _ = NSApplication.shared
     var waiting = row(a, AnyoneWaitingPermission.rawValue)

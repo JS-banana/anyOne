@@ -4,15 +4,14 @@ struct WorkspaceWelcome: View {
   struct Project: Equatable {
     let id: Int64
     let name: String
-    let hasSessions: Bool
   }
 
   var state = WelcomeState()
   var project: Project?
-  var start: (Int64, WorkspaceShortcut.Action) -> Void = { _, _ in }
+  var start: (Int64?, WorkspaceShortcut.Action) -> Void = { _, _ in }
   var registerPresetButton: (NSView) -> Void = { _ in }
   var canAdd = false
-  var addProject: () -> Void = {}
+  @State private var showsTools = false
 
   var body: some View {
     ViewThatFits(in: .vertical) {
@@ -38,16 +37,11 @@ struct WorkspaceWelcome: View {
           .accessibilityAddTraits(.isHeader)
           .help(project.name)
           .padding(.top, 10)
-        if project.hasSessions {
-          Text("从侧栏选择会话，或在这里新建。")
-            .font(.system(size: 12)).foregroundStyle(.secondary)
-            .padding(.top, 6)
-        }
         VStack(spacing: 6) {
+          launchButton(project.id, .newTerminal, "新建终端", "terminal", "⌘T")
           launchButton(project.id, .choosePreset, "用预设新建会话", "rectangle.stack.badge.plus", "⇧⌘N")
             .background(
               WorkspaceControlAnchor(register: registerPresetButton).allowsHitTesting(false))
-          launchButton(project.id, .newTerminal, "新建终端", "terminal", "⌘T")
         }
         .padding(.top, 23)
       }
@@ -59,7 +53,7 @@ struct WorkspaceWelcome: View {
   }
 
   private func launchButton(
-    _ id: Int64, _ action: WorkspaceShortcut.Action, _ title: String, _ symbol: String,
+    _ id: Int64?, _ action: WorkspaceShortcut.Action, _ title: String, _ symbol: String,
     _ shortcut: String
   ) -> some View {
     Button {
@@ -68,7 +62,7 @@ struct WorkspaceWelcome: View {
       HStack(spacing: 11) {
         Image(systemName: symbol)
           .frame(width: 18)
-          .foregroundStyle(SidebarAppearance.accent(id))
+          .foregroundStyle(id.map(SidebarAppearance.accent) ?? Theme.link.color)
           .accessibilityHidden(true)
         Text(title).fontWeight(.medium)
         Spacer(minLength: 3)
@@ -82,7 +76,10 @@ struct WorkspaceWelcome: View {
       .font(.system(size: 13))
       .padding(.horizontal, 14)
       .frame(height: 45)
-      .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
+      .background(
+        action == .newTerminal ? Theme.link.color.opacity(0.14) : Color.primary.opacity(0.045),
+        in: RoundedRectangle(cornerRadius: 9)
+      )
       .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.primary.opacity(0.08)))
       .contentShape(Rectangle())
     }
@@ -95,51 +92,44 @@ struct WorkspaceWelcome: View {
       Image("AnyOneMark", bundle: .module)
         .resizable().frame(width: 68, height: 68)
         .accessibilityHidden(true)
-      Text("欢迎使用 anyOne")
+      Text("anyOne")
         .font(.system(size: 23, weight: .semibold, design: .rounded))
         .accessibilityAddTraits(.isHeader)
       if canAdd {
-        Text("选择一个项目，开始对话或打开终端。")
-          .font(.system(size: 12))
+        VStack(spacing: 6) {
+          launchButton(nil, .newTerminal, "打开终端…", "terminal", "⌘T")
+          launchButton(nil, .addProject, "添加项目…", "folder.badge.plus", "⇧⌘O")
+        }
+        .frame(maxWidth: 298)
+        .padding(.top, 22)
+      }
+      Button {
+        showsTools.toggle()
+      } label: {
+        Label("本机工具", systemImage: showsTools ? "chevron.down" : "chevron.right")
+          .font(.system(size: 12, weight: .medium))
           .foregroundStyle(.secondary)
-          .multilineTextAlignment(.center)
-          .padding(.top, 6)
-        Button(action: addProject) {
-          HStack(spacing: 8) {
-            Label("添加项目", systemImage: "folder.badge.plus")
-              .font(.system(size: 13, weight: .medium))
-            Text("⇧⌘O")
-              .foregroundStyle(.primary.opacity(0.76))
-              .font(.system(size: 11, weight: .medium))
-              .accessibilityHidden(true)
+          .padding(6)
+      }
+      .buttonStyle(.plain)
+      .accessibilityValue(showsTools ? "已展开" : "已收起")
+      .help(state.phase.text)
+      .padding(.top, 12)
+      if showsTools {
+        VStack(spacing: 0) {
+          let rows = state.rows
+          ForEach(WelcomeState.kinds.indices, id: \.self) { index in
+            if index > 0 { Divider().opacity(0.55) }
+            tool(WelcomeState.kinds[index], summary: rows[index])
           }
-          .padding(.horizontal, 6)
+          Text(state.phase.text).font(.system(size: 11)).foregroundStyle(.secondary)
+            .padding(.vertical, 6)
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.large)
-        .help("添加项目（⇧⌘O）")
-        .padding(.top, 16)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 3)
+        .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.09)))
       }
-      HStack {
-        Text("本机命令行工具").fontWeight(.medium)
-        Spacer(minLength: 6)
-        Text(state.phase.text).lineLimit(1).truncationMode(.middle).help(state.phase.text)
-      }
-      .font(.system(size: 11))
-      .foregroundStyle(.secondary)
-      .padding(.top, 27)
-      .padding(.bottom, 8)
-      VStack(spacing: 0) {
-        let rows = state.rows
-        ForEach(WelcomeState.kinds.indices, id: \.self) { index in
-          if index > 0 { Divider().opacity(0.55) }
-          tool(WelcomeState.kinds[index], summary: rows[index])
-        }
-      }
-      .padding(.horizontal, 14)
-      .padding(.vertical, 3)
-      .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
-      .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.09)))
     }
     .frame(maxWidth: 474)
     .padding(.horizontal, 22)

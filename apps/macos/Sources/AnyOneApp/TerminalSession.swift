@@ -238,6 +238,13 @@ final class TerminalRuntime: @unchecked Sendable {
   }
 }
 
+// All ordered navigation requests for one edit share the same lifetime.
+final class TerminalFindQuery: Sendable {
+  private let flag = OSAllocatedUnfairLock(initialState: false)
+  var cancelled: Bool { flag.withLock { $0 } }
+  func cancel() { flag.withLock { $0 = true } }
+}
+
 struct TerminalInputSession: Sendable {
   private static let log = Logger(subsystem: "anyOne", category: "TerminalInput")
   // The render worker owns the runtime. Input borrows it only for the call,
@@ -288,6 +295,23 @@ struct TerminalInputSession: Sendable {
     return withExtendedLifetime(runtime) {
       anyone_session_at_live_edge_without_selection(runtime.raw, id)
     }
+  }
+
+  // Ordered on the terminal's input queue. Results contain no screen contents.
+  func find(_ text: String, action: UInt32, query: TerminalFindQuery? = nil) -> (
+    index: Int, total: Int
+  )? {
+    guard let runtime, query?.cancelled != true else { return nil }
+    defer { withExtendedLifetime((runtime, query)) {} }
+    let context = query.map { Unmanaged.passUnretained($0).toOpaque() }
+    let result = withTerminalText(text) { needle in
+      anyone_session_find(runtime.raw, id, needle, action, context) { pointer in
+        guard let pointer else { return false }
+        return Unmanaged<TerminalFindQuery>.fromOpaque(pointer).takeUnretainedValue().cancelled
+      }
+    }
+    guard result.status == UInt32(AnyoneOk.rawValue) else { return nil }
+    return (result.index, result.total)
   }
 
   // The formatter can traverse the full scrollback. Call on the paste queue.

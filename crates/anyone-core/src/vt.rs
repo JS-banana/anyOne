@@ -5,6 +5,7 @@ pub(crate) mod input;
 pub(crate) mod pointer;
 mod render;
 mod restore;
+mod search;
 mod selection;
 
 pub(crate) use effects::Effects;
@@ -96,6 +97,7 @@ pub(crate) struct Terminal {
     render: Option<render::Render>,
     selection_background: u32,
     gesture: Option<selection::Gesture>,
+    search: Option<search::Search>,
     pub(crate) render_paused: bool,
     selection_screens: u8, // A selection may exist on the primary/alternate screen (bits 0 and 1).
     mouse_encoder: Option<pointer::MouseEncoder>,
@@ -139,6 +141,7 @@ impl Terminal {
             render: None,
             selection_background: 0,
             gesture: None,
+            search: None,
             render_paused: false,
             selection_screens: 0,
             mouse_encoder: None,
@@ -341,6 +344,7 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        drop(self.search.take());
         drop(self.gesture.take()); // Releases tracked refs while the terminal is live.
         // SAFETY: sole owner of the handle and stable callback allocation.
         // Destruction of the engine precedes reclaiming its userdata.

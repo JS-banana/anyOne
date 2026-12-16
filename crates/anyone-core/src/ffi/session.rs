@@ -274,6 +274,88 @@ pub struct AnyoneScreenText {
     pub capacity: usize,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AnyoneFindResult {
+    pub status: AnyoneStatus,
+    /// One-based index from newest to oldest. Zero means no selected match.
+    pub index: usize,
+    pub total: usize,
+}
+
+pub const ANYONE_FIND_FIRST: u32 = 0;
+pub const ANYONE_FIND_OLDER: u32 = 1;
+pub const ANYONE_FIND_NEWER: u32 = 2;
+pub const ANYONE_FIND_REFRESH: u32 = 3;
+
+/// Clear the selection and scroll to the live edge without writing to the PTY.
+/// Call off the main thread, in order with other input, then request a frame.
+///
+/// # Safety
+/// Pass a live runtime or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_scroll_to_bottom(
+    rt: *const AnyoneRuntime,
+    id: u64,
+) -> AnyoneStatus {
+    boundary(AnyoneStatus::AnyoneSystemError, || {
+        // SAFETY: the caller keeps the runtime live for this operation.
+        result_status(unsafe { runtime(rt) }.and_then(|rt| rt.scroll_to_bottom(id)))
+    })
+}
+
+/// Search the active screen and its retained history. FIRST restarts,
+/// OLDER/NEWER wrap, REFRESH updates counts without selecting or scrolling.
+/// Empty text releases search state and leaves the current selection intact.
+/// Serialize searches per session off the main thread, in input order.
+/// The optional cancellation callback is synchronous. It must not reenter
+/// the runtime. No callback or context is retained after this call.
+///
+/// # Safety
+/// Pass a live runtime or NULL and at most 4096 readable UTF-8 bytes for the call.
+/// Keep the callback and its context valid for the entire call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_session_find(
+    rt: *const AnyoneRuntime,
+    id: u64,
+    text: AnyoneText,
+    action: u32,
+    context: *mut std::ffi::c_void,
+    cancelled: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> bool>,
+) -> AnyoneFindResult {
+    let failed = |status| AnyoneFindResult {
+        status,
+        index: 0,
+        total: 0,
+    };
+    boundary(failed(AnyoneStatus::AnyoneSystemError), || {
+        if action > ANYONE_FIND_REFRESH || text.len > 4096 {
+            return failed(AnyoneStatus::AnyoneInvalidArgument);
+        }
+        // SAFETY: the caller keeps the runtime and input live for this call.
+        let (Ok(runtime), Ok(bytes)) =
+            (unsafe { runtime(rt) }, unsafe { input(text.ptr, text.len) })
+        else {
+            return failed(AnyoneStatus::AnyoneInvalidArgument);
+        };
+        let Ok(needle) = std::str::from_utf8(bytes) else {
+            return failed(AnyoneStatus::AnyoneInvalidArgument);
+        };
+        let cancelled = || {
+            // SAFETY: callback and its context are borrowed for this call only.
+            cancelled.is_some_and(|check| unsafe { check(context) })
+        };
+        match runtime.find(id, needle, action, cancelled) {
+            Ok((index, total)) => AnyoneFindResult {
+                status: AnyoneStatus::AnyoneOk,
+                index,
+                total,
+            },
+            Err(error) => failed(error.into()),
+        }
+    })
+}
+
 /// Copies visible screen text under the session lock; no terminal I/O.
 ///
 /// # Safety

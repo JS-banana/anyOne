@@ -11,9 +11,11 @@ struct WorkspaceTitleBarTests {
   private typealias Content = WorkspaceTitleBarContent
   private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
-  private func session(_ kind: String = "claude") -> WorkspaceSnapshot.Session {
+  private func session(_ kind: String = "claude", cwd: String = "/project")
+    -> WorkspaceSnapshot.Session
+  {
     .init(
-      id: UUID(), projectID: 1, cwd: "/project", agentKind: kind, profileID: nil,
+      id: UUID(), projectID: 1, cwd: cwd, agentKind: kind, profileID: nil,
       model: "claude-opus-default", effort: "high", optionAsAlt: AnyoneAltBoth.rawValue,
       title: nil, lifecycle: AnyoneReady.rawValue, unread: false, coreID: nil,
       exitCode: nil, exitSignal: nil, lastError: nil, visible: false, displaced: false,
@@ -205,6 +207,30 @@ struct WorkspaceTitleBarTests {
     #expect(Content(session: selected, now: now).metricsHelp == nil)
     #expect(Content(session: session("shell")).title == "终端")
     #expect(Content(project: project).title == nil)
+  }
+
+  @Test func directoriesAndRatesFollowTheActiveSessionOnly() {
+    let client = session("shell", cwd: "/project/client/Studio")
+    let archive = session("shell", cwd: "/project-wt/archive/Studio")
+    let first = Content(project: project, session: client)
+    let second = Content(project: project, session: archive)
+    #expect(first.folder == "client/Studio" && second.folder == "archive/Studio")
+    #expect(first.branch == nil && second.branch == nil)
+    let sidebar = WorkspaceSidebarContent(
+      snapshot: .init(
+        projects: [project], profiles: [], sessions: [client, archive], runningCount: 0,
+        preventSleep: false, focused: client.id, appActive: true, environmentRefresh: nil))
+    #expect(sidebar.groups.first?.sessions.map(\.directory) == [first.folder, second.folder])
+    #expect(populated.outputSpeed == "94.4 t/s")
+    #expect(first.outputSpeed == nil && second.outputSpeed == nil)
+    var noSpeed = populatedSession
+    noSpeed.usage.outputTokensPerSecond = .infinity
+    #expect(Content(session: noSpeed).outputSpeed == nil)
+    noSpeed.usage.outputTokensPerSecond = 0
+    #expect(Content(session: noSpeed).outputSpeed == nil)
+    var hidden = QuotaPreferences()
+    hidden.showsUsage = false
+    #expect(Content(session: populatedSession, display: hidden).outputSpeed == nil)
   }
 
   @Test func formatsTokensCostAndSystemValuesAtBoundaries() {
@@ -484,10 +510,32 @@ struct WorkspaceTitleBarTests {
     let edge = NSPoint(x: right - 3, y: bar.bounds.midY)
     let hit = try #require(bar.hitTest(bar.convert(edge, to: root)))
     #expect(hit === title || hit.isDescendant(of: title))
-    for metric in metrics.subviews {
+    for metric in metrics.subviews where !metric.isHidden {
       let middle = NSPoint(x: metric.bounds.midX, y: metric.bounds.midY)
       #expect(bar.hitTest(metric.convert(middle, to: root)) === metric)
     }
+  }
+
+  @Test func networkRatesAreBoundToTheFullWidthSystemReadout() {
+    let view = WorkspaceSystemMetricsView()
+    var raw = AnyoneWorkspaceSnapshot()
+    raw.system_network = (1_205_003, 318_202)
+    #expect(WorkspaceSnapshot(raw).system.network == nil)
+    raw.system_network_valid = true
+    let metrics = WorkspaceSnapshot(raw).system
+    view.update(metrics)
+    #expect(view.subviews.contains { $0.accessibilityLabel() == "下载 1.2MB/s" && !$0.isHidden })
+    #expect(view.subviews.contains { $0.accessibilityLabel() == "上传 318KB/s" && !$0.isHidden })
+    view.setDetail(.compact)
+    #expect(!view.subviews.contains { $0.toolTip?.contains("en 接口") == true && !$0.isHidden })
+    var next = metrics
+    next.network = .init(down: 0, up: 999_999)
+    view.update(next)
+    view.setDetail(.full)
+    #expect(view.subviews.contains { $0.accessibilityLabel() == "下载 0B/s" && !$0.isHidden })
+    #expect(view.subviews.contains { $0.accessibilityLabel() == "上传 1.0MB/s" && !$0.isHidden })
+    view.update(.init())
+    #expect(view.subviews.allSatisfy { $0.isHidden })
   }
 
   @Test func toolbarReservesTheMarkerProjectAndHistoryBeforeAddingMetrics() {

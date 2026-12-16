@@ -23,11 +23,13 @@ struct SidebarFlowTests {
     #expect(!state.showsFlow(reduceMotion: false))
   }
 
-  @Test func bridgeTargetsStayBetweenTheCompanionAndActivityButtons() {
+  @Test(arguments: [true, false])
+  func bridgeTargetsStayBetweenTheCompanionAndActivityButtons(compact: Bool) {
+    let stage = WorkspaceSidebar.Stage(compact: compact)
     for (width, capacity) in [(240.0, 9), (300, 12), (420, 16)] {
-      let arch = SidebarArch(width: width)
+      let arch = SidebarArch(width: width, height: stage.height)
       #expect(arch.capacity == capacity)
-      #expect(arch.point(at: 0.5).y == 68)
+      #expect(arch.point(at: 0).y - arch.point(at: 0.5).y == 24)
       #expect(arch.point(at: 0).y == arch.point(at: 1).y)
       for count in 1...capacity {
         var edge: CGFloat = 0
@@ -35,8 +37,8 @@ struct SidebarFlowTests {
           let target = arch.target(index: index, count: count)
           #expect(target.width >= 22 && target.height >= 22)
           #expect(target.minX >= edge - 0.001 && target.maxX <= width)
-          #expect(target.minY >= WorkspaceSidebar.badgeInset + WorkspaceSidebar.badgeSize + 2)
-          #expect(target.maxY <= WorkspaceSidebar.headerHeight - 24)
+          #expect(target.minY >= stage.badgeInset + stage.badgeSize + 2)
+          #expect(target.maxY <= stage.height)
           edge = target.maxX
         }
       }

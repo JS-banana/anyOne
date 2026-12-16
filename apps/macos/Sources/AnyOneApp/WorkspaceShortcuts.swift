@@ -4,7 +4,7 @@ struct WorkspaceShortcut {
   enum Action: Equatable {
     case newSession, newTerminal, choosePreset
     case fontSize(TerminalFont.Change)
-    case activity
+    case activity, returnFromActivity, find, bottom
     case select(Int)
     case cycle(Int)
     case close, addProject, sidebar, changes, history, reopenLatest, shortcuts
@@ -23,6 +23,7 @@ struct WorkspaceShortcut {
     Self(action: .history, title: "历史会话…", key: "y"),
     Self(action: .reopenLatest, title: "重新打开最近关闭的会话", key: "t", modifiers: [.command, .shift]),
     Self(action: .activity, title: "前往活动会话", key: "j", modifiers: [.command, .shift]),
+    Self(action: .returnFromActivity, title: "从活动会话返回", key: "["),
     Self(action: .cycle(1), title: "下一个会话", key: "]", modifiers: [.command, .shift]),
     Self(action: .cycle(-1), title: "上一个会话", key: "[", modifiers: [.command, .shift]),
   ]
@@ -41,6 +42,8 @@ struct WorkspaceShortcut {
     Self(action: .fontSize(.larger), title: "放大终端文字", key: "+"),
     Self(action: .fontSize(.smaller), title: "缩小终端文字", key: "-"),
     Self(action: .fontSize(.reset), title: "恢复默认字号", key: "0"),
+    Self(action: .find, title: "查找当前终端…", key: "f"),
+    Self(action: .bottom, title: "回到终端底部", key: "\u{F701}"),
   ]
 
   private static let all = sessionMenu + numbered + projectMenu + viewMenu + [guide]
@@ -81,15 +84,35 @@ class WorkspaceWindow: NSWindow {
   // A transient panel can close on key-down. Its repeats and matching
   // release still belong to that gesture, even after the terminal takes focus.
   private var popoverKeys = Set<UInt16>()
+  // The field editor owns the entire press, even when the IME handles
+  // key-down and the terminal becomes first responder before key-up.
+  private var editorKeys = Set<UInt16>()
 
   func holdPopoverKey(_ code: UInt16) { popoverKeys.insert(code) }
 
   override func sendEvent(_ event: NSEvent) {
-    if event.type == .keyUp, popoverKeys.remove(event.keyCode) != nil { return }
-    if event.type == .keyDown, popoverKeys.contains(event.keyCode) {
-      if event.isARepeat { return }
-      // A release may have gone to another window.
-      popoverKeys.remove(event.keyCode)
+    if event.type == .keyUp {
+      let fromEditor = editorKeys.remove(event.keyCode) != nil
+      if popoverKeys.remove(event.keyCode) != nil || (fromEditor && firstResponder is TerminalView)
+      {
+        return
+      }
+    } else if event.type == .keyDown {
+      if event.isARepeat {
+        if popoverKeys.contains(event.keyCode)
+          || (firstResponder is TerminalView && editorKeys.contains(event.keyCode))
+        {
+          return
+        }
+      } else {
+        // The previous release may have gone to another window.
+        popoverKeys.remove(event.keyCode)
+        if (firstResponder as? NSTextView)?.isFieldEditor == true {
+          editorKeys.insert(event.keyCode)
+        } else {
+          editorKeys.remove(event.keyCode)
+        }
+      }
     }
     if event.type == .scrollWheel || event.type == .leftMouseDragged
       || (event.type == .keyDown && firstResponder is TerminalView)
@@ -227,6 +250,7 @@ extension MainWindow: NSMenuItemValidation {
     guard workspace != nil || WorkspaceShortcut.viewMenu.contains(where: { $0.action == action })
     else { return false }
     switch action {
+    case .find, .bottom: return canFind
     case .fontSize(let change):
       return terminal != nil && terminalFont.applying(change) != terminalFont
     case .newSession: return currentProject != nil && defaultProfile != nil
@@ -235,6 +259,7 @@ extension MainWindow: NSMenuItemValidation {
     case .select(let number):
       return WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
     case .activity: return nextActivity != nil
+    case .returnFromActivity: return returnSession != nil && terminal?.hasMarkedText() != true
     case .cycle: return !visibleSessionIDs.isEmpty
     case .close:
       return selectedSession.flatMap { closeAction(for: $0) } != nil
@@ -249,6 +274,10 @@ extension MainWindow: NSMenuItemValidation {
   func perform(_ action: WorkspaceShortcut.Action) -> Bool {
     guard canPerform(action) else { return false }
     switch action {
+    case .find: openFind()
+    case .bottom:
+      findBar.dismiss(restoreFocus: true)
+      terminal?.scrollToBottom()
     case .newSession:
       if let project = currentProject, let profile = defaultProfile {
         createSession(project: project.id, profile: profile.id)
@@ -262,6 +291,7 @@ extension MainWindow: NSMenuItemValidation {
         selectSession(id)
       }
     case .activity: jumpToActivity()
+    case .returnFromActivity: returnFromActivity()
     case .cycle(let offset):
       if let id = WorkspacePresentation.cycle(visibleSessionIDs, from: selection, by: offset) {
         selectSession(id)

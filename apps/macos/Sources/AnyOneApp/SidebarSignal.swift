@@ -80,19 +80,22 @@ extension BridgePoint.Member {
 struct SidebarArch {
   static let targetSize: CGFloat = 22
   let width: CGFloat
+  var height: CGFloat = 129
+  private let rise: CGFloat = 24
+  private var apex: CGFloat { height - rise - 12 }
   private let margin: CGFloat = 16
   private var span: CGFloat { max(0, width - margin * 2) }
   var capacity: Int { min(16, Int(span / Self.targetSize)) }
 
   func point(at t: CGFloat) -> CGPoint {
     let distance = 2 * t - 1
-    return CGPoint(x: margin + span * t, y: 68 + 8 * distance * distance)
+    return CGPoint(x: margin + span * t, y: apex + rise * distance * distance)
   }
 
   var path: CGPath {
     let path = CGMutablePath()
     path.move(to: point(at: 0))
-    path.addQuadCurve(to: point(at: 1), control: CGPoint(x: width / 2, y: 60))
+    path.addQuadCurve(to: point(at: 1), control: CGPoint(x: width / 2, y: apex - rise))
     return path
   }
 
@@ -113,7 +116,7 @@ struct SidebarSignal: View {
 
   var body: some View {
     GeometryReader { proxy in
-      let arch = SidebarArch(width: proxy.size.width)
+      let arch = SidebarArch(width: proxy.size.width, height: proxy.size.height)
       let points = BridgePoint.group(members, capacity: arch.capacity)
       let count = points.count
       ZStack(alignment: .topLeading) {
@@ -245,7 +248,7 @@ final class SidebarSignalView: NSView {
     CATransaction.begin()
     defer { CATransaction.commit() }
     CATransaction.setDisableActions(true)
-    let path = SidebarArch(width: bounds.width).path
+    let path = SidebarArch(width: bounds.width, height: bounds.height).path
     for stroke in [rail, light] {
       stroke.frame = bounds
       stroke.path = path

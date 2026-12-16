@@ -6,7 +6,7 @@ extension WorkspaceShortcut {
 
   fileprivate var navigatesSessions: Bool {
     switch action {
-    case .activity, .cycle: true
+    case .activity, .returnFromActivity, .cycle: true
     default: false
     }
   }
@@ -17,7 +17,7 @@ extension WorkspaceShortcut {
     if modifiers.contains(.option) { label += "⌥" }
     if modifiers.contains(.shift) { label += "⇧" }
     if modifiers.contains(.command) { label += "⌘" }
-    let canonical = label + key.uppercased()
+    let canonical = label + (action == .bottom ? "↓" : key.uppercased())
     return action == .fontSize(.larger) ? canonical + " / ⌘=" : canonical
   }
 }

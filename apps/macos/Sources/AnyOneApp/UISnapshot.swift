@@ -217,6 +217,7 @@ struct UISnapshot: Sendable {
         WorkspaceSidebarContent(
           snapshot: gitExample, collapsed: [2, 3], selected: gitExample.focused)))
     let quietActivity = try panelPNG(WorkspaceActivityView(.init()))
+    let terminals = try await terminalPNGs(at: now, agent: terminal)
     let endings = try endPNGs(at: now, terminal: telemetryTerminal)
     let sidebars = try sidebarPNGs(at: now)
     let moments = try companionPNGs(at: now, terminal: terminal)
@@ -315,7 +316,7 @@ struct UISnapshot: Sendable {
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
         try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
-        for (suffix, png) in telemetry + sidebars + endings + settingsPages + moments {
+        for (suffix, png) in telemetry + sidebars + endings + settingsPages + moments + terminals {
           try png.write(to: output(withSuffix: suffix), options: .atomic)
         }
         return true
@@ -324,6 +325,85 @@ struct UISnapshot: Sendable {
       }
     }
     if !written { throw Failure.write }
+  }
+
+  @MainActor private func terminalPNGs(at now: Date, agent: CGImage) async throws -> [(
+    String, Data
+  )] {
+    let query = "ERROR"
+    let capture = await onUtility {
+      Result { () throws -> (CGImage, Int, Int) in
+        let fonts = TerminalFonts(scale: Self.scale)
+        let grid = TerminalGrid(cols: 112, rows: 42)
+        let runtime = try TerminalRuntime()
+        guard appearance.terminal.apply(to: runtime) else { throw Failure.terminal }
+        let log = """
+          \u{1b}[36m➜  Studio\u{1b}[0m  tail -f log/development.log
+
+          10:11:58.214  \u{1b}[32mINFO \u{1b}[0m  server listening on 127.0.0.1:3000
+          10:11:59.206  \u{1b}[32mINFO \u{1b}[0m  GET   /health      200     2 ms
+          10:12:00.162  \u{1b}[31mERROR\u{1b}[0m  POST  /orders      500   813 ms   req_7f32
+          10:12:00.165  \u{1b}[33mWARN \u{1b}[0m  retrying transaction
+          10:12:00.522  \u{1b}[32mINFO \u{1b}[0m  POST  /orders      201   350 ms   req_7f32
+          10:12:01.285  \u{1b}[32mINFO \u{1b}[0m  GET   /api/cart    200    23 ms
+          10:12:02.008  \u{1b}[33mWARN \u{1b}[0m  pool limit reached
+          10:12:02.441  \u{1b}[31mERROR\u{1b}[0m  POST  /orders      500   841 ms   req_7f3a
+                               DatabaseTimeout: waiting for a connection
+                               at createOrder (src/orders.ts:84:16)
+                               at checkout (src/cart.ts:126:9)
+          10:12:02.482  \u{1b}[32mINFO \u{1b}[0m  GET   /health      200     3 ms
+          10:12:03.014  \u{1b}[32mINFO \u{1b}[0m  GET   /api/items   200    10 ms
+          """
+        let id = try runtime.replay(
+          Data(log.replacingOccurrences(of: "\n", with: "\r\n").utf8), grid: grid,
+          metrics: fonts.metrics)
+        let input = TerminalInputSession(runtime: runtime, id: id)
+        guard let hit = input.find(query, action: UInt32(ANYONE_FIND_FIRST)) else {
+          throw Failure.terminal
+        }
+        let image = try TerminalRenderer().image(
+          runtime: runtime.raw, id: id, grid: grid, fonts: fonts)
+        return (image, hit.index, hit.total)
+      }
+    }
+    let (image, index, total) = try capture.get()
+    let atlas = WorkspaceSnapshot.Project(id: 4, name: "Atlas", root: "/projects/Atlas")
+    let rows = ["本地服务", "请求日志", "请求日志"].enumerated().map { i, title in
+      WorkspaceSnapshot.Session(
+        id: UUID(), projectID: atlas.id,
+        cwd: atlas.root + (i == 2 ? "/archive/Studio" : "/client/Studio"),
+        agentKind: "shell", profileID: nil, model: nil, effort: nil,
+        optionAsAlt: AnyoneAltBoth.rawValue, title: title, lifecycle: AnyoneReady.rawValue,
+        unread: false, coreID: 100 + UInt64(i), exitCode: nil, exitSignal: nil, lastError: nil,
+        visible: i == 1, displaced: false, createdAt: now,
+        lastActiveAt: now.addingTimeInterval(-60 * Double(i)))
+    }
+    let log = rows[1].id
+    let shell = MainWindow(size: size)
+    shell.showSnapshot(
+      .init(
+        projects: [atlas], profiles: [], sessions: rows, runningCount: 0, preventSleep: false,
+        focused: log, appActive: false, environmentRefresh: nil),
+      selected: log, collapsed: [], now: now, preview: SnapshotTerminal(image: image),
+      find: (query, index, total))
+    let sample = Self.example(at: now, mixed: true, telemetry: true)
+    let main = MainWindow(size: size)
+    let running = sample.sessions[1]
+    let sessions = [rows[1], running, sample.sessions[2], sample.sessions[3]]
+    main.showSnapshot(
+      .init(
+        projects: [atlas, sample.projects[0]], profiles: [], sessions: sessions,
+        runningCount: 1, preventSleep: true, focused: log, appActive: false,
+        environmentRefresh: nil,
+        subcallsBySession: sample.subcallsBySession, quotas: sample.quotas, system: sample.system),
+      selected: log, collapsed: [], now: now, expandedSubcalls: [running.id],
+      preview: SnapshotTerminal(image: agent))
+    main.visitActivity(running.id)
+    main.setSystemMetrics(true)
+    guard let find = shell.snapshotPNG(), let back = main.snapshotPNG() else {
+      throw Failure.window
+    }
+    return [("terminal-find", find), ("activity-return", back)]
   }
 
   @MainActor private func endPNGs(at now: Date, terminal: CGImage) throws -> [(String, Data)] {
@@ -857,7 +937,8 @@ struct UISnapshot: Sendable {
       17, 16, 19, 36, 38, 33, 42, 37, 30, 25, 28, 23, 18, 19, 27,
       23, 21, 17, 32, 54, 43, 28, 23, 29, 24, 21, 16, 19, 24, 19,
     ],
-    memUsedBytes: 54_653_458_842, memTotalBytes: 64 << 30)
+    memUsedBytes: 54_653_458_842, memTotalBytes: 64 << 30,
+    network: .init(down: 1_205_003, up: 318_202))
 
 }
 

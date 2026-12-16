@@ -4,6 +4,7 @@ import Darwin
 import Dispatch
 import Foundation
 import Metal
+import SwiftUI
 import Testing
 import os
 
@@ -1220,6 +1221,160 @@ extension PTYSessionTests {
     }
   }
 
+  @Test @MainActor func terminalFindKeepsTheViewportAndConsumesItsOwnKeys() async throws {
+    _ = NSApplication.shared
+    let window = VisibleKeyWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 720, height: 440),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: window) { main, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let terminal = try #require(main.terminal)
+      main.selectSession(first)
+      window.contentView?.layoutSubtreeIfNeeded()
+      let core = try await waitForBinding(first, view: terminal, workspace: workspace)
+      let input = try #require(terminal.inputSession)
+      let runtime = try #require(workspace.terminalRuntime)
+      try await waitForTerminalModes(runtime, readyText: [(core, project.name)])
+      let logs = "\r\nERROR one\r\nError 二\r\n" + String(repeating: "line\r\n", count: 120) + "last"
+      await onUtility { input.send(.text(logs)) }
+      try await waitForTerminalModes(runtime, readyText: [(core, "last")])
+      let original = terminal.frame
+      let bar = main.findBar
+      terminal.marked = NSAttributedString(string: "拼")
+      #expect(!main.perform(.find) && bar.isHidden)
+      terminal.marked = NSAttributedString()
+      try #require(main.perform(.find))
+      window.contentView?.layoutSubtreeIfNeeded()
+      try #require(!bar.isHidden && window.firstResponder === bar.field.currentEditor())
+      #expect(terminal.frame == original && bar.bounds.width == WorkspaceToolbarLayout.quotaWidth)
+      @MainActor func key(_ code: UInt16, shift: Bool = false, repeated: Bool = false) throws
+        -> NSEvent
+      {
+        try #require(
+          NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: shift ? .shift : [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil,
+            characters: code == 53 ? "\u{1b}" : "\r",
+            charactersIgnoringModifiers: "", isARepeat: repeated, keyCode: code))
+      }
+      bar.field.stringValue = "error"
+      bar.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+      window.sendEvent(try key(36))
+      try await until { bar.count.stringValue == "1/2" }
+      window.sendEvent(try key(36))
+      window.sendEvent(try key(36, repeated: true))
+      try await until { !terminal.hasPendingInput }
+      #expect(bar.count.stringValue == "2/2")
+      window.sendEvent(try key(76, shift: true))
+      try await until { bar.count.stringValue == "1/2" }
+      window.sendEvent(try key(53))
+      window.sendEvent(try key(53, repeated: true))
+      try await until { !terminal.hasPendingInput }
+      #expect(bar.isHidden && window.firstResponder === terminal)
+      try await waitForTerminalModes(runtime, readyText: [(core, "Error 二")])
+      main.revealNotification(.init(session: second, subcall: nil))
+      _ = try await waitForBinding(second, view: terminal, workspace: workspace)
+      try await until { !terminal.hasPendingInput }
+      #expect(main.perform(.returnFromActivity))
+      _ = try await waitForBinding(first, view: terminal, workspace: workspace)
+      try await waitForTerminalModes(runtime, readyText: [(core, "Error 二")])
+      let selection = try await Task.detached { try input.selectionSnapshot().get() }.value
+      #expect(selection == "Error")
+      #expect(main.perform(.bottom))
+      try await until { !terminal.hasPendingInput }
+      try await waitForTerminalModes(runtime, readyText: [(core, "last")])
+      #expect(await onUtility { input.atLiveEdgeWithoutSelection() })
+      let received = await onUtility {
+        try? String(
+          contentsOf: URL(filePath: project.root).appending(path: "input-log"), encoding: .utf8)
+      }
+      let plain = received?.replacingOccurrences(of: "\u{1b}[I", with: "")
+        .replacingOccurrences(of: "\u{1b}[O", with: "")
+      #expect(plain == logs)
+      main.openFind()
+      #expect(bar.field.stringValue.isEmpty && bar.count.stringValue.isEmpty)
+      bar.field.stringValue = "中文"
+      bar.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+      try await until { bar.count.stringValue == "0/0" }
+      await onUtility { input.send(.text("中文")) }
+      try await until { bar.count.stringValue == "0/1" }
+      #expect(await onUtility { input.atLiveEdgeWithoutSelection() })
+      window.sendEvent(try key(36))
+      try await until { bar.count.stringValue == "1/1" }
+      main.selectSession(second)
+      #expect(bar.isHidden && window.firstResponder === terminal)
+    }
+  }
+
+  @Test @MainActor func leavingFindCancelsQueuedNavigationAndKeepsEditorRepeatsOutOfPTY()
+    async throws
+  {
+    _ = NSApplication.shared
+    let window = VisibleKeyWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: window) { main, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let terminal = try #require(main.terminal)
+      main.selectSession(first)
+      window.contentView?.layoutSubtreeIfNeeded()
+      let core = try await waitForBinding(first, view: terminal, workspace: workspace)
+      let input = try #require(terminal.inputSession)
+      let runtime = try #require(workspace.terminalRuntime)
+      try await waitForTerminalModes(runtime, readyText: [(core, project.name)])
+      let lines = "\r\nneedle\r\n" + String(repeating: "line\r\n", count: 100) + "bottom"
+      await onUtility { input.send(.text(lines)) }
+      try await waitForTerminalModes(runtime, readyText: [(core, "bottom")])
+
+      @MainActor func key(
+        _ code: UInt16, _ text: String, _ type: NSEvent.EventType = .keyDown,
+        repeatKey: Bool = false
+      ) throws -> NSEvent {
+        try #require(
+          NSEvent.keyEvent(
+            with: type, location: .zero, modifierFlags: [], timestamp: 1,
+            windowNumber: window.windowNumber, context: nil, characters: text,
+            charactersIgnoringModifiers: text, isARepeat: repeatKey, keyCode: code))
+      }
+      let bar = main.findBar
+      main.openFind()
+      bar.field.stringValue = "needle"
+      let gate = DispatchSemaphore(value: 0)
+      terminal.enqueueInput { _ = gate.wait(timeout: .now() + 3) }
+      window.sendEvent(try key(36, "\r"))
+      window.sendEvent(try key(36, "\r", .keyUp))
+      window.sendEvent(try key(53, "\u{1b}"))
+      gate.signal()
+      try await until { !terminal.hasPendingInput }
+      #expect(bar.isHidden)
+      #expect(await onUtility { input.atLiveEdgeWithoutSelection() })
+
+      main.openFind()
+      let editor = try #require(bar.field.currentEditor() as? NSTextView)
+      editor.setMarkedText(
+        "拼", selectedRange: NSRange(location: 1, length: 0),
+        replacementRange: NSRange(location: NSNotFound, length: 0))
+      try #require(bar.composing)
+      main.jumpToActivity()
+      #expect(main.selection == first)
+      window.sendEvent(try key(36, "\r"))
+      if editor.hasMarkedText() { editor.unmarkText() }
+      main.selectSession(second)
+      _ = try await waitForBinding(second, view: terminal, workspace: workspace)
+      try #require(window.firstResponder === terminal)
+      var received: [TerminalInputEvent] = []
+      terminal.sendInput = { received.append($0) }
+      window.sendEvent(try key(36, "\r", repeatKey: true))
+      window.sendEvent(try key(36, "\r", .keyUp))
+      #expect(received.isEmpty)
+      window.sendEvent(try key(36, "\r"))
+      window.sendEvent(try key(36, "\r", .keyUp))
+      #expect(received.count == 2)
+    }
+  }
+
   @Test @MainActor func escapeAndNumberedShortcutsFollowTheFocusedView() async throws {
     _ = NSApplication.shared
     let nativeWindow = VisibleKeyWorkspaceWindow(
@@ -1321,6 +1476,10 @@ extension PTYSessionTests {
       main.selectSession(id)
       try await until { main.agentEnd?.showsPage == true }
       let first = try #require(main.agentEnd)
+      let toolbar = try #require(
+        native.contentView?.subviews.flatMap(\.subviews)
+          .compactMap { $0 as? NSHostingView<WorkspaceTitleBar> }.first)
+      #expect(!toolbar.rootView.hasTerminal && !main.canFind)
       #expect(first.reason.contains("退出码 0"))
       #expect(main.terminal?.isHidden == true)
       let enter = try #require(
@@ -1337,6 +1496,7 @@ extension PTYSessionTests {
       let terminal = try #require(main.terminal)
       _ = try await waitForBinding(id, view: terminal, workspace: workspace)
       #expect(!terminal.acceptsWrites)
+      #expect(toolbar.rootView.hasTerminal && main.canFind)
       let board = NSPasteboard.withUniqueName()
       defer { board.releaseGlobally() }
       let name = board.name.rawValue

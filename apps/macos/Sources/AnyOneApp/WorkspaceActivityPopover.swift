@@ -18,9 +18,10 @@ extension WorkspaceSidebarContent {
       for (index, row) in group.sessions.enumerated() {
         guard let kind = row.activity else { continue }
         let detail = kind == .working && !row.status.running ? "子调用运行中" : row.status.text
+        let context = [row.directory, "第 \(index + 1) 项"].compactMap { $0 }.joined(separator: " · ")
         items[kind, default: []].append(
           WorkspaceActivityItem(
-            id: row.id, title: row.title, project: "\(group.name) · 第 \(index + 1) 项",
+            id: row.id, title: row.title, project: "\(group.name) · \(context)",
             agent: row.agent, kind: kind, detail: detail))
       }
     }
@@ -59,8 +60,6 @@ struct WorkspaceActivityView: View {
       HStack {
         Text("活动会话").font(.system(size: 13, weight: .semibold)).accessibilityAddTraits(.isHeader)
         Spacer()
-        Text(items.isEmpty ? "Esc 关闭" : "↑ ↓ 选择　↩ 前往").font(.system(size: 11)).foregroundStyle(
-          .secondary)
       }
       .padding(.horizontal, 6)
       if items.isEmpty {
@@ -153,12 +152,12 @@ final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate {
     if previous.items.count != items.count { popover.contentSize = hosting.fittingSize }
   }
 
-  func show(in titleBar: NSView, from anchor: NSView) {
+  func show(in host: NSView, from anchor: NSView) {
     // The button goes away with the last activity. Keep the list open
     // until dismissed, so a pending Return cannot land in the terminal.
     popover.contentSize = hosting.fittingSize
     popover.show(
-      relativeTo: anchor.convert(anchor.bounds, to: titleBar), of: titleBar, preferredEdge: .minY)
+      relativeTo: anchor.convert(anchor.bounds, to: host), of: host, preferredEdge: .minY)
   }
 
   func handle(_ event: NSEvent) -> Bool { hosting.handle(event) }

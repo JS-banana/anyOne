@@ -126,16 +126,21 @@ final class SidebarState {
 }
 
 struct WorkspaceSidebar: View {
-  static let headerHeight: CGFloat = 112
-  static let badgeSize: CGFloat = 48
-  static let badgeInset: CGFloat = 7
+  struct Stage {
+    let compact: Bool
+    var badgeSize: CGFloat { compact ? 56 : 64 }
+    var badgeInset: CGFloat { compact ? 10 : 16 }
+    var height: CGFloat { badgeInset + badgeSize + 49 }
+  }
   let state: SidebarState
   var addProject: () -> Void = {}
   var dropProject: (URL) -> Void = { _ in }
   @State private var targetingFolder = false
   var toggleProject: (Int64) -> Void = { _ in }
   var newSession: (Int64) -> Void = { _ in }
-  var newTerminal: (Int64) -> Void = { _ in }
+  var newTerminal: (Int64?) -> Void = { _ in }
+  var openActivity: () -> Void = {}
+  var registerActivity: (NSView) -> Void = { _ in }
   var removeProject: (Int64) -> Void = { _ in }
   var archiveFinished: (WorkspaceSidebarContent.Group) -> Void = { _ in }
   var selectSession: (UUID) -> Void = { _ in }
@@ -159,9 +164,8 @@ struct WorkspaceSidebar: View {
   @FocusState private var focusedSession: UUID?
   @FocusState private var addProjectFocused: Bool
 
-  private func header(width: CGFloat) -> some View {
+  private func header(width: CGFloat, stage: Stage) -> some View {
     let badges = state.content.activity.badges
-    let empty = state.content.groups.isEmpty
     let mood: CompanionArtwork.Pose =
       switch badges.first?.kind {
       case .waiting: .waiting
@@ -176,17 +180,17 @@ struct WorkspaceSidebar: View {
     return VStack(spacing: 0) {
       if state.showsCompanion {
         ZStack(alignment: .top) {
-          badge(state.noticePose ?? mood)
-            .padding(.top, Self.badgeInset)
+          badge(state.noticePose ?? mood, size: stage.badgeSize)
+            .padding(.top, stage.badgeInset)
           SidebarSignal(
             members: state.content.bridge, selected: state.content.selected,
             animate: state.animateBridge && !reduceMotion, visit: visitBridge
           )
           .disabled(!state.canManage)
         }
-        .frame(height: Self.headerHeight - 24)
+        .frame(height: stage.height)
       }
-      HStack(spacing: 4) {
+      HStack(spacing: width < 280 ? 2 : 4) {
         if !badges.isEmpty {
           ForEach(badges, id: \.kind) { badge in
             let color = badge.kind.tint.color
@@ -197,7 +201,7 @@ struct WorkspaceSidebar: View {
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
                 .foregroundStyle(color)
                 .fixedSize()
-                .padding(.horizontal, width < 280 ? 3 : width < 320 ? 4 : 7)
+                .padding(.horizontal, width < 280 ? 2 : width < 320 ? 4 : 7)
                 .frame(height: 24)
                 .background(color.opacity(0.105), in: RoundedRectangle(cornerRadius: 7))
                 .contentShape(Rectangle())
@@ -208,16 +212,18 @@ struct WorkspaceSidebar: View {
             .accessibilityHint("按会话顺序循环定位")
             .help("前往下一个\(badge.kind.rawValue)的会话（共 \(badge.count) 个）")
           }
-        } else {
-          Text(empty ? "拖入文件夹添加项目" : "暂无活动")
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .accessibilityAddTraits(.isHeader)
+          projectButton("list.bullet", "活动会话", action: openActivity)
+            .background(WorkspaceControlAnchor(register: registerActivity).allowsHitTesting(false))
+        } else if !state.content.groups.isEmpty {
+          projectButton("terminal", "新建终端", text: "新建终端") {
+            newTerminal(state.currentProjectID)
+          }
+          .help("新建终端（⌘T）")
         }
         Spacer(minLength: 0)
         projectButton(
-          "folder.badge.plus", "添加项目", text: width >= 300 ? "添加项目" : nil, action: addProject
+          "folder.badge.plus", "添加项目", text: badges.isEmpty || width >= 360 ? "添加项目" : nil,
+          action: addProject
         )
         .help("添加项目（⇧⌘O）")
         .focused($addProjectFocused)
@@ -227,11 +233,11 @@ struct WorkspaceSidebar: View {
     }
   }
 
-  private func badge(_ mood: CompanionArtwork.Pose) -> some View {
+  private func badge(_ mood: CompanionArtwork.Pose, size: CGFloat) -> some View {
     let title = "查看此刻"
     return Button(action: showCompanion) {
       CompanionBadge(mood: mood) { state.companion = $0 }
-        .frame(width: Self.badgeSize, height: Self.badgeSize)
+        .frame(width: size, height: size)
         .allowsHitTesting(false)
         .contentShape(Rectangle())
     }
@@ -248,7 +254,7 @@ struct WorkspaceSidebar: View {
   var body: some View {
     GeometryReader { geometry in
       VStack(spacing: 0) {
-        header(width: geometry.size.width)
+        header(width: geometry.size.width, stage: Stage(compact: geometry.size.height < 500))
 
         ScrollViewReader { scroll in
           ScrollView {
@@ -527,13 +533,13 @@ struct WorkspaceSidebar: View {
             Text(row.title)
               .truncationMode(row.agent == "shell" ? .middle : .tail)
               .help(row.title)
-              .font(.system(size: 13, weight: row.unread ? .bold : .regular))
+              .font(.system(size: 13, weight: row.unread ? .bold : .medium))
               .lineLimit(1)
               .frame(minWidth: row.inShell ? 44 : 0, maxWidth: .infinity, alignment: .leading)
             if row.inShell {
               ViewThatFits(in: .horizontal) {
-                Text("终端内运行").fixedSize()
                 Text("终端内").fixedSize()
+                Image(systemName: "terminal")
               }
               .font(.system(size: 11, weight: .medium))
               .help("终端内运行")
@@ -550,17 +556,26 @@ struct WorkspaceSidebar: View {
               .fixedSize()
           }
           HStack(spacing: 5) {
-            statusDot(row.status)
-            Text(row.status.unreadResult ? "未读" : row.status.text)
-              .help(row.status.text)
-              .foregroundStyle(
-                row.status.running
-                  ? Theme.highlight.color
-                  : row.status.needsInput || row.status.unreadResult
-                    ? row.status.tone.color : Color.secondary
-              )
-              .fixedSize()
-            if let model = row.model, !model.isEmpty {
+            if row.agent != "shell" || !row.status.ready || row.directory == nil {
+              statusDot(row.status)
+              Text(row.status.unreadResult ? "未读" : row.status.text)
+                .help(row.status.text)
+                .foregroundStyle(
+                  row.status.running
+                    ? Theme.highlight.color
+                    : row.status.needsInput || row.status.unreadResult
+                      ? row.status.tone.color : Color.secondary
+                )
+                .fixedSize()
+            }
+            if let directory = row.directory {
+              Image(systemName: "folder")
+                .accessibilityHidden(true)
+              Text(verbatim: directory)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help("启动目录：\(row.cwd)")
+            } else if let model = row.model, !model.isEmpty {
               Text("·").accessibilityHidden(true)
               Text(model)
                 .fontDesign(.monospaced)
@@ -609,13 +624,14 @@ struct WorkspaceSidebar: View {
       return .handled
     }
     .padding(.leading, 24)
+    .help([row.title, row.cwd, row.model].compactMap { $0 }.joined(separator: "\n"))
     .accessibilityLabel(row.title)
     .accessibilityValue(
       [
         AgentAppearance.name(row.agent), row.status.text,
         row.unread && !row.status.unreadResult ? "未读" : nil, row.model,
         row.inShell ? "终端内运行" : nil, row.isDefault ? "默认预设" : nil,
-        timestamp, hint?.help,
+        row.directory == nil ? nil : "启动目录 \(row.cwd)", timestamp, hint?.help,
       ]
       .compactMap { $0 }.joined(separator: "，")
     )

@@ -1,0 +1,182 @@
+import AppKit
+import CAnyoneCore
+
+/// The editor stays in the title bar. Opening it never resizes the PTY.
+@MainActor
+final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
+  let field = NSSearchField()
+  let count = NSTextField(labelWithString: "")
+  var onDismiss: () -> Void = {}
+  private weak var terminal: TerminalView?
+  private var pending: Task<Void, Never>?
+  private var refresh: Task<Void, Never>?
+  private var revision: UInt64 = 0
+  private var query = TerminalFindQuery()
+  private var needle = ""
+  private var searching = false
+  private var outputPending = false
+
+  var composing: Bool { (field.currentEditor() as? NSTextView)?.hasMarkedText() == true }
+
+  init() {
+    super.init(frame: .zero)
+    orientation = .horizontal
+    alignment = .centerY
+    spacing = 4
+    field.placeholderString = "查找"
+    field.setAccessibilityLabel("在当前终端中查找")
+    field.delegate = self
+    field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    field.maximumNumberOfLines = 1
+    count.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+    count.textColor = .secondaryLabelColor
+    count.alignment = .center
+    count.lineBreakMode = .byTruncatingMiddle
+    count.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    count.widthAnchor.constraint(equalToConstant: 72).isActive = true
+    addArrangedSubview(field)
+    addArrangedSubview(count)
+    for (icon, label, action) in [
+      ("chevron.up", "向上查找（↩）", #selector(older)),
+      ("chevron.down", "向下查找（⇧↩）", #selector(newer)),
+      ("arrow.down.to.line", "回到底部（⌘↓）", #selector(bottom)),
+      ("xmark", "结束查找（Esc）", #selector(close)),
+    ] {
+      let button = NSButton(
+        image: NSImage(systemSymbolName: icon, accessibilityDescription: label)!,
+        target: self, action: action)
+      button.isBordered = false
+      button.toolTip = label
+      button.setAccessibilityLabel(label)
+      button.contentTintColor = .secondaryLabelColor
+      button.widthAnchor.constraint(equalToConstant: 24).isActive = true
+      button.heightAnchor.constraint(equalToConstant: 24).isActive = true
+      addArrangedSubview(button)
+    }
+    isHidden = true
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  func show(for terminal: TerminalView) {
+    self.terminal = terminal
+    terminal.findBar = self
+    isHidden = false
+    window?.makeFirstResponder(field)
+    field.selectText(nil)
+  }
+
+  @objc private func close() { dismiss(restoreFocus: true) }
+
+  @objc private func bottom() {
+    guard !composing, let terminal else { return }
+    dismiss(restoreFocus: true)
+    terminal.scrollToBottom()
+  }
+
+  func dismiss(restoreFocus: Bool) {
+    guard !isHidden else { return }
+    query.cancel()
+    query = TerminalFindQuery()
+    outputPending = false
+    pending?.cancel()
+    pending = nil
+    refresh?.cancel()
+    refresh = nil
+    revision &+= 1
+    if let terminal, let input = terminal.inputSession {
+      terminal.enqueueInput { _ = input.find("", action: UInt32(ANYONE_FIND_FIRST)) }
+    }
+    terminal?.findBar = nil
+    if restoreFocus, let terminal { window?.makeFirstResponder(terminal) }
+    self.terminal = nil
+    needle = ""
+    searching = false
+    count.stringValue = ""
+    count.toolTip = nil
+    field.stringValue = ""
+    isHidden = true
+    onDismiss()
+  }
+
+  func controlTextDidChange(_ notification: Notification) {
+    query.cancel()
+    query = TerminalFindQuery()
+    revision &+= 1
+    searching = false
+    pending?.cancel()
+    pending = nil
+    guard !isHidden, !composing else { return }
+    count.stringValue = ""
+    pending = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+      self?.run(UInt32(ANYONE_FIND_FIRST))
+    }
+  }
+
+  func handle(_ event: NSEvent) -> Bool {
+    guard !isHidden, let editor = field.currentEditor(), window?.firstResponder === editor,
+      !composing, event.type == .keyDown,
+      event.modifierFlags.intersection([.option, .control, .command]).isEmpty
+    else { return false }
+    switch event.keyCode {
+    case 36, 76:
+      (window as? WorkspaceWindow)?.holdPopoverKey(event.keyCode)
+      if !event.isARepeat {
+        if event.modifierFlags.contains(.shift) { newer() } else { older() }
+      }
+    case 53:
+      (window as? WorkspaceWindow)?.holdPopoverKey(event.keyCode)
+      close()
+    default: return false
+    }
+    return true
+  }
+
+  @objc private func older() { run(UInt32(ANYONE_FIND_OLDER)) }
+  @objc private func newer() { run(UInt32(ANYONE_FIND_NEWER)) }
+
+  // No polling. Coalesce bursts of visible output and only update counts.
+  func outputChanged() {
+    guard !needle.isEmpty else { return }
+    outputPending = true
+    guard refresh == nil, !searching, pending == nil, !composing else { return }
+    refresh = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+      guard let self else { return }
+      refresh = nil
+      if outputPending && !searching && pending == nil && !composing {
+        run(UInt32(ANYONE_FIND_REFRESH))
+      }
+    }
+  }
+
+  private func run(_ requested: UInt32) {
+    guard let terminal, let input = terminal.inputSession, !composing else { return }
+    pending?.cancel()
+    pending = nil
+    let text = field.stringValue
+    let action = text.utf8.elementsEqual(needle.utf8) ? requested : UInt32(ANYONE_FIND_FIRST)
+    needle = text
+    revision &+= 1
+    let token = revision
+    let query = self.query
+    outputPending = false
+    searching = true
+    terminal.enqueueInput { [weak self, weak terminal] in
+      let result = input.find(text, action: action, query: query)
+      DispatchQueue.main.async {
+        guard let self, token == self.revision, let terminal, self.terminal === terminal else {
+          return
+        }
+        self.searching = false
+        if self.outputPending { self.outputChanged() }
+        let label = result.map { "\($0.index)/\($0.total)" } ?? "—"
+        self.count.stringValue = text.isEmpty ? "" : label
+        self.count.toolTip = result == nil ? "无法查找" : label
+        if action != UInt32(ANYONE_FIND_REFRESH) { terminal.wake(force: true) }
+      }
+    }
+  }
+}

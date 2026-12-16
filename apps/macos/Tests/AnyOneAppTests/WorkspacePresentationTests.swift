@@ -375,7 +375,7 @@ struct WorkspacePresentationTests {
     #expect(WorkspaceShortcut.action(key: "/", modifiers: [.control, .command]) == nil)
     #expect(WorkspaceShortcut.guide.keyLabel == "⌘/")
     #expect(WorkspaceShortcut.sessionMenu.first { $0.action == .activity }?.keyLabel == "⇧⌘J")
-    #expect(WorkspaceShortcut.viewMenu.map(\.keyLabel) == ["⌘+ / ⌘=", "⌘-", "⌘0"])
+    #expect(WorkspaceShortcut.viewMenu.map(\.keyLabel) == ["⌘+ / ⌘=", "⌘-", "⌘0", "⌘F", "⌘↓"])
     let all =
       WorkspaceShortcut.projectMenu + WorkspaceShortcut.sessionMenu + WorkspaceShortcut.viewMenu + [
         .guide
@@ -388,6 +388,10 @@ struct WorkspacePresentationTests {
   }
 
   @Test func appShortcutsPreserveTerminalControlChords() {
+    #expect(WorkspaceShortcut.action(key: "[", modifiers: .command) == .returnFromActivity)
+    #expect(WorkspaceShortcut.action(key: "[", modifiers: .control) == nil)
+    #expect(WorkspaceShortcut.action(key: "f", modifiers: .control) == nil)
+    #expect(WorkspaceShortcut.action(key: "f", modifiers: .command) == .find)
     #expect(WorkspaceShortcut.action(key: "J", modifiers: [.command, .shift]) == .activity)
     #expect(WorkspaceShortcut.action(key: "j", modifiers: .control) == nil)
     #expect(WorkspaceShortcut.action(key: "j", modifiers: .command) == nil)
