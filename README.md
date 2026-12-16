@@ -22,16 +22,16 @@
 
 ## Why anyOne
 
-- **Real native TUIs, native macOS speed.** Runs Claude Code, Codex, Antigravity CLI (agy), pi, and standard login shells directly inside a Metal-accelerated terminal built with Swift, Rust, and `libghostty-vt`—no WebView and no custom chat wrapper. New CLI capabilities work on day one, with reliable CJK/IME input and clipboard image paste.
+- **Use the CLI’s own interface.** Run agents and login shells in a Metal-accelerated terminal built with Swift, Rust, and `libghostty-vt`. It supports CJK input methods and pasting images from the clipboard, without a WebView or a replacement chat interface.
 - **Zero config mutation.** Never writes to `~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`, or files in your repositories. Reusable launch presets—agent, model, thinking level, extra flags, and environment variables—live inside anyOne.
 - **Host, don't orchestrate.** Tracks live session states (running, waiting for input, ready, exited) through terminal protocol handshakes (`OSC 7501`), process lifecycle, and read-only transcripts—never screen-scraping, synthetic keystrokes, or intercepted approval prompts.
-- **Organized by project and worktree.** Groups sessions by project and automatically merges Git worktrees belonging to the same repository, alongside branch and diff summaries. The sidebar surfaces active and waiting sessions so you can jump straight to whichever agent needs you.
-- **Sessions outlive the window.** A lightweight background daemon (`anyoned`) keeps live PTYs running when you quit the app; reopen anyOne to pick up right where you left off. Exited agents can resume with the original CLI from the exit view (or auto-archive once background tasks finish), and closing a session warns about active work before moving it to history.
-- **Local-only quotas and sub-call visibility.** Displays remaining subscription quotas in the title bar from each CLI's existing local records—no extra account polling—plus optional token, cost, and system CPU/memory readouts. When one agent spawns another (such as Claude running `codex exec`), anyOne nests the sub-call under its parent session with readable logs and turn timelines (Codex and agy), while leaving delegation and context entirely to the CLIs.
+- **One project, multiple worktrees.** Sessions from linked Git worktrees appear under the same project in the sidebar. The branch and change summary refer to the project root. anyOne doesn’t merge branches or modify your working trees.
+- **Quit without ending sessions.** The background daemon (`anyoned`) keeps live sessions running when you quit. Reopen anyOne to reconnect. Closing an individual session instead moves it to history, with a warning if work is still running.
+- **Quotas and sub-calls.** See remaining subscription quotas when the CLI reports them, without extra account polling. Token, cost, CPU, and memory readouts are optional. When one agent calls another (for example, Claude running `codex exec`), the sidebar groups detected calls under the parent session. Open a call for available logs and, when verified, a Codex or agy turn timeline.
 
 ## Getting Started
 
-Requires **macOS 14 (Sonoma) or later** on **Apple Silicon**, along with whichever agent CLIs you already use.
+Requires **macOS 14 (Sonoma) or later** on **Apple Silicon**. You can use a shell without installing an agent. To run an agent, install its CLI separately.
 
 Download the latest DMG (`anyOne-*-macos-arm64.dmg`) from [GitHub Releases](https://github.com/JS-banana/anyOne/releases/latest), drag **anyOne** into **Applications**, and open it from there. Release builds are ad-hoc signed rather than Apple-notarized—verify `SHA256SUMS` before opening, and see [Apple's guide to opening apps safely](https://support.apple.com/en-us/102445) if macOS prompts on first launch.
 
@@ -41,7 +41,9 @@ Once open:
 
 1. **Add a project** by dropping a folder onto the sidebar or pressing `⇧⌘O`.
 2. **Start a session** with `⌘N` (default preset), `⇧⌘N` (choose agent, model, and thinking level), or `⌘T` (plain shell). Edit reusable presets in **Settings (设置)** (`⌘,`).
-3. **Stay in flow** by jumping to waiting sessions with `⇧⌘J`, closing with `⌘W`, or reopening from history with `⌘Y` / `⇧⌘T`. Press `⌘/` anytime for all shortcuts.
+3. **Switch and reopen sessions.** Press `⇧⌘J` to jump to an active session, prioritizing requests for input. Close with `⌘W`, browse history with `⌘Y`, or reopen the last closed session with `⇧⌘T`. Press `⌘/` for shortcuts.
+
+When an agent launched directly from anyOne exits and its background tasks finish, press **Return** on the exit screen to continue. The CLI resumes the conversation if it has a recovery record. Otherwise, it starts a new conversation with the original preset. Reopening a plain shell starts a new shell in its launch directory.
 
 Prefer building from source? See [Toolchain & Build](CONTRIBUTING.md#2-工具链与格式) *(in Chinese)*—requires Rust and Xcode 27+ with the Metal toolchain.
 
