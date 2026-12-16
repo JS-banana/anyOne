@@ -812,26 +812,38 @@ impl Runtime {
         Ok(())
     }
 
-    pub(crate) fn find(&self, id: u64, needle: &str, action: u32) -> Result<(usize, usize), Error> {
+    pub(crate) fn find(
+        &self,
+        id: u64,
+        needle: &str,
+        action: u32,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(usize, usize), Error> {
         let screen = self.after_selection_commands(id)?;
-        screen
-            .lock()
-            .unwrap()
-            .start_find(needle, action == crate::ffi::ANYONE_FIND_FIRST)
-            .map_err(|()| Error::System)?;
+        {
+            let mut terminal = screen.lock().unwrap();
+            if cancelled() {
+                return Err(Error::Stopped);
+            }
+            terminal
+                .start_find(needle, action == crate::ffi::ANYONE_FIND_FIRST)
+                .map_err(|()| Error::System)?;
+        }
         if needle.is_empty() {
             return Ok((0, 0));
         }
         loop {
             // No inbox lock and no IO-thread search. Allow input, output and
             // rendering to use the terminal between bounded engine steps.
-            let step = screen
-                .lock()
-                .unwrap()
-                .find_step(action)
-                .map_err(|()| Error::System)?;
-            if let Some(result) = step {
-                return Ok(result);
+            let mut terminal = screen.lock().unwrap();
+            if cancelled() {
+                return Err(Error::Stopped);
+            }
+            if terminal.find_step().map_err(|()| Error::System)? {
+                if cancelled() {
+                    return Err(Error::Stopped);
+                }
+                return terminal.finish_find(action).map_err(|()| Error::System);
             }
         }
     }

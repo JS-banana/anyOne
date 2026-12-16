@@ -11,8 +11,10 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
   private var pending: Task<Void, Never>?
   private var refresh: Task<Void, Never>?
   private var revision: UInt64 = 0
+  private var query = TerminalFindQuery()
   private var needle = ""
   private var searching = false
+  private var outputPending = false
 
   var composing: Bool { (field.currentEditor() as? NSTextView)?.hasMarkedText() == true }
 
@@ -75,12 +77,15 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
 
   func dismiss(restoreFocus: Bool) {
     guard !isHidden else { return }
+    query.cancel()
+    query = TerminalFindQuery()
+    outputPending = false
     pending?.cancel()
     pending = nil
     refresh?.cancel()
     refresh = nil
     revision &+= 1
-    if !needle.isEmpty, let terminal, let input = terminal.inputSession {
+    if let terminal, let input = terminal.inputSession {
       terminal.enqueueInput { _ = input.find("", action: UInt32(ANYONE_FIND_FIRST)) }
     }
     terminal?.findBar = nil
@@ -96,11 +101,13 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
   }
 
   func controlTextDidChange(_ notification: Notification) {
+    query.cancel()
+    query = TerminalFindQuery()
     revision &+= 1
     searching = false
     pending?.cancel()
     pending = nil
-    guard !composing else { return }
+    guard !isHidden, !composing else { return }
     count.stringValue = ""
     pending = Task { [weak self] in
       do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
@@ -132,12 +139,16 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
 
   // No polling. Coalesce bursts of visible output and only update counts.
   func outputChanged() {
-    guard !needle.isEmpty, refresh == nil else { return }
+    guard !needle.isEmpty else { return }
+    outputPending = true
+    guard refresh == nil, !searching, pending == nil, !composing else { return }
     refresh = Task { [weak self] in
       do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
       guard let self else { return }
       refresh = nil
-      if !searching && pending == nil && !composing { run(UInt32(ANYONE_FIND_REFRESH)) }
+      if outputPending && !searching && pending == nil && !composing {
+        run(UInt32(ANYONE_FIND_REFRESH))
+      }
     }
   }
 
@@ -150,14 +161,17 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
     needle = text
     revision &+= 1
     let token = revision
+    let query = self.query
+    outputPending = false
     searching = true
     terminal.enqueueInput { [weak self, weak terminal] in
-      let result = input.find(text, action: action)
+      let result = input.find(text, action: action, query: query)
       DispatchQueue.main.async {
         guard let self, token == self.revision, let terminal, self.terminal === terminal else {
           return
         }
         self.searching = false
+        if self.outputPending { self.outputChanged() }
         let label = result.map { "\($0.index)/\($0.total)" } ?? "—"
         self.count.stringValue = text.isEmpty ? "" : label
         self.count.toolTip = result == nil ? "无法查找" : label

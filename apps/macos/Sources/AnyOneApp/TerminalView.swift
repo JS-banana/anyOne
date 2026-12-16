@@ -493,6 +493,7 @@ final class TerminalView: NSView {
     }
     ready = true
     if !disconnected { setSessionNotice(nil) }
+    onWorkspaceStatusChanged?()
     wake(force: true)
     drawWorkspaceFirstFrame()
   }

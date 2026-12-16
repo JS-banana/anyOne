@@ -1062,7 +1062,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let calls = session.flatMap { snapshotValue?.subcallsBySession[$0.id] } ?? []
     let end = session.flatMap { AgentEnd($0, calls: calls) }
     let hideTerminal = session == nil || end?.showsPage == true
-    if hideTerminal { findBar.dismiss(restoreFocus: false) }
+    let attached =
+      terminal?.hasUsableWorkspaceBinding ?? (snapshotTitleNow != nil && session?.coreID != nil)
+    let searchable = !hideTerminal && attached
+    if titleBar.rootView.hasTerminal != searchable { titleBar.rootView.hasTerminal = searchable }
+    if !searchable { findBar.dismiss(restoreFocus: false) }
     if let terminal, terminal.isHidden != hideTerminal {
       if hideTerminal, window.firstResponder === terminal { window.makeFirstResponder(window) }
       terminal.isHidden = hideTerminal

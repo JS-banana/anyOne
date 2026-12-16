@@ -2027,14 +2027,19 @@ AnyoneStatus anyone_session_scroll_to_bottom(const AnyoneRuntime *rt, uint64_t i
  * OLDER/NEWER wrap, REFRESH updates counts without selecting or scrolling.
  * Empty text releases search state and leaves the current selection intact.
  * Serialize searches per session off the main thread, in input order.
+ * The optional cancellation callback is synchronous. It must not reenter
+ * the runtime. No callback or context is retained after this call.
  *
  * # Safety
  * Pass a live runtime or NULL and at most 4096 readable UTF-8 bytes for the call.
+ * Keep the callback and its context valid for the entire call.
  */
 AnyoneFindResult anyone_session_find(const AnyoneRuntime *rt,
                                      uint64_t id,
                                      AnyoneText text,
-                                     uint32_t action);
+                                     uint32_t action,
+                                     void *context,
+                                     bool (*cancelled)(void*));
 
 /**
  * Copies visible screen text under the session lock; no terminal I/O.

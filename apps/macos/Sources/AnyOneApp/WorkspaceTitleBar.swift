@@ -57,6 +57,7 @@ struct WorkspaceTitleBar: View {
   var backTitle: String?
   var goBack: () -> Void = {}
   var searching = false
+  var hasTerminal = false
   var openFind: () -> Void = {}
   var registerActivity: (NSView) -> Void = { _ in }
   var companionX: CGFloat = 150
@@ -141,7 +142,7 @@ struct WorkspaceTitleBar: View {
               .help("返回 \(backTitle)（⌘[）")
             }
             path(name)
-            if content.title != nil && !searching && pathWidth >= 160 {
+            if hasTerminal && !searching && pathWidth >= 160 {
               Button(action: openFind) {
                 Image(systemName: "magnifyingglass")
                   .font(.system(size: 13, weight: .medium))

@@ -22,6 +22,38 @@ fn screen() -> Terminal {
 }
 
 #[test]
+fn cancelled_search_does_not_scroll_or_replace_the_selection() {
+    use crate::ffi::ANYONE_FIND_FIRST;
+    let rt = Runtime::new(Box::new(|_, _| {}), None).unwrap();
+    let id = rt.replay(b"", SIZE).unwrap();
+    let screen = rt.screen(id).unwrap();
+    {
+        let mut terminal = screen.lock().unwrap();
+        terminal.write(b"target in history\r\n");
+        terminal.write(&b"line\r\n".repeat(3000));
+        terminal.write(b"visible");
+    }
+    let selected = rt.find(id, "visible", ANYONE_FIND_FIRST, || false).unwrap();
+    assert_eq!(selected, (1, 1));
+    let original = screen.lock().unwrap().viewport_offset();
+    let checks = std::cell::Cell::new(0);
+    let result = rt.find(id, "target", ANYONE_FIND_FIRST, || {
+        checks.set(checks.get() + 1);
+        checks.get() == 3
+    });
+    assert_eq!(result, Err(Error::Stopped));
+    assert_eq!(screen.lock().unwrap().viewport_offset(), original);
+    assert_eq!(rt.selection_text(id).unwrap(), "visible");
+    assert_eq!(
+        rt.find(id, "target", ANYONE_FIND_FIRST, || false),
+        Ok((1, 1))
+    );
+    assert!(screen.lock().unwrap().viewport_offset() < original);
+    assert_eq!(rt.selection_text(id).unwrap(), "target");
+    rt.shutdown().unwrap();
+}
+
+#[test]
 fn theme_changes_order_with_new_terminals_and_keep_program_color_overrides() {
     let rt = Runtime::new(Box::new(|_, _| {}), None).unwrap();
     let id = rt.replay(b"", SIZE).unwrap();

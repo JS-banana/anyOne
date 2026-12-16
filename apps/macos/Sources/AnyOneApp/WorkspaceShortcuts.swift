@@ -84,15 +84,35 @@ class WorkspaceWindow: NSWindow {
   // A transient panel can close on key-down. Its repeats and matching
   // release still belong to that gesture, even after the terminal takes focus.
   private var popoverKeys = Set<UInt16>()
+  // The field editor owns the entire press, even when the IME handles
+  // key-down and the terminal becomes first responder before key-up.
+  private var editorKeys = Set<UInt16>()
 
   func holdPopoverKey(_ code: UInt16) { popoverKeys.insert(code) }
 
   override func sendEvent(_ event: NSEvent) {
-    if event.type == .keyUp, popoverKeys.remove(event.keyCode) != nil { return }
-    if event.type == .keyDown, popoverKeys.contains(event.keyCode) {
-      if event.isARepeat { return }
-      // A release may have gone to another window.
-      popoverKeys.remove(event.keyCode)
+    if event.type == .keyUp {
+      let fromEditor = editorKeys.remove(event.keyCode) != nil
+      if popoverKeys.remove(event.keyCode) != nil || (fromEditor && firstResponder is TerminalView)
+      {
+        return
+      }
+    } else if event.type == .keyDown {
+      if event.isARepeat {
+        if popoverKeys.contains(event.keyCode)
+          || (firstResponder is TerminalView && editorKeys.contains(event.keyCode))
+        {
+          return
+        }
+      } else {
+        // The previous release may have gone to another window.
+        popoverKeys.remove(event.keyCode)
+        if (firstResponder as? NSTextView)?.isFieldEditor == true {
+          editorKeys.insert(event.keyCode)
+        } else {
+          editorKeys.remove(event.keyCode)
+        }
+      }
     }
     if event.type == .scrollWheel || event.type == .leftMouseDragged
       || (event.type == .keyDown && firstResponder is TerminalView)

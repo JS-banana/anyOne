@@ -71,21 +71,28 @@ impl Terminal {
 
     /// A bounded step. Release the screen lock between steps, including
     /// between successive loads of scrollback pages.
-    pub(crate) fn find_step(&mut self, action: u32) -> Result<Option<(usize, usize)>, ()> {
+    pub(crate) fn find_step(&mut self) -> Result<bool, ()> {
         let handle = self.search.as_ref().ok_or(())?.0.as_ptr();
         let mut state = 0;
-        // SAFETY: search and terminal are exclusively held until the returned
-        // untracked match has been copied into the terminal selection.
+        // SAFETY: the owning terminal and its search are exclusively held.
         unsafe {
             if ghostty_search_tick(handle, &mut state) != SUCCESS {
                 return Err(());
             }
             match state {
-                0 => return Ok(None), // RUNNING
-                1 if ghostty_search_feed(handle) == SUCCESS => return Ok(None),
-                2 => {} // COMPLETE
-                _ => return Err(()),
+                0 => Ok(false), // RUNNING
+                1 if ghostty_search_feed(handle) == SUCCESS => Ok(false),
+                2 => Ok(true), // COMPLETE
+                _ => Err(()),
             }
+        }
+    }
+
+    pub(crate) fn finish_find(&mut self, action: u32) -> Result<(usize, usize), ()> {
+        let handle = self.search.as_ref().ok_or(())?.0.as_ptr();
+        // SAFETY: search and terminal are exclusively held until the returned
+        // untracked match has been copied into the terminal selection.
+        unsafe {
             let status = match action {
                 ANYONE_FIND_REFRESH => SUCCESS,
                 ANYONE_FIND_NEWER => ghostty_search_select_prev(handle),
@@ -93,7 +100,7 @@ impl Terminal {
             };
             if status == NO_VALUE {
                 self.clear_selection();
-                return Ok(Some((0, 0)));
+                return Ok((0, 0));
             }
             let mut total = 0usize;
             let mut index = 0usize;
@@ -107,7 +114,7 @@ impl Terminal {
             }
             let selected = ghostty_search_get(handle, 4, ptr::from_mut(&mut index).cast());
             if selected == NO_VALUE && action == ANYONE_FIND_REFRESH {
-                return Ok(Some((0, total)));
+                return Ok((0, total));
             }
             if selected != SUCCESS || index >= total {
                 return Err(());
@@ -118,7 +125,7 @@ impl Terminal {
                 }
                 self.update_selection(Some(selection.assume_init()));
             }
-            Ok(Some((index + 1, total)))
+            Ok((index + 1, total))
         }
     }
 }
@@ -130,8 +137,8 @@ mod tests {
     fn find(terminal: &mut Terminal, text: &str, direction: u32) -> (usize, usize) {
         terminal.start_find(text, direction == 0).unwrap();
         for _ in 0..10000 {
-            if let Some(result) = terminal.find_step(direction).unwrap() {
-                return result;
+            if terminal.find_step().unwrap() {
+                return terminal.finish_find(direction).unwrap();
             }
         }
         panic!("find did not finish");

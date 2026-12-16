@@ -308,15 +308,20 @@ pub unsafe extern "C" fn anyone_session_scroll_to_bottom(
 /// OLDER/NEWER wrap, REFRESH updates counts without selecting or scrolling.
 /// Empty text releases search state and leaves the current selection intact.
 /// Serialize searches per session off the main thread, in input order.
+/// The optional cancellation callback is synchronous. It must not reenter
+/// the runtime. No callback or context is retained after this call.
 ///
 /// # Safety
 /// Pass a live runtime or NULL and at most 4096 readable UTF-8 bytes for the call.
+/// Keep the callback and its context valid for the entire call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn anyone_session_find(
     rt: *const AnyoneRuntime,
     id: u64,
     text: AnyoneText,
     action: u32,
+    context: *mut std::ffi::c_void,
+    cancelled: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> bool>,
 ) -> AnyoneFindResult {
     let failed = |status| AnyoneFindResult {
         status,
@@ -336,7 +341,11 @@ pub unsafe extern "C" fn anyone_session_find(
         let Ok(needle) = std::str::from_utf8(bytes) else {
             return failed(AnyoneStatus::AnyoneInvalidArgument);
         };
-        match runtime.find(id, needle, action) {
+        let cancelled = || {
+            // SAFETY: callback and its context are borrowed for this call only.
+            cancelled.is_some_and(|check| unsafe { check(context) })
+        };
+        match runtime.find(id, needle, action, cancelled) {
             Ok((index, total)) => AnyoneFindResult {
                 status: AnyoneStatus::AnyoneOk,
                 index,
