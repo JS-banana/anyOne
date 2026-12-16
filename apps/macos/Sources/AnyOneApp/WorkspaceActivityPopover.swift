@@ -18,7 +18,8 @@ extension WorkspaceSidebarContent {
       for (index, row) in group.sessions.enumerated() {
         guard let kind = row.activity else { continue }
         let detail = kind == .working && !row.status.running ? "子调用运行中" : row.status.text
-        let context = [row.directory, "第 \(index + 1) 项"].compactMap { $0 }.joined(separator: " · ")
+        let context = [row.directoryLabel, "第 \(index + 1) 项"].compactMap { $0 }.joined(
+          separator: " · ")
         items[kind, default: []].append(
           WorkspaceActivityItem(
             id: row.id, title: row.title, project: "\(group.name) · \(context)",

@@ -28,6 +28,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var sidebarTarget: Bool?
   private var sidebarCollapseObservation: NSKeyValueObservation?
   private(set) var snapshotValue: WorkspaceSnapshot?
+  private var directoryChecks = WorkspaceDirectoryChecks()
   private(set) var selection: UUID?
   private(set) var selectionRevision: UInt64 = 0
   private(set) var workspace: WorkspaceRuntime?
@@ -355,8 +356,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
     return true
   }
 
-  var workingDirectory: String? { titleContent.directory }
-
   var canFind: Bool {
     guard let terminal else { return false }
     return !terminal.isHidden && terminal.hasUsableWorkspaceBinding && !terminal.hasMarkedText()
@@ -424,27 +423,65 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func showPathMenu() {
-    guard let path = workingDirectory, let anchor = pathAnchor, window.attachedSheet == nil else {
+    guard let menu = pathMenu(), let anchor = pathAnchor, window.attachedSheet == nil else {
       return
     }
-    let menu = NSMenu()
-    menu.autoenablesItems = false
-    let item = menu.addItem(
-      withTitle: "在访达中显示", action: #selector(revealWorkingDirectory(_:)), keyEquivalent: "")
-    item.target = self
-    item.representedObject = path
-    item.toolTip = path
     menu.popUp(
       positioning: nil, at: NSPoint(x: anchor.bounds.minX, y: anchor.bounds.maxY), in: anchor)
   }
 
-  @objc private func revealWorkingDirectory(_ sender: NSMenuItem) {
-    guard let path = sender.representedObject as? String, workingDirectory == path,
+  private enum PathAction { case reveal, copy, launch, changes }
+
+  func pathMenu() -> NSMenu? {
+    guard let directory = titleContent.directory else { return nil }
+    let menu = NSMenu()
+    menu.autoenablesItems = false
+    func add(_ title: String, _ symbol: String, _ action: PathAction) {
+      let item = menu.addItem(
+        withTitle: title, action: #selector(runPathAction(_:)), keyEquivalent: "")
+      item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+      item.target = self
+      item.representedObject = (directory, action)
+      item.toolTip = WorkspaceDirectory.display(
+        action == .changes ? directory.root : directory.path)
+    }
+    let path = WorkspaceDirectory.display(directory.path)
+    let shortPath = path.count > 52 ? "…" + path.suffix(51) : path
+    let scope = directory.isRoot ? "项目根目录" : "会话启动目录"
+    menu.addItem(.sectionHeader(title: "\(scope)  \(shortPath)"))
+    add("在访达中显示", "folder", .reveal)
+    add("拷贝目录路径", "doc.on.doc", .copy)
+    add("在此目录新建会话…", "plus", .launch)
+    if selectedGitProject != nil {
+      menu.addItem(.separator())
+      add("查看项目根目录改动", "square.stack.3d.up", .changes)
+    }
+    return menu
+  }
+
+  @objc private func runPathAction(_ sender: NSMenuItem) {
+    guard let (directory, action) = sender.representedObject as? (WorkspaceDirectory, PathAction),
+      titleContent.directory?.hasSameDestination(as: directory) == true, window.isVisible,
       window.attachedSheet == nil
     else { return }
+    let path = directory.path
+    switch action {
+    case .copy:
+      copyWorkspacePath(path)
+      return
+    case .launch:
+      guard !findBar.composing, terminal?.hasMarkedText() != true else { return }
+      showProfiles(for: directory.projectID, cwd: path)
+      return
+    case .changes:
+      if selectedGitProject?.id == directory.projectID { openChanges(directory.projectID) }
+      return
+    case .reveal: break
+    }
     Task { [weak self] in
       let url = await onUtility { Self.existingDirectory(path) }
-      guard let self, self.workingDirectory == path, self.window.isVisible,
+      guard let self, self.titleContent.directory?.hasSameDestination(as: directory) == true,
+        self.window.isVisible,
         self.window.attachedSheet == nil
       else { return }
       guard let url else {
@@ -460,7 +497,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let project = currentProject
     if sidebarState.currentProjectID != project?.id { sidebarState.currentProjectID = project?.id }
     let content = WorkspaceTitleBarContent(
-      project: project, session: selectedSession,
+      project: project, session: selectedSession, rootAliases: directoryChecks.rootAliases,
       quotas: snapshotValue?.quotas ?? [], now: now, display: quotaPreferences)
     if titleBar.rootView.content != content { titleBar.rootView.content = content }
     let back = returnSession.map { session in
@@ -744,10 +781,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let preferredProject = selectedSession?.projectID
     snapshotValue = snapshot
     if returnSession == nil { activityOrigin = nil }
+    if workspace != nil { checkDirectoryAliases(in: snapshot) }
     updateSystemMetrics(snapshot.system)
-    if let project = changesPopover?.state.project,
-      !snapshot.projects.contains(where: { $0.id == project })
-    {
+    if let changes = changesPopover, !changes.state.matchesProject(in: snapshot) {
       changesPopover?.close()
     }
     if selection != nil, selectedSession == nil {
@@ -1050,6 +1086,17 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if welcome.rootView.project != project { welcome.rootView.project = project }
   }
 
+  private func checkDirectoryAliases(in snapshot: WorkspaceSnapshot) {
+    let pending = directoryChecks.update(snapshot)
+    guard !pending.isEmpty else { return }
+    Task { [weak self] in
+      let aliases = await onUtility { pending.filter { $0.value.directory.refersToRoot() } }
+      guard let self, self.directoryChecks.accept(aliases) else { return }
+      self.updateSidebar()
+      self.updateTitle()
+    }
+  }
+
   private func updateWorkspacePresentation() {
     updateSidebar()
     updateTitle()
@@ -1123,7 +1170,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateSubcallObservation()
     let updated = WorkspaceSidebarContent(
       snapshot: snapshotValue, collapsed: sidebarPreferences.collapsed, selected: selection,
-      showCompanion: showsCompanion)
+      showCompanion: showsCompanion, rootAliases: directoryChecks.rootAliases)
     if sidebarState.content != updated {
       sidebarState.content = updated
       updateActivity()
@@ -1654,14 +1701,14 @@ extension MainWindow {
       let project = snapshotValue?.projects.first(where: { $0.id == id }),
       project.git.state != AnyoneGitNotRepository.rawValue
     else { return }
-    if changesPopover?.state.project == id { return }
+    if changesPopover?.state.project.id == id { return }
     closePicker()
     shortcutGuide?.close()
     companionPopover?.close()
     quotaPopover?.close()
     historyPopover?.close()
     changesPopover?.close()
-    let changes = WorkspaceChangesPopover(project: id, name: project.name)
+    let changes = WorkspaceChangesPopover(project: project, owner: window)
     changesPopover = changes
     changes.onDismiss = { [weak self, weak changes] in
       guard let self, self.changesPopover === changes else { return }
@@ -1669,7 +1716,10 @@ extension MainWindow {
       self.restoreTerminalFocusIfNeeded()
     }
     changes.state.onOpen = { [weak self, weak changes] file in
-      changes?.close()
+      guard let self, let changes, self.changesPopover === changes,
+        let snapshot = self.snapshotValue, changes.state.matchesProject(in: snapshot)
+      else { return }
+      changes.close()
       Task { [weak self] in
         let opened = await onUtility { NSWorkspace.shared.open(file.url(in: project.root)) }
         if !opened {
@@ -1791,9 +1841,9 @@ extension MainWindow {
 
   func snapshotChangesPNG(project: Int64, list: WorkspaceGitChanges) -> Data? {
     guard let container = window.contentView,
-      let name = snapshotValue?.projects.first(where: { $0.id == project })?.name
+      let source = snapshotValue?.projects.first(where: { $0.id == project })
     else { return nil }
-    let state = WorkspaceChangesState(project: project, name: name)
+    let state = WorkspaceChangesState(project: source)
     state.receive(list, finished: true)
     let view = WorkspaceChangesHostingView(state: state)
     view.layer?.borderWidth = 1

@@ -42,11 +42,7 @@ struct WorkspaceGitChanges: Equatable, Sendable {
 
     var id: [UInt8] { path }
     var displayPath: String {
-      String(decoding: path, as: UTF8.self)
-        .replacingOccurrences(of: "\\", with: "\\\\")
-        .replacingOccurrences(of: "\n", with: "\\n")
-        .replacingOccurrences(of: "\r", with: "\\r")
-        .replacingOccurrences(of: "\t", with: "\\t")
+      WorkspaceDirectory.display(String(decoding: path, as: UTF8.self))
     }
 
     var status: (letter: String, accessibility: String) {

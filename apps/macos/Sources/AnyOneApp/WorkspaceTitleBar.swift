@@ -184,7 +184,8 @@ struct WorkspaceTitleBar: View {
   }
 
   private func path(_ name: String) -> some View {
-    let help = [content.path, content.directory, content.pools.isEmpty ? content.metricsHelp : nil]
+    let location = content.directory?.description
+    let help = [content.path, location, content.pools.isEmpty ? content.metricsHelp : nil]
       .compactMap { $0 }.joined(separator: "\n")
     return Button(action: openPath) {
       ViewThatFits(in: .horizontal) {
@@ -205,8 +206,11 @@ struct WorkspaceTitleBar: View {
     .buttonStyle(.plain)
     .disabled(content.directory == nil)
     .accessibilityLabel(content.path)
-    .accessibilityValue(content.pools.isEmpty ? content.metricsValue ?? "" : "")
-    .accessibilityHint("打开路径菜单，在访达中显示工作目录")
+    .accessibilityValue(
+      [location, content.pools.isEmpty ? content.metricsValue : nil].compactMap { $0 }
+        .joined(separator: "，")
+    )
+    .accessibilityHint("打开目录菜单，可在访达中显示、拷贝路径或在此新建会话")
     .help(help)
     .background(WorkspaceControlAnchor(register: registerPath).allowsHitTesting(false))
     .frame(maxWidth: .infinity, alignment: .leading)

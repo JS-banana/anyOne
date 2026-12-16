@@ -2,6 +2,12 @@ import AppKit
 import Observation
 import SwiftUI
 
+@MainActor
+func copyWorkspacePath(_ path: String, to board: NSPasteboard = .general) {
+  board.clearContents()
+  if !board.setString(path, forType: .string) { NSSound.beep() }
+}
+
 struct WorkspaceControlAnchor: NSViewRepresentable {
   let register: (NSView) -> Void
 
@@ -66,24 +72,34 @@ struct WorkspaceGitSummaryRow: View {
 @MainActor
 @Observable
 final class WorkspaceChangesState {
-  let project: Int64
-  let name: String
+  let project: WorkspaceSnapshot.Project
   private(set) var list: WorkspaceGitChanges?
   private(set) var selected: WorkspaceGitChanges.File.ID?
   private(set) var loading = true
+  @ObservationIgnored weak var owner: WorkspaceWindow?
   @ObservationIgnored var onOpen: (WorkspaceGitChanges.File) -> Void = { _ in }
   @ObservationIgnored var onClose: () -> Void = {}
 
-  init(project: Int64, name: String) {
+  init(project: WorkspaceSnapshot.Project) {
     self.project = project
-    self.name = name
+  }
+
+  func matchesProject(in snapshot: WorkspaceSnapshot) -> Bool {
+    snapshot.projects.contains {
+      $0.id == project.id && $0.root.utf8.elementsEqual(project.root.utf8)
+    }
   }
 
   func receive(_ list: WorkspaceGitChanges?, finished: Bool) {
-    if list != nil || finished { self.list = list }
+    guard loading, list != nil || finished else { return }
+    let firstResult = self.list?.files.contains(where: \.available) != true
+    self.list = list
     if finished { loading = false }
-    if self.list?.files.contains(where: { $0.id == selected && $0.available }) != true {
-      selected = self.list?.files.first(where: \.available)?.id
+    if firstResult {
+      selected = list?.files.first(where: \.available)?.id
+    } else if list?.files.contains(where: { $0.id == selected && $0.available }) != true {
+      // The refresh must not retarget an imminent Return to another file.
+      selected = nil
     }
   }
 
@@ -95,20 +111,39 @@ final class WorkspaceChangesState {
     case 125: move(1)
     case 126: move(-1)
     case 36, 76:
-      if let file = list?.files.first(where: { $0.id == selected }) { open(file) }
-    case 53: onClose()
+      owner?.holdPopoverKey(event.keyCode)
+      if !event.isARepeat, let file = list?.files.first(where: { $0.id == selected }) { open(file) }
+    case 53:
+      owner?.holdPopoverKey(event.keyCode)
+      onClose()
     default: return false
     }
     return true
   }
 
   func open(_ file: WorkspaceGitChanges.File) {
-    if file.available { onOpen(file) }
+    if let current = list?.files.first(where: { $0.id == file.id && $0.available }) {
+      onOpen(current)
+    }
+  }
+
+  func copyPath(
+    of file: WorkspaceGitChanges.File, relative: Bool, to board: NSPasteboard = .general
+  ) {
+    // Use the clicked row's original bytes. Display text can contain escapes
+    // or replacement characters and is never a filesystem path.
+    guard list?.files.contains(where: { $0.id == file.id && $0.available }) == true,
+      let path = String(bytes: file.path, encoding: .utf8)
+    else { return }
+    let prefix = project.root.hasSuffix("/") ? project.root : project.root + "/"
+    copyWorkspacePath(relative ? path : prefix + path, to: board)
   }
 
   private func move(_ step: Int) {
     let selectable = list?.files.filter(\.available) ?? []
-    guard let index = selectable.firstIndex(where: { $0.id == selected }) else { return }
+    guard !selectable.isEmpty else { return }
+    let index =
+      selectable.firstIndex(where: { $0.id == selected }) ?? (step > 0 ? -1 : selectable.count)
     selected = selectable[min(max(index + step, 0), selectable.count - 1)].id
   }
 }
@@ -118,20 +153,30 @@ struct WorkspaceChangesView: View {
   let state: WorkspaceChangesState
 
   static func height(for list: WorkspaceGitChanges?) -> CGFloat {
-    guard let list, !list.files.isEmpty else { return 74 }
-    return 48 + min(CGFloat(list.files.count) * 26, 312) + (list.omitted > 0 ? 22 : 0)
+    guard let list, !list.files.isEmpty else { return 94 }
+    return 68 + min(CGFloat(list.files.count) * 26, 312) + (list.omitted > 0 ? 22 : 0)
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      HStack {
-        Text("文件改动").font(.system(size: 13, weight: .semibold))
-        Text(state.name)
+      VStack(alignment: .leading, spacing: 4) {
+        HStack {
+          Text("项目根目录改动").font(.system(size: 13, weight: .semibold)).fixedSize()
+          Text(verbatim: state.project.name)
+            .font(.system(size: 12)).foregroundStyle(.secondary)
+            .lineLimit(1).truncationMode(.middle)
+          Spacer(minLength: 0)
+          if state.selected != nil {
+            Text("右键拷贝路径").font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
+          }
+        }
+        let root = WorkspaceDirectory.display(state.project.root)
+        Text(verbatim: root)
           .font(.system(size: 11))
           .foregroundStyle(.secondary)
           .lineLimit(1)
           .truncationMode(.middle)
-        Spacer(minLength: 0)
+          .help(root)
       }
       .accessibilityAddTraits(.isHeader)
       if let list = state.list, !list.files.isEmpty {
@@ -189,6 +234,15 @@ struct WorkspaceChangesView: View {
     }
     .buttonStyle(.plain)
     .disabled(!file.available)
+    .contextMenu {
+      if file.available {
+        let canCopy = String(bytes: file.path, encoding: .utf8) != nil
+        Button("拷贝项目相对路径") { state.copyPath(of: file, relative: true) }
+          .disabled(!canCopy)
+        Button("拷贝完整路径") { state.copyPath(of: file, relative: false) }
+          .disabled(!canCopy)
+      }
+    }
     .help(file.displayPath)
     .accessibilityLabel("\(file.displayPath)，\(file.status.accessibility)")
     .accessibilityValue(file.accessibilityLineCounts)
@@ -229,8 +283,9 @@ final class WorkspaceChangesPopover: NSObject, NSPopoverDelegate {
   private let hosting: WorkspaceChangesHostingView
   var onDismiss: () -> Void = {}
 
-  init(project: Int64, name: String) {
-    state = WorkspaceChangesState(project: project, name: name)
+  init(project: WorkspaceSnapshot.Project, owner: WorkspaceWindow) {
+    state = WorkspaceChangesState(project: project)
+    state.owner = owner
     hosting = WorkspaceChangesHostingView(state: state)
     super.init()
     let controller = NSViewController()

@@ -220,7 +220,7 @@ struct WorkspaceTitleBarTests {
       snapshot: .init(
         projects: [project], profiles: [], sessions: [client, archive], runningCount: 0,
         preventSleep: false, focused: client.id, appActive: true, environmentRefresh: nil))
-    #expect(sidebar.groups.first?.sessions.map(\.directory) == [first.folder, second.folder])
+    #expect(sidebar.groups.first?.sessions.map(\.directoryLabel) == [first.folder, second.folder])
     #expect(populated.outputSpeed == "94.4 t/s")
     #expect(first.outputSpeed == nil && second.outputSpeed == nil)
     var noSpeed = populatedSession
@@ -380,20 +380,111 @@ struct WorkspaceTitleBarTests {
         .accounts.first?.primary.first?.remainingText == "85%")
   }
 
+  @Test func onlyTheProjectRootCanShowItsGitBranchAndDirtyMarker() {
+    let root = Content(project: project)
+    #expect(root.branch == "main*" && root.directory?.label == nil)
+    let nested = Content(project: project, session: session(cwd: "/project/apps/界面"))
+    #expect(nested.directory?.label == "apps/界面")
+    #expect(nested.path.hasPrefix("one-rust › apps/界面 › Claude"))
+    #expect(nested.branch == nil)
+    let external = Content(project: project, session: session("shell", cwd: "/project-wt/fix"))
+    #expect(external.directory?.label == "project-wt/fix")
+    #expect(external.branch == nil && !external.path.contains("main"))
+    for cwd in ["", "relative", "/project/\0bad"] {
+      let invalid = Content(project: project, session: session(cwd: cwd))
+      #expect(invalid.directory == nil && invalid.branch == nil)
+    }
+  }
+
+  @Test func aDelayedAliasCheckCannotRelabelAReopenedSession() {
+    let source = session(cwd: "/alias")
+    func snapshot(_ sessions: [WorkspaceSnapshot.Session]) -> WorkspaceSnapshot {
+      WorkspaceSnapshot(
+        projects: [project], profiles: [], sessions: sessions, runningCount: 0,
+        preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil)
+    }
+    var checks = WorkspaceDirectoryChecks()
+    let first = checks.update(snapshot([source]))
+    #expect(first.count == 1)
+    let unchanged = checks.update(snapshot([source]))
+    #expect(unchanged.isEmpty)
+    _ = checks.update(snapshot([]))
+    let reopened = checks.update(snapshot([source]))
+    #expect(reopened.count == 1)
+    let acceptedOld = checks.accept(first)
+    #expect(!acceptedOld)
+    #expect(checks.rootAliases.isEmpty)
+    let acceptedNew = checks.accept(reopened)
+    #expect(acceptedNew)
+    #expect(checks.rootAliases == [source.id])
+    _ = checks.update(snapshot([]))
+    #expect(checks.rootAliases.isEmpty)
+  }
+
+  @Test func resolvingAnAliasUpdatesTheBranchWithoutRetargetingPathActions() throws {
+    let source = session(cwd: "/alias")
+    let pending = Content(project: project, session: source)
+    let verified = Content(project: project, session: source, rootAliases: [source.id])
+    #expect(pending.branch == nil && verified.branch == "main*")
+    let destination = try #require(pending.directory)
+    #expect(verified.directory != destination)
+    #expect(verified.directory?.hasSameDestination(as: destination) == true)
+    #expect(verified.directory?.path == "/alias")
+    let other = Content(project: project, session: session(cwd: "/other"))
+    #expect(other.directory?.hasSameDestination(as: destination) == false)
+  }
+
+  @Test func sidebarAndPathMenuUseTheSameDirectoryWithoutRenamingSessions() throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: NSSize(width: 900, height: 600))
+    defer { main.window.close() }
+    let first = session("shell", cwd: "/other/a/app")
+    let second = session("shell", cwd: "/other/b/app")
+    let third = session("shell", cwd: "/project/one\nline")
+    let snapshot = WorkspaceSnapshot(
+      projects: [project], profiles: [], sessions: [first, second, third, session("shell")],
+      runningCount: 0, preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil)
+    let group = try #require(WorkspaceSidebarContent(snapshot: snapshot).groups.first)
+    #expect(group.git.branch == "main" && group.git.changedFiles == 12)
+    #expect(group.sessions.map(\.title) == Array(repeating: "终端", count: 4))
+    #expect(
+      group.sessions.map(\.directoryLabel) == ["a/app", "b/app", "one\\nline", "project"])
+    main.showSnapshot(snapshot, selected: third.id, collapsed: [1], now: now, preview: nil)
+    let menu = try #require(main.pathMenu())
+    #expect(main.titleContent.branch == nil)
+    #expect(main.titleContent.directory == group.sessions[2].directory)
+    #expect(main.titleContent.directory?.path == third.cwd)
+    #expect(menu.items.first?.title == "会话启动目录  /project/one\\nline")
+    #expect(menu.item(withTitle: "在此目录新建会话…")?.toolTip == "/project/one\\nline")
+    #expect(menu.item(withTitle: "查看项目根目录改动")?.toolTip == project.root)
+    main.selectSession(first.id)
+    #expect(main.titleContent.directory?.label == "a/app")
+    main.selectSession(try #require(snapshot.sessions.last?.id))
+    #expect(main.titleContent.branch == "main*")
+    #expect(main.pathMenu()?.items.first?.title == "项目根目录  /project")
+    var plain = project
+    plain.git.state = AnyoneGitNotRepository.rawValue
+    main.updateWorkspace(
+      WorkspaceSnapshot(
+        projects: [plain], profiles: [], sessions: snapshot.sessions, runningCount: 0,
+        preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil))
+    #expect(main.pathMenu()?.item(withTitle: "查看项目根目录改动") == nil)
+  }
+
   @Test func folderUsesTheSelectedWorkingDirectoryAndFallsBackToTheProject() {
     _ = NSApplication.shared
     let main = MainWindow(size: NSSize(width: 720, height: 440))
     defer { main.window.close() }
-    #expect(main.workingDirectory == nil)
+    #expect(main.titleContent.directory?.path == nil)
     let source = session("shell")
     let other = WorkspaceSnapshot.Project(id: 1, name: "one-rust", root: "/checkout")
     let content = WorkspaceSnapshot(
       projects: [other], profiles: [], sessions: [source],
       runningCount: 0, preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil)
     main.updateWorkspace(content)
-    #expect(main.workingDirectory == "/checkout")
+    #expect(main.titleContent.directory?.path == "/checkout")
     main.selectSession(source.id)
-    #expect(main.workingDirectory == source.cwd)
+    #expect(main.titleContent.directory?.path == source.cwd)
     #expect(MainWindow.existingDirectory("file://something") == nil)
   }
 
