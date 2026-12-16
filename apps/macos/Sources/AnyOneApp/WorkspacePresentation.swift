@@ -36,16 +36,6 @@ struct WorkspaceSessionStatus: Equatable {
 }
 
 extension WorkspaceSnapshot.Session {
-  // The launch directory is recorded. A later cd in a shell is not.
-  func directoryLabel(root: String) -> String? {
-    guard cwd.hasPrefix("/") else { return nil }
-    if cwd == "/" { return "/" }
-    if cwd == root { return String(cwd.split(separator: "/").last ?? "/") }
-    let prefix = root == "/" ? root : root + "/"
-    if cwd.hasPrefix(prefix) { return String(cwd.dropFirst(prefix.count)) }
-    return cwd.split(separator: "/").suffix(2).joined(separator: "/")
-  }
-
   var activeModel: String? {
     if agentKind == "shell" && shellAgent == nil { return nil }
     if let model = usage.observedModel, !model.isEmpty { return model }
@@ -60,6 +50,122 @@ extension WorkspaceSnapshot.Session {
     let name = AgentAppearance.displayedModel(activeModel, showing: badge)
     let parts = [name, badge].compactMap { $0 }.filter { !$0.isEmpty }
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
+  }
+}
+
+// Git summaries are collected at the project root. The snapshot knows the
+// launch directory, not the branch of another checkout or a shell's later cd.
+struct WorkspaceDirectory: Equatable, Sendable {
+  let projectID: Int64
+  let root: String
+  let path: String
+  let isRoot: Bool
+
+  init?(
+    project: WorkspaceSnapshot.Project, session: WorkspaceSnapshot.Session?,
+    rootAliases: Set<UUID> = []
+  ) {
+    if let session, session.projectID != project.id { return nil }
+    let path = session?.cwd ?? project.root
+    guard path.hasPrefix("/"), !path.contains("\0") else { return nil }
+    projectID = project.id
+    root = project.root
+    self.path = path
+    isRoot =
+      path.utf8.elementsEqual(root.utf8) || session.map { rootAliases.contains($0.id) } == true
+  }
+
+  // Called on a utility queue only. Keep the original spelling for actions.
+  func refersToRoot() -> Bool {
+    let project = URL(filePath: root, directoryHint: .isDirectory).resolvingSymlinksInPath()
+    let directory = URL(filePath: path, directoryHint: .isDirectory).resolvingSymlinksInPath()
+    var relationship = FileManager.URLRelationship.other
+    do {
+      try FileManager.default.getRelationship(
+        &relationship, ofDirectoryAt: project, toItemAt: directory)
+      return relationship == .same
+    } catch {
+      return false
+    }
+  }
+
+  var description: String {
+    (isRoot ? "项目根目录 " : "会话启动目录 ") + Self.display(path)
+  }
+
+  var label: String? {
+    guard !isRoot else { return nil }
+    let prefix = root == "/" ? "/" : root + "/"
+    if path.utf8.starts(with: prefix.utf8), path.utf8.count > prefix.utf8.count {
+      return Self.display(String(decoding: path.utf8.dropFirst(prefix.utf8.count), as: UTF8.self))
+    }
+    // Sibling checkouts often share a leaf name. Keep its parent as well.
+    if path == "/" { return path }
+    return Self.display(path.split(separator: "/").suffix(2).joined(separator: "/"))
+  }
+
+  // A root alias can be confirmed while the menu is tracking. Its commands
+  // are still valid if the exact project and original path haven't changed.
+  func hasSameDestination(as other: Self) -> Bool {
+    projectID == other.projectID && root.utf8.elementsEqual(other.root.utf8)
+      && path.utf8.elementsEqual(other.path.utf8)
+  }
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.isRoot == rhs.isRoot && lhs.hasSameDestination(as: rhs)
+  }
+
+  static func display(_ path: String) -> String {
+    path.replacingOccurrences(of: "\\", with: "\\\\")
+      .replacingOccurrences(of: "\n", with: "\\n")
+      .replacingOccurrences(of: "\r", with: "\\r")
+      .replacingOccurrences(of: "\t", with: "\\t")
+  }
+}
+
+// Continuing a conversation can replace the run without removing the row.
+// Only a check for this binding and run may confirm a root alias.
+struct WorkspaceDirectoryChecks {
+  struct Request: Sendable {
+    let directory: WorkspaceDirectory
+    let coreID: UInt64?
+    let finishedRunUS: Int64
+    let token = UUID()
+  }
+
+  private var current: [UUID: Request] = [:]
+  private(set) var rootAliases: Set<UUID> = []
+
+  mutating func update(_ snapshot: WorkspaceSnapshot) -> [UUID: Request] {
+    let projects = Dictionary(uniqueKeysWithValues: snapshot.projects.map { ($0.id, $0) })
+    var checks: [UUID: Request] = [:]
+    var pending: [UUID: Request] = [:]
+    for session in snapshot.sessions {
+      guard let project = projects[session.projectID],
+        let directory = WorkspaceDirectory(project: project, session: session),
+        !directory.isRoot
+      else { continue }
+      if let previous = current[session.id], previous.directory == directory,
+        previous.coreID == session.coreID, previous.finishedRunUS == session.finishedRunUS
+      {
+        checks[session.id] = previous
+      } else {
+        let request = Request(
+          directory: directory, coreID: session.coreID, finishedRunUS: session.finishedRunUS)
+        checks[session.id] = request
+        pending[session.id] = request
+        rootAliases.remove(session.id)
+      }
+    }
+    current = checks
+    rootAliases.formIntersection(checks.keys)
+    return pending
+  }
+
+  mutating func accept(_ aliases: [UUID: Request]) -> Bool {
+    let verified = aliases.filter { current[$0.key]?.token == $0.value.token }
+    rootAliases.formUnion(verified.keys)
+    return !verified.isEmpty
   }
 }
 
@@ -400,8 +506,7 @@ struct WorkspaceSidebarContent: Equatable {
     let closeTitle: String?
     let unread: Bool
     let model: String?
-    let cwd: String
-    let directory: String?
+    let directory: WorkspaceDirectory?
     let lastActive: Date
     let subcalls: [WorkspaceSnapshot.Subcall]
     let extraRunningSubcalls: Int
@@ -410,6 +515,14 @@ struct WorkspaceSidebarContent: Equatable {
     var inShell = false
     var hasExited = false
     var archivableRun: WorkspaceSnapshot.FinishedRun?
+
+    var directoryLabel: String? {
+      guard let directory else { return nil }
+      if directory.isRoot && agent == "shell" {
+        return WorkspaceDirectory.display(String(directory.path.split(separator: "/").last ?? "/"))
+      }
+      return directory.label
+    }
 
     var runningSubcalls: Int {
       WorkspacePresentation.runningSubcalls(subcalls, extra: extraRunningSubcalls)
@@ -507,7 +620,7 @@ struct WorkspaceSidebarContent: Equatable {
 
   init(
     snapshot: WorkspaceSnapshot? = nil, collapsed: Set<Int64> = [], selected: UUID? = nil,
-    showCompanion: Bool = true
+    showCompanion: Bool = true, rootAliases: Set<UUID> = []
   ) {
     self.selected = selected
     daemonOutdated = snapshot?.daemonOutdated ?? false
@@ -559,9 +672,8 @@ struct WorkspaceSidebarContent: Equatable {
             closeTitle: close?.title,
             unread: session.unread,
             model: session.modelSummary,
-            cwd: session.cwd,
-            directory: session.displayedAgent == "shell" || session.cwd != project.root
-              ? session.directoryLabel(root: project.root) : nil,
+            directory: WorkspaceDirectory(
+              project: project, session: session, rootAliases: rootAliases),
             lastActive: session.lastActiveAt,
             subcalls: calls,
             extraRunningSubcalls: session.extraRunningSubcalls,

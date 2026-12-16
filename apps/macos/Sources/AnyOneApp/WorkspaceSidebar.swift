@@ -556,7 +556,8 @@ struct WorkspaceSidebar: View {
               .fixedSize()
           }
           HStack(spacing: 5) {
-            if row.agent != "shell" || !row.status.ready || row.directory == nil {
+            let label = row.directoryLabel
+            if row.agent != "shell" || !row.status.ready || label == nil {
               statusDot(row.status)
               Text(row.status.unreadResult ? "未读" : row.status.text)
                 .help(row.status.text)
@@ -568,13 +569,12 @@ struct WorkspaceSidebar: View {
                 )
                 .fixedSize()
             }
-            if let directory = row.directory {
+            if let label {
               Image(systemName: "folder")
                 .accessibilityHidden(true)
-              Text(verbatim: directory)
+              Text(verbatim: label)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .help("启动目录：\(row.cwd)")
             } else if let model = row.model, !model.isEmpty {
               Text("·").accessibilityHidden(true)
               Text(model)
@@ -624,14 +624,16 @@ struct WorkspaceSidebar: View {
       return .handled
     }
     .padding(.leading, 24)
-    .help([row.title, row.cwd, row.model].compactMap { $0 }.joined(separator: "\n"))
+    .help(
+      [row.title, row.directory?.description, row.model].compactMap { $0 }.joined(separator: "\n")
+    )
     .accessibilityLabel(row.title)
     .accessibilityValue(
       [
         AgentAppearance.name(row.agent), row.status.text,
         row.unread && !row.status.unreadResult ? "未读" : nil, row.model,
         row.inShell ? "终端内运行" : nil, row.isDefault ? "默认预设" : nil,
-        row.directory == nil ? nil : "启动目录 \(row.cwd)", timestamp, hint?.help,
+        row.directory?.description, timestamp, hint?.help,
       ]
       .compactMap { $0 }.joined(separator: "，")
     )

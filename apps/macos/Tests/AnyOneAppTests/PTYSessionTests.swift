@@ -666,6 +666,29 @@ extension PTYSessionTests {
     }
   }
 
+  @Test @MainActor func aProjectRootAliasKeepsItsLaunchPathAndShowsProjectContext() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let root = URL(filePath: project.root, directoryHint: .isDirectory)
+      let alias = root.deletingLastPathComponent().appendingPathComponent("alias")
+      try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+      window.createSession(project: project.id, cwd: alias.path, profile: preset.id)
+      try await until {
+        window.titleContent.directory?.path == alias.path
+          && window.titleContent.directory?.isRoot == true
+      }
+      let source = try #require(window.selection)
+      #expect(window.selectedSession?.cwd == alias.path)
+      #expect(window.titleContent.directory?.label == nil)
+      #expect(window.pathMenu()?.item(withTitle: "在此目录新建会话…")?.toolTip == alias.path)
+      window.createSession(project: project.id, cwd: cwd.path, profile: preset.id)
+      try await until { window.selectedSession?.cwd == cwd.path }
+      #expect(window.titleContent.directory?.isRoot == false)
+      window.selectSession(source)
+      #expect(window.titleContent.directory?.isRoot == true)
+      #expect(workspace.snapshot?.sessions.count == 2)
+    }
+  }
+
   @Test @MainActor func terminalButtonAndShortcutUseTheProjectOrSelectedWorkingDirectory()
     async throws
   {
@@ -980,7 +1003,9 @@ extension PTYSessionTests {
       view.noteInteraction(submitted: true)
       view.whenSafeToPresent { offers.append("composing") }
       #expect(view.hasMarkedText())
+      #expect(!controller.canOpenDirectoryPanel)
       view.unmarkText()
+      #expect(controller.canOpenDirectoryPanel)
       view.whenSafeToPresent { offers.append("idle") }
       try await until { offers.contains("idle") }
       #expect(offers == ["idle"])
@@ -1357,6 +1382,10 @@ extension PTYSessionTests {
         "拼", selectedRange: NSRange(location: 1, length: 0),
         replacementRange: NSRange(location: NSNotFound, length: 0))
       try #require(bar.composing)
+      #expect(!main.canOpenDirectoryPanel)
+      #expect(main.pathMenu()?.item(withTitle: "在此目录新建会话…")?.isEnabled == false)
+      main.openChanges(project.id)
+      #expect(bar.composing)
       main.jumpToActivity()
       #expect(main.selection == first)
       window.sendEvent(try key(36, "\r"))

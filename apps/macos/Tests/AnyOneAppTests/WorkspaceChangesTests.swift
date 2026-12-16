@@ -54,7 +54,7 @@ struct WorkspaceChangesTests {
       String(repeating: "long segment/", count: 20) + "one.swift", AnyoneGitAdded.rawValue)
     let deleted = file("deleted.swift", AnyoneGitDeleted.rawValue, available: false)
     let modified = file("last.swift", AnyoneGitModified.rawValue)
-    let state = WorkspaceChangesState(project: 5, name: "项目")
+    let state = WorkspaceChangesState(project: .init(id: 5, name: "项目", root: "/tmp/项目"))
     let hosting = WorkspaceChangesHostingView(state: state)
     #expect(hosting.layer?.backgroundColor?.alpha == 1)
     state.receive(.init(files: [added, deleted, modified], total: 3), finished: false)
@@ -76,6 +76,108 @@ struct WorkspaceChangesTests {
     #expect(opened == [modified.id])
     hosting.keyDown(with: try key(53))
     #expect(closed)
+  }
+
+  @Test func copiesTheClickedPathRelativeToTheProjectOrInFullWithoutEscapingIt() {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let state = WorkspaceChangesState(project: .init(id: 1, name: "demo", root: "/repo with space"))
+    let first = file("first.swift", AnyoneGitAdded.rawValue)
+    let path = "目录/# 100%\\file\nname.swift"
+    let clicked = file(path, AnyoneGitModified.rawValue)
+    let deleted = file("gone", AnyoneGitDeleted.rawValue, available: false)
+    let invalid = WorkspaceGitChanges.File(
+      path: [0xFF], kind: AnyoneGitModified.rawValue, added: 1, removed: 0)
+    state.receive(.init(files: [first, clicked, deleted, invalid], total: 4), finished: false)
+    state.copyPath(of: clicked, relative: true, to: board)
+    #expect(state.selected == first.id)
+    #expect(board.string(forType: .string) == path)
+    state.copyPath(of: clicked, relative: false, to: board)
+    #expect(board.string(forType: .string) == "/repo with space/" + path)
+    let marker = board.changeCount
+    state.copyPath(of: deleted, relative: true, to: board)
+    state.copyPath(of: invalid, relative: false, to: board)
+    state.receive(.init(files: [first], total: 1), finished: true)
+    state.copyPath(of: clicked, relative: false, to: board)
+    #expect(board.changeCount == marker)
+  }
+
+  @Test func refreshingChangesDoesNotRedirectReturnOrOpenStaleRows() throws {
+    let old = file("old.swift", AnyoneGitModified.rawValue)
+    let other = file("other.swift", AnyoneGitAdded.rawValue)
+    let state = WorkspaceChangesState(project: .init(id: 1, name: "demo", root: "/repo"))
+    var opened: [String] = []
+    state.onOpen = { opened.append($0.displayPath) }
+    let cached = WorkspaceGitChanges(files: [old, other], total: 2)
+    state.receive(cached, finished: false)
+    #expect(state.selected == old.id)
+    state.receive(.init(files: [other], total: 1), finished: true)
+    state.receive(cached, finished: false)
+    #expect(state.selected == nil)
+    state.open(old)
+    #expect(try state.handle(key(36)))
+    #expect(opened.isEmpty)
+    #expect(try state.handle(key(125)))
+    #expect(state.selected == other.id)
+    #expect(try state.handle(key(36, repeating: true)))
+    #expect(opened.isEmpty)
+    #expect(try state.handle(key(76)))
+    #expect(opened == ["other.swift"])
+  }
+
+  @Test(arguments: [false, true])
+  func closingDirectoryPanelsKeepsTheWholeKeyPressOutOfTheTerminal(picker: Bool) throws {
+    _ = NSApplication.shared
+    let owner = WorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: 720, height: 440),
+      styleMask: .titled, backing: .buffered, defer: false)
+    owner.isReleasedWhenClosed = false
+    defer { owner.close() }
+    let terminal = TerminalView(argv: [])
+    owner.contentView?.addSubview(terminal)
+    try #require(owner.makeFirstResponder(terminal))
+    var received: [TerminalInputEvent] = []
+    terminal.sendInput = { received.append($0) }
+    for code: UInt16 in [53, 36, 76] {
+      if picker {
+        let state = LaunchPickerState(
+          profiles: [], preferred: nil, directory: "/repo", fromSubcall: false)
+        let panel = LaunchPopover(state, owner: owner)
+        owner.handlePopoverKey = { [weak owner] event in
+          defer { owner?.handlePopoverKey = nil }
+          if code == 53 { return panel.handle(event) }
+          // Simulate SwiftUI submitting the focused preset on Return.
+          panel.close(trigger: event)
+          return true
+        }
+      } else {
+        let panel = WorkspaceChangesPopover(
+          project: .init(id: 1, name: "demo", root: "/repo"), owner: owner)
+        let changed = file("changed.swift", AnyoneGitModified.rawValue)
+        panel.receive(.init(files: [changed], total: 1), finished: true)
+        panel.state.onClose = { [weak owner] in owner?.handlePopoverKey = nil }
+        panel.state.onOpen = { [weak owner] _ in owner?.handlePopoverKey = nil }
+        owner.handlePopoverKey = panel.state.handle
+      }
+      func send(_ type: NSEvent.EventType, repeatKey: Bool = false) throws {
+        let text = code == 53 ? "\u{1b}" : "\r"
+        let event = try #require(
+          NSEvent.keyEvent(
+            with: type, location: .zero, modifierFlags: [], timestamp: 1,
+            windowNumber: owner.windowNumber, context: nil, characters: text,
+            charactersIgnoringModifiers: text, isARepeat: repeatKey, keyCode: code))
+        owner.sendEvent(event)
+      }
+      received.removeAll()
+      try send(.keyDown)
+      #expect(owner.handlePopoverKey == nil)
+      try send(.keyDown, repeatKey: true)
+      try send(.keyUp)
+      #expect(received.isEmpty)
+      try send(.keyDown)
+      try send(.keyUp)
+      #expect(received.count == 2)
+    }
   }
 
   @Test func commandOUsesSessionProjectEvenWhenAnotherProjectHasContext() throws {
@@ -143,11 +245,11 @@ struct WorkspaceChangesTests {
       path: Array(path.utf8), kind: kind, added: 1, removed: 2, available: available)
   }
 
-  private func key(_ code: UInt16) throws -> NSEvent {
+  private func key(_ code: UInt16, repeating: Bool = false) throws -> NSEvent {
     try #require(
       NSEvent.keyEvent(
         with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
-        context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false,
+        context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: repeating,
         keyCode: code))
   }
 

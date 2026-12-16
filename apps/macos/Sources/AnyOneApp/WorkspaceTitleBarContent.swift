@@ -106,9 +106,9 @@ struct WorkspaceTitleBarContent: Equatable {
   let display: QuotaPreferences
   let project: String?
   let branch: String?
-  let folder: String?
+  var folder: String? { directory?.label }
   let title: String?
-  let directory: String?
+  let directory: WorkspaceDirectory?
   let pools: [Pool]
   let model: String?
   let usage: WorkspaceSnapshot.SessionUsage?
@@ -127,26 +127,22 @@ struct WorkspaceTitleBarContent: Equatable {
 
   init(
     project: WorkspaceSnapshot.Project? = nil, session: WorkspaceSnapshot.Session? = nil,
-    quotas: [WorkspaceSnapshot.Quota] = [], now: Date = .distantPast,
+    rootAliases: Set<UUID> = [], quotas: [WorkspaceSnapshot.Quota] = [], now: Date = .distantPast,
     display: QuotaPreferences = .init()
   ) {
     self.display = display
     self.project = project?.name
-    if let project, let session, session.cwd != project.root {
-      folder = session.directoryLabel(root: project.root)
-      branch = nil
-    } else if let git = project?.git, git.state == AnyoneGitReady.rawValue,
+    directory = project.flatMap {
+      WorkspaceDirectory(project: $0, session: session, rootAliases: rootAliases)
+    }
+    if directory?.isRoot == true, let git = project?.git, git.isReady,
       let name = git.branch, !name.isEmpty
     {
-      folder = nil
       branch = git.changedFiles > 0 ? "\(name)*" : name
     } else {
-      folder = nil
       branch = nil
     }
     title = session.map(WorkspacePresentation.title)
-    let path = session?.cwd ?? project?.root
-    directory = path?.hasPrefix("/") == true ? path : nil
 
     // A temporary foreground identity does not give a shell its own account.
     if let session, session.agentKind != "shell" {
