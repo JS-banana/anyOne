@@ -3,17 +3,6 @@ import Metal
 import QuartzCore
 import os
 
-struct TerminalSurfaceSize: Equatable, Sendable {
-  let width: Int
-  let height: Int
-  let scale: CGFloat
-  var fontSize: TerminalFont = .standard
-
-  func grid(_ metrics: CellMetrics) -> TerminalGrid {
-    metrics.grid(pixelWidth: width, pixelHeight: height)
-  }
-}
-
 // Only nextDrawable crosses threads; AppKit owns the layer's configuration.
 struct DrawableSource: @unchecked Sendable {
   let layer: CAMetalLayer
