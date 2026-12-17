@@ -8,12 +8,29 @@ anyOne/
 │   ├── anyone-core/     # Rust 核心：会话、VT、IO、状态、存储、FFI（lib + staticlib）
 │   ├── anyoned/         # 薄 PTY 宿主与协议，不依赖 anyone-core
 │   └── anyone/          # statusLine 串联工具
-├── apps/macos/          # Swift 外壳（SwiftPM 包）：窗口、输入、Metal 渲染
+├── apps/macos/          # Swift 外壳（SwiftPM 包）：窗口、输入、Metal 渲染；分组见下
 ├── scripts/             # 构建脚本、仓库脚本（提交信息校验等）
 ├── docs/                # 权威文档（单一真相源）
 ├── .githooks/           # Git hooks
 └── AGENTS.md            # AI Agent 工程约束
 ```
+
+- **Swift 源码分组**：`apps/macos/Sources/AnyOneApp/` 按职责分目录，`Tests/AnyOneAppTests/` 用同名子目录，新文件放进职责最近的一组。`Marks.xcassets` 留在 `AnyOneApp/` 根部（README、打包脚本和 03 引用它的路径）。
+
+  | 目录 | 职责 |
+  | --- | --- |
+  | `App/` | 应用入口与委托、启动参数、更新菜单、实例标识、日志、Agent 检测与自检、系统通知与防休眠 |
+  | `Shared/` | 跨组共用的主题（`Theme`）与 Agent 外观 |
+  | `Terminal/` | 终端视图、键盘与鼠标输入、会话桥接、粘贴、输入法预编辑、查找栏 |
+  | `Terminal/Render/` | Metal 渲染器、字形图集、调色板、字体、符号、`Terminal.metal`、`LiveTerminal` |
+  | `Workspace/Model/` | 工作区快照、运行时桥、展示判定、Git 改动模型 |
+  | `Workspace/Window/` | 主窗口及其扩展、顶栏、终端面板、背景、欢迎页、结束页、快捷键 |
+  | `Workspace/Launch/` | 启动选择器及其状态与建议 |
+  | `Workspace/Sidebar/` | 侧栏、流向与信号、子调用行 |
+  | `Workspace/Panels/` | 历史、改动、活动、额度、快捷键指南等弹层，子调用抽屉、日志与时间线 |
+  | `Companion/` | 伙伴形象、提示、气泡与概览 |
+  | `Settings/` | 设置窗口、各设置页与偏好、启动预设表单 |
+  | `DevTools/` | `--snapshot-ui` 与 `--render-fixture` 的离屏出图 |
 
 - 文件命名：Rust 用 `snake_case.rs`，Swift 用 `PascalCase.swift`，文档用有序前缀或 `kebab-case.md`。
 - 测试：Rust 单元测试就近放在 `#[cfg(test)]` 里，集成测试放在 crate 的 `tests/` 下；Swift 测试放在 SwiftPM 的测试 target 里。真实 CLI 录下来的字节流夹具放在 `crates/anyone-core/tests/fixtures/`。
@@ -24,7 +41,7 @@ anyOne/
 - **Swift**：使用 Xcode 自带的工具链，开启 Swift 6 严格并发检查；警告即错误（三个 Swift target 都开了 `treatAllWarnings(as: .error)`）；格式化用 `swift-format`。**需要 Xcode 27 或更新版本，并安装 Metal 工具链**（`xcodebuild -downloadComponent metaltoolchain`）：Xcode 26 的 SwiftPM 命令行只会拷贝 `.metal` 文件，不会编译它，构建脚本会因为缺少 `default.metallib` 而失败。CI 使用 `xcode-27` 镜像。`CAnyoneCore` 的 module map 不能标 `[system]`：clang 默认不校验系统模块头文件的变化，`anyone_core.h` 加字段后 Swift 增量构建会沿用旧的结构体布局，读错字段甚至崩溃（E2，2026-12-06）。
 - **格式化配置**：`.swift-format` 是完整配置，因为 `rules` 里没列出的规则不会沿用默认值（实测）。它以 `swift format dump-configuration` 的输出为底，只改了 `NeverUseForceTry` 和 `NeverUseImplicitlyUnwrappedOptionals` 两条（开启）。升级 Xcode 后先对比新的 `swift format dump-configuration` 与 `.swift-format`，再决定是否同步新增的规则。Rust 侧在根 `Cargo.toml` 的 `[workspace.lints.clippy]` 里禁用 `dbg!`、`todo!`、`unimplemented!` 和没有 `// SAFETY:` 的 `unsafe` 块。
 - **一键格式化**：`scripts/format.sh` 依次执行 `cargo fmt --all` 和 `swift format format --in-place --recursive apps/macos`；提交前跑一次，`scripts/check.sh` 只检查不改写。
-- **日志（Swift）**：所有 `Logger` 和 `OSSignposter` 只在 `apps/macos/Sources/AnyOneApp/Log.swift` 的 `Log` 命名空间里创建，不在别处直接 `Logger(...)`。subsystem 固定为 bundle id `dev.anyone.app`，category 按模块命名（如 `TerminalInput`）。插值默认私有；常量、枚举、状态码和计数显式标 `privacy: .public`，输入、路径、命令和终端文本等用户内容保持默认，signpost 同样不记录终端内容。查看：`log stream --predicate 'subsystem == "dev.anyone.app"'`；性能区间（`BindToFirstFrame`、`DrawFrame`）用 Instruments 的 os_signpost 查看。
+- **日志（Swift）**：所有 `Logger` 和 `OSSignposter` 只在 `apps/macos/Sources/AnyOneApp/App/Log.swift` 的 `Log` 命名空间里创建，不在别处直接 `Logger(...)`。subsystem 固定为 bundle id `dev.anyone.app`，category 按模块命名（如 `TerminalInput`）。插值默认私有；常量、枚举、状态码和计数显式标 `privacy: .public`，输入、路径、命令和终端文本等用户内容保持默认，signpost 同样不记录终端内容。查看：`log stream --predicate 'subsystem == "dev.anyone.app"'`；性能区间（`BindToFirstFrame`、`DrawFrame`）用 Instruments 的 os_signpost 查看。
 - **libghostty-vt**：使用官方预编译 xcframework 里的静态库，版本和 sha256 在 M0 的获取脚本里锁定，日常构建不需要 Zig。只有要从源码复核时才用 Zig（1.0.x 要求 0.17.x）。
 - **通用**：UTF-8，LF 换行（见 `.editorconfig` 和 `.gitattributes`）；Rust 缩进 4 个空格，其余 2 个空格。
 
