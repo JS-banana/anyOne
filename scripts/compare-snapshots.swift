@@ -7,23 +7,34 @@
 // listed separately so they stay visible.
 import AppKit
 
+/// A change seen between runs of the same build. A difference counts as known
+/// only when every changed pixel lies in `allowed`, the change is small, and no
+/// channel moves by more than `maxDelta`.
 struct Region {
   let name: String
   let applies: (String) -> Bool
-  /// Pixel columns [0, maxX) that hold most of the change.
-  let maxX: Int
+  /// Whether pixel (x, y) of an image `width` pixels wide may change.
+  let allowed: (_ x: Int, _ y: Int, _ width: Int) -> Bool
+  let maxPixels: Int
   let maxDelta: Int
 }
 
 // Seen 2026-12-17: the settings window sidebar renders its primary-colored
-// labels and symbols in one of two tints up to 15 levels apart, plus a few
-// pixels elsewhere such as a theme checkmark. The tint changes over time, even
-// midway through one run of the same build; likely sidebar vibrancy following
-// the desktop. A real change to text or layout moves channels by far more.
+// labels and symbols in one of two tints up to 15 levels apart (15,595 to
+// 16,028 pixels per image). The appearance page's theme checkmark and two
+// pixels of the preset list follow it. The tint changes over time, even midway
+// through one run of the same build; likely sidebar vibrancy following the
+// desktop. Recoloring a flat area such as the sidebar background or the
+// selected row changes far more pixels; changing text moves channels by far more.
 let regions = [
   Region(
-    name: "settings sidebar tint", applies: { $0.contains("settings") }, maxX: 368,
-    maxDelta: 16)
+    name: "settings sidebar tint", applies: { $0.contains("-settings") },
+    allowed: { x, y, width in
+      x < 368  // the 184 pt sidebar at 2x
+        || ((width - 588)...(width - 575)).contains(x) && (346...359).contains(y)  // checkmark
+        || (420...426).contains(x) && (580...587).contains(y)  // preset list edge
+    },
+    maxPixels: 17_000, maxDelta: 16)
 ]
 
 struct Pixels {
@@ -61,11 +72,18 @@ guard arguments.count == 2 else {
 let before = URL(filePath: arguments.first!, directoryHint: .isDirectory)
 let after = URL(filePath: arguments.last!, directoryHint: .isDirectory)
 func pngs(_ directory: URL) -> Set<String> {
-  let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-  return Set(names.filter { $0.hasSuffix(".png") })
+  guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
+    FileHandle.standardError.write(Data("cannot read \(directory.path)\n".utf8))
+    exit(2)
+  }
+  return Set(names.filter { $0.lowercased().hasSuffix(".png") })
 }
 let left = pngs(before)
 let right = pngs(after)
+guard !left.isEmpty || !right.isEmpty else {
+  FileHandle.standardError.write(Data("no PNG files to compare\n".utf8))
+  exit(1)
+}
 var failed = false
 for name in left.symmetricDifference(right).sorted() {
   print("only in \(left.contains(name) ? "before" : "after"): \(name)")
@@ -85,7 +103,7 @@ for name in left.intersection(right).sorted() {
     continue
   }
   var count = 0
-  var inside = [Int](repeating: 0, count: regions.count)
+  var outside = [Int](repeating: 0, count: regions.count)
   var delta = 0
   var (minX, minY, maxX, maxY) = (Int.max, Int.max, -1, -1)
   let row = a.width * 4
@@ -99,7 +117,9 @@ for name in left.intersection(right).sorted() {
           for c in 0..<4 { d = max(d, abs(Int(pa[i + c]) - Int(pb[i + c]))) }
           guard d > 0 else { continue }
           count += 1
-          for (index, region) in regions.enumerated() where x < region.maxX { inside[index] += 1 }
+          for (index, region) in regions.enumerated() where !region.allowed(x, y, a.width) {
+            outside[index] += 1
+          }
           delta = max(delta, d)
           (minX, minY, maxX, maxY) = (min(minX, x), min(minY, y), max(maxX, x), max(maxY, y))
         }
@@ -112,7 +132,8 @@ for name in left.intersection(right).sorted() {
   }
   let summary = "\(name): \(count) px, box x \(minX)-\(maxX) y \(minY)-\(maxY), max delta \(delta)"
   if let index = regions.indices.first(where: {
-    regions[$0].applies(name) && delta <= regions[$0].maxDelta && inside[$0] * 10 >= count * 9
+    regions[$0].applies(name) && outside[$0] == 0 && count <= regions[$0].maxPixels
+      && delta <= regions[$0].maxDelta
   }) {
     let region = regions[index]
     print("known (\(region.name)): \(summary)")

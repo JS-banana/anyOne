@@ -4,18 +4,20 @@ import Testing
 
 @testable import AnyOneApp
 
-/// Decodes the core's fixed sample through the real C callback. A stale
-/// header, a Swift build that kept an old layout, or a wrong array stride reads
-/// a different value. Mirrors `crates/anyone-core/src/ffi/workspace/sample.rs`.
+/// Decodes the core's fixed samples through the real C callback. A stale
+/// header, a Swift build that kept an old layout, a swapped field, or a wrong
+/// array stride or count reads something else. Mirrors
+/// `crates/anyone-core/src/ffi/workspace/sample.rs`; change both together.
 @Suite struct WorkspaceBridgeTests {
   private final class Box: @unchecked Sendable {
     var snapshots: [WorkspaceSnapshot] = []
     var kinds: [UInt32] = []
   }
 
-  private static func decodeSample() throws -> WorkspaceSnapshot {
+  private static func decode(variant: UInt32) throws -> WorkspaceSnapshot {
     let box = Box()
     let status = anyone_workspace_sample(
+      variant,
       { ctx, event in
         guard let ctx, let event else { return }
         let box = Unmanaged<Box>.fromOpaque(ctx).takeUnretainedValue()
@@ -41,160 +43,182 @@ import Testing
     Date(timeIntervalSince1970: Double(ms) / 1000)
   }
 
-  @Test func rejectsMissingCallback() {
-    #expect(anyone_workspace_sample(nil, nil) == UInt32(AnyoneInvalidArgument.rawValue))
-  }
+  // Same tables as the core sample, one row per field, one column per variant.
+  private static let flags: [[Bool]] = [
+    [true, false, false, false],  // daemonOutdated
+    [false, true, false, false],  // daemonUpdating
+    [true, true, false, false],  // daemonAliveSessionsValid
+    [true, false, true, false],  // preventSleep
+    [true, false, false, true],  // focused is set
+    [false, false, true, false],  // appActive
+    [true, true, true, false],  // environment refresh finished
+    [false, true, true, false],  // environment refresh ok
+    [true, true, false, true],  // hasArchivedSessions
+    [true, false, true, true],  // network is set
+  ]
+  // Projects, profiles, sessions, subcalls, quotas, CPU history.
+  private static let lengths: [[Int]] = [
+    [3, 1, 0, 2], [3, 2, 1, 0], [3, 0, 2, 1], [3, 2, 0, 1], [3, 1, 2, 0], [3, 0, 1, 2],
+  ]
 
-  @Test func projectsAndProfilesKeepEveryRow() throws {
-    let snapshot = try Self.decodeSample()
+  private static let projects: [WorkspaceSnapshot.Project] = {
     let ready = AnyoneGitReady.rawValue
     // A size_t field arrives in Swift as Int, so usize::MAX reads as -1.
-    #expect(
-      snapshot.projects == [
-        .init(
-          id: 11, name: "one", root: "/projects/one",
-          git: .init(state: ready, branch: "main", changedFiles: 12, added: 13, removed: 14)),
-        .init(
-          id: .max, name: Self.long("name"), root: Self.long("/root"),
-          git: .init(
-            state: ready, branch: Self.long("branch"), changedFiles: -1, added: .max,
-            removed: .max - 1)),
-        .init(
-          id: .min, name: "", root: "", git: .init(state: AnyoneGitNotRepository.rawValue)),
-      ])
-    #expect(
-      snapshot.profiles == [
-        .init(
-          id: 21, agentKind: "codex", name: "profile-0", model: "model-0", effort: "effort-0",
-          optionAsAlt: AnyoneAltLeft.rawValue, isDefault: true, extraArgs: "args-0",
-          extraEnv: "env-0", sortOrder: 23, revision: 22),
-        .init(
-          id: .max, agentKind: "claude", name: Self.long("profile"), model: Self.long("model"),
-          effort: Self.long("effort"), optionAsAlt: AnyoneAltRight.rawValue, isDefault: false,
-          extraArgs: Self.long("args"), extraEnv: Self.long("env"), sortOrder: .max,
-          revision: .max),
-        .init(
-          id: .min, agentKind: "", name: "", model: nil, effort: nil,
-          optionAsAlt: AnyoneAltNone.rawValue, isDefault: false, sortOrder: .min, revision: 0),
-      ])
-  }
+    return [
+      .init(
+        id: 11, name: "one", root: "/projects/one",
+        git: .init(state: ready, branch: "main", changedFiles: 12, added: 13, removed: 14)),
+      .init(
+        id: .max, name: long("name"), root: long("/root"),
+        git: .init(
+          state: ready, branch: long("branch"), changedFiles: -1, added: .max,
+          removed: .max - 1)),
+      .init(id: .min, name: "", root: "", git: .init(state: AnyoneGitNotRepository.rawValue)),
+    ]
+  }()
 
-  @Test func sessionsKeepEveryRow() throws {
-    let sessions = try Self.decodeSample().sessions
-    try #require(sessions.count == 3)
-    #expect(
-      sessions[0]
-        == .init(
-          id: Self.uuid(1), projectID: 31, cwd: "cwd-0", agentKind: "shell", profileID: 32,
-          model: "model-0", effort: "effort-0", optionAsAlt: AnyoneAltRight.rawValue,
-          title: "title-0", lifecycle: AnyoneRunning.rawValue, unread: true, coreID: 33,
-          exitCode: 35, exitSignal: nil, lastError: "error-0", recoveryConfirmation: false,
-          visible: true, displaced: false, createdAt: Self.date(1_700_000_000_036),
-          lastActiveAt: Self.date(1_700_000_000_037), finishedRunUS: 34,
-          exitScreenEmpty: false, remainingProcesses: true, verifyingExit: false,
-          extraRunningSubcalls: 38,
-          usage: .init(
-            observedModel: "observed-model-0", observedEffort: "observed-effort-0",
-            tokens: .init(
-              input: 39, cacheRead: 40, cacheWrite: 41, output: 42, reasoning: 43, context: 44),
-            outputTokensPerSecond: 45.5, quotaAccountID: 46, costUSD: 47.25),
-          shellAgent: .init(kind: "claude", status: AnyoneReady.rawValue)))
+  private static let profiles: [WorkspaceSnapshot.Profile] = [
+    .init(
+      id: 21, agentKind: "codex", name: "profile-0", model: "model-0", effort: "effort-0",
+      optionAsAlt: AnyoneAltLeft.rawValue, isDefault: true, extraArgs: "args-0",
+      extraEnv: "env-0", sortOrder: 23, revision: 22),
+    .init(
+      id: .max, agentKind: "claude", name: long("profile"), model: long("model"),
+      effort: long("effort"), optionAsAlt: AnyoneAltRight.rawValue, isDefault: false,
+      extraArgs: long("args"), extraEnv: long("env"), sortOrder: .max, revision: .max),
+    .init(
+      id: .min, agentKind: "", name: "", model: nil, effort: nil,
+      optionAsAlt: AnyoneAltNone.rawValue, isDefault: false, sortOrder: .min, revision: 0),
+  ]
+
+  private static let sessions: [WorkspaceSnapshot.Session] = {
+    let ordinary = WorkspaceSnapshot.Session(
+      id: uuid(1), projectID: 31, cwd: "cwd-0", agentKind: "shell", profileID: 32,
+      model: "model-0", effort: "effort-0", optionAsAlt: AnyoneAltRight.rawValue,
+      title: "title-0", lifecycle: AnyoneRunning.rawValue, unread: true, coreID: 33,
+      exitCode: 35, exitSignal: nil, lastError: "error-0", recoveryConfirmation: false,
+      visible: false, displaced: true, createdAt: date(1_700_000_000_036),
+      lastActiveAt: date(1_700_000_000_037), finishedRunUS: 34, exitScreenEmpty: true,
+      remainingProcesses: false, verifyingExit: true, extraRunningSubcalls: 38,
+      usage: .init(
+        observedModel: "observed-model-0", observedEffort: "observed-effort-0",
+        tokens: .init(
+          input: 39, cacheRead: 40, cacheWrite: 41, output: 42, reasoning: 43, context: 44),
+        outputTokensPerSecond: 45.5, quotaAccountID: 46, costUSD: 47.25),
+      shellAgent: .init(kind: "claude", status: AnyoneReady.rawValue))
     let extremeTokens = WorkspaceSnapshot.TokenUsage(
       input: UInt64.max, cacheRead: UInt64.max - 1, cacheWrite: UInt64.max - 2,
       output: UInt64.max - 3, reasoning: UInt64.max - 4, context: UInt64.max - 5)
     let extremeUsage = WorkspaceSnapshot.SessionUsage(
-      observedModel: Self.long("observed-model"), observedEffort: Self.long("observed-effort"),
+      observedModel: long("observed-model"), observedEffort: long("observed-effort"),
       tokens: extremeTokens, outputTokensPerSecond: Double.greatestFiniteMagnitude,
       quotaAccountID: UInt32.max, costUSD: 0)
     let extreme = WorkspaceSnapshot.Session(
-      id: Self.uuid(2), projectID: Int64.max, cwd: Self.long("cwd"), agentKind: "codex",
-      profileID: Int64.max, model: Self.long("model"), effort: Self.long("effort"),
-      optionAsAlt: AnyoneAltLeft.rawValue, title: Self.long("title"),
+      id: uuid(2), projectID: Int64.max, cwd: long("cwd"), agentKind: "codex",
+      profileID: Int64.max, model: long("model"), effort: long("effort"),
+      optionAsAlt: AnyoneAltLeft.rawValue, title: long("title"),
       lifecycle: AnyoneWaitingAuth.rawValue, unread: false, coreID: UInt64.max, exitCode: nil,
-      exitSignal: Int32.max, lastError: Self.long("error"), recoveryConfirmation: true,
-      visible: false, displaced: true, createdAt: Self.date(Int64.max),
-      lastActiveAt: Self.date(Int64.max - 1), finishedRunUS: Int64.max, exitScreenEmpty: true,
-      remainingProcesses: false, verifyingExit: true, extraRunningSubcalls: -1,
+      exitSignal: Int32.max, lastError: long("error"), recoveryConfirmation: true,
+      visible: false, displaced: true, createdAt: date(Int64.max),
+      lastActiveAt: date(Int64.max - 1), finishedRunUS: Int64.max, exitScreenEmpty: false,
+      remainingProcesses: true, verifyingExit: true, extraRunningSubcalls: -1,
       usage: extremeUsage, shellAgent: nil)
-    #expect(sessions[1] == extreme)
-    #expect(
-      sessions[2]
-        == .init(
-          id: Self.uuid(3), projectID: .min, cwd: "", agentKind: "", profileID: nil, model: nil,
-          effort: nil, optionAsAlt: AnyoneAltBoth.rawValue, title: nil,
-          lifecycle: AnyoneClosing.rawValue, unread: false, coreID: nil, exitCode: nil,
-          exitSignal: nil, lastError: nil, visible: false, displaced: false,
-          createdAt: Self.date(.min), lastActiveAt: Self.date(0)))
+    // An empty title stays apart from an absent model.
+    let absent = WorkspaceSnapshot.Session(
+      id: uuid(3), projectID: .min, cwd: "", agentKind: "", profileID: nil, model: nil,
+      effort: nil, optionAsAlt: AnyoneAltBoth.rawValue, title: "",
+      lifecycle: AnyoneClosing.rawValue, unread: false, coreID: nil, exitCode: nil,
+      exitSignal: nil, lastError: nil, recoveryConfirmation: false, visible: true,
+      displaced: false, createdAt: date(.min), lastActiveAt: date(0), exitScreenEmpty: true,
+      remainingProcesses: true, verifyingExit: true)
+    return [ordinary, extreme, absent]
+  }()
+
+  private static let subcalls: [WorkspaceSnapshot.Subcall] = [
+    .init(
+      id: 51, session: uuid(1), pid: 53, agentKind: "codex", model: "model-0",
+      effort: "effort-0", cwd: "cwd-0", startedAt: date(1_700_000_000_054),
+      endedAt: date(1_700_000_000_055), cpuNS: 56,
+      stdinKind: AnyoneSubcallStdinPipeClosed.rawValue, stdoutPath: "stdout-0",
+      stderrPath: "stderr-0", resultPath: "result-0",
+      warning: AnyoneSubcallWarningLog.rawValue, warningLine: "warning-0", parentID: 52,
+      eventLog: true, timelineCandidate: false, automaticLog: .result),
+    .init(
+      id: .max, session: uuid(2), pid: .max, agentKind: "agy", model: long("model"),
+      effort: long("effort"), cwd: long("cwd"), startedAt: date(.max), endedAt: date(.max - 1),
+      cpuNS: .max, stdinKind: AnyoneSubcallStdinDevNull.rawValue, stdoutPath: long("stdout"),
+      stderrPath: long("stderr"), resultPath: long("result"),
+      warning: AnyoneSubcallWarningNoFinalOutput.rawValue, warningLine: nil,
+      parentID: .max - 1, eventLog: false, timelineCandidate: true, automaticLog: .stderr),
+    .init(
+      id: 1, session: uuid(3), pid: .min, agentKind: "pi", model: nil, effort: nil, cwd: "",
+      startedAt: date(.min), endedAt: nil, cpuNS: 0,
+      stdinKind: AnyoneSubcallStdinOther.rawValue, stdoutPath: nil, stderrPath: nil,
+      resultPath: nil, warning: AnyoneSubcallNoWarning.rawValue, warningLine: nil),
+  ]
+
+  private static let quotas: [WorkspaceSnapshot.Quota] = [
+    .init(
+      agentKind: "claude", accountID: 61, window: "5h", usedPercent: 62.5,
+      resetsAt: date(1_700_000_000_063), observedAt: date(1_700_000_000_064)),
+    .init(
+      agentKind: "agy", accountID: .max, window: "3p-7d", usedPercent: .greatestFiniteMagnitude,
+      resetsAt: date(.max), observedAt: date(.max - 1)),
+    .init(
+      agentKind: "", accountID: 0, window: "", usedPercent: 0, resetsAt: nil,
+      observedAt: date(.min)),
+  ]
+
+  @Test func rejectsAMissingCallbackOrAnUnknownVariant() {
+    let invalid = UInt32(AnyoneInvalidArgument.rawValue)
+    #expect(anyone_workspace_sample(0, nil, nil) == invalid)
+    #expect(anyone_workspace_sample(4, { _, _ in Issue.record("called back") }, nil) == invalid)
   }
 
-  @Test func subcallsAndQuotasKeepEveryRow() throws {
-    let snapshot = try Self.decodeSample()
-    #expect(
-      snapshot.subcallsBySession[Self.uuid(1)] == [
-        .init(
-          id: 51, session: Self.uuid(1), pid: 53, agentKind: "codex", model: "model-0",
-          effort: "effort-0", cwd: "cwd-0", startedAt: Self.date(1_700_000_000_054),
-          endedAt: Self.date(1_700_000_000_055), cpuNS: 56,
-          stdinKind: AnyoneSubcallStdinPipeClosed.rawValue, stdoutPath: "stdout-0",
-          stderrPath: "stderr-0", resultPath: "result-0",
-          warning: AnyoneSubcallWarningLog.rawValue, warningLine: "warning-0", parentID: 52,
-          eventLog: true, timelineCandidate: false, automaticLog: .result)
-      ])
-    #expect(
-      snapshot.subcallsBySession[Self.uuid(2)] == [
-        .init(
-          id: .max, session: Self.uuid(2), pid: .max, agentKind: "agy",
-          model: Self.long("model"), effort: Self.long("effort"), cwd: Self.long("cwd"),
-          startedAt: Self.date(.max), endedAt: Self.date(.max - 1), cpuNS: .max,
-          stdinKind: AnyoneSubcallStdinDevNull.rawValue, stdoutPath: Self.long("stdout"),
-          stderrPath: Self.long("stderr"), resultPath: Self.long("result"),
-          warning: AnyoneSubcallWarningNoFinalOutput.rawValue, warningLine: nil,
-          parentID: .max - 1, eventLog: false, timelineCandidate: true, automaticLog: .stderr)
-      ])
-    #expect(
-      snapshot.subcallsBySession[Self.uuid(3)] == [
-        .init(
-          id: 1, session: Self.uuid(3), pid: .min, agentKind: "pi", model: nil, effort: nil,
-          cwd: "", startedAt: Self.date(.min), endedAt: nil, cpuNS: 0,
-          stdinKind: AnyoneSubcallStdinOther.rawValue, stdoutPath: nil, stderrPath: nil,
-          resultPath: nil, warning: AnyoneSubcallNoWarning.rawValue, warningLine: nil)
-      ])
-    #expect(snapshot.subcallsBySession.count == 3)
-    let quotas: [WorkspaceSnapshot.Quota] = [
-      .init(
-        agentKind: "claude", accountID: 61, window: "5h", usedPercent: 62.5,
-        resetsAt: Self.date(1_700_000_000_063), observedAt: Self.date(1_700_000_000_064)),
-      .init(
-        agentKind: "agy", accountID: .max, window: "3p-7d", usedPercent: .greatestFiniteMagnitude,
-        resetsAt: Self.date(.max), observedAt: Self.date(.max - 1)),
-      .init(
-        agentKind: "", accountID: 0, window: "", usedPercent: 0, resetsAt: nil,
-        observedAt: Self.date(.min)),
-    ]
+  @Test(arguments: 0..<4) func rowsSurviveTheBridge(variant: Int) throws {
+    let snapshot = try Self.decode(variant: UInt32(variant))
+    let count = { (array: Int) in Self.lengths[array][variant] }
+    #expect(snapshot.projects == Array(Self.projects.prefix(count(0))))
+    #expect(snapshot.profiles == Array(Self.profiles.prefix(count(1))))
+    let sessions = Array(Self.sessions.prefix(count(2)))
+    #expect(snapshot.sessions.count == sessions.count)
+    for (decoded, expected) in zip(snapshot.sessions, sessions) {
+      #expect(decoded == expected)
+    }
+    let subcalls = Array(Self.subcalls.prefix(count(3)))
+    #expect(snapshot.subcallsBySession == Dictionary(grouping: subcalls, by: \.session))
+    let quotas = Array(Self.quotas.prefix(count(4)))
     #expect(snapshot.quotas == quotas)
+    #expect(
+      snapshot.system.cpuHistory
+        == Array([75, 0, Float.greatestFiniteMagnitude].prefix(count(5))))
     // The low-quota hint indexes the quotas of this same snapshot.
-    #expect(snapshot.companionEvent == .low(quotas[2]))
+    let companion: [CompanionEvent?] = [
+      .low(Self.quotas[2]), .low(Self.quotas[0]), .finished(Self.uuid(2), 9), nil,
+    ]
+    #expect(snapshot.companionEvent == companion[variant])
   }
 
-  @Test func scalarsSurviveTheBridge() throws {
-    let snapshot = try Self.decodeSample()
+  @Test(arguments: 0..<4) func scalarsSurviveTheBridge(variant: Int) throws {
+    let snapshot = try Self.decode(variant: UInt32(variant))
+    let flag = { (field: Int) in Self.flags[field][variant] }
+    #expect(snapshot.daemonOutdated == flag(0))
+    #expect(snapshot.daemonUpdating == flag(1))
+    #expect(snapshot.daemonAliveSessionsValid == flag(2))
+    #expect(snapshot.preventSleep == flag(3))
+    #expect(snapshot.focused == (flag(4) ? Self.uuid(2) : nil))
+    #expect(snapshot.appActive == flag(5))
+    #expect(snapshot.environmentRefresh == (flag(6) ? .init(ok: flag(7), ms: 73) : nil))
+    #expect(snapshot.hasArchivedSessions == flag(8))
+    #expect(snapshot.system.network == (flag(9) ? .init(down: 77, up: .max) : nil))
     #expect(snapshot.runningCount == 71)
-    #expect(snapshot.preventSleep)
-    #expect(snapshot.focused == Self.uuid(2))
-    #expect(!snapshot.appActive)
-    #expect(snapshot.environmentRefresh == .init(ok: false, ms: 73))
-    #expect(snapshot.daemonOutdated && !snapshot.daemonUpdating)
     #expect(snapshot.daemonAliveSessions == 72)
     #expect(snapshot.daemonGeneration == .max)
-    #expect(snapshot.daemonAliveSessionsValid)
     #expect(snapshot.completedToday == 79)
     #expect(snapshot.completedYesterday == .max)
-    #expect(
-      snapshot.system
-        == .init(
-          cpuPercent: 74.5, cpuHistory: [75, 0, .greatestFiniteMagnitude], memUsedBytes: 76,
-          memTotalBytes: .max, network: .init(down: 77, up: .max)))
-    #expect(snapshot.hasArchivedSessions)
+    #expect(snapshot.system.cpuPercent == 74.5)
+    #expect(snapshot.system.memUsedBytes == 76)
+    #expect(snapshot.system.memTotalBytes == .max)
     #expect(snapshot.historyRevision == 78)
   }
 }

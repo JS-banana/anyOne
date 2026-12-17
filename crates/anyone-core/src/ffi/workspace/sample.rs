@@ -1,9 +1,12 @@
 //! A fixed workspace snapshot for checking the Swift side of the bridge.
 //!
-//! Every array has three rows: ordinary distinct values, extremes, and absent
-//! values (zero, NULL, or empty). Each numeric field in a row has its own value,
-//! so a stale layout or a wrong array stride reads a different number. The
-//! Swift bridge test mirrors these values; change both together.
+//! Rows come from three templates: ordinary distinct values, extremes, and
+//! absent values (zero, NULL, or empty). Each numeric field in a row has its own
+//! value, and each Boolean field of a row type has its own pattern across the
+//! three rows, so a stale layout, a swapped field, or a wrong array stride reads
+//! something else. Four variants give every top-level Boolean and every array
+//! length its own pattern too. The Swift bridge test mirrors these values;
+//! change both together.
 
 use super::*;
 use crate::agents::AgentKind;
@@ -100,6 +103,8 @@ fn session(row: u8) -> SessionSnapshot {
         1 => (Lifecycle::WaitingInput(WaitingKind::Auth), None, None),
         _ => (Lifecycle::Closing, None, None),
     };
+    // One distinct three-row pattern per Boolean field.
+    let bit = |pattern: [bool; 3]| pattern[row as usize];
     let ordinary = row == 0;
     let extreme = row == 1;
     SessionSnapshot {
@@ -111,25 +116,26 @@ fn session(row: u8) -> SessionSnapshot {
         model: text("model"),
         effort: text("effort"),
         option_as_alt: ["right", "left", "both"][row as usize].into(),
-        title: text("title"),
+        // Row 2 keeps an empty title apart from an absent one.
+        title: text("title").or_else(|| Some(String::new())),
         title_is_manual: false,
         lifecycle,
         shell_agent,
         shell_status,
-        unread: ordinary,
+        unread: bit([true, false, false]),
         core_id: [Some(33), Some(u64::MAX), None][row as usize],
         pid: None,
         pid_started_at: None,
         finished_run: [Some(34), Some(i64::MAX), None][row as usize],
-        exit_screen_empty: extreme,
-        remaining_processes: ordinary,
-        verifying_exit: extreme,
+        exit_screen_empty: bit([true, false, true]),
+        remaining_processes: bit([false, true, true]),
+        verifying_exit: bit([true, true, true]),
         last_exit_code: ordinary.then_some(35),
         last_exit_signal: extreme.then_some(i32::MAX),
         last_error: text("error"),
-        recovery_confirmation: extreme,
-        visible: ordinary,
-        displaced: extreme,
+        recovery_confirmation: bit([false, true, false]),
+        visible: bit([false, false, true]),
+        displaced: bit([true, true, false]),
         created_at: [1_700_000_000_036, i64::MAX, i64::MIN][row as usize],
         last_active_at: [1_700_000_000_037, i64::MAX - 1, 0][row as usize],
         extra_running_subcalls: [38, usize::MAX, 0][row as usize],
@@ -195,35 +201,72 @@ fn quota(row: u8) -> QuotaSnapshot {
     }
 }
 
-pub(super) fn snapshot() -> WorkspaceSnapshot {
-    let rows = 0..3;
-    WorkspaceSnapshot {
-        projects: rows.clone().map(project).collect(),
-        profiles: rows.clone().map(profile).collect(),
-        sessions: rows.clone().map(session).collect(),
-        subcalls: rows.clone().map(subcall).collect(),
-        quotas: rows.map(quota).collect(),
+/// Top-level Booleans by variant, one row per field as labeled.
+/// Variant 0 is the first column; no two fields share a pattern.
+const FLAGS: [[bool; 4]; 10] = [
+    [true, false, false, false], // daemon_outdated
+    [false, true, false, false], // daemon_updating
+    [true, true, false, false],  // daemon_alive_sessions_valid
+    [true, false, true, false],  // prevent_sleep
+    [true, false, false, true],  // focused is set
+    [false, false, true, false], // app_active
+    [true, true, true, false],   // environment refresh finished
+    [false, true, true, false],  // environment refresh ok
+    [true, true, false, true],   // has_archived_sessions
+    [true, false, true, true],   // system_network is set
+];
+
+/// Array lengths by variant: projects, profiles, sessions, subcalls, quotas,
+/// CPU history. No two arrays share a pattern.
+const LENGTHS: [[usize; 4]; 6] = [
+    [3, 1, 0, 2],
+    [3, 2, 1, 0],
+    [3, 0, 2, 1],
+    [3, 2, 0, 1],
+    [3, 1, 2, 0],
+    [3, 0, 1, 2],
+];
+
+/// None for a variant outside 0..4.
+pub(super) fn snapshot(variant: usize) -> Option<WorkspaceSnapshot> {
+    if variant >= 4 {
+        return None;
+    }
+    let flag = |field: usize| FLAGS[field][variant];
+    let rows = |array: usize| 0..LENGTHS[array][variant] as u8;
+    let companion = [
+        Some(CompanionEvent::LowQuota(2)),
+        Some(CompanionEvent::LowQuota(0)),
+        Some(CompanionEvent::Finished(uuid(2), 9)),
+        None,
+    ][variant];
+    Some(WorkspaceSnapshot {
+        projects: rows(0).map(project).collect(),
+        profiles: rows(1).map(profile).collect(),
+        sessions: rows(2).map(session).collect(),
+        subcalls: rows(3).map(subcall).collect(),
+        quotas: rows(4).map(quota).collect(),
         running_count: 71,
-        daemon_outdated: true,
-        daemon_updating: false,
+        daemon_outdated: flag(0),
+        daemon_updating: flag(1),
         daemon_alive_sessions: 72,
         daemon_generation: u64::MAX,
-        daemon_alive_sessions_valid: true,
-        prevent_sleep: true,
-        focused: Some(uuid(2)),
-        app_active: false,
-        environment_refresh: Some((false, 73)),
+        daemon_alive_sessions_valid: flag(2),
+        prevent_sleep: flag(3),
+        focused: flag(4).then(|| uuid(2)),
+        app_active: flag(5),
+        environment_refresh: flag(6).then_some((flag(7), 73)),
         system_cpu_percent: 74.5,
-        system_cpu_history: vec![75.0, 0.0, f32::MAX],
+        system_cpu_history: [75.0, 0.0, f32::MAX][..LENGTHS[5][variant]].to_vec(),
         system_mem_used_bytes: 76,
         system_mem_total_bytes: u64::MAX,
-        system_network: Some([77, u64::MAX]),
-        has_archived_sessions: true,
+        system_network: flag(9).then_some([77, u64::MAX]),
+        has_archived_sessions: flag(8),
         history_revision: 78,
         companion: CompanionSnapshot {
             today: 79,
             yesterday: u32::MAX,
-            event: Some(CompanionEvent::LowQuota(2)),
+            event: companion,
         },
-    }
+    })
 }

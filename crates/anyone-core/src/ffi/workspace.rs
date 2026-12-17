@@ -669,10 +669,14 @@ impl ForeignCallback {
     }
 }
 
-/// Sends the fixed bridge sample through the same conversion and callback
-/// path as a live workspace, on the calling thread.
-pub(super) fn emit_sample(function: Callback, ctx: *mut c_void) {
-    ForeignCallback { function, ctx }.emit(state::Event::Snapshot(&sample::snapshot()));
+/// Sends a fixed bridge sample through the same conversion and callback path
+/// as a live workspace, on the calling thread. False for an unknown variant.
+pub(super) fn emit_sample(variant: usize, function: Callback, ctx: *mut c_void) -> bool {
+    let Some(snapshot) = sample::snapshot(variant) else {
+        return false;
+    };
+    ForeignCallback { function, ctx }.emit(state::Event::Snapshot(&snapshot));
+    true
 }
 
 mod sample;
