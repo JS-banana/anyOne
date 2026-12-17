@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
-    io::{DaemonProcess, test_support::RealDaemon},
+    io::DaemonProcess,
     observe::{OldProcess, confirm_old_process, start_time},
+    test_support::RealDaemon,
 };
 
 fn copies(daemon: &RealDaemon) -> (PathBuf, PathBuf) {
@@ -416,18 +417,10 @@ fn restart_binds_the_open_codex_rollout_before_dormancy() {
         ),
     )
     .unwrap();
-    let uuid = io::new_uuid().unwrap();
+    let uuid = crate::test_support::uuid();
     let (mut store, _) = store::Store::open_at(&f.home).unwrap();
-    let project = store
-        .insert_project(&store::ProjectFields {
-            key: "codex-update".into(),
-            name: "Codex fixture".into(),
-            root_path: f.project.to_str().unwrap().into(),
-            git_common_dir: None,
-            sort_order: 0,
-            created_at: 1,
-        })
-        .unwrap();
+    let project =
+        crate::test_support::project(&mut store, &f.project, "codex-update", "Codex fixture");
     crate::state::commands::insert_session(
         &mut store,
         uuid,
@@ -648,7 +641,7 @@ fn stale_observation_cannot_answer_the_restart_preflight() {
         );
         answer_preflight.recv_timeout(WAIT).unwrap();
         let extra = Remote {
-            uuid: io::new_uuid().unwrap(),
+            uuid: crate::test_support::uuid(),
             ..listed.clone()
         };
         reply(
@@ -751,7 +744,7 @@ fn failed_restart_preflight_resumes_a_pending_close_without_an_in_flight_list() 
                     listed.clone(),
                     retained,
                     Remote {
-                        uuid: io::new_uuid().unwrap(),
+                        uuid: crate::test_support::uuid(),
                         ..listed.clone()
                     },
                 ],

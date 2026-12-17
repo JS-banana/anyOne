@@ -158,7 +158,7 @@ fn archives_reserve_one_at_a_time_and_commands_wait_behind_a_reservation() {
     let f = Fixture::new(home.path());
     f.warm();
     let (mut store, _) = store::Store::open_at(&f.home).unwrap();
-    let project = super::history::add_project(&mut store, &f.project, "Archive");
+    let project = crate::test_support::project(&mut store, &f.project, "Archive", "Archive");
     let first = super::history::exited(&mut store, project, &f.project, 1);
     let second = super::history::exited(&mut store, project, &f.project, 1);
     let kept = super::history::exited(&mut store, project, &f.project, 1);

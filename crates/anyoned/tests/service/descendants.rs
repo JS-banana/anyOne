@@ -38,52 +38,27 @@ impl Drop for Unrelated {
 }
 
 #[test]
-fn close_hups_detached_worker_and_leaves_unrelated_group_alone() {
-    let daemon = Daemon::new();
-    let mut client = daemon.client();
-    let mut unrelated = Unrelated(
-        Command::new("/bin/sleep")
-            .arg("60")
-            .process_group(0)
-            .spawn()
-            .unwrap(),
-    );
-    let unrelated_pid = unrelated.0.id() as i32;
-    let listener = fixture::Listener::new(daemon.home());
-    let script = fixture::script(
-        r#"
-        POSIX::setsid() >= 0 or die "setsid: $!";
+fn close_tracks_detached_workers_through_escalation_and_group_changes() {
+    use Case::*;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        ExitsOnHup,
+        TermAfterReap,
+        SurvivesTerm,
+        NewGroupOnHup,
+    }
+    for (case, number, handlers) in [
+        (
+            ExitsOnHup,
+            41,
+            r#"
         $SIG{HUP} = sub { print $bus "HUP\n"; exit 0 };
-        print $bus "READY $$\n";
-        idle($bus);
-    "#,
-        "wait",
-    );
-    let id = uuid(41);
-    let root = client.spawn(daemon.home(), id, &script);
-    let mut worker = listener.accept();
-    let pid = worker.ready();
-    let start = Instant::now();
-    close(&mut client, id);
-    wait_detached(&mut client, id, &[pid]);
-    assert_eq!(worker.event(), "HUP");
-    assert!(start.elapsed() < CLOSE_GRACE);
-    assert!(pid_gone(root));
-    eventually(|| pid_gone(pid));
-    assert!(unrelated.0.try_wait().unwrap().is_none());
-    drop(unrelated);
-    assert!(pid_gone(unrelated_pid));
-    assert_gone(unrelated_pid);
-}
-
-#[test]
-fn close_terms_detached_worker_after_root_is_reaped() {
-    let daemon = Daemon::new();
-    let mut client = daemon.client();
-    let listener = fixture::Listener::new(daemon.home());
-    let script = fixture::script(
-        r#"
-        POSIX::setsid() >= 0 or die "setsid: $!";
+        "#,
+        ),
+        (
+            TermAfterReap,
+            42,
+            r#"
         my $root = getppid();
         $SIG{HUP} = sub { print $bus "HUP\n" };
         $SIG{TERM} = sub {
@@ -91,62 +66,20 @@ fn close_terms_detached_worker_after_root_is_reaped() {
             print $bus "TERM ", getppid(), " ", $root, " ", ($reaped ? "ESRCH" : "present"), "\n";
             exit 0;
         };
-        print $bus "READY $$\n";
-        idle($bus);
-    "#,
-        "wait",
-    );
-    let id = uuid(42);
-    let root = client.spawn(daemon.home(), id, &script);
-    let mut worker = listener.accept();
-    let pid = worker.ready();
-    close(&mut client, id);
-    client.until(|message| matches!(message, Message::Exit { uuid, .. } if *uuid == id));
-    wait_detached(&mut client, id, &[pid]);
-    assert_eq!(worker.event(), "HUP");
-    assert_eq!(worker.event(), format!("TERM 1 {root} ESRCH"));
-    assert_eq!(worker.event(), "");
-    assert!(pid_gone(root));
-    eventually(|| pid_gone(pid));
-}
-
-#[test]
-fn close_kills_detached_worker_that_survives_hup_and_term() {
-    let daemon = Daemon::new();
-    let mut client = daemon.client();
-    let listener = fixture::Listener::new(daemon.home());
-    let script = fixture::script(
-        r#"
-        POSIX::setsid() >= 0 or die "setsid: $!";
+        "#,
+        ),
+        (
+            SurvivesTerm,
+            43,
+            r#"
         $SIG{HUP} = sub { print $bus "HUP\n" };
         $SIG{TERM} = sub { print $bus "TERM\n" };
-        print $bus "READY $$\n";
-        idle($bus);
-    "#,
-        "wait",
-    );
-    let id = uuid(43);
-    let root = client.spawn(daemon.home(), id, &script);
-    let mut worker = listener.accept();
-    let pid = worker.ready();
-    close(&mut client, id);
-    wait_detached(&mut client, id, &[pid]);
-    assert_eq!(worker.event(), "HUP");
-    assert_eq!(worker.event(), "TERM");
-    // The test still owns its end of the socket, so EOF did not stop the worker.
-    assert_eq!(worker.event(), "");
-    assert!(pid_gone(root));
-    eventually(|| pid_gone(pid));
-}
-
-#[test]
-fn close_finds_a_new_group_created_during_the_hup_grace_period() {
-    let daemon = Daemon::new();
-    let mut client = daemon.client();
-    let listener = fixture::Listener::new(daemon.home());
-    let script = fixture::script(
-        r#"
-        POSIX::setsid() >= 0 or die "setsid: $!";
+        "#,
+        ),
+        (
+            NewGroupOnHup,
+            45,
+            r#"
         $SIG{HUP} = sub {
             my $child = fork();
             defined $child or die "fork: $!";
@@ -159,21 +92,74 @@ fn close_finds_a_new_group_created_during_the_hup_grace_period() {
                 exit 0;
             }
         };
-        print $bus "READY $$\n";
-        idle($bus);
-    "#,
-        "wait",
-    );
-    let id = uuid(45);
-    let root = client.spawn(daemon.home(), id, &script);
-    let mut worker = listener.accept();
-    let pid = worker.ready();
-    close(&mut client, id);
-    let mut late = listener.accept();
-    let late_pid = late.ready();
-    wait_detached(&mut client, id, &[pid, late_pid]);
-    assert!(pid_gone(root));
-    eventually(|| pid_gone(pid) && pid_gone(late_pid));
+        "#,
+        ),
+    ] {
+        eprintln!("detached worker: {case:?}");
+        let daemon = Daemon::new();
+        let mut client = daemon.client();
+        let unrelated = (case == ExitsOnHup).then(|| {
+            Unrelated(
+                Command::new("/bin/sleep")
+                    .arg("60")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            )
+        });
+        let listener = fixture::Listener::new(daemon.home());
+        let script = fixture::script(
+            &format!(
+                r#"
+            POSIX::setsid() >= 0 or die "setsid: $!";
+            {handlers}
+            print $bus "READY $$\n";
+            idle($bus);
+        "#
+            ),
+            "wait",
+        );
+        let id = uuid(number);
+        let root = client.spawn(daemon.home(), id, &script);
+        let mut worker = listener.accept();
+        let pid = worker.ready();
+        let start = Instant::now();
+        close(&mut client, id);
+        if case == TermAfterReap {
+            client.until(|message| matches!(message, Message::Exit { uuid, .. } if *uuid == id));
+        }
+        if case == NewGroupOnHup {
+            let mut late = listener.accept();
+            let late_pid = late.ready();
+            wait_detached(&mut client, id, &[pid, late_pid]);
+            assert!(pid_gone(root));
+            eventually(|| pid_gone(pid) && pid_gone(late_pid));
+            continue;
+        }
+        wait_detached(&mut client, id, &[pid]);
+        assert_eq!(worker.event(), "HUP");
+        if case == ExitsOnHup {
+            assert!(start.elapsed() < CLOSE_GRACE);
+        } else {
+            let expected = if case == TermAfterReap {
+                format!("TERM 1 {root} ESRCH")
+            } else {
+                "TERM".into()
+            };
+            assert_eq!(worker.event(), expected);
+            // Our end is still open, so EOF did not stop the worker.
+            assert_eq!(worker.event(), "");
+        }
+        assert!(pid_gone(root));
+        eventually(|| pid_gone(pid));
+        if let Some(mut unrelated) = unrelated {
+            let unrelated_pid = unrelated.0.id() as i32;
+            assert!(unrelated.0.try_wait().unwrap().is_none());
+            drop(unrelated);
+            assert!(pid_gone(unrelated_pid));
+            assert_gone(unrelated_pid);
+        }
+    }
 }
 
 #[test]

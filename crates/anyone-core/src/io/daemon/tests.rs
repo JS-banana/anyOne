@@ -1,9 +1,6 @@
 use super::*;
-use crate::io::{
-    Error, Event, Spawn,
-    test_support::{RealDaemon, temp},
-};
-use anyoned::protocol::Size;
+use crate::io::{Error, Event, Spawn};
+use crate::test_support::{RealDaemon, SIZE, request as receive, temp};
 use std::{
     fs,
     os::unix::{
@@ -20,22 +17,8 @@ fn spec(home: &Path) -> Spawn {
     Spawn {
         argv: ["/usr/bin/true"].into_iter().map(Into::into).collect(),
         cwd: home.into(),
-        size: Size {
-            cols: 80,
-            rows: 24,
-            cell_w: 8,
-            cell_h: 16,
-        },
+        size: SIZE,
     }
-}
-
-fn receive(socket: &mut UnixStream) -> Request {
-    let mut prefix = [0; 4];
-    socket.read_exact(&mut prefix).unwrap();
-    let mut frame = vec![0; 4 + protocol::frame_len(prefix).unwrap()];
-    frame[..4].copy_from_slice(&prefix);
-    socket.read_exact(&mut frame[4..]).unwrap();
-    Request::decode(&frame).unwrap()
 }
 
 #[test]
@@ -386,7 +369,7 @@ fn startup_process_that_exits_is_launched_only_once() {
 #[test]
 #[ignore = "release cold launch latency, including concurrent launches under CPU load"]
 fn bench_daemon_cold_start() {
-    use crate::io::test_support::{Binary, eventually, recv, send};
+    use crate::test_support::{Binary, eventually, recv, send};
     use std::sync::{
         Barrier,
         atomic::{AtomicBool, Ordering::Relaxed},

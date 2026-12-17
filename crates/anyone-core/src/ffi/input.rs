@@ -385,8 +385,8 @@ pub unsafe extern "C" fn anyone_session_paste_paths_confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::RealDaemon;
     use anyoned::protocol::Size;
-    use io::test_support::RealDaemon;
     use std::time::Duration;
 
     #[test]

@@ -4,6 +4,7 @@ use crate::{
     io,
     state::{Event, Runtime, Summary, commands},
     store,
+    test_support::append,
     vt::ProgramStatus,
 };
 use anyoned::protocol::Exit;
@@ -23,7 +24,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = io::test_support::temp();
+        let temp = crate::test_support::temp();
         let home = temp.path().join("home");
         Self {
             temp,
@@ -59,18 +60,9 @@ impl Fixture {
 
     fn create(&self, lifecycle: Lifecycle, profile: i64) -> State {
         let mut state = self.state();
-        let project = state
-            .store
-            .insert_project(&store::ProjectFields {
-                key: "fixture".into(),
-                name: "fixture".into(),
-                root_path: self.temp.path().to_str().unwrap().into(),
-                git_common_dir: None,
-                sort_order: 0,
-                created_at: 1,
-            })
-            .unwrap();
-        let uuid = io::new_uuid().unwrap();
+        let project =
+            crate::test_support::project(&mut state.store, self.temp.path(), "fixture", "fixture");
+        let uuid = crate::test_support::uuid();
         let row = commands::insert_session(
             &mut state.store,
             uuid,
@@ -108,16 +100,6 @@ fn claude(id: &str, output: u64) -> String {
         r#"{{"type":"assistant","message":{{"id":"{id}","model":"opus","usage":{{"input_tokens":7,"cache_read_input_tokens":3,"output_tokens":{output}}}}}}}
 "#
     )
-}
-
-fn append(path: &Path, bytes: impl AsRef<[u8]>) {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .unwrap()
-        .write_all(bytes.as_ref())
-        .unwrap();
 }
 
 fn output(state: &State, path: &Path) -> u64 {
@@ -1048,7 +1030,7 @@ fn binding_fifty_mib_codex_and_six_due_sessions_stays_within_twenty_ms() {
     let last = b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"output_tokens\":550},\"total_token_usage\":{\"output_tokens\":550}}}}\n";
     for index in 0..7 {
         if index > 0 {
-            let uuid = io::new_uuid().unwrap();
+            let uuid = crate::test_support::uuid();
             let row = commands::insert_session(
                 &mut state.store,
                 uuid,

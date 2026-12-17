@@ -1,3 +1,4 @@
+mod events;
 pub mod peer;
 
 use anyone_core::ffi::*;
@@ -208,16 +209,10 @@ impl Runtime {
     }
 
     pub fn until(&self, mut predicate: impl FnMut(&Event) -> bool) -> Event {
-        let end = Instant::now() + TIMEOUT;
-        loop {
-            let event = self
-                .events
-                .recv_timeout(end.saturating_duration_since(Instant::now()))
-                .expect("timed out waiting for IO event");
-            if predicate(&event) {
-                return event;
-            }
-        }
+        events::until(&self.events, TIMEOUT, |event| {
+            predicate(&event).then_some(event)
+        })
+        .expect("timed out waiting for IO event")
     }
 
     pub fn exited(&self, id: u64) -> Event {

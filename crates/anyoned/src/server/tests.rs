@@ -1,9 +1,5 @@
 use super::*;
-use crate::{
-    protocol::{Exit, Size},
-    pty::child_waitable,
-    ring::CAPACITY,
-};
+use crate::{protocol::Exit, pty::child_waitable, ring::CAPACITY};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
@@ -28,10 +24,13 @@ fn thread_cpu() -> Duration {
     Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
-fn uuid(n: u8) -> Uuid {
-    let mut bytes = *b"a1000000-0000-4000-8000-000000000000";
-    bytes[35] = b'0' + n;
-    Uuid::new(bytes).unwrap()
+#[path = "../../tests/support/client.rs"]
+mod test_client;
+use crate::poll::until as eventually;
+use test_client::{SIZE, TIMEOUT, recv, send, until, uuid};
+
+fn deadline() -> Instant {
+    Instant::now() + TIMEOUT
 }
 
 fn client_pair(server: &mut Server) -> (usize, Client, UnixStream) {
@@ -81,12 +80,7 @@ fn spawn_request(home: &Path, uuid: Uuid, argv: &[&str]) -> Request {
         argv: argv.iter().map(|&arg| arg.into()).collect(),
         cwd: home.to_str().unwrap().into(),
         env: vec![],
-        size: Size {
-            cols: 80,
-            rows: 24,
-            cell_w: 8,
-            cell_h: 16,
-        },
+        size: SIZE,
     }
 }
 
@@ -108,45 +102,30 @@ fn fill_socket(socket: &mut UnixStream) -> u64 {
     filled
 }
 
-fn wait_for_pty_read_pause(server: &mut Server, uuid: Uuid) {
-    let paused = server.sessions[&uuid].pause_read_at();
+fn wait_for_tail(
+    server: &mut Server,
+    uuid: Uuid,
+    target: u64,
+    deadline: Instant,
+    interval: Duration,
+) {
     let mut buf = [0; MAX_DATA];
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while server.sessions[&uuid].ring.tail() < paused {
+    eventually(deadline, interval, || {
+        if server.sessions[&uuid].ring.tail() >= target {
+            return Some(());
+        }
         server.session(uuid).unwrap().read_ready = true;
         server.service_sessions(&mut buf, Instant::now());
-        assert!(
-            Instant::now() < deadline,
-            "PTY did not fill the read window"
-        );
-        thread::sleep(Duration::from_millis(1));
-    }
+        None
+    })
+    .unwrap_or_else(|| panic!("PTY did not reach {target} bytes"));
+}
+
+fn wait_for_pty_read_pause(server: &mut Server, uuid: Uuid) {
+    let paused = server.sessions[&uuid].pause_read_at();
+    wait_for_tail(server, uuid, paused, deadline(), Duration::from_millis(1));
     assert_eq!(server.sessions[&uuid].ring.tail(), paused);
     assert!(server.sessions[&uuid].read_can_resume(|| None));
-}
-
-fn send(socket: &mut UnixStream, request: Request) {
-    socket.write_all(&request.encode().unwrap()).unwrap();
-}
-
-fn recv(socket: &mut UnixStream) -> Message {
-    let mut prefix = [0; 4];
-    socket.read_exact(&mut prefix).unwrap();
-    let mut frame = prefix.to_vec();
-    frame.resize(4 + protocol::frame_len(prefix).unwrap(), 0);
-    socket.read_exact(&mut frame[4..]).unwrap();
-    Message::decode(&frame).unwrap()
-}
-
-fn until(socket: &mut UnixStream, predicate: impl Fn(&Message) -> bool) -> Message {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let message = recv(socket);
-        if predicate(&message) {
-            return message;
-        }
-        assert!(Instant::now() < deadline, "last frame: {message:?}");
-    }
 }
 
 #[test]
@@ -160,7 +139,7 @@ fn spawn_timeout_keeps_serving_and_reaps_child() {
         }
     }
 
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let mut server = Server::open(Config::new(home.path())).unwrap();
     let (client_id, client, mut peer) = client_pair(&mut server);
     server.clients.insert(client_id, client);
@@ -211,14 +190,16 @@ fn spawn_timeout_keeps_serving_and_reaps_child() {
         assert!(!child_waitable(pid).unwrap());
 
         drop(input);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match child_waitable(pid) {
-                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => break,
-                result => assert!(Instant::now() < deadline, "child not reaped: {result:?}"),
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        eventually(
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(5),
+            || {
+                child_waitable(pid)
+                    .is_err_and(|e| e.raw_os_error() == Some(libc::ECHILD))
+                    .then_some(())
+            },
+        )
+        .expect("child not reaped");
         stop.request().unwrap();
         worker.join().unwrap();
     });
@@ -226,7 +207,7 @@ fn spawn_timeout_keeps_serving_and_reaps_child() {
 
 #[test]
 fn read_then_transport_error_still_lags_only_the_affected_client() {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let mut server = Server::open(Config::new(home.path())).unwrap();
     let (slow_id, mut slow) = add_session(
         &mut server,
@@ -240,11 +221,10 @@ fn read_then_transport_error_still_lags_only_the_affected_client() {
         uuid(2),
         "/bin/stty -echo; printf ready; IFS= read -r line; printf '%s' \"$line\"",
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !home.path().join("armed").exists() {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
+    eventually(deadline(), Duration::from_millis(5), || {
+        home.path().join("armed").exists().then_some(())
+    })
+    .expect("script did not arm");
     let s = server.sessions.get_mut(&uuid(1)).unwrap();
     s.ring.push(&vec![0; CAPACITY]).unwrap();
     // Only a forced drain (here, close) can now overwrite a full attachment.
@@ -263,18 +243,14 @@ fn read_then_transport_error_still_lags_only_the_affected_client() {
         );
         // Don't release the slow socket until the failed session is detached
         // and removed. A fresh list is a barrier through the real server loop.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
+        eventually(deadline(), Duration::from_millis(5), || {
             send(&mut healthy, Request::List { request_id: 2 });
             let response = recv(&mut healthy);
-            if matches!(&response, Message::Sessions { sessions, .. }
+            matches!(&response, Message::Sessions { sessions, .. }
                 if sessions.len() == 1 && sessions[0].uuid == uuid(2) && sessions[0].group_alive)
-            {
-                break;
-            }
-            assert!(Instant::now() < deadline, "{response:?}");
-            thread::sleep(Duration::from_millis(5));
-        }
+            .then_some(())
+        })
+        .expect("healthy session was not the only remaining session");
         assert_eq!(
             io::copy(
                 &mut Read::by_ref(&mut slow).take(remaining),
@@ -317,7 +293,7 @@ fn read_then_transport_error_still_lags_only_the_affected_client() {
 
 #[test]
 fn backpressure_root_exit_while_paused_delivers_the_tail_before_exit() {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let mut config = Config::new(home.path());
     config.ring_capacity = MAX_DATA;
     let socket_path = config.socket_path().unwrap();
@@ -344,12 +320,7 @@ fn backpressure_root_exit_while_paused_delivers_the_tail_before_exit() {
     // delivers NOTE_EXIT for a session leader. Give this fixture its own
     // process group without making it a session leader, so the real
     // NOTE_EXIT arrives with the footer still pending in the PTY.
-    let size = Size {
-        cols: 80,
-        rows: 24,
-        cell_w: 8,
-        cell_h: 16,
-    };
+    let size = SIZE;
     let argv = vec!["/bin/sh".into(), "-c".into(), script.into()];
     let command = SpawnCommand::prepare(&argv, home.path())
         .unwrap()
@@ -395,8 +366,7 @@ fn backpressure_root_exit_while_paused_delivers_the_tail_before_exit() {
         );
         assert!(matches!(recv(&mut observer), Message::Hello { .. }));
         std::fs::write(home.path().join("finish"), []).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
+        eventually(deadline(), Duration::from_millis(5), || {
             send(&mut observer, Request::List { request_id: 2 });
             let reply = recv(&mut observer);
             if let Message::Sessions { sessions, .. } = &reply
@@ -405,14 +375,11 @@ fn backpressure_root_exit_while_paused_delivers_the_tail_before_exit() {
             {
                 assert!(sessions[0].group_alive, "holder must keep the slave open");
                 assert_eq!((sessions[0].head, sessions[0].tail), (0, end));
-                break;
+                return Some(());
             }
-            assert!(
-                Instant::now() < deadline,
-                "root exit not recorded while paused: {reply:?}"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
+            None
+        })
+        .expect("root exit not recorded while paused");
         assert_eq!(
             io::copy(&mut Read::by_ref(&mut peer).take(filled), &mut io::sink()).unwrap(),
             filled
@@ -458,7 +425,7 @@ fn controlling_terminal_exit_finishes_when_owner_disconnects() {
 }
 
 fn controlling_terminal_exit_while_paused(disconnect: bool) {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let mut config = Config::new(home.path());
     config.ring_capacity = MAX_DATA;
     let mut server = Server::open(config).unwrap();
@@ -506,41 +473,27 @@ fn controlling_terminal_exit_while_paused(disconnect: bool) {
         std::fs::write(home.path().join("finish"), []).unwrap();
         // Darwin ps marks a process trying to exit with E. Wait for this
         // before releasing backpressure so the tail is still in the PTY.
-        let deadline = Instant::now() + Duration::from_secs(10);
         let pid_arg = pid.to_string();
-        loop {
+        eventually(deadline(), Duration::from_millis(10), || {
             let status = Command::new("/bin/ps")
                 .args(["-o", "stat=", "-p", &pid_arg])
                 .output()
                 .unwrap();
-            if status.status.success() && status.stdout.contains(&b'E') {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "leader did not start exiting while paused"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+            (status.status.success() && status.stdout.contains(&b'E')).then_some(())
+        })
+        .expect("leader did not start exiting while paused");
         assert!(!child_waitable(pid).unwrap());
         let before = snapshot();
         assert_eq!((before.tail, before.exit), (paused as u64, None));
 
         if disconnect {
             drop(peer);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
+            let after = eventually(deadline(), Duration::from_millis(5), || {
                 let after = snapshot();
-                if after.exit == Some(Exit::Code(7)) {
-                    assert_eq!(after.tail, (paused + 4) as u64);
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "exit not recorded after disconnect: {after:?}"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
+                (after.exit == Some(Exit::Code(7))).then_some(after)
+            })
+            .expect("exit not recorded after disconnect");
+            assert_eq!(after.tail, (paused + 4) as u64);
         } else {
             assert_eq!(
                 io::copy(&mut Read::by_ref(&mut peer).take(filled), &mut io::sink()).unwrap(),
@@ -586,7 +539,7 @@ fn controlling_terminal_exit_while_paused(disconnect: bool) {
 
 #[test]
 fn accept_reset_and_fd_exhaustion_preserve_sessions_without_spinning() {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let config = Config::new(home.path());
     let path = config.socket_path().unwrap();
     let log = path.with_file_name("anyoned.log");
@@ -626,13 +579,13 @@ fn accept_reset_and_fd_exhaustion_preserve_sessions_without_spinning() {
             &mut healthy,
             |m| matches!(m, Message::Output { bytes, .. } if bytes.ends_with(b"ready")),
         );
-        while !std::fs::read_to_string(&log)
-            .unwrap()
-            .contains("accept resources exhausted")
-        {
-            assert!(start.elapsed() < Duration::from_secs(10));
-            thread::sleep(Duration::from_millis(5));
-        }
+        eventually(start + TIMEOUT, Duration::from_millis(5), || {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("accept resources exhausted")
+                .then_some(())
+        })
+        .expect("no fd exhaustion diagnostic");
         send(
             &mut healthy,
             Request::Input {
@@ -668,7 +621,7 @@ fn accept_reset_and_fd_exhaustion_preserve_sessions_without_spinning() {
 
 #[test]
 fn closing_session_rejects_attach_and_preserves_the_final_stream() {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let mut config = Config::new(home.path());
     // The child must write its tail and wait for the test's sentinel, not
     // race the production escalation deadline.
@@ -690,13 +643,8 @@ fn closing_session_rejects_attach_and_preserves_the_final_stream() {
         "#,
     );
     let mut buf = [0; MAX_DATA];
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while server.sessions[&uuid].ring.tail() < 5 {
-        server.session(uuid).unwrap().read_ready = true;
-        server.service_sessions(&mut buf, Instant::now());
-        assert!(Instant::now() < deadline, "PTY did not become ready");
-        thread::sleep(Duration::from_millis(5));
-    }
+    let deadline = deadline();
+    wait_for_tail(&mut server, uuid, 5, deadline, Duration::from_millis(5));
     let mut attached = server.clients.remove(&owner).unwrap();
     attached
         .send(owner, &mut server.sessions, Instant::now())
@@ -740,23 +688,15 @@ fn closing_session_rejects_attach_and_preserves_the_final_stream() {
 
     // Read the tail into the ring without delivering it, then let the child
     // exit. Step the remaining phases without racing the linger wall clock.
-    while server.sessions[&uuid].ring.tail() < 9 {
-        server.session(uuid).unwrap().read_ready = true;
-        server.service_sessions(&mut buf, Instant::now());
-        assert!(Instant::now() < deadline, "PTY did not write its tail");
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_tail(&mut server, uuid, 9, deadline, Duration::from_millis(5));
     std::fs::write(home.path().join("finish"), []).unwrap();
-    let now = loop {
+    let now = eventually(deadline, Duration::from_millis(5), || {
         let now = Instant::now();
         server.session(uuid).unwrap().note_exit(now);
         server.service_sessions(&mut buf, now);
-        if server.sessions[&uuid].retire_at.is_some() {
-            break now;
-        }
-        assert!(now < deadline, "PTY did not finish closing");
-        thread::sleep(Duration::from_millis(5));
-    };
+        server.sessions[&uuid].retire_at.is_some().then_some(now)
+    })
+    .expect("PTY did not finish closing");
     assert!(server.retire_closed(now).is_some());
     server.request(other, &mut client, attach(4));
     server.request(other, &mut client, Request::List { request_id: 5 });
@@ -812,7 +752,7 @@ fn closing_session_rejects_attach_and_preserves_the_final_stream() {
 
 #[test]
 fn exhausting_kqueue_tokens_does_not_reuse_an_id() {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let mut server = Server::open(Config::new(home.path())).unwrap();
     server.next_id = usize::MAX - 1;
     assert_eq!(server.allocate_id().unwrap(), usize::MAX - 1);
@@ -822,7 +762,7 @@ fn exhausting_kqueue_tokens_does_not_reuse_an_id() {
 
 #[test]
 fn sender_can_detach_an_overwritten_cursor_without_the_driver_check() {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let mut server = Server::open(Config::new(home.path())).unwrap();
     let (id, mut peer) = add_session(&mut server, home.path(), uuid(3), "exec /bin/sleep 30");
     server
@@ -850,7 +790,7 @@ fn sender_can_detach_an_overwritten_cursor_without_the_driver_check() {
 
 #[test]
 fn sender_keeps_the_leading_edge_and_batches_the_tail_per_session() {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let mut server = Server::open(Config::new(home.path())).unwrap();
     let (owner, mut peer) = add_session(&mut server, home.path(), uuid(1), "exec /bin/sleep 30");
     let (other, _) = add_session(&mut server, home.path(), uuid(2), "exec /bin/sleep 30");
@@ -934,7 +874,7 @@ fn sender_keeps_the_leading_edge_and_batches_the_tail_per_session() {
 
 #[test]
 fn sender_batches_descendant_output_after_delivering_root_exit() {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let mut server = Server::open(Config::new(home.path())).unwrap();
     let uuid = uuid(1);
     let (owner, mut peer) = add_session(&mut server, home.path(), uuid, "exec /bin/sleep 30");
@@ -985,7 +925,7 @@ use crate::{close_fixture, process_load};
 
 #[test]
 fn close_timeout_delivers_tail_and_waitable_exit_before_detached() {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let listener = close_fixture::Listener::new(home.path());
     let mut server = Server::open(Config::new(home.path())).unwrap();
     let uuid = uuid(6);
@@ -1004,12 +944,7 @@ fn close_timeout_delivers_tail_and_waitable_exit_before_detached() {
     let command = SpawnCommand::prepare(&argv, home.path())
         .unwrap()
         .without_session_leadership();
-    let size = Size {
-        cols: 80,
-        rows: 24,
-        cell_w: 8,
-        cell_h: 16,
-    };
+    let size = SIZE;
     let pty = Pty::spawn(command, pty_size(size), &[]).unwrap();
     let id = server.allocate_id().unwrap();
     let mut session = Session::new(
@@ -1032,11 +967,12 @@ fn close_timeout_delivers_tail_and_waitable_exit_before_detached() {
     worker.ready();
     let root = server.sessions[&uuid].pty.pid();
     std::fs::write(home.path().join("finish"), []).unwrap();
-    let limit = Instant::now() + Duration::from_secs(3);
-    while !crate::pty::child_waitable(root).unwrap() {
-        assert!(Instant::now() < limit, "root did not become waitable");
-        thread::sleep(Duration::from_millis(2));
-    }
+    eventually(
+        Instant::now() + Duration::from_secs(3),
+        Duration::from_millis(2),
+        || child_waitable(root).unwrap().then_some(()),
+    )
+    .expect("root did not become waitable");
 
     let now = Instant::now();
     server.session(uuid).unwrap().expire_close(now);
@@ -1078,7 +1014,7 @@ fn close_timeout_delivers_tail_and_waitable_exit_before_detached() {
 #[test]
 fn server_reaps_timed_out_child_even_after_stopping() {
     for stop_first in [false, true] {
-        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let home = test_client::temp();
         let listener = close_fixture::Listener::new(home.path());
         let mut server = Server::open(Config::new(home.path())).unwrap();
         let id = uuid(7);
@@ -1102,19 +1038,21 @@ fn server_reaps_timed_out_child_even_after_stopping() {
             }
             assert!(!crate::pty::child_waitable(root).unwrap());
             drop(worker);
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                match crate::pty::child_waitable(root) {
-                    Err(error) if error.raw_os_error() == Some(libc::ECHILD) => break,
-                    _ if Instant::now() >= deadline => {
-                        // Clean up the fixture on failure only. The assertion
-                        // requires the server or its reaper to have waited.
-                        child_reaped(root);
-                        panic!("root remained a child after close (stop first: {stop_first})");
-                    }
-                    _ => thread::sleep(Duration::from_millis(5)),
-                }
-            }
+            eventually(
+                Instant::now() + Duration::from_secs(3),
+                Duration::from_millis(5),
+                || {
+                    child_waitable(root)
+                        .is_err_and(|e| e.raw_os_error() == Some(libc::ECHILD))
+                        .then_some(())
+                },
+            )
+            .unwrap_or_else(|| {
+                // Clean up the fixture on failure only. The assertion
+                // requires the server or its reaper to have waited.
+                child_reaped(root);
+                panic!("root remained a child after close (stop first: {stop_first})");
+            });
             if let Some(server_thread) = server_thread {
                 stop.request().unwrap();
                 server_thread.join().unwrap();
@@ -1129,7 +1067,7 @@ fn measure_concurrent_pty_service_during_streaming_close() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     let _load = process_load::Load::reach(950);
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let listener = close_fixture::Listener::new(home.path());
     let mut config = Config::new(home.path());
     config.close_grace = Duration::from_millis(50);
@@ -1192,17 +1130,13 @@ fn measure_concurrent_pty_service_during_streaming_close() {
             },
         );
         until(&mut control, |m| *m == Message::Ok { request_id: 2 });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
+        eventually(deadline(), Duration::from_millis(2), || {
             send(&mut control, Request::List { request_id: 3 });
-            if matches!(recv(&mut control), Message::Sessions { sessions, .. }
+            matches!(recv(&mut control), Message::Sessions { sessions, .. }
                 if sessions.iter().all(|session| session.uuid != target))
-            {
-                break;
-            }
-            assert!(Instant::now() < deadline, "streaming target did not close");
-            thread::sleep(Duration::from_millis(2));
-        }
+            .then_some(())
+        })
+        .expect("streaming target did not close");
         counters.0.store(false, Ordering::Relaxed);
         // SAFETY: a zero signal only queries the recorded detached group.
         assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
@@ -1223,7 +1157,7 @@ fn measure_concurrent_pty_service_during_streaming_close() {
 
 #[test]
 fn conditional_release_rechecks_every_group_before_retiring_any_ring() {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let mut server = Server::open(Config::new(home.path())).unwrap();
     let (owner, mut client, mut peer) = client_pair(&mut server);
     let spare = uuid(1);
@@ -1277,19 +1211,15 @@ fn conditional_release_rechecks_every_group_before_retiring_any_ring() {
                 .any(|s| s.uuid == busy && s.exit == Some(Exit::Code(7)) && s.group_alive)
         );
         std::fs::write(home.path().join("finish"), []).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
+        eventually(deadline(), Duration::from_millis(10), || {
             send(&mut peer, Request::List { request_id: 4 });
             let Message::Sessions { sessions, .. } = recv(&mut peer) else {
                 panic!("release must not detach a busy session")
             };
             assert_eq!(sessions.len(), 2);
-            if sessions.iter().all(|s| !s.group_alive) {
-                break;
-            }
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(10));
-        }
+            sessions.iter().all(|s| !s.group_alive).then_some(())
+        })
+        .expect("session group still alive");
         assert!(release(&mut peer, 5).is_empty());
         send(
             &mut peer,
@@ -1321,7 +1251,7 @@ fn conditional_release_rechecks_every_group_before_retiring_any_ring() {
 
 #[test]
 fn abandoning_a_reservation_releases_ownership_without_discarding_output() {
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = test_client::temp();
     let mut server = Server::open(Config::new(home.path())).unwrap();
     let uuid = uuid(1);
     let (_, mut first) = add_session(&mut server, home.path(), uuid, "printf 'recover me'");
@@ -1364,21 +1294,25 @@ fn abandoning_a_reservation_releases_ownership_without_discarding_output() {
             }
         ));
         drop(first);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            send(&mut next, attach());
-            match recv(&mut next) {
-                Message::Attached {
-                    exit: Some(Exit::Code(0)),
-                    ..
-                } => break,
-                Message::Error {
-                    code: ErrorCode::Busy,
-                    ..
-                } if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-                other => panic!("failed to reattach: {other:?}"),
-            }
-        }
+        eventually(
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(5),
+            || {
+                send(&mut next, attach());
+                match recv(&mut next) {
+                    Message::Attached {
+                        exit: Some(Exit::Code(0)),
+                        ..
+                    } => Some(()),
+                    Message::Error {
+                        code: ErrorCode::Busy,
+                        ..
+                    } => None,
+                    other => panic!("failed to reattach: {other:?}"),
+                }
+            },
+        )
+        .expect("reattach remained busy");
         assert!(matches!(recv(&mut next),Message::Output{bytes,..} if bytes==b"recover me"));
         stop.request().unwrap();
         worker.join().unwrap();

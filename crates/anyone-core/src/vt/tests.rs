@@ -3,22 +3,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const FIXTURES: [(&str, &[u8]); 5] = [
-    (
-        "claude2",
-        include_bytes!("../../tests/fixtures/claude2.pty.bin"),
-    ),
-    (
-        "claude4",
-        include_bytes!("../../tests/fixtures/claude4.pty.bin"),
-    ),
-    (
-        "codex2",
-        include_bytes!("../../tests/fixtures/codex2.pty.bin"),
-    ),
-    ("agy2", include_bytes!("../../tests/fixtures/agy2.pty.bin")),
-    ("pi1", include_bytes!("../../tests/fixtures/pi1.pty.bin")),
-];
+use crate::test_support::pty::FIXTURES;
 const PROBE: &[u8] = b"\x1b]7501;?";
 const RESPONSE: &[u8] =
     b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth";

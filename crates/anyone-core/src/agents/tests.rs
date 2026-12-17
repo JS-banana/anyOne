@@ -3,20 +3,13 @@ mod title;
 
 use super::*;
 use crate::store::LaunchOptions;
+use crate::test_support::temp;
 use serde_json::json;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use tempfile::TempDir;
 
 const UUID: &str = "1dbece80-0000-4000-8000-000000000001";
 const VENDOR: &str = "01a22d07-4f43-7e31-93b6-0c6a15ec1590";
-
-fn temp() -> TempDir {
-    tempfile::Builder::new()
-        .prefix("ag")
-        .tempdir_in("/tmp")
-        .unwrap()
-}
 
 fn dirs(root: &Path) -> DataDirectories {
     DataDirectories {

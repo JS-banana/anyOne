@@ -1,13 +1,8 @@
 use super::*;
 use std::mem::MaybeUninit;
 
-const FIXTURES: [&[u8]; 5] = [
-    include_bytes!("../../../anyone-core/tests/fixtures/claude2.pty.bin"),
-    include_bytes!("../../../anyone-core/tests/fixtures/claude4.pty.bin"),
-    include_bytes!("../../../anyone-core/tests/fixtures/codex2.pty.bin"),
-    include_bytes!("../../../anyone-core/tests/fixtures/agy2.pty.bin"),
-    include_bytes!("../../../anyone-core/tests/fixtures/pi1.pty.bin"),
-];
+#[path = "../../../anyone-core/tests/fixtures/pty.rs"]
+mod pty;
 
 fn usage(pid: i32) -> libc::rusage_info_v4 {
     let mut info = MaybeUninit::<libc::rusage_info_v4>::uninit();
@@ -49,7 +44,7 @@ fn throughput() {
     // M1-a bench_pty fixtures, repeated to the same ~100 MB size. The daemon
     // path adds IPC and client decoding but has no VT parser or renderer.
     let home = temp();
-    let mixed = FIXTURES.concat();
+    let mixed = pty::FIXTURES.map(|(_, data)| data).concat();
     let repeat = 100_000_000usize.div_ceil(mixed.len());
     let bytes = mixed.len() * repeat;
     let mut file = fs::File::create(home.path().join("fixture")).unwrap();

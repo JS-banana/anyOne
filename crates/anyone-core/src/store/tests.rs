@@ -1,15 +1,8 @@
 use super::*;
+use crate::test_support::temp;
 use rusqlite::ffi;
 use std::io::Write;
 use std::os::unix::fs::symlink;
-use tempfile::{Builder, TempDir};
-
-fn temp() -> TempDir {
-    Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
-        .unwrap()
-}
 
 fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().mode() & 0o7777

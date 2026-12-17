@@ -335,7 +335,7 @@ fn agy_first_auth_report_is_exempt_until_the_first_idle() {
     let project = state
         .insert_project(git::discover_project(&f.project, &f.vars(None)).unwrap())
         .unwrap();
-    let uuid = io::new_uuid().unwrap();
+    let uuid = crate::test_support::uuid();
     state.command(
         1,
         Action::CreateSession(

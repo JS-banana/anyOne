@@ -424,17 +424,9 @@ fn exit_scan_cannot_claim_a_rollout_written_while_the_session_was_dormant() {
         let daemon = Embedded::new();
         let f = Fixture::new(daemon.home.path());
         let (mut store, _) = store::Store::open_at(&f.home).unwrap();
-        let project = store
-            .insert_project(&store::ProjectFields {
-                key: "prior-rollout".into(),
-                name: "Prior rollout".into(),
-                root_path: f.project.to_str().unwrap().into(),
-                git_common_dir: None,
-                sort_order: 0,
-                created_at: 1,
-            })
-            .unwrap();
-        let uuid = io::new_uuid().unwrap();
+        let project =
+            crate::test_support::project(&mut store, &f.project, "prior-rollout", "Prior rollout");
+        let uuid = crate::test_support::uuid();
         let saved = crate::state::commands::insert_session(
             &mut store,
             uuid,
