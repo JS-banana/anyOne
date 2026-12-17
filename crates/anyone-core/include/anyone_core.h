@@ -1217,6 +1217,19 @@ AnyoneStatus anyone_workspace_open(AnyoneText home,
                                    AnyoneWorkspace **out);
 
 /**
+ * Synchronously calls back once with fixed workspace snapshot `variant`
+ * (0 to 3), as an AnyoneWorkspaceUpdated event. No I/O or workspace state;
+ * checks that the Swift side decodes this header's layout. The event is
+ * borrowed for the call. An unknown variant is an invalid argument.
+ *
+ * # Safety
+ * The callback must not unwind, and ctx must be valid for it during this call.
+ */
+AnyoneStatus anyone_workspace_sample(uint32_t variant,
+                                     void (*callback)(void *ctx, const AnyoneWorkspaceEvent *event),
+                                     void *ctx);
+
+/**
  * Like anyone_workspace_open, but uses only the preloaded environment cache;
  * never starts a shell for hydration. Requires a nonempty, explicit home.
  *

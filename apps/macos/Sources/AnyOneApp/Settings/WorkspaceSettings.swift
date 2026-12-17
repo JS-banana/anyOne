@@ -66,6 +66,9 @@ final class SettingsState: ObservableObject {
     didSet { main?.setTerminalFont(fontSize) }
   }
   @Published private(set) var subcalls = SubcallPreferences()
+  /// Shown on the about page. Offscreen snapshots pin it so images do not
+  /// change with every commit.
+  var sourceRevision = Bundle.main.object(forInfoDictionaryKey: "AnyOneSourceRevision") as? String
   weak var main: MainWindow?
   var finishEditing: (() -> Void)?
   var onSubcallsChanged: ((SubcallPreferences) -> Void)?
@@ -291,7 +294,7 @@ struct WorkspaceSettings: View {
             LabeledContent("版本", value: version)
           #endif
         }
-        if let revision = info?["AnyOneSourceRevision"] as? String {
+        if let revision = state.sourceRevision {
           LabeledContent("构建提交") { Text(revision).monospaced().textSelection(.enabled) }
         }
       }

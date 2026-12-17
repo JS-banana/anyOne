@@ -1,6 +1,7 @@
 import CAnyoneCore
 import CoreGraphics
 import Foundation
+import ImageIO
 import Metal
 import Testing
 
@@ -42,6 +43,37 @@ struct TerminalRenderTests {
     // A synchronous fontd call cannot be cancelled. If it hangs, other tests
     // can also be waiting for the same cache, so fail the test host promptly.
     guard finished else { fatalError("16 concurrent font initializations exceeded 10 seconds") }
+  }
+
+  @Test func fixturePNGRecordsItsRenderingConditions() throws {
+    let directory = URL(filePath: "/tmp", directoryHint: .isDirectory)
+      .appending(path: "ao-fixture-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let input = directory.appending(path: "bytes")
+    try Data("abc\r\n".utf8).write(to: input)
+    let output = directory.appending(path: "out.png")
+    try TerminalFixture(
+      source: input, output: output, grid: TerminalGrid(cols: 12, rows: 3), scale: 2,
+      fontSize: TerminalFont(15), style: TerminalStyle(palette: .paper, increasedContrast: true)
+    ).render()
+    let source = try #require(CGImageSourceCreateWithURL(output as CFURL, nil))
+    let properties = try #require(
+      CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+    let png = try #require(properties[kCGImagePropertyPNGDictionary] as? [CFString: Any])
+    let description = try #require(png[kCGImagePropertyPNGDescription] as? String)
+    let fields = try #require(
+      try JSONSerialization.jsonObject(with: Data(description.utf8)) as? [String: Any])
+    // SHA-256 of "abc\r\n".
+    #expect(
+      fields["input_sha256"] as? String
+        == "552bab6864c7a7b69a502ed1854b9245c0e1a30f008aaa0b281da62585fdb025")
+    #expect(fields["input_bytes"] as? Int == 5)
+    #expect(fields["cols"] as? Int == 12 && fields["rows"] as? Int == 3)
+    #expect(fields["scale"] as? Double == 2 && fields["font_points"] as? Int == 15)
+    #expect((fields["font"] as? String)?.isEmpty == false)
+    #expect(fields["palette"] as? String == "paper")
+    #expect(fields["increased_contrast"] as? Bool == true)
   }
 
   @Test func convertsPointMetricsAndGridToWholePixels() {
