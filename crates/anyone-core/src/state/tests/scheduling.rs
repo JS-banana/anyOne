@@ -24,6 +24,18 @@ fn command_results(client: &mut Client, ids: &[CommandId]) -> Vec<CommandId> {
     seen
 }
 
+fn assert_done_in_order(client: &mut Client, ids: &[CommandId]) {
+    for expected in ids {
+        let Seen::Command(id, result) =
+            client.wait(|event| matches!(event, Seen::Command(id, _) if ids.contains(id)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(id, *expected);
+        assert_eq!(result.unwrap(), Outcome::Done);
+    }
+}
+
 #[test]
 fn commands_wait_for_the_list_barrier_and_replay_in_order() {
     let home = temp();
@@ -52,17 +64,7 @@ fn commands_wait_for_the_list_barrier_and_replay_in_order() {
     );
 
     release.send(()).unwrap();
-    let mut order = Vec::new();
-    while order.len() < deferred.len() {
-        match client.wait(|event| matches!(event, Seen::Command(id, _) if deferred.contains(id))) {
-            Seen::Command(id, result) => {
-                assert_eq!(result.unwrap(), Outcome::Done);
-                order.push(id);
-            }
-            _ => unreachable!(),
-        }
-    }
-    assert_eq!(order, deferred);
+    assert_done_in_order(&mut client, &deferred);
     client.snapshot(|s| session(s, uuid).is_some_and(|s| s.title.as_deref() == Some("2")));
     drop(client);
     wire.join().unwrap();
@@ -200,11 +202,14 @@ fn archives_reserve_one_at_a_time_and_commands_wait_behind_a_reservation() {
                     );
                 }
                 Request::ResolveExited {
-                    reservation: token, ..
+                    reservation: token,
+                    commit: true,
+                    ..
                 } => assert_eq!(Some(token), reservation.take()),
                 other => panic!("unexpected {other:?}"),
             }
         }
+        assert!(reservation.is_none());
         reservations
     });
     let mut client = f.open();
@@ -228,9 +233,7 @@ fn archives_reserve_one_at_a_time_and_commands_wait_behind_a_reservation() {
         "a command finished during the reservation"
     );
     release.send(()).unwrap();
-    for request in [archive_first, archive_second, rename] {
-        assert_eq!(client.result(request).unwrap(), Outcome::Done);
-    }
+    assert_done_in_order(&mut client, &[archive_first, archive_second, rename]);
     assert!(row(&f.home, first).archived.is_some());
     assert!(row(&f.home, second).archived.is_some());
     assert!(row(&f.home, kept).archived.is_none());
