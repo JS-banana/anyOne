@@ -6,6 +6,7 @@ mod history;
 mod metadata;
 mod reconciliation;
 mod recovery;
+mod scheduling;
 mod shell;
 mod status;
 

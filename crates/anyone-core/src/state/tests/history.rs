@@ -4,7 +4,7 @@ use crate::state::commands::insert_session;
 
 const VENDOR: &str = "01234567-89ab-4cde-8abc-0123456789ab";
 
-fn add_project(store: &mut store::Store, root: &Path, name: &str) -> i64 {
+pub(super) fn add_project(store: &mut store::Store, root: &Path, name: &str) -> i64 {
     store
         .insert_project(&store::ProjectFields {
             key: name.into(),
@@ -17,7 +17,7 @@ fn add_project(store: &mut store::Store, root: &Path, name: &str) -> i64 {
         .unwrap()
 }
 
-fn exited(store: &mut store::Store, project: i64, cwd: &Path, profile: i64) -> Uuid {
+pub(super) fn exited(store: &mut store::Store, project: i64, cwd: &Path, profile: i64) -> Uuid {
     let uuid = io::new_uuid().unwrap();
     let id = model::uuid_text(&uuid);
     let status = store::SessionStatus {

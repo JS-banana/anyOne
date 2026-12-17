@@ -1,0 +1,239 @@
+//! Ordering contracts of the state loop (`State::run`). Later refactors must
+//! keep these; each test fails if the contract is removed or reordered.
+
+use super::reconciliation::insert_missing;
+use super::*;
+
+fn command_results(client: &mut Client, ids: &[CommandId]) -> Vec<CommandId> {
+    let mut seen: Vec<_> = client
+        .queued
+        .iter()
+        .filter_map(|event| match event {
+            Seen::Command(id, _) if ids.contains(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    while let Ok(event) = client.events.try_recv() {
+        if let Seen::Command(id, _) = &event
+            && ids.contains(id)
+        {
+            seen.push(*id);
+        }
+        client.queued.push_back(event);
+    }
+    seen
+}
+
+#[test]
+fn commands_wait_for_the_list_barrier_and_replay_in_order() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let uuid = insert_missing(&f.home, &f.project, "Dormant");
+    let listener = bind(&f.home);
+    let (release, released) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 0);
+        released.recv_timeout(WAIT).unwrap();
+        empty_list(&mut conn);
+        while request(&mut conn).is_some() {}
+    });
+    let mut client = f.open();
+    let first = client.workspace.rename_session(uuid, "1".into()).unwrap();
+    let fence = client.workspace.set_app_active(true).unwrap();
+    let last = client.workspace.rename_session(uuid, "2".into()).unwrap();
+    // Sent after the others, yet answered while the first List is still held.
+    let bypass = client.workspace.set_window_visible(false).unwrap();
+    assert_eq!(client.result(bypass).unwrap(), Outcome::Done);
+    let deferred = [first, fence, last];
+    assert!(
+        command_results(&mut client, &deferred).is_empty(),
+        "a command finished before the List barrier"
+    );
+
+    release.send(()).unwrap();
+    let mut order = Vec::new();
+    while order.len() < deferred.len() {
+        match client.wait(|event| matches!(event, Seen::Command(id, _) if deferred.contains(id))) {
+            Seen::Command(id, result) => {
+                assert_eq!(result.unwrap(), Outcome::Done);
+                order.push(id);
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(order, deferred);
+    client.snapshot(|s| session(s, uuid).is_some_and(|s| s.title.as_deref() == Some("2")));
+    drop(client);
+    wire.join().unwrap();
+}
+
+#[test]
+fn a_restart_rejects_the_launch_queued_behind_it_and_defers_commands_while_checking() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let dormant = insert_missing(&f.home, &f.project, "Dormant");
+    let listener = bind(&f.home);
+    let (release_list, list_released) = mpsc::channel();
+    let (preflight_seen, preflight) = mpsc::channel();
+    let (release_preflight, preflight_released) = mpsc::channel();
+    let pid = std::process::id() as i32;
+    let wire = thread::spawn(move || {
+        // The hello names this test process, so the identity check passes and the
+        // fixture is outdated against another executable. The preflight below
+        // must abort the restart before it could signal that process.
+        // A nonzero hello count keeps an outdated daemon instead of replacing it.
+        let mut conn = accepted_pid(listener, protocol::VERSION, 1, pid);
+        list_released.recv_timeout(WAIT).unwrap();
+        empty_list(&mut conn);
+        let Some(Request::List { request_id }) = request(&mut conn) else {
+            panic!("expected the restart preflight List")
+        };
+        preflight_seen.send(()).unwrap();
+        preflight_released.recv_timeout(WAIT).unwrap();
+        reply(
+            &mut conn,
+            Wire::Sessions {
+                request_id,
+                // More live sessions than confirmed: the restart stops here.
+                sessions: vec![Remote {
+                    uuid: io::new_uuid().unwrap(),
+                    pid,
+                    size: SIZE,
+                    head: 0,
+                    tail: 0,
+                    exit: None,
+                    group_alive: true,
+                }],
+            },
+        );
+        while let Some(request) = request(&mut conn) {
+            assert!(
+                !matches!(request, Request::Spawn { .. }),
+                "a rejected launch reached the daemon"
+            );
+        }
+    });
+    // Another executable makes the fixture daemon outdated.
+    let mut client = Client::open_inner(&f.home, None, Some("/usr/bin/true".into()));
+    let (snapshot, ..) = client.snapshot(|s| s.daemon_outdated && !s.projects.is_empty());
+    let project = snapshot.projects[0].id;
+    let (create, created) = client
+        .workspace
+        .create_session(project, f.project.clone(), 1)
+        .unwrap();
+    let restart = client
+        .workspace
+        .restart_daemon(snapshot.daemon_generation, 0)
+        .unwrap();
+    // Both wait for the first List; replay runs create, then restart, then the
+    // Launch that create queued.
+    release_list.send(()).unwrap();
+    assert!(matches!(client.result(create), Err(Error::DaemonUpdating)));
+    preflight.recv_timeout(WAIT).unwrap();
+
+    let rename = client
+        .workspace
+        .rename_session(dormant, "later".into())
+        .unwrap();
+    let bypass = client.workspace.set_window_visible(true).unwrap();
+    assert_eq!(client.result(bypass).unwrap(), Outcome::Done);
+    assert!(
+        command_results(&mut client, &[rename, restart]).is_empty(),
+        "a command finished during the restart preflight"
+    );
+    release_preflight.send(()).unwrap();
+    assert!(client.result(restart).is_err());
+    assert_eq!(client.result(rename).unwrap(), Outcome::Done);
+    assert!(row(&f.home, created).error.is_some());
+    drop(client);
+    wire.join().unwrap();
+}
+
+#[test]
+fn archives_reserve_one_at_a_time_and_commands_wait_behind_a_reservation() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let project = super::history::add_project(&mut store, &f.project, "Archive");
+    let first = super::history::exited(&mut store, project, &f.project, 1);
+    let second = super::history::exited(&mut store, project, &f.project, 1);
+    let kept = super::history::exited(&mut store, project, &f.project, 1);
+    drop(store);
+    let listener = bind(&f.home);
+    let (reserving, reserved) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let mut conn = accepted_version(
+            listener,
+            protocol::VERSION,
+            0,
+            42,
+            format!("fixture{}", protocol::RELEASE_SUFFIX),
+        );
+        let mut reservation = None;
+        let mut reservations = Vec::new();
+        while let Some(req) = request(&mut conn) {
+            match req {
+                Request::List { request_id } => reply(
+                    &mut conn,
+                    Wire::Sessions {
+                        request_id,
+                        sessions: vec![],
+                    },
+                ),
+                Request::ReserveExited { request_id, uuids } => {
+                    // A second reservation before this one resolves would land here.
+                    assert!(reservation.replace(request_id).is_none());
+                    if reservations.is_empty() {
+                        reserving.send(()).unwrap();
+                        released.recv_timeout(WAIT).unwrap();
+                    }
+                    reservations.push(uuids);
+                    reply(
+                        &mut conn,
+                        Wire::Sessions {
+                            request_id,
+                            sessions: vec![],
+                        },
+                    );
+                }
+                Request::ResolveExited {
+                    reservation: token, ..
+                } => assert_eq!(Some(token), reservation.take()),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        reservations
+    });
+    let mut client = f.open();
+    let archive_first = client
+        .workspace
+        .finish_exited(vec![(first, 1)], false)
+        .unwrap();
+    reserved.recv_timeout(WAIT).unwrap();
+    let archive_second = client
+        .workspace
+        .finish_exited(vec![(second, 1)], false)
+        .unwrap();
+    let rename = client
+        .workspace
+        .rename_session(kept, "later".into())
+        .unwrap();
+    let bypass = client.workspace.set_system_metrics(false).unwrap();
+    assert_eq!(client.result(bypass).unwrap(), Outcome::Done);
+    assert!(
+        command_results(&mut client, &[archive_first, archive_second, rename]).is_empty(),
+        "a command finished during the reservation"
+    );
+    release.send(()).unwrap();
+    for request in [archive_first, archive_second, rename] {
+        assert_eq!(client.result(request).unwrap(), Outcome::Done);
+    }
+    assert!(row(&f.home, first).archived.is_some());
+    assert!(row(&f.home, second).archived.is_some());
+    assert!(row(&f.home, kept).archived.is_none());
+    client.workspace.close();
+    assert_eq!(peer.join().unwrap(), [vec![first], vec![second]]);
+}
