@@ -76,37 +76,31 @@ fn a_restart_rejects_the_launch_queued_behind_it_and_defers_commands_while_check
     let listener = bind(&f.home);
     let (release_list, list_released) = mpsc::channel();
     let (preflight_seen, preflight) = mpsc::channel();
-    let (release_preflight, preflight_released) = mpsc::channel();
-    let pid = std::process::id() as i32;
     let wire = thread::spawn(move || {
-        // The hello names this test process, so the identity check passes and the
-        // fixture is outdated against another executable. The preflight below
-        // must abort the restart before it could signal that process.
-        // A nonzero hello count keeps an outdated daemon instead of replacing it.
-        let mut conn = accepted_pid(listener, protocol::VERSION, 1, pid);
+        // Keep the outdated daemon, but never give it a verifiable signal target.
+        let mut conn = accepted_pid(listener, protocol::VERSION, 1, 1);
         list_released.recv_timeout(WAIT).unwrap();
         empty_list(&mut conn);
         let Some(Request::List { request_id }) = request(&mut conn) else {
             panic!("expected the restart preflight List")
         };
         preflight_seen.send(()).unwrap();
-        preflight_released.recv_timeout(WAIT).unwrap();
+        // An ordinary inventory can create attach work while Checking. The
+        // next request must be our fence List, not an eager Attach.
+        let live = reconciliation::mock_live(dormant, 0);
+        list(&mut conn, vec![live.clone()]);
+        list(&mut conn, vec![live.clone()]);
         reply(
             &mut conn,
             Wire::Sessions {
                 request_id,
-                // More live sessions than confirmed: the restart stops here.
-                sessions: vec![Remote {
-                    uuid: io::new_uuid().unwrap(),
-                    pid,
-                    size: SIZE,
-                    head: 0,
-                    tail: 0,
-                    exit: None,
-                    group_alive: true,
-                }],
+                // More live sessions than confirmed: abort and resume attachment.
+                sessions: vec![live],
             },
         );
+        let (id, uuid) = reconciliation::attachment(&mut conn);
+        assert_eq!(uuid, dormant);
+        reconciliation::attached(&mut conn, id, uuid, 0);
         while let Some(request) = request(&mut conn) {
             assert!(
                 !matches!(request, Request::Spawn { .. }),
@@ -131,6 +125,8 @@ fn a_restart_rejects_the_launch_queued_behind_it_and_defers_commands_while_check
     release_list.send(()).unwrap();
     assert!(matches!(client.result(create), Err(Error::DaemonUpdating)));
     preflight.recv_timeout(WAIT).unwrap();
+    client.workspace.runtime().list_sessions().unwrap();
+    client.snapshot(|s| s.daemon_updating && s.daemon_alive_sessions == 1);
 
     let rename = client
         .workspace
@@ -142,9 +138,13 @@ fn a_restart_rejects_the_launch_queued_behind_it_and_defers_commands_while_check
         command_results(&mut client, &[rename, restart]).is_empty(),
         "a command finished during the restart preflight"
     );
-    release_preflight.send(()).unwrap();
-    assert!(client.result(restart).is_err());
+    client.workspace.runtime().list_sessions().unwrap();
+    assert!(matches!(
+        client.result(restart),
+        Err(Error::Runtime(RuntimeError::DaemonChanged))
+    ));
     assert_eq!(client.result(rename).unwrap(), Outcome::Done);
+    client.snapshot(|s| session(s, dormant).is_some_and(|s| s.core_id.is_some()));
     assert!(row(&f.home, created).error.is_some());
     drop(client);
     wire.join().unwrap();
