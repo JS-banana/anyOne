@@ -15,7 +15,7 @@ let package = Package(
     .target(
       name: "AnyOneApp",
       dependencies: ["CAnyoneCore"],
-      resources: [.process("Terminal.metal"), .process("Marks.xcassets")],
+      resources: [.process("Terminal/Render/Terminal.metal"), .process("Marks.xcassets")],
       swiftSettings: warningsAsErrors,
       linkerSettings: [.unsafeFlags([coreArchive]), .linkedLibrary("sqlite3")]
     ),

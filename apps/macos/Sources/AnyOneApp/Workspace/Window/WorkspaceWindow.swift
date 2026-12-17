@@ -1,0 +1,77 @@
+import AppKit
+
+@MainActor
+class WorkspaceWindow: NSWindow {
+  var instance: WorkspaceInstance = .standard
+  var handleShortcut: ((WorkspaceShortcut.Action) -> Bool)?
+  var handleLogEscape: (() -> Bool)?
+  var dismissGuide: (() -> Void)?
+  private(set) var lastTerminalInput = -Double.infinity
+  var onWorkspaceInteraction: (() -> Void)?
+  func noteWorkspaceInteraction() {
+    lastTerminalInput = CACurrentMediaTime()
+    onWorkspaceInteraction?()
+  }
+  var handlePopoverKey: ((NSEvent) -> Bool)?
+  // A transient panel can close on key-down. Its repeats and matching
+  // release still belong to that gesture, even after the terminal takes focus.
+  private var popoverKeys = Set<UInt16>()
+  // The field editor owns the entire press, even when the IME handles
+  // key-down and the terminal becomes first responder before key-up.
+  private var editorKeys = Set<UInt16>()
+
+  func holdPopoverKey(_ code: UInt16) { popoverKeys.insert(code) }
+
+  override func sendEvent(_ event: NSEvent) {
+    if event.type == .keyUp {
+      let fromEditor = editorKeys.remove(event.keyCode) != nil
+      if popoverKeys.remove(event.keyCode) != nil || (fromEditor && firstResponder is TerminalView)
+      {
+        return
+      }
+    } else if event.type == .keyDown {
+      if event.isARepeat {
+        if popoverKeys.contains(event.keyCode)
+          || (firstResponder is TerminalView && editorKeys.contains(event.keyCode))
+        {
+          return
+        }
+      } else {
+        // The previous release may have gone to another window.
+        popoverKeys.remove(event.keyCode)
+        if (firstResponder as? NSTextView)?.isFieldEditor == true {
+          editorKeys.insert(event.keyCode)
+        } else {
+          editorKeys.remove(event.keyCode)
+        }
+      }
+    }
+    if event.type == .scrollWheel || event.type == .leftMouseDragged
+      || (event.type == .keyDown && firstResponder is TerminalView)
+    {
+      noteWorkspaceInteraction()
+    }
+    switch event.type {
+    case .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel: dismissGuide?()
+    default: break
+    }
+    if event.type == .keyDown, attachedSheet == nil, handlePopoverKey?(event) == true { return }
+    if event.type == .keyDown, event.keyCode == 53, attachedSheet == nil,
+      event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty,
+      handleLogEscape?() == true
+    {
+      return
+    }
+    super.sendEvent(event)
+  }
+
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    if event.type == .keyDown, let key = event.charactersIgnoringModifiers,
+      let action = WorkspaceShortcut.action(key: key, modifiers: event.modifierFlags),
+      handleShortcut?(action) == true
+    {
+      return true
+    }
+    return super.performKeyEquivalent(with: event)
+  }
+}
