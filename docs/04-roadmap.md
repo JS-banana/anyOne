@@ -15,15 +15,15 @@
 
 ## 地基加固（2026-12-17 用户确认）
 
-**主控**：Claude Code（Opus）。F0、F1、F3 这类边界清楚、有测试兜底的切片可交给内置 Sonnet 子代理开发，其余由主控亲自做；审查用 codex `gpt-6.3-astra`。流程、独立审查与合入条件见 [AGENTS.md §5](../AGENTS.md)。
+**主控**：Claude Code（Opus）。内置 Sonnet 子代理只接边界清楚、有测试兜底的部分：F0 的 Cargo、`format.sh`、日志迁移与 CONTRIBUTING，F1，F3（主控逐条核对受保护测试清单），F7（主控通读）；F0 的 pre-commit 与调试包、F2、F4、F5、F6 由主控亲自做。审查用 codex `gpt-6.3-astra`。流程、独立审查与合入条件见 [AGENTS.md §5](../AGENTS.md)。
 
 全系列不改产品行为：先用测试钉住行为，再动结构；离屏图按 F2 建立的方法前后比对。每片独立 PR，文档随实现同步。完整方案（范围、不得削弱的测试、审查采纳记录）见本机 `.tmp/handover/PLAN-20261217-foundation.md`。
 
 | 顺序 | 切片 | 范围与验收重点 |
 | :-- | :-- | :-- |
-| F0 | 工具链与开发规范 | Swift tools 6.2 与警告即错误；swift-format 只写改变的规则；`[workspace.dependencies]` 与 clippy 补充项；`scripts/format.sh`；pre-commit 从索引检查暂存文件格式；`os.Logger` 约定与 signpost；`bundle-app.sh --debug` 与 CONTRIBUTING 调试一节。验收故意引入的警告、`try!`、格式错误分别被拦下，调试包不影响检查包与分发包 |
+| F0 | 工具链与开发规范 | Swift tools 6.2 与警告即错误；swift-format 先实测未列出的规则是否沿用默认，沿用则只写改变的规则，否则写完整配置并说明升级时如何对比；`[workspace.dependencies]` 与 clippy 补充项；`scripts/format.sh`；pre-commit 从索引检查暂存文件格式；`os.Logger` 约定与 signpost；`bundle-app.sh --debug` 与 CONTRIBUTING 调试一节。验收故意引入的警告、`try!`、格式错误分别被拦下，调试包不影响检查包与分发包 |
 | F1 | Swift 目录分组 | 按引用关系分子目录，`git mv` 保留历史；类型归位单独提交。修正测试用 `#filePath` 定位仓库根，同步文档链接 |
-| F2 | 行为基线 | 离屏图可复现、跨桥多行快照、弹层与按键行为矩阵、Swift 判定真值表、Rust 调度契约测试。只加测试 |
+| F2 | 行为基线 | 离屏图可复现、跨桥多行快照、弹层与按键行为矩阵、Swift 判定真值表、Rust 调度契约测试。只加测试和完善测试设施（如离屏图的确定等待条件），不改产品行为 |
 | F3 | 测试辅助收拢 | Swift `TestSupport/`、Rust crate 级 `test_support`；负向观察、真实进程与时序契约一律保留，删改逐条写理由 |
 | F4 | MainWindow 拆分 | F4a 弹层协调器、F4b 伙伴/子调用抽屉/侧栏折叠控制器与截图注入点、F4c 顶栏状态对象，各自独立 PR |
 | F5 | 判定回归核心 | 按领域分 PR：会话动作、活动归属、预设与模型目录、额度（核心给绝对过期时间）、C 枚举桥接。每片验收旧版增量升级与干净构建，并同步 03 §2.3 |
