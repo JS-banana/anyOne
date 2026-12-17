@@ -34,9 +34,13 @@ struct UISnapshot: Sendable {
   @MainActor func render() async throws {
     let original = NSApp.appearance
     let originalContrast = Theme.previewContrast
+    let originalTimeZone = NSTimeZone.default
     NSApp.appearance = appearance.native
     Theme.previewContrast = appearance.terminal.increasedContrast ? .increased : .standard
+    // Clock and reset times follow Calendar.current. Pin it so images match on any Mac.
+    NSTimeZone.default = TimeZone(identifier: "Asia/Shanghai")!
     defer {
+      NSTimeZone.default = originalTimeZone
       Theme.previewContrast = originalContrast
       NSApp.appearance = original
     }
@@ -558,6 +562,7 @@ struct UISnapshot: Sendable {
   ) async throws -> Data {
     let settings = ProfileSettingsWindow(instance: instance, page: page)
     defer { settings.window.close() }
+    settings.state.sourceRevision = "0123abcdef"
     settings.state.appearance.mode = appearance.terminal.palette == .paper ? .light : .dark
     if compact {
       settings.window.setContentSize(settings.window.contentMinSize)
@@ -575,8 +580,15 @@ struct UISnapshot: Sendable {
       settings.commit(.extraArgs, value: value)
     }
     settings.window.contentView?.layoutSubtreeIfNeeded()
-    // The table creates its visible rows on the next main-actor turn after reloadData.
-    if page == .profiles { await Task.yield() }
+    if page == .profiles {
+      var turns = 0
+      while !settings.visibleRowsLoaded {
+        guard turns < 100 else { throw Failure.window }
+        turns += 1
+        await Task.yield()
+        settings.window.contentView?.layoutSubtreeIfNeeded()
+      }
+    }
     settings.window.displayIfNeeded()
     guard let view = settings.window.contentView, let png = Self.png(for: view) else {
       throw Failure.window

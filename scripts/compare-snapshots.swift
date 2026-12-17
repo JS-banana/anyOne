@@ -1,0 +1,125 @@
+// Compare two directories of offscreen PNGs by decoded pixels.
+//
+//   swift scripts/compare-snapshots.swift <before-dir> <after-dir>
+//
+// Exits 1 when any image differs outside a registered dynamic region, or when
+// an image exists on one side only. Differences inside a registered region are
+// listed separately so they stay visible.
+import AppKit
+
+struct Region {
+  let name: String
+  let applies: (String) -> Bool
+  /// Pixel columns [0, maxX) that hold most of the change.
+  let maxX: Int
+  let maxDelta: Int
+}
+
+// Seen 2026-12-17: the settings window sidebar sometimes renders its
+// primary-colored labels and symbols up to 15 levels apart between runs of the
+// same build, plus a few pixels elsewhere such as a theme checkmark. Not
+// reproduced on demand; likely the sidebar's inactive-window tint. A real change
+// to text or layout moves channels by far more than this.
+let regions = [
+  Region(
+    name: "settings sidebar tint", applies: { $0.contains("settings") }, maxX: 368,
+    maxDelta: 16)
+]
+
+struct Pixels {
+  let width: Int
+  let height: Int
+  let bytes: [UInt8]
+
+  init?(_ url: URL) {
+    guard let image = NSImage(contentsOf: url),
+      let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    else { return nil }
+    let (width, height) = (cg.width, cg.height)
+    var bytes = [UInt8](repeating: 0, count: width * height * 4)
+    let drawn = bytes.withUnsafeMutableBytes { buffer -> Bool in
+      guard
+        let context = CGContext(
+          data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+          bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+      else { return false }
+      context.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+      return true
+    }
+    guard drawn else { return nil }
+    (self.width, self.height, self.bytes) = (width, height, bytes)
+  }
+}
+
+let arguments = CommandLine.arguments.dropFirst()
+guard arguments.count == 2 else {
+  FileHandle.standardError.write(
+    Data("usage: compare-snapshots.swift <before-dir> <after-dir>\n".utf8))
+  exit(2)
+}
+let before = URL(filePath: arguments.first!, directoryHint: .isDirectory)
+let after = URL(filePath: arguments.last!, directoryHint: .isDirectory)
+func pngs(_ directory: URL) -> Set<String> {
+  let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+  return Set(names.filter { $0.hasSuffix(".png") })
+}
+let left = pngs(before)
+let right = pngs(after)
+var failed = false
+for name in left.symmetricDifference(right).sorted() {
+  print("only in \(left.contains(name) ? "before" : "after"): \(name)")
+  failed = true
+}
+var identical = 0
+for name in left.intersection(right).sorted() {
+  guard let a = Pixels(before.appending(path: name)), let b = Pixels(after.appending(path: name))
+  else {
+    print("unreadable: \(name)")
+    failed = true
+    continue
+  }
+  guard a.width == b.width, a.height == b.height else {
+    print("size: \(name) \(a.width)x\(a.height) → \(b.width)x\(b.height)")
+    failed = true
+    continue
+  }
+  var count = 0
+  var inside = [Int](repeating: 0, count: regions.count)
+  var delta = 0
+  var (minX, minY, maxX, maxY) = (Int.max, Int.max, -1, -1)
+  let row = a.width * 4
+  a.bytes.withUnsafeBytes { pa in
+    b.bytes.withUnsafeBytes { pb in
+      for y in 0..<a.height
+      where memcmp(pa.baseAddress! + y * row, pb.baseAddress! + y * row, row) != 0 {
+        for x in 0..<a.width {
+          let i = y * row + x * 4
+          var d = 0
+          for c in 0..<4 { d = max(d, abs(Int(pa[i + c]) - Int(pb[i + c]))) }
+          guard d > 0 else { continue }
+          count += 1
+          for (index, region) in regions.enumerated() where x < region.maxX { inside[index] += 1 }
+          delta = max(delta, d)
+          (minX, minY, maxX, maxY) = (min(minX, x), min(minY, y), max(maxX, x), max(maxY, y))
+        }
+      }
+    }
+  }
+  if count == 0 {
+    identical += 1
+    continue
+  }
+  let summary = "\(name): \(count) px, box x \(minX)-\(maxX) y \(minY)-\(maxY), max delta \(delta)"
+  if let index = regions.indices.first(where: {
+    regions[$0].applies(name) && delta <= regions[$0].maxDelta && inside[$0] * 10 >= count * 9
+  }) {
+    let region = regions[index]
+    print("known (\(region.name)): \(summary)")
+  } else {
+    print("differs: \(summary)")
+    failed = true
+  }
+}
+print("\(identical) of \(left.union(right).count) identical")
+exit(failed ? 1 : 0)
