@@ -1484,9 +1484,21 @@ extension PTYSessionTests {
       #expect(panel(WorkspaceHistoryPopover.self, in: main) == nil)
       #expect(native.firstResponder === terminal)
 
+      try #require(!terminal.isHidden && !terminal.failed)
+      main.toggleQuotas()
+      try #require(panel(WorkspaceQuotaPopover.self, in: main) != nil)
+      try #require(native.makeFirstResponder(native))
+      main.toggleQuotas()
+      #expect(panel(WorkspaceQuotaPopover.self, in: main) == nil)
+      #expect(native.firstResponder === native)
+
       main.openChanges(git.id)
       try #require(panel(WorkspaceChangesPopover.self, in: main) != nil)
       try #require(native.makeFirstResponder(native))
+      #expect(native.handlePopoverKey?(escape) == true)
+      #expect(panel(WorkspaceChangesPopover.self, in: main) == nil)
+      #expect(native.firstResponder === terminal)
+      main.openChanges(git.id)
       main.updateWorkspace(try #require(workspace.snapshot))
       // The project still exists at the same root, even if its Git state changes.
       #expect(panel(WorkspaceChangesPopover.self, in: main) != nil)
@@ -1496,12 +1508,6 @@ extension PTYSessionTests {
           preventSleep: false, focused: nil, appActive: true, environmentRefresh: nil))
       #expect(panel(WorkspaceChangesPopover.self, in: main) == nil)
 
-      main.toggleQuotas()
-      try #require(panel(WorkspaceQuotaPopover.self, in: main) != nil)
-      try #require(native.makeFirstResponder(native))
-      main.toggleQuotas()
-      #expect(panel(WorkspaceQuotaPopover.self, in: main) == nil)
-      #expect(native.firstResponder === native)
       main.toggleShortcutGuide()
       let guide = try #require(panel(WorkspaceShortcutPopover.self, in: main))
       let popover = try #require(panel(NSPopover.self, in: guide))
@@ -1521,20 +1527,8 @@ extension PTYSessionTests {
       original.onDismiss()
       let current = try #require(panel(LaunchPopover.self, in: main))
       #expect(current.state === next)
-      let pickerPanel = try #require(panel(NSPopover.self, in: current))
-      pickerPanel.animates = false
-      let host = try #require(pickerPanel.contentViewController?.view)
-      let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
-      host.addSubview(field)
-      try #require(host.window?.makeFirstResponder(field) == true)
-      field.setMarkedText(
-        "ni", selectedRange: NSRange(location: 2, length: 0),
-        replacementRange: NSRange(location: NSNotFound, length: 0))
-      try #require(field.hasMarkedText())
-      #expect(native.handlePopoverKey?(escape) == false)
-      #expect(main.pickingProfile)
-      field.unmarkText()
-      #expect(native.handlePopoverKey?(escape) == true)
+      panel(NSPopover.self, in: current)?.animates = false
+      main.closePicker()
       #expect(!main.pickingProfile)
     }
   }
@@ -1600,6 +1594,33 @@ extension PTYSessionTests {
       #expect(clicked.window === window && window.firstResponder === terminal)
       clicked.focus()
       input.removeAll()
+      // While the picker owns the gesture the drawer must not handle a fallback Esc.
+      let picker = LaunchPickerState(
+        profiles: [preset], preferred: preset.agentKind, directory: cwd.path, fromSubcall: true)
+      controller.showPicker(picker, at: clicked.bounds, in: clicked, edge: .minY)
+      let current = try #require(panel(LaunchPopover.self, in: controller))
+      let pickerPanel = try #require(panel(NSPopover.self, in: current))
+      pickerPanel.animates = false
+      clicked.focus()
+      try #require(window.firstResponder === reader)
+      #expect(window.handleLogEscape?() == false)
+      let host = try #require(pickerPanel.contentViewController?.view)
+      let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
+      host.addSubview(field)
+      try #require(host.window?.makeFirstResponder(field) == true)
+      field.setMarkedText(
+        "ni", selectedRange: NSRange(location: 2, length: 0),
+        replacementRange: NSRange(location: NSNotFound, length: 0))
+      try #require(field.hasMarkedText())
+      // Stop at the handoff to AppKit. A synthetic key with no input method
+      // would go to the transient popover itself, not to an IME candidate list.
+      #expect(window.handlePopoverKey?(escape) == false)
+      #expect(controller.pickingProfile && clicked.window === window)
+      field.unmarkText()
+      clicked.focus()
+      window.sendEvent(escape)
+      #expect(!controller.pickingProfile && clicked.window === window)
+      clicked.focus()
       window.sendEvent(escape)
       #expect(!input.contains(terminalEscape))
       #expect(clicked.superview == nil && window.firstResponder === terminal)
@@ -1671,6 +1692,13 @@ extension PTYSessionTests {
       #expect(native.handlePopoverKey?(enter) == false)
       #expect(native.handlePopoverKey?(escape) == true)
       #expect(native.handlePopoverKey?(escape) == false)
+      let repeated = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+          windowNumber: native.windowNumber, context: nil, characters: "\r",
+          charactersIgnoringModifiers: "\r", isARepeat: true, keyCode: 36))
+      #expect(native.handlePopoverKey?(repeated) == false)
+      #expect(main.pendingContinuations.isEmpty)
       #expect(main.agentEnd?.run == first.run)
       native.sendEvent(enter)
       try await until { main.agentEnd?.reason == "退出码 7" }

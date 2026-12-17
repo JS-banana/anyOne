@@ -126,7 +126,7 @@ struct WorkspacePresentationTests {
         isDefault: false),
       .init(
         id: 2, agentKind: "claude", name: "日常", model: nil, effort: nil, optionAsAlt: 0,
-        isDefault: true),
+        isDefault: true, sortOrder: 10),
       .init(
         id: 3, agentKind: "codex", name: "日常", model: nil, effort: nil, optionAsAlt: 0,
         isDefault: true, sortOrder: 5),
