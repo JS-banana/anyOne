@@ -1,5 +1,4 @@
 import AppKit
-import CAnyoneCore
 import Observation
 import SwiftUI
 

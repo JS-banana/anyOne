@@ -1,8 +1,7 @@
 import CAnyoneCore
-import CoreText
+import CoreGraphics
 import Foundation
 import Metal
-import os
 
 struct TerminalGrid: Equatable, Sendable {
   let cols: UInt16

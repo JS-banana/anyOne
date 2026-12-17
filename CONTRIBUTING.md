@@ -74,7 +74,7 @@ work=$(mktemp -d /tmp/ah.XXXX) &&
 - scheme 的 Run 环境变量必须设 `ANYONE_HOME` 为短的临时目录，否则会进入日常工作区。
 - 未打包运行时没有 `Contents/Helpers/anyoned.app`，核心只连接同一 `ANYONE_HOME` 下已在运行的守护进程，不会自己拉起；守护进程要等新建会话时才启动。需要会话时，先用调试包在同一目录新建一个 Shell 会话，再退出调试包（守护进程和会话保留，释放工作区独占锁），然后运行 scheme；或者直接附加调试包。
 
-性能区间与日志按上面的“日志”约定，用 Instruments 的 os_signpost 或 Logging 模板，按 subsystem `dev.anyone.app` 过滤。单跑测试：`swift test --package-path apps/macos --filter <套件或测试名>`，`cargo test --locked -p <crate> <测试名片段>`（ignored 的基准加 `-- --ignored`）。两者都要先把 `ANYONE_HOME` 指向临时目录。
+性能区间与日志按上面的“日志”约定，用 Instruments 的 os_signpost 或 Logging 模板，按 subsystem `dev.anyone.app` 过滤。单跑测试：`swift test --package-path apps/macos --filter <套件或测试名>`，`cargo test --locked -p <crate> <测试名片段>`（ignored 的基准加 `-- --ignored`）。两者都要先把 `ANYONE_HOME` 指向临时目录。Swift 测试链接 release 静态库，涉及守护进程的用例也只用同一配置的 `release/anyoned`，单跑前先执行 `cargo build --locked --release --target-dir target --workspace`（只跑过 `cargo test` 时只有 debug 产物）。
 
 ## 3. Git 分支与提交
 

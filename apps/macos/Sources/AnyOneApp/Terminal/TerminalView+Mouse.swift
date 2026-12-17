@@ -1,6 +1,5 @@
 import AppKit
 import CAnyoneCore
-import os
 
 extension TerminalView {
   private var pointerGeometry: TerminalPointerGeometry? {
