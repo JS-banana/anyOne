@@ -673,8 +673,9 @@ pub unsafe extern "C" fn anyone_workspace_open(
 
 /// Synchronously calls back once with fixed workspace snapshot `variant`
 /// (0 to 3), as an AnyoneWorkspaceUpdated event. No I/O or workspace state;
-/// checks that the Swift side decodes this header's layout. The event is
-/// borrowed for the call. An unknown variant is an invalid argument.
+/// checks that the Swift side decodes this header's layout. As for a live
+/// update, the event, its arrays and all nested strings are borrowed only
+/// until the callback returns. An unknown variant is an invalid argument.
 ///
 /// # Safety
 /// The callback must not unwind, and ctx must be valid for it during this call.
