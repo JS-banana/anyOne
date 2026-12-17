@@ -26,6 +26,17 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/toolchain
+      - id: xcode
+        run: echo "version=$(xcodebuild -version | paste -sd - -)" >> "$GITHUB_OUTPUT"
+      # No restore prefix: a different C layout must start with a clean Swift build.
+      # Keep these unsigned build products out of the signing job.
+      - name: Cache check builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target
+            apps/macos/.build
+          key: check-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml', 'crates/*/Cargo.toml', 'apps/macos/Package.swift', 'apps/macos/Sources/CAnyoneCore/module.modulemap', 'crates/anyone-core/include/anyone_core.h', 'scripts/fetch-ghostty-vt.sh') }}
       - run: scripts/check.sh
       - name: Retain only package check results
         if: always()
