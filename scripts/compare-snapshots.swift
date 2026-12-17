@@ -15,11 +15,11 @@ struct Region {
   let maxDelta: Int
 }
 
-// Seen 2026-12-17: the settings window sidebar sometimes renders its
-// primary-colored labels and symbols up to 15 levels apart between runs of the
-// same build, plus a few pixels elsewhere such as a theme checkmark. Not
-// reproduced on demand; likely the sidebar's inactive-window tint. A real change
-// to text or layout moves channels by far more than this.
+// Seen 2026-12-17: the settings window sidebar renders its primary-colored
+// labels and symbols in one of two tints up to 15 levels apart, plus a few
+// pixels elsewhere such as a theme checkmark. The tint changes over time, even
+// midway through one run of the same build; likely sidebar vibrancy following
+// the desktop. A real change to text or layout moves channels by far more.
 let regions = [
   Region(
     name: "settings sidebar tint", applies: { $0.contains("settings") }, maxX: 368,
