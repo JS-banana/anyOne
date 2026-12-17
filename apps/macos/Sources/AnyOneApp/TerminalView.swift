@@ -484,7 +484,7 @@ final class TerminalView: NSView {
     optionAsAlt = session?.optionAsAlt ?? UInt32(AnyoneAltBoth.rawValue)
     boundCoreID = coreID
     bindingRevision &+= 1
-    if bindSignpost != nil { bindSignpostRevision = bindingRevision }
+    if bindSignpost != nil, coreID != nil { bindSignpostRevision = bindingRevision }
     ready = false
     link?.isPaused = true
     if let worker {
