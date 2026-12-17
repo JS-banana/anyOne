@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::env;
-use std::ffi::{CString, OsString, c_char, c_int};
+use std::ffi::{CString, OsString, c_int};
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -17,20 +17,6 @@ const SHELL_COMMAND: &str = "printf '\\000anyOne-env-v1\\000'; command env -0";
 const CACHE_NAME: &str = "env-cache.json";
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
-
-// Darwin SDK: sys/fcntl.h, sys/signal.h, sys/stat.h and unistd.h.
-const F_SETFL: c_int = 4;
-const O_NONBLOCK: c_int = 4;
-const O_NOFOLLOW: c_int = 0x100;
-const SIGKILL: c_int = 9;
-const X_OK: c_int = 1;
-unsafe extern "C" {
-    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    fn kill(pid: c_int, signal: c_int) -> c_int;
-    fn access(path: *const c_char, mode: c_int) -> c_int;
-    fn geteuid() -> u32;
-    fn lchmod(path: *const c_char, mode: u16) -> c_int;
-}
 
 // Preserve Unix environment bytes (not all values are necessarily UTF-8).
 type Variables = Vec<(OsString, OsString)>;
@@ -170,7 +156,7 @@ fn run_shell(
     let deadline = Instant::now() + timeout;
     let (mut reader, writer) = io::pipe().map_err(|_| Error::ShellIo)?;
     // SAFETY: the new pipe reader is live, and F_SETFL takes one int argument.
-    if unsafe { fcntl(reader.as_raw_fd(), F_SETFL, O_NONBLOCK) } < 0 {
+    if unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
         return Err(Error::ShellIo);
     }
     // Drop the Command (and its parent copy of the pipe writer) after spawning.
@@ -220,7 +206,7 @@ fn run_shell(
         std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
     };
     // SAFETY: process_group(0) created a group with this unreaped child's pid.
-    unsafe { kill(-(child.id() as c_int), SIGKILL) };
+    unsafe { libc::kill(-(child.id() as c_int), libc::SIGKILL) };
     let _ = child.wait();
     Err(error)
 }
@@ -233,7 +219,7 @@ fn find_executable(paths: &[PathBuf], name: &str) -> Option<PathBuf> {
         }
         let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
         // SAFETY: access only borrows the C string; no executable is launched.
-        (unsafe { access(c_path.as_ptr(), X_OK) } == 0).then_some(path)
+        (unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0).then_some(path)
     })
 }
 
@@ -340,7 +326,7 @@ fn read_cache(home: &Path) -> Option<Cache> {
     }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(home.join(CACHE_NAME))
         .ok()?;
     let metadata = file.metadata().ok()?;
@@ -361,14 +347,14 @@ fn write_cache(home: &Path, cache: &Cache) -> Result<(), Error> {
             .create(&home)?;
         let metadata = fs::symlink_metadata(&home)?;
         // SAFETY: geteuid has no arguments and no memory preconditions.
-        let uid = unsafe { geteuid() };
+        let uid = unsafe { libc::geteuid() };
         if !metadata.is_dir() || metadata.uid() != uid {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         if metadata.mode() & 0o7777 != 0o700 {
             let path = CString::new(home.as_os_str().as_bytes())?;
             // SAFETY: path is a live C string; lchmod never follows a final symlink.
-            if unsafe { lchmod(path.as_ptr(), 0o700) } != 0 {
+            if unsafe { libc::lchmod(path.as_ptr(), 0o700) } != 0 {
                 return Err(io::Error::last_os_error());
             }
             let repaired = fs::symlink_metadata(&home)?;
