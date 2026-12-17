@@ -180,7 +180,9 @@ import Testing
     let count = { (array: Int) in Self.lengths[array][variant] }
     #expect(snapshot.projects == Array(Self.projects.prefix(count(0))))
     #expect(snapshot.profiles == Array(Self.profiles.prefix(count(1))))
-    let sessions = Array(Self.sessions.prefix(count(2)))
+    var sessions = Array(Self.sessions.prefix(count(2)))
+    // The core flips this otherwise constant flag on one row of variant 2.
+    if variant == 2 { sessions[1].verifyingExit = false }
     #expect(snapshot.sessions.count == sessions.count)
     for (decoded, expected) in zip(snapshot.sessions, sessions) {
       #expect(decoded == expected)

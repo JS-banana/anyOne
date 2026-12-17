@@ -92,7 +92,7 @@ fn profile(row: u8) -> ProfileSnapshot {
     }
 }
 
-fn session(row: u8) -> SessionSnapshot {
+fn session(row: u8, variant: usize) -> SessionSnapshot {
     let text = |label: &str| match row {
         0 => Some(format!("{label}-0")),
         1 => Some(long(label)),
@@ -129,7 +129,8 @@ fn session(row: u8) -> SessionSnapshot {
         finished_run: [Some(34), Some(i64::MAX), None][row as usize],
         exit_screen_empty: bit([true, false, true]),
         remaining_processes: bit([false, true, true]),
-        verifying_exit: bit([true, true, true]),
+        // Constant across rows within a variant, so variant 2 flips row 1.
+        verifying_exit: bit([true, true, true]) && (variant, row) != (2, 1),
         last_exit_code: ordinary.then_some(35),
         last_exit_signal: extreme.then_some(i32::MAX),
         last_error: text("error"),
@@ -243,7 +244,7 @@ pub(super) fn snapshot(variant: usize) -> Option<WorkspaceSnapshot> {
     Some(WorkspaceSnapshot {
         projects: rows(0).map(project).collect(),
         profiles: rows(1).map(profile).collect(),
-        sessions: rows(2).map(session).collect(),
+        sessions: rows(2).map(|row| session(row, variant)).collect(),
         subcalls: rows(3).map(subcall).collect(),
         quotas: rows(4).map(quota).collect(),
         running_count: 71,
