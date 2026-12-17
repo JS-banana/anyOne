@@ -53,7 +53,11 @@ final class TerminalView: NSView {
   private var ticks = 0
   private let trace =
     getenv("ANYONE_TRACE_DISPLAY_LINK").map { String(cString: $0) == "1" } ?? false
-  let logger = Logger(subsystem: "anyOne", category: "TerminalDisplayLink")
+  let logger = Log.terminalDisplayLink
+  // "Bind to first frame" interval. It becomes armed once updateWorkspaceBinding
+  // switches the render binding; only a frame of that binding ends it.
+  private var bindSignpost: OSSignpostIntervalState?
+  private var bindSignpostRevision: UInt64?
 
   struct KeyInterpretation {
     var usedMarkedText: Bool
@@ -342,6 +346,10 @@ final class TerminalView: NSView {
   /// a snapshot supplies a core ID. This view owns the one visible terminal.
   func bind(to uuid: UUID?, recovery: Recovery = .never) {
     guard let workspace, !stopped, !failed else { return }
+    endBindSignpost("superseded")
+    if uuid != nil {
+      bindSignpost = Log.terminalSignposter.beginInterval("BindToFirstFrame")
+    }
     if workspaceSelection != uuid {
       selectedSnapshotCoreID = nil
       setSessionNotice(nil)
@@ -364,6 +372,7 @@ final class TerminalView: NSView {
         case .failure(let error) = result
       else { return }
       self.focusFailed = true
+      self.endBindSignpost("focus failed")
       self.updateWorkspaceBinding()
       if self.onWorkspaceStatusChanged == nil {
         self.setNoticeLabel(Self.focusErrorMessage(error))
@@ -454,6 +463,8 @@ final class TerminalView: NSView {
     }
     let retained = session.map { $0.agentKind != "shell" && $0.finishedRunUS > 0 } ?? false
     guard coreID != boundCoreID else {
+      // Already showing this session: no rebind, so no first frame to wait for.
+      if coreID != nil { endBindSignpost("already bound") }
       if retainedAgentOutput != retained {
         retainedAgentOutput = retained
         if retained { resetInputState() }
@@ -473,6 +484,7 @@ final class TerminalView: NSView {
     optionAsAlt = session?.optionAsAlt ?? UInt32(AnyoneAltBoth.rawValue)
     boundCoreID = coreID
     bindingRevision &+= 1
+    if bindSignpost != nil { bindSignpostRevision = bindingRevision }
     ready = false
     link?.isPaused = true
     if let worker {
@@ -483,6 +495,13 @@ final class TerminalView: NSView {
     } else if let coreID, let surface, let runtime = workspace.terminalRuntime {
       start(.workspace(runtime, coreID), size: surface)
     }
+  }
+
+  private func endBindSignpost(_ outcome: StaticString) {
+    guard let state = bindSignpost else { return }
+    Log.terminalSignposter.endInterval("BindToFirstFrame", state, "\(outcome)")
+    bindSignpost = nil
+    bindSignpostRevision = nil
   }
 
   private func finishBinding(_ input: TerminalInputSession?, revision: UInt64) {
@@ -548,7 +567,7 @@ final class TerminalView: NSView {
 
   @objc private func tick(_ link: CADisplayLink) {
     ticks += 1
-    if trace { logger.notice("tick count=\(self.ticks)") }
+    if trace { logger.notice("tick count=\(self.ticks, privacy: .public)") }
     link.isPaused = true  // At most one render request in flight.
     requestFrame()
   }
@@ -604,6 +623,7 @@ final class TerminalView: NSView {
     }
     guard visible else { return }
     if case .submitted(let cursor) = result {
+      if bindSignpostRevision == bindingRevision { endBindSignpost("first frame") }
       // The current session's frame was committed. WindowServer may skip
       // scanout, so uncover here without waiting for a presentation report.
       frameCover?.isHidden = true
@@ -624,7 +644,10 @@ final class TerminalView: NSView {
         scheduleWake(after: 0.05)
       }
     case .idle(let blinking):
-      if trace { logger.notice("paused count=\(self.ticks) blink=\(blinking)") }
+      if trace {
+        logger.notice(
+          "paused count=\(self.ticks, privacy: .public) blink=\(blinking, privacy: .public)")
+      }
       if blinking {
         // No display callbacks even between blink transitions. If encoding
         // straddled a boundary, catch up on the next refresh instead.
@@ -683,6 +706,7 @@ final class TerminalView: NSView {
   private func showError(_ message: String = "无法启动或渲染终端") {
     guard !stopped, !failed else { return }
     failed = true
+    endBindSignpost("failed")
     frameCover?.isHidden = false
     if workspace != nil {
       workspaceFailure = "\(message)。请退出并重新打开 anyOne。"
@@ -726,6 +750,7 @@ final class TerminalView: NSView {
 
   func stop(done: @escaping @MainActor @Sendable () -> Void) {
     stopped = true
+    endBindSignpost("stopped")
     if let workspace {
       if let old = workspaceVisible { workspace.submit(.setVisible(old, false)) }
       if let observer = workspaceObserver { workspace.removeObserver(observer) }

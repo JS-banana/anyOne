@@ -246,7 +246,7 @@ final class TerminalFindQuery: Sendable {
 }
 
 struct TerminalInputSession: Sendable {
-  private static let log = Logger(subsystem: "anyOne", category: "TerminalInput")
+  private static let log = Log.terminalInput
   // The render worker owns the runtime. Input borrows it only for the call,
   // so a readiness callback on main cannot delay joining IO at shutdown.
   private(set) weak var runtime: TerminalRuntime?
@@ -285,7 +285,7 @@ struct TerminalInputSession: Sendable {
 
   private static func logRejection(_ status: UInt32, input: String) {
     if status != UInt32(AnyoneOk.rawValue) {
-      log.error("\(input) rejected (status=\(status))")
+      log.error("\(input, privacy: .public) rejected (status=\(status, privacy: .public))")
     }
   }
 

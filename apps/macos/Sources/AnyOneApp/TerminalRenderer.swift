@@ -3,6 +3,7 @@ import CoreGraphics
 import Foundation
 import Metal
 import QuartzCore
+import os
 
 struct TerminalCursorGeometry: Equatable, Sendable {
   let cellFromTop: CGRect
@@ -174,6 +175,8 @@ final class TerminalRenderer {
     cursorStyleOverride: UInt8? = nil, surface: () -> Surface?
   ) throws -> Outcome {
     guard atlas != nil else { throw TerminalRenderError.resource }
+    let signpost = Log.terminalSignposter.beginInterval("DrawFrame")
+    defer { Log.terminalSignposter.endInterval("DrawFrame", signpost) }
     if frameSession != id {
       // The ring contains the previous session's cells. Re-copy the new
       // session's cached frame even if it has no VT dirt; keep the atlas.

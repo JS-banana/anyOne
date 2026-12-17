@@ -1,7 +1,6 @@
 import AppKit
 import CAnyoneCore
 import QuartzCore
-import os
 
 @MainActor
 public enum AnyOneApplication {
@@ -367,7 +366,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       let unfinished = await profileSettings?.finishEditingForTermination() ?? []
       if !unfinished.isEmpty {
         let fields = unfinished.joined(separator: "、")
-        Logger(subsystem: "anyOne", category: "ProfileSettings").warning(
+        Log.profileSettings.warning(
           "退出时等待预设命令超时（\(fields, privacy: .public)）")
       }
       await mainWindow?.stop()
