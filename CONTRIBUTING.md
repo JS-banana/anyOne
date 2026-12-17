@@ -21,7 +21,10 @@ anyOne/
 ## 2. 工具链与格式
 
 - **Rust**：由 `rust-toolchain.toml` 锁定精确版本，首次使用时执行 `rustup toolchain install <版本> --profile minimal -c rustfmt -c clippy`。如果配置的 rustup 镜像上没有这个精确版本，这一条命令临时设 `RUSTUP_DIST_SERVER=https://static.rust-lang.org` 再装。提交前必须通过 `cargo fmt --all --check` 和 `cargo clippy --all-targets -- -D warnings`。
-- **Swift**：使用 Xcode 自带的工具链，开启 Swift 6 严格并发检查；格式化用 `swift-format`。**需要 Xcode 27 或更新版本，并安装 Metal 工具链**（`xcodebuild -downloadComponent metaltoolchain`）：Xcode 26 的 SwiftPM 命令行只会拷贝 `.metal` 文件，不会编译它，构建脚本会因为缺少 `default.metallib` 而失败。CI 使用 `xcode-27` 镜像。`CAnyoneCore` 的 module map 不能标 `[system]`：clang 默认不校验系统模块头文件的变化，`anyone_core.h` 加字段后 Swift 增量构建会沿用旧的结构体布局，读错字段甚至崩溃（E2，2026-12-06）。
+- **Swift**：使用 Xcode 自带的工具链，开启 Swift 6 严格并发检查；警告即错误（三个 Swift target 都开了 `treatAllWarnings(as: .error)`）；格式化用 `swift-format`。**需要 Xcode 27 或更新版本，并安装 Metal 工具链**（`xcodebuild -downloadComponent metaltoolchain`）：Xcode 26 的 SwiftPM 命令行只会拷贝 `.metal` 文件，不会编译它，构建脚本会因为缺少 `default.metallib` 而失败。CI 使用 `xcode-27` 镜像。`CAnyoneCore` 的 module map 不能标 `[system]`：clang 默认不校验系统模块头文件的变化，`anyone_core.h` 加字段后 Swift 增量构建会沿用旧的结构体布局，读错字段甚至崩溃（E2，2026-12-06）。
+- **格式化配置**：`.swift-format` 是完整配置，因为 `rules` 里没列出的规则不会沿用默认值（实测）。它以 `swift format dump-configuration` 的输出为底，只改了 `NeverUseForceTry` 和 `NeverUseImplicitlyUnwrappedOptionals` 两条（开启）。升级 Xcode 后先对比新的 `swift format dump-configuration` 与 `.swift-format`，再决定是否同步新增的规则。Rust 侧在根 `Cargo.toml` 的 `[workspace.lints.clippy]` 里禁用 `dbg!`、`todo!`、`unimplemented!` 和没有 `// SAFETY:` 的 `unsafe` 块。
+- **一键格式化**：`scripts/format.sh` 依次执行 `cargo fmt --all` 和 `swift format format --in-place --recursive apps/macos`；提交前跑一次，`scripts/check.sh` 只检查不改写。
+- **日志（Swift）**：所有 `Logger` 和 `OSSignposter` 只在 `apps/macos/Sources/AnyOneApp/Log.swift` 的 `Log` 命名空间里创建，不在别处直接 `Logger(...)`。subsystem 固定为 bundle id `dev.anyone.app`，category 按模块命名（如 `TerminalInput`）。插值默认私有；常量、枚举、状态码和计数显式标 `privacy: .public`，输入、路径、命令和终端文本等用户内容保持默认，signpost 同样不记录终端内容。查看：`log stream --predicate 'subsystem == "dev.anyone.app"'`；性能区间（`BindToFirstFrame`、`DrawFrame`）用 Instruments 的 os_signpost 查看。
 - **libghostty-vt**：使用官方预编译 xcframework 里的静态库，版本和 sha256 在 M0 的获取脚本里锁定，日常构建不需要 Zig。只有要从源码复核时才用 Zig（1.0.x 要求 0.17.x）。
 - **通用**：UTF-8，LF 换行（见 `.editorconfig` 和 `.gitattributes`）；Rust 缩进 4 个空格，其余 2 个空格。
 
@@ -43,6 +46,18 @@ work=$(mktemp -d /tmp/ah.XXXX) &&
 只构建日常开发版可运行 `scripts/fetch-ghostty-vt.sh && scripts/bundle-app.sh`。打包前先校验生成头、签名和资源。目标仍有进程在使用时不覆盖，保留原包和会话。应用退出后，`anyoned` 仍可能持有会话。
 
 本地和 CI 共用 `scripts/check.sh`。发布元数据测试可单跑 `python3 -B scripts/test_release.py`。涉及分发和更新时，按[发布说明](docs/releasing.md)验证候选和升级路径。里程碑另跑 `scripts/soak.sh --out <独立文件>`，默认四小时，增长达到 5% 即失败。十分钟以内的短跑只能验证负载和采样，不能得出稳态结论。
+
+### 调试
+
+调试包 `scripts/bundle-app.sh --debug` 输出 `build/debug/anyOne.app`：Swift 用 debug 配置，Rust 仍按 release 优化但带行表（`line-tables-only`），使用独立的 `build/debug/rust` 与 `build/debug/swift`，不影响日常包、检查包和分发包。按上面的方式用临时 `ANYONE_HOME` 启动，再用 `lldb -p <PID>` 或 Xcode 的 Debug → Attach to Process 附加。Rust 帧有文件和行号，但优化后的局部变量常常看不到。
+
+用 Xcode 打开 `apps/macos/Package.swift` 直接运行前：
+
+- 先执行 `scripts/fetch-ghostty-vt.sh && cargo build --locked --release --target-dir target --workspace`，Swift 包链接的是 `target/release/libanyone_core.a`。改了 Rust 要重新构建它。
+- scheme 的 Run 环境变量必须设 `ANYONE_HOME` 为短的临时目录，否则会进入日常工作区。
+- 未打包运行时没有 `Contents/Helpers/anyoned.app`，核心只连接同一 `ANYONE_HOME` 下已在运行的守护进程，不会自己拉起；守护进程要等新建会话时才启动。需要会话时，先用调试包在同一目录新建一个 Shell 会话，再退出调试包（守护进程和会话保留，释放工作区独占锁），然后运行 scheme；或者直接附加调试包。
+
+性能区间与日志按上面的“日志”约定，用 Instruments 的 os_signpost 或 Logging 模板，按 subsystem `dev.anyone.app` 过滤。单跑测试：`swift test --package-path apps/macos --filter <套件或测试名>`，`cargo test --locked -p <crate> <测试名片段>`（ignored 的基准加 `-- --ignored`）。两者都要先把 `ANYONE_HOME` 指向临时目录。
 
 ## 3. Git 分支与提交
 
@@ -76,7 +91,7 @@ clone 之后执行一次：
 git config core.hooksPath .githooks
 ```
 
-- `pre-commit`：拦截暂存区里未解决的冲突标记。
+- `pre-commit`：拦截暂存区里未解决的冲突标记；按暂存内容（不是工作区）检查格式，Rust 用锁定工具链的 `rustfmt --edition 2024`，Swift 用暂存的 `.swift-format` 执行 `swift format lint --strict`。不通过时运行 `scripts/format.sh` 后重新暂存。
 - `commit-msg`：调用 [verify-commit-msg.mjs](scripts/verify-commit-msg.mjs) 校验提交信息首行，有 `bun` 就用 `bun`，否则用 `node`。CI 的 `commits` 任务对 PR 带来的每个提交跑同一个脚本，所以绕过本地 hook 的提交也会被拦下。
 
 ## 4. 架构决策记录（ADR）

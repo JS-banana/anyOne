@@ -6,17 +6,25 @@ package=$root/apps/macos
 cd "$root"
 out=$root/build
 sdk=
+debug=
 export ANYONE_RUST_TARGET=$root/target
 unset ANYONE_APP_VERSION
 case "${1:-}" in
   '') ;;
   --check) out=$root/build/check ;;
+  --debug)
+    # Debuggable build: Swift debug configuration and Rust line tables, in its
+    # own Rust target and Swift scratch path so other bundles stay untouched.
+    debug=1
+    out=$root/build/debug
+    export ANYONE_RUST_TARGET=$root/build/debug/rust
+    export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only ;;
   --distribution)
     sdk=${SPARKLE_SDK:?use scripts/release.py to build the distribution}
     out=$sdk
     export ANYONE_RUST_TARGET=$root/build/distribution/rust
     export ANYONE_APP_VERSION=${RELEASE_VERSION:?missing release version} ;;
-  *) echo "Usage: $0 [--check | --distribution]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [--check | --debug | --distribution]" >&2; exit 2 ;;
 esac
 mkdir -p "$out"
 # Serialize SwiftPM output and bundle replacement. The kernel releases this lock
@@ -51,6 +59,9 @@ daemon=$app/Contents/Helpers/anyoned.app
 
 ANYONE_HEADER=check cargo build --locked --release --target-dir "$ANYONE_RUST_TARGET" --workspace
 set -- --package-path "$package" --configuration release
+if [ -n "$debug" ]; then
+  set -- --package-path "$package" --configuration debug --scratch-path "$root/build/debug/swift"
+fi
 if [ -n "$sdk" ]; then
   set -- "$@" --scratch-path "$root/build/distribution/swift" -Xswiftc -DANYONE_DISTRIBUTION \
     -Xswiftc "-F$sdk" -Xlinker "-F$sdk" -Xlinker -rpath -Xlinker @executable_path/../Frameworks

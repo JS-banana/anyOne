@@ -316,14 +316,14 @@ fn timeout_kills_the_whole_group_even_if_the_leader_exited() {
             const ESRCH: i32 = 3;
             // SAFETY: pid is from the test shell; signal zero queries
             // existence without delivering a signal.
-            if unsafe { kill(pid, 0) } != 0
+            if unsafe { libc::kill(pid, 0) } != 0
                 && io::Error::last_os_error().raw_os_error() == Some(ESRCH)
             {
                 break;
             }
             if Instant::now() >= deadline {
                 // SAFETY: clean up the test descendant if the group kill regresses.
-                unsafe { kill(pid, SIGKILL) };
+                unsafe { libc::kill(pid, libc::SIGKILL) };
                 panic!("process from timed-out group is still present");
             }
             std::thread::sleep(Duration::from_millis(10));

@@ -9,3 +9,61 @@ if [ -n "$staged_files" ]; then
     exit 1
   fi
 fi
+
+# 2. Check the formatting of what will be committed: the staged blobs, not the
+# working tree, so partial staging is judged by its staged half.
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/anyone-pre-commit.XXXXXX")
+tmp=$(cd "$tmp" && pwd -P)
+trap 'rm -rf "$tmp"' EXIT
+git diff --cached --name-only -z --diff-filter=ACMR -- '*.rs' >"$tmp/staged"
+if git diff --cached --quiet -- .swift-format; then
+  git diff --cached --name-only -z --diff-filter=ACMR -- '*.swift' >>"$tmp/staged"
+else
+  # A configuration change can affect every Swift file, staged or not.
+  git ls-files -z -- '*.swift' >>"$tmp/staged"
+fi
+[ -s "$tmp/staged" ] || exit 0
+git checkout-index -z --stdin --prefix="$tmp/tree/" <"$tmp/staged"
+
+failed=0
+# Given paths, rustfmt also follows `mod` declarations into files that are not
+# staged, so each blob goes through stdin. With stdin, `--check` exits 0 even
+# when it prints a diff, so compare the formatted output instead. It runs from
+# the checkout root to use the pinned toolchain. All crates use edition 2024,
+# which rustfmt cannot read from Cargo.toml in this mode.
+if ! find "$tmp/tree" -name '*.rs' -type f -exec sh -c '
+  tmp=$1
+  shift
+  status=0
+  for file; do
+    if ! rustfmt --edition 2024 <"$file" >"$tmp/formatted.rs" 2>/dev/null ||
+      ! cmp -s "$file" "$tmp/formatted.rs"; then
+      printf "✖ Rust 格式不符：%s\n" "${file#"$tmp/tree/"}" >&2
+      status=1
+    fi
+  done
+  exit "$status"
+' sh "$tmp" {} +; then
+  failed=1
+fi
+
+if [ -n "$(find "$tmp/tree" -name '*.swift' -type f)" ]; then
+  # Use the staged configuration, or the defaults once it is deleted, like
+  # `swift format` on the committed tree.
+  set --
+  if git cat-file -e :.swift-format 2>/dev/null; then
+    git cat-file blob :.swift-format >"$tmp/swift-format.json"
+    set -- --configuration "$tmp/swift-format.json"
+  fi
+  if ! swift format lint --strict --parallel "$@" --recursive "$tmp/tree" 2>"$tmp/swift.log"; then
+    sed "s#$tmp/tree/##" "$tmp/swift.log" >&2
+    failed=1
+  fi
+fi
+
+if [ "$failed" -ne 0 ]; then
+  echo "✖ 暂存内容格式检查未通过。运行 scripts/format.sh 后重新暂存。" >&2
+  exit 1
+fi
