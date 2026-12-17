@@ -47,6 +47,18 @@ work=$(mktemp -d /tmp/ah.XXXX) &&
 
 本地和 CI 共用 `scripts/check.sh`。发布元数据测试可单跑 `python3 -B scripts/test_release.py`。涉及分发和更新时，按[发布说明](docs/releasing.md)验证候选和升级路径。里程碑另跑 `scripts/soak.sh --out <独立文件>`，默认四小时，增长达到 5% 即失败。十分钟以内的短跑只能验证负载和采样，不能得出稳态结论。
 
+### 调试
+
+调试包 `scripts/bundle-app.sh --debug` 输出 `build/debug/anyOne.app`：Swift 用 debug 配置，Rust 仍按 release 优化但带行表（`line-tables-only`），使用独立的 `build/debug/rust` 与 `build/debug/swift`，不影响日常包、检查包和分发包。按上面的方式用临时 `ANYONE_HOME` 启动，再用 `lldb -p <PID>` 或 Xcode 的 Debug → Attach to Process 附加。Rust 帧有文件和行号，但优化后的局部变量常常看不到。
+
+用 Xcode 打开 `apps/macos/Package.swift` 直接运行前：
+
+- 先执行 `scripts/fetch-ghostty-vt.sh && cargo build --locked --release --target-dir target --workspace`，Swift 包链接的是 `target/release/libanyone_core.a`。改了 Rust 要重新构建它。
+- scheme 的 Run 环境变量必须设 `ANYONE_HOME` 为短的临时目录，否则会进入日常工作区。
+- 未打包运行时没有 `Contents/Helpers/anyoned.app`，核心只连接同一 `ANYONE_HOME` 下已在运行的守护进程，不会自己拉起。需要会话时，先用调试包在同一目录启动一次，或直接附加调试包。
+
+性能区间与日志按上面的“日志”约定，用 Instruments 的 os_signpost 或 Logging 模板，按 subsystem `dev.anyone.app` 过滤。单跑测试：`swift test --package-path apps/macos --filter <套件或测试名>`，`cargo test --locked -p <crate> <测试名片段>`（ignored 的基准加 `-- --ignored`）。两者都要先把 `ANYONE_HOME` 指向临时目录。
+
 ## 3. Git 分支与提交
 
 - `main` 始终保持可构建、校验通过。每个切片从最新 `main` 拉出 `wo/<slice>`，在独立工作树中开发。
@@ -79,7 +91,7 @@ clone 之后执行一次：
 git config core.hooksPath .githooks
 ```
 
-- `pre-commit`：拦截暂存区里未解决的冲突标记。
+- `pre-commit`：拦截暂存区里未解决的冲突标记；按暂存内容（不是工作区）检查格式，Rust 用锁定工具链的 `rustfmt --edition 2024`，Swift 用暂存的 `.swift-format` 执行 `swift format lint --strict`。不通过时运行 `scripts/format.sh` 后重新暂存。
 - `commit-msg`：调用 [verify-commit-msg.mjs](scripts/verify-commit-msg.mjs) 校验提交信息首行，有 `bun` 就用 `bun`，否则用 `node`。CI 的 `commits` 任务对 PR 带来的每个提交跑同一个脚本，所以绕过本地 hook 的提交也会被拦下。
 
 ## 4. 架构决策记录（ADR）
