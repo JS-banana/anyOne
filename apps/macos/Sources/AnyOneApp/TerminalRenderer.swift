@@ -175,8 +175,10 @@ final class TerminalRenderer {
     cursorStyleOverride: UInt8? = nil, surface: () -> Surface?
   ) throws -> Outcome {
     guard atlas != nil else { throw TerminalRenderError.resource }
-    let signpost = Log.terminalSignposter.beginInterval("DrawFrame")
-    defer { Log.terminalSignposter.endInterval("DrawFrame", signpost) }
+    // Skip the interval state entirely unless signposts are being recorded.
+    let signposter = Log.terminalSignposter
+    let signpost = signposter.isEnabled ? signposter.beginInterval("DrawFrame") : nil
+    defer { if let signpost { signposter.endInterval("DrawFrame", signpost) } }
     if frameSession != id {
       // The ring contains the previous session's cells. Re-copy the new
       // session's cached frame even if it has no VT dirt; keep the atlas.

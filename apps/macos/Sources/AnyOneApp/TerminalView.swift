@@ -464,7 +464,8 @@ final class TerminalView: NSView {
     let retained = session.map { $0.agentKind != "shell" && $0.finishedRunUS > 0 } ?? false
     guard coreID != boundCoreID else {
       // Already showing this session: no rebind, so no first frame to wait for.
-      if coreID != nil { endBindSignpost("already bound") }
+      // A snapshot refresh while an armed binding awaits its frame keeps it.
+      if coreID != nil, bindSignpostRevision == nil { endBindSignpost("already bound") }
       if retainedAgentOutput != retained {
         retainedAgentOutput = retained
         if retained { resetInputState() }
