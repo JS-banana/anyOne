@@ -362,13 +362,19 @@ struct PTYSessionTests {
 
   // The expected identity and hello must describe the same executable file.
   private static func copyDaemonExecutable(into home: URL) throws -> URL {
-    var root = URL(fileURLWithPath: #filePath)
-    for _ in 0..<5 { root.deleteLastPathComponent() }
-    let candidates = ["debug", "release"].map {
-      root.appendingPathComponent("target/\($0)/anyoned")
+    // Same target directory and configuration the package manifest links against.
+    var package = URL(fileURLWithPath: #filePath)
+    let manifest = { package.appendingPathComponent("Package.swift").path }
+    while !FileManager.default.fileExists(atPath: manifest()) {
+      try #require(package.path != "/")
+      package.deleteLastPathComponent()
     }
-    let binary = try #require(
-      candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) })
+    let target =
+      ProcessInfo.processInfo.environment["ANYONE_RUST_TARGET"]
+      .map { URL(fileURLWithPath: $0) }
+      ?? package.appendingPathComponent("../../target")
+    let binary = target.appendingPathComponent("release/anyoned")
+    try #require(FileManager.default.isExecutableFile(atPath: binary.path))
     let executable = home.appendingPathComponent("anyoned-test")
     try FileManager.default.copyItem(at: binary, to: executable)
     return executable
