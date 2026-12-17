@@ -108,7 +108,18 @@ struct WorkspacePresentationTests {
     #expect(WorkspacePresentation.cycle([], from: nil, by: 1) == nil)
   }
 
-  @Test func defaultProfileFollowsTheSelectedAgent() {
+  @Test(arguments: [
+    (nil as String?, [1, 2, 3, 4], 2 as Int64?),
+    ("codex", [1, 2, 3, 4], 3),
+    ("shell", [1, 2, 3, 4], 4),
+    ("pi", [1, 2, 3, 4], 2),
+    ("pi", [1, 3, 4], 4),
+    ("codex", [1], nil),
+    ("codex", [1, 2], 2),
+    (nil, [5, 4, 3], 4),
+    ("agy", [], nil),
+  ])
+  func defaultProfileFollowsTheSelectedAgent(agent: String?, ids: [Int], expected: Int64?) {
     let profiles: [WorkspaceSnapshot.Profile] = [
       .init(
         id: 1, agentKind: "codex", name: "备用", model: nil, effort: nil, optionAsAlt: 0,
@@ -122,16 +133,12 @@ struct WorkspacePresentationTests {
       .init(
         id: 4, agentKind: "shell", name: "终端", model: nil, effort: nil, optionAsAlt: 0,
         isDefault: true, sortOrder: 3),
+      .init(
+        id: 5, agentKind: "agy", name: "同序", model: nil, effort: nil, optionAsAlt: 0,
+        isDefault: true, sortOrder: 3),
     ]
-    #expect(WorkspacePresentation.defaultProfile(for: nil, profiles: profiles)?.id == 2)
-    #expect(WorkspacePresentation.defaultProfile(for: "codex", profiles: profiles)?.id == 3)
-    #expect(WorkspacePresentation.defaultProfile(for: "shell", profiles: profiles)?.id == 4)
-    #expect(WorkspacePresentation.defaultProfile(for: "pi", profiles: profiles)?.id == 2)
-    #expect(
-      WorkspacePresentation.defaultProfile(
-        for: "pi", profiles: profiles.filter { $0.agentKind != "claude" }
-      )?.id == 4)
-    #expect(WorkspacePresentation.defaultProfile(for: "codex", profiles: [profiles[0]]) == nil)
+    let available = ids.map { profiles[$0 - 1] }
+    #expect(WorkspacePresentation.defaultProfile(for: agent, profiles: available)?.id == expected)
   }
 
   @Test(arguments: [
@@ -482,15 +489,155 @@ struct WorkspacePresentationTests {
     #expect(main.selection == first.id)
   }
 
+  // UI snapshot decisions, not the core's process-ended or finished-run predicates.
+  private struct Decision: Sendable {
+    let state: UInt32
+    var code: Int32?
+    var signal: Int32?
+    var error: String?
+    var displaced = false
+    var finished = false
+    var verifying = false
+    var remaining = false
+    var extra = 0
+    let live: Bool
+    let exited: Bool
+    let reattach: Bool
+    let visit: Bool
+    let close: WorkspacePresentation.CloseAction?
+  }
+
+  @Test(arguments: [
+    Decision(
+      state: AnyoneStarting.rawValue, live: true, exited: false, reattach: true, visit: true,
+      close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneRunning.rawValue, live: true, exited: false, reattach: true, visit: true,
+      close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneReady.rawValue, live: true, exited: false, reattach: true, visit: true,
+      close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneWaitingAuth.rawValue, live: true, exited: false, reattach: true, visit: true,
+      close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneWaitingQuestion.rawValue, live: true, exited: false, reattach: true, visit: true,
+      close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneWaitingPermission.rawValue, live: true, exited: false, reattach: true,
+      visit: true, close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneError.rawValue, error: "failed", live: true, exited: false, reattach: true,
+      visit: true, close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneError.rawValue, code: 0, error: "failed", live: false, exited: true,
+      reattach: true, visit: true, close: .archive),
+    Decision(
+      state: AnyoneError.rawValue, signal: 9, live: false, exited: true, reattach: true,
+      visit: true, close: .archive),
+    Decision(
+      state: AnyoneExited.rawValue, live: false, exited: true, reattach: true, visit: true,
+      close: .archive),
+    Decision(
+      state: AnyoneExited.rawValue, error: "failed", live: false, exited: true, reattach: false,
+      visit: true, close: .archive),
+    Decision(
+      state: AnyoneExited.rawValue, verifying: true, live: false, exited: true, reattach: true,
+      visit: true, close: nil),
+    Decision(
+      state: AnyoneExited.rawValue, remaining: true, live: false, exited: true, reattach: true,
+      visit: true, close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneExited.rawValue, extra: 2, live: false, exited: true, reattach: true,
+      visit: true, close: .confirm(running: 2)),
+    Decision(
+      state: AnyoneRunning.rawValue, displaced: true, live: true, exited: false, reattach: false,
+      visit: false, close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneExited.rawValue, code: 7, displaced: true, finished: true, live: false,
+      exited: true, reattach: false, visit: false, close: nil),
+    Decision(
+      state: AnyoneDormant.rawValue, live: false, exited: false, reattach: false, visit: false,
+      close: .archive),
+    Decision(
+      state: AnyoneDormant.rawValue, signal: 15, live: false, exited: false, reattach: true,
+      visit: false, close: .archive),
+    Decision(
+      state: AnyoneClosing.rawValue, live: false, exited: false, reattach: false, visit: false,
+      close: nil),
+    Decision(
+      state: UInt32.max, live: false, exited: false, reattach: false, visit: false, close: .archive),
+  ])
+  private func sessionDecisions(_ expected: Decision) {
+    var row = session(
+      lifecycle: expected.state, exitCode: expected.code, signal: expected.signal,
+      error: expected.error, displaced: expected.displaced)
+    row.finishedRunUS = expected.finished ? 1 : 0
+    row.remainingProcesses = expected.remaining
+    row.verifyingExit = expected.verifying
+    row.extraRunningSubcalls = expected.extra
+    #expect(WorkspacePresentation.isLive(row) == expected.live)
+    #expect(WorkspacePresentation.isExited(row) == expected.exited)
+    #expect(WorkspacePresentation.canReattach(row) == expected.reattach)
+    #expect(WorkspacePresentation.canVisitActivity(row) == expected.visit)
+    #expect(WorkspacePresentation.closeAction(for: row, calls: []) == expected.close)
+  }
+
+  @Test(arguments: [
+    (AnyoneWaitingPermission.rawValue, false, 1, ["待处理", "运行中"]),
+    (AnyoneWaitingQuestion.rawValue, true, 0, ["待处理"]),
+    (AnyoneWaitingAuth.rawValue, true, 0, ["待处理"]),
+    (AnyoneReady.rawValue, true, 2, ["未读", "运行中"]),
+    (AnyoneReady.rawValue, true, 0, ["未读"]),
+    (AnyoneReady.rawValue, false, 0, []),
+    (AnyoneRunning.rawValue, true, 1, ["运行中"]),
+    (AnyoneExited.rawValue, true, 1, ["运行中"]),
+    (AnyoneDormant.rawValue, true, 1, []),
+  ])
+  func activityMembership(state: UInt32, unread: Bool, extra: Int, expected: [String]) {
+    var row = session(lifecycle: state, unread: unread)
+    row.extraRunningSubcalls = extra
+    let snapshot = WorkspaceSnapshot(
+      projects: [.init(id: 1, name: "Project", root: "/tmp")], profiles: [], sessions: [row],
+      runningCount: 0, preventSleep: false, focused: nil, appActive: true, environmentRefresh: nil)
+    let sidebar = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [1])
+    #expect(sidebar.activity.badges.map { $0.kind.rawValue } == expected)
+    #expect(sidebar.activityItems.map { $0.kind.rawValue } == Array(expected.prefix(1)))
+  }
+
+  @Test func foregroundAgentAndRunningChildrenContributeSeparateActivity() {
+    var row = session(kind: "shell", lifecycle: AnyoneReady.rawValue)
+    row.shellAgent = .init(kind: "codex", status: AnyoneWaitingAuth.rawValue)
+    let running = session(lifecycle: AnyoneRunning.rawValue)
+    let unread = session(unread: true)
+    var snapshot = WorkspaceSnapshot(
+      projects: [.init(id: 1, name: "Project", root: "/tmp")], profiles: [],
+      sessions: [running, unread, row],
+      runningCount: 1, preventSleep: false, focused: nil, appActive: true, environmentRefresh: nil)
+    snapshot.subcallsBySession[row.id] = [
+      .init(
+        id: 1, session: row.id, pid: 42, agentKind: "pi", model: nil, effort: nil, cwd: "/tmp",
+        startedAt: .distantPast, endedAt: nil, cpuNS: 0, stdinKind: 0, stdoutPath: nil,
+        stderrPath: nil, resultPath: nil, warning: 0, warningLine: nil)
+    ]
+    let sidebar = WorkspaceSidebarContent(snapshot: snapshot)
+    #expect(sidebar.activity.working == [running.id, row.id])
+    #expect(sidebar.activity.waiting == [row.id])
+    #expect(sidebar.activity.completed == [unread.id])
+    #expect(sidebar.activity.next == row.id)
+    #expect(sidebar.activityItems.map(\.id) == [row.id, unread.id, running.id])
+  }
+
   private func session(
     project: Int64 = 1, kind: String = "claude", title: String? = nil,
-    lifecycle: UInt32 = AnyoneReady.rawValue, exitCode: Int32? = nil, signal: Int32? = nil,
+    lifecycle: UInt32 = AnyoneReady.rawValue, unread: Bool = false, exitCode: Int32? = nil,
+    signal: Int32? = nil,
     error: String? = nil, displaced: Bool = false, recoveryConfirmation: Bool = false
   ) -> WorkspaceSnapshot.Session {
     WorkspaceSnapshot.Session(
       id: UUID(), projectID: project, cwd: "/tmp", agentKind: kind, profileID: nil,
       model: nil, effort: nil, optionAsAlt: 0, title: title, lifecycle: lifecycle,
-      unread: false, coreID: nil, exitCode: exitCode, exitSignal: signal, lastError: error,
+      unread: unread, coreID: nil, exitCode: exitCode, exitSignal: signal, lastError: error,
       recoveryConfirmation: recoveryConfirmation, visible: false,
       displaced: displaced, createdAt: .distantPast, lastActiveAt: .distantPast)
   }

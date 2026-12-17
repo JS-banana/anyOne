@@ -761,6 +761,31 @@ struct WorkspaceTitleBarTests {
     }
   }
 
+  @Test(arguments: [
+    (Content.QuotaWindow.fiveHours, 0.0, nil as TimeInterval?, 17_999.0, 18_000.0 as TimeInterval?),
+    (.fiveHours, 100, nil, 18_000, nil),
+    (.sevenDays, 100, nil, 604_799, 604_800),
+    (.sevenDays, 50, nil, 604_800, nil),
+    (.fiveHours, 50, 30, 29, 30),
+    (.fiveHours, 50, 30, 30, nil),
+    (.fiveHours, 50, 30, 31, nil),
+    (.fiveHours, 50, 20_000, 19_000, 20_000),
+    (.sevenDays, -0.01, 30, 1, nil),
+    (.sevenDays, 100.01, 30, 1, nil),
+    (.sevenDays, Double.nan, 30, 1, nil),
+  ])
+  private func quotaValidity(
+    window: Content.QuotaWindow, used: Double, reset: TimeInterval?, elapsed: TimeInterval,
+    expiry: TimeInterval?
+  ) {
+    let observation = quota(window.rawValue, used, remaining: reset)
+    let limit = Content.Quota(
+      window: window, quota: observation, now: now.addingTimeInterval(elapsed))
+    #expect(limit.percent == (expiry == nil ? nil : used))
+    #expect(limit.expiresAt == expiry.map { now.addingTimeInterval($0) })
+    #expect(limit.resetsAt == (expiry == nil ? nil : observation.resetsAt))
+  }
+
   @Test(arguments: [900.0, 720.0])
   func quotaExpiresWithoutANewSnapshot(width: Double) async throws {
     _ = NSApplication.shared

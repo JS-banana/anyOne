@@ -1410,6 +1410,135 @@ extension PTYSessionTests {
     }
   }
 
+  // Keep the private panel owners private. Only this test needs to retain an old
+  // delegate to deliver its dismissal after another panel has taken its place.
+  @MainActor private func panel<T: AnyObject>(_ type: T.Type, in owner: AnyObject) -> T? {
+    Mirror(reflecting: owner).children.compactMap { $0.value as? T }.first
+  }
+
+  @Test @MainActor func panelReentryDismissalAndFocus() async throws {
+    _ = NSApplication.shared
+    let native = VisibleKeyWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: .titled, backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { main, workspace, project, _, _ in
+      let terminal = try #require(main.terminal)
+      let view = try #require(native.contentView)
+      var git = project
+      git.git = .init(state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 1)
+      let session = WorkspaceSnapshot.Session(
+        id: UUID(), projectID: git.id, cwd: git.root, agentKind: "claude", profileID: nil,
+        model: nil, effort: nil, optionAsAlt: 0, title: nil, lifecycle: AnyoneRunning.rawValue,
+        unread: false, coreID: nil, exitCode: nil, exitSignal: nil, lastError: nil,
+        visible: true, displaced: false, createdAt: .distantPast, lastActiveAt: .distantPast)
+      let snapshot = WorkspaceSnapshot(
+        projects: [git], profiles: [], sessions: [session], runningCount: 1, preventSleep: false,
+        focused: session.id, appActive: true, environmentRefresh: nil)
+      main.showSnapshot(snapshot, selected: session.id, collapsed: [], now: Date(), preview: nil)
+      view.layoutSubtreeIfNeeded()
+      try #require(native.makeFirstResponder(terminal))
+      let escape = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+          windowNumber: native.windowNumber, context: nil, characters: "\u{1b}",
+          charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+
+      let sidebar = try #require(panel(NSHostingController<WorkspaceSidebar>.self, in: main))
+      sidebar.rootView.openActivity()
+      try #require(panel(WorkspaceActivityPopover.self, in: main) != nil)
+      sidebar.rootView.openActivity()
+      #expect(panel(WorkspaceActivityPopover.self, in: main) == nil)
+      main.showCompanion()
+      try #require(panel(CompanionPopover.self, in: main) != nil)
+      main.showCompanion()
+      #expect(panel(CompanionPopover.self, in: main) == nil)
+      main.showCompanion()
+      #expect(native.handlePopoverKey?(escape) == true)
+      #expect(panel(CompanionPopover.self, in: main) == nil)
+
+      main.openHistory()
+      let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
+      let content = try #require(panel(WorkspaceHistoryContent.self, in: history))
+      let searchWindow = try #require(content.window)
+      try #require(searchWindow.makeFirstResponder(nil))
+      main.openHistory()
+      #expect(panel(WorkspaceHistoryPopover.self, in: main) === history)
+      let editor = try #require(content.searchField.currentEditor())
+      #expect(searchWindow.firstResponder === editor)
+
+      main.openChanges(git.id)
+      let changes = try #require(panel(WorkspaceChangesPopover.self, in: main))
+      #expect(panel(WorkspaceHistoryPopover.self, in: main) == nil)
+      main.openChanges(git.id)
+      #expect(panel(WorkspaceChangesPopover.self, in: main) === changes)
+      main.openHistory()
+      let replacement = try #require(panel(WorkspaceHistoryPopover.self, in: main))
+      #expect(replacement !== history)
+      #expect(panel(WorkspaceChangesPopover.self, in: main) == nil)
+      try #require(native.makeFirstResponder(native))
+      history.onDismiss()
+      changes.onDismiss()
+      #expect(panel(WorkspaceHistoryPopover.self, in: main) === replacement)
+      #expect(native.firstResponder === native)
+      #expect(native.handlePopoverKey?(escape) == true)
+      #expect(panel(WorkspaceHistoryPopover.self, in: main) == nil)
+      #expect(native.firstResponder === terminal)
+
+      main.openChanges(git.id)
+      try #require(panel(WorkspaceChangesPopover.self, in: main) != nil)
+      try #require(native.makeFirstResponder(native))
+      main.updateWorkspace(try #require(workspace.snapshot))
+      // The project still exists at the same root, even if its Git state changes.
+      #expect(panel(WorkspaceChangesPopover.self, in: main) != nil)
+      main.updateWorkspace(
+        .init(
+          projects: [], profiles: [], sessions: [], runningCount: 0,
+          preventSleep: false, focused: nil, appActive: true, environmentRefresh: nil))
+      #expect(panel(WorkspaceChangesPopover.self, in: main) == nil)
+
+      main.toggleQuotas()
+      try #require(panel(WorkspaceQuotaPopover.self, in: main) != nil)
+      try #require(native.makeFirstResponder(native))
+      main.toggleQuotas()
+      #expect(panel(WorkspaceQuotaPopover.self, in: main) == nil)
+      #expect(native.firstResponder === native)
+      main.toggleShortcutGuide()
+      let guide = try #require(panel(WorkspaceShortcutPopover.self, in: main))
+      let popover = try #require(panel(NSPopover.self, in: guide))
+      popover.animates = false
+      main.toggleShortcutGuide()
+      #expect(panel(WorkspaceShortcutPopover.self, in: main) == nil)
+
+      let anchor = NSRect(x: 25, y: 25, width: 12, height: 12)
+      @MainActor func picker() -> LaunchPickerState {
+        LaunchPickerState(profiles: [], preferred: nil, directory: git.root, fromSubcall: false)
+      }
+      main.showPicker(picker(), at: anchor, in: view, edge: .maxX)
+      let original = try #require(panel(LaunchPopover.self, in: main))
+      panel(NSPopover.self, in: original)?.animates = false
+      let next = picker()
+      main.showPicker(next, at: anchor, in: view, edge: .maxX)
+      original.onDismiss()
+      let current = try #require(panel(LaunchPopover.self, in: main))
+      #expect(current.state === next)
+      let pickerPanel = try #require(panel(NSPopover.self, in: current))
+      pickerPanel.animates = false
+      let host = try #require(pickerPanel.contentViewController?.view)
+      let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
+      host.addSubview(field)
+      try #require(host.window?.makeFirstResponder(field) == true)
+      field.setMarkedText(
+        "ni", selectedRange: NSRange(location: 2, length: 0),
+        replacementRange: NSRange(location: NSNotFound, length: 0))
+      try #require(field.hasMarkedText())
+      #expect(native.handlePopoverKey?(escape) == false)
+      #expect(main.pickingProfile)
+      field.unmarkText()
+      #expect(native.handlePopoverKey?(escape) == true)
+      #expect(!main.pickingProfile)
+    }
+  }
+
   @Test @MainActor func escapeAndNumberedShortcutsFollowTheFocusedView() async throws {
     _ = NSApplication.shared
     let nativeWindow = VisibleKeyWorkspaceWindow(
@@ -1475,6 +1604,17 @@ extension PTYSessionTests {
       #expect(!input.contains(terminalEscape))
       #expect(clicked.superview == nil && window.firstResponder === terminal)
 
+      let replaced = try openDrawer()
+      controller.openFind()
+      #expect(replaced.superview == nil)
+      try #require(!controller.findBar.isHidden)
+      let editor = try #require(controller.findBar.field.currentEditor())
+      controller.restoreTerminalFocusIfNeeded()
+      #expect(window.firstResponder === editor)
+      window.sendEvent(escape)
+      #expect(controller.findBar.isHidden && window.firstResponder === terminal)
+      #expect(!input.contains(terminalEscape))
+
       let shortcut = try openDrawer()
       try pressNumber(for: first)
       #expect(controller.selection == first && window.firstResponder === terminal)
@@ -1522,6 +1662,16 @@ extension PTYSessionTests {
           with: .keyDown, location: .zero, modifierFlags: [],
           timestamp: 0, windowNumber: native.windowNumber, context: nil,
           characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+      let escape = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+          windowNumber: native.windowNumber, context: nil, characters: "\u{1b}",
+          charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+      main.toggleQuotas()
+      #expect(native.handlePopoverKey?(enter) == false)
+      #expect(native.handlePopoverKey?(escape) == true)
+      #expect(native.handlePopoverKey?(escape) == false)
+      #expect(main.agentEnd?.run == first.run)
       native.sendEvent(enter)
       try await until { main.agentEnd?.reason == "退出码 7" }
       let second = try #require(main.agentEnd)

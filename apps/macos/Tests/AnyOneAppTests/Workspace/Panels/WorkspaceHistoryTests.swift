@@ -125,6 +125,15 @@ struct WorkspaceHistoryTests {
       "zhongwen", selectedRange: NSRange(location: 8, length: 0),
       replacementRange: editor.selectedRange())
     try #require(editor.hasMarkedText())
+    var closed = false
+    var opened: UUID?
+    state.onClose = { closed = true }
+    state.onOpen = { opened = $0 }
+    for code: UInt16 in [53, 36, 76, 125, 126] {
+      let event = try key(code)
+      #expect(!content.handle(event))
+    }
+    #expect(!closed && opened == nil)
     // Some field-editor changes do not post a control notification during
     // composition. Exercise the delegate with the real marked editor too.
     content.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
@@ -139,6 +148,12 @@ struct WorkspaceHistoryTests {
     await committedQuery.value
     #expect(filters == ["原来", "中文"])
     #expect(state.filter == "中文" && state.rows == [matching])
+    let enter = try key(36)
+    let escape = try key(53)
+    #expect(content.handle(enter))
+    #expect(opened == matching.id)
+    #expect(content.handle(escape))
+    #expect(closed)
   }
 
   private func row(_ project: Int64, title: String?, fresh: Bool = false) -> WorkspaceHistoryRow {
