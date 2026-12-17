@@ -582,6 +582,16 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     return panel
   }
 
+  /// Every row in the visible area has its view. The table creates them on a
+  /// later main-actor turn after reloadData; offscreen snapshots wait for this.
+  var visibleRowsLoaded: Bool {
+    let rows = table.rows(in: table.visibleRect)
+    return rows.length > 0
+      && (rows.location..<rows.location + rows.length).allSatisfy {
+        table.view(atColumn: 0, row: $0, makeIfNecessary: false) != nil
+      }
+  }
+
   func numberOfRows(in tableView: NSTableView) -> Int { profiles.count }
 
   func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
