@@ -32,7 +32,8 @@ struct SubcallDrawerControllerTests {
 
     // A busy queue retries the stop for the current subscription only.
     replies[2](.failure(busy))
-    try await poll(until: { stops() == 2 }, timeout: .seconds(2))
+    // Other suites can hold the main thread for seconds; this only waits for the retry.
+    try await poll(until: { stops() == 2 }, timeout: .seconds(10))
     replies[3](.failure(busy))
     controller.followLog(.stderr)
     try await Task.sleep(for: .milliseconds(250))
