@@ -78,8 +78,8 @@ final class CompanionController {
     noticeRevision &+= 1
     noticeTask?.cancel()
     noticeTask = nil
-    if main.titleBar.rootView.notice != nil {
-      main.titleBar.rootView.notice = nil
+    if main.titleBarState.notice != nil {
+      main.titleBarState.notice = nil
       main.sidebarState.noticePose = nil
     }
     guide.cancel()
@@ -95,7 +95,7 @@ final class CompanionController {
 
   func update(_ snapshot: WorkspaceSnapshot) {
     guard main.showsCompanion else { return }
-    if let notice = main.titleBar.rootView.notice,
+    if let notice = main.titleBarState.notice,
       !permitsNotice
         || CompanionNotice(notice.event, in: snapshot, now: main.clock())
           != notice
@@ -148,8 +148,8 @@ final class CompanionController {
   }
 
   func present(_ notice: CompanionNotice, preview: Bool = false) {
-    main.titleBar.rootView.companionX = main.sidebarHost.view.frame.width / 2
-    main.titleBar.rootView.notice = notice
+    main.titleBarState.companionX = main.sidebarHost.view.frame.width / 2
+    main.titleBarState.notice = notice
     main.sidebarState.noticePose = notice.pose
     if let cue = notice.cue, preview || allowsMotion {
       guide.present(
@@ -169,7 +169,7 @@ final class CompanionController {
   }
 
   func openNotice() {
-    guard let notice = main.titleBar.rootView.notice, let snapshot = main.snapshotValue else {
+    guard let notice = main.titleBarState.notice, let snapshot = main.snapshotValue else {
       return
     }
     dismissNotice()

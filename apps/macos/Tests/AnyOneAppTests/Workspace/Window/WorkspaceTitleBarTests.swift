@@ -525,21 +525,22 @@ struct WorkspaceTitleBarTests {
     try #require(main.hasVisibleCompanion && native.isKeyWindow)
     main.updateWorkspace(snapshot)
     try await poll(
-      until: { bar.rootView.notice != nil }, timeout: .seconds(10), interval: .milliseconds(10))
-    try #require(bar.rootView.notice?.message == "Claude 等你确认权限")
+      until: { bar.rootView.state.notice != nil }, timeout: .seconds(10),
+      interval: .milliseconds(10))
+    try #require(bar.rootView.state.notice?.message == "Claude 等你确认权限")
     #expect(main.selection == nil)
-    bar.rootView.openNotice()
+    bar.rootView.state.openNotice()
     #expect(main.selection == target.id && main.visibleSessionIDs == [target.id])
-    #expect(bar.rootView.notice == nil)
+    #expect(bar.rootView.state.notice == nil)
     main.updateWorkspace(snapshot)
     native.noteWorkspaceInteraction()
     await Task.yield()
-    #expect(bar.rootView.notice == nil)
+    #expect(bar.rootView.state.notice == nil)
     main.updateWorkspace(snapshot)
     main.setCompanionVisible(false)
     main.updateWorkspace(snapshot)
     await Task.yield()
-    #expect(bar.rootView.notice == nil)
+    #expect(bar.rootView.state.notice == nil)
   }
 
   @Test func recapWaitsForTheWorkspaceToBecomeKeyAndDoesNotRepeat() async throws {
@@ -561,17 +562,18 @@ struct WorkspaceTitleBarTests {
     source.companionEvent = .recap(20_261_215)
     main.updateWorkspace(source)
     await Task.yield()
-    #expect(bar.rootView.notice == nil)
+    #expect(bar.rootView.state.notice == nil)
     native.key = true
     main.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
     try await poll(
-      until: { bar.rootView.notice != nil }, timeout: .seconds(10), interval: .milliseconds(10))
-    try #require(bar.rootView.notice?.message == "昨日完成 8 轮")
+      until: { bar.rootView.state.notice != nil }, timeout: .seconds(10),
+      interval: .milliseconds(10))
+    try #require(bar.rootView.state.notice?.message == "昨日完成 8 轮")
     main.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
     main.updateWorkspace(source)
     main.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
     try await Task.sleep(for: .milliseconds(20))
-    #expect(bar.rootView.notice == nil)
+    #expect(bar.rootView.state.notice == nil)
   }
 
   @Test func compactMetricsLeaveTheTrailingEdgeOfTheTitleInteractive() throws {

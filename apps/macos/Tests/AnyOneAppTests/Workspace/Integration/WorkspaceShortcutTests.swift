@@ -141,7 +141,7 @@ extension WorkspaceIntegrationTests {
       let toolbar = try #require(
         native.contentView?.subviews.flatMap(\.subviews)
           .compactMap { $0 as? NSHostingView<WorkspaceTitleBar> }.first)
-      #expect(!toolbar.rootView.hasTerminal && !main.canFind)
+      #expect(!toolbar.rootView.state.hasTerminal && !main.canFind)
       #expect(first.reason.contains("退出码 0"))
       #expect(main.terminal?.isHidden == true)
       let enter = try key(36, "\r", timestamp: 0, windowNumber: native.windowNumber)
@@ -164,7 +164,7 @@ extension WorkspaceIntegrationTests {
       let terminal = try #require(main.terminal)
       _ = try await waitForBinding(id, view: terminal, workspace: workspace)
       #expect(!terminal.acceptsWrites)
-      #expect(toolbar.rootView.hasTerminal && main.canFind)
+      #expect(toolbar.rootView.state.hasTerminal && main.canFind)
       let board = NSPasteboard.withUniqueName()
       defer { board.releaseGlobally() }
       let name = board.name.rawValue

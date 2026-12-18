@@ -70,10 +70,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var focusFailure: WorkspaceError?
   private var savesSidebar = false
   var visibleSessionIDs: [UUID] { sidebarState.content.visibleSessions }
-  let titleBar = NSHostingView(rootView: WorkspaceTitleBar())
+  let titleBar = NSHostingView(rootView: WorkspaceTitleBar(state: WorkspaceTitleBarState()))
+  var titleBarState: WorkspaceTitleBarState { titleBar.rootView.state }
   let findBar = TerminalFindBar()
   private let systemMetricsView = WorkspaceSystemMetricsView()
-  var titleContent: WorkspaceTitleBarContent { titleBar.rootView.content }
+  var titleContent: WorkspaceTitleBarContent { titleBarState.content }
   var displayedSystemMetrics: WorkspaceSnapshot.SystemMetrics { systemMetricsView.metrics }
   private(set) var titleDetail: WorkspaceTitleBarContent.Detail = .minimal
   var autoArchive: Bool { sidebarPreferences.autoArchive }
@@ -106,22 +107,22 @@ final class MainWindow: NSObject, NSWindowDelegate {
     super.init()
     window.delegate = self
     window.instance = instance
-    titleBar.rootView.instance = instance
+    titleBarState.instance = instance
     sidebarHost.sizingOptions = []
     titleBar.sizingOptions = []
     titleBar.safeAreaRegions = []
-    titleBar.rootView.openNotice = { [weak self] in self?.companion.openNotice() }
-    titleBar.rootView.openActivity = { [weak self] in self?.toggleActivity() }
-    titleBar.rootView.goBack = { [weak self] in self?.returnFromActivity() }
-    titleBar.rootView.openFind = { [weak self] in self?.openFind() }
-    findBar.onDismiss = { [weak self] in self?.titleBar.rootView.searching = false }
-    titleBar.rootView.registerActivity = { [weak self] in self?.activityAnchor = $0 }
-    titleBar.rootView.openPath = { [weak self] in self?.showPathMenu() }
-    titleBar.rootView.registerPath = { [weak self] in self?.pathAnchor = $0 }
-    titleBar.rootView.openQuotas = { [weak self] in self?.toggleQuotas() }
-    titleBar.rootView.registerQuotas = { [weak self] in self?.quotaAnchor = $0 }
+    titleBarState.openNotice = { [weak self] in self?.companion.openNotice() }
+    titleBarState.openActivity = { [weak self] in self?.toggleActivity() }
+    titleBarState.goBack = { [weak self] in self?.returnFromActivity() }
+    titleBarState.openFind = { [weak self] in self?.openFind() }
+    findBar.onDismiss = { [weak self] in self?.titleBarState.searching = false }
+    titleBarState.registerActivity = { [weak self] in self?.activityAnchor = $0 }
+    titleBarState.openPath = { [weak self] in self?.showPathMenu() }
+    titleBarState.registerPath = { [weak self] in self?.pathAnchor = $0 }
+    titleBarState.openQuotas = { [weak self] in self?.toggleQuotas() }
+    titleBarState.registerQuotas = { [weak self] in self?.quotaAnchor = $0 }
     systemMetricsView.setDetail(.minimal)
-    titleBar.rootView.onDetailChange = { [weak self] detail in
+    titleBarState.onDetailChange = { [weak self] detail in
       guard let self, self.titleDetail != detail else { return }
       let wasShown = self.titleDetail != .minimal
       self.titleDetail = detail
@@ -366,7 +367,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     panels.closeAll(except: .launch)
     companion.dismissNotice()
     closeSubcallDrawer(restoreFocus: false)
-    titleBar.rootView.searching = true
+    titleBarState.searching = true
     findBar.show(for: terminal)
   }
 
@@ -412,7 +413,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func setSystemMetrics(_ enabled: Bool) {
     guard showsSystemMetrics != enabled else { return }
     sidebarPreferences.systemMetrics = enabled
-    titleBar.rootView.showSystemMetrics = enabled
+    titleBarState.showSystemMetrics = enabled
     if savesSidebar { SidebarPreferences.save(systemMetrics: enabled, for: window.instance) }
   }
 
@@ -498,12 +499,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let content = WorkspaceTitleBarContent(
       project: project, session: selectedSession, rootAliases: directoryChecks.rootAliases,
       quotas: snapshotValue?.quotas ?? [], now: now, display: quotaPreferences)
-    if titleBar.rootView.content != content { titleBar.rootView.content = content }
+    if titleBarState.content != content { titleBarState.content = content }
     let back = returnSession.map { session in
       let name = snapshotValue?.projects.first(where: { $0.id == session.projectID })?.name
       return [name, WorkspacePresentation.title(session)].compactMap { $0 }.joined(separator: " › ")
     }
-    if titleBar.rootView.backTitle != back { titleBar.rootView.backTitle = back }
+    if titleBarState.backTitle != back { titleBarState.backTitle = back }
     quotaPopover?.receive(quotaContent(now: now))
     if let companionPopover, let snapshotValue {
       companionPopover.receive(overview(snapshotValue, now: now))
@@ -622,7 +623,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateWorkspace(snapshot)
     if let preview { terminalPane.install(preview) }
     if let find {
-      titleBar.rootView.searching = true
+      titleBarState.searching = true
       findBar.isHidden = false
       findBar.field.stringValue = find.text
       findBar.count.stringValue = "\(find.index)/\(find.total)"
@@ -652,8 +653,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     savesSidebar = persist && window.instance == .standard
     sidebarState.showsCompanion = preferences.showsCompanion
     sidebarState.companionMotion = preferences.companionMotion
-    if titleBar.rootView.showSystemMetrics != preferences.systemMetrics {
-      titleBar.rootView.showSystemMetrics = preferences.systemMetrics
+    if titleBarState.showSystemMetrics != preferences.systemMetrics {
+      titleBarState.showSystemMetrics = preferences.systemMetrics
     }
     sidebarCollapse.restoreWidth()
     updateTitle()
@@ -1048,7 +1049,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let attached =
       terminal?.hasUsableWorkspaceBinding ?? (isPreview && session?.coreID != nil)
     let searchable = !hideTerminal && attached
-    if titleBar.rootView.hasTerminal != searchable { titleBar.rootView.hasTerminal = searchable }
+    if titleBarState.hasTerminal != searchable { titleBarState.hasTerminal = searchable }
     if !searchable { findBar.dismiss(restoreFocus: false) }
     if let terminal, terminal.isHidden != hideTerminal {
       if hideTerminal, window.firstResponder === terminal { window.makeFirstResponder(window) }
@@ -1232,7 +1233,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private func updateActivity() {
     let content = sidebarState.content
     let activity = sidebar.isCollapsed ? content.activity.badges.first : nil
-    if titleBar.rootView.activity != activity { titleBar.rootView.activity = activity }
+    if titleBarState.activity != activity { titleBarState.activity = activity }
     activityPopover?.receive(content)
   }
 
