@@ -16,6 +16,7 @@ use std::{
 
 #[test]
 fn daemon_startup_timeout_is_forwarded_as_a_command_error_detail() {
+    let records = crate::diag::tests::recorded();
     let detail = "anyoned startup failed while waiting for the daemon socket: timed out. See /tmp/test/run/anyoned.start.log";
     let mut copied: Option<(u64, AnyoneStatus, String)> = None;
     unsafe extern "C" fn receive_detail(context: *mut c_void, event: *const AnyoneWorkspaceEvent) {
@@ -43,6 +44,18 @@ fn daemon_startup_timeout_is_forwarded_as_a_command_error_detail() {
         copied,
         Some((42, AnyoneStatus::AnyoneLaunchError, detail.into()))
     );
+
+    unsafe extern "C" fn ignore(_: *mut c_void, _: *const AnyoneWorkspaceEvent) {}
+    let quiet = ForeignCallback {
+        function: ignore,
+        ctx: ptr::null_mut(),
+    };
+    quiet.emit(state::Event::Warning(state::Error::OldProcessUnavailable));
+    // The log gets the stage and error name; the alert keeps the full detail.
+    let records = records.lock().unwrap();
+    assert!(records.contains(&"command: Runtime(DaemonStartup)".to_owned()));
+    assert!(records.contains(&"workspace: OldProcessUnavailable".to_owned()));
+    assert!(!records.iter().any(|record| record.contains("/tmp/test")));
 }
 
 #[derive(Debug)]

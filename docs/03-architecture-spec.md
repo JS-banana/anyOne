@@ -102,6 +102,7 @@ scripts/           # check.sh（全量格式、lint、构建、测试）、bundl
 | `observe` | 进程退出、进程树、打开的文件句柄（libproc）（§6.1、§7） |
 | `git` | 仓库归并与 `+/-` 统计（M3），遵守 §8 的 git 纪律 |
 | `ffi` | C ABI 导出（§2.3） |
+| `diag` | 可写入系统日志的诊断：阶段、错误类别、errno（§10） |
 
 ### 2.3 FFI 约定（只用 cbindgen 生成的 C ABI）
 
@@ -492,6 +493,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 - 不写 `~/.claude`、`~/.codex`、`~/.gemini`、`~/.pi` 和用户仓库。读取是允许的，例如为了串联 statusLine 而读取用户设置。
 - 守护进程的 socket 权限为 0600（`run/` 目录 0700，不靠修改 `umask`），并用 `getpeereid` 校验连接方与自己是同一个 uid；日志和错误信息里不出现环境变量的值和输入内容。
 - 任何令牌和密钥都不放进子进程的 argv。
+- **诊断日志**：核心不写 stderr（打包后的 App 看不到），在信息首次丢失处经 `diag` 记录一行：阶段（如 `daemon-connect`、`daemon-start`、`command`）、错误类别（固定标签、`io::ErrorKind`、协议错误码或 `state::Error` 的 Display）和可选的 errno。不记录路径、输入、环境变量值、SQLite 原始信息和其他程序的输出；`state::Error` 的 Display 也按此规则省略内层文本。App 启动时经 `anyone_set_diagnostic_handler` 接收，写入 `Log.core`（subsystem `dev.anyone.app`、category `Core`），文本标为公开。界面上显示的错误详情（如守护进程启动日志的位置）仍走原有字段，不进入诊断行。
 - 不为了应答 Agent 的提示而合成按键。以后做"空闲时排队消息"时，只在 OSC 7501 报告 Ready 时，用 bracketed paste 投递。
 - OSC 52：允许程序写剪贴板，拒绝读剪贴板。
 - 不复制 GPL、AGPL 或闭源代码（cmux、Zed 的 terminal、Alacritty 主程序、Otty），只学习思路（[调研](research/terminal-landscape.md)）。

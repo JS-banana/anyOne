@@ -449,6 +449,13 @@ typedef struct {
   size_t len;
 } AnyoneText;
 
+/**
+ * Receives one diagnostic line: a stage, an error class and an optional
+ * errno, without paths, input or environment values. `text` is UTF-8 and
+ * borrowed only during the call.
+ */
+typedef void (*AnyoneDiagnosticCallback)(void *ctx, AnyoneText text);
+
 typedef struct {
   /**
    * Lowercase ASCII UUID; not NUL terminated.
@@ -1172,6 +1179,16 @@ typedef struct {
    */
   size_t capacity;
 } AnyoneScreenText;
+
+/**
+ * Installs the process-wide diagnostic receiver, replacing any earlier one.
+ * NULL removes it. The callback may run on any core thread, must return
+ * quickly and must not call back into the core.
+ *
+ * # Safety
+ * `ctx` must stay valid for the callback until it is replaced or removed.
+ */
+void anyone_set_diagnostic_handler(AnyoneDiagnosticCallback callback, void *ctx);
 
 /**
  * Borrows the workspace's runtime until workspace_free. Do not pass it to

@@ -77,6 +77,11 @@ pub(super) fn report_start_error(
         StartupStage::Socket => "the daemon socket",
         StartupStage::Handshake => "the daemon handshake",
     };
+    crate::diag::report(
+        crate::diag::Stage::DaemonStart,
+        &format_args!("waiting for {step}: {}", error.kind()),
+        error.raw_os_error(),
+    );
     let detail = StartupFailure(format!(
         "anyoned startup failed while waiting for {step}: {error}. See {}",
         home.join(START_LOG).display()
@@ -530,6 +535,7 @@ mod tests {
 
     #[test]
     fn timeout_stages_are_logged_and_kept_in_the_core_error() {
+        let records = crate::diag::tests::recorded();
         let home = temp();
         let path = home.path().join(START_LOG);
         let log = open_log(home.path()).unwrap();
@@ -551,5 +557,29 @@ mod tests {
                 crate::io::Error::DaemonStartup(detail)
             );
         }
+        // The system log gets each stage and the error kind, but not the path.
+        let records = records.lock().unwrap();
+        for step in ["/usr/bin/open", "the daemon socket", "the daemon handshake"] {
+            let line = format!("daemon-start: waiting for {step}: timed out");
+            assert!(records.contains(&line), "{records:?}");
+        }
+        let home = home.path().display().to_string();
+        assert!(!records.iter().any(|record| record.contains(&home)));
+    }
+
+    #[test]
+    fn a_failed_connection_is_recorded_with_its_errno_before_it_becomes_a_system_error() {
+        let records = crate::diag::tests::recorded();
+        let refused = io::Error::from_raw_os_error(libc::ECONNREFUSED);
+        assert_eq!(
+            super::super::connect_error(refused),
+            crate::io::Error::System
+        );
+        let line = format!(
+            "daemon-connect: connection refused (errno {})",
+            libc::ECONNREFUSED
+        );
+        let records = records.lock().unwrap();
+        assert!(records.contains(&line), "{records:?}");
     }
 }

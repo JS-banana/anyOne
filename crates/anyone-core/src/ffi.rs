@@ -110,6 +110,32 @@ fn result_status(result: Result<(), io::Error>) -> AnyoneStatus {
     result.map_or_else(Into::into, |_| AnyoneStatus::AnyoneOk)
 }
 
+/// Receives one diagnostic line: a stage, an error class and an optional
+/// errno, without paths, input or environment values. `text` is UTF-8 and
+/// borrowed only during the call.
+pub type AnyoneDiagnosticCallback =
+    Option<unsafe extern "C" fn(ctx: *mut std::ffi::c_void, text: AnyoneText)>;
+
+/// Installs the process-wide diagnostic receiver, replacing any earlier one.
+/// NULL removes it. The callback may run on any core thread, must return
+/// quickly and must not call back into the core.
+///
+/// # Safety
+/// `ctx` must stay valid for the callback until it is replaced or removed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_set_diagnostic_handler(
+    callback: AnyoneDiagnosticCallback,
+    ctx: *mut std::ffi::c_void,
+) {
+    let ctx = ctx as usize;
+    crate::diag::set_sink(callback.map(|callback| {
+        std::sync::Arc::new(move |text: &str| {
+            // SAFETY: the caller keeps ctx valid while installed; text lives for this call.
+            unsafe { callback(ctx as *mut std::ffi::c_void, AnyoneText::borrowed(text)) }
+        }) as _
+    }));
+}
+
 unsafe fn runtime<'a>(rt: *const AnyoneRuntime) -> Result<&'a io::Runtime, io::Error> {
     if rt.is_null() || !rt.is_aligned() {
         return Err(io::Error::Invalid);

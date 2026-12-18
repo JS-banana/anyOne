@@ -5,6 +5,7 @@ import QuartzCore
 @MainActor
 public enum AnyOneApplication {
   public static func run() {
+    Log.receiveCoreDiagnostics()
     let args = CommandLine.arguments.dropFirst()
     let launchArgs = args.drop(while: { $0.hasPrefix("-psn_") })
     // Do not strip arguments belonging to the spawned program.

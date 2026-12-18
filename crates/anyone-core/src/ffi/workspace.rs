@@ -478,6 +478,9 @@ impl ForeignCallback {
             state::Event::Command { request, result } => {
                 event.kind = AnyoneWorkspaceCommand;
                 event.request = request;
+                if let Err(error) = &result {
+                    crate::diag::report(crate::diag::Stage::Command, error, None);
+                }
                 match result {
                     Ok(state::Outcome::Done) => (),
                     Ok(state::Outcome::Project(id)) => {
@@ -558,6 +561,7 @@ impl ForeignCallback {
                 }
             }
             state::Event::Warning(error) => {
+                crate::diag::report(crate::diag::Stage::Workspace, &error, None);
                 event.kind = AnyoneWorkspaceWarning;
                 if let state::Error::AdoptionUnavailable(uuid)
                 | state::Error::ProcessWatchUnavailable(uuid)

@@ -83,6 +83,20 @@ pub enum Error {
     Launch(crate::agents::LaunchError),
 }
 
+/// Safe for diagnostics (03 §10): variant names, error kinds and store
+/// codes only. Strings that can carry paths or another program's text are left out.
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(error) => write!(f, "Store: {error}"),
+            Self::Runtime(RuntimeError::DaemonStartup(_)) => f.write_str("Runtime(DaemonStartup)"),
+            Self::InvalidProfile(error) => write!(f, "InvalidProfile({:?})", error.field),
+            Self::DaemonReconcile(_) => f.write_str("DaemonReconcile"),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
         Self::System(error.kind())
