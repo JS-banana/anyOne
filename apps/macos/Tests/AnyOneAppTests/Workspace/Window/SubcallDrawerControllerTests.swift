@@ -36,7 +36,12 @@ struct SubcallDrawerControllerTests {
     try await poll(until: { stops() == 2 }, timeout: .seconds(10))
     replies[3](.failure(busy))
     controller.followLog(.stderr)
-    try await Task.sleep(for: .milliseconds(250))
-    #expect(stops() == 2 && commands.count == 5)
+    // The main queue runs the dropped retry before this later marker.
+    var observed = false
+    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) { observed = true }
+    try await poll(until: { observed }, timeout: .seconds(10))
+    withExtendedLifetime(controller) {
+      #expect(stops() == 2 && commands.count == 5)
+    }
   }
 }

@@ -14,7 +14,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private weak var activityAnchor: NSView?
   private weak var sidebarActivityAnchor: NSView?
   private var activityOrigin: (id: UUID, core: UInt64)?
-  lazy var sidebarHost = NSHostingController(
+  private(set) lazy var sidebarHost = NSHostingController(
     rootView: WorkspaceSidebar(state: sidebarState))
   var sidebar: NSSplitViewItem { split.splitViewItems[0] }
   private var sidebarPreferences = SidebarPreferences()
