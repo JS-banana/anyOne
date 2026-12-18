@@ -25,8 +25,8 @@ extension WorkspaceSnapshot.Profile {
   }
 }
 
-/// Local suggestions only. A model ID can always be entered verbatim.
-/// See 03 §9 for the CLI versions and agy's model/effort combinations.
+/// Local presets first, then the core's built-in suggestions. A model ID can
+/// always be entered verbatim. See 03 §9 for the CLI versions.
 struct LaunchSuggestions {
   struct Family {
     let prefix: String
@@ -40,10 +40,24 @@ struct LaunchSuggestions {
     }
   }
 
+  /// The core's list for an agent kind; empty for an unknown kind.
+  static func builtins(kind: String, efforts: Bool) -> [String] {
+    var values: [String] = []
+    withTerminalText(kind) { kind in
+      while let value = copy(anyone_profile_suggestion(kind, efforts, values.count)),
+        !value.isEmpty
+      {
+        values.append(value)
+      }
+    }
+    return values
+  }
+
+  /// agy model IDs end in their level, so each prefix is one family.
   static let families: [Family] = {
     var result: [Family] = []
-    var index = 0
-    while let id = copy(anyone_profile_agy_variant(index)), let separator = id.lastIndex(of: "-") {
+    for id in builtins(kind: "agy", efforts: false) {
+      guard let separator = id.lastIndex(of: "-") else { continue }
       let prefix = String(id[..<separator])
       let level = String(id[id.index(after: separator)...])
       if let existing = result.firstIndex(where: { $0.prefix == prefix }) {
@@ -51,7 +65,6 @@ struct LaunchSuggestions {
       } else {
         result.append(Family(prefix: prefix, levels: [level]))
       }
-      index += 1
     }
     return result
   }()
@@ -65,24 +78,12 @@ struct LaunchSuggestions {
   let efforts: [String]
 
   init(kind: String, profiles: [WorkspaceSnapshot.Profile]) {
-    let builtins: [String]
-    switch kind {
-    case "claude": builtins = ["opus", "sonnet", "fable", "haiku"]
-    case "codex": builtins = ["gpt-6.2-sol", "gpt-6.2-astra"]
-    case "agy": builtins = Self.families.flatMap { family in family.levels.map(family.model) }
-    case "pi": builtins = ["openai-codex/gpt-6.2-sol", "openai-codex/gpt-6.2-astra"]
-    default: builtins = []
-    }
     let custom = profiles.filter { $0.agentKind == kind }.compactMap(\.model)
     var seen = Set<String>()
-    models = (custom + builtins).filter { !$0.isEmpty && seen.insert($0).inserted }
-    switch kind {
-    case "shell": efforts = []
-    case "pi": efforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-    case "codex": efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
-    case "agy": efforts = ["none", "low", "medium", "high", "xhigh", "max"]
-    default: efforts = ["low", "medium", "high", "xhigh", "max"]
+    models = (custom + Self.builtins(kind: kind, efforts: false)).filter {
+      !$0.isEmpty && seen.insert($0).inserted
     }
+    efforts = Self.builtins(kind: kind, efforts: true)
   }
 
   static func effortTitle(_ value: String) -> String {

@@ -174,6 +174,8 @@ struct WorkspaceSnapshot: Equatable, Sendable {
   var system = SystemMetrics()
   var hasArchivedSessions = false
   var historyRevision: UInt64 = 0
+  /// Core-chosen preset for an agent kind without a default.
+  var fallbackProfileID: Int64?
 }
 
 extension WorkspaceSnapshot {
@@ -181,6 +183,7 @@ extension WorkspaceSnapshot {
   init(_ snapshot: AnyoneWorkspaceSnapshot) {
     hasArchivedSessions = snapshot.has_archived_sessions
     historyRevision = snapshot.history_revision
+    fallbackProfileID = snapshot.fallback_profile_id == 0 ? nil : snapshot.fallback_profile_id
     projects = UnsafeBufferPointer(start: snapshot.projects, count: snapshot.project_count).map {
       Project(
         id: $0.id, name: copy($0.name) ?? "", root: copy($0.root) ?? "",

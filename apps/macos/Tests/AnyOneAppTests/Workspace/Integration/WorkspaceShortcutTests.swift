@@ -7,6 +7,48 @@ import Testing
 @testable import AnyOneApp
 
 extension WorkspaceIntegrationTests {
+  /// Compares the core's fallback, read from real workspace callbacks, with the
+  /// rule the Swift picker used before the core reported it.
+  @Test @MainActor func coreFallbackMatchesThePreviousSwiftRuleOnRealSnapshots() async throws {
+    @MainActor func previous(_ profiles: [WorkspaceSnapshot.Profile]) -> Int64? {
+      let defaults = profiles.filter(\.isDefault)
+      return
+        (defaults.first { $0.agentKind == "claude" }
+        ?? defaults.min { ($0.sortOrder, $0.id) < ($1.sortOrder, $1.id) })?.id
+    }
+    try await withWorkspaceWindow(connectWindow: false) { _, workspace, _, _, _ in
+      @MainActor func current() throws -> WorkspaceSnapshot { try #require(workspace.snapshot) }
+      @MainActor func check(_ expected: Int64?) throws {
+        let snapshot = try current()
+        #expect(snapshot.fallbackProfileID == expected)
+        #expect(snapshot.fallbackProfileID == previous(snapshot.profiles))
+        let chosen = WorkspacePresentation.defaultProfile(
+          for: nil, profiles: snapshot.profiles, fallback: snapshot.fallbackProfileID)
+        #expect(chosen?.id == expected)
+        let picker = LaunchPickerState(
+          profiles: snapshot.profiles, preferred: nil, fallback: snapshot.fallbackProfileID,
+          directory: "/", fromSubcall: false)
+        #expect(picker.selected?.id == expected)
+      }
+      let builtin = try #require(try current().profiles.first { $0.agentKind == "claude" })
+      try check(builtin.id)
+      // A newer Claude default sorts after the Codex default; Claude still wins.
+      guard case .profile(let added) = try await submit(.addProfile("claude"), to: workspace)
+      else { throw WorkspaceTestError.unexpectedOutcome }
+      _ = try await submit(.setDefaultProfile(added), to: workspace)
+      _ = try await submit(.removeProfile(builtin.id), to: workspace)
+      try await poll(until: { (try? current().profiles.contains { $0.id == builtin.id }) == false })
+      let codex = try #require(try current().profiles.first { $0.agentKind == "codex" })
+      let claude = try #require(try current().profiles.first { $0.id == added })
+      try #require((codex.sortOrder, codex.id) < (claude.sortOrder, claude.id))
+      try check(added)
+      // Without Claude, the first default by order takes over.
+      _ = try await submit(.removeProfile(added), to: workspace)
+      try await poll(until: { (try? current().profiles.contains { $0.id == added }) == false })
+      try check(codex.id)
+    }
+  }
+
   @Test @MainActor func escapeAndNumberedShortcutsFollowTheFocusedView() async throws {
     _ = NSApplication.shared
     let nativeWindow = VisibleWorkspaceWindow(
@@ -62,7 +104,8 @@ extension WorkspaceIntegrationTests {
       input.removeAll()
       // While the picker owns the gesture the drawer must not handle a fallback Esc.
       let picker = LaunchPickerState(
-        profiles: [preset], preferred: preset.agentKind, directory: cwd.path, fromSubcall: true)
+        profiles: [preset], preferred: preset.agentKind, fallback: nil, directory: cwd.path,
+        fromSubcall: true)
       controller.showPicker(picker, at: clicked.bounds, in: clicked, edge: .minY)
       let current = try #require(panel(LaunchPopover.self, in: controller))
       let pickerPanel = try #require(panel(NSPopover.self, in: current))

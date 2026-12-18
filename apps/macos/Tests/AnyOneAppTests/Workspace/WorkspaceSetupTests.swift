@@ -173,7 +173,8 @@ struct WorkspaceSetupTests {
 
       let anchor = NSRect(x: 25, y: 25, width: 12, height: 12)
       @MainActor func picker() -> LaunchPickerState {
-        LaunchPickerState(profiles: [], preferred: nil, directory: git.root, fromSubcall: false)
+        LaunchPickerState(
+          profiles: [], preferred: nil, fallback: nil, directory: git.root, fromSubcall: false)
       }
       main.showPicker(picker(), at: anchor, in: view, edge: .maxX)
       let original = try #require(panel(LaunchPopover.self, in: main))

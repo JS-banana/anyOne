@@ -65,16 +65,34 @@ pub struct AnyoneProfileValidation {
     pub error_count: usize,
 }
 
-/// One built-in agy model ID, borrowed for the lifetime of the process.
-/// Returns an empty string past the end of the list.
+/// One built-in model (or, with `effort`, effort) suggestion for an agent
+/// kind, borrowed for the lifetime of the process. Returns an empty string past
+/// the end of the list or for an unknown kind. agy model IDs end in their level.
+///
+/// # Safety
+/// `kind` must be readable for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn anyone_profile_agy_variant(index: usize) -> AnyoneText {
-    AnyoneText::borrowed(
-        profile::AGY_VARIANTS
-            .get(index)
-            .copied()
-            .unwrap_or_default(),
-    )
+pub unsafe extern "C" fn anyone_profile_suggestion(
+    kind: AnyoneText,
+    effort: bool,
+    index: usize,
+) -> AnyoneText {
+    let empty = AnyoneText::borrowed("");
+    boundary(empty, || {
+        // SAFETY: the caller lends kind for this call.
+        let Some(kind) = unsafe { workspace::text(kind) }
+            .ok()
+            .and_then(AgentKind::parse)
+        else {
+            return empty;
+        };
+        let list = if effort {
+            profile::effort_suggestions(kind)
+        } else {
+            profile::model_suggestions(kind)
+        };
+        AnyoneText::borrowed(list.get(index).copied().unwrap_or_default())
+    })
 }
 
 /// Pure synchronous validation. Valid input returns AnyoneOk. Field errors

@@ -108,18 +108,23 @@ struct WorkspacePresentationTests {
     #expect(WorkspacePresentation.cycle([], from: nil, by: 1) == nil)
   }
 
+  // The fallback column is what the core reports for the same presets; the
+  // core test `a_missing_kind_default_falls_back_to_claude_then_the_first_default`
+  // checks it against this table.
   @Test(arguments: [
-    (nil as String?, [1, 2, 3, 4], 2 as Int64?),
-    ("codex", [1, 2, 3, 4], 3),
-    ("shell", [1, 2, 3, 4], 4),
-    ("pi", [1, 2, 3, 4], 2),
-    ("pi", [1, 3, 4], 4),
-    ("codex", [1], nil),
-    ("codex", [1, 2], 2),
-    (nil, [5, 4, 3], 4),
-    ("agy", [], nil),
+    (nil as String?, [1, 2, 3, 4], 2 as Int64?, 2 as Int64?),
+    ("codex", [1, 2, 3, 4], 2, 3),
+    ("shell", [1, 2, 3, 4], 2, 4),
+    ("pi", [1, 2, 3, 4], 2, 2),
+    ("pi", [1, 3, 4], 4, 4),
+    ("codex", [1], nil, nil),
+    ("codex", [1, 2], 2, 2),
+    (nil, [5, 4, 3], 4, 4),
+    ("agy", [], nil, nil),
   ])
-  func defaultProfileFollowsTheSelectedAgent(agent: String?, ids: [Int], expected: Int64?) {
+  func defaultProfileFollowsTheSelectedAgent(
+    agent: String?, ids: [Int], fallback: Int64?, expected: Int64?
+  ) {
     let profiles: [WorkspaceSnapshot.Profile] = [
       .init(
         id: 1, agentKind: "codex", name: "备用", model: nil, effort: nil, optionAsAlt: 0,
@@ -138,7 +143,9 @@ struct WorkspacePresentationTests {
         isDefault: true, sortOrder: 3),
     ]
     let available = ids.map { profiles[$0 - 1] }
-    #expect(WorkspacePresentation.defaultProfile(for: agent, profiles: available)?.id == expected)
+    #expect(
+      WorkspacePresentation.defaultProfile(for: agent, profiles: available, fallback: fallback)?.id
+        == expected)
   }
 
   @Test(arguments: [

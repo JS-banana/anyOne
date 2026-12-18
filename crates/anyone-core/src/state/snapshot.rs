@@ -9,6 +9,8 @@ const INTERVAL: Duration = Duration::from_millis(250);
 pub struct WorkspaceSnapshot {
     pub projects: Vec<ProjectSnapshot>,
     pub profiles: Vec<ProfileSnapshot>,
+    /// The preset to use when the requested agent kind has no default.
+    pub fallback_profile: Option<i64>,
     pub sessions: Vec<SessionSnapshot>,
     pub subcalls: Vec<SubcallSnapshot>,
     pub running_count: usize,
@@ -174,7 +176,13 @@ impl State {
                 is_default: p.fields.is_default,
                 sort_order: p.fields.sort_order,
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let fallback_profile = profile::fallback_default(
+            profiles
+                .iter()
+                .filter(|p| p.is_default)
+                .map(|p| (p.id, p.agent_kind.as_str(), p.sort_order)),
+        );
         let mut running_count = 0;
         let mut prevent_sleep = false;
         let overflow = self.subcalls.overflow();
@@ -302,6 +310,7 @@ impl State {
                 })
                 .collect(),
             profiles,
+            fallback_profile,
             sessions,
             subcalls: self.subcalls.snapshots(Instant::now()),
             running_count,

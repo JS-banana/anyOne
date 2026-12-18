@@ -141,7 +141,7 @@ struct WorkspaceChangesTests {
     for code: UInt16 in [53, 36, 76] {
       if picker {
         let state = LaunchPickerState(
-          profiles: [], preferred: nil, directory: "/repo", fromSubcall: false)
+          profiles: [], preferred: nil, fallback: nil, directory: "/repo", fromSubcall: false)
         let panel = LaunchPopover(state, owner: owner)
         owner.handlePopoverKey = { [weak owner] event in
           defer { owner?.handlePopoverKey = nil }

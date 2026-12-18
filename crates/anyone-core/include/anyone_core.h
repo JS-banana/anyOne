@@ -766,6 +766,11 @@ typedef struct {
   size_t project_count;
   const AnyoneProfileSnapshot *profiles;
   size_t profile_count;
+  /**
+   * The preset to use when the requested agent kind has no default: the
+   * Claude default, otherwise the first default by sort order. Zero if none.
+   */
+  int64_t fallback_profile_id;
   const AnyoneWorkspaceSession *sessions;
   size_t session_count;
   size_t running_count;
@@ -1774,10 +1779,14 @@ AnyoneStatus anyone_session_paste_paths_confirmed(const AnyoneRuntime *rt,
                                                   size_t count);
 
 /**
- * One built-in agy model ID, borrowed for the lifetime of the process.
- * Returns an empty string past the end of the list.
+ * One built-in model (or, with `effort`, effort) suggestion for an agent
+ * kind, borrowed for the lifetime of the process. Returns an empty string past
+ * the end of the list or for an unknown kind. agy model IDs end in their level.
+ *
+ * # Safety
+ * `kind` must be readable for the call.
  */
-AnyoneText anyone_profile_agy_variant(size_t index);
+AnyoneText anyone_profile_suggestion(AnyoneText kind, bool effort, size_t index);
 
 /**
  * Pure synchronous validation. Valid input returns AnyoneOk. Field errors

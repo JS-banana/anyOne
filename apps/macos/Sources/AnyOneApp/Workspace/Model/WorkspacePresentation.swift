@@ -170,13 +170,13 @@ struct WorkspaceDirectoryChecks {
 }
 
 enum WorkspacePresentation {
+  /// The default preset of the locally selected agent kind, otherwise the
+  /// core's fallback. Callers pass the kind they hold now, not a pending one.
   static func defaultProfile(
-    for agent: String?, profiles: [WorkspaceSnapshot.Profile]
+    for agent: String?, profiles: [WorkspaceSnapshot.Profile], fallback: Int64?
   ) -> WorkspaceSnapshot.Profile? {
-    let defaults = profiles.filter(\.isDefault)
-    return defaults.first { $0.agentKind == agent }
-      ?? defaults.first { $0.agentKind == "claude" }
-      ?? defaults.min { ($0.sortOrder, $0.id) < ($1.sortOrder, $1.id) }
+    profiles.first { $0.isDefault && $0.agentKind == agent }
+      ?? profiles.first { $0.id == fallback }
   }
 
   static func numberedSession(_ number: Int, in sessions: [UUID]) -> UUID? {

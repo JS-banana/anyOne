@@ -162,7 +162,8 @@ extension MainWindow: NSMenuItemValidation {
 
   private var defaultProfile: WorkspaceSnapshot.Profile? {
     WorkspacePresentation.defaultProfile(
-      for: selectedSession?.agentKind, profiles: snapshotValue?.profiles ?? [])
+      for: selectedSession?.agentKind, profiles: snapshotValue?.profiles ?? [],
+      fallback: snapshotValue?.fallbackProfileID)
   }
 
   private func canPerform(_ action: WorkspaceShortcut.Action) -> Bool {
