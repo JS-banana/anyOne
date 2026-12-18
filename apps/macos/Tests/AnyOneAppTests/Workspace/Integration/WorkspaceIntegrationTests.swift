@@ -195,7 +195,8 @@ struct WorkspaceIntegrationTests {
           throw TerminalSessionError.attach(status)
         }
       }
-      try await poll(until: { !view.acceptsWrites }, interval: .milliseconds(10))
+      // Keep the non-fatal checks, stop and new-owner echo even if the notice is late.
+      _ = try? await poll(until: { !view.acceptsWrites }, interval: .milliseconds(10))
       #expect(!view.acceptsWrites && !view.failed && view.inputSession != nil)
       #expect(view.window == nil)
       let labels = view.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
