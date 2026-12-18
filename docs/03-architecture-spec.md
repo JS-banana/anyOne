@@ -44,7 +44,7 @@ anyoned ── 薄 PTY 宿主（Rust）
 
 ### 2.1 仓库布局
 
-目录与各 crate 的职责见 [AGENTS.md 仓库地图](../AGENTS.md#仓库地图)，Swift 分组见 [CONTRIBUTING §1](../CONTRIBUTING.md#1-目录与约定)。
+目录与各部分职责见 [AGENTS.md 仓库地图](../AGENTS.md#仓库地图)。
 
 外壳用 SwiftPM 加打包脚本，不用 Xcode 工程：清单全是文本，Agent 能直接改，diff 可读。`anyone-core` 依赖 `anyoned` 的 lib（正常构建只用 `protocol`，测试可内嵌 `server`），依赖方向不能反过来；`anyone` 命令行只依赖 serde_json 与 libc。
 

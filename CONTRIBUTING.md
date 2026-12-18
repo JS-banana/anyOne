@@ -2,24 +2,7 @@
 
 ## 1. 目录与约定
 
-顶层目录与各 crate 的职责见 [AGENTS.md 仓库地图](AGENTS.md#仓库地图)，Rust 核心模块见 [03 §2.2](docs/03-architecture-spec.md)。
-
-- **Swift 源码分组**：`apps/macos/Sources/AnyOneApp/` 按职责分目录，`Tests/AnyOneAppTests/` 用同名子目录，新文件放进职责最近的一组。`Marks.xcassets` 留在 `AnyOneApp/` 根部（打包脚本引用它的路径）。
-
-  | 目录 | 职责 |
-  | --- | --- |
-  | `App/` | 应用入口与委托、启动参数、更新菜单、实例标识、日志、Agent 检测与自检、系统通知与防休眠 |
-  | `Shared/` | 跨组共用的主题（`Theme`）与 Agent 外观 |
-  | `Terminal/` | 终端视图、键盘与鼠标输入、会话桥接、粘贴、输入法预编辑、查找栏 |
-  | `Terminal/Render/` | Metal 渲染器、字形图集、调色板、字体、符号、`Terminal.metal`、`LiveTerminal` |
-  | `Workspace/Model/` | 工作区快照、运行时桥、展示判定、Git 改动模型 |
-  | `Workspace/Window/` | 主窗口及其扩展、顶栏、终端面板、背景、欢迎页、结束页、快捷键 |
-  | `Workspace/Launch/` | 启动选择器及其状态与建议 |
-  | `Workspace/Sidebar/` | 侧栏、流向与信号、子调用行 |
-  | `Workspace/Panels/` | 历史、改动、活动、额度、快捷键指南等弹层及其互斥协调（`WorkspacePanels`），子调用抽屉、日志与时间线 |
-  | `Companion/` | 伙伴形象、提示、气泡与概览 |
-  | `Settings/` | 设置窗口、各设置页与偏好、启动预设表单 |
-  | `DevTools/` | `--snapshot-ui` 与 `--render-fixture` 的离屏出图 |
+目录结构与各目录职责见 [AGENTS.md 仓库地图](AGENTS.md#仓库地图)。新文件放进职责最近的目录，Swift 测试用与源码同名的子目录。
 
 - 文件命名：Rust 用 `snake_case.rs`，Swift 用 `PascalCase.swift`，文档用有序前缀或 `kebab-case.md`。
 - 测试：Rust 单元测试就近放在 `#[cfg(test)]` 里，集成测试放在 crate 的 `tests/` 下；Swift 测试放在 SwiftPM 的测试 target 里。真实 CLI 录下来的字节流夹具放在 `crates/anyone-core/tests/fixtures/`。
