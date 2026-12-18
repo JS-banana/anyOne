@@ -3,6 +3,7 @@
 > 来源：2026-11-28 ~ 11-30 在 any-ideas 项目中，Claude Code 作为主控、把开发、审查与盲评派给其他 Agent 的实际做法与踩坑记录。
 > 实测版本：`codex-cli 0.172.0`、`agy 1.5.20`（实战时为 1.5.18）、`pi 1.7.0`，macOS（zsh）。
 > 与 [AGENTS.md](../../AGENTS.md) §5 的关系：§5 是本仓库的权威约定，本文是补充参考。两者冲突时以 §5 为准，差异处见各节“与 §5 的差异”。
+> 第 1 节的角色与模型是当时的分工，现行模型选择见 AGENTS §5。
 
 ---
 
@@ -242,61 +243,9 @@ git worktree remove --force /tmp/review-wt
 
 ---
 
-## 10. 可复用的封装脚本（示例）
+## 10. 封装脚本
 
-下面的脚本把“关闭 stdin、日志、看门狗、退出码”统一起来。已通过 `bash -n` 语法检查，**尚未在本仓库端到端运行过**；使用前先用一个小派活单试跑一次。
-
-```bash
-#!/usr/bin/env bash
-# 用法：run-agent.sh <codex|agy|pi> <工作目录> <派活单.md> <输出前缀> [模型] [思考档位]
-# 例：  run-agent.sh pi ~/repo-wt-a /tmp/wo/g4.md /tmp/wo/g4 openai-codex/gpt-6.2-sol high
-set -uo pipefail
-agent=$1 dir=$2 brief=$3 out=$4 model=${5:-} effort=${6:-high}
-[[ -d "$dir" && -s "$brief" ]] || { echo "工作目录或派活单不存在" >&2; exit 2; }
-cd "$dir" || exit 2
-
-case "$agent" in
-  codex)
-    command codex exec -m "${model:-gpt-6.2-sol}" -c "model_reasoning_effort=\"$effort\"" \
-      -C "$dir" -o "$out.result.md" - < "$brief" > "$out.log" 2>&1 &
-    ;;
-  agy)
-    command agy --dangerously-skip-permissions --model "${model:-gemini-4-neon-high}" \
-      -p "$(cat "$brief")" < /dev/null > "$out.result.md" 2> "$out.log" &
-    ;;
-  pi)
-    pi -p --no-session --no-extensions --no-skills \
-      --model "${model:-openai-codex/gpt-6.2-sol}" --thinking "$effort" \
-      "$(cat "$brief")" < /dev/null > "$out.result.md" 2> "$out.log" &
-    ;;
-  *) echo "未知代理：$agent" >&2; exit 2 ;;
-esac
-pid=$!
-echo "已启动 $agent（pid=$pid），输出前缀 $out"
-
-# 看门狗：以进程是否存活判断结束；工作区与日志都 20 分钟无变化则报停滞；错误关键字立即报告。
-stamp() { { git -C "$dir" status --porcelain 2>/dev/null; wc -c < "$out.log" 2>/dev/null; } | shasum; }
-prev=$(stamp); idle=0
-while kill -0 "$pid" 2>/dev/null; do
-  sleep 30
-  if grep -q -i -E "usage limit|not supported|unauthorized|quota|rate limit" "$out.log" 2>/dev/null; then
-    echo "⚠ 日志出现错误关键字："; grep -i -m 3 -E "usage limit|not supported|unauthorized|quota|rate limit" "$out.log"
-  fi
-  now=$(stamp)
-  if [[ "$now" == "$prev" ]]; then idle=$((idle + 1)); else idle=0; prev=$now; fi
-  (( idle == 40 )) && echo "⚠ 20 分钟无进展（工作区与日志均未变化），请检查是否卡住"
-done
-wait "$pid"; code=$?
-echo "结束，退出码 $code"
-[[ -s "$out.result.md" ]] && tail -c 800 "$out.result.md" || echo "⚠ 没有最终输出，查看 $out.log"
-exit "$code"
-```
-
-说明：
-
-- Codex 分支按 §5 的方式从 stdin 读派活单（`-`），不会卡住。如果要用 `workspace-write` 沙盒，按 3.2 自行加上 `--sandbox` 与可写根。
-- agy 和 pi 的提示词作为参数传入，因此标准输入固定接 `/dev/null`。
-- 读写同一工作区的 Agent 不要同时跑多个；并行时每个 Agent 用自己的工作目录。
+关闭 stdin、日志、看门狗和退出码已统一封装在 agent-dispatch skill 的 `run-agent.sh`，用法以 skill 为准。
 
 ---
 

@@ -73,34 +73,27 @@ anyoned ── 薄 PTY 宿主（Rust）
 
 ## 2. Rust 核心
 
-### 2.1 仓库布局（M0 建立，`anyoned` 在 M2 才建）
+### 2.1 仓库布局
 
-```text
-crates/
-├── anyone-core/   # lib + staticlib，cbindgen 生成 C 头文件
-├── anyoned/       # （M2）bin + lib（protocol 帧定义、pty、server 服务循环）。不依赖 anyone-core
-└── anyone/        # （M3）命令行 `anyone`：先只有 `tap`（statusLine 串联）；只依赖 serde_json 与 libc
-apps/macos/        # SwiftPM 包：Swift 外壳。由 scripts/ 先编译 Rust 静态库，再构建并打包成 anyOne.app
-scripts/           # check.sh（全量格式、lint、构建、测试）、bundle-app.sh、libghostty-vt 获取脚本
-```
+目录与各 crate 的职责见 [AGENTS.md 仓库地图](../AGENTS.md#仓库地图)，Swift 分组见 [CONTRIBUTING §1](../CONTRIBUTING.md#1-目录与约定)。
 
 外壳用 SwiftPM 加打包脚本，不用 Xcode 工程：工程清单全是文本，Agent 能直接改，diff 也看得懂，而且不需要 XcodeGen 之类的额外工具（D-15）。
 
-`anyone-core` 依赖 `anyoned` 的 lib：正常构建只用 `protocol`（M1 期间进程内 PTY 也用它的 `pty`），测试里可以内嵌 `server`；依赖方向不能反过来。`anyone` 命令行工具（用于 statusLine 串联、hook 上报，以及以后的用户命令）在 M3 用到时再建。
+`anyone-core` 依赖 `anyoned` 的 lib：正常构建只用 `protocol`，测试里可以内嵌 `server`；依赖方向不能反过来。`anyoned` 不依赖 `anyone-core`；`anyone` 命令行工具（statusLine 串联）只依赖 serde_json 与 libc。
 
 ### 2.2 核心模块（都在 `anyone-core` 里，按职责分模块，不预先拆 crate）
 
 | 模块 | 职责 |
 | :-- | :-- |
 | `vt` | 唯一接触 VT 引擎的地方：`libghostty-vt` 1.0.2（S1 定案：解析、网格、渲染状态、键盘编码、粘贴编码；官方 xcframework 静态库，固定版本和 sha256；只手写用到的 C 声明）。引擎自己不建线程，同一个句柄不能并发访问，回调在调用方线程同步执行：每个会话的句柄放在一把锁里，`io` 线程每次持锁喂一块（≤ 64KB），渲染和键盘编码只短暂持锁。不 fork，不对外暴露引擎类型。**终端效果全部走引擎回调**（M1-a 前主控实测，见下），回调里只拷贝数据、不重入引擎、不能 panic：<br>• 终端查询（DA1、DSR、XTVERSION、`CSI ?u`、DECRQM、OSC 4/10/11、`CSI 14t/16t`）的应答经 `WRITE_PTY` 拷贝出来，由 `io` 写回 PTY。OSC 10/11 要先设置前景色和背景色才会应答；`CSI 14t/16t` 要注册 `SIZE` 回调；XTVERSION 默认回 `libghostty`，要改成如实的 `anyOne <版本>`；<br>• **OSC 7501 由引擎内置处理**（`PROGRAM_STATUS`）：探测按相同终止符（BEL 或 ST）自动应答，上报帧解析成 state、kind、app、id、已解码的 msg。用 S2 四家 20 段真实录制回放，解析出的上报条数和字段与录制时间线逐条一致；<br>• OSC 0/2 标题（`TITLE_CHANGED`；codex 用标题刷转圈动画，约 10Hz，随摘要节流）、OSC 9/777 通知（`DESKTOP_NOTIFICATION`）、BEL、OSC 52 写剪贴板（`CLIPBOARD_WRITE`；不注册读回调，即拒绝读）、同步输出开始与结束（`RENDER_HOLD`）；<br>• Kitty 图形协议在渲染器支持之前关闭（存储上限设 0）：引擎默认会对 claude 的 `APC G` 查询回 `OK`，而 M1 不画图片 |
-| `pty` | M1 在 App 进程内持有 PTY：拉起子进程（§4.3）、调整窗口尺寸、按 §4.3 的顺序发信号关闭、回收退出码。M2 整体迁入 `anyoned` |
-| `io` | 单个 kqueue 事件循环线程：读写全部 PTY 流（M1 是本地 fd，M2 是守护进程 socket）；每个会话每轮最多读 64KB；渲染唤醒只发给可见的会话：距上次实际唤醒已满 4ms（空闲之后的第一次输出，典型的就是按键回显）立即发，否则排到上次唤醒后 4ms，频率上限约 250Hz；同步输出期间不发、结束时立即发；状态、标题、通知等合并成会话摘要，≤ 4Hz。实测 macOS 27 的 kqueue 对 PTY master 的可读、`EV_EOF` 和 `NOTE_EXIT` 都可靠 |
-| `session` | 会话注册表、状态机（§5.1）、启动规格拼装（§4）、恢复与对账（§6）。**运行在单独的 `state` 线程上**（M2-b，2026-12-02 评审）：独占 SQLite 连接，消费 `io` 送来的摘要和守护进程事件、Swift 送来的命令，驱动状态机，并向 Swift 推送工作区快照。SQLite、libproc、转录读取和 git 都不能放在 `io` 线程上，一次 WAL 落盘就会拖慢按键回显；耗时几秒的环境水合和 git 探测在短命的后台线程执行，结果再交回 `state` 线程 |
+| `io` | 单个 kqueue 事件循环线程：经守护进程 socket 读写全部 PTY 流（PTY 本身由 `anyoned` 持有，§1）；每个会话每轮最多读 64KB；渲染唤醒只发给可见的会话：距上次实际唤醒已满 4ms（空闲之后的第一次输出，典型的就是按键回显）立即发，否则排到上次唤醒后 4ms，频率上限约 250Hz；同步输出期间不发、结束时立即发；状态、标题、通知等合并成会话摘要，≤ 4Hz。实测 macOS 27 的 kqueue 对 PTY master 的可读、`EV_EOF` 和 `NOTE_EXIT` 都可靠 |
+| `state` | 工作区与会话注册表、状态机（§5.1）、启动规格拼装（§4）、恢复与对账（§6）、子调用观察（§7）、转录读取、伙伴事件。**运行在单独的 `state` 线程上**（M2-b，2026-12-02 评审）：独占 SQLite 连接，消费 `io` 送来的摘要和守护进程事件、Swift 送来的命令，驱动状态机，并向 Swift 推送工作区快照。SQLite、libproc、转录读取和 git 都不能放在 `io` 线程上，一次 WAL 落盘就会拖慢按键回显；耗时几秒的环境水合和 git 探测在短命的后台线程执行，结果再交回 `state` 线程 |
 | `agents` | 每家 CLI 一张小表：可执行文件、参数拼装、恢复命令、转录定位与增量解析。事实见 §9 |
+| `profile` | 启动预设的字段校验、参数分词、“将运行”预览、缺省预设回退与模型、档位建议（§4.2），不访问运行时 |
 | `env` | 登录 shell 的环境水合，带缓存和超时（§4.3） |
 | `store` | `rusqlite`：WAL 模式，`foreign_keys=ON`（§6.3） |
 | `observe` | 进程退出、进程树、打开的文件句柄（libproc）（§6.1、§7） |
-| `git` | 仓库归并与 `+/-` 统计（M3），遵守 §8 的 git 纪律 |
+| `git` | 仓库归并与 `+/-` 统计，遵守 §8 的 git 纪律 |
 | `ffi` | C ABI 导出（§2.3） |
 | `diag` | 可写入系统日志的诊断：阶段、错误类别、errno（§10） |
 

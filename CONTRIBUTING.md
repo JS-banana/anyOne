@@ -1,19 +1,8 @@
 # CONTRIBUTING.md — 工程与协作规范
 
-## 1. 目录结构
+## 1. 目录与约定
 
-```text
-anyOne/
-├── crates/
-│   ├── anyone-core/     # Rust 核心：会话、VT、IO、状态、存储、FFI（lib + staticlib）
-│   ├── anyoned/         # 薄 PTY 宿主与协议，不依赖 anyone-core
-│   └── anyone/          # statusLine 串联工具
-├── apps/macos/          # Swift 外壳（SwiftPM 包）：窗口、输入、Metal 渲染；分组见下
-├── scripts/             # 构建脚本、仓库脚本（提交信息校验等）
-├── docs/                # 权威文档（单一真相源）
-├── .githooks/           # Git hooks
-└── AGENTS.md            # AI Agent 工程约束
-```
+顶层目录与各 crate 的职责见 [AGENTS.md 仓库地图](AGENTS.md#仓库地图)，Rust 核心模块见 [03 §2.2](docs/03-architecture-spec.md)。
 
 - **Swift 源码分组**：`apps/macos/Sources/AnyOneApp/` 按职责分目录，`Tests/AnyOneAppTests/` 用同名子目录，新文件放进职责最近的一组。`Marks.xcassets` 留在 `AnyOneApp/` 根部（打包脚本和 03 引用它的路径）。
 
@@ -99,7 +88,7 @@ work=$(mktemp -d /tmp/ah.XXXX) &&
 
 仓库托管在 GitHub（公开，MIT 许可）。`main` 受仓库规则保护：只能通过 PR 合入，禁止强推和删除。
 
-1. 由用户指定的主控（见 [04 执行计划](docs/04-roadmap.md)）负责开发、验收和提 PR，文档同样走 PR。子代理只做本地提交。
+1. 由用户指定的主控负责开发、验收和提 PR，文档同样走 PR。子代理只做本地提交。
 2. PR 正文简要写目标、改动、验证和剩余风险；做过独立审查的写上结论。
 3. 合入权限与条件见 [AGENTS.md §5](AGENTS.md)：常规流程与严格流程的区别、哪些改动需要另一模型审查都在那里。主控核对后用 merge commit 合并，缺项时保留 PR 并通知用户。
 
