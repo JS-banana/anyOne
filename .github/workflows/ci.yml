@@ -50,7 +50,9 @@ jobs:
           # SwiftPM build plans embed the previous runner's random Metal mount path.
           rm -rf apps/macos/.build/out/Intermediates.noindex/XCBuildData
           git ls-files -z -- crates apps/macos | xargs -0 touch -c
-      - run: scripts/check.sh
+      # Pull requests stop after the Swift tests; main runs the bundle,
+      # LaunchServices and signing smoke before the draft job.
+      - run: scripts/check.sh ${{ github.event_name == 'pull_request' && '--quick' || '' }}
       - name: Retain only package check results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

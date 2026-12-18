@@ -1,6 +1,15 @@
 #!/bin/sh
 set -eu
 
+# --quick stops after the Swift tests: no bundle, LaunchServices, launch or
+# signing smoke. Pull requests use it; main and releases run everything.
+quick=false
+case "${1-}" in
+  --quick) quick=true ;;
+  '') ;;
+  *) echo "usage: scripts/check.sh [--quick]" >&2; exit 64 ;;
+esac
+
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 cd "$root"
 unset ANYONE_APP_VERSION ANYONE_RUST_TARGET SPARKLE_PRIVATE_ED_KEY
@@ -29,6 +38,10 @@ if [ ! -f "$bin/anyOne_AnyOneApp.bundle/Contents/Resources/default.metallib" ]; 
   exit 1
 fi
 step '9/13 Swift tests' swift test --package-path apps/macos
+if $quick; then
+  printf '\nQuick checks passed (steps 10-13 skipped).\n'
+  exit 0
+fi
 step '10/13 Bundle and verify the development app' scripts/bundle-app.sh --check
 step '11/13 LaunchServices lifecycle' cargo test --locked -p anyone-core --lib \
   io::daemon::launch_services_tests::launch_services_lifecycle -- --ignored --exact --nocapture
