@@ -6,9 +6,11 @@ import Testing
 private final class FakePanel: WorkspacePanel {
   var onDismiss: () -> Void = {}
   private(set) var closes = 0
+  // An animated popover reports dismissal after `close()` returns.
+  var dismissesOnClose = true
   func close() {
     closes += 1
-    onDismiss()
+    if dismissesOnClose { onDismiss() }
   }
 }
 
@@ -44,6 +46,24 @@ struct WorkspacePanelsTests {
     #expect(panels.open[.history] == nil && dismissals == 1)
     current.onDismiss()
     #expect(dismissals == 1)
+  }
+
+  @Test func aPanelStillClosingIsAskedOnlyOnceUntilItsDismissalArrives() {
+    let panels = WorkspacePanels()
+    let quota = FakePanel()
+    quota.dismissesOnClose = false
+    var dismissals = 0
+    panels.present(quota, as: .quota) { dismissals += 1 }
+    panels.close(.quota)
+    panels.closeConflicts(with: .history)
+    panels.closeAll()
+    #expect(quota.closes == 1 && panels.open[.quota] === quota && dismissals == 0)
+    quota.onDismiss()
+    #expect(panels.open[.quota] == nil && dismissals == 1)
+    let next = FakePanel()
+    panels.present(next, as: .quota)
+    panels.close(.quota)
+    #expect(next.closes == 1 && panels.open[.quota] == nil)
   }
 
   @Test func closeAllCanKeepOneKindAndCloseNamesOnlyTheGivenKinds() {

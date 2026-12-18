@@ -283,7 +283,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.openChanges = { [weak self] id in self?.openChanges(id) }
     sidebarHost.rootView.restartDaemon = { [weak self] in self?.confirmDaemonRestart() }
     sidebarHost.rootView.openSettings = { [weak self] in
-      self?.shortcutGuide?.close()
+      self?.panels.close(.shortcuts)
       self?.onOpenSettings?(.lastPage)
     }
     sidebarHost.rootView.showShortcuts = { [weak self] in self?.toggleShortcutGuide() }
@@ -335,7 +335,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarCollapseObservation = sidebar.observe(\.isCollapsed) { [weak self] _, _ in
       MainActor.assumeIsolated {
         self?.dismissCompanionNotice()
-        self?.activityPopover?.close()
+        self?.panels.close(.activity)
         self?.updateActivity()
         self?.updateSubcallObservation()
         self?.updateTimeRefresh()
@@ -394,7 +394,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     guard showsCompanion != enabled else { return }
     sidebarPreferences.showsCompanion = enabled
     sidebarState.showsCompanion = enabled
-    if !enabled { companionPopover?.close() }
+    if !enabled { panels.close(.companion) }
     syncCompanion()
     if savesSidebar { SidebarPreferences.save(showsCompanion: enabled) }
     updateSidebar()
@@ -528,12 +528,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   var pickingProfile: Bool { launchPopover != nil }
-  func closePicker() { launchPopover?.close() }
+  func closePicker() { panels.close(.launch) }
 
   func toggleShortcutGuide() {
-    activityPopover?.close()
-    if let shortcutGuide {
-      shortcutGuide.close()
+    panels.close(.activity)
+    if shortcutGuide != nil {
+      panels.close(.shortcuts)
       return
     }
     guard workspace != nil, isWindowVisible, window.attachedSheet == nil else { return }
@@ -550,12 +550,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   @objc func toggleQuotas() {
-    activityPopover?.close()
+    panels.close(.activity)
     closePicker()
-    shortcutGuide?.close()
-    companionPopover?.close()
-    if let quotaPopover {
-      quotaPopover.close()
+    panels.close(.shortcuts)
+    panels.close(.companion)
+    if quotaPopover != nil {
+      panels.close(.quota)
       return
     }
     panels.closeConflicts(with: .quota)
@@ -762,7 +762,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if workspace != nil { checkDirectoryAliases(in: snapshot) }
     updateSystemMetrics(snapshot.system)
     if let changes = changesPopover, !changes.state.matchesProject(in: snapshot) {
-      changesPopover?.close()
+      panels.close(.changes)
     }
     if selection != nil, selectedSession == nil {
       selection = nil
@@ -1380,8 +1380,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
       let snapshot = snapshotValue, let dock = sidebarState.companion, dock.window === window,
       window.attachedSheet == nil, isWindowVisible, !sidebar.isCollapsed, sidebarTarget == nil
     else { return }
-    if let companionPopover {
-      companionPopover.close()
+    if companionPopover != nil {
+      panels.close(.companion)
       return
     }
     dismissCompanionNotice()
@@ -1397,7 +1397,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func performCompanionAction(_ action: CompanionOverviewView.Action) {
-    companionPopover?.close()
+    panels.close(.companion)
     guard showsCompanion, terminal?.hasMarkedText() != true, terminal?.hasPendingInput != true
     else { return }
     switch action {
@@ -1452,8 +1452,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func toggleActivity() {
-    if let activityPopover {
-      activityPopover.close()
+    if activityPopover != nil {
+      panels.close(.activity)
       return
     }
     guard sidebarTarget == nil, isWindowVisible,
@@ -1498,11 +1498,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   @objc func toggleSidebar(_ sender: Any?) {
-    activityPopover?.close()
-    companionPopover?.close()
+    panels.close(.activity)
+    panels.close(.companion)
     dismissCompanionNotice()
     stopBridgeMotion()
-    shortcutGuide?.close()
+    panels.close(.shortcuts)
     if let target = sidebarTarget {
       sidebarTarget = !target
       return
@@ -1581,7 +1581,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func windowWillClose(_ notification: Notification) {
     findBar.dismiss(restoreFocus: false)
-    activityPopover?.close()
+    panels.close(.activity)
     dismissCompanionNotice()
     stopBridgeMotion()
     setWindowVisibility(false)
@@ -1654,7 +1654,7 @@ extension MainWindow {
 
   func openChanges(_ id: Int64) {
     guard canOpenDirectoryPanel else { return }
-    activityPopover?.close()
+    panels.close(.activity)
     guard let workspace, let container = window.contentView,
       let project = snapshotValue?.projects.first(where: { $0.id == id }),
       project.git.state != AnyoneGitNotRepository.rawValue
@@ -1712,10 +1712,10 @@ extension MainWindow {
   var canReopenLatest: Bool { snapshotValue?.hasArchivedSessions == true && !historyReopening }
 
   @objc func openHistory() {
-    activityPopover?.close()
+    panels.close(.activity)
     guard let workspace else { return }
     closePicker()
-    shortcutGuide?.close()
+    panels.close(.shortcuts)
     if let historyPopover {
       historyPopover.focusSearch()
       return
@@ -1743,7 +1743,7 @@ extension MainWindow {
       self.historyReopening = false
       switch result {
       case .success(.session(let id)):
-        self.historyPopover?.close()
+        self.panels.close(.history)
         guard self.selectionRevision == revision, self.window.isVisible,
           let project = self.snapshotValue?.sessions.first(where: { $0.id == id })?.projectID
         else { return }
