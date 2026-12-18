@@ -1,0 +1,315 @@
+import AppKit
+import CAnyoneCore
+import Dispatch
+import Foundation
+import Testing
+
+@testable import AnyOneApp
+
+extension WorkspaceIntegrationTests {
+  @Test @MainActor func subcallOfferRespectsMarkedTextSelectionAndInterveningInput() async throws {
+    _ = NSApplication.shared
+    let nativeWindow = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1080, height: 640),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: nativeWindow) {
+      controller, workspace, project, preset, cwd in
+      let (first, _) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(controller.terminal)
+      controller.selectSession(first)
+      view.updateSurface(
+        TerminalSurfaceSize(width: 780, height: 560, scale: 1), attached: true, showing: true)
+      let id = try await waitForBinding(first, view: view, workspace: workspace)
+      try await waitForTerminalModes(
+        try #require(workspace.terminalRuntime), readyText: [(id, project.name)])
+      try #require(nativeWindow.makeFirstResponder(view))
+      view.updateInputFocus()
+      try await poll { !view.hasPendingInput && view.inputFocused }
+      let send = view.sendInput
+      view.sendInput = { _ in }
+      @MainActor func enter(_ flags: NSEvent.ModifierFlags, code: UInt16 = 36) throws {
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+          let key = try key(code, "\r", modifiers: flags, type: type)
+          if type == .keyDown { view.handleKeyDown(key) { _ in } } else { view.keyUp(with: key) }
+        }
+      }
+      for flags in [NSEvent.ModifierFlags.option, .control, .shift] {
+        try enter(flags)
+        #expect(!view.acceptsAutomaticDetails)
+      }
+      try enter(.numericPad, code: 76)
+      #expect(view.acceptsAutomaticDetails)
+      try enter([])
+      #expect(view.acceptsAutomaticDetails)
+      view.sendInput = send
+      var offers: [String] = []
+      view.whenSafeToPresent { offers.append("interrupted") }
+      view.noteInteraction()
+      view.whenSafeToPresent { offers.append("typing") }
+      view.setMarkedText(
+        "zhong", selectedRange: .init(location: 5, length: 0), replacementRange: .init())
+      view.noteInteraction(submitted: true)
+      view.whenSafeToPresent { offers.append("composing") }
+      #expect(view.hasMarkedText())
+      #expect(!controller.canOpenDirectoryPanel)
+      view.unmarkText()
+      #expect(controller.canOpenDirectoryPanel)
+      view.whenSafeToPresent { offers.append("idle") }
+      try await poll { offers.contains("idle") }
+      #expect(offers == ["idle"])
+      view.selectAll(nil)
+      try await poll { !view.hasPendingInput }
+      let input = try #require(view.inputSession)
+      let (ready, text) = await onUtility {
+        (input.atLiveEdgeWithoutSelection(), try? input.selectionSnapshot().get())
+      }
+      #expect(text?.contains(project.name) == true)
+      #expect(!ready)
+      view.noteInteraction(submitted: true)
+      view.whenSafeToPresent { offers.append("selected") }
+      view.enqueueInput {}
+      try await poll { !view.hasPendingInput }
+      #expect(offers == ["idle"])
+      #expect(nativeWindow.firstResponder === view)
+    }
+  }
+
+  @Test @MainActor func terminalFindKeepsTheViewportAndConsumesItsOwnKeys() async throws {
+    _ = NSApplication.shared
+    let window = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 720, height: 440),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: window) { main, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let terminal = try #require(main.terminal)
+      main.selectSession(first)
+      window.contentView?.layoutSubtreeIfNeeded()
+      let core = try await waitForBinding(first, view: terminal, workspace: workspace)
+      let input = try #require(terminal.inputSession)
+      let runtime = try #require(workspace.terminalRuntime)
+      try await waitForTerminalModes(runtime, readyText: [(core, project.name)])
+      let logs = "\r\nERROR one\r\nError 二\r\n" + String(repeating: "line\r\n", count: 120) + "last"
+      await onUtility { input.send(.text(logs)) }
+      try await waitForTerminalModes(runtime, readyText: [(core, "last")])
+      let original = terminal.frame
+      let bar = main.findBar
+      terminal.marked = NSAttributedString(string: "拼")
+      #expect(!main.perform(.find) && bar.isHidden)
+      terminal.marked = NSAttributedString()
+      try #require(main.perform(.find))
+      window.contentView?.layoutSubtreeIfNeeded()
+      try #require(!bar.isHidden && window.firstResponder === bar.field.currentEditor())
+      #expect(terminal.frame == original && bar.bounds.width == WorkspaceToolbarLayout.quotaWidth)
+      @MainActor func findKey(_ code: UInt16, shift: Bool = false, repeated: Bool = false) throws
+        -> NSEvent
+      {
+        try key(
+          code, code == 53 ? "\u{1b}" : "\r", ignoring: "", modifiers: shift ? .shift : [],
+          repeatKey: repeated, timestamp: 0, windowNumber: window.windowNumber)
+      }
+      bar.field.stringValue = "error"
+      bar.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+      window.sendEvent(try findKey(36))
+      try await poll { bar.count.stringValue == "1/2" }
+      window.sendEvent(try findKey(36))
+      window.sendEvent(try findKey(36, repeated: true))
+      try await poll { !terminal.hasPendingInput }
+      #expect(bar.count.stringValue == "2/2")
+      window.sendEvent(try findKey(76, shift: true))
+      try await poll { bar.count.stringValue == "1/2" }
+      window.sendEvent(try findKey(53))
+      window.sendEvent(try findKey(53, repeated: true))
+      try await poll { !terminal.hasPendingInput }
+      #expect(bar.isHidden && window.firstResponder === terminal)
+      try await waitForTerminalModes(runtime, readyText: [(core, "Error 二")])
+      main.revealNotification(.init(session: second, subcall: nil))
+      _ = try await waitForBinding(second, view: terminal, workspace: workspace)
+      try await poll { !terminal.hasPendingInput }
+      #expect(main.perform(.returnFromActivity))
+      _ = try await waitForBinding(first, view: terminal, workspace: workspace)
+      try await waitForTerminalModes(runtime, readyText: [(core, "Error 二")])
+      let selection = try await Task.detached { try input.selectionSnapshot().get() }.value
+      #expect(selection == "Error")
+      #expect(main.perform(.bottom))
+      try await poll { !terminal.hasPendingInput }
+      try await waitForTerminalModes(runtime, readyText: [(core, "last")])
+      #expect(await onUtility { input.atLiveEdgeWithoutSelection() })
+      let received = await onUtility {
+        try? String(
+          contentsOf: URL(filePath: project.root).appending(path: "input-log"), encoding: .utf8)
+      }
+      let plain = received?.replacingOccurrences(of: "\u{1b}[I", with: "")
+        .replacingOccurrences(of: "\u{1b}[O", with: "")
+      #expect(plain == logs)
+      main.openFind()
+      #expect(bar.field.stringValue.isEmpty && bar.count.stringValue.isEmpty)
+      bar.field.stringValue = "中文"
+      bar.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+      try await poll { bar.count.stringValue == "0/0" }
+      await onUtility { input.send(.text("中文")) }
+      try await poll { bar.count.stringValue == "0/1" }
+      #expect(await onUtility { input.atLiveEdgeWithoutSelection() })
+      window.sendEvent(try findKey(36))
+      try await poll { bar.count.stringValue == "1/1" }
+      main.selectSession(second)
+      #expect(bar.isHidden && window.firstResponder === terminal)
+    }
+  }
+
+  @Test @MainActor func leavingFindCancelsQueuedNavigationAndKeepsEditorRepeatsOutOfPTY()
+    async throws
+  {
+    _ = NSApplication.shared
+    let window = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: window) { main, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let terminal = try #require(main.terminal)
+      main.selectSession(first)
+      window.contentView?.layoutSubtreeIfNeeded()
+      let core = try await waitForBinding(first, view: terminal, workspace: workspace)
+      let input = try #require(terminal.inputSession)
+      let runtime = try #require(workspace.terminalRuntime)
+      try await waitForTerminalModes(runtime, readyText: [(core, project.name)])
+      let lines = "\r\nneedle\r\n" + String(repeating: "line\r\n", count: 100) + "bottom"
+      await onUtility { input.send(.text(lines)) }
+      try await waitForTerminalModes(runtime, readyText: [(core, "bottom")])
+
+      @MainActor func findKey(
+        _ code: UInt16, _ text: String, _ type: NSEvent.EventType = .keyDown,
+        repeatKey: Bool = false
+      ) throws -> NSEvent {
+        try key(code, text, type: type, repeatKey: repeatKey, windowNumber: window.windowNumber)
+      }
+      let bar = main.findBar
+      main.openFind()
+      bar.field.stringValue = "needle"
+      let gate = DispatchSemaphore(value: 0)
+      terminal.enqueueInput { _ = gate.wait(timeout: .now() + 3) }
+      window.sendEvent(try findKey(36, "\r"))
+      window.sendEvent(try findKey(36, "\r", .keyUp))
+      window.sendEvent(try findKey(53, "\u{1b}"))
+      gate.signal()
+      try await poll { !terminal.hasPendingInput }
+      #expect(bar.isHidden)
+      #expect(await onUtility { input.atLiveEdgeWithoutSelection() })
+
+      main.openFind()
+      let editor = try #require(bar.field.currentEditor() as? NSTextView)
+      editor.setMarkedText(
+        "拼", selectedRange: NSRange(location: 1, length: 0),
+        replacementRange: NSRange(location: NSNotFound, length: 0))
+      try #require(bar.composing)
+      #expect(!main.canOpenDirectoryPanel)
+      #expect(main.pathMenu()?.item(withTitle: "在此目录新建会话…")?.isEnabled == false)
+      main.openChanges(project.id)
+      #expect(bar.composing)
+      main.jumpToActivity()
+      #expect(main.selection == first)
+      window.sendEvent(try findKey(36, "\r"))
+      if editor.hasMarkedText() { editor.unmarkText() }
+      main.selectSession(second)
+      _ = try await waitForBinding(second, view: terminal, workspace: workspace)
+      try #require(window.firstResponder === terminal)
+      var received: [TerminalInputEvent] = []
+      terminal.sendInput = { received.append($0) }
+      window.sendEvent(try findKey(36, "\r", repeatKey: true))
+      window.sendEvent(try findKey(36, "\r", .keyUp))
+      #expect(received.isEmpty)
+      window.sendEvent(try findKey(36, "\r"))
+      window.sendEvent(try findKey(36, "\r", .keyUp))
+      #expect(received.count == 2)
+    }
+  }
+
+  @Test @MainActor func switchingQueuesKeyReleaseAndFocusForTheCorrectSessions() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(window.terminal)
+      let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
+      window.selectSession(first)
+      view.updateSurface(size, attached: true, showing: true)
+      let oldID = try await waitForBinding(first, view: view, workspace: workspace)
+      let newID = try #require(workspace.snapshot?.sessions.first { $0.id == second }?.coreID)
+      let runtime = try #require(workspace.terminalRuntime)
+      let readyText = [(oldID, project.name), (newID, cwd.lastPathComponent)]
+      try await waitForTerminalModes(runtime, readyText: readyText)
+      view.setInputFocused(true)
+      try await poll { !view.hasPendingInput }
+      let key = try key(0, "a", timestamp: 0)
+      view.handleKeyDown(key) { _ in }
+      #expect(!view.hasPendingInput)
+
+      window.selectSession(second)
+      #expect(view.hasPendingInput)
+      _ = try await waitForBinding(second, view: view, workspace: workspace)
+      try await poll { !view.hasPendingInput }
+
+      let outgoing = URL(filePath: project.root).appending(path: "input-log")
+      let incoming = cwd.appending(path: "input-log")
+      let received = await onUtility {
+        var old = ""
+        var new = ""
+        _ = pollOnWorker {
+          old = (try? String(contentsOf: outgoing, encoding: .utf8)) ?? ""
+          new = (try? String(contentsOf: incoming, encoding: .utf8)) ?? ""
+          return old.contains("\u{1b}[O") && new.contains("\u{1b}[I")
+        }
+        return (old, new)
+      }
+      #expect(received.0 == "\u{1b}[I\u{1b}[97u\u{1b}[97;1:3u\u{1b}[O")
+      #expect(received.1 == "\u{1b}[I")
+    }
+  }
+
+  @Test @MainActor func pointerEventsWaitForTheNewSessionsQueuedFocus() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(window.terminal)
+      view.removeFromSuperview()
+      let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
+      window.selectSession(first)
+      view.updateSurface(size, attached: true, showing: true)
+      let oldID = try await waitForBinding(first, view: view, workspace: workspace)
+      let newID = try #require(workspace.snapshot?.sessions.first { $0.id == second }?.coreID)
+      try await waitForTerminalModes(
+        try #require(workspace.terminalRuntime),
+        readyText: [(oldID, project.name), (newID, cwd.lastPathComponent)])
+      view.setInputFocused(true)
+      try await poll { !view.hasPendingInput }
+
+      let gate = DispatchSemaphore(value: 0)
+      view.enqueueInput { _ = gate.wait(timeout: .now() + 10) }
+      defer { gate.signal() }
+      window.selectSession(second)
+      _ = try await waitForBinding(second, view: view, workspace: workspace)
+      #expect(view.hasPendingInput)
+      view.sendWheel(TerminalWheel(lines: 1, x: 8, y: 16, modifiers: 0))
+      view.sendMouse(
+        AnyoneMouseEvent(
+          action: UInt32(ANYONE_MOUSE_MOTION), button: UInt32(ANYONE_MOUSE_NONE), x_px: 20,
+          y_px: 20, modifiers: 0, click_count: 0))
+      gate.signal()
+      try await poll { !view.hasPendingInput }
+
+      let inputLog = cwd.appending(path: "input-log")
+      let received = await onUtility {
+        var text = ""
+        _ = pollOnWorker {
+          text = (try? String(contentsOf: inputLog, encoding: .utf8)) ?? ""
+          return text.contains("\u{1b}[I") && text.contains("\u{1b}[<64;")
+            && text.contains("\u{1b}[<35;")
+        }
+        return text
+      }
+      #expect(received.hasPrefix("\u{1b}[I\u{1b}[<64;"))
+      #expect(received.contains("M\u{1b}[<35;"))
+    }
+  }
+}

@@ -1,8 +1,8 @@
 use anyoned::{
-    protocol::*,
+    protocol::{self, *},
     server::{Config, Server, Stop},
 };
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::unix::{net::UnixStream, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
@@ -11,30 +11,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-pub const SIZE: Size = Size {
-    cols: 80,
-    rows: 24,
-    cell_w: 8,
-    cell_h: 16,
-};
-const TIMEOUT: Duration = Duration::from_secs(10);
-
-pub fn uuid(n: u32) -> Uuid {
-    Uuid::new(
-        format!("f00dbabe-0000-4000-8000-{n:012x}")
-            .into_bytes()
-            .try_into()
-            .unwrap(),
-    )
-    .unwrap()
-}
-
-pub fn temp() -> TempDir {
-    tempfile::Builder::new()
-        .prefix("ad.")
-        .tempdir_in("/tmp")
-        .unwrap()
-}
+#[path = "../support/client.rs"]
+mod client;
+#[path = "../support/poll.rs"]
+mod poll;
+use client::TIMEOUT;
+pub use client::{SIZE, temp, uuid};
 
 pub fn socket(home: &Path) -> PathBuf {
     Config::new(home).socket_path().unwrap()
@@ -42,11 +24,10 @@ pub fn socket(home: &Path) -> PathBuf {
 
 #[track_caller]
 pub fn eventually(mut done: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !done() {
-        assert!(start.elapsed() < TIMEOUT, "condition did not become true");
-        thread::sleep(Duration::from_millis(5));
-    }
+    poll::until(Instant::now() + TIMEOUT, Duration::from_millis(5), || {
+        done().then_some(())
+    })
+    .expect("condition did not become true");
 }
 
 #[track_caller]
@@ -191,30 +172,15 @@ impl Client {
     }
 
     pub fn send(&mut self, request: Request) {
-        self.0.write_all(&request.encode().unwrap()).unwrap();
+        client::send(&mut self.0, request);
     }
 
     pub fn recv(&mut self) -> Message {
-        let mut prefix = [0; 4];
-        self.0.read_exact(&mut prefix).unwrap();
-        let mut frame = vec![0; 4 + frame_len(prefix).unwrap()];
-        frame[..4].copy_from_slice(&prefix);
-        self.0.read_exact(&mut frame[4..]).unwrap();
-        Message::decode(&frame).unwrap()
+        client::recv(&mut self.0)
     }
 
-    pub fn until(&mut self, mut predicate: impl FnMut(&Message) -> bool) -> Message {
-        let start = Instant::now();
-        loop {
-            let message = self.recv();
-            if predicate(&message) {
-                return message;
-            }
-            assert!(
-                start.elapsed() < TIMEOUT,
-                "expected event did not arrive; last: {message:?}"
-            );
-        }
+    pub fn until(&mut self, predicate: impl FnMut(&Message) -> bool) -> Message {
+        client::until(&mut self.0, predicate)
     }
 
     pub fn hello(&mut self, protocol: u32, version: &str) -> u32 {

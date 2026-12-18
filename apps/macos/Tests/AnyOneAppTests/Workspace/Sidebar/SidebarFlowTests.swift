@@ -23,24 +23,25 @@ struct SidebarFlowTests {
     #expect(!state.showsFlow(reduceMotion: false))
   }
 
-  @Test(arguments: [true, false])
-  func bridgeTargetsStayBetweenTheCompanionAndActivityButtons(compact: Bool) {
+  @Test(arguments: [true, false], [(240.0, 9), (300, 12), (420, 16)])
+  func bridgeTargetsStayBetweenTheCompanionAndActivityButtons(
+    compact: Bool, dimensions: (CGFloat, Int)
+  ) {
     let stage = WorkspaceSidebar.Stage(compact: compact)
-    for (width, capacity) in [(240.0, 9), (300, 12), (420, 16)] {
-      let arch = SidebarArch(width: width, height: stage.height)
-      #expect(arch.capacity == capacity)
-      #expect(arch.point(at: 0).y - arch.point(at: 0.5).y == 24)
-      #expect(arch.point(at: 0).y == arch.point(at: 1).y)
-      for count in 1...capacity {
-        var edge: CGFloat = 0
-        for index in 0..<count {
-          let target = arch.target(index: index, count: count)
-          #expect(target.width >= 22 && target.height >= 22)
-          #expect(target.minX >= edge - 0.001 && target.maxX <= width)
-          #expect(target.minY >= stage.badgeInset + stage.badgeSize + 2)
-          #expect(target.maxY <= stage.height)
-          edge = target.maxX
-        }
+    let (width, capacity) = dimensions
+    let arch = SidebarArch(width: width, height: stage.height)
+    #expect(arch.capacity == capacity)
+    #expect(arch.point(at: 0).y - arch.point(at: 0.5).y == 24)
+    #expect(arch.point(at: 0).y == arch.point(at: 1).y)
+    for count in 1...capacity {
+      var edge: CGFloat = 0
+      for index in 0..<count {
+        let target = arch.target(index: index, count: count)
+        #expect(target.width >= 22 && target.height >= 22)
+        #expect(target.minX >= edge - 0.001 && target.maxX <= width)
+        #expect(target.minY >= stage.badgeInset + stage.badgeSize + 2)
+        #expect(target.maxY <= stage.height)
+        edge = target.maxX
       }
     }
   }
@@ -111,15 +112,17 @@ struct SidebarFlowTests {
     state.revealSelection()
     #expect(state.revealRequest == 2)
     #expect(state.focusRequest == 0)
-    for value in [
-      AnyoneStarting, AnyoneReady, AnyoneDormant, AnyoneError, AnyoneExited, AnyoneClosing,
-    ] {
-      #expect(SidebarTrack.State(.init(value.rawValue)) == .idle)
-    }
-    for value in [AnyoneWaitingPermission, AnyoneWaitingQuestion, AnyoneWaitingAuth] {
-      #expect(SidebarTrack.State(.init(value.rawValue)) == .waiting)
-    }
-    #expect(SidebarTrack.State(.init(AnyoneRunning.rawValue)) == .running)
+  }
+
+  @Test(arguments: [
+    (AnyoneStarting.rawValue, SidebarTrack.State.idle), (AnyoneReady.rawValue, .idle),
+    (AnyoneDormant.rawValue, .idle), (AnyoneError.rawValue, .idle),
+    (AnyoneExited.rawValue, .idle), (AnyoneClosing.rawValue, .idle),
+    (AnyoneWaitingPermission.rawValue, .waiting), (AnyoneWaitingQuestion.rawValue, .waiting),
+    (AnyoneWaitingAuth.rawValue, .waiting), (AnyoneRunning.rawValue, .running),
+  ])
+  func flowStateTracksLifecycle(value: UInt32, expected: SidebarTrack.State) {
+    #expect(SidebarTrack.State(.init(value)) == expected)
   }
 
   @Test func eachListRoutesItsOwnVisibleActivityAndHonorsReducedMotion() async throws {
@@ -156,12 +159,11 @@ struct SidebarFlowTests {
     let root = NSHostingView(rootView: content(reduced: false, visible: true))
     window.contentView = root
     func waitForTrackCount(_ expected: Int) async throws {
-      let deadline = ContinuousClock.now + .seconds(3)
-      while true {
-        root.layoutSubtreeIfNeeded()
-        if hosts(root).count == expected || ContinuousClock.now >= deadline { return }
-        try await Task.sleep(for: .milliseconds(15))
-      }
+      try await poll(
+        until: {
+          root.layoutSubtreeIfNeeded()
+          return hosts(root).count == expected
+        }, timeout: .seconds(3), interval: .milliseconds(15))
     }
     try await waitForTrackCount(2)
     let active = hosts(root)

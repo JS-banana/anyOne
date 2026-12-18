@@ -1,5 +1,5 @@
 use super::{reconciliation::insert_missing, *};
-use crate::{agents::LaunchError, io::test_support::RealDaemon};
+use crate::{agents::LaunchError, test_support::RealDaemon};
 
 fn dormant_record(
     f: &Fixture,
@@ -9,7 +9,7 @@ fn dormant_record(
     vendor: Option<(&str, &Path)>,
 ) -> Uuid {
     let (mut store, _) = store::Store::open_at(&f.home).unwrap();
-    let uuid = io::new_uuid().unwrap();
+    let uuid = crate::test_support::uuid();
     let project = store
         .insert_project(&store::ProjectFields {
             key: model::uuid_text(&uuid).into(),
@@ -120,7 +120,7 @@ fn recovery_without_fingerprint_waits_for_the_session_marker() {
         )
         .unwrap();
     drop(store);
-    let mut old = crate::io::test_support::session_marker_child(model::uuid_text(&uuid));
+    let mut old = crate::test_support::session_marker_child(model::uuid_text(&uuid));
     eventually(|| {
         matches!(
             crate::observe::session_process(uuid.as_bytes()),

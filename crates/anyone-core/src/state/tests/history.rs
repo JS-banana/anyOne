@@ -5,20 +5,11 @@ use crate::state::commands::insert_session;
 const VENDOR: &str = "01234567-89ab-4cde-8abc-0123456789ab";
 
 fn add_project(store: &mut store::Store, root: &Path, name: &str) -> i64 {
-    store
-        .insert_project(&store::ProjectFields {
-            key: name.into(),
-            name: name.into(),
-            root_path: root.to_str().unwrap().into(),
-            git_common_dir: None,
-            sort_order: 0,
-            created_at: 1,
-        })
-        .unwrap()
+    crate::test_support::project(store, root, name, name)
 }
 
-fn exited(store: &mut store::Store, project: i64, cwd: &Path, profile: i64) -> Uuid {
-    let uuid = io::new_uuid().unwrap();
+pub(super) fn exited(store: &mut store::Store, project: i64, cwd: &Path, profile: i64) -> Uuid {
+    let uuid = crate::test_support::uuid();
     let id = model::uuid_text(&uuid);
     let status = store::SessionStatus {
         state: "Exited",
@@ -207,7 +198,7 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
     );
     let request = client
         .workspace
-        .reopen_session(Some(io::new_uuid().unwrap()))
+        .reopen_session(Some(crate::test_support::uuid()))
         .unwrap();
     assert!(matches!(client.result(request), Err(Error::NotFound)));
     drop(client);
@@ -284,7 +275,7 @@ fn close_dormant_after_startup_archives_immediately_with_no_daemon_or_an_empty_r
         f.warm();
         let (mut store, _) = store::Store::open_at(&f.home).unwrap();
         let project = add_project(&mut store, &f.project, "closed");
-        let uuid = io::new_uuid().unwrap();
+        let uuid = crate::test_support::uuid();
         insert_session(
             &mut store,
             uuid,
@@ -371,7 +362,7 @@ impl Drop for OldProcess {
 }
 #[test]
 fn a_verified_session_marker_blocks_archive_and_dormant_recovery_without_a_pty() {
-    use crate::io::test_support::session_marker_child;
+    use crate::test_support::session_marker_child;
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
     f.warm();
@@ -425,13 +416,13 @@ fn a_verified_session_marker_blocks_archive_and_dormant_recovery_without_a_pty()
 
 #[test]
 fn reopening_a_failed_launch_preserves_the_session_marker_check() {
-    use crate::{io::test_support::session_marker_child, observe::SessionProcess};
+    use crate::{observe::SessionProcess, test_support::session_marker_child};
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
     f.warm();
     let mut store = store::Store::open_at(&f.home).unwrap().0;
     let project = add_project(&mut store, &f.project, "uncertain");
-    let uuid = io::new_uuid().unwrap();
+    let uuid = crate::test_support::uuid();
     let id = model::uuid_text(&uuid);
     insert_session(
         &mut store,
@@ -491,7 +482,7 @@ fn reopening_checks_an_adopted_fingerprint_before_an_unavailable_cwd() {
     f.warm();
     let mut store = store::Store::open_at(&f.home).unwrap().0;
     let project = add_project(&mut store, &f.project, "adopted");
-    let uuid = io::new_uuid().unwrap();
+    let uuid = crate::test_support::uuid();
     let pid = std::process::id();
     let started = crate::observe::start_time(pid as i32).unwrap().unwrap();
     insert_session(

@@ -14,12 +14,9 @@ struct WorkspaceTitleBarTests {
   private func session(_ kind: String = "claude", cwd: String = "/project")
     -> WorkspaceSnapshot.Session
   {
-    .init(
-      id: UUID(), projectID: 1, cwd: cwd, agentKind: kind, profileID: nil,
-      model: "claude-opus-default", effort: "high", optionAsAlt: AnyoneAltBoth.rawValue,
-      title: nil, lifecycle: AnyoneReady.rawValue, unread: false, coreID: nil,
-      exitCode: nil, exitSignal: nil, lastError: nil, visible: false, displaced: false,
-      createdAt: now, lastActiveAt: now)
+    .make(
+      cwd: cwd, agentKind: kind, model: "claude-opus-default", effort: "high",
+      optionAsAlt: AnyoneAltBoth.rawValue, now: now)
   }
 
   private func quota(
@@ -217,9 +214,8 @@ struct WorkspaceTitleBarTests {
     #expect(first.folder == "client/Studio" && second.folder == "archive/Studio")
     #expect(first.branch == nil && second.branch == nil)
     let sidebar = WorkspaceSidebarContent(
-      snapshot: .init(
-        projects: [project], profiles: [], sessions: [client, archive], runningCount: 0,
-        preventSleep: false, focused: client.id, appActive: true, environmentRefresh: nil))
+      snapshot: .make(
+        projects: [project], sessions: [client, archive], focused: client.id, appActive: true))
     #expect(sidebar.groups.first?.sessions.map(\.directoryLabel) == [first.folder, second.folder])
     #expect(populated.outputSpeed == "94.4 t/s")
     #expect(first.outputSpeed == nil && second.outputSpeed == nil)
@@ -330,13 +326,16 @@ struct WorkspaceTitleBarTests {
     #expect(QuotaPreferences.decode(Data("bad".utf8)) == .init())
   }
 
-  @Test func quotaColorsUseRawPercentAndAccessibilityDescribesRemaining() {
-    for (value, severity): (Double, Content.Quota.Severity) in [
-      (69.999, .normal), (70, .amber), (89.999, .amber), (90, .red), (100, .red),
-    ] {
-      #expect(
-        Content.Quota(window: .fiveHours, quota: quota("5h", value), now: now).severity == severity)
-    }
+  @Test(arguments: [
+    (69.999, Content.Quota.Severity.normal), (70, .amber), (89.999, .amber), (90, .red),
+    (100, .red),
+  ])
+  private func quotaColorsUseRawPercent(value: Double, severity: Content.Quota.Severity) {
+    #expect(
+      Content.Quota(window: .fiveHours, quota: quota("5h", value), now: now).severity == severity)
+  }
+
+  @Test func quotaAccessibilityDescribesRemaining() {
     let limit = Content.Quota(
       window: .fiveHours, quota: quota("5h", 0, remaining: 4 * 3600 + 53 * 60), now: now)
     #expect(limit.accessibilityLabel == "5 小时剩余 100%")
@@ -357,7 +356,7 @@ struct WorkspaceTitleBarTests {
   @Test func subscriptionMenuRemainsAvailableWithoutAVisibleQuotaAndWithNoSelection() throws {
     _ = NSApplication.shared
     let frame = NSRect(x: 0, y: 0, width: 720, height: 440)
-    let window = VisibleWindow(
+    let window = VisibleWorkspaceWindow(
       contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
     let main = MainWindow(size: frame.size, instance: .isolated(12345), nativeWindow: window)
     defer { main.window.close() }
@@ -368,10 +367,9 @@ struct WorkspaceTitleBarTests {
     #expect(main.titleContent.pools.isEmpty)
     #expect(main.validateMenuItem(item))
     let pi = session("pi")
-    let snapshot = WorkspaceSnapshot(
-      projects: [project], profiles: [], sessions: [pi], runningCount: 0,
-      preventSleep: false, focused: pi.id, appActive: false, environmentRefresh: nil,
-      quotas: [quota("5h", 15, agent: "codex")])
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [project], sessions: [pi], focused: pi.id, quotas: [quota("5h", 15, agent: "codex")]
+    )
     main.showSnapshot(snapshot, selected: pi.id, collapsed: [], now: now, preview: nil)
     #expect(main.titleContent.pools.isEmpty)
     #expect(main.validateMenuItem(item))
@@ -390,18 +388,18 @@ struct WorkspaceTitleBarTests {
     let external = Content(project: project, session: session("shell", cwd: "/project-wt/fix"))
     #expect(external.directory?.label == "project-wt/fix")
     #expect(external.branch == nil && !external.path.contains("main"))
-    for cwd in ["", "relative", "/project/\0bad"] {
-      let invalid = Content(project: project, session: session(cwd: cwd))
-      #expect(invalid.directory == nil && invalid.branch == nil)
-    }
+  }
+
+  @Test(arguments: ["", "relative", "/project/\0bad"])
+  func invalidDirectoryHidesThePathAndBranch(cwd: String) {
+    let invalid = Content(project: project, session: session(cwd: cwd))
+    #expect(invalid.directory == nil && invalid.branch == nil)
   }
 
   @Test func aDelayedAliasCheckCannotRelabelAReopenedSession() {
     let source = session(cwd: "/alias")
     func snapshot(_ sessions: [WorkspaceSnapshot.Session]) -> WorkspaceSnapshot {
-      WorkspaceSnapshot(
-        projects: [project], profiles: [], sessions: sessions, runningCount: 0,
-        preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil)
+      WorkspaceSnapshot.make(projects: [project], sessions: sessions)
     }
     var checks = WorkspaceDirectoryChecks()
     let first = checks.update(snapshot([source]))
@@ -455,9 +453,8 @@ struct WorkspaceTitleBarTests {
     let first = session("shell", cwd: "/other/a/app")
     let second = session("shell", cwd: "/other/b/app")
     let third = session("shell", cwd: "/project/one\nline")
-    let snapshot = WorkspaceSnapshot(
-      projects: [project], profiles: [], sessions: [first, second, third, session("shell")],
-      runningCount: 0, preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil)
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [project], sessions: [first, second, third, session("shell")])
     let group = try #require(WorkspaceSidebarContent(snapshot: snapshot).groups.first)
     #expect(group.git.branch == "main" && group.git.changedFiles == 12)
     #expect(group.sessions.map(\.title) == Array(repeating: "终端", count: 4))
@@ -479,9 +476,7 @@ struct WorkspaceTitleBarTests {
     var plain = project
     plain.git.state = AnyoneGitNotRepository.rawValue
     main.updateWorkspace(
-      WorkspaceSnapshot(
-        projects: [plain], profiles: [], sessions: snapshot.sessions, runningCount: 0,
-        preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil))
+      WorkspaceSnapshot.make(projects: [plain], sessions: snapshot.sessions))
     #expect(main.pathMenu()?.item(withTitle: "查看项目根目录改动") == nil)
   }
 
@@ -492,9 +487,7 @@ struct WorkspaceTitleBarTests {
     #expect(main.titleContent.directory?.path == nil)
     let source = session("shell")
     let other = WorkspaceSnapshot.Project(id: 1, name: "one-rust", root: "/checkout")
-    let content = WorkspaceSnapshot(
-      projects: [other], profiles: [], sessions: [source],
-      runningCount: 0, preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil)
+    let content = WorkspaceSnapshot.make(projects: [other], sessions: [source])
     main.updateWorkspace(content)
     #expect(main.titleContent.directory?.path == "/checkout")
     main.selectSession(source.id)
@@ -512,20 +505,15 @@ struct WorkspaceTitleBarTests {
   @Test func companionBubbleOpensTheCurrentTargetAndWithdrawsOnInputAndHide() async throws {
     _ = NSApplication.shared
     let frame = NSRect(x: 0, y: 0, width: 720, height: 440)
-    let native = VisibleWindow(
+    let native = VisibleWorkspaceWindow(
       contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
     let main = MainWindow(
       size: frame.size, instance: .isolated(124), nativeWindow: native)
     defer { native.close() }
-    let target = WorkspaceSnapshot.Session(
-      id: UUID(), projectID: 1, cwd: "/private/directory", agentKind: "claude", profileID: nil,
-      model: nil, effort: nil, optionAsAlt: 0, title: "private prompt",
-      lifecycle: AnyoneWaitingPermission.rawValue,
-      unread: true, coreID: 71, exitCode: nil, exitSignal: nil, lastError: nil, visible: false,
-      displaced: false, createdAt: now, lastActiveAt: now)
-    var snapshot = WorkspaceSnapshot(
-      projects: [project], profiles: [], sessions: [target],
-      runningCount: 0, preventSleep: false, focused: nil, appActive: true, environmentRefresh: nil)
+    let target = WorkspaceSnapshot.Session.make(
+      cwd: "/private/directory", title: "private prompt",
+      lifecycle: AnyoneWaitingPermission.rawValue, unread: true, coreID: 71, now: now)
+    var snapshot = WorkspaceSnapshot.make(projects: [project], sessions: [target], appActive: true)
     main.showSnapshot(snapshot, selected: nil, collapsed: [1], now: now, preview: nil)
     main.setCompanionMotion(false)
     try #require(main.snapshotPNG() != nil)
@@ -536,10 +524,8 @@ struct WorkspaceTitleBarTests {
     snapshot.companionEvent = .waiting(target.id)
     try #require(main.hasVisibleCompanion && native.isKeyWindow)
     main.updateWorkspace(snapshot)
-    let deadline = ContinuousClock.now + .seconds(10)
-    while bar.rootView.notice == nil && ContinuousClock.now < deadline {
-      try await Task.sleep(for: .milliseconds(10))
-    }
+    try await poll(
+      until: { bar.rootView.notice != nil }, timeout: .seconds(10), interval: .milliseconds(10))
     try #require(bar.rootView.notice?.message == "Claude 等你确认权限")
     #expect(main.selection == nil)
     bar.rootView.openNotice()
@@ -559,13 +545,11 @@ struct WorkspaceTitleBarTests {
   @Test func recapWaitsForTheWorkspaceToBecomeKeyAndDoesNotRepeat() async throws {
     _ = NSApplication.shared
     let frame = NSRect(x: 0, y: 0, width: 800, height: 480)
-    let native = VisibleWindow(
+    let native = VisibleWorkspaceWindow(
       contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
     let main = MainWindow(size: frame.size, instance: .isolated(311), nativeWindow: native)
     defer { native.close() }
-    var source = WorkspaceSnapshot(
-      projects: [project], profiles: [], sessions: [], runningCount: 0,
-      preventSleep: false, focused: nil, appActive: true, environmentRefresh: nil)
+    var source = WorkspaceSnapshot.make(projects: [project], appActive: true)
     main.showSnapshot(source, selected: nil, collapsed: [], now: now, preview: nil)
     try #require(main.snapshotPNG() != nil)
     let bar = try #require(
@@ -580,10 +564,8 @@ struct WorkspaceTitleBarTests {
     #expect(bar.rootView.notice == nil)
     native.key = true
     main.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
-    let deadline = ContinuousClock.now + .seconds(10)
-    while bar.rootView.notice == nil && ContinuousClock.now < deadline {
-      try await Task.sleep(for: .milliseconds(10))
-    }
+    try await poll(
+      until: { bar.rootView.notice != nil }, timeout: .seconds(10), interval: .milliseconds(10))
     try #require(bar.rootView.notice?.message == "昨日完成 8 轮")
     main.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
     main.updateWorkspace(source)
@@ -597,9 +579,8 @@ struct WorkspaceTitleBarTests {
     let main = MainWindow(size: NSSize(width: 720, height: 440))
     defer { main.window.close() }
     let selected = populatedSession
-    var snapshot = WorkspaceSnapshot(
-      projects: [project], profiles: [], sessions: [selected], runningCount: 0,
-      preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil,
+    var snapshot = WorkspaceSnapshot.make(
+      projects: [project], sessions: [selected], focused: selected.id,
       quotas: [quota("5h", 0), quota("7d", 21)])
     snapshot.system = system
     main.showSnapshot(snapshot, selected: selected.id, collapsed: [], now: now, preview: nil)
@@ -643,37 +624,37 @@ struct WorkspaceTitleBarTests {
     #expect(view.subviews.allSatisfy { $0.isHidden })
   }
 
-  @Test func toolbarReservesTheMarkerProjectAndHistoryBeforeAddingMetrics() {
-    for width in [720.0, 900, 1080, 1440] {
-      for marked in [false, true] {
-        for metrics in [false, true] {
-          let slots = WorkspaceToolbarLayout(
-            width: width, marked: marked, quotas: true, metrics: metrics)
-          #expect(slots.leading == (marked ? 232 : 116))
-          #expect(slots.pathWidth >= 76)
-          let half = WorkspaceToolbarLayout.quotaWidth / 2
-          #expect(slots.quotaX - half >= slots.leading + slots.pathWidth + 11)
-          #expect(slots.quotaX + half + WorkspaceToolbarLayout.trailing(slots.detail) <= width)
-          if !metrics { #expect(slots.detail == .minimal) }
-        }
-      }
-    }
+  @Test(
+    arguments: [720.0, 900, 1080, 1440],
+    [(false, false), (false, true), (true, false), (true, true)])
+  func toolbarReservesTheMarkerProjectAndHistoryBeforeAddingMetrics(
+    width: CGFloat, options: (Bool, Bool)
+  ) {
+    let (marked, metrics) = options
+    let slots = WorkspaceToolbarLayout(
+      width: width, marked: marked, quotas: true, metrics: metrics)
+    #expect(slots.leading == (marked ? 232 : 116))
+    #expect(slots.pathWidth >= 76)
+    let half = WorkspaceToolbarLayout.quotaWidth / 2
+    #expect(slots.quotaX - half >= slots.leading + slots.pathWidth + 11)
+    #expect(slots.quotaX + half + WorkspaceToolbarLayout.trailing(slots.detail) <= width)
+    if !metrics { #expect(slots.detail == .minimal) }
   }
 
-  @Test func activityEntryReservesRoomForProjectQuotasAndInstanceMarker() {
-    for width in [720.0, 800, 900, 1080, 1440] {
-      for marked in [false, true] {
-        for metrics in [false, true] {
-          let slots = WorkspaceToolbarLayout(
-            width: width, marked: marked, quotas: true, metrics: metrics, activity: true)
-          #expect(slots.activityWidth == (marked && width == 720 ? 36 : 92))
-          #expect(slots.leading == (marked ? 232 : 116) + slots.activityWidth)
-          #expect(slots.pathWidth >= 76)
-          let right = slots.quotaX + WorkspaceToolbarLayout.quotaWidth / 2
-          #expect(right + WorkspaceToolbarLayout.trailing(slots.detail) <= width)
-        }
-      }
-    }
+  @Test(
+    arguments: [720.0, 800, 900, 1080, 1440],
+    [(false, false), (false, true), (true, false), (true, true)])
+  func activityEntryReservesRoomForProjectQuotasAndInstanceMarker(
+    width: CGFloat, options: (Bool, Bool)
+  ) {
+    let (marked, metrics) = options
+    let slots = WorkspaceToolbarLayout(
+      width: width, marked: marked, quotas: true, metrics: metrics, activity: true)
+    #expect(slots.activityWidth == (marked && width == 720 ? 36 : 92))
+    #expect(slots.leading == (marked ? 232 : 116) + slots.activityWidth)
+    #expect(slots.pathWidth >= 76)
+    let right = slots.quotaX + WorkspaceToolbarLayout.quotaWidth / 2
+    #expect(right + WorkspaceToolbarLayout.trailing(slots.detail) <= width)
   }
 
   @Test func togglingMetricsAndResizingAVisibleTitleDoesNotChangeTheQuotas() throws {
@@ -681,9 +662,8 @@ struct WorkspaceTitleBarTests {
     let main = MainWindow(size: NSSize(width: 1080, height: 440), instance: .isolated(12345))
     defer { main.window.close() }
     let selected = populatedSession
-    let snapshot = WorkspaceSnapshot(
-      projects: [project], profiles: [], sessions: [selected], runningCount: 0,
-      preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil,
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [project], sessions: [selected], focused: selected.id,
       quotas: [quota("5h", 2), quota("7d", 21)], system: system)
     main.showSnapshot(snapshot, selected: selected.id, collapsed: [], now: now, preview: nil)
     #expect(!main.showsSystemMetrics)
@@ -707,9 +687,8 @@ struct WorkspaceTitleBarTests {
   @Test func systemOnlySnapshotUpdatesOnlyTheSystemView() async {
     _ = NSApplication.shared
     let selected = populatedSession
-    let snapshot = WorkspaceSnapshot(
-      projects: [project], profiles: [], sessions: [selected], runningCount: 0,
-      preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil)
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [project], sessions: [selected], focused: selected.id)
     let window = MainWindow(size: NSSize(width: 1440, height: 900))
     window.showSnapshot(snapshot, selected: selected.id, collapsed: [], now: now, preview: nil)
 
@@ -761,11 +740,36 @@ struct WorkspaceTitleBarTests {
     }
   }
 
+  @Test(arguments: [
+    (Content.QuotaWindow.fiveHours, 0.0, nil as TimeInterval?, 17_999.0, 18_000.0 as TimeInterval?),
+    (.fiveHours, 100, nil, 18_000, nil),
+    (.sevenDays, 100, nil, 604_799, 604_800),
+    (.sevenDays, 50, nil, 604_800, nil),
+    (.fiveHours, 50, 30, 29, 30),
+    (.fiveHours, 50, 30, 30, nil),
+    (.fiveHours, 50, 30, 31, nil),
+    (.fiveHours, 50, 20_000, 19_000, 20_000),
+    (.sevenDays, -0.01, 30, 1, nil),
+    (.sevenDays, 100.01, 30, 1, nil),
+    (.sevenDays, Double.nan, 30, 1, nil),
+  ])
+  private func quotaValidity(
+    window: Content.QuotaWindow, used: Double, reset: TimeInterval?, elapsed: TimeInterval,
+    expiry: TimeInterval?
+  ) {
+    let observation = quota(window.rawValue, used, remaining: reset)
+    let limit = Content.Quota(
+      window: window, quota: observation, now: now.addingTimeInterval(elapsed))
+    #expect(limit.percent == (expiry == nil ? nil : used))
+    #expect(limit.expiresAt == expiry.map { now.addingTimeInterval($0) })
+    #expect(limit.resetsAt == (expiry == nil ? nil : observation.resetsAt))
+  }
+
   @Test(arguments: [900.0, 720.0])
   func quotaExpiresWithoutANewSnapshot(width: Double) async throws {
     _ = NSApplication.shared
     let frame = NSRect(x: 0, y: 0, width: width, height: 440)
-    let native = VisibleWindow(
+    let native = VisibleWorkspaceWindow(
       contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
     let window = MainWindow(size: frame.size, nativeWindow: native)
     defer { window.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
@@ -781,10 +785,9 @@ struct WorkspaceTitleBarTests {
         agentKind: "claude", accountID: 7, window: "7d", usedPercent: 17,
         resetsAt: clock.addingTimeInterval(406_800), observedAt: clock),
     ]
-    let snapshot = WorkspaceSnapshot(
-      projects: [project], profiles: [], sessions: [selected], runningCount: 0,
-      preventSleep: false, focused: selected.id, appActive: false, environmentRefresh: nil,
-      quotas: limits, system: system)
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [project], sessions: [selected], focused: selected.id, quotas: limits,
+      system: system)
     window.updateWorkspace(snapshot)
     window.selectSession(selected.id)
     window.updateWindowVisibility()
@@ -808,13 +811,15 @@ struct WorkspaceTitleBarTests {
     let week = quota("7d", 51, agent: "codex")
     let content = Content(session: codex, quotas: [week], now: now)
     #expect(content.pools.first?.limits.map(\.window) == [.sevenDays])
-    for percent in [Double.nan, -.infinity, .infinity, -1, 101] {
-      let value = Content.Quota(window: .fiveHours, quota: quota("5h", percent), now: now)
-      #expect(value.percent == nil && value.expiresAt == nil)
-    }
     let expired = Content.Quota(
       window: .sevenDays, quota: week, now: now.addingTimeInterval(7 * 86400))
     #expect(expired.percent == nil && expired.resetsAt == nil && expired.expiresAt == nil)
+  }
+
+  @Test(arguments: [Double.nan, -.infinity, .infinity, -1, 101])
+  func invalidQuotaPercentIsUnavailable(percent: Double) {
+    let value = Content.Quota(window: .fiveHours, quota: quota("5h", percent), now: now)
+    #expect(value.percent == nil && value.expiresAt == nil)
   }
 
   @Test func quotaPanelSeparatesDirectoriesAndAgyPools() throws {
@@ -862,9 +867,8 @@ struct WorkspaceTitleBarTests {
     owner.usage = .init(observedModel: "gpt-6.2-sol", observedEffort: "high")
     let active = Content(session: owner, quotas: limits, now: now)
     #expect(active.model == nil && active.pools == initial.pools)
-    let source = WorkspaceSnapshot(
-      projects: [project], profiles: [], sessions: [owner], runningCount: 1,
-      preventSleep: false, focused: owner.id, appActive: true, environmentRefresh: nil)
+    let source = WorkspaceSnapshot.make(
+      projects: [project], sessions: [owner], runningCount: 1, focused: owner.id, appActive: true)
     let sidebar = WorkspaceSidebarContent(snapshot: source)
     let row = try #require(sidebar.groups.first?.sessions.first)
     #expect(row.id == owner.id && row.agent == "codex")
@@ -966,10 +970,4 @@ struct WorkspaceTitleBarTests {
     content.pools.first?.limits.first { $0.window == .fiveHours }?.remainingText
   }
 
-  private final class VisibleWindow: WorkspaceWindow {
-    override var isVisible: Bool { true }
-    var key = true
-    override var isKeyWindow: Bool { key }
-    override var occlusionState: NSWindow.OcclusionState { .visible }
-  }
 }

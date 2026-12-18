@@ -13,5 +13,8 @@ pub use version::{executable_identity, executable_version};
 #[path = "../tests/support/close_fixture.rs"]
 mod close_fixture;
 #[cfg(test)]
+#[path = "../tests/support/poll.rs"]
+mod poll;
+#[cfg(test)]
 #[path = "../tests/support/process_load.rs"]
 mod process_load;

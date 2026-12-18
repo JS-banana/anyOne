@@ -3,10 +3,9 @@ mod frames;
 mod redraw;
 mod restore;
 
-use super::{
-    runtime::Summary,
-    test_support::{Embedded, eventually, recv, send, temp},
-    *,
+use super::{runtime::Summary, *};
+use crate::test_support::{
+    Embedded, SIZE, eventually, hello, recv, request, respond, send, temp, until,
 };
 use crate::vt::{
     AnyoneFrame, AnyoneRenderCell, AnyoneRenderResult, input::KeyEvent, pointer::MouseMode,
@@ -14,18 +13,12 @@ use crate::vt::{
 use anyoned::protocol::{self, Exit, MAX_DATA};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Read,
     os::unix::net::{UnixListener, UnixStream},
     sync::mpsc::{self, Receiver},
     thread,
 };
 
-const SIZE: Size = Size {
-    cols: 80,
-    rows: 24,
-    cell_w: 8,
-    cell_h: 16,
-};
 fn test_uuid() -> Uuid {
     Uuid::new(*b"00000000-0000-4000-8000-000000000001").unwrap()
 }
@@ -59,16 +52,8 @@ fn events() -> (Box<Callback>, Receiver<Seen>) {
     (Box::new(callback), recv)
 }
 
-fn observe<T>(rx: &Receiver<Seen>, mut select: impl FnMut(Seen) -> Option<T>) -> T {
-    let until = Instant::now() + WAIT;
-    loop {
-        let seen = rx
-            .recv_timeout(until.saturating_duration_since(Instant::now()))
-            .expect("expected runtime event");
-        if let Some(value) = select(seen) {
-            return value;
-        }
-    }
+fn observe<T>(rx: &Receiver<Seen>, select: impl FnMut(Seen) -> Option<T>) -> T {
+    until(rx, WAIT, select).expect("expected runtime event")
 }
 
 fn list(rt: &Runtime, rx: &Receiver<Seen>) -> Vec<protocol::Session> {
@@ -109,18 +94,10 @@ fn file_is(path: &Path, bytes: &[u8]) {
     eventually(|| fs::read(path).is_ok_and(|data| data == bytes));
 }
 
-fn hello() -> Request {
-    Request::Hello {
-        request_id: 1,
-        protocol: protocol::VERSION,
-        client_version: "test".into(),
-    }
-}
-
 fn observer(home: &Path) -> UnixStream {
     let mut peer = UnixStream::connect(home.join("run/anyoned.sock")).unwrap();
     peer.set_read_timeout(Some(WAIT)).unwrap();
-    send(&mut peer, hello()).unwrap();
+    send(&mut peer, hello("test")).unwrap();
     assert!(matches!(
         recv(&mut peer).unwrap(),
         Message::Hello {
@@ -231,19 +208,6 @@ fn accept(listener: &UnixListener) -> UnixStream {
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     stream
-}
-
-fn request(peer: &mut UnixStream) -> Request {
-    let mut prefix = [0; 4];
-    peer.read_exact(&mut prefix).unwrap();
-    let mut frame = vec![0; 4 + protocol::frame_len(prefix).unwrap()];
-    frame[..4].copy_from_slice(&prefix);
-    peer.read_exact(&mut frame[4..]).unwrap();
-    Request::decode(&frame).unwrap()
-}
-
-fn respond(peer: &mut UnixStream, message: Message) {
-    peer.write_all(&message.encode().unwrap()).unwrap();
 }
 
 #[test]

@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn insert_missing(home: &Path, cwd: &Path, state: &str) -> Uuid {
     let (mut store, _) = store::Store::open_at(home).unwrap();
-    let uuid = io::new_uuid().unwrap();
+    let uuid = crate::test_support::uuid();
     let project = store
         .insert_project(&store::ProjectFields {
             key: format!("missing-{}", model::uuid_text(&uuid)),
@@ -157,7 +157,7 @@ fn usage(pid: i32) -> libc::rusage_info_v4 {
 
 #[test]
 fn reopening_ten_full_rings_finishes_invisibly_before_the_io_barrier() {
-    let daemon = crate::io::test_support::RealDaemon::new();
+    let daemon = crate::test_support::RealDaemon::new();
     let f = Fixture::new(daemon.home());
     seed_full_rings(&f, daemon.executable());
     let pid = std::process::id() as i32;
@@ -214,7 +214,7 @@ fn bundled_app_and_daemon_idle_after_ten_full_rings() {
 
     let executable =
         std::env::var_os("ANYONE_BENCH_APP").expect("absolute bundled executable path");
-    let daemon = crate::io::test_support::RealDaemon::new();
+    let daemon = crate::test_support::RealDaemon::new();
     let f = Fixture::new(daemon.home());
     seed_full_rings(&f, daemon.executable());
     let (mut store, _) = store::Store::open_at(&f.home).unwrap();
@@ -680,7 +680,7 @@ fn incompatible_startup_preserves_live_rows_and_does_not_replace_the_daemon() {
     peer.join().unwrap();
 }
 
-fn mock_live(uuid: Uuid, tail: u64) -> Remote {
+pub(super) fn mock_live(uuid: Uuid, tail: u64) -> Remote {
     Remote {
         uuid,
         pid: std::process::id() as i32,
@@ -692,7 +692,7 @@ fn mock_live(uuid: Uuid, tail: u64) -> Remote {
     }
 }
 
-fn attachment(conn: &mut UnixStream) -> (u32, Uuid) {
+pub(super) fn attachment(conn: &mut UnixStream) -> (u32, Uuid) {
     loop {
         match request(conn).unwrap() {
             Request::Attach {
@@ -704,7 +704,7 @@ fn attachment(conn: &mut UnixStream) -> (u32, Uuid) {
     }
 }
 
-fn attached(conn: &mut UnixStream, request_id: u32, uuid: Uuid, end: u64) {
+pub(super) fn attached(conn: &mut UnixStream, request_id: u32, uuid: Uuid, end: u64) {
     reply(
         conn,
         Wire::Attached {
@@ -1009,6 +1009,62 @@ fn the_latest_focus_during_list_gets_the_first_replay_slot() {
     assert_eq!(client.result(earlier).unwrap(), Outcome::Done);
     assert_eq!(client.result(latest).unwrap(), Outcome::Done);
     client.snapshot(|s| s.sessions.iter().all(|s| s.core_id.is_some()));
+    drop(client);
+    wire.join().unwrap();
+}
+
+#[test]
+fn a_focus_still_in_the_mailbox_preempts_the_deferred_selection() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let a = insert_missing(&f.home, &f.project, "Starting");
+    let b = insert_missing(&f.home, &f.project, "Starting");
+    let listener = bind(&f.home);
+    let (release_list, released) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let wire = thread::spawn(move || {
+        let mut conn = accepted(listener, protocol::VERSION, 2);
+        released.recv_timeout(WAIT).unwrap();
+        list(&mut conn, vec![mock_live(a, 0), mock_live(b, 0)]);
+        for expected in [b, a] {
+            let (request_id, uuid) = attachment(&mut conn);
+            assert_eq!(uuid, expected);
+            attached(&mut conn, request_id, uuid, 0);
+        }
+        while let Some(req) = request(&mut conn) {
+            assert!(matches!(req, Request::Restore { .. }));
+        }
+    });
+    // Pause the state thread at the bypass command. The first focus is now
+    // deferred; enqueue the second *after* Sessions, not behind the List barrier.
+    let gate = Mutex::new(Some(paused));
+    let mut client = Client::observing(&f.home, None, None, move |event| {
+        if matches!(event, Event::Command { .. })
+            && let Some(paused) = gate.lock().unwrap().take()
+        {
+            release_list.send(()).unwrap();
+            paused.recv_timeout(WAIT).unwrap();
+        }
+    });
+    let earlier = client.workspace.focus(a).unwrap();
+    let bypass = client.workspace.set_window_visible(false).unwrap();
+    eventually(|| {
+        client
+            .workspace
+            .mailbox
+            .inbox
+            .lock()
+            .unwrap()
+            .queue
+            .iter()
+            .any(|message| matches!(message, Message::Sessions(Ok(_))))
+    });
+    let latest = client.workspace.focus(b).unwrap();
+    resume.send(()).unwrap();
+    for id in [bypass, earlier, latest] {
+        assert_eq!(client.result(id).unwrap(), Outcome::Done);
+    }
+    client.snapshot(|s| s.focused == Some(b) && s.sessions.iter().all(|s| s.core_id.is_some()));
     drop(client);
     wire.join().unwrap();
 }

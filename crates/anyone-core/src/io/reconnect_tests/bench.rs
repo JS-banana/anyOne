@@ -6,13 +6,8 @@ use anyoned::ring::CAPACITY;
 fn bench_attach() {
     let daemon = Embedded::new();
     let home = daemon.home.path();
-    let fixture = [
-        include_bytes!("../../../tests/fixtures/claude4.pty.bin").as_slice(),
-        include_bytes!("../../../tests/fixtures/codex2.pty.bin"),
-        include_bytes!("../../../tests/fixtures/pi1.pty.bin"),
-        include_bytes!("../../../tests/fixtures/agy2.pty.bin"),
-    ]
-    .concat();
+    use crate::test_support::pty::{AGY2, CLAUDE4, CODEX2, PI1};
+    let fixture = [CLAUDE4, CODEX2, PI1, AGY2].concat();
     let copies = CAPACITY / fixture.len() + 1;
     fs::write(home.join("history"), fixture.repeat(copies)).unwrap();
     let size = Size {

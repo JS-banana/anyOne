@@ -441,7 +441,7 @@ fn wait(pid: libc::pid_t, flags: libc::c_int) -> io::Result<Option<ExitStatus>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::test_support::temp;
+    use crate::test_support::temp;
     use std::{
         fs,
         time::{Duration, Instant},

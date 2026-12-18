@@ -216,20 +216,11 @@ impl State {
 #[cfg(test)]
 #[test]
 fn binding_cancels_pending_vendor_rounds() {
-    let temp = io::test_support::temp();
+    let temp = crate::test_support::temp();
     let home = temp.path().join("home");
     let (mut store, _) = store::Store::open_at(&home).unwrap();
-    let project = store
-        .insert_project(&store::ProjectFields {
-            key: "lookup".into(),
-            name: "Lookup".into(),
-            root_path: home.to_str().unwrap().into(),
-            git_common_dir: None,
-            sort_order: 0,
-            created_at: 1,
-        })
-        .unwrap();
-    let uuid = io::new_uuid().unwrap();
+    let project = crate::test_support::project(&mut store, &home, "lookup", "Lookup");
+    let uuid = crate::test_support::uuid();
     commands::insert_session(
         &mut store,
         uuid,

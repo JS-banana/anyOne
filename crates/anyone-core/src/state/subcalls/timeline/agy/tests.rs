@@ -197,7 +197,7 @@ fn resume_pins_the_old_boundary_and_the_verified_interval() {
     };
     let mut reader = Observer::default();
     assert!(reader.insert(
-        crate::io::new_uuid().unwrap(),
+        crate::test_support::uuid(),
         Fingerprint {
             pid: -101,
             started_at: 1
@@ -291,7 +291,7 @@ fn shared_outputs_and_repeated_competing_resumes_keep_their_claims() {
         observe::processes::{Candidate, Details},
     };
     let now = Instant::now();
-    let owner = crate::io::new_uuid().unwrap();
+    let owner = crate::test_support::uuid();
     let mut observer = Observer::default();
     let add = |o: &mut Observer, claim: Uuid, inode| {
         let candidate = Candidate {
@@ -359,7 +359,7 @@ fn shared_outputs_and_repeated_competing_resumes_keep_their_claims() {
         log.watch = None;
         // Also cover conflicting repeated ID flags. The first explicit
         // ID must still count even when another follows it.
-        log.claims.push(crate::io::new_uuid().unwrap());
+        log.claims.push(crate::test_support::uuid());
         assert_eq!(observer.reject_agy_conflicts(&HashSet::new()), overlap);
         assert_eq!(observer.calls[0].snapshot(now).event_log, !overlap);
     }
@@ -377,7 +377,7 @@ fn shared_outputs_and_repeated_competing_resumes_keep_their_claims() {
     }
     observer.calls.clear();
     add(&mut observer, id(), 1);
-    add(&mut observer, crate::io::new_uuid().unwrap(), 1);
+    add(&mut observer, crate::test_support::uuid(), 1);
     observer.reject_agy_conflicts(&HashSet::new());
     assert!(
         observer
@@ -398,7 +398,7 @@ fn shared_outputs_and_repeated_competing_resumes_keep_their_claims() {
         .unwrap()
         .output
         .clone();
-    add(&mut observer, crate::io::new_uuid().unwrap(), 2);
+    add(&mut observer, crate::test_support::uuid(), 2);
     observer.calls[1].agy_log = None;
     observer.calls[1].details.agent = AgentKind::Pi;
     observer.calls[1].stdout = Some(output);
@@ -494,7 +494,7 @@ int main(int argc, char **argv) {
     // Read the native competitor's arguments through the production path.
     // These options reserve an ID without authorizing any event text.
     use crate::observe::processes::{InvocationArgs, Source};
-    let owner = crate::io::new_uuid().unwrap();
+    let owner = crate::test_support::uuid();
     let (_, candidate) = InvocationArgs::new()
         .unwrap()
         .read(pid, Source::Descendant(owner))
@@ -597,7 +597,7 @@ fn live_agy_events() {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     );
-    let roots = HashMap::from([(crate::io::new_uuid().unwrap(), Some(parent))]);
+    let roots = HashMap::from([(crate::test_support::uuid(), Some(parent))]);
     let mut observer = Observer::default();
     let started = Instant::now();
     let mut scan = started;

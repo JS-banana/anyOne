@@ -1,12 +1,13 @@
 mod compression;
 mod concurrent;
 
-use super::{test_support::RealDaemon, *};
+use super::*;
+use crate::test_support::{RealDaemon, pty};
 use crate::vt::{AnyoneFrame, AnyoneRenderResult};
 use anyoned::protocol::Exit;
 use std::{ffi::OsString, io::Write, sync::mpsc, time::Duration};
 
-const PI: &[u8] = include_bytes!("../../tests/fixtures/pi1.pty.bin");
+const PI: &[u8] = pty::PI1;
 
 fn spawn(rt: &Runtime, argv: &[&str]) -> u64 {
     rt.spawn(Spawn {
@@ -102,14 +103,7 @@ fn process_cpu(pid: i32) -> f64 {
 #[ignore = "release unpaced M1 fixture throughput through anyoned"]
 fn bench_pty() {
     let daemon = RealDaemon::new();
-    let fixtures: [&[u8]; 5] = [
-        include_bytes!("../../tests/fixtures/claude2.pty.bin"),
-        include_bytes!("../../tests/fixtures/claude4.pty.bin"),
-        include_bytes!("../../tests/fixtures/codex2.pty.bin"),
-        include_bytes!("../../tests/fixtures/agy2.pty.bin"),
-        PI,
-    ];
-    let mixed = fixtures.concat();
+    let mixed = pty::FIXTURES.map(|(_, data)| data).concat();
     let repeat = 100_000_000usize.div_ceil(mixed.len());
     let bytes = mixed.len() * repeat;
     let mut file = tempfile::NamedTempFile::new_in("/tmp").unwrap();

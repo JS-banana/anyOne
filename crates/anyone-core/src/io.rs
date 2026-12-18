@@ -7,9 +7,9 @@ mod session;
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
-mod reconnect_tests;
+pub(crate) mod daemon_fixture;
 #[cfg(test)]
-pub(crate) mod test_support;
+mod reconnect_tests;
 #[cfg(test)]
 mod tests;
 

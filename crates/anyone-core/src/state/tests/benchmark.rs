@@ -5,7 +5,7 @@ mod metrics;
 use super::*;
 use crate::{
     agents::AgentKind,
-    io::test_support::RealDaemon,
+    test_support::{RealDaemon, STREAMS as FIXTURES},
     vt::{AnyoneFrame, AnyoneRenderResult},
 };
 use metrics::{Interval, Sample, monotonic, sleep_until};
@@ -19,26 +19,6 @@ use std::{
     },
 };
 
-const FIXTURES: [(&str, &[u8]); 6] = [
-    ("pi", include_bytes!("../../../tests/fixtures/pi1.pty.bin")),
-    (
-        "claude",
-        include_bytes!("../../../tests/fixtures/claude2.pty.bin"),
-    ),
-    (
-        "claude",
-        include_bytes!("../../../tests/fixtures/claude4.pty.bin"),
-    ),
-    (
-        "codex",
-        include_bytes!("../../../tests/fixtures/codex2.pty.bin"),
-    ),
-    (
-        "agy",
-        include_bytes!("../../../tests/fixtures/agy2.pty.bin"),
-    ),
-    ("pi", include_bytes!("../../../tests/fixtures/pi1.pty.bin")),
-];
 const AGENT: &str = include_str!("../../io/bench/workspace.pl");
 const FRAME_HZ: u32 = 60;
 const TERMINAL: Size = Size {

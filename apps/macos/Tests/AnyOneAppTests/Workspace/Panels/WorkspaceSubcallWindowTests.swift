@@ -72,10 +72,9 @@ struct WorkspaceSubcallWindowTests {
     _ = NSApplication.shared
     let (snapshot, running) = fixture()
     var session = snapshot.sessions[0]
-    let ended = WorkspaceSnapshot.Subcall(
-      id: 2, session: session.id, pid: 8, agentKind: "pi", model: nil, effort: nil,
-      cwd: "/tmp", startedAt: running.startedAt, endedAt: running.startedAt, cpuNS: 0,
-      stdinKind: 0, stdoutPath: nil, stderrPath: nil, resultPath: nil, warning: 0, warningLine: nil)
+    let ended = WorkspaceSnapshot.Subcall.make(
+      id: 2, session: session.id, pid: 8, agentKind: "pi", startedAt: running.startedAt,
+      endedAt: running.startedAt)
     #expect(WorkspacePresentation.closeAction(for: session, calls: [ended]) == .confirm(running: 0))
     let idle = MainWindow.closeAlert(for: session, instance: .standard, running: 0)
     #expect(!idle.informativeText.contains("子调用"))
@@ -152,10 +151,9 @@ struct WorkspaceSubcallWindowTests {
   @Test func piLogKeepsItsWarningAndCannotBePromotedByALateTimeline() throws {
     _ = NSApplication.shared
     let now = Date()
-    let call = WorkspaceSnapshot.Subcall(
-      id: 4, session: UUID(), pid: 17, agentKind: "pi", model: nil, effort: nil,
-      cwd: "/tmp", startedAt: now, endedAt: now, cpuNS: 0, stdinKind: 0,
-      stdoutPath: "/tmp/events.jsonl", stderrPath: "/tmp/warning", resultPath: nil,
+    let call = WorkspaceSnapshot.Subcall.make(
+      id: 4, pid: 17, agentKind: "pi", startedAt: now, endedAt: now,
+      stdoutPath: "/tmp/events.jsonl", stderrPath: "/tmp/warning",
       warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit – fixture")
     let drawer = WorkspaceSubcallDrawer(call: call, now: now)
     drawer.select(.stdout)
@@ -180,11 +178,10 @@ struct WorkspaceSubcallWindowTests {
     pi.eventLog = true
     #expect(!pi.hasTimeline)
     let now = Date()
-    let call = WorkspaceSnapshot.Subcall(
-      id: 3, session: UUID(), pid: 32, agentKind: "agy", model: nil, effort: nil,
-      cwd: "/tmp", startedAt: now, endedAt: now, cpuNS: 0, stdinKind: 0, stdoutPath: "/tmp/log",
-      stderrPath: nil, resultPath: nil, warning: AnyoneSubcallWarningLog.rawValue,
-      warningLine: "usage limit – private", eventLog: true)
+    let call = WorkspaceSnapshot.Subcall.make(
+      id: 3, pid: 32, agentKind: "agy", startedAt: now, endedAt: now, stdoutPath: "/tmp/log",
+      warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit – private",
+      eventLog: true)
     let drawer = WorkspaceSubcallDrawer(call: call, now: now)
     drawer.select(.stdout)
     let details = try #require(drawer.subviews.compactMap { $0 as? NSStackView }.first)
@@ -371,11 +368,7 @@ struct WorkspaceSubcallWindowTests {
 
     var input: [TerminalInputEvent] = []
     terminal.sendInput = { input.append($0) }
-    let escape = try #require(
-      NSEvent.keyEvent(
-        with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-        windowNumber: main.window.windowNumber, context: nil, characters: "\u{1b}",
-        charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+    let escape = try key(53, "\u{1b}", timestamp: 0, windowNumber: main.window.windowNumber)
     main.window.sendEvent(escape)
     #expect(input.last == .key(.init(escape, action: UInt32(ANYONE_KEY_PRESS))))
     #expect(commands == ["follow", "stop"])
@@ -386,10 +379,8 @@ struct WorkspaceSubcallWindowTests {
   ) throws {
     _ = NSApplication.shared
     var (snapshot, call) = fixture(stdoutPath: "/tmp/stdout")
-    let other = WorkspaceSnapshot.Subcall(
-      id: 2, session: call.session, pid: 43, agentKind: "claude", model: nil, effort: nil,
-      cwd: "/tmp", startedAt: call.startedAt, endedAt: nil, cpuNS: 0, stdinKind: 0,
-      stdoutPath: nil, stderrPath: "/tmp/other", resultPath: nil, warning: 0, warningLine: nil)
+    let other = WorkspaceSnapshot.Subcall.make(
+      id: 2, session: call.session, pid: 43, startedAt: call.startedAt, stderrPath: "/tmp/other")
     snapshot.subcallsBySession[call.session] = [call, other]
     var commands: [WorkspaceSubcallStream] = []
     let main = MainWindow(
@@ -543,9 +534,8 @@ struct WorkspaceSubcallWindowTests {
       of: snapshot.sessions[0], listed: true, now: call.startedAt.addingTimeInterval(1))
     hidden.observeSubcalls(in: snapshot, after: empty)
     #expect(hidden.expandedSubcalls.isEmpty)
-    let background = WorkspaceSnapshot(
-      projects: empty.projects, profiles: [], sessions: empty.sessions, runningCount: 0,
-      preventSleep: false, focused: call.session, appActive: false, environmentRefresh: nil)
+    let background = WorkspaceSnapshot.make(
+      projects: empty.projects, sessions: empty.sessions, focused: call.session)
     #expect(state.observeSubcalls(in: snapshot, after: background) == nil)
     state.watchSubcalls(of: nil)
     state.watchSubcalls(of: snapshot.sessions[0], now: call.startedAt.addingTimeInterval(1))
@@ -573,10 +563,8 @@ struct WorkspaceSubcallWindowTests {
     #expect(state.expandedSubcalls.isEmpty)
 
     var more = snapshot
-    let second = WorkspaceSnapshot.Subcall(
-      id: 2, session: parent.id, pid: 99, agentKind: "pi", model: nil, effort: nil, cwd: "/tmp",
-      startedAt: after, endedAt: nil, cpuNS: 0, stdinKind: 0, stdoutPath: nil, stderrPath: nil,
-      resultPath: nil, warning: 0, warningLine: nil)
+    let second = WorkspaceSnapshot.Subcall.make(
+      id: 2, session: parent.id, pid: 99, agentKind: "pi", startedAt: after)
     more.subcallsBySession[parent.id]?.append(second)
     state.observeSubcalls(in: more, after: snapshot)
     #expect(state.expandedSubcalls == [parent.id])
@@ -615,10 +603,8 @@ struct WorkspaceSubcallWindowTests {
 
   @Test func automaticDetailsPreferTheFirstUsableCallInTheBatch() {
     let (base, usable) = fixture(activeCore: 7)
-    let noFiles = WorkspaceSnapshot.Subcall(
-      id: 2, session: usable.session, pid: 80, agentKind: "codex", model: nil, effort: nil,
-      cwd: "/tmp", startedAt: usable.startedAt, endedAt: nil, cpuNS: 0, stdinKind: 0,
-      stdoutPath: nil, stderrPath: nil, resultPath: nil, warning: 0, warningLine: nil)
+    let noFiles = WorkspaceSnapshot.Subcall.make(
+      id: 2, session: usable.session, pid: 80, agentKind: "codex", startedAt: usable.startedAt)
     var empty = base
     empty.subcallsBySession = [:]
     let state = SidebarState()
@@ -628,10 +614,9 @@ struct WorkspaceSubcallWindowTests {
     #expect(state.observeSubcalls(in: batch, after: empty) == nil)
     batch.subcallsBySession[usable.session] = [noFiles, usable]
     #expect(state.observeSubcalls(in: batch, after: empty)?.id == usable.id)
-    let pathOnly = WorkspaceSnapshot.Subcall(
-      id: 3, session: usable.session, pid: 81, agentKind: "codex", model: nil, effort: nil,
-      cwd: "/tmp", startedAt: usable.startedAt, endedAt: nil, cpuNS: 0, stdinKind: 0,
-      stdoutPath: nil, stderrPath: nil, resultPath: "/tmp/pending", warning: 0, warningLine: nil)
+    let pathOnly = WorkspaceSnapshot.Subcall.make(
+      id: 3, session: usable.session, pid: 81, agentKind: "codex", startedAt: usable.startedAt,
+      resultPath: "/tmp/pending")
     #expect(WorkspaceSubcallStream.result.path(in: pathOnly) == "/tmp/pending")
     batch.subcallsBySession[usable.session] = [pathOnly, usable]
     #expect(state.observeSubcalls(in: batch, after: empty)?.id == usable.id)
@@ -656,17 +641,15 @@ struct WorkspaceSubcallWindowTests {
     state.watchSubcalls(of: parent, now: call.startedAt.addingTimeInterval(-1))
     var ended = empty
     ended.subcallsBySession[call.session] = [
-      .init(
-        id: 12, session: call.session, pid: 7, agentKind: "pi", model: nil, effort: nil,
-        cwd: "/tmp", startedAt: call.startedAt, endedAt: call.startedAt, cpuNS: 0, stdinKind: 0,
-        stdoutPath: nil, stderrPath: nil, resultPath: nil, warning: 0, warningLine: nil)
+      .make(
+        id: 12, session: call.session, pid: 7, agentKind: "pi", startedAt: call.startedAt,
+        endedAt: call.startedAt)
     ]
     state.observeSubcalls(in: ended, after: empty)
     #expect(state.expandedSubcalls.isEmpty)
-    let background = WorkspaceSnapshot(
+    let background = WorkspaceSnapshot.make(
       projects: active.projects, profiles: active.profiles, sessions: active.sessions,
-      runningCount: 0, preventSleep: false, focused: parent.id, appActive: false,
-      environmentRefresh: nil, subcallsBySession: active.subcallsBySession)
+      focused: parent.id, subcallsBySession: active.subcallsBySession)
     state.observeSubcalls(in: background, after: ended)
     #expect(state.expandedSubcalls.isEmpty)
     state.observeSubcalls(in: active, after: background)
@@ -676,11 +659,10 @@ struct WorkspaceSubcallWindowTests {
   @Test func nestedCallsPreserveSiblingOrderCountsAndSelectionWhenAParentArrivesLate() throws {
     let (original, first) = fixture(agent: "claude")
     func call(_ id: UInt64, _ parent: UInt64?) -> WorkspaceSnapshot.Subcall {
-      .init(
-        id: id, session: first.session, pid: Int32(id) + 41, agentKind: "codex",
-        model: "sol", effort: "high", cwd: first.cwd, startedAt: first.startedAt,
-        endedAt: nil, cpuNS: 0, stdinKind: 0, stdoutPath: nil, stderrPath: nil, resultPath: nil,
-        warning: AnyoneSubcallNoWarning.rawValue, warningLine: nil, parentID: parent)
+      .make(
+        id: id, session: first.session, pid: Int32(id) + 41, agentKind: "codex", model: "sol",
+        effort: "high", cwd: first.cwd, startedAt: first.startedAt,
+        warning: AnyoneSubcallNoWarning.rawValue, parentID: parent)
     }
     var snapshot = original
     let calls = [call(3, 2), first, call(2, 1), call(4, 1), call(5, nil)]
@@ -708,10 +690,9 @@ struct WorkspaceSubcallWindowTests {
   @Test func concurrentCallsKeepTheirIdentityWithoutDisclosingLogTextInTheSidebar() {
     let (original, first) = fixture(agent: "codex")
     var snapshot = original
-    let other = WorkspaceSnapshot.Subcall(
-      id: 2, session: first.session, pid: 47, agentKind: first.agentKind,
-      model: first.model, effort: first.effort, cwd: first.cwd, startedAt: first.startedAt,
-      endedAt: nil, cpuNS: 0, stdinKind: 0, stdoutPath: nil, stderrPath: nil, resultPath: nil,
+    let other = WorkspaceSnapshot.Subcall.make(
+      id: 2, session: first.session, pid: 47, agentKind: first.agentKind, model: first.model,
+      effort: first.effort, cwd: first.cwd, startedAt: first.startedAt,
       warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit · PRIVATE")
     snapshot.subcallsBySession[first.session]?.append(other)
     let sidebar = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [1])
@@ -728,14 +709,12 @@ struct WorkspaceSubcallWindowTests {
     let (snapshot, call) = fixture()
     var sessions = snapshot.sessions
     sessions[0].extraRunningSubcalls = 2
-    let warning = WorkspaceSnapshot.Subcall(
-      id: 3, session: call.session, pid: 99, agentKind: "pi", model: nil, effort: nil, cwd: "/tmp",
-      startedAt: call.startedAt, endedAt: call.startedAt, cpuNS: 0, stdinKind: 0, stdoutPath: nil,
-      stderrPath: nil, resultPath: nil, warning: AnyoneSubcallWarningLog.rawValue,
-      warningLine: "usage limit")
-    let mixed = WorkspaceSnapshot(
-      projects: snapshot.projects, profiles: [], sessions: sessions, runningCount: 0,
-      preventSleep: false, focused: call.session, appActive: false, environmentRefresh: nil,
+    let warning = WorkspaceSnapshot.Subcall.make(
+      id: 3, session: call.session, pid: 99, agentKind: "pi", startedAt: call.startedAt,
+      endedAt: call.startedAt, warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit"
+    )
+    let mixed = WorkspaceSnapshot.make(
+      projects: snapshot.projects, sessions: sessions, focused: call.session,
       subcallsBySession: [call.session: [call, warning]])
     let visible = WorkspaceSidebarContent(snapshot: mixed, selected: call.session)
     #expect(visible.visibleSessions == sessions.map(\.id))
@@ -814,24 +793,17 @@ struct WorkspaceSubcallWindowTests {
   ) -> (WorkspaceSnapshot, WorkspaceSnapshot.Subcall) {
     let now = Date()
     let sessions = [("原会话", parentStatus), ("目标会话", AnyoneReady.rawValue)].map { title, status in
-      WorkspaceSnapshot.Session(
-        id: UUID(), projectID: 1, cwd: "/tmp", agentKind: "shell", profileID: nil,
-        model: nil, effort: nil, optionAsAlt: 0, title: title,
-        lifecycle: status,
-        unread: false, coreID: activeCore, exitCode: nil, exitSignal: nil, lastError: nil,
-        visible: false, displaced: false, createdAt: now, lastActiveAt: now)
+      WorkspaceSnapshot.Session.make(
+        agentKind: "shell", title: title, lifecycle: status, coreID: activeCore, now: now)
     }
     let parent = sessions[0].id
-    let call = WorkspaceSnapshot.Subcall(
-      id: 1, session: parent, pid: 42, agentKind: agent, model: "sol", effort: "high",
-      cwd: "/tmp", startedAt: now, endedAt: nil, cpuNS: 0, stdinKind: 0,
-      stdoutPath: stdoutPath, stderrPath: "/tmp/sample", resultPath: nil, warning: 0,
-      warningLine: nil, automaticLog: .stderr)
+    let call = WorkspaceSnapshot.Subcall.make(
+      session: parent, agentKind: agent, model: "sol", effort: "high", startedAt: now,
+      stdoutPath: stdoutPath, stderrPath: "/tmp/sample", automaticLog: .stderr)
     return (
-      WorkspaceSnapshot(
-        projects: [.init(id: 1, name: "样例", root: "/tmp")], profiles: [], sessions: sessions,
-        runningCount: 0, preventSleep: false, focused: parent, appActive: activeCore != nil,
-        environmentRefresh: nil, subcallsBySession: [parent: [call]]),
+      WorkspaceSnapshot.make(
+        projects: [.init(id: 1, name: "样例", root: "/tmp")], sessions: sessions, focused: parent,
+        appActive: activeCore != nil, subcallsBySession: [parent: [call]]),
       call
     )
   }

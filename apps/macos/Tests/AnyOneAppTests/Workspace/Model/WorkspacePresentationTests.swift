@@ -5,16 +5,17 @@ import Testing
 @testable import AnyOneApp
 
 struct WorkspacePresentationTests {
-  @Test func fixedActivityTimesKeepMorningAndAfternoonDistinct() throws {
+  private typealias Session = WorkspaceSnapshot.Session
+
+  @Test(arguments: [(6, "06:24"), (18, "18:24")])
+  func fixedActivityTimesKeepMorningAndAfternoonDistinct(hour: Int, expected: String) throws {
     let today = Calendar.current.startOfDay(for: Date())
-    for (hour, expected) in [(6, "06:24"), (18, "18:24")] {
-      let date = try #require(
-        Calendar.current.date(bySettingHour: hour, minute: 24, second: 0, of: today))
-      #expect(WorkspacePresentation.localTime(date) == expected)
-      #expect(
-        WorkspacePresentation.title(nil, agent: "claude", createdAt: date) == "Claude · " + expected
-      )
-    }
+    let date = try #require(
+      Calendar.current.date(bySettingHour: hour, minute: 24, second: 0, of: today))
+    #expect(WorkspacePresentation.localTime(date) == expected)
+    #expect(
+      WorkspacePresentation.title(nil, agent: "claude", createdAt: date) == "Claude · " + expected
+    )
   }
 
   @Test func copiesDaemonUpdateFieldsFromCore() {
@@ -82,13 +83,12 @@ struct WorkspacePresentationTests {
   }
 
   @Test func numberingUsesRenderedProjectAndSessionOrder() {
-    let first = (1...9).map { _ in session(project: 1) }
-    let collapsed = session(project: 2)
-    let front = session(project: 3)
-    let snapshot = WorkspaceSnapshot(
+    let first = (1...9).map { _ in Session.make(projectID: 1) }
+    let collapsed = Session.make(projectID: 2)
+    let front = Session.make(projectID: 3)
+    let snapshot = WorkspaceSnapshot.make(
       projects: [3, 2, 1].map { .init(id: $0, name: "项目 \($0)", root: "/tmp") },
-      profiles: [], sessions: first + [collapsed, front], runningCount: 0, preventSleep: false,
-      focused: nil, appActive: false, environmentRefresh: nil)
+      sessions: first + [collapsed, front])
     let visible = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [2]).visibleSessions
     #expect(visible == [front.id] + first.map(\.id))
     #expect(WorkspacePresentation.numberedSession(1, in: visible) == front.id)
@@ -108,30 +108,37 @@ struct WorkspacePresentationTests {
     #expect(WorkspacePresentation.cycle([], from: nil, by: 1) == nil)
   }
 
-  @Test func defaultProfileFollowsTheSelectedAgent() {
+  @Test(arguments: [
+    (nil as String?, [1, 2, 3, 4], 2 as Int64?),
+    ("codex", [1, 2, 3, 4], 3),
+    ("shell", [1, 2, 3, 4], 4),
+    ("pi", [1, 2, 3, 4], 2),
+    ("pi", [1, 3, 4], 4),
+    ("codex", [1], nil),
+    ("codex", [1, 2], 2),
+    (nil, [5, 4, 3], 4),
+    ("agy", [], nil),
+  ])
+  func defaultProfileFollowsTheSelectedAgent(agent: String?, ids: [Int], expected: Int64?) {
     let profiles: [WorkspaceSnapshot.Profile] = [
       .init(
         id: 1, agentKind: "codex", name: "备用", model: nil, effort: nil, optionAsAlt: 0,
         isDefault: false),
       .init(
         id: 2, agentKind: "claude", name: "日常", model: nil, effort: nil, optionAsAlt: 0,
-        isDefault: true),
+        isDefault: true, sortOrder: 10),
       .init(
         id: 3, agentKind: "codex", name: "日常", model: nil, effort: nil, optionAsAlt: 0,
         isDefault: true, sortOrder: 5),
       .init(
         id: 4, agentKind: "shell", name: "终端", model: nil, effort: nil, optionAsAlt: 0,
         isDefault: true, sortOrder: 3),
+      .init(
+        id: 5, agentKind: "agy", name: "同序", model: nil, effort: nil, optionAsAlt: 0,
+        isDefault: true, sortOrder: 3),
     ]
-    #expect(WorkspacePresentation.defaultProfile(for: nil, profiles: profiles)?.id == 2)
-    #expect(WorkspacePresentation.defaultProfile(for: "codex", profiles: profiles)?.id == 3)
-    #expect(WorkspacePresentation.defaultProfile(for: "shell", profiles: profiles)?.id == 4)
-    #expect(WorkspacePresentation.defaultProfile(for: "pi", profiles: profiles)?.id == 2)
-    #expect(
-      WorkspacePresentation.defaultProfile(
-        for: "pi", profiles: profiles.filter { $0.agentKind != "claude" }
-      )?.id == 4)
-    #expect(WorkspacePresentation.defaultProfile(for: "codex", profiles: [profiles[0]]) == nil)
+    let available = ids.map { profiles[$0 - 1] }
+    #expect(WorkspacePresentation.defaultProfile(for: agent, profiles: available)?.id == expected)
   }
 
   @Test(arguments: [
@@ -147,13 +154,12 @@ struct WorkspacePresentationTests {
   }
 
   @Test func repeatsUseOnlyTheCurrentVisibleSessionOrder() {
-    let other = session(project: 2, kind: "shell")
-    let label = session(kind: "shell", title: "构建")
-    let same = (1...8).map { _ in session(kind: "shell") }
-    let snapshot = WorkspaceSnapshot(
+    let other = Session.make(projectID: 2, agentKind: "shell")
+    let label = Session.make(agentKind: "shell", title: "构建")
+    let same = (1...8).map { _ in Session.make(agentKind: "shell") }
+    let snapshot = WorkspaceSnapshot.make(
       projects: [2, 1].map { .init(id: $0, name: "项目 \($0)", root: "/tmp") },
-      profiles: [], sessions: same + [label, other], runningCount: 0, preventSleep: false,
-      focused: nil, appActive: false, environmentRefresh: nil)
+      sessions: same + [label, other])
     let all = WorkspaceSidebarContent(snapshot: snapshot)
     #expect(all.visibleSessions == [other.id] + same.map(\.id) + [label.id])
     #expect(all.positionHint(for: other.id) == nil)
@@ -170,10 +176,9 @@ struct WorkspacePresentationTests {
 
   @MainActor @Test func aRepeatedNameBeyondNineGetsNoInventedShortcut() throws {
     _ = NSApplication.shared
-    let list = (1...10).map { _ in session(kind: "shell", title: "构建") }
-    let snapshot = WorkspaceSnapshot(
-      projects: [.init(id: 1, name: "项目", root: "/tmp")], profiles: [], sessions: list,
-      runningCount: 0, preventSleep: false, focused: nil, appActive: false, environmentRefresh: nil)
+    let list = (1...10).map { _ in Session.make(agentKind: "shell", title: "构建") }
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [.init(id: 1, name: "项目", root: "/tmp")], sessions: list)
     let main = MainWindow(size: NSSize(width: 720, height: 440))
     defer { main.window.close() }
     main.updateWorkspace(snapshot)
@@ -195,35 +200,38 @@ struct WorkspacePresentationTests {
   }
 
   @Test func absentTitlesUseAgentAndTerminalDefaults() {
-    let untitled = session()
+    let untitled = Session.make()
     #expect(WorkspacePresentation.title(untitled).hasPrefix("Claude · "))
-    #expect(WorkspacePresentation.title(session(kind: "codex")).hasPrefix("Codex · "))
-    #expect(WorkspacePresentation.title(session(kind: "shell", title: "")) == "终端")
+    #expect(WorkspacePresentation.title(Session.make(agentKind: "codex")).hasPrefix("Codex · "))
+    #expect(WorkspacePresentation.title(Session.make(agentKind: "shell", title: "")) == "终端")
     #expect(
-      WorkspacePresentation.title(session(title: "   ")) == WorkspacePresentation.title(untitled))
-    #expect(WorkspacePresentation.title(session(title: "项目的会话")) == "项目的会话")
+      WorkspacePresentation.title(Session.make(title: "   "))
+        == WorkspacePresentation.title(untitled))
+    #expect(WorkspacePresentation.title(Session.make(title: "项目的会话")) == "项目的会话")
   }
 
-  @MainActor @Test func closingExplainsTheProcessAndKeepsCancelAsDefault() {
+  @Test(arguments: ["shell", "claude"])
+  @MainActor func closingExplainsTheProcessAndKeepsCancelAsDefault(kind: String) {
     _ = NSApplication.shared
-    for kind in ["shell", "claude"] {
-      let live = session(kind: kind, title: "检查输入", lifecycle: AnyoneRunning.rawValue)
-      #expect(WorkspacePresentation.closeAction(for: live, calls: []) == .confirm(running: 0))
-      let alert = MainWindow.closeAlert(for: live, instance: .isolated(12345), running: 0)
-      #expect(alert.messageText == "测试实例 12345 · 关闭「检查输入」？")
-      #expect(alert.informativeText.contains(kind == "shell" ? "新终端" : "Claude 进程"))
-      #expect(alert.buttons.map(\.title) == ["取消", "结束并关闭"])
-      #expect(alert.buttons.first?.keyEquivalent == "\r")
-      #expect(alert.buttons.last?.hasDestructiveAction == true)
-    }
-    var ended = session(lifecycle: AnyoneError.rawValue, exitCode: 1)
+    let live = Session.make(agentKind: kind, title: "检查输入", lifecycle: AnyoneRunning.rawValue)
+    #expect(WorkspacePresentation.closeAction(for: live, calls: []) == .confirm(running: 0))
+    let alert = MainWindow.closeAlert(for: live, instance: .isolated(12345), running: 0)
+    #expect(alert.messageText == "测试实例 12345 · 关闭「检查输入」？")
+    #expect(alert.informativeText.contains(kind == "shell" ? "新终端" : "Claude 进程"))
+    #expect(alert.buttons.map(\.title) == ["取消", "结束并关闭"])
+    #expect(alert.buttons.first?.keyEquivalent == "\r")
+    #expect(alert.buttons.last?.hasDestructiveAction == true)
+  }
+
+  @Test func closingAccountsForRemainingSubcallsAndInFlightCloses() {
+    var ended = Session.make(lifecycle: AnyoneError.rawValue, exitCode: 1)
     #expect(WorkspacePresentation.closeAction(for: ended, calls: []) == .archive)
     ended.extraRunningSubcalls = 2
     #expect(WorkspacePresentation.closeAction(for: ended, calls: []) == .confirm(running: 2))
     #expect(WorkspacePresentation.banner(for: ended)?.closeAction == .confirm(running: 2))
-    let dormant = session(lifecycle: AnyoneDormant.rawValue)
+    let dormant = Session.make(lifecycle: AnyoneDormant.rawValue)
     #expect(WorkspacePresentation.closeAction(for: dormant, calls: []) == .archive)
-    var closing = session(lifecycle: AnyoneClosing.rawValue)
+    var closing = Session.make(lifecycle: AnyoneClosing.rawValue)
     closing.extraRunningSubcalls = 1
     #expect(WorkspacePresentation.closeAction(for: closing, calls: []) == nil)
   }
@@ -247,15 +255,15 @@ struct WorkspacePresentationTests {
   }
 
   @Test @MainActor func exitPageRequiresAnObservedDirectAgentExit() throws {
-    let live = session(lifecycle: AnyoneError.rawValue, error: "请求失败")
-    let launchFailure = session(lifecycle: AnyoneExited.rawValue, error: "启动失败")
-    var shell = session(kind: "shell", lifecycle: AnyoneExited.rawValue, exitCode: 0)
+    let live = Session.make(lifecycle: AnyoneError.rawValue, lastError: "请求失败")
+    let launchFailure = Session.make(lifecycle: AnyoneExited.rawValue, lastError: "启动失败")
+    var shell = Session.make(agentKind: "shell", lifecycle: AnyoneExited.rawValue, exitCode: 0)
     shell.finishedRunUS = 1
     shell.exitScreenEmpty = true
     for value in [live, launchFailure, shell] {
       #expect(AgentEnd(value, calls: []) == nil)
     }
-    var ended = session(title: "重构 IO 线程", lifecycle: AnyoneError.rawValue, signal: 15)
+    var ended = Session.make(title: "重构 IO 线程", lifecycle: AnyoneError.rawValue, exitSignal: 15)
     ended.finishedRunUS = 99
     ended.usage.observedModel = "opus"
     let retained = try #require(AgentEnd(ended, calls: []))
@@ -277,10 +285,11 @@ struct WorkspacePresentationTests {
     let page = try #require(AgentEnd(ended, calls: []))
     #expect(page.showsPage && !page.canResume)
     #expect(page.close == .confirm(running: 1))
-    let snap = WorkspaceSnapshot(
-      projects: [.init(id: 1, name: "Atlas", root: "/tmp")], profiles: [],
-      sessions: [shell, live, ended, launchFailure, session(lifecycle: AnyoneDormant.rawValue)],
-      runningCount: 0, preventSleep: false, focused: nil, appActive: true, environmentRefresh: nil)
+    let snap = WorkspaceSnapshot.make(
+      projects: [.init(id: 1, name: "Atlas", root: "/tmp")],
+      sessions: [
+        shell, live, ended, launchFailure, Session.make(lifecycle: AnyoneDormant.rawValue),
+      ], appActive: true)
     let group = try #require(WorkspaceSidebarContent(snapshot: snap, collapsed: [1]).groups.first)
     #expect(group.finishedRuns.map(\.id) == [shell.id])
     #expect(group.sessions.filter(\.hasExited).map(\.id) == [shell.id, ended.id])
@@ -291,20 +300,21 @@ struct WorkspacePresentationTests {
   }
 
   @Test func closeConfirmationProtectsLiveAndStartingProcesses() {
-    #expect(WorkspacePresentation.isLive(session(lifecycle: AnyoneRunning.rawValue)))
-    #expect(WorkspacePresentation.isLive(session(lifecycle: AnyoneStarting.rawValue)))
-    #expect(WorkspacePresentation.isLive(session(lifecycle: AnyoneError.rawValue)))
-    #expect(!WorkspacePresentation.isLive(session(lifecycle: AnyoneError.rawValue, exitCode: 1)))
-    #expect(!WorkspacePresentation.isLive(session(lifecycle: AnyoneExited.rawValue)))
-    #expect(!WorkspacePresentation.isLive(session(lifecycle: AnyoneDormant.rawValue)))
+    #expect(WorkspacePresentation.isLive(Session.make(lifecycle: AnyoneRunning.rawValue)))
+    #expect(WorkspacePresentation.isLive(Session.make(lifecycle: AnyoneStarting.rawValue)))
+    #expect(WorkspacePresentation.isLive(Session.make(lifecycle: AnyoneError.rawValue)))
+    #expect(
+      !WorkspacePresentation.isLive(Session.make(lifecycle: AnyoneError.rawValue, exitCode: 1)))
+    #expect(!WorkspacePresentation.isLive(Session.make(lifecycle: AnyoneExited.rawValue)))
+    #expect(!WorkspacePresentation.isLive(Session.make(lifecycle: AnyoneDormant.rawValue)))
   }
 
   @Test func bannersRetainExitDetailsAndReportUnavailableSessions() {
-    let exited = session(lifecycle: AnyoneExited.rawValue, exitCode: 7)
-    let signalled = session(lifecycle: AnyoneExited.rawValue, signal: 15)
-    let failure = session(lifecycle: AnyoneExited.rawValue, error: "未找到 CLI")
-    let dormant = session(lifecycle: AnyoneDormant.rawValue)
-    let displaced = session(lifecycle: AnyoneReady.rawValue, displaced: true)
+    let exited = Session.make(lifecycle: AnyoneExited.rawValue, exitCode: 7)
+    let signalled = Session.make(lifecycle: AnyoneExited.rawValue, exitSignal: 15)
+    let failure = Session.make(lifecycle: AnyoneExited.rawValue, lastError: "未找到 CLI")
+    let dormant = Session.make(lifecycle: AnyoneDormant.rawValue)
+    let displaced = Session.make(lifecycle: AnyoneReady.rawValue, displaced: true)
     let error = WorkspaceError(status: AnyoneDaemonIncompatible.rawValue)
     #expect(
       WorkspacePresentation.banner(for: exited) == .init(text: "已退出 · 退出码 7", closeAction: .archive)
@@ -317,12 +327,13 @@ struct WorkspacePresentationTests {
       WorkspacePresentation.banner(for: dormant, failure: recoveryFailure)
         == .init(text: "原进程正在收尾，稍后再试", canRecover: true))
     #expect(WorkspacePresentation.banner(for: displaced)?.text == "此会话已在其他窗口打开")
-    #expect(WorkspacePresentation.banner(for: session(), failure: error)?.text == error.message)
-    #expect(WorkspacePresentation.banner(for: session()) == nil)
+    #expect(
+      WorkspacePresentation.banner(for: Session.make(), failure: error)?.text == error.message)
+    #expect(WorkspacePresentation.banner(for: Session.make()) == nil)
   }
 
   @Test func exitedSessionKeepsExitAndCloseWhenReadbackFails() {
-    let exited = session(lifecycle: AnyoneExited.rawValue, exitCode: 7)
+    let exited = Session.make(lifecycle: AnyoneExited.rawValue, exitCode: 7)
     let error = WorkspaceError(status: AnyoneWorkspaceNotFound.rawValue)
     #expect(
       WorkspacePresentation.banner(for: exited, failure: error, notice: .detached)
@@ -330,9 +341,9 @@ struct WorkspacePresentationTests {
   }
 
   @Test func terminalLifecycleSupersedesAStaleDetachedNotice() {
-    let displaced = session(displaced: true)
-    let exited = session(lifecycle: AnyoneExited.rawValue, exitCode: 7, displaced: true)
-    let dormant = session(lifecycle: AnyoneDormant.rawValue, displaced: true)
+    let displaced = Session.make(displaced: true)
+    let exited = Session.make(lifecycle: AnyoneExited.rawValue, exitCode: 7, displaced: true)
+    let dormant = Session.make(lifecycle: AnyoneDormant.rawValue, displaced: true)
     #expect(WorkspacePresentation.banner(for: displaced)?.text == TerminalNotice.detached.rawValue)
     #expect(
       WorkspacePresentation.banner(for: exited, notice: .detached)
@@ -344,20 +355,22 @@ struct WorkspacePresentationTests {
 
   @Test func dormantBannerOffersExplicitRecoveryWhenTheOldProcessCannotBeConfirmed() {
     let reason = "无法确认上次启动的进程已经退出"
-    let dormant = session(
-      lifecycle: AnyoneDormant.rawValue, error: reason, recoveryConfirmation: true)
+    let dormant = Session.make(
+      lifecycle: AnyoneDormant.rawValue, lastError: reason, recoveryConfirmation: true)
     #expect(
       WorkspacePresentation.banner(for: dormant)
         == .init(text: reason, canRecover: true, recoveryConfirmation: true))
   }
 
-  @Test func terminalZoomHandlesBothPlusSpellingsWithoutTakingOtherChords() {
-    for key in ["=", "+"] {
-      #expect(WorkspaceShortcut.action(key: key, modifiers: .command) == .fontSize(.larger))
-      #expect(
-        WorkspaceShortcut.action(key: key, modifiers: [.command, .shift]) == .fontSize(.larger))
-      #expect(WorkspaceShortcut.action(key: key, modifiers: [.command, .control]) == nil)
-    }
+  @Test(arguments: ["=", "+"])
+  func terminalZoomHandlesBothPlusSpellingsWithoutTakingOtherChords(key: String) {
+    #expect(WorkspaceShortcut.action(key: key, modifiers: .command) == .fontSize(.larger))
+    #expect(
+      WorkspaceShortcut.action(key: key, modifiers: [.command, .shift]) == .fontSize(.larger))
+    #expect(WorkspaceShortcut.action(key: key, modifiers: [.command, .control]) == nil)
+  }
+
+  @Test func terminalZoomRespectsOtherShortcutsAndFontLimits() {
     #expect(
       WorkspaceShortcut.action(key: "-", modifiers: [.command, .numericPad]) == .fontSize(.smaller))
     #expect(WorkspaceShortcut.action(key: "0", modifiers: .command) == .fontSize(.reset))
@@ -453,16 +466,17 @@ struct WorkspacePresentationTests {
 
   @MainActor @Test func activityPrioritizesWaitingSessionsWithoutWakingOtherWindows() {
     _ = NSApplication.shared
-    let working = session(project: 1, lifecycle: AnyoneRunning.rawValue)
-    let first = session(project: 1, lifecycle: AnyoneWaitingPermission.rawValue)
-    let second = session(project: 2, lifecycle: AnyoneWaitingQuestion.rawValue)
-    let displaced = session(project: 1, lifecycle: AnyoneWaitingAuth.rawValue, displaced: true)
-    var sleeping = session(project: 2, lifecycle: AnyoneDormant.rawValue)
+    let working = Session.make(projectID: 1, lifecycle: AnyoneRunning.rawValue)
+    let first = Session.make(projectID: 1, lifecycle: AnyoneWaitingPermission.rawValue)
+    let second = Session.make(projectID: 2, lifecycle: AnyoneWaitingQuestion.rawValue)
+    let displaced = Session.make(
+      projectID: 1, lifecycle: AnyoneWaitingAuth.rawValue, displaced: true)
+    var sleeping = Session.make(projectID: 2, lifecycle: AnyoneDormant.rawValue)
     sleeping.extraRunningSubcalls = 1
-    let snapshot = WorkspaceSnapshot(
+    let snapshot = WorkspaceSnapshot.make(
       projects: [1, 2].map { .init(id: $0, name: "项目 \($0)", root: "/tmp") },
-      profiles: [], sessions: [working, displaced, first, sleeping, second], runningCount: 1,
-      preventSleep: false, focused: working.id, appActive: true, environmentRefresh: nil)
+      sessions: [working, displaced, first, sleeping, second], runningCount: 1, focused: working.id,
+      appActive: true)
     let sidebar = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [2], selected: first.id)
     #expect(SidebarTrack.State.trunk(sidebar.groups[0].sessions) == .running)
     #expect(SidebarTrack.State.trunk(sidebar.groups[1].sessions) == .waiting)
@@ -482,16 +496,138 @@ struct WorkspacePresentationTests {
     #expect(main.selection == first.id)
   }
 
-  private func session(
-    project: Int64 = 1, kind: String = "claude", title: String? = nil,
-    lifecycle: UInt32 = AnyoneReady.rawValue, exitCode: Int32? = nil, signal: Int32? = nil,
-    error: String? = nil, displaced: Bool = false, recoveryConfirmation: Bool = false
-  ) -> WorkspaceSnapshot.Session {
-    WorkspaceSnapshot.Session(
-      id: UUID(), projectID: project, cwd: "/tmp", agentKind: kind, profileID: nil,
-      model: nil, effort: nil, optionAsAlt: 0, title: title, lifecycle: lifecycle,
-      unread: false, coreID: nil, exitCode: exitCode, exitSignal: signal, lastError: error,
-      recoveryConfirmation: recoveryConfirmation, visible: false,
-      displaced: displaced, createdAt: .distantPast, lastActiveAt: .distantPast)
+  // UI snapshot decisions, not the core's process-ended or finished-run predicates.
+  private struct Decision: Sendable {
+    let state: UInt32
+    var code: Int32?
+    var signal: Int32?
+    var error: String?
+    var displaced = false
+    var finished = false
+    var verifying = false
+    var remaining = false
+    var extra = 0
+    let live: Bool
+    let exited: Bool
+    let reattach: Bool
+    let visit: Bool
+    let close: WorkspacePresentation.CloseAction?
   }
+
+  @Test(arguments: [
+    Decision(
+      state: AnyoneStarting.rawValue, live: true, exited: false, reattach: true, visit: true,
+      close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneRunning.rawValue, live: true, exited: false, reattach: true, visit: true,
+      close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneReady.rawValue, live: true, exited: false, reattach: true, visit: true,
+      close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneWaitingAuth.rawValue, live: true, exited: false, reattach: true, visit: true,
+      close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneWaitingQuestion.rawValue, live: true, exited: false, reattach: true, visit: true,
+      close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneWaitingPermission.rawValue, live: true, exited: false, reattach: true,
+      visit: true, close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneError.rawValue, error: "failed", live: true, exited: false, reattach: true,
+      visit: true, close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneError.rawValue, code: 0, error: "failed", live: false, exited: true,
+      reattach: true, visit: true, close: .archive),
+    Decision(
+      state: AnyoneError.rawValue, signal: 9, live: false, exited: true, reattach: true,
+      visit: true, close: .archive),
+    Decision(
+      state: AnyoneExited.rawValue, live: false, exited: true, reattach: true, visit: true,
+      close: .archive),
+    Decision(
+      state: AnyoneExited.rawValue, error: "failed", live: false, exited: true, reattach: false,
+      visit: true, close: .archive),
+    Decision(
+      state: AnyoneExited.rawValue, verifying: true, live: false, exited: true, reattach: true,
+      visit: true, close: nil),
+    Decision(
+      state: AnyoneExited.rawValue, remaining: true, live: false, exited: true, reattach: true,
+      visit: true, close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneExited.rawValue, extra: 2, live: false, exited: true, reattach: true,
+      visit: true, close: .confirm(running: 2)),
+    Decision(
+      state: AnyoneRunning.rawValue, displaced: true, live: true, exited: false, reattach: false,
+      visit: false, close: .confirm(running: 0)),
+    Decision(
+      state: AnyoneExited.rawValue, code: 7, displaced: true, finished: true, live: false,
+      exited: true, reattach: false, visit: false, close: nil),
+    Decision(
+      state: AnyoneDormant.rawValue, live: false, exited: false, reattach: false, visit: false,
+      close: .archive),
+    Decision(
+      state: AnyoneDormant.rawValue, signal: 15, live: false, exited: false, reattach: true,
+      visit: false, close: .archive),
+    Decision(
+      state: AnyoneClosing.rawValue, live: false, exited: false, reattach: false, visit: false,
+      close: nil),
+    Decision(
+      state: UInt32.max, live: false, exited: false, reattach: false, visit: false, close: .archive),
+  ])
+  private func sessionDecisions(_ expected: Decision) {
+    var row = Session.make(
+      lifecycle: expected.state, exitCode: expected.code, exitSignal: expected.signal,
+      lastError: expected.error, displaced: expected.displaced)
+    row.finishedRunUS = expected.finished ? 1 : 0
+    row.remainingProcesses = expected.remaining
+    row.verifyingExit = expected.verifying
+    row.extraRunningSubcalls = expected.extra
+    #expect(WorkspacePresentation.isLive(row) == expected.live)
+    #expect(WorkspacePresentation.isExited(row) == expected.exited)
+    #expect(WorkspacePresentation.canReattach(row) == expected.reattach)
+    #expect(WorkspacePresentation.canVisitActivity(row) == expected.visit)
+    #expect(WorkspacePresentation.closeAction(for: row, calls: []) == expected.close)
+  }
+
+  @Test(arguments: [
+    (AnyoneWaitingPermission.rawValue, false, 1, ["待处理", "运行中"]),
+    (AnyoneWaitingQuestion.rawValue, true, 0, ["待处理"]),
+    (AnyoneWaitingAuth.rawValue, true, 0, ["待处理"]),
+    (AnyoneReady.rawValue, true, 2, ["未读", "运行中"]),
+    (AnyoneReady.rawValue, true, 0, ["未读"]),
+    (AnyoneReady.rawValue, false, 0, []),
+    (AnyoneRunning.rawValue, true, 1, ["运行中"]),
+    (AnyoneExited.rawValue, true, 1, ["运行中"]),
+    (AnyoneDormant.rawValue, true, 1, []),
+  ])
+  func activityMembership(state: UInt32, unread: Bool, extra: Int, expected: [String]) {
+    var row = Session.make(lifecycle: state, unread: unread)
+    row.extraRunningSubcalls = extra
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [.init(id: 1, name: "Project", root: "/tmp")], sessions: [row], appActive: true)
+    let sidebar = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [1])
+    #expect(sidebar.activity.badges.map { $0.kind.rawValue } == expected)
+    #expect(sidebar.activityItems.map { $0.kind.rawValue } == Array(expected.prefix(1)))
+  }
+
+  @Test func foregroundAgentAndRunningChildrenContributeSeparateActivity() {
+    var row = Session.make(agentKind: "shell", lifecycle: AnyoneReady.rawValue)
+    row.shellAgent = .init(kind: "codex", status: AnyoneWaitingAuth.rawValue)
+    let running = Session.make(lifecycle: AnyoneRunning.rawValue)
+    let unread = Session.make(unread: true)
+    var snapshot = WorkspaceSnapshot.make(
+      projects: [.init(id: 1, name: "Project", root: "/tmp")], sessions: [running, unread, row],
+      runningCount: 1, appActive: true)
+    snapshot.subcallsBySession[row.id] = [
+      .make(session: row.id, agentKind: "pi")
+    ]
+    let sidebar = WorkspaceSidebarContent(snapshot: snapshot)
+    #expect(sidebar.activity.working == [running.id, row.id])
+    #expect(sidebar.activity.waiting == [row.id])
+    #expect(sidebar.activity.completed == [unread.id])
+    #expect(sidebar.activity.next == row.id)
+    #expect(sidebar.activityItems.map(\.id) == [row.id, unread.id, running.id])
+  }
+
 }

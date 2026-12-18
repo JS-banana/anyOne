@@ -160,44 +160,47 @@ fn older_codex_uses_token_count_as_response_end() {
 }
 
 #[test]
-fn pi_dedupes_response_ids_including_nonadjacent_and_uses_both_timings() {
-    let mut usage = Usage::default();
-    read(
-        &mut usage,
-        AgentKind::Pi,
-        r#"
+fn pi_and_agy_count_only_valid_responses_and_use_vendor_timings() {
+    // pi dedupes response ids including nonadjacent and uses both timings
+    let pi = r#"
 {"type":"message","message":{"role":"assistant","model":"first","responseId":"r","durationMs":4000,"usage":{"input":5,"cacheRead":7,"cacheWrite":9,"output":400,"reasoning":100}}}
 {"type":"message","timestamp":"1970-01-01T00:00:11Z","message":{"role":"assistant","model":"second","responseId":null,"timestamp":9000,"usage":{"input":2,"output":800}}}
 {"type":"message","message":{"role":"assistant","model":"second","responseId":"r","durationMs":1,"usage":{"output":5000}}}
 {"type":"message","message":{"role":"assistant","responseId":null,"durationMs":1,"usage":{"input":14,"output":199}}}
 {"type":"model_change","message":{"role":"assistant","model":"ignored","usage":{"output":9000}}}
-"#,
-    );
-    assert_eq!(usage.tokens, Tokens::new(21, 7, 9, 1399, 100));
-    assert_eq!(usage.context, 14);
-    assert_eq!(usage.model.as_deref(), Some("second"));
-    assert_eq!(usage.rate(), 200.0);
-}
-
-#[test]
-fn agy_uses_monotonic_steps_next_step_seconds_and_ignores_errors() {
-    let mut usage = Usage::default();
-    read(
-        &mut usage,
-        AgentKind::Agy,
-        r#"
+"#;
+    // agy uses monotonic steps next step seconds and ignores errors
+    let agy = r#"
 {"type":"PLANNER_RESPONSE","step_index":5,"status":"DONE","created_at":"2026-12-05T00:00:00Z","model":"neon","input_tokens":21,"cache_read_tokens":18,"output_tokens":600,"tool_calls":[{"body":"private"}]}
 {"type":"PLANNER_RESPONSE","step_index":3,"created_at":"2026-12-05T00:00:02Z","output_tokens":9000}
 {"type":"GENERIC","step_index":6,"created_at":"2026-12-05T00:00:03Z"}
 {"type":"PLANNER_RESPONSE","step_index":7,"status":"ERROR","model":"ignored","output_tokens":262144}
 {"type":"PLANNER_RESPONSE","step_index":8,"status":"DONE","model":"carbon","input_tokens":60,"output_tokens":900,"created_at":"2026-12-05T00:00:10Z","tool_calls":[]}
 {"type":"GENERIC","step_index":9,"created_at":"2026-12-05T00:00:11Z"}
-"#,
-    );
-    assert_eq!(usage.tokens, Tokens::new(81, 18, 0, 1500, 0));
-    assert_eq!(usage.context, 60);
-    assert_eq!(usage.model.as_deref(), Some("carbon"));
-    assert_eq!(usage.rate(), 200.0);
+"#;
+    for (kind, records, tokens, context, model) in [
+        (
+            AgentKind::Pi,
+            pi,
+            Tokens::new(21, 7, 9, 1399, 100),
+            14,
+            "second",
+        ),
+        (
+            AgentKind::Agy,
+            agy,
+            Tokens::new(81, 18, 0, 1500, 0),
+            60,
+            "carbon",
+        ),
+    ] {
+        let mut usage = Usage::default();
+        read(&mut usage, kind, records);
+        assert_eq!(usage.tokens, tokens, "{kind:?}");
+        assert_eq!(usage.context, context, "{kind:?}");
+        assert_eq!(usage.model.as_deref(), Some(model), "{kind:?}");
+        assert_eq!(usage.rate(), 200.0, "{kind:?}");
+    }
 }
 
 #[test]

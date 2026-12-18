@@ -20,18 +20,14 @@ fn shell(script: &str, cwd: &Path) -> Pty {
     Pty::spawn(command(&["/bin/sh", "-c", script], cwd), TEST_SIZE, &[]).unwrap()
 }
 
-fn eventually<T>(mut check: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Some(value) = check() {
-            return value;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "test process did not reach the expected state"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
+#[track_caller]
+fn eventually<T>(check: impl FnMut() -> Option<T>) -> T {
+    crate::poll::until(
+        Instant::now() + Duration::from_secs(3),
+        Duration::from_millis(2),
+        check,
+    )
+    .expect("test process did not reach the expected state")
 }
 
 fn assert_pid_gone(pid: libc::pid_t) {
