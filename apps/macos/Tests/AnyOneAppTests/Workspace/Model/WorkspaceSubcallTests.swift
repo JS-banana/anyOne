@@ -101,12 +101,14 @@ struct WorkspaceSubcallTests {
     #expect(yellow?.warning?.message(line: nil) == "管道未关闭，45 秒无输出，可能在等输入")
   }
 
-  @Test func durationClampsFutureStartsAndStopsAtEnd() {
-    for (age, expected) in [
-      (-1.0, "0s"), (59, "59s"), (60, "1m"), (3_660, "1h 1m"), (90_000, "1d 1h"),
-    ] {
-      #expect(WorkspacePresentation.subcallDuration(call(age: age), now: now) == expected)
-    }
+  @Test(arguments: [
+    (-1.0, "0s"), (59, "59s"), (60, "1m"), (3_660, "1h 1m"), (90_000, "1d 1h"),
+  ])
+  func durationClampsFutureStarts(age: TimeInterval, expected: String) {
+    #expect(WorkspacePresentation.subcallDuration(call(age: age), now: now) == expected)
+  }
+
+  @Test func durationStopsAtEnd() {
     let ended = call(age: 140, endedAgo: 100)
     #expect(WorkspacePresentation.subcallDuration(ended, now: now.addingTimeInterval(500)) == "40s")
   }
@@ -158,12 +160,11 @@ struct WorkspaceSubcallTests {
     endedAgo: TimeInterval? = nil, warning: UInt32 = AnyoneSubcallNoWarning.rawValue,
     warningLine: String? = nil
   ) -> WorkspaceSnapshot.Subcall {
-    .init(
-      id: id, session: UUID(), pid: 1, agentKind: agent, model: model, effort: "high", cwd: "/tmp",
+    .make(
+      id: id, pid: 1, agentKind: agent, model: model, effort: "high",
       startedAt: now.addingTimeInterval(-age),
       endedAt: endedAgo.map { now.addingTimeInterval(-$0) },
-      cpuNS: 0, stdinKind: AnyoneSubcallStdinOther.rawValue,
-      stdoutPath: nil, stderrPath: nil, resultPath: nil, warning: warning, warningLine: warningLine)
+      stdinKind: AnyoneSubcallStdinOther.rawValue, warning: warning, warningLine: warningLine)
   }
 
   private func copySnapshot(

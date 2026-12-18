@@ -1,7 +1,8 @@
 use anyone_core::git::{ProjectIdentity, discover_project};
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+#[path = "support/slow_git.rs"]
+mod slow_git;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -185,20 +186,7 @@ fn canonicalizes_non_git_directories_and_tmp_aliases() {
 fn timeout_kills_git_and_its_child_and_returns_non_git_identity() {
     let temp = Builder::new().tempdir_in("/tmp").unwrap();
     let dir = temp.path();
-    let fake = dir.join("git");
-    fs::write(
-        &fake,
-        b"#!/bin/sh\n\
-        [ \"$1\" = --no-optional-locks ] && [ \"$GIT_TERMINAL_PROMPT\" = 0 ] && \
-        [ \"$GIT_OPTIONAL_LOCKS\" = 0 ] || exit 1\n\
-        if read -r input; then exit 1; fi\n\
-        printf '%s\\n' \"$$\" > \"${0%/*}/leader.pid\"\n\
-        /bin/sleep 5 &\n\
-        printf '%s\\n' \"$!\" > \"${0%/*}/child.pid\"\n\
-        wait\n",
-    )
-    .unwrap();
-    fs::set_permissions(fake, fs::Permissions::from_mode(0o700)).unwrap();
+    slow_git::install(dir);
     let start = Instant::now();
     let result = discover_project(dir, &env_for(dir, dir)).unwrap();
     let elapsed = start.elapsed();

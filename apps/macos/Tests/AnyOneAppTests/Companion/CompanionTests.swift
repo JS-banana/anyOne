@@ -15,20 +15,17 @@ struct CompanionTests {
     _ id: UUID, _ phase: UInt32, core: UInt64? = 10, unread: Bool = false, displaced: Bool = false,
     agent: String = "pi"
   ) -> WorkspaceSnapshot.Session {
-    .init(
-      id: id, projectID: 1, cwd: "/tmp", agentKind: agent, profileID: nil,
-      model: nil, effort: nil, optionAsAlt: 0, title: nil, lifecycle: phase,
-      unread: unread, coreID: core, exitCode: nil, exitSignal: nil, lastError: nil,
-      visible: false, displaced: displaced, createdAt: .distantPast, lastActiveAt: .distantPast)
+    .make(
+      id: id, agentKind: agent, lifecycle: phase, unread: unread, coreID: core, displaced: displaced
+    )
   }
 
   private func snapshot(
     _ sessions: [WorkspaceSnapshot.Session], focused: UUID? = nil, active: Bool = true
   ) -> WorkspaceSnapshot {
-    .init(
-      projects: [.init(id: 1, name: "Demo", root: "/tmp")], profiles: [], sessions: sessions,
-      runningCount: 0, preventSleep: false, focused: focused, appActive: active,
-      environmentRefresh: nil)
+    .make(
+      projects: [.init(id: 1, name: "Demo", root: "/tmp")], sessions: sessions, focused: focused,
+      appActive: active)
   }
 
   @Test func noticesShowOnlyAllowedLabelsAndAreBoundToTheOriginalAttachment() throws {
@@ -209,13 +206,6 @@ struct CompanionTests {
     #expect(content.groups[0].foldedActivity?.label == "1 待处理")
     var visited: [UUID] = []
     panel.onVisit = { visited.append($0) }
-    func key(_ code: UInt16, repeatKey: Bool = false) throws -> NSEvent {
-      try #require(
-        NSEvent.keyEvent(
-          with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
-          context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: repeatKey,
-          keyCode: code))
-    }
     #expect(try panel.handle(key(125)))
     #expect(visited.isEmpty)
     panel.receive(.init(snapshot: snapshot([child, done])))
@@ -256,22 +246,18 @@ struct CompanionTests {
       owner?.handlePopoverKey = nil
     }
     for code: UInt16 in [36, 76] {
-      func key(_ type: NSEvent.EventType, repeating: Bool = false) throws -> NSEvent {
-        try #require(
-          NSEvent.keyEvent(
-            with: type, location: .zero, modifierFlags: [], timestamp: 1,
-            windowNumber: owner.windowNumber, context: nil, characters: "\r",
-            charactersIgnoringModifiers: "\r", isARepeat: repeating, keyCode: code))
+      func enter(_ type: NSEvent.EventType, repeating: Bool = false) throws -> NSEvent {
+        try key(code, "\r", type: type, repeatKey: repeating, windowNumber: owner.windowNumber)
       }
       received.removeAll()
       owner.handlePopoverKey = panel.handle
-      owner.sendEvent(try key(.keyDown))
+      owner.sendEvent(try enter(.keyDown))
       #expect(owner.handlePopoverKey == nil)
-      owner.sendEvent(try key(.keyDown, repeating: true))
-      owner.sendEvent(try key(.keyUp))
+      owner.sendEvent(try enter(.keyDown, repeating: true))
+      owner.sendEvent(try enter(.keyUp))
       #expect(received.isEmpty)
-      owner.sendEvent(try key(.keyDown))
-      owner.sendEvent(try key(.keyUp))
+      owner.sendEvent(try enter(.keyDown))
+      owner.sendEvent(try enter(.keyUp))
       #expect(received.count == 2)
     }
     #expect(visits == 2)
@@ -555,10 +541,7 @@ struct CompanionTests {
       #expect(!terminal.hasPendingInput)
       resumed += 1
     }
-    let deadline = ContinuousClock.now + .seconds(3)
-    while terminal.hasPendingInput && .now < deadline {
-      try await Task.sleep(for: .milliseconds(5))
-    }
+    try await poll(until: { !terminal.hasPendingInput }, timeout: .seconds(3))
     #expect(resumed == 1 && terminal.onInputDrained == nil)
   }
 

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    io::test_support::{Embedded, eventually, temp},
     store,
+    test_support::{Embedded, eventually, temp},
 };
 use std::{
     fs,
@@ -973,7 +973,7 @@ while [ ! -e finish ]; do /bin/sleep .025; done
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let runtime = daemon.runtime(Box::new(|_, _| {}));
-    let uuid = crate::io::new_uuid().unwrap();
+    let uuid = crate::test_support::uuid();
     let spawned = runtime.spawn_resolved(uuid, crate::agents::LaunchSpec {
         argv: ["/bin/sh", "-c", r#"
             ./codex exec --ephemeral -m gpt-sol -c model_reasoning_effort=high -o result </dev/null >stdout 2>stderr &
@@ -1199,19 +1199,10 @@ fn history_commands_copy_rows_and_return_session_ids_and_status() {
     let temp = temp();
     let home = temp.path();
     fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
-    let uuid = crate::io::new_uuid().unwrap();
+    let uuid = crate::test_support::uuid();
     let id = std::str::from_utf8(uuid.as_bytes()).unwrap();
     let (mut store, _) = store::Store::open_at(home).unwrap();
-    let project = store
-        .insert_project(&store::ProjectFields {
-            key: "history".into(),
-            name: "项目".into(),
-            root_path: home.to_str().unwrap().into(),
-            git_common_dir: None,
-            sort_order: 0,
-            created_at: 1,
-        })
-        .unwrap();
+    let project = crate::test_support::project(&mut store, home, "history", "项目");
     store
         .insert_session(&store::NewSession {
             id,
@@ -1390,7 +1381,7 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
 
 #[test]
 fn workspace_session_exposes_observed_usage_during_callback() {
-    let uuid = crate::io::new_uuid().unwrap();
+    let uuid = crate::test_support::uuid();
     let mut snapshot = state::WorkspaceSnapshot {
         companion: state::CompanionSnapshot {
             today: 12,

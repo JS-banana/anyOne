@@ -1,0 +1,222 @@
+import AppKit
+import CAnyoneCore
+import Foundation
+import Testing
+
+@testable import AnyOneApp
+
+extension WorkspaceIntegrationTests {
+  @Test @MainActor func subcallPresetOpensFreshSessionInItsDirectoryOnlyAfterChoice() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let outcome = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let parent) = outcome else { throw WorkspaceTestError.unexpectedOutcome }
+      var snapshot = try #require(workspace.snapshot)
+      let call = WorkspaceSnapshot.Subcall.make(
+        id: 9, session: parent, cwd: cwd.path, startedAt: Date())
+      snapshot.subcallsBySession[parent] = [call]
+      window.updateWorkspace(snapshot)
+      window.openSubcall(call)
+      let picker = try #require(window.profilePicker(for: call))
+      picker.select(preset.id)
+      #expect(picker.fromSubcall)
+      #expect(picker.directory == cwd.path)
+      #expect(picker.canUse(preset))
+      #expect(workspace.snapshot?.sessions.count == 1 && workspace.snapshot?.projects.count == 1)
+      window.updateWorkspace(try #require(workspace.snapshot))
+      #expect(!picker.canUse(preset))
+      picker.start()
+      #expect(!picker.isCurrent)
+      #expect(workspace.snapshot?.sessions.count == 1)
+      window.updateWorkspace(snapshot)
+      window.openSubcall(call)
+      let current = try #require(window.profilePicker(for: call))
+      current.select(preset.id)
+      try #require(current.canUse(preset))
+      current.start()
+      try await poll { window.selectedSession?.cwd == cwd.path }
+      let session = try #require(window.selectedSession)
+      #expect(session.id != parent && session.profileID == preset.id)
+      #expect(session.agentKind == "shell" && session.title == nil)
+      #expect(workspace.snapshot?.sessions.count == 2)
+      #expect(window.subcallDrawer == nil)
+    }
+  }
+
+  @Test @MainActor func presetPickerValidatesAndLaunchesItsChoice() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let snapshot = try #require(workspace.snapshot)
+      let picker = try #require(window.profilePicker(for: project.id, cwd: cwd.path))
+      picker.select(preset.id)
+      #expect(!picker.fromSubcall && picker.canUse(preset))
+      var destination: SettingsDestination?
+      window.onOpenSettings = { destination = $0 }
+      picker.onEdit()
+      #expect(destination == .profiles(preset.id))
+      #expect(picker.directory == cwd.path)
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
+
+      window.updateWorkspace(
+        WorkspaceSnapshot.make(projects: snapshot.projects))
+      let empty = try #require(window.profilePicker(for: project.id, cwd: nil))
+      empty.onEdit()
+      #expect(destination == .profiles(nil))
+
+      for (projects, profiles) in [
+        (snapshot.projects, snapshot.profiles.filter { $0.id != preset.id }),
+        (snapshot.projects.filter { $0.id != project.id }, snapshot.profiles),
+      ] {
+        window.updateWorkspace(
+          WorkspaceSnapshot.make(projects: projects, profiles: profiles))
+        #expect(!picker.canUse(preset))
+      }
+
+      window.updateWorkspace(snapshot)
+      let shortcuts = try #require(window.workspaceMenus().first?.submenu)
+      let newItem = try #require(shortcuts.item(withTitle: "新建会话"))
+      shortcuts.update()
+      #expect(newItem.title == "在「\(project.name)」新建会话")
+
+      try #require(picker.canUse(preset))
+      picker.start()
+      picker.start()
+      try await poll { window.selection != nil }
+      #expect(workspace.snapshot?.sessions.count == 1)
+      let session = try #require(window.selectedSession)
+      #expect(session.projectID == project.id)
+      #expect(session.profileID == preset.id)
+      #expect(session.cwd == cwd.path)
+    }
+  }
+
+  @Test @MainActor func aProjectRootAliasKeepsItsLaunchPathAndShowsProjectContext() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let root = URL(filePath: project.root, directoryHint: .isDirectory)
+      let alias = root.deletingLastPathComponent().appendingPathComponent("alias")
+      try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+      window.createSession(project: project.id, cwd: alias.path, profile: preset.id)
+      try await poll {
+        window.titleContent.directory?.path == alias.path
+          && window.titleContent.directory?.isRoot == true
+      }
+      let source = try #require(window.selection)
+      #expect(window.selectedSession?.cwd == alias.path)
+      #expect(window.titleContent.directory?.label == nil)
+      #expect(window.pathMenu()?.item(withTitle: "在此目录新建会话…")?.toolTip == alias.path)
+      window.createSession(project: project.id, cwd: cwd.path, profile: preset.id)
+      try await poll { window.selectedSession?.cwd == cwd.path }
+      #expect(window.titleContent.directory?.isRoot == false)
+      window.selectSession(source)
+      #expect(window.titleContent.directory?.isRoot == true)
+      #expect(workspace.snapshot?.sessions.count == 2)
+    }
+  }
+
+  @Test @MainActor func terminalButtonAndShortcutUseTheProjectOrSelectedWorkingDirectory()
+    async throws
+  {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { window, workspace, project, preset, cwd in
+      window.newTerminal(in: project.id)
+      try await poll { window.selection != nil }
+      let atRoot = try #require(window.selectedSession)
+      #expect(atRoot.cwd == project.root)
+      #expect(atRoot.agentKind == "shell" && atRoot.profileID == preset.id)
+
+      let result = try await submit(
+        .createSession(projectID: project.id, cwd: cwd.path, profileID: preset.id), to: workspace)
+      guard case .session(let id) = result else { throw WorkspaceTestError.unexpectedOutcome }
+      window.selectSession(id)
+      let shortcut = try key(
+        17, "t", modifiers: .command, timestamp: 0, windowNumber: native.windowNumber)
+      #expect(native.performKeyEquivalent(with: shortcut))
+      try await poll { window.selection != id }
+      let next = try #require(window.selectedSession)
+      #expect(next.agentKind == "shell" && next.profileID == preset.id)
+      #expect(next.cwd == cwd.path && next.projectID == project.id)
+      #expect(workspace.snapshot?.sessions.count == 3)
+    }
+  }
+
+  @Test @MainActor func terminalCreationReportsMissingPresetAndOnlyRebuildsOnConfirmation()
+    async throws
+  {
+    try await withWorkspaceWindow { _, workspace, project, preset, cwd in
+      _ = try await submit(.removeProfile(preset.id), to: workspace)
+      do {
+        _ = try await submit(.createTerminal(projectID: project.id, cwd: nil), to: workspace)
+        Issue.record("A missing shell must not fall back to an agent")
+      } catch let error as WorkspaceError {
+        #expect(error == .missingTerminal)
+      }
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
+      #expect(workspace.snapshot?.profiles.contains { $0.agentKind == "shell" } == false)
+      let result = try await submit(
+        .createTerminal(projectID: project.id, cwd: cwd.path, rebuildIfMissing: true), to: workspace
+      )
+      guard case .session(let id) = result else { throw WorkspaceTestError.unexpectedOutcome }
+      let session = try #require(workspace.snapshot?.sessions.first { $0.id == id })
+      #expect(session.cwd == cwd.path && session.agentKind == "shell")
+      let shells = try #require(workspace.snapshot?.profiles.filter { $0.agentKind == "shell" })
+      #expect(shells.count == 1 && shells[0].isDefault && shells[0].id == session.profileID)
+    }
+  }
+
+  @Test @MainActor func finishingCreationPreservesALaterSessionSelection() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let first = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let selected) = first else { throw WorkspaceTestError.unexpectedOutcome }
+
+      window.createSession(project: project.id, cwd: cwd.path, profile: preset.id)
+      window.selectSession(selected)
+      try await poll { workspace.snapshot?.sessions.filter { $0.coreID != nil }.count == 2 }
+      // The state thread sends create's completion before handling this command.
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(window.selection == selected)
+      #expect(workspace.snapshot?.focused == selected)
+    }
+  }
+
+  @Test(arguments: [true, false], [true, false])
+  @MainActor func consecutiveCreationsRespectTheLatestSelectionIntent(
+    olderCompletesFirst: Bool, userSelectsExisting: Bool
+  ) async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let added = try await submit(.addProject(cwd.path), to: workspace)
+      guard case .project(let otherProject) = added, otherProject != project.id
+      else { throw WorkspaceTestError.unexpectedOutcome }
+
+      let existing = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let existingID) = existing else {
+        throw WorkspaceTestError.unexpectedOutcome
+      }
+
+      let finishOlder = window.trackSessionCreation(in: project.id)
+      let finishNewer = window.trackSessionCreation(in: otherProject)
+      if userSelectsExisting { window.selectSession(existingID) }
+      let older = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      let newer = try await submit(
+        .createSession(projectID: otherProject, profileID: preset.id), to: workspace)
+      guard case .session(let newerID) = newer else { throw WorkspaceTestError.unexpectedOutcome }
+
+      if olderCompletesFirst {
+        finishOlder(.success(older))
+        #expect(window.selection == (userSelectsExisting ? existingID : nil))
+        finishNewer(.success(newer))
+      } else {
+        finishNewer(.success(newer))
+        #expect(window.selection == (userSelectsExisting ? existingID : newerID))
+        finishOlder(.success(older))
+      }
+      #expect(window.selection == (userSelectsExisting ? existingID : newerID))
+      #expect(
+        window.selectedSession?.projectID == (userSelectsExisting ? project.id : otherProject))
+    }
+  }
+}

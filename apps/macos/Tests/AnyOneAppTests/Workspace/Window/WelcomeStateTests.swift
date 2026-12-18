@@ -58,10 +58,7 @@ struct WelcomeStateTests {
     let main = MainWindow(size: NSSize(width: width, height: 440))
     defer { main.window.close() }
     func snapshot(_ ids: [Int64]) -> WorkspaceSnapshot {
-      .init(
-        projects: ids.map { .init(id: $0, name: "项目 \($0)", root: "/tmp/\($0)") },
-        profiles: [], sessions: [], runningCount: 0, preventSleep: false,
-        focused: nil, appActive: false, environmentRefresh: nil)
+      .make(projects: ids.map { .init(id: $0, name: "项目 \($0)", root: "/tmp/\($0)") })
     }
     func find(in view: NSView) -> NSHostingView<WorkspaceWelcome>? {
       if let welcome = view as? NSHostingView<WorkspaceWelcome> { return welcome }

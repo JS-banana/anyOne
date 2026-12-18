@@ -1,11 +1,10 @@
 use super::*;
 use crate::{
-    io::test_support::{Embedded, eventually},
     observe::start_time,
+    test_support::{Embedded, append, eventually, temp, uuid},
 };
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
         process::CommandExt,
@@ -14,22 +13,11 @@ use std::{
     sync::Mutex,
 };
 
-fn uuid() -> Uuid {
-    io::new_uuid().unwrap()
-}
-
 fn fingerprint(pid: i32) -> Fingerprint {
     Fingerprint {
         pid,
         started_at: start_time(pid).unwrap().unwrap(),
     }
-}
-
-fn temp() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("ao")
-        .tempdir_in("/tmp")
-        .unwrap()
 }
 
 fn script(dir: &Path, name: &str, contents: &str) {
@@ -47,16 +35,6 @@ fn ready(dir: &Path, name: &str) -> i32 {
         pid.is_some()
     });
     pid.unwrap()
-}
-
-fn append(path: &Path, bytes: &[u8]) {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .unwrap()
-        .write_all(bytes)
-        .unwrap();
 }
 
 struct Group(Child);

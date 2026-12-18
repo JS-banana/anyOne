@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::request as recv_request;
 
 fn pair(queue: &Queue) -> (Socket, UnixStream) {
     let (client, peer) = UnixStream::pair().unwrap();
@@ -11,15 +12,6 @@ fn uuid(last: u8) -> Uuid {
     let mut bytes = *b"12345678-1234-4321-8123-123456789ab0";
     bytes[35] = last;
     Uuid::new(bytes).unwrap()
-}
-
-fn recv_request(peer: &mut UnixStream) -> Request {
-    let mut prefix = [0; 4];
-    peer.read_exact(&mut prefix).unwrap();
-    let mut frame = prefix.to_vec();
-    frame.resize(4 + protocol::frame_len(prefix).unwrap(), 0);
-    peer.read_exact(&mut frame[4..]).unwrap();
-    Request::decode(&frame).unwrap()
 }
 
 #[test]

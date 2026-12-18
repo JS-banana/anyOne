@@ -1,21 +1,77 @@
-use super::{
-    session::DIRTY_INTERVAL,
-    test_support::{Embedded, RealDaemon, eventually},
-    *,
-};
+use super::{session::DIRTY_INTERVAL, *};
 use crate::{
     ffi::{ANYONE_MOUSE_MOTION, AnyoneMouseEvent},
+    test_support::{Embedded, RealDaemon, SIZE, eventually},
     vt::{AnyoneFrame, AnyoneRenderResult, Effects, HOLD_LIMIT, pointer::Scroll},
 };
 use anyoned::protocol::{Exit, MAX_DATA};
 use std::{ffi::OsString, sync::mpsc, thread, time::Duration};
 
-const SIZE: Size = Size {
-    cols: 80,
-    rows: 24,
-    cell_w: 8,
-    cell_h: 16,
-};
+#[test]
+fn concurrent_cold_spawns_share_the_daemon_that_wins_the_lock() {
+    use crate::test_support::{recv, send, wire};
+    use std::{fs, os::unix::net::UnixListener};
+
+    let daemon = RealDaemon::new();
+    let home = daemon.home();
+    let [first, second] = [(); 2].map(|()| daemon.runtime(Box::new(|_, _| {})));
+    let log = home.join("run/anyoned.start.log");
+    // Both clients start the real binary after losing the fake endpoint
+    // during hello. The loser of the lock race must use the winner's socket.
+    fs::create_dir(home.join("run")).unwrap();
+    let path = home.join("run/anyoned.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let spawn = |runtime: &Runtime| {
+        runtime
+            .spawn(Spawn {
+                argv: vec!["/usr/bin/true".into()],
+                cwd: home.into(),
+                size: SIZE,
+            })
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{error:?}; binary={:?}; start.log={:?}",
+                    daemon.executable(),
+                    fs::read_to_string(&log)
+                )
+            })
+            .uuid
+    };
+    let uuids = thread::scope(|scope| {
+        let a = scope.spawn(|| spawn(&first));
+        let b = scope.spawn(|| spawn(&second));
+        let sockets = [(); 2].map(|()| {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            wire::read_frame(&mut socket).unwrap();
+            socket
+        });
+        fs::remove_file(path).unwrap();
+        drop(listener);
+        drop(sockets);
+        [a.join().unwrap(), b.join().unwrap()].map(|uuid| Uuid::new(uuid).unwrap())
+    });
+    eventually(|| {
+        fs::read_to_string(&log).is_ok_and(|log| log.contains("anyoned lock is already held"))
+    });
+    let (mut socket, _) = daemon.peer().unwrap();
+    send(&mut socket, Request::List { request_id: 2 }).unwrap();
+    let Message::Sessions {
+        request_id: 2,
+        sessions,
+    } = recv(&mut socket).unwrap()
+    else {
+        panic!("expected both sessions from the same daemon");
+    };
+    assert_eq!(sessions.len(), uuids.len());
+    assert!(
+        uuids
+            .iter()
+            .all(|uuid| sessions.iter().any(|session| session.uuid == *uuid))
+    );
+}
 
 fn screen() -> Terminal {
     Terminal::new(SIZE.cols, SIZE.rows).unwrap()

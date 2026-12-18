@@ -1,4 +1,6 @@
 use super::*;
+#[path = "../../../tests/support/slow_git.rs"]
+mod slow_git;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
@@ -334,12 +336,7 @@ fn ten_thousand_untracked_files_keep_only_five_hundred_slots() {
 #[test]
 fn timeout_kills_git_and_its_child_group() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let git = temp.path().join("git");
-    fs::write(
-        &git,
-        b"#!/bin/sh\ncd \"${0%/*}\" || exit 1\n( echo started > started; /bin/sleep 2.3; echo leaked > leaked ) &\nwait\n",
-    ).unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    slow_git::install(temp.path());
     let start = Instant::now();
     assert!(
         collect_changes(

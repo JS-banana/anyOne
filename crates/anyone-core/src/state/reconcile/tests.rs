@@ -1,6 +1,6 @@
 use super::super::tests::{remote_list, row};
 use super::*;
-use crate::io::test_support::{Embedded, eventually};
+use crate::test_support::{Embedded, eventually};
 use anyoned::protocol::Exit;
 
 const GRID: Size = Size {
@@ -22,7 +22,7 @@ fn model(daemon: &Embedded) -> State {
 fn disappearing_orphan_cwd_retries_boundedly_then_closes_the_exit_ring() {
     let daemon = Embedded::new();
     let mut state = model(&daemon);
-    let uuid = io::new_uuid().unwrap();
+    let uuid = crate::test_support::uuid();
     let spawned = state
         .runtime
         .spawn_resolved(
@@ -66,7 +66,7 @@ fn disappearing_orphan_cwd_retries_boundedly_then_closes_the_exit_ring() {
 fn changed_pid_start_time_rejects_a_stale_adoption_job() {
     let daemon = Embedded::new();
     let mut state = model(&daemon);
-    let uuid = io::new_uuid().unwrap();
+    let uuid = crate::test_support::uuid();
     let pid = std::process::id() as i32;
     let observed = observe::start_time(pid).unwrap().unwrap();
     let cwd = state.home.clone();
@@ -125,18 +125,8 @@ fn closing_inventory_backoff_survives_occupied_uuid_errors_and_disconnect() {
     let daemon = Embedded::new();
     let mut state = model(&daemon);
     let home = state.home.clone();
-    let uuid = io::new_uuid().unwrap();
-    let project = state
-        .store
-        .insert_project(&store::ProjectFields {
-            key: "closing".into(),
-            name: "Closing".into(),
-            root_path: home.to_str().unwrap().into(),
-            git_common_dir: None,
-            sort_order: 0,
-            created_at: 1,
-        })
-        .unwrap();
+    let uuid = crate::test_support::uuid();
+    let project = crate::test_support::project(&mut state.store, &home, "closing", "Closing");
     let saved = insert_session(
         &mut state.store,
         uuid,
@@ -194,19 +184,10 @@ fn closing_inventory_backoff_survives_occupied_uuid_errors_and_disconnect() {
 fn closing_an_uncertain_spawn_waits_for_inventory_before_archiving() {
     let daemon = Embedded::new();
     let mut state = model(&daemon);
-    let project = state
-        .store
-        .insert_project(&store::ProjectFields {
-            key: "uncertain".into(),
-            name: "Uncertain".into(),
-            root_path: state.home.to_str().unwrap().into(),
-            git_common_dir: None,
-            sort_order: 0,
-            created_at: 1,
-        })
-        .unwrap();
+    let project =
+        crate::test_support::project(&mut state.store, &state.home, "uncertain", "Uncertain");
     for exists in [false, true] {
-        let uuid = io::new_uuid().unwrap();
+        let uuid = crate::test_support::uuid();
         let mut record = insert_session(
             &mut state.store,
             uuid,

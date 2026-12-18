@@ -120,11 +120,7 @@ struct TerminalPointerTests {
     let view = TerminalView(argv: [])
     view.setMouseMode(TerminalMouseMode(reporting: true, motion: false))
     func shift(_ flags: NSEvent.ModifierFlags) throws -> NSEvent {
-      try #require(
-        NSEvent.keyEvent(
-          with: .flagsChanged, location: .zero, modifierFlags: flags, timestamp: 0,
-          windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
-          isARepeat: false, keyCode: 0x38))
+      try key(0x38, "", modifiers: flags, type: .flagsChanged, timestamp: 0)
     }
     #expect(view.pointerStyle == .arrow)
     view.flagsChanged(with: try shift(.shift))
@@ -190,11 +186,7 @@ struct TerminalPointerTests {
       TerminalCursorGeometry(
         frame: AnyoneFrame(), metrics: metrics, scale: 1, textFace: TerminalFonts(scale: 1).textFace
       ))
-    let key = try #require(
-      NSEvent.keyEvent(
-        with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
-        context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false,
-        keyCode: 0))
+    let key = try key(0, "a", timestamp: 0)
     view.handleKeyDown(key) { _ in }
     view.setMarkedText(
       "preedit", selectedRange: .init(location: 0, length: 0), replacementRange: .init())

@@ -1,0 +1,360 @@
+import AppKit
+import CAnyoneCore
+import Dispatch
+import Foundation
+import Metal
+import Testing
+import os
+
+@testable import AnyOneApp
+
+extension WorkspaceIntegrationTests {
+  @Test @MainActor func workspaceOpensAndSwitchesResidentTerminalFrames() async throws {
+    try await withDaemonHome { home in
+      let fixtures = await onUtility { Result { try workspaceFixtures(in: home) } }
+      let (daemon, project, secondCWD) = try fixtures.get()
+      let initial = try await WorkspaceRuntime.open(
+        home: home, daemonURL: daemon, refreshEnvironment: false)
+      let endpoints: (UUID, UUID)
+      do {
+        do {
+          let duplicate = try await WorkspaceRuntime.open(
+            home: home, daemonURL: daemon, refreshEnvironment: false)
+          await duplicate.shutdown()
+          Issue.record("duplicate workspace must not open")
+        } catch {
+          #expect(error as? WorkspaceError == .alreadyRunning)
+        }
+        try await poll { initial.snapshot != nil }
+        #expect(initial.snapshot?.environmentRefresh == nil)
+        let profile = try #require(initial.snapshot?.profiles.first { $0.agentKind == "shell" })
+        #expect(profile.isDefault && profile.optionAsAlt == UInt32(AnyoneAltBoth.rawValue))
+        let added = try await submit(.addProject(project.path), to: initial)
+        guard case .project(let pid) = added else { throw WorkspaceTestError.unexpectedOutcome }
+        let first = try await submit(
+          .createSession(projectID: pid, profileID: profile.id), to: initial)
+        let second = try await submit(
+          .createSession(projectID: pid, cwd: secondCWD.path, profileID: profile.id), to: initial)
+        guard case .session(let a) = first, case .session(let b) = second else {
+          throw WorkspaceTestError.unexpectedOutcome
+        }
+        #expect(initial.snapshot?.sessions.filter { $0.coreID != nil }.count == 2)
+        endpoints = (a, b)
+      } catch {
+        await initial.shutdown()
+        throw error
+      }
+      await initial.shutdown()
+
+      let workspace = try await WorkspaceRuntime.open(
+        home: home, daemonURL: daemon, refreshEnvironment: false)
+      let view = TerminalView(workspace: workspace)
+      let (first, second) = endpoints
+      let test: Result<Void, any Error>
+      do {
+        try await poll { workspace.snapshot?.sessions.filter { $0.coreID != nil }.count == 2 }
+        #expect(workspace.snapshot?.sessions.allSatisfy { !$0.visible } == true)
+        #expect(workspace.snapshot?.projects.first?.name == "项目")
+        #expect(try await submit(.setAppActive(true), to: workspace) == .done)
+        #expect(workspace.snapshot?.appActive == true)
+
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+          pixelFormat: TerminalRenderer.pixelFormat, width: 900, height: 525, mipmapped: false)
+        descriptor.usage = .renderTarget
+        let texture = try #require(device.makeTexture(descriptor: descriptor))
+        view.updateSurface(.init(width: 900, height: 525, scale: 1), attached: true, showing: true)
+        view.bind(to: first)
+        let a = try await waitForBinding(first, view: view, workspace: workspace)
+        let firstCursor = try await firstPaint(view, texture: texture, requireText: true)
+        let identity = try #require(await view.renderIdentity())
+        #expect(identity.1 != 0)
+        view.bind(to: second)
+        let b = try await waitForBinding(second, view: view, workspace: workspace)
+        #expect(a != b)
+        let secondCursor = try await firstPaint(view, texture: texture, requireText: true)
+        #expect(secondCursor.cellFromTop.minX > firstCursor.cellFromTop.minX)
+        let rebound = try #require(await view.renderIdentity())
+        #expect(identity == rebound)
+        try await poll {
+          workspace.snapshot?.sessions.first { $0.id == first }?.visible == false
+            && workspace.snapshot?.sessions.first { $0.id == second }?.visible == true
+        }
+
+        // Run the warmed switch benchmark on demand to avoid a timing assertion
+        // in normal test runs on busy machines. Includes Main↔render queue hops,
+        // the cached frame copy and Metal submission, not display scanout.
+        if ProcessInfo.processInfo.environment["ANYONE_BENCH_SWITCH"] == "1" {
+          var samples: [Double] = []
+          for i in 0..<100 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let (uuid, id) = i.isMultiple(of: 2) ? (first, a) : (second, b)
+            view.bind(to: uuid)
+            _ = await view.renderIdentity()
+            let deadline = ContinuousClock.now + .seconds(1)
+            while view.inputSession?.id != id {
+              guard ContinuousClock.now < deadline else { throw WorkspaceTestError.timeout }
+              await Task.yield()
+            }
+            _ = try await firstPaint(view, texture: texture, requireText: false)
+            samples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+          }
+          samples.sort()
+          let p95 = samples[94]
+          print("workspace resident switch: P95 \(p95) ms (n=\(samples.count))")
+          #expect(p95 < 4)
+        }
+        try await verifyDrawableFailuresAfterRebinding(
+          first: first, second: second, view: view, workspace: workspace, texture: texture)
+        #expect(try await submit(.closeSession(second), to: workspace) == .done)
+        try await poll {
+          workspace.snapshot?.sessions.contains { $0.id == second } == false
+            && view.inputSession == nil
+        }
+        #expect(view.isWorkspaceFrameCovered)
+        try await verifyFailedFocusClearsFrameAndInput(
+          closed: second, live: first, view: view, workspace: workspace, texture: texture)
+        #expect(try await submit(.closeSession(first), to: workspace) == .done)
+        try await poll { workspace.snapshot?.sessions.isEmpty == true }
+        test = .success(())
+      } catch {
+        test = .failure(error)
+      }
+      await withCheckedContinuation { done in view.stop { done.resume() } }
+      await workspace.shutdown()
+      try test.get()
+    }
+  }
+
+  @Test @MainActor func fatalTerminalErrorCoversItsFrameAndKeepsTheWindowBanner() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(window.terminal)
+      // The test owns frame submission, with no display link or automatic first draw.
+      view.removeFromSuperview()
+      let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
+      window.selectSession(first)
+      view.updateSurface(size, attached: true, showing: true)
+      _ = try await waitForBinding(first, view: view, workspace: workspace)
+
+      let device = try #require(MTLCreateSystemDefaultDevice())
+      let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: TerminalRenderer.pixelFormat, width: size.width, height: size.height,
+        mipmapped: false)
+      descriptor.usage = .renderTarget
+      let texture = try #require(device.makeTexture(descriptor: descriptor))
+      _ = try await firstPaint(view, texture: texture, requireText: true)
+      #expect(!view.isWorkspaceFrameCovered)
+
+      workspace.terminalEvent?(.notice(0, .runtimeFailed))
+      let error = try #require(view.workspaceFailure)
+      #expect(view.isWorkspaceFrameCovered)
+      #expect(!view.hasUsableWorkspaceBinding)
+      let content = try #require(window.window.contentView)
+      #expect(visibleLabels(in: content).contains(error))
+      #expect(!visibleLabels(in: view).contains(error))
+
+      window.selectSession(second)
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(window.selection == second)
+      #expect(workspace.snapshot?.focused == first)
+      #expect(view.isWorkspaceFrameCovered && !view.hasUsableWorkspaceBinding)
+      #expect(visibleLabels(in: content).contains(error))
+    }
+  }
+
+  @Test @MainActor func fullWidthDetailsPauseFramesWithoutDetachingTheLivePTY() async throws {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 720, height: 440),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) {
+      controller, workspace, project, preset, cwd in
+      let outcome = try await submit(
+        .createSession(projectID: project.id, cwd: cwd.path, profileID: preset.id), to: workspace)
+      guard case .session(let id) = outcome else { throw WorkspaceTestError.unexpectedOutcome }
+      let terminal = try #require(controller.terminal)
+      let pane = try #require(
+        sequence(first: terminal as NSView, next: { $0.superview })
+          .compactMap { $0 as? WorkspaceTerminalPane }.first)
+      native.setContentSize(NSSize(width: 720, height: 440))
+      controller.selectSession(id)
+      native.contentView?.layoutSubtreeIfNeeded()
+      let core = try await waitForBinding(id, view: terminal, workspace: workspace)
+      try await poll { workspace.snapshot?.sessions.first?.visible == true }
+      let original = terminal.frame
+      let call = WorkspaceSnapshot.Subcall.make(
+        session: id, agentKind: "pi", cwd: cwd.path, startedAt: Date(), stderrPath: "/tmp/output")
+      let drawer = WorkspaceSubcallDrawer(call: call, now: Date())
+      pane.showDrawer(drawer)
+      drawer.focus()
+      try #require(drawer.frame == original)
+      try await poll { workspace.snapshot?.sessions.first?.visible == false }
+      #expect(terminal.inputSession?.id == core && terminal.frame == original)
+      terminal.wake(force: true)
+      let hidden = await draw(terminal) { nil }
+      #expect(hidden == nil)
+
+      native.setContentSize(NSSize(width: 1100, height: 600))
+      native.contentView?.layoutSubtreeIfNeeded()
+      try await poll { workspace.snapshot?.sessions.first?.visible == true }
+      #expect(drawer.frame.width < terminal.frame.width && terminal.inputSession?.id == core)
+      native.setContentSize(NSSize(width: 720, height: 440))
+      native.contentView?.layoutSubtreeIfNeeded()
+      try await poll { workspace.snapshot?.sessions.first?.visible == false }
+      // The fixture echoes bytes with tee. Move the cursor off the first line
+      // so a previously painted frame cannot satisfy the check after reveal.
+      let input = try #require(terminal.inputSession)
+      await onUtility { input.send(.text("\r\n\r\nrevealed")) }
+      pane.showDrawer(nil)
+      try await poll { workspace.snapshot?.sessions.first?.visible == true }
+      #expect(terminal.inputSession?.id == core && terminal.frame == original)
+      let scale = native.backingScaleFactor
+      let device = try #require(MTLCreateSystemDefaultDevice())
+      let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: TerminalRenderer.pixelFormat, width: Int(original.width * scale),
+        height: Int(original.height * scale), mipmapped: false)
+      descriptor.usage = .renderTarget
+      let texture = try #require(device.makeTexture(descriptor: descriptor))
+      // This window has a display link. Either it or the offscreen draw can
+      // submit the frame, after which an unchanged terminal goes idle.
+      let target = OffscreenTexture(value: texture)
+      do {
+        try await poll(
+          until: {
+            if let cell = terminal.cursor?.cellFromTop, cell.minY >= 2 * cell.height, cell.minX > 8
+            {
+              return true
+            }
+            _ = await draw(terminal) { TerminalRenderer.Surface(texture: target.value) }
+            return false
+          }, interval: .milliseconds(1))
+      } catch WorkspaceTestError.timeout {
+        Issue.record("The revealed PTY did not paint its new cursor position")
+      }
+    }
+  }
+
+  @MainActor private func verifyDrawableFailuresAfterRebinding(
+    first: UUID, second: UUID, view: TerminalView, workspace: WorkspaceRuntime,
+    texture: any MTLTexture
+  ) async throws {
+    view.bind(to: first)
+    #expect(view.isWorkspaceFrameCovered)
+    _ = try await waitForBinding(first, view: view, workspace: workspace)
+    try await poll {
+      workspace.snapshot?.sessions.first { $0.id == first }?.visible == true
+    }
+    let firstAttempt = await draw(view, surface: { nil })
+    guard case .noSurface = firstAttempt else { throw WorkspaceTestError.unexpectedOutcome }
+    // Drive the display tick only after the retry timer asks for one.
+    try await poll { view.wantsFrame }
+    let retry = await draw(view, surface: { nil })
+    guard case .noSurface = retry else { throw WorkspaceTestError.unexpectedOutcome }
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(!view.wantsFrame && view.isWorkspaceFrameCovered)
+
+    view.bind(to: second)
+    #expect(view.isWorkspaceFrameCovered)
+    _ = try await waitForBinding(second, view: view, workspace: workspace)
+    let offscreen = OffscreenTexture(value: texture)
+    let presented = OSAllocatedUnfairLock(initialState: Optional<Bool>.none)
+    let submission = await draw(view) {
+      TerminalRenderer.Surface(texture: offscreen.value) { command in
+        // Simulate WindowServer skipping scanout after a Metal submission.
+        command.addCompletedHandler { _ in presented.withLock { $0 = false } }
+      }
+    }
+    guard case .submitted = submission else { throw WorkspaceTestError.unexpectedOutcome }
+    #expect(!view.isWorkspaceFrameCovered)
+    let probe = await draw(view, surface: { nil })
+    guard case .idle(blinking: false) = probe else { throw WorkspaceTestError.unexpectedOutcome }
+    try await poll { presented.withLock { $0 } == false }
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(!view.wantsFrame && !view.isWorkspaceFrameCovered)
+  }
+
+  @MainActor private func verifyFailedFocusClearsFrameAndInput(
+    closed: UUID, live: UUID, view: TerminalView, workspace: WorkspaceRuntime,
+    texture: any MTLTexture
+  ) async throws {
+    view.bind(to: live)
+    let id = try await waitForBinding(live, view: view, workspace: workspace)
+    _ = try await firstPaint(view, texture: texture, requireText: true)
+    #expect(!view.isWorkspaceFrameCovered && view.acceptsWrites)
+    view.bind(to: nil)
+    #expect(view.isWorkspaceFrameCovered && view.inputSession == nil && !view.acceptsWrites)
+
+    var failures: [(UUID, WorkspaceError)] = []
+    view.onFocusFailure = { failures.append(($0, $1)) }
+    defer { view.onFocusFailure = nil }
+    view.bind(to: closed)
+    view.bind(to: live)
+    // The state thread handles this after the pending focus attempts. The
+    // failed result for the old selection must not clear the new binding.
+    _ = try await submit(.setAppActive(true), to: workspace)
+    #expect(failures.isEmpty)
+    _ = try await waitForBinding(live, view: view, workspace: workspace)
+    _ = try await firstPaint(view, texture: texture, requireText: true)
+    #expect(!view.isWorkspaceFrameCovered)
+
+    view.bind(to: closed)
+    #expect(view.isWorkspaceFrameCovered && view.inputSession == nil && !view.acceptsWrites)
+    view.insertText(
+      "must-not-reach-old-pty", replacementRange: NSRange(location: NSNotFound, length: 0))
+    try await poll { !failures.isEmpty }
+    #expect(failures.count == 1 && failures.first?.0 == closed)
+    #expect(failures.first?.1.status == UInt32(AnyoneWorkspaceNotFound.rawValue))
+    let labels = view.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+    #expect(labels.contains("会话不存在或已关闭"))
+    #expect(view.isWorkspaceFrameCovered && view.inputSession == nil && !view.acceptsWrites)
+
+    let runtime = try #require(workspace.terminalRuntime)
+    let screen = await onUtility {
+      let marker = "after-failed-focus"
+      TerminalInputSession(runtime: runtime, id: id).send(.text(marker))
+      var text = ""
+      _ = pollOnWorker(
+        until: {
+          text = screenText(runtime.raw, id) ?? ""
+          return text.contains(marker)
+        }, interval: 0.01)
+      return text
+    }
+    #expect(screen.contains("after-failed-focus") && !screen.contains("must-not-reach-old-pty"))
+  }
+
+  @MainActor func firstPaint(
+    _ view: TerminalView, texture: any MTLTexture, requireText: Bool
+  )
+    async throws -> TerminalCursorGeometry
+  {
+    let offscreen = OffscreenTexture(value: texture)
+    var painted: TerminalCursorGeometry?
+    try await poll(
+      until: {
+        let result = await draw(view) {
+          TerminalRenderer.Surface(texture: offscreen.value)
+        }
+        guard case .submitted(let cursor) = result, !requireText || cursor.cellFromTop.minX > 8
+        else {
+          return false
+        }
+        painted = cursor
+        return true
+      }, interval: .milliseconds(1))
+    return try #require(painted)
+  }
+
+  @MainActor func draw(
+    _ view: TerminalView, surface: @escaping @Sendable () -> TerminalRenderer.Surface?
+  ) async -> TerminalRenderer.Outcome? {
+    await withCheckedContinuation { done in
+      view.requestFrame(completed: { done.resume(returning: $0) }, surface: surface)
+    }
+  }
+}
+
+// Only the serial render queue uses the texture as a render target.
+private struct OffscreenTexture: @unchecked Sendable { let value: any MTLTexture }

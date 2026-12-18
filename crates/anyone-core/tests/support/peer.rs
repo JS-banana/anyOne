@@ -1,9 +1,7 @@
+#[path = "../../../anyoned/tests/support/wire.rs"]
+mod wire;
 use anyoned::protocol::{self, Message, Request, Session};
-use std::{
-    io::{Read, Write},
-    os::unix::net::UnixStream,
-    path::Path,
-};
+use std::{os::unix::net::UnixStream, path::Path};
 
 pub struct Peer(pub UnixStream);
 
@@ -30,16 +28,11 @@ impl Peer {
     }
 
     pub fn send(&mut self, request: Request) {
-        self.0.write_all(&request.encode().unwrap()).unwrap();
+        wire::send(&mut self.0, request).unwrap();
     }
 
     pub fn recv(&mut self) -> Message {
-        let mut prefix = [0; 4];
-        self.0.read_exact(&mut prefix).unwrap();
-        let mut frame = vec![0; 4 + protocol::frame_len(prefix).unwrap()];
-        frame[..4].copy_from_slice(&prefix);
-        self.0.read_exact(&mut frame[4..]).unwrap();
-        Message::decode(&frame).unwrap()
+        wire::recv(&mut self.0).unwrap()
     }
 
     pub fn list(&mut self) -> Vec<Session> {

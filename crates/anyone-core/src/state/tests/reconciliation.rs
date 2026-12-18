@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn insert_missing(home: &Path, cwd: &Path, state: &str) -> Uuid {
     let (mut store, _) = store::Store::open_at(home).unwrap();
-    let uuid = io::new_uuid().unwrap();
+    let uuid = crate::test_support::uuid();
     let project = store
         .insert_project(&store::ProjectFields {
             key: format!("missing-{}", model::uuid_text(&uuid)),
@@ -157,7 +157,7 @@ fn usage(pid: i32) -> libc::rusage_info_v4 {
 
 #[test]
 fn reopening_ten_full_rings_finishes_invisibly_before_the_io_barrier() {
-    let daemon = crate::io::test_support::RealDaemon::new();
+    let daemon = crate::test_support::RealDaemon::new();
     let f = Fixture::new(daemon.home());
     seed_full_rings(&f, daemon.executable());
     let pid = std::process::id() as i32;
@@ -214,7 +214,7 @@ fn bundled_app_and_daemon_idle_after_ten_full_rings() {
 
     let executable =
         std::env::var_os("ANYONE_BENCH_APP").expect("absolute bundled executable path");
-    let daemon = crate::io::test_support::RealDaemon::new();
+    let daemon = crate::test_support::RealDaemon::new();
     let f = Fixture::new(daemon.home());
     seed_full_rings(&f, daemon.executable());
     let (mut store, _) = store::Store::open_at(&f.home).unwrap();

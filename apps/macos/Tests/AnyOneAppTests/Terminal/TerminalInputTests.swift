@@ -20,18 +20,6 @@ private func usesUSKeyLayout() -> Bool {
 struct TerminalInputTests {
   private let notFound = NSRange(location: NSNotFound, length: 0)
 
-  private func key(
-    _ code: UInt16, _ characters: String, ignoring: String? = nil,
-    modifiers: NSEvent.ModifierFlags = [], type: NSEvent.EventType = .keyDown,
-    repeatKey: Bool = false
-  ) throws -> NSEvent {
-    try #require(
-      NSEvent.keyEvent(
-        with: type, location: .zero, modifierFlags: modifiers, timestamp: 1,
-        windowNumber: 0, context: nil, characters: characters,
-        charactersIgnoringModifiers: ignoring ?? characters, isARepeat: repeatKey, keyCode: code))
-  }
-
   private func string(_ text: AnyoneText) -> String {
     String(decoding: UnsafeBufferPointer(start: text.ptr, count: text.len), as: UTF8.self)
   }
@@ -513,21 +501,23 @@ struct TerminalInputTests {
       return
     }
     #expect(attached == uuid.lowercased())
-    for (args, reason) in [
-      (["--sessions", uuid], "--sessions 不接受参数"),
-      (["--attach"], "--attach 需要一个 UUID"),
-      (["--attach", "not-uuid"], "UUID 格式无效：not-uuid"),
-      (["--attach", uuid, "extra"], "--attach 需要一个 UUID"),
-      (["--run", "relative"], "程序必须是绝对路径，收到的是：relative"),
-    ] {
-      do {
-        _ = try LaunchOptions(args)
-        Issue.record("Unexpected valid arguments: \(args)")
-      } catch {
-        #expect(error.diagnostic.contains(reason))
-        #expect(error.diagnostic.contains("用法："))
-        #expect(error.diagnostic.contains(#""$(whence -p claude)""#))
-      }
+  }
+
+  @Test(arguments: [
+    (["--sessions", "00000000-0000-4000-8000-0000000000AF"], "--sessions 不接受参数"),
+    (["--attach"], "--attach 需要一个 UUID"),
+    (["--attach", "not-uuid"], "UUID 格式无效：not-uuid"),
+    (["--attach", "00000000-0000-4000-8000-0000000000AF", "extra"], "--attach 需要一个 UUID"),
+    (["--run", "relative"], "程序必须是绝对路径，收到的是：relative"),
+  ])
+  func invalidLaunchArgumentsIncludeUsage(args: [String], reason: String) {
+    do {
+      _ = try LaunchOptions(args)
+      Issue.record("Unexpected valid arguments: \(args)")
+    } catch {
+      #expect(error.diagnostic.contains(reason))
+      #expect(error.diagnostic.contains("用法："))
+      #expect(error.diagnostic.contains(#""$(whence -p claude)""#))
     }
   }
 }

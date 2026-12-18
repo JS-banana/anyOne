@@ -169,7 +169,7 @@ fn parses_darwin_arguments_without_copying_the_environment() {
 
 #[test]
 fn discovers_node_after_it_rewrites_argv_to_pi() {
-    use crate::{agents::AgentKind, io::test_support::eventually};
+    use crate::{agents::AgentKind, test_support::eventually};
     use processes::{InvocationArgs, Source, Stdout};
 
     let temp = tempfile::Builder::new()
@@ -208,7 +208,7 @@ fn discovers_node_after_it_rewrites_argv_to_pi() {
             })
         })
     });
-    let session = crate::io::new_uuid().unwrap();
+    let session = crate::test_support::uuid();
     let (owner, candidate) = InvocationArgs::new()
         .unwrap()
         .read(pid, Source::Descendant(session))
@@ -230,8 +230,8 @@ fn discovers_node_after_it_rewrites_argv_to_pi() {
 fn session_environment_scan_matches_only_the_exact_marker() {
     let uuid = b"99a48fb0-903d-4f14-878e-201481a3b977";
     let text = std::str::from_utf8(uuid).unwrap();
-    let child = Sleeper(crate::io::test_support::session_marker_child(text));
-    crate::io::test_support::eventually(|| {
+    let child = Sleeper(crate::test_support::session_marker_child(text));
+    crate::test_support::eventually(|| {
         matches!(session_process(uuid), Ok(SessionProcess::Running))
     });
     let absent = b"99a48fb0-903d-4f14-878e-201481a3b978";

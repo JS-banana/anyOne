@@ -1,10 +1,8 @@
 use super::*;
 use crate::{
     agents::tap_executable,
-    io::{
-        Error, RemoteEvent, RestartList, Runtime,
-        test_support::{RealDaemon, eventually, recv, send, temp},
-    },
+    io::{Error, RemoteEvent, RestartList, Runtime},
+    test_support::{RealDaemon, eventually, recv, send, temp},
 };
 use anyoned::protocol::{Size, Uuid};
 use std::{

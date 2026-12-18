@@ -181,7 +181,7 @@ fn filled_history(rt: &Runtime, id: u64) -> (u64, u64) {
 #[test]
 #[ignore = "release multi-PTY footprint benchmark through anyoned"]
 fn bench_memory() {
-    use crate::io::test_support::{recv, send};
+    use crate::test_support::{recv, send};
     use anyoned::{
         protocol::{Message, Request},
         ring::CAPACITY,
@@ -451,15 +451,7 @@ fn bench_streaming_cpu() {
     const WINDOW: u64 = 10;
     const FRAME_HZ: u32 = 60;
     const LOG_CHUNK: usize = 40_000;
-    let fixtures: [&[u8]; 6] = [
-        PI,
-        include_bytes!("../../../tests/fixtures/claude2.pty.bin"),
-        include_bytes!("../../../tests/fixtures/claude4.pty.bin"),
-        include_bytes!("../../../tests/fixtures/codex2.pty.bin"),
-        include_bytes!("../../../tests/fixtures/agy2.pty.bin"),
-        PI,
-    ];
-    let streams = fixtures.map(fixture);
+    let streams = crate::test_support::STREAMS.map(|(_, bytes)| fixture(bytes));
     let log_line: &[u8; 100] = b"2026-12-01T12:00:00Z INFO worker completed request method=GET path=/health status=200 duration=1ms\r\n";
     let log = fixture(&log_line.repeat(LOG_CHUNK / log_line.len()));
     let (rt, rx) = runtime(&daemon);
@@ -533,7 +525,7 @@ fn bench_streaming_cpu() {
         );
         let report = daemon.home().join(bench_stats::FILE);
         daemon.process().signal(libc::SIGTERM).unwrap();
-        crate::io::test_support::eventually(|| report.is_file());
+        crate::test_support::eventually(|| report.is_file());
         println!(
             "daemon counters (includes setup and teardown):\n{}",
             std::fs::read_to_string(report).unwrap()

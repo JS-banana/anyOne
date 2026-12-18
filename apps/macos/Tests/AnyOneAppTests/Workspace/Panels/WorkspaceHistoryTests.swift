@@ -165,11 +165,4 @@ struct WorkspaceHistoryTests {
       archivedAt: Date(timeIntervalSinceNow: -380), startsNewConversation: fresh)
   }
 
-  private func key(_ code: UInt16) throws -> NSEvent {
-    try #require(
-      NSEvent.keyEvent(
-        with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
-        context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false,
-        keyCode: code))
-  }
 }

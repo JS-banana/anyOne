@@ -11,7 +11,9 @@ mod shell;
 mod status;
 
 use super::*;
-use crate::io::test_support::{Embedded, eventually, recv, send, temp};
+use crate::test_support::{
+    Embedded, SIZE, eventually, hello, recv, respond as reply, send, temp, until, wire,
+};
 use anyoned::protocol::{self, ErrorCode, Exit, Message as Wire, Request, Session as Remote};
 use rusqlite::{Connection, OpenFlags};
 use std::{
@@ -31,12 +33,6 @@ use std::{
 };
 
 const WAIT: Duration = Duration::from_secs(8);
-const SIZE: Size = Size {
-    cols: 80,
-    rows: 24,
-    cell_w: 8,
-    cell_h: 16,
-};
 
 fn script(path: &Path, body: &str) {
     fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -251,17 +247,14 @@ impl Client {
         if let Some(index) = self.queued.iter().position(&mut matches) {
             return self.queued.remove(index).unwrap();
         }
-        let deadline = Instant::now() + timeout;
-        loop {
-            let event = self
-                .events
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|error| panic!("{error}, unmatched events: {:?}", self.queued));
+        until(&self.events, timeout, |event| {
             if matches(&event) {
-                return event;
+                return Some(event);
             }
             self.queued.push_back(event);
-        }
+            None
+        })
+        .unwrap_or_else(|error| panic!("{error}, unmatched events: {:?}", self.queued))
     }
 
     fn snapshot(
@@ -386,14 +379,8 @@ fn request(conn: &mut UnixStream) -> Option<Request> {
         );
         return None;
     }
-    let mut bytes = vec![0; 4 + protocol::frame_len(prefix).unwrap()];
-    bytes[..4].copy_from_slice(&prefix);
-    conn.read_exact(&mut bytes[4..]).unwrap();
+    let bytes = wire::read_payload(conn, prefix).unwrap();
     Some(Request::decode(&bytes).unwrap())
-}
-
-fn reply(conn: &mut UnixStream, message: Wire) {
-    conn.write_all(&message.encode().unwrap()).unwrap();
 }
 
 fn list(conn: &mut UnixStream, sessions: Vec<Remote>) {
@@ -416,15 +403,7 @@ fn empty_list(conn: &mut UnixStream) {
 pub(super) fn remote_list(home: &Path) -> Vec<Remote> {
     let mut socket = UnixStream::connect(home.join("run/anyoned.sock")).unwrap();
     socket.set_read_timeout(Some(WAIT)).unwrap();
-    send(
-        &mut socket,
-        Request::Hello {
-            request_id: 1,
-            protocol: protocol::VERSION,
-            client_version: "probe".into(),
-        },
-    )
-    .unwrap();
+    send(&mut socket, hello("probe")).unwrap();
     assert!(matches!(recv(&mut socket).unwrap(), Wire::Hello { .. }));
     send(&mut socket, Request::List { request_id: 2 }).unwrap();
     match recv(&mut socket).unwrap() {
