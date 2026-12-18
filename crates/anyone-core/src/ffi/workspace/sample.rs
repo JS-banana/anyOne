@@ -244,6 +244,7 @@ pub(super) fn snapshot(variant: usize) -> Option<WorkspaceSnapshot> {
     Some(WorkspaceSnapshot {
         projects: rows(0).map(project).collect(),
         profiles: rows(1).map(profile).collect(),
+        fallback_profile: [Some(80), None, Some(i64::MAX), Some(81)][variant],
         sessions: rows(2).map(|row| session(row, variant)).collect(),
         subcalls: rows(3).map(subcall).collect(),
         quotas: rows(4).map(quota).collect(),

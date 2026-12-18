@@ -456,6 +456,9 @@ pub struct AnyoneWorkspaceSnapshot {
     pub project_count: usize,
     pub profiles: *const AnyoneProfileSnapshot,
     pub profile_count: usize,
+    /// The preset to use when the requested agent kind has no default: the
+    /// Claude default, otherwise the first default by sort order. Zero if none.
+    pub fallback_profile_id: i64,
     pub sessions: *const AnyoneWorkspaceSession,
     pub session_count: usize,
     pub running_count: usize,

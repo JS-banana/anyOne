@@ -222,5 +222,6 @@ import Testing
     #expect(snapshot.system.memUsedBytes == 76)
     #expect(snapshot.system.memTotalBytes == .max)
     #expect(snapshot.historyRevision == 78)
+    #expect(snapshot.fallbackProfileID == [80, nil, .max, 81][variant])
   }
 }

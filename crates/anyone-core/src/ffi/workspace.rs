@@ -382,6 +382,7 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         project_count: projects.len(),
         profiles: array(&profiles),
         profile_count: profiles.len(),
+        fallback_profile_id: snapshot.fallback_profile.unwrap_or_default(),
         sessions: array(&sessions),
         session_count: sessions.len(),
         running_count: snapshot.running_count,

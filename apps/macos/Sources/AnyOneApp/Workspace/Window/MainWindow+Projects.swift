@@ -197,8 +197,8 @@ extension MainWindow {
     case .subcall: fromSubcall = true
     }
     let picker = LaunchPickerState(
-      profiles: snapshot.profiles, preferred: selectedSession?.agentKind, directory: directory,
-      fromSubcall: fromSubcall)
+      profiles: snapshot.profiles, preferred: selectedSession?.agentKind,
+      fallback: snapshot.fallbackProfileID, directory: directory, fromSubcall: fromSubcall)
     picker.canUse = { [weak self] profile in
       guard let self, self.workspace != nil, let current = self.snapshotValue,
         current.profiles.contains(profile)
