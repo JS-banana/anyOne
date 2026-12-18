@@ -807,6 +807,41 @@ struct WorkspaceTitleBarTests {
     #expect(window.snapshotValue == snapshot)
   }
 
+  @Test func lastQuotaExpiryRemovesTheCapsuleAndWidensTheMetrics() async throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 690, height: 440)
+    let native = VisibleWorkspaceWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let window = MainWindow(size: frame.size, nativeWindow: native)
+    defer { window.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
+
+    let selected = populatedSession
+    let clock = Date()
+    let reset = clock.addingTimeInterval(2)
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [project], sessions: [selected], focused: selected.id,
+      quotas: [
+        .init(
+          agentKind: "claude", accountID: 7, window: "5h", usedPercent: 23, resetsAt: reset,
+          observedAt: clock)
+      ], system: system)
+    window.updateWorkspace(snapshot)
+    window.selectSession(selected.id)
+    window.setSystemMetrics(true)
+    window.updateWindowVisibility()
+    try #require(window.snapshotPNG() != nil)
+    try #require(window.titleContent.pools.count == 1)
+    #expect(window.titleDetail == .minimal)
+    // The bar lays itself out again when the capsule goes, with no new snapshot.
+    let waitUntil = reset.addingTimeInterval(10)
+    while window.titleDetail == .minimal, Date() < waitUntil {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(window.titleContent.pools.isEmpty)
+    #expect(window.titleDetail == .full)
+    #expect(window.snapshotValue == snapshot)
+  }
+
   @Test func weekOnlyAndUnavailableObservationsDoNotInventValues() throws {
     var codex = session("codex")
     codex.usage.quotaAccountID = 7
