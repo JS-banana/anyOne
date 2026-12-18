@@ -20,18 +20,6 @@ private func usesUSKeyLayout() -> Bool {
 struct TerminalInputTests {
   private let notFound = NSRange(location: NSNotFound, length: 0)
 
-  private func key(
-    _ code: UInt16, _ characters: String, ignoring: String? = nil,
-    modifiers: NSEvent.ModifierFlags = [], type: NSEvent.EventType = .keyDown,
-    repeatKey: Bool = false
-  ) throws -> NSEvent {
-    try #require(
-      NSEvent.keyEvent(
-        with: type, location: .zero, modifierFlags: modifiers, timestamp: 1,
-        windowNumber: 0, context: nil, characters: characters,
-        charactersIgnoringModifiers: ignoring ?? characters, isARepeat: repeatKey, keyCode: code))
-  }
-
   private func string(_ text: AnyoneText) -> String {
     String(decoding: UnsafeBufferPointer(start: text.ptr, count: text.len), as: UTF8.self)
   }
@@ -78,33 +66,32 @@ struct TerminalInputTests {
     #expect(optionShift.modifierFlags.contains(.option))
   }
 
-  @Test func optionPolicyRoutesOnlyTheConfiguredSideAroundIME() throws {
+  @Test(arguments: [
+    (AnyoneAltBoth.rawValue, [true, true]), (AnyoneAltNone.rawValue, [false, false]),
+    (AnyoneAltLeft.rawValue, [true, false]), (AnyoneAltRight.rawValue, [false, true]),
+  ])
+  func optionPolicyRoutesOnlyTheConfiguredSideAroundIME(policy: UInt32, bypass: [Bool]) throws {
     let view = TerminalView(argv: [])
     let left = NSEvent.ModifierFlags(rawValue: 0x20)
     let right = NSEvent.ModifierFlags(rawValue: 0x40)
-    for (policy, bypass) in [
-      (AnyoneAltBoth, [true, true]), (AnyoneAltNone, [false, false]),
-      (AnyoneAltLeft, [true, false]), (AnyoneAltRight, [false, true]),
-    ] {
-      view.optionAsAlt = UInt32(policy.rawValue)
-      for (side, bypassesIME) in zip([left, right], bypass) {
-        let event = try key(5, "©", ignoring: "g", modifiers: [.option, side])
-        var delivered: NSEvent?
-        var output: [TerminalInputEvent] = []
-        view.sendInput = { output.append($0) }
-        view.handleKeyDown(event) { input in
-          delivered = input
-          view.insertText("©", replacementRange: notFound)
+    view.optionAsAlt = policy
+    for (side, bypassesIME) in zip([left, right], bypass) {
+      let event = try key(5, "©", ignoring: "g", modifiers: [.option, side])
+      var delivered: NSEvent?
+      var output: [TerminalInputEvent] = []
+      view.sendInput = { output.append($0) }
+      view.handleKeyDown(event) { input in
+        delivered = input
+        view.insertText("©", replacementRange: notFound)
+      }
+      #expect((delivered == nil) == bypassesIME)
+      if !bypassesIME {
+        #expect(delivered === event)
+        guard case .key(let encoded) = try #require(output.first) else {
+          Issue.record("native Option should forward the layout text")
+          continue
         }
-        #expect((delivered == nil) == bypassesIME)
-        if !bypassesIME {
-          #expect(delivered === event)
-          guard case .key(let encoded) = try #require(output.first) else {
-            Issue.record("native Option should forward the layout text")
-            continue
-          }
-          #expect(encoded.text == "©")
-        }
+        #expect(encoded.text == "©")
       }
     }
   }
@@ -513,21 +500,23 @@ struct TerminalInputTests {
       return
     }
     #expect(attached == uuid.lowercased())
-    for (args, reason) in [
-      (["--sessions", uuid], "--sessions 不接受参数"),
-      (["--attach"], "--attach 需要一个 UUID"),
-      (["--attach", "not-uuid"], "UUID 格式无效：not-uuid"),
-      (["--attach", uuid, "extra"], "--attach 需要一个 UUID"),
-      (["--run", "relative"], "程序必须是绝对路径，收到的是：relative"),
-    ] {
-      do {
-        _ = try LaunchOptions(args)
-        Issue.record("Unexpected valid arguments: \(args)")
-      } catch {
-        #expect(error.diagnostic.contains(reason))
-        #expect(error.diagnostic.contains("用法："))
-        #expect(error.diagnostic.contains(#""$(whence -p claude)""#))
-      }
+  }
+
+  @Test(arguments: [
+    (["--sessions", "00000000-0000-4000-8000-0000000000AF"], "--sessions 不接受参数"),
+    (["--attach"], "--attach 需要一个 UUID"),
+    (["--attach", "not-uuid"], "UUID 格式无效：not-uuid"),
+    (["--attach", "00000000-0000-4000-8000-0000000000AF", "extra"], "--attach 需要一个 UUID"),
+    (["--run", "relative"], "程序必须是绝对路径，收到的是：relative"),
+  ])
+  func invalidLaunchArgumentsIncludeUsage(args: [String], reason: String) {
+    do {
+      _ = try LaunchOptions(args)
+      Issue.record("Unexpected valid arguments: \(args)")
+    } catch {
+      #expect(error.diagnostic.contains(reason))
+      #expect(error.diagnostic.contains("用法："))
+      #expect(error.diagnostic.contains(#""$(whence -p claude)""#))
     }
   }
 }

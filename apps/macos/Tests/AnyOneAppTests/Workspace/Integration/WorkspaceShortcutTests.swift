@@ -1,0 +1,250 @@
+import AppKit
+import CAnyoneCore
+import Foundation
+import SwiftUI
+import Testing
+
+@testable import AnyOneApp
+
+extension WorkspaceIntegrationTests {
+  @Test @MainActor func escapeAndNumberedShortcutsFollowTheFocusedView() async throws {
+    _ = NSApplication.shared
+    let nativeWindow = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: nativeWindow) {
+      controller, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let terminal = try #require(controller.terminal)
+      let window = controller.window
+      controller.selectSession(first)
+      terminal.updateSurface(
+        TerminalSurfaceSize(width: 900, height: 525, scale: 1), attached: true, showing: true)
+      _ = try await waitForBinding(first, view: terminal, workspace: workspace)
+
+      var snapshot = try #require(workspace.snapshot)
+      let call = WorkspaceSnapshot.Subcall.make(
+        session: first, agentKind: "codex", model: "sol", cwd: cwd.path, startedAt: Date(),
+        stderrPath: "/tmp/sample")
+      snapshot.subcallsBySession[first] = [call]
+      controller.updateWorkspace(snapshot)
+      // The synthetic subcall only populates the UI. Keep the key sequence synchronous.
+      @MainActor func openDrawer() throws -> WorkspaceSubcallDrawer {
+        controller.openSubcall(call)
+        let responder = try #require(window.firstResponder as? NSView)
+        return try #require(
+          sequence(first: responder as NSView, next: { $0.superview })
+            .compactMap { $0 as? WorkspaceSubcallDrawer }.first)
+      }
+      @MainActor func pressNumber(for session: UUID) throws {
+        let index = try #require(controller.visibleSessionIDs.firstIndex(of: session))
+        let number = String(index + 1)
+        let keyCode: UInt16 = index == 0 ? 18 : 19
+        let event = try key(
+          keyCode, number, modifiers: .command, timestamp: 0, windowNumber: window.windowNumber)
+        try #require(window.performKeyEquivalent(with: event))
+      }
+      let escape = try key(53, "\u{1b}", timestamp: 0, windowNumber: window.windowNumber)
+      let terminalEscape = TerminalInputEvent.key(.init(escape, action: UInt32(ANYONE_KEY_PRESS)))
+      var input: [TerminalInputEvent] = []
+      terminal.sendInput = { input.append($0) }
+
+      let clicked = try openDrawer()
+      let reader = try #require(window.firstResponder)
+      controller.restoreTerminalFocusIfNeeded()
+      #expect(window.firstResponder === reader)
+      try #require(window.makeFirstResponder(terminal))
+      window.sendEvent(escape)
+      #expect(input.last == terminalEscape)
+      #expect(clicked.window === window && window.firstResponder === terminal)
+      clicked.focus()
+      input.removeAll()
+      // While the picker owns the gesture the drawer must not handle a fallback Esc.
+      let picker = LaunchPickerState(
+        profiles: [preset], preferred: preset.agentKind, directory: cwd.path, fromSubcall: true)
+      controller.showPicker(picker, at: clicked.bounds, in: clicked, edge: .minY)
+      let current = try #require(panel(LaunchPopover.self, in: controller))
+      let pickerPanel = try #require(panel(NSPopover.self, in: current))
+      pickerPanel.animates = false
+      clicked.focus()
+      try #require(window.firstResponder === reader)
+      #expect(window.handleLogEscape?() == false)
+      let host = try #require(pickerPanel.contentViewController?.view)
+      let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
+      host.addSubview(field)
+      try #require(host.window?.makeFirstResponder(field) == true)
+      field.setMarkedText(
+        "ni", selectedRange: NSRange(location: 2, length: 0),
+        replacementRange: NSRange(location: NSNotFound, length: 0))
+      try #require(field.hasMarkedText())
+      // Stop at the handoff to AppKit. A synthetic key with no input method
+      // would go to the transient popover itself, not to an IME candidate list.
+      #expect(window.handlePopoverKey?(escape) == false)
+      #expect(controller.pickingProfile && clicked.window === window)
+      field.unmarkText()
+      clicked.focus()
+      window.sendEvent(escape)
+      #expect(!controller.pickingProfile && clicked.window === window)
+      clicked.focus()
+      window.sendEvent(escape)
+      #expect(!input.contains(terminalEscape))
+      #expect(clicked.superview == nil && window.firstResponder === terminal)
+
+      let replaced = try openDrawer()
+      controller.openFind()
+      #expect(replaced.superview == nil)
+      try #require(!controller.findBar.isHidden)
+      let editor = try #require(controller.findBar.field.currentEditor())
+      controller.restoreTerminalFocusIfNeeded()
+      #expect(window.firstResponder === editor)
+      window.sendEvent(escape)
+      #expect(controller.findBar.isHidden && window.firstResponder === terminal)
+      #expect(!input.contains(terminalEscape))
+
+      let shortcut = try openDrawer()
+      try pressNumber(for: first)
+      #expect(controller.selection == first && window.firstResponder === terminal)
+      #expect(shortcut.window === window)
+      window.sendEvent(escape)
+      #expect(input.last == terminalEscape && shortcut.window === window)
+      try pressNumber(for: second)
+      #expect(controller.selection == second && window.firstResponder === terminal)
+      #expect(shortcut.superview == nil)
+    }
+  }
+
+  @Test @MainActor func endedAgentDefaultsToContinuationAndKeepsTheOriginalDirectory() async throws
+  {
+    let fixture = #"""
+      #!/bin/sh
+      if [ -f "$HOME/first" ]; then
+        printf 'retained main screen\n'
+        exit 7
+      fi
+      : > "$HOME/first"
+      printf '\033[?1049hwork\033[?1049l'
+      """#
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(claude: fixture, nativeWindow: native) {
+      main, workspace, project, _, cwd in
+      let agent = try #require(workspace.snapshot?.profiles.first { $0.agentKind == "claude" })
+      let created = try await submit(
+        .createSession(projectID: project.id, cwd: cwd.path, profileID: agent.id), to: workspace)
+      guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
+      main.selectSession(id)
+      try await poll { main.agentEnd?.showsPage == true }
+      let first = try #require(main.agentEnd)
+      let toolbar = try #require(
+        native.contentView?.subviews.flatMap(\.subviews)
+          .compactMap { $0 as? NSHostingView<WorkspaceTitleBar> }.first)
+      #expect(!toolbar.rootView.hasTerminal && !main.canFind)
+      #expect(first.reason.contains("退出码 0"))
+      #expect(main.terminal?.isHidden == true)
+      let enter = try key(36, "\r", timestamp: 0, windowNumber: native.windowNumber)
+      let escape = try key(53, "\u{1b}", timestamp: 0, windowNumber: native.windowNumber)
+      main.toggleQuotas()
+      #expect(native.handlePopoverKey?(enter) == false)
+      #expect(native.handlePopoverKey?(escape) == true)
+      #expect(native.handlePopoverKey?(escape) == false)
+      let repeated = try key(
+        36, "\r", repeatKey: true, timestamp: 0, windowNumber: native.windowNumber)
+      #expect(native.handlePopoverKey?(repeated) == false)
+      #expect(main.pendingContinuations.isEmpty)
+      #expect(main.agentEnd?.run == first.run)
+      native.sendEvent(enter)
+      try await poll { main.agentEnd?.reason == "退出码 7" }
+      let second = try #require(main.agentEnd)
+      #expect(!second.showsPage && second.run != first.run)
+      #expect(main.selectedSession?.id == id && main.selectedSession?.cwd == cwd.path)
+      #expect(main.terminal?.isHidden == false)
+      let terminal = try #require(main.terminal)
+      _ = try await waitForBinding(id, view: terminal, workspace: workspace)
+      #expect(!terminal.acceptsWrites)
+      #expect(toolbar.rootView.hasTerminal && main.canFind)
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally() }
+      let name = board.name.rawValue
+      terminal.selectAll(nil)
+      terminal.copySelection(to: { NSPasteboard(name: .init(name)) })
+      try await poll { board.string(forType: .string)?.contains("retained main screen") == true }
+      #expect(main.agentEnd == second)
+      main.performEndAction(.archive, for: first.run)
+      main.performEndAction(.terminal, for: second.run)
+      try await poll { main.selectedSession?.agentKind == "shell" }
+      #expect(main.selectedSession?.cwd == cwd.path && main.agentEnd == nil)
+      main.selectSession(id)
+      #expect(main.agentEnd == second)
+      #expect(main.perform(.close))
+      try await poll { main.canReopenLatest && main.selection == nil }
+      #expect(workspace.snapshot?.sessions.count == 1)
+    }
+  }
+
+  @Test @MainActor func staleActivityOnlyFocusesUntilAnExplicitDormantSelection() async throws {
+    try await withWorkspaceWindow { main, workspace, project, preset, _ in
+      let created = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
+      var old = try #require(workspace.snapshot?.sessions.first { $0.id == id })
+      old.extraRunningSubcalls = 1
+      _ = try await submit(.closeSession(id), to: workspace)
+      try await poll { workspace.snapshot?.hasArchivedSessions == true }
+      _ = try await submit(.reopenSession(id), to: workspace)
+      try await poll { main.snapshotValue?.sessions.first?.lifecycle == AnyoneDormant.rawValue }
+
+      // Only the UI has the earlier list. The real state thread sees a dormant row.
+      main.updateWorkspace(
+        .make(projects: [project], profiles: [preset], sessions: [old], appActive: true))
+      main.jumpToActivity(.working)
+      try await poll { workspace.snapshot?.focused == id }
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(main.selection == id && main.selectedSession?.lifecycle == AnyoneDormant.rawValue)
+      #expect(main.selectedSession?.coreID == nil)
+      main.recoverSelectedSession(nil)
+      try await poll { main.selectedSession?.coreID != nil }
+      #expect(main.selectedSession?.coreID != old.coreID)
+    }
+  }
+
+  @Test @MainActor func reopenLatestShortcutIsEnabledOnlyWithHistoryAndFocusesTheSession()
+    async throws
+  {
+    _ = NSApplication.shared
+    let nativeWindow = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: nativeWindow) {
+      main, workspace, project, preset, cwd in
+      let menu = try #require(main.workspaceMenus().first?.submenu)
+      let history = try #require(menu.item(withTitle: "历史会话…"))
+      let reopen = try #require(menu.item(withTitle: "重新打开最近关闭的会话"))
+      #expect(history.keyEquivalent == "y" && history.keyEquivalentModifierMask == .command)
+      #expect(main.validateMenuItem(history))
+      #expect(!main.validateMenuItem(reopen))
+      #expect(
+        reopen.keyEquivalent == "t" && reopen.keyEquivalentModifierMask == [.command, .shift])
+      let created = try await submit(
+        .createSession(projectID: project.id, cwd: cwd.path, profileID: preset.id), to: workspace)
+      guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
+      let previous = try #require(workspace.snapshot?.sessions.first { $0.id == id }?.coreID)
+      _ = try await submit(.closeSession(id), to: workspace)
+      try await poll { main.validateMenuItem(reopen) }
+      let key = try key(
+        17, "T", modifiers: [.command, .shift], timestamp: 0,
+        windowNumber: nativeWindow.windowNumber)
+      #expect(nativeWindow.performKeyEquivalent(with: key))
+      try await poll { main.selection == id && workspace.snapshot?.focused == id }
+      try await poll {
+        workspace.snapshot?.sessions.contains {
+          $0.id == id && $0.coreID != nil && $0.coreID != previous
+        }
+          == true
+      }
+      #expect(!main.validateMenuItem(reopen))
+    }
+  }
+}

@@ -119,7 +119,7 @@ struct WorkspaceChangesTests {
     #expect(opened.isEmpty)
     #expect(try state.handle(key(125)))
     #expect(state.selected == other.id)
-    #expect(try state.handle(key(36, repeating: true)))
+    #expect(try state.handle(key(36, repeatKey: true)))
     #expect(opened.isEmpty)
     #expect(try state.handle(key(76)))
     #expect(opened == ["other.swift"])
@@ -161,11 +161,8 @@ struct WorkspaceChangesTests {
       }
       func send(_ type: NSEvent.EventType, repeatKey: Bool = false) throws {
         let text = code == 53 ? "\u{1b}" : "\r"
-        let event = try #require(
-          NSEvent.keyEvent(
-            with: type, location: .zero, modifierFlags: [], timestamp: 1,
-            windowNumber: owner.windowNumber, context: nil, characters: text,
-            charactersIgnoringModifiers: text, isARepeat: repeatKey, keyCode: code))
+        let event = try key(
+          code, text, type: type, repeatKey: repeatKey, windowNumber: owner.windowNumber)
         owner.sendEvent(event)
       }
       received.removeAll()
@@ -182,15 +179,13 @@ struct WorkspaceChangesTests {
 
   @Test func commandOUsesSessionProjectEvenWhenAnotherProjectHasContext() throws {
     _ = NSApplication.shared
-    let first = session(project: 1)
-    let second = session(project: 2)
-    let snapshot = WorkspaceSnapshot(
+    let first = WorkspaceSnapshot.Session.make(projectID: 1, agentKind: "shell", now: Date())
+    let second = WorkspaceSnapshot.Session.make(projectID: 2, agentKind: "shell", now: Date())
+    let snapshot = WorkspaceSnapshot.make(
       projects: [
         .init(id: 1, name: "first", root: "/tmp/first"),
         .init(id: 2, name: "second", root: "/tmp/second"),
-      ],
-      profiles: [], sessions: [first, second], runningCount: 0, preventSleep: false,
-      focused: nil, appActive: false, environmentRefresh: nil)
+      ], sessions: [first, second])
     let main = MainWindow(size: NSSize(width: 900, height: 640))
     defer { main.window.close() }
     main.showSnapshot(snapshot, selected: second.id, collapsed: [2], now: Date(), preview: nil)
@@ -245,20 +240,4 @@ struct WorkspaceChangesTests {
       path: Array(path.utf8), kind: kind, added: 1, removed: 2, available: available)
   }
 
-  private func key(_ code: UInt16, repeating: Bool = false) throws -> NSEvent {
-    try #require(
-      NSEvent.keyEvent(
-        with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
-        context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: repeating,
-        keyCode: code))
-  }
-
-  private func session(project: Int64) -> WorkspaceSnapshot.Session {
-    let now = Date()
-    return WorkspaceSnapshot.Session(
-      id: UUID(), projectID: project, cwd: "/tmp", agentKind: "shell", profileID: nil,
-      model: nil, effort: nil, optionAsAlt: 0, title: nil, lifecycle: AnyoneReady.rawValue,
-      unread: false, coreID: nil, exitCode: nil, exitSignal: nil, lastError: nil,
-      visible: false, displaced: false, createdAt: now, lastActiveAt: now)
-  }
 }

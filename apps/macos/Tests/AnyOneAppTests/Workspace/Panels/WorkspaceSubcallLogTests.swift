@@ -101,12 +101,10 @@ struct WorkspaceSubcallLogTests {
   @Test @MainActor func drawerOverlaysTerminalFrameAndKeepsScrollPosition() throws {
     _ = NSApplication.shared
     let now = Date(timeIntervalSince1970: 1_800_000_000)
-    let call = WorkspaceSnapshot.Subcall(
-      id: 7, session: UUID(), pid: 42, agentKind: "codex", model: "sol", effort: "high",
-      cwd: "/work/tree", startedAt: now, endedAt: nil, cpuNS: 0,
+    let call = WorkspaceSnapshot.Subcall.make(
+      id: 7, agentKind: "codex", model: "sol", effort: "high", cwd: "/work/tree", startedAt: now,
       stdinKind: AnyoneSubcallStdinOther.rawValue, stdoutPath: "/tmp/stdout",
-      stderrPath: "/tmp/stderr",
-      resultPath: nil, warning: AnyoneSubcallNoWarning.rawValue, warningLine: nil)
+      stderrPath: "/tmp/stderr", warning: AnyoneSubcallNoWarning.rawValue)
     let pane = WorkspaceTerminalPane()
     pane.frame = NSRect(x: 0, y: 0, width: 900, height: 430)
     let terminal = NSView()

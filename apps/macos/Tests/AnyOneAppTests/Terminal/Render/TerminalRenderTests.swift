@@ -343,28 +343,36 @@ struct TerminalRenderTests {
     }.value
   }
 
-  @Test func appearanceModesSelectMatchingTerminalColorsAndRejectMalformedOptions() throws {
-    let fixture = ["--render-fixture", "a", "--cols", "80", "--rows", "24", "--out", "b"]
-    let snapshot = ["--snapshot-ui", "--out", "b"]
-    for mode in SnapshotAppearance.allCases {
-      let args = ["--appearance", mode.rawValue]
-      guard case .fixture(let sample) = try LaunchOptions(fixture + args).mode,
-        case .snapshot(let window) = try LaunchOptions(snapshot + args + ["--size", "900x600"]).mode
-      else {
-        Issue.record("Expected two offscreen fixtures")
-        return
-      }
-      #expect(sample.style == mode.terminal && window.appearance == mode)
-      #expect(sample.style.colors.background != sample.style.colors.foreground)
+  private static let fixture = [
+    "--render-fixture", "a", "--cols", "80", "--rows", "24", "--out", "b",
+  ]
+  private static let snapshot = ["--snapshot-ui", "--out", "b"]
+
+  @Test(arguments: SnapshotAppearance.allCases)
+  func appearanceModesSelectMatchingTerminalColors(mode: SnapshotAppearance) throws {
+    let args = ["--appearance", mode.rawValue]
+    guard case .fixture(let sample) = try LaunchOptions(Self.fixture + args).mode,
+      case .snapshot(let window) = try LaunchOptions(Self.snapshot + args + ["--size", "900x600"])
+        .mode
+    else {
+      Issue.record("Expected two offscreen fixtures")
+      return
     }
-    for base in [fixture, snapshot] {
-      for invalid in [
-        ["--appearance"], ["--appearance", "blue"],
-        ["--appearance", "light", "--appearance", "dark"],
-      ] {
-        #expect(throws: LaunchOptions.InvalidArguments.self) { try LaunchOptions(base + invalid) }
-      }
-    }
+    #expect(sample.style == mode.terminal && window.appearance == mode)
+    #expect(sample.style.colors.background != sample.style.colors.foreground)
+  }
+
+  @Test(
+    arguments: [Self.fixture, Self.snapshot],
+    [
+      ["--appearance"], ["--appearance", "blue"],
+      ["--appearance", "light", "--appearance", "dark"],
+    ])
+  func offscreenCommandsRejectMalformedAppearance(base: [String], invalid: [String]) {
+    #expect(throws: LaunchOptions.InvalidArguments.self) { try LaunchOptions(base + invalid) }
+  }
+
+  @Test func isolatedAppearancePreferencesRespectTheTerminalOverride() {
     var settings = AppearancePreferences(mode: .system)
     settings.darkPalette = .ocean
     #expect(settings.style(dark: false, contrast: false).palette == .paper)
@@ -375,20 +383,26 @@ struct TerminalRenderTests {
     #expect(AppearancePreferences.load(for: .isolated(4)) == AppearancePreferences())
   }
 
-  @Test func offscreenFontSizeValidationIsIndependentOfScreenScale() throws {
-    let base = ["--render-fixture", "a", "--cols", "40", "--rows", "10", "--out", "b"]
-    for args in [["--font-size", "19", "--scale", "1"], ["--scale", "1", "--font-size", "19"]] {
-      guard case .fixture(let spec) = try LaunchOptions(base + args).mode else {
-        Issue.record("fixture expected")
-        return
-      }
-      #expect(spec.fontSize.points == 19 && spec.scale == 1)
+  private let fixtureArguments = [
+    "--render-fixture", "a", "--cols", "40", "--rows", "10", "--out", "b",
+  ]
+
+  @Test(arguments: [["--font-size", "19", "--scale", "1"], ["--scale", "1", "--font-size", "19"]])
+  func offscreenFontSizeValidationIsIndependentOfScreenScale(args: [String]) throws {
+    guard case .fixture(let spec) = try LaunchOptions(fixtureArguments + args).mode else {
+      Issue.record("fixture expected")
+      return
     }
-    for args in [
-      ["--font-size", "0"], ["--font-size", "33"], ["--font-size", "12.5"],
-      ["--scale", "1", "--scale", "1"], ["--font-size", "9", "--font-size", "11"],
-    ] {
-      #expect(throws: LaunchOptions.InvalidArguments.self) { try LaunchOptions(base + args) }
+    #expect(spec.fontSize.points == 19 && spec.scale == 1)
+  }
+
+  @Test(arguments: [
+    ["--font-size", "0"], ["--font-size", "33"], ["--font-size", "12.5"],
+    ["--scale", "1", "--scale", "1"], ["--font-size", "9", "--font-size", "11"],
+  ])
+  func invalidOffscreenFontSizeOrScaleIsRejected(args: [String]) {
+    #expect(throws: LaunchOptions.InvalidArguments.self) {
+      try LaunchOptions(fixtureArguments + args)
     }
   }
 
