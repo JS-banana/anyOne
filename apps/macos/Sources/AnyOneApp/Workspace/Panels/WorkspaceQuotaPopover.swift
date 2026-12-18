@@ -221,7 +221,7 @@ struct WorkspaceQuotaView: View {
 }
 
 @MainActor
-final class WorkspaceQuotaPopover: NSObject, NSPopoverDelegate {
+final class WorkspaceQuotaPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   private let popover = NSPopover()
   private let hosting: NSHostingView<WorkspaceQuotaView>
   var onDismiss: () -> Void = {}

@@ -129,7 +129,7 @@ struct CompanionOverviewView: View {
 }
 
 @MainActor
-final class CompanionPopover: NSObject, NSPopoverDelegate {
+final class CompanionPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   private let popover = NSPopover()
   private let hosting: NSHostingView<CompanionOverviewView>
   var onDismiss: () -> Void = {}

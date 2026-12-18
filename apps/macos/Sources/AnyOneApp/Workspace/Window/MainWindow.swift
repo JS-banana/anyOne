@@ -8,8 +8,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let split = NSSplitViewController()
   private let sidebarState = SidebarState()
   private let companion = CompanionGuide()
-  private var companionPopover: CompanionPopover?
-  private var activityPopover: WorkspaceActivityPopover?
+  let panels = WorkspacePanels()
+  private var companionPopover: CompanionPopover? { panels.panel(.companion) }
+  private var activityPopover: WorkspaceActivityPopover? { panels.panel(.activity) }
   private weak var activityAnchor: NSView?
   private weak var sidebarActivityAnchor: NSView?
   private var activityOrigin: (id: UUID, core: UInt64)?
@@ -46,16 +47,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
   var agentEnd: AgentEnd? { terminalPane.agentEnd }
   var pendingContinuations = Set<WorkspaceSnapshot.FinishedRun>()
   private(set) var subcallDrawer: WorkspaceSubcallDrawer?
-  private var changesPopover: WorkspaceChangesPopover?
-  private var launchPopover: LaunchPopover?
-  private var quotaPopover: WorkspaceQuotaPopover?
+  private var changesPopover: WorkspaceChangesPopover? { panels.panel(.changes) }
+  private var launchPopover: LaunchPopover? { panels.panel(.launch) }
+  private var quotaPopover: WorkspaceQuotaPopover? { panels.panel(.quota) }
   private weak var quotaAnchor: NSView?
   private weak var pathAnchor: NSView?
   private let toggle = NSButton(
     image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "显示或隐藏边栏")!,
     target: nil, action: nil)
-  private var historyPopover: WorkspaceHistoryPopover?
-  private var shortcutGuide: WorkspaceShortcutPopover?
+  private var historyPopover: WorkspaceHistoryPopover? { panels.panel(.history) }
+  private var shortcutGuide: WorkspaceShortcutPopover? { panels.panel(.shortcuts) }
   private weak var guideButton: NSView?
   private var historyReopening = false
   private let historyButton = NSButton(
@@ -364,12 +365,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func openFind() {
     guard canFind, let terminal else { return }
-    activityPopover?.close()
-    historyPopover?.close()
-    changesPopover?.close()
-    quotaPopover?.close()
-    shortcutGuide?.close()
-    companionPopover?.close()
+    panels.closeAll(except: .launch)
     dismissCompanionNotice()
     closeSubcallDrawer(restoreFocus: false)
     titleBar.rootView.searching = true
@@ -525,19 +521,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func showPicker(_ picker: LaunchPickerState, at rect: NSRect, in anchor: NSView, edge: NSRectEdge)
   {
-    activityPopover?.close()
-    launchPopover?.close()
-    shortcutGuide?.close()
-    companionPopover?.close()
-    quotaPopover?.close()
-    historyPopover?.close()
-    changesPopover?.close()
+    panels.closeConflicts(with: .launch)
     let panel = LaunchPopover(picker, owner: window)
-    launchPopover = panel
-    panel.onDismiss = { [weak self, weak panel] in
-      guard let self, self.launchPopover === panel else { return }
-      self.launchPopover = nil
-    }
+    panels.present(panel, as: .launch)
     panel.show(at: rect, in: anchor, edge: edge)
   }
 
@@ -551,16 +537,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
       return
     }
     guard workspace != nil, isWindowVisible, window.attachedSheet == nil else { return }
-    closePicker()
-    historyPopover?.close()
-    changesPopover?.close()
-    companionPopover?.close()
-    quotaPopover?.close()
+    panels.closeConflicts(with: .shortcuts)
     let guide = WorkspaceShortcutPopover()
-    guide.onDismiss = { [weak self, weak guide] in
-      if self?.shortcutGuide === guide { self?.shortcutGuide = nil }
-    }
-    shortcutGuide = guide
+    panels.present(guide, as: .shortcuts)
     if let guideButton, guideButton.window === window, !sidebar.isCollapsed,
       !guideButton.isHiddenOrHasHiddenAncestor, !guideButton.visibleRect.isEmpty
     {
@@ -579,19 +558,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
       quotaPopover.close()
       return
     }
-    historyPopover?.close()
-    changesPopover?.close()
+    panels.closeConflicts(with: .quota)
     let now = snapshotTitleNow ?? titleClock()
     guard window.attachedSheet == nil, isWindowVisible else { return }
     let panel = WorkspaceQuotaPopover(quotaContent(now: now))
-    quotaPopover = panel
-    panel.onDismiss = { [weak self, weak panel] in
-      guard let self, self.quotaPopover === panel else { return }
-      // The read-only popover never takes the workspace's first responder.
-      // An outside click can also have focused a different control already.
-      self.quotaPopover = nil
-      self.scheduleExpiration()
-    }
+    // The read-only popover never takes the workspace's first responder.
+    // An outside click can also have focused a different control already.
+    panels.present(panel, as: .quota) { [weak self] in self?.scheduleExpiration() }
     panel.show(in: titleBar, button: quotaAnchor)
     scheduleExpiration()
   }
@@ -1412,22 +1385,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
       return
     }
     dismissCompanionNotice()
-    closePicker()
-    shortcutGuide?.close()
-    historyPopover?.close()
-    quotaPopover?.close()
-    changesPopover?.close()
+    panels.closeConflicts(with: .companion)
     let content = overview(snapshot, now: titleClock())
     let panel = CompanionPopover(
       CompanionOverviewView(content: content) { [weak self] action in
         self?.performCompanionAction(action)
       })
-    companionPopover = panel
-    panel.onDismiss = { [weak self, weak panel] in
-      guard let self, self.companionPopover === panel else { return }
-      self.companionPopover = nil
-      self.scheduleExpiration()
-    }
+    panels.present(panel, as: .companion) { [weak self] in self?.scheduleExpiration() }
     panel.show(from: dock)
     scheduleExpiration()
   }
@@ -1497,16 +1461,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
       anchor.window === window, window.attachedSheet == nil,
       nextActivity != nil, terminal?.hasPendingInput != true
     else { return }
-    closePicker()
-    historyPopover?.close()
-    changesPopover?.close()
-    quotaPopover?.close()
-    shortcutGuide?.close()
+    panels.closeConflicts(with: .activity)
     let panel = WorkspaceActivityPopover(content: sidebarState.content, owner: window)
-    activityPopover = panel
-    panel.onDismiss = { [weak self, weak panel] in
-      if self?.activityPopover === panel { self?.activityPopover = nil }
-    }
+    panels.present(panel, as: .activity)
     panel.onVisit = { [weak self, weak panel] id in
       // Closing can enqueue a terminal focus report. Check pending input first.
       guard let self, let panel, self.activityPopover === panel, self.sidebarTarget == nil,
@@ -1628,12 +1585,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     dismissCompanionNotice()
     stopBridgeMotion()
     setWindowVisibility(false)
-    closePicker()
-    shortcutGuide?.close()
-    companionPopover?.close()
-    quotaPopover?.close()
-    changesPopover?.close()
-    historyPopover?.close()
+    panels.closeAll()
     closeSubcallDrawer(restoreFocus: false)
     sidebarState.stopTimeRefresh()
   }
@@ -1708,19 +1660,9 @@ extension MainWindow {
       project.git.state != AnyoneGitNotRepository.rawValue
     else { return }
     if changesPopover?.state.project.id == id { return }
-    closePicker()
-    shortcutGuide?.close()
-    companionPopover?.close()
-    quotaPopover?.close()
-    historyPopover?.close()
-    changesPopover?.close()
+    panels.closeConflicts(with: .changes)
     let changes = WorkspaceChangesPopover(project: project, owner: window)
-    changesPopover = changes
-    changes.onDismiss = { [weak self, weak changes] in
-      guard let self, self.changesPopover === changes else { return }
-      self.changesPopover = nil
-      self.restoreTerminalFocusIfNeeded()
-    }
+    panels.present(changes, as: .changes) { [weak self] in self?.restoreTerminalFocusIfNeeded() }
     changes.state.onOpen = { [weak self, weak changes] file in
       guard let self, let changes, self.changesPopover === changes,
         let snapshot = self.snapshotValue, changes.state.matchesProject(in: snapshot)
@@ -1778,16 +1720,9 @@ extension MainWindow {
       historyPopover.focusSearch()
       return
     }
-    changesPopover?.close()
-    companionPopover?.close()
-    quotaPopover?.close()
+    panels.closeConflicts(with: .history)
     let history = WorkspaceHistoryPopover()
-    historyPopover = history
-    history.onDismiss = { [weak self, weak history] in
-      guard let self, self.historyPopover === history else { return }
-      self.historyPopover = nil
-      self.restoreTerminalFocusIfNeeded()
-    }
+    panels.present(history, as: .history) { [weak self] in self?.restoreTerminalFocusIfNeeded() }
     history.state.onQuery = { [weak self, weak workspace] filter, completion in
       workspace?.submit(
         .listHistory(preferredProject: self?.selectedSession?.projectID, filter: filter),

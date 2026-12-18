@@ -262,7 +262,7 @@ struct LaunchPicker: View {
 }
 
 @MainActor
-final class LaunchPopover: NSObject, NSPopoverDelegate {
+final class LaunchPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   let state: LaunchPickerState
   private let popover = NSPopover()
   private weak var owner: WorkspaceWindow?
@@ -295,7 +295,9 @@ final class LaunchPopover: NSObject, NSPopoverDelegate {
     return true
   }
 
-  func close(trigger event: NSEvent? = NSApp.currentEvent) {
+  func close() { close(trigger: NSApp.currentEvent) }
+
+  func close(trigger event: NSEvent?) {
     // SwiftUI handles Return in the focused preset or model field. Claim the
     // rest of the gesture only when it actually dismisses the picker.
     if let event, event.type == .keyDown, [36, 76, 53].contains(event.keyCode) {
