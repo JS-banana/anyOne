@@ -121,8 +121,12 @@ pub type AnyoneDiagnosticCallback = Option<unsafe extern "C" fn(error: bool, tex
 /// reach the previous function, so it must stay callable for the life of the
 /// process. It may run on any core thread, must return quickly, must not
 /// unwind and must not call back into the core.
+///
+/// # Safety
+/// The callback must be safe to call concurrently from any thread with any
+/// UTF-8 text borrowed for the call, for the rest of the process.
 #[unsafe(no_mangle)]
-pub extern "C" fn anyone_set_diagnostic_handler(callback: AnyoneDiagnosticCallback) {
+pub unsafe extern "C" fn anyone_set_diagnostic_handler(callback: AnyoneDiagnosticCallback) {
     crate::diag::set_sink(callback.map(|callback| {
         std::sync::Arc::new(move |level, text: &str| {
             let error = level == crate::diag::Level::Error;

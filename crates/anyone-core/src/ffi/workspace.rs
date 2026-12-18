@@ -754,7 +754,12 @@ pub(super) unsafe fn open(
                     AnyoneOk
                 }
                 Err(error) => {
-                    crate::diag::report(crate::diag::Stage::WorkspaceOpen, &error, None);
+                    // Another instance holding the lock is the normal hand-off path.
+                    if matches!(error, state::Error::AlreadyRunning) {
+                        crate::diag::note(crate::diag::Stage::WorkspaceOpen, &error);
+                    } else {
+                        crate::diag::report(crate::diag::Stage::WorkspaceOpen, &error, None);
+                    }
                     error.into()
                 }
             }
