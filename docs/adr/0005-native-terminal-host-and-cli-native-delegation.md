@@ -2,7 +2,7 @@
 
 - **状态**：已采纳（Accepted）
 - **日期**：2026-11-30
-- **取代**：ADR-0001（协议化控制面）、ADR-0003（Daemon 代理子会话 I/O 与推送式编排）、ADR-0004（事件块与崩溃恢复）。原文已从仓库删除，可从 git 历史和 `.tmp/archive/control-plane-v0.6-20261130.tar.gz` 查阅。
+- **取代**：ADR-0001（协议化控制面）、ADR-0003（Daemon 代理子会话 I/O 与推送式编排）、ADR-0004（事件块与崩溃恢复）。原文已从仓库删除，可从 git 历史查阅。
 
 ## 背景
 
@@ -13,7 +13,7 @@ v0.6 方案让 anyOne 担任编排器：绕开各 CLI 的界面，用 SDK、app-
 1. 最大化利用各家模型在自家 Agent 里的原生能力：Opus 在 `claude` 里，GPT 在 `codex` 里，Gemini 在 `agy` 里。
 2. 不做主角色调度其他角色的复杂机制。一个 Agent 需要另一个 Agent 时，按各家默认方式用命令行调用（例如 Claude 在 Bash 里执行 `codex exec`）。各 Agent 内部的子代理是它们自己的事。
 
-这种调用方式已经在实践中跑通，本仓库自己就是这样开发的，见 [AGENTS.md §5](../../AGENTS.md) 和 [调用手册](../research/agent-cli-invocation-playbook.md)。
+这种调用方式已经在实践中跑通，本仓库自己就是这样开发的，见 [AGENTS.md §5](../../AGENTS.md)。
 
 ## 决策
 

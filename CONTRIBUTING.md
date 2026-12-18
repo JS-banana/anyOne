@@ -4,7 +4,7 @@
 
 顶层目录与各 crate 的职责见 [AGENTS.md 仓库地图](AGENTS.md#仓库地图)，Rust 核心模块见 [03 §2.2](docs/03-architecture-spec.md)。
 
-- **Swift 源码分组**：`apps/macos/Sources/AnyOneApp/` 按职责分目录，`Tests/AnyOneAppTests/` 用同名子目录，新文件放进职责最近的一组。`Marks.xcassets` 留在 `AnyOneApp/` 根部（打包脚本和 03 引用它的路径）。
+- **Swift 源码分组**：`apps/macos/Sources/AnyOneApp/` 按职责分目录，`Tests/AnyOneAppTests/` 用同名子目录，新文件放进职责最近的一组。`Marks.xcassets` 留在 `AnyOneApp/` 根部（打包脚本引用它的路径）。
 
   | 目录 | 职责 |
   | --- | --- |

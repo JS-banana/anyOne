@@ -6,7 +6,7 @@ anyOne 是原生 macOS 多 Agent 终端工作台：Swift 外壳 + Rust 核心 + 
 
 ## 1. 上下文
 
-以当前代码和权威文档为准，不凭猜测。`docs/research/` 下是调研和咨询记录，不是权威规范。
+以当前代码和下列文档为准，不凭猜测。文档只记方向与约束，实现细节看代码和测试。
 
 ### 仓库地图
 
@@ -17,7 +17,7 @@ anyOne 是原生 macOS 多 Agent 终端工作台：Swift 外壳 + Rust 核心 + 
 | `crates/anyone/` | `anyone tap`：串联用户的 statusLine，取额度与费用 |
 | `apps/macos/` | Swift 外壳（SwiftPM 包）：界面、输入、Metal 渲染。分组见 [CONTRIBUTING §1](CONTRIBUTING.md) |
 | `scripts/` | `check.sh`、打包、发布、浸泡等脚本，用法见 [CONTRIBUTING §2](CONTRIBUTING.md) |
-| `docs/` | 01 产品构想、03 架构规范、04 路线图、05 决策台账、`adr/`、[发布说明](docs/releasing.md)、`research/` |
+| `docs/` | [01 产品方向](docs/01-product-vision.md)、[03 架构规范](docs/03-architecture-spec.md)、[04 路线图](docs/04-roadmap.md)、`adr/`、[发布说明](docs/releasing.md) |
 | `.github/`、`.githooks/` | CI（PR 跑 quick，`main` 跑完整版和发布草稿）；提交前的格式与提交信息校验 |
 | `.tmp/`（不入库） | 本机证据与进度文件 `.tmp/handover/PROGRESS.md` |
 
@@ -25,13 +25,13 @@ anyOne 是原生 macOS 多 Agent 终端工作台：Swift 外壳 + Rust 核心 + 
 
 | 要做的事 | 先读 |
 | :-- | :-- |
-| 开始任何工作 | [04 当前进度](docs/04-roadmap.md)：只做用户已批准的范围。[05 决策台账](docs/05-open-decisions.md)：未确认事项按推荐默认值推进，但不写成不可回退的实现 |
-| 接入或启动任何 CLI | **必读 [03 §9](docs/03-architecture-spec.md)**；派活与调用参考[调用手册](docs/research/agent-cli-invocation-playbook.md) |
+| 开始任何工作 | [04 当前状态](docs/04-roadmap.md)：只做用户已批准的范围；未确认的事项按合理默认推进，但不写成不可回退的实现 |
+| 接入或启动任何 CLI | **必读 [03 §9](docs/03-architecture-spec.md)** 与 §4.2 的参数清单 |
 | 改 IO、渲染、git 探测 | **必读 [03 §8](docs/03-architecture-spec.md)** |
-| 改界面 | [01 产品构想](docs/01-product-vision.md)与[原型参考图](docs/assets/ui-prototype-reference.jpeg)；侧栏、伙伴、顶栏、结束页、设置和外观参考 [2026-12-14 界面评议](docs/research/consults/2026-12-14-ui-review.md)的效果图。尺寸、行为与文案以 03 §3 为准 |
+| 改界面 | [01 交互原则](docs/01-product-vision.md)、[03 §3](docs/03-architecture-spec.md)；布局与文案以当前实现为准，先用 `--snapshot-ui` 看现状 |
 | 构建、测试、调试、提交 | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | 发版与更新 | [docs/releasing.md](docs/releasing.md) |
-| 架构背景 | [ADR-0005](docs/adr/0005-native-terminal-host-and-cli-native-delegation.md)、[ADR-0006](docs/adr/0006-swift-shell-rust-core-and-pty-host.md)、[同类产品调研](docs/research/terminal-landscape.md) |
+| 架构背景 | [ADR-0005](docs/adr/0005-native-terminal-host-and-cli-native-delegation.md)、[ADR-0006](docs/adr/0006-swift-shell-rust-core-and-pty-host.md) |
 
 ---
 
@@ -78,7 +78,7 @@ anyOne 是原生 macOS 多 Agent 终端工作台：Swift 外壳 + Rust 核心 + 
 - **文档单一真相源**：
   - 改了架构，同步更新 03；目录或模块变了，同步本文的仓库地图和 03 §2.2；
   - 重大变更新增或修订 `docs/adr/`；
-  - 需要用户拍板的事项写进 05；
+  - 用户定下的方向与范围记进 04；
   - 同样的细节不在多处复制。
 - **交付前验证**（命令细节见 CONTRIBUTING）：
   - 日常：`scripts/check.sh --quick`，即格式、Clippy、Rust 测试、C 头校验、Swift 构建与测试。PR 上的 CI `check` 跑的也是它。
@@ -125,8 +125,8 @@ CLI 配置哈希变化时，记录时间和变动路径，核对测试进程、�
 
 ### 委派与咨询
 
-- 派活单写明目标、规范、允许路径、验收命令、禁止事项和不得转派（[模板](docs/research/agent-cli-invocation-playbook.md)）。开发子代理只在指定工作树内本地提交，不写外部文件（构建缓存和临时目录除外），不碰 CLI 配置，不全局安装软件，不推送、开 PR 或合并。主控核对主检出、配置哈希和变更范围。
+- 派活单写明目标、规范、允许路径、验收命令、禁止事项和不得转派。开发子代理只在指定工作树内本地提交，不写外部文件（构建缓存和临时目录除外），不碰 CLI 配置，不全局安装软件，不推送、开 PR 或合并。主控核对主检出、配置哈希和变更范围。
 - 同时最多一个开发子代理。并发、FFI、输入与焦点时序等高风险切片由主控亲自做；边界清楚、有测试兜底的切片可以委派。
 - **模型**：审查默认 codex `gpt-6.3-astra`，开发者用它时改用 `gpt-6.2-sol`，一律只读沙盒。CLI 开发用 Codex 或 pi 的 `gpt-6.2-sol`（通常 high，并发或性能敏感用 xhigh）。
 - **CLI 派活**：派活单放主检出 `.dispatch/`，用 agent-dispatch skill 的 `run-agent.sh` 从 stdin 传单；先冒烟，后台关闭 stdin，检查 `usage limit`，按进程退出判定完成，续接加 `--continue <原单>`。具体参数以 skill 为准。
-- 双盲咨询只给中立事实包，主控先封存草案再读回复，归因写进咨询记录（[示例](docs/research/consults/2026-11-30-native-arch.md)）。
+- 双盲咨询只给中立事实包，主控先封存草案再读回复；咨询记录留在本机 `.tmp/`，结论写回 03 或 ADR。
