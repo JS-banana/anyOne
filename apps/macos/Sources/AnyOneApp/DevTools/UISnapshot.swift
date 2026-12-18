@@ -531,7 +531,8 @@ struct UISnapshot: Sendable {
 
   @MainActor private func pickerPNG(kind: String) throws -> Data {
     let state = LaunchPickerState(
-      profiles: Self.presets(), preferred: kind, directory: "/projects/one-rust",
+      profiles: Self.presets(), preferred: kind, fallback: nil,
+      directory: "/projects/one-rust",
       fromSubcall: kind == "agy")
     let view = NSHostingView(rootView: LaunchPicker(state: state))
     let window = NSWindow(

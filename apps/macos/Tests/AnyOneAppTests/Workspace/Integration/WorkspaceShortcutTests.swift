@@ -62,7 +62,8 @@ extension WorkspaceIntegrationTests {
       input.removeAll()
       // While the picker owns the gesture the drawer must not handle a fallback Esc.
       let picker = LaunchPickerState(
-        profiles: [preset], preferred: preset.agentKind, directory: cwd.path, fromSubcall: true)
+        profiles: [preset], preferred: preset.agentKind, fallback: nil, directory: cwd.path,
+        fromSubcall: true)
       controller.showPicker(picker, at: clicked.bounds, in: clicked, edge: .minY)
       let current = try #require(panel(LaunchPopover.self, in: controller))
       let pickerPanel = try #require(panel(NSPopover.self, in: current))

@@ -22,6 +22,19 @@ pub struct FieldError {
     pub reason: String,
 }
 
+/// The preset to start when the requested agent kind has no default: the
+/// Claude default, otherwise the first default by sort order and ID. Takes
+/// `(id, agent_kind, sort_order)` of default presets only.
+pub(crate) fn fallback_default<'a>(
+    defaults: impl Iterator<Item = (i64, &'a str, i64)> + Clone,
+) -> Option<i64> {
+    defaults
+        .clone()
+        .find(|&(_, kind, _)| kind == AgentKind::Claude.as_str())
+        .or_else(|| defaults.min_by_key(|&(id, _, order)| (order, id)))
+        .map(|(id, _, _)| id)
+}
+
 /// Shown when a preset or form names an agent kind the core does not know.
 pub(crate) const UNKNOWN_KIND: &str = "无法识别 Agent 类型。";
 
@@ -473,7 +486,7 @@ fn format_environment(vars: BTreeMap<String, String>) -> String {
 }
 
 // agy encodes the level in each model ID. This list feeds both editors (§9).
-pub(crate) const AGY_VARIANTS: &[&str] = &[
+const AGY_VARIANTS: &[&str] = &[
     "gemini-4-neon-low",
     "gemini-4-neon-medium",
     "gemini-4-neon-high",
@@ -486,6 +499,30 @@ pub(crate) const AGY_VARIANTS: &[&str] = &[
     "gemini-4-hydrogen-high",
     "gemini-4-hydrogen-xhigh",
 ];
+
+/// Built-in model suggestions for the launch editors, shown after the models
+/// of local presets. Any valid model ID can still be typed (§9).
+pub(crate) fn model_suggestions(kind: AgentKind) -> &'static [&'static str] {
+    match kind {
+        AgentKind::Claude => &["opus", "sonnet", "fable", "haiku"],
+        AgentKind::Codex => &["gpt-6.2-sol", "gpt-6.2-astra"],
+        AgentKind::Agy => AGY_VARIANTS,
+        AgentKind::Pi => &["openai-codex/gpt-6.2-sol", "openai-codex/gpt-6.2-astra"],
+        AgentKind::Shell => &[],
+    }
+}
+
+/// Built-in effort suggestions. Validation accepts other values too, so this
+/// list only shapes the menus.
+pub(crate) fn effort_suggestions(kind: AgentKind) -> &'static [&'static str] {
+    match kind {
+        AgentKind::Claude => &["low", "medium", "high", "xhigh", "max"],
+        AgentKind::Codex => &["low", "medium", "high", "xhigh", "max", "ultra"],
+        AgentKind::Agy => &["none", "low", "medium", "high", "xhigh", "max"],
+        AgentKind::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+        AgentKind::Shell => &[],
+    }
+}
 
 fn variant(kind: AgentKind, model: &str) -> bool {
     kind == AgentKind::Agy && AGY_VARIANTS.contains(&model)
@@ -688,6 +725,62 @@ pub(crate) fn validate_copy(kind: AgentKind, fields: &mut ProfileFields) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_kind_default_falls_back_to_claude_then_the_first_default() {
+        // (id, kind, is_default, sort_order); mirrors the Swift picker table.
+        let presets = [
+            (1, "codex", false, 0),
+            (2, "claude", true, 10),
+            (3, "codex", true, 5),
+            (4, "shell", true, 3),
+            (5, "agy", true, 3),
+        ];
+        let pick = |agent: Option<&str>, ids: &[i64]| {
+            let available = presets.iter().filter(|p| ids.contains(&p.0));
+            let defaults = available.filter(|p| p.2).map(|p| (p.0, p.1, p.3));
+            defaults
+                .clone()
+                .find(|p| Some(p.1) == agent)
+                .map(|p| p.0)
+                .or_else(|| fallback_default(defaults))
+        };
+        for (agent, ids, expected) in [
+            (None, &[1, 2, 3, 4][..], Some(2)),
+            (Some("codex"), &[1, 2, 3, 4], Some(3)),
+            (Some("shell"), &[1, 2, 3, 4], Some(4)),
+            (Some("pi"), &[1, 2, 3, 4], Some(2)),
+            (Some("pi"), &[1, 3, 4], Some(4)),
+            (Some("codex"), &[1], None),
+            (Some("codex"), &[1, 2], Some(2)),
+            (None, &[5, 4, 3], Some(4)),
+            (Some("agy"), &[], None),
+        ] {
+            assert_eq!(pick(agent, ids), expected, "{agent:?} {ids:?}");
+        }
+    }
+
+    #[test]
+    fn suggestions_are_valid_launch_values_and_agy_models_encode_their_level() {
+        for kind in KINDS {
+            for model in model_suggestions(kind) {
+                let mut fields = blank(kind);
+                assert!(apply_pick(kind, &mut fields, model, "").is_ok(), "{model}");
+            }
+            for effort in effort_suggestions(kind) {
+                let mut fields = blank(kind);
+                assert!(
+                    apply_pick(kind, &mut fields, "", effort).is_ok(),
+                    "{effort}"
+                );
+            }
+        }
+        assert!(
+            model_suggestions(AgentKind::Agy)
+                .iter()
+                .all(|m| variant(AgentKind::Agy, m))
+        );
+    }
 
     #[test]
     fn explicit_agy_variants_use_just_the_model_argument() {

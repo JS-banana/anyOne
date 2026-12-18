@@ -72,6 +72,7 @@ struct Snapshot {
     projects: Vec<(i64, String, String)>,
     git: Vec<(i64, AnyoneGitState, Option<String>, usize, u64, u64)>,
     profiles: Vec<CopiedProfile>,
+    fallback: i64,
     sessions: Vec<Session>,
     subcalls: Vec<CopiedSubcall>,
     active: bool,
@@ -202,6 +203,7 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                             )
                         })
                         .collect(),
+                    fallback: s.fallback_profile_id,
                     profiles: input(s.profiles, s.profile_count)
                         .unwrap()
                         .iter()
@@ -488,6 +490,17 @@ impl Drop for Client {
     }
 }
 
+/// The fallback the Swift picker computed before the core reported it:
+/// the Claude default, otherwise the first default by sort order and ID.
+fn previous_swift_fallback(snapshot: &Snapshot) -> i64 {
+    let defaults = snapshot.profiles.iter().filter(|p| p.is_default);
+    defaults
+        .clone()
+        .find(|p| p.fields[0].as_deref() == Some("claude"))
+        .or_else(|| defaults.min_by_key(|p| (p.order, p.id)))
+        .map_or(0, |p| p.id)
+}
+
 const SECRET: &str = "environment-secret-b4";
 const EXTRA_ARG: &str = "--not-in-a-presentation-snapshot";
 
@@ -502,7 +515,8 @@ fn profile_commands_copy_update_and_promote_presets() {
     let kind = AnyoneText::borrowed("codex");
     // SAFETY: client owns the workspace, and all values and outputs live through each call.
     unsafe {
-        let builtin = client.snapshot(|s| s.profiles.len() == 5).profiles[1].id;
+        let initial = client.snapshot(|s| s.profiles.len() == 5);
+        let builtin = initial.profiles[1].id;
         let (added_outcome, first, _) =
             client.command(|ws, req| anyone_workspace_add_profile(ws, kind, req));
         assert_eq!(added_outcome, AnyoneWorkspaceProfile);
@@ -590,6 +604,7 @@ fn profile_commands_copy_update_and_promote_presets() {
                 })
                 .expect("deletion must publish its snapshot before its result");
             assert!(saved.profiles.iter().all(|p| p.id != removed));
+            assert_eq!(saved.fallback, previous_swift_fallback(saved));
             let codex = saved
                 .profiles
                 .iter()
@@ -624,6 +639,21 @@ fn profile_commands_copy_update_and_promote_presets() {
         assert_eq!(preset.fields[1].as_deref(), Some("codex 预设 1"));
         assert_eq!(preset.fields[2], None);
         assert!(preset.args.is_empty() && preset.env.is_empty());
+
+        // Without a Claude preset the fallback becomes the first default by
+        // order. Every snapshot so far must agree with the old Swift rule.
+        let claude = blank
+            .profiles
+            .iter()
+            .find(|p| p.fields[0].as_deref() == Some("claude"))
+            .unwrap()
+            .id;
+        client.command(|ws, req| anyone_workspace_remove_profile(ws, claude, req));
+        let without = client.snapshot(|s| s.profiles.iter().all(|p| p.id != claude));
+        assert_ne!(without.fallback, 0);
+        for snapshot in [&initial, &added, &edited, &blank, &without] {
+            assert_eq!(snapshot.fallback, previous_swift_fallback(snapshot));
+        }
     }
 }
 
@@ -1412,6 +1442,7 @@ fn workspace_session_exposes_observed_usage_during_callback() {
         },
         projects: Vec::new(),
         profiles: Vec::new(),
+        fallback_profile: None,
         sessions: vec![state::SessionSnapshot {
             uuid,
             project_id: 1,

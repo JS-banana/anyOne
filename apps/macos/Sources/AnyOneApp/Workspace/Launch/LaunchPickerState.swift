@@ -45,11 +45,15 @@ final class LaunchPickerState {
   var onEdit: () -> Void = {}
   var onCancel: () -> Void = {}
 
-  init(profiles: [Profile], preferred: String?, directory: String, fromSubcall: Bool) {
+  init(
+    profiles: [Profile], preferred: String?, fallback: Int64?, directory: String,
+    fromSubcall: Bool
+  ) {
     self.profiles = Profile.ordered(profiles)
     self.directory = directory
     self.fromSubcall = fromSubcall
-    if let profile = WorkspacePresentation.defaultProfile(for: preferred, profiles: self.profiles)
+    if let profile = WorkspacePresentation.defaultProfile(
+      for: preferred, profiles: self.profiles, fallback: fallback)
       ?? self.profiles.first
     {
       select(profile.id)
@@ -83,8 +87,10 @@ final class LaunchPickerState {
         let initial = selected?.model.flatMap { family.level(for: $0) } ?? "high"
         rows.append(Model(id: family.model(initial), name: family.name, family: family))
       } else {
+        // Claude's built-in aliases read as names; full model IDs stay verbatim.
         let name =
-          selected?.agentKind == "claude" && ["opus", "sonnet", "fable", "haiku"].contains(id)
+          selected?.agentKind == "claude"
+            && LaunchSuggestions.builtins(kind: "claude", efforts: false).contains(id)
           ? id.capitalized : id
         rows.append(Model(id: id, name: name, family: nil))
       }

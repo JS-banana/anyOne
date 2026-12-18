@@ -20,7 +20,7 @@ struct LaunchPickerTests {
     let custom = profile(4, "codex", name: "团队", model: "alternate", isDefault: false)
     let codex = profile(2, "codex", model: "gpt-6.2-sol", effort: "high")
     let state = LaunchPickerState(
-      profiles: [custom, codex, claude], preferred: "codex", directory: "/work",
+      profiles: [custom, codex, claude], preferred: "codex", fallback: nil, directory: "/work",
       fromSubcall: false)
     #expect(state.profiles.map(\.displayName) == ["Claude", "Codex", "团队"])
     #expect(codex.hasAlternatives(in: state.profiles))
@@ -43,7 +43,7 @@ struct LaunchPickerTests {
   @Test func explicitStartCopiesOnlyThisLaunchAndDoesNotRepeat() {
     let saved = profile(2, "codex", model: "seed", effort: "low")
     let picker = LaunchPickerState(
-      profiles: [saved], preferred: "codex", directory: "/work", fromSubcall: true)
+      profiles: [saved], preferred: "codex", fallback: nil, directory: "/work", fromSubcall: true)
     var choices: [LaunchPickerState.Choice] = []
     picker.onLaunch = { choices.append($0) }
     picker.model = "invalid model"
@@ -67,7 +67,7 @@ struct LaunchPickerTests {
   @Test func agySelectsAnActualVariantAndDoesNotAddAnEffortOverride() throws {
     let picker = LaunchPickerState(
       profiles: [profile(3, "agy", model: "gemini-4-neon-high")], preferred: "agy",
-      directory: "/work", fromSubcall: false)
+      fallback: nil, directory: "/work", fromSubcall: false)
     #expect(picker.models.filter { $0.name == "Gemini 4 Neon" }.count == 1)
     #expect(picker.selectedEffort == "high")
     picker.setEffort("xhigh")
@@ -83,7 +83,7 @@ struct LaunchPickerTests {
   @Test func handTypedVariantsReplacePreviousLevelsAndPreflightRetainsInvalidDrafts() {
     var saved = profile(3, "agy", model: "gemini-4-neon-high")
     let state = LaunchPickerState(
-      profiles: [saved], preferred: "agy", directory: "/work", fromSubcall: false)
+      profiles: [saved], preferred: "agy", fallback: nil, directory: "/work", fromSubcall: false)
     state.model = ""
     state.setEffort("low")
     state.model = "gemini-4-carbon-high"
@@ -91,7 +91,7 @@ struct LaunchPickerTests {
     #expect(state.problem == nil)
     saved.extraArgs = "--effort low"
     let conflict = LaunchPickerState(
-      profiles: [saved], preferred: "agy", directory: "/work", fromSubcall: false)
+      profiles: [saved], preferred: "agy", fallback: nil, directory: "/work", fromSubcall: false)
     #expect(conflict.problem == nil)
     conflict.setEffort("xhigh")
     #expect(conflict.problem?.contains("额外参数") == true)
@@ -104,7 +104,7 @@ struct LaunchPickerTests {
     #expect(profile(1, "claude", name: "评审").spokenName == "评审，Claude")
     custom.extraArgs = "--model other"
     let composer = LaunchPickerState(
-      profiles: [custom], preferred: "codex", directory: "/work", fromSubcall: true)
+      profiles: [custom], preferred: "codex", fallback: nil, directory: "/work", fromSubcall: true)
     var calls = 0
     composer.onLaunch = { _ in calls += 1 }
     for invalid in ["--help", "gpt-6.2-sol"] {
@@ -119,7 +119,8 @@ struct LaunchPickerTests {
   }
 
   @Test func emptyListStillPermitsEditingAndShellNeverInheritsAnAgentDraft() {
-    let empty = LaunchPickerState(profiles: [], preferred: nil, directory: "/", fromSubcall: false)
+    let empty = LaunchPickerState(
+      profiles: [], preferred: nil, fallback: nil, directory: "/", fromSubcall: false)
     var edited = false
     empty.onEdit = { edited = true }
     empty.onLaunch = { _ in Issue.record("空预设列表不能启动") }
@@ -129,7 +130,7 @@ struct LaunchPickerTests {
     #expect(edited && empty.problem != nil)
     let picker = LaunchPickerState(
       profiles: [profile(1, "claude", model: "sonnet"), profile(2, "shell")],
-      preferred: nil, directory: "/", fromSubcall: false)
+      preferred: nil, fallback: 1, directory: "/", fromSubcall: false)
     picker.setEffort("max")
     picker.select(2)
     #expect(picker.model.isEmpty && picker.effort.isEmpty)
