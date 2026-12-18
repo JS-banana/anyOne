@@ -25,8 +25,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private(set) var appearancePreferences = AppearancePreferences()
   private(set) var terminalFont = TerminalFont.standard
   var onTerminalFontChanged: ((TerminalFont) -> Void)?
-  private var restoringSidebar = false
-  private var sidebarTarget: Bool?
+  private lazy var sidebarCollapse = SidebarCollapseController(main: self, split: split)
+  private var sidebarTarget: Bool? { sidebarCollapse.target }
   private var sidebarCollapseObservation: NSKeyValueObservation?
   private(set) var snapshotValue: WorkspaceSnapshot?
   private var directoryChecks = WorkspaceDirectoryChecks()
@@ -603,7 +603,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func snapshotSidebarPNG(width: CGFloat, contrast: ColorSchemeContrast? = nil) -> Data? {
     sidebarHost.rootView.previewContrast = contrast
     sidebarPreferences.width = width
-    restoreSidebarWidth()
+    sidebarCollapse.restoreWidth()
     window.contentView?.layoutSubtreeIfNeeded()
     return UISnapshot.png(for: sidebarHost.view)
   }
@@ -656,7 +656,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if titleBar.rootView.showSystemMetrics != preferences.systemMetrics {
       titleBar.rootView.showSystemMetrics = preferences.systemMetrics
     }
-    restoreSidebarWidth()
+    sidebarCollapse.restoreWidth()
     updateTitle()
     updateSidebar()
   }
@@ -1503,60 +1503,27 @@ final class MainWindow: NSObject, NSWindowDelegate {
     dismissCompanionNotice()
     stopBridgeMotion()
     panels.close(.shortcuts)
-    if let target = sidebarTarget {
-      sidebarTarget = !target
-      return
-    }
-    let target = !sidebar.isCollapsed
-    restoringSidebar = true
-    guard isWindowVisible, !window.inLiveResize,
-      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    else {
-      sidebar.isCollapsed = target
-      finishSidebarTransition()
-      return
-    }
-
-    sidebarTarget = target
-    NSAnimationContext.runAnimationGroup { context in
-      context.duration = 0.23
-      context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.74, 0.27, 1)
-      sidebar.animator().isCollapsed = target
-    } completionHandler: { [weak self] in
-      MainActor.assumeIsolated {
-        guard let self else { return }
-        let requested = self.sidebarTarget
-        self.sidebarTarget = nil
-        if requested != target && self.sidebar.isCollapsed == target {
-          self.toggleSidebar(nil)
-        } else {
-          self.finishSidebarTransition()
-        }
-      }
-    }
+    sidebarCollapse.toggle(
+      animated: isWindowVisible && !window.inLiveResize
+        && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
   }
 
-  private func finishSidebarTransition() {
-    if !sidebar.isCollapsed {
-      restoreSidebarWidth()
+  var sidebarWidth: CGFloat { sidebarPreferences.width }
+
+  func sidebarDidSettle(expanded: Bool) {
+    if expanded {
       sidebarState.revealSelection()
       sidebarState.focusRequest &+= 1
     }
-    restoringSidebar = false
     updateBridgeMotion()
     retryRecap()
   }
 
-  private func restoreSidebarWidth() {
-    restoringSidebar = true
-    defer { restoringSidebar = false }
-    split.view.layoutSubtreeIfNeeded()
-    split.splitView.setPosition(sidebarPreferences.width, ofDividerAt: 0)
-  }
-
   @objc private func sidebarResized() {
     dismissCompanionNotice()
-    guard !restoringSidebar, sidebarTarget == nil, !sidebar.isCollapsed, window.isVisible else {
+    guard !sidebarCollapse.isMovingDivider, sidebarTarget == nil, !sidebar.isCollapsed,
+      window.isVisible
+    else {
       return
     }
     let width = sidebarHost.view.frame.width
