@@ -8,15 +8,46 @@ anyOne 是原生 macOS 多 Agent 终端工作台：Swift 外壳 + Rust 核心 + 
 
 ### 仓库地图
 
-| 路径 | 内容 |
-| :-- | :-- |
-| `crates/anyone-core/` | Rust 核心，全部业务逻辑（模块见 [03 §2.2](docs/03-architecture-spec.md)） |
-| `crates/anyoned/` | 守护进程：只持有 PTY、字节环和协议 |
-| `crates/anyone/` | `anyone tap`：串联用户的 statusLine，取额度与费用 |
-| `apps/macos/` | Swift 外壳（SwiftPM）：界面、输入、Metal 渲染 |
-| `scripts/` | 检查、打包、发布脚本，用法见 [CONTRIBUTING](CONTRIBUTING.md) |
-| `docs/` | [01 产品方向](docs/01-product-vision.md)、[03 架构规范](docs/03-architecture-spec.md)、`adr/`、[发布说明](docs/releasing.md) |
-| `.tmp/`（不入库） | 本机进度文件 `.tmp/handover/PROGRESS.md` 与配置哈希脚本 |
+```text
+anyOne/
+├── crates/
+│   ├── anyone-core/              # Rust 核心：全部业务逻辑，编成静态库链接进 App（模块约束见 03 §2.2）
+│   │   ├── src/vt/               # libghostty-vt 封装：终端回调、渲染帧、键盘与鼠标编码、选区、查找、模式恢复
+│   │   ├── src/io/               # 单 IO 线程：kqueue、守护进程客户端、挂接回放与重连
+│   │   ├── src/state/            # state 线程：工作区、状态机、启动与恢复、关闭与历史、子调用、转录、git 改动、伙伴事件
+│   │   ├── src/store/            # SQLite：表与迁移、额度、转录游标
+│   │   ├── src/agents/           # 各家 CLI 的启动与恢复参数、厂商 ID、标题与用量解析、tap 注入
+│   │   ├── src/observe/          # libproc 观察：进程树、子调用识别、前台进程、系统指标
+│   │   ├── src/env/              # 登录 shell 环境水合与缓存
+│   │   ├── src/git/              # 只读 git 探测
+│   │   ├── src/ffi/              # 给 Swift 的 C ABI；头文件生成到 include/anyone_core.h
+│   │   ├── src/profile.rs        # 启动预设的校验、分词、预览与建议
+│   │   └── tests/                # 集成测试；fixtures/ 是脱敏的真实 CLI 字节流与转录
+│   ├── anyoned/                  # 守护进程：pty.rs、ring.rs（字节环）、protocol.rs、server/（服务循环）
+│   └── anyone/                   # anyone tap：串联用户的 statusLine，投递额度与费用
+├── apps/macos/                   # Swift 外壳（SwiftPM 包）
+│   ├── Sources/AnyOneApp/
+│   │   ├── App/                  # 入口与委托、启动参数、更新菜单、实例标识、日志、Agent 检测、通知与防休眠
+│   │   ├── Terminal/             # 终端视图、键盘、鼠标、粘贴、输入法、查找栏；Render/ 是 Metal 渲染器
+│   │   ├── Workspace/Window/     # 主窗口、顶栏、终端面板、欢迎页、结束页、快捷键
+│   │   ├── Workspace/Sidebar/    # 侧栏、连线与信号、子调用行
+│   │   ├── Workspace/Panels/     # 历史、改动、活动、额度等弹层及其协调，子调用抽屉与时间线
+│   │   ├── Workspace/Launch/     # 启动选择器
+│   │   ├── Workspace/Model/      # 工作区快照、运行时桥、展示判定
+│   │   ├── Companion/            # 伙伴形象、提示与「此刻」面板
+│   │   ├── Settings/             # 设置窗口各页、启动预设表单
+│   │   ├── Shared/               # 主题与 Agent 外观
+│   │   ├── DevTools/             # --snapshot-ui、--render-fixture 离屏出图
+│   │   └── Marks.xcassets/       # 应用与 Agent 图标（打包脚本引用此路径）
+│   └── Tests/AnyOneAppTests/     # 与 Sources 同名分组；TestSupport/ 是测试辅助
+├── scripts/                      # check.sh、format.sh、bundle-app.sh、发布（release.py 等）、浸泡 soak.sh
+├── docs/                         # 01 产品方向、03 架构规范、adr/、releasing.md
+├── .github/workflows/            # ci.yml（检查与发布草稿）、publish.yml（手动公开发布）
+├── .githooks/                    # pre-commit 格式检查、commit-msg 校验
+└── .tmp/（不入库）                # 本机进度文件 handover/PROGRESS.md 与配置哈希脚本
+```
+
+新文件放进职责最近的目录；目录或职责变了，同步这棵树。
 
 **必读**：接入或启动 CLI 前读 03 §9 与 §4.2；改 IO、渲染、git 探测前读 03 §8。
 
@@ -33,7 +64,7 @@ anyOne 是原生 macOS 多 Agent 终端工作台：Swift 外壳 + Rust 核心 + 
 - **实测优先**：CLI 参数、协议行为和库能力的结论要有 `--help`、文档或实验输出作证据；CLI 升级后先复核 03 §9。
 - **验证**：日常跑 `scripts/check.sh --quick`；改打包、更新、守护进程启动或发布流程时跑完整的 `scripts/check.sh`。界面改动附 `--snapshot-ui` 离屏图。
 - **测试隔离**：测试不读写真实的 `~/.anyone` 或 CLI 配置，用短路径的 `ANYONE_HOME` 临时目录（socket 路径 ≤ 104 字节）。实测真实 CLI 前后用 `.tmp/coord/cfghash.sh` 比对配置哈希；发现可能写入真实配置时立即停下报告。
-- **文档**：架构变了同步 03，目录或模块变了同步本文地图与 03 §2.2，重大方向变化写 ADR；同一细节只写一处。
+- **文档**：架构变了同步 03，目录或模块变了同步仓库地图与 03 §2.2，重大方向变化写 ADR；同一细节只写一处。
 - **Git**：Conventional Commits，原子化提交，严禁 `--no-verify`。
 
 ## 4. 流程与合入
