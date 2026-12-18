@@ -23,7 +23,7 @@ To build from source, see [Contributing](CONTRIBUTING.md) (in Chinese).
 
 ## Docs
 
-Project docs are in Simplified Chinese: [Product Vision](docs/01-product-vision.md) · [Architecture](docs/03-architecture-spec.md) · [Roadmap](docs/04-roadmap.md) · [Changelog](CHANGELOG.md) · [Agent Guidelines](AGENTS.md)
+Project docs are in Simplified Chinese: [Product Direction](docs/01-product-vision.md) · [Architecture](docs/03-architecture-spec.md) · [Roadmap](docs/04-roadmap.md) · [Changelog](CHANGELOG.md) · [Agent Guidelines](AGENTS.md)
 
 ## License
 
