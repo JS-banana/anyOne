@@ -48,10 +48,11 @@ anyOne/
 首次构建先安装完整工具链。全量检查使用 Python 3 标准库、macOS 自带工具和一次性更新密钥。[更新验签](scripts/verify-update.mjs)复用提交钩子所需的 Node.js 或 Bun，使用内置的 Ed25519 支持。开发包无需安装 Sparkle 或配置签名密钥。
 
 ```sh
-scripts/check.sh
+scripts/check.sh --quick   # 日常：格式、Clippy、Rust 测试、C 头校验、Swift 构建与测试
+scripts/check.sh           # 完整：另加打包、LaunchServices、启动保护和签名分发冒烟
 ```
 
-脚本自建短路径的临时 `ANYONE_HOME`，退出时清理。检查包 `build/check/anyOne.app` 和日常构建 `build/anyOne.app` 分开。试用请用以下命令单独指定目录，确认窗口标题带有测试 PID。从访达直接打开检查包会进入日常工作区。
+PR 的 CI 跑 `--quick`，推到 `main` 后跑完整版，通过后才进入草稿任务。改打包、更新、守护进程启动或发布流程时，本地也跑完整版。脚本自建短路径的临时 `ANYONE_HOME`，退出时清理。完整版才生成检查包。检查包 `build/check/anyOne.app` 和日常构建 `build/anyOne.app` 分开。试用请用以下命令单独指定目录，确认窗口标题带有测试 PID。从访达直接打开检查包会进入日常工作区。
 
 ```sh
 work=$(mktemp -d /tmp/ah.XXXX) &&
@@ -64,7 +65,7 @@ work=$(mktemp -d /tmp/ah.XXXX) &&
 
 只构建日常开发版可运行 `scripts/fetch-ghostty-vt.sh && scripts/bundle-app.sh`。打包前先校验生成头、签名和资源。目标仍有进程在使用时不覆盖，保留原包和会话。应用退出后，`anyoned` 仍可能持有会话。
 
-本地和 CI 共用 `scripts/check.sh`。发布元数据测试可单跑 `python3 -B scripts/test_release.py`。涉及分发和更新时，按[发布说明](docs/releasing.md)验证候选和升级路径。里程碑另跑 `scripts/soak.sh --out <独立文件>`，默认四小时，增长达到 5% 即失败。十分钟以内的短跑只能验证负载和采样，不能得出稳态结论。
+发布元数据测试可单跑 `python3 -B scripts/test_release.py`。涉及分发和更新时，按[发布说明](docs/releasing.md)验证候选和升级路径。里程碑另跑 `scripts/soak.sh --out <独立文件>`，默认四小时，增长达到 5% 即失败。十分钟以内的短跑只能验证负载和采样，不能得出稳态结论。
 
 ### 调试
 
@@ -99,8 +100,8 @@ work=$(mktemp -d /tmp/ah.XXXX) &&
 仓库托管在 GitHub（公开，MIT 许可）。`main` 受仓库规则保护：只能通过 PR 合入，禁止强推和删除。
 
 1. 由用户指定的主控（见 [04 执行计划](docs/04-roadmap.md)）负责开发、验收和提 PR，文档同样走 PR。子代理只做本地提交。
-2. PR 正文写明目标、改动范围、验证结果、独立审查结论和剩余风险。
-3. 合入权限与条件见 [AGENTS.md §5](AGENTS.md)。主控核对批准范围、本地验收、另一模型的独立只读审查、CI 的 `check` 与 `commits` 以及 PR 最新提交后，才能用 merge commit 合并。缺项时保留 PR 并通知用户。
+2. PR 正文简要写目标、改动、验证和剩余风险；做过独立审查的写上结论。
+3. 合入权限与条件见 [AGENTS.md §5](AGENTS.md)：常规流程与严格流程的区别、哪些改动需要另一模型审查都在那里。主控核对后用 merge commit 合并，缺项时保留 PR 并通知用户。
 
 ### Git hooks
 
