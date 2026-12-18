@@ -217,7 +217,12 @@ fn launch_app(bundle: &Path, home: &Path, log: &File, attempt: &Attempt<'_>) -> 
 
 fn home_env(home: &Path) -> io::Result<CString> {
     Ok(CString::new(
-        [b"ANYONE_HOME=", home.as_os_str().as_bytes()].concat(),
+        [
+            anyoned::HOME_VAR.as_bytes(),
+            b"=",
+            home.as_os_str().as_bytes(),
+        ]
+        .concat(),
     )?)
 }
 

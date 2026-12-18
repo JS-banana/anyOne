@@ -271,7 +271,7 @@ impl Detection {
 }
 
 pub(super) fn custom_home() -> Option<PathBuf> {
-    env::var_os("ANYONE_HOME")
+    env::var_os(anyoned::HOME_VAR)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
@@ -281,7 +281,7 @@ pub(super) fn home() -> Result<PathBuf, Error> {
 }
 
 fn resolve_home(user: &Path, custom: Option<PathBuf>) -> Result<PathBuf, Error> {
-    let default = user.join(".anyone");
+    let default = user.join(anyoned::DEFAULT_HOME);
     let Some(path) = custom else {
         return Ok(default);
     };
@@ -299,7 +299,7 @@ fn resolve_home(user: &Path, custom: Option<PathBuf>) -> Result<PathBuf, Error> 
             return Err(Error::MissingHome);
         }
         path.file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case(".anyone"))
+            .is_some_and(|name| name.eq_ignore_ascii_case(anyoned::DEFAULT_HOME))
             && directory_id(path.parent().ok_or(Error::MissingHome)?)? == directory_id(user)?
     };
     if conflict {

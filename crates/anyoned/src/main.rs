@@ -66,13 +66,13 @@ fn redirect_stdio() -> io::Result<()> {
 }
 
 fn run() -> io::Result<()> {
-    let home = std::env::var_os("ANYONE_HOME")
+    let home = std::env::var_os(anyoned::HOME_VAR)
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|p| !p.is_empty())
-                .map(|home| PathBuf::from(home).join(".anyone"))
+                .map(|home| PathBuf::from(home).join(anyoned::DEFAULT_HOME))
         })
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ANYONE_HOME and HOME are unset"))?;
     let mut config = Config::new(&home);

@@ -22,6 +22,9 @@ pub struct FieldError {
     pub reason: String,
 }
 
+/// Shown when a preset or form names an agent kind the core does not know.
+pub(crate) const UNKNOWN_KIND: &str = "无法识别 Agent 类型。";
+
 pub(crate) const KINDS: [AgentKind; 5] = [
     AgentKind::Claude,
     AgentKind::Codex,
@@ -548,7 +551,7 @@ pub(crate) fn for_session(
 ) -> Result<LaunchProfile, FieldError> {
     let kind = AgentKind::parse(&preset.fields.agent_kind).ok_or_else(|| FieldError {
         field: Field::Name,
-        reason: "无法识别 Agent 类型。".into(),
+        reason: UNKNOWN_KIND.into(),
     })?;
     let mut picked = preset.clone();
     apply_pick(kind, &mut picked.fields, model, effort)?;
