@@ -97,7 +97,7 @@ final class CompanionController {
     guard main.showsCompanion else { return }
     if let notice = main.titleBar.rootView.notice,
       !permitsNotice
-        || CompanionNotice(notice.event, in: snapshot, now: main.titleClock())
+        || CompanionNotice(notice.event, in: snapshot, now: main.clock())
           != notice
     {
       dismissNotice()
@@ -110,7 +110,7 @@ final class CompanionController {
     } else if !permitsNotice {
       return
     }
-    guard let notice = CompanionNotice(event, in: snapshot, now: main.titleClock()) else {
+    guard let notice = CompanionNotice(event, in: snapshot, now: main.clock()) else {
       return
     }
     dismissNotice()
@@ -134,7 +134,7 @@ final class CompanionController {
       let show: @MainActor @Sendable () -> Void = { [weak self] in
         guard let self, self.noticeRevision == revision, self.permitsNotice,
           let latest = self.main.snapshotValue,
-          CompanionNotice(event, in: latest, now: self.main.titleClock()) == notice
+          CompanionNotice(event, in: latest, now: self.main.clock()) == notice
         else { return }
         if case .recap = event, latest.companionEvent != event { return }
         self.present(notice)
@@ -174,7 +174,7 @@ final class CompanionController {
     }
     dismissNotice()
     guard permitsNotice,
-      CompanionNotice(notice.event, in: snapshot, now: main.titleClock()) == notice
+      CompanionNotice(notice.event, in: snapshot, now: main.clock()) == notice
     else { return }
     switch notice.event {
     case .waiting(let id), .finished(let id, _):

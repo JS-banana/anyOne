@@ -84,8 +84,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
   var onCompanionMotionChanged: ((Bool) -> Void)?
   private var expirationTimer: Timer?
   private var mainWindowVisible = false
-  private var snapshotTitleNow: Date?
-  let titleClock: () -> Date
+  /// The window's time source. An offscreen snapshot pins it to the snapshot's
+  /// time and runs no expiration timers.
+  private(set) var clock: () -> Date
+  private var isPreview = false
 
   init(
     size: NSSize, terminal: TerminalView? = nil, instance: WorkspaceInstance = .standard,
@@ -100,7 +102,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         backing: .buffered, defer: false)
     self.terminal = terminal
     self.submitSubcallCommand = submitSubcallCommand
-    self.titleClock = titleClock
+    clock = titleClock
     super.init()
     window.delegate = self
     window.instance = instance
@@ -490,7 +492,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func updateTitle() {
-    let now = snapshotTitleNow ?? titleClock()
+    let now = clock()
     let project = currentProject
     if sidebarState.currentProjectID != project?.id { sidebarState.currentProjectID = project?.id }
     let content = WorkspaceTitleBarContent(
@@ -555,7 +557,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       return
     }
     panels.closeConflicts(with: .quota)
-    let now = snapshotTitleNow ?? titleClock()
+    let now = clock()
     guard window.attachedSheet == nil, isWindowVisible else { return }
     let panel = WorkspaceQuotaPopover(quotaContent(now: now))
     // The read-only popover never takes the workspace's first responder.
@@ -567,7 +569,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private func scheduleExpiration() {
     let titleRefresh = titleContent.nextExpiration
-    guard snapshotTitleNow == nil, mainWindowVisible,
+    guard !isPreview, mainWindowVisible,
       let refresh = [titleRefresh, quotaPopover?.nextExpiration, companionPopover?.nextExpiration]
         .compactMap({ $0 }).min()
     else {
@@ -612,7 +614,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     setSidebarPreferences(SidebarPreferences(collapsed: collapsed), persist: false)
     sidebarState.canManage = true
     sidebarState.subcallNow = now
-    snapshotTitleNow = now
+    clock = { now }
+    isPreview = true
     sidebarState.expandedSubcalls = expandedSubcalls
     welcome.rootView.canAdd = true
     selection = selected
@@ -1043,7 +1046,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let end = session.flatMap { AgentEnd($0, calls: calls) }
     let hideTerminal = session == nil || end?.showsPage == true
     let attached =
-      terminal?.hasUsableWorkspaceBinding ?? (snapshotTitleNow != nil && session?.coreID != nil)
+      terminal?.hasUsableWorkspaceBinding ?? (isPreview && session?.coreID != nil)
     let searchable = !hideTerminal && attached
     if titleBar.rootView.hasTerminal != searchable { titleBar.rootView.hasTerminal = searchable }
     if !searchable { findBar.dismiss(restoreFocus: false) }
@@ -1185,7 +1188,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     companion.dismissNotice()
     panels.closeConflicts(with: .companion)
-    let content = overview(snapshot, now: titleClock())
+    let content = overview(snapshot, now: clock())
     let panel = CompanionPopover(
       CompanionOverviewView(content: content) { [weak self] action in
         self?.performCompanionAction(action)
@@ -1209,7 +1212,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func snapshotCompanionPNG(_ event: CompanionEvent) -> Data? {
     guard let snapshotValue,
-      let notice = CompanionNotice(event, in: snapshotValue, now: snapshotTitleNow ?? titleClock())
+      let notice = CompanionNotice(event, in: snapshotValue, now: clock())
     else { return nil }
     window.contentView?.layoutSubtreeIfNeeded()
     companion.present(notice, preview: true)
