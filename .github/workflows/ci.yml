@@ -43,10 +43,13 @@ jobs:
           key: check-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml', 'crates/*/Cargo.toml', 'apps/macos/Package.swift', 'apps/macos/Sources/CAnyoneCore/module.modulemap', 'crates/anyone-core/include/anyone_core.h', 'scripts/fetch-ghostty-vt.sh') }}
       # A concurrent main run may have saved artifacts newer than this checkout.
       # Rebuild workspace sources against the cached dependencies, not vice versa.
-      - name: Refresh workspace input timestamps
+      - name: Refresh workspace inputs and build plans
         if: steps.builds.outputs.cache-hit == 'true'
         shell: bash
-        run: git ls-files -z -- crates apps/macos | xargs -0 touch -c
+        run: |
+          # SwiftPM build plans embed the previous runner's random Metal mount path.
+          rm -rf apps/macos/.build/out/Intermediates.noindex/XCBuildData
+          git ls-files -z -- crates apps/macos | xargs -0 touch -c
       - run: scripts/check.sh
       - name: Retain only package check results
         if: always()
