@@ -21,12 +21,39 @@ jobs:
   check:
     runs-on: xcode-27
     timeout-minutes: 40
+    outputs:
+      docs-only: ${{ steps.scope.outputs.docs-only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/toolchain
-      - id: xcode
+      # Documentation-only changes skip the build; the changelog feeds release
+      # notes, so it counts as code. Unknown bases (new branches) build.
+      - id: scope
+        name: Detect documentation-only changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        shell: bash
+        run: |
+          docs=false
+          if [ "${{ github.event_name }}" != workflow_dispatch ] && [ -n "$BASE" ] &&
+            [ "$BASE" != 0000000000000000000000000000000000000000 ] &&
+            git fetch --quiet --depth=1 origin "$BASE"; then
+            files=$(git diff --name-only "$BASE" HEAD)
+            other=$(grep -Evx 'docs/.+|[^/]+\.md|LICENSE' <<<"$files" || true)
+            if [ -n "$files" ] && [ -z "$other" ] && ! grep -qx CHANGELOG.md <<<"$files"; then
+              docs=true
+            fi
+          fi
+          echo "docs-only=$docs" >> "$GITHUB_OUTPUT"
+          echo "Documentation only: $docs"
+      - name: Documentation link and release metadata tests
+        if: steps.scope.outputs.docs-only == 'true'
+        run: python3 -B scripts/test_release.py
+      - if: steps.scope.outputs.docs-only != 'true'
+        uses: ./.github/actions/toolchain
+      - if: steps.scope.outputs.docs-only != 'true'
+        id: xcode
         run: |
           version=$(xcodebuild -version)
           test -n "$version"
@@ -34,6 +61,7 @@ jobs:
       # No restore prefix: a different C layout must start with a clean Swift build.
       # Keep these unsigned build products out of the signing job.
       - name: Cache check builds
+        if: steps.scope.outputs.docs-only != 'true'
         id: builds
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -52,9 +80,10 @@ jobs:
           git ls-files -z -- crates apps/macos | xargs -0 touch -c
       # Pull requests stop after the Swift tests; main runs the bundle,
       # LaunchServices and signing smoke before the draft job.
-      - run: scripts/check.sh ${{ github.event_name == 'pull_request' && '--quick' || '' }}
+      - if: steps.scope.outputs.docs-only != 'true'
+        run: scripts/check.sh ${{ github.event_name == 'pull_request' && '--quick' || '' }}
       - name: Retain only package check results
-        if: always()
+        if: always() && steps.scope.outputs.docs-only != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mac-check-${{ github.run_attempt }}
@@ -65,7 +94,8 @@ jobs:
   draft:
     if: >-
       github.repository == 'JS-banana/anyOne' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.check.outputs.docs-only != 'true'
     needs: check
     environment: mac-signing
     runs-on: xcode-27

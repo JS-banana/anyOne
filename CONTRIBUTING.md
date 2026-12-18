@@ -41,7 +41,7 @@ scripts/check.sh --quick   # 日常：格式、Clippy、Rust 测试、C 头校�
 scripts/check.sh           # 完整：另加打包、LaunchServices、启动保护和签名分发冒烟
 ```
 
-PR 的 CI 跑 `--quick`，推到 `main` 后跑完整版，通过后才进入草稿任务。改打包、更新、守护进程启动或发布流程时，本地也跑完整版。脚本自建短路径的临时 `ANYONE_HOME`，退出时清理。完整版才生成检查包。检查包 `build/check/anyOne.app` 和日常构建 `build/anyOne.app` 分开。试用请用以下命令单独指定目录，确认窗口标题带有测试 PID。从访达直接打开检查包会进入日常工作区。
+PR 的 CI 跑 `--quick`，推到 `main` 后跑完整版，通过后才进入草稿任务。只改文档（`docs/`、根目录的 `*.md`、`LICENSE`，不含 `CHANGELOG.md`）时，CI 只跑 `scripts/test_release.py`，也不出草稿。改打包、更新、守护进程启动或发布流程时，本地也跑完整版。脚本自建短路径的临时 `ANYONE_HOME`，退出时清理。完整版才生成检查包。检查包 `build/check/anyOne.app` 和日常构建 `build/anyOne.app` 分开。试用请用以下命令单独指定目录，确认窗口标题带有测试 PID。从访达直接打开检查包会进入日常工作区。
 
 ```sh
 work=$(mktemp -d /tmp/ah.XXXX) &&
