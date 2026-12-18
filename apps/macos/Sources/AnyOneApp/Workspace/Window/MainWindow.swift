@@ -294,22 +294,22 @@ final class MainWindow: NSObject, NSWindowDelegate {
     window.handlePopoverKey = { [weak self] event in
       if let panel = self?.activityPopover { return panel.handle(event) }
       if let panel = self?.launchPopover { return panel.handle(event) }
-      if let panel = self?.companionPopover, event.keyCode == 53,
+      if self?.companionPopover != nil, event.keyCode == 53,
         event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
       {
-        panel.close()
+        self?.panels.close(.companion)
         return true
       }
-      if let guide = self?.shortcutGuide, event.keyCode == 53,
+      if self?.shortcutGuide != nil, event.keyCode == 53,
         event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
       {
-        guide.close()
+        self?.panels.close(.shortcuts)
         return true
       }
-      if let popover = self?.quotaPopover, event.keyCode == 53,
+      if self?.quotaPopover != nil, event.keyCode == 53,
         event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
       {
-        popover.close()
+        self?.panels.close(.quota)
         return true
       }
       if let history = self?.historyPopover { return history.handle(event) }
@@ -1255,7 +1255,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       guard let self, let panel, self.activityPopover === panel, self.sidebarTarget == nil,
         self.terminal?.hasPendingInput != true, self.terminal?.hasMarkedText() != true
       else { return }
-      panel.close()
+      self.panels.close(.activity)
       self.visitActivity(id)
     }
     panel.show(in: sidebar.isCollapsed ? titleBar : sidebarHost.view, from: anchor)
@@ -1420,7 +1420,7 @@ extension MainWindow {
       guard let self, let changes, self.changesPopover === changes,
         let snapshot = self.snapshotValue, changes.state.matchesProject(in: snapshot)
       else { return }
-      changes.close()
+      self.panels.close(.changes)
       Task { [weak self] in
         let opened = await onUtility { NSWorkspace.shared.open(file.url(in: project.root)) }
         if !opened {
