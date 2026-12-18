@@ -49,9 +49,9 @@ impl<'a> TapInvocation<'a> {
         cwd: &Path,
     ) {
         if !matches!(kind, AgentKind::Claude | AgentKind::Agy) {
-            eprintln!(
-                "anyone: skipping statusLine injection for {}",
-                kind.as_str()
+            crate::diag::note(
+                crate::diag::Stage::StatusLine,
+                &format_args!("skipped for {}", kind.as_str()),
             );
             return;
         }
@@ -66,8 +66,9 @@ impl<'a> TapInvocation<'a> {
                 })
             })
         {
-            eprintln!(
-                "anyone: skipping statusLine injection because the launch profile supplies {flag}"
+            crate::diag::note(
+                crate::diag::Stage::StatusLine,
+                &format_args!("skipped because the launch profile supplies {flag}"),
             );
             return;
         }
@@ -82,8 +83,10 @@ impl<'a> TapInvocation<'a> {
             executable.and_then(Path::to_str),
             self.home.to_str().filter(|_| self.home.is_absolute()),
         ) else {
-            eprintln!(
-                "anyone: skipping statusLine injection because the bundled tap or workspace path is unavailable"
+            crate::diag::report(
+                crate::diag::Stage::StatusLine,
+                &"skipped because the bundled tap or workspace path is unavailable",
+                None,
             );
             return;
         };

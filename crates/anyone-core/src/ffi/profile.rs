@@ -142,7 +142,7 @@ unsafe fn validate_form(
             let empty = AnyoneText::borrowed("");
             let error = AnyoneProfileError {
                 field: AnyoneProfileField::AnyoneProfileAgentKind,
-                reason: AnyoneText::borrowed("无法识别 Agent 类型。"),
+                reason: AnyoneText::borrowed(crate::profile::UNKNOWN_KIND),
             };
             let result = AnyoneProfileValidation {
                 normalized: AnyoneProfileForm {

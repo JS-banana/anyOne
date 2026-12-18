@@ -203,7 +203,12 @@ fn codex_quotas(limits: Option<serde_json::Value>, at: Option<i64>) -> Windows {
         .is_some_and(|id| !id.is_null() && id.as_str() != Some("codex"))
     {
         static LOG_POOL: Once = Once::new();
-        LOG_POOL.call_once(|| eprintln!("anyone: ignoring a non-default Codex quota pool"));
+        LOG_POOL.call_once(|| {
+            crate::diag::note(
+                crate::diag::Stage::Quota,
+                &"ignored a non-default Codex pool",
+            )
+        });
         return quotas;
     }
     for name in ["primary", "secondary"] {
@@ -218,7 +223,12 @@ fn codex_quotas(limits: Option<serde_json::Value>, at: Option<i64>) -> Windows {
             Some(10080) => Window::SevenDays,
             _ => {
                 static LOG: Once = Once::new();
-                LOG.call_once(|| eprintln!("anyone: ignoring an unrecognized Codex quota window"));
+                LOG.call_once(|| {
+                    crate::diag::note(
+                        crate::diag::Stage::Quota,
+                        &"ignored an unrecognized Codex window",
+                    )
+                });
                 continue;
             }
         };

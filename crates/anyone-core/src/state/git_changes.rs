@@ -146,7 +146,11 @@ impl Changes {
             }
             Err(error) => {
                 if !project.logged_failure {
-                    eprintln!("anyone: Git summary for project {id}: {error}");
+                    crate::diag::report(
+                        crate::diag::Stage::Git,
+                        &error.kind(),
+                        error.raw_os_error(),
+                    );
                     project.logged_failure = true;
                 }
                 Report::Unknown

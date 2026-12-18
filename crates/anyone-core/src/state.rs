@@ -83,6 +83,42 @@ pub enum Error {
     Launch(crate::agents::LaunchError),
 }
 
+/// Safe for diagnostics (03 §10): variant names, error kinds and store codes
+/// only. Session IDs and strings that can carry paths or another program's
+/// text are left out. Every variant is listed so a new one is reviewed here.
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::System(kind) => return write!(f, "System({kind:?})"),
+            Self::Store(error) => return write!(f, "Store: {error}"),
+            Self::Runtime(RuntimeError::DaemonStartup(_)) => "Runtime(DaemonStartup)",
+            Self::Runtime(error) => return write!(f, "Runtime({error:?})"),
+            Self::InvalidProfile(error) => return write!(f, "InvalidProfile({:?})", error.field),
+            Self::Launch(error) => return write!(f, "Launch({error:?})"),
+            Self::SpawnUncertain => "SpawnUncertain",
+            Self::Stopped => "Stopped",
+            Self::AlreadyRunning => "AlreadyRunning",
+            Self::HomeConflict => "HomeConflict",
+            Self::NotFound => "NotFound",
+            Self::MissingTerminalProfile => "MissingTerminalProfile",
+            Self::Invalid => "Invalid",
+            Self::ProjectInUse => "ProjectInUse",
+            Self::AdoptionUnavailable(_) => "AdoptionUnavailable",
+            Self::ProcessWatchUnavailable(_) => "ProcessWatchUnavailable",
+            Self::OldProcessRunning => "OldProcessRunning",
+            Self::OldProcessUnavailable => "OldProcessUnavailable",
+            Self::DaemonUpdating => "DaemonUpdating",
+            Self::DaemonRestartTimedOut => "DaemonRestartTimedOut",
+            Self::DaemonAdoptionPending => "DaemonAdoptionPending",
+            Self::DaemonReconcile(_) => "DaemonReconcile",
+            Self::RecoveryConfirmationRequired => "RecoveryConfirmationRequired",
+            Self::Detached => "Detached",
+            Self::SessionDisplaced(_) => "SessionDisplaced",
+        };
+        f.write_str(name)
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
         Self::System(error.kind())

@@ -478,6 +478,9 @@ impl ForeignCallback {
             state::Event::Command { request, result } => {
                 event.kind = AnyoneWorkspaceCommand;
                 event.request = request;
+                if let Err(error) = &result {
+                    crate::diag::report(crate::diag::Stage::Command, error, None);
+                }
                 match result {
                     Ok(state::Outcome::Done) => (),
                     Ok(state::Outcome::Project(id)) => {
@@ -558,6 +561,7 @@ impl ForeignCallback {
                 }
             }
             state::Event::Warning(error) => {
+                crate::diag::report(crate::diag::Stage::Workspace, &error, None);
                 event.kind = AnyoneWorkspaceWarning;
                 if let state::Error::AdoptionUnavailable(uuid)
                 | state::Error::ProcessWatchUnavailable(uuid)
@@ -710,9 +714,16 @@ pub(super) unsafe fn open(
                 let (home, daemon) = unsafe { paths(home, daemon_path)? };
                 let home = match home {
                     Some(home) => home,
-                    None if refresh_environment => env::home().map_err(|error| match error {
-                        env::Error::HomeConflict => state::Error::HomeConflict,
-                        _ => state::Error::Invalid,
+                    None if refresh_environment => env::home().map_err(|error| {
+                        crate::diag::report(
+                            crate::diag::Stage::Home,
+                            &format_args!("{error:?}"),
+                            None,
+                        );
+                        match error {
+                            env::Error::HomeConflict => state::Error::HomeConflict,
+                            _ => state::Error::Invalid,
+                        }
                     })?,
                     None => return Err(state::Error::Invalid),
                 };
@@ -742,7 +753,15 @@ pub(super) unsafe fn open(
                     };
                     AnyoneOk
                 }
-                Err(error) => error.into(),
+                Err(error) => {
+                    // Another instance holding the lock is the normal hand-off path.
+                    if matches!(error, state::Error::AlreadyRunning) {
+                        crate::diag::note(crate::diag::Stage::WorkspaceOpen, &error);
+                    } else {
+                        crate::diag::report(crate::diag::Stage::WorkspaceOpen, &error, None);
+                    }
+                    error.into()
+                }
             }
         }),
     )

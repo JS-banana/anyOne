@@ -101,14 +101,33 @@ fn request_error(code: ErrorCode) -> Error {
         ErrorCode::NotRunning => Error::NotRunning,
         ErrorCode::QueueFull => Error::QueueFull,
         ErrorCode::ProtocolMismatch => Error::DaemonIncompatible,
-        _ => Error::System,
+        code => {
+            crate::diag::report(
+                crate::diag::Stage::DaemonRequest,
+                &format_args!("{code:?}"),
+                None,
+            );
+            Error::System
+        }
     }
+}
+
+fn home_error(error: env::Error) -> Error {
+    crate::diag::report(crate::diag::Stage::Home, &format_args!("{error:?}"), None);
+    Error::System
 }
 
 fn spawn_error(code: ErrorCode) -> Error {
     match code {
         ErrorCode::InvalidArgument | ErrorCode::TooLarge => Error::Invalid,
-        _ => Error::System,
+        code => {
+            crate::diag::report(
+                crate::diag::Stage::DaemonRequest,
+                &format_args!("{code:?}"),
+                None,
+            );
+            Error::System
+        }
     }
 }
 
@@ -205,7 +224,7 @@ impl<'a> Driver<'a> {
         let id = self.request_id()?;
         let home = match &self.home {
             Some(home) => home.clone(),
-            None => env::home().map_err(|_| Error::System)?,
+            None => env::home().map_err(home_error)?,
         };
         let ResolvedSpawn { uuid, env, .. } = match resolved {
             Some(resolved) => resolved,
@@ -259,7 +278,10 @@ impl<'a> Driver<'a> {
                 Handshake::Ready(stream, outdated, release_exited) => {
                     let generation = outdated.as_ref().map(|_| self.allocate_id()).transpose()?;
                     self.socket =
-                        Some(Socket::new(stream, &self.shared.queue).map_err(|_| Error::System)?);
+                        Some(Socket::new(stream, &self.shared.queue).map_err(|error| {
+                            crate::diag::report_io(crate::diag::Stage::DaemonSocket, &error);
+                            Error::System
+                        })?);
                     self.outdated_daemon = generation.zip(outdated);
                     self.release_exited = release_exited;
                     self.report_remote(RemoteEvent::DaemonConnected(generation, release_exited));
@@ -286,7 +308,7 @@ impl<'a> Driver<'a> {
             .home
             .clone()
             .map_or_else(env::home, Ok)
-            .map_err(|_| Error::System)?;
+            .map_err(home_error)?;
         let result = self.connect(&home, launch);
         if result == Err(Error::DaemonIncompatible) {
             callback(0, Event::DaemonIncompatible);
@@ -1185,8 +1207,9 @@ impl<'a> Driver<'a> {
                 self.command(cmd, callback);
             }
             if let Some(socket) = &mut self.socket
-                && socket.send_round(&self.shared.queue, write).is_err()
+                && let Err(error) = socket.send_round(&self.shared.queue, write)
             {
+                crate::diag::report_io(crate::diag::Stage::DaemonWrite, &error);
                 self.disconnect(callback);
             }
             let now = Instant::now();
@@ -1329,7 +1352,10 @@ impl<'a> Driver<'a> {
                         self.message(message, callback);
                     }
                 }
-                Err(_) => self.disconnect(callback),
+                Err(error) => {
+                    crate::diag::report_io(crate::diag::Stage::DaemonRead, &error);
+                    self.disconnect(callback);
+                }
             }
         }
     }
@@ -1459,7 +1485,7 @@ impl<'a> Driver<'a> {
         // child. Attach and lag recovery allocate with the current theme.
         for pending in self.spawning.values() {
             if !pending.screen.lock().unwrap().set_theme(&theme) {
-                eprintln!("anyone: failed to apply terminal colors before spawn");
+                crate::diag::report(crate::diag::Stage::TerminalColors, &"before spawn", None);
             }
         }
         let now = Instant::now();
@@ -1467,7 +1493,7 @@ impl<'a> Driver<'a> {
             if session.screen.lock().unwrap().set_theme(&theme) {
                 session.visual_change(now);
             } else {
-                eprintln!("anyone: failed to update terminal colors");
+                crate::diag::report(crate::diag::Stage::TerminalColors, &"update", None);
             }
         }
     }

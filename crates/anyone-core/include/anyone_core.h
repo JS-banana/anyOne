@@ -449,6 +449,14 @@ typedef struct {
   size_t len;
 } AnyoneText;
 
+/**
+ * Receives one diagnostic line: a stage, an error class and an optional
+ * errno, without paths, input, session IDs or environment values. `error` is
+ * false for an expected skip worth noting. `text` is UTF-8 and borrowed only
+ * during the call.
+ */
+typedef void (*AnyoneDiagnosticCallback)(bool error, AnyoneText text);
+
 typedef struct {
   /**
    * Lowercase ASCII UUID; not NUL terminated.
@@ -1172,6 +1180,19 @@ typedef struct {
    */
   size_t capacity;
 } AnyoneScreenText;
+
+/**
+ * Installs the process-wide diagnostic receiver, replacing any earlier one.
+ * NULL removes it. A call already in progress on another thread may still
+ * reach the previous function, so it must stay callable for the life of the
+ * process. It may run on any core thread, must return quickly, must not
+ * unwind and must not call back into the core.
+ *
+ * # Safety
+ * The callback must be safe to call concurrently from any thread with any
+ * UTF-8 text borrowed for the call, for the rest of the process.
+ */
+void anyone_set_diagnostic_handler(AnyoneDiagnosticCallback callback);
 
 /**
  * Borrows the workspace's runtime until workspace_free. Do not pass it to

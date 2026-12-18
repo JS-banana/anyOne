@@ -174,7 +174,10 @@ pub(super) fn connect(
 pub(super) fn connect_error(error: io::Error) -> super::Error {
     match error.downcast::<launch::StartupFailure>() {
         Ok(failure) => super::Error::DaemonStartup(failure.0),
-        Err(_) => super::Error::System,
+        Err(error) => {
+            crate::diag::report_io(crate::diag::Stage::DaemonConnect, &error);
+            super::Error::System
+        }
     }
 }
 

@@ -960,3 +960,45 @@ fn thread_cpu_micros(thread: libc::mach_port_t) -> i64 {
             + i64::from(info.user_time.microseconds + info.system_time.microseconds)
     }
 }
+
+#[test]
+fn error_display_names_the_failure_without_paths_input_or_daemon_text() {
+    let secret = "/Users/someone/project TOKEN=abc";
+    for (error, shown) in [
+        (
+            Error::Runtime(RuntimeError::DaemonStartup(secret.into())),
+            "Runtime(DaemonStartup)",
+        ),
+        (Error::DaemonReconcile(secret.into()), "DaemonReconcile"),
+        (
+            Error::InvalidProfile(crate::profile::FieldError {
+                field: crate::profile::Field::ExtraEnv,
+                reason: secret.into(),
+            }),
+            "InvalidProfile(ExtraEnv)",
+        ),
+        (
+            Error::System(std::io::ErrorKind::PermissionDenied),
+            "System(PermissionDenied)",
+        ),
+        (
+            Error::Runtime(RuntimeError::DaemonChanged),
+            "Runtime(DaemonChanged)",
+        ),
+        (
+            Error::AdoptionUnavailable(
+                Uuid::new(*b"0b9e6c1e-8d3f-4a5b-9c7d-2e1f0a3b4c5d").unwrap(),
+            ),
+            "AdoptionUnavailable",
+        ),
+        (
+            Error::Store(store::Error::NewerSchema {
+                found: 9,
+                supported: 8,
+            }),
+            "Store: database schema version 9 is newer than supported version 8; refusing to write",
+        ),
+    ] {
+        assert_eq!(error.to_string(), shown);
+    }
+}

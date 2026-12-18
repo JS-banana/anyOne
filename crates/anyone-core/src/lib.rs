@@ -1,4 +1,5 @@
 pub mod agents;
+mod diag;
 pub mod env;
 pub mod ffi;
 pub mod git;

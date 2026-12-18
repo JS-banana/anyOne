@@ -16,6 +16,7 @@ use std::{
 
 #[test]
 fn daemon_startup_timeout_is_forwarded_as_a_command_error_detail() {
+    let records = crate::diag::tests::recorded();
     let detail = "anyoned startup failed while waiting for the daemon socket: timed out. See /tmp/test/run/anyoned.start.log";
     let mut copied: Option<(u64, AnyoneStatus, String)> = None;
     unsafe extern "C" fn receive_detail(context: *mut c_void, event: *const AnyoneWorkspaceEvent) {
@@ -43,6 +44,27 @@ fn daemon_startup_timeout_is_forwarded_as_a_command_error_detail() {
         copied,
         Some((42, AnyoneStatus::AnyoneLaunchError, detail.into()))
     );
+
+    unsafe extern "C" fn ignore(_: *mut c_void, _: *const AnyoneWorkspaceEvent) {}
+    let quiet = ForeignCallback {
+        function: ignore,
+        ctx: ptr::null_mut(),
+    };
+    let session = crate::state::Uuid::new(*b"0b9e6c1e-8d3f-4a5b-9c7d-2e1f0a3b4c5d").unwrap();
+    quiet.emit(state::Event::Warning(state::Error::SessionDisplaced(
+        session,
+    )));
+    // The log gets the stage and error name; the alert keeps the full detail
+    // and the warning keeps its session in the event, not in the log line.
+    use crate::diag::{Level, tests::*};
+    let records = snapshot(records);
+    assert!(has(
+        &records,
+        Level::Error,
+        "command: Runtime(DaemonStartup)"
+    ));
+    assert!(has(&records, Level::Error, "workspace: SessionDisplaced"));
+    assert!(!records.iter().any(|(_, text)| text.contains("/tmp/test")));
 }
 
 #[derive(Debug)]
