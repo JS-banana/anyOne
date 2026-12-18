@@ -50,12 +50,21 @@ fn daemon_startup_timeout_is_forwarded_as_a_command_error_detail() {
         function: ignore,
         ctx: ptr::null_mut(),
     };
-    quiet.emit(state::Event::Warning(state::Error::OldProcessUnavailable));
-    // The log gets the stage and error name; the alert keeps the full detail.
-    let records = records.lock().unwrap();
-    assert!(records.contains(&"command: Runtime(DaemonStartup)".to_owned()));
-    assert!(records.contains(&"workspace: OldProcessUnavailable".to_owned()));
-    assert!(!records.iter().any(|record| record.contains("/tmp/test")));
+    let session = crate::state::Uuid::new(*b"0b9e6c1e-8d3f-4a5b-9c7d-2e1f0a3b4c5d").unwrap();
+    quiet.emit(state::Event::Warning(state::Error::SessionDisplaced(
+        session,
+    )));
+    // The log gets the stage and error name; the alert keeps the full detail
+    // and the warning keeps its session in the event, not in the log line.
+    use crate::diag::{Level, tests::*};
+    let records = snapshot(records);
+    assert!(has(
+        &records,
+        Level::Error,
+        "command: Runtime(DaemonStartup)"
+    ));
+    assert!(has(&records, Level::Error, "workspace: SessionDisplaced"));
+    assert!(!records.iter().any(|(_, text)| text.contains("/tmp/test")));
 }
 
 #[derive(Debug)]

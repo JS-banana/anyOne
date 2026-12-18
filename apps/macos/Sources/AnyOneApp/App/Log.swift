@@ -17,10 +17,13 @@ enum Log {
   /// reports them. The core builds each line from a stage, an error class and
   /// an errno only (03 §10), so the text is public.
   static func receiveCoreDiagnostics() {
-    anyone_set_diagnostic_handler(
-      { _, text in
-        guard let message = copy(text) else { return }
+    anyone_set_diagnostic_handler { isError, text in
+      guard let message = copy(text) else { return }
+      if isError {
         Log.core.error("\(message, privacy: .public)")
-      }, nil)
+      } else {
+        Log.core.notice("\(message, privacy: .public)")
+      }
+    }
   }
 }

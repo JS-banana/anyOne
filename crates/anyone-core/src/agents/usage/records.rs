@@ -204,10 +204,9 @@ fn codex_quotas(limits: Option<serde_json::Value>, at: Option<i64>) -> Windows {
     {
         static LOG_POOL: Once = Once::new();
         LOG_POOL.call_once(|| {
-            crate::diag::report(
+            crate::diag::note(
                 crate::diag::Stage::Quota,
                 &"ignored a non-default Codex pool",
-                None,
             )
         });
         return quotas;
@@ -225,10 +224,9 @@ fn codex_quotas(limits: Option<serde_json::Value>, at: Option<i64>) -> Windows {
             _ => {
                 static LOG: Once = Once::new();
                 LOG.call_once(|| {
-                    crate::diag::report(
+                    crate::diag::note(
                         crate::diag::Stage::Quota,
                         &"ignored an unrecognized Codex window",
-                        None,
                     )
                 });
                 continue;

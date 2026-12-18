@@ -77,9 +77,14 @@ pub(super) fn report_start_error(
         StartupStage::Socket => "the daemon socket",
         StartupStage::Handshake => "the daemon handshake",
     };
+    let label = match stage {
+        StartupStage::Open => "open",
+        StartupStage::Socket => "socket",
+        StartupStage::Handshake => "handshake",
+    };
     crate::diag::report(
         crate::diag::Stage::DaemonStart,
-        &format_args!("waiting for {step}: {}", error.kind()),
+        &format_args!("waiting for {label}: {}", error.kind()),
         error.raw_os_error(),
     );
     let detail = StartupFailure(format!(
@@ -563,13 +568,14 @@ mod tests {
             );
         }
         // The system log gets each stage and the error kind, but not the path.
-        let records = records.lock().unwrap();
-        for step in ["/usr/bin/open", "the daemon socket", "the daemon handshake"] {
-            let line = format!("daemon-start: waiting for {step}: timed out");
-            assert!(records.contains(&line), "{records:?}");
+        use crate::diag::{Level, tests::*};
+        let records = snapshot(records);
+        for label in ["open", "socket", "handshake"] {
+            let line = format!("daemon-start: waiting for {label}: timed out");
+            assert!(has(&records, Level::Error, &line), "{records:?}");
         }
         let home = home.path().display().to_string();
-        assert!(!records.iter().any(|record| record.contains(&home)));
+        assert!(!records.iter().any(|(_, text)| text.contains(&home)));
     }
 
     #[test]
@@ -584,7 +590,11 @@ mod tests {
             "daemon-connect: connection refused (errno {})",
             libc::ECONNREFUSED
         );
-        let records = records.lock().unwrap();
-        assert!(records.contains(&line), "{records:?}");
+        let records = crate::diag::tests::snapshot(records);
+        let error = crate::diag::Level::Error;
+        assert!(
+            crate::diag::tests::has(&records, error, &line),
+            "{records:?}"
+        );
     }
 }

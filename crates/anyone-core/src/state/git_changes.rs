@@ -148,7 +148,7 @@ impl Changes {
                 if !project.logged_failure {
                     crate::diag::report(
                         crate::diag::Stage::Git,
-                        &format_args!("summary for project {id}: {}", error.kind()),
+                        &error.kind(),
                         error.raw_os_error(),
                     );
                     project.logged_failure = true;

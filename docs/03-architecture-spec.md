@@ -493,7 +493,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 - 不写 `~/.claude`、`~/.codex`、`~/.gemini`、`~/.pi` 和用户仓库。读取是允许的，例如为了串联 statusLine 而读取用户设置。
 - 守护进程的 socket 权限为 0600（`run/` 目录 0700，不靠修改 `umask`），并用 `getpeereid` 校验连接方与自己是同一个 uid；日志和错误信息里不出现环境变量的值和输入内容。
 - 任何令牌和密钥都不放进子进程的 argv。
-- **诊断日志**：核心不写 stderr（打包后的 App 看不到），在信息首次丢失处经 `diag` 记录一行：阶段（如 `daemon-connect`、`daemon-start`、`command`）、错误类别（固定标签、`io::ErrorKind`、协议错误码或 `state::Error` 的 Display）和可选的 errno。不记录路径、输入、环境变量值、SQLite 原始信息和其他程序的输出；`state::Error` 的 Display 也按此规则省略内层文本。App 启动时经 `anyone_set_diagnostic_handler` 接收，写入 `Log.core`（subsystem `dev.anyone.app`、category `Core`），文本标为公开。界面上显示的错误详情（如守护进程启动日志的位置）仍走原有字段，不进入诊断行。
+- **诊断日志**：核心不写 stderr（打包后的 App 看不到），在信息首次丢失处经 `diag` 记录一行：阶段（如 `daemon-connect`、`daemon-start`、`command`）、错误类别（固定标签、`io::ErrorKind`、协议错误码或 `state::Error` 的 Display）和可选的 errno。不记录路径、输入、会话 ID、环境变量值、SQLite 原始信息和其他程序的输出；`state::Error` 的 Display 逐个变体列出，也按此规则省略内层数据。失败记为 error，预期的跳过（如某类 Agent 不注入 statusLine）记为 notice。App 启动时经 `anyone_set_diagnostic_handler` 注册一个进程内一直有效的函数（不带上下文指针），写入 `Log.core`（subsystem `dev.anyone.app`、category `Core`），文本标为公开。界面上显示的错误详情（如守护进程启动日志的位置）仍走原有字段，不进入诊断行。
 - 不为了应答 Agent 的提示而合成按键。以后做"空闲时排队消息"时，只在 OSC 7501 报告 Ready 时，用 bracketed paste 投递。
 - OSC 52：允许程序写剪贴板，拒绝读剪贴板。
 - 不复制 GPL、AGPL 或闭源代码（cmux、Zed 的 terminal、Alacritty 主程序、Otty），只学习思路（[调研](research/terminal-landscape.md)）。

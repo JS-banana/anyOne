@@ -111,27 +111,23 @@ fn result_status(result: Result<(), io::Error>) -> AnyoneStatus {
 }
 
 /// Receives one diagnostic line: a stage, an error class and an optional
-/// errno, without paths, input or environment values. `text` is UTF-8 and
-/// borrowed only during the call.
-pub type AnyoneDiagnosticCallback =
-    Option<unsafe extern "C" fn(ctx: *mut std::ffi::c_void, text: AnyoneText)>;
+/// errno, without paths, input, session IDs or environment values. `error` is
+/// false for an expected skip worth noting. `text` is UTF-8 and borrowed only
+/// during the call.
+pub type AnyoneDiagnosticCallback = Option<unsafe extern "C" fn(error: bool, text: AnyoneText)>;
 
 /// Installs the process-wide diagnostic receiver, replacing any earlier one.
-/// NULL removes it. The callback may run on any core thread, must return
-/// quickly and must not call back into the core.
-///
-/// # Safety
-/// `ctx` must stay valid for the callback until it is replaced or removed.
+/// NULL removes it. A call already in progress on another thread may still
+/// reach the previous function, so it must stay callable for the life of the
+/// process. It may run on any core thread, must return quickly, must not
+/// unwind and must not call back into the core.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn anyone_set_diagnostic_handler(
-    callback: AnyoneDiagnosticCallback,
-    ctx: *mut std::ffi::c_void,
-) {
-    let ctx = ctx as usize;
+pub extern "C" fn anyone_set_diagnostic_handler(callback: AnyoneDiagnosticCallback) {
     crate::diag::set_sink(callback.map(|callback| {
-        std::sync::Arc::new(move |text: &str| {
-            // SAFETY: the caller keeps ctx valid while installed; text lives for this call.
-            unsafe { callback(ctx as *mut std::ffi::c_void, AnyoneText::borrowed(text)) }
+        std::sync::Arc::new(move |level, text: &str| {
+            let error = level == crate::diag::Level::Error;
+            // SAFETY: the function stays valid for the process; text lives for this call.
+            unsafe { callback(error, AnyoneText::borrowed(text)) }
         }) as _
     }));
 }

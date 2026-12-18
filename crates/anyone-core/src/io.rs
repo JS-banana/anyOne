@@ -1207,8 +1207,9 @@ impl<'a> Driver<'a> {
                 self.command(cmd, callback);
             }
             if let Some(socket) = &mut self.socket
-                && socket.send_round(&self.shared.queue, write).is_err()
+                && let Err(error) = socket.send_round(&self.shared.queue, write)
             {
+                crate::diag::report_io(crate::diag::Stage::DaemonWrite, &error);
                 self.disconnect(callback);
             }
             let now = Instant::now();
@@ -1351,7 +1352,10 @@ impl<'a> Driver<'a> {
                         self.message(message, callback);
                     }
                 }
-                Err(_) => self.disconnect(callback),
+                Err(error) => {
+                    crate::diag::report_io(crate::diag::Stage::DaemonRead, &error);
+                    self.disconnect(callback);
+                }
             }
         }
     }

@@ -714,9 +714,16 @@ pub(super) unsafe fn open(
                 let (home, daemon) = unsafe { paths(home, daemon_path)? };
                 let home = match home {
                     Some(home) => home,
-                    None if refresh_environment => env::home().map_err(|error| match error {
-                        env::Error::HomeConflict => state::Error::HomeConflict,
-                        _ => state::Error::Invalid,
+                    None if refresh_environment => env::home().map_err(|error| {
+                        crate::diag::report(
+                            crate::diag::Stage::Home,
+                            &format_args!("{error:?}"),
+                            None,
+                        );
+                        match error {
+                            env::Error::HomeConflict => state::Error::HomeConflict,
+                            _ => state::Error::Invalid,
+                        }
                     })?,
                     None => return Err(state::Error::Invalid),
                 };
@@ -746,7 +753,10 @@ pub(super) unsafe fn open(
                     };
                     AnyoneOk
                 }
-                Err(error) => error.into(),
+                Err(error) => {
+                    crate::diag::report(crate::diag::Stage::WorkspaceOpen, &error, None);
+                    error.into()
+                }
             }
         }),
     )

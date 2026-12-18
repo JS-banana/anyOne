@@ -49,10 +49,9 @@ impl<'a> TapInvocation<'a> {
         cwd: &Path,
     ) {
         if !matches!(kind, AgentKind::Claude | AgentKind::Agy) {
-            crate::diag::report(
+            crate::diag::note(
                 crate::diag::Stage::StatusLine,
                 &format_args!("skipped for {}", kind.as_str()),
-                None,
             );
             return;
         }
@@ -67,10 +66,9 @@ impl<'a> TapInvocation<'a> {
                 })
             })
         {
-            crate::diag::report(
+            crate::diag::note(
                 crate::diag::Stage::StatusLine,
                 &format_args!("skipped because the launch profile supplies {flag}"),
-                None,
             );
             return;
         }

@@ -986,6 +986,12 @@ fn error_display_names_the_failure_without_paths_input_or_daemon_text() {
             "Runtime(DaemonChanged)",
         ),
         (
+            Error::AdoptionUnavailable(
+                Uuid::new(*b"0b9e6c1e-8d3f-4a5b-9c7d-2e1f0a3b4c5d").unwrap(),
+            ),
+            "AdoptionUnavailable",
+        ),
+        (
             Error::Store(store::Error::NewerSchema {
                 found: 9,
                 supported: 8,

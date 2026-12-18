@@ -20,8 +20,13 @@ pub(crate) enum Stage {
     DaemonSocket,
     /// A request the daemon answered with an unmapped error code.
     DaemonRequest,
+    /// Reading from or writing to a connected daemon.
+    DaemonRead,
+    DaemonWrite,
     /// Resolving the anyOne home directory.
     Home,
+    /// Opening the workspace: home checks, the instance lock and the store.
+    WorkspaceOpen,
     /// A workspace warning that reached the app.
     Workspace,
     /// A workspace command that failed.
@@ -39,7 +44,10 @@ impl Stage {
             Self::DaemonStart => "daemon-start",
             Self::DaemonSocket => "daemon-socket",
             Self::DaemonRequest => "daemon-request",
+            Self::DaemonRead => "daemon-read",
+            Self::DaemonWrite => "daemon-write",
             Self::Home => "home",
+            Self::WorkspaceOpen => "workspace-open",
             Self::Workspace => "workspace",
             Self::Command => "command",
             Self::TerminalColors => "terminal-colors",
@@ -50,7 +58,14 @@ impl Stage {
     }
 }
 
-type Sink = Arc<dyn Fn(&str) + Send + Sync>;
+/// `Notice` marks an expected skip worth knowing about; `Error` a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Level {
+    Notice,
+    Error,
+}
+
+type Sink = Arc<dyn Fn(Level, &str) + Send + Sync>;
 
 static SINK: RwLock<Option<Sink>> = RwLock::new(None);
 
@@ -60,13 +75,21 @@ pub(crate) fn set_sink(sink: Option<Sink>) {
 }
 
 pub(crate) fn report(stage: Stage, class: &dyn fmt::Display, code: Option<i32>) {
+    emit(Level::Error, stage, class, code);
+}
+
+pub(crate) fn note(stage: Stage, class: &dyn fmt::Display) {
+    emit(Level::Notice, stage, class, None);
+}
+
+fn emit(level: Level, stage: Stage, class: &dyn fmt::Display, code: Option<i32>) {
     let sink = SINK
         .read()
         .unwrap_or_else(|poison| poison.into_inner())
         .clone();
     // Format only when someone listens; call outside the lock so a sink may report.
     if let Some(sink) = sink {
-        sink(&format(stage, class, code));
+        sink(level, &format(stage, class, code));
     }
 }
 
@@ -88,17 +111,31 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
 
-    /// Collects records from every test in this process. Assert with a
-    /// stage and class that only the asserting test produces.
-    pub(crate) fn recorded() -> &'static Mutex<Vec<String>> {
-        static RECORDS: OnceLock<&'static Mutex<Vec<String>>> = OnceLock::new();
+    /// Starts collecting records from every test in this process. Call it
+    /// before the code under test reports, then read with [`snapshot`] and
+    /// assert on a stage and class only that test produces.
+    pub(crate) fn recorded() -> &'static Mutex<Vec<(Level, String)>> {
+        static RECORDS: OnceLock<&'static Mutex<Vec<(Level, String)>>> = OnceLock::new();
         RECORDS.get_or_init(|| {
-            let records: &'static Mutex<Vec<String>> = Box::leak(Box::default());
-            set_sink(Some(Arc::new(|text: &str| {
-                records.lock().unwrap().push(text.to_owned());
+            let records: &'static Mutex<Vec<(Level, String)>> = Box::leak(Box::default());
+            set_sink(Some(Arc::new(|level, text: &str| {
+                let mut records = records.lock().unwrap_or_else(|poison| poison.into_inner());
+                records.push((level, text.to_owned()));
             })));
             records
         })
+    }
+
+    /// Copies the records so a failing assertion cannot poison the collector.
+    pub(crate) fn snapshot(records: &Mutex<Vec<(Level, String)>>) -> Vec<(Level, String)> {
+        records
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn has(records: &[(Level, String)], level: Level, text: &str) -> bool {
+        records.iter().any(|(l, t)| *l == level && t == text)
     }
 
     #[test]
@@ -110,10 +147,16 @@ pub(crate) mod tests {
         );
         report_io(Stage::Home, &io::Error::from_raw_os_error(libc::EACCES));
         report(Stage::Home, &"fixed label", None);
-        let records = records.lock().unwrap();
-        assert!(records.contains(&"home: not a directory".to_owned()));
-        assert!(records.contains(&"home: permission denied (errno 13)".to_owned()));
-        assert!(records.contains(&"home: fixed label".to_owned()));
-        assert!(!records.iter().any(|record| record.contains("/Users/")));
+        note(Stage::Home, &"expected skip");
+        let records = snapshot(records);
+        assert!(has(&records, Level::Error, "home: not a directory"));
+        assert!(has(
+            &records,
+            Level::Error,
+            "home: permission denied (errno 13)"
+        ));
+        assert!(has(&records, Level::Error, "home: fixed label"));
+        assert!(has(&records, Level::Notice, "home: expected skip"));
+        assert!(!records.iter().any(|(_, text)| text.contains("/Users/")));
     }
 }

@@ -451,10 +451,11 @@ typedef struct {
 
 /**
  * Receives one diagnostic line: a stage, an error class and an optional
- * errno, without paths, input or environment values. `text` is UTF-8 and
- * borrowed only during the call.
+ * errno, without paths, input, session IDs or environment values. `error` is
+ * false for an expected skip worth noting. `text` is UTF-8 and borrowed only
+ * during the call.
  */
-typedef void (*AnyoneDiagnosticCallback)(void *ctx, AnyoneText text);
+typedef void (*AnyoneDiagnosticCallback)(bool error, AnyoneText text);
 
 typedef struct {
   /**
@@ -1182,13 +1183,12 @@ typedef struct {
 
 /**
  * Installs the process-wide diagnostic receiver, replacing any earlier one.
- * NULL removes it. The callback may run on any core thread, must return
- * quickly and must not call back into the core.
- *
- * # Safety
- * `ctx` must stay valid for the callback until it is replaced or removed.
+ * NULL removes it. A call already in progress on another thread may still
+ * reach the previous function, so it must stay callable for the life of the
+ * process. It may run on any core thread, must return quickly, must not
+ * unwind and must not call back into the core.
  */
-void anyone_set_diagnostic_handler(AnyoneDiagnosticCallback callback, void *ctx);
+void anyone_set_diagnostic_handler(AnyoneDiagnosticCallback callback);
 
 /**
  * Borrows the workspace's runtime until workspace_free. Do not pass it to
