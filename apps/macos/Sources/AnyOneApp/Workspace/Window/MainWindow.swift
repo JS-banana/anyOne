@@ -46,7 +46,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let terminalPane = WorkspaceTerminalPane()
   var agentEnd: AgentEnd? { terminalPane.agentEnd }
   var pendingContinuations = Set<WorkspaceSnapshot.FinishedRun>()
-  private(set) var subcallDrawer: WorkspaceSubcallDrawer?
+  private lazy var drawers = SubcallDrawerController { [weak self] in self?.logCommandSender }
+  var subcallDrawer: WorkspaceSubcallDrawer? { drawers.drawer }
   private var changesPopover: WorkspaceChangesPopover? { panels.panel(.changes) }
   private var launchPopover: LaunchPopover? { panels.panel(.launch) }
   private var quotaPopover: WorkspaceQuotaPopover? { panels.panel(.quota) }
@@ -68,7 +69,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var logCommandSender: SubmitSubcallCommand? {
     submitSubcallCommand ?? workspace?.submit(_:completion:)
   }
-  private var logFollowRevision: UInt64 = 0
   private let welcome = NSHostingView(rootView: WorkspaceWelcome())
   private(set) weak var welcomePresetButton: NSView?
   private var focusFailure: WorkspaceError?
@@ -800,7 +800,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       parentLabel: call.parentLabel(in: snapshot.subcallsBySession[call.session] ?? []))
     let stream =
       drawer.stream.flatMap { drawer.streams.contains($0) ? $0 : nil } ?? drawer.streams.first
-    if drawer.timeline == nil, drawer.stream != stream { followSubcallLog(stream) }
+    if drawer.timeline == nil, drawer.stream != stream { drawers.followLog(stream) }
     updateTimeRefresh()
   }
 
@@ -846,10 +846,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
     guard sidebarPreferences.subcalls.autoOpen, subcallDrawer == nil,
       let terminal, terminal.inputSession?.id == selectedSession?.coreID
     else { return }
-    let reading = logFollowRevision
+    let reading = drawers.revision
     let selected = selectionRevision
     terminal.whenSafeToPresent { [weak self] in
-      guard let self, self.logFollowRevision == reading, self.selectionRevision == selected,
+      guard let self, self.drawers.revision == reading, self.selectionRevision == selected,
         self.sidebarPreferences.subcalls.autoOpen, self.subcallDrawer == nil,
         self.window.isKeyWindow, self.isWindowVisible, self.window.attachedSheet == nil,
         !self.window.inLiveResize, self.snapshotValue?.appActive == true,
@@ -897,63 +897,24 @@ final class MainWindow: NSObject, NSWindowDelegate {
       call: call, now: sidebarState.subcallNow,
       parentLabel: call.parentLabel(in: snapshotValue?.subcallsBySession[call.session] ?? []))
     drawer.onClose = { [weak self] in self?.closeSubcallDrawer() }
-    drawer.onStream = { [weak self] stream in self?.followSubcallLog(stream) }
-    drawer.onTimeline = { [weak self] in self?.followSubcallTimeline() }
+    drawer.onStream = { [weak self] stream in self?.drawers.followLog(stream) }
+    drawer.onTimeline = { [weak self] in self?.drawers.followTimeline() }
     drawer.onNewSession = { [weak self] sender in
       guard let self, self.window.attachedSheet == nil, let call = self.subcallDrawer?.call,
         let picker = self.profilePicker(for: call)
       else { return }
       self.showPicker(picker, at: sender.bounds, in: sender, edge: .minY)
     }
-    subcallDrawer = drawer
+    drawers.attach(drawer)
     sidebarState.viewedSubcallID = call.id
     terminalPane.showDrawer(drawer)
     if focus ? call.hasTimeline : call.timelineCandidate {
-      followSubcallTimeline()
+      drawers.followTimeline()
     } else {
-      followSubcallLog(focus ? drawer.streams.first : call.automaticLog)
+      drawers.followLog(focus ? drawer.streams.first : call.automaticLog)
     }
     updateTimeRefresh()
     if focus { drawer.focus() }
-  }
-
-  private func followSubcallTimeline() {
-    guard let drawer = subcallDrawer, drawer.call.hasTimeline else { return }
-    logFollowRevision &+= 1
-    drawer.selectTimeline(subscription: logFollowRevision)
-    startSubcallFollow(.followSubcallTimeline(drawer.call.id, logFollowRevision))
-  }
-
-  private func followSubcallLog(_ stream: WorkspaceSubcallStream?) {
-    guard let drawer = subcallDrawer else { return }
-    logFollowRevision &+= 1
-    drawer.select(stream)
-    guard let stream else {
-      stopSubcallFollow(revision: logFollowRevision)
-      return
-    }
-    startSubcallFollow(.followSubcallLog(drawer.call.id, stream))
-  }
-
-  private func startSubcallFollow(_ command: WorkspaceRuntime.Command) {
-    let revision = logFollowRevision
-    logCommandSender?(command) { [weak self] result in
-      guard let self, self.logFollowRevision == revision else { return }
-      self.subcallDrawer?.followCompleted(result)
-      if case .failure = result { self.stopSubcallFollow(revision: revision) }
-    }
-  }
-
-  private func stopSubcallFollow(revision: UInt64) {
-    logCommandSender?(.stopSubcallLog) { [weak self] result in
-      guard case .failure(let error) = result, error.status == AnyoneQueueFull.rawValue else {
-        return
-      }
-      DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
-        guard let self, self.logFollowRevision == revision else { return }
-        self.stopSubcallFollow(revision: revision)
-      }
-    }
   }
 
   private var subcallDrawerHasFocus: Bool {
@@ -974,11 +935,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private func closeSubcallDrawer(restoreFocus: Bool = true) {
     guard subcallDrawer != nil else { return }
     if launchPopover?.state.fromSubcall == true { closePicker() }
-    subcallDrawer = nil
+    drawers.close()
     sidebarState.viewedSubcallID = nil
     terminalPane.showDrawer(nil)
-    logFollowRevision &+= 1
-    stopSubcallFollow(revision: logFollowRevision)
     if restoreFocus { restoreTerminalFocusIfNeeded() }
     updateTimeRefresh()
   }
