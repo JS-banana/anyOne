@@ -15,7 +15,7 @@ anyOne/
 └── AGENTS.md            # AI Agent 工程约束
 ```
 
-- **Swift 源码分组**：`apps/macos/Sources/AnyOneApp/` 按职责分目录，`Tests/AnyOneAppTests/` 用同名子目录，新文件放进职责最近的一组。`Marks.xcassets` 留在 `AnyOneApp/` 根部（README、打包脚本和 03 引用它的路径）。
+- **Swift 源码分组**：`apps/macos/Sources/AnyOneApp/` 按职责分目录，`Tests/AnyOneAppTests/` 用同名子目录，新文件放进职责最近的一组。`Marks.xcassets` 留在 `AnyOneApp/` 根部（打包脚本和 03 引用它的路径）。
 
   | 目录 | 职责 |
   | --- | --- |
