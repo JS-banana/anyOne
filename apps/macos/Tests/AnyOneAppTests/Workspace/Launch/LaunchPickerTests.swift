@@ -15,6 +15,35 @@ struct LaunchPickerTests {
       optionAsAlt: AnyoneAltBoth.rawValue, isDefault: isDefault, revision: 19)
   }
 
+  // The lists the Swift picker hard-coded before the core supplied them.
+  @Test(arguments: [
+    ("claude", ["opus", "sonnet", "fable", "haiku"], ["low", "medium", "high", "xhigh", "max"]),
+    (
+      "codex", ["gpt-6.2-sol", "gpt-6.2-astra"], ["low", "medium", "high", "xhigh", "max", "ultra"]
+    ),
+    (
+      "agy",
+      [
+        "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
+        "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
+        "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-xhigh",
+      ], ["none", "low", "medium", "high", "xhigh", "max"]
+    ),
+    (
+      "pi", ["openai-codex/gpt-6.2-sol", "openai-codex/gpt-6.2-astra"],
+      ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    ),
+    ("shell", [], []),
+  ])
+  func coreSuggestionsMatchThePreviousSwiftLists(
+    kind: String, models: [String], efforts: [String]
+  ) {
+    let suggestions = LaunchSuggestions(kind: kind, profiles: [])
+    #expect(suggestions.models == models)
+    #expect(suggestions.efforts == efforts)
+  }
+
   @Test func oneRowPerPresetAndNoCrossAgentModelSuggestions() throws {
     let claude = profile(1, "claude")
     let custom = profile(4, "codex", name: "团队", model: "alternate", isDefault: false)
