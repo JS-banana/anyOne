@@ -8,6 +8,8 @@ anyOne 是原生 macOS 多 Agent 终端工作台：Swift 外壳 + Rust 核心 + 
 
 以当前代码和下列文档为准，不凭猜测。文档只记方向与约束，实现细节看代码和测试。
 
+**当前状态**（2026-12-18）：核心功能（多会话、守护进程与恢复、状态与通知、子调用观察、额度、签名更新）已完成，main 上是日常可用的版本。新功能只做用户在对话中给出的范围。旧方案与历史文档已归档在标签 `archive/docs-v1`，不作为依据。
+
 ### 仓库地图
 
 | 路径 | 内容 |
@@ -17,7 +19,7 @@ anyOne 是原生 macOS 多 Agent 终端工作台：Swift 外壳 + Rust 核心 + 
 | `crates/anyone/` | `anyone tap`：串联用户的 statusLine，取额度与费用 |
 | `apps/macos/` | Swift 外壳（SwiftPM 包）：界面、输入、Metal 渲染。分组见 [CONTRIBUTING §1](CONTRIBUTING.md) |
 | `scripts/` | `check.sh`、打包、发布、浸泡等脚本，用法见 [CONTRIBUTING §2](CONTRIBUTING.md) |
-| `docs/` | [01 产品方向](docs/01-product-vision.md)、[03 架构规范](docs/03-architecture-spec.md)、[04 路线图](docs/04-roadmap.md)、`adr/`、[发布说明](docs/releasing.md) |
+| `docs/` | [01 产品方向](docs/01-product-vision.md)、[03 架构规范](docs/03-architecture-spec.md)、`adr/`、[发布说明](docs/releasing.md) |
 | `.github/`、`.githooks/` | CI（PR 跑 quick，`main` 跑完整版和发布草稿）；提交前的格式与提交信息校验 |
 | `.tmp/`（不入库） | 本机证据与进度文件 `.tmp/handover/PROGRESS.md` |
 
@@ -25,7 +27,7 @@ anyOne 是原生 macOS 多 Agent 终端工作台：Swift 外壳 + Rust 核心 + 
 
 | 要做的事 | 先读 |
 | :-- | :-- |
-| 开始任何工作 | [04 当前状态](docs/04-roadmap.md)：只做用户已批准的范围；未确认的事项按合理默认推进，但不写成不可回退的实现 |
+| 开始任何工作 | 上面的当前状态；只做用户已批准的范围，未确认的事项按合理默认推进，但不写成不可回退的实现 |
 | 接入或启动任何 CLI | **必读 [03 §9](docs/03-architecture-spec.md)** 与 §4.2 的参数清单 |
 | 改 IO、渲染、git 探测 | **必读 [03 §8](docs/03-architecture-spec.md)** |
 | 改界面 | [01 交互原则](docs/01-product-vision.md)、[03 §3](docs/03-architecture-spec.md)；布局与文案以当前实现为准，先用 `--snapshot-ui` 看现状 |
@@ -78,7 +80,7 @@ anyOne 是原生 macOS 多 Agent 终端工作台：Swift 外壳 + Rust 核心 + 
 - **文档单一真相源**：
   - 改了架构，同步更新 03；目录或模块变了，同步本文的仓库地图和 03 §2.2；
   - 重大变更新增或修订 `docs/adr/`；
-  - 用户定下的方向与范围记进 04；
+  - 用户定下的长期方向更新到本文的当前状态或 01；
   - 同样的细节不在多处复制。
 - **交付前验证**（命令细节见 CONTRIBUTING）：
   - 日常：`scripts/check.sh --quick`，即格式、Clippy、Rust 测试、C 头校验、Swift 构建与测试。PR 上的 CI `check` 跑的也是它。

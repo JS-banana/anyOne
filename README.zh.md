@@ -23,7 +23,7 @@
 
 ## 文档
 
-[产品方向](docs/01-product-vision.md) · [架构规范](docs/03-architecture-spec.md) · [路线图](docs/04-roadmap.md) · [更新记录](CHANGELOG.md) · [AI 协作规范](AGENTS.md)
+[产品方向](docs/01-product-vision.md) · [架构规范](docs/03-architecture-spec.md) · [更新记录](CHANGELOG.md) · [AI 协作规范](AGENTS.md)
 
 ## 许可证
 
