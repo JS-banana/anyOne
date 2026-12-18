@@ -27,7 +27,7 @@ anyOne/
   | `Workspace/Window/` | 主窗口及其扩展、顶栏、终端面板、背景、欢迎页、结束页、快捷键 |
   | `Workspace/Launch/` | 启动选择器及其状态与建议 |
   | `Workspace/Sidebar/` | 侧栏、流向与信号、子调用行 |
-  | `Workspace/Panels/` | 历史、改动、活动、额度、快捷键指南等弹层，子调用抽屉、日志与时间线 |
+  | `Workspace/Panels/` | 历史、改动、活动、额度、快捷键指南等弹层及其互斥协调（`WorkspacePanels`），子调用抽屉、日志与时间线 |
   | `Companion/` | 伙伴形象、提示、气泡与概览 |
   | `Settings/` | 设置窗口、各设置页与偏好、启动预设表单 |
   | `DevTools/` | `--snapshot-ui` 与 `--render-fixture` 的离屏出图 |

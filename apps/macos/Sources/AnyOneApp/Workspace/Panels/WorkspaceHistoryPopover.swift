@@ -299,7 +299,7 @@ final class WorkspaceHistoryContent: ThemePane, NSSearchFieldDelegate {
 }
 
 @MainActor
-final class WorkspaceHistoryPopover: NSObject, NSPopoverDelegate {
+final class WorkspaceHistoryPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   static let buttonWidth: CGFloat = 28
   let state = WorkspaceHistoryState()
   private let popover = NSPopover()

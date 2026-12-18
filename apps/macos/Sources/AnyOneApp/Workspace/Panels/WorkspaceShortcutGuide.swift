@@ -123,7 +123,7 @@ struct WorkspaceShortcutGuide: View {
 }
 
 @MainActor
-final class WorkspaceShortcutPopover: NSObject, NSPopoverDelegate {
+final class WorkspaceShortcutPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   private let popover = NSPopover()
   var onDismiss: () -> Void = {}
 

@@ -525,21 +525,22 @@ struct WorkspaceTitleBarTests {
     try #require(main.hasVisibleCompanion && native.isKeyWindow)
     main.updateWorkspace(snapshot)
     try await poll(
-      until: { bar.rootView.notice != nil }, timeout: .seconds(10), interval: .milliseconds(10))
-    try #require(bar.rootView.notice?.message == "Claude 等你确认权限")
+      until: { bar.rootView.state.notice != nil }, timeout: .seconds(10),
+      interval: .milliseconds(10))
+    try #require(bar.rootView.state.notice?.message == "Claude 等你确认权限")
     #expect(main.selection == nil)
-    bar.rootView.openNotice()
+    bar.rootView.state.openNotice()
     #expect(main.selection == target.id && main.visibleSessionIDs == [target.id])
-    #expect(bar.rootView.notice == nil)
+    #expect(bar.rootView.state.notice == nil)
     main.updateWorkspace(snapshot)
     native.noteWorkspaceInteraction()
     await Task.yield()
-    #expect(bar.rootView.notice == nil)
+    #expect(bar.rootView.state.notice == nil)
     main.updateWorkspace(snapshot)
     main.setCompanionVisible(false)
     main.updateWorkspace(snapshot)
     await Task.yield()
-    #expect(bar.rootView.notice == nil)
+    #expect(bar.rootView.state.notice == nil)
   }
 
   @Test func recapWaitsForTheWorkspaceToBecomeKeyAndDoesNotRepeat() async throws {
@@ -561,17 +562,18 @@ struct WorkspaceTitleBarTests {
     source.companionEvent = .recap(20_261_215)
     main.updateWorkspace(source)
     await Task.yield()
-    #expect(bar.rootView.notice == nil)
+    #expect(bar.rootView.state.notice == nil)
     native.key = true
     main.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
     try await poll(
-      until: { bar.rootView.notice != nil }, timeout: .seconds(10), interval: .milliseconds(10))
-    try #require(bar.rootView.notice?.message == "昨日完成 8 轮")
+      until: { bar.rootView.state.notice != nil }, timeout: .seconds(10),
+      interval: .milliseconds(10))
+    try #require(bar.rootView.state.notice?.message == "昨日完成 8 轮")
     main.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
     main.updateWorkspace(source)
     main.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
     try await Task.sleep(for: .milliseconds(20))
-    #expect(bar.rootView.notice == nil)
+    #expect(bar.rootView.state.notice == nil)
   }
 
   @Test func compactMetricsLeaveTheTrailingEdgeOfTheTitleInteractive() throws {
@@ -802,6 +804,41 @@ struct WorkspaceTitleBarTests {
     }
     #expect(fiveHourText(window.titleContent) == nil)
     #expect(window.titleContent.pools.first?.limits.map(\.window) == [.sevenDays])
+    #expect(window.snapshotValue == snapshot)
+  }
+
+  @Test func lastQuotaExpiryRemovesTheCapsuleAndWidensTheMetrics() async throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 690, height: 440)
+    let native = VisibleWorkspaceWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let window = MainWindow(size: frame.size, nativeWindow: native)
+    defer { window.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
+
+    let selected = populatedSession
+    let clock = Date()
+    let reset = clock.addingTimeInterval(2)
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [project], sessions: [selected], focused: selected.id,
+      quotas: [
+        .init(
+          agentKind: "claude", accountID: 7, window: "5h", usedPercent: 23, resetsAt: reset,
+          observedAt: clock)
+      ], system: system)
+    window.updateWorkspace(snapshot)
+    window.selectSession(selected.id)
+    window.setSystemMetrics(true)
+    window.updateWindowVisibility()
+    try #require(window.snapshotPNG() != nil)
+    try #require(window.titleContent.pools.count == 1)
+    #expect(window.titleDetail == .minimal)
+    // The bar lays itself out again when the capsule goes, with no new snapshot.
+    let waitUntil = reset.addingTimeInterval(10)
+    while window.titleDetail == .minimal, Date() < waitUntil {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(window.titleContent.pools.isEmpty)
+    #expect(window.titleDetail == .full)
     #expect(window.snapshotValue == snapshot)
   }
 

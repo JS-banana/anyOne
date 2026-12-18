@@ -14,7 +14,12 @@ final class VisibleWorkspaceWindow: WorkspaceWindow {
 
 // Retain panel owners to deliver a dismissal after another panel has replaced them.
 @MainActor func panel<T: AnyObject>(_ type: T.Type, in owner: AnyObject) -> T? {
-  Mirror(reflecting: owner).children.compactMap { $0.value as? T }.first
+  if let main = owner as? MainWindow,
+    let current = main.panels.open.values.lazy.compactMap({ $0 as? T }).first
+  {
+    return current
+  }
+  return Mirror(reflecting: owner).children.lazy.compactMap { $0.value as? T }.first
 }
 
 @MainActor

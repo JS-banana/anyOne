@@ -125,7 +125,7 @@ struct WorkspaceActivityView: View {
 }
 
 @MainActor
-final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate {
+final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   private let popover = NSPopover()
   private let hosting: ActivityHostingView
   var onDismiss: () -> Void = {}

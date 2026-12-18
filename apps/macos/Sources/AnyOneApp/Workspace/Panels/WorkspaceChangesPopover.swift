@@ -262,7 +262,7 @@ final class WorkspaceChangesHostingView: NSHostingView<WorkspaceChangesView> {
 }
 
 @MainActor
-final class WorkspaceChangesPopover: NSObject, NSPopoverDelegate {
+final class WorkspaceChangesPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   let state: WorkspaceChangesState
   private let popover = NSPopover()
   private let hosting: WorkspaceChangesHostingView

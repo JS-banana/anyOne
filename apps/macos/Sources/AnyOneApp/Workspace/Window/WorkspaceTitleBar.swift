@@ -46,33 +46,47 @@ import SwiftUI
   }
 }
 
-struct WorkspaceTitleBar: View {
-  typealias Layout = WorkspaceToolbarLayout
+/// What the title bar shows. The window updates individual fields; SwiftUI
+/// redraws the bar only when a field its body read has changed.
+@MainActor @Observable
+final class WorkspaceTitleBarState {
   var instance: WorkspaceInstance = .standard
   var content = WorkspaceTitleBarContent()
   var showSystemMetrics = false
   var notice: CompanionNotice?
   var activity: WorkspaceSidebarContent.Activity.Badge?
-  var openActivity: () -> Void = {}
   var backTitle: String?
-  var goBack: () -> Void = {}
   var searching = false
   var hasTerminal = false
-  var openFind: () -> Void = {}
-  var registerActivity: (NSView) -> Void = { _ in }
   var companionX: CGFloat = 150
-  var openNotice: () -> Void = {}
-  var openPath: () -> Void = {}
-  var registerPath: (NSView) -> Void = { _ in }
-  var openQuotas: () -> Void = {}
-  var registerQuotas: (NSView) -> Void = { _ in }
-  var onDetailChange: (WorkspaceTitleBarContent.Detail) -> Void = { _ in }
+  @ObservationIgnored var openActivity: () -> Void = {}
+  @ObservationIgnored var goBack: () -> Void = {}
+  @ObservationIgnored var openFind: () -> Void = {}
+  @ObservationIgnored var registerActivity: (NSView) -> Void = { _ in }
+  @ObservationIgnored var openNotice: () -> Void = {}
+  @ObservationIgnored var openPath: () -> Void = {}
+  @ObservationIgnored var registerPath: (NSView) -> Void = { _ in }
+  @ObservationIgnored var openQuotas: () -> Void = {}
+  @ObservationIgnored var registerQuotas: (NSView) -> Void = { _ in }
+  @ObservationIgnored var onDetailChange: (WorkspaceTitleBarContent.Detail) -> Void = { _ in }
+}
+
+struct WorkspaceTitleBar: View {
+  typealias Layout = WorkspaceToolbarLayout
+  let state: WorkspaceTitleBarState
 
   var body: some View {
     GeometryReader { geometry in
+      let instance = state.instance
+      let content = state.content
+      let notice = state.notice
+      let activity = state.activity
+      let backTitle = state.backTitle
+      let searching = state.searching
       let slots = Layout(
         width: geometry.size.width, marked: instance.marker != nil,
-        quotas: searching || !content.pools.isEmpty, metrics: showSystemMetrics && !searching,
+        quotas: searching || !content.pools.isEmpty,
+        metrics: state.showSystemMetrics && !searching,
         activity: activity != nil)
       let standaloneSpeed =
         !searching && content.pools.isEmpty && slots.pathWidth > 380 && notice == nil
@@ -90,7 +104,7 @@ struct WorkspaceTitleBar: View {
         }
         if let activity {
           let color = activity.kind.tint.color
-          Button(action: openActivity) {
+          Button(action: state.openActivity) {
             HStack(spacing: 4) {
               if slots.activityWidth > 36 {
                 Text(verbatim: activity.text)
@@ -110,13 +124,15 @@ struct WorkspaceTitleBar: View {
           .accessibilityLabel("活动会话")
           .accessibilityValue(activity.label)
           .help("查看活动会话（⇧⌘J 直接定位）")
-          .background(WorkspaceControlAnchor(register: registerActivity).allowsHitTesting(false))
+          .background(
+            WorkspaceControlAnchor(register: state.registerActivity).allowsHitTesting(false)
+          )
           .padding(.leading, Layout.controls)
         }
         if let notice {
           CompanionBubble(
-            notice: notice, tip: min(slots.pathWidth - 20, companionX - slots.leading),
-            open: openNotice
+            notice: notice, tip: min(slots.pathWidth - 20, state.companionX - slots.leading),
+            open: state.openNotice
           )
           .frame(maxWidth: slots.pathWidth, alignment: .leading)
           .padding(.leading, slots.leading)
@@ -124,7 +140,7 @@ struct WorkspaceTitleBar: View {
           HStack(spacing: 6) {
             if let backTitle {
               let expanded = pathWidth >= 260
-              Button(action: goBack) {
+              Button(action: state.goBack) {
                 HStack(spacing: 5) {
                   Image(systemName: "arrow.uturn.backward")
                   if expanded {
@@ -142,8 +158,8 @@ struct WorkspaceTitleBar: View {
               .help("返回 \(backTitle)（⌘[）")
             }
             path(name)
-            if hasTerminal && !searching && pathWidth >= 160 {
-              Button(action: openFind) {
+            if state.hasTerminal && !searching && pathWidth >= 160 {
+              Button(action: state.openFind) {
                 Image(systemName: "magnifyingglass")
                   .font(.system(size: 13, weight: .medium))
                   .foregroundStyle(.secondary)
@@ -159,8 +175,10 @@ struct WorkspaceTitleBar: View {
           .padding(.leading, slots.leading)
         }
         if !searching && !content.pools.isEmpty {
-          RemainingQuotaStrip(content: content, open: openQuotas)
-            .background(WorkspaceControlAnchor(register: registerQuotas).allowsHitTesting(false))
+          RemainingQuotaStrip(content: content, open: state.openQuotas)
+            .background(
+              WorkspaceControlAnchor(register: state.registerQuotas).allowsHitTesting(false)
+            )
             .position(x: slots.quotaX, y: geometry.size.height / 2)
         } else if let speed = standaloneSpeed {
           Text(speed)
@@ -175,7 +193,7 @@ struct WorkspaceTitleBar: View {
         }
       }
       .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
-      .onChange(of: slots.detail, initial: true) { _, detail in onDetailChange(detail) }
+      .onChange(of: slots.detail, initial: true) { _, detail in state.onDetailChange(detail) }
     }
     .background(WorkspaceBackdrop(area: .toolbar))
     .overlay(alignment: .bottom) {
@@ -184,10 +202,11 @@ struct WorkspaceTitleBar: View {
   }
 
   private func path(_ name: String) -> some View {
+    let content = state.content
     let location = content.directory?.description
     let help = [content.path, location, content.pools.isEmpty ? content.metricsHelp : nil]
       .compactMap { $0 }.joined(separator: "\n")
-    return Button(action: openPath) {
+    return Button(action: state.openPath) {
       ViewThatFits(in: .horizontal) {
         if content.title != nil {
           components(name, branch: content.branch, title: content.title)
@@ -212,14 +231,15 @@ struct WorkspaceTitleBar: View {
     )
     .accessibilityHint("打开目录菜单，可在访达中显示、拷贝路径或在此新建会话")
     .help(help)
-    .background(WorkspaceControlAnchor(register: registerPath).allowsHitTesting(false))
+    .background(WorkspaceControlAnchor(register: state.registerPath).allowsHitTesting(false))
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private func components(_ name: String, branch: String?, title: String?) -> some View {
-    HStack(spacing: 8) {
+    let folder = state.content.folder
+    return HStack(spacing: 8) {
       Text(name).fontWeight(.semibold).frame(maxWidth: 144, alignment: .leading)
-      if let folder = content.folder {
+      if let folder {
         HStack(spacing: 4) {
           Image(systemName: "folder")
           Text(verbatim: folder)
