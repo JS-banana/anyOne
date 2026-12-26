@@ -298,7 +298,7 @@ struct WorkspaceIntegrationTests {
     try await poll {
       guard let id = workspace.snapshot?.sessions.first(where: { $0.id == uuid })?.coreID
       else { return false }
-      return view.inputSession?.id == id
+      return view.inputSession?.id == id && view.hasUsableWorkspaceBinding
     }
     return try #require(view.inputSession?.id)
   }

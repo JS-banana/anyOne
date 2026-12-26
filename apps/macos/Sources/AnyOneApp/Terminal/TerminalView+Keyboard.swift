@@ -101,7 +101,7 @@ extension TerminalView {
       reportTerminalFocus()
     } else {
       releaseTerminalFocus(reportBlur: true)
-      pressedKeys.removeAll(keepingCapacity: true)
+      clearPressedKeys()
       discardComposition()
     }
     wake()
@@ -111,8 +111,24 @@ extension TerminalView {
     handleKeyDown(event) { interpretKeyEvents([$0]) }
   }
 
+  func clearPressedKeys() {
+    // A physical key can keep repeating after we paired its release with
+    // the old terminal. Only a new press can start it in another one.
+    releasedOnSwitch.formUnion(pressedKeys.keys)
+    pressedKeys.removeAll(keepingCapacity: true)
+  }
+
   func handleKeyDown(_ event: NSEvent, interpret: (NSEvent) -> Void) {
-    guard acceptsWrites, !event.modifierFlags.contains(.command) else { return }
+    guard acceptsWrites else {
+      releasedOnSwitch.insert(event.keyCode)
+      return
+    }
+    if event.isARepeat {
+      guard !releasedOnSwitch.contains(event.keyCode) else { return }
+    } else {
+      releasedOnSwitch.remove(event.keyCode)
+    }
+    guard !event.modifierFlags.contains(.command) else { return }
     let hasPreedit = hasMarkedText()
     noteInteraction(
       submitted: !hasPreedit && (event.keyCode == 36 || event.keyCode == 76)
@@ -154,6 +170,7 @@ extension TerminalView {
   override func keyUp(with event: NSEvent) { releaseKey(with: event) }
 
   private func releaseKey(with event: NSEvent) {
+    releasedOnSwitch.remove(event.keyCode)
     guard let key = pressedKeys.removeValue(forKey: event.keyCode) else { return }
     // The encoder sees the current Kitty event-reporting flag on the IO thread.
     sendInput(.key(key.released(with: event)))

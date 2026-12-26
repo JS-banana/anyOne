@@ -106,6 +106,10 @@ struct UISnapshot: Sendable {
     guard let replayPNG = replayWindow.snapshotPNG() else { throw Failure.window }
     let recovery = MainWindow(size: size)
     recovery.showSnapshot(
+      populated, selected: populated.sessions.first { $0.lifecycle == AnyoneStarting.rawValue }?.id,
+      collapsed: [3], now: now, preview: nil)
+    guard let connectingPNG = recovery.snapshotPNG() else { throw Failure.window }
+    recovery.showSnapshot(
       populated, selected: populated.sessions.first { $0.recoveryConfirmation }?.id,
       collapsed: [3], now: now, preview: nil)
 
@@ -300,6 +304,7 @@ struct UISnapshot: Sendable {
         try emptyPNG.write(to: output(withSuffix: "empty"), options: .atomic)
         try compactPNG.write(to: output(withSuffix: "empty-compact"), options: .atomic)
         try projectPNG.write(to: output(withSuffix: "project-empty"), options: .atomic)
+        try connectingPNG.write(to: output(withSuffix: "connecting"), options: .atomic)
         try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
         try replayPNG.write(to: output(withSuffix: "replay"), options: .atomic)
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
@@ -851,7 +856,8 @@ struct UISnapshot: Sendable {
         id: UUID(), projectID: projects[project].id, cwd: cwd ?? projects[project].root,
         agentKind: agent, profileID: agent == "claude" ? 1 : nil, model: model, effort: effort,
         optionAsAlt: AnyoneAltBoth.rawValue, title: title, lifecycle: lifecycle, unread: unread,
-        coreID: lifecycle == AnyoneDormant.rawValue || exitCode != nil ? nil : nextID,
+        coreID: lifecycle == AnyoneDormant.rawValue || lifecycle == AnyoneStarting.rawValue
+          || exitCode != nil ? nil : nextID,
         replay: replay, exitCode: exitCode, exitSignal: nil,
         lastError: recoveryConfirmation ? "无法确认上次启动的进程已经退出" : nil,
         recoveryConfirmation: recoveryConfirmation, visible: false, displaced: false,

@@ -241,13 +241,20 @@ extension WorkspaceIntegrationTests {
       try await waitForTerminalModes(runtime, readyText: readyText)
       view.setInputFocused(true)
       try await poll { !view.hasPendingInput }
-      let key = try key(0, "a", timestamp: 0)
-      view.handleKeyDown(key) { _ in }
+      view.handleKeyDown(try key(0, "a", timestamp: 0)) { _ in }
       #expect(!view.hasPendingInput)
 
       window.selectSession(second)
       #expect(view.hasPendingInput)
+      // Inject before the render queue can deliver its first callback.
+      let missing = NSRange(location: NSNotFound, length: 0)
+      view.handleKeyDown(try key(0, "a", repeatKey: true, timestamp: 1)) { _ in }
+      view.keyUp(with: try key(0, "a", type: .keyUp))
+      view.handleKeyDown(try key(11, "b", timestamp: 2)) { _ in }
+      view.insertText("首键", replacementRange: missing)
       _ = try await waitForBinding(second, view: view, workspace: workspace)
+      view.handleKeyDown(try key(8, "c", timestamp: 3)) { _ in }
+      view.insertText("后验", replacementRange: missing)
       try await poll { !view.hasPendingInput }
 
       let outgoing = URL(filePath: project.root).appending(path: "input-log")
@@ -258,12 +265,69 @@ extension WorkspaceIntegrationTests {
         _ = pollOnWorker {
           old = (try? String(contentsOf: outgoing, encoding: .utf8)) ?? ""
           new = (try? String(contentsOf: incoming, encoding: .utf8)) ?? ""
-          return old.contains("\u{1b}[O") && new.contains("\u{1b}[I")
+          return old.contains("\u{1b}[O") && new.contains("后验")
         }
         return (old, new)
       }
       #expect(received.0 == "\u{1b}[I\u{1b}[97u\u{1b}[97;1:3u\u{1b}[O")
-      #expect(received.1 == "\u{1b}[I")
+      #expect(received.1 == "\u{1b}[I\u{1b}[98u首键\u{1b}[99u后验")
+    }
+  }
+
+  @Test @MainActor func rapidSwitchesKeepEachCommitWithItsOriginalBinding() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let root = URL(filePath: project.root)
+      let last = root.appending(path: "third")
+      try await onUtility {
+        Result {
+          try FileManager.default.createDirectory(at: last, withIntermediateDirectories: false)
+        }
+      }.get()
+      guard
+        case .session(let third) = try await submit(
+          .createSession(projectID: project.id, cwd: last.path, profileID: preset.id), to: workspace
+        )
+      else { throw WorkspaceTestError.unexpectedOutcome }
+      let view = try #require(window.terminal)
+      window.selectSession(first)
+      view.updateSurface(.init(width: 900, height: 525, scale: 1), attached: true, showing: true)
+      _ = try await waitForBinding(first, view: view, workspace: workspace)
+      let sessions = try #require(workspace.snapshot?.sessions)
+      let endpoints = try [first, second, third].map { uuid in
+        try #require(sessions.first { $0.id == uuid }?.coreID)
+      }
+      let directories = [root, cwd, last]
+      try await waitForTerminalModes(
+        try #require(workspace.terminalRuntime),
+        readyText: Array(zip(endpoints, directories.map(\.lastPathComponent))))
+      view.setInputFocused(true)
+      try await poll { !view.hasPendingInput }
+      let missing = NSRange(location: NSNotFound, length: 0)
+      view.setMarkedText(
+        "pin", selectedRange: .init(location: 3, length: 0), replacementRange: missing)
+      window.selectSession(second)
+      #expect(window.selection == first && view.hasMarkedText())
+      view.insertText("拼", replacementRange: missing)
+      window.selectSession(second)
+      view.insertText("第二", replacementRange: missing)
+      window.selectSession(third)
+      view.insertText("第三", replacementRange: missing)
+      _ = try await waitForBinding(third, view: view, workspace: workspace)
+      try await poll { !view.hasPendingInput }
+      let logs = await onUtility {
+        var records = [String]()
+        _ = pollOnWorker {
+          records = directories.map {
+            (try? String(contentsOf: $0.appending(path: "input-log"), encoding: .utf8)) ?? ""
+          }
+          return records[0].hasSuffix("\u{1b}[O") && records[1].hasSuffix("\u{1b}[O")
+            && records[2].hasSuffix("第三")
+        }
+        return records
+      }
+      #expect(logs == ["\u{1b}[I拼\u{1b}[O", "\u{1b}[I第二\u{1b}[O", "\u{1b}[I第三"])
     }
   }
 

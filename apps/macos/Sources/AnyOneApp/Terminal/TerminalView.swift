@@ -65,6 +65,7 @@ final class TerminalView: NSView {
   }
   var interpreting: KeyInterpretation?
   var pressedKeys: [UInt16: TerminalKey] = [:]
+  var releasedOnSwitch = Set<UInt16>()
   var optionAsAlt = UInt32(AnyoneAltBoth.rawValue)
   var marked = NSAttributedString(string: "")
   var markedSelection = NSRange(location: 0, length: 0)
@@ -77,13 +78,13 @@ final class TerminalView: NSView {
   var inputFocused = false
   var inputSession: TerminalInputSession?
   weak var findBar: TerminalFindBar?
-  private var retainedAgentOutput = false
+  private var readOnlyOutput = false
   var acceptsWrites: Bool {
-    !retainedAgentOutput && !disconnected && !stopped && !failed
+    !readOnlyOutput && !disconnected && !stopped && !failed
       && (workspace == nil || inputSession != nil)
   }
   var hasUsableWorkspaceBinding: Bool {
-    inputSession != nil && !disconnected && !stopped && !failed
+    ready && inputSession != nil && !disconnected && !stopped && !failed
   }
   private let pasteQueue = DispatchQueue(
     label: "anyone.paste", qos: .utility, autoreleaseFrequency: .workItem)
@@ -333,7 +334,8 @@ final class TerminalView: NSView {
       switch started {
       case .success(let (device, input)):
         self.metalLayer.device = device
-        self.finishBinding(input, revision: revision)
+        if self.workspace == nil { self.bindInput(input) }
+        self.finishBinding(revision: revision)
       case .failure(let error):
         self.showError((error as? TerminalSessionError)?.attachMessage ?? "无法启动或渲染终端")
       }
@@ -461,13 +463,13 @@ final class TerminalView: NSView {
       if let shown { workspace.submit(.setVisible(shown, true)) }
       workspaceVisible = shown
     }
-    let retained = session.map { $0.agentKind != "shell" && $0.finishedRunUS > 0 } ?? false
+    let retained = session.map { !WorkspacePresentation.isLive($0) } ?? false
     guard coreID != boundCoreID else {
       // Already showing this session: no rebind, so no first frame to wait for.
       // A snapshot refresh while an armed binding awaits its frame keeps it.
       if coreID != nil, bindSignpostRevision == nil { endBindSignpost("already bound") }
-      if retainedAgentOutput != retained {
-        retainedAgentOutput = retained
+      if readOnlyOutput != retained {
+        readOnlyOutput = retained
         if retained { resetInputState() }
         // Restore the primary grid once. Scrolling and selection stay local.
         wake(force: true)
@@ -477,7 +479,7 @@ final class TerminalView: NSView {
     frameCover?.isHidden = false
     releaseTerminalFocus(reportBlur: inputFocused)
     stopInput()
-    retainedAgentOutput = retained
+    readOnlyOutput = retained
     cursor = nil
     let displaced = session?.displaced == true
     disconnected = displaced || (coreID == nil && sessionNotice == .disconnected)
@@ -488,10 +490,16 @@ final class TerminalView: NSView {
     if bindSignpost != nil, coreID != nil { bindSignpostRevision = bindingRevision }
     ready = false
     link?.isPaused = true
+    // A resident core ID already identifies the input endpoint. Queue focus
+    // behind the old releases now, independently of the render queue.
+    if let coreID, let runtime = workspace.terminalRuntime, !disconnected {
+      bindInput(TerminalInputSession(runtime: runtime, id: coreID))
+      setMouseMode(workspace.mouseModes[coreID] ?? TerminalMouseMode())
+    }
     if let worker {
       let revision = bindingRevision
-      worker.rebind(to: coreID) { [weak self] input in
-        self?.finishBinding(input, revision: revision)
+      worker.rebind(to: coreID) { [weak self] in
+        self?.finishBinding(revision: revision)
       }
     } else if let coreID, let surface, let runtime = workspace.terminalRuntime {
       start(.workspace(runtime, coreID), size: surface)
@@ -505,12 +513,8 @@ final class TerminalView: NSView {
     bindSignpostRevision = nil
   }
 
-  private func finishBinding(_ input: TerminalInputSession?, revision: UInt64) {
-    guard !stopped, !failed, revision == bindingRevision, let input else { return }
-    bindInput(input)
-    if let workspace, !disconnected {
-      setMouseMode(workspace.mouseModes[input.id] ?? TerminalMouseMode())
-    }
+  private func finishBinding(revision: UInt64) {
+    guard !stopped, !failed, revision == bindingRevision else { return }
     ready = true
     if !disconnected { setSessionNotice(nil) }
     onWorkspaceStatusChanged?()
@@ -591,7 +595,7 @@ final class TerminalView: NSView {
     let submittedSurface = self.surface
     worker.draw(
       surface: surface ?? { source.acquire() }, focused: inputFocused,
-      blinkPhase: phase % 2 == 0, suppressCursor: retainedAgentOutput || hasMarkedText(),
+      blinkPhase: phase % 2 == 0, suppressCursor: readOnlyOutput || hasMarkedText(),
       force: force
     ) {
       [weak self] result in
@@ -815,7 +819,7 @@ final class TerminalView: NSView {
   }
 
   private func resetInputState() {
-    pressedKeys.removeAll(keepingCapacity: true)
+    clearPressedKeys()
     interpreting = nil
     queuedMousePresses.removeAll()
     setMouseMode(TerminalMouseMode())

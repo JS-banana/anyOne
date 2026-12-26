@@ -117,19 +117,13 @@ final class LiveTerminal: @unchecked Sendable {
     }
   }
 
-  func rebind(
-    to id: UInt64?, done: @escaping @MainActor @Sendable (TerminalInputSession?) -> Void
-  ) {
+  func rebind(to id: UInt64?, done: @escaping @MainActor @Sendable () -> Void) {
     queue.async {
-      guard var state = self.state else {
-        DispatchQueue.main.async { done(nil) }
-        return
-      }
+      guard var state = self.state else { return }
       state.id = id
       state.resize()
       self.state = state
-      let input = id.map { TerminalInputSession(runtime: state.runtime, id: $0) }
-      DispatchQueue.main.async { done(input) }
+      if id != nil { DispatchQueue.main.async(execute: done) }
     }
   }
 

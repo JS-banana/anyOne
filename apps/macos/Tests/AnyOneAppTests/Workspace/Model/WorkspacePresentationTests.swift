@@ -336,7 +336,8 @@ struct WorkspacePresentationTests {
     #expect(WorkspacePresentation.banner(for: displaced)?.text == "此会话已在其他窗口打开")
     #expect(
       WorkspacePresentation.banner(for: Session.make(), failure: error)?.text == error.message)
-    #expect(WorkspacePresentation.banner(for: Session.make()) == nil)
+    #expect(WorkspacePresentation.banner(for: Session.make())?.text == "正在连接，暂时无法输入")
+    #expect(WorkspacePresentation.banner(for: Session.make(coreID: 42)) == nil)
   }
 
   @Test func replayNoticeBelongsToTheCompletedAttachmentAndYieldsToFailures() {

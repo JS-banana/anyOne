@@ -292,7 +292,8 @@ enum WorkspacePresentation {
     }
     if let failure { return Banner(text: failure.message) }
     if let notice { return Banner(text: notice.rawValue) }
-    if isLive(session), let id = session.coreID {
+    if isLive(session) {
+      guard let id = session.coreID else { return Banner(text: "正在连接，暂时无法输入") }
       switch session.replay {
       case AnyoneReplayTruncated.rawValue:
         return Banner(text: "已接回原进程，仅保留最近输出", replayCoreID: id)

@@ -182,10 +182,11 @@ extension MainWindow: NSMenuItemValidation {
     case .newTerminal: return snapshotValue != nil
     case .choosePreset: return currentProject != nil
     case .select(let number):
-      return WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
+      return !isComposing
+        && WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
     case .activity: return nextActivity != nil
     case .returnFromActivity: return returnSession != nil && terminal?.hasMarkedText() != true
-    case .cycle: return !visibleSessionIDs.isEmpty
+    case .cycle: return !isComposing && !visibleSessionIDs.isEmpty
     case .close:
       return selectedSession.flatMap { closeAction(for: $0) } != nil
     case .changes: return canOpenDirectoryPanel && selectedGitProject != nil

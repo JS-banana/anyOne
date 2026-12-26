@@ -437,8 +437,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private enum PathAction { case reveal, copy, launch, changes }
 
+  var isComposing: Bool {
+    findBar.composing || terminal?.hasMarkedText() == true
+  }
+
   var canOpenDirectoryPanel: Bool {
-    !findBar.composing && terminal?.hasMarkedText() != true && window.attachedSheet == nil
+    !isComposing && window.attachedSheet == nil
   }
 
   func pathMenu() -> NSMenu? {
@@ -981,7 +985,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func selectSession(
     _ id: UUID, userInitiated: Bool = true, confirmRecovery: Bool = false, viaActivity: Bool = false
   ) {
-    guard !findBar.composing,
+    guard !isComposing,
       let session = snapshotValue?.sessions.first(where: { $0.id == id })
     else { return }
     findBar.dismiss(restoreFocus: false)
@@ -1236,8 +1240,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   var nextActivity: UUID? {
-    terminal?.hasMarkedText() == true || findBar.composing
-      ? nil : sidebarState.content.activity.next
+    isComposing ? nil : sidebarState.content.activity.next
   }
 
   private func updateActivity() {
