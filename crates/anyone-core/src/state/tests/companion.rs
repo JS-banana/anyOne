@@ -45,7 +45,7 @@ fn live_turns_are_counted_before_coalescing_and_new_requests_preempt_completion(
     state.sessions[b].core_id = Some(2);
     state.sessions[a].row.title = Some("sensitive title /private/path".into());
     let t = Instant::now();
-    state.command(1, Action::SetWindowVisible(true));
+    state.command(1, Action::SetWindowVisible(true, t));
     state.command(2, Action::SetAppActive(true, t));
     state.command(3, Action::SetCompanion(Some(CompanionSettings::default())));
     let publish = |state: &mut State| {
@@ -210,7 +210,7 @@ fn recap_is_offered_until_the_displayed_day_is_confirmed() {
     };
     state.command(1, Action::SetCompanion(Some(on)));
     assert!(event.lock().unwrap().is_none());
-    state.command(2, Action::SetWindowVisible(true));
+    state.command(2, Action::SetWindowVisible(true, Instant::now()));
     state.push_snapshot();
     assert_eq!(*event.lock().unwrap(), Some(CompanionEvent::Recap(day)));
     assert!(!state.store.companion_totals(wall, &[]).unwrap().reviewed);

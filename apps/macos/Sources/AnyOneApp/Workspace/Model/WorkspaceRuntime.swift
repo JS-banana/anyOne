@@ -508,7 +508,7 @@ final class WorkspaceRuntime {
       return
     }
     switch command {
-    case .focus, .setAppActive, .setReader, .setWindowVisible:
+    case .focus, .setAppActive, .setReader, .setWindowVisible, .setVisible:
       // The FFI call only enqueues. Post these events before IO can deliver
       // later activity with a timestamp between the UI event and enqueue.
       let (status, request) = handle.enqueue(command, eventTime: anyone_workspace_event_time())

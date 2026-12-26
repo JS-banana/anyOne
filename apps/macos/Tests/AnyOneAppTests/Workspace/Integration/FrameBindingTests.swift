@@ -9,6 +9,26 @@ import os
 @testable import AnyOneApp
 
 extension WorkspaceIntegrationTests {
+  @Test @MainActor func shellExitWithoutScreenRequiresAVisibleReason() {
+    _ = NSApplication.shared
+    let pane = WorkspaceTerminalPane()
+    let window = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 720, height: 440),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    window.contentView = pane
+    pane.layoutSubtreeIfNeeded()
+    #expect(!pane.exitMessageVisible)
+    pane.show(.init(text: "已退出 · 退出码 7"))
+    pane.layoutSubtreeIfNeeded()
+    #expect(pane.exitMessageVisible)
+    pane.isHidden = true
+    #expect(!pane.exitMessageVisible)
+    pane.isHidden = false
+    pane.show(nil)
+    #expect(!pane.exitMessageVisible)
+    window.contentView = nil
+  }
+
   @Test @MainActor func synchronizedOutputCannotConfirmARepaintOfCachedCells() async throws {
     try await withWorkspaceWindow(connectWindow: false) { _, workspace, project, preset, _ in
       let created = try await submit(
@@ -58,6 +78,26 @@ extension WorkspaceIntegrationTests {
           throw WorkspaceTestError.unexpectedOutcome
         }
         #expect(observed == 1)
+        // The fixture normally reports wheel events to the child.
+        input.send(
+          .text("\u{1b}[?1003l" + String(repeating: "\r\nhistory", count: 90) + "\r\nnewest-output")
+        )
+        try #require(
+          pollOnWorker { screenText(runtime.raw, id)?.contains("newest-output") == true })
+        input.scroll(.init(lines: 22, x: 0, y: 0, modifiers: 0))
+        try #require(
+          pollOnWorker { screenText(runtime.raw, id)?.contains("newest-output") == false })
+        guard case .submitted = try paint({ _ in }) else {
+          throw WorkspaceTestError.unexpectedOutcome
+        }
+        #expect(observed == 1, "a frame showing scrollback cannot acknowledge newer output")
+        input.scroll(.init(lines: -100, x: 0, y: 0, modifiers: 0))
+        try #require(
+          pollOnWorker { screenText(runtime.raw, id)?.contains("newest-output") == true })
+        guard case .submitted = try paint({ _ in }) else {
+          throw WorkspaceTestError.unexpectedOutcome
+        }
+        #expect(observed == 2)
       }.value
     }
   }
@@ -123,10 +163,7 @@ extension WorkspaceIntegrationTests {
         await deliver(dropped, time: 0)
         #expect(confirmed.isEmpty)
 
-        // Re-arming after a dropped drawable is explicit. The same version
-        // coalesces both before submission and while waiting for presentation.
-        request(1)
-        request(1)
+        // One dropped drawable must not lose the request while output is idle.
         let current = try await submitFrame()
         request(1)
         view.wake(force: true)

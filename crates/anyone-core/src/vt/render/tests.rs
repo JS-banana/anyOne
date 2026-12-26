@@ -353,6 +353,7 @@ fn new_output_does_not_move_a_scrolled_viewport_or_show_its_cursor() {
     );
     assert_eq!(t.screen_text().unwrap(), "B\nC");
     assert!(!frame.cursor.visible);
+    assert!(!frame.at_live_edge);
     let before = initialized(&cells);
     t.write(b"\r\nF");
     assert_eq!(t.screen_text().unwrap(), "B\nC");
@@ -367,6 +368,7 @@ fn new_output_does_not_move_a_scrolled_viewport_or_show_its_cursor() {
     );
     assert_eq!(t.screen_text().unwrap(), "E\nF");
     assert!(frame.cursor.visible);
+    assert!(frame.at_live_edge);
 }
 
 #[test]

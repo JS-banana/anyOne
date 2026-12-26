@@ -767,6 +767,14 @@ fn unobserved_child_keeps_its_pty_across_exit_archive_reopen_and_reattach() {
             .screen_text(core)
             .is_ok_and(|text| text.contains("retained output"))
     });
+    let req = client.workspace.set_visible(id, true).unwrap();
+    client.result(req).unwrap();
+    let (visible, ..) = client.snapshot(|s| {
+        session(s, id).is_some_and(|s| s.visible && s.remaining_processes && s.read_version != 0)
+    });
+    let displayed = session(&visible, id).unwrap();
+    assert_eq!(displayed.core_id, Some(core));
+    assert_eq!(displayed.finished_run, Some(run.1));
     let req = client.workspace.finish_exited(vec![run], true).unwrap();
     assert!(matches!(client.result(req), Err(Error::OldProcessRunning)));
     assert!(!f.home.join("interrupted").exists());

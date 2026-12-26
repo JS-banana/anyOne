@@ -90,7 +90,7 @@ pub(super) enum Action {
     Focus(Uuid, Instant),
     FocusExisting(Uuid, Instant),
     ConfirmRecovery(Uuid),
-    SetVisible(Uuid, bool),
+    SetVisible(Uuid, bool, Instant),
     CloseSession(Uuid),
     FinishExited(Vec<(Uuid, i64)>, bool),
     SetAutoArchive(bool),
@@ -98,7 +98,7 @@ pub(super) enum Action {
     SetAppActive(bool, Instant),
     SetReader(Option<Reading>, Instant),
     SetSubcallAlerts(bool),
-    SetWindowVisible(bool),
+    SetWindowVisible(bool, Instant),
     SetSystemMetrics(bool),
     SetCompanion(Option<CompanionSettings>),
     RecapShown(u32),
@@ -303,7 +303,7 @@ impl Workspace {
     }
 
     pub fn set_visible(&self, uuid: Uuid, visible: bool) -> Result<CommandId, Error> {
-        self.submit(Action::SetVisible(uuid, visible))
+        self.submit(Action::SetVisible(uuid, visible, Instant::now()))
     }
 
     pub fn close_session(&self, uuid: Uuid) -> Result<CommandId, Error> {
@@ -335,7 +335,7 @@ impl Workspace {
     }
 
     pub fn set_window_visible(&self, visible: bool) -> Result<CommandId, Error> {
-        self.submit(Action::SetWindowVisible(visible))
+        self.submit(Action::SetWindowVisible(visible, Instant::now()))
     }
 
     pub(crate) fn set_reader_at(
@@ -447,13 +447,13 @@ impl State {
                 self.complete(request, Ok(Outcome::Done));
                 return;
             }
-            Action::SetWindowVisible(visible) => {
+            Action::SetWindowVisible(visible, at) => {
                 if self.companion.is_some() && visible != self.system.window_visible {
                     self.push.pending = true;
                 }
                 self.system.set_visible(visible, Instant::now());
                 if !visible {
-                    self.record_foreground(Instant::now());
+                    self.record_foreground(at);
                 }
                 self.subcalls.detail_hidden = !visible;
                 self.complete(request, Ok(Outcome::Done));
@@ -589,7 +589,7 @@ impl State {
                     profile.fields.is_default = profile.id == id;
                 }
             }
-            Action::SetVisible(uuid, visible) => {
+            Action::SetVisible(uuid, visible, at) => {
                 let index = self.index(uuid)?;
                 if visible && !self.sessions[index].displaced {
                     self.queue_attach(index);
@@ -600,7 +600,7 @@ impl State {
                 }
                 s.visible = visible;
                 if !visible {
-                    self.record_foreground(Instant::now());
+                    self.record_foreground(at);
                 }
             }
             Action::CloseSession(uuid) => self.close_session(uuid)?,

@@ -1500,6 +1500,7 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
             has_head
         );
         layout!(AnyoneReading, uuid, core_id, run_us, version);
+        layout!(AnyoneFrame, missing_count, at_live_edge);
         layout!(AnyoneWorkspaceSnapshot, quotas, quota_count);
         layout!(
             AnyoneWorkspaceSnapshot,

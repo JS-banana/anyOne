@@ -10,10 +10,12 @@ final class WorkspaceTerminalPane: ThemePane {
   var onEndAction: ((WorkspaceSnapshot.FinishedRun, AgentEnd.Action) -> Void)?
   var agentEnd: AgentEnd? { endHost?.rootView.end }
 
-  var endPageVisible: Bool {
-    guard let endHost, endHost.rootView.end.showsPage else { return false }
-    return endHost.window != nil && !endHost.isHiddenOrHasHiddenAncestor
-      && !endHost.visibleRect.isEmpty
+  var exitMessageVisible: Bool {
+    // An exited shell whose screen is no longer retained shows its reason
+    // in the banner. Only agent sessions have a dedicated end page.
+    let message: NSView = endHost ?? banner
+    return message.window != nil && !message.isHiddenOrHasHiddenAncestor
+      && !message.visibleRect.isEmpty
   }
 
   func containsEndControl(_ responder: NSResponder?) -> Bool {

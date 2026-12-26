@@ -8,6 +8,7 @@ import os
 struct TerminalCursorGeometry: Equatable, Sendable {
   let cellFromTop: CGRect
   let visible: Bool
+  let atLiveEdge: Bool
   let textFace: TerminalFonts.TextFace
   let foreground: UInt32
   let background: UInt32
@@ -23,6 +24,7 @@ struct TerminalCursorGeometry: Equatable, Sendable {
     self.textFace = textFace
     let cursor = frame.cursor
     visible = cursor.visible
+    atLiveEdge = frame.at_live_edge
     let col = cursor.wide_tail && cursor.x > 0 ? cursor.x - 1 : cursor.x
     cellFromTop = CGRect(
       x: CGFloat(metrics.inset.x + Int(col) * metrics.width) / scale,
@@ -272,7 +274,7 @@ final class TerminalRenderer {
         cells: cells)
       let command = try encode(
         target, info: info, slot: drawingSlot, showCursor: showCursor, atlas: atlas!,
-        presented: copied && target.present != nil ? takePresentation?() : nil)
+        presented: copied && info.at_live_edge && target.present != nil ? takePresentation?() : nil)
       lastCommand = command
       pending = false
       paintedCursor = showCursor

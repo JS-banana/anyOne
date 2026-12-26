@@ -30,6 +30,7 @@ final class TerminalView: NSView {
     var presented: (@MainActor @Sendable () -> Void)?
     // A retry of this same event must never accept its old drawable.
     var attempt: UUID?
+    var retried = false
   }
   private var readingFrame: ReadingFrame?
   private var surfaceAttached = false
@@ -626,7 +627,7 @@ final class TerminalView: NSView {
   private func canRead(_ coreID: UInt64) -> Bool {
     boundCoreID == coreID && inputSession?.id == coreID && inputFocused
       && visible && surfaceAttached && !coveredByDetails && !isHiddenOrHasHiddenAncestor
-      && !failed && !stopped && !disconnected && !focusFailed
+      && !failed && !stopped && !disconnected && !focusFailed && cursor?.atLiveEdge != false
   }
 
   private func beginReadingFrame() -> LiveTerminal.Reading? {
@@ -644,14 +645,25 @@ final class TerminalView: NSView {
           guard let self, let current = self.readingFrame, current.attempt == attempt else {
             return
           }
-          guard time.isFinite, time > 0, current.binding == self.bindingRevision,
+          guard current.binding == self.bindingRevision,
             self.canRead(current.coreID), self.ready, !self.isWorkspaceFrameCovered
           else {
             self.cancelReadingFrame()
             return
           }
-          self.readingFrame?.presented = nil
           self.readingFrame?.attempt = nil
+          guard time.isFinite && time > 0 else {
+            // A skipped drawable may be the last one before the PTY goes
+            // idle. Make one more attempt, never spin on a hidden surface.
+            if current.retried {
+              self.cancelReadingFrame()
+            } else {
+              self.readingFrame?.retried = true
+              self.wake()
+            }
+            return
+          }
+          self.readingFrame?.presented = nil
           current.presented?()
         }
       }
@@ -721,7 +733,12 @@ final class TerminalView: NSView {
       // scanout, so uncover here without waiting for a presentation report.
       frameCover?.isHidden = true
       retriedMissingSurface = false
+      let followedOutput = self.cursor?.atLiveEdge ?? true
       updateInputGeometry(cursor)
+      if cursor.atLiveEdge != followedOutput {
+        if !cursor.atLiveEdge { cancelReadingFrame() }
+        onReadingFocusChanged?()
+      }
     }
     if wantsFrame {
       wake()

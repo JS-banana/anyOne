@@ -143,7 +143,7 @@ impl Session {
         !self.row.closing
             && !self.replaying
             && !self.displaced
-            && !self.check_exit_screen
+            && (!self.check_exit_screen || self.remaining_processes)
             && self.lifecycle() != Lifecycle::Dormant
             && ((self.visible && self.core_id.is_some())
                 || (self.finished_run().is_some()
@@ -485,7 +485,7 @@ impl State {
             // automatic archive while the daemon is preparing its List.
             if let Message::Command(
                 request,
-                action @ (Action::SetWindowVisible(_)
+                action @ (Action::SetWindowVisible(..)
                 | Action::SetSystemMetrics(_)
                 | Action::SetAutoArchive(_)),
             ) = message

@@ -55,11 +55,13 @@ impl Terminal {
     }
 
     /// A failed query is also a reason to leave the current view alone.
-    pub(crate) fn at_live_edge_without_selection(&self) -> bool {
+    pub(crate) fn at_live_edge(&self) -> bool {
         let bar = self.scrollbar();
-        bar.len > 0
-            && bar.offset >= bar.total.saturating_sub(bar.len)
-            && matches!(self.selection(), Ok(None))
+        bar.len > 0 && bar.offset >= bar.total.saturating_sub(bar.len)
+    }
+
+    pub(crate) fn at_live_edge_without_selection(&self) -> bool {
+        self.at_live_edge() && matches!(self.selection(), Ok(None))
     }
 
     pub(crate) fn viewport_covers_screen(&self) -> bool {

@@ -1255,6 +1255,10 @@ typedef struct {
    */
   const AnyoneMissingGlyph *missing;
   size_t missing_count;
+  /**
+   * Whether these exact cells show the latest output rather than scrollback.
+   */
+  bool at_live_edge;
 } AnyoneFrame;
 
 typedef struct {

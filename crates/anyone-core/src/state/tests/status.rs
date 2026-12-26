@@ -932,7 +932,10 @@ fn activity_watermark_preserves_delayed_auth_and_checks_each_terminal_notificati
     state.command(3, Action::SetAppActive(false, at(10)));
     state.command(4, Action::SetAppActive(true, at(20)));
     show_test_frame(&mut state, uuid, at(20));
-    state.command(5, Action::SetAppActive(false, at(30)));
+    // The window became covered at t=30, well before the delayed state
+    // queue consumed either the visibility message or its reader revocation.
+    state.command(5, Action::SetWindowVisible(false, at(30)));
+    state.command(6, Action::SetReader(None, at(31)));
     state.sessions[0].pending_auth = Some((
         io::StatusChange {
             status: ProgramStatus {

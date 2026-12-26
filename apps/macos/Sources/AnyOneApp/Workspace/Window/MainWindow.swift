@@ -1283,14 +1283,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
       snapshotValue?.appActive == true, let session = selectedSession,
       snapshotValue?.focused == session.id, let target = session.reading
     else { return nil }
-    if let end = agentEnd, end.showsPage {
-      guard end.run == session.finishedRun, terminalPane.endPageVisible,
-        window.firstResponder === window || terminalPane.containsEndControl(window.firstResponder)
+    if agentEnd?.showsPage == true || target.coreID == nil {
+      guard let run = session.finishedRun, run.startedUS == target.runUS,
+        agentEnd?.run == run || (session.agentKind == "shell" && terminal?.workspaceFailure == nil),
+        terminalPane.exitMessageVisible,
+        window.firstResponder === window || window.firstResponder === terminal
+          || terminalPane.containsEndControl(window.firstResponder)
       else { return nil }
     } else {
       guard let terminal, window.firstResponder === terminal, terminal.inputFocused,
         session.visible, let core = target.coreID, terminal.inputSession?.id == core,
-        !terminal.coveredByDetails, !terminal.isHiddenOrHasHiddenAncestor
+        !terminal.coveredByDetails, !terminal.isHiddenOrHasHiddenAncestor,
+        terminal.cursor?.atLiveEdge != false
       else { return nil }
     }
     return target
@@ -1311,7 +1315,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         return
       }
       guard self.reader != target else { return }
-      if self.agentEnd?.showsPage == true {
+      if self.agentEnd?.showsPage == true || target.coreID == nil {
         self.terminalPane.displayIfNeeded()
         self.didPresent(target)
       } else if let core = target.coreID {
@@ -1327,7 +1331,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     reader = target
     workspace.submit(.setReader(target)) { [weak self] result in
       guard let self, self.reader == target, case .failure = result else { return }
-      self.stopReading()
+      self.reader = nil
+      if self.readingTarget == target {
+        self.terminal?.cancelReadingFrame()
+      } else {
+        // A stale failure must not cancel a newer presentation in flight.
+        self.updateReading()
+      }
     }
   }
 
@@ -1680,9 +1690,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private func setWindowVisibility(_ visible: Bool) {
     guard visible != mainWindowVisible else { return }
     mainWindowVisible = visible
+    if !visible { stopReading() }
     workspace?.submit(.setWindowVisible(visible))
-    updateReading()
     if visible {
+      updateReading()
       updateTitle()
     } else {
       if let metrics = snapshotValue?.system { updateSystemMetrics(metrics) }
