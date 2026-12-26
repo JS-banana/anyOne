@@ -194,6 +194,8 @@ final class WorkspaceChangesState {
   private(set) var loading = true
   var opening = false
   private(set) var openError: String?
+  private(set) var copiedNotice: String?
+  @ObservationIgnored private var copyTask: Task<Void, Never>?
   @ObservationIgnored weak var owner: WorkspaceWindow?
   @ObservationIgnored var onOpen: (WorkspaceGitChanges.File) -> Void = { _ in }
   @ObservationIgnored var onClose: () -> Void = {}
@@ -298,7 +300,20 @@ final class WorkspaceChangesState {
       let path = String(bytes: file.path, encoding: .utf8)
     else { return }
     let prefix = root.hasSuffix("/") ? root : root + "/"
-    copyWorkspacePath(relative ? path : prefix + path, to: board)
+    guard copyWorkspacePath(relative ? path : prefix + path, to: board) else { return }
+    copyTask?.cancel()
+    copiedNotice = relative ? "已拷贝相对路径" : "已拷贝完整路径"
+    copyTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: MotionTokens.confirmationDwell)
+      guard !Task.isCancelled else { return }
+      self?.copiedNotice = nil
+    }
+  }
+
+  func cancelCopyNotice() {
+    copyTask?.cancel()
+    copyTask = nil
+    copiedNotice = nil
   }
 
   private func move(_ step: Int) {
@@ -313,6 +328,7 @@ final class WorkspaceChangesState {
 struct WorkspaceChangesView: View {
   static let width: CGFloat = 420
   let state: WorkspaceChangesState
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   static func height(for list: WorkspaceGitChanges?) -> CGFloat {
     guard let list, !list.files.isEmpty else { return 94 }
@@ -322,21 +338,52 @@ struct WorkspaceChangesView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       VStack(alignment: .leading, spacing: 4) {
-        HStack {
-          Text("工作树改动").font(.system(size: 13, weight: .semibold)).fixedSize()
-          Text(verbatim: state.list?.branch ?? state.project.name)
-            .font(.system(size: 12)).foregroundStyle(.secondary)
+        HStack(spacing: 6) {
+          Text("工作树改动")
+            .font(.system(size: 13.5, weight: .semibold))
+            .foregroundStyle(DesignTokens.Text.primary.color)
+            .fixedSize()
+          if let branch = state.list?.branch {
+            HStack(spacing: 3) {
+              GitBranchIcon(size: 10)
+                .foregroundStyle(DesignTokens.Semantic.gitBranch.color)
+              Text(verbatim: branch)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(DesignTokens.Text.secondary.color)
+            }
             .lineLimit(1).truncationMode(.middle)
-          Spacer(minLength: 0)
-          if let list = state.list {
+          } else {
+            Text(verbatim: state.project.name)
+              .font(.system(size: 12))
+              .foregroundStyle(DesignTokens.Text.secondary.color)
+              .lineLimit(1).truncationMode(.middle)
+          }
+          Spacer(minLength: 4)
+          if let notice = state.copiedNotice {
+            HStack(spacing: 4) {
+              Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(DesignTokens.Semantic.success.color)
+              Text(verbatim: notice)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(DesignTokens.Text.primary.color)
+            }
+            .fixedSize()
+            .transition(.opacity)
+          } else if let list = state.list {
             Text(state.loading ? "刷新中" : list.hasHead ? "相对 HEAD" : "尚无提交 · 相对空树")
-              .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
+              .font(.system(size: 11))
+              .foregroundStyle(DesignTokens.Text.tertiary.color)
+              .fixedSize()
           }
         }
+        .animation(
+          MotionTokens.animation(.confirmation, reduceMotion: reduceMotion),
+          value: state.copiedNotice)
         let root = WorkspaceDirectory.display(state.root)
         Text(verbatim: root)
           .font(.system(size: 11))
-          .foregroundStyle(.secondary)
+          .foregroundStyle(DesignTokens.Text.secondary.color)
           .lineLimit(1)
           .truncationMode(.middle)
           .help(root)
@@ -357,14 +404,17 @@ struct WorkspaceChangesView: View {
         if list.omitted > 0 {
           Text("另有 \(list.omitted) 个文件未列出")
             .font(.system(size: 11))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(DesignTokens.Text.tertiary.color)
         }
       } else {
         Text(
           state.openError ?? (state.list != nil ? "没有改动" : state.loading ? "正在读取改动…" : "暂时无法读取改动")
         )
         .font(.system(size: 12))
-        .foregroundStyle(state.openError == nil ? Theme.neutral.color : Theme.amber.color)
+        .foregroundStyle(
+          state.openError == nil
+            ? DesignTokens.Text.secondary.color : DesignTokens.Semantic.waiting.color
+        )
         .padding(.vertical, 6)
       }
     }
@@ -372,32 +422,60 @@ struct WorkspaceChangesView: View {
     .frame(width: Self.width, alignment: .leading)
   }
 
+  private func statusColor(_ letter: String) -> Color {
+    switch letter {
+    case "A": DesignTokens.Semantic.gitAdded.color
+    case "D": DesignTokens.Semantic.gitRemoved.color
+    case "M": DesignTokens.Semantic.accent.color
+    case "R": DesignTokens.Semantic.gitBranch.color
+    case "U": DesignTokens.Semantic.waiting.color
+    default: DesignTokens.Text.secondary.color
+    }
+  }
+
   private func row(_ file: WorkspaceGitChanges.File) -> some View {
     let selected = file.id == state.selected
+    let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.compact, style: .continuous)
     return Button {
       state.open(file)
     } label: {
       HStack(spacing: 8) {
         Text(file.status.letter)
-          .foregroundStyle(.secondary)
+          .font(.system(size: 11, weight: .semibold, design: .monospaced))
+          .foregroundStyle(statusColor(file.status.letter))
           .frame(width: 13)
         Text(file.displayPath)
+          .foregroundStyle(
+            file.available ? DesignTokens.Text.primary.color : DesignTokens.Text.tertiary.color
+          )
           .lineLimit(1)
           .truncationMode(.middle)
           .frame(maxWidth: .infinity, alignment: .leading)
         if let placeholder = file.lineCountPlaceholder {
-          Text(placeholder).foregroundStyle(.secondary)
+          Text(placeholder).foregroundStyle(DesignTokens.Text.tertiary.color)
         } else {
           GitLineCounts(added: file.added, removed: file.removed)
         }
       }
       .font(.system(size: 11, design: .monospaced))
-      .padding(.horizontal, 6)
+      .padding(.leading, 8)
+      .padding(.trailing, 6)
       .frame(height: 24)
       .contentShape(Rectangle())
-      .background(selected ? Color.accentColor.opacity(0.22) : .clear, in: .rect(cornerRadius: 4))
+      .background {
+        if selected {
+          shape
+            .fill(DesignTokens.Fill.rowSelected.color)
+            .overlay(alignment: .leading) {
+              Capsule()
+                .fill(DesignTokens.Semantic.accent.color)
+                .frame(width: 2.5, height: 14)
+                .padding(.leading, 1.5)
+            }
+        }
+      }
     }
-    .buttonStyle(.plain)
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.994))
     .disabled(!file.available)
     .contextMenu {
       if file.available {
@@ -430,7 +508,7 @@ final class WorkspaceChangesHostingView: NSHostingView<WorkspaceChangesView> {
 
   private func refreshBackground() {
     effectiveAppearance.performAsCurrentDrawingAppearance {
-      layer?.backgroundColor = Theme.popover.native.cgColor
+      layer?.backgroundColor = DesignTokens.Surface.elevated.native.cgColor
     }
   }
 
@@ -484,9 +562,13 @@ final class WorkspaceChangesPopover: NSObject, NSPopoverDelegate, WorkspacePanel
 
   func popoverDidShow(_ notification: Notification) {
     hosting.window?.makeFirstResponder(hosting)
+    MotionTokens.animatePopoverEntry(hosting, edge: .maxX)
   }
 
-  func popoverDidClose(_ notification: Notification) { onDismiss() }
+  func popoverDidClose(_ notification: Notification) {
+    state.cancelCopyNotice()
+    onDismiss()
+  }
 
   private func resize() {
     popover.contentSize = NSSize(

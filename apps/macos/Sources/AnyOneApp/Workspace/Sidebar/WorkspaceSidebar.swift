@@ -23,7 +23,7 @@ final class SidebarState {
   var pointing = false
   var notice: CompanionNotice?
   var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-  private var tracksVisible = false
+  private(set) var tracksVisible = false
   var daemonRestartRequested = false
   var focusRequest = 0
   private(set) var revealRequest = 0
@@ -454,7 +454,9 @@ struct WorkspaceSidebar: View {
             if let id { scroll.scrollTo(id) }
           }
           .onChange(of: state.revealRequest) {
-            let curve: Animation? = reduceMotion ? nil : .easeInOut(duration: 0.19)
+            let curve: Animation? =
+              (reduceMotion || !state.tracksVisible)
+              ? nil : MotionTokens.animation(.disclosure, reduceMotion: false)
             if let project = state.projectToReveal {
               withAnimation(curve) {
                 scroll.scrollTo(project, anchor: .top)

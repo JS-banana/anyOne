@@ -26,7 +26,8 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private let alt = NSPopUpButton()
   private let preview = NSTextField(wrappingLabelWithString: "")
   private let defaultButton = NSButton(title: "设为默认", target: nil, action: nil)
-  private let removeButton = NSButton()
+  private let removeButton = HoverIconButton(
+    symbol: "minus", accessibilityDescription: "删除预设", pointSize: 12, weight: .semibold)
   let state: SettingsState
   private let editor = NSView()
   var onSubcallsChanged: ((SubcallPreferences) -> Void)? {
@@ -333,18 +334,19 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
 
   private func buildPresetEditor() {
     let content = editor
-    let listTitle = Self.label("我的预设", size: 12, weight: .semibold)
-    listTitle.textColor = .secondaryLabelColor
-    let listBackground = ThemePane(Theme.settingsCard)
-    listBackground.layer?.cornerRadius = 10
+    let listTitle = Self.label("我的预设", size: 11.5, weight: .semibold)
+    listTitle.textColor = DesignTokens.Text.secondary.native
+    let listBackground = ThemePane(
+      DesignTokens.Surface.card, border: DesignTokens.Stroke.hairline, borderWidth: 0.5)
+    listBackground.layer?.cornerRadius = DesignTokens.Radius.settingsCard
     let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("preset"))
     column.resizingMask = .autoresizingMask
     table.addTableColumn(column)
     table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
     table.headerView = nil
-    table.rowHeight = 36
+    table.rowHeight = 34
     table.style = .plain
-    table.intercellSpacing.height = 3
+    table.intercellSpacing.height = 2
     table.backgroundColor = .clear
     table.dataSource = self
     table.delegate = self
@@ -355,12 +357,16 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     listScroll.hasVerticalScroller = true
     listScroll.autohidesScrollers = true
 
-    let add = NSButton()
-    configureListButton(add, "plus", label: "新建预设", action: #selector(showAddMenu(_:)))
-    configureListButton(removeButton, "minus", label: "删除预设", action: #selector(confirmDelete))
+    let add = HoverIconButton(
+      symbol: "plus", accessibilityDescription: "新建预设", pointSize: 12, weight: .semibold,
+      target: self, action: #selector(showAddMenu(_:)))
+    configureListButton(add, label: "新建预设")
+    removeButton.target = self
+    removeButton.action = #selector(confirmDelete)
+    configureListButton(removeButton, label: "删除预设")
     removeButton.isEnabled = false
     let listActions = NSStackView(views: [add, removeButton])
-    listActions.spacing = 3
+    listActions.spacing = 4
 
     name.placeholderString = "预设名称"
     model.placeholderString = "选择或输入模型，留空沿用 CLI"
@@ -387,15 +393,23 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     }
     let envScroll = NSScrollView()
     envScroll.documentView = env
-    envScroll.drawsBackground = true
-    envScroll.backgroundColor = Theme.settingsField.native
+    envScroll.drawsBackground = false
     envScroll.borderType = .noBorder
-    envScroll.wantsLayer = true
-    envScroll.layer?.cornerRadius = 7
-    envScroll.layer?.masksToBounds = true
     envScroll.hasVerticalScroller = true
     envScroll.autohidesScrollers = true
-    envScroll.heightAnchor.constraint(equalToConstant: 70).isActive = true
+    let envField = ThemePane(
+      DesignTokens.Surface.field, border: DesignTokens.Stroke.control, borderWidth: 0.75)
+    envField.layer?.cornerRadius = DesignTokens.Radius.compact
+    envField.layer?.masksToBounds = true
+    envScroll.translatesAutoresizingMaskIntoConstraints = false
+    envField.addSubview(envScroll)
+    NSLayoutConstraint.activate([
+      envField.heightAnchor.constraint(equalToConstant: 70),
+      envScroll.topAnchor.constraint(equalTo: envField.topAnchor),
+      envScroll.bottomAnchor.constraint(equalTo: envField.bottomAnchor),
+      envScroll.leadingAnchor.constraint(equalTo: envField.leadingAnchor),
+      envScroll.trailingAnchor.constraint(equalTo: envField.trailingAnchor),
+    ])
 
     for control in [name, model, effort, args] {
       control.font = .systemFont(ofSize: 13)
@@ -437,7 +451,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     let extra = panel(inset: 14)
     for (field, control) in [
       (Field.name, name), (.model, model), (.effort, effort), (.optionAsAlt, options),
-      (.extraArgs, args), (.extraEnv, envScroll),
+      (.extraArgs, args), (.extraEnv, envField),
     ] as [(Field, NSView)] {
       let section = [.extraArgs, .extraEnv].contains(field) ? extra : basic
       let label = Self.label(field.title, size: 12, weight: .medium)
@@ -532,18 +546,11 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     if state.page == .profiles { window.initialFirstResponder = table }
   }
 
-  private func configureListButton(
-    _ button: NSButton, _ symbol: String, label: String, action: Selector
-  ) {
-    button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
-    button.imagePosition = .imageOnly
-    button.isBordered = false
-    button.target = self
-    button.action = action
+  private func configureListButton(_ button: HoverIconButton, label: String) {
     button.toolTip = label
     button.setAccessibilityLabel(label)
-    button.widthAnchor.constraint(equalToConstant: 25).isActive = true
-    button.heightAnchor.constraint(equalToConstant: 23).isActive = true
+    button.widthAnchor.constraint(equalToConstant: 24).isActive = true
+    button.heightAnchor.constraint(equalToConstant: 24).isActive = true
   }
 
   private static func label(
@@ -572,10 +579,11 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private func panel(inset: CGFloat) -> NSStackView {
     let panel = vertical([], spacing: 13)
     panel.edgeInsets = NSEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
-    let surface = ThemePane(Theme.settingsCard)
+    let surface = ThemePane(
+      DesignTokens.Surface.card, border: DesignTokens.Stroke.hairline, borderWidth: 0.5)
     surface.frame = panel.bounds
     surface.autoresizingMask = [.width, .height]
-    surface.layer?.cornerRadius = 11
+    surface.layer?.cornerRadius = DesignTokens.Radius.settingsCard
     panel.addSubview(surface, positioned: .below, relativeTo: nil)
     form.addArrangedSubview(panel)
     panel.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
@@ -725,8 +733,18 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
 @MainActor
 private final class PresetTableRow: NSTableRowView {
   override func drawSelection(in dirtyRect: NSRect) {
-    Theme.settingsSelection.native.setFill()
-    NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
+    let rect = bounds.insetBy(dx: 1, dy: 1)
+    let path = NSBezierPath(
+      roundedRect: rect, xRadius: DesignTokens.Radius.compact, yRadius: DesignTokens.Radius.compact)
+    DesignTokens.Fill.rowSelected.native.setFill()
+    path.fill()
+    DesignTokens.Stroke.selectedRim.native.setStroke()
+    path.lineWidth = 0.5
+    path.stroke()
+    let bar = NSRect(
+      x: rect.minX + 1.5, y: rect.midY - 8, width: 2.5, height: 16)
+    DesignTokens.Semantic.accent.native.setFill()
+    NSBezierPath(roundedRect: bar, xRadius: 1.25, yRadius: 1.25).fill()
   }
 }
 

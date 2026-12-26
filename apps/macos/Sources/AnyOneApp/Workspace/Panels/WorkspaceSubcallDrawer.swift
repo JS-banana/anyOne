@@ -47,9 +47,8 @@ final class WorkspaceSubcallDrawer: ThemePane {
   private let pagePicker = NSSegmentedControl(
     labels: ["时间线", "日志"], trackingMode: .selectOne, target: nil, action: nil)
   private let newSession = NSButton(title: "在此目录新建会话", target: nil, action: nil)
-  private let closeButton = NSButton(
-    image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭调用详情")!,
-    target: nil, action: nil)
+  private let closeButton = HoverIconButton(
+    symbol: "xmark", accessibilityDescription: "关闭调用详情", pointSize: 12, weight: .semibold)
   private let scrollView = NSScrollView()
   private let logView = NSTextView(usingTextLayoutManager: false)
   private let placeholder = NSTextField(labelWithString: "")
@@ -64,7 +63,10 @@ final class WorkspaceSubcallDrawer: ThemePane {
     buffer = WorkspaceSubcallLogBuffer(id: call.id)
     // The terminal pane assigns the final frame in layout(). AppKit can lay
     // out the drawer's stacks before then, so start with room for the insets.
-    super.init(Theme.panel, frame: NSRect(x: 0, y: 0, width: Self.minimumWidth, height: 180))
+    super.init(
+      DesignTokens.Surface.elevated,
+      frame: NSRect(x: 0, y: 0, width: Self.minimumWidth, height: 180)
+    )
     setAccessibilityRole(.group)
     setAccessibilityLabel("子调用详情")
 
@@ -77,10 +79,8 @@ final class WorkspaceSubcallDrawer: ThemePane {
     status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     cwd.lineBreakMode = .byTruncatingMiddle
     cwd.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    closeButton.isBordered = false
-    closeButton.contentTintColor = .secondaryLabelColor
-    closeButton.widthAnchor.constraint(equalToConstant: 22).isActive = true
-    closeButton.heightAnchor.constraint(equalToConstant: 22).isActive = true
+    closeButton.widthAnchor.constraint(equalToConstant: 24).isActive = true
+    closeButton.heightAnchor.constraint(equalToConstant: 24).isActive = true
     closeButton.toolTip = "关闭调用详情（Esc）"
     closeButton.target = self
     closeButton.action = #selector(close)
@@ -170,12 +170,12 @@ final class WorkspaceSubcallDrawer: ThemePane {
     logView.setAccessibilityLabel("子调用日志文本")
     scrollView.documentView = logView
     scrollView.hasVerticalScroller = true
-    scrollView.drawsBackground = false
+    scrollView.drawsBackground = true
+    refreshLogWell()
     placeholder.alignment = .center
 
-    let separator = NSBox()
-    separator.boxType = .separator
-    let edge = ThemePane(Theme.separator)
+    let separator = ThemePane(DesignTokens.Stroke.hairline)
+    let edge = ThemePane(DesignTokens.Stroke.hairline)
     for view in [details, separator, scrollView, placeholder, edge] {
       view.translatesAutoresizingMaskIntoConstraints = false
       addSubview(view)
@@ -187,6 +187,7 @@ final class WorkspaceSubcallDrawer: ThemePane {
       separator.topAnchor.constraint(equalTo: details.bottomAnchor),
       separator.leadingAnchor.constraint(equalTo: leadingAnchor),
       separator.trailingAnchor.constraint(equalTo: trailingAnchor),
+      separator.heightAnchor.constraint(equalToConstant: 0.5),
       scrollView.topAnchor.constraint(equalTo: separator.bottomAnchor),
       scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
       scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -197,13 +198,24 @@ final class WorkspaceSubcallDrawer: ThemePane {
       edge.leadingAnchor.constraint(equalTo: leadingAnchor),
       edge.topAnchor.constraint(equalTo: topAnchor),
       edge.bottomAnchor.constraint(equalTo: bottomAnchor),
-      edge.widthAnchor.constraint(equalToConstant: 1),
+      edge.widthAnchor.constraint(equalToConstant: 0.5),
     ])
     update(call, now: now, parentLabel: parentLabel)
     select(nil)
   }
 
   required init?(coder: NSCoder) { nil }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    refreshLogWell()
+  }
+
+  private func refreshLogWell() {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      scrollView.backgroundColor = DesignTokens.Surface.canvas.native
+    }
+  }
 
   func update(_ call: WorkspaceSnapshot.Subcall, now: Date, parentLabel: String? = nil) {
     let changedProcessState = self.call.isRunning != call.isRunning

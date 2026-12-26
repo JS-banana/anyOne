@@ -74,12 +74,19 @@ enum Theme {
 @MainActor
 class ThemePane: NSView {
   private let fill: Theme.Tone
+  private let border: Theme.Tone?
+  private let borderWidth: CGFloat
   var appearanceChanged: (() -> Void)?
 
-  init(_ fill: Theme.Tone, frame: NSRect = .zero) {
+  init(
+    _ fill: Theme.Tone, border: Theme.Tone? = nil, borderWidth: CGFloat = 0.5, frame: NSRect = .zero
+  ) {
     self.fill = fill
+    self.border = border
+    self.borderWidth = borderWidth
     super.init(frame: frame)
     wantsLayer = true
+    layer?.cornerCurve = .continuous
     updateColors()
   }
 
@@ -94,6 +101,10 @@ class ThemePane: NSView {
   private func updateColors() {
     effectiveAppearance.performAsCurrentDrawingAppearance {
       layer?.backgroundColor = fill.native.cgColor
+      if let border {
+        layer?.borderColor = border.native.cgColor
+        layer?.borderWidth = borderWidth
+      }
     }
   }
 }

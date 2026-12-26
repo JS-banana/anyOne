@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 @MainActor
@@ -20,10 +21,12 @@ final class WorkspaceTerminalPane: ThemePane {
   private let dismiss = NSButton(title: "知道了", target: nil, action: nil)
   private var dismissedReplays: [UInt64: String] = [:]
   private let banner = NSStackView()
+  private let bannerLine = ThemePane(DesignTokens.Stroke.hairline)
   private var currentNotice: WorkspacePresentation.Banner?
+  private weak var drawerGhost: CALayer?
 
   init() {
-    super.init(Theme.surface)
+    super.init(DesignTokens.Surface.canvas)
 
     let icon = NSImageView(
       image: NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)!)
@@ -48,6 +51,14 @@ final class WorkspaceTerminalPane: ThemePane {
     banner.wantsLayer = true
     refreshBanner()
     for view in [icon, message, close, recover, dismiss] { banner.addArrangedSubview(view) }
+    bannerLine.translatesAutoresizingMaskIntoConstraints = false
+    banner.addSubview(bannerLine)
+    NSLayoutConstraint.activate([
+      bannerLine.leadingAnchor.constraint(equalTo: banner.leadingAnchor),
+      bannerLine.trailingAnchor.constraint(equalTo: banner.trailingAnchor),
+      bannerLine.bottomAnchor.constraint(equalTo: banner.bottomAnchor),
+      bannerLine.heightAnchor.constraint(equalToConstant: 0.5),
+    ])
     banner.isHidden = true
 
     stack.addArrangedSubview(banner)
@@ -133,22 +144,76 @@ final class WorkspaceTerminalPane: ThemePane {
   }
 
   func showDrawer(_ drawer: WorkspaceSubcallDrawer?) {
-    let opening = content.drawer == nil
-    content.drawer?.removeFromSuperview()
+    drawerGhost?.removeFromSuperlayer()
+    drawerGhost = nil
+    let outgoing = content.drawer
+    let opening = outgoing == nil
+    let shouldAnimateExit =
+      drawer == nil && outgoing != nil && window?.isVisible == true && !MotionTokens.reduceMotion
+    let ghost = shouldAnimateExit ? outgoing.flatMap(makeDrawerGhost) : nil
+
+    // Detach the view synchronously so responder/layout invariants and tests
+    // observe `drawer.superview == nil` immediately on close.
+    outgoing?.removeFromSuperview()
     content.drawer = drawer
     if let drawer { content.addSubview(drawer, positioned: .above, relativeTo: nil) }
     content.needsLayout = true
     layoutSubtreeIfNeeded()
-    guard opening, let layer = drawer?.layer, window?.isVisible == true,
-      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+    if let ghost {
+      content.wantsLayer = true
+      content.layer?.addSublayer(ghost)
+      drawerGhost = ghost
+      CATransaction.begin()
+      CATransaction.setCompletionBlock { [weak ghost] in
+        ghost?.removeFromSuperlayer()
+      }
+      let slide = CABasicAnimation(keyPath: "transform.translation.x")
+      slide.fromValue = 0
+      slide.toValue = 14
+      let fade = CABasicAnimation(keyPath: "opacity")
+      fade.fromValue = 1.0
+      fade.toValue = 0.0
+      let exit = CAAnimationGroup()
+      exit.animations = [slide, fade]
+      exit.duration = MotionTokens.panelExitDuration
+      exit.timingFunction = MotionTokens.timingFunction(.hover)
+      exit.preferredFrameRateRange = MotionTokens.interactiveFrameRate
+      exit.fillMode = .forwards
+      exit.isRemovedOnCompletion = false
+      ghost.add(exit, forKey: "subcall.exit")
+      CATransaction.commit()
+      return
+    }
+
+    guard opening, let layer = drawer?.layer, window?.isVisible == true, !MotionTokens.reduceMotion
     else { return }
     // Only animate the overlay. Leave the terminal surface and PTY size alone.
-    let arrival = CABasicAnimation(keyPath: "transform.translation.x")
-    arrival.fromValue = 12
-    arrival.toValue = 0
-    arrival.duration = 0.18
-    arrival.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    let slide = CABasicAnimation(keyPath: "transform.translation.x")
+    slide.fromValue = 16
+    slide.toValue = 0
+    let fade = CABasicAnimation(keyPath: "opacity")
+    fade.fromValue = 0.0
+    fade.toValue = 1.0
+    let arrival = CAAnimationGroup()
+    arrival.animations = [slide, fade]
+    arrival.duration = MotionTokens.duration(.panel)
+    arrival.timingFunction = MotionTokens.timingFunction(.panel)
+    arrival.preferredFrameRateRange = MotionTokens.interactiveFrameRate
     layer.add(arrival, forKey: "subcall.arrival")
+  }
+
+  private func makeDrawerGhost(_ view: NSView) -> CALayer? {
+    guard !view.isHidden, view.bounds.width > 0, view.bounds.height > 0,
+      let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
+    else { return nil }
+    view.cacheDisplay(in: view.bounds, to: rep)
+    guard let image = rep.cgImage else { return nil }
+    let ghost = CALayer()
+    ghost.frame = view.frame
+    ghost.contents = image
+    ghost.contentsScale = window?.backingScaleFactor ?? 2
+    return ghost
   }
 
   func canShowAutomatically(cursor: CGRect?) -> Bool {

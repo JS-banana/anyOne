@@ -82,18 +82,25 @@ struct WorkspaceActivityView: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
+    let rowShape = RoundedRectangle(cornerRadius: DesignTokens.Radius.row, style: .continuous)
+    return VStack(alignment: .leading, spacing: 8) {
       HStack {
-        Text(filter?.rawValue ?? "活动会话").font(.system(size: 13, weight: .semibold))
+        Text(filter?.rawValue ?? "活动会话")
+          .font(.system(size: 13.5, weight: .semibold))
+          .foregroundStyle(DesignTokens.Text.primary.color)
           .accessibilityAddTraits(.isHeader)
         Spacer()
         if items.contains(where: { !$0.available }) {
-          Text("重新打开可刷新").font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
+          Text("重新打开可刷新")
+            .font(.system(size: 11))
+            .foregroundStyle(DesignTokens.Text.secondary.color)
         }
       }
       .padding(.horizontal, 6)
       if items.isEmpty {
-        Text("暂无活动").font(.system(size: 12)).foregroundStyle(.secondary)
+        Text("暂无活动")
+          .font(.system(size: 12))
+          .foregroundStyle(DesignTokens.Text.secondary.color)
           .padding(.horizontal, 6).frame(height: 48)
       } else {
         ScrollViewReader { scroll in
@@ -105,16 +112,20 @@ struct WorkspaceActivityView: View {
                 } label: {
                   HStack(spacing: 9) {
                     SidebarAgentMark(agent: item.agent)
-                    VStack(alignment: .leading, spacing: 4) {
-                      Text(item.title).font(.system(size: 13, weight: .medium))
+                    VStack(alignment: .leading, spacing: 3.5) {
+                      Text(item.title)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(DesignTokens.Text.primary.color)
                       HStack(spacing: 6) {
-                        Text(item.project).foregroundStyle(Theme.neutral.color).truncationMode(
-                          .middle)
+                        Text(item.project)
+                          .foregroundStyle(DesignTokens.Text.secondary.color)
+                          .truncationMode(.middle)
                         Text(item.label)
                           .foregroundStyle(
                             item.available
-                              ? (item.error ? Theme.error : item.kind.tint).color
-                              : Theme.muted.color
+                              ? (item.error
+                                ? DesignTokens.Semantic.error : item.kind.tint).color
+                              : DesignTokens.Text.tertiary.color
                           )
                           .layoutPriority(1)
                       }
@@ -123,22 +134,33 @@ struct WorkspaceActivityView: View {
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     if item.available && current == item.id {
-                      Image(systemName: "checkmark").foregroundStyle(.secondary)
+                      Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(DesignTokens.Text.accent.color)
                     }
                   }
-                  .padding(.horizontal, 8)
+                  .padding(.leading, 10)
+                  .padding(.trailing, 8)
                   .frame(height: 48)
                   .contentShape(Rectangle())
                   .background {
                     if cursor == item.id {
-                      SidebarAppearance.row.fill(Theme.rowSelection.color.opacity(0.55))
+                      rowShape
+                        .fill(DesignTokens.Fill.rowSelected.color)
+                        .overlay(
+                          rowShape.strokeBorder(
+                            DesignTokens.Stroke.selectedRim.color, lineWidth: 0.5)
+                        )
                         .overlay(alignment: .leading) {
-                          Capsule().fill(Theme.link.color).frame(width: 2.5, height: 24)
+                          Capsule()
+                            .fill(DesignTokens.Semantic.accent.color)
+                            .frame(width: 2.5, height: 22)
+                            .padding(.leading, 1.5)
                         }
                     }
                   }
                 }
-                .buttonStyle(SidebarRowStyle(radius: 8))
+                .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row, pressScale: 0.992))
                 .disabled(!item.available)
                 .accessibilityLabel(item.title)
                 .accessibilityValue(
@@ -161,7 +183,7 @@ struct WorkspaceActivityView: View {
     }
     .padding(10)
     .frame(width: 336)
-    .background(Theme.popover.color)
+    .background(DesignTokens.Surface.elevated.color)
   }
 }
 
@@ -216,7 +238,10 @@ final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate, WorkspacePane
 
   func handle(_ event: NSEvent) -> Bool { hosting.handle(event) }
   func close() { popover.close() }
-  func popoverDidShow(_ notification: Notification) { hosting.window?.makeFirstResponder(hosting) }
+  func popoverDidShow(_ notification: Notification) {
+    hosting.window?.makeFirstResponder(hosting)
+    MotionTokens.animatePopoverEntry(hosting, edge: .minY)
+  }
   func popoverDidClose(_ notification: Notification) { onDismiss() }
 }
 

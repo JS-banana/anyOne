@@ -157,61 +157,82 @@ struct WorkspaceQuotaView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       HStack {
-        Text("订阅额度").font(.system(size: 15, weight: .semibold))
+        Text("订阅额度")
+          .font(.system(size: 14.5, weight: .semibold))
+          .foregroundStyle(DesignTokens.Text.primary.color)
         Spacer()
         Text(content.display.value.rawValue + "比例")
-          .font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
+          .font(.system(size: 11))
+          .foregroundStyle(DesignTokens.Text.secondary.color)
       }
       .accessibilityAddTraits(.isHeader)
-      Divider()
+      rule
       ViewThatFits(in: .vertical) {
         groups.fixedSize(horizontal: false, vertical: true)
         ScrollView { groups }
       }
       .frame(maxHeight: 438)
-      Divider()
+      rule
       Text("按本地配置与额度池分组。pi 暂无订阅额度数据。")
         .font(.system(size: 11))
-        .foregroundStyle(Theme.neutral.color)
+        .foregroundStyle(DesignTokens.Text.tertiary.color)
     }
     .padding(18)
     .frame(width: Self.width)
-    .background(Theme.popover.color)
+    .background(DesignTokens.Surface.elevated.color)
+  }
+
+  private var rule: some View {
+    Rectangle()
+      .fill(DesignTokens.Stroke.subtle.color)
+      .frame(height: 0.5)
+      .accessibilityHidden(true)
   }
 
   private var groups: some View {
-    VStack(alignment: .leading, spacing: 15) {
+    let chipShape = RoundedRectangle(cornerRadius: DesignTokens.Radius.chip, style: .continuous)
+    return VStack(alignment: .leading, spacing: 15) {
       if let agent = content.unmappedAgent {
         Text("未确认当前 \(AgentAppearance.name(agent)) 会话的额度配置。以下列出各配置的记录。")
-          .font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
+          .font(.system(size: 11))
+          .foregroundStyle(DesignTokens.Text.secondary.color)
       }
       ForEach(content.accounts) { account in
-        if account.id != content.accounts.first?.id { Divider() }
+        if account.id != content.accounts.first?.id { rule }
         VStack(alignment: .leading, spacing: 10) {
           HStack(spacing: 6) {
             AgentIcon(agent: account.agent, size: 17).accessibilityHidden(true)
-            Text(account.name).font(.system(size: 13, weight: .semibold))
+            Text(account.name)
+              .font(.system(size: 13, weight: .semibold))
+              .foregroundStyle(DesignTokens.Text.primary.color)
             if account.current {
-              Text("当前").font(.system(size: 10, weight: .medium))
-                .foregroundStyle(Theme.highlight.color)
-                .padding(.horizontal, 6).padding(.vertical, 3)
-                .background(Theme.highlight.color.opacity(0.10), in: SidebarAppearance.row)
+              Text("当前")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(DesignTokens.Semantic.running.color)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(DesignTokens.Semantic.running.color.opacity(0.11), in: chipShape)
+                .overlay(
+                  chipShape.strokeBorder(
+                    DesignTokens.Semantic.running.color.opacity(0.24), lineWidth: 0.5))
             }
             Spacer()
             let source = account.agent == "codex" ? "会话记录" : "状态栏"
             Text(
               account.sharedObservation.map { source + " · " + Self.stamp($0) + " 更新" } ?? source
             )
-            .font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.neutral.color)
+            .font(.system(size: 11).monospacedDigit())
+            .foregroundStyle(DesignTokens.Text.tertiary.color)
           }
           .accessibilityElement(children: .combine)
           if account.primary.isEmpty && account.partner.isEmpty {
-            Text("未提供额度。\(account.hint)").font(.system(size: 11))
-              .foregroundStyle(Theme.neutral.color)
+            Text("未提供额度。\(account.hint)")
+              .font(.system(size: 11))
+              .foregroundStyle(DesignTokens.Text.secondary.color)
           } else {
             if account.current && account.currentPartner == nil {
-              Text("当前模型的额度池尚未确认").font(.system(size: 11))
-                .foregroundStyle(Theme.neutral.color)
+              Text("当前模型的额度池尚未确认")
+                .font(.system(size: 11))
+                .foregroundStyle(DesignTokens.Text.secondary.color)
             }
             pool(account, partner: false)
             pool(account, partner: true)
@@ -229,11 +250,13 @@ struct WorkspaceQuotaView: View {
       if let name = partner ? "第三方模型" : account.primaryGroup {
         HStack(spacing: 7) {
           Text(name)
-          if account.agent == "agy" && active { Text("当前池").foregroundStyle(Theme.highlight.color) }
-          Rectangle().fill(.primary.opacity(0.1)).frame(height: 1)
+          if account.agent == "agy" && active {
+            Text("当前池").foregroundStyle(DesignTokens.Semantic.running.color)
+          }
+          Rectangle().fill(DesignTokens.Stroke.subtle.color).frame(height: 0.5)
         }
         .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(Theme.neutral.color)
+        .foregroundStyle(DesignTokens.Text.secondary.color)
         .accessibilityAddTraits(.isHeader)
       }
       ForEach(WorkspaceTitleBarContent.QuotaWindow.allCases, id: \.self) { window in
@@ -246,19 +269,24 @@ struct WorkspaceQuotaView: View {
   private func row(
     _ window: WorkspaceTitleBarContent.QuotaWindow, limit: Quota?, showDate: Bool
   ) -> some View {
+    let normalColor =
+      window == .fiveHours
+      ? DesignTokens.Semantic.running.color : DesignTokens.Semantic.success.color
     let color: Color =
       switch limit?.severity {
-      case .amber: Theme.amber.color
-      case .red: Theme.error.color
-      default: limit?.percent == nil ? Theme.neutral.color : Theme.highlight.color
+      case .amber: DesignTokens.Semantic.waiting.color
+      case .red: DesignTokens.Semantic.error.color
+      default: limit?.percent == nil ? DesignTokens.Text.tertiary.color : normalColor
       }
     let reset = limit?.resetsAt.map { Self.stamp($0) + " 重置" } ?? "未提供重置时间"
     let updated = limit.map { Self.stamp($0.observedAt) + " 更新" }
     let reading = limit?.accessibilityLabel ?? "\(window.spoken)未提供"
     return HStack(spacing: 8) {
-      Text(window.spoken).frame(width: 44, alignment: .leading)
+      Text(window.spoken)
+        .foregroundStyle(DesignTokens.Text.secondary.color)
+        .frame(width: 44, alignment: .leading)
       if let percent = limit?.displayPercent {
-        Capsule().fill(.primary.opacity(0.13)).frame(height: 5)
+        Capsule().fill(DesignTokens.Fill.chip.color).frame(height: 4)
           .overlay(alignment: .leading) {
             GeometryReader { geometry in
               Capsule().fill(color).frame(width: geometry.size.width * CGFloat(percent / 100))
@@ -269,16 +297,19 @@ struct WorkspaceQuotaView: View {
       }
       Text(limit?.displayText ?? "未提供")
         .font(.system(size: 13, weight: .semibold).monospacedDigit())
-        .foregroundStyle(color).frame(width: 52, alignment: .trailing)
+        .foregroundStyle(
+          limit?.severity == .normal ? DesignTokens.Text.primary.color : color
+        )
+        .frame(width: 52, alignment: .trailing)
       VStack(alignment: .trailing, spacing: 2) {
         if limit?.percent != nil { Text(reset) }
         if showDate, let updated { Text(updated) }
       }
       .font(.system(size: 11).monospacedDigit())
+      .foregroundStyle(DesignTokens.Text.tertiary.color)
       .frame(width: 122, alignment: .trailing)
     }
     .font(.system(size: 12, weight: .medium))
-    .foregroundStyle(Theme.neutral.color)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(
       [reading, limit?.percent == nil ? nil : reset, updated].compactMap { $0 }.joined(
@@ -326,6 +357,10 @@ final class WorkspaceQuotaPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   }
 
   func close() { popover.close() }
+
+  func popoverDidShow(_ notification: Notification) {
+    MotionTokens.animatePopoverEntry(hosting, edge: .minY)
+  }
 
   func popoverDidClose(_ notification: Notification) { onDismiss() }
 }
