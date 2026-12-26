@@ -124,9 +124,11 @@ fn spawn_expiry_drops_only_unsent_frames_and_requires_disconnect_after_a_prefix(
         .encode()
         .unwrap()
     };
-    socket.spawn(13, frame(13));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    socket.spawn(13, frame(13), deadline);
     assert!(socket.stage().unwrap());
-    socket.spawn(14, frame(14));
+    socket.spawn(14, frame(14), deadline);
+    socket.spawn(12, frame(12), Instant::now());
     let keep = Request::List { request_id: 15 };
     socket.control(keep.encode().unwrap());
     assert!(socket.cancel_spawn(13));
@@ -134,11 +136,14 @@ fn spawn_expiry_drops_only_unsent_frames_and_requires_disconnect_after_a_prefix(
     socket.send_round(&queue, true).unwrap();
     assert_eq!(recv_request(&mut peer), keep);
 
-    socket.spawn(16, frame(16));
+    socket.spawn(16, frame(16), Instant::now());
     assert!(socket.stage().unwrap());
     socket.stream.write_all(&socket.sending[..3]).unwrap();
     socket.sent = 3;
+    assert_eq!(socket.flush().unwrap_err().kind(), io::ErrorKind::TimedOut);
     assert!(!socket.cancel_spawn(16));
+    socket.close(uuid(b'2'), 17);
+    socket.finish_closes(&queue);
     drop(socket);
     let mut bytes = Vec::new();
     peer.read_to_end(&mut bytes).unwrap();

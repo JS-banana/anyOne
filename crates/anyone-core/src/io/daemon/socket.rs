@@ -21,7 +21,7 @@ pub(in crate::io) const FIRST_INPUT_REQUEST: u32 = 1 << 31;
 pub(in crate::io) struct Socket {
     stream: UnixStream,
     receive: Receive,
-    control: VecDeque<(Option<u32>, Vec<u8>)>,
+    control: VecDeque<(Option<SpawnFrame>, Vec<u8>)>,
     closes: VecDeque<Vec<u8>>,
     input: HashMap<Uuid, Input>,
     outstanding: HashMap<Uuid, VecDeque<SentInput>>,
@@ -36,9 +36,15 @@ pub(in crate::io) struct Socket {
 #[derive(PartialEq, Eq)]
 enum FrameKind {
     Control,
-    Spawn(u32),
+    Spawn(SpawnFrame),
     Close,
     Input(Uuid, SentInput),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SpawnFrame {
+    request: u32,
+    deadline: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,20 +108,22 @@ impl Socket {
         self.control.push_back((None, frame));
     }
 
-    pub fn spawn(&mut self, request: u32, frame: Vec<u8>) {
-        self.control.push_back((Some(request), frame));
+    pub fn spawn(&mut self, request: u32, frame: Vec<u8>, deadline: Instant) {
+        self.control
+            .push_back((Some(SpawnFrame { request, deadline }), frame));
     }
 
     /// A prefix on the wire cannot be withdrawn without closing this socket.
     /// A complete frame may already have started a child; List will decide.
     pub fn cancel_spawn(&mut self, request: u32) -> bool {
-        if self.sending_kind == FrameKind::Spawn(request) {
+        if matches!(self.sending_kind, FrameKind::Spawn(frame) if frame.request == request) {
             if self.sent != 0 {
                 return false;
             }
             self.clear_sending();
         }
-        self.control.retain(|(id, _)| *id != Some(request));
+        self.control
+            .retain(|(spawn, _)| spawn.is_none_or(|frame| frame.request != request));
         true
     }
 
@@ -130,6 +138,12 @@ impl Socket {
     /// Don't wait for the daemon to reap the children.
     pub fn finish_closes(&mut self, queue: &Queue) {
         if !self.pending_close() {
+            return;
+        }
+        // Finishing a partial Spawn could launch a process after cancellation
+        // or expiry. Drop the connection instead. Persisted workspace close
+        // intents will be reissued at the next inventory.
+        if self.sent != 0 && matches!(self.sending_kind, FrameKind::Spawn(_)) {
             return;
         }
         self.control.clear();
@@ -298,6 +312,16 @@ impl Socket {
         while budget > 0 {
             if self.sending.is_empty() && !self.stage()? {
                 break;
+            }
+            // A descheduled worker can cross the deadline within one round.
+            if let FrameKind::Spawn(frame) = self.sending_kind
+                && Instant::now() >= frame.deadline
+            {
+                if self.sent != 0 {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                self.clear_sending();
+                continue;
             }
             let end = self.sending.len().min(self.sent + budget);
             let result = self.stream.write(&self.sending[self.sent..end]);

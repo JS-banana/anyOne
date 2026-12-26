@@ -392,10 +392,11 @@ impl<'a> Driver<'a> {
         match self.prepare_spawn(spec, resolved) {
             Ok((id, uuid, screen, frame)) => {
                 self.incompatible = false;
+                let deadline = Instant::now() + SPAWN_TIMEOUT;
                 self.spawning.insert(
                     id,
                     PendingSpawn {
-                        deadline: Instant::now() + SPAWN_TIMEOUT,
+                        deadline,
                         uuid,
                         screen,
                         size,
@@ -406,7 +407,7 @@ impl<'a> Driver<'a> {
                 self.socket
                     .as_mut()
                     .expect("spawn prepared a socket")
-                    .spawn(id, frame);
+                    .spawn(id, frame, deadline);
             }
             Err(error) => {
                 if error == Error::DaemonIncompatible {
@@ -836,7 +837,7 @@ impl<'a> Driver<'a> {
             } => {
                 if let Some(pending) = self.spawning.remove(&request_id) {
                     let id = u64::from(request_id);
-                    if uuid == pending.uuid && pid > 1 {
+                    if uuid == pending.uuid && pid > 1 && Instant::now() < pending.deadline {
                         let mut session = Session::new(Some(uuid), pending.screen, pending.size);
                         session.option_as_alt = pending.option_as_alt;
                         self.register(id, session);
@@ -1229,7 +1230,6 @@ impl<'a> Driver<'a> {
             for cmd in commands.drain(..) {
                 self.command(cmd, callback);
             }
-            self.expire_spawns(callback);
             if let Some(socket) = &mut self.socket
                 && let Err(error) = socket.send_round(&self.shared.queue, write)
             {
