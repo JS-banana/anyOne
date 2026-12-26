@@ -1,0 +1,99 @@
+import AppKit
+import QuartzCore
+import SwiftUI
+
+enum MotionRole {
+  case hover, press, selection, disclosure, panel, confirmation
+}
+
+/// Shared motion timing, curves, frame-rate ceilings, and Reduce Motion degradation.
+/// Zero timers, zero SwiftUI clocks; ambient layers stop completely when idle or paused.
+enum MotionTokens {
+  static let ambientFrameRate = CAFrameRateRange(minimum: 12, maximum: 30, preferred: 24)
+  static let interactiveFrameRate = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 60)
+
+  static let filamentPeriod: CFTimeInterval = 3.6
+  static let guideDuration: CFTimeInterval = 1.05
+  static let statusPulsePeriod: CFTimeInterval = 2.2
+  static let panelExitDuration: CFTimeInterval = 0.13
+  static let popoverEntryDuration: CFTimeInterval = 0.14
+  static let poseCrossfadeDuration: CFTimeInterval = 0.16
+  static let confirmationDwell: Duration = .milliseconds(1350)
+
+  static func duration(_ role: MotionRole) -> CFTimeInterval {
+    switch role {
+    case .hover: 0.11
+    case .press: 0.08
+    case .selection: 0.17
+    case .disclosure: 0.21
+    case .panel: 0.21
+    case .confirmation: 0.16
+    }
+  }
+
+  static func timingFunction(_ role: MotionRole) -> CAMediaTimingFunction {
+    switch role {
+    case .hover: CAMediaTimingFunction(controlPoints: 0.20, 0.80, 0.30, 1.0)
+    case .press: CAMediaTimingFunction(controlPoints: 0.25, 0.90, 0.35, 1.0)
+    case .selection: CAMediaTimingFunction(controlPoints: 0.22, 0.78, 0.28, 1.0)
+    case .disclosure, .panel: CAMediaTimingFunction(controlPoints: 0.22, 0.74, 0.27, 1.0)
+    case .confirmation: CAMediaTimingFunction(controlPoints: 0.18, 0.85, 0.30, 1.0)
+    }
+  }
+
+  static var filamentCurve: CAMediaTimingFunction {
+    CAMediaTimingFunction(controlPoints: 0.35, 0.0, 0.25, 1.0)
+  }
+  static var guideCurve: CAMediaTimingFunction {
+    CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+  }
+
+  static func animation(_ role: MotionRole, reduceMotion: Bool) -> Animation? {
+    if reduceMotion {
+      switch role {
+      case .selection, .confirmation: return .easeOut(duration: 0.10)
+      case .hover, .press, .disclosure, .panel: return nil
+      }
+    }
+    switch role {
+    case .hover: return .easeOut(duration: 0.11)
+    case .press: return .easeOut(duration: 0.08)
+    case .selection: return .snappy(duration: 0.17, extraBounce: 0)
+    case .disclosure: return .snappy(duration: 0.21, extraBounce: 0)
+    case .panel: return .timingCurve(0.22, 0.74, 0.27, 1.0, duration: 0.21)
+    case .confirmation: return .easeOut(duration: 0.16)
+    }
+  }
+
+  @MainActor static var reduceMotion: Bool {
+    NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+  }
+
+  /// Subtle GPU-only entry polish for fast keyboard popovers (`popover.animates = false`).
+  /// Preserves synchronous dismissal and deterministic keyboard routing.
+  @MainActor static func animatePopoverEntry(_ view: NSView, edge: NSRectEdge) {
+    guard !reduceMotion, view.window?.isVisible == true else { return }
+    view.wantsLayer = true
+    guard let layer = view.layer else { return }
+    let fade = CABasicAnimation(keyPath: "opacity")
+    fade.fromValue = 0.0
+    fade.toValue = 1.0
+    let shift: (keyPath: String, delta: CGFloat) =
+      switch edge {
+      case .maxX: ("transform.translation.x", -4)
+      case .minX: ("transform.translation.x", 4)
+      case .minY: ("transform.translation.y", 4)
+      case .maxY: ("transform.translation.y", -4)
+      @unknown default: ("transform.translation.y", 3)
+      }
+    let move = CABasicAnimation(keyPath: shift.keyPath)
+    move.fromValue = shift.delta
+    move.toValue = 0
+    let group = CAAnimationGroup()
+    group.animations = [fade, move]
+    group.duration = popoverEntryDuration
+    group.timingFunction = timingFunction(.panel)
+    group.preferredFrameRateRange = interactiveFrameRate
+    layer.add(group, forKey: "anyone.popover.entry")
+  }
+}

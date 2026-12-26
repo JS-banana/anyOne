@@ -42,11 +42,14 @@ enum AgentAppearance {
     }
   }
 
-  // Balance the solid cloud and pi against the more open ribbon and spokes.
-  // Compact inline glyphs don't need the surrounding tile's breathing room.
+  // Balance solid glyphs (Codex cloud, Pi) against open strokes while ensuring
+  // parent session marks (24pt tiled) clearly outweigh subcall marks (16pt untiled).
   static func glyphSize(_ kind: String, in box: CGFloat) -> CGFloat {
     let solid = kind == "codex" || kind == "pi"
-    return (box * (box < 22 ? (solid ? 0.86 : 0.94) : (solid ? 0.62 : 0.68))).rounded()
+    if box >= 22 {
+      return (box * (solid ? 0.625 : 0.67)).rounded()
+    }
+    return (box * (solid ? 0.75 : 0.82)).rounded()
   }
 
   static func asset(_ kind: String) -> String {
@@ -90,16 +93,12 @@ struct AgentIcon: View {
     let increased = Theme.contrast(contrast) == .increased
     return ZStack {
       if size >= 22 {
-        let tile = RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-        tile.fill(Theme.iconTile.color)
+        let tile = RoundedRectangle(cornerRadius: (size * 0.25).rounded(), style: .continuous)
+        tile.fill(DesignTokens.Surface.iconTile.color)
           .overlay {
-            tile.fill(
-              LinearGradient(
-                colors: [ink.opacity(0.075), .clear], startPoint: .topLeading,
-                endPoint: .bottomTrailing))
-          }
-          .overlay {
-            tile.strokeBorder(ink.opacity(increased ? 0.7 : 0.19), lineWidth: increased ? 1 : 0.75)
+            if increased {
+              tile.strokeBorder(DesignTokens.Stroke.control.color, lineWidth: 0.75)
+            }
           }
       }
       Image(AgentAppearance.asset(agent), bundle: .module)
@@ -112,5 +111,33 @@ struct AgentIcon: View {
     .frame(width: size, height: size)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(AgentAppearance.name(agent))
+  }
+}
+
+/// Crisp vector git-branch mark matching One's refined 1.35pt node-and-arc geometry.
+struct GitBranchIcon: View {
+  var size: CGFloat = 11
+
+  var body: some View {
+    Image("GitBranchMark", bundle: .module)
+      .renderingMode(.template)
+      .resizable()
+      .scaledToFit()
+      .frame(width: size, height: size)
+      .accessibilityHidden(true)
+  }
+}
+
+/// Open `>_` terminal mark matching the optical stroke weight of `plus` and `ellipsis`.
+struct ShellActionIcon: View {
+  var size: CGFloat = 11.5
+
+  var body: some View {
+    Image("AgentShell", bundle: .module)
+      .renderingMode(.template)
+      .resizable()
+      .scaledToFit()
+      .frame(width: size, height: size)
+      .accessibilityHidden(true)
   }
 }

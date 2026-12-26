@@ -5,11 +5,15 @@ import Testing
 
 @MainActor
 struct AgentAppearanceTests {
-  @Test func sidebarBalancesSolidMarksWithinTheirHierarchy() {
+  @Test func sidebarBalancesSolidMarksAndKeepsParentsLargerThanSubcalls() {
     for kind in AgentAppearance.kinds {
       let solid = kind == "codex" || kind == "pi"
-      #expect(AgentAppearance.glyphSize(kind, in: 26) == (solid ? 16 : 18))
-      #expect(AgentAppearance.glyphSize(kind, in: 18) == (solid ? 15 : 17))
+      let parent = AgentAppearance.glyphSize(kind, in: DesignTokens.SidebarGeometry.iconSize)
+      let child = AgentAppearance.glyphSize(
+        kind, in: DesignTokens.SidebarGeometry.subcallIconSize)
+      #expect(parent == (solid ? 15 : 16))
+      #expect(child == (solid ? 12 : 13))
+      #expect(parent > child)
     }
   }
 
@@ -26,5 +30,7 @@ struct AgentAppearanceTests {
     }
     let brand = try #require(Bundle.module.image(forResource: "AnyOneMark"))
     #expect(brand.isValid && brand.size == NSSize(width: 64, height: 64))
+    let branch = try #require(Bundle.module.image(forResource: "GitBranchMark"))
+    #expect(branch.isValid)
   }
 }

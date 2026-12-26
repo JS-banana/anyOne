@@ -33,8 +33,8 @@ final class SidebarCollapseController {
 
     self.target = target
     NSAnimationContext.runAnimationGroup { context in
-      context.duration = 0.23
-      context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.74, 0.27, 1)
+      context.duration = MotionTokens.duration(.panel)
+      context.timingFunction = MotionTokens.timingFunction(.panel)
       item.animator().isCollapsed = target
     } completionHandler: { [weak self] in
       MainActor.assumeIsolated {
