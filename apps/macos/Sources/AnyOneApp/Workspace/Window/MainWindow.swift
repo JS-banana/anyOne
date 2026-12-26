@@ -758,6 +758,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let previous = snapshotValue
     let preferredProject = selectedSession?.projectID
     snapshotValue = snapshot
+    terminalPane.retainReplayDismissals(in: snapshot.sessions)
     if returnSession == nil { activityOrigin = nil }
     if workspace != nil { checkDirectoryAliases(in: snapshot) }
     updateSystemMetrics(snapshot.system)

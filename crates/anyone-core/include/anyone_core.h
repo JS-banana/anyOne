@@ -237,6 +237,21 @@ typedef enum AnyoneLifecycle AnyoneLifecycle;
 typedef uint32_t AnyoneLifecycle;
 #endif // __STDC_VERSION__ >= 202311L
 
+enum AnyoneReplay
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneNoReplay = 0,
+  AnyoneReplayComplete = 1,
+  AnyoneReplayTruncated = 2,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneReplay AnyoneReplay;
+#else
+typedef uint32_t AnyoneReplay;
+#endif // __STDC_VERSION__ >= 202311L
+
 enum AnyoneSubcallStdin
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
@@ -592,6 +607,10 @@ typedef struct {
    * Zero when not attached to the core runtime.
    */
   uint64_t core_id;
+  /**
+   * Result of the completed replay, scoped to core_id. Never persisted.
+   */
+  AnyoneReplay replay;
   AnyoneExitKind exit_kind;
   int32_t exit_value;
   AnyoneText last_error;

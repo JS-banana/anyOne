@@ -254,6 +254,7 @@ enum WorkspacePresentation {
     var closeAction: CloseAction?
     var canRecover = false
     var recoveryConfirmation = false
+    var replayCoreID: UInt64?
   }
 
   static func banner(
@@ -289,6 +290,15 @@ enum WorkspacePresentation {
     }
     if let failure { return Banner(text: failure.message) }
     if let notice { return Banner(text: notice.rawValue) }
+    if isLive(session), let id = session.coreID {
+      switch session.replay {
+      case AnyoneReplayTruncated.rawValue:
+        return Banner(text: "已接回原进程，仅保留最近输出", replayCoreID: id)
+      case AnyoneReplayComplete.rawValue:
+        return Banner(text: "已接回原进程", replayCoreID: id)
+      default: break
+      }
+    }
     return nil
   }
 

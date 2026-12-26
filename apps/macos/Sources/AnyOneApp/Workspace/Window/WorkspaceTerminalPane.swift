@@ -17,6 +17,8 @@ final class WorkspaceTerminalPane: ThemePane {
   private let message = NSTextField(wrappingLabelWithString: "")
   private let close = NSButton(title: "", target: nil, action: nil)
   private let recover = NSButton(title: "恢复", target: nil, action: nil)
+  private let dismiss = NSButton(title: "知道了", target: nil, action: nil)
+  private var dismissedReplays: [UInt64: String] = [:]
   private let banner = NSStackView()
   private var currentNotice: WorkspacePresentation.Banner?
 
@@ -35,13 +37,17 @@ final class WorkspaceTerminalPane: ThemePane {
     close.controlSize = .small
     recover.bezelStyle = .rounded
     recover.controlSize = .small
+    dismiss.controlSize = .small
+    dismiss.bezelStyle = .rounded
+    dismiss.target = self
+    dismiss.action = #selector(dismissReplay)
     banner.orientation = .horizontal
     banner.spacing = 8
     banner.alignment = .centerY
     banner.edgeInsets = NSEdgeInsets(top: 4, left: 12, bottom: 4, right: 12)
     banner.wantsLayer = true
     refreshBanner()
-    for view in [icon, message, close, recover] { banner.addArrangedSubview(view) }
+    for view in [icon, message, close, recover, dismiss] { banner.addArrangedSubview(view) }
     banner.isHidden = true
 
     stack.addArrangedSubview(banner)
@@ -161,7 +167,20 @@ final class WorkspaceTerminalPane: ThemePane {
     recover.action = action
   }
 
-  func show(_ notice: WorkspacePresentation.Banner?) {
+  @objc private func dismissReplay() {
+    guard let notice = currentNotice, let id = notice.replayCoreID else { return }
+    dismissedReplays[id] = notice.text
+    show(nil)
+  }
+
+  func retainReplayDismissals(in sessions: [WorkspaceSnapshot.Session]) {
+    guard !dismissedReplays.isEmpty else { return }
+    dismissedReplays = dismissedReplays.filter { id, _ in sessions.contains { $0.coreID == id } }
+  }
+
+  func show(_ bannerNotice: WorkspacePresentation.Banner?) {
+    var notice = bannerNotice
+    if let id = notice?.replayCoreID, dismissedReplays[id] == notice?.text { notice = nil }
     guard currentNotice != notice else { return }
     currentNotice = notice
     message.stringValue = notice?.text ?? ""
@@ -176,6 +195,7 @@ final class WorkspaceTerminalPane: ThemePane {
       }
     }
     recover.isHidden = notice?.canRecover != true
+    dismiss.isHidden = notice?.replayCoreID == nil
     recover.title = notice?.recoveryConfirmation == true ? "仍然恢复" : "恢复"
     banner.isHidden = notice == nil
   }

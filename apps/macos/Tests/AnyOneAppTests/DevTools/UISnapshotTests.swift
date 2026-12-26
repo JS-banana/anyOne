@@ -29,6 +29,7 @@ struct UISnapshotTests {
     for name in [
       "workspace.png", "workspace-empty.png", "workspace-empty-compact.png",
       "workspace-recovery.png", "workspace-ended.png", "workspace-ended-narrow.png",
+      "workspace-replay.png",
       "workspace-ended-output.png", "workspace-ended-output-narrow.png",
       "workspace-project-empty.png", "workspace-subcalls-expanded.png", "workspace-subcall-log.png",
       "workspace-subcall-log-stopped.png", "workspace-mixed.png", "workspace-companion.png",

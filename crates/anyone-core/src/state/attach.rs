@@ -204,6 +204,7 @@ impl State {
         s.core_id = Some(id);
         s.uuid_released = false;
         s.replaying = true;
+        s.replay_truncated = None;
         self.push.pending = true;
         if s.visible {
             let _ = self.runtime.visible(id, true);

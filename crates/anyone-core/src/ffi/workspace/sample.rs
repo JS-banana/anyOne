@@ -124,6 +124,7 @@ fn session(row: u8, variant: usize) -> SessionSnapshot {
         shell_status,
         unread: bit([true, false, false]),
         core_id: [Some(33), Some(u64::MAX), None][row as usize],
+        replay_truncated: [Some(false), Some(true), None][row as usize],
         pid: None,
         pid_started_at: None,
         finished_run: [Some(34), Some(i64::MAX), None][row as usize],

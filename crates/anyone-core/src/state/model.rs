@@ -38,6 +38,8 @@ pub(super) struct Session {
     pub row: store::Session,
     pub core_id: Option<u64>,
     pub replaying: bool,
+    /// Present only after a completed replay of this attachment.
+    pub replay_truncated: Option<bool>,
     pub remote: Option<Size>,
     pub uuid_released: bool,
     pub close_ticket: Option<u64>,
@@ -68,6 +70,7 @@ impl Session {
             row,
             core_id: None,
             replaying: false,
+            replay_truncated: None,
             remote: None,
             uuid_released: false,
             close_ticket: None,
@@ -574,7 +577,12 @@ impl State {
             return Ok(());
         };
         if summary.replay_baseline || summary.io_error || summary.exit.is_some() {
-            self.sessions[index].replaying = false;
+            let s = &mut self.sessions[index];
+            s.replaying = false;
+            if summary.replay_baseline {
+                s.replay_truncated = Some(summary.replay_truncated);
+                self.push.pending = true;
+            }
         }
         self.observe_shell(index, summary);
         if summary.io_error {

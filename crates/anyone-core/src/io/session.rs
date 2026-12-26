@@ -39,6 +39,7 @@ pub(super) struct Replay {
 
 pub(super) struct Catchup {
     pub end: u64,
+    pub truncated: bool,
     pub size: Size,
     pub inputs: Vec<DeferredInput>,
 }
@@ -202,7 +203,7 @@ impl Session {
         self.effects(effects, Instant::now(), false);
     }
 
-    pub(super) fn publish_replay_end(&mut self, id: u64, callback: &Callback) {
+    pub(super) fn publish_replay_end(&mut self, id: u64, truncated: bool, callback: &Callback) {
         {
             let mut terminal = self.screen.lock().unwrap();
             self.summary.title = terminal.title().unwrap_or_default();
@@ -215,8 +216,10 @@ impl Session {
         self.published_mouse_mode = self.effective_mouse_mode();
         callback(id, Event::MouseMode(self.published_mouse_mode));
         self.summary.replay_baseline = true;
+        self.summary.replay_truncated = truncated;
         self.publish_summary(id, callback);
         self.summary.replay_baseline = false;
+        self.summary.replay_truncated = false;
     }
 
     pub(super) fn take_submit_hint(&mut self, now: Instant) -> bool {

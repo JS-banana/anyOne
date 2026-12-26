@@ -523,6 +523,7 @@ impl<'a> Driver<'a> {
             session.stream_offset = start;
             session.catchup = Some(Catchup {
                 end,
+                truncated,
                 size,
                 inputs: Vec::new(),
             });
@@ -669,7 +670,7 @@ impl<'a> Driver<'a> {
         let s = self.sessions.get_mut(&id).expect("replaying session");
         let catchup = s.catchup.take().expect("replay boundary reached");
         s.advance_user_input_boundary();
-        s.publish_replay_end(id, callback);
+        s.publish_replay_end(id, catchup.truncated, callback);
         for input in catchup.inputs {
             match input {
                 DeferredInput::Write(bytes, user) => self.write(id, bytes, user),

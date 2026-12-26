@@ -339,6 +339,20 @@ struct WorkspacePresentationTests {
     #expect(WorkspacePresentation.banner(for: Session.make()) == nil)
   }
 
+  @Test func replayNoticeBelongsToTheCompletedAttachmentAndYieldsToFailures() {
+    var attached = Session.make(coreID: 31)
+    #expect(WorkspacePresentation.banner(for: attached) == nil)
+    attached.replay = AnyoneReplayComplete.rawValue
+    #expect(WorkspacePresentation.banner(for: attached) == .init(text: "已接回原进程", replayCoreID: 31))
+    attached.replay = AnyoneReplayTruncated.rawValue
+    #expect(
+      WorkspacePresentation.banner(for: attached) == .init(text: "已接回原进程，仅保留最近输出", replayCoreID: 31)
+    )
+    #expect(
+      WorkspacePresentation.banner(for: attached, notice: .disconnected)?.text
+        == TerminalNotice.disconnected.rawValue)
+  }
+
   @Test func exitedSessionKeepsExitAndCloseWhenReadbackFails() {
     let exited = Session.make(lifecycle: AnyoneExited.rawValue, exitCode: 7)
     let error = WorkspaceError(status: AnyoneWorkspaceNotFound.rawValue)

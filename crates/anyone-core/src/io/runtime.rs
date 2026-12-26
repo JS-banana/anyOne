@@ -118,6 +118,7 @@ pub struct Summary {
     pub status: Option<ProgramStatus>,
     pub has_user_input: bool,
     pub replay_baseline: bool,
+    pub(crate) replay_truncated: bool,
     pub(crate) replay_saw_idle: bool,
     pub(crate) status_changes: Vec<StatusChange>,
     pub(crate) seen_program_status: bool,

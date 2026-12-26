@@ -98,6 +98,12 @@ struct UISnapshot: Sendable {
       expandedSubcalls: [mixedSession],
       preview: SnapshotTerminal(image: terminal))
 
+    let replayWindow = MainWindow(size: size)
+    let replay = Self.example(at: now, replay: AnyoneReplayTruncated.rawValue)
+    replayWindow.showSnapshot(
+      replay, selected: replay.focused, collapsed: [3], now: now,
+      preview: SnapshotTerminal(image: terminal))
+    guard let replayPNG = replayWindow.snapshotPNG() else { throw Failure.window }
     let recovery = MainWindow(size: size)
     recovery.showSnapshot(
       populated, selected: populated.sessions.first { $0.recoveryConfirmation }?.id,
@@ -295,6 +301,7 @@ struct UISnapshot: Sendable {
         try compactPNG.write(to: output(withSuffix: "empty-compact"), options: .atomic)
         try projectPNG.write(to: output(withSuffix: "project-empty"), options: .atomic)
         try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
+        try replayPNG.write(to: output(withSuffix: "replay"), options: .atomic)
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
         try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
         try stoppedDrawerPNG.write(to: output(withSuffix: "subcall-log-stopped"), options: .atomic)
@@ -787,6 +794,7 @@ struct UISnapshot: Sendable {
     at now: Date, mixed: Bool = false, telemetry: Bool = false, expired: Bool = false,
     longNames: Bool = false, extraRunning: Int = 0, shellAgent: Bool = false,
     repeatedTitles: Bool = false, extraAgents: Int = 0, pending: Bool = true,
+    replay: UInt32 = AnyoneNoReplay.rawValue,
     git: WorkspaceGitSummary = .init(
       state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
   ) -> WorkspaceSnapshot {
@@ -811,7 +819,7 @@ struct UISnapshot: Sendable {
         agentKind: agent, profileID: agent == "claude" ? 1 : nil, model: model, effort: effort,
         optionAsAlt: AnyoneAltBoth.rawValue, title: title, lifecycle: lifecycle, unread: unread,
         coreID: lifecycle == AnyoneDormant.rawValue || exitCode != nil ? nil : nextID,
-        exitCode: exitCode, exitSignal: nil,
+        replay: replay, exitCode: exitCode, exitSignal: nil,
         lastError: recoveryConfirmation ? "无法确认上次启动的进程已经退出" : nil,
         recoveryConfirmation: recoveryConfirmation, visible: false, displaced: false,
         createdAt: now.addingTimeInterval(-3 * 86_400), lastActiveAt: now.addingTimeInterval(-age),

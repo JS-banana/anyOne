@@ -917,6 +917,7 @@ impl State {
         };
         let s = &mut self.sessions[index];
         s.core_id = Some(spawned.id);
+        s.replay_truncated = None;
         s.remote = Some(INITIAL_SIZE);
         self.push.pending = true;
         if s.visible {

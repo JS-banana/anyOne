@@ -632,6 +632,54 @@ fn keys_text_and_paste_each_mark_user_input() {
 }
 
 #[test]
+fn hot_attach_reports_only_actual_ring_loss_and_keeps_the_original_pty() {
+    for lost in [0, 1] {
+        let daemon = Embedded::new();
+        let f = Fixture::new(daemon.home.path());
+        let tail = b"\x1b]777;notify;history;ignored\x07attached";
+        fs::write(f.home.join("tail"), tail).unwrap();
+        let total = anyoned::ring::CAPACITY + lost;
+        script(
+            &f.bin.join("codex"),
+            &format!(
+                r#"
+                /bin/stty raw -echo
+                while [ ! -e "$HOME/go" ]; do /bin/sleep .01; done
+                /bin/dd if=/dev/zero bs={} count=1 2>/dev/null
+                /bin/cat "$HOME/tail"
+                exec /bin/cat > "$HOME/input"
+            "#,
+                total - tail.len()
+            ),
+        );
+        f.warm();
+        let mut client = f.open();
+        let project = client.project(&f.project);
+        let uuid = client.launch(&f.project, project, 2);
+        let (fresh, ..) =
+            client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
+        assert_eq!(session(&fresh, uuid).unwrap().replay_truncated, None);
+        let pid = row(&f.home, uuid).pid.unwrap();
+        drop(client);
+        fs::write(f.home.join("go"), []).unwrap();
+        eventually(|| remote_list(&f.home)[0].tail == total as u64);
+        assert_eq!(remote_list(&f.home)[0].head, lost as u64);
+
+        let mut client = f.open();
+        let (reopened, ..) =
+            client.snapshot(|s| session(s, uuid).is_some_and(|s| s.replay_truncated.is_some()));
+        let attached = session(&reopened, uuid).unwrap();
+        assert_eq!(attached.pid, Some(pid));
+        assert_eq!(attached.replay_truncated, Some(lost != 0));
+        assert!(!attached.unread);
+        let id = select(&mut client, uuid);
+        client.workspace.runtime().write(id, b"after").unwrap();
+        eventually(|| fs::read(f.home.join("input")).is_ok_and(|v| v == b"after"));
+        assert_no_notices(&mut client);
+    }
+}
+
+#[test]
 fn reopening_observes_unselected_completion_and_releases_prevent_sleep() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());

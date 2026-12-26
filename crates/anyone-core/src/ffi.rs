@@ -290,6 +290,13 @@ pub struct AnyoneFinishedRun {
     pub started_us: i64,
 }
 
+#[repr(u32)]
+pub enum AnyoneReplay {
+    AnyoneNoReplay = 0,
+    AnyoneReplayComplete = 1,
+    AnyoneReplayTruncated = 2,
+}
+
 #[repr(C)]
 pub struct AnyoneWorkspaceSession {
     pub uuid: AnyoneUuid,
@@ -306,6 +313,8 @@ pub struct AnyoneWorkspaceSession {
     pub unread: bool,
     /// Zero when not attached to the core runtime.
     pub core_id: u64,
+    /// Result of the completed replay, scoped to core_id. Never persisted.
+    pub replay: AnyoneReplay,
     pub exit_kind: AnyoneExitKind,
     pub exit_value: i32,
     pub last_error: AnyoneText,

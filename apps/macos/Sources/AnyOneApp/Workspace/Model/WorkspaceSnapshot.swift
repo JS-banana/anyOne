@@ -41,6 +41,7 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let lifecycle: UInt32
     let unread: Bool
     let coreID: UInt64?
+    var replay: UInt32 = AnyoneNoReplay.rawValue
     let exitCode: Int32?
     let exitSignal: Int32?
     let lastError: String?
@@ -204,6 +205,7 @@ extension WorkspaceSnapshot {
         model: copy($0.model), effort: copy($0.effort), optionAsAlt: $0.option_as_alt,
         title: copy($0.title), lifecycle: $0.lifecycle, unread: $0.unread,
         coreID: $0.core_id == 0 ? nil : $0.core_id,
+        replay: $0.replay,
         exitCode: $0.exit_kind == UInt32(AnyoneExitCode.rawValue) ? $0.exit_value : nil,
         exitSignal: $0.exit_kind == UInt32(AnyoneExitSignal.rawValue) ? $0.exit_value : nil,
         lastError: copy($0.last_error), recoveryConfirmation: $0.recovery_confirmation,
