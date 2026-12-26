@@ -20,6 +20,7 @@ use std::{
     fs::{self, ReadDir},
     io::{Read, Seek},
     ops::ControlFlow,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -144,32 +145,7 @@ struct Scanned {
 enum PollTail {
     Off,
     Measure,
-    Remaining { end: Position, bytes: u64 },
-}
-
-impl PollTail {
-    fn advance(&mut self, input: &mut fs::File, position: Option<Position>, consumed: u64) -> bool {
-        match self {
-            Self::Off => false,
-            Self::Measure => {
-                // The checkpoint covers complete lines only. An oversized
-                // record can already have consumed several chunks beyond it.
-                let (Some(mut end), Ok(meta), Ok(offset)) =
-                    (position, input.metadata(), input.stream_position())
-                else {
-                    return false;
-                };
-                end.offset = meta.len();
-                let bytes = end.offset.saturating_sub(offset);
-                *self = Self::Remaining { end, bytes };
-                bytes > 0
-            }
-            Self::Remaining { bytes, .. } => {
-                *bytes = bytes.saturating_sub(consumed);
-                *bytes > 0
-            }
-        }
-    }
+    Until(Position),
 }
 
 struct Pass {
@@ -918,14 +894,28 @@ impl Transcripts {
                     continue;
                 }
             };
-            let mut remaining = budget;
-            if primary && let PollTail::Remaining { end, bytes } = pass.poll_tail {
-                // Leave rotation and truncation to the next regular poll.
-                if !input.metadata().is_ok_and(|meta| end.matches(&meta)) {
-                    continue;
+            let tail = if primary {
+                match pass.poll_tail {
+                    PollTail::Off => None,
+                    PollTail::Measure => input.metadata().ok().map(|meta| {
+                        let end = Position {
+                            dev: meta.dev(),
+                            inode: meta.ino(),
+                            offset: meta.len(),
+                        };
+                        pass.poll_tail = PollTail::Until(end);
+                        end
+                    }),
+                    PollTail::Until(end) => {
+                        if !input.metadata().is_ok_and(|meta| end.matches(&meta)) {
+                            continue;
+                        }
+                        Some(end)
+                    }
                 }
-                remaining = bytes;
-            }
+            } else {
+                None
+            };
             if self.restored {
                 let checkpoint = file.checkpoint();
                 let changed = checkpoint
@@ -958,11 +948,10 @@ impl Transcripts {
             // A saved usage cursor at EOF suppresses the next hydration.
             // Let the title scan advance too, charging both readers to the
             // shared budget and capping each at the original end.
-            let title_budget = if title_only {
-                budget
-            } else {
-                (budget / 2).min(remaining)
-            };
+            let mut title_budget = if title_only { budget } else { budget / 2 };
+            if let (Some(end), Some(scan)) = (tail, title_scan.as_deref()) {
+                title_budget = title_budget.min(end.offset - scan.read_offset(end));
+            }
             let title_batch = if primary && title_budget > 0 {
                 title_scan
                     .as_deref_mut()
@@ -987,9 +976,23 @@ impl Transcripts {
                         file.reads += 1;
                     }
                     let mut reset = false;
+                    let mut usage_budget = budget - title_batch.read;
+                    if let Some(end) = tail {
+                        // A restored usage checkpoint can lead the title scan.
+                        // Never let a foreground catch-up save past an unread title.
+                        let limit = if title_batch.more
+                            && let Some(scan) = title_scan.as_deref()
+                        {
+                            scan.read_offset(end)
+                        } else {
+                            end.offset
+                        };
+                        usage_budget =
+                            usage_budget.min(limit.saturating_sub(file.lines.read_offset(end)));
+                    }
                     let batch = file.lines.read_file::<()>(
                         &input,
-                        (budget - title_batch.read).min(remaining),
+                        usage_budget,
                         MAX_TRANSCRIPT_LINE,
                         Some(round.deadline),
                         |event| {
@@ -1021,11 +1024,11 @@ impl Transcripts {
                     file.dirty |= file.pi_backfill.is_none()
                         && (reset || backfill_finished || was != position);
                     round.consume(&path, batch.read);
-                    if primary
-                        && batch.more
-                        && batch.consumed != 0
+                    if let Some(end) = tail
+                        && (batch.consumed != 0 || title_batch.consumed != 0)
                         && !reset
-                        && pass.poll_tail.advance(&mut input, position, batch.consumed)
+                        && !batch.failed
+                        && file.lines.read_offset(end) < end.offset
                     {
                         pass.again.push_back(path.clone());
                     }

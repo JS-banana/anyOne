@@ -1,6 +1,6 @@
 use super::{
     AgentKind, MAX_TRANSCRIPT_LINE,
-    lines::{Batch, LineEvent, Lines},
+    lines::{Batch, LineEvent, Lines, Position},
 };
 use serde_json::Value;
 use std::ffi::c_void;
@@ -22,6 +22,10 @@ pub struct TitleScan {
 }
 
 impl TitleScan {
+    pub(crate) fn read_offset(&self, end: Position) -> u64 {
+        self.lines.read_offset(end)
+    }
+
     pub fn is_finished(&self) -> bool {
         self.finished
     }

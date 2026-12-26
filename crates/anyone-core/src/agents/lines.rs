@@ -62,6 +62,15 @@ pub(crate) struct Lines {
 }
 
 impl Lines {
+    /// Includes the partial line, unlike the checkpoint used for persistence.
+    pub(crate) fn read_offset(&self, end: Position) -> u64 {
+        if self.identity == Some((end.dev, end.inode)) && self.offset <= end.offset {
+            self.offset
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn resume(position: Option<Position>) -> Self {
         position.map_or_else(Self::default, |p| Self {
             identity: Some((p.dev, p.inode)),
