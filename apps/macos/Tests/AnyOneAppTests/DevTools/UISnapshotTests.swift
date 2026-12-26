@@ -66,7 +66,7 @@ struct UISnapshotTests {
       "workspace-settings-quotas-narrow.png", "workspace-settings-profiles-narrow.png",
       "workspace-launch.png", "workspace-launch-claude.png",
       "workspace-launch-agy.png",
-      "workspace-sidebar-narrow.png", "workspace-sidebar-wide.png",
+      "workspace-sidebar-cards.png", "workspace-sidebar-narrow.png", "workspace-sidebar-wide.png",
       "workspace-sidebar-bridge-dense.png", "workspace-sidebar-bridge-grouped.png",
       "workspace-sidebar-bridge-individual.png",
       "workspace-sidebar-bridge-hidden.png",
@@ -110,6 +110,10 @@ struct UISnapshotTests {
       if name == "workspace-shell-agent-narrow.png" {
         #expect(image.width == 240 * 2)
         #expect(image.height == (900 - 40) * 2)
+        continue
+      }
+      if name == "workspace-sidebar-cards.png" {
+        #expect(image.width == 336 * 2 && image.height == 812 * 2)
         continue
       }
       if name == "workspace-shortcuts.png" {

@@ -12,11 +12,16 @@ struct WorkspaceActivityItem: Equatable, Identifiable {
 
 extension WorkspaceSidebarContent {
   // Build this list only while the popover is open, including folded projects.
-  var activityItems: [WorkspaceActivityItem] {
+  func activityItems(in filter: Activity.Kind? = nil) -> [WorkspaceActivityItem] {
     var items: [Activity.Kind: [WorkspaceActivityItem]] = [:]
+    // The working counter also includes parents with an active child and a
+    // higher-priority request or unread result in the combined list.
+    let members = filter.map { Set(activity[$0]) }
     for group in groups {
       for (index, row) in group.sessions.enumerated() {
-        guard let kind = row.activity else { continue }
+        guard members?.contains(row.id) != false, let kind = filter ?? row.activity else {
+          continue
+        }
         let detail = kind == .working && !row.status.running ? "子调用运行中" : row.status.text
         let context = [row.directoryLabel, "第 \(index + 1) 项"].compactMap { $0 }.joined(
           separator: " · ")
@@ -31,14 +36,16 @@ extension WorkspaceSidebarContent {
 }
 
 struct WorkspaceActivityView: View {
+  let filter: WorkspaceSidebarContent.Activity.Kind?
   private(set) var items: [WorkspaceActivityItem]
   private(set) var cursor: UUID?
   private(set) var current: UUID?
   var visit: (UUID) -> Void = { _ in }
   var close: () -> Void = {}
 
-  init(_ content: WorkspaceSidebarContent) {
-    items = content.activityItems
+  init(_ content: WorkspaceSidebarContent, filter: WorkspaceSidebarContent.Activity.Kind? = nil) {
+    self.filter = filter
+    items = content.activityItems(in: filter)
     cursor = items.first?.id
     current = content.selected
   }
@@ -59,7 +66,8 @@ struct WorkspaceActivityView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack {
-        Text("活动会话").font(.system(size: 13, weight: .semibold)).accessibilityAddTraits(.isHeader)
+        Text(filter?.rawValue ?? "活动会话").font(.system(size: 13, weight: .semibold))
+          .accessibilityAddTraits(.isHeader)
         Spacer()
       }
       .padding(.horizontal, 6)
@@ -128,11 +136,15 @@ struct WorkspaceActivityView: View {
 final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   private let popover = NSPopover()
   private let hosting: ActivityHostingView
+  var filter: WorkspaceSidebarContent.Activity.Kind? { hosting.rootView.filter }
   var onDismiss: () -> Void = {}
   var onVisit: (UUID) -> Void = { _ in }
 
-  init(content: WorkspaceSidebarContent, owner: WorkspaceWindow) {
-    hosting = ActivityHostingView(rootView: WorkspaceActivityView(content))
+  init(
+    content: WorkspaceSidebarContent, owner: WorkspaceWindow,
+    filter: WorkspaceSidebarContent.Activity.Kind? = nil
+  ) {
+    hosting = ActivityHostingView(rootView: WorkspaceActivityView(content, filter: filter))
     super.init()
     hosting.owner = owner
     hosting.rootView.visit = { [weak self] in self?.onVisit($0) }
@@ -146,16 +158,16 @@ final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate, WorkspacePane
   }
 
   func receive(_ content: WorkspaceSidebarContent) {
-    let items = content.activityItems
     let previous = hosting.rootView
+    let items = content.activityItems(in: previous.filter)
     guard previous.items != items || previous.current != content.selected else { return }
     hosting.rootView.receive(items, selected: content.selected)
     if previous.items.count != items.count { popover.contentSize = hosting.fittingSize }
   }
 
   func show(in host: NSView, from anchor: NSView) {
-    // The button goes away with the last activity. Keep the list open
-    // until dismissed, so a pending Return cannot land in the terminal.
+    // Keep the list open even if its last item disappears, so a pending
+    // Return cannot land in the terminal.
     popover.contentSize = hosting.fittingSize
     popover.show(
       relativeTo: anchor.convert(anchor.bounds, to: host), of: host, preferredEdge: .minY)

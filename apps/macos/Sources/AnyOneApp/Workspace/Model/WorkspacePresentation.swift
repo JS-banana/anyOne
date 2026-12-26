@@ -7,10 +7,12 @@ struct WorkspaceSessionStatus: Equatable {
   let hollow: Bool
   let running: Bool
   let needsInput: Bool
+  let failed: Bool
   let unreadResult: Bool
   let ready: Bool
 
   init(_ lifecycle: UInt32, unread: Bool = false) {
+    failed = lifecycle == AnyoneError.rawValue
     running = lifecycle == AnyoneRunning.rawValue
     unreadResult = unread && lifecycle == AnyoneReady.rawValue
     ready = !unread && lifecycle == AnyoneReady.rawValue
@@ -480,6 +482,7 @@ struct WorkspaceSidebarContent: Equatable {
   struct Group: Equatable, Identifiable {
     let id: Int64
     let name: String
+    let root: String
     let collapsed: Bool
     let git: WorkspaceGitSummary
     let sessions: [Row]
@@ -487,15 +490,6 @@ struct WorkspaceSidebarContent: Equatable {
     var finishedRuns: [WorkspaceSnapshot.FinishedRun] { sessions.compactMap(\.archivableRun) }
 
     var runningSubcalls: Int { sessions.reduce(0) { $0 + $1.runningSubcalls } }
-
-    var foldedActivity: Activity.Badge? {
-      guard collapsed else { return nil }
-      for kind in Activity.Kind.allCases {
-        let count = sessions.lazy.filter { $0.activity == kind }.count
-        if count > 0 { return .init(kind: kind, count: count) }
-      }
-      return nil
-    }
 
     var alerts: [String] {
       sessions.flatMap { row in
@@ -524,6 +518,7 @@ struct WorkspaceSidebarContent: Equatable {
     var activity: Activity.Kind?
     var inShell = false
     var hasExited = false
+    var displaced = false
     var archivableRun: WorkspaceSnapshot.FinishedRun?
 
     var directoryLabel: String? {
@@ -538,6 +533,9 @@ struct WorkspaceSidebarContent: Equatable {
       WorkspacePresentation.runningSubcalls(subcalls, extra: extraRunningSubcalls)
     }
     var endedSubcalls: Int { subcalls.count + extraRunningSubcalls - runningSubcalls }
+    var warningCount: Int {
+      subcalls.lazy.filter { WorkspacePresentation.subcallWarning($0) != nil }.count
+    }
     var warning: WorkspacePresentation.SubcallWarning? {
       subcalls.compactMap(WorkspacePresentation.subcallWarning).max()
     }
@@ -567,6 +565,8 @@ struct WorkspaceSidebarContent: Equatable {
   }
 
   struct Activity: Equatable {
+    static let counterOrder: [Kind] = [.waiting, .working, .completed]
+
     struct Badge: Equatable {
       let kind: Kind
       let count: Int
@@ -619,7 +619,7 @@ struct WorkspaceSidebarContent: Equatable {
   }
 
   let activity: Activity
-  let bridge: [BridgePoint.Member]
+  let bridge: [BridgePoint]
   let groups: [Group]
   let visibleSessions: [UUID]
   let duplicatePositions: [UUID: Int]
@@ -637,16 +637,16 @@ struct WorkspaceSidebarContent: Equatable {
     daemonUpdating = snapshot?.daemonUpdating ?? false
     daemonAliveSessionsValid = snapshot?.daemonAliveSessionsValid ?? false
     let rows = Dictionary(grouping: snapshot?.sessions ?? [], by: \.projectID)
-    var points: [BridgePoint.Member] = []
     var waiting: [UUID] = []
     var working: [UUID] = []
     var completed: [UUID] = []
     let defaults = Set((snapshot?.profiles ?? []).filter(\.isDefault).map(\.id))
     groups = (snapshot?.projects ?? []).map { project in
       Group(
-        id: project.id, name: project.name, collapsed: collapsed.contains(project.id),
+        id: project.id, name: project.name, root: project.root,
+        collapsed: collapsed.contains(project.id),
         git: project.git,
-        sessions: (rows[project.id] ?? []).enumerated().map { index, session in
+        sessions: (rows[project.id] ?? []).map { session in
           let status = WorkspaceSessionStatus(session.displayedStatus, unread: session.unread)
           let calls = snapshot?.subcallsBySession[session.id] ?? []
           var category: Activity.Kind?
@@ -669,12 +669,6 @@ struct WorkspaceSidebarContent: Equatable {
           }
           let close = WorkspacePresentation.closeAction(for: session, calls: calls)
           let title = WorkspacePresentation.title(session)
-          if showCompanion,
-            let point = BridgePoint.Member(
-              session: session, project: project.name, index: index, title: title, status: status)
-          {
-            points.append(point)
-          }
           return Row(
             id: session.id, title: title,
             agent: session.displayedAgent,
@@ -691,10 +685,11 @@ struct WorkspaceSidebarContent: Equatable {
               && session.profileID.map(defaults.contains) == true,
             activity: category,
             inShell: session.shellAgent != nil, hasExited: session.finishedRunUS > 0,
+            displaced: session.displaced,
             archivableRun: close == .archive ? session.finishedRun : nil)
         })
     }
-    bridge = points
+    bridge = showCompanion ? groups.map(BridgePoint.init) : []
     activity = Activity(
       waiting: waiting, working: working, completed: completed, selected: selected)
 

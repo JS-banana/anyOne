@@ -2,15 +2,23 @@ import SwiftUI
 
 enum SidebarAppearance {
   static let row = RoundedRectangle(cornerRadius: 8, style: .continuous)
-  static let sessionHeight: CGFloat = 58
+  static let projectCard = RoundedRectangle(cornerRadius: 13, style: .continuous)
+  static let sessionHeight: CGFloat = 53
   static let projectHeader: CGFloat = 38
-  static let sessionInset: CGFloat = 5
-  static let trunkStart: CGFloat = projectHeader / 2 + 13
-  static let trunkX: CGFloat = sessionInset + SidebarTrack.Kind.session.inset
+  static let sessionInset: CGFloat = 8
   static let ease = Animation.easeInOut(duration: 0.19)
   static let connector = Theme.connector.color
   static let amber = Theme.amber.color
   static let highlight = Theme.highlight.color
+
+  static func inset(for width: CGFloat) -> CGFloat { width < 300 ? 8 : 12 }
+
+  private static let folderColors = [
+    Theme.success, Theme.highlight, Theme.link, Theme.pi, Theme.amber,
+  ]
+  static func folderColor(_ id: Int64) -> Color {
+    folderColors[Int(id.magnitude % UInt64(folderColors.count))].color
+  }
 
   static func accent(_ project: Int64) -> Color {
     Theme.projectAccents[Int(project.magnitude % UInt64(Theme.projectAccents.count))]

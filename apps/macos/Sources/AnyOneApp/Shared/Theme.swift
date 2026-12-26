@@ -53,7 +53,7 @@ enum Theme {
   static let settingsField = Tone(0x32343e, 0xffffff)
   static let settingsSelection = Tone(0x3a455f, 0xd3e4fc)
   static let rowSelection = Tone(0x324562, 0xd5e6fc)
-  static let projectLetter = Color(nsColor: solid(0x182031))
+  static let projectCard = Tone(0x1d202d, 0xffffff)
   static let projectAccents = [0x9bdcc5, 0x88c8fa, 0xe9aecf, 0xbca7fb, 0xf2bd92].map {
     Color(nsColor: solid($0))
   }

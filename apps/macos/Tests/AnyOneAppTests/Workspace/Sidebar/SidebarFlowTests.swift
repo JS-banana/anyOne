@@ -31,13 +31,16 @@ struct SidebarFlowTests {
     let (width, capacity) = dimensions
     let arch = SidebarArch(width: width, height: stage.height)
     #expect(arch.capacity == capacity)
-    #expect(arch.point(at: 0).y - arch.point(at: 0.5).y == 24)
+    #expect(arch.point(at: 0).y - arch.point(at: 0.5).y == 12)
     #expect(arch.point(at: 0).y == arch.point(at: 1).y)
-    for count in 1...capacity {
+    for count in 1...(capacity + 1) {
+      let visible = arch.visibleCount(count)
+      #expect(visible == (count <= capacity ? count : capacity - 3))
       var edge: CGFloat = 0
-      for index in 0..<count {
+      for index in 0..<(visible + (visible < count ? 1 : 0)) {
         let target = arch.target(index: index, count: count)
         #expect(target.width >= 22 && target.height >= 22)
+        if index == visible { #expect(target.width >= 66) }
         #expect(target.minX >= edge - 0.001 && target.maxX <= width)
         #expect(target.minY >= stage.badgeInset + stage.badgeSize + 2)
         #expect(target.maxY <= stage.height)
@@ -116,13 +119,17 @@ struct SidebarFlowTests {
 
   @Test(arguments: [
     (AnyoneStarting.rawValue, SidebarTrack.State.idle), (AnyoneReady.rawValue, .idle),
-    (AnyoneDormant.rawValue, .idle), (AnyoneError.rawValue, .idle),
+    (AnyoneDormant.rawValue, .idle), (AnyoneError.rawValue, .error),
     (AnyoneExited.rawValue, .idle), (AnyoneClosing.rawValue, .idle),
     (AnyoneWaitingPermission.rawValue, .waiting), (AnyoneWaitingQuestion.rawValue, .waiting),
     (AnyoneWaitingAuth.rawValue, .waiting), (AnyoneRunning.rawValue, .running),
   ])
   func flowStateTracksLifecycle(value: UInt32, expected: SidebarTrack.State) {
     #expect(SidebarTrack.State(.init(value)) == expected)
+  }
+
+  @Test func unreadResultHasAStaticCompletedBranch() {
+    #expect(SidebarTrack.State(.init(AnyoneReady.rawValue, unread: true)) == .completed)
   }
 
   @Test func eachListRoutesItsOwnVisibleActivityAndHonorsReducedMotion() async throws {

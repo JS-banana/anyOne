@@ -499,9 +499,8 @@ struct WorkspacePresentationTests {
       sessions: [working, displaced, first, sleeping, second], runningCount: 1, focused: working.id,
       appActive: true)
     let sidebar = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [2], selected: first.id)
-    #expect(SidebarTrack.State.trunk(sidebar.groups[0].sessions) == .running)
-    #expect(SidebarTrack.State.trunk(sidebar.groups[1].sessions) == .waiting)
-    #expect(SidebarTrack.State.trunk([]) == .idle)
+    #expect(sidebar.bridge.map(\.status) == [.waiting, .waiting])
+    #expect(sidebar.bridge.map(\.detail) == ["1 项等你确认权限", "1 项等你回答提问"])
     #expect(sidebar.activity.working == [working.id])
     #expect(sidebar.activity.waiting == [first.id, second.id])
     #expect(sidebar.activity.badges.map(\.label) == ["2 待处理", "1 运行中"])
@@ -629,7 +628,7 @@ struct WorkspacePresentationTests {
       projects: [.init(id: 1, name: "Project", root: "/tmp")], sessions: [row], appActive: true)
     let sidebar = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [1])
     #expect(sidebar.activity.badges.map { $0.kind.rawValue } == expected)
-    #expect(sidebar.activityItems.map { $0.kind.rawValue } == Array(expected.prefix(1)))
+    #expect(sidebar.activityItems().map { $0.kind.rawValue } == Array(expected.prefix(1)))
   }
 
   @Test func foregroundAgentAndRunningChildrenContributeSeparateActivity() {
@@ -648,7 +647,7 @@ struct WorkspacePresentationTests {
     #expect(sidebar.activity.waiting == [row.id])
     #expect(sidebar.activity.completed == [unread.id])
     #expect(sidebar.activity.next == row.id)
-    #expect(sidebar.activityItems.map(\.id) == [row.id, unread.id, running.id])
+    #expect(sidebar.activityItems().map(\.id) == [row.id, unread.id, running.id])
   }
 
 }

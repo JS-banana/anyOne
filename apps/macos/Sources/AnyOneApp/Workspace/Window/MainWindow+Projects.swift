@@ -72,9 +72,29 @@ extension MainWindow {
     return alert
   }
 
-  func projectPlus(_ id: Int64) {
+  func manageProject(
+    _ group: WorkspaceSidebarContent.Group, _ action: WorkspaceSidebar.ProjectAction
+  ) {
+    let id = group.id
+    let root = group.root
+    func current(_ main: MainWindow) -> Bool {
+      main.snapshotValue?.projects.contains {
+        $0.id == id && $0.root.utf8.elementsEqual(root.utf8)
+      } == true
+    }
+    guard current(self), canOpenDirectoryPanel else { return }
+    switch action {
+    case .chooseDirectory: projectPlus(id, chooseFolder: true)
+    case .reveal: revealDirectory(root, whileCurrent: current)
+    case .copy: copyWorkspacePath(root)
+    case .archive: archiveFinished(group)
+    case .remove: removeProject(id)
+    }
+  }
+
+  func projectPlus(_ id: Int64, chooseFolder: Bool = false) {
     guard let project = snapshotValue?.projects.first(where: { $0.id == id }) else { return }
-    if NSApp.currentEvent?.modifierFlags.contains(.option) == true {
+    if chooseFolder || NSApp.currentEvent?.modifierFlags.contains(.option) == true {
       let root = URL(filePath: project.root, directoryHint: .isDirectory)
       chooseDirectory(prompt: "选择工作目录", directory: root) { [weak self] url in
         Task {

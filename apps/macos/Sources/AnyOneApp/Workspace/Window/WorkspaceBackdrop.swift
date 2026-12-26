@@ -24,8 +24,8 @@ struct WorkspaceBackdrop: View {
             colors: Theme.sidebar,
             startPoint: .top, endPoint: .bottom)
           RadialGradient(
-            colors: [Theme.sidebarGlow.color.opacity(0.085), .clear],
-            center: .topLeading, startRadius: 0, endRadius: 320)
+            colors: [Theme.sidebarGlow.color.opacity(0.15), .clear],
+            center: .top, startRadius: 0, endRadius: 125)
         case .welcome:
           Theme.welcome.color
           RadialGradient(

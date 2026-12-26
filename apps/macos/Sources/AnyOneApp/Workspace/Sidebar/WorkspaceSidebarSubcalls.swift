@@ -47,58 +47,56 @@ struct WorkspaceSidebarSubcalls: View {
           .transition(.opacity)
         }
       }
-      .padding(.bottom, 4)
+      .padding(.bottom, 2)
     }
   }
 
   private func header(expanded: Bool?) -> some View {
     let running = row.runningSubcalls
-    let ended = row.endedSubcalls
-    return VStack(alignment: .leading, spacing: 3) {
-      HStack(spacing: 5) {
+    let total = running + row.endedSubcalls
+    return VStack(alignment: .leading, spacing: 2) {
+      HStack(spacing: 4) {
         Image(systemName: "chevron.right")
           .rotationEffect(.degrees(expanded == true ? 90 : 0))
-          .font(.system(size: 8, weight: .semibold))
+          .font(.system(size: 9, weight: .semibold))
           .opacity(expanded == nil ? 0 : 1)
           .frame(width: 10)
           .accessibilityHidden(true)
-        Text("子调用")
-        if running > 0 {
-          Text("\(running) 运行中").foregroundStyle(Theme.link.color)
+        if expanded == true {
+          Text("子调用  \(total)").fixedSize()
+          Rectangle().fill(.primary.opacity(0.13)).frame(height: 1).padding(.leading, 4)
+        } else {
+          Text("\(total) 个子调用")
+          if running > 0 {
+            Text("· \(running) 运行").foregroundStyle(Theme.highlight.color)
+          } else {
+            Text("· 已结束")
+          }
+          if let warning = row.warning {
+            Text("· \(row.warningCount) 告警").foregroundStyle(warning.tone.color).fixedSize()
+          }
+          Spacer(minLength: 0)
         }
-        if running > 0 && ended > 0 { Text("·").accessibilityHidden(true) }
-        if ended > 0 { Text("\(ended) 已结束") }
-        Spacer(minLength: 0)
       }
-      if expanded != true, let warning = row.warning {
-        let alerts = row.alerts
-        let label = alerts.count == 1 ? alerts[0] : "\(alerts.count) 个子调用有告警"
-        Label(label, systemImage: "exclamationmark.triangle.fill")
-          .foregroundStyle(warning.tone.color)
-          .padding(.leading, 15)
-      }
+      .lineLimit(1)
+      .minimumScaleFactor(0.92)
+      .frame(minHeight: 22)
       if row.extraRunningSubcalls > 0 {
-        Text("其中 \(row.extraRunningSubcalls) 个未列出")
-          .padding(.leading, 15)
+        Text("其中 \(row.extraRunningSubcalls) 个未列出").padding(.leading, 16)
       }
     }
-    .font(.system(size: 11, weight: .medium))
-    .foregroundStyle(.secondary)
-    .padding(.vertical, 5)
-    .padding(.leading, 37)
+    .font(.system(size: 11, weight: .medium).monospacedDigit())
+    .foregroundStyle(Theme.neutral.color)
+    .padding(.vertical, 2)
+    .padding(.leading, expanded == true ? SidebarTrack.Kind.subcall.inset - 5 : 41)
     .padding(.trailing, 6)
     .overlay(alignment: .leading) {
-      if let expanded {
+      if expanded == true {
         GeometryReader { proxy in
-          let center: CGFloat = 11
           let x = SidebarTrack.Kind.subcall.inset + 0.5
           Path { path in
-            path.move(to: CGPoint(x: x, y: -14))
-            path.addLine(to: CGPoint(x: x, y: center - 6))
-            if expanded {
-              path.move(to: CGPoint(x: x, y: center + 6))
-              path.addLine(to: CGPoint(x: x, y: proxy.size.height))
-            }
+            path.move(to: CGPoint(x: x, y: 20))
+            path.addLine(to: CGPoint(x: x, y: proxy.size.height))
           }
           .stroke(SidebarAppearance.connector.opacity(contrast == .increased ? 1 : 0.64))
         }
@@ -117,8 +115,8 @@ struct WorkspaceSidebarSubcalls: View {
   private func subcallRow(_ call: WorkspaceSnapshot.Subcall, now: Date, depth: Int) -> some View {
     let viewed = state.viewedSubcallID == call.id
     let name = WorkspacePresentation.subcallName(call)
-    let identity = row.callName(call)
-    let directory = (call.cwd as NSString).lastPathComponent
+    let repeated = row.callName(call) != call.agentKind
+    let identity = repeated ? "#\(call.pid)" : AgentAppearance.name(call.agentKind)
     let duration = WorkspacePresentation.subcallDuration(call, now: now)
     let status = WorkspacePresentation.subcallStatus(call)
     let warning = WorkspacePresentation.subcallWarning(call)
@@ -128,74 +126,54 @@ struct WorkspaceSidebarSubcalls: View {
     return Button {
       openSubcall(call)
     } label: {
-      HStack(spacing: 6) {
+      HStack(spacing: 5) {
         SidebarAgentMark(agent: call.agentKind, compact: true)
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 2) {
           if depth > 2, let parent = call.parentLabel(in: row.subcalls) {
-            Text(parent).font(.system(size: 11)).foregroundStyle(.secondary).truncationMode(.middle)
+            Text(parent).font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
+              .truncationMode(.middle)
           }
-          HStack(spacing: 4) {
-            ViewThatFits(in: .horizontal) {
-              if identity == call.agentKind {
-                Text(name).fixedSize()
-                Text(WorkspacePresentation.subcallName(call, includeEffort: false)).fixedSize()
-              } else {
-                Text(verbatim: "\(name) · PID \(call.pid)").fixedSize()
-                let shortName = WorkspacePresentation.subcallName(call, includeEffort: false)
-                Text(verbatim: "\(shortName) · PID \(call.pid)").fixedSize()
-                Text(verbatim: "\(call.agentKind) #\(call.pid)").fixedSize()
-                Text(verbatim: "#\(call.pid)").monospacedDigit().fixedSize()
-              }
-              Text(identity).monospacedDigit().truncationMode(.middle)
-            }
-            .font(.system(size: 11, weight: .medium))
-            Spacer(minLength: 0)
-            Text(duration)
-              .font(.system(size: 11, design: .monospaced))
-              .foregroundStyle(.secondary)
+          ViewThatFits(in: .horizontal) {
+            Text(verbatim: (repeated ? "\(call.agentKind) \(identity)" : name) + " · " + duration)
               .fixedSize()
+            Text(verbatim: "\(identity) · \(duration)").fixedSize()
+            Text(verbatim: identity).truncationMode(.middle)
           }
-          HStack(spacing: 4) {
-            if let warning {
-              let indicator = HStack(spacing: 3) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                Text(warning.shortReason)
-              }.foregroundStyle(warning.tone.color)
-              ViewThatFits(in: .horizontal) {
-                HStack(spacing: 4) {
-                  Text(status)
-                  indicator
-                }.fixedSize()
-                HStack(spacing: 3) {
-                  Text(status)
-                  Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(warning.tone.color)
-                }.fixedSize()
-                indicator.fixedSize()
-              }
-            } else {
-              Text(status).fixedSize()
-              if !directory.isEmpty { Text("· \(directory)").truncationMode(.middle) }
-            }
-          }
-          .font(.system(size: 11))
-          .foregroundStyle(.secondary)
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(Theme.neutral.color)
         }
-        .lineLimit(1)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 32, maxWidth: .infinity, alignment: .leading)
+        if let warning {
+          ViewThatFits(in: .horizontal) {
+            Text("\(status) · \(warning.shortReason)").fixedSize()
+            Text(warning.shortReason).fixedSize()
+            Image(systemName: "exclamationmark.triangle.fill")
+          }
+          .foregroundStyle(warning.tone.color)
+          .layoutPriority(1)
+        } else {
+          Text(status).foregroundStyle(call.isRunning ? Theme.highlight.color : Theme.neutral.color)
+            .fixedSize()
+        }
         if depth == 0 || viewed {
           Image(systemName: viewed ? "eye" : "chevron.right")
-            .font(.system(size: viewed ? 10 : 8, weight: .semibold))
-            .frame(width: 13)
-            .foregroundStyle(viewed ? Color.primary : .secondary)
+            .font(.system(size: viewed ? 10 : 9, weight: .medium))
+            .frame(width: 12)
+            .foregroundStyle(viewed ? Color.primary : Theme.neutral.color)
             .accessibilityHidden(true)
         }
       }
-      .padding(.horizontal, 5)
-      .padding(.vertical, 5)
-      .background(
-        viewed ? Color.primary.opacity(contrast == .increased ? 0.16 : 0.07) : .clear, in: shape
-      )
+      .lineLimit(1)
+      .font(.system(size: 11, weight: .medium))
+      .padding(.horizontal, 4)
+      .frame(minHeight: 30)
+      .background {
+        if let warning {
+          shape.fill(warning.tone.color.opacity(0.09))
+        } else if viewed {
+          shape.fill(.primary.opacity(contrast == .increased ? 0.16 : 0.07))
+        }
+      }
       .overlay {
         if focusedCall == call.id {
           shape.strokeBorder(Color.accentColor, lineWidth: 2)
@@ -214,7 +192,7 @@ struct WorkspaceSidebarSubcalls: View {
     .accessibilityValue(viewed ? "正在查看详情" : "")
     .accessibilityHint(viewed ? "将焦点移到调用详情" : "打开调用详情")
     .help(details.joined(separator: "\n"))
-    .padding(.leading, 54)
+    .padding(.leading, 70)
     .padding(.trailing, 3)
   }
 }
@@ -242,7 +220,7 @@ private struct SubcallLevel<Label: View>: View {
         if !branch.children.isEmpty {
           // Align the next rail with the center of the parent icon. Beyond
           // two indents the row names the parent to keep narrow columns usable.
-          let indent: CGFloat = depth < 2 ? 25.5 : 0
+          let indent: CGFloat = depth < 2 ? 24 : 0
           Self(
             branches: branch.children, contrast: contrast, depth: depth + 1,
             animate: animate, label: label

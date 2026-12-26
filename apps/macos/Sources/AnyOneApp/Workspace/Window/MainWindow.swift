@@ -241,15 +241,21 @@ final class MainWindow: NSObject, NSWindowDelegate {
     window.setContentSize(size)
     root.layoutSubtreeIfNeeded()
     split.splitView.setPosition(sidebarPreferences.width, ofDividerAt: 0)
-    sidebarHost.rootView.toggleProject = { [weak self] id in self?.toggleProject(id) }
+    sidebarHost.rootView.toggleProject = { [weak self] id in
+      guard let self else { return }
+      if selectedSession == nil { projectContext = id }
+      toggleProject(id)
+    }
     sidebarHost.rootView.addProject = { [weak self] in self?.addProject(nil) }
     sidebarHost.rootView.dropProject = { [weak self] url in self?.addDroppedProject(url) }
     sidebarHost.rootView.newSession = { [weak self] id in self?.projectPlus(id) }
     sidebarHost.rootView.newTerminal = { [weak self] id in self?.newTerminal(in: id) }
-    sidebarHost.rootView.openActivity = { [weak self] in self?.toggleActivity() }
+    sidebarHost.rootView.openActivity = { [weak self] in self?.toggleActivity($0) }
+    sidebarHost.rootView.openHistory = { [weak self] in self?.openHistory() }
     sidebarHost.rootView.registerActivity = { [weak self] in self?.sidebarActivityAnchor = $0 }
-    sidebarHost.rootView.archiveFinished = { [weak self] group in self?.archiveFinished(group) }
-    sidebarHost.rootView.removeProject = { [weak self] id in self?.removeProject(id) }
+    sidebarHost.rootView.manageProject = { [weak self] group, action in
+      self?.manageProject(group, action)
+    }
     sidebarHost.rootView.selectSession = { [weak self] id in
       guard let self else { return }
       if sidebarState.content.activity.contains(id) {
@@ -258,7 +264,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
         selectSession(id)
       }
     }
-    sidebarHost.rootView.jumpToActivity = { [weak self] in self?.jumpToActivity($0) }
     sidebarHost.rootView.visitBridge = { [weak self] in self?.visitBridge($0) }
     sidebarHost.rootView.showCompanion = { [weak self] in self?.showCompanion() }
     sidebarHost.rootView.setCompanionMotion = { [weak self] enabled in
@@ -478,10 +483,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
       return
     case .reveal: break
     }
+    revealDirectory(path) { $0.titleContent.directory?.hasSameDestination(as: directory) == true }
+  }
+
+  func revealDirectory(_ path: String, whileCurrent: @escaping (MainWindow) -> Bool) {
     Task { [weak self] in
       let url = await onUtility { Self.existingDirectory(path) }
-      guard let self, self.titleContent.directory?.hasSameDestination(as: directory) == true,
-        self.window.isVisible,
+      guard let self, whileCurrent(self), self.window.isVisible,
         self.window.attachedSheet == nil
       else { return }
       guard let url else {
@@ -1124,7 +1132,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private func toggleProject(_ id: Int64) {
     companion.dismissNotice()
-    if selectedSession == nil { projectContext = id }
     if sidebarPreferences.collapsed.remove(id) == nil {
       sidebarPreferences.collapsed.insert(id)
     }
@@ -1133,16 +1140,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func visitBridge(_ point: BridgePoint) {
-    let arch = SidebarArch(width: sidebarHost.view.bounds.width)
-    guard showsCompanion, terminal?.hasMarkedText() != true, !findBar.composing,
-      BridgePoint.group(sidebarState.content.bridge, capacity: arch.capacity).contains(point),
-      let target = point.target(after: selection),
-      let session = snapshotValue?.sessions.first(where: { $0.id == target }),
-      !session.displaced, WorkspacePresentation.isLive(session), session.displayedAgent != "shell"
+    guard showsCompanion, canOpenDirectoryPanel,
+      sidebarState.content.bridge.contains(where: {
+        $0.id == point.id && $0.root.utf8.elementsEqual(point.root.utf8)
+      })
     else { return }
-    revealProject(session.projectID)
-    if target == selection { sidebarState.revealSelection() }
-    selectSession(target, viaActivity: true)
+    revealProject(point.id)
+    sidebarState.revealProject(point.id)
   }
 
   var companionReminders: CompanionReminders { sidebarPreferences.reminders }
@@ -1238,8 +1242,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     activityPopover?.receive(content)
   }
 
-  private func toggleActivity() {
-    if activityPopover != nil {
+  private func toggleActivity(_ filter: WorkspaceSidebarContent.Activity.Kind? = nil) {
+    if let activityPopover, activityPopover.filter == filter {
       panels.close(.activity)
       return
     }
@@ -1249,13 +1253,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
       nextActivity != nil, terminal?.hasPendingInput != true
     else { return }
     panels.closeConflicts(with: .activity)
-    let panel = WorkspaceActivityPopover(content: sidebarState.content, owner: window)
+    if let filter, sidebarState.content.activity[filter].isEmpty { return }
+    let panel = WorkspaceActivityPopover(
+      content: sidebarState.content, owner: window, filter: filter)
     panels.present(panel, as: .activity)
     panel.onVisit = { [weak self, weak panel] id in
       // Closing can enqueue a terminal focus report. Check pending input first.
       guard let self, let panel, self.activityPopover === panel, self.sidebarTarget == nil,
         self.terminal?.hasPendingInput != true, self.terminal?.hasMarkedText() != true
       else { return }
+      if let filter, !self.sidebarState.content.activity[filter].contains(id) { return }
       self.panels.close(.activity)
       self.visitActivity(id)
     }

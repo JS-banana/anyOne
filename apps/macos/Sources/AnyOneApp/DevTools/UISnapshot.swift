@@ -453,6 +453,14 @@ struct UISnapshot: Sendable {
   }
 
   @MainActor private func sidebarPNGs(at now: Date) throws -> [(String, Data)] {
+    let cards = Self.example(at: now, cards: true)
+    guard let selected = cards.focused else { throw Failure.window }
+    let reference = MainWindow(size: NSSize(width: 1280, height: 852))
+    reference.showSnapshot(
+      cards, selected: selected, collapsed: [], now: now, expandedSubcalls: [selected], preview: nil
+    )
+    guard let cardPNG = reference.snapshotSidebarPNG(width: 336) else { throw Failure.window }
+
     let window = MainWindow(size: NSSize(width: 1100, height: 910))
     let sample = Self.example(at: now, mixed: true, longNames: true)
     guard let parent = sample.focused else { throw Failure.window }
@@ -512,19 +520,22 @@ struct UISnapshot: Sendable {
     window.showSnapshot(
       repeated, selected: repeated.sessions.last?.id, collapsed: [2, 3], now: now, preview: nil)
     guard let repeatedPNG = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
-    let sixteen = Self.example(at: now, extraAgents: 10)
+    let sixteen = Self.example(at: now, extraProjects: 13)
     window.showSnapshot(
       sixteen, selected: sixteen.focused, collapsed: [2, 3], now: now, preview: nil)
-    guard let dense = window.snapshotSidebarPNG(width: 240),
-      let individual = window.snapshotSidebarPNG(width: 420)
-    else { throw Failure.window }
-    let grouped = Self.example(at: now, extraAgents: 19)
+    guard let individual = window.snapshotSidebarPNG(width: 420) else { throw Failure.window }
+    let limit = SidebarArch(width: 240).capacity
+    let full = Self.example(at: now, extraProjects: limit - sample.projects.count)
+    window.showSnapshot(full, selected: full.focused, collapsed: [2, 3], now: now, preview: nil)
+    guard let dense = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
+    let grouped = Self.example(at: now, extraProjects: limit + 1 - sample.projects.count)
     window.showSnapshot(
       grouped, selected: grouped.focused, collapsed: [2, 3], now: now, preview: nil)
     guard let buckets = window.snapshotSidebarPNG(width: 240) else { throw Failure.window }
     window.setCompanionVisible(false)
     guard let hidden = window.snapshotSidebarPNG(width: 300) else { throw Failure.window }
     return [
+      ("sidebar-cards", cardPNG),
       ("sidebar-bridge-dense", dense), ("sidebar-bridge-grouped", buckets),
       ("sidebar-bridge-individual", individual),
       ("sidebar-bridge-hidden", hidden),
@@ -793,29 +804,51 @@ struct UISnapshot: Sendable {
   private static func example(
     at now: Date, mixed: Bool = false, telemetry: Bool = false, expired: Bool = false,
     longNames: Bool = false, extraRunning: Int = 0, shellAgent: Bool = false,
-    repeatedTitles: Bool = false, extraAgents: Int = 0, pending: Bool = true,
+    repeatedTitles: Bool = false, extraProjects: Int = 0, cards: Bool = false, pending: Bool = true,
     replay: UInt32 = AnyoneNoReplay.rawValue,
     git: WorkspaceGitSummary = .init(
       state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
   ) -> WorkspaceSnapshot {
-    let projects: [WorkspaceSnapshot.Project] = [
-      .init(
-        id: 1, name: longNames ? "workspace-session-recovery-and-presentation" : "one-rust",
-        root: "/projects/one-rust", git: git),
-      .init(
-        id: 2, name: "js-motion", root: "/projects/js-motion",
-        git: .init(state: AnyoneGitReady.rawValue, branch: "feature/sidebar-keyboard-navigation")),
-      .init(id: 3, name: "rust-tui", root: "/projects/rust-tui"),
-    ]
+    var projects: [WorkspaceSnapshot.Project] =
+      if cards {
+        [
+          .init(
+            id: 1, name: "anyOne", root: "/projects/anyOne",
+            git: .init(
+              state: AnyoneGitReady.rawValue, branch: "feat/sidebar", changedFiles: 6, added: 148,
+              removed: 36)),
+          .init(
+            id: 2, name: "Atlas", root: "/projects/Atlas",
+            git: .init(
+              state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 2, added: 23, removed: 8
+            )),
+          .init(
+            id: 3, name: "Notes", root: "/projects/Notes",
+            git: .init(
+              state: AnyoneGitReady.rawValue, branch: "docs/update", changedFiles: 3, added: 52,
+              removed: 13)),
+        ]
+      } else {
+        [
+          .init(
+            id: 1, name: longNames ? "workspace-session-recovery-and-presentation" : "one-rust",
+            root: "/projects/one-rust", git: git),
+          .init(
+            id: 2, name: "js-motion", root: "/projects/js-motion",
+            git: .init(
+              state: AnyoneGitReady.rawValue, branch: "feature/sidebar-keyboard-navigation")),
+          .init(id: 3, name: "rust-tui", root: "/projects/rust-tui"),
+        ]
+      }
     var nextID: UInt64 = 0
     func session(
       _ project: Int, _ agent: String, _ title: String?, _ lifecycle: UInt32,
       age: TimeInterval, model: String? = nil, effort: String? = nil, exitCode: Int32? = nil,
-      unread: Bool = false, recoveryConfirmation: Bool = false
+      unread: Bool = false, recoveryConfirmation: Bool = false, cwd: String? = nil
     ) -> WorkspaceSnapshot.Session {
       nextID += 1
       return WorkspaceSnapshot.Session(
-        id: UUID(), projectID: projects[project].id, cwd: projects[project].root,
+        id: UUID(), projectID: projects[project].id, cwd: cwd ?? projects[project].root,
         agentKind: agent, profileID: agent == "claude" ? 1 : nil, model: model, effort: effort,
         optionAsAlt: AnyoneAltBoth.rawValue, title: title, lifecycle: lifecycle, unread: unread,
         coreID: lifecycle == AnyoneDormant.rawValue || exitCode != nil ? nil : nextID,
@@ -826,30 +859,48 @@ struct UISnapshot: Sendable {
         finishedRunUS: exitCode == nil
           ? 0 : Int64((now.timeIntervalSince1970 - age - 180) * 1_000_000))
     }
-    var sessions = [
-      session(0, "claude", nil, AnyoneStarting.rawValue, age: 4),
-      session(
-        0, "agy",
-        longNames ? "检查多个工作目录之间切换后的中文输入焦点和历史记录" : "检查会话切换后的输入焦点",
-        AnyoneRunning.rawValue, age: 185,
-        model: "gemini-4-neon-xhigh", effort: "xhigh"),
-      session(
-        0, "codex", "Review workspace startup behavior and session identity after a daemon restart",
-        AnyoneReady.rawValue, age: 55_000, model: "gpt-6.2-sol", effort: "high", unread: true),
-      session(0, "claude", "检查测试权限", AnyoneWaitingPermission.rawValue, age: 120, unread: true),
-      session(0, "shell", nil, AnyoneExited.rawValue, age: 178_000, exitCode: 0),
-      session(
-        1, "pi", "回看动画帧率", AnyoneDormant.rawValue, age: 63, model: "openai-codex/gpt-6.2-sol",
-        recoveryConfirmation: true),
-      session(1, "pi", "选择输入方式", AnyoneWaitingQuestion.rawValue, age: 20),
-      session(1, "agy", "检查账户", AnyoneWaitingAuth.rawValue, age: 22, unread: true),
-      session(1, "shell", "构建", AnyoneError.rawValue, age: 5, exitCode: 1),
-      session(1, "codex", "检查渲染夹具", AnyoneClosing.rawValue, age: 25, model: "gpt-6.2-sol"),
-      session(2, "shell", "终端", AnyoneReady.rawValue, age: 600),
-    ]
-    for index in 0..<extraAgents {
+    var sessions =
+      if cards {
+        [
+          session(
+            0, "claude", "优化会话切换体验", AnyoneRunning.rawValue, age: 240, model: "Opus", effort: "high"
+          ),
+          session(
+            0, "shell", "开发终端", AnyoneReady.rawValue, age: 720, cwd: "/projects/anyOne-wt/preview"),
+          session(1, "codex", "验证迁移脚本", AnyoneWaitingPermission.rawValue, age: 120, model: "GPT"),
+          session(1, "pi", "分析启动耗时", AnyoneRunning.rawValue, age: 480, model: "gpt-6.2-sol"),
+          session(2, "agy", "整理本周更新", AnyoneReady.rawValue, age: 12, model: "Gemini", unread: true),
+        ]
+      } else {
+        [
+          session(0, "claude", nil, AnyoneStarting.rawValue, age: 4),
+          session(
+            0, "agy",
+            longNames ? "检查多个工作目录之间切换后的中文输入焦点和历史记录" : "检查会话切换后的输入焦点",
+            AnyoneRunning.rawValue, age: 185,
+            model: "gemini-4-neon-xhigh", effort: "xhigh"),
+          session(
+            0, "codex",
+            "Review workspace startup behavior and session identity after a daemon restart",
+            AnyoneReady.rawValue, age: 55_000, model: "gpt-6.2-sol", effort: "high", unread: true),
+          session(0, "claude", "检查测试权限", AnyoneWaitingPermission.rawValue, age: 120, unread: true),
+          session(0, "shell", nil, AnyoneExited.rawValue, age: 178_000, exitCode: 0),
+          session(
+            1, "pi", "回看动画帧率", AnyoneDormant.rawValue, age: 63, model: "openai-codex/gpt-6.2-sol",
+            recoveryConfirmation: true),
+          session(1, "pi", "选择输入方式", AnyoneWaitingQuestion.rawValue, age: 20),
+          session(1, "agy", "检查账户", AnyoneWaitingAuth.rawValue, age: 22, unread: true),
+          session(1, "shell", "构建", AnyoneError.rawValue, age: 5, exitCode: 1),
+          session(1, "codex", "检查渲染夹具", AnyoneClosing.rawValue, age: 25, model: "gpt-6.2-sol"),
+          session(2, "shell", "终端", AnyoneReady.rawValue, age: 600),
+        ]
+      }
+    for index in 0..<extraProjects {
+      let id = projects.count + 1
+      projects.append(.init(id: Int64(id), name: "Project \(id)", root: "/projects/\(id)"))
       let status = [AnyoneRunning, AnyoneReady, AnyoneWaitingQuestion][index % 3]
-      sessions.append(session(1, "codex", "Review \(index+1)", status.rawValue, age: 20))
+      sessions.append(
+        session(projects.count - 1, "codex", "Review \(index+1)", status.rawValue, age: 20))
     }
     if repeatedTitles {
       for _ in 0..<2 {
@@ -883,8 +934,9 @@ struct UISnapshot: Sendable {
       sessions[1].usage = .init(observedModel: "gpt-6.2-sol", observedEffort: "high")
     }
     if !pending { sessions.removeAll { WorkspaceSessionStatus($0.displayedStatus).needsInput } }
-    sessions[1].extraRunningSubcalls = extraRunning
-    let parent = sessions[1].id
+    let parentIndex = cards ? 0 : 1
+    sessions[parentIndex].extraRunningSubcalls = extraRunning
+    let parent = sessions[parentIndex].id
     var subcalls: [WorkspaceSnapshot.Subcall] = [
       .init(
         id: 1, session: parent, pid: 3911, agentKind: "codex", model: "sol", effort: "high",
@@ -892,16 +944,19 @@ struct UISnapshot: Sendable {
         endedAt: nil, cpuNS: 1_220_000_000, stdinKind: AnyoneSubcallStdinPipeClosed.rawValue,
         stdoutPath: "/tmp/focus.stdout", stderrPath: "/tmp/focus.stderr",
         resultPath: "/tmp/focus.md",
-        warning: mixed ? AnyoneSubcallNoWarning.rawValue : AnyoneSubcallWarningLog.rawValue,
-        warningLine: mixed ? nil : logWarning),
+        warning: mixed || cards
+          ? AnyoneSubcallNoWarning.rawValue : AnyoneSubcallWarningLog.rawValue,
+        warningLine: mixed || cards ? nil : logWarning),
       .init(
         id: 2, session: parent, pid: 4023, agentKind: "pi", model: "sol", effort: "low",
         cwd: "/projects/one-rust/worktrees/sidebar", startedAt: now.addingTimeInterval(-70),
-        endedAt: mixed ? now.addingTimeInterval(-20) : nil,
+        endedAt: mixed || cards ? now.addingTimeInterval(-20) : nil,
         cpuNS: 130_000_000, stdinKind: AnyoneSubcallStdinPipeOpen.rawValue,
         stdoutPath: "/tmp/sidebar.stdout", stderrPath: nil, resultPath: nil,
-        warning: mixed
-          ? AnyoneSubcallWarningLog.rawValue : AnyoneSubcallWarningWaitingStdin.rawValue,
+        warning: cards
+          ? AnyoneSubcallNoWarning.rawValue
+          : mixed
+            ? AnyoneSubcallWarningLog.rawValue : AnyoneSubcallWarningWaitingStdin.rawValue,
         warningLine: mixed ? logWarning : nil),
     ]
     if mixed {
@@ -920,7 +975,9 @@ struct UISnapshot: Sendable {
           id: 1, agentKind: "claude", name: "claude", model: nil, effort: nil,
           optionAsAlt: AnyoneAltBoth.rawValue, isDefault: true)
       ],
-      sessions: sessions, runningCount: 1, preventSleep: !shellAgent,
+      sessions: sessions,
+      runningCount: sessions.filter { $0.lifecycle == AnyoneRunning.rawValue }.count,
+      preventSleep: !shellAgent,
       focused: parent, appActive: false, environmentRefresh: nil,
       subcallsBySession: [parent: subcalls],
       quotas: telemetry ? Self.exampleQuotas(at: now, expired: expired) : [],

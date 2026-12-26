@@ -102,10 +102,38 @@ struct WorkspaceSetupTests {
       let escape = try key(53, "\u{1b}", timestamp: 0, windowNumber: native.windowNumber)
 
       let sidebar = try #require(panel(NSHostingController<WorkspaceSidebar>.self, in: main))
-      sidebar.rootView.openActivity()
+      sidebar.rootView.openActivity(nil)
       try #require(panel(WorkspaceActivityPopover.self, in: main) != nil)
-      sidebar.rootView.openActivity()
+      sidebar.rootView.openActivity(nil)
       #expect(panel(WorkspaceActivityPopover.self, in: main) == nil)
+      sidebar.rootView.openActivity(.waiting)
+      #expect(panel(WorkspaceActivityPopover.self, in: main) == nil)
+      sidebar.rootView.openActivity(.working)
+      let working = try #require(panel(WorkspaceActivityPopover.self, in: main))
+      sidebar.rootView.openActivity(nil)
+      let combined = try #require(panel(WorkspaceActivityPopover.self, in: main))
+      #expect(working !== combined)
+      working.onDismiss()
+      #expect(panel(WorkspaceActivityPopover.self, in: main) === combined)
+      sidebar.rootView.openActivity(.working)
+      let filtered = try #require(panel(WorkspaceActivityPopover.self, in: main))
+      #expect(filtered.filter == .working)
+      let revision = main.selectionRevision
+      main.updateWorkspace(
+        .make(
+          projects: [git],
+          sessions: [
+            .make(
+              id: session.id, projectID: git.id, cwd: git.root,
+              lifecycle: AnyoneWaitingPermission.rawValue)
+          ], focused: session.id, appActive: true))
+      filtered.onVisit(session.id)
+      #expect(main.selectionRevision == revision)
+      #expect(panel(WorkspaceActivityPopover.self, in: main) === filtered)
+      main.updateWorkspace(snapshot)
+      sidebar.rootView.openActivity(.working)
+      #expect(panel(WorkspaceActivityPopover.self, in: main) == nil)
+      #expect(main.selection == session.id)
       main.showCompanion()
       try #require(panel(CompanionPopover.self, in: main) != nil)
       main.showCompanion()
@@ -114,7 +142,7 @@ struct WorkspaceSetupTests {
       #expect(native.handlePopoverKey?(escape) == true)
       #expect(panel(CompanionPopover.self, in: main) == nil)
 
-      main.openHistory()
+      sidebar.rootView.openHistory()
       let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
       let content = try #require(panel(WorkspaceHistoryContent.self, in: history))
       let searchWindow = try #require(content.window)

@@ -83,7 +83,7 @@ final class CompanionGuide {
       } else {
         var top = bounds.minY
         if let project, project.window === window {
-          top = frame(project).minY + SidebarAppearance.trunkStart
+          top = frame(project).maxY
         }
         if let scroll = target.enclosingScrollView {
           top = max(top, frame(scroll.contentView).minY)

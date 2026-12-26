@@ -25,32 +25,62 @@ struct GitLineCounts: View {
 }
 
 struct WorkspaceGitSummaryRow: View {
-  static let height: CGFloat = 25
+  static let height: CGFloat = 28
   let summary: WorkspaceGitSummary
+  let branch: String?
   let showsShortcut: Bool
   let open: () -> Void
 
   var body: some View {
     Button(action: open) {
-      HStack(spacing: 5) {
-        Image(systemName: "square.stack.3d.up")
-          .font(.system(size: 10, weight: .medium))
-        Text("根目录 · \(summary.changedFiles) 文件")
-          .lineLimit(1)
-        Spacer(minLength: 2)
-        GitLineCounts(added: summary.added, removed: summary.removed)
+      HStack(spacing: 7) {
+        Image(systemName: branch == nil ? "square.stack.3d.up" : "arrow.triangle.branch")
+          .font(.system(size: 11, weight: .medium))
+        Text("项目根").fixedSize()
+        if let branch {
+          Text(branch)
+            .fontDesign(.monospaced)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(minWidth: 38, alignment: .leading)
+            .layoutPriority(1)
+        }
+        if summary.added > 0 || summary.removed > 0 {
+          ViewThatFits(in: .horizontal) {
+            Text("\(summary.changedFiles) 个文件").fixedSize()
+            Color.clear.frame(width: 0, height: 0)
+          }
+          Spacer(minLength: 0)
+          ViewThatFits(in: .horizontal) {
+            GitLineCounts(added: summary.added, removed: summary.removed)
+            Image(systemName: "ellipsis")
+          }
+          .layoutPriority(2)
+        } else {
+          Text(summary.showsChanges ? "\(summary.changedFiles) 文件" : "无改动").fixedSize()
+          Spacer(minLength: 0)
+        }
+        if showsShortcut && branch == nil {
+          Text("⌘O").fixedSize().padding(.horizontal, 5).padding(.vertical, 1)
+            .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 4))
+        }
       }
       .font(.system(size: 11, weight: .medium).monospacedDigit())
-      .foregroundStyle(.secondary)
-      .padding(.leading, 33)
+      .foregroundStyle(Theme.neutral.color)
+      .lineLimit(1)
+      .padding(.leading, branch == nil ? 26 : 12)
       .padding(.trailing, 12)
       .frame(height: Self.height)
+      .overlay(alignment: .bottom) { Divider() }
       .contentShape(Rectangle())
     }
     .buttonStyle(SidebarRowStyle(radius: 5))
     .accessibilityLabel("查看项目根目录改动")
     .accessibilityValue(summary.accessibilityValue)
-    .help("项目根目录 · " + summary.accessibilityValue + (showsShortcut ? "（⌘O）" : ""))
+    .help(
+      (["项目根", summary.branch, summary.accessibilityValue].compactMap { $0 }.joined(
+        separator: " · "))
+        + (showsShortcut ? "（⌘O）" : ""))
   }
 }
 

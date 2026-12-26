@@ -7,21 +7,26 @@ import SwiftUI
 struct SidebarTrack: View {
   enum Kind {
     case session, subcall
-    var inset: CGFloat { self == .session ? 11 : 42 }
-    var width: CGFloat { self == .session ? 18 : 15 }
+    var inset: CGFloat { self == .session ? 25.5 : 57.5 }
+    var width: CGFloat { self == .session ? 14 : 13 }
   }
   let kind: Kind
   let last: Bool
   enum State {
-    case idle, waiting, running
+    case idle, waiting, running, completed, error
 
     init(_ status: WorkspaceSessionStatus) {
-      self = status.needsInput ? .waiting : status.running ? .running : .idle
-    }
-
-    static func trunk(_ rows: [WorkspaceSidebarContent.Row]) -> Self {
-      if rows.contains(where: { $0.status.running }) { return .running }
-      return rows.contains(where: { $0.status.needsInput }) ? .waiting : .idle
+      if status.needsInput {
+        self = .waiting
+      } else if status.running {
+        self = .running
+      } else if status.unreadResult {
+        self = .completed
+      } else if status.failed {
+        self = .error
+      } else {
+        self = .idle
+      }
     }
 
     var tint: Color? {
@@ -29,6 +34,8 @@ struct SidebarTrack: View {
       case .idle: nil
       case .waiting: SidebarAppearance.amber
       case .running: SidebarAppearance.highlight
+      case .completed: Theme.success.color
+      case .error: Theme.error.color
       }
     }
   }
@@ -44,16 +51,12 @@ struct SidebarTrack: View {
           lineWidth: contrast == .increased ? 1.5 : 1)
       if let tint = state.tint {
         SidebarBranch(last: true, elbow: elbow)
-          .stroke(tint.opacity(0.9), lineWidth: 1.5)
-          .shadow(color: tint.opacity(state == .running ? 0.38 : 0), radius: 3)
-        if state == .running {
-          GeometryReader { proxy in
-            Circle()
-              .fill(tint)
-              .frame(width: 4, height: 4)
-              .shadow(color: tint.opacity(0.7), radius: 3)
-              .position(x: kind.width - 1, y: elbow ?? proxy.size.height / 2)
-          }
+          .stroke(tint.opacity(0.75), lineWidth: 1.1)
+        GeometryReader { proxy in
+          Circle()
+            .fill(tint)
+            .frame(width: 3.5, height: 3.5)
+            .position(x: kind.width - 1, y: elbow ?? proxy.size.height / 2)
         }
       }
     }
@@ -93,15 +96,14 @@ private struct FlowDestination: ViewModifier {
 private struct FlowRail: ViewModifier {
   let kind: SidebarTrack.Kind
   let visible: Bool
-  let origin: CGPoint
 
   func body(content: Content) -> some View {
     content.overlayPreferenceValue(FlowTargets.self) { targets in
       if visible && !targets.isEmpty {
         GeometryReader { proxy in
-          FlowOverlay(positions: targets.map { proxy[$0].midY - origin.y })
-            .frame(width: kind.width + 5, height: max(0, proxy.size.height - origin.y))
-            .offset(x: origin.x + kind.inset - 4, y: origin.y)
+          FlowOverlay(positions: targets.map { proxy[$0].midY })
+            .frame(width: kind.width + 5, height: proxy.size.height)
+            .offset(x: kind.inset - 4)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -117,10 +119,8 @@ extension View {
     modifier(FlowDestination(running: running))
   }
 
-  func flowRail(
-    _ kind: SidebarTrack.Kind, visible: Bool, origin: CGPoint = .zero
-  ) -> some View {
-    modifier(FlowRail(kind: kind, visible: visible, origin: origin))
+  func flowRail(_ kind: SidebarTrack.Kind, visible: Bool) -> some View {
+    modifier(FlowRail(kind: kind, visible: visible))
   }
 }
 
