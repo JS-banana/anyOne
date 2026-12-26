@@ -454,7 +454,8 @@ struct WorkspaceChangesView: View {
           .truncationMode(.middle)
           .frame(maxWidth: .infinity, alignment: .leading)
         if let placeholder = file.lineCountPlaceholder {
-          Text(placeholder).foregroundStyle(DesignTokens.Text.tertiary.color)
+          Text(placeholder).foregroundStyle(
+            selected ? DesignTokens.Text.secondary.color : DesignTokens.Text.tertiary.color)
         } else {
           GitLineCounts(added: file.added, removed: file.removed)
         }

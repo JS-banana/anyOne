@@ -291,6 +291,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     window.dismissGuide = { [weak self] in self?.companion.guide.cancel() }
     window.onWorkspaceInteraction = { [weak self] in
       guard let self, showsCompanion else { return }
+      if sidebarState.allowCompanionTransitions {
+        sidebarState.allowCompanionTransitions = false
+      }
       companion.dismissNotice()
       companion.retryRecap()
       if !sidebarState.content.activity.working.isEmpty,
@@ -1025,6 +1028,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       }
     }
     drawer.onClose = { [weak self] in self?.closeSubcallDrawer(animated: true) }
+    drawer.onAutoClose = { [weak self] in self?.closeSubcallDrawer(animated: false) }
     drawer.onStream = { [weak self] stream in self?.drawers.followLog(stream) }
     drawer.onTimeline = { [weak self] in self?.drawers.followTimeline() }
     drawer.onNewSession = { [weak self] sender in
@@ -1061,6 +1065,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func closeSubcallDrawer(restoreFocus: Bool = true, animated: Bool = false) {
+    if !animated { terminalPane.clearDrawerGhost() }
     guard subcallDrawer != nil else { return }
     if activityDetail != nil {
       activityDetail = nil
@@ -1155,6 +1160,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         confirmRecovery
         ? .confirmed
         : session.lifecycle == AnyoneDormant.rawValue && !session.adopted ? .ifNeeded : .never
+      terminalPane.clearDrawerGhost()
       terminal?.bind(to: id, recovery: recovery)
       updateWorkspacePresentation()
       if let history = historyPopover, previousProject != session.projectID {

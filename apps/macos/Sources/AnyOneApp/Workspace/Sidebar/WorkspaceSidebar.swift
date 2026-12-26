@@ -20,6 +20,7 @@ final class SidebarState {
   var companionMotion = true
   var showsCompanion = true
   var animateFlow = false
+  var allowCompanionTransitions = false
   var pointing = false
   var notice: CompanionNotice?
   var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
@@ -205,7 +206,8 @@ struct WorkspaceSidebar: View {
     return VStack(spacing: 0) {
       if state.showsCompanion {
         let allowCompanionMotion =
-          state.companionMotion && !state.lowPower && !reduceMotion && !state.pointing
+          state.allowCompanionTransitions && state.companionMotion && !state.lowPower
+          && !reduceMotion && !state.pointing
         ZStack(alignment: .top) {
           badge(state.notice?.pose ?? mood, size: stage.badgeSize)
             .padding(.top, stage.badgeInset)
@@ -264,12 +266,12 @@ struct WorkspaceSidebar: View {
     let innerRadius = DesignTokens.Radius.row
     return Group {
       if badges.isEmpty {
-        let hasReady = state.content.groups.contains {
-          $0.sessions.contains { !$0.displaced && $0.status.ready }
-        }
-        let statusText = hasReady ? "全部就绪" : "暂无活动"
+        let allSessions = state.content.groups.flatMap(\.sessions)
+        let allReady =
+          !allSessions.isEmpty && allSessions.allSatisfy { !$0.displaced && $0.status.ready }
+        let statusText = allReady ? "全部就绪" : "暂无活动"
         let dotColor =
-          hasReady ? DesignTokens.Semantic.success.color : DesignTokens.Text.tertiary.color
+          allReady ? DesignTokens.Semantic.success.color : DesignTokens.Text.tertiary.color
         let label = HStack(spacing: 6) {
           Circle()
             .fill(dotColor)
@@ -278,7 +280,7 @@ struct WorkspaceSidebar: View {
           Text(statusText)
             .font(.system(size: 11.5, weight: .medium))
             .foregroundStyle(
-              hasReady ? DesignTokens.Text.primary.color : DesignTokens.Text.secondary.color)
+              allReady ? DesignTokens.Text.primary.color : DesignTokens.Text.secondary.color)
           Spacer(minLength: 0)
           if state.showsCompanion {
             Text("此刻")
@@ -435,7 +437,9 @@ struct WorkspaceSidebar: View {
 
   private func badge(_ mood: CompanionArtwork.Pose, size: CGFloat) -> some View {
     let title = "查看此刻"
-    let allowsMotion = state.companionMotion && !state.lowPower && !reduceMotion && !state.pointing
+    let allowsMotion =
+      state.allowCompanionTransitions && state.companionMotion && !state.lowPower && !reduceMotion
+      && !state.pointing
     return Button(action: showCompanion) {
       CompanionBadge(mood: mood, allowsMotion: allowsMotion) { state.companion = $0 }
         .frame(width: size, height: size)

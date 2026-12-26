@@ -91,9 +91,13 @@ final class WorkspaceTerminalPane: ThemePane {
     }
   }
 
-  func install(_ view: NSView) {
+  func clearDrawerGhost() {
     drawerGhost?.removeFromSuperlayer()
     drawerGhost = nil
+  }
+
+  func install(_ view: NSView) {
+    clearDrawerGhost()
     view.translatesAutoresizingMaskIntoConstraints = false
     if let cover = (agentEnd?.showsPage == true ? endHost : nil) ?? content.drawer {
       content.addSubview(view, positioned: .below, relativeTo: cover)
@@ -114,8 +118,7 @@ final class WorkspaceTerminalPane: ThemePane {
 
   func showEnd(_ end: AgentEnd?) {
     guard agentEnd != end else { return }
-    drawerGhost?.removeFromSuperlayer()
-    drawerGhost = nil
+    clearDrawerGhost()
     if let host = endHost {
       if host.superview === stack { stack.removeArrangedSubview(host) }
       host.removeFromSuperview()
@@ -309,7 +312,11 @@ private final class TerminalContent: NSView {
         let terminal = self.window?.firstResponder as? TerminalView,
         terminal.isDescendant(of: self)
       else { return }
-      drawer.onClose?()
+      if let autoClose = drawer.onAutoClose {
+        autoClose()
+      } else {
+        drawer.onClose?()
+      }
     }
   }
 }

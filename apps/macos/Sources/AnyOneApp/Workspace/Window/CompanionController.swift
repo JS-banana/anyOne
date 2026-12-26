@@ -35,6 +35,9 @@ final class CompanionController {
     resumeFlow = nil
     guide.cancel()
     if main.sidebarState.animateFlow { main.sidebarState.animateFlow = false }
+    if main.sidebarState.allowCompanionTransitions {
+      main.sidebarState.allowCompanionTransitions = false
+    }
   }
 
   // Only a running agent needs an ambient light. Resume it once after a
@@ -65,9 +68,13 @@ final class CompanionController {
     if running && wait <= 0, let terminal, terminal.hasPendingInput {
       afterInputDrains(terminal)
     }
-    let enabled =
-      running && wait <= 0 && terminal?.hasMarkedText() != true && terminal?.hasPendingInput != true
+    let calm =
+      wait <= 0 && terminal?.hasMarkedText() != true && terminal?.hasPendingInput != true
       && terminal?.confirmingPaste != true
+    if sidebarState.allowCompanionTransitions != calm {
+      sidebarState.allowCompanionTransitions = calm
+    }
+    let enabled = running && calm
     if sidebarState.animateFlow != enabled { sidebarState.animateFlow = enabled }
   }
 

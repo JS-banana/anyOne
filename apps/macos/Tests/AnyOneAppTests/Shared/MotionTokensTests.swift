@@ -46,8 +46,41 @@ struct MotionTokensTests {
             #expect(contrastRatio(fgHex, bgHex) >= 4.5)
           }
         }
+        // Interactive hover and press overlays over selected rows must preserve AA contrast.
+        for overlay in [DesignTokens.Fill.rowHover, DesignTokens.Fill.rowPressed] {
+          let ovHex =
+            dark
+            ? (highContrast ? overlay.darkHC : overlay.dark)
+            : (highContrast ? overlay.lightHC : overlay.light)
+          let alpha =
+            dark
+            ? (highContrast ? overlay.darkHCAlpha : overlay.darkAlpha)
+            : (highContrast ? overlay.lightHCAlpha : overlay.lightAlpha)
+          let selHex =
+            dark
+            ? (highContrast
+              ? DesignTokens.Fill.rowSelected.darkHC : DesignTokens.Fill.rowSelected.dark)
+            : (highContrast
+              ? DesignTokens.Fill.rowSelected.lightHC : DesignTokens.Fill.rowSelected.light)
+          let bgHover = blend(ovHex, over: selHex, alpha: alpha)
+          for fg in [DesignTokens.Text.primary, DesignTokens.Text.secondary] {
+            let fgHex =
+              dark ? (highContrast ? fg.darkHC : fg.dark) : (highContrast ? fg.lightHC : fg.light)
+            let fgHover = blend(ovHex, over: fgHex, alpha: alpha)
+            #expect(contrastRatio(fgHover, bgHover) >= 4.5)
+          }
+        }
       }
     }
+  }
+
+  private func blend(_ top: UInt32, over bottom: UInt32, alpha: CGFloat) -> UInt32 {
+    let a = Double(alpha)
+    let r = UInt32(
+      (Double((top >> 16) & 255) * a + Double((bottom >> 16) & 255) * (1 - a)).rounded())
+    let g = UInt32((Double((top >> 8) & 255) * a + Double((bottom >> 8) & 255) * (1 - a)).rounded())
+    let b = UInt32((Double(top & 255) * a + Double(bottom & 255) * (1 - a)).rounded())
+    return (r << 16) | (g << 8) | b
   }
 
   @Test func titleBarModelDisplayPrioritizesObservedEffortOverModelSuffix() {

@@ -210,7 +210,9 @@ private struct WorkspaceHistoryView: View {
               .frame(maxWidth: .infinity, alignment: .leading)
             Text(WorkspacePresentation.relativeTime(since: item.archivedAt, now: state.now))
               .font(.system(size: 10.5).monospacedDigit())
-              .foregroundStyle(DesignTokens.Text.tertiary.color)
+              .foregroundStyle(
+                selected ? DesignTokens.Text.secondary.color : DesignTokens.Text.tertiary.color
+              )
               .fixedSize()
           }
           Text(verbatim: WorkspaceDirectory.display(item.cwd))
@@ -228,7 +230,9 @@ private struct WorkspaceHistoryView: View {
             if !item.modelAndEffort.isEmpty {
               Text(verbatim: item.modelAndEffort)
                 .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(DesignTokens.Text.tertiary.color)
+                .foregroundStyle(
+                  selected ? DesignTokens.Text.secondary.color : DesignTokens.Text.tertiary.color
+                )
                 .lineLimit(1).truncationMode(.middle)
             }
           }

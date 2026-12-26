@@ -26,6 +26,7 @@ final class WorkspaceSubcallDrawer: ThemePane {
   private var followFailed = false
   var stream: WorkspaceSubcallStream? { buffer.stream }
   var onClose: (() -> Void)?
+  var onAutoClose: (() -> Void)?
   var onStream: ((WorkspaceSubcallStream?) -> Void)?
   var onTimeline: (() -> Void)?
   var onNewSession: ((NSButton) -> Void)?
