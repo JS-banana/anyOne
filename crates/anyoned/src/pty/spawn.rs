@@ -7,13 +7,13 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::time::{Duration, Instant};
 
-const EXEC_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const EXEC_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(super) fn spawn_child(
+pub(super) fn start_child(
     slave: &CStr,
     command: &SpawnCommand,
     vars: &[CString],
-) -> Result<libc::pid_t, SpawnError> {
+) -> Result<(libc::pid_t, File), SpawnError> {
     let pointers = |strings: &[CString]| {
         strings
             .iter()
@@ -61,6 +61,10 @@ pub(super) fn spawn_child(
     let mask_error =
         unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, ptr::null_mut()) };
     let pid = pid?;
+    #[cfg(test)]
+    if let Some(gate) = super::EXEC_GATE.take() {
+        gate.send((pid, write.try_clone().unwrap())).unwrap();
+    }
     drop(write);
     if mask_error != 0 {
         return Err(terminate_unstarted_child(
@@ -68,8 +72,7 @@ pub(super) fn spawn_child(
             io::Error::from_raw_os_error(mask_error),
         ));
     }
-    await_exec(pid, read, Instant::now() + EXEC_TIMEOUT)?;
-    Ok(pid)
+    Ok((pid, File::from(read)))
 }
 
 fn error_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -108,38 +111,36 @@ fn error_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((read, write))
 }
 
-fn await_exec(pid: libc::pid_t, read: OwnedFd, deadline: Instant) -> Result<(), SpawnError> {
-    match read_exec_status(read, deadline) {
-        // Only the service thread forks in the daemon binary, so another
-        // child cannot keep this write end open. An external SIGKILL before
-        // exec also yields EOF and is reported as Spawned followed by Exit.
-        Ok(None) => Ok(()),
-        Ok(Some(errno)) => {
-            let error = io::Error::from_raw_os_error(errno);
-            // The child calls _exit after writing errno. Bound this wait too,
-            // in case the child stops between sending the error and exiting.
-            while !child_reaped(pid) {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(terminate_unstarted_child(pid, error));
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+// The child either atomically writes one errno or closes the descriptor
+// at exec. A pre-exec SIGKILL is also EOF, followed by the real Exit.
+pub(super) fn exec_ready(read: &mut File, deadline: Instant) -> io::Result<bool> {
+    let mut errno = [0; size_of::<c_int>()];
+    loop {
+        match read.read(&mut errno) {
+            Ok(0) => return Ok(true),
+            Ok(n) if n == errno.len() => {
+                return Err(io::Error::from_raw_os_error(c_int::from_ne_bytes(errno)));
             }
-            Err(error.into())
+            Ok(_) => return Err(io::Error::from_raw_os_error(libc::EIO)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                }
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => Err(terminate_unstarted_child(pid, error)),
     }
 }
 
-fn read_exec_status(read: OwnedFd, deadline: Instant) -> io::Result<Option<c_int>> {
-    let mut read = File::from(read);
+pub(super) fn wait_for_exec(read: &mut File, deadline: Instant) -> io::Result<()> {
     let mut poll = libc::pollfd {
         fd: read.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
-    let mut errno = [0; size_of::<c_int>()];
-    loop {
+    while !exec_ready(read, deadline)? {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
@@ -152,22 +153,14 @@ fn read_exec_status(read: OwnedFd, deadline: Instant) -> io::Result<Option<c_int
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
-        // The child writes one errno atomically (smaller than PIPE_BUF).
-        match read.read(&mut errno) {
-            Ok(0) => return Ok(None),
-            Ok(n) if n == errno.len() => return Ok(Some(c_int::from_ne_bytes(errno))),
-            Ok(_) => return Err(io::Error::from_raw_os_error(libc::EIO)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) => {}
-            Err(error) => return Err(error),
-        }
     }
+    Ok(())
 }
 
-fn terminate_unstarted_child(pid: libc::pid_t, error: io::Error) -> SpawnError {
+pub(super) fn terminate_unstarted_child(pid: libc::pid_t, error: io::Error) -> SpawnError {
+    if child_reaped(pid) {
+        return error.into();
+    }
     // SAFETY: pid is our positive, unreaped child. It may not have called
     // setsid yet, so address the process itself rather than its group.
     unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -315,6 +308,16 @@ mod tests {
         }
     }
 
+    fn spawn_child(
+        slave: &CStr,
+        command: &SpawnCommand,
+        vars: &[CString],
+    ) -> Result<(), SpawnError> {
+        let (pid, mut read) = start_child(slave, command, vars)?;
+        wait_for_exec(&mut read, Instant::now() + EXEC_TIMEOUT)
+            .map_err(|e| terminate_unstarted_child(pid, e))
+    }
+
     #[test]
     fn controlling_terminal_setup_error_is_reported() {
         let command = SpawnCommand::prepare(&["/usr/bin/true".into()], Path::new("/tmp")).unwrap();
@@ -356,7 +359,9 @@ mod tests {
         let _child = ChildGuard(pid);
         drop(write);
         let start = Instant::now();
-        let error = await_exec(pid, read, start + Duration::from_millis(30)).unwrap_err();
+        let error =
+            wait_for_exec(&mut File::from(read), start + Duration::from_millis(30)).unwrap_err();
+        let error = terminate_unstarted_child(pid, error);
         assert!(start.elapsed() < Duration::from_secs(2));
         if let SpawnError::PendingReap { pid: pending, .. } = &error {
             assert_eq!(*pending, pid);

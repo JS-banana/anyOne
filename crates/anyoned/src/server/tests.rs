@@ -68,8 +68,15 @@ fn add_session_argv(
 ) -> (usize, UnixStream) {
     let (id, mut client, peer) = client_pair(server);
     server.request(id, &mut client, spawn_request(home, uuid, argv));
-    assert!(server.sessions.contains_key(&uuid));
     server.clients.insert(id, client);
+    eventually(deadline(), Duration::from_millis(1), || {
+        if let Some(start) = server.spawning.get_mut(&uuid) {
+            start.ready = true;
+        }
+        server.service_spawns(Instant::now());
+        server.sessions.contains_key(&uuid).then_some(())
+    })
+    .expect("fixture did not finish exec");
     (id, peer)
 }
 
@@ -126,6 +133,208 @@ fn wait_for_pty_read_pause(server: &mut Server, uuid: Uuid) {
     wait_for_tail(server, uuid, paused, deadline(), Duration::from_millis(1));
     assert_eq!(server.sessions[&uuid].ring.tail(), paused);
     assert!(server.sessions[&uuid].read_can_resume(|| None));
+}
+
+#[test]
+fn delayed_exec_confirmation_does_not_stop_another_ptys_ordered_echo() {
+    let home = test_client::temp();
+    let mut server = Server::open(Config::new(home.path())).unwrap();
+    let (_, mut echo) = add_session(
+        &mut server,
+        home.path(),
+        uuid(1),
+        "/bin/stty raw -echo; printf ready; exec /bin/cat",
+    );
+    let (id, client, mut starting) = client_pair(&mut server);
+    server.clients.insert(id, client);
+    let stop = Stop::default();
+    let (hold, held) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let signal = &stop;
+        let worker = scope.spawn(move || {
+            crate::pty::EXEC_GATE.set(Some(hold));
+            server.serve(Some(signal)).unwrap()
+        });
+        let _stop_on_failure = StopOnDrop(&stop);
+        until(
+            &mut echo,
+            |m| matches!(m, Message::Output { bytes, .. } if bytes == b"ready"),
+        );
+        send(
+            &mut starting,
+            spawn_request(home.path(), uuid(2), &["/bin/sleep", "30"]),
+        );
+        let (_, writer) = held.recv_timeout(TIMEOUT).unwrap();
+        let (done, complete) = std::sync::mpsc::channel();
+        let gate = scope.spawn(move || {
+            let progressed = complete.recv_timeout(Duration::from_millis(750)).is_ok();
+            drop(writer);
+            progressed
+        });
+        let mut samples = Vec::new();
+        for request_id in 1..=100 {
+            let started = Instant::now();
+            let bytes = format!("{request_id:03}").into_bytes();
+            send(
+                &mut echo,
+                Request::Input {
+                    request_id,
+                    uuid: uuid(1),
+                    bytes: bytes.clone(),
+                },
+            );
+            let mut output = Vec::new();
+            while output.len() < bytes.len() {
+                match recv(&mut echo) {
+                    Message::InputFlushed { .. } => (),
+                    Message::Output { bytes, .. } => output.extend(bytes),
+                    other => panic!("unexpected echo reply: {other:?}"),
+                }
+            }
+            assert_eq!(output, bytes);
+            samples.push(started.elapsed());
+        }
+        let _ = done.send(());
+        samples.sort_unstable();
+        println!(
+            "100 ordered PTY echoes during pending exec: P95={:?} P99={:?} max={:?}",
+            samples[94], samples[98], samples[99]
+        );
+        assert!(matches!(recv(&mut starting), Message::Spawned { .. }));
+        assert!(
+            gate.join().unwrap(),
+            "echo waited for another PTY's exec confirmation"
+        );
+        stop.request().unwrap();
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn pending_uuid_cannot_be_reused_or_disappear_from_inventory() {
+    for action in ["cancel", "timeout", "disconnect", "stop"] {
+        let home = test_client::temp();
+        let mut server = Server::open(Config::new(home.path())).unwrap();
+        let (owner, client, mut first) = client_pair(&mut server);
+        server.clients.insert(owner, client);
+        let (observer, client, mut peer) = client_pair(&mut server);
+        server.clients.insert(observer, client);
+        let stop = Stop::default();
+        let (hold, held) = std::sync::mpsc::channel();
+        let pending = uuid(9);
+        thread::scope(|scope| {
+            let signal = &stop;
+            let worker = scope.spawn(move || {
+                crate::pty::EXEC_GATE.set(Some(hold));
+                server.serve(Some(signal)).unwrap()
+            });
+            let _stop_on_failure = StopOnDrop(&stop);
+            let spawn = || spawn_request(home.path(), pending, &["/bin/sleep", "30"]);
+            send(&mut first, spawn());
+            let (pid, writer) = held.recv_timeout(TIMEOUT).unwrap();
+            for (req, expected) in [
+                (Request::List { request_id: 2 }, ErrorCode::Busy),
+                (
+                    Request::Attach {
+                        request_id: 3,
+                        uuid: pending,
+                        from: 0,
+                    },
+                    ErrorCode::Busy,
+                ),
+                (
+                    Request::ReserveExited {
+                        request_id: 4,
+                        uuids: vec![pending],
+                    },
+                    ErrorCode::Busy,
+                ),
+                (Request::Shutdown { request_id: 5 }, ErrorCode::Busy),
+                (spawn(), ErrorCode::AlreadyExists),
+            ] {
+                let id = req.request_id();
+                send(&mut peer, req);
+                assert!(
+                    matches!(recv(&mut peer), Message::Error { request_id, code, .. } if request_id == id && code == expected)
+                );
+            }
+            match action {
+                "disconnect" => {
+                    drop(first);
+                    drop(writer);
+                    eventually(deadline(), Duration::from_millis(2), || {
+                        send(&mut peer, Request::List { request_id: 6 });
+                        match recv(&mut peer) {
+                            Message::Sessions { sessions, .. } => {
+                                assert_eq!(sessions.len(), 1);
+                                assert_eq!((sessions[0].uuid, sessions[0].pid), (pending, pid));
+                                Some(())
+                            }
+                            Message::Error {
+                                code: ErrorCode::Busy,
+                                ..
+                            } => None,
+                            other => panic!("unexpected inventory: {other:?}"),
+                        }
+                    })
+                    .unwrap();
+                    send(
+                        &mut peer,
+                        Request::Attach {
+                            request_id: 7,
+                            uuid: pending,
+                            from: 0,
+                        },
+                    );
+                    assert!(
+                        matches!(recv(&mut peer), Message::Attached { pid: actual, .. } if actual == pid)
+                    );
+                }
+                "stop" => (),
+                _ => {
+                    if action == "cancel" {
+                        send(
+                            &mut peer,
+                            Request::Close {
+                                request_id: 8,
+                                uuid: pending,
+                            },
+                        );
+                        assert_eq!(recv(&mut peer), Message::Ok { request_id: 8 });
+                    }
+                    assert!(matches!(
+                        recv(&mut first),
+                        Message::Error {
+                            request_id: 1,
+                            code: ErrorCode::System,
+                            ..
+                        }
+                    ));
+                    drop(writer);
+                    send(&mut peer, Request::List { request_id: 9 });
+                    assert_eq!(
+                        recv(&mut peer),
+                        Message::Sessions {
+                            request_id: 9,
+                            sessions: vec![]
+                        }
+                    );
+                    send(&mut peer, spawn());
+                    assert!(
+                        matches!(recv(&mut peer), Message::Spawned { pid: new, uuid, .. } if new != pid && uuid == pending)
+                    );
+                }
+            }
+            stop.request().unwrap();
+            worker.join().unwrap();
+            eventually(deadline(), Duration::from_millis(5), || {
+                child_waitable(pid)
+                    .is_err_and(|e| e.raw_os_error() == Some(libc::ECHILD))
+                    .then_some(())
+            })
+            .expect("pending child not reaped");
+        });
+    }
 }
 
 #[test]

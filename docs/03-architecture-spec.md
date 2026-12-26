@@ -128,6 +128,7 @@ anyoned ── 薄 PTY 宿主（Rust）
 - **env**：以水合后的环境为基础，剥掉别家终端和外层 Agent 的标记（`OTTY_*`、`WEZTERM_*`、`KITTY_*`、`GHOSTTY_*`、`ITERM_*`、`WARP_*`、`ALACRITTY_*`、`VSCODE_*`、`TERM_PROGRAM*`、`TERM_SESSION_ID`、`LC_TERMINAL*`、`CLAUDECODE`、`CLAUDE_CODE_*`、`PWD`、`OLDPWD`、`SHLVL`、`_`）；设 `TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=anyOne`、`ANYONE_SESSION_ID=<id>`；没有任何语言变量时补 `LANG=en_US.UTF-8`。
 - **环境水合**：launchd 只给最小环境。启动先读缓存 `env-cache.json`（0600，日志只记变量名），后台用 `$SHELL -lc` 刷新（输出标记后再 `env -0`）；预设用到的 CLI 或 codex 需要的 `node` 找不到时，再用 `$SHELL -ilc` 补一次（8 秒超时）。
 - **拉起方式**：守护进程 fork 后在子进程里 `setsid` → 打开 slave → `TIOCSCTTY` → 接到 fd 0/1/2 → `chdir` → 复位信号 → 只关闭实际打开的大于 2 的 fd → `execve`，失败经 CLOEXEC 管道回报 errno。**不能用 `posix_spawn`**：子进程拿不到控制终端，缩放、重绘和 Ctrl+C 都会失效（macOS 的 `/bin/sh` 会自己去拿控制终端，相关测试必须用非 sh 程序）。
+- **执行确认**：管道由守护进程的 kqueue 监听，等待上限 2 秒。确认前保留 UUID 与 slave 种子 fd，其他 PTY 继续读写。协议 v1 没有未决行，这段时间 List、ReserveExited 与 Shutdown 返回 Busy，不能把未决会话当作缺失或已退出。断连不撤销已提交的启动，确认成功后可按 UUID 接回。确认失败、取消和停服时回收尚未登记的子进程。
 - **关闭**：每个会话自成会话与进程组。依次发 SIGHUP、SIGTERM、SIGKILL，宽限各 2 秒，以整个进程组清空为准。发第一个信号前记下根进程的全部后代（pid、启动时间、进程组），之后每步同时发给由后代领头的其他进程组（codex 的工具进程自成进程组）；发信号前用启动时间核对，不对已被复用的 pid 发信号；被调试器附加的子树不收。Agent 自己正常退出留下的后台进程不管。
 - **退出判定**：收到 `NOTE_EXIT` 后把 master 已有输出读到 EAGAIN 即报告退出，之后继续读到 EOF；不能等 EOF（`nohup` 的后台进程可能一直持有 slave）。
 
