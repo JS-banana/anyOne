@@ -172,11 +172,29 @@ impl PendingPty {
     }
 
     pub fn abort(mut self, error: io::Error) -> SpawnError {
-        self.master.take();
+        self.stop_pending(error)
+    }
+
+    fn stop_pending(&mut self, error: io::Error) -> SpawnError {
+        // Close or shutdown can race a successful exec. Only our unreaped
+        // child's own session is eligible for group and descendant cleanup.
+        // SAFETY: getsid only queries the positive PID returned by fork.
+        if unsafe { libc::getsid(self.pid) } == self.pid {
+            let mut pty = self.take_pty();
+            pty.kill_and_close();
+            // Hand the single wait responsibility to the caller below.
+            pty.cleanup_abandoned = true;
+        } else {
+            self.master.take();
+        }
         spawn::terminate_unstarted_child(self.pid, error)
     }
 
     pub fn finish(mut self) -> Pty {
+        self.take_pty()
+    }
+
+    fn take_pty(&mut self) -> Pty {
         Pty {
             master: self.master.take(),
             pid: self.pid,
@@ -197,9 +215,9 @@ impl PendingPty {
 impl Drop for PendingPty {
     fn drop(&mut self) {
         // A server dropped before serving still owns pending children.
-        if self.master.take().is_some()
+        if self.master.is_some()
             && let SpawnError::PendingReap { pid, .. } =
-                spawn::terminate_unstarted_child(self.pid, io::ErrorKind::Interrupted.into())
+                self.stop_pending(io::ErrorKind::Interrupted.into())
         {
             reap_after_service(pid);
         }

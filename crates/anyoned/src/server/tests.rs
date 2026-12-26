@@ -230,8 +230,31 @@ fn pending_uuid_cannot_be_reused_or_disappear_from_inventory() {
             });
             let _stop_on_failure = StopOnDrop(&stop);
             let spawn = || spawn_request(home.path(), pending, &["/bin/sleep", "30"]);
-            send(&mut first, spawn());
+            send(
+                &mut first,
+                spawn_request(
+                    home.path(),
+                    pending,
+                    &[
+                        "/bin/sh",
+                        "-c",
+                        "trap '' HUP; /bin/sleep 8 & echo $! > worker; wait",
+                    ],
+                ),
+            );
             let (pid, writer) = held.recv_timeout(TIMEOUT).unwrap();
+            // The forked program can have started real work by the time a
+            // cancellation and the exec readiness event reach the same batch.
+            let helper: i32 = eventually(deadline(), Duration::from_millis(2), || {
+                std::fs::read_to_string(home.path().join("worker"))
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .unwrap();
+            // SAFETY: query only the isolated fixture's reported child.
+            assert_eq!(unsafe { libc::getsid(helper) }, pid);
             for (req, expected) in [
                 (Request::List { request_id: 2 }, ErrorCode::Busy),
                 (
@@ -327,6 +350,17 @@ fn pending_uuid_cannot_be_reused_or_disappear_from_inventory() {
             }
             stop.request().unwrap();
             worker.join().unwrap();
+            eventually(
+                Instant::now() + Duration::from_secs(2),
+                Duration::from_millis(5),
+                || {
+                    // SAFETY: signal zero only queries the test-owned positive PID.
+                    (unsafe { libc::kill(helper, 0) } == -1
+                        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+                    .then_some(())
+                },
+            )
+            .unwrap_or_else(|| panic!("worker survived {action}"));
             eventually(deadline(), Duration::from_millis(5), || {
                 child_waitable(pid)
                     .is_err_and(|e| e.raw_os_error() == Some(libc::ECHILD))
