@@ -165,6 +165,15 @@ pub enum Event<'a> {
 
 pub type CommandId = u64;
 
+/// One presentation of an event on a particular attachment or end page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Reading {
+    pub uuid: Uuid,
+    pub core_id: Option<u64>,
+    pub run_us: i64,
+    pub version: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Done,

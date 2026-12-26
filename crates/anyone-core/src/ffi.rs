@@ -314,6 +314,14 @@ pub struct AnyoneFinishedRun {
     pub started_us: i64,
 }
 
+#[repr(C)]
+pub struct AnyoneReading {
+    pub uuid: AnyoneUuid,
+    pub core_id: u64,
+    pub run_us: i64,
+    pub version: u64,
+}
+
 #[repr(u32)]
 pub enum AnyoneReplay {
     AnyoneNoReplay = 0,
@@ -335,6 +343,10 @@ pub struct AnyoneWorkspaceSession {
     pub title: AnyoneText,
     pub lifecycle: AnyoneLifecycle,
     pub unread: bool,
+    /// Stable identity of the current dispatch, in Unix microseconds.
+    pub run_us: i64,
+    /// Zero until this attachment or end page can receive a read receipt.
+    pub read_version: u64,
     /// Zero when not attached to the core runtime.
     pub core_id: u64,
     /// Result of the completed replay, scoped to core_id. Never persisted.
@@ -1174,6 +1186,33 @@ pub extern "C" fn anyone_workspace_event_time() -> u64 {
         .as_nanos()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+/// Acknowledge a presented event or clear reading focus with NULL.
+/// Reading never starts or attaches a session.
+///
+/// # Safety
+/// Pass a live workspace or NULL, an optional readable snapshot identity,
+/// a timestamp from anyone_workspace_event_time and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_set_reader_at(
+    ws: *const AnyoneWorkspace,
+    reading: *const AnyoneReading,
+    event_time: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: the handle, request and optional reading are live for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            let reader = reading.as_ref().map(|r| state::Reading {
+                uuid: r.uuid.into(),
+                core_id: (r.core_id != 0).then_some(r.core_id),
+                run_us: r.run_us,
+                version: r.version,
+            });
+            ws.set_reader_at(reader, workspace_event_time(event_time)?)
+        })
+    }
 }
 
 /// Queues focus with a timestamp from anyone_workspace_event_time.

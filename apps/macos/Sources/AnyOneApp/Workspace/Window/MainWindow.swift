@@ -91,6 +91,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
   var onCompanionMotionChanged: ((Bool) -> Void)?
   private var expirationTimer: Timer?
   private var mainWindowVisible = false
+  private var reader: WorkspaceSnapshot.Reading?
+  private var readingScheduled = false
   /// The window's time source. An offscreen snapshot pins it to the snapshot's
   /// time and runs no expiration timers.
   private(set) var clock: () -> Date
@@ -120,7 +122,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
     titleBarState.openActivity = { [weak self] in self?.toggleActivity() }
     titleBarState.goBack = { [weak self] in self?.returnFromActivity() }
     titleBarState.openFind = { [weak self] in self?.openFind() }
-    panels.onChange = { [weak self] in self?.companion.updateFlow() }
+    panels.onChange = { [weak self] in
+      self?.companion.updateFlow()
+      self?.updateReading()
+    }
     findBar.onDismiss = { [weak self] in
       self?.titleBarState.searching = false
       self?.companion.updateFlow()
@@ -808,6 +813,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       self.updateSessionBanner()
     }
     terminal.onWorkspaceStatusChanged = { [weak self] in self?.updateSessionBanner() }
+    terminal.onReadingFocusChanged = { [weak self] in self?.updateReading() }
     workspace.onDaemonCompatibilityChanged = { [weak self] in self?.updateSessionBanner() }
     workspace.onLaunchReview = { [weak self] review, reply in
       guard let self, self.window.isVisible, self.canOpenDirectoryPanel,
@@ -1268,6 +1274,69 @@ final class MainWindow: NSObject, NSWindowDelegate {
     } else {
       terminalPane.show(banner)
     }
+    updateReading()
+  }
+
+  private var readingTarget: WorkspaceSnapshot.Reading? {
+    guard mainWindowVisible, window.isKeyWindow, NSApp.isActive, isWindowVisible,
+      window.attachedSheet == nil, panels.open.isEmpty, !subcallDrawerHasFocus,
+      snapshotValue?.appActive == true, let session = selectedSession,
+      snapshotValue?.focused == session.id, let target = session.reading
+    else { return nil }
+    if let end = agentEnd, end.showsPage {
+      guard end.run == session.finishedRun, terminalPane.endPageVisible,
+        window.firstResponder === window || terminalPane.containsEndControl(window.firstResponder)
+      else { return nil }
+    } else {
+      guard let terminal, window.firstResponder === terminal, terminal.inputFocused,
+        session.visible, let core = target.coreID, terminal.inputSession?.id == core,
+        !terminal.coveredByDetails, !terminal.isHiddenOrHasHiddenAncestor
+      else { return nil }
+    }
+    return target
+  }
+
+  // AppKit can report a key-window or responder change before the view's
+  // observers run. Revoke immediately, then re-evaluate after the handoff.
+  private func updateReading() {
+    guard workspace != nil, !isPreview else { return }
+    if readingTarget == nil { stopReading() }
+    guard !readingScheduled else { return }
+    readingScheduled = true
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.readingScheduled = false
+      guard let target = self.readingTarget else {
+        self.stopReading()
+        return
+      }
+      guard self.reader != target else { return }
+      if self.agentEnd?.showsPage == true {
+        self.terminalPane.displayIfNeeded()
+        self.didPresent(target)
+      } else if let core = target.coreID {
+        self.terminal?.requestReadingFrame(coreID: core, version: target.version) { [weak self] in
+          self?.didPresent(target)
+        }
+      }
+    }
+  }
+
+  private func didPresent(_ target: WorkspaceSnapshot.Reading) {
+    guard readingTarget == target, reader != target, let workspace else { return }
+    reader = target
+    workspace.submit(.setReader(target)) { [weak self] result in
+      guard let self, self.reader == target, case .failure = result else { return }
+      self.stopReading()
+    }
+  }
+
+  private func stopReading() {
+    terminal?.cancelReadingFrame()
+    if reader != nil {
+      reader = nil
+      workspace?.submit(.setReader(nil))
+    }
   }
 
   func stop() async {
@@ -1542,6 +1611,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func windowDidBecomeKey(_ notification: Notification) {
+    updateReading()
     updateSubcallObservation()
     companion.updateFlow()
     companion.retryRecap()
@@ -1562,6 +1632,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func windowDidResignKey(_ notification: Notification) {
+    stopReading()
     window.draggingSelection = false
     copyNoticeTask?.cancel()
     copyNoticeTask = nil
@@ -1572,8 +1643,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
   func windowWillStartLiveResize(_ notification: Notification) { companion.stopFlow() }
   func windowDidEndLiveResize(_ notification: Notification) { companion.updateFlow() }
-  func windowWillBeginSheet(_ notification: Notification) { companion.stopFlow() }
-  func windowDidEndSheet(_ notification: Notification) { companion.updateFlow() }
+  func windowWillBeginSheet(_ notification: Notification) {
+    stopReading()
+    companion.stopFlow()
+  }
+  func windowDidEndSheet(_ notification: Notification) {
+    updateReading()
+    companion.updateFlow()
+  }
   func windowDidChangeOcclusionState(_ notification: Notification) { updateWindowVisibility() }
   func windowDidMiniaturize(_ notification: Notification) { updateWindowVisibility() }
   func windowDidDeminiaturize(_ notification: Notification) { updateWindowVisibility() }
@@ -1604,6 +1681,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     guard visible != mainWindowVisible else { return }
     mainWindowVisible = visible
     workspace?.submit(.setWindowVisible(visible))
+    updateReading()
     if visible {
       updateTitle()
     } else {

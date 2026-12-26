@@ -1088,7 +1088,7 @@ struct UISnapshot: Sendable {
             recoveryConfirmation: true),
           session(1, "pi", "选择输入方式", AnyoneWaitingQuestion.rawValue, age: 20),
           session(1, "agy", "检查账户", AnyoneWaitingAuth.rawValue, age: 22, unread: true),
-          session(1, "shell", "构建", AnyoneError.rawValue, age: 5, exitCode: 1),
+          session(1, "shell", "构建", AnyoneError.rawValue, age: 5, exitCode: 1, unread: true),
           session(1, "codex", "检查渲染夹具", AnyoneClosing.rawValue, age: 25, model: "gpt-6.2-sol"),
           session(2, "shell", "终端", AnyoneReady.rawValue, age: 600),
         ]

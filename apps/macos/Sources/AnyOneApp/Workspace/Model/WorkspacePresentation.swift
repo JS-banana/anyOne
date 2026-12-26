@@ -566,6 +566,7 @@ struct WorkspaceSidebarContent: Equatable {
     var hasExited = false
     var displaced = false
     var archivableRun: WorkspaceSnapshot.FinishedRun?
+    var errorDetail: String?
 
     func activityTarget(in filter: Activity.Kind? = nil) -> Activity.Target {
       if case .warning(let id, _) = reason, filter == nil || filter == .waiting {
@@ -756,6 +757,16 @@ struct WorkspaceSidebarContent: Equatable {
         git: git,
         sessions: (rows[project.id] ?? []).map { session in
           let status = WorkspaceSessionStatus(session.displayedStatus, unread: session.unread)
+          let error: String?
+          if !status.failed {
+            error = nil
+          } else if let signal = session.exitSignal {
+            error = "已退出 · 信号 \(signal)"
+          } else if let code = session.exitCode {
+            error = "已退出 · 退出码 \(code)"
+          } else {
+            error = session.coreID == nil ? "程序报错" : "运行中报错"
+          }
           let calls = snapshot?.subcallsBySession[session.id] ?? []
           var reason: Activity.Reason?
           if WorkspacePresentation.canVisitActivity(session) {
@@ -774,15 +785,9 @@ struct WorkspaceSidebarContent: Equatable {
             if status.needsInput {
               requests.append(session.id)
               reason = .request
-            } else if status.failed {
+            } else if let error, session.unread {
               errors.append(session.id)
-              if let signal = session.exitSignal {
-                reason = .error("已退出 · 信号 \(signal)")
-              } else if let code = session.exitCode {
-                reason = .error("已退出 · 退出码 \(code)")
-              } else {
-                reason = .error(session.coreID == nil ? "程序报错" : "运行中报错")
-              }
+              reason = .error(error)
             } else {
               for call in calls {
                 guard let warning = WorkspacePresentation.subcallWarning(call) else { continue }
@@ -811,7 +816,7 @@ struct WorkspaceSidebarContent: Equatable {
             reason: reason,
             inShell: session.shellAgent != nil, hasExited: session.finishedRunUS > 0,
             displaced: session.displaced,
-            archivableRun: close == .archive ? session.finishedRun : nil)
+            archivableRun: close == .archive ? session.finishedRun : nil, errorDetail: error)
         })
     }
     bridge = showCompanion ? groups.map(BridgePoint.init) : []

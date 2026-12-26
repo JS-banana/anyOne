@@ -9,7 +9,12 @@ struct DrawableSource: @unchecked Sendable {
 
   func acquire() -> TerminalRenderer.Surface? {
     guard let drawable = layer.nextDrawable() else { return nil }
-    return TerminalRenderer.Surface(texture: drawable.texture) { $0.present(drawable) }
+    return TerminalRenderer.Surface(texture: drawable.texture) { command, presented in
+      if let presented {
+        drawable.addPresentedHandler { presented($0.presentedTime) }
+      }
+      command.present(drawable)
+    }
   }
 }
 
@@ -159,27 +164,40 @@ final class LiveTerminal: @unchecked Sendable {
     }
   }
 
+  typealias Reading = (coreID: UInt64, presented: TerminalRenderer.Presentation)
+
   func draw(
     surface: @escaping @Sendable () -> TerminalRenderer.Surface?,
     focused: Bool, blinkPhase: Bool, suppressCursor: Bool, force: Bool,
-    done: @escaping @MainActor @Sendable (TerminalRenderer.Outcome?) -> Void
+    reading: Reading?,
+    done: @escaping @MainActor @Sendable (TerminalRenderer.Outcome?, Bool) -> Void
   ) {
     queue.async {
       let result: TerminalRenderer.Outcome?
+      var registered = false
       if let s = self.state, s.visible, let id = s.id {
         do {
+          let takePresentation: (() -> TerminalRenderer.Presentation)?
+          if let reading, reading.coreID == id {
+            takePresentation = {
+              registered = true
+              return reading.presented
+            }
+          } else {
+            takePresentation = nil
+          }
           try s.renderer.configure(runtime: s.runtime.raw, fonts: s.fonts)
           result = try s.renderer.draw(
             runtime: s.runtime.raw, id: id, grid: s.grid, fonts: s.fonts,
             focused: focused, blinkPhase: blinkPhase, suppressCursor: suppressCursor,
-            force: force, surface: surface)
+            force: force, takePresentation: takePresentation, surface: surface)
         } catch {
           result = nil
         }
       } else {
         result = .idle(blinking: false)
       }
-      DispatchQueue.main.async { done(result) }
+      DispatchQueue.main.async { [registered] in done(result, registered) }
     }
   }
 

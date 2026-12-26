@@ -84,7 +84,6 @@ impl State {
             return Err(Error::Detached);
         }
         self.supersede_attach_focus();
-        self.clear_unread(index, at)?;
         self.focused = Some(uuid);
         let project = self.sessions[index].row.project_id;
         let cwd = self.sessions[index].row.cwd.clone();

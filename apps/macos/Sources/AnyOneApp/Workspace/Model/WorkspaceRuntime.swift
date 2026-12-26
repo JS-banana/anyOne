@@ -354,6 +354,16 @@ final class WorkspaceHandle: @unchecked Sendable {
         withTerminalText(title) { anyone_workspace_rename_session(raw, uuid(id), $0, &request) }
       case .setAppActive(let active):
         anyone_workspace_set_app_active_at(raw, active, eventTime, &request)
+      case .setReader(let reading):
+        if let reading {
+          withUnsafePointer(
+            to: AnyoneReading(
+              uuid: uuid(reading.id), core_id: reading.coreID ?? 0, run_us: reading.runUS,
+              version: reading.version)
+          ) { anyone_workspace_set_reader_at(raw, $0, eventTime, &request) }
+        } else {
+          anyone_workspace_set_reader_at(raw, nil, eventTime, &request)
+        }
       case .setSubcallAlerts(let enabled):
         anyone_workspace_set_subcall_alerts(raw, enabled, &request)
       case .setCompanion(let enabled, let threshold, let reminders):
@@ -412,6 +422,7 @@ final class WorkspaceRuntime {
     case closeSession(UUID)
     case renameSession(UUID, String)
     case setAppActive(Bool)
+    case setReader(WorkspaceSnapshot.Reading?)
     case setSubcallAlerts(Bool)
     case setWindowVisible(Bool)
     case setCompanion(Bool, UInt8, CompanionReminders)
@@ -497,7 +508,7 @@ final class WorkspaceRuntime {
       return
     }
     switch command {
-    case .focus, .setAppActive:
+    case .focus, .setAppActive, .setReader, .setWindowVisible:
       // The FFI call only enqueues. Post these events before IO can deliver
       // later activity with a timestamp between the UI event and enqueue.
       let (status, request) = handle.enqueue(command, eventTime: anyone_workspace_event_time())

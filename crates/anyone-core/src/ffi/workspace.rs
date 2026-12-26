@@ -361,6 +361,8 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 title: optional(s.title.as_deref()),
                 lifecycle: s.lifecycle.into(),
                 unread: s.unread,
+                run_us: s.run_us,
+                read_version: s.read_version,
                 core_id: s.core_id.unwrap_or(0),
                 replay: match s.replay_truncated {
                     None => AnyoneReplay::AnyoneNoReplay,

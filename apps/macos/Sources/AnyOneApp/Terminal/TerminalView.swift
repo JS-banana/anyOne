@@ -21,6 +21,17 @@ final class TerminalView: NSView {
   private var workspaceVisible: UUID?
   private var boundCoreID: UInt64?
   private(set) var bindingRevision: UInt64 = 0
+  private struct ReadingFrame {
+    let coreID: UInt64
+    let version: UInt64
+    let binding: UInt64
+    // Keep the acknowledged identity until cancellation so a repeated
+    // workspace snapshot cannot request another presentation of this event.
+    var presented: (@MainActor @Sendable () -> Void)?
+    // A retry of this same event must never accept its old drawable.
+    var attempt: UUID?
+  }
+  private var readingFrame: ReadingFrame?
   private var surfaceAttached = false
   private let daemonURL: URL?
   private let home: URL?
@@ -77,7 +88,13 @@ final class TerminalView: NSView {
   var motionTracking: NSTrackingArea?
   var queuedMousePresses: [UInt32: QueuedMousePress] = [:]
   var heldButtons: [UInt32: AnyoneMouseEvent] = [:]
-  var inputFocused = false
+  var onReadingFocusChanged: (() -> Void)?
+  var inputFocused = false {
+    didSet {
+      if !inputFocused { cancelReadingFrame() }
+      if oldValue != inputFocused { onReadingFocusChanged?() }
+    }
+  }
   var inputSession: TerminalInputSession?
   weak var findBar: TerminalFindBar?
   private var readOnlyOutput = false
@@ -292,6 +309,13 @@ final class TerminalView: NSView {
     var size = viewport
     size.fontSize = fontSize
     guard surface != size || visible != showing || surfaceAttached != attached else { return }
+    if !showing || !attached {
+      cancelReadingFrame()
+    } else {
+      // Resizing invalidates the drawable, even if the view later returns
+      // to its old dimensions. The regular resize draw can take over.
+      readingFrame?.attempt = nil
+    }
     surfaceAttached = attached
     surface = size
     visible = showing
@@ -355,6 +379,7 @@ final class TerminalView: NSView {
       bindSignpost = Log.terminalSignposter.beginInterval("BindToFirstFrame")
     }
     if workspaceSelection != uuid {
+      cancelReadingFrame()
       selectedSnapshotCoreID = nil
       setSessionNotice(nil)
     } else if focusFailed {
@@ -478,6 +503,7 @@ final class TerminalView: NSView {
       }
       return
     }
+    cancelReadingFrame()
     frameCover?.isHidden = false
     releaseTerminalFocus(reportBlur: inputFocused)
     stopInput()
@@ -581,6 +607,57 @@ final class TerminalView: NSView {
     requestFrame()
   }
 
+  func requestReadingFrame(
+    coreID: UInt64, version: UInt64, presented: @escaping @MainActor @Sendable () -> Void
+  ) {
+    guard canRead(coreID) else { return }
+    if let frame = readingFrame, frame.coreID == coreID, frame.version == version,
+      frame.binding == bindingRevision
+    {
+      return
+    }
+    readingFrame = ReadingFrame(
+      coreID: coreID, version: version, binding: bindingRevision, presented: presented)
+    wake()
+  }
+
+  func cancelReadingFrame() { readingFrame = nil }
+
+  private func canRead(_ coreID: UInt64) -> Bool {
+    boundCoreID == coreID && inputSession?.id == coreID && inputFocused
+      && visible && surfaceAttached && !coveredByDetails && !isHiddenOrHasHiddenAncestor
+      && !failed && !stopped && !disconnected && !focusFailed
+  }
+
+  private func beginReadingFrame() -> LiveTerminal.Reading? {
+    // The first submission removes the binding cover. Its normal follow-up
+    // draw can prove visibility without delaying the first frame or input.
+    guard let frame = readingFrame, frame.presented != nil, frame.attempt == nil,
+      frame.binding == bindingRevision, canRead(frame.coreID), !isWorkspaceFrameCovered
+    else { return nil }
+    let attempt = UUID()
+    readingFrame?.attempt = attempt
+    return (
+      frame.coreID,
+      { [weak self] time in
+        DispatchQueue.main.async { [weak self] in
+          guard let self, let current = self.readingFrame, current.attempt == attempt else {
+            return
+          }
+          guard time.isFinite, time > 0, current.binding == self.bindingRevision,
+            self.canRead(current.coreID), self.ready, !self.isWorkspaceFrameCovered
+          else {
+            self.cancelReadingFrame()
+            return
+          }
+          self.readingFrame?.presented = nil
+          self.readingFrame?.attempt = nil
+          current.presented?()
+        }
+      }
+    )
+  }
+
   func requestFrame(
     completed: (@MainActor @Sendable (TerminalRenderer.Outcome?) -> Void)? = nil,
     surface: (@Sendable () -> TerminalRenderer.Surface?)? = nil
@@ -597,15 +674,22 @@ final class TerminalView: NSView {
     let source = DrawableSource(layer: metalLayer)
     let revision = bindingRevision
     let submittedSurface = self.surface
+    let reading = beginReadingFrame()
+    let attempt = reading == nil ? nil : readingFrame?.attempt
     worker.draw(
       surface: surface ?? { source.acquire() }, focused: inputFocused,
       blinkPhase: phase % 2 == 0, suppressCursor: readOnlyOutput || hasMarkedText(),
-      force: force
+      force: force, reading: reading
     ) {
-      [weak self] result in
+      [weak self] result, registered in
       guard let self else {
         completed?(nil)
         return
+      }
+      if !registered, let attempt, self.readingFrame?.attempt == attempt {
+        // A missing drawable or a cached repaint during a VT hold can retry
+        // on the next regular wake. Submission alone never confirms reading.
+        self.readingFrame?.attempt = nil
       }
       if revision == self.bindingRevision, submittedSurface == self.surface {
         self.didDraw(result, phase: phase)
@@ -677,6 +761,7 @@ final class TerminalView: NSView {
   @objc private func timerFired(_ timer: Timer) { wake() }
 
   private func stopCallbacks() {
+    cancelReadingFrame()
     inputNoticeReset?.cancel()
     zoomTask?.cancel()
     reflowTask?.cancel()
@@ -691,6 +776,7 @@ final class TerminalView: NSView {
     guard !stopped, !failed else { return }
     switch notice {
     case .disconnected, .detached:
+      cancelReadingFrame()
       disconnected = true
       resetInputState()
       setSessionNotice(notice)

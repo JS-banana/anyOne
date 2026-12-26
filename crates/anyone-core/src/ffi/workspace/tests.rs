@@ -133,6 +133,8 @@ struct CopiedHistoryRow {
 struct Session {
     id: AnyoneUuid,
     core: u64,
+    run_us: i64,
+    read_version: u64,
     profile: i64,
     visible: bool,
     strings: [Option<String>; 6],
@@ -234,6 +236,8 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                         .map(|s| Session {
                             id: s.uuid,
                             core: s.core_id,
+                            run_us: s.run_us,
+                            read_version: s.read_version,
                             profile: s.profile_id,
                             visible: s.visible,
                             strings: [
@@ -984,10 +988,25 @@ fn workspace_abi_snapshots_commands_and_borrowed_terminal() {
         client.command(|ws, out| {
             anyone_workspace_rename_session(ws, uuid, AnyoneText::borrowed(""), out)
         });
-        client.snapshot(|s| {
+        let focused = client.snapshot(|s| {
             s.focused == Some(uuid)
                 && s.sessions[0].visible
                 && s.sessions[0].strings[4].as_deref() == Some("")
+        });
+        let session = &focused.sessions[0];
+        assert!(session.run_us > 0 && session.read_version > 0);
+        let reading = AnyoneReading {
+            uuid,
+            core_id: core,
+            run_us: session.run_us,
+            version: session.read_version,
+        };
+        client.command(|ws, out| anyone_workspace_set_window_visible(ws, true, out));
+        client.command(|ws, out| {
+            anyone_workspace_set_reader_at(ws, &reading, anyone_workspace_event_time(), out)
+        });
+        client.command(|ws, out| {
+            anyone_workspace_set_reader_at(ws, ptr::null(), anyone_workspace_event_time(), out)
         });
         client.wait(|e| matches!(e, Seen::Dirty(id, true) if *id == core));
         assert!(matches!(
@@ -1454,6 +1473,8 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
         );
         layout!(
             AnyoneWorkspaceSession,
+            run_us,
+            read_version,
             quota_account_id,
             cost_usd,
             observed_effort,
@@ -1478,6 +1499,7 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
             branch,
             has_head
         );
+        layout!(AnyoneReading, uuid, core_id, run_us, version);
         layout!(AnyoneWorkspaceSnapshot, quotas, quota_count);
         layout!(
             AnyoneWorkspaceSnapshot,
@@ -1541,6 +1563,8 @@ fn workspace_session_exposes_observed_usage_during_callback() {
             shell_status: None,
             lifecycle: state::Lifecycle::Ready,
             unread: false,
+            run_us: 7,
+            read_version: 0,
             core_id: None,
             pid: None,
             pid_started_at: None,

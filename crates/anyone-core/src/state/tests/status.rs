@@ -21,6 +21,39 @@ fn app_active(client: &mut Client, active: bool) {
     assert_eq!(client.result(command).unwrap(), Outcome::Done);
 }
 
+fn receipt(s: &SessionSnapshot) -> Reading {
+    Reading {
+        uuid: s.uuid,
+        core_id: s.core_id,
+        run_us: s.run_us,
+        version: s.read_version,
+    }
+}
+
+fn present(client: &mut Client, target: Reading) -> Result<Outcome, Error> {
+    let request = client
+        .workspace
+        .set_reader_at(Some(target), Instant::now())
+        .unwrap();
+    client.result(request)
+}
+
+fn show_test_frame(state: &mut State, uuid: Uuid, at: Instant) {
+    // These event-clock tests drive the state thread directly.
+    state.system.set_visible(true, at);
+    let index = state.index(uuid).unwrap();
+    let s = &mut state.sessions[index];
+    s.core_id = Some(1);
+    s.visible = true;
+    let target = Reading {
+        uuid,
+        core_id: s.core_id,
+        run_us: s.run_us(),
+        version: s.read_version,
+    };
+    state.set_reader(Some(target), at).unwrap();
+}
+
 fn status_after(
     client: &mut Client,
     uuid: Uuid,
@@ -264,10 +297,55 @@ fn codex_reports_drive_lifecycle_unread_notifications_and_sleep() {
     assert!(s.last_error.is_none());
 
     select(&mut client, uuid);
+    assert!(
+        stored_unread(),
+        "selection alone does not render the terminal"
+    );
     app_active(&mut client, true);
+    assert!(stored_unread(), "Settings can be the key window");
+    let show = client.workspace.set_visible(uuid, true).unwrap();
+    client.result(show).unwrap();
+    let (snapshot, ..) = client.snapshot(|snap| {
+        snap.app_active
+            && snap.focused == Some(uuid)
+            && session(snap, uuid).is_some_and(|s| s.visible && s.read_version != 0)
+    });
+    let old = receipt(session(&snapshot, uuid).unwrap());
+    assert!(
+        present(&mut client, old).is_err(),
+        "an occluded window has no reader"
+    );
+    let show = client.workspace.set_window_visible(true).unwrap();
+    client.result(show).unwrap();
+    assert_eq!(present(&mut client, old).unwrap(), Outcome::Done);
+    assert!(!stored_unread());
     send(&client, b"idle\n");
     let (_, s) = status_after(&mut client, uuid, s.last_active_at, Lifecycle::Ready);
-    assert!(!s.unread);
+    assert!(s.unread);
+    assert!(present(&mut client, old).is_err());
+    assert!(
+        present(
+            &mut client,
+            Reading {
+                run_us: 0,
+                ..receipt(&s)
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        present(
+            &mut client,
+            Reading {
+                core_id: None,
+                ..receipt(&s)
+            }
+        )
+        .is_err()
+    );
+    assert!(stored_unread());
+    assert_eq!(present(&mut client, receipt(&s)).unwrap(), Outcome::Done);
+    assert!(!stored_unread());
     assert_no_notices(&mut client);
     app_active(&mut client, false);
     send(&client, b"round\n");
@@ -276,6 +354,8 @@ fn codex_reports_drive_lifecycle_unread_notifications_and_sleep() {
     notice(&mut client, uuid, "codex · 已完成");
     let last_active_at = s.last_active_at;
     app_active(&mut client, true);
+    assert!(stored_unread());
+    assert_eq!(present(&mut client, receipt(&s)).unwrap(), Outcome::Done);
     let (snapshot, ..) = client.snapshot(|s| {
         s.app_active
             && s.focused == Some(uuid)
@@ -490,6 +570,7 @@ fn delayed_focus_commands_use_the_event_clock_between_frames() {
     // the combined summary. B became focused between the two report pairs.
     state.command(1, Action::SetAppActive(true, at(0)));
     state.command(2, Action::Focus(uuid, at(1)));
+    show_test_frame(&mut state, uuid, at(2));
     state.command(3, Action::Focus(other, at(20)));
     let report = |state, kind, ms| io::StatusChange {
         status: ProgramStatus {
@@ -786,6 +867,10 @@ fn shell_is_ready_and_process_exit_errors_retain_the_cause() {
             (code, signal)
         );
         assert_eq!(error.last_error.as_deref(), Some(reason.as_str()));
+        assert!(
+            error.unread,
+            "a new exit error needs attention until viewed"
+        );
     }
 }
 
@@ -843,8 +928,10 @@ fn activity_watermark_preserves_delayed_auth_and_checks_each_terminal_notificati
     let at = |ms| base + Duration::from_millis(ms);
     state.command(1, Action::Focus(uuid, at(0)));
     state.command(2, Action::SetAppActive(true, at(1)));
+    show_test_frame(&mut state, uuid, at(2));
     state.command(3, Action::SetAppActive(false, at(10)));
     state.command(4, Action::SetAppActive(true, at(20)));
+    show_test_frame(&mut state, uuid, at(20));
     state.command(5, Action::SetAppActive(false, at(30)));
     state.sessions[0].pending_auth = Some((
         io::StatusChange {

@@ -88,9 +88,11 @@ final class TerminalRenderer {
     var cells: (any MTLBuffer)?
   }
 
+  typealias Presentation = @Sendable (CFTimeInterval) -> Void
+
   struct Surface {
     let texture: any MTLTexture
-    var present: ((any MTLCommandBuffer) -> Void)?
+    var present: ((any MTLCommandBuffer, Presentation?) -> Void)?
   }
 
   enum Outcome: Sendable {
@@ -172,22 +174,29 @@ final class TerminalRenderer {
   func draw(
     runtime: OpaquePointer, id: UInt64, grid: TerminalGrid, fonts: TerminalFonts,
     focused: Bool, blinkPhase: Bool, suppressCursor: Bool = false, force: Bool = false,
-    cursorStyleOverride: UInt8? = nil, surface: () -> Surface?
+    cursorStyleOverride: UInt8? = nil, takePresentation: (() -> Presentation)? = nil,
+    surface: () -> Surface?
   ) throws -> Outcome {
     guard atlas != nil else { throw TerminalRenderError.resource }
     // Skip the interval state entirely unless signposts are being recorded.
     let signposter = Log.terminalSignposter
     let signpost = signposter.isEnabled ? signposter.beginInterval("DrawFrame") : nil
     defer { if let signpost { signposter.endInterval("DrawFrame", signpost) } }
-    if frameSession != id {
+    let switching = frameSession != id
+    if switching {
       // The ring contains the previous session's cells. Re-copy the new
       // session's cached frame even if it has no VT dirt; keep the atlas.
       latest = nil
       paintedCursor = nil
       pending = false
-      _ = anyone_session_request_frame_copy(runtime, id)
       frameSession = id
     }
+    if switching || takePresentation != nil {
+      // A receipt needs a copy made after the request. A forced repaint of
+      // cached cells alone can still be showing the previous synchronized block.
+      _ = anyone_session_request_frame_copy(runtime, id)
+    }
+    var copied = false
     let slot = ring[next]
     slot.available.wait()
     do {
@@ -232,6 +241,7 @@ final class TerminalRenderer {
           info.missing = nil
           info.missing_count = 0
           latest = (next, info)
+          copied = true
           next = (next + 1) % ring.count
           pending = true
         case UInt32(AnyoneRenderUnknownSession.rawValue):
@@ -261,7 +271,8 @@ final class TerminalRenderer {
         frame: info, metrics: fonts.metrics, scale: fonts.scale, textFace: fonts.textFace,
         cells: cells)
       let command = try encode(
-        target, info: info, slot: drawingSlot, showCursor: showCursor, atlas: atlas!)
+        target, info: info, slot: drawingSlot, showCursor: showCursor, atlas: atlas!,
+        presented: copied && target.present != nil ? takePresentation?() : nil)
       lastCommand = command
       pending = false
       paintedCursor = showCursor
@@ -277,7 +288,8 @@ final class TerminalRenderer {
   }
 
   private func encode(
-    _ target: Surface, info: AnyoneFrame, slot: Slot, showCursor: Bool, atlas: TerminalGlyphAtlas
+    _ target: Surface, info: AnyoneFrame, slot: Slot, showCursor: Bool, atlas: TerminalGlyphAtlas,
+    presented: Presentation?
   ) throws -> any MTLCommandBuffer {
     let metrics = atlas.slots.metrics
     let pass = MTLRenderPassDescriptor()
@@ -323,7 +335,7 @@ final class TerminalRenderer {
       encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: count)
     }
     encoder.endEncoding()
-    target.present?(command)
+    target.present?(command, presented)
     let available = slot.available
     command.addCompletedHandler { _ in available.signal() }
     command.commit()

@@ -129,6 +129,8 @@ fn session(row: u8, variant: usize) -> SessionSnapshot {
         shell_agent,
         shell_status,
         unread: bit([true, false, false]),
+        run_us: [34, i64::MAX, 1][row as usize],
+        read_version: [42, u64::MAX, 0][row as usize],
         core_id: [Some(33), Some(u64::MAX), None][row as usize],
         replay_truncated: [Some(false), Some(true), None][row as usize],
         pid: None,

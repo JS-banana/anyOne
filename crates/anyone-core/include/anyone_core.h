@@ -664,6 +664,14 @@ typedef struct {
   AnyoneLifecycle lifecycle;
   bool unread;
   /**
+   * Stable identity of the current dispatch, in Unix microseconds.
+   */
+  int64_t run_us;
+  /**
+   * Zero until this attachment or end page can receive a read receipt.
+   */
+  uint64_t read_version;
+  /**
    * Zero when not attached to the core runtime.
    */
   uint64_t core_id;
@@ -1068,6 +1076,13 @@ typedef struct {
    */
   int64_t started_us;
 } AnyoneFinishedRun;
+
+typedef struct {
+  AnyoneUuid uuid;
+  uint64_t core_id;
+  int64_t run_us;
+  uint64_t version;
+} AnyoneReading;
 
 typedef struct {
   AnyoneText version;
@@ -1577,6 +1592,19 @@ AnyoneStatus anyone_workspace_focus(const AnyoneWorkspace *ws, AnyoneUuid uuid, 
  * Capture an event time in the same monotonic clock as PTY reports, in ns.
  */
 uint64_t anyone_workspace_event_time(void);
+
+/**
+ * Acknowledge a presented event or clear reading focus with NULL.
+ * Reading never starts or attaches a session.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, an optional readable snapshot identity,
+ * a timestamp from anyone_workspace_event_time and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_reader_at(const AnyoneWorkspace *ws,
+                                            const AnyoneReading *reading,
+                                            uint64_t event_time,
+                                            uint64_t *request);
 
 /**
  * Queues focus with a timestamp from anyone_workspace_event_time.

@@ -784,8 +784,10 @@ struct WorkspaceSidebar: View {
     let low = state.lowBalances[row.id]
     let replaceTime = width < 314 || hint != nil || row.directoryLabel != nil
     let status =
-      row.displaced ? "已在别处打开" : row.status.unreadResult ? "已完成 · 未读" : row.status.text
+      row.displaced
+      ? "已在别处打开" : row.status.unreadResult ? "本轮结束 · 未读" : row.errorDetail ?? row.status.text
     let pillLeading = DesignTokens.SidebarGeometry.pillLeadingInList
+    // A fixed timestamp needs no recurring refresh while the sidebar is idle.
     let timestamp = row.lastActive.formatted(date: .abbreviated, time: .shortened)
     let animateDot = row.status.running && state.showsFlow(reduceMotion: reduceMotion)
     return Button {

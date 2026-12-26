@@ -10,6 +10,12 @@ final class WorkspaceTerminalPane: ThemePane {
   var onEndAction: ((WorkspaceSnapshot.FinishedRun, AgentEnd.Action) -> Void)?
   var agentEnd: AgentEnd? { endHost?.rootView.end }
 
+  var endPageVisible: Bool {
+    guard let endHost, endHost.rootView.end.showsPage else { return false }
+    return endHost.window != nil && !endHost.isHiddenOrHasHiddenAncestor
+      && !endHost.visibleRect.isEmpty
+  }
+
   func containsEndControl(_ responder: NSResponder?) -> Bool {
     guard let endHost, let view = responder as? NSView else { return false }
     return view === endHost || view.isDescendant(of: endHost)

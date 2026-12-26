@@ -108,7 +108,8 @@ import Testing
       exitCode: 35, exitSignal: nil, lastError: "error-0", recoveryConfirmation: false,
       adopted: true,
       visible: false, displaced: true, createdAt: date(1_700_000_000_036),
-      lastActiveAt: date(1_700_000_000_037), finishedRunUS: 34, exitScreenEmpty: true,
+      lastActiveAt: date(1_700_000_000_037), runUS: 34, readVersion: 42,
+      finishedRunUS: 34, exitScreenEmpty: true,
       remainingProcesses: false, verifyingExit: true, extraRunningSubcalls: 38,
       usage: .init(
         observedModel: "observed-model-0", observedEffort: "observed-effort-0",
@@ -131,7 +132,8 @@ import Testing
       replay: AnyoneReplayTruncated.rawValue, exitCode: nil,
       exitSignal: Int32.max, lastError: long("error"), recoveryConfirmation: true,
       visible: false, displaced: true, createdAt: date(Int64.max),
-      lastActiveAt: date(Int64.max - 1), finishedRunUS: Int64.max, exitScreenEmpty: false,
+      lastActiveAt: date(Int64.max - 1), runUS: .max, readVersion: .max,
+      finishedRunUS: Int64.max, exitScreenEmpty: false,
       remainingProcesses: true, verifyingExit: true, extraRunningSubcalls: -1,
       usage: extremeUsage, shellAgent: nil)
     // An empty title stays apart from an absent model.
@@ -140,7 +142,8 @@ import Testing
       effort: nil, optionAsAlt: AnyoneAltBoth.rawValue, title: "",
       lifecycle: AnyoneClosing.rawValue, unread: false, coreID: nil, exitCode: nil,
       exitSignal: nil, lastError: nil, recoveryConfirmation: false, visible: true,
-      displaced: false, createdAt: date(.min), lastActiveAt: date(0), exitScreenEmpty: true,
+      displaced: false, createdAt: date(.min), lastActiveAt: date(0), runUS: 1,
+      exitScreenEmpty: true,
       remainingProcesses: true, verifyingExit: true)
     return [ordinary, extreme, absent]
   }()

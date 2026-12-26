@@ -244,8 +244,9 @@ struct CompanionTests {
     let request = row(a, AnyoneWaitingQuestion.rawValue)
     let warning = row(b, AnyoneRunning.rawValue, core: 20)
     let running = row(UUID(), AnyoneRunning.rawValue, core: 30)
-    let error = row(UUID(), AnyoneError.rawValue, core: 40)
-    var exited = WorkspaceSnapshot.Session.make(lifecycle: AnyoneError.rawValue, exitCode: 7)
+    let error = row(UUID(), AnyoneError.rawValue, core: 40, unread: true)
+    var exited = WorkspaceSnapshot.Session.make(
+      lifecycle: AnyoneError.rawValue, unread: true, exitCode: 7)
     exited.finishedRunUS = 123
     var unread = row(UUID(), AnyoneReady.rawValue, core: 50, unread: true)
     unread.extraRunningSubcalls = 1
@@ -265,6 +266,18 @@ struct CompanionTests {
     #expect(items.first { $0.id == error.id }?.detail.contains("运行中报错") == true)
     #expect(items.first { $0.id == b }?.detail.contains("3 条") == true)
     #expect(items.first { $0.id == unread.id }?.detail.contains("1 个子调用运行中") == true)
+  }
+
+  @Test func readErrorsKeepTheirReasonButOnlyCliSignalsCanClearARequest() throws {
+    let viewed = WorkspaceSnapshot.Session.make(
+      id: a, lifecycle: AnyoneError.rawValue, unread: false, exitCode: 7)
+    let waiting = row(b, AnyoneWaitingPermission.rawValue, unread: false)
+    let errors = WorkspaceSidebarContent(snapshot: snapshot([viewed]), collapsed: [1])
+    #expect(errors.activity.waiting.isEmpty && errors.bridge.first?.status == .quiet)
+    let detail = try #require(errors.groups.first?.sessions.first?.errorDetail)
+    #expect(detail.contains("退出码 7"))
+    let combined = WorkspaceSidebarContent(snapshot: snapshot([viewed, waiting]), collapsed: [1])
+    #expect(combined.activity.waiting == [b] && combined.bridge.first?.status == .waiting)
   }
 
   @Test func staleWarningCannotRedirectTheListOrWelcomePageToANewChild() throws {
@@ -297,7 +310,8 @@ struct CompanionTests {
     _ = NSApplication.shared
     let main = MainWindow(size: .init(width: 820, height: 560), instance: .isolated(51))
     defer { main.window.close() }
-    var ended = WorkspaceSnapshot.Session.make(id: a, lifecycle: AnyoneError.rawValue, exitCode: 7)
+    var ended = WorkspaceSnapshot.Session.make(
+      id: a, lifecycle: AnyoneError.rawValue, unread: true, exitCode: 7)
     ended.finishedRunUS = 1_000
     let request = row(b, AnyoneWaitingAuth.rawValue)
     let source = snapshot([ended, request])
@@ -624,7 +638,7 @@ struct CompanionTests {
         .make(projectID: 4, lifecycle: AnyoneRunning.rawValue, displaced: true),
         .make(projectID: 3, unread: true), .make(projectID: 2, agentKind: "shell"), shell,
         row(a, AnyoneRunning.rawValue), row(b, AnyoneWaitingQuestion.rawValue),
-        .make(projectID: 6, lifecycle: AnyoneError.rawValue, exitCode: 1),
+        .make(projectID: 6, lifecycle: AnyoneError.rawValue, unread: true, exitCode: 1),
       ])
     let content = WorkspaceSidebarContent(snapshot: source, collapsed: [1, 2, 3, 4, 5, 6])
     #expect(content.visibleSessions.isEmpty)

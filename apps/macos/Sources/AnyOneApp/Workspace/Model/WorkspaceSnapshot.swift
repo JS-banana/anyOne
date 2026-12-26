@@ -29,6 +29,13 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let startedUS: Int64
   }
 
+  struct Reading: Equatable, Sendable {
+    let id: UUID
+    let coreID: UInt64?
+    let runUS: Int64
+    let version: UInt64
+  }
+
   struct Session: Equatable, Sendable, Identifiable {
     let id: UUID
     let projectID: Int64
@@ -52,6 +59,8 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let displaced: Bool
     let createdAt: Date
     let lastActiveAt: Date
+    var runUS: Int64 = 0
+    var readVersion: UInt64 = 0
     var finishedRunUS: Int64 = 0
     var exitScreenEmpty = false
     var remainingProcesses = false
@@ -63,6 +72,11 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     var finishedRun: FinishedRun? {
       guard finishedRunUS > 0 && !displaced else { return nil }
       return FinishedRun(id: id, startedUS: finishedRunUS)
+    }
+
+    var reading: Reading? {
+      guard runUS > 0, readVersion != 0, !displaced, !verifyingExit else { return nil }
+      return Reading(id: id, coreID: coreID, runUS: runUS, version: readVersion)
     }
 
     var displayedAgent: String { shellAgent?.kind ?? agentKind }
@@ -216,6 +230,7 @@ extension WorkspaceSnapshot {
         visible: $0.visible, displaced: $0.displaced,
         createdAt: Date(timeIntervalSince1970: Double($0.created_at) / 1000),
         lastActiveAt: Date(timeIntervalSince1970: Double($0.last_active_at) / 1000),
+        runUS: $0.run_us, readVersion: $0.read_version,
         finishedRunUS: $0.finished_run_us, exitScreenEmpty: $0.exit_screen_empty,
         remainingProcesses: $0.remaining_processes, verifyingExit: $0.verifying_exit,
         extraRunningSubcalls: $0.extra_running_subcalls,

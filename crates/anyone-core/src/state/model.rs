@@ -54,7 +54,7 @@ pub(super) struct Session {
     pub queued_launch: Option<Box<git::LaunchDirectory>>,
     pub agy_auth_grace: Option<Instant>,
     pub pending_auth: Option<(io::StatusChange, bool)>,
-    pub last_viewed: Option<Instant>,
+    pub read_version: u64,
     pub vendor_lookup: metadata::VendorLookup,
     pub title_scan: crate::agents::TitleScan,
     pub terminal_title: Option<String>,
@@ -85,7 +85,7 @@ impl Session {
             queued_launch: None,
             agy_auth_grace,
             pending_auth: None,
-            last_viewed: None,
+            read_version: 1,
             vendor_lookup: metadata::VendorLookup::default(),
             title_scan: crate::agents::TitleScan::default(),
             terminal_title: None,
@@ -129,11 +129,26 @@ impl Session {
         {
             return None;
         }
-        Some(
-            row.dispatched_at
-                .unwrap_or_else(|| row.created_at.saturating_mul(1000))
-                .max(1),
-        )
+        Some(self.run_us())
+    }
+
+    pub(super) fn run_us(&self) -> i64 {
+        self.row
+            .dispatched_at
+            .unwrap_or_else(|| self.row.created_at.saturating_mul(1000))
+            .max(1)
+    }
+
+    pub(super) fn readable(&self) -> bool {
+        !self.row.closing
+            && !self.replaying
+            && !self.displaced
+            && !self.check_exit_screen
+            && self.lifecycle() != Lifecycle::Dormant
+            && ((self.visible && self.core_id.is_some())
+                || (self.finished_run().is_some()
+                    && (self.exit_screen_empty
+                        || (self.remote.is_none() && self.core_id.is_none()))))
     }
 
     pub(super) fn has_background_work(&self) -> bool {
@@ -168,6 +183,7 @@ pub(super) struct State {
     pub quotas: store::quotas::Quotas,
     pub focused: Option<Uuid>,
     pub app_active: bool,
+    pub reader: Option<Reading>,
     pub foreground: Vec<(Instant, Option<Uuid>)>,
     pub activity_delivered: Option<Instant>,
     pub hydrated: Option<env::Hydrated>,
@@ -239,6 +255,7 @@ impl State {
             inspections: history::Inspections::default(),
             focused: None,
             app_active: false,
+            reader: None,
             foreground: Vec::new(),
             activity_delivered: None,
             git_thread: None,
@@ -682,11 +699,12 @@ impl State {
             || s.row.spawn_uncertain
         {
             let last_active_at = now()?;
+            let unread = s.row.unread || (newly_ended && error.is_some());
             self.store.record_exit(
                 &s.row.id,
                 store::SessionStatus {
                     state: lifecycle.as_str(),
-                    unread: s.row.unread,
+                    unread,
                     last_active_at,
                 },
                 code,
@@ -694,6 +712,10 @@ impl State {
                 error.as_deref(),
             )?;
             s.row.state = lifecycle.as_str().into();
+            if newly_ended {
+                s.read_version += 1;
+            }
+            s.row.unread = unread;
             s.row.last_active_at = last_active_at;
             s.row.last_exit_code = code;
             s.row.last_exit_signal = signal;

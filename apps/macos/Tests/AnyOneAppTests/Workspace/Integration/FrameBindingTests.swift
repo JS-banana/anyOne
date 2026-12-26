@@ -9,6 +9,209 @@ import os
 @testable import AnyOneApp
 
 extension WorkspaceIntegrationTests {
+  @Test @MainActor func synchronizedOutputCannotConfirmARepaintOfCachedCells() async throws {
+    try await withWorkspaceWindow(connectWindow: false) { _, workspace, project, preset, _ in
+      let created = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let uuid) = created else { throw WorkspaceTestError.unexpectedOutcome }
+      _ = try await submit(.setVisible(uuid, true), to: workspace)
+      let id = try #require(workspace.snapshot?.sessions.first { $0.id == uuid }?.coreID)
+      let runtime = try #require(workspace.terminalRuntime)
+      try await waitForTerminalModes(runtime, readyText: [(id, project.name)])
+      try await Task.detached {
+        let input = TerminalInputSession(runtime: runtime, id: id)
+        let renderer = try TerminalRenderer()
+        let fonts = TerminalFonts(scale: 1)
+        let grid = TerminalGrid(cols: 100, rows: 30)
+        let size = fonts.metrics.surfaceSize(grid)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+          pixelFormat: TerminalRenderer.pixelFormat, width: size.x, height: size.y, mipmapped: false
+        )
+        descriptor.usage = .renderTarget
+        let texture = try #require(renderer.device.makeTexture(descriptor: descriptor))
+        try renderer.configure(runtime: runtime.raw, fonts: fonts)
+        var observed = 0
+        func paint(_ receipt: TerminalRenderer.Presentation? = nil) throws
+          -> TerminalRenderer.Outcome
+        {
+          try renderer.draw(
+            runtime: runtime.raw, id: id, grid: grid, fonts: fonts,
+            focused: false, blinkPhase: true, force: true,
+            takePresentation: receipt.map { callback in { callback } }
+          ) {
+            TerminalRenderer.Surface(texture: texture) { _, handler in
+              if handler != nil { observed += 1 }
+            }
+          }
+        }
+        guard case .submitted = try paint() else { throw WorkspaceTestError.unexpectedOutcome }
+        input.send(.text("\u{1b}[?2026hheld-output"))
+        try #require(pollOnWorker { screenText(runtime.raw, id)?.contains("held-output") == true })
+        // A normal forced repaint may use the old surface during a VT hold.
+        guard case .submitted = try paint(), case .submitted = try paint({ _ in }) else {
+          throw WorkspaceTestError.unexpectedOutcome
+        }
+        #expect(observed == 0)
+        input.send(.text("\u{1b}[?2026lready-output"))
+        try #require(pollOnWorker { screenText(runtime.raw, id)?.contains("ready-output") == true })
+        guard case .submitted = try paint({ _ in }) else {
+          throw WorkspaceTestError.unexpectedOutcome
+        }
+        #expect(observed == 1)
+      }.value
+    }
+  }
+
+  @Test @MainActor func readingReceiptsBelongToTheRequestedVisibleFrame() async throws {
+    try await withWorkspaceWindow(connectWindow: false) { _, workspace, project, preset, cwd in
+      let (a, b) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      // There is no display link on this detached view. Drive real Metal
+      // encoding, then deliver synthetic scanout results in a controlled order.
+      let view = TerminalView(workspace: workspace)
+      let result: Result<Void, any Error>
+      do {
+        let size = TerminalSurfaceSize(width: 900, height: 525, scale: 1)
+        view.updateSurface(size, attached: true, showing: true)
+        view.bind(to: a)
+        view.setInputFocused(true)
+        let core = try await waitForBinding(a, view: view, workspace: workspace)
+        try await waitForTerminalModes(
+          try #require(workspace.terminalRuntime), readyText: [(core, project.name)])
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+          pixelFormat: TerminalRenderer.pixelFormat, width: size.width, height: size.height,
+          mipmapped: false)
+        descriptor.usage = .renderTarget
+        let target = OffscreenTexture(
+          value: try #require(device.makeTexture(descriptor: descriptor)))
+        let receipts = OSAllocatedUnfairLock(initialState: [TerminalRenderer.Presentation]())
+        let surface: @Sendable () -> TerminalRenderer.Surface? = {
+          TerminalRenderer.Surface(texture: target.value) { _, presented in
+            if let presented { receipts.withLock { $0.append(presented) } }
+          }
+        }
+        var confirmed: [UInt64] = []
+        @MainActor func request(_ version: UInt64) {
+          view.requestReadingFrame(coreID: core, version: version) {
+            #expect(Thread.isMainThread)
+            confirmed.append(version)
+          }
+        }
+        @MainActor func submitFrame() async throws -> TerminalRenderer.Presentation {
+          guard case .submitted = await draw(view, surface: surface) else {
+            throw WorkspaceTestError.unexpectedOutcome
+          }
+          return try #require(receipts.withLock { $0.popLast() })
+        }
+        @MainActor func deliver(_ receipt: TerminalRenderer.Presentation, time: CFTimeInterval = 1)
+          async
+        {
+          receipt(time)
+          await withCheckedContinuation { next in DispatchQueue.main.async { next.resume() } }
+        }
+
+        request(1)
+        try #require(view.isWorkspaceFrameCovered)
+        _ = await draw(view, surface: surface)
+        #expect(!view.isWorkspaceFrameCovered && receipts.withLock { $0.isEmpty })
+        guard case .noSurface = await draw(view, surface: { nil }) else {
+          throw WorkspaceTestError.unexpectedOutcome
+        }
+        let dropped = try await submitFrame()
+        #expect(confirmed.isEmpty)
+        await deliver(dropped, time: 0)
+        #expect(confirmed.isEmpty)
+
+        // Re-arming after a dropped drawable is explicit. The same version
+        // coalesces both before submission and while waiting for presentation.
+        request(1)
+        request(1)
+        let current = try await submitFrame()
+        request(1)
+        view.wake(force: true)
+        _ = await draw(view, surface: surface)
+        #expect(receipts.withLock { $0.isEmpty } && confirmed.isEmpty)
+        await deliver(dropped)
+        #expect(confirmed.isEmpty)
+        await deliver(current)
+        await deliver(current)
+        request(1)
+        _ = await draw(view, surface: surface)
+        #expect(confirmed == [1] && receipts.withLock { $0.isEmpty })
+
+        // A draw already on the render queue cannot satisfy a later request.
+        view.wake(force: true)
+        await withCheckedContinuation { done in
+          view.requestFrame(completed: { _ in done.resume() }, surface: surface)
+          request(2)
+        }
+        #expect(receipts.withLock { $0.isEmpty })
+        let old = try await submitFrame()
+        request(3)
+        let next = try await submitFrame()
+        await deliver(old)
+        #expect(confirmed == [1])
+        await deliver(next)
+        #expect(confirmed == [1, 3])
+
+        request(4)
+        let cancelled = try await submitFrame()
+        cancelled(1)  // Already reported by Metal, still queued for the main actor.
+        view.cancelReadingFrame()
+        request(4)
+        let replacement = try await submitFrame()
+        await deliver(cancelled)
+        #expect(confirmed == [1, 3])
+        await deliver(replacement)
+        #expect(confirmed == [1, 3, 4])
+
+        request(5)
+        let blurred = try await submitFrame()
+        view.setInputFocused(false)
+        view.setInputFocused(true)
+        await deliver(blurred)
+        request(6)
+        let hidden = try await submitFrame()
+        view.updateSurface(size, attached: true, showing: false)
+        view.updateSurface(size, attached: true, showing: true)
+        await deliver(hidden)
+        request(7)
+        let resized = try await submitFrame()
+        view.updateSurface(.init(width: 850, height: 525, scale: 1), attached: true, showing: true)
+        view.updateSurface(size, attached: true, showing: true)
+        let correctSize = try await submitFrame()
+        await deliver(resized)
+        #expect(confirmed == [1, 3, 4])
+        await deliver(correctSize)
+        #expect(confirmed == [1, 3, 4, 7])
+
+        request(8)
+        let priorBinding = try await submitFrame()
+        view.bind(to: b)
+        _ = try await waitForBinding(b, view: view, workspace: workspace)
+        request(8)
+        _ = await draw(view, surface: surface)
+        _ = await draw(view, surface: surface)
+        #expect(receipts.withLock { $0.isEmpty })
+        view.bind(to: a)
+        _ = try await waitForBinding(a, view: view, workspace: workspace)
+        _ = await draw(view, surface: surface)
+        request(8)
+        let failed = try await submitFrame()
+        await deliver(priorBinding)
+        workspace.terminalEvent?(.notice(0, .runtimeFailed))
+        await deliver(failed)
+        #expect(view.failed && confirmed == [1, 3, 4, 7])
+        result = .success(())
+      } catch {
+        result = .failure(error)
+      }
+      await withCheckedContinuation { done in view.stop { done.resume() } }
+      try result.get()
+    }
+  }
+
   @Test @MainActor func workspaceOpensAndSwitchesResidentTerminalFrames() async throws {
     try await withDaemonHome { home in
       let fixtures = await onUtility { Result { try workspaceFixtures(in: home) } }
@@ -261,7 +464,7 @@ extension WorkspaceIntegrationTests {
     let offscreen = OffscreenTexture(value: texture)
     let presented = OSAllocatedUnfairLock(initialState: Optional<Bool>.none)
     let submission = await draw(view) {
-      TerminalRenderer.Surface(texture: offscreen.value) { command in
+      TerminalRenderer.Surface(texture: offscreen.value) { command, _ in
         // Simulate WindowServer skipping scanout after a Metal submission.
         command.addCompletedHandler { _ in presented.withLock { $0 = false } }
       }

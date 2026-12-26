@@ -96,6 +96,7 @@ pub(super) enum Action {
     SetAutoArchive(bool),
     RenameSession(Uuid, String),
     SetAppActive(bool, Instant),
+    SetReader(Option<Reading>, Instant),
     SetSubcallAlerts(bool),
     SetWindowVisible(bool),
     SetSystemMetrics(bool),
@@ -337,6 +338,14 @@ impl Workspace {
         self.submit(Action::SetWindowVisible(visible))
     }
 
+    pub(crate) fn set_reader_at(
+        &self,
+        reader: Option<Reading>,
+        at: Instant,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::SetReader(reader, at))
+    }
+
     pub fn set_companion(&self, settings: Option<CompanionSettings>) -> Result<CommandId, Error> {
         self.submit(Action::SetCompanion(settings))
     }
@@ -443,8 +452,16 @@ impl State {
                     self.push.pending = true;
                 }
                 self.system.set_visible(visible, Instant::now());
+                if !visible {
+                    self.record_foreground(Instant::now());
+                }
                 self.subcalls.detail_hidden = !visible;
                 self.complete(request, Ok(Outcome::Done));
+                return;
+            }
+            Action::SetReader(reader, at) => {
+                let result = self.set_reader(reader, at).map(|()| Outcome::Done);
+                self.complete(request, result);
                 return;
             }
             Action::FollowTimeline(id, subscription) => {
@@ -582,6 +599,9 @@ impl State {
                     self.runtime.visible(id, visible).map_err(Error::Runtime)?;
                 }
                 s.visible = visible;
+                if !visible {
+                    self.record_foreground(Instant::now());
+                }
             }
             Action::CloseSession(uuid) => self.close_session(uuid)?,
             Action::RenameSession(uuid, title) => {
@@ -599,9 +619,6 @@ impl State {
                 self.subcalls.alerts_since = enabled.then(model::now).transpose()?;
             }
             Action::SetAppActive(active, at) => {
-                if active && let Some(index) = self.focused.and_then(|id| self.index(id).ok()) {
-                    self.clear_unread(index, at)?;
-                }
                 self.app_active = active;
                 self.record_foreground(at);
             }
@@ -620,6 +637,7 @@ impl State {
             | Action::ConfirmRecovery(..)
             | Action::FinishExited(..)
             | Action::SetWindowVisible(..)
+            | Action::SetReader(..)
             | Action::SetSystemMetrics(..)
             | Action::SetAutoArchive(..)
             | Action::FollowSubcall(..)
