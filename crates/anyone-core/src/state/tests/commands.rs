@@ -373,16 +373,13 @@ fn terminal_uses_only_the_current_default_shell_even_after_profile_id_reuse() {
     assert_eq!(client.result(other).unwrap(), Outcome::Profile(shell));
     let missing = client
         .workspace
-        .queue_terminal(project, PathBuf::new(), false)
+        .queue_terminal(project, PathBuf::new())
         .unwrap();
     assert!(matches!(
         client.result(missing),
         Err(Error::MissingTerminalProfile)
     ));
-    let removed_project = client
-        .workspace
-        .queue_terminal(-1, PathBuf::new(), true)
-        .unwrap();
+    let removed_project = client.workspace.queue_terminal(-1, PathBuf::new()).unwrap();
     assert!(matches!(
         client.result(removed_project),
         Err(Error::NotFound)
@@ -397,10 +394,7 @@ fn terminal_uses_only_the_current_default_shell_even_after_profile_id_reuse() {
         .unwrap();
     assert!(unchanged);
 
-    let request = client
-        .workspace
-        .queue_terminal(project, PathBuf::new(), true)
-        .unwrap();
+    let request = client.workspace.resolve_launch(missing, true).unwrap();
     let Outcome::Session(first) = client.result(request).unwrap() else {
         panic!("expected terminal after explicit rebuild");
     };
@@ -416,19 +410,38 @@ fn terminal_uses_only_the_current_default_shell_even_after_profile_id_reuse() {
 
     // A confirmation based on a stale missing-preset alert must use the
     // new default rather than copy it or silently resurrect old settings.
+    let remove = client
+        .workspace
+        .remove_profile(created.profile_id.unwrap())
+        .unwrap();
+    client.result(remove).unwrap();
+    let cwd = f.project.join("worktree");
+    fs::create_dir(&cwd).unwrap();
+    let missing = client
+        .workspace
+        .queue_terminal(project, cwd.clone())
+        .unwrap();
+    assert!(matches!(
+        client.result(missing),
+        Err(Error::MissingTerminalProfile)
+    ));
+    let add = client.workspace.add_profile("shell".into()).unwrap();
+    client.result(add).unwrap();
     let add = client.workspace.add_profile("shell".into()).unwrap();
     let Outcome::Profile(profile) = client.result(add).unwrap() else {
         panic!("expected shell profile");
     };
     let change = client.workspace.set_default_profile(profile).unwrap();
     client.result(change).unwrap();
-    let cwd = f.project.join("worktree");
-    fs::create_dir(&cwd).unwrap();
     for rebuild in [true, false] {
-        let request = client
-            .workspace
-            .queue_terminal(project, cwd.clone(), rebuild)
-            .unwrap();
+        let request = if rebuild {
+            client.workspace.resolve_launch(missing, true).unwrap()
+        } else {
+            client
+                .workspace
+                .queue_terminal(project, cwd.clone())
+                .unwrap()
+        };
         let Outcome::Session(id) = client.result(request).unwrap() else {
             panic!("expected terminal session");
         };

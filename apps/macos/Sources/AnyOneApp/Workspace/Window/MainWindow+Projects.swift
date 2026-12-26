@@ -160,26 +160,10 @@ extension MainWindow {
     }
   }
 
-  private func openTerminal(
-    in project: Int64, cwd: String?, revision: UInt64, rebuildIfMissing: Bool = false
-  ) {
-    let completion = trackSessionCreation(in: project, revision: revision)
+  private func openTerminal(in project: Int64, cwd: String, revision: UInt64) {
     workspace?.submit(
-      .createTerminal(projectID: project, cwd: cwd, rebuildIfMissing: rebuildIfMissing)
-    ) { [weak self] result in
-      guard !rebuildIfMissing, case .failure(.missingTerminal) = result else {
-        completion(result)
-        return
-      }
-      guard let self, self.selectionRevision == revision, self.window.isVisible,
-        self.window.attachedSheet == nil
-      else { return }
-      let alert = Self.missingTerminalAlert(instance: self.window.instance)
-      alert.beginSheetModal(for: self.window) { [weak self] response in
-        guard response == .alertSecondButtonReturn else { return }
-        self?.openTerminal(in: project, cwd: cwd, revision: revision, rebuildIfMissing: true)
-      }
-    }
+      .createTerminal(projectID: project, cwd: cwd),
+      completion: trackSessionCreation(in: project, cwd: cwd, revision: revision))
   }
 
   static func missingTerminalAlert(instance: WorkspaceInstance = .standard) -> NSAlert {
@@ -281,17 +265,22 @@ extension MainWindow {
 
   func createSession(project: Int64, cwd: String? = nil, profile: Int64) {
     guard let workspace else { return }
+    let cwd = cwd ?? launchDirectory(for: project)
     workspace.submit(
       .createSession(projectID: project, cwd: cwd, profileID: profile),
-      completion: trackSessionCreation(in: project))
+      completion: trackSessionCreation(in: project, cwd: cwd))
   }
 
-  func trackSessionCreation(in project: Int64, revision: UInt64? = nil)
+  func trackSessionCreation(in project: Int64, cwd: String? = nil, revision: UInt64? = nil)
     -> WorkspaceRuntime.Completion
   {
     let revision = revision ?? advanceSelectionRevision()
     return { [weak self] result in
       switch result {
+      case .success(.launchReview(let request, let review)):
+        self?.reviewCreation(request, review, project: project, cwd: cwd, revision: revision)
+      case .success(.rebuildTerminal(let request)):
+        self?.reviewCreation(request, nil, project: project, cwd: cwd, revision: revision)
       case .success(.session(let id)):
         guard let self, self.selectionRevision == revision else { return }
         if let created = self.snapshotValue?.sessions.first(where: { $0.id == id }) {
@@ -310,13 +299,38 @@ extension MainWindow {
     }
   }
 
+  private func reviewCreation(
+    _ request: UInt64, _ review: LaunchReview?, project: Int64, cwd: String?, revision: UInt64
+  ) {
+    guard let workspace else { return }
+    guard selectionRevision == revision, window.isVisible, canOpenDirectoryPanel else {
+      workspace.submit(.resolveLaunch(request, false))
+      return
+    }
+    let alert =
+      review.map { Self.launchAlert($0, instance: window.instance) }
+      ?? Self.missingTerminalAlert(instance: window.instance)
+    if let cwd { alert.informativeText += "\n\n工作目录\n\(WorkspaceDirectory.display(cwd))" }
+    alert.beginCancelFirstSheet(for: window) { [weak self] response in
+      guard let self, response == .alertSecondButtonReturn, self.selectionRevision == revision,
+        self.window.isVisible
+      else {
+        workspace.submit(.resolveLaunch(request, false))
+        return
+      }
+      workspace.submit(
+        .resolveLaunch(request, true),
+        completion: self.trackSessionCreation(in: project, cwd: cwd, revision: revision))
+    }
+  }
+
   private func createFromPreset(_ choice: LaunchPickerState.Choice, destination: PresetDestination)
   {
     switch destination {
     case .project(let project, _, let cwd):
       workspace?.submit(
         choice.command(project: project, cwd: cwd),
-        completion: trackSessionCreation(in: project))
+        completion: trackSessionCreation(in: project, cwd: cwd))
     case .subcall(_, _, let cwd): createFromPreset(choice, in: cwd)
     case .chooseDirectory:
       let kind = choice.profile.agentKind
@@ -339,7 +353,8 @@ extension MainWindow {
       showCommandError("无法新建会话", issue)
       return
     }
-    workspace?.submit(choice.command(project: 0, cwd: cwd), completion: trackSessionCreation(in: 0))
+    workspace?.submit(
+      choice.command(project: 0, cwd: cwd), completion: trackSessionCreation(in: 0, cwd: cwd))
   }
 
   private func chooseDirectory(

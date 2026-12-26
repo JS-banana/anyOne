@@ -36,6 +36,7 @@ pub(crate) struct DirectoryStamp {
     dev: u64,
     inode: u64,
     marker: Option<CheckoutMarker>,
+    has_head: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,9 +44,41 @@ struct CheckoutMarker {
     top: PathBuf,
     dev: u64,
     inode: u64,
-    // Linked worktrees have a .git file. Its contents can be redirected
-    // in place. A directory's mtime, on the other hand, changes routinely.
-    modified: Option<std::time::SystemTime>,
+    admin: PathBuf,
+    common: PathBuf,
+    head: (u64, u64, std::time::SystemTime),
+}
+
+// Git can redirect twice: .git -> per-worktree gitdir -> commondir.
+// Resolve both links at selection and again when consuming the selection.
+fn git_pointer(path: &Path, prefix: &[u8]) -> io::Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    if !path.symlink_metadata()?.is_file() {
+        return Err(invalid());
+    }
+    let input = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+        .open(path)?;
+    if !input.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    input.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err(invalid());
+    }
+    let bytes = bytes.strip_prefix(prefix).ok_or_else(invalid)?;
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    if bytes.is_empty() {
+        return Err(invalid());
+    }
+    path.parent()
+        .ok_or_else(invalid)?
+        .join(OsStr::from_bytes(bytes))
+        .canonicalize()
 }
 
 impl DirectoryStamp {
@@ -57,22 +90,35 @@ impl DirectoryStamp {
         }
         let mut marker = None;
         for top in canonical.ancestors() {
-            let entry = match top.join(".git").symlink_metadata() {
+            let dot_git = top.join(".git");
+            let entry = match dot_git.symlink_metadata() {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 result => result?,
             };
-            if !entry.is_dir() && !entry.is_file() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
+            let admin = if entry.is_dir() {
+                dot_git
+            } else {
+                git_pointer(&dot_git, b"gitdir: ")?
+            };
+            let link = admin.join("commondir");
+            let common = match link.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => admin.clone(),
+                Err(e) => return Err(e),
+                Ok(_) => git_pointer(&link, b"")?,
+            };
+            let head = admin.join("HEAD").symlink_metadata()?;
             marker = Some(CheckoutMarker {
                 top: top.to_owned(),
                 dev: entry.dev(),
                 inode: entry.ino(),
-                modified: entry.is_file().then(|| entry.modified()).transpose()?,
+                admin,
+                common,
+                head: (head.dev(), head.ino(), head.modified()?),
             });
             break;
         }
         Ok(Self {
+            has_head: marker.is_none() && canonical.join("HEAD").try_exists()?,
             canonical,
             dev: metadata.dev(),
             inode: metadata.ino(),
@@ -86,6 +132,10 @@ impl DirectoryStamp {
 
     pub(crate) fn path(&self) -> &Path {
         &self.canonical
+    }
+
+    pub(crate) fn plain_root(&self) -> bool {
+        self.marker.is_none() && !self.has_head
     }
 }
 
@@ -119,6 +169,10 @@ impl LaunchDirectory {
         // a plain folder. Bare repositories have only their common root.
         let top = selected.marker.as_ref().map(|marker| &marker.top);
         if top != project.worktree.as_ref()
+            || selected
+                .marker
+                .as_ref()
+                .is_some_and(|marker| project.git_common_dir.as_ref() != Some(&marker.common))
             || (top.is_none()
                 && common
                     .as_ref()
@@ -138,12 +192,9 @@ impl LaunchDirectory {
     pub(crate) fn belongs_to(&self, root: &Path, common: Option<&Path>) -> bool {
         match common {
             Some(common) => self.project.git_common_dir.as_deref() == Some(common),
-            None => {
-                self.common.is_none()
-                    && root
-                        .canonicalize()
-                        .is_ok_and(|root| self.selected.canonical.starts_with(root))
-            }
+            // The stored root was canonical at registration. Resolving it
+            // again would follow a replacement symlink into a different tree.
+            None => self.common.is_none() && self.selected.canonical.starts_with(root),
         }
     }
 

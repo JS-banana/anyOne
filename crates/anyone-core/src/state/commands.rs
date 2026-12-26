@@ -63,9 +63,7 @@ pub(super) enum SessionProfile {
         model: String,
         effort: String,
     },
-    DefaultShell {
-        rebuild_if_missing: bool,
-    },
+    DefaultShell,
 }
 
 pub(super) enum Action {
@@ -257,17 +255,12 @@ impl Workspace {
         ))
     }
 
-    pub(crate) fn queue_terminal(
-        &self,
-        project_id: i64,
-        cwd: PathBuf,
-        rebuild_if_missing: bool,
-    ) -> Result<CommandId, Error> {
+    pub(crate) fn queue_terminal(&self, project_id: i64, cwd: PathBuf) -> Result<CommandId, Error> {
         self.submit(Action::CreateSession(
             None,
             project_id,
             cwd,
-            SessionProfile::DefaultShell { rebuild_if_missing },
+            SessionProfile::DefaultShell,
         ))
     }
 
@@ -785,7 +778,8 @@ impl State {
         // still be the selected directory and must not have become a repo.
         if fields.is_some_and(|p| {
             p.git_common_dir.is_none()
-                && (Path::new(&p.root_path) == cwd || Path::new(&p.root_path) == selected.path())
+                && selected.plain_root()
+                && Path::new(&p.root_path) == selected.path()
         }) {
             let directory = git::LaunchDirectory::plain(cwd, selected)
                 .map_err(|_| Error::DirectoryUnverified)?;
@@ -954,6 +948,32 @@ impl State {
         Ok(id)
     }
 
+    fn hold_creation(
+        &mut self,
+        request: CommandId,
+        uuid: Uuid,
+        project: i64,
+        directory: Box<git::LaunchDirectory>,
+        choice: SessionProfile,
+    ) {
+        let created_at = self
+            .projects
+            .iter()
+            .find(|p| p.id == project)
+            .map(|p| p.fields.created_at);
+        self.launch_review = Some((
+            request,
+            ReviewedLaunch::Create {
+                uuid,
+                project,
+                created_at,
+                directory,
+                choice,
+                revision: self.profiles_revision,
+            },
+        ));
+    }
+
     fn resolve_launch(
         &mut self,
         request: CommandId,
@@ -977,7 +997,8 @@ impl State {
                 choice,
                 revision,
             } => {
-                if revision != self.profiles_revision
+                if (revision != self.profiles_revision
+                    && !matches!(choice, SessionProfile::DefaultShell))
                     || (project != 0
                         && !self
                             .projects
@@ -1041,20 +1062,23 @@ impl State {
         // including when the user confirms after another edit created a profile.
         let profile_id = match &choice {
             SessionProfile::Id(id) | SessionProfile::Picked { id, .. } => *id,
-            SessionProfile::DefaultShell { rebuild_if_missing } => {
+            SessionProfile::DefaultShell => {
                 match self
                     .profiles
                     .iter()
                     .find(|p| p.fields.agent_kind == "shell" && p.fields.is_default)
                 {
                     Some(profile) => profile.id,
-                    None if *rebuild_if_missing => {
+                    None if approved => {
                         let id = self.add_profile("shell")?;
                         // The preset is saved even if subsequent session creation fails.
                         self.push_snapshot();
                         id
                     }
-                    None => return Err(Error::MissingTerminalProfile),
+                    None => {
+                        self.hold_creation(request, uuid, project_id, directory, choice);
+                        return Err(Error::MissingTerminalProfile);
+                    }
                 }
             }
         };
@@ -1086,22 +1110,7 @@ impl State {
         let agent = AgentKind::parse(&profile.fields.agent_kind).ok_or(Error::Invalid)?;
         let risks = agents::launch_risks(agent, &profile.fields.launch).map_err(Error::Launch)?;
         if risks != 0 && !approved {
-            let created_at = self
-                .projects
-                .iter()
-                .find(|p| p.id == project_id)
-                .map(|p| p.fields.created_at);
-            self.launch_review = Some((
-                request,
-                ReviewedLaunch::Create {
-                    uuid,
-                    project: project_id,
-                    created_at,
-                    directory,
-                    choice,
-                    revision: self.profiles_revision,
-                },
-            ));
+            self.hold_creation(request, uuid, project_id, directory, choice);
             self.complete(
                 request,
                 Ok(Outcome::LaunchReview {

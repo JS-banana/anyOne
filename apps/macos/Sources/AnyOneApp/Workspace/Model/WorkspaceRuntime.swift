@@ -7,7 +7,6 @@ struct WorkspaceError: Error, Equatable, Sendable {
   var detail: String? = nil
   static let alreadyRunning = Self(status: UInt32(AnyoneAlreadyRunning.rawValue))
   static let stopped = Self(status: UInt32(AnyoneStopped.rawValue))
-  static let missingTerminal = Self(status: UInt32(AnyoneMissingTerminalProfile.rawValue))
 
   var message: String {
     switch status {
@@ -45,7 +44,8 @@ enum WorkspaceOutcome: Equatable, Sendable {
   case directory(WorkspaceLaunchDirectory)
   case profile(Int64)
   case session(UUID)
-  case launchReview(LaunchReview)
+  case launchReview(UInt64, LaunchReview)
+  case rebuildTerminal(UInt64)
   case recovery(WorkspaceRecoveryPlan)
   case changes(Int64, WorkspaceGitChanges?)
   case history([WorkspaceHistoryRow])
@@ -164,6 +164,7 @@ final class WorkspaceCallbacks: Sendable {
         case AnyoneWorkspaceLaunchReview.rawValue:
           result = .success(
             .launchReview(
+              borrowed.request,
               LaunchReview(
                 agent: copy(borrowed.launch_agent) ?? "", risks: borrowed.launch_risks,
                 recovery: borrowed.has_uuid ? UUID(uuid: borrowed.uuid.bytes) : nil)))
@@ -180,6 +181,8 @@ final class WorkspaceCallbacks: Sendable {
                 .map(WorkspaceHistoryRow.init)))
         default: result = .success(.done)
         }
+      } else if borrowed.status == AnyoneMissingTerminalProfile.rawValue {
+        result = .success(.rebuildTerminal(borrowed.request))
       } else {
         result = .failure(
           WorkspaceError(status: borrowed.status, detail: copy(borrowed.error_detail)))
@@ -318,9 +321,9 @@ final class WorkspaceHandle: @unchecked Sendable {
             }
           }
         }
-      case .createTerminal(let project, let cwd, let rebuild):
+      case .createTerminal(let project, let cwd):
         withTerminalText(cwd ?? "") {
-          anyone_workspace_create_terminal(raw, project, $0, rebuild, &request)
+          anyone_workspace_create_terminal(raw, project, $0, &request)
         }
       case .focus(let id, let recover):
         if recover {
@@ -393,7 +396,7 @@ final class WorkspaceRuntime {
     case createPickedSession(
       projectID: Int64, cwd: String?, profileID: Int64, revision: UInt64, model: String,
       effort: String, directoryRequest: UInt64 = 0)
-    case createTerminal(projectID: Int64, cwd: String?, rebuildIfMissing: Bool = false)
+    case createTerminal(projectID: Int64, cwd: String?)
     case focus(UUID, recoverIfDormant: Bool)
     case confirmRecovery(UUID)
     case resolveLaunch(UInt64, Bool)
@@ -589,7 +592,11 @@ final class WorkspaceRuntime {
       onSystemMetrics?(metrics)
     case .result(let id, let outcome):
       let completion = pending.removeValue(forKey: id)
-      if case .success(.launchReview(let review)) = outcome, let onLaunchReview {
+      // Creation decisions belong to the originating window selection.
+      // Recovery still follows the selected session's focus request.
+      if case .success(.launchReview(_, let review)) = outcome, review.recovery != nil,
+        let onLaunchReview
+      {
         onLaunchReview(review) { [weak self] approved in
           guard let self else {
             completion?(.failure(.stopped))

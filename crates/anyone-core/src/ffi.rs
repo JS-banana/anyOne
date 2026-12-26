@@ -1078,7 +1078,8 @@ pub unsafe extern "C" fn anyone_workspace_resolve_launch(
 
 /// Queues a new session with the current default shell profile only.
 /// Empty cwd uses the project's root. Without a default shell, reports
-/// AnyoneMissingTerminalProfile unless the user explicitly requested a rebuild.
+/// AnyoneMissingTerminalProfile. Resolve that request with resolve_launch
+/// to rebuild or cancel without replacing the selected directory.
 ///
 /// # Safety
 /// Pass a live workspace or NULL, writable request output and a readable cwd.
@@ -1087,13 +1088,12 @@ pub unsafe extern "C" fn anyone_workspace_create_terminal(
     ws: *const AnyoneWorkspace,
     project_id: i64,
     cwd: AnyoneText,
-    rebuild_if_missing: bool,
     request: *mut u64,
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle, request output and text for this call.
     unsafe {
         workspace::submit(ws, request, |ws| {
-            ws.queue_terminal(project_id, workspace::path(cwd)?, rebuild_if_missing)
+            ws.queue_terminal(project_id, workspace::path(cwd)?)
         })
     }
 }

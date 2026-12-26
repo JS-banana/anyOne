@@ -499,22 +499,81 @@ extension WorkspaceIntegrationTests {
   {
     try await withWorkspaceWindow { _, workspace, project, preset, cwd in
       _ = try await submit(.removeProfile(preset.id), to: workspace)
-      do {
-        _ = try await submit(.createTerminal(projectID: project.id, cwd: nil), to: workspace)
-        Issue.record("A missing shell must not fall back to an agent")
-      } catch let error as WorkspaceError {
-        #expect(error == .missingTerminal)
+      let request = try await submit(
+        .createTerminal(projectID: project.id, cwd: cwd.path), to: workspace)
+      guard case .rebuildTerminal(let proposal) = request else {
+        throw WorkspaceTestError.unexpectedOutcome
       }
       #expect(workspace.snapshot?.sessions.isEmpty == true)
       #expect(workspace.snapshot?.profiles.contains { $0.agentKind == "shell" } == false)
-      let result = try await submit(
-        .createTerminal(projectID: project.id, cwd: cwd.path, rebuildIfMissing: true), to: workspace
-      )
+      let result = try await submit(.resolveLaunch(proposal, true), to: workspace)
       guard case .session(let id) = result else { throw WorkspaceTestError.unexpectedOutcome }
       let session = try #require(workspace.snapshot?.sessions.first { $0.id == id })
       #expect(session.cwd == cwd.path && session.agentKind == "shell")
       let shells = try #require(workspace.snapshot?.profiles.filter { $0.agentKind == "shell" })
       #expect(shells.count == 1 && shells[0].isDefault && shells[0].id == session.profileID)
+    }
+  }
+
+  @Test @MainActor func rebuildingTheTerminalNeverApprovesAReplacementFolder() async throws {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { main, workspace, project, shell, cwd in
+      native.instance = .isolated(87)
+      _ = try await submit(.removeProfile(shell.id), to: workspace)
+      _ = try await submit(.removeProject(project.id), to: workspace)
+      try #require(main.perform(.newTerminal))
+      try await poll { native.attachedSheet != nil }
+      let sheet = try #require(native.attachedSheet)
+      let field = try #require(sheet.initialFirstResponder as? NSTextField)
+      field.stringValue = cwd.path
+      native.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+      try await poll { native.attachedSheet != nil && native.attachedSheet !== sheet }
+      let confirm = try #require(native.attachedSheet)
+      let original = cwd.appendingPathExtension("original")
+      try FileManager.default.moveItem(at: cwd, to: original)
+      try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: false)
+      native.endSheet(confirm, returnCode: .alertSecondButtonReturn)
+      try await poll {
+        (native.attachedSheet != nil && native.attachedSheet !== confirm)
+          || workspace.snapshot?.sessions.isEmpty == false
+      }
+      #expect(workspace.snapshot?.projects.isEmpty == true)
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
+      #expect(workspace.snapshot?.profiles.contains { $0.agentKind == "shell" } == false)
+      if let error = native.attachedSheet {
+        native.endSheet(error, returnCode: .alertFirstButtonReturn)
+      }
+    }
+  }
+
+  @Test @MainActor func anOlderLaunchCannotPresentItsPermissionSheetAfterReselection() async throws
+  {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { main, workspace, project, shell, cwd in
+      native.instance = .isolated(88)
+      let existing = try await submit(
+        .createSession(projectID: project.id, profileID: shell.id), to: workspace)
+      guard case .session(let selected) = existing else {
+        throw WorkspaceTestError.unexpectedOutcome
+      }
+      let agent = try #require(workspace.snapshot?.profiles.first { $0.agentKind == "claude" })
+      _ = try await submit(
+        .updateProfile(agent.id, .extraArgs, "--dangerously-skip-permissions"), to: workspace)
+      main.createSession(project: project.id, cwd: cwd.path, profile: agent.id)
+      main.selectSession(selected)
+      // Another directory request finishes after the old launch check.
+      _ = try await submit(.validateDirectory(projectID: project.id, cwd: cwd.path), to: workspace)
+      #expect(native.attachedSheet == nil)
+      #expect(main.selection == selected && workspace.snapshot?.sessions.count == 1)
+      if let error = native.attachedSheet {
+        native.endSheet(error, returnCode: .alertFirstButtonReturn)
+      }
     }
   }
 

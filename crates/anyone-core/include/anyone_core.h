@@ -1527,7 +1527,8 @@ AnyoneStatus anyone_workspace_resolve_launch(const AnyoneWorkspace *ws,
 /**
  * Queues a new session with the current default shell profile only.
  * Empty cwd uses the project's root. Without a default shell, reports
- * AnyoneMissingTerminalProfile unless the user explicitly requested a rebuild.
+ * AnyoneMissingTerminalProfile. Resolve that request with resolve_launch
+ * to rebuild or cancel without replacing the selected directory.
  *
  * # Safety
  * Pass a live workspace or NULL, writable request output and a readable cwd.
@@ -1535,7 +1536,6 @@ AnyoneStatus anyone_workspace_resolve_launch(const AnyoneWorkspace *ws,
 AnyoneStatus anyone_workspace_create_terminal(const AnyoneWorkspace *ws,
                                               int64_t project_id,
                                               AnyoneText cwd,
-                                              bool rebuild_if_missing,
                                               uint64_t *request);
 
 /**

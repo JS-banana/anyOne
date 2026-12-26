@@ -7,7 +7,9 @@ pub(super) fn insert_missing(home: &Path, cwd: &Path, state: &str) -> Uuid {
         .insert_project(&store::ProjectFields {
             key: format!("missing-{}", model::uuid_text(&uuid)),
             name: "Missing".into(),
-            root_path: cwd.to_str().unwrap().into(),
+            // Registration stores the canonical project root. The separate
+            // launch path below keeps the spelling selected by the user.
+            root_path: cwd.canonicalize().unwrap().to_str().unwrap().into(),
             git_common_dir: None,
             sort_order: 99,
             created_at: 1,
@@ -431,8 +433,7 @@ fn startup_repairs_closing_marks_absent_live_dormant_and_keeps_exited_rings() {
     eventually(|| !remote_list(&f.home).iter().any(|r| r.uuid == passive));
 }
 
-fn make_worktree(f: &Fixture) -> PathBuf {
-    let linked = f.home.join("linked");
+fn repo_git(f: &Fixture, dir: &Path, args: &[&str]) {
     let selected = Process::new("/usr/bin/xcode-select")
         .arg("-p")
         .output()
@@ -440,32 +441,35 @@ fn make_worktree(f: &Fixture) -> PathBuf {
     assert!(selected.status.success());
     let developer = String::from_utf8(selected.stdout).unwrap();
     let binary = Path::new(developer.trim_end()).join("usr/bin/git");
-    let git = |args: &[&str]| {
-        let output = Process::new(&binary)
-            .env_clear()
-            .envs(f.vars(None))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args([
-                "--no-optional-locks",
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-C",
-            ])
-            .arg(&f.project)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
+    let output = Process::new(&binary)
+        .env_clear()
+        .envs(f.vars(None))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+        ])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn make_worktree(f: &Fixture) -> PathBuf {
+    let linked = f.home.join("linked");
+    let git = |args: &[&str]| repo_git(f, &f.project, args);
     git(&["init", "--template=", "-b", "trunk"]);
     git(&["commit", "--allow-empty", "-m", "fixture"]);
     git(&["worktree", "add", "-b", "topic", linked.to_str().unwrap()]);
@@ -483,24 +487,10 @@ fn launches_in_the_requested_worktree_but_rejects_a_different_repository() {
     std::os::unix::fs::symlink(&nested, &alias).unwrap();
     let other = f.project.join("other");
     fs::create_dir(&other).unwrap();
-    let selected = Process::new("/usr/bin/xcode-select")
-        .arg("-p")
-        .output()
-        .unwrap();
-    let binary =
-        Path::new(std::str::from_utf8(&selected.stdout).unwrap().trim()).join("usr/bin/git");
-    assert!(
-        Process::new(&binary)
-            .env_clear()
-            .envs(f.vars(None))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .arg("-C")
-            .arg(&other)
-            .args(["init", "--quiet", "--template=", "-b", "other"])
-            .status()
-            .unwrap()
-            .success()
+    repo_git(
+        &f,
+        &other,
+        &["init", "--quiet", "--template=", "-b", "other"],
     );
     f.warm();
     let mut client = f.open();
@@ -592,7 +582,7 @@ fn launches_in_the_requested_worktree_but_rejects_a_different_repository() {
     ));
     let terminal = client
         .workspace
-        .queue_terminal(project, nested.clone(), false)
+        .queue_terminal(project, nested.clone())
         .unwrap();
     let Outcome::Session(shell) = client.result(terminal).unwrap() else {
         panic!("expected terminal")
@@ -603,6 +593,100 @@ fn launches_in_the_requested_worktree_but_rejects_a_different_repository() {
         nested.to_str().unwrap()
     );
     assert_eq!(snapshot.projects.len(), 1);
+}
+
+#[test]
+fn a_worktree_that_switches_its_common_directory_invalidates_the_picker() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let linked = make_worktree(&f);
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let preview = client
+        .workspace
+        .validate_directory(project, linked.clone())
+        .unwrap();
+    assert!(matches!(
+        client.result(preview),
+        Ok(Outcome::Directory { .. })
+    ));
+    let (snapshot, ..) = client.snapshot(|s| !s.profiles.is_empty());
+    let profile = &snapshot.profiles[0];
+    let marker = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(marker.trim().strip_prefix("gitdir: ").unwrap());
+    let other = f.home.join("different.git");
+    fs::create_dir(&other).unwrap();
+    fs::write(
+        admin.join("commondir"),
+        other.as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    let launch = client
+        .workspace
+        .queue_picked_session(
+            project,
+            linked,
+            profile.id,
+            profile.revision,
+            preview,
+            ("".into(), "".into()),
+        )
+        .unwrap();
+    assert!(matches!(
+        client.result(launch),
+        Err(Error::DirectoryUnverified)
+    ));
+    assert!(remote_list(&f.home).is_empty());
+}
+
+#[test]
+fn a_plain_root_cannot_be_redirected_after_it_was_registered() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let other = f.home.join("other");
+    fs::rename(&f.project, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &f.project).unwrap();
+    let check = client.workspace.validate_directory(project, other).unwrap();
+    assert!(matches!(
+        client.result(check),
+        Err(Error::DirectoryUnverified)
+    ));
+    let check = client
+        .workspace
+        .validate_directory(project, PathBuf::new())
+        .unwrap();
+    assert!(matches!(
+        client.result(check),
+        Err(Error::DirectoryUnverified)
+    ));
+    assert!(remote_list(&f.home).is_empty());
+}
+
+#[test]
+fn a_plain_project_that_became_bare_requires_a_new_project_identity() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    repo_git(
+        &f,
+        &f.project,
+        &["init", "-q", "--bare", "--template=", "-b", "bare"],
+    );
+    let check = client
+        .workspace
+        .validate_directory(project, f.project.clone())
+        .unwrap();
+    assert!(matches!(
+        client.result(check),
+        Err(Error::DirectoryUnverified)
+    ));
+    assert!(remote_list(&f.home).is_empty());
 }
 
 #[test]
