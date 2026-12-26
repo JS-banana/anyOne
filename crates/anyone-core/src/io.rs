@@ -899,12 +899,18 @@ impl<'a> Driver<'a> {
                     return;
                 }
                 if request_id >= FIRST_INPUT_REQUEST {
-                    if let Some((uuid, released)) = self
+                    if let Some((uuid, released, user)) = self
                         .socket
                         .as_mut()
                         .and_then(|s| s.reject_input(request_id))
                     {
                         self.release_input(uuid, released);
+                        if user
+                            && let Some(id) = self.remote.get(&uuid)
+                            && let Some(session) = self.sessions.get_mut(id)
+                        {
+                            session.reject_input();
+                        }
                     }
                     return;
                 }
@@ -955,6 +961,7 @@ impl<'a> Driver<'a> {
                             .remote
                             .get(&uuid)
                             .and_then(|id| self.sessions.get_mut(id))
+                        && !session.summary.has_user_input
                     {
                         session
                             .first_user_write_ack
@@ -1470,6 +1477,8 @@ impl<'a> Driver<'a> {
                 s.encoded_write(self.shared, id, reserved, bytes.ok_or(Error::System))
             {
                 self.queue_input(id, bytes, user, submitted);
+            } else if user {
+                s.reject_input();
             }
         }
     }
@@ -1724,7 +1733,7 @@ impl<'a> Driver<'a> {
             }
         }
         if let Some(socket) = &mut self.socket {
-            socket.input(uuid, bytes, first_user);
+            socket.input(uuid, bytes, user);
         }
     }
 }

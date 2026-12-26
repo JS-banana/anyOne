@@ -313,6 +313,9 @@ struct UISnapshot: Sendable {
         for: active, instance: isolated, running: running,
         context: testWindow.closeContext(for: active.id)))
     let directoryPrompt = try sheetPNG(prompt.alert)
+    let pastePrompt = try sheetPNG(
+      TerminalPaste.warningAlert(
+        detail: TerminalPaste.text("one\r\ntwo\n").warningDetail, instance: isolated))
     let sheet = CompanionArtSheet(frame: NSRect(origin: .zero, size: CompanionArtSheet.size))
     guard let artwork = Self.png(for: sheet) else { throw Failure.window }
     let written = await onUtility {
@@ -323,6 +326,7 @@ struct UISnapshot: Sendable {
         try confirmation.write(to: output(withSuffix: "isolated-confirmation"), options: .atomic)
         try closing.write(to: output(withSuffix: "isolated-close"), options: .atomic)
         try directoryPrompt.write(to: output(withSuffix: "isolated-directory"), options: .atomic)
+        try pastePrompt.write(to: output(withSuffix: "paste-warning"), options: .atomic)
         try emptyPNG.write(to: output(withSuffix: "empty"), options: .atomic)
         try compactPNG.write(to: output(withSuffix: "empty-compact"), options: .atomic)
         try projectPNG.write(to: output(withSuffix: "project-empty"), options: .atomic)

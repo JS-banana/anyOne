@@ -9,6 +9,35 @@ enum TerminalPaste: Equatable, Sendable {
 
   static let dragTypes: [NSPasteboard.PasteboardType] = [.fileURL, .string]
 
+  // Only calculate this on the paste queue after the terminal rejected
+  // the payload. The alert never receives its contents.
+  var warningDetail: String {
+    let value: String
+    switch self {
+    case .text(let text): value = text
+    case .paths(let paths): value = paths.joined(separator: " ") + " "
+    case .image: return ""
+    }
+    // Swift counts CRLF as one Character. A trailing newline can submit
+    // the last line but does not add another line of content.
+    let breaks = value.reduce(0) { $0 + ($1.isNewline ? 1 : 0) }
+    let lines = breaks + (value.last?.isNewline == true ? 0 : 1)
+    var detail = "共 \(lines) 行。"
+    if breaks > 0 { detail += "没有括号粘贴保护时，换行可能直接提交前一行并执行命令。" }
+    if value.utf8.contains(0x1b) { detail += "ESC 控制字符会被替换为空格。" }
+    return detail
+  }
+
+  @MainActor static func warningAlert(detail: String, instance: WorkspaceInstance) -> NSAlert {
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = instance.title("确认粘贴到终端？")
+    alert.informativeText = detail
+    alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+    alert.addButton(withTitle: "粘贴").keyEquivalent = ""
+    return alert
+  }
+
   struct Snapshot: Sendable {
     let fileURLs: [String]
     let fallback: TerminalPaste?

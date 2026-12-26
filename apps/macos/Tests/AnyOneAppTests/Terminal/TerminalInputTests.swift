@@ -472,6 +472,26 @@ struct TerminalInputTests {
     #expect(asked == 2 && retries == 1)
   }
 
+  @Test func pasteWarningCountsLineBreaksWithoutDisplayingInputAndDefaultsToCancel() {
+    for (payload, lines, multiline, escape) in [
+      (TerminalPaste.text("secret\r\nsecond\n"), 2, true, false),
+      (.text("secret\r"), 1, true, false),
+      (.text("secret\n\nthird"), 3, true, false),
+      (.text("secret\u{1b}[201~"), 1, false, true),
+      (.paths(["/tmp/a\n", "/tmp/secret\u{1b}"]), 2, true, true),
+    ] {
+      let alert = TerminalPaste.warningAlert(
+        detail: payload.warningDetail, instance: .isolated(123))
+      #expect(alert.buttons.map(\.title) == ["取消", "粘贴"])
+      #expect(alert.buttons.map(\.keyEquivalent) == ["\r", ""])
+      #expect(alert.messageText.contains("测试实例 123"))
+      #expect(!alert.informativeText.contains("secret"))
+      #expect(alert.informativeText.contains("\(lines) 行"))
+      #expect(alert.informativeText.contains("提交前一行") == multiline)
+      #expect(alert.informativeText.contains("ESC") == escape)
+    }
+  }
+
   @Test func runCwdOptionDoesNotConsumeChildArguments() throws {
     let args = ["/bin/sh", "-c", "pwd", "--cwd", "child-argument"]
     let options = try LaunchOptions(["--run", "--cwd", "/tmp/a repo"] + args)

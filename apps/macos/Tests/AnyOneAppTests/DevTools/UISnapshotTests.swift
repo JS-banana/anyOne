@@ -55,6 +55,7 @@ struct UISnapshotTests {
       "workspace-telemetry-long.png", "workspace-isolated.png",
       "workspace-isolated-settings.png", "workspace-isolated-confirmation.png",
       "workspace-isolated-close.png",
+      "workspace-paste-warning.png",
       "workspace-isolated-directory.png", "workspace-settings.png", "workspace-settings-error.png",
       "workspace-settings-long.png", "workspace-settings-general.png",
       "workspace-settings-appearance.png",
@@ -132,6 +133,11 @@ struct UISnapshotTests {
         "workspace-ended-narrow.png", "workspace-ended-output-narrow.png",
       ].contains(name) {
         #expect(image.width == 1440 && image.height == 880)
+        continue
+      }
+      if name == "workspace-paste-warning.png" {
+        // This is the native warning sheet, not the full workspace.
+        #expect((480...1024).contains(image.width) && (280...800).contains(image.height))
         continue
       }
       if name.hasPrefix("workspace-isolated-") {

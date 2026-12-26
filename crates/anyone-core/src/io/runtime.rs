@@ -117,6 +117,8 @@ pub(super) struct ResolvedSpawn {
 pub struct Summary {
     pub status: Option<ProgramStatus>,
     pub has_user_input: bool,
+    /// Some user input was rejected after initial acceptance. Never echoed or retried.
+    pub input_rejected: bool,
     pub replay_baseline: bool,
     /// None for ordinary summaries and for replay of an already exited PTY.
     pub(crate) replay_truncated: Option<bool>,

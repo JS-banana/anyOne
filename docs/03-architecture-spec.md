@@ -81,7 +81,8 @@ anyoned ── 薄 PTY 宿主（Rust）
 - `TerminalView`：`NSView` + `CAMetalLayer`，实现 `NSTextInputClient`；输入法预编辑画在光标处，候选窗跟随 `firstRect`。
 - **切换输入**：工作区选中已挂接的会话时，主线程按快照里的核心 ID 同步换输入句柄，渲染队列单独按绑定代际提交首帧。旧按键释放和失焦、新端获焦与首键依次入队。组字期间不切换，未取得核心 ID 时显示正在连接，不补发按键。
 - **键盘**：`performKeyEquivalent` 先截取应用级快捷键，其余交给核心编码器。编码器每次先从终端同步当前模式（应用光标键、Kitty 键盘协议、modifyOtherKeys），再套用预设的 Option-as-Alt（默认开）。四家都会开启增强键盘，`Shift+Enter`、`⌥+Enter`、`Esc`、`Ctrl+C/O` 必须按当前模式编码；claude 与 codex 开了焦点上报（1004）。
-- **粘贴**：文本走引擎的粘贴编码（bracketed paste）；引擎判为不安全的粘贴先弹确认。剪贴板只有图片时，把 `⌘V` 转成该 CLI 自己的图片粘贴键 `Ctrl+V`，由 CLI 读系统剪贴板——这是转换用户自己的按键意图，不属于为应答提示而合成按键。`shell` 和未适配的 CLI 把图片存到 `$ANYONE_HOME/tmp/`（0600）再粘贴转义后的路径。拖入的文件路径做 POSIX 转义。
+- **输入反馈**：提交被拒时立即反馈；已经排队后才发生的编码错误和守护进程拒收，通过会话摘要的单次标记提示。只传状态，不记录或重发正文。
+- **粘贴**：文本走引擎的粘贴编码（bracketed paste），拖入文件路径按 POSIX 转义。不安全的多行粘贴或 ESC 先提示行数与风险，默认取消。确认只对原绑定与原载荷有效。纯图片目前把 `⌘V` 转为 `Ctrl+V` 交 CLI 自行读取，Shell 的临时图片路径尚未接入。
 - **鼠标与选区**：引擎**实际生效**的鼠标上报开着且没按 Shift 时上报给 TUI，否则走本地选区；每个按键从按下到松开归属不变。滚动：开着上报 → 滚轮事件；备用屏且开了 1007 → 方向键序列；否则滚回滚历史。复制用引擎 formatter 在后台导出选区，上限 32MiB。
 - **查找**：`⌘F` 用引擎的 `search.h` 查当前屏及其回滚，不向 PTY 写入，分步执行并在步间释放终端锁。
 - **测试实例**：显式设置 `ANYONE_HOME` 时为隔离实例，界面标明“测试实例”与 PID，偏好只存内存，不接系统通知、不读写系统文件面板的上次目录。
@@ -263,5 +264,5 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 - 任何令牌和密钥都不放进子进程的 argv。
 - **诊断日志**：核心不写 stderr，在信息首次丢失处经 `diag` 记一行：阶段、错误类别（固定标签、`io::ErrorKind`、协议错误码或 `state::Error` 的 Display）和可选的 errno。**不记录**路径、输入、会话 ID、环境变量值、SQLite 原始信息和其他程序的输出。失败记 error，预期的跳过记 notice。App 启动时经 `anyone_set_diagnostic_handler` 注册进程内常驻的函数，写入 `Log.core`。
 - 不为应答 Agent 的提示而合成按键。以后做“空闲时排队消息”时，只在 OSC 7501 报告 Ready 时用 bracketed paste 投递。
-- OSC 52：允许写剪贴板，拒绝读。
+- OSC 52：拒绝读。引擎接受的标准文本写请求可进入 IO 摘要，当前 Swift 不把它写到系统剪贴板。用户主动复制选区走独立路径。
 - 不复制 GPL、AGPL 或闭源代码（cmux、Zed 的 terminal、Alacritty 主程序、Otty），只学习思路。

@@ -500,6 +500,41 @@ fn stale_input_credits_do_not_release_new_attachment_reservations() {
 }
 
 #[test]
+fn rejected_user_frame_reports_once_without_exposing_its_bytes_or_retrying() {
+    let home = temp();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (mut driver, mut peer) = driver(&shared, home.path());
+    let callback: &Callback = &|_, _| {};
+    let id = inject_attach(&mut driver, &mut peer, SIZE, 0, callback);
+    for user in [false, true] {
+        driver.write(id, b"private-test-input".to_vec(), user);
+        flush(&mut driver);
+        let Request::Input { request_id, .. } = request(&mut peer) else {
+            panic!("expected input")
+        };
+        driver.message(
+            Message::Error {
+                request_id,
+                code: ErrorCode::QueueFull,
+                message: String::new(),
+            },
+            callback,
+        );
+        let session = driver.sessions.get_mut(&id).unwrap();
+        assert_eq!(session.summary.input_rejected, user);
+        assert!(!format!("{:?}", session.summary).contains("private-test-input"));
+        session.publish_summary(id, callback);
+        assert!(!session.summary.input_rejected);
+        flush(&mut driver);
+        assert_quiet(&mut peer);
+    }
+}
+
+#[test]
 fn first_input_credit_cannot_make_older_stream_offsets_eligible() {
     let home = temp();
     let shared = Shared {

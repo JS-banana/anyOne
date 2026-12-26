@@ -535,6 +535,10 @@ typedef struct {
    */
   bool io_error;
   /**
+   * A user write was rejected since the previous summary. No input bytes are exposed.
+   */
+  bool input_rejected;
+  /**
    * Only for AnyoneMouseMode: button reporting is active.
    */
   bool mouse_reporting;

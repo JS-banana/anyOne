@@ -7,6 +7,104 @@ import Testing
 @testable import AnyOneApp
 
 extension WorkspaceIntegrationTests {
+  @Test @MainActor func pasteConfirmationCannotCrossBindingsOrRepeatCancelledText() async throws {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { main, workspace, project, preset, cwd in
+      let (a, b) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(main.terminal)
+      main.selectSession(a)
+      view.updateSurface(.init(width: 900, height: 525, scale: 1), attached: true, showing: true)
+      let first = try await waitForBinding(a, view: view, workspace: workspace)
+      let second = try #require(workspace.snapshot?.sessions.first { $0.id == b }?.coreID)
+      try await waitForTerminalModes(
+        try #require(workspace.terminalRuntime),
+        readyText: [(first, project.name), (second, cwd.lastPathComponent)])
+      @MainActor func confirm(
+        _ paste: TerminalPaste, _ response: NSApplication.ModalResponse, switchTo: UUID? = nil
+      ) async throws {
+        view.submitPaste { paste }
+        try await poll { native.attachedSheet != nil && view.confirmingPaste }
+        let sheet = try #require(native.attachedSheet)
+        if let switchTo { main.selectSession(switchTo) }
+        native.endSheet(sheet, returnCode: response)
+        try await poll { !view.confirmingPaste && !view.hasPendingInput }
+      }
+      try await confirm(.text("cancel\nme"), .alertFirstButtonReturn)
+      try await confirm(.text("wrong\u{1b}target"), .alertSecondButtonReturn, switchTo: b)
+      _ = try await waitForBinding(b, view: view, workspace: workspace)
+      try await confirm(.paths(["/tmp/a\nb"]), .alertSecondButtonReturn)
+      view.submitPaste { .text("end") }
+      try await poll { !view.hasPendingInput }
+      let logs = await onUtility {
+        let file = cwd.appending(path: "input-log")
+        let old = URL(filePath: project.root).appending(path: "input-log")
+        var after = ""
+        _ = pollOnWorker {
+          after = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+          return after.contains("end")
+        }
+        return ((try? String(contentsOf: old, encoding: .utf8)) ?? "", after)
+      }
+      func plain(_ text: String) -> String {
+        text.replacingOccurrences(of: "\u{1b}[I", with: "").replacingOccurrences(
+          of: "\u{1b}[O", with: "")
+      }
+      #expect(plain(logs.0).isEmpty)
+      #expect(plain(logs.1) == "'/tmp/a\rb'end")
+    }
+  }
+
+  @Test @MainActor func rejectedWritesWarnOnlyTheBoundSessionAndNeverReplay() async throws {
+    try await withWorkspaceWindow { window, workspace, project, preset, cwd in
+      let (a, b) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(window.terminal)
+      window.selectSession(a)
+      view.updateSurface(.init(width: 900, height: 525, scale: 1), attached: true, showing: true)
+      let first = try await waitForBinding(a, view: view, workspace: workspace)
+      let runtime = try #require(workspace.terminalRuntime)
+      try await waitForTerminalModes(runtime, readyText: [(first, project.name)])
+      let tooMuch = String(repeating: "x", count: 8 * 1024 * 1024 + 1)
+      view.insertText(tooMuch, replacementRange: NSRange(location: NSNotFound, length: 0))
+      try await poll { view.sessionNotice == .inputFull && !view.hasPendingInput }
+      let content = try #require(window.window.contentView)
+      #expect(visibleLabels(in: content).contains(TerminalNotice.inputFull.rawValue))
+      window.selectSession(b)
+      let second = try await waitForBinding(b, view: view, workspace: workspace)
+      try await waitForTerminalModes(runtime, readyText: [(second, cwd.lastPathComponent)])
+      #expect(view.sessionNotice == nil)
+      let events = try #require(workspace.terminalRuntime?.events)
+      var failure = AnyoneEvent()
+      failure.kind = AnyoneSummary.rawValue
+      failure.input_rejected = true
+      failure.id = first
+      events.receive(failure)
+      view.submitPaste { .text(tooMuch) }
+      try await poll { view.sessionNotice == .inputFull && !view.hasPendingInput }
+      failure.id = second
+      events.receive(failure)
+      try await poll { view.sessionNotice == .inputRejected }
+      #expect(view.acceptsWrites)
+      view.submitPaste { .text("delivered") }
+      let logs = await onUtility {
+        let file = cwd.appending(path: "input-log")
+        let old = URL(filePath: project.root).appending(path: "input-log")
+        var after = ""
+        _ = pollOnWorker {
+          after = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+          return after.contains("delivered")
+        }
+        return ((try? String(contentsOf: old, encoding: .utf8)) ?? "", after)
+      }
+      #expect(!logs.0.contains("x") && !logs.0.contains("delivered"))
+      #expect(logs.1.replacingOccurrences(of: "\u{1b}[I", with: "") == "delivered")
+    }
+  }
+
   @Test @MainActor func subcallOfferRespectsMarkedTextSelectionAndInterveningInput() async throws {
     _ = NSApplication.shared
     let nativeWindow = VisibleWorkspaceWindow(

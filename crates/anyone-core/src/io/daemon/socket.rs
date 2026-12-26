@@ -263,7 +263,7 @@ impl Socket {
         (credited, user_written)
     }
 
-    pub fn reject_input(&mut self, request_id: u32) -> Option<(Uuid, usize)> {
+    pub fn reject_input(&mut self, request_id: u32) -> Option<(Uuid, usize, bool)> {
         // A rejected frame produces no byte credits. Its error arrives before
         // any credits for later requests, which the daemon processes in order.
         let (uuid, frames, index) = self.outstanding.iter_mut().find_map(|(&uuid, frames)| {
@@ -276,7 +276,7 @@ impl Socket {
         if !input.charged && frames.is_empty() {
             self.outstanding.remove(&uuid);
         }
-        input.charged.then_some((uuid, input.remaining))
+        input.charged.then_some((uuid, input.remaining, input.user))
     }
 
     pub fn send_round(&mut self, queue: &Queue, writable: bool) -> io::Result<()> {

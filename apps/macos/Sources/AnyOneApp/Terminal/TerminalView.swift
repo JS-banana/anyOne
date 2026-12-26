@@ -16,6 +16,7 @@ final class TerminalView: NSView {
   var onBecomeFirstResponder: (() -> Void)?
   var onWorkspaceStatusChanged: (() -> Void)?
   private(set) var sessionNotice: TerminalNotice?
+  private var inputNoticeReset: Task<Void, Never>?
   private(set) var workspaceFailure: String?
   private var workspaceVisible: UUID?
   private var boundCoreID: UInt64?
@@ -517,7 +518,9 @@ final class TerminalView: NSView {
   private func finishBinding(revision: UInt64) {
     guard !stopped, !failed, revision == bindingRevision else { return }
     ready = true
-    if !disconnected { setSessionNotice(nil) }
+    if !disconnected, sessionNotice == .disconnected || sessionNotice == .detached {
+      setSessionNotice(nil)
+    }
     onWorkspaceStatusChanged?()
     wake(force: true)
     drawWorkspaceFirstFrame()
@@ -674,6 +677,7 @@ final class TerminalView: NSView {
   @objc private func timerFired(_ timer: Timer) { wake() }
 
   private func stopCallbacks() {
+    inputNoticeReset?.cancel()
     zoomTask?.cancel()
     reflowTask?.cancel()
     link?.invalidate()
@@ -694,10 +698,20 @@ final class TerminalView: NSView {
       showError(workspace != nil ? "终端引擎出错" : notice.rawValue)
     case .daemonIncompatible:
       showError(notice.rawValue)
+    case .inputFull, .inputRejected, .pasteUnavailable:
+      guard !disconnected else { return }
+      setSessionNotice(notice)
+      inputNoticeReset = Task { [weak self] in
+        try? await Task.sleep(for: .seconds(5))
+        guard !Task.isCancelled else { return }
+        self?.setSessionNotice(nil)
+      }
     }
   }
 
   private func setSessionNotice(_ notice: TerminalNotice?) {
+    inputNoticeReset?.cancel()
+    inputNoticeReset = nil
     let changed = sessionNotice != notice
     sessionNotice = notice
     if let onWorkspaceStatusChanged {
@@ -774,7 +788,16 @@ final class TerminalView: NSView {
     worker = nil
   }
 
-  func bindInput(_ input: TerminalInputSession) {
+  func bindInput(_ endpoint: TerminalInputSession) {
+    let revision = bindingRevision
+    var session = endpoint
+    session.rejection = { [weak self] status in
+      DispatchQueue.main.async {
+        guard let self, self.bindingRevision == revision else { return }
+        self.showNotice(status == AnyoneQueueFull.rawValue ? .inputFull : .inputRejected)
+      }
+    }
+    let input = session
     inputSession = input
     sendInput = { [weak self] event in
       guard let self, self.acceptsWrites || event == .selectAll else { return }

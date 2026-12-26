@@ -7,6 +7,9 @@ enum TerminalNotice: String, Sendable {
   case daemonIncompatible = "后台有旧版本的会话在运行，结束它们后才能新建会话"
   case disconnected = "会话已断开"
   case detached = "此会话已在其他窗口打开"
+  case inputRejected = "有输入未送达，请核对终端内容"
+  case inputFull = "输入未送达，队列已满或内容过长。请稍后重试或分段输入"
+  case pasteUnavailable = "未粘贴，剪贴板已变化或无法读取内容"
 }
 
 enum TerminalLaunch: Sendable {
@@ -98,6 +101,8 @@ final class TerminalEvents: Sendable {
       event.exit_kind == UInt32(AnyoneExitUnknown.rawValue), let notice
     {
       DispatchQueue.main.async { notice(id, .disconnected) }
+    } else if event.kind == AnyoneSummary.rawValue, event.input_rejected, let notice {
+      DispatchQueue.main.async { notice(id, .inputRejected) }
     } else if event.kind == UInt32(AnyoneMouseMode.rawValue), let mouseMode {
       let mode = TerminalMouseMode(reporting: event.mouse_reporting, motion: event.mouse_motion)
       DispatchQueue.main.async { mouseMode(id, mode) }
@@ -251,27 +256,37 @@ struct TerminalInputSession: Sendable {
   // so a readiness callback on main cannot delay joining IO at shutdown.
   private(set) weak var runtime: TerminalRuntime?
   let id: UInt64
+  var rejection: (@Sendable (UInt32) -> Void)?
 
   func send(_ event: TerminalInputEvent) {
-    guard let runtime else { return }
+    guard let runtime else {
+      rejection?(AnyoneStopped.rawValue)
+      return
+    }
     defer { withExtendedLifetime(runtime) {} }
+    let status: UInt32
     switch event {
     case .key(let key):
-      _ = key.withEvent { anyone_session_key(runtime.raw, id, &$0) }
+      status = key.withEvent { anyone_session_key(runtime.raw, id, &$0) }
     case .text(let text):
-      _ = withTerminalText(text) { anyone_session_text(runtime.raw, id, $0) }
+      status = withTerminalText(text) { anyone_session_text(runtime.raw, id, $0) }
     case .focus(let focused):
       _ = anyone_session_focus(runtime.raw, id, focused)
+      return
     case .selectAll:
       Self.logRejection(anyone_session_select_all(runtime.raw, id), input: "select all")
+      return
     }
+    if status != AnyoneOk.rawValue { rejection?(status) }
   }
 
   func mouse(_ event: AnyoneMouseEvent) {
     guard let runtime else { return }
     var event = event
     let status = anyone_session_mouse(runtime.raw, id, &event)
-    if event.action != UInt32(ANYONE_MOUSE_MOTION) { Self.logRejection(status, input: "button") }
+    if event.action != UInt32(ANYONE_MOUSE_MOTION), status != AnyoneOk.rawValue {
+      rejection?(status)
+    }
     withExtendedLifetime(runtime) {}
   }
 
@@ -279,7 +294,7 @@ struct TerminalInputSession: Sendable {
     guard let runtime else { return }
     let status = anyone_session_scroll(
       runtime.raw, id, wheel.lines, wheel.x, wheel.y, wheel.modifiers)
-    Self.logRejection(status, input: "wheel")
+    if status != AnyoneOk.rawValue { rejection?(status) }
     withExtendedLifetime(runtime) {}
   }
 

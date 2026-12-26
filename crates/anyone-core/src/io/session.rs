@@ -237,6 +237,11 @@ impl Session {
         self.summary.has_user_input = true;
     }
 
+    pub(super) fn reject_input(&mut self) {
+        self.summary.input_rejected = true;
+        self.summary_pending = true;
+    }
+
     pub(super) fn advance_user_input_boundary(&mut self) {
         if self.first_user_write_ack.is_some()
             && self
@@ -611,6 +616,7 @@ impl Session {
         callback(id, Event::Summary(&self.summary));
         self.summary_pending = false;
         self.summary.bells = 0;
+        self.summary.input_rejected = false;
         self.summary.status_changes.clear();
         self.summary.live_reports.clear();
         self.summary.title_updated = false;
