@@ -1238,6 +1238,46 @@ fn ready_workspace(daemon: &Embedded, count: usize, events: Arc<Events>) -> Stat
 }
 
 #[test]
+fn a_late_reopen_check_cannot_release_a_screen_after_disconnect() {
+    let daemon = Embedded::new();
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let output = replies.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| {
+            if let Event::Command { request, result } = event {
+                output.lock().unwrap().push((request, result));
+            }
+        }),
+    );
+    state.inventory.known = true;
+    state.exited(0, anyoned::protocol::Exit::Code(0)).unwrap();
+    let owner = state.sessions[0].uuid;
+    let run = state.sessions[0].finished_run().unwrap();
+    state.command(8, Action::FinishExited(vec![(owner, run)], true));
+    state.tick_finish();
+    state.listed(Ok(vec![]));
+    assert!(state.closing.finishing(owner) && state.inventory.listing);
+    let Some(Message::Inspected(request, report)) = state
+        .mailbox
+        .receive(Some(Instant::now() + Duration::from_secs(3)))
+        .unwrap()
+    else {
+        panic!("expected final transcript review")
+    };
+    state.remote_event(io::RemoteEvent::Disconnected);
+    state.inspected(request, report);
+    assert_eq!(state.sessions[0].finished_run(), Some(run));
+    assert!(!state.closing.finishing(owner) && !state.inventory.listing);
+    assert_eq!(state.store.load().unwrap().sessions[0].state, "Exited");
+    assert!(matches!(
+        replies.lock().unwrap().as_slice(),
+        [(8, Err(Error::OldProcessUnavailable))]
+    ));
+}
+
+#[test]
 fn finished_actions_recheck_live_calls_and_keep_pending_reopen_in_its_project() {
     let daemon = Embedded::new();
     let errors = Arc::new(Mutex::new(Vec::new()));

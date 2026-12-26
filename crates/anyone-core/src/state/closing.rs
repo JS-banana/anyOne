@@ -268,6 +268,12 @@ impl State {
     }
 
     pub(super) fn invalidate_uuid_releases(&mut self) {
+        // A projected inventory and its reservation belong to one socket.
+        // The worker may still return, but no release is authorized by then.
+        if let Some(job) = self.closing.checking.take() {
+            self.inventory.listing = false;
+            self.finish_result(job, Err(Error::OldProcessUnavailable));
+        }
         for session in &mut self.sessions {
             session.uuid_released = false;
         }
