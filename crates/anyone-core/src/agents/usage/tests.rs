@@ -312,12 +312,15 @@ fn codex_keeps_timing_anchors_with_the_current_model() {
 {"type":"turn_context","timestamp":"2026-12-05T00:00:10Z","payload":{"model":"a"}}
 {"type":"response_item","payload":{"type":"reasoning"}}
 {"type":"token_usage_record","timestamp":"2026-12-05T00:00:12Z","payload":{"usage":{"output_tokens":600}}}
+{"type":"response_item","timestamp":"2026-12-05T00:00:02Z","payload":{"type":"function_call_output"}}
+{"type":"response_item","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:03Z","payload":{"usage":{"output_tokens":400}}}
 {"type":"turn_context","timestamp":"2026-12-05T00:00:02Z","payload":{"model":"a"}}
 {"type":"response_item","payload":{"type":"reasoning"}}
 {"type":"token_usage_record","timestamp":"2026-12-05T00:00:03Z","payload":{"usage":{"output_tokens":400}}}
 "#,
     );
-    assert_eq!(usage.tokens.output, 3100);
+    assert_eq!(usage.tokens.output, 3500);
     assert_eq!(usage.rate(), 300.0);
 }
 

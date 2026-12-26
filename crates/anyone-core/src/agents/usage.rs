@@ -359,7 +359,11 @@ impl Usage {
                 if !self.codex.first_output_seen {
                     self.codex.first_output_seen = true;
                     self.codex.usage_record_seen = false;
-                    self.codex.start = self.codex.latest_input;
+                    // Later tool rounds can begin without a new turn_context.
+                    self.codex.start = self
+                        .codex
+                        .latest_input
+                        .filter(|start| self.speed_since_ms.is_none_or(|since| *start >= since));
                 }
             }
             Record::CodexUsage { at, usage, total } => {
