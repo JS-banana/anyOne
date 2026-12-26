@@ -1,5 +1,3 @@
-import AppKit
-import QuartzCore
 import SwiftUI
 
 /// Project order and identity are independent of which sessions need attention.
@@ -107,7 +105,6 @@ struct SidebarArch {
 struct SidebarSignal: View {
   let points: [BridgePoint]
   let selected: Int64?
-  let animate: Bool
   let visit: (BridgePoint) -> Void
 
   var body: some View {
@@ -116,11 +113,9 @@ struct SidebarSignal: View {
       let visible = arch.visibleCount(points.count)
       let hidden = points.dropFirst(visible)
       ZStack(alignment: .topLeading) {
-        ArchView(
-          working: points.contains { $0.status == .working },
-          waiting: points.contains { $0.status == .waiting }, animate: animate
-        )
-        .allowsHitTesting(false).accessibilityHidden(true)
+        Path(arch.path)
+          .stroke(Theme.connector.color.opacity(0.68), lineWidth: 0.8)
+          .allowsHitTesting(false).accessibilityHidden(true)
         ForEach(Array(points.prefix(visible).enumerated()), id: \.element.id) { index, point in
           let target = arch.target(index: index, count: points.count)
           let active = point.id == selected
@@ -194,98 +189,6 @@ struct SidebarSignal: View {
     case .quiet:
       Circle().fill(Theme.panel.color).strokeBorder(color, lineWidth: 1.5)
         .frame(width: 8, height: 8)
-    }
-  }
-}
-
-private struct ArchView: NSViewRepresentable {
-  let working: Bool
-  let waiting: Bool
-  let animate: Bool
-
-  func makeNSView(context: Context) -> SidebarSignalView { SidebarSignalView() }
-  func updateNSView(_ view: SidebarSignalView, context: Context) {
-    view.update(working: working, waiting: waiting, animate: animate)
-  }
-  static func dismantleNSView(_ view: SidebarSignalView, coordinator: ()) {
-    view.update(working: false, waiting: false, animate: false)
-  }
-}
-
-@MainActor
-final class SidebarSignalView: NSView {
-  private let rail = CAShapeLayer()
-  private let light = CAShapeLayer()
-  private var working = false
-  private var waiting = false
-
-  override var isFlipped: Bool { true }
-  override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-  override init(frame frameRect: NSRect) {
-    super.init(frame: frameRect)
-    wantsLayer = true
-    setAccessibilityElement(false)
-    for stroke in [rail, light] {
-      stroke.contentsScale = 2
-      stroke.fillColor = nil
-      stroke.lineCap = .round
-      layer?.addSublayer(stroke)
-    }
-    rail.lineWidth = 0.8
-    light.lineWidth = 1.5
-    light.shadowRadius = 2
-    light.shadowOpacity = 0.6
-    light.shadowOffset = .zero
-    light.lineDashPattern = [12, 120]
-    light.isHidden = true
-  }
-
-  required init?(coder: NSCoder) { nil }
-
-  override func viewDidChangeEffectiveAppearance() {
-    super.viewDidChangeEffectiveAppearance()
-    effectiveAppearance.performAsCurrentDrawingAppearance {
-      update(working: working, waiting: waiting, animate: !light.isHidden)
-    }
-  }
-
-  func update(working: Bool, waiting: Bool, animate: Bool) {
-    CATransaction.begin()
-    defer { CATransaction.commit() }
-    CATransaction.setDisableActions(true)
-    self.working = working
-    self.waiting = waiting
-    rail.strokeColor =
-      Theme.connector.native.withAlphaComponent(working || waiting ? 0.68 : 0.48).cgColor
-    light.strokeColor = Theme.highlight.native.cgColor
-    light.shadowColor = light.strokeColor
-    guard working && animate else {
-      light.removeAnimation(forKey: "flow")
-      light.isHidden = true
-      return
-    }
-    guard light.isHidden else { return }
-    light.isHidden = false
-    let flow = CABasicAnimation(keyPath: "lineDashPhase")
-    flow.fromValue = 0
-    flow.toValue = -132
-    flow.duration = SidebarFlowView.period
-    flow.preferredFrameRateRange = SidebarFlowView.ambientRate
-    flow.repeatCount = .infinity
-    flow.timingFunction = CAMediaTimingFunction(name: .linear)
-    light.add(flow, forKey: "flow")
-  }
-
-  override func layout() {
-    super.layout()
-    CATransaction.begin()
-    defer { CATransaction.commit() }
-    CATransaction.setDisableActions(true)
-    let path = SidebarArch(width: bounds.width, height: bounds.height).path
-    for stroke in [rail, light] {
-      stroke.frame = bounds
-      stroke.path = path
     }
   }
 }

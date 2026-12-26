@@ -68,84 +68,101 @@ struct SidebarTrack: View {
 }
 
 private struct FlowTargets: PreferenceKey {
-  typealias Target = Anchor<CGRect>
+  struct Target {
+    let middle: Anchor<CGPoint>
+    let session: UUID?
+    var rail: Anchor<CGPoint>?
+    var project: Int64?
+  }
   static let defaultValue: [Target] = []
   static func reduce(value: inout [Target], nextValue: () -> [Target]) {
     value.append(contentsOf: nextValue())
   }
-}
 
-private struct FlowDestination: ViewModifier {
-  let running: Bool
-  @State private var visible = false
-
-  func body(content: Content) -> some View {
-    content
-      .onGeometryChange(for: Bool.self) { proxy in
-        guard let bounds = proxy.bounds(of: .scrollView) else { return false }
-        return proxy.frame(in: .local).intersects(bounds)
-      } action: {
-        visible = $0
-      }
-      .anchorPreference(key: FlowTargets.self, value: .bounds) {
-        visible && running ? [$0] : []
-      }
-  }
-}
-
-private struct FlowRail: ViewModifier {
-  let kind: SidebarTrack.Kind
-  let visible: Bool
-
-  func body(content: Content) -> some View {
-    content.overlayPreferenceValue(FlowTargets.self) { targets in
-      if visible && !targets.isEmpty {
-        GeometryReader { proxy in
-          FlowOverlay(positions: targets.map { proxy[$0].midY })
-            .frame(width: kind.width + 5, height: proxy.size.height)
-            .offset(x: kind.inset - 4)
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-      }
+  // Preference order is tree order. Only the visible part of the winning
+  // connector animates, even when its parent has scrolled out of view.
+  static func frame(
+    _ targets: [Target], in viewport: GeometryProxy, selected: UUID?, project: Int64?
+  ) -> CGRect? {
+    var first: CGRect?
+    var current: CGRect?
+    for target in targets {
+      guard let rail = target.rail else { continue }
+      let end = viewport[target.middle].y
+      let origin = viewport[rail]
+      let top = max(0, origin.y)
+      guard end >= top + 7, end <= viewport.size.height else { continue }
+      let kind: SidebarTrack.Kind = target.session == nil ? .subcall : .session
+      let frame = CGRect(
+        x: origin.x + kind.inset - 4, y: top, width: kind.width + 5, height: end - top + 4)
+      if let selected, target.session == selected { return frame }
+      if let project, target.project == project, current == nil { current = frame }
+      if first == nil { first = frame }
     }
-    // Child calls use their own indented rail.
-    .transformPreference(FlowTargets.self) { $0.removeAll() }
+    return current ?? first
   }
 }
 
 extension View {
-  func flowDestination(running: Bool) -> some View {
-    modifier(FlowDestination(running: running))
+  func flowDestination(running: Bool, session: UUID? = nil) -> some View {
+    anchorPreference(key: FlowTargets.self, value: .leading) {
+      running ? [.init(middle: $0, session: session)] : []
+    }
   }
 
-  func flowRail(_ kind: SidebarTrack.Kind, visible: Bool) -> some View {
-    modifier(FlowRail(kind: kind, visible: visible))
+  // A nested list owns its own origin, but inherits the project from the card.
+  func flowRail(project: Int64? = nil) -> some View {
+    transformAnchorPreference(key: FlowTargets.self, value: .topLeading) { targets, origin in
+      for index in targets.indices {
+        if targets[index].rail == nil { targets[index].rail = origin }
+        if let project { targets[index].project = project }
+      }
+    }
+  }
+
+  func sidebarFlow(enabled: Bool, selected: UUID?, project: Int64?) -> some View {
+    overlayPreferenceValue(FlowTargets.self) { targets in
+      if enabled && !targets.isEmpty {
+        GeometryReader { viewport in
+          if let frame = FlowTargets.frame(
+            targets, in: viewport, selected: selected, project: project)
+          {
+            FlowOverlay(end: frame.height - 4)
+              .frame(width: frame.width, height: frame.height)
+              .offset(x: frame.minX, y: frame.minY)
+          }
+        }
+        .clipped()
+        .transaction { $0.animation = nil }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+      }
+    }
   }
 }
 
 private struct FlowOverlay: NSViewRepresentable {
-  let positions: [CGFloat]
+  let end: CGFloat
 
   func makeNSView(context: Context) -> SidebarFlowView { SidebarFlowView() }
 
   func updateNSView(_ view: SidebarFlowView, context: Context) {
-    view.update(running: positions)
+    view.update(running: end)
   }
 
   static func dismantleNSView(_ view: SidebarFlowView, coordinator: ()) {
-    view.update(running: [])
+    view.update(running: nil)
   }
 }
 
 /// Core Animation advances the light without a display link or a SwiftUI clock.
 @MainActor
 final class SidebarFlowView: NSView {
-  static let period: CFTimeInterval = 1.8
+  static let period: CFTimeInterval = 3.6
   static let hintDuration: CFTimeInterval = 1.05
   static let ambientRate = CAFrameRateRange(minimum: 12, maximum: 30, preferred: 24)
   private(set) var destination: CGPoint?
-  private var running: [CGFloat] = []
+  private var running: CGFloat?
   private let pulse = CALayer()
   private var lastWidth: CGFloat = 0
 
@@ -166,7 +183,7 @@ final class SidebarFlowView: NSView {
     if destination == nil && lastWidth != bounds.width { redraw() }
   }
 
-  func update(running: [CGFloat]) {
+  func update(running: CGFloat?) {
     guard running != self.running else { return }
     self.running = running
     redraw()
@@ -243,19 +260,16 @@ final class SidebarFlowView: NSView {
     defer { CATransaction.commit() }
     CATransaction.setDisableActions(true)
     pulse.sublayers = nil
-    guard let bottom = running.max(), bottom >= 7, bounds.width > 5 else { return }
+    guard let bottom = running, bounds.width > 5 else { return }
     let track = CGRect(x: 4, y: 0, width: bounds.width - 5, height: bottom + 4)
-    let path = CGMutablePath()
-    for y in running {
-      path.addPath(SidebarBranch(last: true, elbow: y).path(in: track).cgPath)
-    }
+    let path = SidebarBranch(last: true, elbow: bottom).path(in: track).cgPath
     pulse.frame = CGRect(x: 0, y: 0, width: bounds.width, height: track.height)
-    let pitch: CGFloat = 88
-    let now = CACurrentMediaTime()
-    let start = now - now.truncatingRemainder(dividingBy: Self.period)
+    // A single short trail crosses the full branch, then rests for the rest of the cycle.
+    let pitch = 2 * (track.height + track.width)
+    let start = CACurrentMediaTime()
 
     // Align the tips of the soft trail and its bright leading edge.
-    for (length, width, alpha) in [(18.0, 3.0, 0.24), (9.0, 2.0, 0.72), (1.0, 3.0, 1.0)] {
+    for (length, width, alpha) in [(14.0, 3.0, 0.14), (7.0, 2.0, 0.48), (1.0, 2.5, 0.92)] {
       let ink = CAShapeLayer()
       ink.frame = pulse.bounds
       ink.contentsScale = window?.backingScaleFactor ?? 2

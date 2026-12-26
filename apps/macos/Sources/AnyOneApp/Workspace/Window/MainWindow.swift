@@ -111,11 +111,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.sizingOptions = []
     titleBar.sizingOptions = []
     titleBar.safeAreaRegions = []
-    titleBarState.openNotice = { [weak self] in self?.companion.openNotice() }
     titleBarState.openActivity = { [weak self] in self?.toggleActivity() }
     titleBarState.goBack = { [weak self] in self?.returnFromActivity() }
     titleBarState.openFind = { [weak self] in self?.openFind() }
-    findBar.onDismiss = { [weak self] in self?.titleBarState.searching = false }
+    panels.onChange = { [weak self] in self?.companion.updateFlow() }
+    findBar.onDismiss = { [weak self] in
+      self?.titleBarState.searching = false
+      self?.companion.updateFlow()
+    }
     titleBarState.registerActivity = { [weak self] in self?.activityAnchor = $0 }
     titleBarState.openPath = { [weak self] in self?.showPathMenu() }
     titleBarState.registerPath = { [weak self] in self?.pathAnchor = $0 }
@@ -265,6 +268,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       }
     }
     sidebarHost.rootView.visitBridge = { [weak self] in self?.visitBridge($0) }
+    sidebarHost.rootView.openNotice = { [weak self] in self?.companion.openNotice() }
     sidebarHost.rootView.showCompanion = { [weak self] in self?.showCompanion() }
     sidebarHost.rootView.setCompanionMotion = { [weak self] enabled in
       self?.setCompanionMotion(enabled)
@@ -274,10 +278,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
       guard let self, showsCompanion else { return }
       companion.dismissNotice()
       companion.retryRecap()
-      if !companion.resumesBridge
-        && sidebarState.content.bridge.contains(where: { $0.status == .working })
+      if !sidebarState.content.activity.working.isEmpty,
+        !companion.resumesFlow || sidebarState.animateFlow
       {
-        companion.updateBridgeMotion()
+        companion.updateFlow()
       }
     }
     sidebarHost.rootView.cancelGuide = window.dismissGuide ?? {}
@@ -374,6 +378,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     closeSubcallDrawer(restoreFocus: false)
     titleBarState.searching = true
     findBar.show(for: terminal)
+    companion.updateFlow()
   }
 
   func setAutoArchive(_ enabled: Bool) {
@@ -402,7 +407,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     syncCompanion()
     if savesSidebar { SidebarPreferences.save(showsCompanion: enabled) }
     updateSidebar()
-    companion.updateBridgeMotion()
+    companion.updateFlow()
   }
 
   func setCompanionMotion(_ enabled: Bool) {
@@ -412,7 +417,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarPreferences.companionMotion = enabled
     if savesSidebar { SidebarPreferences.save(companionMotion: enabled) }
     onCompanionMotionChanged?(enabled)
-    companion.updateBridgeMotion()
+    companion.updateFlow()
   }
 
   func setSystemMetrics(_ enabled: Bool) {
@@ -682,7 +687,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   @objc private func accessibilityChanged() {
     refreshTerminalStyle()
     companion.dismissNotice()
-    companion.updateBridgeMotion()
+    companion.updateFlow()
   }
 
   @objc nonisolated private func powerChanged() {
@@ -690,7 +695,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       guard let self else { return }
       sidebarState.lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
       companion.dismissNotice()
-      companion.updateBridgeMotion()
+      companion.updateFlow()
     }
   }
 
@@ -779,7 +784,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminal?.bind(to: nil)
     }
     updateWorkspacePresentation()
-    companion.updateBridgeMotion()
+    companion.updateFlow()
     companion.update(snapshot)
     if let call = sidebarState.observeSubcalls(in: snapshot, after: previous) {
       offerSubcallDetails(call)
@@ -1092,7 +1097,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func stop() async {
     companion.dismissNotice()
-    companion.stopBridgeMotion()
+    companion.stopFlow()
     setWindowVisibility(false)
     closeSubcallDrawer(restoreFocus: false)
     sidebarState.stopTimeRefresh()
@@ -1295,7 +1300,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     panels.close(.activity)
     panels.close(.companion)
     companion.dismissNotice()
-    companion.stopBridgeMotion()
+    companion.stopFlow()
     panels.close(.shortcuts)
     sidebarCollapse.toggle(
       animated: isWindowVisible && !window.inLiveResize
@@ -1309,7 +1314,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       sidebarState.revealSelection()
       sidebarState.focusRequest &+= 1
     }
-    companion.updateBridgeMotion()
+    companion.updateFlow()
     companion.retryRecap()
   }
 
@@ -1328,14 +1333,19 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func windowDidBecomeKey(_ notification: Notification) {
     updateSubcallObservation()
-    companion.updateBridgeMotion()
+    companion.updateFlow()
     companion.retryRecap()
   }
   func windowDidResignKey(_ notification: Notification) {
+    window.draggingSelection = false
     companion.dismissNotice()
-    companion.stopBridgeMotion()
+    companion.stopFlow()
     sidebarState.watchSubcalls(of: nil)
   }
+  func windowWillStartLiveResize(_ notification: Notification) { companion.stopFlow() }
+  func windowDidEndLiveResize(_ notification: Notification) { companion.updateFlow() }
+  func windowWillBeginSheet(_ notification: Notification) { companion.stopFlow() }
+  func windowDidEndSheet(_ notification: Notification) { companion.updateFlow() }
   func windowDidChangeOcclusionState(_ notification: Notification) { updateWindowVisibility() }
   func windowDidMiniaturize(_ notification: Notification) { updateWindowVisibility() }
   func windowDidDeminiaturize(_ notification: Notification) { updateWindowVisibility() }
@@ -1344,7 +1354,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     findBar.dismiss(restoreFocus: false)
     panels.close(.activity)
     companion.dismissNotice()
-    companion.stopBridgeMotion()
+    companion.stopFlow()
     setWindowVisibility(false)
     panels.closeAll()
     closeSubcallDrawer(restoreFocus: false)
@@ -1372,7 +1382,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func updateTimeRefresh() {
-    companion.updateBridgeMotion()
+    companion.updateFlow()
     sidebarState.updateTimeRefresh(
       windowVisible: isWindowVisible, sidebarVisible: !sidebar.isCollapsed,
       runningDrawer: subcallDrawer?.call.isRunning == true)

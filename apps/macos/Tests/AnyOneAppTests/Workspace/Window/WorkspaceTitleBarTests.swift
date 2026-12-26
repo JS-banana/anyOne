@@ -517,30 +517,26 @@ struct WorkspaceTitleBarTests {
     main.showSnapshot(snapshot, selected: nil, collapsed: [1], now: now, preview: nil)
     main.setCompanionMotion(false)
     try #require(main.snapshotPNG() != nil)
-    let root = try #require(native.contentView)
-    let bar = try #require(
-      root.subviews.flatMap(\.subviews).compactMap { $0 as? NSHostingView<WorkspaceTitleBar> }.first
-    )
     snapshot.companionEvent = .waiting(target.id)
     try #require(main.hasVisibleCompanion && native.isKeyWindow)
     main.updateWorkspace(snapshot)
     try await poll(
-      until: { bar.rootView.state.notice != nil }, timeout: .seconds(10),
+      until: { main.sidebarState.notice != nil }, timeout: .seconds(10),
       interval: .milliseconds(10))
-    try #require(bar.rootView.state.notice?.message == "Claude 等你确认权限")
+    try #require(main.sidebarState.notice?.message == "Claude 等你确认权限")
     #expect(main.selection == nil)
-    bar.rootView.state.openNotice()
+    main.sidebarHost.rootView.openNotice()
     #expect(main.selection == target.id && main.visibleSessionIDs == [target.id])
-    #expect(bar.rootView.state.notice == nil)
+    #expect(main.sidebarState.notice == nil)
     main.updateWorkspace(snapshot)
     native.noteWorkspaceInteraction()
     await Task.yield()
-    #expect(bar.rootView.state.notice == nil)
+    #expect(main.sidebarState.notice == nil)
     main.updateWorkspace(snapshot)
     main.setCompanionVisible(false)
     main.updateWorkspace(snapshot)
     await Task.yield()
-    #expect(bar.rootView.state.notice == nil)
+    #expect(main.sidebarState.notice == nil)
   }
 
   @Test func recapWaitsForTheWorkspaceToBecomeKeyAndDoesNotRepeat() async throws {
@@ -553,27 +549,24 @@ struct WorkspaceTitleBarTests {
     var source = WorkspaceSnapshot.make(projects: [project], appActive: true)
     main.showSnapshot(source, selected: nil, collapsed: [], now: now, preview: nil)
     try #require(main.snapshotPNG() != nil)
-    let bar = try #require(
-      native.contentView?.subviews.flatMap(\.subviews)
-        .compactMap { $0 as? NSHostingView<WorkspaceTitleBar> }.first)
     native.key = false
     main.setCompanionReminders(.init(recap: true))
     source.completedYesterday = 8
     source.companionEvent = .recap(20_261_215)
     main.updateWorkspace(source)
     await Task.yield()
-    #expect(bar.rootView.state.notice == nil)
+    #expect(main.sidebarState.notice == nil)
     native.key = true
     main.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
     try await poll(
-      until: { bar.rootView.state.notice != nil }, timeout: .seconds(10),
+      until: { main.sidebarState.notice != nil }, timeout: .seconds(10),
       interval: .milliseconds(10))
-    try #require(bar.rootView.state.notice?.message == "昨日完成 8 轮")
+    try #require(main.sidebarState.notice?.message == "昨日完成 8 轮")
     main.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
     main.updateWorkspace(source)
     main.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
     try await Task.sleep(for: .milliseconds(20))
-    #expect(bar.rootView.state.notice == nil)
+    #expect(main.sidebarState.notice == nil)
   }
 
   @Test func compactMetricsLeaveTheTrailingEdgeOfTheTitleInteractive() throws {

@@ -7,6 +7,7 @@ class WorkspaceWindow: NSWindow {
   var handleLogEscape: (() -> Bool)?
   var dismissGuide: (() -> Void)?
   private(set) var lastTerminalInput = -Double.infinity
+  var draggingSelection = false
   var onWorkspaceInteraction: (() -> Void)?
   func noteWorkspaceInteraction() {
     lastTerminalInput = CACurrentMediaTime()
@@ -45,6 +46,12 @@ class WorkspaceWindow: NSWindow {
           editorKeys.remove(event.keyCode)
         }
       }
+    }
+    if event.type == .leftMouseDragged {
+      draggingSelection = true
+    } else if draggingSelection && (event.type == .leftMouseUp || event.type == .leftMouseDown) {
+      draggingSelection = false
+      noteWorkspaceInteraction()
     }
     if event.type == .scrollWheel || event.type == .leftMouseDragged
       || (event.type == .keyDown && firstResponder is TerminalView)

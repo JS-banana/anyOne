@@ -53,17 +53,14 @@ final class WorkspaceTitleBarState {
   var instance: WorkspaceInstance = .standard
   var content = WorkspaceTitleBarContent()
   var showSystemMetrics = false
-  var notice: CompanionNotice?
   var activity: WorkspaceSidebarContent.Activity.Badge?
   var backTitle: String?
   var searching = false
   var hasTerminal = false
-  var companionX: CGFloat = 150
   @ObservationIgnored var openActivity: () -> Void = {}
   @ObservationIgnored var goBack: () -> Void = {}
   @ObservationIgnored var openFind: () -> Void = {}
   @ObservationIgnored var registerActivity: (NSView) -> Void = { _ in }
-  @ObservationIgnored var openNotice: () -> Void = {}
   @ObservationIgnored var openPath: () -> Void = {}
   @ObservationIgnored var registerPath: (NSView) -> Void = { _ in }
   @ObservationIgnored var openQuotas: () -> Void = {}
@@ -79,7 +76,6 @@ struct WorkspaceTitleBar: View {
     GeometryReader { geometry in
       let instance = state.instance
       let content = state.content
-      let notice = state.notice
       let activity = state.activity
       let backTitle = state.backTitle
       let searching = state.searching
@@ -89,7 +85,7 @@ struct WorkspaceTitleBar: View {
         metrics: state.showSystemMetrics && !searching,
         activity: activity != nil)
       let standaloneSpeed =
-        !searching && content.pools.isEmpty && slots.pathWidth > 380 && notice == nil
+        !searching && content.pools.isEmpty && slots.pathWidth > 380
         ? content.outputSpeed : nil
       let pathWidth = slots.pathWidth - (standaloneSpeed == nil ? 0 : 100)
       ZStack(alignment: .leading) {
@@ -129,14 +125,7 @@ struct WorkspaceTitleBar: View {
           )
           .padding(.leading, Layout.controls)
         }
-        if let notice {
-          CompanionBubble(
-            notice: notice, tip: min(slots.pathWidth - 20, state.companionX - slots.leading),
-            open: state.openNotice
-          )
-          .frame(maxWidth: slots.pathWidth, alignment: .leading)
-          .padding(.leading, slots.leading)
-        } else if let name = content.project {
+        if let name = content.project {
           HStack(spacing: 6) {
             if let backTitle {
               let expanded = pathWidth >= 260

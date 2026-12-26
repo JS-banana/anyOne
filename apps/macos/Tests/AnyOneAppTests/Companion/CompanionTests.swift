@@ -524,6 +524,60 @@ struct CompanionTests {
     #expect(group.runningSubcalls == 1 && content.activity.working == [a])
   }
 
+  @Test(arguments: [true, false])
+  func oneShotCueDoesNotMoveTheCompanionOrReplayOnRefresh(waiting: Bool) async throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 720, height: 440)
+    let native = VisibleWorkspaceWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let main = MainWindow(size: frame.size, instance: .isolated(45), nativeWindow: native)
+    defer { native.close() }
+    let working = row(a, AnyoneRunning.rawValue)
+    let target = row(
+      b, waiting ? AnyoneWaitingPermission.rawValue : AnyoneReady.rawValue,
+      core: 11, unread: true)
+    let other = row(UUID(), AnyoneWaitingQuestion.rawValue, core: 12)
+    var source = snapshot(waiting ? [working, target, other] : [working, target], focused: a)
+    main.sidebarState.lowPower = false
+    main.showSnapshot(source, selected: a, collapsed: [1], now: Date(), preview: nil)
+    main.setSidebarPreferences(.init(width: 240, collapsed: [1]), persist: false)
+    let root = try #require(native.contentView)
+    root.layoutSubtreeIfNeeded()
+    await Task.yield()
+    let dock = try #require(main.sidebarState.companion)
+    let project = try #require(main.visibleProjectAnchor(1))
+    let anchor = dock.convert(dock.bounds, to: root)
+    let header = project.convert(project.bounds, to: root)
+    let title = main.titleContent
+    let revision = main.selectionRevision
+    source.companionEvent = waiting ? .waiting(b) : .finished(b, 720)
+    main.updateWorkspace(source)
+    try await poll(until: { main.sidebarState.notice != nil }, timeout: .seconds(10))
+    root.layoutSubtreeIfNeeded()
+    #expect(main.sidebarState.notice?.event == source.companionEvent)
+    #expect(dock.convert(dock.bounds, to: root) == anchor)
+    #expect(project.convert(project.bounds, to: root) == header)
+    #expect(main.titleContent == title && main.selectionRevision == revision)
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      let original = try #require(root.subviews.compactMap { $0 as? SidebarFlowView }.first)
+      #expect(main.sidebarState.pointing && !main.sidebarState.showsFlow(reduceMotion: false))
+      main.updateWorkspace(source)
+      if waiting {
+        source.companionEvent = .waiting(other.id)
+        main.updateWorkspace(source)
+        #expect(main.sidebarState.notice?.event == .waiting(b))
+      }
+      #expect(original.superview === root)
+      try await poll { !main.sidebarState.pointing }
+      #expect(original.superview == nil)
+    }
+    main.updateWorkspace(source)
+    await Task.yield()
+    #expect(!main.sidebarState.pointing)
+    native.noteWorkspaceInteraction()
+    #expect(main.sidebarState.notice == nil)
+  }
+
   @Test func collapsedGuideUsesTheProjectAndSkipsMotionDuringComposition() throws {
     _ = NSApplication.shared
     let window = WorkspaceWindow(

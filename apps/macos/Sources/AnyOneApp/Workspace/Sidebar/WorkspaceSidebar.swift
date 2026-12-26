@@ -13,8 +13,9 @@ final class SidebarState {
   var canManage = false
   var companionMotion = true
   var showsCompanion = true
-  var animateBridge = false
-  var noticePose: CompanionArtwork.Pose?
+  var animateFlow = false
+  var pointing = false
+  var notice: CompanionNotice?
   var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
   private var tracksVisible = false
   var daemonRestartRequested = false
@@ -107,7 +108,9 @@ final class SidebarState {
     }
   }
 
-  func showsFlow(reduceMotion: Bool) -> Bool { tracksVisible && !reduceMotion && !lowPower }
+  func showsFlow(reduceMotion: Bool) -> Bool {
+    animateFlow && tracksVisible && !pointing && !reduceMotion && !lowPower
+  }
 
   func stopTimeRefresh() {
     updateTimeRefresh(windowVisible: false, sidebarVisible: false, runningDrawer: false)
@@ -155,6 +158,7 @@ struct WorkspaceSidebar: View {
   var selectSession: (UUID) -> Void = { _ in }
   var visitBridge: (BridgePoint) -> Void = { _ in }
   var showCompanion: () -> Void = {}
+  var openNotice: () -> Void = {}
   var setCompanionMotion: @MainActor @Sendable (Bool) -> Void = { _ in }
   var cancelGuide: () -> Void = {}
   var renameSession: (UUID) -> Void = { _ in }
@@ -188,13 +192,19 @@ struct WorkspaceSidebar: View {
     return VStack(spacing: 0) {
       if state.showsCompanion {
         ZStack(alignment: .top) {
-          badge(state.noticePose ?? mood, size: stage.badgeSize)
+          badge(state.notice?.pose ?? mood, size: stage.badgeSize)
             .padding(.top, stage.badgeInset)
           SidebarSignal(
-            points: state.content.bridge, selected: state.currentProjectID,
-            animate: state.animateBridge && !reduceMotion, visit: visitBridge
+            points: state.content.bridge, selected: state.currentProjectID, visit: visitBridge
           )
           .disabled(!state.canManage)
+          if let notice = state.notice {
+            let start = (width + stage.badgeSize) / 2 + 7
+            let room = max(0, width - start - 8)
+            CompanionBubble(notice: notice, open: openNotice)
+              .frame(width: room, height: stage.badgeSize, alignment: .leading)
+              .position(x: start + room / 2, y: stage.badgeInset + stage.badgeSize / 2)
+          }
         }
         .frame(height: stage.height)
       }
@@ -311,6 +321,10 @@ struct WorkspaceSidebar: View {
             .padding(.horizontal, SidebarAppearance.inset(for: geometry.size.width))
             .padding(.bottom, 12)
           }
+          .sidebarFlow(
+            enabled: state.showsFlow(reduceMotion: reduceMotion),
+            selected: state.content.selected, project: state.currentProjectID
+          )
           .onChange(of: focusedSession) { _, id in
             if let id { scroll.scrollTo(id) }
           }
@@ -520,7 +534,7 @@ struct WorkspaceSidebar: View {
             VStack(spacing: 0) {
               sessionRow(session)
                 .padding(.vertical, 4)
-                .flowDestination(running: track == .running)
+                .flowDestination(running: track == .running, session: session.id)
               if !session.subcalls.isEmpty || session.extraRunningSubcalls > 0 {
                 WorkspaceSidebarSubcalls(
                   state: state, row: session, openSubcall: openSubcall, contrast: contrast)
@@ -533,7 +547,7 @@ struct WorkspaceSidebar: View {
             }
           }
         }
-        .flowRail(.session, visible: state.showsFlow(reduceMotion: reduceMotion))
+        .flowRail(project: group.id)
         .padding(.horizontal, SidebarAppearance.sessionInset)
         .transition(.opacity)
         .padding(.bottom, 4)

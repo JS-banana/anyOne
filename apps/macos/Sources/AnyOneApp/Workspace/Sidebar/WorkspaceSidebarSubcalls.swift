@@ -40,7 +40,7 @@ struct WorkspaceSidebarSubcalls: View {
         if expanded {
           SubcallLevel(
             branches: SubcallBranch.forest(row.subcalls),
-            contrast: contrast, depth: 0, animate: state.showsFlow(reduceMotion: reduceMotion)
+            contrast: contrast, depth: 0
           ) { call, depth in
             subcallRow(call, now: now, depth: depth)
           }
@@ -203,19 +203,21 @@ private struct SubcallLevel<Label: View>: View {
   let branches: [SubcallBranch]
   let contrast: ColorSchemeContrast
   let depth: Int
-  let animate: Bool
   let label: (WorkspaceSnapshot.Subcall, Int) -> Label
 
   var body: some View {
     VStack(spacing: 0) {
       ForEach(branches) { branch in
         let last = branch.id == branches.last?.id
+        let waiting = WorkspacePresentation.subcallWarning(branch.call) == .waitingStdin
+        let signal: SidebarTrack.State =
+          waiting ? .waiting : branch.call.isRunning ? .running : .idle
         label(branch.call, depth)
-          .flowDestination(running: branch.call.isRunning)
+          .flowDestination(running: signal == .running)
           .overlay(alignment: .leading) {
             SidebarTrack(
               kind: .subcall, last: last,
-              state: branch.call.isRunning ? .running : .idle, contrast: contrast)
+              state: signal, contrast: contrast)
           }
         if !branch.children.isEmpty {
           // Align the next rail with the center of the parent icon. Beyond
@@ -223,7 +225,7 @@ private struct SubcallLevel<Label: View>: View {
           let indent: CGFloat = depth < 2 ? 24 : 0
           Self(
             branches: branch.children, contrast: contrast, depth: depth + 1,
-            animate: animate, label: label
+            label: label
           )
           .padding(.leading, indent)
           .overlay(alignment: .leading) {
@@ -247,6 +249,6 @@ private struct SubcallLevel<Label: View>: View {
         }
       }
     }
-    .flowRail(.subcall, visible: animate)
+    .flowRail()
   }
 }

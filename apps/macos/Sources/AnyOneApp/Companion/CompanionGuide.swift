@@ -16,6 +16,7 @@ final class CompanionGuide {
   private var light: SidebarFlowView?
   private var dismiss: Task<Void, Never>?
   private weak var home: CompanionView?
+  private weak var sidebar: SidebarState?
   private(set) var current: CompanionCue?
 
   func cancel() {
@@ -25,6 +26,8 @@ final class CompanionGuide {
     light = nil
     home?.stop()
     home = nil
+    sidebar?.pointing = false
+    sidebar = nil
     current = nil
   }
 
@@ -98,6 +101,8 @@ final class CompanionGuide {
     cancel()
     let overlay = SidebarFlowView(frame: host.bounds)
     home = dock
+    self.sidebar = sidebar
+    sidebar.pointing = true
     current = cue
     light = overlay
     host.addSubview(overlay, positioned: .above, relativeTo: nil)

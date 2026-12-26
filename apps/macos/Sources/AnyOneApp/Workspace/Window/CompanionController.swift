@@ -1,7 +1,7 @@
 import AppKit
 
-/// The companion's ambient behavior in the workspace window: the bridge light
-/// that resumes after a quiet second of input, and the single title-bar notice
+/// The companion's ambient behavior in the workspace window: the single flow
+/// that resumes after a quiet second of input, and the sidebar notice
 /// that waits for the submitting key to finish, withdraws on any later
 /// interaction and hides itself after five seconds. Each notice belongs to one
 /// revision; a dismissal turns every pending step of the older notice into a no-op.
@@ -12,11 +12,14 @@ final class CompanionController {
   private var noticeTask: Task<Void, Never>?
   private var noticeRevision: UInt64 = 0
   private var displayedRecapDay: UInt32?
-  private var resumeBridge: Task<Void, Never>?
+  private var resumeFlow: Task<Void, Never>?
+  private var reading = false
+  private var quietUntil = -Double.infinity
+  private var lastCue: CompanionNotice?
 
   init(main: MainWindow) { self.main = main }
 
-  var resumesBridge: Bool { resumeBridge != nil }
+  var resumesFlow: Bool { resumeFlow != nil }
 
   var allowsMotion: Bool {
     let window = main.window
@@ -27,39 +30,52 @@ final class CompanionController {
       && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
   }
 
-  func stopBridgeMotion() {
-    resumeBridge?.cancel()
-    resumeBridge = nil
-    main.terminal?.onInputDrained = nil
-    if main.sidebarState.animateBridge { main.sidebarState.animateBridge = false }
+  func stopFlow() {
+    resumeFlow?.cancel()
+    resumeFlow = nil
+    guide.cancel()
+    if main.sidebarState.animateFlow { main.sidebarState.animateFlow = false }
   }
 
   // Only a running agent needs an ambient light. Resume it once after a
   // burst of input or scrolling, never from an idle polling timer.
-  func updateBridgeMotion() {
+  func updateFlow() {
     let sidebarState = main.sidebarState
-    guard allowsMotion, sidebarState.content.bridge.contains(where: { $0.status == .working })
-    else {
-      stopBridgeMotion()
+    let wasReading = reading
+    reading = !main.panels.open.isEmpty || main.subcallDrawer != nil || !main.findBar.isHidden
+    if wasReading && !reading { quietUntil = CACurrentMediaTime() + 1 }
+    guard allowsMotion, !reading, !main.window.draggingSelection else {
+      stopFlow()
       return
     }
-    let wait = main.window.lastTerminalInput + 1 - CACurrentMediaTime()
-    if wait > 0 && resumeBridge == nil {
-      resumeBridge = Task { @MainActor [weak self] in
+    // A project can be waiting and running at the same time. Use the
+    // actual working list, never the highest-priority badge on the arc.
+    let wait = max(main.window.lastTerminalInput + 1, quietUntil) - CACurrentMediaTime()
+    let running = !sidebarState.content.activity.working.isEmpty
+    if running && wait > 0 && resumeFlow == nil {
+      resumeFlow = Task { @MainActor [weak self] in
         do { try await Task.sleep(for: .seconds(wait)) } catch { return }
-        self?.resumeBridge = nil
-        self?.updateBridgeMotion()
+        self?.resumeFlow = nil
+        self?.updateFlow()
       }
     }
     // A large paste can outlast the quiet period. Wait for the last queued
     // event, even if the agent never emits another snapshot.
     let terminal = main.terminal
-    if wait <= 0, let terminal, terminal.hasPendingInput {
-      terminal.onInputDrained = { [weak self] in self?.updateBridgeMotion() }
+    if running && wait <= 0, let terminal, terminal.hasPendingInput {
+      afterInputDrains(terminal)
     }
     let enabled =
-      wait <= 0 && terminal?.hasMarkedText() != true && terminal?.hasPendingInput != true
-    if sidebarState.animateBridge != enabled { sidebarState.animateBridge = enabled }
+      running && wait <= 0 && terminal?.hasMarkedText() != true && terminal?.hasPendingInput != true
+      && terminal?.confirmingPaste != true
+    if sidebarState.animateFlow != enabled { sidebarState.animateFlow = enabled }
+  }
+
+  private func afterInputDrains(_ terminal: TerminalView) {
+    terminal.onInputDrained = { [weak self] in
+      self?.updateFlow()
+      self?.retryRecap()
+    }
   }
 
   private var permitsNotice: Bool {
@@ -70,6 +86,7 @@ final class CompanionController {
       && main.sidebarTarget == nil && !window.inLiveResize && window.attachedSheet == nil
       && main.snapshotValue?.appActive == true
       && main.panels.open.keys.allSatisfy { $0 == .activity }
+      && main.subcallDrawer == nil && !window.draggingSelection
       && terminal?.hasMarkedText() != true && main.findBar.isHidden
       && terminal?.hasPendingInput != true && terminal?.confirmingPaste != true
   }
@@ -78,9 +95,8 @@ final class CompanionController {
     noticeRevision &+= 1
     noticeTask?.cancel()
     noticeTask = nil
-    if main.titleBarState.notice != nil {
-      main.titleBarState.notice = nil
-      main.sidebarState.noticePose = nil
+    if main.sidebarState.notice != nil {
+      main.sidebarState.notice = nil
     }
     guide.cancel()
   }
@@ -95,12 +111,17 @@ final class CompanionController {
 
   func update(_ snapshot: WorkspaceSnapshot) {
     guard main.showsCompanion else { return }
-    if let notice = main.titleBarState.notice,
+    if let notice = main.sidebarState.notice,
       !permitsNotice
         || CompanionNotice(notice.event, in: snapshot, now: main.clock())
           != notice
     {
       dismissNotice()
+    }
+    if let previous = lastCue,
+      CompanionNotice(previous.event, in: snapshot, now: main.clock()) != previous
+    {
+      lastCue = nil
     }
     guard let event = snapshot.companionEvent else { return }
     if case .recap(let day) = event {
@@ -113,6 +134,13 @@ final class CompanionController {
     guard let notice = CompanionNotice(event, in: snapshot, now: main.clock()) else {
       return
     }
+    if notice.cue != nil {
+      guard notice != lastCue else { return }
+      lastCue = notice
+      // Nearby arrivals still update the static badges; never play two
+      // journeys for one burst or replay the last one on a refresh.
+      guard guide.current == nil else { return }
+    }
     dismissNotice()
     let revision = noticeRevision
     // Allow the key that submitted a turn to finish. Any further interaction
@@ -124,10 +152,7 @@ final class CompanionController {
       }
       guard let self, self.noticeRevision == revision else { return }
       if case .recap = event, let terminal = self.main.terminal, terminal.hasPendingInput {
-        terminal.onInputDrained = { [weak self] in
-          self?.updateBridgeMotion()
-          self?.retryRecap()
-        }
+        self.afterInputDrains(terminal)
         return
       }
       guard self.permitsNotice else { return }
@@ -148,10 +173,8 @@ final class CompanionController {
   }
 
   func present(_ notice: CompanionNotice, preview: Bool = false) {
-    main.titleBarState.companionX = main.sidebarHost.view.frame.width / 2
-    main.titleBarState.notice = notice
-    main.sidebarState.noticePose = notice.pose
-    if let cue = notice.cue, preview || allowsMotion {
+    main.sidebarState.notice = notice
+    if let cue = notice.cue, preview || (allowsMotion && !reading) {
       guide.present(
         cue, in: main.window, sidebar: main.sidebarState, terminal: main.terminal,
         selected: main.selection, preview: preview)
@@ -169,7 +192,7 @@ final class CompanionController {
   }
 
   func openNotice() {
-    guard let notice = main.titleBarState.notice, let snapshot = main.snapshotValue else {
+    guard let notice = main.sidebarState.notice, let snapshot = main.snapshotValue else {
       return
     }
     dismissNotice()
