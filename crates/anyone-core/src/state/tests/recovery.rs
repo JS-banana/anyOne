@@ -106,6 +106,89 @@ fn focus_waits_without_signalling_the_original_process_and_retries_after_exit() 
 }
 
 #[test]
+fn dead_leader_with_a_live_worker_blocks_recovery_until_the_worker_exits() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut root = Process::new("/bin/sleep")
+        .arg("60")
+        .env_clear()
+        .spawn()
+        .unwrap();
+    let pid = root.id();
+    let started = crate::observe::start_time(pid as i32).unwrap().unwrap();
+    let uuid = dormant_record(&f, &f.project, 1, Some((pid, started)), None);
+    store::Store::open_at(&f.home)
+        .unwrap()
+        .0
+        .record_dispatch(
+            model::uuid_text(&uuid),
+            model::dispatch_time().unwrap(),
+            None,
+        )
+        .unwrap();
+    let mut worker = crate::test_support::session_marker_child(model::uuid_text(&uuid));
+    eventually(|| {
+        crate::observe::session_workers(
+            &std::collections::HashSet::from([uuid]),
+            &Default::default(),
+        )
+        .is_ok_and(|found| found.contains_key(&uuid))
+    });
+    root.kill().unwrap();
+    root.wait().unwrap();
+
+    let mut client = f.open();
+    client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+    let focus = client.workspace.focus(uuid).unwrap();
+    let result = client.result(focus);
+    assert!(worker.try_wait().unwrap().is_none());
+    assert!(
+        remote_list(&f.home).is_empty(),
+        "a surviving task still owns the UUID"
+    );
+    assert!(matches!(result, Err(Error::OldProcessRunning)));
+    let saved = row(&f.home, uuid);
+    assert_eq!((saved.pid, saved.started), (Some(pid), Some(started)));
+
+    drop(worker.stdin.take());
+    assert!(worker.wait().unwrap().success());
+    let retry = client.workspace.focus(uuid).unwrap();
+    assert_eq!(client.result(retry).unwrap(), Outcome::Done);
+    let restored = remote_list(&f.home);
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].uuid, uuid);
+    let again = client.workspace.focus(uuid).unwrap();
+    assert_eq!(client.result(again).unwrap(), Outcome::Done);
+    let after = remote_list(&f.home);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].pid, restored[0].pid);
+}
+
+#[test]
+fn a_recycled_leader_pid_does_not_block_recovery_or_receive_a_signal() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut unrelated = Process::new("/bin/sleep")
+        .arg("60")
+        .env_clear()
+        .spawn()
+        .unwrap();
+    let pid = unrelated.id();
+    let started = crate::observe::start_time(pid as i32).unwrap().unwrap();
+    let uuid = dormant_record(&f, &f.project, 1, Some((pid, started - 1)), None);
+    let mut client = f.open();
+    let focus = client.workspace.focus(uuid).unwrap();
+    let result = client.result(focus);
+    assert!(unrelated.try_wait().unwrap().is_none());
+    unrelated.kill().unwrap();
+    unrelated.wait().unwrap();
+    assert_eq!(result.unwrap(), Outcome::Done);
+    assert_eq!(remote_list(&f.home)[0].uuid, uuid);
+}
+
+#[test]
 fn recovery_without_fingerprint_waits_for_the_session_marker() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());

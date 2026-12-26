@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     agents::{self, AgentKind, LaunchError, RecoveryMode},
-    observe::{self, OldProcess, SessionProcess},
+    observe::{self, SessionProcess},
 };
 use std::time::Duration;
 
@@ -13,6 +13,16 @@ const PROCESS_WAIT: Duration = Duration::from_secs(3);
 const CONFIRMATION_REASON: &str = "无法确认上次启动的进程已经退出";
 
 impl Session {
+    // A tool can outlive the leader, even in a different process group.
+    // A reused PID no longer identifies our terminal, but the UUID still does.
+    fn has_recovery_workers(&self, terminal: Option<i32>) -> Result<bool, Error> {
+        let targets = std::collections::HashSet::from([self.uuid]);
+        let terminals = terminal.into_iter().map(|pid| (pid, self.uuid)).collect();
+        Ok(!observe::session_workers(&targets, &terminals)
+            .map_err(|_| Error::OldProcessUnavailable)?
+            .is_empty())
+    }
+
     pub(super) fn needs_recovery_confirmation(&self) -> bool {
         self.lifecycle() == Lifecycle::Dormant
             && self.row.last_error.as_deref() == Some(CONFIRMATION_REASON)
@@ -172,8 +182,10 @@ impl State {
         }
         let running = if let (Some(pid), Some(started)) = (s.row.pid, s.row.pid_started_at) {
             let pid = i32::try_from(pid).map_err(|_| Error::OldProcessUnavailable)?;
-            observe::confirm_old_process(pid, started).map_err(|_| Error::OldProcessUnavailable)?
-                == OldProcess::StillRunning
+            match observe::start_time(pid).map_err(|_| Error::OldProcessUnavailable)? {
+                Some(current) => current == started || s.has_recovery_workers(None)?,
+                None => s.has_recovery_workers(Some(pid))?,
+            }
         } else if s.row.dispatched_at.is_some() || s.row.pid.is_some() {
             #[cfg(not(test))]
             let scan = observe::session_process(s.uuid.as_bytes());
@@ -194,12 +206,7 @@ impl State {
                 _ => false,
             }
         } else if s.row.last_exit_code.is_some() || s.row.last_exit_signal.is_some() {
-            // A confirmed leader exit alone does not rule out a helper in
-            // another process group. Never signal it or start a duplicate.
-            let targets = std::collections::HashSet::from([s.uuid]);
-            !observe::session_workers(&targets, &Default::default())
-                .map_err(|_| Error::OldProcessUnavailable)?
-                .is_empty()
+            s.has_recovery_workers(None)?
         } else {
             false
         };
