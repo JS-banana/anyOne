@@ -120,7 +120,8 @@ extension MainWindow {
     switch action {
     case .chooseDirectory: projectPlus(id, chooseFolder: true)
     case .reveal: revealDirectory(root, whileCurrent: current)
-    case .copy: copyWorkspacePath(root)
+    case .copy:
+      if copyWorkspacePath(root) { showCopyConfirmation() }
     case .archive: archiveFinished(group)
     case .remove: removeProject(id)
     }

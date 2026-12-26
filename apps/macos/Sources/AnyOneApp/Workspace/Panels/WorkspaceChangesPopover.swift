@@ -2,10 +2,15 @@ import AppKit
 import Observation
 import SwiftUI
 
+@discardableResult
 @MainActor
-func copyWorkspacePath(_ path: String, to board: NSPasteboard = .general) {
+func copyWorkspacePath(_ path: String, to board: NSPasteboard = .general) -> Bool {
   board.clearContents()
-  if !board.setString(path, forType: .string) { NSSound.beep() }
+  guard board.setString(path, forType: .string) else {
+    NSSound.beep()
+    return false
+  }
+  return true
 }
 
 struct GitLineCounts: View {

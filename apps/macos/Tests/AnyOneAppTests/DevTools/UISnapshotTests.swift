@@ -111,7 +111,7 @@ struct UISnapshotTests {
         continue
       }
       if name.hasPrefix("workspace-launch") {
-        #expect(image.width == 576 * 2 && image.height == 332 * 2)
+        #expect(image.width == 496 * 2 && image.height == 280 * 2)
         continue
       }
       if name.hasPrefix("workspace-settings") || name == "workspace-isolated-settings.png" {

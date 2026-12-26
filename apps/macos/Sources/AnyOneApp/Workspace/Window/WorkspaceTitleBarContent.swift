@@ -117,8 +117,34 @@ struct WorkspaceTitleBarContent: Equatable {
   let agent: String?
   let configuration: String?
   let toolDetail: String?
+  let effort: String?
   let model: String?
   let usage: WorkspaceSnapshot.SessionUsage?
+
+  /// Split model name and uppercase effort tag cleanly for the titlebar capsule.
+  var modelDisplay: (name: String, effortBadge: String?)? {
+    guard let detail = toolDetail, !detail.isEmpty else { return nil }
+    if configuration != nil { return (detail, effort?.uppercased()) }
+    let suffixes = ["xhigh", "high", "medium", "low", "max", "ultra", "minimal", "none"]
+    let lower = detail.lowercased()
+    for suffix in suffixes where lower.hasSuffix("-\(suffix)") && detail.count > suffix.count + 1 {
+      let base = String(detail.dropLast(suffix.count + 1))
+      return (base, suffix.uppercased())
+    }
+    if let effort, !effort.isEmpty {
+      return (detail, effort.uppercased())
+    }
+    return (detail, nil)
+  }
+
+  /// Compact token and USD cost readout surfaced in the telemetry capsule when space allows.
+  var compactUsageSummary: String? {
+    guard let usage else { return nil }
+    var parts: [String] = []
+    if usage.tokens.hasValues { parts.append(Self.tokenCount(usage.tokens.total)) }
+    if let cost = usage.costUSD, cost.isFinite, cost >= 0 { parts.append(Self.cost(cost)) }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+  }
 
   var path: String {
     [project, folder, branch, title].compactMap { $0 }.joined(separator: " › ")
@@ -173,6 +199,9 @@ struct WorkspaceTitleBarContent: Equatable {
     if let session, session.agentKind != "shell" {
       agent = session.agentKind
       model = session.modelSummary
+      let resolvedEffort = session.usage.observedEffort ?? session.effort
+      effort = AgentAppearance.effortBadge(
+        kind: session.agentKind, model: session.activeModel, effort: resolvedEffort)
       usage = display.showsUsage ? session.usage : nil
       let current = subscriptions.accounts.first {
         $0.current && $0.agent == session.agentKind && $0.accountID == session.usage.quotaAccountID
@@ -199,6 +228,7 @@ struct WorkspaceTitleBarContent: Equatable {
       agent = nil
       configuration = nil
       toolDetail = nil
+      effort = nil
       model = nil
       usage = nil
       pools = Self.summary(subscriptions.accounts)

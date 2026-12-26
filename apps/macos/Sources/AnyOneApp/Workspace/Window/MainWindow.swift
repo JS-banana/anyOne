@@ -55,16 +55,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var quotaPopover: WorkspaceQuotaPopover? { panels.panel(.quota) }
   private weak var quotaAnchor: NSView?
   private weak var pathAnchor: NSView?
-  private let toggle = NSButton(
-    image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "显示或隐藏边栏")!,
-    target: nil, action: nil)
+  private let toggle = HoverIconButton(
+    symbol: "sidebar.left", accessibilityDescription: "显示或隐藏边栏")
   private var historyPopover: WorkspaceHistoryPopover? { panels.panel(.history) }
   private var shortcutGuide: WorkspaceShortcutPopover? { panels.panel(.shortcuts) }
   private weak var guideButton: NSView?
   private var historyReopening = false
-  private let historyButton = NSButton(
-    image: NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: "历史会话")!,
-    target: nil, action: nil)
+  private let historyButton = HoverIconButton(
+    symbol: "clock.arrow.circlepath", accessibilityDescription: "历史会话")
+  private var copyNoticeTask: Task<Void, Never>?
   private var expandedGitProjects: Set<Int64> = []
   private var gitSelection: UUID?
   typealias SubmitSubcallCommand = (WorkspaceRuntime.Command, WorkspaceRuntime.Completion?) -> Void
@@ -193,16 +192,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
       welcome.isHidden = true
     }
 
-    let topBar = ThemePane(Theme.panel)
+    let topBar = ThemePane(DesignTokens.Surface.chrome)
     toggle.target = self
     toggle.action = #selector(toggleSidebar(_:))
-    toggle.isBordered = false
-    toggle.contentTintColor = .secondaryLabelColor
     toggle.toolTip = "显示或隐藏边栏（⌃⌘S）"
     historyButton.target = self
     historyButton.action = #selector(openHistory)
-    historyButton.isBordered = false
-    historyButton.contentTintColor = .secondaryLabelColor
     historyButton.toolTip = "历史会话（⌘Y）"
     historyButton.setAccessibilityLabel("历史会话")
     titleBar.translatesAutoresizingMaskIntoConstraints = false
@@ -504,7 +499,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let path = directory.path
     switch action {
     case .copy:
-      copyWorkspacePath(path)
+      if copyWorkspacePath(path) { showCopyConfirmation() }
       return
     case .launch:
       guard canOpenDirectoryPanel else { return }
@@ -1538,8 +1533,26 @@ final class MainWindow: NSObject, NSWindowDelegate {
     companion.updateFlow()
     companion.retryRecap()
   }
+  func showCopyConfirmation(_ label: String = "已拷贝路径") {
+    copyNoticeTask?.cancel()
+    titleBarState.copyNotice = label
+    NSAccessibility.post(
+      element: window, notification: .announcementRequested,
+      userInfo: [
+        .announcement: label, .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+      ])
+    copyNoticeTask = Task { @MainActor [weak self] in
+      do { try await Task.sleep(for: MotionTokens.confirmationDwell) } catch { return }
+      self?.titleBarState.copyNotice = nil
+      self?.copyNoticeTask = nil
+    }
+  }
+
   func windowDidResignKey(_ notification: Notification) {
     window.draggingSelection = false
+    copyNoticeTask?.cancel()
+    copyNoticeTask = nil
+    titleBarState.copyNotice = nil
     companion.dismissNotice()
     companion.stopFlow()
     sidebarState.watchSubcalls(of: nil)
@@ -1553,6 +1566,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func windowDidDeminiaturize(_ notification: Notification) { updateWindowVisibility() }
 
   func windowWillClose(_ notification: Notification) {
+    copyNoticeTask?.cancel()
+    copyNoticeTask = nil
+    titleBarState.copyNotice = nil
     findBar.dismiss(restoreFocus: false)
     panels.close(.activity)
     companion.dismissNotice()
