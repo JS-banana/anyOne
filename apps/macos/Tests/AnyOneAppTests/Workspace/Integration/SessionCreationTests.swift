@@ -7,6 +7,32 @@ import Testing
 @testable import AnyOneApp
 
 extension WorkspaceIntegrationTests {
+  @Test @MainActor func escapeCancelsLaunchPasteAndRestartWarnings() async throws {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    native.isReleasedWhenClosed = false
+    defer { native.close() }
+    let instance = WorkspaceInstance.isolated(94)
+    for alert in [
+      MainWindow.launchAlert(
+        .init(agent: "claude", risks: UInt32(ANYONE_LAUNCH_BYPASS), recovery: nil),
+        instance: instance),
+      TerminalPaste.warningAlert(detail: "共 2 行", instance: instance),
+      MainWindow.daemonRestartAlert(aliveSessions: 3, instance: instance),
+    ] {
+      var response: NSApplication.ModalResponse?
+      #expect(alert.buttons.first?.keyEquivalent == "\r")
+      alert.beginCancelFirstSheet(for: native) { response = $0 }
+      try await poll { native.attachedSheet != nil }
+      let sheet = try #require(native.attachedSheet)
+      NSApp.sendEvent(try key(53, "\u{1b}", windowNumber: sheet.windowNumber))
+      try await poll { response != nil }
+      #expect(response == .alertFirstButtonReturn, "\(alert.messageText)")
+    }
+  }
+
   @Test @MainActor func emptyWorkspaceOffersPresetsAndCancelDoesNotAddAProject() async throws {
     _ = NSApplication.shared
     let native = VisibleWorkspaceWindow(

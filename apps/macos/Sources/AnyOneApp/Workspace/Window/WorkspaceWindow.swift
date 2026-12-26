@@ -1,5 +1,27 @@
 import AppKit
 
+extension NSAlert {
+  /// The default Cancel button already owns Return. Only the attached
+  /// warning sheet may consume Escape, including its first key repeat.
+  func beginCancelFirstSheet(
+    for parent: NSWindow, completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
+  ) {
+    let sheet = window
+    let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+      guard event.keyCode == 53, event.window === sheet, parent.attachedSheet === sheet,
+        event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+      else { return event }
+      (parent as? WorkspaceWindow)?.holdPopoverKey(event.keyCode)
+      parent.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+      return nil
+    }
+    beginSheetModal(for: parent) { response in
+      if let monitor { NSEvent.removeMonitor(monitor) }
+      completion(response)
+    }
+  }
+}
+
 @MainActor
 class WorkspaceWindow: NSWindow {
   var instance: WorkspaceInstance = .standard

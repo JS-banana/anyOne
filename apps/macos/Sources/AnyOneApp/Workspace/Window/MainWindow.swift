@@ -778,7 +778,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       }
       let revision = self.selectionRevision
       let alert = Self.launchAlert(review, instance: self.window.instance)
-      alert.beginSheetModal(for: self.window) { [weak self] response in
+      alert.beginCancelFirstSheet(for: self.window) { [weak self] response in
         reply(
           response == .alertSecondButtonReturn && self?.selectionRevision == revision
             && self?.window.isVisible == true)
@@ -858,7 +858,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   ) -> NSAlert {
     let alert = NSAlert()
     alert.messageText = instance.title("更新守护进程？")
-    alert.informativeText = "将结束 \(aliveSessions) 个运行中的会话（Agent 进程会退出）。点开会话时会按原对话恢复。"
+    alert.informativeText = "将结束 \(aliveSessions) 个运行中的会话。点开会话时会检查能否继续原对话，部分会话需要重新选择预设。"
     alert.alertStyle = .warning
     let cancel = alert.addButton(withTitle: "取消")
     cancel.keyEquivalent = "\r"
@@ -875,7 +875,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
     let alert = Self.daemonRestartAlert(
       aliveSessions: snapshot.daemonAliveSessions, instance: window.instance)
-    alert.beginSheetModal(for: window) { [weak self] response in
+    alert.beginCancelFirstSheet(for: window) { [weak self] response in
       guard let self, response == .alertSecondButtonReturn else { return }
       self.sidebarState.daemonRestartRequested = true
       workspace.submit(

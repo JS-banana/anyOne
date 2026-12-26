@@ -42,7 +42,9 @@ struct WorkspacePresentationTests {
     _ = NSApplication.shared
     let alert = MainWindow.daemonRestartAlert(aliveSessions: 3)
     #expect(alert.messageText == "更新守护进程？")
-    #expect(alert.informativeText == "将结束 3 个运行中的会话（Agent 进程会退出）。点开会话时会按原对话恢复。")
+    #expect(alert.informativeText.contains("将结束 3 个运行中的会话"))
+    #expect(alert.informativeText.contains("检查能否继续原对话"))
+    #expect(alert.informativeText.contains("重新选择预设"))
     #expect(alert.buttons.map(\.title) == ["取消", "更新"])
     #expect(alert.buttons.first?.keyEquivalent == "\r")
     #expect(alert.buttons.last?.hasDestructiveAction == true)

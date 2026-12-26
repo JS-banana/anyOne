@@ -79,7 +79,7 @@ extension TerminalView {
     confirmingPaste = true
     let instance = (window as? WorkspaceWindow)?.instance ?? .current
     let alert = TerminalPaste.warningAlert(detail: detail, instance: instance)
-    alert.beginSheetModal(for: window) { [weak self] response in
+    alert.beginCancelFirstSheet(for: window) { [weak self] response in
       self?.confirmingPaste = false
       reply(response == .alertSecondButtonReturn)
     }
