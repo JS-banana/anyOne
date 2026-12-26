@@ -53,14 +53,14 @@ struct LaunchReview: Equatable, Sendable {
   let risks: UInt32
   let recovery: UUID?
 
-  static func effects(_ risks: UInt32) -> String {
+  static func effects(_ risks: UInt32, for agent: String) -> String {
     [
       (ANYONE_LAUNCH_BYPASS, "跳过工具权限确认"),
       (ANYONE_LAUNCH_NO_SANDBOX, "关闭命令沙箱"),
       (ANYONE_LAUNCH_NO_PROMPT, "不再询问是否执行命令"),
       (ANYONE_LAUNCH_AUTO_REVIEW, "使用自动审批模式"),
       (ANYONE_LAUNCH_TRUST_HOOKS, "跳过钩子信任检查"),
-      (ANYONE_LAUNCH_TRUST_PROJECT, "信任项目本地文件"),
+      (ANYONE_LAUNCH_TRUST_PROJECT, agent == "claude" ? "跳过工作区信任确认" : "信任项目本地文件"),
       (ANYONE_LAUNCH_ACCEPT_EDITS, "自动接受文件编辑"),
       (ANYONE_LAUNCH_ALLOW_TOOLS, "预先允许指定工具操作"),
     ].compactMap { flag, text in risks & UInt32(flag) != 0 ? text : nil }

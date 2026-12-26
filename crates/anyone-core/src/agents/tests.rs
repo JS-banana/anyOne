@@ -22,6 +22,8 @@ fn launch_risks_distinguish_explicit_permission_modes_from_literal_arguments() {
             ANYONE_LAUNCH_BYPASS,
         ),
         (Claude, &["--allow-dangerously-skip-permissions"], 0),
+        (Claude, &["-p", "hello"], ANYONE_LAUNCH_TRUST_PROJECT),
+        (Claude, &["--print", "hello"], ANYONE_LAUNCH_TRUST_PROJECT),
         (
             Claude,
             &["--permission-mode", "acceptEdits"],
@@ -95,6 +97,22 @@ fn launch_risks_distinguish_explicit_permission_modes_from_literal_arguments() {
         ),
         (Codex, &["--sandbox", "workspace-write", "--", "--yolo"], 0),
         (Codex, &["--ask-for-approval=on-request"], 0),
+        (
+            Codex,
+            &["-c", r#"approval_policy="never" # comment"#],
+            ANYONE_LAUNCH_NO_PROMPT,
+        ),
+        (
+            Codex,
+            &["-c", r#"approval_policy="ne\u0076er""#],
+            ANYONE_LAUNCH_NO_PROMPT,
+        ),
+        (
+            Codex,
+            &["--config", r#"sandbox_mode="danger-full-\u0061ccess""#],
+            ANYONE_LAUNCH_NO_SANDBOX,
+        ),
+        (Codex, &["-c", "sandbox_mode='read-only' # default"], 0),
         (Shell, &["--dangerously-skip-permissions"], 0),
     ] {
         let mut options = session(kind, Path::new("/tmp")).launch;

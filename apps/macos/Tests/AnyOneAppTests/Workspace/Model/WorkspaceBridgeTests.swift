@@ -178,6 +178,13 @@ import Testing
     #expect(anyone_workspace_sample(4, { _, _ in Issue.record("called back") }, nil) == invalid)
   }
 
+  @Test func directoryTrustIsDistinctFromSkippingAllToolApprovals() {
+    let trust = UInt32(ANYONE_LAUNCH_TRUST_PROJECT)
+    #expect(LaunchReview.effects(trust, for: "claude") == "跳过工作区信任确认")
+    #expect(LaunchReview.effects(trust, for: "pi") == "信任项目本地文件")
+    #expect(LaunchReview.effects(UInt32(ANYONE_LAUNCH_BYPASS), for: "claude") == "跳过工具权限确认")
+  }
+
   @Test(arguments: 0..<4) func rowsSurviveTheBridge(variant: Int) throws {
     let snapshot = try Self.decode(variant: UInt32(variant))
     let count = { (array: Int) in Self.lengths[array][variant] }

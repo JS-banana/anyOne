@@ -579,6 +579,7 @@ pub(crate) fn launch_risks(
                 _ => (),
             },
             AgentKind::Claude => match flag {
+                "-p" | "--print" => risks |= PROJECT,
                 "--dangerously-skip-permissions" => risks |= BYPASS,
                 "--permission-mode" => risks |= claude_mode(value()),
                 "--allowed-tools" | "--allowedTools" => risks |= TOOLS,
@@ -614,8 +615,19 @@ pub(crate) fn launch_risks(
                     } else {
                         &arg[2..]
                     };
-                    if let Some((key, val)) = setting.split_once('=') {
-                        match (key.trim(), val.trim().trim_matches(['"', '\''])) {
+                    if let Some((key, val)) = setting.split_once('=')
+                        && matches!(key.trim(), "approval_policy" | "sandbox_mode")
+                    {
+                        // Codex parses -c values as TOML, with a literal
+                        // fallback. Comments and escapes can change the value.
+                        let key = key.trim();
+                        let config = setting.parse::<toml::Table>().ok();
+                        let effective = config
+                            .as_ref()
+                            .and_then(|table| table.get(key))
+                            .and_then(toml::Value::as_str)
+                            .unwrap_or(val.trim());
+                        match (key, effective) {
                             ("approval_policy", "never") => risks |= NO_PROMPT,
                             ("sandbox_mode", "danger-full-access") => risks |= NO_SANDBOX,
                             _ => (),

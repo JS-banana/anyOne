@@ -291,8 +291,8 @@ struct LaunchPicker: View {
           .font(.system(size: 12, weight: .medium))
           .help(path ?? "确认目录后再添加项目并启动")
           .accessibilityLabel(path ?? "下一步选择工作目录")
-        if let risks = state.selected?.launchRisks, risks != 0 {
-          let detail = LaunchReview.effects(risks)
+        if let selected = state.selected, selected.launchRisks != 0 {
+          let detail = LaunchReview.effects(selected.launchRisks, for: selected.agentKind)
           Label(detail, systemImage: "exclamationmark.triangle.fill")
             .font(.system(size: 11)).foregroundStyle(Theme.amber.color)
             .lineLimit(1).help(detail)
