@@ -139,21 +139,24 @@ impl Probe<'_> {
             std::str::from_utf8(base).ok()?,
             "--",
         ])?;
-        apply_diff(&diff, &mut status, |path, old| {
-            // Git can report -/- for a binary whose unstaged edit undoes the
-            // staged one. Supply an already opened regular file, never a path
-            // Git could follow elsewhere. hash-object without -w writes nothing.
-            use std::os::unix::fs::OpenOptionsExt;
-            let path = root.join(path);
+        for check in apply_diff(&diff, &mut status)? {
+            // A binary edit can cancel its staged version, and a staged
+            // deletion can have a new file at the same path. Compare the
+            // regular file with the original blob without writing an index.
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let path = root.join(check.path);
+            let change = status.files.get_mut(check.path)?;
             if !path.symlink_metadata().ok()?.is_file() {
-                return None;
+                change.available = false;
+                continue;
             }
             let input = std::fs::File::options()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
-                .open(path)
+                .open(&path)
                 .ok()?;
-            if !input.metadata().ok()?.is_file() {
+            let metadata = input.metadata().ok()?;
+            if !metadata.is_file() || !check.oid.iter().all(u8::is_ascii_hexdigit) {
                 return None;
             }
             let output = self.capture(
@@ -161,8 +164,38 @@ impl Probe<'_> {
                     .args(["hash-object", "--no-filters", "--stdin"])
                     .stdin(input),
             )?;
-            Some(lines::<1>(&output)?[0] == old)
-        })?;
+            if lines::<1>(&output)?[0] == check.oid {
+                if (metadata.mode() & 0o100 != 0) == (check.mode == b"100755") {
+                    status.files.remove(check.path);
+                } else {
+                    change.kind = ChangeKind::Modified;
+                    change.lines = Some((0, 0));
+                }
+            } else if change.kind == ChangeKind::Untracked {
+                let net = self.capture(
+                    self.git_command(&git, &root)
+                        .args(&config)
+                        .args([
+                            "--literal-pathspecs",
+                            "diff",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--numstat",
+                            "-z",
+                        ])
+                        .arg(OsStr::from_bytes(check.oid))
+                        .arg("--")
+                        .arg(check.path),
+                )?;
+                let mut rows = records(&net)?;
+                let mut fields = rows.next()?.splitn(3, |&ch| ch == b'\t');
+                change.lines = counts(fields.next()?, fields.next()?)?;
+                if fields.next()? != check.path.as_os_str().as_bytes() || rows.next().is_some() {
+                    return None;
+                }
+                change.kind = ChangeKind::Modified;
+            }
+        }
         let mut files: Vec<_> = status.files.into_values().collect();
         let (lines_added, lines_removed) = files.iter().filter_map(|change| change.lines).fold(
             (0u64, 0u64),
@@ -268,15 +301,26 @@ fn parse_status(output: &[u8]) -> Option<Status<'_>> {
     (!status.head.is_empty() && !status.oid.is_empty()).then_some(status)
 }
 
+struct BlobCheck<'a> {
+    path: &'a Path,
+    mode: &'a [u8],
+    oid: &'a [u8],
+}
+
+fn counts(plus: &[u8], minus: &[u8]) -> Option<Option<(u64, u64)>> {
+    if (plus, minus) == (b"-", b"-") {
+        return Some(None);
+    }
+    let number = |bytes| std::str::from_utf8(bytes).ok()?.parse::<u64>().ok();
+    Some(Some((number(plus)?, number(minus)?)))
+}
+
 // Raw records describe the final file kind, but can include timestamp-only
 // edits. Only an explicit numstat row (including 0/0) proves a net change.
 // The raw section precedes numstat; the two sections need not have equal length.
-fn apply_diff(
-    output: &[u8],
-    status: &mut Status<'_>,
-    original_binary: impl Fn(&Path, &[u8]) -> Option<bool>,
-) -> Option<()> {
+fn apply_diff<'a>(output: &'a [u8], status: &mut Status<'_>) -> Option<Vec<BlobCheck<'a>>> {
     let mut raw = BTreeMap::new();
+    let mut checks = Vec::new();
     let mut entries = records(output)?;
     while let Some(entry) = entries.next() {
         if let Some(header) = entry.strip_prefix(b":") {
@@ -296,12 +340,14 @@ fn apply_diff(
             if matches!(kind, ChangeKind::Renamed | ChangeKind::Copied) {
                 path = relative_path(entries.next()?)?;
             }
-            let check_binary = (kind == ChangeKind::Modified
+            let check_binary = kind == ChangeKind::Modified
                 && before == after
                 && after.starts_with(b"100")
-                && new.iter().all(|&ch| ch == b'0'))
-            .then_some(old);
-            raw.insert(path, (kind, after.starts_with(b"100"), check_binary));
+                && new.iter().all(|&ch| ch == b'0');
+            raw.insert(
+                path,
+                (kind, after.starts_with(b"100"), check_binary, before, old),
+            );
             continue;
         }
         let mut fields = entry.splitn(3, |&byte| byte == b'\t');
@@ -312,25 +358,26 @@ fn apply_diff(
         } else {
             relative_path(path)?
         };
-        let (kind, available, check_binary) = raw.remove(path)?;
+        let (kind, available, check_binary, mode, oid) = raw.remove(path)?;
         // Porcelain keeps unmerged entries even when the file now matches
         // HEAD. It can also report a staged deletion plus a new untracked file.
-        if status.files.contains_key(path) {
+        if let Some(existing) = status.files.get(path) {
+            if kind == ChangeKind::Deleted
+                && existing.kind == ChangeKind::Untracked
+                && mode.starts_with(b"100")
+            {
+                checks.push(BlobCheck { path, mode, oid });
+            }
             continue;
         }
-        let lines = if (plus, minus) == (b"-", b"-") {
-            if let Some(old) = check_binary {
-                match status.tracked.get(path).copied() {
-                    None => continue,
-                    Some(b"MM") if original_binary(path, old)? => continue,
-                    _ => (),
-                }
+        let lines = counts(plus, minus)?;
+        if check_binary && lines.is_none() {
+            match status.tracked.get(path).copied() {
+                None => continue,
+                Some(b"MM") => checks.push(BlobCheck { path, mode, oid }),
+                _ => (),
             }
-            None
-        } else {
-            let number = |bytes| std::str::from_utf8(bytes).ok()?.parse::<u64>().ok();
-            Some((number(plus)?, number(minus)?))
-        };
+        }
         status.files.insert(
             path.to_owned(),
             Change {
@@ -341,7 +388,7 @@ fn apply_diff(
             },
         );
     }
-    Some(())
+    Some(checks)
 }
 
 #[cfg(test)]

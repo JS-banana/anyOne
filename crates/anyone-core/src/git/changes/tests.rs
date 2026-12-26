@@ -31,7 +31,6 @@ fn parses_porcelain_and_numstat_records() {
         1\t2\t\0? old\nname\0renamed\0\
         2\t1\tbad\xff\0",
         &mut status,
-        |_, _| unreachable!(),
     )
     .unwrap();
     assert_eq!(status.files.len(), 7);
@@ -255,6 +254,29 @@ fn conflicts_survive_a_clean_worktree_and_never_count_conflict_markers() {
         assert_eq!(summary.files[0].kind, ChangeKind::Conflicted);
         assert_eq!((summary.lines_added, summary.lines_removed), (0, 0));
     }
+}
+
+#[test]
+fn a_staged_deletion_still_compares_a_same_named_worktree_file_to_head() {
+    let repo = Repo::new();
+    repo.write("same", b"old\n");
+    repo.run(&["add", "."]);
+    repo.run(&["commit", "-qm", "initial"]);
+    repo.run(&["rm", "--cached", "same"]);
+    repo.write("same", b"new\n");
+    let summary = repo.collect();
+    assert_eq!(summary.changed_files, 1);
+    assert_eq!((summary.lines_added, summary.lines_removed), (1, 1));
+    assert_eq!(summary.files[0].kind, ChangeKind::Modified);
+    assert!(summary.files[0].available);
+    repo.write("same", b"old\n");
+    assert_eq!(repo.collect().changed_files, 0);
+    fs::set_permissions(repo.path().join("same"), fs::Permissions::from_mode(0o755)).unwrap();
+    let summary = repo.collect();
+    assert_eq!(summary.changed_files, 1);
+    assert_eq!(summary.files[0].lines, Some((0, 0)));
+    repo.write("same", b"\0raw");
+    assert_eq!(repo.collect().files[0].lines, None);
 }
 
 #[test]
