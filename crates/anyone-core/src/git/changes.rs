@@ -125,7 +125,8 @@ impl Probe<'_> {
         if base.is_empty() || !base.iter().all(u8::is_ascii_hexdigit) {
             return None;
         }
-        let diff = run(&[
+        let mut command = self.git_command(&git, &root);
+        command.args(&config).args([
             "diff",
             "--no-ext-diff",
             "--no-textconv",
@@ -138,8 +139,18 @@ impl Probe<'_> {
             "-z",
             std::str::from_utf8(base).ok()?,
             "--",
-        ])?;
-        for check in apply_diff(&diff, &mut status)? {
+        ]);
+        // A path removed from the index but present again in the worktree
+        // must not be paired with an addition as a rename. Exclude just those
+        // original paths, including names that contain pathspec characters.
+        for restored in &status.restored {
+            let mut exclude = OsString::from(":(top,exclude,literal)");
+            exclude.push(restored.path);
+            command.arg(exclude);
+        }
+        let diff = self.capture(&mut command)?;
+        let binary = apply_diff(&diff, &mut status)?;
+        for check in status.restored.into_iter().chain(binary) {
             // A binary edit can cancel its staged version, and a staged
             // deletion can have a new file at the same path. Compare the
             // regular file with the original blob without writing an index.
@@ -224,6 +235,7 @@ struct Status<'a> {
     head: &'a [u8],
     oid: &'a [u8],
     tracked: BTreeMap<PathBuf, &'a [u8]>,
+    restored: Vec<BlobCheck<'a>>,
     files: BTreeMap<PathBuf, Change>,
 }
 
@@ -252,6 +264,7 @@ fn parse_status(output: &[u8]) -> Option<Status<'_>> {
         head: b"",
         oid: b"",
         tracked: BTreeMap::new(),
+        restored: Vec::new(),
         files: BTreeMap::new(),
     };
     for entry in records(output)? {
@@ -267,7 +280,12 @@ fn parse_status(output: &[u8]) -> Option<Status<'_>> {
             b'1' => {
                 let mut fields = entry.splitn(9, |&byte| byte == b' ');
                 let xy = fields.nth(1)?;
-                let path = relative_path(fields.nth(6)?)?;
+                let mode = fields.nth(1)?;
+                let oid = fields.nth(2)?;
+                let path = relative_path(fields.nth(1)?)?;
+                if xy.starts_with(b"D") && mode.starts_with(b"100") {
+                    status.restored.push(BlobCheck { path, mode, oid });
+                }
                 status.tracked.insert(path.to_owned(), xy);
                 continue;
             }
@@ -298,6 +316,12 @@ fn parse_status(output: &[u8]) -> Option<Status<'_>> {
             },
         );
     }
+    status.restored.retain(|entry| {
+        status
+            .files
+            .get(entry.path)
+            .is_some_and(|file| file.kind == ChangeKind::Untracked)
+    });
     (!status.head.is_empty() && !status.oid.is_empty()).then_some(status)
 }
 
@@ -361,13 +385,7 @@ fn apply_diff<'a>(output: &'a [u8], status: &mut Status<'_>) -> Option<Vec<BlobC
         let (kind, available, check_binary, mode, oid) = raw.remove(path)?;
         // Porcelain keeps unmerged entries even when the file now matches
         // HEAD. It can also report a staged deletion plus a new untracked file.
-        if let Some(existing) = status.files.get(path) {
-            if kind == ChangeKind::Deleted
-                && existing.kind == ChangeKind::Untracked
-                && mode.starts_with(b"100")
-            {
-                checks.push(BlobCheck { path, mode, oid });
-            }
+        if status.files.contains_key(path) {
             continue;
         }
         let lines = counts(plus, minus)?;

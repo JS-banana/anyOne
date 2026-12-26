@@ -257,6 +257,36 @@ fn conflicts_survive_a_clean_worktree_and_never_count_conflict_markers() {
 }
 
 #[test]
+fn recreating_a_rename_source_counts_only_its_net_edit_and_the_new_target() {
+    let repo = Repo::new();
+    repo.write("before[12]", b"original\nsecond\n");
+    repo.write("before1", b"separate\n");
+    repo.write("other-old", b"unrelated\n");
+    repo.run(&["add", "."]);
+    repo.run(&["commit", "-qm", "base"]);
+    repo.run(&["mv", "before[12]", "after"]);
+    repo.run(&["mv", "other-old", "other-new"]);
+    repo.write("before[12]", b"original\nsecond\n");
+    repo.write("before1", b"still here\n");
+    let summary = repo.collect();
+    assert_eq!(summary.changed_files, 3);
+    assert_eq!((summary.lines_added, summary.lines_removed), (3, 1));
+    assert_eq!(summary.files[0].path, Path::new("after"));
+    assert_eq!(summary.files[0].kind, ChangeKind::Added);
+    assert_eq!(summary.files[2].kind, ChangeKind::Renamed);
+    repo.write("before[12]", b"updated\nsecond\n");
+    let summary = repo.collect();
+    assert_eq!(summary.changed_files, 4);
+    assert_eq!((summary.lines_added, summary.lines_removed), (4, 2));
+    assert!(
+        summary
+            .files
+            .iter()
+            .any(|file| file.path == Path::new("before[12]") && file.kind == ChangeKind::Modified)
+    );
+}
+
+#[test]
 fn a_staged_deletion_still_compares_a_same_named_worktree_file_to_head() {
     let repo = Repo::new();
     repo.write("same", b"old\n");
