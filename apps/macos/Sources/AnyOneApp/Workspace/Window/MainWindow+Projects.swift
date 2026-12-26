@@ -168,7 +168,7 @@ extension MainWindow {
     return alert
   }
 
-  func showProfiles(for project: Int64, cwd: String? = nil, fromProject: Bool = false) {
+  func showProfiles(for project: Int64?, cwd: String? = nil, fromProject: Bool = false) {
     guard let view = window.contentView, window.attachedSheet == nil,
       let picker = profilePicker(for: project, cwd: cwd)
     else { return }
@@ -176,7 +176,7 @@ extension MainWindow {
       anchor.window === window, !anchor.isHiddenOrHasHiddenAncestor, !anchor.visibleRect.isEmpty
     {
       showPicker(picker, at: anchor.visibleRect, in: anchor, edge: .minY)
-    } else if let anchor = visibleProjectAnchor(project) {
+    } else if let project, let anchor = visibleProjectAnchor(project) {
       let bounds = anchor.bounds
       let height = min(bounds.height, SidebarAppearance.projectHeader)
       let y = anchor.isFlipped ? bounds.minY : bounds.maxY - height
@@ -189,7 +189,11 @@ extension MainWindow {
     }
   }
 
-  func profilePicker(for project: Int64, cwd: String?) -> LaunchPickerState? {
+  func profilePicker(for project: Int64?, cwd: String?) -> LaunchPickerState? {
+    guard let project else {
+      guard currentProject == nil, cwd == nil else { return nil }
+      return profilePicker(destination: .chooseDirectory, directory: nil)
+    }
     guard let root = snapshotValue?.projects.first(where: { $0.id == project })?.root else {
       return nil
     }
@@ -205,25 +209,28 @@ extension MainWindow {
   private enum PresetDestination {
     case project(Int64, String, String?)
     case subcall(UUID, UInt64, String)
+    case chooseDirectory
   }
 
-  private func profilePicker(destination: PresetDestination, directory: String)
+  private func profilePicker(destination: PresetDestination, directory: String?)
     -> LaunchPickerState?
   {
     guard let snapshot = snapshotValue, workspace != nil else { return nil }
     let fromSubcall: Bool
     switch destination {
-    case .project: fromSubcall = false
+    case .project, .chooseDirectory: fromSubcall = false
     case .subcall: fromSubcall = true
     }
     let picker = LaunchPickerState(
       profiles: snapshot.profiles, preferred: selectedSession?.agentKind,
-      fallback: snapshot.fallbackProfileID, directory: directory, fromSubcall: fromSubcall)
+      fallback: snapshot.fallbackProfileID, directory: directory, fromSubcall: fromSubcall,
+      tools: localTools)
     picker.canUse = { [weak self] profile in
       guard let self, self.workspace != nil, let current = self.snapshotValue,
         current.profiles.contains(profile)
       else { return false }
       switch destination {
+      case .chooseDirectory: return current.projects.isEmpty
       case .project(let id, let root, _):
         return current.projects.contains { $0.id == id && $0.root == root }
       case .subcall(let session, let id, let cwd):
@@ -278,25 +285,45 @@ extension MainWindow {
       workspace?.submit(
         choice.command(project: project, cwd: cwd),
         completion: trackSessionCreation(in: project))
-    case .subcall(_, _, let cwd):
-      let revision = advanceSelectionRevision()
-      // The normal project resolver verifies the directory off the main thread
-      // and groups linked worktrees. Launch in the exact directory the user saw.
-      workspace?.submit(.addProject(cwd)) { [weak self] result in
-        guard let self, let workspace = self.workspace else { return }
-        switch result {
-        case .success(.project(let project)):
-          guard self.snapshotValue?.profiles.contains(choice.profile) == true else {
-            self.showCommandError("无法新建会话", "预设已更改，请重新选择。")
-            return
-          }
-          workspace.submit(
-            choice.command(project: project, cwd: cwd),
-            completion: self.trackSessionCreation(in: project, revision: revision))
-        case .failure:
-          self.showCommandError("无法使用此工作目录", "请确认目录仍存在且可以访问。")
-        default: break
-        }
+    case .subcall(_, _, let cwd): createFromPreset(choice, in: cwd)
+    case .chooseDirectory:
+      let kind = choice.profile.agentKind
+      let prompt = kind == "shell" ? "在此打开终端" : "在此启动 \(AgentAppearance.name(kind))"
+      chooseDirectory(prompt: prompt, directory: nil) { [weak self] url in
+        guard let self, currentProject == nil, window.isVisible else { return }
+        createFromPreset(choice, in: url.path)
+      }
+    }
+  }
+
+  // Resolve a directory only after both the preset and folder are confirmed.
+  // Linked worktrees share a project, but keep the exact launch path.
+  private func createFromPreset(_ choice: LaunchPickerState.Choice, in cwd: String) {
+    // Either the folder sheet or project resolution may outlive a refresh.
+    func stillAvailable(_ main: MainWindow) -> Bool {
+      guard main.snapshotValue?.profiles.contains(choice.profile) == true else {
+        main.showCommandError("无法新建会话", "预设已更改，请重新选择。")
+        return false
+      }
+      if let issue = main.localTools.unavailableReason(for: choice.profile.agentKind) {
+        main.showCommandError("无法新建会话", issue)
+        return false
+      }
+      return true
+    }
+    guard stillAvailable(self) else { return }
+    let revision = advanceSelectionRevision()
+    workspace?.submit(.addProject(cwd)) { [weak self] result in
+      guard let self, let workspace = self.workspace else { return }
+      switch result {
+      case .success(.project(let project)):
+        guard stillAvailable(self) else { return }
+        workspace.submit(
+          choice.command(project: project, cwd: cwd),
+          completion: self.trackSessionCreation(in: project, revision: revision))
+      case .failure:
+        self.showCommandError("无法使用此工作目录", "请确认目录仍存在且可以访问。")
+      default: break
       }
     }
   }

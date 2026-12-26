@@ -1,11 +1,145 @@
 import AppKit
 import CAnyoneCore
 import Foundation
+import SwiftUI
 import Testing
 
 @testable import AnyOneApp
 
 extension WorkspaceIntegrationTests {
+  @Test @MainActor func emptyWorkspaceOffersPresetsAndCancelDoesNotAddAProject() async throws {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: 720, height: 440),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    try await withWorkspaceWindow(withDaemon: false, nativeWindow: native) {
+      main, workspace, project, _, _ in
+      native.instance = .isolated(67)
+      _ = try await submit(.removeProject(project.id), to: workspace)
+      try #require(main.currentProject == nil)
+      native.contentView?.layoutSubtreeIfNeeded()
+      #expect(main.welcomePresetButton?.window === native)
+      try #require(main.perform(.choosePreset))
+      let popover = try #require(panel(LaunchPopover.self, in: main))
+      let agent = try #require(popover.state.profiles.first { $0.agentKind == "pi" })
+      popover.state.select(agent.id)
+      popover.state.model = "custom/model"
+      #expect(popover.state.directory == nil)
+      var tools = WelcomeState()
+      tools.read(.init(mode: "-lc", agents: [.init(kind: "pi", path: nil, nodeOK: false)]))
+      main.update(tools)
+      popover.state.start()
+      #expect(main.pickingProfile && native.attachedSheet == nil)
+      #expect(popover.state.problem?.contains("pi") == true)
+      tools.finish(
+        .init(mode: "-ilc", agents: [.init(kind: "pi", path: "/bin/pi", nodeOK: false)]), ms: 22)
+      main.update(tools)
+      #expect(popover.state.problem == nil && popover.state.model == "custom/model")
+      #expect(popover.state.selected == agent && main.pickingProfile)
+      #expect(workspace.snapshot?.projects.isEmpty == true)
+      popover.state.onCancel()
+      try await poll { !main.pickingProfile }
+      popover.state.start()
+      #expect(native.attachedSheet == nil)
+
+      try #require(main.perform(.choosePreset))
+      let second = try #require(panel(LaunchPopover.self, in: main))
+      let shell = try #require(second.state.profiles.first { $0.agentKind == "shell" })
+      second.state.select(shell.id)
+      second.state.start()
+      try await poll { native.attachedSheet != nil }
+      let sheet = try #require(native.attachedSheet)
+      native.endSheet(sheet, returnCode: .alertSecondButtonReturn)
+      try await poll { native.attachedSheet == nil && !main.pickingProfile }
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(workspace.snapshot?.projects.isEmpty == true)
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
+    }
+  }
+
+  @Test @MainActor func firstPresetLaunchPreservesTheChosenFolderAndDoesNotCreateTwice()
+    async throws
+  {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: 900, height: 600),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { main, workspace, project, shell, cwd in
+      native.instance = .isolated(68)
+      _ = try await submit(.removeProject(project.id), to: workspace)
+      let original = try #require(workspace.snapshot?.profiles)
+      let welcome = try #require(panel(NSHostingView<WorkspaceWelcome>.self, in: main))
+      welcome.rootView.start(nil, .choosePreset)
+      try await poll { main.pickingProfile }
+      let picker = try #require(panel(LaunchPopover.self, in: main)?.state)
+      picker.select(shell.id)
+      picker.start()
+      picker.start()
+      try await poll { native.attachedSheet != nil }
+      let sheet = try #require(native.attachedSheet)
+      let field = try #require(sheet.initialFirstResponder as? NSTextField)
+      field.stringValue = cwd.path
+      #expect(workspace.snapshot?.projects.isEmpty == true)
+      native.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+      try await poll { main.selectedSession?.coreID != nil }
+      #expect(main.selectedSession?.cwd == cwd.path)
+      #expect(main.selectedSession?.profileID == shell.id)
+      #expect(workspace.snapshot?.projects.count == 1)
+      #expect(workspace.snapshot?.sessions.count == 1)
+      #expect(workspace.snapshot?.profiles == original)
+    }
+  }
+
+  @Test @MainActor func welcomeOnlyRecoversAnExplicitCurrentDormantRow() async throws {
+    try await withWorkspaceWindow { main, workspace, project, shell, _ in
+      let created = try await submit(
+        .createSession(projectID: project.id, profileID: shell.id), to: workspace)
+      guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
+      let welcome = try #require(panel(NSHostingView<WorkspaceWelcome>.self, in: main))
+      try await poll { welcome.rootView.project?.recent.first?.coreID != nil }
+      let live = try #require(welcome.rootView.project?.recent.first)
+      _ = try await submit(.closeSession(id), to: workspace)
+      try await poll { workspace.snapshot?.hasArchivedSessions == true }
+      _ = try await submit(.reopenSession(id), to: workspace)
+      try await poll { welcome.rootView.project?.recent.first?.lifecycle == AnyoneDormant.rawValue }
+      let sleeping = try #require(welcome.rootView.project?.recent.first)
+      try #require(main.snapshotPNG() != nil)
+      welcome.rootView.openSession(live)
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(main.selection == nil && workspace.snapshot?.focused == nil)
+      #expect(workspace.snapshot?.sessions.first?.lifecycle == AnyoneDormant.rawValue)
+      welcome.rootView.openSession(sleeping)
+      try await poll { main.selectedSession?.id == id && main.selectedSession?.coreID != nil }
+      #expect(workspace.snapshot?.sessions.count == 1)
+    }
+  }
+
+  @Test @MainActor func aMissingCLINeverFallsBackOrDispatchesAnAgent() async throws {
+    try await withWorkspaceWindow(withDaemon: false) { main, workspace, project, _, _ in
+      var tools = WelcomeState()
+      tools.finish(
+        .init(
+          mode: "-lc",
+          agents: [
+            .init(kind: "codex", path: "/bin/codex", nodeOK: false),
+            .init(kind: "pi", path: nil, nodeOK: false),
+          ]), ms: 12)
+      main.update(tools)
+      for kind in ["codex", "pi"] {
+        let picker = try #require(main.profilePicker(for: project.id, cwd: nil))
+        let agent = try #require(picker.profiles.first { $0.agentKind == kind })
+        picker.select(agent.id)
+        var dispatched = false
+        picker.onLaunch = { _ in dispatched = true }
+        picker.start()
+        #expect(picker.selected == agent)
+        #expect(picker.problem?.contains(kind == "codex" ? "Node" : "pi") == true)
+        #expect(!dispatched)
+      }
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
+    }
+  }
+
   @Test @MainActor func subcallPresetOpensFreshSessionInItsDirectoryOnlyAfterChoice() async throws {
     try await withWorkspaceWindow { window, workspace, project, preset, cwd in
       let outcome = try await submit(

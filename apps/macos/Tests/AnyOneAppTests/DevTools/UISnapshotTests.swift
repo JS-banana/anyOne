@@ -32,6 +32,7 @@ struct UISnapshotTests {
       "workspace-ended-narrow.png", "workspace-replay.png",
       "workspace-ended-output.png", "workspace-ended-output-narrow.png",
       "workspace-project-empty.png", "workspace-subcalls-expanded.png", "workspace-subcall-log.png",
+      "workspace-project-recent.png", "workspace-project-recent-narrow.png",
       "workspace-subcall-log-stopped.png", "workspace-mixed.png", "workspace-companion.png",
       "workspace-companion-art.png", "workspace-companion-now.png", "workspace-companion-done.png",
       "workspace-companion-quota.png", "workspace-companion-stalled.png",
@@ -65,7 +66,8 @@ struct UISnapshotTests {
       "workspace-settings-appearance-narrow.png", "workspace-settings-terminal-narrow.png",
       "workspace-settings-quotas-narrow.png", "workspace-settings-profiles-narrow.png",
       "workspace-launch.png", "workspace-launch-claude.png",
-      "workspace-launch-agy.png",
+      "workspace-launch-agy.png", "workspace-launch-first.png", "workspace-launch-missing.png",
+      "workspace-launch-unknown.png", "workspace-launch-node.png",
       "workspace-sidebar-cards.png", "workspace-sidebar-narrow.png", "workspace-sidebar-wide.png",
       "workspace-sidebar-bridge-dense.png", "workspace-sidebar-bridge-grouped.png",
       "workspace-sidebar-bridge-individual.png",
@@ -126,6 +128,7 @@ struct UISnapshotTests {
       }
       if [
         "workspace-empty-compact.png", "workspace-project-empty.png",
+        "workspace-project-recent-narrow.png",
         "workspace-ended-narrow.png", "workspace-ended-output-narrow.png",
       ].contains(name) {
         #expect(image.width == 1440 && image.height == 880)

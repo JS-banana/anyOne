@@ -20,10 +20,6 @@ enum SidebarAppearance {
     folderColors[Int(id.magnitude % UInt64(folderColors.count))].color
   }
 
-  static func accent(_ project: Int64) -> Color {
-    Theme.projectAccents[Int(project.magnitude % UInt64(Theme.projectAccents.count))]
-  }
-
   static func tint(_ agent: String) -> Color {
     switch agent {
     case "claude": Theme.claude.color

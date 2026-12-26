@@ -180,7 +180,7 @@ extension MainWindow: NSMenuItemValidation {
       return terminal != nil && terminalFont.applying(change) != terminalFont
     case .newSession: return currentProject != nil && defaultProfile != nil
     case .newTerminal: return snapshotValue != nil
-    case .choosePreset: return currentProject != nil
+    case .choosePreset: return snapshotValue != nil
     case .select(let number):
       return !isComposing
         && WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
@@ -210,8 +210,7 @@ extension MainWindow: NSMenuItemValidation {
       }
     case .fontSize(let change): changeTerminalFontSize(change)
     case .newTerminal: newTerminal(in: currentProject?.id)
-    case .choosePreset:
-      if let project = currentProject { showProfiles(for: project.id) }
+    case .choosePreset: showProfiles(for: currentProject?.id)
     case .select(let number):
       if let id = WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) {
         selectSession(id)

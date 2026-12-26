@@ -9,14 +9,18 @@ struct LaunchPicker: View {
   private let selection = RoundedRectangle(cornerRadius: 8, style: .continuous)
 
   var body: some View {
+    let issue = state.problem
+    let unavailable = state.selected.flatMap { state.tools.unavailableReason(for: $0.agentKind) }
     HStack(spacing: 0) {
       presets
         .frame(width: 174)
         .background(Theme.pickerSide.color)
       Divider()
-      VStack(alignment: .leading, spacing: 12) {
+      VStack(alignment: .leading, spacing: 10) {
         if let selected = state.selected {
-          if selected.agentKind == "shell" {
+          if let unavailable, state.isCurrent {
+            unavailableTool(selected, reason: unavailable)
+          } else if selected.agentKind == "shell" {
             Spacer()
             AgentIcon(agent: "shell", size: 34).frame(maxWidth: .infinity)
             Text("在此目录打开终端")
@@ -33,8 +37,16 @@ struct LaunchPicker: View {
           Text("还没有启动预设").frame(maxWidth: .infinity)
           Spacer()
         }
+        if let issue, unavailable == nil || !state.isCurrent {
+          Text(issue)
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.amber.color)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .help(issue)
+        }
         Divider()
-        actionRow
+        actionRow(blocked: issue != nil)
       }
       .padding(16)
       .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -47,6 +59,31 @@ struct LaunchPicker: View {
     .onChange(of: focusedPreset) { _, id in
       if let id { state.select(id) }
     }
+  }
+
+  private func unavailableTool(_ profile: WorkspaceSnapshot.Profile, reason: String) -> some View {
+    VStack(spacing: 10) {
+      Spacer()
+      AgentIcon(agent: profile.agentKind, size: 30).accessibilityHidden(true)
+      Text("\(AgentAppearance.name(profile.agentKind)) 暂不可用").font(.headline)
+      Text(reason).font(.system(size: 12)).multilineTextAlignment(.center)
+      Text(state.tools.phase.text)
+        .font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
+      if let shell = state.profiles.first(where: { $0.agentKind == "shell" && $0.isDefault }) {
+        Button {
+          state.select(shell.id)
+          focusedPreset = shell.id
+        } label: {
+          Label("选择普通终端", systemImage: "terminal")
+        }
+        .help("切换到终端预设，确认后再打开")
+      } else {
+        Text("可在“编辑预设”中添加普通终端。")
+          .font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
+      }
+      Spacer()
+    }
+    .frame(maxWidth: .infinity)
   }
 
   private var presets: some View {
@@ -82,15 +119,29 @@ struct LaunchPicker: View {
 
   private func presetRow(_ profile: WorkspaceSnapshot.Profile) -> some View {
     let selected = profile.id == state.selected?.id
+    let availability = state.tools.availability(of: profile.agentKind)
+    let issue = state.tools.unavailableReason(for: profile.agentKind)
     return Button {
       state.select(profile.id)
       focusedPreset = profile.id
     } label: {
       HStack(spacing: 9) {
         AgentIcon(agent: profile.agentKind, size: 18)
-        Text(profile.displayName)
-          .font(.system(size: 13, weight: selected ? .semibold : .regular))
-          .lineLimit(1)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(profile.displayName)
+            .font(.system(size: 13, weight: selected ? .semibold : .regular))
+          if let availability {
+            let name = AgentAppearance.name(profile.agentKind)
+            Text(
+              profile.displayName == name
+                ? availability.rawValue : "\(name) · \(availability.rawValue)"
+            )
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(
+              issue == nil ? selected ? tint : Theme.neutral.color : Theme.amber.color)
+          }
+        }
+        .lineLimit(1)
         Spacer(minLength: 0)
         if profile.isDefault && profile.hasAlternatives(in: state.profiles) {
           Image(systemName: "checkmark").font(.caption).foregroundStyle(.secondary)
@@ -98,9 +149,12 @@ struct LaunchPicker: View {
         }
       }
       .padding(.horizontal, 9)
-      .frame(height: 34)
+      .frame(height: 40)
       .contentShape(Rectangle())
-      .background(selection.fill(tint.opacity(selected ? 0.16 : 0)))
+      .background(selection.fill(selected ? Theme.rowSelection.color : .clear))
+      .overlay(alignment: .leading) {
+        if selected { Capsule().fill(tint).frame(width: 2.5, height: 20) }
+      }
       .overlay {
         if focusedPreset == profile.id {
           selection.strokeBorder(tint.opacity(0.65), lineWidth: 1.5)
@@ -122,9 +176,15 @@ struct LaunchPicker: View {
       state.start()
       return .handled
     }
-    .help(profile.name)
+    .help(
+      [profile.spokenName, issue ?? availability?.rawValue].compactMap { $0 }.joined(
+        separator: "\n")
+    )
     .accessibilityLabel(profile.spokenName)
-    .accessibilityValue(profile.isDefault ? "默认预设" : "预设")
+    .accessibilityValue(
+      [profile.isDefault ? "默认预设" : "预设", issue ?? availability?.rawValue]
+        .compactMap { $0 }.joined(separator: "，")
+    )
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
 
@@ -173,7 +233,7 @@ struct LaunchPicker: View {
               }
               .foregroundStyle(selected ? tint : .primary)
               .padding(.horizontal, 10)
-              .frame(height: 27)
+              .frame(height: 26)
               .background(selection.fill(tint.opacity(selected ? 0.1 : 0)))
               .contentShape(Rectangle())
             }
@@ -221,41 +281,31 @@ struct LaunchPicker: View {
     }
   }
 
-  private var actionRow: some View {
-    let issue = state.problem
-    let path = state.directory
+  private func actionRow(blocked: Bool) -> some View {
+    let path = state.directory.map(WorkspaceDirectory.display)
     return HStack(spacing: 8) {
-      if let issue {
-        Text(issue)
+      VStack(alignment: .leading, spacing: 3) {
+        Label(path ?? "下一步选择工作目录", systemImage: "folder")
+          .lineLimit(1)
+          .truncationMode(.middle)
+          .font(.system(size: 12, weight: .medium))
+          .help(path ?? "确认目录后再添加项目并启动")
+          .accessibilityLabel(path ?? "下一步选择工作目录")
+        Text(state.fromSubcall ? "仅沿用目录，不带入任务" : "仅本次生效，不改预设")
           .font(.system(size: 11))
-          .foregroundStyle(.orange)
-          .lineLimit(2)
-          .fixedSize(horizontal: false, vertical: true)
-          .help(issue)
-      } else {
-        VStack(alignment: .leading, spacing: 3) {
-          Label((path as NSString).lastPathComponent, systemImage: "folder")
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .font(.system(size: 12, weight: .medium))
-            .help(path)
-            .accessibilityLabel(path)
-          Text(state.fromSubcall ? "仅沿用目录，不带入任务" : "仅本次生效，不改预设")
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-        }
+          .foregroundStyle(Theme.neutral.color)
       }
       Spacer(minLength: 4)
       Button(action: state.start) {
         HStack(spacing: 10) {
-          Text(state.selected?.agentKind == "shell" ? "打开终端" : "启动会话")
+          Text(path == nil ? "选择目录…" : state.selected?.agentKind == "shell" ? "打开终端" : "启动会话")
           Image(systemName: "return").font(.caption)
-        }
+        }.fixedSize()
       }
       .buttonStyle(.borderedProminent)
       .controlSize(.large)
       .keyboardShortcut(.defaultAction)
-      .disabled(issue != nil)
+      .disabled(blocked)
     }
     .frame(height: 36)
   }
@@ -298,6 +348,7 @@ final class LaunchPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   func close() { close(trigger: NSApp.currentEvent) }
 
   func close(trigger event: NSEvent?) {
+    state.dismiss()
     // SwiftUI handles Return in the focused preset or model field. Claim the
     // rest of the gesture only when it actually dismisses the picker.
     if let event, event.type == .keyDown, [36, 76, 53].contains(event.keyCode) {
@@ -307,5 +358,8 @@ final class LaunchPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   }
 
   func popoverDidShow(_ notification: Notification) { state.presented = true }
-  func popoverDidClose(_ notification: Notification) { onDismiss() }
+  func popoverDidClose(_ notification: Notification) {
+    state.dismiss()
+    onDismiss()
+  }
 }

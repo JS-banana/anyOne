@@ -1,54 +1,191 @@
+import CAnyoneCore
 import SwiftUI
 
 struct WorkspaceWelcome: View {
+  struct Entry: Equatable, Identifiable {
+    let row: WorkspaceSidebarContent.Row
+    let coreID: UInt64?
+    let finishedRunUS: Int64
+    let lifecycle: UInt32
+    var id: UUID { row.id }
+    var needsAttention: Bool { row.activity == .waiting || row.activity == .completed }
+
+    func matches(_ session: WorkspaceSnapshot.Session) -> Bool {
+      session.id == id && session.coreID == coreID && session.finishedRunUS == finishedRunUS
+        && session.lifecycle == lifecycle && !session.displaced && !session.verifyingExit
+    }
+  }
+
   struct Project: Equatable {
     let id: Int64
     let name: String
+    let root: String
+    let attention: [Entry]
+    let recent: [Entry]
+
+    init(_ group: WorkspaceSidebarContent.Group, in snapshot: WorkspaceSnapshot) {
+      id = group.id
+      name = group.name
+      root = group.root
+      let sessions = Dictionary(uniqueKeysWithValues: snapshot.sessions.map { ($0.id, $0) })
+      let entries = group.sessions.compactMap { row -> Entry? in
+        guard let session = sessions[row.id], !row.displaced, !session.verifyingExit,
+          session.lifecycle != AnyoneClosing.rawValue
+        else { return nil }
+        return Entry(
+          row: row, coreID: session.coreID, finishedRunUS: session.finishedRunUS,
+          lifecycle: session.lifecycle)
+      }
+      attention =
+        entries.filter { $0.row.activity == .waiting }
+        + entries.filter { $0.row.activity == .completed }
+      recent = Array(
+        entries.filter { !$0.needsAttention }
+          .sorted { $0.row.lastActive > $1.row.lastActive }.prefix(3))
+    }
   }
 
   var state = WelcomeState()
   var project: Project?
   var start: (Int64?, WorkspaceShortcut.Action) -> Void = { _, _ in }
+  var openSession: (Entry) -> Void = { _ in }
   var registerPresetButton: (NSView) -> Void = { _ in }
   var canAdd = false
   @State private var showsTools = false
 
   var body: some View {
-    ViewThatFits(in: .vertical) {
-      content.fixedSize(horizontal: false, vertical: true)
-      ScrollView { content }
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(WorkspaceBackdrop(area: .welcome))
+    content
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .background(WorkspaceBackdrop(area: .welcome))
   }
 
   @ViewBuilder
   private var content: some View {
     if let project {
+      let populated = !project.attention.isEmpty || !project.recent.isEmpty
       VStack(spacing: 0) {
-        Image(systemName: "folder.fill")
-          .font(.system(size: 33))
-          .foregroundStyle(SidebarAppearance.accent(project.id).gradient)
-          .accessibilityHidden(true)
-        Text(verbatim: project.name)
-          .font(.system(size: 22, weight: .semibold))
-          .lineLimit(1)
-          .truncationMode(.middle)
-          .accessibilityAddTraits(.isHeader)
-          .help(project.name)
-          .padding(.top, 10)
-        VStack(spacing: 6) {
-          launchButton(project.id, .newTerminal, "新建终端", "terminal", "⌘T")
-          launchButton(project.id, .choosePreset, "用预设新建会话", "rectangle.stack.badge.plus", "⇧⌘N")
-            .background(
-              WorkspaceControlAnchor(register: registerPresetButton).allowsHitTesting(false))
+        if populated {
+          HStack(spacing: 12) {
+            Image(systemName: "folder.fill")
+              .font(.system(size: 26))
+              .foregroundStyle(SidebarAppearance.folderColor(project.id))
+              .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+              Text(verbatim: project.name).font(.system(size: 19, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+              Text(verbatim: WorkspaceDirectory.display(project.root))
+                .font(.system(size: 12)).foregroundStyle(Theme.neutral.color)
+            }
+            .lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
+          }
+          .padding(.horizontal, 9)
+          .help(WorkspaceDirectory.display(project.root))
+          let sessions = VStack(spacing: 0) {
+            sessionList("待处理与未读", entries: project.attention)
+            sessionList("最近会话", entries: project.recent)
+          }
+          ViewThatFits(in: .vertical) {
+            sessions.fixedSize(horizontal: false, vertical: true)
+            ScrollView { sessions }
+          }
+          HStack(spacing: 8) {
+            projectButtons(project.id)
+          }
+          .padding(.top, 16)
+        } else {
+          Image(systemName: "folder.fill")
+            .font(.system(size: 33))
+            .foregroundStyle(SidebarAppearance.folderColor(project.id))
+            .accessibilityHidden(true)
+          Text(verbatim: project.name)
+            .font(.system(size: 22, weight: .semibold))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .accessibilityAddTraits(.isHeader)
+            .help(WorkspaceDirectory.display(project.root))
+            .padding(.top, 10)
+          VStack(spacing: 6) {
+            projectButtons(project.id)
+          }
+          .padding(.top, 23)
         }
-        .padding(.top, 23)
       }
-      .frame(maxWidth: 338)
-      .padding(20)
+      .frame(maxWidth: populated ? 424 : 338)
+      .padding(.horizontal, 18)
+      .padding(.vertical, 12)
     } else {
-      panel
+      ViewThatFits(in: .vertical) {
+        panel.fixedSize(horizontal: false, vertical: true)
+        ScrollView { panel }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func projectButtons(_ project: Int64) -> some View {
+    launchButton(project, .newTerminal, "新建终端", "terminal", "⌘T")
+    launchButton(project, .choosePreset, "选择 Agent…", "rectangle.stack.badge.plus", "⇧⌘N")
+  }
+
+  @ViewBuilder
+  private func sessionList(_ title: String, entries: [Entry]) -> some View {
+    if !entries.isEmpty {
+      VStack(alignment: .leading, spacing: 1) {
+        HStack(spacing: 10) {
+          Text(title).font(.system(size: 12, weight: .semibold)).fixedSize()
+            .foregroundStyle(Theme.neutral.color).accessibilityAddTraits(.isHeader)
+          Rectangle().fill(.primary.opacity(0.13)).frame(height: 1)
+        }
+        .padding(.horizontal, 9).padding(.bottom, 4)
+        ForEach(entries) { entry in
+          let row = entry.row
+          let status = row.status.unreadResult ? "本轮结束 · 未读" : row.status.text
+          let detail = [
+            AgentAppearance.name(row.agent), status, row.directory?.description,
+            row.lastActive.formatted(date: .abbreviated, time: .shortened),
+          ]
+          .compactMap { $0 }.joined(separator: "，")
+          Button {
+            openSession(entry)
+          } label: {
+            HStack(spacing: 9) {
+              SidebarAgentMark(agent: row.agent)
+              VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: row.title)
+                  .font(.system(size: 13, weight: row.unread ? .semibold : .medium))
+                HStack(spacing: 4) {
+                  Text(status).fixedSize()
+                    .foregroundStyle(
+                      row.status.running
+                        ? Theme.highlight.color
+                        : row.status.ready || row.status.hollow
+                          ? Theme.neutral.color : row.status.tone.color)
+                  if let directory = row.directoryLabel {
+                    Text(verbatim: "·  \(directory)").truncationMode(.middle)
+                  }
+                }
+                .font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
+              }
+              Spacer(minLength: 0)
+              Text(WorkspacePresentation.localTime(row.lastActive))
+                .font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.neutral.color)
+                .fixedSize()
+              Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Theme.neutral.color).accessibilityHidden(true)
+            }
+            .lineLimit(1)
+            .padding(.horizontal, 8).frame(height: 43)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(SidebarRowStyle(radius: 8))
+          .accessibilityLabel(row.title)
+          .accessibilityValue(detail)
+          .accessibilityHint(row.status.hollow ? "点按后按需恢复此会话" : "查看此会话")
+          .help(row.title + "\n" + detail)
+        }
+      }
+      .padding(.top, 14)
     }
   }
 
@@ -59,22 +196,26 @@ struct WorkspaceWelcome: View {
     Button {
       start(id, action)
     } label: {
-      HStack(spacing: 11) {
+      HStack(spacing: 8) {
         Image(systemName: symbol)
           .frame(width: 18)
-          .foregroundStyle(id.map(SidebarAppearance.accent) ?? Theme.link.color)
+          .foregroundStyle(id.map(SidebarAppearance.folderColor) ?? Theme.link.color)
           .accessibilityHidden(true)
-        Text(title).fontWeight(.medium)
+        Text(title).fontWeight(.medium).fixedSize()
         Spacer(minLength: 3)
-        Text(shortcut)
-          .font(.system(size: 11, weight: .medium))
-          .foregroundStyle(.secondary)
-          .padding(.horizontal, 6).padding(.vertical, 3)
-          .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 5))
-          .accessibilityHidden(true)
+        ViewThatFits(in: .horizontal) {
+          Text(shortcut)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Theme.neutral.color)
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 5))
+            .fixedSize()
+          Color.clear.frame(width: 0, height: 0)
+        }
+        .accessibilityHidden(true)
       }
       .font(.system(size: 13))
-      .padding(.horizontal, 14)
+      .padding(.horizontal, 10)
       .frame(height: 45)
       .background(
         action == .newTerminal ? Theme.link.color.opacity(0.14) : Color.primary.opacity(0.045),
@@ -84,7 +225,14 @@ struct WorkspaceWelcome: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(SidebarRowStyle(radius: 9))
+    .disabled(!canAdd)
+    .accessibilityHint(shortcut)
     .help("\(title)（\(shortcut)）")
+    .background {
+      if action == .choosePreset {
+        WorkspaceControlAnchor(register: registerPresetButton).allowsHitTesting(false)
+      }
+    }
   }
 
   private var panel: some View {
@@ -98,6 +246,7 @@ struct WorkspaceWelcome: View {
       if canAdd {
         VStack(spacing: 6) {
           launchButton(nil, .newTerminal, "打开终端…", "terminal", "⌘T")
+          launchButton(nil, .choosePreset, "选择 Agent…", "rectangle.stack.badge.plus", "⇧⌘N")
           launchButton(nil, .addProject, "添加项目…", "folder.badge.plus", "⇧⌘O")
         }
         .frame(maxWidth: 298)

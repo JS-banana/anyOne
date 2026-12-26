@@ -28,8 +28,9 @@ final class LaunchPickerState {
   }
 
   let profiles: [Profile]
-  let directory: String
+  let directory: String?
   let fromSubcall: Bool
+  var tools: WelcomeState
   private(set) var selected: Profile?
   var model = "" {
     didSet {
@@ -39,19 +40,20 @@ final class LaunchPickerState {
   private(set) var effort = ""
   var isCurrent = true
   var presented = false
-  private var submitted = false
+  private var finished = false
   var canUse: (Profile) -> Bool = { _ in true }
   var onLaunch: (Choice) -> Void = { _ in }
   var onEdit: () -> Void = {}
   var onCancel: () -> Void = {}
 
   init(
-    profiles: [Profile], preferred: String?, fallback: Int64?, directory: String,
-    fromSubcall: Bool
+    profiles: [Profile], preferred: String?, fallback: Int64?, directory: String?,
+    fromSubcall: Bool, tools: WelcomeState = WelcomeState()
   ) {
     self.profiles = Profile.ordered(profiles)
     self.directory = directory
     self.fromSubcall = fromSubcall
+    self.tools = tools
     if let profile = WorkspacePresentation.defaultProfile(
       for: preferred, profiles: self.profiles, fallback: fallback)
       ?? self.profiles.first
@@ -132,6 +134,7 @@ final class LaunchPickerState {
   var problem: String? {
     guard let selected else { return "请先创建启动预设" }
     guard isCurrent else { return "预设或目录已变更，请重新打开" }
+    if let reason = tools.unavailableReason(for: selected.agentKind) { return reason }
     let saved = LaunchProfileForm(selected)
     // Preserve an existing preset verbatim when the user makes no changes.
     if saved.model == model && saved.effort == effort { return nil }
@@ -142,13 +145,15 @@ final class LaunchPickerState {
       ?? result.errors[.extraArgs]
   }
 
+  func dismiss() { finished = true }
+
   func start() {
-    guard !submitted, let selected, problem == nil else { return }
+    guard !finished, let selected, problem == nil else { return }
     guard canUse(selected) else {
       isCurrent = false
       return
     }
-    submitted = true
+    finished = true
     onLaunch(Choice(profile: selected, model: model, effort: effort))
   }
 }

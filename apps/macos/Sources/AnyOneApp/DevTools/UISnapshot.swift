@@ -137,6 +137,16 @@ struct UISnapshot: Sendable {
       focused: nil, appActive: false, environmentRefresh: nil)
     compact.updateWorkspace(added)
     guard let projectPNG = compact.snapshotPNG() else { throw Failure.window }
+    let populatedNarrow = MainWindow(size: NSSize(width: 720, height: 440))
+    populatedNarrow.showSnapshot(
+      populated, selected: nil, collapsed: [1, 3], now: now, preview: nil)
+    populatedNarrow.setSidebarPreferences(.init(width: 420, collapsed: [1, 3]), persist: false)
+    populatedNarrow.projectContext = 2
+    let recent = MainWindow(size: size)
+    recent.showSnapshot(populated, selected: nil, collapsed: [2, 3], now: now, preview: nil)
+    guard let recentPNG = recent.snapshotPNG(),
+      let recentNarrow = populatedNarrow.snapshotPNG()
+    else { throw Failure.window }
 
     guard let mainPNG = main.snapshotPNG(), let emptyPNG = welcome.snapshotPNG(),
       let recoveryPNG = recovery.snapshotPNG(), let drawerPNG = expanded.snapshotPNG(),
@@ -238,9 +248,21 @@ struct UISnapshot: Sendable {
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let quotas = try quotaPNG(at: now)
     let balances = try quotaPNG(at: now, selected: false)
-    let launch = try pickerPNG(kind: "codex")
-    let launchClaude = try pickerPNG(kind: "claude")
-    let launchAgy = try pickerPNG(kind: "agy")
+    let launch = try pickerPNG(kind: "codex", tools: welcomeState)
+    let launchClaude = try pickerPNG(kind: "claude", tools: welcomeState)
+    let launchAgy = try pickerPNG(kind: "agy", tools: welcomeState)
+    let launchFirst = try pickerPNG(kind: "claude", tools: welcomeState, directory: nil)
+    let launchMissing = try pickerPNG(kind: "pi", tools: welcomeState, directory: nil)
+    var unavailable = WelcomeState()
+    unavailable.finish(nil, ms: 0)
+    let launchUnknown = try pickerPNG(kind: "codex", tools: unavailable)
+    unavailable.finish(
+      .init(
+        mode: "-lc",
+        agents: [
+          .init(kind: "codex", path: "/usr/local/bin/codex", nodeOK: false)
+        ]), ms: 120)
+    let launchNode = try pickerPNG(kind: "codex", tools: unavailable)
     let shortcuts = try panelPNG(WorkspaceShortcutGuide())
     let settings = try await settingsPNG(error: false)
     let settingsError = try await settingsPNG(error: true)
@@ -305,6 +327,8 @@ struct UISnapshot: Sendable {
         try compactPNG.write(to: output(withSuffix: "empty-compact"), options: .atomic)
         try projectPNG.write(to: output(withSuffix: "project-empty"), options: .atomic)
         try connectingPNG.write(to: output(withSuffix: "connecting"), options: .atomic)
+        try recentPNG.write(to: output(withSuffix: "project-recent"), options: .atomic)
+        try recentNarrow.write(to: output(withSuffix: "project-recent-narrow"), options: .atomic)
         try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
         try replayPNG.write(to: output(withSuffix: "replay"), options: .atomic)
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
@@ -328,6 +352,10 @@ struct UISnapshot: Sendable {
         try launch.write(to: output(withSuffix: "launch"), options: .atomic)
         try launchClaude.write(to: output(withSuffix: "launch-claude"), options: .atomic)
         try launchAgy.write(to: output(withSuffix: "launch-agy"), options: .atomic)
+        try launchFirst.write(to: output(withSuffix: "launch-first"), options: .atomic)
+        try launchMissing.write(to: output(withSuffix: "launch-missing"), options: .atomic)
+        try launchUnknown.write(to: output(withSuffix: "launch-unknown"), options: .atomic)
+        try launchNode.write(to: output(withSuffix: "launch-node"), options: .atomic)
         try shortcuts.write(to: output(withSuffix: "shortcuts"), options: .atomic)
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
@@ -552,11 +580,13 @@ struct UISnapshot: Sendable {
     ]
   }
 
-  @MainActor private func pickerPNG(kind: String) throws -> Data {
+  @MainActor private func pickerPNG(
+    kind: String, tools: WelcomeState,
+    directory: String? = "/projects/one-rust"
+  ) throws -> Data {
     let state = LaunchPickerState(
       profiles: Self.presets(), preferred: kind, fallback: nil,
-      directory: "/projects/one-rust",
-      fromSubcall: kind == "agy")
+      directory: directory, fromSubcall: kind == "agy", tools: tools)
     let view = NSHostingView(rootView: LaunchPicker(state: state))
     let window = NSWindow(
       contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless,

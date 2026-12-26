@@ -153,6 +153,19 @@ final class MainWindow: NSObject, NSWindowDelegate {
     welcome.sizingOptions = []
     welcome.safeAreaRegions = []
     welcome.rootView.registerPresetButton = { [weak self] view in self?.welcomePresetButton = view }
+    welcome.rootView.openSession = { [weak self] entry in
+      guard let self, selection == nil, window.attachedSheet == nil,
+        let session = snapshotValue?.sessions.first(where: { $0.id == entry.id }),
+        session.projectID == currentProject?.id, entry.matches(session)
+      else { return }
+      if entry.needsAttention, let kind = entry.row.activity {
+        guard sidebarState.content.activity[kind].contains(entry.id) else { return }
+        visitActivity(entry.id)
+      } else {
+        revealProject(session.projectID)
+        selectSession(entry.id)
+      }
+    }
     welcome.rootView.start = { [weak self] id, action in
       // Let the accessibility action finish before transferring focus to the picker.
       DispatchQueue.main.async { [weak self] in
@@ -609,7 +622,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func update(_ state: WelcomeState) {
     welcome.rootView.state = state
+    launchPopover?.state.tools = state
   }
+
+  var localTools: WelcomeState { welcome.rootView.state }
 
   func snapshotPNG() -> Data? {
     guard let view = window.contentView else { return nil }
@@ -1035,8 +1051,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let hidden = selectedSession != nil
     if welcome.isHidden != hidden { welcome.isHidden = hidden }
     guard !hidden else { return }
-    let project = currentProject.map {
-      WorkspaceWelcome.Project(id: $0.id, name: $0.name)
+    let project = currentProject.flatMap { current -> WorkspaceWelcome.Project? in
+      guard let snapshotValue,
+        let group = sidebarState.content.groups.first(where: { $0.id == current.id })
+      else { return nil }
+      return WorkspaceWelcome.Project(group, in: snapshotValue)
     }
     if welcome.rootView.project != project { welcome.rootView.project = project }
   }
