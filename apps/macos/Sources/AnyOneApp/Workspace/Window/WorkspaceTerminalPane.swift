@@ -196,7 +196,8 @@ final class WorkspaceTerminalPane: ThemePane {
     }
     recover.isHidden = notice?.canRecover != true
     dismiss.isHidden = notice?.replayCoreID == nil
-    recover.title = notice?.recoveryConfirmation == true ? "仍然恢复" : "恢复"
+    recover.title =
+      notice?.choosePreset == true ? "选择预设…" : notice?.recoveryConfirmation == true ? "仍然恢复" : "恢复"
     banner.isHidden = notice == nil
   }
 }

@@ -99,6 +99,7 @@ import Testing
       title: "title-0", lifecycle: AnyoneRunning.rawValue, unread: true, coreID: 33,
       replay: AnyoneReplayComplete.rawValue,
       exitCode: 35, exitSignal: nil, lastError: "error-0", recoveryConfirmation: false,
+      adopted: true,
       visible: false, displaced: true, createdAt: date(1_700_000_000_036),
       lastActiveAt: date(1_700_000_000_037), finishedRunUS: 34, exitScreenEmpty: true,
       remainingProcesses: false, verifyingExit: true, extraRunningSubcalls: 38,

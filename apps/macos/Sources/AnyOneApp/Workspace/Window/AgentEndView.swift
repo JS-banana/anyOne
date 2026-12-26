@@ -10,6 +10,7 @@ struct AgentEnd: Equatable {
   let duration: String
   let model: String?
   let showsPage: Bool
+  let adopted: Bool
   let close: WorkspacePresentation.CloseAction
 
   init?(_ session: WorkspaceSnapshot.Session, calls: [WorkspaceSnapshot.Subcall]) {
@@ -22,6 +23,7 @@ struct AgentEnd: Equatable {
     agent = session.agentKind
     title = WorkspacePresentation.title(session)
     model = session.activeModel
+    adopted = session.adopted
     showsPage = session.exitScreenEmpty && !session.remainingProcesses
     if let signal = session.exitSignal {
       reason = "信号 \(signal)"
@@ -146,7 +148,7 @@ struct AgentEndView: View {
       perform(.resume)
     } label: {
       HStack(spacing: 6) {
-        Text("继续对话").fontWeight(.semibold)
+        Text(end.adopted ? "选择预设…" : "继续对话").fontWeight(.semibold)
         if !inBanner { Image(systemName: "return").accessibilityHidden(true) }
       }
       .font(.system(size: inBanner ? 11 : 14))
@@ -165,7 +167,8 @@ struct AgentEndView: View {
   }
 
   private var resumeHint: String {
-    end.canResume ? "按回车继续对话。没有可恢复记录时会使用原预设新建对话。" : "后台任务结束后可继续对话"
+    if end.adopted { return "原启动参数无法核实。选择预设，在该目录另开会话。" }
+    return end.canResume ? "按回车继续对话。没有可恢复记录时会使用原预设新建对话。" : "后台任务结束后可继续对话"
   }
 
   private var childHint: some View {

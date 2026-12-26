@@ -26,6 +26,76 @@ private let onEvent:
 
 @Suite(.serialized)
 struct WorkspaceIntegrationTests {
+  @Test @MainActor func corruptionReportsThePreservedBackupDuringWorkspaceOpen() async throws {
+    try await withDaemonHome { home in
+      let setup = await onUtility { Result { try workspaceFixtures(in: home) } }
+      let (daemon, directory, cwd) = try setup.get()
+      let initial = try await WorkspaceRuntime.open(
+        home: home, daemonURL: daemon, refreshEnvironment: false)
+      let added = try await submit(.addProject(directory.path), to: initial)
+      guard case .project(let projectID) = added else { throw WorkspaceTestError.unexpectedOutcome }
+      let created = try await submit(
+        .createTerminal(projectID: projectID, cwd: cwd.path), to: initial)
+      guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
+      await initial.shutdown()
+      let bytes = Data("invalid SQLite database".utf8)
+      let url = home.appendingPathComponent("anyone.db")
+      try bytes.write(to: url)
+      var rebuilt = 0
+      let workspace = try await WorkspaceRuntime.open(
+        home: home, daemonURL: daemon, refreshEnvironment: false,
+        onDiagnostic: { if case .storeRebuilt = $0 { rebuilt += 1 } })
+      try await poll {
+        rebuilt == 1
+          && workspace.snapshot?.sessions.contains {
+            $0.id == id && $0.adopted && $0.profileID == nil && $0.coreID != nil
+          } == true
+      }
+      #expect(rebuilt == 1)
+      let files = try FileManager.default.contentsOfDirectory(
+        at: home, includingPropertiesForKeys: nil)
+      let prefix = "anyone.db.corrupt."
+      let backup = try #require(
+        files.first {
+          $0.lastPathComponent.hasPrefix(prefix)
+            && UInt64($0.lastPathComponent.dropFirst(prefix.count)) != nil
+        })
+      #expect(try Data(contentsOf: backup) == bytes)
+      let alert = MainWindow.storeRebuiltAlert(instance: .isolated(61))
+      #expect(
+        alert.messageText.contains("测试实例 61")
+          && alert.informativeText.contains("anyone.db.corrupt."))
+      #expect(alert.informativeText.contains("选择预设"))
+
+      _ = try await submit(.closeSession(id), to: workspace)
+      try await poll { workspace.snapshot?.hasArchivedSessions == true }
+      _ = try await submit(.reopenSession(id), to: workspace)
+      let native = VisibleWorkspaceWindow(
+        contentRect: .init(x: 0, y: 0, width: 900, height: 600),
+        styleMask: .borderless, backing: .buffered, defer: false)
+      native.instance = .isolated(61)
+      let main = MainWindow(size: native.frame.size, nativeWindow: native)
+      main.connect(workspace)
+      main.selectSession(id)
+      try await poll { main.selectedSession?.adopted == true }
+      #expect(main.selectedSession?.coreID == nil)
+      main.recoverSelectedSession(nil)
+      let picker = try #require(panel(LaunchPopover.self, in: main)?.state)
+      let target = try #require(picker.directory)
+      var relation = FileManager.URLRelationship.other
+      try FileManager.default.getRelationship(
+        &relation, ofDirectoryAt: cwd, toItemAt: URL(filePath: target))
+      #expect(relation == .same)
+      picker.onCancel()
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(workspace.snapshot?.sessions.count == 1)
+      #expect(main.selectedSession?.lifecycle == AnyoneDormant.rawValue)
+      await main.stop()
+      await workspace.shutdown()
+      native.close()
+    }
+  }
+
   @Test func swiftSpawnsPTYAndReadsFinalScreen() async throws {
     try await Task.detached { try Self.roundTrip() }.value
   }

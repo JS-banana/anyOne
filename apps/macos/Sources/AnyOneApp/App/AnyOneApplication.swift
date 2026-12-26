@@ -82,6 +82,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   private var mainWindow: MainWindow?
   private var terminal: TerminalView?
   private var workspace: WorkspaceRuntime?
+  private var storeRebuiltPending = false
   private let updates = UpdateMenu()
   private var profileSettings: ProfileSettingsWindow?
   private var openingWorkspace: Task<Void, Never>?
@@ -215,6 +216,14 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     mainWindow?.window.makeKeyAndOrderFront(nil)
     mainWindow?.window.displayIfNeeded()
     mainWindow?.updateWindowVisibility()
+    showStoreNoticeIfNeeded()
+  }
+
+  private func showStoreNoticeIfNeeded() {
+    guard storeRebuiltPending, !terminating, let window = mainWindow?.window, window.isVisible
+    else { return }
+    storeRebuiltPending = false
+    MainWindow.storeRebuiltAlert(instance: instance).beginSheetModal(for: window)
   }
 
   private func openWorkspace() async {
@@ -229,6 +238,12 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       let workspace = try await WorkspaceRuntime.open(
         autoArchive: preferences.autoArchive,
         terminalStyle: appearance.style(for: NSApp.effectiveAppearance),
+        onDiagnostic: { [weak self] diagnostic in
+          guard let self, case .storeRebuilt = diagnostic else { return }
+          // Opening can finish after this event. Present on the first visible window.
+          self.storeRebuiltPending = true
+          self.showStoreNoticeIfNeeded()
+        },
         onNotification: { [weak self] notification in
           if let self, !self.terminating { self.notifications?.deliver(notification) }
         })

@@ -331,6 +331,8 @@ pub struct AnyoneWorkspaceSession {
     pub exit_value: i32,
     pub last_error: AnyoneText,
     pub recovery_confirmation: bool,
+    /// The process was attached without a verifiable launch snapshot.
+    pub adopted: bool,
     pub visible: bool,
     pub displaced: bool,
     /// Unix epoch milliseconds.
@@ -531,6 +533,7 @@ pub struct AnyoneArchivedSession {
     pub created_at: i64,
     pub archived_at: i64,
     pub starts_new_conversation: bool,
+    pub adopted: bool,
 }
 
 /// Rows and their UTF-8 slices are borrowed until the callback returns.

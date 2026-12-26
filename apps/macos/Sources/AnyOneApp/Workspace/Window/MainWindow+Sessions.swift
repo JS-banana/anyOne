@@ -2,13 +2,30 @@ import AppKit
 import CAnyoneCore
 
 extension MainWindow {
+  static func storeRebuiltAlert(instance: WorkspaceInstance) -> NSAlert {
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = instance.title("工作区数据库已重建")
+    alert.informativeText = """
+      原数据库损坏，已在数据目录保留以 anyone.db.corrupt. 开头的备份。
+
+      仍在运行的终端会尝试接回。原预设和历史记录可能不完整，重新启动时需要选择预设。
+      """
+    alert.addButton(withTitle: "知道了")
+    return alert
+  }
+
   @objc func closeSelectedSession(_ sender: Any?) {
     if let selection { closeSession(selection) }
   }
 
   @objc func recoverSelectedSession(_ sender: Any?) {
-    if let selection, selectedSession?.lifecycle == AnyoneDormant.rawValue {
-      selectSession(selection, confirmRecovery: selectedSession?.recoveryConfirmation == true)
+    if let session = selectedSession, session.lifecycle == AnyoneDormant.rawValue {
+      if session.adopted {
+        showProfiles(for: session.projectID, cwd: session.cwd)
+      } else {
+        selectSession(session.id, confirmRecovery: session.recoveryConfirmation)
+      }
     }
   }
 
@@ -61,6 +78,10 @@ extension MainWindow {
     case .archive: closeSession(run.id)
     case .resume:
       guard end.canResume else { return }
+      if session.adopted {
+        showProfiles(for: session.projectID, cwd: session.cwd)
+        return
+      }
       pendingContinuations.insert(run)
       let revision = advanceSelectionRevision()
       workspace.submit(.finishExited([run], reopen: true)) { [weak self] result in

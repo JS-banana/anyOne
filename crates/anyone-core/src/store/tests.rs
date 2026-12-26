@@ -543,7 +543,31 @@ fn profile_edits_and_deletion_keep_the_session_snapshot() {
     store.delete_profile(profile_id).unwrap();
     let session = store.load().unwrap().sessions.pop().unwrap();
     assert_eq!(session.profile_id, None);
+    assert!(!session.adopted);
     assert!(session.launch == profile.launch);
+}
+
+#[test]
+fn adopted_provenance_is_local_to_the_lifetime_of_the_row() {
+    let temp = temp();
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let project = store.insert_project(&sample_project()).unwrap();
+    let options = sample_profile();
+    let mut session = new_session(
+        project,
+        SessionLaunch::WithoutProfile {
+            agent_kind: "shell",
+            launch: &options.launch,
+        },
+    );
+    store
+        .insert_session_with_fingerprint(&session, Some((42, 100)))
+        .unwrap();
+    assert!(store.load().unwrap().sessions[0].adopted);
+    store.delete_project(project).unwrap();
+    session.project_id = store.insert_project(&sample_project()).unwrap();
+    store.insert_session(&session).unwrap();
+    assert!(!store.load().unwrap().sessions[0].adopted);
 }
 
 #[test]

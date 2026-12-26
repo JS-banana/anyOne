@@ -204,6 +204,7 @@ pub enum LaunchError {
     CwdUnavailable,
     TranscriptAccess(io::ErrorKind),
     TranscriptDirectoryConflict,
+    UnknownLaunch,
 }
 
 impl fmt::Display for LaunchError {
@@ -214,6 +215,7 @@ impl fmt::Display for LaunchError {
             Self::MissingNode => f.write_str("找不到 node，无法启动 codex"),
             Self::InvalidSnapshot => f.write_str("会话启动快照无效"),
             Self::CwdUnavailable => f.write_str("会话原来的工作目录不可用"),
+            Self::UnknownLaunch => f.write_str("原启动参数无法核实，请重新选择预设"),
             Self::TranscriptDirectoryConflict => f.write_str("原转录与当前启动的数据目录不一致"),
             Self::TranscriptAccess(io::ErrorKind::PermissionDenied) => {
                 f.write_str("没有读取原转录的权限，请恢复访问权限后再试")
@@ -347,6 +349,9 @@ fn recovery_target<'a>(
     dirs: Option<&DataDirectories>,
     find_transcript: impl FnOnce(AgentKind, &str, &Path) -> io::Result<Option<PathBuf>>,
 ) -> Result<Result<&'a str, NewReason>, LaunchError> {
+    if session.adopted {
+        return Err(LaunchError::UnknownLaunch);
+    }
     if kind == AgentKind::Shell {
         return Ok(Err(NewReason::Shell));
     }

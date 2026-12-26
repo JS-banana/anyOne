@@ -477,17 +477,12 @@ impl State {
                 extra_env_json: "{}".into(),
                 option_as_alt: "true".into(),
             };
-            let launch = self
-                .profiles
-                .iter()
-                .find(|p| p.fields.agent_kind == kind.as_str() && p.fields.is_default)
-                .map_or(
-                    store::SessionLaunch::WithoutProfile {
-                        agent_kind: kind.as_str(),
-                        launch: &empty,
-                    },
-                    store::SessionLaunch::Snapshot,
-                );
+            // The executable and cwd identify a live terminal, not the
+            // original command's model, permissions or environment.
+            let launch = store::SessionLaunch::WithoutProfile {
+                agent_kind: kind.as_str(),
+                launch: &empty,
+            };
             let row = insert_session(
                 &mut self.store,
                 remote.uuid,

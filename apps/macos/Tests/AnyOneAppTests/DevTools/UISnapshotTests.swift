@@ -28,7 +28,8 @@ struct UISnapshotTests {
 
     for name in [
       "workspace.png", "workspace-empty.png", "workspace-empty-compact.png",
-      "workspace-connecting.png", "workspace-recovery.png", "workspace-ended.png",
+      "workspace-connecting.png", "workspace-adopted.png", "workspace-recovery.png",
+      "workspace-ended.png",
       "workspace-ended-narrow.png", "workspace-replay.png",
       "workspace-ended-output.png", "workspace-ended-output-narrow.png",
       "workspace-project-empty.png", "workspace-subcalls-expanded.png", "workspace-subcall-log.png",
@@ -56,6 +57,7 @@ struct UISnapshotTests {
       "workspace-isolated-settings.png", "workspace-isolated-confirmation.png",
       "workspace-isolated-close.png",
       "workspace-isolated-launch-risk.png",
+      "workspace-isolated-rebuilt.png",
       "workspace-paste-warning.png",
       "workspace-isolated-directory.png", "workspace-settings.png", "workspace-settings-error.png",
       "workspace-settings-long.png", "workspace-settings-general.png",

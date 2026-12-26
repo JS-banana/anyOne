@@ -161,6 +161,7 @@ pub struct Session {
     pub cwd: String,
     pub agent_kind: String,
     pub profile_id: Option<i64>,
+    pub(crate) adopted: bool,
     pub launch: LaunchOptions,
     pub vendor_session_id: Option<String>,
     pub transcript_path: Option<String>,
@@ -345,7 +346,15 @@ impl Store {
     }
 
     pub fn delete_project(&mut self, id: i64) -> Result<(), Error> {
-        self.change("DELETE FROM projects WHERE id = ?1", [id])
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM meta WHERE key IN
+             (SELECT 'adopted.' || id FROM sessions WHERE project_id = ?1)",
+            [id],
+        )?;
+        require_record(tx.execute("DELETE FROM projects WHERE id = ?1", [id])?)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn insert_profile(&mut self, profile: &ProfileFields) -> Result<i64, Error> {
@@ -441,6 +450,10 @@ impl Store {
         fingerprint: Option<(u32, i64)>,
     ) -> Result<Session, Error> {
         let (pid, started_at) = fingerprint.unzip();
+        // A deleted profile also leaves a NULL profile_id. Only an observed
+        // live process inserted without a launch snapshot needs reselection.
+        let adopted =
+            fingerprint.is_some() && matches!(session.launch, SessionLaunch::WithoutProfile { .. });
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -489,6 +502,12 @@ impl Store {
                 started_at
             ],
         )?;
+        if adopted {
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES('adopted.' || ?1, '1')",
+                [session.id],
+            )?;
+        }
         tx.commit()?;
         Ok(Session {
             id: session.id.into(),
@@ -496,6 +515,7 @@ impl Store {
             cwd: session.cwd.into(),
             agent_kind: agent_kind.into(),
             profile_id,
+            adopted,
             launch: launch.clone(),
             vendor_session_id: None,
             transcript_path: None,
@@ -915,7 +935,8 @@ const SELECT_SESSION: &str = "SELECT id, project_id, cwd, agent_kind, profile_id
     created_at, last_active_at, archived_at, last_error, spawn_uncertain, reset_vendor_on_spawn,
     seen_program_status, dispatched_at, vendor_data_dir, observed_model, context_tokens,
     retired_input, retired_cache_read, retired_cache_write, retired_output, retired_reasoning,
-    cost_usd, observed_effort, tap_observed_at, observed_model_at_ms, tap_model, tap_model_at_ms FROM sessions";
+    cost_usd, observed_effort, tap_observed_at, observed_model_at_ms, tap_model, tap_model_at_ms,
+    EXISTS(SELECT 1 FROM meta WHERE key = 'adopted.' || sessions.id) AS adopted FROM sessions";
 
 fn read_project(row: &Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
@@ -1015,6 +1036,7 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         observed_model_at_ms: row.get(40)?,
         tap_model: row.get(41)?,
         tap_model_at_ms: row.get(42)?,
+        adopted: row.get(43)?,
     })
 }
 

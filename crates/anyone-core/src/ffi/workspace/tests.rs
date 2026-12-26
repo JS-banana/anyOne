@@ -1470,6 +1470,7 @@ fn workspace_session_exposes_observed_usage_during_callback() {
             last_exit_signal: None,
             last_error: None,
             recovery_confirmation: false,
+            adopted: false,
             visible: false,
             displaced: false,
             created_at: 1,

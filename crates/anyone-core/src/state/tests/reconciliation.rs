@@ -544,11 +544,8 @@ fn adopts_live_worktree_sessions_after_the_database_is_lost_or_rebuilt() {
             f.project.join(".git").canonicalize().unwrap()
         );
         let adopted = session(&snapshot, uuid).unwrap();
-        let default = snapshot
-            .profiles
-            .iter()
-            .find(|p| p.agent_kind == "agy" && p.is_default)
-            .unwrap();
+        assert!(adopted.adopted);
+        assert!(session(&snapshot, shell).unwrap().adopted);
         assert_eq!(adopted.lifecycle, Lifecycle::Starting);
         assert!(!adopted.visible);
         assert_eq!(adopted.pid, Some(pid as u32));
@@ -559,11 +556,42 @@ fn adopts_live_worktree_sessions_after_the_database_is_lost_or_rebuilt() {
         assert!(row(&f.home, uuid).started.is_some());
         assert_eq!(adopted.project_id, project.id);
         assert_eq!(adopted.agent_kind, "agy");
-        assert_eq!(adopted.profile_id, Some(default.id));
-        assert_eq!(adopted.model, default.model);
+        assert_eq!(adopted.profile_id, None);
+        assert_eq!(adopted.model, None);
+        assert_eq!(session(&snapshot, shell).unwrap().profile_id, None);
+        let args: String = db(&f.home)
+            .query_row(
+                "SELECT extra_args_json FROM sessions WHERE id=?1",
+                [model::uuid_text(&uuid)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(args, "[]");
         assert_eq!(Path::new(&adopted.cwd), linked.canonicalize().unwrap());
         assert_eq!(reopened.project(&linked), project.id);
     }
+    // The metadata must survive archiving, process exit and reopening the
+    // store. A later default cannot authorize a replacement process.
+    let mut client = f.open();
+    client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
+    let close = client.workspace.close_session(uuid).unwrap();
+    client.result(close).unwrap();
+    client.snapshot(|s| session(s, uuid).is_none() && s.has_archived_sessions);
+    drop(client);
+    let mut client = f.open();
+    let reopen = client.workspace.reopen_session(Some(uuid)).unwrap();
+    assert_eq!(client.result(reopen).unwrap(), Outcome::Session(uuid));
+    let focus = client.workspace.focus(uuid).unwrap();
+    assert!(matches!(
+        client.result(focus),
+        Err(Error::Launch(crate::agents::LaunchError::UnknownLaunch))
+    ));
+    assert!(remote_list(&f.home).iter().all(|r| r.uuid != uuid));
+    let (snapshot, ..) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.last_error.is_some()));
+    let dormant = session(&snapshot, uuid).unwrap();
+    assert!(dormant.adopted && dormant.profile_id.is_none());
+    assert_eq!(dormant.lifecycle, Lifecycle::Dormant);
 }
 
 #[test]

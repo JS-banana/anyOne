@@ -341,6 +341,7 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 exit_value,
                 last_error: optional(s.last_error.as_deref()),
                 recovery_confirmation: s.recovery_confirmation,
+                adopted: s.adopted,
                 visible: s.visible,
                 displaced: s.displaced,
                 created_at: s.created_at,
@@ -553,6 +554,7 @@ impl ForeignCallback {
                         created_at: session.created_at,
                         archived_at: session.archived_at,
                         starts_new_conversation: session.starts_new_conversation,
+                        adopted: session.adopted,
                     })
                     .collect();
                 let list = AnyoneHistoryList {

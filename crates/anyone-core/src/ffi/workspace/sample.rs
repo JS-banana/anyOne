@@ -137,6 +137,7 @@ fn session(row: u8, variant: usize) -> SessionSnapshot {
         last_exit_signal: extreme.then_some(i32::MAX),
         last_error: text("error"),
         recovery_confirmation: bit([false, true, false]),
+        adopted: bit([true, false, false]),
         visible: bit([false, false, true]),
         displaced: bit([true, true, false]),
         created_at: [1_700_000_000_036, i64::MAX, i64::MIN][row as usize],

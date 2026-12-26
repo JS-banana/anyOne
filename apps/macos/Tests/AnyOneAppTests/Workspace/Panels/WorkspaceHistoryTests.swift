@@ -51,6 +51,7 @@ struct WorkspaceHistoryTests {
     let archived = withTerminalText("claude") { agent in
       var raw = AnyoneArchivedSession()
       raw.agent_kind = agent
+      raw.adopted = true
       raw.created_at = 1_800_000_000_000
       raw.archived_at = raw.created_at + 3_600_000
       return WorkspaceHistoryRow(raw)
@@ -62,6 +63,7 @@ struct WorkspaceHistoryTests {
       archived.displayTitle == WorkspacePresentation.title(nil, agent: "claude", createdAt: started)
     )
     #expect(archived.title == nil)
+    #expect(archived.adopted && archived.reopenHint?.contains("选择预设") == true)
   }
 
   @Test func nativeSearchFieldForwardsTextAndIgnoresSupersededResults() async throws {

@@ -109,6 +109,11 @@ struct UISnapshot: Sendable {
       populated, selected: populated.sessions.first { $0.lifecycle == AnyoneStarting.rawValue }?.id,
       collapsed: [3], now: now, preview: nil)
     guard let connectingPNG = recovery.snapshotPNG() else { throw Failure.window }
+    let adopted = Self.example(at: now, adopted: true)
+    recovery.showSnapshot(
+      adopted, selected: adopted.sessions.first { $0.adopted }?.id,
+      collapsed: [3], now: now, preview: nil)
+    guard let adoptedPNG = recovery.snapshotPNG() else { throw Failure.window }
     recovery.showSnapshot(
       populated, selected: populated.sessions.first { $0.recoveryConfirmation }?.id,
       collapsed: [3], now: now, preview: nil)
@@ -317,6 +322,7 @@ struct UISnapshot: Sendable {
       MainWindow.launchAlert(
         .init(agent: "agy", risks: UInt32(ANYONE_LAUNCH_BYPASS), recovery: UUID()),
         instance: isolated))
+    let storeRebuilt = try sheetPNG(MainWindow.storeRebuiltAlert(instance: isolated))
     let pastePrompt = try sheetPNG(
       TerminalPaste.warningAlert(
         detail: TerminalPaste.text("one\r\ntwo\n").warningDetail, instance: isolated))
@@ -331,11 +337,13 @@ struct UISnapshot: Sendable {
         try closing.write(to: output(withSuffix: "isolated-close"), options: .atomic)
         try directoryPrompt.write(to: output(withSuffix: "isolated-directory"), options: .atomic)
         try launchRisk.write(to: output(withSuffix: "isolated-launch-risk"), options: .atomic)
+        try storeRebuilt.write(to: output(withSuffix: "isolated-rebuilt"), options: .atomic)
         try pastePrompt.write(to: output(withSuffix: "paste-warning"), options: .atomic)
         try emptyPNG.write(to: output(withSuffix: "empty"), options: .atomic)
         try compactPNG.write(to: output(withSuffix: "empty-compact"), options: .atomic)
         try projectPNG.write(to: output(withSuffix: "project-empty"), options: .atomic)
         try connectingPNG.write(to: output(withSuffix: "connecting"), options: .atomic)
+        try adoptedPNG.write(to: output(withSuffix: "adopted"), options: .atomic)
         try recentPNG.write(to: output(withSuffix: "project-recent"), options: .atomic)
         try recentNarrow.write(to: output(withSuffix: "project-recent-narrow"), options: .atomic)
         try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
@@ -854,7 +862,7 @@ struct UISnapshot: Sendable {
     at now: Date, mixed: Bool = false, telemetry: Bool = false, expired: Bool = false,
     longNames: Bool = false, extraRunning: Int = 0, shellAgent: Bool = false,
     repeatedTitles: Bool = false, extraProjects: Int = 0, cards: Bool = false, pending: Bool = true,
-    replay: UInt32 = AnyoneNoReplay.rawValue,
+    replay: UInt32 = AnyoneNoReplay.rawValue, adopted: Bool = false,
     git: WorkspaceGitSummary = .init(
       state: AnyoneGitReady.rawValue, branch: "main", changedFiles: 12, added: 1887, removed: 909)
   ) -> WorkspaceSnapshot {
@@ -903,8 +911,9 @@ struct UISnapshot: Sendable {
         coreID: lifecycle == AnyoneDormant.rawValue || lifecycle == AnyoneStarting.rawValue
           || exitCode != nil ? nil : nextID,
         replay: replay, exitCode: exitCode, exitSignal: nil,
-        lastError: recoveryConfirmation ? "无法确认上次启动的进程已经退出" : nil,
-        recoveryConfirmation: recoveryConfirmation, visible: false, displaced: false,
+        lastError: recoveryConfirmation && !adopted ? "无法确认上次启动的进程已经退出" : nil,
+        recoveryConfirmation: recoveryConfirmation && !adopted,
+        adopted: recoveryConfirmation && adopted, visible: false, displaced: false,
         createdAt: now.addingTimeInterval(-3 * 86_400), lastActiveAt: now.addingTimeInterval(-age),
         finishedRunUS: exitCode == nil
           ? 0 : Int64((now.timeIntervalSince1970 - age - 180) * 1_000_000))
@@ -936,7 +945,8 @@ struct UISnapshot: Sendable {
           session(0, "claude", "检查测试权限", AnyoneWaitingPermission.rawValue, age: 120, unread: true),
           session(0, "shell", nil, AnyoneExited.rawValue, age: 178_000, exitCode: 0),
           session(
-            1, "pi", "回看动画帧率", AnyoneDormant.rawValue, age: 63, model: "openai-codex/gpt-6.2-sol",
+            1, "pi", "回看动画帧率", AnyoneDormant.rawValue, age: 63,
+            model: adopted ? nil : "openai-codex/gpt-6.2-sol",
             recoveryConfirmation: true),
           session(1, "pi", "选择输入方式", AnyoneWaitingQuestion.rawValue, age: 20),
           session(1, "agy", "检查账户", AnyoneWaitingAuth.rawValue, age: 22, unread: true),

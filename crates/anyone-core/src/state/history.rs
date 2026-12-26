@@ -19,6 +19,7 @@ pub struct ArchivedSession {
     pub created_at: i64,
     pub archived_at: i64,
     pub starts_new_conversation: bool,
+    pub adopted: bool,
 }
 
 impl State {
@@ -78,6 +79,7 @@ impl State {
                     created_at: row.created_at,
                     archived_at: row.archived_at.ok_or(store::Error::InvalidData)?,
                     starts_new_conversation,
+                    adopted: row.adopted,
                 });
             }
         }

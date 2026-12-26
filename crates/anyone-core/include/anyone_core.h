@@ -641,6 +641,10 @@ typedef struct {
   int32_t exit_value;
   AnyoneText last_error;
   bool recovery_confirmation;
+  /**
+   * The process was attached without a verifiable launch snapshot.
+   */
+  bool adopted;
   bool visible;
   bool displaced;
   /**
@@ -918,6 +922,7 @@ typedef struct {
   int64_t created_at;
   int64_t archived_at;
   bool starts_new_conversation;
+  bool adopted;
 } AnyoneArchivedSession;
 
 /**

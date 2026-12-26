@@ -1046,7 +1046,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
       // Only a selection made while the session was visibly dormant may relaunch it.
       let recovery: TerminalView.Recovery =
         confirmRecovery
-        ? .confirmed : session.lifecycle == AnyoneDormant.rawValue ? .ifNeeded : .never
+        ? .confirmed
+        : session.lifecycle == AnyoneDormant.rawValue && !session.adopted ? .ifNeeded : .never
       terminal?.bind(to: id, recovery: recovery)
       updateWorkspacePresentation()
       if let history = historyPopover, previousProject != session.projectID {
@@ -1127,7 +1128,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
         WorkspacePresentation.Banner(
           text: banner.map { "\($0.text) · \(message)" } ?? message,
           closeAction: banner?.closeAction, canRecover: banner?.canRecover ?? false,
-          recoveryConfirmation: banner?.recoveryConfirmation ?? false))
+          recoveryConfirmation: banner?.recoveryConfirmation ?? false,
+          choosePreset: banner?.choosePreset ?? false))
     } else {
       terminalPane.show(banner)
     }

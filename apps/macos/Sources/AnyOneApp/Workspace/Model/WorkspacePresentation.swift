@@ -256,6 +256,7 @@ enum WorkspacePresentation {
     var closeAction: CloseAction?
     var canRecover = false
     var recoveryConfirmation = false
+    var choosePreset = false
     var replayCoreID: UInt64?
   }
 
@@ -268,6 +269,10 @@ enum WorkspacePresentation {
     if let workspaceFailure { return Banner(text: workspaceFailure, closeAction: action) }
     guard let session, !session.verifyingExit else { return nil }
     if session.lifecycle == AnyoneDormant.rawValue {
+      if session.adopted {
+        return Banner(
+          text: "已接回的进程不再可用，原启动参数无法核实", canRecover: true, choosePreset: true)
+      }
       return Banner(
         text: session.lastError ?? failure?.message ?? "守护进程重启过，这个会话需要恢复",
         canRecover: true, recoveryConfirmation: session.recoveryConfirmation)
@@ -303,7 +308,9 @@ enum WorkspacePresentation {
       case AnyoneReplayTruncated.rawValue:
         return Banner(text: "已接回原进程，仅保留最近输出", replayCoreID: id)
       case AnyoneReplayComplete.rawValue:
-        return Banner(text: "已接回原进程", replayCoreID: id)
+        return Banner(
+          text: session.adopted ? "已接回原进程，原启动参数无法核实" : "已接回原进程",
+          replayCoreID: id)
       default: break
       }
     }

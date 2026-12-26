@@ -171,6 +171,7 @@ fn session(kind: AgentKind, cwd: &Path) -> Session {
         last_error: None,
         spawn_uncertain: false,
         reset_vendor_on_spawn: false,
+        adopted: false,
         seen_program_status: false,
         dispatched_at: None,
         vendor_data_dir: None,

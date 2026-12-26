@@ -316,6 +316,20 @@ struct WorkspacePresentationTests {
     #expect(!WorkspacePresentation.isLive(Session.make(lifecycle: AnyoneDormant.rawValue)))
   }
 
+  @Test func adoptedSessionsDistinguishAttachmentFromChoosingANewPreset() {
+    var original = Session.make(coreID: 22)
+    original.replay = AnyoneReplayComplete.rawValue
+    original.adopted = true
+    let attached = WorkspacePresentation.banner(for: original)
+    #expect(attached?.text.contains("已接回原进程") == true)
+    #expect(attached?.canRecover == false)
+    var dormant = Session.make(lifecycle: AnyoneDormant.rawValue)
+    dormant.adopted = true
+    let cold = WorkspacePresentation.banner(for: dormant)
+    #expect(cold?.choosePreset == true && cold?.recoveryConfirmation == false)
+    #expect(cold?.text.contains("原启动参数无法核实") == true)
+  }
+
   @Test func liveErrorsStillShowTransientDeliveryFailures() {
     let agent = Session.make(lifecycle: AnyoneError.rawValue, coreID: 41, lastError: "请求失败")
     let ended = Session.make(lifecycle: AnyoneExited.rawValue, lastError: "已退出")
