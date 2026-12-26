@@ -21,7 +21,7 @@ pub(in crate::io) const FIRST_INPUT_REQUEST: u32 = 1 << 31;
 pub(in crate::io) struct Socket {
     stream: UnixStream,
     receive: Receive,
-    control: VecDeque<Vec<u8>>,
+    control: VecDeque<(Option<u32>, Vec<u8>)>,
     closes: VecDeque<Vec<u8>>,
     input: HashMap<Uuid, Input>,
     outstanding: HashMap<Uuid, VecDeque<SentInput>>,
@@ -36,6 +36,7 @@ pub(in crate::io) struct Socket {
 #[derive(PartialEq, Eq)]
 enum FrameKind {
     Control,
+    Spawn(u32),
     Close,
     Input(Uuid, SentInput),
 }
@@ -98,7 +99,24 @@ impl Socket {
     }
 
     pub fn control(&mut self, frame: Vec<u8>) {
-        self.control.push_back(frame);
+        self.control.push_back((None, frame));
+    }
+
+    pub fn spawn(&mut self, request: u32, frame: Vec<u8>) {
+        self.control.push_back((Some(request), frame));
+    }
+
+    /// A prefix on the wire cannot be withdrawn without closing this socket.
+    /// A complete frame may already have started a child; List will decide.
+    pub fn cancel_spawn(&mut self, request: u32) -> bool {
+        if self.sending_kind == FrameKind::Spawn(request) {
+            if self.sent != 0 {
+                return false;
+            }
+            self.clear_sending();
+        }
+        self.control.retain(|(id, _)| *id != Some(request));
+        true
     }
 
     pub fn close(&mut self, uuid: Uuid, request_id: u32) {
@@ -318,8 +336,9 @@ impl Socket {
             self.sending_kind = FrameKind::Close;
             return Ok(true);
         }
-        if let Some(frame) = self.control.pop_front() {
+        if let Some((spawn, frame)) = self.control.pop_front() {
             self.sending = frame;
+            self.sending_kind = spawn.map_or(FrameKind::Control, FrameKind::Spawn);
             return Ok(true);
         }
         let Some(uuid) = self.writers.pop_front() else {

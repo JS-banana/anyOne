@@ -46,12 +46,15 @@ use std::{
 
 const IO_BUDGET: usize = 64 * 1024;
 const REDRAW_DELAY: Duration = Duration::from_millis(25);
+// Longer than the daemon's two-second exec confirmation deadline.
+const SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 // Like fire-and-forget ID 0, but reserved for Restore so its errors can be counted.
 const RESTORE_REQUEST: u32 = 2;
 
 use crate::ffi::AnyoneOptionAsAlt;
 
 struct PendingSpawn {
+    deadline: Instant,
     uuid: Uuid,
     screen: Screen,
     size: Size,
@@ -392,6 +395,7 @@ impl<'a> Driver<'a> {
                 self.spawning.insert(
                     id,
                     PendingSpawn {
+                        deadline: Instant::now() + SPAWN_TIMEOUT,
                         uuid,
                         screen,
                         size,
@@ -402,7 +406,7 @@ impl<'a> Driver<'a> {
                 self.socket
                     .as_mut()
                     .expect("spawn prepared a socket")
-                    .control(frame);
+                    .spawn(id, frame);
             }
             Err(error) => {
                 if error == Error::DaemonIncompatible {
@@ -1016,6 +1020,23 @@ impl<'a> Driver<'a> {
         Some(s)
     }
 
+    fn expire_spawns(&mut self, callback: &Callback) {
+        if self.spawning.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut partial = false;
+        for (request, pending) in self.spawning.extract_if(|_, p| p.deadline <= now) {
+            if let Some(socket) = &mut self.socket {
+                partial |= !socket.cancel_spawn(request);
+            }
+            (pending.reply)(Err(SpawnError::Uncertain));
+        }
+        if partial {
+            self.disconnect(callback);
+        }
+    }
+
     fn disconnect(&mut self, callback: &Callback) {
         self.reservation = None;
         if self.socket.take().is_some() {
@@ -1202,10 +1223,13 @@ impl<'a> Driver<'a> {
                 }
                 return Ok(());
             }
+            // Expire before accepting a late reply or writing a queued Spawn.
+            self.expire_spawns(callback);
             self.read_socket(read, callback);
             for cmd in commands.drain(..) {
                 self.command(cmd, callback);
             }
+            self.expire_spawns(callback);
             if let Some(socket) = &mut self.socket
                 && let Err(error) = socket.send_round(&self.shared.queue, write)
             {
@@ -1231,6 +1255,7 @@ impl<'a> Driver<'a> {
                 .listing
                 .values()
                 .map(|pending| pending.deadline)
+                .chain(self.spawning.values().map(|pending| pending.deadline))
                 .chain(self.closing.values().map(|(_, _, deadline)| *deadline))
                 .min();
             let mut precise = false;

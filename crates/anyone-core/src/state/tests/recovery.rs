@@ -754,6 +754,72 @@ fn submitted_spawn_losing_reply_stays_starting_until_list_proves_the_outcome() {
 }
 
 #[test]
+fn silent_spawn_expires_and_a_late_success_can_only_return_via_list() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let listener = bind(&f.home);
+    let mut client = f.open();
+    let mut peer = accepted(listener, protocol::VERSION, 0);
+    empty_list(&mut peer);
+    let project = client.project(&f.project);
+    let (create, uuid) = client
+        .workspace
+        .create_session(project, f.project.clone(), 1)
+        .unwrap();
+    let Some(Request::Spawn { request_id, .. }) = request(&mut peer) else {
+        panic!("expected Spawn")
+    };
+    // Keep this socket open. No reply, failure or other IO wakes the driver.
+    assert!(matches!(client.result(create), Err(Error::SpawnUncertain)));
+    assert_eq!(row(&f.home, uuid).state, "Starting");
+    let Some(Request::List {
+        request_id: checking,
+    }) = request(&mut peer)
+    else {
+        panic!("missing uncertainty check")
+    };
+    reply(
+        &mut peer,
+        Wire::Spawned {
+            request_id,
+            uuid,
+            pid: std::process::id() as i32,
+        },
+    );
+    reply(
+        &mut peer,
+        Wire::Error {
+            request_id: checking,
+            code: ErrorCode::Busy,
+            message: String::new(),
+        },
+    );
+    let focus = client.workspace.focus(uuid).unwrap();
+    assert_eq!(client.result(focus).unwrap(), Outcome::Done);
+    let (waiting, ..) = client.snapshot(|s| s.focused == Some(uuid));
+    assert!(session(&waiting, uuid).unwrap().core_id.is_none());
+    list(&mut peer, vec![live(uuid)]);
+    let (new_id, target) = reconciliation::attachment(&mut peer);
+    assert_eq!(target, uuid);
+    assert_ne!(new_id, request_id);
+    reconciliation::attached(&mut peer, new_id, uuid, 0);
+    let (restored, ..) = client.snapshot(|s| session(s, uuid).is_some_and(|r| r.core_id.is_some()));
+    assert_eq!(
+        session(&restored, uuid).unwrap().core_id,
+        Some(u64::from(new_id))
+    );
+    assert!(
+        client
+            .workspace
+            .runtime()
+            .screen_text(u64::from(request_id))
+            .is_err()
+    );
+    assert_eq!(row(&f.home, uuid).pid, Some(std::process::id()));
+}
+
+#[test]
 fn archived_close_intent_reissues_close_instead_of_reinserting() {
     let temp = temp();
     let f = Fixture::new(temp.path());

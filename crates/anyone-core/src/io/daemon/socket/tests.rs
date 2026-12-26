@@ -109,6 +109,43 @@ fn shutdown_finishes_a_partially_written_input_before_explicit_close() {
 }
 
 #[test]
+fn spawn_expiry_drops_only_unsent_frames_and_requires_disconnect_after_a_prefix() {
+    let queue = Queue::new().unwrap();
+    let (mut socket, mut peer) = pair(&queue);
+    let frame = |request_id| {
+        Request::Spawn {
+            request_id,
+            uuid: uuid(b'1'),
+            argv: vec!["/bin/sh".into()],
+            cwd: "/tmp".into(),
+            env: vec![],
+            size: crate::test_support::SIZE,
+        }
+        .encode()
+        .unwrap()
+    };
+    socket.spawn(13, frame(13));
+    assert!(socket.stage().unwrap());
+    socket.spawn(14, frame(14));
+    let keep = Request::List { request_id: 15 };
+    socket.control(keep.encode().unwrap());
+    assert!(socket.cancel_spawn(13));
+    assert!(socket.cancel_spawn(14));
+    socket.send_round(&queue, true).unwrap();
+    assert_eq!(recv_request(&mut peer), keep);
+
+    socket.spawn(16, frame(16));
+    assert!(socket.stage().unwrap());
+    socket.stream.write_all(&socket.sending[..3]).unwrap();
+    socket.sent = 3;
+    assert!(!socket.cancel_spawn(16));
+    drop(socket);
+    let mut bytes = Vec::new();
+    peer.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, frame(16)[..3]);
+}
+
+#[test]
 fn discarding_input_drops_a_staged_frame_without_a_written_prefix() {
     let queue = Queue::new().unwrap();
     let (mut socket, mut peer) = pair(&queue);
