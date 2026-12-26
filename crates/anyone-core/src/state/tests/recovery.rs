@@ -284,7 +284,57 @@ fn recovery_without_fingerprint_waits_for_the_session_marker() {
 }
 
 #[test]
-fn unreadable_transcript_and_rejected_replacement_keep_the_binding() {
+fn doubtful_rollouts_never_replace_the_original_conversation() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let vendor = "01234567-89ab-4cde-8abc-0123456789ab";
+    let path = f
+        .home
+        .join(format!(".codex/sessions/rollout-saved-{vendor}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let header = |id: &str, cwd: &Path, source: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type":"session_meta", "payload":{"id": id,"cwd":cwd,"source": source}
+            })
+        )
+    };
+    let record = header(vendor, &f.project, "cli");
+    fs::write(&path, &record).unwrap();
+    let uuid = dormant_record(&f, &f.project, 2, None, Some((vendor, &path)));
+    let compressed = path.with_extension("jsonl.zst");
+    fs::rename(&path, &compressed).unwrap();
+    f.warm();
+    let mut client = f.open();
+    for content in [
+        None,
+        Some(String::new()),
+        Some(header(vendor, &f.project, "exec")),
+        Some(header(vendor, &f.home, "cli")),
+        Some(header("other", &f.project, "cli")),
+        Some("{partial".into()),
+    ] {
+        if let Some(data) = content {
+            fs::write(&path, data).unwrap();
+        }
+        let focus = client.workspace.focus(uuid).unwrap();
+        assert!(matches!(client.result(focus), Err(Error::Launch(_))));
+        assert!(remote_list(&f.home).is_empty());
+        let db = db(&f.home);
+        assert_eq!(db.query_row(
+            "SELECT count(*) FROM sessions WHERE id=?1 AND state='Dormant' AND vendor_session_id=?2 AND transcript_path=?3 AND reset_vendor_on_spawn=0",
+            (model::uuid_text(&uuid), vendor, path.to_str().unwrap()), |r| r.get::<_, i64>(0)
+        ).unwrap(), 1);
+    }
+    fs::rename(compressed, &path).unwrap();
+    let focus = client.workspace.focus(uuid).unwrap();
+    assert_eq!(client.result(focus).unwrap(), Outcome::Done);
+    assert_eq!(remote_list(&f.home)[0].uuid, uuid);
+}
+
+#[test]
+fn unreadable_and_missing_transcripts_keep_the_binding() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
     let vendor = "01234567-89ab-4cde-8abc-0123456789ab";
@@ -317,12 +367,16 @@ fn unreadable_transcript_and_rejected_replacement_keep_the_binding() {
     assert!(remote_list(&f.home).is_empty());
 
     fs::remove_file(&path).unwrap();
-    let binary = f.bin.join("codex");
-    fs::remove_file(&binary).unwrap();
     let attempt = client.workspace.focus(uuid).unwrap();
-    assert!(matches!(client.result(attempt), Err(Error::Runtime(_))));
+    assert!(matches!(
+        client.result(attempt),
+        Err(Error::Launch(LaunchError::TranscriptAccess(
+            std::io::ErrorKind::NotFound
+        )))
+    ));
     assert_eq!(row(&f.home, uuid).state, "Dormant");
     assert_eq!(stored(), original);
+    assert!(remote_list(&f.home).is_empty());
 }
 
 #[test]
@@ -330,11 +384,18 @@ fn dormant_focus_starts_only_the_selected_uuid_with_saved_or_zero_round_argument
     let daemon = RealDaemon::new();
     let f = Fixture::new(daemon.home());
     let vendor = "01234567-89ab-4cde-8abc-0123456789ab";
-    let transcript = f.home.join(".claude/projects/project/claude-session.jsonl");
+    let transcript = f
+        .home
+        .join(format!(".claude/projects/project/{vendor}.jsonl"));
     fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-    let empty = f.home.join("empty-rollout.jsonl");
-    fs::write(&transcript, b"saved session\n").unwrap();
-    fs::write(&empty, b"").unwrap();
+    fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"user","sessionId":vendor,"cwd":f.project})
+        ),
+    )
+    .unwrap();
     for agent in ["claude", "codex"] {
         script(
             &f.bin.join(agent),
@@ -346,7 +407,7 @@ fn dormant_focus_starts_only_the_selected_uuid_with_saved_or_zero_round_argument
     }
     f.warm();
     let resume = dormant_record(&f, &f.project, 1, None, Some((vendor, &transcript)));
-    let zero = dormant_record(&f, &f.project, 2, None, Some((vendor, &empty)));
+    let zero = dormant_record(&f, &f.project, 2, None, None);
     let missing = dormant_record(&f, &f.project.join("removed"), 1, None, None);
     // Exercise recovery without a tap even when Cargo built one alongside anyoned.
     let daemon_dir = f.home.join("daemon-fixture");

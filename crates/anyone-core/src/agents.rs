@@ -204,6 +204,7 @@ pub enum LaunchError {
     CwdUnavailable,
     TranscriptAccess(io::ErrorKind),
     TranscriptDirectoryConflict,
+    TranscriptUnverified,
     UnknownLaunch,
 }
 
@@ -217,6 +218,10 @@ impl fmt::Display for LaunchError {
             Self::CwdUnavailable => f.write_str("会话原来的工作目录不可用"),
             Self::UnknownLaunch => f.write_str("原启动参数无法核实，请重新选择预设"),
             Self::TranscriptDirectoryConflict => f.write_str("原转录与当前启动的数据目录不一致"),
+            Self::TranscriptUnverified => f.write_str("无法核实原对话，已保留原记录"),
+            Self::TranscriptAccess(io::ErrorKind::NotFound) => {
+                f.write_str("找不到原转录，可能已移动或压缩。已保留原记录")
+            }
             Self::TranscriptAccess(io::ErrorKind::PermissionDenied) => {
                 f.write_str("没有读取原转录的权限，请恢复访问权限后再试")
             }
@@ -230,14 +235,11 @@ impl std::error::Error for LaunchError {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NewReason {
     MissingVendorId,
-    TranscriptUnavailable,
-    TranscriptEmpty,
     Shell,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoveryMode {
-    /// For pi, the CLI decides whether the ID continues or starts a session.
     Resume,
     New(NewReason),
 }
@@ -355,14 +357,30 @@ fn recovery_target<'a>(
     if kind == AgentKind::Shell {
         return Ok(Err(NewReason::Shell));
     }
-    let invalid = LaunchError::TranscriptAccess(io::ErrorKind::InvalidData);
+    let invalid = LaunchError::TranscriptUnverified;
+    let access = |error: io::Error| LaunchError::TranscriptAccess(error.kind());
     let Some(id) = session
         .vendor_session_id
         .as_deref()
         .filter(|id| !id.is_empty())
     else {
+        if session.transcript_path.is_some()
+            || session.vendor_data_dir.is_some()
+            || session.observed_model.is_some()
+            || session.tap_model.is_some()
+            || session.seen_program_status
+            || session.context_tokens.is_some()
+            || session.cost_usd.is_some()
+            || session.retired_usage != Default::default()
+            || (session.title.is_some() && !session.title_is_manual)
+        {
+            return Err(invalid);
+        }
         return Ok(Err(NewReason::MissingVendorId));
     };
+    if !is_file_component(id) || id.starts_with('-') {
+        return Err(invalid);
+    }
     let resolved = data_directory(kind, variables, Path::new(&session.cwd));
     let current_dir = dirs
         .and_then(|dirs| dirs.for_kind(kind))
@@ -375,14 +393,9 @@ fn recovery_target<'a>(
         let directory = original_dir.ok_or(invalid)?;
         discovered = match kind {
             AgentKind::Agy => agy_transcript(directory, id).ok_or(invalid)?,
-            AgentKind::Claude | AgentKind::Pi => {
-                let Some(path) = find_transcript(kind, id, directory)
-                    .map_err(|error| LaunchError::TranscriptAccess(error.kind()))?
-                else {
-                    return Ok(Err(NewReason::TranscriptUnavailable));
-                };
-                path
-            }
+            AgentKind::Claude | AgentKind::Pi => find_transcript(kind, id, directory)
+                .map_err(access)?
+                .ok_or(LaunchError::TranscriptAccess(io::ErrorKind::NotFound))?,
             _ => return Err(invalid),
         };
         &discovered
@@ -390,38 +403,39 @@ fn recovery_target<'a>(
     if !path.is_absolute() {
         return Err(invalid);
     }
-    match checked_transcript(path).and_then(|file| file.metadata()) {
-        Ok(metadata) if metadata.len() == 0 => Ok(Err(NewReason::TranscriptEmpty)),
-        Ok(_) => {
-            let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.into());
-            let path = canonical(path);
-            let matches = current_dir.is_some_and(|directory| {
-                let directory = canonical(directory);
-                let original_matches = session
-                    .vendor_data_dir
-                    .as_deref()
-                    .is_none_or(|original| canonical(original) == directory);
-                original_matches
-                    && match kind {
-                        AgentKind::Agy => agy_transcript(&directory, id).as_ref() == Some(&path),
-                        AgentKind::Claude => path.starts_with(directory.join("projects")),
-                        AgentKind::Codex | AgentKind::Pi => {
-                            path.starts_with(directory.join("sessions"))
-                        }
-                        AgentKind::Shell => false,
-                    }
-            });
-            if matches {
-                Ok(Ok(id))
-            } else {
-                Err(LaunchError::TranscriptDirectoryConflict)
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Ok(Err(NewReason::TranscriptUnavailable))
-        }
-        Err(error) => Err(LaunchError::TranscriptAccess(error.kind())),
+    let file = checked_transcript(path).map_err(access)?;
+    let path = path.canonicalize().map_err(access)?;
+    let directory = current_dir
+        .ok_or(invalid)?
+        .canonicalize()
+        .map_err(|_| LaunchError::TranscriptDirectoryConflict)?;
+    let original_matches = session.vendor_data_dir.as_deref().is_none_or(|original| {
+        original
+            .canonicalize()
+            .is_ok_and(|saved| saved == directory)
+    });
+    let belongs = match kind {
+        AgentKind::Agy => agy_transcript(&directory, id).as_ref() == Some(&path),
+        AgentKind::Claude => path.starts_with(directory.join("projects")),
+        AgentKind::Codex | AgentKind::Pi => path.starts_with(directory.join("sessions")),
+        AgentKind::Shell => false,
+    };
+    if !original_matches || !belongs {
+        return Err(LaunchError::TranscriptDirectoryConflict);
     }
+    if !identity::matches_recovery(kind, &path, file, id, &session.cwd) {
+        return Err(invalid);
+    }
+    if kind == AgentKind::Agy {
+        // The log is only a record of the conversation. The CLI resumes
+        // the matching local database, which can be removed separately.
+        let db = directory.join("conversations").join(format!("{id}.db"));
+        let file = checked_transcript(&db).map_err(access)?;
+        if db.canonicalize().map_err(access)? != db || file.metadata().map_err(access)?.len() == 0 {
+            return Err(invalid);
+        }
+    }
+    Ok(Ok(id))
 }
 
 type Environment = (Vec<(OsString, OsString)>, Vec<String>);

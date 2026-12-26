@@ -49,32 +49,14 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
     let (mut store, _) = store::Store::open_at(&f.home).unwrap();
     let project = add_project(&mut store, &f.project, "恢复项目");
     let cases = [
-        (
-            "claude",
-            1,
-            ".claude/projects/test/claude.jsonl",
-            Some(b"{}\n".as_slice()),
-            false,
-        ),
-        (
-            "codex",
-            2,
-            ".codex/sessions/rollout.jsonl",
-            Some(b"{}\n".as_slice()),
-            false,
-        ),
-        (
-            "claude",
-            1,
-            ".claude/projects/test/empty.jsonl",
-            Some(b"".as_slice()),
-            true,
-        ),
-        ("codex", 2, ".codex/sessions/missing.jsonl", None, true),
+        ("claude", 1, format!(".claude/projects/test/{VENDOR}.jsonl"), Some(serde_json::json!({"type":"user","sessionId":VENDOR,"cwd":f.project}).to_string()), false),
+        ("codex", 2, format!(".codex/sessions/rollout-old-{VENDOR}.jsonl"), Some(serde_json::json!({"type":"session_meta","payload":{"id":VENDOR,"cwd":f.project,"source":"cli"}}).to_string()), false),
+        ("claude", 1, ".claude/projects/test/empty.jsonl".into(), Some(String::new()), true),
+        ("codex", 2, ".codex/sessions/missing.jsonl".into(), None, true),
     ];
     let launches: Vec<_> = cases
         .into_iter()
-        .map(|(agent, profile, path, bytes, fresh)| {
+        .map(|(agent, profile, path, bytes, unavailable)| {
             let uuid = exited(&mut store, project, &f.project, profile);
             let path = f.home.join(path);
             if let Some(bytes) = bytes {
@@ -84,7 +66,7 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
             store
                 .bind_vendor_session(model::uuid_text(&uuid), Some(VENDOR), path.to_str())
                 .unwrap();
-            (uuid, agent, fresh)
+            (uuid, agent, unavailable)
         })
         .collect();
     let without_id = exited(&mut store, project, &f.project, 1);
@@ -96,7 +78,10 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
     let wire = thread::spawn(move || {
         let mut conn = accepted(listener, protocol::VERSION, 0);
         empty_list(&mut conn);
-        for (expected, agent, fresh) in wire_launches {
+        for (expected, agent, unavailable) in wire_launches {
+            if unavailable {
+                continue;
+            }
             let Request::Spawn {
                 request_id,
                 uuid,
@@ -108,16 +93,9 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
             };
             assert_eq!(uuid, expected);
             assert!(argv[0].ends_with(&format!("/bin/{agent}")));
-            match (agent, fresh) {
-                ("claude", false) => assert!(argv.ends_with(&["--resume".into(), VENDOR.into()])),
-                ("claude", true) => assert!(
-                    argv.ends_with(&["--session-id".into(), model::uuid_text(&uuid).into()])
-                ),
-                ("codex", false) => assert_eq!(&argv[1..3], ["resume", VENDOR]),
-                ("codex", true) => {
-                    assert_eq!(&argv[1..3], ["-m", "gpt-6.2-sol"]);
-                    assert!(!argv.iter().any(|arg| arg == "resume" || arg == VENDOR));
-                }
+            match agent {
+                "claude" => assert!(argv.ends_with(&["--resume".into(), VENDOR.into()])),
+                "codex" => assert_eq!(&argv[1..3], ["resume", VENDOR]),
                 _ => unreachable!(),
             }
             reply(
@@ -154,13 +132,13 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
             .unwrap()
             .starts_new_conversation
     );
-    for (uuid, _, fresh) in launches {
-        assert_eq!(
-            rows.iter()
+    for (uuid, _, unavailable) in launches {
+        assert!(
+            !rows
+                .iter()
                 .find(|row| row.uuid == uuid)
                 .unwrap()
-                .starts_new_conversation,
-            fresh
+                .starts_new_conversation
         );
         for _ in 0..2 {
             let request = client.workspace.reopen_session(Some(uuid)).unwrap();
@@ -177,10 +155,15 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
         );
         assert_eq!(snap.sessions.iter().filter(|s| s.uuid == uuid).count(), 1);
         let focus = client.workspace.focus(uuid).unwrap();
-        assert!(matches!(
-            client.result(focus),
-            Err(Error::Runtime(RuntimeError::System))
-        ));
+        if unavailable {
+            assert!(matches!(client.result(focus), Err(Error::Launch(_))));
+            assert_eq!(row(&f.home, uuid).state, "Dormant");
+        } else {
+            assert!(matches!(
+                client.result(focus),
+                Err(Error::Runtime(RuntimeError::System))
+            ));
+        }
     }
     let reopen = client.workspace.reopen_session(Some(missing_cwd)).unwrap();
     assert_eq!(
@@ -527,7 +510,7 @@ fn continue_exited_waits_for_release_and_only_focus_resumes_the_same_conversatio
         fi
         dir="$HOME/.claude/projects/$(printf '%s' "$PWD" | /usr/bin/sed 's/[^a-zA-Z0-9]/-/g')"
         /bin/mkdir -p "$dir"
-        printf '{}\n' > "$dir/$ANYONE_SESSION_ID.jsonl"
+        printf '{"sessionId":"%s","type":"user"}\n' "$ANYONE_SESSION_ID" > "$dir/$ANYONE_SESSION_ID.jsonl"
         printf '\033[?1049hworking'
         exit 0
     "#,

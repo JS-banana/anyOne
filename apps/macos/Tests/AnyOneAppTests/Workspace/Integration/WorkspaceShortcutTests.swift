@@ -165,6 +165,10 @@ extension WorkspaceIntegrationTests {
         printf 'retained main screen\n'
         exit 7
       fi
+      if [ -n "$ANYONE_SESSION_ID" ]; then
+        /bin/mkdir -p "$HOME/.claude/projects/example"
+        printf '{"sessionId":"%s","type":"user"}\n' "$ANYONE_SESSION_ID" > "$HOME/.claude/projects/example/$ANYONE_SESSION_ID.jsonl"
+      fi
       : > "$HOME/first"
       printf '\033[?1049hwork\033[?1049l'
       """#

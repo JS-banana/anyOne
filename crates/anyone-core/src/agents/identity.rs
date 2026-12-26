@@ -275,14 +275,59 @@ fn search_root(home: &Path, child: &str) -> Option<PathBuf> {
 }
 
 fn transcript_header(path: &Path) -> Option<Value> {
+    read_header(open_transcript(path)?)
+}
+
+fn read_header(file: fs::File) -> Option<Value> {
     let mut line = Vec::new();
-    BufReader::new(open_transcript(path)?.take((MAX_TRANSCRIPT_LINE + 1) as u64))
+    BufReader::new(file.take((MAX_TRANSCRIPT_LINE + 1) as u64))
         .read_until(b'\n', &mut line)
         .ok()?;
     if line.strip_suffix(b"\n").unwrap_or(&line).len() > MAX_TRANSCRIPT_LINE {
         return None;
     }
     serde_json::from_slice(&line).ok()
+}
+
+/// A historical binding may predate the live-process checks. Never accept
+/// an unrelated file merely because its vendor directory and size match.
+pub(super) fn matches_recovery(
+    kind: AgentKind,
+    path: &Path,
+    file: fs::File,
+    id: &str,
+    cwd: &str,
+) -> bool {
+    let Some(header) = read_header(file) else {
+        return false;
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    match kind {
+        AgentKind::Codex => {
+            rollout_id(path) == Some(id)
+                && codex_header(&header, id)
+                && cwd_matches(&header["payload"]["cwd"], cwd)
+        }
+        AgentKind::Pi => {
+            name.ends_with(&transcript_suffix(id, false))
+                && header["type"] == "session"
+                && header["id"] == id
+                && cwd_matches(&header["cwd"], cwd)
+        }
+        AgentKind::Claude => {
+            name == transcript_suffix(id, true)
+                && header["sessionId"] == id
+                && header.get("cwd").is_none_or(|v| cwd_matches(v, cwd))
+        }
+        // agy uses the exact brain/<id> path, not an ID in each turn.
+        AgentKind::Agy => {
+            header["type"].is_string() && header.get("cwd").is_none_or(|v| cwd_matches(v, cwd))
+        }
+        AgentKind::Shell => false,
+    }
 }
 
 fn cwd_matches(record: &Value, cwd: &str) -> bool {
@@ -310,13 +355,16 @@ pub(crate) fn rollout_id(path: &Path) -> Option<&str> {
     Some(id)
 }
 
+fn codex_header(meta: &Value, id: &str) -> bool {
+    meta["type"] == "session_meta"
+        && meta["payload"]["id"] == id
+        && meta["payload"]["source"] != "exec"
+}
+
 fn codex_binding(path: PathBuf) -> Option<VendorSession> {
     let id = rollout_id(&path)?;
     let meta = transcript_header(&path)?;
-    if meta["type"].as_str()? != "session_meta"
-        || meta["payload"]["id"].as_str()? != id
-        || meta["payload"]["source"] == "exec"
-    {
+    if !codex_header(&meta, id) {
         return None;
     }
     Some(VendorSession {

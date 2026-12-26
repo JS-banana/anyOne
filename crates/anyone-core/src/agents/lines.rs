@@ -22,6 +22,14 @@ pub(crate) struct Position {
     pub offset: u64,
 }
 
+impl Position {
+    pub(crate) fn matches(self, metadata: &fs::Metadata) -> bool {
+        metadata.is_file()
+            && (metadata.dev(), metadata.ino()) == (self.dev, self.inode)
+            && metadata.len() >= self.offset
+    }
+}
+
 pub(crate) struct Batch<B> {
     pub consumed: u64,
     pub read: u64,
@@ -73,18 +81,17 @@ impl Lines {
         })
     }
 
-    /// Check a restored cursor without opening an unchanged file.
-    pub(crate) fn needs_read(&self, path: &Path) -> io::Result<bool> {
+    /// Inspect restored files without recounting an unrelated replacement.
+    /// Live polling can still handle rotation after the process is attached.
+    pub(crate) fn needs_read(&self, path: &Path, checkpoint: Option<Position>) -> io::Result<bool> {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(error) if unavailable(&error) => return Ok(false),
             Err(error) => return Err(error),
         };
         Ok(meta.is_file()
-            && match self.identity {
-                Some(identity) => identity != (meta.dev(), meta.ino()) || meta.len() != self.offset,
-                None => meta.len() > 0,
-            })
+            && checkpoint.is_none_or(|position| position.matches(&meta))
+            && meta.len() > self.offset)
     }
 
     pub(crate) fn read<B>(

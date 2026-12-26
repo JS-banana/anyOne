@@ -45,6 +45,12 @@ struct File {
 }
 
 impl File {
+    fn checkpoint(&self) -> Option<Position> {
+        self.pi_backfill
+            .map(|(position, _)| position)
+            .or_else(|| self.lines.position())
+    }
+
     fn restore(kind: AgentKind, saved: SavedCursor) -> Self {
         if kind == AgentKind::Pi && !saved.cost_scanned && saved.position.offset > 0 {
             return Self {
@@ -298,6 +304,17 @@ impl Transcripts {
 }
 
 impl Session {
+    pub(super) fn transcript_replaced(&self) -> bool {
+        let Some(path) = &self.row.transcript_path else {
+            return false;
+        };
+        self.transcripts
+            .files
+            .get(path)
+            .and_then(File::checkpoint)
+            .is_some_and(|pos| fs::symlink_metadata(path).is_ok_and(|meta| !pos.matches(&meta)))
+    }
+
     pub(super) fn token_totals(&self) -> Tokens {
         self.transcripts
             .files
@@ -763,7 +780,7 @@ impl Transcripts {
                 {
                     file.probes += 1;
                 }
-                match file.lines.needs_read(Path::new(&path)) {
+                match file.lines.needs_read(Path::new(&path), file.checkpoint()) {
                     Ok(true) => (),
                     Ok(false) => continue,
                     Err(_) => {

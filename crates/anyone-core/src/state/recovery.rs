@@ -234,6 +234,9 @@ impl State {
         if !Path::new(&s.row.cwd).is_dir() {
             return Err(Error::Launch(LaunchError::CwdUnavailable));
         }
+        if s.transcript_replaced() {
+            return Err(Error::Launch(LaunchError::TranscriptUnverified));
+        }
         let kind =
             AgentKind::parse(&s.row.agent_kind).ok_or(Error::Launch(LaunchError::UnknownAgent))?;
         if self.hydrated.is_none() && self.hydrating() {

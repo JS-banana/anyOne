@@ -1178,6 +1178,47 @@ fn transcript_body_never_reaches_snapshot_events_or_database() {
 }
 
 #[test]
+fn cold_hydration_preserves_saved_usage_when_the_transcript_is_replaced_or_shrinks() {
+    for replaced in [true, false] {
+        let fixture = Fixture::new();
+        let mut state = fixture.create(Lifecycle::Ready, 1);
+        let path = fixture.path("saved.jsonl");
+        append(&path, claude("first", 800));
+        append(&path, claude("second", 200));
+        let now = bind(&mut state, &path);
+        state.tick_transcripts(now);
+        state.save_transcript(0, now).unwrap();
+        let id = state.sessions[0].row.id.clone();
+        state
+            .store
+            .update_session_status(
+                &id,
+                store::SessionStatus {
+                    state: "Dormant",
+                    unread: false,
+                    last_active_at: 1,
+                },
+            )
+            .unwrap();
+        drop(state);
+        if replaced {
+            fs::rename(&path, path.with_extension("saved")).unwrap();
+            append(&path, claude("replacement", 400));
+        } else {
+            fs::write(&path, claude("first", 800)).unwrap();
+        }
+        let mut state = fixture.state();
+        state.tick_transcripts(Instant::now());
+        assert_eq!(output(&state, &path), 1000);
+        assert!(state.sessions[0].transcript_replaced());
+        assert_eq!(
+            state.sessions[0].row.transcript_path.as_deref(),
+            path.to_str()
+        );
+    }
+}
+
+#[test]
 fn dormant_at_hydration_only_stats_an_unchanged_file_once() {
     let fixture = Fixture::new();
     let mut state = fixture.create(Lifecycle::Ready, 1);
