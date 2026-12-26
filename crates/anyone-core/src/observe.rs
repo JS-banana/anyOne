@@ -216,12 +216,7 @@ fn process_strings(pid: i32, bytes: &mut [u8]) -> io::Result<Option<&[u8]>> {
     }
 }
 
-fn argument_strings(bytes: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]>)> {
-    let (_, count, strings) = command_strings(bytes)?;
-    Some((count, strings))
-}
-
-fn command_strings(bytes: &[u8]) -> Option<(&[u8], usize, impl Iterator<Item = &[u8]>)> {
+fn argument_block(bytes: &[u8]) -> Option<(&[u8], usize, &[u8])> {
     let (argc, strings) = bytes.split_first_chunk::<4>()?;
     let count = usize::try_from(c_int::from_ne_bytes(*argc)).ok()?;
     let path_end = strings.iter().position(|&byte| byte == 0)?;
@@ -235,15 +230,22 @@ fn command_strings(bytes: &[u8]) -> Option<(&[u8], usize, impl Iterator<Item = &
         || strings[path_end..aligned].iter().any(|&byte| byte != 0)
         || count == 0
         || count > args.len()
-        || args.first() == Some(&0)
     {
+        return None;
+    }
+    Some((path, count, args))
+}
+
+fn command_strings(bytes: &[u8]) -> Option<(&[u8], usize, impl Iterator<Item = &[u8]>)> {
+    let (path, count, args) = argument_block(bytes)?;
+    if args.first() == Some(&0) {
         return None;
     }
     Some((path, count, args.split_inclusive(|&byte| byte == 0)))
 }
 
 fn parse_arguments(bytes: &[u8]) -> Option<Vec<OsString>> {
-    let (count, mut arguments) = argument_strings(bytes)?;
+    let (_, count, mut arguments) = command_strings(bytes)?;
     (0..count)
         .map(|_| {
             Some(OsString::from_vec(
@@ -265,9 +267,11 @@ fn session_marker(bytes: &[u8], uuid: &[u8]) -> SessionProcess {
 }
 
 fn match_marker(bytes: &[u8], mut matches: impl FnMut(&[u8]) -> bool) -> SessionProcess {
-    let Some((count, mut strings)) = argument_strings(bytes) else {
+    let Some((_, count, args)) = argument_block(bytes) else {
         return SessionProcess::Incomplete;
     };
+    // Even an empty argv[0] occupies one of the argc slots before envp.
+    let mut strings = args.split_inclusive(|&byte| byte == 0);
     if strings
         .nth(count - 1)
         .and_then(|arg| arg.strip_suffix(&[0]))
