@@ -322,6 +322,40 @@ mod tests {
     }
 
     #[test]
+    fn expired_and_unmapped_limits_do_not_hide_the_single_new_low_edge() {
+        let mut observer = Companion {
+            settings: CompanionSettings {
+                threshold: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let week = 7 * 24 * 3_600_000;
+        let now = 1000 + week;
+        let mut limits = [
+            quota(0, "5h", 100., None),
+            quota(1, "7d", 100., Some(now)),
+            quota(1, "3p-7d", 100., None),
+            quota(2, "5h", 95., Some(now + 500)),
+        ];
+        limits[0].observed_at_ms = now;
+        limits[3].observed_at_ms = now;
+        assert_eq!(
+            observer.observe_quotas(&limits, now),
+            Some(CompanionEvent::LowQuota(3))
+        );
+        limits[3].used_percent = 100.;
+        limits[3].observed_at_ms += 1;
+        assert_eq!(observer.observe_quotas(&limits, now + 1), None);
+        assert_eq!(observer.observe_quotas(&limits, now + 500), None);
+        limits[2].observed_at_ms = now + 501;
+        assert_eq!(
+            observer.observe_quotas(&limits, now + 501),
+            Some(CompanionEvent::LowQuota(2))
+        );
+    }
+
+    #[test]
     fn quota_edges_are_one_per_pool_account_and_window_without_catch_up() {
         let mut observer = Companion {
             settings: CompanionSettings {

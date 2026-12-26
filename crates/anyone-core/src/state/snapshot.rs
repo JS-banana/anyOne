@@ -153,6 +153,10 @@ impl Push {
     }
 
     fn account_id(&mut self, kind: &str, account: &str) -> u32 {
+        // Keep sessions without a known CLI data directory unmapped.
+        if account.is_empty() {
+            return 0;
+        }
         let next = u32::try_from(self.quota_accounts.len() + 1).expect("quota account ID overflow");
         *self
             .quota_accounts

@@ -382,6 +382,274 @@ fn write_tap(home: &Path, id: &str, json: &str, mtime: u64) -> PathBuf {
     path
 }
 
+fn quota_snapshot(state: &mut State) -> crate::state::WorkspaceSnapshot {
+    let captured = Arc::new(Mutex::new(None));
+    let slot = captured.clone();
+    let events = std::mem::replace(
+        &mut state.events,
+        Arc::new(move |event| {
+            if let Event::Snapshot(snapshot) = event {
+                *slot.lock().unwrap() = Some(snapshot.clone());
+            }
+        }),
+    );
+    state.push_snapshot();
+    state.events = events;
+    captured.lock().unwrap().take().unwrap()
+}
+
+#[test]
+fn claude_rejects_a_tap_for_another_bound_conversation() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    let id = state.sessions[0].row.id.clone();
+    let vendor = crate::state::model::uuid_text(&crate::test_support::uuid()).to_owned();
+    state
+        .bind_vendor(
+            0,
+            VendorSession {
+                id: vendor.clone(),
+                transcript_path: None,
+            },
+        )
+        .unwrap();
+    state.sessions[0].row.vendor_data_dir = Some(fixture.path("config"));
+    state.sessions[0].row.dispatched_at = Some(1_000_000);
+    let deliver = |state: &mut State, session: Option<&str>, at: u64, used: u64| {
+        let payload = serde_json::json!({
+            "v": 1, "kind": "claude", "at_ms": at, "session_id": session,
+            "model": { "id": format!("model-{used}") }, "cost": {"total_cost_usd":used},
+            "rate_limits": {"five_hour": {"used_percentage":used}},
+        });
+        write_tap(&fixture.home, &id, &payload.to_string(), at);
+        state.read_session_tap(0);
+    };
+    deliver(&mut state, Some(&vendor), 999, 91);
+    assert!(state.quotas.is_empty());
+    // The enclosing workspace UUID names the delivery file. A resumed
+    // conversation's vendor ID can differ and must match the payload.
+    deliver(&mut state, Some(&id), 3000, 98);
+    assert!(state.quotas.is_empty());
+    assert_eq!(state.sessions[0].row.tap_observed_at, None);
+    deliver(&mut state, Some(&vendor), 2000, 17);
+    deliver(&mut state, Some(&id), 4000, 99);
+    let snapshot = quota_snapshot(&mut state);
+    assert_eq!(snapshot.quotas.len(), 1);
+    assert_eq!(snapshot.quotas[0].used_percent, 17.0);
+    assert_eq!(
+        snapshot.sessions[0].observed_model.as_deref(),
+        Some("model-17")
+    );
+    assert_eq!(snapshot.sessions[0].cost_usd, Some(17.0));
+    // Older status lines omit the optional session_id.
+    deliver(&mut state, None, 5000, 23);
+    assert_eq!(quota_snapshot(&mut state).quotas[0].used_percent, 23.0);
+}
+
+#[test]
+fn agy_fresh_dispatch_neither_adopts_a_tap_id_nor_reuses_the_old_configuration() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 3);
+    let id = state.sessions[0].row.id.clone();
+    let old = fixture.path("previous/agy");
+    let new = fixture.path("current/agy");
+    state
+        .bind_vendor(
+            0,
+            VendorSession {
+                id: "previous-conversation".into(),
+                transcript_path: None,
+            },
+        )
+        .unwrap();
+    state.sessions[0].row.vendor_data_dir = Some(old);
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"agy","at_ms":100,"model":"gemini-old","quota":{"gemini-5h":{"remaining_fraction":0.25}}}"#,
+        1,
+    );
+    state.read_session_tap(0);
+    let previous = quota_snapshot(&mut state).sessions[0].quota_account_id;
+    state.store.begin_recovery(&id, 200, true).unwrap();
+    state
+        .store
+        .record_dispatch(&id, 300_000, Some(&new))
+        .unwrap();
+    let row = &mut state.sessions[0].row;
+    row.dispatched_at = Some(300_000);
+    row.vendor_data_dir = Some(new);
+    row.reset_vendor_on_spawn = true;
+    state.mark_spawned(0, std::process::id() as i32).unwrap();
+    // The old delivery still exists under the same workspace UUID.
+    state.read_session_tap(0);
+    let snapshot = quota_snapshot(&mut state);
+    let current = snapshot.sessions[0].quota_account_id;
+    assert_ne!(current, previous);
+    assert!(current != 0 && previous != 0);
+    assert_eq!(snapshot.quotas.len(), 1);
+    assert_eq!(snapshot.quotas[0].account_id, previous);
+    assert_eq!(snapshot.sessions[0].observed_model, None);
+    write_tap(
+        &fixture.home,
+        &id,
+        r#"{"v":1,"kind":"agy","at_ms":400,"session_id":"cli-session","model":"gemini-current","quota":{"gemini-5h":{"remaining_fraction":0.75}}}"#,
+        2,
+    );
+    state.read_session_tap(0);
+    assert_eq!(state.sessions[0].row.vendor_session_id, None);
+    let snapshot = quota_snapshot(&mut state);
+    assert_eq!(snapshot.quotas.len(), 2);
+    let quota = snapshot
+        .quotas
+        .iter()
+        .find(|q| q.account_id == current)
+        .unwrap();
+    assert_eq!(quota.used_percent, 25.0);
+}
+
+#[test]
+fn missing_configuration_is_not_a_shared_quota_identity_for_an_adopted_session() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let other = crate::test_support::uuid();
+    let adopted = commands::insert_session(
+        &mut state.store,
+        other,
+        state.sessions[0].row.project_id,
+        fixture.temp.path(),
+        store::SessionLaunch::WithoutProfile {
+            agent_kind: "claude",
+            launch: &state.sessions[0].row.launch,
+        },
+        Lifecycle::Running,
+        Some((333, 2000)),
+    )
+    .unwrap();
+    assert!(adopted.adopted && adopted.vendor_data_dir.is_none());
+    state.sessions.push(Session::new(other, adopted));
+    write_tap(
+        &fixture.home,
+        &state.sessions[0].row.id,
+        r#"{"v":1,"kind":"claude","at_ms":1200,"rate_limits":{"five_hour":{"used_percentage":99}}}"#,
+        1,
+    );
+    state.read_session_tap(0);
+    let snapshot = quota_snapshot(&mut state);
+    assert_eq!(snapshot.sessions.len(), 2);
+    assert!(snapshot.sessions.iter().all(|s| s.quota_account_id == 0));
+    assert_eq!(snapshot.quotas.len(), 1);
+    assert_eq!(snapshot.quotas[0].account_id, 0);
+}
+
+#[test]
+fn three_sessions_share_quota_only_within_one_provider_directory_and_pool() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let project = state.sessions[0].row.project_id;
+    for profile in [1, 1, 1, 3, 2, 4] {
+        let uuid = crate::test_support::uuid();
+        let row = commands::insert_session(
+            &mut state.store,
+            uuid,
+            project,
+            fixture.temp.path(),
+            store::SessionLaunch::Profile(profile),
+            Lifecycle::Ready,
+            None,
+        )
+        .unwrap();
+        state.sessions.push(Session::new(uuid, row));
+    }
+    let shared = fixture.path("one/private-config");
+    let other = fixture.path("two/private-config");
+    for (index, session) in state.sessions.iter_mut().enumerate() {
+        let dir = if index == 3 { &other } else { &shared };
+        state
+            .store
+            .record_dispatch(&session.row.id, 1000, Some(dir))
+            .unwrap();
+        session.row.vendor_data_dir = Some(dir.clone());
+        session.row.dispatched_at = Some(1000);
+    }
+    fs::create_dir_all(fixture.home.join("run")).unwrap();
+    for (index, at, five, seven) in [
+        (0, 100, 14, None),
+        (1, 300, 95, None),
+        (2, 200, 98, Some(22)),
+        (3, 400, 0, None),
+    ] {
+        state.seed_vendor_id(index).unwrap();
+        let id = &state.sessions[index].row.id;
+        let data = serde_json::json!({
+            "session_id": id, "rate_limits": {
+                "five_hour": { "used_percentage": five },
+                "seven_day": { "used_percentage": seven }
+            }
+        });
+        tap::deliver_stdin(&fixture.home, id, false, data.to_string().as_bytes(), at);
+        state.read_session_tap(index);
+    }
+    tap::deliver_stdin(
+        &fixture.home, &state.sessions[4].row.id, true,
+        br#"{"quota":{"gemini-5h":{"remaining_fraction":0.5},"3p-5h":{"remaining_fraction":0.25}}}"#,
+        500,
+    );
+    state.read_session_tap(4);
+    let rollout = fixture.path("rollout.jsonl");
+    append(&rollout, br#"{"type":"event_msg","timestamp":"2026-12-05T00:00:00Z","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":27,"window_minutes":300}}}}
+{"type":"event_msg","timestamp":"2026-12-05T00:00:01Z","payload":{"type":"token_count","rate_limits":{"limit_id":"codex_spark","primary":{"used_percent":99,"window_minutes":300}}}}
+"#);
+    state
+        .bind_vendor(
+            5,
+            VendorSession {
+                id: "fixture".into(),
+                transcript_path: Some(rollout),
+            },
+        )
+        .unwrap();
+    let now = Instant::now();
+    state.tick_transcripts(now);
+    // An older pending write may arrive after a newer session's transaction.
+    for index in [1, 2, 0, 3, 4, 5] {
+        state.save_transcript(index, now).unwrap();
+    }
+    assert_eq!(state.store.load().unwrap().quotas, state.quotas);
+    let snapshot = quota_snapshot(&mut state);
+    let ids: Vec<_> = snapshot
+        .sessions
+        .iter()
+        .map(|s| s.quota_account_id)
+        .collect();
+    assert_eq!(ids[0..3], [ids[0]; 3]);
+    assert_eq!(ids[6], 0); // pi has no equivalent subscription source.
+    let distinct = [ids[0], ids[3], ids[4], ids[5]]
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(distinct.len(), 4);
+    assert!(!distinct.contains(&0));
+    assert_eq!(snapshot.quotas.len(), 6);
+    for (index, window, used) in [
+        (0, "5h", 95.),
+        (0, "7d", 22.),
+        (3, "5h", 0.),
+        (4, "5h", 50.),
+        (4, "3p-5h", 75.),
+        (5, "5h", 27.),
+    ] {
+        let value = snapshot
+            .quotas
+            .iter()
+            .find(|q| q.account_id == ids[index] && q.window == window)
+            .unwrap();
+        assert_eq!(value.agent_kind, snapshot.sessions[index].agent_kind);
+        assert_eq!(value.used_percent, used);
+        assert_eq!(value.resets_at_ms, None);
+    }
+    assert!(!format!("{snapshot:?}").contains("private-config"));
+}
+
 #[test]
 fn documented_statusline_stdin_shapes_reach_snapshot_fields() {
     let samples = [
