@@ -142,6 +142,11 @@ impl State {
             Some(AgentKind::Claude | AgentKind::Pi)
         );
         let found = if exiting {
+            // An unrelated CLI or shell command can leave the only new
+            // rollout in this directory. Exit alone cannot prove ownership.
+            if row.agent_kind == "codex" {
+                return Ok(());
+            }
             let Some(since) = row.dispatched_at else {
                 return Ok(());
             };

@@ -168,7 +168,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 ### 6.1 身份
 
 - **主键**：`session_id`（UUID）。
-- **厂商会话 ID**：claude、pi 启动时传 `--session-id <session_id>`；codex、agy 拉起后用 `proc_pidinfo` 反查进程打开的文件（codex 的 rollout 在第一轮才创建，agy 一直开着 `conversations/<id>.db`）。没拿到前，在拉起后、每次进入 `Running`、挂接后各做一轮 200ms/500ms/1.5s/4s 退避，拿到即落库。兜底是找“本次派发后创建、cwd 一致”的转录文件，且只在结果唯一时认定。
+- **厂商会话 ID**：claude、pi 启动时传 `--session-id <session_id>`。codex、agy 用 `proc_pidinfo` 反查根进程打开的文件，前后核对进程指纹。拉起、进入 `Running`、挂接后各按 200ms/500ms/1.5s/4s 退避探测，拿到即落库。codex 的 rollout 在第一轮才创建，核对文件名、首行 ID 并排除 `source=exec`。即便只发现一份同目录的新转录，未观察到归属就不绑定，不用它取标题、用量或续接。agy 持有 `conversations/<id>.db`，退出时仍可用本次派发后创建、cwd 相同且无竞争的唯一数据库兜底。
 - **进程指纹**：记下 pid 与进程启动时间，恢复前用它确认旧进程已退出。
 
 ### 6.2 恢复
