@@ -259,6 +259,17 @@ fn delayed_pi_responses_keep_their_usage_but_not_their_old_speed() {
     assert_eq!(usage.model.as_deref(), Some("b"));
     assert_eq!(usage.tokens.output, 1900);
     assert_eq!(usage.rate(), 300.0);
+    read(
+        &mut usage,
+        AgentKind::Pi,
+        r#"
+{"type":"message","message":{"role":"assistant","model":"a","responseId":"a3","timestamp":7000,"durationMs":2000,"usage":{"output":600}}}
+{"type":"message","message":{"role":"assistant","model":"a","responseId":"a4","timestamp":2000,"durationMs":4000,"usage":{"output":400}}}
+"#,
+    );
+    assert_eq!(usage.model.as_deref(), Some("a"));
+    assert_eq!(usage.tokens.output, 2900);
+    assert_eq!(usage.rate(), 300.0);
 }
 
 #[test]
@@ -294,6 +305,20 @@ fn codex_keeps_timing_anchors_with_the_current_model() {
 "#,
     );
     assert_eq!(usage.rate(), 200.0);
+    read(
+        &mut usage,
+        AgentKind::Codex,
+        r#"
+{"type":"turn_context","timestamp":"2026-12-05T00:00:10Z","payload":{"model":"a"}}
+{"type":"response_item","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:12Z","payload":{"usage":{"output_tokens":600}}}
+{"type":"turn_context","timestamp":"2026-12-05T00:00:02Z","payload":{"model":"a"}}
+{"type":"response_item","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:03Z","payload":{"usage":{"output_tokens":400}}}
+"#,
+    );
+    assert_eq!(usage.tokens.output, 3100);
+    assert_eq!(usage.rate(), 300.0);
 }
 
 #[test]

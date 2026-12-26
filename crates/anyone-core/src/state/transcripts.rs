@@ -312,9 +312,14 @@ impl Transcripts {
         if !tap::supported(&row.agent_kind) {
             return false;
         }
+        let previous = observed_model(row).map(str::to_owned);
         let (windows, changed) = self.tap.observe(home, uuid, row);
-        if changed {
-            self.reconcile_speed(row);
+        if changed
+            && previous.as_deref() != observed_model(row)
+            && let Some(path) = &row.transcript_path
+            && let Some(file) = self.files.get_mut(path)
+        {
+            file.usage.model_switched(previous.and(row.tap_model_at_ms));
         }
         self.tap_dirty |= changed;
         self.metadata_dirty |= changed;

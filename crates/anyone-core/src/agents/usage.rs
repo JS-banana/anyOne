@@ -72,6 +72,7 @@ pub(crate) struct Usage {
     pub cost_usd: Option<f64>,
     pub quotas: Windows,
     speed: Speed,
+    speed_since_ms: Option<i64>,
     claude: Claude,
     codex: Codex,
     pi_ids: VecDeque<String>,
@@ -211,7 +212,15 @@ impl Usage {
 
     pub(crate) fn forget_timing(&mut self) {
         self.claude.anchors.clear();
+        self.speed_since_ms = None;
         self.reset_speed();
+    }
+
+    pub(crate) fn model_switched(&mut self, at_ms: Option<i64>) {
+        self.reset_speed();
+        // A -> B -> A must not make late samples from the first A valid.
+        // A later scan of the transcript cannot move a tap boundary backwards.
+        self.speed_since_ms = self.speed_since_ms.max(at_ms);
     }
 
     pub(crate) fn reset_speed(&mut self) {
@@ -232,23 +241,26 @@ impl Usage {
     // Late observations still contribute usage. They cannot contribute a
     // duration to the newer model shown in the workspace.
     fn model(&mut self, model: Option<String>, at_ms: Option<i64>) -> bool {
-        let Some(model) = model else { return true };
+        let timely = at_ms
+            .zip(self.speed_since_ms)
+            .is_none_or(|(at, since)| at >= since);
+        let Some(model) = model else { return timely };
         if at_ms
             .zip(self.model_at_ms)
             .is_some_and(|(at, previous)| at < previous)
         {
-            return self.model.as_deref() == Some(&model);
+            return timely && self.model.as_deref() == Some(&model);
         }
         let changed = self.model.as_deref() != Some(&model);
         if changed {
-            self.reset_speed();
+            self.model_switched(self.model.as_ref().and(at_ms));
         }
         // Untimed records can still change the transcript model in file order.
         if at_ms.is_some() || changed {
             self.model = Some(model);
             self.model_at_ms = at_ms;
         }
-        true
+        timely
     }
 
     pub(crate) fn skipped_line(&mut self, kind: AgentKind) {

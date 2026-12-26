@@ -572,14 +572,17 @@ fn newer_tap_invalidates_speed_even_if_older_transcript_bytes_arrive_later() {
     check(&mut state, "b", 0.0, 700);
     tap(&mut state, "a", 8000);
     check(&mut state, "a", 0.0, 700);
+    // This old A response arrived after both switches, in the same
+    // scan as a valid A response. Keep its tokens, not its duration.
+    timed_response(&path, "late-after-return", "a", 4, 6, 300);
     timed_response(&path, "fresh", "a", 8, 10, 600);
     state.tick_transcripts(start + POLL * 2);
-    check(&mut state, "a", 300.0, 1300);
+    check(&mut state, "a", 300.0, 1600);
     tap(&mut state, "b", 10_000);
-    check(&mut state, "b", 0.0, 1300);
+    check(&mut state, "b", 0.0, 1600);
     timed_response(&path, "changed", "b", 11, 16, 500);
     state.tick_transcripts(start + POLL * 3);
-    check(&mut state, "b", 100.0, 1800);
+    check(&mut state, "b", 100.0, 2100);
 }
 
 #[test]
