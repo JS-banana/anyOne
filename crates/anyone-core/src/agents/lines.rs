@@ -1,4 +1,3 @@
-use super::checked_transcript;
 use std::{
     fs,
     io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom},
@@ -94,7 +93,8 @@ impl Lines {
             && meta.len() > self.offset)
     }
 
-    pub(crate) fn read<B>(
+    #[cfg(test)]
+    fn read<B>(
         &mut self,
         path: &Path,
         budget: u64,
@@ -102,7 +102,7 @@ impl Lines {
         deadline: Option<Instant>,
         visit: impl FnMut(LineEvent<'_>) -> ControlFlow<B>,
     ) -> Batch<B> {
-        let file = match checked_transcript(path) {
+        let file = match super::checked_transcript(path) {
             Ok(file) => file,
             Err(error) => {
                 return Batch {
@@ -111,13 +111,13 @@ impl Lines {
                 };
             }
         };
-        self.read_file(file, budget, line_limit, deadline, visit)
+        self.read_file(&file, budget, line_limit, deadline, visit)
     }
 
     /// Read the exact descriptor whose identity the caller already verified.
     pub(crate) fn read_file<B>(
         &mut self,
-        mut file: fs::File,
+        mut file: &fs::File,
         budget: u64,
         line_limit: usize,
         deadline: Option<Instant>,
@@ -208,7 +208,7 @@ impl Lines {
     }
 }
 
-fn unavailable(error: &io::Error) -> bool {
+pub(crate) fn unavailable(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidData

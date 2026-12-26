@@ -278,7 +278,7 @@ fn transcript_header(path: &Path) -> Option<Value> {
     read_header(open_transcript(path)?)
 }
 
-fn read_header(file: fs::File) -> Option<Value> {
+fn read_header(file: impl Read) -> Option<Value> {
     let mut line = Vec::new();
     BufReader::new(file.take((MAX_TRANSCRIPT_LINE + 1) as u64))
         .read_until(b'\n', &mut line)
@@ -291,10 +291,10 @@ fn read_header(file: fs::File) -> Option<Value> {
 
 /// A historical binding may predate the live-process checks. Never accept
 /// an unrelated file merely because its vendor directory and size match.
-pub(super) fn matches_recovery(
+pub(crate) fn matches_recovery(
     kind: AgentKind,
     path: &Path,
-    file: fs::File,
+    file: impl Read,
     id: &str,
     cwd: &str,
 ) -> bool {

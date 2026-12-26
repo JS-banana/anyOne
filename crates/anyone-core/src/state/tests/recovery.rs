@@ -284,6 +284,53 @@ fn recovery_without_fingerprint_waits_for_the_session_marker() {
 }
 
 #[test]
+fn cold_legacy_binding_does_not_read_an_exec_rollout_or_create_a_checkpoint() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let vendor = "01234567-89ab-4cde-8abc-0123456789ab";
+    let path = f
+        .home
+        .join(format!(".codex/sessions/rollout-old-{vendor}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = path.with_extension("saved");
+    let header = |source: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type":"session_meta", "payload":{"id":vendor,"cwd":f.project,"source":source}
+            })
+        )
+    };
+    fs::write(&original, header("cli")).unwrap();
+    fs::write(
+        &path,
+        format!(
+            "{}{}\n",
+            header("exec"),
+            serde_json::json!({
+                "type":"event_msg","payload":{"type":"user_message","message":"unrelated exec"}
+            })
+        ),
+    )
+    .unwrap();
+    let uuid = dormant_record(&f, &f.project, 2, None, Some((vendor, &path)));
+    f.warm();
+    let mut client = f.open();
+    client.snapshot(|s| s.daemon_alive_sessions_valid);
+    let focus = client.workspace.focus(uuid).unwrap();
+    assert!(matches!(client.result(focus), Err(Error::Launch(_))));
+    drop(client);
+    let saved = store::Store::open_at(&f.home).unwrap().0.load().unwrap();
+    assert_eq!(saved.sessions[0].title, None);
+    assert!(!saved.transcripts.contains_key(model::uuid_text(&uuid)));
+    fs::rename(&original, &path).unwrap();
+    let mut client = f.open();
+    let retry = client.workspace.focus(uuid).unwrap();
+    assert_eq!(client.result(retry).unwrap(), Outcome::Done);
+    assert_eq!(remote_list(&f.home)[0].uuid, uuid);
+}
+
+#[test]
 fn doubtful_rollouts_never_replace_the_original_conversation() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());

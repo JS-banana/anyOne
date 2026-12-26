@@ -1178,8 +1178,83 @@ fn transcript_body_never_reaches_snapshot_events_or_database() {
 }
 
 #[test]
+fn restoring_a_bound_codex_session_without_a_cursor_does_not_read_an_exec() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Dormant, 2);
+    let id = state.sessions[0].row.id.clone();
+    let vendor = "01234567-89ab-4cde-8abc-0123456789ab";
+    let path = fixture
+        .home
+        .join(format!(".codex/sessions/rollout-old-{vendor}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let write = |source: &str| {
+        let records = [
+            serde_json::json!({"type":"session_meta","payload":{"id":vendor,"cwd":fixture.temp.path(),"source":source}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":source}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"output_tokens":550},"total_token_usage":{"output_tokens":550}}}}),
+        ];
+        fs::write(
+            &path,
+            records.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+    };
+    state
+        .store
+        .bind_vendor_session(&id, Some(vendor), path.to_str())
+        .unwrap();
+    drop(state);
+    write("exec");
+    let mut state = fixture.state();
+    state.tick_transcripts(Instant::now());
+    state.save_transcript(0, Instant::now()).unwrap();
+    assert_eq!(state.sessions[0].row.title, None);
+    assert_eq!(output(&state, &path), 0);
+    assert!(!state.store.load().unwrap().transcripts.contains_key(&id));
+    drop(state);
+    write("cli");
+    let mut state = fixture.state();
+    state.tick_transcripts(Instant::now());
+    assert_eq!(output(&state, &path), 550);
+    assert_eq!(state.sessions[0].row.title.as_deref(), Some("cli"));
+}
+
+#[test]
+fn replacement_during_restored_catchup_keeps_the_original_cursor() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Ready, 1);
+    let path = fixture.path("fixture.jsonl");
+    append(
+        &path,
+        b"{\"type\":\"last-prompt\",\"sessionId\":\"fixture\"}\n",
+    );
+    append(&path, claude("first", 600));
+    append(&path, format!("{}\n", "x".repeat(8191)).repeat(128));
+    append(&path, claude("last", 3800));
+    bind(&mut state, &path);
+    let id = state.sessions[0].row.id.clone();
+    drop(state);
+    let mut state = fixture.state();
+    let now = Instant::now();
+    assert!(state.tick_transcripts(now) <= FILE_BYTES);
+    assert_eq!(output(&state, &path), 600);
+    let next = state.transcript_deadline(now).unwrap();
+    fs::rename(&path, path.with_extension("old")).unwrap();
+    append(&path, claude("replacement", 200));
+    state.tick_transcripts(next);
+    assert!(state.sessions[0].transcript_replaced());
+    assert_eq!(output(&state, &path), 600);
+    assert_eq!(
+        state.store.load().unwrap().transcripts[&id][path.to_str().unwrap()]
+            .tokens
+            .output,
+        600
+    );
+}
+
+#[test]
 fn cold_hydration_preserves_saved_usage_when_the_transcript_is_replaced_or_shrinks() {
-    for replaced in [true, false] {
+    for (replaced, offline_exit) in [(true, false), (false, false), (true, true), (false, true)] {
         let fixture = Fixture::new();
         let mut state = fixture.create(Lifecycle::Ready, 1);
         let path = fixture.path("saved.jsonl");
@@ -1194,7 +1269,7 @@ fn cold_hydration_preserves_saved_usage_when_the_transcript_is_replaced_or_shrin
             .update_session_status(
                 &id,
                 store::SessionStatus {
-                    state: "Dormant",
+                    state: if offline_exit { "Ready" } else { "Dormant" },
                     unread: false,
                     last_active_at: 1,
                 },
@@ -1208,6 +1283,9 @@ fn cold_hydration_preserves_saved_usage_when_the_transcript_is_replaced_or_shrin
             fs::write(&path, claude("first", 800)).unwrap();
         }
         let mut state = fixture.state();
+        if offline_exit {
+            state.exited(0, Exit::Code(0)).unwrap();
+        }
         state.tick_transcripts(Instant::now());
         assert_eq!(output(&state, &path), 1000);
         assert!(state.sessions[0].transcript_replaced());
@@ -1328,7 +1406,11 @@ fn exited_session_recovers_on_startup_before_and_during_final_read() {
     for start_final_read in [false, true] {
         let fixture = Fixture::new();
         let mut state = fixture.create(Lifecycle::Running, 1);
-        let path = fixture.path("exit.jsonl");
+        let path = fixture.path("fixture.jsonl");
+        append(
+            &path,
+            b"{\"type\":\"last-prompt\",\"sessionId\":\"fixture\"}\n",
+        );
         append(&path, claude("first", 600));
         let padding = format!("{}\n", "x".repeat(8191)).repeat(128);
         append(&path, padding);
@@ -1426,7 +1508,7 @@ fn replacing_or_clearing_a_binding_saves_old_dirty_usage_before_restart() {
         let fixture = Fixture::new();
         let mut state = fixture.create(Lifecycle::Running, 1);
         let old = fixture.path("old.jsonl");
-        let next = fixture.path("new.jsonl");
+        let next = fixture.path("fixture.jsonl");
         append(&old, claude("first", 500));
         let t = bind(&mut state, &old);
         state.tick_transcripts(t);
@@ -1442,6 +1524,10 @@ fn replacing_or_clearing_a_binding_saves_old_dirty_usage_before_restart() {
             500
         );
         if replace {
+            append(
+                &next,
+                b"{\"type\":\"last-prompt\",\"sessionId\":\"fixture\"}\n",
+            );
             append(&next, claude("new", 300));
             bind(&mut state, &next);
         } else {
@@ -1477,7 +1563,11 @@ fn replacing_or_clearing_a_binding_saves_old_dirty_usage_before_restart() {
 fn a_dormant_close_archives_when_its_transcript_finishes_without_another_list() {
     let fixture = Fixture::new();
     let mut state = fixture.create(Lifecycle::Dormant, 1);
-    let path = fixture.path("dormant.jsonl");
+    let path = fixture.path("fixture.jsonl");
+    append(
+        &path,
+        b"{\"type\":\"last-prompt\",\"sessionId\":\"fixture\"}\n",
+    );
     append(&path, claude("final", 200));
     bind(&mut state, &path);
     let uuid = state.sessions[0].uuid;

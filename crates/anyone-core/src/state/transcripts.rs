@@ -5,8 +5,9 @@ use super::{
 };
 use crate::{
     agents::{
-        AgentKind, MAX_TRANSCRIPT_LINE, TitleScan,
+        AgentKind, MAX_TRANSCRIPT_LINE, TitleScan, checked_transcript,
         lines::{LineEvent, Lines, Position},
+        matches_recovery,
         usage::{Tokens, Usage},
     },
     store::{
@@ -17,6 +18,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, ReadDir},
+    io::{Read, Seek},
     ops::ControlFlow,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -145,6 +147,7 @@ struct Pass {
 #[derive(Default)]
 pub(super) struct Transcripts {
     files: BTreeMap<String, File>,
+    restored: bool,
     hydrate_pending: bool,
     pass: Option<Pass>,
     poll_at: Option<Instant>,
@@ -175,6 +178,7 @@ impl Transcripts {
                 .collect();
         }
         if let Some(path) = &row.transcript_path {
+            self.restored = true;
             self.hydrate_pending = true;
             let usage = &mut self.files.entry(path.clone()).or_default().usage;
             usage.model = row.observed_model.clone();
@@ -382,6 +386,7 @@ impl State {
         let (ended, dormant) = (s.ended(), s.lifecycle() == Lifecycle::Dormant);
         let t = &mut s.transcripts;
         t.pass = None;
+        t.restored = false;
         t.hydrate_pending = false;
         t.list_at = None;
         for file in t.files.values_mut() {
@@ -539,13 +544,13 @@ impl State {
                         self.push.pending |=
                             t.read_tap(&self.home, s.uuid, &mut s.row, &mut self.quotas);
                     }
-                    if let (Some(path), Some(kind)) =
-                        (&s.row.transcript_path, AgentKind::parse(&s.row.agent_kind))
+                    if let Some(path) = &s.row.transcript_path
+                        && let Some(kind) = AgentKind::parse(&s.row.agent_kind)
                     {
                         let scanned = t.advance(
                             &mut pass,
                             kind,
-                            path,
+                            &s.row,
                             scan_title.then_some(&mut s.title_scan),
                             now,
                             &mut round,
@@ -713,11 +718,12 @@ impl Transcripts {
         &mut self,
         pass: &mut Pass,
         kind: AgentKind,
-        main: &str,
+        row: &store::Session,
         mut title_scan: Option<&mut TitleScan>,
         now: Instant,
         round: &mut ReadRound,
     ) -> Scanned {
+        let main = row.transcript_path.as_deref().expect("bound transcript");
         if !pass.started {
             pass.started = true;
             pass.files.push_back(main.to_owned());
@@ -769,7 +775,7 @@ impl Transcripts {
             let Some(path) = pass.files.pop_front() else {
                 break;
             };
-            let budget = round.limit(&path);
+            let mut budget = round.limit(&path);
             if budget == 0 {
                 deferred.push_back(path);
                 continue;
@@ -791,19 +797,52 @@ impl Transcripts {
                 }
             }
             let primary = path == main;
+            // Open once for both title and usage. A daemon can report Exit
+            // before Hydrate, and the file can change between read rounds.
+            let mut input = match checked_transcript(Path::new(&path)) {
+                Ok(file) => file,
+                Err(error) => {
+                    if pass.mode == Mode::Hydrate && !crate::agents::lines::unavailable(&error) {
+                        pass.retry_read = true;
+                        pass.again.push_back(path);
+                    }
+                    continue;
+                }
+            };
+            if self.restored {
+                let checkpoint = file.checkpoint();
+                let changed = checkpoint
+                    .is_some_and(|saved| !input.metadata().is_ok_and(|meta| saved.matches(&meta)));
+                // Only an attached live session may rotate its transcript.
+                // An old binding without a cursor also needs positive proof.
+                if changed && (pass.mode != Mode::Poll || row.pid.is_none()) {
+                    continue;
+                }
+                if primary && (changed || checkpoint.is_none()) {
+                    let Some(id) = row.vendor_session_id.as_deref() else {
+                        continue;
+                    };
+                    let verified = matches_recovery(
+                        kind,
+                        Path::new(&path),
+                        (&input).take(budget),
+                        id,
+                        &row.cwd,
+                    );
+                    let charged = input.stream_position().unwrap_or(budget).min(budget);
+                    round.consume(&path, charged);
+                    budget -= charged;
+                    if !verified {
+                        continue;
+                    }
+                }
+            }
             let title_only = pass.mode == Mode::Title;
             let title_budget = if title_only { budget } else { budget / 2 };
             let title_batch = if primary && title_budget > 0 {
                 title_scan
                     .as_deref_mut()
-                    .map(|scan| {
-                        scan.read_bounded(
-                            kind,
-                            Path::new(&path),
-                            title_budget,
-                            Some(round.deadline),
-                        )
-                    })
+                    .map(|scan| scan.read_bounded(kind, &input, title_budget, Some(round.deadline)))
                     .unwrap_or_default()
             } else {
                 Default::default()
@@ -824,8 +863,8 @@ impl Transcripts {
                         file.reads += 1;
                     }
                     let mut reset = false;
-                    let batch = file.lines.read::<()>(
-                        Path::new(&path),
+                    let batch = file.lines.read_file::<()>(
+                        &input,
                         budget - title_batch.read,
                         MAX_TRANSCRIPT_LINE,
                         Some(round.deadline),
