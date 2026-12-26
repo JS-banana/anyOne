@@ -3,6 +3,7 @@
 mod tests;
 
 use super::{Message, Request, protocol};
+use crate::io::InputSource;
 use crate::io::kqueue::{Queue, event};
 use anyoned::bench_stats;
 use protocol::{MAX_DATA, Uuid};
@@ -52,12 +53,12 @@ struct SentInput {
     request_id: u32,
     remaining: usize,
     charged: bool,
-    user: bool,
+    source: InputSource,
 }
 
 struct InputChunk {
     bytes: Vec<u8>,
-    user: bool,
+    source: InputSource,
 }
 
 #[derive(Default)]
@@ -176,7 +177,7 @@ impl Socket {
         self.sending_kind == FrameKind::Close || !self.closes.is_empty()
     }
 
-    pub fn input(&mut self, uuid: Uuid, bytes: Vec<u8>, user: bool) {
+    pub fn input(&mut self, uuid: Uuid, bytes: Vec<u8>, source: InputSource) {
         if bytes.is_empty() {
             return;
         }
@@ -191,11 +192,11 @@ impl Socket {
         // Coalesce adjacent keystrokes if the socket is already backed up.
         if let Some(last) = chunks
             .back_mut()
-            .filter(|last| last.user == user && last.bytes.len() + bytes.len() <= MAX_DATA)
+            .filter(|last| last.source == source && last.bytes.len() + bytes.len() <= MAX_DATA)
         {
             last.bytes.extend(bytes);
         } else {
-            chunks.push_back(InputChunk { bytes, user });
+            chunks.push_back(InputChunk { bytes, source });
         }
     }
 
@@ -249,7 +250,7 @@ impl Socket {
             let flushed = frame.remaining.min(bytes);
             if frame.charged {
                 credited = credited.saturating_add(flushed);
-                user_written |= frame.user && flushed > 0;
+                user_written |= frame.source == InputSource::Keyboard && flushed > 0;
             }
             frame.remaining = frame.remaining.saturating_sub(flushed);
             bytes = bytes.saturating_sub(flushed);
@@ -276,7 +277,9 @@ impl Socket {
         if !input.charged && frames.is_empty() {
             self.outstanding.remove(&uuid);
         }
-        input.charged.then_some((uuid, input.remaining, input.user))
+        input
+            .charged
+            .then_some((uuid, input.remaining, input.source != InputSource::Passive))
     }
 
     pub fn send_round(&mut self, queue: &Queue, writable: bool) -> io::Result<()> {
@@ -375,7 +378,7 @@ impl Socket {
         let first = input.chunks.front().expect("scheduled writer has a chunk");
         let end = first.bytes.len().min(input.offset + MAX_DATA);
         let bytes = first.bytes[input.offset..end].to_vec();
-        let user = first.user;
+        let source = first.source;
         if end == first.bytes.len() {
             input.chunks.pop_front();
             input.offset = 0;
@@ -406,7 +409,7 @@ impl Socket {
                 request_id,
                 remaining,
                 charged: true,
-                user,
+                source,
             },
         );
         Ok(true)

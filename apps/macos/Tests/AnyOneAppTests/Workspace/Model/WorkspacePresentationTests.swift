@@ -316,6 +316,16 @@ struct WorkspacePresentationTests {
     #expect(!WorkspacePresentation.isLive(Session.make(lifecycle: AnyoneDormant.rawValue)))
   }
 
+  @Test func liveErrorsStillShowTransientDeliveryFailures() {
+    let agent = Session.make(lifecycle: AnyoneError.rawValue, coreID: 41, lastError: "请求失败")
+    let ended = Session.make(lifecycle: AnyoneExited.rawValue, lastError: "已退出")
+    for notice in [TerminalNotice.inputFull, .inputRejected, .pasteUnavailable] {
+      #expect(WorkspacePresentation.banner(for: agent, notice: notice)?.text == notice.rawValue)
+      #expect(WorkspacePresentation.banner(for: ended, notice: notice)?.text == "已退出")
+    }
+    #expect(WorkspacePresentation.banner(for: agent)?.text == "请求失败")
+  }
+
   @Test func bannersRetainExitDetailsAndReportUnavailableSessions() {
     let exited = Session.make(lifecycle: AnyoneExited.rawValue, exitCode: 7)
     let signalled = Session.make(lifecycle: AnyoneExited.rawValue, exitSignal: 15)

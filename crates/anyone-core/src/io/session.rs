@@ -576,6 +576,9 @@ impl Session {
         fresh.visible = self.visible;
         fresh.recovering = true;
         fresh.summary.has_user_input = self.summary.has_user_input;
+        if self.summary.input_rejected {
+            fresh.reject_input();
+        }
         fresh.attach_ticket = self.attach_ticket;
         fresh.first_user_write_ack = self.first_user_write_ack;
         fresh.user_input_offset = self.user_input_offset;

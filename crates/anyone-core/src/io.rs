@@ -51,6 +51,15 @@ const SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 // Like fire-and-forget ID 0, but reserved for Restore so its errors can be counted.
 const RESTORE_REQUEST: u32 = 2;
 
+// A rejected click needs feedback, but only typing or pasting starts
+// the user-input boundary for terminal notifications.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputSource {
+    Passive,
+    Keyboard,
+    Pointer,
+}
+
 use crate::ffi::AnyoneOptionAsAlt;
 
 struct PendingSpawn {
@@ -1397,7 +1406,12 @@ impl<'a> Driver<'a> {
             if let Some(catchup) = &mut s.catchup {
                 catchup.inputs.push(DeferredInput::Write(bytes, user));
             } else {
-                self.queue_input(id, bytes, user, false);
+                let source = if user {
+                    InputSource::Keyboard
+                } else {
+                    InputSource::Passive
+                };
+                self.queue_input(id, bytes, source, false);
             }
         }
     }
@@ -1441,9 +1455,14 @@ impl<'a> Driver<'a> {
                 }
                 s.encoded_write(self.shared, id, reserved, bytes)
             });
-            let _ = reply.send(result.map(|bytes| self.queue_input(id, bytes, true, false)));
+            let _ = reply.send(
+                result.map(|bytes| self.queue_input(id, bytes, InputSource::Keyboard, false)),
+            );
         } else if let Ok(s) = session {
-            let user = matches!(&input, Input::Key(_) | Input::Text(_));
+            let source = match &input {
+                Input::Focus(_) => InputSource::Passive,
+                _ => InputSource::Keyboard,
+            };
             let submitted = matches!(
                 &input, Input::Key(key)
                     if key.action != 0 && !key.composing && matches!(key.key_code, 36 | 76)
@@ -1476,8 +1495,8 @@ impl<'a> Driver<'a> {
             if let Ok(bytes) =
                 s.encoded_write(self.shared, id, reserved, bytes.ok_or(Error::System))
             {
-                self.queue_input(id, bytes, user, submitted);
-            } else if user {
+                self.queue_input(id, bytes, source, submitted);
+            } else if source == InputSource::Keyboard {
                 s.reject_input();
             }
         }
@@ -1490,6 +1509,12 @@ impl<'a> Driver<'a> {
         // Selection and local scrolling are still usable, but don't report
         // pointer events using partly restored modes.
         let writable = !s.write_closed && s.catchup.is_none();
+        let source = match &pointer {
+            Pointer::Mouse(mouse) if mouse.action == crate::ffi::ANYONE_MOUSE_MOTION => {
+                InputSource::Passive
+            }
+            _ => InputSource::Pointer,
+        };
         let (bytes, changed) = {
             let mut terminal = s.screen.lock().unwrap();
             match pointer {
@@ -1503,10 +1528,12 @@ impl<'a> Driver<'a> {
         }
         // EOF resets pending reservations. Local selection still works on
         // replay and retained screens after the child exits.
-        if !s.write_closed
-            && let Ok(bytes) = s.encoded_write(self.shared, id, reserved, Ok(bytes))
-        {
-            self.queue_input(id, bytes, false, false);
+        if !s.write_closed {
+            match s.encoded_write(self.shared, id, reserved, Ok(bytes)) {
+                Ok(bytes) => self.queue_input(id, bytes, source, false),
+                Err(_) if source == InputSource::Pointer => s.reject_input(),
+                Err(_) => {}
+            }
         }
     }
 
@@ -1692,10 +1719,11 @@ impl<'a> Driver<'a> {
         queue_control(&mut self.socket, request);
     }
 
-    fn queue_input(&mut self, id: u64, bytes: Vec<u8>, user: bool, enter: bool) {
+    fn queue_input(&mut self, id: u64, bytes: Vec<u8>, source: InputSource, enter: bool) {
         if bytes.is_empty() {
             return;
         }
+        let user = source == InputSource::Keyboard;
         // Keep this workspace-only hint off the 4Hz summary clock. An
         // input must never delay the next status, title or exit callback.
         if user
@@ -1733,7 +1761,7 @@ impl<'a> Driver<'a> {
             }
         }
         if let Some(socket) = &mut self.socket {
-            socket.input(uuid, bytes, user);
+            socket.input(uuid, bytes, source);
         }
     }
 }

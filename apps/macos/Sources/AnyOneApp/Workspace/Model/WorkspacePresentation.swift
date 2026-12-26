@@ -272,6 +272,11 @@ enum WorkspacePresentation {
         text: session.lastError ?? failure?.message ?? "守护进程重启过，这个会话需要恢复",
         canRecover: true, recoveryConfirmation: session.recoveryConfirmation)
     }
+    if let notice, isLive(session), !session.displaced,
+      notice == .inputFull || notice == .inputRejected || notice == .pasteUnavailable
+    {
+      return Banner(text: notice.rawValue)
+    }
     if let error = session.lastError, !error.isEmpty {
       return Banner(text: error, closeAction: action)
     }

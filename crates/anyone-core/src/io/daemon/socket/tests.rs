@@ -81,9 +81,9 @@ fn shutdown_finishes_a_partially_written_input_before_explicit_close() {
     let queue = Queue::new().unwrap();
     let (mut socket, mut peer) = pair(&queue);
     let uuid = uuid(b'1');
-    socket.input(uuid, b"in-flight".to_vec(), true);
+    socket.input(uuid, b"in-flight".to_vec(), InputSource::Keyboard);
     assert!(socket.stage().unwrap());
-    socket.input(uuid, b"unsent".to_vec(), true);
+    socket.input(uuid, b"unsent".to_vec(), InputSource::Keyboard);
     // Force a partial write without relying on platform socket buffer sizes.
     socket.stream.write_all(&socket.sending[..11]).unwrap();
     socket.sent = 11;
@@ -156,9 +156,9 @@ fn discarding_input_drops_a_staged_frame_without_a_written_prefix() {
     let (mut socket, mut peer) = pair(&queue);
     let old = uuid(b'1');
     let survivor = uuid(b'2');
-    socket.input(old, b"unsent".to_vec(), true);
+    socket.input(old, b"unsent".to_vec(), InputSource::Keyboard);
     assert!(socket.stage().unwrap());
-    socket.input(survivor, b"keep".to_vec(), true);
+    socket.input(survivor, b"keep".to_vec(), InputSource::Keyboard);
     socket.discard_input(old);
     socket.send_round(&queue, true).unwrap();
     assert_eq!(
@@ -176,11 +176,14 @@ fn only_written_user_bytes_mark_input() {
     let queue = Queue::new().unwrap();
     let (mut socket, mut peer) = pair(&queue);
     let uuid = uuid(b'1');
-    socket.input(uuid, b"reply".to_vec(), false);
-    socket.input(uuid, b"key".to_vec(), true);
+    socket.input(uuid, b"reply".to_vec(), InputSource::Passive);
+    socket.input(uuid, b"click".to_vec(), InputSource::Pointer);
+    socket.input(uuid, b"key".to_vec(), InputSource::Keyboard);
     socket.send_round(&queue, true).unwrap();
     assert!(matches!(recv_request(&mut peer), Request::Input { bytes, .. } if bytes == b"reply"));
+    assert!(matches!(recv_request(&mut peer), Request::Input { bytes, .. } if bytes == b"click"));
     assert!(matches!(recv_request(&mut peer), Request::Input { bytes, .. } if bytes == b"key"));
+    assert_eq!(socket.acknowledge_input(uuid, 5), (5, false));
     assert_eq!(socket.acknowledge_input(uuid, 5), (5, false));
     assert_eq!(socket.acknowledge_input(uuid, 1), (1, true));
     socket.discard_input(uuid);
