@@ -7,6 +7,83 @@ import Testing
 @testable import AnyOneApp
 
 extension WorkspaceIntegrationTests {
+  @Test @MainActor func heldPanelGesturesDoNotEscapeIntoTheLivePTY() async throws {
+    _ = NSApplication.shared
+    let window = VisibleWorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: 900, height: 600),
+      styleMask: .titled, backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: window) { main, workspace, project, preset, _ in
+      let outcome = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let first) = outcome else { throw WorkspaceTestError.unexpectedOutcome }
+      let terminal = try #require(main.terminal)
+      main.selectSession(first)
+      terminal.updateSurface(
+        .init(width: 900, height: 525, scale: 1), attached: true, showing: true)
+      let core = try await waitForBinding(first, view: terminal, workspace: workspace)
+      try await waitForTerminalModes(
+        try #require(workspace.terminalRuntime), readyText: [(core, project.name)])
+      try #require(window.makeFirstResponder(terminal))
+      let snapshot = try #require(workspace.snapshot)
+      let content = CompanionOverview(
+        activity: main.sidebarState.content.activity, snapshot: snapshot, display: .init(),
+        recap: false, now: Date())
+      let send = terminal.sendInput
+      var keys: [TerminalInputEvent] = []
+      terminal.sendInput = { event in
+        if case .key = event { keys.append(event) }
+        send(event)
+      }
+      defer { terminal.sendInput = send }
+      @MainActor func check(
+        _ panel: any WorkspacePanel, _ kind: WorkspacePanels.Kind, _ code: UInt16, _ text: String
+      ) throws {
+        keys.removeAll()
+        main.panels.present(panel, as: kind)
+        window.sendEvent(try key(code, text, windowNumber: window.windowNumber))
+        // Deliver the native dismissal between key-down and its repeat without
+        // ordering a popover onto the desktop.
+        panel.onDismiss()
+        try #require(main.panels.open[kind] == nil && window.firstResponder === terminal)
+        window.sendEvent(try key(code, text, repeatKey: true, windowNumber: window.windowNumber))
+        window.sendEvent(try key(code, text, type: .keyUp, windowNumber: window.windowNumber))
+        #expect(keys.isEmpty, "Panel \(kind) leaked code \(code)")
+      }
+      try check(
+        WorkspaceQuotaPopover(.init(session: nil, quotas: [], now: Date())), .quota, 53, "\u{1b}")
+      try check(CompanionPopover(.init(content: content)), .companion, 53, "\u{1b}")
+      try check(WorkspaceShortcutPopover(), .shortcuts, 53, "\u{1b}")
+      try check(WorkspaceHistoryPopover(), .history, 53, "\u{1b}")
+      try check(WorkspaceHistoryPopover(), .history, 36, "\r")
+      try check(WorkspaceHistoryPopover(), .history, 76, "\r")
+      for (code, text) in [(UInt16(125), "\u{F701}"), (126, "\u{F700}")] {
+        try check(WorkspaceHistoryPopover(), .history, code, text)
+        try check(WorkspaceChangesPopover(project: project, owner: window), .changes, code, text)
+        try check(
+          WorkspaceActivityPopover(content: main.sidebarState.content, owner: window), .activity,
+          code, text)
+      }
+      terminal.insertText("after-panels", replacementRange: .init(location: NSNotFound, length: 0))
+      try await poll { !terminal.hasPendingInput }
+      let raw = await onUtility {
+        let log = URL(filePath: project.root).appending(path: "input-log")
+        var bytes = ""
+        _ = pollOnWorker {
+          bytes = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+          return bytes.contains("after-panels")
+        }
+        return bytes
+      }
+      let plain = raw.replacingOccurrences(of: "\u{1b}[I", with: "")
+        .replacingOccurrences(of: "\u{1b}[O", with: "")
+      #expect(plain == "after-panels")
+      keys.removeAll()
+      window.sendEvent(try key(53, "\u{1b}", windowNumber: window.windowNumber))
+      window.sendEvent(try key(53, "\u{1b}", type: .keyUp, windowNumber: window.windowNumber))
+      #expect(keys.count == 2)
+    }
+  }
+
   @Test @MainActor func pasteConfirmationCannotCrossBindingsOrRepeatCancelledText() async throws {
     _ = NSApplication.shared
     let native = VisibleWorkspaceWindow(

@@ -7,6 +7,46 @@ import Testing
 
 @MainActor
 struct WorkspaceSubcallWindowTests {
+  @Test func escapeThatClosesAPopoverCannotAlsoDismissTheFocusedDrawer() throws {
+    _ = NSApplication.shared
+    let (snapshot, call) = fixture(activeCore: 1)
+    let window = VisibleWorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: 1080, height: 620),
+      styleMask: .titled, backing: .buffered, defer: false)
+    let main = MainWindow(
+      size: window.frame.size, terminal: TerminalView(argv: []), nativeWindow: window)
+    defer { main.window.close() }
+    main.showSnapshot(snapshot, selected: call.session, collapsed: [], now: Date(), preview: nil)
+    let overview = CompanionOverview(
+      activity: main.sidebarState.content.activity, snapshot: snapshot, display: .init(),
+      recap: false, now: Date())
+    let overlays: [(WorkspacePanels.Kind, any WorkspacePanel)] = [
+      (.quota, WorkspaceQuotaPopover(.init(session: nil, quotas: [], now: Date()))),
+      (.companion, CompanionPopover(.init(content: overview))),
+      (.shortcuts, WorkspaceShortcutPopover()),
+      (.history, WorkspaceHistoryPopover()),
+    ]
+    let press = try key(53, "\u{1b}", windowNumber: window.windowNumber)
+    let held = try key(53, "\u{1b}", repeatKey: true, windowNumber: window.windowNumber)
+    let release = try key(53, "\u{1b}", type: .keyUp, windowNumber: window.windowNumber)
+    for (kind, overlay) in overlays {
+      main.openSubcall(call)
+      window.contentView?.layoutSubtreeIfNeeded()
+      let drawer = try #require(main.subcallDrawer)
+      try #require(main.subcallDrawerHasFocus)
+      main.panels.present(overlay, as: kind)
+      window.sendEvent(press)
+      overlay.onDismiss()
+      try #require(main.subcallDrawer === drawer)
+      window.sendEvent(held)
+      window.sendEvent(release)
+      #expect(main.subcallDrawer === drawer, "Held Escape reached the drawer under \(kind)")
+      window.sendEvent(press)
+      window.sendEvent(release)
+      #expect(main.subcallDrawer == nil)
+    }
+  }
+
   @Test func activityWarningOpensAcrossProjectsWithoutChangingTheInputTarget() throws {
     _ = NSApplication.shared
     let log = WorkspaceSnapshot.Session.make(projectID: 1, agentKind: "shell", coreID: 11)

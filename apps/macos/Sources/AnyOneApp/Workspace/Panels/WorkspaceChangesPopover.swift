@@ -123,8 +123,10 @@ final class WorkspaceChangesState {
       event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
     else { return false }
     switch event.keyCode {
-    case 125: move(1)
-    case 126: move(-1)
+    case 125, 126:
+      let step = event.keyCode == 125 ? 1 : -1
+      owner?.holdPopoverKey(event.keyCode) { [weak self] in self?.move(step) }
+      move(step)
     case 36, 76:
       owner?.holdPopoverKey(event.keyCode)
       if !event.isARepeat, let file = list?.files.first(where: { $0.id == selected }) { open(file) }

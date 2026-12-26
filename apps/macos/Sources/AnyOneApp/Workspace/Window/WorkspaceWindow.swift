@@ -87,7 +87,12 @@ class WorkspaceWindow: NSWindow {
     case .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel: dismissGuide?()
     default: break
     }
-    if event.type == .keyDown, attachedSheet == nil, handlePopoverKey?(event) == true { return }
+    if event.type == .keyDown, attachedSheet == nil, handlePopoverKey?(event) == true {
+      // A handled press belongs to this panel through release. Preserve its
+      // arrow-repeat handler, if any, instead of asking the next panel.
+      if popoverKeys[event.keyCode] == nil { holdPopoverKey(event.keyCode) }
+      return
+    }
     if event.type == .keyDown, event.keyCode == 53, attachedSheet == nil,
       event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty,
       handleLogEscape?() == true

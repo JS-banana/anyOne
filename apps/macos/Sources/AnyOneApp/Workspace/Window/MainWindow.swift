@@ -312,10 +312,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
       return self.dismissFocusedSubcallDrawer()
     }
     window.handlePopoverKey = { [weak self] event in
-      if let panel = self?.activityPopover {
-        guard self?.isComposing == false else { return false }
-        return panel.handle(event)
-      }
+      guard self?.isComposing == false else { return false }
+      if let panel = self?.activityPopover { return panel.handle(event) }
       if let panel = self?.launchPopover { return panel.handle(event) }
       if self?.companionPopover != nil, event.keyCode == 53,
         event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty

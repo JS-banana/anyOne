@@ -18,6 +18,8 @@ final class WorkspaceHistoryState {
   private(set) var loading = true
   private(set) var loadError: String?
   private(set) var reopenError: String?
+  @ObservationIgnored weak var owner: WorkspaceWindow?
+  @ObservationIgnored private var selectFirstResult = true
   @ObservationIgnored var onQuery: (String, @escaping WorkspaceRuntime.Completion) -> Void = {
     _, _ in
   }
@@ -49,7 +51,11 @@ final class WorkspaceHistoryState {
 
   func search(_ filter: String, debounce: Bool = false) {
     searchTask?.cancel()
-    if self.filter != filter { rows = [] }
+    if self.filter != filter {
+      rows = []
+      selected = nil
+      selectFirstResult = true
+    }
     self.filter = filter
     loading = true
     loadError = nil
@@ -83,7 +89,13 @@ final class WorkspaceHistoryState {
   func receive(_ rows: [WorkspaceHistoryRow]) {
     self.rows = rows
     loading = false
-    if !rows.contains(where: { $0.id == selected }) { selected = rows.first?.id }
+    if selectFirstResult {
+      selected = rows.first?.id
+      selectFirstResult = rows.isEmpty
+    } else if !rows.contains(where: { $0.id == selected }) {
+      // Refreshing the same search must not redirect a pending Return.
+      selected = nil
+    }
     onResize()
   }
 
@@ -103,17 +115,24 @@ final class WorkspaceHistoryState {
       event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
     else { return false }
     switch event.keyCode {
-    case 125: move(1)
-    case 126: move(-1)
-    case 36, 76: if let selected { open(selected) }
-    case 53: onClose()
+    case 125, 126:
+      let step = event.keyCode == 125 ? 1 : -1
+      owner?.holdPopoverKey(event.keyCode) { [weak self] in self?.move(step) }
+      move(step)
+    case 36, 76:
+      owner?.holdPopoverKey(event.keyCode)
+      if !event.isARepeat, let selected { open(selected) }
+    case 53:
+      owner?.holdPopoverKey(event.keyCode)
+      onClose()
     default: return false
     }
     return true
   }
 
   private func move(_ step: Int) {
-    guard let index = rows.firstIndex(where: { $0.id == selected }) else { return }
+    guard !rows.isEmpty else { return }
+    let index = rows.firstIndex(where: { $0.id == selected }) ?? (step > 0 ? -1 : rows.count)
     selected = rows[min(max(index + step, 0), rows.count - 1)].id
   }
 }
@@ -327,6 +346,7 @@ final class WorkspaceHistoryPopover: NSObject, NSPopoverDelegate, WorkspacePanel
   var isKeyWindow: Bool { content.window?.isKeyWindow == true }
 
   func show(from anchor: NSView) {
+    state.owner = anchor.window as? WorkspaceWindow
     popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
   }
 

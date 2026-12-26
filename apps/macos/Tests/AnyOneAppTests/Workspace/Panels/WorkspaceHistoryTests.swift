@@ -6,6 +6,97 @@ import Testing
 
 @MainActor
 struct WorkspaceHistoryTests {
+  @Test func keysHandledInTheHistoryWindowStayThereThroughRelease() throws {
+    _ = NSApplication.shared
+    let owner = WorkspaceWindow(
+      contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+    owner.isReleasedWhenClosed = false
+    defer { owner.close() }
+    let history = WorkspaceHistoryPopover()
+    history.state.owner = owner
+    var forwarded = 0
+    owner.handlePopoverKey = { _ in
+      forwarded += 1
+      return true
+    }
+    for code: UInt16 in [36, 76, 53] {
+      // The search field and its hosting view can receive the press directly,
+      // bypassing the workspace window until the popover closes.
+      #expect(try history.handle(key(code)))
+      owner.sendEvent(try key(code, "", repeatKey: true, windowNumber: owner.windowNumber))
+      owner.sendEvent(try key(code, "", type: .keyUp, windowNumber: owner.windowNumber))
+    }
+    #expect(forwarded == 0)
+    owner.sendEvent(try key(53, "\u{1b}", windowNumber: owner.windowNumber))
+    #expect(forwarded == 1)
+  }
+
+  @Test(arguments: [false, true])
+  func heldArrowCannotMoveAReplacementPopup(history: Bool) throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 900, height: 600))
+    let window = main.window
+    defer { window.close() }
+    let first = row(1, title: "一")
+    let second = row(1, title: "二")
+    let third = row(1, title: "三")
+    let original: any WorkspacePanel
+    if history {
+      let panel = WorkspaceHistoryPopover()
+      panel.state.owner = window
+      panel.state.receive([first, second, third])
+      original = panel
+    } else {
+      original = WorkspaceChangesPopover(
+        project: .init(id: 1, name: "Demo", root: "/tmp"), owner: window)
+    }
+    main.panels.present(original, as: history ? .history : .changes)
+    let press = try key(125, "\u{F701}", windowNumber: window.windowNumber)
+    let held = try key(125, "\u{F701}", repeatKey: true, windowNumber: window.windowNumber)
+    let release = try key(125, "\u{F701}", type: .keyUp, windowNumber: window.windowNumber)
+    window.sendEvent(press)
+    original.onDismiss()
+    let replacement = WorkspaceHistoryPopover()
+    replacement.state.owner = window
+    replacement.state.receive([first, second, third])
+    main.panels.present(replacement, as: .history)
+    window.sendEvent(held)
+    window.sendEvent(release)
+    #expect(replacement.state.selected == first.id)
+    window.sendEvent(press)
+    #expect(replacement.state.selected == second.id)
+    window.sendEvent(held)
+    window.sendEvent(release)
+    #expect(replacement.state.selected == third.id)
+  }
+
+  @Test func historyRefreshCannotRedirectReturnToAnotherConversation() throws {
+    _ = NSApplication.shared
+    let state = WorkspaceHistoryState()
+    let first = row(1, title: "先前选中")
+    let next = row(1, title: "另一会话")
+    var opened: [UUID] = []
+    state.onOpen = { opened.append($0) }
+    state.receive([first, next])
+    try #require(state.selected == first.id)
+    state.receive([next])
+    #expect(state.selected == nil)
+    #expect(try state.handle(key(36)))
+    #expect(opened.isEmpty)
+    state.receive([])
+    state.receive([next])
+    #expect(state.selected == nil)
+    #expect(try state.handle(key(125)))
+    #expect(state.selected == next.id)
+    #expect(try state.handle(key(76, repeatKey: true)))
+    #expect(opened.isEmpty)
+    #expect(try state.handle(key(76)))
+    #expect(opened == [next.id])
+    state.search("先前")
+    state.receive([first])
+    #expect(state.selected == first.id)
+  }
+
   @Test func presentsGroupedHistoryAndHandlesKeysAndReopenFailure() throws {
     _ = NSApplication.shared
     let state = WorkspaceHistoryState()
