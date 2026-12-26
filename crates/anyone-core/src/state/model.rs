@@ -323,7 +323,10 @@ impl State {
             {
                 self.tick_auth();
             }
+            // A delayed restart can cancel a later dormant focus. Give
+            // ordered commands their turn before reusing the launch slot.
             if !self.listing()
+                && deferred.is_empty()
                 && self
                     .recovery_deadline()
                     .is_some_and(|due| Instant::now() >= due)
@@ -394,7 +397,7 @@ impl State {
                 .chain((!self.listing()).then(|| self.auth_deadline()).flatten())
                 .chain((!self.listing()).then(|| self.vendor_deadline()).flatten())
                 .chain(
-                    (!self.listing())
+                    (!self.listing() && deferred.is_empty())
                         .then(|| self.recovery_deadline())
                         .flatten(),
                 )

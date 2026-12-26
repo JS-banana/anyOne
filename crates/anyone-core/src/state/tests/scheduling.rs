@@ -113,6 +113,63 @@ fn pending_spawn_allows_another_terminal_to_progress_but_serializes_its_own_clos
 }
 
 #[test]
+fn a_restart_waiting_for_spawn_precedes_a_later_dormant_focus() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let dormant = insert_missing(&f.home, &f.project, "Dormant");
+    let listener = bind(&f.home);
+    let mut client = Client::open_inner(&f.home, None, Some("/usr/bin/true".into()));
+    let mut peer = accepted_pid(listener, protocol::VERSION, 1, 1);
+    empty_list(&mut peer);
+    let (before, ..) = client.snapshot(|s| s.daemon_outdated && s.daemon_alive_sessions_valid);
+    let (launch, uuid) = client
+        .workspace
+        .create_session(before.projects[0].id, f.project.clone(), 1)
+        .unwrap();
+    let Some(Request::Spawn { request_id, .. }) = request(&mut peer) else {
+        panic!("expected initial launch")
+    };
+    let update = client
+        .workspace
+        .restart_daemon(before.daemon_generation, 0)
+        .unwrap();
+    let focus = client.workspace.focus(dormant).unwrap();
+    client.snapshot(|s| s.focused == Some(dormant));
+    reply(
+        &mut peer,
+        Wire::Spawned {
+            request_id,
+            uuid,
+            pid: std::process::id() as i32,
+        },
+    );
+    assert_eq!(client.result(launch).unwrap(), Outcome::Session(uuid));
+    loop {
+        match request(&mut peer).unwrap() {
+            Request::Restore { .. } => (),
+            Request::List { request_id } => {
+                reply(
+                    &mut peer,
+                    Wire::Sessions {
+                        request_id,
+                        sessions: vec![reconciliation::mock_live(uuid, 0)],
+                    },
+                );
+                break;
+            }
+            _ => panic!("later recovery overtook restart"),
+        }
+    }
+    assert!(matches!(
+        client.result(update),
+        Err(Error::Runtime(RuntimeError::DaemonChanged))
+    ));
+    assert_eq!(client.result(focus).unwrap(), Outcome::Done);
+    assert_eq!(row(&f.home, dormant).state, "Dormant");
+}
+
+#[test]
 fn commands_wait_for_the_list_barrier_and_replay_in_order() {
     let home = temp();
     let f = Fixture::new(home.path());
