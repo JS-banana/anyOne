@@ -32,6 +32,13 @@ const ROUND_TIME: Duration = Duration::from_millis(12);
 const FILE_BYTES: u64 = 512 * 1024;
 const ROUND_BYTES: u64 = 2 * 1024 * 1024;
 
+pub(super) fn observed_model(row: &store::Session) -> Option<&str> {
+    row.tap_model
+        .as_deref()
+        .filter(|_| row.observed_model.is_none() || row.tap_model_at_ms >= row.observed_model_at_ms)
+        .or(row.observed_model.as_deref())
+}
+
 #[derive(Default)]
 struct File {
     lines: Lines,
@@ -206,6 +213,17 @@ impl Transcripts {
             .map_or(0.0, |file| file.usage.rate())
     }
 
+    // The status line can switch models before a backlogged transcript
+    // catches up. Discard incompatible timings even if the model switches back.
+    fn reconcile_speed(&mut self, row: &store::Session) {
+        if let Some(path) = &row.transcript_path
+            && let Some(file) = self.files.get_mut(path)
+            && file.usage.model.as_deref() != observed_model(row)
+        {
+            file.usage.reset_speed();
+        }
+    }
+
     fn hydrate_due(&self, hydrated: bool) -> bool {
         self.hydrate_pending
             && hydrated
@@ -295,6 +313,9 @@ impl Transcripts {
             return false;
         }
         let (windows, changed) = self.tap.observe(home, uuid, row);
+        if changed {
+            self.reconcile_speed(row);
+        }
         self.tap_dirty |= changed;
         self.metadata_dirty |= changed;
         let directory = row.vendor_data_dir.as_deref();
@@ -598,6 +619,7 @@ impl State {
                                 self.push.pending = true;
                             }
                         }
+                        t.reconcile_speed(&s.row);
                         self.push.pending |= scanned.changed;
                     }
                     if pass.entries.is_some() || !pass.files.is_empty() {

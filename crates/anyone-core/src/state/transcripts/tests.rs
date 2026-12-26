@@ -519,6 +519,99 @@ fn disabled_agy_window_stays_hidden_across_restart_and_late_reports() {
     assert_eq!(visible(&mut state), [("5h", 25.0), ("3p-7d", 0.0)]);
 }
 
+fn timed_response(path: &Path, id: &str, model: &str, start: u8, end: u8, output: u64) {
+    append(
+        path,
+        format!(
+            r#"{{"type":"api-request","id":"{id}","timestamp":"1970-01-01T00:00:{start:02}Z"}}
+{{"type":"assistant","requestRef":"{id}","timestamp":"1970-01-01T00:00:{end:02}Z","message":{{"id":"{id}","model":"{model}","usage":{{"output_tokens":{output}}}}}}}
+"#
+        ),
+    );
+}
+
+#[test]
+fn newer_tap_invalidates_speed_even_if_older_transcript_bytes_arrive_later() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    let id = state.sessions[0].row.id.clone();
+    let path = fixture.path("primary.jsonl");
+    let captured = Arc::new(Mutex::new(None));
+    let output = captured.clone();
+    state.events = Arc::new(move |event| {
+        if let Event::Snapshot(snapshot) = event {
+            *output.lock().unwrap() = snapshot.sessions.first().cloned();
+        }
+    });
+    let check = |state: &mut State, model: &str, speed: f64, total: u64| {
+        state.push_snapshot();
+        let row = captured.lock().unwrap().take().unwrap();
+        assert_eq!(row.observed_model.as_deref(), Some(model));
+        assert_eq!(row.tokens_output, total);
+        assert_eq!(row.output_tokens_per_second, speed);
+    };
+    let tap = |state: &mut State, model: &str, at: u64| {
+        write_tap(
+            &fixture.home,
+            &id,
+            &format!(r#"{{"v":1,"kind":"claude","at_ms":{at},"model":{{"id":"{model}"}}}}"#),
+            at,
+        );
+        state.read_session_tap(0);
+    };
+    timed_response(&path, "first", "a", 1, 5, 400);
+    let start = bind(&mut state, &path);
+    state.tick_transcripts(start);
+    check(&mut state, "a", 100.0, 400);
+    tap(&mut state, "b", 4000);
+    check(&mut state, "a", 100.0, 400);
+    tap(&mut state, "b", 7000);
+    check(&mut state, "b", 0.0, 400);
+    timed_response(&path, "late", "a", 4, 6, 300);
+    state.tick_transcripts(start + POLL);
+    check(&mut state, "b", 0.0, 700);
+    tap(&mut state, "a", 8000);
+    check(&mut state, "a", 0.0, 700);
+    timed_response(&path, "fresh", "a", 8, 10, 600);
+    state.tick_transcripts(start + POLL * 2);
+    check(&mut state, "a", 300.0, 1300);
+    tap(&mut state, "b", 10_000);
+    check(&mut state, "b", 0.0, 1300);
+    timed_response(&path, "changed", "b", 11, 16, 500);
+    state.tick_transcripts(start + POLL * 3);
+    check(&mut state, "b", 100.0, 1800);
+}
+
+#[test]
+fn switching_transcripts_of_the_same_model_keeps_totals_but_never_revives_old_speed() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create(Lifecycle::Running, 1);
+    let first = fixture.path("first.jsonl");
+    let next = fixture.path("second.jsonl");
+    timed_response(&first, "old", "opus", 1, 5, 400);
+    timed_response(&next, "new", "opus", 6, 8, 600);
+    for (path, speed, total) in [
+        (&first, 100.0, 400),
+        (&next, 300.0, 1000),
+        (&first, 0.0, 1000),
+    ] {
+        let now = bind(&mut state, path);
+        assert_eq!(state.sessions[0].transcripts.rate(path.to_str()), 0.0);
+        state.tick_transcripts(now);
+        assert_eq!(state.sessions[0].transcripts.rate(path.to_str()), speed);
+        assert_eq!(state.sessions[0].token_totals().output, total);
+    }
+    let now = Instant::now();
+    timed_response(&first, "resumed", "opus", 9, 11, 800);
+    state.tick_transcripts(now + POLL);
+    assert_eq!(state.sessions[0].transcripts.rate(first.to_str()), 400.0);
+    fs::rename(&first, fixture.path("retired.jsonl")).unwrap();
+    timed_response(&first, "rotation", "opus", 12, 14, 199);
+    state.tick_transcripts(now + POLL * 2);
+    assert_eq!(state.sessions[0].transcripts.rate(first.to_str()), 0.0);
+    assert_eq!(state.sessions[0].token_totals().output, 799);
+}
+
 #[test]
 fn snapshot_model_uses_newest_observation_and_tap_model_change_clears_effort() {
     let fixture = Fixture::new();

@@ -34,6 +34,10 @@ pub(super) enum Record {
         count: Option<(Tokens, Tokens)>,
         quotas: Windows,
     },
+    PiModel {
+        model: String,
+        at: Option<i64>,
+    },
     PiResponse {
         id: Option<String>,
         model: Option<String>,
@@ -323,7 +327,9 @@ struct PiLine {
     #[serde(rename = "type")]
     kind: String,
     timestamp: Option<String>,
-    message: PiMessage,
+    #[serde(rename = "modelId")]
+    model: Option<String>,
+    message: Option<PiMessage>,
 }
 
 #[derive(Deserialize)]
@@ -349,15 +355,21 @@ struct PiUsage {
 }
 
 fn pi(line: &[u8]) -> Option<Record> {
-    if !contains(line, b"\"assistant\"") {
+    if !(contains(line, b"\"assistant\"") || contains(line, b"\"model_change\"")) {
         return None;
     }
     let row: PiLine = serde_json::from_slice(line).ok()?;
-    let msg = row.message;
+    let at = timestamp(row.timestamp.as_deref());
+    if row.kind == "model_change" {
+        return Some(Record::PiModel {
+            model: identifier(row.model)?,
+            at,
+        });
+    }
+    let msg = row.message?;
     if row.kind != "message" || msg.role != "assistant" {
         return None;
     }
-    let at = timestamp(row.timestamp.as_deref());
     Some(Record::PiResponse {
         id: identifier(msg.response_id),
         model: identifier(msg.model),

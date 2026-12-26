@@ -165,6 +165,7 @@ struct Codex {
     start: Option<i64>,
     usage_record_seen: bool,
     timing_gap: bool,
+    stale_context: bool,
 }
 
 impl Codex {
@@ -172,7 +173,7 @@ impl Codex {
         self.first_output_seen = false;
         self.latest_input = None;
         let start = self.start.take();
-        if std::mem::take(&mut self.timing_gap) {
+        if std::mem::take(&mut self.timing_gap) || self.stale_context {
             return None;
         }
         end.zip(start)
@@ -209,8 +210,14 @@ impl Usage {
     }
 
     pub(crate) fn forget_timing(&mut self) {
-        self.speed = Speed::default();
         self.claude.anchors.clear();
+        self.reset_speed();
+    }
+
+    pub(crate) fn reset_speed(&mut self) {
+        // Claude identifies the model on the response, after its request
+        // anchor. Keep those links but prevent late blocks from reviving a sample.
+        self.speed = Speed::default();
         for response in &mut self.claude.responses {
             response.timing = None;
         }
@@ -222,19 +229,26 @@ impl Usage {
         self.speed.rate()
     }
 
-    fn model(&mut self, model: Option<String>, at_ms: Option<i64>) {
-        let Some(model) = model else { return };
+    // Late observations still contribute usage. They cannot contribute a
+    // duration to the newer model shown in the workspace.
+    fn model(&mut self, model: Option<String>, at_ms: Option<i64>) -> bool {
+        let Some(model) = model else { return true };
         if at_ms
             .zip(self.model_at_ms)
             .is_some_and(|(at, previous)| at < previous)
         {
-            return;
+            return self.model.as_deref() == Some(&model);
+        }
+        let changed = self.model.as_deref() != Some(&model);
+        if changed {
+            self.reset_speed();
         }
         // Untimed records can still change the transcript model in file order.
-        if at_ms.is_some() || self.model.as_deref() != Some(&model) {
+        if at_ms.is_some() || changed {
             self.model = Some(model);
             self.model_at_ms = at_ms;
         }
+        true
     }
 
     pub(crate) fn skipped_line(&mut self, kind: AgentKind) {
@@ -266,32 +280,38 @@ impl Usage {
                 model,
                 usage,
             } => {
-                if primary {
-                    self.model(model, at);
-                }
+                // Further blocks may extend the same response's duration, but
+                // they cannot switch us back to a previous response's model.
+                let known = id
+                    .as_ref()
+                    .and_then(|id| self.claude.responses.iter().position(|r| &r.id == id));
+                let current = primary
+                    && (known.is_none() || model.is_none() || self.model == model)
+                    && self.model(model, at);
                 if let Some((id, usage)) = id.zip(usage) {
-                    let timing =
-                        if let Some(response) = self.claude.responses.iter().find(|r| r.id == id) {
-                            response.timing
-                        } else {
-                            self.tokens = self.tokens.plus(usage);
-                            if self.claude.responses.len() == RECENT_RESPONSES {
-                                self.claude.responses.pop_front();
-                            }
-                            let timing = if primary {
-                                self.context = usage.context();
-                                self.claude
-                                    .start(request.as_deref(), parent.as_deref())
-                                    .map(|start| (self.speed.next(), usage.output, start))
-                            } else {
-                                None
-                            };
+                    let timing = if let Some(index) = known {
+                        self.claude.responses[index].timing
+                    } else {
+                        self.tokens = self.tokens.plus(usage);
+                        if self.claude.responses.len() == RECENT_RESPONSES {
+                            self.claude.responses.pop_front();
+                        }
+                        if primary {
+                            self.context = usage.context();
+                        }
+                        let timing = if current {
                             self.claude
-                                .responses
-                                .push_back(ClaudeResponse { id, timing });
-                            timing
+                                .start(request.as_deref(), parent.as_deref())
+                                .map(|start| (self.speed.next(), usage.output, start))
+                        } else {
+                            None
                         };
-                    if let Some((sequence, output, start)) = timing {
+                        self.claude
+                            .responses
+                            .push_back(ClaudeResponse { id, timing });
+                        timing
+                    };
+                    if current && let Some((sequence, output, start)) = timing {
                         self.speed.record(
                             sequence,
                             output,
@@ -304,8 +324,24 @@ impl Usage {
                 }
             }
             Record::CodexInput { at, model } => {
-                self.model(model, at);
-                self.codex.latest_input = at.or(self.codex.latest_input);
+                // An initial untimed turn_context can follow a timestamped
+                // task_started. Only retain that anchor before the first output.
+                let first_start = if self.model.is_none() && !self.codex.first_output_seen {
+                    self.codex.latest_input
+                } else {
+                    None
+                };
+                // A single turn_context covers all its tool rounds.
+                if model.is_some() {
+                    let stale = !self.model(model, at);
+                    if stale != self.codex.stale_context {
+                        self.codex = Codex {
+                            stale_context: stale,
+                            ..Codex::default()
+                        };
+                    }
+                }
+                self.codex.latest_input = at.or(self.codex.latest_input).or(first_start);
             }
             Record::CodexOutput => {
                 if !self.codex.first_output_seen {
@@ -342,6 +378,9 @@ impl Usage {
                 }
                 self.codex.latest_input = at.or(self.codex.latest_input);
             }
+            Record::PiModel { model, at } => {
+                self.model(Some(model), at);
+            }
             Record::PiResponse {
                 id,
                 model,
@@ -350,20 +389,24 @@ impl Usage {
                 duration,
                 cost_usd,
             } => {
-                self.model(model, at);
-                if let Some(usage) = usage {
-                    if let Some(id) = id {
-                        if self.pi_ids.contains(&id) {
-                            return;
-                        }
+                if let Some(id) = id {
+                    if self.pi_ids.contains(&id) {
+                        return;
+                    }
+                    if usage.is_some() {
                         if self.pi_ids.len() == RECENT_RESPONSES {
                             self.pi_ids.pop_front();
                         }
                         self.pi_ids.push_back(id);
                     }
+                }
+                let current = self.model(model, at);
+                if let Some(usage) = usage {
                     self.tokens = self.tokens.plus(usage);
                     self.context = usage.context();
-                    self.speed.add(usage.output, duration);
+                    if current {
+                        self.speed.add(usage.output, duration);
+                    }
                     if let Some(cost) = cost_usd {
                         let total = self.cost_usd.unwrap_or(0.0) + cost;
                         if total.is_finite() {
@@ -385,10 +428,10 @@ impl Usage {
                     self.speed.add(output, end.checked_sub(start));
                 }
                 if let Some((model, usage, has_tools)) = response {
-                    self.model(model, at);
+                    let current = self.model(model, at);
                     self.tokens = self.tokens.plus(usage);
                     self.context = usage.context();
-                    if has_tools && usage.output >= MIN_OUTPUT {
+                    if current && has_tools && usage.output >= MIN_OUTPUT {
                         self.agy.pending = at.map(|start| (usage.output, start));
                     }
                 }

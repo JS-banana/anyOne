@@ -247,14 +247,7 @@ impl State {
                     observed_model: if let Some(f) = shell {
                         f.actor.model.clone()
                     } else {
-                        row.tap_model
-                            .as_ref()
-                            .filter(|_| {
-                                row.observed_model.is_none()
-                                    || row.tap_model_at_ms >= row.observed_model_at_ms
-                            })
-                            .or(row.observed_model.as_ref())
-                            .cloned()
+                        transcripts::observed_model(row).map(str::to_owned)
                     },
                     tokens_input: tokens.input,
                     tokens_cache_read: tokens.cache_read,
