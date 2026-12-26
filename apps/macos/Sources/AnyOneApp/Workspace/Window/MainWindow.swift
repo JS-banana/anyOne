@@ -66,6 +66,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     image: NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: "历史会话")!,
     target: nil, action: nil)
   private var expandedGitProjects: Set<Int64> = []
+  private var gitSelection: UUID?
   typealias SubmitSubcallCommand = (WorkspaceRuntime.Command, WorkspaceRuntime.Completion?) -> Void
   private let submitSubcallCommand: SubmitSubcallCommand?
   private var logCommandSender: SubmitSubcallCommand? {
@@ -476,8 +477,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
       item.target = self
       item.representedObject = (directory, action)
       if action == .launch || action == .changes { item.isEnabled = canOpenDirectoryPanel }
+      let git = selectedGitProject?.git
+      let tree = git?.matches(directory) == true ? git?.worktree : nil
       item.toolTip = WorkspaceDirectory.display(
-        action == .changes ? directory.root : directory.path)
+        action == .changes ? tree ?? directory.path : directory.path)
     }
     let path = WorkspaceDirectory.display(directory.path)
     let shortPath = path.count > 52 ? "…" + path.suffix(51) : path
@@ -488,7 +491,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     add("在此目录新建会话…", "plus", .launch)
     if selectedGitProject != nil {
       menu.addItem(.separator())
-      add("查看项目根目录改动", "square.stack.3d.up", .changes)
+      add("查看工作树改动", "square.stack.3d.up", .changes)
     }
     return menu
   }
@@ -1130,7 +1133,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
       if selection == id { updateTitle() }
     }
     if selection != id || activityDetail != nil {
-      if selection != id { companion.dismissNotice() }
+      if selection != id {
+        panels.close(.changes)
+        companion.dismissNotice()
+      }
       activityDetail = nil
       closeSubcallDrawer(restoreFocus: false)
     }
@@ -1291,8 +1297,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     if let workspace {
       let expanded = updated.groups.filter { !$0.collapsed }.map(\.id)
-      let added = expanded.filter { !expandedGitProjects.contains($0) }
+      var added = expanded.filter { !expandedGitProjects.contains($0) }
       expandedGitProjects = Set(expanded)
+      if gitSelection != selection {
+        gitSelection = selection
+        if let id = selectedSession?.projectID, !added.contains(id) { added.insert(id, at: 0) }
+      }
       if !added.isEmpty { workspace.submit(.refreshGit(added)) }
     }
   }
@@ -1597,13 +1607,14 @@ extension MainWindow {
   }
 
   func refreshVisibleGitProjects() {
-    guard let workspace, window.isVisible, !window.isMiniaturized, !sidebar.isCollapsed else {
+    guard let workspace, window.isVisible, !window.isMiniaturized else {
       return
     }
-    let visible = sidebarState.content.groups.filter {
+    var visible = sidebarState.content.groups.filter {
       !$0.collapsed && visibleProjectAnchor($0.id) != nil
     }
     .map(\.id)
+    if let id = selectedSession?.projectID, !visible.contains(id) { visible.insert(id, at: 0) }
     if !visible.isEmpty { workspace.submit(.refreshGit(visible)) }
   }
 
@@ -1625,17 +1636,36 @@ extension MainWindow {
     else { return }
     if changesPopover?.state.project.id == id { return }
     panels.closeConflicts(with: .changes)
-    let changes = WorkspaceChangesPopover(project: project, owner: window)
+    let session = selectedSession.flatMap { $0.projectID == id ? $0 : nil }
+    let changes = WorkspaceChangesPopover(project: project, owner: window, session: session)
     panels.present(changes, as: .changes) { [weak self] in self?.restoreTerminalFocusIfNeeded() }
     changes.state.onOpen = { [weak self, weak changes] file in
       guard let self, let changes, self.changesPopover === changes,
-        let snapshot = self.snapshotValue, changes.state.matchesProject(in: snapshot)
+        let snapshot = self.snapshotValue, changes.state.matchesProject(in: snapshot),
+        let list = changes.state.list, let tree = list.worktree
       else { return }
-      self.panels.close(.changes)
-      Task { [weak self] in
-        let opened = await onUtility { NSWorkspace.shared.open(file.url(in: project.root)) }
-        if !opened {
-          self?.showCommandError("无法打开文件", "\(project.name) · \(file.displayPath)")
+      changes.state.opening = true
+      workspace.submit(.checkChange(id, list.revision, file.path)) {
+        [weak self, weak changes] result in
+        guard let self, let changes, self.changesPopover === changes,
+          let snapshot = self.snapshotValue, changes.state.matchesProject(in: snapshot)
+        else { return }
+        changes.state.opening = false
+        guard case .success(.done) = result, changes.state.list?.revision == list.revision else {
+          changes.invalidate("文件或工作树已变化，请重新打开改动清单")
+          workspace.submit(.refreshGit([id]))
+          return
+        }
+        guard let url = file.url(in: tree) else {
+          changes.invalidate("文件名无法无损转换，无法在外部打开")
+          return
+        }
+        self.panels.close(.changes)
+        Task { [weak self] in
+          let opened = await onUtility { NSWorkspace.shared.open(url) }
+          if !opened {
+            self?.showCommandError("无法打开文件", "\(project.name) · \(file.displayPath)")
+          }
         }
       }
     }
@@ -1650,16 +1680,18 @@ extension MainWindow {
       let top = NSRect(x: 12, y: container.bounds.maxY - 86, width: 1, height: 28)
       changes.show(relativeTo: top, of: container)
     }
-    workspace.submit(.cachedChanges(id)) { [weak changes] result in
-      if case .success(.changes(id, let list)) = result {
-        changes?.receive(list, finished: false)
+    workspace.submit(.cachedChanges(id)) { [weak self, weak changes] result in
+      guard let changes, self?.changesPopover === changes else { return }
+      if case .success(.changes(let project, let list)) = result, project == id {
+        changes.receive(list, finished: false)
       }
     }
-    workspace.submit(.listChanges(id)) { [weak changes] result in
-      if case .success(.changes(id, let list)) = result {
-        changes?.receive(list, finished: true)
+    workspace.submit(.listChanges(id)) { [weak self, weak changes] result in
+      guard let changes, self?.changesPopover === changes else { return }
+      if case .success(.changes(let project, let list)) = result, project == id {
+        changes.receive(list, finished: true)
       } else {
-        changes?.receive(nil, finished: true)
+        changes.receive(nil, finished: true)
       }
     }
   }

@@ -112,7 +112,7 @@ anyoned ── 薄 PTY 宿主（Rust）
 
 ### 4.1 项目与会话
 
-- **项目**按 `git rev-parse --git-common-dir` 归并，同一仓库的 linked worktree 归到一个项目；非 Git 目录也可作为项目。Git 摘要取项目根。
+- **项目**按 `git rev-parse --git-common-dir` 归并，同一仓库的 linked worktree 归到一个项目，非 Git 目录也可作为项目。改动摘要和清单按最近查看的启动目录确定工作树，未选过时才以项目根为准。换目录时清退原范围的缓存和等待者，保留同仓冷却。核心核实公共目录、顶层路径、该工作树的分支与 HEAD，向界面返回实际工作树根和清单版本。外开前按版本和原始相对路径复核文件身份，拒绝软链和特殊文件。
 - **改动**以本轮 HEAD 和工作树最终状态为准，尚无提交时与空树比较。冲突和未跟踪项单列，二进制、冲突和未跟踪项不计增删行。先计算全部文件和行数，再保留前 500 项。路径按原始字节匹配，显示文本不作文件身份。
 - **会话**属于某个项目的某个启动目录（记录原路径，不追踪之后的 `cd`）。类型：`claude`、`codex`、`agy`、`pi`、`shell`（`$SHELL -l`，也是未适配 CLI 的兜底）。
 - Agent 在命令行里发起的一次性调用（`codex exec`、`agy -p` 等）**不会**成为会话行（§7）。
@@ -220,7 +220,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 4. 推给侧栏和顶栏的摘要 ≤ 4Hz；只有系统指标变化时只更新指标视图，不重新布局顶栏。
 5. 回滚上限：每会话 10,000 行与 10MB 先到先截。后台会话静止 2 秒后分步压缩回滚，变为可见或有新输出即停止。
 6. 转录按 `(inode, offset)` 增量读取，跳过超长大字段。
-7. git 一律 `--no-optional-locks`，设 `diff.autoRefreshIndex=false`、`GIT_NO_LAZY_FETCH=1`，清掉 `GIT_TRACE*`。探测进程禁用远程协议、文件系统监视器、外部 Diff、文本转换和已配置的 clean、process 过滤器。按仓库冷却 3 秒、最多 2 个并发、单轮 2 秒超时。不用 FSEvents，只在一轮结束或退出、App 变为活跃、展开项目或打开改动列表、有会话运行中时每 30 秒采集。
+7. git 一律 `--no-optional-locks`，设 `diff.autoRefreshIndex=false`、`GIT_NO_LAZY_FETCH=1`，清掉 `GIT_TRACE*`。探测进程禁用远程协议、文件系统监视器、外部 Diff、文本转换和已配置的 clean、process 过滤器。摘要按仓库冷却 3 秒，优先显式清单和当前工作树。目录探测和采集共用 2 个并发名额，单轮 2 秒超时。不用 FSEvents，仅在工作树切换、一轮结束或退出、App 变为活跃、展开项目或打开改动列表时刷新，有运行中会话的项目每 30 秒采集。
 8. 后台线程用 utility QoS；整个 App 不用 WebView。
 9. 系统指标只在开启且主窗口可见时每 2 秒采样。
 

@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::BTreeMap;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Component;
 
 const MAX_FILES: usize = 500;
@@ -23,6 +24,36 @@ pub struct Change {
     pub kind: ChangeKind,
     pub lines: Option<(u64, u64)>,
     pub available: bool,
+    stamp: Option<FileStamp>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FileStamp {
+    dev: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    // The root is already canonical. Refuse links in any component, including
+    // a directory swapped after Git produced the list. Never read a device.
+    fn read(path: &Path) -> Option<Self> {
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_EVTONLY)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        meta.is_file().then(|| Self {
+            dev: meta.dev(),
+            inode: meta.ino(),
+            size: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -32,6 +63,42 @@ pub struct GitSummary {
     pub lines_added: u64,
     pub lines_removed: u64,
     pub files: Vec<Change>,
+    directory: Box<LaunchDirectory>,
+    head: Option<String>,
+}
+
+impl GitSummary {
+    pub fn worktree(&self) -> &Path {
+        self.directory
+            .project
+            .worktree
+            .as_deref()
+            .expect("checked worktree")
+    }
+
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.directory.cwd
+    }
+
+    pub(crate) fn has_head(&self) -> bool {
+        self.head.is_some()
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.directory.current()
+    }
+
+    pub(crate) fn can_open(&self, relative: &Path) -> bool {
+        self.files
+            .iter()
+            .find(|file| file.path.as_os_str() == relative.as_os_str())
+            .is_some_and(|file| {
+                file.available
+                    && self.current()
+                    && file.stamp.is_some()
+                    && FileStamp::read(&self.worktree().join(&file.path)) == file.stamp
+            })
+    }
 }
 
 /// Collect one working-tree summary. None means this path is not a worktree root.
@@ -40,13 +107,23 @@ pub fn collect_changes(
     root: &Path,
     hydrated_env: &[(OsString, OsString)],
 ) -> io::Result<Option<GitSummary>> {
+    collect_worktree(root, None, hydrated_env)
+}
+
+/// A workspace lookup accepts any subdirectory of a checkout whose common
+/// directory matches the registered project. Standalone probes require a root.
+pub(crate) fn collect_worktree(
+    cwd: &Path,
+    common: Option<&Path>,
+    hydrated_env: &[(OsString, OsString)],
+) -> io::Result<Option<GitSummary>> {
     let probe = Probe {
         env: hydrated_env,
         deadline: Instant::now() + TIMEOUT,
         max_output: MAX_CHANGE_OUTPUT,
     };
     probe
-        .changes(root)
+        .changes(cwd, common)
         .ok_or_else(|| io::Error::other("Git is unavailable or the working-tree probe failed"))
 }
 
@@ -85,17 +162,24 @@ impl Probe<'_> {
         Some(overrides)
     }
 
-    fn changes(&self, root: &Path) -> Option<Option<GitSummary>> {
+    fn changes(&self, cwd: &Path, common: Option<&Path>) -> Option<Option<GitSummary>> {
+        let selected = DirectoryStamp::read(cwd).ok()?;
         let git = self.git_path()?;
-        let (status, worktree) = self.git_output(
-            &git,
-            root,
-            &["rev-parse", "--is-inside-work-tree", "--show-prefix"],
-        )?;
-        if !status.success() || worktree != b"true\n\n" {
+        let Some(identity) = self.identity(&git, selected.path()) else {
+            return (common.is_none() && Instant::now() < self.deadline).then_some(None);
+        };
+        let Some(root) = identity.worktree.clone() else {
+            return Some(None);
+        };
+        if let Some(common) = common {
+            if identity.git_common_dir.as_deref() != Some(common) {
+                return None;
+            }
+        } else if root != selected.path() {
             return Some(None);
         }
-        let root = root.canonicalize().ok()?;
+        root.to_str()?;
+        let directory = LaunchDirectory::checked(cwd.to_owned(), selected, identity).ok()?;
         let config = self.filter_overrides(&git, &root)?;
         let run =
             |args: &[&str]| self.capture(self.git_command(&git, &root).args(&config).args(args));
@@ -154,7 +238,6 @@ impl Probe<'_> {
             // A binary edit can cancel its staged version, and a staged
             // deletion can have a new file at the same path. Compare the
             // regular file with the original blob without writing an index.
-            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
             let path = root.join(check.path);
             let change = status.files.get_mut(check.path)?;
             if !path.symlink_metadata().ok()?.is_file() {
@@ -218,16 +301,42 @@ impl Probe<'_> {
         let changed_files = files.len();
         files.truncate(MAX_FILES);
         files.shrink_to_fit();
-        if Instant::now() >= self.deadline {
+        for file in &mut files {
+            if file.available {
+                file.stamp = FileStamp::read(&root.join(&file.path));
+                file.available = file.stamp.is_some();
+            }
+        }
+        let head =
+            (status.oid != b"(initial)").then(|| String::from_utf8_lossy(status.oid).into_owned());
+        if self.head(&git, &root)? != head
+            || !directory.current()
+            || Instant::now() >= self.deadline
+        {
             return None;
         }
         Some(Some(GitSummary {
+            directory: Box::new(directory),
+            head,
             branch,
             changed_files,
             lines_added,
             lines_removed,
             files,
         }))
+    }
+
+    fn head(&self, git: &Path, root: &Path) -> Option<Option<String>> {
+        let (status, output) =
+            self.git_output(git, root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+        if status.code() == Some(1) && output.is_empty() {
+            return Some(None);
+        }
+        let [oid] = lines(&output)?;
+        status
+            .success()
+            .then(|| String::from_utf8_lossy(oid).into_owned())
+            .map(Some)
     }
 }
 
@@ -313,6 +422,7 @@ fn parse_status(output: &[u8]) -> Option<Status<'_>> {
                 kind,
                 lines: Some((0, 0)),
                 available,
+                stamp: None,
             },
         );
     }
@@ -403,6 +513,7 @@ fn apply_diff<'a>(output: &'a [u8], status: &mut Status<'_>) -> Option<Vec<BlobC
                 kind,
                 lines,
                 available,
+                stamp: None,
             },
         );
     }

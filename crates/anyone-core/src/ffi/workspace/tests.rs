@@ -105,6 +105,11 @@ impl std::fmt::Debug for CopiedProfile {
 
 #[derive(Debug, PartialEq, Eq)]
 struct CopiedChanges {
+    revision: u64,
+    cwd: String,
+    worktree: String,
+    branch: String,
+    has_head: bool,
     total: usize,
     entries: Vec<(Vec<u8>, AnyoneGitChangeKind, u64, u64, bool, bool)>,
 }
@@ -282,6 +287,11 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                     event.request,
                     event.row_id,
                     event.changes.as_ref().map(|list| CopiedChanges {
+                        revision: list.revision,
+                        cwd: read(list.cwd).unwrap(),
+                        worktree: read(list.worktree).unwrap(),
+                        branch: read(list.branch).unwrap(),
+                        has_head: list.has_head,
                         total: list.total_count,
                         entries: input(list.files, list.file_count)
                             .unwrap()
@@ -775,16 +785,29 @@ fn workspace_git_snapshot_and_one_shot_cached_and_fresh_lists() {
             assert_eq!(p, id);
             list
         };
+        let earlier = list(&mut client, cached);
+        let current = list(&mut client, fresh);
+        assert!(earlier.revision > 0 && current.revision > earlier.revision);
         assert_eq!(
-            list(&mut client, cached),
+            earlier,
             CopiedChanges {
+                revision: earlier.revision,
+                cwd: repo.to_str().unwrap().into(),
+                worktree: repo.canonicalize().unwrap().to_str().unwrap().into(),
+                branch: "topic".into(),
+                has_head: false,
                 total: 1,
                 entries: vec![expected.clone()]
             }
         );
         assert_eq!(
-            list(&mut client, fresh),
+            current,
             CopiedChanges {
+                revision: current.revision,
+                cwd: earlier.cwd.clone(),
+                worktree: earlier.worktree.clone(),
+                branch: earlier.branch.clone(),
+                has_head: false,
                 total: 2,
                 entries: vec![
                     expected,
@@ -811,6 +834,37 @@ fn workspace_git_snapshot_and_one_shot_cached_and_fresh_lists() {
         let pending = client.enqueue(|ws, out| anyone_workspace_list_changes(ws, id, out));
         let barrier = client.enqueue(|ws, out| anyone_workspace_cached_changes(ws, id, out));
         assert_eq!(list(&mut client, barrier).total, 2);
+        let check = |client: &mut Client, version, bytes: &[u8]| {
+            let request = client.enqueue(|ws, out| {
+                anyone_workspace_check_change(ws, id, version, bytes.as_ptr(), bytes.len(), out)
+            });
+            let Seen::Result(_, result, ..) =
+                client.wait(|event| matches!(event, Seen::Result(r, ..) if *r == request))
+            else {
+                unreachable!()
+            };
+            result
+        };
+        use AnyoneStatus::{AnyoneDirectoryUnverified, AnyoneOk};
+        assert_eq!(
+            check(&mut client, earlier.revision, b"new\nfile"),
+            AnyoneDirectoryUnverified
+        );
+        assert_eq!(check(&mut client, current.revision, b"new\nfile"), AnyoneOk);
+        assert_eq!(
+            check(&mut client, current.revision, b"new\\nfile"),
+            AnyoneDirectoryUnverified
+        );
+        assert_eq!(
+            check(&mut client, current.revision, b"/etc/hosts"),
+            AnyoneDirectoryUnverified
+        );
+        fs::rename(repo.join("untracked"), repo.join("old")).unwrap();
+        fs::write(repo.join("untracked"), b"new").unwrap();
+        assert_eq!(
+            check(&mut client, current.revision, b"untracked"),
+            AnyoneDirectoryUnverified
+        );
         client.close();
         assert!(!client.queued.iter().chain(client.rx.try_iter().collect::<Vec<_>>().iter())
             .any(|event| matches!(event, Seen::Changes(request, ..) | Seen::Result(request, ..) if *request == pending)));
@@ -1405,6 +1459,24 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
             observed_effort,
             shell_agent,
             shell_status
+        );
+        layout!(
+            AnyoneProjectSnapshot,
+            git_cwd,
+            worktree,
+            git_refreshing,
+            git_revision
+        );
+        layout!(
+            AnyoneGitChangeList,
+            files,
+            file_count,
+            total_count,
+            revision,
+            cwd,
+            worktree,
+            branch,
+            has_head
         );
         layout!(AnyoneWorkspaceSnapshot, quotas, quota_count);
         layout!(

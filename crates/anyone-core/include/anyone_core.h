@@ -212,6 +212,7 @@ enum AnyoneGitState
   AnyoneGitUnknown = 0,
   AnyoneGitNotRepository = 1,
   AnyoneGitReady = 2,
+  AnyoneGitFailed = 3,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneGitState AnyoneGitState;
@@ -610,6 +611,13 @@ typedef struct {
   size_t changed_files;
   uint64_t lines_added;
   uint64_t lines_removed;
+  /**
+   * Original launch directory; NULL means the project root is the fallback.
+   */
+  AnyoneText git_cwd;
+  AnyoneText worktree;
+  uint64_t git_revision;
+  bool git_refreshing;
 } AnyoneProjectSnapshot;
 
 typedef struct {
@@ -935,6 +943,11 @@ typedef struct {
   const AnyoneGitChange *files;
   size_t file_count;
   size_t total_count;
+  uint64_t revision;
+  AnyoneText cwd;
+  AnyoneText worktree;
+  AnyoneText branch;
+  bool has_head;
 } AnyoneGitChangeList;
 
 typedef struct {
@@ -1435,6 +1448,20 @@ AnyoneStatus anyone_workspace_list_changes(const AnyoneWorkspace *ws,
 AnyoneStatus anyone_workspace_cached_changes(const AnyoneWorkspace *ws,
                                              int64_t project_id,
                                              uint64_t *request);
+
+/**
+ * Verify the original bytes of a listed file against the same checkout and
+ * revision immediately before opening it. Never reconstruct a displayed path.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, a readable path range and writable request.
+ */
+AnyoneStatus anyone_workspace_check_change(const AnyoneWorkspace *ws,
+                                           int64_t project_id,
+                                           uint64_t revision,
+                                           const uint8_t *path,
+                                           size_t len,
+                                           uint64_t *request);
 
 /**
  * Verify a launch folder without creating a project or session. A project

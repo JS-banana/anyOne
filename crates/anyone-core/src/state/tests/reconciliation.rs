@@ -477,6 +477,41 @@ fn make_worktree(f: &Fixture) -> PathBuf {
 }
 
 #[test]
+fn git_results_follow_the_selected_launch_folder_across_sibling_worktrees() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let linked = make_worktree(&f);
+    let child = linked.join("src");
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("only-in-topic"), b"pending\n").unwrap();
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let primary = client.launch(&f.project, project, 1);
+    let other = client.launch(&child, project, 4);
+    for (selected, expected, count) in [(primary, "trunk", 0), (other, "topic", 1)] {
+        let focus = client.workspace.focus(selected).unwrap();
+        client.result(focus).unwrap();
+        let refresh = client.workspace.refresh_git(vec![project]).unwrap();
+        client.result(refresh).unwrap();
+        let (snapshot, ..) = client.snapshot(|s| {
+            s.focused == Some(selected)
+                && matches!(s.projects[0].git, ProjectGitSnapshot::Ready { .. })
+        });
+        let ProjectGitSnapshot::Ready {
+            branch,
+            changed_files,
+            ..
+        } = &snapshot.projects[0].git
+        else {
+            unreachable!()
+        };
+        assert_eq!((branch.as_str(), *changed_files), (expected, count));
+        assert_eq!(snapshot.projects.len(), 1);
+    }
+}
+
+#[test]
 fn launches_in_the_requested_worktree_but_rejects_a_different_repository() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());

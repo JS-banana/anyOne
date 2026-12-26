@@ -136,7 +136,7 @@ impl From<git::ChangeKind> for AnyoneGitChangeKind {
     }
 }
 
-fn with_changes(summary: &git::GitSummary, emit: impl FnOnce(&AnyoneGitChangeList)) {
+fn with_changes(summary: &git::GitSummary, revision: u64, emit: impl FnOnce(&AnyoneGitChangeList)) {
     let files: Vec<_> = summary
         .files
         .iter()
@@ -158,6 +158,11 @@ fn with_changes(summary: &git::GitSummary, emit: impl FnOnce(&AnyoneGitChangeLis
         files: array(&files),
         file_count: files.len(),
         total_count: summary.changed_files,
+        revision,
+        cwd: optional(summary.cwd().to_str()),
+        worktree: optional(summary.worktree().to_str()),
+        branch: AnyoneText::borrowed(&summary.branch),
+        has_head: summary.has_head(),
     });
 }
 
@@ -281,28 +286,36 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         .iter()
         .map(|p| {
             use state::ProjectGitSnapshot::*;
-            let (git_state, branch, changed_files, lines_added, lines_removed) = match &p.git {
-                Unknown => (AnyoneGitState::AnyoneGitUnknown, None, 0, 0, 0),
-                NotRepository => (AnyoneGitState::AnyoneGitNotRepository, None, 0, 0, 0),
-                Ready {
-                    branch,
-                    changed_files,
-                    lines_added,
-                    lines_removed,
-                } => (
-                    AnyoneGitState::AnyoneGitReady,
-                    Some(branch.as_str()),
-                    *changed_files,
-                    *lines_added,
-                    *lines_removed,
-                ),
-            };
+            let (git_state, branch, worktree, changed_files, lines_added, lines_removed) =
+                match &p.git {
+                    Unknown => (AnyoneGitState::AnyoneGitUnknown, None, None, 0, 0, 0),
+                    Failed => (AnyoneGitState::AnyoneGitFailed, None, None, 0, 0, 0),
+                    NotRepository => (AnyoneGitState::AnyoneGitNotRepository, None, None, 0, 0, 0),
+                    Ready {
+                        worktree,
+                        branch,
+                        changed_files,
+                        lines_added,
+                        lines_removed,
+                    } => (
+                        AnyoneGitState::AnyoneGitReady,
+                        Some(branch.as_str()),
+                        Some(worktree.as_str()),
+                        *changed_files,
+                        *lines_added,
+                        *lines_removed,
+                    ),
+                };
             AnyoneProjectSnapshot {
                 id: p.id,
                 name: AnyoneText::borrowed(&p.fields.name),
                 root: AnyoneText::borrowed(&p.fields.root_path),
                 branch: optional(branch),
                 git_state,
+                git_cwd: optional(p.git_cwd.as_deref()),
+                git_refreshing: p.git_refreshing,
+                git_revision: p.git_revision,
+                worktree: optional(worktree),
                 changed_files,
                 lines_added,
                 lines_removed,
@@ -609,6 +622,7 @@ impl ForeignCallback {
             state::Event::Changes {
                 request,
                 project,
+                revision,
                 summary,
             } => {
                 event.kind = AnyoneWorkspaceCommand;
@@ -616,7 +630,7 @@ impl ForeignCallback {
                 event.outcome = AnyoneWorkspaceChanges;
                 event.row_id = project;
                 if let Some(summary) = summary {
-                    return with_changes(summary, |changes| {
+                    return with_changes(summary, revision, |changes| {
                         event.changes = changes;
                         send(&event);
                     });

@@ -86,6 +86,9 @@ impl State {
         self.supersede_attach_focus();
         self.clear_unread(index, at)?;
         self.focused = Some(uuid);
+        let project = self.sessions[index].row.project_id;
+        let cwd = self.sessions[index].row.cwd.clone();
+        self.select_git_directory(project, &cwd);
         self.record_foreground(at);
         self.push_snapshot();
         if !dormant {

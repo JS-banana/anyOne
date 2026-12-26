@@ -121,7 +121,7 @@ struct WorkspaceTitleBarContent: Equatable {
   let usage: WorkspaceSnapshot.SessionUsage?
 
   var path: String {
-    [project, folder ?? branch, title].compactMap { $0 }.joined(separator: " › ")
+    [project, folder, branch, title].compactMap { $0 }.joined(separator: " › ")
   }
   var outputSpeed: String? {
     guard let speed = usage?.outputTokensPerSecond, speed.isFinite, speed > 0 else { return nil }
@@ -160,7 +160,7 @@ struct WorkspaceTitleBarContent: Equatable {
       WorkspaceDirectory(
         project: $0, session: session, rootAliases: rootAliases, launchDirectory: launchDirectory)
     }
-    if directory?.isRoot == true, let git = project?.git, git.isReady,
+    if let directory, let git = project?.git, git.matches(directory), git.isReady,
       let name = git.branch, !name.isEmpty
     {
       branch = git.changedFiles > 0 ? "\(name)*" : name

@@ -1,6 +1,7 @@
 //! Read-only Git probes for the background workers; no runtime scheduling.
 
 mod changes;
+pub(crate) use changes::collect_worktree;
 pub use changes::{Change, ChangeKind, GitSummary, collect_changes};
 
 use std::env;
@@ -42,10 +43,12 @@ pub(crate) struct DirectoryStamp {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CheckoutMarker {
     top: PathBuf,
+    top_identity: (u64, u64),
     dev: u64,
     inode: u64,
     admin: PathBuf,
     common: PathBuf,
+    common_identity: (u64, u64),
     head: (u64, u64, std::time::SystemTime),
 }
 
@@ -106,13 +109,22 @@ impl DirectoryStamp {
                 Err(e) => return Err(e),
                 Ok(_) => git_pointer(&link, b"")?,
             };
+            let root = top.symlink_metadata()?;
+            let shared = common.symlink_metadata()?;
+            if !root.is_dir() || !shared.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            // The common directory has its own HEAD for the main checkout.
+            // A linked checkout is bound only to its own administrative HEAD.
             let head = admin.join("HEAD").symlink_metadata()?;
             marker = Some(CheckoutMarker {
                 top: top.to_owned(),
+                top_identity: (root.dev(), root.ino()),
                 dev: entry.dev(),
                 inode: entry.ino(),
                 admin,
                 common,
+                common_identity: (shared.dev(), shared.ino()),
                 head: (head.dev(), head.ino(), head.modified()?),
             });
             break;
@@ -146,7 +158,6 @@ pub(crate) struct LaunchDirectory {
     pub cwd: PathBuf,
     pub project: ProjectIdentity,
     selected: DirectoryStamp,
-    common: Option<DirectoryStamp>,
 }
 
 impl LaunchDirectory {
@@ -160,11 +171,6 @@ impl LaunchDirectory {
         selected: DirectoryStamp,
         project: ProjectIdentity,
     ) -> io::Result<Self> {
-        let common = project
-            .git_common_dir
-            .as_deref()
-            .map(DirectoryStamp::read)
-            .transpose()?;
         // Failed probes cannot turn a nested or unreadable repository into
         // a plain folder. Bare repositories have only their common root.
         let top = selected.marker.as_ref().map(|marker| &marker.top);
@@ -174,9 +180,10 @@ impl LaunchDirectory {
                 .as_ref()
                 .is_some_and(|marker| project.git_common_dir.as_ref() != Some(&marker.common))
             || (top.is_none()
-                && common
+                && project
+                    .git_common_dir
                     .as_ref()
-                    .is_some_and(|repo| repo.canonical != selected.canonical))
+                    .is_some_and(|repo| *repo != selected.canonical))
             || !selected.matches(&cwd)
         {
             return Err(io::ErrorKind::InvalidData.into());
@@ -185,7 +192,6 @@ impl LaunchDirectory {
             cwd,
             project,
             selected,
-            common,
         })
     }
 
@@ -194,16 +200,14 @@ impl LaunchDirectory {
             Some(common) => self.project.git_common_dir.as_deref() == Some(common),
             // The stored root was canonical at registration. Resolving it
             // again would follow a replacement symlink into a different tree.
-            None => self.common.is_none() && self.selected.canonical.starts_with(root),
+            None => {
+                self.project.git_common_dir.is_none() && self.selected.canonical.starts_with(root)
+            }
         }
     }
 
     pub(crate) fn current(&self) -> bool {
         self.selected.matches(&self.cwd)
-            && self
-                .common
-                .as_ref()
-                .is_none_or(|common| common.matches(&common.canonical))
     }
 }
 

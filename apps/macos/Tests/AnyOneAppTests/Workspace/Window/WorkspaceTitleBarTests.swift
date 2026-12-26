@@ -578,7 +578,7 @@ struct WorkspaceTitleBarTests {
         .accounts.first?.primary.first?.remainingText == "85%")
   }
 
-  @Test func onlyTheProjectRootCanShowItsGitBranchAndDirtyMarker() {
+  @Test func onlyTheVerifiedCheckoutCanShowItsGitBranchAndDirtyMarker() {
     let root = Content(project: project)
     #expect(root.branch == "main*" && root.directory?.label == nil)
     let nested = Content(project: project, session: session(cwd: "/project/apps/界面"))
@@ -588,6 +588,15 @@ struct WorkspaceTitleBarTests {
     let external = Content(project: project, session: session("shell", cwd: "/project-wt/fix"))
     #expect(external.directory?.label == "project-wt/fix")
     #expect(external.branch == nil && !external.path.contains("main"))
+    var verified = project
+    verified.git.cwd = "/project-wt/fix/src"
+    verified.git.worktree = "/project-wt/fix"
+    verified.git.branch = "topic"
+    let child = session("shell", cwd: "/project-wt/fix/src")
+    let content = Content(project: verified, session: child)
+    #expect(content.branch == "topic*" && content.folder == "fix/src")
+    #expect(content.path.contains("fix/src › topic*"))
+    #expect(Content(project: verified, session: session()).branch == nil)
   }
 
   @Test(arguments: ["", "relative", "/project/\0bad"])
@@ -667,7 +676,7 @@ struct WorkspaceTitleBarTests {
     #expect(main.titleContent.directory?.path == third.cwd)
     #expect(menu.items.first?.title == "会话启动目录  /project/one\\nline")
     #expect(menu.item(withTitle: "在此目录新建会话…")?.toolTip == "/project/one\\nline")
-    #expect(menu.item(withTitle: "查看项目根目录改动")?.toolTip == project.root)
+    #expect(menu.item(withTitle: "查看工作树改动")?.toolTip == "/project/one\\nline")
     main.selectSession(first.id)
     #expect(main.titleContent.directory?.label == "a/app")
     main.selectSession(try #require(snapshot.sessions.last?.id))
@@ -677,7 +686,7 @@ struct WorkspaceTitleBarTests {
     plain.git.state = AnyoneGitNotRepository.rawValue
     main.updateWorkspace(
       WorkspaceSnapshot.make(projects: [plain], sessions: snapshot.sessions))
-    #expect(main.pathMenu()?.item(withTitle: "查看项目根目录改动") == nil)
+    #expect(main.pathMenu()?.item(withTitle: "查看工作树改动") == nil)
   }
 
   @Test func folderUsesTheSelectedWorkingDirectoryAndFallsBackToTheProject() {

@@ -154,6 +154,7 @@ pub enum Event<'a> {
     Changes {
         request: CommandId,
         project: i64,
+        revision: u64,
         summary: Option<&'a git::GitSummary>,
     },
     History {

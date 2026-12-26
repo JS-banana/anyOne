@@ -36,6 +36,7 @@ fn project(row: u8) -> ProjectSnapshot {
             "one".to_owned(),
             ProjectGitSnapshot::Ready {
                 branch: "main".into(),
+                worktree: "/projects/one".into(),
                 changed_files: 12,
                 lines_added: 13,
                 lines_removed: 14,
@@ -46,6 +47,7 @@ fn project(row: u8) -> ProjectSnapshot {
             long("name"),
             ProjectGitSnapshot::Ready {
                 branch: long("branch"),
+                worktree: long("/checkout"),
                 changed_files: usize::MAX,
                 lines_added: u64::MAX,
                 lines_removed: u64::MAX - 1,
@@ -55,6 +57,9 @@ fn project(row: u8) -> ProjectSnapshot {
     };
     ProjectSnapshot {
         id,
+        git_cwd: (row == 1).then(|| long("/checkout/sub")),
+        git_refreshing: row == 1,
+        git_revision: if row == 0 { 1 } else { u64::MAX },
         fields: ProjectFields {
             key: String::new(),
             root_path: match row {

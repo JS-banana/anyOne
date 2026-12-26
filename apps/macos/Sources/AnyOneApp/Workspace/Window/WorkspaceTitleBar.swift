@@ -279,7 +279,8 @@ struct WorkspaceTitleBar: View {
         }
         .foregroundStyle(.secondary)
         .frame(maxWidth: 155, alignment: .leading)
-      } else if let branch {
+      }
+      if let branch {
         HStack(spacing: 4) {
           Image(systemName: "arrow.triangle.branch")
           Text(branch)

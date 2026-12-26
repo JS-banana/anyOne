@@ -236,9 +236,10 @@ struct UISnapshot: Sendable {
     let gitExample = Self.example(
       at: now,
       git: .init(
-        state: AnyoneGitReady.rawValue, branch: "main", changedFiles: changes.total,
+        state: AnyoneGitReady.rawValue, branch: changes.branch, changedFiles: changes.total,
         added: changes.files.reduce(0) { $0 + $1.added },
-        removed: changes.files.reduce(0) { $0 + $1.removed }))
+        removed: changes.files.reduce(0) { $0 + $1.removed },
+        cwd: changes.cwd, worktree: changes.worktree, revision: changes.revision))
     main.showSnapshot(
       gitExample, selected: gitExample.focused, collapsed: [3], now: now,
       preview: SnapshotTerminal(image: terminal))
@@ -925,8 +926,16 @@ struct UISnapshot: Sendable {
       .init(
         path: Array("notes/review.txt".utf8), kind: AnyoneGitUntracked.rawValue,
         added: 0, removed: 0),
+      .init(
+        path: Array("resources/preview.png".utf8), kind: AnyoneGitModified.rawValue,
+        added: 0, removed: 0, binary: true),
+      .init(
+        path: Array("src/workspace/sidebar.rs".utf8), kind: AnyoneGitConflicted.rawValue,
+        added: 0, removed: 0),
     ]
-    return WorkspaceGitChanges(files: files, total: files.count)
+    return WorkspaceGitChanges(
+      files: files, total: files.count, revision: 8, cwd: "/projects/one-rust-wt/panels/src",
+      worktree: "/projects/one-rust-wt/panels", branch: "feat/panels")
   }
 
   private static func exampleHistory(at now: Date) -> [WorkspaceHistoryRow] {
@@ -964,7 +973,7 @@ struct UISnapshot: Sendable {
             id: 1, name: "anyOne", root: "/projects/anyOne",
             git: .init(
               state: AnyoneGitReady.rawValue, branch: "feat/sidebar", changedFiles: 6, added: 148,
-              removed: 36)),
+              removed: 36, cwd: "/projects/anyOne", worktree: "/projects/anyOne")),
           .init(
             id: 2, name: "Atlas", root: "/projects/Atlas",
             git: .init(
@@ -1028,7 +1037,7 @@ struct UISnapshot: Sendable {
             0, "agy",
             longNames ? "检查多个工作目录之间切换后的中文输入焦点和历史记录" : "检查会话切换后的输入焦点",
             AnyoneRunning.rawValue, age: 185,
-            model: "gemini-4-neon-xhigh", effort: "xhigh"),
+            model: "gemini-4-neon-xhigh", effort: "xhigh", cwd: git.cwd),
           session(
             0, "codex",
             "Review workspace startup behavior and session identity after a daemon restart",

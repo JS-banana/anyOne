@@ -67,13 +67,20 @@ import Testing
     return [
       .init(
         id: 11, name: "one", root: "/projects/one",
-        git: .init(state: ready, branch: "main", changedFiles: 12, added: 13, removed: 14)),
+        git: .init(
+          state: ready, branch: "main", changedFiles: 12, added: 13, removed: 14,
+          worktree: "/projects/one", revision: 1)),
       .init(
         id: .max, name: long("name"), root: long("/root"),
         git: .init(
           state: ready, branch: long("branch"), changedFiles: -1, added: .max,
-          removed: .max - 1)),
-      .init(id: .min, name: "", root: "", git: .init(state: AnyoneGitNotRepository.rawValue)),
+          removed: .max - 1, cwd: long("/checkout/sub"), worktree: long("/checkout"),
+          revision: .max, refreshing: true)),
+      .init(
+        id: .min, name: "", root: "",
+        git: .init(
+          state: AnyoneGitNotRepository.rawValue,
+          revision: .max)),
     ]
   }()
 

@@ -33,7 +33,7 @@ struct WorkspaceShortcut {
   }
 
   static let projectMenu = [
-    Self(action: .changes, title: "查看项目根目录改动", key: "o"),
+    Self(action: .changes, title: "查看工作树改动", key: "o"),
     Self(action: .addProject, title: "添加项目…", key: "o", modifiers: [.command, .shift]),
     Self(action: .sidebar, title: "显示或隐藏边栏", key: "s", modifiers: [.command, .control]),
   ]
@@ -138,6 +138,8 @@ extension MainWindow: NSMenuItemValidation {
         }
         if pickingProfile {
           menuItem.title = "关闭启动面板"
+        } else if panels.open[.changes] != nil {
+          menuItem.title = "关闭改动清单"
         } else if panels.open[.activity] != nil {
           menuItem.title = "关闭活动列表"
         } else if subcallDrawerHasFocus {
@@ -173,7 +175,9 @@ extension MainWindow: NSMenuItemValidation {
   }
 
   private func canPerform(_ action: WorkspaceShortcut.Action) -> Bool {
-    if pickingProfile || panels.open[.activity] != nil { return action == .close }
+    if pickingProfile || panels.open[.activity] != nil || panels.open[.changes] != nil {
+      return action == .close
+    }
     let historyShortcut = action == .history || action == .reopenLatest
     guard window.attachedSheet == nil,
       window.isKeyWindow || (historyShortcut && historyHasKeyWindow)
@@ -236,6 +240,8 @@ extension MainWindow: NSMenuItemValidation {
     case .close:
       if pickingProfile {
         closePicker()
+      } else if panels.open[.changes] != nil {
+        panels.close(.changes)
       } else if panels.open[.activity] != nil {
         panels.close(.activity)
       } else if subcallDrawerHasFocus {

@@ -381,6 +381,80 @@ fn unborn_detached_clean_and_non_repository() {
 }
 
 #[test]
+fn linked_worktree_uses_its_own_head_and_rejects_a_different_common_directory() {
+    let repo = Repo::new();
+    fs::create_dir(repo.path().join("src")).unwrap();
+    repo.write("src/same.txt", b"primary\n");
+    repo.run(&["add", "."]);
+    repo.run(&["commit", "-qm", "base"]);
+    let other = tempfile::tempdir_in("/tmp").unwrap();
+    let linked = other.path().join("linked");
+    repo.run(&["worktree", "add", "-qb", "topic", linked.to_str().unwrap()]);
+    let common = repo.path().join(".git").canonicalize().unwrap();
+    let child = linked.join("src");
+    let file = Path::new("src/same.txt");
+    fs::write(linked.join(file), b"changed\nin topic\n").unwrap();
+    let scoped = collect_worktree(&child, Some(&common), &repo.env)
+        .unwrap()
+        .unwrap();
+    assert_eq!(scoped.cwd(), child);
+    assert_eq!(scoped.worktree(), linked.canonicalize().unwrap());
+    assert_eq!(scoped.branch, "topic");
+    assert_eq!(
+        (
+            scoped.changed_files,
+            scoped.lines_added,
+            scoped.lines_removed
+        ),
+        (1, 2, 1)
+    );
+    assert_eq!(scoped.files[0].path, file);
+    assert_eq!(repo.collect().changed_files, 0);
+    assert!(collect_worktree(&child, Some(other.path()), &repo.env).is_err());
+    assert!(scoped.can_open(file));
+    assert!(!scoped.can_open(Path::new("src/../src/same.txt")));
+    repo.run(&["switch", "-qc", "other-primary"]);
+    assert!(scoped.current(), "the other checkout has its own HEAD");
+    repo.run(&[
+        "-C",
+        linked.to_str().unwrap(),
+        "switch",
+        "-qc",
+        "other-linked",
+    ]);
+    assert!(!scoped.current() && !scoped.can_open(file));
+    let updated = collect_worktree(&child, Some(&common), &repo.env)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.branch, "other-linked");
+    assert!(updated.can_open(file));
+    fs::rename(&child, linked.join("retired")).unwrap();
+    fs::create_dir(&child).unwrap();
+    fs::write(linked.join(file), b"different\n").unwrap();
+    assert!(!updated.current() && !updated.can_open(file));
+}
+
+#[test]
+fn an_open_requires_the_original_file_and_no_symlink_in_any_component() {
+    let repo = Repo::new();
+    fs::create_dir(repo.path().join("src")).unwrap();
+    repo.write("src/note", b"original");
+    std::os::unix::fs::symlink("/dev/null", repo.path().join("outside")).unwrap();
+    let summary = repo.collect();
+    let file = Path::new("src/note");
+    assert!(summary.can_open(file));
+    assert!(!summary.can_open(Path::new("outside")));
+    fs::rename(repo.path().join("src/note"), repo.path().join("retained")).unwrap();
+    repo.write("src/note", b"original");
+    assert!(!summary.can_open(file));
+    let replacement = repo.collect();
+    assert!(replacement.can_open(file));
+    fs::rename(repo.path().join("src"), repo.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink("moved", repo.path().join("src")).unwrap();
+    assert!(!replacement.can_open(file));
+}
+
+#[test]
 fn timestamp_only_change_does_not_refresh_or_lock_index() {
     let repo = Repo::new();
     repo.write("tracked", b"unchanged\n");

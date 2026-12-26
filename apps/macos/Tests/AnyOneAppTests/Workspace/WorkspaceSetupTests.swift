@@ -185,9 +185,17 @@ struct WorkspaceSetupTests {
       #expect(panel(WorkspaceChangesPopover.self, in: main) == nil)
       #expect(native.firstResponder === terminal)
       main.openChanges(git.id)
-      main.updateWorkspace(try #require(workspace.snapshot))
-      // The project still exists at the same root, even if its Git state changes.
+      main.updateWorkspace(.make(projects: [project], sessions: [session], focused: session.id))
+      // A Git refresh is allowed, but losing the opening run closes its list.
       #expect(panel(WorkspaceChangesPopover.self, in: main) != nil)
+      main.updateWorkspace(try #require(workspace.snapshot))
+      #expect(panel(WorkspaceChangesPopover.self, in: main) == nil)
+      main.showSnapshot(snapshot, selected: session.id, collapsed: [], now: Date(), preview: nil)
+      main.openChanges(git.id)
+      #expect(main.perform(.close))
+      #expect(panel(WorkspaceChangesPopover.self, in: main) == nil)
+      #expect(main.selection == session.id)
+      main.openChanges(git.id)
       main.updateWorkspace(
         .make(appActive: true))
       #expect(panel(WorkspaceChangesPopover.self, in: main) == nil)

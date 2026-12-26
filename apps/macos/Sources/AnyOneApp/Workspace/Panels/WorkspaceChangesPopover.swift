@@ -36,7 +36,12 @@ struct WorkspaceGitSummaryRow: View {
       HStack(spacing: 7) {
         Image(systemName: branch == nil ? "square.stack.3d.up" : "arrow.triangle.branch")
           .font(.system(size: 11, weight: .medium))
-        Text("项目根").fixedSize()
+        if summary.cwd == nil {
+          Text("项目根").fixedSize()
+        } else if branch == nil {
+          Text(summary.scope)
+            .lineLimit(1).truncationMode(.middle).frame(maxWidth: 82, alignment: .leading)
+        }
         if let branch {
           Text(branch)
             .fontDesign(.monospaced)
@@ -45,7 +50,10 @@ struct WorkspaceGitSummaryRow: View {
             .frame(minWidth: 38, alignment: .leading)
             .layoutPriority(1)
         }
-        if summary.added > 0 || summary.removed > 0 {
+        if !summary.isReady {
+          Text(summary.failed ? "读取失败，点按重试" : "正在核对工作树…")
+          Spacer(minLength: 0)
+        } else if summary.added > 0 || summary.removed > 0 {
           ViewThatFits(in: .horizontal) {
             Text("\(summary.changedFiles) 个文件").fixedSize()
             Color.clear.frame(width: 0, height: 0)
@@ -60,7 +68,9 @@ struct WorkspaceGitSummaryRow: View {
           Text(summary.showsChanges ? "\(summary.changedFiles) 文件" : "无改动").fixedSize()
           Spacer(minLength: 0)
         }
-        if showsShortcut && branch == nil {
+        if summary.refreshing && summary.isReady {
+          Text("刷新中").fixedSize()
+        } else if showsShortcut && branch == nil {
           Text("⌘O").fixedSize().padding(.horizontal, 5).padding(.vertical, 1)
             .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 4))
         }
@@ -75,10 +85,11 @@ struct WorkspaceGitSummaryRow: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(SidebarRowStyle(radius: 5))
-    .accessibilityLabel("查看项目根目录改动")
-    .accessibilityValue(summary.accessibilityValue)
+    .accessibilityLabel("查看工作树改动")
+    .accessibilityValue(summary.detail)
     .help(
-      (["项目根", summary.branch, summary.accessibilityValue].compactMap { $0 }.joined(
+      ([summary.worktree.map(WorkspaceDirectory.display), summary.branch, summary.detail].compactMap
+      { $0 }.joined(
         separator: " · "))
         + (showsShortcut ? "（⌘O）" : ""))
   }
@@ -88,34 +99,80 @@ struct WorkspaceGitSummaryRow: View {
 @Observable
 final class WorkspaceChangesState {
   let project: WorkspaceSnapshot.Project
+  let cwd: String
+  let origin: WorkspaceSidebarContent.Run?
   private(set) var list: WorkspaceGitChanges?
   private(set) var selected: WorkspaceGitChanges.File.ID?
   private(set) var loading = true
+  var opening = false
+  private(set) var openError: String?
   @ObservationIgnored weak var owner: WorkspaceWindow?
   @ObservationIgnored var onOpen: (WorkspaceGitChanges.File) -> Void = { _ in }
   @ObservationIgnored var onClose: () -> Void = {}
 
-  init(project: WorkspaceSnapshot.Project) {
+  init(project: WorkspaceSnapshot.Project, session: WorkspaceSnapshot.Session? = nil) {
     self.project = project
+    origin = session.map(WorkspaceSidebarContent.Run.init)
+    cwd = session?.cwd ?? project.git.cwd ?? project.root
+  }
+
+  var root: String {
+    if let worktree = list?.worktree { return worktree }
+    if cwd.utf8.elementsEqual((project.git.cwd ?? project.root).utf8),
+      let worktree = project.git.worktree
+    {
+      return worktree
+    }
+    return cwd
   }
 
   func matchesProject(in snapshot: WorkspaceSnapshot) -> Bool {
-    snapshot.projects.contains {
+    if let origin,
+      !snapshot.sessions.contains(where: {
+        WorkspaceSidebarContent.Run($0) == origin && $0.cwd.utf8.elementsEqual(cwd.utf8)
+      })
+    {
+      return false
+    }
+    return snapshot.projects.contains {
       $0.id == project.id && $0.root.utf8.elementsEqual(project.root.utf8)
     }
   }
 
   func receive(_ list: WorkspaceGitChanges?, finished: Bool) {
     guard loading, list != nil || finished else { return }
+    if let source = list?.cwd, !source.utf8.elementsEqual(cwd.utf8) {
+      if finished {
+        self.list = nil
+        selected = nil
+        loading = false
+      }
+      return
+    }
     let firstResult = self.list?.files.contains(where: \.available) != true
+    let changedScope =
+      self.list.map { old in
+        old.revision != list?.revision
+          || old.worktree?.utf8.elementsEqual((list?.worktree ?? "").utf8) == false
+          || old.branch != list?.branch
+      } ?? false
     self.list = list
     if finished { loading = false }
-    if firstResult {
+    if changedScope {
+      selected = nil
+    } else if firstResult {
       selected = list?.files.first(where: \.available)?.id
     } else if list?.files.contains(where: { $0.id == selected && $0.available }) != true {
       // The refresh must not retarget an imminent Return to another file.
       selected = nil
     }
+  }
+
+  func invalidate(_ message: String) {
+    loading = false
+    list = nil
+    selected = nil
+    openError = message
   }
 
   func handle(_ event: NSEvent) -> Bool {
@@ -139,7 +196,7 @@ final class WorkspaceChangesState {
   }
 
   func open(_ file: WorkspaceGitChanges.File) {
-    if let current = list?.files.first(where: { $0.id == file.id && $0.available }) {
+    if !opening, let current = list?.files.first(where: { $0 == file && $0.available }) {
       onOpen(current)
     }
   }
@@ -152,7 +209,7 @@ final class WorkspaceChangesState {
     guard list?.files.contains(where: { $0.id == file.id && $0.available }) == true,
       let path = String(bytes: file.path, encoding: .utf8)
     else { return }
-    let prefix = project.root.hasSuffix("/") ? project.root : project.root + "/"
+    let prefix = root.hasSuffix("/") ? root : root + "/"
     copyWorkspacePath(relative ? path : prefix + path, to: board)
   }
 
@@ -178,16 +235,17 @@ struct WorkspaceChangesView: View {
     VStack(alignment: .leading, spacing: 8) {
       VStack(alignment: .leading, spacing: 4) {
         HStack {
-          Text("项目根目录改动").font(.system(size: 13, weight: .semibold)).fixedSize()
-          Text(verbatim: state.project.name)
+          Text("工作树改动").font(.system(size: 13, weight: .semibold)).fixedSize()
+          Text(verbatim: state.list?.branch ?? state.project.name)
             .font(.system(size: 12)).foregroundStyle(.secondary)
             .lineLimit(1).truncationMode(.middle)
           Spacer(minLength: 0)
-          if state.selected != nil {
-            Text("右键拷贝路径").font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
+          if let list = state.list {
+            Text(state.loading ? "刷新中" : list.hasHead ? "相对 HEAD" : "尚无提交 · 相对空树")
+              .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
           }
         }
-        let root = WorkspaceDirectory.display(state.project.root)
+        let root = WorkspaceDirectory.display(state.root)
         Text(verbatim: root)
           .font(.system(size: 11))
           .foregroundStyle(.secondary)
@@ -214,10 +272,12 @@ struct WorkspaceChangesView: View {
             .foregroundStyle(.secondary)
         }
       } else {
-        Text(state.list != nil ? "没有改动" : state.loading ? "正在读取改动…" : "暂时无法读取改动")
-          .font(.system(size: 12))
-          .foregroundStyle(.secondary)
-          .padding(.vertical, 6)
+        Text(
+          state.openError ?? (state.list != nil ? "没有改动" : state.loading ? "正在读取改动…" : "暂时无法读取改动")
+        )
+        .font(.system(size: 12))
+        .foregroundStyle(state.openError == nil ? Theme.neutral.color : Theme.amber.color)
+        .padding(.vertical, 6)
       }
     }
     .padding(12)
@@ -254,7 +314,7 @@ struct WorkspaceChangesView: View {
     .contextMenu {
       if file.available {
         let canCopy = String(bytes: file.path, encoding: .utf8) != nil
-        Button("拷贝项目相对路径") { state.copyPath(of: file, relative: true) }
+        Button("拷贝工作树相对路径") { state.copyPath(of: file, relative: true) }
           .disabled(!canCopy)
         Button("拷贝完整路径") { state.copyPath(of: file, relative: false) }
           .disabled(!canCopy)
@@ -300,8 +360,11 @@ final class WorkspaceChangesPopover: NSObject, NSPopoverDelegate, WorkspacePanel
   private let hosting: WorkspaceChangesHostingView
   var onDismiss: () -> Void = {}
 
-  init(project: WorkspaceSnapshot.Project, owner: WorkspaceWindow) {
-    state = WorkspaceChangesState(project: project)
+  init(
+    project: WorkspaceSnapshot.Project, owner: WorkspaceWindow,
+    session: WorkspaceSnapshot.Session? = nil
+  ) {
+    state = WorkspaceChangesState(project: project, session: session)
     state.owner = owner
     hosting = WorkspaceChangesHostingView(state: state)
     super.init()
@@ -321,6 +384,11 @@ final class WorkspaceChangesPopover: NSObject, NSPopoverDelegate, WorkspacePanel
 
   func receive(_ list: WorkspaceGitChanges?, finished: Bool) {
     state.receive(list, finished: finished)
+    resize()
+  }
+
+  func invalidate(_ message: String) {
+    state.invalidate(message)
     resize()
   }
 

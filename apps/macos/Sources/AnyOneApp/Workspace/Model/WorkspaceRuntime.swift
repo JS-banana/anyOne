@@ -287,6 +287,10 @@ final class WorkspaceHandle: @unchecked Sendable {
         }
       case .cachedChanges(let id): anyone_workspace_cached_changes(raw, id, &request)
       case .listChanges(let id): anyone_workspace_list_changes(raw, id, &request)
+      case .checkChange(let id, let revision, let path):
+        path.withUnsafeBufferPointer {
+          anyone_workspace_check_change(raw, id, revision, $0.baseAddress, $0.count, &request)
+        }
       case .listHistory(let project, let filter):
         withTerminalText(filter) { anyone_workspace_list_history(raw, project ?? 0, $0, &request) }
       case .inspectRecovery(let run):
@@ -385,6 +389,7 @@ final class WorkspaceRuntime {
     case refreshGit([Int64])
     case cachedChanges(Int64)
     case listChanges(Int64)
+    case checkChange(Int64, UInt64, [UInt8])
     case listHistory(preferredProject: Int64?, filter: String)
     case inspectRecovery(WorkspaceSnapshot.FinishedRun)
     case reopenSession(UUID?)

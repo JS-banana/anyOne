@@ -55,8 +55,7 @@ extension WorkspaceSnapshot.Session {
   }
 }
 
-// Git summaries are collected at the project root. The snapshot knows the
-// launch directory, not the branch of another checkout or a shell's later cd.
+// The launch path is stable even if a shell later changes directory.
 struct WorkspaceDirectory: Equatable, Sendable {
   let projectID: Int64
   let root: String
@@ -737,11 +736,22 @@ struct WorkspaceSidebarContent: Equatable {
     var working: [UUID] = []
     var completed: [UUID] = []
     let defaults = Set((snapshot?.profiles ?? []).filter(\.isDefault).map(\.id))
+    let current = snapshot?.sessions.first { $0.id == selected }
     groups = (snapshot?.projects ?? []).map { project in
-      Group(
+      var git = project.git
+      if let current, current.projectID == project.id,
+        let directory = WorkspaceDirectory(
+          project: project, session: current, rootAliases: rootAliases),
+        !git.matches(directory)
+      {
+        // The UI can switch before the core processes focus. Never borrow
+        // another checkout's numbers while waiting for that snapshot.
+        git = .init(cwd: current.cwd, refreshing: true)
+      }
+      return Group(
         id: project.id, name: project.name, root: project.root,
         collapsed: collapsed.contains(project.id),
-        git: project.git,
+        git: git,
         sessions: (rows[project.id] ?? []).map { session in
           let status = WorkspaceSessionStatus(session.displayedStatus, unread: session.unread)
           let calls = snapshot?.subcallsBySession[session.id] ?? []

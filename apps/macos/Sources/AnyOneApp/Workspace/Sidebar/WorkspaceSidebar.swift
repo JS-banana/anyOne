@@ -464,7 +464,9 @@ struct WorkspaceSidebar: View {
                 .padding(.horizontal, 6)
                 .frame(height: 21)
                 .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
-                .help("项目根 · \(branch)")
+                .help(
+                  [group.git.worktree.map(WorkspaceDirectory.display), branch]
+                    .compactMap { $0 }.joined(separator: " · "))
               }
               Spacer(minLength: 0)
             }
@@ -476,7 +478,7 @@ struct WorkspaceSidebar: View {
           .accessibilityLabel(group.name)
           .accessibilityValue(
             [
-              group.collapsed ? "已折叠" : "已展开", branch.map { "项目根分支 \($0)" },
+              group.collapsed ? "已折叠" : "已展开", branch.map { "\(group.git.scope) 分支 \($0)" },
               point?.detail, WorkspaceDirectory.display(group.root),
             ]
             .compactMap { $0 }.joined(separator: "，")
@@ -523,7 +525,8 @@ struct WorkspaceSidebar: View {
             Button {
               openPickedDirectory(picked)
             } label: {
-              Label("在 \((picked.cwd as NSString).lastPathComponent) 新建…", systemImage: "plus")
+              let folder = picked.cwd.split(separator: "/").suffix(2).joined(separator: "/")
+              Label("在 \(WorkspaceDirectory.display(folder)) 新建…", systemImage: "plus")
                 .font(.system(size: 12, weight: .medium))
                 .lineLimit(1).truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -549,7 +552,7 @@ struct WorkspaceSidebar: View {
         if let point, point.status != .quiet {
           collapsedActivity(group, point: point)
         }
-        if group.git.isReady {
+        if group.git.isReady || group.git.failed || group.git.refreshing {
           WorkspaceGitSummaryRow(
             summary: group.git, branch: inline ? nil : branch,
             showsShortcut: group.sessions.contains { $0.id == state.content.selected }

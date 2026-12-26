@@ -49,6 +49,9 @@ pub struct ProjectSnapshot {
     pub id: i64,
     pub fields: store::ProjectFields,
     pub git: ProjectGitSnapshot,
+    pub git_cwd: Option<String>,
+    pub git_refreshing: bool,
+    pub git_revision: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -56,7 +59,9 @@ pub enum ProjectGitSnapshot {
     #[default]
     Unknown,
     NotRepository,
+    Failed,
     Ready {
+        worktree: String,
         branch: String,
         changed_files: usize,
         lines_added: u64,
@@ -312,6 +317,9 @@ impl State {
                     id: project.id,
                     fields: project.fields.clone(),
                     git: self.git_changes.snapshot(project.id),
+                    git_cwd: self.git_changes.directory(project.id).map(str::to_owned),
+                    git_refreshing: self.git_changes.refreshing(project.id),
+                    git_revision: self.git_changes.revision(project.id),
                 })
                 .collect(),
             profiles,

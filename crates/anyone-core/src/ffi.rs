@@ -225,6 +225,11 @@ pub struct AnyoneProjectSnapshot {
     pub changed_files: usize,
     pub lines_added: u64,
     pub lines_removed: u64,
+    /// Original launch directory; NULL means the project root is the fallback.
+    pub git_cwd: AnyoneText,
+    pub worktree: AnyoneText,
+    pub git_revision: u64,
+    pub git_refreshing: bool,
 }
 
 #[repr(u32)]
@@ -233,6 +238,7 @@ pub enum AnyoneGitState {
     AnyoneGitUnknown = 0,
     AnyoneGitNotRepository = 1,
     AnyoneGitReady = 2,
+    AnyoneGitFailed = 3,
 }
 
 #[repr(u32)]
@@ -265,6 +271,11 @@ pub struct AnyoneGitChangeList {
     pub files: *const AnyoneGitChange,
     pub file_count: usize,
     pub total_count: usize,
+    pub revision: u64,
+    pub cwd: AnyoneText,
+    pub worktree: AnyoneText,
+    pub branch: AnyoneText,
+    pub has_head: bool,
 }
 
 /// Effects of explicit CLI options. These flags do not describe the user's
@@ -921,6 +932,37 @@ pub unsafe extern "C" fn anyone_workspace_cached_changes(
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle and request output.
     unsafe { workspace::submit(ws, request, |ws| ws.list_changes(project_id, true)) }
+}
+
+/// Verify the original bytes of a listed file against the same checkout and
+/// revision immediately before opening it. Never reconstruct a displayed path.
+///
+/// # Safety
+/// Pass a live workspace or NULL, a readable path range and writable request.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_check_change(
+    ws: *const AnyoneWorkspace,
+    project_id: i64,
+    revision: u64,
+    path: *const u8,
+    len: usize,
+    request: *mut u64,
+) -> AnyoneStatus {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: the caller lends the range for this call. The command owns its path.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            let bytes = input(path, len).map_err(state::Error::Runtime)?;
+            if bytes.is_empty() || bytes.contains(&0) || revision == 0 {
+                return Err(state::Error::Invalid);
+            }
+            ws.check_change(
+                project_id,
+                revision,
+                std::ffi::OsStr::from_bytes(bytes).into(),
+            )
+        })
+    }
 }
 
 /// Verify a launch folder without creating a project or session. A project

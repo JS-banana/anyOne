@@ -74,6 +74,7 @@ pub(super) enum Action {
     ReorderProjects(Vec<i64>),
     RefreshGit(Vec<i64>),
     ListChanges(i64, bool),
+    CheckChange(i64, u64, PathBuf),
     Inspect(history::Query),
     ReopenSession(Option<Uuid>),
     AddProfile(String),
@@ -159,6 +160,15 @@ impl Workspace {
 
     pub fn list_changes(&self, project: i64, cached_only: bool) -> Result<CommandId, Error> {
         self.submit(Action::ListChanges(project, cached_only))
+    }
+
+    pub fn check_change(
+        &self,
+        project: i64,
+        revision: u64,
+        path: PathBuf,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::CheckChange(project, revision, path))
     }
 
     pub fn list_history(
@@ -454,6 +464,7 @@ impl State {
                 for id in projects {
                     if self.projects.iter().any(|p| p.id == id) {
                         self.git_changes.request(id, None, now);
+                        self.push.pending = true;
                     }
                 }
                 self.complete(request, Ok(Outcome::Done));
@@ -461,6 +472,10 @@ impl State {
             }
             Action::ListChanges(project, cached_only) => {
                 self.list_changes(request, project, cached_only);
+                return;
+            }
+            Action::CheckChange(project, revision, path) => {
+                self.complete(request, self.check_change(project, revision, &path));
                 return;
             }
             Action::Inspect(query) => {
@@ -594,6 +609,7 @@ impl State {
             | Action::ValidateDirectory(..)
             | Action::RefreshGit(_)
             | Action::ListChanges(..)
+            | Action::CheckChange(..)
             | Action::Inspect(..)
             | Action::ReopenSession(..)
             | Action::CreateSession(..)
@@ -809,6 +825,9 @@ impl State {
         match action {
             DirectoryAction::Add => {
                 let id = self.insert_project(directory.project.clone())?;
+                if self.focused.is_none() {
+                    self.select_git_directory(id, db_path(&directory.cwd)?);
+                }
                 if self
                     .directory_preview
                     .as_ref()

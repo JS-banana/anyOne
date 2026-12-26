@@ -63,7 +63,10 @@ extension MainWindow {
         guard let self, let project = self.snapshotValue?.projects.first(where: { $0.id == id })
         else { return }
         self.sidebarState.pickedDirectory = .init(project: id, root: project.root, cwd: url.path)
-        if self.selection == nil { self.projectContext = id }
+        if self.selection == nil {
+          self.projectContext = id
+          if project.git.refreshing == false { self.workspace?.submit(.refreshGit([id])) }
+        }
         self.revealProject(id)
         self.sidebarState.revealProject(id)
         self.updateWelcome()
