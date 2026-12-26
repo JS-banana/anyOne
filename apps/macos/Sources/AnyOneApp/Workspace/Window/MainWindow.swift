@@ -47,7 +47,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let terminalPane = WorkspaceTerminalPane()
   var agentEnd: AgentEnd? { terminalPane.agentEnd }
   var pendingContinuations = Set<WorkspaceSnapshot.FinishedRun>()
-  var endReview: (run: WorkspaceSnapshot.FinishedRun, plan: WorkspaceRecoveryPlan)?
+  var endReview: (run: WorkspaceSnapshot.FinishedRun, token: UUID, plan: WorkspaceRecoveryPlan)?
   private lazy var drawers = SubcallDrawerController { [weak self] in self?.logCommandSender }
   var subcallDrawer: WorkspaceSubcallDrawer? { drawers.drawer }
   private var changesPopover: WorkspaceChangesPopover? { panels.panel(.changes) }
@@ -1165,13 +1165,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
       let run = session.finishedRun, let workspace
     {
       if endReview?.run != run {
-        endReview = (run, .checking)
+        let token = UUID()
+        endReview = (run, token, .checking)
         workspace.submit(.inspectRecovery(run)) { [weak self] result in
-          guard let self, endReview?.run == run, selectedSession?.finishedRun == run else { return }
+          guard let self, endReview?.token == token, selectedSession?.finishedRun == run else {
+            return
+          }
           if case .success(.recovery(let plan)) = result {
-            endReview = (run, plan)
+            endReview = (run, token, plan)
           } else {
-            endReview = (run, .unavailable("未能检查原对话，请重试。"))
+            endReview = (run, token, .unavailable("未能检查原对话，请重试。"))
           }
           updateSessionBanner()
         }
@@ -1690,8 +1693,12 @@ extension MainWindow {
         self.revealProject(project)
         self.selectSession(id)
       case .failure(let error):
-        guard self.window.isVisible else { return }
-        if self.historyPopover == nil { self.openHistory() }
+        guard self.window.isVisible, self.selectionRevision == revision else { return }
+        if let history = self.historyPopover?.state {
+          history.search(history.filter)
+        } else {
+          self.openHistory()
+        }
         self.historyPopover?.state.setReopenError(error)
       default: break
       }

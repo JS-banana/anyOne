@@ -1302,6 +1302,15 @@ fn finished_actions_recheck_live_calls_and_keep_pending_reopen_in_its_project() 
     state.tick_finish();
     assert!(state.inventory.listing);
     state.listed(Ok(vec![]));
+    assert!(state.closing.finishing(owner) && state.inventory.listing);
+    let Some(Message::Inspected(request, report)) = state
+        .mailbox
+        .receive(Some(Instant::now() + Duration::from_secs(3)))
+        .unwrap()
+    else {
+        panic!("expected final transcript review")
+    };
+    state.inspected(request, report);
     assert!(
         matches!(errors.lock().unwrap().last(), Some((3, Ok(Outcome::Session(id)))) if *id == owner)
     );

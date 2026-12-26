@@ -431,6 +431,12 @@ impl State {
                 self.inspect(request, query);
                 return;
             }
+            Action::ReopenSession(target) => {
+                if let Err(error) = self.check_archive(request, target) {
+                    self.complete(request, Err(error));
+                }
+                return;
+            }
             action => self.apply(action),
         };
         self.complete_user(request, result);
@@ -527,7 +533,6 @@ impl State {
                 s.visible = visible;
             }
             Action::CloseSession(uuid) => self.close_session(uuid)?,
-            Action::ReopenSession(uuid) => return self.reopen_session(uuid).map(Outcome::Session),
             Action::RenameSession(uuid, title) => {
                 let index = self.index(uuid)?;
                 let s = &mut self.sessions[index];
@@ -553,6 +558,7 @@ impl State {
             | Action::RefreshGit(_)
             | Action::ListChanges(..)
             | Action::Inspect(..)
+            | Action::ReopenSession(..)
             | Action::CreateSession(..)
             | Action::ResolveLaunch(..)
             | Action::RestartDaemon { .. }

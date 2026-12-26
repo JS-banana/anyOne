@@ -854,6 +854,14 @@ impl Store {
         Ok(sessions)
     }
 
+    pub(crate) fn archived_session(&self, id: &str) -> Result<Session, Error> {
+        Ok(self.conn.query_row(
+            &format!("{SELECT_SESSION} WHERE id = ?1 AND archived_at IS NOT NULL"),
+            [id],
+            read_session,
+        )?)
+    }
+
     pub(crate) fn latest_archived(
         &self,
         project: Option<i64>,

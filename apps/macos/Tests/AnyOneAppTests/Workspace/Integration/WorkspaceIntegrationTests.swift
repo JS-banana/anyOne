@@ -69,19 +69,24 @@ struct WorkspaceIntegrationTests {
 
       _ = try await submit(.closeSession(id), to: workspace)
       try await poll { workspace.snapshot?.hasArchivedSessions == true }
-      _ = try await submit(.reopenSession(id), to: workspace)
       let native = VisibleWorkspaceWindow(
         contentRect: .init(x: 0, y: 0, width: 900, height: 600),
         styleMask: .borderless, backing: .buffered, defer: false)
       native.instance = .isolated(61)
       let main = MainWindow(size: native.frame.size, nativeWindow: native)
       main.connect(workspace)
-      main.selectSession(id)
-      try await poll { main.selectedSession?.adopted == true }
-      #expect(main.selectedSession?.coreID == nil)
+      @MainActor func chooseFromHistory() async throws {
+        main.openHistory()
+        let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
+        try await poll { !history.state.loading }
+        let item = try #require(history.state.rows.first)
+        #expect(item.id == id && item.recovery == .choosePreset)
+        history.state.open(id)
+        try await poll { main.pickingProfile }
+      }
       let agy = try #require(workspace.snapshot?.profiles.first { $0.agentKind == "agy" })
       #expect(agy.launchRisks == 0 && agy.extraArgs.isEmpty)
-      main.recoverSelectedSession(nil)
+      try await chooseFromHistory()
       let picker = try #require(panel(LaunchPopover.self, in: main)?.state)
       let target = try #require(picker.directory)
       var relation = FileManager.URLRelationship.other
@@ -92,18 +97,18 @@ struct WorkspaceIntegrationTests {
       try await poll { !main.pickingProfile }
       _ = try await submit(
         .updateProfile(agy.id, .extraArgs, "--dangerously-skip-permissions"), to: workspace)
-      main.recoverSelectedSession(nil)
+      try await chooseFromHistory()
       let risky = try #require(panel(LaunchPopover.self, in: main)?.state)
       risky.select(agy.id)
       #expect(risky.selected?.launchRisks == UInt32(ANYONE_LAUNCH_BYPASS))
       risky.start()
       try await poll { native.attachedSheet != nil }
-      #expect(workspace.snapshot?.sessions.count == 1)
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
       native.endSheet(try #require(native.attachedSheet), returnCode: .alertFirstButtonReturn)
       try await poll { native.attachedSheet == nil }
       _ = try await submit(.setAppActive(true), to: workspace)
-      #expect(workspace.snapshot?.sessions.count == 1)
-      #expect(main.selectedSession?.lifecycle == AnyoneDormant.rawValue)
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
+      #expect(main.canReopenLatest && main.selection == nil)
       await main.stop()
       await workspace.shutdown()
       native.close()

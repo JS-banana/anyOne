@@ -54,11 +54,15 @@ impl From<Result<RecoveryMode, LaunchError>> for RecoveryPlan {
 pub(super) enum Query {
     History(Option<i64>, String),
     Ended(Uuid, i64),
+    Reopen(Uuid, i64, u64),
+    Commit(Uuid, i64),
 }
 
 pub(super) enum Report {
     History(Vec<ArchivedSession>),
     Ended(Uuid, i64, RecoveryPlan),
+    Reopen(Uuid, i64, u64, Result<RecoveryMode, LaunchError>),
+    Commit(Result<RecoveryMode, LaunchError>),
 }
 
 struct Record {
@@ -83,16 +87,54 @@ impl Drop for Inspections {
 }
 
 impl State {
+    fn archive_record(&self, uuid: Uuid) -> Result<store::Session, Error> {
+        self.store
+            .archived_session(uuid_text(&uuid))
+            .map_err(|error| match error {
+                store::Error::NotFound => Error::NotFound,
+                other => other.into(),
+            })
+    }
+
+    pub(super) fn check_archive(
+        &mut self,
+        request: CommandId,
+        target: Option<Uuid>,
+    ) -> Result<(), Error> {
+        let (uuid, archived) = if let Some(uuid) = target {
+            if self.index(uuid).is_ok() {
+                self.complete(request, Ok(Outcome::Session(uuid)));
+                return Ok(());
+            }
+            let row = self.archive_record(uuid)?;
+            (uuid, row.archived_at.ok_or(Error::NotFound)?)
+        } else {
+            let (id, archived) = self.store.latest_archived(None)?.ok_or(Error::NotFound)?;
+            (stored_uuid(&id)?, archived)
+        };
+        self.inspect(
+            request,
+            Query::Reopen(uuid, archived, self.history_revision),
+        );
+        Ok(())
+    }
+
     pub(super) fn inspect(&mut self, request: CommandId, query: Query) {
         // A search and an end page can be open in quick succession. Keep
         // only the latest waiting request of each kind, plus one active read.
-        if let Some(i) = self.inspections.pending.iter().position(|(_, queued)| {
-            std::mem::discriminant(queued) == std::mem::discriminant(&query)
-        }) && let Some((old, _)) = self.inspections.pending.remove(i)
+        if matches!(query, Query::History(..) | Query::Ended(..))
+            && let Some(i) = self.inspections.pending.iter().position(|(_, queued)| {
+                std::mem::discriminant(queued) == std::mem::discriminant(&query)
+            })
+            && let Some((old, _)) = self.inspections.pending.remove(i)
         {
             self.complete(old, Err(Error::Invalid));
         }
-        self.inspections.pending.push_back((request, query));
+        if matches!(query, Query::Commit(..)) {
+            self.inspections.pending.push_front((request, query));
+        } else {
+            self.inspections.pending.push_back((request, query));
+        }
         self.start_inspection();
     }
 
@@ -100,6 +142,7 @@ impl State {
         while self.inspections.worker.is_none()
             && let Some((request, query)) = self.inspections.pending.pop_front()
         {
+            let committing = matches!(query, Query::Commit(..));
             let result = self.inspection_records(&query).and_then(|rows| {
                 let variables = self.hydrated.as_ref().map_or_else(
                     || env::launch_environment(&self.home, ""),
@@ -122,18 +165,24 @@ impl State {
                             if mailbox.is_stopped() {
                                 return;
                             }
-                            let recovery = agents::inspect_recovery(
+                            let checked = agents::inspect_recovery(
                                 &row,
                                 variables.clone(),
                                 &mut transcripts,
                                 position,
-                            )
-                            .into();
-                            if let Query::Ended(_, run) = query {
-                                let _ = mailbox.send(Message::Inspected(
-                                    request,
-                                    Report::Ended(uuid, run, recovery),
-                                ));
+                            );
+                            let report = match query {
+                                Query::Ended(_, run) => {
+                                    Some(Report::Ended(uuid, run, checked.into()))
+                                }
+                                Query::Commit(..) => Some(Report::Commit(checked)),
+                                Query::Reopen(_, archived, revision) => {
+                                    Some(Report::Reopen(uuid, archived, revision, checked))
+                                }
+                                Query::History(..) => None,
+                            };
+                            if let Some(report) = report {
+                                let _ = mailbox.send(Message::Inspected(request, report));
                                 return;
                             }
                             sessions.push(ArchivedSession {
@@ -147,7 +196,7 @@ impl State {
                                 effort: row.launch.effort,
                                 created_at: row.created_at,
                                 archived_at: row.archived_at.expect("history rows are archived"),
-                                recovery,
+                                recovery: checked.into(),
                             });
                         }
                         let _ =
@@ -156,6 +205,7 @@ impl State {
             });
             match result {
                 Ok(worker) => self.inspections.worker = Some(worker),
+                Err(error) if committing => self.finish_checked(request, Err(error)),
                 Err(error) => self.complete(request, Err(error)),
             }
         }
@@ -170,6 +220,23 @@ impl State {
                 request,
                 sessions: &sessions,
             }),
+            Report::Commit(result) => {
+                self.finish_checked(request, result.map(|_| ()).map_err(Error::Launch))
+            }
+            Report::Reopen(uuid, archived, revision, result) => {
+                let result = result.map_err(Error::Launch).and_then(|_| {
+                    if revision != self.history_revision
+                        || self.index(uuid).is_ok()
+                        || self.archive_record(uuid)?.archived_at != Some(archived)
+                    {
+                        return Err(Error::Invalid);
+                    }
+                    self.restore_archive(uuid)?;
+                    self.push_snapshot();
+                    Ok(Outcome::Session(uuid))
+                });
+                self.complete(request, result);
+            }
             Report::Ended(uuid, run, plan) => {
                 let result = self.index(uuid).and_then(|index| {
                     let current = &self.sessions[index];
@@ -186,7 +253,26 @@ impl State {
 
     fn inspection_records(&self, query: &Query) -> Result<Vec<Record>, Error> {
         match query {
-            Query::Ended(uuid, run) => {
+            Query::Reopen(uuid, archived, revision) => {
+                let row = self.archive_record(*uuid)?;
+                if *revision != self.history_revision || row.archived_at != Some(*archived) {
+                    return Err(Error::Invalid);
+                }
+                if let (Some(pid), Some(start)) = (row.pid, row.pid_started_at)
+                    && crate::observe::start_time(pid as i32)
+                        .map_err(|_| Error::OldProcessUnavailable)?
+                        == Some(start)
+                {
+                    return Err(Error::OldProcessRunning);
+                }
+                Ok(vec![Record {
+                    uuid: *uuid,
+                    position: self.store.primary_checkpoint(&row)?,
+                    row,
+                    project_name: String::new(),
+                }])
+            }
+            Query::Ended(uuid, run) | Query::Commit(uuid, run) => {
                 let s = &self.sessions[self.index(*uuid)?];
                 if s.finished_run() != Some(*run) || s.displaced {
                     return Err(Error::Invalid);
@@ -250,17 +336,7 @@ impl State {
         Ok(sessions)
     }
 
-    pub(super) fn reopen_session(&mut self, uuid: Option<Uuid>) -> Result<Uuid, Error> {
-        let uuid = match uuid {
-            Some(uuid) => uuid,
-            None => {
-                let (id, _) = self.store.latest_archived(None)?.ok_or(Error::NotFound)?;
-                stored_uuid(&id)?
-            }
-        };
-        if self.index(uuid).is_ok() {
-            return Ok(uuid);
-        }
+    pub(super) fn restore_archive(&mut self, uuid: Uuid) -> Result<(), Error> {
         let reopened =
             self.store
                 .reopen_session(uuid_text(&uuid))
@@ -269,7 +345,7 @@ impl State {
                     error => error.into(),
                 })?;
         self.restore_reopened(uuid, reopened);
-        Ok(uuid)
+        Ok(())
     }
 
     pub(super) fn restore_reopened(&mut self, uuid: Uuid, reopened: store::ReopenedSession) {

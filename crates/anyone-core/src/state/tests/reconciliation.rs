@@ -580,7 +580,19 @@ fn adopts_live_worktree_sessions_after_the_database_is_lost_or_rebuilt() {
     drop(client);
     let mut client = f.open();
     let reopen = client.workspace.reopen_session(Some(uuid)).unwrap();
-    assert_eq!(client.result(reopen).unwrap(), Outcome::Session(uuid));
+    assert!(matches!(
+        client.result(reopen),
+        Err(Error::Launch(crate::agents::LaunchError::UnknownLaunch))
+    ));
+    assert!(row(&f.home, uuid).archived.is_some());
+    drop(client);
+    // A previously reopened legacy row is protected by the dispatch guard too.
+    store::Store::open_at(&f.home)
+        .unwrap()
+        .0
+        .reopen_session(model::uuid_text(&uuid))
+        .unwrap();
+    let mut client = f.open();
     let focus = client.workspace.focus(uuid).unwrap();
     assert!(matches!(
         client.result(focus),

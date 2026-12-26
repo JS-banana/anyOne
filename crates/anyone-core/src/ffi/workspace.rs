@@ -540,6 +540,13 @@ impl ForeignCallback {
                             event.uuid = uuid.into();
                         }
                     }
+                    Err(state::Error::Launch(error)) => {
+                        let detail = error.to_string();
+                        event.status = state::Error::Launch(error).into();
+                        event.error_detail = AnyoneText::borrowed(&detail);
+                        send(&event);
+                        return;
+                    }
                     Err(state::Error::InvalidProfile(error)) => {
                         event.status = AnyoneStatus::AnyoneInvalidArgument;
                         event.error_detail = AnyoneText::borrowed(&error.reason);

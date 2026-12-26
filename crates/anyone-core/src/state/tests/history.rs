@@ -148,6 +148,12 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
                 RecoveryPlan::Resume
             }
         );
+        if unavailable {
+            let request = client.workspace.reopen_session(Some(uuid)).unwrap();
+            assert!(matches!(client.result(request), Err(Error::Launch(_))));
+            assert!(row(&f.home, uuid).archived.is_some());
+            continue;
+        }
         for _ in 0..2 {
             let request = client.workspace.reopen_session(Some(uuid)).unwrap();
             assert_eq!(client.result(request).unwrap(), Outcome::Session(uuid));
@@ -163,30 +169,17 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
         );
         assert_eq!(snap.sessions.iter().filter(|s| s.uuid == uuid).count(), 1);
         let focus = client.workspace.focus(uuid).unwrap();
-        if unavailable {
-            assert!(matches!(client.result(focus), Err(Error::Launch(_))));
-            assert_eq!(row(&f.home, uuid).state, "Dormant");
-        } else {
-            assert!(matches!(
-                client.result(focus),
-                Err(Error::Runtime(RuntimeError::System))
-            ));
-        }
+        assert!(matches!(
+            client.result(focus),
+            Err(Error::Runtime(RuntimeError::System))
+        ));
     }
     let reopen = client.workspace.reopen_session(Some(missing_cwd)).unwrap();
-    assert_eq!(
-        client.result(reopen).unwrap(),
-        Outcome::Session(missing_cwd)
-    );
-    let focus = client.workspace.focus(missing_cwd).unwrap();
     assert!(matches!(
-        client.result(focus),
+        client.result(reopen),
         Err(Error::Launch(LaunchError::CwdUnavailable))
     ));
-    assert_eq!(
-        row(&f.home, missing_cwd).error.as_deref(),
-        Some("会话原来的工作目录不可用")
-    );
+    assert!(row(&f.home, missing_cwd).archived.is_some());
     let request = client
         .workspace
         .reopen_session(Some(crate::test_support::uuid()))
@@ -194,6 +187,46 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
     assert!(matches!(client.result(request), Err(Error::NotFound)));
     drop(client);
     wire.join().unwrap();
+}
+
+#[test]
+fn stale_history_and_latest_requests_cannot_unarchive_an_unverified_conversation() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut store = store::Store::open_at(&f.home).unwrap().0;
+    let project = add_project(&mut store, &f.project, "history");
+    let uuid = exited(&mut store, project, &f.project, 1);
+    let path = f
+        .home
+        .join(format!(".claude/projects/example/{VENDOR}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        format!("{{\"type\":\"user\",\"sessionId\":\"{VENDOR}\"}}\n"),
+    )
+    .unwrap();
+    store
+        .bind_vendor_session(model::uuid_text(&uuid), Some(VENDOR), path.to_str())
+        .unwrap();
+    store.archive_session(model::uuid_text(&uuid), 99).unwrap();
+    drop(store);
+    let mut client = f.open();
+    assert_eq!(
+        history(&mut client, None, "")[0].recovery,
+        RecoveryPlan::Resume
+    );
+    let moved = path.with_extension("moved");
+    fs::rename(&path, &moved).unwrap();
+    for target in [Some(uuid), None] {
+        let action = client.workspace.reopen_session(target).unwrap();
+        assert!(matches!(client.result(action), Err(Error::Launch(_))));
+        assert_eq!(row(&f.home, uuid).archived, Some(99));
+        assert!(remote_list(&f.home).is_empty());
+    }
+    fs::rename(moved, path).unwrap();
+    let retry = client.workspace.reopen_session(None).unwrap();
+    assert_eq!(client.result(retry).unwrap(), Outcome::Session(uuid));
 }
 
 #[test]
@@ -451,7 +484,7 @@ fn reopening_a_failed_launch_preserves_the_session_marker_check() {
             Ok(SessionProcess::Running)
         )
     });
-    state.reopen_session(Some(uuid)).unwrap();
+    state.restore_archive(uuid).unwrap();
     let s = &state.sessions[0];
     assert_eq!(s.row.dispatched_at, Some(1));
     assert!(!s.row.spawn_uncertain);
@@ -460,7 +493,7 @@ fn reopening_a_failed_launch_preserves_the_session_marker_check() {
     assert!(state.recovery.is_some() && remote_list(&f.home).is_empty());
 
     state.scan_session = |_| panic!("an observed exit must not scan processes");
-    state.reopen_session(Some(observed)).unwrap();
+    state.restore_archive(observed).unwrap();
     state.command(2, Action::Focus(observed, Instant::now()));
     state.tick_recovery();
     finish_test_launch(&mut state);
@@ -492,12 +525,11 @@ fn reopening_checks_an_adopted_fingerprint_before_an_unavailable_cwd() {
     drop(store);
     let mut client = f.open();
     let reopen = client.workspace.reopen_session(Some(uuid)).unwrap();
-    assert_eq!(client.result(reopen).unwrap(), Outcome::Session(uuid));
-    let focus = client.workspace.focus(uuid).unwrap();
     assert!(matches!(
-        client.result(focus),
+        client.result(reopen),
         Err(Error::OldProcessRunning)
     ));
+    assert_eq!(row(&f.home, uuid).archived, Some(1));
     assert!(remote_list(&f.home).is_empty());
     let saved = row(&f.home, uuid);
     assert_eq!((saved.pid, saved.started), (Some(pid), Some(started)));
@@ -758,7 +790,14 @@ fn unobserved_child_keeps_its_pty_across_exit_archive_reopen_and_reattach() {
 fn failed_archive_and_reopen_preserve_both_output_rings_across_app_restart() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
-    script(&f.bin.join("claude"), "printf 'first screen'");
+    script(
+        &f.bin.join("claude"),
+        r#"
+        /bin/mkdir -p "$HOME/.claude/projects/fixture"
+        printf '{"sessionId":"%s","type":"user"}\n' "$ANYONE_SESSION_ID" > "$HOME/.claude/projects/fixture/$ANYONE_SESSION_ID.jsonl"
+        printf 'first screen'
+    "#,
+    );
     script(&f.bin.join("pi"), "printf 'second screen'");
     f.warm();
     let mut client = f.open();
@@ -849,6 +888,8 @@ fn a_marked_tool_in_a_new_group_blocks_both_actions_until_it_exits() {
             }
         '
         while [ ! -s "$HOME/worker" ]; do /bin/sleep .02; done
+        /bin/mkdir -p "$HOME/.claude/projects/fixture"
+        printf '{"sessionId":"%s","type":"user"}\n' "$ANYONE_SESSION_ID" > "$HOME/.claude/projects/fixture/$ANYONE_SESSION_ID.jsonl"
         printf 'leader ended'
     "#,
     );
@@ -1038,6 +1079,11 @@ fn manual_resume_takes_precedence_over_the_same_automatic_archive() {
 }
 
 #[test]
+fn losing_the_transcript_during_reservation_preserves_the_final_screen() {
+    while_reserving(Decision::LostTranscript);
+}
+
+#[test]
 fn manual_batch_preempts_an_overlapping_automatic_archive_as_a_whole() {
     while_reserving(Decision::Batch);
 }
@@ -1046,6 +1092,7 @@ fn manual_batch_preempts_an_overlapping_automatic_archive_as_a_whole() {
 enum Decision {
     Disable,
     Resume,
+    LostTranscript,
     Batch,
 }
 
@@ -1061,6 +1108,8 @@ fn while_reserving(decision: Decision) {
     let (observed, reserved) = mpsc::channel();
     let (advance, proceed) = mpsc::channel();
     let (resolved, acknowledged) = mpsc::channel();
+    let records = f.home.join(".claude/projects/example");
+    let directory = records.clone();
     let peer = thread::spawn(move || {
         let mut conn = accepted_version(
             listener,
@@ -1077,6 +1126,13 @@ fn while_reserving(decision: Decision) {
             panic!("expected spawn")
         };
         let pid = std::process::id() as i32;
+        fs::create_dir_all(&directory).unwrap();
+        let key = model::uuid_text(&uuid);
+        fs::write(
+            directory.join(format!("{key}.jsonl")),
+            format!("{{\"type\":\"user\",\"sessionId\":\"{key}\"}}\n"),
+        )
+        .unwrap();
         reply(
             &mut conn,
             Wire::Spawned {
@@ -1167,7 +1223,9 @@ fn while_reserving(decision: Decision) {
             }
             None
         }
-        Decision::Resume => Some(client.workspace.finish_exited(vec![run], true).unwrap()),
+        Decision::Resume | Decision::LostTranscript => {
+            Some(client.workspace.finish_exited(vec![run], true).unwrap())
+        }
         Decision::Batch => Some(
             client
                 .workspace
@@ -1179,6 +1237,10 @@ fn while_reserving(decision: Decision) {
     // the user's decision before the delayed reservation reply arrives.
     let fence = client.workspace.set_system_metrics(false).unwrap();
     client.result(fence).unwrap();
+    if matches!(decision, Decision::LostTranscript) {
+        let path = records.join(format!("{}.jsonl", model::uuid_text(&id)));
+        fs::rename(&path, path.with_extension("moved")).unwrap();
+    }
     advance.send(()).unwrap();
     let result = manual.map(|r| client.result(r));
     let committed = acknowledged.recv_timeout(WAIT).unwrap();
@@ -1196,6 +1258,12 @@ fn while_reserving(decision: Decision) {
             let saved = row(&f.home, id);
             assert_eq!(saved.state, "Dormant");
             assert!(saved.archived.is_none() && row(&f.home, local).archived.is_none());
+        }
+        Decision::LostTranscript => {
+            assert!(!committed, "a missing transcript must cancel the release");
+            assert!(matches!(result, Some(Err(Error::Launch(_)))));
+            assert_eq!(row(&f.home, id).state, "Exited");
+            assert_eq!(row(&f.home, id).archived, None);
         }
         Decision::Batch => {
             assert!(matches!(result, Some(Ok(Outcome::Done))), "{result:?}");

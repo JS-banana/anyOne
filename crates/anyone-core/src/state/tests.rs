@@ -755,10 +755,18 @@ fn a_released_uuid_archives_once_with_or_without_a_queued_exit() {
         assert_eq!(exit, exit_queued.then_some(17));
         assert!(dispatch.is_some());
         let reopen = client.workspace.reopen_session(Some(uuid)).unwrap();
-        assert_eq!(client.result(reopen).unwrap(), Outcome::Session(uuid));
-        let (reopened, ..) = client
-            .snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
-        assert_eq!(reopened.history_revision, 2);
+        if exit_queued {
+            assert_eq!(client.result(reopen).unwrap(), Outcome::Session(uuid));
+            let (reopened, ..) = client
+                .snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+            assert_eq!(reopened.history_revision, 2);
+        } else {
+            assert!(matches!(
+                client.result(reopen),
+                Err(Error::OldProcessRunning)
+            ));
+            assert!(row(&f.home, uuid).archived.is_some());
+        }
         let saved = row(&f.home, uuid);
         assert_eq!(saved.pid, (!exit_queued).then_some(std::process::id()));
         assert_eq!(saved.started.is_some(), !exit_queued);
@@ -770,16 +778,11 @@ fn a_released_uuid_archives_once_with_or_without_a_queued_exit() {
             )
             .unwrap();
         assert_eq!(dispatch.is_some(), !exit_queued);
-        let focus = client.workspace.focus(uuid).unwrap();
         if exit_queued {
+            let focus = client.workspace.focus(uuid).unwrap();
             assert!(matches!(
                 client.result(focus),
                 Err(Error::Runtime(RuntimeError::System))
-            ));
-        } else {
-            assert!(matches!(
-                client.result(focus),
-                Err(Error::OldProcessRunning)
             ));
         }
         drop(client);

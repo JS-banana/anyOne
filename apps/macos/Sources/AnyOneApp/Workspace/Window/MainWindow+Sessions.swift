@@ -104,32 +104,25 @@ extension MainWindow {
       }
       pendingContinuations.insert(run)
       let revision = advanceSelectionRevision()
-      // Do not release the retained screen on the strength of an old preview.
-      workspace.submit(.inspectRecovery(run)) { [weak self, weak workspace] check in
+      // The core rechecks the transcript after reserving the retained screen.
+      workspace.submit(.finishExited([run], reopen: true)) { [weak self] result in
         guard let self else { return }
-        guard let workspace, window.isVisible, selectionRevision == revision,
-          selectedSession?.finishedRun == run, window.attachedSheet == nil,
-          case .success(.recovery(let plan)) = check, plan == end.recovery
-        else {
-          pendingContinuations.remove(run)
-          if selectedSession?.finishedRun == run {
-            endReview = nil
-            updateSessionBanner()
+        self.pendingContinuations.remove(run)
+        guard self.window.isVisible, self.selectionRevision == revision else { return }
+        switch result {
+        case .success(.session(let id)) where id == run.id:
+          self.revealProject(session.projectID)
+          self.selectSession(id)
+        case .failure(let error)
+        where error.status == AnyoneLaunchError.rawValue
+          || error.status == AnyoneRecoveryCwdUnavailable.rawValue:
+          if self.selectedSession?.finishedRun == run {
+            self.endReview = nil
+            self.updateSessionBanner()
           }
-          return
-        }
-        workspace.submit(.finishExited([run], reopen: true)) { [weak self] result in
-          guard let self else { return }
-          self.pendingContinuations.remove(run)
-          guard self.window.isVisible, self.selectionRevision == revision else { return }
-          switch result {
-          case .success(.session(let id)) where id == run.id:
-            self.revealProject(session.projectID)
-            self.selectSession(id)
-          case .failure(let error):
-            self.showCommandError("无法继续对话", Self.finishedError(error))
-          default: break
-          }
+        case .failure(let error):
+          self.showCommandError("无法继续对话", Self.finishedError(error))
+        default: break
         }
       }
     }

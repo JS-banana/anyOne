@@ -208,9 +208,11 @@ extension WorkspaceIntegrationTests {
       #expect(main.selectedSession?.coreID == core && workspace.snapshot?.sessions.count == 1)
       main.performEndAction(.archive, for: original.run)
       try await poll { main.canReopenLatest && main.selection == nil }
-      main.openHistory()
+      main.reopenSession(nil)
+      try await poll { main.historyHasKeyWindow && main.canReopenLatest }
       let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
       try await poll { !history.state.loading }
+      #expect(workspace.snapshot?.sessions.isEmpty == true && history.state.reopenError != nil)
       let row = try #require(history.state.rows.first)
       #expect(row.id == id && row.cwd == cwd.path && row.recovery.needsReview)
       history.state.open(id)
