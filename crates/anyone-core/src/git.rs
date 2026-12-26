@@ -221,6 +221,7 @@ impl Probe<'_> {
                 let selected = self.capture(
                     Command::new("/usr/bin/xcode-select")
                         .arg("-p")
+                        .stdin(Stdio::null())
                         .env_clear()
                         .envs(self.env.iter().map(|(key, value)| (key, value))),
                 )?;
@@ -320,33 +321,43 @@ impl Probe<'_> {
     }
 
     fn git_output(&self, git: &Path, dir: &Path, args: &[&str]) -> Option<(ExitStatus, Vec<u8>)> {
-        self.capture_output(
-            Command::new(git)
-                .arg("--no-optional-locks")
-                .args(["-c", "core.fsmonitor=false"])
-                .arg("-C")
-                .arg(dir)
-                .args(args)
-                .env_clear()
-                // Git tracing (including Trace2) can write to inherited file paths.
-                .envs(
-                    self.env
-                        .iter()
-                        .filter(|(key, _)| !key.as_bytes().starts_with(b"GIT_TRACE"))
-                        .map(|(key, value)| (key, value)),
-                )
-                // Identify `dir`, not a repository selected by an ambient override.
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_COMMON_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .env_remove("GIT_OBJECT_DIRECTORY")
-                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-                .env_remove("GIT_NAMESPACE")
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_OPTIONAL_LOCKS", "0"),
-        )
+        self.capture_output(self.git_command(git, dir).args(args))
+    }
+
+    fn git_command(&self, git: &Path, dir: &Path) -> Command {
+        let mut command = Command::new(git);
+        command
+            .stdin(Stdio::null())
+            .arg("--no-optional-locks")
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "diff.autoRefreshIndex=false",
+            ])
+            .arg("-C")
+            .arg(dir)
+            .env_clear()
+            // Git tracing (including Trace2) can write to inherited file paths.
+            .envs(
+                self.env
+                    .iter()
+                    .filter(|(key, _)| !key.as_bytes().starts_with(b"GIT_TRACE"))
+                    .map(|(key, value)| (key, value)),
+            )
+            // Identify `dir`, not a repository selected by an ambient override.
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_NAMESPACE")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_ALLOW_PROTOCOL", "");
+        command
     }
 
     fn capture(&self, command: &mut Command) -> Option<Vec<u8>> {
@@ -364,7 +375,6 @@ impl Probe<'_> {
             return None;
         }
         let child = command
-            .stdin(Stdio::null())
             .stdout(writer)
             .stderr(Stdio::null())
             .process_group(0)

@@ -11,17 +11,30 @@ fn parses_porcelain_and_numstat_records() {
             "# branch.oid deadbeef\0# branch.head topic\0# branch.ab +1 -0\0",
             "1 .M N... 100644 100644 100644 a b space and\nnewline\0",
             "1 .D N... 100644 100644 000000 a b deletion\0",
-            "2 R. N... 100644 100644 100644 a b R100 renamed\0? old\nname\0",
-            "2 C. N... 100644 100644 100644 a b C100 copied\0source\0",
             "u DU N... 100644 000000 100644 000000 a b c conflict\0",
             "? untracked\0! ignored\0",
         )
         .as_bytes(),
     )
     .unwrap();
-
     assert_eq!(status.head, b"topic");
-    assert_eq!(status.files.len(), 6);
+    apply_diff(
+        b":100644 100644 a 0 M\0space and\nnewline\0\
+        :100644 000000 a 0 D\0deletion\0\
+        :100644 100644 a a R100\0? old\nname\0renamed\0\
+        :100644 100644 a a C100\0source\0copied\0\
+        :100644 100644 a 0 M\0unchanged\0\
+        :100644 100644 a 0 M\0bad\xff\0\
+        4\t3\tspace and\nnewline\0\
+        0\t2\tdeletion\0\
+        -\t-\t\0source\0copied\0\
+        1\t2\t\0? old\nname\0renamed\0\
+        2\t1\tbad\xff\0",
+        &mut status,
+        |_, _| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(status.files.len(), 7);
     assert_eq!(status.files[Path::new("copied")].kind, ChangeKind::Copied);
     assert_eq!(
         status.files[Path::new("conflict")].kind,
@@ -34,20 +47,16 @@ fn parses_porcelain_and_numstat_records() {
         ChangeKind::Untracked
     );
     assert_eq!(
-        apply_numstat(
-            b"4\t3\tspace and\nnewline\0-\t-\tcopied\0\x31\t2\t\0? old\nname\0renamed\0",
-            &mut status.files,
-        ),
-        Some((5, 5))
-    );
-    assert_eq!(
         status.files[Path::new("space and\nnewline")].lines,
         Some((4, 3))
     );
     assert_eq!(status.files[Path::new("renamed")].lines, Some((1, 2)));
     assert_eq!(status.files[Path::new("copied")].lines, None);
+    assert_eq!(
+        status.files[Path::new(OsStr::from_bytes(b"bad\xff"))].lines,
+        Some((2, 1))
+    );
 }
-
 struct Repo {
     temp: tempfile::TempDir,
     env: Vec<(OsString, OsString)>,
@@ -173,6 +182,123 @@ fn collects_real_working_tree_changes_with_ambient_git_overrides() {
             ("new folder/two", ChangeKind::Untracked, Some((0, 0)), true),
         ]
     );
+}
+
+#[test]
+fn a_staged_edit_cancelled_by_the_worktree_has_no_net_change() {
+    let repo = Repo::new();
+    repo.write("stable", b"original\n");
+    repo.run(&["add", "."]);
+    repo.run(&["commit", "-qm", "base"]);
+    repo.write("stable", b"in the index\n");
+    repo.write("temporary", b"not in the final tree\n");
+    repo.run(&["add", "."]);
+    repo.write("stable", b"original\n");
+    fs::remove_file(repo.path().join("temporary")).unwrap();
+    let summary = repo.collect();
+    assert_eq!((summary.lines_added, summary.lines_removed), (0, 0));
+    assert_eq!(summary.files, vec![]);
+    assert_eq!(summary.changed_files, 0);
+
+    // A mode-only change and an empty file really do change the tree.
+    fs::set_permissions(
+        repo.path().join("stable"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    repo.write("empty", b"");
+    repo.run(&["add", "empty"]);
+    let summary = repo.collect();
+    assert_eq!(summary.changed_files, 2);
+    assert_eq!(summary.files[0].kind, ChangeKind::Added);
+    assert_eq!(summary.files[1].kind, ChangeKind::Modified);
+    assert_eq!((summary.lines_added, summary.lines_removed), (0, 0));
+}
+
+#[test]
+fn a_staged_rename_followed_by_removal_is_a_deletion_of_the_original() {
+    let repo = Repo::new();
+    repo.write("before", b"original\n");
+    repo.run(&["add", "."]);
+    repo.run(&["commit", "-qm", "base"]);
+    repo.run(&["mv", "before", "after"]);
+    fs::remove_file(repo.path().join("after")).unwrap();
+    let summary = repo.collect();
+    assert_eq!(summary.changed_files, 1);
+    let change = &summary.files[0];
+    assert_eq!(change.kind, ChangeKind::Deleted);
+    assert_eq!(change.path, Path::new("before"));
+    assert_eq!(change.lines, Some((0, 1)));
+    assert!(!change.available);
+}
+
+#[test]
+fn conflicts_survive_a_clean_worktree_and_never_count_conflict_markers() {
+    let repo = Repo::new();
+    repo.write("both", b"shared\n");
+    repo.run(&["add", "."]);
+    repo.run(&["commit", "-qm", "base"]);
+    repo.run(&["switch", "-qc", "topic"]);
+    repo.write("both", b"topic\n");
+    repo.run(&["commit", "-qam", "topic"]);
+    repo.run(&["switch", "-q", "test"]);
+    repo.write("both", b"ours\n");
+    repo.run(&["commit", "-qam", "ours"]);
+    repo.run(&["read-tree", "-m", "HEAD~", "HEAD", "topic"]);
+    for contents in [
+        b"<<<<<<< ours\nours\n=======\ntopic\n>>>>>>> topic\n".as_slice(),
+        b"ours\n",
+    ] {
+        repo.write("both", contents);
+        let summary = repo.collect();
+        assert_eq!(summary.changed_files, 1);
+        assert_eq!(summary.files[0].kind, ChangeKind::Conflicted);
+        assert_eq!((summary.lines_added, summary.lines_removed), (0, 0));
+    }
+}
+
+#[test]
+fn unchanged_binary_data_is_not_an_edit_even_with_a_different_staged_blob() {
+    let repo = Repo::new();
+    repo.write("binary", b"\0base");
+    repo.run(&["add", "."]);
+    repo.run(&["commit", "-qm", "initial"]);
+    repo.write("binary", b"\0other");
+    repo.run(&["add", "."]);
+    repo.write("binary", b"\0base");
+    assert_eq!(repo.collect().changed_files, 0);
+    repo.write("binary", b"\0edit");
+    let changes = repo.collect();
+    assert_eq!(changes.changed_files, 1);
+    assert_eq!(changes.files[0].lines, None);
+}
+
+#[test]
+fn working_tree_probes_do_not_invoke_clean_filters_textconv_or_external_diff() {
+    let repo = Repo::new();
+    repo.write("data", b"initial\n");
+    repo.write("other", b"old\n");
+    repo.write(
+        ".gitattributes",
+        b"data filter=local diff=custom\nother filter=Mixed.Case\n",
+    );
+    repo.run(&["add", "."]);
+    repo.run(&["commit", "-qm", "base"]);
+    for key in [
+        "filter.local.clean",
+        "filter.Mixed.Case.process",
+        "diff.custom.textconv",
+        "diff.external",
+    ] {
+        repo.run(&["config", key, "touch .git/ran-filter; exit 1"]);
+    }
+    repo.run(&["config", "filter.local.required", "true"]);
+    repo.write("data", b"changed longer\n");
+    repo.write("other", b"other\n");
+    let result = collect_changes(repo.path(), &repo.env);
+    assert!(!repo.path().join(".git/ran-filter").exists());
+    let summary = result.unwrap().unwrap();
+    assert_eq!((summary.lines_added, summary.lines_removed), (2, 2));
 }
 
 #[test]

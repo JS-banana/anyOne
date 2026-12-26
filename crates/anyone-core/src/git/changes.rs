@@ -35,7 +35,7 @@ pub struct GitSummary {
 }
 
 /// Collect one working-tree summary. None means this path is not a worktree root.
-/// Both commands, and any fallback probes, share the same deadline.
+/// All commands, including binary comparisons, share the same deadline.
 pub fn collect_changes(
     root: &Path,
     hydrated_env: &[(OsString, OsString)],
@@ -51,10 +51,42 @@ pub fn collect_changes(
 }
 
 impl Probe<'_> {
+    // A read-only status/diff can run clean or process filters even with
+    // --no-ext-diff and --no-textconv. Only inspect names, never commands.
+    fn filter_overrides(&self, git: &Path, root: &Path) -> Option<Vec<OsString>> {
+        let (status, keys) = self.git_output(
+            git,
+            root,
+            &[
+                "config",
+                "--null",
+                "--name-only",
+                "--get-regexp",
+                r"^filter\..*\.(clean|process|required)$",
+            ],
+        )?;
+        if !status.success() && !(status.code() == Some(1) && keys.is_empty()) {
+            return None;
+        }
+        let mut overrides = Vec::new();
+        for name in records(&keys)? {
+            if name.contains(&b'=') || name.contains(&b'\n') {
+                return None;
+            }
+            let mut arg = OsStr::from_bytes(name).to_owned();
+            arg.push(if name.ends_with(b".required") {
+                "=false"
+            } else {
+                "="
+            });
+            overrides.push("-c".into());
+            overrides.push(arg);
+        }
+        Some(overrides)
+    }
+
     fn changes(&self, root: &Path) -> Option<Option<GitSummary>> {
         let git = self.git_path()?;
-        // Git reports status paths from the top level even when invoked in a
-        // subdirectory. A previously added non-Git project can become one.
         let (status, worktree) = self.git_output(
             &git,
             root,
@@ -63,68 +95,88 @@ impl Probe<'_> {
         if !status.success() || worktree != b"true\n\n" {
             return Some(None);
         }
-        let status_output = self.git(
-            &git,
-            root,
-            &[
-                "status",
-                "--porcelain=v2",
-                "-z",
-                "--branch",
-                "--untracked-files=normal",
-            ],
-        )?;
+        let root = root.canonicalize().ok()?;
+        let config = self.filter_overrides(&git, &root)?;
+        let run =
+            |args: &[&str]| self.capture(self.git_command(&git, &root).args(&config).args(args));
+        let status_output = run(&[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--no-ahead-behind",
+            "--no-renames",
+            "--ignore-submodules=dirty",
+            "--untracked-files=all",
+        ])?;
         let mut status = parse_status(&status_output)?;
-        if status.folded_untracked {
-            // "normal" folds whole directories. Expand them with the same
-            // standard excludes so K and the list reflect individual files.
-            let untracked = self.git(
-                &git,
-                root,
-                &["ls-files", "--others", "--exclude-standard", "-z"],
-            )?;
-            status
-                .files
-                .retain(|_, change| change.kind != ChangeKind::Untracked);
-            for path in records(&untracked)? {
-                add_untracked(&mut status.files, path)?;
-            }
-        }
         let branch = if status.head == b"(detached)" {
-            self.short_head(&git, root)?
+            self.short_head(&git, &root)?
         } else {
             branch_name(status.head)
         };
-        let empty_tree;
-        let base = if status.unborn {
-            let hash = self.git(&git, root, &["hash-object", "-t", "tree", "--stdin"])?;
-            let [hash] = lines(&hash)?;
-            empty_tree = std::str::from_utf8(hash).ok()?.to_owned();
-            &empty_tree
+        let empty;
+        let base = if status.oid == b"(initial)" {
+            empty = run(&["hash-object", "-t", "tree", "--stdin"])?;
+            lines::<1>(&empty)?[0]
         } else {
-            "HEAD"
+            status.oid
         };
-        let numstat = self.git(
-            &git,
-            root,
-            &[
-                "-c",
-                "diff.autoRefreshIndex=false",
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--numstat",
-                "-z",
-                base,
-                "--",
-            ],
-        )?;
-        let (lines_added, lines_removed) = apply_numstat(&numstat, &mut status.files)?;
+        if base.is_empty() || !base.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let diff = run(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=dirty",
+            "--raw",
+            "--numstat",
+            "--no-abbrev",
+            "--find-renames",
+            "-z",
+            std::str::from_utf8(base).ok()?,
+            "--",
+        ])?;
+        apply_diff(&diff, &mut status, |path, old| {
+            // Git can report -/- for a binary whose unstaged edit undoes the
+            // staged one. Supply an already opened regular file, never a path
+            // Git could follow elsewhere. hash-object without -w writes nothing.
+            use std::os::unix::fs::OpenOptionsExt;
+            let path = root.join(path);
+            if !path.symlink_metadata().ok()?.is_file() {
+                return None;
+            }
+            let input = std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+                .open(path)
+                .ok()?;
+            if !input.metadata().ok()?.is_file() {
+                return None;
+            }
+            let output = self.capture(
+                self.git_command(&git, &root)
+                    .args(["hash-object", "--no-filters", "--stdin"])
+                    .stdin(input),
+            )?;
+            Some(lines::<1>(&output)?[0] == old)
+        })?;
         let mut files: Vec<_> = status.files.into_values().collect();
+        let (lines_added, lines_removed) = files.iter().filter_map(|change| change.lines).fold(
+            (0u64, 0u64),
+            |(added, removed), (plus, minus)| {
+                (added.saturating_add(plus), removed.saturating_add(minus))
+            },
+        );
         files.sort_unstable_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.path.cmp(&b.path)));
         let changed_files = files.len();
         files.truncate(MAX_FILES);
         files.shrink_to_fit();
+        if Instant::now() >= self.deadline {
+            return None;
+        }
         Some(Some(GitSummary {
             branch,
             changed_files,
@@ -137,8 +189,8 @@ impl Probe<'_> {
 
 struct Status<'a> {
     head: &'a [u8],
-    unborn: bool,
-    folded_untracked: bool,
+    oid: &'a [u8],
+    tracked: BTreeMap<PathBuf, &'a [u8]>,
     files: BTreeMap<PathBuf, Change>,
 }
 
@@ -150,7 +202,7 @@ fn records(output: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
     })
 }
 
-fn relative_path(path: &[u8]) -> Option<PathBuf> {
+fn relative_path(path: &[u8]) -> Option<&Path> {
     let path = Path::new(OsStr::from_bytes(path));
     if path.as_os_str().is_empty()
         || !path
@@ -159,115 +211,137 @@ fn relative_path(path: &[u8]) -> Option<PathBuf> {
     {
         return None;
     }
-    Some(path.to_path_buf())
-}
-
-fn add_untracked(files: &mut BTreeMap<PathBuf, Change>, path: &[u8]) -> Option<()> {
-    let path = relative_path(path)?;
-    files
-        .entry(path.clone())
-        .and_modify(|change| change.available = true)
-        .or_insert(Change {
-            path,
-            kind: ChangeKind::Untracked,
-            lines: Some((0, 0)),
-            available: true,
-        });
-    Some(())
+    Some(path)
 }
 
 fn parse_status(output: &[u8]) -> Option<Status<'_>> {
     let mut status = Status {
         head: b"",
-        unborn: false,
-        folded_untracked: false,
+        oid: b"",
+        tracked: BTreeMap::new(),
         files: BTreeMap::new(),
     };
-    let mut entries = records(output)?;
-    while let Some(entry) = entries.next() {
-        match entry.first()? {
+    for entry in records(output)? {
+        let (kind, path, available) = match entry.first()? {
             b'#' => {
                 if let Some(head) = entry.strip_prefix(b"# branch.head ") {
                     status.head = head;
-                } else if entry == b"# branch.oid (initial)" {
-                    status.unborn = true;
+                } else if let Some(oid) = entry.strip_prefix(b"# branch.oid ") {
+                    status.oid = oid;
                 }
+                continue;
             }
-            b'?' => {
-                let path = entry.strip_prefix(b"? ")?;
-                status.folded_untracked |= path.ends_with(b"/");
-                add_untracked(&mut status.files, path)?;
-            }
-            b'!' => (),
-            kind @ (b'1' | b'2' | b'u') => {
-                let (mode_field, path_field) = match kind {
-                    b'1' => (5, 8),
-                    b'2' => (5, 9),
-                    _ => (6, 10),
-                };
-                let mut fields = entry.splitn(path_field + 1, |&byte| byte == b' ');
+            b'1' => {
+                let mut fields = entry.splitn(9, |&byte| byte == b' ');
                 let xy = fields.nth(1)?;
-                let mode = fields.nth(mode_field - 2)?;
-                let path = relative_path(fields.nth(path_field - mode_field - 1)?)?;
-                let kind = match kind {
-                    b'u' => ChangeKind::Conflicted,
-                    b'2' => {
-                        relative_path(entries.next()?)?;
-                        if xy.contains(&b'C') {
-                            ChangeKind::Copied
-                        } else {
-                            ChangeKind::Renamed
-                        }
-                    }
-                    _ if xy.contains(&b'D') => ChangeKind::Deleted,
-                    _ if xy.contains(&b'A') => ChangeKind::Added,
-                    _ => ChangeKind::Modified,
-                };
-                status.files.insert(
-                    path.clone(),
-                    Change {
-                        path,
-                        kind,
-                        lines: Some((0, 0)),
-                        available: mode != b"000000",
-                    },
-                );
+                let path = relative_path(fields.nth(6)?)?;
+                status.tracked.insert(path.to_owned(), xy);
+                continue;
             }
+            b'u' => {
+                let mut fields = entry.splitn(11, |&byte| byte == b' ');
+                let mode = fields.nth(6)?;
+                (
+                    ChangeKind::Conflicted,
+                    relative_path(fields.nth(3)?)?,
+                    mode != b"000000",
+                )
+            }
+            b'?' => (
+                ChangeKind::Untracked,
+                relative_path(entry.strip_prefix(b"? ")?)?,
+                true,
+            ),
+            b'!' => continue,
             _ => return None,
-        }
+        };
+        status.files.insert(
+            path.to_owned(),
+            Change {
+                path: path.to_owned(),
+                kind,
+                lines: Some((0, 0)),
+                available,
+            },
+        );
     }
-    (!status.head.is_empty()).then_some(status)
+    (!status.head.is_empty() && !status.oid.is_empty()).then_some(status)
 }
 
-fn apply_numstat(output: &[u8], files: &mut BTreeMap<PathBuf, Change>) -> Option<(u64, u64)> {
-    let mut added = 0u64;
-    let mut removed = 0u64;
+// Raw records describe the final file kind, but can include timestamp-only
+// edits. Only an explicit numstat row (including 0/0) proves a net change.
+// The raw section precedes numstat; the two sections need not have equal length.
+fn apply_diff(
+    output: &[u8],
+    status: &mut Status<'_>,
+    original_binary: impl Fn(&Path, &[u8]) -> Option<bool>,
+) -> Option<()> {
+    let mut raw = BTreeMap::new();
     let mut entries = records(output)?;
     while let Some(entry) = entries.next() {
+        if let Some(header) = entry.strip_prefix(b":") {
+            let mut fields = header.split(|&byte| byte == b' ');
+            let (before, after) = (fields.next()?, fields.next()?);
+            let (old, new) = (fields.next()?, fields.next()?);
+            let kind = match fields.next()?.first()? {
+                b'A' => ChangeKind::Added,
+                b'D' => ChangeKind::Deleted,
+                b'C' => ChangeKind::Copied,
+                b'R' => ChangeKind::Renamed,
+                b'M' | b'T' => ChangeKind::Modified,
+                b'U' => ChangeKind::Conflicted,
+                _ => return None,
+            };
+            let mut path = relative_path(entries.next()?)?;
+            if matches!(kind, ChangeKind::Renamed | ChangeKind::Copied) {
+                path = relative_path(entries.next()?)?;
+            }
+            let check_binary = (kind == ChangeKind::Modified
+                && before == after
+                && after.starts_with(b"100")
+                && new.iter().all(|&ch| ch == b'0'))
+            .then_some(old);
+            raw.insert(path, (kind, after.starts_with(b"100"), check_binary));
+            continue;
+        }
         let mut fields = entry.splitn(3, |&byte| byte == b'\t');
         let (plus, minus, path) = (fields.next()?, fields.next()?, fields.next()?);
         let path = if path.is_empty() {
             relative_path(entries.next()?)?;
-            entries.next()?
+            relative_path(entries.next()?)?
         } else {
-            path
+            relative_path(path)?
         };
-        let number = |bytes| std::str::from_utf8(bytes).ok()?.parse::<u64>().ok();
+        let (kind, available, check_binary) = raw.remove(path)?;
+        // Porcelain keeps unmerged entries even when the file now matches
+        // HEAD. It can also report a staged deletion plus a new untracked file.
+        if status.files.contains_key(path) {
+            continue;
+        }
         let lines = if (plus, minus) == (b"-", b"-") {
+            if let Some(old) = check_binary {
+                match status.tracked.get(path).copied() {
+                    None => continue,
+                    Some(b"MM") if original_binary(path, old)? => continue,
+                    _ => (),
+                }
+            }
             None
         } else {
-            let (plus, minus) = (number(plus)?, number(minus)?);
-            added = added.saturating_add(plus);
-            removed = removed.saturating_add(minus);
-            Some((plus, minus))
+            let number = |bytes| std::str::from_utf8(bytes).ok()?.parse::<u64>().ok();
+            Some((number(plus)?, number(minus)?))
         };
-        if let Some(file) = files.get_mut(Path::new(OsStr::from_bytes(path)))
-            && file.kind != ChangeKind::Untracked
-        {
-            file.lines = lines;
-        }
+        status.files.insert(
+            path.to_owned(),
+            Change {
+                path: path.to_owned(),
+                kind,
+                lines,
+                available,
+            },
+        );
     }
-    Some((added, removed))
+    Some(())
 }
 
 #[cfg(test)]
