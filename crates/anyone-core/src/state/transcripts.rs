@@ -771,6 +771,7 @@ impl Transcripts {
         }
         let mut scanned = Scanned::default();
         let mut deferred = VecDeque::new();
+        let mut parent_verified = None;
         while !round.full() {
             let Some(path) = pass.files.pop_front() else {
                 break;
@@ -778,6 +779,23 @@ impl Transcripts {
             let mut budget = round.limit(&path);
             if budget == 0 {
                 deferred.push_back(path);
+                continue;
+            }
+            let primary = path == main;
+            // A replacement can bring its own subagents directory. Consult
+            // the main cursor after the primary read, once per read round.
+            if self.restored
+                && !primary
+                && self.files.get(&path).and_then(File::checkpoint).is_none()
+                && !*parent_verified.get_or_insert_with(|| {
+                    self.files
+                        .get(main)
+                        .and_then(File::checkpoint)
+                        .is_some_and(|saved| {
+                            fs::symlink_metadata(main).is_ok_and(|meta| saved.matches(&meta))
+                        })
+                })
+            {
                 continue;
             }
             let file = self.files.entry(path.clone()).or_default();
@@ -796,7 +814,6 @@ impl Transcripts {
                     }
                 }
             }
-            let primary = path == main;
             // Open once for both title and usage. A daemon can report Exit
             // before Hydrate, and the file can change between read rounds.
             let mut input = match checked_transcript(Path::new(&path)) {

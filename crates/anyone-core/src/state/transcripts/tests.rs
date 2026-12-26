@@ -1282,12 +1282,19 @@ fn cold_hydration_preserves_saved_usage_when_the_transcript_is_replaced_or_shrin
         } else {
             fs::write(&path, claude("first", 800)).unwrap();
         }
+        let unrelated = fixture.path("saved/subagents/agent-other.jsonl");
+        fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        append(&unrelated, claude("other", 400));
         let mut state = fixture.state();
         if offline_exit {
             state.exited(0, Exit::Code(0)).unwrap();
         }
         state.tick_transcripts(Instant::now());
         assert_eq!(output(&state, &path), 1000);
+        assert_eq!(state.sessions[0].token_totals().output, 1000);
+        assert!(
+            !state.store.load().unwrap().transcripts[&id].contains_key(unrelated.to_str().unwrap())
+        );
         assert!(state.sessions[0].transcript_replaced());
         assert_eq!(
             state.sessions[0].row.transcript_path.as_deref(),
