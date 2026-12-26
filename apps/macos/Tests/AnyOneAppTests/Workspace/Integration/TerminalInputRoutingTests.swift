@@ -276,7 +276,7 @@ extension WorkspaceIntegrationTests {
       try #require(main.perform(.find))
       window.contentView?.layoutSubtreeIfNeeded()
       try #require(!bar.isHidden && window.firstResponder === bar.field.currentEditor())
-      #expect(terminal.frame == original && bar.bounds.width == WorkspaceToolbarLayout.quotaWidth)
+      #expect(terminal.frame == original && bar.bounds.width == WorkspaceToolbarLayout.findWidth)
       @MainActor func findKey(_ code: UInt16, shift: Bool = false, repeated: Bool = false) throws
         -> NSEvent
       {

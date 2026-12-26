@@ -164,11 +164,13 @@ struct WorkspaceTitleBarTests {
     let panel = WorkspaceQuotaContent(session: selected, quotas: quotas, now: now)
     let expired = try #require(panel.accounts.first?.primary.first)
     #expect(expired.percent == nil)
-    #expect(expired.remainingText == "暂无数据")
-    #expect(expired.accessibilityLabel.contains("暂无数据"))
+    #expect(expired.remainingText == "已过期")
+    #expect(expired.accessibilityLabel.contains("已过期"))
 
     selected.usage.quotaAccountID = 0
     #expect(Content(session: selected, quotas: quotas, now: now).pools.isEmpty)
+    let unknown = WorkspaceQuotaContent(session: selected, quotas: quotas, now: now)
+    #expect(unknown.unmappedAgent == "claude" && !unknown.accounts.contains(where: \.current))
   }
 
   @Test func pathAndHelpUseSessionTitleAndObservedIdentity() {
@@ -186,7 +188,7 @@ struct WorkspaceTitleBarTests {
     #expect(withoutQuota.metricsValue == ready.metricsValue)
     #expect(ready.metricsValue?.contains("82.9 万 token") == true)
     #expect(ready.metricsValue?.contains("费用 0.53 美元") == true)
-    #expect(ready.metricsValue?.contains("输出速度每秒 94.4 token") == true)
+    #expect(ready.metricsValue?.contains("近期均速每秒 94.4 token") == true)
 
     var pending = project
     pending.git.state = AnyoneGitUnknown.rawValue
@@ -248,6 +250,7 @@ struct WorkspaceTitleBarTests {
     #expect(Content.cost(99.99) == "$99.99")
     #expect(Content.cost(100) == "$100")
     #expect(Content.speed(94.38) == "94.4")
+    #expect(Content.speed(0.04) == "<0.1")
     #expect(WorkspaceSystemMetricsView.memoryUnits(system.memUsedBytes, multiplier: 10) == 509)
     #expect(WorkspaceSystemMetricsView.memoryUnits(system.memTotalBytes, multiplier: 1) == 64)
   }
@@ -324,6 +327,203 @@ struct WorkspaceTitleBarTests {
     malformed.threshold = -1
     #expect(try QuotaPreferences.decode(JSONEncoder().encode(malformed)) == .init())
     #expect(QuotaPreferences.decode(Data("bad".utf8)) == .init())
+  }
+
+  @Test func freshStyleAndSavedChoicesAreIndependent() throws {
+    #expect(QuotaPreferences().style == .bar)
+    for style in QuotaPreferences.Style.allCases {
+      let old = QuotaPreferences(
+        window: .fiveHours, value: .used, style: style, threshold: 15,
+        colorsLowBalance: false, showsUsage: false)
+      #expect(try QuotaPreferences.decode(JSONEncoder().encode(old)) == old)
+    }
+  }
+
+  @Test func firstLaunchKeepsBarsWhenOtherPreferencesAreLaterSaved() throws {
+    let domain = "anyOne.tests.quotas.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: domain))
+    defer { defaults.removePersistentDomain(forName: domain) }
+    defaults.set(true, forKey: "NSWindowRestoration")
+    let fresh = QuotaPreferences.load(from: defaults, domain: domain)
+    #expect(fresh.style == .bar)
+    defaults.set(286, forKey: "workspaceSidebarWidth")
+    #expect(QuotaPreferences.load(from: defaults, domain: domain) == fresh)
+    defaults.removeObject(forKey: "workspaceQuotaPreferences")
+    #expect(QuotaPreferences.load(from: defaults, domain: domain).style == .ring)
+    let old = QuotaPreferences(
+      window: .automatic, value: .used, style: .text, threshold: 10,
+      colorsLowBalance: false, showsUsage: false)
+    defaults.set(try JSONEncoder().encode(old), forKey: "workspaceQuotaPreferences")
+    #expect(QuotaPreferences.load(from: defaults, domain: domain) == old)
+  }
+
+  @Test func onlySupportedAgentsCanClaimQuotaAndSpeedIsNotAnInstantaneousValue() {
+    var pi = session("pi")
+    pi.usage = .init(outputTokensPerSecond: 55, quotaAccountID: 7)
+    let title = Content(session: pi, quotas: [quota("7d", 80, agent: "pi")], now: now)
+    #expect(title.pools.isEmpty)
+    #expect(title.outputSpeed == "55.0 t/s")
+    let layout = WorkspaceToolbarLayout(
+      width: 720, marked: false, content: title, metrics: true, hasTerminal: true)
+    #expect(layout.showsSpeed && layout.pools.isEmpty && layout.pathWidth >= 248)
+    #expect(title.speedHelp.contains("近期均速") && title.speedHelp.contains("加权"))
+    #expect(!title.speedHelp.contains("刚刚"))
+  }
+
+  @Test func zeroExpiredAndUnavailableLimitsDoNotLookAlike() {
+    let values = [
+      quota("5h", 100), quota("5h", 50, remaining: -1), quota("5h", -1),
+    ].map { Content.Quota(window: .fiveHours, quota: $0, now: now) }
+    #expect(values.map(\.displayText) == ["0%", "已过期", "未提供"])
+    #expect(values.allSatisfy { $0.resetsAt == nil })
+    #expect(values.first?.severity == .red)
+    #expect(values.dropFirst().allSatisfy { $0.severity == .normal })
+  }
+
+  @Test func lowBalancesRequireAnExplicitLiveOwnerAndTheCurrentModelPool() throws {
+    func owner(_ kind: String, id: UInt32, model: String? = nil) -> WorkspaceSnapshot.Session {
+      var row = session(kind)
+      row.usage = .init(observedModel: model, quotaAccountID: id)
+      return row
+    }
+    let shared = (0..<3).map { _ in owner("codex", id: 7) }
+    let other = owner("codex", id: 8)
+    var shell = owner("shell", id: 7)
+    shell.shellAgent = .init(kind: "codex", status: AnyoneRunning.rawValue)
+    var ended = WorkspaceSnapshot.Session.make(agentKind: "codex", lifecycle: AnyoneExited.rawValue)
+    ended.usage.quotaAccountID = 7
+    var taken = WorkspaceSnapshot.Session.make(agentKind: "codex", displaced: true)
+    taken.usage.quotaAccountID = 7
+    var agy = owner("agy", id: 7, model: "Gemini 4")
+    let owners =
+      shared + [
+        other, owner("codex", id: 0), owner("claude", id: 7), owner("pi", id: 7),
+        shell, ended, taken,
+      ]
+    let records = [
+      quota("5h", 77, agent: "codex"), quota("7d", 91, agent: "codex"),
+      quota("7d", 100, agent: "codex", account: 8, remaining: -1),
+      quota("5h", 10, agent: "agy"), quota("3p-5h", 90, agent: "agy"),
+    ]
+    let content = WorkspaceQuotaContent(
+      session: shared[0], quotas: records, now: now, sessions: owners + [agy])
+    #expect(
+      content.accounts.filter { $0.agent == "codex" }.map(\.name) == [
+        "Codex · 配置 1", "Codex · 配置 2",
+      ])
+    let hints = content.lowBalances(in: owners + [agy], excluding: shared[0].id)
+    #expect(Set(hints.keys) == Set(shared.dropFirst().map(\.id)))
+    #expect(hints.values.allSatisfy { $0.window == .sevenDays && $0.displayText == "9%" })
+    agy.usage.observedModel = "3p-external"
+    #expect(content.lowBalances(in: [agy], excluding: nil)[agy.id]?.displayText == "10%")
+    for unknown in ["unidentified", "3p-"] {
+      agy.usage.observedModel = unknown
+      #expect(content.lowBalances(in: [agy], excluding: nil).isEmpty)
+      #expect(Content(session: agy, quotas: records, now: now).pools.isEmpty)
+    }
+    let hidden = WorkspaceQuotaContent(
+      session: nil, quotas: records, now: now, display: .init(colorsLowBalance: false))
+    #expect(hidden.lowBalances(in: owners, excluding: nil).isEmpty)
+    let used = WorkspaceQuotaContent(
+      session: nil, quotas: records, now: now, display: .init(value: .used, threshold: 5))
+    #expect(used.lowBalances(in: owners, excluding: nil).isEmpty)
+  }
+
+  @Test func quotaDeadlinesRefreshTheSidebarAndOpenPanelWithoutNewSnapshots() throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 1080, height: 560)
+    let native = VisibleWorkspaceWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    var clock = now
+    let main = MainWindow(size: frame.size, nativeWindow: native, titleClock: { clock })
+    defer { main.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
+    var current = session("claude")
+    current.usage.quotaAccountID = 7
+    var background = session("codex")
+    background.usage.quotaAccountID = 11
+    let limits = [
+      quota("5h", 22, remaining: 400),
+      quota("5h", 82, agent: "codex", account: 11, remaining: 300),
+      quota("7d", 97, agent: "codex", account: 11, remaining: 200),
+      quota("5h", 15, agent: "agy", remaining: 100),
+    ]
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [project], sessions: [current, background], focused: current.id, quotas: limits)
+    main.updateWorkspace(snapshot)
+    main.selectSession(current.id)
+    main.updateWindowVisibility()
+    #expect(main.titleContent.nextExpiration == now.addingTimeInterval(400))
+    #expect(main.sidebarState.lowBalances[background.id]?.displayText == "3%")
+    #expect(panel(Timer.self, in: main)?.fireDate == now.addingTimeInterval(200))
+    let popup = WorkspaceQuotaPopover(
+      WorkspaceQuotaContent(session: current, quotas: limits, now: clock))
+    main.panels.present(popup, as: .quota)
+    main.updateWorkspace(snapshot)
+    for deadline in [100, 200, 300, 400] {
+      let timer = try #require(panel(Timer.self, in: main))
+      clock = now.addingTimeInterval(Double(deadline))
+      #expect(timer.fireDate == clock)
+      #expect(popup.nextExpiration == clock)
+      timer.fire()
+      if deadline == 200 {
+        #expect(main.sidebarState.lowBalances[background.id]?.displayText == "18%")
+      } else if deadline == 300 {
+        #expect(main.sidebarState.lowBalances.isEmpty)
+      }
+    }
+    #expect(main.titleContent.pools.isEmpty && popup.nextExpiration == nil)
+    #expect(panel(Timer.self, in: main) == nil)
+    #expect(main.snapshotValue == snapshot && main.selection == current.id)
+  }
+
+  @Test func revealingTheWindowRechecksHiddenQuotaDeadlines() throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 720, height: 440)
+    let native = VisibleWorkspaceWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    var clock = now
+    let main = MainWindow(size: frame.size, nativeWindow: native, titleClock: { clock })
+    defer { main.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
+    let active = populatedSession
+    var background = session()
+    background.usage.quotaAccountID = 7
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [project], sessions: [active, background],
+      quotas: [quota("5h", 95, remaining: 200)])
+    main.updateWorkspace(snapshot)
+    main.selectSession(active.id)
+    #expect(main.sidebarState.lowBalances[background.id]?.remainingText == "5%")
+    #expect(panel(Timer.self, in: main) == nil)
+    clock = now.addingTimeInterval(250)
+    main.updateWindowVisibility()
+    #expect(main.titleContent.pools.isEmpty && main.sidebarState.lowBalances.isEmpty)
+    #expect(panel(Timer.self, in: main) == nil && main.snapshotValue == snapshot)
+  }
+
+  @Test func lowQuotaBubbleCannotOutliveAnUnmappedObservation() throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 720, height: 440)
+    let native = VisibleWorkspaceWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    var clock = now
+    let main = MainWindow(size: frame.size, nativeWindow: native, titleClock: { clock })
+    defer { main.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
+    let pi = session("pi")
+    let limit = quota("5h", 99, remaining: 2)
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [project], sessions: [pi], focused: pi.id, quotas: [limit])
+    main.updateWorkspace(snapshot)
+    main.selectSession(pi.id)
+    main.updateWindowVisibility()
+    #expect(panel(Timer.self, in: main) == nil)
+    let companion = try #require(panel(CompanionController.self, in: main))
+    let notice = try #require(CompanionNotice(.low(limit), in: snapshot, now: clock))
+    companion.present(notice)
+    let timer = try #require(panel(Timer.self, in: main))
+    #expect(timer.fireDate == limit.resetsAt)
+    clock = now.addingTimeInterval(2)
+    timer.fire()
+    #expect(main.sidebarState.notice == nil && panel(Timer.self, in: main) == nil)
   }
 
   @Test(arguments: [
@@ -571,7 +771,7 @@ struct WorkspaceTitleBarTests {
 
   @Test func compactMetricsLeaveTheTrailingEdgeOfTheTitleInteractive() throws {
     _ = NSApplication.shared
-    let main = MainWindow(size: NSSize(width: 720, height: 440))
+    let main = MainWindow(size: NSSize(width: 1200, height: 440))
     defer { main.window.close() }
     let selected = populatedSession
     var snapshot = WorkspaceSnapshot.make(
@@ -627,10 +827,10 @@ struct WorkspaceTitleBarTests {
   ) {
     let (marked, metrics) = options
     let slots = WorkspaceToolbarLayout(
-      width: width, marked: marked, quotas: true, metrics: metrics)
+      width: width, marked: marked, content: populated, metrics: metrics)
     #expect(slots.leading == (marked ? 232 : 116))
     #expect(slots.pathWidth >= 76)
-    let half = WorkspaceToolbarLayout.quotaWidth / 2
+    let half = slots.quotaWidth / 2
     #expect(slots.quotaX - half >= slots.leading + slots.pathWidth + 11)
     #expect(slots.quotaX + half + WorkspaceToolbarLayout.trailing(slots.detail) <= width)
     if !metrics { #expect(slots.detail == .minimal) }
@@ -644,11 +844,11 @@ struct WorkspaceTitleBarTests {
   ) {
     let (marked, metrics) = options
     let slots = WorkspaceToolbarLayout(
-      width: width, marked: marked, quotas: true, metrics: metrics, activity: true)
+      width: width, marked: marked, content: populated, metrics: metrics, activity: true)
     #expect(slots.activityWidth == (marked && width == 720 ? 36 : 92))
     #expect(slots.leading == (marked ? 232 : 116) + slots.activityWidth)
     #expect(slots.pathWidth >= 76)
-    let right = slots.quotaX + WorkspaceToolbarLayout.quotaWidth / 2
+    let right = slots.quotaX + slots.quotaWidth / 2
     #expect(right + WorkspaceToolbarLayout.trailing(slots.detail) <= width)
   }
 
@@ -666,7 +866,8 @@ struct WorkspaceTitleBarTests {
     let content = main.titleContent
     main.setSystemMetrics(true)
     for (width, expected): (CGFloat, Content.Detail) in [
-      (1080, .full), (900, .compact), (720, .minimal), (1080, .full),
+      (1440, .full), (1280, .compact), (1080, .minimal), (900, .minimal), (720, .minimal),
+      (1440, .full),
     ] {
       main.window.setContentSize(NSSize(width: width, height: 440))
       try #require(main.snapshotPNG() != nil)
@@ -677,6 +878,40 @@ struct WorkspaceTitleBarTests {
     try #require(main.snapshotPNG() != nil)
     #expect(main.titleDetail == .minimal)
     #expect(!SidebarPreferences.load(for: .isolated(12345)).systemMetrics)
+  }
+
+  @Test func narrowTitlesRetainTheTightestWindowBeforeShorteningThePath() throws {
+    var current = populatedSession
+    current.usage.outputTokensPerSecond = 76
+    let content = Content(
+      session: current, quotas: [quota("5h", 24), quota("7d", 94)], now: now,
+      display: .init(value: .used))
+    func slots(_ width: CGFloat) -> WorkspaceToolbarLayout {
+      WorkspaceToolbarLayout(
+        width: width, marked: false, content: content, metrics: true, returning: true,
+        hasTerminal: true)
+    }
+    let roomy = slots(1480)
+    #expect(roomy.detail == .full && roomy.showsSpeed)
+    let focused = slots(1100)
+    #expect(focused.detail == .minimal && focused.showsSpeed)
+    let compact = slots(888)
+    #expect(!compact.showsSpeed && compact.pools.first?.limits.count == 2)
+    let narrow = slots(720)
+    #expect(narrow.pools.first?.limits.map(\.displayText) == ["94%"])
+    for width in stride(from: CGFloat(720), through: 1580, by: 20) {
+      let slot = WorkspaceToolbarLayout(
+        width: width, marked: true, content: content, metrics: true, activity: true,
+        returning: true,
+        hasTerminal: true)
+      let find = try #require(slot.findX)
+      #expect(slot.pathWidth >= 110)
+      #expect(slot.leading + slot.pathWidth + 11 <= slot.quotaX - slot.quotaWidth / 2)
+      #expect(slot.quotaX + slot.quotaWidth / 2 + 13 < find)
+      #expect(find + 13 + WorkspaceToolbarLayout.trailing(slot.detail) <= width)
+      if slot.detail != .minimal { #expect(slot.showsSpeed) }
+      if slot.showsSpeed { #expect(slot.pools == content.pools) }
+    }
   }
 
   @Test func systemOnlySnapshotUpdatesOnlyTheSystemView() async {
@@ -800,9 +1035,9 @@ struct WorkspaceTitleBarTests {
     #expect(window.snapshotValue == snapshot)
   }
 
-  @Test func lastQuotaExpiryRemovesTheCapsuleAndWidensTheMetrics() async throws {
+  @Test func lastQuotaExpiryKeepsTheToolAndWidensTheMetrics() async throws {
     _ = NSApplication.shared
-    let frame = NSRect(x: 0, y: 0, width: 690, height: 440)
+    let frame = NSRect(x: 0, y: 0, width: 1080, height: 440)
     let native = VisibleWorkspaceWindow(
       contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
     let window = MainWindow(size: frame.size, nativeWindow: native)
@@ -824,13 +1059,14 @@ struct WorkspaceTitleBarTests {
     window.updateWindowVisibility()
     try #require(window.snapshotPNG() != nil)
     try #require(window.titleContent.pools.count == 1)
-    #expect(window.titleDetail == .minimal)
-    // The bar lays itself out again when the capsule goes, with no new snapshot.
+    #expect(window.titleDetail == .compact)
+    // Keep the current tool and speed after the last reading expires.
     let waitUntil = reset.addingTimeInterval(10)
-    while window.titleDetail == .minimal, Date() < waitUntil {
+    while window.titleDetail != .full, Date() < waitUntil {
       try await Task.sleep(for: .milliseconds(25))
     }
     #expect(window.titleContent.pools.isEmpty)
+    #expect(window.titleContent.agent == "claude" && window.titleContent.outputSpeed != nil)
     #expect(window.titleDetail == .full)
     #expect(window.snapshotValue == snapshot)
   }
@@ -863,7 +1099,7 @@ struct WorkspaceTitleBarTests {
       quota("7d", 24, agent: "codex", account: 11), quota("5h", 80, account: 0),
     ]
     let panel = WorkspaceQuotaContent(session: selected, quotas: limits, now: now)
-    #expect(panel.accounts.map(\.name) == ["agy · 账号 2", "Codex", "agy · 账号 1"])
+    #expect(panel.accounts.map(\.name) == ["agy · 配置 2", "Codex", "agy · 配置 1"])
     let first = try #require(panel.accounts.first)
     #expect(first.current && panel.accounts.filter(\.current).count == 1)
     #expect(first.primary.map(\.remainingText) == ["9%"])
@@ -976,7 +1212,7 @@ struct WorkspaceTitleBarTests {
     let unknown = Content(quotas: invalid, now: now)
     #expect(unknown.pools.isEmpty)
     #expect(unknown.nextExpiration == nil)
-    #expect(Content.Quota(window: .fiveHours, quota: invalid[0], now: now).remainingText == "暂无数据")
+    #expect(Content.Quota(window: .fiveHours, quota: invalid[0], now: now).remainingText == "未提供")
   }
 
   @Test func quotaPanelCapsItsHeightAndKeepsSeparateReportTimes() throws {

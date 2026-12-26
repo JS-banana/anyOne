@@ -1,54 +1,79 @@
 import SwiftUI
 
 struct RemainingQuotaStrip: View {
-  typealias Content = WorkspaceTitleBarContent
-  let content: Content
+  let content: WorkspaceTitleBarContent
+  let layout: WorkspaceToolbarLayout
   let open: () -> Void
 
   var body: some View {
-    let dense =
-      content.pools.count > 2
-      || (content.outputSpeed != nil && content.pools.first?.limits.count == 2)
+    let dense = layout.dense
     let summary = content.pools.map(\.spoken).joined(separator: "\n")
+    let tool = content.agent.map(AgentAppearance.name) ?? "全部额度"
     let help = [
-      content.model, summary, content.metricsHelp,
+      [tool, content.configuration, content.model].compactMap { $0 }.joined(separator: " · "),
+      summary.isEmpty ? nil : summary, content.metricsHelp,
       content.outputSpeed == nil ? nil : content.speedHelp, "点按查看全部额度与重置时间",
-    ]
-    .compactMap { $0 }.joined(separator: "\n")
+    ].compactMap { $0 }.joined(separator: "\n")
     Button(action: open) {
-      HStack(spacing: dense ? 5 : 12) {
-        ForEach(content.pools) { pool in
-          if pool.id != content.pools.first?.id { rule }
-          AgentIcon(agent: pool.agent, size: dense ? 15 : 18)
-          ForEach(pool.limits, id: \.window) { limit in
-            if limit.window != pool.limits.first?.window { rule }
-            QuotaReading(limit: limit, style: content.display.style, dense: dense)
+      HStack(spacing: dense ? 7 : 10) {
+        HStack(spacing: 6) {
+          if let agent = content.agent {
+            AgentIcon(agent: agent, size: dense ? 15 : 17)
+          }
+          Text(tool).fontWeight(.semibold).fixedSize()
+          if !dense, let label = content.toolDetail {
+            Text(verbatim: label)
+              .foregroundStyle(Theme.neutral.color)
+              .truncationMode(.middle)
+              .frame(maxWidth: 78, alignment: .leading)
           }
         }
-        if let speed = content.outputSpeed {
+        if !layout.pools.isEmpty {
           rule
-          Text(speed).foregroundStyle(Theme.highlight.color).minimumScaleFactor(0.85)
+          Text(content.display.value.rawValue)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Theme.neutral.color).fixedSize()
+          ForEach(layout.pools) { pool in
+            if content.agent == nil {
+              AgentIcon(agent: pool.agent, size: dense ? 15 : 17)
+            }
+            ForEach(pool.limits, id: \.window) { limit in
+              QuotaReading(limit: limit, style: content.display.style, dense: dense)
+            }
+          }
+        }
+        if layout.showsSpeed, let speed = content.outputSpeed {
+          rule
+          HStack(spacing: 8) {
+            Text("近期均速").font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
+              .fixedSize()
+            Text(speed).foregroundStyle(Theme.highlight.color).fontWeight(.semibold)
+              .minimumScaleFactor(0.85)
+              .frame(width: 62, alignment: .trailing)
+          }
         }
       }
       .font(.system(size: dense ? 11 : 12, weight: .medium).monospacedDigit())
       .lineLimit(1)
-      .frame(width: WorkspaceToolbarLayout.quotaWidth, height: 28)
-      .background(Color.primary.opacity(0.055), in: Capsule())
-      .overlay(Capsule().strokeBorder(.primary.opacity(0.10)))
-      .contentShape(Capsule())
+      .padding(.horizontal, dense ? 7 : 11)
+      .frame(width: layout.quotaWidth, height: 30)
+      .background(.primary.opacity(0.04), in: SidebarAppearance.row)
+      .overlay(SidebarAppearance.row.strokeBorder(.primary.opacity(0.11)))
+      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .accessibilityLabel("订阅" + content.display.value.rawValue + "额度，" + summary)
+    .accessibilityLabel(content.agent == nil ? tool : tool + "，订阅额度")
     .accessibilityValue(
-      [content.model, content.metricsValue].compactMap { $0 }.joined(separator: "，")
+      [content.configuration, content.model, summary, content.metricsValue]
+        .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "，")
     )
+    .accessibilityHint("查看全部额度与重置时间")
     .help(help)
   }
 
   private var rule: some View {
-    Rectangle().fill(.primary.opacity(0.20)).frame(width: 1, height: 13)
+    Rectangle().fill(.primary.opacity(0.15)).frame(width: 1, height: 15)
   }
-
 }
 
 // The settings sample is drawn by the same meter as the title bar.
@@ -68,7 +93,7 @@ struct QuotaReading: View {
       }
     let fraction = CGFloat(limit.displayPercent ?? 0) / 100
     HStack(spacing: dense ? 4 : 7) {
-      if showWindow { Text(limit.window.rawValue).foregroundStyle(.secondary) }
+      if showWindow { Text(limit.window.rawValue).foregroundStyle(Theme.neutral.color) }
       switch style {
       case .ring:
         ZStack {
@@ -85,11 +110,13 @@ struct QuotaReading: View {
               Capsule().fill(color).frame(width: geometry.size.width * fraction)
             }
           }
-          .frame(width: dense ? 17 : (showWindow ? 32 : 66), height: showWindow ? 4 : 6)
+          .frame(width: dense ? 22 : (showWindow ? 36 : 66), height: showWindow ? 4 : 6)
       case .text: EmptyView()
       }
       if showWindow || style != .bar {
         Text(limit.displayText)
+          .fontWeight(.semibold)
+          .frame(width: showWindow ? (dense ? 33 : 38) : nil, alignment: .trailing)
           .foregroundStyle(limit.severity == .normal ? Color.primary : color)
       }
     }

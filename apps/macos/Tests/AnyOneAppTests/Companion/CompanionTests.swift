@@ -578,6 +578,13 @@ struct CompanionTests {
     #expect(CompanionNotice(event, in: sample, now: now.addingTimeInterval(7200)) == nil)
     sample.quotas = []
     #expect(CompanionNotice(event, in: sample, now: now) == nil)
+    for (agent, account, window) in [("codex", UInt32(0), "7d"), ("claude", 7, "3p-5h")] {
+      let wrong = WorkspaceSnapshot.Quota(
+        agentKind: agent, accountID: account, window: window, usedPercent: 99,
+        resetsAt: nil, observedAt: now)
+      sample.quotas = [wrong]
+      #expect(CompanionNotice(.low(wrong), in: sample, now: now) == nil)
+    }
   }
 
   @Test func overviewKeepsCountersIndependentOfCollapsedRows() {

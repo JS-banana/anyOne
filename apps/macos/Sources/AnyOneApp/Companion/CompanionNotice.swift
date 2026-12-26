@@ -8,6 +8,7 @@ struct CompanionNotice: Equatable {
   var headline: String { lines.joined(separator: " ") }
   let detail: String
   private(set) var cue: CompanionCue?
+  private(set) var quotaExpiresAt: Date?
   private var attachment: UInt64?
   var message: String { detail.isEmpty ? headline : headline + " · " + detail }
 
@@ -49,14 +50,11 @@ struct CompanionNotice: Equatable {
       }
       cue = CompanionCue(id: id, project: session.projectID, mood: pose)
     case .low(let quota):
-      guard WorkspaceQuotaContent.providers.contains(quota.agentKind),
-        snapshot.quotas.contains(quota),
-        let window = WorkspaceTitleBarContent.QuotaWindow(
-          rawValue: quota.window.hasPrefix("3p-") ? String(quota.window.dropFirst(3)) : quota.window
-        )
+      guard snapshot.quotas.contains(quota), let window = WorkspaceQuotaContent.window(for: quota)
       else { return nil }
       let limit = WorkspaceTitleBarContent.Quota(window: window, quota: quota, now: now)
       guard limit.remaining != nil else { return nil }
+      quotaExpiresAt = limit.expiresAt
       pose = .low
       let group = quota.window.hasPrefix("3p-") ? " 第三方" : ""
       lines = [

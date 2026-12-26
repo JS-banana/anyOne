@@ -26,6 +26,7 @@ struct QuotaPreview: View {
       }
       HStack(spacing: 11) {
         AgentIcon(agent: "codex", size: 18)
+        Text(preferences.value.rawValue).foregroundStyle(Theme.neutral.color)
         ForEach(limits, id: \.window) { limit in
           if limit.window != limits.first?.window { Divider().frame(height: 14) }
           QuotaReading(limit: limit, style: preferences.style)
@@ -90,8 +91,8 @@ struct QuotaSettings: View {
         Toggle("显示 CPU、内存与网速", isOn: $state.metrics)
           .help("网速统计本机 en 接口的上下行流量。窗口较窄时隐藏。")
         Toggle(isOn: $state.quotas.showsUsage) {
-          Text("显示输出速度、token 与费用")
-        }.help("悬停在顶栏额度或路径上查看本次用量。")
+          Text("显示近期均速、token 与费用")
+        }.help("均速包含首个 token 的等待时间。悬停在顶栏额度或路径上查看本次用量。")
       }.toggleStyle(.switch)
     }
     .font(.system(size: 14))

@@ -243,7 +243,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       historyButton.widthAnchor.constraint(equalToConstant: WorkspaceHistoryPopover.buttonWidth),
       historyButton.heightAnchor.constraint(equalToConstant: 26),
       findBar.trailingAnchor.constraint(equalTo: historyButton.leadingAnchor, constant: -12),
-      findBar.widthAnchor.constraint(equalToConstant: WorkspaceToolbarLayout.quotaWidth),
+      findBar.widthAnchor.constraint(equalToConstant: WorkspaceToolbarLayout.findWidth),
       findBar.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
       findBar.heightAnchor.constraint(equalToConstant: 28),
       split.view.topAnchor.constraint(equalTo: topBar.bottomAnchor),
@@ -525,10 +525,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let now = clock()
     let project = currentProject
     if sidebarState.currentProjectID != project?.id { sidebarState.currentProjectID = project?.id }
+    let subscriptions = quotaContent(now: now)
     let content = WorkspaceTitleBarContent(
       project: project, session: selectedSession, rootAliases: directoryChecks.rootAliases,
-      quotas: snapshotValue?.quotas ?? [], now: now, display: quotaPreferences)
+      subscriptions: subscriptions)
     if titleBarState.content != content { titleBarState.content = content }
+    let balances = subscriptions.lowBalances(
+      in: snapshotValue?.sessions ?? [], excluding: selection)
+    if sidebarState.lowBalances != balances { sidebarState.lowBalances = balances }
     let back = returnSession.map { session in
       let name = snapshotValue?.projects.first(where: { $0.id == session.projectID })?.name
       return [name, WorkspacePresentation.title(session)].compactMap { $0 }.joined(separator: " › ")
@@ -536,17 +540,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if titleBarState.backTitle != back { titleBarState.backTitle = back }
     let issue: String? = if case .unavailable(let message) = activityOrigin { message } else { nil }
     if titleBarState.backIssue != issue { titleBarState.backIssue = issue }
-    quotaPopover?.receive(quotaContent(now: now))
+    quotaPopover?.receive(subscriptions)
     if let companionPopover, let snapshotValue {
       companionPopover.receive(overview(snapshotValue, now: now))
     }
+    if let expiry = sidebarState.notice?.quotaExpiresAt, expiry <= now { companion.dismissNotice() }
     scheduleExpiration()
   }
 
   private func quotaContent(now: Date) -> WorkspaceQuotaContent {
     WorkspaceQuotaContent(
       session: selectedSession, quotas: snapshotValue?.quotas ?? [], now: now,
-      display: quotaPreferences)
+      display: quotaPreferences, sessions: snapshotValue?.sessions ?? [])
   }
 
   func showPicker(_ picker: LaunchPickerState, at rect: NSRect, in anchor: NSView, edge: NSRectEdge)
@@ -599,11 +604,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     scheduleExpiration()
   }
 
-  private func scheduleExpiration() {
-    let titleRefresh = titleContent.nextExpiration
+  func scheduleExpiration() {
+    let sidebarRefresh = sidebarState.lowBalances.values.compactMap(\.expiresAt).min()
     guard !isPreview, mainWindowVisible,
-      let refresh = [titleRefresh, quotaPopover?.nextExpiration, companionPopover?.nextExpiration]
-        .compactMap({ $0 }).min()
+      let refresh = [
+        titleContent.nextExpiration, sidebarRefresh, quotaPopover?.nextExpiration,
+        companionPopover?.nextExpiration, sidebarState.notice?.quotaExpiresAt,
+      ]
+      .compactMap({ $0 }).min()
     else {
       expirationTimer?.invalidate()
       expirationTimer = nil

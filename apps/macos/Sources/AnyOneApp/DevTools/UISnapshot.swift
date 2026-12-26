@@ -735,12 +735,38 @@ struct UISnapshot: Sendable {
     ]
   }
 
+  private static func quotaWorkspace(at now: Date) -> WorkspaceSnapshot {
+    let sample = Self.example(at: now, cards: true)
+    var sessions = sample.sessions
+    sessions[0].usage = .init(outputTokensPerSecond: 72.4, quotaAccountID: 1)
+    sessions[2].usage = .init(quotaAccountID: 2)
+    sessions[3].usage = .init(outputTokensPerSecond: 48.5)
+    sessions[4].usage = .init(quotaAccountID: 3)
+    var observations: [WorkspaceSnapshot.Quota] = []
+    for (id, kind, five, week, age): (UInt32, String, Double, Double, TimeInterval) in [
+      (1, "claude", 37, 72, 0), (2, "codex", 63, 91, 120), (3, "agy", 19, 54, 360),
+    ] {
+      let seen = now.addingTimeInterval(-age)
+      observations.append(
+        .init(
+          agentKind: kind, accountID: id, window: "5h", usedPercent: five,
+          resetsAt: now.addingTimeInterval(8100), observedAt: seen))
+      observations.append(
+        .init(
+          agentKind: kind, accountID: id, window: "7d", usedPercent: week,
+          resetsAt: kind == "codex" ? nil : now.addingTimeInterval(280800), observedAt: seen))
+    }
+    return WorkspaceSnapshot(
+      projects: sample.projects, profiles: sample.profiles, sessions: sessions,
+      runningCount: sample.runningCount, preventSleep: true, focused: sample.focused,
+      appActive: false, environmentRefresh: nil, subcallsBySession: sample.subcallsBySession,
+      quotas: observations)
+  }
+
   @MainActor private func quotaPNG(at now: Date, selected: Bool = true) throws -> Data {
-    let sample = Self.example(at: now, telemetry: true)
-    let limits = sample.quotas.filter { $0.agentKind == "codex" || $0.agentKind == "agy" }
+    let sample = selected ? Self.quotaWorkspace(at: now) : Self.example(at: now, telemetry: true)
     let content = WorkspaceQuotaContent(
-      session: selected ? sample.sessions.first { $0.agentKind == "codex" } : nil,
-      quotas: selected ? limits : sample.quotas, now: now)
+      session: selected ? sample.sessions.first : nil, quotas: sample.quotas, now: now)
     return try panelPNG(WorkspaceQuotaView(content: content))
   }
 
@@ -771,6 +797,21 @@ struct UISnapshot: Sendable {
         changedFiles: 12))
     let sample = Self.example(at: now, telemetry: true)
     let expired = Self.example(at: now, telemetry: true, expired: true)
+    let cards = Self.quotaWorkspace(at: now)
+    let compact = MainWindow(size: .init(width: 888, height: size.height))
+    let limits = [
+      WorkspaceSnapshot.Quota(
+        agentKind: "codex", accountID: 2, window: "5h", usedPercent: 44,
+        resetsAt: now.addingTimeInterval(-1), observedAt: now.addingTimeInterval(-7200)),
+      .init(
+        agentKind: "codex", accountID: 2, window: "7d", usedPercent: 100,
+        resetsAt: nil, observedAt: now),
+      .init(
+        agentKind: "codex", accountID: 5, window: "5h", usedPercent: 15,
+        resetsAt: now.addingTimeInterval(5400), observedAt: now),
+    ]
+    let details = WorkspaceQuotaContent(session: cards.sessions[2], quotas: limits, now: now)
+    let edgeCases = try panelPNG(WorkspaceQuotaView(content: details))
     let multiAccount = MainWindow(
       size: NSSize(width: 720, height: size.height), instance: .isolated(12345))
     var many = longNames
@@ -789,6 +830,10 @@ struct UISnapshot: Sendable {
       ("quota-used-bar", full, sample, "codex", true),
       ("quota-used-bar-narrow", overviewNarrow, longNames, "", false),
       ("quota-text", full, sample, "claude", false),
+      ("quota-ring", full, sample, "claude", false),
+      ("quota-session", MainWindow(size: size), cards, "claude", true),
+      ("quota-codex-narrow", compact, cards, "claude", true),
+      ("quota-pi", MainWindow(size: size), cards, "pi", true),
       ("telemetry-claude", full, sample, "claude", true),
       ("telemetry-codex", full, sample, "codex", false),
       ("telemetry-expired", full, expired, "claude", false),
@@ -798,20 +843,30 @@ struct UISnapshot: Sendable {
       ("telemetry-narrow", narrow, sample, "claude", true),
       ("telemetry-long", long, longNames, "claude", true),
     ].map { suffix, window, snapshot, kind, installPreview in
+      let reference = suffix == "quota-session"
       window.showSnapshot(
         snapshot, selected: snapshot.sessions.first { $0.agentKind == kind }?.id,
-        collapsed: [3], now: now, preview: installPreview ? SnapshotTerminal(image: terminal) : nil)
+        collapsed: reference ? [] : [3], now: now,
+        expandedSubcalls: reference ? [cards.sessions[0].id] : [],
+        preview: installPreview ? SnapshotTerminal(image: terminal) : nil)
       if suffix.hasPrefix("quota-used-bar") {
         window.setQuotaPreferences(.init(value: .used, style: .bar))
       } else if suffix == "quota-text" {
         window.setQuotaPreferences(.init(window: .automatic, style: .text))
+      } else if suffix == "quota-ring" {
+        window.setQuotaPreferences(.init(style: .ring))
+      } else if reference {
+        window.setSidebarPreferences(.init(width: 336), persist: false)
+      } else if suffix == "quota-codex-narrow" {
+        window.setSidebarPreferences(.init(width: 282, collapsed: [1]), persist: false)
+        window.visitActivity(cards.sessions[2].id)
       }
       if suffix == "telemetry-system" || suffix == "telemetry-narrow" {
         window.setSystemMetrics(true)
       }
       guard let png = window.snapshotPNG() else { throw Failure.window }
       return (suffix, png)
-    }
+    } + [("quota-configurations", edgeCases)]
   }
 
   private static let logWarning = "error: usage limit reached for this account"

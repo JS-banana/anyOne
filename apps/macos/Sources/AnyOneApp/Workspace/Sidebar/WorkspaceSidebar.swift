@@ -9,6 +9,7 @@ final class SidebarState {
     }
   }
   var subcallNow = Date()
+  var lowBalances: [UUID: WorkspaceTitleBarContent.Quota] = [:]
   var currentProjectID: Int64?
   var canManage = false
   var companionMotion = true
@@ -532,7 +533,7 @@ struct WorkspaceSidebar: View {
           ForEach(group.sessions) { session in
             let track: SidebarTrack.State = session.displaced ? .idle : .init(session.status)
             VStack(spacing: 0) {
-              sessionRow(session)
+              sessionRow(session, width: width)
                 .padding(.vertical, 4)
                 .flowDestination(running: track == .running, session: session.id)
               if !session.subcalls.isEmpty || session.extraRunningSubcalls > 0 {
@@ -611,9 +612,11 @@ struct WorkspaceSidebar: View {
     .help(details)
   }
 
-  private func sessionRow(_ row: WorkspaceSidebarContent.Row) -> some View {
+  private func sessionRow(_ row: WorkspaceSidebarContent.Row, width: CGFloat) -> some View {
     let selected = state.content.selected == row.id
     let hint = state.content.positionHint(for: row.id)
+    let low = state.lowBalances[row.id]
+    let replaceTime = width < 314 || hint != nil || row.directoryLabel != nil
     let status = row.displaced ? "已在别处打开" : row.status.unreadResult ? "本轮结束 · 未读" : row.status.text
     // A fixed timestamp needs no recurring refresh while the sidebar is idle.
     let timestamp = row.lastActive.formatted(date: .abbreviated, time: .shortened)
@@ -642,12 +645,16 @@ struct WorkspaceSidebar: View {
               .padding(.vertical, 2)
               .background(.primary.opacity(0.07), in: Capsule())
             }
-            Text(WorkspacePresentation.localTime(row.lastActive))
-              .monospacedDigit()
-              .help(timestamp)
-              .font(.system(size: 11))
-              .foregroundStyle(Theme.neutral.color)
-              .fixedSize()
+            if replaceTime, let low {
+              lowBalance(low)
+            } else {
+              Text(WorkspacePresentation.localTime(row.lastActive))
+                .monospacedDigit()
+                .help(timestamp)
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.neutral.color)
+                .fixedSize()
+            }
           }
           HStack(spacing: 5) {
             let label = row.directoryLabel
@@ -674,7 +681,10 @@ struct WorkspaceSidebar: View {
                 Color.clear.frame(width: 0, height: 0)
               }
             }
-            if let hint {
+            if !replaceTime, let low {
+              Spacer(minLength: 0)
+              lowBalance(low)
+            } else if let hint {
               Spacer(minLength: 0)
               Text(verbatim: hint.label)
                 .font(.system(size: 11, weight: .medium, design: .rounded))
@@ -719,7 +729,10 @@ struct WorkspaceSidebar: View {
     }
     .padding(.leading, 41)
     .help(
-      [row.title, row.directory?.description, row.model].compactMap { $0 }.joined(separator: "\n")
+      [
+        row.title, row.directory?.description, row.model, low?.accessibilityLabel,
+        low != nil && replaceTime ? timestamp : nil,
+      ].compactMap { $0 }.joined(separator: "\n")
     )
     .accessibilityLabel(row.title)
     .accessibilityValue(
@@ -727,7 +740,7 @@ struct WorkspaceSidebar: View {
         AgentAppearance.name(row.agent), status,
         row.unread && !row.status.unreadResult ? "未读" : nil, row.model,
         row.inShell ? "终端内运行" : nil, row.isDefault ? "默认预设" : nil,
-        row.directory?.description, timestamp, hint?.help,
+        row.directory?.description, timestamp, hint?.help, low?.accessibilityLabel,
       ]
       .compactMap { $0 }.joined(separator: "，")
     )
@@ -744,6 +757,13 @@ struct WorkspaceSidebar: View {
       }.allowsHitTesting(false)
     }
     .id(row.id)
+  }
+
+  private func lowBalance(_ limit: WorkspaceTitleBarContent.Quota) -> some View {
+    Text("\(limit.window.rawValue) \(limit.display.value.rawValue) \(limit.displayText)")
+      .font(.system(size: 11, weight: .medium).monospacedDigit())
+      .foregroundStyle(limit.severity == .red ? Theme.error.color : Theme.amber.color)
+      .fixedSize()
   }
 
   private func adjacent(to id: UUID, offset: Int) -> UUID {

@@ -8,12 +8,17 @@ import SwiftUI
   static let metricsGap: CGFloat = 12
   static let controls: CGFloat = 116
   static let markerWidth: CGFloat = 108
-  static let quotaWidth: CGFloat = 308
+  static let findWidth: CGFloat = 308
   let activityWidth: CGFloat
   let leading: CGFloat
   let pathWidth: CGFloat
+  let findX: CGFloat?
   let quotaX: CGFloat
+  let quotaWidth: CGFloat
   let detail: Detail
+  let dense: Bool
+  let showsSpeed: Bool
+  let pools: [WorkspaceTitleBarContent.Pool]
 
   static func trailing(_ detail: Detail) -> CGFloat {
     let tools = inset + WorkspaceHistoryPopover.buttonWidth + 12
@@ -24,25 +29,62 @@ import SwiftUI
     }
   }
 
-  init(width: CGFloat, marked: Bool, quotas: Bool, metrics: Bool, activity: Bool = false) {
-    let capsule = quotas ? Self.quotaWidth : 0
+  init(
+    width: CGFloat, marked: Bool, content: WorkspaceTitleBarContent, metrics: Bool,
+    activity: Bool = false, returning: Bool = false, hasTerminal: Bool = false,
+    searching: Bool = false
+  ) {
     let base = Self.controls + (marked ? Self.markerWidth + 8 : 0)
-    let available = width - base - 76 - 12 - capsule - Self.trailing(.minimal)
-    activityWidth = activity ? (available >= 92 ? 92 : 36) : 0
+    let find: CGFloat = hasTerminal && !searching ? 36 : 0
+    let free = width - base - Self.trailing(.minimal) - find - 12
+    activityWidth = activity ? (free >= Self.findWidth + 76 + 92 ? 92 : 36) : 0
     leading = base + activityWidth
-    let minimum = leading + 76 + 12 + capsule
-    if metrics && width >= minimum + Self.trailing(.full) + 68 {
+
+    // Reserve stable columns for values up to 100% and a short model label.
+    // Hide system samples before sacrificing the current tool's readings.
+    let count = CGFloat(content.pools.reduce(0) { $0 + $1.limits.count })
+    let overview = content.agent == nil
+    let hasTool = !overview || count > 0
+    let speed = content.outputSpeed != nil
+    let preferredPath: CGFloat = returning ? 286 : 248
+    let budget = width - leading - find - preferredPath - 12
+    let regular: CGFloat =
+      if !hasTool { 0 } else if overview { 124 + count * 139 } else if count == 0 { 168 } else {
+        210 + count * 110
+      }
+    let expanded = regular + (speed ? 140 : 0)
+    if metrics && !searching && budget >= expanded + Self.trailing(.full) {
       detail = .full
-    } else if metrics && width >= minimum + Self.trailing(.compact) {
+    } else if metrics && !searching && budget >= expanded + Self.trailing(.compact) {
       detail = .compact
     } else {
       detail = .minimal
     }
-    let end = width - Self.trailing(detail)
-    // The capsule stays centered over the content area as sessions change.
-    let left = min(end - capsule, max(leading + 88, width * 0.60 - capsule / 2))
-    quotaX = left + capsule / 2
-    pathWidth = max(0, (quotas ? left - 12 : end) - leading)
+
+    let space = budget - Self.trailing(detail)
+    let compact: CGFloat =
+      if overview { 108 + count * 108 } else if count == 0 { 92 } else { 146 + count * 90 }
+    let compactSpeed = speed && count == 0 && space < expanded && space >= compact + 140
+    dense = !searching && hasTool && (space < regular || compactSpeed)
+    showsSpeed = !searching && speed && (space >= expanded || compactSpeed)
+    if searching || !hasTool {
+      quotaWidth = 0
+      pools = []
+    } else if !dense {
+      quotaWidth = showsSpeed ? expanded : regular
+      pools = content.pools
+    } else if space >= compact || count <= 1 {
+      quotaWidth = compact + (compactSpeed ? 140 : 0)
+      pools = content.pools
+    } else {
+      quotaWidth = overview ? 216 : 236
+      pools = content.tightestPool.map { [$0] } ?? []
+    }
+    let right = width - Self.trailing(detail)
+    findX = find > 0 ? right - 13 : nil
+    quotaX = right - find - quotaWidth / 2
+    let occupied = searching ? Self.findWidth : quotaWidth
+    pathWidth = max(0, right - leading - find - occupied - (occupied > 0 ? 12 : 0))
   }
 }
 
@@ -83,13 +125,9 @@ struct WorkspaceTitleBar: View {
       let searching = state.searching
       let slots = Layout(
         width: geometry.size.width, marked: instance.marker != nil,
-        quotas: searching || !content.pools.isEmpty,
-        metrics: state.showSystemMetrics && !searching,
-        activity: activity != nil)
-      let standaloneSpeed =
-        !searching && content.pools.isEmpty && slots.pathWidth > 380
-        ? content.outputSpeed : nil
-      let pathWidth = slots.pathWidth - (standaloneSpeed == nil ? 0 : 100)
+        content: content, metrics: state.showSystemMetrics,
+        activity: activity != nil, returning: backTitle != nil || backIssue != nil,
+        hasTerminal: state.hasTerminal, searching: searching)
       ZStack(alignment: .leading) {
         if let marker = instance.marker {
           Text(marker)
@@ -128,9 +166,11 @@ struct WorkspaceTitleBar: View {
           .padding(.leading, Layout.controls)
         }
         if let name = content.project {
+          let returning = backTitle != nil || backIssue != nil
+          let expanded = slots.pathWidth >= 396
+          let pathWidth = slots.pathWidth - (returning ? (expanded ? 132 : 34) : 0)
           HStack(spacing: 6) {
-            if backTitle != nil || backIssue != nil {
-              let expanded = pathWidth >= 260
+            if returning {
               let label = backTitle ?? "无法返回"
               let hint = backIssue ?? "返回 \(label)"
               let tint = backIssue == nil ? Theme.link.color : Theme.amber.color
@@ -153,39 +193,30 @@ struct WorkspaceTitleBar: View {
               .accessibilityLabel(hint)
               .help("\(hint)（⌘[）")
             }
-            path(name)
-            if state.hasTerminal && !searching && pathWidth >= 160 {
-              Button(action: state.openFind) {
-                Image(systemName: "magnifyingglass")
-                  .font(.system(size: 13, weight: .medium))
-                  .foregroundStyle(.secondary)
-                  .frame(width: 26, height: 26)
-                  .contentShape(Rectangle())
-              }
-              .buttonStyle(SidebarRowStyle(radius: 6))
-              .accessibilityLabel("查找当前终端")
-              .help("查找当前终端（⌘F）")
-            }
+            path(name, available: pathWidth)
           }
-          .frame(width: pathWidth, alignment: .leading)
+          .frame(width: slots.pathWidth, alignment: .leading)
           .padding(.leading, slots.leading)
         }
-        if !searching && !content.pools.isEmpty {
-          RemainingQuotaStrip(content: content, open: state.openQuotas)
+        if slots.quotaWidth > 0 {
+          RemainingQuotaStrip(content: content, layout: slots, open: state.openQuotas)
             .background(
               WorkspaceControlAnchor(register: state.registerQuotas).allowsHitTesting(false)
             )
             .position(x: slots.quotaX, y: geometry.size.height / 2)
-        } else if let speed = standaloneSpeed {
-          Text(speed)
-            .font(.system(size: 12, weight: .medium).monospacedDigit())
-            .foregroundStyle(Theme.highlight.color)
-            .help(content.speedHelp)
-            .lineLimit(1)
-            .frame(maxWidth: 92, alignment: .trailing)
-            .padding(.trailing, 8)
-            .frame(width: slots.pathWidth, alignment: .trailing)
-            .padding(.leading, slots.leading)
+        }
+        if let x = slots.findX {
+          Button(action: state.openFind) {
+            Image(systemName: "magnifyingglass")
+              .font(.system(size: 13, weight: .medium))
+              .foregroundStyle(Theme.neutral.color)
+              .frame(width: 26, height: 26)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(SidebarRowStyle(radius: 6))
+          .accessibilityLabel("查找当前终端")
+          .help("查找当前终端（⌘F）")
+          .position(x: x, y: geometry.size.height / 2)
         }
       }
       .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
@@ -197,7 +228,7 @@ struct WorkspaceTitleBar: View {
     }
   }
 
-  private func path(_ name: String) -> some View {
+  private func path(_ name: String, available: CGFloat) -> some View {
     let content = state.content
     let location = content.directory?.description
     let help = [content.path, location, content.pools.isEmpty ? content.metricsHelp : nil]
@@ -207,6 +238,12 @@ struct WorkspaceTitleBar: View {
         if content.title != nil {
           components(name, branch: content.branch, title: content.title)
             .fixedSize(horizontal: true, vertical: false)
+          // Keep the distinguishing ends of a long session name while there
+          // is still room for the project and its working directory.
+          if available >= 208 {
+            components(name, branch: content.branch, title: content.title)
+              .frame(width: available, alignment: .leading)
+          }
         }
         if content.branch != nil || content.folder != nil {
           components(name, branch: content.branch, title: nil)

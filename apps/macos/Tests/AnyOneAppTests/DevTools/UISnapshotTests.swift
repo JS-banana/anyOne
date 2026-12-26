@@ -53,6 +53,9 @@ struct UISnapshotTests {
       "workspace-shortcuts.png", "workspace-quota-used-bar.png",
       "workspace-quota-used-bar-narrow.png",
       "workspace-quota-text.png",
+      "workspace-quota-ring.png", "workspace-quota-session.png",
+      "workspace-quota-codex-narrow.png", "workspace-quota-pi.png",
+      "workspace-quota-configurations.png",
       "workspace-telemetry-expired.png", "workspace-telemetry-terminal.png",
       "workspace-telemetry-system.png", "workspace-telemetry-narrow.png",
       "workspace-telemetry-long.png", "workspace-isolated.png",
@@ -128,8 +131,11 @@ struct UISnapshotTests {
         #expect(image.width == 498 * 2 && (480...960).contains(image.height))
         continue
       }
-      if name == "workspace-quotas.png" || name == "workspace-remaining-details.png" {
-        #expect(image.width == 368 * 2 && (500...1150).contains(image.height))
+      if [
+        "workspace-quotas.png", "workspace-remaining-details.png",
+        "workspace-quota-configurations.png",
+      ].contains(name) {
+        #expect(image.width == 398 * 2 && (500...1150).contains(image.height))
         continue
       }
       if [
@@ -152,6 +158,7 @@ struct UISnapshotTests {
       let width =
         switch name {
         case "workspace-remaining-compact.png": 940
+        case "workspace-quota-codex-narrow.png": 888
         case "workspace-quota-used-bar-narrow.png", "workspace-remaining-narrow.png",
           "workspace-remaining-accounts.png":
           720

@@ -95,8 +95,9 @@ final class CompanionController {
     noticeRevision &+= 1
     noticeTask?.cancel()
     noticeTask = nil
-    if main.sidebarState.notice != nil {
+    if let notice = main.sidebarState.notice {
       main.sidebarState.notice = nil
+      if notice.quotaExpiresAt != nil { main.scheduleExpiration() }
     }
     guide.cancel()
   }
@@ -174,6 +175,7 @@ final class CompanionController {
 
   func present(_ notice: CompanionNotice, preview: Bool = false) {
     main.sidebarState.notice = notice
+    if notice.quotaExpiresAt != nil { main.scheduleExpiration() }
     if let cue = notice.cue, preview || (allowsMotion && !reading) {
       guide.present(
         cue, in: main.window, sidebar: main.sidebarState, terminal: main.terminal,
