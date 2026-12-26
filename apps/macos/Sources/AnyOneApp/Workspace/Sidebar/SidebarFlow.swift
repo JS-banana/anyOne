@@ -84,13 +84,18 @@ private struct FlowTargets: PreferenceKey {
     value.append(contentsOf: nextValue())
   }
 
+  struct Placement {
+    let frame: CGRect
+    let curveRadius: CGFloat
+  }
+
   // Preference order is tree order. Only the visible part of the winning
   // connector animates, even when its parent has scrolled out of view.
-  static func frame(
+  static func placement(
     _ targets: [Target], in viewport: GeometryProxy, selected: UUID?, project: Int64?
-  ) -> CGRect? {
-    var first: CGRect?
-    var current: CGRect?
+  ) -> Placement? {
+    var first: Placement?
+    var current: Placement?
     for target in targets {
       guard let rail = target.rail else { continue }
       let end = viewport[target.middle].y
@@ -98,11 +103,13 @@ private struct FlowTargets: PreferenceKey {
       let top = max(0, origin.y)
       guard end >= top + 7, end <= viewport.size.height else { continue }
       let kind: SidebarTrack.Kind = target.session == nil ? .subcall : .session
-      let frame = CGRect(
-        x: origin.x + kind.inset - 4, y: top, width: kind.width + 5, height: end - top + 4)
-      if let selected, target.session == selected { return frame }
-      if let project, target.project == project, current == nil { current = frame }
-      if first == nil { first = frame }
+      let placement = Placement(
+        frame: CGRect(
+          x: origin.x + kind.inset - 4, y: top, width: kind.width + 5, height: end - top + 4),
+        curveRadius: kind.curveRadius)
+      if let selected, target.session == selected { return placement }
+      if let project, target.project == project, current == nil { current = placement }
+      if first == nil { first = placement }
     }
     return current ?? first
   }
@@ -129,12 +136,12 @@ extension View {
     overlayPreferenceValue(FlowTargets.self) { targets in
       if enabled && !targets.isEmpty {
         GeometryReader { viewport in
-          if let frame = FlowTargets.frame(
+          if let placement = FlowTargets.placement(
             targets, in: viewport, selected: selected, project: project)
           {
-            FlowOverlay(end: frame.height - 4)
-              .frame(width: frame.width, height: frame.height)
-              .offset(x: frame.minX, y: frame.minY)
+            FlowOverlay(end: placement.frame.height - 4, curveRadius: placement.curveRadius)
+              .frame(width: placement.frame.width, height: placement.frame.height)
+              .offset(x: placement.frame.minX, y: placement.frame.minY)
           }
         }
         .clipped()
@@ -148,11 +155,12 @@ extension View {
 
 private struct FlowOverlay: NSViewRepresentable {
   let end: CGFloat
+  let curveRadius: CGFloat
 
   func makeNSView(context: Context) -> SidebarFlowView { SidebarFlowView() }
 
   func updateNSView(_ view: SidebarFlowView, context: Context) {
-    view.update(running: end)
+    view.update(running: end, curveRadius: curveRadius)
   }
 
   static func dismantleNSView(_ view: SidebarFlowView, coordinator: ()) {
@@ -168,6 +176,7 @@ final class SidebarFlowView: NSView {
   static let ambientRate = MotionTokens.ambientFrameRate
   private(set) var destination: CGPoint?
   private var running: CGFloat?
+  private var curveRadius: CGFloat = DesignTokens.SidebarGeometry.elbowRadius
   private let pulse = CALayer()
   private var lastWidth: CGFloat = 0
 
@@ -188,9 +197,10 @@ final class SidebarFlowView: NSView {
     if destination == nil && lastWidth != bounds.width { redraw() }
   }
 
-  func update(running: CGFloat?) {
-    guard running != self.running else { return }
+  func update(running: CGFloat?, curveRadius: CGFloat = DesignTokens.SidebarGeometry.elbowRadius) {
+    guard running != self.running || curveRadius != self.curveRadius else { return }
     self.running = running
+    self.curveRadius = curveRadius
     redraw()
   }
 
@@ -271,7 +281,8 @@ final class SidebarFlowView: NSView {
     pulse.opacity = 1
     guard let bottom = running, bounds.width > 5 else { return }
     let track = CGRect(x: 4, y: 0, width: bounds.width - 5, height: bottom + 4)
-    let path = SidebarBranch(last: true, elbow: bottom).path(in: track).cgPath
+    let path = SidebarBranch(last: true, elbow: bottom, curveRadius: curveRadius)
+      .path(in: track).cgPath
     pulse.frame = CGRect(x: 0, y: 0, width: bounds.width, height: track.height)
     let pitch = 2 * (track.height + track.width)
     let start = CACurrentMediaTime()
@@ -343,7 +354,9 @@ final class StatusPulseDotView: NSView {
   private let core = CAShapeLayer()
   private let halo = CAShapeLayer()
   private var currentColor: NSColor?
+  private var requestedAnimated = false
   private var isAnimating = false
+  private weak var observedClipView: NSClipView?
 
   override var intrinsicContentSize: NSSize { NSSize(width: 10, height: 10) }
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -366,6 +379,28 @@ final class StatusPulseDotView: NSView {
 
   required init?(coder: NSCoder) { nil }
 
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if newWindow == nil { clearClipObservation() }
+    super.viewWillMove(toWindow: newWindow)
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    updateClipObservation()
+    syncAnimation()
+  }
+
+  override func viewDidMoveToSuperview() {
+    super.viewDidMoveToSuperview()
+    updateClipObservation()
+    syncAnimation()
+  }
+
+  override func layout() {
+    super.layout()
+    syncAnimation()
+  }
+
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
     if let currentColor {
@@ -375,15 +410,53 @@ final class StatusPulseDotView: NSView {
 
   func configure(color: NSColor, animated: Bool) {
     currentColor = color
+    requestedAnimated = animated
     applyColors(color)
-    if animated && !isAnimating {
-      startPulse()
-    } else if !animated && isAnimating {
-      stop()
-    }
+    updateClipObservation()
+    syncAnimation()
   }
 
   func stop() {
+    requestedAnimated = false
+    clearClipObservation()
+    stopPulse()
+  }
+
+  @objc private func clipBoundsDidChange() {
+    syncAnimation()
+  }
+
+  private func updateClipObservation() {
+    let clip = window != nil ? enclosingScrollView?.contentView : nil
+    guard clip !== observedClipView else { return }
+    clearClipObservation()
+    guard let clip else { return }
+    clip.postsBoundsChangedNotifications = true
+    observedClipView = clip
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(clipBoundsDidChange),
+      name: NSView.boundsDidChangeNotification, object: clip)
+  }
+
+  private func clearClipObservation() {
+    if let observedClipView {
+      NotificationCenter.default.removeObserver(
+        self, name: NSView.boundsDidChangeNotification, object: observedClipView)
+      self.observedClipView = nil
+    }
+  }
+
+  private func syncAnimation() {
+    let visible = window != nil && !isHiddenOrHasHiddenAncestor && !visibleRect.isEmpty
+    let shouldAnimate = requestedAnimated && visible
+    if shouldAnimate && !isAnimating {
+      startPulse()
+    } else if !shouldAnimate && isAnimating {
+      stopPulse()
+    }
+  }
+
+  private func stopPulse() {
     isAnimating = false
     halo.removeAllAnimations()
     halo.isHidden = true

@@ -53,7 +53,7 @@ struct SidebarRowStyle: ButtonStyle {
     let pressed = configuration.isPressed && isEnabled
     let hovered = hovering && isEnabled
     configuration.label
-      .background {
+      .overlay {
         RoundedRectangle(cornerRadius: radius, style: .continuous)
           .fill(
             pressed
@@ -61,6 +61,7 @@ struct SidebarRowStyle: ButtonStyle {
               : hovered ? DesignTokens.Fill.rowHover.color : .clear
           )
           .padding(.leading, leadingInset)
+          .allowsHitTesting(false)
           .animation(
             MotionTokens.animation(pressed ? .press : .hover, reduceMotion: reduceMotion),
             value: pressed ? 2 : (hovered ? 1 : 0))

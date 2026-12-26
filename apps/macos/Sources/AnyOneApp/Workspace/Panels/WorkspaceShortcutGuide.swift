@@ -136,18 +136,27 @@ struct WorkspaceShortcutGuide: View {
 @MainActor
 final class WorkspaceShortcutPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   private let popover = NSPopover()
+  private var lastEdge: NSRectEdge = .maxY
   var onDismiss: () -> Void = {}
 
   func show(from anchor: NSView, edge: NSRectEdge) {
+    lastEdge = edge
     let host = NSHostingController(rootView: WorkspaceShortcutGuide())
     popover.contentViewController = host
     popover.behavior = .transient
-    popover.animates = !MotionTokens.reduceMotion
+    popover.animates = false
     popover.delegate = self
     popover.contentSize = host.view.fittingSize
     popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: edge)
   }
 
   func close() { popover.close() }
+
+  func popoverDidShow(_ notification: Notification) {
+    if let view = popover.contentViewController?.view {
+      MotionTokens.animatePopoverEntry(view, edge: lastEdge)
+    }
+  }
+
   func popoverDidClose(_ notification: Notification) { onDismiss() }
 }

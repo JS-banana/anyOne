@@ -663,7 +663,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func snapshotSidebarPNG(width: CGFloat, contrast: ColorSchemeContrast? = nil) -> Data? {
+    let previousSidebar = sidebarHost.rootView.previewContrast
+    let previousTheme = Theme.previewContrast
     sidebarHost.rootView.previewContrast = contrast
+    if let contrast { Theme.previewContrast = contrast }
+    defer {
+      sidebarHost.rootView.previewContrast = previousSidebar
+      Theme.previewContrast = previousTheme
+    }
     sidebarPreferences.width = width
     sidebarCollapse.restoreWidth()
     window.contentView?.layoutSubtreeIfNeeded()
@@ -1017,7 +1024,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         self.selectSession(current.id, viaActivity: self.activityDetail == drawer.call.id)
       }
     }
-    drawer.onClose = { [weak self] in self?.closeSubcallDrawer() }
+    drawer.onClose = { [weak self] in self?.closeSubcallDrawer(animated: true) }
     drawer.onStream = { [weak self] stream in self?.drawers.followLog(stream) }
     drawer.onTimeline = { [weak self] in self?.drawers.followTimeline() }
     drawer.onNewSession = { [weak self] sender in
@@ -1028,7 +1035,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     drawers.attach(drawer)
     sidebarState.viewedSubcallID = call.id
-    terminalPane.showDrawer(drawer)
+    terminalPane.showDrawer(drawer, animated: true)
     if focus ? call.hasTimeline : call.timelineCandidate {
       drawers.followTimeline()
     } else {
@@ -1049,11 +1056,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     guard let drawer = subcallDrawer, drawer.window === window, isWindowVisible,
       !drawer.isHiddenOrHasHiddenAncestor, !drawer.visibleRect.isEmpty, subcallDrawerHasFocus
     else { return false }
-    closeSubcallDrawer()
+    closeSubcallDrawer(animated: true)
     return true
   }
 
-  private func closeSubcallDrawer(restoreFocus: Bool = true) {
+  private func closeSubcallDrawer(restoreFocus: Bool = true, animated: Bool = false) {
     guard subcallDrawer != nil else { return }
     if activityDetail != nil {
       activityDetail = nil
@@ -1065,7 +1072,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if launchPopover?.state.fromSubcall == true { closePicker() }
     drawers.close()
     sidebarState.viewedSubcallID = nil
-    terminalPane.showDrawer(nil)
+    terminalPane.showDrawer(nil, animated: animated)
     if restoreFocus { restoreTerminalFocusIfNeeded() }
     updateTimeRefresh()
   }

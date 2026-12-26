@@ -61,7 +61,7 @@ import SwiftUI
       if !hasTool {
         0
       } else if overview {
-        118 + count * 134
+        146 + count * 134
       } else if count == 0 {
         max(168, modelExtra + 38)
       } else {
@@ -82,7 +82,7 @@ import SwiftUI
 
     let space = budget - Self.trailing(detail)
     let compact: CGFloat =
-      if overview { 104 + count * 104 } else if count == 0 { 92 } else { 142 + count * 88 }
+      if overview { 132 + count * 104 } else if count == 0 { 92 } else { 142 + count * 88 }
     let compactSpeed = speed && count == 0 && space < withSpeed && space >= compact + speedWidth
     dense = !searching && hasTool && (space < regular || compactSpeed)
     showsSpeed = !searching && speed && (space >= withSpeed || compactSpeed)
@@ -97,7 +97,7 @@ import SwiftUI
       quotaWidth = compact + (compactSpeed ? speedWidth : 0)
       pools = content.pools
     } else {
-      quotaWidth = overview ? 212 : 228
+      quotaWidth = overview ? 240 : 228
       pools = content.tightestPool.map { [$0] } ?? []
     }
     let right = width - Self.trailing(detail)
@@ -325,7 +325,7 @@ struct WorkspaceTitleBar: View {
             // is still room for the project and its working directory.
             if available >= 208 {
               components(name, branch: content.branch, title: content.title)
-                .frame(maxWidth: max(0, available - 24), alignment: .leading)
+                .frame(maxWidth: max(0, available - 26), alignment: .leading)
             }
           }
           if content.branch != nil || content.folder != nil {

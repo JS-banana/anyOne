@@ -133,8 +133,8 @@ enum DesignTokens {
   /// WCAG AA/AAA verified text hierarchy.
   enum Text {
     static let primary = Tone(0xeceff5, 0x14171f, darkHC: 0xffffff, lightHC: 0x0a0c10)
-    static let secondary = Tone(0x9fa9be, 0x4f586b, darkHC: 0xc2cbdc, lightHC: 0x353d4f)
-    static let tertiary = Tone(0x737d94, 0x7c8598, darkHC: 0x94a0b8, lightHC: 0x555e70)
+    static let secondary = Tone(0xaab4c9, 0x465063, darkHC: 0xc8d1e2, lightHC: 0x31394a)
+    static let tertiary = Tone(0x95a0b6, 0x5d677a, darkHC: 0xaab5ca, lightHC: 0x454e60)
     static let accent = Tone(0x85b8ff, 0x1d52cc, darkHC: 0x9cc6ff, lightHC: 0x133fa3)
     static let onAccent = Tone(0x0b1020, 0xffffff, darkHC: 0x070a14, lightHC: 0xffffff)
   }

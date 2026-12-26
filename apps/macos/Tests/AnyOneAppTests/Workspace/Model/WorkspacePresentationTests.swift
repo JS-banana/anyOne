@@ -66,16 +66,16 @@ struct WorkspacePresentationTests {
   }
 
   @Test(arguments: [
-    (AnyoneStarting.rawValue, "启动中", 0xb3bdd2 as UInt32, false),
-    (AnyoneRunning.rawValue, "运行中", 0x78aaff as UInt32, false),
-    (AnyoneWaitingPermission.rawValue, "等你确认权限", 0xf4ac65 as UInt32, false),
-    (AnyoneWaitingQuestion.rawValue, "等你回答提问", 0xf4ac65 as UInt32, false),
-    (AnyoneWaitingAuth.rawValue, "等你登录", 0xf4ac65 as UInt32, false),
-    (AnyoneReady.rawValue, "就绪", 0x9acb84 as UInt32, false),
-    (AnyoneError.rawValue, "错误", 0xffa8a6 as UInt32, false),
-    (AnyoneExited.rawValue, "已退出", 0x858c9c as UInt32, false),
-    (AnyoneDormant.rawValue, "休眠", 0x858c9c as UInt32, true),
-    (AnyoneClosing.rawValue, "关闭中", 0xb3bdd2 as UInt32, false),
+    (AnyoneStarting.rawValue, "启动中", 0xaab4c9 as UInt32, false),
+    (AnyoneRunning.rawValue, "运行中", 0x6ca6ff as UInt32, false),
+    (AnyoneWaitingPermission.rawValue, "等你确认权限", 0xf2b05e as UInt32, false),
+    (AnyoneWaitingQuestion.rawValue, "等你回答提问", 0xf2b05e as UInt32, false),
+    (AnyoneWaitingAuth.rawValue, "等你登录", 0xf2b05e as UInt32, false),
+    (AnyoneReady.rawValue, "就绪", 0x6bd69e as UInt32, false),
+    (AnyoneError.rawValue, "错误", 0xff858d as UInt32, false),
+    (AnyoneExited.rawValue, "已退出", 0x95a0b6 as UInt32, false),
+    (AnyoneDormant.rawValue, "休眠", 0x95a0b6 as UInt32, true),
+    (AnyoneClosing.rawValue, "关闭中", 0xaab4c9 as UInt32, false),
   ])
   func lifecyclePresentation(lifecycle: UInt32, text: String, rgb: UInt32, hollow: Bool) {
     let status = WorkspaceSessionStatus(lifecycle)

@@ -7,6 +7,7 @@ import SwiftUI
 final class CompanionView: NSView {
   private(set) var artwork: CompanionArtwork?
   private var pose: CompanionArtwork.Pose = .idle
+  private var allowsMotion = true
   private var dark: Bool?
   private var small = false
   override var isFlipped: Bool { true }
@@ -27,18 +28,23 @@ final class CompanionView: NSView {
 
   override func layout() {
     super.layout()
-    display(pose)
+    display(pose, allowsMotion: allowsMotion)
   }
 
-  func display(_ value: CompanionArtwork.Pose) {
+  func display(_ value: CompanionArtwork.Pose, allowsMotion: Bool = true) {
+    self.allowsMotion = allowsMotion
     let side = min(bounds.width, bounds.height)
     let night = Theme.isDark(effectiveAppearance)
     CATransaction.begin()
     defer { CATransaction.commit() }
     CATransaction.setDisableActions(true)
+    if !allowsMotion {
+      layer?.removeAnimation(forKey: "poseCrossfade")
+    }
     if pose != value || night != dark || small != (side <= 32) || artwork == nil {
       let shouldCrossfade =
-        artwork != nil && pose != value && !MotionTokens.reduceMotion && window?.isVisible == true
+        allowsMotion && artwork != nil && pose != value && !MotionTokens.reduceMotion
+        && window?.isVisible == true
       pose = value
       dark = night
       small = side <= 32
@@ -75,18 +81,22 @@ final class CompanionView: NSView {
     face.add(look, forKey: "look")
   }
 
-  func stop() { artwork?.face.removeAnimation(forKey: "look") }
+  func stop() {
+    artwork?.face.removeAnimation(forKey: "look")
+    layer?.removeAnimation(forKey: "poseCrossfade")
+  }
 }
 
 struct CompanionBadge: NSViewRepresentable {
   let mood: CompanionArtwork.Pose
+  var allowsMotion = true
   let register: (CompanionView) -> Void
 
   func makeNSView(context: Context) -> CompanionView { CompanionView(frame: .zero) }
 
   func updateNSView(_ view: CompanionView, context: Context) {
     register(view)
-    view.display(mood)
+    view.display(mood, allowsMotion: allowsMotion)
   }
 
   static func dismantleNSView(_ view: CompanionView, coordinator: ()) { view.stop() }

@@ -92,6 +92,8 @@ final class WorkspaceTerminalPane: ThemePane {
   }
 
   func install(_ view: NSView) {
+    drawerGhost?.removeFromSuperlayer()
+    drawerGhost = nil
     view.translatesAutoresizingMaskIntoConstraints = false
     if let cover = (agentEnd?.showsPage == true ? endHost : nil) ?? content.drawer {
       content.addSubview(view, positioned: .below, relativeTo: cover)
@@ -112,6 +114,8 @@ final class WorkspaceTerminalPane: ThemePane {
 
   func showEnd(_ end: AgentEnd?) {
     guard agentEnd != end else { return }
+    drawerGhost?.removeFromSuperlayer()
+    drawerGhost = nil
     if let host = endHost {
       if host.superview === stack { stack.removeArrangedSubview(host) }
       host.removeFromSuperview()
@@ -143,13 +147,14 @@ final class WorkspaceTerminalPane: ThemePane {
     }
   }
 
-  func showDrawer(_ drawer: WorkspaceSubcallDrawer?) {
+  func showDrawer(_ drawer: WorkspaceSubcallDrawer?, animated: Bool = false) {
     drawerGhost?.removeFromSuperlayer()
     drawerGhost = nil
     let outgoing = content.drawer
     let opening = outgoing == nil
     let shouldAnimateExit =
-      drawer == nil && outgoing != nil && window?.isVisible == true && !MotionTokens.reduceMotion
+      animated && drawer == nil && outgoing != nil && window?.isVisible == true
+      && !MotionTokens.reduceMotion
     let ghost = shouldAnimateExit ? outgoing.flatMap(makeDrawerGhost) : nil
 
     // Detach the view synchronously so responder/layout invariants and tests
@@ -186,7 +191,8 @@ final class WorkspaceTerminalPane: ThemePane {
       return
     }
 
-    guard opening, let layer = drawer?.layer, window?.isVisible == true, !MotionTokens.reduceMotion
+    guard animated, opening, let layer = drawer?.layer, window?.isVisible == true,
+      !MotionTokens.reduceMotion
     else { return }
     // Only animate the overlay. Leave the terminal surface and PTY size alone.
     let slide = CABasicAnimation(keyPath: "transform.translation.x")

@@ -121,18 +121,22 @@ struct WorkspaceTitleBarContent: Equatable {
   let model: String?
   let usage: WorkspaceSnapshot.SessionUsage?
 
-  /// Split model name and uppercase effort tag cleanly for the titlebar capsule.
+  /// Split model name and uppercase effort tag cleanly for the titlebar capsule
+  /// while always prioritizing observed effort over static model suffixes.
   var modelDisplay: (name: String, effortBadge: String?)? {
     guard let detail = toolDetail, !detail.isEmpty else { return nil }
     if configuration != nil { return (detail, effort?.uppercased()) }
-    let suffixes = ["xhigh", "high", "medium", "low", "max", "ultra", "minimal", "none"]
-    let lower = detail.lowercased()
-    for suffix in suffixes where lower.hasSuffix("-\(suffix)") && detail.count > suffix.count + 1 {
-      let base = String(detail.dropLast(suffix.count + 1))
-      return (base, suffix.uppercased())
+    if agent == "agy", let family = LaunchSuggestions.family(kind: "agy", model: detail),
+      let level = family.level(for: detail)
+    {
+      if let effort, !effort.isEmpty, effort.caseInsensitiveCompare(level) != .orderedSame {
+        return (detail, effort.uppercased())
+      }
+      return (family.prefix, level.uppercased())
     }
     if let effort, !effort.isEmpty {
-      return (detail, effort.uppercased())
+      let cleaned = AgentAppearance.displayedModel(detail, showing: effort) ?? detail
+      return (cleaned, effort.uppercased())
     }
     return (detail, nil)
   }
@@ -199,9 +203,9 @@ struct WorkspaceTitleBarContent: Equatable {
     if let session, session.agentKind != "shell" {
       agent = session.agentKind
       model = session.modelSummary
-      let resolvedEffort = session.usage.observedEffort ?? session.effort
-      effort = AgentAppearance.effortBadge(
-        kind: session.agentKind, model: session.activeModel, effort: resolvedEffort)
+      let resolvedEffort = [session.usage.observedEffort, session.effort]
+        .compactMap { $0 }.first { !$0.isEmpty }
+      effort = resolvedEffort
       usage = display.showsUsage ? session.usage : nil
       let current = subscriptions.accounts.first {
         $0.current && $0.agent == session.agentKind && $0.accountID == session.usage.quotaAccountID

@@ -571,6 +571,7 @@ final class LaunchPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   let state: LaunchPickerState
   private let popover = NSPopover()
   private weak var owner: WorkspaceWindow?
+  private var lastEdge: NSRectEdge = .minY
   var onDismiss: () -> Void = {}
 
   init(_ state: LaunchPickerState, owner: WorkspaceWindow) {
@@ -580,11 +581,12 @@ final class LaunchPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
     state.onCancel = { [weak self] in self?.close() }
     popover.contentViewController = NSHostingController(rootView: LaunchPicker(state: state))
     popover.behavior = .transient
-    popover.animates = !MotionTokens.reduceMotion
+    popover.animates = false
     popover.delegate = self
   }
 
   func show(at rect: NSRect, in view: NSView, edge: NSRectEdge) {
+    lastEdge = edge
     popover.show(relativeTo: rect, of: view, preferredEdge: edge)
   }
 
@@ -612,7 +614,12 @@ final class LaunchPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
     popover.close()
   }
 
-  func popoverDidShow(_ notification: Notification) { state.presented = true }
+  func popoverDidShow(_ notification: Notification) {
+    state.presented = true
+    if let view = popover.contentViewController?.view {
+      MotionTokens.animatePopoverEntry(view, edge: lastEdge)
+    }
+  }
   func popoverDidClose(_ notification: Notification) {
     state.dismiss()
     onDismiss()

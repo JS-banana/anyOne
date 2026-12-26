@@ -41,12 +41,10 @@ struct RemainingQuotaStrip: View {
         }
         if !layout.pools.isEmpty {
           rule
-          if content.agent != nil {
-            Text(content.display.value.rawValue)
-              .font(.system(size: 10.5, weight: .medium))
-              .foregroundStyle(DesignTokens.Text.tertiary.color)
-              .fixedSize()
-          }
+          Text(content.display.value.rawValue)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(DesignTokens.Text.tertiary.color)
+            .fixedSize()
           ForEach(layout.pools) { pool in
             if content.agent == nil {
               AgentIcon(agent: pool.agent, size: dense ? 14 : 15)

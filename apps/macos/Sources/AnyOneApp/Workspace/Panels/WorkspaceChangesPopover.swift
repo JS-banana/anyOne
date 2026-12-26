@@ -148,7 +148,9 @@ struct WorkspaceGitSummaryRow: View {
     .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.chip, pressScale: 0.994))
     .onHover { hovering = $0 }
     .accessibilityLabel("查看工作树改动")
-    .accessibilityValue(summary.detail)
+    .accessibilityValue(
+      [branch.map { "分支 \($0)" }, summary.detail].compactMap { $0 }.joined(separator: "，")
+    )
     .help(
       ([summary.worktree.map(WorkspaceDirectory.display), summary.branch, summary.detail].compactMap
       { $0 }.joined(

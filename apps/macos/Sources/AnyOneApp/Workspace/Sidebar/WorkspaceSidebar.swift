@@ -204,6 +204,8 @@ struct WorkspaceSidebar: View {
 
     return VStack(spacing: 0) {
       if state.showsCompanion {
+        let allowCompanionMotion =
+          state.companionMotion && !state.lowPower && !reduceMotion && !state.pointing
         ZStack(alignment: .top) {
           badge(state.notice?.pose ?? mood, size: stage.badgeSize)
             .padding(.top, stage.badgeInset)
@@ -225,8 +227,8 @@ struct WorkspaceSidebar: View {
               .frame(width: room, height: stage.badgeSize, alignment: .leading)
               .position(x: start + room / 2, y: stage.badgeInset + stage.badgeSize / 2)
               .transition(
-                reduceMotion
-                  ? .opacity
+                !allowCompanionMotion
+                  ? .identity
                   : .asymmetric(
                     insertion: .opacity.combined(with: .scale(scale: 0.94, anchor: .leading))
                       .combined(with: .offset(x: -4)),
@@ -237,7 +239,9 @@ struct WorkspaceSidebar: View {
           height: hasArchDots ? stage.height : stage.badgeInset + stage.badgeSize + 18,
           alignment: .top
         )
-        .animation(MotionTokens.animation(.panel, reduceMotion: reduceMotion), value: state.notice)
+        .animation(
+          allowCompanionMotion ? MotionTokens.animation(.panel, reduceMotion: false) : nil,
+          value: state.notice)
       }
 
       if !state.content.groups.isEmpty {
@@ -260,16 +264,23 @@ struct WorkspaceSidebar: View {
     let innerRadius = DesignTokens.Radius.row
     return Group {
       if badges.isEmpty {
-        Button(action: showCompanion) {
-          HStack(spacing: 6) {
-            Circle()
-              .fill(DesignTokens.Semantic.success.color)
-              .frame(width: 6, height: 6)
-              .accessibilityHidden(true)
-            Text("全部就绪")
-              .font(.system(size: 11.5, weight: .medium))
-              .foregroundStyle(DesignTokens.Text.primary.color)
-            Spacer(minLength: 0)
+        let hasReady = state.content.groups.contains {
+          $0.sessions.contains { !$0.displaced && $0.status.ready }
+        }
+        let statusText = hasReady ? "全部就绪" : "暂无活动"
+        let dotColor =
+          hasReady ? DesignTokens.Semantic.success.color : DesignTokens.Text.tertiary.color
+        let label = HStack(spacing: 6) {
+          Circle()
+            .fill(dotColor)
+            .frame(width: 6, height: 6)
+            .accessibilityHidden(true)
+          Text(statusText)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(
+              hasReady ? DesignTokens.Text.primary.color : DesignTokens.Text.secondary.color)
+          Spacer(minLength: 0)
+          if state.showsCompanion {
             Text("此刻")
               .font(.system(size: 11))
               .foregroundStyle(DesignTokens.Text.secondary.color)
@@ -278,15 +289,26 @@ struct WorkspaceSidebar: View {
               .foregroundStyle(DesignTokens.Text.tertiary.color)
               .accessibilityHidden(true)
           }
-          .padding(.horizontal, 10)
-          .frame(maxWidth: .infinity, minHeight: 26)
-          .contentShape(Rectangle())
         }
-        .buttonStyle(SidebarRowStyle(radius: innerRadius, pressScale: 0.992))
-        .disabled(!state.canManage)
-        .accessibilityLabel("全部就绪，点按查看此刻")
-        .help("全部会话就绪，点按打开「此刻」")
-        .background(WorkspaceControlAnchor(register: registerActivity).allowsHitTesting(false))
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, minHeight: 26)
+        .contentShape(Rectangle())
+
+        if state.showsCompanion {
+          Button(action: showCompanion) {
+            label
+          }
+          .buttonStyle(SidebarRowStyle(radius: innerRadius, pressScale: 0.992))
+          .disabled(!state.canManage)
+          .accessibilityLabel("\(statusText)，点按查看此刻")
+          .help("\(statusText)，点按打开「此刻」")
+          .background(WorkspaceControlAnchor(register: registerActivity).allowsHitTesting(false))
+        } else {
+          label
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(statusText)
+            .background(WorkspaceControlAnchor(register: registerActivity).allowsHitTesting(false))
+        }
       } else {
         HStack(spacing: 0) {
           ForEach(WorkspaceSidebarContent.Activity.counterOrder, id: \.self) { kind in
@@ -413,8 +435,9 @@ struct WorkspaceSidebar: View {
 
   private func badge(_ mood: CompanionArtwork.Pose, size: CGFloat) -> some View {
     let title = "查看此刻"
+    let allowsMotion = state.companionMotion && !state.lowPower && !reduceMotion && !state.pointing
     return Button(action: showCompanion) {
-      CompanionBadge(mood: mood) { state.companion = $0 }
+      CompanionBadge(mood: mood, allowsMotion: allowsMotion) { state.companion = $0 }
         .frame(width: size, height: size)
         .allowsHitTesting(false)
         .contentShape(Rectangle())
@@ -551,18 +574,32 @@ struct WorkspaceSidebar: View {
     .disabled(!state.canManage)
   }
 
+  private static func estimatedHeaderNameWidth(_ name: String) -> CGFloat {
+    name.unicodeScalars.reduce(0) { sum, scalar in
+      sum + (scalar.isASCII ? 7.5 : 13.5)
+    }
+  }
+
   private func projectGroup(_ group: WorkspaceSidebarContent.Group, width: CGFloat) -> some View {
     let folderAccent = SidebarAppearance.folderColor(group.id)
     let active = state.content.selectedProjectID == group.id
     let branch = group.git.isReady ? group.git.branch : nil
+    let cardWidth = width - SidebarAppearance.inset(for: width) * 2
+    let availableForBranch = cardWidth - 158 - Self.estimatedHeaderNameWidth(group.name)
     let inline =
-      width >= 278 && branch != nil
-      && group.name.count <= (width >= 320 ? 22 : 12)
+      width >= 278 && branch != nil && availableForBranch >= 68
       && (width >= 320 || (branch?.count ?? 0) <= 16)
     let point = group.collapsed ? BridgePoint(group) : nil
     let showsGitRow = group.git.isReady || group.git.failed || group.git.refreshing
+    let hasPicked =
+      state.content.selected != nil
+      && state.pickedDirectory.map {
+        $0.project == group.id && $0.root.utf8.elementsEqual(group.root.utf8)
+      } == true
+    let hasCollapsedActivity = point.map { $0.status != .quiet } ?? false
     let hasBody =
-      (!group.collapsed && !group.sessions.isEmpty) || showsGitRow || point?.status != .quiet
+      hasPicked || hasCollapsedActivity || showsGitRow
+      || (!group.collapsed && !group.sessions.isEmpty)
 
     return VStack(spacing: 0) {
       VStack(spacing: 0) {
@@ -571,6 +608,7 @@ struct WorkspaceSidebar: View {
           folderAccent: folderAccent,
           active: active,
           branch: inline ? branch : nil,
+          fullBranch: branch,
           hasBody: hasBody,
           canManage: state.canManage,
           contrast: contrast,
@@ -975,6 +1013,7 @@ private struct ProjectHeaderView<MenuContent: View>: View {
   let folderAccent: Color
   let active: Bool
   let branch: String?
+  let fullBranch: String?
   let hasBody: Bool
   let canManage: Bool
   let contrast: ColorSchemeContrast
@@ -1047,13 +1086,13 @@ private struct ProjectHeaderView<MenuContent: View>: View {
       .accessibilityLabel(group.name)
       .accessibilityValue(
         [
-          group.collapsed ? "已折叠" : "已展开", branch.map { "\(group.git.scope) 分支 \($0)" },
+          group.collapsed ? "已折叠" : "已展开", fullBranch.map { "\(group.git.scope) 分支 \($0)" },
           pointDetail, WorkspaceDirectory.display(group.root),
         ]
         .compactMap { $0 }.joined(separator: "，")
       )
       .help(
-        [group.name, branch, WorkspaceDirectory.display(group.root)].compactMap { $0 }
+        [group.name, fullBranch, WorkspaceDirectory.display(group.root)].compactMap { $0 }
           .joined(separator: "\n"))
 
       HStack(spacing: 1) {
@@ -1068,7 +1107,7 @@ private struct ProjectHeaderView<MenuContent: View>: View {
         .foregroundStyle(DesignTokens.Text.secondary.color)
         .opacity(secondaryAlpha)
         .accessibilityLabel("在\(group.name)新建终端")
-        .help("在\(group.name)新建终端（⌘T）")
+        .help(active ? "在\(group.name)新建终端（⌘T）" : "在\(group.name)新建终端")
 
         Button(action: newSession) {
           Image(systemName: "plus")
