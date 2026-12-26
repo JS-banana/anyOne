@@ -470,13 +470,7 @@ impl State {
                 .filter(|&pid| pid > 1)
                 .ok_or(Error::Invalid)?;
             let project = self.insert_project(result?)?;
-            let empty = store::LaunchOptions {
-                model: None,
-                effort: None,
-                extra_args_json: "[]".into(),
-                extra_env_json: "{}".into(),
-                option_as_alt: "true".into(),
-            };
+            let empty = store::LaunchOptions::unverified();
             // The executable and cwd identify a live terminal, not the
             // original command's model, permissions or environment.
             let launch = store::SessionLaunch::WithoutProfile {

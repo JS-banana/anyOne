@@ -139,6 +139,18 @@ pub struct LaunchOptions {
     pub option_as_alt: String,
 }
 
+impl LaunchOptions {
+    pub(crate) fn unverified() -> Self {
+        Self {
+            model: None,
+            effort: None,
+            extra_args_json: "[]".into(),
+            extra_env_json: "{}".into(),
+            option_as_alt: "true".into(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ProfileFields {
     pub agent_kind: String,
@@ -995,13 +1007,18 @@ fn history_matches(row: &Row<'_>, filter: &str) -> rusqlite::Result<bool> {
 }
 
 fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
+    let adopted = row.get::<_, bool>(43)?;
     Ok(Session {
         id: row.get(0)?,
         project_id: row.get(1)?,
         cwd: row.get(2)?,
         agent_kind: row.get(3)?,
-        profile_id: row.get(4)?,
-        launch: read_launch(row, 5)?,
+        profile_id: if adopted { None } else { row.get(4)? },
+        launch: if adopted {
+            LaunchOptions::unverified()
+        } else {
+            read_launch(row, 5)?
+        },
         vendor_session_id: row.get(10)?,
         transcript_path: row.get(11)?,
         title: row.get(12)?,
@@ -1036,7 +1053,7 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         observed_model_at_ms: row.get(40)?,
         tap_model: row.get(41)?,
         tap_model_at_ms: row.get(42)?,
-        adopted: row.get(43)?,
+        adopted,
     })
 }
 
@@ -1122,18 +1139,31 @@ fn open_database(home: &Path, uid: u32) -> Result<Connection, Error> {
     {
         return Err(Error::ForeignKeyViolation);
     }
-    seed_defaults(&mut conn)?;
+    initialize_workspace(&mut conn)?;
     conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(conn)
 }
 
-fn seed_defaults(conn: &mut Connection) -> Result<(), Error> {
+fn initialize_workspace(conn: &mut Connection) -> Result<(), Error> {
     let tx = conn.transaction()?;
-    let seeded: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'defaults_seeded')",
+    let (seeded, checked): (bool, bool) = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'defaults_seeded'),
+                EXISTS (SELECT 1 FROM meta WHERE key = 'adoption_checked')",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    if !checked {
+        // Old adoption copied the current default without a dispatch. A
+        // normal history reopen may also clear dispatched_at, but it retains
+        // an exit status instead of a live process fingerprint.
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO meta(key, value)
+             SELECT 'adopted.' || id, '1' FROM sessions
+             WHERE dispatched_at IS NULL AND pid > 1 AND pid_started_at IS NOT NULL
+               AND last_exit_code IS NULL AND last_exit_signal IS NULL;
+             INSERT INTO meta(key, value) VALUES('adoption_checked', '1');",
+        )?;
+    }
     if !seeded {
         tx.execute_batch(
             "INSERT INTO launch_profiles (agent_kind, name, model, effort, extra_args_json,

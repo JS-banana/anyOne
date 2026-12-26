@@ -79,6 +79,8 @@ struct WorkspaceIntegrationTests {
       main.selectSession(id)
       try await poll { main.selectedSession?.adopted == true }
       #expect(main.selectedSession?.coreID == nil)
+      let agy = try #require(workspace.snapshot?.profiles.first { $0.agentKind == "agy" })
+      #expect(agy.launchRisks == 0 && agy.extraArgs.isEmpty)
       main.recoverSelectedSession(nil)
       let picker = try #require(panel(LaunchPopover.self, in: main)?.state)
       let target = try #require(picker.directory)
@@ -87,6 +89,18 @@ struct WorkspaceIntegrationTests {
         &relation, ofDirectoryAt: cwd, toItemAt: URL(filePath: target))
       #expect(relation == .same)
       picker.onCancel()
+      try await poll { !main.pickingProfile }
+      _ = try await submit(
+        .updateProfile(agy.id, .extraArgs, "--dangerously-skip-permissions"), to: workspace)
+      main.recoverSelectedSession(nil)
+      let risky = try #require(panel(LaunchPopover.self, in: main)?.state)
+      risky.select(agy.id)
+      #expect(risky.selected?.launchRisks == UInt32(ANYONE_LAUNCH_BYPASS))
+      risky.start()
+      try await poll { native.attachedSheet != nil }
+      #expect(workspace.snapshot?.sessions.count == 1)
+      native.endSheet(try #require(native.attachedSheet), returnCode: .alertFirstButtonReturn)
+      try await poll { native.attachedSheet == nil }
       _ = try await submit(.setAppActive(true), to: workspace)
       #expect(workspace.snapshot?.sessions.count == 1)
       #expect(main.selectedSession?.lifecycle == AnyoneDormant.rawValue)
