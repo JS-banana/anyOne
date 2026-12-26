@@ -112,23 +112,19 @@ extension TerminalView {
   }
 
   func clearPressedKeys() {
-    // A physical key can keep repeating after we paired its release with
-    // the old terminal. Only a new press can start it in another one.
-    releasedOnSwitch.formUnion(pressedKeys.keys)
+    heldKeys.removeAll(keepingCapacity: true)
     pressedKeys.removeAll(keepingCapacity: true)
   }
 
   func handleKeyDown(_ event: NSEvent, interpret: (NSEvent) -> Void) {
-    guard acceptsWrites else {
-      releasedOnSwitch.insert(event.keyCode)
-      return
-    }
+    guard acceptsWrites, !event.modifierFlags.contains(.command) else { return }
+    // The IME can consume a press without producing an encoded key. Its
+    // physical repeats still belong to the same input binding.
     if event.isARepeat {
-      guard !releasedOnSwitch.contains(event.keyCode) else { return }
+      guard heldKeys.contains(event.keyCode) else { return }
     } else {
-      releasedOnSwitch.remove(event.keyCode)
+      heldKeys.insert(event.keyCode)
     }
-    guard !event.modifierFlags.contains(.command) else { return }
     let hasPreedit = hasMarkedText()
     noteInteraction(
       submitted: !hasPreedit && (event.keyCode == 36 || event.keyCode == 76)
@@ -159,7 +155,7 @@ extension TerminalView {
   private func forwardKeyDown(
     _ event: NSEvent, insertedText: String? = nil, mapsToAlt: Bool
   ) {
-    // A repeat after focus/composition changes can be the first event we see.
+    // A repeat after composition can be the first key sent to the PTY.
     let repeated = event.isARepeat && pressedKeys[event.keyCode] != nil
     let action = repeated ? UInt32(ANYONE_KEY_REPEAT) : UInt32(ANYONE_KEY_PRESS)
     let key = TerminalKey(event, action: action, insertedText: insertedText, optionAsAlt: mapsToAlt)
@@ -170,7 +166,7 @@ extension TerminalView {
   override func keyUp(with event: NSEvent) { releaseKey(with: event) }
 
   private func releaseKey(with event: NSEvent) {
-    releasedOnSwitch.remove(event.keyCode)
+    heldKeys.remove(event.keyCode)
     guard let key = pressedKeys.removeValue(forKey: event.keyCode) else { return }
     // The encoder sees the current Kitty event-reporting flag on the IO thread.
     sendInput(.key(key.released(with: event)))

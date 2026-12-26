@@ -309,8 +309,18 @@ extension WorkspaceIntegrationTests {
         "pin", selectedRange: .init(location: 3, length: 0), replacementRange: missing)
       window.selectSession(second)
       #expect(window.selection == first && view.hasMarkedText())
-      view.insertText("拼", replacementRange: missing)
+      view.handleKeyDown(try key(36, "\r")) { _ in
+        view.insertText("拼", replacementRange: missing)
+      }
+      var mouse = AnyoneMouseEvent(
+        action: UInt32(ANYONE_MOUSE_PRESS), button: UInt32(ANYONE_MOUSE_LEFT),
+        x_px: 1, y_px: 1, modifiers: 0, click_count: 1)
+      view.sendMouse(mouse)
       window.selectSession(second)
+      view.handleKeyDown(try key(36, "\r", repeatKey: true)) { _ in }
+      view.keyUp(with: try key(36, "\r", type: .keyUp))
+      mouse.action = UInt32(ANYONE_MOUSE_RELEASE)
+      view.sendMouse(mouse)
       view.insertText("第二", replacementRange: missing)
       window.selectSession(third)
       view.insertText("第三", replacementRange: missing)
@@ -327,7 +337,10 @@ extension WorkspaceIntegrationTests {
         }
         return records
       }
-      #expect(logs == ["\u{1b}[I拼\u{1b}[O", "\u{1b}[I第二\u{1b}[O", "\u{1b}[I第三"])
+      #expect(
+        logs == [
+          "\u{1b}[I拼\u{1b}[<0;1;1M\u{1b}[<0;1;1m\u{1b}[O", "\u{1b}[I第二\u{1b}[O", "\u{1b}[I第三",
+        ])
     }
   }
 

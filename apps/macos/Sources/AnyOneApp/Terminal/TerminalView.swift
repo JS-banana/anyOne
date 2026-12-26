@@ -65,7 +65,7 @@ final class TerminalView: NSView {
   }
   var interpreting: KeyInterpretation?
   var pressedKeys: [UInt16: TerminalKey] = [:]
-  var releasedOnSwitch = Set<UInt16>()
+  var heldKeys = Set<UInt16>()
   var optionAsAlt = UInt32(AnyoneAltBoth.rawValue)
   var marked = NSAttributedString(string: "")
   var markedSelection = NSRange(location: 0, length: 0)
@@ -75,6 +75,7 @@ final class TerminalView: NSView {
   var mouseShiftHeld = false
   var motionTracking: NSTrackingArea?
   var queuedMousePresses: [UInt32: QueuedMousePress] = [:]
+  var heldButtons: [UInt32: AnyoneMouseEvent] = [:]
   var inputFocused = false
   var inputSession: TerminalInputSession?
   weak var findBar: TerminalFindBar?
@@ -796,12 +797,22 @@ final class TerminalView: NSView {
   }
 
   func releaseTerminalFocus(reportBlur: Bool) {
-    guard !pressedKeys.isEmpty || reportBlur else { return }
+    guard !pressedKeys.isEmpty || !heldButtons.isEmpty || reportBlur else { return }
     let releases = pressedKeys.values.map { TerminalInputEvent.key($0.released()) }
     if workspace != nil {
-      guard acceptsWrites, let input = inputSession else { return }
+      guard let input = inputSession else { return }
+      let buttons = heldButtons.values.map { event in
+        var up = event
+        up.action = UInt32(ANYONE_MOUSE_RELEASE)
+        up.click_count = 0
+        return up
+      }
+      heldButtons.removeAll(keepingCapacity: true)
+      let writable = acceptsWrites
       // Capture the outgoing handle before rebinding installs the new one.
       enqueueInput {
+        for up in buttons { input.mouse(up) }
+        guard writable else { return }
         for event in releases { input.send(event) }
         if reportBlur { input.send(.focus(false)) }
       }
@@ -821,6 +832,7 @@ final class TerminalView: NSView {
   private func resetInputState() {
     clearPressedKeys()
     interpreting = nil
+    heldButtons.removeAll(keepingCapacity: true)
     queuedMousePresses.removeAll()
     setMouseMode(TerminalMouseMode())
     discardComposition()
