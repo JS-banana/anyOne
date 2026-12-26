@@ -918,13 +918,13 @@ impl Transcripts {
                     continue;
                 }
             };
+            let mut remaining = budget;
             if primary && let PollTail::Remaining { end, bytes } = pass.poll_tail {
                 // Leave rotation and truncation to the next regular poll.
                 if !input.metadata().is_ok_and(|meta| end.matches(&meta)) {
                     continue;
                 }
-                budget = budget.min(bytes);
-                title_scan = None;
+                remaining = bytes;
             }
             if self.restored {
                 let checkpoint = file.checkpoint();
@@ -955,7 +955,14 @@ impl Transcripts {
                 }
             }
             let title_only = pass.mode == Mode::Title;
-            let title_budget = if title_only { budget } else { budget / 2 };
+            // A saved usage cursor at EOF suppresses the next hydration.
+            // Let the title scan advance too, charging both readers to the
+            // shared budget and capping each at the original end.
+            let title_budget = if title_only {
+                budget
+            } else {
+                (budget / 2).min(remaining)
+            };
             let title_batch = if primary && title_budget > 0 {
                 title_scan
                     .as_deref_mut()
@@ -982,7 +989,7 @@ impl Transcripts {
                     let mut reset = false;
                     let batch = file.lines.read_file::<()>(
                         &input,
-                        budget - title_batch.read,
+                        (budget - title_batch.read).min(remaining),
                         MAX_TRANSCRIPT_LINE,
                         Some(round.deadline),
                         |event| {

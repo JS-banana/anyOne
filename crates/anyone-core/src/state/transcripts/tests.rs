@@ -2078,6 +2078,37 @@ fn running_rollout(fixture: &Fixture) -> (State, PathBuf, Instant) {
 }
 
 #[test]
+fn foreground_catch_up_saves_a_late_title_before_the_usage_cursor_reaches_eof() {
+    let fixture = Fixture::new();
+    let (mut state, path, start) = running_rollout(&fixture);
+    state.sessions[0].row.title = None;
+    append_codex_tool_result(&path, MAX_TRANSCRIPT_LINE + 1);
+    append(
+        &path,
+        br#"{"type":"event_msg","payload":{"type":"user_message","message":"Check this change"}}
+{"type":"token_usage_record","payload":{"usage":{"output_tokens":321}}}
+"#,
+    );
+    let mut now = start;
+    while output(&state, &path) != 1421 {
+        now = state.transcript_deadline(now).unwrap();
+        assert!(now < start + POLL * 2);
+        assert!(state.tick_transcripts(now) <= FILE_BYTES);
+    }
+    state.listed(Ok(Vec::new()));
+    assert_eq!(state.sessions[0].lifecycle(), Lifecycle::Dormant);
+    state.tick_transcripts(now);
+    drop(state);
+    let mut saved = fixture.state();
+    saved.tick_transcripts(Instant::now());
+    assert_eq!(saved.sessions[0].token_totals().output, 1421);
+    assert_eq!(
+        saved.sessions[0].row.title.as_deref(),
+        Some("Check this change")
+    );
+}
+
+#[test]
 fn eight_mib_codex_backlog_preserves_usage_through_poll_finish_and_exit() {
     for case in ["focused", "background", "finish", "exit"] {
         let fixture = Fixture::new();
