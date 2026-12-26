@@ -139,8 +139,42 @@ struct Scanned {
     title: Option<String>,
 }
 
+// A foreground poll can drain the backlog it found, but must not chase
+// continuously appended output past that point.
+enum PollTail {
+    Off,
+    Measure,
+    Remaining { end: Position, bytes: u64 },
+}
+
+impl PollTail {
+    fn advance(&mut self, input: &mut fs::File, position: Option<Position>, consumed: u64) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Measure => {
+                // The checkpoint covers complete lines only. An oversized
+                // record can already have consumed several chunks beyond it.
+                let (Some(mut end), Ok(meta), Ok(offset)) =
+                    (position, input.metadata(), input.stream_position())
+                else {
+                    return false;
+                };
+                end.offset = meta.len();
+                let bytes = end.offset.saturating_sub(offset);
+                *self = Self::Remaining { end, bytes };
+                bytes > 0
+            }
+            Self::Remaining { bytes, .. } => {
+                *bytes = bytes.saturating_sub(consumed);
+                *bytes > 0
+            }
+        }
+    }
+}
+
 struct Pass {
     mode: Mode,
+    poll_tail: PollTail,
     due: Instant,
     started: bool,
     continuation: bool,
@@ -236,6 +270,7 @@ impl Transcripts {
     fn request(&mut self, mode: Mode, now: Instant) {
         self.pass = Some(Pass {
             mode,
+            poll_tail: PollTail::Off,
             due: now,
             started: false,
             continuation: false,
@@ -549,8 +584,24 @@ impl State {
                 s.transcripts.request(Mode::Hydrate, now);
             }
             let scan_title = s.needs_title();
+            let foreground = running
+                && self.app_active
+                && self.system.window_visible
+                && self.focused == Some(s.uuid)
+                && s.visible
+                && !s.displaced
+                && !s.replaying;
             let t = &mut s.transcripts;
-            if live && t.pass.is_none() && t.poll_at.is_some_and(|due| now >= due) {
+            let poll_due = t.poll_at.is_some_and(|due| now >= due);
+            // A new regular poll or a focus change supersedes extra reads.
+            if (!foreground || poll_due)
+                && t.pass
+                    .as_ref()
+                    .is_some_and(|pass| pass.mode == Mode::Poll && pass.continuation)
+            {
+                t.pass = None;
+            }
+            if live && t.pass.is_none() && poll_due {
                 t.request(Mode::Poll, now);
             }
             let follow_up = t.tap_follow_up_at.is_some_and(|at| now >= at);
@@ -562,6 +613,15 @@ impl State {
             }
             if let Some(mut pass) = t.pass.take() {
                 if now >= pass.due {
+                    if pass.mode == Mode::Poll {
+                        if !foreground {
+                            // Finish the ordinary visit to unvisited subagents.
+                            pass.poll_tail = PollTail::Off;
+                            pass.again.clear();
+                        } else if !pass.started {
+                            pass.poll_tail = PollTail::Measure;
+                        }
+                    }
                     if !follow_up
                         && !pass.started
                         && pass.mode != Mode::Title
@@ -636,15 +696,20 @@ impl State {
                             || (!live
                                 && !matches!(pass.mode, Mode::Poll | Mode::Title)
                                 && pass.again.is_empty());
-                        if pass.again.is_empty() {
-                            if pass.mode == Mode::Hydrate {
-                                t.hydrate_pending = false;
-                            }
-                            if live && pass.mode != Mode::Title {
-                                t.poll_at =
-                                    Some(t.poll_at.map_or(now + POLL, |due| due.max(now + POLL)));
-                            }
-                        } else {
+                        // Keep the regular clock independent of the optional tail.
+                        let schedule_poll = match pass.mode {
+                            Mode::Title => false,
+                            Mode::Poll => !pass.continuation,
+                            _ => pass.again.is_empty(),
+                        };
+                        if live && schedule_poll {
+                            t.poll_at =
+                                Some(t.poll_at.map_or(now + POLL, |due| due.max(now + POLL)));
+                        }
+                        if pass.again.is_empty() && pass.mode == Mode::Hydrate {
+                            t.hydrate_pending = false;
+                        }
+                        if !pass.again.is_empty() {
                             pass.files = std::mem::take(&mut pass.again);
                             let delay = if std::mem::take(&mut pass.retry_read) {
                                 POLL
@@ -853,6 +918,14 @@ impl Transcripts {
                     continue;
                 }
             };
+            if primary && let PollTail::Remaining { end, bytes } = pass.poll_tail {
+                // Leave rotation and truncation to the next regular poll.
+                if !input.metadata().is_ok_and(|meta| end.matches(&meta)) {
+                    continue;
+                }
+                budget = budget.min(bytes);
+                title_scan = None;
+            }
             if self.restored {
                 let checkpoint = file.checkpoint();
                 let changed = checkpoint
@@ -941,6 +1014,14 @@ impl Transcripts {
                     file.dirty |= file.pi_backfill.is_none()
                         && (reset || backfill_finished || was != position);
                     round.consume(&path, batch.read);
+                    if primary
+                        && batch.more
+                        && batch.consumed != 0
+                        && !reset
+                        && pass.poll_tail.advance(&mut input, position, batch.consumed)
+                    {
+                        pass.again.push_back(path.clone());
+                    }
                     if primary && pass.mode != Mode::Poll {
                         pass.waiting_for_title = title_batch.more && !batch.more && !batch.failed;
                     }

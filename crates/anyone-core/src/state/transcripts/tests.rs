@@ -2029,21 +2029,26 @@ fn startup_finishes_a_closing_session_and_discovers_new_claude_subagents() {
     assert_eq!(output, 950);
 }
 
+fn append_codex_tool_result(path: &Path, size: usize) {
+    append(path, br#"{"type":"turn_context","timestamp":"2026-12-05T00:00:00Z","payload":{"model":"first"}}
+{"type":"response_item","timestamp":"2026-12-05T00:00:50Z","payload":{"type":"function_call_output","output":""#);
+    append(path, vec![b'x'; size]);
+    append(path, br#""}}
+{"type":"response_item","timestamp":"2026-12-05T00:00:51Z","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:52Z","payload":{"usage":{"output_tokens":500}}}
+{"type":"event_msg","timestamp":"2026-12-05T00:00:53Z","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":91,"window_minutes":300}}}}
+{"type":"turn_context","timestamp":"2026-12-05T00:00:56Z","payload":{"model":"next"}}
+{"type":"response_item","timestamp":"2026-12-05T00:00:57Z","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:01:00Z","payload":{"usage":{"output_tokens":600}}}
+"#);
+}
+
 #[test]
 fn oversized_codex_tool_output_excludes_one_speed_sample_but_counts_usage() {
     let fixture = Fixture::new();
     let mut state = fixture.create(Lifecycle::Ready, 2);
     let path = fixture.path("large-tool.jsonl");
-    append(&path, br#"{"type":"turn_context","timestamp":"2026-12-05T00:00:00Z","payload":{"model":"first"}}
-{"type":"response_item","timestamp":"2026-12-05T00:00:50Z","payload":{"type":"function_call_output","output":""#);
-    append(&path, vec![b'x'; MAX_TRANSCRIPT_LINE]);
-    append(&path, br#""}}
-{"type":"response_item","timestamp":"2026-12-05T00:00:51Z","payload":{"type":"reasoning"}}
-{"type":"token_usage_record","timestamp":"2026-12-05T00:00:52Z","payload":{"usage":{"output_tokens":500}}}
-{"type":"turn_context","timestamp":"2026-12-05T00:00:56Z","payload":{"model":"next"}}
-{"type":"response_item","timestamp":"2026-12-05T00:00:57Z","payload":{"type":"reasoning"}}
-{"type":"token_usage_record","timestamp":"2026-12-05T00:01:00Z","payload":{"usage":{"output_tokens":600}}}
-"#);
+    append_codex_tool_result(&path, MAX_TRANSCRIPT_LINE);
     let mut now = bind(&mut state, &path);
     let mut rounds = 0;
     while let Some(due) = state.transcript_deadline(now) {
@@ -2055,6 +2060,288 @@ fn oversized_codex_tool_output_excludes_one_speed_sample_but_counts_usage() {
     assert!(rounds >= 3);
     assert_eq!(output(&state, &path), 1100);
     assert_eq!(state.sessions[0].transcripts.rate(path.to_str()), 150.0);
+}
+
+fn running_rollout(fixture: &Fixture) -> (State, PathBuf, Instant) {
+    let mut state = fixture.create(Lifecycle::Running, 2);
+    state.sessions[0].row.title = Some("Existing title".into());
+    state.sessions[0].row.vendor_data_dir = Some(fixture.path("config"));
+    state.app_active = true;
+    state.system.set_visible(true, Instant::now());
+    state.sessions[0].visible = true;
+    state.focused = Some(state.sessions[0].uuid);
+    let path = fixture.path("rollout.jsonl");
+    fs::File::create(&path).unwrap();
+    let start = bind(&mut state, &path);
+    assert_eq!(state.tick_transcripts(start), 0);
+    (state, path, start)
+}
+
+#[test]
+fn eight_mib_codex_backlog_preserves_usage_through_poll_finish_and_exit() {
+    for case in ["focused", "background", "finish", "exit"] {
+        let fixture = Fixture::new();
+        let (mut state, path, start) = running_rollout(&fixture);
+        if case == "background" {
+            state.sessions[0].visible = false;
+            state.focused = None;
+        }
+        append_codex_tool_result(&path, 8 * 1024 * 1024);
+        let size = fs::metadata(&path).unwrap().len();
+        let mut now = start;
+        let wall = Instant::now();
+        let mut longest = Duration::ZERO;
+        let mut first_read = None;
+        let mut bytes = 0;
+        let mut reads = 0;
+        let mut turns = 0;
+        let boundary = matches!(case, "finish" | "exit");
+        while output(&state, &path) != 1100
+            || state.sessions[0].transcripts.pass.is_some()
+            || (boundary && state.sessions[0].transcripts.save_at.is_some())
+        {
+            let due = state.transcript_deadline(now).unwrap();
+            now = now.max(due);
+            let turn = Instant::now();
+            let count = state.tick_transcripts(now);
+            longest = longest.max(turn.elapsed());
+            turns += 1;
+            assert!(turns < 96 && count <= FILE_BYTES);
+            if count == 0 {
+                continue;
+            }
+            bytes += count;
+            reads += 1;
+            if reads == 1 {
+                first_read = Some(now);
+                assert!(now >= start + POLL);
+                assert!(state.quotas.is_empty() && output(&state, &path) == 0);
+                match case {
+                    "finish" => status(&mut state, 2, 0),
+                    "exit" => state.exited(0, Exit::Code(0)).unwrap(),
+                    _ => {}
+                }
+            }
+        }
+        let scheduled = now - start;
+        let catch_up = now - first_read.unwrap();
+        eprintln!(
+            "Codex 8 MiB {case}: scheduled={scheduled:?}, after first read={catch_up:?}, wall={:?}, longest turn={longest:?}, {reads} reads in {turns} turns, {bytes} bytes",
+            wall.elapsed()
+        );
+        assert_eq!(bytes, size);
+        let session = &state.sessions[0];
+        let file = &session.transcripts.files[path.to_str().unwrap()];
+        assert_eq!(file.checkpoint().unwrap().offset, size);
+        assert_eq!(session.row.observed_model.as_deref(), Some("next"));
+        assert_eq!(session.token_totals().output, 1100);
+        assert_eq!(file.usage.rate(), 150.);
+        assert_eq!(state.quotas.len(), 1);
+        assert_eq!(
+            state.quotas.values().next().unwrap().used_percent,
+            Some(91.)
+        );
+        if case == "background" {
+            assert!(scheduled >= POLL * reads);
+        } else {
+            assert!(catch_up < POLL);
+        }
+        if boundary {
+            assert_eq!(
+                session.lifecycle(),
+                if case == "finish" {
+                    Lifecycle::Ready
+                } else {
+                    Lifecycle::Exited
+                }
+            );
+            assert!(state.transcript_deadline(now).is_none());
+            let stored = state.store.load().unwrap();
+            let saved = &stored.transcripts[&session.row.id][path.to_str().unwrap()];
+            assert_eq!((saved.position.offset, saved.tokens.output), (size, 1100));
+            assert_eq!(stored.quotas, state.quotas);
+        }
+    }
+}
+
+#[test]
+fn foreground_poll_stops_at_the_original_end_and_yields_between_chunks() {
+    let fixture = Fixture::new();
+    let (mut state, path, start) = running_rollout(&fixture);
+    append_codex_tool_result(&path, 2 * FILE_BYTES as usize);
+    let initial = fs::metadata(&path).unwrap().len();
+    let mut now = start + POLL;
+    let mut bytes = state.tick_transcripts(now);
+    append(
+        &path,
+        br#"{"type":"token_usage_record","payload":{"usage":{"output_tokens":333}}}
+"#,
+    );
+    while bytes < initial {
+        let due = state.transcript_deadline(now).unwrap();
+        assert!((now + CONTINUE..now + POLL).contains(&due));
+        assert_eq!(state.tick_transcripts(due - Duration::from_millis(1)), 0);
+        now = due;
+        bytes += state.tick_transcripts(now);
+        assert!(now < start + POLL * 2);
+    }
+    assert_eq!(bytes, initial);
+    assert_eq!(output(&state, &path), 1100);
+    let regular = state.transcript_deadline(now).unwrap();
+    assert_eq!(regular, start + POLL * 2);
+    assert!(state.tick_transcripts(regular) > 0);
+    assert_eq!(output(&state, &path), 1433);
+}
+
+#[test]
+fn foreground_poll_yields_the_tail_when_the_terminal_leaves_the_foreground() {
+    for change in [
+        "selection",
+        "app",
+        "window",
+        "terminal",
+        "displaced",
+        "replay",
+    ] {
+        let fixture = Fixture::new();
+        let (mut state, path, start) = running_rollout(&fixture);
+        append_codex_tool_result(&path, 2 * FILE_BYTES as usize);
+        let now = start + POLL;
+        assert!(state.tick_transcripts(now) > 0);
+        let due = state.transcript_deadline(now).unwrap();
+        assert!(due < now + POLL);
+        match change {
+            "selection" => state.focused = None,
+            "app" => state.app_active = false,
+            "window" => state.system.set_visible(false, now),
+            "terminal" => state.sessions[0].visible = false,
+            "displaced" => state.sessions[0].displaced = true,
+            "replay" => state.sessions[0].replaying = true,
+            _ => unreachable!(),
+        }
+        assert_eq!(state.tick_transcripts(due), 0, "{change}");
+        let regular = state.transcript_deadline(due).unwrap();
+        assert_eq!(regular, now + POLL);
+        assert!(state.tick_transcripts(regular) > 0);
+        assert!(state.transcript_deadline(regular).unwrap() >= regular + POLL);
+    }
+}
+
+#[test]
+fn foreground_poll_does_not_spend_an_old_tail_on_rotation_or_truncation() {
+    for rotate in [false, true] {
+        let fixture = Fixture::new();
+        let (mut state, path, start) = running_rollout(&fixture);
+        append_codex_tool_result(&path, 2 * FILE_BYTES as usize);
+        let now = start + POLL;
+        assert!(state.tick_transcripts(now) > 0);
+        if rotate {
+            fs::rename(&path, fixture.path("rotated.jsonl")).unwrap();
+        }
+        fs::write(
+            &path,
+            br#"{"type":"token_usage_record","payload":{"usage":{"output_tokens":333}}}
+"#,
+        )
+        .unwrap();
+        if rotate {
+            // The replacement is longer: only its identity distinguishes it.
+            append_codex_tool_result(&path, 2 * FILE_BYTES as usize);
+        }
+        let due = state.transcript_deadline(now).unwrap();
+        assert!(due < now + POLL);
+        assert_eq!(state.tick_transcripts(due), 0);
+        assert_eq!(output(&state, &path), 0);
+        let regular = state.transcript_deadline(due).unwrap();
+        assert_eq!(regular, now + POLL);
+        state.tick_transcripts(regular);
+        assert_eq!(output(&state, &path), 333);
+    }
+}
+
+#[test]
+fn foreground_poll_shares_each_read_round_with_other_due_sessions() {
+    let fixture = Fixture::new();
+    let (mut state, path, _) = running_rollout(&fixture);
+    let mut paths = vec![path];
+    for index in 1..6 {
+        let uuid = crate::test_support::uuid();
+        let mut row = commands::insert_session(
+            &mut state.store,
+            uuid,
+            state.sessions[0].row.project_id,
+            fixture.temp.path(),
+            store::SessionLaunch::Profile(2),
+            Lifecycle::Running,
+            None,
+        )
+        .unwrap();
+        row.title = Some("Existing title".into());
+        state.sessions.push(Session::new(uuid, row));
+        let path = fixture.path(&format!("background-{index}.jsonl"));
+        fs::File::create(&path).unwrap();
+        state
+            .bind_vendor(
+                index,
+                VendorSession {
+                    id: format!("background-{index}"),
+                    transcript_path: Some(path.clone()),
+                },
+            )
+            .unwrap();
+        paths.push(path);
+    }
+    let start = Instant::now();
+    assert_eq!(state.tick_transcripts(start), 0);
+    for path in &paths {
+        append_codex_tool_result(path, 2 * FILE_BYTES as usize);
+    }
+    let mut now = start + POLL;
+    let mut bytes = [0; 6];
+    for _ in 0..32 {
+        let round = state.read_transcripts(now);
+        assert!(round.read.values().sum::<u64>() <= ROUND_BYTES);
+        for (path, credit) in paths.iter().zip(&mut bytes) {
+            *credit += round
+                .read
+                .get(path.to_str().unwrap())
+                .copied()
+                .unwrap_or_default();
+        }
+        if bytes[0] > FILE_BYTES {
+            assert!(bytes[1..].iter().all(|&n| n <= FILE_BYTES));
+            assert!(
+                state.sessions[1..]
+                    .iter()
+                    .all(|s| s.transcripts.pass.is_some()
+                        || s.transcripts.poll_at.is_some_and(|due| due > now))
+            );
+        }
+        if output(&state, &paths[0]) == 1100 {
+            break;
+        }
+        now = now.max(state.transcript_deadline(now).unwrap());
+        assert!(now < start + POLL * 2);
+    }
+    assert_eq!(bytes[0], fs::metadata(&paths[0]).unwrap().len());
+    assert_eq!(state.sessions[0].token_totals().output, 1100);
+    assert!(
+        state.sessions[1..]
+            .iter()
+            .all(|s| s.token_totals().output == 0)
+    );
+    for _ in 0..32 {
+        now = now.max(state.transcript_deadline(now).unwrap());
+        assert!(state.tick_transcripts(now) <= ROUND_BYTES);
+        if state
+            .sessions
+            .iter()
+            .all(|s| s.token_totals().output == 1100)
+        {
+            return;
+        }
+    }
+    panic!("A background session did not finish its backlog");
 }
 
 #[test]
