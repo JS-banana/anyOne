@@ -293,7 +293,7 @@ struct WorkspaceWelcome: View {
   private func tool(_ kind: String, summary: String) -> some View {
     let cli = state.detection?.agents.first { $0.kind == kind }
     return HStack(spacing: 9) {
-      AgentIcon(agent: kind, size: 18).accessibilityHidden(true)
+      AgentIcon(agent: kind, size: 22).accessibilityHidden(true)
       Text(AgentAppearance.name(kind))
         .font(.system(size: 12, weight: .semibold))
         .fixedSize()

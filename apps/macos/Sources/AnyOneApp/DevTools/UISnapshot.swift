@@ -544,6 +544,20 @@ struct UISnapshot: Sendable {
       cards, selected: selected, collapsed: [], now: now, expandedSubcalls: [selected], preview: nil
     )
     guard let cardPNG = reference.snapshotSidebarPNG(width: 336) else { throw Failure.window }
+    reference.showSnapshot(
+      cards, selected: nil, collapsed: [], now: now, expandedSubcalls: [selected], preview: nil)
+    guard let unselected = reference.snapshotSidebarPNG(width: 336) else { throw Failure.window }
+    let terminal = cards.sessions[1]
+    let project = WorkspaceSnapshot.Project(
+      id: terminal.projectID, name: "preview", root: terminal.cwd)
+    let single = WorkspaceSnapshot(
+      projects: [project], profiles: cards.profiles, sessions: [terminal],
+      runningCount: 0, preventSleep: false, focused: terminal.id, appActive: true,
+      environmentRefresh: nil)
+    let solo = MainWindow(size: NSSize(width: 1280, height: 852))
+    solo.showSnapshot(
+      single, selected: terminal.id, collapsed: [], now: now, preview: nil)
+    guard let one = solo.snapshotSidebarPNG(width: 336) else { throw Failure.window }
 
     let window = MainWindow(size: NSSize(width: 1100, height: 910))
     let sample = Self.example(at: now, mixed: true, longNames: true)
@@ -620,6 +634,7 @@ struct UISnapshot: Sendable {
     guard let hidden = window.snapshotSidebarPNG(width: 300) else { throw Failure.window }
     return [
       ("sidebar-cards", cardPNG),
+      ("sidebar-unselected", unselected), ("sidebar-single", one),
       ("sidebar-bridge-dense", dense), ("sidebar-bridge-grouped", buckets),
       ("sidebar-bridge-individual", individual),
       ("sidebar-bridge-hidden", hidden),

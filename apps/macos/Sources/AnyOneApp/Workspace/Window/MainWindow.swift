@@ -535,7 +535,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func updateTitle() {
     let now = clock()
     let project = currentProject
-    if sidebarState.currentProjectID != project?.id { sidebarState.currentProjectID = project?.id }
     let subscriptions = quotaContent(now: now)
     let content = WorkspaceTitleBarContent(
       project: project, session: selectedSession, rootAliases: directoryChecks.rootAliases,

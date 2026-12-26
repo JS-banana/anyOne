@@ -79,6 +79,7 @@ struct UISnapshotTests {
       "workspace-launch-agy.png", "workspace-launch-first.png", "workspace-launch-missing.png",
       "workspace-launch-unknown.png", "workspace-launch-node.png",
       "workspace-sidebar-cards.png", "workspace-sidebar-narrow.png", "workspace-sidebar-wide.png",
+      "workspace-sidebar-unselected.png", "workspace-sidebar-single.png",
       "workspace-sidebar-bridge-dense.png", "workspace-sidebar-bridge-grouped.png",
       "workspace-sidebar-bridge-individual.png",
       "workspace-sidebar-bridge-hidden.png",
@@ -124,7 +125,10 @@ struct UISnapshotTests {
         #expect(image.height == (900 - 40) * 2)
         continue
       }
-      if name == "workspace-sidebar-cards.png" {
+      if [
+        "workspace-sidebar-cards.png", "workspace-sidebar-unselected.png",
+        "workspace-sidebar-single.png",
+      ].contains(name) {
         #expect(image.width == 336 * 2 && image.height == 812 * 2)
         continue
       }

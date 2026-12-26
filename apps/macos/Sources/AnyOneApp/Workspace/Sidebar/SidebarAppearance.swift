@@ -1,11 +1,13 @@
 import SwiftUI
 
 enum SidebarAppearance {
-  static let row = RoundedRectangle(cornerRadius: 8, style: .continuous)
+  static let row = RoundedRectangle(cornerRadius: 9, style: .continuous)
   static let projectCard = RoundedRectangle(cornerRadius: 13, style: .continuous)
-  static let sessionHeight: CGFloat = 53
+  static let sessionHeight: CGFloat = 56
   static let projectHeader: CGFloat = 38
-  static let sessionInset: CGFloat = 8
+  static let sessionInset: CGFloat = 6
+  static let sessionIconInset: CGFloat = 26
+  static let sessionIconSize: CGFloat = 25
   static let ease = Animation.easeInOut(duration: 0.19)
   static let connector = Theme.connector.color
   static let amber = Theme.amber.color
@@ -20,15 +22,6 @@ enum SidebarAppearance {
     folderColors[Int(id.magnitude % UInt64(folderColors.count))].color
   }
 
-  static func tint(_ agent: String) -> Color {
-    switch agent {
-    case "claude": Theme.claude.color
-    case "codex": Theme.codex.color
-    case "agy": Theme.agy.color
-    case "pi": Theme.pi.color
-    default: Theme.shell.color
-    }
-  }
 }
 
 struct SidebarAgentMark: View {
@@ -36,9 +29,8 @@ struct SidebarAgentMark: View {
   var compact = false
 
   var body: some View {
-    let box: CGFloat = compact ? 18 : 26
-    AgentIcon(agent: agent, size: AgentAppearance.sidebarSize(agent, compact: compact))
-      .frame(width: box, height: box)
+    let box: CGFloat = compact ? 18 : SidebarAppearance.sessionIconSize
+    AgentIcon(agent: agent, size: box)
       .accessibilityHidden(true)
   }
 }

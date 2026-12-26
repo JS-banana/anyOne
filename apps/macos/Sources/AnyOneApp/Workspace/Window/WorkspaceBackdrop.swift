@@ -22,18 +22,21 @@ struct WorkspaceBackdrop: View {
         case .sidebar:
           LinearGradient(
             colors: Theme.sidebar,
-            startPoint: .top, endPoint: .bottom)
+            startPoint: .topLeading, endPoint: .bottomTrailing)
           RadialGradient(
-            colors: [Theme.sidebarGlow.color.opacity(0.15), .clear],
-            center: .top, startRadius: 0, endRadius: 125)
+            colors: [Theme.sidebarGlow.color.opacity(0.19), .clear],
+            center: .top, startRadius: 0, endRadius: 152)
+          RadialGradient(
+            colors: [Theme.cornerGlow.color.opacity(0.075), .clear],
+            center: .bottomLeading, startRadius: 0, endRadius: 295)
         case .welcome:
           Theme.welcome.color
           RadialGradient(
-            colors: [Theme.welcomeGlow.color.opacity(0.14), .clear],
-            center: UnitPoint(x: 0.45, y: 0.12), startRadius: 0, endRadius: 430)
+            colors: [Theme.welcomeGlow.color.opacity(0.17), .clear],
+            center: UnitPoint(x: 0.33, y: 0.08), startRadius: 0, endRadius: 550)
           RadialGradient(
-            colors: [Theme.cornerGlow.color.opacity(0.07), .clear],
-            center: .bottomTrailing, startRadius: 0, endRadius: 410)
+            colors: [Theme.cornerGlow.color.opacity(0.10), .clear],
+            center: .bottomTrailing, startRadius: 0, endRadius: 510)
         }
       }
     }

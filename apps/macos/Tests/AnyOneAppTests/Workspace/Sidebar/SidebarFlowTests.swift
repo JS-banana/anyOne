@@ -14,6 +14,45 @@ private func tracks(_ view: NSView) -> [SidebarFlowView] {
 
 @MainActor
 struct SidebarFlowTests {
+  @Test(arguments: [240.0, 300, 420])
+  func theSessionHitAreaIncludesTheRailAndStaysInsideTheCard(width: CGFloat) throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: NSSize(width: 1080, height: 720))
+    defer { main.window.close() }
+    let project = WorkspaceSnapshot.Project(id: 1, name: "alpha", root: "/alpha")
+    let row = WorkspaceSnapshot.Session.make(cwd: "/alpha", agentKind: "codex")
+    main.showSnapshot(
+      .make(projects: [project], sessions: [row]), selected: row.id, collapsed: [], now: Date(),
+      preview: nil)
+    _ = try #require(main.snapshotSidebarPNG(width: width))
+    let card = try #require(
+      main.sidebarState.projectAnchors.object(forKey: NSNumber(value: project.id)))
+    let anchor = try #require(main.sidebarState.sessionAnchors.object(forKey: row.id as NSUUID))
+    let frame = anchor.convert(anchor.bounds, to: card)
+    #expect(abs(frame.minX - 6) <= 0.5)
+    #expect(abs(card.bounds.maxX - frame.maxX - 6) <= 0.5)
+  }
+
+  @Test func onlyAnExplicitSelectionHighlightsItsProjectAndRing() {
+    let a = WorkspaceSnapshot.Project(id: 1, name: "alpha", root: "/alpha")
+    let b = WorkspaceSnapshot.Project(id: 2, name: "beta", root: "/beta")
+    let session = WorkspaceSnapshot.Session.make(projectID: b.id)
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [a, b], sessions: [session],
+      focused: session.id)
+    let main = MainWindow(size: NSSize(width: 900, height: 600))
+    defer { main.window.close() }
+    main.showSnapshot(snapshot, selected: nil, collapsed: [], now: Date(), preview: nil)
+    #expect(main.currentProject?.id == a.id)
+    #expect(main.sidebarState.content.selectedProjectID == nil)
+    main.projectContext = b.id
+    #expect(main.sidebarState.content.selectedProjectID == nil)
+    main.selectSession(session.id)
+    #expect(main.sidebarState.content.selectedProjectID == b.id)
+    main.updateWorkspace(.make(projects: [a, b]))
+    #expect(main.sidebarState.content.selectedProjectID == nil)
+  }
+
   @Test func tracksRunOnlyWhileTheSidebarAndWindowAreVisible() {
     let state = SidebarState()
     state.animateFlow = true
@@ -38,7 +77,7 @@ struct SidebarFlowTests {
     let (width, capacity) = dimensions
     let arch = SidebarArch(width: width, height: stage.height)
     #expect(arch.capacity == capacity)
-    #expect(arch.point(at: 0).y - arch.point(at: 0.5).y == 12)
+    #expect(arch.point(at: 0).y - arch.point(at: 0.5).y == 6)
     #expect(arch.point(at: 0).y == arch.point(at: 1).y)
     for count in 1...(capacity + 1) {
       let visible = arch.visibleCount(count)

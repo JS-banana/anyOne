@@ -62,7 +62,7 @@ struct SidebarArch {
   static let targetSize: CGFloat = 22
   let width: CGFloat
   var height: CGFloat = 96
-  private let rise: CGFloat = 12
+  private let rise: CGFloat = 6
   private var apex: CGFloat { height - rise - Self.targetSize / 2 }
   private let margin: CGFloat = 16
   private var span: CGFloat { max(0, width - margin * 2) }
@@ -114,7 +114,14 @@ struct SidebarSignal: View {
       let hidden = points.dropFirst(visible)
       ZStack(alignment: .topLeading) {
         Path(arch.path)
-          .stroke(Theme.connector.color.opacity(0.68), lineWidth: 0.8)
+          .stroke(
+            LinearGradient(
+              colors: [
+                .clear, Theme.connector.color.opacity(0.6),
+                Theme.connector.color.opacity(0.6), .clear,
+              ], startPoint: .leading, endPoint: .trailing),
+            lineWidth: 0.8
+          )
           .allowsHitTesting(false).accessibilityHidden(true)
         ForEach(Array(points.prefix(visible).enumerated()), id: \.element.id) { index, point in
           let target = arch.target(index: index, count: points.count)
@@ -124,9 +131,12 @@ struct SidebarSignal: View {
           } label: {
             marker(point.status)
               .frame(width: 12, height: 12)
-              .background(Theme.flatSidebar.color, in: Circle())
+              .background(Theme.signalBase.color, in: Circle())
               .overlay {
-                if active { Circle().stroke(point.status.color, lineWidth: 1).padding(-2.5) }
+                if active {
+                  Circle().stroke(point.status.color.opacity(0.85), lineWidth: 1)
+                    .padding(point.status == .quiet ? 1 : -1.5)
+                }
               }
               .frame(width: target.width, height: target.height)
               .contentShape(Rectangle())
@@ -187,8 +197,7 @@ struct SidebarSignal: View {
         .font(.system(size: 12, weight: .medium))
         .foregroundStyle(Theme.panel.color, color)
     case .quiet:
-      Circle().fill(Theme.panel.color).strokeBorder(color, lineWidth: 1.5)
-        .frame(width: 8, height: 8)
+      Circle().fill(Theme.neutral.color).frame(width: 4.5, height: 4.5)
     }
   }
 }

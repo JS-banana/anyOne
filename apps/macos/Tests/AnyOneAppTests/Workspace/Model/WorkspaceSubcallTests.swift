@@ -93,7 +93,7 @@ struct WorkspaceSubcallTests {
       [noOutput, waiting, log], extraRunning: 0, now: now)
     #expect(red?.warning == .log)
     #expect(red?.accessibilityWarning == "告警：日志含告警关键词")
-    #expect(red?.warning?.tone.dark == 0xf38b89)
+    #expect(red?.warning?.tone.dark == 0xffa8a6)
     #expect(red?.text.hasPrefix("⚠") == true)
     #expect(red?.warning?.message(line: log.warningLine) == rawLine)
     #expect(red?.warning?.message(line: nil) == "日志含告警关键词")

@@ -717,6 +717,7 @@ struct WorkspaceSidebarContent: Equatable {
   let visibleSessions: [UUID]
   let duplicatePositions: [UUID: Int]
   let selected: UUID?
+  let selectedProjectID: Int64?
   let daemonOutdated: Bool
   let daemonUpdating: Bool
   let daemonAliveSessionsValid: Bool
@@ -737,6 +738,7 @@ struct WorkspaceSidebarContent: Equatable {
     var completed: [UUID] = []
     let defaults = Set((snapshot?.profiles ?? []).filter(\.isDefault).map(\.id))
     let current = snapshot?.sessions.first { $0.id == selected }
+    selectedProjectID = current?.projectID
     groups = (snapshot?.projects ?? []).map { project in
       var git = project.git
       if let current, current.projectID == project.id,

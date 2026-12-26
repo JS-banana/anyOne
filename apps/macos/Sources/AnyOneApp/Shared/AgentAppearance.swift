@@ -32,10 +32,21 @@ enum AgentAppearance {
     return String(model.dropLast(suffix.count))
   }
 
-  static func sidebarSize(_ kind: String, compact: Bool) -> CGFloat {
-    // Solid marks fill more of the same square than the thin ribbon and spokes.
+  static func tint(_ kind: String) -> Theme.Tone {
+    switch kind {
+    case "claude": Theme.claude
+    case "codex": Theme.codex
+    case "agy": Theme.agy
+    case "pi": Theme.pi
+    default: Theme.shell
+    }
+  }
+
+  // Balance the solid cloud and pi against the more open ribbon and spokes.
+  // Compact inline glyphs don't need the surrounding tile's breathing room.
+  static func glyphSize(_ kind: String, in box: CGFloat) -> CGFloat {
     let solid = kind == "codex" || kind == "pi"
-    return compact ? (solid ? 13 : 14) : (solid ? 18 : 20)
+    return (box * (box < 22 ? (solid ? 0.86 : 0.94) : (solid ? 0.62 : 0.68))).rounded()
   }
 
   static func asset(_ kind: String) -> String {
@@ -55,8 +66,8 @@ enum AgentAppearance {
       return nil
     }
     icon.size = NSSize(width: 16, height: 16)
-    guard kind == "pi" || kind == "shell" else { return icon }
-    let ink = kind == "pi" ? Theme.pi.native : Theme.shell.native
+    guard kind != "codex" && kind != "agy" else { return icon }
+    let ink = tint(kind).native
     let colored = NSImage(size: icon.size, flipped: false) { rect in
       icon.draw(in: rect)
       ink.setFill()
@@ -71,14 +82,35 @@ enum AgentAppearance {
 struct AgentIcon: View {
   let agent: String
   let size: CGFloat
+  @Environment(\.colorSchemeContrast) private var contrast
 
   var body: some View {
-    Image(AgentAppearance.asset(agent), bundle: .module)
-      .renderingMode(agent == "shell" || agent == "pi" ? .template : .original)
-      .resizable()
-      .scaledToFit()
-      .foregroundStyle(SidebarAppearance.tint(agent))
-      .frame(width: size, height: size)
-      .accessibilityLabel(AgentAppearance.name(agent))
+    let ink = AgentAppearance.tint(agent).color
+    let glyph = AgentAppearance.glyphSize(agent, in: size)
+    let increased = Theme.contrast(contrast) == .increased
+    return ZStack {
+      if size >= 22 {
+        let tile = RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+        tile.fill(Theme.iconTile.color)
+          .overlay {
+            tile.fill(
+              LinearGradient(
+                colors: [ink.opacity(0.075), .clear], startPoint: .topLeading,
+                endPoint: .bottomTrailing))
+          }
+          .overlay {
+            tile.strokeBorder(ink.opacity(increased ? 0.7 : 0.19), lineWidth: increased ? 1 : 0.75)
+          }
+      }
+      Image(AgentAppearance.asset(agent), bundle: .module)
+        .renderingMode(agent == "codex" || agent == "agy" ? .original : .template)
+        .resizable()
+        .scaledToFit()
+        .foregroundStyle(ink)
+        .frame(width: glyph, height: glyph)
+    }
+    .frame(width: size, height: size)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(AgentAppearance.name(agent))
   }
 }

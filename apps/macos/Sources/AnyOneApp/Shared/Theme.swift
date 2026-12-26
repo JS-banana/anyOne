@@ -41,27 +41,28 @@ enum Theme {
   }
 
   static let surface = Tone(0x1a1c24, 0xfcfcfe)
-  static let panel = Tone(0x1f212b, 0xfafafd)
+  static let panel = Tone(0x222537, 0xf9fafe)
   static let banner = Tone(0x262b38, 0xe9eef8)
   static let separator = Tone(0x4f596b, 0xc3c9d4)
-  static let popover = Tone(0x262933, 0xfafaff)
-  static let pickerSide = Tone(0x191b24, 0xeff1f7)
-  static let pickerBody = Tone(0x21232f, 0xfafafe)
+  static let popover = Tone(0x292d40, 0xfafaff)
+  static let pickerSide = Tone(0x1e2132, 0xeff1f7)
+  static let pickerBody = Tone(0x262a3b, 0xfafafe)
   static let settingsSide = Tone(0x161825, 0xeeeff5)
   static let settingsBody = Tone(0x1c1e2b, 0xf8f9fd)
   static let settingsCard = Tone(0x252734, 0xedeff5)
   static let settingsField = Tone(0x32343e, 0xffffff)
   static let settingsSelection = Tone(0x3a455f, 0xd3e4fc)
-  static let rowSelection = Tone(0x324562, 0xd5e6fc)
-  static let projectCard = Tone(0x1d202d, 0xffffff)
+  static let rowSelection = Tone(0x3b4a67, 0xdceafa)
+  static let projectCard = Tone(0x25283a, 0xfdfdff)
+  static let iconTile = Tone(0x2f3347, 0xf2f5fb)
 
-  static let neutral = Tone(0xa3b0c4, 0x55637b)
+  static let neutral = Tone(0xb3bdd2, 0x505d74)
   static let muted = Tone(0x858c9c, 0x586174)
   static let amber = Tone(0xf4ac65, 0x935004)
   static let warning = Tone(0xf2cd77, 0x875300)
   static let running = Tone(0x78aaff, 0x225aa2)
   static let ready = Tone(0x9acb84, 0x267042)
-  static let error = Tone(0xf38b89, 0xb01b32)
+  static let error = Tone(0xffa8a6, 0xb01b32)
   static let highlight = Tone(0x6edbdd, 0x006c75)
   static let success = Tone(0x78dbaf, 0x147047)
   static let link = Tone(0x9cc9ff, 0x175aa6)
@@ -71,7 +72,7 @@ enum Theme {
   static let branch = Tone(0xe0abc4, 0x724092)
   static let removal = Tone(0xf78fa8, 0xb62548)
   static let claude = Tone(0xf69b76, 0xa7451c)
-  static let codex = Tone(0x8bddc6, 0x096b59)
+  static let codex = Tone(0x8fc8ff, 0x2664ac)
   static let agy = Tone(0x8abaff, 0x1958a4)
   static let pi = Tone(0xc6aaff, 0x734198)
   static let shell = Tone(0xbac6d9, 0x49566b)
@@ -80,16 +81,17 @@ enum Theme {
   static let memory = Tone(0xd1b5f0, 0x724191)
   static let metricsLabel = Tone(0x9ea3b0, 0x555d70)
 
-  static let flatSidebar = Tone(0x151720, 0xf0f1f5)
+  static let flatSidebar = Tone(0x181b29, 0xeef1f8)
   static let flatContent = Tone(0x1a1c27, 0xffffff)
   static let toolbar = [
-    Tone(0x222736, 0xfafbfe), Tone(0x1e2130, 0xf7f8fc), Tone(0x222333, 0xfafbff),
+    Tone(0x282d42, 0xeff3fc), Tone(0x202335, 0xf8f9fd), Tone(0x232639, 0xf3f5fc),
   ].map(\.color)
   static let sidebar = [
-    Tone(0x1b2030, 0xeff1f7), Tone(0x171924, 0xf2f3f8), Tone(0x181823, 0xeeeef6),
+    Tone(0x24293e, 0xedf1fa), Tone(0x1d2031, 0xf1f3f9), Tone(0x191b2b, 0xe9edf7),
   ].map(\.color)
-  static let sidebarGlow = Tone(0x759aff, 0x9dbaff)
-  static let welcome = Tone(0x181a25, 0xfdfdff)
+  static let sidebarGlow = Tone(0x759aff, 0x92b7fe)
+  static let signalBase = Tone(0x2c3553, 0xe6ecfc)
+  static let welcome = Tone(0x1b1d2b, 0xfbfcff)
   static let welcomeGlow = Tone(0x637fee, 0xabc6ff)
   static let cornerGlow = Tone(0x764fcf, 0xd9c5ff)
 }

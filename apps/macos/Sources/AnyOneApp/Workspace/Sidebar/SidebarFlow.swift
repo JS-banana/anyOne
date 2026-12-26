@@ -7,8 +7,12 @@ import SwiftUI
 struct SidebarTrack: View {
   enum Kind {
     case session, subcall
-    var inset: CGFloat { self == .session ? 25.5 : 57.5 }
-    var width: CGFloat { self == .session ? 14 : 13 }
+    var inset: CGFloat {
+      self == .session
+        ? 11.5
+        : SidebarAppearance.sessionIconInset + SidebarAppearance.sessionIconSize / 2 - 0.5
+    }
+    var width: CGFloat { 13 }
   }
   let kind: Kind
   let last: Bool

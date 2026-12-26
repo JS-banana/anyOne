@@ -40,6 +40,7 @@ struct WorkspaceSidebarSubcalls: View {
         if expanded {
           SubcallLevel(
             branches: SubcallBranch.forest(row.subcalls),
+            selected: state.viewedSubcallID,
             contrast: contrast, depth: 0
           ) { call, depth in
             subcallRow(call, now: now, depth: depth)
@@ -88,7 +89,7 @@ struct WorkspaceSidebarSubcalls: View {
     .font(.system(size: 11, weight: .medium).monospacedDigit())
     .foregroundStyle(Theme.neutral.color)
     .padding(.vertical, 2)
-    .padding(.leading, expanded == true ? SidebarTrack.Kind.subcall.inset - 5 : 41)
+    .padding(.leading, SidebarTrack.Kind.subcall.inset - 5)
     .padding(.trailing, 6)
     .overlay(alignment: .leading) {
       if expanded == true {
@@ -192,7 +193,7 @@ struct WorkspaceSidebarSubcalls: View {
     .accessibilityValue(viewed ? "正在查看详情" : "")
     .accessibilityHint(viewed ? "将焦点移到调用详情" : "打开调用详情")
     .help(details.joined(separator: "\n"))
-    .padding(.leading, 70)
+    .padding(.leading, SidebarTrack.Kind.subcall.inset + SidebarTrack.Kind.subcall.width)
     .padding(.trailing, 3)
   }
 }
@@ -201,6 +202,7 @@ struct WorkspaceSidebarSubcalls: View {
 /// under a nested group belongs to the enclosing list, not its first child.
 private struct SubcallLevel<Label: View>: View {
   let branches: [SubcallBranch]
+  let selected: UInt64?
   let contrast: ColorSchemeContrast
   let depth: Int
   let label: (WorkspaceSnapshot.Subcall, Int) -> Label
@@ -217,14 +219,14 @@ private struct SubcallLevel<Label: View>: View {
           .overlay(alignment: .leading) {
             SidebarTrack(
               kind: .subcall, last: last,
-              state: signal, contrast: contrast)
+              state: branch.id == selected ? signal : .idle, contrast: contrast)
           }
         if !branch.children.isEmpty {
           // Align the next rail with the center of the parent icon. Beyond
           // two indents the row names the parent to keep narrow columns usable.
           let indent: CGFloat = depth < 2 ? 24 : 0
           Self(
-            branches: branch.children, contrast: contrast, depth: depth + 1,
+            branches: branch.children, selected: selected, contrast: contrast, depth: depth + 1,
             label: label
           )
           .padding(.leading, indent)
