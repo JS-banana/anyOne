@@ -1412,7 +1412,14 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
             has_archived_sessions,
             history_revision
         );
-        layout!(AnyoneWorkspaceEvent, changes, history, recovery);
+        layout!(
+            AnyoneWorkspaceEvent,
+            changes,
+            history,
+            recovery,
+            worktree,
+            branch
+        );
         layout!(AnyoneHistoryList, sessions, session_count);
         layout!(
             AnyoneArchivedSession,

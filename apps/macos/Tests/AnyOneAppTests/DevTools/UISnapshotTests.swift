@@ -34,6 +34,7 @@ struct UISnapshotTests {
       "workspace-ended-output.png", "workspace-ended-output-narrow.png",
       "workspace-project-empty.png", "workspace-subcalls-expanded.png", "workspace-subcall-log.png",
       "workspace-project-recent.png", "workspace-project-recent-narrow.png",
+      "workspace-picked-directory.png",
       "workspace-subcall-log-stopped.png", "workspace-mixed.png", "workspace-companion.png",
       "workspace-companion-art.png", "workspace-companion-now.png", "workspace-companion-done.png",
       "workspace-companion-quota.png", "workspace-companion-stalled.png",

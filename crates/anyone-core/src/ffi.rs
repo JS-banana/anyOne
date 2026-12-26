@@ -71,6 +71,7 @@ pub enum AnyoneStatus {
     AnyoneDaemonAdoptionPending = 29,
     AnyoneHomeConflict = 30,
     AnyoneMissingTerminalProfile = 31,
+    AnyoneDirectoryUnverified = 32,
 }
 
 impl From<io::Error> for AnyoneStatus {
@@ -664,6 +665,7 @@ pub enum AnyoneWorkspaceOutcome {
     AnyoneWorkspaceHistory = 5,
     AnyoneWorkspaceLaunchReview = 6,
     AnyoneWorkspaceRecoveryPlan = 7,
+    AnyoneWorkspaceDirectory = 8,
 }
 
 /// All pointers are valid only for the callback. Inactive fields are zero/NULL.
@@ -684,6 +686,9 @@ pub struct AnyoneWorkspaceEvent {
     pub recovery: AnyoneRecoveryPlan,
     /// Project or profile ID, according to outcome. Changes use the project ID.
     pub row_id: i64,
+    /// Directory outcome. Both are absent outside a Git worktree.
+    pub worktree: AnyoneText,
+    pub branch: AnyoneText,
     /// Session outcome, notification, or session-specific warning.
     pub has_uuid: bool,
     pub uuid: AnyoneUuid,
@@ -918,6 +923,26 @@ pub unsafe extern "C" fn anyone_workspace_cached_changes(
     unsafe { workspace::submit(ws, request, |ws| ws.list_changes(project_id, true)) }
 }
 
+/// Verify a launch folder without creating a project or session. A project
+/// ID of zero discovers the folder for a first launch.
+///
+/// # Safety
+/// Pass a live workspace or NULL, writable output and readable path bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_validate_directory(
+    ws: *const AnyoneWorkspace,
+    project_id: i64,
+    cwd: AnyoneText,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle, path and writable request output.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.validate_directory(project_id, workspace::path(cwd)?)
+        })
+    }
+}
+
 /// Searches archived sessions by project, title, agent or launch model.
 /// A zero preferred project
 /// leaves the groups in most recently closed order.
@@ -1000,7 +1025,9 @@ pub unsafe extern "C" fn anyone_workspace_create_session(
 }
 
 /// Queues a session using the previewed preset plus one-time model and effort.
-/// Empty values request CLI defaults. This never edits the preset.
+/// Empty values request CLI defaults. A nonzero directory_request must
+/// match the last validated folder. Project zero discovers a new project
+/// only after any required launch review. This never edits the preset.
 ///
 /// # Safety
 /// Pass a live workspace or NULL, writable request output and readable text ranges.
@@ -1011,6 +1038,7 @@ pub unsafe extern "C" fn anyone_workspace_create_picked_session(
     cwd: AnyoneText,
     profile_id: i64,
     revision: u64,
+    directory_request: u64,
     model: AnyoneText,
     effort: AnyoneText,
     request: *mut u64,
@@ -1023,8 +1051,11 @@ pub unsafe extern "C" fn anyone_workspace_create_picked_session(
                 workspace::path(cwd)?,
                 profile_id,
                 revision,
-                workspace::text(model)?.to_owned(),
-                workspace::text(effort)?.to_owned(),
+                directory_request,
+                (
+                    workspace::text(model)?.to_owned(),
+                    workspace::text(effort)?.to_owned(),
+                ),
             )
         })
     }

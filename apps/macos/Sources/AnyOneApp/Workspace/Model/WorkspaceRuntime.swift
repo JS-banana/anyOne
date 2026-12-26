@@ -16,6 +16,7 @@ struct WorkspaceError: Error, Equatable, Sendable {
     case AnyoneQueueFull.rawValue: "工作区忙，请重试"
     case AnyoneUnknownSession.rawValue, AnyoneWorkspaceNotFound.rawValue: "项目、预设或会话已不存在"
     case AnyoneMissingTerminalProfile.rawValue: "没有终端预设"
+    case AnyoneDirectoryUnverified.rawValue: "无法核实工作目录，请确认目录可访问且属于该项目。"
     case AnyoneProjectInUse.rawValue: "项目还有未关闭的会话"
     case AnyoneOldProcessRunning.rawValue: "原进程正在收尾，稍后再试"
     case AnyoneOldProcessUnavailable.rawValue: "无法确认原进程已退出，稍后再试"
@@ -41,12 +42,19 @@ struct WorkspaceError: Error, Equatable, Sendable {
 enum WorkspaceOutcome: Equatable, Sendable {
   case done
   case project(Int64)
+  case directory(WorkspaceLaunchDirectory)
   case profile(Int64)
   case session(UUID)
   case launchReview(LaunchReview)
   case recovery(WorkspaceRecoveryPlan)
   case changes(Int64, WorkspaceGitChanges?)
   case history([WorkspaceHistoryRow])
+}
+
+struct WorkspaceLaunchDirectory: Equatable, Sendable {
+  let request: UInt64
+  let worktree: String?
+  let branch: String?
 }
 
 struct LaunchReview: Equatable, Sendable {
@@ -144,6 +152,12 @@ final class WorkspaceCallbacks: Sendable {
       if borrowed.status == UInt32(AnyoneOk.rawValue) {
         switch borrowed.outcome {
         case UInt32(AnyoneWorkspaceProject.rawValue): result = .success(.project(borrowed.row_id))
+        case AnyoneWorkspaceDirectory.rawValue:
+          result = .success(
+            .directory(
+              .init(
+                request: borrowed.request, worktree: copy(borrowed.worktree),
+                branch: copy(borrowed.branch))))
         case UInt32(AnyoneWorkspaceProfile.rawValue): result = .success(.profile(borrowed.row_id))
         case UInt32(AnyoneWorkspaceSessionId.rawValue):
           result = .success(.session(UUID(uuid: borrowed.uuid.bytes)))
@@ -261,6 +275,8 @@ final class WorkspaceHandle: @unchecked Sendable {
       switch command {
       case .addProject(let path):
         withTerminalText(path) { anyone_workspace_add_project(raw, $0, &request) }
+      case .validateDirectory(let project, let cwd):
+        withTerminalText(cwd) { anyone_workspace_validate_directory(raw, project, $0, &request) }
       case .removeProject(let id): anyone_workspace_remove_project(raw, id, &request)
       case .refreshGit(let projects):
         projects.withUnsafeBufferPointer {
@@ -292,12 +308,13 @@ final class WorkspaceHandle: @unchecked Sendable {
           anyone_workspace_create_session(raw, project, $0, profile, &request)
         }
       case .createPickedSession(
-        let project, let cwd, let profile, let revision, let model, let effort):
+        let project, let cwd, let profile, let revision, let model, let effort, let directoryRequest
+      ):
         withTerminalText(cwd ?? "") { cwd in
           withTerminalText(model) { model in
             withTerminalText(effort) { effort in
               anyone_workspace_create_picked_session(
-                raw, project, cwd, profile, revision, model, effort, &request)
+                raw, project, cwd, profile, revision, directoryRequest, model, effort, &request)
             }
           }
         }
@@ -360,6 +377,7 @@ final class WorkspaceHandle: @unchecked Sendable {
 final class WorkspaceRuntime {
   enum Command: Sendable {
     case addProject(String)
+    case validateDirectory(projectID: Int64, cwd: String)
     case removeProject(Int64)
     case refreshGit([Int64])
     case cachedChanges(Int64)
@@ -374,7 +392,7 @@ final class WorkspaceRuntime {
     case createSession(projectID: Int64, cwd: String? = nil, profileID: Int64)
     case createPickedSession(
       projectID: Int64, cwd: String?, profileID: Int64, revision: UInt64, model: String,
-      effort: String)
+      effort: String, directoryRequest: UInt64 = 0)
     case createTerminal(projectID: Int64, cwd: String?, rebuildIfMissing: Bool = false)
     case focus(UUID, recoverIfDormant: Bool)
     case confirmRecovery(UUID)

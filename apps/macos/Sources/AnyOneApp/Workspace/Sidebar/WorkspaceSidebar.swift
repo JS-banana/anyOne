@@ -3,6 +3,12 @@ import SwiftUI
 
 @Observable @MainActor
 final class SidebarState {
+  struct PickedDirectory: Equatable {
+    let project: Int64
+    let root: String
+    let cwd: String
+  }
+  var pickedDirectory: PickedDirectory?
   var content = WorkspaceSidebarContent() {
     didSet {
       if oldValue.selected != content.selected { revealSelection() }
@@ -151,6 +157,7 @@ struct WorkspaceSidebar: View {
   @State private var targetingFolder = false
   var toggleProject: (Int64) -> Void = { _ in }
   var newSession: (Int64) -> Void = { _ in }
+  var openPickedDirectory: (SidebarState.PickedDirectory) -> Void = { _ in }
   var newTerminal: (Int64?) -> Void = { _ in }
   var openActivity: (WorkspaceSidebarContent.Activity.Kind?) -> Void = { _ in }
   var openHistory: () -> Void = {}
@@ -508,6 +515,36 @@ struct WorkspaceSidebar: View {
         }
         .contextMenu { projectMenu(group) }
         .disabled(!state.canManage)
+
+        if state.content.selected != nil, let picked = state.pickedDirectory,
+          picked.project == group.id, picked.root.utf8.elementsEqual(group.root.utf8)
+        {
+          HStack(spacing: 6) {
+            Button {
+              openPickedDirectory(picked)
+            } label: {
+              Label("在 \((picked.cwd as NSString).lastPathComponent) 新建…", systemImage: "plus")
+                .font(.system(size: 12, weight: .medium))
+                .lineLimit(1).truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .foregroundStyle(Theme.link.color)
+            .help(WorkspaceDirectory.display(picked.cwd))
+            .accessibilityLabel("在 \(WorkspaceDirectory.display(picked.cwd)) 新建会话")
+            Button {
+              state.pickedDirectory = nil
+            } label: {
+              Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.neutral.color).frame(width: 24, height: 24)
+            }
+            .accessibilityLabel("收起新建入口")
+          }
+          .buttonStyle(.plain)
+          .padding(.leading, 18).padding(.trailing, 6).frame(height: 29)
+          .background(Theme.link.color.opacity(0.06))
+          .disabled(!state.canManage)
+        }
 
         if let point, point.status != .quiet {
           collapsedActivity(group, point: point)

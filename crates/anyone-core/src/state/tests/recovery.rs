@@ -628,9 +628,11 @@ fn rejected_spawn_after_daemon_replacement_still_reconciles() {
     });
     let (initial, ..) = client.snapshot(|s| session(s, existing).is_some());
     let project = session(&initial, existing).unwrap().project_id;
+    // Directory validation now precedes Spawn. Use a valid directory so
+    // the replacement daemon's explicit rejection above is still exercised.
     let (create, uuid) = client
         .workspace
-        .create_session(project, f.project.join("missing"), 1)
+        .create_session(project, f.project.clone(), 1)
         .unwrap();
     assert!(matches!(
         client.result(create),

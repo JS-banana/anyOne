@@ -496,26 +496,6 @@ struct WorkspacePresentationTests {
     #expect(alert.buttons.last?.keyEquivalent != "\r")
   }
 
-  @Test func alternateDirectoryMustResolveInsideTheProject() throws {
-    let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    let root = base.appending(path: "project")
-    let child = root.appending(path: "worktree")
-    let sibling = base.appending(path: "project-other")
-    let escape = root.appending(path: "outside")
-    let file = root.appending(path: "file")
-    let fm = FileManager.default
-    defer { try? fm.removeItem(at: base) }
-    try fm.createDirectory(at: child, withIntermediateDirectories: true)
-    try fm.createDirectory(at: sibling, withIntermediateDirectories: true)
-    try fm.createSymbolicLink(at: escape, withDestinationURL: sibling)
-    try Data().write(to: file)
-    #expect(MainWindow.subdirectory(child, of: root) == child.resolvingSymlinksInPath().path)
-    #expect(MainWindow.subdirectory(root, of: root) == nil)
-    #expect(MainWindow.subdirectory(sibling, of: root) == nil)
-    #expect(MainWindow.subdirectory(escape, of: root) == nil)
-    #expect(MainWindow.subdirectory(file, of: root) == nil)
-  }
-
   @MainActor @Test func activityPrioritizesWaitingSessionsWithoutWakingOtherWindows() {
     _ = NSApplication.shared
     let working = Session.make(projectID: 1, lifecycle: AnyoneRunning.rawValue)

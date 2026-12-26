@@ -557,13 +557,13 @@ impl State {
         if let Err(error) = self.runtime.resolve_exited(result.is_ok()) {
             self.warn(Error::Runtime(error));
         }
-        if let Ok(outcome) = result
+        if let Ok(outcome) = &result
             && self.inventory.release_exited
         {
             // A projected List does not prove that a UUID can be reused.
             // Keep subsequent actions behind the ordinary List barrier until
             // the owner has processed the commit, even across reconnection.
-            self.closing.confirming = job.request().map(|request| (request, outcome));
+            self.closing.confirming = job.request().map(|request| (request, outcome.clone()));
             self.list_sessions();
             return true;
         }

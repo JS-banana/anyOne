@@ -100,6 +100,7 @@ struct WorkspaceIntegrationTests {
       try await chooseFromHistory()
       let risky = try #require(panel(LaunchPopover.self, in: main)?.state)
       risky.select(agy.id)
+      try await poll { !risky.checkingDirectory }
       #expect(risky.selected?.launchRisks == UInt32(ANYONE_LAUNCH_BYPASS))
       risky.start()
       try await poll { native.attachedSheet != nil }

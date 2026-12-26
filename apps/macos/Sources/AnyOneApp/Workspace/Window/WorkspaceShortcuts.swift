@@ -211,8 +211,14 @@ extension MainWindow: NSMenuItemValidation {
       findBar.dismiss(restoreFocus: true)
       terminal?.scrollToBottom()
     case .newSession:
-      if let project = currentProject, let profile = defaultProfile {
-        createSession(project: project.id, profile: profile.id)
+      if let project = currentProject, let profile = defaultProfile,
+        let cwd = launchDirectory(for: project.id)
+      {
+        if localTools.unavailableReason(for: profile.agentKind) != nil {
+          showProfiles(for: project.id, cwd: cwd)
+        } else {
+          createSession(project: project.id, cwd: cwd, profile: profile.id)
+        }
       }
     case .fontSize(let change): changeTerminalFontSize(change)
     case .newTerminal: newTerminal(in: currentProject?.id)

@@ -152,12 +152,13 @@ struct WorkspaceTitleBarContent: Equatable {
 
   init(
     project: WorkspaceSnapshot.Project?, session: WorkspaceSnapshot.Session?,
-    rootAliases: Set<UUID>, subscriptions: WorkspaceQuotaContent
+    rootAliases: Set<UUID>, subscriptions: WorkspaceQuotaContent, launchDirectory: String? = nil
   ) {
     display = subscriptions.display
     self.project = project?.name
     directory = project.flatMap {
-      WorkspaceDirectory(project: $0, session: session, rootAliases: rootAliases)
+      WorkspaceDirectory(
+        project: $0, session: session, rootAliases: rootAliases, launchDirectory: launchDirectory)
     }
     if directory?.isRoot == true, let git = project?.git, git.isReady,
       let name = git.branch, !name.isEmpty

@@ -53,7 +53,8 @@ pub(super) fn live_sessions(sessions: &[RemoteSession]) -> impl Iterator<Item = 
 }
 
 pub(super) enum GitJob {
-    Add(CommandId),
+    Directory(CommandId, Box<commands::DirectoryCheck>),
+    Discarded,
     Adopt {
         remote: RemoteSession,
         started_at: i64,
@@ -367,7 +368,7 @@ impl State {
             self.try_archive_closed(index)?;
         } else if s.row.spawn_uncertain {
             self.fail_launch(index, "连接中断后，守护进程未找到本次启动的会话".into())?;
-        } else if !s.queued_launch && !s.ended() && s.lifecycle() != Lifecycle::Dormant {
+        } else if s.queued_launch.is_none() && !s.ended() && s.lifecycle() != Lifecycle::Dormant {
             let lifecycle = Lifecycle::Dormant.as_str();
             let time = now()?;
             self.store.record_program_status(

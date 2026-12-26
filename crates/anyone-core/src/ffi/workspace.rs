@@ -32,6 +32,7 @@ impl From<state::Error> for AnyoneStatus {
             HomeConflict => Self::AnyoneHomeConflict,
             NotFound => Self::AnyoneWorkspaceNotFound,
             MissingTerminalProfile => Self::AnyoneMissingTerminalProfile,
+            DirectoryUnverified => Self::AnyoneDirectoryUnverified,
             Invalid | InvalidProfile(_) => Self::AnyoneInvalidArgument,
             ProjectInUse => Self::AnyoneProjectInUse,
             AdoptionUnavailable(_) => Self::AnyoneAdoptionUnavailable,
@@ -467,6 +468,8 @@ impl ForeignCallback {
             launch_agent: optional(None),
             recovery: AnyoneRecoveryPlan::AnyoneRecoveryUnverified,
             row_id: 0,
+            worktree: optional(None),
+            branch: optional(None),
             has_uuid: false,
             uuid: AnyoneUuid::default(),
             notification_title: optional(None),
@@ -513,6 +516,13 @@ impl ForeignCallback {
                     Ok(state::Outcome::Project(id)) => {
                         event.outcome = AnyoneWorkspaceProject;
                         event.row_id = id;
+                    }
+                    Ok(state::Outcome::Directory { worktree, branch }) => {
+                        event.outcome = AnyoneWorkspaceDirectory;
+                        event.worktree = optional(worktree.as_deref());
+                        event.branch = optional(branch.as_deref());
+                        send(&event);
+                        return;
                     }
                     Ok(state::Outcome::Profile(id)) => {
                         event.outcome = AnyoneWorkspaceProfile;

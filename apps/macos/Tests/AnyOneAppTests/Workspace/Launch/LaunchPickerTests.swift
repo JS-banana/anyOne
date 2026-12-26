@@ -85,7 +85,7 @@ struct LaunchPickerTests {
     picker.start()
     #expect(choices.count == 1)
     let command = choices.first?.command(project: 3, cwd: "/work")
-    guard case .createPickedSession(3, "/work", 2, 19, "my-org/preview:one", "xhigh")? = command
+    guard case .createPickedSession(3, "/work", 2, 19, "my-org/preview:one", "xhigh", 0)? = command
     else {
       Issue.record("模型、档位、预设版本和目录应一起传到核心")
       return

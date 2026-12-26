@@ -207,6 +207,13 @@ fn commands_wait_for_the_list_barrier_and_replay_in_order() {
 fn a_restart_rejects_the_launch_queued_behind_it_and_defers_commands_while_checking() {
     let home = temp();
     let f = Fixture::new(home.path());
+    f.warm();
+    let child = f.project.join("child");
+    fs::create_dir(&child).unwrap();
+    script(
+        &f.bin.join("git"),
+        r#"while [ ! -e "$HOME/released" ]; do /bin/sleep .01; done; exit 1"#,
+    );
     let dormant = insert_missing(&f.home, &f.project, "Dormant");
     let listener = bind(&f.home);
     let (release_list, list_released) = mpsc::channel();
@@ -251,6 +258,7 @@ fn a_restart_rejects_the_launch_queued_behind_it_and_defers_commands_while_check
         .workspace
         .create_session(project, f.project.clone(), 1)
         .unwrap();
+    let (probing, pending) = client.workspace.create_session(project, child, 1).unwrap();
     let restart = client
         .workspace
         .restart_daemon(snapshot.daemon_generation, 0)
@@ -259,6 +267,8 @@ fn a_restart_rejects_the_launch_queued_behind_it_and_defers_commands_while_check
     // Launch that create queued.
     release_list.send(()).unwrap();
     assert!(matches!(client.result(create), Err(Error::DaemonUpdating)));
+    assert!(matches!(client.result(probing), Err(Error::DaemonUpdating)));
+    fs::write(f.home.join("released"), []).unwrap();
     preflight.recv_timeout(WAIT).unwrap();
     client.workspace.runtime().list_sessions().unwrap();
     client.snapshot(|s| s.daemon_updating && s.daemon_alive_sessions == 1);
@@ -281,8 +291,95 @@ fn a_restart_rejects_the_launch_queued_behind_it_and_defers_commands_while_check
     assert_eq!(client.result(rename).unwrap(), Outcome::Done);
     client.snapshot(|s| session(s, dormant).is_some_and(|s| s.core_id.is_some()));
     assert!(row(&f.home, created).error.is_some());
+    assert!(
+        !store::Store::open_at(&f.home)
+            .unwrap()
+            .0
+            .load()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|s| s.id == model::uuid_text(&pending))
+    );
     drop(client);
     wire.join().unwrap();
+}
+
+#[test]
+fn cancelling_directory_checks_retires_running_and_queued_launches() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let child = f.project.join("child");
+    fs::create_dir(&child).unwrap();
+    script(
+        &f.bin.join("git"),
+        r#": >"$HOME/checking"; while [ ! -e "$HOME/released" ]; do /bin/sleep .01; done; exit 1"#,
+    );
+    let (opening, uuid) = client
+        .workspace
+        .create_session(project, child.clone(), 1)
+        .unwrap();
+    eventually(|| f.home.join("checking").exists());
+    let (queued, _) = client
+        .workspace
+        .create_session(project, child.clone(), 1)
+        .unwrap();
+    let earlier = client.workspace.validate_directory(project, child).unwrap();
+    let latest = client
+        .workspace
+        .validate_directory(project, f.project.clone())
+        .unwrap();
+    let close = client.workspace.close_session(uuid).unwrap();
+    assert_eq!(client.result(close).unwrap(), Outcome::Done);
+    assert!(matches!(client.result(opening), Err(Error::NotFound)));
+    assert!(matches!(
+        client.result(earlier),
+        Err(Error::DirectoryUnverified)
+    ));
+    assert!(matches!(
+        client.result(latest),
+        Ok(Outcome::Directory { .. })
+    ));
+    let removal = client.workspace.remove_project(project).unwrap();
+    assert_eq!(client.result(removal).unwrap(), Outcome::Done);
+    assert!(matches!(client.result(queued), Err(Error::NotFound)));
+    fs::write(f.home.join("released"), []).unwrap();
+    // Re-adding the same path waits behind the old probe, even if its id is reused.
+    client.project(&f.project);
+    assert!(command_results(&mut client, &[opening, queued, earlier, latest]).is_empty());
+    let saved = store::Store::open_at(&f.home).unwrap().0.load().unwrap();
+    assert!(saved.sessions.is_empty() && remote_list(&f.home).is_empty());
+}
+
+#[test]
+fn directory_timeout_never_launches_as_a_plain_project_or_blocks_the_workspace() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    script(
+        &f.bin.join("git"),
+        r#": >"$HOME/checking"; exec /bin/sleep 8"#,
+    );
+    let mut client = f.open();
+    let (create, _) = client
+        .workspace
+        .create_session(0, f.project.clone(), 1)
+        .unwrap();
+    eventually(|| f.home.join("checking").exists());
+    let visible = client.workspace.set_window_visible(true).unwrap();
+    assert_eq!(client.result(visible).unwrap(), Outcome::Done);
+    assert!(command_results(&mut client, &[create]).is_empty());
+    assert!(matches!(
+        client.result(create),
+        Err(Error::DirectoryUnverified)
+    ));
+    let saved = store::Store::open_at(&f.home).unwrap().0.load().unwrap();
+    assert!(
+        saved.projects.is_empty() && saved.sessions.is_empty() && remote_list(&f.home).is_empty()
+    );
 }
 
 #[test]

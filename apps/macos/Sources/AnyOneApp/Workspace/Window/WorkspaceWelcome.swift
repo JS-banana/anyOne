@@ -23,11 +23,11 @@ struct WorkspaceWelcome: View {
 
     init(
       _ group: WorkspaceSidebarContent.Group, in snapshot: WorkspaceSnapshot,
-      activity: WorkspaceSidebarContent.Activity
+      activity: WorkspaceSidebarContent.Activity, directory: String? = nil
     ) {
       id = group.id
       name = group.name
-      root = group.root
+      root = directory ?? group.root
       let sessions = Dictionary(uniqueKeysWithValues: snapshot.sessions.map { ($0.id, $0) })
       let entries = group.sessions.compactMap { row -> Entry? in
         guard let session = sessions[row.id], !row.displaced, !session.verifyingExit,
@@ -104,6 +104,10 @@ struct WorkspaceWelcome: View {
             .accessibilityAddTraits(.isHeader)
             .help(WorkspaceDirectory.display(project.root))
             .padding(.top, 10)
+          Text(verbatim: WorkspaceDirectory.display(project.root))
+            .font(.system(size: 12)).foregroundStyle(Theme.neutral.color)
+            .lineLimit(1).truncationMode(.middle).padding(.top, 5)
+            .help(WorkspaceDirectory.display(project.root))
           VStack(spacing: 6) {
             projectButtons(project.id)
           }

@@ -7,6 +7,148 @@ import Testing
 @testable import AnyOneApp
 
 extension WorkspaceIntegrationTests {
+  @Test @MainActor func selectingAnAliasRetainsItsSpellingAndDoesNotStealTheNextShortcut()
+    async throws
+  {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { main, workspace, project, _, cwd in
+      native.instance = .isolated(84)
+      let root = URL(filePath: project.root, directoryHint: .isDirectory)
+      let alias = root.deletingLastPathComponent().appending(path: "alias")
+      try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+      main.addDroppedProject(alias)
+      try await poll { main.titleContent.directory?.path == alias.path }
+      #expect(workspace.snapshot?.projects.count == 1 && main.selection == nil)
+      try #require(main.perform(.newTerminal))
+      try await poll { main.selectedSession?.coreID != nil }
+      let first = main.selection
+      #expect(main.selectedSession?.cwd == alias.path)
+      main.addDroppedProject(cwd)
+      try await poll { main.sidebarState.pickedDirectory?.cwd == cwd.path }
+      #expect(main.selection == first && main.titleContent.directory?.path == alias.path)
+      try #require(main.perform(.newSession))
+      try await poll { main.selection != first && main.selectedSession?.coreID != nil }
+      #expect(main.selectedSession?.cwd == alias.path)
+      let offer = try #require(main.sidebarState.pickedDirectory)
+      main.sidebarHost.rootView.openPickedDirectory(offer)
+      let picker = try #require(panel(LaunchPopover.self, in: main)?.state)
+      try await poll { !picker.checkingDirectory }
+      #expect(picker.directory == cwd.path && picker.verified != nil)
+      picker.onCancel()
+      #expect(workspace.snapshot?.sessions.count == 2)
+    }
+  }
+
+  @Test @MainActor func checkingAPlainFolderIsReadOnlyAndRejectsEscapesAndRetargetedLinks()
+    async throws
+  {
+    try await withWorkspaceWindow(withDaemon: false) { _, workspace, project, preset, child in
+      let fm = FileManager.default
+      let root = URL(filePath: project.root, directoryHint: .isDirectory)
+      let sibling = root.deletingLastPathComponent().appending(path: "other")
+      let escape = root.appending(path: "outside")
+      let file = root.appending(path: "file")
+      let link = root.appending(path: "link")
+      try fm.createDirectory(at: sibling, withIntermediateDirectories: true)
+      try fm.createSymbolicLink(at: escape, withDestinationURL: sibling)
+      try fm.createSymbolicLink(at: link, withDestinationURL: child)
+      try Data().write(to: file)
+      for invalid in [sibling, escape, file, root.appending(path: "deleted")] {
+        do {
+          _ = try await submit(
+            .validateDirectory(projectID: project.id, cwd: invalid.path), to: workspace)
+          Issue.record("Unexpected launch directory")
+        } catch let error as WorkspaceError {
+          #expect(error.status == AnyoneDirectoryUnverified.rawValue)
+        }
+      }
+      let checked = try await submit(
+        .validateDirectory(projectID: project.id, cwd: link.path), to: workspace)
+      guard case .directory(let folder) = checked else {
+        throw WorkspaceTestError.unexpectedOutcome
+      }
+      #expect(folder.request != 0 && folder.worktree == nil && folder.branch == nil)
+      try fm.removeItem(at: link)
+      try fm.createSymbolicLink(at: link, withDestinationURL: root)
+      do {
+        _ = try await submit(
+          .createPickedSession(
+            projectID: project.id, cwd: link.path,
+            profileID: preset.id, revision: preset.revision, model: "", effort: "",
+            directoryRequest: folder.request), to: workspace)
+        Issue.record("A changed directory must invalidate the picker")
+      } catch let error as WorkspaceError {
+        #expect(error.status == AnyoneDirectoryUnverified.rawValue)
+      }
+      #expect(workspace.snapshot?.projects.count == 1)
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
+    }
+  }
+
+  @Test @MainActor func firstPermissionCancellationLeavesNoProjectOrSession() async throws {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(withDaemon: false, nativeWindow: native) {
+      main, workspace, project, _, cwd in
+      native.instance = .isolated(85)
+      _ = try await submit(.removeProject(project.id), to: workspace)
+      let agent = try #require(workspace.snapshot?.profiles.first { $0.agentKind == "claude" })
+      _ = try await submit(
+        .updateProfile(agent.id, .extraArgs, "--dangerously-skip-permissions"), to: workspace)
+      try #require(main.perform(.choosePreset))
+      let picker = try #require(panel(LaunchPopover.self, in: main)?.state)
+      picker.select(agent.id)
+      picker.start()
+      try await poll { native.attachedSheet != nil }
+      let folder = try #require(native.attachedSheet)
+      let field = try #require(folder.initialFirstResponder as? NSTextField)
+      field.stringValue = cwd.path
+      native.endSheet(folder, returnCode: .alertFirstButtonReturn)
+      try await poll { native.attachedSheet != nil && native.attachedSheet !== folder }
+      #expect(workspace.snapshot?.projects.isEmpty == true)
+      native.endSheet(try #require(native.attachedSheet), returnCode: .alertFirstButtonReturn)
+      try await poll { native.attachedSheet == nil }
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(
+        workspace.snapshot?.projects.isEmpty == true && workspace.snapshot?.sessions.isEmpty == true
+      )
+    }
+  }
+
+  @Test @MainActor func keyboardCreationAndPerProjectPickerUseTheSelectedStartupDirectory()
+    async throws
+  {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { main, workspace, project, shell, cwd in
+      native.instance = .isolated(42)
+      main.createSession(project: project.id, cwd: cwd.path, profile: shell.id)
+      try await poll { main.selectedSession?.coreID != nil }
+      let first = main.selection
+      try #require(main.perform(.newSession))
+      try await poll { main.selectedSession?.coreID != nil && main.selection != first }
+      #expect(main.selectedSession?.cwd == cwd.path && main.selectedSession?.agentKind == "shell")
+      try #require(main.perform(.choosePreset))
+      let picker = try #require(panel(LaunchPopover.self, in: main)?.state)
+      try await poll { !picker.checkingDirectory }
+      #expect(picker.verified?.request != nil && picker.directory == cwd.path)
+      picker.select(shell.id)
+      picker.start()
+      try await poll {
+        workspace.snapshot?.sessions.count == 3 && main.selectedSession?.coreID != nil
+      }
+      #expect(workspace.snapshot?.sessions.allSatisfy { $0.cwd == cwd.path } == true)
+      #expect(main.profilePicker(for: project.id, cwd: nil)?.directory == cwd.path)
+    }
+  }
+
   @Test @MainActor func escapeCancelsLaunchPasteAndRestartWarnings() async throws {
     _ = NSApplication.shared
     let native = VisibleWorkspaceWindow(

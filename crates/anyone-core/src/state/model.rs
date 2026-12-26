@@ -51,7 +51,7 @@ pub(super) struct Session {
     pub check_exit_screen: bool,
     pub visible: bool,
     pub displaced: bool,
-    pub queued_launch: bool,
+    pub queued_launch: Option<Box<git::LaunchDirectory>>,
     pub agy_auth_grace: Option<Instant>,
     pub pending_auth: Option<(io::StatusChange, bool)>,
     pub last_viewed: Option<Instant>,
@@ -82,7 +82,7 @@ impl Session {
             check_exit_screen: false,
             visible: false,
             displaced: false,
-            queued_launch: false,
+            queued_launch: None,
             agy_auth_grace,
             pending_auth: None,
             last_viewed: None,
@@ -176,6 +176,7 @@ pub(super) struct State {
     awaiting_hydration: VecDeque<(CommandId, Uuid)>,
     pub git_thread: Option<(GitJob, JoinHandle<()>)>,
     pub git_pending: VecDeque<(GitJob, PathBuf)>,
+    pub directory_preview: Option<(CommandId, i64, Box<git::LaunchDirectory>)>,
     pub git_changes: git_changes::Changes,
     pub inventory: Inventory,
     pub closing: super::closing::Closing,
@@ -242,6 +243,7 @@ impl State {
             activity_delivered: None,
             git_thread: None,
             git_pending: VecDeque::new(),
+            directory_preview: None,
             git_changes: git_changes::Changes::default(),
             inventory: Inventory::default(),
             closing: super::closing::Closing::default(),
@@ -304,6 +306,7 @@ impl State {
     }
 
     pub(super) fn reject_pending_launches_for_update(&mut self) {
+        self.cancel_launch_checks_for_update();
         for (request, uuid) in std::mem::take(&mut self.awaiting_hydration) {
             self.reject_launch_for_update(request, uuid);
         }

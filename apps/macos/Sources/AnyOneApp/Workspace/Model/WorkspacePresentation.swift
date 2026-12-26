@@ -65,10 +65,10 @@ struct WorkspaceDirectory: Equatable, Sendable {
 
   init?(
     project: WorkspaceSnapshot.Project, session: WorkspaceSnapshot.Session?,
-    rootAliases: Set<UUID> = []
+    rootAliases: Set<UUID> = [], launchDirectory: String? = nil
   ) {
     if let session, session.projectID != project.id { return nil }
-    let path = session?.cwd ?? project.root
+    let path = session?.cwd ?? launchDirectory ?? project.root
     guard path.hasPrefix("/"), !path.contains("\0") else { return nil }
     projectID = project.id
     root = project.root

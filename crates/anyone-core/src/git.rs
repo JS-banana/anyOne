@@ -8,6 +8,7 @@ use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -18,13 +19,141 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const MAX_OUTPUT: usize = 64 * 1024;
 const APPLE_GIT_SHIM: &str = "/usr/bin/git";
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectIdentity {
     pub key: PathBuf,
     pub name: String,
     pub root_path: PathBuf,
     pub git_common_dir: Option<PathBuf>,
+    /// The checkout containing the selected directory, not the project root.
+    pub worktree: Option<PathBuf>,
     pub branch: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DirectoryStamp {
+    canonical: PathBuf,
+    dev: u64,
+    inode: u64,
+    marker: Option<CheckoutMarker>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CheckoutMarker {
+    top: PathBuf,
+    dev: u64,
+    inode: u64,
+    // Linked worktrees have a .git file. Its contents can be redirected
+    // in place. A directory's mtime, on the other hand, changes routinely.
+    modified: Option<std::time::SystemTime>,
+}
+
+impl DirectoryStamp {
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        let canonical = path.canonicalize()?;
+        let metadata = canonical.metadata()?;
+        if !metadata.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        let mut marker = None;
+        for top in canonical.ancestors() {
+            let entry = match top.join(".git").symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            if !entry.is_dir() && !entry.is_file() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            marker = Some(CheckoutMarker {
+                top: top.to_owned(),
+                dev: entry.dev(),
+                inode: entry.ino(),
+                modified: entry.is_file().then(|| entry.modified()).transpose()?,
+            });
+            break;
+        }
+        Ok(Self {
+            canonical,
+            dev: metadata.dev(),
+            inode: metadata.ino(),
+            marker,
+        })
+    }
+
+    pub(crate) fn matches(&self, path: &Path) -> bool {
+        Self::read(path).is_ok_and(|current| current == *self)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.canonical
+    }
+}
+
+/// Preserve the user's path for exec; use canonical paths only to prove
+/// membership and detect a replacement before dispatch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LaunchDirectory {
+    pub cwd: PathBuf,
+    pub project: ProjectIdentity,
+    selected: DirectoryStamp,
+    common: Option<DirectoryStamp>,
+}
+
+impl LaunchDirectory {
+    pub(crate) fn plain(cwd: PathBuf, selected: DirectoryStamp) -> io::Result<Self> {
+        let project = plain_project(selected.canonical.clone());
+        Self::checked(cwd, selected, project)
+    }
+
+    pub(crate) fn checked(
+        cwd: PathBuf,
+        selected: DirectoryStamp,
+        project: ProjectIdentity,
+    ) -> io::Result<Self> {
+        let common = project
+            .git_common_dir
+            .as_deref()
+            .map(DirectoryStamp::read)
+            .transpose()?;
+        // Failed probes cannot turn a nested or unreadable repository into
+        // a plain folder. Bare repositories have only their common root.
+        let top = selected.marker.as_ref().map(|marker| &marker.top);
+        if top != project.worktree.as_ref()
+            || (top.is_none()
+                && common
+                    .as_ref()
+                    .is_some_and(|repo| repo.canonical != selected.canonical))
+            || !selected.matches(&cwd)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self {
+            cwd,
+            project,
+            selected,
+            common,
+        })
+    }
+
+    pub(crate) fn belongs_to(&self, root: &Path, common: Option<&Path>) -> bool {
+        match common {
+            Some(common) => self.project.git_common_dir.as_deref() == Some(common),
+            None => {
+                self.common.is_none()
+                    && root
+                        .canonicalize()
+                        .is_ok_and(|root| self.selected.canonical.starts_with(root))
+            }
+        }
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.selected.matches(&self.cwd)
+            && self
+                .common
+                .as_ref()
+                .is_none_or(|common| common.matches(&common.canonical))
+    }
 }
 
 /// Blocking, read-only probe. Call it on a background worker, never on the main
@@ -34,6 +163,14 @@ pub struct ProjectIdentity {
 pub fn discover_project(
     directory: &Path,
     hydrated_env: &[(OsString, OsString)],
+) -> io::Result<ProjectIdentity> {
+    discover(directory, hydrated_env, false)
+}
+
+pub(crate) fn discover(
+    directory: &Path,
+    hydrated_env: &[(OsString, OsString)],
+    reject_timeout: bool,
 ) -> io::Result<ProjectIdentity> {
     let directory = directory.canonicalize()?;
     if !directory.is_dir() {
@@ -50,13 +187,21 @@ pub fn discover_project(
     {
         return Ok(identity);
     }
-    Ok(ProjectIdentity {
+    if reject_timeout && Instant::now() >= probe.deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(plain_project(directory))
+}
+
+fn plain_project(directory: PathBuf) -> ProjectIdentity {
+    ProjectIdentity {
         key: directory.clone(),
         name: project_name(&directory),
         root_path: directory,
         git_common_dir: None,
+        worktree: None,
         branch: None,
-    })
+    }
 }
 
 struct Probe<'a> {
@@ -147,7 +292,7 @@ impl Probe<'_> {
                 .or_else(|| self.short_head(git, dir))?;
             (canonical_path(common)?, top, branch)
         };
-        let root_path = match top {
+        let root_path = match top.clone() {
             Some(top) if common.ends_with(".git") => common.parent().map_or(top, Path::to_path_buf),
             Some(top) => top,
             // A bare repository has no worktree; its canonical common dir is its root.
@@ -158,6 +303,7 @@ impl Probe<'_> {
             name: project_name(&root_path),
             root_path,
             git_common_dir: Some(common),
+            worktree: top,
             branch: Some(branch),
         })
     }

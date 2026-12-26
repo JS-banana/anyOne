@@ -66,6 +66,7 @@ pub enum Error {
     HomeConflict,
     NotFound,
     MissingTerminalProfile,
+    DirectoryUnverified,
     Invalid,
     InvalidProfile(crate::profile::FieldError),
     ProjectInUse,
@@ -101,6 +102,7 @@ impl std::fmt::Display for Error {
             Self::HomeConflict => "HomeConflict",
             Self::NotFound => "NotFound",
             Self::MissingTerminalProfile => "MissingTerminalProfile",
+            Self::DirectoryUnverified => "DirectoryUnverified",
             Self::Invalid => "Invalid",
             Self::ProjectInUse => "ProjectInUse",
             Self::AdoptionUnavailable(_) => "AdoptionUnavailable",
@@ -162,10 +164,14 @@ pub enum Event<'a> {
 
 pub type CommandId = u64;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Done,
     Project(i64),
+    Directory {
+        worktree: Option<String>,
+        branch: Option<String>,
+    },
     Profile(i64),
     Session(Uuid),
     Recovery(RecoveryPlan),

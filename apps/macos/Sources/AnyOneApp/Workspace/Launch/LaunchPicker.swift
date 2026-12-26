@@ -285,12 +285,21 @@ struct LaunchPicker: View {
     let path = state.directory.map(WorkspaceDirectory.display)
     return HStack(spacing: 8) {
       VStack(alignment: .leading, spacing: 3) {
-        Label(path ?? "下一步选择工作目录", systemImage: "folder")
-          .lineLimit(1)
-          .truncationMode(.middle)
-          .font(.system(size: 12, weight: .medium))
-          .help(path ?? "确认目录后再添加项目并启动")
-          .accessibilityLabel(path ?? "下一步选择工作目录")
+        HStack(spacing: 7) {
+          Label(path ?? "下一步选择工作目录", systemImage: "folder")
+            .font(.system(size: 12, weight: .medium))
+            .help(path ?? "确认目录后再添加项目并启动")
+            .accessibilityLabel(path ?? "下一步选择工作目录")
+          if let checkout = state.verified?.worktree {
+            let branch = state.verified?.branch ?? (checkout as NSString).lastPathComponent
+            Label(branch, systemImage: "arrow.triangle.branch")
+              .font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
+              .frame(maxWidth: 94, alignment: .leading)
+              .help("\(checkout)\n\(branch)")
+              .accessibilityLabel("工作树 \(checkout)，\(branch)")
+          }
+        }
+        .lineLimit(1).truncationMode(.middle)
         if let selected = state.selected, selected.launchRisks != 0 {
           let detail = LaunchReview.effects(selected.launchRisks, for: selected.agentKind)
           Label(detail, systemImage: "exclamationmark.triangle.fill")

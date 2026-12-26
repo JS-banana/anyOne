@@ -270,6 +270,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.addProject = { [weak self] in self?.addProject(nil) }
     sidebarHost.rootView.dropProject = { [weak self] url in self?.addDroppedProject(url) }
     sidebarHost.rootView.newSession = { [weak self] id in self?.projectPlus(id) }
+    sidebarHost.rootView.openPickedDirectory = { [weak self] picked in
+      guard let self, sidebarState.pickedDirectory == picked,
+        snapshotValue?.projects.contains(where: {
+          $0.id == picked.project && $0.root.utf8.elementsEqual(picked.root.utf8)
+        }) == true
+      else { return }
+      showProfiles(for: picked.project, cwd: picked.cwd, fromProject: true)
+    }
     sidebarHost.rootView.newTerminal = { [weak self] id in self?.newTerminal(in: id) }
     sidebarHost.rootView.openActivity = { [weak self] in self?.toggleActivity($0) }
     sidebarHost.rootView.openHistory = { [weak self] in self?.openHistory() }
@@ -521,14 +529,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
-  private func updateTitle() {
+  func updateTitle() {
     let now = clock()
     let project = currentProject
     if sidebarState.currentProjectID != project?.id { sidebarState.currentProjectID = project?.id }
     let subscriptions = quotaContent(now: now)
     let content = WorkspaceTitleBarContent(
       project: project, session: selectedSession, rootAliases: directoryChecks.rootAliases,
-      subscriptions: subscriptions)
+      subscriptions: subscriptions, launchDirectory: project.flatMap { launchDirectory(for: $0.id) }
+    )
     if titleBarState.content != content { titleBarState.content = content }
     let balances = subscriptions.lowBalances(
       in: snapshotValue?.sessions ?? [], excluding: selection)
@@ -554,9 +563,24 @@ final class MainWindow: NSObject, NSWindowDelegate {
       display: quotaPreferences, sessions: snapshotValue?.sessions ?? [])
   }
 
-  func showPicker(_ picker: LaunchPickerState, at rect: NSRect, in anchor: NSView, edge: NSRectEdge)
-  {
+  func showPicker(
+    _ picker: LaunchPickerState, at rect: NSRect, in anchor: NSView, edge: NSRectEdge,
+    project: Int64? = nil
+  ) {
     panels.closeConflicts(with: .launch)
+    if let cwd = picker.directory {
+      picker.checkingDirectory = true
+      workspace?.submit(.validateDirectory(projectID: project ?? 0, cwd: cwd)) {
+        [weak picker] result in
+        guard let picker else { return }
+        picker.checkingDirectory = false
+        switch result {
+        case .success(.directory(let checked)): picker.verified = checked
+        case .failure(let error): picker.directoryError = error.message
+        default: picker.directoryError = "未能确认工作目录"
+        }
+      }
+    }
     let panel = LaunchPopover(picker, owner: window)
     panels.present(panel, as: .launch)
     panel.show(at: rect, in: anchor, edge: edge)
@@ -815,6 +839,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let previous = snapshotValue
     let preferredProject = selectedSession?.projectID
     snapshotValue = snapshot
+    if let picked = sidebarState.pickedDirectory,
+      !snapshot.projects.contains(where: {
+        $0.id == picked.project && $0.root.utf8.elementsEqual(picked.root.utf8)
+      })
+    {
+      sidebarState.pickedDirectory = nil
+    }
     terminalPane.retainReplayDismissals(in: snapshot.sessions)
     if case .run(let origin) = activityOrigin, returnSession == nil {
       let old = snapshot.sessions.first { $0.id == origin.id }
@@ -1132,7 +1163,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if sidebarPreferences.collapsed.contains(id) { toggleProject(id) }
   }
 
-  private func updateWelcome() {
+  func updateWelcome() {
     let hidden = selectedSession != nil
     if welcome.isHidden != hidden { welcome.isHidden = hidden }
     guard !hidden else { return }
@@ -1141,7 +1172,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
         let group = sidebarState.content.groups.first(where: { $0.id == current.id })
       else { return nil }
       return WorkspaceWelcome.Project(
-        group, in: snapshotValue, activity: sidebarState.content.activity)
+        group, in: snapshotValue, activity: sidebarState.content.activity,
+        directory: launchDirectory(for: group.id))
     }
     if welcome.rootView.project != project { welcome.rootView.project = project }
   }

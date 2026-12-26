@@ -73,6 +73,15 @@ struct UISnapshot: Sendable {
       outdated, selected: focused, collapsed: [3], now: now,
       preview: SnapshotTerminal(image: terminal))
 
+    let picked = MainWindow(size: size)
+    guard let destination = populated.projects.first else { throw Failure.window }
+    picked.sidebarState.pickedDirectory = .init(
+      project: destination.id, root: destination.root, cwd: "/projects/one-rust-wt/topic/src")
+    picked.showSnapshot(
+      populated, selected: focused, collapsed: [3], now: now,
+      preview: SnapshotTerminal(image: terminal))
+    guard let pickedPNG = picked.snapshotPNG() else { throw Failure.window }
+
     let expanded = MainWindow(size: size)
     expanded.showSnapshot(
       populated, selected: focused, collapsed: [3], now: now, expandedSubcalls: [focused],
@@ -347,6 +356,7 @@ struct UISnapshot: Sendable {
         try connectingPNG.write(to: output(withSuffix: "connecting"), options: .atomic)
         try adoptedPNG.write(to: output(withSuffix: "adopted"), options: .atomic)
         try recentPNG.write(to: output(withSuffix: "project-recent"), options: .atomic)
+        try pickedPNG.write(to: output(withSuffix: "picked-directory"), options: .atomic)
         try recentNarrow.write(to: output(withSuffix: "project-recent-narrow"), options: .atomic)
         try recoveryPNG.write(to: output(withSuffix: "recovery"), options: .atomic)
         try replayPNG.write(to: output(withSuffix: "replay"), options: .atomic)
@@ -622,7 +632,7 @@ struct UISnapshot: Sendable {
 
   @MainActor private func pickerPNG(
     kind: String, tools: WelcomeState,
-    directory: String? = "/projects/one-rust"
+    directory: String? = "/projects/one-rust-wt/topic/src"
   ) throws -> Data {
     var profiles = Self.presets()
     if kind == "agy", let index = profiles.firstIndex(where: { $0.agentKind == kind }) {
@@ -632,6 +642,9 @@ struct UISnapshot: Sendable {
     let state = LaunchPickerState(
       profiles: profiles, preferred: kind, fallback: nil,
       directory: directory, fromSubcall: kind == "agy", tools: tools)
+    if directory != nil {
+      state.verified = .init(request: 1, worktree: "/projects/one-rust-wt/topic", branch: "topic")
+    }
     let view = NSHostingView(rootView: LaunchPicker(state: state))
     let window = NSWindow(
       contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless,

@@ -90,6 +90,7 @@ fn changed_pid_start_time_rejects_a_stale_adoption_job() {
             name: "not adopted".into(),
             root_path: cwd,
             git_common_dir: None,
+            worktree: None,
             branch: None,
         }),
     );

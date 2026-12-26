@@ -9,11 +9,12 @@ final class LaunchPickerState {
     let profile: Profile
     let model: String
     let effort: String
+    var directoryRequest: UInt64 = 0
 
     func command(project: Int64, cwd: String?) -> WorkspaceRuntime.Command {
       .createPickedSession(
         projectID: project, cwd: cwd, profileID: profile.id, revision: profile.revision,
-        model: model, effort: effort)
+        model: model, effort: effort, directoryRequest: directoryRequest)
     }
   }
 
@@ -29,6 +30,9 @@ final class LaunchPickerState {
 
   let profiles: [Profile]
   let directory: String?
+  var checkingDirectory = false
+  var verified: WorkspaceLaunchDirectory?
+  var directoryError: String?
   let fromSubcall: Bool
   var tools: WelcomeState
   private(set) var selected: Profile?
@@ -135,6 +139,8 @@ final class LaunchPickerState {
     guard let selected else { return "请先创建启动预设" }
     guard isCurrent else { return "预设或目录已变更，请重新打开" }
     if let reason = tools.unavailableReason(for: selected.agentKind) { return reason }
+    if checkingDirectory { return "正在核对工作目录…" }
+    if let directoryError { return directoryError }
     let saved = LaunchProfileForm(selected)
     // Preserve an existing preset verbatim when the user makes no changes.
     if saved.model == model && saved.effort == effort { return nil }
@@ -154,6 +160,8 @@ final class LaunchPickerState {
       return
     }
     finished = true
-    onLaunch(Choice(profile: selected, model: model, effort: effort))
+    onLaunch(
+      Choice(
+        profile: selected, model: model, effort: effort, directoryRequest: verified?.request ?? 0))
   }
 }

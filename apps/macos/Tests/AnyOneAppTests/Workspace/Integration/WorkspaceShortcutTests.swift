@@ -221,6 +221,8 @@ extension WorkspaceIntegrationTests {
       try await poll { main.pickingProfile }
       let picker = try #require(panel(LaunchPopover.self, in: main)?.state)
       #expect(picker.directory == cwd.path && workspace.snapshot?.sessions.isEmpty == true)
+      try await poll { !picker.checkingDirectory }
+      try #require(picker.verified != nil)
       picker.select(shell.id)
       picker.start()
       try await poll { main.selectedSession?.coreID != nil }

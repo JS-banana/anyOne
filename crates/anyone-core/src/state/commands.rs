@@ -22,14 +22,28 @@ pub(super) struct Launch {
     recovering: bool,
 }
 
+pub(super) struct DirectoryCheck {
+    cwd: PathBuf,
+    selected: git::DirectoryStamp,
+    project: i64,
+    created_at: Option<i64>,
+    action: DirectoryAction,
+}
+
+enum DirectoryAction {
+    Add,
+    Preview,
+    Create(Uuid, SessionProfile, u64),
+}
+
 // One modal decision per window. A new review supersedes an older one;
 // approvals never carry arbitrary arguments back across the UI boundary.
 pub(super) enum ReviewedLaunch {
     Create {
         uuid: Uuid,
         project: i64,
-        key: String,
-        cwd: PathBuf,
+        created_at: Option<i64>,
+        directory: Box<git::LaunchDirectory>,
         choice: SessionProfile,
         revision: u64,
     },
@@ -45,6 +59,7 @@ pub(super) enum SessionProfile {
     Picked {
         id: i64,
         revision: u64,
+        directory_request: CommandId,
         model: String,
         effort: String,
     },
@@ -55,6 +70,7 @@ pub(super) enum SessionProfile {
 
 pub(super) enum Action {
     AddProject(PathBuf),
+    ValidateDirectory(i64, PathBuf),
     RemoveProject(i64),
     RenameProject(i64, String),
     ReorderProjects(Vec<i64>),
@@ -120,6 +136,10 @@ impl Workspace {
 
     pub fn add_project(&self, path: PathBuf) -> Result<CommandId, Error> {
         self.submit(Action::AddProject(path))
+    }
+
+    pub fn validate_directory(&self, project: i64, path: PathBuf) -> Result<CommandId, Error> {
+        self.submit(Action::ValidateDirectory(project, path))
     }
 
     pub fn remove_project(&self, id: i64) -> Result<CommandId, Error> {
@@ -220,8 +240,8 @@ impl Workspace {
         cwd: PathBuf,
         id: i64,
         revision: u64,
-        model: String,
-        effort: String,
+        directory_request: CommandId,
+        (model, effort): (String, String),
     ) -> Result<CommandId, Error> {
         self.submit(Action::CreateSession(
             None,
@@ -230,6 +250,7 @@ impl Workspace {
             SessionProfile::Picked {
                 id,
                 revision,
+                directory_request,
                 model,
                 effort,
             },
@@ -341,15 +362,37 @@ impl State {
     pub(super) fn command(&mut self, request: CommandId, action: Action) {
         let result = match action {
             Action::AddProject(path) => {
-                self.git_pending.push_back((GitJob::Add(request), path));
-                self.start_git();
+                if let Err(error) = self.resolve_directory(request, 0, path, DirectoryAction::Add) {
+                    self.complete(request, Err(error));
+                }
+                return;
+            }
+            Action::ValidateDirectory(project, path) => {
+                // Only the most recently opened picker may authorize a launch.
+                self.directory_preview.take_if(|(id, _, _)| *id != 0);
+                self.cancel_directory_checks(
+                    |check| matches!(check.action, DirectoryAction::Preview),
+                    || Error::DirectoryUnverified,
+                );
+                if let Err(error) =
+                    self.resolve_directory(request, project, path, DirectoryAction::Preview)
+                {
+                    self.complete(request, Err(error));
+                }
                 return;
             }
             Action::CreateSession(uuid, project, cwd, profile) => {
                 if let Err(error) = uuid
                     .map_or_else(io::new_uuid, Ok)
                     .map_err(Error::Runtime)
-                    .and_then(|uuid| self.create(request, uuid, project, cwd, profile, false))
+                    .and_then(|uuid| {
+                        self.resolve_directory(
+                            request,
+                            project,
+                            cwd,
+                            DirectoryAction::Create(uuid, profile, self.profiles_revision),
+                        )
+                    })
                 {
                     self.complete(request, Err(error));
                 }
@@ -555,6 +598,7 @@ impl State {
                 self.record_foreground(at);
             }
             Action::AddProject(_)
+            | Action::ValidateDirectory(..)
             | Action::RefreshGit(_)
             | Action::ListChanges(..)
             | Action::Inspect(..)
@@ -624,6 +668,13 @@ impl State {
         self.store.delete_project(id)?;
         self.refresh_history();
         self.projects.retain(|p| p.id != id);
+        self.cancel_directory_checks(|check| check.project == id, || Error::NotFound);
+        self.directory_preview
+            .take_if(|(_, project, _)| *project == id);
+        if matches!(self.launch_review, Some((_, ReviewedLaunch::Create { project, .. })) if project == id)
+        {
+            self.launch_review = None;
+        }
         for request in self.git_changes.remove(id) {
             self.complete(request, Err(Error::NotFound));
         }
@@ -646,6 +697,160 @@ impl State {
         Ok(())
     }
 
+    // A running probe still owns its worker slot until ProjectResolved.
+    // Retire its command now, so a late result cannot authorize a new run.
+    fn cancel_directory_checks(
+        &mut self,
+        cancel: impl Fn(&DirectoryCheck) -> bool,
+        error: fn() -> Error,
+    ) -> bool {
+        let mut requests = Vec::new();
+        if let Some((job, _)) = &mut self.git_thread
+            && let GitJob::Directory(request, check) = job
+            && cancel(check)
+        {
+            requests.push(*request);
+            *job = GitJob::Discarded;
+        }
+        self.git_pending.retain(|(job, _)| {
+            if let GitJob::Directory(request, check) = job
+                && cancel(check)
+            {
+                requests.push(*request);
+                return false;
+            }
+            true
+        });
+        for &request in &requests {
+            self.complete(request, Err(error()));
+        }
+        !requests.is_empty()
+    }
+
+    pub(super) fn cancel_launch_checks_for_update(&mut self) {
+        self.launch_review = None;
+        self.directory_preview = None;
+        self.cancel_directory_checks(
+            |check| !matches!(check.action, DirectoryAction::Add),
+            || Error::DaemonUpdating,
+        );
+    }
+
+    fn resolve_directory(
+        &mut self,
+        request: CommandId,
+        project: i64,
+        mut cwd: PathBuf,
+        action: DirectoryAction,
+    ) -> Result<(), Error> {
+        let fields = if project == 0 {
+            None
+        } else {
+            Some(
+                &self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project)
+                    .ok_or(Error::NotFound)?
+                    .fields,
+            )
+        };
+        if cwd.as_os_str().is_empty() {
+            cwd = PathBuf::from(&fields.ok_or(Error::Invalid)?.root_path);
+        }
+        if !cwd.is_absolute() {
+            return Err(Error::Invalid);
+        }
+        if let DirectoryAction::Create(_, choice, _) = &action {
+            let token = match choice {
+                SessionProfile::Picked {
+                    directory_request, ..
+                } => *directory_request,
+                _ => 0,
+            };
+            if let Some((_, _, directory)) =
+                self.directory_preview.take_if(|(request, id, preview)| {
+                    *request == token && *id == project && preview.cwd == cwd
+                })
+            {
+                return self.complete_directory(request, project, action, directory);
+            }
+            if token != 0 {
+                return Err(Error::DirectoryUnverified);
+            }
+        }
+        let selected = git::DirectoryStamp::read(&cwd).map_err(|_| Error::DirectoryUnverified)?;
+        let created_at = fields.map(|p| p.created_at);
+        // A plain project's own root needs no external probe. It must
+        // still be the selected directory and must not have become a repo.
+        if fields.is_some_and(|p| {
+            p.git_common_dir.is_none()
+                && (Path::new(&p.root_path) == cwd || Path::new(&p.root_path) == selected.path())
+        }) {
+            let directory = git::LaunchDirectory::plain(cwd, selected)
+                .map_err(|_| Error::DirectoryUnverified)?;
+            return self.complete_directory(request, project, action, Box::new(directory));
+        }
+        let path = selected.path().to_owned();
+        let check = DirectoryCheck {
+            cwd,
+            selected,
+            project,
+            created_at,
+            action,
+        };
+        self.git_pending
+            .push_back((GitJob::Directory(request, Box::new(check)), path));
+        self.start_git();
+        Ok(())
+    }
+
+    fn complete_directory(
+        &mut self,
+        request: CommandId,
+        project: i64,
+        action: DirectoryAction,
+        directory: Box<git::LaunchDirectory>,
+    ) -> Result<(), Error> {
+        match action {
+            DirectoryAction::Add => {
+                let id = self.insert_project(directory.project.clone())?;
+                if self
+                    .directory_preview
+                    .as_ref()
+                    .is_none_or(|(request, _, _)| *request == 0)
+                {
+                    self.directory_preview = Some((0, id, directory));
+                }
+                self.complete_user(request, Ok(Outcome::Project(id)));
+            }
+            DirectoryAction::Preview => {
+                let response = Outcome::Directory {
+                    worktree: directory
+                        .project
+                        .worktree
+                        .as_deref()
+                        .map(db_path)
+                        .transpose()?
+                        .map(str::to_owned),
+                    branch: directory.project.branch.clone(),
+                };
+                self.directory_preview = Some((request, project, directory));
+                self.complete(request, Ok(response));
+            }
+            DirectoryAction::Create(uuid, choice, revision) => {
+                if self.daemon_restart.is_some() {
+                    return Err(Error::DaemonUpdating);
+                }
+                if revision != self.profiles_revision {
+                    return Err(Error::Invalid);
+                }
+                return self.create(request, uuid, project, directory, choice, false);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn start_git(&mut self) {
         while self.git_thread.is_none()
             && self.git_changes.has_slot(false)
@@ -653,11 +858,12 @@ impl State {
         {
             let home = self.home.clone();
             let mailbox = Arc::clone(&self.mailbox);
+            let strict = matches!(job, GitJob::Directory(..));
             match thread::Builder::new()
                 .name("anyone-git".into())
                 .spawn(move || {
                     let result = io::utility_qos().map_err(Error::from).and_then(|()| {
-                        git::discover_project(&path, &env::launch_environment(&home, ""))
+                        git::discover(&path, &env::launch_environment(&home, ""), strict)
                             .map_err(Error::from)
                     });
                     let _ = mailbox.send(Message::ProjectResolved(result));
@@ -678,11 +884,40 @@ impl State {
 
     fn finish_git(&mut self, job: GitJob, result: Result<git::ProjectIdentity, Error>) {
         match job {
-            GitJob::Add(request) => {
+            GitJob::Discarded => (),
+            GitJob::Directory(request, check) => {
                 let result = result
-                    .and_then(|project| self.insert_project(project))
-                    .map(Outcome::Project);
-                self.complete_user(request, result);
+                    .map_err(|_| Error::DirectoryUnverified)
+                    .and_then(|identity| {
+                        let directory =
+                            git::LaunchDirectory::checked(check.cwd, check.selected, identity)
+                                .map_err(|_| Error::DirectoryUnverified)?;
+                        if check.project != 0 {
+                            let p = &self
+                                .projects
+                                .iter()
+                                .find(|p| p.id == check.project)
+                                .ok_or(Error::NotFound)?
+                                .fields;
+                            if Some(p.created_at) != check.created_at
+                                || !directory.belongs_to(
+                                    Path::new(&p.root_path),
+                                    p.git_common_dir.as_deref().map(Path::new),
+                                )
+                            {
+                                return Err(Error::DirectoryUnverified);
+                            }
+                        }
+                        self.complete_directory(
+                            request,
+                            check.project,
+                            check.action,
+                            Box::new(directory),
+                        )
+                    });
+                if let Err(error) = result {
+                    self.complete(request, Err(error));
+                }
             }
             GitJob::Adopt {
                 remote,
@@ -737,23 +972,24 @@ impl State {
             ReviewedLaunch::Create {
                 uuid,
                 project,
-                key,
-                cwd,
+                created_at,
+                directory,
                 choice,
                 revision,
             } => {
                 if revision != self.profiles_revision
-                    || !self
-                        .projects
-                        .iter()
-                        .any(|p| p.id == project && p.fields.key == key)
+                    || (project != 0
+                        && !self
+                            .projects
+                            .iter()
+                            .any(|p| p.id == project && Some(p.fields.created_at) == created_at))
                 {
                     return Err(Error::InvalidProfile(profile::FieldError {
                         field: profile::Field::Name,
                         reason: "项目或预设已更改，请重新选择。".into(),
                     }));
                 }
-                self.create(request, uuid, project, cwd, choice, true)
+                self.create(request, uuid, project, directory, choice, true)
             }
             ReviewedLaunch::Recover {
                 uuid,
@@ -780,22 +1016,26 @@ impl State {
         request: CommandId,
         uuid: Uuid,
         project_id: i64,
-        cwd: PathBuf,
+        directory: Box<git::LaunchDirectory>,
         choice: SessionProfile,
         approved: bool,
     ) -> Result<(), Error> {
-        let project = self
-            .projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .ok_or(Error::NotFound)?;
-        let cwd = if cwd.as_os_str().is_empty() {
-            PathBuf::from(&project.fields.root_path)
-        } else {
-            cwd
-        };
-        if !cwd.is_absolute() {
-            return Err(Error::Invalid);
+        if !directory.current() {
+            return Err(Error::DirectoryUnverified);
+        }
+        if project_id != 0 {
+            let project = &self
+                .projects
+                .iter()
+                .find(|p| p.id == project_id)
+                .ok_or(Error::NotFound)?
+                .fields;
+            if !directory.belongs_to(
+                Path::new(&project.root_path),
+                project.git_common_dir.as_deref().map(Path::new),
+            ) {
+                return Err(Error::DirectoryUnverified);
+            }
         }
         // A deleted ID can be reused for an agent. Resolve the shell kind here,
         // including when the user confirms after another edit created a profile.
@@ -846,21 +1086,18 @@ impl State {
         let agent = AgentKind::parse(&profile.fields.agent_kind).ok_or(Error::Invalid)?;
         let risks = agents::launch_risks(agent, &profile.fields.launch).map_err(Error::Launch)?;
         if risks != 0 && !approved {
-            let key = self
+            let created_at = self
                 .projects
                 .iter()
                 .find(|p| p.id == project_id)
-                .ok_or(Error::NotFound)?
-                .fields
-                .key
-                .clone();
+                .map(|p| p.fields.created_at);
             self.launch_review = Some((
                 request,
                 ReviewedLaunch::Create {
                     uuid,
                     project: project_id,
-                    key,
-                    cwd,
+                    created_at,
+                    directory,
                     choice,
                     revision: self.profiles_revision,
                 },
@@ -875,17 +1112,25 @@ impl State {
             );
             return Ok(());
         }
+        // Folder-first and preset-first launches share this path. A cancelled
+        // review cannot leave a newly discovered project behind.
+        let profile = profile.clone();
+        let project_id = if project_id == 0 {
+            self.insert_project(directory.project.clone())?
+        } else {
+            project_id
+        };
         let row = insert_session(
             &mut self.store,
             uuid,
             project_id,
-            &cwd,
-            store::SessionLaunch::Snapshot(profile),
+            &directory.cwd,
+            store::SessionLaunch::Snapshot(&profile),
             Lifecycle::Starting,
             None,
         )?;
         let mut session = Session::new(uuid, row);
-        session.queued_launch = true;
+        session.queued_launch = Some(directory);
         self.insert_ordered_session(session);
         self.push_snapshot();
         self.mailbox.send(Message::Launch(request, uuid))
@@ -894,12 +1139,15 @@ impl State {
     pub(super) fn launch(&mut self, request: CommandId, uuid: Uuid) -> Result<(), Error> {
         let index = self.index(uuid)?;
         let s = &mut self.sessions[index];
-        s.queued_launch = false;
+        let directory = s.queued_launch.take().ok_or(Error::Invalid)?;
         if s.lifecycle() != Lifecycle::Starting {
             return Err(Error::Invalid);
         }
         let kind = AgentKind::parse(&s.row.agent_kind).ok_or(LaunchError::UnknownAgent);
         let spec = kind.and_then(|kind| {
+            if !directory.current() {
+                return Err(LaunchError::CwdUnavailable);
+            }
             let hydrated = self
                 .hydrated
                 .as_ref()
@@ -919,7 +1167,7 @@ impl State {
 
     pub(super) fn reject_launch_for_update(&mut self, request: CommandId, uuid: Uuid) {
         let result = self.index(uuid).and_then(|index| {
-            self.sessions[index].queued_launch = false;
+            self.sessions[index].queued_launch = None;
             self.fail_launch(index, "正在更新守护进程".into())?;
             Err(Error::DaemonUpdating)
         });
@@ -1155,6 +1403,14 @@ impl State {
     }
 
     fn close_session(&mut self, uuid: Uuid) -> Result<(), Error> {
+        if self.cancel_directory_checks(
+            |check| matches!(check.action, DirectoryAction::Create(target, ..) if target == uuid),
+            || Error::NotFound,
+        ) || self.launch_review.take_if(|(_, action)| {
+            matches!(action, ReviewedLaunch::Create { uuid: target, .. } if *target == uuid)
+        }).is_some() {
+            return Ok(());
+        }
         if self.closing.finishing(uuid) {
             return Err(Error::Invalid);
         }

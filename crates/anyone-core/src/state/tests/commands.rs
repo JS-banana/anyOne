@@ -236,8 +236,8 @@ fn permission_review_precedes_persistence_and_is_single_use_across_profile_edits
             f.project.clone(),
             3,
             revision,
-            "custom".into(),
-            "".into(),
+            0,
+            ("custom".into(), "".into()),
         )
         .unwrap();
     assert_eq!(client.result(pick).unwrap(), expected);
@@ -286,8 +286,8 @@ fn picker_persists_only_the_session_and_rejects_a_stale_choice() {
             PathBuf::new(),
             saved.id,
             saved.revision,
-            model.into(),
-            effort.into(),
+            0,
+            (model.into(), effort.into()),
         )
         .unwrap()
     };

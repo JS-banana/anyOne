@@ -140,6 +140,7 @@ enum AnyoneStatus
   AnyoneDaemonAdoptionPending = 29,
   AnyoneHomeConflict = 30,
   AnyoneMissingTerminalProfile = 31,
+  AnyoneDirectoryUnverified = 32,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;
@@ -357,6 +358,7 @@ enum AnyoneWorkspaceOutcome
   AnyoneWorkspaceHistory = 5,
   AnyoneWorkspaceLaunchReview = 6,
   AnyoneWorkspaceRecoveryPlan = 7,
+  AnyoneWorkspaceDirectory = 8,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneWorkspaceOutcome AnyoneWorkspaceOutcome;
@@ -1014,6 +1016,11 @@ typedef struct {
    */
   int64_t row_id;
   /**
+   * Directory outcome. Both are absent outside a Git worktree.
+   */
+  AnyoneText worktree;
+  AnyoneText branch;
+  /**
    * Session outcome, notification, or session-specific warning.
    */
   bool has_uuid;
@@ -1430,6 +1437,18 @@ AnyoneStatus anyone_workspace_cached_changes(const AnyoneWorkspace *ws,
                                              uint64_t *request);
 
 /**
+ * Verify a launch folder without creating a project or session. A project
+ * ID of zero discovers the folder for a first launch.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, writable output and readable path bytes.
+ */
+AnyoneStatus anyone_workspace_validate_directory(const AnyoneWorkspace *ws,
+                                                 int64_t project_id,
+                                                 AnyoneText cwd,
+                                                 uint64_t *request);
+
+/**
  * Searches archived sessions by project, title, agent or launch model.
  * A zero preferred project
  * leaves the groups in most recently closed order.
@@ -1477,7 +1496,9 @@ AnyoneStatus anyone_workspace_create_session(const AnyoneWorkspace *ws,
 
 /**
  * Queues a session using the previewed preset plus one-time model and effort.
- * Empty values request CLI defaults. This never edits the preset.
+ * Empty values request CLI defaults. A nonzero directory_request must
+ * match the last validated folder. Project zero discovers a new project
+ * only after any required launch review. This never edits the preset.
  *
  * # Safety
  * Pass a live workspace or NULL, writable request output and readable text ranges.
@@ -1487,6 +1508,7 @@ AnyoneStatus anyone_workspace_create_picked_session(const AnyoneWorkspace *ws,
                                                     AnyoneText cwd,
                                                     int64_t profile_id,
                                                     uint64_t revision,
+                                                    uint64_t directory_request,
                                                     AnyoneText model,
                                                     AnyoneText effort,
                                                     uint64_t *request);
