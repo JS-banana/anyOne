@@ -8,11 +8,11 @@ struct BridgePoint: Equatable, Identifiable {
 
     var color: Color {
       switch self {
-      case .quiet: Theme.muted.color
-      case .working: Theme.highlight.color
-      case .waiting, .alert: Theme.amber.color
-      case .completed: Theme.success.color
-      case .error: Theme.error.color
+      case .quiet: DesignTokens.Text.tertiary.color
+      case .working: DesignTokens.Semantic.running.color
+      case .waiting, .alert: DesignTokens.Semantic.waiting.color
+      case .completed: DesignTokens.Semantic.success.color
+      case .error: DesignTokens.Semantic.error.color
       }
     }
   }
@@ -102,6 +102,25 @@ struct SidebarArch {
   }
 }
 
+/// Calm luminous horizon curve drawn beneath the centered companion mark.
+struct SidebarHorizon: View {
+  var body: some View {
+    GeometryReader { proxy in
+      let arch = SidebarArch(width: proxy.size.width, height: proxy.size.height)
+      Path(arch.path)
+        .stroke(
+          LinearGradient(
+            colors: [
+              .clear, DesignTokens.Stroke.tree.color.opacity(0.65),
+              DesignTokens.Stroke.tree.color.opacity(0.65), .clear,
+            ], startPoint: .leading, endPoint: .trailing),
+          lineWidth: 0.75)
+    }
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+  }
+}
+
 struct SidebarSignal: View {
   let points: [BridgePoint]
   let selected: Int64?
@@ -113,39 +132,13 @@ struct SidebarSignal: View {
       let visible = arch.visibleCount(points.count)
       let hidden = points.dropFirst(visible)
       ZStack(alignment: .topLeading) {
-        Path(arch.path)
-          .stroke(
-            LinearGradient(
-              colors: [
-                .clear, Theme.connector.color.opacity(0.6),
-                Theme.connector.color.opacity(0.6), .clear,
-              ], startPoint: .leading, endPoint: .trailing),
-            lineWidth: 0.8
-          )
-          .allowsHitTesting(false).accessibilityHidden(true)
+        SidebarHorizon()
         ForEach(Array(points.prefix(visible).enumerated()), id: \.element.id) { index, point in
           let target = arch.target(index: index, count: points.count)
           let active = point.id == selected
-          Button {
+          ArchMarkerButton(point: point, active: active, target: target) {
             visit(point)
-          } label: {
-            marker(point.status)
-              .frame(width: 12, height: 12)
-              .background(Theme.signalBase.color, in: Circle())
-              .overlay {
-                if active {
-                  Circle().stroke(point.status.color.opacity(0.85), lineWidth: 1)
-                    .padding(point.status == .quiet ? 1 : -1.5)
-                }
-              }
-              .frame(width: target.width, height: target.height)
-              .contentShape(Rectangle())
           }
-          .buttonStyle(.plain)
-          .accessibilityLabel(point.help)
-          .accessibilityHint("展开并定位项目，保留当前会话")
-          .help("定位项目 \(point.help)")
-          .accessibilityAddTraits(active ? .isSelected : [])
           .position(x: target.midX, y: target.midY)
         }
         if !hidden.isEmpty {
@@ -172,8 +165,12 @@ struct SidebarSignal: View {
           .menuIndicator(.hidden)
           .fixedSize()
           .frame(width: target.width, height: target.height)
-          .background(Theme.panel.color, in: Capsule())
-          .overlay(Capsule().strokeBorder(active ? Theme.link.color : Theme.separator.color))
+          .background(DesignTokens.Surface.elevated.color, in: Capsule())
+          .overlay(
+            Capsule().strokeBorder(
+              active ? DesignTokens.Semantic.accent.color : DesignTokens.Stroke.hairline.color,
+              lineWidth: 0.75)
+          )
           .contentShape(Rectangle())
           .accessibilityHint("选择要定位的项目")
           .accessibilityAddTraits(active ? .isSelected : [])
@@ -183,21 +180,65 @@ struct SidebarSignal: View {
       .frame(width: proxy.size.width, height: proxy.size.height)
     }
   }
+}
+
+private struct ArchMarkerButton: View {
+  let point: BridgePoint
+  let active: Bool
+  let target: CGRect
+  let action: () -> Void
+  @State private var hovering = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    Button(action: action) {
+      marker(point.status)
+        .frame(width: 12, height: 12)
+        .background(DesignTokens.Surface.signalBase.color, in: Circle())
+        .overlay {
+          if active {
+            Circle()
+              .stroke(
+                (point.status == .quiet
+                  ? DesignTokens.Semantic.accent.color : point.status.color).opacity(0.85),
+                lineWidth: 1
+              )
+              .padding(point.status == .quiet ? 1 : -1.5)
+              .animation(
+                MotionTokens.animation(.selection, reduceMotion: reduceMotion), value: active)
+          } else if hovering {
+            Circle()
+              .stroke(point.status.color.opacity(0.38), lineWidth: 1)
+              .padding(point.status == .quiet ? 0.5 : -1.5)
+          }
+        }
+        .scaleEffect(hovering && !reduceMotion ? 1.16 : 1)
+        .animation(MotionTokens.animation(.hover, reduceMotion: reduceMotion), value: hovering)
+        .frame(width: target.width, height: target.height)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hovering = $0 }
+    .accessibilityLabel(point.help)
+    .accessibilityHint("展开并定位项目，保留当前会话")
+    .help("定位项目 \(point.help)")
+    .accessibilityAddTraits(active ? .isSelected : [])
+  }
 
   @ViewBuilder private func marker(_ status: BridgePoint.Status) -> some View {
     let color = status.color
     switch status {
     case .working:
-      Circle().fill(color).frame(width: 9, height: 9)
+      Circle().fill(color).frame(width: 8, height: 8)
     case .waiting, .alert, .error:
       RoundedRectangle(cornerRadius: 2).fill(color)
-        .frame(width: 10, height: 10).rotationEffect(.degrees(45))
+        .frame(width: 8.5, height: 8.5).rotationEffect(.degrees(45))
     case .completed:
       Image(systemName: "checkmark.circle.fill")
-        .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(Theme.panel.color, color)
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(DesignTokens.Surface.chrome.color, color)
     case .quiet:
-      Circle().fill(Theme.neutral.color).frame(width: 4.5, height: 4.5)
+      Circle().fill(DesignTokens.Text.secondary.color.opacity(0.75)).frame(width: 4.5, height: 4.5)
     }
   }
 }

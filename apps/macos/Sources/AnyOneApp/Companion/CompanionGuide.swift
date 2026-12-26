@@ -94,7 +94,7 @@ final class CompanionGuide {
         guard y > top else { return false }
         let track = CGRect(
           x: bounds.minX + SidebarTrack.Kind.session.inset,
-          y: top, width: SidebarTrack.Kind.session.width - 3, height: y - top)
+          y: top, width: SidebarTrack.Kind.session.width, height: y - top)
         path.addPath(SidebarBranch(last: true, elbow: y).path(in: track).cgPath)
       }
     }

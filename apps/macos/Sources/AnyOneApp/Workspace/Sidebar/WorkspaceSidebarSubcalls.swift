@@ -20,7 +20,11 @@ struct WorkspaceSidebarSubcalls: View {
           Button(action: toggle) {
             header(expanded: expanded)
           }
-          .buttonStyle(.plain)
+          .buttonStyle(
+            SidebarRowStyle(
+              radius: DesignTokens.Radius.compact, pressScale: 0.995,
+              leadingInset: DesignTokens.SidebarGeometry.pillLeadingInList)
+          )
           .focusable(interactions: .activate)
           .onKeyPress(.return) {
             toggle()
@@ -45,9 +49,16 @@ struct WorkspaceSidebarSubcalls: View {
           ) { call, depth in
             subcallRow(call, now: now, depth: depth)
           }
-          .transition(.opacity)
+          .clipped()
+          .transition(
+            reduceMotion
+              ? .opacity
+              : .asymmetric(
+                insertion: .opacity.combined(with: .offset(y: -3)),
+                removal: .opacity))
         }
       }
+      .animation(MotionTokens.animation(.disclosure, reduceMotion: reduceMotion), value: expanded)
       .padding(.bottom, 2)
     }
   }
@@ -55,21 +66,35 @@ struct WorkspaceSidebarSubcalls: View {
   private func header(expanded: Bool?) -> some View {
     let running = row.runningSubcalls
     let total = running + row.endedSubcalls
+    let trunkX = DesignTokens.SidebarGeometry.subcallTrunkInList
     return VStack(alignment: .leading, spacing: 2) {
       HStack(spacing: 4) {
         Image(systemName: "chevron.right")
           .rotationEffect(.degrees(expanded == true ? 90 : 0))
+          .animation(
+            MotionTokens.animation(.disclosure, reduceMotion: reduceMotion), value: expanded
+          )
           .font(.system(size: 9, weight: .semibold))
+          .foregroundStyle(DesignTokens.Text.tertiary.color)
           .opacity(expanded == nil ? 0 : 1)
-          .frame(width: 10)
+          .frame(width: 12)
           .accessibilityHidden(true)
         if expanded == true {
-          Text("子调用  \(total)").fixedSize()
-          Rectangle().fill(.primary.opacity(0.13)).frame(height: 1).padding(.leading, 4)
+          Text("子调用 · \(total)").fixedSize()
+          if running > 0 {
+            Text("· \(running) 运行").foregroundStyle(DesignTokens.Semantic.running.color).fixedSize()
+          }
+          if let warning = row.warning {
+            Text("· \(row.warningCount) 告警").foregroundStyle(warning.tone.color).fixedSize()
+          }
+          Rectangle()
+            .fill(DesignTokens.Stroke.hairline.color)
+            .frame(height: 0.5)
+            .padding(.leading, 4)
         } else {
           Text("\(total) 个子调用")
           if running > 0 {
-            Text("· \(running) 运行").foregroundStyle(Theme.highlight.color)
+            Text("· \(running) 运行").foregroundStyle(DesignTokens.Semantic.running.color)
           } else {
             Text("· 已结束")
           }
@@ -87,19 +112,21 @@ struct WorkspaceSidebarSubcalls: View {
       }
     }
     .font(.system(size: 11, weight: .medium).monospacedDigit())
-    .foregroundStyle(Theme.neutral.color)
+    .foregroundStyle(DesignTokens.Text.secondary.color)
     .padding(.vertical, 2)
-    .padding(.leading, SidebarTrack.Kind.subcall.inset - 5)
+    .padding(.leading, trunkX - 6)
     .padding(.trailing, 6)
     .overlay(alignment: .leading) {
       if expanded == true {
         GeometryReader { proxy in
-          let x = SidebarTrack.Kind.subcall.inset + 0.5
+          let x = trunkX + 0.5
           Path { path in
             path.move(to: CGPoint(x: x, y: 20))
             path.addLine(to: CGPoint(x: x, y: proxy.size.height))
           }
-          .stroke(SidebarAppearance.connector.opacity(contrast == .increased ? 1 : 0.64))
+          .stroke(
+            DesignTokens.Stroke.tree.color,
+            lineWidth: contrast == .increased ? 1.4 : 1)
         }
         .allowsHitTesting(false)
       }
@@ -108,7 +135,7 @@ struct WorkspaceSidebarSubcalls: View {
   }
 
   private func toggle() {
-    withAnimation(reduceMotion ? nil : SidebarAppearance.ease) {
+    withAnimation(MotionTokens.animation(.disclosure, reduceMotion: reduceMotion)) {
       if state.expandedSubcalls.remove(row.id) == nil { state.expandedSubcalls.insert(row.id) }
     }
   }
@@ -122,16 +149,16 @@ struct WorkspaceSidebarSubcalls: View {
     let status = WorkspacePresentation.subcallStatus(call)
     let warning = WorkspacePresentation.subcallWarning(call)
     let details = row.callDetails(call, now: now)
-    let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+    let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.compact, style: .continuous)
 
     return Button {
       openSubcall(call)
     } label: {
-      HStack(spacing: 5) {
+      HStack(spacing: 6) {
         SidebarAgentMark(agent: call.agentKind, compact: true)
         VStack(alignment: .leading, spacing: 2) {
           if depth > 2, let parent = call.parentLabel(in: row.subcalls) {
-            Text(parent).font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
+            Text(parent).font(.system(size: 11)).foregroundStyle(DesignTokens.Text.secondary.color)
               .truncationMode(.middle)
           }
           ViewThatFits(in: .horizontal) {
@@ -141,7 +168,8 @@ struct WorkspaceSidebarSubcalls: View {
             Text(verbatim: identity).truncationMode(.middle)
           }
           .font(.system(size: 11, weight: .medium))
-          .foregroundStyle(Theme.neutral.color)
+          .foregroundStyle(
+            viewed ? DesignTokens.Text.primary.color : DesignTokens.Text.secondary.color)
         }
         .frame(minWidth: 32, maxWidth: .infinity, alignment: .leading)
         if let warning {
@@ -153,36 +181,47 @@ struct WorkspaceSidebarSubcalls: View {
           .foregroundStyle(warning.tone.color)
           .layoutPriority(1)
         } else {
-          Text(status).foregroundStyle(call.isRunning ? Theme.highlight.color : Theme.neutral.color)
+          Text(status)
+            .foregroundStyle(
+              call.isRunning
+                ? DesignTokens.Semantic.running.color : DesignTokens.Text.secondary.color
+            )
             .fixedSize()
         }
         if depth == 0 || viewed {
           Image(systemName: viewed ? "eye" : "chevron.right")
             .font(.system(size: viewed ? 10 : 9, weight: .medium))
             .frame(width: 12)
-            .foregroundStyle(viewed ? Color.primary : Theme.neutral.color)
+            .foregroundStyle(
+              viewed ? DesignTokens.Text.primary.color : DesignTokens.Text.tertiary.color
+            )
             .accessibilityHidden(true)
         }
       }
       .lineLimit(1)
       .font(.system(size: 11, weight: .medium))
-      .padding(.horizontal, 4)
-      .frame(minHeight: 30)
+      .padding(.horizontal, 5)
+      .frame(minHeight: DesignTokens.SidebarGeometry.subcallRowHeight)
       .background {
         if let warning {
           shape.fill(warning.tone.color.opacity(0.09))
         } else if viewed {
-          shape.fill(.primary.opacity(contrast == .increased ? 0.16 : 0.07))
+          shape.fill(DesignTokens.Fill.rowSelected.color.opacity(0.75))
+            .overlay {
+              shape.strokeBorder(
+                DesignTokens.Stroke.selectedRim.color,
+                lineWidth: contrast == .increased ? 1 : 0.5)
+            }
         }
       }
       .overlay {
         if focusedCall == call.id {
-          shape.strokeBorder(Color.accentColor, lineWidth: 2)
+          shape.strokeBorder(DesignTokens.Semantic.accent.color, lineWidth: 2)
         }
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: 6))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.992))
     .focusable(interactions: .activate)
     .focused($focusedCall, equals: call.id)
     .onKeyPress(.return) {
@@ -194,7 +233,7 @@ struct WorkspaceSidebarSubcalls: View {
     .accessibilityHint(viewed ? "将焦点移到调用详情" : "打开调用详情")
     .help(details.joined(separator: "\n"))
     .padding(.leading, SidebarTrack.Kind.subcall.inset + SidebarTrack.Kind.subcall.width)
-    .padding(.trailing, 3)
+    .padding(.trailing, 2)
   }
 }
 
@@ -224,7 +263,7 @@ private struct SubcallLevel<Label: View>: View {
         if !branch.children.isEmpty {
           // Align the next rail with the center of the parent icon. Beyond
           // two indents the row names the parent to keep narrow columns usable.
-          let indent: CGFloat = depth < 2 ? 24 : 0
+          let indent: CGFloat = depth < 2 ? DesignTokens.SidebarGeometry.subcallDepthIndent : 0
           Self(
             branches: branch.children, selected: selected, contrast: contrast, depth: depth + 1,
             label: label
@@ -243,7 +282,9 @@ private struct SubcallLevel<Label: View>: View {
                   path.addLine(to: CGPoint(x: x + indent, y: 0))
                 }
               }
-              .stroke(SidebarAppearance.connector.opacity(contrast == .increased ? 1 : 0.58))
+              .stroke(
+                DesignTokens.Stroke.tree.color,
+                lineWidth: contrast == .increased ? 1.4 : 1)
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)

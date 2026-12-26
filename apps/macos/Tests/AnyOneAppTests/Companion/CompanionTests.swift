@@ -789,7 +789,7 @@ struct CompanionTests {
     let cue = CompanionCue(id: a, project: 1, mood: .waiting)
     #expect(
       guide.present(cue, in: window, sidebar: sidebar, terminal: nil, selected: nil, preview: true))
-    #expect((host.subviews.last as? SidebarFlowView)?.destination == CGPoint(x: 10, y: 133))
+    #expect((host.subviews.last as? SidebarFlowView)?.destination == CGPoint(x: 10, y: 131))
     guide.cancel()
     sidebar.lowPower = true
     #expect(!guide.present(cue, in: window, sidebar: sidebar, terminal: nil, selected: nil))
@@ -898,7 +898,7 @@ struct CompanionTests {
     #expect(window.firstResponder === text && !dock.isHidden && guide.current == cue)
     #expect(light.hitTest(NSPoint(x: 18, y: 228)) == nil)
     let destination = try #require(light.destination)
-    #expect(destination == CGPoint(x: 35.5, y: 332))
+    #expect(destination == CGPoint(x: 30, y: 332))
     #expect(destination.x < target.frame.minX + SidebarAppearance.sessionIconInset)
     let pulse = try #require(light.layer?.sublayers?.first)
     let animation = try #require(pulse.animation(forKey: "hint"))

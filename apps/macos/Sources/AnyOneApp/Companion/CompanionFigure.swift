@@ -37,6 +37,8 @@ final class CompanionView: NSView {
     defer { CATransaction.commit() }
     CATransaction.setDisableActions(true)
     if pose != value || night != dark || small != (side <= 32) || artwork == nil {
+      let shouldCrossfade =
+        artwork != nil && pose != value && !MotionTokens.reduceMotion && window?.isVisible == true
       pose = value
       dark = night
       small = side <= 32
@@ -47,6 +49,13 @@ final class CompanionView: NSView {
       artwork = parts
       layer?.addSublayer(parts.root)
       if let turn { parts.face.add(turn, forKey: "look") }
+      if shouldCrossfade {
+        let fade = CATransition()
+        fade.type = .fade
+        fade.duration = MotionTokens.poseCrossfadeDuration
+        fade.timingFunction = MotionTokens.timingFunction(.selection)
+        layer?.add(fade, forKey: "poseCrossfade")
+      }
     }
     guard let root = artwork?.root else { return }
     root.position = CGPoint(x: bounds.midX, y: bounds.midY)

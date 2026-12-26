@@ -9,8 +9,8 @@ func copyWorkspacePath(_ path: String, to board: NSPasteboard = .general) {
 }
 
 struct GitLineCounts: View {
-  static let addedColor = Theme.ready.color
-  static let removedColor = Theme.removal.color
+  static let addedColor = DesignTokens.Semantic.gitAdded.color
+  static let removedColor = DesignTokens.Semantic.gitRemoved.color
   let added: UInt64
   let removed: UInt64
 
@@ -19,72 +19,129 @@ struct GitLineCounts: View {
       if added > 0 { Text(verbatim: "+\(added)").foregroundStyle(Self.addedColor) }
       if removed > 0 { Text(verbatim: "−\(removed)").foregroundStyle(Self.removedColor) }
     }
-    .font(.system(size: 10, weight: .medium, design: .monospaced))
+    .font(.system(size: 11, weight: .medium, design: .monospaced))
     .fixedSize()
   }
 }
 
 struct WorkspaceGitSummaryRow: View {
-  static let height: CGFloat = 28
+  static let height: CGFloat = DesignTokens.SidebarGeometry.gitRowHeight
   let summary: WorkspaceGitSummary
+  var projectName = ""
   let branch: String?
   let showsShortcut: Bool
+  var hasSessionsBelow = true
   let open: () -> Void
+  @State private var hovering = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
+    let dirty = summary.isReady && summary.showsChanges
+    let isWorktree =
+      summary.cwd != nil && summary.scope != "项目根" && summary.scope != projectName
     Button(action: open) {
-      HStack(spacing: 7) {
-        Image(systemName: branch == nil ? "square.stack.3d.up" : "arrow.triangle.branch")
-          .font(.system(size: 11, weight: .medium))
-        if summary.cwd == nil {
-          Text("项目根").fixedSize()
-        } else if branch == nil {
-          Text(summary.scope)
-            .lineLimit(1).truncationMode(.middle).frame(maxWidth: 82, alignment: .leading)
+      HStack(spacing: 6) {
+        ZStack(alignment: .topTrailing) {
+          Image(systemName: "doc.text")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(
+              dirty ? DesignTokens.Text.primary.color : DesignTokens.Text.tertiary.color)
+          if dirty {
+            Circle()
+              .fill(DesignTokens.Semantic.waiting.color)
+              .frame(width: 4.5, height: 4.5)
+              .offset(x: 2, y: -1)
+          }
         }
+        .frame(width: 12)
+        .accessibilityHidden(true)
+
         if let branch {
-          Text(branch)
-            .fontDesign(.monospaced)
+          HStack(spacing: 4) {
+            GitBranchIcon(size: 10)
+              .foregroundStyle(DesignTokens.Semantic.gitBranch.color)
+            Text(branch)
+              .font(.system(size: 11, weight: .medium, design: .monospaced))
+              .lineLimit(1)
+              .truncationMode(.middle)
+          }
+          .frame(minWidth: 36, alignment: .leading)
+          .layoutPriority(1)
+        } else if isWorktree {
+          Text(summary.scope)
             .lineLimit(1)
             .truncationMode(.middle)
-            .frame(minWidth: 38, alignment: .leading)
-            .layoutPriority(1)
+            .frame(maxWidth: 86, alignment: .leading)
+        } else if summary.isReady {
+          Text(dirty ? "文件 · Diff" : "文件")
+            .foregroundStyle(
+              dirty ? DesignTokens.Text.primary.color : DesignTokens.Text.secondary.color
+            )
+            .fixedSize()
         }
+
         if !summary.isReady {
           Text(summary.failed ? "读取失败，点按重试" : "正在核对工作树…")
+            .lineLimit(1)
           Spacer(minLength: 0)
-        } else if summary.added > 0 || summary.removed > 0 {
-          ViewThatFits(in: .horizontal) {
-            Text("\(summary.changedFiles) 个文件").fixedSize()
-            Color.clear.frame(width: 0, height: 0)
+        } else if summary.showsChanges {
+          Spacer(minLength: 2)
+          if summary.added > 0 || summary.removed > 0 {
+            ViewThatFits(in: .horizontal) {
+              GitLineCounts(added: summary.added, removed: summary.removed)
+              Color.clear.frame(width: 0, height: 0)
+            }
+            .layoutPriority(2)
           }
-          Spacer(minLength: 0)
-          ViewThatFits(in: .horizontal) {
-            GitLineCounts(added: summary.added, removed: summary.removed)
-            Image(systemName: "ellipsis")
-          }
-          .layoutPriority(2)
+          Text(verbatim: "\(summary.changedFiles)")
+            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+            .foregroundStyle(DesignTokens.Text.primary.color)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(
+              DesignTokens.Fill.chip.color,
+              in: RoundedRectangle(cornerRadius: DesignTokens.Radius.micro, style: .continuous)
+            )
+            .fixedSize()
         } else {
-          Text(summary.showsChanges ? "\(summary.changedFiles) 文件" : "无改动").fixedSize()
+          if branch != nil || isWorktree {
+            Text("无改动")
+              .foregroundStyle(DesignTokens.Text.tertiary.color)
+              .fixedSize()
+          }
           Spacer(minLength: 0)
         }
+
         if summary.refreshing && summary.isReady {
-          Text("刷新中").fixedSize()
-        } else if showsShortcut && branch == nil {
-          Text("⌘O").fixedSize().padding(.horizontal, 5).padding(.vertical, 1)
-            .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 4))
+          Text("刷新中")
+            .font(.system(size: 10.5))
+            .foregroundStyle(DesignTokens.Text.tertiary.color)
+            .fixedSize()
+        } else if showsShortcut {
+          ViewThatFits(in: .horizontal) {
+            keycapBadge
+            Color.clear.frame(width: 0, height: 0)
+          }
         }
       }
       .font(.system(size: 11, weight: .medium).monospacedDigit())
-      .foregroundStyle(Theme.neutral.color)
+      .foregroundStyle(DesignTokens.Text.secondary.color)
       .lineLimit(1)
-      .padding(.leading, branch == nil ? 26 : 12)
-      .padding(.trailing, 12)
+      .padding(.leading, 8)
+      .padding(.trailing, 10)
       .frame(height: Self.height)
-      .overlay(alignment: .bottom) { Divider() }
+      .overlay(alignment: .bottom) {
+        if hasSessionsBelow {
+          Rectangle()
+            .fill(DesignTokens.Stroke.subtle.color)
+            .frame(height: 0.5)
+            .accessibilityHidden(true)
+        }
+      }
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: 5))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.chip, pressScale: 0.994))
+    .onHover { hovering = $0 }
     .accessibilityLabel("查看工作树改动")
     .accessibilityValue(summary.detail)
     .help(
@@ -92,6 +149,32 @@ struct WorkspaceGitSummaryRow: View {
       { $0 }.joined(
         separator: " · "))
         + (showsShortcut ? "（⌘O）" : ""))
+  }
+
+  private var keycapBadge: some View {
+    let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.micro, style: .continuous)
+    return Text("⌘O")
+      .font(.system(size: 10.5, weight: .medium, design: .rounded))
+      .tracking(0.5)
+      .foregroundStyle(
+        hovering ? DesignTokens.Text.accent.color : DesignTokens.Text.secondary.color
+      )
+      .padding(.horizontal, 5)
+      .padding(.vertical, 1)
+      .background(
+        hovering
+          ? DesignTokens.Semantic.accent.color.opacity(0.14) : DesignTokens.Fill.chip.color,
+        in: shape
+      )
+      .overlay {
+        shape.strokeBorder(
+          hovering
+            ? DesignTokens.Semantic.accent.color.opacity(0.38)
+            : DesignTokens.Stroke.hairline.color,
+          lineWidth: 0.5)
+      }
+      .fixedSize()
+      .animation(MotionTokens.animation(.hover, reduceMotion: reduceMotion), value: hovering)
   }
 }
 

@@ -114,12 +114,16 @@ struct CompanionBubble: View {
             path.addLine(to: CGPoint(x: 0, y: h / 2 + 4))
             path.closeSubpath()
           }
-          .fill(Color.primary.opacity(0.1))
+          .fill(DesignTokens.Surface.elevated.color)
+          .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+              .strokeBorder(DesignTokens.Stroke.hairline.color, lineWidth: 0.5)
+          }
         }
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row, pressScale: 0.985))
     .accessibilityLabel(notice.message)
     .accessibilityHint(notice.cue == nil ? "查看详情" : "定位会话")
     .help(notice.message)
