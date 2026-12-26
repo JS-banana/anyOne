@@ -252,11 +252,16 @@ enum WorkspacePresentation {
   }
 
   struct Banner: Equatable {
+    enum Recovery: String {
+      case resume = "恢复"
+      case retry = "重试"
+      case confirm = "仍然恢复"
+      case choosePreset = "选择预设…"
+      case inspect = "检查原因…"
+    }
     let text: String
     var closeAction: CloseAction?
-    var canRecover = false
-    var recoveryConfirmation = false
-    var choosePreset = false
+    var recovery: Recovery?
     var replayCoreID: UInt64?
   }
 
@@ -271,11 +276,21 @@ enum WorkspacePresentation {
     if session.lifecycle == AnyoneDormant.rawValue {
       if session.adopted {
         return Banner(
-          text: "已接回的进程不再可用，原启动参数无法核实", canRecover: true, choosePreset: true)
+          text: "已接回的进程不再可用，原启动参数无法核实", recovery: .choosePreset)
+      }
+      let action: Banner.Recovery
+      if session.recoveryConfirmation {
+        action = .confirm
+      } else if failure?.status == AnyoneLaunchError.rawValue
+        || failure?.status == AnyoneRecoveryCwdUnavailable.rawValue
+      {
+        action = .inspect
+      } else {
+        action = failure != nil || session.lastError != nil ? .retry : .resume
       }
       return Banner(
         text: session.lastError ?? failure?.message ?? "守护进程重启过，这个会话需要恢复",
-        canRecover: true, recoveryConfirmation: session.recoveryConfirmation)
+        recovery: action)
     }
     if let notice, isLive(session), !session.displaced,
       notice == .inputFull || notice == .inputRejected || notice == .pasteUnavailable

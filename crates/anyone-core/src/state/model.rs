@@ -164,6 +164,7 @@ pub(super) struct State {
     pub sessions: Vec<Session>,
     pub has_archived_sessions: bool,
     pub history_revision: u64,
+    pub inspections: history::Inspections,
     pub quotas: store::quotas::Quotas,
     pub focused: Option<Uuid>,
     pub app_active: bool,
@@ -234,6 +235,7 @@ impl State {
             quotas: model.quotas,
             has_archived_sessions: model.has_archived_sessions,
             history_revision: 0,
+            inspections: history::Inspections::default(),
             focused: None,
             app_active: false,
             foreground: Vec::new(),
@@ -508,6 +510,7 @@ impl State {
                 }
                 Message::SpawnResult(request, result) => self.spawn_result(request, result),
                 Message::Hydrated(result, ms) => self.finish_hydration(result, ms),
+                Message::Inspected(request, report) => self.inspected(request, report),
                 Message::ProjectResolved(result) => self.project_resolved(result),
                 Message::ChangesCollected(project, result) => {
                     self.changes_collected(project, result)

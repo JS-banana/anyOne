@@ -275,7 +275,9 @@ struct WorkspacePresentationTests {
     var ended = Session.make(title: "重构 IO 线程", lifecycle: AnyoneError.rawValue, exitSignal: 15)
     ended.finishedRunUS = 99
     ended.usage.observedModel = "opus"
-    let retained = try #require(AgentEnd(ended, calls: []))
+    let pending = try #require(AgentEnd(ended, calls: []))
+    #expect(!pending.canResume && pending.recovery.action == "正在检查…")
+    let retained = try #require(AgentEnd(ended, calls: [], recovery: .resume))
     #expect(!retained.showsPage && retained.canResume)
     #expect(retained.reason == "信号 15" && retained.model == "opus")
     ended.exitScreenEmpty = true
@@ -324,11 +326,11 @@ struct WorkspacePresentationTests {
     original.adopted = true
     let attached = WorkspacePresentation.banner(for: original)
     #expect(attached?.text.contains("已接回原进程") == true)
-    #expect(attached?.canRecover == false)
+    #expect(attached?.recovery == nil)
     var dormant = Session.make(lifecycle: AnyoneDormant.rawValue)
     dormant.adopted = true
     let cold = WorkspacePresentation.banner(for: dormant)
-    #expect(cold?.choosePreset == true && cold?.recoveryConfirmation == false)
+    #expect(cold?.recovery == .choosePreset)
     #expect(cold?.text.contains("原启动参数无法核实") == true)
   }
 
@@ -358,7 +360,9 @@ struct WorkspacePresentationTests {
     let recoveryFailure = WorkspaceError(status: AnyoneOldProcessRunning.rawValue)
     #expect(
       WorkspacePresentation.banner(for: dormant, failure: recoveryFailure)
-        == .init(text: "原进程正在收尾，稍后再试", canRecover: true))
+        == .init(text: "原进程正在收尾，稍后再试", recovery: .retry))
+    let unverified = WorkspaceError(status: AnyoneLaunchError.rawValue)
+    #expect(WorkspacePresentation.banner(for: dormant, failure: unverified)?.recovery == .inspect)
     #expect(WorkspacePresentation.banner(for: displaced)?.text == "此会话已在其他窗口打开")
     #expect(
       WorkspacePresentation.banner(for: Session.make(), failure: error)?.text == error.message)
@@ -398,7 +402,7 @@ struct WorkspacePresentationTests {
         == .init(text: "已退出 · 退出码 7", closeAction: .archive))
     #expect(
       WorkspacePresentation.banner(for: dormant, notice: .detached)
-        == .init(text: "守护进程重启过，这个会话需要恢复", canRecover: true))
+        == .init(text: "守护进程重启过，这个会话需要恢复", recovery: .resume))
   }
 
   @Test func dormantBannerOffersExplicitRecoveryWhenTheOldProcessCannotBeConfirmed() {
@@ -407,7 +411,7 @@ struct WorkspacePresentationTests {
       lifecycle: AnyoneDormant.rawValue, lastError: reason, recoveryConfirmation: true)
     #expect(
       WorkspacePresentation.banner(for: dormant)
-        == .init(text: reason, canRecover: true, recoveryConfirmation: true))
+        == .init(text: reason, recovery: .confirm))
   }
 
   @Test(arguments: ["=", "+"])

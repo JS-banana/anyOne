@@ -740,11 +740,12 @@ fn history_checks_unbound_claude_and_pi_rows_with_one_traversal_per_root() {
         for id in ["present", "empty", "missing"] {
             let mut row = session(kind, directory);
             row.vendor_session_id = Some(id.into());
-            assert!(!starts_new_conversation(
-                &row,
-                variables.clone(),
-                &mut lookup
-            ));
+            let plan = inspect_recovery(&row, variables.clone(), &mut lookup, None);
+            if id == "present" {
+                assert_eq!(plan, Ok(RecoveryMode::Resume));
+            } else {
+                assert!(plan.is_err());
+            }
             assert_eq!(lookup.traversals, traversals);
         }
     }

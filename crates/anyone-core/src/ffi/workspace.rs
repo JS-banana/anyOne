@@ -3,6 +3,22 @@ use crate::{env, git};
 use anyoned::protocol::Uuid;
 use std::{cell::Cell, ffi::c_void, os::unix::ffi::OsStrExt, path::PathBuf, ptr};
 
+impl From<state::RecoveryPlan> for AnyoneRecoveryPlan {
+    fn from(plan: state::RecoveryPlan) -> Self {
+        use state::RecoveryPlan::*;
+        match plan {
+            Resume => Self::AnyoneRecoveryResume,
+            Fresh => Self::AnyoneRecoveryFresh,
+            Shell => Self::AnyoneRecoveryShell,
+            ChoosePreset => Self::AnyoneRecoveryChoosePreset,
+            DirectoryUnavailable => Self::AnyoneRecoveryMissingDirectory,
+            DataDirectoryChanged => Self::AnyoneRecoveryDataDirectoryChanged,
+            PermissionDenied => Self::AnyoneRecoveryPermissionDenied,
+            Unverified => Self::AnyoneRecoveryUnverified,
+        }
+    }
+}
+
 impl From<state::Error> for AnyoneStatus {
     fn from(error: state::Error) -> Self {
         use state::Error::*;
@@ -449,6 +465,7 @@ impl ForeignCallback {
             outcome: AnyoneWorkspaceDone,
             launch_risks: 0,
             launch_agent: optional(None),
+            recovery: AnyoneRecoveryPlan::AnyoneRecoveryUnverified,
             row_id: 0,
             has_uuid: false,
             uuid: AnyoneUuid::default(),
@@ -506,6 +523,10 @@ impl ForeignCallback {
                         event.has_uuid = true;
                         event.uuid = uuid.into();
                     }
+                    Ok(state::Outcome::Recovery(plan)) => {
+                        event.outcome = AnyoneWorkspaceRecoveryPlan;
+                        event.recovery = plan.into();
+                    }
                     Ok(state::Outcome::LaunchReview {
                         agent,
                         risks,
@@ -553,8 +574,8 @@ impl ForeignCallback {
                         effort: optional(session.effort.as_deref()),
                         created_at: session.created_at,
                         archived_at: session.archived_at,
-                        starts_new_conversation: session.starts_new_conversation,
-                        adopted: session.adopted,
+                        cwd: AnyoneText::borrowed(&session.cwd),
+                        recovery: session.recovery.into(),
                     })
                     .collect();
                 let list = AnyoneHistoryList {

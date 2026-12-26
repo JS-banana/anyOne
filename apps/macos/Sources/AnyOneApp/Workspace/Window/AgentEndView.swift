@@ -10,10 +10,13 @@ struct AgentEnd: Equatable {
   let duration: String
   let model: String?
   let showsPage: Bool
-  let adopted: Bool
+  let recovery: WorkspaceRecoveryPlan
   let close: WorkspacePresentation.CloseAction
 
-  init?(_ session: WorkspaceSnapshot.Session, calls: [WorkspaceSnapshot.Subcall]) {
+  init?(
+    _ session: WorkspaceSnapshot.Session, calls: [WorkspaceSnapshot.Subcall],
+    recovery: WorkspaceRecoveryPlan = .checking
+  ) {
     guard session.agentKind != "shell", let run = session.finishedRun,
       WorkspacePresentation.isExited(session),
       let close = WorkspacePresentation.closeAction(for: session, calls: calls)
@@ -23,7 +26,7 @@ struct AgentEnd: Equatable {
     agent = session.agentKind
     title = WorkspacePresentation.title(session)
     model = session.activeModel
-    adopted = session.adopted
+    self.recovery = session.adopted ? .choosePreset : recovery
     showsPage = session.exitScreenEmpty && !session.remainingProcesses
     if let signal = session.exitSignal {
       reason = "信号 \(signal)"
@@ -44,7 +47,7 @@ struct AgentEnd: Equatable {
 
   var heading: String { "\(AgentAppearance.name(agent)) 已结束" }
   var details: String { [reason, duration, model].compactMap { $0 }.joined(separator: " · ") }
-  var canResume: Bool { close == .archive }
+  var canResume: Bool { close == .archive && recovery != .checking }
 }
 
 struct AgentEndView: View {
@@ -99,7 +102,7 @@ struct AgentEndView: View {
       .controlSize(.large)
       .frame(maxWidth: 300)
       .padding(.top, compact ? 4 : 12)
-      if !end.canResume { childHint }
+      if end.close != .archive { childHint }
     }
     .padding(compact ? 16 : 32)
     .frame(maxWidth: 490)
@@ -134,7 +137,7 @@ struct AgentEndView: View {
         archive
       }
       .controlSize(.small)
-      if !end.canResume { childHint }
+      if end.close != .archive { childHint }
     }
     .font(.system(size: 12))
     .padding(.horizontal, 12)
@@ -148,7 +151,7 @@ struct AgentEndView: View {
       perform(.resume)
     } label: {
       HStack(spacing: 6) {
-        Text(end.adopted ? "选择预设…" : "继续对话").fontWeight(.semibold)
+        Text(end.recovery.action).fontWeight(.semibold)
         if !inBanner { Image(systemName: "return").accessibilityHidden(true) }
       }
       .font(.system(size: inBanner ? 11 : 14))
@@ -167,8 +170,7 @@ struct AgentEndView: View {
   }
 
   private var resumeHint: String {
-    if end.adopted { return "原启动参数无法核实。选择预设，在该目录另开会话。" }
-    return end.canResume ? "按回车继续对话。没有可恢复记录时会使用原预设新建对话。" : "后台任务结束后可继续对话"
+    end.close == .archive ? end.recovery.detail : "后台任务结束后可继续对话"
   }
 
   private var childHint: some View {

@@ -47,6 +47,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private let terminalPane = WorkspaceTerminalPane()
   var agentEnd: AgentEnd? { terminalPane.agentEnd }
   var pendingContinuations = Set<WorkspaceSnapshot.FinishedRun>()
+  var endReview: (run: WorkspaceSnapshot.FinishedRun, plan: WorkspaceRecoveryPlan)?
   private lazy var drawers = SubcallDrawerController { [weak self] in self?.logCommandSender }
   var subcallDrawer: WorkspaceSubcallDrawer? { drawers.drawer }
   private var changesPopover: WorkspaceChangesPopover? { panels.panel(.changes) }
@@ -72,7 +73,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
   private let welcome = NSHostingView(rootView: WorkspaceWelcome())
   private(set) weak var welcomePresetButton: NSView?
-  private var focusFailure: WorkspaceError?
+  private(set) var focusFailure: WorkspaceError?
   private var savesSidebar = false
   var visibleSessionIDs: [UUID] { sidebarState.content.visibleSessions }
   let titleBar = NSHostingView(rootView: WorkspaceTitleBar(state: WorkspaceTitleBarState()))
@@ -1157,10 +1158,29 @@ final class MainWindow: NSObject, NSWindowDelegate {
     updateSessionBanner()
   }
 
-  private func updateSessionBanner() {
+  func updateSessionBanner() {
     let session = selectedSession
     let calls = session.flatMap { snapshotValue?.subcallsBySession[$0.id] } ?? []
-    let end = session.flatMap { AgentEnd($0, calls: calls) }
+    if let session, session.agentKind != "shell", !session.adopted,
+      let run = session.finishedRun, let workspace
+    {
+      if endReview?.run != run {
+        endReview = (run, .checking)
+        workspace.submit(.inspectRecovery(run)) { [weak self] result in
+          guard let self, endReview?.run == run, selectedSession?.finishedRun == run else { return }
+          if case .success(.recovery(let plan)) = result {
+            endReview = (run, plan)
+          } else {
+            endReview = (run, .unavailable("未能检查原对话，请重试。"))
+          }
+          updateSessionBanner()
+        }
+      }
+    } else {
+      endReview = nil
+    }
+    let plan = endReview?.plan ?? (isPreview ? .resume : .checking)
+    let end = session.flatMap { AgentEnd($0, calls: calls, recovery: plan) }
     let hideTerminal = session == nil || end?.showsPage == true
     let attached =
       terminal?.hasUsableWorkspaceBinding ?? (isPreview && session?.coreID != nil)
@@ -1190,9 +1210,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminalPane.show(
         WorkspacePresentation.Banner(
           text: banner.map { "\($0.text) · \(message)" } ?? message,
-          closeAction: banner?.closeAction, canRecover: banner?.canRecover ?? false,
-          recoveryConfirmation: banner?.recoveryConfirmation ?? false,
-          choosePreset: banner?.choosePreset ?? false))
+          closeAction: banner?.closeAction, recovery: banner?.recovery))
     } else {
       terminalPane.show(banner)
     }
@@ -1640,6 +1658,23 @@ extension MainWindow {
 
   func reopenSession(_ id: UUID?) {
     guard let workspace, !historyReopening else { return }
+    if let id, let history = historyPopover?.state,
+      let item = history.rows.first(where: { $0.id == id }), item.recovery.needsReview
+    {
+      guard !history.loading else { return }
+      let filter = history.filter
+      panels.close(.history)
+      if item.recovery == .choosePreset {
+        showProfiles(for: item.projectID, cwd: item.cwd)
+      } else {
+        showRecoveryOptions(item.recovery.detail, project: item.projectID, cwd: item.cwd) {
+          [weak self] in
+          self?.openHistory()
+          if !filter.isEmpty { self?.historyPopover?.state.search(filter) }
+        }
+      }
+      return
+    }
     historyReopening = true
     historyPopover?.state.setReopenError(nil)
     let revision = advanceSelectionRevision()

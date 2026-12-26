@@ -19,13 +19,13 @@ struct WorkspaceHistoryTests {
     #expect(state.groups.map(\.id) == [1, 2])
     #expect(state.groups.map { $0.rows.map(\.id) } == [[first.id, second.id], [third.id]])
     #expect(second.displayTitle == "Codex · 13:07")
-    #expect(second.reopenHint == "没有可接续的记录，将新开对话")
-    #expect(first.reopenHint == nil)
+    #expect(second.recovery.action == "按原预设新建")
+    #expect(first.recovery.action == "继续原对话")
     let shell = WorkspaceHistoryRow(
       id: UUID(), projectID: 1, projectName: "项目", agent: "shell", title: nil,
       model: nil, effort: nil, createdAt: state.now, archivedAt: state.now,
-      startsNewConversation: true)
-    #expect(shell.displayTitle == "终端" && shell.reopenHint == "将在原目录启动新终端")
+      cwd: "/tmp", recovery: .shell)
+    #expect(shell.displayTitle == "终端" && shell.recovery.action == "在原目录打开新终端")
     #expect(second.modelAndEffort == "gpt-6.2-sol · high")
     #expect(WorkspacePresentation.relativeTime(since: second.archivedAt, now: state.now) == "6 分钟")
     #expect(state.selected == first.id)
@@ -51,10 +51,13 @@ struct WorkspaceHistoryTests {
     let archived = withTerminalText("claude") { agent in
       var raw = AnyoneArchivedSession()
       raw.agent_kind = agent
-      raw.adopted = true
+      raw.recovery = AnyoneRecoveryChoosePreset.rawValue
       raw.created_at = 1_800_000_000_000
       raw.archived_at = raw.created_at + 3_600_000
-      return WorkspaceHistoryRow(raw)
+      return withTerminalText("/tmp/同名项目/worktree") { cwd in
+        raw.cwd = cwd
+        return WorkspaceHistoryRow(raw)
+      }
     }
     let started = Date(timeIntervalSince1970: 1_800_000_000)
     #expect(archived.createdAt == started)
@@ -63,7 +66,8 @@ struct WorkspaceHistoryTests {
       archived.displayTitle == WorkspacePresentation.title(nil, agent: "claude", createdAt: started)
     )
     #expect(archived.title == nil)
-    #expect(archived.adopted && archived.reopenHint?.contains("选择预设") == true)
+    #expect(archived.recovery == .choosePreset && archived.recovery.detail.contains("选择预设"))
+    #expect(archived.cwd == "/tmp/同名项目/worktree")
   }
 
   @Test func nativeSearchFieldForwardsTextAndIgnoresSupersededResults() async throws {
@@ -164,7 +168,8 @@ struct WorkspaceHistoryTests {
       title: title, model: "gpt-6.2-sol", effort: "high",
       createdAt: Calendar.current.date(
         from: DateComponents(year: 2026, month: 4, day: 20, hour: 13, minute: 7))!,
-      archivedAt: Date(timeIntervalSinceNow: -380), startsNewConversation: fresh)
+      archivedAt: Date(timeIntervalSinceNow: -380), cwd: "/tmp/项目 \(project)",
+      recovery: fresh ? .fresh : .resume)
   }
 
 }

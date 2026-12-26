@@ -521,6 +521,20 @@ pub struct AnyoneWorkspaceSnapshot {
     pub system_network_valid: bool,
 }
 
+/// A read-only assessment. Dispatch always rechecks the actual binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum AnyoneRecoveryPlan {
+    AnyoneRecoveryUnverified = 0,
+    AnyoneRecoveryResume = 1,
+    AnyoneRecoveryFresh = 2,
+    AnyoneRecoveryShell = 3,
+    AnyoneRecoveryChoosePreset = 4,
+    AnyoneRecoveryMissingDirectory = 5,
+    AnyoneRecoveryDataDirectoryChanged = 6,
+    AnyoneRecoveryPermissionDenied = 7,
+}
+
 #[repr(C)]
 pub struct AnyoneArchivedSession {
     pub uuid: AnyoneUuid,
@@ -532,8 +546,8 @@ pub struct AnyoneArchivedSession {
     pub effort: AnyoneText,
     pub created_at: i64,
     pub archived_at: i64,
-    pub starts_new_conversation: bool,
-    pub adopted: bool,
+    pub cwd: AnyoneText,
+    pub recovery: AnyoneRecoveryPlan,
 }
 
 /// Rows and their UTF-8 slices are borrowed until the callback returns.
@@ -649,6 +663,7 @@ pub enum AnyoneWorkspaceOutcome {
     AnyoneWorkspaceChanges = 4,
     AnyoneWorkspaceHistory = 5,
     AnyoneWorkspaceLaunchReview = 6,
+    AnyoneWorkspaceRecoveryPlan = 7,
 }
 
 /// All pointers are valid only for the callback. Inactive fields are zero/NULL.
@@ -665,6 +680,8 @@ pub struct AnyoneWorkspaceEvent {
     /// LaunchReview only. Reply to this request once with resolve_launch.
     pub launch_risks: u32,
     pub launch_agent: AnyoneText,
+    /// RecoveryPlan result only.
+    pub recovery: AnyoneRecoveryPlan,
     /// Project or profile ID, according to outcome. Changes use the project ID.
     pub row_id: i64,
     /// Session outcome, notification, or session-specific warning.
@@ -921,6 +938,24 @@ pub unsafe extern "C" fn anyone_workspace_list_history(
                 (preferred_project != 0).then_some(preferred_project),
                 workspace::text(filter)?.to_owned(),
             )
+        })
+    }
+}
+
+/// Check the selected finished run without launching or releasing it.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_inspect_recovery(
+    ws: *const AnyoneWorkspace,
+    run: AnyoneFinishedRun,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.inspect_recovery(run.uuid.into(), run.started_us)
         })
     }
 }

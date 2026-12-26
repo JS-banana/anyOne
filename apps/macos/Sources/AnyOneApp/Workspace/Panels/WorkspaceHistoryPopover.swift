@@ -95,7 +95,7 @@ final class WorkspaceHistoryState {
   func select(_ id: UUID) { selected = id }
 
   func open(_ id: UUID) {
-    if rows.contains(where: { $0.id == id }) { onOpen(id) }
+    if !loading && rows.contains(where: { $0.id == id }) { onOpen(id) }
   }
 
   func handle(_ event: NSEvent) -> Bool {
@@ -124,14 +124,12 @@ private struct WorkspaceHistoryView: View {
   private static let headerHeight: CGFloat = 24
 
   static func height(for state: WorkspaceHistoryState) -> CGFloat {
-    let rows = state.rows.reduce(CGFloat.zero) { $0 + rowHeight($1) }
+    let rows = CGFloat(state.rows.count) * rowHeight
     let list = state.rows.isEmpty ? 32 : min(316, rows + CGFloat(state.groups.count) * headerHeight)
     return list + (state.reopenError == nil ? 0 : 36)
   }
 
-  private static func rowHeight(_ item: WorkspaceHistoryRow) -> CGFloat {
-    item.reopenHint == nil ? 45 : 61
-  }
+  private static let rowHeight: CGFloat = 65
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -196,27 +194,31 @@ private struct WorkspaceHistoryView: View {
               .foregroundStyle(.secondary)
               .fixedSize()
           }
-          if !item.modelAndEffort.isEmpty {
-            Text(item.modelAndEffort)
-              .font(.system(size: 10, design: .monospaced))
-              .foregroundStyle(.secondary)
-              .lineLimit(1)
-          }
-          if let hint = item.reopenHint {
-            Text(hint)
-              .font(.system(size: 11))
-              .foregroundStyle(.secondary)
+          Text(verbatim: WorkspaceDirectory.display(item.cwd))
+            .font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
+            .lineLimit(1).truncationMode(.middle)
+          HStack(spacing: 8) {
+            Text(item.recovery.action)
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(item.recovery.needsReview ? Theme.amber.color : Theme.link.color)
+              .fixedSize()
+            if !item.modelAndEffort.isEmpty {
+              Text(verbatim: item.modelAndEffort)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(Theme.neutral.color)
+                .lineLimit(1).truncationMode(.middle)
+            }
           }
         }
       }
       .padding(.horizontal, 7)
-      .frame(height: Self.rowHeight(item))
+      .frame(height: Self.rowHeight)
       .background(selected ? Color.accentColor.opacity(0.22) : .clear, in: .rect(cornerRadius: 6))
       .contentShape(Rectangle())
     }
     .buttonStyle(SidebarRowStyle(radius: 6))
     .help(
-      "\(item.displayTitle)\n关闭于 \(item.archivedAt.formatted(date: .abbreviated, time: .standard))"
+      "\(item.displayTitle)\n\(item.cwd)\n\(item.recovery.detail)\n关闭于 \(item.archivedAt.formatted(date: .abbreviated, time: .standard))"
     )
     .simultaneousGesture(TapGesture(count: 2).onEnded { state.open(item.id) })
     .accessibilityAddTraits(selected ? .isSelected : [])

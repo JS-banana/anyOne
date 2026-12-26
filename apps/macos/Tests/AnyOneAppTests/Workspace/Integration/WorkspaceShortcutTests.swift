@@ -168,6 +168,69 @@ extension WorkspaceIntegrationTests {
     }
   }
 
+  @Test @MainActor func changedTranscriptPreservesLastScreenAndSeparateLaunchKeepsHistory()
+    async throws
+  {
+    let fixture = #"""
+      #!/bin/sh
+      dir="$HOME/.claude/projects/demo"
+      /bin/mkdir -p "$dir"
+      printf '{"type":"user","sessionId":"%s","message":{"content":"original"}}\n' "$ANYONE_SESSION_ID" > "$dir/$ANYONE_SESSION_ID.jsonl"
+      printf 'original screen\n'
+      """#
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(claude: fixture, nativeWindow: native) {
+      main, workspace, project, shell, cwd in
+      native.instance = .isolated(86)
+      let profile = try #require(workspace.snapshot?.profiles.first { $0.agentKind == "claude" })
+      let created = try await submit(
+        .createSession(projectID: project.id, cwd: cwd.path, profileID: profile.id), to: workspace)
+      guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
+      main.selectSession(id)
+      try await poll { main.agentEnd?.recovery == .resume }
+      let original = try #require(main.agentEnd)
+      let core = try #require(main.selectedSession?.coreID)
+      let file = URL(filePath: project.root).deletingLastPathComponent()
+        .appending(path: ".claude/projects/demo/\(id.uuidString.lowercased()).jsonl")
+      let moved = file.appendingPathExtension("moved")
+      try FileManager.default.moveItem(at: file, to: moved)
+      main.performEndAction(.resume, for: original.run)
+      try await poll { main.agentEnd?.recovery.needsReview == true }
+      #expect(main.selectedSession?.coreID == core && main.agentEnd?.run == original.run)
+      #expect(main.terminal?.isHidden == false)
+      main.performEndAction(.resume, for: original.run)
+      try await poll { native.attachedSheet != nil }
+      native.endSheet(try #require(native.attachedSheet), returnCode: .alertFirstButtonReturn)
+      try await poll { native.attachedSheet == nil }
+      #expect(main.selectedSession?.coreID == core && workspace.snapshot?.sessions.count == 1)
+      main.performEndAction(.archive, for: original.run)
+      try await poll { main.canReopenLatest && main.selection == nil }
+      main.openHistory()
+      let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
+      try await poll { !history.state.loading }
+      let row = try #require(history.state.rows.first)
+      #expect(row.id == id && row.cwd == cwd.path && row.recovery.needsReview)
+      history.state.open(id)
+      try await poll { native.attachedSheet != nil }
+      native.endSheet(try #require(native.attachedSheet), returnCode: .alertThirdButtonReturn)
+      try await poll { main.pickingProfile }
+      let picker = try #require(panel(LaunchPopover.self, in: main)?.state)
+      #expect(picker.directory == cwd.path && workspace.snapshot?.sessions.isEmpty == true)
+      picker.select(shell.id)
+      picker.start()
+      try await poll { main.selectedSession?.coreID != nil }
+      #expect(main.selection != id && main.selectedSession?.cwd == cwd.path)
+      try FileManager.default.moveItem(at: moved, to: file)
+      let refreshed = try await submit(
+        .listHistory(preferredProject: project.id, filter: ""), to: workspace)
+      guard case .history(let rows) = refreshed else { throw WorkspaceTestError.unexpectedOutcome }
+      #expect(rows.count == 1 && rows.first?.id == id && rows.first?.recovery == .resume)
+    }
+  }
+
   @Test @MainActor func endedAgentDefaultsToContinuationAndKeepsTheOriginalDirectory() async throws
   {
     let fixture = #"""
@@ -194,7 +257,7 @@ extension WorkspaceIntegrationTests {
         .createSession(projectID: project.id, cwd: cwd.path, profileID: agent.id), to: workspace)
       guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
       main.selectSession(id)
-      try await poll { main.agentEnd?.showsPage == true }
+      try await poll { main.agentEnd?.showsPage == true && main.agentEnd?.recovery == .resume }
       let first = try #require(main.agentEnd)
       let toolbar = try #require(
         native.contentView?.subviews.flatMap(\.subviews)
@@ -214,7 +277,7 @@ extension WorkspaceIntegrationTests {
       #expect(main.pendingContinuations.isEmpty)
       #expect(main.agentEnd?.run == first.run)
       native.sendEvent(enter)
-      try await poll { main.agentEnd?.reason == "退出码 7" }
+      try await poll { main.agentEnd?.reason == "退出码 7" && main.agentEnd?.recovery == .resume }
       let second = try #require(main.agentEnd)
       #expect(!second.showsPage && second.run != first.run)
       #expect(main.selectedSession?.id == id && main.selectedSession?.cwd == cwd.path)
@@ -235,7 +298,7 @@ extension WorkspaceIntegrationTests {
       try await poll { main.selectedSession?.agentKind == "shell" }
       #expect(main.selectedSession?.cwd == cwd.path && main.agentEnd == nil)
       main.selectSession(id)
-      #expect(main.agentEnd == second)
+      try await poll { main.agentEnd == second }
       #expect(main.perform(.close))
       try await poll { main.canReopenLatest && main.selection == nil }
       #expect(workspace.snapshot?.sessions.count == 1)

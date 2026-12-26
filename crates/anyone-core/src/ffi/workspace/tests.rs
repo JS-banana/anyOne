@@ -120,7 +120,8 @@ struct CopiedHistoryRow {
     effort: Option<String>,
     created_at: i64,
     archived_at: i64,
-    starts_new: bool,
+    cwd: String,
+    recovery: AnyoneRecoveryPlan,
 }
 
 #[derive(Debug)]
@@ -317,7 +318,8 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                         effort: read(row.effort),
                         created_at: row.created_at,
                         archived_at: row.archived_at,
-                        starts_new: row.starts_new_conversation,
+                        cwd: read(row.cwd).unwrap(),
+                        recovery: row.recovery,
                     })
                     .collect();
                 Seen::History(event.request, rows)
@@ -1300,7 +1302,8 @@ fn history_commands_copy_rows_and_return_session_ids_and_status() {
                 effort: Some("high".into()),
                 created_at: 1,
                 archived_at: 123,
-                starts_new: true,
+                cwd: home.to_str().unwrap().to_owned(),
+                recovery: AnyoneRecoveryPlan::AnyoneRecoveryFresh,
             }]
         );
         assert_eq!(
@@ -1409,7 +1412,7 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
             has_archived_sessions,
             history_revision
         );
-        layout!(AnyoneWorkspaceEvent, changes, history);
+        layout!(AnyoneWorkspaceEvent, changes, history, recovery);
         layout!(AnyoneHistoryList, sessions, session_count);
         layout!(
             AnyoneArchivedSession,
@@ -1419,7 +1422,8 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
             title,
             created_at,
             archived_at,
-            starts_new_conversation
+            cwd,
+            recovery
         );
         drop(input);
         let result = compiler.wait_with_output().unwrap();

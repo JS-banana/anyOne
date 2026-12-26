@@ -867,17 +867,17 @@ struct UISnapshot: Sendable {
         id: UUID(), projectID: 1, projectName: "one-rust", agent: "codex",
         title: "检查终端恢复后的输入焦点", model: "gpt-6.2-sol", effort: "high",
         createdAt: now.addingTimeInterval(-4_800), archivedAt: now.addingTimeInterval(-360),
-        startsNewConversation: false),
+        cwd: "/projects/one-rust/worktrees/input", recovery: .resume),
       .init(
         id: UUID(), projectID: 1, projectName: "one-rust", agent: "claude",
         title: nil, model: "claude-opus-4-8", effort: "medium",
         createdAt: now.addingTimeInterval(-10_800), archivedAt: now.addingTimeInterval(-7_200),
-        startsNewConversation: true),
+        cwd: "/projects/one-rust", recovery: .fresh),
       .init(
         id: UUID(), projectID: 2, projectName: "js-motion", agent: "pi",
         title: "回看动画帧率", model: "gpt-6.2-sol", effort: "low",
         createdAt: now.addingTimeInterval(-2_160), archivedAt: now.addingTimeInterval(-40),
-        startsNewConversation: false),
+        cwd: "/projects/js-motion/src", recovery: .unavailable("无法核实原对话")),
     ]
   }
 

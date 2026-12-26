@@ -21,10 +21,22 @@ extension MainWindow {
 
   @objc func recoverSelectedSession(_ sender: Any?) {
     if let session = selectedSession, session.lifecycle == AnyoneDormant.rawValue {
-      if session.adopted {
+      let banner = WorkspacePresentation.banner(for: session, failure: focusFailure)
+      switch banner?.recovery {
+      case .choosePreset:
         showProfiles(for: session.projectID, cwd: session.cwd)
-      } else {
-        selectSession(session.id, confirmRecovery: session.recoveryConfirmation)
+      case .inspect:
+        showRecoveryOptions(
+          banner?.text ?? "无法核实原对话。", project: session.projectID, cwd: session.cwd
+        ) { [weak self] in
+          guard let self, selectedSession?.id == session.id,
+            selectedSession?.lifecycle == AnyoneDormant.rawValue
+          else { return }
+          selectSession(session.id)
+        }
+      case .resume, .retry, .confirm:
+        selectSession(session.id, confirmRecovery: banner?.recovery == .confirm)
+      case nil: return
       }
     }
   }
@@ -78,23 +90,75 @@ extension MainWindow {
     case .archive: closeSession(run.id)
     case .resume:
       guard end.canResume else { return }
-      if session.adopted {
+      if end.recovery == .choosePreset {
         showProfiles(for: session.projectID, cwd: session.cwd)
+        return
+      }
+      if case .unavailable(let reason) = end.recovery {
+        showRecoveryOptions(reason, project: session.projectID, cwd: session.cwd) { [weak self] in
+          guard let self, self.selectedSession?.finishedRun == run else { return }
+          self.endReview = nil
+          self.updateSessionBanner()
+        }
         return
       }
       pendingContinuations.insert(run)
       let revision = advanceSelectionRevision()
-      workspace.submit(.finishExited([run], reopen: true)) { [weak self] result in
+      // Do not release the retained screen on the strength of an old preview.
+      workspace.submit(.inspectRecovery(run)) { [weak self, weak workspace] check in
         guard let self else { return }
-        self.pendingContinuations.remove(run)
-        guard self.window.isVisible, self.selectionRevision == revision else { return }
-        switch result {
-        case .success(.session(let id)) where id == run.id:
-          self.revealProject(session.projectID)
-          self.selectSession(id)
-        case .failure(let error):
-          self.showCommandError("无法继续对话", Self.finishedError(error))
-        default: break
+        guard let workspace, window.isVisible, selectionRevision == revision,
+          selectedSession?.finishedRun == run, window.attachedSheet == nil,
+          case .success(.recovery(let plan)) = check, plan == end.recovery
+        else {
+          pendingContinuations.remove(run)
+          if selectedSession?.finishedRun == run {
+            endReview = nil
+            updateSessionBanner()
+          }
+          return
+        }
+        workspace.submit(.finishExited([run], reopen: true)) { [weak self] result in
+          guard let self else { return }
+          self.pendingContinuations.remove(run)
+          guard self.window.isVisible, self.selectionRevision == revision else { return }
+          switch result {
+          case .success(.session(let id)) where id == run.id:
+            self.revealProject(session.projectID)
+            self.selectSession(id)
+          case .failure(let error):
+            self.showCommandError("无法继续对话", Self.finishedError(error))
+          default: break
+          }
+        }
+      }
+    }
+  }
+
+  func showRecoveryOptions(
+    _ reason: String, project: Int64, cwd: String, retry: @escaping @MainActor () -> Void
+  ) {
+    guard canOpenDirectoryPanel else { return }
+    let revision = selectionRevision
+    let history = snapshotValue?.historyRevision
+    let alert = NSAlert()
+    alert.messageText = window.instance.title("暂时无法继续原对话")
+    alert.informativeText = "\(reason)\n\n\(WorkspaceDirectory.display(cwd))\n原记录会保留。另开会话需要重新选择预设。"
+    alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+    alert.addButton(withTitle: "重新检查")
+    alert.addButton(withTitle: "另开会话…")
+    alert.beginCancelFirstSheet(for: window) { [weak self] response in
+      // AppKit still reports the outgoing sheet as attached in this callback.
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.window.isVisible, self.canOpenDirectoryPanel,
+          self.selectionRevision == revision
+        else { return }
+        if response == .alertSecondButtonReturn {
+          retry()
+        } else if response == .alertThirdButtonReturn
+          && self.snapshotValue?.historyRevision == history
+        {
+          self.showProfiles(for: project, cwd: cwd)
         }
       }
     }

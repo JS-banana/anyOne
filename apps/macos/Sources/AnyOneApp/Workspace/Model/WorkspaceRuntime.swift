@@ -44,6 +44,7 @@ enum WorkspaceOutcome: Equatable, Sendable {
   case profile(Int64)
   case session(UUID)
   case launchReview(LaunchReview)
+  case recovery(WorkspaceRecoveryPlan)
   case changes(Int64, WorkspaceGitChanges?)
   case history([WorkspaceHistoryRow])
 }
@@ -152,6 +153,8 @@ final class WorkspaceCallbacks: Sendable {
               LaunchReview(
                 agent: copy(borrowed.launch_agent) ?? "", risks: borrowed.launch_risks,
                 recovery: borrowed.has_uuid ? UUID(uuid: borrowed.uuid.bytes) : nil)))
+        case AnyoneWorkspaceRecoveryPlan.rawValue:
+          result = .success(.recovery(WorkspaceRecoveryPlan(borrowed.recovery)))
         case UInt32(AnyoneWorkspaceChanges.rawValue):
           result = .success(
             .changes(borrowed.row_id, borrowed.changes.map { WorkspaceGitChanges($0.pointee) }))
@@ -267,6 +270,9 @@ final class WorkspaceHandle: @unchecked Sendable {
       case .listChanges(let id): anyone_workspace_list_changes(raw, id, &request)
       case .listHistory(let project, let filter):
         withTerminalText(filter) { anyone_workspace_list_history(raw, project ?? 0, $0, &request) }
+      case .inspectRecovery(let run):
+        anyone_workspace_inspect_recovery(
+          raw, AnyoneFinishedRun(uuid: uuid(run.id), started_us: run.startedUS), &request)
       case .reopenSession(let id):
         if let id {
           withUnsafePointer(to: uuid(id)) { anyone_workspace_reopen_session(raw, $0, &request) }
@@ -359,6 +365,7 @@ final class WorkspaceRuntime {
     case cachedChanges(Int64)
     case listChanges(Int64)
     case listHistory(preferredProject: Int64?, filter: String)
+    case inspectRecovery(WorkspaceSnapshot.FinishedRun)
     case reopenSession(UUID?)
     case addProfile(String)
     case updateProfile(Int64, LaunchProfileForm.Field, String)

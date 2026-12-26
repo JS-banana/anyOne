@@ -325,23 +325,29 @@ pub(crate) fn recover_in_environment(
     Ok(RecoverySpec { mode, launch })
 }
 
-pub(crate) fn starts_new_conversation(
+pub(crate) fn inspect_recovery(
     session: &Session,
     variables: Vec<(OsString, OsString)>,
     transcripts: &mut TranscriptLookup,
-) -> bool {
-    let Some(kind) = AgentKind::parse(&session.agent_kind) else {
-        return false;
-    };
-    // An inaccessible transcript or conflicting directory blocks recovery.
-    // Only mark rows for which recovery would actually choose a fresh launch.
-    merge_environment(session, variables)
-        .and_then(|(variables, _)| {
-            recovery_target(session, kind, &variables, None, |kind, id, directory| {
-                transcripts.find(kind, id, directory)
-            })
-        })
-        .is_ok_and(|target| target.is_err())
+    checkpoint: Option<lines::Position>,
+) -> Result<RecoveryMode, LaunchError> {
+    if !Path::new(&session.cwd).is_dir() {
+        return Err(LaunchError::CwdUnavailable);
+    }
+    if let (Some(position), Some(path)) = (checkpoint, session.transcript_path.as_deref())
+        && std::fs::symlink_metadata(path).is_ok_and(|meta| !position.matches(&meta))
+    {
+        return Err(LaunchError::TranscriptUnverified);
+    }
+    let kind = AgentKind::parse(&session.agent_kind).ok_or(LaunchError::UnknownAgent)?;
+    let (variables, _) = merge_environment(session, variables)?;
+    let target = recovery_target(session, kind, &variables, None, |kind, id, directory| {
+        transcripts.find(kind, id, directory)
+    })?;
+    Ok(match target {
+        Ok(_) => RecoveryMode::Resume,
+        Err(reason) => RecoveryMode::New(reason),
+    })
 }
 
 fn recovery_target<'a>(

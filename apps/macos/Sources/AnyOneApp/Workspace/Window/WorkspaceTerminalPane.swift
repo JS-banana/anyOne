@@ -194,10 +194,9 @@ final class WorkspaceTerminalPane: ThemePane {
       case .confirm(let running): close.toolTip = "仍有 \(running) 个子调用在运行，关闭前需要确认"
       }
     }
-    recover.isHidden = notice?.canRecover != true
+    recover.isHidden = notice?.recovery == nil
     dismiss.isHidden = notice?.replayCoreID == nil
-    recover.title =
-      notice?.choosePreset == true ? "选择预设…" : notice?.recoveryConfirmation == true ? "仍然恢复" : "恢复"
+    recover.title = notice?.recovery?.rawValue ?? ""
     banner.isHidden = notice == nil
   }
 }

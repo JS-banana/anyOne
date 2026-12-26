@@ -60,7 +60,7 @@ pub(super) enum Action {
     ReorderProjects(Vec<i64>),
     RefreshGit(Vec<i64>),
     ListChanges(i64, bool),
-    ListHistory(Option<i64>, String),
+    Inspect(history::Query),
     ReopenSession(Option<Uuid>),
     AddProfile(String),
     UpdateProfile(i64, profile::Field, String),
@@ -148,7 +148,14 @@ impl Workspace {
         preferred_project: Option<i64>,
         filter: String,
     ) -> Result<CommandId, Error> {
-        self.submit(Action::ListHistory(preferred_project, filter))
+        self.submit(Action::Inspect(history::Query::History(
+            preferred_project,
+            filter,
+        )))
+    }
+
+    pub fn inspect_recovery(&self, uuid: Uuid, started_us: i64) -> Result<CommandId, Error> {
+        self.submit(Action::Inspect(history::Query::Ended(uuid, started_us)))
     }
 
     pub fn reopen_session(&self, uuid: Option<Uuid>) -> Result<CommandId, Error> {
@@ -420,14 +427,8 @@ impl State {
                 self.list_changes(request, project, cached_only);
                 return;
             }
-            Action::ListHistory(project, filter) => {
-                match self.list_history(project, &filter) {
-                    Ok(sessions) => (self.events)(Event::History {
-                        request,
-                        sessions: &sessions,
-                    }),
-                    Err(error) => self.complete(request, Err(error)),
-                }
+            Action::Inspect(query) => {
+                self.inspect(request, query);
                 return;
             }
             action => self.apply(action),
@@ -551,7 +552,7 @@ impl State {
             Action::AddProject(_)
             | Action::RefreshGit(_)
             | Action::ListChanges(..)
-            | Action::ListHistory(..)
+            | Action::Inspect(..)
             | Action::CreateSession(..)
             | Action::ResolveLaunch(..)
             | Action::RestartDaemon { .. }

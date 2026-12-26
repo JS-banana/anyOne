@@ -34,7 +34,7 @@ pub use crate::{
 pub use anyoned::protocol::{Size, Uuid};
 use commands::Action;
 pub use companion::{CompanionEvent, CompanionSettings, CompanionSnapshot};
-pub use history::ArchivedSession;
+pub use history::{ArchivedSession, RecoveryPlan};
 pub(crate) use instance::has_open_app_lock;
 use model::State;
 pub use snapshot::{
@@ -168,6 +168,7 @@ pub enum Outcome {
     Project(i64),
     Profile(i64),
     Session(Uuid),
+    Recovery(RecoveryPlan),
     LaunchReview {
         agent: crate::agents::AgentKind,
         risks: u32,
@@ -186,6 +187,7 @@ enum Message {
     Launch(CommandId, Uuid),
     SpawnResult(CommandId, Result<io::Spawned, io::SpawnError>),
     Hydrated(Option<Box<env::Hydrated>>, u64),
+    Inspected(CommandId, history::Report),
     ProjectResolved(Result<git::ProjectIdentity, Error>),
     ChangesCollected(i64, std::io::Result<Option<git::GitSummary>>),
     Sessions(Result<Vec<anyoned::protocol::Session>, RuntimeError>),

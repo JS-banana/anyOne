@@ -356,11 +356,35 @@ enum AnyoneWorkspaceOutcome
   AnyoneWorkspaceChanges = 4,
   AnyoneWorkspaceHistory = 5,
   AnyoneWorkspaceLaunchReview = 6,
+  AnyoneWorkspaceRecoveryPlan = 7,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneWorkspaceOutcome AnyoneWorkspaceOutcome;
 #else
 typedef uint32_t AnyoneWorkspaceOutcome;
+#endif // __STDC_VERSION__ >= 202311L
+
+/**
+ * A read-only assessment. Dispatch always rechecks the actual binding.
+ */
+enum AnyoneRecoveryPlan
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneRecoveryUnverified = 0,
+  AnyoneRecoveryResume = 1,
+  AnyoneRecoveryFresh = 2,
+  AnyoneRecoveryShell = 3,
+  AnyoneRecoveryChoosePreset = 4,
+  AnyoneRecoveryMissingDirectory = 5,
+  AnyoneRecoveryDataDirectoryChanged = 6,
+  AnyoneRecoveryPermissionDenied = 7,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneRecoveryPlan AnyoneRecoveryPlan;
+#else
+typedef uint32_t AnyoneRecoveryPlan;
 #endif // __STDC_VERSION__ >= 202311L
 
 enum AnyoneSubcallLogStopReason
@@ -921,8 +945,8 @@ typedef struct {
   AnyoneText effort;
   int64_t created_at;
   int64_t archived_at;
-  bool starts_new_conversation;
-  bool adopted;
+  AnyoneText cwd;
+  AnyoneRecoveryPlan recovery;
 } AnyoneArchivedSession;
 
 /**
@@ -981,6 +1005,10 @@ typedef struct {
    */
   uint32_t launch_risks;
   AnyoneText launch_agent;
+  /**
+   * RecoveryPlan result only.
+   */
+  AnyoneRecoveryPlan recovery;
   /**
    * Project or profile ID, according to outcome. Changes use the project ID.
    */
@@ -1413,6 +1441,16 @@ AnyoneStatus anyone_workspace_list_history(const AnyoneWorkspace *ws,
                                            int64_t preferred_project,
                                            AnyoneText filter,
                                            uint64_t *request);
+
+/**
+ * Check the selected finished run without launching or releasing it.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_inspect_recovery(const AnyoneWorkspace *ws,
+                                               AnyoneFinishedRun run,
+                                               uint64_t *request);
 
 /**
  * Queues reopening a session without launching it. If uuid is NULL, choose

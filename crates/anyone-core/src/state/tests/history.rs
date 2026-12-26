@@ -126,19 +126,27 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
         rows.iter()
             .all(|row| row.project_id == project && row.project_name == "恢复项目")
     );
-    assert!(
+    assert_eq!(
+        rows.iter().find(|r| r.uuid == without_id).unwrap().recovery,
+        RecoveryPlan::Fresh
+    );
+    assert_eq!(
         rows.iter()
-            .find(|row| row.uuid == without_id)
+            .find(|r| r.uuid == missing_cwd)
             .unwrap()
-            .starts_new_conversation
+            .recovery,
+        RecoveryPlan::DirectoryUnavailable
     );
     for (uuid, _, unavailable) in launches {
-        assert!(
-            !rows
-                .iter()
-                .find(|row| row.uuid == uuid)
-                .unwrap()
-                .starts_new_conversation
+        let item = rows.iter().find(|r| r.uuid == uuid).unwrap();
+        assert_eq!(item.cwd, f.project.to_str().unwrap());
+        assert_eq!(
+            item.recovery,
+            if unavailable {
+                RecoveryPlan::Unverified
+            } else {
+                RecoveryPlan::Resume
+            }
         );
         for _ in 0..2 {
             let request = client.workspace.reopen_session(Some(uuid)).unwrap();
@@ -527,6 +535,15 @@ fn continue_exited_waits_for_release_and_only_focus_resumes_the_same_conversatio
     assert!(!ended.remaining_processes);
     let run = ended.finished_run.unwrap();
     assert!(run > 0 && run / 1000 <= ended.last_active_at);
+    let check = client.workspace.inspect_recovery(id, run).unwrap();
+    assert_eq!(
+        client.result(check).unwrap(),
+        Outcome::Recovery(RecoveryPlan::Resume)
+    );
+    assert!(remote_list(&f.home).iter().any(|s| s.uuid == id));
+    let stale = client.workspace.inspect_recovery(id, run + 1).unwrap();
+    assert!(matches!(client.result(stale), Err(Error::Invalid)));
+    assert!(!f.home.join("resumed").exists());
     let request = client
         .workspace
         .finish_exited(vec![(id, run)], true)
