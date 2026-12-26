@@ -306,6 +306,7 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
             extra_env: AnyoneText::borrowed(&p.extra_env),
             option_as_alt: p.option_as_alt.as_str().into(),
             is_default: p.is_default,
+            launch_risks: p.launch_risks,
             sort_order: p.sort_order,
         })
         .collect::<Vec<_>>();
@@ -445,6 +446,8 @@ impl ForeignCallback {
             status: AnyoneStatus::AnyoneOk,
             request: 0,
             outcome: AnyoneWorkspaceDone,
+            launch_risks: 0,
+            launch_agent: optional(None),
             row_id: 0,
             has_uuid: false,
             uuid: AnyoneUuid::default(),
@@ -501,6 +504,19 @@ impl ForeignCallback {
                         event.outcome = AnyoneWorkspaceSessionId;
                         event.has_uuid = true;
                         event.uuid = uuid.into();
+                    }
+                    Ok(state::Outcome::LaunchReview {
+                        agent,
+                        risks,
+                        recovery,
+                    }) => {
+                        event.outcome = AnyoneWorkspaceLaunchReview;
+                        event.launch_agent = AnyoneText::borrowed(agent.as_str());
+                        event.launch_risks = risks;
+                        if let Some(uuid) = recovery {
+                            event.has_uuid = true;
+                            event.uuid = uuid.into();
+                        }
                     }
                     Err(state::Error::InvalidProfile(error)) => {
                         event.status = AnyoneStatus::AnyoneInvalidArgument;

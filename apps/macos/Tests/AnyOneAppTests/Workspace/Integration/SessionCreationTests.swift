@@ -140,6 +140,57 @@ extension WorkspaceIntegrationTests {
     }
   }
 
+  @Test @MainActor func riskyLaunchIsCancelledByDefaultAndStartsOnceOnlyAfterApproval()
+    async throws
+  {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    let fixture = #"""
+      #!/bin/sh
+      printf '%s\n' "$@" > "$PWD/arguments"
+      IFS= read -r ignored
+      """#
+    try await withWorkspaceWindow(claude: fixture, nativeWindow: native) {
+      main, workspace, project, _, cwd in
+      native.instance = .isolated(71)
+      let profile = try #require(workspace.snapshot?.profiles.first { $0.agentKind == "claude" })
+      let flag = "--dangerously-skip-permissions"
+      _ = try await submit(.updateProfile(profile.id, .extraArgs, flag), to: workspace)
+      let picker = try #require(main.profilePicker(for: project.id, cwd: cwd.path))
+      picker.select(profile.id)
+      let risks = try #require(picker.selected?.launchRisks)
+      #expect(risks == UInt32(ANYONE_LAUNCH_BYPASS))
+      let alert = MainWindow.launchAlert(
+        .init(agent: "claude", risks: risks, recovery: nil), instance: native.instance)
+      #expect(alert.buttons.first?.title == "取消" && alert.buttons.first?.keyEquivalent == "\r")
+      #expect(alert.buttons.last?.hasDestructiveAction == true)
+      #expect(alert.informativeText.contains("跳过工具权限确认"))
+      #expect(!alert.informativeText.contains(flag))
+      let args = cwd.appendingPathComponent("arguments")
+      main.createSession(project: project.id, cwd: cwd.path, profile: profile.id)
+      try await poll { native.attachedSheet != nil }
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
+      native.endSheet(try #require(native.attachedSheet), returnCode: .alertFirstButtonReturn)
+      try await poll { native.attachedSheet == nil }
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(workspace.snapshot?.sessions.isEmpty == true && main.selection == nil)
+      #expect(!FileManager.default.fileExists(atPath: args.path))
+      picker.start()
+      picker.start()
+      try await poll { native.attachedSheet != nil }
+      native.endSheet(try #require(native.attachedSheet), returnCode: .alertSecondButtonReturn)
+      try await poll {
+        main.selectedSession?.coreID != nil && FileManager.default.fileExists(atPath: args.path)
+      }
+      #expect(main.selectedSession?.cwd == cwd.path)
+      #expect(workspace.snapshot?.sessions.count == 1)
+      let arguments = try String(contentsOf: args, encoding: .utf8).split(separator: "\n")
+      #expect(arguments.filter { $0 == flag }.count == 1)
+    }
+  }
+
   @Test @MainActor func subcallPresetOpensFreshSessionInItsDirectoryOnlyAfterChoice() async throws {
     try await withWorkspaceWindow { window, workspace, project, preset, cwd in
       let outcome = try await submit(

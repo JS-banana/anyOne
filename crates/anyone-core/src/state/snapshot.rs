@@ -68,6 +68,7 @@ pub enum ProjectGitSnapshot {
 pub struct ProfileSnapshot {
     pub id: i64,
     pub revision: u64,
+    pub launch_risks: u32,
     pub agent_kind: String,
     pub name: String,
     pub model: Option<String>,
@@ -167,6 +168,9 @@ impl State {
             .map(|p| ProfileSnapshot {
                 id: p.id,
                 revision: self.profiles_revision,
+                launch_risks: crate::agents::AgentKind::parse(&p.fields.agent_kind)
+                    .and_then(|kind| crate::agents::launch_risks(kind, &p.fields.launch).ok())
+                    .unwrap_or_default(),
                 agent_kind: p.fields.agent_kind.clone(),
                 name: p.fields.name.clone(),
                 model: p.fields.launch.model.clone(),

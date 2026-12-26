@@ -168,6 +168,11 @@ pub enum Outcome {
     Project(i64),
     Profile(i64),
     Session(Uuid),
+    LaunchReview {
+        agent: crate::agents::AgentKind,
+        risks: u32,
+        recovery: Option<Uuid>,
+    },
 }
 
 type Events = dyn for<'a> Fn(Event<'a>) + Send + Sync;

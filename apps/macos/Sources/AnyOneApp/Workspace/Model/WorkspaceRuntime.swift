@@ -43,8 +43,29 @@ enum WorkspaceOutcome: Equatable, Sendable {
   case project(Int64)
   case profile(Int64)
   case session(UUID)
+  case launchReview(LaunchReview)
   case changes(Int64, WorkspaceGitChanges?)
   case history([WorkspaceHistoryRow])
+}
+
+struct LaunchReview: Equatable, Sendable {
+  let agent: String
+  let risks: UInt32
+  let recovery: UUID?
+
+  static func effects(_ risks: UInt32) -> String {
+    [
+      (ANYONE_LAUNCH_BYPASS, "跳过工具权限确认"),
+      (ANYONE_LAUNCH_NO_SANDBOX, "关闭命令沙箱"),
+      (ANYONE_LAUNCH_NO_PROMPT, "不再询问是否执行命令"),
+      (ANYONE_LAUNCH_AUTO_REVIEW, "使用自动审批模式"),
+      (ANYONE_LAUNCH_TRUST_HOOKS, "跳过钩子信任检查"),
+      (ANYONE_LAUNCH_TRUST_PROJECT, "信任项目本地文件"),
+      (ANYONE_LAUNCH_ACCEPT_EDITS, "自动接受文件编辑"),
+      (ANYONE_LAUNCH_ALLOW_TOOLS, "预先允许指定工具操作"),
+    ].compactMap { flag, text in risks & UInt32(flag) != 0 ? text : nil }
+      .joined(separator: "，")
+  }
 }
 
 enum WorkspaceDiagnostic: Sendable {
@@ -125,6 +146,12 @@ final class WorkspaceCallbacks: Sendable {
         case UInt32(AnyoneWorkspaceProfile.rawValue): result = .success(.profile(borrowed.row_id))
         case UInt32(AnyoneWorkspaceSessionId.rawValue):
           result = .success(.session(UUID(uuid: borrowed.uuid.bytes)))
+        case AnyoneWorkspaceLaunchReview.rawValue:
+          result = .success(
+            .launchReview(
+              LaunchReview(
+                agent: copy(borrowed.launch_agent) ?? "", risks: borrowed.launch_risks,
+                recovery: borrowed.has_uuid ? UUID(uuid: borrowed.uuid.bytes) : nil)))
         case UInt32(AnyoneWorkspaceChanges.rawValue):
           result = .success(
             .changes(borrowed.row_id, borrowed.changes.map { WorkspaceGitChanges($0.pointee) }))
@@ -279,6 +306,8 @@ final class WorkspaceHandle: @unchecked Sendable {
           anyone_workspace_focus_existing_at(raw, uuid(id), eventTime, &request)
         }
       case .confirmRecovery(let id): anyone_workspace_confirm_recovery(raw, uuid(id), &request)
+      case .resolveLaunch(let proposal, let accept):
+        anyone_workspace_resolve_launch(raw, proposal, accept, &request)
       case .restartDaemon(let generation, let aliveSessions):
         anyone_workspace_restart_daemon(raw, generation, aliveSessions, &request)
       case .setVisible(let id, let visible):
@@ -342,6 +371,7 @@ final class WorkspaceRuntime {
     case createTerminal(projectID: Int64, cwd: String?, rebuildIfMissing: Bool = false)
     case focus(UUID, recoverIfDormant: Bool)
     case confirmRecovery(UUID)
+    case resolveLaunch(UInt64, Bool)
     case restartDaemon(generation: UInt64, aliveSessions: Int)
     case setVisible(UUID, Bool)
     case setAutoArchive(Bool)
@@ -371,6 +401,7 @@ final class WorkspaceRuntime {
   var terminalEvent: ((WorkspaceIO.Event) -> Void)?
   private(set) var daemonIncompatible = false
   var onDaemonCompatibilityChanged: (() -> Void)?
+  var onLaunchReview: ((LaunchReview, @escaping @MainActor (Bool) -> Void) -> Void)?
   var onDiagnostic: ((WorkspaceDiagnostic) -> Void)?
   var onNotification: ((WorkspaceNotification) -> Void)?
   var onSubcallLog: ((WorkspaceSubcallLog) -> Void)?
@@ -475,6 +506,7 @@ final class WorkspaceRuntime {
     self.handle = nil
     terminalEvent = nil
     onDaemonCompatibilityChanged = nil
+    onLaunchReview = nil
     observers.removeAll()
     onDiagnostic = nil
     onNotification = nil
@@ -530,7 +562,19 @@ final class WorkspaceRuntime {
     case .systemMetrics(let metrics):
       snapshot?.system = metrics
       onSystemMetrics?(metrics)
-    case .result(let id, let outcome): pending.removeValue(forKey: id)?(outcome)
+    case .result(let id, let outcome):
+      let completion = pending.removeValue(forKey: id)
+      if case .success(.launchReview(let review)) = outcome, let onLaunchReview {
+        onLaunchReview(review) { [weak self] approved in
+          guard let self else {
+            completion?(.failure(.stopped))
+            return
+          }
+          self.submit(.resolveLaunch(id, approved), completion: completion)
+        }
+      } else {
+        completion?(outcome)
+      }
     case .diagnostic(let diagnostic): onDiagnostic?(diagnostic)
     case .notification(let notification): onNotification?(notification)
     case .subcallLog(let log): onSubcallLog?(log)

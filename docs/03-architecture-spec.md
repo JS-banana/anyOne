@@ -117,11 +117,12 @@ anyoned ── 薄 PTY 宿主（Rust）
 
 ### 4.2 启动预设
 
-预设记录 Agent 类型、模型、思考档位、额外参数、额外环境变量与 Option 键，存在 anyOne 自己的库里，**不改 CLI 配置**。首次运行预置一次默认值（claude 无参数；codex `-m gpt-6.2-sol -c model_reasoning_effort="high" --no-daemon`；agy `--model gemini-4-neon-high --dangerously-skip-permissions`；pi `--model openai-codex/gpt-6.2-sol --thinking high`），用户删改后不再灌入。
+预设记录 Agent 类型、模型、思考档位、额外参数、额外环境变量与 Option 键，存在 anyOne 自己的库里，**不改 CLI 配置**。首次运行预置一次默认值（claude 无参数；codex `-m gpt-6.2-sol -c model_reasoning_effort="high" --no-daemon`；agy `--model gemini-4-neon-high`；pi `--model openai-codex/gpt-6.2-sol --thinking high`），用户删改后不再灌入。
 
 - 解析、校验、规范化与“将运行”预览都在核心 `profile`；预览与真实拉起共用 `agents::launch_args`。额外参数按 POSIX 引号规则分词（不做变量展开）。
 - **拒绝**：破坏会话身份的参数（恢复、续接、分叉、会话 ID、codex 子命令）；把会话或转录放到核心找不到的位置的（远程会话、pi 的 `--agent-dir`/`--session-dir`）；直接传密钥的（pi 的 `--api-key`）。环境变量拒绝 `ANYONE_*`、`TERM`、`COLORTERM`、`TERM_PROGRAM`、`PI_CODING_AGENT_SESSION_DIR`；数据目录覆盖（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`PI_CODING_AGENT_DIR`）保留，核心按子进程实际环境解析数据目录。**CLI 升级后随 §9 一起复核这些清单。**
 - 每个类型有预设时恰好一个默认。新建会话时把模型、档位与参数快照写进会话，改删预设不影响已有会话的显示和恢复。
+- 初装 agy 保留 CLI 原有确认。旧预设和会话不回写。快速新建、临时预设和冷恢复都由核心核对本次参数中的跳过确认、沙箱、自动审批、编辑及工具授权、钩子或本地文件信任选项。确认事件只给出工具、影响标记及恢复目标，不转发参数或环境正文。用户可取消，确认只对该次请求生效，派发前再核对预设版本或原会话身份。接回已运行进程不重问。这一步只决定是否按给定参数启动，CLI 内的审批仍由用户处理。不能据此推断外部配置文件、远端策略或实际登录身份。
 
 ### 4.3 拉起进程
 
@@ -238,7 +239,7 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 
 ## 9. 各 CLI 接入事实（CLI 升级后先复核本节与 §4.2 的参数清单）
 
-最近一次整体复核：claude 2.1.346、codex 0.177.4、agy 1.5.31、pi 1.10.0（2026-12-15）。复核时用隔离 HOME，前后比对 CLI 配置哈希。
+最近一次整体复核：claude 2.1.346、codex 0.177.4、agy 1.5.31、pi 1.10.0（2026-12-15）。复核时用隔离 HOME，前后比对 CLI 配置哈希。2026-12-26 用相同隔离方式核对 claude 2.1.358、codex 0.180.0、agy 1.6.4、pi 1.11.0 的 `--version` 和 `--help`，确认权限选项、默认参数和恢复入口。下表的运行期协议与转录仍以整体复核为准。
 
 | 项 | claude | codex | agy | pi |
 | :-- | :-- | :-- | :-- | :-- |

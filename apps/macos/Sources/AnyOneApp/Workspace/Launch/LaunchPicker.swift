@@ -291,9 +291,16 @@ struct LaunchPicker: View {
           .font(.system(size: 12, weight: .medium))
           .help(path ?? "确认目录后再添加项目并启动")
           .accessibilityLabel(path ?? "下一步选择工作目录")
-        Text(state.fromSubcall ? "仅沿用目录，不带入任务" : "仅本次生效，不改预设")
-          .font(.system(size: 11))
-          .foregroundStyle(Theme.neutral.color)
+        if let risks = state.selected?.launchRisks, risks != 0 {
+          let detail = LaunchReview.effects(risks)
+          Label(detail, systemImage: "exclamationmark.triangle.fill")
+            .font(.system(size: 11)).foregroundStyle(Theme.amber.color)
+            .lineLimit(1).help(detail)
+        } else {
+          Text(state.fromSubcall ? "仅沿用目录，不带入任务" : "仅本次生效，不改预设")
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.neutral.color)
+        }
       }
       Spacer(minLength: 4)
       Button(action: state.start) {

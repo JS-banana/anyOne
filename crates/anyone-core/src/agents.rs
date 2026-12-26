@@ -529,6 +529,112 @@ pub(crate) fn launch_args(
     Ok((options, extra))
 }
 
+/// Use the same effective arguments as the launcher, including one-time
+/// overrides and saved sessions whose original preset may no longer exist.
+pub(crate) fn launch_risks(
+    kind: AgentKind,
+    launch: &crate::store::LaunchOptions,
+) -> Result<u32, LaunchError> {
+    use crate::ffi::{
+        ANYONE_LAUNCH_ACCEPT_EDITS as EDITS, ANYONE_LAUNCH_ALLOW_TOOLS as TOOLS,
+        ANYONE_LAUNCH_AUTO_REVIEW as AUTO, ANYONE_LAUNCH_BYPASS as BYPASS,
+        ANYONE_LAUNCH_NO_PROMPT as NO_PROMPT, ANYONE_LAUNCH_NO_SANDBOX as NO_SANDBOX,
+        ANYONE_LAUNCH_TRUST_HOOKS as HOOKS, ANYONE_LAUNCH_TRUST_PROJECT as PROJECT,
+    };
+    if kind == AgentKind::Shell {
+        return Ok(0);
+    }
+    // Generated model and effort options never set permissions. Their values
+    // (including a model named like a flag) are not independently parsed.
+    let args: Vec<String> =
+        serde_json::from_str(&launch.extra_args_json).map_err(|_| LaunchError::InvalidSnapshot)?;
+    let claude_mode = |mode: &str| match mode {
+        "bypassPermissions" => BYPASS,
+        "auto" => AUTO,
+        "dontAsk" => NO_PROMPT,
+        "acceptEdits" => EDITS,
+        _ => 0,
+    };
+    let mut risks = 0;
+    let mut args = args.iter().map(String::as_str).take_while(|s| *s != "--");
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        let mut value = || inline.or_else(|| args.next()).unwrap_or("");
+        match kind {
+            AgentKind::Agy if flag.starts_with('-') => match flag.trim_start_matches('-') {
+                "dangerously-skip-permissions" => {
+                    if matches!(inline, Some("false" | "False" | "FALSE" | "f" | "F" | "0")) {
+                        risks &= !BYPASS;
+                    } else {
+                        risks |= BYPASS;
+                    }
+                }
+                "mode" => match value() {
+                    "auto" => risks |= AUTO,
+                    "accept-edits" => risks |= EDITS,
+                    _ => (),
+                },
+                _ => (),
+            },
+            AgentKind::Claude => match flag {
+                "--dangerously-skip-permissions" => risks |= BYPASS,
+                "--permission-mode" => risks |= claude_mode(value()),
+                "--allowed-tools" | "--allowedTools" => risks |= TOOLS,
+                "--settings" => {
+                    if let Ok(settings) = serde_json::from_str::<serde_json::Value>(value()) {
+                        let permissions = &settings["permissions"];
+                        if let Some(mode) = permissions["defaultMode"].as_str() {
+                            risks |= claude_mode(mode);
+                        }
+                        if permissions["allow"]
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty())
+                        {
+                            risks |= TOOLS;
+                        }
+                    }
+                }
+                _ => (),
+            },
+            AgentKind::Codex => match flag {
+                "--dangerously-bypass-approvals-and-sandbox" | "--yolo" => {
+                    risks |= BYPASS | NO_SANDBOX
+                }
+                "--dangerously-bypass-hook-trust" => risks |= HOOKS,
+                "--approve-for-me" => risks |= AUTO,
+                "--ask-for-approval" | "-a" if value() == "never" => risks |= NO_PROMPT,
+                "--sandbox" | "-s" if value() == "danger-full-access" => risks |= NO_SANDBOX,
+                "-anever" => risks |= NO_PROMPT,
+                "-sdanger-full-access" => risks |= NO_SANDBOX,
+                _ if flag == "--config" || arg.starts_with("-c") => {
+                    let setting = if flag == "--config" || flag == "-c" {
+                        value()
+                    } else {
+                        &arg[2..]
+                    };
+                    if let Some((key, val)) = setting.split_once('=') {
+                        match (key.trim(), val.trim().trim_matches(['"', '\''])) {
+                            ("approval_policy", "never") => risks |= NO_PROMPT,
+                            ("sandbox_mode", "danger-full-access") => risks |= NO_SANDBOX,
+                            _ => (),
+                        }
+                    }
+                }
+                _ => (),
+            },
+            AgentKind::Pi => match flag {
+                "--approve" | "-a" => risks |= PROJECT,
+                "--no-approve" | "-na" => risks &= !PROJECT,
+                _ => (),
+            },
+            AgentKind::Shell | AgentKind::Agy => (),
+        }
+    }
+    Ok(risks)
+}
+
 pub(crate) fn reserved_environment_key(key: &str) -> bool {
     key.starts_with("ANYONE_") || matches!(key, "TERM" | "COLORTERM" | "TERM_PROGRAM")
 }

@@ -313,6 +313,10 @@ struct UISnapshot: Sendable {
         for: active, instance: isolated, running: running,
         context: testWindow.closeContext(for: active.id)))
     let directoryPrompt = try sheetPNG(prompt.alert)
+    let launchRisk = try sheetPNG(
+      MainWindow.launchAlert(
+        .init(agent: "agy", risks: UInt32(ANYONE_LAUNCH_BYPASS), recovery: UUID()),
+        instance: isolated))
     let pastePrompt = try sheetPNG(
       TerminalPaste.warningAlert(
         detail: TerminalPaste.text("one\r\ntwo\n").warningDetail, instance: isolated))
@@ -326,6 +330,7 @@ struct UISnapshot: Sendable {
         try confirmation.write(to: output(withSuffix: "isolated-confirmation"), options: .atomic)
         try closing.write(to: output(withSuffix: "isolated-close"), options: .atomic)
         try directoryPrompt.write(to: output(withSuffix: "isolated-directory"), options: .atomic)
+        try launchRisk.write(to: output(withSuffix: "isolated-launch-risk"), options: .atomic)
         try pastePrompt.write(to: output(withSuffix: "paste-warning"), options: .atomic)
         try emptyPNG.write(to: output(withSuffix: "empty"), options: .atomic)
         try compactPNG.write(to: output(withSuffix: "empty-compact"), options: .atomic)
@@ -588,8 +593,13 @@ struct UISnapshot: Sendable {
     kind: String, tools: WelcomeState,
     directory: String? = "/projects/one-rust"
   ) throws -> Data {
+    var profiles = Self.presets()
+    if kind == "agy", let index = profiles.firstIndex(where: { $0.agentKind == kind }) {
+      profiles[index].extraArgs = "--dangerously-skip-permissions"
+      profiles[index].launchRisks = UInt32(ANYONE_LAUNCH_BYPASS)
+    }
     let state = LaunchPickerState(
-      profiles: Self.presets(), preferred: kind, fallback: nil,
+      profiles: profiles, preferred: kind, fallback: nil,
       directory: directory, fromSubcall: kind == "agy", tools: tools)
     let view = NSHostingView(rootView: LaunchPicker(state: state))
     let window = NSWindow(

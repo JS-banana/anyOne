@@ -39,6 +39,53 @@ fn dormant_record(
 }
 
 #[test]
+fn cold_recovery_checks_the_saved_arguments_and_expires_a_superseded_review() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let mut db = store::Store::open_at(&f.home).unwrap().0;
+    let mut agy = db
+        .load()
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.id == 3)
+        .unwrap();
+    agy.fields.launch.extra_args_json = r#"["--dangerously-skip-permissions"]"#.into();
+    db.update_profile(3, &agy.fields).unwrap();
+    let original = dormant_record(&f, &f.project, 3, None, None);
+    db.archive_session(model::uuid_text(&original), 10).unwrap();
+    agy.fields.launch.extra_args_json = "[]".into();
+    db.update_profile(3, &agy.fields).unwrap();
+    drop(db);
+    let other = dormant_record(&f, &f.project, 3, None, None);
+    f.warm();
+    let mut client = f.open();
+    let open = client.workspace.reopen_session(Some(original)).unwrap();
+    assert_eq!(client.result(open).unwrap(), Outcome::Session(original));
+    let request = client.workspace.focus(original).unwrap();
+    let warning = Outcome::LaunchReview {
+        agent: crate::agents::AgentKind::Agy,
+        risks: crate::ffi::ANYONE_LAUNCH_BYPASS,
+        recovery: Some(original),
+    };
+    assert_eq!(client.result(request).unwrap(), warning);
+    assert_eq!(row(&f.home, original).state, "Dormant");
+    let select = client
+        .workspace
+        .focus_existing_at(other, Instant::now())
+        .unwrap();
+    client.result(select).unwrap();
+    let stale = client.workspace.resolve_launch(request, true).unwrap();
+    assert!(matches!(client.result(stale), Err(Error::Invalid)));
+    assert!(remote_list(&f.home).is_empty());
+    let request = client.workspace.focus(original).unwrap();
+    assert_eq!(client.result(request).unwrap(), warning);
+    let yes = client.workspace.resolve_launch(request, true).unwrap();
+    assert_eq!(client.result(yes).unwrap(), Outcome::Done);
+    assert_eq!(remote_list(&f.home)[0].uuid, original);
+}
+
+#[test]
 fn activity_focus_after_reconciliation_does_not_start_a_dormant_session() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());

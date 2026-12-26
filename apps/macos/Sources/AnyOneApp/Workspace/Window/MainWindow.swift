@@ -769,6 +769,21 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     terminal.onWorkspaceStatusChanged = { [weak self] in self?.updateSessionBanner() }
     workspace.onDaemonCompatibilityChanged = { [weak self] in self?.updateSessionBanner() }
+    workspace.onLaunchReview = { [weak self] review, reply in
+      guard let self, self.window.isVisible, self.canOpenDirectoryPanel,
+        review.recovery == nil || review.recovery == self.selection
+      else {
+        reply(false)
+        return
+      }
+      let revision = self.selectionRevision
+      let alert = Self.launchAlert(review, instance: self.window.instance)
+      alert.beginSheetModal(for: self.window) { [weak self] response in
+        reply(
+          response == .alertSecondButtonReturn && self?.selectionRevision == revision
+            && self?.window.isVisible == true)
+      }
+    }
     workspace.onSubcallLog = { [weak self] log in self?.subcallDrawer?.receive(log) }
     workspace.onSubcallTimeline = { [weak self] view in self?.subcallDrawer?.receive(view) }
     workspace.onSystemMetrics = { [weak self] metrics in self?.updateSystemMetrics(metrics) }

@@ -35,11 +35,12 @@ pub(super) struct Recovery {
     deadline: Instant,
     due: Option<Instant>,
     confirmed: bool,
+    approved: bool,
 }
 
 enum RecoveryStep {
     Wait(Option<Instant>),
-    Dispatched,
+    Handled,
     Finished,
 }
 
@@ -64,6 +65,12 @@ impl State {
         recover: bool,
     ) -> Result<(), Error> {
         let index = self.index(uuid)?;
+        if matches!(
+            self.launch_review,
+            Some((_, commands::ReviewedLaunch::Recover { .. }))
+        ) {
+            self.launch_review = None;
+        }
         if let Some(job) = &mut self.recovery {
             if job.uuid == uuid {
                 let previous = std::mem::replace(&mut job.request, request);
@@ -84,7 +91,7 @@ impl State {
         if !dormant {
             self.attach_focus(index, request)?;
         } else if recover {
-            self.queue_recovery(request, uuid, false);
+            self.queue_recovery(request, uuid, false, false);
         } else {
             // The daemon can disappear after the UI took its snapshot.
             // Keep focus and the recovery prompt, but never start a process here.
@@ -100,13 +107,19 @@ impl State {
                 .is_ok_and(|index| self.sessions[index].needs_recovery_confirmation())
         {
             self.cancel_recovery();
-            self.queue_recovery(request, uuid, true);
+            self.queue_recovery(request, uuid, true, false);
         } else {
             self.complete(request, Err(Error::Invalid));
         }
     }
 
-    fn queue_recovery(&mut self, request: CommandId, uuid: Uuid, confirmed: bool) {
+    pub(super) fn queue_recovery(
+        &mut self,
+        request: CommandId,
+        uuid: Uuid,
+        confirmed: bool,
+        approved: bool,
+    ) {
         let now = Instant::now();
         self.recovery = Some(Recovery {
             uuid,
@@ -114,6 +127,7 @@ impl State {
             deadline: now + PROCESS_WAIT,
             due: Some(now),
             confirmed,
+            approved,
         });
     }
 
@@ -166,7 +180,7 @@ impl State {
                 self.recovery = Some(job);
             }
             Ok(RecoveryStep::Finished) => self.complete(job.request, Ok(Outcome::Done)),
-            Ok(RecoveryStep::Dispatched) => (),
+            Ok(RecoveryStep::Handled) => (),
             Err(error) => self.complete(job.request, Err(error)),
         }
     }
@@ -242,6 +256,26 @@ impl State {
         )
         .map_err(Error::Launch)?;
 
+        let risks = agents::launch_risks(kind, &s.row.launch).map_err(Error::Launch)?;
+        if risks != 0 && !job.approved {
+            self.launch_review = Some((
+                job.request,
+                commands::ReviewedLaunch::Recover {
+                    uuid: job.uuid,
+                    dispatched: s.row.dispatched_at,
+                    confirmed: job.confirmed,
+                },
+            ));
+            self.complete(
+                job.request,
+                Ok(Outcome::LaunchReview {
+                    agent: kind,
+                    risks,
+                    recovery: Some(job.uuid),
+                }),
+            );
+            return Ok(RecoveryStep::Handled);
+        }
         let s = &mut self.sessions[index];
         let reset_vendor = spec.mode != RecoveryMode::Resume;
         let time = now()?;
@@ -261,7 +295,7 @@ impl State {
         self.push_snapshot();
         // Spawn automatically attaches the new PTY under the same UUID.
         self.dispatch_spawn(job.request, index, Ok(spec.launch), true)?;
-        Ok(RecoveryStep::Dispatched)
+        Ok(RecoveryStep::Handled)
     }
 
     pub(super) fn recovery_failed(&mut self, index: usize, reason: &str) -> Result<(), Error> {

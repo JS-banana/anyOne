@@ -81,11 +81,12 @@ import Testing
     .init(
       id: 21, agentKind: "codex", name: "profile-0", model: "model-0", effort: "effort-0",
       optionAsAlt: AnyoneAltLeft.rawValue, isDefault: true, extraArgs: "args-0",
-      extraEnv: "env-0", sortOrder: 23, revision: 22),
+      extraEnv: "env-0", sortOrder: 23, revision: 22, launchRisks: 3),
     .init(
       id: .max, agentKind: "claude", name: long("profile"), model: long("model"),
       effort: long("effort"), optionAsAlt: AnyoneAltRight.rawValue, isDefault: false,
-      extraArgs: long("args"), extraEnv: long("env"), sortOrder: .max, revision: .max),
+      extraArgs: long("args"), extraEnv: long("env"), sortOrder: .max, revision: .max,
+      launchRisks: 1),
     .init(
       id: .min, agentKind: "", name: "", model: nil, effort: nil,
       optionAsAlt: AnyoneAltNone.rawValue, isDefault: false, sortOrder: .min, revision: 0),

@@ -11,6 +11,102 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 const UUID: &str = "1dbece80-0000-4000-8000-000000000001";
 const VENDOR: &str = "01a22d07-4f43-7e31-93b6-0c6a15ec1590";
 
+#[test]
+fn launch_risks_distinguish_explicit_permission_modes_from_literal_arguments() {
+    use crate::ffi::*;
+    use AgentKind::*;
+    for (kind, args, expected) in [
+        (
+            Claude,
+            &["--dangerously-skip-permissions"][..],
+            ANYONE_LAUNCH_BYPASS,
+        ),
+        (Claude, &["--allow-dangerously-skip-permissions"], 0),
+        (
+            Claude,
+            &["--permission-mode", "acceptEdits"],
+            ANYONE_LAUNCH_ACCEPT_EDITS,
+        ),
+        (
+            Claude,
+            &["--allowedTools", "Edit"],
+            ANYONE_LAUNCH_ALLOW_TOOLS,
+        ),
+        (
+            Claude,
+            &[
+                "--settings",
+                r#"{"permissions":{"defaultMode":"auto","allow":["Edit"]}}"#,
+            ],
+            ANYONE_LAUNCH_AUTO_REVIEW | ANYONE_LAUNCH_ALLOW_TOOLS,
+        ),
+        (
+            Claude,
+            &["--permission-mode=bypassPermissions"],
+            ANYONE_LAUNCH_BYPASS,
+        ),
+        (
+            Claude,
+            &[
+                "--settings",
+                r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+            ],
+            ANYONE_LAUNCH_BYPASS,
+        ),
+        (
+            Agy,
+            &["-dangerously-skip-permissions=true"],
+            ANYONE_LAUNCH_BYPASS,
+        ),
+        (Agy, &["--dangerously-skip-permissions=false"], 0),
+        (Agy, &["--mode", "auto"], ANYONE_LAUNCH_AUTO_REVIEW),
+        (Agy, &["-mode=accept-edits"], ANYONE_LAUNCH_ACCEPT_EDITS),
+        (Pi, &["--approve"], ANYONE_LAUNCH_TRUST_PROJECT),
+        (Pi, &["--no-approve"], 0),
+        (
+            Codex,
+            &["--dangerously-bypass-approvals-and-sandbox"],
+            ANYONE_LAUNCH_BYPASS | ANYONE_LAUNCH_NO_SANDBOX,
+        ),
+        (
+            Codex,
+            &["--yolo"],
+            ANYONE_LAUNCH_BYPASS | ANYONE_LAUNCH_NO_SANDBOX,
+        ),
+        (
+            Codex,
+            &["-a", "never", "-s", "danger-full-access"],
+            ANYONE_LAUNCH_NO_PROMPT | ANYONE_LAUNCH_NO_SANDBOX,
+        ),
+        (
+            Codex,
+            &["-c", "approval_policy='never'"],
+            ANYONE_LAUNCH_NO_PROMPT,
+        ),
+        (
+            Codex,
+            &["--config=sandbox_mode=\"danger-full-access\""],
+            ANYONE_LAUNCH_NO_SANDBOX,
+        ),
+        (
+            Codex,
+            &["--dangerously-bypass-hook-trust"],
+            ANYONE_LAUNCH_TRUST_HOOKS,
+        ),
+        (Codex, &["--sandbox", "workspace-write", "--", "--yolo"], 0),
+        (Codex, &["--ask-for-approval=on-request"], 0),
+        (Shell, &["--dangerously-skip-permissions"], 0),
+    ] {
+        let mut options = session(kind, Path::new("/tmp")).launch;
+        options.extra_args_json = serde_json::to_string(args).unwrap();
+        assert_eq!(
+            launch_risks(kind, &options).unwrap(),
+            expected,
+            "{kind:?} {args:?}"
+        );
+    }
+}
+
 fn dirs(root: &Path) -> DataDirectories {
     DataDirectories {
         claude: root.join("cl"),

@@ -9,6 +9,26 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+/**
+ * Effects of explicit CLI options. These flags do not describe the user's
+ * global CLI settings or grant permission to launch anything.
+ */
+#define ANYONE_LAUNCH_BYPASS 1
+
+#define ANYONE_LAUNCH_NO_SANDBOX 2
+
+#define ANYONE_LAUNCH_NO_PROMPT 4
+
+#define ANYONE_LAUNCH_AUTO_REVIEW 8
+
+#define ANYONE_LAUNCH_TRUST_HOOKS 16
+
+#define ANYONE_LAUNCH_TRUST_PROJECT 32
+
+#define ANYONE_LAUNCH_ACCEPT_EDITS 64
+
+#define ANYONE_LAUNCH_ALLOW_TOOLS 128
+
 #define ANYONE_MOUSE_PRESS 0
 
 #define ANYONE_MOUSE_RELEASE 1
@@ -335,6 +355,7 @@ enum AnyoneWorkspaceOutcome
   AnyoneWorkspaceSessionId = 3,
   AnyoneWorkspaceChanges = 4,
   AnyoneWorkspaceHistory = 5,
+  AnyoneWorkspaceLaunchReview = 6,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneWorkspaceOutcome AnyoneWorkspaceOutcome;
@@ -582,6 +603,7 @@ typedef struct {
   AnyoneText extra_env;
   AnyoneOptionAsAlt option_as_alt;
   bool is_default;
+  uint32_t launch_risks;
   int64_t sort_order;
 } AnyoneProfileSnapshot;
 
@@ -949,6 +971,11 @@ typedef struct {
    */
   uint64_t request;
   AnyoneWorkspaceOutcome outcome;
+  /**
+   * LaunchReview only. Reply to this request once with resolve_launch.
+   */
+  uint32_t launch_risks;
+  AnyoneText launch_agent;
   /**
    * Project or profile ID, according to outcome. Changes use the project ID.
    */
@@ -1420,6 +1447,17 @@ AnyoneStatus anyone_workspace_create_picked_session(const AnyoneWorkspace *ws,
                                                     AnyoneText model,
                                                     AnyoneText effort,
                                                     uint64_t *request);
+
+/**
+ * Resolve a launch review. No launch is dispatched on cancellation.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_resolve_launch(const AnyoneWorkspace *ws,
+                                             uint64_t proposal,
+                                             bool accept,
+                                             uint64_t *request);
 
 /**
  * Queues a new session with the current default shell profile only.

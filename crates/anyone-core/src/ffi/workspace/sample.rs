@@ -80,6 +80,7 @@ fn profile(row: u8) -> ProfileSnapshot {
     ProfileSnapshot {
         id: [21, i64::MAX, i64::MIN][row as usize],
         revision: [22, u64::MAX, 0][row as usize],
+        launch_risks: [3, 1, 0][row as usize],
         agent_kind: ["codex", "claude", ""][row as usize].into(),
         name: text("profile"),
         model: (row < 2).then(|| text("model")),

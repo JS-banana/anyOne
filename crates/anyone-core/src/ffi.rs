@@ -266,6 +266,17 @@ pub struct AnyoneGitChangeList {
     pub total_count: usize,
 }
 
+/// Effects of explicit CLI options. These flags do not describe the user's
+/// global CLI settings or grant permission to launch anything.
+pub const ANYONE_LAUNCH_BYPASS: u32 = 1;
+pub const ANYONE_LAUNCH_NO_SANDBOX: u32 = 2;
+pub const ANYONE_LAUNCH_NO_PROMPT: u32 = 4;
+pub const ANYONE_LAUNCH_AUTO_REVIEW: u32 = 8;
+pub const ANYONE_LAUNCH_TRUST_HOOKS: u32 = 16;
+pub const ANYONE_LAUNCH_TRUST_PROJECT: u32 = 32;
+pub const ANYONE_LAUNCH_ACCEPT_EDITS: u32 = 64;
+pub const ANYONE_LAUNCH_ALLOW_TOOLS: u32 = 128;
+
 #[repr(C)]
 pub struct AnyoneProfileSnapshot {
     pub id: i64,
@@ -280,6 +291,7 @@ pub struct AnyoneProfileSnapshot {
     pub extra_env: AnyoneText,
     pub option_as_alt: AnyoneOptionAsAlt,
     pub is_default: bool,
+    pub launch_risks: u32,
     pub sort_order: i64,
 }
 
@@ -633,6 +645,7 @@ pub enum AnyoneWorkspaceOutcome {
     AnyoneWorkspaceSessionId = 3,
     AnyoneWorkspaceChanges = 4,
     AnyoneWorkspaceHistory = 5,
+    AnyoneWorkspaceLaunchReview = 6,
 }
 
 /// All pointers are valid only for the callback. Inactive fields are zero/NULL.
@@ -646,6 +659,9 @@ pub struct AnyoneWorkspaceEvent {
     /// Command only. A result can arrive before the enqueuing call returns.
     pub request: u64,
     pub outcome: AnyoneWorkspaceOutcome,
+    /// LaunchReview only. Reply to this request once with resolve_launch.
+    pub launch_risks: u32,
+    pub launch_agent: AnyoneText,
     /// Project or profile ID, according to outcome. Changes use the project ID.
     pub row_id: i64,
     /// Session outcome, notification, or session-specific warning.
@@ -974,6 +990,21 @@ pub unsafe extern "C" fn anyone_workspace_create_picked_session(
             )
         })
     }
+}
+
+/// Resolve a launch review. No launch is dispatched on cancellation.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_resolve_launch(
+    ws: *const AnyoneWorkspace,
+    proposal: u64,
+    accept: bool,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.resolve_launch(proposal, accept)) }
 }
 
 /// Queues a new session with the current default shell profile only.

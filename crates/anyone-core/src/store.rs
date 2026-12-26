@@ -1118,7 +1118,7 @@ fn seed_defaults(conn: &mut Connection) -> Result<(), Error> {
                 is_default, sort_order) VALUES
                 ('claude', 'claude', NULL, NULL, '[]', 1, 0),
                 ('codex', 'codex', 'gpt-6.2-sol', 'high', '[\"--no-daemon\"]', 1, 1),
-                ('agy', 'agy', 'gemini-4-neon-high', NULL, '[\"--dangerously-skip-permissions\"]', 1, 2),
+                ('agy', 'agy', 'gemini-4-neon-high', NULL, '[]', 1, 2),
                 ('pi', 'pi', 'openai-codex/gpt-6.2-sol', 'high', '[]', 1, 3),
                 ('shell', '终端', NULL, NULL, '[]', 1, 4);
              INSERT INTO meta (key, value) VALUES ('defaults_seeded', '1');",

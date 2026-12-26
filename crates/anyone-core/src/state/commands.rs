@@ -22,6 +22,24 @@ pub(super) struct Launch {
     recovering: bool,
 }
 
+// One modal decision per window. A new review supersedes an older one;
+// approvals never carry arbitrary arguments back across the UI boundary.
+pub(super) enum ReviewedLaunch {
+    Create {
+        uuid: Uuid,
+        project: i64,
+        key: String,
+        cwd: PathBuf,
+        choice: SessionProfile,
+        revision: u64,
+    },
+    Recover {
+        uuid: Uuid,
+        dispatched: Option<i64>,
+        confirmed: bool,
+    },
+}
+
 pub(super) enum SessionProfile {
     Id(i64),
     Picked {
@@ -49,6 +67,7 @@ pub(super) enum Action {
     RemoveProfile(i64),
     SetDefaultProfile(i64),
     CreateSession(Option<Uuid>, i64, PathBuf, SessionProfile),
+    ResolveLaunch(CommandId, bool),
     RestartDaemon {
         generation: u64,
         alive_sessions: usize,
@@ -76,6 +95,7 @@ impl Action {
         matches!(
             self,
             Self::CreateSession(..)
+                | Self::ResolveLaunch(..)
                 | Self::Focus(..)
                 | Self::FocusExisting(..)
                 | Self::ConfirmRecovery(..)
@@ -88,6 +108,10 @@ impl Action {
 }
 
 impl Workspace {
+    pub fn resolve_launch(&self, proposal: CommandId, accept: bool) -> Result<CommandId, Error> {
+        self.submit(Action::ResolveLaunch(proposal, accept))
+    }
+
     fn submit(&self, action: Action) -> Result<CommandId, Error> {
         let request = self.next.fetch_add(1, Ordering::Relaxed);
         self.mailbox.send(Message::Command(request, action))?;
@@ -315,18 +339,20 @@ impl State {
                 return;
             }
             Action::CreateSession(uuid, project, cwd, profile) => {
-                let created = uuid
+                if let Err(error) = uuid
                     .map_or_else(io::new_uuid, Ok)
                     .map_err(Error::Runtime)
-                    .and_then(|uuid| self.create(uuid, project, cwd, profile).map(|()| uuid));
-                match created {
-                    Ok(uuid) => {
-                        self.push_snapshot();
-                        let _ = self.mailbox.send(Message::Launch(request, uuid));
-                        return;
-                    }
-                    Err(error) => Err(error),
+                    .and_then(|uuid| self.create(request, uuid, project, cwd, profile, false))
+                {
+                    self.complete(request, Err(error));
                 }
+                return;
+            }
+            Action::ResolveLaunch(proposal, accept) => {
+                if let Err(error) = self.resolve_launch(request, proposal, accept) {
+                    self.complete(request, Err(error));
+                }
+                return;
             }
             Action::Focus(uuid, at) | Action::FocusExisting(uuid, at) => {
                 self.request_focus(request, uuid, at, matches!(action, Action::Focus(..)));
@@ -527,6 +553,7 @@ impl State {
             | Action::ListChanges(..)
             | Action::ListHistory(..)
             | Action::CreateSession(..)
+            | Action::ResolveLaunch(..)
             | Action::RestartDaemon { .. }
             | Action::Focus(..)
             | Action::FocusExisting(..)
@@ -685,12 +712,70 @@ impl State {
         Ok(id)
     }
 
+    fn resolve_launch(
+        &mut self,
+        request: CommandId,
+        proposal: CommandId,
+        accept: bool,
+    ) -> Result<(), Error> {
+        let (_, launch) = self
+            .launch_review
+            .take_if(|(id, _)| *id == proposal)
+            .ok_or(Error::Invalid)?;
+        if !accept {
+            self.complete(request, Ok(Outcome::Done));
+            return Ok(());
+        }
+        match launch {
+            ReviewedLaunch::Create {
+                uuid,
+                project,
+                key,
+                cwd,
+                choice,
+                revision,
+            } => {
+                if revision != self.profiles_revision
+                    || !self
+                        .projects
+                        .iter()
+                        .any(|p| p.id == project && p.fields.key == key)
+                {
+                    return Err(Error::InvalidProfile(profile::FieldError {
+                        field: profile::Field::Name,
+                        reason: "项目或预设已更改，请重新选择。".into(),
+                    }));
+                }
+                self.create(request, uuid, project, cwd, choice, true)
+            }
+            ReviewedLaunch::Recover {
+                uuid,
+                dispatched,
+                confirmed,
+            } => {
+                let session = &self.sessions[self.index(uuid)?];
+                if self.focused != Some(uuid)
+                    || session.lifecycle() != Lifecycle::Dormant
+                    || session.row.dispatched_at != dispatched
+                    || session.displaced
+                    || self.recovery.is_some()
+                {
+                    return Err(Error::Invalid);
+                }
+                self.queue_recovery(request, uuid, confirmed, true);
+                Ok(())
+            }
+        }
+    }
+
     fn create(
         &mut self,
+        request: CommandId,
         uuid: Uuid,
         project_id: i64,
         cwd: PathBuf,
         choice: SessionProfile,
+        approved: bool,
     ) -> Result<(), Error> {
         let project = self
             .projects
@@ -737,20 +822,52 @@ impl State {
             model,
             effort,
             ..
-        } = choice
+        } = &choice
         {
-            if revision != self.profiles_revision {
+            if *revision != self.profiles_revision {
                 return Err(Error::InvalidProfile(profile::FieldError {
                     field: profile::Field::Name,
                     reason: "预设已更改，请重新选择。".into(),
                 }));
             }
             customized =
-                profile::for_session(profile, &model, &effort).map_err(Error::InvalidProfile)?;
+                profile::for_session(profile, model, effort).map_err(Error::InvalidProfile)?;
             &customized
         } else {
             profile
         };
+        let agent = AgentKind::parse(&profile.fields.agent_kind).ok_or(Error::Invalid)?;
+        let risks = agents::launch_risks(agent, &profile.fields.launch).map_err(Error::Launch)?;
+        if risks != 0 && !approved {
+            let key = self
+                .projects
+                .iter()
+                .find(|p| p.id == project_id)
+                .ok_or(Error::NotFound)?
+                .fields
+                .key
+                .clone();
+            self.launch_review = Some((
+                request,
+                ReviewedLaunch::Create {
+                    uuid,
+                    project: project_id,
+                    key,
+                    cwd,
+                    choice,
+                    revision: self.profiles_revision,
+                },
+            ));
+            self.complete(
+                request,
+                Ok(Outcome::LaunchReview {
+                    agent,
+                    risks,
+                    recovery: None,
+                }),
+            );
+            return Ok(());
+        }
         let row = insert_session(
             &mut self.store,
             uuid,
@@ -763,7 +880,8 @@ impl State {
         let mut session = Session::new(uuid, row);
         session.queued_launch = true;
         self.insert_ordered_session(session);
-        Ok(())
+        self.push_snapshot();
+        self.mailbox.send(Message::Launch(request, uuid))
     }
 
     pub(super) fn launch(&mut self, request: CommandId, uuid: Uuid) -> Result<(), Error> {

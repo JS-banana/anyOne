@@ -55,6 +55,7 @@ struct UISnapshotTests {
       "workspace-telemetry-long.png", "workspace-isolated.png",
       "workspace-isolated-settings.png", "workspace-isolated-confirmation.png",
       "workspace-isolated-close.png",
+      "workspace-isolated-launch-risk.png",
       "workspace-paste-warning.png",
       "workspace-isolated-directory.png", "workspace-settings.png", "workspace-settings-error.png",
       "workspace-settings-long.png", "workspace-settings-general.png",

@@ -396,13 +396,7 @@ fn seeds_the_documented_defaults_once() {
             Some("high"),
             r#"["--no-daemon"]"#,
         ),
-        (
-            "agy",
-            "agy",
-            Some("gemini-4-neon-high"),
-            None,
-            r#"["--dangerously-skip-permissions"]"#,
-        ),
+        ("agy", "agy", Some("gemini-4-neon-high"), None, "[]"),
         (
             "pi",
             "pi",
@@ -440,6 +434,34 @@ fn seeds_the_documented_defaults_once() {
         .unwrap();
     assert_eq!(marker, "1");
     assert!(store.load().unwrap().profiles.is_empty());
+}
+
+#[test]
+fn opening_an_existing_database_preserves_the_legacy_agy_permission_choice() {
+    let home = temp();
+    let (mut store, _) = Store::open_at(home.path()).unwrap();
+    let mut agy = store
+        .load()
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.fields.agent_kind == "agy")
+        .unwrap();
+    agy.fields.launch.extra_args_json = r#"["--dangerously-skip-permissions"]"#.into();
+    store.update_profile(agy.id, &agy.fields).unwrap();
+    drop(store);
+    let (mut store, _) = Store::open_at(home.path()).unwrap();
+    let reopened = store
+        .load()
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.id == agy.id)
+        .unwrap();
+    assert_eq!(
+        reopened.fields.launch.extra_args_json,
+        agy.fields.launch.extra_args_json
+    );
 }
 
 #[test]

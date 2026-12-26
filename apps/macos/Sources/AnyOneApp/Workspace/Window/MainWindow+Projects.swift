@@ -1,6 +1,19 @@
 import AppKit
 
 extension MainWindow {
+  static func launchAlert(_ review: LaunchReview, instance: WorkspaceInstance) -> NSAlert {
+    let alert = NSAlert()
+    let agent = AgentAppearance.name(review.agent)
+    alert.alertStyle = .warning
+    alert.messageText = instance.title(
+      review.recovery == nil ? "确认启动 \(agent)？" : "确认重新启动 \(agent)？")
+    let source = review.recovery == nil ? "本次启动参数" : "原会话保存的启动参数"
+    alert.informativeText = "\(source)将\(LaunchReview.effects(review.risks))。请先确认你信任当前目录和将要执行的操作。"
+    alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+    alert.addButton(withTitle: "仍要启动").hasDestructiveAction = true
+    return alert
+  }
+
   var selectedSession: WorkspaceSnapshot.Session? {
     snapshotValue?.sessions.first { $0.id == selection }
   }
