@@ -118,7 +118,8 @@ pub struct Summary {
     pub status: Option<ProgramStatus>,
     pub has_user_input: bool,
     pub replay_baseline: bool,
-    pub(crate) replay_truncated: bool,
+    /// None for ordinary summaries and for replay of an already exited PTY.
+    pub(crate) replay_truncated: Option<bool>,
     pub(crate) replay_saw_idle: bool,
     pub(crate) status_changes: Vec<StatusChange>,
     pub(crate) seen_program_status: bool,
@@ -178,6 +179,7 @@ pub(crate) enum RemoteEvent {
     WatchFailed(Uuid),
     AttachResult(u64, Result<u64, AttachFailure>),
     CloseUnknown(Uuid, u64),
+    ReplayReset(u64),
     ReplayProgress(u64, Instant),
     InputSubmitted(u64),
     ActivityDelivered(Instant),

@@ -227,6 +227,12 @@ impl State {
             io::RemoteEvent::WatchFailed(uuid) => self.warn(Error::ProcessWatchUnavailable(uuid)),
             io::RemoteEvent::AttachResult(ticket, result) => self.attach_result(ticket, result),
             io::RemoteEvent::CloseUnknown(uuid, ticket) => self.close_unknown(uuid, ticket),
+            io::RemoteEvent::ReplayReset(id) => {
+                // Lagged replaces the VT but deliberately keeps its core ID.
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.core_id == Some(id)) {
+                    self.push.pending |= s.replay_truncated.take().is_some();
+                }
+            }
             io::RemoteEvent::ReplayProgress(id, at) => self.replay_progress(id, at),
             io::RemoteEvent::InputSubmitted(id) => self.shell_submitted(id),
             io::RemoteEvent::ActivityDelivered(at) => self.trim_foreground(at),

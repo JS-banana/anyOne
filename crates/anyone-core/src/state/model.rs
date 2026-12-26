@@ -488,6 +488,7 @@ impl State {
                     Message::Command(..)
                         | Message::Launch(..)
                         | Message::Summary(..)
+                        | Message::Remote(io::RemoteEvent::ReplayReset(_))
                         | Message::Remote(io::RemoteEvent::ActivityDelivered(_))
                 )
             {
@@ -580,7 +581,7 @@ impl State {
             let s = &mut self.sessions[index];
             s.replaying = false;
             if summary.replay_baseline {
-                s.replay_truncated = Some(summary.replay_truncated);
+                s.replay_truncated = summary.replay_truncated;
                 self.push.pending = true;
             }
         }

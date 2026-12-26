@@ -637,6 +637,7 @@ impl<'a> Driver<'a> {
             .get_mut(&id)
             .expect("remote session registered")
             .reset_for_attach(screen);
+        self.report_remote(RemoteEvent::ReplayReset(id));
         self.attaching.insert(
             request_id,
             PendingAttach {

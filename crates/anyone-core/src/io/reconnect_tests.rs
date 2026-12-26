@@ -162,6 +162,7 @@ fn new_runtime_lists_and_restores_the_same_grid_and_modes() {
         _ => None,
     });
     assert_eq!(summary.title, "two screens");
+    assert_eq!(summary.replay_truncated, Some(false));
     assert_eq!(summary.status.unwrap().state, 0);
     assert_eq!(rt.screen_text(id).unwrap(), before);
     {
@@ -391,6 +392,8 @@ fn exited_multi_round_history_publishes_only_latest_state_then_real_exit() {
             })
         };
         let replayed = next();
+        assert!(replayed.replay_baseline);
+        assert_eq!(replayed.replay_truncated, None);
         assert_eq!(replayed.status.unwrap().state, 0);
         assert_eq!(replayed.exit, None);
         assert_eq!(
@@ -470,6 +473,7 @@ fn truncated_history_uses_restore_without_emitting_inband_size_reply() {
         _ => None,
     });
     assert_eq!(s.title, "restored title");
+    assert_eq!(s.replay_truncated, Some(true));
     assert_eq!(s.dropped_replies, 0);
     assert!(rt.screen_text(id).unwrap().starts_with("retained"));
     rt.focus(id, true).unwrap();

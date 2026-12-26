@@ -216,10 +216,10 @@ impl Session {
         self.published_mouse_mode = self.effective_mouse_mode();
         callback(id, Event::MouseMode(self.published_mouse_mode));
         self.summary.replay_baseline = true;
-        self.summary.replay_truncated = truncated;
+        self.summary.replay_truncated = (!self.write_closed).then_some(truncated);
         self.publish_summary(id, callback);
         self.summary.replay_baseline = false;
-        self.summary.replay_truncated = false;
+        self.summary.replay_truncated = None;
     }
 
     pub(super) fn take_submit_hint(&mut self, now: Instant) -> bool {

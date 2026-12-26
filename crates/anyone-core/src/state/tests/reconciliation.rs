@@ -721,6 +721,54 @@ pub(super) fn attached(conn: &mut UnixStream, request_id: u32, uuid: Uuid, end: 
     );
 }
 
+#[test]
+fn lagged_discards_the_previous_replay_notice_before_the_new_boundary() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let uuid = insert_missing(&f.home, &f.project, "Live");
+    let listener = bind(&f.home);
+    let mut client = f.open();
+    let mut peer = accepted(listener, protocol::VERSION, 1);
+    list(&mut peer, vec![mock_live(uuid, 0)]);
+    let (request_id, _) = attachment(&mut peer);
+    attached(&mut peer, request_id, uuid, 0);
+    let (initial, ..) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.replay_truncated == Some(false)));
+    let core = session(&initial, uuid).unwrap().core_id.unwrap();
+    client.queued.clear();
+    reply(&mut peer, Wire::Lagged { uuid, at: 0 });
+    let (request_id, _) = attachment(&mut peer);
+    let fence = client.workspace.set_app_active(true).unwrap();
+    client.result(fence).unwrap();
+    let (waiting, ..) = client.snapshot(|s| s.app_active);
+    assert_eq!(session(&waiting, uuid).unwrap().replay_truncated, None);
+    reply(
+        &mut peer,
+        Wire::Attached {
+            request_id,
+            uuid,
+            pid: std::process::id() as i32,
+            size: SIZE,
+            start: 1,
+            end: 2,
+            truncated: true,
+            restore: vec![],
+            exit: None,
+        },
+    );
+    reply(
+        &mut peer,
+        Wire::Output {
+            uuid,
+            offset: 1,
+            bytes: vec![b'x'],
+        },
+    );
+    let (recovered, ..) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.replay_truncated == Some(true)));
+    assert_eq!(session(&recovered, uuid).unwrap().core_id, Some(core));
+}
+
 fn unresponsive_attach_does_not_block_workspace(acknowledge: bool) {
     let home = temp();
     let f = Fixture::new(home.path());
