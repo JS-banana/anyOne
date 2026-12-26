@@ -29,6 +29,7 @@ pub(super) struct Recovery {
 
 enum RecoveryStep {
     Wait(Option<Instant>),
+    Dispatched,
     Finished,
 }
 
@@ -114,6 +115,9 @@ impl State {
     }
 
     pub(super) fn recovery_deadline(&self) -> Option<Instant> {
+        if self.spawning.is_some() {
+            return None;
+        }
         self.recovery.as_ref()?.due
     }
 
@@ -128,7 +132,7 @@ impl State {
             return;
         };
         let result = self.index(job.uuid).and_then(|index| {
-            let result = self.recover_session(index, job.deadline, job.confirmed);
+            let result = self.recover_session(index, &job);
             if self.sessions[index].lifecycle() == Lifecycle::Dormant
                 && let Err(error) = &result
                 && let Some(reason) = match error {
@@ -152,16 +156,13 @@ impl State {
                 self.recovery = Some(job);
             }
             Ok(RecoveryStep::Finished) => self.complete(job.request, Ok(Outcome::Done)),
+            Ok(RecoveryStep::Dispatched) => (),
             Err(error) => self.complete(job.request, Err(error)),
         }
     }
 
-    fn recover_session(
-        &mut self,
-        index: usize,
-        deadline: Instant,
-        confirmed: bool,
-    ) -> Result<RecoveryStep, Error> {
+    fn recover_session(&mut self, index: usize, job: &Recovery) -> Result<RecoveryStep, Error> {
+        let deadline = job.deadline;
         let s = &self.sessions[index];
         if s.lifecycle() != Lifecycle::Dormant {
             // A compatible List may rediscover the original daemon while waiting.
@@ -187,7 +188,7 @@ impl State {
             match scan {
                 SessionProcess::Running => true,
                 _ if live_pid => true,
-                SessionProcess::Incomplete if !confirmed => {
+                SessionProcess::Incomplete if !job.confirmed => {
                     return Err(Error::RecoveryConfirmationRequired);
                 }
                 _ => false,
@@ -252,8 +253,8 @@ impl State {
         self.stop_vendor_lookup(index);
         self.push_snapshot();
         // Spawn automatically attaches the new PTY under the same UUID.
-        self.dispatch_spawn(index, Ok(spec.launch), true)?;
-        Ok(RecoveryStep::Finished)
+        self.dispatch_spawn(job.request, index, Ok(spec.launch), true)?;
+        Ok(RecoveryStep::Dispatched)
     }
 
     pub(super) fn recovery_failed(&mut self, index: usize, reason: &str) -> Result<(), Error> {

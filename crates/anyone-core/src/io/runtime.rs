@@ -283,7 +283,7 @@ pub(super) enum AttachReply {
     Blocking(mpsc::SyncSender<Result<u64, Error>>),
     Workspace(u64),
 }
-pub(super) type SpawnReply = mpsc::SyncSender<Result<Spawned, SpawnError>>;
+pub(super) type SpawnReply = Box<dyn FnOnce(Result<Spawned, SpawnError>) + Send>;
 
 pub(super) enum Pointer {
     Mouse(AnyoneMouseEvent),
@@ -404,12 +404,23 @@ impl Runtime {
     }
 
     pub(crate) fn spawn(&self, spec: Spawn) -> Result<Spawned, Error> {
-        self.spawn_inner(spec, None).map_err(|error| match error {
-            SpawnError::Uncertain => Error::System,
-            SpawnError::Runtime(error) | SpawnError::Rejected(error) => error,
-        })
+        let (send, recv) = mpsc::sync_channel(1);
+        self.queue_spawn(
+            spec,
+            None,
+            Box::new(move |result| {
+                let _ = send.send(result);
+            }),
+        )?;
+        recv.recv()
+            .map_err(|_| Error::Stopped)?
+            .map_err(|error| match error {
+                SpawnError::Uncertain => Error::System,
+                SpawnError::Runtime(error) | SpawnError::Rejected(error) => error,
+            })
     }
 
+    #[cfg(test)]
     pub(crate) fn spawn_resolved(
         &self,
         uuid: Uuid,
@@ -417,7 +428,22 @@ impl Runtime {
         size: Size,
         option_as_alt: AnyoneOptionAsAlt,
     ) -> Result<Spawned, SpawnError> {
-        self.spawn_inner(
+        let (send, recv) = mpsc::sync_channel(1);
+        self.spawn_workspace(uuid, spec, size, option_as_alt, move |result| {
+            let _ = send.send(result);
+        })?;
+        recv.recv().map_err(|_| Error::Stopped)?
+    }
+
+    pub(crate) fn spawn_workspace(
+        &self,
+        uuid: Uuid,
+        spec: crate::agents::LaunchSpec,
+        size: Size,
+        option_as_alt: AnyoneOptionAsAlt,
+        reply: impl FnOnce(Result<Spawned, SpawnError>) + Send + 'static,
+    ) -> Result<(), Error> {
+        self.queue_spawn(
             Spawn {
                 argv: spec.argv,
                 cwd: spec.cwd,
@@ -428,16 +454,18 @@ impl Runtime {
                 env: spec.env,
                 option_as_alt,
             }),
+            Box::new(reply),
         )
     }
 
-    fn spawn_inner(
+    fn queue_spawn(
         &self,
         spec: Spawn,
         resolved: Option<ResolvedSpawn>,
-    ) -> Result<Spawned, SpawnError> {
+        reply: SpawnReply,
+    ) -> Result<(), Error> {
         if self.on_worker() {
-            return Err(Error::WouldBlock.into());
+            return Err(Error::WouldBlock);
         }
         if !spec.size.valid()
             || !spec.cwd.is_absolute()
@@ -451,16 +479,14 @@ impl Runtime {
                 .any(|arg| arg.as_encoded_bytes().contains(&0))
             || spec.cwd.as_os_str().as_encoded_bytes().contains(&0)
         {
-            return Err(Error::Invalid.into());
+            return Err(Error::Invalid);
         }
-        let (send, recv) = mpsc::sync_channel(1);
         self.submit(|inbox| {
             inbox
                 .commands
-                .push_back(Command::Spawn(spec, resolved, send));
+                .push_back(Command::Spawn(spec, resolved, reply));
             Ok(())
-        })?;
-        recv.recv().map_err(|_| Error::Stopped)?
+        })
     }
 
     pub(crate) fn list_sessions(&self) -> Result<(), Error> {

@@ -379,7 +379,7 @@ impl<'a> Driver<'a> {
         // peer in case its sessions have since ended; the hello/shutdown guard
         // still prevents replacing a daemon with live sessions.
         if self.incompatible && resolved.is_none() {
-            let _ = reply.send(Err(Error::DaemonIncompatible.into()));
+            reply(Err(Error::DaemonIncompatible.into()));
             return;
         }
         let size = spec.size;
@@ -409,7 +409,7 @@ impl<'a> Driver<'a> {
                     self.incompatible = true;
                     callback(0, Event::DaemonIncompatible);
                 }
-                let _ = reply.send(Err(error.into()));
+                reply(Err(error.into()));
             }
         }
     }
@@ -835,14 +835,14 @@ impl<'a> Driver<'a> {
                         session.option_as_alt = pending.option_as_alt;
                         self.register(id, session);
                         self.remote.insert(uuid, id);
-                        let _ = pending.reply.send(Ok(Spawned {
+                        (pending.reply)(Ok(Spawned {
                             id,
                             uuid: *uuid.as_bytes(),
                             pid,
                             at: Instant::now(),
                         }));
                     } else {
-                        let _ = pending.reply.send(Err(SpawnError::Uncertain));
+                        (pending.reply)(Err(SpawnError::Uncertain));
                     }
                 }
             }
@@ -918,9 +918,7 @@ impl<'a> Driver<'a> {
                     s.allow_input_fallback();
                 }
                 if let Some(pending) = self.spawning.remove(&request_id) {
-                    let _ = pending
-                        .reply
-                        .send(Err(SpawnError::Rejected(spawn_error(code))));
+                    (pending.reply)(Err(SpawnError::Rejected(spawn_error(code))));
                 }
                 if let Some(pending) = self.attaching.remove(&request_id) {
                     let error = request_error(code);
@@ -1032,7 +1030,7 @@ impl<'a> Driver<'a> {
         }
         self.closing.clear();
         for (_, pending) in self.spawning.drain() {
-            let _ = pending.reply.send(Err(SpawnError::Uncertain));
+            (pending.reply)(Err(SpawnError::Uncertain));
         }
         for pending in mem::take(&mut self.attaching).into_values() {
             self.attach_failed(pending.kind, AttachFailure::Connection(Error::System));

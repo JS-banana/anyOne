@@ -178,6 +178,7 @@ pub(super) struct State {
     pub daemon_restart: Option<daemon_update::DaemonRestart>,
     pub attachments: attach::Attachments,
     pub recovery: Option<recovery::Recovery>,
+    pub spawning: Option<commands::Launch>,
     pub subcalls: subcalls::Observer,
     pub system: system::Telemetry,
     pub companion: Option<super::companion::Companion>,
@@ -241,6 +242,7 @@ impl State {
             daemon_restart: None,
             attachments: attach::Attachments::default(),
             recovery: None,
+            spawning: None,
             subcalls: subcalls::Observer::default(),
             system: system::Telemetry::default(),
             companion: None,
@@ -352,7 +354,7 @@ impl State {
             if self.subcall_deadline(now).is_some_and(|due| due <= now) {
                 self.tick_subcalls(now, reads);
             }
-            if !self.listing() && self.daemon_restart.is_none() {
+            if !self.listing() && self.daemon_restart.is_none() && self.spawning.is_none() {
                 self.tick_finish();
             }
             if self
@@ -397,7 +399,25 @@ impl State {
                         .flatten(),
                 )
                 .min();
-            let message = match (!self.listing()).then(|| deferred.pop_front()).flatten() {
+            // Preserve dispatch order and keep a priority Close from
+            // overtaking its Spawn. Other terminals continue to progress.
+            let waits_for_spawn = |message: &Message| {
+                self.spawning.as_ref().is_some_and(|launch| {
+                    matches!(message, Message::Launch(..) | Message::Command(_, Action::RestartDaemon { .. }))
+                        || matches!(message, Message::Command(_, Action::CloseSession(uuid)) if *uuid == launch.uuid)
+                })
+            };
+            let ready = if self.listing() {
+                None
+            } else if self.spawning.is_some() {
+                deferred
+                    .iter()
+                    .position(|m| !waits_for_spawn(m))
+                    .and_then(|i| deferred.remove(i))
+            } else {
+                deferred.pop_front()
+            };
+            let message = match ready {
                 Some(message) => message,
                 None => {
                     let received = self.mailbox.receive(deadline);
@@ -412,6 +432,10 @@ impl State {
                     }
                 }
             };
+            if waits_for_spawn(&message) {
+                deferred.push_back(message);
+                continue;
+            }
             if self.daemon_restart.is_some() {
                 match message {
                     Message::Command(request, ref action)
@@ -469,11 +493,11 @@ impl State {
                 Message::Launch(request, uuid) => {
                     if self.hydrated.is_none() && self.hydration.is_some() {
                         self.awaiting_hydration.push_back((request, uuid));
-                    } else {
-                        let result = self.launch(uuid);
-                        self.complete(request, result);
+                    } else if let Err(error) = self.launch(request, uuid) {
+                        self.complete(request, Err(error));
                     }
                 }
+                Message::SpawnResult(request, result) => self.spawn_result(request, result),
                 Message::Hydrated(result, ms) => self.finish_hydration(result, ms),
                 Message::ProjectResolved(result) => self.project_resolved(result),
                 Message::ChangesCollected(project, result) => {
@@ -482,6 +506,9 @@ impl State {
                 Message::Sessions(result) => self.listed(result),
                 Message::Remote(event) => self.remote_event(event),
                 Message::RuntimeFailed => {
+                    if let Some(launch) = &self.spawning {
+                        self.spawn_result(launch.request, Err(io::SpawnError::Uncertain));
+                    }
                     self.inventory.listing = false;
                     self.finish_list_failed();
                     self.inventory.due = None;

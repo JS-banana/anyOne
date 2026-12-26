@@ -215,7 +215,7 @@ impl State {
     }
 
     pub(super) fn list_deadline(&self) -> Option<Instant> {
-        if self.daemon_restart.is_some() || self.inventory.listing {
+        if self.daemon_restart.is_some() || self.inventory.listing || self.spawning.is_some() {
             return None;
         }
         self.inventory

@@ -37,6 +37,82 @@ fn assert_done_in_order(client: &mut Client, ids: &[CommandId]) {
 }
 
 #[test]
+fn pending_spawn_allows_another_terminal_to_progress_but_serializes_its_own_close() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let live = insert_missing(&f.home, &f.project, "Live");
+    let listener = bind(&f.home);
+    let mut client = f.open();
+    let mut peer = accepted(listener, protocol::VERSION, 1);
+    list(&mut peer, vec![reconciliation::mock_live(live, 0)]);
+    let (attach, _) = reconciliation::attachment(&mut peer);
+    reconciliation::attached(&mut peer, attach, live, 0);
+    let (before, ..) = client.snapshot(|s| session(s, live).is_some_and(|s| s.core_id.is_some()));
+    let original = session(&before, live).unwrap();
+    let (launch, uuid) = client
+        .workspace
+        .create_session(original.project_id, f.project.clone(), 1)
+        .unwrap();
+    let request_id = loop {
+        match request(&mut peer).unwrap() {
+            Request::Restore { .. } => (),
+            Request::Spawn {
+                request_id,
+                uuid: target,
+                ..
+            } if target == uuid => break request_id,
+            other => panic!("expected spawn, got {other:?}"),
+        }
+    };
+    let close = client.workspace.close_session(uuid).unwrap();
+    let focus = client.workspace.focus(live).unwrap();
+    let show = client.workspace.set_visible(live, true).unwrap();
+    assert_done_in_order(&mut client, &[focus, show]);
+    assert!(command_results(&mut client, &[launch, close]).is_empty());
+    assert!(!row(&f.home, uuid).closing);
+    reply(
+        &mut peer,
+        Wire::Output {
+            uuid: live,
+            offset: 0,
+            bytes: b"unrelated\x1b]7501;state=working:app=claude\x07".to_vec(),
+        },
+    );
+    client.snapshot(|s| {
+        s.focused == Some(live)
+            && session(s, live).is_some_and(|s| s.visible && s.lifecycle == Lifecycle::Running)
+    });
+    assert!(
+        client
+            .workspace
+            .runtime()
+            .screen_text(original.core_id.unwrap())
+            .unwrap()
+            .contains("unrelated")
+    );
+    reply(
+        &mut peer,
+        Wire::Spawned {
+            request_id,
+            uuid,
+            pid: std::process::id() as i32,
+        },
+    );
+    assert_eq!(client.result(launch).unwrap(), Outcome::Session(uuid));
+    assert_eq!(client.result(close).unwrap(), Outcome::Done);
+    loop {
+        match request(&mut peer).unwrap() {
+            Request::Restore { .. } => (),
+            Request::Close { uuid: target, .. } if target == uuid => break,
+            other => panic!("expected close, got {other:?}"),
+        }
+    }
+    assert!(row(&f.home, uuid).closing);
+    assert!(command_results(&mut client, &[launch, close]).is_empty());
+}
+
+#[test]
 fn commands_wait_for_the_list_barrier_and_replay_in_order() {
     let home = temp();
     let f = Fixture::new(home.path());

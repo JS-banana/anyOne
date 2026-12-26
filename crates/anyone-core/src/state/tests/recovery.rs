@@ -581,12 +581,18 @@ fn submitted_spawn_losing_reply_stays_starting_until_list_proves_the_outcome() {
         let listener = bind(&f.home);
         let reconnect = listener.try_clone().unwrap();
         let (continue_list, after_check) = mpsc::channel();
+        let (submitted, in_flight) = mpsc::channel();
+        let (release, released) = mpsc::channel();
         let peer = thread::spawn(move || {
             let mut conn = accepted(listener, protocol::VERSION, 0);
             empty_list(&mut conn);
             let Request::Spawn { uuid, .. } = request(&mut conn).unwrap() else {
                 panic!("expected Spawn")
             };
+            submitted.send(()).unwrap();
+            // Do not acknowledge or disconnect until a state command has
+            // completed. Bound the wait even on a broken implementation.
+            let _ = released.recv_timeout(Duration::from_secs(3));
             drop(conn);
             let mut conn = accepted(reconnect, protocol::VERSION, u32::from(exists));
             after_check.recv_timeout(WAIT).unwrap();
@@ -628,6 +634,16 @@ fn submitted_spawn_losing_reply_stays_starting_until_list_proves_the_outcome() {
             .workspace
             .create_session(project, f.project.clone(), 1)
             .unwrap();
+        in_flight.recv_timeout(WAIT).unwrap();
+        let start = Instant::now();
+        let visible = client.workspace.set_window_visible(false).unwrap();
+        assert_eq!(client.result(visible).unwrap(), Outcome::Done);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "blocked by Spawn for {elapsed:?}"
+        );
+        release.send(()).unwrap();
         assert!(matches!(client.result(command), Err(Error::SpawnUncertain)));
         let waiting = row(&f.home, uuid);
         assert_eq!(waiting.state, "Starting");
@@ -742,10 +758,12 @@ fn incomplete_scan_requires_confirmation_for_a_previously_dispatched_session() {
     assert!(remote_list(&f.home).is_empty());
     state.scan_session = |_| Ok(SessionProcess::Incomplete);
     state.tick_recovery();
+    finish_test_launch(&mut state);
     assert_eq!(remote_list(&f.home)[0].uuid, uuid);
 
     state.command(3, Action::Focus(never_dispatched, Instant::now()));
     state.tick_recovery();
+    finish_test_launch(&mut state);
     assert!(
         remote_list(&f.home)
             .iter()

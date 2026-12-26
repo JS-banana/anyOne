@@ -16,6 +16,12 @@ const INITIAL_SIZE: Size = Size {
     cell_h: 16,
 };
 
+pub(super) struct Launch {
+    pub request: CommandId,
+    pub uuid: Uuid,
+    recovering: bool,
+}
+
 pub(super) enum SessionProfile {
     Id(i64),
     Picked {
@@ -760,7 +766,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn launch(&mut self, uuid: Uuid) -> Result<Outcome, Error> {
+    pub(super) fn launch(&mut self, request: CommandId, uuid: Uuid) -> Result<(), Error> {
         let index = self.index(uuid)?;
         let s = &mut self.sessions[index];
         s.queued_launch = false;
@@ -783,7 +789,7 @@ impl State {
                 )),
             )
         });
-        self.dispatch_spawn(index, spec, false)
+        self.dispatch_spawn(request, index, spec, false)
     }
 
     pub(super) fn reject_launch_for_update(&mut self, request: CommandId, uuid: Uuid) {
@@ -797,14 +803,16 @@ impl State {
 
     pub(super) fn dispatch_spawn(
         &mut self,
+        request: CommandId,
         index: usize,
         spec: Result<agents::LaunchSpec, LaunchError>,
         recovering: bool,
-    ) -> Result<Outcome, Error> {
+    ) -> Result<(), Error> {
+        debug_assert!(self.spawning.is_none());
         let s = &self.sessions[index];
         let uuid = s.uuid;
         let option = s.row.launch.option_as_alt.as_str().into();
-        let spawned = spec.map_err(Error::Launch).and_then(|spec| {
+        let queued = spec.map_err(Error::Launch).and_then(|spec| {
             let s = &mut self.sessions[index];
             let time = dispatch_time()?;
             let directory = AgentKind::parse(&s.row.agent_kind)
@@ -814,22 +822,61 @@ impl State {
             s.uuid_released = false;
             s.row.dispatched_at = Some(time);
             s.row.vendor_data_dir = directory;
-            match self
-                .runtime
-                .spawn_resolved(uuid, spec, INITIAL_SIZE, option)
-            {
-                Ok(spawned) => {
-                    self.connected_for_spawn();
-                    Ok(spawned)
-                }
-                Err(io::SpawnError::Rejected(error)) => {
-                    self.connected_for_spawn();
-                    Err(Error::Runtime(error))
-                }
-                Err(io::SpawnError::Runtime(error)) => Err(Error::Runtime(error)),
-                Err(io::SpawnError::Uncertain) => Err(Error::SpawnUncertain),
-            }
+            // IO enqueues this before the first output/exit of the new PTY.
+            let mailbox = self.mailbox.clone();
+            self.runtime
+                .spawn_workspace(uuid, spec, INITIAL_SIZE, option, move |result| {
+                    let _ = mailbox.send(Message::SpawnResult(request, result));
+                })
+                .map_err(Error::Runtime)
         });
+        if let Err(error) = queued {
+            return self
+                .record_spawn_result(index, recovering, Err(error))
+                .map(|_| ());
+        }
+        self.spawning = Some(Launch {
+            request,
+            uuid,
+            recovering,
+        });
+        Ok(())
+    }
+
+    pub(super) fn spawn_result(
+        &mut self,
+        request: CommandId,
+        result: Result<io::Spawned, io::SpawnError>,
+    ) {
+        let Some(job) = self.spawning.take_if(|job| job.request == request) else {
+            return;
+        };
+        let spawned = match result {
+            Ok(spawned) => {
+                self.connected_for_spawn();
+                Ok(spawned)
+            }
+            Err(io::SpawnError::Rejected(error)) => {
+                self.connected_for_spawn();
+                Err(Error::Runtime(error))
+            }
+            Err(io::SpawnError::Runtime(error)) => Err(Error::Runtime(error)),
+            Err(io::SpawnError::Uncertain) => Err(Error::SpawnUncertain),
+        };
+        // Another project or session can be inserted/removed during launch.
+        let result = self
+            .index(job.uuid)
+            .and_then(|index| self.record_spawn_result(index, job.recovering, spawned));
+        self.complete(request, result);
+    }
+
+    fn record_spawn_result(
+        &mut self,
+        index: usize,
+        recovering: bool,
+        spawned: Result<io::Spawned, Error>,
+    ) -> Result<Outcome, Error> {
+        let uuid = self.sessions[index].uuid;
         let spawned = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -885,7 +932,11 @@ impl State {
         }
         self.sessions[index].schedule_vendor_lookup(spawned.at);
         self.push_snapshot();
-        Ok(Outcome::Session(uuid))
+        Ok(if recovering {
+            Outcome::Done
+        } else {
+            Outcome::Session(uuid)
+        })
     }
 
     pub(super) fn fail_launch(&mut self, index: usize, reason: String) -> Result<(), Error> {

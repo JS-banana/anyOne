@@ -346,7 +346,7 @@ fn agy_first_auth_report_is_exempt_until_the_first_idle() {
         ),
     );
     let before_launch = Instant::now();
-    state.launch(uuid).unwrap();
+    finish_test_launch(&mut state);
     let launch_window = before_launch..=Instant::now();
     let index = state.index(uuid).unwrap();
     let id = state.sessions[index].core_id.unwrap();

@@ -472,6 +472,7 @@ fn reopening_a_failed_launch_preserves_the_session_marker_check() {
     state.reopen_session(Some(observed)).unwrap();
     state.command(2, Action::Focus(observed, Instant::now()));
     state.tick_recovery();
+    finish_test_launch(&mut state);
     assert_eq!(remote_list(&f.home)[0].uuid, observed);
 }
 

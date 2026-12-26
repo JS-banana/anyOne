@@ -34,6 +34,22 @@ use std::{
 
 const WAIT: Duration = Duration::from_secs(8);
 
+// Tests driving a State directly have no mailbox loop. Process the same
+// launch messages a workspace receives, in order, on the test thread.
+fn finish_test_launch(state: &mut State) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match state.mailbox.receive(Some(deadline)).unwrap() {
+            Some(Message::Launch(request, uuid)) => state.launch(request, uuid).unwrap(),
+            Some(Message::SpawnResult(request, result)) => {
+                state.spawn_result(request, result);
+                return;
+            }
+            _ => panic!("expected launch or its reply"),
+        }
+    }
+}
+
 fn script(path: &Path, body: &str) {
     fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();

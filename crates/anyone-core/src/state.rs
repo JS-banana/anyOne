@@ -179,6 +179,7 @@ enum Message {
     Summary(u64, Box<Summary>),
     Command(CommandId, Action),
     Launch(CommandId, Uuid),
+    SpawnResult(CommandId, Result<io::Spawned, io::SpawnError>),
     Hydrated(Option<Box<env::Hydrated>>, u64),
     ProjectResolved(Result<git::ProjectIdentity, Error>),
     ChangesCollected(i64, std::io::Result<Option<git::GitSummary>>),
