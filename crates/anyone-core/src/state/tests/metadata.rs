@@ -137,6 +137,17 @@ fn codex_exit_does_not_claim_another_sessions_rollout() {
                 .write(core(second), b"hold\n")
                 .unwrap();
             eventually(|| binding(&f.home, second).0.as_deref() == Some(VENDOR));
+            // A read-only descriptor in a different process is not proof
+            // that a rollout already bound to its owner can be claimed again.
+            client
+                .workspace
+                .runtime()
+                .write(core(first), b"hold\n")
+                .unwrap();
+            client
+                .snapshot(|s| session(s, first).is_some_and(|s| s.lifecycle == Lifecycle::Running));
+            client.wait(|event| matches!(event, Seen::VendorRoundDrained(id) if *id == first));
+            assert_eq!(binding(&f.home, first), (None, None));
         }
         client
             .workspace
