@@ -38,30 +38,33 @@ class WorkspaceWindow: NSWindow {
   var handlePopoverKey: ((NSEvent) -> Bool)?
   // A transient panel can close on key-down. Its repeats and matching
   // release still belong to that gesture, even after the terminal takes focus.
-  private var popoverKeys = Set<UInt16>()
+  private var popoverKeys: [UInt16: () -> Void] = [:]
   // The field editor owns the entire press, even when the IME handles
   // key-down and the terminal becomes first responder before key-up.
   private var editorKeys = Set<UInt16>()
 
-  func holdPopoverKey(_ code: UInt16) { popoverKeys.insert(code) }
+  func holdPopoverKey(_ code: UInt16, onRepeat: @escaping () -> Void = {}) {
+    popoverKeys[code] = onRepeat
+  }
 
   override func sendEvent(_ event: NSEvent) {
     if event.type == .keyUp {
       let fromEditor = editorKeys.remove(event.keyCode) != nil
-      if popoverKeys.remove(event.keyCode) != nil || (fromEditor && firstResponder is TerminalView)
+      if popoverKeys.removeValue(forKey: event.keyCode) != nil
+        || (fromEditor && firstResponder is TerminalView)
       {
         return
       }
     } else if event.type == .keyDown {
       if event.isARepeat {
-        if popoverKeys.contains(event.keyCode)
-          || (firstResponder is TerminalView && editorKeys.contains(event.keyCode))
-        {
+        if let action = popoverKeys[event.keyCode] {
+          action()
           return
         }
+        if firstResponder is TerminalView && editorKeys.contains(event.keyCode) { return }
       } else {
         // The previous release may have gone to another window.
-        popoverKeys.remove(event.keyCode)
+        popoverKeys.removeValue(forKey: event.keyCode)
         if (firstResponder as? NSTextView)?.isFieldEditor == true {
           editorKeys.insert(event.keyCode)
         } else {
@@ -89,16 +92,21 @@ class WorkspaceWindow: NSWindow {
       event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty,
       handleLogEscape?() == true
     {
+      holdPopoverKey(event.keyCode)
       return
     }
     super.sendEvent(event)
   }
 
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    if event.type == .keyDown, event.isARepeat, popoverKeys[event.keyCode] != nil { return true }
     if event.type == .keyDown, let key = event.charactersIgnoringModifiers,
       let action = WorkspaceShortcut.action(key: key, modifiers: event.modifierFlags),
       handleShortcut?(action) == true
     {
+      if action == .activity || action == .returnFromActivity || action == .close {
+        holdPopoverKey(event.keyCode)
+      }
       return true
     }
     return super.performKeyEquivalent(with: event)

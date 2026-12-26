@@ -540,6 +540,8 @@ struct WorkspacePresentationTests {
     #expect(main.selection == second.id)
     #expect(main.visibleSessionIDs == [working.id, displaced.id, first.id, sleeping.id, second.id])
     main.jumpToActivity()
+    #expect(main.selection == working.id)
+    main.jumpToActivity()
     #expect(main.selection == first.id)
   }
 

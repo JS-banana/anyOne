@@ -145,6 +145,17 @@ extension WorkspaceIntegrationTests {
       #expect(controller.findBar.isHidden && window.firstResponder === terminal)
       #expect(!input.contains(terminalEscape))
 
+      let closedByCommand = try openDrawer()
+      let close = try key(13, "w", modifiers: .command, windowNumber: window.windowNumber)
+      try #require(window.performKeyEquivalent(with: close))
+      #expect(closedByCommand.superview == nil && window.firstResponder === terminal)
+      let held = try key(
+        13, "w", modifiers: .command, repeatKey: true, windowNumber: window.windowNumber)
+      #expect(window.performKeyEquivalent(with: held))
+      window.sendEvent(
+        try key(13, "w", modifiers: .command, type: .keyUp, windowNumber: window.windowNumber))
+      #expect(window.attachedSheet == nil && controller.selection == first)
+
       let shortcut = try openDrawer()
       try pressNumber(for: first)
       #expect(controller.selection == first && window.firstResponder === terminal)

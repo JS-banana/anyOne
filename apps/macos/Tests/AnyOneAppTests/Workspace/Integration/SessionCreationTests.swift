@@ -122,7 +122,7 @@ extension WorkspaceIntegrationTests {
         .createSession(projectID: project.id, profileID: shell.id), to: workspace)
       guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
       let welcome = try #require(panel(NSHostingView<WorkspaceWelcome>.self, in: main))
-      try await poll { welcome.rootView.project?.recent.first?.coreID != nil }
+      try await poll { welcome.rootView.project?.recent.first?.row.run.coreID != nil }
       let live = try #require(welcome.rootView.project?.recent.first)
       _ = try await submit(.closeSession(id), to: workspace)
       try await poll { workspace.snapshot?.hasArchivedSessions == true }

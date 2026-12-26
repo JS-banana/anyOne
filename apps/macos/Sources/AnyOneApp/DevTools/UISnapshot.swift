@@ -241,10 +241,12 @@ struct UISnapshot: Sendable {
     guard let historyPNG = main.snapshotHistoryPNG(history, now: now) else { throw Failure.window }
     main.toggleSidebar(nil)
     guard let collapsedPNG = main.snapshotPNG() else { throw Failure.window }
-    let activityPNG = try panelPNG(
-      WorkspaceActivityView(
-        WorkspaceSidebarContent(
-          snapshot: gitExample, collapsed: [2, 3], selected: gitExample.focused)))
+    var activity = WorkspaceActivityView(
+      WorkspaceSidebarContent(
+        snapshot: gitExample, collapsed: [2, 3], selected: gitExample.focused))
+    let activityPNG = try panelPNG(activity)
+    activity.receive(Array(activity.items.dropFirst()), selected: gitExample.focused)
+    let staleActivity = try panelPNG(activity)
     let quietActivity = try panelPNG(WorkspaceActivityView(.init()))
     let terminals = try await terminalPNGs(at: now, agent: terminal)
     let endings = try endPNGs(at: now, terminal: telemetryTerminal)
@@ -363,6 +365,7 @@ struct UISnapshot: Sendable {
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try collapsedPNG.write(to: output(withSuffix: "activity-toolbar"), options: .atomic)
         try activityPNG.write(to: output(withSuffix: "activity"), options: .atomic)
+        try staleActivity.write(to: output(withSuffix: "activity-stale"), options: .atomic)
         try quietActivity.write(to: output(withSuffix: "activity-empty"), options: .atomic)
         try quotas.write(to: output(withSuffix: "quotas"), options: .atomic)
         try balances.write(to: output(withSuffix: "remaining-details"), options: .atomic)
@@ -448,23 +451,43 @@ struct UISnapshot: Sendable {
       selected: log, collapsed: [], now: now, preview: SnapshotTerminal(image: image),
       find: (query, index, total))
     let sample = Self.example(at: now, mixed: true, telemetry: true)
+    let cards = Self.example(at: now, cards: true)
     let main = MainWindow(size: size)
     let running = sample.sessions[1]
-    let sessions = [rows[1], running, sample.sessions[2], sample.sessions[3]]
+    let projects = [atlas, sample.projects[0], cards.projects[2]]
+    let sessions = [rows[1], running, sample.sessions[2], sample.sessions[3], cards.sessions[4]]
+    let interrupted = WorkspaceSnapshot(
+      projects: projects, profiles: [], sessions: sessions,
+      runningCount: 1, preventSleep: true, focused: log, appActive: false,
+      environmentRefresh: nil,
+      subcallsBySession: sample.subcallsBySession, quotas: sample.quotas, system: sample.system)
+    let alert = MainWindow(size: size)
+    alert.showSnapshot(
+      interrupted, selected: log, collapsed: [running.projectID], now: now,
+      preview: SnapshotTerminal(image: image))
+    alert.visitActivity(running.id)
+    guard let call = alert.subcallDrawer?.call else { throw Failure.window }
+    alert.showSnapshotLog(for: call, text: Self.stderrText)
+    guard let child = alert.snapshotPNG() else { throw Failure.window }
     main.showSnapshot(
-      .init(
-        projects: [atlas, sample.projects[0]], profiles: [], sessions: sessions,
-        runningCount: 1, preventSleep: true, focused: log, appActive: false,
-        environmentRefresh: nil,
-        subcallsBySession: sample.subcallsBySession, quotas: sample.quotas, system: sample.system),
-      selected: log, collapsed: [], now: now, expandedSubcalls: [running.id],
+      interrupted, selected: log, collapsed: [], now: now, expandedSubcalls: [running.id],
       preview: SnapshotTerminal(image: agent))
-    main.visitActivity(running.id)
+    main.visitActivity(running.id, filter: .working)
     main.setSystemMetrics(true)
     guard let find = shell.snapshotPNG(), let back = main.snapshotPNG() else {
       throw Failure.window
     }
-    return [("terminal-find", find), ("activity-return", back)]
+    main.updateWorkspace(
+      .init(
+        projects: projects, profiles: [], sessions: Array(sessions.dropFirst()),
+        runningCount: 1, preventSleep: true, focused: running.id, appActive: false,
+        environmentRefresh: nil, subcallsBySession: sample.subcallsBySession, quotas: sample.quotas,
+        system: sample.system))
+    guard let lost = main.snapshotPNG() else { throw Failure.window }
+    return [
+      ("terminal-find", find), ("activity-return", back),
+      ("activity-subcall", child), ("activity-return-unavailable", lost),
+    ]
   }
 
   @MainActor private func endPNGs(at now: Date, terminal: CGImage) throws -> [(String, Data)] {

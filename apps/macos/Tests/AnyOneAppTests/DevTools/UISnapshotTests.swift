@@ -44,6 +44,8 @@ struct UISnapshotTests {
       "workspace-git-changes.png", "workspace-history.png", "workspace-telemetry-claude.png",
       "workspace-activity.png", "workspace-activity-toolbar.png", "workspace-activity-empty.png",
       "workspace-terminal-find.png", "workspace-activity-return.png",
+      "workspace-activity-stale.png", "workspace-activity-return-unavailable.png",
+      "workspace-activity-subcall.png",
       "workspace-telemetry-agy.png", "workspace-telemetry-codex.png", "workspace-quotas.png",
       "workspace-remaining-details.png", "workspace-remaining.png",
       "workspace-remaining-compact.png",
@@ -91,7 +93,7 @@ struct UISnapshotTests {
         #expect(image.width == 306 * 2 && (336...800).contains(image.height))
         continue
       }
-      if name == "workspace-activity.png" {
+      if name == "workspace-activity.png" || name == "workspace-activity-stale.png" {
         #expect(image.width == 336 * 2 && (480...680).contains(image.height))
         continue
       }

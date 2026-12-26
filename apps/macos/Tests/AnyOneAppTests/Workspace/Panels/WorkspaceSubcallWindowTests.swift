@@ -7,6 +7,65 @@ import Testing
 
 @MainActor
 struct WorkspaceSubcallWindowTests {
+  @Test func activityWarningOpensAcrossProjectsWithoutChangingTheInputTarget() throws {
+    _ = NSApplication.shared
+    let log = WorkspaceSnapshot.Session.make(projectID: 1, agentKind: "shell", coreID: 11)
+    let parent = WorkspaceSnapshot.Session.make(
+      projectID: 2, title: "审查", lifecycle: AnyoneRunning.rawValue, coreID: 12)
+    let next = WorkspaceSnapshot.Session.make(
+      projectID: 2, lifecycle: AnyoneRunning.rawValue, coreID: 13)
+    let call = WorkspaceSnapshot.Subcall.make(
+      session: parent.id, agentKind: "pi",
+      warning: AnyoneSubcallWarningWaitingStdin.rawValue)
+    let source = WorkspaceSnapshot.make(
+      projects: [.init(id: 1, name: "A", root: "/tmp/A"), .init(id: 2, name: "B", root: "/tmp/B")],
+      sessions: [log, parent, next], focused: log.id, appActive: true,
+      subcallsBySession: [parent.id: [call]])
+    let main = MainWindow(size: .init(width: 1080, height: 630), instance: .isolated(42))
+    defer { main.window.close() }
+    main.showSnapshot(source, selected: log.id, collapsed: [2], now: Date(), preview: nil)
+    let revision = main.selectionRevision
+    main.jumpToActivity()
+    let drawer = try #require(main.subcallDrawer)
+    #expect(main.selection == log.id && main.selectionRevision == revision)
+    #expect(main.returnSession?.id == log.id)
+    #expect(drawer.call.id == call.id && !main.visibleSessionIDs.contains(parent.id))
+    let header = drawer.subviews.compactMap { $0 as? NSStackView }.first?.arrangedSubviews
+      .compactMap { $0 as? NSStackView }.first
+    let heading = header?.arrangedSubviews.compactMap { $0 as? NSTextField }.first
+    #expect(heading?.stringValue.contains("B › 审查 › pi") == true)
+    #expect(main.nextActivity == next.id)
+    main.jumpToActivity()
+    #expect(main.selection == next.id && main.returnSession?.id == log.id)
+    #expect(main.subcallDrawer == nil)
+    main.returnFromActivity()
+    #expect(main.selection == log.id && main.returnSession == nil)
+
+    main.revealNotification(.init(session: parent.id, subcall: call.id))
+    #expect(main.selection == log.id && main.subcallDrawer?.call.id == call.id)
+    main.returnFromActivity()
+    #expect(main.selection == log.id && main.subcallDrawer == nil)
+    main.jumpToActivity()
+    let current = try #require(main.subcallDrawer)
+    drawer.onLocateParent?()
+    #expect(main.selection == log.id)
+    current.onLocateParent?()
+    #expect(main.selection == parent.id && main.visibleSessionIDs.contains(parent.id))
+    #expect(main.returnSession?.id == log.id && main.subcallDrawer == nil)
+    main.returnFromActivity()
+    main.jumpToActivity()
+    let previous = try #require(main.subcallDrawer)
+    let restarted = WorkspaceSnapshot.Session.make(
+      id: parent.id, projectID: 2, title: "重启", lifecycle: AnyoneRunning.rawValue, coreID: 22)
+    main.updateWorkspace(
+      .make(
+        projects: source.projects, sessions: [log, restarted, next], focused: log.id,
+        appActive: true, subcallsBySession: source.subcallsBySession))
+    previous.onLocateParent?()
+    #expect(main.subcallDrawer == nil && main.selection == log.id)
+    #expect(main.returnSession == nil)
+  }
+
   @Test func turnCompletionAndProcessExitHaveSeparateLabels() {
     let done = WorkspaceSubcallTimeline(id: 1, subscription: 1, status: .complete)
     let ongoing = SubcallTimelineView(timeline: done, hasLog: true, processRunning: true)
@@ -46,7 +105,7 @@ struct WorkspaceSubcallWindowTests {
       #expect(!button.isHidden && button.title == title)
     }
     check(source, title: "关闭会话…")
-    #expect(main.nextActivity == child.session)
+    #expect(main.nextActivity == nil)
     main.selectSession(source.sessions[1].id)
     main.jumpToActivity()
     try #require(main.selection == child.session && main.visibleSessionIDs.contains(child.session))

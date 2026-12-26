@@ -136,9 +136,15 @@ extension MainWindow: NSMenuItemValidation {
           menuItem.title = "关闭窗口"
           return true
         }
-        menuItem.title =
-          pickingProfile
-          ? "关闭启动面板" : selectedSession.flatMap { closeAction(for: $0) }?.title ?? "关闭会话"
+        if pickingProfile {
+          menuItem.title = "关闭启动面板"
+        } else if panels.open[.activity] != nil {
+          menuItem.title = "关闭活动列表"
+        } else if subcallDrawerHasFocus {
+          menuItem.title = "关闭调用详情"
+        } else {
+          menuItem.title = selectedSession.flatMap { closeAction(for: $0) }?.title ?? "关闭会话"
+        }
       } else if action == .newTerminal {
         menuItem.title = currentProject.map { "在「\($0.name)」新建终端" } ?? "选择目录并新建终端…"
       }
@@ -167,7 +173,7 @@ extension MainWindow: NSMenuItemValidation {
   }
 
   private func canPerform(_ action: WorkspaceShortcut.Action) -> Bool {
-    if pickingProfile { return action == .close }
+    if pickingProfile || panels.open[.activity] != nil { return action == .close }
     let historyShortcut = action == .history || action == .reopenLatest
     guard window.attachedSheet == nil,
       window.isKeyWindow || (historyShortcut && historyHasKeyWindow)
@@ -185,10 +191,10 @@ extension MainWindow: NSMenuItemValidation {
       return !isComposing
         && WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
     case .activity: return nextActivity != nil
-    case .returnFromActivity: return returnSession != nil && terminal?.hasMarkedText() != true
+    case .returnFromActivity: return canReturnFromActivity
     case .cycle: return !isComposing && !visibleSessionIDs.isEmpty
     case .close:
-      return selectedSession.flatMap { closeAction(for: $0) } != nil
+      return subcallDrawerHasFocus || selectedSession.flatMap { closeAction(for: $0) } != nil
     case .changes: return canOpenDirectoryPanel && selectedGitProject != nil
     case .reopenLatest: return canReopenLatest
     case .history: return true
@@ -222,7 +228,15 @@ extension MainWindow: NSMenuItemValidation {
         selectSession(id)
       }
     case .close:
-      if pickingProfile { closePicker() } else { closeSelectedSession(nil) }
+      if pickingProfile {
+        closePicker()
+      } else if panels.open[.activity] != nil {
+        panels.close(.activity)
+      } else if subcallDrawerHasFocus {
+        _ = dismissFocusedSubcallDrawer()
+      } else {
+        closeSelectedSession(nil)
+      }
     case .changes:
       if let project = selectedGitProject { openChanges(project.id) }
     case .history: openHistory()

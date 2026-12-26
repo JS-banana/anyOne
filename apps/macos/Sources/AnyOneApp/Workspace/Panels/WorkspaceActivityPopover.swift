@@ -2,36 +2,44 @@ import AppKit
 import SwiftUI
 
 struct WorkspaceActivityItem: Equatable, Identifiable {
-  let id: UUID
+  let target: WorkspaceSidebarContent.Activity.Target
+  var id: UUID { target.run.id }
   let title: String
   let project: String
   let agent: String
   let kind: WorkspaceSidebarContent.Activity.Kind
   let detail: String
+  let error: Bool
+  var available = true
+  var label: String { available ? detail : "已失效" }
 }
 
 extension WorkspaceSidebarContent {
   // Build this list only while the popover is open, including folded projects.
   func activityItems(in filter: Activity.Kind? = nil) -> [WorkspaceActivityItem] {
-    var items: [Activity.Kind: [WorkspaceActivityItem]] = [:]
+    let order = filter.map { activity[$0] } ?? activity.ordered
+    var items: [UUID: WorkspaceActivityItem] = [:]
     // The working counter also includes parents with an active child and a
     // higher-priority request or unread result in the combined list.
-    let members = filter.map { Set(activity[$0]) }
+    let members = Set(order)
     for group in groups {
       for (index, row) in group.sessions.enumerated() {
-        guard members?.contains(row.id) != false, let kind = filter ?? row.activity else {
+        guard members.contains(row.id), let kind = filter ?? row.activity else {
           continue
         }
-        let detail = kind == .working && !row.status.running ? "子调用运行中" : row.status.text
-        let context = [row.directoryLabel, "第 \(index + 1) 项"].compactMap { $0 }.joined(
+        let directory = row.directoryLabel
+        let redundant = row.directory?.isRoot == true && directory == group.name
+        let context = [group.name, redundant ? nil : directory, "第 \(index + 1) 项"].compactMap {
+          $0
+        }.joined(
           separator: " · ")
-        items[kind, default: []].append(
-          WorkspaceActivityItem(
-            id: row.id, title: row.title, project: "\(group.name) · \(context)",
-            agent: row.agent, kind: kind, detail: detail))
+        items[row.id] = WorkspaceActivityItem(
+          target: row.activityTarget(in: filter), title: row.title, project: context,
+          agent: row.agent, kind: kind, detail: row.activityDetail(kind),
+          error: kind == .waiting && row.status.failed)
       }
     }
-    return Activity.Kind.allCases.flatMap { items[$0] ?? [] }
+    return order.compactMap { items[$0] }
   }
 }
 
@@ -51,16 +59,26 @@ struct WorkspaceActivityView: View {
   }
 
   mutating func receive(_ updated: [WorkspaceActivityItem], selected: UUID?) {
-    items = updated
     current = selected
-    // A disappearing row must not redirect Return to a different session.
-    if !items.contains(where: { $0.id == cursor }) { cursor = nil }
+    let latest = Dictionary(uniqueKeysWithValues: updated.map { ($0.id, $0) })
+    // Membership, positions and input destinations are pinned until dismissal.
+    // Leaving this list even briefly invalidates a row for this presentation.
+    for index in items.indices where items[index].available {
+      let prior = items[index]
+      if let item = latest[prior.id], item.target == prior.target {
+        items[index] = item
+      } else {
+        items[index].available = false
+        if cursor == prior.id { cursor = nil }
+      }
+    }
   }
 
   mutating func move(by step: Int) {
-    guard !items.isEmpty else { return }
-    let index = items.firstIndex { $0.id == cursor } ?? (step > 0 ? -1 : items.count)
-    cursor = items[min(max(index + step, 0), items.count - 1)].id
+    let choices = items.filter(\.available)
+    guard !choices.isEmpty else { return }
+    let index = choices.firstIndex { $0.id == cursor } ?? (step > 0 ? -1 : choices.count)
+    cursor = choices[min(max(index + step, 0), choices.count - 1)].id
   }
 
   var body: some View {
@@ -69,6 +87,9 @@ struct WorkspaceActivityView: View {
         Text(filter?.rawValue ?? "活动会话").font(.system(size: 13, weight: .semibold))
           .accessibilityAddTraits(.isHeader)
         Spacer()
+        if items.contains(where: { !$0.available }) {
+          Text("重新打开可刷新").font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
+        }
       }
       .padding(.horizontal, 6)
       if items.isEmpty {
@@ -87,42 +108,54 @@ struct WorkspaceActivityView: View {
                     VStack(alignment: .leading, spacing: 4) {
                       Text(item.title).font(.system(size: 13, weight: .medium))
                       HStack(spacing: 6) {
-                        Text(item.project).foregroundStyle(.secondary).truncationMode(.middle)
-                        Text(item.detail).foregroundStyle(item.kind.tint.color).fixedSize()
+                        Text(item.project).foregroundStyle(Theme.neutral.color).truncationMode(
+                          .middle)
+                        Text(item.label)
+                          .foregroundStyle(
+                            item.available
+                              ? (item.error ? Theme.error : item.kind.tint).color
+                              : Theme.muted.color
+                          )
+                          .layoutPriority(1)
                       }
                       .font(.system(size: 11))
                     }
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    if current == item.id {
+                    if item.available && current == item.id {
                       Image(systemName: "checkmark").foregroundStyle(.secondary)
                     }
                   }
                   .padding(.horizontal, 8)
                   .frame(height: 48)
                   .contentShape(Rectangle())
-                  .background(
-                    cursor == item.id ? Theme.rowSelection.color : .clear, in: SidebarAppearance.row
-                  )
+                  .background {
+                    if cursor == item.id {
+                      SidebarAppearance.row.fill(Theme.rowSelection.color.opacity(0.55))
+                        .overlay(alignment: .leading) {
+                          Capsule().fill(Theme.link.color).frame(width: 2.5, height: 24)
+                        }
+                    }
+                  }
                 }
                 .buttonStyle(SidebarRowStyle(radius: 8))
+                .disabled(!item.available)
                 .accessibilityLabel(item.title)
                 .accessibilityValue(
                   [
-                    item.project, AgentAppearance.name(item.agent), item.detail,
-                    current == item.id ? "当前会话" : nil,
+                    item.project, AgentAppearance.name(item.agent), item.label,
+                    item.available && current == item.id ? "当前会话" : nil,
                   ].compactMap { $0 }.joined(separator: "，")
                 )
                 .accessibilityAddTraits(cursor == item.id ? .isSelected : [])
-                .help(item.title + "\n" + item.project)
+                .help(
+                  item.title + "\n" + item.project + "\n"
+                    + (item.available ? item.detail : "活动或进程已变化，请重新打开列表"))
               }
             }
           }
           .frame(height: CGFloat(min(items.count, 6)) * 48)
-          .onChange(of: items.map(\.id), initial: true) {
-            if let cursor { scroll.scrollTo(cursor) }
-          }
-          .onChange(of: cursor) { if let cursor { scroll.scrollTo(cursor) } }
+          .onChange(of: cursor, initial: true) { if let cursor { scroll.scrollTo(cursor) } }
         }
       }
     }
@@ -147,7 +180,10 @@ final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate, WorkspacePane
     hosting = ActivityHostingView(rootView: WorkspaceActivityView(content, filter: filter))
     super.init()
     hosting.owner = owner
-    hosting.rootView.visit = { [weak self] in self?.onVisit($0) }
+    hosting.rootView.visit = { [weak self] id in
+      guard let self, item(id) != nil else { return }
+      onVisit(id)
+    }
     hosting.rootView.close = { [weak self] in self?.close() }
     let controller = NSViewController()
     controller.view = hosting
@@ -157,12 +193,17 @@ final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate, WorkspacePane
     popover.delegate = self
   }
 
+  func item(_ id: UUID) -> WorkspaceActivityItem? {
+    hosting.rootView.items.first { $0.id == id && $0.available }
+  }
+
   func receive(_ content: WorkspaceSidebarContent) {
-    let previous = hosting.rootView
-    let items = content.activityItems(in: previous.filter)
-    guard previous.items != items || previous.current != content.selected else { return }
-    hosting.rootView.receive(items, selected: content.selected)
-    if previous.items.count != items.count { popover.contentSize = hosting.fittingSize }
+    var next = hosting.rootView
+    next.receive(content.activityItems(in: next.filter), selected: content.selected)
+    guard next.items != hosting.rootView.items || next.current != hosting.rootView.current else {
+      return
+    }
+    hosting.rootView = next
   }
 
   func show(in host: NSView, from anchor: NSView) {
@@ -192,8 +233,13 @@ private final class ActivityHostingView: NSHostingView<WorkspaceActivityView> {
       event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
     else { return false }
     switch event.keyCode {
-    case 125: rootView.move(by: 1)
-    case 126: rootView.move(by: -1)
+    case 125, 126:
+      let step = event.keyCode == 125 ? 1 : -1
+      owner?.holdPopoverKey(event.keyCode) { [weak self] in
+        guard let self, window?.isVisible == true else { return }
+        rootView.move(by: step)
+      }
+      rootView.move(by: step)
     case 36, 76:
       owner?.holdPopoverKey(event.keyCode)
       if !event.isARepeat, let id = rootView.cursor { rootView.visit(id) }

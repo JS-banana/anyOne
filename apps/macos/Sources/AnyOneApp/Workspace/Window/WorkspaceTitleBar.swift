@@ -55,6 +55,7 @@ final class WorkspaceTitleBarState {
   var showSystemMetrics = false
   var activity: WorkspaceSidebarContent.Activity.Badge?
   var backTitle: String?
+  var backIssue: String?
   var searching = false
   var hasTerminal = false
   @ObservationIgnored var openActivity: () -> Void = {}
@@ -78,6 +79,7 @@ struct WorkspaceTitleBar: View {
       let content = state.content
       let activity = state.activity
       let backTitle = state.backTitle
+      let backIssue = state.backIssue
       let searching = state.searching
       let slots = Layout(
         width: geometry.size.width, marked: instance.marker != nil,
@@ -127,24 +129,29 @@ struct WorkspaceTitleBar: View {
         }
         if let name = content.project {
           HStack(spacing: 6) {
-            if let backTitle {
+            if backTitle != nil || backIssue != nil {
               let expanded = pathWidth >= 260
+              let label = backTitle ?? "无法返回"
+              let hint = backIssue ?? "返回 \(label)"
+              let tint = backIssue == nil ? Theme.link.color : Theme.amber.color
               Button(action: state.goBack) {
                 HStack(spacing: 5) {
-                  Image(systemName: "arrow.uturn.backward")
+                  Image(
+                    systemName: backIssue == nil ? "arrow.uturn.backward" : "exclamationmark.circle"
+                  )
                   if expanded {
-                    Text(verbatim: backTitle).lineLimit(1).truncationMode(.middle)
+                    Text(verbatim: label).lineLimit(1).truncationMode(.middle)
                   }
                 }
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Theme.link.color)
+                .foregroundStyle(tint)
                 .padding(.horizontal, 6)
                 .frame(maxWidth: expanded ? 126 : 28, minHeight: 25)
-                .background(Theme.link.color.opacity(0.09), in: SidebarAppearance.row)
+                .background(tint.opacity(0.09), in: SidebarAppearance.row)
               }
               .buttonStyle(SidebarRowStyle(radius: 8))
-              .accessibilityLabel("返回 \(backTitle)")
-              .help("返回 \(backTitle)（⌘[）")
+              .accessibilityLabel(hint)
+              .help("\(hint)（⌘[）")
             }
             path(name)
             if state.hasTerminal && !searching && pathWidth >= 160 {

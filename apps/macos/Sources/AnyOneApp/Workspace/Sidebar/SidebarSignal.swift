@@ -29,7 +29,7 @@ struct BridgePoint: Equatable, Identifiable {
     name = group.name
     root = group.root
     let sessions = group.sessions
-    let requests = sessions.lazy.filter { $0.activity == .waiting }
+    let requests = sessions.lazy.filter { $0.reason == .request }
     let errors = sessions.lazy.filter { !$0.displaced && $0.status.failed }.count
     let unread = sessions.lazy.filter { $0.activity == .completed }.count
     let working = sessions.lazy.filter { $0.activity == .working }.count

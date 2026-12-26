@@ -4,6 +4,22 @@ import SwiftUI
 @MainActor
 final class WorkspaceSubcallDrawer: ThemePane {
   static let minimumWidth: CGFloat = 360
+
+  struct Source: Equatable {
+    let run: WorkspaceSidebarContent.Run
+    let title: String
+
+    init?(_ id: UUID, in snapshot: WorkspaceSnapshot) {
+      guard let parent = snapshot.sessions.first(where: { $0.id == id }),
+        WorkspacePresentation.canVisitActivity(parent)
+      else { return nil }
+      run = .init(parent)
+      let project = snapshot.projects.first { $0.id == parent.projectID }
+      title = [project?.name, WorkspacePresentation.title(parent)].compactMap { $0 }
+        .joined(separator: " › ")
+    }
+  }
+
   private(set) var call: WorkspaceSnapshot.Subcall
   private var buffer: WorkspaceSubcallLogBuffer
   private(set) var streams: [WorkspaceSubcallStream] = []
@@ -13,10 +29,15 @@ final class WorkspaceSubcallDrawer: ThemePane {
   var onStream: ((WorkspaceSubcallStream?) -> Void)?
   var onTimeline: (() -> Void)?
   var onNewSession: ((NSButton) -> Void)?
+  var onLocateParent: (() -> Void)?
   private(set) var timeline: WorkspaceSubcallTimeline?
   private var timelineView: NSHostingView<SubcallTimelineView>?
 
   private let heading = NSTextField(labelWithString: "")
+  private let process = NSTextField(labelWithString: "")
+  var source: Source? {
+    didSet { if source != oldValue { updateHeading() } }
+  }
   private let cwd = NSTextField(labelWithString: "")
   private let status = NSTextField(labelWithString: "")
   private var parentLabel: String?
@@ -34,7 +55,11 @@ final class WorkspaceSubcallDrawer: ThemePane {
   private let placeholder = NSTextField(labelWithString: "")
   private let logFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
 
-  init(call: WorkspaceSnapshot.Subcall, now: Date, parentLabel: String? = nil) {
+  init(
+    call: WorkspaceSnapshot.Subcall, now: Date, source: Source? = nil,
+    parentLabel: String? = nil
+  ) {
+    self.source = source
     self.call = call
     buffer = WorkspaceSubcallLogBuffer(id: call.id)
     // The terminal pane assigns the final frame in layout(). AppKit can lay
@@ -44,8 +69,10 @@ final class WorkspaceSubcallDrawer: ThemePane {
     setAccessibilityLabel("子调用详情")
 
     heading.font = .systemFont(ofSize: 14, weight: .semibold)
-    heading.lineBreakMode = .byTruncatingTail
+    heading.lineBreakMode = .byTruncatingMiddle
     heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    process.lineBreakMode = .byTruncatingMiddle
+    process.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     status.lineBreakMode = .byTruncatingTail
     status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     cwd.lineBreakMode = .byTruncatingMiddle
@@ -58,7 +85,7 @@ final class WorkspaceSubcallDrawer: ThemePane {
     closeButton.target = self
     closeButton.action = #selector(close)
 
-    for label in [cwd, status, warning, followNotice, placeholder] {
+    for label in [process, cwd, status, warning, followNotice, placeholder] {
       label.font = .systemFont(ofSize: 11)
       label.textColor = .secondaryLabelColor
     }
@@ -103,6 +130,18 @@ final class WorkspaceSubcallDrawer: ThemePane {
     let details = NSStackView(views: [
       header, cwd, status, warning, toolbar, followNotice, streamPicker,
     ])
+    if source != nil {
+      let locate = NSButton(title: "定位父会话", target: self, action: #selector(locateParent))
+      locate.controlSize = .small
+      locate.toolTip = "切换到此子调用所属的终端"
+      let context = NSStackView()
+      context.addView(process, in: .leading)
+      context.addView(locate, in: .trailing)
+      context.alignment = .centerY
+      context.setHuggingPriority(.required, for: .vertical)
+      details.insertArrangedSubview(context, at: 1)
+      context.widthAnchor.constraint(equalTo: header.widthAnchor).isActive = true
+    }
     details.orientation = .vertical
     details.alignment = .leading
     details.spacing = 7
@@ -222,12 +261,18 @@ final class WorkspaceSubcallDrawer: ThemePane {
       warning.isHidden = true
     }
 
-    let title =
-      WorkspacePresentation.subcallName(
-        call, observedModel: timeline?.model, observedEffort: timeline?.effort)
-      + " · PID \(call.pid)"
-    heading.stringValue = title
-    heading.toolTip = title
+    let name = WorkspacePresentation.subcallName(
+      call, includeAgent: source == nil, observedModel: timeline?.model,
+      observedEffort: timeline?.effort)
+    let title = name.isEmpty ? "PID \(call.pid)" : "\(name) · PID \(call.pid)"
+    if let source {
+      heading.stringValue = "\(source.title) › \(call.agentKind)"
+      process.stringValue = title
+      process.toolTip = title
+    } else {
+      heading.stringValue = title
+    }
+    heading.toolTip = heading.stringValue
   }
 
   func refreshTime(_ now: Date) {
@@ -402,6 +447,8 @@ final class WorkspaceSubcallDrawer: ThemePane {
   }
 
   @objc private func close() { onClose?() }
+
+  @objc private func locateParent() { onLocateParent?() }
 
   @objc private func choosePreset() {
     guard newSession.isEnabled else { return }

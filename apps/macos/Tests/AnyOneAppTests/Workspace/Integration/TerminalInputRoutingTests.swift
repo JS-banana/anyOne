@@ -222,8 +222,16 @@ extension WorkspaceIntegrationTests {
       try await poll { !terminal.hasPendingInput }
       #expect(bar.isHidden && window.firstResponder === terminal)
       try await waitForTerminalModes(runtime, readyText: [(core, "Error 二")])
+      let thirdPath = cwd.appendingPathComponent("another")
+      try FileManager.default.createDirectory(at: thirdPath, withIntermediateDirectories: true)
+      let outcome = try await submit(
+        .createTerminal(projectID: project.id, cwd: thirdPath.path), to: workspace)
+      guard case .session(let third) = outcome else { throw WorkspaceTestError.unexpectedOutcome }
       main.revealNotification(.init(session: second, subcall: nil))
       _ = try await waitForBinding(second, view: terminal, workspace: workspace)
+      main.revealNotification(.init(session: third, subcall: nil))
+      _ = try await waitForBinding(third, view: terminal, workspace: workspace)
+      #expect(main.returnSession?.id == first)
       try await poll { !terminal.hasPendingInput }
       #expect(main.perform(.returnFromActivity))
       _ = try await waitForBinding(first, view: terminal, workspace: workspace)

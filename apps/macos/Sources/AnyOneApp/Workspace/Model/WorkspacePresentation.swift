@@ -440,15 +440,18 @@ enum WorkspacePresentation {
   }
 
   static func subcallName(
-    _ call: WorkspaceSnapshot.Subcall, includeEffort: Bool = true,
+    _ call: WorkspaceSnapshot.Subcall, includeAgent: Bool = true, includeEffort: Bool = true,
     observedModel: String? = nil, observedEffort: String? = nil
   ) -> String {
     let model = observedModel ?? call.model
     let effort = AgentAppearance.effortBadge(
       kind: call.agentKind, model: model,
       effort: includeEffort ? observedEffort ?? call.effort : nil)
-    return [call.agentKind, AgentAppearance.displayedModel(model, showing: effort), effort]
-      .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    return [
+      includeAgent ? call.agentKind : nil, AgentAppearance.displayedModel(model, showing: effort),
+      effort,
+    ]
+    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
   }
 
   static func subcallDuration(_ call: WorkspaceSnapshot.Subcall, now: Date) -> String {
@@ -492,6 +495,20 @@ struct SubcallBranch: Identifiable {
 }
 
 struct WorkspaceSidebarContent: Equatable {
+  // A conversation can be relaunched under the same UUID. Activity rows
+  // and back navigation refer to the attachment or the retained final run.
+  struct Run: Equatable {
+    let id: UUID
+    let coreID: UInt64?
+    let finishedRunUS: Int64
+
+    init(_ session: WorkspaceSnapshot.Session) {
+      id = session.id
+      coreID = session.coreID
+      finishedRunUS = session.finishedRunUS
+    }
+  }
+
   struct Group: Equatable, Identifiable {
     let id: Int64
     let name: String
@@ -516,7 +533,8 @@ struct WorkspaceSidebarContent: Equatable {
   }
 
   struct Row: Equatable, Identifiable {
-    let id: UUID
+    let run: Run
+    var id: UUID { run.id }
     let title: String
     let agent: String
     let status: WorkspaceSessionStatus
@@ -528,11 +546,37 @@ struct WorkspaceSidebarContent: Equatable {
     let subcalls: [WorkspaceSnapshot.Subcall]
     let extraRunningSubcalls: Int
     let isDefault: Bool
-    var activity: Activity.Kind?
+    let reason: Activity.Reason?
+    var activity: Activity.Kind? { reason?.kind }
     var inShell = false
     var hasExited = false
     var displaced = false
     var archivableRun: WorkspaceSnapshot.FinishedRun?
+
+    func activityTarget(in filter: Activity.Kind? = nil) -> Activity.Target {
+      if case .warning(let id, _) = reason, filter == nil || filter == .waiting {
+        return .init(run: run, subcall: id)
+      }
+      return .init(run: run, subcall: nil)
+    }
+
+    func activityDetail(_ kind: Activity.Kind) -> String {
+      switch kind {
+      case .waiting:
+        switch reason {
+        case .error(let detail): return detail
+        case .warning(_, let warning):
+          let count = warningCount
+          return "子调用" + warning.shortReason + (count > 1 ? " · 共 \(count) 条" : "")
+        default: return status.text
+        }
+      case .completed:
+        let count = runningSubcalls
+        return count > 0 ? "本轮结束 · \(count) 个子调用运行中" : "本轮结束 · 未读"
+      case .working:
+        return status.running ? status.text : "子调用运行中"
+      }
+    }
 
     var directoryLabel: String? {
       guard let directory else { return nil }
@@ -580,6 +624,26 @@ struct WorkspaceSidebarContent: Equatable {
   struct Activity: Equatable {
     static let counterOrder: [Kind] = [.waiting, .working, .completed]
 
+    struct Target: Equatable {
+      let run: Run
+      let subcall: UInt64?
+    }
+
+    enum Reason: Equatable {
+      case request
+      case error(String)
+      case warning(UInt64, WorkspacePresentation.SubcallWarning)
+      case completed, working
+
+      var kind: Kind {
+        switch self {
+        case .request, .error, .warning: .waiting
+        case .completed: .completed
+        case .working: .working
+        }
+      }
+    }
+
     struct Badge: Equatable {
       let kind: Kind
       let count: Int
@@ -604,6 +668,7 @@ struct WorkspaceSidebarContent: Equatable {
     let waiting: [UUID]
     let working: [UUID]
     let completed: [UUID]
+    let ordered: [UUID]
     let selected: UUID?
 
     subscript(kind: Kind) -> [UUID] {
@@ -620,15 +685,16 @@ struct WorkspaceSidebarContent: Equatable {
       }
     }
 
-    var next: UUID? { badges.first.flatMap { next(in: $0.kind) } }
+    var next: UUID? { next(after: selected) }
 
-    func contains(_ id: UUID) -> Bool {
-      Kind.allCases.contains { self[$0].contains(id) }
+    func next(after current: UUID?) -> UUID? {
+      guard let next = WorkspacePresentation.cycle(ordered, from: current, by: 1),
+        next != current
+      else { return nil }
+      return next
     }
 
-    func next(in kind: Kind) -> UUID? {
-      WorkspacePresentation.cycle(self[kind], from: selected, by: 1)
-    }
+    func contains(_ id: UUID) -> Bool { ordered.contains(id) }
   }
 
   let activity: Activity
@@ -650,7 +716,9 @@ struct WorkspaceSidebarContent: Equatable {
     daemonUpdating = snapshot?.daemonUpdating ?? false
     daemonAliveSessionsValid = snapshot?.daemonAliveSessionsValid ?? false
     let rows = Dictionary(grouping: snapshot?.sessions ?? [], by: \.projectID)
-    var waiting: [UUID] = []
+    var requests: [UUID] = []
+    var errors: [UUID] = []
+    var warnings: [UUID] = []
     var working: [UUID] = []
     var completed: [UUID] = []
     let defaults = Set((snapshot?.profiles ?? []).filter(\.isDefault).map(\.id))
@@ -662,28 +730,45 @@ struct WorkspaceSidebarContent: Equatable {
         sessions: (rows[project.id] ?? []).map { session in
           let status = WorkspaceSessionStatus(session.displayedStatus, unread: session.unread)
           let calls = snapshot?.subcallsBySession[session.id] ?? []
-          var category: Activity.Kind?
+          var reason: Activity.Reason?
           if WorkspacePresentation.canVisitActivity(session) {
-            // A running child can coexist with a request or unread result.
-            // Chips count both, but the list shows the parent only once.
+            // Counters can overlap. The combined list and keyboard shortcut
+            // use the most urgent active reason, once per parent.
             if status.running || session.extraRunningSubcalls > 0
               || calls.contains(where: \.isRunning)
             {
               working.append(session.id)
-              category = .working
+              reason = .working
+            }
+            if status.unreadResult {
+              completed.append(session.id)
+              reason = .completed
             }
             if status.needsInput {
-              waiting.append(session.id)
-              category = .waiting
-            } else if status.unreadResult {
-              completed.append(session.id)
-              category = .completed
+              requests.append(session.id)
+              reason = .request
+            } else if status.failed {
+              errors.append(session.id)
+              if let signal = session.exitSignal {
+                reason = .error("已退出 · 信号 \(signal)")
+              } else if let code = session.exitCode {
+                reason = .error("已退出 · 退出码 \(code)")
+              } else {
+                reason = .error(session.coreID == nil ? "程序报错" : "运行中报错")
+              }
+            } else {
+              for call in calls {
+                guard let warning = WorkspacePresentation.subcallWarning(call) else { continue }
+                warnings.append(session.id)
+                reason = .warning(call.id, warning)
+                break
+              }
             }
           }
           let close = WorkspacePresentation.closeAction(for: session, calls: calls)
           let title = WorkspacePresentation.title(session)
           return Row(
-            id: session.id, title: title,
+            run: Run(session), title: title,
             agent: session.displayedAgent,
             status: status,
             closeTitle: close?.title,
@@ -696,15 +781,19 @@ struct WorkspaceSidebarContent: Equatable {
             extraRunningSubcalls: session.extraRunningSubcalls,
             isDefault: session.shellAgent == nil
               && session.profileID.map(defaults.contains) == true,
-            activity: category,
+            reason: reason,
             inShell: session.shellAgent != nil, hasExited: session.finishedRunUS > 0,
             displaced: session.displaced,
             archivableRun: close == .archive ? session.finishedRun : nil)
         })
     }
     bridge = showCompanion ? groups.map(BridgePoint.init) : []
+    let waiting = requests + errors + warnings
+    var seen = Set<UUID>()
+    let ordered = (waiting + completed + working).filter { seen.insert($0).inserted }
     activity = Activity(
-      waiting: waiting, working: working, completed: completed, selected: selected)
+      waiting: waiting, working: working, completed: completed, ordered: ordered, selected: selected
+    )
 
     // Only identical titles within a project need a hint. Its position is
     // the one used by the window's shortcuts, never part of the saved name.

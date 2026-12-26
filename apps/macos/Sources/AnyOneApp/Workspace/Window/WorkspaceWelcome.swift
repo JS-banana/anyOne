@@ -4,14 +4,12 @@ import SwiftUI
 struct WorkspaceWelcome: View {
   struct Entry: Equatable, Identifiable {
     let row: WorkspaceSidebarContent.Row
-    let coreID: UInt64?
-    let finishedRunUS: Int64
     let lifecycle: UInt32
     var id: UUID { row.id }
     var needsAttention: Bool { row.activity == .waiting || row.activity == .completed }
 
     func matches(_ session: WorkspaceSnapshot.Session) -> Bool {
-      session.id == id && session.coreID == coreID && session.finishedRunUS == finishedRunUS
+      WorkspaceSidebarContent.Run(session) == row.run
         && session.lifecycle == lifecycle && !session.displaced && !session.verifyingExit
     }
   }
@@ -23,7 +21,10 @@ struct WorkspaceWelcome: View {
     let attention: [Entry]
     let recent: [Entry]
 
-    init(_ group: WorkspaceSidebarContent.Group, in snapshot: WorkspaceSnapshot) {
+    init(
+      _ group: WorkspaceSidebarContent.Group, in snapshot: WorkspaceSnapshot,
+      activity: WorkspaceSidebarContent.Activity
+    ) {
       id = group.id
       name = group.name
       root = group.root
@@ -32,13 +33,11 @@ struct WorkspaceWelcome: View {
         guard let session = sessions[row.id], !row.displaced, !session.verifyingExit,
           session.lifecycle != AnyoneClosing.rawValue
         else { return nil }
-        return Entry(
-          row: row, coreID: session.coreID, finishedRunUS: session.finishedRunUS,
-          lifecycle: session.lifecycle)
+        return Entry(row: row, lifecycle: session.lifecycle)
       }
-      attention =
-        entries.filter { $0.row.activity == .waiting }
-        + entries.filter { $0.row.activity == .completed }
+      let pending = Dictionary(
+        uniqueKeysWithValues: entries.filter(\.needsAttention).map { ($0.id, $0) })
+      attention = activity.ordered.compactMap { pending[$0] }
       recent = Array(
         entries.filter { !$0.needsAttention }
           .sorted { $0.row.lastActive > $1.row.lastActive }.prefix(3))
@@ -140,7 +139,7 @@ struct WorkspaceWelcome: View {
         .padding(.horizontal, 9).padding(.bottom, 4)
         ForEach(entries) { entry in
           let row = entry.row
-          let status = row.status.unreadResult ? "本轮结束 · 未读" : row.status.text
+          let status = row.activity.map(row.activityDetail) ?? row.status.text
           let detail = [
             AgentAppearance.name(row.agent), status, row.directory?.description,
             row.lastActive.formatted(date: .abbreviated, time: .shortened),
@@ -155,12 +154,14 @@ struct WorkspaceWelcome: View {
                 Text(verbatim: row.title)
                   .font(.system(size: 13, weight: row.unread ? .semibold : .medium))
                 HStack(spacing: 4) {
-                  Text(status).fixedSize()
+                  Text(status).layoutPriority(1)
                     .foregroundStyle(
-                      row.status.running
-                        ? Theme.highlight.color
-                        : row.status.ready || row.status.hollow
-                          ? Theme.neutral.color : row.status.tone.color)
+                      row.activityTarget().subcall != nil
+                        ? Theme.amber.color
+                        : row.status.running
+                          ? Theme.highlight.color
+                          : row.status.ready || row.status.hollow
+                            ? Theme.neutral.color : row.status.tone.color)
                   if let directory = row.directoryLabel {
                     Text(verbatim: "·  \(directory)").truncationMode(.middle)
                   }
