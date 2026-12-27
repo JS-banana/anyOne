@@ -341,9 +341,17 @@ extension WorkspaceIntegrationTests {
     }
   }
 
-  @Test(arguments: [.close, .choosePreset, .history, .find, nil] as [WorkspaceShortcut.Action?])
+  enum AfterReopen {
+    case shortcut(WorkspaceShortcut.Action)
+    case search, clearSearch, compose
+  }
+
+  @Test(arguments: [
+    AfterReopen.shortcut(.close), .shortcut(.choosePreset), .shortcut(.history),
+    .shortcut(.find), .search, .clearSearch, .compose,
+  ])
   @MainActor func aLateReopenCannotReplaceANewerDialogOrActivateAnotherShell(
-    _ next: WorkspaceShortcut.Action?
+    _ next: AfterReopen
   ) async throws {
     _ = NSApplication.shared
     let native = VisibleWorkspaceWindow(
@@ -362,16 +370,28 @@ extension WorkspaceIntegrationTests {
       try #require(main.perform(.newTerminal))
       try await poll { main.selectedSession?.coreID != nil && main.canReopenLatest && main.canFind }
       let active = try #require(main.selectedSession)
-      if let next {
+      if case .shortcut(let action) = next {
         try #require(main.perform(.reopenLatest))
-        try #require(main.perform(next))
+        try #require(main.perform(action))
       } else {
         // An in-place edit of the original popup also owns its focus.
         main.openHistory()
         let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
         try await poll { !history.state.loading }
+        let content = try #require(panel(WorkspaceHistoryContent.self, in: history))
+        let field = content.searchField
+        field.selectText(nil)
+        let editor = try #require(field.currentEditor() as? NSTextView)
         history.state.open(second)
-        history.state.search("new search")
+        if case .compose = next {
+          editor.setMarkedText(
+            "zhongwen", selectedRange: NSRange(location: 8, length: 0),
+            replacementRange: editor.selectedRange())
+          try #require(editor.hasMarkedText() && history.state.filter.isEmpty)
+        } else {
+          history.state.search("new search")
+          if case .clearSearch = next { history.state.search("") }
+        }
       }
       #expect(!main.canReopenLatest)
       defer {
@@ -385,13 +405,18 @@ extension WorkspaceIntegrationTests {
       let resumed = try #require(workspace.snapshot?.sessions.first { $0.id != active.id })
       #expect(resumed.lifecycle == AnyoneDormant.rawValue && resumed.coreID == nil)
       switch next {
-      case .close: #expect(native.attachedSheet != nil)
-      case .choosePreset: #expect(main.pickingProfile)
-      case .history: #expect(main.panels.open[.history] != nil)
-      case nil:
+      case .shortcut(.close): #expect(native.attachedSheet != nil)
+      case .shortcut(.choosePreset): #expect(main.pickingProfile)
+      case .shortcut(.history): #expect(main.panels.open[.history] != nil)
+      case .search, .clearSearch, .compose:
         let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
-        #expect(history.state.filter == "new search")
-      case .find: #expect(!main.findBar.isHidden)
+        if case .search = next { #expect(history.state.filter == "new search") }
+        if case .compose = next {
+          let content = try #require(panel(WorkspaceHistoryContent.self, in: history))
+          let editor = try #require(content.searchField.currentEditor() as? NSTextView)
+          #expect(editor.hasMarkedText() && editor.string == "zhongwen")
+        }
+      case .shortcut(.find): #expect(!main.findBar.isHidden)
       default: Issue.record("Unexpected shortcut")
       }
     }

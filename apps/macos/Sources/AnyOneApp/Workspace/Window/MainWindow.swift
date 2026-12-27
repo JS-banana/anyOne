@@ -1995,7 +1995,7 @@ extension MainWindow {
   }
 
   func reopenSession(_ id: UUID?) {
-    guard let workspace, !historyReopening else { return }
+    guard let workspace, !historyReopening, historyPopover?.composing != true else { return }
     if let id, let history = historyPopover?.state,
       let item = history.rows.first(where: { $0.id == id }), item.recovery.needsReview
     {
@@ -2017,7 +2017,7 @@ extension MainWindow {
     historyPopover?.state.setReopenError(nil)
     let revision = advanceSelectionRevision()
     let source = historyPopover
-    let filter = source?.state.filter
+    let filterRevision = source?.state.filterRevision
     workspace.submit(.reopenSession(id)) { [weak self] result in
       guard let self else { return }
       self.historyReopening = false
@@ -2026,7 +2026,7 @@ extension MainWindow {
       // the returned row dormant and leave the newer interaction intact.
       guard self.selectionRevision == revision, self.window.isVisible,
         self.window.attachedSheet == nil, self.historyPopover === source,
-        source?.state.filter == filter
+        source?.composing != true, source?.state.filterRevision == filterRevision
       else { return }
       switch result {
       case .success(.session(let id)):

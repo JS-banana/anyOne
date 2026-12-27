@@ -27,6 +27,8 @@ final class WorkspaceHistoryState {
   @ObservationIgnored var onClose: () -> Void = {}
   @ObservationIgnored var onResize: () -> Void = {}
   @ObservationIgnored private var queryRevision: UInt64 = 0
+  // A background refresh of the same filter does not replace a user action.
+  @ObservationIgnored private(set) var filterRevision: UInt64 = 0
   @ObservationIgnored private(set) var searchTask: Task<Void, Never>?
 
   init(now: Date = Date()) { self.now = now }
@@ -52,6 +54,7 @@ final class WorkspaceHistoryState {
   func search(_ filter: String, debounce: Bool = false) {
     searchTask?.cancel()
     if self.filter != filter {
+      filterRevision &+= 1
       rows = []
       selected = nil
       selectFirstResult = true
@@ -322,10 +325,12 @@ final class WorkspaceHistoryContent: ThemePane, NSSearchFieldDelegate {
         + WorkspaceHistoryView.height(for: state))
   }
 
+  var composing: Bool {
+    (searchField.currentEditor() as? NSTextView)?.hasMarkedText() == true
+  }
+
   func controlTextDidChange(_ notification: Notification) {
-    guard (searchField.currentEditor() as? NSTextView)?.hasMarkedText() != true else {
-      return
-    }
+    guard !composing else { return }
     state.search(searchField.stringValue, debounce: true)
   }
 
@@ -335,9 +340,7 @@ final class WorkspaceHistoryContent: ThemePane, NSSearchFieldDelegate {
   }
 
   func handle(_ event: NSEvent) -> Bool {
-    guard (searchField.currentEditor() as? NSTextView)?.hasMarkedText() != true else {
-      return false
-    }
+    guard !composing else { return false }
     return state.handle(event)
   }
 }
@@ -367,6 +370,7 @@ final class WorkspaceHistoryPopover: NSObject, NSPopoverDelegate, WorkspacePanel
   }
 
   var isKeyWindow: Bool { content.window?.isKeyWindow == true }
+  var composing: Bool { content.composing }
 
   func show(from anchor: NSView) {
     state.owner = anchor.window as? WorkspaceWindow
