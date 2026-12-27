@@ -30,7 +30,8 @@ struct CompanionTests {
 
   @Test func noticesShowOnlyAllowedLabelsAndAreBoundToTheOriginalAttachment() throws {
     let done = row(a, AnyoneReady.rawValue, unread: true)
-    let waiting = row(b, AnyoneWaitingPermission.rawValue, core: 20)
+    var waiting = row(b, AnyoneWaitingPermission.rawValue, core: 20)
+    waiting.runUS = 101
     let batch = snapshot([done, waiting])
     let now = Date()
     let notice = try #require(CompanionNotice(.waiting(b), in: batch, now: now))
@@ -39,8 +40,18 @@ struct CompanionTests {
     let finished = try #require(CompanionNotice(.finished(a, 720), in: batch, now: now))
     #expect(finished.message == "pi 已完成 · 12 分钟" && finished.pose == .finished)
     #expect(CompanionNotice(.finished(a, 720), in: snapshot([done], focused: a), now: now) == nil)
-    let replaced = row(b, AnyoneWaitingPermission.rawValue, core: 21)
+    #expect(notice.target == .init(session: b, runUS: 101, subcall: nil))
+    var stalled = batch
+    stalled.subcallsBySession[b] = [
+      .make(id: 7, session: b, warning: AnyoneSubcallWarningWaitingStdin.rawValue)
+    ]
+    let child = try #require(CompanionNotice(.stalled(b, 7), in: stalled, now: now))
+    #expect(child.target == .init(session: b, runUS: 101, subcall: 7))
+    var replaced = row(b, AnyoneWaitingPermission.rawValue, core: 21)
+    replaced.runUS = waiting.runUS
     #expect(CompanionNotice(.waiting(b), in: snapshot([replaced]), now: now) != notice)
+    waiting.runUS += 1
+    #expect(CompanionNotice(.waiting(b), in: snapshot([waiting]), now: now) != notice)
     let invalid = row(b, AnyoneWaitingAuth.rawValue, agent: "do not display /path")
     #expect(CompanionNotice(.waiting(b), in: snapshot([invalid]), now: now) == nil)
     let pending = WorkspaceSidebarContent(snapshot: snapshot([done]))
@@ -105,8 +116,9 @@ struct CompanionTests {
     let input = TerminalView(argv: [])
     let main = MainWindow(size: NSSize(width: 800, height: 540), terminal: input)
     defer { main.window.close() }
-    let source = snapshot(
-      [row(a, AnyoneReady.rawValue), row(b, AnyoneWaitingQuestion.rawValue, core: 20)], focused: a)
+    var waiting = row(b, AnyoneWaitingQuestion.rawValue, core: 20)
+    waiting.runUS = 101
+    let source = snapshot([row(a, AnyoneReady.rawValue), waiting], focused: a)
     main.showSnapshot(source, selected: a, collapsed: [], now: Date(), preview: nil)
     #expect(main.nextActivity == b)
     input.setMarkedText(
@@ -118,6 +130,7 @@ struct CompanionTests {
     main.visitBridge(other)
     main.jumpToActivity(.waiting)
     main.visitActivity(b)
+    #expect(!main.revealNotification(.init(session: b, runUS: waiting.runUS, subcall: nil)))
     main.performCompanionAction(.waiting)
     main.performCompanionAction(.locate)
     #expect(main.selection == a && input.hasMarkedText())
@@ -232,6 +245,14 @@ struct CompanionTests {
       contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
     owner.isReleasedWhenClosed = false
     defer { owner.close() }
+    var pending = row(a, AnyoneWaitingPermission.rawValue, core: nil)
+    pending.runUS = 101
+    var reconnecting = WorkspaceActivityView(WorkspaceSidebarContent(snapshot: snapshot([pending])))
+    pending.runUS += 1
+    reconnecting.receive(
+      WorkspaceSidebarContent(snapshot: snapshot([pending])).activityItems(), selected: nil)
+    #expect(reconnecting.items.first?.available == false)
+
     let panel = WorkspaceActivityPopover(content: initial, owner: owner)
     var visited: [UUID] = []
     panel.onVisit = { visited.append($0) }
@@ -360,33 +381,37 @@ struct CompanionTests {
     _ = NSApplication.shared
     let main = MainWindow(size: .init(width: 900, height: 560), instance: .isolated(51))
     defer { main.window.close() }
-    let log = row(a, AnyoneReady.rawValue, agent: "shell")
-    let first = row(b, AnyoneWaitingPermission.rawValue, core: 20)
+    var log = row(a, AnyoneReady.rawValue, agent: "shell")
+    log.runUS = 101
+    var first = row(b, AnyoneWaitingPermission.rawValue, core: 20)
+    first.runUS = 102
     let second = row(UUID(), AnyoneWaitingQuestion.rawValue, core: 30)
     let source = snapshot([log, first, second], focused: a)
     main.showSnapshot(source, selected: a, collapsed: [], now: Date(), preview: nil)
+    #expect(!main.revealNotification(.init(session: second.id, runUS: 0, subcall: nil)))
     main.jumpToActivity()
     #expect(main.selection == b && main.returnSession?.id == a)
     main.jumpToActivity()
     #expect(main.selection == second.id && main.returnSession?.id == a)
     main.returnFromActivity()
     #expect(main.selection == a && main.returnSession == nil)
-    main.revealNotification(.init(session: b, subcall: nil))
+    main.revealNotification(.init(session: b, runUS: first.runUS, subcall: nil))
     #expect(main.returnSession?.id == a)
     main.selectSession(second.id)
     #expect(main.returnSession == nil)
 
-    for unavailable in [
+    for var unavailable in [
       row(a, AnyoneDormant.rawValue, core: nil), row(a, AnyoneReady.rawValue, core: 40),
-      row(a, AnyoneReady.rawValue, displaced: true),
+      row(a, AnyoneReady.rawValue, displaced: true), row(a, AnyoneClosing.rawValue),
     ] {
+      unavailable.runUS = log.runUS
       main.showSnapshot(source, selected: a, collapsed: [], now: Date(), preview: nil)
       main.jumpToActivity()
       main.updateWorkspace(snapshot([unavailable, first, second]))
       #expect(main.returnSession == nil)
       #expect(main.titleBarState.backIssue != nil)
       if !WorkspacePresentation.canVisitActivity(unavailable) {
-        main.revealNotification(.init(session: a, subcall: nil))
+        #expect(!main.revealNotification(.init(session: a, runUS: log.runUS, subcall: nil)))
         #expect(main.selection == b)
       }
       main.updateWorkspace(source)
@@ -394,6 +419,21 @@ struct CompanionTests {
       #expect(main.selection == b && main.returnSession == nil)
       #expect(main.titleBarState.backIssue == nil)
     }
+  }
+
+  @Test func notificationRejectsThePreviousRunWhileRecoveryIsStarting() {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 820, height: 560), instance: .isolated(51))
+    defer { main.window.close() }
+    let input = row(a, AnyoneReady.rawValue)
+    var pending = row(b, AnyoneStarting.rawValue, core: nil)
+    // Recovery publishes Starting before dispatch_spawn records the new timestamp.
+    pending.runUS = 101
+    main.showSnapshot(
+      snapshot([input, pending]), selected: a, collapsed: [], now: Date(), preview: nil)
+    let old = WorkspaceNotificationTarget(session: b, runUS: pending.runUS, subcall: nil)
+    let accepted = main.revealNotification(old)
+    #expect(!accepted && main.selection == a && main.returnSession == nil)
   }
 
   @Test func activityPanelKeepsTheKeyboardTargetByIdentityWithoutSelectingOnPreview() throws {

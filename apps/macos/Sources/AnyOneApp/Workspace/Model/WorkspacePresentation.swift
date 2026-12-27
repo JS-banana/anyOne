@@ -516,14 +516,16 @@ struct SubcallBranch: Identifiable {
 
 struct WorkspaceSidebarContent: Equatable {
   // A conversation can be relaunched under the same UUID. Activity rows
-  // and back navigation refer to the attachment or the retained final run.
+  // and back navigation also pin the dispatch while attachment is pending.
   struct Run: Equatable {
     let id: UUID
+    let runUS: Int64
     let coreID: UInt64?
     let finishedRunUS: Int64
 
     init(_ session: WorkspaceSnapshot.Session) {
       id = session.id
+      runUS = session.runUS
       coreID = session.coreID
       finishedRunUS = session.finishedRunUS
     }

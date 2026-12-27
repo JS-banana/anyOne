@@ -408,8 +408,11 @@ fn agy_first_auth_report_is_exempt_until_the_first_idle() {
         Arc::default(),
         f.home.clone(),
         Arc::new(move |event| {
-            if let Event::Notification(id, note, _) = event {
-                notify.send((id, note.body.clone())).unwrap();
+            if let Event::Notification {
+                uuid, run_us, note, ..
+            } = event
+            {
+                notify.send((uuid, run_us, note.body.clone())).unwrap();
             }
         }),
     );
@@ -457,7 +460,14 @@ fn agy_first_auth_report_is_exempt_until_the_first_idle() {
     state.runtime.write(id, b"\n").unwrap();
     apply(&mut state, 500);
     assert_eq!(row(&f.home, uuid).state, "WaitingAuth");
-    assert_eq!(notices.try_recv().unwrap(), (uuid, "agy · 等你登录".into()));
+    assert_eq!(
+        notices.try_recv().unwrap(),
+        (
+            uuid,
+            state.sessions[index].run_us(),
+            "agy · 等你登录".into()
+        )
+    );
     assert!(notices.try_recv().is_err());
 }
 
@@ -560,8 +570,17 @@ fn delayed_focus_commands_use_the_event_clock_between_frames() {
         Arc::default(),
         f.home.clone(),
         Arc::new(move |event| {
-            if let Event::Notification(_, note, _) = event {
-                observed.lock().unwrap().push(note.body.clone());
+            if let Event::Notification {
+                uuid,
+                run_us,
+                note,
+                subcall: None,
+            } = event
+            {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((uuid, run_us, note.body.clone()));
             }
         }),
     );
@@ -598,8 +617,27 @@ fn delayed_focus_commands_use_the_event_clock_between_frames() {
             },
         )
         .unwrap();
-    assert_eq!(&*notifications.lock().unwrap(), &["claude · 等你确认权限"]);
-    assert!(state.sessions[state.index(uuid).unwrap()].row.unread);
+    let index = state.index(uuid).unwrap();
+    assert!(state.sessions[index].row.unread);
+    let first = state.sessions[index].run_us();
+    // The same conversation can be dispatched again before the UI handles either event.
+    state.sessions[index].row.dispatched_at = Some(first + 1);
+    state
+        .apply_statuses(
+            index,
+            &Summary {
+                status_changes: vec![report(1, 0, 35), report(3, 1, 40)],
+                ..Summary::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        &*notifications.lock().unwrap(),
+        &[
+            (uuid, first, "claude · 等你确认权限".into()),
+            (uuid, first + 1, "claude · 等你确认权限".into()),
+        ]
+    );
 }
 
 #[test]
@@ -920,8 +958,14 @@ fn activity_watermark_preserves_delayed_auth_and_checks_each_terminal_notificati
         Arc::default(),
         f.home.clone(),
         Arc::new(move |event| {
-            if let Event::Notification(_, note, _) = event {
-                captured.lock().unwrap().push(note.body.clone());
+            if let Event::Notification {
+                run_us,
+                note,
+                subcall: None,
+                ..
+            } = event
+            {
+                captured.lock().unwrap().push((run_us, note.body.clone()));
             }
         }),
     );
@@ -991,10 +1035,8 @@ fn activity_watermark_preserves_delayed_auth_and_checks_each_terminal_notificati
             },
         )
         .unwrap();
-    assert_eq!(
-        &*notices.lock().unwrap(),
-        &["claude · 有新通知", "claude · 有新通知"]
-    );
+    let expected = (state.sessions[0].run_us(), "claude · 有新通知".into());
+    assert_eq!(&*notices.lock().unwrap(), &[expected.clone(), expected]);
     state.sessions[0].pending_auth = None;
     state.trim_foreground(at(35));
     assert_eq!(state.foreground, [(at(30), None)]);

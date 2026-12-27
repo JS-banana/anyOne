@@ -93,6 +93,21 @@ fn session_notification(agent: &str, status: &str) -> Notification {
     }
 }
 
+impl model::Session {
+    pub(super) fn notification<'a>(
+        &self,
+        note: &'a Notification,
+        subcall: Option<u64>,
+    ) -> Event<'a> {
+        Event::Notification {
+            uuid: self.uuid,
+            run_us: self.run_us(),
+            note,
+            subcall,
+        }
+    }
+}
+
 impl State {
     pub(super) fn set_reading_window(&mut self, visible: bool, at: Instant) {
         self.reading_window_visible = visible;
@@ -237,11 +252,9 @@ impl State {
                 if notification.has_user_input
                     && foreground_at(&self.foreground, notification.at) != Some(s.uuid)
                 {
-                    (self.events)(Event::Notification(
-                        s.uuid,
-                        &session_notification(&s.row.agent_kind, "有新通知"),
-                        None,
-                    ));
+                    (self.events)(
+                        s.notification(&session_notification(&s.row.agent_kind, "有新通知"), None),
+                    );
                 }
             }
         }
@@ -398,11 +411,7 @@ impl State {
         }
         let s = &self.sessions[index];
         for body in notifications {
-            (self.events)(Event::Notification(
-                s.uuid,
-                &session_notification(&s.row.agent_kind, body),
-                None,
-            ));
+            (self.events)(s.notification(&session_notification(&s.row.agent_kind, body), None));
         }
         Ok(())
     }

@@ -82,9 +82,14 @@ enum WorkspaceDiagnostic: Sendable {
   case storeRebuilt, daemonDisconnected
 }
 
-struct WorkspaceNotification: Sendable {
+struct WorkspaceNotificationTarget: Equatable, Sendable {
   let session: UUID
+  let runUS: Int64
   let subcall: UInt64?
+}
+
+struct WorkspaceNotification: Sendable {
+  let target: WorkspaceNotificationTarget
   let title: String
   let body: String
 }
@@ -195,14 +200,13 @@ final class WorkspaceCallbacks: Sendable {
     case UInt32(AnyoneWorkspaceDaemonDisconnected.rawValue):
       copied = .diagnostic(.daemonDisconnected)
     case UInt32(AnyoneWorkspaceNotification.rawValue):
-      guard borrowed.has_uuid, let title = copy(borrowed.notification_title),
-        let body = copy(borrowed.notification_body)
+      guard borrowed.has_uuid, borrowed.notification_run_us > 0,
+        let title = copy(borrowed.notification_title), let body = copy(borrowed.notification_body)
       else { return }
-      copied = .notification(
-        WorkspaceNotification(
-          session: UUID(uuid: borrowed.uuid.bytes),
-          subcall: borrowed.notification_subcall_id == 0 ? nil : borrowed.notification_subcall_id,
-          title: title, body: body))
+      let target = WorkspaceNotificationTarget(
+        session: UUID(uuid: borrowed.uuid.bytes), runUS: borrowed.notification_run_us,
+        subcall: borrowed.notification_subcall_id == 0 ? nil : borrowed.notification_subcall_id)
+      copied = .notification(WorkspaceNotification(target: target, title: title, body: body))
     case UInt32(AnyoneWorkspaceSubcallLog.rawValue):
       guard let log = borrowed.subcall_log.flatMap({ WorkspaceSubcallLog($0.pointee) }) else {
         return
@@ -225,7 +229,7 @@ final class WorkspaceCallbacks: Sendable {
   }
 }
 
-private let onWorkspaceEvent:
+let onWorkspaceEvent:
   @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<AnyoneWorkspaceEvent>?) -> Void = {
     ctx, event in
     guard let ctx, let event else { return }

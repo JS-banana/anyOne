@@ -299,14 +299,28 @@ extension WorkspaceIntegrationTests {
       try await poll { !terminal.hasPendingInput }
       #expect(bar.isHidden && window.firstResponder === terminal)
       try await waitForTerminalModes(runtime, readyText: [(core, "Error 二")])
-      let thirdPath = cwd.appendingPathComponent("another")
+      let thirdPath = URL(filePath: project.root).deletingLastPathComponent().appending(
+        path: "another")
       try FileManager.default.createDirectory(at: thirdPath, withIntermediateDirectories: true)
+      let added = try await submit(.addProject(thirdPath.path), to: workspace)
+      guard case .project(let other) = added else { throw WorkspaceTestError.unexpectedOutcome }
+      try #require(other != project.id)
       let outcome = try await submit(
-        .createTerminal(projectID: project.id, cwd: thirdPath.path), to: workspace)
+        .createTerminal(projectID: other, cwd: thirdPath.path), to: workspace)
       guard case .session(let third) = outcome else { throw WorkspaceTestError.unexpectedOutcome }
-      main.revealNotification(.init(session: second, subcall: nil))
-      _ = try await waitForBinding(second, view: terminal, workspace: workspace)
-      main.revealNotification(.init(session: third, subcall: nil))
+      let secondRun = try #require(workspace.snapshot?.sessions.first { $0.id == second }?.runUS)
+      let thirdRun = try #require(workspace.snapshot?.sessions.first { $0.id == third }?.runUS)
+      main.revealNotification(.init(session: second, runUS: secondRun, subcall: nil))
+      let bound = try await waitForBinding(second, view: terminal, workspace: workspace)
+      // Only the call is synthetic. Check the real input binding before another snapshot.
+      var snapshot = try #require(workspace.snapshot)
+      let call = WorkspaceSnapshot.Subcall.make(session: third)
+      snapshot.subcallsBySession[third] = [call]
+      main.updateWorkspace(snapshot)
+      #expect(main.revealNotification(.init(session: third, runUS: thirdRun, subcall: call.id)))
+      #expect(main.subcallDrawer?.call.id == call.id && main.returnSession?.id == first)
+      #expect(main.selection == second && terminal.inputSession?.id == bound)
+      main.revealNotification(.init(session: third, runUS: thirdRun, subcall: nil))
       _ = try await waitForBinding(third, view: terminal, workspace: workspace)
       #expect(main.returnSession?.id == first)
       try await poll { !terminal.hasPendingInput }

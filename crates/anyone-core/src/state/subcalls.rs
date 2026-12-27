@@ -112,6 +112,7 @@ struct Call {
     id: u64,
     parent_id: Option<u64>,
     session: Uuid,
+    parent_run_us: Option<i64>,
     process: Fingerprint,
     details: Details,
     tracking: Tracking,
@@ -169,6 +170,7 @@ impl Call {
             id,
             parent_id: None,
             session,
+            parent_run_us: None,
             process,
             details,
             tracking,
@@ -1109,20 +1111,26 @@ impl State {
         let foreground = self.app_active && self.system.window_visible && self.companion.is_some();
         for call in &mut self.subcalls.calls {
             let reasons = call.announced.take(call.detected);
-            if reasons.iter().all(Option::is_none) {
+            let alert = (foreground || background)
+                && self.inventory.known
+                && call.tracking.confirmed()
+                && reasons.iter().any(Option::is_some);
+            // Bind at discovery, even when alerts are off. A retained call may
+            // report a late warning after the parent UUID has been relaunched.
+            if !alert && call.parent_run_us.is_some() {
                 continue;
             }
-            if (!foreground && !background)
-                || !self.inventory.known
-                || !call.tracking.confirmed()
-                || !self.sessions.iter().any(|s| {
-                    s.uuid == call.session
-                        && s.core_id.is_some()
-                        && !s.replaying
-                        && !s.displaced
-                        && !s.row.closing
-                        && !s.ended()
-                })
+            let Some(parent) = self.sessions.iter().find(|s| s.uuid == call.session) else {
+                continue;
+            };
+            let run_us = parent.run_us();
+            if *call.parent_run_us.get_or_insert(run_us) != run_us
+                || !alert
+                || parent.core_id.is_none()
+                || parent.replaying
+                || parent.displaced
+                || parent.row.closing
+                || parent.ended()
             {
                 continue;
             }
@@ -1136,8 +1144,7 @@ impl State {
                 continue;
             }
             for reason in reasons.into_iter().flatten() {
-                (self.events)(Event::Notification(
-                    call.session,
+                (self.events)(parent.notification(
                     &Notification {
                         title: "子调用提醒".into(),
                         body: format!("{} · {reason}", call.details.agent.as_str()),

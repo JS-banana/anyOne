@@ -4,6 +4,7 @@ import Darwin
 import Dispatch
 import Foundation
 import Testing
+import UserNotifications
 
 @testable import AnyOneApp
 
@@ -131,7 +132,7 @@ struct WorkspaceIntegrationTests {
             #"""
             #!/bin/sh
             IFS= read -r input
-            printf '\033]777;notify;Fixture;First live message\007'
+            printf '\033]2;private title\007\033]777;notify;%s;%s\007' "$PWD" "$input"
             IFS= read -r finish
             """#, in: home, name: "fake-shell")
           return (daemon, project)
@@ -146,6 +147,8 @@ struct WorkspaceIntegrationTests {
       let launched = try await submit(
         .createSession(projectID: projectID, profileID: profile.id), to: initial)
       guard case .session(let id) = launched else { throw WorkspaceTestError.unexpectedOutcome }
+      let runUS = try #require(initial.snapshot?.sessions.first { $0.id == id }?.runUS)
+      try #require(runUS > 0)
       await initial.shutdown()
 
       var received: [WorkspaceNotification] = []
@@ -171,9 +174,16 @@ struct WorkspaceIntegrationTests {
         #expect(status == AnyoneOk.rawValue)
         try await poll { !received.isEmpty }
         #expect(!loaded)
-        #expect(received.count == 1 && received.first?.session == id)
-        #expect(received.first?.title == "会话提醒")
-        #expect(received.first?.body == "终端 · 有新通知")
+        #expect(received.count == 1)
+        let note = try #require(received.first)
+        #expect(note.target == .init(session: id, runUS: runUS, subcall: nil))
+        #expect(note.title == "会话提醒" && note.body == "终端 · 有新通知")
+        let content = note.content(launch: UUID())
+        #expect(content.title == note.title && content.body == note.body)
+        #expect(
+          content.userInfo as? [String: String] == [
+            "session": id.uuidString, "runUS": String(runUS),
+          ])
       } catch {
         releasePreferences.signal()
         await preferences.value
@@ -183,6 +193,44 @@ struct WorkspaceIntegrationTests {
       releasePreferences.signal()
       await preferences.value
       await reopened.shutdown()
+    }
+  }
+
+  @Test @MainActor func notificationCannotRecoverOrRetargetAReopenedConversation() async throws {
+    try await withWorkspaceWindow { main, workspace, project, preset, cwd in
+      let (input, id) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let terminal = try #require(main.terminal)
+      main.selectSession(input)
+      let core = try await waitForBinding(input, view: terminal, workspace: workspace)
+      let original = try #require(main.snapshotValue?.sessions.first { $0.id == id })
+      let old = WorkspaceNotificationTarget(session: id, runUS: original.runUS, subcall: nil)
+      @MainActor func checkIgnored() {
+        let revision = main.selectionRevision
+        #expect(!main.revealNotification(old))
+        #expect(main.selection == input && main.selectionRevision == revision)
+        #expect(terminal.inputSession?.id == core && main.returnSession == nil)
+      }
+      _ = try await submit(.closeSession(id), to: workspace)
+      try await poll { workspace.snapshot?.hasArchivedSessions == true }
+      checkIgnored()
+      _ = try await submit(.reopenSession(id), to: workspace)
+      try await poll {
+        main.snapshotValue?.sessions.first { $0.id == id }?.lifecycle == AnyoneDormant.rawValue
+      }
+      checkIgnored()
+      _ = try await submit(.setAppActive(true), to: workspace)
+      #expect(workspace.snapshot?.sessions.first { $0.id == id }?.coreID == nil)
+      main.selectSession(id)
+      _ = try await waitForBinding(id, view: terminal, workspace: workspace)
+      let replacement = try #require(main.selectedSession)
+      try #require(replacement.runUS > 0 && replacement.runUS != old.runUS)
+      main.selectSession(input)
+      _ = try await waitForBinding(input, view: terminal, workspace: workspace)
+      checkIgnored()
+      #expect(main.revealNotification(.init(session: id, runUS: replacement.runUS, subcall: nil)))
+      _ = try await waitForBinding(id, view: terminal, workspace: workspace)
+      #expect(main.returnSession?.id == input)
     }
   }
 

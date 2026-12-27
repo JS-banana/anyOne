@@ -10,6 +10,7 @@ struct CompanionNotice: Equatable {
   private(set) var cue: CompanionCue?
   private(set) var quotaExpiresAt: Date?
   private var attachment: UInt64?
+  private(set) var target: WorkspaceNotificationTarget?
   var message: String { detail.isEmpty ? headline : headline + " · " + detail }
 
   // Only known product names and local status strings belong on the bubble.
@@ -23,6 +24,7 @@ struct CompanionNotice: Equatable {
         AgentAppearance.kinds.contains(session.displayedAgent)
       else { return nil }
       attachment = core
+      var subcall: UInt64?
       let name = AgentAppearance.name(session.displayedAgent)
       switch event {
       case .waiting:
@@ -43,11 +45,13 @@ struct CompanionNotice: Equatable {
           call.isRunning, WorkspacePresentation.pendingSubcallWarning(call) == .waitingStdin,
           AgentAppearance.kinds.contains(call.agentKind)
         else { return nil }
+        subcall = call.id
         pose = .waiting
         lines = [AgentAppearance.name(call.agentKind) + " 子调用"]
         detail = "可能在等输入"
       default: return nil
       }
+      target = .init(session: id, runUS: session.runUS, subcall: subcall)
       cue = CompanionCue(id: id, project: session.projectID, mood: pose)
     case .low(let quota):
       guard snapshot.quotas.contains(quota), let window = WorkspaceQuotaContent.window(for: quota)

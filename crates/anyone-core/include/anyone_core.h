@@ -1075,6 +1075,10 @@ typedef struct {
    * A workspace-local subcall ID for a notification, zero for session-only delivery.
    */
   uint64_t notification_subcall_id;
+  /**
+   * Notification only. Matches the parent session's run_us at emission.
+   */
+  int64_t notification_run_us;
 } AnyoneWorkspaceEvent;
 
 typedef struct {
@@ -1373,8 +1377,8 @@ AnyoneStatus anyone_workspace_open(AnyoneText home,
                                    AnyoneWorkspace **out);
 
 /**
- * Synchronously calls back once with fixed workspace snapshot `variant`
- * (0 to 3), as an AnyoneWorkspaceUpdated event. No I/O or workspace state;
+ * Synchronously calls back once with a fixed snapshot (variants 0 to 3)
+ * or session/subcall notification (4 or 5). No I/O or workspace state;
  * checks that the Swift side decodes this header's layout. As for a live
  * update, the event, its arrays and all nested strings are borrowed only
  * until the callback returns. An unknown variant is an invalid argument.

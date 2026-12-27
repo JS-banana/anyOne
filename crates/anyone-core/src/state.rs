@@ -146,7 +146,12 @@ pub enum Event<'a> {
     Snapshot(&'a WorkspaceSnapshot),
     SubcallLog(SubcallLog<'a>),
     SubcallTimeline(TimelineSnapshot<'a>),
-    Notification(Uuid, &'a Notification, Option<u64>),
+    Notification {
+        uuid: Uuid,
+        run_us: i64,
+        note: &'a Notification,
+        subcall: Option<u64>,
+    },
     Command {
         request: CommandId,
         result: Result<Outcome, Error>,

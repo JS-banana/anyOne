@@ -209,11 +209,12 @@ final class CompanionController {
       CompanionNotice(notice.event, in: snapshot, now: main.clock()) == notice
     else { return }
     switch notice.event {
-    case .waiting(let id), .finished(let id, _):
-      if id == main.selection { main.sidebarState.revealSelection() }
-      main.revealNotification(.init(session: id, subcall: nil))
-    case .stalled(let id, let call):
-      main.revealNotification(.init(session: id, subcall: call))
+    case .waiting, .finished, .stalled:
+      guard let target = notice.target else { return }
+      if target.subcall == nil, target.session == main.selection {
+        main.sidebarState.revealSelection()
+      }
+      main.revealNotification(target)
     case .low: main.toggleQuotas()
     case .rest, .recap: main.showCompanion()
     }

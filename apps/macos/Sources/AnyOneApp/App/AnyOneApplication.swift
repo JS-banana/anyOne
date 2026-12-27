@@ -309,9 +309,9 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
       mainWindow.snapshotValue != nil
     else { return }
     notificationSelection = nil
+    guard mainWindow.revealNotification(target) else { return }
     showWindow()
     NSApp.activate()
-    mainWindow.revealNotification(target)
   }
 
   private func loadWorkspaceWelcome(_ workspace: WorkspaceRuntime) async {

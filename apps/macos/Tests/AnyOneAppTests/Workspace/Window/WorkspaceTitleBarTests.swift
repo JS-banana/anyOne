@@ -826,9 +826,10 @@ struct WorkspaceTitleBarTests {
     let main = MainWindow(
       size: frame.size, instance: .isolated(124), nativeWindow: native)
     defer { native.close() }
-    let target = WorkspaceSnapshot.Session.make(
+    var target = WorkspaceSnapshot.Session.make(
       cwd: "/private/directory", title: "private prompt",
       lifecycle: AnyoneWaitingPermission.rawValue, unread: true, coreID: 71, now: now)
+    target.runUS = 101
     var snapshot = WorkspaceSnapshot.make(projects: [project], sessions: [target], appActive: true)
     main.showSnapshot(snapshot, selected: nil, collapsed: [1], now: now, preview: nil)
     main.setCompanionMotion(false)

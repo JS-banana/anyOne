@@ -489,6 +489,7 @@ impl ForeignCallback {
             history: ptr::null(),
             subcall_timeline: ptr::null(),
             notification_subcall_id: 0,
+            notification_run_us: 0,
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -646,13 +647,19 @@ impl ForeignCallback {
             }
             state::Event::StoreRebuilt => event.kind = AnyoneWorkspaceStoreRebuilt,
             state::Event::DaemonDisconnected => event.kind = AnyoneWorkspaceDaemonDisconnected,
-            state::Event::Notification(uuid, notification, subcall) => {
+            state::Event::Notification {
+                uuid,
+                run_us,
+                note,
+                subcall,
+            } => {
+                event.notification_run_us = run_us;
                 event.notification_subcall_id = subcall.unwrap_or_default();
                 event.kind = AnyoneWorkspaceNotification;
                 event.has_uuid = true;
                 event.uuid = uuid.into();
-                event.notification_title = AnyoneText::borrowed(&notification.title);
-                event.notification_body = AnyoneText::borrowed(&notification.body);
+                event.notification_title = AnyoneText::borrowed(&note.title);
+                event.notification_body = AnyoneText::borrowed(&note.body);
                 send(&event);
                 return;
             }
@@ -748,11 +755,7 @@ impl ForeignCallback {
 /// Sends a fixed bridge sample through the same conversion and callback path
 /// as a live workspace, on the calling thread. False for an unknown variant.
 pub(super) fn emit_sample(variant: usize, function: Callback, ctx: *mut c_void) -> bool {
-    let Some(snapshot) = sample::snapshot(variant) else {
-        return false;
-    };
-    ForeignCallback { function, ctx }.emit(state::Event::Snapshot(&snapshot));
-    true
+    sample::emit(variant, ForeignCallback { function, ctx })
 }
 
 mod sample;

@@ -732,6 +732,8 @@ pub struct AnyoneWorkspaceEvent {
     pub subcall_timeline: *const AnyoneSubcallTimeline,
     /// A workspace-local subcall ID for a notification, zero for session-only delivery.
     pub notification_subcall_id: u64,
+    /// Notification only. Matches the parent session's run_us at emission.
+    pub notification_run_us: i64,
 }
 
 /// True for an explicit, nonempty ANYONE_HOME. No file or process queries.
@@ -777,8 +779,8 @@ pub unsafe extern "C" fn anyone_workspace_open(
     unsafe { workspace::open(home, daemon_path, callback, ctx, out, true, auto_archive) }
 }
 
-/// Synchronously calls back once with fixed workspace snapshot `variant`
-/// (0 to 3), as an AnyoneWorkspaceUpdated event. No I/O or workspace state;
+/// Synchronously calls back once with a fixed snapshot (variants 0 to 3)
+/// or session/subcall notification (4 or 5). No I/O or workspace state;
 /// checks that the Swift side decodes this header's layout. As for a live
 /// update, the event, its arrays and all nested strings are borrowed only
 /// until the callback returns. An unknown variant is an invalid argument.

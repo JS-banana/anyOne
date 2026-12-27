@@ -32,7 +32,7 @@ fn live_turns_are_counted_before_coalescing_and_new_requests_preempt_completion(
         f.home.clone(),
         Arc::new(move |event| match event {
             Event::Snapshot(s) => *read.lock().unwrap() = s.companion,
-            Event::Notification(_, note, _) => {
+            Event::Notification { note, .. } => {
                 assert_eq!(note.title, "会话提醒");
                 assert!(!note.body.contains("sensitive"));
             }

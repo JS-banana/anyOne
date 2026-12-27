@@ -1,6 +1,7 @@
 import CAnyoneCore
 import Foundation
 import Testing
+import UserNotifications
 
 @testable import AnyOneApp
 
@@ -189,7 +190,54 @@ import Testing
   @Test func rejectsAMissingCallbackOrAnUnknownVariant() {
     let invalid = UInt32(AnyoneInvalidArgument.rawValue)
     #expect(anyone_workspace_sample(0, nil, nil) == invalid)
-    #expect(anyone_workspace_sample(4, { _, _ in Issue.record("called back") }, nil) == invalid)
+    #expect(anyone_workspace_sample(6, { _, _ in Issue.record("called back") }, nil) == invalid)
+  }
+
+  @Test @MainActor func notificationsKeepTheEmittingRunThroughTheNativeCallbackAndContent()
+    async throws
+  {
+    var received: [WorkspaceNotification] = []
+    let callbacks = WorkspaceCallbacks(io: TerminalEvents(), commands: .main) { update in
+      if case .notification(let note) = update { received.append(note) }
+    }
+    let context = Unmanaged.passUnretained(callbacks).toOpaque()
+    let invalid = anyone_workspace_sample(
+      4,
+      { context, event in
+        guard var damaged = event?.pointee else { return }
+        damaged.notification_run_us = 0
+        onWorkspaceEvent(context, &damaged)
+      }, context)
+    #expect(invalid == AnyoneOk.rawValue)
+    // All borrowed events are gone before the main queue sees the first one.
+    // No snapshot is available to supply or overwrite their run identities.
+    for variant: UInt32 in [4, 5] {
+      let status = anyone_workspace_sample(variant, onWorkspaceEvent, context)
+      #expect(status == AnyoneOk.rawValue)
+    }
+    withExtendedLifetime(callbacks) {}
+    await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+    try #require(received.count == 2)
+    let launch = UUID()
+    let id = Self.uuid(1)
+    let session = received[0].content(launch: launch)
+    let subcall = received[1].content(launch: launch)
+    #expect(session.title == "会话提醒" && session.body == "claude · 等你确认权限")
+    #expect(subcall.title == "子调用提醒" && subcall.body == "codex · 日志中有告警")
+    #expect(
+      session.userInfo as? [String: String] == [
+        "session": id.uuidString, "runUS": "9007199254740993",
+      ])
+    #expect(
+      subcall.userInfo as? [String: String] == [
+        "session": id.uuidString, "runUS": String(Int64.max),
+        "subcall": String(UInt64.max), "launch": launch.uuidString,
+      ])
+    #expect(
+      WorkspaceNotificationTarget(userInfo: session.userInfo, launch: UUID()) == received[0].target)
+    #expect(
+      WorkspaceNotificationTarget(userInfo: subcall.userInfo, launch: launch) == received[1].target)
+    #expect(WorkspaceNotificationTarget(userInfo: subcall.userInfo, launch: UUID()) == nil)
   }
 
   @Test func directoryTrustIsDistinctFromSkippingAllToolApprovals() {

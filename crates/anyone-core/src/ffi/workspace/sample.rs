@@ -240,11 +240,42 @@ const LENGTHS: [[usize; 4]; 6] = [
     [3, 0, 1, 2],
 ];
 
-/// None for a variant outside 0..4.
-pub(super) fn snapshot(variant: usize) -> Option<WorkspaceSnapshot> {
-    if variant >= 4 {
-        return None;
+pub(super) fn emit(variant: usize, callback: ForeignCallback) -> bool {
+    match variant {
+        0..=3 => callback.emit(state::Event::Snapshot(&snapshot(variant))),
+        // Same UUID, different dispatches. Neither identity fits exactly in a Double.
+        4 | 5 => {
+            let (run_us, subcall, title, body) = if variant == 4 {
+                (
+                    9_007_199_254_740_993,
+                    None,
+                    "会话提醒",
+                    "claude · 等你确认权限",
+                )
+            } else {
+                (
+                    i64::MAX,
+                    Some(u64::MAX),
+                    "子调用提醒",
+                    "codex · 日志中有告警",
+                )
+            };
+            callback.emit(state::Event::Notification {
+                uuid: uuid(1),
+                run_us,
+                note: &state::Notification {
+                    title: title.into(),
+                    body: body.into(),
+                },
+                subcall,
+            });
+        }
+        _ => return false,
     }
+    true
+}
+
+fn snapshot(variant: usize) -> WorkspaceSnapshot {
     let flag = |field: usize| FLAGS[field][variant];
     let rows = |array: usize| 0..LENGTHS[array][variant] as u8;
     let companion = [
@@ -253,7 +284,7 @@ pub(super) fn snapshot(variant: usize) -> Option<WorkspaceSnapshot> {
         Some(CompanionEvent::Finished(uuid(2), 9)),
         None,
     ][variant];
-    Some(WorkspaceSnapshot {
+    WorkspaceSnapshot {
         projects: rows(0).map(project).collect(),
         profiles: rows(1).map(profile).collect(),
         fallback_profile: [Some(80), None, Some(i64::MAX), Some(81)][variant],
@@ -282,5 +313,5 @@ pub(super) fn snapshot(variant: usize) -> Option<WorkspaceSnapshot> {
             yesterday: u32::MAX,
             event: companion,
         },
-    })
+    }
 }

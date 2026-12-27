@@ -1450,7 +1450,7 @@ fn companion_stall_uses_the_existing_alert_edge_and_never_replays_it() {
         1,
         Arc::new(move |event| match event {
             Event::Snapshot(s) => read.lock().unwrap().extend(s.companion.event),
-            Event::Notification(..) => panic!("unexpected system notification"),
+            Event::Notification { .. } => panic!("unexpected system notification"),
             _ => (),
         }),
     );
@@ -1494,15 +1494,25 @@ fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
         &daemon,
         1,
         Arc::new(move |event| {
-            if let Event::Notification(owner, note, Some(id)) = event {
-                captured
-                    .lock()
-                    .unwrap()
-                    .push((owner, id, note.title.clone(), note.body.clone()));
+            if let Event::Notification {
+                uuid,
+                run_us,
+                note,
+                subcall: Some(id),
+            } = event
+            {
+                captured.lock().unwrap().push((
+                    uuid,
+                    run_us,
+                    id,
+                    note.title.clone(),
+                    note.body.clone(),
+                ));
             }
         }),
     );
     let owner = state.sessions[0].uuid;
+    let run = state.sessions[0].run_us();
     state.sessions[0].core_id = Some(7);
     state.sessions[0].row.title = Some("private title".into());
     state.inventory.known = true;
@@ -1571,12 +1581,25 @@ fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
         &[
             (
                 owner,
+                run,
                 2,
                 "子调用提醒".into(),
                 "codex · 可能在等待标准输入".into()
             ),
-            (owner, 2, "子调用提醒".into(), "codex · 日志中有告警".into()),
-            (owner, 3, "子调用提醒".into(), "codex · 日志中有告警".into()),
+            (
+                owner,
+                run,
+                2,
+                "子调用提醒".into(),
+                "codex · 日志中有告警".into()
+            ),
+            (
+                owner,
+                run,
+                3,
+                "子调用提醒".into(),
+                "codex · 日志中有告警".into()
+            ),
         ]
     );
     assert!(!state.sessions[0].row.unread);
@@ -1592,6 +1615,20 @@ fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
     state.command(2, Action::SetSubcallAlerts(false));
     warn(&mut state, SubcallWarning::NoFinalOutput);
     assert_eq!(notices.lock().unwrap().len(), 3);
+
+    // The observer keeps calls across scans. A late warning from the old
+    // invocation must not be attributed to a new dispatch of the same UUID.
+    add(&mut state, 5);
+    state.notify_subcall_alerts();
+    state.sessions[0].row.dispatched_at = Some(run + 1);
+    state.command(3, Action::SetSubcallAlerts(true));
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    assert_eq!(notices.lock().unwrap().len(), 3);
+    add(&mut state, 6);
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    let notices = notices.lock().unwrap();
+    assert_eq!(notices.len(), 4);
+    assert_eq!((notices[3].1, notices[3].2), (run + 1, 6));
 }
 
 #[test]
@@ -1642,7 +1679,12 @@ fn alerts_evaluate_the_real_log_and_final_output_even_after_a_retry() {
         &daemon,
         1,
         Arc::new(move |event| {
-            if let Event::Notification(_, note, Some(id)) = event {
+            if let Event::Notification {
+                note,
+                subcall: Some(id),
+                ..
+            } = event
+            {
                 sink.lock().unwrap().push((id, note.body.clone()));
             }
         }),
@@ -1743,7 +1785,12 @@ fn recovered_call_reports_missing_output_only_on_confirmed_exit() {
         &daemon,
         1,
         Arc::new(move |event| {
-            if let Event::Notification(_, note, Some(id)) = event {
+            if let Event::Notification {
+                note,
+                subcall: Some(id),
+                ..
+            } = event
+            {
                 sink.lock().unwrap().push((id, note.body.clone()));
             }
         }),

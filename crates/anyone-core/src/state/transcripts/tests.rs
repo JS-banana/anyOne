@@ -49,7 +49,7 @@ impl Fixture {
                 let text = match event {
                     Event::Warning(error) => format!("{error:?}"),
                     Event::Snapshot(snapshot) => format!("{snapshot:?}"),
-                    Event::Notification(_, note, _) => format!("{note:?}"),
+                    Event::Notification { note, .. } => format!("{note:?}"),
                     Event::SubcallLog(log) => log.text.to_owned(),
                     _ => return,
                 };

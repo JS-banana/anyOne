@@ -1037,21 +1037,26 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
-  func revealNotification(_ target: WorkspaceNotificationTarget) {
-    guard canOpenDirectoryPanel, let snapshot = snapshotValue,
+  @discardableResult
+  func revealNotification(_ target: WorkspaceNotificationTarget) -> Bool {
+    guard canOpenDirectoryPanel, let snapshot = snapshotValue, target.runUS > 0,
       let session = snapshot.sessions.first(where: { $0.id == target.session }),
-      WorkspacePresentation.canVisitActivity(session)
-    else { return }
-    if target.isSubcall {
-      guard let call = target.call(in: snapshot) else {
-        if subcallDrawer?.call.session == session.id { closeSubcallDrawer(restoreFocus: false) }
-        return
-      }
+      session.runUS == target.runUS, WorkspacePresentation.canVisitActivity(session),
+      // Cold recovery publishes Starting with the previous timestamp before dispatch.
+      session.lifecycle != AnyoneStarting.rawValue || session.coreID != nil
+    else { return false }
+    if let id = target.subcall {
+      guard
+        let call = snapshot.subcallsBySession[session.id]?.first(where: {
+          $0.session == session.id && $0.id == id
+        })
+      else { return false }
       visitActivityDetail(call)
-      return
+    } else {
+      revealProject(session.projectID)
+      selectSession(session.id, viaActivity: true)
     }
-    revealProject(session.projectID)
-    selectSession(session.id, viaActivity: true)
+    return true
   }
 
   func openSubcall(_ requested: WorkspaceSnapshot.Subcall) {

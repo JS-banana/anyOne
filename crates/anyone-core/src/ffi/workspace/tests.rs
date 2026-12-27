@@ -170,6 +170,7 @@ enum Seen {
         Option<AnyoneUuid>,
     ),
     Dirty(u64, bool),
+    Notification(Option<AnyoneUuid>, i64, u64, String, String),
     Changes(u64, i64, Option<CopiedChanges>),
     History(u64, Vec<CopiedHistoryRow>),
     SubcallLog(u64, AnyoneSubcallStream, bool, String, u32),
@@ -348,6 +349,13 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                 event.outcome,
                 event.row_id,
                 event.has_uuid.then_some(event.uuid),
+            ),
+            AnyoneWorkspaceEventKind::AnyoneWorkspaceNotification => Seen::Notification(
+                event.has_uuid.then_some(event.uuid),
+                event.notification_run_us,
+                event.notification_subcall_id,
+                read(event.notification_title).unwrap(),
+                read(event.notification_body).unwrap(),
             ),
             AnyoneWorkspaceEventKind::AnyoneWorkspaceSubcallTimeline => {
                 let view = &*event.subcall_timeline;
@@ -1281,6 +1289,39 @@ while [ ! -e finish ]; do /bin/sleep .025; done
 }
 
 #[test]
+fn notification_samples_preserve_dispatch_and_subcall_in_the_callback() {
+    let (tx, rx) = mpsc::channel();
+    let mut ctx = Context {
+        tx,
+        handle: AtomicPtr::new(ptr::null_mut()),
+        home: PathBuf::new(),
+    };
+    let owner = Uuid::new(*b"00000001-0000-4000-8000-000000000001").unwrap();
+    for (variant, run, id, title, body) in [
+        (
+            4,
+            9_007_199_254_740_993,
+            0,
+            "会话提醒",
+            "claude · 等你确认权限",
+        ),
+        (5, i64::MAX, u64::MAX, "子调用提醒", "codex · 日志中有告警"),
+    ] {
+        assert!(emit_sample(
+            variant,
+            receive,
+            ptr::from_mut(&mut ctx).cast()
+        ));
+        let Seen::Notification(uuid, run_us, subcall, heading, message) = rx.try_recv().unwrap()
+        else {
+            panic!("missing notification");
+        };
+        assert_eq!((uuid, run_us, subcall), (Some(owner.into()), run, id));
+        assert_eq!((heading.as_str(), message.as_str()), (title, body));
+    }
+}
+
+#[test]
 fn timeline_rows_are_borrowed_only_for_the_callback() {
     let (tx, rx) = mpsc::channel();
     let mut ctx = Context {
@@ -1548,7 +1589,9 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
             history,
             recovery,
             worktree,
-            branch
+            branch,
+            notification_subcall_id,
+            notification_run_us
         );
         layout!(AnyoneHistoryList, sessions, session_count);
         layout!(
