@@ -56,7 +56,7 @@ final class TerminalRenderer {
   static let pixelFormat: MTLPixelFormat = .bgra8Unorm
   // All supported Metal devices (Apple Silicon) allow at least 8192².
   struct AtlasLimits: Sendable {
-    static let standard = Self(initial: 2048, maximum: 8192)
+    static let standard = Self(initial: 1024, maximum: 8192)
     let initial: Int
     let maximum: Int
   }
@@ -220,11 +220,15 @@ final class TerminalRenderer {
           capacity = Self.cellBytes(info.cols, info.rows)
           continue
         case UInt32(AnyoneAtlasFull.rawValue):
-          if didReset {
-            let edge = atlas!.edge
+          // Small terminals usually fit at 1024². Grow once before repacking:
+          // two disjoint CJK screens can fit separately but otherwise evict
+          // each other on every switch. Above 2048², always try repacking.
+          let edge = atlas!.edge
+          if didReset || edge < min(2048, atlasLimits.maximum) {
             let nextEdge = min(edge * 2, atlasLimits.maximum)
             guard nextEdge > edge else { throw TerminalRenderError.atlasFull }
             try replaceAtlas(runtime: runtime, metrics: fonts.metrics, edge: nextEdge)
+            didReset = true
           } else {
             try reset(runtime: runtime)
             didReset = true
