@@ -387,7 +387,7 @@ final class TerminalView: NSView {
     focusFailed = false
     focusRevision &+= 1
     let attempt = focusRevision
-    updateWorkspaceBinding()
+    updateWorkspaceBinding(switching: true)
     guard let uuid, recovery != .alreadyFocused else { return }
     let command: WorkspaceRuntime.Command =
       recovery == .confirmed
@@ -469,7 +469,7 @@ final class TerminalView: NSView {
     }
   }
 
-  private func updateWorkspaceBinding() {
+  private func updateWorkspaceBinding(switching: Bool = false) {
     guard let workspace, !stopped, !failed else { return }
     updateBackgroundGrids(workspace)
     let session = workspace.snapshot?.sessions.first { $0.id == workspaceSelection }
@@ -501,6 +501,13 @@ final class TerminalView: NSView {
       }
       return
     }
+    // When both sessions are resident and the worker is idle, enqueue
+    // rebind and paint together. Both run in order on the same render
+    // queue. Cold starts and asynchronous attachment still wait for ready.
+    let queueFrame =
+      switching && ready && !rendering && visible && window != nil
+      && !disconnected && !readOnlyOutput && !retained && !focusFailed && coreID != nil
+      && session?.displaced == false
     cancelReadingFrame()
     frameCover?.isHidden = false
     releaseTerminalFocus(reportBlur: inputFocused)
@@ -524,8 +531,13 @@ final class TerminalView: NSView {
     }
     if let worker {
       let revision = bindingRevision
-      worker.rebind(to: coreID) { [weak self] in
-        self?.finishBinding(revision: revision)
+      if queueFrame {
+        worker.rebind(to: coreID)
+        finishBinding(revision: revision)
+      } else {
+        worker.rebind(to: coreID) { [weak self] in
+          self?.finishBinding(revision: revision)
+        }
       }
     } else if let coreID, let surface, let runtime = workspace.terminalRuntime {
       start(.workspace(runtime, coreID), size: surface)

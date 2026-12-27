@@ -122,13 +122,13 @@ final class LiveTerminal: @unchecked Sendable {
     }
   }
 
-  func rebind(to id: UInt64?, done: @escaping @MainActor @Sendable () -> Void) {
+  func rebind(to id: UInt64?, done: (@MainActor @Sendable () -> Void)? = nil) {
     queue.async {
       guard var state = self.state else { return }
       state.id = id
       state.resize()
       self.state = state
-      if id != nil { DispatchQueue.main.async(execute: done) }
+      if id != nil, let done { DispatchQueue.main.async(execute: done) }
     }
   }
 

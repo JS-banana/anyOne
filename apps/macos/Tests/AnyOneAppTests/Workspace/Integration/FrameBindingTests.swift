@@ -449,37 +449,76 @@ extension WorkspaceIntegrationTests {
       try await waitForTerminalModes(
         try #require(workspace.terminalRuntime), readyText: [(core, project.name)])
 
-      // Drain any initial draw without depending on when the test host's
-      // display link runs. A submitted frame schedules one final idle probe.
-      let device = try #require(MTLCreateSystemDefaultDevice())
-      let scale = window.backingScaleFactor
-      let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-        pixelFormat: TerminalRenderer.pixelFormat, width: Int(view.bounds.width * scale),
-        height: Int(view.bounds.height * scale), mipmapped: false)
-      descriptor.usage = .renderTarget
-      let target = OffscreenTexture(value: try #require(device.makeTexture(descriptor: descriptor)))
-      try await poll(
-        until: {
-          await withCheckedContinuation { done in
-            view.requestFrame(
-              completed: { result in
-                // Act inside completion. Yielding after observing idle would
-                // let a display tick or the real PTY start another draw.
-                guard case .idle = result, !view.isWorkspaceFrameCovered, !view.wantsFrame else {
-                  done.resume(returning: false)
-                  return
-                }
-                workspace.terminalEvent?(.dirty)
-                #expect(!view.wantsFrame)
-                workspace.terminalEvent?(.dirty)
-                #expect(view.wantsFrame)
-                done.resume(returning: true)
-              },
-              surface: { TerminalRenderer.Surface(texture: target.value) })
-          }
-        }, interval: .milliseconds(1))
+      try await onIdleDraw(view) {
+        workspace.terminalEvent?(.dirty)
+        #expect(!view.wantsFrame)
+        workspace.terminalEvent?(.dirty)
+        #expect(view.wantsFrame)
+      }
       #expect(view.inputSession?.id == core)
     }
+  }
+
+  @Test @MainActor func visibleResidentSwitchQueuesTheFrameBeforeTheNextUIUpdate() async throws {
+    _ = NSApplication.shared
+    let window = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: .titled, backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: window) { main, workspace, project, preset, cwd in
+      window.instance = .isolated(782)
+      let (a, b) = try await createPair(workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let view = try #require(main.terminal)
+      let second = try #require(workspace.snapshot?.sessions.first { $0.id == b }?.coreID)
+      main.selectSession(a)
+      window.contentView?.layoutSubtreeIfNeeded()
+      let first = try await waitForBinding(a, view: view, workspace: workspace)
+      try await waitForTerminalModes(
+        try #require(workspace.terminalRuntime), readyText: [(first, project.name)])
+      try await onIdleDraw(view) {
+        main.selectSession(b)
+        #expect(view.hasUsableWorkspaceBinding)
+        #expect(view.inputSession?.id == second && view.isWorkspaceFrameCovered)
+        // Switch again before B's draw callback. It must not uncover B.
+        main.selectSession(a)
+        #expect(view.inputSession?.id == first && view.isWorkspaceFrameCovered)
+      }
+      try await onIdleDraw(view) {
+        #expect(view.inputSession?.id == first && view.hasUsableWorkspaceBinding)
+      }
+      #expect(main.selection == a)
+    }
+  }
+
+  @MainActor private func onIdleDraw(
+    _ view: TerminalView, _ action: @escaping @MainActor () -> Void
+  ) async throws {
+    let window = try #require(view.window)
+    // Drain any initial draw without depending on when the test host's
+    // display link runs. A submitted frame schedules one final idle probe.
+    let device = try #require(MTLCreateSystemDefaultDevice())
+    let scale = window.backingScaleFactor
+    let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+      pixelFormat: TerminalRenderer.pixelFormat, width: Int(view.bounds.width * scale),
+      height: Int(view.bounds.height * scale), mipmapped: false)
+    descriptor.usage = .renderTarget
+    let target = OffscreenTexture(value: try #require(device.makeTexture(descriptor: descriptor)))
+    try await poll(
+      until: {
+        await withCheckedContinuation { done in
+          view.requestFrame(
+            completed: { result in
+              // Act inside completion. Yielding after observing idle would
+              // let a display tick or the real PTY start another draw.
+              guard case .idle = result, !view.isWorkspaceFrameCovered, !view.wantsFrame else {
+                done.resume(returning: false)
+                return
+              }
+              action()
+              done.resume(returning: true)
+            },
+            surface: { TerminalRenderer.Surface(texture: target.value) })
+        }
+      }, interval: .milliseconds(1))
   }
 
   @Test @MainActor func fullWidthDetailsPauseFramesWithoutDetachingTheLivePTY() async throws {
