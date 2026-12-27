@@ -41,6 +41,19 @@ final class LaunchPickerState {
       if model != oldValue, family(for: model) != nil { effort = "" }
     }
   }
+  // A filter is never a launch argument. Selecting the explicit custom
+  // result commits the typed ID, just like picking a suggested model.
+  var modelQuery: String? {
+    didSet {
+      guard modelQuery != oldValue else { return }
+      if let text = modelQuery, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        modelIndex = modelResults.firstIndex { $0.matches(model) } ?? 0
+      } else {
+        modelIndex = 0
+      }
+    }
+  }
+  private(set) var modelIndex = 0
   private(set) var effort = ""
   var isCurrent = true
   var presented = false
@@ -69,6 +82,7 @@ final class LaunchPickerState {
   func select(_ id: Int64) {
     guard selected?.id != id, let profile = profiles.first(where: { $0.id == id }) else { return }
     selected = profile
+    modelQuery = nil
     model = profile.model ?? ""
     effort = profile.effort ?? ""
   }
@@ -108,6 +122,37 @@ final class LaunchPickerState {
     effort.isEmpty ? (family(for: model)?.level(for: model) ?? "") : effort
   }
 
+  var modelResults: [Model] {
+    guard let query = modelQuery?.trimmingCharacters(in: .whitespacesAndNewlines) else { return [] }
+    if query.isEmpty {
+      var all = models
+      if !all.contains(where: { $0.matches(model) }) {
+        all.insert(Model(id: model, name: model, family: nil), at: 1)
+      }
+      return all
+    }
+    // A complete agy variant is already a choice of both model and effort.
+    if family(for: query) != nil { return [Model(id: query, name: query, family: nil)] }
+    var results = models.filter {
+      $0.id.localizedCaseInsensitiveContains(query)
+        || $0.name.localizedCaseInsensitiveContains(query)
+    }
+    if !results.contains(where: { $0.id == query }) {
+      results.append(Model(id: query, name: "使用 ID「\(query)」", family: nil))
+    }
+    return results
+  }
+
+  func moveModel(_ offset: Int) {
+    modelIndex = max(0, min(modelIndex + offset, modelResults.count - 1))
+  }
+
+  func confirmModel() {
+    let results = modelResults
+    guard results.indices.contains(modelIndex) else { return }
+    choose(results[modelIndex])
+  }
+
   var levels: [String] {
     var values = family(for: model)?.levels ?? [""] + suggestions.efforts
     if !values.contains(selectedEffort) { values.append(selectedEffort) }
@@ -115,6 +160,7 @@ final class LaunchPickerState {
   }
 
   func choose(_ row: Model) {
+    modelQuery = nil
     guard !row.matches(model) else { return }
     let previous = selectedEffort
     if let family = row.family {
@@ -154,7 +200,7 @@ final class LaunchPickerState {
   func dismiss() { finished = true }
 
   func start() {
-    guard !finished, let selected, problem == nil else { return }
+    guard !finished, modelQuery == nil, let selected, problem == nil else { return }
     guard canUse(selected) else {
       isCurrent = false
       return

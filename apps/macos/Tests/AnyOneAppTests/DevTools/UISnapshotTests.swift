@@ -78,6 +78,8 @@ struct UISnapshotTests {
       "workspace-launch.png", "workspace-launch-claude.png",
       "workspace-launch-agy.png", "workspace-launch-first.png", "workspace-launch-missing.png",
       "workspace-launch-unknown.png", "workspace-launch-node.png",
+      "workspace-launch-empty.png", "workspace-launch-invalid.png", "workspace-launch-shell.png",
+      "workspace-launch-many.png", "workspace-launch-search.png",
       "workspace-sidebar-cards.png", "workspace-sidebar-narrow.png", "workspace-sidebar-wide.png",
       "workspace-sidebar-unselected.png", "workspace-sidebar-single.png",
       "workspace-sidebar-bridge-dense.png", "workspace-sidebar-bridge-grouped.png",
@@ -111,7 +113,18 @@ struct UISnapshotTests {
         continue
       }
       if name.hasPrefix("workspace-launch") {
-        #expect(image.width == 496 * 2 && image.height == 280 * 2)
+        #expect(image.width == 332 * 2)
+        let points =
+          switch name {
+          case "workspace-launch-empty.png": 110...155
+          case "workspace-launch-shell.png": 210...250
+          case "workspace-launch-invalid.png": 275...330
+          case "workspace-launch-search.png": 310...340
+          case "workspace-launch-many.png": 280...310
+          case "workspace-launch-agy.png": 275...310
+          default: 245...280
+          }
+        #expect(points.contains(image.height / 2))
         continue
       }
       if name.hasPrefix("workspace-settings") || name == "workspace-isolated-settings.png" {

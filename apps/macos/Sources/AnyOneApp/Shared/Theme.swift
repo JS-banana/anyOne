@@ -28,7 +28,6 @@ enum Theme {
   static let banner = DesignTokens.Surface.banner
   static let separator = DesignTokens.Stroke.hairline
   static let popover = DesignTokens.Surface.elevated
-  static let pickerSide = DesignTokens.Surface.elevatedSide
   static let pickerBody = DesignTokens.Surface.elevated
   static let settingsSide = DesignTokens.Surface.elevatedSide
   static let settingsBody = DesignTokens.Surface.canvas

@@ -270,6 +270,19 @@ struct UISnapshot: Sendable {
     let launchAgy = try pickerPNG(kind: "agy", tools: welcomeState)
     let launchFirst = try pickerPNG(kind: "claude", tools: welcomeState, directory: nil)
     let launchMissing = try pickerPNG(kind: "pi", tools: welcomeState, directory: nil)
+    let launchShell = try pickerPNG(kind: "shell", tools: welcomeState)
+    let launchEmpty = try pickerPNG(kind: "", tools: welcomeState, profiles: [])
+    let launchInvalid = try pickerPNG(
+      kind: "codex", tools: welcomeState, draft: "invalid model", effort: "xhigh")
+    let launchSearch = try pickerPNG(kind: "codex", tools: welcomeState, filter: "astra")
+    let alternatives = (1...5).map { index in
+      WorkspaceSnapshot.Profile(
+        id: 10 + Int64(index), agentKind: "codex", name: "评审工作树与发布前检查 \(index)",
+        model: "team/review-\(index)", effort: "medium", optionAsAlt: AnyoneAltBoth.rawValue,
+        isDefault: false, sortOrder: 10 + Int64(index))
+    }
+    let launchMany = try pickerPNG(
+      kind: "codex", tools: welcomeState, profiles: Self.presets() + alternatives, effort: "ultra")
     var unavailable = WelcomeState()
     unavailable.finish(nil, ms: 0)
     let launchUnknown = try pickerPNG(kind: "codex", tools: unavailable)
@@ -385,6 +398,11 @@ struct UISnapshot: Sendable {
         try launchAgy.write(to: output(withSuffix: "launch-agy"), options: .atomic)
         try launchFirst.write(to: output(withSuffix: "launch-first"), options: .atomic)
         try launchMissing.write(to: output(withSuffix: "launch-missing"), options: .atomic)
+        try launchShell.write(to: output(withSuffix: "launch-shell"), options: .atomic)
+        try launchEmpty.write(to: output(withSuffix: "launch-empty"), options: .atomic)
+        try launchInvalid.write(to: output(withSuffix: "launch-invalid"), options: .atomic)
+        try launchSearch.write(to: output(withSuffix: "launch-search"), options: .atomic)
+        try launchMany.write(to: output(withSuffix: "launch-many"), options: .atomic)
         try launchUnknown.write(to: output(withSuffix: "launch-unknown"), options: .atomic)
         try launchNode.write(to: output(withSuffix: "launch-node"), options: .atomic)
         try shortcuts.write(to: output(withSuffix: "shortcuts"), options: .atomic)
@@ -648,9 +666,11 @@ struct UISnapshot: Sendable {
 
   @MainActor private func pickerPNG(
     kind: String, tools: WelcomeState,
-    directory: String? = "/projects/one-rust-wt/topic/src"
+    directory: String? = "/projects/one-rust-wt/topic/src",
+    profiles: [WorkspaceSnapshot.Profile]? = nil, draft: String? = nil, effort: String? = nil,
+    filter: String? = nil
   ) throws -> Data {
-    var profiles = Self.presets()
+    var profiles = profiles ?? Self.presets()
     if kind == "agy", let index = profiles.firstIndex(where: { $0.agentKind == kind }) {
       profiles[index].extraArgs = "--dangerously-skip-permissions"
       profiles[index].launchRisks = UInt32(ANYONE_LAUNCH_BYPASS)
@@ -658,6 +678,9 @@ struct UISnapshot: Sendable {
     let state = LaunchPickerState(
       profiles: profiles, preferred: kind, fallback: nil,
       directory: directory, fromSubcall: kind == "agy", tools: tools)
+    if let draft { state.model = draft }
+    state.modelQuery = filter
+    if let effort { state.setEffort(effort) }
     if directory != nil {
       state.verified = .init(request: 1, worktree: "/projects/one-rust-wt/topic", branch: "topic")
     }

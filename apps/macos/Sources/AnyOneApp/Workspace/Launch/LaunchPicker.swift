@@ -2,264 +2,148 @@ import AppKit
 import SwiftUI
 
 struct LaunchPicker: View {
-  static let size = NSSize(width: 496, height: 280)
   @Bindable var state: LaunchPickerState
-  @Environment(\.colorSchemeContrast) private var systemContrast
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorSchemeContrast) private var contrast
   @FocusState private var focusedPreset: Int64?
-  @Namespace private var effortScope
-  private let rowShape = RoundedRectangle(
+  private let tint = DesignTokens.Semantic.accent.color
+  private let selection = RoundedRectangle(
     cornerRadius: DesignTokens.Radius.control, style: .continuous)
-
-  private var contrast: ColorSchemeContrast { Theme.contrast(systemContrast) }
-
-  private var filteredModels: [LaunchPickerState.Model] {
-    let all = state.models
-    let query = state.model.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !query.isEmpty, !all.contains(where: { $0.matches(query) }) else { return all }
-    let matches = all.filter {
-      $0.id.localizedCaseInsensitiveContains(query)
-        || $0.name.localizedCaseInsensitiveContains(query)
-    }
-    return matches.isEmpty ? all : matches
-  }
+  private let rowHeight: CGFloat = 28
 
   var body: some View {
     let issue = state.problem
     let unavailable = state.selected.flatMap { state.tools.unavailableReason(for: $0.agentKind) }
-    HStack(spacing: 0) {
-      presets
-        .frame(width: 152)
-        .background(DesignTokens.Surface.elevatedSide.color)
-      Rectangle()
-        .fill(DesignTokens.Stroke.hairline.color)
-        .frame(width: 0.5)
-        .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 10) {
-        Group {
-          if let selected = state.selected {
-            if let unavailable, state.isCurrent {
-              unavailableTool(selected, reason: unavailable)
-            } else if selected.agentKind == "shell" {
-              VStack(spacing: 8) {
-                Spacer(minLength: 0)
-                AgentIcon(agent: "shell", size: 32)
-                Text("在此目录打开终端")
-                  .font(.system(size: 13.5, weight: .semibold))
-                  .foregroundStyle(DesignTokens.Text.primary.color)
-                Text("使用默认登录 Shell")
-                  .font(.system(size: 11.5))
-                  .foregroundStyle(DesignTokens.Text.secondary.color)
-                Spacer(minLength: 0)
-              }
-              .frame(maxWidth: .infinity)
-            } else {
-              VStack(alignment: .leading, spacing: 8) {
-                modelField
-                models
-                levels
-              }
-            }
-          } else {
-            Spacer(minLength: 0)
-            Text("还没有启动预设")
-              .font(.system(size: 13))
-              .foregroundStyle(DesignTokens.Text.secondary.color)
-              .frame(maxWidth: .infinity)
-            Spacer(minLength: 0)
-          }
+    VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        Text("新建会话")
+          .font(.system(size: 14, weight: .semibold))
+          .accessibilityAddTraits(.isHeader)
+        if state.profiles.count > 6 {
+          Text("\(state.profiles.count) 个预设")
+            .font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
         }
-        .id(state.selected?.id)
-        .transition(.opacity)
-        .animation(
-          MotionTokens.animation(.hover, reduceMotion: reduceMotion), value: state.selected?.id)
-
-        if let issue, unavailable == nil || !state.isCurrent {
-          Text(issue)
-            .font(.system(size: 11))
-            .foregroundStyle(DesignTokens.Semantic.waiting.color)
-            .lineLimit(2)
-            .fixedSize(horizontal: false, vertical: true)
-            .help(issue)
+        Spacer()
+        Button(action: state.onEdit) {
+          Label("编辑预设…", systemImage: "slider.horizontal.3")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Theme.neutral.color)
+            .padding(.horizontal, 5)
+            .frame(height: 23)
+            .contentShape(Rectangle())
         }
-        Rectangle()
-          .fill(DesignTokens.Stroke.subtle.color)
-          .frame(height: 0.5)
-          .accessibilityHidden(true)
-        actionRow(blocked: issue != nil)
+        .buttonStyle(SidebarRowStyle(radius: 5))
       }
-      .padding(14)
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-    .frame(width: Self.size.width, height: Self.size.height)
-    .background(DesignTokens.Surface.elevated.color)
-    .onExitCommand(perform: state.onCancel)
-    .onChange(of: state.presented) { focusedPreset = state.selected?.id }
-    .onChange(of: focusedPreset) { _, id in
-      if let id { state.select(id) }
-    }
-  }
+      .padding(.leading, 7)
 
-  private func unavailableTool(_ profile: WorkspaceSnapshot.Profile, reason: String) -> some View {
-    VStack(spacing: 8) {
-      Spacer(minLength: 0)
-      AgentIcon(agent: profile.agentKind, size: 28).accessibilityHidden(true)
-      Text("\(AgentAppearance.name(profile.agentKind)) 暂不可用")
-        .font(.system(size: 13.5, weight: .semibold))
-        .foregroundStyle(DesignTokens.Text.primary.color)
-      Text(reason)
-        .font(.system(size: 12))
-        .foregroundStyle(DesignTokens.Text.secondary.color)
-        .multilineTextAlignment(.center)
-      Text(state.tools.phase.text)
-        .font(.system(size: 11))
-        .foregroundStyle(DesignTokens.Text.tertiary.color)
-      if let shell = state.profiles.first(where: { $0.agentKind == "shell" && $0.isDefault }) {
-        Button {
-          state.select(shell.id)
-          focusedPreset = shell.id
-        } label: {
-          HStack(spacing: 5) {
-            ShellActionIcon(size: 11)
-            Text("选择普通终端")
-          }
-          .font(.system(size: 12, weight: .medium))
-          .padding(.horizontal, 10)
-          .frame(height: 26)
-          .background(DesignTokens.Fill.chip.color, in: rowShape)
-          .overlay(rowShape.strokeBorder(DesignTokens.Stroke.hairline.color, lineWidth: 0.5))
+      if let selected = state.selected {
+        presets
+        if let unavailable, state.isCurrent {
+          unavailableTool(unavailable)
+        } else {
+          if selected.agentKind != "shell" { options }
+          if let issue { warning(issue, icon: false) }
         }
-        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control, pressScale: 0.985))
-        .help("切换到终端预设，确认后再打开")
+        if selected.launchRisks != 0 {
+          warning(LaunchReview.effects(selected.launchRisks, for: selected.agentKind))
+        }
       } else {
-        Text("可在“编辑预设”中添加普通终端。")
-          .font(.system(size: 11))
-          .foregroundStyle(DesignTokens.Text.secondary.color)
+        Text("还没有启动预设")
+          .font(.system(size: 12)).foregroundStyle(Theme.neutral.color)
+          .frame(maxWidth: .infinity, minHeight: 40)
       }
-      Spacer(minLength: 0)
+      Divider()
+      actionRow(blocked: issue != nil || state.modelQuery != nil)
     }
-    .frame(maxWidth: .infinity)
+    .padding(.horizontal, 10)
+    .padding(.vertical, 8)
+    .frame(width: 332)
+    .fixedSize(horizontal: false, vertical: true)
+    .foregroundStyle(DesignTokens.Text.primary.color)
+    .background(Theme.pickerBody.color)
+    .onExitCommand {
+      if state.modelQuery != nil { state.modelQuery = nil } else { state.onCancel() }
+    }
+    .onChange(of: state.presented) { focusedPreset = state.selected?.id }
+    .onChange(of: state.modelQuery != nil) { _, filtering in
+      if !filtering { focusedPreset = state.selected?.id }
+    }
+    .onChange(of: focusedPreset) { _, id in
+      // AppKit can focus the first row while presenting. A preset already
+      // chosen by the caller must win over that initial focus.
+      if state.presented, let id { state.select(id) }
+    }
   }
 
   private var presets: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text("新建会话")
-        .font(.system(size: 12, weight: .semibold))
-        .foregroundStyle(DesignTokens.Text.secondary.color)
-        .padding(.leading, 8)
-        .padding(.top, 4)
-      ScrollViewReader { scroll in
-        ScrollView {
-          VStack(spacing: 2) {
-            ForEach(state.profiles) { profile in
-              presetRow(profile)
-            }
-          }
-        }
-        .onChange(of: state.selected?.id, initial: true) {
-          if let id = state.selected?.id { scroll.scrollTo(id) }
+    ScrollViewReader { scroll in
+      ScrollView {
+        VStack(spacing: 0) {
+          ForEach(state.profiles) { profile in presetRow(profile) }
         }
       }
-      Button(action: state.onEdit) {
-        Label("编辑预设…", systemImage: "slider.horizontal.3")
-          .font(.system(size: 12, weight: .medium))
-          .foregroundStyle(DesignTokens.Text.secondary.color)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .frame(height: 28)
-          .padding(.horizontal, 8)
-          .contentShape(Rectangle())
+      .frame(height: CGFloat(min(6, state.profiles.count)) * rowHeight)
+      .onChange(of: state.selected?.id, initial: true) {
+        if let id = state.selected?.id { scroll.scrollTo(id) }
       }
-      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control, pressScale: 0.99))
     }
-    .padding(10)
   }
 
   private func presetRow(_ profile: WorkspaceSnapshot.Profile) -> some View {
     let selected = profile.id == state.selected?.id
     let availability = state.tools.availability(of: profile.agentKind)
     let issue = state.tools.unavailableReason(for: profile.agentKind)
-    let subtitle: String? =
-      if let availability, issue != nil {
-        availability.rawValue
-      } else if profile.displayName != AgentAppearance.name(profile.agentKind) {
-        AgentAppearance.name(profile.agentKind)
-      } else if let model = profile.model, !model.isEmpty {
-        LaunchSuggestions.family(kind: profile.agentKind, model: model)?.name
-          ?? model.split(separator: "/").last.map(String.init)
-      } else {
-        nil
-      }
-
+    let agent = AgentAppearance.name(profile.agentKind)
     return Button {
       state.select(profile.id)
       focusedPreset = profile.id
     } label: {
       HStack(spacing: 8) {
-        AgentIcon(agent: profile.agentKind, size: 18)
-          .opacity(issue == nil ? 1 : 0.6)
-        VStack(alignment: .leading, spacing: 1.5) {
-          Text(profile.displayName)
-            .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
-            .foregroundStyle(
-              issue == nil ? DesignTokens.Text.primary.color : DesignTokens.Text.secondary.color)
-          if let subtitle {
-            Text(verbatim: subtitle)
-              .font(.system(size: 10.5, weight: .medium))
-              .foregroundStyle(
-                issue == nil
-                  ? DesignTokens.Text.secondary.color : DesignTokens.Semantic.waiting.color
-              )
-              .truncationMode(.middle)
-          }
+        AgentIcon(agent: profile.agentKind, size: 18).accessibilityHidden(true)
+        Text(verbatim: profile.displayName)
+          .font(.system(size: 13, weight: selected ? .semibold : .regular))
+          .truncationMode(.middle)
+        if profile.displayName != agent {
+          Text("· \(agent)").foregroundStyle(Theme.neutral.color).fixedSize()
         }
-        .lineLimit(1)
-        Spacer(minLength: 0)
         if profile.isDefault && profile.hasAlternatives(in: state.profiles) {
-          Image(systemName: "checkmark")
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(DesignTokens.Text.tertiary.color)
-            .help("该智能体的默认预设")
+          Text("默认").foregroundStyle(Theme.neutral.color).fixedSize()
         }
+        Spacer(minLength: 0)
+        if let availability, availability != .available {
+          Text(availability.rawValue)
+            .foregroundStyle(issue == nil ? Theme.neutral.color : Theme.amber.color)
+            .fixedSize()
+        }
+        Image(systemName: "checkmark")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(tint).opacity(selected ? 1 : 0)
       }
-      .padding(.leading, 9)
-      .padding(.trailing, 8)
-      .frame(height: 36)
+      .font(.system(size: 11, weight: .medium))
+      .lineLimit(1)
+      .padding(.horizontal, 8)
+      .frame(height: rowHeight)
       .contentShape(Rectangle())
       .background {
         if selected {
-          rowShape
-            .fill(DesignTokens.Fill.rowSelected.color)
-            .overlay {
-              rowShape.strokeBorder(
-                DesignTokens.Stroke.selectedRim.color,
-                lineWidth: contrast == .increased ? 1 : 0.5)
-            }
-            .overlay(alignment: .leading) {
-              Capsule()
-                .fill(DesignTokens.Semantic.accent.color)
-                .frame(width: 2.5, height: 18)
-                .padding(.leading, 1.5)
-            }
-        }
-      }
-      .overlay {
-        if focusedPreset == profile.id {
-          rowShape.strokeBorder(DesignTokens.Semantic.accent.color, lineWidth: 1.5)
+          selection.fill(DesignTokens.Fill.rowSelected.color)
+            .strokeBorder(
+              DesignTokens.Stroke.selectedRim.color,
+              lineWidth: Theme.contrast(contrast) == .increased ? 1 : 0.5)
         }
       }
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control, pressScale: 0.992))
+    .buttonStyle(SidebarRowStyle(radius: 7))
     .focusable()
     .focusEffectDisabled()
     .focused($focusedPreset, equals: profile.id)
     .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { key in
-      state.select(profile.id)
+      // SwiftUI can deliver a quick second arrow or Return to the previous
+      // responder. Use the current selection for both actions.
       state.move(key.key == .downArrow ? 1 : -1)
       focusedPreset = state.selected?.id
       return .handled
     }
     .onKeyPress(.return) {
-      state.select(profile.id)
       state.start()
       return .handled
     }
@@ -275,107 +159,56 @@ struct LaunchPicker: View {
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
 
-  private var modelField: some View {
-    HStack(spacing: 8) {
-      Text("模型")
-        .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(DesignTokens.Text.secondary.color)
-      TextField("输入或筛选模型 ID", text: $state.model)
-        .textFieldStyle(.plain)
-        .font(.system(size: 12, design: .monospaced))
-        .foregroundStyle(DesignTokens.Text.primary.color)
-        .accessibilityLabel("模型 ID")
-        .onSubmit { state.start() }
-      if !state.model.isEmpty {
-        Button {
-          state.model = ""
-        } label: {
-          Image(systemName: "xmark.circle.fill")
-            .font(.system(size: 12))
-            .foregroundStyle(DesignTokens.Text.secondary.color)
-        }
-        .buttonStyle(SidebarRowStyle(radius: 6, pressScale: 0.94))
-        .accessibilityLabel("使用 CLI 默认模型")
-      }
-    }
-    .padding(.horizontal, 10)
-    .frame(height: 30)
-    .background(rowShape.fill(DesignTokens.Surface.field.color))
-    .overlay(
-      rowShape.strokeBorder(
-        DesignTokens.Stroke.control.color, lineWidth: contrast == .increased ? 1 : 0.5))
-  }
-
-  private var models: some View {
-    ScrollViewReader { scroll in
-      let choices = filteredModels
-      ScrollView {
-        VStack(spacing: 1) {
-          ForEach(choices) { model in
-            let selected = model.matches(state.model)
+  private var options: some View {
+    let current = state.models.first { $0.matches(state.model) }
+    let name = state.model.isEmpty ? "CLI 默认模型" : current?.name ?? state.model
+    let effort = state.selectedEffort
+    let levels = state.levels
+    return VStack(spacing: 4) {
+      HStack(spacing: 8) {
+        if state.modelQuery != nil {
+          HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(Theme.neutral.color)
+            ModelFilterField(state: state)
             Button {
-              state.choose(model)
+              state.modelQuery = nil
             } label: {
-              HStack {
-                Text(model.name)
-                  .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
-                  .lineLimit(1)
-                  .truncationMode(.middle)
-                Spacer(minLength: 4)
-                if selected {
-                  Image(systemName: "checkmark")
-                    .font(.system(size: 10.5, weight: .semibold))
-                }
-              }
-              .foregroundStyle(
-                selected ? DesignTokens.Text.accent.color : DesignTokens.Text.primary.color
-              )
-              .padding(.horizontal, 9)
-              .frame(height: 26)
-              .background(
-                rowShape.fill(
-                  selected ? DesignTokens.Fill.rowSelected.color.opacity(0.8) : .clear)
-              )
-              .contentShape(Rectangle())
+              Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.neutral.color)
             }
-            .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control, pressScale: 0.994))
-            .help(model.id.isEmpty ? model.name : model.id)
-            .accessibilityAddTraits(selected ? .isSelected : [])
+            .buttonStyle(.plain)
+            .accessibilityLabel("取消筛选")
           }
+          .padding(.horizontal, 8)
+          .frame(height: 28)
+          .background(DesignTokens.Surface.field.color, in: selection)
+          .overlay(selection.strokeBorder(tint))
+        } else {
+          Button {
+            state.modelQuery = ""
+          } label: {
+            HStack(spacing: 6) {
+              Text(verbatim: name).lineLimit(1).truncationMode(.middle)
+              Spacer(minLength: 4)
+              Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.neutral.color)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(DesignTokens.Surface.field.color, in: selection)
+            .overlay(selection.strokeBorder(DesignTokens.Stroke.control.color, lineWidth: 0.5))
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control))
+          .accessibilityLabel("模型")
+          .accessibilityValue(name)
+          .help(state.model.isEmpty ? "选择或自定义模型" : "模型 · \(state.model)")
         }
-      }
-      .onChange(of: state.selected?.id, initial: true) {
-        scroll.scrollTo(choices.first { $0.matches(state.model) }?.id ?? "")
-      }
-    }
-  }
-
-  @ViewBuilder
-  private var levels: some View {
-    let options = state.levels
-    if options.count > 5 {
-      compactEffortMenu(options)
-    } else {
-      segmentedEffortBar(options)
-    }
-  }
-
-  private func compactEffortMenu(_ options: [String]) -> some View {
-    let selected = state.selectedEffort
-    let pill = RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-    return HStack(spacing: 8) {
-      Text("思考档位")
-        .font(.system(size: 11.5, weight: .medium))
-        .foregroundStyle(DesignTokens.Text.secondary.color)
-      Spacer(minLength: 0)
-      HStack(spacing: 6) {
-        EffortBars(level: selected, totalOptions: options)
         Menu {
-          ForEach(options, id: \.self) { level in
+          ForEach(levels, id: \.self) { level in
             Button {
               state.setEffort(level)
             } label: {
-              if selected == level {
+              if level == effort {
                 Label(LaunchSuggestions.effortTitle(level), systemImage: "checkmark")
               } else {
                 Text(LaunchSuggestions.effortTitle(level))
@@ -383,152 +216,207 @@ struct LaunchPicker: View {
             }
           }
         } label: {
-          Text(LaunchSuggestions.effortTitle(selected))
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(DesignTokens.Text.primary.color)
+          HStack(spacing: 4) {
+            EffortBars(level: effort, totalOptions: levels)
+            Text(LaunchSuggestions.effortTitle(effort))
+              .font(.system(size: 11.5, weight: .semibold))
+              .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(Theme.neutral.color)
+              .accessibilityHidden(true)
+          }
+          .padding(.horizontal, 8)
+          .frame(width: 90, height: 28)
+          .background(DesignTokens.Surface.field.color, in: selection)
+          .overlay(selection.strokeBorder(DesignTokens.Stroke.control.color, lineWidth: 0.5))
+          .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control))
+        .menuIndicator(.hidden)
         .fixedSize()
+        .accessibilityElement(children: .combine)
         .accessibilityLabel("思考档位")
-        .accessibilityValue(selected.isEmpty ? "默认" : selected)
+        .accessibilityValue(LaunchSuggestions.effortTitle(effort))
+        .help(effort.isEmpty ? "使用 CLI 默认思考档位" : "思考档位 · \(effort)")
       }
-      .padding(.leading, 9)
-      .padding(.trailing, 7)
-      .frame(height: 26)
-      .background(DesignTokens.Surface.field.color, in: pill)
-      .overlay(
-        pill.strokeBorder(
-          DesignTokens.Stroke.hairline.color, lineWidth: contrast == .increased ? 1 : 0.5)
-      )
-      .help("选择思考档位（仅本次生效）")
+      if state.modelQuery != nil {
+        let results = state.modelResults
+        ScrollViewReader { proxy in
+          ScrollView {
+            VStack(spacing: 0) {
+              ForEach(Array(results.enumerated()), id: \.element.id) { index, model in
+                let active = state.modelIndex == index
+                let selected = model.matches(state.model)
+                Button {
+                  state.choose(model)
+                } label: {
+                  HStack {
+                    Text(verbatim: model.name).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    if selected { Image(systemName: "checkmark").foregroundStyle(tint) }
+                    if active { Image(systemName: "return").foregroundStyle(Theme.neutral.color) }
+                  }
+                  .padding(.horizontal, 9)
+                  .frame(height: 25)
+                  .background(selection.fill(active ? DesignTokens.Fill.rowSelected.color : .clear))
+                  .contentShape(Rectangle())
+                }
+                .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control))
+                .help(model.id.isEmpty ? model.name : model.id)
+                .accessibilityAddTraits(active ? .isSelected : [])
+                .accessibilityValue(selected ? "当前模型" : "")
+                .id(index)
+              }
+            }
+          }
+          .frame(height: CGFloat(min(4, results.count)) * 25)
+          .onChange(of: state.modelIndex, initial: true) { proxy.scrollTo(state.modelIndex) }
+        }
+      }
     }
-    .padding(.top, 2)
+    .font(.system(size: 12, weight: .medium))
+    .padding(.horizontal, 6)
   }
 
-  private func segmentedEffortBar(_ options: [String]) -> some View {
-    let track = RoundedRectangle(cornerRadius: DesignTokens.Radius.row, style: .continuous)
-    let thumb = RoundedRectangle(cornerRadius: DesignTokens.Radius.compact, style: .continuous)
-    return HStack(spacing: 8) {
-      Text("思考档位")
-        .font(.system(size: 11.5, weight: .medium))
-        .foregroundStyle(DesignTokens.Text.secondary.color)
-        .fixedSize()
-      HStack(spacing: 1) {
-        ForEach(options, id: \.self) { level in
-          let selected = state.selectedEffort == level
-          Button {
-            withAnimation(MotionTokens.animation(.selection, reduceMotion: reduceMotion)) {
-              state.setEffort(level)
-            }
-          } label: {
-            Text(LaunchSuggestions.effortTitle(level))
-              .font(.system(size: 11, weight: selected ? .semibold : .medium))
-              .lineLimit(1)
-              .foregroundStyle(
-                selected ? DesignTokens.Text.primary.color : DesignTokens.Text.secondary.color
-              )
-              .frame(maxWidth: .infinity)
-              .frame(height: 22)
-              .background {
-                if selected {
-                  thumb
-                    .fill(DesignTokens.Surface.card.color)
-                    .overlay(
-                      thumb.strokeBorder(DesignTokens.Stroke.hairline.color, lineWidth: 0.5)
-                    )
-                    .modifier(EffortGeometryModifier(active: !reduceMotion, namespace: effortScope))
-                }
-              }
-              .contentShape(Rectangle())
+  private func warning(_ message: String, icon: Bool = true) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 5) {
+      if icon { Image(systemName: "exclamationmark.triangle").accessibilityHidden(true) }
+      Text(verbatim: message).lineLimit(4).fixedSize(horizontal: false, vertical: true)
+    }
+    .font(.system(size: 11))
+    .foregroundStyle(Theme.amber.color)
+    .padding(.horizontal, 5)
+    .help(message)
+  }
+
+  private func unavailableTool(_ reason: String) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      warning(reason)
+      HStack(spacing: 6) {
+        Text(state.tools.phase.text)
+          .font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
+        Spacer(minLength: 0)
+        if let shell = state.profiles.first(where: { $0.agentKind == "shell" && $0.isDefault }) {
+          Button("选择普通终端") {
+            state.select(shell.id)
+            focusedPreset = shell.id
           }
-          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.99))
-          .help(level.isEmpty ? "使用 CLI 默认思考档位" : level)
-          .accessibilityLabel(level.isEmpty ? "默认" : level)
-          .accessibilityAddTraits(selected ? .isSelected : [])
+          .controlSize(.small)
+          .help("切换到终端预设，确认后再打开")
+        } else {
+          Text("可在“编辑预设”中添加普通终端。")
+            .font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
         }
       }
-      .padding(2)
-      .background(track.fill(DesignTokens.Surface.field.color))
-      .overlay(track.strokeBorder(DesignTokens.Stroke.hairline.color, lineWidth: 0.5))
+      .padding(.horizontal, 6)
     }
-    .padding(.top, 2)
   }
 
   private func actionRow(blocked: Bool) -> some View {
     let path = state.directory.map(WorkspaceDirectory.display)
-    return HStack(spacing: 8) {
-      VStack(alignment: .leading, spacing: 2.5) {
-        HStack(spacing: 6) {
-          Label(path ?? "下一步选择工作目录", systemImage: "folder")
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(DesignTokens.Text.primary.color)
-            .help(path ?? "确认目录后再添加项目并启动")
-            .accessibilityLabel(path ?? "下一步选择工作目录")
+    return HStack(spacing: 0) {
+      VStack(alignment: .leading, spacing: 3) {
+        Label(path ?? "下一步选择工作目录", systemImage: "folder")
+          .font(.system(size: 12, weight: .medium))
+          .lineLimit(1).truncationMode(.middle)
+          .help(path ?? "确认目录后再添加项目并启动")
+          .accessibilityLabel(path ?? "下一步选择工作目录")
+        HStack(spacing: 5) {
           if let checkout = state.verified?.worktree {
             let branch = state.verified?.branch ?? (checkout as NSString).lastPathComponent
-            HStack(spacing: 3) {
-              GitBranchIcon(size: 10)
-                .foregroundStyle(DesignTokens.Semantic.gitBranch.color)
+            Label {
               Text(branch)
+            } icon: {
+              GitBranchIcon(size: 10)
             }
-            .font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(DesignTokens.Text.secondary.color)
-            .frame(maxWidth: 88, alignment: .leading)
+            .lineLimit(1).truncationMode(.middle)
             .help("\(checkout)\n\(branch)")
             .accessibilityLabel("工作树 \(checkout)，\(branch)")
+            Text("·").accessibilityHidden(true)
           }
-        }
-        .lineLimit(1).truncationMode(.middle)
-        if let selected = state.selected, selected.launchRisks != 0 {
-          let detail = LaunchReview.effects(selected.launchRisks, for: selected.agentKind)
-          Label(detail, systemImage: "exclamationmark.triangle.fill")
-            .font(.system(size: 11))
-            .foregroundStyle(DesignTokens.Semantic.waiting.color)
-            .lineLimit(1).help(detail)
-        } else {
           Text(state.fromSubcall ? "仅沿用目录，不带入任务" : "仅本次生效，不改预设")
-            .font(.system(size: 11))
-            .foregroundStyle(DesignTokens.Text.secondary.color)
+            .fixedSize()
         }
+        .font(.system(size: 11))
+        .foregroundStyle(Theme.neutral.color)
       }
-      Spacer(minLength: 4)
+      Spacer(minLength: 9)
       Button(action: state.start) {
-        HStack(spacing: 6) {
-          Text(
-            path == nil
-              ? "选择目录…" : state.selected?.agentKind == "shell" ? "打开终端" : "启动会话"
-          )
-          .font(.system(size: 12.5, weight: .semibold))
-          Image(systemName: "return")
-            .font(.system(size: 10.5, weight: .semibold))
+        HStack(spacing: 7) {
+          Text(path == nil ? "选择目录…" : state.selected?.agentKind == "shell" ? "打开终端" : "启动会话")
+          Image(systemName: "return").font(.caption)
         }
-        .padding(.horizontal, 12)
+        .font(.system(size: 12.5, weight: .semibold))
+        .padding(.horizontal, 11)
         .frame(height: 30)
         .fixedSize()
       }
-      .buttonStyle(ProminentActionStyle(radius: DesignTokens.Radius.control))
+      .buttonStyle(ProminentActionStyle())
       .keyboardShortcut(.defaultAction)
       .disabled(blocked)
     }
-    .frame(height: 34)
+    .padding(.horizontal, 6)
+    .padding(.bottom, 2)
   }
 }
 
-private struct EffortGeometryModifier: ViewModifier {
-  let active: Bool
-  let namespace: Namespace.ID
+// Use the field editor's commands. SwiftUI's key handlers run after the
+// editor has already used Up/Down to move the insertion point.
+private struct ModelFilterField: NSViewRepresentable {
+  let state: LaunchPickerState
 
-  @ViewBuilder
-  func body(content: Content) -> some View {
-    if active {
-      content.matchedGeometryEffect(id: "effortPill", in: namespace)
-    } else {
-      content
+  func makeCoordinator() -> Coordinator { Coordinator(state) }
+
+  func makeNSView(context: Context) -> NSTextField {
+    let field = NSTextField(string: state.modelQuery ?? "")
+    field.placeholderString = "筛选或输入模型 ID"
+    field.setAccessibilityLabel("筛选或输入模型 ID")
+    field.delegate = context.coordinator
+    field.isBordered = false
+    field.drawsBackground = false
+    field.usesSingleLineMode = true
+    field.font = .systemFont(ofSize: 12)
+    field.focusRingType = .none
+    field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    DispatchQueue.main.async { [weak field] in
+      if let field, let window = field.window, state.modelQuery != nil {
+        window.makeFirstResponder(field)
+      }
+    }
+    return field
+  }
+
+  func updateNSView(_ field: NSTextField, context: Context) {
+    if field.currentEditor() == nil { field.stringValue = state.modelQuery ?? "" }
+  }
+
+  @MainActor final class Coordinator: NSObject, NSTextFieldDelegate {
+    let state: LaunchPickerState
+    init(_ state: LaunchPickerState) { self.state = state }
+
+    func controlTextDidChange(_ notification: Notification) {
+      guard state.modelQuery != nil, let field = notification.object as? NSTextField,
+        (field.currentEditor() as? NSTextView)?.hasMarkedText() != true
+      else { return }
+      state.modelQuery = field.stringValue
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool
+    {
+      guard !textView.hasMarkedText(), state.modelQuery != nil else { return false }
+      switch selector {
+      case #selector(NSResponder.moveDown(_:)): state.moveModel(1)
+      case #selector(NSResponder.moveUp(_:)): state.moveModel(-1)
+      case #selector(NSResponder.insertNewline(_:)): state.confirmModel()
+      case #selector(NSResponder.cancelOperation(_:)): state.modelQuery = nil
+      default: return false
+      }
+      return true
     }
   }
 }
 
-/// 4-step tactile signal-bar glyph conveying reasoning effort at a glance.
 private struct EffortBars: View {
   let level: String
   let totalOptions: [String]
@@ -579,7 +467,16 @@ final class LaunchPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
     self.owner = owner
     super.init()
     state.onCancel = { [weak self] in self?.close() }
-    popover.contentViewController = NSHostingController(rootView: LaunchPicker(state: state))
+    let content = LaunchPicker(state: state)
+      .onGeometryChange(for: CGSize.self) {
+        $0.size
+      } action: { [weak popover] size in
+        guard let popover, size != popover.contentSize else { return }
+        popover.contentSize = size
+      }
+    let host = NSHostingController(rootView: content)
+    popover.contentViewController = host
+    popover.contentSize = host.view.fittingSize
     popover.behavior = .transient
     popover.animates = false
     popover.delegate = self
@@ -593,11 +490,25 @@ final class LaunchPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   // AppKit forwards keyboard events through the owner window even while the
   // field editor is active. Leave editing, IME and selection to the popover.
   func handle(_ event: NSEvent) -> Bool {
-    guard event.keyCode == 53,
-      event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-      (popover.contentViewController?.view.window?.firstResponder as? NSTextView)?.hasMarkedText()
-        != true
+    let editor = popover.contentViewController?.view.window?.firstResponder as? NSTextView
+    guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+      editor?.hasMarkedText() != true
     else { return false }
+    if state.modelQuery != nil && (event.keyCode == 53 || editor != nil) {
+      switch event.keyCode {
+      case 53: state.modelQuery = nil
+      case 125, 126:
+        let step = event.keyCode == 125 ? 1 : -1
+        state.moveModel(step)
+        owner?.holdPopoverKey(event.keyCode) { [weak state] in
+          if state?.modelQuery != nil { state?.moveModel(step) }
+        }
+      case 36, 76: state.confirmModel()
+      default: return false
+      }
+      return true
+    }
+    guard event.keyCode == 53 else { return false }
     close(trigger: event)
     return true
   }
