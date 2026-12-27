@@ -1178,10 +1178,10 @@ struct WorkspaceTitleBarTests {
     try #require(window.titleContent.pools.count == 1)
     #expect(window.titleDetail == .compact)
     // Keep the current tool and speed after the last reading expires.
-    let waitUntil = reset.addingTimeInterval(10)
-    while window.titleDetail != .full, Date() < waitUntil {
-      try await Task.sleep(for: .milliseconds(25))
-    }
+    // The timer publishes the empty pool. SwiftUI reports the new detail
+    // from a later layout pass, even if a busy main actor ran the timer late.
+    try await poll(until: { window.titleContent.pools.isEmpty }, timeout: .seconds(12))
+    try await poll { window.titleDetail == .full }
     #expect(window.titleContent.pools.isEmpty)
     #expect(window.titleContent.agent == "claude" && window.titleContent.outputSpeed != nil)
     #expect(window.titleDetail == .full)
