@@ -16,6 +16,7 @@ libc.workspace = true
 rusqlite = { version = "0.40", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+similar = "3.3"
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 
 [build-dependencies]

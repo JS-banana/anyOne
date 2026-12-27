@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Component;
 
+pub mod preview;
+
 const MAX_FILES: usize = 500;
 // Status may need to describe far more files than the list can retain.
 const MAX_CHANGE_OUTPUT: usize = 8 * 1024 * 1024;
@@ -25,6 +27,15 @@ pub struct Change {
     pub lines: Option<(u64, u64)>,
     pub available: bool,
     stamp: Option<FileStamp>,
+    base: Option<BaseBlob>,
+}
+
+// The OID and the rename source are from the same raw HEAD-to-worktree
+// record as the list entry. Never resolve an editable display path here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BaseBlob {
+    oid: Vec<u8>,
+    previous: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -45,7 +56,10 @@ impl FileStamp {
             .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_EVTONLY)
             .open(path)
             .ok()?;
-        let meta = file.metadata().ok()?;
+        Self::from_metadata(&file.metadata().ok()?)
+    }
+
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
         meta.is_file().then(|| Self {
             dev: meta.dev(),
             inode: meta.ino(),
@@ -240,6 +254,10 @@ impl Probe<'_> {
             // regular file with the original blob without writing an index.
             let path = root.join(check.path);
             let change = status.files.get_mut(check.path)?;
+            change.base = Some(BaseBlob {
+                oid: check.oid.to_vec(),
+                previous: None,
+            });
             if !path.symlink_metadata().ok()?.is_file() {
                 change.available = false;
                 continue;
@@ -423,6 +441,7 @@ fn parse_status(output: &[u8]) -> Option<Status<'_>> {
                 lines: Some((0, 0)),
                 available,
                 stamp: None,
+                base: None,
             },
         );
     }
@@ -470,17 +489,26 @@ fn apply_diff<'a>(output: &'a [u8], status: &mut Status<'_>) -> Option<Vec<BlobC
                 b'U' => ChangeKind::Conflicted,
                 _ => return None,
             };
-            let mut path = relative_path(entries.next()?)?;
-            if matches!(kind, ChangeKind::Renamed | ChangeKind::Copied) {
-                path = relative_path(entries.next()?)?;
-            }
+            let original = relative_path(entries.next()?)?;
+            let (path, previous) = if matches!(kind, ChangeKind::Renamed | ChangeKind::Copied) {
+                (relative_path(entries.next()?)?, Some(original))
+            } else {
+                (original, None)
+            };
             let check_binary = kind == ChangeKind::Modified
                 && before == after
                 && after.starts_with(b"100")
                 && new.iter().all(|&ch| ch == b'0');
             raw.insert(
                 path,
-                (kind, after.starts_with(b"100"), check_binary, before, old),
+                (
+                    kind,
+                    after.starts_with(b"100"),
+                    check_binary,
+                    before,
+                    old,
+                    previous,
+                ),
             );
             continue;
         }
@@ -492,7 +520,7 @@ fn apply_diff<'a>(output: &'a [u8], status: &mut Status<'_>) -> Option<Vec<BlobC
         } else {
             relative_path(path)?
         };
-        let (kind, available, check_binary, mode, oid) = raw.remove(path)?;
+        let (kind, available, check_binary, mode, oid, previous) = raw.remove(path)?;
         // Porcelain keeps unmerged entries even when the file now matches
         // HEAD. It can also report a staged deletion plus a new untracked file.
         if status.files.contains_key(path) {
@@ -514,6 +542,10 @@ fn apply_diff<'a>(output: &'a [u8], status: &mut Status<'_>) -> Option<Vec<BlobC
                 lines,
                 available,
                 stamp: None,
+                base: mode.starts_with(b"100").then(|| BaseBlob {
+                    oid: oid.to_vec(),
+                    previous: previous.map(Path::to_owned),
+                }),
             },
         );
     }

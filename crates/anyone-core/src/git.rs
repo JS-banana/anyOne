@@ -2,7 +2,7 @@
 
 mod changes;
 pub(crate) use changes::collect_worktree;
-pub use changes::{Change, ChangeKind, GitSummary, collect_changes};
+pub use changes::{Change, ChangeKind, GitSummary, collect_changes, preview};
 
 use std::env;
 use std::ffi::{CString, OsStr, OsString};
@@ -413,6 +413,7 @@ impl Probe<'_> {
             .env_remove("GIT_NOGLOB_PATHSPECS")
             .env_remove("GIT_ICASE_PATHSPECS")
             .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_ALLOW_PROTOCOL", "");
@@ -425,6 +426,24 @@ impl Probe<'_> {
     }
 
     fn capture_output(&self, command: &mut Command) -> Option<(ExitStatus, Vec<u8>)> {
+        let mut output = Vec::new();
+        let status = self.read_output(command, |chunk| {
+            if output.len() + chunk.len() > self.max_output {
+                return false;
+            }
+            output.extend_from_slice(chunk);
+            true
+        })?;
+        Some((status, output))
+    }
+
+    // A bounded consumer can stop the process at a byte or line boundary.
+    // Identity, status and list commands require a successful full read.
+    fn read_output(
+        &self,
+        command: &mut Command,
+        mut accept: impl FnMut(&[u8]) -> bool,
+    ) -> Option<ExitStatus> {
         if Instant::now() >= self.deadline {
             return None;
         }
@@ -441,17 +460,13 @@ impl Probe<'_> {
         // Command retains its stdio handles after spawn. Close its copy of the writer.
         command.stdout(Stdio::null());
         let mut child = child.ok()?;
-        let mut output = Vec::new();
         let mut buffer = [0; 4096];
         let mut eof = false;
         while Instant::now() < self.deadline {
             if !eof {
                 match reader.read(&mut buffer) {
                     Ok(0) => eof = true,
-                    Ok(n) if output.len() + n <= self.max_output => {
-                        output.extend_from_slice(&buffer[..n]);
-                        continue;
-                    }
+                    Ok(n) if accept(&buffer[..n]) => continue,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
                     _ => break,
@@ -461,7 +476,7 @@ impl Probe<'_> {
             // timeout can still kill the process group without signaling a reused PID.
             if eof {
                 match child.try_wait() {
-                    Ok(Some(status)) => return Some((status, output)),
+                    Ok(Some(status)) => return Some(status),
                     Ok(None) => (),
                     Err(_) => break,
                 }
