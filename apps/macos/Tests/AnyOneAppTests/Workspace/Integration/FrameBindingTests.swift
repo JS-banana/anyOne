@@ -325,10 +325,8 @@ extension WorkspaceIntegrationTests {
         // in normal test runs on busy machines. Includes Main↔render queue hops,
         // the cached frame copy and Metal submission, not display scanout.
         if ProcessInfo.processInfo.environment["ANYONE_BENCH_SWITCH"] == "1" {
-          var samples: [Double] = []
-          for i in 0..<100 {
+          @MainActor func measure(_ uuid: UUID, _ id: UInt64) async throws -> Double {
             let start = DispatchTime.now().uptimeNanoseconds
-            let (uuid, id) = i.isMultiple(of: 2) ? (first, a) : (second, b)
             view.bind(to: uuid)
             _ = await view.renderIdentity()
             let deadline = ContinuousClock.now + .seconds(1)
@@ -337,12 +335,41 @@ extension WorkspaceIntegrationTests {
               await Task.yield()
             }
             _ = try await firstPaint(view, texture: texture, requireText: false)
-            samples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
           }
-          samples.sort()
-          let p95 = samples[94]
-          print("workspace resident switch: P95 \(p95) ms (n=\(samples.count))")
-          #expect(p95 < 4)
+          @MainActor func warmed(_ label: String) async throws {
+            let atlas = try #require(await view.renderIdentity())
+            var samples: [Double] = []
+            for _ in 0..<50 {
+              samples.append(try await measure(first, a))
+              samples.append(try await measure(second, b))
+            }
+            samples.sort()
+            let end = try #require(await view.renderIdentity())
+            print(
+              "workspace resident switch \(label): P95 \(samples[94]) ms, P99 \(samples[98]) ms, "
+                + "atlas \(atlas.1) to \(end.1) (n=\(samples.count))")
+            #expect(atlas == end)
+            #expect(samples[94] < 4)
+          }
+          try await warmed("prompt")
+
+          // Distinct glyph sets make repopulating the atlas on each switch
+          // observable. Keep one-time rasterization outside the warm samples.
+          let runtime = try #require(workspace.terminalRuntime)
+          await Task.detached {
+            for (id, base, emoji, marker) in [(a, 0x4E00, "🧭", "west"), (b, 0x6000, "🪴", "east")] {
+              let glyphs = String(
+                (base..<(base + 512)).compactMap { UnicodeScalar($0).map(Character.init) })
+              TerminalInputSession(runtime: runtime, id: id).send(
+                .text("\r\n" + glyphs + emoji + "\r\n" + marker))
+            }
+          }.value
+          try await waitForTerminalModes(runtime, readyText: [(a, "west"), (b, "east")])
+          let coldA = try await measure(first, a)
+          let coldB = try await measure(second, b)
+          print("first switch to disjoint CJK and emoji: \(coldA) ms, \(coldB) ms")
+          try await warmed("CJK and emoji")
         }
         try await verifyDrawableFailuresAfterRebinding(
           first: first, second: second, view: view, workspace: workspace, texture: texture)
