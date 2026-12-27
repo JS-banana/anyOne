@@ -254,6 +254,7 @@ struct UISnapshot: Sendable {
     guard let changesPNG = main.snapshotChangesPNG(project: 1, list: changes) else {
       throw Failure.window
     }
+    let readingPNGs = try filePreviews(in: main, list: changes)
     main.updateSystemMetrics(Self.exampleSystem)
     let history = Self.exampleHistory(at: now)
     guard let historyPNG = main.snapshotHistoryPNG(history, now: now) else { throw Failure.window }
@@ -395,6 +396,9 @@ struct UISnapshot: Sendable {
         try conflictPNG.write(to: output(withSuffix: "subcall-conflict"), options: .atomic)
         try agyPNG.write(to: output(withSuffix: "subcall-agy"), options: .atomic)
         try changesPNG.write(to: output(withSuffix: "git-changes"), options: .atomic)
+        for (suffix, png) in readingPNGs {
+          try png.write(to: output(withSuffix: suffix), options: .atomic)
+        }
         try historyPNG.write(to: output(withSuffix: "history"), options: .atomic)
         try collapsedPNG.write(to: output(withSuffix: "activity-toolbar"), options: .atomic)
         try activityPNG.write(to: output(withSuffix: "activity"), options: .atomic)
@@ -954,6 +958,62 @@ struct UISnapshot: Sendable {
 
       \u{1b}[34m›\u{1b}[0m \u{1b}[?25l
       """.replacingOccurrences(of: "\n", with: "\r\n").utf8)
+  }
+
+  @MainActor
+  private func filePreviews(in main: MainWindow, list: WorkspaceGitChanges) throws -> [String: Data]
+  {
+    guard let tree = list.worktree else { throw Failure.window }
+    var results: [String: Data] = [:]
+    defer { main.terminalPane.showFile(nil) }
+    let head = "93ab7c79d73f8e8f9c56c1ef00a5910a3eed0c80"
+    let rows: [WorkspaceFileDocument.Line] = [
+      .init(kind: .hunk, old: 0, new: 0, text: "@@ -112,7 +112,10 @@"),
+      .init(kind: .context, old: 112, new: 112, text: "impl Activity {"),
+      .init(kind: .context, old: 113, new: 113, text: "    fn visible(&self) -> bool {"),
+      .init(kind: .removed, old: 114, new: 0, text: "        self.active"),
+      .init(kind: .added, old: 0, new: 114, text: "        self.active && self.focused"),
+      .init(kind: .context, old: 115, new: 115, text: "    }"),
+      .init(kind: .context, old: 116, new: 116, text: ""),
+      .init(kind: .context, old: 117, new: 117, text: "    fn acknowledge(&mut self) {"),
+      .init(kind: .removed, old: 118, new: 0, text: "        self.pending = false;"),
+      .init(kind: .added, old: 0, new: 118, text: "        if self.visible() {"),
+      .init(kind: .added, old: 0, new: 119, text: "            // 等待当前帧可见"),
+      .init(kind: .added, old: 0, new: 120, text: "            self.mark_seen();"),
+      .init(kind: .added, old: 0, new: 121, text: "        }"),
+    ]
+    let view = WorkspaceFilePreviewView(
+      file: list.files[2], worktree: tree, branch: list.branch, canOpen: true)
+    func capture(_ name: String) throws {
+      guard let image = main.snapshotPNG() else { throw Failure.window }
+      results[name] = image
+    }
+    main.terminalPane.showFile(view)
+    view.show(
+      .init(
+        token: 5, mode: .diff, head: head, previousPath: nil,
+        allowsDiff: true, truncated: false, lines: rows))
+    try capture("git-preview")
+    main.terminalPane.showFile(view, expanded: true)
+    try capture("git-preview-expanded")
+    let note = WorkspaceFilePreviewView(
+      file: list.files[3], worktree: tree, branch: list.branch, canOpen: true)
+    main.terminalPane.showFile(note)
+    let markdown = [
+      "# 会话状态", "", "## 等待用户", "", "- 确认权限", "- 回答问题", "- 登录工具", "", "## 查看结果", "", "返回工作树，检查实际改动。",
+    ]
+    note.show(
+      .init(
+        token: 6, mode: .source, head: head, previousPath: Array("docs/status.md".utf8),
+        allowsDiff: true, truncated: true,
+        lines: markdown.enumerated().map {
+          .init(kind: .text, old: 0, new: $0.offset + 1, text: $0.element)
+        }))
+    try capture("git-preview-markdown")
+    note.setOpenEnabled(false)
+    note.showIssue(WorkspaceFileIssue.changed.message, canRefresh: true)
+    try capture("git-preview-stale")
+    return results
   }
 
   private static var exampleChanges: WorkspaceGitChanges {

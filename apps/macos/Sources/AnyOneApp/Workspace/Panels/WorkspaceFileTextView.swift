@@ -44,6 +44,9 @@ final class WorkspaceFileTextView: NSTextView {
     scroll.verticalRulerView = ruler
     scroll.hasVerticalRuler = true
     scroll.hasHorizontalRuler = false
+    // With a visible ruler AppKit can report the document as AXContents
+    // but omit it from AXChildren. Keep the selectable text navigable.
+    scroll.setAccessibilityChildren([self])
     gutter = ruler
     setAccessibilityLabel("文件正文")
   }
@@ -107,8 +110,8 @@ final class WorkspaceFileTextView: NSTextView {
       }
       offset += length + 1
     }
-    setSelectedRange(.init(location: 0, length: 0))
     storage.setAttributedString(content)
+    setSelectedRange(.init(location: 0, length: 0))
     // A fixed, unwrapped text container keeps the same glyph layout across
     // drawer resizes. Only a new payload needs a full measurement.
     layout.ensureLayout(for: container)
@@ -167,10 +170,12 @@ final class WorkspaceFileTextView: NSTextView {
 
   override func accessibilityHelp() -> String? {
     guard let layout = layoutManager, let storage = textStorage, !lines.isEmpty else { return nil }
-    let location = selectedRange().location
-    var index = lines.count - 1
-    if location < storage.length {
-      let glyph = layout.glyphIndexForCharacter(at: location)
+    let selection = selectedRange()
+    // Scrolling a read-only document does not move its insertion point.
+    // Describe the viewport unless the user selected a specific range.
+    var index = position.line
+    if selection.length > 0, selection.location < storage.length {
+      let glyph = layout.glyphIndexForCharacter(at: selection.location)
       let row = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
       index = Int(row.minY / Self.rowHeight)
     }

@@ -36,6 +36,7 @@ class WorkspaceWindow: NSWindow {
     onWorkspaceInteraction?()
   }
   var handlePopoverKey: ((NSEvent) -> Bool)?
+  weak var fileReader: NSView?
   // A transient panel can close on key-down. Its repeats and matching
   // release still belong to that gesture, even after the terminal takes focus.
   private var popoverKeys: [UInt16: () -> Void] = [:]
@@ -65,7 +66,9 @@ class WorkspaceWindow: NSWindow {
       } else {
         // The previous release may have gone to another window.
         popoverKeys.removeValue(forKey: event.keyCode)
-        if (firstResponder as? NSTextView)?.isFieldEditor == true {
+        if (firstResponder as? NSTextView)?.isFieldEditor == true
+          || (fileReader.map { (firstResponder as? NSView)?.isDescendant(of: $0) == true } ?? false)
+        {
           editorKeys.insert(event.keyCode)
         } else {
           editorKeys.remove(event.keyCode)

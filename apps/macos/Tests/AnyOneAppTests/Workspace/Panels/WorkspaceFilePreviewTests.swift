@@ -37,6 +37,7 @@ struct WorkspaceFilePreviewTests {
     #expect(scroll.rulersVisible)
     #expect(scroll.contentView.bounds.minX + scroll.contentView.contentInsets.left == 0)
     #expect(text.string == "@@ -1 +1 @@\n原内容\n新内容 🎈")
+    #expect(text.accessibilityHelp() == "差异区块")
     let emoji = (text.string as NSString).range(of: "🎈")
     text.setSelectedRange(emoji)
     #expect(text.selectedRange().length == 2)
@@ -64,10 +65,12 @@ struct WorkspaceFilePreviewTests {
     let text = try #require(scroll.documentView as? NSTextView)
     let layout = try #require(text.layoutManager)
     let glyph = layout.glyphIndexForCharacter(at: 4200 * 201)
+    #expect(text.accessibilityHelp() == "第 4201 行")
     let fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
     #expect(fragment.minY + text.textContainerOrigin.y + 13 == scroll.contentView.bounds.minY)
     text.keyDown(with: try key(125))
     #expect(view.position.line == 4201)
+    #expect(text.accessibilityHelp() == "第 4202 行")
     text.keyDown(with: try key(124))
     #expect(view.position.horizontalOffset > 52)
     let prior = view.position
@@ -78,6 +81,7 @@ struct WorkspaceFilePreviewTests {
     #expect(view.position.line > prior.line)
     text.keyDown(with: try key(115))
     #expect(view.position.line == 0)
+    #expect(text.accessibilityHelp() == "第 1 行")
     view.showLoading()
     #expect(view.position.line == 0 && view.position.horizontalOffset == 0)
   }
@@ -179,6 +183,11 @@ struct WorkspaceFilePreviewTests {
     view.setOpenEnabled(true)
     #expect(!open.isEnabled && picker.isHidden)
     #expect(text.string == "旧版" && text.accessibilityHelp() == "第 1 行")
+    #expect(text.isAccessibilityElement())
+    #expect(
+      scroll.accessibilityChildren()?.contains(where: { ($0 as? NSTextView) === text }) == true)
+    #expect(
+      scroll.accessibilityContents()?.contains(where: { ($0 as? NSTextView) === text }) == true)
     try #require(open.sendAction(open.action, to: open.target))
     #expect(!opened)
     view.setExpanded(true)

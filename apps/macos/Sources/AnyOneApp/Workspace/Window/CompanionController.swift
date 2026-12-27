@@ -45,7 +45,9 @@ final class CompanionController {
   func updateFlow() {
     let sidebarState = main.sidebarState
     let wasReading = reading
-    reading = !main.panels.open.isEmpty || main.subcallDrawer != nil || !main.findBar.isHidden
+    reading =
+      !main.panels.open.isEmpty || main.subcallDrawer != nil || main.fileReading != nil
+      || !main.findBar.isHidden
     if wasReading && !reading { quietUntil = CACurrentMediaTime() + 1 }
     guard allowsMotion, !reading, !main.window.draggingSelection else {
       stopFlow()

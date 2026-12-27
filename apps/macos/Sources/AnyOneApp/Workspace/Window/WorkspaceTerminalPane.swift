@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 final class WorkspaceTerminalPane: ThemePane {
   private let content = TerminalContent()
+  var onTerminalFocus: (() -> Void)?
   private let stack = NSStackView()
   private var endHost: NSHostingView<AgentEndView>?
   var onEndAction: ((WorkspaceSnapshot.FinishedRun, AgentEnd.Action) -> Void)?
@@ -107,7 +108,10 @@ final class WorkspaceTerminalPane: ThemePane {
     }
     if let terminal = view as? TerminalView {
       content.terminal = terminal
-      terminal.onBecomeFirstResponder = { [weak content] in content?.revealCoveredInput() }
+      terminal.onBecomeFirstResponder = { [weak self] in
+        self?.onTerminalFocus?()
+        self?.content.revealCoveredInput()
+      }
     }
     NSLayoutConstraint.activate([
       view.leadingAnchor.constraint(equalTo: content.leadingAnchor),
@@ -133,8 +137,8 @@ final class WorkspaceTerminalPane: ThemePane {
     host.translatesAutoresizingMaskIntoConstraints = false
     if end.showsPage {
       host.sizingOptions = []
-      content.addSubview(
-        host, positioned: content.drawer == nil ? .above : .below, relativeTo: content.drawer)
+      let cover: NSView? = content.filePreview ?? content.drawer
+      content.addSubview(host, positioned: cover == nil ? .above : .below, relativeTo: cover)
       NSLayoutConstraint.activate([
         host.topAnchor.constraint(equalTo: content.topAnchor),
         host.bottomAnchor.constraint(equalTo: content.bottomAnchor),
@@ -161,8 +165,11 @@ final class WorkspaceTerminalPane: ThemePane {
     content.needsLayout = true
     layoutSubtreeIfNeeded()
 
-    guard animated, opening, let layer = drawer?.layer, window?.isVisible == true,
-      !MotionTokens.reduceMotion
+    if animated && opening { animateArrival(of: drawer, key: "subcall.arrival") }
+  }
+
+  private func animateArrival(of view: NSView?, key: String) {
+    guard let layer = view?.layer, window?.isVisible == true, !MotionTokens.reduceMotion
     else { return }
     // Only animate the overlay. Leave the terminal surface and PTY size alone.
     let slide = CABasicAnimation(keyPath: "transform.translation.x")
@@ -176,10 +183,26 @@ final class WorkspaceTerminalPane: ThemePane {
     arrival.duration = MotionTokens.duration(.panel)
     arrival.timingFunction = MotionTokens.timingFunction(.panel)
     arrival.preferredFrameRateRange = MotionTokens.interactiveFrameRate
-    layer.add(arrival, forKey: "subcall.arrival")
+    layer.add(arrival, forKey: key)
+  }
+
+  func showFile(_ view: WorkspaceFilePreviewView?, expanded: Bool = false, animated: Bool = false) {
+    let opening = content.filePreview == nil
+    if content.filePreview !== view {
+      content.filePreview?.layer?.removeAnimation(forKey: "file.arrival")
+      content.filePreview?.removeFromSuperview()
+      content.filePreview = view
+      if let view { content.addSubview(view, positioned: .above, relativeTo: nil) }
+    }
+    content.expanded = expanded
+    view?.setExpanded(expanded)
+    content.needsLayout = true
+    layoutSubtreeIfNeeded()
+    if animated && opening { animateArrival(of: view, key: "file.arrival") }
   }
 
   func canShowAutomatically(cursor: CGRect?) -> Bool {
+    guard content.filePreview == nil else { return false }
     let remaining = content.bounds.width - content.drawerWidth
     guard remaining >= WorkspaceSubcallDrawer.minimumWidth else { return false }
     return cursor.map { $0.maxX + 8 <= remaining } ?? true
@@ -233,6 +256,8 @@ final class WorkspaceTerminalPane: ThemePane {
 // Position the overlay in the content view, using its current bounds.
 private final class TerminalContent: NSView {
   var drawer: WorkspaceSubcallDrawer?
+  var filePreview: WorkspaceFilePreviewView?
+  var expanded = false
   weak var terminal: TerminalView?
 
   var drawerWidth: CGFloat {
@@ -243,6 +268,15 @@ private final class TerminalContent: NSView {
 
   override func layout() {
     super.layout()
+    if let filePreview, !bounds.isEmpty {
+      // A temporary reader covers the PTY instead of changing its grid.
+      let side = max(380, (bounds.width * 0.48).rounded())
+      let width = expanded || bounds.width - side < 240 ? bounds.width : side
+      filePreview.frame = NSRect(
+        x: bounds.maxX - width, y: bounds.minY, width: width, height: bounds.height)
+      terminal?.coveredByDetails = width == bounds.width
+      return
+    }
     guard let drawer, !bounds.isEmpty else {
       drawer?.isHidden = true
       terminal?.coveredByDetails = false

@@ -92,6 +92,27 @@ struct WorkspaceChangesTests {
     #expect(closed)
   }
 
+  @Test func spaceCanPreviewDeletedFilesWithoutTurningReturnIntoAnotherAction() throws {
+    let first = file("one", AnyoneGitModified.rawValue)
+    let deleted = file("two", AnyoneGitDeleted.rawValue, available: false)
+    let state = WorkspaceChangesState(project: .init(id: 2, name: "repo", root: "/project"))
+    var seen: [String] = []
+    state.onPreview = { seen.append($0.displayPath) }
+    state.onOpen = { _ in Issue.record("deleted row must not open externally") }
+    state.receive(.init(files: [first, deleted], total: 2), finished: true)
+    #expect(try state.handle(key(125)))
+    #expect(state.selected == deleted.id)
+    #expect(try state.handle(key(36)))
+    #expect(try state.handle(key(49, " ", repeatKey: true)))
+    #expect(seen.isEmpty)
+    #expect(try state.handle(key(49, " ")))
+    #expect(seen == ["two"])
+    #expect(try !state.handle(key(49, " ", modifiers: [.command])))
+    state.invalidate("过期")
+    state.preview(deleted)
+    #expect(seen == ["two"])
+  }
+
   @Test func copiesTheClickedPathRelativeToTheProjectOrInFullWithoutEscapingIt() {
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
