@@ -364,12 +364,12 @@ enum WorkspacePresentation {
 
     var tone: Theme.Tone { self == .log ? Theme.error : Theme.warning }
 
-    func message(line: String?) -> String {
-      switch self {
-      case .log: line ?? summaryReason
-      case .waitingStdin: "管道未关闭，45 秒无输出，可能在等输入"
-      case .noFinalOutput: summaryReason
-      }
+    func message(line: String?, keyword: String? = nil) -> String {
+      let observation = self == .waitingStdin ? "管道未关闭，45 秒无输出，可能在等输入" : summaryReason
+      guard let keyword else { return self == .log ? line ?? summaryReason : observation }
+      let cause = "日志命中「\(keyword)」"
+      let heading = self == .log ? cause : "\(observation) · \(cause)"
+      return line.map { "\(heading)\n\($0)" } ?? heading
     }
 
     var shortReason: String {

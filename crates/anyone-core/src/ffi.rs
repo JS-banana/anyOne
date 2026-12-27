@@ -457,6 +457,8 @@ pub struct AnyoneSubcallSnapshot {
     pub result_path: AnyoneText,
     pub warning: AnyoneSubcallWarning,
     pub warning_line: AnyoneText,
+    /// Literal from the core's fixed keyword list, independent of the log excerpt.
+    pub warning_keyword: AnyoneText,
     /// The version awaiting a visible drawer. Zero for no warning or an acknowledged one.
     pub pending_warning: u64,
     /// An independently verified native event log can be opened after exit.

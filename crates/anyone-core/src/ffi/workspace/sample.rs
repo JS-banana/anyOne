@@ -187,10 +187,11 @@ fn subcall(row: u8) -> SubcallSnapshot {
         stderr_path: text("stderr"),
         result_path: text("result"),
         warning: match row {
-            0 => SubcallWarning::Log("warning-0".into()),
+            0 => SubcallWarning::Log,
             1 => SubcallWarning::NoFinalOutput,
             _ => SubcallWarning::None,
         },
+        log_warning: (row == 0).then(|| ("usage limit", "warning-0".into())),
         pending_warning: [57, u64::MAX, 0][row as usize],
         event_log: row == 0,
         timeline_candidate: row == 1,

@@ -374,10 +374,11 @@ struct WorkspaceSubcallWindowTests {
     pi.eventLog = true
     #expect(!pi.hasTimeline)
     let now = Date()
-    let call = WorkspaceSnapshot.Subcall.make(
+    var call = WorkspaceSnapshot.Subcall.make(
       id: 3, pid: 32, agentKind: "agy", startedAt: now, endedAt: now, stdoutPath: "/tmp/log",
       warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit – private",
       eventLog: true)
+    call.warningKeyword = "usage limit"
     let drawer = WorkspaceSubcallDrawer(call: call, now: now)
     drawer.select(.stdout)
     let details = try #require(drawer.subviews.compactMap { $0 as? NSStackView }.first)
@@ -386,6 +387,7 @@ struct WorkspaceSubcallWindowTests {
         $0.stringValue.contains("usage limit – private")
       })
     drawer.selectTimeline(subscription: 5)
+    #expect(warning.stringValue.contains("日志命中「usage limit」"))
     #expect(!warning.stringValue.contains("private"))
     #expect(warning.toolTip?.contains("private") == false)
     drawer.select(.stdout)

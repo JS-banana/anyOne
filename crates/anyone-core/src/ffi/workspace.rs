@@ -168,19 +168,11 @@ fn with_changes(summary: &git::GitSummary, revision: u64, emit: impl FnOnce(&Any
 
 fn subcall_snapshot(call: &state::SubcallSnapshot) -> AnyoneSubcallSnapshot {
     use state::{StdinKind, SubcallWarning};
-    let (warning, line) = match &call.warning {
-        SubcallWarning::None => (AnyoneSubcallWarning::AnyoneSubcallNoWarning, None),
-        SubcallWarning::Log(line) => (
-            AnyoneSubcallWarning::AnyoneSubcallWarningLog,
-            Some(line.as_str()),
-        ),
-        SubcallWarning::WaitingStdin => {
-            (AnyoneSubcallWarning::AnyoneSubcallWarningWaitingStdin, None)
-        }
-        SubcallWarning::NoFinalOutput => (
-            AnyoneSubcallWarning::AnyoneSubcallWarningNoFinalOutput,
-            None,
-        ),
+    let warning = match call.warning {
+        SubcallWarning::None => AnyoneSubcallWarning::AnyoneSubcallNoWarning,
+        SubcallWarning::Log => AnyoneSubcallWarning::AnyoneSubcallWarningLog,
+        SubcallWarning::WaitingStdin => AnyoneSubcallWarning::AnyoneSubcallWarningWaitingStdin,
+        SubcallWarning::NoFinalOutput => AnyoneSubcallWarning::AnyoneSubcallWarningNoFinalOutput,
     };
     let stdin = match call.stdin {
         StdinKind::Other => AnyoneSubcallStdin::AnyoneSubcallStdinOther,
@@ -208,7 +200,8 @@ fn subcall_snapshot(call: &state::SubcallSnapshot) -> AnyoneSubcallSnapshot {
         stderr_path: optional(call.stderr_path.as_deref()),
         result_path: optional(call.result_path.as_deref()),
         warning,
-        warning_line: optional(line),
+        warning_line: optional(call.log_warning.as_ref().map(|(_, text)| text.as_str())),
+        warning_keyword: optional(call.log_warning.as_ref().map(|(keyword, _)| *keyword)),
         pending_warning: call.pending_warning,
         timeline_candidate: call.timeline_candidate,
         automatic_log: call

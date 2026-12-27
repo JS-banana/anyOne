@@ -155,7 +155,8 @@ import Testing
       endedAt: date(1_700_000_000_055), cpuNS: 56,
       stdinKind: AnyoneSubcallStdinPipeClosed.rawValue, stdoutPath: "stdout-0",
       stderrPath: "stderr-0", resultPath: "result-0",
-      warning: AnyoneSubcallWarningLog.rawValue, warningLine: "warning-0", pendingWarning: 57,
+      warning: AnyoneSubcallWarningLog.rawValue, warningLine: "warning-0",
+      warningKeyword: "usage limit", pendingWarning: 57,
       parentID: 52,
       eventLog: true, timelineCandidate: false, automaticLog: .result),
     .init(

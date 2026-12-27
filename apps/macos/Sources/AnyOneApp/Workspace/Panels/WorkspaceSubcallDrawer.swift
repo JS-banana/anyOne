@@ -24,6 +24,7 @@ final class WorkspaceSubcallDrawer: ThemePane {
   var submittedWarning: UInt64?
   var showsWarning: Bool {
     guard call.pendingWarning != 0, window != nil, !warning.isHiddenOrHasHiddenAncestor,
+      WorkspacePresentation.subcallWarning(call) != .log || call.warningKeyword != nil,
       layer?.animation(forKey: "subcall.arrival") == nil
     else { return false }
     layoutSubtreeIfNeeded()
@@ -271,9 +272,11 @@ final class WorkspaceSubcallDrawer: ThemePane {
 
   private func updateHeading() {
     if let issue = WorkspacePresentation.subcallWarning(call) {
-      let message = issue.message(
-        line: call.agentKind == "agy" && timeline != nil ? nil : call.warningLine)
-      warning.stringValue = issue == .log ? "⚠ \(message)" : message
+      // The short, allow-listed cause comes first even if the excerpt is
+      // truncated. The agy event page must not expose arbitrary log text.
+      let line = call.agentKind == "agy" && timeline != nil ? nil : call.warningLine
+      let message = issue.message(line: line, keyword: call.warningKeyword)
+      warning.stringValue = issue == .log || call.warningKeyword != nil ? "⚠ \(message)" : message
       warning.toolTip = message
       warning.textColor = call.pendingWarning == 0 ? Theme.neutral.native : issue.tone.native
       warning.isHidden = false

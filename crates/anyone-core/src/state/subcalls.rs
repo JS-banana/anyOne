@@ -48,6 +48,7 @@ pub struct SubcallSnapshot {
     pub stderr_path: Option<String>,
     pub result_path: Option<String>,
     pub warning: SubcallWarning,
+    pub log_warning: Option<(&'static str, String)>,
     /// Nonzero only while the displayed evidence still needs to be seen.
     pub pending_warning: u64,
     pub event_log: bool,
@@ -55,11 +56,11 @@ pub struct SubcallSnapshot {
     pub automatic_log: Option<SubcallStream>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SubcallWarning {
     #[default]
     None,
-    Log(String),
+    Log,
     WaitingStdin,
     NoFinalOutput,
 }
@@ -127,6 +128,8 @@ struct Call {
     last_growth: Instant,
     logs: WarningLogs,
     warning: SubcallWarning,
+    log_warning: Option<(&'static str, String)>,
+    log_seen: bool,
     warning_version: u64,
     warning_seen: bool,
     detected: Alerts,
@@ -182,6 +185,8 @@ impl Call {
             last_growth: now,
             logs: WarningLogs::default(),
             warning: SubcallWarning::None,
+            log_warning: None,
+            log_seen: false,
             warning_version: 0,
             warning_seen: false,
             detected: Alerts::default(),
@@ -369,41 +374,46 @@ impl Call {
     }
 
     fn update_warning(&mut self, waiting: bool, ended: bool) -> bool {
-        // The sidebar has room for one warning. Independently remember
-        // other categories even when a log alert has higher visual priority.
+        // A log line is retained. A changing process observation may coexist
+        // with it and needs its own version even after the line was read.
         self.detected.waiting |= waiting;
         // A timeout can be reversed by re-identifying the same live
         // process. Don't consume the exit alert before an actual exit.
         let missing = ended && self.tracking.confirmed() && self.no_final_output();
         self.detected.missing |= missing;
-        if matches!(self.warning, SubcallWarning::Log(_)) {
-            return false;
-        }
-        let line = self
-            .logs
-            .update(self.stdout.as_ref(), self.stderr.as_ref(), ended);
-        let warning = if let Some(line) = line {
-            self.detected.log = true;
+        let new_log = if self.log_warning.is_none()
+            && let Some(hit) = self
+                .logs
+                .update(self.stdout.as_ref(), self.stderr.as_ref(), ended)
+        {
+            self.log_warning = Some(hit);
             self.logs = WarningLogs::default();
-            SubcallWarning::Log(line)
-        } else if waiting {
+            self.detected.log = true;
+            true
+        } else {
+            false
+        };
+        let warning = if waiting {
             SubcallWarning::WaitingStdin
         } else if missing {
             SubcallWarning::NoFinalOutput
         } else {
             SubcallWarning::None
         };
-        self.set_warning(warning)
+        self.set_warning(warning, new_log)
     }
 
-    fn set_warning(&mut self, warning: SubcallWarning) -> bool {
-        if self.warning == warning {
+    fn set_warning(&mut self, mut warning: SubcallWarning, new_log: bool) -> bool {
+        if warning == SubcallWarning::None && self.log_warning.is_some() {
+            warning = SubcallWarning::Log;
+        }
+        if self.warning == warning && !new_log {
             return false;
         }
         // Waiting can disappear and recur in the same process. The first
         // drawer's receipt must not consume the second observation.
         self.warning_version = self.warning_version.wrapping_add(1).max(1);
-        self.warning_seen = false;
+        self.warning_seen = warning == SubcallWarning::Log && self.log_seen;
         self.warning = warning;
         true
     }
@@ -457,7 +467,8 @@ impl Call {
             stdout_path: path(SubcallStream::Stdout),
             stderr_path: path(SubcallStream::Stderr),
             result_path: path(SubcallStream::Result),
-            warning: self.warning.clone(),
+            warning: self.warning,
+            log_warning: self.log_warning.clone(),
             pending_warning: self.pending_warning(),
             event_log: self
                 .agy_log
@@ -659,7 +670,7 @@ impl Observer {
             } else if status == Liveness::Alive {
                 changed |= call.sample(now, wall_ms, self.retention.idle, None);
             } else if call.warning == SubcallWarning::WaitingStdin {
-                changed |= call.set_warning(SubcallWarning::None);
+                changed |= call.set_warning(SubcallWarning::None, false);
             }
         }
         changed
@@ -1087,6 +1098,7 @@ impl State {
         }
         if !call.warning_seen {
             call.warning_seen = true;
+            call.log_seen = call.log_warning.is_some();
             self.push.pending = true;
         }
         Ok(())

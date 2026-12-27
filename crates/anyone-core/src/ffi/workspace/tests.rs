@@ -154,6 +154,7 @@ struct CopiedSubcall {
     cpu_ns: u64,
     stdin: AnyoneSubcallStdin,
     warning: AnyoneSubcallWarning,
+    warning_keyword: Option<String>,
     pending_warning: u64,
     strings: [Option<String>; 8],
 }
@@ -267,6 +268,7 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                             cpu_ns: c.cpu_ns,
                             stdin: c.stdin_kind,
                             warning: c.warning,
+                            warning_keyword: read(c.warning_keyword),
                             pending_warning: c.pending_warning,
                             strings: [
                                 read(c.agent_kind),
@@ -1192,6 +1194,7 @@ while [ ! -e finish ]; do /bin/sleep .025; done
     assert_eq!(call.stdin, AnyoneSubcallStdin::AnyoneSubcallStdinDevNull);
     assert_eq!(call.warning, AnyoneSubcallWarning::AnyoneSubcallWarningLog);
     assert_ne!(call.pending_warning, 0);
+    assert_eq!(call.warning_keyword.as_deref(), Some("not logged in"));
     assert_eq!(
         call.strings,
         [
@@ -1529,6 +1532,7 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
         layout!(
             AnyoneSubcallSnapshot,
             warning_line,
+            warning_keyword,
             pending_warning,
             automatic_log
         );

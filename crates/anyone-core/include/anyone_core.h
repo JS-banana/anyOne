@@ -793,6 +793,10 @@ typedef struct {
   AnyoneSubcallWarning warning;
   AnyoneText warning_line;
   /**
+   * Literal from the core's fixed keyword list, independent of the log excerpt.
+   */
+  AnyoneText warning_keyword;
+  /**
    * The version awaiting a visible drawer. Zero for no warning or an acknowledged one.
    */
   uint64_t pending_warning;

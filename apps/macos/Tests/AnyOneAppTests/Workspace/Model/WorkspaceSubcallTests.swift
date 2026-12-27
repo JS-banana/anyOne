@@ -97,6 +97,11 @@ struct WorkspaceSubcallTests {
     #expect(red?.text.hasPrefix("⚠") == true)
     #expect(red?.warning?.message(line: log.warningLine) == rawLine)
     #expect(red?.warning?.message(line: nil) == "日志含告警关键词")
+    let excerpt = String(repeating: "x", count: 200)
+    let combined = WorkspacePresentation.SubcallWarning.noFinalOutput.message(
+      line: excerpt, keyword: "not logged in")
+    #expect(combined.hasPrefix("结束但没有最终输出 · 日志命中「not logged in」\n"))
+    #expect(combined.hasSuffix(excerpt))
     #expect(yellow?.warning?.shortReason == "可能在等输入")
     #expect(yellow?.warning?.message(line: nil) == "管道未关闭，45 秒无输出，可能在等输入")
   }
@@ -142,7 +147,7 @@ struct WorkspaceSubcallTests {
           cpuNS: 715_000_000, stdinKind: AnyoneSubcallStdinPipeOpen.rawValue,
           stdoutPath: "/work/tree", stderrPath: "usage limit", resultPath: "sol",
           warning: AnyoneSubcallWarningLog.rawValue, warningLine: "usage limit",
-          pendingWarning: 37, automaticLog: .stderr))
+          warningKeyword: "usage limit", pendingWarning: 37, automaticLog: .stderr))
     #expect(snapshot.subcallsBySession[second]?.first?.endedAt == Date(timeIntervalSince1970: 125))
     #expect(snapshot.subcallsBySession[second]?.first?.resultPath == nil)
     #expect(snapshot.subcallsBySession[second]?.first?.automaticLog == nil)
@@ -183,7 +188,8 @@ struct WorkspaceSubcallTests {
       started_at_ms: 123_500, ended_at_ms: 0, cpu_ns: 715_000_000,
       stdin_kind: AnyoneSubcallStdinPipeOpen.rawValue,
       stdout_path: cwd, stderr_path: warning, result_path: model,
-      warning: AnyoneSubcallWarningLog.rawValue, warning_line: warning, pending_warning: 37,
+      warning: AnyoneSubcallWarningLog.rawValue, warning_line: warning, warning_keyword: warning,
+      pending_warning: 37,
       event_log: false,
       timeline_candidate: false, automatic_log: AnyoneSubcallStderr.rawValue)
     var ended = call
