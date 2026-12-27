@@ -21,9 +21,18 @@ struct WorkspaceGitSummary: Equatable, Sendable {
 
   var isReady: Bool { state == AnyoneGitReady.rawValue }
   var failed: Bool { state == AnyoneGitFailed.rawValue }
-  var scope: String {
+  // Only a confirmed root checkout can omit the scope beside the project
+  // name. Two sibling checkouts can share a last component or a display name.
+  func scope(in root: String) -> String? {
+    guard isReady else { return nil }
     guard let cwd else { return "项目根" }
-    return WorkspaceDirectory.display(((worktree ?? cwd) as NSString).lastPathComponent)
+    let path = worktree ?? cwd
+    guard !path.utf8.elementsEqual(root.utf8) else { return nil }
+    let leaf = (path as NSString).lastPathComponent
+    let label =
+      leaf == (root as NSString).lastPathComponent
+      ? path.split(separator: "/").suffix(2).joined(separator: "/") : leaf
+    return WorkspaceDirectory.display(label)
   }
   func matches(_ directory: WorkspaceDirectory) -> Bool {
     guard let cwd else { return directory.isRoot }

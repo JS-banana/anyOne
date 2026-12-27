@@ -290,6 +290,22 @@ struct WorkspaceChangesTests {
     #expect(!summary.showsChanges)
   }
 
+  @Test func checkoutLabelUsesTheVerifiedPathEvenWhenNamesMatch() {
+    let root = "/work/main/client"
+    var summary = WorkspaceGitSummary(state: AnyoneGitReady.rawValue, branch: "main")
+    #expect(summary.scope(in: root) == "项目根")
+    summary.cwd = root + "/src"
+    summary.worktree = root
+    #expect(summary.scope(in: root) == nil)
+    summary.cwd = "/work/topic/client/src"
+    summary.worktree = "/work/topic/client"
+    #expect(summary.scope(in: root) == "topic/client")
+    summary.worktree = "/work/topic/other"
+    #expect(summary.scope(in: root) == "other")
+    summary.state = AnyoneGitFailed.rawValue
+    #expect(summary.scope(in: root) == nil)
+  }
+
   @Test func lineCountsUseGreenForAddsAndRedForRemovals() throws {
     let added = try #require(NSColor(GitLineCounts.addedColor).usingColorSpace(.sRGB))
     let removed = try #require(NSColor(GitLineCounts.removedColor).usingColorSpace(.sRGB))

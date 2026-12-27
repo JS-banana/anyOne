@@ -32,7 +32,7 @@ struct GitLineCounts: View {
 struct WorkspaceGitSummaryRow: View {
   static let height: CGFloat = DesignTokens.SidebarGeometry.gitRowHeight
   let summary: WorkspaceGitSummary
-  var projectName = ""
+  let projectRoot: String
   let branch: String?
   let showsShortcut: Bool
   var hasSessionsBelow = true
@@ -42,8 +42,7 @@ struct WorkspaceGitSummaryRow: View {
 
   var body: some View {
     let dirty = summary.isReady && summary.showsChanges
-    let isWorktree =
-      summary.cwd != nil && summary.scope != "项目根" && summary.scope != projectName
+    let scope = summary.scope(in: projectRoot)
     Button(action: open) {
       HStack(spacing: 6) {
         ZStack(alignment: .topTrailing) {
@@ -72,13 +71,15 @@ struct WorkspaceGitSummaryRow: View {
           }
           .frame(minWidth: 36, alignment: .leading)
           .layoutPriority(1)
-        } else if isWorktree {
-          Text(summary.scope)
+        }
+        if let scope, scope != branch {
+          Text(verbatim: scope)
             .lineLimit(1)
             .truncationMode(.middle)
-            .frame(maxWidth: 86, alignment: .leading)
-        } else if summary.isReady {
-          Text(dirty ? "文件 · Diff" : "文件")
+            .frame(minWidth: 36, maxWidth: 86, alignment: .leading)
+            .layoutPriority(1)
+        } else if summary.isReady && branch == nil {
+          Text(dirty ? "文件改动" : "文件")
             .foregroundStyle(
               dirty ? DesignTokens.Text.primary.color : DesignTokens.Text.secondary.color
             )
@@ -91,29 +92,22 @@ struct WorkspaceGitSummaryRow: View {
           Spacer(minLength: 0)
         } else if summary.showsChanges {
           Spacer(minLength: 2)
-          if summary.added > 0 || summary.removed > 0 {
-            ViewThatFits(in: .horizontal) {
-              GitLineCounts(added: summary.added, removed: summary.removed)
-              Color.clear.frame(width: 0, height: 0)
+          ViewThatFits(in: .horizontal) {
+            if summary.added > 0 || summary.removed > 0 {
+              let lines = GitLineCounts(added: summary.added, removed: summary.removed)
+              HStack(spacing: 6) {
+                lines
+                fileCount
+              }.fixedSize()
+              lines
             }
-            .layoutPriority(2)
+            fileCount
           }
-          Text(verbatim: "\(summary.changedFiles)")
-            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-            .foregroundStyle(DesignTokens.Text.primary.color)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(
-              DesignTokens.Fill.chip.color,
-              in: RoundedRectangle(cornerRadius: DesignTokens.Radius.micro, style: .continuous)
-            )
-            .fixedSize()
+          .layoutPriority(2)
         } else {
-          if branch != nil || isWorktree {
-            Text("无改动")
-              .foregroundStyle(DesignTokens.Text.tertiary.color)
-              .fixedSize()
-          }
+          Text("无改动")
+            .foregroundStyle(DesignTokens.Text.tertiary.color)
+            .fixedSize()
           Spacer(minLength: 0)
         }
 
@@ -149,13 +143,27 @@ struct WorkspaceGitSummaryRow: View {
     .onHover { hovering = $0 }
     .accessibilityLabel("查看工作树改动")
     .accessibilityValue(
-      [branch.map { "分支 \($0)" }, summary.detail].compactMap { $0 }.joined(separator: "，")
+      [scope, summary.branch.map { "分支 \($0)" }, summary.detail].compactMap { $0 }.joined(
+        separator: "，")
     )
     .help(
       ([summary.worktree.map(WorkspaceDirectory.display), summary.branch, summary.detail].compactMap
       { $0 }.joined(
         separator: " · "))
         + (showsShortcut ? "（⌘O）" : ""))
+  }
+
+  private var fileCount: some View {
+    Text(verbatim: "\(summary.changedFiles)")
+      .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+      .foregroundStyle(DesignTokens.Text.primary.color)
+      .padding(.horizontal, 5)
+      .padding(.vertical, 1)
+      .background(
+        DesignTokens.Fill.chip.color,
+        in: RoundedRectangle(cornerRadius: DesignTokens.Radius.micro, style: .continuous)
+      )
+      .fixedSize()
   }
 
   private var keycapBadge: some View {

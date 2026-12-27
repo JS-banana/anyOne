@@ -674,7 +674,7 @@ struct WorkspaceSidebar: View {
         if showsGitRow {
           WorkspaceGitSummaryRow(
             summary: group.git,
-            projectName: group.name,
+            projectRoot: group.root,
             branch: inline ? nil : branch,
             showsShortcut: group.sessions.contains { $0.id == state.content.selected },
             hasSessionsBelow: !group.collapsed && !group.sessions.isEmpty
@@ -1101,7 +1101,8 @@ private struct ProjectHeaderView<MenuContent: View>: View {
       .accessibilityLabel(group.name)
       .accessibilityValue(
         [
-          group.collapsed ? "已折叠" : "已展开", fullBranch.map { "\(group.git.scope) 分支 \($0)" },
+          group.collapsed ? "已折叠" : "已展开", group.git.scope(in: group.root),
+          fullBranch.map { "分支 \($0)" },
           pointDetail, copiedRoot ? "已拷贝项目根路径" : WorkspaceDirectory.display(group.root),
         ]
         .compactMap { $0 }.joined(separator: "，")
