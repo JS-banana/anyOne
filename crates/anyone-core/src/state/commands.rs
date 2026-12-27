@@ -447,14 +447,11 @@ impl State {
                 self.complete(request, Ok(Outcome::Done));
                 return;
             }
-            Action::SetWindowVisible(visible, at) => {
+            Action::SetWindowVisible(visible, _) => {
                 if self.companion.is_some() && visible != self.system.window_visible {
                     self.push.pending = true;
                 }
                 self.system.set_visible(visible, Instant::now());
-                if !visible {
-                    self.record_foreground(at);
-                }
                 self.subcalls.detail_hidden = !visible;
                 self.complete(request, Ok(Outcome::Done));
                 return;

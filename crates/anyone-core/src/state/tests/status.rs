@@ -41,6 +41,7 @@ fn present(client: &mut Client, target: Reading) -> Result<Outcome, Error> {
 fn show_test_frame(state: &mut State, uuid: Uuid, at: Instant) {
     // These event-clock tests drive the state thread directly.
     state.system.set_visible(true, at);
+    state.set_reading_window(true, at);
     let index = state.index(uuid).unwrap();
     let s = &mut state.sessions[index];
     s.core_id = Some(1);
@@ -932,10 +933,19 @@ fn activity_watermark_preserves_delayed_auth_and_checks_each_terminal_notificati
     state.command(3, Action::SetAppActive(false, at(10)));
     state.command(4, Action::SetAppActive(true, at(20)));
     show_test_frame(&mut state, uuid, at(20));
-    // The window became covered at t=30, well before the delayed state
-    // queue consumed either the visibility message or its reader revocation.
-    state.command(5, Action::SetWindowVisible(false, at(30)));
-    state.command(6, Action::SetReader(None, at(31)));
+    // Rejecting a stale frame doesn't revoke the last real reader. A
+    // subsequent loss of focus still needs to send an explicit revocation.
+    let stale = state.reader.unwrap();
+    state.sessions[0].read_version += 1;
+    assert!(state.set_reader(Some(stale), at(24)).is_err());
+    assert_eq!(state.reader, Some(stale));
+    // During List the sampling preference at t=32 jumps ahead of the
+    // earlier loss of key focus at t=30 and the t=31 terminal notification.
+    state.command(5, Action::SetWindowVisible(false, at(32)));
+    assert!(!state.system.window_visible);
+    assert!(state.reader.is_some());
+    state.command(6, Action::SetReader(None, at(30)));
+    state.set_reading_window(false, at(32));
     state.sessions[0].pending_auth = Some((
         io::StatusChange {
             status: ProgramStatus {

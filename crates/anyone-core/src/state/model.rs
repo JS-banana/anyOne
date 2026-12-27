@@ -183,6 +183,7 @@ pub(super) struct State {
     pub quotas: store::quotas::Quotas,
     pub focused: Option<Uuid>,
     pub app_active: bool,
+    pub reading_window_visible: bool,
     pub reader: Option<Reading>,
     pub foreground: Vec<(Instant, Option<Uuid>)>,
     pub activity_delivered: Option<Instant>,
@@ -255,6 +256,7 @@ impl State {
             inspections: history::Inspections::default(),
             focused: None,
             app_active: false,
+            reading_window_visible: false,
             reader: None,
             foreground: Vec::new(),
             activity_delivered: None,
@@ -483,16 +485,22 @@ impl State {
             }
             // Preferences must be able to stop sampling or withdraw an
             // automatic archive while the daemon is preparing its List.
-            if let Message::Command(
-                request,
-                action @ (Action::SetWindowVisible(..)
-                | Action::SetSystemMetrics(_)
-                | Action::SetAutoArchive(_)),
-            ) = message
-            {
-                self.command(request, action);
-                continue;
-            }
+            let message = match message {
+                Message::Command(request, action @ Action::SetWindowVisible(visible, at)) => {
+                    self.command(request, action);
+                    // Only telemetry may overtake List. Apply the same window
+                    // event in order with reader grants, revocations and output.
+                    Message::ReadingWindow(visible, at)
+                }
+                Message::Command(
+                    request,
+                    action @ (Action::SetSystemMetrics(_) | Action::SetAutoArchive(_)),
+                ) => {
+                    self.command(request, action);
+                    continue;
+                }
+                other => other,
+            };
             if self.listing()
                 && let Message::Command(request, Action::FinishExited(ref runs, reopen)) = message
                 && self.closing.claim_automatic(request, runs, reopen)
@@ -510,6 +518,7 @@ impl State {
                 && matches!(
                     message,
                     Message::Command(..)
+                        | Message::ReadingWindow(..)
                         | Message::Launch(..)
                         | Message::Summary(..)
                         | Message::Remote(io::RemoteEvent::ReplayReset(_))
@@ -521,6 +530,7 @@ impl State {
             }
             match message {
                 Message::Command(request, command) => self.command(request, command),
+                Message::ReadingWindow(visible, at) => self.set_reading_window(visible, at),
                 Message::Launch(request, uuid) => {
                     if self.hydrated.is_none() && self.hydration.is_some() {
                         self.awaiting_hydration.push_back((request, uuid));

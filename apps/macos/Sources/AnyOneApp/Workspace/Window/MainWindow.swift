@@ -91,7 +91,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
   var onCompanionMotionChanged: ((Bool) -> Void)?
   private var expirationTimer: Timer?
   private var mainWindowVisible = false
-  private var reader: WorkspaceSnapshot.Reading?
+  // A failed replacement can leave the previous reader active in the core.
+  // Keep ownership until an explicit revocation, including across retries.
+  private var reader: (target: WorkspaceSnapshot.Reading, attempt: UUID)?
   private var readingScheduled = false
   /// The window's time source. An offscreen snapshot pins it to the snapshot's
   /// time and runs no expiration timers.
@@ -1314,7 +1316,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         self.stopReading()
         return
       }
-      guard self.reader != target else { return }
+      guard self.reader?.target != target else { return }
       if self.agentEnd?.showsPage == true || target.coreID == nil {
         self.terminalPane.displayIfNeeded()
         self.didPresent(target)
@@ -1327,13 +1329,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func didPresent(_ target: WorkspaceSnapshot.Reading) {
-    guard readingTarget == target, reader != target, let workspace else { return }
-    reader = target
+    guard readingTarget == target, reader?.target != target, let workspace else { return }
+    let attempt = UUID()
+    reader = (target, attempt)
     workspace.submit(.setReader(target)) { [weak self] result in
-      guard let self, self.reader == target, case .failure = result else { return }
-      self.reader = nil
+      guard let self, self.reader?.attempt == attempt, case .failure = result else { return }
       if self.readingTarget == target {
-        self.terminal?.cancelReadingFrame()
+        self.stopReading()
       } else {
         // A stale failure must not cancel a newer presentation in flight.
         self.updateReading()

@@ -94,8 +94,15 @@ fn session_notification(agent: &str, status: &str) -> Notification {
 }
 
 impl State {
+    pub(super) fn set_reading_window(&mut self, visible: bool, at: Instant) {
+        self.reading_window_visible = visible;
+        if !visible {
+            self.record_foreground(at);
+        }
+    }
+
     fn reading_index(&self, target: Reading) -> Option<usize> {
-        if !self.app_active || !self.system.window_visible || self.focused != Some(target.uuid) {
+        if !self.app_active || !self.reading_window_visible || self.focused != Some(target.uuid) {
             return None;
         }
         let index = self.index(target.uuid).ok()?;

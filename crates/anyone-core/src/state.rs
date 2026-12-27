@@ -199,6 +199,7 @@ enum Message {
     RuntimeFailed,
     Detached(u64),
     Summary(u64, Box<Summary>),
+    ReadingWindow(bool, Instant),
     Command(CommandId, Action),
     Launch(CommandId, Uuid),
     SpawnResult(CommandId, Result<io::Spawned, io::SpawnError>),
