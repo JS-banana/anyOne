@@ -92,6 +92,14 @@ extension WorkspaceIntegrationTests {
       main.returnFromActivity()
       let loading = try #require(main.fileReading)
       #expect(loading.token == 0 && main.selection == first)
+      // A second interruption lands before the first return has any bytes.
+      // Its only usable anchor is the last verified document and line.
+      #expect(loading.point?.token == reader.token)
+      #expect(loading.point?.position == position)
+      main.selectSession(second, viaActivity: true)
+      try await poll { main.canReturnFromActivity }
+      main.returnFromActivity()
+      #expect(main.fileReading?.point?.position == position)
       try await poll(until: { (main.fileReading?.token ?? 0) != 0 }, timeout: .seconds(12))
       let restored = try #require(main.fileReading)
       #expect(restored !== reader && restored.mode == .source && restored.expanded)
@@ -110,7 +118,15 @@ extension WorkspaceIntegrationTests {
       #expect(obsolete.token == 0 && obsolete.point == nil)
       #expect((native.firstResponder as? WorkspaceFileTextView)?.string.isEmpty == true)
       obsolete.view.onRefresh?()
+      // The user can move on while a refreshed list is still queued.
+      main.openHistory()
+      let history = try #require(main.panels.open[.history])
+      try #require(native.makeFirstResponder(nil))
       try await poll(until: { (main.fileReading?.token ?? 0) != 0 }, timeout: .seconds(12))
+      #expect(main.panels.open[.history] === history)
+      #expect(native.firstResponder === native)
+      main.panels.close(.history)
+      try await poll { main.panels.open[.history] == nil }
       let fresh = try #require(native.firstResponder as? WorkspaceFileTextView)
       #expect(main.fileReading?.expanded == true && main.fileReading?.mode == .source)
       #expect(fresh.string.contains("new version") && !fresh.string.contains("原生阅读"))
@@ -140,8 +156,39 @@ extension WorkspaceIntegrationTests {
       #expect(retiring.token == 0)
       reopened.state.preview(latest)
       try await poll { (main.fileReading?.token ?? 0) != 0 }
+      let last = try #require(main.fileReading)
+      try await onUtility {
+        Result { try Data("original\n".utf8).write(to: file, options: .atomic) }
+      }.get()
+      last.view.onRefresh?()
+      main.openHistory()
+      let newer = try #require(main.panels.open[.history])
+      let request = last.attempt
+      try await poll(
+        until: { main.fileReading !== last || last.attempt != request }, timeout: .seconds(12))
+      #expect(main.panels.open[.history] === newer)
+      #expect(main.panels.open[.changes] == nil)
+      #expect(main.fileReading === last && last.token == 0)
+      main.panels.close(.history)
+      try await poll { main.panels.open[.history] == nil }
       #expect(main.perform(.close))
       #expect(main.fileReading == nil && main.panels.open[.changes] != nil)
+      // Without another interaction a removed file should still lead back
+      // to the list, with no accidental retargeting of Return.
+      let remaining = try #require(main.panels.open[.changes] as? WorkspaceChangesPopover)
+      try await poll(until: { !remaining.state.loading }, timeout: .seconds(12))
+      #expect(remaining.state.selected == nil)
+      let sibling = try #require(remaining.state.list?.files.first)
+      #expect(sibling.displayPath == "other.md")
+      remaining.state.preview(sibling)
+      try await poll { (main.fileReading?.token ?? 0) != 0 }
+      try await onUtility {
+        Result { try FileManager.default.removeItem(at: folder.appending(path: "other.md")) }
+      }.get()
+      main.fileReading?.view.onRefresh?()
+      try await poll(
+        until: { main.fileReading == nil && main.panels.open[.changes] != nil },
+        timeout: .seconds(12))
       #expect(workspace.snapshot?.sessions.count == 2)
     }
   }

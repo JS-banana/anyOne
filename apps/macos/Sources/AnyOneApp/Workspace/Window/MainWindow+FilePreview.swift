@@ -41,8 +41,11 @@ final class WorkspaceFileReading {
   var token: UInt64 = 0
   var attempt = UUID()
   var opening = false
+  // Retain the last attested anchor through another interruption. It can
+  // only request revalidation, never authorize a view or an external open.
+  var revalidating: Point?
   var point: Point? {
-    guard token != 0 else { return nil }
+    guard token != 0 else { return revalidating }
     return Point(
       location: location, token: token, mode: mode, expanded: expanded,
       position: view.position)
@@ -57,8 +60,9 @@ final class WorkspaceFileReading {
 
   func fail(_ problem: WorkspaceFileIssue) {
     attempt = UUID()
+    revalidating = nil
     token = 0
-    if problem == .changed { revision = 0 }
+    if problem == .changed || problem == .missing { revision = 0 }
     opening = false
     view.setOpenEnabled(problem.permitsExternalCheck && location.file.available)
     view.showIssue(problem.message, canRefresh: true)
@@ -66,6 +70,23 @@ final class WorkspaceFileReading {
 }
 
 extension MainWindow {
+  private var readerHasFocus: Bool {
+    guard let reading = fileReading, let focus = window.firstResponder as? NSView else {
+      return false
+    }
+    return window.isKeyWindow && isWindowVisible && window.attachedSheet == nil
+      && panels.open.isEmpty && focus.isDescendant(of: reading.view)
+  }
+
+  private func fileWasRemoved(_ reading: WorkspaceFileReading) {
+    // A late response must not replace a panel the user has since opened.
+    if readerHasFocus {
+      closeFile(returnToList: true)
+    } else {
+      reading.fail(.missing)
+    }
+  }
+
   func showFile(
     _ location: WorkspaceFileReading.Location, revision: UInt64,
     returning point: WorkspaceFileReading.Point? = nil
@@ -74,8 +95,9 @@ extension MainWindow {
     // Refresh may replace the document, but it must not collapse a reader
     // or switch a user who was inspecting source back to diff mode.
     let prior = fileReading
+    let focus = prior == nil || readerHasFocus
     let reading = WorkspaceFileReading(location, revision: revision)
-    reading.expanded = point?.expanded ?? prior?.expanded ?? false
+    reading.expanded = prior?.expanded ?? point?.expanded ?? false
     reading.mode = point?.mode ?? prior?.mode ?? .diff
     let view = reading.view
     view.onClose = { [weak self, weak reading] in
@@ -91,7 +113,7 @@ extension MainWindow {
     }
     view.onMode = { [weak self, weak reading] mode in
       guard let self, let reading, self.fileReading === reading, reading.token != 0 else { return }
-      self.readFile(reading, mode: mode, previous: reading.token)
+      self.readFile(reading, mode: mode, previous: reading.point)
     }
     view.onRefresh = { [weak self, weak reading] in
       guard let self, let reading, self.fileReading === reading else { return }
@@ -119,14 +141,12 @@ extension MainWindow {
     }
     window.fileReader = view
     terminalPane.showFile(view, expanded: reading.expanded, animated: true)
-    view.focusReading()
+    if focus { view.focusReading() }
     fileReadingChanged()
     if revision == 0 {
       refreshFile(reading, returning: point)
     } else {
-      readFile(
-        reading, mode: reading.mode, previous: point?.token ?? 0,
-        at: point?.position)
+      readFile(reading, mode: reading.mode, previous: point)
     }
   }
 
@@ -179,13 +199,13 @@ extension MainWindow {
         return
       }
       reading.revision = git.revision
-      readFile(reading, mode: point.mode, previous: point.token, at: point.position)
+      readFile(reading, mode: reading.mode, previous: point)
     }
   }
 
   private func readFile(
-    _ reading: WorkspaceFileReading, mode: WorkspaceFileDocument.Mode, previous: UInt64,
-    at position: WorkspaceFilePreviewView.Position? = nil
+    _ reading: WorkspaceFileReading, mode: WorkspaceFileDocument.Mode,
+    previous: WorkspaceFileReading.Point?
   ) {
     let loc = reading.location
     guard let workspace, loc.matches(window: self) else { return }
@@ -193,13 +213,14 @@ extension MainWindow {
     reading.attempt = attempt
     reading.mode = mode
     reading.opening = false
+    reading.revalidating = previous
     reading.token = 0
     reading.view.setOpenEnabled(false)
     reading.view.showLoading()
     workspace.submit(
       .previewChange(
         project: loc.project, revision: reading.revision, path: loc.file.path,
-        mode: mode, previous: previous)
+        mode: mode, previous: previous?.token ?? 0)
     ) { [weak self, weak reading] result in
       guard let self, let reading, self.fileReading === reading, reading.attempt == attempt,
         loc.matches(window: self)
@@ -210,14 +231,15 @@ extension MainWindow {
       }
       switch response {
       case .failure(.missing):
-        self.closeFile(returnToList: true)
+        self.fileWasRemoved(reading)
       case .failure(let problem):
         reading.fail(problem)
       case .success(let document):
         reading.mode = document.mode
+        reading.revalidating = nil
         reading.token = document.token
         reading.view.setOpenEnabled(loc.file.available)
-        reading.view.show(document, at: position)
+        reading.view.show(document, at: previous?.mode == document.mode ? previous?.position : nil)
       }
     }
   }
@@ -229,6 +251,7 @@ extension MainWindow {
     guard let workspace, loc.matches(window: self) else { return }
     let attempt = UUID()
     reading.attempt = attempt
+    reading.revalidating = point
     reading.token = 0
     reading.revision = 0
     reading.opening = false
@@ -246,7 +269,7 @@ extension MainWindow {
         return
       }
       guard let file = list.files.first(where: { $0.id == loc.file.id }) else {
-        self.closeFile(returnToList: true)
+        self.fileWasRemoved(reading)
         return
       }
       let next = WorkspaceFileReading.Location(
