@@ -42,6 +42,36 @@ struct LaunchPickerTests {
     #expect(many.height == size(usual + extra.prefix(10)).height)
   }
 
+  @Test func longListsExposeTheDefaultShellAlongsideEveryAgent() {
+    let defaults = [
+      profile(1, "claude"), profile(2, "codex", model: "gpt-6.2-sol", effort: "high"),
+      profile(3, "agy"), profile(4, "pi"), profile(5, "shell"),
+    ]
+    let extra = (10...18).map {
+      profile(Int64($0), "codex", name: "评审 \($0)", isDefault: false)
+    }
+    let state = LaunchPickerState(
+      profiles: extra + defaults, preferred: "codex", fallback: 1,
+      directory: "/project/topic", fromSubcall: false)
+    #expect(state.profiles.prefix(5).map(\.id) == defaults.map(\.id))
+    #expect(state.profiles.dropFirst(5).map(\.id) == extra.map(\.id))
+    #expect(state.selected?.id == 2)
+    state.modelQuery = "astra"
+    state.move(3)
+    #expect(state.selected?.agentKind == "shell")
+    #expect(state.launchNote == "使用登录 Shell")
+    #expect(state.model.isEmpty && state.effort.isEmpty && state.modelQuery == nil)
+    var launched: [Int64] = []
+    state.onLaunch = { launched.append($0.profile.id) }
+    state.start()
+    state.start()
+    #expect(launched == [5])
+    let subcall = LaunchPickerState(
+      profiles: defaults, preferred: "shell", fallback: 1, directory: "/project/topic",
+      fromSubcall: true)
+    #expect(subcall.launchNote == "仅沿用目录，不带入任务")
+  }
+
   @Test func nativePickerTracksRowsModelEditingAndToolAvailability() async throws {
     _ = NSApplication.shared
     let owner = VisibleWorkspaceWindow(

@@ -4,6 +4,7 @@ import Observation
 @MainActor @Observable
 final class LaunchPickerState {
   typealias Profile = WorkspaceSnapshot.Profile
+  static let visibleRows = 6
 
   struct Choice {
     let profile: Profile
@@ -67,16 +68,27 @@ final class LaunchPickerState {
     profiles: [Profile], preferred: String?, fallback: Int64?, directory: String?,
     fromSubcall: Bool, tools: WelcomeState = WelcomeState()
   ) {
-    self.profiles = Profile.ordered(profiles)
+    let ordered = Profile.ordered(profiles)
+    // A long list of custom presets for one agent must not push the other
+    // tools or the ordinary shell off the first screen. Preserve the order
+    // within each group and use the same order for arrow-key navigation.
+    self.profiles =
+      ordered.count > Self.visibleRows
+      ? ordered.filter(\.isDefault) + ordered.filter { !$0.isDefault } : ordered
     self.directory = directory
     self.fromSubcall = fromSubcall
     self.tools = tools
     if let profile = WorkspacePresentation.defaultProfile(
-      for: preferred, profiles: self.profiles, fallback: fallback)
-      ?? self.profiles.first
+      for: preferred, profiles: ordered, fallback: fallback)
+      ?? ordered.first
     {
       select(profile.id)
     }
+  }
+
+  var launchNote: String {
+    if fromSubcall { return "仅沿用目录，不带入任务" }
+    return selected?.agentKind == "shell" ? "使用登录 Shell" : "仅本次生效，不改预设"
   }
 
   func select(_ id: Int64) {

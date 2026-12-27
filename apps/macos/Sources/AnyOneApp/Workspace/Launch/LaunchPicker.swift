@@ -19,7 +19,7 @@ struct LaunchPicker: View {
         Text("新建会话")
           .font(.system(size: 14, weight: .semibold))
           .accessibilityAddTraits(.isHeader)
-        if state.profiles.count > 6 {
+        if state.profiles.count > LaunchPickerState.visibleRows {
           Text("\(state.profiles.count) 个预设")
             .font(.system(size: 11)).foregroundStyle(Theme.neutral.color)
         }
@@ -77,7 +77,7 @@ struct LaunchPicker: View {
           ForEach(state.profiles) { profile in presetRow(profile) }
         }
       }
-      .frame(height: CGFloat(min(6, state.profiles.count)) * rowHeight)
+      .frame(height: CGFloat(min(LaunchPickerState.visibleRows, state.profiles.count)) * rowHeight)
       .onChange(of: state.selected?.id, initial: true) {
         if let id = state.selected?.id { scroll.scrollTo(id) }
       }
@@ -89,6 +89,8 @@ struct LaunchPicker: View {
     let availability = state.tools.availability(of: profile.agentKind)
     let issue = state.tools.unavailableReason(for: profile.agentKind)
     let agent = AgentAppearance.name(profile.agentKind)
+    let shell = profile.agentKind == "shell"
+    let detail = shell ? "登录 Shell" : issue ?? availability?.rawValue
     return Button {
       state.select(profile.id)
       focusedPreset = profile.id
@@ -100,6 +102,8 @@ struct LaunchPicker: View {
           .truncationMode(.middle)
         if profile.displayName != agent {
           Text("· \(agent)").foregroundStyle(Theme.neutral.color).fixedSize()
+        } else if shell {
+          Text("Shell").foregroundStyle(Theme.neutral.color).fixedSize()
         }
         if profile.isDefault && profile.hasAlternatives(in: state.profiles) {
           Text("默认").foregroundStyle(Theme.neutral.color).fixedSize()
@@ -129,6 +133,17 @@ struct LaunchPicker: View {
       }
     }
     .buttonStyle(SidebarRowStyle(radius: 7))
+    .overlay(alignment: .top) {
+      if shell, profile.id == state.profiles.first(where: { $0.agentKind == "shell" })?.id,
+        profile.id != state.profiles.first?.id, !selected
+      {
+        Rectangle().fill(DesignTokens.Stroke.hairline.color)
+          .frame(height: 0.5)
+          .padding(.horizontal, 8)
+          .allowsHitTesting(false)
+          .accessibilityHidden(true)
+      }
+    }
     // Only the selected row belongs to the tab loop. Tab and initial
     // AppKit focus must never change the chosen launch arguments.
     .focusable(selected)
@@ -153,12 +168,12 @@ struct LaunchPicker: View {
       return .handled
     }
     .help(
-      [profile.spokenName, issue ?? availability?.rawValue].compactMap { $0 }.joined(
+      [profile.spokenName, detail].compactMap { $0 }.joined(
         separator: "\n")
     )
     .accessibilityLabel(profile.spokenName)
     .accessibilityValue(
-      [profile.isDefault ? "默认预设" : "预设", issue ?? availability?.rawValue]
+      [profile.isDefault ? "默认预设" : "预设", detail]
         .compactMap { $0 }.joined(separator: "，")
     )
     .accessibilityAddTraits(selected ? .isSelected : [])
@@ -349,7 +364,7 @@ struct LaunchPicker: View {
             .accessibilityLabel("工作树 \(checkout)，\(branch)")
             Text("·").accessibilityHidden(true)
           }
-          Text(state.fromSubcall ? "仅沿用目录，不带入任务" : "仅本次生效，不改预设")
+          Text(state.launchNote)
             .fixedSize()
         }
         .font(.system(size: 11))
