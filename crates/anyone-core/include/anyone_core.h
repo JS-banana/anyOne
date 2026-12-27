@@ -1646,6 +1646,32 @@ AnyoneStatus anyone_workspace_focus_existing_at(const AnyoneWorkspace *ws,
                                                 uint64_t *request);
 
 /**
+ * Checks an exact notification target after inventory reconciliation. Zero
+ * subcall_id focuses that dispatch without recovery; otherwise only validate.
+ * Success follows a current workspace snapshot, including any required attach.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_visit_notification_at(const AnyoneWorkspace *ws,
+                                                    AnyoneUuid uuid,
+                                                    int64_t run_us,
+                                                    uint64_t subcall_id,
+                                                    uint64_t event_time,
+                                                    uint64_t *request);
+
+/**
+ * Withdraws an unconsumed notification visit by request ID. Never launches a
+ * session or overrides newer focus. Safe if the visit has already failed.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_withdraw_notification(const AnyoneWorkspace *ws,
+                                                    uint64_t visit,
+                                                    uint64_t *request);
+
+/**
  * Confirms the displayed recovery prompt for the currently focused session.
  *
  * # Safety

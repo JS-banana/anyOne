@@ -509,6 +509,31 @@ final class WorkspaceRuntime {
 
   func removeObserver(_ id: UUID) { observers.removeValue(forKey: id) }
 
+  // Unlike a normal selection, a notification can wait for the first List.
+  // Keep its command ID so a newer interaction can withdraw just this visit.
+  func visitNotification(
+    _ target: WorkspaceNotificationTarget,
+    completed: @escaping @MainActor @Sendable (UInt64, Bool) -> Void
+  ) -> UInt64? {
+    guard let handle else { return nil }
+    var request: UInt64 = 0
+    let status = anyone_workspace_visit_notification_at(
+      handle.raw, AnyoneUuid(bytes: target.session.uuid), target.runUS, target.subcall ?? 0,
+      anyone_workspace_event_time(), &request)
+    guard status == AnyoneOk.rawValue else { return nil }
+    let id = request
+    pending[id] = { result in
+      completed(id, (try? result.get()) == .done)
+    }
+    return id
+  }
+
+  func withdrawNotification(_ visit: UInt64) {
+    guard let handle else { return }
+    var request: UInt64 = 0
+    _ = anyone_workspace_withdraw_notification(handle.raw, visit, &request)
+  }
+
   func submit(_ command: Command, completion: Completion? = nil) {
     guard let handle else {
       completion?(.failure(.stopped))

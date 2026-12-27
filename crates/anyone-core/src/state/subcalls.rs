@@ -1106,6 +1106,18 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn has_notified_call(&self, uuid: Uuid, run_us: i64, id: u64) -> bool {
+        self.subcalls.calls.iter().any(|call| {
+            call.id == id
+                && call.session == uuid
+                && call.parent_run_us == Some(run_us)
+                && call.tracking.confirmed()
+                && call
+                    .ended
+                    .is_none_or(|(end, _)| end.elapsed() < self.subcalls.retention.ended)
+        })
+    }
+
     fn notify_subcall_alerts(&mut self) {
         let background = self.subcalls.alerts_since.is_some() && !self.app_active;
         let foreground = self.app_active && self.system.window_visible && self.companion.is_some();

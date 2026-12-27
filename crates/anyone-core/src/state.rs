@@ -170,6 +170,13 @@ pub enum Event<'a> {
 
 pub type CommandId = u64;
 
+#[derive(Clone, Copy)]
+pub(crate) struct NotificationTarget {
+    pub uuid: Uuid,
+    pub run_us: i64,
+    pub subcall: Option<u64>,
+}
+
 /// One presentation of an event on a particular attachment or end page.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Reading {
@@ -220,7 +227,12 @@ impl Message {
     fn is_focus(&self) -> bool {
         matches!(
             self,
-            Self::Command(_, Action::Focus(..) | Action::FocusExisting(..))
+            Self::Command(
+                _,
+                Action::Focus(..)
+                    | Action::FocusExisting(..)
+                    | Action::VisitNotification(NotificationTarget { subcall: None, .. }, _)
+            )
         )
     }
 }

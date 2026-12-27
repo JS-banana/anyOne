@@ -369,7 +369,7 @@ final class TerminalView: NSView {
     }
   }
 
-  enum Recovery { case never, ifNeeded, confirmed }
+  enum Recovery { case never, ifNeeded, confirmed, alreadyFocused }
 
   /// Select a workspace session. Focus requests attachment; do not bind until
   /// a snapshot supplies a core ID. This view owns the one visible terminal.
@@ -391,7 +391,7 @@ final class TerminalView: NSView {
     focusRevision &+= 1
     let attempt = focusRevision
     updateWorkspaceBinding()
-    guard let uuid else { return }
+    guard let uuid, recovery != .alreadyFocused else { return }
     let command: WorkspaceRuntime.Command =
       recovery == .confirmed
       ? .confirmRecovery(uuid) : .focus(uuid, recoverIfDormant: recovery == .ifNeeded)

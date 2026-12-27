@@ -36,6 +36,14 @@ pub(super) struct Inventory {
 }
 
 impl Inventory {
+    pub(super) fn can_locate_notification(&self, uuid: Uuid) -> bool {
+        self.known
+            && !self.listing
+            && !self.incompatible
+            && self.replacement.is_none()
+            && !self.ending.contains(&uuid)
+    }
+
     pub(super) fn daemon_outdated(&self) -> bool {
         self.daemon_generation.is_some()
     }

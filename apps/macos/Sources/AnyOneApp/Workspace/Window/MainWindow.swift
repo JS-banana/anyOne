@@ -35,6 +35,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     didSet { if selection != oldValue { clearCopyConfirmation() } }
   }
   private(set) var selectionRevision: UInt64 = 0
+  private var notificationVisit: UInt64?
   private(set) var workspace: WorkspaceRuntime?
   var onOpenSettings: ((SettingsDestination) -> Void)?
   var projectContext: Int64? {
@@ -130,6 +131,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     titleBarState.goBack = { [weak self] in self?.returnFromActivity() }
     titleBarState.openFind = { [weak self] in self?.openFind() }
     panels.onChange = { [weak self] in
+      self?.withdrawNotification()
       self?.companion.updateFlow()
       self?.updateReading()
     }
@@ -300,8 +302,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.setCompanionMotion = { [weak self] enabled in
       self?.setCompanionMotion(enabled)
     }
-    window.dismissGuide = { [weak self] in self?.companion.guide.cancel() }
+    window.cancelTransientActions = { [weak self] in
+      self?.withdrawNotification()
+      self?.companion.guide.cancel()
+    }
     window.onWorkspaceInteraction = { [weak self] in
+      self?.withdrawNotification()
       guard let self, showsCompanion else { return }
       if sidebarState.allowCompanionTransitions {
         sidebarState.allowCompanionTransitions = false
@@ -314,7 +320,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         companion.updateFlow()
       }
     }
-    sidebarHost.rootView.cancelGuide = window.dismissGuide ?? {}
+    sidebarHost.rootView.cancelGuide = { [weak self] in self?.companion.guide.cancel() }
     sidebarHost.rootView.renameSession = { [weak self] id in self?.renameSession(id) }
     sidebarHost.rootView.closeSession = { [weak self] id in self?.closeSession(id) }
     sidebarHost.rootView.openSubcall = { [weak self] call in self?.openSubcall(call) }
@@ -1037,8 +1043,54 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  private func withdrawNotification() {
+    guard let request = notificationVisit else { return }
+    notificationVisit = nil
+    workspace?.withdrawNotification(request)
+  }
+
+  func visitNotification(
+    _ target: WorkspaceNotificationTarget,
+    completion: @escaping @MainActor (Bool) -> Void
+  ) {
+    withdrawNotification()
+    guard let workspace, canOpenDirectoryPanel,
+      target.runUS > 0, target.subcall != 0
+    else {
+      completion(false)
+      return
+    }
+    let selected = selectionRevision
+    // Already queued writes and focus reports keep their original binding.
+    // User input arriving after this point cancels the visit at the window.
+    notificationVisit = workspace.visitNotification(target) {
+      [weak self, weak workspace, weak drawer = subcallDrawer] id, valid in
+      guard let self, self.notificationVisit == id else {
+        completion(false)
+        return
+      }
+      self.notificationVisit = nil
+      guard valid else {
+        completion(false)
+        return
+      }
+      guard self.workspace === workspace,
+        self.subcallDrawer == nil || self.subcallDrawer === drawer,
+        self.selectionRevision == selected,
+        self.revealNotification(target, coreFocused: target.subcall == nil)
+      else {
+        workspace?.withdrawNotification(id)
+        completion(false)
+        return
+      }
+      completion(true)
+    }
+    if notificationVisit == nil { completion(false) }
+  }
+
   @discardableResult
-  func revealNotification(_ target: WorkspaceNotificationTarget) -> Bool {
+  func revealNotification(_ target: WorkspaceNotificationTarget, coreFocused: Bool = false) -> Bool
+  {
     guard canOpenDirectoryPanel, let snapshot = snapshotValue, target.runUS > 0,
       let session = snapshot.sessions.first(where: { $0.id == target.session }),
       session.runUS == target.runUS, WorkspacePresentation.canVisitActivity(session),
@@ -1053,8 +1105,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
       else { return false }
       visitActivityDetail(call)
     } else {
+      guard !coreFocused || snapshot.focused == session.id else { return false }
       revealProject(session.projectID)
-      selectSession(session.id, viaActivity: true)
+      selectSession(session.id, viaActivity: true, coreFocused: coreFocused)
     }
     return true
   }
@@ -1186,6 +1239,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   @discardableResult
   func advanceSelectionRevision() -> UInt64 {
+    withdrawNotification()
     selectionRevision &+= 1
     return selectionRevision
   }
@@ -1226,7 +1280,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func selectSession(
-    _ id: UUID, userInitiated: Bool = true, confirmRecovery: Bool = false, viaActivity: Bool = false
+    _ id: UUID, userInitiated: Bool = true, confirmRecovery: Bool = false,
+    viaActivity: Bool = false,
+    coreFocused: Bool = false
   ) {
     guard !isComposing,
       let session = snapshotValue?.sessions.first(where: { $0.id == id })
@@ -1262,7 +1318,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         confirmRecovery
         ? .confirmed
         : session.lifecycle == AnyoneDormant.rawValue && !session.adopted ? .ifNeeded : .never
-      terminal?.bind(to: id, recovery: recovery)
+      terminal?.bind(to: id, recovery: coreFocused ? .alreadyFocused : recovery)
       updateWorkspacePresentation()
       if let history = historyPopover, previousProject != session.projectID {
         history.state.search(history.state.filter)
@@ -1450,6 +1506,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func stop() async {
+    withdrawNotification()
     companion.dismissNotice()
     companion.stopFlow()
     setWindowVisibility(false)
@@ -1728,6 +1785,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func windowDidResignKey(_ notification: Notification) {
+    withdrawNotification()
     stopReading()
     window.draggingSelection = false
     clearCopyConfirmation()
@@ -1738,6 +1796,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func windowWillStartLiveResize(_ notification: Notification) { companion.stopFlow() }
   func windowDidEndLiveResize(_ notification: Notification) { companion.updateFlow() }
   func windowWillBeginSheet(_ notification: Notification) {
+    withdrawNotification()
     stopReading()
     companion.stopFlow()
   }
@@ -1751,6 +1810,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func windowWillClose(_ notification: Notification) {
     clearCopyConfirmation()
+    withdrawNotification()
     findBar.dismiss(restoreFocus: false)
     panels.close(.activity)
     companion.dismissNotice()

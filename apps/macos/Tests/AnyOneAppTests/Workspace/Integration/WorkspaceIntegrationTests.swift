@@ -196,6 +196,42 @@ struct WorkspaceIntegrationTests {
     }
   }
 
+  @MainActor func visit(_ target: WorkspaceNotificationTarget, in main: MainWindow) async -> Bool {
+    await withCheckedContinuation { result in
+      main.visitNotification(target) { result.resume(returning: $0) }
+    }
+  }
+
+  @Test @MainActor func systemNotificationCannotReplaceTheDrawerFromAnObsoleteSubcallSnapshot()
+    async throws
+  {
+    try await withWorkspaceWindow { main, workspace, project, preset, cwd in
+      let (input, parent) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let terminal = try #require(main.terminal)
+      main.selectSession(input)
+      let core = try await waitForBinding(input, view: terminal, workspace: workspace)
+      _ = try await submit(.setAppActive(true), to: workspace)
+      var older = try #require(workspace.snapshot)
+      let run = try #require(older.sessions.first { $0.id == parent }?.runUS)
+      let gone = WorkspaceSnapshot.Subcall.make(id: 7, session: parent)
+      let reading = WorkspaceSnapshot.Subcall.make(id: 8, session: input)
+      // The state thread no longer has 7. Only the window still lists it.
+      older.subcallsBySession = [parent: [gone], input: [reading]]
+      main.updateWorkspace(older)
+      main.openSubcall(reading)
+      let drawer = try #require(main.subcallDrawer)
+      let responder = main.window.firstResponder
+      let target = WorkspaceNotificationTarget(session: parent, runUS: run, subcall: gone.id)
+      let accepted = await visit(target, in: main)
+      #expect(!accepted)
+      #expect(main.subcallDrawer === drawer && main.window.firstResponder === responder)
+      #expect(
+        main.selection == input && main.returnSession == nil && terminal.inputSession?.id == core)
+      #expect(workspace.snapshot?.focused == input)
+    }
+  }
+
   @Test @MainActor func notificationCannotRecoverOrRetargetAReopenedConversation() async throws {
     try await withWorkspaceWindow { main, workspace, project, preset, cwd in
       let (input, id) = try await createPair(
@@ -203,22 +239,23 @@ struct WorkspaceIntegrationTests {
       let terminal = try #require(main.terminal)
       main.selectSession(input)
       let core = try await waitForBinding(input, view: terminal, workspace: workspace)
-      let original = try #require(main.snapshotValue?.sessions.first { $0.id == id })
+      let originalSnapshot = try #require(main.snapshotValue)
+      let original = try #require(originalSnapshot.sessions.first { $0.id == id })
       let old = WorkspaceNotificationTarget(session: id, runUS: original.runUS, subcall: nil)
-      @MainActor func checkIgnored() {
+      @MainActor func checkIgnored() async {
         let revision = main.selectionRevision
-        #expect(!main.revealNotification(old))
+        #expect(await !visit(old, in: main))
         #expect(main.selection == input && main.selectionRevision == revision)
         #expect(terminal.inputSession?.id == core && main.returnSession == nil)
       }
       _ = try await submit(.closeSession(id), to: workspace)
       try await poll { workspace.snapshot?.hasArchivedSessions == true }
-      checkIgnored()
+      await checkIgnored()
       _ = try await submit(.reopenSession(id), to: workspace)
       try await poll {
         main.snapshotValue?.sessions.first { $0.id == id }?.lifecycle == AnyoneDormant.rawValue
       }
-      checkIgnored()
+      await checkIgnored()
       _ = try await submit(.setAppActive(true), to: workspace)
       #expect(workspace.snapshot?.sessions.first { $0.id == id }?.coreID == nil)
       main.selectSession(id)
@@ -227,10 +264,39 @@ struct WorkspaceIntegrationTests {
       try #require(replacement.runUS > 0 && replacement.runUS != old.runUS)
       main.selectSession(input)
       _ = try await waitForBinding(input, view: terminal, workspace: workspace)
-      checkIgnored()
-      #expect(main.revealNotification(.init(session: id, runUS: replacement.runUS, subcall: nil)))
+      await checkIgnored()
+      main.updateWorkspace(originalSnapshot)
+      await checkIgnored()
+      main.updateWorkspace(try #require(workspace.snapshot))
+      #expect(await visit(.init(session: id, runUS: replacement.runUS, subcall: nil), in: main))
       _ = try await waitForBinding(id, view: terminal, workspace: workspace)
       #expect(main.returnSession?.id == input)
+    }
+  }
+
+  @Test @MainActor func anInterveningGestureWithdrawsOnlyItsNotificationVisit() async throws {
+    try await withWorkspaceWindow { main, workspace, project, preset, cwd in
+      let (input, other) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      let terminal = try #require(main.terminal)
+      main.selectSession(input)
+      let core = try await waitForBinding(input, view: terminal, workspace: workspace)
+      try await poll { !terminal.hasPendingInput && workspace.snapshot?.focused == input }
+      let run = try #require(workspace.snapshot?.sessions.first { $0.id == other }?.runUS)
+      let target = WorkspaceNotificationTarget(session: other, runUS: run, subcall: nil)
+      var first: Bool?
+      main.visitNotification(target) { first = $0 }
+      main.window.noteWorkspaceInteraction()
+      try await poll { first != nil }
+      #expect(first == false && main.returnSession == nil)
+      #expect(main.selection == input && terminal.inputSession?.id == core)
+      try await poll { workspace.snapshot?.focused == input }
+      var stale: Bool?
+      main.visitNotification(target) { stale = $0 }
+      #expect(await visit(target, in: main))
+      try await poll { stale != nil && workspace.snapshot?.focused == other }
+      #expect(stale == false && main.selection == other && main.returnSession?.id == input)
+      _ = try await waitForBinding(other, view: terminal, workspace: workspace)
     }
   }
 

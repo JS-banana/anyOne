@@ -449,6 +449,7 @@ impl State {
             } else {
                 deferred.pop_front()
             };
+            let from_inbox = ready.is_none();
             let message = match ready {
                 Some(message) => message,
                 None => {
@@ -482,6 +483,27 @@ impl State {
                     }
                     _ => (),
                 }
+            }
+            // A first spawn can precede the scheduled inventory refresh. Let
+            // a click expedite that one List, but never loop on List failure.
+            if from_inbox
+                && matches!(message, Message::Command(_, Action::VisitNotification(..)))
+                && !self.inventory.known
+                && self.list_deadline().is_some()
+            {
+                self.list_sessions();
+            }
+            // A click withdrawn behind the barrier must not momentarily
+            // publish a stale focus when the list arrives.
+            if let Message::Command(request, Action::WithdrawNotification(id)) = message
+                && let Some(pos) = deferred.iter().position(|m| {
+                    matches!(m, Message::Command(queued, Action::VisitNotification(..)) if *queued == id)
+                })
+            {
+                deferred.remove(pos);
+                self.complete(id, Err(Error::Invalid));
+                self.complete(request, Ok(Outcome::Done));
+                continue;
             }
             // Preferences must be able to stop sampling or withdraw an
             // automatic archive while the daemon is preparing its List.

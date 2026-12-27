@@ -89,6 +89,8 @@ pub(super) enum Action {
     },
     Focus(Uuid, Instant),
     FocusExisting(Uuid, Instant),
+    VisitNotification(NotificationTarget, Instant),
+    WithdrawNotification(CommandId),
     ConfirmRecovery(Uuid),
     SetVisible(Uuid, bool, Instant),
     CloseSession(Uuid),
@@ -115,6 +117,7 @@ impl Action {
                 | Self::ResolveLaunch(..)
                 | Self::Focus(..)
                 | Self::FocusExisting(..)
+                | Self::VisitNotification(..)
                 | Self::ConfirmRecovery(..)
                 | Self::RestartDaemon { .. }
                 | Self::CloseSession(..)
@@ -288,6 +291,18 @@ impl Workspace {
         self.submit(Action::FocusExisting(uuid, at))
     }
 
+    pub(crate) fn visit_notification_at(
+        &self,
+        target: NotificationTarget,
+        at: Instant,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::VisitNotification(target, at))
+    }
+
+    pub(crate) fn withdraw_notification(&self, visit: CommandId) -> Result<CommandId, Error> {
+        self.submit(Action::WithdrawNotification(visit))
+    }
+
     pub fn confirm_recovery(&self, uuid: Uuid) -> Result<CommandId, Error> {
         self.submit(Action::ConfirmRecovery(uuid))
     }
@@ -429,6 +444,15 @@ impl State {
             }
             Action::Focus(uuid, at) | Action::FocusExisting(uuid, at) => {
                 self.request_focus(request, uuid, at, matches!(action, Action::Focus(..)));
+                return;
+            }
+            Action::VisitNotification(target, at) => {
+                self.visit_notification(request, target, at);
+                return;
+            }
+            Action::WithdrawNotification(visit) => {
+                self.withdraw_notification(visit);
+                self.complete(request, Ok(Outcome::Done));
                 return;
             }
             Action::ConfirmRecovery(uuid) => {
@@ -647,6 +671,8 @@ impl State {
             | Action::RestartDaemon { .. }
             | Action::Focus(..)
             | Action::FocusExisting(..)
+            | Action::VisitNotification(..)
+            | Action::WithdrawNotification(..)
             | Action::ConfirmRecovery(..)
             | Action::FinishExited(..)
             | Action::SetWindowVisible(..)

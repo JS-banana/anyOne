@@ -83,13 +83,7 @@ impl State {
         if self.sessions[index].displaced {
             return Err(Error::Detached);
         }
-        self.supersede_attach_focus();
-        self.focused = Some(uuid);
-        let project = self.sessions[index].row.project_id;
-        let cwd = self.sessions[index].row.cwd.clone();
-        self.select_git_directory(project, &cwd);
-        self.record_foreground(at);
-        self.push_snapshot();
+        self.publish_focus(Some(index), at);
         if !dormant {
             self.attach_focus(index, request)?;
         } else if recover {
@@ -100,6 +94,20 @@ impl State {
             self.complete(request, Ok(Outcome::Done));
         }
         Ok(())
+    }
+
+    // Notifications share the focus publication, never the recovery queue or
+    // permission review above. The window binds only after this snapshot.
+    pub(super) fn publish_focus(&mut self, index: Option<usize>, at: Instant) {
+        self.supersede_attach_focus();
+        self.focused = index.map(|i| self.sessions[i].uuid);
+        if let Some(index) = index {
+            let project = self.sessions[index].row.project_id;
+            let cwd = self.sessions[index].row.cwd.clone();
+            self.select_git_directory(project, &cwd);
+        }
+        self.record_foreground(at);
+        self.push_snapshot();
     }
 
     pub(super) fn confirm_recovery(&mut self, request: CommandId, uuid: Uuid) {

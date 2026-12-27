@@ -170,6 +170,79 @@ fn a_restart_waiting_for_spawn_precedes_a_later_dormant_focus() {
 }
 
 #[test]
+fn notification_waits_for_inventory_and_publishes_the_attached_run_before_success() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let gone = insert_missing(&f.home, &f.project, "Ready");
+    let live = insert_missing(&f.home, &f.project, "Starting");
+    let listener = bind(&f.home);
+    let mut client = f.open();
+    let mut peer = accepted(listener, protocol::VERSION, 1);
+    // Hydration publishes the database rows while List is still outstanding.
+    let (initial, ..) = client.snapshot(|s| s.environment_refresh.is_some());
+    assert_eq!(session(&initial, gone).unwrap().lifecycle, Lifecycle::Ready);
+    assert_eq!(
+        session(&initial, live).unwrap().lifecycle,
+        Lifecycle::Starting
+    );
+    let target = |uuid| NotificationTarget {
+        uuid,
+        run_us: session(&initial, uuid).unwrap().run_us,
+        subcall: None,
+    };
+    let stale = client
+        .workspace
+        .visit_notification_at(target(gone), Instant::now())
+        .unwrap();
+    let cancelled = client
+        .workspace
+        .visit_notification_at(target(live), Instant::now())
+        .unwrap();
+    let withdrawal = client.workspace.withdraw_notification(cancelled).unwrap();
+    assert!(client.result(cancelled).is_err());
+    client.result(withdrawal).unwrap();
+    let visit = client
+        .workspace
+        .visit_notification_at(target(live), Instant::now())
+        .unwrap();
+    let fence = client.workspace.set_window_visible(false).unwrap();
+    client.result(fence).unwrap();
+    assert!(command_results(&mut client, &[stale, visit]).is_empty());
+    list(&mut peer, vec![reconciliation::mock_live(live, 0)]);
+    let (ticket, uuid) = reconciliation::attachment(&mut peer);
+    assert_eq!(uuid, live);
+    assert!(client.result(stale).is_err());
+    assert!(
+        !client
+            .queued
+            .iter()
+            .any(|e| matches!(e, Seen::Snapshot(s, ..) if s.focused == Some(gone)))
+    );
+    assert!(command_results(&mut client, &[visit]).is_empty());
+    reconciliation::attached(&mut peer, ticket, live, 0);
+    assert_eq!(client.result(visit).unwrap(), Outcome::Done);
+    assert!(
+        client
+            .queued
+            .iter()
+            .any(|e| matches!(e, Seen::Snapshot(s, ..)
+        if s.focused == Some(live) && session(s, live).unwrap().core_id.is_some()
+            && session(s, live).unwrap().run_us == target(live).run_us))
+    );
+    let manual = client
+        .workspace
+        .focus_existing_at(live, Instant::now())
+        .unwrap();
+    client.result(manual).unwrap();
+    let late = client.workspace.withdraw_notification(visit).unwrap();
+    client.result(late).unwrap();
+    let fence = client.workspace.set_app_active(true).unwrap();
+    client.result(fence).unwrap();
+    client.snapshot(|s| s.app_active && s.focused == Some(live));
+}
+
+#[test]
 fn commands_wait_for_the_list_barrier_and_replay_in_order() {
     let home = temp();
     let f = Fixture::new(home.path());

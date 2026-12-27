@@ -27,7 +27,7 @@ class WorkspaceWindow: NSWindow {
   var instance: WorkspaceInstance = .standard
   var handleShortcut: ((WorkspaceShortcut.Action) -> Bool)?
   var handleLogEscape: (() -> Bool)?
-  var dismissGuide: (() -> Void)?
+  var cancelTransientActions: (() -> Void)?
   private(set) var lastTerminalInput = -Double.infinity
   var draggingSelection = false
   var onWorkspaceInteraction: (() -> Void)?
@@ -84,7 +84,7 @@ class WorkspaceWindow: NSWindow {
       noteWorkspaceInteraction()
     }
     switch event.type {
-    case .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel: dismissGuide?()
+    case .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel: cancelTransientActions?()
     default: break
     }
     if event.type == .keyDown, attachedSheet == nil, handlePopoverKey?(event) == true {

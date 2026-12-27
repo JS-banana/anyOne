@@ -310,7 +310,7 @@ extension WorkspaceIntegrationTests {
       guard case .session(let third) = outcome else { throw WorkspaceTestError.unexpectedOutcome }
       let secondRun = try #require(workspace.snapshot?.sessions.first { $0.id == second }?.runUS)
       let thirdRun = try #require(workspace.snapshot?.sessions.first { $0.id == third }?.runUS)
-      main.revealNotification(.init(session: second, runUS: secondRun, subcall: nil))
+      try #require(await visit(.init(session: second, runUS: secondRun, subcall: nil), in: main))
       let bound = try await waitForBinding(second, view: terminal, workspace: workspace)
       // Only the call is synthetic. Check the real input binding before another snapshot.
       var snapshot = try #require(workspace.snapshot)
@@ -320,7 +320,7 @@ extension WorkspaceIntegrationTests {
       #expect(main.revealNotification(.init(session: third, runUS: thirdRun, subcall: call.id)))
       #expect(main.subcallDrawer?.call.id == call.id && main.returnSession?.id == first)
       #expect(main.selection == second && terminal.inputSession?.id == bound)
-      main.revealNotification(.init(session: third, runUS: thirdRun, subcall: nil))
+      try #require(await visit(.init(session: third, runUS: thirdRun, subcall: nil), in: main))
       _ = try await waitForBinding(third, view: terminal, workspace: workspace)
       #expect(main.returnSession?.id == first)
       try await poll { !terminal.hasPendingInput }

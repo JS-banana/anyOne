@@ -1260,6 +1260,52 @@ pub unsafe extern "C" fn anyone_workspace_focus_existing_at(
     }
 }
 
+/// Checks an exact notification target after inventory reconciliation. Zero
+/// subcall_id focuses that dispatch without recovery; otherwise only validate.
+/// Success follows a current workspace snapshot, including any required attach.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_visit_notification_at(
+    ws: *const AnyoneWorkspace,
+    uuid: AnyoneUuid,
+    run_us: i64,
+    subcall_id: u64,
+    event_time: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            if run_us <= 0 {
+                return Err(state::Error::Invalid);
+            }
+            let target = state::NotificationTarget {
+                uuid: uuid.into(),
+                run_us,
+                subcall: (subcall_id != 0).then_some(subcall_id),
+            };
+            ws.visit_notification_at(target, workspace_event_time(event_time)?)
+        })
+    }
+}
+
+/// Withdraws an unconsumed notification visit by request ID. Never launches a
+/// session or overrides newer focus. Safe if the visit has already failed.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_withdraw_notification(
+    ws: *const AnyoneWorkspace,
+    visit: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.withdraw_notification(visit)) }
+}
+
 /// Confirms the displayed recovery prompt for the currently focused session.
 ///
 /// # Safety

@@ -214,7 +214,11 @@ final class CompanionController {
       if target.subcall == nil, target.session == main.selection {
         main.sidebarState.revealSelection()
       }
-      main.revealNotification(target)
+      if main.workspace != nil {
+        main.visitNotification(target) { _ in }
+      } else {
+        main.revealNotification(target)
+      }
     case .low: main.toggleQuotas()
     case .rest, .recap: main.showCompanion()
     }

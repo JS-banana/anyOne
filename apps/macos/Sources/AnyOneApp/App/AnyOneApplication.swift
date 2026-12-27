@@ -306,12 +306,14 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
   private func selectNotifiedSession() {
     guard !terminating, let target = notificationSelection, let mainWindow,
-      mainWindow.snapshotValue != nil
+      mainWindow.workspace != nil, mainWindow.snapshotValue != nil
     else { return }
     notificationSelection = nil
-    guard mainWindow.revealNotification(target) else { return }
-    showWindow()
-    NSApp.activate()
+    mainWindow.visitNotification(target) { [weak self] opened in
+      guard opened, let self, !self.terminating else { return }
+      self.showWindow()
+      NSApp.activate()
+    }
   }
 
   private func loadWorkspaceWelcome(_ workspace: WorkspaceRuntime) async {

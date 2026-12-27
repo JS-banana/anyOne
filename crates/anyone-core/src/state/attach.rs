@@ -13,10 +13,22 @@ pub(super) struct Attachments {
     active: Option<Active>,
     exhausted: HashSet<Uuid>,
     focus: Option<(Uuid, CommandId)>,
+    notification: Option<(CommandId, NotificationTarget, Instant)>,
+    notification_focus: Option<NotificationFocus>,
     ticket: u64,
 }
 
+struct NotificationFocus {
+    request: CommandId,
+    previous: Option<(Uuid, i64)>,
+}
+
 impl Attachments {
+    fn awaiting_notification(&self, uuid: Uuid) -> bool {
+        self.notification
+            .is_some_and(|(_, target, _)| target.uuid == uuid)
+    }
+
     pub(super) fn has_work(&self) -> bool {
         self.active.is_some() || !self.queue.is_empty()
     }
@@ -36,7 +48,106 @@ struct Active {
 }
 
 impl State {
+    // A database row alone cannot prove that the old process is still here.
+    // This command runs behind List, and again at attach completion if needed.
+    fn notification_session(&self, target: NotificationTarget) -> Option<usize> {
+        let index = self.index(target.uuid).ok()?;
+        let s = &self.sessions[index];
+        if !self.inventory.can_locate_notification(target.uuid)
+            || self.daemon_restart.is_some()
+            || self.closing.finishing(target.uuid)
+            || self
+                .spawning
+                .as_ref()
+                .is_some_and(|job| job.uuid == target.uuid)
+            || s.displaced
+            || s.row.closing
+            || s.row.spawn_uncertain
+            || s.lifecycle() == Lifecycle::Dormant
+            || s.run_us() != target.run_us
+        {
+            return None;
+        }
+        let retained = s.finished_run() == Some(target.run_us);
+        let live = !s.ended() && s.remote.is_some() && s.row.pid.is_some() && !s.uuid_released;
+        (live || retained).then_some(index)
+    }
+
+    pub(super) fn visit_notification(
+        &mut self,
+        request: CommandId,
+        target: NotificationTarget,
+        at: Instant,
+    ) {
+        let Some(index) = self.notification_session(target) else {
+            self.complete(request, Err(Error::NotFound));
+            return;
+        };
+        if let Some(id) = target.subcall {
+            if self.has_notified_call(target.uuid, target.run_us, id) {
+                // Discovery can precede the next coalesced snapshot.
+                self.push_snapshot();
+                self.complete(request, Ok(Outcome::Done));
+            } else {
+                self.complete(request, Err(Error::NotFound));
+            }
+            return;
+        }
+        if self.recovery.is_some() || self.launch_review.is_some() {
+            self.complete(request, Err(Error::Invalid));
+            return;
+        }
+        // Do not move focus while waiting for a connection that can still fail.
+        self.cancel_notification_attach();
+        let s = &self.sessions[index];
+        if s.core_id.is_none() && s.remote.is_some() {
+            self.attachments.notification = Some((request, target, at));
+            self.attachments.exhausted.remove(&target.uuid);
+            self.queue_attach(index);
+            return;
+        }
+        let previous = self.focused.and_then(|uuid| {
+            let old = &self.sessions[self.index(uuid).ok()?];
+            Some((uuid, old.run_us()))
+        });
+        self.publish_focus(Some(index), at);
+        self.attachments.notification_focus = Some(NotificationFocus { request, previous });
+        self.complete(request, Ok(Outcome::Done));
+    }
+
+    fn cancel_notification_attach(&mut self) {
+        if let Some((request, ..)) = self.attachments.notification.take() {
+            self.complete(request, Err(Error::Invalid));
+        }
+    }
+
+    pub(super) fn withdraw_notification(&mut self, visit: CommandId) {
+        if self
+            .attachments
+            .notification
+            .is_some_and(|(id, ..)| id == visit)
+        {
+            self.cancel_notification_attach();
+        }
+        // Input or another UI action can win after publication but before Swift
+        // consumes the result. Only undo this particular focus, never a later one.
+        if let Some(change) = self
+            .attachments
+            .notification_focus
+            .take_if(|f| f.request == visit)
+        {
+            let previous = change.previous.and_then(|(uuid, run)| {
+                let index = self.index(uuid).ok()?;
+                let s = &self.sessions[index];
+                (s.run_us() == run && !s.displaced && !s.row.closing).then_some(index)
+            });
+            self.publish_focus(previous, Instant::now());
+        }
+    }
+
     pub(super) fn supersede_attach_focus(&mut self) {
+        self.cancel_notification_attach();
+        self.attachments.notification_focus = None;
         if let Some((_, request)) = self.attachments.focus.take() {
             self.complete(request, Ok(Outcome::Done));
         }
@@ -127,7 +238,9 @@ impl State {
             .filter(|(_, job)| job.ready <= now)
             .filter_map(|(position, job)| {
                 let index = self.candidate(job.uuid)?;
-                let priority = if self.focused == Some(job.uuid) {
+                let priority = if self.focused == Some(job.uuid)
+                    || self.attachments.awaiting_notification(job.uuid)
+                {
                     0
                 } else if self.sessions[index].row.closing {
                     1
@@ -169,8 +282,12 @@ impl State {
         (s.remote.is_some()
             && s.core_id.is_none()
             && !s.displaced
-            && (!s.ended() || s.visible || self.focused == Some(uuid) || s.row.closing))
-            .then_some(index)
+            && (!s.ended()
+                || s.visible
+                || self.focused == Some(uuid)
+                || s.row.closing
+                || self.attachments.awaiting_notification(uuid)))
+        .then_some(index)
     }
 
     pub(super) fn attach_result(&mut self, ticket: u64, result: Result<u64, AttachFailure>) {
@@ -335,6 +452,17 @@ impl State {
     }
 
     fn complete_attach_focus(&mut self, uuid: Uuid, result: Result<Outcome, Error>) {
+        if let Some((request, target, at)) = self
+            .attachments
+            .notification
+            .take_if(|(_, target, _)| target.uuid == uuid)
+        {
+            if result.is_ok() {
+                self.visit_notification(request, target, at);
+            } else {
+                self.complete(request, Err(Error::NotFound));
+            }
+        }
         if self
             .attachments
             .focus
