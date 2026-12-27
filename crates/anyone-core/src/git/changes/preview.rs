@@ -169,11 +169,20 @@ impl Request {
 
     fn working_text(&self, path: &Path) -> Result<Source, Problem> {
         let stamp = self.file.stamp.as_ref().ok_or(Problem::Unsafe)?;
+        // Opening a FIFO, even with O_NONBLOCK, can wake a waiting writer.
+        // Check the name without opening it, then validate the actual handle.
+        let current = path.symlink_metadata().map_err(read_error)?;
+        if !current.is_file() {
+            return Err(Problem::Unsafe);
+        }
+        if FileStamp::from_metadata(&current).as_ref() != Some(stamp) {
+            return Err(Problem::Changed);
+        }
         // Do not follow a link in *any* component and do not block if a
         // writer replaced the entry with a pipe after listing.
         let file = std::fs::File::options()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+            .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(path)
             .map_err(read_error)?;
         let validate = || {

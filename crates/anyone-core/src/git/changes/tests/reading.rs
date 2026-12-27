@@ -150,10 +150,25 @@ fn preview_never_retargets_raw_path_bytes_or_follows_links_and_fifos() {
             .unwrap()
             .success()
     );
-    assert!(matches!(
-        req.read(Mode::Source, &repo.env),
-        Err(Problem::Changed | Problem::Unsafe)
-    ));
+    // A rejected preview must not create a reader even for an instant.
+    let mut writer = Command::new("/bin/sh")
+        .env_clear()
+        .current_dir(repo.path())
+        .args(["-c", ": > ready; exec 3>sub/a; : > opened"])
+        .spawn()
+        .unwrap();
+    let ready = repo.path().join("ready");
+    let until = Instant::now() + Duration::from_secs(2);
+    while !ready.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let outcome = req.read(Mode::Source, &repo.env);
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = writer.kill();
+    let _ = writer.wait();
+    assert!(ready.exists());
+    assert!(matches!(outcome, Err(Problem::Changed | Problem::Unsafe)));
+    assert!(!repo.path().join("opened").exists());
 }
 
 #[test]
