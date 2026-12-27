@@ -5,6 +5,7 @@ struct LaunchPicker: View {
   @Bindable var state: LaunchPickerState
   @Environment(\.colorSchemeContrast) private var contrast
   @FocusState private var focusedPreset: Int64?
+  @State private var effortMenu = LaunchEffortMenu()
   private let tint = DesignTokens.Semantic.accent.color
   private let selection = RoundedRectangle(
     cornerRadius: DesignTokens.Radius.control, style: .continuous)
@@ -67,11 +68,6 @@ struct LaunchPicker: View {
     .onChange(of: state.modelQuery != nil) { _, filtering in
       if !filtering { focusedPreset = state.selected?.id }
     }
-    .onChange(of: focusedPreset) { _, id in
-      // AppKit can focus the first row while presenting. A preset already
-      // chosen by the caller must win over that initial focus.
-      if state.presented, let id { state.select(id) }
-    }
   }
 
   private var presets: some View {
@@ -133,7 +129,9 @@ struct LaunchPicker: View {
       }
     }
     .buttonStyle(SidebarRowStyle(radius: 7))
-    .focusable()
+    // Only the selected row belongs to the tab loop. Tab and initial
+    // AppKit focus must never change the chosen launch arguments.
+    .focusable(selected)
     .focusEffectDisabled()
     .focused($focusedPreset, equals: profile.id)
     .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { key in
@@ -145,6 +143,13 @@ struct LaunchPicker: View {
     }
     .onKeyPress(.return) {
       state.start()
+      return .handled
+    }
+    .onKeyPress(.rightArrow) {
+      guard let choice = state.selected, choice.agentKind != "shell",
+        state.isCurrent, state.tools.unavailableReason(for: choice.agentKind) == nil
+      else { return .ignored }
+      state.modelQuery = ""
       return .handled
     }
     .help(
@@ -163,7 +168,6 @@ struct LaunchPicker: View {
     let current = state.models.first { $0.matches(state.model) }
     let name = state.model.isEmpty ? "CLI 默认模型" : current?.name ?? state.model
     let effort = state.selectedEffort
-    let levels = state.levels
     return VStack(spacing: 4) {
       HStack(spacing: 8) {
         if state.modelQuery != nil {
@@ -187,6 +191,10 @@ struct LaunchPicker: View {
             state.modelQuery = ""
           } label: {
             HStack(spacing: 6) {
+              Image(systemName: "magnifyingglass")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.neutral.color)
+                .accessibilityHidden(true)
               Text(verbatim: name).lineLimit(1).truncationMode(.middle)
               Spacer(minLength: 4)
               Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
@@ -199,43 +207,49 @@ struct LaunchPicker: View {
             .contentShape(Rectangle())
           }
           .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control))
+          .focusable()
+          .onKeyPress(.space) {
+            state.modelQuery = ""
+            return .handled
+          }
           .accessibilityLabel("模型")
           .accessibilityValue(name)
-          .help(state.model.isEmpty ? "选择或自定义模型" : "模型 · \(state.model)")
+          .accessibilityHint("筛选或输入模型 ID")
+          .help((state.model.isEmpty ? "使用 CLI 默认模型" : state.model) + "\n筛选或输入模型 ID（在预设行按 →）")
         }
-        Menu {
-          ForEach(levels, id: \.self) { level in
-            Button {
-              state.setEffort(level)
-            } label: {
-              if level == effort {
-                Label(LaunchSuggestions.effortTitle(level), systemImage: "checkmark")
-              } else {
-                Text(LaunchSuggestions.effortTitle(level))
-              }
-            }
-          }
+        Button {
+          effortMenu.show(state)
         } label: {
           HStack(spacing: 4) {
-            EffortBars(level: effort, totalOptions: levels)
+            Text("思考")
+              .font(.system(size: 10.5, weight: .medium))
+              .fixedSize()
+              .foregroundStyle(Theme.neutral.color)
             Text(LaunchSuggestions.effortTitle(effort))
               .font(.system(size: 11.5, weight: .semibold))
+              .foregroundStyle(DesignTokens.Text.accent.color)
               .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
               .foregroundStyle(Theme.neutral.color)
               .accessibilityHidden(true)
           }
           .padding(.horizontal, 8)
-          .frame(width: 90, height: 28)
+          .frame(width: 98, height: 28)
           .background(DesignTokens.Surface.field.color, in: selection)
           .overlay(selection.strokeBorder(DesignTokens.Stroke.control.color, lineWidth: 0.5))
           .contentShape(Rectangle())
         }
-        .menuStyle(.button)
         .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control))
-        .menuIndicator(.hidden)
+        .background(WorkspaceControlAnchor { effortMenu.anchor = $0 }.allowsHitTesting(false))
+        .focusable()
+        .onKeyPress(keys: [.space, .upArrow, .downArrow]) { key in
+          guard key.modifiers.intersection([.command, .control, .option, .shift]).isEmpty else {
+            return .ignored
+          }
+          effortMenu.show(state)
+          return .handled
+        }
         .fixedSize()
-        .accessibilityElement(children: .combine)
         .accessibilityLabel("思考档位")
         .accessibilityValue(LaunchSuggestions.effortTitle(effort))
         .help(effort.isEmpty ? "使用 CLI 默认思考档位" : "思考档位 · \(effort)")
@@ -361,6 +375,36 @@ struct LaunchPicker: View {
   }
 }
 
+// A custom SwiftUI Menu label can take focus without opening on Space.
+// Mouse, keyboard and accessibility actions share one native menu instead.
+@MainActor private final class LaunchEffortMenu: NSObject {
+  weak var anchor: NSView?
+  private weak var picker: LaunchPickerState?
+
+  func show(_ state: LaunchPickerState) {
+    guard let anchor, anchor.window != nil, let id = state.selected?.id else { return }
+    picker = state
+    let menu = NSMenu()
+    menu.minimumWidth = anchor.bounds.width
+    for level in state.levels {
+      let item = menu.addItem(
+        withTitle: LaunchSuggestions.effortTitle(level), action: #selector(choose(_:)),
+        keyEquivalent: "")
+      item.target = self
+      item.state = state.selectedEffort == level ? .on : .off
+      item.representedObject = (id, level)
+    }
+    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.minY), in: anchor)
+  }
+
+  @objc private func choose(_ sender: NSMenuItem) {
+    guard let picker, let (id, level) = sender.representedObject as? (Int64, String),
+      picker.selected?.id == id, picker.levels.contains(level)
+    else { return }
+    picker.setEffort(level)
+  }
+}
+
 // Use the field editor's commands. SwiftUI's key handlers run after the
 // editor has already used Up/Down to move the insertion point.
 private struct ModelFilterField: NSViewRepresentable {
@@ -414,43 +458,6 @@ private struct ModelFilterField: NSViewRepresentable {
       }
       return true
     }
-  }
-}
-
-private struct EffortBars: View {
-  let level: String
-  let totalOptions: [String]
-
-  private var filledBars: Int {
-    let lower = level.lowercased()
-    switch lower {
-    case "", "none", "off": return 0
-    case "minimal", "low": return 1
-    case "medium": return 2
-    case "high": return 3
-    case "xhigh", "max", "ultra": return 4
-    default:
-      let nonEmpty = totalOptions.filter { !$0.isEmpty }
-      guard let index = nonEmpty.firstIndex(of: level), !nonEmpty.isEmpty else { return 2 }
-      return max(1, min(4, Int(ceil(Double(index + 1) * 4.0 / Double(nonEmpty.count)))))
-    }
-  }
-
-  var body: some View {
-    let count = filledBars
-    HStack(alignment: .bottom, spacing: 1.5) {
-      ForEach(0..<4, id: \.self) { index in
-        RoundedRectangle(cornerRadius: 0.75, style: .continuous)
-          .fill(
-            index < count
-              ? DesignTokens.Semantic.accent.color
-              : DesignTokens.Text.tertiary.color.opacity(0.45)
-          )
-          .frame(width: 2.2, height: CGFloat(4 + index * 2))
-      }
-    }
-    .frame(height: 11, alignment: .bottom)
-    .accessibilityHidden(true)
   }
 }
 

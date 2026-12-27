@@ -96,7 +96,21 @@ struct LaunchPickerTests {
         126, "\u{F700}", modifiers: [.function, .numericPad], windowNumber: window.windowNumber))
     try await poll { state.selected?.id == 1 }
     #expect(try await measured("agent again") == agent)
-    state.modelQuery = ""
+    // Tab moves out of the list. It must not move through and select a
+    // different tool just to reach the model field.
+    window.sendEvent(try key(48, "\t", windowNumber: window.windowNumber))
+    window.sendEvent(try key(48, "\t", type: .keyUp, windowNumber: window.windowNumber))
+    await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+    #expect(state.selected?.id == 1)
+    window.sendEvent(try key(48, "\t", modifiers: .shift, windowNumber: window.windowNumber))
+    window.sendEvent(
+      try key(48, "\t", modifiers: .shift, type: .keyUp, windowNumber: window.windowNumber))
+    await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+    #expect(state.selected?.id == 1)
+    window.sendEvent(
+      try key(
+        124, "\u{F703}", modifiers: [.function, .numericPad], windowNumber: window.windowNumber))
+    try await poll { state.modelQuery != nil }
     let editing = try await measured("custom")
     #expect(editing.height > agent.height && editing.width == agent.width)
     #expect(state.model == "gpt-6.2-sol" && state.selectedEffort == "high")
