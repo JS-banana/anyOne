@@ -153,8 +153,9 @@ extension WorkspaceIntegrationTests {
 
         request(1)
         try #require(view.isWorkspaceFrameCovered)
-        _ = await draw(view, surface: surface)
-        #expect(!view.isWorkspaceFrameCovered && receipts.withLock { $0.isEmpty })
+        let firstPaint = try await submitFrame()
+        await deliver(firstPaint)
+        #expect(!view.isWorkspaceFrameCovered && confirmed.isEmpty)
         guard case .noSurface = await draw(view, surface: { nil }) else {
           throw WorkspaceTestError.unexpectedOutcome
         }
@@ -228,12 +229,17 @@ extension WorkspaceIntegrationTests {
         view.bind(to: b)
         _ = try await waitForBinding(b, view: view, workspace: workspace)
         request(8)
-        _ = await draw(view, surface: surface)
+        let otherFirstPaint = try await submitFrame()
         _ = await draw(view, surface: surface)
         #expect(receipts.withLock { $0.isEmpty })
         view.bind(to: a)
         _ = try await waitForBinding(a, view: view, workspace: workspace)
+        let returnPaint = try await submitFrame()
+        await deliver(returnPaint)
         _ = await draw(view, surface: surface)
+        await deliver(otherFirstPaint, time: 0)
+        try await Task.sleep(for: .milliseconds(160))
+        #expect(!view.wantsFrame && confirmed == [1, 3, 4, 7])
         request(8)
         let failed = try await submitFrame()
         await deliver(priorBinding)
@@ -629,8 +635,10 @@ extension WorkspaceIntegrationTests {
     _ = try await waitForBinding(second, view: view, workspace: workspace)
     let offscreen = OffscreenTexture(value: texture)
     let presented = OSAllocatedUnfairLock(initialState: Optional<Bool>.none)
+    let scanout = OSAllocatedUnfairLock(initialState: TerminalRenderer.Presentation?.none)
     let submission = await draw(view) {
-      TerminalRenderer.Surface(texture: offscreen.value) { command, _ in
+      TerminalRenderer.Surface(texture: offscreen.value) { command, report in
+        scanout.withLock { $0 = report }
         // Simulate WindowServer skipping scanout after a Metal submission.
         command.addCompletedHandler { _ in presented.withLock { $0 = false } }
       }
@@ -642,6 +650,23 @@ extension WorkspaceIntegrationTests {
     try await poll { presented.withLock { $0 } == false }
     try await Task.sleep(for: .milliseconds(150))
     #expect(!view.wantsFrame && !view.isWorkspaceFrameCovered)
+    // A missing callback alone must not spin. A confirmed skipped first
+    // drawable gets a single repaint even if the PTY is now silent.
+    let skipped = try #require(scanout.withLock { $0 })
+    skipped(0)
+    await withCheckedContinuation { next in DispatchQueue.main.async { next.resume() } }
+    #expect(!view.wantsFrame, "do not retry inside the same activation")
+    try await poll { view.wantsFrame }
+    let repainted = await draw(view) {
+      TerminalRenderer.Surface(texture: offscreen.value) { _, report in
+        scanout.withLock { $0 = report }
+      }
+    }
+    guard case .submitted = repainted else { throw WorkspaceTestError.unexpectedOutcome }
+    #expect(scanout.withLock { $0 == nil })
+    let idle = await draw(view, surface: { nil })
+    guard case .idle = idle else { throw WorkspaceTestError.unexpectedOutcome }
+    #expect(!view.wantsFrame)
   }
 
   @MainActor private func verifyFailedFocusClearsFrameAndInput(

@@ -692,6 +692,39 @@ final class TerminalView: NSView {
     )
   }
 
+  // WindowServer can drop the first drawable even when the command buffer
+  // completes. A quiet shell may have no further output to wake the renderer.
+  // Observe only the covered submission. Its retry is already uncovered,
+  // so a second drop or a missing callback cannot start a redraw loop.
+  private func observingFirstFrame(
+    _ acquire: @escaping @Sendable () -> TerminalRenderer.Surface?
+  ) -> @Sendable () -> TerminalRenderer.Surface? {
+    guard isWorkspaceFrameCovered else { return acquire }
+    let binding = bindingRevision
+    let size = surface
+    let report: TerminalRenderer.Presentation = { [weak self] time in
+      guard !time.isFinite || time <= 0 else { return }
+      // A second immediate submission can be skipped by the same window
+      // activation. Only delay recovery, never the first draw or real input.
+      DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+        guard let self, self.bindingRevision == binding, self.surface == size,
+          self.ready, self.visible, !self.stopped, !self.failed
+        else { return }
+        self.wake(force: true)
+      }
+    }
+    return {
+      guard let target = acquire() else { return nil }
+      guard let present = target.present else { return target }
+      return TerminalRenderer.Surface(texture: target.texture) { command, receipt in
+        present(command) { time in
+          receipt?(time)
+          report(time)
+        }
+      }
+    }
+  }
+
   func requestFrame(
     completed: (@MainActor @Sendable (TerminalRenderer.Outcome?) -> Void)? = nil,
     surface: (@Sendable () -> TerminalRenderer.Surface?)? = nil
@@ -711,7 +744,7 @@ final class TerminalView: NSView {
     let reading = beginReadingFrame()
     let attempt = reading == nil ? nil : readingFrame?.attempt
     worker.draw(
-      surface: surface ?? { source.acquire() }, focused: inputFocused,
+      surface: observingFirstFrame(surface ?? { source.acquire() }), focused: inputFocused,
       blinkPhase: phase % 2 == 0, suppressCursor: readOnlyOutput || hasMarkedText(),
       force: force, reading: reading
     ) {
