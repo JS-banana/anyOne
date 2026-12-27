@@ -797,7 +797,6 @@ struct WorkspaceSidebar: View {
     let pillLeading = DesignTokens.SidebarGeometry.pillLeadingInList
     // A fixed timestamp needs no recurring refresh while the sidebar is idle.
     let timestamp = row.lastActive.formatted(date: .abbreviated, time: .shortened)
-    let animateDot = row.status.running && state.showsFlow(reduceMotion: reduceMotion)
     return Button {
       selectSession(row.id)
     } label: {
@@ -841,7 +840,7 @@ struct WorkspaceSidebar: View {
             if row.displaced {
               Text(status).fixedSize()
             } else {
-              statusDot(row.status, animate: animateDot)
+              statusDot(row.status)
               Text(status)
                 .foregroundStyle(
                   row.status.running
@@ -974,7 +973,7 @@ struct WorkspaceSidebar: View {
   }
 
   @ViewBuilder
-  private func statusDot(_ status: WorkspaceSessionStatus, animate: Bool) -> some View {
+  private func statusDot(_ status: WorkspaceSessionStatus) -> some View {
     if status.needsInput || status.failed || status.unreadResult {
       let color = status.tone.color
       Image(
@@ -983,8 +982,13 @@ struct WorkspaceSidebar: View {
       .font(.system(size: 10, weight: .semibold)).foregroundStyle(color)
       .accessibilityHidden(true)
     } else if status.running {
-      StatusPulseDot(color: DesignTokens.Semantic.running.native, animated: animate)
+      // Only the single visible route animates. A running row remains
+      // identifiable without another clock or scroll observer per session.
+      Circle()
+        .fill(DesignTokens.Semantic.running.color)
+        .frame(width: 6.5, height: 6.5)
         .frame(width: 10, height: 10)
+        .background(DesignTokens.Semantic.running.color.opacity(0.12), in: Circle())
         .accessibilityHidden(true)
     } else {
       let color = status.ready ? DesignTokens.Text.secondary.color : status.tone.color

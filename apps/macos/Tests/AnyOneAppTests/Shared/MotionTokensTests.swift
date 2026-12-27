@@ -102,12 +102,16 @@ struct MotionTokensTests {
     #expect(customContent.modelDisplay?.effortBadge == nil)
   }
 
-  @Test func offscreenStatusPulseDotKeepsZeroAnimations() {
+  @Test func pausingTheRouteStopsItsEnvelopeAndEveryStroke() throws {
     _ = NSApplication.shared
-    let dot = StatusPulseDotView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
-    dot.configure(color: DesignTokens.Semantic.running.native, animated: true)
-    let animations = dot.layer?.sublayers?.compactMap { $0.animationKeys() }.flatMap { $0 } ?? []
-    #expect(animations.isEmpty)
+    let route = SidebarFlowView(frame: NSRect(x: 0, y: 0, width: 13, height: 60))
+    route.update(running: 52)
+    let pulse = try #require(route.layer?.sublayers?.first)
+    #expect(pulse.animation(forKey: "envelope")?.duration == SidebarFlowView.period)
+    #expect(pulse.sublayers?.isEmpty == false)
+    route.update(running: nil)
+    #expect(pulse.animationKeys()?.isEmpty != false)
+    #expect(pulse.sublayers?.isEmpty != false)
   }
 
   private func contrastRatio(_ a: UInt32, _ b: UInt32) -> Double {

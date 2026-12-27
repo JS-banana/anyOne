@@ -289,6 +289,15 @@ extension WorkspaceIntegrationTests {
     #expect(tracks(host).count == 1)
     #expect(SidebarFlowView.period == 3.6)
     let route = try #require(tracks(host).first)
+    func loopsOutsideRoute(_ layer: CALayer) -> [String] {
+      if layer === route.layer { return [] }
+      let local = (layer.animationKeys() ?? []).filter {
+        layer.animation(forKey: $0)?.repeatCount == .infinity
+      }
+      return local + (layer.sublayers ?? []).flatMap(loopsOutsideRoute)
+    }
+    let sidebar = try #require(host.layer)
+    #expect(loopsOutsideRoute(sidebar).isEmpty)
     let anchor = try #require(main.sidebarState.sessionAnchors.object(forKey: owner.id as NSUUID))
     let point = route.convert(CGPoint(x: 4, y: route.bounds.maxY - 4), to: anchor)
     #expect(abs(point.y - anchor.bounds.midY) <= 1)
