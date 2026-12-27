@@ -190,6 +190,137 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
 }
 
 #[test]
+fn agents_reattach_then_resume_their_verified_history_once_on_focus() {
+    // Only the first invocation creates a transcript. Codex and agy also keep
+    // the identifying descriptor open for the real process ownership probe.
+    let fixture = r#"
+        set -eu
+        [ -t 0 ] && [ -t 1 ] && [ -t 2 ] || exit 9
+        id="$ANYONE_SESSION_ID"
+        if [ ! -e "$HOME/starts" ]; then
+            case "${0##*/}" in
+                claude)
+                    dir="$HOME/.claude/projects/test"
+                    /bin/mkdir -p "$dir"
+                    printf '{"type":"user","sessionId":"%s","cwd":"%s"}\n' "$id" "$PWD" > "$dir/$id.jsonl"
+                    ;;
+                pi)
+                    dir="$HOME/.pi/agent/sessions/test"
+                    /bin/mkdir -p "$dir"
+                    printf '{"type":"session","id":"%s","cwd":"%s"}\n' "$id" "$PWD" > "$dir/date_$id.jsonl"
+                    ;;
+                codex)
+                    dir="$HOME/.codex/sessions"
+                    /bin/mkdir -p "$dir"
+                    log="$dir/rollout-test-VENDOR.jsonl"
+                    printf '{"type":"session_meta","payload":{"id":"VENDOR","cwd":"%s","source":"cli"}}\n' "$PWD" > "$log"
+                    exec 3< "$log"
+                    ;;
+                agy)
+                    dir="$HOME/.gemini/antigravity-cli"
+                    log="$dir/brain/VENDOR/.system_generated/logs"
+                    /bin/mkdir -p "$dir/conversations" "$log"
+                    printf '{"type":"USER_INPUT","cwd":"%s"}\n' "$PWD" > "$log/transcript.jsonl"
+                    printf fixture > "$dir/conversations/VENDOR.db"
+                    exec 3< "$dir/conversations/VENDOR.db"
+                    ;;
+            esac
+        fi
+        IFS='|'
+        printf '%s|%s|%s|%s\n' "$$" "$id" "$PWD" "$*" >> "$HOME/starts"
+        printf 'ready\n'
+        IFS= read -r hold
+    "#.replace("VENDOR", VENDOR);
+
+    for (profile, agent) in [(1, "claude"), (2, "codex"), (3, "agy"), (4, "pi")] {
+        let daemon = Embedded::new();
+        let f = Fixture::new(&daemon.home.path().canonicalize().unwrap());
+        let cwd = f.project.join("nested folder");
+        fs::create_dir(&cwd).unwrap();
+        script(&f.bin.join(agent), &fixture);
+        f.warm();
+        let mut client = f.open();
+        let project = client.project(&f.project);
+        let uuid = client.launch(&cwd, project, profile);
+        let id = model::uuid_text(&uuid);
+        client.wait(|e| matches!(e, Seen::VendorRoundDrained(v) if *v == uuid));
+        let started = row(&f.home, uuid);
+        let pid = started.pid.unwrap();
+        assert!(started.started.is_some());
+        let starts = f.home.join("starts");
+        let launches = |count| {
+            eventually(|| {
+                fs::read_to_string(&starts).is_ok_and(|s| s.matches('\n').count() >= count)
+            });
+            fs::read_to_string(&starts).unwrap()
+        };
+        let first = launches(1);
+        assert_eq!(first.lines().count(), 1, "{agent}");
+        let prefix = |pid| format!("{pid}|{id}|{}|", cwd.display());
+        let args = first
+            .strip_prefix(&prefix(pid))
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap();
+        let resumed = match agent {
+            "claude" => {
+                assert_eq!(args, format!("--session-id|{id}"));
+                format!("--resume|{id}")
+            }
+            "codex" => format!("resume|{VENDOR}|{args}"),
+            "agy" => format!("{args}|--conversation|{VENDOR}"),
+            "pi" => {
+                assert!(args.ends_with(&format!("--session-id|{id}")));
+                args.to_owned()
+            }
+            _ => unreachable!(),
+        };
+        let change = client
+            .workspace
+            .update_profile(profile, crate::profile::Field::Model, "after".into())
+            .unwrap();
+        client.result(change).unwrap();
+        drop(client);
+
+        let mut client = f.open();
+        let (snapshot, ..) = client
+            .snapshot(|s| session(s, uuid).is_some_and(|s| s.replay_truncated == Some(false)));
+        let attached = session(&snapshot, uuid).unwrap();
+        assert_eq!(
+            (attached.pid, attached.pid_started_at),
+            (Some(pid), started.started)
+        );
+        assert_eq!(attached.agent_kind, agent);
+        let close = client.workspace.close_session(uuid).unwrap();
+        assert_eq!(client.result(close).unwrap(), Outcome::Done);
+        client.snapshot(|s| s.has_archived_sessions && s.sessions.is_empty());
+        let rows = history(&mut client, Some(project), "");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].uuid, uuid);
+        assert_eq!(rows[0].recovery, RecoveryPlan::Resume, "{agent}");
+
+        let reopen = client.workspace.reopen_session(Some(uuid)).unwrap();
+        assert_eq!(client.result(reopen).unwrap(), Outcome::Session(uuid));
+        assert_eq!(row(&f.home, uuid).state, "Dormant");
+        assert!(remote_list(&f.home).is_empty());
+        assert_eq!(fs::read_to_string(&starts).unwrap(), first);
+        let first_focus = client.workspace.focus(uuid).unwrap();
+        let repeated = client.workspace.focus(uuid).unwrap();
+        for request in [first_focus, repeated] {
+            assert_eq!(client.result(request).unwrap(), Outcome::Done);
+        }
+        let new = row(&f.home, uuid);
+        assert_ne!((new.pid, new.started), (started.pid, started.started));
+        let expected = format!("{first}{}{resumed}\n", prefix(new.pid.unwrap()));
+        assert_eq!(launches(2), expected, "{agent}");
+        let live = remote_list(&f.home);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].uuid, uuid);
+        assert!(live[0].exit.is_none());
+    }
+}
+
+#[test]
 fn stale_history_and_latest_requests_cannot_unarchive_an_unverified_conversation() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
