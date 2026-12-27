@@ -153,7 +153,9 @@ fn notification_can_land_on_a_retained_screen_when_the_process_exits_during_atta
         run_us: state.sessions[0].run_us(),
         subcall: None,
     };
-    state.visit_notification(9, target, Instant::now());
+    // Another session may have kept the only attach slot busy for longer
+    // than the exit confirmation budget while making normal replay progress.
+    state.visit_notification(9, target, Instant::now() - Duration::from_secs(8));
     state.tick_attach(true);
     // Simulate callbacks in order. The exit watch fires before the daemon
     // delivers the retained VT. No stale database row may be focused here.
