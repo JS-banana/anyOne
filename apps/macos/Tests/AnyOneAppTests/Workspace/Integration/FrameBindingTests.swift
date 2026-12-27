@@ -431,6 +431,57 @@ extension WorkspaceIntegrationTests {
     }
   }
 
+  @Test @MainActor func firstDirtyAfterIdleStartsDrawingButABurstWaitsForTheNextTick() async throws
+  {
+    _ = NSApplication.shared
+    let window = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: .titled, backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: window) { main, workspace, project, preset, _ in
+      window.instance = .isolated(781)
+      let outcome = try await submit(
+        .createSession(projectID: project.id, profileID: preset.id), to: workspace)
+      guard case .session(let id) = outcome else { throw WorkspaceTestError.unexpectedOutcome }
+      let view = try #require(main.terminal)
+      main.selectSession(id)
+      window.contentView?.layoutSubtreeIfNeeded()
+      let core = try await waitForBinding(id, view: view, workspace: workspace)
+      try await waitForTerminalModes(
+        try #require(workspace.terminalRuntime), readyText: [(core, project.name)])
+
+      // Drain any initial draw without depending on when the test host's
+      // display link runs. A submitted frame schedules one final idle probe.
+      let device = try #require(MTLCreateSystemDefaultDevice())
+      let scale = window.backingScaleFactor
+      let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: TerminalRenderer.pixelFormat, width: Int(view.bounds.width * scale),
+        height: Int(view.bounds.height * scale), mipmapped: false)
+      descriptor.usage = .renderTarget
+      let target = OffscreenTexture(value: try #require(device.makeTexture(descriptor: descriptor)))
+      try await poll(
+        until: {
+          await withCheckedContinuation { done in
+            view.requestFrame(
+              completed: { result in
+                // Act inside completion. Yielding after observing idle would
+                // let a display tick or the real PTY start another draw.
+                guard case .idle = result, !view.isWorkspaceFrameCovered, !view.wantsFrame else {
+                  done.resume(returning: false)
+                  return
+                }
+                workspace.terminalEvent?(.dirty)
+                #expect(!view.wantsFrame)
+                workspace.terminalEvent?(.dirty)
+                #expect(view.wantsFrame)
+                done.resume(returning: true)
+              },
+              surface: { TerminalRenderer.Surface(texture: target.value) })
+          }
+        }, interval: .milliseconds(1))
+      #expect(view.inputSession?.id == core)
+    }
+  }
+
   @Test @MainActor func fullWidthDetailsPauseFramesWithoutDetachingTheLivePTY() async throws {
     _ = NSApplication.shared
     let native = VisibleWorkspaceWindow(

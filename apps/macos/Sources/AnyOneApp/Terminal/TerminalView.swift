@@ -346,10 +346,7 @@ final class TerminalView: NSView {
     worker.start(
       launch, size: size, visible: visible, style: terminalStyle ?? TerminalStyle(),
       events: TerminalEvents(
-        dirty: { [weak self] in
-          self?.findBar?.outputChanged()
-          self?.wake()
-        },
+        dirty: { [weak self] in self?.outputChanged() },
         mouseMode: { [weak self] _, mode in
           guard let self, !self.stopped, !self.failed, !self.disconnected else { return }
           self.setMouseMode(mode)
@@ -566,13 +563,26 @@ final class TerminalView: NSView {
     guard !stopped, !failed else { return }
     switch event {
     case .dirty:
-      findBar?.outputChanged()
-      wake()
+      outputChanged()
     case .mouseMode(let id, let mode):
       if id == boundCoreID && !disconnected { setMouseMode(mode) }
     case .notice(let id, let notice):
       if id == boundCoreID || notice == .runtimeFailed { showNotice(notice) }
     }
+  }
+
+  private func outputChanged() {
+    findBar?.outputChanged()
+    // Submit the first frame after idle without waiting for a display tick.
+    // The existing follow-up probe coalesces a burst on the display link.
+    guard ready, visible, !rendering, !wantsFrame, !retriedMissingSurface, let link else {
+      wake()
+      return
+    }
+    timer?.invalidate()
+    timer = nil
+    link.isPaused = true
+    requestFrame()
   }
 
   func wake(force: Bool = false) {
