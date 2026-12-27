@@ -257,9 +257,6 @@ struct WorkspaceSidebar: View {
         activityStrip(width: width, badges: badges)
           .padding(.horizontal, inset)
           .padding(.top, state.showsCompanion ? 2 : 8)
-      } else {
-        Color.clear.frame(height: 0)
-          .background(WorkspaceControlAnchor(register: registerActivity).allowsHitTesting(false))
       }
 
       sectionBar(width: width, projects: projects, sessions: sessions, inset: inset, stage: stage)
@@ -271,7 +268,10 @@ struct WorkspaceSidebar: View {
   ) -> some View {
     let strip = RoundedRectangle(cornerRadius: DesignTokens.Radius.strip, style: .continuous)
     let innerRadius = DesignTokens.Radius.row
-    return Group {
+    let buttonWidth: CGFloat = width < 276 ? 26 : 30
+    // Keep the popover anchor on the same container when the counters
+    // replace the idle label and vice versa.
+    return VStack(spacing: 0) {
       if badges.isEmpty {
         let allSessions = state.content.groups.flatMap(\.sessions)
         let allReady =
@@ -311,12 +311,10 @@ struct WorkspaceSidebar: View {
           .disabled(!state.canManage)
           .accessibilityLabel("\(statusText)，点按查看此刻")
           .help("\(statusText)，点按打开「此刻」")
-          .background(WorkspaceControlAnchor(register: registerActivity).allowsHitTesting(false))
         } else {
           label
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(statusText)
-            .background(WorkspaceControlAnchor(register: registerActivity).allowsHitTesting(false))
         }
       } else {
         HStack(spacing: 0) {
@@ -351,13 +349,17 @@ struct WorkspaceSidebar: View {
               .accessibilityHidden(true)
           }
           projectButton("list.bullet", "全部活动") { openActivity(nil) }
-            .background(WorkspaceControlAnchor(register: registerActivity).allowsHitTesting(false))
-            .frame(width: width < 276 ? 26 : 30)
+            .frame(width: buttonWidth)
         }
       }
     }
     .padding(2)
     .frame(height: 30)
+    .background(alignment: .trailing) {
+      WorkspaceControlAnchor(register: registerActivity)
+        .frame(width: buttonWidth)
+        .allowsHitTesting(false)
+    }
     .background(DesignTokens.Surface.card.color.opacity(0.75), in: strip)
     .overlay {
       strip.strokeBorder(

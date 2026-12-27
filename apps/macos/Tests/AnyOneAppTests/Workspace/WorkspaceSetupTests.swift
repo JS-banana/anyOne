@@ -81,6 +81,39 @@ struct WorkspaceSetupTests {
     }
   }
 
+  @Test @MainActor func activityTargetSurvivesIdleAndBusyTransitions() throws {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1080, height: 720),
+      styleMask: .titled, backing: .buffered, defer: false)
+    let main = MainWindow(size: native.frame.size, nativeWindow: native)
+    defer { main.window.close() }
+    let projects = (1...3).map {
+      WorkspaceSnapshot.Project(id: Int64($0), name: "Lab", root: "/tmp")
+    }
+    let ready = WorkspaceSnapshot.Session.make(projectID: 1, lifecycle: AnyoneReady.rawValue)
+    let pending = WorkspaceSnapshot.Session.make(
+      projectID: 2, lifecycle: AnyoneWaitingPermission.rawValue)
+    weak var current: NSView?
+    let register = main.sidebarHost.rootView.registerActivity
+    main.sidebarHost.rootView.registerActivity = {
+      current = $0
+      register($0)
+    }
+    main.updateWorkspace(.make(projects: projects, sessions: [ready]))
+    native.contentView?.layoutSubtreeIfNeeded()
+    let anchor = try #require(current)
+    for sessions in [[ready, pending], [ready], [ready, pending]] {
+      main.updateWorkspace(.make(projects: projects, sessions: sessions))
+      native.contentView?.layoutSubtreeIfNeeded()
+      #expect(current === anchor && anchor.window === native && !anchor.bounds.isEmpty)
+    }
+    main.sidebarHost.rootView.openActivity(.waiting)
+    let panel = try #require(main.panels.open[.activity] as? WorkspaceActivityPopover)
+    #expect(panel.item(pending.id) != nil && main.selection == nil)
+    panel.close()
+  }
+
   @Test @MainActor func panelReentryDismissalAndFocus() async throws {
     _ = NSApplication.shared
     let native = VisibleWorkspaceWindow(
