@@ -113,7 +113,7 @@ fn real_process_pipes_growth_log_exit_and_expiry() {
                 .any(|c| c.process.pid == closed && c.stdin == StdinKind::PipeClosed)
     });
     assert!(observer.scan(&roots, start + Duration::from_millis(110), wall + 110));
-    let calls = observer.snapshots(start + Duration::from_millis(110));
+    let calls = observer.snapshots(start + Duration::from_millis(110), &[]);
     let waiting = calls.iter().find(|c| c.pid == open).unwrap();
     assert_eq!(waiting.session, session);
     assert_eq!(waiting.model.as_deref(), Some("gpt-open"));
@@ -166,7 +166,7 @@ fn real_process_pipes_growth_log_exit_and_expiry() {
     eventually(|| start_time(closed).unwrap().is_none());
     let ended = start + Duration::from_millis(250);
     assert!(observer.scan(&roots, ended, wall + 250));
-    let calls = observer.snapshots(ended);
+    let calls = observer.snapshots(ended, &[]);
     let exited = calls.iter().find(|c| c.id == quiet.id).unwrap();
     assert_eq!(exited.ended_at_ms, wall + 250);
     assert_eq!(exited.warning, SubcallWarning::NoFinalOutput);
@@ -205,7 +205,7 @@ wait
     let mut observer = Observer::default();
     let roots = HashMap::from([(uuid(), Some(root.root()))]);
     assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
-    let calls = observer.snapshots(Instant::now());
+    let calls = observer.snapshots(Instant::now(), &[]);
     assert_eq!(
         calls.len(),
         2,
@@ -261,7 +261,7 @@ fi
     let leaf = ready(dir, "leaf.pid");
     for _ in 0..3 {
         observer.scan(&roots, Instant::now(), model::now().unwrap());
-        let rows = observer.snapshots(Instant::now());
+        let rows = observer.snapshots(Instant::now(), &[]);
         assert_eq!(rows.len(), 4);
         let find = |pid| rows.iter().find(|r| r.pid == pid).unwrap();
         assert_eq!(find(parent).id, first_id);
@@ -317,7 +317,12 @@ fn pid_reuse_or_a_different_owner_cannot_supply_the_missing_parent() {
         },
         vec![],
     );
-    assert!(observer.snapshots(at).iter().all(|c| c.parent_id.is_none()));
+    assert!(
+        observer
+            .snapshots(at, &[])
+            .iter()
+            .all(|c| c.parent_id.is_none())
+    );
 }
 
 #[test]
@@ -357,7 +362,7 @@ wait
     let child = ready(dir, "child.pid");
     assert!(!image.is_current());
     observer.scan(&roots, Instant::now(), model::now().unwrap());
-    let rows = observer.snapshots(Instant::now());
+    let rows = observer.snapshots(Instant::now(), &[]);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].id, original);
     assert_eq!(rows[1].pid, child);
@@ -433,7 +438,7 @@ wait
     fs::write(dir.join("child"), b"").unwrap();
     let leaf = ready(dir, "leaf.pid");
     observer.scan(&roots, later, wall + 31000);
-    let rows = observer.snapshots(later);
+    let rows = observer.snapshots(later, &[]);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].id, id);
     assert_eq!(rows[0].pid, middle);
@@ -1176,7 +1181,7 @@ while [ -e keep ]; do /bin/sleep .02; done
     fs::remove_file(home.join("keep")).unwrap();
     eventually(|| start_time(pid).unwrap().is_none());
     scan(&mut state);
-    let rows = state.subcalls.snapshots(Instant::now());
+    let rows = state.subcalls.snapshots(Instant::now(), &state.sessions);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].warning, SubcallWarning::Log);
     assert_eq!(
@@ -1387,6 +1392,7 @@ fn reading_a_warning_is_scoped_to_the_presented_run_call_and_evidence() {
         assert!(call.update_warning(true, false));
         state.subcalls.calls.push(call);
     }
+    state.notify_subcall_alerts();
     let first = state.subcalls.calls[0].pending_warning();
     assert_ne!(first, 0);
     assert!(!state.subcalls.calls[0].update_warning(true, false));
@@ -1406,7 +1412,7 @@ fn reading_a_warning_is_scoped_to_the_presented_run_call_and_evidence() {
     state.sessions[1].displaced = false;
     assert_eq!(state.subcalls.calls[0].pending_warning(), first);
     state.command(123, Action::ReadSubcallWarning(owner, run, 17, first));
-    let view = state.subcalls.snapshots(Instant::now());
+    let view = state.subcalls.snapshots(Instant::now(), &state.sessions);
     assert_eq!(view[0].pending_warning, 0);
     assert_eq!(view[0].warning, SubcallWarning::WaitingStdin);
     assert_ne!(view[1].pending_warning, 0);
@@ -1629,6 +1635,27 @@ fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
     let notices = notices.lock().unwrap();
     assert_eq!(notices.len(), 4);
     assert_eq!((notices[3].1, notices[3].2), (run + 1, 6));
+    drop(notices);
+    // The card and drawer follow the same dispatch as system notifications.
+    let current = state.subcalls.snapshots(Instant::now(), &state.sessions);
+    assert_eq!(current.iter().map(|call| call.id).collect::<Vec<_>>(), [6]);
+    state.app_active = true;
+    state.set_reading_window(true, Instant::now());
+    let stale = state
+        .subcalls
+        .calls
+        .iter()
+        .find(|c| c.id == 5)
+        .unwrap()
+        .pending_warning();
+    assert!(
+        state
+            .read_subcall_warning(owner, run + 1, 5, stale)
+            .is_err()
+    );
+    state
+        .read_subcall_warning(owner, run + 1, 6, current[0].pending_warning)
+        .unwrap();
 }
 
 #[test]
@@ -1652,7 +1679,7 @@ fn automatic_details_require_a_sampled_file_not_a_declared_path() {
     let now = Instant::now();
     let wall = model::now().unwrap();
     assert!(observer.scan(&roots, now, wall));
-    let rows = observer.snapshots(now);
+    let rows = observer.snapshots(now, &[]);
     assert_eq!(rows.len(), 2);
     for row in &rows {
         // Keep paths for manual following, including not-yet-created targets.
@@ -1664,7 +1691,7 @@ fn automatic_details_require_a_sampled_file_not_a_declared_path() {
     fs::write(dir.join("output"), b"").unwrap();
     let later = now + SCAN_INTERVAL;
     observer.scan(&roots, later, wall + 1000);
-    let rows = observer.snapshots(later);
+    let rows = observer.snapshots(later, &[]);
     let stream = |pid| rows.iter().find(|c| c.pid == pid).unwrap().automatic_log;
     assert_eq!(stream(null), None);
     assert_eq!(stream(file), Some(SubcallStream::Result));
@@ -2406,12 +2433,12 @@ until [ -e release-inner ]; do /bin/sleep .025; done
     eventually(|| start_time(outer).unwrap().is_none());
     let ended = Instant::now();
     observer.scan(&roots, ended, model::now().unwrap());
-    let retained = observer.snapshots(ended);
+    let retained = observer.snapshots(ended, &[]);
     assert_eq!(retained.len(), 2);
     assert_eq!(retained[0].parent_id, Some(parent));
     assert_ne!(retained[1].ended_at_ms, 0);
     assert!(observer.prune(ended + observer.retention.ended));
-    let remaining = observer.snapshots(ended);
+    let remaining = observer.snapshots(ended, &[]);
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, child);
     assert!(remaining[0].parent_id.is_none());

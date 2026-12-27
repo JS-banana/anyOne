@@ -329,7 +329,7 @@ impl State {
             profiles,
             fallback_profile,
             sessions,
-            subcalls: self.subcalls.snapshots(Instant::now()),
+            subcalls: self.subcalls.snapshots(Instant::now(), &self.sessions),
             running_count,
             daemon_outdated: self.inventory.daemon_outdated(),
             daemon_updating: self.daemon_restart.is_some(),

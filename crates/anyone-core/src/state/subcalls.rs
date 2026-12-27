@@ -935,10 +935,28 @@ impl Observer {
         true
     }
 
-    pub(super) fn snapshots(&mut self, now: Instant) -> Vec<SubcallSnapshot> {
-        let retained = self.calls.iter().map(|c| c.id).collect::<HashSet<_>>();
+    pub(super) fn snapshots(
+        &mut self,
+        now: Instant,
+        sessions: &[model::Session],
+    ) -> Vec<SubcallSnapshot> {
+        // Retain observers for process safety, but don't show an old run's
+        // log or connect a new child to an earlier parent's retained row.
+        let retained = self
+            .calls
+            .iter()
+            .filter(|c| {
+                c.parent_run_us.is_none_or(|run| {
+                    sessions
+                        .iter()
+                        .any(|parent| parent.uuid == c.session && parent.run_us() == run)
+                })
+            })
+            .map(|c| c.id)
+            .collect::<HashSet<_>>();
         self.calls
             .iter_mut()
+            .filter(|c| retained.contains(&c.id))
             .map(|c| {
                 let mut snapshot = c.snapshot(now);
                 snapshot.parent_id = snapshot.parent_id.filter(|id| retained.contains(id));
@@ -1093,7 +1111,9 @@ impl State {
             .subcalls
             .calls
             .iter_mut()
-            .find(|call| call.id == id && call.session == owner)
+            .find(|call| {
+                call.id == id && call.session == owner && call.parent_run_us == Some(run_us)
+            })
             .ok_or(Error::NotFound)?;
         if call.warning_version != version || call.warning == SubcallWarning::None {
             return Err(Error::Invalid);
